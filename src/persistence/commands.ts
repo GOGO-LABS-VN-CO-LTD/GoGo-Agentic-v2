@@ -10,7 +10,7 @@ import { DecisionAuthoritySchema, PlanDigestsSchema, recordOwnerDecision, Reason
   validateReasoningOutput } from '../contracts/admission.ts';
 import type { DecisionAuthority, PlanAuthority, PlanDigests } from '../contracts/admission.ts';
 import { applyReplan, ReplanAuthoritySchema } from '../contracts/transitions.ts';
-import { canonicalDigest, planDigest } from '../contracts/digests.ts';
+import { canonicalDigest, planBytes, planDigest, sha256 } from '../contracts/digests.ts';
 import { matchesApprovalResource } from '../contracts/expansion.ts';
 import type { Grant } from '../contracts/expansion.ts';
 import { requireContext, sameGrant } from '../contracts/identity.ts';
@@ -96,14 +96,15 @@ export async function databaseTime(sql: Sql): Promise<string> {
 
 export async function loadPlan(sql: Sql, context: TenantContext, path: GoalPath,
   head: Awaited<ReturnType<typeof lockGoal>>, planId = head.plan_id): Promise<PlanState> {
-  const result = await sql.query(`SELECT p.body AS plan, g.body AS goal, p.digest FROM v2.plan_versions p
+  const result = await sql.query(`SELECT p.body AS plan, g.body AS goal, p.digest, p.canonical_bytes FROM v2.plan_versions p
     JOIN v2.goals g USING (scope_id, goal_id) WHERE p.scope_id=$1 AND p.goal_id=$2 AND p.plan_id=$3`,
   [...goalKey(path), planId]);
   const row = result.rows[0];
   if (!row) return deny('plan_unavailable');
   const plan = PlanVersionSchema.parse(row.plan);
   const goal = GoalSchema.parse(row.goal);
-  if (planDigest(plan) !== row.digest) return deny('plan_digest_mismatch');
+  const bytes = planBytes(plan);
+  if (sha256(bytes) !== row.digest || (plan.planning && bytes !== row.canonical_bytes)) return deny('plan_digest_mismatch');
   return { version: 1, plan, owner: goal.owner, revision: head.revision, scopeEpoch: head.scope_epoch,
     membershipEpoch: context.scopeEpoch };
 }
@@ -138,8 +139,9 @@ async function insertGoal(sql: Sql, goal: Goal, epoch: number) {
 
 async function insertPlan(sql: Sql, plan: PlanVersion) {
   const keys = [...goalKey(plan.path), plan.path.planId];
-  await sql.query(`INSERT INTO v2.plan_versions (scope_id,goal_id,plan_id,revision,digest,body)
-    VALUES ($1,$2,$3,$4,$5,$6)`, [...keys, plan.revision, planDigest(plan), plan]);
+  const bytes = planBytes(plan);
+  await sql.query(`INSERT INTO v2.plan_versions (scope_id,goal_id,plan_id,revision,digest,body,canonical_bytes)
+    VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...keys, plan.revision, sha256(bytes), plan, plan.planning ? bytes : null]);
   await sql.query(`INSERT INTO v2.plan_tasks (scope_id,goal_id,plan_id,task_id)
     SELECT $1,$2,$3,unnest($4::text[])`, [...keys, plan.tasks.map(task => task.path.taskId)]);
 }
@@ -271,6 +273,7 @@ export class Commands {
       case 'publish_plan':
         if (!sameGoal(command.path, command.plan.path) || command.plan.scopeEpoch !== head.scope_epoch
             || command.plan.revision !== head.revision + 1 || head.plan_id !== null
+            || command.plan.planning?.parent
             || !sameSubject(command.plan.requestedBy, context.principal.subject)) return deny('invalid_plan_binding');
         await insertPlan(sql, command.plan);
         return { ...state, planId: command.plan.path.planId, admissionOpen: false, kind: 'goal_phase',
@@ -317,6 +320,11 @@ export class Commands {
             || replacement.path.planId !== result.decision.replacementPlanId
             || replacement.revision !== head.revision + 1 || replacement.scopeEpoch !== head.scope_epoch + 1) {
             return deny('replacement_plan_binding_mismatch');
+          }
+          if (replacement.planning) {
+            const parent = replacement.planning.parent;
+            if (!parent || parent.planId !== live.plan.path.planId || parent.revision !== live.plan.revision
+                || parent.digest !== planDigest(live.plan)) return deny('replacement_plan_binding_mismatch');
           }
           await insertPlan(sql, replacement);
         } else if (replacement || !samePlan(result.decision.path, live.plan.path)) return deny('invalid_neutral_replan');

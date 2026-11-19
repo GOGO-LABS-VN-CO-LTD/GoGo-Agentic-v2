@@ -20,12 +20,13 @@ import type { DeliveryAttempt, Event, Finding, Goal, PlanVersion, ReplanDecision
 import type { UsageLedgerRecord } from '../../src/contracts/usage.ts';
 import { ConnectionBroker, migrate, migrations, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
-import { Commands, deliverNext, workflowKey } from '../../src/persistence/commands.ts';
+import { Commands, deliverNext, loadPlan, lockGoal, workflowKey } from '../../src/persistence/commands.ts';
 import type { Command, CommandAuthority } from '../../src/persistence/commands.ts';
 import { ArtifactEncryption, BrainQueries, readArtifact } from '../../src/persistence/brain.ts';
 import { FileDenialJournal, Recovery } from '../../src/persistence/journal.ts';
 import type { Denial } from '../../src/persistence/journal.ts';
 import { Effects } from '../../src/persistence/effects.ts';
+import { assembleCandidates, revalidateCandidateEvidence } from '../../src/planning/candidates.ts';
 import { appendUsage } from '../../src/persistence/usage.ts';
 import { EMPTY_SCRATCH, GRAPH_VERSION } from '../../src/reasoning/graph.ts';
 import { checkpointRef, Checkpoint, LaunchArguments, ReasoningStore } from '../../src/reasoning/store.ts';
@@ -1554,6 +1555,87 @@ void test('PostgreSQL + pgvector persistence and restore', {
       assert.equal((await sql.query('SELECT * FROM v2.approvals WHERE (scope_id,goal_id)=($1,$2)', goalKey)).rowCount, 1);
       assert.deepEqual((await sql.query('SELECT plan_id,scope_epoch,admission_open FROM v2.goal_heads WHERE goal_id=$1', [path.goalId])).rows,
         [{ plan_id: replacementPath.planId, scope_epoch: String(epoch + 1), admission_open: false }]);
+    });
+  });
+
+  await t.test('V2-008 candidate bytes persist through current-plan load and Company grant revocation', async () => {
+    const label = 'g3-candidate';
+    const { path: target } = await seedOutboxGoal(label);
+    const keys = [scopeKey(gogo), target.goalId];
+    await provision(admin, async sql => {
+      for (const action of ['read', 'export'] as const) await storeGrant(sql, direct('g3-' + action, contexts.company, contexts.gogo, {
+        version: 1, capabilityId: 'g3-company-document', action, purpose: 'knowledge', exportAllowed: action === 'export',
+        resource: { scope: organization, kind: 'document', resourceId: 'document' },
+      }), contexts.company);
+    });
+    const { api, receipts } = contextFixture(broker, target, [organization], 'g3-');
+    const sources = [{ scope: organization, brain: 'brain', ref: evidence }];
+    const exported = await api.use(contexts.gogo, target, sources, 'export', t.signal, provenanceManifest);
+    const { candidate } = await assembleCandidates(contexts.gogo, {
+      ...pinnedDigests, path: target, revision: 2, scopeEpoch: epoch, membershipEpoch: epoch, runtimeDigestVersion: 2,
+      planIds: [label + '-plan'],
+      parent: null, author: { subject: goal.owner, servedModel: model }, approvalCapabilityId: plan.approvalCapabilityId,
+      pinnedModels: [model], skillDigests: [], riskFloor: 'low', requirements: { acceptance: [], contracts: [] },
+      ownerQuestions: [], evidence: sources, exported, rollback: 'Restore the prior backend contract',
+      repositories: [{ repositoryId: 'GoGo-BE', installationId: 'fixture-install', baseRevision: 'a'.repeat(40),
+        allowedPaths: ['src/'], riskFloor: 'low', actions: [], commands: [{ commandId: 'check', argv: ['npm', 'test'] }],
+        checks: [{ dod: { version: 1, dodId: 'backend-dod', assertion: 'Backend contract check exits zero',
+          verificationCheckId: 'backend-test-result', evidenceRequired: true }, commandId: 'check', requiredCommands: [],
+          owner: goal.owner, environmentId: goal.environmentId, acceptance: [] }] }],
+    }, { candidate: {
+      interpretation: 'Verify the backend contract', risk: 'low', riskNotes: [], estimate: { minutes: 5, costMicrodollars: 0 },
+      claims: [{ kind: 'assumption', statement: 'Backend contract matches prior release',
+        validationMethod: 'Run compatibility check against the previous release' }],
+      ownerQuestions: [], evidence: [evidence], tasks: [{ taskId: 'backend', title: 'Check backend contract',
+        repositoryId: 'GoGo-BE', risk: 'low', dependencies: [], allowedPaths: ['src/'], actions: [], commands: [],
+        checks: ['backend-dod'], evidence: [evidence], produces: [], consumes: [] }],
+    }, alternatives: [] }, api, t.signal);
+    const readHead = () => broker.run(contexts.gogo, control, sql => lockGoal(sql, target));
+    assert.equal((await readHead()).plan_id, null);
+
+    const planKeys = [...keys, candidate.plan.path.planId, candidate.plan.revision];
+    const insert = `INSERT INTO v2.plan_versions (scope_id,goal_id,plan_id,revision,digest,body,canonical_bytes)
+      VALUES ($1,$2,$3,$4,$5,$6,$7)`;
+    for (const [digest, canonical] of [[candidate.digest, null], [candidate.digest, candidate.canonicalBytes + ' '],
+      [sha256('{}'), '{}']] as const) {
+      await assert.rejects(provision(admin, async sql => { await sql.query(insert, [...planKeys, digest, candidate.plan, canonical]); }),
+        { code: '23514', constraint: 'candidate_canonical_bytes' });
+    }
+    const command = { ...publish, path: target, commandId: label + '-publish', eventId: label + '-published', plan: candidate.plan };
+    const commands = new Commands(broker);
+    const event = await commands.execute(contexts.gogo, command);
+    assert.deepEqual(await commands.execute(contexts.gogo, command), event);
+    const head = await readHead();
+    assert.equal(head.plan_id, candidate.plan.path.planId);
+    assert.equal(head.admission_open, false);
+    const reread = () => broker.run(contexts.gogo, control, async sql => {
+      const state = await loadPlan(sql, contexts.gogo, target, await lockGoal(sql, target));
+      const result = await sql.query('SELECT canonical_bytes,digest FROM v2.plan_versions WHERE (scope_id,goal_id) = ($1,$2)', keys);
+      assert.deepEqual(result.rows, [{ canonical_bytes: candidate.canonicalBytes, digest: candidate.digest }]);
+      assert.deepEqual(state.plan, candidate.plan);
+      assert.equal(planDigest(state.plan), candidate.digest);
+    });
+    await reread();
+    await revalidateCandidateEvidence(contexts.gogo, candidate, sources, api, t.signal);
+    await provision(admin, async sql => {
+      await sql.query('UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch+1 WHERE scope_id=$1 AND grant_id=$2',
+        [scopeKey(organization), 'g3-read']);
+    });
+    await assert.rejects(revalidateCandidateEvidence(contexts.gogo, candidate, sources, api, t.signal), /evidence_denied/);
+    assert.equal(receipts.at(-1)?.stage, 'citation');
+    await reread();
+  });
+
+  await t.test('V2-008 legacy plan keeps its original digest and requires no candidate bytes', async () => {
+    const saved = await seedOutbox('g3-legacy');
+    await broker.run(contexts.gogo, control, async sql => {
+      const head = await lockGoal(sql, saved.path);
+      const current = await loadPlan(sql, contexts.gogo, saved.path, head);
+      const result = await sql.query('SELECT canonical_bytes,digest FROM v2.plan_versions WHERE (scope_id,goal_id) = ($1,$2)',
+        [scopeKey(gogo), saved.path.goalId]);
+      assert.deepEqual(result.rows, [{ canonical_bytes: null, digest: canonicalDigest(saved.plan) }]);
+      assert.deepEqual(current.plan, saved.plan);
+      assert.equal(head.admission_open, false);
     });
   });
 

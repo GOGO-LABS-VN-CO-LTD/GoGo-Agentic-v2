@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { canonicalDigest, sha256 } from '../contracts/digests.ts';
+export { EvidenceManifestSchema as Manifest } from '../contracts/domain.ts';
 import { GrantRefSchema } from '../contracts/expansion.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
@@ -67,12 +68,6 @@ type Provenance = SourceObservation & { ref: ScopedEvidence['ref']; ownershipRoo
 export type Collected = { ref: ScopedEvidence['ref']; provenance: Provenance; bytes: Uint8Array };
 
 // Only this allowlisted projection goes into diagnostics. Locators and bodies remain in the scoped readout.
-export const Manifest = z.array(z.strictObject({
-  ref: EvidenceRefSchema, provenanceDigest: digest, kind: z.enum([
-    'source', 'architecture', 'acceptance', 'decision', 'input', 'contract', 'issue', 'file', 'pr', 'ci',
-  ]), collectedAt: timestamp, freshUntil: timestamp,
-})).max(64);
-
 export function provenanceManifest(items: readonly Collected[]) {
   return items.map(({ ref, provenance }) => ({
     ref, provenanceDigest: canonicalDigest(provenance), kind: provenance.origin.kind,

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
-import { QuestionSchema } from '../contracts/domain.ts';
+import { AssumptionSchema, QuestionSchema } from '../contracts/domain.ts';
 import type { Question } from '../contracts/domain.ts';
 import { EvidenceRefSchema, id, revision, SubjectSchema, text } from '../contracts/scope.ts';
 import type { TenantContext } from '../contracts/identity.ts';
@@ -12,7 +12,7 @@ export const MaterialUnknown = z.strictObject({ kind: z.literal('material_unknow
 const Claim = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('verified_fact'), statement: text, citation: EvidenceRefSchema,
     start: revision, end: revision }),
-  z.strictObject({ kind: z.literal('assumption'), statement: text, validationMethod: text }),
+  AssumptionSchema,
   MaterialUnknown,
 ]);
 export const Claims = z.array(Claim).max(32);
@@ -45,14 +45,24 @@ export const ContextRequirements = z.strictObject({
 });
 export type ContextRequirements = z.infer<typeof ContextRequirements>;
 
-export function contextUnknowns(evidence: readonly Collected[], raw: ContextRequirements) {
-  const requirements = ContextRequirements.parse(raw);
-  const acceptance = new Set(evidence.filter(item => item.provenance.origin.kind === 'acceptance').flatMap(item =>
-    Register.parse(parseBytes(item)).issues.flatMap(issue => issue.checkboxes.flatMap(box => box.assertions.map(assertion => assertion.id)))));
-  const contracts = evidence.filter(item => item.provenance.origin.kind === 'contract').map(item => ({
+export function contractEvidence(evidence: readonly Collected[]) {
+  return evidence.filter(item => item.provenance.origin.kind === 'contract').map(item => ({
     ...Contract.parse(parseBytes(item)),
     repositoryId: 'repositoryId' in item.provenance.origin ? item.provenance.origin.repositoryId : undefined,
+    ref: item.ref,
   }));
+}
+
+export function acceptanceEvidence(evidence: readonly Collected[]) {
+  return evidence.filter(item => item.provenance.origin.kind === 'acceptance').flatMap(item =>
+    Register.parse(parseBytes(item)).issues.flatMap(issue => issue.checkboxes.flatMap(box =>
+      box.assertions.map(({ id }) => ({ assertionId: id, ref: item.ref })))));
+}
+
+export function contextUnknowns(evidence: readonly Collected[], raw: ContextRequirements) {
+  const requirements = ContextRequirements.parse(raw);
+  const acceptance = new Set(acceptanceEvidence(evidence).map(item => item.assertionId));
+  const contracts = contractEvidence(evidence);
   const unknowns: z.infer<typeof MaterialUnknown>[] = [];
   for (const assertion of requirements.acceptance) {
     if (!acceptance.has(assertion)) unknowns.push({ kind: 'material_unknown', statement: `Missing AC ${assertion}`,

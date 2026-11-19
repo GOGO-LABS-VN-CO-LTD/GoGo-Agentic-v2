@@ -1,0 +1,183 @@
+import { spawn } from 'node:child_process';
+import { stat } from 'node:fs/promises';
+import { join } from 'node:path';
+import { z } from 'zod';
+import { cliArgs, LAUNCH_MS, MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, ROUTES } from '../reasoning/routes.ts';
+import type { Role } from '../reasoning/routes.ts';
+import type { EffectFenceToken } from '../persistence/effects.ts';
+import { exactPath } from './snapshot.ts';
+import type { Turn } from './slots.ts';
+
+type Result = { code: number | null; output: string; interrupted: boolean };
+export type DockerClient = (argv: readonly string[], options?: {
+  input?: string; signal?: AbortSignal; timeout?: number;
+}) => Promise<Result>;
+
+export function dockerClient(binary: string, socket: string): DockerClient {
+  if (!binary.startsWith('/') || !socket.startsWith('unix:///')) throw new Error('invalid_local_docker_endpoint');
+  return (argv, options = {}) => new Promise((resolve, reject) => {
+    const signal = AbortSignal.any([AbortSignal.timeout(options.timeout ?? 3500),
+      ...(options.signal ? [options.signal] : [])]);
+    signal.throwIfAborted();
+    const child = spawn(binary, [...argv], { env: { PATH: '/usr/bin:/bin', DOCKER_HOST: socket },
+      stdio: ['pipe', 'pipe', 'pipe'] });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let interrupted = false;
+    const stop = () => {
+      interrupted = true;
+      // Use the child handle. Docker teardown separately verifies the container identity.
+      child.kill('SIGKILL');
+    };
+    signal.addEventListener('abort', stop, { once: true });
+    if (signal.aborted) stop();
+    child.once('error', reject);
+    child.stdin.on('error', () => {});
+    const read = (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > MAX_OUTPUT_BYTES) stop();
+    };
+    child.stderr.on('data', read);
+    child.stdout.on('data', (chunk: Buffer) => {
+      read(chunk);
+      if (!interrupted) chunks.push(chunk);
+    });
+    child.once('close', code => {
+      signal.removeEventListener('abort', stop);
+      resolve({ code, interrupted, output: Buffer.concat(chunks).toString('utf8') });
+    });
+    child.stdin.end(options.input);
+  });
+}
+
+const imageId = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+const containerId = z.string().regex(/^[a-f0-9]{64}$/);
+const configuredImage = z.union([imageId, z.string().regex(/^[\w./:-]+:[\w.-]+@sha256:[a-f0-9]{64}$/)]);
+const controls = ['--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--cpus=1', '--memory=512m',
+  '--pids-limit=64', '--ulimit=nofile=256:256', '--log-driver=none', '--pull=never'];
+const entry = '/opt/agent/container-entry.ts';
+const inspectSchema = z.array(z.object({
+  Id: containerId, Image: imageId, Name: z.string(), Config: z.object({ Labels: z.record(z.string(), z.string()).nullable(), Cmd: z.array(z.string()).nullable() }),
+  Mounts: z.array(z.object({ Type: z.string(), Destination: z.string(), Name: z.string().optional(), RW: z.boolean() })),
+  State: z.object({ Running: z.boolean(), ExitCode: z.int(), OOMKilled: z.boolean() }),
+})).length(1);
+
+function successful(result: Result) {
+  if (result.code !== 0 || result.interrupted) throw new Error('docker_unavailable');
+  return result.output.trim();
+}
+
+export type PreparedLaunch = {
+  start(token: EffectFenceToken, signal: AbortSignal): Promise<{ code: number; output: string }>;
+  cleanup(): Promise<boolean>;
+  didStart(): boolean;
+};
+
+export class DockerLauncher {
+  constructor(private readonly docker: DockerClient, private readonly config: {
+    image: string; egressImage: string; operatorHome: string; daemonId: string;
+    egressPrefix: string;
+  }) {}
+
+  async #daemon() {
+    if (successful(await this.docker(['info', '--format', '{{.ID}}'])) !== this.config.daemonId || !this.config.daemonId) {
+      throw new Error('unexpected_docker_daemon');
+    }
+  }
+
+  async #image(ref: string) {
+    return imageId.parse(successful(await this.docker(['image', 'inspect', '--format', '{{.Id}}', configuredImage.parse(ref)])));
+  }
+
+  async #inspect(reference: string) {
+    const json = successful(await this.docker(['container', 'inspect', reference]));
+    return inspectSchema.parse(JSON.parse(json))[0];
+  }
+
+  async prepare(turn: Turn, role: Role, treeInput: string, prompt: string): Promise<PreparedLaunch> {
+    const { provider } = ROUTES[role];
+    if (turn.provider !== provider || Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) throw new Error('invalid_agent_input');
+    const name = `v2-node-${turn.nonce}`;
+    const sidecar = `${z.string().regex(/^[a-z][a-z0-9-]{2,40}$/).parse(this.config.egressPrefix)}-${provider}`;
+    const tree = await exactPath(treeInput);
+    const home = await exactPath(this.config.operatorHome);
+    const file = await exactPath(join(home, provider === 'codex' ? '.codex/auth.json' : '.claude/.credentials.json'));
+    const auth = await stat(file);
+    if (!auth.isFile() || auth.uid === 0 || (auth.mode & 0o077) || auth.size < 1) throw new Error('unsafe_provider_login');
+    await this.#daemon();
+    const [image, proxyImage, proxy] = await Promise.all([this.#image(this.config.image), this.#image(this.config.egressImage),
+      this.#inspect(sidecar)]);
+    if (proxy?.Image !== proxyImage || !proxy.State.Running || proxy.Config.Labels?.['gogo.v2.egress'] !== provider
+        || proxy.Config.Cmd?.join(' ') !== 'proxy ' + provider || proxy.Mounts.length !== 1
+        || !proxy.Mounts.some(mount => mount.Type === 'volume' && mount.Destination === '/run/egress'
+          && mount.Name === sidecar && mount.RW)) {
+      throw new Error('unverified_provider_egress');
+    }
+    successful(await this.docker(['exec', proxy.Id, 'node', '--experimental-strip-types', entry, 'probe']));
+    const scratch = `rw,nosuid,nodev,noexec,uid=${auth.uid},gid=${auth.gid},mode=0700,size=32m`;
+    const argv = ['run', '--interactive', '--name', name, '--label', `gogo.v2.turn=${turn.nonce}`,
+      ...controls, '--network=none', '--user', `${auth.uid}:${auth.gid}`, '--workdir=/repo',
+      '--tmpfs', `/scratch:${scratch}`, '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=16m',
+      '--mount', `type=bind,src=${tree},dst=/repo,readonly`,
+      '--mount', `type=bind,src=${file},dst=/provider-auth,readonly`,
+      '--mount', `type=volume,src=${sidecar},dst=/run/egress,readonly,volume-nocopy`,
+      image, provider, ...cliArgs(role)];
+    let started = false;
+    let client: Promise<Result> | undefined;
+    let identity: string | undefined;
+    let clean = false;
+    let uncertain = false;
+    const confirmRemoval = async (id: string) => {
+      await this.#daemon();
+      successful(await this.docker(['container', 'rm', '--force', id]));
+      return successful(await this.docker(['container', 'ls', '-aq', '--no-trunc', '--filter', `id=${id}`])) === '';
+    };
+    return {
+      start: (token, signal) => {
+        if (started) throw new Error('agent_already_started');
+        signal.throwIfAborted();
+        started = true;
+        client = this.docker([...argv.slice(0, 6), '--label', `gogo.v2.attempt=${token.attemptId}`, ...argv.slice(6)],
+          { input: prompt, signal, timeout: LAUNCH_MS });
+        return (async () => {
+          const result = await client;
+          if (result.interrupted || result.code === null || [125, 126, 127].includes(result.code)) {
+            uncertain = true;
+            throw new Error('docker_client_lost');
+          }
+          await this.#daemon();
+          const observed = await this.#inspect(name);
+          if (!observed || observed.Name !== '/' + name || observed.Image !== image
+              || observed.Config.Labels?.['gogo.v2.turn'] !== turn.nonce
+              || observed.Config.Labels?.['gogo.v2.attempt'] !== token.attemptId
+              || observed.State.Running || observed.State.ExitCode !== result.code) throw new Error('unverified_container_identity');
+          identity = observed.Id;
+          clean = await confirmRemoval(identity);
+          if (observed.State.OOMKilled || result.code >= 124) {
+            uncertain = true;
+            throw new Error('agent_watchdog_or_removal');
+          }
+          if (!clean) throw new Error('agent_watchdog_or_removal');
+          return { code: result.code, output: result.output };
+        })();
+      },
+      didStart: () => started,
+      cleanup: async () => {
+        if (!started) return true;
+        if (uncertain) return false;
+        if (clean) return true;
+        // On lost transport the daemon may finish a delayed create after an empty lookup.
+        // Only an exact verified identity from the completed attach can release this turn.
+        if (!identity) return false;
+        try { return await confirmRemoval(identity); }
+        catch { return false; }
+      },
+    };
+  }
+}
+
+export function egressArguments(name: string, provider: 'codex' | 'claude', image: string) {
+  if (!/^[a-z][a-z0-9-]{2,40}-(codex|claude)$/.test(name) || !name.endsWith('-' + provider)) throw new Error('invalid_egress_name');
+  return ['run', '--detach', '--name', name, ...controls, '--label', `gogo.v2.egress=${provider}`,
+    '--mount', `type=volume,src=${name},dst=/run/egress`, configuredImage.parse(image), 'proxy', provider];
+}

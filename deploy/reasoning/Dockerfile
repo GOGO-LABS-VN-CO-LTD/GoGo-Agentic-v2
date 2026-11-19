@@ -1,0 +1,26 @@
+ARG NODE_BASE
+FROM ${NODE_BASE} AS egress
+RUN addgroup -g 10001 agent && adduser -D -u 10001 -G agent agent \
+ && mkdir -p /run/egress && chown 10001:10001 /run/egress
+COPY src/launcher/pins.ts src/launcher/egress.ts src/launcher/container-entry.ts /opt/agent/
+USER 10001:10001
+ENTRYPOINT ["node", "--disable-warning=ExperimentalWarning", "--experimental-strip-types", "/opt/agent/container-entry.ts"]
+
+FROM egress AS agent
+ARG CODEX_CLI
+ARG CLAUDE_CLI
+USER root
+RUN node --experimental-strip-types --input-type=module -e 'import { CODEX_CLI, CLAUDE_CLI } from "/opt/agent/pins.ts"; if (process.env.CODEX_CLI !== CODEX_CLI || process.env.CLAUDE_CLI !== CLAUDE_CLI) throw new Error("agent_cli_pin_mismatch");' \
+ && apk add --no-cache tini coreutils git ripgrep ca-certificates libgcc libstdc++ gcompat \
+ && npm install --global --no-audit --no-fund "@openai/codex@${CODEX_CLI}" "@anthropic-ai/claude-code@${CLAUDE_CLI}" \
+ && mkdir -p /repo
+ENV DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_TELEMETRY=1 \
+ DISABLE_ERROR_REPORTING=1 DO_NOT_TRACK=1 CODEX_DISABLE_TELEMETRY=1 OTEL_SDK_DISABLED=true
+USER 10001:10001
+WORKDIR /repo
+ENTRYPOINT ["/sbin/tini", "--", "node", "--disable-warning=ExperimentalWarning", "--experimental-strip-types", "/opt/agent/container-entry.ts", "agent"]
+
+FROM egress AS stub
+COPY src/launcher/egress.ts src/launcher/pins.ts /src/launcher/
+COPY test/reasoning/stub-agent.ts /test/reasoning/
+ENTRYPOINT ["node", "--disable-warning=ExperimentalWarning", "--experimental-strip-types", "/test/reasoning/stub-agent.ts"]

@@ -13,13 +13,14 @@ export const cursorSchema = z.strictObject({ sequence: revision, token: digest.n
 export const goalRefSchema = z.strictObject({ goal: digest, lineage: z.uuid() });
 export const anchorSchema = z.strictObject({ ref: goalRefSchema, cursor: cursorSchema });
 export const waitRefSchema = z.strictObject({
-  kind: z.enum(['question', 'handoff', 'approval', 'timer']), digest, epoch: revision, deadlineMs: revision,
+  kind: z.enum(['question', 'handoff', 'approval', 'timer']), digest, epoch: revision, deadlineMs: revision, recipientDigest: digest.optional(),
 });
 const simpleKinds = z.enum(['create', 'plan', 'approve', 'admitted', 'reject', 'material_replan', 'other',
-  'start_reasoning', 'stop', 'cancel', 'resume', 'finish_cancel', 'critique', 'verify', 'complete', 'stall']);
+  'start_reasoning', 'start_approved_reasoning', 'stop', 'cancel', 'resume', 'finish_cancel', 'critique', 'verify', 'complete', 'stall']);
 const controlSchema = z.union([
   z.strictObject({ kind: simpleKinds }),
   z.strictObject({ kind: z.literal('reasoned'), wait: waitRefSchema.nullable() }),
+  z.strictObject({ kind: z.literal('reassign_handoff'), digest, epoch: revision, recipientDigest: digest }),
   z.strictObject({ kind: z.enum(['answer', 'expire']), digest, epoch: revision }),
 ]);
 const pendingSchema = z.strictObject({ kind: z.literal('event'), sequence: revision, fingerprint: digest, control: controlSchema });
@@ -45,9 +46,12 @@ export function project(event: Event, record: unknown): Pending {
     case 'reasoned': {
       const { wait } = saved;
       control = { kind: saved.kind, wait: wait ? { kind: wait.kind, digest: waitDigest(wait.reference),
-        epoch: wait.epoch, deadlineMs: Date.parse(wait.deadline) } : null };
+        epoch: wait.epoch, deadlineMs: Date.parse(wait.deadline), ...(wait.recipientDigest ? { recipientDigest: wait.recipientDigest } : {}) } : null };
       break;
     }
+    case 'reassign_handoff':
+      control = { kind: saved.kind, digest: waitDigest(saved.wait), epoch: saved.epoch, recipientDigest: saved.recipientDigest };
+      break;
     case 'answer':
     case 'expire':
       control = { kind: saved.kind, digest: waitDigest(saved.wait), epoch: saved.epoch };

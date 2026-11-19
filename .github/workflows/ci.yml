@@ -117,3 +117,10 @@ jobs:
           grep -Eq '^ok [0-9]+ - Workflow behavior on the pinned Temporal server$' temporal-integration.log
           grep -Eq '^# skipped 0$' temporal-integration.log
           grep -Eq '^# todo 0$' temporal-integration.log
+      - name: Supervised read-only launcher integration (${{ env.CANDIDATE_SHA }})
+        run: |
+          set -o pipefail
+          npm run test:launcher:it 2>&1 | tee launcher-integration.log
+          grep -Eq '^ok [0-9]+ - LangGraph and Docker launcher isolation, fairness and quarantine$' launcher-integration.log
+          grep -Eq '^# skipped 0$' launcher-integration.log
+          grep -Eq '^# todo 0$' launcher-integration.log

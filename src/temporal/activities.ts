@@ -9,7 +9,7 @@ import type { Anchor, ControlActivities, ReasoningActivities } from './workflows
 type Outcome = Extract<WorkerControl, { kind: 'reasoned' }>;
 export type RunReasoning = (input: {
   path: GoalPath; commandId: string; expectedRevision: number; signal: AbortSignal; progress(): void;
-}) => Promise<Outcome>;
+}) => Promise<Outcome | 'queued'>;
 
 async function bounded<T>(work: () => Promise<T>): Promise<T> {
   try {
@@ -42,11 +42,13 @@ export function reasoningActivities(order: GoalOrder, run: RunReasoning): Reason
         const signal = Context.current().cancellationSignal;
         const commandId = `${input.ref.goal}/${input.cursor.sequence}`;
         signal.throwIfAborted();
-        const result = WorkerControlSchema.parse(await run({
+        const response = await run({
           path: claim.path, commandId, expectedRevision: input.cursor.sequence, signal,
           progress: () => { heartbeat(); signal.throwIfAborted(); },
-        }));
+        });
         signal.throwIfAborted();
+        if (response === 'queued') return order.defer(input);
+        const result = WorkerControlSchema.parse(response);
         if (result.kind !== 'reasoned') throw new Error('invalid_reasoning_result');
         return order.finish(input, claim.path, result);
       });

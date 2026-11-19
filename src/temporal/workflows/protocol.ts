@@ -3,12 +3,13 @@ import type { Goal } from '../../contracts/domain.ts';
 
 export type Cursor = { sequence: number; token: string | null };
 export type GoalRef = { goal: string; lineage: string };
-export type WaitRef = { kind: 'question' | 'handoff' | 'approval' | 'timer'; digest: string; epoch: number; deadlineMs: number };
+export type WaitRef = { kind: 'question' | 'handoff' | 'approval' | 'timer'; digest: string; epoch: number; deadlineMs: number; recipientDigest?: string | undefined };
 export type Control =
   | { kind: 'reasoned'; wait: WaitRef | null }
+  | { kind: 'reassign_handoff'; digest: string; epoch: number; recipientDigest: string }
   | { kind: 'answer' | 'expire'; digest: string; epoch: number }
   | { kind: 'create' | 'plan' | 'approve' | 'admitted' | 'reject' | 'material_replan' | 'other'
-      | 'start_reasoning' | 'stop' | 'cancel' | 'resume' | 'finish_cancel' | 'critique' | 'verify' | 'complete' | 'stall' };
+      | 'start_reasoning' | 'start_approved_reasoning' | 'stop' | 'cancel' | 'resume' | 'finish_cancel' | 'critique' | 'verify' | 'complete' | 'stall' };
 
 export type Pending = { kind: 'event'; sequence: number; fingerprint: string; control: Control };
 export type Poll = Pending | { kind: 'idle' } | { kind: 'fenced' };
@@ -21,6 +22,7 @@ export type Snapshot = {
   wait: WaitRef | null;
   admission: boolean;
   reasoning: boolean;
+  approvedReasoning?: boolean;
   pausedFrom: Goal['phase'] | null;
   fence: boolean;
   pending: Pending | null;
@@ -71,15 +73,25 @@ function propose(state: Snapshot, control: Control): Snapshot {
     case 'start_reasoning':
       return phase === 'intake' || phase === 'replanning' || phase === 'planning'
         ? { ...state, phase: 'reasoning', reasoning: true } : state;
+    case 'start_approved_reasoning':
+      return phase === 'executing' ? { ...state, reasoning: true, approvedReasoning: true } : state;
     case 'reasoned':
+      if (phase === 'executing' && state.approvedReasoning && state.reasoning) {
+        return { ...state, phase: control.wait ? 'waiting_input' : 'executing', wait: control.wait,
+          reasoning: false, approvedReasoning: Boolean(control.wait) };
+      }
       return phase === 'reasoning'
         ? { ...state, phase: control.wait ? 'waiting_input' : 'planning', wait: control.wait, reasoning: false } : state;
+    case 'reassign_handoff':
+      if (phase !== 'waiting_input' || state.wait?.kind !== 'handoff' || state.wait.digest !== control.digest
+          || state.wait.epoch !== control.epoch) return state;
+      return { ...state, wait: { ...state.wait, epoch: control.epoch + 1, recipientDigest: control.recipientDigest } };
     case 'answer':
     case 'expire':
       if (phase !== 'waiting_input' || state.wait?.digest !== control.digest || state.wait.epoch !== control.epoch) return state;
       return control.kind === 'answer'
-        ? { ...state, phase: 'reasoning', wait: null, reasoning: true }
-        : { ...state, phase: 'paused', wait: null, pausedFrom: 'reasoning' };
+        ? { ...state, phase: state.approvedReasoning ? 'executing' : 'reasoning', wait: null, reasoning: true }
+        : { ...state, phase: 'paused', wait: null, approvedReasoning: false, pausedFrom: state.approvedReasoning ? 'executing' : 'reasoning' };
     case 'plan':
       return phase === 'intake' || phase === 'planning' || phase === 'critiquing' || phase === 'replanning'
         ? { ...state, phase: 'awaiting_approval', wait: null, admission: false } : state;
@@ -92,7 +104,7 @@ function propose(state: Snapshot, control: Control): Snapshot {
     case 'material_replan':
       if (phase === 'cancelling') return state;
       if (phase === 'paused') return { ...state, wait: null, pausedFrom: 'replanning', admission: false };
-      return { ...state, phase: 'replanning', wait: null, admission: false, reasoning: false };
+      return { ...state, phase: 'replanning', wait: null, approvedReasoning: false, admission: false, reasoning: false };
     case 'stop':
     case 'stall':
       return phase === 'paused' || phase === 'cancelling' ? state : {
@@ -112,7 +124,7 @@ function propose(state: Snapshot, control: Control): Snapshot {
     case 'critique':
       return phase === 'planning' ? { ...state, phase: 'critiquing' } : state;
     case 'verify':
-      return phase === 'executing' ? { ...state, phase: 'verifying' } : state;
+      return phase === 'executing' ? { ...state, phase: 'verifying', reasoning: false } : state;
     case 'complete':
       return phase === 'verifying' ? { ...state, phase: 'completed' } : state;
   }

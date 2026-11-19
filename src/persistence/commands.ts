@@ -52,6 +52,8 @@ export type CommandAuthority = {
     decrypt: ArtifactDecryptor;
   }>;
   bindAnswer?(context: TenantContext, path: GoalPath, control: Extract<OwnerControl, { kind: 'answer' }>): Promise<boolean>;
+  bindHandoffReassignment?(context: TenantContext, path: GoalPath,
+    control: Extract<OwnerControl, { kind: 'reassign_handoff' }>): Promise<boolean>;
   reconcileAdmission?(context: TenantContext, path: GoalPath, live: PlanAuthority): Promise<boolean>;
   reconcileLifecycle?(context: TenantContext, path: GoalPath, control: Extract<OwnerControl, {
     kind: 'resume' | 'finish_cancel' | 'complete'
@@ -72,7 +74,7 @@ const HeadSchema = z.object({
   workflow_approval_requested: z.boolean().default(false),
   workflow_wake_sequence: z.coerce.number().pipe(revision).default(0),
   workflow_wait: z.strictObject({
-    kind: z.enum(['question', 'handoff', 'approval', 'timer']), digest, epoch: revision, deadlineMs: revision,
+    kind: z.enum(['question', 'handoff', 'approval', 'timer']), digest, epoch: revision, deadlineMs: revision, recipientDigest: digest.optional(),
   }).nullish(),
 });
 
@@ -172,11 +174,12 @@ export class Commands {
     requireContext(context, path.scope, context.scopeEpoch);
     return this.broker.run(context, { purpose: 'command', action: 'read' }, async sql => {
       const head = await lockGoal(sql, path);
-      if (context.channel !== 'worker' || head.workflow_fenced || head.workflow_phase !== 'reasoning'
+      if (context.channel !== 'worker' || head.workflow_fenced || !['reasoning', 'executing'].includes(head.workflow_phase ?? '')
+          || (head.workflow_phase === 'executing' && !head.admission_open)
           || head.workflow_lineage !== proof.lineage || head.workflow_sequence < proof.sequence) return false;
       const keys = [...goalKey(path), proof.sequence];
       const source = await sql.query(`SELECT 1 FROM v2.workflow_steps WHERE scope_id=$1 AND goal_id=$2
-        AND sequence=$3 AND lineage=$4 AND token=$5 AND phase='reasoning'`, [...keys, proof.lineage, proof.token]);
+        AND sequence=$3 AND lineage=$4 AND token=$5 AND phase IN ('reasoning','executing')`, [...keys, proof.lineage, proof.token]);
       if (source.rowCount !== 1) return false;
       // A segment can persist G1 checkpoints and usage on its own turn. Plan,
       // wait, approval and stop changes supersede the segment.
@@ -368,21 +371,34 @@ export class Commands {
       case 'goal_control': {
         const control = command.control;
         const owner = OwnerControlSchema.safeParse(control).success;
-        if (owner) {
+        if (owner && !(control.kind === 'answer' && head.workflow_wait?.kind === 'handoff'
+            && head.workflow_wait.recipientDigest)) {
           const goal = await sql.query('SELECT owner_id,owner_actor FROM v2.goals WHERE scope_id=$1 AND goal_id=$2', keys);
           if (context.principal.role !== 'owner' || context.channel === 'worker'
               || goal.rows[0]?.owner_id !== context.principal.subject.principalId
               || goal.rows[0]?.owner_actor !== context.principal.subject.actorId) return deny('goal_owner_required');
-        } else if (context.channel !== 'worker' || !proof
-            || (control.kind === 'reasoned' ? !finishingReasoning : !currentOrder(head, proof))) {
+        } else if (!owner && (context.channel !== 'worker' || !proof
+            || (control.kind === 'reasoned' ? !finishingReasoning : !currentOrder(head, proof)))) {
           return deny('workflow_order_required');
         }
-        if (control.kind === 'answer' || control.kind === 'expire') {
+        if (control.kind === 'start_approved_reasoning' && (head.workflow_phase !== 'executing' || !head.admission_open
+            || head.sequence !== head.workflow_sequence || head.workflow_needs_reconciliation
+            || (await sql.query("SELECT 1 FROM v2.reasoning_segments WHERE scope_id=$1 AND goal_id=$2 AND status='running'", keys)).rowCount)) {
+          return deny('approved_reasoning_unavailable');
+        }
+        if (control.kind === 'answer' || control.kind === 'expire' || control.kind === 'reassign_handoff') {
           const wait = head.workflow_wait;
           if (head.workflow_phase !== 'waiting_input' || head.sequence !== head.workflow_sequence || wait?.digest !== canonicalDigest(control.wait)
               || wait.epoch !== control.epoch) return deny('stale_goal_wait');
           const now = Date.parse(await databaseTime(sql));
+          if (control.kind === 'reassign_handoff') {
+            const reassign = this.authority?.bindHandoffReassignment?.bind(this.authority);
+            if (wait.kind !== 'handoff' || !wait.recipientDigest || now >= wait.deadlineMs || !reassign
+                || !await transactionIO(() => reassign(context, command.path, control))) return deny('invalid_handoff_reassignment');
+          }
           if (control.kind === 'answer') {
+            if (wait.kind === 'handoff' && wait.recipientDigest
+                && canonicalDigest(context.principal.subject) !== wait.recipientDigest) return deny('stale_handoff_recipient');
             if (now >= wait.deadlineMs) return deny('expired_goal_wait');
             const bindAnswer = this.authority?.bindAnswer?.bind(this.authority);
             if (!bindAnswer || !await transactionIO(() => bindAnswer(context, command.path, control))) return deny('goal_answer_unavailable');

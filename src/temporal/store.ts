@@ -130,7 +130,7 @@ export class GoalOrder {
         [...goalKey(path), proof.sequence])).rows;
         const record = LifecycleRecordSchema.safeParse(rows[0]?.workflow_control);
         if (!wait || !record.success || record.data.kind !== 'reasoned' || !record.data.wait
-          || wait.epoch !== record.data.wait.epoch || wait.digest !== waitDigest(record.data.wait.reference)) return null;
+          || wait.epoch < record.data.wait.epoch || wait.digest !== waitDigest(record.data.wait.reference)) return null;
         return { ...fields, kind: 'goal_control', control: { kind: 'expire', wait: record.data.wait.reference, epoch: wait.epoch } };
       }
       const row = (await sql.query(`SELECT body FROM v2.approvals WHERE scope_id=$1 AND goal_id=$2 AND plan_id=$3
@@ -162,7 +162,14 @@ export class GoalOrder {
     const anchor = anchorSchema.parse(input);
     return this.#run<Claim>(anchor.ref, async (sql, path, head) => {
       const proof = lockedProof(anchor);
-      if (!currentOrder(head, proof) || head.workflow_phase !== 'reasoning') return { status: 'superseded' };
+      if (!currentOrder(head, proof)) return { status: 'superseded' };
+      if (head.workflow_phase !== 'reasoning') {
+        if (head.workflow_phase !== 'executing' || !head.admission_open) return { status: 'superseded' };
+        const trigger = await sql.query(`SELECT 1 FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2
+          AND sequence=$3 AND workflow_control->>'kind' IN ('start_approved_reasoning','answer')`,
+        [...goalKey(path), proof.sequence]);
+        if (trigger.rowCount !== 1) return { status: 'superseded' };
+      }
       const keys = [...goalKey(path), proof.sequence];
       const inserted = await sql.query(`INSERT INTO v2.reasoning_segments VALUES ($1,$2,$3,'running')
         ON CONFLICT DO NOTHING`, keys);
@@ -172,6 +179,15 @@ export class GoalOrder {
         ORDER BY (status='running') DESC LIMIT 1`, keys)).rows[0];
       return { status: existing?.status === 'running' ? 'uncertain' : existing ? 'superseded' : 'busy' };
     }, () => ({ status: 'superseded' }));
+  }
+
+  async defer(input: Anchor): Promise<'queued' | 'superseded'> {
+    return this.#run<'queued' | 'superseded'>(input.ref, async (sql, path) => {
+      const deleted = await sql.query(`DELETE FROM v2.reasoning_segments
+        WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3 AND status='running'`,
+      [...goalKey(path), input.cursor.sequence]);
+      return deleted.rowCount === 1 ? 'queued' : 'superseded';
+    }, () => 'superseded');
   }
 
   async finish(input: Anchor, path: GoalPath, control: Reasoned): ReturnType<ReasoningActivities['reason']> {

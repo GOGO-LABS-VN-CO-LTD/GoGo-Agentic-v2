@@ -1,0 +1,9 @@
+export const NODE_BASE = 'node:22.22.2-alpine@sha256:8ea2348b068a9544dae7317b4f3aafcdc032df1647bb7d768a05a5cad1a7683f';
+export const CODEX_CLI = '0.167.2';
+export const CLAUDE_CLI = '2.1.328';
+
+export const PROVIDER_HOSTS = {
+  codex: ['chatgpt.com', 'auth.openai.com', 'api.openai.com'],
+  claude: ['api.anthropic.com'],
+} as const;
+export type Provider = keyof typeof PROVIDER_HOSTS;

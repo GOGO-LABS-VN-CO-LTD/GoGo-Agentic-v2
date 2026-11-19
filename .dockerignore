@@ -1,0 +1,12 @@
+**
+!deploy/
+!deploy/reasoning/
+!deploy/reasoning/Dockerfile
+!src/
+!src/launcher/
+!src/launcher/pins.ts
+!src/launcher/egress.ts
+!src/launcher/container-entry.ts
+!test/
+!test/reasoning/
+!test/reasoning/stub-agent.ts

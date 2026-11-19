@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { z } from 'zod';
+import type { Product } from '../../src/contracts/scope.ts';
 import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import { DockerLauncher } from '../../src/launcher/docker.ts';
 import type { DockerClient } from '../../src/launcher/docker.ts';
@@ -47,6 +48,7 @@ function launcherFixture(home: string, start: (input: string) => Promise<number>
         assert.ok(key && label);
         labels[key] = label;
       }
+      const attemptId = labels['gogo.v2.attempt'] ?? assert.fail('attempt label missing');
       exit = await start(item.text);
       runs.set(name, { code: exit, labels });
       output = [
@@ -55,7 +57,7 @@ function launcherFixture(home: string, start: (input: string) => Promise<number>
             { kind: 'verified_fact', statement: item.text, citation: item.ref, start: 0, end: Buffer.byteLength(item.text) },
           ],
         }) } },
-        { type: 'turn.completed', model: modelName, request_id: `fixture-call-${launched.length}`, usage: { input_tokens: 12, output_tokens: 3 } },
+        { type: 'turn.completed', model: modelName, request_id: `fixture-call-${attemptId}`, usage: { input_tokens: 12, output_tokens: 3 } },
       ].map(value => JSON.stringify(value)).join('\n');
       if (omitReceipt) output = '';
     }
@@ -75,9 +77,7 @@ function launcherFixture(home: string, start: (input: string) => Promise<number>
   }) };
 }
 
-export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, broker: ConnectionBroker) {
-  const bindingsA = await seedReasoningScope(admin, gogo);
-  const bindingsB = await seedReasoningScope(admin, productB);
+async function launcherEnvironment(t: TestContext) {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'g2-launcher-')));
   const root = join(home, 'snapshots');
   await mkdir(root);
@@ -88,13 +88,32 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     slots.close();
     await rm(home, { recursive: true, force: true });
   });
-  // The main persistence suite uses a separate window. End it before opening this series.
-  await closeWindow(admin, gogo, 'rls-window');
-  await openWindow(admin, gogo, 'g2-window');
+  return { home, root, slots };
+}
 
-  await t.test('G2-02 pre-plan Owner turn uses the physical start fence without opening plan admission', async () => {
-    const fixture = await reasoningFixture(admin, broker, bindingsA, 'g2-preplan');
+export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, broker: ConnectionBroker) {
+  const bindingsA = await seedReasoningScope(admin, gogo);
+  const bindingsB = await seedReasoningScope(admin, productB);
+  const caseFixture = async (t: TestContext, bindings: typeof bindingsA, goalId: string, options?: Parameters<typeof reasoningFixture>[4]) => {
+    const fixture = await reasoningFixture(admin, broker, bindings, goalId, options);
+    // Retire this stub's remaining claim after the assertions. A running claim blocks every Goal in the database.
+    t.after(() => withConnection(admin, async sql => {
+      await sql.query(`UPDATE v2.reasoning_segments SET status='reconciled'
+        WHERE (scope_id,goal_id)=($1,$2) AND status='running'`, fixture.keys);
+    }));
+    return fixture;
+  };
+  const openCaseWindow = async (t: TestContext, { scope, window }: { scope: Product; window: string }) => {
+    // The database excludes overlapping windows even across products.
+    await openWindow(admin, scope, window);
+    t.after(() => closeWindow(admin, scope, window));
+  };
+
+  await t.test('G2-02 pre-plan Owner turn uses the physical start fence without opening plan admission', async t => {
+    const { home, root, slots } = await launcherEnvironment(t);
+    const fixture = await caseFixture(t, bindingsA, 'g2-preplan');
     const turn = await fixture.begin();
+    await openCaseWindow(t, fixture);
     const { launcher, launched } = launcherFixture(home, async () => {
       assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: [] });
       return 0;
@@ -107,8 +126,8 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     assert.deepEqual(head.rows, [{ plan_id: null, admission_open: false }]);
   });
 
-  await t.test('G2-04 an accepted answer reauthorizes after stop and resume and keeps its trigger', async () => {
-    const fixture = await reasoningFixture(admin, broker, bindingsA, 'g2-answer', { approved: true });
+  await t.test('G2-04 an accepted answer reauthorizes after stop and resume and keeps its trigger', async t => {
+    const fixture = await caseFixture(t, bindingsA, 'g2-answer', { approved: true });
     await fixture.begin();
     assert.equal((await fixture.order.claim(fixture.anchor())).status, 'ready');
     const wait = { kind: 'question', reference: evidence, epoch: 5, deadline: new Date(Date.now() + 60_000).toISOString() } as const;
@@ -133,18 +152,22 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     await fixture.order.defer(claimed);
   });
 
-  await t.test('G2-05 projected usage preserves the approved trigger and stop supersedes it', async () => {
-    const fixture = await reasoningFixture(admin, broker, bindingsA, 'g2-usage', { approved: true });
-    await fixture.begin();
+  await t.test('G2-05 projected usage preserves the approved trigger and stop supersedes it', async t => {
+    const { home, root, slots } = await launcherEnvironment(t);
+    const fixture = await caseFixture(t, bindingsA, 'g2-usage', { approved: true });
+    const turn = await fixture.begin();
+    await openCaseWindow(t, fixture);
     const trigger = fixture.anchor().cursor;
     await fixture.appendPlanningUsage(trigger.sequence);
     await fixture.project();
     const claimed = { ...fixture.anchor(), trigger };
     assert.equal(claimed.cursor.sequence, trigger.sequence + 1);
+    const pending = await fixture.store.load(fixture.path, trigger.sequence, false);
+    assert.equal(pending?.invocation.invocationId, turn.invocation.invocationId);
     const { launcher } = launcherFixture(home, () => Promise.resolve(0));
     assert.equal(await fixture.run(await fixture.runtime(launcher, slots, root), claimed), 'complete');
 
-    const stopped = await reasoningFixture(admin, broker, bindingsA, 'g2-stop', { approved: true });
+    const stopped = await caseFixture(t, bindingsA, 'g2-stop', { approved: true });
     await stopped.begin();
     const stoppedTrigger = stopped.anchor().cursor;
     await stopped.execute({ ...fields(stopped.path, 'stop', stoppedTrigger.sequence), kind: 'goal_control', control: { kind: 'stop' } });
@@ -152,21 +175,27 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     assert.equal((await stopped.order.claim({ ...stopped.anchor(), trigger: stoppedTrigger })).status, 'superseded');
   });
 
-  await t.test('G2-07 another approved and enabled read tool cannot start the CLI launcher', async () => {
-    const fixture = await reasoningFixture(admin, broker, bindingsA, 'g2-tool', { approved: true, wrongTool: true });
+  await t.test('G2-07 another approved and enabled read tool cannot start the CLI launcher', async t => {
+    const { home, root, slots } = await launcherEnvironment(t);
+    const fixture = await caseFixture(t, bindingsA, 'g2-tool', { approved: true, wrongTool: true });
     const turn = await fixture.begin();
+    await openCaseWindow(t, fixture);
     const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0));
-    assert.equal(await fixture.run(await fixture.runtime(launcher, slots, root)), 'superseded');
-    assert.deepEqual(launched, []);
+    const result = await fixture.run(await fixture.runtime(launcher, slots, root)).finally(() => {
+      assert.deepEqual(launched, []);
+    });
+    assert.equal(result, 'superseded');
     assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: undefined, statuses: [] });
     const segments = await withConnection(admin, sql => sql.query(
       'SELECT status FROM v2.reasoning_segments WHERE (scope_id,goal_id)=($1,$2)', fixture.keys));
     assert.deepEqual(segments.rows, [{ status: 'queued' }]);
   });
 
-  await t.test('G2-09 unavailable CLI stays queued and an unacknowledged notice is redelivered with its original ID', async () => {
-    const fixture = await reasoningFixture(admin, broker, bindingsA, 'g2-unavailable', { approved: true });
+  await t.test('G2-09 unavailable CLI stays queued and an unacknowledged notice is redelivered with its original ID', async t => {
+    const { home, root, slots } = await launcherEnvironment(t);
+    const fixture = await caseFixture(t, bindingsA, 'g2-unavailable', { approved: true });
     const turn = await fixture.begin();
+    await openCaseWindow(t, fixture);
     const notifications: string[] = [];
     const unavailable = launcherFixture(home, () => Promise.resolve(1));
     const run = await fixture.runtime(unavailable.launcher, slots, root, { notify(event) {
@@ -201,13 +230,15 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     assert.deepEqual(await fixture.dbState(replacement.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
   });
 
-  await t.test('G2-06 Product B registers while GoGo holds the database claim and gets the same provider next', async () => {
-    const first = await reasoningFixture(admin, broker, bindingsA, 'g2-gogo-first', { approved: true });
-    const second = await reasoningFixture(admin, broker, bindingsA, 'g2-gogo-second', { approved: true });
-    const other = await reasoningFixture(admin, broker, bindingsB, 'g2-product-b', { approved: true, window: 'g2-window-b' });
+  await t.test('G2-06 Product B registers while GoGo holds the database claim and gets the same provider next', async t => {
+    const { home, root, slots } = await launcherEnvironment(t);
+    const first = await caseFixture(t, bindingsA, 'g2-gogo-first', { approved: true });
+    const second = await caseFixture(t, bindingsA, 'g2-gogo-second', { approved: true, window: first.window });
+    const other = await caseFixture(t, bindingsB, 'g2-product-b', { approved: true });
     await first.begin();
     await second.begin();
     const bTurn = await other.begin();
+    await openCaseWindow(t, first);
     const entered = latch();
     const release = latch();
     const { launcher, launched } = launcherFixture(home, async text => {
@@ -227,65 +258,64 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
       assert.deepEqual(waiting.rows, [{ code: 'provider_busy' }], 'Product B must reach the provider queue before the DB claim');
     } finally {
       release.open();
-      assert.equal(await active, 'complete');
+      // Drain the launcher before teardown without masking a failed queue assertion.
+      await active.catch(() => undefined);
     }
+    assert.equal(await active, 'complete');
     const aTrigger = second.anchor().cursor;
     const bTrigger = other.anchor().cursor;
     await second.project();
     await other.project();
     await closeWindow(admin, gogo, first.window);
-    await openWindow(admin, productB, other.window);
-    try {
-      assert.equal(await second.run(await second.runtime(launcher, slots, root), { ...second.anchor(), trigger: aTrigger }), 'queued');
-      assert.equal(await other.run(await other.runtime(launcher, slots, root), { ...other.anchor(), trigger: bTrigger }), 'complete');
-      assert.deepEqual(await other.dbState(bTurn.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
-      assert.deepEqual(launched, ['Stub evidence for g2-gogo-first', 'Stub evidence for g2-product-b']);
-      assert.equal(slots.read('codex'), null);
-      assert.deepEqual(await readdir(root), []);
-    } finally {
-      await closeWindow(admin, productB, other.window);
-    }
+    await openCaseWindow(t, other);
+    assert.equal(await second.run(await second.runtime(launcher, slots, root), { ...second.anchor(), trigger: aTrigger }), 'queued');
+    assert.equal(await other.run(await other.runtime(launcher, slots, root), { ...other.anchor(), trigger: bTrigger }), 'complete');
+    assert.deepEqual(await other.dbState(bTurn.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
+    assert.deepEqual(launched, ['Stub evidence for g2-gogo-first', 'Stub evidence for g2-product-b']);
+    assert.equal(slots.read('codex'), null);
+    assert.deepEqual(await readdir(root), []);
   });
 
-  await t.test('G2-08 uncertain execution keeps both its reservation and the reconciliation claim', async () => {
-    const window = 'g2-window-uncertain';
-    await openWindow(admin, gogo, window);
-    const fixture = await reasoningFixture(admin, broker, bindingsA, 'g2-uncertain', { approved: true, window });
+  await t.test('G2-08 uncertain execution keeps both its reservation and the reconciliation claim', async t => {
+    const { home, root, slots } = await launcherEnvironment(t);
+    const fixture = await caseFixture(t, bindingsA, 'g2-uncertain', { approved: true });
     const turn = await fixture.begin();
+    await openCaseWindow(t, fixture);
     const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0), { omitReceipt: true });
     const run = await fixture.runtime(launcher, slots, root);
     const trigger = fixture.anchor().cursor;
     await assert.rejects(fixture.run(run), /Goal activity unavailable/);
     assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: ['unknown'] });
     assert.equal(launched.length, 1);
+    const prepared = await withConnection(admin, sql => sql.query(`SELECT body->>'window' AS window FROM v2.reasoning_turns
+      WHERE (scope_id,goal_id,sequence,stage)=($1,$2,$3,'prepared')`, [...fixture.keys, trigger.sequence]));
+    assert.deepEqual(prepared.rows, [{ window: fixture.window }]);
     await fixture.project();
     await assert.rejects(fixture.run(run, { ...fixture.anchor(), trigger }), /requires reconciliation/);
     const retained = await withConnection(admin, sql => sql.query(`SELECT w.calls,s.status
       FROM v2.reasoning_windows w JOIN v2.reasoning_segments s USING(scope_id)
-      WHERE (w.scope_id,w.window_id,s.goal_id)=($1,$2,$3)`, [fixture.keys[0], window, fixture.path.goalId]));
+      WHERE (w.scope_id,w.window_id,s.goal_id)=($1,$2,$3)`, [fixture.keys[0], fixture.window, fixture.path.goalId]));
     assert.deepEqual(retained.rows, [{ calls: 1, status: 'running' }]);
-    await closeWindow(admin, gogo, window);
-    // Explicit fixture readback emulates an operator resolving this known stub
-    // before the next independent database case. The Activity never unlocks it.
-    await withConnection(admin, sql => sql.query(`UPDATE v2.reasoning_segments SET status='reconciled'
-      WHERE (scope_id,goal_id)=($1,$2)`, fixture.keys));
   });
 
-  await t.test('G2-08 start rechecks the invocation window on database time and retains the count', async () => {
-    const window = 'g2-window-expiry';
-    await openWindow(admin, gogo, window);
-    const fixture = await reasoningFixture(admin, broker, bindingsA, 'g2-expiry', { approved: true, window });
+  await t.test('G2-08 start rechecks the invocation window on database time and retains the count', async t => {
+    const { home, root, slots } = await launcherEnvironment(t);
+    const fixture = await caseFixture(t, bindingsA, 'g2-expiry', { approved: true });
     const turn = await fixture.begin();
+    const { window } = fixture;
+    await openCaseWindow(t, fixture);
     let resolverCalls = 0;
     const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0));
-    assert.equal(await fixture.run(await fixture.runtime(launcher, slots, root, {
+    const result = await fixture.run(await fixture.runtime(launcher, slots, root, {
       async resolveEffect(...args) {
         if (++resolverCalls === 3) await closeWindow(admin, gogo, window);
         return fixture.resolve(...args);
       },
-    })), 'superseded');
+    })).finally(() => {
+      assert.deepEqual(launched, []);
+    });
+    assert.equal(result, 'superseded');
     assert.equal(resolverCalls, 3);
-    assert.deepEqual(launched, []);
     assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: false, statuses: ['unknown','absent'] });
     const windowState = await withConnection(admin, sql => sql.query(
       'SELECT calls FROM v2.reasoning_windows WHERE (scope_id,window_id)=($1,$2)', [scopeKey(gogo), window]));

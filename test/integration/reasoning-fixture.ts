@@ -73,7 +73,7 @@ export async function seedReasoningScope(admin: ConnectionPool, scope: Product) 
 type FixtureScope = Awaited<ReturnType<typeof seedReasoningScope>>;
 
 export async function reasoningFixture(admin: ConnectionPool, broker: ConnectionBroker, bindings: FixtureScope, goalId: string,
-  { approved = false, wrongTool = false, window = 'g2-window' } = {}) {
+  { approved = false, wrongTool = false, window = `${goalId}-window` } = {}) {
   const { scope, ownerContext, workerContext } = bindings;
   const path = { scope, goalId };
   const keys = [...goalKey(path)];
@@ -109,7 +109,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
   const plan: PlanVersion = { ...base.plan, path: planPath, revision: 2, pinnedModels: [requested], evidence: [ref],
     tasks: [{ ...base.plan.tasks[0]!, path: taskPath, repositoryId: repo, baseRevision: commit,
       allowedPaths: ['proof.txt'], allowedActions: [action], evidence: [ref] }] };
-  const callbackAt = (revision: number) => ({ ...callback({ ...base, plan, revision }), expiresAt: future });
+  const callbackAt = (revision: number) => ({ ...callback({ ...base, plan, revision }), callbackId: `${goalId}-callback`, expiresAt: future });
   const commands = new Commands(broker, {
     resolveDecision: (_context, _id, live) => Promise.resolve({
       ...decisionAuthority(live, callbackAt(live.revision)), grants, approvalId: goalId + '-decision',
@@ -254,7 +254,7 @@ export async function openWindow(admin: ConnectionPool, scope: Product, window: 
   await provision(admin, async sql => {
     await sql.query(`INSERT INTO v2.reasoning_windows
       (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros)
-      VALUES ($1,$2,clock_timestamp()-interval '1 millisecond',clock_timestamp()+interval '5 minutes',10,0)`,
+      VALUES ($1,$2,statement_timestamp(),statement_timestamp()+interval '5 minutes',10,0)`,
     [scopeKey(scope), window]);
   });
 }

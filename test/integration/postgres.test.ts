@@ -37,6 +37,7 @@ import { gogo, organization, personal, productB, planAuthority, model, tool, iso
 import { testOutboxClaims } from './e02-claims.test.ts';
 import type { DispatchWorkerInput } from './fixtures/dispatch-worker.ts';
 import { bootstrap, CONTAINER_QUOTA, PGVECTOR_IMAGE, provision, storeGrant } from './pg-fixture.ts';
+import { closeWindow } from './reasoning-fixture.ts';
 
 function latch() {
   let open!: () => void;
@@ -380,13 +381,15 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await close(single);
   });
 
-  await t.test('Reasoning windows are visible only in the bound tenant', async () => {
-    const key = [scopeKey(gogo), 'rls-window'];
+  await t.test('Reasoning windows are visible only in the bound tenant', async t => {
+    const window = 'rls-window';
+    const key = [scopeKey(gogo), window];
     await provision(admin, async sql => {
       await sql.query(`INSERT INTO v2.reasoning_windows
         (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros) VALUES
         ($1,$2,clock_timestamp()-interval '1 minute',clock_timestamp()+interval '10 minutes',1,0)`, key);
     });
+    t.after(() => closeWindow(admin, gogo, window));
     const readWindow = (context: TenantContext) => broker.run(context, control, sql =>
       sql.query('SELECT calls FROM v2.reasoning_windows WHERE scope_id=$1 AND window_id=$2', key));
     assert.deepEqual((await readWindow(contexts.gogo)).rows, [{ calls: 0 }]);

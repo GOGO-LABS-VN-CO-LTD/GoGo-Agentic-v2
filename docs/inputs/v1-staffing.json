@@ -1,0 +1,19 @@
+{
+  "provisioned_roles": [
+    "ai-engineer",
+    "backend-engineer",
+    "business-analyst",
+    "code-reviewer",
+    "data-engineer",
+    "database-engineer",
+    "devops-engineer",
+    "frontend-engineer",
+    "mobile-engineer",
+    "pm",
+    "qa-engineer",
+    "release-manager",
+    "security-engineer",
+    "solution-architect"
+  ],
+  "separate_manager": "agent-manager"
+}

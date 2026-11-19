@@ -1,0 +1,65 @@
+8 CLOSED [Architecture v1] P0: Durable goal execution journal and worker recovery
+9 OPEN [Architecture v1] P0: Goal planner and cross-repository issue dependency graph
+10 CLOSED [Architecture v1] P0: Autonomous code-review-fix-QA loop
+11 OPEN [Architecture v1] P0: Goal-level delivery and integration evidence
+12 OPEN [Architecture v1] P1: Context intelligence, provider routing and evaluation
+13 OPEN [Architecture v1] P1: Decouple Telegram adapter from Control Plane
+18 OPEN Goal engine: kernel-level process lifetime containment (SA-R3-05 residual)
+20 CLOSED Tự chạy lại telegram serve khi master có bản mới (launchd watcher)
+23 CLOSED Tin Telegram dễ dùng: nút bấm, icon, mã issue, tự đóng Topic; watcher bền hơn; resume khi base đổi
+30 CLOSED Tin Telegram gọn: một tin mỗi lần, nói rõ owner cần làm gì
+34 CLOSED Đăng nhập lại AWS qua Telegram khi phiên SSO hết hạn
+35 OPEN Chạy goal cho GoGo-BE, Mobile, CMS và lệnh /goal-new trên Telegram
+38 CLOSED /goal-review: review và merge PR GoGo qua Telegram
+43 CLOSED Goal Telegram: tin trùng trước khi duyệt và plan cũ bị đăng lại
+45 CLOSED Tự đóng Topic khi goal review đã merge
+47 CLOSED Kết quả /goal-review phải liệt kê từng lỗi và ai sửa
+48 OPEN /goal-review: tự giao bot sửa trên nhánh PR rồi review lại (JEV chọn bot)
+50 CLOSED /goal-review: bỏ dấu câu cuối lệnh (iOS tự thêm dấu chấm)
+53 CLOSED Watcher không restart serve khi goal đang chạy
+55 CLOSED Goal/review/task chạy theo vai: PM, BA, DEV, Reviewer — mỗi tin do bot vai đó gửi
+58 CLOSED Claude qua OpenRouter không chạy: Haiku intent 404, planner Opus lỗi phản hồi
+59 CLOSED [P0][Topic Lifecycle] Archive và verify evidence bền vững trước khi xóa Telegram Topic
+60 CLOSED [P0][Topic Lifecycle] Delete Topic idempotent + reconcile/reopen an toàn sau archive
+61 OPEN [P1][Topic Capacity] Lazy-create Topic và giới hạn 10 slot hoạt động cho 4 repo
+62 OPEN [P1][Telegram Dashboard] 4 Topic cố định BE/Mobile/CMS/Infra, edit message tại chỗ
+63 OPEN [P2][Scale] Headless goal execution + on-demand Topic + load test và observability
+71 OPEN Tin Telegram: các câu và trạng thái còn lại (gom từ #23, #30, #55)
+90 OPEN [P0][Goal UX] Reject / missing information → owner feedback → automatic replan → approval
+95 CLOSED Goal bị cách ly nhầm vì ps setuid root của Claude CLI (foreign uid in kill set)
+99 CLOSED Vòng sửa goal không hội tụ: reviewer thiếu bằng chứng check, giới hạn 4 lỗi, lỗi cần owner bị chặn, retry không tự chạy
+101 CLOSED Câu hỏi cho owner: dùng nguyên văn câu hỏi agent, không hỏi lại điều đã quyết
+102 OPEN Trả lời câu hỏi trong Topic bị im lặng: reply_to tin gốc topic
+104 CLOSED Vòng sửa sau khi owner trả lời: không chạy fixer, DoD quá chặt, receipt thiếu tên lệnh
+105 OPEN Bật cờ Topic làm đổi digest approval và đăng lại plan mọi goal
+107 OPEN Archive/xoá Topic: comment GitHub hỏng (không issue, github_failed), CLI đọc nhầm runtime
+110 OPEN [P0][RUN FIRST] GoGo-Agentic chạy hoàn chỉnh một Goal thật (BE#755) trước khi mở rộng
+113 CLOSED fix(goal): archive goal review đã merge bằng REVIEW_MERGED
+116 OPEN feat(goal): tự huỷ goal review bị thay thế + nút Huỷ goal
+120 OPEN fix(goal): tin duyệt plan — hai dấu ':', duyệt lại không im lặng, CLI không tự chạy
+121 CLOSED test(goal): kiểm thử live #60 — xoá Topic và mở lại
+122 CLOSED fix(goal): duyệt lại cùng plan làm ledger quyết định thành stale
+125 OPEN feat(goal): câu hỏi của operator (Claude CLI) lên Telegram có nút trả lời
+126 CLOSED fix(goal): vòng sửa không giới hạn cho P0/P1; resume không từ chối bộ đếm cộng dồn
+127 OPEN feat(goal): fixer giữ session agent qua các vòng sửa
+129 CLOSED fix(goal): checks fail sau vòng sửa phải sửa tiếp, không FAILED node
+131 OPEN fix(goal): redactor bỏ sót giá trị khi nhiều key rỗng xếp chồng
+132 CLOSED fix(goal): saved work không giữ cache công cụ (.pnpm-store, node_modules…)
+134 CLOSED fix(goal): verdict review đọc được khi có câu mở đầu; job CI ngoài checks do CI PR chứng minh
+136 OPEN fix(goal): review sai định dạng finding được sửa lại, không bỏ cả review
+138 OPEN fix(goal): review thường bỏ sót finding cũ không được coi là Fixed
+139 OPEN fix(goal): không hỏi lại P2+ đã trả lời; câu hỏi một finding phải nêu finding
+140 CLOSED fix(goal): mọi lệnh GitHub qua wrapper phải truyền --repo
+142 CLOSED fix(goal): publish push vào remote origin đã kiểm, không push URL
+144 OPEN feat(goal): cập nhật PR goal khi base đổi (xung đột/drift)
+145 OPEN feat(goal): AC sau deploy không chặn review; receipt FAIL-before tự động; cấm ghi chú nội bộ
+146 OPEN fix(goal): tạo issue tech debt khi repo chưa có label tech-debt
+149 CLOSED CI: chuyển runs-on sang runner self-hosted của org
+151 CLOSED process-lifetime: chấp nhận trạng thái ps '?' trên macOS
+153 OPEN fix(goal): nhận diện repo đã chuyển owner khi đọc URL PR/issue cũ
+154 OPEN chore: đổi tham chiếu owner namnh92 → GOGO-LABS-VN-CO-LTD
+159 CLOSED ci: tối ưu thời gian và tài nguyên trên runner self-hosted
+160 OPEN fix(goal): pr-update dùng worktree của repo cấu hình; stage file đã giải xung đột
+161 OPEN fix(goal): vòng sửa không thay đổi vẫn phải qua review
+164 OPEN test(goal): R6-08 SIGTERM/SIGINT chập chờn khi máy tải nặng
+165 CLOSED CI: job test chạy trên GitHub-hosted Linux

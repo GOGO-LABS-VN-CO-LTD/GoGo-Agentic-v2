@@ -1,0 +1,41 @@
+{
+  "plan_base": "8b1f01f07d6a492be71cbdb4ca95da319ee046c0",
+  "watermark": "b5dd21b7a9cdace767f2653d513cd983459974ae",
+  "commits": [
+    {
+      "sha": "f54c3262e3434914a7a185dea29cb3a1938a266f",
+      "first_parent": "8b1f01f07d6a492be71cbdb4ca95da319ee046c0",
+      "issue": "GOGO-LABS-VN-CO-LTD/GoGo-Agentic#162"
+    },
+    {
+      "sha": "35fc43865ccb4c5b8b84a85fcaf69444ac07156d",
+      "first_parent": "f54c3262e3434914a7a185dea29cb3a1938a266f",
+      "issue": "GOGO-LABS-VN-CO-LTD/GoGo-Agentic#163"
+    },
+    {
+      "sha": "4e90788ef868e90adfe156d1a61af2ecdb479a4f",
+      "first_parent": "35fc43865ccb4c5b8b84a85fcaf69444ac07156d",
+      "issue": "GOGO-LABS-VN-CO-LTD/GoGo-Agentic#211"
+    },
+    {
+      "sha": "da323fd4488de45cee2c2adf160afcc9f6c2b287",
+      "first_parent": "4e90788ef868e90adfe156d1a61af2ecdb479a4f",
+      "issue": "GOGO-LABS-VN-CO-LTD/GoGo-Agentic#212"
+    },
+    {
+      "sha": "cb96917468ccc903849c7fda58a47d499c5fd759",
+      "first_parent": "da323fd4488de45cee2c2adf160afcc9f6c2b287",
+      "issue": "GOGO-LABS-VN-CO-LTD/GoGo-Agentic#123"
+    },
+    {
+      "sha": "0072f727f6265d308c0bf15241d637fa787469d3",
+      "first_parent": "cb96917468ccc903849c7fda58a47d499c5fd759",
+      "issue": "GOGO-LABS-VN-CO-LTD/GoGo-Agentic#215"
+    },
+    {
+      "sha": "b5dd21b7a9cdace767f2653d513cd983459974ae",
+      "first_parent": "0072f727f6265d308c0bf15241d637fa787469d3",
+      "issue": "GOGO-LABS-VN-CO-LTD/GoGo-Agentic#219"
+    }
+  ]
+}

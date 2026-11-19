@@ -1,0 +1,230 @@
+import { z } from 'zod';
+import { canonicalDigest, sha256 } from '../contracts/digests.ts';
+import { GrantRefSchema } from '../contracts/expansion.ts';
+import { requireContext } from '../contracts/identity.ts';
+import type { TenantContext } from '../contracts/identity.ts';
+import { digest, EvidenceRefSchema, GoalPathSchema, id, OwnershipRootSchema, revision,
+  sameGoal, sameScope, ScopeSchema, timestamp } from '../contracts/scope.ts';
+import type { GoalPath } from '../contracts/scope.ts';
+import { scopeKey, withTimeout } from '../persistence/postgres.ts';
+import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
+
+export const ScopedEvidence = z.strictObject({ scope: ScopeSchema, brain: id, ref: EvidenceRefSchema });
+export type ScopedEvidence = z.infer<typeof ScopedEvidence>;
+export const commitId = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+const repository = { repositoryId: id, installationId: id };
+const location = { locator: z.string().min(1).max(512).regex(/^[^\p{Cc}\p{Cf}]+$/u), sourceRevision: id };
+const pull = { pullRequest: z.int().positive(), head: commitId, base: commitId };
+export const Origin = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.enum(['source', 'architecture', 'acceptance', 'decision', 'input', 'contract']),
+    ...location, repositoryId: id.optional(), installationId: id.optional() }),
+  z.strictObject({ kind: z.literal('issue'), ...location, ...repository, issue: z.int().positive() }),
+  z.strictObject({ kind: z.literal('file'), ...location, ...repository, sourceRevision: commitId }),
+  z.strictObject({ kind: z.literal('pr'), ...location, ...repository, ...pull }),
+  z.strictObject({ kind: z.literal('ci'), ...location, ...repository, ...pull, runId: id,
+    runAttempt: z.int().positive(), runHead: commitId, runBase: commitId }),
+]).refine(origin => ('repositoryId' in origin ? origin.repositoryId !== undefined : false)
+  === ('installationId' in origin ? origin.installationId !== undefined : false));
+export type Origin = z.infer<typeof Origin>;
+
+const Lineage = z.strictObject({
+  scope: ScopeSchema, brain: id, documentId: id, documentRevision: revision, documentAclRevision: revision,
+  sourceId: id, sourceRevision: id, sourceAclRevision: revision, documentDigest: digest, sourceDigest: digest,
+});
+const Observation = z.strictObject({
+  origin: Origin, collector: id, collectedAt: timestamp, freshUntil: timestamp,
+  corpusRevision: id, brainAclRevision: digest, contentDigest: digest, lineage: z.array(Lineage).min(1).max(128),
+});
+export type SourceObservation = z.infer<typeof Observation>;
+const Access = z.strictObject({ grant: GrantRefSchema, kind: z.enum(['brain', 'source', 'document', 'repository']), resourceId: id });
+type Access = z.infer<typeof Access>;
+const Binding = z.strictObject({
+  path: GoalPathSchema, evidence: ScopedEvidence, origin: Origin, adapterId: id,
+  read: Access.nullable(), export: Access.nullable(),
+});
+export type EvidenceBinding = z.infer<typeof Binding>;
+
+type Stage = 'selection' | 'assembly' | 'export' | 'citation';
+export type ReadRequest = { context: TenantContext; binding: EvidenceBinding; sql: Sql; signal: AbortSignal };
+export interface EvidenceReader {
+  observe(request: ReadRequest): Promise<SourceObservation>;
+  read(request: ReadRequest): Promise<Uint8Array>;
+}
+type Registered = { binding: EvidenceBinding; reader: EvidenceReader };
+export type ResolveEvidence = (context: TenantContext, path: GoalPath, item: ScopedEvidence,
+  signal: AbortSignal) => Promise<Registered | undefined>;
+
+type Code = 'evidence_denied' | 'policy_unavailable' | 'github_unavailable' | 'source_changed' | 'stale_evidence'
+  | 'wrong_repository' | 'stale_ci' | 'artifact_digest_mismatch' | 'invalid_evidence_metadata' | 'missing_evidence';
+const transient = new Set<Code>(['policy_unavailable', 'github_unavailable', 'source_changed']);
+export class EvidenceFailure extends Error {
+  constructor(readonly code: Code) { super(code); }
+}
+export type DenialReceipt = Readonly<{
+  stage: Stage; code: Code; requestDigest: string; attempts: number; disposition: 'recovery' | 'reinvestigate' | 'abstain';
+}>;
+type Provenance = SourceObservation & { ref: ScopedEvidence['ref']; ownershipRoot: z.infer<typeof OwnershipRootSchema>; brain: string };
+export type Collected = { ref: ScopedEvidence['ref']; provenance: Provenance; bytes: Uint8Array };
+
+// Only this allowlisted projection goes into diagnostics. Locators and bodies remain in the scoped readout.
+export const Manifest = z.array(z.strictObject({
+  ref: EvidenceRefSchema, provenanceDigest: digest, kind: z.enum([
+    'source', 'architecture', 'acceptance', 'decision', 'input', 'contract', 'issue', 'file', 'pr', 'ci',
+  ]), collectedAt: timestamp, freshUntil: timestamp,
+})).max(64);
+
+export function provenanceManifest(items: readonly Collected[]) {
+  return items.map(({ ref, provenance }) => ({
+    ref, provenanceDigest: canonicalDigest(provenance), kind: provenance.origin.kind,
+    collectedAt: provenance.collectedAt, freshUntil: provenance.freshUntil,
+  }));
+}
+
+function matchesOrigin(expected: Origin, observed: Origin) {
+  if ('repositoryId' in expected && (!('repositoryId' in observed) || expected.repositoryId !== observed.repositoryId
+      || expected.installationId !== observed.installationId)) throw new EvidenceFailure('wrong_repository');
+  if (observed.kind === 'ci' && (observed.runHead !== observed.head || observed.runBase !== observed.base
+      || expected.kind !== 'ci' || expected.head !== observed.head || expected.base !== observed.base
+      || expected.runId !== observed.runId || expected.runAttempt !== observed.runAttempt)) throw new EvidenceFailure('stale_ci');
+  if (canonicalDigest(expected) !== canonicalDigest(observed)) throw new EvidenceFailure('source_changed');
+}
+
+function ownershipRoot(scope: ScopedEvidence['scope']) {
+  return OwnershipRootSchema.parse(scope.kind === 'personal_domain' ? scope
+    : { version: 1, kind: 'organization', organizationId: scope.organizationId });
+}
+
+const maxBytes = 128 * 1024;
+const maxCacheEntries = 64;
+const readoutMs = 4_000;
+
+export class ContextCollector {
+  #cache = new Map<string, Uint8Array>();
+
+  constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly purposes: { read: string; export: string },
+    private readonly resolve: ResolveEvidence, private readonly receipt: (receipt: DenialReceipt) => void,
+    private readonly now = Date.now) {}
+
+  async use<T>(context: TenantContext, target: GoalPath, items: readonly ScopedEvidence[], stage: Stage, caller: AbortSignal,
+    consume: (items: readonly Collected[], signal: AbortSignal, sql: Sql) => T | Promise<T>): Promise<T> {
+    const path = GoalPathSchema.parse({ scope: target.scope, goalId: target.goalId });
+    requireContext(context, path.scope, context.scopeEpoch);
+    const refs = z.array(ScopedEvidence).max(64).parse(items);
+    const requestDigest = canonicalDigest({ path, refs, subject: context.principal.subject });
+    const action = stage === 'export' ? 'export' : 'read';
+    for (let attempt = 1; ; attempt++) {
+      caller.throwIfAborted();
+      let consuming = false;
+      const lifetime = new AbortController();
+      try {
+        return await withTimeout(deadline => this.broker.run(context, { action, purpose: this.purposes[action] }, async sql => {
+          void sql.failure?.catch((error: unknown) => lifetime.abort(error));
+          const signal = AbortSignal.any([deadline, lifetime.signal, caller]);
+          signal.throwIfAborted();
+          if ((await sql.query('SELECT v2.binding($1) AS allowed', [action])).rows[0]?.allowed !== true) {
+            throw new EvidenceFailure('evidence_denied');
+          }
+          const collected = [];
+          for (const item of refs) collected.push(await this.#collect(context, path, item, action, sql, signal));
+          for (const { resourceScope, access } of collected) await this.#checkGrant(sql, resourceScope, access);
+          signal.throwIfAborted();
+          if (collected.some(({ value }) => Date.parse(value.provenance.freshUntil) <= this.now())) {
+            throw new EvidenceFailure('stale_evidence');
+          }
+          consuming = true;
+          return consume(collected.map(({ value }) => value), signal, sql);
+        }), readoutMs, 'evidence_readout_timeout');
+      } catch (error) {
+        caller.throwIfAborted();
+        const failure = error instanceof EvidenceFailure ? error : new EvidenceFailure('policy_unavailable');
+        if (!consuming && transient.has(failure.code) && attempt < 2) continue;
+        this.receipt({ stage, code: failure.code, requestDigest, attempts: attempt,
+          disposition: failure.code === 'source_changed' || failure.code === 'stale_evidence' || failure.code === 'stale_ci' ? 'reinvestigate'
+            : transient.has(failure.code) ? 'recovery' : 'abstain' });
+        throw consuming ? error : failure;
+      } finally {
+        lifetime.abort();
+      }
+    }
+  }
+
+  async #checkGrant(sql: Sql, resourceScope: string, access: Access | null) {
+    if (access && (await sql.query('SELECT v2.evidence_grant($1,$2,$3,$4,$5,$6) AS allowed',
+      [resourceScope, access.grant.grantId, access.grant.revision, access.grant.revokeEpoch,
+        access.kind, access.resourceId])).rows[0]?.allowed !== true) throw new EvidenceFailure('evidence_denied');
+  }
+
+  async #collect(context: TenantContext, path: GoalPath, item: ScopedEvidence, action: 'read' | 'export', sql: Sql,
+    signal: AbortSignal): Promise<{ value: Collected; access: Access | null; resourceScope: string }> {
+    // Product reasoning has no Personal export route.
+    if (item.scope.kind === 'personal_domain' || ('productId' in item.scope && !sameScope(item.scope, path.scope))) {
+      throw new EvidenceFailure('evidence_denied');
+    }
+    const registered = await this.resolve(context, path, item, signal);
+    if (!registered) throw new EvidenceFailure('missing_evidence');
+    const parsedBinding = Binding.safeParse(registered.binding);
+    if (!parsedBinding.success) throw new EvidenceFailure('invalid_evidence_metadata');
+    const binding = parsedBinding.data;
+    if (!sameGoal(binding.path, path) || canonicalDigest(binding.evidence) !== canonicalDigest(item)) {
+      throw new EvidenceFailure('evidence_denied');
+    }
+    const access = binding[action];
+    if (!access && !sameScope(item.scope, path.scope)) throw new EvidenceFailure('evidence_denied');
+    const resourceScope = scopeKey(item.scope);
+    await this.#checkGrant(sql, resourceScope, access);
+
+    const request = { context, binding, sql, signal };
+    const observe = async () => {
+      signal.throwIfAborted();
+      const parsed = Observation.safeParse(await registered.reader.observe(request));
+      if (!parsed.success) throw new EvidenceFailure('invalid_evidence_metadata');
+      const value = parsed.data;
+      if (Date.parse(value.collectedAt) > this.now() || Date.parse(value.freshUntil) <= this.now()) {
+        throw new EvidenceFailure('stale_evidence');
+      }
+      if (!value.lineage.some(line => sameScope(line.scope, item.scope) && line.brain === item.brain
+        && line.sourceRevision === value.origin.sourceRevision)
+          || value.lineage.some(line => line.scope.kind === 'personal_domain')) throw new EvidenceFailure('evidence_denied');
+      if (access && !(access.kind === 'repository' ? 'repositoryId' in value.origin && access.resourceId === value.origin.repositoryId
+        : value.lineage.some(line => sameScope(line.scope, item.scope)
+          && access.resourceId === (access.kind === 'brain' ? line.brain : access.kind === 'source' ? line.sourceId : line.documentId)))) {
+        throw new EvidenceFailure('evidence_denied');
+      }
+      return value;
+    };
+    const before = await observe();
+    matchesOrigin(binding.origin, before.origin);
+    if (before.contentDigest !== item.ref.digest) throw new EvidenceFailure('artifact_digest_mismatch');
+    const key = canonicalDigest({ subject: context.principal.subject, scope: context.principal.scope,
+      epoch: context.scopeEpoch, session: context.sessionId, root: ownershipRoot(item.scope), action, purpose: this.purposes[action], access, binding, before });
+    const cached = this.#cache.get(key);
+    const bytes = cached ?? Buffer.from(await registered.reader.read(request));
+    if (canonicalDigest(before) !== canonicalDigest(await observe())) throw new EvidenceFailure('source_changed');
+    if (bytes.byteLength > maxBytes || sha256(bytes) !== item.ref.digest) throw new EvidenceFailure('artifact_digest_mismatch');
+    signal.throwIfAborted();
+    if (!cached) {
+      if (this.#cache.size >= maxCacheEntries) {
+        const oldest = this.#cache.keys().next();
+        if (!oldest.done) this.#cache.delete(oldest.value);
+      }
+      this.#cache.set(key, bytes);
+    }
+    return {
+      resourceScope, access,
+      value: { ref: item.ref,
+        provenance: { ...before, ref: item.ref, ownershipRoot: ownershipRoot(item.scope), brain: item.brain },
+        bytes: Buffer.from(bytes) },
+    };
+  }
+}
+
+export function registeredEvidence(entries: readonly Registered[]): ResolveEvidence {
+  const bindings = new Map<string, Registered>();
+  for (const entry of entries) {
+    const binding = Binding.parse(entry.binding);
+    const key = canonicalDigest({ path: binding.path, item: binding.evidence });
+    if (bindings.has(key)) throw new EvidenceFailure('invalid_evidence_metadata');
+    bindings.set(key, { binding, reader: entry.reader });
+  }
+  return (_context, path, item) => Promise.resolve(bindings.get(canonicalDigest({ path, item })));
+}

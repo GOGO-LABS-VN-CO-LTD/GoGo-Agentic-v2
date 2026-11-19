@@ -99,7 +99,7 @@ function requireApproval(
     live.owner, plan.approvalCapabilityId, taskId);
 }
 
-export function requireEffect(context: TenantContext, input: unknown, actualArguments: unknown, authorityInput: unknown): ActionIntent {
+export function requireEffect(context: TenantContext, input: unknown, actualArguments: unknown, authorityInput: unknown, prePlanReadOnly = false): ActionIntent {
   const authority = EffectAuthoritySchema.parse(authorityInput);
   const intent = ActionIntentSchema.parse(input);
   const { live, approval, execution, lease, registeredTool, isolation } = authority;
@@ -111,8 +111,8 @@ export function requireEffect(context: TenantContext, input: unknown, actualArgu
       || canonicalDigest(intent) !== canonicalDigest(authority.recordedIntent)) {
     return deny('intent_binding_mismatch');
   }
-  if (!authority.admissionOpen || !authority.budgetReserved) return deny('current_owner_approval_required');
-  requireApproval(context, authority, approval, null, intent.planDigest);
+  if ((!authority.admissionOpen && !prePlanReadOnly) || !authority.budgetReserved) return deny('current_owner_approval_required');
+  if (!prePlanReadOnly) requireApproval(context, authority, approval, null, intent.planDigest);
   const task = plan.tasks.find(task => task.path.taskId === intent.path.taskId);
   const requested = intent.approvedAction;
   if (!task || task.baseRevision !== authority.currentRepositoryRevision || task.repositoryId !== isolation.repositoryId
@@ -120,6 +120,8 @@ export function requireEffect(context: TenantContext, input: unknown, actualArgu
     sameCapability(action.capability, requested.capability) && sameGrant(action.grant, requested.grant)
     && action.argumentsDigest === requested.argumentsDigest
     && canonicalDigest(action.tool) === canonicalDigest(requested.tool))) return deny('outside_approved_plan');
+  if (prePlanReadOnly && (requested.capability.action !== 'read' || registeredTool?.approvalClass !== 'read_only'
+      || [authority.currentRisk, task.risk, plan.risk].some(risk => risk !== 'low'))) return deny('preplan_read_only_required');
   if ([authority.currentRisk, task.risk, plan.risk].some(risk => risk === 'high' || risk === 'critical')) {
     requireApproval(context, authority, authority.taskApproval, task.path.taskId, intent.planDigest);
   }

@@ -1,0 +1,311 @@
+import assert from 'node:assert/strict';
+import { fork } from 'node:child_process';
+import { once } from 'node:events';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { decodeTimeoutType, TimeoutType } from '@temporalio/common';
+import type { TestContext } from 'node:test';
+import type { GoalPath } from '../../src/contracts/scope.ts';
+import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
+import type { WorkflowHandle } from '@temporalio/client';
+import { goalKey, workflowKey } from '../../src/persistence/commands.ts';
+import { postgresPool, withConnection } from '../../src/persistence/postgres.ts';
+import type { ConnectionPool } from '../../src/persistence/postgres.ts';
+import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
+import { STATE_QUERY, WAKE_SIGNAL, reduce } from '../../src/temporal/workflows/protocol.ts';
+import { gogo, evidence } from '../contracts/fixtures.ts';
+import {
+  approvalPath, dependencies, environmentId, fields, fixtureCallback, fixturePlan, goalFor, markers, namespace,
+  ownerContext, pathFor, question, seedFixture, workerContext,
+} from './temporal-fixture.ts';
+import { GoalOrder } from '../../src/temporal/store.ts';
+import { buildSchemaTools, buildTemporalServer, buildTopologyPostgres, withTopology } from './temporal-topology.ts';
+import type { TemporalTopology } from './temporal-topology.ts';
+
+for (const [name, build] of [
+  ['Temporal server', buildTemporalServer],
+  ['Temporal admin-tools', buildSchemaTools],
+  ['Temporal topology PostgreSQL', buildTopologyPostgres],
+] as const) {
+  void test(name + ' container builder receives 1 vCPU and 1 GiB', () => {
+    const hostConfig: unknown = Reflect.get(build(), 'hostConfig');
+    assert.partialDeepStrictEqual(hostConfig, { NanoCpus: 1_000_000_000, Memory: 1_073_741_824 });
+  });
+}
+
+function startProcess(t: TestContext, address: string, db: string, buildId: string, mode = 'normal') {
+  const child = fork(fileURLToPath(new URL('./temporal-worker.ts', import.meta.url)), [], {
+    execArgv: ['--import', 'tsx'], env: { ...process.env, FIXTURE_APP_DB: db, FIXTURE_TEMPORAL: address,
+      FIXTURE_MODE: mode, FIXTURE_BUILD: buildId },
+  });
+  const exited = once(child, 'exit');
+  const messages: string[] = [];
+  child.on('message', (message: unknown) => {
+    if (message && typeof message === 'object' && 'event' in message && typeof message.event === 'string') {
+      messages.push(message.event);
+    }
+  });
+  const kill = async (signal: 'SIGTERM' | 'SIGKILL') => {
+    if (child.exitCode === null && child.signalCode === null) child.kill(signal);
+    await exited;
+  };
+  t.after(() => kill('SIGKILL'));
+  return {
+    kill, messages,
+    releaseReasoning: () => new Promise<void>((resolve, reject) => {
+      child.send('release-reasoning', error => { if (error) reject(error); else resolve(); });
+    }),
+    wait: (name: string) => eventually(t.signal, 'fixture worker event ' + name, () => {
+      if (child.exitCode !== null || child.signalCode !== null) assert.fail('fixture worker exited');
+      return Promise.resolve(messages.includes(name) ? true : null);
+    }),
+  };
+}
+
+async function eventually<T>(signal: AbortSignal, description: string, read: () => Promise<T | null>): Promise<T> {
+  const deadline = Date.now() + 80_000;
+  while (Date.now() < deadline) {
+    signal.throwIfAborted();
+    const result = await read();
+    if (result !== null) return result;
+    await delay(100, undefined, { signal });
+  }
+  return assert.fail('Timed out waiting for ' + description);
+}
+
+function scanHistory(value: unknown, visited = new Set<object>()): void {
+  if (typeof value === 'string') {
+    for (const marker of markers) assert.ok(!value.includes(marker), 'content canary in Temporal history');
+  } else if (value instanceof Uint8Array) {
+    scanHistory(Buffer.from(value).toString('utf8'), visited);
+  } else if (value && typeof value === 'object' && !visited.has(value)) {
+    visited.add(value);
+    for (const part of Object.values(value)) scanHistory(part, visited);
+  }
+}
+
+void test('Temporal 1.32.2 and PostgreSQL durable Goal lifecycle', {
+  skip: process.env.V2_TEMPORAL_IT !== '1' ? 'Run on the DEV Docker host with V2_TEMPORAL_IT=1' : false,
+  timeout: 420_000,
+}, t => withTopology(async topology => {
+  const pool = postgresPool(topology.app, 4);
+  try { await verifyLifecycle(t, topology, pool); }
+  finally { await pool.end(); }
+}));
+
+async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool: ConnectionPool) {
+  const [{ Client }, { Runtime, Worker }, { GoalIngress }, { workflowsPath }] = await Promise.all([
+    import('@temporalio/client'), import('@temporalio/worker'), import('../../src/temporal/ingress.ts'),
+    import('../../src/temporal/worker.ts'),
+  ]);
+  const { admin, app } = topology;
+  await seedFixture(admin);
+  const { broker, commands } = dependencies(pool);
+  let endpoint = topology.first;
+  let client = new Client({ connection: endpoint.connection, namespace });
+  let ingress = new GoalIngress(broker, commands, client, environmentId);
+  const handle = (path: GoalPath) => client.workflow.getHandle(opaqueWorkflowId(workflowKey(environmentId, path)));
+  const stateAt = (handle: WorkflowHandle, match: (state: Snapshot) => boolean, description = 'matching workflow state') =>
+    eventually(t.signal, description, async () => {
+      const state = await endpoint.connection.withAbortSignal(t.signal, () =>
+        endpoint.connection.withDeadline(Date.now() + 5_000, () => handle.query<Snapshot>(STATE_QUERY))).catch(() => null);
+      return state && match(state) ? state : null;
+    });
+  const submit = (path: GoalPath, key: string, revision: number, body: object) =>
+    ingress.submit(ownerContext, { ...fields(path, key, revision), ...body });
+  const create = (path: GoalPath) => submit(path, 'create', 0, { kind: 'create_goal', goal: goalFor(path) });
+  const control = (path: GoalPath, key: string, revision: number, command: object) =>
+    submit(path, key, revision, { kind: 'goal_control', control: command });
+  const inspectHead = async (path: GoalPath) => withConnection(admin, async sql => (
+    await sql.query(`SELECT admission_open,workflow_fenced,workflow_sequence,plan_id FROM v2.goal_heads
+      WHERE scope_id=$1 AND goal_id=$2`, [...goalKey(path)])).rows[0]);
+  const process = (subtest: TestContext, buildId: string, mode?: string) =>
+    startProcess(subtest, endpoint.address, app, buildId, mode);
+
+  const waitPath = pathFor('restart-wait');
+  await t.test('Process kill preserves same Goal and Owner wait, duplicate delivery and compatible replay', async st => {
+    let worker = process(st, 'fixture-a');
+    await worker.wait('ready');
+    const created = await create(waitPath);
+    await control(waitPath, 'reason', 1, { kind: 'start_reasoning' });
+    const initial = await stateAt(handle(waitPath), s => s.phase === 'waiting_input');
+    const runId = (await handle(waitPath).describe()).runId;
+    await worker.kill('SIGKILL');
+    const started = performance.now();
+    const queued = [1, 2, 3].map(i => pathFor(`queued-${i}`));
+    for (const path of queued) await create(path);
+    worker = process(st, 'fixture-b');
+    await worker.wait('ready');
+    for (const path of queued) await stateAt(handle(path), s => s.cursor.sequence === 1);
+    const resumed = await stateAt(handle(waitPath), s => s.phase === 'waiting_input');
+    st.diagnostic(`Process restart to resumed wait and 3 projected queued Goals: ${Math.round(performance.now() - started)} ms`);
+    assert.deepEqual(resumed.wait, initial.wait);
+    assert.equal((await handle(waitPath).describe()).runId, runId);
+    assert.deepEqual((await create(waitPath)).event, created.event);
+    await handle(waitPath).signal(WAKE_SIGNAL, created.event.sequence);
+    await handle(waitPath).signal(WAKE_SIGNAL, created.event.sequence);
+    const waitEpoch = resumed.wait?.epoch ?? assert.fail('missing wait epoch');
+    await assert.rejects(control(waitPath, 'stale', 3, { kind: 'answer', wait: question, epoch: waitEpoch - 1, answer: evidence }),
+      /stale_goal_wait/);
+    await assert.rejects(control(waitPath, 'out-of-scope', 3, {
+      kind: 'answer', wait: question, epoch: waitEpoch, answer: { ...evidence, evidenceId: 'other-product-answer' },
+    }), /goal_answer_unavailable/);
+    const history = await handle(waitPath).fetchHistory();
+    assert.ok(history.events && history.events.length > 10);
+    // Keep the Node test runner's SIGTERM watchdog available during replay.
+    Runtime.install({ shutdownSignals: [] });
+    await Worker.runReplayHistory({ workflowsPath }, history);
+    scanHistory(history);
+    assert.equal(worker.messages.filter(message => message === 'reasoning').length, 0);
+    await worker.kill('SIGTERM');
+    const rollback = process(st, 'fixture-a');
+    await rollback.wait('ready');
+    assert.deepEqual((await stateAt(handle(waitPath), s => s.phase === 'waiting_input')).wait, initial.wait);
+    assert.equal((await handle(waitPath).describe()).runId, runId);
+    await rollback.kill('SIGTERM');
+  });
+
+  await t.test('Kill after DB transition commit before the response re-drives exactly the recorded turn', async st => {
+    const path = pathFor('commit-response');
+    const worker = process(st, 'fixture-a', 'kill-after-commit');
+    await worker.wait('ready');
+    await create(path);
+    await worker.wait('committed');
+    await worker.kill('SIGKILL');
+    assert.equal(Number((await inspectHead(path))?.workflow_sequence), 1);
+    const replacement = process(st, 'fixture-b');
+    await replacement.wait('ready');
+    await stateAt(handle(path), s => s.cursor.sequence === 1 && !s.fence);
+    const rows = await withConnection(admin, sql => sql.query(
+      'SELECT sequence FROM v2.workflow_steps WHERE scope_id=$1 AND goal_id=$2', [...goalKey(path)]));
+    assert.equal(rows.rowCount, 1);
+    await replacement.kill('SIGTERM');
+  });
+
+  await t.test('Heartbeat loss is surfaced without a second execution or automatic slot release', async st => {
+    const path = pathFor('heartbeat-loss');
+    const worker = process(st, 'fixture-a', 'heartbeat-loss');
+    await worker.wait('ready');
+    await create(path);
+    await control(path, 'start', 1, { kind: 'start_reasoning' });
+    await worker.wait('reasoning');
+    await stateAt(handle(path), s => s.phase === 'paused', 'Goal to pause after heartbeat loss');
+    const history = await handle(path).fetchHistory();
+    assert.ok(history.events?.some(({ activityTaskStartedEventAttributes: started }) =>
+      started?.attempt === 2 && decodeTimeoutType(started.lastFailure?.timeoutFailureInfo?.timeoutType) === TimeoutType.HEARTBEAT),
+    'reasoning retry must follow a heartbeat timeout');
+    assert.equal(worker.messages.filter(message => message === 'reasoning').length, 1);
+    const before = await withConnection(admin, sql => sql.query(
+      'SELECT status FROM v2.reasoning_segments WHERE scope_id=$1 AND goal_id=$2', [...goalKey(path)]));
+    assert.deepEqual(before.rows, [{ status: 'running' }]);
+    await assert.rejects(control(path, 'unsafe-resume', 3, { kind: 'resume', evidence: question }), /reconciliation_required/);
+    await control(path, 'cancel', 3, { kind: 'cancel', confirmed: true, reason: evidence });
+    await stateAt(handle(path), s => s.phase === 'cancelling');
+    await worker.releaseReasoning();
+    await worker.wait('reasoning-exit');
+    await control(path, 'finish', 4, { kind: 'finish_cancel', evidence });
+    await handle(path).result();
+    assert.equal((await inspectHead(path))?.admission_open, false);
+    await worker.kill('SIGTERM');
+  });
+
+  await t.test('Owner approval is ordered, persisted across drain, and stop closes immediately', async st => {
+    const worker = process(st, 'fixture-b');
+    await worker.wait('ready');
+    await create(approvalPath);
+    await submit(approvalPath, 'plan', 1, { kind: 'publish_plan', plan: fixturePlan });
+    await stateAt(handle(approvalPath), s => s.phase === 'awaiting_approval');
+    const decision = { ...fields(approvalPath, 'approve', 2), kind: 'record_decision', callback: fixtureCallback };
+    await assert.rejects(ingress.submit(workerContext, decision), /callback_binding_mismatch|invalid_or_stale_scope/);
+    await worker.kill('SIGTERM');
+    const approved = await ingress.submit(ownerContext, decision);
+    await assert.rejects(commands.execute(workerContext, { ...fields(approvalPath, 'bypass', 3),
+      kind: 'admit_plan', approvalId: 'approval-1' }), /workflow_order_required/);
+    const replacement = process(st, 'fixture-b');
+    await replacement.wait('ready');
+    const executed = await stateAt(handle(approvalPath), s => s.phase === 'executing');
+    assert.equal((await inspectHead(approvalPath))?.admission_open, true);
+    assert.deepEqual((await ingress.submit(ownerContext, decision)).event, approved.event);
+    await replacement.kill('SIGTERM');
+    await control(approvalPath, 'stop', executed.cursor.sequence, { kind: 'stop' });
+    assert.equal((await inspectHead(approvalPath))?.admission_open, false);
+    assert.equal((await inspectHead(approvalPath))?.plan_id, fixturePlan.path.planId);
+    const status = await ingress.status(ownerContext, approvalPath);
+    assert.equal(status.projectionLag, 1);
+    assert.equal(status.admissionOpen, false);
+    const restart = process(st, 'fixture-c');
+    await restart.wait('ready');
+    await stateAt(handle(approvalPath), s => s.phase === 'paused');
+    await restart.kill('SIGTERM');
+  });
+
+  await t.test('Server outage retains ingress and replays the same waiting history on persistent SQL', async st => {
+    const previousRun = (await handle(waitPath).describe()).runId;
+    await topology.stopServer();
+    const newPath = pathFor('outage-queued');
+    assert.equal((await create(newPath)).delivery, 'pending');
+    endpoint = await topology.startServer();
+    client = new Client({ connection: endpoint.connection, namespace });
+    ingress = new GoalIngress(broker, commands, client, environmentId);
+    await ingress.flush(ownerContext, gogo);
+    const worker = process(st, 'fixture-b');
+    await worker.wait('ready');
+    await stateAt(handle(newPath), s => s.cursor.sequence === 1);
+    await stateAt(handle(waitPath), s => s.phase === 'waiting_input');
+    assert.equal((await handle(waitPath).describe()).runId, previousRun);
+    await worker.kill('SIGTERM');
+  });
+
+  await t.test('Restore mismatches fence workflow-ahead and database-ahead histories', async st => {
+    const temporalAhead = pathFor('temporal-ahead');
+    const dbAhead = pathFor('database-ahead');
+    const firstWorker = process(st, 'fixture-a');
+    await firstWorker.wait('ready');
+    await create(temporalAhead);
+    await create(dbAhead);
+    await stateAt(handle(temporalAhead), s => s.cursor.sequence === 1);
+    const snapshot = await stateAt(handle(dbAhead), s => s.cursor.sequence === 1);
+    await firstWorker.kill('SIGTERM');
+    await withConnection(admin, async sql => {
+      await sql.query(`UPDATE v2.goal_heads SET workflow_sequence=0,workflow_token=NULL,workflow_phase=NULL
+        WHERE scope_id=$1 AND goal_id=$2`, [...goalKey(temporalAhead)]);
+      await sql.query('DELETE FROM v2.workflow_steps WHERE scope_id=$1 AND goal_id=$2', [...goalKey(temporalAhead)]);
+    });
+    await control(dbAhead, 'stop', 1, { kind: 'stop' });
+    const order = new GoalOrder(broker, workerContext, gogo, commands);
+    const ref = { goal: snapshot.goal, lineage: snapshot.lineage ?? assert.fail('missing lineage') };
+    const pending = await order.poll({ ref, cursor: snapshot.cursor });
+    if (pending.kind !== 'event') assert.fail('missing fixture transition');
+    const next = reduce(snapshot, pending.control);
+    const committed = await order.commit({ ref, before: snapshot.cursor, pending, phase: next.phase,
+      wait: next.wait, admission: next.admission });
+    assert.equal(committed.kind, 'ok');
+    const restart = process(st, 'fixture-b');
+    await restart.wait('ready');
+    for (const path of [temporalAhead, dbAhead]) {
+      await stateAt(handle(path), s => s.fence);
+      const head = await inspectHead(path);
+      assert.equal(head?.workflow_fenced, true);
+      assert.equal(head?.admission_open, false);
+      await assert.rejects(control(path, 'blocked', path === temporalAhead ? 1 : 2, { kind: 'stop' }), /workflow_recovery_required/);
+    }
+    await restart.kill('SIGTERM');
+  });
+
+  await t.test('Raw provider, CLI, Personal and Company canaries never enter recorded history', async st => {
+    const path = pathFor('canaries');
+    const worker = process(st, 'fixture-b', 'raw-error');
+    await worker.wait('ready');
+    await create(path);
+    await control(path, 'start', 1, { kind: 'start_reasoning' });
+    await stateAt(handle(path), s => s.phase === 'paused');
+    const history = await handle(path).fetchHistory();
+    scanHistory(history);
+    assert.ok(history.events?.some(event =>
+      event.activityTaskFailedEventAttributes?.failure?.applicationFailureInfo?.type === 'GOAL_REASONING_FENCED'));
+    scanHistory(await handle(path).describe());
+    assert.equal(worker.messages.filter(message => message === 'reasoning').length, 1);
+    await worker.kill('SIGTERM');
+  });
+}

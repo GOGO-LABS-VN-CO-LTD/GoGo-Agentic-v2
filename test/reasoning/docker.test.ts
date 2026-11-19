@@ -1,0 +1,77 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { DockerLauncher } from '../../src/launcher/docker.ts';
+import type { DockerClient } from '../../src/launcher/docker.ts';
+import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { gogo } from '../contracts/fixtures.ts';
+
+const image = 'sha256:' + 'a'.repeat(64);
+const containerId = 'b'.repeat(64);
+const token = { attemptId: 'attempt-1', leaseId: 'lease-1', leaseEpoch: 5 };
+
+void test('fake Docker enforces synchronous spawn boundary, narrow mounts and verified removal', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'v2-docker-fake-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, '.codex'));
+  await writeFile(join(root, '.codex/auth.json'), '{}', { mode: 0o600 });
+  await mkdir(join(root, 'tree'));
+  const nonce = randomUUID();
+  const turn = { provider: 'codex' as const, tenant: canonicalDigest(gogo), request: 'run-1', nonce };
+  const labels = { 'gogo.v2.turn': nonce, 'gogo.v2.attempt': token.attemptId };
+  const calls: (readonly string[])[] = [];
+  let mode: 'valid' | 'lost' | 'wrong' | 'resistant' = 'valid';
+  const docker: DockerClient = (args, options) => {
+    calls.push(args);
+    let output = '';
+    let code = 0;
+    if (args[0] === 'info') output = 'fixture-daemon';
+    if (args[0] === 'image') output = image;
+    if (args[0] === 'run') {
+      assert.equal(options?.input, 'sample');
+      code = mode === 'resistant' ? 137 : 0;
+      if (mode === 'lost') return Promise.resolve({ code: null, output: '', interrupted: true });
+    }
+    if (args[1] === 'inspect' && args[0] === 'container') {
+      const name = args[2];
+      const egress = name === 'fixture-egress-codex';
+      output = JSON.stringify([{ Id: containerId, Image: image, Name: '/' + name,
+        Config: { Cmd: egress ? ['proxy', 'codex'] : ['codex'], Labels: egress ? { 'gogo.v2.egress': 'codex' } : mode === 'wrong' ? {} : labels },
+        Mounts: egress ? [{ Type: 'volume', Destination: '/run/egress', Name: name, RW: true }] : [],
+        State: { Running: egress, ExitCode: mode === 'resistant' ? 137 : 0, OOMKilled: false } }]);
+    }
+    return Promise.resolve({ code, output, interrupted: false });
+  };
+  const launcher = new DockerLauncher(docker, { image, egressImage: image, operatorHome: root,
+    daemonId: 'fixture-daemon', egressPrefix: 'fixture-egress' });
+  const prepare = () => launcher.prepare(turn, 'investigator', join(root, 'tree'), 'sample');
+
+  const prevented = await prepare();
+  const aborted = AbortSignal.abort();
+  assert.throws(() => prevented.start(token, aborted));
+  assert.equal(await prevented.cleanup(), true);
+  assert.equal(calls.some(args => args[0] === 'run'), false);
+
+  const started = await prepare();
+  const pending = started.start(token, new AbortController().signal);
+  const run = calls.at(-1) ?? assert.fail('missing start');
+  assert.equal(run[0], 'run');
+  assert.ok(run.includes('--network=none'));
+  assert.ok(run.includes('--read-only'));
+  assert.ok(run.includes('gogo.v2.attempt=attempt-1'));
+  assert.ok(run.includes(`type=bind,src=${root}/.codex/auth.json,dst=/provider-auth,readonly`));
+  assert.equal(run.some(arg => arg.includes('docker.sock') || arg.includes('/.aws') || arg.includes('/.claude')), false);
+  await pending;
+  assert.equal(await started.cleanup(), true);
+  assert.ok(calls.some(args => args[1] === 'rm' && args[3] === containerId));
+
+  for (const failure of ['lost', 'wrong', 'resistant'] as const) {
+    mode = failure;
+    const interrupted = await prepare();
+    await assert.rejects(interrupted.start(token, new AbortController().signal));
+    assert.equal(await interrupted.cleanup(), false);
+  }
+});

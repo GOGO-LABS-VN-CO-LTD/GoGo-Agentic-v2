@@ -34,6 +34,15 @@ function checkConfigs(root: string, paths: string[], sources: string[]): string[
     }
     if (options.allowJs !== false) failures.push(`${path}: allowJs must be false`);
     if (options.noCheck) failures.push(`${path}: noCheck must be disabled`);
+    if (options.skipDefaultLibCheck) failures.push(`${path}: skipDefaultLibCheck must be disabled`);
+    if (options.skipLibCheck) {
+      const declarations = new Set([...sources, ...config.fileNames.map(file => relative(root, file))]);
+      for (const file of declarations) {
+        if (/\.d\.(?:ts|mts|cts)$/i.test(file) && !file.split(sep).includes('node_modules')) {
+          failures.push(`${path}: skipLibCheck would suppress first-party declaration checks for ${file}`);
+        }
+      }
+    }
     for (const key of [
       'alwaysStrict', 'noImplicitThis', 'strictBindCallApply', 'strictBuiltinIteratorReturn',
       'strictFunctionTypes', 'strictNullChecks', 'strictPropertyInitialization', 'useUnknownInCatchVariables',

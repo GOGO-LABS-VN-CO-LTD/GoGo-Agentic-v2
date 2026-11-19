@@ -1,0 +1,265 @@
+import assert from 'node:assert/strict';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { MockActivityEnvironment } from '@temporalio/testing';
+import { ArtifactEvidenceReader } from '../../src/context/artifacts.ts';
+import { ContextCollector, registeredEvidence } from '../../src/context/collection.ts';
+import { canonicalDigest, planDigest, sha256 } from '../../src/contracts/digests.ts';
+import type { PlanVersion } from '../../src/contracts/domain.ts';
+import type { Brain, Document, Source, ToolManifest } from '../../src/contracts/expansion.ts';
+import { createTrustedAdapter } from '../../src/contracts/identity.ts';
+import type { Product } from '../../src/contracts/scope.ts';
+import type { DockerLauncher } from '../../src/launcher/docker.ts';
+import type { ProviderSlots } from '../../src/launcher/slots.ts';
+import { ArtifactEncryption } from '../../src/persistence/brain.ts';
+import { Commands, goalKey, workflowKey } from '../../src/persistence/commands.ts';
+import type { Command } from '../../src/persistence/commands.ts';
+import type { ResolveEffect } from '../../src/persistence/effects.ts';
+import { scopeKey, scopeParts, withConnection } from '../../src/persistence/postgres.ts';
+import type { ConnectionBroker, ConnectionPool } from '../../src/persistence/postgres.ts';
+import { createReasoningActivity } from '../../src/reasoning/activity.ts';
+import { ROUTES } from '../../src/reasoning/routes.ts';
+import { LaunchArguments, parseTurn, ReasoningStore } from '../../src/reasoning/store.ts';
+import { reasoningActivities } from '../../src/temporal/activities.ts';
+import { GoalOrder } from '../../src/temporal/store.ts';
+import { reduce } from '../../src/temporal/workflows/protocol.ts';
+import type { ReasoningAnchor, Snapshot } from '../../src/temporal/workflows/protocol.ts';
+import { callback, decisionAuthority, effectAuthority, epoch, evidence, grant, grantAuthority, hash,
+  model, organization, owner, planAuthority, session, tool, worker } from '../contracts/fixtures.ts';
+import { provision, storeGrant } from './pg-fixture.ts';
+import { environmentId, fields, goalFor } from './temporal-fixture.ts';
+
+const early = '2026-01-01T00:00:00Z';
+const future = '2999-01-01T00:00:00Z';
+const repo = 'example-repo';
+const commit = 'a'.repeat(40);
+const route = ROUTES.investigator;
+const requested = { provider: route.provider, model: route.model, family: route.family };
+const pin = { manifestId: 'reasoning-launcher-codex', manifestVersion: 'launcher-v1', argumentSchemaVersion: 'reasoning-args-v1',
+  capabilityId: 'reasoning-launcher-codex', purpose: 'reasoning-launch', destination: 'codex' };
+const access = { purpose: 'command', action: 'read' } as const;
+const digests = { effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash };
+export const proofText = (goalId: string) => `Stub evidence for ${goalId}`;
+
+export async function seedReasoningScope(admin: ConnectionPool, scope: Product) {
+  const authenticate = createTrustedAdapter((role: 'owner' | 'worker') => role === 'owner'
+    ? session(owner, scope, 'owner') : { ...session(worker, scope, 'service'), channel: 'worker' });
+  const ownerContext = authenticate('owner');
+  const workerContext = authenticate('worker');
+  const manifest: ToolManifest = { ...tool, workspace: scope, manifestId: pin.manifestId, manifestVersion: pin.manifestVersion,
+    argumentSchemaVersion: pin.argumentSchemaVersion, approvalClass: 'read_only', destination: pin.destination,
+    capability: { ...tool.capability, capabilityId: pin.capabilityId, purpose: pin.purpose,
+      resource: { kind: 'tool', resourceId: pin.manifestId, scope } } };
+  const wrong: ToolManifest = { ...tool, workspace: scope, manifestId: 'g2-alternate-reader', approvalClass: 'read_only',
+    capability: { ...tool.capability, resource: { kind: 'tool', resourceId: 'g2-alternate-reader', scope } } };
+  await provision(admin, async sql => {
+    for (const parent of [organization, { ...organization, workspaceId: scope.workspaceId }, scope]) {
+      await sql.query('INSERT INTO v2.scopes(root_kind,root_id,workspace,product) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING', scopeParts(parent));
+    }
+    for (const context of [ownerContext, workerContext]) {
+      const { principal } = context;
+      await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
+        VALUES ($1,$2,$3,$4,$5,ARRAY['command','jobs','dispatch','knowledge'],ARRAY['read','export','goal_read','command','jobs','dispatch','finance'])`,
+      [scopeKey(scope), principal.subject.principalId, principal.subject.actorId, principal.role, epoch]);
+    }
+    for (const entry of [manifest, wrong]) {
+      const key = [scopeKey(scope), entry.manifestId, entry.manifestVersion];
+      await sql.query('INSERT INTO v2.tool_manifests VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING', [...key, canonicalDigest(entry), entry]);
+      await sql.query('INSERT INTO v2.tool_enablement VALUES ($1,$2,$3,true) ON CONFLICT DO NOTHING', key);
+    }
+  });
+  return { scope, ownerContext, workerContext, manifest, wrong };
+}
+
+type FixtureScope = Awaited<ReturnType<typeof seedReasoningScope>>;
+
+export async function reasoningFixture(admin: ConnectionPool, broker: ConnectionBroker, bindings: FixtureScope, goalId: string,
+  { approved = false, wrongTool = false, window = `${goalId}-window` } = {}) {
+  const { scope, ownerContext, workerContext } = bindings;
+  const path = { scope, goalId };
+  const keys = [...goalKey(path)];
+  const encryptionKey = randomBytes(32);
+  const encryption = new ArtifactEncryption(() => Promise.resolve(encryptionKey));
+  const content = Buffer.from(proofText(goalId));
+  const ref = { evidenceId: 'proof', revision: 1, digest: sha256(content) };
+  const brainId = goalId + '-brain';
+  const brain: Brain = { version: 1, kind: 'product', scope, brainId, ownerPrincipalId: worker.principalId, keyId: goalId + '-key' };
+  const source: Source = { version: 1, scope, brainId, sourceId: goalId + '-source', sourceRevision: commit, aclRevision: 1,
+    collectorPrincipalId: worker.principalId, observedAt: early, digest: ref.digest };
+  const doc: Document = { version: 1, scope, brainId, documentId: goalId + '-document', classification: 'private',
+    digest: ref.digest, source, freshUntil: future };
+  const manifest = wrongTool ? bindings.wrong : bindings.manifest;
+  const planPath = { ...path, planId: approved ? 'approved-fixture' : 'preplan-fixture' };
+  const taskPath = { ...planPath, taskId: 'read-proof' };
+  const modelGrant = { ...grant(worker, manifest.capability, goalId + '-tool', scope), kind: 'direct' as const, expiresAt: future };
+  const base = planAuthority();
+  const approvalGrant = { ...grant(owner, { ...base.plan.tasks[0]!.allowedActions[0]!.capability,
+    capabilityId: base.plan.approvalCapabilityId, action: 'approve', purpose: 'owner-review', exportAllowed: false,
+    resource: { ...planPath, kind: 'approval', resourceId: planPath.planId, taskId: null },
+  }, goalId + '-approve', scope), kind: 'direct' as const, expiresAt: future };
+  const grants = { ...grantAuthority([approvalGrant, modelGrant]), denyWatermark: 0, replayedDenyWatermark: 0 };
+  const input = { scope, brain: brainId, ref };
+  const args = LaunchArguments.parse({ role: 'investigator', snapshot: {
+    repositoryId: repo, commit, files: [{ path: 'proof.txt', digest: ref.digest }],
+  }, input, evidence: [], grantEpoch: epoch, previous: null });
+  const action = { capability: manifest.capability,
+    grant: { grantId: modelGrant.grantId, revision: modelGrant.revision, revokeEpoch: modelGrant.revokeEpoch },
+    argumentsDigest: canonicalDigest(args),
+    tool: { manifestId: manifest.manifestId, manifestVersion: manifest.manifestVersion, manifestHash: canonicalDigest(manifest),
+      destination: manifest.destination, argumentSchemaVersion: manifest.argumentSchemaVersion } };
+  const plan: PlanVersion = { ...base.plan, path: planPath, revision: 2, pinnedModels: [requested], evidence: [ref],
+    tasks: [{ ...base.plan.tasks[0]!, path: taskPath, repositoryId: repo, baseRevision: commit,
+      allowedPaths: ['proof.txt'], allowedActions: [action], evidence: [ref] }] };
+  const callbackAt = (revision: number) => ({ ...callback({ ...base, plan, revision }), callbackId: `${goalId}-callback`, expiresAt: future });
+  const commands = new Commands(broker, {
+    resolveDecision: (_context, _id, live) => Promise.resolve({
+      ...decisionAuthority(live, callbackAt(live.revision)), grants, approvalId: goalId + '-decision',
+      authorization: { capability: approvalGrant.capability, grant: { grantId: approvalGrant.grantId,
+        revision: approvalGrant.revision, revokeEpoch: approvalGrant.revokeEpoch } },
+    }),
+    authorizeAdmission: () => Promise.resolve(approvalGrant), resolvePlanDigests: () => Promise.resolve(digests),
+    resolveReplan: () => Promise.reject(new Error('fixture replan unavailable')),
+    bindAnswer: (_context, _path, control) => Promise.resolve(control.answer.evidenceId === evidence.evidenceId),
+    reconcileLifecycle: (_context, _path, control) => Promise.resolve(control.evidence.evidenceId === evidence.evidenceId),
+  });
+  const collector = new ContextCollector(broker, { read: 'knowledge', export: 'knowledge' }, registeredEvidence([{
+    binding: { path, evidence: input, origin: { kind: 'file', repositoryId: repo,
+      installationId: 'fixture-app', sourceRevision: commit, locator: 'proof.txt' }, adapterId: 'pg-artifact', read: null, export: null },
+    reader: new ArtifactEvidenceReader(encryption.open.bind(encryption)),
+  }]), () => {});
+  const store = new ReasoningStore(broker, workerContext, collector, encryption, brain.keyId);
+  const order = new GoalOrder(broker, workerContext, scope, commands);
+  const snapshot: Snapshot = { goal: workflowKey(environmentId, path), reasoningQueue: '', lineage: randomUUID(),
+    cursor: { sequence: 0, token: null }, phase: 'intake', wait: null, admission: false, reasoning: false,
+    pausedFrom: null, fence: false, pending: null, wake: 0 };
+  const anchor = (): ReasoningAnchor => ({ ref: { goal: snapshot.goal, lineage: snapshot.lineage ?? assert.fail() }, cursor: snapshot.cursor });
+  const project = async () => {
+    for (;;) {
+      const pending = await order.poll(anchor());
+      if (pending.kind === 'idle') return;
+      if (pending.kind !== 'event') assert.fail('fixture fenced');
+      const next = reduce(snapshot, pending.control);
+      const committed = await order.commit({ ref: anchor().ref, before: snapshot.cursor, pending,
+        phase: next.phase, wait: next.wait, admission: next.admission });
+      if (committed.kind !== 'ok') assert.fail('fixture fenced');
+      Object.assign(snapshot, next, { cursor: committed.cursor });
+    }
+  };
+  const sequence = approved ? 5 : 2;
+  const start = { ...fields(path, 'start', sequence - 1), kind: 'goal_control',
+    control: { kind: approved ? 'start_approved_reasoning' : 'start_reasoning' } } as const;
+  const create = { ...fields(path, 'create', 0), kind: 'create_goal', goal: goalFor(path) } as const;
+
+  await provision(admin, async sql => {
+    const k = [keys[0], brainId];
+    await sql.query('INSERT INTO v2.brains (scope_id,brain_id,owner_id,key_id,body) VALUES ($1,$2,$3,$4,$5)',
+      [...k, brain.ownerPrincipalId, brain.keyId, brain]);
+    await sql.query('INSERT INTO v2.sources VALUES ($1,$2,$3,$4,1,$5)', [...k, source.sourceId, commit, source]);
+    await sql.query(`INSERT INTO v2.documents
+      (scope_id,brain_id,document_id,source_id,source_revision,source_acl_revision,acl_revision,expires_at,body,document_revision)
+      VALUES ($1,$2,$3,$4,$5,1,1,$6,$7,1)`, [...k, doc.documentId, source.sourceId, commit, future, doc]);
+    await sql.query('INSERT INTO v2.source_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)', [...k, source.sourceId, worker.principalId, worker.actorId]);
+    await sql.query('INSERT INTO v2.document_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)', [...k, doc.documentId, worker.principalId, worker.actorId]);
+    const ciphertext = await encryption.seal(brain.keyId, content, { scope, brainId, reference: ref });
+    await sql.query("INSERT INTO v2.artifacts VALUES ($1,$2,'proof',1,$3,$4,$5)", [...k, ref.digest, ciphertext, brain.keyId]);
+    await sql.query("INSERT INTO v2.artifact_documents VALUES ($1,$2,'proof',1,$1,$2,$3,$4,$5,1)", [...k, doc.documentId, commit, ref.digest]);
+    await storeGrant(sql, modelGrant, ownerContext);
+    await storeGrant(sql, approvalGrant, ownerContext);
+  });
+
+  async function bindTurn(ordinal = 0) {
+    const name = `${goalId}-${ordinal}`;
+    const run = { ...taskPath, executionRunId: name + '-run' };
+    const sample = effectAuthority({ ...base, plan, revision: sequence }, null);
+    const isolation = { ...sample.isolation, scope, repositoryId: repo, worktreeId: name + '-tree', leaseId: name + '-lease' };
+    const invocationId = name + '-invocation';
+    const intent = { ...sample.recordedIntent, path: run, approvedAction: action, logicalActionId: name + '-action', expectedRevision: sequence };
+    const attempt = { version: 1, path: run, logicalActionId: intent.logicalActionId, sequence: 1,
+      deliveryAttemptId: name + '-attempt', recordedAt: early };
+    const turn = parseTurn({ args, attempt, intent, invocation: { version: 1, invocationId, scope, costCenterId: scope.productId,
+      brainId, work: { kind: 'execution', run, deliveryAttemptId: attempt.deliveryAttemptId, fixRoundId: intent.fixRoundId },
+      issueId: null, agentRole: 'investigator', phase: 'plan', traceId: name, correlationId: name, requested,
+      route: route.ledger, billingAccountId: 'fixture', reservedAt: early } });
+    if (!approved && ordinal === 0) {
+      await withConnection(admin, async sql => {
+        await sql.query('INSERT INTO v2.plan_versions VALUES ($1,$2,$3,$4,$5,$6)',
+          [...keys, plan.path.planId, plan.revision, planDigest(plan), plan]);
+        await sql.query('INSERT INTO v2.plan_tasks VALUES ($1,$2,$3,$4)', [...keys, plan.path.planId, run.taskId]);
+      });
+    }
+    await provision(admin, async sql => {
+      await sql.query('INSERT INTO v2.execution_bindings VALUES ($1,$2,$3,$4,$5,$6,$7)',
+        [keys[0], isolation.queueId, isolation.credentialId, isolation.repositoryId, isolation.worktreeId, isolation.leaseId, isolation]);
+      if (ordinal === 0) await sql.query('INSERT INTO v2.reasoning_requests VALUES ($1,$2,$3,$4)', [...keys, sequence, turn]);
+      else await sql.query('INSERT INTO v2.reasoning_retries VALUES ($1,$2,$3,$4,$5)', [...keys, sequence, ordinal, turn]);
+    });
+    await broker.run(workerContext, access, async sql => {
+      const runKeys = [...keys, run.planId, run.taskId, run.executionRunId];
+      const lease = { ...sample.lease, path: run, leaseId: isolation.leaseId, worktreeId: isolation.worktreeId,
+        acquiredAt: early, expiresAt: new Date(Date.now() + 300_000).toISOString() };
+      await sql.query('INSERT INTO v2.executions VALUES ($1,$2,$3,$4,$5,$6)',
+        [...runKeys, { ...sample.execution, path: run, isolation, invocationId, requestedModel: requested, servedModel: null }]);
+      await sql.query('INSERT INTO v2.leases VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)',
+        [...runKeys, lease.worktreeId, lease.leaseId, lease.epoch, lease.scopeEpoch, lease.state, lease.expiresAt, lease]);
+    });
+    return turn;
+  }
+
+  async function begin() {
+    await commands.execute(ownerContext, create);
+    await project();
+    if (approved) {
+      await commands.execute(ownerContext, { ...fields(path, 'plan', 1), kind: 'publish_plan', plan });
+      await project();
+      await commands.execute(ownerContext, { ...fields(path, 'approve', 2), kind: 'record_decision', callback: callbackAt(2) });
+      await project();
+      assert.equal(await order.admit(anchor()), 'ok');
+      await project();
+    }
+    const turn = await bindTurn();
+    await commands.execute(ownerContext, start);
+    await project();
+    return turn;
+  }
+  const resolve: ResolveEffect = () => Promise.resolve({ currentRepositoryRevision: commit, currentRisk: 'low', grants, budgetAuthorized: true });
+  const runtime = async (launcher: DockerLauncher, slots: ProviderSlots, root: string, overrides: Partial<Parameters<typeof createReasoningActivity>[0]> = {}) =>
+    createReasoningActivity({ store, broker, launcher, slots, root, window, resolveEffect: resolve,
+      resolvePlanDigests: () => Promise.resolve(digests), requirements: () => Promise.resolve({ acceptance: [], contracts: [] }),
+      recipient: () => worker, v1Permit: () => Promise.resolve(() => {}), notify: () => Promise.resolve(), ...overrides });
+  const execute = (command: Command) => commands.execute(ownerContext, command);
+  const appendPlanningUsage = (revision: number) => {
+    const instant = new Date().toISOString();
+    const recordId = `${goalId}-background-usage`;
+    return execute({ ...fields(path, 'usage', revision), kind: 'append_usage', record: {
+      kind: 'reservation', version: 1, recordId, recordedAt: instant,
+      invocation: { version: 1, invocationId: recordId, scope, costCenterId: scope.productId,
+        brainId: null, work: { kind: 'planning', goalId, planningWorkId: recordId },
+        issueId: null, agentRole: 'supervisor', phase: 'plan', traceId: recordId, correlationId: recordId,
+        requested: model, route: 'codex_cli', billingAccountId: 'fixture', reservedAt: instant },
+    } });
+  };
+  const run = async (reason: Awaited<ReturnType<typeof runtime>>, input = anchor()) =>
+    new MockActivityEnvironment().run(reasoningActivities(order, reason).reason, input);
+  const dbState = (attempt: string) => withConnection(admin, async sql => {
+    const start = (await sql.query(`SELECT started_at IS NOT NULL AS started FROM v2.delivery_attempts
+      WHERE scope_id=$1 AND goal_id=$2 AND attempt_id=$3`, [...keys, attempt])).rows[0]?.started;
+    const statuses = (await sql.query(`SELECT status FROM v2.effect_receipts
+      WHERE scope_id=$1 AND goal_id=$2 AND attempt_id=$3 ORDER BY sequence`, [...keys, attempt])).rows.map(row => row.status);
+    return { start, statuses };
+  });
+  return { path, scope, keys, ownerContext, workerContext, plan, sequence, window, commands, store, order, snapshot,
+    create, start, anchor, begin, bindTurn, project, resolve, runtime, run, execute, appendPlanningUsage, dbState };
+}
+
+export async function openWindow(admin: ConnectionPool, scope: Product, window: string) {
+  await provision(admin, async sql => {
+    await sql.query(`INSERT INTO v2.reasoning_windows
+      (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros)
+      VALUES ($1,$2,statement_timestamp(),statement_timestamp()+interval '5 minutes',10,0)`,
+    [scopeKey(scope), window]);
+  });
+}
+
+export async function closeWindow(admin: ConnectionPool, scope: Product, window: string) {
+  await withConnection(admin, sql => sql.query(`UPDATE v2.reasoning_windows SET ends_at=LEAST(ends_at,clock_timestamp())
+    WHERE scope_id=$1 AND window_id=$2`, [scopeKey(scope), window]));
+}

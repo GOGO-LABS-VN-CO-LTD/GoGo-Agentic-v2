@@ -1,0 +1,100 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { project, ensureEnvelope, workflowQueues } from '../../src/temporal/wire.ts';
+import { reduce, shouldRollover } from '../../src/temporal/workflows/protocol.ts';
+import type { Snapshot, WaitRef } from '../../src/temporal/workflows/protocol.ts';
+import { gogo, productB } from '../contracts/fixtures.ts';
+
+const initial: Snapshot = {
+  goal: 'a'.repeat(64), reasoningQueue: 'reasoning', lineage: null, cursor: { sequence: 0, token: null },
+  phase: 'intake', wait: null, admission: false, reasoning: false, pausedFrom: null, fence: false, pending: null, wake: 0,
+};
+const wait: WaitRef = { kind: 'question', digest: 'b'.repeat(64), epoch: 4, deadlineMs: 1_900_000_000_000 };
+
+void test('phase order preserves stop, cancel, verification and approval invariants', () => {
+  const started = reduce(initial, { kind: 'start_reasoning' });
+  const pending = reduce(started, { kind: 'reasoned', wait });
+  const stopped = reduce(pending, { kind: 'stop' });
+  assert.equal(stopped.phase, 'paused');
+  assert.deepEqual(stopped.wait, wait);
+  const replanned = reduce(stopped, { kind: 'material_replan' });
+  assert.equal(replanned.wait, null);
+  assert.equal(reduce(replanned, { kind: 'resume' }).phase, 'replanning');
+  assert.equal(reduce(stopped, { kind: 'admitted' }), stopped);
+  const resumed = reduce(stopped, { kind: 'resume' });
+  assert.equal(resumed.phase, 'waiting_input');
+  assert.equal(reduce(resumed, { kind: 'answer', digest: wait.digest, epoch: wait.epoch - 1 }), resumed);
+  assert.equal(reduce(resumed, { kind: 'answer', digest: wait.digest, epoch: wait.epoch }).phase, 'reasoning');
+  assert.equal(reduce(resumed, { kind: 'expire', digest: wait.digest, epoch: wait.epoch }).phase, 'paused');
+  const cancelling = reduce(resumed, { kind: 'cancel' });
+  assert.equal(cancelling.wait, null);
+  assert.equal(reduce(cancelling, { kind: 'resume' }), cancelling);
+  const cancelled = reduce(cancelling, { kind: 'finish_cancel' });
+  assert.equal(cancelled.phase, 'cancelled');
+  assert.equal(reduce(cancelled, { kind: 'start_reasoning' }), cancelled);
+  const plan = reduce(initial, { kind: 'plan' });
+  const approved = reduce(plan, { kind: 'approve' });
+  const running = reduce(approved, { kind: 'admitted' });
+  assert.equal(running.phase, 'executing');
+  assert.equal(reduce(running, { kind: 'material_replan' }).admission, false);
+  assert.equal(reduce(running, { kind: 'complete' }), running);
+  assert.equal(reduce(reduce(running, { kind: 'verify' }), { kind: 'complete' }).phase, 'completed');
+});
+
+void test('scope-derived queue isolation and envelope and history caps', () => {
+  const queues = workflowQueues('fixture', gogo);
+  assert.notEqual(queues.control, queues.reasoning);
+  assert.notEqual(queues.control, workflowQueues('fixture', productB).control);
+  assert.notEqual(queues.control, workflowQueues('other-env', gogo).control);
+  assert.throws(() => ensureEnvelope('é'.repeat(2500)), /workflow_envelope_too_large/);
+  assert.equal(shouldRollover(4_800, 1), true);
+  assert.equal(shouldRollover(10, 3_750_000), true);
+  assert.equal(shouldRollover(4_799, 3_749_999), false);
+});
+
+void test('workflow projections discard even ID-shaped payload data', () => {
+  const secret = 'Opaque-looking-Company-canary';
+  const reference = { evidenceId: secret, digest: 'a'.repeat(64), revision: 1 };
+  const projected = project({
+    version: 1, kind: 'goal_phase', path: { scope: gogo, goalId: secret }, sequence: 1, scopeEpoch: 1, eventId: secret,
+    commandId: secret, reference, correlationId: secret, occurredAt: '2026-01-01T00:00:00Z',
+  }, { kind: 'reasoned', checkpoint: reference, wait: {
+    kind: 'question', reference, epoch: 1, deadline: '2026-01-02T00:00:00Z',
+  } });
+  assert.ok(!JSON.stringify(projected).includes(secret));
+  assert.equal(projected.control.kind, 'reasoned');
+});
+
+void test('G2-04 an approved wait resumed after stop orders reauthorization after accepting the answer', () => {
+  const answer = { kind: 'answer', digest: wait.digest, epoch: wait.epoch } as const;
+  for (const kind of ['question', 'handoff'] as const) {
+    const waiting: Snapshot = { ...initial, phase: 'waiting_input', approvedReasoning: true, wait: { ...wait, kind } };
+    const resumed = reduce(reduce(waiting, { kind: 'stop' }), { kind: 'resume' });
+    assert.deepEqual(resumed.wait, waiting.wait);
+    const answered = reduce(resumed, answer);
+    assert.equal(answered.phase, 'executing');
+    assert.equal(answered.wait, null);
+    assert.equal(answered.reasoning, true);
+    assert.equal(answered.admission, true);
+    assert.equal(reduce(answered, { kind: 'admitted' }).admission, false);
+  }
+});
+
+void test('G2-13 markerless replay refuses to register handlers or resume the Goal', async () => {
+  const { goalWorkflow } = await import('../../src/temporal/workflows/goal.ts');
+  const handlers = new Map<string, unknown>();
+  const activator = { info: { runId: 'legacy' }, queryHandlers: handlers, signalHandlers: handlers,
+    patchInternal: (marker: string) => marker !== 'v2-reasoning-trigger',
+    dispatchBufferedSignals() { throw new Error('markerless workflow installed its wake handler'); } };
+  Object.defineProperty(globalThis, '__TEMPORAL_ACTIVATOR__', { configurable: true, value: activator });
+  try {
+    for (const continuation of [
+      { ...initial, phase: 'waiting_input', approvedReasoning: true, wait },
+      { ...initial, phase: 'executing', reasoning: true, cursor: { sequence: 5, token: 'e'.repeat(64) } },
+    ] satisfies Snapshot[]) {
+      await assert.rejects(goalWorkflow({ goal: initial.goal, reasoningQueue: initial.reasoningQueue, continuation }),
+        /unsupported_reasoning_history/);
+    }
+    assert.equal(handlers.size, 0);
+  } finally { Reflect.deleteProperty(globalThis, '__TEMPORAL_ACTIVATOR__'); }
+});

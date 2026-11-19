@@ -12,6 +12,17 @@ import { Commands } from '../../src/persistence/commands.ts';
 import { ArtifactEncryption, BrainQueries } from '../../src/persistence/brain.ts';
 import { authenticate, gogo, personal, planAuthority, ownerGrant, grantRef } from '../contracts/fixtures.ts';
 
+void test('0009 keeps the migration role and brackets the policy function ownership transfers', async () => {
+  const sql = await readFile(new URL('../../migrations/0009_context.sql', import.meta.url), 'utf8');
+  assert.doesNotMatch(sql, /\b(?:SET\s+(?:(?:LOCAL|SESSION)\s+)?|RESET\s+)(?:ROLE|SESSION\s+AUTHORIZATION)\b/i);
+  assert.deepEqual(sql.match(/^(?:(?:GRANT|REVOKE) CREATE ON SCHEMA|ALTER FUNCTION)\b.*;$/gm), [
+    'GRANT CREATE ON SCHEMA v2 TO v2_policy;',
+    'ALTER FUNCTION v2.evidence_grant(text,text,bigint,bigint,text,text) OWNER TO v2_policy;',
+    'ALTER FUNCTION v2.context_source_digest(text,text,text,bigint,text) OWNER TO v2_policy;',
+    'REVOKE CREATE ON SCHEMA v2 FROM v2_policy;',
+  ]);
+});
+
 void test('E-06 a checked-out driver error rejects work and discards that client', async t => {
   const release = t.mock.fn<(destroy?: boolean) => void>();
   const client = Object.assign(new pg.Client(), { release });

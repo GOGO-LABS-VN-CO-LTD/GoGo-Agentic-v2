@@ -233,6 +233,7 @@ export class Recovery {
       const current = await transaction(client, async sql => {
         const state = await gate(sql);
         await sql.query('UPDATE v2.recovery_gate SET is_open=false, restore_required=true WHERE singleton');
+        await sql.query('SELECT v2.close_restored_goal_admission()');
         return state;
       });
       if (current.pending) await this.journal.append(current.pending);

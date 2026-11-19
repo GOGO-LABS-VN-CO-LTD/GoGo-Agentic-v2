@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { readFile } from 'node:fs/promises';
+import type { ReasoningMigrationKeys } from '../reasoning/migrate.ts';
 import { z } from 'zod';
 import { sha256 } from '../contracts/digests.ts';
 import { requireContext } from '../contracts/identity.ts';
@@ -181,9 +182,9 @@ export class ConnectionBroker {
 }
 
 export const migrations = ['0001_identity.sql', '0002_brain.sql', '0003_control.sql', '0005_effect_fences.sql',
-  '0006_effect_start.sql'] as const;
+  '0006_effect_start.sql', '0007_workflow.sql', '0008_reasoning.sql', '0009_context.sql', '0010_reasoning_fences.sql', '0011_reasoning_recovery.sql'] as const;
 
-export async function migrate(pool: ConnectionPool): Promise<void> {
+export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys): Promise<void> {
   // SQL files are a deployment artifact next to src or two directories above the emitted module.
   const directory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';
   const scripts = await Promise.all(migrations.map(async name => ({
@@ -206,6 +207,10 @@ export async function migrate(pool: ConnectionPool): Promise<void> {
         }
       } else {
         await sql.query(script.sql);
+        if (script.name === '0011_reasoning_recovery.sql') {
+          const { migrateReasoningContent } = await import('../reasoning/migrate.ts');
+          await migrateReasoningContent(sql, reasoningKeys);
+        }
         await sql.query('INSERT INTO public.v2_migration_history VALUES ($1, $2, $3)', [index + 1, script.name, checksum]);
       }
     }

@@ -10,6 +10,7 @@
     "noEmitOnError": true,
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,
+    "skipLibCheck": true,
     "verbatimModuleSyntax": true,
     "isolatedModules": true,
     "rewriteRelativeImportExtensions": true,

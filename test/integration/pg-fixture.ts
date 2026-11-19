@@ -1,0 +1,51 @@
+import type { Grant } from '../../src/contracts/expansion.ts';
+import type { TenantContext } from '../../src/contracts/identity.ts';
+import { migrate, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
+
+export const PGVECTOR_IMAGE = 'pgvector/pgvector:0.8.1-pg17@sha256:3e8b3adfd27b5707128f60956f62a793c3c9326ea8cfaf0eab7adccb5d700b21';
+// Testcontainers takes memory in GiB.
+export const CONTAINER_QUOTA = { cpu: 1, memory: 1 } as const;
+
+const inspect = (pool: ConnectionPool, work: (sql: Sql) => Promise<unknown>) => withConnection(pool, work);
+
+export async function bootstrap(admin: ConnectionPool) {
+  await inspect(admin, sql => sql.query(`
+    CREATE ROLE v2_owner NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_policy NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_provision NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_recovery NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    GRANT v2_policy,v2_recovery TO v2_owner;
+    CREATE ROLE v2_app_fixture LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE v2_app PASSWORD 'v2-app-fixture';
+    CREATE ROLE v2_recovery_fixture LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE v2_recovery PASSWORD 'v2-recovery-fixture';
+    GRANT CREATE ON DATABASE test TO v2_owner;
+    GRANT CREATE ON SCHEMA public TO v2_owner;
+    CREATE EXTENSION vector WITH SCHEMA public;
+  `));
+  await migrate(admin);
+  await migrate(admin);
+}
+
+export async function provision(admin: ConnectionPool, work: (sql: Sql) => Promise<void>) {
+  await withConnection(admin, client => transaction(client, async sql => {
+    await sql.query('SET LOCAL ROLE v2_provision');
+    await work(sql);
+  }));
+}
+
+export async function storeGrant(sql: Sql, grant: Extract<Grant, { kind: 'direct' }>, grantor: TenantContext) {
+  const { capability, grantee, granteeScope } = grant;
+  const scope = scopeKey(capability.resource.scope);
+  await sql.query('INSERT INTO v2.grant_epochs VALUES ($1,$2,$3,$4,$5)',
+    [scope, grant.grantId, grant.revision, grant.revokeEpoch, grant.policyVersion]);
+  await sql.query(`INSERT INTO v2.grants
+    (scope_id,grant_id,revision,revoke_epoch,policy_version,grantor_scope,grantor_actor,grantor_principal,
+      grantee_scope,grantee_actor,grantee_principal,capability_id,resource_kind,resource_id,action,purpose,export_allowed,
+      delegation_allowed,issued_at,expires_at,body)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
+  [scope, grant.grantId, grant.revision, grant.revokeEpoch, grant.policyVersion, scopeKey(grantor.principal.scope),
+    grant.grantor.actorId, grant.grantor.principalId, scopeKey(granteeScope), grantee.actorId, grantee.principalId,
+    capability.capabilityId, capability.resource.kind, capability.resource.resourceId, capability.action, capability.purpose,
+    capability.exportAllowed, grant.delegationAllowed, grant.issuedAt, grant.expiresAt, grant]);
+}

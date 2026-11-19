@@ -5,18 +5,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Event } from '../../src/contracts/domain.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
-import * as commands from '../../src/persistence/commands.ts';
+import { ackDelivery, claimNext } from '../../src/persistence/commands.ts';
+import type { OutboxClaim } from '../../src/persistence/commands.ts';
 import type { ConnectionBroker } from '../../src/persistence/postgres.ts';
-
-type Claim = { event: Event; workerId: string; fencingToken: string };
-type Ack = { eventId: string; workerId: string; fencingToken: string };
-
-// Phase B API contract. Both exports are absent on develop@696ae74.
-type OutboxClaimsApi = {
-  claimNext: (broker: ConnectionBroker, context: TenantContext, path: GoalPath,
-    options: { workerId: string; leaseMs: number }) => Promise<Claim | null>;
-  ackDelivery: (broker: ConnectionBroker, context: TenantContext, path: GoalPath, ack: Ack) => Promise<boolean>;
-};
 
 type Fixture = {
   broker: ConnectionBroker;
@@ -27,20 +18,6 @@ type Fixture = {
 
 // Registered by postgres.test.ts inside the existing V2_PG_IT PostgreSQL harness.
 export async function testOutboxClaims(t: TestContext, { broker, context, seed, ackRows }: Fixture) {
-  const pendingApi: typeof commands & Partial<OutboxClaimsApi> = commands;
-  const { claimNext, ackDelivery } = pendingApi;
-  if (!claimNext || !ackDelivery) {
-    const skip = 'Phase B requires claimNext and ackDelivery with a claim lease and fencing token';
-    for (const title of [
-      'E-02 worker crash after deliver before ACK redelivers with the same event ID',
-      'E-02 duplicate delivery keeps one ACK',
-      'E-02 stale worker cannot ACK after expiry and reclaim',
-    ]) {
-      await t.test(title, { skip }, () => {});
-    }
-    return;
-  }
-
   const claim = async (path: GoalPath, workerId: string, leaseMs: number) => {
     const result = await claimNext(broker, context, path, { workerId, leaseMs });
     assert.ok(result, 'worker did not claim the event');
@@ -61,7 +38,7 @@ export async function testOutboxClaims(t: TestContext, { broker, context, seed, 
     assert.fail('a replacement worker did not reclaim the unacknowledged event');
   };
 
-  const ack = (delivery: Claim, workerId = delivery.workerId, fencingToken = delivery.fencingToken) =>
+  const ack = (delivery: OutboxClaim, workerId = delivery.workerId, fencingToken = delivery.fencingToken) =>
     ackDelivery(broker, context, delivery.event.path, { eventId: delivery.event.eventId, workerId, fencingToken });
 
   await t.test('E-02 worker crash after deliver before ACK redelivers with the same event ID', async () => {

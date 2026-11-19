@@ -19,7 +19,12 @@ export type ConnectionPool = {
 const requirePackage = createRequire(import.meta.url);
 const applicationPoolCap = 16;
 let reservedConnections = 0;
-type PoolConfig = { connectionString: string; max: number };
+type PoolConfig = {
+  connectionString: string;
+  max: number;
+  statement_timeout: number;
+  idle_in_transaction_session_timeout: number;
+};
 type DriverPool = ConnectionPool & { on(event: 'error', listener: (error: Error) => void): void };
 function hasPool(value: unknown): value is { Pool: new (config: PoolConfig) => DriverPool } {
   return typeof value === 'object' && value !== null && 'Pool' in value && typeof value.Pool === 'function';
@@ -30,7 +35,7 @@ export function postgresPool(connectionString: string, max: number): ConnectionP
   if (!Number.isInteger(max) || max < 1 || reservedConnections + max > applicationPoolCap) return deny('invalid_pool_cap');
   const driver: unknown = requirePackage('pg');
   if (!hasPool(driver)) return deny('invalid_pg_driver');
-  const pool = new driver.Pool({ connectionString, max });
+  const pool = new driver.Pool({ connectionString, max, statement_timeout: 30_000, idle_in_transaction_session_timeout: 15_000 });
   // pg removes the failed idle client before emitting this event on the pool.
   pool.on('error', () => process.emitWarning('PostgreSQL idle client disconnected', { code: 'V2_PG_IDLE_CLIENT' }));
   reservedConnections += max;
@@ -114,7 +119,7 @@ export class ConnectionBroker {
   }
 }
 
-export const migrations = ['0001_identity.sql', '0002_brain.sql', '0003_control.sql'] as const;
+export const migrations = ['0001_identity.sql', '0002_brain.sql', '0003_control.sql', '0005_effect_fences.sql'] as const;
 
 export async function migrate(pool: ConnectionPool): Promise<void> {
   // SQL files are a deployment artifact next to src or two directories above the emitted module.

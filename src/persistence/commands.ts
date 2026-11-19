@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   ApprovalSchema, CallbackSchema, EventSchema, FindingSchema, GoalSchema, PlanVersionSchema, ReasoningOutputSchema, ReplanDecisionSchema,
@@ -289,19 +290,61 @@ export class Commands {
   }
 }
 
-// The consumer sees committed events only. Its stable event ID is the receiver's dedupe key.
+export type OutboxClaim = { event: Event; workerId: string; fencingToken: string };
+type DeliveryAck = { eventId: string; workerId: string; fencingToken: string };
+const outboxRequest = { purpose: 'jobs', action: 'read' } as const;
+
+// Active claims are skipped so a slow receiver cannot block another delivery.
+export async function claimNext(broker: ConnectionBroker, context: TenantContext, path: GoalPath,
+  options: { workerId: string; leaseMs: number }): Promise<OutboxClaim | null> {
+  requireContext(context, path.scope, context.scopeEpoch);
+  const workerId = id.parse(options.workerId);
+  const leaseMs = z.int().positive().max(2_147_483_647).parse(options.leaseMs);
+  const fencingToken = randomUUID();
+  return broker.run(context, outboxRequest, async sql => {
+    const result = await sql.query(`WITH candidate AS (
+      SELECT scope_id, goal_id, sequence FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2
+        AND delivered_at IS NULL AND (claim_expires_at IS NULL OR claim_expires_at <= clock_timestamp())
+      ORDER BY sequence LIMIT 1 FOR UPDATE SKIP LOCKED
+    ) UPDATE v2.outbox o SET claimant_id=$3, claim_token=$4,
+      claim_expires_at=clock_timestamp() + $5::integer * interval '1 millisecond'
+    FROM candidate c WHERE (o.scope_id,o.goal_id,o.sequence) = (c.scope_id,c.goal_id,c.sequence)
+    RETURNING o.body`, [...goalKey(path), workerId, fencingToken, leaseMs]);
+    const row = result.rows[0];
+    return row ? { event: EventSchema.parse(row.body), workerId, fencingToken } : null;
+  });
+}
+
+async function finishClaim(broker: ConnectionBroker, context: TenantContext, path: GoalPath, ack: DeliveryAck,
+  delivered: boolean): Promise<boolean> {
+  requireContext(context, path.scope, context.scopeEpoch);
+  const keys = [...goalKey(path), id.parse(ack.eventId), id.parse(ack.workerId), z.uuid().parse(ack.fencingToken)];
+  return broker.run(context, outboxRequest, async sql => {
+    // Acquire the row first so expiry is evaluated even after waiting for another writer.
+    const match = `scope_id=$1 AND goal_id=$2 AND event_id=$3 AND claimant_id=$4 AND claim_token=$5 AND delivered_at IS NULL`;
+    if (!(await sql.query(`SELECT 1 FROM v2.outbox WHERE ${match} FOR UPDATE`, keys)).rowCount) return false;
+    const result = await sql.query(`UPDATE v2.outbox SET delivered_at=CASE WHEN $6 THEN clock_timestamp() ELSE NULL END,
+      claimant_id=NULL, claim_token=NULL, claim_expires_at=NULL WHERE ${match} AND claim_expires_at > clock_timestamp()`,
+    [...keys, delivered]);
+    return result.rowCount === 1;
+  });
+}
+
+export function ackDelivery(broker: ConnectionBroker, context: TenantContext, path: GoalPath, ack: DeliveryAck): Promise<boolean> {
+  return finishClaim(broker, context, path, ack, true);
+}
+
+// The receiver deduplicates by the committed event ID, including after a lost reply.
 export async function deliverNext(broker: ConnectionBroker, context: TenantContext, path: GoalPath,
   deliver: (event: Event) => Promise<void>): Promise<boolean> {
-  requireContext(context, path.scope, context.scopeEpoch);
-  return broker.run(context, { purpose: 'jobs', action: 'read' }, async sql => {
-    const keys = [...goalKey(path)];
-    const result = await sql.query(`SELECT body FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2
-      AND delivered_at IS NULL ORDER BY sequence LIMIT 1 FOR UPDATE`, keys);
-    if (!result.rows[0]) return false;
-    const event = EventSchema.parse(result.rows[0].body);
-    await deliver(event);
-    await sql.query(`UPDATE v2.outbox SET delivered_at=clock_timestamp() WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3`,
-      [...keys, event.sequence]);
-    return true;
-  });
+  const claim = await claimNext(broker, context, path, { workerId: randomUUID(), leaseMs: 30_000 });
+  if (!claim) return false;
+  const ack = { eventId: claim.event.eventId, workerId: claim.workerId, fencingToken: claim.fencingToken };
+  try {
+    await deliver(claim.event);
+  } catch (error) {
+    await finishClaim(broker, context, path, ack, false).catch(() => false);
+    throw error;
+  }
+  return ackDelivery(broker, context, path, ack);
 }

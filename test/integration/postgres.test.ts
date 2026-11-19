@@ -951,6 +951,27 @@ void test('PostgreSQL + pgvector persistence and restore', {
     }
   });
 
+  await t.test('E-01 releasing the dispatched lease records unknown for its exact attempt', async () => {
+    const fixture = await seedDispatch('release-marks-unknown');
+    const { intent, attempt, leaseId, leaseEpoch } = fixture;
+    const dispatch = pauseCallback(pause => effects.dispatch(contexts.gogo, intent, attempt, args, async (input, token) => {
+      assert.deepEqual(input, attempt);
+      assert.deepEqual(token, { leaseId, leaseEpoch, attemptId: attempt.deliveryAttemptId });
+      await pause();
+      return remoteSuccess;
+    }));
+    try {
+      await within(dispatch.pending, 'invoke did not receive the fence');
+      await releaseLease(fixture);
+      assert.deepEqual(await receiptStatuses(attempt), ['unknown']);
+    } finally {
+      dispatch.resume();
+      await Promise.allSettled([dispatch.result]);
+    }
+    await assert.rejects(dispatch.result, /effect_reconciliation_required/);
+    assert.deepEqual(await receiptStatuses(attempt), ['unknown']);
+  });
+
   await t.test('E-01 F-06 a release that wins the final authorization race prevents invoke', async () => {
     const fixture = await seedDispatch('release-before-invoke');
     let checks = 0;

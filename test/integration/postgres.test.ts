@@ -420,7 +420,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
       [scopeKey(productB)]);
       assert.deepEqual(data.rows, []);
     });
-    await api.export(contexts.gogo, 'knowledge', organization, 'brain', () => Promise.resolve(true), docs => Promise.resolve(assert.equal(docs.length, 1)));
+    const exported: string[] = [];
+    await api.export(contexts.gogo, 'knowledge', organization, 'brain', () => Promise.resolve(true), (document, signal) => {
+      signal.throwIfAborted();
+      exported.push(document.documentId);
+      return Promise.resolve();
+    });
+    assert.deepEqual(exported, ['document']);
     await assert.rejects(api.export(contexts.gogo, 'knowledge', organization, 'brain', () => Promise.resolve(false), () => assert.fail('export emitted without consent')), /export_consent_required/);
     await assert.rejects(deliverNext(broker, contexts.b, path, () => assert.fail('foreign job')), /invalid_or_stale_scope/);
     await assert.rejects(provision(admin, async sql => {
@@ -1121,6 +1127,49 @@ void test('PostgreSQL + pgvector persistence and restore', {
     });
   }
 
+  for (const [change, denial] of [
+    ['config', /stale_plan_binding/],
+    ['budget-policy', /stale_plan_binding/],
+    ['budget-authority', /budget_policy_denied/],
+    ['repository', /outside_approved_plan/],
+    ['unchanged', null],
+  ] as const) {
+    await t.test(`E-08 start resolves current authority after authorization commits (${change})`, async () => {
+      const { intent, attempt } = await seedDispatch('start-authority-' + change);
+      let commits = 0;
+      const launchBroker = new class extends ConnectionBroker {
+        override async run<T>(context: TenantContext, request: Parameters<ConnectionBroker['run']>[1],
+          work: (sql: Sql) => Promise<T>): Promise<T> {
+          const result = await super.run(context, request, work);
+          commits++;
+          return result;
+        }
+      }(app, journal);
+      const dispatcher = new Effects(launchBroker, async () => {
+        const facts = await resolveEffect();
+        if (commits === 2 && change === 'budget-authority') return { ...facts, budgetAuthorized: false };
+        if (commits === 2 && change === 'repository') return { ...facts, currentRepositoryRevision: 'new-head' };
+        return facts;
+      }, async () => {
+        const digests = await resolvePlanDigests();
+        if (commits === 2 && change === 'config') return { ...digests, effectiveConfigDigest: 'b'.repeat(64) };
+        if (commits === 2 && change === 'budget-policy') return { ...digests, budgetPolicyDigest: 'b'.repeat(64) };
+        return digests;
+      });
+      let invokes = 0;
+      const result = dispatcher.dispatch(contexts.gogo, intent, attempt, args, () => {
+        invokes++;
+        return Promise.resolve(remoteSuccess);
+      });
+      if (denial) await assert.rejects(result, denial);
+      else assert.equal(await result, 'confirmed');
+      assert.equal(invokes, denial ? 0 : 1);
+      const started = await broker.run(contexts.gogo, control, sql => sql.query(
+        'SELECT started_at IS NOT NULL AS started FROM v2.delivery_attempts WHERE attempt_id=$1', [attempt.deliveryAttemptId]));
+      assert.deepEqual(started.rows, [{ started: !denial }]);
+    });
+  }
+
   await t.test('E-04 expiry during invoke persists unknown despite a successful reply', async () => {
     const fixture = await seedDispatch('expiry-during-invoke');
     const dispatch = dispatchPaused(fixture, effects, remoteSuccess);
@@ -1350,9 +1399,43 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await recovery().apply(denyRead);
     assert.equal((await raw()).rowCount, 0);
     assert.equal((await journal.head()).sequence, 1);
-    await recovery().apply({ ...denyRead, commandId: 'revoke-export', targetId: 'company-export' });
+  });
+
+  await t.test('E-10 a terminated export cannot resume writing after grant revocation', async () => {
+    const exportPool = pool('test', 'app', 1, 'e10-export');
+    const api = new BrainQueries(new ConnectionBroker(exportPool, journal));
+    const finished = latch();
+    let aborted = false;
+    const emitted: string[] = [];
+    const paused = pauseCallback(pause => api.export(contexts.gogo, 'knowledge', organization, 'brain',
+      () => Promise.resolve(true), async (document, signal) => {
+        try {
+          await pause();
+          aborted = signal.aborted;
+          signal.throwIfAborted();
+          emitted.push(document.documentId);
+        } finally {
+          finished.open();
+        }
+      }));
+    const failed = assert.rejects(paused.result, /terminat|connection/i);
+    try {
+      await within(paused.pending, 'export did not reach the writer');
+      const killed = await withConnection(host, sql => sql.query(`SELECT pg_terminate_backend(pid) AS killed
+        FROM pg_stat_activity WHERE datname='test' AND application_name='e10-export' AND state='idle in transaction'`));
+      assert.deepEqual(killed.rows, [{ killed: true }]);
+      await within(failed, 'connection loss did not fail export');
+      await recovery().apply({ kind: 'revoke_grant', scope: organization, commandId: 'revoke-export', targetId: 'company-export' });
+    } finally {
+      paused.resume();
+      await Promise.allSettled([paused.result, failed]);
+      await close(exportPool);
+    }
+    await within(finished.wait, 'paused writer never resumed');
+    assert.equal(aborted, true);
+    assert.deepEqual(emitted, []);
     await new BrainQueries(broker).export(contexts.gogo, 'knowledge', organization, 'brain', () => Promise.resolve(true),
-      docs => Promise.resolve(assert.deepEqual(docs, [])));
+      () => assert.fail('revoked document emitted'));
   });
 
   await t.test('RestoreBeforeTombstoneStillDenies', async () => {
@@ -1397,7 +1480,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       .run(contexts.gogo, read, () => assert.fail('unavailable authority admitted a read')), /journal unavailable/);
     assert.deepEqual(await copy.documents(contexts.gogo, 'knowledge', organization, 'brain'), []);
     assert.deepEqual(await copy.documents(contexts.gogo, 'knowledge', gogo, 'brain'), []);
-    await copy.export(contexts.gogo, 'knowledge', gogo, 'brain', () => Promise.resolve(true), rows => Promise.resolve(assert.deepEqual(rows, [])));
+    await copy.export(contexts.gogo, 'knowledge', gogo, 'brain', () => Promise.resolve(true), () => assert.fail('tombstoned document emitted'));
     await broker.run(contexts.gogo, control, async sql => {
       assert.equal((await sql.query('SELECT * FROM v2.chunks')).rowCount, 0);
       assert.equal((await sql.query('SELECT * FROM v2.memory_versions')).rowCount, 0);

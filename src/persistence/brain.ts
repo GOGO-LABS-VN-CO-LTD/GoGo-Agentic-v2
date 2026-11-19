@@ -5,7 +5,7 @@ import { canonicalize, sha256 } from '../contracts/digests.ts';
 import { deny, EvidenceRefSchema, id, ScopeSchema } from '../contracts/scope.ts';
 import type { EvidenceRef, Scope } from '../contracts/scope.ts';
 import type { TenantContext } from '../contracts/identity.ts';
-import { scopeKey, transactionIO } from './postgres.ts';
+import { scopeKey, transactionIO, withTimeout } from './postgres.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
 
 export type ArtifactDecryptor = (keyId: string, ciphertext: Buffer, binding: {
@@ -65,11 +65,30 @@ export class BrainQueries {
 
   // Consent is checked by the trusted API/connector under the same denial gate as readout.
   async export(context: TenantContext, purpose: string, scope: Scope, brainId: string,
-    authorized: () => Promise<boolean>, emit: (documents: z.infer<typeof DocumentSchema>[]) => Promise<void>): Promise<void> {
-    return this.broker.run(context, { purpose, action: 'export' }, async sql => {
-      if (!await transactionIO(authorized)) return deny('export_consent_required');
-      await emit(await this.#documents(sql, scope, brainId));
-    });
+    authorized: () => Promise<boolean>,
+    emit: (document: z.infer<typeof DocumentSchema>, signal: AbortSignal) => Promise<void>): Promise<void> {
+    const lifetime = new AbortController();
+    try {
+      await this.broker.run(context, { purpose, action: 'export' }, async sql => {
+        // Notify a paused sink directly, before the broker finishes propagating the error.
+        void sql.failure?.catch((reason: unknown) => lifetime.abort(reason));
+        if (!await transactionIO(authorized)) return deny('export_consent_required');
+        const documents = await this.#documents(sql, scope, brainId);
+        await withTimeout(async deadline => {
+          const signal = AbortSignal.any([lifetime.signal, deadline]);
+          for (const document of documents) {
+            signal.throwIfAborted();
+            // The sink must also check after any await, immediately before its write.
+            await emit(document, signal);
+          }
+        }, 5_000, 'export_emit_timeout');
+      });
+    } catch (error) {
+      console.error(JSON.stringify({ event: 'brain_export', status: 'failed', brainId: id.safeParse(brainId).data }));
+      throw error;
+    } finally {
+      lifetime.abort();
+    }
   }
 
   async #documents(sql: Sql, scope: Scope, brainId: string) {

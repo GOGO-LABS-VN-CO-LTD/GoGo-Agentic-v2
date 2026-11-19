@@ -8,9 +8,10 @@ import { deny, id, ScopeSchema } from '../contracts/scope.ts';
 import type { Scope } from '../contracts/scope.ts';
 
 export type Sql = {
+  failure?: Promise<never>;
   query(sql: string, parameters?: unknown[]): Promise<{ rows: Record<string, unknown>[]; rowCount: number | null }>;
 };
-export type Connection = Sql & { release(destroy?: boolean): void; failure?: Promise<never> };
+export type Connection = Sql & { release(destroy?: boolean): void };
 export type ConnectionPool = {
   connect(): Promise<Connection>;
   end(): Promise<void>;

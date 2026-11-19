@@ -25,7 +25,6 @@ const attemptKey = (attempt: DeliveryAttempt) => [...goalKey(attempt.path), atte
   attempt.path.executionRunId, attempt.logicalActionId, attempt.deliveryAttemptId];
 
 type EffectFacts = Pick<EffectAuthority, 'currentRepositoryRevision' | 'currentRisk' | 'grants'> & { budgetAuthorized: boolean };
-type ResolvedAuthority = { facts: EffectFacts; live: EffectAuthority['live'] };
 // Trusted adapters validate the channel, concrete tool schema/destination and budget policy, and
 // resolve current repo state. Database facts are loaded under the Goal and denial locks below.
 export type ResolveEffect = (context: TenantContext, intent: ActionIntent, args: unknown, state: PlanState) => Promise<EffectFacts>;
@@ -59,21 +58,20 @@ export class Effects {
     });
 
     // Preserve the live authority recheck after the attempt commits.
-    const finalAuthority = await this.broker.run(context, dispatchRequest, async sql => {
+    await this.broker.run(context, dispatchRequest, async sql => {
       const state = await this.#state(sql, context, intent);
       const authorized = await this.#authorize(sql, context, intent, attempt, boundArgs, state, claim.prior);
       this.#requireClaim(authorized, claim);
       await this.#requirePending(sql, attempt, claim.token, false);
-      return authorized.resolved;
     });
 
     const input = structuredClone(attempt);
     const launchBy = await this.broker.run(context, dispatchRequest, async sql => {
       const state = await this.#state(sql, context, intent);
-      if (state.revision !== finalAuthority.live.revision || state.scopeEpoch !== finalAuthority.live.scopeEpoch) {
+      if (state.revision !== intent.expectedRevision || state.scopeEpoch !== intent.scopeEpoch) {
         return deny('stale_plan_binding');
       }
-      const authorized = await this.#authorize(sql, context, intent, attempt, boundArgs, state, claim.prior, finalAuthority);
+      const authorized = await this.#authorize(sql, context, intent, attempt, boundArgs, state, claim.prior);
       this.#requireClaim(authorized, claim);
       await this.#requirePending(sql, attempt, claim.token, false);
       return this.#start(sql, attempt, claim.token, invokeTimeoutMs);
@@ -190,7 +188,7 @@ export class Effects {
   }
 
   async #authorize(sql: Sql, context: TenantContext, intent: ActionIntent, attempt: DeliveryAttempt,
-    args: unknown, state: PlanState, prior: Record<string, unknown> | undefined, resolved?: ResolvedAuthority) {
+    args: unknown, state: PlanState, prior: Record<string, unknown> | undefined) {
     const keys = attemptKey(attempt).slice(0, 6);
     const row = (await sql.query(`SELECT i.body AS intent,i.invocation_id,e.body AS execution,l.body AS lease,b.body AS isolation,
       l.epoch AS lease_epoch,l.state AS lease_state,l.expires_at AS lease_expiry
@@ -235,10 +233,10 @@ export class Effects {
       || invocation.work.kind !== 'execution' || invocation.work.fixRoundId !== intent.fixRoundId) {
       return deny('budget_reservation_unavailable');
     }
-    const effectFacts = resolved?.facts ?? await transactionIO(() => this.resolve(context, intent, args, state));
+    const effectFacts = await transactionIO(() => this.resolve(context, intent, args, state));
     const { budgetAuthorized, ...facts } = effectFacts;
     if (budgetAuthorized !== true) return deny('budget_policy_denied');
-    const live = resolved?.live ?? await resolvePlanAuthority(context, state, this.resolvePlanDigests);
+    const live = await resolvePlanAuthority(context, state, this.resolvePlanDigests);
     const now = await databaseTime(sql);
     if (leaseExpiry <= Date.parse(now)) return deny('stale_lease_or_execution');
     const authority = EffectAuthoritySchema.parse({
@@ -256,8 +254,7 @@ export class Effects {
     }
     const lockedLease = await this.#lockLease(sql, attempt, lease.leaseId);
     if (!await this.#leaseCurrent(sql, lockedLease, lease.epoch)) return deny('stale_lease_or_execution');
-    return { invocation: invocation.invocationId, lease: { leaseId: lease.leaseId, leaseEpoch: lease.epoch },
-      resolved: { facts: effectFacts, live } };
+    return { invocation: invocation.invocationId, lease: { leaseId: lease.leaseId, leaseEpoch: lease.epoch } };
   }
 
   #receipt(sql: Sql, attempt: DeliveryAttempt, current: 'dispatched', observation: DispatchObservation,

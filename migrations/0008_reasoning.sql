@@ -20,21 +20,34 @@ GRANT SELECT, INSERT ON v2.reasoning_turns TO v2_app;
 -- The provisioner authorizes a single bounded G2 window. Reservations are
 -- cumulative for the window, including attempts whose settlement is unknown.
 CREATE TABLE v2.reasoning_windows (
-  window_id v2.id PRIMARY KEY,
+  scope_id text NOT NULL REFERENCES v2.scopes(scope_id),
+  window_id v2.id NOT NULL,
   starts_at timestamptz NOT NULL,
   ends_at timestamptz NOT NULL CHECK (ends_at > starts_at),
   max_calls integer NOT NULL CHECK (max_calls BETWEEN 1 AND 20),
   openrouter_cap_micros integer NOT NULL CHECK (openrouter_cap_micros BETWEEN 0 AND 5000000),
   calls integer NOT NULL DEFAULT 0 CHECK (calls BETWEEN 0 AND max_calls),
+  PRIMARY KEY (scope_id, window_id),
   CHECK (ends_at - starts_at <= interval '1 day'),
   EXCLUDE USING gist (tstzrange(starts_at,ends_at,'[)') WITH &&)
 );
+ALTER TABLE v2.reasoning_windows ENABLE ROW LEVEL SECURITY;
+ALTER TABLE v2.reasoning_windows FORCE ROW LEVEL SECURITY;
+CREATE POLICY reasoning_window_read ON v2.reasoning_windows FOR SELECT TO v2_app, v2_owner
+  USING (v2.owned(scope_id, 'command'));
+CREATE POLICY reasoning_window_provision ON v2.reasoning_windows FOR INSERT TO v2_provision
+  WITH CHECK (true);
+-- The reservation function runs as v2_owner and still needs a broker binding under forced RLS.
+CREATE POLICY reasoning_window_reserve ON v2.reasoning_windows FOR UPDATE TO v2_owner
+  USING (v2.owned(scope_id, 'finance') AND v2.owned(scope_id, 'command'))
+  WITH CHECK (v2.owned(scope_id, 'finance') AND v2.owned(scope_id, 'command'));
+GRANT SELECT ON v2.reasoning_windows TO v2_app;
 GRANT INSERT ON v2.reasoning_windows TO v2_provision;
 CREATE FUNCTION v2.reserve_g2_cli(window_key text) RETURNS boolean
 LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,v2 AS $$
   WITH used AS (
-    UPDATE v2.reasoning_windows SET calls=calls+1 WHERE window_id=window_key
-      AND v2.owned(v2.selected_scope(),'finance') AND v2.owned(v2.selected_scope(),'command')
+    UPDATE v2.reasoning_windows SET calls=calls+1
+    WHERE scope_id=v2.selected_scope() AND window_id=window_key
       AND clock_timestamp() >= starts_at AND clock_timestamp() < ends_at AND calls<max_calls
     RETURNING 1
   )

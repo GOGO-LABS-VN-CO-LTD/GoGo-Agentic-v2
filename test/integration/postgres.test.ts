@@ -354,6 +354,28 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await close(single);
   });
 
+  await t.test('Reasoning windows are visible only in the bound tenant', async () => {
+    const key = [scopeKey(gogo), 'rls-window'];
+    await provision(admin, async sql => {
+      await sql.query(`INSERT INTO v2.reasoning_windows
+        (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros) VALUES
+        ($1,$2,clock_timestamp()-interval '1 minute',clock_timestamp()+interval '10 minutes',1,0)`, key);
+    });
+    const readWindow = (context: TenantContext) => broker.run(context, control, sql =>
+      sql.query('SELECT calls FROM v2.reasoning_windows WHERE scope_id=$1 AND window_id=$2', key));
+    assert.deepEqual((await readWindow(contexts.gogo)).rows, [{ calls: 0 }]);
+    assert.deepEqual((await readWindow(contexts.personal)).rows, []);
+    await assert.rejects(broker.run(contexts.gogo, control, sql =>
+      sql.query('UPDATE v2.reasoning_windows SET calls=0 WHERE scope_id=$1 AND window_id=$2', key)),
+    /permission denied for table reasoning_windows/);
+
+    const reserve = () => broker.run(contexts.gogo, control, sql =>
+      sql.query('SELECT v2.reserve_g2_cli($1) AS allowed', [key[1]]));
+    assert.deepEqual((await reserve()).rows, [{ allowed: true }]);
+    assert.deepEqual((await reserve()).rows, [{ allowed: false }]);
+    assert.deepEqual((await readWindow(contexts.gogo)).rows, [{ calls: 1 }]);
+  });
+
   await t.test('PersonalRowInvisibleToCompanyAdminRole', async () => {
     const raw = (context: TenantContext) => broker.run(context, read, sql =>
       sql.query('SELECT * FROM v2.documents WHERE scope_id=$1', [scopeKey(personal)]));

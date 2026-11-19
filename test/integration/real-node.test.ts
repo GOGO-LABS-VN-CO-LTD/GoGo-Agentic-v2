@@ -233,8 +233,8 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
               [k[0], b.queueId, b.credentialId, b.repositoryId, b.worktreeId, b.leaseId, b]);
             await sql.query('INSERT INTO v2.reasoning_requests VALUES ($1,$2,$3,$4)', [...goalKey(path), sequence, turn]);
             await sql.query(`INSERT INTO v2.reasoning_windows
-              (window_id,starts_at,ends_at,max_calls,openrouter_cap_micros) VALUES
-              ($1,clock_timestamp()-interval '1 minute',clock_timestamp()+interval '10 minutes',1,0)`, [before.window]);
+              (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros) VALUES
+              ($1,$2,clock_timestamp()-interval '1 minute',clock_timestamp()+interval '10 minutes',1,0)`, [k[0], before.window]);
           });
           await broker.run(workerContext, { purpose: 'command', action: 'read' }, async sql => {
             const run = attempt.path;

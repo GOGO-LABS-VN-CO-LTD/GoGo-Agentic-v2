@@ -7,6 +7,7 @@ import { makeSnapshot } from '../../src/launcher/snapshot.ts';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
+import { v1PromptVectors } from '../contracts/v1-question-vectors.ts';
 import { authorizeClarification, contextUnknowns, resolveQuestion, SafeQuestion, verifyClaims } from '../../src/context/assessment.ts';
 import { ContextCollector, EvidenceFailure, provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
 import type { Collected, DenialReceipt, EvidenceBinding, EvidenceReader, Origin, SourceObservation } from '../../src/context/collection.ts';
@@ -265,6 +266,11 @@ void test('G2-10 V1 question vectors apply to validation and regeneration with v
     [false, { ...candidate, options: [options[0], { ...options[1], wording: 'x'.repeat(91) }] }],
     [false, { ...candidate, options: [options[0], { ...options[1], wording: 'A\u2029B' }] }],
   ] as const;
+  for (const [disposition, wording, labels] of v1PromptVectors) {
+    const question = { ...fallback, wording, options: labels.map((wording, i) => ({ optionId: String(i), wording })) };
+    assert.equal(SafeQuestion.safeParse(question).success, disposition === 'preserve', wording);
+    assert.deepEqual(resolveQuestion(question, need, [decisions]), disposition === 'preserve' ? question : fallback);
+  }
   for (const [accepted, question] of vectors) {
     assert.equal(SafeQuestion.safeParse(question).success, accepted, JSON.stringify(question));
     assert.deepEqual(resolveQuestion(question, need, [decisions]), accepted ? question : fallback);

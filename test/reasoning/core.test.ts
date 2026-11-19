@@ -151,3 +151,18 @@ void test('egress accepts only exact provider authority and requires matching TL
   assert.equal(allowedAuthority('CONNECT 169.254.169.254:443 HTTP/1.1', 'codex'), null);
   assert.equal(matchesClientHello(Buffer.from('CONNECT chatgpt.com'), 'chatgpt.com'), false);
 });
+
+void test('G2-15 a stopped waiter cannot rejoin through a delayed poll', () => {
+  const slots = new ProviderSlots(':memory:');
+  try {
+    const a = canonicalDigest(gogo);
+    const b = canonicalDigest(productB);
+    const active = slots.claim('codex', a, 'active', randomUUID());
+    assert.ok(active);
+    assert.equal(slots.enqueue('codex', b, 'stopped'), false);
+    slots.cancelQueued('codex', b, 'stopped');
+    slots.enqueue('codex', b, 'stopped');
+    slots.release(active);
+    assert.ok(slots.claim('codex', a, 'eligible', randomUUID()));
+  } finally { slots.close(); }
+});

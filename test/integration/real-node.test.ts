@@ -217,6 +217,8 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
         const config = { connection, namespace, environmentId, buildId: 'v2-real-node', order, scope: gogo };
         const control = await createGoalWorker(config);
         const guarded: typeof reason = input => reason({ ...input, signal: AbortSignal.any([input.signal, watchdog.signal]) });
+        if (reason.cancelWaiter) guarded.cancelWaiter = reason.cancelWaiter;
+        if (reason.relayNotices) guarded.relayNotices = reason.relayNotices;
         if (reason.prepare) guarded.prepare = reason.prepare;
         const workerPool = await createGoalWorker(config, guarded);
         const client = new Client({ namespace, connection: topology.first.connection });

@@ -9,7 +9,10 @@ import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import { DockerLauncher } from '../../src/launcher/docker.ts';
 import type { DockerClient } from '../../src/launcher/docker.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
-import { scopeKey, withConnection } from '../../src/persistence/postgres.ts';
+import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { Effects } from '../../src/persistence/effects.ts';
+import { reconcileReasoning } from '../../src/reasoning/reconcile.ts';
+import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionBroker, ConnectionPool } from '../../src/persistence/postgres.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
 import { evidence, gogo, productB } from '../contracts/fixtures.ts';
@@ -321,4 +324,78 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
       'SELECT calls FROM v2.reasoning_windows WHERE (scope_id,window_id)=($1,$2)', [scopeKey(gogo), window]));
     assert.deepEqual(windowState.rows, [{ calls: 1 }]);
   });
+
+  await t.test('G2-14 a concurrent window closure waits for the physical start transaction', async t => {
+    const { home, root, slots } = await launcherEnvironment(t);
+    const fixture = await caseFixture(t, bindingsA, 'g2-window-lock');
+    const turn = await fixture.begin();
+    await openCaseWindow(t, fixture);
+    const authorize = fixture.store.authorizeStart.bind(fixture.store);
+    let calls = 0;
+    let blocked = false;
+    t.mock.method(fixture.store, 'authorizeStart', async (...args: Parameters<typeof authorize>) => {
+      const facts = await authorize(...args);
+      if (++calls === 3) {
+        try {
+          await withConnection(admin, client => transaction(client, async sql => {
+            await sql.query("SET LOCAL lock_timeout='200ms'");
+            await sql.query('UPDATE v2.reasoning_windows SET ends_at=clock_timestamp() WHERE scope_id=$1 AND window_id=$2',
+              [fixture.keys[0], fixture.window]);
+          }));
+        } catch (error) {
+          if (!(error instanceof Error && 'code' in error && error.code === '55P03')) throw error;
+          blocked = true;
+        }
+      }
+      return facts;
+    });
+    const { launcher } = launcherFixture(home, () => Promise.resolve(0));
+    assert.equal(await fixture.run(await fixture.runtime(launcher, slots, root)), 'complete');
+    assert.equal(blocked, true, 'closure committed between the final window read and started_at');
+    await closeWindow(admin, fixture.scope, fixture.window);
+    assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
+  });
+
+  for (const change of ['revoked','expired'] as const) {
+    await t.test(`G2-12 ${change} evidence denies output but permits receipt settlement and #43 readback`, async t => {
+      const { home, root, slots } = await launcherEnvironment(t);
+      const fixture = await caseFixture(t, bindingsA, 'g2-readback-' + change);
+      const turn = await fixture.begin();
+      await openCaseWindow(t, fixture);
+      const observe = fixture.store.observe.bind(fixture.store);
+      let digest: string | undefined;
+      t.mock.method(fixture.store, 'observe', async (...args: Parameters<typeof observe>) => {
+        await observe(...args);
+        digest = canonicalDigest(args[3]);
+        throw new Error('fixture lost dispatch acknowledgement');
+      });
+      t.mock.method(fixture.store, 'settle', () => Promise.reject(new Error('fixture worker exited before settlement')));
+      const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0));
+      await assert.rejects(fixture.run(await fixture.runtime(launcher, slots, root)), /Goal activity unavailable/);
+      assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: ['unknown'] });
+      assert.ok(digest);
+      const brain = turn.args.input.brain;
+      await withConnection(admin, sql => change === 'revoked'
+        ? sql.query('DELETE FROM v2.source_acl WHERE scope_id=$1 AND brain_id=$2', [fixture.keys[0], brain])
+        : sql.query("UPDATE v2.documents SET expires_at=clock_timestamp()-interval '1 second' WHERE scope_id=$1 AND brain_id=$2",
+          [fixture.keys[0], brain]));
+      await assert.rejects(fixture.store.readObserved(fixture.path, turn));
+      const effects = new Effects(broker, fixture.resolve, () => Promise.reject(new Error('unexpected authorization')));
+      assert.equal(await reconcileReasoning(effects, fixture.store, fixture.path, turn, () => Promise.resolve(evidence)), 'confirmed');
+      await withConnection(admin, async sql => {
+        const receipt = await sql.query("SELECT evidence_digest FROM v2.effect_receipts WHERE scope_id=$1 AND attempt_id=$2 AND status='confirmed'",
+          [fixture.keys[0], turn.attempt.deliveryAttemptId]);
+        assert.deepEqual(receipt.rows, [{ evidence_digest: digest }]);
+        const ledger = await sql.query("SELECT body FROM v2.usage_ledger WHERE scope_id=$1 AND invocation_id=$2 AND kind='settlement'",
+          [fixture.keys[0], turn.invocation.invocationId]);
+        const settled = UsageLedgerRecordSchema.parse(ledger.rows[0]?.body);
+        assert.equal(settled.kind, 'settlement');
+        assert.deepEqual(settled.units.inputTokens, { status: 'reported', value: 12 });
+      });
+      assert.equal(launched.length, 1);
+      await withConnection(admin, sql => sql.query(`UPDATE v2.reasoning_turns SET body=jsonb_set(body,'{digest}',to_jsonb(repeat('f',64)))
+        WHERE (scope_id,goal_id,stage,invocation_id)=($1,$2,'readback',$3)`, [...fixture.keys, turn.invocation.invocationId]));
+      await assert.rejects(fixture.store.readRecoveryReceipt(fixture.path, fixture.sequence, turn.invocation.invocationId));
+    });
+  }
 }

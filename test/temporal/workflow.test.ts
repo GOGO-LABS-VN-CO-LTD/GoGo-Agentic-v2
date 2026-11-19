@@ -87,6 +87,7 @@ void test('Workflow behavior on the pinned Temporal server', {
         timer: () => Promise.resolve('blocked'),
         stall: () => Promise.resolve(),
         fence: () => Promise.resolve(),
+        cancelWaiter: () => Promise.resolve(),
         reason: input => {
           observed = input;
           return Promise.resolve('queued');

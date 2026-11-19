@@ -1,0 +1,60 @@
+import { z } from 'zod';
+import { canonicalDigest } from '../contracts/digests.ts';
+import { LifecycleRecordSchema } from '../contracts/lifecycle.ts';
+import type { EvidenceRef, Product } from '../contracts/scope.ts';
+import { digest, id, revision } from '../contracts/scope.ts';
+import type { Event } from '../contracts/domain.ts';
+import { GoalStateSchema } from '../contracts/domain.ts';
+import { ENVELOPE_BYTES } from './workflows/protocol.ts';
+import type { Control, Pending } from './workflows/protocol.ts';
+
+export const cursorSchema = z.strictObject({ sequence: revision, token: digest.nullable() }).refine(
+  cursor => (cursor.sequence === 0) === (cursor.token === null), 'invalid_cursor');
+export const goalRefSchema = z.strictObject({ goal: digest, lineage: z.uuid() });
+export const anchorSchema = z.strictObject({ ref: goalRefSchema, cursor: cursorSchema });
+export const waitRefSchema = z.strictObject({
+  kind: z.enum(['question', 'handoff', 'approval', 'timer']), digest, epoch: revision, deadlineMs: revision,
+});
+const simpleKinds = z.enum(['create', 'plan', 'approve', 'admitted', 'reject', 'material_replan', 'other',
+  'start_reasoning', 'stop', 'cancel', 'resume', 'finish_cancel', 'critique', 'verify', 'complete', 'stall']);
+const controlSchema = z.union([
+  z.strictObject({ kind: simpleKinds }),
+  z.strictObject({ kind: z.literal('reasoned'), wait: waitRefSchema.nullable() }),
+  z.strictObject({ kind: z.enum(['answer', 'expire']), digest, epoch: revision }),
+]);
+const pendingSchema = z.strictObject({ kind: z.literal('event'), sequence: revision, fingerprint: digest, control: controlSchema });
+export const stepSchema = z.strictObject({ ref: goalRefSchema, before: cursorSchema, pending: pendingSchema, phase: GoalStateSchema,
+  wait: waitRefSchema.nullable(), admission: z.boolean() });
+
+export function ensureEnvelope<T>(value: T): T {
+  if (new TextEncoder().encode((JSON.stringify(value) ?? '')).length > ENVELOPE_BYTES) throw new Error('workflow_envelope_too_large');
+  return value;
+}
+
+export const waitDigest = (reference: EvidenceRef) => canonicalDigest(reference);
+export const opaqueWorkflowId = (goal: string) => `goal-${digest.parse(goal)}`;
+export const workflowQueues = (environmentId: string, scope: Product) => {
+  const namespaceKey = canonicalDigest({ environmentId: id.parse(environmentId), scope });
+  return { control: `v2-${namespaceKey}-goal-v1`, reasoning: `v2-${namespaceKey}-reasoning-v1` };
+};
+
+export function project(event: Event, record: unknown): Pending {
+  const saved = record === null || record === undefined ? { kind: 'other' } as const : LifecycleRecordSchema.parse(record);
+  let control: Control;
+  switch (saved.kind) {
+    case 'reasoned': {
+      const { wait } = saved;
+      control = { kind: saved.kind, wait: wait ? { kind: wait.kind, digest: waitDigest(wait.reference),
+        epoch: wait.epoch, deadlineMs: Date.parse(wait.deadline) } : null };
+      break;
+    }
+    case 'answer':
+    case 'expire':
+      control = { kind: saved.kind, digest: waitDigest(saved.wait), epoch: saved.epoch };
+      break;
+    default:
+      control = { kind: saved.kind };
+  }
+  return ensureEnvelope(pendingSchema.parse({ kind: 'event', sequence: event.sequence,
+    fingerprint: canonicalDigest({ event, saved }), control }));
+}

@@ -108,3 +108,12 @@ jobs:
               if (suites != 1 || completed != 1 || invalid || passed < minimum) exit 1;
             }
           ' integration.log
+      - name: Temporal lifecycle and workflow integration (${{ env.CANDIDATE_SHA }})
+        timeout-minutes: 19
+        run: |
+          set -o pipefail
+          npm run test:temporal:it 2>&1 | tee temporal-integration.log
+          grep -Eq '^ok [0-9]+ - Temporal 1\.32\.2 and PostgreSQL durable Goal lifecycle$' temporal-integration.log
+          grep -Eq '^ok [0-9]+ - Workflow behavior on the pinned Temporal server$' temporal-integration.log
+          grep -Eq '^# skipped 0$' temporal-integration.log
+          grep -Eq '^# todo 0$' temporal-integration.log

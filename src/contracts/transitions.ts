@@ -1,3 +1,4 @@
+import { goalEdges } from '../temporal/workflows/goal-edges.ts';
 import { z } from 'zod';
 import {
   ActionStateSchema, ApprovalSchema, CritiqueSchema, ExecutionStateSchema, FindingSchema, FindingStateSchema,
@@ -19,18 +20,7 @@ function rules<T extends string>(schema: z.ZodType<T>, edges: Record<T, readonly
   };
 }
 
-export const transitionGoal = rules(GoalStateSchema, {
-  intake: ['reasoning', 'cancelling'], reasoning: ['waiting_input', 'planning', 'paused', 'cancelling'],
-  waiting_input: ['reasoning', 'replanning', 'paused', 'cancelling'],
-  planning: ['critiquing', 'waiting_input', 'paused', 'cancelling'],
-  critiquing: ['planning', 'awaiting_approval', 'waiting_input', 'paused', 'cancelling'],
-  awaiting_approval: ['executing', 'replanning', 'waiting_input', 'paused', 'cancelling'],
-  executing: ['verifying', 'waiting_input', 'replanning', 'paused', 'cancelling', 'abandoned'],
-  verifying: ['executing', 'completed', 'replanning', 'waiting_input', 'paused', 'cancelling', 'abandoned'],
-  replanning: ['reasoning', 'critiquing', 'executing', 'waiting_input', 'paused', 'cancelling'],
-  paused: ['reasoning', 'waiting_input', 'planning', 'critiquing', 'awaiting_approval', 'executing', 'verifying', 'replanning', 'cancelling', 'abandoned'],
-  cancelling: ['cancelled', 'abandoned'], cancelled: [], completed: [], abandoned: [],
-});
+export const transitionGoal = rules(GoalStateSchema, goalEdges);
 export const transitionTask = rules(TaskStateSchema, {
   pending: ['ready', 'fenced', 'cancelled'], ready: ['running', 'fenced', 'cancelled'],
   running: ['verifying', 'failed', 'fenced', 'cancelled'], verifying: ['succeeded', 'failed', 'fenced', 'cancelled'],

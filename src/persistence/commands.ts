@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { OwnerControlSchema, WorkerControlSchema } from '../contracts/lifecycle.ts';
+import type { LifecycleRecord, OwnerControl, WorkerControl } from '../contracts/lifecycle.ts';
 import {
   ApprovalSchema, CallbackSchema, EventSchema, FindingSchema, GoalSchema, PlanVersionSchema, ReasoningOutputSchema, ReplanDecisionSchema,
 } from '../contracts/domain.ts';
@@ -25,7 +27,7 @@ import { UsageLedgerRecordSchema } from '../contracts/usage.ts';
 type ReplanAuthority = z.infer<typeof ReplanAuthoritySchema>;
 
 const commandFields = { path: GoalPathSchema, commandId: id, eventId: id, correlationId: id, expectedRevision: revision };
-const CommandSchema = z.discriminatedUnion('kind', [
+export const CommandSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...commandFields, kind: z.literal('create_goal'), goal: GoalSchema }),
   z.strictObject({ ...commandFields, kind: z.literal('publish_plan'), plan: PlanVersionSchema }),
   z.strictObject({ ...commandFields, kind: z.literal('record_decision'), callback: CallbackSchema }),
@@ -33,6 +35,7 @@ const CommandSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...commandFields, kind: z.literal('admit_plan'), approvalId: id }),
   z.strictObject({ ...commandFields, kind: z.literal('checkpoint'), checkpointId: id, graphVersion: id,
     inputDigest: digest, servedIdentity: ModelIdentitySchema, output: ReasoningOutputSchema }),
+  z.strictObject({ ...commandFields, kind: z.literal('goal_control'), control: z.union([OwnerControlSchema, WorkerControlSchema]) }),
   z.strictObject({ ...commandFields, kind: z.literal('append_usage'), record: UsageLedgerRecordSchema }),
 ]);
 export type Command = z.infer<typeof CommandSchema>;
@@ -48,13 +51,32 @@ export type CommandAuthority = {
     artifactBrainId: string;
     decrypt: ArtifactDecryptor;
   }>;
+  bindAnswer?(context: TenantContext, path: GoalPath, control: Extract<OwnerControl, { kind: 'answer' }>): Promise<boolean>;
+  reconcileAdmission?(context: TenantContext, path: GoalPath, live: PlanAuthority): Promise<boolean>;
+  reconcileLifecycle?(context: TenantContext, path: GoalPath, control: Extract<OwnerControl, {
+    kind: 'resume' | 'finish_cancel' | 'complete'
+  }>): Promise<boolean>;
   resolveReplan(context: TenantContext, decisionId: string, live: PlanAuthority): Promise<ReplanAuthority>;
 };
+const OrderedProofSchema = z.strictObject({ lineage: z.uuid(), sequence: revision, token: digest });
+type OrderedProof = z.infer<typeof OrderedProofSchema>;
+
 const HeadSchema = z.object({
   revision: z.coerce.number().pipe(revision), sequence: z.coerce.number().pipe(revision),
   scope_epoch: z.coerce.number().pipe(revision), plan_id: id.nullable(), admission_open: z.boolean(),
+  workflow_key: digest.nullish(), workflow_lineage: z.uuid().nullish(), workflow_phase: z.string().nullish(),
+  workflow_sequence: z.coerce.number().pipe(revision).default(0), workflow_token: digest.nullish(),
+  workflow_fenced: z.boolean().default(false),
+  workflow_terminal_pending: z.boolean().default(false),
+  workflow_needs_reconciliation: z.boolean().default(false),
+  workflow_approval_requested: z.boolean().default(false),
+  workflow_wake_sequence: z.coerce.number().pipe(revision).default(0),
+  workflow_wait: z.strictObject({
+    kind: z.enum(['question', 'handoff', 'approval', 'timer']), digest, epoch: revision, deadlineMs: revision,
+  }).nullish(),
 });
 
+export const workflowKey = (environmentId: string, path: GoalPath) => canonicalDigest({ environmentId, path });
 export const goalKey = (path: GoalPath) => [scopeKey(path.scope), path.goalId] as const;
 
 export async function lockGoal(sql: Sql, path: GoalPath) {
@@ -106,8 +128,8 @@ async function insertGoal(sql: Sql, goal: Goal, epoch: number) {
     VALUES ($1,$2,$3,$4,$5) ON CONFLICT (scope_id,goal_id) DO NOTHING`, [
     ...keys, goal.owner.principalId, goal.owner.actorId, goal,
   ]);
-  await sql.query(`INSERT INTO v2.goal_heads (scope_id,goal_id,scope_epoch)
-    VALUES ($1,$2,$3) ON CONFLICT (scope_id,goal_id) DO NOTHING`, [...keys, epoch]);
+  await sql.query(`INSERT INTO v2.goal_heads (scope_id,goal_id,scope_epoch,workflow_key)
+    VALUES ($1,$2,$3,$4) ON CONFLICT (scope_id,goal_id) DO NOTHING`, [...keys, epoch, workflowKey(goal.environmentId, goal.path)]);
 }
 
 async function insertPlan(sql: Sql, plan: PlanVersion) {
@@ -119,7 +141,7 @@ async function insertPlan(sql: Sql, plan: PlanVersion) {
 }
 
 type Mutation = {
-  kind: Event['kind']; reference: Event['reference']; planId: string | null; scopeEpoch: number; admissionOpen: boolean;
+  kind: Event['kind']; reference: Event['reference']; planId: string | null; scopeEpoch: number; admissionOpen: boolean; control?: LifecycleRecord; needsReconciliation?: boolean;
 };
 
 export class Commands {
@@ -134,63 +156,108 @@ export class Commands {
   async execute(context: TenantContext, input: unknown): Promise<Event> {
     const command = CommandSchema.parse(input);
     requireContext(context, command.path.scope, context.scopeEpoch);
+    return this.broker.run(context, { purpose: 'command', action: 'read' }, sql => this.#execute(sql, context, command));
+  }
+
+  async ordered(context: TenantContext, input: unknown, claim: unknown): Promise<Event> {
+    const command = CommandSchema.parse(input);
+    const proof = OrderedProofSchema.parse(claim);
+    requireContext(context, command.path.scope, context.scopeEpoch);
+    return this.broker.run(context, { purpose: 'command', action: 'read' }, sql => this.#execute(sql, context, command, proof));
+  }
+
+  // A reasoning result and its slot release are one transaction.
+  async finishReasoning(context: TenantContext, path: GoalPath, proof: OrderedProof,
+    control: Extract<WorkerControl, { kind: 'reasoned' }>): Promise<boolean> {
+    requireContext(context, path.scope, context.scopeEpoch);
     return this.broker.run(context, { purpose: 'command', action: 'read' }, async sql => {
-      const keys = [...goalKey(command.path)];
-      if (command.kind === 'create_goal') {
-        if (!sameGoal(command.path, command.goal.path) || command.expectedRevision !== 0
-            || !sameSubject(context.principal.subject, command.goal.owner) || context.principal.role !== 'owner') {
-          return deny('invalid_goal_binding');
-        }
-        await insertGoal(sql, command.goal, context.scopeEpoch);
-      }
-      const head = await lockGoal(sql, command.path);
-      const requestHash = canonicalDigest(command);
-      const existing = await sql.query(`SELECT request_hash, body FROM v2.inbox
-        WHERE scope_id=$1 AND command_id=$2`, [keys[0], command.commandId]);
-      const saved = existing.rows[0];
-      if (saved) {
-        if (saved.request_hash !== requestHash) return deny('command_id_conflict');
-        return EventSchema.parse(saved.body);
-      }
-      if (head.revision !== command.expectedRevision) return deny('revision_conflict');
-      const mutation = await this.#apply(sql, context, command, head);
-      const event = EventSchema.parse({
-        version: 1, path: command.path, eventId: command.eventId, commandId: command.commandId, kind: mutation.kind,
-        sequence: head.sequence + 1, scopeEpoch: mutation.scopeEpoch, correlationId: command.correlationId,
-        occurredAt: await databaseTime(sql), reference: EvidenceRefSchema.parse(mutation.reference),
-      });
-      const { actorId, principalId } = context.principal.subject;
-      await sql.query(`INSERT INTO v2.inbox (scope_id,goal_id,command_id,event_id,actor_id,principal_id,request_hash,body)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [...keys, command.commandId, event.eventId, actorId, principalId, requestHash, event]);
-      await sql.query(`INSERT INTO v2.outbox (scope_id,goal_id,sequence,command_id,event_id,body)
-        VALUES ($1,$2,$3,$4,$5,$6)`, [...keys, event.sequence, event.commandId, event.eventId, event]);
-      await sql.query(`INSERT INTO v2.audit
-        (scope_id,goal_id,sequence,command_id,actor_id,principal_id,purpose,correlation_id,event_kind,reference_digest)
-        VALUES ($1,$2,$3,$4,$5,$6,'command',$7,$8,$9)`,
-      [...keys, event.sequence, event.commandId, actorId, principalId, event.correlationId, event.kind, event.reference.digest]);
-      const updated = await sql.query(`UPDATE v2.goal_heads SET revision=$3,sequence=$4,scope_epoch=$5,plan_id=$6,admission_open=$7
-        WHERE scope_id=$1 AND goal_id=$2 AND revision=$8`, [
-        ...keys, head.revision + 1, event.sequence, mutation.scopeEpoch, mutation.planId, mutation.admissionOpen, head.revision,
-      ]);
-      if (updated.rowCount !== 1) return deny('revision_conflict');
-      return event;
+      const head = await lockGoal(sql, path);
+      if (context.channel !== 'worker' || head.workflow_fenced || head.workflow_phase !== 'reasoning'
+          || head.workflow_lineage !== proof.lineage || head.workflow_sequence < proof.sequence) return false;
+      const keys = [...goalKey(path), proof.sequence];
+      const source = await sql.query(`SELECT 1 FROM v2.workflow_steps WHERE scope_id=$1 AND goal_id=$2
+        AND sequence=$3 AND lineage=$4 AND token=$5 AND phase='reasoning'`, [...keys, proof.lineage, proof.token]);
+      if (source.rowCount !== 1) return false;
+      // A segment can persist G1 checkpoints and usage on its own turn. Plan,
+      // wait, approval and stop changes supersede the segment.
+      const superseding = await sql.query(`SELECT 1 FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND sequence>$3
+        AND (workflow_control IS NOT NULL OR body->>'kind' NOT IN ('goal_phase', 'usage')) LIMIT 1`, keys);
+      if (superseding.rowCount !== 0) return false;
+      const released = await sql.query(`UPDATE v2.reasoning_segments SET status='complete'
+        WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3 AND status='running'`, keys);
+      if (released.rowCount !== 1) return false;
+      const commandId = canonicalDigest({ goal: head.workflow_key, proof, operation: 'reasoned' });
+      const normalized = { ...control, wait: control.wait && { ...control.wait, epoch: proof.sequence } };
+      await this.#execute(sql, context, CommandSchema.parse({ kind: 'goal_control', control: normalized, path, commandId,
+        eventId: commandId, correlationId: commandId, expectedRevision: head.revision }), proof, true);
+      return true;
     });
   }
 
-  async #apply(sql: Sql, context: TenantContext, command: Command, head: Awaited<ReturnType<typeof lockGoal>>): Promise<Mutation> {
+  async #execute(sql: Sql, context: TenantContext, command: Command, proof?: OrderedProof, finishingReasoning = false): Promise<Event> {
+    const keys = [...goalKey(command.path)];
+    if (command.kind === 'create_goal') {
+      if (!sameGoal(command.path, command.goal.path) || command.expectedRevision !== 0
+          || !sameSubject(context.principal.subject, command.goal.owner) || context.principal.role !== 'owner') {
+        return deny('invalid_goal_binding');
+      }
+      await insertGoal(sql, command.goal, context.scopeEpoch);
+    }
+    const head = await lockGoal(sql, command.path);
+    const requestHash = canonicalDigest(command);
+    const existing = await sql.query(`SELECT request_hash, body FROM v2.inbox
+      WHERE scope_id=$1 AND command_id=$2`, [keys[0], command.commandId]);
+    const saved = existing.rows[0];
+    if (saved) {
+      if (saved.request_hash !== requestHash) return deny('command_id_conflict');
+      return EventSchema.parse(saved.body);
+    }
+    if (head.workflow_fenced) return deny('workflow_recovery_required');
+    if ((head.workflow_terminal_pending || ['cancelled', 'completed', 'abandoned'].includes(head.workflow_phase ?? ''))
+        && command.kind !== 'append_usage') {
+      return deny('goal_terminal');
+    }
+    if (head.revision !== command.expectedRevision) return deny('revision_conflict');
+    const mutation = await this.#apply(sql, context, command, head, proof, finishingReasoning);
+    const event = EventSchema.parse({
+      version: 1, path: command.path, eventId: command.eventId, commandId: command.commandId, kind: mutation.kind,
+      sequence: head.sequence + 1, scopeEpoch: mutation.scopeEpoch, correlationId: command.correlationId,
+      occurredAt: await databaseTime(sql), reference: EvidenceRefSchema.parse(mutation.reference),
+    });
+    const { actorId, principalId } = context.principal.subject;
+    await sql.query(`INSERT INTO v2.inbox (scope_id,goal_id,command_id,event_id,actor_id,principal_id,request_hash,body)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [...keys, command.commandId, event.eventId, actorId, principalId, requestHash, event]);
+    await sql.query(`INSERT INTO v2.outbox (scope_id,goal_id,sequence,command_id,event_id,body,workflow_control)
+      VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...keys, event.sequence, event.commandId, event.eventId, event, mutation.control ?? null]);
+    await sql.query(`INSERT INTO v2.audit
+      (scope_id,goal_id,sequence,command_id,actor_id,principal_id,purpose,correlation_id,event_kind,reference_digest)
+      VALUES ($1,$2,$3,$4,$5,$6,'command',$7,$8,$9)`,
+    [...keys, event.sequence, event.commandId, actorId, principalId, event.correlationId, event.kind, event.reference.digest]);
+    const updated = await sql.query(`UPDATE v2.goal_heads SET revision=$3,sequence=$4,scope_epoch=$5,plan_id=$6,admission_open=$7,
+      workflow_needs_reconciliation=$9,workflow_terminal_pending=$10 WHERE scope_id=$1 AND goal_id=$2 AND revision=$8`, [
+      ...keys, head.revision + 1, event.sequence, mutation.scopeEpoch, mutation.planId, mutation.admissionOpen, head.revision,
+      mutation.needsReconciliation ?? head.workflow_needs_reconciliation,
+      head.workflow_terminal_pending || mutation.control?.kind === 'complete' || mutation.control?.kind === 'finish_cancel',
+    ]);
+    if (updated.rowCount !== 1) return deny('revision_conflict');
+    return event;
+  }
+
+  async #apply(sql: Sql, context: TenantContext, command: Command, head: Awaited<ReturnType<typeof lockGoal>>,
+    proof: OrderedProof | undefined, finishingReasoning: boolean): Promise<Mutation> {
     const keys = [...goalKey(command.path)];
     const state = { planId: head.plan_id, scopeEpoch: head.scope_epoch, admissionOpen: head.admission_open };
     const reference = (evidenceId: string, body: unknown) => ({ evidenceId, revision: head.revision + 1, digest: canonicalDigest(body) });
     switch (command.kind) {
       case 'create_goal':
-        return { ...state, kind: 'goal_phase', reference: reference(command.path.goalId, command.goal) };
+        return { ...state, kind: 'goal_phase', control: { kind: 'create' }, reference: reference(command.path.goalId, command.goal) };
       case 'publish_plan':
         if (!sameGoal(command.path, command.plan.path) || command.plan.scopeEpoch !== head.scope_epoch
             || command.plan.revision !== head.revision + 1 || head.plan_id !== null
             || !sameSubject(command.plan.requestedBy, context.principal.subject)) return deny('invalid_plan_binding');
         await insertPlan(sql, command.plan);
         return { ...state, planId: command.plan.path.planId, admissionOpen: false, kind: 'goal_phase',
-          reference: reference(command.plan.path.planId, command.plan) };
+          control: { kind: 'plan' }, reference: reference(command.plan.path.planId, command.plan) };
       case 'record_decision': {
         if (!this.authority) return deny('decision_authority_unavailable');
         const live = await this.#livePlan(sql, context, command.path, head, this.authority);
@@ -206,6 +273,10 @@ export class Commands {
         [...keys, approval.path.planId, approval.taskId, approval.approvalId, command.callback.callbackId,
           approval.commandId, approval.planDigest, head.sequence + 1, approval]);
         return { ...state, kind: 'approval', admissionOpen: approval.decision === 'reject' ? false : state.admissionOpen,
+          needsReconciliation: head.workflow_needs_reconciliation || approval.decision === 'reject',
+          control: approval.taskId !== null ? { kind: 'other' } : approval.decision === 'approve'
+            ? { kind: 'approve', approvalId: approval.approvalId }
+            : approval.decision === 'reject' ? { kind: 'reject' } : { kind: 'other' },
           reference: reference(approval.approvalId, approval) };
       }
       case 'apply_replan': {
@@ -240,7 +311,7 @@ export class Commands {
             VALUES ($1,$2,$3,$4,$5)`, [...keys, live.plan.path.planId, taskId, result.decision.decisionId]);
         }
         return { ...state, ...(replacement && { planId: replacement.path.planId, scopeEpoch: replacement.scopeEpoch, admissionOpen: false }),
-          kind: 'replan', reference: reference(result.decision.decisionId, result.decision) };
+          kind: 'replan', needsReconciliation: head.workflow_needs_reconciliation || Boolean(replacement), control: { kind: replacement ? 'material_replan' : 'other' }, reference: reference(result.decision.decisionId, result.decision) };
       }
       case 'admit_plan': {
         if (!this.authority?.authorizeAdmission) return deny('workflow_admission_unavailable');
@@ -258,13 +329,22 @@ export class Commands {
           || approval.grantSnapshotDigest !== live.grantSnapshotDigest) {
           return deny('current_owner_approval_required');
         }
-        // This resolver verifies an ordered workflow claim and resolves the approval's current grant.
+        if (context.channel !== 'worker' || !proof || !currentOrder(head, proof)
+            || !['awaiting_approval', 'replanning'].includes(head.workflow_phase ?? '')) return deny('workflow_order_required');
+        if (!head.workflow_approval_requested) return deny('workflow_order_required');
+        if (head.workflow_needs_reconciliation) {
+          const reconcile = this.authority.reconcileAdmission?.bind(this.authority);
+          if (!reconcile || !await transactionIO(() => reconcile(context, command.path, live))) return deny('reconciliation_required');
+          await sql.query(`UPDATE v2.reasoning_segments SET status='reconciled'
+            WHERE scope_id=$1 AND goal_id=$2 AND status='running'`, keys);
+        }
         const grant = await transactionIO(this.authority.authorizeAdmission.bind(this.authority, context, approval.approvalId, live));
         if (!sameGrant(grant, approval.authorization) || !sameSubject(grant.grantee, live.owner)
           || grant.capability.action !== 'approve' || grant.capability.capabilityId !== plan.approvalCapabilityId
           || !matchesApprovalResource(grant.capability.resource, plan.path, null)) return deny('current_owner_approval_required');
         await assertControlGrant(sql, grant, approval);
-        return { ...state, admissionOpen: true, kind: 'goal_phase', reference: reference(approval.approvalId, approval) };
+        return { ...state, admissionOpen: true, needsReconciliation: false, kind: 'goal_phase', control: { kind: 'admitted', approvalId: approval.approvalId },
+          reference: reference(approval.approvalId, approval) };
       }
       case 'checkpoint': {
         if (!this.authority?.resolveCheckpoint) return deny('checkpoint_authority_unavailable');
@@ -285,11 +365,54 @@ export class Commands {
           }]);
         return { ...state, kind: 'goal_phase', reference: reference(command.checkpointId, output) };
       }
+      case 'goal_control': {
+        const control = command.control;
+        const owner = OwnerControlSchema.safeParse(control).success;
+        if (owner) {
+          const goal = await sql.query('SELECT owner_id,owner_actor FROM v2.goals WHERE scope_id=$1 AND goal_id=$2', keys);
+          if (context.principal.role !== 'owner' || context.channel === 'worker'
+              || goal.rows[0]?.owner_id !== context.principal.subject.principalId
+              || goal.rows[0]?.owner_actor !== context.principal.subject.actorId) return deny('goal_owner_required');
+        } else if (context.channel !== 'worker' || !proof
+            || (control.kind === 'reasoned' ? !finishingReasoning : !currentOrder(head, proof))) {
+          return deny('workflow_order_required');
+        }
+        if (control.kind === 'answer' || control.kind === 'expire') {
+          const wait = head.workflow_wait;
+          if (head.workflow_phase !== 'waiting_input' || head.sequence !== head.workflow_sequence || wait?.digest !== canonicalDigest(control.wait)
+              || wait.epoch !== control.epoch) return deny('stale_goal_wait');
+          const now = Date.parse(await databaseTime(sql));
+          if (control.kind === 'answer') {
+            if (now >= wait.deadlineMs) return deny('expired_goal_wait');
+            const bindAnswer = this.authority?.bindAnswer?.bind(this.authority);
+            if (!bindAnswer || !await transactionIO(() => bindAnswer(context, command.path, control))) return deny('goal_answer_unavailable');
+          }
+          if (control.kind === 'expire' && now < wait.deadlineMs) return deny('goal_wait_not_due');
+        }
+        if (control.kind === 'resume' || control.kind === 'finish_cancel' || control.kind === 'complete') {
+          const phase = { resume: 'paused', finish_cancel: 'cancelling', complete: 'verifying' }[control.kind];
+          const reconcile = this.authority?.reconcileLifecycle?.bind(this.authority);
+          if (head.workflow_phase !== phase || head.sequence !== head.workflow_sequence
+              || !reconcile || !await transactionIO(() => reconcile(context, command.path, control))) return deny('reconciliation_required');
+          // The trusted resolver verifies physical exit/readback and the immutable evidence ref.
+          await sql.query(`UPDATE v2.reasoning_segments SET status='reconciled'
+            WHERE scope_id=$1 AND goal_id=$2 AND status='running'`, keys);
+        }
+        const closesAdmission = ['stop', 'cancel', 'expire', 'stall', 'complete'].includes(control.kind);
+        return { ...state, control, kind: 'goal_phase', admissionOpen: closesAdmission ? false : state.admissionOpen,
+          needsReconciliation: control.kind === 'resume' ? false : head.workflow_needs_reconciliation || closesAdmission,
+          reference: reference(command.commandId, control) };
+      }
       case 'append_usage':
         await appendUsage(sql, command.record, command.path);
         return { ...state, kind: 'usage', reference: reference(command.record.recordId, command.record) };
     }
   }
+}
+
+export function currentOrder(head: z.infer<typeof HeadSchema>, proof: OrderedProof): boolean {
+  return !head.workflow_fenced && head.workflow_lineage === proof.lineage
+    && head.workflow_sequence === proof.sequence && head.sequence === proof.sequence && head.workflow_token === proof.token;
 }
 
 export type OutboxClaim = { event: Event; workerId: string; fencingToken: string };

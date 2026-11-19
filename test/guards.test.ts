@@ -147,6 +147,13 @@ void describe('language-lock command', () => {
     requireFailure('check-language', directory, 'tsconfig.weakened.json: noUncheckedIndexedAccess must be true');
   });
 
+  void it('allows skipLibCheck only with first-party declarations covered', () => {
+    const directory = languageFixture();
+    stage(directory, 'src/probe.d.ts', 'export type Probe = string;\n');
+    requireFailure('check-language', directory,
+      'tsconfig.json: skipLibCheck would suppress first-party declaration checks for src/probe.d.ts');
+  });
+
   void it('rejects emit outside the repository', () => {
     const directory = languageFixture();
     stage(directory, 'tsconfig.escape.json', '{"extends":"./tsconfig.json","compilerOptions":{"outDir":"../dist"}}');

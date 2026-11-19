@@ -21,6 +21,7 @@ export type TenantContext = Readonly<{
   };
   // Verified membership epoch. Execution fences belong to individual Goals.
   scopeEpoch: number;
+  channel: VerifiedSession['channel'];
   sessionId: string;
 }>;
 
@@ -37,7 +38,7 @@ export function createTrustedAdapter<Credential>(
         || (session.channel === 'gogo_telegram'
           && (!telegramProduct || !sameScope(session.boundScope, telegramProduct)))) deny('invalid_principal_binding');
     const context: TenantContext = Object.freeze({
-      [contextBrand]: true as const, scopeEpoch: session.scopeEpoch, sessionId: session.sessionId,
+      [contextBrand]: true as const, scopeEpoch: session.scopeEpoch, channel: session.channel, sessionId: session.sessionId,
       principal: Object.freeze({
         ...principal, subject: Object.freeze(principal.subject), scope: Object.freeze(principal.scope),
       }),

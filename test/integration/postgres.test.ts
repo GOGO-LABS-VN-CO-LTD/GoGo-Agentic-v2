@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -11,22 +11,26 @@ import { canonicalDigest, planDigest, sha256 } from '../../src/contracts/digests
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { TenantContext, VerifiedSession } from '../../src/contracts/identity.ts';
 import type { Brain, Document, Grant, MemoryRecord, Source } from '../../src/contracts/expansion.ts';
-import type { Scope } from '../../src/contracts/scope.ts';
+import type { GoalPath, Scope } from '../../src/contracts/scope.ts';
 import { ApprovalSchema } from '../../src/contracts/domain.ts';
 import type { DeliveryAttempt, Event, Finding, Goal, PlanVersion, ReplanDecision } from '../../src/contracts/domain.ts';
 import type { UsageLedgerRecord } from '../../src/contracts/usage.ts';
 import { ConnectionBroker, migrate, migrations, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
-import { Commands, deliverNext } from '../../src/persistence/commands.ts';
+import { Commands, deliverNext, workflowKey } from '../../src/persistence/commands.ts';
 import type { Command, CommandAuthority } from '../../src/persistence/commands.ts';
 import { ArtifactEncryption, BrainQueries, readArtifact } from '../../src/persistence/brain.ts';
 import { FileDenialJournal, Recovery } from '../../src/persistence/journal.ts';
 import type { Denial } from '../../src/persistence/journal.ts';
 import { Effects } from '../../src/persistence/effects.ts';
 import { appendUsage } from '../../src/persistence/usage.ts';
+import { GoalOrder } from '../../src/temporal/store.ts';
+import { reduce } from '../../src/temporal/workflows/protocol.ts';
+import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import { gogo, organization, personal, productB, planAuthority, model, tool, isolation, args, effectAuthority } from '../contracts/fixtures.ts';
 import { testOutboxClaims } from './e02-claims.test.ts';
 import type { DispatchWorkerInput } from './fixtures/dispatch-worker.ts';
+import { bootstrap, CONTAINER_QUOTA, PGVECTOR_IMAGE, provision, storeGrant } from './pg-fixture.ts';
 
 function latch() {
   let open!: () => void;
@@ -60,8 +64,6 @@ function pauseCallback<T>(run: (pause: () => Promise<void>) => Promise<T>) {
   return { pending, result, resume: resume.open };
 }
 
-const PGVECTOR_IMAGE = 'pgvector/pgvector:0.8.1-pg17@sha256:3e8b3adfd27b5707128f60956f62a793c3c9326ea8cfaf0eab7adccb5d700b21';
-const PG_MEMORY_LIMIT_GIB = 1;
 interface PgContainer {
   withDatabase(name: string): PgContainer;
   withResourcesQuota(quota: { cpu: number; memory: number }): PgContainer;
@@ -69,7 +71,7 @@ interface PgContainer {
 }
 
 function startPostgres(builder: PgContainer) {
-  return builder.withDatabase('test').withResourcesQuota({ cpu: 1, memory: PG_MEMORY_LIMIT_GIB }).start();
+  return builder.withDatabase('test').withResourcesQuota(CONTAINER_QUOTA).start();
 }
 
 void test('PostgreSQL container builder receives 1 vCPU and 1 GiB', async () => {
@@ -125,47 +127,6 @@ const inspect = (pool: ConnectionPool, work: (sql: Sql) => Promise<unknown>) => 
 
 function commandFields(commandId: string, expectedRevision: number, eventId = commandId) {
   return { path, commandId, eventId, expectedRevision, correlationId: 'copy-trace' };
-}
-
-async function bootstrap(admin: ConnectionPool) {
-  await inspect(admin, sql => sql.query(`
-    CREATE ROLE v2_owner NOLOGIN NOSUPERUSER NOBYPASSRLS;
-    CREATE ROLE v2_policy NOLOGIN NOSUPERUSER NOBYPASSRLS;
-    CREATE ROLE v2_provision NOLOGIN NOSUPERUSER NOBYPASSRLS;
-    CREATE ROLE v2_recovery NOLOGIN NOSUPERUSER NOBYPASSRLS;
-    CREATE ROLE v2_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
-    GRANT v2_policy,v2_recovery TO v2_owner;
-    CREATE ROLE v2_app_fixture LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE v2_app PASSWORD 'v2-app-fixture';
-    CREATE ROLE v2_recovery_fixture LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE v2_recovery PASSWORD 'v2-recovery-fixture';
-    GRANT CREATE ON DATABASE test TO v2_owner;
-    GRANT CREATE ON SCHEMA public TO v2_owner;
-    CREATE EXTENSION vector WITH SCHEMA public;
-  `));
-  await migrate(admin);
-  await migrate(admin);
-}
-
-async function provision(admin: ConnectionPool, work: (sql: Sql) => Promise<void>) {
-  await withConnection(admin, client => transaction(client, async sql => {
-    await sql.query('SET LOCAL ROLE v2_provision');
-    await work(sql);
-  }));
-}
-
-async function storeGrant(sql: Sql, grant: Extract<Grant, { kind: 'direct' }>, grantor: TenantContext) {
-  const { capability, grantee, granteeScope } = grant;
-  const scope = scopeKey(capability.resource.scope);
-  await sql.query('INSERT INTO v2.grant_epochs VALUES ($1,$2,$3,$4,$5)',
-    [scope, grant.grantId, grant.revision, grant.revokeEpoch, grant.policyVersion]);
-  await sql.query(`INSERT INTO v2.grants
-    (scope_id,grant_id,revision,revoke_epoch,policy_version,grantor_scope,grantor_actor,grantor_principal,
-      grantee_scope,grantee_actor,grantee_principal,capability_id,resource_kind,resource_id,action,purpose,export_allowed,
-      delegation_allowed,issued_at,expires_at,body)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
-  [scope, grant.grantId, grant.revision, grant.revokeEpoch, grant.policyVersion, scopeKey(grantor.principal.scope),
-    grant.grantor.actorId, grant.grantor.principalId, scopeKey(granteeScope), grantee.actorId, grantee.principalId,
-    capability.capabilityId, capability.resource.kind, capability.resource.resourceId, capability.action, capability.purpose,
-    capability.exportAllowed, grant.delegationAllowed, grant.issuedAt, grant.expiresAt, grant]);
 }
 
 function direct(grantId: string, owner: TenantContext, grantee: TenantContext, capability: Grant['capability']): Extract<Grant, { kind: 'direct' }> {
@@ -256,6 +217,31 @@ async function seed(admin: ConnectionPool) {
     await sql.query('INSERT INTO v2.execution_bindings VALUES ($1,$2,$3,$4,$5,$6,$7)',
       [scopeKey(gogo), isolation.queueId, isolation.credentialId, isolation.repositoryId, isolation.worktreeId, isolation.leaseId, isolation]);
   });
+}
+
+function initialOrder(target: GoalPath): Snapshot {
+  return {
+    goal: workflowKey(goal.environmentId, target), reasoningQueue: '', lineage: randomUUID(),
+    cursor: { sequence: 0, token: null }, phase: 'intake', wait: null, admission: false, reasoning: false,
+    pausedFrom: null, fence: false, pending: null, wake: 0,
+  };
+}
+const mainOrder = initialOrder(path);
+
+async function orderThrough(broker: ConnectionBroker, commands: Commands, sequence: number, orderState = mainOrder) {
+  const order = new GoalOrder(broker, contexts.worker, gogo, commands);
+  const lineage = orderState.lineage ?? assert.fail('missing fixture lineage');
+  const ref = { goal: orderState.goal, lineage };
+  while (orderState.cursor.sequence < sequence) {
+    const pending = await order.poll({ ref, cursor: orderState.cursor });
+    if (pending.kind !== 'event') assert.fail('committed event missing');
+    const next = reduce(orderState, pending.control);
+    const result = await order.commit({ ref, before: orderState.cursor, pending, phase: next.phase,
+      wait: next.wait, admission: next.admission });
+    if (result.kind !== 'ok') assert.fail('fixture sequence fenced');
+    Object.assign(orderState, next, { cursor: result.cursor });
+  }
+  return { lineage, sequence, token: orderState.cursor.token };
 }
 
 const optedIn = process.env.V2_PG_IT === '1';
@@ -588,7 +574,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const decided = await commands.execute(contexts.gogo, decision);
     assert.equal(decided.kind, 'approval');
     assert.deepEqual(await commands.execute(contexts.gogo, decision), decided);
-    await commands.execute(contexts.worker, { ...commandFields('admit', 3), kind: 'admit_plan', approvalId: 'approval-owner' });
+    const admit = { ...commandFields('admit', 3), kind: 'admit_plan', approvalId: 'approval-owner' };
+    await assert.rejects(commands.execute(contexts.worker, admit), /workflow_order_required/);
+    await commands.ordered(contexts.worker, admit, await orderThrough(broker, commands, 3));
     await commands.execute(contexts.gogo, { ...commandFields('usage', 4), kind: 'append_usage', record: usage });
     await assert.rejects(broker.run(contexts.gogo, control, sql =>
       readArtifact(sql, gogo, 'brain', { ...evidence, evidenceId: 'missing' }, () => assert.fail('missing artifact decrypted'))),
@@ -915,8 +903,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
       return { ...commandFields(callbackId, revision), path: target.path, kind: 'record_decision', callback: resolved.expected };
     }
     await commands.execute(contexts.gogo, await decision(initialApproval, 2));
-    await commands.execute(contexts.worker, { ...commandFields(label + '-admit', 3), path: target.path,
-      kind: 'admit_plan', approvalId: initialApproval });
+    await commands.ordered(contexts.worker, { ...commandFields(label + '-admit', 3), path: target.path,
+      kind: 'admit_plan', approvalId: initialApproval }, await orderThrough(broker, commands, 3, initialOrder(target.path)));
     const nextDecision = await decision(label + '-decision', 4);
     const fixture = await seedDispatch(label, target.plan, 4);
     const dispatcher = new Effects(broker, async () => {
@@ -1209,7 +1197,6 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await inspect(host, sql => sql.query('CREATE DATABASE v2_pre_0005'));
     const legacyAdmin = pool('v2_pre_0005');
     const legacyApp = pool('v2_pre_0005', 'app');
-    const legacyRecovery = pool('v2_pre_0005', 'recovery');
     try {
       await inspect(legacyAdmin, sql => sql.query(`GRANT CREATE ON DATABASE v2_pre_0005 TO v2_owner;
         GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
@@ -1225,16 +1212,20 @@ void test('PostgreSQL + pgvector persistence and restore', {
         }
       }));
       await seed(legacyAdmin);
-      await new Recovery(legacyRecovery, journal).restore(head => Promise.resolve(assert.equal(head.sequence, 0)));
+      assert.equal((await journal.head()).sequence, 0);
+      await inspect(legacyAdmin, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));
       const legacyBroker = new ConnectionBroker(legacyApp, journal);
-      const commands = new Commands(legacyBroker, authority);
-      await commands.execute(contexts.gogo, create);
-      await commands.execute(contexts.gogo, publish);
-      const { expected } = await authority.resolveDecision(contexts.gogo, 'callback-owner', {
-        ...planAuthority(), plan, owner: goal.owner, revision: 2,
+      // Seed the historical layout before the workflow columns and restore hook exist.
+      await legacyBroker.run(contexts.gogo, control, async sql => {
+        await sql.query('INSERT INTO v2.goals (scope_id,goal_id,owner_id,owner_actor,body) VALUES ($1,$2,$3,$4,$5)',
+          [...goalKey, goal.owner.principalId, goal.owner.actorId, goal]);
+        await sql.query('INSERT INTO v2.plan_versions (scope_id,goal_id,plan_id,revision,digest,body) VALUES ($1,$2,$3,$4,$5,$6)',
+          [...goalKey, plan.path.planId, plan.revision, planDigest(plan), plan]);
+        await sql.query(`INSERT INTO v2.plan_tasks (scope_id,goal_id,plan_id,task_id) SELECT $1,$2,$3,unnest($4::text[])`,
+          [...goalKey, plan.path.planId, plan.tasks.map(task => task.path.taskId)]);
+        await sql.query(`INSERT INTO v2.goal_heads (scope_id,goal_id,plan_id,revision,scope_epoch,admission_open,sequence)
+          VALUES ($1,$2,$3,4,$4,true,4)`, [...goalKey, plan.path.planId, epoch]);
       });
-      await commands.execute(contexts.gogo, { ...commandFields('approval', 2), kind: 'record_decision', callback: expected });
-      await commands.execute(contexts.worker, { ...commandFields('admit', 3), kind: 'admit_plan', approvalId: 'approval-owner' });
       const fixture = await seedDispatch('legacy-inflight', plan, 4, legacyAdmin, legacyBroker);
       const { intent, attempt } = fixture;
       await legacyBroker.run(contexts.gogo, { purpose: 'dispatch', action: 'read' }, sql => sql.query(`INSERT INTO v2.delivery_attempts
@@ -1248,6 +1239,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
           FROM v2.delivery_attempts a WHERE attempt_id=$1`, [attempt.deliveryAttemptId])).rows[0];
         assert.deepEqual(row, { body: attempt, lease_id: null, lease_epoch: null, started: null });
         assert.equal((await sql.query('SELECT * FROM v2.effect_receipts WHERE attempt_id=$1', [attempt.deliveryAttemptId])).rowCount, 0);
+        const head = await sql.query('SELECT admission_open FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)', goalKey);
+        assert.equal(head.rows[0]?.admission_open, false);
+        // Isolate the unresolved-attempt guard from the workflow migration's closed admission.
+        await sql.query('UPDATE v2.goal_heads SET admission_open=true WHERE (scope_id,goal_id)=($1,$2)', goalKey);
       });
       const upgraded = new Effects(legacyBroker, resolveEffect, resolvePlanDigests);
       let invokes = 0;
@@ -1258,7 +1253,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       assert.equal(invokes, 0);
       assert.equal(await upgraded.reconcile(contexts.gogo, attempt, () => Promise.resolve(remoteSuccess)), 'confirmed');
     } finally {
-      await Promise.all([close(legacyApp), close(legacyRecovery), close(legacyAdmin)]);
+      await Promise.all([close(legacyApp), close(legacyAdmin)]);
       await inspect(host, sql => sql.query('DROP DATABASE v2_pre_0005'));
     }
   });
@@ -1529,6 +1524,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
         };
       },
       authorizeAdmission: () => Promise.resolve(freshGrant),
+      reconcileAdmission: () => Promise.resolve(true),
     };
     const commands = new Commands(originalBroker, trustedAuthority);
     const expected = (await trustedAuthority.resolveDecision(contexts.gogo, 'fresh-callback',
@@ -1536,7 +1532,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const fresh = { ...commandFields('fresh-decision', 6), kind: 'record_decision', callback: expected } as const;
     await assert.rejects(commands.execute(contexts.gogo, { ...fresh, callback: { ...expected, scopeEpoch: epoch } }), /callback_binding_mismatch/);
     assert.equal((await commands.execute(contexts.gogo, fresh)).scopeEpoch, epoch + 1);
-    await commands.execute(contexts.worker, { ...commandFields('fresh-admit', 7), kind: 'admit_plan', approvalId: 'fresh-approval' });
+    await commands.ordered(contexts.worker, { ...commandFields('fresh-admit', 7), kind: 'admit_plan', approvalId: 'fresh-approval' },
+      await orderThrough(originalBroker, commands, 7));
     const siblingPlanPath = { ...plan.path, ...siblingPath };
     const siblingPlan = { ...plan, path: siblingPlanPath,
       tasks: plan.tasks.map(task => ({ ...task, path: { ...task.path, ...siblingPlanPath } })),

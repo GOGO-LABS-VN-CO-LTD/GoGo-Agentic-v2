@@ -6,7 +6,8 @@ import { test } from 'node:test';
 
 void test('E-07 CI requires a successful named PostgreSQL suite with every database case', async t => {
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  const gate = workflow.split('      - name: Reject a skipped or empty integration run\n        run: |\n')[1];
+  const gate = workflow.split('      - name: Reject a skipped or empty integration run\n        run: |\n')[1]
+    ?.split('\n      - name: ')[0];
   assert.ok(gate, 'expected integration gate step');
   const directory = await mkdtemp(join(import.meta.dirname, '.integration-gate-'));
   t.after(() => rm(directory, { recursive: true, force: true }));

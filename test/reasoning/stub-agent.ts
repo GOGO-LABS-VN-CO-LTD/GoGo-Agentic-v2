@@ -10,7 +10,12 @@ if (process.argv.includes('--hold')) {
   await writeFile('/scratch/term-ready', 'ready', { flag: 'wx' });
   setInterval(() => {}, 1000);
 } else {
-  const tenant = await text(process.stdin);
+  const input = await text(process.stdin);
+  const parsed: unknown = input.startsWith('{') ? JSON.parse(input) : null;
+  const evidence = parsed && typeof parsed === 'object' && 'evidence' in parsed && Array.isArray(parsed.evidence)
+    ? parsed.evidence as unknown[] : [];
+  const first = evidence[0];
+  const tenant = first && typeof first === 'object' && 'text' in first && typeof first.text === 'string' ? first.text : input;
   assert.equal(await readFile('/repo/proof.txt', 'utf8'), tenant);
   if (tenant === 'product-b') await assert.rejects(readFile('/repo/gogo-only.txt'));
   assert.equal(await readFile('/provider-auth', 'utf8'), '{"fixture":true}');
@@ -28,6 +33,15 @@ if (process.argv.includes('--hold')) {
     const [chunk] = await once(client, 'data') as [Buffer];
     assert.match(chunk.toString(), /403 Forbidden/);
     client.destroy();
-    console.log('stub-complete');
+    if (first && typeof first === 'object' && 'ref' in first) {
+      const model = process.argv[process.argv.indexOf('--model') + 1];
+      assert.ok(model && model.startsWith('gpt-'));
+      console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({
+        kind: 'proposal', summary: 'Stub proposal', citations: [first.ref],
+        claims: [{ kind: 'verified_fact', citation: first.ref, statement: tenant, start: 0, end: Buffer.byteLength(tenant) }],
+      }) } }));
+      console.log(JSON.stringify({ type: 'turn.completed', model, request_id: 'docker-stub-receipt',
+        usage: { input_tokens: 12, output_tokens: 3 } }));
+    } else console.log('stub-complete');
   } finally { server.close(); }
 }

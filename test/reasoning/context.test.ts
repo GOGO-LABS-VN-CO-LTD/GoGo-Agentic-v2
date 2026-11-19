@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { realpath, mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { makeSnapshot } from '../../src/launcher/snapshot.ts';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
@@ -196,7 +200,7 @@ void test('decision search precedes a bound clarification; V1 injected questions
   const origin: Origin = { kind: 'decision', locator: 'private-decisions.json', sourceRevision: 'decision-log-1' };
   const absent = collected(origin, '{"decisionIds":[]}');
   const present = collected(origin, '{"decisionIds":["retention"]}');
-  const safe = { questionId: 'retention', wording: '  Chọn thời hạn? ', options: [{ optionId: 'short', wording: ' 30 ngày ' }] };
+  const safe = { questionId: 'retention', wording: '  Chọn thời hạn? ', options: [{ optionId: 'short', wording: ' 30 ngày ' }, { optionId: 'long', wording: '60 ngày' }] };
   const regenerated = { ...safe, wording: 'Which retention period should this product use?' };
   const need = { recipient: worker, decisionId: 'retention', regenerated, search: [{ scope: gogo, brain: 'brain', ref: absent.ref }] };
   assert.deepEqual(resolveQuestion(safe, need, [absent]), safe);
@@ -239,4 +243,44 @@ void test('the reasoning clarification entry point searches as the current princ
   f.state.fail = true;
   await assert.rejects(authorizeClarification(reply, inputs), /policy_unavailable/);
   assert.deepEqual(f.receipts.map(receipt => receipt.disposition), ['recovery']);
+});
+
+void test('G2-10 V1 question vectors apply to validation and regeneration with verbatim output', () => {
+  const decisions = collected({ kind: 'decision', locator: 'decisions.json', sourceRevision: head }, '{"decisionIds":[]}');
+  const fallback = { questionId: 'retention', wording: 'Which retention period should we use?', options: [] };
+  const need = { recipient: worker, decisionId: fallback.questionId, regenerated: fallback,
+    search: [{ scope: gogo, brain: 'brain', ref: decisions.ref }] };
+  const options = Array.from({ length: 6 }, (_, index) => ({ optionId: `option-${index}`, wording: 'x'.repeat(90) }));
+  const candidate = { ...fallback, wording: '  Which period should we use?  ' };
+  const vectors = [
+    [true, candidate], [true, { ...candidate, options: options.slice(0, 2) }],
+    [true, { ...candidate, options: options.slice(0, 5) }],
+    [false, { ...candidate, wording: 'Which period?\u2028Or something else?' }],
+    [false, { ...candidate, wording: 'Which period?\u2029Or something else?' }],
+    [false, { ...candidate, wording: 'Can we use bash to decide?' }],
+    [false, { ...candidate, wording: 'Review localhttps: state?' }],
+    [false, { ...candidate, wording: 'Claude  :' }],
+    [false, { ...candidate, options: options.slice(0, 1) }],
+    [false, { ...candidate, options }],
+    [false, { ...candidate, options: [options[0], { ...options[1], wording: 'x'.repeat(91) }] }],
+    [false, { ...candidate, options: [options[0], { ...options[1], wording: 'A\u2029B' }] }],
+  ] as const;
+  for (const [accepted, question] of vectors) {
+    assert.equal(SafeQuestion.safeParse(question).success, accepted, JSON.stringify(question));
+    assert.deepEqual(resolveQuestion(question, need, [decisions]), accepted ? question : fallback);
+  }
+});
+
+void test('G2-03 the service user can dispose a populated snapshot', async () => {
+  assert.notEqual(process.getuid?.(), 0, 'exercise cleanup as the non-root worker');
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'v2-snapshot-cleanup-')));
+  const item = collected(file, 'read-only fixture');
+  const snapshot = await makeSnapshot(root, { commit: head, repositoryId: file.repositoryId,
+    files: [{ path: file.locator, digest: item.ref.digest }] }, [item], signal);
+  try {
+    await snapshot.dispose();
+    await snapshot.dispose();
+  } finally {
+    await rm(root, { force: true, recursive: true }).catch(() => undefined);
+  }
 });

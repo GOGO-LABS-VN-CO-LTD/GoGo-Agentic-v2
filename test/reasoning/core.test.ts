@@ -30,7 +30,7 @@ const invocation: UsageInvocation = {
 };
 
 void test('one node yields a question or handoff without changing wording or recipient', () => {
-  const question = { questionId: 'q-1', wording: 'Which ref?', options: [{ optionId: 'a', wording: 'Branch A' }] };
+  const question = { questionId: 'q-1', wording: 'Which ref?', options: [{ optionId: 'a', wording: 'Branch A' }, { optionId: 'b', wording: 'Branch B' }] };
   const asked = evaluate({ ...graphInput, role: 'supervisor', question }, { kind: 'question', question, citations: [evidence] });
   assert.equal(asked.kind, 'question');
   assert.deepEqual(asked.reply, { kind: 'question', question, citations: [evidence] });

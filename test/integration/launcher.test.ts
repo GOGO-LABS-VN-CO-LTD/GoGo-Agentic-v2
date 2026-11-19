@@ -1,10 +1,24 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
+import { Client } from '@temporalio/client';
+import { NativeConnection } from '@temporalio/worker';
+import { EvidenceRefSchema } from '../../src/contracts/scope.ts';
+import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
+import { workflowKey } from '../../src/persistence/commands.ts';
+import { ConnectionBroker, postgresPool, withConnection } from '../../src/persistence/postgres.ts';
+import { GoalIngress } from '../../src/temporal/ingress.ts';
+import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
+import { createGoalWorker } from '../../src/temporal/worker.ts';
+import { STATE_QUERY } from '../../src/temporal/workflows/protocol.ts';
+import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
+import { openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
+import { environmentId, namespace } from './temporal-fixture.ts';
+import { withTopology } from './temporal-topology.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { dockerClient, DockerLauncher, egressArguments } from '../../src/launcher/docker.ts';
 import type { DockerClient } from '../../src/launcher/docker.ts';
@@ -13,7 +27,7 @@ import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { loadGraph } from '../../src/reasoning/graph.ts';
 import { gogo, productB } from '../contracts/fixtures.ts';
 
-void test('LangGraph and Docker launcher isolation, fairness and quarantine', { timeout: 240_000 }, async t => {
+void test('LangGraph and Docker launcher isolation, fairness and quarantine', { timeout: 540_000 }, async t => {
   const graph = await loadGraph();
   let count = 0;
   const outcome = await graph(() => {
@@ -71,6 +85,79 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
   const daemonId = await run(['info', '--format', '{{.ID}}']);
   const conf = { image, egressImage, operatorHome: host, daemonId, egressPrefix: prefix };
   const launcher = new DockerLauncher(docker, conf);
+  await t.test('G2-02 combined Temporal to #43 to Docker launcher with stub credentials', async t => {
+    const snapshots = join(host, 'snapshots');
+    await mkdir(snapshots);
+    await withTopology(async topology => {
+      const pool = postgresPool(topology.app, 5);
+      try {
+        const broker = new ConnectionBroker(pool, { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) });
+        const bindings = await seedReasoningScope(topology.admin, gogo);
+        const fixture = await reasoningFixture(topology.admin, broker, bindings, 'g2-composed');
+        await openWindow(topology.admin, gogo, fixture.window);
+        const dockerWithFenceCheck: DockerClient = async (args, options) => {
+          if (args[0] === 'run') {
+            const name = args[args.indexOf('--name') + 1] ?? assert.fail('container name missing');
+            active.add(name);
+            const label = args.find(value => value.startsWith('gogo.v2.attempt=')) ?? assert.fail('attempt label missing');
+            assert.deepEqual(await fixture.dbState(label.slice('gogo.v2.attempt='.length)), { start: true, statuses: [] });
+          }
+          return docker(args, options);
+        };
+        const reason = await fixture.runtime(new DockerLauncher(dockerWithFenceCheck, conf), slots, snapshots);
+        const connection = await NativeConnection.connect({ address: topology.first.address });
+        try {
+          const config = { connection, namespace, environmentId, buildId: 'v2-g2-composed', order: fixture.order, scope: gogo };
+          const controls = await createGoalWorker(config);
+          const activities = await createGoalWorker(config, reason);
+          const client = new Client({ namespace, connection: topology.first.connection });
+          const ingress = new GoalIngress(broker, fixture.commands, client, environmentId);
+          // Commit the usage event before the Workflow worker can claim the turn.
+          // The launcher must use the older immutable reasoning trigger.
+          await fixture.execute(fixture.create);
+          const turn = await fixture.bindTurn();
+          await fixture.execute(fixture.start);
+          const usageEvent = await fixture.appendPlanningUsage(fixture.sequence);
+          await controls.runUntil(() => activities.runUntil(async () => {
+            assert.equal(await ingress.wake(fixture.ownerContext, fixture.path), 'sent');
+            const handle = client.workflow.getHandle(opaqueWorkflowId(workflowKey(environmentId, fixture.path)));
+            const signal = AbortSignal.any([t.signal, AbortSignal.timeout(60_000)]);
+            for (;;) {
+              signal.throwIfAborted();
+              const state = await client.connection.withDeadline(Date.now() + 3000, () => handle.query<Snapshot>(STATE_QUERY)).catch(() => null);
+              if (!state) {
+                await setTimeout(100, undefined, { signal });
+                continue;
+              }
+              assert.equal(state.fence, false);
+              assert.notEqual(state.phase, 'paused');
+              if (state.phase === 'waiting_input' && state.wait?.kind === 'handoff') {
+                assert.ok(state.cursor.sequence > usageEvent.sequence);
+                break;
+              }
+              await setTimeout(100, undefined, { signal });
+            }
+            assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
+            const saved = await withConnection(topology.admin, async sql => {
+              const reference = (await sql.query(`SELECT workflow_control->'checkpoint' AS reference FROM v2.outbox
+                WHERE (scope_id,goal_id)=($1,$2) AND workflow_control->>'kind'='reasoned'`, fixture.keys)).rows[0]?.reference;
+              const receipt = (await sql.query(`SELECT body FROM v2.usage_ledger WHERE scope_id=$1
+                AND invocation_id=$2 AND kind='settlement'`, [fixture.keys[0], turn.invocation.invocationId])).rows[0]?.body;
+              return { reference, receipt };
+            });
+            const record = await fixture.store.readCheckpoint(fixture.path, EvidenceRefSchema.parse(saved.reference), signal);
+            assert.equal(record.outcome.kind, 'handoff');
+            const usage = UsageLedgerRecordSchema.parse(saved.receipt);
+            assert.equal(usage.kind, 'settlement');
+            assert.deepEqual(usage.served, turn.invocation.requested);
+            assert.deepEqual(usage.units.inputTokens, { status: 'reported', value: 12 });
+            assert.equal(slots.read('codex'), null, 'G2-03 cleanup must not quarantine a confirmed removed container');
+            assert.deepEqual(await readdir(snapshots), []);
+          }));
+        } finally { await connection.close(); }
+      } finally { await pool.end(); }
+    });
+  });
   const a = canonicalDigest(gogo);
   const b = canonicalDigest(productB);
   const first = slots.claim('codex', a, 'gogo-1', randomUUID());

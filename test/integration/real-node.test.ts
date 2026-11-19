@@ -1,3 +1,4 @@
+import { EvidenceRefSchema } from '../../src/contracts/scope.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -18,8 +19,8 @@ import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { ArtifactEvidenceReader } from '../../src/context/artifacts.ts';
 import { ContextCollector, registeredEvidence } from '../../src/context/collection.ts';
 import { createReasoningActivity } from '../../src/reasoning/activity.ts';
-import { ROUTES } from '../../src/reasoning/routes.ts';
-import { Checkpoint, LaunchArguments, parseTurn, ReasoningStore } from '../../src/reasoning/store.ts';
+import { launcherTool, ROUTES } from '../../src/reasoning/routes.ts';
+import { LaunchArguments, parseTurn, ReasoningStore } from '../../src/reasoning/store.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import { Commands, goalKey, workflowKey } from '../../src/persistence/commands.ts';
 import { postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
@@ -77,7 +78,12 @@ const early = '2026-01-01T00:00:00Z';
 const route = ROUTES.investigator;
 const identity = { provider: route.provider, model: route.model, family: route.family };
 const liveOwnerGrant = { ...ownerGrant, kind: 'direct', expiresAt: future } as const;
-const liveToolGrant = { ...workerGrant, kind: 'direct', expiresAt: future } as const;
+const launcherPin = launcherTool(route.provider);
+const manifest = { ...tool, manifestId: launcherPin.manifestId, manifestVersion: launcherPin.manifestVersion,
+  capability: { ...tool.capability, capabilityId: launcherPin.capabilityId, purpose: launcherPin.purpose,
+    resource: { scope: gogo, kind: 'tool' as const, resourceId: launcherPin.manifestId } },
+  destination: launcherPin.destination, argumentSchemaVersion: launcherPin.argumentSchemaVersion, approvalClass: 'read_only' as const };
+const liveToolGrant = { ...workerGrant, capability: manifest.capability, kind: 'direct', expiresAt: future } as const;
 const grants = { ...grantAuthority([liveOwnerGrant, liveToolGrant]), denyWatermark: 0, replayedDenyWatermark: 0 };
 const digests = { effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash };
 
@@ -168,7 +174,7 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
           installationId: 'dev-fixture', sourceRevision: commit, locator: 'README.md' }, adapterId: 'pg-artifact', read: null, export: null },
         reader: new ArtifactEvidenceReader(encryption.open.bind(encryption)),
       }]), receipt => t.diagnostic(JSON.stringify(receipt)));
-      const store = new ReasoningStore(broker, workerContext, collector);
+      const store = new ReasoningStore(broker, workerContext, collector, encryption, 'sample-key');
       const commands = new Commands(broker, {
         resolveDecision: (_context, _id, live) => Promise.resolve({
           ...decisionAuthority(live, { ...callback(live), expiresAt: future }), grants,
@@ -180,7 +186,9 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
         repositoryId: 'example-repo', commit, files: [{ path: 'README.md', digest: input.ref.digest }],
       }, input, evidence: [], grantEpoch: epoch, previous: null });
       const base = planAuthority();
-      const action = { ...base.plan.tasks[0]!.allowedActions[0]!, argumentsDigest: canonicalDigest(args) };
+      const action = { ...base.plan.tasks[0]!.allowedActions[0]!, argumentsDigest: canonicalDigest(args), capability: manifest.capability,
+        tool: { manifestId: manifest.manifestId, manifestVersion: manifest.manifestVersion, manifestHash: canonicalDigest(manifest),
+          destination: manifest.destination, argumentSchemaVersion: manifest.argumentSchemaVersion } };
       const plan: PlanVersion = { ...base.plan, revision: 2, pinnedModels: [identity], evidence: [input.ref],
         tasks: [{ ...base.plan.tasks[0]!, baseRevision: commit, allowedPaths: ['README.md'], allowedActions: [action], evidence: [input.ref] }] };
       const sequence = 5; // create, publish, approve, admit, start approved turn
@@ -208,9 +216,9 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
         const order = new GoalOrder(broker, workerContext, gogo, commands);
         const config = { connection, namespace, environmentId, buildId: 'v2-real-node', order, scope: gogo };
         const control = await createGoalWorker(config);
-        const workerPool = await createGoalWorker(config, input => reason({
-          ...input, signal: AbortSignal.any([input.signal, watchdog.signal]),
-        }));
+        const guarded: typeof reason = input => reason({ ...input, signal: AbortSignal.any([input.signal, watchdog.signal]) });
+        if (reason.prepare) guarded.prepare = reason.prepare;
+        const workerPool = await createGoalWorker(config, guarded);
         const client = new Client({ namespace, connection: topology.first.connection });
         const ingress = new GoalIngress(broker, commands, client, environmentId);
         await control.runUntil(() => workerPool.runUntil(async () => {
@@ -232,8 +240,8 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
             callback: { ...callback({ ...base, plan, revision: 2 }), expiresAt: future } });
           await status(state => state.phase === 'executing');
           await provision(topology.admin, async sql => {
-            const k = [scopeKey(gogo), tool.manifestId, tool.manifestVersion];
-            await sql.query('INSERT INTO v2.tool_manifests VALUES ($1,$2,$3,$4,$5)', [...k, canonicalDigest(tool), tool]);
+            const k = [scopeKey(gogo), manifest.manifestId, manifest.manifestVersion];
+            await sql.query('INSERT INTO v2.tool_manifests VALUES ($1,$2,$3,$4,$5)', [...k, canonicalDigest(manifest), manifest]);
             await sql.query('INSERT INTO v2.tool_enablement VALUES ($1,$2,$3,true)', k);
             const b = fixture.isolation;
             await sql.query('INSERT INTO v2.execution_bindings VALUES ($1,$2,$3,$4,$5,$6,$7)',
@@ -257,19 +265,19 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
             control: { kind: 'start_approved_reasoning' } });
           await status(state => state.phase === 'waiting_input' || state.phase === 'paused');
           const result = await withConnection(topology.admin, async sql => {
-            const checkpoint = (await sql.query(`SELECT body FROM v2.reasoning_turns WHERE scope_id=$1 AND goal_id=$2
-              AND sequence=$3 AND stage='checkpoint'`, [...goalKey(path), sequence])).rows[0]?.body;
+            const reference = (await sql.query(`SELECT workflow_control->'checkpoint' AS ref FROM v2.outbox
+              WHERE scope_id=$1 AND goal_id=$2 AND workflow_control->>'kind'='reasoned'`, [...goalKey(path)])).rows[0]?.ref;
             const usage = (await sql.query(`SELECT body FROM v2.usage_ledger WHERE scope_id=$1 AND invocation_id=$2
               AND kind='settlement'`, [scopeKey(gogo), turn.invocation.invocationId])).rows[0]?.body;
             const physical = (await sql.query('SELECT started_at FROM v2.delivery_attempts')).rows;
             const receipts = (await sql.query('SELECT status,evidence_digest FROM v2.effect_receipts')).rows;
-            return { checkpoint, usage, physical, receipts };
+            return { reference, usage, physical, receipts };
           });
           assert.equal(result.physical.length, 1);
           assert.ok(result.physical[0]?.started_at);
           assert.equal(result.receipts.length, 1);
           assert.equal(result.receipts[0]?.status, 'confirmed');
-          const checkpoint = Checkpoint.parse(result.checkpoint);
+          const checkpoint = await store.readCheckpoint(path, EvidenceRefSchema.parse(result.reference), t.signal);
           const ledger = UsageLedgerRecordSchema.parse(result.usage);
           assert.equal(ledger.kind, 'settlement');
           assert.deepEqual(ledger.served, identity);

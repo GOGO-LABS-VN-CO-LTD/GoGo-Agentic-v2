@@ -31,3 +31,11 @@ Pull requests and pushes to `develop`, `master` and `feature/GOGO-*-v2-*` trigge
 A concurrency key serializes runs for the same candidate SHA. After a completed successful verification step for that exact SHA, subsequent jobs log the original run ID and reuse its receipt. Preserve the verification run and record reuse, cancellation and retry outcomes. Where branch protection is unavailable, verify and record the exact-head job manually.
 
 The V2 timeout and Part A forecast are **PROVISIONAL / OWNER DECISION PENDING**. At G1 DEV records per-SHA durations, tested revision, runner and reasons for canceled, skipped or retried jobs. Track self-hosted occupancy and billed minutes separately. The approved mini cap is two simultaneous jobs total. Book the GOGO-LABS-VN-CO-LTD/GoGo-Agentic#164 readiness regression repetitions on the mini outside CI hours and record the 20 outcomes. Capture the V1 Linux regression in the V1 repository at baseline, after relevant V1/config/compatibility changes, and before final parity. G1 and release acceptance require their own recorded evidence.
+
+## Dispositions
+
+| Decision record | PM | Architect | Security | Owner |
+| --- | --- | --- | --- | --- |
+| ADR 0002, TypeScript workspace and CI | Accepted — Owner, 2026-11-19 | Accepted — Owner, 2026-11-19 | Accepted — Owner, 2026-11-19 | Accepted — Owner, 2026-11-19 |
+
+The Owner signed all four roles on 2026-11-19 after reviewing the record (decisions-log entry "ADR 0001–0003 ký").

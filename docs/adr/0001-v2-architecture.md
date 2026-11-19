@@ -1,6 +1,6 @@
 # ADR 0001 · GoGo-Agentic V2 architecture
 
-Status **Proposed for G1 disposition**. The Owner approved core implementation under PlanVersion v2 SHA-256 `33ac171df3bb3e3c61dfef6f009c01cac94606e04195985ff0c6bd01458190fe` and acknowledged A1 rev1 SHA-256 `cffc3a46333e36ec27ca3e70d5f6fc21f02cc2a31666efdb31617b1839e45f69`. This ADR records architecture choices and evidence obligations. Current release verdict **NOT PRODUCTION READY**. Citations to the plan, addendum, facts and issue snapshots refer to `dev/handoffs/agentic-v2/` in the GoGo workspace. V1 repo citations refer to tree `0072f72`. [Plan v2, Part A §6 and Part B V2-001] `plan-v2.md:369–418,831–864`. Owner record `dev/policy/decisions-log.md:8–17`.
+Status **Accepted** (Owner signed all four roles 2026-11-19). The Owner approved core implementation under PlanVersion v2 SHA-256 `33ac171df3bb3e3c61dfef6f009c01cac94606e04195985ff0c6bd01458190fe` and acknowledged A1 rev1 SHA-256 `cffc3a46333e36ec27ca3e70d5f6fc21f02cc2a31666efdb31617b1839e45f69`. This ADR records architecture choices and evidence obligations. Current release verdict **NOT PRODUCTION READY**. Citations to the plan, addendum, facts and issue snapshots refer to `dev/handoffs/agentic-v2/` in the GoGo workspace. V1 repo citations refer to tree `0072f72`. [Plan v2, Part A §6 and Part B V2-001] `plan-v2.md:369–418,831–864`. Owner record `dev/policy/decisions-log.md:8–17`.
 
 ## 1. Ownership, authenticated execution and data flow
 
@@ -130,4 +130,4 @@ Core approval authorizes bounded implementation. Retiring record gates require t
 
 | Decision record | PM | Architect | Security | Owner |
 | --- | --- | --- | --- | --- |
-| ADR 0001, including principal selection, retrieval, D6, compatibility and recovery | | | | |
+| ADR 0001, including principal selection, retrieval, D6, compatibility and recovery | Accepted — Owner, 2026-11-19 | Accepted — Owner, 2026-11-19 | Accepted — Owner, 2026-11-19 | Accepted — Owner, 2026-11-19 |

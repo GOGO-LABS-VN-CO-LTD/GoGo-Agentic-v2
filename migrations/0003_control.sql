@@ -167,10 +167,13 @@ CREATE TABLE v2.checkpoints (
   graph_version v2.id NOT NULL,
   input_digest v2.digest NOT NULL,
   served_identity jsonb NOT NULL,
+  artifact_brain_id v2.id NOT NULL,
   body jsonb NOT NULL,
   PRIMARY KEY (scope_id, goal_id, checkpoint_id),
   FOREIGN KEY (scope_id, goal_id, plan_id) REFERENCES v2.plan_versions,
-  FOREIGN KEY (scope_id, goal_id, plan_id, task_id) REFERENCES v2.plan_tasks
+  FOREIGN KEY (scope_id, goal_id, plan_id, task_id) REFERENCES v2.plan_tasks,
+  CHECK (jsonb_typeof(body->'evidence') IS NOT DISTINCT FROM 'array'
+    AND ((body->'artifact') = 'null'::jsonb OR jsonb_typeof(body->'artifact') = 'object') IS TRUE)
 );
 
 CREATE TABLE v2.leases (
@@ -361,6 +364,22 @@ BEGIN
     EXECUTE format('GRANT SELECT, INSERT ON v2.%I TO v2_app', relation);
   END LOOP;
 END $$;
+
+-- Checkpoints contain control metadata and exact artifact references. A resume must
+-- still be able to dereference each input through the artifact's current RLS.
+CREATE POLICY checkpoint_lineage_read ON v2.checkpoints AS RESTRICTIVE FOR SELECT TO v2_app USING (
+  NOT EXISTS (
+    SELECT 1 FROM (
+      SELECT value AS ref FROM jsonb_array_elements(body->'evidence')
+      UNION ALL SELECT body->'artifact' WHERE (body->'artifact') <> 'null'::jsonb
+    ) AS refs
+    WHERE NOT EXISTS (
+      SELECT 1 FROM v2.artifacts a
+      WHERE (a.scope_id,a.brain_id,a.evidence_id,a.revision::text,a.digest) =
+        (checkpoints.scope_id,checkpoints.artifact_brain_id,refs.ref->>'evidenceId',refs.ref->>'revision',refs.ref->>'digest')
+    )
+  )
+);
 
 CREATE POLICY update_head ON v2.goal_heads FOR UPDATE TO v2_app
   USING (v2.owned(scope_id, 'command') OR v2.owned(scope_id, 'dispatch'))

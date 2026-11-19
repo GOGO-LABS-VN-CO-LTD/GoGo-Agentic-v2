@@ -165,7 +165,9 @@ async function seedBrain(sql: Sql, brain: Brain, owner: TenantContext, readers: 
   await sql.query('INSERT INTO v2.brains (scope_id,brain_id,owner_id,key_id,body) VALUES ($1,$2,$3,$4,$5)',
     [...prefix, brain.ownerPrincipalId, brain.keyId, brain]);
   await sql.query('INSERT INTO v2.sources VALUES ($1,$2,$3,$4,1,$5)', [...prefix, 'source', 'rev-1', source]);
-  await sql.query('INSERT INTO v2.documents VALUES ($1,$2,$3,$4,$5,1,1,$6,$7)',
+  await sql.query(`INSERT INTO v2.documents
+    (scope_id,brain_id,document_id,source_id,source_revision,source_acl_revision,acl_revision,expires_at,body,document_revision)
+    VALUES ($1,$2,$3,$4,$5,1,1,$6,$7,1)`,
     [...prefix, 'document', 'source', 'rev-1', future, doc]);
   for (const reader of [owner, ...readers]) {
     const key = [scopeKey(reader.principal.scope), reader.principal.subject.principalId, reader.principal.subject.actorId];
@@ -173,11 +175,14 @@ async function seedBrain(sql: Sql, brain: Brain, owner: TenantContext, readers: 
     await sql.query("INSERT INTO v2.document_acl VALUES ($1,$2,'document',$3,$4,$5,1,true)", [...prefix, ...key]);
   }
   await sql.query("INSERT INTO v2.memory_identities(scope_id,brain_id,memory_id) VALUES ($1,$2,'memory')", prefix);
-  await sql.query("INSERT INTO v2.memory_versions VALUES ($1,$2,'memory',1,'document',$3,false,$4)", [...prefix, future, memory]);
-  await sql.query(`INSERT INTO v2.chunks VALUES ($1,$2,'document',0,$3,to_tsvector('simple','fixture'),'[1,0]')`, [...prefix, evidence.digest]);
+  await sql.query(`INSERT INTO v2.memory_versions
+    (scope_id,brain_id,memory_id,revision,document_id,expires_at,tombstoned,body,document_revision)
+    VALUES ($1,$2,'memory',1,'document',$3,false,$4,1)`, [...prefix, future, memory]);
+  await sql.query(`INSERT INTO v2.chunks VALUES ($1,$2,'document',1,$3,0,$3,to_tsvector('simple','fixture'),'[1,0]')`,
+    [...prefix, doc.digest]);
   await sql.query("INSERT INTO v2.artifacts VALUES ($1,$2,'artifact',1,$3,$4,$5)",
     [...prefix, evidence.digest, await encryption.seal(brain.keyId, bytes, { scope: brain.scope, brainId: brain.brainId, reference: evidence }), brain.keyId]);
-  await sql.query("INSERT INTO v2.artifact_documents VALUES ($1,$2,'artifact',1,$1,$2,'document','rev-1',$3)",
+  await sql.query("INSERT INTO v2.artifact_documents VALUES ($1,$2,'artifact',1,$1,$2,'document','rev-1',$3,1)",
     [...prefix, doc.digest]);
 }
 
@@ -515,6 +520,15 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await assert.rejects(commands.execute(contexts.gogo, checkpoint), /artifact_unavailable/);
     await assert.rejects(commands.execute(contexts.gogo, { ...checkpoint, checkpointId: 'stale-checkpoint' }), /callback_binding_mismatch/);
     assert.equal((await broker.run(contexts.gogo, control, sql => sql.query('SELECT * FROM v2.checkpoints'))).rowCount, 0);
+    await broker.run(contexts.gogo, control, async sql => {
+      await sql.query(`INSERT INTO v2.checkpoints
+        (scope_id,goal_id,plan_id,checkpoint_id,scope_epoch,graph_version,input_digest,served_identity,artifact_brain_id,body)
+        VALUES ($1,$2,$3,'artifact-checkpoint',$4,'graph-1',$5,$6,'brain',$7)`,
+      [...goalKey, plan.path.planId, epoch, evidence.digest, model, {
+        version: 1, outcome: 'candidate', evidence: [], artifact: evidence, questionId: null,
+      }]);
+      assert.equal((await sql.query('SELECT * FROM v2.checkpoints')).rowCount, 1);
+    });
   });
 
   await t.test('LostReplyRestartDuplicateCommandAndOrderedOutbox', async () => {
@@ -775,6 +789,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       assert.equal((await sql.query('SELECT * FROM v2.chunks')).rowCount, 0);
       assert.equal((await sql.query('SELECT * FROM v2.memory_versions')).rowCount, 0);
       assert.equal((await sql.query('SELECT * FROM v2.artifacts')).rowCount, 0);
+      assert.equal((await sql.query('SELECT * FROM v2.checkpoints')).rowCount, 0);
       const state = (await sql.query(`SELECT g.body AS goal, p.body AS plan, l.body AS usage
         FROM v2.goals g JOIN v2.plan_versions p USING (scope_id,goal_id)
         JOIN v2.usage_ledger l ON g.scope_id=l.scope_id WHERE g.scope_id=$1 AND g.goal_id=$2 AND l.invocation_id='planning-invocation' AND p.plan_id='plan-1'`,
@@ -846,34 +861,107 @@ void test('PostgreSQL + pgvector persistence and restore', {
         SELECT scope_id,brain_id,'contributing-source',grantee_scope,principal_id,actor_id,acl_revision,export_allowed FROM v2.source_acl
         WHERE (scope_id,brain_id,source_id)=($1,$2,'source')`, personalKey);
       await sql.query(`INSERT INTO v2.documents
+        (scope_id,brain_id,document_id,source_id,source_revision,source_acl_revision,acl_revision,expires_at,body,document_revision)
         SELECT d.scope_id,d.brain_id,$3::v2.id,s.source_id,s.source_revision,s.acl_revision,d.acl_revision,d.expires_at,
-          d.body || jsonb_build_object('documentId',$3::v2.id::text,'source',s.body) FROM v2.documents d
+          d.body || jsonb_build_object('documentId',$3::v2.id::text,'source',s.body),1 FROM v2.documents d
         JOIN v2.sources s USING (scope_id,brain_id)
         WHERE (d.scope_id,d.brain_id,d.document_id,s.source_id)=($1,$2,'document','contributing-source')`, [...personalKey, extra]);
       await sql.query(`INSERT INTO v2.document_acl
         SELECT scope_id,brain_id,$3,grantee_scope,principal_id,actor_id,acl_revision,export_allowed FROM v2.document_acl
         WHERE (scope_id,brain_id,document_id)=($1,$2,'document')`, [...personalKey, extra]);
-      await sql.query("INSERT INTO v2.artifact_documents VALUES ($1,$2,'artifact',1,$1,$2,$3,'rev-2',$4)",
+      await sql.query("INSERT INTO v2.artifact_documents VALUES ($1,$2,'artifact',1,$1,$2,$3,'rev-2',$4,1)",
         [...personalKey, extra, evidence.digest]);
     });
     const reader = new ConnectionBroker(pool('test', 'app'), journal);
     const recovery = new Recovery(pool('test', 'recovery'), journal);
-    const bytesFor = (action: 'read' | 'export') => reader.run(contexts.personal, { ...read, action },
-      sql => readArtifact(sql, personal, 'brain', evidence, encryption.open.bind(encryption)));
+    const bytesFor = (action: 'read' | 'export', ref = evidence) => reader.run(contexts.personal, { ...read, action },
+      sql => readArtifact(sql, personal, 'brain', ref, encryption.open.bind(encryption)));
     for (const action of ['read', 'export'] as const) assert.deepEqual(await bytesFor(action), bytes);
     await provision(pool(), async sql => {
-      await sql.query(`UPDATE v2.documents SET body=jsonb_set(body,'{digest}',to_jsonb($4::text))
+      await sql.query(`UPDATE v2.documents SET document_revision=2,body=jsonb_set(body,'{digest}',to_jsonb($4::text))
         WHERE (scope_id,brain_id,document_id)=($1,$2,$3)`, [...personalKey, extra, 'b'.repeat(64)]);
     });
-    await assert.rejects(bytesFor('read'), /artifact_unavailable/);
+    for (const action of ['read', 'export'] as const) await assert.rejects(bytesFor(action), /artifact_unavailable/);
+    const rebuilt = { ...evidence, revision: 2 };
     await provision(pool(), async sql => {
-      await sql.query(`UPDATE v2.documents SET body=jsonb_set(body,'{digest}',to_jsonb($4::text))
+      await sql.query(`UPDATE v2.documents SET document_revision=3,body=jsonb_set(body,'{digest}',to_jsonb($4::text))
         WHERE (scope_id,brain_id,document_id)=($1,$2,$3)`, [...personalKey, extra, evidence.digest]);
+      const ciphertext = await encryption.seal('personal-key', bytes, { scope: personal, brainId: 'brain', reference: rebuilt });
+      await sql.query("INSERT INTO v2.artifacts VALUES ($1,$2,'artifact',2,$3,$4,'personal-key')",
+        [...personalKey, rebuilt.digest, ciphertext]);
+      await sql.query(`INSERT INTO v2.artifact_documents
+        SELECT scope_id,brain_id,evidence_id,2,document_scope_id,document_brain_id,document_id,source_revision,
+          document_digest,CASE WHEN document_id=$3 THEN 3 ELSE document_revision END
+        FROM v2.artifact_documents WHERE (scope_id,brain_id,evidence_id,revision)=($1,$2,'artifact',1)`, [...personalKey, extra]);
     });
-    assert.deepEqual(await bytesFor('read'), bytes);
+    for (const action of ['read', 'export'] as const) {
+      await assert.rejects(bytesFor(action), /artifact_unavailable/);
+      assert.deepEqual(await bytesFor(action, rebuilt), bytes);
+    }
     await recovery.apply({ kind: 'tombstone_document', commandId: 'erase-contributor', scope: personal, brainId: 'brain', targetId: extra });
     assert.equal((await reader.run(contexts.personal, read, sql => sql.query(
       "SELECT document_id FROM v2.documents WHERE document_id='document'"))).rowCount, 1);
-    for (const action of ['read', 'export'] as const) await assert.rejects(bytesFor(action), /artifact_unavailable/);
+    for (const action of ['read', 'export'] as const) await assert.rejects(bytesFor(action, rebuilt), /artifact_unavailable/);
+  });
+
+  await t.test('F-12 stale chunks are denied after document replacement', async () => {
+    const db = pool();
+    const reader = new ConnectionBroker(pool('test', 'app'), journal);
+    const brainKey = [scopeKey(organization), 'brain'];
+    const key = [...brainKey, 'document'];
+    const replacement = sha256('replacement document');
+    const actions = ['read', 'export'] as const;
+    const checkChunks = async (context: TenantContext, expected: string | null) => {
+      for (const action of actions) await reader.run(context, { ...read, action }, async sql => {
+        const lexical = await sql.query(`SELECT document_revision,ordinal FROM v2.chunks
+          WHERE (scope_id,brain_id,document_id)=($1,$2,$3) AND lexical @@ plainto_tsquery('simple','fixture')
+          ORDER BY ts_rank(lexical,plainto_tsquery('simple','fixture')) DESC`, key);
+        const vector = await sql.query(`SELECT document_revision,ordinal FROM v2.chunks
+          WHERE (scope_id,brain_id,document_id)=($1,$2,$3)
+          ORDER BY embedding OPERATOR(public.<->) '[1,0]'::public.vector`, key);
+        const rows = expected === null ? [] : [{ document_revision: expected, ordinal: '0' }];
+        assert.deepEqual(lexical.rows, rows, `${action} lexical`);
+        assert.deepEqual(vector.rows, rows, `${action} vector`);
+      });
+    };
+    await checkChunks(contexts.company, '1');
+    await checkChunks(contexts.b, null);
+
+    await assert.rejects(provision(db, async sql => {
+      await sql.query(`UPDATE v2.documents SET body=jsonb_set(body,'{digest}',to_jsonb($4::text))
+        WHERE (scope_id,brain_id,document_id)=($1,$2,$3)`, [...key, replacement]);
+    }), { code: '23514' });
+    await provision(db, async sql => {
+      await sql.query(`UPDATE v2.documents SET document_revision=2,acl_revision=2,body=jsonb_set(body,'{digest}',to_jsonb($4::text))
+        WHERE (scope_id,brain_id,document_id)=($1,$2,$3)`, [...key, replacement]);
+      const b = [scopeKey(productB), principals.b.principalId, principals.b.actorId];
+      await sql.query("INSERT INTO v2.source_acl VALUES ($1,$2,'source',$3,$4,$5,1,true)", [...brainKey, ...b]);
+      await sql.query('INSERT INTO v2.document_acl VALUES ($1,$2,$3,$4,$5,$6,2,true)', [...key, ...b]);
+      for (const action of actions) await storeGrant(sql, direct('replacement-' + action, contexts.company, contexts.b, {
+        version: 1, capabilityId: 'replacement-document', action, purpose: 'knowledge', exportAllowed: action === 'export',
+        resource: { kind: 'document', scope: organization, resourceId: 'document' },
+      }), contexts.company);
+    });
+
+    for (const action of actions) await reader.run(contexts.b, { ...read, action }, async sql => {
+      assert.deepEqual((await sql.query(`SELECT document_revision,document_digest FROM v2.documents
+        WHERE (scope_id,brain_id,document_id)=($1,$2,$3)`, key)).rows, [{ document_revision: '2', document_digest: replacement }]);
+      for (const table of ['memory_versions', 'artifacts']) {
+        assert.equal((await sql.query('SELECT * FROM v2.' + table + ' WHERE (scope_id,brain_id)=($1,$2)', brainKey)).rowCount, 0);
+      }
+    });
+    for (const context of Object.values(contexts)) await checkChunks(context, null);
+
+    await provision(db, async sql => {
+      await sql.query(`INSERT INTO v2.chunks (scope_id,brain_id,document_id,document_revision,document_digest,ordinal,content_digest,lexical,embedding)
+        VALUES ($1,$2,$3,2,$4,0,$4,to_tsvector('simple','fixture'),'[0,1]'),
+          ($1,$2,$3,2,$5,1,$5,to_tsvector('simple','fixture'),'[1,0]'),
+          ($1,$2,$3,1,$4,1,$4,to_tsvector('simple','fixture'),'[1,0]')`, [...key, replacement, evidence.digest]);
+    });
+    await assert.rejects(provision(db, async sql => {
+      await sql.query(`UPDATE v2.documents SET document_revision=1,body=jsonb_set(body,'{digest}',to_jsonb($4::text))
+        WHERE (scope_id,brain_id,document_id)=($1,$2,$3)`, [...key, evidence.digest]);
+    }), { code: '23514' });
+    for (const context of Object.values(contexts)) await checkChunks(context, context === contexts.b ? '2' : null);
   });
 });

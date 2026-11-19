@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
-import { git, repoRoot, v1Repository } from '../tools/inputs.ts';
+import { readDeltaRegister } from '../tools/check-parity.ts';
+import { git, offlineGitEnv, repoRoot, v1Repository } from '../tools/inputs.ts';
+import { historyPath, readV1History } from '../tools/v1-history.ts';
 
 const project = resolve(import.meta.dirname, '..');
 const root = repoRoot();
@@ -97,6 +100,38 @@ void describe('language-lock command', () => {
     requireFailure('check-language', directory, `Unauthorized tracked JavaScript: ${path}`);
   });
 
+  for (const flags of [[], ['--release']]) {
+    void it(`F-08 classifies interpreter lines in ${flags[0] ?? 'normal'} mode`, () => {
+      const directory = languageFixture();
+      const cases = [
+        ['direct-node', '#!/usr/local/bin/node --no-warnings', true],
+        ['split-node', '#!/usr/bin/env -S node --no-warnings', true],
+        ['assigned-node', '#!/usr/bin/env -S NODE_OPTIONS=--no-warnings node', true],
+        ['quoted-values', '#!/usr/bin/env -S -i LABEL="two words" EMPTY= "/opt/js bin/nodejs"', true],
+        ['unset', '#!/usr/bin/env -S -u NODE_OPTIONS -- /opt/bin/node', true],
+        ['bundled', '#!/usr/bin/env -iS -iuNODE_OPTIONS bun run', true],
+        ['plain-env-options', '#!/usr/bin/env -i -u DEBUG node', true],
+        ['nested-split', "#!/usr/bin/env -S -S 'NODE_ENV=test node --no-warnings'", true],
+        ['long-options', '#!/usr/bin/env --split-string=--unset=DEBUG -- nodejs', true],
+        ['escaped-separator', '#!/usr/bin/env -S LABEL=test\\_node', true],
+        ['attached-split', '#!/usr/bin/env -Sdeno run', true],
+        ['tsx', '#!/usr/bin/env tsx', true],
+        ['shell', '#!/bin/sh node', false],
+        ['node-as-argument', '#!/usr/bin/env -S LABEL=node python node', false],
+        ['node-as-option-value', '#!/usr/bin/env -S -iu node sh', false],
+        ['similar-name', '#!/usr/bin/env -S /opt/node/bin/node-helper', false],
+        ['missing-program', '#!/usr/bin/env -S -u node', false],
+        ['second-line', '#!/usr/bin/env -S\nnode', false],
+      ] as const;
+      for (const [name, line] of cases) stage(directory, `bin/${name}`, `${line}\n`);
+      const result = invoke('check-language', directory, ...flags);
+      const rejected = result.output.trim().split('\n').filter(line => line.startsWith('Unauthorized tracked JavaScript: '));
+      const expected = cases.filter(([, , isJs]) => isJs).map(([name]) => `Unauthorized tracked JavaScript: bin/${name}`);
+      assert.deepEqual(rejected.sort(), expected.sort());
+      assert.equal(result.status, 1);
+    });
+  }
+
   void it('rejects an executable Node script with a non-JavaScript extension', () => {
     const directory = languageFixture();
     const path = 'bin/execute.other';
@@ -162,39 +197,55 @@ void describe('ESLint command', () => {
   });
 });
 
-void it('F-11 reuses only a completed V2 verification for the exact candidate SHA', async () => {
+void it('F-11 serializes candidate verification and skips it on receipt reuse', () => {
   const workflow = readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8');
   assert.match(workflow, /branches: \[master, develop, 'feature\/GOGO-\*-v2-\*'\]/);
   assert.match(workflow, /cancel-in-progress: false/);
   assert.match(workflow, /if: steps\.receipt\.outputs\.reused != 'true'/);
-  const { findCiReceipt } = await import('../tools/find-ci-receipt.ts');
+});
+
+void describe('F-11 receipt lookup', () => {
   const sha = 'a'.repeat(40);
   const verification = `Verify and build V2 (${sha})`;
-  const runs = [5, 4, 3, 2, 1].map(id => ({ id, head_sha: id === 4 ? 'b'.repeat(40) : sha }));
-  const outcomes = [
-    { name: 'v2', conclusion: null, steps: [{ name: verification, conclusion: null }] },
-    { name: 'v2', conclusion: 'success', steps: [{ name: verification, conclusion: 'success' }] },
-    { name: 'v2', conclusion: 'success', steps: [{ name: verification, conclusion: 'skipped' }] },
-    { name: 'v2', conclusion: 'failure', steps: [{ name: verification, conclusion: 'success' }] },
-    { name: 'v2', conclusion: 'success', steps: [{ name: verification, conclusion: 'success' }] },
+  const run = { id: 5, path: '.github/workflows/ci.yml', head_sha: sha, run_attempt: 2, status: 'completed', conclusion: 'success' };
+  const job = { name: 'v2', run_attempt: 2, conclusion: 'success', steps: [{ name: verification, conclusion: 'success' }] };
+  const olderSuccess = { ...job, run_attempt: 1 };
+
+  const cases = [
+    { name: 'failed rerun', run: { ...run, conclusion: 'failure' }, jobs: null, expected: null },
+    { name: 'cancelled rerun', run: { ...run, conclusion: 'cancelled' }, jobs: null, expected: null },
+    { name: 'unfinished rerun', run: { ...run, status: 'in_progress', conclusion: null }, jobs: null, expected: null },
+    { name: 'different SHA', run: { ...run, head_sha: 'b'.repeat(40) }, jobs: null, expected: null },
+    { name: 'different workflow', run: { ...run, path: '.github/workflows/other.yml' }, jobs: null, expected: null },
+    { name: 'skipped verification', run, jobs: [{ ...job, steps: [{ name: verification, conclusion: 'skipped' }] }], expected: null },
+    { name: 'failed job', run, jobs: [{ ...job, conclusion: 'failure' }], expected: null },
+    { name: 'older job only', run, jobs: [olderSuccess], expected: null },
+    { name: 'successful latest verification', run, jobs: [job], expected: run.id },
   ];
-  const inspected: number[] = [];
-  const request: typeof fetch = (input) => {
-    const url = new URL(input instanceof Request ? input.url : input);
-    if (url.pathname.endsWith('/workflows/ci.yml/runs')) {
-      assert.equal(url.searchParams.get('head_sha'), sha);
-      return Promise.resolve(Response.json({ workflow_runs: runs }));
-    }
-    const runId = Number(/\/runs\/(\d+)\/jobs$/.exec(url.pathname)?.[1]);
-    assert.ok(runId > 0, url.pathname);
-    inspected.push(runId);
-    return Promise.resolve(Response.json({ jobs: [outcomes[5 - runId]] }));
-  };
-  const find = () => findCiReceipt('https://api.github.com', 'org/repo', 'token', sha, request);
-  assert.equal(await find(), 1);
-  assert.deepEqual(inspected, [5, 3, 2, 1]);
-  runs.pop();
-  assert.equal(await find(), null);
+  for (const scenario of cases) {
+    void it(scenario.name, async () => {
+      const { findCiReceipt } = await import('../tools/find-ci-receipt.ts');
+      const jobPaths: string[] = [];
+      const request: typeof fetch = (input) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        const base = '/repos/org/repo/actions';
+        if (url.pathname === `${base}/workflows/ci.yml/runs`) {
+          assert.equal(url.searchParams.get('head_sha'), sha);
+          return Promise.resolve(Response.json({ workflow_runs: [scenario.run] }));
+        }
+        const path = url.pathname.slice(base.length);
+        jobPaths.push(path);
+        if (path === `/runs/${run.id}/jobs` && url.searchParams.get('filter') === 'all') {
+          return Promise.resolve(Response.json({ jobs: [olderSuccess, ...(scenario.jobs ?? [])] }));
+        }
+        assert.equal(path, `/runs/${run.id}/attempts/${run.run_attempt}/jobs`);
+        return Promise.resolve(Response.json({ jobs: scenario.jobs }));
+      };
+      const receipt = await findCiReceipt('https://api.github.com', 'org/repo', 'token', sha, request);
+      assert.equal(receipt, scenario.expected);
+      assert.deepEqual(jobPaths, scenario.jobs ? [`/runs/${run.id}/attempts/${run.run_attempt}/jobs`] : []);
+    });
+  }
 });
 
 void describe('register command', () => {
@@ -209,7 +260,7 @@ void describe('register command', () => {
     assert.ok(result.output.includes('40 issues, 333 checkboxes, 1253 assertions'), result.output);
     assert.ok(result.output.includes('Epic #1 roll-up passed. 40 task checkboxes.'), result.output);
     assert.ok(result.output.includes('407 paths, 32 open issues, 638 rows'), result.output);
-    assert.ok(result.output.includes('7 commits through b5dd21b'), result.output);
+    assert.ok(result.output.includes('8 commits through 9faf52cbc2ea5dc9e1dcf24a2e141eed88f2b469.'), result.output);
     assert.equal(result.status, 0);
   });
 
@@ -228,10 +279,78 @@ void describe('register command', () => {
 
   void it('rejects a break in the pinned V1 first-parent history', () => {
     const directory = recordsFixture();
-    const path = 'docs/inputs/v1-first-parent.json';
-    const original = readFileSync(join(directory, path), 'utf8');
-    write(directory, path, original.replace(/"first_parent": "[a-f0-9]{40}"/, `"first_parent": "${'a'.repeat(40)}"`));
+    const docs = join(directory, 'docs');
+    const { watermark } = readDeltaRegister(docs);
+    const history = readV1History(docs, watermark);
+    const first = history.commits[0];
+    assert.ok(first);
+    first.parents[0] = 'a'.repeat(40);
+    write(docs, historyPath, JSON.stringify(history));
     requireFailure('check-registers', directory, 'Incomplete first-parent V1 history');
+  });
+
+  void it('F-13 rejects an omitted V1 commit even after the register, parent and range digest are rewritten', () => {
+    const directory = recordsFixture();
+    const docs = join(directory, 'docs');
+    const register = readDeltaRegister(docs);
+    const history = readV1History(docs, register.watermark);
+    const clone = temporaryDirectory();
+    git(clone, 'init', '--quiet', '--template=');
+    const storeObject = (type: string, bytes: Buffer) =>
+      execFileSync('git', ['hash-object', '-w', '-t', type, '--literally', '--stdin'], {
+        cwd: clone, encoding: 'utf8', env: offlineGitEnv, input: bytes,
+      }).trim();
+    assert.equal(storeObject('commit', Buffer.from(fixture('v1-plan-base-base64'), 'base64')), history.plan_base);
+    write(clone, '.git/shallow', `${history.plan_base}\n`);
+    for (const commit of history.commits) {
+      assert.equal(storeObject('commit', Buffer.from(commit.object_base64, 'base64')), commit.sha);
+    }
+    const tree = storeObject('tree', Buffer.alloc(0));
+    const identity = 'Fixture <fixture@example.invalid> 1795090000 +0000';
+    const addCommit = (parents: string[], subject: string) => storeObject('commit', Buffer.from([
+      `tree ${tree}`, ...parents.map((parent) => `parent ${parent}`),
+      `author ${identity}`, `committer ${identity}`, '', subject, '',
+    ].join('\n')));
+    const middle = addCommit([register.watermark], 'Fixture intermediate');
+    const side = addCommit([register.watermark], 'Fixture side branch (#222)');
+    const tip = addCommit([middle, side], 'Merge pull request #221 from fixture/side');
+    git(clone, 'update-ref', 'refs/remotes/origin/master', tip);
+    const snapshot = invoke('snapshot-v1-deltas', directory, clone, tip);
+    assert.equal(snapshot.status, 0, snapshot.output);
+    const refreshed = readV1History(docs, tip);
+    const last = refreshed.commits.at(-1);
+    assert.ok(last);
+    assert.deepEqual(last.parents, [middle, side]);
+    const updatedRegister = register.markdown.replace(`v1_watermark: ${register.watermark}`, `v1_watermark: ${tip}`);
+    const row = (number: number, commit: string) =>
+      `| ${v1Repository}#${number} · \`${commit}\` | Fixture | must port | #22 | \`plan-v2.md\` |\n`;
+    const rows = `\n${row(220, middle)}${row(221, tip)}`;
+    write(docs, 'v1-delta-register.md', updatedRegister + rows);
+    const offline = invoke('check-registers', directory);
+    assert.equal(offline.status, 0, offline.output);
+    const advisory = invoke('advise-v1-deltas', directory, clone);
+    assert.equal(advisory.status, 0, advisory.output);
+    assert.match(advisory.output, /No V1 commits beyond the watermark/);
+
+    refreshed.range_sha256 = '0'.repeat(64);
+    write(docs, historyPath, JSON.stringify(refreshed));
+    requireFailure('check-registers', directory, 'V1 first-parent range digest disagrees');
+
+    refreshed.commits = refreshed.commits.filter((commit) => commit.sha !== middle);
+    last.parents[0] = register.watermark;
+    const baselineIndex = refreshed.commits.findIndex((commit) => commit.sha === refreshed.baseline);
+    refreshed.range_sha256 = createHash('sha256').update(refreshed.commits.slice(baselineIndex + 1)
+      .map((commit) => `${commit.sha} ${commit.parents.join(' ')} ${commit.tree}\n`).join('')).digest('hex');
+    write(docs, historyPath, JSON.stringify(refreshed));
+    write(docs, 'v1-delta-register.md', updatedRegister + rows.replace(row(220, middle), ''));
+    requireFailure('check-registers', directory, `V1 Git commit object metadata disagrees at ${tip}`);
+    requireFailure('advise-v1-deltas', directory, `(Git ${middle}, snapshot ${tip})`, clone);
+
+    const forged = Buffer.from(last.object_base64, 'base64').toString('utf8')
+      .replace(`parent ${middle}`, `parent ${register.watermark}`);
+    last.object_base64 = Buffer.from(forged).toString('base64');
+    write(docs, historyPath, JSON.stringify(refreshed));
+    requireFailure('check-registers', directory, `V1 Git commit object SHA disagrees at ${tip}`);
   });
 
   void it('rejects drift in the Epic roll-up snapshot', () => {

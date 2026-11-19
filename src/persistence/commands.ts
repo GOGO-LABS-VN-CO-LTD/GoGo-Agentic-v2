@@ -273,10 +273,10 @@ export class Commands {
           await readArtifact(sql, command.path.scope, resolved.artifactBrainId, ref, resolved.decrypt);
         }
         await sql.query(`INSERT INTO v2.checkpoints
-          (scope_id,goal_id,plan_id,task_id,checkpoint_id,scope_epoch,graph_version,input_digest,served_identity,body)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+          (scope_id,goal_id,plan_id,task_id,checkpoint_id,scope_epoch,graph_version,input_digest,served_identity,artifact_brain_id,body)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
         [...keys, live.plan.path.planId, authority.checkpoint.taskId, command.checkpointId,
-          head.scope_epoch, command.graphVersion, command.inputDigest, command.servedIdentity, {
+          head.scope_epoch, command.graphVersion, command.inputDigest, command.servedIdentity, resolved.artifactBrainId, {
             version: output.version, outcome: output.outcome, evidence: output.evidence,
             artifact: output.artifact ?? null, questionId: output.question?.questionId ?? null,
           }]);

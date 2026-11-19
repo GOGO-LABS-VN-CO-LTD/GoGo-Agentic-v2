@@ -44,6 +44,8 @@ CREATE TABLE v2.documents (
   acl_revision v2.counter NOT NULL,
   expires_at timestamptz NOT NULL,
   body jsonb NOT NULL,
+  document_revision v2.counter NOT NULL,
+  document_digest v2.digest GENERATED ALWAYS AS (body->>'digest') STORED NOT NULL,
   PRIMARY KEY (scope_id, brain_id, document_id),
   FOREIGN KEY (scope_id, brain_id, source_id, source_revision)
     REFERENCES v2.sources(scope_id, brain_id, source_id, source_revision),
@@ -239,12 +241,14 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2 AS $$
 $$;
 ALTER FUNCTION v2.can_source(text,text,text,bigint) OWNER TO v2_policy;
 
-CREATE FUNCTION v2.can_document(row_scope text, target_brain text, target_doc text, target_memory text DEFAULT NULL)
+CREATE FUNCTION v2.can_document(row_scope text, target_brain text, target_doc text,
+  pinned_revision bigint, pinned_digest text, target_memory text DEFAULT NULL)
 RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2 AS $$
   SELECT v2.setting('action') IN ('read','export') AND v2.binding(v2.setting('action'))
     AND EXISTS (SELECT 1 FROM v2.documents d JOIN v2.sources s USING (scope_id, brain_id, source_id, source_revision)
       JOIN v2.document_acl a USING (scope_id, brain_id, document_id)
       WHERE (d.scope_id, d.brain_id, d.document_id) = (row_scope, target_brain, target_doc)
+        AND (d.document_revision, d.document_digest) = (pinned_revision, pinned_digest)
         AND (a.grantee_scope, a.actor_id, a.principal_id, a.acl_revision) =
           (v2.selected_scope(), v2.setting('actor'), v2.setting('principal'), d.acl_revision)
         AND d.source_acl_revision = s.acl_revision AND d.expires_at > statement_timestamp()
@@ -256,7 +260,7 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalo
         AND NOT EXISTS (SELECT 1 FROM v2.denials t WHERE (t.scope_id, t.kind, t.brain_id, t.target_id) =
           (d.scope_id, 'tombstone_document', d.brain_id, d.document_id)))
 $$;
-ALTER FUNCTION v2.can_document(text,text,text,text) OWNER TO v2_policy;
+ALTER FUNCTION v2.can_document(text,text,text,bigint,text,text) OWNER TO v2_policy;
 
 CREATE TABLE v2.memory_versions (
   scope_id text NOT NULL,
@@ -267,26 +271,34 @@ CREATE TABLE v2.memory_versions (
   expires_at timestamptz NOT NULL,
   tombstoned boolean NOT NULL,
   body jsonb NOT NULL,
+  document_revision v2.counter NOT NULL,
+  document_digest v2.digest GENERATED ALWAYS AS (body#>>'{document,digest}') STORED NOT NULL,
   PRIMARY KEY (scope_id, brain_id, memory_id, revision),
   FOREIGN KEY (scope_id, brain_id, document_id) REFERENCES v2.documents,
   CHECK (v2.json_scope(body#>'{brain,scope}') IS NOT DISTINCT FROM scope_id
     AND (body#>>'{brain,brainId}') IS NOT DISTINCT FROM brain_id
+    AND v2.json_scope(body#>'{document,scope}') IS NOT DISTINCT FROM scope_id
+    AND (body#>>'{document,brainId}') IS NOT DISTINCT FROM brain_id
     AND (body#>>'{document,documentId}') IS NOT DISTINCT FROM document_id
     AND (body->>'memoryId') IS NOT DISTINCT FROM memory_id
     AND ((body->>'revision')::bigint) IS NOT DISTINCT FROM revision
     AND ((body->>'expiresAt')::timestamptz) IS NOT DISTINCT FROM expires_at
-    AND (body ? 'tombstone') = tombstoned)
+    AND (body ? 'tombstone') = tombstoned
+    AND jsonb_typeof(body->'lineage') IS NOT DISTINCT FROM 'array'
+    AND jsonb_typeof(body->'contentRef') IS NOT DISTINCT FROM 'object')
 );
 
 CREATE TABLE v2.chunks (
   scope_id text NOT NULL,
   brain_id v2.id NOT NULL,
   document_id v2.id NOT NULL,
+  document_revision v2.counter NOT NULL,
+  document_digest v2.digest NOT NULL,
   ordinal v2.counter NOT NULL,
   content_digest v2.digest NOT NULL,
   lexical tsvector NOT NULL,
   embedding public.vector NOT NULL,
-  PRIMARY KEY (scope_id, brain_id, document_id, ordinal),
+  PRIMARY KEY (scope_id, brain_id, document_id, document_revision, ordinal),
   FOREIGN KEY (scope_id, brain_id, document_id) REFERENCES v2.documents
 );
 
@@ -310,6 +322,7 @@ CREATE TABLE v2.artifact_documents (
   document_id v2.id NOT NULL,
   source_revision v2.id NOT NULL,
   document_digest v2.digest NOT NULL,
+  document_revision v2.counter NOT NULL,
   PRIMARY KEY (scope_id, brain_id, evidence_id, revision, document_scope_id, document_brain_id, document_id),
   FOREIGN KEY (scope_id, brain_id, evidence_id, revision) REFERENCES v2.artifacts,
   FOREIGN KEY (document_scope_id, document_brain_id, document_id) REFERENCES v2.documents
@@ -330,18 +343,18 @@ BEGIN
 END $$;
 -- Replacing ACL heads must monotonically invalidate old ACL rows.
 GRANT UPDATE (acl_revision, body) ON v2.sources TO v2_provision;
-GRANT UPDATE (acl_revision, source_acl_revision, expires_at, body) ON v2.documents TO v2_provision;
+GRANT UPDATE (acl_revision, source_acl_revision, expires_at, body, document_revision) ON v2.documents TO v2_provision;
 GRANT UPDATE (revision, revoke_epoch, policy_version) ON v2.grant_epochs TO v2_provision;
 GRANT EXECUTE ON FUNCTION v2.selected_grant(text,text,text), v2.source_acl_allows(text,text,text,bigint) TO v2_policy;
 GRANT EXECUTE ON FUNCTION v2.can_brain(text,text), v2.can_source(text,text,text,bigint),
-  v2.can_document(text,text,text,text) TO v2_app;
+  v2.can_document(text,text,text,bigint,text,text) TO v2_app;
 GRANT SELECT ON v2.brains, v2.sources, v2.documents, v2.memory_versions, v2.chunks, v2.artifacts TO v2_app;
 CREATE POLICY brain_read ON v2.brains FOR SELECT TO v2_app USING (v2.can_brain(scope_id, brain_id));
 CREATE POLICY source_read ON v2.sources FOR SELECT TO v2_app USING (v2.can_source(scope_id, brain_id, source_id, acl_revision));
-CREATE POLICY document_read ON v2.documents FOR SELECT TO v2_app USING (v2.can_document(scope_id, brain_id, document_id));
-CREATE POLICY memory_read ON v2.memory_versions FOR SELECT TO v2_app USING (
-  NOT tombstoned AND expires_at > statement_timestamp() AND v2.can_document(scope_id, brain_id, document_id, memory_id));
-CREATE POLICY chunk_read ON v2.chunks FOR SELECT TO v2_app USING (v2.can_document(scope_id, brain_id, document_id));
+CREATE POLICY document_read ON v2.documents FOR SELECT TO v2_app USING (
+  v2.can_document(scope_id, brain_id, document_id, document_revision, document_digest));
+CREATE POLICY chunk_read ON v2.chunks FOR SELECT TO v2_app USING (
+  v2.can_document(scope_id, brain_id, document_id, document_revision, document_digest));
 
 -- A Resource reference is scope-qualified. Its ID must not alias a different Brain.
 ALTER TABLE v2.sources ADD UNIQUE (scope_id, source_id);
@@ -358,9 +371,8 @@ CREATE FUNCTION v2.can_artifact(row_scope text, target_brain text, target_eviden
   memory_id text, memory_document text)
 RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2 AS $$
   SELECT COALESCE(bool_and(
-    (d.source_revision, d.body->>'digest') = (l.source_revision, l.document_digest)
-    AND (d.body->>'digest') IS NOT NULL
-    AND v2.can_document(d.scope_id, d.brain_id, d.document_id, CASE
+    d.source_revision = l.source_revision
+    AND v2.can_document(d.scope_id, d.brain_id, d.document_id, l.document_revision, l.document_digest, CASE
       WHEN (d.scope_id,d.brain_id,d.document_id) = (row_scope,target_brain,memory_document) THEN memory_id END)
   ) AND bool_or((d.scope_id,d.brain_id) = (row_scope,target_brain)), false)
   FROM v2.artifact_documents l JOIN v2.documents d
@@ -383,11 +395,11 @@ CREATE FUNCTION v2.can_memory(row_scope text, target_brain text, target_memory t
 RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2 AS $$
   SELECT EXISTS (SELECT 1 FROM v2.memory_versions m
     WHERE (m.scope_id,m.brain_id,m.memory_id,m.revision) = (row_scope,target_brain,target_memory,target_revision)
-      AND m.expires_at > statement_timestamp() AND m.body ? 'lineage'
-      AND v2.can_document(row_scope,target_brain,m.document_id,target_memory)
+      AND m.expires_at > statement_timestamp()
+      AND v2.can_document(row_scope,target_brain,m.document_id,m.document_revision,m.document_digest,target_memory)
       AND NOT EXISTS (SELECT 1 FROM v2.memory_versions dead
         WHERE (dead.scope_id,dead.brain_id,dead.memory_id) = (row_scope,target_brain,target_memory) AND dead.tombstoned)
-      AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(m.body->'lineage') AS e(ref)
+      AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements((m.body->'lineage') || jsonb_build_array(m.body->'contentRef')) AS e(ref)
         WHERE NOT EXISTS (SELECT 1 FROM v2.artifacts a
           WHERE (a.scope_id,a.brain_id,a.evidence_id,a.revision::text,a.digest) =
             (row_scope,target_brain,e.ref->>'evidenceId',e.ref->>'revision',e.ref->>'digest')
@@ -395,7 +407,8 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalo
 $$;
 ALTER FUNCTION v2.can_memory(text,text,text,bigint) OWNER TO v2_policy;
 GRANT EXECUTE ON FUNCTION v2.can_memory(text,text,text,bigint) TO v2_app;
-ALTER POLICY memory_read ON v2.memory_versions USING (v2.can_memory(scope_id, brain_id, memory_id, revision));
+CREATE POLICY memory_read ON v2.memory_versions FOR SELECT TO v2_app
+  USING (v2.can_memory(scope_id, brain_id, memory_id, revision));
 
 CREATE FUNCTION v2.acl_epoch_forward() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, v2 AS $$
 BEGIN
@@ -406,6 +419,18 @@ BEGIN
 END $$;
 CREATE TRIGGER source_acl_epoch_forward BEFORE UPDATE ON v2.sources FOR EACH ROW EXECUTE FUNCTION v2.acl_epoch_forward();
 CREATE TRIGGER document_acl_epoch_forward BEFORE UPDATE ON v2.documents FOR EACH ROW EXECUTE FUNCTION v2.acl_epoch_forward();
+
+CREATE FUNCTION v2.document_revision_forward() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, v2 AS $$
+BEGIN
+  IF NEW.document_revision < OLD.document_revision OR (
+    NEW.document_revision = OLD.document_revision AND (NEW.body->>'digest') IS DISTINCT FROM (OLD.body->>'digest')
+  ) THEN
+    RAISE EXCEPTION 'Document replacement requires a new revision' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER document_revision_forward BEFORE UPDATE ON v2.documents
+  FOR EACH ROW EXECUTE FUNCTION v2.document_revision_forward();
 
 CREATE FUNCTION v2.grant_epoch_forward() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, v2 AS $$
 BEGIN

@@ -1,7 +1,9 @@
 import { appendFileSync } from 'node:fs';
 
-type WorkflowRun = { id: number; head_sha: string };
-type Job = { name: string; conclusion: string | null; steps?: { name: string; conclusion: string | null }[] };
+type WorkflowRun = {
+  id: number; path: string; head_sha: string; run_attempt: number; status: string; conclusion: string | null;
+};
+type Job = { run_attempt: number; name: string; conclusion: string | null; steps?: { name: string; conclusion: string | null }[] };
 
 export async function findCiReceipt(
   api: string, repository: string, token: string, candidate: string, request: typeof fetch = fetch,
@@ -28,9 +30,12 @@ export async function findCiReceipt(
   const verification = `Verify and build V2 (${candidate})`;
   const runs = pages<WorkflowRun>('workflows/ci.yml/runs', 'workflow_runs', { head_sha: candidate });
   for await (const run of runs) {
-    if (run.head_sha !== candidate) continue;
-    for await (const job of pages<Job>(`runs/${run.id}/jobs`, 'jobs', { filter: 'all' })) {
-      if (job.name === 'v2' && job.conclusion === 'success' &&
+    if (run.path !== '.github/workflows/ci.yml' || run.head_sha !== candidate ||
+        run.status !== 'completed' || run.conclusion !== 'success' ||
+        !Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) continue;
+    const jobs = pages<Job>(`runs/${run.id}/attempts/${run.run_attempt}/jobs`, 'jobs');
+    for await (const job of jobs) {
+      if (job.run_attempt === run.run_attempt && job.name === 'v2' && job.conclusion === 'success' &&
           job.steps?.some(step => step.name === verification && step.conclusion === 'success')) return run.id;
     }
   }

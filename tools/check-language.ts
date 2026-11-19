@@ -61,10 +61,87 @@ function checkConfigs(root: string, paths: string[], sources: string[]): string[
   return failures;
 }
 
-const nodeShebang = /^#![ \t]*(?:(?:[^\s]*\/)?env[ \t]+(?:-S[ \t]+)?(?:--[ \t]+)?)?(?:[^\s]*\/)?node(?:js)?(?:\s|$)/;
+const jsInterpreters = new Set(['node', 'nodejs', 'bun', 'deno', 'tsx', 'js', 'qjs', 'jsc', 'd8']);
+
+// env -S permits quoted words, including spaces inside an assignment or path.
+function splitEnvString(line: string): string[] | undefined {
+  const words: string[] = [];
+  let word: string | undefined;
+  let quote = '';
+  for (let i = 0; i < line.length; i++) {
+    let ch = line.charAt(i);
+    if (!quote && ch === '#' && word === undefined) break;
+    if ((ch === "'" || ch === '"') && (!quote || quote === ch)) {
+      quote = quote ? '' : ch;
+      word ??= '';
+      continue;
+    }
+    if (!quote && (ch === ' ' || ch === '\t' || line.startsWith('\\_', i))) {
+      if (ch === '\\') i++;
+      if (word !== undefined) words.push(word);
+      word = undefined;
+      continue;
+    }
+    if (ch === '\\' && (quote !== "'" || ["'", '\\'].includes(line.charAt(i + 1)))) {
+      ch = line.charAt(++i);
+      if (ch === 'c' && !quote) break;
+      const escapes: Record<string, string> = { _: ' ', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
+      if (!ch || (!Object.hasOwn(escapes, ch) && !'#$"\'\\ '.includes(ch))) return undefined;
+      ch = escapes[ch] ?? ch;
+    }
+    word = (word ?? '') + ch;
+  }
+  if (quote) return undefined;
+  if (word !== undefined) words.push(word);
+  return words;
+}
+
+function envProgram(line: string): string | undefined {
+  const raw = line.matchAll(/[^ \t]+/g);
+  let words: string[] | undefined;
+  let options = true;
+  for (;;) {
+    const match = words ? undefined : raw.next().value;
+    const arg = words ? words.shift() : match?.[0];
+    if (arg === undefined) return undefined;
+    if (!options || !arg.startsWith('-')) {
+      if (!arg.includes('=')) return arg;
+      options = false;
+      continue;
+    }
+    if (arg === '--') {
+      options = false;
+      continue;
+    }
+    if (/^-[iv]*$/.test(arg) || arg === '--ignore-environment' || arg === '--debug') continue;
+
+    // The first -S consumes the rest of the interpreter line. A nested -S
+    // consumes one operand from the already split argument list.
+    const split = /^(?:-[iv]*S|--split-string(?:=|$))/.exec(arg);
+    if (split) {
+      const operand = match ? line.slice(match.index + split[0].length) : arg.slice(split[0].length) || words?.shift();
+      const expanded = operand === undefined ? undefined : splitEnvString(operand);
+      if (!expanded) return undefined;
+      words = expanded.concat(words ?? []);
+      continue;
+    }
+    // These options take an attached or separate operand, even in a bundle.
+    const option = /^(?:-[iv]*[uCPa]|--(?:unset|chdir|argv0)(?==|$))/.exec(arg);
+    if (!option) return undefined;
+    if (arg === option[0]) {
+      if (words) words.shift();
+      else raw.next();
+    }
+  }
+}
 
 function isNodeScript(source: string, checkSyntax: boolean): boolean {
-  if (source.startsWith('#!')) return nodeShebang.test(source);
+  if (source.startsWith('#!')) {
+    const line = source.split(/[\r\n]/, 1)[0]?.slice(2).trim() ?? '';
+    const interpreter = line.split(/[ \t]/, 1)[0] ?? '';
+    const program = basename(interpreter) === 'env' ? envProgram(line.slice(interpreter.length)) : interpreter;
+    return jsInterpreters.has(basename(program ?? ''));
+  }
   if (!checkSyntax || !source.trim() || source.includes('\0')) return false;
   // Node can invoke executable or suffixless text without a shebang.
   return ['commonjs', 'module'].some(format => {

@@ -5,12 +5,10 @@ import { z } from 'zod';
 import {
   compareSets, gate, gates, issueId, javascriptPath, nonblank, parseJson, readJson, sha, unique, v1Repository,
 } from './inputs.ts';
+import { readV1History, verifyV1History, v1Baseline as baseline, v1Issue } from './v1-history.ts';
 
-const baseline = '0072f727f6265d308c0bf15241d637fa787469d3';
-const originalPlanBase = '8b1f01f07d6a492be71cbdb4ca95da319ee046c0';
 // A2 keeps the exact A1 baseline and the evidence extracted from its blobs frozen.
 const treeSnapshotDigest = 'b35a39d5d96891908298da04ebf9303fb3e11e4f77c1fa6d7d3728082d7dc4c1';
-const v1Issue = z.templateLiteral([v1Repository, '#', z.string().regex(/^[1-9]\d*$/)]);
 const lineNumber = z.number().int().positive();
 const treeSnapshotSchema = z.strictObject({
   baseline: sha,
@@ -26,12 +24,6 @@ const treeSnapshotSchema = z.strictObject({
     path: nonblank, provision_ref: nonblank, lines: z.array(lineNumber).min(1),
   }),
 });
-const historySchema = z.strictObject({
-  plan_base: sha,
-  watermark: sha,
-  commits: z.array(z.strictObject({ sha, first_parent: sha, issue: v1Issue })),
-});
-
 const dispositions = ['port', 'replaced', 'owner-drop-pending'] as const;
 const rowSchema = z.object({
   id: nonblank,
@@ -134,21 +126,8 @@ export function readDeltaRegister(docs: string) {
 
 function checkDeltas(docs: string): void {
   const { markdown, watermark } = readDeltaRegister(docs);
-  const history = readJson(join(docs, 'inputs/v1-first-parent.json'), historySchema);
-  if (history.plan_base !== originalPlanBase || history.commits[5]?.sha !== baseline) {
-    throw new Error('Incomplete A1 V1 commit history');
-  }
-  if (history.watermark !== watermark || history.commits.at(-1)?.sha !== watermark) {
-    throw new Error('V1 commit snapshot and register must end at the same watermark');
-  }
-  unique(history.commits.map((commit) => commit.sha), 'Pinned V1 commits');
-  let parent = history.plan_base;
-  for (const commit of history.commits) {
-    if (commit.first_parent !== parent || commit.sha === history.plan_base) {
-      throw new Error(`Incomplete first-parent V1 history at ${commit.sha}`);
-    }
-    parent = commit.sha;
-  }
+  const history = readV1History(docs, watermark);
+  verifyV1History(history);
 
   const commits: string[] = [];
   for (const line of markdown.split('\n').filter((line) => /^\| (?!V1 PR \/ commit |---)/.test(line))) {
@@ -157,7 +136,8 @@ function checkDeltas(docs: string): void {
     const prefix = /^([a-f0-9]{7,40})`/.exec(revision ?? '')?.[1];
     const matches = history.commits.filter((commit) => prefix && commit.sha.startsWith(prefix));
     const recorded = matches.length === 1 ? matches[0] : undefined;
-    if (!recorded || issue !== recorded.issue || !behavior?.trim() || !evidence?.trim() ||
+    if (!recorded || !v1Issue.safeParse(issue).success || (recorded.issue !== null && issue !== recorded.issue) ||
+        !behavior?.trim() || !evidence?.trim() ||
         !issueId.safeParse(owner).success ||
         !['already covered', 'must port', 'intentionally replaced', 'owner-approved drop'].includes(classification ?? '') ||
         !/`[a-zA-Z./_-][^\x60]*\.(?:md|js|mjs|sh|yml|json)(?::[^\x60]+)?`/.test(evidence)) {

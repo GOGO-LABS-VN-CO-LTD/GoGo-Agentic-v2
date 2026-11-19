@@ -14,6 +14,7 @@
     "lint": "node --import tsx tools/lint.ts",
     "check:lock": "node --import tsx tools/check-language.ts",
     "check:registers": "node --import tsx tools/check-registers.ts",
+    "snapshot:v1-deltas": "node --import tsx tools/snapshot-v1-deltas.ts",
     "advise:v1-deltas": "node --import tsx tools/advise-v1-deltas.ts",
     "test": "V2_PG_IT=0 node --import tsx --test --test-concurrency=1 test/guards.test.ts test/contracts/*.test.ts test/persistence/*.test.ts test/integration/*.test.ts",
     "check": "npm run typecheck && npm run lint && npm run check:lock && npm run check:registers && npm test && npm run build",

@@ -49,7 +49,7 @@ export type ControlActivities = {
   fence: (ref: GoalRef) => Promise<void>;
 };
 export type ReasoningAnchor = Anchor & { trigger?: Cursor };
-export type ReasoningActivities = { reason: (anchor: ReasoningAnchor) => Promise<'complete' | 'superseded' | 'queued'> };
+export type ReasoningActivities = { cancelWaiter: (anchor: ReasoningAnchor) => Promise<void>; reason: (anchor: ReasoningAnchor) => Promise<'complete' | 'superseded' | 'queued'> };
 
 export const ENVELOPE_BYTES = 4096;
 export const WORKFLOW_TYPE = 'goalWorkflow';

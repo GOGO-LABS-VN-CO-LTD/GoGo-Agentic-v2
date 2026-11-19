@@ -1,12 +1,13 @@
 import { z } from 'zod';
 import { canonicalDigest, canonicalize, sha256 } from '../contracts/digests.ts';
-import { ActionIntentSchema, DeliveryAttemptSchema } from '../contracts/domain.ts';
+import { ActionIntentSchema, DeliveryAttemptSchema, QuestionSchema } from '../contracts/domain.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, digest, EvidenceRefSchema, GoalPathSchema, id, revision, sameGoal, sameRun, SubjectSchema } from '../contracts/scope.ts';
 import type { EvidenceRef, GoalPath } from '../contracts/scope.ts';
 import { UsageInvocationSchema } from '../contracts/usage.ts';
 import type { UsageSettlement } from '../contracts/usage.ts';
+import { SafeQuestion } from '../context/assessment.ts';
 import { Manifest, provenanceManifest, ScopedEvidence } from '../context/collection.ts';
 import type { Collected, ContextCollector } from '../context/collection.ts';
 import { snapshotFiles } from '../launcher/snapshot.ts';
@@ -17,7 +18,7 @@ import { transactionIO } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 import { appendUsage } from '../persistence/usage.ts';
 import { snapshotSpec } from '../launcher/snapshot.ts';
-import { GRAPH_VERSION, Outcome } from './graph.ts';
+import { GRAPH_VERSION, Outcome, Scratch } from './graph.ts';
 import { CliReceipt } from './receipt.ts';
 import { Role, ROUTES } from './routes.ts';
 
@@ -51,15 +52,49 @@ export const Checkpoint = z.strictObject({
   clarification: z.strictObject({ recipient: SubjectSchema, search: z.array(ScopedEvidence).min(1).max(32), manifestDigest: digest }).optional(),
 });
 export type Checkpoint = z.infer<typeof Checkpoint>;
+// Existing waits retain their original digest when question display rules change.
+const HistoricalQuestion = z.strictObject({ kind: z.literal('question'), scratch: Scratch,
+  reply: z.strictObject({ kind: z.literal('question'), citations: z.array(EvidenceRefSchema).min(1).max(32), question: QuestionSchema }),
+});
+export const StoredCheckpoint = Checkpoint.extend({ outcome: z.union([Outcome, HistoricalQuestion]) });
 export const Observation = z.strictObject({ outcome: Outcome, receipt: CliReceipt });
 export type Observation = z.infer<typeof Observation>;
 const request = { purpose: 'command', action: 'read' } as const;
 type ContentStage = 'observed' | 'checkpoint';
-type Stage = 'prepared' | ContentStage | 'retryable';
-const ContentMetadata = z.strictObject({
+type Stage = 'prepared' | ContentStage | 'retryable' | 'readback';
+export const ContentMetadata = z.strictObject({
   invocation: id, keyId: id, digest, inputs: z.array(ScopedEvidence).min(1).max(64),
-  manifest: Manifest,
+  manifest: Manifest, decisionDigest: digest.optional(),
 });
+
+const Readback = z.strictObject({ receipt: CliReceipt, succeeded: z.boolean(), observationDigest: digest });
+const Envelope = z.strictObject({ keyId: id, digest, ciphertext: z.base64() });
+
+function receiptBinding(path: GoalPath, sequence: number, invocation: string, digest: string) {
+  return { scope: path.scope, brainId: 'reasoning-readback', reference: {
+    evidenceId: canonicalDigest({ scope: path.scope, goalId: path.goalId, invocation }), revision: sequence, digest,
+  } };
+}
+
+export async function writeReadback(sql: Sql, encryption: ArtifactEncryption, keyId: string, path: GoalPath,
+  sequence: number, invocation: string, observation: unknown) {
+  const { outcome, receipt } = z.object({ outcome: z.object({ kind: z.enum(['wait','question','handoff','complete']) }),
+    receipt: CliReceipt }).parse(observation);
+  const proof = Readback.parse({ receipt, succeeded: outcome.kind !== 'wait',
+    observationDigest: canonicalDigest(observation) });
+  const bytes = Buffer.from(canonicalize(1, proof));
+  const digest = sha256(bytes);
+  const ciphertext = await transactionIO(() => encryption.seal(keyId, bytes, receiptBinding(path, sequence, invocation, digest)));
+  await sql.query(`INSERT INTO v2.reasoning_turns (scope_id,goal_id,sequence,stage,invocation_id,body)
+    VALUES ($1,$2,$3,'readback',$4,$5)`, [...goalKey(path), sequence, invocation,
+    { keyId, digest, ciphertext: ciphertext.toString('base64') }]);
+}
+
+export function contentBinding(path: GoalPath, sequence: number, stage: ContentStage, invocation: string, digest: string, lineage: string) {
+  return { scope: path.scope, brainId: 'reasoning-content', reference: {
+    evidenceId: canonicalDigest({ scope: path.scope, goalId: path.goalId, stage, invocation, lineage }), revision: sequence, digest,
+  } };
+}
 
 export class ReasoningStore {
   constructor(private readonly db: ConnectionBroker, readonly context: TenantContext, readonly collector: ContextCollector,
@@ -78,6 +113,8 @@ export class ReasoningStore {
     return this.#withCheckpoint(viewer, path, ref, 'citation', signal, (record, evidence, lifetime) => {
       if (record.outcome.kind === 'question' && (!record.clarification || canonicalDigest(record.clarification.recipient)
           !== canonicalDigest(viewer.principal.subject))) return deny('unbound_context_question');
+      if (record.outcome.kind === 'question' && record.outcome.reply.kind === 'question'
+          && !SafeQuestion.safeParse(record.outcome.reply.question).success) return deny('unsafe_context_question');
       const cited = record.outcome.kind === 'wait' ? [] : record.outcome.reply.citations;
       const refs = new Set(cited.map(canonicalDigest));
       const items = evidence.slice(0, record.args.evidence.length + 1).filter(item => refs.has(canonicalDigest(item.ref)));
@@ -151,7 +188,7 @@ export class ReasoningStore {
     if (canonicalDigest(invocation) !== canonicalDigest(turn.invocation) || canonicalDigest(attempt) !== canonicalDigest(turn.attempt)) {
       return deny('stale_reasoning_invocation');
     }
-    const row = (await sql.query(`SELECT w.ends_at AS expiry FROM v2.reasoning_turns t JOIN v2.reasoning_windows w
+    const row = (await sql.query(`SELECT v2.lock_g2_window(w.window_id) AS expiry FROM v2.reasoning_turns t JOIN v2.reasoning_windows w
       ON (w.scope_id,w.window_id)=(t.scope_id,t.body->>'window')
       WHERE (t.scope_id,t.goal_id,t.sequence,t.stage,t.invocation_id)=($1,$2,$3,'prepared',$4)
         AND w.window_id=$5 AND t.body->>'turnDigest'=$6 AND t.body->>'manifestDigest'=$7
@@ -161,7 +198,7 @@ export class ReasoningStore {
           UNION ALL SELECT 1 FROM v2.reasoning_retries r
           WHERE (r.scope_id,r.goal_id,r.sequence)=(t.scope_id,t.goal_id,t.sequence) AND r.body=$8::jsonb)`,
     [...goalKey(path), sequence, invocation.invocationId, window, canonicalDigest(turn), manifestDigest, turn, nonce])).rows[0];
-    if (!row) return deny('reasoning_window_unavailable');
+    if (!row?.expiry) return deny('reasoning_window_unavailable');
     return { triggerRevision: sequence, prePlan: head.workflow_phase === 'reasoning', expiresAt: z.date().parse(row.expiry) };
   }
 
@@ -191,6 +228,16 @@ export class ReasoningStore {
     return new Commands(this.db).recordReasoningNotice(this.context, path, { sequence, attempt, provider, code });
   }
 
+  async pendingNoticeGoals(environmentId: string, after: string) {
+    return this.db.run(this.context, { purpose: 'jobs', action: 'read' }, async sql => {
+      const rows = await sql.query(`SELECT DISTINCT o.goal_id FROM v2.outbox o JOIN v2.goals g USING(scope_id,goal_id)
+        WHERE o.scope_id=v2.selected_scope() AND g.body->>'environmentId'=$1 AND o.goal_id>$2
+        AND o.delivery_channel='reasoning-notice' AND o.delivered_at IS NULL ORDER BY o.goal_id LIMIT 32`,
+      [environmentId, after]);
+      return rows.rows.map(row => GoalPathSchema.parse({ scope: this.context.principal.scope, goalId: row.goal_id }));
+    });
+  }
+
   async deliverNotice(path: GoalPath, send: (event: {
     eventId: string; path: GoalPath; provider: 'codex' | 'claude'; code: string; attempt: string;
   }) => Promise<void>) {
@@ -206,8 +253,12 @@ export class ReasoningStore {
 
   observe(path: GoalPath, sequence: number, turn: TurnRequest, observation: Observation,
     manifest: z.infer<typeof Manifest>, search: readonly ScopedEvidence[] = []) {
-    return this.db.run(this.context, request, sql => this.#writeContent(sql, path, sequence, 'observed',
-      turn.invocation.invocationId, Observation.parse(observation), [turn.args.input, ...turn.args.evidence, ...search], manifest));
+    const record = Observation.parse(observation);
+    return this.db.run(this.context, request, async sql => {
+      await this.#writeContent(sql, path, sequence, 'observed', turn.invocation.invocationId, record,
+        [turn.args.input, ...turn.args.evidence, ...search], manifest);
+      await writeReadback(sql, this.encryption, this.keyId, path, sequence, turn.invocation.invocationId, record);
+    });
   }
 
   retryable(path: GoalPath, sequence: number, turn: TurnRequest) {
@@ -261,7 +312,7 @@ export class ReasoningStore {
       return this.#read(sql, path, sequence, 'checkpoint');
     });
     return this.#withContent(context, path, sequence, 'checkpoint', metadata, stage, signal, (content, evidence, lifetime) => {
-      const record = Checkpoint.parse(content);
+      const record = StoredCheckpoint.parse(content);
       if (!sameGoal(record.path, path) || canonicalDigest(checkpointRef(record)) !== canonicalDigest(ref)) {
         return deny('reasoning_checkpoint_unavailable');
       }
@@ -273,12 +324,24 @@ export class ReasoningStore {
     return this.db.run(this.context, { purpose: 'dispatch', action: 'read' }, async sql => {
       const { path, logicalActionId, deliveryAttemptId } = turn.attempt;
       await lockGoal(sql, path);
-      const row = (await sql.query(`SELECT started_at IS NOT NULL AS started, body FROM v2.delivery_attempts
+      const row = (await sql.query(`SELECT started_at IS NOT NULL AS started, invocation_id, body FROM v2.delivery_attempts
         WHERE (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)=($1,$2,$3,$4,$5,$6,$7)`,
       [...goalKey(path), path.planId, path.taskId, path.executionRunId, logicalActionId, deliveryAttemptId])).rows[0];
       if (!row) return 'missing';
-      if (canonicalDigest(row.body) !== canonicalDigest(turn.attempt)) return deny('reasoning_attempt_unavailable');
+      if (row.invocation_id !== turn.invocation.invocationId || canonicalDigest(row.body) !== canonicalDigest(turn.attempt)) return deny('reasoning_attempt_unavailable');
       return z.boolean().parse(row.started) ? 'started' : 'pending';
+    });
+  }
+
+  async readRecoveryReceipt(path: GoalPath, sequence: number, invocation: string) {
+    return this.db.run(this.context, request, async sql => {
+      const raw = await this.#read(sql, path, sequence, 'readback', invocation);
+      if (raw === undefined) return null;
+      const envelope = Envelope.parse(raw);
+      const bytes = await transactionIO(() => this.encryption.open(envelope.keyId, Buffer.from(envelope.ciphertext, 'base64'),
+        receiptBinding(path, sequence, invocation, envelope.digest)));
+      if (sha256(bytes) !== envelope.digest) return deny('reasoning_readback_invalid');
+      return Readback.parse(JSON.parse(bytes.toString('utf8')));
     });
   }
 
@@ -316,18 +379,12 @@ export class ReasoningStore {
       [...goalKey(path), sequence, stage, invocation, body]);
   }
 
-  #binding(path: GoalPath, sequence: number, stage: ContentStage, invocation: string, digest: string, lineage: string) {
-    return { scope: path.scope, brainId: 'reasoning-content', reference: {
-      evidenceId: canonicalDigest({ scope: path.scope, goalId: path.goalId, stage, invocation, lineage }), revision: sequence, digest,
-    } };
-  }
-
   async #writeContent(sql: Sql, path: GoalPath, sequence: number, stage: ContentStage, invocation: string,
     body: object, inputs: ScopedEvidence[], manifest: z.infer<typeof Manifest>) {
     const lineage = canonicalDigest({ inputs, manifest });
     const plaintext = Buffer.from(canonicalize(1, body));
     const digest = sha256(plaintext);
-    const binding = this.#binding(path, sequence, stage, invocation, digest, lineage);
+    const binding = contentBinding(path, sequence, stage, invocation, digest, lineage);
     const ciphertext = await transactionIO(() => this.encryption.seal(this.keyId, plaintext, binding));
     await this.#write(sql, path, sequence, stage, invocation, ContentMetadata.parse({ invocation, keyId: this.keyId, digest, inputs, manifest }));
     await sql.query(`INSERT INTO v2.reasoning_content VALUES ($1,$2,$3,$4,$5,$6)`,
@@ -339,15 +396,18 @@ export class ReasoningStore {
     consume: (value: unknown, evidence: readonly Collected[], signal: AbortSignal) => T | Promise<T>) {
     const parsed = ContentMetadata.safeParse(metadata);
     if (!parsed.success) return deny('reasoning_content_unavailable');
-    const { inputs, manifest, invocation, keyId, digest } = parsed.data;
-    const lineage = canonicalDigest({ inputs, manifest });
+    const { inputs, manifest, invocation, keyId, digest, decisionDigest } = parsed.data;
+    const lineage = canonicalDigest({ inputs, manifest, ...(decisionDigest ? { decisionDigest } : {}) });
     return this.collector.use(context, path, inputs, use, signal, async (evidence, lifetime, sql) => {
-      if (canonicalDigest(provenanceManifest(evidence)) !== canonicalDigest(manifest)) return deny('reasoning_evidence_changed');
+      const current = provenanceManifest(evidence);
+      const primary = decisionDigest ? current.slice(0, manifest.length) : current;
+      if (canonicalDigest(primary) !== canonicalDigest(manifest)
+          || (decisionDigest && canonicalDigest(current.slice(manifest.length)) !== decisionDigest)) return deny('reasoning_evidence_changed');
       const row = (await sql.query(`SELECT ciphertext FROM v2.reasoning_content
         WHERE (scope_id,goal_id,sequence,stage,invocation_id)=($1,$2,$3,$4,$5)`,
       [...goalKey(path), sequence, stage, invocation])).rows[0];
       if (!Buffer.isBuffer(row?.ciphertext)) return deny('reasoning_content_unavailable');
-      const bytes = await this.encryption.open(keyId, row.ciphertext, this.#binding(path, sequence, stage, invocation, digest, lineage));
+      const bytes = await this.encryption.open(keyId, row.ciphertext, contentBinding(path, sequence, stage, invocation, digest, lineage));
       lifetime.throwIfAborted();
       if (sha256(bytes) !== digest) return deny('reasoning_content_unavailable');
       const value: unknown = JSON.parse(bytes.toString('utf8'));

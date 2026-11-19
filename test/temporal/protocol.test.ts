@@ -79,3 +79,22 @@ void test('G2-04 an approved wait resumed after stop orders reauthorization afte
     assert.equal(reduce(answered, { kind: 'admitted' }).admission, false);
   }
 });
+
+void test('G2-13 markerless replay refuses to register handlers or resume the Goal', async () => {
+  const { goalWorkflow } = await import('../../src/temporal/workflows/goal.ts');
+  const handlers = new Map<string, unknown>();
+  const activator = { info: { runId: 'legacy' }, queryHandlers: handlers, signalHandlers: handlers,
+    patchInternal: (marker: string) => marker !== 'v2-reasoning-trigger',
+    dispatchBufferedSignals() { throw new Error('markerless workflow installed its wake handler'); } };
+  Object.defineProperty(globalThis, '__TEMPORAL_ACTIVATOR__', { configurable: true, value: activator });
+  try {
+    for (const continuation of [
+      { ...initial, phase: 'waiting_input', approvedReasoning: true, wait },
+      { ...initial, phase: 'executing', reasoning: true, cursor: { sequence: 5, token: 'e'.repeat(64) } },
+    ] satisfies Snapshot[]) {
+      await assert.rejects(goalWorkflow({ goal: initial.goal, reasoningQueue: initial.reasoningQueue, continuation }),
+        /unsupported_reasoning_history/);
+    }
+    assert.equal(handlers.size, 0);
+  } finally { Reflect.deleteProperty(globalThis, '__TEMPORAL_ACTIVATOR__'); }
+});

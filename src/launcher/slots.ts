@@ -22,6 +22,10 @@ export class ProviderSlots {
         ordinal INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, tenant TEXT NOT NULL,
         request TEXT NOT NULL, expires INTEGER NOT NULL, UNIQUE (provider, tenant, request)
       );
+      CREATE TABLE IF NOT EXISTS cancelled (
+        provider TEXT NOT NULL, tenant TEXT NOT NULL, request TEXT NOT NULL, expires INTEGER NOT NULL,
+        PRIMARY KEY (provider, tenant, request)
+      );
       CREATE TABLE IF NOT EXISTS slots (
         provider TEXT PRIMARY KEY, tenant TEXT NOT NULL, request TEXT NOT NULL, nonce TEXT NOT NULL, state TEXT NOT NULL
       );
@@ -46,6 +50,8 @@ export class ProviderSlots {
   #enqueue(provider: Provider, tenant: string, request: string) {
     const now = Date.now();
     this.#db.prepare('DELETE FROM queue WHERE expires <= ?').run(now);
+    this.#db.prepare('DELETE FROM cancelled WHERE expires <= ?').run(now);
+    if (this.#db.prepare('SELECT 1 FROM cancelled WHERE provider=? AND tenant=? AND request=?').get(provider, tenant, request)) return;
     this.#db.prepare(`INSERT INTO queue (provider,tenant,request,expires) VALUES (?,?,?,?)
       ON CONFLICT (provider,tenant,request) DO UPDATE SET expires=excluded.expires`).run(provider, tenant, request, now + 180_000);
   }
@@ -89,7 +95,11 @@ export class ProviderSlots {
   }
 
   cancelQueued(provider: Provider, tenant: string, request: string) {
-    this.#db.prepare('DELETE FROM queue WHERE provider=? AND tenant=? AND request=?').run(provider, tenant, request);
+    this.#transaction(() => {
+      // Cover every already scheduled poll through its three-minute schedule-to-close timeout.
+      this.#db.prepare('INSERT OR REPLACE INTO cancelled VALUES (?,?,?,?)').run(provider, tenant, request, Date.now() + 180_000);
+      this.#db.prepare('DELETE FROM queue WHERE provider=? AND tenant=? AND request=?').run(provider, tenant, request);
+    });
   }
 
   quarantine(turn: Turn) {

@@ -28,7 +28,7 @@ import type { Denial } from '../../src/persistence/journal.ts';
 import { Effects } from '../../src/persistence/effects.ts';
 import { appendUsage } from '../../src/persistence/usage.ts';
 import { EMPTY_SCRATCH, GRAPH_VERSION } from '../../src/reasoning/graph.ts';
-import { LaunchArguments, ReasoningStore } from '../../src/reasoning/store.ts';
+import { checkpointRef, Checkpoint, LaunchArguments, ReasoningStore } from '../../src/reasoning/store.ts';
 import { g2DatabaseCases } from './g2-regressions.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import { reduce } from '../../src/temporal/workflows/protocol.ts';
@@ -1276,6 +1276,95 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.equal(typeof started, 'string', 'invoke entered before its start marker committed');
     assert.deepEqual(await receiptStatuses(fixture.attempt), ['unknown']);
     await assert.rejects(dispatch.result, /effect_reconciliation_required/);
+  });
+
+  await t.test('G2-11 populated pre-0010 waits retain their references and observations retain their invocation', async t => {
+    await inspect(host, sql => sql.query('CREATE DATABASE v2_pre_0010'));
+    const db = pool('v2_pre_0010');
+    const app = pool('v2_pre_0010', 'app');
+    const recovery = pool('v2_pre_0010', 'recovery');
+    try {
+      await inspect(db, sql => sql.query(`GRANT CREATE ON DATABASE v2_pre_0010 TO v2_owner;
+        GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+      await withConnection(db, client => transaction(client, async sql => {
+        await sql.query('SET LOCAL ROLE v2_owner');
+        await sql.query(`CREATE TABLE public.v2_migration_history (
+          ordinal integer PRIMARY KEY, name text NOT NULL UNIQUE, digest text NOT NULL)`);
+        for (const [i, name] of migrations.slice(0, migrations.indexOf('0010_reasoning_fences.sql')).entries()) {
+          const script = await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8');
+          await sql.query(script);
+          await sql.query('INSERT INTO public.v2_migration_history VALUES ($1,$2,$3)', [i + 1, name, sha256(script)]);
+        }
+      }));
+      await seed(db);
+      await inspect(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));
+      const reader = new ConnectionBroker(app, journal);
+      const checks = [];
+      for (const kind of ['question','handoff'] as const) {
+        const target = { scope: gogo, goalId: 'old-' + kind };
+        const { api } = contextFixture(reader, target, [gogo]);
+        const input = { scope: gogo, brain: 'brain', ref: evidence };
+        const manifest = await api.use(contexts.worker, target, [input], 'citation', t.signal, provenanceManifest);
+        const invocation = kind + '-invocation';
+        const receipt = { served: null, raw: { source: 'unavailable', reason: 'lost_response' }, providerRequestId: null };
+        const record = Checkpoint.parse({ version: 1, graph: GRAPH_VERSION, path: target, sequence: 1, invocation,
+          args: { role: 'investigator', snapshot: { repositoryId: 'example-repo', commit: 'a'.repeat(40),
+            files: [{ path: 'proof.txt', digest: evidence.digest }] }, input, evidence: [], grantEpoch: epoch, previous: null },
+          outcome: kind === 'question' ? { kind, scratch: EMPTY_SCRATCH, reply: { kind, citations: [evidence],
+            question: { questionId: 'retention', wording: 'Which retention period?', options: [] } } }
+            : { kind, scratch: EMPTY_SCRATCH, next: 'challenger', epoch, recipient: goal.owner,
+              reply: { kind: 'proposal', citations: [evidence], summary: 'Original handoff' } },
+          ...(kind === 'question' ? { clarification: { recipient: goal.owner, search: [input], manifestDigest: canonicalDigest(manifest) } } : {}),
+          manifest, receipt });
+        const ref = checkpointRef(record);
+        const observed = { receipt, outcome: record.outcome };
+        const wait = { kind, reference: ref, epoch: 1, deadline: future };
+        await withConnection(db, client => transaction(client, async sql => {
+          const keys = [scopeKey(gogo), target.goalId];
+          await sql.query('INSERT INTO v2.goals VALUES ($1,$2,$3,$4,$5)',
+            [...keys, goal.owner.principalId, goal.owner.actorId, { ...goal, path: target }]);
+          for (const n of [1, 2]) {
+            const event = target.goalId + '-' + n;
+            await sql.query("INSERT INTO v2.inbox VALUES ($1,$2,$3,$3,$4,$5,$6,'{}')",
+              [...keys, event, goal.owner.actorId, goal.owner.principalId, ref.digest]);
+            await sql.query(`INSERT INTO v2.outbox(scope_id,goal_id,sequence,command_id,event_id,body,workflow_control)
+              VALUES ($1,$2,$3,$4,$4,'{}',$5)`, [...keys, n, event,
+              n === 1 ? { kind: 'start_reasoning' } : { kind: 'reasoned', checkpoint: ref, wait }]);
+          }
+          const lineage = randomUUID();
+          const projectedWait = { kind, epoch: 1, digest: canonicalDigest(ref), deadlineMs: Date.parse(future) };
+          await sql.query(`INSERT INTO v2.workflow_steps VALUES ($1,$2,1,$3,$4,$4,'reasoning',NULL,false),
+            ($1,$2,2,$3,$4,$4,'waiting_input',$5,false)`, [...keys, lineage, ref.digest, projectedWait]);
+          await sql.query(`INSERT INTO v2.goal_heads (scope_id,goal_id,revision,sequence,scope_epoch,workflow_phase,
+            workflow_lineage,workflow_sequence,workflow_token,workflow_wait)
+            VALUES ($1,$2,2,2,$3,'waiting_input',$4,2,$5,$6)`, [...keys, epoch, lineage, ref.digest, projectedWait]);
+          await sql.query("INSERT INTO v2.reasoning_segments VALUES ($1,$2,1,'complete')", keys);
+          await sql.query(`INSERT INTO v2.reasoning_turns VALUES
+            ($1,$2,1,'prepared',$3),($1,$2,1,'checkpoint',$4),($1,$2,1,'observed',$5)`, [...keys, { invocation }, record, observed]);
+        }));
+        checks.push(async () => {
+          const store = new ReasoningStore(reader, contexts.worker, api, encryption, 'gogo-key');
+          assert.deepEqual(await store.readCheckpoint(target, ref, t.signal, 'export'), record);
+          assert.deepEqual(await store.readRecoveryReceipt(target, 1, invocation),
+            { receipt, succeeded: true, observationDigest: canonicalDigest(observed) });
+          assert.equal(await store.readRecoveryReceipt(target, 1, 'other-invocation'), null);
+        });
+      }
+      await migrate(db, { encryption, keyId: () => 'gogo-key' });
+      for (const check of checks) await check();
+      const recoveryReader = new ConnectionBroker(recovery, journal);
+      for (const [context, expected] of [[contexts.gogo, 4], [contexts.b, 0]] as const) {
+        const archived = await recoveryReader.run(context, control, sql => sql.query('SELECT body FROM v2.reasoning_legacy_content'));
+        assert.equal(archived.rowCount, expected);
+      }
+      await assert.rejects(reader.run(contexts.worker, control, sql => sql.query('SELECT body FROM v2.reasoning_legacy_content')), /permission denied/);
+      const policy = await withConnection(db, sql => sql.query(
+        "SELECT relforcerowsecurity FROM pg_class WHERE oid='v2.reasoning_legacy_content'::regclass"));
+      assert.deepEqual(policy.rows, [{ relforcerowsecurity: true }]);
+    } finally {
+      await Promise.all([close(app), close(recovery), close(db)]);
+      await inspect(host, sql => sql.query('DROP DATABASE v2_pre_0010'));
+    }
   });
 
   await t.test('upgrade from pre-0005 preserves a populated unresolved attempt', async () => {

@@ -308,5 +308,21 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
       if (!signal.aborted) await flush(path);
     }
   };
-  return Object.assign(run, { prepare });
+  const cancelWaiter = (commandId: string) => {
+    const tenant = canonicalDigest(store.context.principal.scope);
+    for (const provider of ['codex', 'claude'] as const) slots.cancelQueued(provider, tenant, commandId);
+  };
+  const relayNotices = async (environmentId: string, signal: AbortSignal) => {
+    let after = '';
+    while (!signal.aborted) {
+      const paths = await store.pendingNoticeGoals(environmentId, after);
+      for (const path of paths) {
+        if (signal.aborted) return;
+        await flush(path);
+        after = path.goalId;
+      }
+      if (paths.length < 32) return;
+    }
+  };
+  return Object.assign(run, { prepare, cancelWaiter, relayNotices });
 }

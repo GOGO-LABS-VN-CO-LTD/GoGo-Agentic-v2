@@ -3,12 +3,14 @@ import { WorkerControlSchema } from '../contracts/lifecycle.ts';
 import type { WorkerControl } from '../contracts/lifecycle.ts';
 import type { GoalPath } from '../contracts/scope.ts';
 import type { GoalOrder } from './store.ts';
-import { ensureEnvelope, goalRefSchema } from './wire.ts';
+import { ensureEnvelope, goalRefSchema, reasoningAnchorSchema } from './wire.ts';
 import type { ControlActivities, ReasoningActivities, ReasoningAnchor } from './workflows/protocol.ts';
 
 type Outcome = Extract<WorkerControl, { kind: 'reasoned' }>;
 type ReasoningInput = { path: GoalPath; commandId: string; expectedRevision: number; signal: AbortSignal; progress(): void };
 export type RunReasoning = ((input: ReasoningInput) => Promise<Outcome | 'queued' | 'rejected'>) & {
+  relayNotices?: (environmentId: string, signal: AbortSignal) => Promise<void>;
+  cancelWaiter?: (commandId: string) => void;
   prepare?: (input: ReasoningInput) => Promise<boolean>;
 };
 
@@ -34,6 +36,12 @@ export function controlActivities(order: GoalOrder): ControlActivities {
 
 export function reasoningActivities(order: GoalOrder, run: RunReasoning): ReasoningActivities {
   return {
+    cancelWaiter: input => bounded(() => {
+      const { ref, trigger } = reasoningAnchorSchema.parse(input);
+      if (!trigger) throw new Error('missing_reasoning_trigger');
+      run.cancelWaiter?.(`${ref.goal}/${trigger.sequence}`);
+      return Promise.resolve();
+    }),
     reason: async (input: ReasoningAnchor) => {
       const outcome = await bounded<Awaited<ReturnType<ReasoningActivities['reason']>> | 'uncertain'>(async () => {
         heartbeat();

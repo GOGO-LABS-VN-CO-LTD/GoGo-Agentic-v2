@@ -71,19 +71,36 @@ export function contextUnknowns(evidence: readonly Collected[], raw: ContextRequ
   return unknowns;
 }
 
-// V1 #12 / #125 question parity. Validate the original strings without rewriting them.
-const control = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
-const urlOrMention = /(?:https?:|\b(?:[a-z][a-z\d+.-]*:\/\/|ftp:|mailto:|www\.|t\.me\/)|@[\p{L}\p{N}_]|\/goal-)/iu;
-const shell = /(?:`|\$\(|\$\{|&&|\|\||[<>|;]|(?:^|\s)(?:sudo|curl|bash|sh)\s|\b(?:bash|zsh|sh|cmd|powershell)\s+-|\b(?:sudo|curl|wget|rm|chmod|chown|eval|exec|npx)\s+\S|\b(?:git|npm|pnpm|docker)\s+(?:-|add\b|build\b|checkout\b|clone\b|commit\b|exec\b|fetch\b|install\b|pull\b|push\b|reset\b|run\b|status\b)|\b(?:cat|cp|mv)\s+[~/.-])/iu;
-function safeText(value: string) {
-  return value.length <= 700 && value.trim().length > 0 && !control.test(value)
-    && !urlOrMention.test(value) && !shell.test(value);
+// V1 goal-planner.validatePlannerQuestion feeds OwnerPromptStore.create.
+const invalidPlannerText = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}<>`]|https?:|@[\w_]+|\/goal-|(?:^|\s)(?:sudo|curl|bash|sh)\s/iu;
+function redactOutbound(value: string) {
+  return value.replace(/(?:sk-or-v1-|sk-ant-|github_pat_|ghp_|ghs_|xox[baprs]-)[\w-]+/gi, '[REDACTED]')
+    .replace(/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, '[REDACTED]')
+    .replace(/\b\d{8,}:\w{20,}\b/g, '[REDACTED]')
+    .replace(/(?:password|secret|token|api[_-]?key)\s*[:=]\s*\S+/gi, '[REDACTED]')
+    .replace(/\b(?:chat[_-]?id|user[_-]?id|owner[_-]?id|acl[_-]?id)\b["']?\s*[:=]\s*["']?[-\w]+/gi, '[REDACTED]')
+    .replace(/\b\d{5,}\b/g, '[REDACTED]');
 }
-export const SafeQuestion = QuestionSchema.refine(question =>
-  question.wording.trim().length >= 8 && safeText(question.wording)
-  && question.wording.replace(/^(?:PM|BA|Claude)\s*:\s*/iu, '').trim().length > 0
-  && question.options.length !== 1 && question.options.length <= 5
-  && question.options.every(option => option.wording.length <= 90 && safeText(option.wording)), 'unsafe_context_question');
+
+function acceptsV1Prompt(wording: string, options: readonly string[]) {
+  if (wording.length > 700 || invalidPlannerText.test(wording)) return false;
+  const plannerText = redactOutbound(wording).replace(/^(?:PM|BA|Claude)\s*:\s*/iu, '').trim();
+  return plannerText.length >= 8 && plannerText.length <= 700 && options.length !== 1 && options.length <= 5
+    && options.every(option => option.length <= 90);
+}
+
+// Regenerate an accepted prompt if reproducing the original would undo V1
+// redaction or publish an injected command through the Owner channel.
+const unsafeLink = /\b(?:[a-z][a-z\d+.-]*:\/\/|ftp:|mailto:|www\.|t\.me\/)/iu;
+const shell = /(?:\$\(|\$\{|&&|\|\||\b(?:bash|zsh|sh|cmd|powershell)\s+-|\b(?:sudo|curl|wget|rm|chmod|chown|eval|exec|npx)\s+\S|\b(?:git|npm|pnpm|docker)\s+(?:-|add\b|build\b|checkout\b|clone\b|commit\b|exec\b|fetch\b|install\b|pull\b|push\b|reset\b|run\b|status\b)|\b(?:cat|cp|mv)\s+[~/.-])/iu;
+function publishable(value: string) {
+  return redactOutbound(value) === value && !invalidPlannerText.test(value) && !unsafeLink.test(value) && !shell.test(value);
+}
+export const SafeQuestion = QuestionSchema.safeExtend({
+  options: z.array(z.strictObject({ optionId: id, wording: z.string().max(90) })).max(5),
+}).refine(({ wording, options }) =>
+  acceptsV1Prompt(wording, options.map(option => option.wording)) && publishable(wording)
+  && options.every(option => publishable(option.wording)), 'unsafe_context_question');
 
 const Decisions = z.strictObject({ decisionIds: z.array(id).max(1024) });
 export const DecisionNeed = z.strictObject({

@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { Worker } from '@temporalio/worker';
 import type { NativeConnection, WorkerOptions } from '@temporalio/worker';
@@ -22,7 +23,23 @@ export function createGoalWorker(config: WorkerConfig, reasoning?: RunReasoning)
     taskQueue: reasoning ? queues.reasoning : queues.control,
     shutdownGraceTime: '20 seconds', shutdownForceTime: '30 seconds',
   };
+  const relay = reasoning?.relayNotices;
   return reasoning ? Worker.create({
+    plugins: relay ? [{
+      name: 'reasoning-notice-relay',
+      async runWorker(worker, next) {
+        const stop = new AbortController();
+        const consume = async () => {
+          while (!stop.signal.aborted) {
+            await relay(config.environmentId, stop.signal).catch(() => process.emitWarning('Reasoning notice scan failed'));
+            await delay(1000, undefined, { signal: stop.signal }).catch(() => undefined);
+          }
+        };
+        const running = consume();
+        try { await next(worker); }
+        finally { stop.abort(); await running; }
+      },
+    }] : [],
     ...common, activities: reasoningActivities(config.order, reasoning),
     maxConcurrentActivityTaskExecutions: 1,
   }) : Worker.create({

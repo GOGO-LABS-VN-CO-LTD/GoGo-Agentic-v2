@@ -1,4 +1,3 @@
-import { canonicalDigest } from '../contracts/digests.ts';
 import type { EvidenceRef, GoalPath } from '../contracts/scope.ts';
 import type { Effects } from '../persistence/effects.ts';
 import type { ReasoningStore, TurnRequest } from './store.ts';
@@ -10,17 +9,17 @@ export async function reconcileReasoning(effects: Effects, store: ReasoningStore
   verifyStop: () => Promise<EvidenceRef | null>) {
   const proof = await verifyStop();
   if (!proof) throw new Error('reasoning_stop_unverified');
-  const observed = await store.readObserved(path, turn);
+  const observed = await store.readRecoveryReceipt(path, turn.intent.expectedRevision, turn.invocation.invocationId);
   const started = (await store.attemptStart(turn)) === 'started';
   // Settlement is independent of the dispatch acknowledgement. Write it before
   // making the attempt terminal so a crash can resume with the ledger intact.
   await store.settleAfterReadback(path, settlement(turn.invocation, observed?.receipt ?? (!started ? {
     raw: { source: 'unavailable', reason: 'unavailable' }, served: null, providerRequestId: null,
-  } : undefined), Boolean(observed && observed.outcome.kind !== 'wait')));
+  } : undefined), observed?.succeeded ?? false));
   return effects.reconcile(store.context, turn.attempt, attempt => {
     if (observed && observed.receipt.raw.source !== 'unavailable') {
       return Promise.resolve({ kind: 'single_match', receipt: { evidenceId: attempt.deliveryAttemptId,
-        revision: attempt.sequence, digest: canonicalDigest(observed) } });
+        revision: attempt.sequence, digest: observed.observationDigest } });
     }
     return Promise.resolve(started ? { kind: 'ambiguous' } : { kind: 'proven_absence', receipt: proof });
   });

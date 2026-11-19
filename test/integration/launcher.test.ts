@@ -17,7 +17,7 @@ import { createGoalWorker } from '../../src/temporal/worker.ts';
 import { STATE_QUERY } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import { openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
-import { environmentId, namespace } from './temporal-fixture.ts';
+import { environmentId, fields, namespace } from './temporal-fixture.ts';
 import { withTopology } from './temporal-topology.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { dockerClient, DockerLauncher, egressArguments } from '../../src/launcher/docker.ts';
@@ -104,7 +104,14 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
           }
           return docker(args, options);
         };
-        const reason = await fixture.runtime(new DockerLauncher(dockerWithFenceCheck, conf), slots, snapshots);
+        const notices: string[] = [];
+        let receiverAvailable = false;
+        const reason = await fixture.runtime(new DockerLauncher(dockerWithFenceCheck, conf), slots, snapshots, {
+          notify(event) {
+            notices.push(event.eventId);
+            return receiverAvailable ? Promise.resolve() : Promise.reject(new Error('lost send'));
+          },
+        });
         const connection = await NativeConnection.connect({ address: topology.first.address });
         try {
           const config = { connection, namespace, environmentId, buildId: 'v2-g2-composed', order: fixture.order, scope: gogo };
@@ -118,6 +125,7 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
           const turn = await fixture.bindTurn();
           await fixture.execute(fixture.start);
           const usageEvent = await fixture.appendPlanningUsage(fixture.sequence);
+          await fixture.store.notice(fixture.path, fixture.sequence, turn.attempt.deliveryAttemptId, 'codex', 'provider_busy');
           await controls.runUntil(() => activities.runUntil(async () => {
             assert.equal(await ingress.wake(fixture.ownerContext, fixture.path), 'sent');
             const handle = client.workflow.getHandle(opaqueWorkflowId(workflowKey(environmentId, fixture.path)));
@@ -153,6 +161,46 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
             assert.deepEqual(usage.units.inputTokens, { status: 'reported', value: 12 });
             assert.equal(slots.read('codex'), null, 'G2-03 cleanup must not quarantine a confirmed removed container');
             assert.deepEqual(await readdir(snapshots), []);
+            await t.test('G2-09 idle worker redelivers and acknowledges a notice after the Goal enters its handoff wait', async () => {
+              assert.ok(notices.length > 0, 'the send must fail before leaving reasoning');
+              receiverAvailable = true;
+              const deadline = Date.now() + 10_000;
+              for (;;) {
+                const delivery = await withConnection(topology.admin, sql => sql.query(`SELECT event_id,delivered_at FROM v2.outbox
+                  WHERE (scope_id,goal_id)=($1,$2) AND delivery_channel='reasoning-notice'`, fixture.keys));
+                assert.equal(delivery.rowCount, 1);
+                if (delivery.rows[0]?.delivered_at) {
+                  assert.ok(notices.length >= 2);
+                  assert.deepEqual([...new Set(notices)], [delivery.rows[0].event_id]);
+                  break;
+                }
+                assert.ok(Date.now() < deadline, 'pending notice never acknowledged while waiting for handoff');
+                await setTimeout(100, undefined, { signal });
+              }
+            });
+            await t.test('G2-15 stopping a queued Goal retires its waiter before the active slot is released', async () => {
+              const active = slots.claim('codex', canonicalDigest(productB), 'running', randomUUID());
+              assert.ok(active);
+              const stopped = await reasoningFixture(topology.admin, broker, bindings, 'g2-stopped-waiter');
+              await stopped.execute(stopped.create);
+              await stopped.bindTurn();
+              await stopped.execute(stopped.start);
+              await ingress.wake(stopped.ownerContext, stopped.path);
+              const waitFor = async (check: () => Promise<boolean>) => {
+                while (!await check()) await setTimeout(100, undefined, { signal });
+              };
+              await waitFor(() => withConnection(topology.admin, async sql => Boolean((await sql.query(
+                "SELECT 1 FROM v2.reasoning_notices WHERE (scope_id,goal_id)=($1,$2) AND code='provider_busy'", stopped.keys)).rowCount)));
+              const state = await ingress.status(stopped.ownerContext, stopped.path);
+              await ingress.submit(stopped.ownerContext, { ...fields(stopped.path, 'stop', state.commandRevision),
+                kind: 'goal_control', control: { kind: 'stop' } });
+              const waiting = client.workflow.getHandle(opaqueWorkflowId(workflowKey(environmentId, stopped.path)));
+              await waitFor(async () => (await waiting.query<Snapshot>(STATE_QUERY)).phase === 'paused');
+              slots.release(active);
+              const eligible = slots.claim('codex', canonicalDigest(gogo), 'eligible', randomUUID());
+              assert.ok(eligible, 'stopped Goal blocked the next eligible waiter');
+              slots.release(eligible);
+            });
           }));
         } finally { await connection.close(); }
       } finally { await pool.end(); }

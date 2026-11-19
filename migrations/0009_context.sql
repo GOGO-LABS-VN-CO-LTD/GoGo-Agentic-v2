@@ -14,7 +14,6 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2 AS $$
       v2.setting('actor'), v2.setting('principal'), v2.selected_scope(),
       resource_type, resource_key, v2.setting('action'), v2.setting('purpose'))
 $$;
-ALTER FUNCTION v2.evidence_grant(text,text,bigint,bigint,text,text) OWNER TO v2_policy;
 REVOKE ALL ON FUNCTION v2.evidence_grant(text,text,bigint,bigint,text,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.evidence_grant(text,text,bigint,bigint,text,text) TO v2_app;
 
@@ -28,6 +27,12 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2 AS $$
   WHERE (d.scope_id,d.brain_id,d.document_id)=(row_scope,target_brain,target_doc)
     AND v2.can_document(row_scope,target_brain,target_doc,pinned_revision,pinned_digest)
 $$;
-ALTER FUNCTION v2.context_source_digest(text,text,text,bigint,text) OWNER TO v2_policy;
 REVOKE ALL ON FUNCTION v2.context_source_digest(text,text,text,bigint,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.context_source_digest(text,text,text,bigint,text) TO v2_app;
+
+-- PostgreSQL requires schema CREATE for the incoming owner, even when v2_owner
+-- runs the transfer. Limit the grant to these transfers in the migration transaction.
+GRANT CREATE ON SCHEMA v2 TO v2_policy;
+ALTER FUNCTION v2.evidence_grant(text,text,bigint,bigint,text,text) OWNER TO v2_policy;
+ALTER FUNCTION v2.context_source_digest(text,text,text,bigint,text) OWNER TO v2_policy;
+REVOKE CREATE ON SCHEMA v2 FROM v2_policy;

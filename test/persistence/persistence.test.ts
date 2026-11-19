@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ConnectionBroker, postgresPool, scopeKey } from '../../src/persistence/postgres.ts';
+import pg from 'pg';
+import { ConnectionBroker, postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
 import type { Connection, ConnectionPool } from '../../src/persistence/postgres.ts';
 import { FileDenialJournal, genesis, Recovery } from '../../src/persistence/journal.ts';
 import type { Denial } from '../../src/persistence/journal.ts';
@@ -10,6 +11,36 @@ import { planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { Commands } from '../../src/persistence/commands.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import { authenticate, gogo, personal, planAuthority, ownerGrant, grantRef } from '../contracts/fixtures.ts';
+
+void test('E-06 a checked-out driver error rejects work and discards that client', async t => {
+  const release = t.mock.fn<(destroy?: boolean) => void>();
+  const client = Object.assign(new pg.Client(), { release });
+  const replacement = Object.assign(new pg.Client(), { release: t.mock.fn() });
+  const connect = t.mock.method(pg.Pool.prototype, 'connect', () => Promise.resolve(client));
+  connect.mock.mockImplementationOnce(() => Promise.resolve(replacement), 1);
+  const pool = postgresPool('fixture', 1);
+  t.after(() => pool.end());
+  let enter!: () => void;
+  let resume!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const paused = new Promise<void>(resolve => { resume = resolve; });
+  const operation = withConnection(pool, async () => {
+    enter();
+    await paused;
+  });
+  const failure = new Error('server terminated checked-out connection');
+  try {
+    await entered;
+    assert.doesNotThrow(() => client.emit('error', failure), 'unchecked client error would crash the process');
+    await assert.rejects(operation, failure);
+    assert.deepEqual(release.mock.calls.map(call => call.arguments), [[true]]);
+    assert.equal(await withConnection(pool, () => Promise.resolve(42)), 42);
+    assert.equal(replacement.release.mock.callCount(), 1);
+  } finally {
+    resume();
+    await Promise.allSettled([operation]);
+  }
+});
 
 function instrumentPool(ready = true) {
   const calls: { statement: string; parameters: unknown[] }[] = [];

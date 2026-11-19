@@ -10,7 +10,7 @@ import type { Scope } from '../contracts/scope.ts';
 export type Sql = {
   query(sql: string, parameters?: unknown[]): Promise<{ rows: Record<string, unknown>[]; rowCount: number | null }>;
 };
-export type Connection = Sql & { release(destroy?: boolean): void };
+export type Connection = Sql & { release(destroy?: boolean): void; failure?: Promise<never> };
 export type ConnectionPool = {
   connect(): Promise<Connection>;
   end(): Promise<void>;
@@ -18,6 +18,7 @@ export type ConnectionPool = {
 
 const requirePackage = createRequire(import.meta.url);
 const applicationPoolCap = 16;
+const idleTransactionTimeoutMs = 15_000;
 let reservedConnections = 0;
 type PoolConfig = {
   connectionString: string;
@@ -25,7 +26,15 @@ type PoolConfig = {
   statement_timeout: number;
   idle_in_transaction_session_timeout: number;
 };
-type DriverPool = ConnectionPool & { on(event: 'error', listener: (error: Error) => void): void };
+type ErrorListener = (error: Error) => void;
+type DriverClient = Connection & {
+  on(event: 'error', listener: ErrorListener): void;
+  removeListener(event: 'error', listener: ErrorListener): void;
+};
+type DriverPool = Omit<ConnectionPool, 'connect'> & {
+  connect(): Promise<DriverClient>;
+  on(event: 'error', listener: ErrorListener): void;
+};
 function hasPool(value: unknown): value is { Pool: new (config: PoolConfig) => DriverPool } {
   return typeof value === 'object' && value !== null && 'Pool' in value && typeof value.Pool === 'function';
 }
@@ -35,13 +44,40 @@ export function postgresPool(connectionString: string, max: number): ConnectionP
   if (!Number.isInteger(max) || max < 1 || reservedConnections + max > applicationPoolCap) return deny('invalid_pool_cap');
   const driver: unknown = requirePackage('pg');
   if (!hasPool(driver)) return deny('invalid_pg_driver');
-  const pool = new driver.Pool({ connectionString, max, statement_timeout: 30_000, idle_in_transaction_session_timeout: 15_000 });
+  const pool = new driver.Pool({ connectionString, max, statement_timeout: 30_000,
+    idle_in_transaction_session_timeout: idleTransactionTimeoutMs });
   // pg removes the failed idle client before emitting this event on the pool.
   pool.on('error', () => process.emitWarning('PostgreSQL idle client disconnected', { code: 'V2_PG_IDLE_CLIENT' }));
   reservedConnections += max;
   let closing: Promise<void> | undefined;
   return {
-    connect: () => pool.connect(),
+    async connect() {
+      const client = await pool.connect();
+      let disconnected: Error | undefined;
+      let released = false;
+      let reject!: (error: Error) => void;
+      const failure = new Promise<never>((_resolve, fail) => { reject = fail; });
+      // Direct consumers can use query/release without observing the failure promise.
+      void failure.catch(() => undefined);
+      const onError: ErrorListener = error => {
+        disconnected ??= error;
+        reject(error);
+      };
+      client.on('error', onError);
+      return {
+        failure,
+        query(statement, parameters) {
+          if (disconnected) return Promise.reject(disconnected);
+          if (released) return Promise.reject(new Error('connection_released'));
+          return client.query(statement, parameters);
+        },
+        release(destroy) {
+          released = true;
+          client.removeListener('error', onError);
+          client.release(destroy || disconnected !== undefined);
+        },
+      };
+    },
     end() {
       closing ??= pool.end().then(() => { reservedConnections -= max; });
       return closing;
@@ -75,12 +111,36 @@ export async function withConnection<T>(pool: ConnectionPool, work: (client: Con
   const client = await pool.connect();
   let destroy = true;
   try {
-    const result = await work(client);
+    const operation = work(client);
+    const result = await (client.failure ? Promise.race([client.failure, operation]) : operation);
     destroy = false;
     return result;
   } finally {
     client.release(destroy);
   }
+}
+
+export async function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>, timeoutMs: number, code: string): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error(code);
+      reject(error);
+      controller.abort(error);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([work(controller.signal), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Authority callbacks may hold row locks. Fail before PostgreSQL's idle transaction timeout.
+export function transactionIO<T>(work: () => Promise<T>): Promise<T> {
+  // Some paths resolve two authorities between SQL statements.
+  return withTimeout(work, 5_000, 'transaction_authority_timeout');
 }
 
 export const JournalHeadSchema = z.strictObject({
@@ -102,7 +162,7 @@ export class ConnectionBroker {
     const action = z.enum(['read', 'export']).parse(request.action);
     const [kind, root, workspace, product] = scopeParts(principal.scope);
     return withConnection(this.pool, client => transaction(client, async sql => {
-      const head = JournalHeadSchema.parse(await this.denials.head());
+      const head = JournalHeadSchema.parse(await transactionIO(() => this.denials.head()));
       const gate = await sql.query('SELECT v2.lock_open_gate($1, $2) AS ready', [String(head.sequence), head.hash]);
       if (gate.rows[0]?.ready !== true) return deny('denial_authority_unavailable');
       await sql.query(`SELECT set_config('v2.actor', $1, true), set_config('v2.principal', $2, true),
@@ -119,7 +179,8 @@ export class ConnectionBroker {
   }
 }
 
-export const migrations = ['0001_identity.sql', '0002_brain.sql', '0003_control.sql', '0005_effect_fences.sql'] as const;
+export const migrations = ['0001_identity.sql', '0002_brain.sql', '0003_control.sql', '0005_effect_fences.sql',
+  '0006_effect_start.sql'] as const;
 
 export async function migrate(pool: ConnectionPool): Promise<void> {
   // SQL files are a deployment artifact next to src or two directories above the emitted module.

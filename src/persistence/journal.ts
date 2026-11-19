@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { canonicalDigest, canonicalize } from '../contracts/digests.ts';
 import { deny, digest, id, ScopeSchema } from '../contracts/scope.ts';
-import { JournalHeadSchema, scopeKey, transaction, withConnection } from './postgres.ts';
+import { JournalHeadSchema, scopeKey, transaction, transactionIO, withConnection } from './postgres.ts';
 import type { ConnectionPool, DenialAuthority, JournalHead, Sql } from './postgres.ts';
 
 const target = { commandId: id, scope: ScopeSchema, targetId: id };
@@ -192,7 +192,7 @@ export class Recovery {
   async #reopen(client: Parameters<typeof transaction>[0], expected: JournalHead, reconciled: boolean) {
     await transaction(client, async sql => {
       const current = await gate(sql);
-      const independent = await this.journal.head();
+      const independent = await transactionIO(() => this.journal.head());
       if (current.restore_required !== reconciled) return deny('recovery_required');
       if (current.is_open || current.watermark !== expected.sequence || current.head !== expected.hash
         || independent.sequence !== expected.sequence || independent.hash !== expected.hash) return deny('recovery_watermark_mismatch');
@@ -207,7 +207,7 @@ export class Recovery {
         const current = await gate(sql);
         if (current.restore_required) return deny('recovery_required');
         if (current.is_open) {
-          const { head, entries } = await this.journal.read();
+          const { head, entries } = await transactionIO(() => this.journal.read());
           if (current.pending || current.watermark !== head.sequence || current.head !== head.hash) {
             return deny('recovery_required');
           }

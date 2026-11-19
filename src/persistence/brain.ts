@@ -5,7 +5,7 @@ import { canonicalize, sha256 } from '../contracts/digests.ts';
 import { deny, EvidenceRefSchema, id, ScopeSchema } from '../contracts/scope.ts';
 import type { EvidenceRef, Scope } from '../contracts/scope.ts';
 import type { TenantContext } from '../contracts/identity.ts';
-import { scopeKey } from './postgres.ts';
+import { scopeKey, transactionIO } from './postgres.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
 
 export type ArtifactDecryptor = (keyId: string, ciphertext: Buffer, binding: {
@@ -50,7 +50,8 @@ export async function readArtifact(sql: Sql, scope: Scope, brain: string, ref: E
   [scopeKey(scope), brainId, reference.evidenceId, reference.revision, reference.digest]);
   const row = result.rows[0];
   if (!row || !Buffer.isBuffer(row.ciphertext)) return deny('artifact_unavailable');
-  const bytes = await decrypt(id.parse(row.key_id), row.ciphertext, { scope, brainId, reference });
+  const ciphertext = row.ciphertext;
+  const bytes = await transactionIO(() => decrypt(id.parse(row.key_id), ciphertext, { scope, brainId, reference }));
   if (sha256(bytes) !== reference.digest) return deny('artifact_digest_mismatch');
   return bytes;
 }
@@ -66,7 +67,7 @@ export class BrainQueries {
   async export(context: TenantContext, purpose: string, scope: Scope, brainId: string,
     authorized: () => Promise<boolean>, emit: (documents: z.infer<typeof DocumentSchema>[]) => Promise<void>): Promise<void> {
     return this.broker.run(context, { purpose, action: 'export' }, async sql => {
-      if (!await authorized()) return deny('export_consent_required');
+      if (!await transactionIO(authorized)) return deny('export_consent_required');
       await emit(await this.#documents(sql, scope, brainId));
     });
   }

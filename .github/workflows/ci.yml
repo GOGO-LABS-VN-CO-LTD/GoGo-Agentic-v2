@@ -88,4 +88,23 @@ jobs:
         run: |
           grep -Eq '^# tests [1-9]' integration.log || { echo 'integration suite ran no tests'; exit 1; }
           grep -Eq '^# skipped 0$' integration.log || { echo 'integration suite skipped tests'; grep -E '^# (tests|pass|fail|skipped)' integration.log; exit 1; }
+          grep -Eq '^# todo 0$' integration.log || { echo 'integration suite has TODO tests'; exit 1; }
           grep -Eq '^# fail 0$' integration.log || { echo 'integration failures'; exit 1; }
+          # Count direct database cases inside the named suite. The container-builder unit test
+          # and any other test files do not satisfy this minimum.
+          awk -v minimum=42 '
+            /^# Subtest: PostgreSQL [+] pgvector persistence and restore$/ { suites++; in_suite=1; next }
+            in_suite && /^    ok [0-9]+ - / {
+              if ($0 ~ / # (SKIP|TODO)( |$)/) invalid=1;
+              passed++;
+            }
+            in_suite && /^    not ok [0-9]+ - / { invalid=1 }
+            in_suite && /^(ok|not ok) [0-9]+ - / {
+              if ($0 ~ /^ok [0-9]+ - PostgreSQL [+] pgvector persistence and restore$/) completed++;
+              in_suite=0;
+            }
+            END {
+              printf "PostgreSQL database cases passed: %d (minimum %d)\n", passed, minimum;
+              if (suites != 1 || completed != 1 || invalid || passed < minimum) exit 1;
+            }
+          ' integration.log

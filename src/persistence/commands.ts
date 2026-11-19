@@ -15,7 +15,7 @@ import { requireContext, sameGrant } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, EvidenceRefSchema, GoalPathSchema, id, ModelIdentitySchema, digest, revision, sameGoal, samePlan, sameSubject } from '../contracts/scope.ts';
 import type { GoalPath, PlanPath } from '../contracts/scope.ts';
-import { scopeKey } from './postgres.ts';
+import { scopeKey, transactionIO } from './postgres.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
 import { readArtifact } from './brain.ts';
 import type { ArtifactDecryptor } from './brain.ts';
@@ -83,7 +83,7 @@ export async function loadPlan(sql: Sql, context: TenantContext, path: GoalPath,
 }
 
 export async function resolvePlanAuthority(context: TenantContext, state: PlanState, resolve: ResolvePlanDigests): Promise<PlanAuthority> {
-  const current = PlanDigestsSchema.parse(await resolve(context, state.plan.path));
+  const current = PlanDigestsSchema.parse(await transactionIO(() => resolve(context, state.plan.path)));
   return { ...state, ...current };
 }
 
@@ -194,7 +194,8 @@ export class Commands {
       case 'record_decision': {
         if (!this.authority) return deny('decision_authority_unavailable');
         const live = await this.#livePlan(sql, context, command.path, head, this.authority);
-        const authority = DecisionAuthoritySchema.parse(await this.authority.resolveDecision(context, command.callback.callbackId, live));
+        const authority = DecisionAuthoritySchema.parse(await transactionIO(
+          this.authority.resolveDecision.bind(this.authority, context, command.callback.callbackId, live)));
         const approval = recordOwnerDecision(context, command.callback, {
           ...authority, live, commandId: command.commandId, grants: { ...authority.grants, now: await databaseTime(sql) },
         });
@@ -210,7 +211,8 @@ export class Commands {
       case 'apply_replan': {
         if (!this.authority) return deny('replan_authority_unavailable');
         const live = await this.#livePlan(sql, context, command.path, head, this.authority);
-        const resolved = ReplanAuthoritySchema.parse(await this.authority.resolveReplan(context, command.decision.decisionId, live));
+        const resolved = ReplanAuthoritySchema.parse(await transactionIO(
+          this.authority.resolveReplan.bind(this.authority, context, command.decision.decisionId, live)));
         const saved = await sql.query(`SELECT body FROM v2.approvals WHERE scope_id=$1 AND goal_id=$2 AND approval_id=$3`,
           [...keys, command.decision.previousApprovalId]);
         const findings = await sql.query(`SELECT DISTINCT ON (finding_id) body FROM v2.findings
@@ -257,7 +259,7 @@ export class Commands {
           return deny('current_owner_approval_required');
         }
         // This resolver verifies an ordered workflow claim and resolves the approval's current grant.
-        const grant = await this.authority.authorizeAdmission(context, approval.approvalId, live);
+        const grant = await transactionIO(this.authority.authorizeAdmission.bind(this.authority, context, approval.approvalId, live));
         if (!sameGrant(grant, approval.authorization) || !sameSubject(grant.grantee, live.owner)
           || grant.capability.action !== 'approve' || grant.capability.capabilityId !== plan.approvalCapabilityId
           || !matchesApprovalResource(grant.capability.resource, plan.path, null)) return deny('current_owner_approval_required');
@@ -267,7 +269,7 @@ export class Commands {
       case 'checkpoint': {
         if (!this.authority?.resolveCheckpoint) return deny('checkpoint_authority_unavailable');
         const live = await this.#livePlan(sql, context, command.path, head, this.authority);
-        const resolved = await this.authority.resolveCheckpoint(context, command.checkpointId, live);
+        const resolved = await transactionIO(this.authority.resolveCheckpoint.bind(this.authority, context, command.checkpointId, live));
         const authority = ReasoningAuthoritySchema.parse({ ...resolved.state, live, now: await databaseTime(sql) });
         const output = validateReasoningOutput(context, command.output, authority);
         for (const ref of [...output.evidence, ...(output.artifact ? [output.artifact] : [])]) {
@@ -294,7 +296,7 @@ export type OutboxClaim = { event: Event; workerId: string; fencingToken: string
 type DeliveryAck = { eventId: string; workerId: string; fencingToken: string };
 const outboxRequest = { purpose: 'jobs', action: 'read' } as const;
 
-// Active claims are skipped so a slow receiver cannot block another delivery.
+// Only the earliest unacknowledged event can be locked or reclaimed for a Goal.
 export async function claimNext(broker: ConnectionBroker, context: TenantContext, path: GoalPath,
   options: { workerId: string; leaseMs: number }): Promise<OutboxClaim | null> {
   requireContext(context, path.scope, context.scopeEpoch);
@@ -304,8 +306,9 @@ export async function claimNext(broker: ConnectionBroker, context: TenantContext
   return broker.run(context, outboxRequest, async sql => {
     const result = await sql.query(`WITH candidate AS (
       SELECT scope_id, goal_id, sequence FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2
+        AND sequence=(SELECT min(sequence) FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND delivered_at IS NULL)
         AND delivered_at IS NULL AND (claim_expires_at IS NULL OR claim_expires_at <= clock_timestamp())
-      ORDER BY sequence LIMIT 1 FOR UPDATE SKIP LOCKED
+      FOR UPDATE SKIP LOCKED
     ) UPDATE v2.outbox o SET claimant_id=$3, claim_token=$4,
       claim_expires_at=clock_timestamp() + $5::integer * interval '1 millisecond'
     FROM candidate c WHERE (o.scope_id,o.goal_id,o.sequence) = (c.scope_id,c.goal_id,c.sequence)

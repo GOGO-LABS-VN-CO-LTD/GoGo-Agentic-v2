@@ -399,7 +399,11 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalo
       AND v2.can_document(row_scope,target_brain,m.document_id,m.document_revision,m.document_digest,target_memory)
       AND NOT EXISTS (SELECT 1 FROM v2.memory_versions dead
         WHERE (dead.scope_id,dead.brain_id,dead.memory_id) = (row_scope,target_brain,target_memory) AND dead.tombstoned)
-      AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements((m.body->'lineage') || jsonb_build_array(m.body->'contentRef')) AS e(ref)
+      AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(
+        (m.body->'lineage') || jsonb_build_array(m.body->'contentRef') ||
+        CASE WHEN m.body#>>'{verification,status}' = 'verified'
+          THEN jsonb_build_array(m.body#>'{verification,evidence}') ELSE '[]'::jsonb END
+      ) AS e(ref)
         WHERE NOT EXISTS (SELECT 1 FROM v2.artifacts a
           WHERE (a.scope_id,a.brain_id,a.evidence_id,a.revision::text,a.digest) =
             (row_scope,target_brain,e.ref->>'evidenceId',e.ref->>'revision',e.ref->>'digest')

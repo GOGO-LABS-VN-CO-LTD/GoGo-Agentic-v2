@@ -8,7 +8,7 @@ runCheck(() => {
   if (!path || !watermark || process.argv.length !== 4) {
     throw new Error('Usage: npm run snapshot:v1-deltas -- <local-v1-clone> <watermark>');
   }
-  const history = v1HistoryFromGit(resolve(path), watermark);
+  const { history } = v1HistoryFromGit(resolve(path), watermark);
   const target = join(process.cwd(), 'docs', historyPath);
   const directory = mkdtempSync(join(dirname(target), '.v1-snapshot-'));
   try {

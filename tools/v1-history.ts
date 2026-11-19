@@ -115,8 +115,32 @@ function gitRange(root: string, base: string, tip: string): Commit[] {
   }) : [];
 }
 
-export function v1HistoryFromGit(root: string, revision: string): History {
+function verifyV1Origin(root: string): void {
+  const expected = `V1 origin must resolve to github.com/${v1Repository} over HTTPS or SSH.`;
+  let origin: string;
+  try {
+    origin = readV1Git(root, 'remote', 'get-url', 'origin').replace(/\n$/, '');
+  } catch (error) {
+    throw new Error(expected, { cause: error });
+  }
+  const path = /^(?:https:\/\/github\.com(?::443)?\/|ssh:\/\/(?:git@)?github\.com(?::22)?\/|(?:git@)?github\.com:)(.+)$/i.exec(origin)?.[1];
+  if (path?.replace(/\/$/, '').replace(/\.git$/i, '').toLowerCase() !== v1Repository.toLowerCase()) throw new Error(expected);
+}
+
+export function v1HistoryFromGit(root: string, revision: string): { history: History; incoming: string[] } {
+  verifyV1Origin(root);
+  const ref = 'refs/remotes/origin/master';
+  let master: string;
+  try {
+    master = readV1Git(root, 'show-ref', '--verify', '--hash', ref).trim();
+  } catch (error) {
+    throw new Error(`V1 source requires a local ${ref} reference.`, { cause: error });
+  }
   const watermark = sha.parse(readV1Git(root, 'rev-parse', '--verify', '--end-of-options', `${revision}^{commit}`).trim());
+  const firstParents = readV1Git(root, 'rev-list', '--first-parent', master).trim().split('\n');
+  if (!firstParents.includes(v1Baseline)) throw new Error(`V1 baseline ${v1Baseline} is outside the first-parent chain of ${ref}.`);
+  const index = firstParents.indexOf(watermark);
+  if (index === -1) throw new Error(`V1 watermark ${watermark} is outside the first-parent chain of ${ref}.`);
   const seed = gitRange(root, planBase, v1Baseline);
   const range = gitRange(root, v1Baseline, watermark);
   const history: History = {
@@ -127,11 +151,11 @@ export function v1HistoryFromGit(root: string, revision: string): History {
     commits: [...seed, ...range],
   };
   verifyV1History(history);
-  return history;
+  return { history, incoming: firstParents.slice(0, index).reverse() };
 }
 
-export function compareV1HistoryWithGit(root: string, snapshot: History): void {
-  const actual = v1HistoryFromGit(root, snapshot.watermark);
+export function compareV1HistoryWithGit(root: string, snapshot: History): string[] {
+  const { history: actual, incoming } = v1HistoryFromGit(root, snapshot.watermark);
   for (let index = 0; index < Math.max(actual.commits.length, snapshot.commits.length); index++) {
     const expected = actual.commits[index];
     const recorded = snapshot.commits[index];
@@ -140,4 +164,5 @@ export function compareV1HistoryWithGit(root: string, snapshot: History): void {
     }
   }
   if (actual.range_sha256 !== snapshot.range_sha256) throw new Error('V1 commit snapshot range digest differs from Git');
+  return incoming;
 }

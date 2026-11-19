@@ -289,9 +289,7 @@ void describe('register command', () => {
     requireFailure('check-registers', directory, 'Incomplete first-parent V1 history');
   });
 
-  void it('F-13 rejects an omitted V1 commit even after the register, parent and range digest are rewritten', () => {
-    const directory = recordsFixture();
-    const docs = join(directory, 'docs');
+  function v1CloneFixture(docs: string) {
     const register = readDeltaRegister(docs);
     const history = readV1History(docs, register.watermark);
     const clone = temporaryDirectory();
@@ -314,7 +312,72 @@ void describe('register command', () => {
     const middle = addCommit([register.watermark], 'Fixture intermediate');
     const side = addCommit([register.watermark], 'Fixture side branch (#222)');
     const tip = addCommit([middle, side], 'Merge pull request #221 from fixture/side');
+    git(clone, 'remote', 'add', 'origin', `https://github.com/${v1Repository}.git`);
     git(clone, 'update-ref', 'refs/remotes/origin/master', tip);
+    return { clone, middle, side, tip, addCommit };
+  }
+
+  for (const tool of ['snapshot-v1-deltas', 'advise-v1-deltas']) {
+    void it(`F-14 ${tool} refuses a wrong origin`, () => {
+      const directory = recordsFixture();
+      const docs = join(directory, 'docs');
+      const { clone } = v1CloneFixture(docs);
+      const { watermark } = readDeltaRegister(docs);
+      git(clone, 'update-ref', 'refs/remotes/origin/master', watermark);
+      git(clone, 'remote', 'set-url', 'origin', `https://example.invalid/${v1Repository}.git`);
+      const original = readFileSync(join(docs, historyPath));
+      requireFailure(tool, directory, `V1 origin must resolve to github.com/${v1Repository}`,
+        clone, ...(tool === 'snapshot-v1-deltas' ? [watermark] : []));
+      assert.deepEqual(readFileSync(join(docs, historyPath)), original);
+    });
+
+    void it(`F-14 ${tool} refuses a watermark reachable only by a second parent`, () => {
+      const directory = recordsFixture();
+      const docs = join(directory, 'docs');
+      const register = readDeltaRegister(docs);
+      const { baseline } = readV1History(docs, register.watermark);
+      const { clone, addCommit } = v1CloneFixture(docs);
+      const merge = addCommit([baseline, register.watermark], 'Merge side branch');
+      git(clone, 'update-ref', 'refs/remotes/origin/master', merge);
+      const original = readFileSync(join(docs, historyPath));
+      requireFailure(tool, directory, `V1 watermark ${register.watermark} is outside the first-parent chain`,
+        clone, ...(tool === 'snapshot-v1-deltas' ? [register.watermark] : []));
+      assert.deepEqual(readFileSync(join(docs, historyPath)), original);
+    });
+  }
+
+  void it('F-14 refuses a baseline outside the local origin/master first-parent chain', () => {
+    const directory = recordsFixture();
+    const docs = join(directory, 'docs');
+    const register = readDeltaRegister(docs);
+    const { baseline, plan_base } = readV1History(docs, register.watermark);
+    const { clone, addCommit } = v1CloneFixture(docs);
+    const merge = addCommit([plan_base, register.watermark], 'Merge V1 history');
+    git(clone, 'update-ref', 'refs/remotes/origin/master', merge);
+    requireFailure('snapshot-v1-deltas', directory, `V1 baseline ${baseline} is outside the first-parent chain`, clone, merge);
+  });
+
+  void it('F-14 accepts HTTPS and SSH origins with an earlier first-parent watermark', () => {
+    const directory = recordsFixture();
+    const docs = join(directory, 'docs');
+    const { watermark } = readDeltaRegister(docs);
+    const { clone, middle, side, tip } = v1CloneFixture(docs);
+    for (const origin of [`https://github.com/${v1Repository}`, `git@github.com:${v1Repository}.git`, `ssh://git@github.com/${v1Repository}.git`]) {
+      git(clone, 'remote', 'set-url', 'origin', origin);
+      const snapshot = invoke('snapshot-v1-deltas', directory, clone, watermark);
+      assert.equal(snapshot.status, 0, snapshot.output);
+      const advisory = invoke('advise-v1-deltas', directory, clone);
+      assert.equal(advisory.status, 0, advisory.output);
+      assert.ok(advisory.output.includes(middle) && advisory.output.includes(tip));
+      assert.ok(!advisory.output.includes(side));
+    }
+  });
+
+  void it('F-13 rejects an omitted V1 commit even after the register, parent and range digest are rewritten', () => {
+    const directory = recordsFixture();
+    const docs = join(directory, 'docs');
+    const register = readDeltaRegister(docs);
+    const { clone, middle, side, tip } = v1CloneFixture(docs);
     const snapshot = invoke('snapshot-v1-deltas', directory, clone, tip);
     assert.equal(snapshot.status, 0, snapshot.output);
     const refreshed = readV1History(docs, tip);

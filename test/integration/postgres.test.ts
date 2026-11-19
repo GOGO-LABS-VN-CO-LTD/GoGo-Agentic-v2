@@ -849,6 +849,53 @@ void test('PostgreSQL + pgvector persistence and restore', {
       { ...commandFields('sibling-publish', 1), path: siblingPath, kind: 'publish_plan', plan: siblingPlan })).scopeEpoch, epoch);
   });
 
+  await t.test('F-15 memory loses verified status when its evidence document is replaced', async () => {
+    const db = pool();
+    const reader = new ConnectionBroker(pool('test', 'app'), journal);
+    const key = [scopeKey(personal), 'brain'];
+    const proofBytes = Buffer.from('verification proof');
+    const proof = { evidenceId: 'verification-proof', revision: 1, digest: sha256(proofBytes) };
+    const verification: MemoryRecord['verification'] = {
+      status: 'verified', verifierPrincipalId: principals.personal.principalId, evidence: proof,
+    };
+    await provision(db, async sql => {
+      await sql.query(`INSERT INTO v2.documents
+        (scope_id,brain_id,document_id,source_id,source_revision,source_acl_revision,acl_revision,expires_at,body,document_revision)
+        SELECT scope_id,brain_id,'proof-doc',source_id,source_revision,source_acl_revision,acl_revision,expires_at,
+          body || '{"documentId":"proof-doc"}'::jsonb,1 FROM v2.documents
+        WHERE (scope_id,brain_id,document_id)=($1,$2,'document')`, key);
+      await sql.query(`INSERT INTO v2.document_acl
+        SELECT scope_id,brain_id,'proof-doc',grantee_scope,principal_id,actor_id,acl_revision,export_allowed
+        FROM v2.document_acl WHERE (scope_id,brain_id,document_id)=($1,$2,'document')`, key);
+      const ciphertext = await encryption.seal('personal-key', proofBytes, { scope: personal, brainId: 'brain', reference: proof });
+      await sql.query("INSERT INTO v2.artifacts VALUES ($1,$2,$3,1,$4,$5,'personal-key')",
+        [...key, proof.evidenceId, proof.digest, ciphertext]);
+      await sql.query("INSERT INTO v2.artifact_documents VALUES ($1,$2,$3,1,$1,$2,'proof-doc','rev-1',$4,1)",
+        [...key, proof.evidenceId, evidence.digest]);
+      await sql.query(`INSERT INTO v2.memory_versions
+        (scope_id,brain_id,memory_id,revision,document_id,expires_at,tombstoned,body,document_revision)
+        SELECT scope_id,brain_id,memory_id,2,document_id,expires_at,tombstoned,
+          body || jsonb_build_object('revision',2,'verification',$3::jsonb),document_revision
+        FROM v2.memory_versions WHERE (scope_id,brain_id,memory_id,revision)=($1,$2,'memory',1)`, [...key, verification]);
+    });
+
+    const checkStatus = async (expected: string[]) => {
+      for (const action of ['read', 'export'] as const) {
+        const result = await reader.run(contexts.personal, { ...read, action }, sql => sql.query(
+          `SELECT body#>>'{verification,status}' AS status FROM v2.memory_versions
+           WHERE (scope_id,brain_id,memory_id)=($1,$2,'memory') ORDER BY revision`, key));
+        assert.deepEqual(result.rows.map(row => row.status), expected, action);
+      }
+    };
+    await checkStatus(['unverified', 'verified']);
+    await provision(db, async sql => {
+      const result = await sql.query(`UPDATE v2.documents SET document_revision=2,body=jsonb_set(body,'{digest}',to_jsonb($3::text))
+        WHERE (scope_id,brain_id,document_id)=($1,$2,'proof-doc')`, [...key, sha256('replacement proof document')]);
+      assert.equal(result.rowCount, 1);
+    });
+    await checkStatus(['unverified']);
+  });
+
   await t.test('F-07 artifacts require every contributing document revision for read and export', async () => {
     const personalKey = [scopeKey(personal), 'brain'];
     const extra = 'contributing-document';

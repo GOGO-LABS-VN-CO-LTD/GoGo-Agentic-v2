@@ -1,0 +1,242 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
+import { createTrustedAdapter } from '../../src/contracts/identity.ts';
+import type { GoalPath } from '../../src/contracts/scope.ts';
+import { authorizeClarification, contextUnknowns, resolveQuestion, SafeQuestion, verifyClaims } from '../../src/context/assessment.ts';
+import { ContextCollector, EvidenceFailure, provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
+import type { Collected, DenialReceipt, EvidenceBinding, EvidenceReader, Origin, SourceObservation } from '../../src/context/collection.ts';
+import { snapshotFiles } from '../../src/launcher/snapshot.ts';
+import type { ConnectionBroker } from '../../src/persistence/postgres.ts';
+import { EMPTY_SCRATCH, evaluate } from '../../src/reasoning/graph.ts';
+import { epoch, gogo, personal, productB, worker } from '../contracts/fixtures.ts';
+
+const head = 'a'.repeat(40);
+const base = 'b'.repeat(40);
+const at = '2026-11-19T00:00:00Z';
+const next = '2026-11-20T00:00:00Z';
+const now = Date.parse('2026-11-19T12:00:00Z');
+const path = { scope: gogo, goalId: 'context-goal' };
+const bPath = { ...path, scope: productB };
+const signal = new AbortController().signal;
+const authenticate = (target: GoalPath, subject = worker) => createTrustedAdapter(() => ({
+  version: 1, channel: 'worker', selectedPrincipal: { version: 1, subject, scope: target.scope, role: 'service' },
+  authenticatedActorId: subject.actorId, boundScope: target.scope, scopeEpoch: epoch, sessionId: 'context-worker',
+}))(undefined);
+const context = authenticate(path);
+const file: Origin = { kind: 'file', repositoryId: 'github-id-1', installationId: 'installation-1',
+  sourceRevision: head, locator: 'README.md' };
+
+function fixture(origin: Origin = file, bytes = Buffer.from('Revision proof. REF_PRIVATE_CANARY'), target = path) {
+  const ref = { evidenceId: 'artifact', revision: 1, digest: sha256(bytes) };
+  const evidence = { scope: target.scope, brain: 'brain', ref };
+  const binding: EvidenceBinding = { path: target, evidence, origin, adapterId: 'fixture', read: null, export: null };
+  const lineage = [{ scope: target.scope, brain: evidence.brain, documentId: 'private-document', documentRevision: 1,
+    documentAclRevision: 1, sourceId: 'private-source', sourceRevision: origin.sourceRevision, sourceAclRevision: 1,
+    documentDigest: ref.digest, sourceDigest: ref.digest }];
+  const observation: SourceObservation = { origin, collector: 'collector-private-canary', collectedAt: at, freshUntil: next,
+    corpusRevision: 'corpus-1', brainAclRevision: canonicalDigest(lineage), lineage, contentDigest: ref.digest };
+  const state = { reads: 0, observed: observation, bytes, allowed: true, fail: false, attempts: 0 };
+  const reader: EvidenceReader = {
+    observe: () => Promise.resolve(state.observed),
+    read: () => { state.reads++; return Promise.resolve(state.bytes); },
+  };
+  const receipts: DenialReceipt[] = [];
+  const broker: Pick<ConnectionBroker, 'run'> = {
+    run(_subject, _request, work) {
+      state.attempts++;
+      if (state.fail) throw new Error('private policy exception');
+      return work({ query: () => Promise.resolve({ rows: [{ allowed: state.allowed }], rowCount: 1 }) });
+    },
+  };
+  function collector(entries = [{ binding, reader }]) {
+    return new ContextCollector(broker, { read: 'reason-read', export: 'reason-export' }, registeredEvidence(entries),
+      receipt => receipts.push(receipt), () => now);
+  }
+  return { binding, evidence, observation, reader, receipts, state, collector };
+}
+
+const itemsOnly = (items: readonly Collected[]) => items;
+const failSink = () => assert.fail('unverified evidence reached the sink');
+
+void test('V1 #12 authorized file survives repo transfer only under a registered installation and immutable repo ID', async () => {
+  const { binding, evidence, state, collector } = fixture();
+  const api = collector();
+  assert.equal((await api.use(context, path, [evidence], 'selection', signal, itemsOnly))[0]?.provenance.origin.repositoryId,
+    'github-id-1');
+  const transfer = { ...file, installationId: 'new-installation' };
+  state.observed = { ...state.observed, origin: transfer };
+  await assert.rejects(api.use(context, path, [evidence], 'assembly', signal, failSink), /wrong_repository/);
+  const registeredTransfer = collector([{ binding: { ...binding, origin: transfer }, reader: {
+    observe: () => Promise.resolve(state.observed), read: () => Promise.resolve(state.bytes),
+  } }]);
+  assert.equal((await registeredTransfer.use(context, path, [evidence], 'assembly', signal, itemsOnly)).length, 1);
+  state.observed = { ...state.observed, origin: { ...transfer, repositoryId: 'new-impostor-id' } };
+  await assert.rejects(registeredTransfer.use(context, path, [evidence], 'citation', signal, failSink), /wrong_repository/);
+});
+
+void test('current CI requires exact PR head, base, run ID and attempt', async () => {
+  const ci: Origin = { kind: 'ci', repositoryId: 'repo', installationId: 'install', sourceRevision: 'report-1', locator: 'ci/7',
+    pullRequest: 9, head, base, runId: '7', runAttempt: 3, runHead: head, runBase: base };
+  const { evidence, state, collector } = fixture(ci);
+  const api = collector();
+  await api.use(context, path, [evidence], 'assembly', signal, itemsOnly);
+  for (const change of [{ head: base }, { base: head }, { runId: '8' }, { runAttempt: 2 }, { runBase: head }, { runHead: base }]) {
+    state.observed = { ...state.observed, origin: { ...ci, ...change } };
+    await assert.rejects(api.use(context, path, [evidence], 'export', signal, failSink), /stale_ci/);
+  }
+  state.observed = { ...state.observed, origin: ci, freshUntil: at };
+  await assert.rejects(api.use(context, path, [evidence], 'citation', signal, failSink), /stale_evidence/);
+});
+
+void test('file movement during a read retries once and records safe uncertainty', async () => {
+  const f = fixture();
+  let observed = 0;
+  const api = f.collector([{ binding: f.binding, reader: {
+    ...f.reader, observe: () => Promise.resolve({ ...f.observation, corpusRevision: 'epoch-' + ++observed }),
+  } }]);
+  await assert.rejects(api.use(context, path, [f.evidence], 'assembly', signal, failSink), /source_changed/);
+  assert.equal(f.state.reads, 2);
+  assert.deepEqual(f.receipts, [{ stage: 'assembly', code: 'source_changed', attempts: 2,
+    requestDigest: canonicalDigest({ path, refs: [f.evidence], subject: context.principal.subject }), disposition: 'reinvestigate' }]);
+});
+
+void test('hash mismatch and invented references never pass collection, snapshot assembly or reasoning', async () => {
+  const f = fixture();
+  const api = f.collector();
+  const collected = await api.use(context, path, [f.evidence], 'selection', signal, itemsOnly);
+  const snapshot = { repositoryId: 'github-id-1', commit: head, files: [{ path: 'README.md', digest: f.evidence.ref.digest }] };
+  assert.equal(snapshotFiles(snapshot, collected).length, 1);
+  assert.throws(() => snapshotFiles({ ...snapshot, files: [{ ...snapshot.files[0]!, path: 'other.md' }] }, collected), /missing_evidence/);
+  f.state.bytes = Buffer.from('different bytes');
+  await assert.rejects(api.use(context, path, [f.evidence], 'export', signal, failSink), /artifact_digest_mismatch/);
+  const invented = { ...f.evidence.ref, evidenceId: 'invented' };
+  await assert.rejects(api.use(context, path, [{ ...f.evidence, ref: invented }], 'citation', signal, failSink), /missing_evidence/);
+  assert.throws(() => evaluate({ role: 'investigator', allowed: [f.evidence.ref], evidence: collected,
+    scratch: EMPTY_SCRATCH, epoch, recipient: () => worker },
+  { kind: 'proposal', summary: 'Advisory', citations: [invented], claims: [] }), /unverified_reasoning_citation/);
+});
+
+void test('policy and GitHub faults retry within budget and produce recovery receipts', async () => {
+  const f = fixture();
+  f.state.fail = true;
+  await assert.rejects(f.collector().use(context, path, [f.evidence], 'selection', signal, failSink), /policy_unavailable/);
+  assert.equal(f.state.attempts, 2);
+  f.state.fail = false;
+  const unavailable = f.collector([{ binding: f.binding, reader: {
+    ...f.reader, observe: () => Promise.reject(new EvidenceFailure('github_unavailable')),
+  } }]);
+  await assert.rejects(unavailable.use(context, path, [f.evidence], 'assembly', signal, failSink), /github_unavailable/);
+  assert.deepEqual(f.receipts.map(({ code, attempts, disposition }) => [code, attempts, disposition]),
+    [['policy_unavailable', 2, 'recovery'], ['github_unavailable', 2, 'recovery']]);
+  assert.doesNotMatch(JSON.stringify(f.receipts), /private policy exception|README|collector|CANARY/);
+});
+
+void test('cache keys isolate principal, Brain, corpus and product and recheck denial before use', async () => {
+  const f = fixture();
+  const b = fixture({ ...file, repositoryId: 'product-b-id', installationId: 'product-b-install' }, f.state.bytes, bPath);
+  const api = f.collector([{ binding: f.binding, reader: f.reader }, { binding: b.binding, reader: b.reader }]);
+  const read = (actor = context) => api.use(actor, path, [f.evidence], 'citation', signal, itemsOnly);
+  await read();
+  await read();
+  assert.equal(f.state.reads, 1);
+  await read(authenticate(path, { actorId: 'other', principalId: 'other' }));
+  assert.equal(f.state.reads, 2);
+  f.state.observed = { ...f.state.observed, corpusRevision: 'corpus-2' };
+  await read();
+  assert.equal(f.state.reads, 3);
+  await assert.rejects(api.use(authenticate(bPath), bPath, [f.evidence], 'citation', signal, failSink), /evidence_denied/);
+  const productBItem = (await api.use(authenticate(bPath), bPath, [b.evidence], 'citation', signal, itemsOnly))[0]!;
+  assert.equal(productBItem.provenance.origin.repositoryId, 'product-b-id');
+  await assert.rejects(api.use(context, path, [{ ...f.evidence, scope: personal }], 'export', signal, failSink), /evidence_denied/);
+  f.state.allowed = false;
+  await assert.rejects(read(), /evidence_denied/);
+  assert.equal(f.state.reads, 3);
+});
+
+function collected(origin: Origin, bytes: string): Collected {
+  const { evidence, observation } = fixture(origin, Buffer.from(bytes));
+  return { ref: evidence.ref, bytes: Buffer.from(bytes), provenance: {
+    ...observation, ref: evidence.ref, ownershipRoot: { version: 1, kind: 'organization', organizationId: gogo.organizationId }, brain: 'brain',
+  } };
+}
+
+void test('facts resolve to exact bytes and assumptions carry a validation method', () => {
+  const proof = collected(file, 'Tiếng Việt fact.');
+  const claims = [
+    { kind: 'verified_fact', statement: 'Tiếng Việt', citation: proof.ref, start: 0, end: Buffer.byteLength('Tiếng Việt') },
+    { kind: 'assumption', statement: 'Consumer may be compatible', validationMethod: 'Compare contract versions' },
+    { kind: 'material_unknown', statement: 'Unverified deployment target', validationMethod: 'Inspect the registered target' },
+  ];
+  assert.deepEqual(verifyClaims(claims, [proof]), claims);
+  assert.throws(() => verifyClaims([{ ...claims[0], statement: 'Invented fact' }], [proof]), /unverified_context_fact/);
+  assert.throws(() => verifyClaims([{ kind: 'assumption', statement: 'No method' }], [proof]));
+  const outcome = evaluate({ role: 'synthesis', allowed: [proof.ref], evidence: [proof], scratch: EMPTY_SCRATCH, epoch,
+    recipient: () => worker }, { kind: 'proposal', summary: 'Advisory', citations: [proof.ref], claims });
+  assert.equal(outcome.kind, 'wait');
+});
+
+void test('missing AC and conflicting producer/consumer versions block material context', () => {
+  const ac = collected({ kind: 'acceptance', locator: 'docs/ac-register.json', sourceRevision: head },
+    JSON.stringify({ issues: [{ checkboxes: [{ assertions: [{ id: '#8:AC.01' }] }] }] }));
+  const contract = (repositoryId: string, role: 'producer' | 'consumer', version: string) =>
+    collected({ kind: 'contract', locator: 'contract.json', sourceRevision: head, repositoryId, installationId: 'app' },
+      JSON.stringify({ contractId: 'places', role, version }));
+  const requirements = { acceptance: ['#8:AC.01', '#8:AC.02'], contracts: [{ contractId: 'places', producer: 'be', consumers: ['cms'] }] };
+  const items = [ac, contract('be', 'producer', 'v1'), contract('cms', 'consumer', 'v2')];
+  const unknowns = contextUnknowns(items, requirements);
+  assert.deepEqual(unknowns.map(item => [item.kind, item.statement]), [
+    ['material_unknown', 'Missing AC #8:AC.02'], ['material_unknown', 'Unresolved producer/consumer contract places'],
+  ]);
+  assert.deepEqual(contextUnknowns([ac, items[1]!, contract('cms', 'consumer', 'v1')],
+    { ...requirements, acceptance: ['#8:AC.01'] }), []);
+});
+
+void test('decision search precedes a bound clarification; V1 injected questions regenerate and safe wording survives', () => {
+  const origin: Origin = { kind: 'decision', locator: 'private-decisions.json', sourceRevision: 'decision-log-1' };
+  const absent = collected(origin, '{"decisionIds":[]}');
+  const present = collected(origin, '{"decisionIds":["retention"]}');
+  const safe = { questionId: 'retention', wording: '  Chọn thời hạn? ', options: [{ optionId: 'short', wording: ' 30 ngày ' }] };
+  const regenerated = { ...safe, wording: 'Which retention period should this product use?' };
+  const need = { recipient: worker, decisionId: 'retention', regenerated, search: [{ scope: gogo, brain: 'brain', ref: absent.ref }] };
+  assert.deepEqual(resolveQuestion(safe, need, [absent]), safe);
+  for (const wording of ['x'.repeat(701), 'line\nnext', 'hidden\u202e text', 'https://example.test', 'www.example.test',
+    'Ask @owner', '/goal-approve', 'git push origin main', 'echo ok && echo more', '${value}']) {
+    assert.equal(SafeQuestion.safeParse({ ...safe, wording }).success, false);
+    assert.deepEqual(resolveQuestion({ ...safe, wording }, need, [absent]), regenerated);
+  }
+  assert.equal(SafeQuestion.safeParse({ ...safe, wording: 'x'.repeat(700) }).success, true);
+  assert.deepEqual(resolveQuestion({ ...safe, options: [{ optionId: 'short', wording: '@owner' }] }, need, [absent]), regenerated);
+  assert.equal(resolveQuestion(safe, { ...need, search: [{ ...need.search[0]!, ref: present.ref }] }, [present]), null);
+  assert.equal(resolveQuestion(safe, need, []), null);
+  const reply = { kind: 'question', question: safe, citations: [absent.ref] };
+  const graph = { role: 'investigator' as const, allowed: [absent.ref], scratch: EMPTY_SCRATCH, epoch, recipient: () => worker };
+  assert.throws(() => evaluate(graph, reply), /unbound_context_question/);
+  assert.deepEqual(evaluate({ ...graph, question: safe }, reply), { kind: 'question', reply, scratch: EMPTY_SCRATCH });
+});
+
+void test('safe provenance manifest exposes only refs, fingerprints, kinds and times', async () => {
+  const f = fixture({ ...file, locator: 'PRIVATE_LOCATOR_CANARY' });
+  const manifest = await f.collector().use(context, path, [f.evidence], 'citation', signal, provenanceManifest);
+  assert.deepEqual(Object.keys(manifest[0]!).sort(), ['collectedAt', 'freshUntil', 'kind', 'provenanceDigest', 'ref']);
+  assert.doesNotMatch(JSON.stringify(manifest), /CANARY|private-document|private-source|github-id-1/);
+});
+
+void test('the reasoning clarification entry point searches as the current principal and cannot turn an outage into an Owner question', async () => {
+  const origin: Origin = { kind: 'decision', locator: 'decision-log', sourceRevision: 'log-1' };
+  const f = fixture(origin, Buffer.from('{"decisionIds":[]}'));
+  const api = f.collector();
+  const question = { questionId: 'release-target', wording: '  Which release target?  ', options: [] };
+  const reply = { kind: 'question', question, citations: [f.evidence.ref] };
+  const need = { recipient: worker, decisionId: question.questionId, search: [f.evidence], regenerated: question };
+  const inputs = { path, context, collector: api, signal, decision: () => Promise.resolve(need), owner: () => Promise.resolve(worker) };
+
+  const accepted = await authorizeClarification(reply, inputs);
+  assert.deepEqual(accepted?.question, question);
+  assert.deepEqual(accepted?.binding.search, need.search);
+  assert.equal(await authorizeClarification(reply, { ...inputs,
+    owner: () => Promise.resolve({ actorId: 'other', principalId: 'other' }) }), null);
+  f.state.fail = true;
+  await assert.rejects(authorizeClarification(reply, inputs), /policy_unavailable/);
+  assert.deepEqual(f.receipts.map(receipt => receipt.disposition), ['recovery']);
+});

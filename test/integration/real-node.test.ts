@@ -15,6 +15,8 @@ import type { Brain, Document, Source } from '../../src/contracts/expansion.ts';
 import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import { dockerClient, DockerLauncher } from '../../src/launcher/docker.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
+import { ArtifactEvidenceReader } from '../../src/context/artifacts.ts';
+import { ContextCollector, registeredEvidence } from '../../src/context/collection.ts';
 import { createReasoningActivity } from '../../src/reasoning/activity.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
 import { Checkpoint, LaunchArguments, parseTurn, ReasoningStore } from '../../src/reasoning/store.ts';
@@ -79,31 +81,31 @@ const liveToolGrant = { ...workerGrant, kind: 'direct', expiresAt: future } as c
 const grants = { ...grantAuthority([liveOwnerGrant, liveToolGrant]), denyWatermark: 0, replayedDenyWatermark: 0 };
 const digests = { effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash };
 
-async function seedEvidence(admin: ConnectionPool, content: Buffer, encryption: ArtifactEncryption) {
+async function seedEvidence(admin: ConnectionPool, content: Buffer, commit: string, encryption: ArtifactEncryption) {
   const brain: Brain = { version: 1, kind: 'product', scope: gogo, brainId: 'gogo-sample',
     ownerPrincipalId: worker.principalId, keyId: 'sample-key' };
   const ref = { evidenceId: 'sample-readme', revision: 1, digest: sha256(content) };
-  const source: Source = { version: 1, scope: gogo, brainId: brain.brainId, sourceId: 'repo-readme', sourceRevision: 'sample-1',
+  const source: Source = { version: 1, scope: gogo, brainId: brain.brainId, sourceId: 'repo-readme', sourceRevision: commit,
     aclRevision: 1, collectorPrincipalId: worker.principalId, observedAt: early, digest: ref.digest };
   const doc: Document = { version: 1, scope: gogo, brainId: brain.brainId, documentId: 'readme', classification: 'private',
     digest: ref.digest, source, freshUntil: future };
   await provision(admin, async sql => {
     const keys = [scopeKey(gogo), brain.brainId];
-    await sql.query(`UPDATE v2.memberships SET purposes=ARRAY['command','jobs','dispatch','reason-export'],
+    await sql.query(`UPDATE v2.memberships SET purposes=ARRAY['command','jobs','dispatch','reason-export','reason-read'],
       privileges=ARRAY['read','export','goal_read','command','jobs','dispatch','finance']
       WHERE scope_id=$1 AND principal_id=$2`, [keys[0], worker.principalId]);
     await sql.query('INSERT INTO v2.brains (scope_id,brain_id,owner_id,key_id,body) VALUES ($1,$2,$3,$4,$5)',
       [...keys, brain.ownerPrincipalId, brain.keyId, brain]);
-    await sql.query("INSERT INTO v2.sources VALUES ($1,$2,'repo-readme','sample-1',1,$3)", [...keys, source]);
+    await sql.query("INSERT INTO v2.sources VALUES ($1,$2,'repo-readme',$3,1,$4)", [...keys, commit, source]);
     await sql.query(`INSERT INTO v2.documents
       (scope_id,brain_id,document_id,source_id,source_revision,source_acl_revision,acl_revision,expires_at,body,document_revision)
-      VALUES ($1,$2,'readme','repo-readme','sample-1',1,1,$3,$4,1)`, [...keys, future, doc]);
+      VALUES ($1,$2,'readme','repo-readme',$3,1,1,$4,$5,1)`, [...keys, commit, future, doc]);
     await sql.query("INSERT INTO v2.source_acl VALUES ($1,$2,'repo-readme',$1,$3,$4,1,true)", [...keys, worker.principalId, worker.actorId]);
     await sql.query("INSERT INTO v2.document_acl VALUES ($1,$2,'readme',$1,$3,$4,1,true)", [...keys, worker.principalId, worker.actorId]);
     const ciphertext = await encryption.seal(brain.keyId, content, { scope: gogo, brainId: brain.brainId, reference: ref });
     await sql.query("INSERT INTO v2.artifacts VALUES ($1,$2,'sample-readme',1,$3,$4,$5)", [...keys, ref.digest, ciphertext, brain.keyId]);
-    await sql.query("INSERT INTO v2.artifact_documents VALUES ($1,$2,'sample-readme',1,$1,$2,'readme','sample-1',$3,1)",
-      [...keys, ref.digest]);
+    await sql.query("INSERT INTO v2.artifact_documents VALUES ($1,$2,'sample-readme',1,$1,$2,'readme',$3,$4,1)",
+      [...keys, commit, ref.digest]);
     await storeGrant(sql, liveToolGrant, ownerContext);
   });
   return { scope: gogo, brain: brain.brainId, ref };
@@ -159,9 +161,14 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
       await seedFixture(topology.admin);
       const encryptionKey = randomBytes(32);
       const encryption = new ArtifactEncryption(() => Promise.resolve(encryptionKey));
-      const input = await seedEvidence(topology.admin, readme, encryption);
+      const input = await seedEvidence(topology.admin, readme, commit, encryption);
       const { broker } = dependencies(pool);
-      const store = new ReasoningStore(broker, workerContext, encryption.open.bind(encryption), 'reason-export');
+      const collector = new ContextCollector(broker, { read: 'reason-read', export: 'reason-export' }, registeredEvidence([{
+        binding: { path, evidence: input, origin: { kind: 'file', repositoryId: 'example-repo',
+          installationId: 'dev-fixture', sourceRevision: commit, locator: 'README.md' }, adapterId: 'pg-artifact', read: null, export: null },
+        reader: new ArtifactEvidenceReader(encryption.open.bind(encryption)),
+      }]), receipt => t.diagnostic(JSON.stringify(receipt)));
+      const store = new ReasoningStore(broker, workerContext, collector);
       const commands = new Commands(broker, {
         resolveDecision: (_context, _id, live) => Promise.resolve({
           ...decisionAuthority(live, { ...callback(live), expiresAt: future }), grants,
@@ -188,7 +195,7 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
           fixRoundId: fixture.recordedIntent.fixRoundId },
       } });
       const reason = await createReasoningActivity({
-        store, broker, slots, launcher, root, window: before.window, repo: () => Promise.resolve(repo),
+        store, broker, slots, launcher, root, window: before.window, requirements: () => Promise.resolve({ acceptance: [], contracts: [] }),
         resolveEffect: () => Promise.resolve({ currentRepositoryRevision: git(['rev-parse', 'HEAD^{commit}']).toString().trim(), currentRisk: 'low',
           grants, budgetAuthorized: !watchdog.signal.aborted }),
         resolvePlanDigests: () => Promise.resolve(digests),

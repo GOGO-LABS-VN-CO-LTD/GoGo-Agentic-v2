@@ -1,0 +1,133 @@
+import { z } from 'zod';
+import { canonicalDigest } from '../contracts/digests.ts';
+import { QuestionSchema } from '../contracts/domain.ts';
+import type { Question } from '../contracts/domain.ts';
+import { EvidenceRefSchema, id, revision, SubjectSchema, text } from '../contracts/scope.ts';
+import type { TenantContext } from '../contracts/identity.ts';
+import type { GoalPath, Subject } from '../contracts/scope.ts';
+import type { Collected, ContextCollector } from './collection.ts';
+import { EvidenceFailure, provenanceManifest, ScopedEvidence } from './collection.ts';
+
+export const MaterialUnknown = z.strictObject({ kind: z.literal('material_unknown'), statement: text, validationMethod: text });
+const Claim = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('verified_fact'), statement: text, citation: EvidenceRefSchema,
+    start: revision, end: revision }),
+  z.strictObject({ kind: z.literal('assumption'), statement: text, validationMethod: text }),
+  MaterialUnknown,
+]);
+export const Claims = z.array(Claim).max(32);
+const decode = (bytes: Uint8Array) => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+const parseBytes = (item: Collected): unknown => JSON.parse(decode(item.bytes));
+
+export function verifyClaims(raw: unknown, evidence: readonly Collected[]) {
+  const claims = Claims.parse(raw);
+  const sources = new Map(evidence.map(item => [canonicalDigest(item.ref), item]));
+  if (sources.size !== evidence.length) throw new Error('ambiguous_reasoning_evidence');
+  for (const claim of claims) {
+    if (claim.kind !== 'verified_fact') continue;
+    const source = sources.get(canonicalDigest(claim.citation));
+    if (!source || claim.end <= claim.start || claim.end > source.bytes.byteLength
+      || decode(source.bytes.subarray(claim.start, claim.end)) !== claim.statement) throw new Error('unverified_context_fact');
+  }
+  return claims;
+}
+
+const AcId = z.string().min(1).max(180);
+const Register = z.object({ issues: z.array(z.object({ checkboxes: z.array(z.object({
+  assertions: z.array(z.object({ id: AcId })),
+})) })) });
+const Contract = z.strictObject({
+  contractId: id, version: id, role: z.enum(['producer', 'consumer']),
+});
+export const ContextRequirements = z.strictObject({
+  acceptance: z.array(AcId).max(128),
+  contracts: z.array(z.strictObject({ contractId: id, producer: id, consumers: z.array(id).min(1).max(16) })).max(32),
+});
+export type ContextRequirements = z.infer<typeof ContextRequirements>;
+
+export function contextUnknowns(evidence: readonly Collected[], raw: ContextRequirements) {
+  const requirements = ContextRequirements.parse(raw);
+  const acceptance = new Set(evidence.filter(item => item.provenance.origin.kind === 'acceptance').flatMap(item =>
+    Register.parse(parseBytes(item)).issues.flatMap(issue => issue.checkboxes.flatMap(box => box.assertions.map(assertion => assertion.id)))));
+  const contracts = evidence.filter(item => item.provenance.origin.kind === 'contract').map(item => ({
+    ...Contract.parse(parseBytes(item)),
+    repositoryId: 'repositoryId' in item.provenance.origin ? item.provenance.origin.repositoryId : undefined,
+  }));
+  const unknowns: z.infer<typeof MaterialUnknown>[] = [];
+  for (const assertion of requirements.acceptance) {
+    if (!acceptance.has(assertion)) unknowns.push({ kind: 'material_unknown', statement: `Missing AC ${assertion}`,
+      validationMethod: 'Collect the applicable acceptance register at its approved revision.' });
+  }
+  for (const { contractId, producer, consumers } of requirements.contracts) {
+    const relevant = contracts.filter(contract => contract.contractId === contractId);
+    const owner = relevant.filter(contract => contract.role === 'producer' && contract.repositoryId === producer);
+    if (owner.length !== 1 || consumers.some(repositoryId =>
+      relevant.filter(contract => contract.role === 'consumer' && contract.repositoryId === repositoryId).length !== 1)
+      || new Set(relevant.map(contract => contract.version)).size !== 1) {
+      unknowns.push({ kind: 'material_unknown', statement: `Unresolved producer/consumer contract ${contractId}`,
+        validationMethod: 'Recollect producer and consumer version evidence from their bound repositories.' });
+    }
+  }
+  return unknowns;
+}
+
+// V1 #12 / #125 question parity. Validate the original strings without rewriting them.
+const control = /[\p{Cc}\p{Cf}]/u;
+const urlOrMention = /(?:\b(?:[a-z][a-z\d+.-]*:\/\/|https?:|ftp:|mailto:|www\.|t\.me\/)|@[\p{L}\p{N}_]|\/goal-)/iu;
+const shell = /(?:`|\$\(|\$\{|&&|\|\||[<>|;]|\b(?:bash|zsh|sh|cmd|powershell)\s+-|\b(?:sudo|curl|wget|rm|chmod|chown|eval|exec|npx)\s+\S|\b(?:git|npm|pnpm|docker)\s+(?:-|add\b|build\b|checkout\b|clone\b|commit\b|exec\b|fetch\b|install\b|pull\b|push\b|reset\b|run\b|status\b)|\b(?:cat|cp|mv)\s+[~/.-])/iu;
+function safeText(value: string) {
+  return value.length <= 700 && value.trim().length > 0 && !control.test(value)
+    && !urlOrMention.test(value) && !shell.test(value);
+}
+export const SafeQuestion = QuestionSchema.refine(question =>
+  [question.wording, ...question.options.map(option => option.wording)].every(safeText), 'unsafe_context_question');
+
+const Decisions = z.strictObject({ decisionIds: z.array(id).max(1024) });
+export const DecisionNeed = z.strictObject({
+  recipient: SubjectSchema, decisionId: id, search: z.array(ScopedEvidence).min(1).max(32),
+  // The trusted product binding supplies one safe regeneration for this material input.
+  regenerated: SafeQuestion,
+});
+export type DecisionNeed = z.infer<typeof DecisionNeed>;
+
+export function resolveQuestion(raw: unknown, input: DecisionNeed, decisions: readonly Collected[]): Question | null {
+  const need = DecisionNeed.parse(input);
+  const original = AskFor.safeParse(raw);
+  if (!original.success || original.data.questionId !== need.decisionId || need.regenerated.questionId !== need.decisionId) return null;
+  const expected = new Set(need.search.map(item => canonicalDigest(item.ref)));
+  if (expected.size !== decisions.length || decisions.some(item =>
+    item.provenance.origin.kind !== 'decision' || !expected.delete(canonicalDigest(item.ref)))) return null;
+  if (decisions.some(item => Decisions.parse(parseBytes(item)).decisionIds.includes(need.decisionId))) return null;
+  const validated = SafeQuestion.safeParse(raw);
+  return validated.success ? validated.data : need.regenerated;
+}
+
+const AskFor = z.object({ questionId: id });
+const Candidate = z.looseObject({ kind: z.literal('question'), question: AskFor });
+
+export async function authorizeClarification(raw: unknown, authority: {
+  context: TenantContext; path: GoalPath; collector: ContextCollector; signal: AbortSignal;
+  owner(): Promise<Subject>;
+  decision(questionId: string): Promise<DecisionNeed | undefined>;
+}) {
+  const candidate = Candidate.safeParse(raw);
+  if (!candidate.success) return null;
+  const { context, path, collector, signal } = authority;
+  signal.throwIfAborted();
+  const need = DecisionNeed.safeParse(await authority.decision(candidate.data.question.questionId)
+    .catch(() => { throw new EvidenceFailure('policy_unavailable'); }));
+  if (!need.success) return null;
+  const owner = await authority.owner().catch(() => { throw new EvidenceFailure('policy_unavailable'); });
+  if (canonicalDigest(need.data.recipient) !== canonicalDigest(owner)) return null;
+  const { recipient, search } = need.data;
+  await collector.use(context, path, search, 'selection', signal, () => undefined);
+  return collector.use(context, path, search, 'assembly', signal, decisions => {
+    // The discriminator parse only identifies the decision. Validate the original question itself.
+    const source = z.object({ question: z.unknown() }).parse(raw);
+    const question = resolveQuestion(source.question, need.data, decisions);
+    return question ? {
+      question, reply: { ...candidate.data, question },
+      binding: { recipient, search, manifestDigest: canonicalDigest(provenanceManifest(decisions)) },
+    } : null;
+  });
+}

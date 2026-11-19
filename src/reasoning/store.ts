@@ -3,12 +3,13 @@ import { canonicalDigest } from '../contracts/digests.ts';
 import { ActionIntentSchema, DeliveryAttemptSchema } from '../contracts/domain.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
-import { deny, EvidenceRefSchema, GoalPathSchema, id, revision, sameGoal, sameRun, ScopeSchema } from '../contracts/scope.ts';
+import { deny, digest, EvidenceRefSchema, GoalPathSchema, id, revision, sameGoal, sameRun, SubjectSchema } from '../contracts/scope.ts';
 import type { EvidenceRef, GoalPath } from '../contracts/scope.ts';
 import { UsageInvocationSchema } from '../contracts/usage.ts';
 import type { UsageSettlement } from '../contracts/usage.ts';
-import { readArtifact } from '../persistence/brain.ts';
-import type { ArtifactDecryptor } from '../persistence/brain.ts';
+import { Manifest, provenanceManifest, ScopedEvidence } from '../context/collection.ts';
+import type { Collected, ContextCollector } from '../context/collection.ts';
+import { snapshotFiles } from '../launcher/snapshot.ts';
 import { goalKey, loadPlan, lockGoal } from '../persistence/commands.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 import { appendUsage } from '../persistence/usage.ts';
@@ -17,11 +18,11 @@ import { GRAPH_VERSION, Outcome } from './graph.ts';
 import { CliReceipt } from './receipt.ts';
 import { Role, ROUTES } from './routes.ts';
 
-export const ScopedEvidence = z.strictObject({ scope: ScopeSchema, brain: id, ref: EvidenceRefSchema });
 export const LaunchArguments = z.strictObject({
   role: Role, snapshot: snapshotSpec, input: ScopedEvidence, evidence: z.array(ScopedEvidence).max(31),
   grantEpoch: revision, previous: EvidenceRefSchema.nullable(),
-});
+}).refine(args => new Set([args.input, ...args.evidence].map(item => canonicalDigest(item.ref))).size === args.evidence.length + 1,
+  'ambiguous_reasoning_evidence');
 export type LaunchArguments = z.infer<typeof LaunchArguments>;
 const TurnRequest = z.strictObject({
   args: LaunchArguments, intent: ActionIntentSchema, attempt: DeliveryAttemptSchema,
@@ -43,6 +44,8 @@ export type TurnRequest = z.infer<typeof TurnRequest>;
 export const Checkpoint = z.strictObject({
   version: z.literal(1), graph: z.literal(GRAPH_VERSION), path: GoalPathSchema, sequence: revision,
   args: LaunchArguments, invocation: id, outcome: Outcome, receipt: CliReceipt.nullable(),
+  manifest: Manifest.optional(),
+  clarification: z.strictObject({ recipient: SubjectSchema, search: z.array(ScopedEvidence).min(1).max(32), manifestDigest: digest }).optional(),
 });
 export type Checkpoint = z.infer<typeof Checkpoint>;
 export const Observation = z.strictObject({ outcome: Outcome, receipt: CliReceipt });
@@ -51,21 +54,43 @@ const request = { purpose: 'command', action: 'read' } as const;
 type Stage = 'prepared' | 'observed' | 'checkpoint';
 
 export class ReasoningStore {
-  constructor(private readonly db: ConnectionBroker, readonly context: TenantContext, private readonly decrypt: ArtifactDecryptor,
-    private readonly exportPurpose: string) {}
+  constructor(private readonly db: ConnectionBroker, readonly context: TenantContext, readonly collector: ContextCollector) {}
 
-  async evidence(path: GoalPath, args: LaunchArguments) {
-    requireContext(this.context, path.scope, this.context.scopeEpoch);
-    return this.db.run(this.context, { purpose: this.exportPurpose, action: 'export' }, async sql => {
-      const refs = [args.input, ...args.evidence];
-      return Promise.all(refs.map(async item => {
-        // The product launcher has no Personal export route. Company content still
-        // requires the G1 purpose-scoped export and lineage grants.
-        if (item.scope.kind === 'personal_domain') return deny('personal_reasoning_export_unavailable');
-        const data = await readArtifact(sql, item.scope, item.brain, item.ref, this.decrypt);
-        if (data.byteLength > 24 * 1024) return deny('reasoning_evidence_too_large');
-        return { ref: item.ref, text: new TextDecoder('utf-8', { fatal: true }).decode(data) };
-      }));
+  evidence<T>(path: GoalPath, args: LaunchArguments, stage: 'selection' | 'assembly' | 'export' | 'citation', signal: AbortSignal,
+    consume: (evidence: readonly Collected[], signal: AbortSignal) => T | Promise<T>) {
+    return this.collector.use(this.context, path, [args.input, ...args.evidence], stage, signal, (evidence, lifetime) => {
+      snapshotFiles(args.snapshot, evidence);
+      return consume(evidence, lifetime);
+    });
+  }
+
+  async displayCheckpoint<T>(viewer: TenantContext, path: GoalPath, ref: EvidenceRef, signal: AbortSignal,
+    display: (outcome: Outcome, citations: readonly Collected[], signal: AbortSignal) => T | Promise<T>) {
+    const record = await this.#readCheckpoint(path, ref, viewer);
+    if (record.outcome.kind === 'question' && (!record.clarification || canonicalDigest(record.clarification.recipient)
+        !== canonicalDigest(viewer.principal.subject))) return deny('unbound_context_question');
+    const cited = record.outcome.kind === 'wait' ? [] : record.outcome.reply.citations;
+    const refs = new Set(cited.map(canonicalDigest));
+    const items = [record.args.input, ...record.args.evidence].filter(item => refs.has(canonicalDigest(item.ref)));
+    if (items.length !== refs.size) return deny('unverified_reasoning_citation');
+    // Recheck all sources that conditioned the output, including the prior-decision search.
+    const count = record.args.evidence.length + 1;
+    return this.collector.use(viewer, path, [record.args.input, ...record.args.evidence, ...(record.clarification?.search ?? [])],
+      'citation', signal, (evidence, lifetime) => {
+        const current = evidence.slice(0, count);
+        if (!record.manifest || canonicalDigest(provenanceManifest(current)) !== canonicalDigest(record.manifest)
+          || (record.clarification && canonicalDigest(provenanceManifest(evidence.slice(count))) !== record.clarification.manifestDigest)) {
+          return deny('reasoning_evidence_changed');
+        }
+        return display(record.outcome, current.filter(item => refs.has(canonicalDigest(item.ref))), lifetime);
+      });
+  }
+
+  owner(path: GoalPath) {
+    return this.db.run(this.context, request, async sql => {
+      const row = (await sql.query('SELECT owner_actor,owner_id FROM v2.goals WHERE scope_id=$1 AND goal_id=$2',
+        [...goalKey(path)])).rows[0];
+      return SubjectSchema.parse({ actorId: row?.owner_actor, principalId: row?.owner_id });
     });
   }
 
@@ -157,8 +182,13 @@ export class ReasoningStore {
     });
   }
 
-  async readCheckpoint(path: GoalPath, ref: EvidenceRef) {
-    return this.db.run(this.context, request, async sql => {
+  readCheckpoint(path: GoalPath, ref: EvidenceRef) {
+    return this.#readCheckpoint(path, ref, this.context);
+  }
+
+  async #readCheckpoint(path: GoalPath, ref: EvidenceRef, context: TenantContext) {
+    requireContext(context, path.scope, context.scopeEpoch);
+    return this.db.run(context, request, async sql => {
       const sequence = EvidenceRefSchema.parse(ref).revision;
       const record = Checkpoint.safeParse(await this.#read(sql, path, sequence, 'checkpoint'));
       const source = (await sql.query(`SELECT 1 FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND sequence>$3

@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
-import { QuestionSchema } from '../contracts/domain.ts';
+import type { Question } from '../contracts/domain.ts';
+import { Claims, MaterialUnknown, SafeQuestion, verifyClaims } from '../context/assessment.ts';
+import type { Collected } from '../context/collection.ts';
 import { deny, digest, EvidenceRefSchema, id, revision, SubjectSchema } from '../contracts/scope.ts';
 import { Role } from './routes.ts';
 import type { Role as ReasoningRole } from './routes.ts';
@@ -8,10 +10,10 @@ import type { Role as ReasoningRole } from './routes.ts';
 export const GRAPH_VERSION = 'reasoning-v1';
 export const MAX_CORRECTIONS = 2;
 const citations = z.array(EvidenceRefSchema).min(1).max(32);
-const proposal = { citations, summary: z.string().trim().min(1).max(3000) };
+const proposal = { citations, summary: z.string().trim().min(1).max(3000), claims: Claims.optional() };
 export const Reply = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('proposal'), ...proposal }),
-  z.strictObject({ kind: z.literal('question'), citations, question: QuestionSchema }),
+  z.strictObject({ kind: z.literal('question'), citations, question: SafeQuestion }),
   z.strictObject({ kind: z.literal('objection'), ...proposal }),
   z.strictObject({ kind: z.literal('cleared'), ...proposal, objection: digest.nullable() }),
 ]);
@@ -29,11 +31,12 @@ export const Outcome = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('complete'), reply: Reply, scratch: Scratch }),
   z.strictObject({ kind: z.literal('question'), reply: Reply, scratch: Scratch }),
   z.strictObject({ kind: z.literal('handoff'), reply: Reply, scratch: Scratch, next: Role, recipient: SubjectSchema, epoch: revision }),
-  z.strictObject({ kind: z.literal('wait'), code: id, scratch: Scratch }),
+  z.strictObject({ kind: z.literal('wait'), code: id, scratch: Scratch, unknowns: z.array(MaterialUnknown).max(160).optional() }),
 ]);
 export type Outcome = z.infer<typeof Outcome>;
 type Input = {
   role: ReasoningRole; allowed: readonly z.infer<typeof EvidenceRefSchema>[]; scratch: Scratch;
+  evidence?: readonly Collected[]; question?: Question;
   epoch: number; recipient(role: ReasoningRole): z.infer<typeof SubjectSchema>;
 };
 
@@ -42,7 +45,20 @@ export function evaluate(input: Input, raw: unknown): Outcome {
   const evidence = new Set(input.allowed.map(canonicalDigest));
   if (!reply.citations.every(ref => evidence.has(canonicalDigest(ref)))) return deny('unverified_reasoning_citation');
   const { role, scratch, epoch } = input;
-  if (reply.kind === 'question') return { kind: 'question', reply, scratch };
+  if (reply.kind === 'question') {
+    if (!input.question || canonicalDigest(input.question) !== canonicalDigest(reply.question)) return deny('unbound_context_question');
+    return { kind: 'question', reply, scratch };
+  }
+  if (input.evidence && !reply.claims) return deny('unclassified_reasoning_output');
+  if (reply.claims) {
+    verifyClaims(reply.claims, input.evidence ?? []);
+    const cited = new Set(reply.citations.map(canonicalDigest));
+    if (reply.claims.some(claim => claim.kind === 'verified_fact' && !cited.has(canonicalDigest(claim.citation)))) {
+      return deny('unverified_reasoning_citation');
+    }
+    const unknowns = reply.claims.filter(claim => claim.kind === 'material_unknown');
+    if (unknowns.length) return { kind: 'wait', code: 'context_material_unknown', scratch, unknowns };
+  }
   const handoff = (next: ReasoningRole, updated = scratch): Outcome =>
     ({ kind: 'handoff', reply, scratch: updated, next, recipient: input.recipient(next), epoch });
   if (role === 'challenger') {

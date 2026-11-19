@@ -7,6 +7,9 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { ArtifactEvidenceReader } from '../../src/context/artifacts.ts';
+import { ContextCollector, provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
+import type { DenialReceipt, EvidenceBinding } from '../../src/context/collection.ts';
 import { canonicalDigest, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { TenantContext, VerifiedSession } from '../../src/contracts/identity.ts';
@@ -219,6 +222,26 @@ async function seed(admin: ConnectionPool) {
   });
 }
 
+function contextFixture(broker: ConnectionBroker, path: GoalPath, scopes: Scope[]) {
+  const origin = { kind: 'source', locator: 'private-fixture', sourceRevision: 'rev-1' } as const;
+  const receipts: DenialReceipt[] = [];
+  const reader = new ArtifactEvidenceReader(encryption.open.bind(encryption));
+  const company = (action: 'read' | 'export') => ({
+    grant: { grantId: 'company-' + action, revision: 2, revokeEpoch: 4 },
+    kind: 'document' as const, resourceId: 'document',
+  });
+  const entries = scopes.map(scope => {
+    const binding: EvidenceBinding = {
+      path, evidence: { scope, brain: 'brain', ref: evidence }, origin, adapterId: 'pg-artifact',
+      read: scope === organization ? company('read') : null, export: scope === organization ? company('export') : null,
+    };
+    return { binding, reader };
+  });
+  const api = new ContextCollector(broker, { read: 'knowledge', export: 'knowledge' }, registeredEvidence(entries),
+    receipt => receipts.push(receipt));
+  return { api, receipts };
+}
+
 function initialOrder(target: GoalPath): Snapshot {
   return {
     goal: workflowKey(goal.environmentId, target), reasoningQueue: '', lineage: randomUUID(),
@@ -374,6 +397,40 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.deepEqual((await reserve()).rows, [{ allowed: true }]);
     assert.deepEqual((await reserve()).rows, [{ allowed: false }]);
     assert.deepEqual((await readWindow(contexts.gogo)).rows, [{ calls: 1 }]);
+  });
+
+  await t.test('V2-007 explicit Company document grant permits revisioned selection, assembly, export and citation', async () => {
+    const path = { scope: gogo, goalId: 'evidence-fixture' };
+    const { api } = contextFixture(broker, path, [organization]);
+    const item = { scope: organization, brain: 'brain', ref: evidence };
+    for (const stage of ['selection', 'assembly', 'export', 'citation'] as const) {
+      await api.use(contexts.gogo, path, [item], stage, t.signal, (items, signal) => {
+        signal.throwIfAborted();
+        const collected = items[0]!;
+        assert.deepEqual(collected.bytes, bytes);
+        assert.deepEqual(collected.provenance.ownershipRoot, organization);
+        assert.equal(collected.provenance.lineage[0]?.sourceAclRevision, 1);
+        assert.equal(collected.provenance.lineage[0]?.documentAclRevision, 1);
+        assert.doesNotMatch(JSON.stringify(provenanceManifest(items)), /private-fixture|synthetic artifact|company-admin/);
+      });
+    }
+    const unauthorized = { ...path, scope: productB };
+    const { api: isolated } = contextFixture(broker, unauthorized, [organization, productB]);
+    await assert.rejects(isolated.use(contexts.b, unauthorized, [item], 'export', t.signal,
+      () => assert.fail('Company grant was inherited')), /evidence_denied/);
+    await isolated.use(contexts.b, unauthorized, [{ ...item, scope: productB }], 'selection', t.signal,
+      items => assert.deepEqual(items[0]?.provenance.lineage[0]?.scope, productB));
+  });
+
+  await t.test('V2-007 Personal artifact and its lineage stay denied for a Company principal', async () => {
+    const path = { scope: gogo, goalId: 'evidence-fixture' };
+    const { api, receipts } = contextFixture(broker, path, [personal]);
+    await assert.rejects(api.use(contexts.gogo, path, [{ scope: personal, brain: 'brain', ref: evidence }],
+      'export', t.signal, () => assert.fail('Personal content escaped')), /evidence_denied/);
+    const query = () => broker.run(contexts.company, read, sql => sql.query(
+      'SELECT * FROM v2.artifact_documents WHERE scope_id=$1', [scopeKey(personal)]));
+    assert.equal((await query()).rowCount, 0);
+    assert.deepEqual(receipts.map(({ code, disposition }) => [code, disposition]), [['evidence_denied', 'abstain']]);
   });
 
   await t.test('PersonalRowInvisibleToCompanyAdminRole', async () => {
@@ -1418,8 +1475,20 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.equal((await journal.head()).sequence, 1);
   });
 
+  await t.test('V2-007 revoked Company read grant blocks citation despite a matching registered document', async () => {
+    const path = { scope: gogo, goalId: 'evidence-fixture' };
+    const { api, receipts } = contextFixture(broker, path, [organization]);
+    await assert.rejects(api.use(contexts.gogo, path, [{ scope: organization, brain: 'brain', ref: evidence }],
+      'citation', t.signal, () => assert.fail('revoked citation emitted')), /evidence_denied/);
+    assert.equal(receipts[0]?.stage, 'citation');
+  });
+
   await t.test('E-10 a terminated export cannot resume writing after grant revocation', async () => {
     const exportPool = pool('test', 'app', 1, 'e10-export');
+    const path = { scope: gogo, goalId: 'export-evidence' };
+    const item = { scope: organization, brain: 'brain', ref: evidence };
+    const { api: collector, receipts } = contextFixture(broker, path, [organization]);
+    await collector.use(contexts.gogo, path, [item], 'export', t.signal, items => assert.deepEqual(items[0]?.bytes, bytes));
     const api = new BrainQueries(new ConnectionBroker(exportPool, journal));
     const finished = latch();
     let aborted = false;
@@ -1451,6 +1520,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await within(finished.wait, 'paused writer never resumed');
     assert.equal(aborted, true);
     assert.deepEqual(emitted, []);
+    await assert.rejects(collector.use(contexts.gogo, path, [item], 'export', t.signal,
+      () => assert.fail('revoked cached export emitted')), /evidence_denied/);
+    assert.equal(receipts[0]?.stage, 'export');
     await new BrainQueries(broker).export(contexts.gogo, 'knowledge', organization, 'brain', () => Promise.resolve(true),
       () => assert.fail('revoked document emitted'));
   });

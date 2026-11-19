@@ -1,0 +1,179 @@
+import { z } from 'zod';
+import { requireEffect, EffectAuthoritySchema } from '../contracts/admission.ts';
+import type { EffectAuthority } from '../contracts/admission.ts';
+import { ActionIntentSchema, AgentExecutionSchema, ApprovalSchema, DeliveryAttemptSchema, LeaseSchema,
+  RiskSchema } from '../contracts/domain.ts';
+import type { ActionIntent, DeliveryAttempt } from '../contracts/domain.ts';
+import { canonicalDigest, canonicalize } from '../contracts/digests.ts';
+import { ToolManifestSchema } from '../contracts/expansion.ts';
+import { deny, EvidenceRefSchema, ExecutionIsolationSchema, sameRun } from '../contracts/scope.ts';
+import type { TenantContext } from '../contracts/identity.ts';
+import { requireContext } from '../contracts/identity.ts';
+import { RemoteObservationSchema, transitionAction } from '../contracts/transitions.ts';
+import { requireUsageRun, UsageInvocationSchema } from '../contracts/usage.ts';
+import type { ConnectionBroker, Sql } from './postgres.ts';
+import { assertControlGrant, databaseTime, goalKey, loadPlan, lockGoal, resolvePlanAuthority } from './commands.ts';
+import type { PlanState, ResolvePlanDigests } from './commands.ts';
+
+type Observation = Exclude<z.infer<typeof RemoteObservationSchema>, { kind: 'dispatch' }>;
+type DispatchObservation = Extract<Observation, { kind: 'single_match' | 'response_lost' }>;
+const attemptKey = (attempt: DeliveryAttempt) => [...goalKey(attempt.path), attempt.path.planId, attempt.path.taskId,
+  attempt.path.executionRunId, attempt.logicalActionId, attempt.deliveryAttemptId];
+
+type EffectFacts = Pick<EffectAuthority, 'currentRepositoryRevision' | 'currentRisk' | 'grants'> & { budgetAuthorized: boolean };
+// Trusted adapters validate the channel, concrete tool schema/destination and budget policy, and
+// resolve current repo state. Database facts are loaded under the Goal and denial locks below.
+export type ResolveEffect = (context: TenantContext, intent: ActionIntent, args: unknown, state: PlanState) => Promise<EffectFacts>;
+
+export class Effects {
+  constructor(private readonly broker: ConnectionBroker, private readonly resolve: ResolveEffect,
+    private readonly resolvePlanDigests: ResolvePlanDigests) {}
+
+  async dispatch(context: TenantContext, requested: ActionIntent, attemptInput: DeliveryAttempt, args: unknown,
+    invoke: (attempt: DeliveryAttempt) => Promise<DispatchObservation>): Promise<string> {
+    const intent = ActionIntentSchema.parse(requested);
+    const attempt = DeliveryAttemptSchema.parse(attemptInput);
+    requireContext(context, attempt.path.scope, context.scopeEpoch);
+    if (!sameRun(attempt.path, intent.path) || attempt.logicalActionId !== intent.logicalActionId) return deny('attempt_binding_mismatch');
+    const boundArgs: unknown = JSON.parse(canonicalize(1, args));
+    const keys = attemptKey(attempt);
+    const claim = await this.broker.run(context, { purpose: 'dispatch', action: 'read' }, async sql => {
+      const state = await this.#state(sql, context, intent);
+      const latest = await this.#latest(sql, attempt);
+      const expected = latest ? Number(latest.sequence) + 1 : 1;
+      if (expected !== attempt.sequence || (latest && latest.status !== 'absent')) return deny('effect_reconciliation_required');
+      const invocation = await this.#authorize(sql, context, intent, attempt, boundArgs, state, latest);
+      await sql.query(`INSERT INTO v2.delivery_attempts
+        (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,invocation_id,body)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [...keys, attempt.sequence, invocation, attempt]);
+      return { prior: latest, invocation };
+    });
+    // The attempt is durable now. A crash before or after invoke requires authoritative readback.
+    return this.broker.run(context, { purpose: 'dispatch', action: 'read' }, async sql => {
+      const state = await this.#state(sql, context, intent);
+      const latest = await this.#latest(sql, attempt);
+      if (latest?.attempt_id !== attempt.deliveryAttemptId || latest.status !== null) return deny('effect_reconciliation_required');
+      const invocation = await this.#authorize(sql, context, intent, attempt, boundArgs, state, claim.prior);
+      if (invocation !== claim.invocation) return deny('budget_reservation_unavailable');
+      let observation: DispatchObservation;
+      try { observation = await invoke(attempt); }
+      catch { observation = { kind: 'response_lost' }; }
+      return this.#receipt(sql, attempt, 'dispatched', observation, 1);
+    });
+  }
+
+  async reconcile(context: TenantContext, attemptInput: DeliveryAttempt,
+    readback: (attempt: DeliveryAttempt) => Promise<Observation>): Promise<string> {
+    const attempt = DeliveryAttemptSchema.parse(attemptInput);
+    requireContext(context, attempt.path.scope, context.scopeEpoch);
+    return this.broker.run(context, { purpose: 'dispatch', action: 'read' }, async sql => {
+      await lockGoal(sql, attempt.path);
+      const latest = await this.#latest(sql, attempt);
+      if (latest?.attempt_id !== attempt.deliveryAttemptId || canonicalDigest(latest.body) !== canonicalDigest(attempt)
+          || (latest.status !== null && latest.status !== 'unknown')) return deny('effect_reconciliation_required');
+      const observation = RemoteObservationSchema.parse(await readback(attempt));
+      if (observation.kind === 'dispatch' || observation.kind === 'response_lost') return deny('readback_unavailable');
+      if (latest.status === null) await this.#receipt(sql, attempt, 'dispatched', { kind: 'response_lost' }, 1);
+      return this.#receipt(sql, attempt, 'unknown', observation, 2);
+    });
+  }
+
+  async #state(sql: Sql, context: TenantContext, intent: ActionIntent) {
+    const head = await lockGoal(sql, intent.path);
+    if (!head.admission_open) return deny('current_owner_approval_required');
+    return loadPlan(sql, context, intent.path, head);
+  }
+
+  async #latest(sql: Sql, attempt: DeliveryAttempt) {
+    const result = await sql.query(`SELECT a.attempt_id, a.sequence, a.body, r.status, r.evidence_id, r.evidence_revision, r.evidence_digest
+      FROM v2.delivery_attempts a LEFT JOIN LATERAL (
+        SELECT status,evidence_id,evidence_revision,evidence_digest FROM v2.effect_receipts r
+        WHERE (r.scope_id,r.goal_id,r.plan_id,r.task_id,r.run_id,r.action_id,r.attempt_id) =
+          (a.scope_id,a.goal_id,a.plan_id,a.task_id,a.run_id,a.action_id,a.attempt_id)
+        ORDER BY r.sequence DESC LIMIT 1
+      ) r ON true
+      WHERE (a.scope_id,a.goal_id,a.plan_id,a.task_id,a.run_id,a.action_id) = ($1,$2,$3,$4,$5,$6)
+      ORDER BY a.sequence DESC LIMIT 1`, attemptKey(attempt).slice(0, 6));
+    return result.rows[0];
+  }
+
+  async #authorize(sql: Sql, context: TenantContext, intent: ActionIntent, attempt: DeliveryAttempt,
+    args: unknown, state: PlanState, prior: Record<string, unknown> | undefined) {
+    const keys = attemptKey(attempt).slice(0, 6);
+    const row = (await sql.query(`SELECT i.body AS intent,i.invocation_id,e.body AS execution,l.body AS lease,b.body AS isolation,
+      l.epoch AS lease_epoch,l.state AS lease_state,l.expires_at AS lease_expiry
+      FROM v2.action_intents i JOIN v2.executions e USING (scope_id,goal_id,plan_id,task_id,run_id)
+      JOIN v2.leases l ON (l.scope_id,l.goal_id,l.plan_id,l.task_id,l.run_id,l.lease_id) =
+        (i.scope_id,i.goal_id,i.plan_id,i.task_id,i.run_id,e.body#>>'{isolation,leaseId}')
+      JOIN v2.execution_bindings b ON (b.scope_id,b.worktree_id,b.lease_id) = (l.scope_id,l.worktree_id,l.lease_id)
+      WHERE (i.scope_id,i.goal_id,i.plan_id,i.task_id,i.run_id,i.action_id) = ($1,$2,$3,$4,$5,$6)
+      FOR SHARE OF l`, keys)).rows[0];
+    if (!row) return deny('missing_effect_artifact_or_lease');
+    const recorded = ActionIntentSchema.parse(row.intent);
+    const execution = AgentExecutionSchema.parse(row.execution);
+    const isolation = ExecutionIsolationSchema.parse(row.isolation);
+    const lease = LeaseSchema.parse(row.lease);
+    const leaseExpiry = z.date().parse(row.lease_expiry).getTime();
+    if (row.lease_state !== 'held' || Number(row.lease_epoch) !== lease.epoch
+      || leaseExpiry <= Date.parse(await databaseTime(sql))) return deny('stale_lease_or_execution');
+    const checkedIntent: ActionIntent = prior ? { ...recorded, state: 'absent', remoteObservation: EvidenceRefSchema.parse({
+      evidenceId: prior.evidence_id, revision: Number(prior.evidence_revision), digest: prior.evidence_digest,
+    }) } : recorded;
+    if (canonicalDigest(intent) !== canonicalDigest(checkedIntent)) return deny('intent_binding_mismatch');
+
+    const approvals = (await sql.query(`SELECT DISTINCT ON (a.task_id) a.body FROM v2.approvals a
+      WHERE (a.scope_id,a.goal_id,a.plan_id) = ($1,$2,$3) AND (a.task_id IS NULL OR a.task_id=$4)
+        AND a.body->>'decision' IN ('approve','reject')
+      ORDER BY a.task_id, a.decision_sequence DESC`, keys.slice(0, 4))).rows.map(row => ApprovalSchema.parse(row.body));
+    const approval = approvals.find(a => a.taskId === null) ?? null;
+    const taskApproval = approvals.find(a => a.taskId === intent.path.taskId) ?? null;
+    const pin = intent.approvedAction.tool;
+    const manifest = pin && (await sql.query(`SELECT t.body FROM v2.tool_manifests t JOIN v2.tool_enablement e
+      USING (scope_id,manifest_id,manifest_version) WHERE t.scope_id=$1 AND t.manifest_id=$2 AND t.manifest_version=$3
+      AND e.enabled AND t.digest=$4`, [keys[0], pin.manifestId, pin.manifestVersion, pin.manifestHash])).rows[0];
+    const reserved = (await sql.query(`SELECT r.body FROM v2.usage_reservations r JOIN v2.usage_ledger l
+      USING (scope_id,invocation_id,account_id)
+      WHERE (r.scope_id,r.goal_id,r.plan_id,r.task_id,r.run_id)=($1,$2,$3,$4,$5)
+        AND r.body#>>'{work,deliveryAttemptId}'=$6 AND l.kind='reservation'
+        AND NOT EXISTS (SELECT 1 FROM v2.usage_ledger s WHERE (s.scope_id,s.invocation_id,s.kind)=(r.scope_id,r.invocation_id,'settlement'))`,
+    [...keys.slice(0, 5), attempt.deliveryAttemptId])).rows;
+    if (reserved.length !== 1) return deny('budget_reservation_unavailable');
+    const invocation = UsageInvocationSchema.parse(reserved[0]?.body);
+    requireUsageRun(invocation, intent.path);
+    if ((!prior && (row.invocation_id !== invocation.invocationId || execution.invocationId !== invocation.invocationId))
+      || invocation.work.kind !== 'execution' || invocation.work.fixRoundId !== intent.fixRoundId) {
+      return deny('budget_reservation_unavailable');
+    }
+    const { budgetAuthorized, ...facts } = await this.resolve(context, intent, args, state);
+    if (budgetAuthorized !== true) return deny('budget_policy_denied');
+    const live = await resolvePlanAuthority(context, state, this.resolvePlanDigests);
+    const now = await databaseTime(sql);
+    if (leaseExpiry <= Date.parse(now)) return deny('stale_lease_or_execution');
+    const authority = EffectAuthoritySchema.parse({
+      ...facts, version: 1, currentRisk: RiskSchema.parse(facts.currentRisk),
+      grants: { ...facts.grants, now }, live, approval, taskApproval, recordedIntent: checkedIntent, execution, lease, isolation,
+      registeredTool: manifest ? ToolManifestSchema.parse(manifest.body) : null, admissionOpen: true, budgetReserved: true,
+    });
+    requireEffect(context, intent, args, authority);
+    const findGrant = (id: string) => authority.grants.grants.find(g => g.grantId === id);
+    await assertControlGrant(sql, findGrant(intent.approvedAction.grant.grantId));
+    if (approval) await assertControlGrant(sql, findGrant(approval.authorization.grantId), approval);
+    if (taskApproval && [facts.currentRisk, live.plan.risk, live.plan.tasks.find(t => t.path.taskId === intent.path.taskId)?.risk]
+      .some(risk => risk === 'high' || risk === 'critical')) {
+      await assertControlGrant(sql, findGrant(taskApproval.authorization.grantId), taskApproval);
+    }
+    return invocation.invocationId;
+  }
+
+  async #receipt(sql: Sql, attempt: DeliveryAttempt, current: 'dispatched' | 'unknown', observation: Observation, sequence: number) {
+    const status = transitionAction(current, observation);
+    const receipt = 'receipt' in observation ? observation.receipt : {
+      evidenceId: attempt.deliveryAttemptId, revision: sequence, digest: canonicalDigest({ attempt, status }),
+    };
+    await sql.query(`INSERT INTO v2.effect_receipts
+      (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,status,evidence_id,evidence_revision,evidence_digest)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+    [...attemptKey(attempt), sequence, status, receipt.evidenceId, receipt.revision, receipt.digest]);
+    return status;
+  }
+}

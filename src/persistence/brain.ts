@@ -1,0 +1,79 @@
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { z } from 'zod';
+import { DocumentSchema } from '../contracts/expansion.ts';
+import { canonicalize, sha256 } from '../contracts/digests.ts';
+import { deny, EvidenceRefSchema, id, ScopeSchema } from '../contracts/scope.ts';
+import type { EvidenceRef, Scope } from '../contracts/scope.ts';
+import type { TenantContext } from '../contracts/identity.ts';
+import { scopeKey } from './postgres.ts';
+import type { ConnectionBroker, Sql } from './postgres.ts';
+
+export type ArtifactDecryptor = (keyId: string, ciphertext: Buffer, binding: {
+  scope: Scope; brainId: string; reference: EvidenceRef;
+}) => Promise<Uint8Array>;
+
+type ArtifactBinding = Parameters<ArtifactDecryptor>[2];
+type UnwrapKey = (keyId: string) => Promise<Uint8Array | undefined>;
+
+export class ArtifactEncryption {
+  constructor(private readonly unwrap: UnwrapKey) {}
+
+  async #key(keyId: string) {
+    const key = await this.unwrap(id.parse(keyId));
+    if (key?.byteLength !== 32) return deny('artifact_key_unavailable');
+    return key;
+  }
+
+  async seal(keyId: string, plaintext: Uint8Array, binding: ArtifactBinding): Promise<Buffer> {
+    if (sha256(plaintext) !== binding.reference.digest) return deny('artifact_digest_mismatch');
+    const nonce = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', await this.#key(keyId), nonce);
+    cipher.setAAD(Buffer.from(canonicalize(1, { keyId, binding })));
+    const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    return Buffer.concat([Buffer.from([1]), nonce, cipher.getAuthTag(), encrypted]);
+  }
+
+  async open(keyId: string, sealed: Buffer, binding: ArtifactBinding): Promise<Buffer> {
+    if (sealed.length < 29 || sealed[0] !== 1) return deny('invalid_artifact_envelope');
+    const decipher = createDecipheriv('aes-256-gcm', await this.#key(keyId), sealed.subarray(1, 13));
+    decipher.setAuthTag(sealed.subarray(13, 29));
+    decipher.setAAD(Buffer.from(canonicalize(1, { keyId, binding })));
+    return Buffer.concat([decipher.update(sealed.subarray(29)), decipher.final()]);
+  }
+}
+
+export async function readArtifact(sql: Sql, scope: Scope, brain: string, ref: EvidenceRef, decrypt: ArtifactDecryptor) {
+  const reference = EvidenceRefSchema.parse(ref);
+  const brainId = id.parse(brain);
+  const result = await sql.query(`SELECT key_id, ciphertext FROM v2.artifacts
+    WHERE scope_id=$1 AND brain_id=$2 AND evidence_id=$3 AND revision=$4 AND digest=$5`,
+  [scopeKey(scope), brainId, reference.evidenceId, reference.revision, reference.digest]);
+  const row = result.rows[0];
+  if (!row || !Buffer.isBuffer(row.ciphertext)) return deny('artifact_unavailable');
+  const bytes = await decrypt(id.parse(row.key_id), row.ciphertext, { scope, brainId, reference });
+  if (sha256(bytes) !== reference.digest) return deny('artifact_digest_mismatch');
+  return bytes;
+}
+
+export class BrainQueries {
+  constructor(private readonly broker: ConnectionBroker) {}
+
+  documents(context: TenantContext, purpose: string, scope: Scope, brainId: string) {
+    return this.broker.run(context, { purpose, action: 'read' }, sql => this.#documents(sql, scope, brainId));
+  }
+
+  // Consent is checked by the trusted API/connector under the same denial gate as readout.
+  async export(context: TenantContext, purpose: string, scope: Scope, brainId: string,
+    authorized: () => Promise<boolean>, emit: (documents: z.infer<typeof DocumentSchema>[]) => Promise<void>): Promise<void> {
+    return this.broker.run(context, { purpose, action: 'export' }, async sql => {
+      if (!await authorized()) return deny('export_consent_required');
+      await emit(await this.#documents(sql, scope, brainId));
+    });
+  }
+
+  async #documents(sql: Sql, scope: Scope, brainId: string) {
+    const result = await sql.query('SELECT body FROM v2.documents WHERE scope_id=$1 AND brain_id=$2 ORDER BY document_id',
+      [scopeKey(ScopeSchema.parse(scope)), id.parse(brainId)]);
+    return result.rows.map(row => DocumentSchema.parse(row.body));
+  }
+}

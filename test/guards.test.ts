@@ -1,0 +1,472 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+import { readDeltaRegister } from '../tools/check-parity.ts';
+import { git, offlineGitEnv, repoRoot, v1Repository } from '../tools/inputs.ts';
+import { historyPath, readV1History } from '../tools/v1-history.ts';
+
+const project = resolve(import.meta.dirname, '..');
+const root = repoRoot();
+const tsx = import.meta.resolve('tsx');
+const scratch = join(project, 'dist');
+const directories: string[] = [];
+
+afterEach(() => {
+  for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
+});
+
+function temporaryDirectory(): string {
+  mkdirSync(scratch, { recursive: true });
+  const directory = mkdtempSync(join(scratch, 'guard-'));
+  directories.push(directory);
+  return directory;
+}
+
+function write(root: string, path: string, content: string): void {
+  const target = join(root, path);
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, content);
+}
+
+function fixture(name: string): string {
+  return readFileSync(join(import.meta.dirname, 'fixtures', `${name}.txt`), 'utf8');
+}
+
+function invoke(tool: string, cwd: string, ...args: string[]) {
+  const script = join(project, 'tools', `${tool}.ts`);
+  const result = spawnSync(process.execPath, ['--import', tsx, script, ...args], { cwd, encoding: 'utf8' });
+  if (result.error) throw result.error;
+  return { status: result.status, output: result.stdout + result.stderr };
+}
+
+function requireFailure(tool: string, cwd: string, expected: string, ...args: string[]): void {
+  const result = invoke(tool, cwd, ...args);
+  assert.ok(result.output.includes(expected), `Expected output to include ${expected}\n${result.output}`);
+  assert.equal(result.status, 1);
+}
+
+function stage(root: string, path: string, content: string): void {
+  write(root, path, content);
+  git(root, 'add', '--force', '--', path);
+}
+
+function languageFixture(): string {
+  const directory = temporaryDirectory();
+  git(directory, 'init', '--quiet', '--template=');
+  stage(directory, 'tsconfig.json', readFileSync(join(project, 'tsconfig.json'), 'utf8'));
+  stage(directory, 'src/probe.ts', fixture('strict-source'));
+  return directory;
+}
+
+// The test runner tracks completion and failures for each registered test.
+void describe('language-lock command', () => {
+  void it('accepts a strict project with zero JavaScript', () => {
+    const directory = languageFixture();
+    const result = invoke('check-language', directory);
+    assert.ok(result.output.includes('Tracked handwritten JavaScript and suffixless Node scripts: 0'), result.output);
+    assert.equal(result.status, 0);
+    assert.deepEqual(invoke('check-language', directory, '--release'), result);
+  });
+
+  for (const path of ['legacy.js', 'src/view.jsx', 'bin/execute.mjs', 'bin/execute.cjs']) {
+    void it(`rejects tracked JavaScript at ${path}`, () => {
+      const directory = languageFixture();
+      stage(directory, path, fixture(path === 'legacy.js' ? 'legacy-js' : 'new-executable-js'));
+      requireFailure('check-language', directory, `Unauthorized tracked JavaScript: ${path}`);
+      requireFailure('check-language', directory, `Unauthorized tracked JavaScript: ${path}`, '--release');
+    });
+  }
+
+  void it('F-08 rejects Node scripts without a JavaScript suffix', () => {
+    const directory = languageFixture();
+    const path = 'bin/execute';
+    stage(directory, path, "console.log('Node');\n");
+    requireFailure('check-language', directory, `Unauthorized tracked JavaScript: ${path}`);
+    git(directory, 'update-index', '--chmod=+x', '--', path);
+    requireFailure('check-language', directory, `Unauthorized tracked JavaScript: ${path}`);
+    for (const shebang of ['#!/usr/bin/env node', '#!/usr/bin/env -S node --no-warnings', '#!/usr/bin/node', '#!node']) {
+      stage(directory, path, `${shebang}\nconsole.log('Node');\n`);
+      git(directory, 'update-index', '--chmod=-x', '--', path);
+      write(directory, path, 'working-tree copy\n');
+      requireFailure('check-language', directory, `Unauthorized tracked JavaScript: ${path}`, '--release');
+    }
+    stage(directory, path, '#!/bin/sh\nprintf "%s\\n" shell\n');
+    git(directory, 'update-index', '--chmod=+x', '--', path);
+    assert.equal(invoke('check-language', directory, '--release').status, 0);
+    write(directory, path, '#!/usr/bin/env node\nconsole.log("unstaged Node");\n');
+    requireFailure('check-language', directory, `Unauthorized tracked JavaScript: ${path}`);
+  });
+
+  for (const flags of [[], ['--release']]) {
+    void it(`F-08 classifies interpreter lines in ${flags[0] ?? 'normal'} mode`, () => {
+      const directory = languageFixture();
+      const cases = [
+        ['direct-node', '#!/usr/local/bin/node --no-warnings', true],
+        ['split-node', '#!/usr/bin/env -S node --no-warnings', true],
+        ['assigned-node', '#!/usr/bin/env -S NODE_OPTIONS=--no-warnings node', true],
+        ['quoted-values', '#!/usr/bin/env -S -i LABEL="two words" EMPTY= "/opt/js bin/nodejs"', true],
+        ['unset', '#!/usr/bin/env -S -u NODE_OPTIONS -- /opt/bin/node', true],
+        ['bundled', '#!/usr/bin/env -iS -iuNODE_OPTIONS bun run', true],
+        ['plain-env-options', '#!/usr/bin/env -i -u DEBUG node', true],
+        ['nested-split', "#!/usr/bin/env -S -S 'NODE_ENV=test node --no-warnings'", true],
+        ['long-options', '#!/usr/bin/env --split-string=--unset=DEBUG -- nodejs', true],
+        ['escaped-separator', '#!/usr/bin/env -S LABEL=test\\_node', true],
+        ['attached-split', '#!/usr/bin/env -Sdeno run', true],
+        ['tsx', '#!/usr/bin/env tsx', true],
+        ['shell', '#!/bin/sh node', false],
+        ['node-as-argument', '#!/usr/bin/env -S LABEL=node python node', false],
+        ['node-as-option-value', '#!/usr/bin/env -S -iu node sh', false],
+        ['similar-name', '#!/usr/bin/env -S /opt/node/bin/node-helper', false],
+        ['missing-program', '#!/usr/bin/env -S -u node', false],
+        ['second-line', '#!/usr/bin/env -S\nnode', false],
+      ] as const;
+      for (const [name, line] of cases) stage(directory, `bin/${name}`, `${line}\n`);
+      const result = invoke('check-language', directory, ...flags);
+      const rejected = result.output.trim().split('\n').filter(line => line.startsWith('Unauthorized tracked JavaScript: '));
+      const expected = cases.filter(([, , isJs]) => isJs).map(([name]) => `Unauthorized tracked JavaScript: bin/${name}`);
+      assert.deepEqual(rejected.sort(), expected.sort());
+      assert.equal(result.status, 1);
+    });
+  }
+
+  void it('rejects an executable Node script with a non-JavaScript extension', () => {
+    const directory = languageFixture();
+    const path = 'bin/execute.other';
+    write(directory, path, fixture('new-executable-js'));
+    chmodSync(join(directory, path), 0o755);
+    git(directory, 'add', '--', path);
+    requireFailure('check-language', directory, `Unauthorized tracked JavaScript: ${path}`);
+  });
+
+  void it('uses effective compiler flags and rejects weakened overrides', () => {
+    const directory = languageFixture();
+    stage(directory, 'tsconfig.weakened.json', fixture('weak-tsconfig'));
+    requireFailure('check-language', directory, 'tsconfig.weakened.json: noUncheckedIndexedAccess must be true');
+  });
+
+  void it('rejects emit outside the repository', () => {
+    const directory = languageFixture();
+    stage(directory, 'tsconfig.escape.json', '{"extends":"./tsconfig.json","compilerOptions":{"outDir":"../dist"}}');
+    requireFailure('check-language', directory, 'tsconfig.escape.json: emit must go under a dist/ directory inside the repository');
+  });
+
+  for (const path of ['dist/probe.js', 'src/probe.js']) {
+    void it(`rejects tracked emit at ${path}`, () => {
+      const directory = languageFixture();
+      stage(directory, path, fixture('tracked-emit'));
+      requireFailure('check-language', directory, `Tracked emit: ${path}`);
+    });
+  }
+});
+
+void describe('ESLint command', () => {
+  function lintFixture(name: string): string {
+    const directory = temporaryDirectory();
+    write(directory, 'tsconfig.json', readFileSync(join(project, 'tsconfig.json'), 'utf8'));
+    write(directory, 'src/workflows/probe.ts', fixture(name));
+    return directory;
+  }
+
+  void it('accepts strict workflow TypeScript', () => {
+    const directory = lintFixture('strict-source');
+    write(directory, 'src/workflows/entry.ts', "export { count } from './probe.ts';\n");
+    const result = invoke('lint', directory, 'src/workflows');
+    assert.equal(result.output, '');
+    assert.equal(result.status, 0);
+  });
+
+  for (const [name, rule] of [
+    ['suppression', '@typescript-eslint/ban-ts-comment'],
+    ['workflow-io', '@typescript-eslint/no-restricted-imports'],
+    ['unsafe-any', '@typescript-eslint/no-explicit-any'],
+    ['unsafe-any', '@typescript-eslint/no-unsafe-return'],
+  ] as const) {
+    void it(`rejects ${name} using ${rule}`, () => {
+      requireFailure('lint', lintFixture(name), rule, 'src/workflows/probe.ts');
+    });
+  }
+
+  void it('rejects local runtime imports from a workflow outside the workflow tree', () => {
+    const directory = lintFixture('strict-source');
+    write(directory, 'src/probe.workflow.ts', "export { operation } from './io.ts';\n");
+    write(directory, 'src/io.ts', "export const operation = (): string => 'host';\n");
+    requireFailure('lint', directory, '@typescript-eslint/no-restricted-imports', 'src/probe.workflow.ts');
+  });
+});
+
+void it('F-11 serializes candidate verification and skips it on receipt reuse', () => {
+  const workflow = readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8');
+  assert.match(workflow, /branches: \[master, develop, 'feature\/GOGO-\*-v2-\*'\]/);
+  assert.match(workflow, /cancel-in-progress: false/);
+  assert.match(workflow, /if: steps\.receipt\.outputs\.reused != 'true'/);
+});
+
+void describe('F-11 receipt lookup', () => {
+  const sha = 'a'.repeat(40);
+  const verification = `Verify and build V2 (${sha})`;
+  const run = { id: 5, path: '.github/workflows/ci.yml', head_sha: sha, run_attempt: 2, status: 'completed', conclusion: 'success' };
+  const job = { name: 'v2', run_attempt: 2, conclusion: 'success', steps: [{ name: verification, conclusion: 'success' }] };
+  const olderSuccess = { ...job, run_attempt: 1 };
+
+  const cases = [
+    { name: 'failed rerun', run: { ...run, conclusion: 'failure' }, jobs: null, expected: null },
+    { name: 'cancelled rerun', run: { ...run, conclusion: 'cancelled' }, jobs: null, expected: null },
+    { name: 'unfinished rerun', run: { ...run, status: 'in_progress', conclusion: null }, jobs: null, expected: null },
+    { name: 'different SHA', run: { ...run, head_sha: 'b'.repeat(40) }, jobs: null, expected: null },
+    { name: 'different workflow', run: { ...run, path: '.github/workflows/other.yml' }, jobs: null, expected: null },
+    { name: 'skipped verification', run, jobs: [{ ...job, steps: [{ name: verification, conclusion: 'skipped' }] }], expected: null },
+    { name: 'failed job', run, jobs: [{ ...job, conclusion: 'failure' }], expected: null },
+    { name: 'older job only', run, jobs: [olderSuccess], expected: null },
+    { name: 'successful latest verification', run, jobs: [job], expected: run.id },
+  ];
+  for (const scenario of cases) {
+    void it(scenario.name, async () => {
+      const { findCiReceipt } = await import('../tools/find-ci-receipt.ts');
+      const jobPaths: string[] = [];
+      const request: typeof fetch = (input) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        const base = '/repos/org/repo/actions';
+        if (url.pathname === `${base}/workflows/ci.yml/runs`) {
+          assert.equal(url.searchParams.get('head_sha'), sha);
+          return Promise.resolve(Response.json({ workflow_runs: [scenario.run] }));
+        }
+        const path = url.pathname.slice(base.length);
+        jobPaths.push(path);
+        if (path === `/runs/${run.id}/jobs` && url.searchParams.get('filter') === 'all') {
+          return Promise.resolve(Response.json({ jobs: [olderSuccess, ...(scenario.jobs ?? [])] }));
+        }
+        assert.equal(path, `/runs/${run.id}/attempts/${run.run_attempt}/jobs`);
+        return Promise.resolve(Response.json({ jobs: scenario.jobs }));
+      };
+      const receipt = await findCiReceipt('https://api.github.com', 'org/repo', 'token', sha, request);
+      assert.equal(receipt, scenario.expected);
+      assert.deepEqual(jobPaths, scenario.jobs ? [`/runs/${run.id}/attempts/${run.run_attempt}/jobs`] : []);
+    });
+  }
+});
+
+void describe('register command', () => {
+  function recordsFixture(): string {
+    const directory = temporaryDirectory();
+    cpSync(join(root, 'docs'), join(directory, 'docs'), { recursive: true });
+    return directory;
+  }
+
+  void it('reconciles the frozen records without Git metadata or V1 objects', () => {
+    const result = invoke('check-registers', recordsFixture());
+    assert.ok(result.output.includes('40 issues, 333 checkboxes, 1253 assertions'), result.output);
+    assert.ok(result.output.includes('Epic #1 roll-up passed. 40 task checkboxes.'), result.output);
+    assert.ok(result.output.includes('407 paths, 32 open issues, 638 rows'), result.output);
+    assert.ok(result.output.includes('8 commits through 9faf52cbc2ea5dc9e1dcf24a2e141eed88f2b469.'), result.output);
+    assert.equal(result.status, 0);
+  });
+
+  void it('F-10 requires the delta register to cover the pinned V1 commits', () => {
+    const directory = recordsFixture();
+    const path = 'docs/v1-delta-register.md';
+    const original = readFileSync(join(directory, path), 'utf8');
+    const issue = `| ${v1Repository}#219 `;
+    const missing = original.split('\n').filter((line) => !line.startsWith(issue)).join('\n');
+    assert.notEqual(missing, original);
+    write(directory, path, missing);
+    requireFailure('check-registers', directory, 'V1 delta commits: missing [b5dd21b');
+    write(directory, path, original.replace(issue, `| ${v1Repository}#215 `));
+    requireFailure('check-registers', directory, 'Invalid V1 delta row');
+  });
+
+  void it('rejects a break in the pinned V1 first-parent history', () => {
+    const directory = recordsFixture();
+    const docs = join(directory, 'docs');
+    const { watermark } = readDeltaRegister(docs);
+    const history = readV1History(docs, watermark);
+    const first = history.commits[0];
+    assert.ok(first);
+    first.parents[0] = 'a'.repeat(40);
+    write(docs, historyPath, JSON.stringify(history));
+    requireFailure('check-registers', directory, 'Incomplete first-parent V1 history');
+  });
+
+  function v1CloneFixture(docs: string) {
+    const register = readDeltaRegister(docs);
+    const history = readV1History(docs, register.watermark);
+    const clone = temporaryDirectory();
+    git(clone, 'init', '--quiet', '--template=');
+    const storeObject = (type: string, bytes: Buffer) =>
+      execFileSync('git', ['hash-object', '-w', '-t', type, '--literally', '--stdin'], {
+        cwd: clone, encoding: 'utf8', env: offlineGitEnv, input: bytes,
+      }).trim();
+    assert.equal(storeObject('commit', Buffer.from(fixture('v1-plan-base-base64'), 'base64')), history.plan_base);
+    write(clone, '.git/shallow', `${history.plan_base}\n`);
+    for (const commit of history.commits) {
+      assert.equal(storeObject('commit', Buffer.from(commit.object_base64, 'base64')), commit.sha);
+    }
+    const tree = storeObject('tree', Buffer.alloc(0));
+    const identity = 'Fixture <fixture@example.invalid> 1795090000 +0000';
+    const addCommit = (parents: string[], subject: string) => storeObject('commit', Buffer.from([
+      `tree ${tree}`, ...parents.map((parent) => `parent ${parent}`),
+      `author ${identity}`, `committer ${identity}`, '', subject, '',
+    ].join('\n')));
+    const middle = addCommit([register.watermark], 'Fixture intermediate');
+    const side = addCommit([register.watermark], 'Fixture side branch (#222)');
+    const tip = addCommit([middle, side], 'Merge pull request #221 from fixture/side');
+    git(clone, 'remote', 'add', 'origin', `https://github.com/${v1Repository}.git`);
+    git(clone, 'update-ref', 'refs/remotes/origin/master', tip);
+    return { clone, middle, side, tip, addCommit };
+  }
+
+  for (const tool of ['snapshot-v1-deltas', 'advise-v1-deltas']) {
+    void it(`F-14 ${tool} refuses a wrong origin`, () => {
+      const directory = recordsFixture();
+      const docs = join(directory, 'docs');
+      const { clone } = v1CloneFixture(docs);
+      const { watermark } = readDeltaRegister(docs);
+      git(clone, 'update-ref', 'refs/remotes/origin/master', watermark);
+      git(clone, 'remote', 'set-url', 'origin', `https://example.invalid/${v1Repository}.git`);
+      const original = readFileSync(join(docs, historyPath));
+      requireFailure(tool, directory, `V1 origin must resolve to github.com/${v1Repository}`,
+        clone, ...(tool === 'snapshot-v1-deltas' ? [watermark] : []));
+      assert.deepEqual(readFileSync(join(docs, historyPath)), original);
+    });
+
+    void it(`F-14 ${tool} refuses a watermark reachable only by a second parent`, () => {
+      const directory = recordsFixture();
+      const docs = join(directory, 'docs');
+      const register = readDeltaRegister(docs);
+      const { baseline } = readV1History(docs, register.watermark);
+      const { clone, addCommit } = v1CloneFixture(docs);
+      const merge = addCommit([baseline, register.watermark], 'Merge side branch');
+      git(clone, 'update-ref', 'refs/remotes/origin/master', merge);
+      const original = readFileSync(join(docs, historyPath));
+      requireFailure(tool, directory, `V1 watermark ${register.watermark} is outside the first-parent chain`,
+        clone, ...(tool === 'snapshot-v1-deltas' ? [register.watermark] : []));
+      assert.deepEqual(readFileSync(join(docs, historyPath)), original);
+    });
+  }
+
+  void it('F-14 refuses a baseline outside the local origin/master first-parent chain', () => {
+    const directory = recordsFixture();
+    const docs = join(directory, 'docs');
+    const register = readDeltaRegister(docs);
+    const { baseline, plan_base } = readV1History(docs, register.watermark);
+    const { clone, addCommit } = v1CloneFixture(docs);
+    const merge = addCommit([plan_base, register.watermark], 'Merge V1 history');
+    git(clone, 'update-ref', 'refs/remotes/origin/master', merge);
+    requireFailure('snapshot-v1-deltas', directory, `V1 baseline ${baseline} is outside the first-parent chain`, clone, merge);
+  });
+
+  void it('F-14 accepts HTTPS and SSH origins with an earlier first-parent watermark', () => {
+    const directory = recordsFixture();
+    const docs = join(directory, 'docs');
+    const { watermark } = readDeltaRegister(docs);
+    const { clone, middle, side, tip } = v1CloneFixture(docs);
+    for (const origin of [`https://github.com/${v1Repository}`, `git@github.com:${v1Repository}.git`, `ssh://git@github.com/${v1Repository}.git`]) {
+      git(clone, 'remote', 'set-url', 'origin', origin);
+      const snapshot = invoke('snapshot-v1-deltas', directory, clone, watermark);
+      assert.equal(snapshot.status, 0, snapshot.output);
+      const advisory = invoke('advise-v1-deltas', directory, clone);
+      assert.equal(advisory.status, 0, advisory.output);
+      assert.ok(advisory.output.includes(middle) && advisory.output.includes(tip));
+      assert.ok(!advisory.output.includes(side));
+    }
+  });
+
+  void it('F-13 rejects an omitted V1 commit even after the register, parent and range digest are rewritten', () => {
+    const directory = recordsFixture();
+    const docs = join(directory, 'docs');
+    const register = readDeltaRegister(docs);
+    const { clone, middle, side, tip } = v1CloneFixture(docs);
+    const snapshot = invoke('snapshot-v1-deltas', directory, clone, tip);
+    assert.equal(snapshot.status, 0, snapshot.output);
+    const refreshed = readV1History(docs, tip);
+    const last = refreshed.commits.at(-1);
+    assert.ok(last);
+    assert.deepEqual(last.parents, [middle, side]);
+    const updatedRegister = register.markdown.replace(`v1_watermark: ${register.watermark}`, `v1_watermark: ${tip}`);
+    const row = (number: number, commit: string) =>
+      `| ${v1Repository}#${number} · \`${commit}\` | Fixture | must port | #22 | \`plan-v2.md\` |\n`;
+    const rows = `\n${row(220, middle)}${row(221, tip)}`;
+    write(docs, 'v1-delta-register.md', updatedRegister + rows);
+    const offline = invoke('check-registers', directory);
+    assert.equal(offline.status, 0, offline.output);
+    const advisory = invoke('advise-v1-deltas', directory, clone);
+    assert.equal(advisory.status, 0, advisory.output);
+    assert.match(advisory.output, /No V1 commits beyond the watermark/);
+
+    refreshed.range_sha256 = '0'.repeat(64);
+    write(docs, historyPath, JSON.stringify(refreshed));
+    requireFailure('check-registers', directory, 'V1 first-parent range digest disagrees');
+
+    refreshed.commits = refreshed.commits.filter((commit) => commit.sha !== middle);
+    last.parents[0] = register.watermark;
+    const baselineIndex = refreshed.commits.findIndex((commit) => commit.sha === refreshed.baseline);
+    refreshed.range_sha256 = createHash('sha256').update(refreshed.commits.slice(baselineIndex + 1)
+      .map((commit) => `${commit.sha} ${commit.parents.join(' ')} ${commit.tree}\n`).join('')).digest('hex');
+    write(docs, historyPath, JSON.stringify(refreshed));
+    write(docs, 'v1-delta-register.md', updatedRegister + rows.replace(row(220, middle), ''));
+    requireFailure('check-registers', directory, `V1 Git commit object metadata disagrees at ${tip}`);
+    requireFailure('advise-v1-deltas', directory, `(Git ${middle}, snapshot ${tip})`, clone);
+
+    const forged = Buffer.from(last.object_base64, 'base64').toString('utf8')
+      .replace(`parent ${middle}`, `parent ${register.watermark}`);
+    last.object_base64 = Buffer.from(forged).toString('base64');
+    write(docs, historyPath, JSON.stringify(refreshed));
+    requireFailure('check-registers', directory, `V1 Git commit object SHA disagrees at ${tip}`);
+  });
+
+  void it('rejects drift in the Epic roll-up snapshot', () => {
+    const directory = recordsFixture();
+    const path = 'docs/inputs/issues/1.json';
+    const original = readFileSync(join(directory, path), 'utf8');
+    write(directory, path, original.replace('[ ] #2 — V2-001', '[x] #2 — V2-001'));
+    requireFailure('check-registers', directory, '#1: raw issue snapshot digest disagrees');
+  });
+
+  void it('rejects drift in the pinned V1 file modes', () => {
+    const directory = recordsFixture();
+    const path = 'docs/inputs/v1-tree.json';
+    const original = readFileSync(join(directory, path), 'utf8');
+    write(directory, path, original.replace('"100644"', '"100755"'));
+    requireFailure('check-registers', directory, 'Pinned V1 tree snapshot digest disagrees');
+  });
+
+  void it('requires a local V1 clone for the delta advisory', () => {
+    requireFailure('advise-v1-deltas', recordsFixture(), 'Usage: npm run advise:v1-deltas -- <local-v1-clone>');
+  });
+
+  const mutations = [
+    ['missing source box', / {8}\{\n {10}"issue": "#2",[\s\S]*?^ {8}\},\n/m, '', '#2 checkbox coverage: missing'],
+    ['duplicate source box', / {8}\{\n {10}"issue": "#2",[\s\S]*?^ {8}\},\n/m, '$&$&', '#2 registered checkboxes: duplicate'],
+    ['wrong checkbox wording', 'Reviewed ADR, V1 parity matrix', 'Changed ADR, V1 parity matrix', 'checkbox wording'],
+    ['orphan assertion', '#2:Acceptance criteria / 1.01', '#2:Other heading / 1.01', 'invalid assertion ID for parent'],
+    ['unowned assertion', '"accountable_task": "V2-001"', '"accountable_task": ""', 'accountable_task'],
+    ['multiple gate tags', '"gate": "core"', '"gate": ["core", "M"]', 'Invalid option'],
+    ['unscoped drill issue', /"drill:#\d+(?:\/#\d+)*"/, '"drill:#42"', 'unknown prerequisite drill:#42'],
+    ['wrong registered DAG', '"depends_on": []', '"depends_on": ["V2-002"]', '#2 registered DAG'],
+    ['core record evidence', '"receipt:ADR-DISPOSITIONS-PM-ARCHITECT-SECURITY-OWNER"', '"receipt:V2-027.M"', 'core cannot require receipt:V2-027.M'],
+  ] as const;
+
+  for (const [name, target, replacement, expected] of mutations) {
+    void it(`rejects ${name}`, () => {
+      const directory = recordsFixture();
+      const path = 'docs/ac-register.json';
+      const original = readFileSync(join(directory, path), 'utf8');
+      const changed = original.replace(target, replacement);
+      assert.notEqual(changed, original);
+      write(directory, path, changed);
+      requireFailure('check-registers', directory, expected);
+    });
+  }
+
+  void it('rejects missing parity coverage for a tracked file', () => {
+    const directory = recordsFixture();
+    const path = 'docs/parity/v1-parity-inventory.json';
+    const original = readFileSync(join(directory, path), 'utf8');
+    const changed = original.replace(/ {4}\{\n {6}"id": "V1\/\.github\/workflows\/ci\.yml\/01",[\s\S]*?^ {4}\},\n/m, '');
+    assert.notEqual(changed, original);
+    write(directory, path, changed);
+    requireFailure('check-registers', directory, 'V1 parity source coverage: missing [.github/workflows/ci.yml]');
+  });
+});

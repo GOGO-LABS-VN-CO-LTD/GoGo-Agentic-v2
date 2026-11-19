@@ -1,0 +1,95 @@
+# V2-004 PostgreSQL persistence
+
+## Running the checks
+
+From the repository root on the authorized DEV MacBook, use Node 22.22.2 and npm 10.9.7.
+
+```sh
+npm run test:it
+```
+
+Run `npm install` from the repository root to normalize the ported lockfile, then `npm run check` before the Docker run. The fixture loads the real PostgreSQL driver and Testcontainers on opt-in. The aggregate check stays DB-free and prints the opt-in instruction.
+
+The image constant lives in `test/integration/postgres.test.ts`. DEV records the pulled digest and pins it for the reviewed run. The container quota is 1 vCPU and 1 GiB. The fixture uses serial subtests, one PostgreSQL container and small separate pools. The §5.2 trial cap of 16 combined application-pool connections and all service caps are **PROVISIONAL / OWNER DECISION PENDING**. Operators partition the combined cap among processes, take the smaller measured allowance, and apply the populated V1 stop sheet before co-location.
+
+## Bootstrap and migrations
+
+Use a dedicated V2 application database and separate Temporal persistence and visibility databases. Before running `migrate`, provision the vector extension in `public` and the five `NOLOGIN NOSUPERUSER NOBYPASSRLS` groups. Grant `v2_policy` and `v2_recovery` to the trusted migration owner `v2_owner` for function ownership assignment. The migrator can assume `v2_owner`, which needs database schema creation permission and creation permission in `public` for the migration ledger. Give each service login only its own group membership. Restrict database connection grants and general schema creation to configured service identities. The integration fixture contains executable bootstrap SQL.
+
+| Order | Migration | Contents |
+| --- | --- | --- |
+| 1 | `0001_identity.sql` | Root hierarchy, memberships, independent deny watermark projection, forced policy boundaries and database fence |
+| 2 | `0002_brain.sql` | Brain scopes and keys, source/document ACLs, grant chains and epochs, versioned memories, artifact metadata and pgvector chunks |
+| 3 | `0003_control.sql` | Goals, immutable plan versions, active pointer, epochs, approvals, task fences, findings, checkpoints, leases, invocation ledger, inbox/outbox, tool pins and effect receipts |
+
+The G1 review fixes, including F-12, revise migrations 0001–0003 in place because the schema is pre-release and undeployed. Recreate any disposable database initialized from the earlier checksums. The migration runner serializes attempts, checks ordered SHA-256 migration history and applies new SQL in a transaction. A failed migration rolls back DDL and history together. For a released migration, pause writers and retain the current database and deny journal. Prefer a reviewed forward correction. For isolated rollback, restore the previous compatible snapshot under its matching executable and reconcile current denials and acknowledged changes before connecting traffic. Capture both copies’ scoped counts, digests, watermark and effect/receipt sequences. Where V2 accepted actions after the snapshot, account for every accepted command, delivery, unknown effect and abandoned Goal before reinstating V1. Preserve copied original bytes and choose fresh authority when V1 approval equivalence is unavailable. V2-027 owns the deployment importer and handover.
+
+## Service boundaries and signals
+
+- `ConnectionBroker` accepts a verified V2-003 `TenantContext`. It reads the authenticated external head inside a PostgreSQL transaction, takes the shared gate lock and sets actor, selected principal, root kind/ID, workspace, product, role, purpose, action, session and epoch transaction-locally. Live membership, purpose and scope are checked again by the SQL policies. The session epoch is the membership version. The Goal head tracks its own execution fence, which a material replan can advance while the same current membership continues to authorize the replacement and sibling Goals. Raw SQL is internal to trusted services. The app credential can set custom PostgreSQL variables and must remain inside those services.
+- `v2_app` has scoped grants under forced RLS and owns no table. The definer role reads authorization tables through dedicated policies. `v2_provision` owns privileged ACL, membership and binding writes. `v2_recovery` owns gate updates and the denial projection. Artifacts use per-Brain AES-256-GCM keys supplied by the independent key resolver. The authenticated envelope binds scope, Brain, evidence revision and digest. Provision the ciphertext and its complete contributor set in one transaction. RLS requires a contributor from the artifact’s Brain and evaluates every contributor’s current ACLs, grants, expiry and tombstones for read or export. Memories check the full lineage of the artifacts they reference, including their content reference. Checkpoints record the artifact Brain and recheck every artifact reference under RLS before the checkpoint is readable. Cross-scope Brain resources require an eligible current grant, and the root grantor of a Personal share must own the referenced Brain. The export entry point also requires trusted consent for its destination under the same gate.
+- `Commands` locks the Goal head and writes the dedupe result, the next per-Goal event and safe audit metadata with the mutation in one transaction. A duplicate with the same request digest returns the stored event. A different request reusing that key fails. Approval grants are checked against the full Goal, plan and optional task path in the database. The command broker resolves current effective configuration, grant snapshot and budget policy digests at decision and admission. Job delivery uses the stable event ID with a receiver dedupe requirement and retries the oldest unacknowledged event first. Audit references carry command ID, actor, principal, purpose, correlation, sequence and digest. Record watermarks, gate transitions, unknown effects, reconciliation and lease failures without content. V2-023 owns emitted operational telemetry and alerting.
+- `Effects` persists an attempt before remote execution and rechecks the current plan, Owner decision, approval grant, active lease, bound tool, destination, concrete arguments and reservation. It resolves current configuration, grant snapshot and budget policy digests at claim and again before invocation. The final check takes a shared row lock on the lease through the remote invocation. A concurrent release must wait for that lock, or commit first and cause dispatch to deny. A started attempt with a lost reply requires scoped readback. A single match is adopted, proven absence permits a fresh attempt under current authority and ambiguity is quarantined. Application adapters must set bounded remote timeouts. A denial waits for the shared gate holders before acknowledging, so monitor outstanding holders and keep requests bounded. A lease reaching its deadline still requires an independently verified stop before recycling an execution slot.
+
+## Document replacement and derived data
+
+Set `documents.document_revision` on initial provisioning. Advance it on replacement, including when a later version has the same digest as an earlier one. PostgreSQL derives `document_digest` from the document body, rejects backward revisions and requires a revision advance when the digest changes. Publish the replacement and its ACL changes in one transaction. An ACL-only change uses the ACL epoch and keeps the document revision.
+
+Capture each scoped document ID, revision and digest from the bytes used to derive a row. Chunks store this lineage beside their lexical terms and embedding. Memory versions pin their document revision and the digest in their embedded document. `artifact_documents` pins each contributor’s document revision and digest as well as its source revision. Forced RLS requires the pinned revision and digest to match the current document and checks the live source and document ACLs before ranking, reading or exporting derivatives. Re-derive from the current content and insert new chunk, memory or artifact versions. Reuse a chunk ordinal under the new document revision. Keep stale jobs bound to the revision they processed.
+
+## Restore, custody and erasure
+
+Take encrypted application and Temporal backups at a recorded common recoverable watermark. Keep the signed denial log, authenticated high-water witness, signing key, and separately wrapped per-Brain keys outside those restore sets. Assign custody for an independent encrypted copy. The local G1 file adapter protects integrity with an HMAC chain, increasing sequence and fsynced log and witness. Reading a missing, damaged or stale witness fails closed. G1 assumes a single active database and one authoritative journal directory. Custody must protect the witness from rollback alongside the log. Recovery of both from an older common copy cannot prove the latest acknowledged denial. This adapter rereads the journal for each authority check and requires measurement before scaling.
+
+A deny closes the database-wide gate and records a pending command before external append. It confirms the journal and witness on durable storage, replays the projected denial, verifies the watermark and then reopens. Replay can restart from the last projected entry. If the file writer dies with its exclusive lock file present, independently verify writer death and ownership before removing that lock. Resume the same pending command. A partial journal record, missing scope, unavailable witness or unexpected hash needs custodian reconciliation while the gate stays closed. Preserve the affected records and error evidence.
+
+Restore into a disconnected target. Keep every reader, indexer, exporter and dispatcher offline, even if watermarks happen to agree. Use `Recovery.restore` with a trusted reconciliation callback. It persists `restore_required` before replay begins. Only a successful reconciliation and authenticated watermark check clear that state. A retry of a pending denial through `Recovery.apply` cannot reopen a restore that failed reconciliation. Verify the external witness and replay denials, then reconcile the common Temporal/DB watermark, commands, counts/digests, artifacts and keys, active bindings, leases/epochs and observed remote effects. Rebuild indexes and probe reads and fresh exports as old principals. Reopening requires successful reconciliation while the gate is closed. Process restore uses the shared gate, but cluster handover and independent recovery also require operator-controlled exclusive admission and separate credentials.
+
+Keep immutable audit, approved plans and history to safe IDs, hashes and control facts. Deny protected derivatives immediately via ACL and tombstone lineage, and purge or rebuild them under their store owner. The downstream store registry covers source bytes, vectors, chunks, summaries, memories, caches, previews, reasoning checkpoints, scratch, transcripts, artifacts, CLI sessions, worktrees and exports. Record provider purpose, consent, retention and deletion requests for external copies. Destroy wrapped Brain keys under the independent key custodian and preserve evidence of destruction outside backups. Encrypted individual-document backup copies expire under the Owner-approved retention window. Physical cleanup completion and recipient deletion are separate from durable denial.
+
+Persisted Brain payloads and search rows inherit document revision checks through their stored lineage. Goal and audit records keep control facts and references whose payloads are checked on dereference. When downstream stores materialize document-derived bytes, carry the same revision and digest for every contributor. Invalidate summaries, caches, previews, scratch, transcripts and resumable or exported copies through the store registry. Reconcile backed-up copies before reopening or rebuilding.
+
+No numerical backup interval, retention or erasure period is adopted by this work. Owner inputs are backup and key custodians, independent recovery destination and access, backup interval and retention/erasure windows, recovery workload and measurement window, and final RTO/RPO and resource limits.
+
+## #5 assertion evidence
+
+The table uses the exact suffixes after `#5:` in the AC register. Reverify the ported G1 candidate with `npm run check`. Source G1 receipts bind to the original revision. Containers, exact-head CI and independent review require their own receipts.
+
+| Assertion suffix | Evidence or outstanding receipt |
+| --- | --- |
+| Acceptance criteria / 1.01 | DEV pending · `LostReplyRestartDuplicateCommandAndOrderedOutbox` |
+| Acceptance criteria / 1.02 | DEV pending · `PreCommitAbortDuplicateEventAndCompetingWriters`, `LostReplyRestartDuplicateCommandAndOrderedOutbox` |
+| Acceptance criteria / 1.03 | DEV pending · `LostReplyRestartDuplicateCommandAndOrderedOutbox` |
+| Acceptance criteria / 1.04 | Documented above · common recovery watermark, replay-before-open and Owner recovery target selection |
+| Acceptance criteria / 1.05 | Documented above · deny-before-cleanup, encrypted backup expiry and Owner retention selection |
+| Acceptance criteria / 2.01 | Local · contract W3. Integrated copied-data and V1 parity receipts pending |
+| Acceptance criteria / 2.02 | Local · A3. DEV pending · `OwnerApprovalCheckpointMissingArtifactAndAtomicUsage`, `StaleLeaseAndDispatchBoundaries`, `EffectAttemptIsCommittedBeforeDispatchAndLostReplyRequiresReadback` |
+| Acceptance criteria / 2.03 | Local · A2. DEV pending · `OwnerApprovalCheckpointMissingArtifactAndAtomicUsage` |
+| Acceptance criteria / 2.04 | Local · A6. DEV pending · `MaterialReplanPersistsTaskFenceAndKeepsPriorEvidence` |
+| Universal Definition of Done / 1.01 | Local · `typecheck` and `build`. Exact-head CI pending |
+| Universal Definition of Done / 1.02 | Local · `lint`. Exact-head CI pending |
+| Universal Definition of Done / 1.03 | Local · broker and journal unit tests. Exact-head CI pending |
+| Universal Definition of Done / 1.04 | Local · W1–W4, A1–A7 and U1–U3. Exact-head CI pending |
+| Universal Definition of Done / 1.05 | Open · container execution and applicable integrated E2E receipts |
+| Universal Definition of Done / 2.01 | Open · tested-head P0/P1 ledger and independent confirmation |
+| Universal Definition of Done / 2.02 | Local · A3. DEV pending · `OwnerApprovalCheckpointMissingArtifactAndAtomicUsage` |
+| Universal Definition of Done / 2.03 | Local · A3, A4 and A6. DEV pending · `CrossTenantJoinExportBackgroundJobAndCompositeParents`, `StaleLeaseAndDispatchBoundaries`, `EffectAttemptIsCommittedBeforeDispatchAndLostReplyRequiresReadback` |
+| Universal Definition of Done / 3.01 | Documented above · local broker and journal unit tests. DEV policy receipts and review pending |
+| Universal Definition of Done / 3.02 | DEV pending · `LostReplyRestartDuplicateCommandAndOrderedOutbox`. Operational signals require V2-023 |
+| Universal Definition of Done / 3.03 | Local · `BrokerFailsClosedOnWatermarkMismatchMissingAuthorityAndAbortedWork`, `JournalIdempotencyIntegrityAndInterruptedWitness`. DEV restore outcomes pending |
+| Universal Definition of Done / 3.04 | Documented above · ordered migrations, transactional failure and rollback procedure. Reviewed reproduction pending |
+| Universal Definition of Done / 4.01 | Open · independent integrated-head Sol review |
+| Universal Definition of Done / 4.02 | Open · exact-head CI and dependency lock regeneration |
+| Universal Definition of Done / 4.03 | Open · group feature-branch PR to `develop` |
+| Universal Definition of Done / 4.04 | Local · feature worktree at `6ace3f0` with no Git writes. Group PR provenance pending |
+| P0 Tenant/Brain persistence — #31 #32 #33 #35 #36 / 1.01 | DEV pending · `CrossTenantJoinExportBackgroundJobAndCompositeParents` |
+| P0 Tenant/Brain persistence — #31 #32 #33 #35 #36 / 1.02 | DEV pending · `CatalogForcedRLS and MissingContextPoolReuse`, `PersonalRowInvisibleToCompanyAdminRole`, `SharedRowDeniedAfterRevocationWithAppCheckRemoved` |
+| P0 Tenant/Brain persistence — #31 #32 #33 #35 #36 / 1.03 | DEV pending · `OwnerApprovalCheckpointMissingArtifactAndAtomicUsage`, `RestoreBeforeTombstoneStillDenies` |
+| P0 Tenant/Brain persistence — #31 #32 #33 #35 #36 / 1.04 | DEV pending · `PreCommitAbortDuplicateEventAndCompetingWriters` |
+| P0 Tenant/Brain persistence — #31 #32 #33 #35 #36 / 1.05 | DEV pending · `RestoreBeforeTombstoneStillDenies`, `RetentionAndAclEpochProtectDerivedRows`, `F-12 stale chunks are denied after document replacement`. Downstream store propagation requires 031–035 evidence |
+| P0 Tenant/Brain persistence — #31 #32 #33 #35 #36 / 1.06 | DEV pending · `LostReplyRestartDuplicateCommandAndOrderedOutbox` |
+| P0 Tenant/Brain persistence — #31 #32 #33 #35 #36 / 2.01 | DEV pending · `CrossTenantJoinExportBackgroundJobAndCompositeParents` and the direct SQL fixtures. Production-path receipt V2-035 remains required |
+| P0 Tenant/Brain persistence — #31 #32 #33 #35 #36 / 2.02 | DEV pending · `RestoreBeforeTombstoneStillDenies` uses a synthetic bound GoGo copy. The V2-035 prerequisite remains open |
+| P0 Tenant/Brain persistence — #31 #32 #33 #35 #36 / 2.03 | DEV pending · same copied GoGo fixture discards the isolated candidate and verifies the original. The V2-035 prerequisite remains open |
+| P0 Tenant/Brain persistence — #31 #32 #33 #35 #36 / 2.04 | M · reviewed deployment migration/restore and handover of record, including V2-027.M |
+| P0 Tenant/Brain persistence — #31 #32 #33 #35 #36 / 2.05 | H · independent-host recovery with signed targets, V2-025.H and drill #26 |

@@ -1,0 +1,2232 @@
+{
+  "baseline": "0072f727f6265d308c0bf15241d637fa787469d3",
+  "tree": "78e720867705cd93b34c1d4ac8d479baa782ecbb",
+  "files": {
+    ".github/workflows/ci.yml": {
+      "blob": "ccf36ebdf31397ebf52877fe3cfe44d38af1ef96",
+      "mode": "100644",
+      "lines": 26
+    },
+    ".gitignore": {
+      "blob": "ede3ba6eac0fd0e2f3285ff5b9c41ef353e3771b",
+      "mode": "100644",
+      "lines": 3
+    },
+    "README.md": {
+      "blob": "622d99f0c2736082092efc5925a44aba722b53ea",
+      "mode": "100644",
+      "lines": 428
+    },
+    "backlog/AI-01-to-AI-12.md": {
+      "blob": "9d50a7622ade77959b9f0ff5f9bbe4c895a37d6e",
+      "mode": "100644",
+      "lines": 81
+    },
+    "benchmarks/agent-suite.example.json": {
+      "blob": "bd5867d1206e75b034f99c12ab5006131217002e",
+      "mode": "100644",
+      "lines": 20
+    },
+    "benchmarks/smoke.json": {
+      "blob": "5cff22f1c4503886bd7906d2e117496ce7d2dd39",
+      "mode": "100644",
+      "lines": 8
+    },
+    "bin/gogo-agentic.js": {
+      "blob": "0056d4fa3d5212673b0767a707f6b13dd619ad8a",
+      "mode": "100755",
+      "lines": 375
+    },
+    "bin/gogo-goal.js": {
+      "blob": "5791c14ee5ad40a9148e25a70d591d23f4d4e21d",
+      "mode": "100755",
+      "lines": 235
+    },
+    "config/bots/ai_engineer.json": {
+      "blob": "a144e5ba079f5f04c4f1feb6fba916d7ba9a3312",
+      "mode": "100644",
+      "lines": 11
+    },
+    "config/bots/backend_engineer.json": {
+      "blob": "8834b3e0b583dc6d5e818f0a26bf2ca087de40fd",
+      "mode": "100644",
+      "lines": 10
+    },
+    "config/bots/business_analyst.json": {
+      "blob": "b7fd9c581f299b41ddcd1ebf7b17d9861882cc8d",
+      "mode": "100644",
+      "lines": 14
+    },
+    "config/bots/code_reviewer.json": {
+      "blob": "9a0685fc4e8d0adbbab5d38d87485c14086350d5",
+      "mode": "100644",
+      "lines": 13
+    },
+    "config/bots/data_engineer.json": {
+      "blob": "7892e2cc5141bcbe15b3a92154c4bf8557c6929b",
+      "mode": "100644",
+      "lines": 10
+    },
+    "config/bots/database_engineer.json": {
+      "blob": "52a7510a2299fcd7ea0c2863e997bef5d4efa7f5",
+      "mode": "100644",
+      "lines": 10
+    },
+    "config/bots/delivery_manager.json": {
+      "blob": "6b394eedeb83b8cf1bb77ec675c1fe88e72ffb71",
+      "mode": "100644",
+      "lines": 14
+    },
+    "config/bots/devops_engineer.json": {
+      "blob": "482930ecff76e6101c8ef5c4d9cef2043eb7dc8d",
+      "mode": "100644",
+      "lines": 10
+    },
+    "config/bots/frontend_engineer.json": {
+      "blob": "87695d8893088d18b749ce06acbd5d6d1b2ce9c7",
+      "mode": "100644",
+      "lines": 11
+    },
+    "config/bots/mobile_engineer.json": {
+      "blob": "6dc145a55464d3ef342247299343b3a5e2403b3b",
+      "mode": "100644",
+      "lines": 10
+    },
+    "config/bots/pm.json": {
+      "blob": "ccd3099988e9e9e995f4b9fc28c04099df77e5b3",
+      "mode": "100644",
+      "lines": 15
+    },
+    "config/bots/product_designer.json": {
+      "blob": "5bc6524217071644fbd4cdc923c2589f04322931",
+      "mode": "100644",
+      "lines": 11
+    },
+    "config/bots/product_manager.json": {
+      "blob": "296d30f3ee255736277fb521bf58a9ae95328cf3",
+      "mode": "100644",
+      "lines": 14
+    },
+    "config/bots/product_owner.json": {
+      "blob": "19ec2b70aba91f04d4f7bdb1140c5853b61acccd",
+      "mode": "100644",
+      "lines": 14
+    },
+    "config/bots/qa_engineer.json": {
+      "blob": "eacf9332f57d30473e9069771bf689742d98fcec",
+      "mode": "100644",
+      "lines": 12
+    },
+    "config/bots/release_manager.json": {
+      "blob": "e6875e7ab6445e26ecb8c9b14d0b6d4d8af63fd3",
+      "mode": "100644",
+      "lines": 13
+    },
+    "config/bots/security_engineer.json": {
+      "blob": "43089469430d02103db42eec19dd6671e597f8c0",
+      "mode": "100644",
+      "lines": 13
+    },
+    "config/bots/solution_architect.json": {
+      "blob": "328ee107557e9160fe5d50cb57e72cc49159d3fb",
+      "mode": "100644",
+      "lines": 13
+    },
+    "config/bots/sre_engineer.json": {
+      "blob": "98d0d47c3c2baf53cc1f6f78eb6ef5c71aef09fc",
+      "mode": "100644",
+      "lines": 11
+    },
+    "config/bots/support_engineer.json": {
+      "blob": "8baa32235ba82297bc40563c43b0123e7e8d303b",
+      "mode": "100644",
+      "lines": 12
+    },
+    "config/bots/tech_lead.json": {
+      "blob": "294f6e8ea4b410b24ad718d15baa2caa76f75be7",
+      "mode": "100644",
+      "lines": 13
+    },
+    "config/bots/technical_writer.json": {
+      "blob": "dbe81e4bf84aa7e00dfa72ba28e831d8b0e5ce2f",
+      "mode": "100644",
+      "lines": 14
+    },
+    "config/bots/test_automation_engineer.json": {
+      "blob": "ff5774087c047126060f8039418e3b286cd3f7ba",
+      "mode": "100644",
+      "lines": 12
+    },
+    "config/bots/ui_engineer.json": {
+      "blob": "3b212c6c0869fb115d40ef28ef63c7e82e4ba97c",
+      "mode": "100644",
+      "lines": 11
+    },
+    "config/bots/ux_researcher.json": {
+      "blob": "4f69d90d697db27706feada15029e9eb22d9c0fb",
+      "mode": "100644",
+      "lines": 12
+    },
+    "config/goal.example.json": {
+      "blob": "9b7b341fa3d6a407c859bf8021198b9bbd8eab48",
+      "mode": "100644",
+      "lines": 43
+    },
+    "config/runtime.example.json": {
+      "blob": "cfe47f0a83919cf3900485ffdcbf9dfbfa41d787",
+      "mode": "100644",
+      "lines": 175
+    },
+    "config/telegram-acl.example.json": {
+      "blob": "b48f7ce1bea6d6accbccdff61ce790293e96a62b",
+      "mode": "100644",
+      "lines": 7
+    },
+    "config/telegram.example.json": {
+      "blob": "6885becab37eb90b9cff0c67ba2fc4ec985356c7",
+      "mode": "100644",
+      "lines": 18
+    },
+    "deploy/agent-egress/Dockerfile": {
+      "blob": "b654641191bab25bdc5826704c2e9eec0728a25a",
+      "mode": "100644",
+      "lines": 7
+    },
+    "deploy/agent-egress/policy.json": {
+      "blob": "3a9e391a5b06edec5a238f67a568ab5e713ad157",
+      "mode": "100644",
+      "lines": 10
+    },
+    "deploy/agent-egress/proxy.mjs": {
+      "blob": "3fe9e02fdcf7990b17be5e2d47f62d1d8f8f9427",
+      "mode": "100644",
+      "lines": 88
+    },
+    "deploy/agent-image/Dockerfile": {
+      "blob": "e1d8eda19879de8e68bd62512ff441c1a158cb01",
+      "mode": "100644",
+      "lines": 19
+    },
+    "deploy/agent-image/gogo-agent-entry": {
+      "blob": "2c993eda0bf0cad9b9993d5918ee8dba471ba988",
+      "mode": "100755",
+      "lines": 4
+    },
+    "deploy/gogo-agentic.service.example": {
+      "blob": "f58f0936ffea30f10e274a0dcb7a20ce57f9a768",
+      "mode": "100644",
+      "lines": 25
+    },
+    "docs/01-architecture.md": {
+      "blob": "fb5018859507a40ad12e2d21ae5a68ccb4faa631",
+      "mode": "100644",
+      "lines": 63
+    },
+    "docs/02-harness-policy-security.md": {
+      "blob": "9745745eb9a073a775b3877303d001b81e2c2fe4",
+      "mode": "100644",
+      "lines": 45
+    },
+    "docs/03-loop-recovery.md": {
+      "blob": "3f5f3d5f39256b287baaed7fd1628b776dbf2d47",
+      "mode": "100644",
+      "lines": 47
+    },
+    "docs/04-context-engineering.md": {
+      "blob": "e27f8edac30da7985c120f80934e54bcf02ae17e",
+      "mode": "100644",
+      "lines": 55
+    },
+    "docs/05-prompt-skills.md": {
+      "blob": "9e1fe63509ba4d1fcf376d89d961f8388b0426b1",
+      "mode": "100644",
+      "lines": 52
+    },
+    "docs/06-orchestration.md": {
+      "blob": "444cb6c7c4357f78bc22d472419cacfa54242307",
+      "mode": "100644",
+      "lines": 44
+    },
+    "docs/07-verification-evaluation.md": {
+      "blob": "f4d8a497408a4ff34de153e623bffd0f18d40428",
+      "mode": "100644",
+      "lines": 67
+    },
+    "docs/08-observability-cost.md": {
+      "blob": "0d6ce1c97b9c3dc3f6ddfc437fcba6657108664c",
+      "mode": "100644",
+      "lines": 34
+    },
+    "docs/09-roadmap.md": {
+      "blob": "b6006c32921646d636635b7398fce0a24e68b004",
+      "mode": "100644",
+      "lines": 60
+    },
+    "docs/10-current-state.md": {
+      "blob": "ef70dd9dbbd6344d7236eb45e0144822d68d1727",
+      "mode": "100644",
+      "lines": 37
+    },
+    "docs/ARCHITECTURE-GOAL-DRIVEN.md": {
+      "blob": "989684d9feaec87e12c78c608aec60396d302e9b",
+      "mode": "100644",
+      "lines": 184
+    },
+    "docs/GOAL-ENGINE-OPERATIONS.md": {
+      "blob": "dd1fd3243cdd85750e33d1a0e6057532a36a3707",
+      "mode": "100644",
+      "lines": 484
+    },
+    "docs/GOAL-OPERATING-FLOWS.md": {
+      "blob": "845ba8ec3167e6f028af3e3ffb49a1f634d6c7fb",
+      "mode": "100644",
+      "lines": 385
+    },
+    "docs/GOAL-REVIEW-PERSISTENCE.md": {
+      "blob": "cc0566a39bb71a427de8789eba8cf3a188424699",
+      "mode": "100644",
+      "lines": 25
+    },
+    "docs/GOAL-TELEGRAM-VERIFICATION.md": {
+      "blob": "423908e120e24d98b1fb93f6ed26446fb00b1052",
+      "mode": "100644",
+      "lines": 48
+    },
+    "docs/GOAL-TELEGRAM.md": {
+      "blob": "050f55fad43baee01b242d1ddefaaab894c9a698",
+      "mode": "100644",
+      "lines": 313
+    },
+    "docs/INFRA-GOAL-CHECKS.md": {
+      "blob": "2cb5f86d73fa51f73e1f55d8801d1f688c9afb8c",
+      "mode": "100644",
+      "lines": 118
+    },
+    "docs/INSTALL-RUN-BENCHMARK.md": {
+      "blob": "19e8e71a868727081b7673f91869bf9cbfdc74ea",
+      "mode": "100644",
+      "lines": 119
+    },
+    "docs/ISSUE-FINDING-RESOLUTION.md": {
+      "blob": "f6d5144d2f82b1589076047d43bcd8fa4d0a846a",
+      "mode": "100644",
+      "lines": 84
+    },
+    "docs/LOG-RETENTION.md": {
+      "blob": "52cf5ec61e2e95f5522cc04f8b31c5291f9a928e",
+      "mode": "100644",
+      "lines": 72
+    },
+    "docs/MENTION-HANDOFF-WORKFLOW.md": {
+      "blob": "848b0b536c65fd135401e7c84144345fdd8e4594",
+      "mode": "100644",
+      "lines": 125
+    },
+    "docs/OPERATIONS-SSM-TELEGRAM.md": {
+      "blob": "d213239df9f4035ad73beb44656126a180cb611e",
+      "mode": "100644",
+      "lines": 181
+    },
+    "docs/PM-NATURAL-LANGUAGE.md": {
+      "blob": "0cb84f493b31312ee37e81c596113316d05aa312",
+      "mode": "100644",
+      "lines": 68
+    },
+    "docs/PRODUCTION-PR-REVIEW.md": {
+      "blob": "c5db35d3b228c9faa73d6dd327febedca754442c",
+      "mode": "100644",
+      "lines": 176
+    },
+    "docs/RELEASE-BOT.md": {
+      "blob": "d54759a97bd16dd4eb1e935bb120b72f8e487ded",
+      "mode": "100644",
+      "lines": 93
+    },
+    "docs/SERVE-LAUNCHD.md": {
+      "blob": "38638dc79d0c25bb5efd8e6edb993bde20e0abb2",
+      "mode": "100644",
+      "lines": 139
+    },
+    "docs/SETUP.md": {
+      "blob": "625ed2fc1affdc90d816f06fa03d918e6dda5c84",
+      "mode": "100644",
+      "lines": 221
+    },
+    "docs/SPRINT-RETROSPECTIVE.md": {
+      "blob": "c33528ddcc856425fd003e1e2ed54d069cc92d43",
+      "mode": "100644",
+      "lines": 98
+    },
+    "docs/TEAM-ROLES-AND-BOTS.md": {
+      "blob": "24373f37741e44e1ba1d4862f65f9923e2c83ca5",
+      "mode": "100644",
+      "lines": 149
+    },
+    "docs/TELEGRAM-TOPIC-CAPACITY.md": {
+      "blob": "506af0fe15c85df8e9c6811024ddc04b774eed67",
+      "mode": "100644",
+      "lines": 89
+    },
+    "docs/agent-canary.md": {
+      "blob": "815f100b145954fbf9a06d2c85c571a4840b0349",
+      "mode": "100644",
+      "lines": 262
+    },
+    "docs/decisions/0001-thin-orchestrator.md": {
+      "blob": "fb350694fa26fd59ca2bcae8671facf1a8ba7e2e",
+      "mode": "100644",
+      "lines": 32
+    },
+    "docs/design/agent-cli-containers.md": {
+      "blob": "649d0fd0caa5e18e36f5eb989222ebeebafbac02",
+      "mode": "100644",
+      "lines": 277
+    },
+    "docs/design/goal-api-adapters.md": {
+      "blob": "81e50138ee9d10fc963a3448543a511288265e1c",
+      "mode": "100644",
+      "lines": 506
+    },
+    "docs/design/goal-cancel-supersede.md": {
+      "blob": "37baa957e5dd6eb5cfed7b3b0151f2e82b05b82b",
+      "mode": "100644",
+      "lines": 629
+    },
+    "docs/design/goal-headless.md": {
+      "blob": "492e61f8b3aefe3a73f12daf19901416f70e17d3",
+      "mode": "100644",
+      "lines": 508
+    },
+    "docs/design/goal-review-fix-loop.md": {
+      "blob": "d9c00b2296561d13882836ac26b7b153064278aa",
+      "mode": "100644",
+      "lines": 306
+    },
+    "docs/design/goal-review-fix-slice2.md": {
+      "blob": "e3c8a58a7ed3d2deb03614fadee28eb31bb75f3c",
+      "mode": "100644",
+      "lines": 54
+    },
+    "docs/design/telegram-topic-lifecycle.md": {
+      "blob": "9edd0ff5bbe0f3794b7b17101d5d2e82143aad48",
+      "mode": "100644",
+      "lines": 280
+    },
+    "docs/retro/2026-11-15-goal-review-flow.md": {
+      "blob": "6ef5f714127646be29c75edf6a346b6140cf9db0",
+      "mode": "100644",
+      "lines": 80
+    },
+    "docs/telegram-topic-operations.md": {
+      "blob": "7696c3c6587a19e4d24e917b2119401611f7080a",
+      "mode": "100644",
+      "lines": 172
+    },
+    "examples/task.json": {
+      "blob": "5e58f9e925d65a8c53c01252e23b513baf562d81",
+      "mode": "100644",
+      "lines": 51
+    },
+    "package-lock.json": {
+      "blob": "4bedc8dbad17a8d486281c60646be8ad2159e487",
+      "mode": "100644",
+      "lines": 18
+    },
+    "package.json": {
+      "blob": "b0ce965905810fbe3f0f9435679251602f0c37fa",
+      "mode": "100644",
+      "lines": 27
+    },
+    "rules/workflow.md": {
+      "blob": "fe724162007339be6e7d346ef01423a164c2ea7e",
+      "mode": "100644",
+      "lines": 15
+    },
+    "schemas/task.schema.json": {
+      "blob": "b26cfb44ca5a5d9666f285fe882b3ae4185d2259",
+      "mode": "100644",
+      "lines": 212
+    },
+    "scripts/agent-canary/build-evidence.mjs": {
+      "blob": "ddaea848a547573252af41d6047ac627e2cb0d65",
+      "mode": "100644",
+      "lines": 13
+    },
+    "scripts/agent-canary/build.sh": {
+      "blob": "ac18510d84fc0e2fb67ced623a2ea1fd52beffba",
+      "mode": "100755",
+      "lines": 16
+    },
+    "scripts/agent-canary/canary.mjs": {
+      "blob": "ec432670f24d5de22a5393c5c9fa8d1c9e27b182",
+      "mode": "100644",
+      "lines": 179
+    },
+    "scripts/agent-canary/controller-fixture.mjs": {
+      "blob": "f579a76d524e382b498356b818004b4defdfed9b",
+      "mode": "100644",
+      "lines": 7
+    },
+    "scripts/agent-canary/keychain-probe.mjs": {
+      "blob": "ca0276132d358ba615acaa60c687f4bd973f7187",
+      "mode": "100644",
+      "lines": 14
+    },
+    "scripts/agent-canary/lifecycle.mjs": {
+      "blob": "30f6e88fb44554817177fddde826750f8d362b21",
+      "mode": "100644",
+      "lines": 125
+    },
+    "scripts/agent-canary/lifecycle.sh": {
+      "blob": "91b869fdb9c4b0569dfa1deeb3edd02e7a373124",
+      "mode": "100755",
+      "lines": 6
+    },
+    "scripts/agent-canary/login.mjs": {
+      "blob": "0a581621bf773e2e79164e5459de18d1746fada8",
+      "mode": "100644",
+      "lines": 69
+    },
+    "scripts/agent-canary/network-probe.mjs": {
+      "blob": "a61cb7e153dd80847fedcf2a1fb6d5134a1e72ea",
+      "mode": "100644",
+      "lines": 34
+    },
+    "scripts/agent-canary/pin-base.sh": {
+      "blob": "76ef947e5e49d268c54a2a88fb8641299a5d0b89",
+      "mode": "100755",
+      "lines": 20
+    },
+    "scripts/agent-canary/process.mjs": {
+      "blob": "4142e94a76f00f539bd0eac76fcfc2d441b9a2c5",
+      "mode": "100644",
+      "lines": 17
+    },
+    "scripts/agent-canary/proxy-fixtures.mjs": {
+      "blob": "8b66fe93dbe4f201d39c821217b895192757cabb",
+      "mode": "100644",
+      "lines": 23
+    },
+    "scripts/agent-canary/q1-claude-setup-token.sh": {
+      "blob": "debc67e718f5da46e44f4132af150bda59213f38",
+      "mode": "100755",
+      "lines": 6
+    },
+    "scripts/agent-canary/q2-codex-device.sh": {
+      "blob": "e65495b5a530aea87d17fde38de90509abeaed66",
+      "mode": "100755",
+      "lines": 6
+    },
+    "scripts/agent-canary/q3-refresh-restart.sh": {
+      "blob": "84bfc54cb453056b9f94c2f2ee703f10c1e778cc",
+      "mode": "100755",
+      "lines": 6
+    },
+    "scripts/agent-canary/q4-24h-check.sh": {
+      "blob": "7ab7c1cf993558f171488d5a2e802d9f291d65c8",
+      "mode": "100755",
+      "lines": 6
+    },
+    "scripts/agent-canary/q5-sandbox.sh": {
+      "blob": "b3226b9ab49f1eda6507c452fe3d83b1b5157a58",
+      "mode": "100755",
+      "lines": 6
+    },
+    "scripts/agent-canary/q6-egress.sh": {
+      "blob": "9251e235ddf2c2e5e67f4ae1f5d07aa0cff17e2d",
+      "mode": "100755",
+      "lines": 6
+    },
+    "scripts/agent-canary/reaper.mjs": {
+      "blob": "5d32c613c386c381244d5e2313512e4135ff0595",
+      "mode": "100644",
+      "lines": 31
+    },
+    "scripts/agent-canary/records.mjs": {
+      "blob": "1c1c906978f1a49328b8676da3cd9dc61bcfac9d",
+      "mode": "100644",
+      "lines": 22
+    },
+    "scripts/agent-canary/runtime.mjs": {
+      "blob": "0dc623dfa6193906e5a5891bfd93ce6643ddabed",
+      "mode": "100644",
+      "lines": 242
+    },
+    "scripts/aws-profile.mjs": {
+      "blob": "8ea66bfaab9b03180c7ee46ea5e850ee7630bf80",
+      "mode": "100644",
+      "lines": 56
+    },
+    "scripts/bootstrap-telegram-group.mjs": {
+      "blob": "89090db5fa93827d33a77291642dd27c4dfc4000",
+      "mode": "100644",
+      "lines": 141
+    },
+    "scripts/configure-pr-ai-review.mjs": {
+      "blob": "ac2984ad2ce38b9a7bf877647ff9f1a6b4d14f2a",
+      "mode": "100644",
+      "lines": 49
+    },
+    "scripts/enable-claude-intent.mjs": {
+      "blob": "c60808a5e644eaea05cabd0d03ec8c2dcdab846d",
+      "mode": "100644",
+      "lines": 44
+    },
+    "scripts/provision-managed-bots.mjs": {
+      "blob": "d70bc0a1bacfdd2041a0158876efcc9bed524061",
+      "mode": "100644",
+      "lines": 580
+    },
+    "scripts/release-probe.mjs": {
+      "blob": "274aabf69f9a9a4e17f6734c521da8b97e0d047e",
+      "mode": "100644",
+      "lines": 27
+    },
+    "scripts/restore-bot-token.mjs": {
+      "blob": "556e29926351412b77426dcb010df7349ef63f37",
+      "mode": "100644",
+      "lines": 173
+    },
+    "scripts/serve-launchd/install.sh": {
+      "blob": "68a16537b541545cb875696f223d67d2839f5916",
+      "mode": "100755",
+      "lines": 135
+    },
+    "scripts/serve-launchd/journal-idle.mjs": {
+      "blob": "dbbf1cfca1cdb9e7120ddf66832e660451706e7c",
+      "mode": "100644",
+      "lines": 44
+    },
+    "scripts/serve-launchd/serve.sh": {
+      "blob": "dde7a31509c6ee76083763265a678c4eecfacfd7",
+      "mode": "100755",
+      "lines": 18
+    },
+    "scripts/serve-launchd/watch.sh": {
+      "blob": "10980ad5871d8e28b127d76d02f159c20fbb7322",
+      "mode": "100755",
+      "lines": 156
+    },
+    "scripts/setup-agent-manager-ssm.sh": {
+      "blob": "79146614f576025adce81be30e533eae51c869a5",
+      "mode": "100644",
+      "lines": 77
+    },
+    "scripts/setup-claude-intent-ssm.sh": {
+      "blob": "bba740b485cae045b73138dc3e563e8405ab2984",
+      "mode": "100644",
+      "lines": 47
+    },
+    "scripts/setup-goal-planner-ssm.sh": {
+      "blob": "aa2be4a4f9482ea546333124e616e51400ee12e2",
+      "mode": "100644",
+      "lines": 47
+    },
+    "scripts/setup-jev-ssm.sh": {
+      "blob": "7649350e9a1d33d9a85ec8b764b4014bde7a76c7",
+      "mode": "100644",
+      "lines": 47
+    },
+    "scripts/setup-runtime-ssm.mjs": {
+      "blob": "3bd34a78ad516d39da833e545cc57fad94eb5f56",
+      "mode": "100644",
+      "lines": 84
+    },
+    "scripts/setup-telegram-roles.mjs": {
+      "blob": "2ae77eb678b7fa1dcdd770cfd951e096e9f35aab",
+      "mode": "100644",
+      "lines": 157
+    },
+    "scripts/verify-agent-manager.sh": {
+      "blob": "a2a2945dc7de5e4a723d1c5cec6a7630b6b811c0",
+      "mode": "100644",
+      "lines": 48
+    },
+    "scripts/verify-claude-restricted.mjs": {
+      "blob": "dfb98817f0d1aeb8a360f9dcf3058407b8f85cd1",
+      "mode": "100644",
+      "lines": 133
+    },
+    "scripts/verify-live-role-skills.mjs": {
+      "blob": "85d35cbb93ee9e740766bb08cec70d1888606778",
+      "mode": "100644",
+      "lines": 56
+    },
+    "scripts/verify-role-skills.mjs": {
+      "blob": "28c8fde9c07588ea47e87be45e3503e3b98ecf9e",
+      "mode": "100644",
+      "lines": 60
+    },
+    "skills/roles/ai-engineer/SKILL.md": {
+      "blob": "0c439624e472801e61225d90a332257b840e4d29",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/ai-engineer/modules/agent-evaluation/SKILL.md": {
+      "blob": "0c6915d281cf1e0eab37f572a688580f6f743d98",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/backend-engineer/SKILL.md": {
+      "blob": "38c38f9e15963dc8599ba54576005080152f32d2",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/backend-engineer/modules/contract-first/SKILL.md": {
+      "blob": "9da9383689c62578a11b2f779b22982119b7f162",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/backend-engineer/modules/tdd/SKILL.md": {
+      "blob": "60c014f4c707a14e138c11df369d0e2baa485fce",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/business-analyst/SKILL.md": {
+      "blob": "c1da672271e298b00c83966f50a1a585840449f5",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/business-analyst/modules/acceptance-matrix/SKILL.md": {
+      "blob": "e69a65ddd2496a82763cb77760f373b754394546",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/code-reviewer/SKILL.md": {
+      "blob": "4a68b133bb76b89ab504d573c8aae2149182b0bf",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/code-reviewer/modules/independent-review/SKILL.md": {
+      "blob": "4ff459834ba1aac4dac5aa42e4e07843d69ec7fe",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/data-engineer/SKILL.md": {
+      "blob": "3b5d28bdbeb0da2b229c65ff62f9c3888a9c68e9",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/data-engineer/modules/lineage-quality/SKILL.md": {
+      "blob": "8eaeb1edcb4bfc18e93f86ac617bfdafdb309409",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/database-engineer/SKILL.md": {
+      "blob": "5b4b79284c4152ca28608e5dec648ff7d80e1dbd",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/database-engineer/modules/migration-safety/SKILL.md": {
+      "blob": "c227ca6e28f114077741e9cb7a159ac0f44528d6",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/delivery-manager/SKILL.md": {
+      "blob": "c76adfd0b726226300d9c3044ccf44fc77665a56",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/delivery-manager/modules/dependency-coordination/SKILL.md": {
+      "blob": "08f8cd341e51239bb6f858af4f4934d750cc2356",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/devops-engineer/SKILL.md": {
+      "blob": "5596286aaebeab2b44b60e3770a6f60a921dbf28",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/devops-engineer/modules/deployment-readiness/SKILL.md": {
+      "blob": "58ac30fff447544f52c977755d82fe22b64e6499",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/frontend-engineer/SKILL.md": {
+      "blob": "29512d7a0514770aa05f4d0d14532591c7ef3d58",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/frontend-engineer/modules/screen-state/SKILL.md": {
+      "blob": "04d5cf0aae4a8e5fb88cf5a6c93c2bb573bbeae6",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/mobile-engineer/SKILL.md": {
+      "blob": "4de5ffdd6aa7ee2dea5981dc17ade7dad396cb01",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/mobile-engineer/modules/api-integration/SKILL.md": {
+      "blob": "38c15c57142050906496e5f7604c1a9581ae69a4",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/mobile-engineer/modules/device-verification/SKILL.md": {
+      "blob": "ca5da3de289c8ce10be29465abf58952d0d7f820",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/product-designer/SKILL.md": {
+      "blob": "baa7d1163877d5f0cf89dac97ef3086bf135c4f7",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/product-designer/modules/design-handoff/SKILL.md": {
+      "blob": "09a703498abd83d63a8d76f05e49ab8bdc729dea",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/product-manager/SKILL.md": {
+      "blob": "f46c7194b376dd46582e90f3b2618dfbe342bf7d",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/product-manager/modules/outcome-metrics/SKILL.md": {
+      "blob": "790c0c04c4a47a5d56864172072c437b9a3f206e",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/product-owner/SKILL.md": {
+      "blob": "f1644df71b05795f933040e81ec2a72a86a97f22",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/product-owner/modules/user-story/SKILL.md": {
+      "blob": "bbe5ab6d063687b89dbbfa69b7bfae7f828677c1",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/project-manager/SKILL.md": {
+      "blob": "27ba0c2347a8a54ae37cd9a8ceebca515dcd1d35",
+      "mode": "100644",
+      "lines": 35
+    },
+    "skills/roles/project-manager/modules/planning-risk/SKILL.md": {
+      "blob": "56f8b8c9d3bfee68b825c8f55906619b44a2219f",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/qa-engineer/SKILL.md": {
+      "blob": "99c2652f9ed7669e32521da80940e0468ed45f7e",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/qa-engineer/modules/risk-coverage/SKILL.md": {
+      "blob": "8d4e89b7df1dbd11d687b1b70501ee5f096e7c41",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/release-manager/SKILL.md": {
+      "blob": "f0c1316364b11b98a1eaded59cd42d6cf55e2912",
+      "mode": "100644",
+      "lines": 34
+    },
+    "skills/roles/release-manager/modules/release-gate/SKILL.md": {
+      "blob": "526f6faf2a746c22f8a84581679966aee0607edb",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/security-engineer/SKILL.md": {
+      "blob": "1f43b811257fdd14bf54f46b660edfb2dedbd85e",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/security-engineer/modules/threat-model/SKILL.md": {
+      "blob": "58437c2d0a6b5873f0e3802842dc9f234d283dc6",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/solution-architect/SKILL.md": {
+      "blob": "ac558cda401005a23c3d9eef10e1d0d8699d3750",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/solution-architect/modules/adr/SKILL.md": {
+      "blob": "b29ae813f1e32ea8edc7623187fea34c8c5dfe25",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/sre-engineer/SKILL.md": {
+      "blob": "5e4d64033a0b87ea9b9b195ecd9b25c4d48b7d01",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/sre-engineer/modules/incident-runbook/SKILL.md": {
+      "blob": "c553dab610c2962849d3d040f4c2404bc51f2433",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/support-engineer/SKILL.md": {
+      "blob": "941861db219a8f2c0e221a9d2273da9a03ea6251",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/support-engineer/modules/repro-escalation/SKILL.md": {
+      "blob": "b39f15ba6d4b3ff207b813610550f1bb135bf586",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/tech-lead/SKILL.md": {
+      "blob": "47dab54ca53e9f8d6ad2df2c6d165dc14e0c4ff6",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/tech-lead/modules/implementation-slices/SKILL.md": {
+      "blob": "d2ec014fb166659ffef9353b71b6217bccd03473",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/technical-writer/SKILL.md": {
+      "blob": "d785feb7ab0a050447e66dcbeac5b1870751eb6e",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/technical-writer/modules/docs-verification/SKILL.md": {
+      "blob": "a13c2549b05fd27ac8c10ba404d5a55d9772f5ff",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/test-automation-engineer/SKILL.md": {
+      "blob": "5aaad8ea08c6a074a5ced7fbd2bd6bf735788965",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/test-automation-engineer/modules/e2e-reliability/SKILL.md": {
+      "blob": "b3b39eaadfce4c09c00b2a750ca975f3b7cb9b53",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/ui-engineer/SKILL.md": {
+      "blob": "03fc4149c98abe5d49f1809b17f335fb03ef7ef5",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/ui-engineer/modules/accessibility-gates/SKILL.md": {
+      "blob": "886db34bba2a8894edb7989907f6d4d675fcc7e2",
+      "mode": "100644",
+      "lines": 5
+    },
+    "skills/roles/ux-researcher/SKILL.md": {
+      "blob": "778c6eb877f12ad980c64f4573f4da2e488e1dfc",
+      "mode": "100644",
+      "lines": 26
+    },
+    "skills/roles/ux-researcher/modules/usability-study/SKILL.md": {
+      "blob": "883bb13834d05a16c1429a5f6894da5f6c6288ab",
+      "mode": "100644",
+      "lines": 5
+    },
+    "src/acceptance-criteria.js": {
+      "blob": "3e4c7f579f6a966200dda3b91b3f1fd35cdd0f43",
+      "mode": "100644",
+      "lines": 3
+    },
+    "src/activity.js": {
+      "blob": "0b0696f546aff7c9eeea2073191936950aebb5e7",
+      "mode": "100644",
+      "lines": 51
+    },
+    "src/agent-router.js": {
+      "blob": "8c7a135a073c21915fa5454795cd67d34fe3b019",
+      "mode": "100644",
+      "lines": 143
+    },
+    "src/aws-profile.js": {
+      "blob": "af115f42d6e81978574933d9d6bea8d78ed4760c",
+      "mode": "100644",
+      "lines": 74
+    },
+    "src/aws-relogin.js": {
+      "blob": "9c03c82e66b9a6ab464a2c9aaefbc1d41d2a4de2",
+      "mode": "100644",
+      "lines": 192
+    },
+    "src/bot-inventory.js": {
+      "blob": "df3640ba7aef29520bfae7525d74212ad0cc3a77",
+      "mode": "100644",
+      "lines": 26
+    },
+    "src/bot-token-restore.js": {
+      "blob": "1d2af1a9b7b99e6bbbbf306d39f6800c62396c3e",
+      "mode": "100644",
+      "lines": 18
+    },
+    "src/check-summary.js": {
+      "blob": "83ac5c4bf232b5a3d9310b742b7ce5b3d4072ac5",
+      "mode": "100644",
+      "lines": 40
+    },
+    "src/checkpoints.js": {
+      "blob": "8f87723032fa1b3d7a1949b530bfeb2901e1c416",
+      "mode": "100644",
+      "lines": 213
+    },
+    "src/claude-intent.js": {
+      "blob": "97d57b557cff6b7f0e01b6f0d1a962fab9bb2f88",
+      "mode": "100644",
+      "lines": 92
+    },
+    "src/commands.js": {
+      "blob": "1e1c0650750acc6526ab17e3ef9e41b1f2ea0ac6",
+      "mode": "100644",
+      "lines": 93
+    },
+    "src/contract-handoff.js": {
+      "blob": "2aa7450f1ef3cce24dc72d8bd194009cfa8c74a1",
+      "mode": "100644",
+      "lines": 79
+    },
+    "src/contract-policy.js": {
+      "blob": "fc42e561d557e8519b3397b91d2a6b2571f9ce04",
+      "mode": "100644",
+      "lines": 6
+    },
+    "src/core.js": {
+      "blob": "522694ba9f71188297babdeb36a7b1ae65cc3dc2",
+      "mode": "100644",
+      "lines": 338
+    },
+    "src/engine.js": {
+      "blob": "36bdf011236dc9e6719b6c398ae51ae04fcafe6f",
+      "mode": "100644",
+      "lines": 319
+    },
+    "src/fail-before.js": {
+      "blob": "f7911bf0cba43918547d1039b4b7b18184d6effe",
+      "mode": "100644",
+      "lines": 106
+    },
+    "src/github-failure.js": {
+      "blob": "10840068b3e8738789732b031d1e5d61a95d690e",
+      "mode": "100644",
+      "lines": 33
+    },
+    "src/github-wrapper-env.js": {
+      "blob": "a9fbf6526c795dc5d17abab2f5a883b2c75034f9",
+      "mode": "100644",
+      "lines": 15
+    },
+    "src/goal-approval.js": {
+      "blob": "7805185903d25b8f3e87464708ef4cb70b2dfc34",
+      "mode": "100644",
+      "lines": 77
+    },
+    "src/goal-archive-journal.js": {
+      "blob": "59d40f1304186080d61a151a135b3cb316abd1e4",
+      "mode": "100644",
+      "lines": 62
+    },
+    "src/goal-archive-storage.js": {
+      "blob": "31f19e9809d81f2126e1708b77053e8d83ccf52f",
+      "mode": "100644",
+      "lines": 92
+    },
+    "src/goal-archive.js": {
+      "blob": "2af43e8fe423af11eacb6da4dac4dbf21b28fe97",
+      "mode": "100644",
+      "lines": 543
+    },
+    "src/goal-artifacts.js": {
+      "blob": "3082405ed52f3013164ea21db5b5950f3d305ca9",
+      "mode": "100644",
+      "lines": 73
+    },
+    "src/goal-capacity.js": {
+      "blob": "dab0437945f2d7aa89102b9aace48a6e4e55a449",
+      "mode": "100644",
+      "lines": 130
+    },
+    "src/goal-checks.js": {
+      "blob": "5bdffde16c48b2697eae383430454af3fbcf7d0b",
+      "mode": "100644",
+      "lines": 101
+    },
+    "src/goal-context.js": {
+      "blob": "396e647a6a93b90b165a383c1c7dbbdaafe9cd3f",
+      "mode": "100644",
+      "lines": 28
+    },
+    "src/goal-cost.js": {
+      "blob": "e356cf91a33b60dc387e5bac5433f9a9d0c170b5",
+      "mode": "100644",
+      "lines": 95
+    },
+    "src/goal-dashboard-render.js": {
+      "blob": "e928f9103218248654f4b9651cae4e06993b8cf4",
+      "mode": "100644",
+      "lines": 95
+    },
+    "src/goal-dashboard.js": {
+      "blob": "3da0bee44a4137cad9eb5991300f92bef636b677",
+      "mode": "100644",
+      "lines": 312
+    },
+    "src/goal-evidence.js": {
+      "blob": "799b7741ce946c9e66a278da7c628c582863b83e",
+      "mode": "100644",
+      "lines": 246
+    },
+    "src/goal-execution.js": {
+      "blob": "637db633b918e1e4c8e2362abbc7c0a7afa8b25d",
+      "mode": "100644",
+      "lines": 310
+    },
+    "src/goal-github-text.js": {
+      "blob": "fda1fe1a5965eec9f4483ef5e6914dda1536b69d",
+      "mode": "100644",
+      "lines": 3
+    },
+    "src/goal-github.js": {
+      "blob": "a8372d055db2a9acbea9f6beab8f9cb9a7b8c919",
+      "mode": "100644",
+      "lines": 314
+    },
+    "src/goal-infra.js": {
+      "blob": "53ab41678e228567e89be1a2702be8d2fbdd02fe",
+      "mode": "100644",
+      "lines": 80
+    },
+    "src/goal-journal.js": {
+      "blob": "932db80e6b97be88a343c06fcd93812074613c19",
+      "mode": "100644",
+      "lines": 1124
+    },
+    "src/goal-merge-evidence.js": {
+      "blob": "ad0f77d0917f6de354a84630c1e16f41942f7cbd",
+      "mode": "100644",
+      "lines": 12
+    },
+    "src/goal-notification-router.js": {
+      "blob": "2d641389a39b2542de1be2f5d9f6a49a24ff397d",
+      "mode": "100644",
+      "lines": 60
+    },
+    "src/goal-operator.js": {
+      "blob": "a2e3ca48363e39894b65986908c8e8eb350dbe24",
+      "mode": "100644",
+      "lines": 11
+    },
+    "src/goal-orchestrator.js": {
+      "blob": "66d6f1a78b867130f68aab33d2fc601a8161ffa9",
+      "mode": "100644",
+      "lines": 160
+    },
+    "src/goal-owner-input.js": {
+      "blob": "f8842aad96225ad65f0b0a690219f291d56644ff",
+      "mode": "100644",
+      "lines": 372
+    },
+    "src/goal-plan.js": {
+      "blob": "0098fe82dbe4b71ab1c0be117f76cdfd27c00a56",
+      "mode": "100644",
+      "lines": 126
+    },
+    "src/goal-planner.js": {
+      "blob": "98db651b81a6f68aa379fd98ef32f061883923b9",
+      "mode": "100644",
+      "lines": 171
+    },
+    "src/goal-pr-update.js": {
+      "blob": "b37cf02adffb5fa0bb94e8edc6389b4bc6b9e7c2",
+      "mode": "100644",
+      "lines": 468
+    },
+    "src/goal-ref.js": {
+      "blob": "8eea07cdf1700cdd7db2f899e40fc33b4c23aeff",
+      "mode": "100644",
+      "lines": 6
+    },
+    "src/goal-replan.js": {
+      "blob": "26abb5a75a52b8f7c152fd92c8cf68eff5efbc06",
+      "mode": "100644",
+      "lines": 76
+    },
+    "src/goal-review-artifacts.js": {
+      "blob": "ec13660111596ea9229de310f174cd0d39fd7152",
+      "mode": "100644",
+      "lines": 149
+    },
+    "src/goal-review-binding.js": {
+      "blob": "6d766a112e401d3e56bc51bedb8dab2053dde0b3",
+      "mode": "100644",
+      "lines": 77
+    },
+    "src/goal-review-fix-policy.js": {
+      "blob": "c5805b8e26a9e29a4d07f7369cf3cdfc7b735c7e",
+      "mode": "100644",
+      "lines": 64
+    },
+    "src/goal-review-fix.js": {
+      "blob": "58778e23317f7fffd311d61047e4b80dc6bb4c4c",
+      "mode": "100644",
+      "lines": 165
+    },
+    "src/goal-review-journal.js": {
+      "blob": "8f8f9338ced80750ee5e7f1b08022e6a77a06060",
+      "mode": "100644",
+      "lines": 281
+    },
+    "src/goal-review-loop.js": {
+      "blob": "6dc596256d8c9c13d6edba47f21cb48e74ba7cdb",
+      "mode": "100644",
+      "lines": 62
+    },
+    "src/goal-review-push.js": {
+      "blob": "847ecea1a6db16b0ccb665c72ea8d4e1ed79e5c3",
+      "mode": "100644",
+      "lines": 281
+    },
+    "src/goal-review.js": {
+      "blob": "e7622c277a27acfb16fef018451f02bd96dfc20a",
+      "mode": "100644",
+      "lines": 587
+    },
+    "src/goal-risk.js": {
+      "blob": "eabd0a170da74c70edf42f54e98d873ab750e16f",
+      "mode": "100644",
+      "lines": 82
+    },
+    "src/goal-run-lease.js": {
+      "blob": "1e03be4a769793bb160fbed82e5bfa1e240bb25f",
+      "mode": "100644",
+      "lines": 34
+    },
+    "src/goal-runtime.js": {
+      "blob": "9106e52ca9b64420ccd7f955d57216025ae065ef",
+      "mode": "100644",
+      "lines": 264
+    },
+    "src/goal-state-path.js": {
+      "blob": "625850ebdfae6afc86c9a335a2ec588c0f8241f3",
+      "mode": "100644",
+      "lines": 31
+    },
+    "src/goal-supersede.js": {
+      "blob": "b8311b5b8ba3ebd6a5f37957485692174ebc04b6",
+      "mode": "100644",
+      "lines": 167
+    },
+    "src/goal-telegram-format.js": {
+      "blob": "50c1dbdfe1c2d2d1766b8f554073bcec06203915",
+      "mode": "100644",
+      "lines": 1032
+    },
+    "src/goal-telegram.js": {
+      "blob": "8a916b03d7198d9900d5d5f01525f8a302be6729",
+      "mode": "100644",
+      "lines": 2410
+    },
+    "src/goal-termination.js": {
+      "blob": "8bada4d2f66948f43dac46e2e267fa7df557d5b3",
+      "mode": "100644",
+      "lines": 197
+    },
+    "src/goal-topic-batch.js": {
+      "blob": "dcda80f8fbac14eba3e2f5f97866eafa0f7e140d",
+      "mode": "100644",
+      "lines": 109
+    },
+    "src/goal-topic-journal.js": {
+      "blob": "59370d3a00b80bca86514f04cd87c1fbc2b73aed",
+      "mode": "100644",
+      "lines": 145
+    },
+    "src/goal-topics.js": {
+      "blob": "ea631e90e47b9b261ae2f9c8bbdeba6483059afe",
+      "mode": "100644",
+      "lines": 183
+    },
+    "src/goal-work.js": {
+      "blob": "048ad22078b9b5b3c8676d19165ff8b121e92c30",
+      "mode": "100644",
+      "lines": 180
+    },
+    "src/internal-notes.js": {
+      "blob": "722c27bebbdac148eed347e765f06b7f7e20229d",
+      "mode": "100644",
+      "lines": 18
+    },
+    "src/language.js": {
+      "blob": "a88638ffb9e06047ccd1859816c20c65743b52d2",
+      "mode": "100644",
+      "lines": 26
+    },
+    "src/managed-bot-recovery.js": {
+      "blob": "847111ba9c81cddb65be3279da280d6888d841d8",
+      "mode": "100644",
+      "lines": 27
+    },
+    "src/model-policy.js": {
+      "blob": "b4eb765d69b6d925396606359b3e4ecf8e3f85e4",
+      "mode": "100644",
+      "lines": 98
+    },
+    "src/native-cli-policy.js": {
+      "blob": "a3cb95b6b5f1eca8bd577b89df0355eeceaac072",
+      "mode": "100644",
+      "lines": 28
+    },
+    "src/openrouter-content.js": {
+      "blob": "551911ecac602064fe5f0826795b009f003f51b7",
+      "mode": "100644",
+      "lines": 12
+    },
+    "src/openrouter-smoke.js": {
+      "blob": "2ea70308f4d97ace7e7faafb80be0df394dc0024",
+      "mode": "100644",
+      "lines": 23
+    },
+    "src/openrouter.js": {
+      "blob": "8bc83f6214f81504c201378c2333e7916e9af37a",
+      "mode": "100644",
+      "lines": 74
+    },
+    "src/owner-interactions.js": {
+      "blob": "456d71a3ba5491aae2be814adcebb1c568d7175a",
+      "mode": "100644",
+      "lines": 114
+    },
+    "src/pipeline.js": {
+      "blob": "9f91e6b3ba65a4212b25706d41830dc231331688",
+      "mode": "100644",
+      "lines": 136
+    },
+    "src/pr-ai-audit.js": {
+      "blob": "eb717c566503a714557594a53b4b00497e296f4d",
+      "mode": "100644",
+      "lines": 211
+    },
+    "src/pr-planning.js": {
+      "blob": "46cf410b90ddee88874bdaecf7f2ba7bc7642857",
+      "mode": "100644",
+      "lines": 137
+    },
+    "src/process-lifetime.js": {
+      "blob": "b14f2bb39103f6e6f2adb478d737fd074b765eff",
+      "mode": "100644",
+      "lines": 407
+    },
+    "src/release-build-reporter.js": {
+      "blob": "3d82ad39ebf5b3cc852957d75e5a4480a894a373",
+      "mode": "100644",
+      "lines": 121
+    },
+    "src/release-event-sources.js": {
+      "blob": "9f215543940c6cb5f2d0a21781488b7996f5a1fa",
+      "mode": "100644",
+      "lines": 52
+    },
+    "src/release-mobile-evidence.js": {
+      "blob": "c57adc2e9b5532bbf963ca99d365b7e02c8729e9",
+      "mode": "100644",
+      "lines": 102
+    },
+    "src/release-workflow-monitor.js": {
+      "blob": "dab29e8b53db8c5fc1e1eda03d2205da1aa307e7",
+      "mode": "100644",
+      "lines": 32
+    },
+    "src/repository-identity.js": {
+      "blob": "58bf023c9036f44cdde65137c56ac9a39a9d9bf3",
+      "mode": "100644",
+      "lines": 44
+    },
+    "src/resolution-policy.js": {
+      "blob": "361d49619b227bccb8fffa637df939104c529999",
+      "mode": "100644",
+      "lines": 354
+    },
+    "src/retention.js": {
+      "blob": "fd3807a7f6623a063d42bb4c58c3dd82591c6661",
+      "mode": "100644",
+      "lines": 279
+    },
+    "src/retrospective.js": {
+      "blob": "821e6a4fc0554874a341ce3aca3f63204f98c900",
+      "mode": "100644",
+      "lines": 132
+    },
+    "src/review-verdict.js": {
+      "blob": "2939df6469efc580e8762d578df7227a2a8e5af6",
+      "mode": "100644",
+      "lines": 21
+    },
+    "src/review.js": {
+      "blob": "1b648a398c3407ed4782f4b8474ea216ccce1cd6",
+      "mode": "100644",
+      "lines": 168
+    },
+    "src/role-help.js": {
+      "blob": "0326c0c6d3eefd7542afb7719f2992a088700961",
+      "mode": "100644",
+      "lines": 95
+    },
+    "src/roles.js": {
+      "blob": "6ff40f75b86f3371535fe901304226b2c15b2a2c",
+      "mode": "100644",
+      "lines": 121
+    },
+    "src/runtime-config.js": {
+      "blob": "0c6c16d4e6c786fca751612a448341c923f410ab",
+      "mode": "100644",
+      "lines": 32
+    },
+    "src/ssm.js": {
+      "blob": "374d26c50af1f27107df0d9f43585886498dd5e2",
+      "mode": "100644",
+      "lines": 202
+    },
+    "src/task-inbox.js": {
+      "blob": "37cbc2d8ef3e5d9fe3250c73bd13c9d918f11d12",
+      "mode": "100644",
+      "lines": 82
+    },
+    "src/task-questions.js": {
+      "blob": "d4dfbf8b27f2066fbd4fd9736005580d9c6576b3",
+      "mode": "100644",
+      "lines": 159
+    },
+    "src/telegram.js": {
+      "blob": "0a2355097d0d3e2c2cb63eedc4966931f739e331",
+      "mode": "100644",
+      "lines": 1239
+    },
+    "src/tool-caches.js": {
+      "blob": "62d0150520a57d5b74e3a3dd3a2aab09c7575fc9",
+      "mode": "100644",
+      "lines": 27
+    },
+    "test/129-check-repair.test.js": {
+      "blob": "978b612d1929964d7821d63c1e62d636cb7b2825",
+      "mode": "100644",
+      "lines": 237
+    },
+    "test/130-format-failure.test.js": {
+      "blob": "ef000a542ada5304a455c10f6c309a6db4dd0c22",
+      "mode": "100644",
+      "lines": 127
+    },
+    "test/132-tool-caches.test.js": {
+      "blob": "cafc31b6974a1a25af6ced4123712f398d3077f1",
+      "mode": "100644",
+      "lines": 195
+    },
+    "test/134-review-verdict.test.js": {
+      "blob": "9152e52752d91844b8780182a4b3f0f844699480",
+      "mode": "100644",
+      "lines": 130
+    },
+    "test/136-review-format.test.js": {
+      "blob": "3161e57b2e90659e4fe4ca63ef13055e0d280b44",
+      "mode": "100644",
+      "lines": 175
+    },
+    "test/140-wrapper-repo.test.js": {
+      "blob": "aef0664ea9b12473ecae0b1374f6d23771fdc521",
+      "mode": "100644",
+      "lines": 106
+    },
+    "test/142-publish-origin.test.js": {
+      "blob": "e4ace10d5f3edac85b02b205e791aa74ba453afe",
+      "mode": "100644",
+      "lines": 44
+    },
+    "test/144-pr-update.test.js": {
+      "blob": "a1b75c1cabe5777e3fd96c5928d9004610405355",
+      "mode": "100644",
+      "lines": 552
+    },
+    "test/145-fail-before.test.js": {
+      "blob": "5cf4193b3d123ac51d2675cec92a19cc74d118c6",
+      "mode": "100644",
+      "lines": 137
+    },
+    "test/145-notes.test.js": {
+      "blob": "4f03c39a7f1fd042649e78ee2f98299cd010b0e9",
+      "mode": "100644",
+      "lines": 115
+    },
+    "test/145-postmerge.test.js": {
+      "blob": "f3626a6ac525c163b57051ebcde52e267c9cb507",
+      "mode": "100644",
+      "lines": 42
+    },
+    "test/153-repository-identity.test.js": {
+      "blob": "13ab3228e636b41299ff4be54aebdd99e916662a",
+      "mode": "100644",
+      "lines": 190
+    },
+    "test/activity-retro.test.js": {
+      "blob": "81c5c253faf7775c9c04c0831ed258b0e41f41ca",
+      "mode": "100644",
+      "lines": 52
+    },
+    "test/agent-canary-files.test.js": {
+      "blob": "ecb1b0a6e68fe004aa2ad691f7c7e173830f2f39",
+      "mode": "100644",
+      "lines": 169
+    },
+    "test/agent-router.test.js": {
+      "blob": "85180bf9f97100a86b8d05f3fefc9eea9dd82a58",
+      "mode": "100644",
+      "lines": 72
+    },
+    "test/aws-profile.test.js": {
+      "blob": "e52b4c04fa91c861f07ba27dae9d5add7cd1c9e6",
+      "mode": "100644",
+      "lines": 40
+    },
+    "test/aws-relogin.test.js": {
+      "blob": "d378862a9393f22996542852e051505461c3bed7",
+      "mode": "100644",
+      "lines": 453
+    },
+    "test/bot-inventory.test.js": {
+      "blob": "e2ad8730c92fc1cca3c38b91e5f0cf8493a44402",
+      "mode": "100644",
+      "lines": 42
+    },
+    "test/bot-names.test.js": {
+      "blob": "6240c5ef8296a51dc533ffd7937045300a261494",
+      "mode": "100644",
+      "lines": 39
+    },
+    "test/bot-token-restore.test.js": {
+      "blob": "b7ac47a1e4d4df5311f7b932633688195e79b5a1",
+      "mode": "100644",
+      "lines": 41
+    },
+    "test/checkpoints-e2e.test.js": {
+      "blob": "e5fc377ecacefd4bf6cd083b57c7edab117bfecb",
+      "mode": "100644",
+      "lines": 129
+    },
+    "test/claude-intent.test.js": {
+      "blob": "878525c9e3d8c7661a6b3491f5ba6855a8250303",
+      "mode": "100644",
+      "lines": 144
+    },
+    "test/core-finalization.test.js": {
+      "blob": "509a6fa9e754e3ef9dc4457209db96a66b4e98ac",
+      "mode": "100644",
+      "lines": 86
+    },
+    "test/core.test.js": {
+      "blob": "cf7dc57fcaeaa2b4ba5a70aa4b7eea1c654841db",
+      "mode": "100644",
+      "lines": 29
+    },
+    "test/engine-pr-body.test.js": {
+      "blob": "8cfd98ca46e2c45d4e61395013fb904cac291538",
+      "mode": "100644",
+      "lines": 123
+    },
+    "test/fixture-dirs.js": {
+      "blob": "7a442c7c6d7e381088e52b0065da01cd1407a1aa",
+      "mode": "100644",
+      "lines": 37
+    },
+    "test/fixture-dirs.test.js": {
+      "blob": "64b2c3df30b3183bc022aa5d99def7c64c3ac00c",
+      "mode": "100644",
+      "lines": 44
+    },
+    "test/fixture-processes.js": {
+      "blob": "03c1e7aad7649da3af76e510e029b3bef5aec7af",
+      "mode": "100644",
+      "lines": 72
+    },
+    "test/fixture-processes.test.js": {
+      "blob": "636a065311bb05daa45dd7173d14391123821fc1",
+      "mode": "100644",
+      "lines": 50
+    },
+    "test/fixtures/be755-review-clean-with-prior-priority-blocks.txt": {
+      "blob": "6f778dffa3139537ee9f264f9c6bece30c3a791d",
+      "mode": "100644",
+      "lines": 112
+    },
+    "test/fixtures/process-escaped-sequences.json": {
+      "blob": "8a2ff227892d6a68054a2382d81c785796acd853",
+      "mode": "100644",
+      "lines": 10
+    },
+    "test/fixtures/ps-darwin-real.txt": {
+      "blob": "a4ec571dfda7c85f83b4202aa165205a823cf78e",
+      "mode": "100644",
+      "lines": 575
+    },
+    "test/github-failure-fixtures.js": {
+      "blob": "61de7eea04787a2431bd3bac4c870e3a1aefd66d",
+      "mode": "100644",
+      "lines": 14
+    },
+    "test/github-failure.test.js": {
+      "blob": "25bfaf0279512e21750732cfec405635e6269410",
+      "mode": "100644",
+      "lines": 28
+    },
+    "test/goal-120.test.js": {
+      "blob": "bcaed0b31b472ced1b5f245b334941df4113c4ff",
+      "mode": "100644",
+      "lines": 360
+    },
+    "test/goal-126.test.js": {
+      "blob": "fb81f1c3b02c54333b04e1bfca2b5e99c68dd962",
+      "mode": "100644",
+      "lines": 136
+    },
+    "test/goal-approval.test.js": {
+      "blob": "52bf4b0a47e6b2bd24911244e747a32eead98859",
+      "mode": "100644",
+      "lines": 209
+    },
+    "test/goal-archive.test.js": {
+      "blob": "77efd75ecfd717831af446a2724d18140da68807",
+      "mode": "100644",
+      "lines": 612
+    },
+    "test/goal-capacity.test.js": {
+      "blob": "bbcde977c0873a3a2149337ecdea35ac277793ad",
+      "mode": "100644",
+      "lines": 371
+    },
+    "test/goal-close-reconcile.test.js": {
+      "blob": "8bbcd0a9c00655e15b3187e2630bc3da9a5b4c51",
+      "mode": "100644",
+      "lines": 291
+    },
+    "test/goal-context.test.js": {
+      "blob": "e142725e73543a92940d9f67a38fee0d4bda1b63",
+      "mode": "100644",
+      "lines": 29
+    },
+    "test/goal-cost.test.js": {
+      "blob": "bfaf21154fb5eef0b77ac5d28a53afd5490a3115",
+      "mode": "100644",
+      "lines": 244
+    },
+    "test/goal-dashboard-advanced.test.js": {
+      "blob": "fd880f73befbc440b8d9899077f423faf36c5ab8",
+      "mode": "100644",
+      "lines": 244
+    },
+    "test/goal-dashboard-intents.test.js": {
+      "blob": "cb46c8d3456aa37116610800dea525b9f0e5e941",
+      "mode": "100644",
+      "lines": 73
+    },
+    "test/goal-evidence.test.js": {
+      "blob": "bcc9b450c1a331000ae579d9551c231086064066",
+      "mode": "100644",
+      "lines": 387
+    },
+    "test/goal-execution.test.js": {
+      "blob": "215a54f226860306893b0048789d5ba28349ad1a",
+      "mode": "100644",
+      "lines": 270
+    },
+    "test/goal-fixes.test.js": {
+      "blob": "54bcb38f5a9e88d7eb12b5d9106fdfab5fba887f",
+      "mode": "100644",
+      "lines": 292
+    },
+    "test/goal-github.test.js": {
+      "blob": "a2a85b5d732205e83055f4d8515a189e470fa197",
+      "mode": "100644",
+      "lines": 112
+    },
+    "test/goal-i99-replay.test.js": {
+      "blob": "7c88c51d12a2ec49cfb3424924c4f5f499e5b495",
+      "mode": "100644",
+      "lines": 112
+    },
+    "test/goal-infra.test.js": {
+      "blob": "c755df3ded064ed29f146d22ab356f02edd15e93",
+      "mode": "100644",
+      "lines": 190
+    },
+    "test/goal-journal-review-fix.test.js": {
+      "blob": "58c1bae5ed6b9fc4b37f77ac534e3d4db3bc2f79",
+      "mode": "100644",
+      "lines": 240
+    },
+    "test/goal-journal-two-process-claim.test.js": {
+      "blob": "8b78cf7da1077601eeae57de4e9e8db9189beead",
+      "mode": "100644",
+      "lines": 77
+    },
+    "test/goal-journal.test.js": {
+      "blob": "dd00b6b6907e8f8fea7980c43df8c7960c7311af",
+      "mode": "100644",
+      "lines": 105
+    },
+    "test/goal-keep-work.test.js": {
+      "blob": "292a08355fd20e9a4ff2fbbb88d98adbd5096f36",
+      "mode": "100644",
+      "lines": 759
+    },
+    "test/goal-new.test.js": {
+      "blob": "e88dce60cc5ccd93aff09e3cd364975829a0ada7",
+      "mode": "100644",
+      "lines": 555
+    },
+    "test/goal-owner-input.test.js": {
+      "blob": "3467f5159e6af8f832b81f9626cd6dbaf8800c69",
+      "mode": "100644",
+      "lines": 1209
+    },
+    "test/goal-plan-risk.test.js": {
+      "blob": "a22c85c01d54529ab7d1df3443aba8951ca98f01",
+      "mode": "100644",
+      "lines": 302
+    },
+    "test/goal-plan.test.js": {
+      "blob": "3e45e941e4f60279b29453ccc1215e26993f13a0",
+      "mode": "100644",
+      "lines": 89
+    },
+    "test/goal-planner.test.js": {
+      "blob": "a70f9da91fe78de6dd42845f733638a77b4a1c15",
+      "mode": "100644",
+      "lines": 138
+    },
+    "test/goal-replan.test.js": {
+      "blob": "cff5d6cfd35d5d3c36953e44eaee32350377a591",
+      "mode": "100644",
+      "lines": 321
+    },
+    "test/goal-resolution-reapproval.test.js": {
+      "blob": "134291db1db86bf456355e548a4819d41b6f7397",
+      "mode": "100644",
+      "lines": 167
+    },
+    "test/goal-review-artifacts.test.js": {
+      "blob": "833f22f54b41241e8aa3d4b2af409d118cb1baee",
+      "mode": "100644",
+      "lines": 301
+    },
+    "test/goal-review-fix.test.js": {
+      "blob": "7d3b27e0aef74d5e3bf3fb049350b460b4bce459",
+      "mode": "100644",
+      "lines": 326
+    },
+    "test/goal-review-git-fixture.js": {
+      "blob": "c7e557e9729b265642f9637a4f94a5e3f8615516",
+      "mode": "100644",
+      "lines": 74
+    },
+    "test/goal-review-locks.test.js": {
+      "blob": "5a606879048f095e685ad14309fbecff84bf2478",
+      "mode": "100644",
+      "lines": 46
+    },
+    "test/goal-review-loop.test.js": {
+      "blob": "aaf70dcc87f49aa77cbb9e83c16f7040aa0d531c",
+      "mode": "100644",
+      "lines": 493
+    },
+    "test/goal-review-push-fixture.js": {
+      "blob": "b5127f47f8a95676f22657f02e03ec26fab8c499",
+      "mode": "100644",
+      "lines": 80
+    },
+    "test/goal-review-push-target.test.js": {
+      "blob": "8cfbb06ff878f9b72008dd5570cd4401b4e52df4",
+      "mode": "100644",
+      "lines": 77
+    },
+    "test/goal-review-push.test.js": {
+      "blob": "272d893c9f36bcb1bef68c71c38fa2c01beeef18",
+      "mode": "100644",
+      "lines": 421
+    },
+    "test/goal-review.test.js": {
+      "blob": "d010b70018732a1e16b7a9ddaa4700d0cf8bbf1c",
+      "mode": "100644",
+      "lines": 1081
+    },
+    "test/goal-risk.test.js": {
+      "blob": "2c194c51e4ecd70a1994f80fccd2423aae1f2155",
+      "mode": "100644",
+      "lines": 38
+    },
+    "test/goal-role-approval.test.js": {
+      "blob": "5f6bb9560efb1cd8824da5ffb22fcfb4e05d31c0",
+      "mode": "100644",
+      "lines": 32
+    },
+    "test/goal-role-routing.test.js": {
+      "blob": "1f80b3e8fed2e93c7f97b14e3c852589e2e06f21",
+      "mode": "100644",
+      "lines": 81
+    },
+    "test/goal-round4.test.js": {
+      "blob": "34efb5bbf2159c37a6ae6909b142e177cd20fed5",
+      "mode": "100644",
+      "lines": 298
+    },
+    "test/goal-round5.test.js": {
+      "blob": "dd3574fef0a8aac870560592e8a24d78b1255001",
+      "mode": "100644",
+      "lines": 218
+    },
+    "test/goal-round5b.test.js": {
+      "blob": "bb3b763be541dfc5cb131b7f31ea62079d5bd0e3",
+      "mode": "100644",
+      "lines": 120
+    },
+    "test/goal-round6.test.js": {
+      "blob": "b0018d2954fc068042a50f5bca65b261ad51c6ce",
+      "mode": "100644",
+      "lines": 230
+    },
+    "test/goal-runtime.test.js": {
+      "blob": "87ca176698eae663f3dcb9aa9cbd62528b22fd71",
+      "mode": "100644",
+      "lines": 52
+    },
+    "test/goal-sa-r3.test.js": {
+      "blob": "61cfeba4eaec02c4812162b7448502951f211d62",
+      "mode": "100644",
+      "lines": 323
+    },
+    "test/goal-supersede.test.js": {
+      "blob": "2c4bff111b5037c1500ff917454bd121e2f3a581",
+      "mode": "100644",
+      "lines": 378
+    },
+    "test/goal-telegram-claude.test.js": {
+      "blob": "079f286989ba385a371b8d187425afa7e125584f",
+      "mode": "100644",
+      "lines": 38
+    },
+    "test/goal-telegram-cleanup.test.js": {
+      "blob": "360f7c7b99066f72f740ebb92dac7d917462f42b",
+      "mode": "100644",
+      "lines": 480
+    },
+    "test/goal-telegram-events.test.js": {
+      "blob": "76e09bbcb063f9efd6e08342353b85b2a6128856",
+      "mode": "100644",
+      "lines": 90
+    },
+    "test/goal-telegram-format.test.js": {
+      "blob": "a81fd2d10b7c9b32fe6fb796e7e18a5022ede554",
+      "mode": "100644",
+      "lines": 401
+    },
+    "test/goal-telegram-reasons.test.js": {
+      "blob": "5439f63d13c80257e725a86ca5e1bb35ea4e9340",
+      "mode": "100644",
+      "lines": 242
+    },
+    "test/goal-telegram-review-findings.test.js": {
+      "blob": "4d6f0316c44b85d538bed3f2eb1215095edd37b1",
+      "mode": "100644",
+      "lines": 136
+    },
+    "test/goal-telegram-ux.test.js": {
+      "blob": "b2efe77c8b28024c6ca4901debc5344b7ff3e5f9",
+      "mode": "100644",
+      "lines": 1088
+    },
+    "test/goal-telegram.test.js": {
+      "blob": "ce60b2e16afa3224fe4e48dea173c8d0cb39de67",
+      "mode": "100644",
+      "lines": 1502
+    },
+    "test/goal-termination.test.js": {
+      "blob": "48b02cc836e4991edef6db2c2e59bbdbf9cae8fb",
+      "mode": "100644",
+      "lines": 360
+    },
+    "test/goal-test-fixtures.js": {
+      "blob": "ee96c8f5b93100cc591de0ca8b6426973fdaa7fd",
+      "mode": "100644",
+      "lines": 23
+    },
+    "test/goal-topic-runtime.test.js": {
+      "blob": "171ca22b8e942a52c3c1e4d3c16a9f1374e1858b",
+      "mode": "100644",
+      "lines": 41
+    },
+    "test/goal-topics.test.js": {
+      "blob": "898ccdedd5f0161a4a804a1c1a311d8d1f35a2e8",
+      "mode": "100644",
+      "lines": 400
+    },
+    "test/handoff-telegram.test.js": {
+      "blob": "b8ebbb59cc9002b1dd58c01fa3190d8d011b02d6",
+      "mode": "100644",
+      "lines": 74
+    },
+    "test/helpers/goal-journal-claim-worker.js": {
+      "blob": "d25e024cc370d82970a09e0d807f799fe4792136",
+      "mode": "100644",
+      "lines": 16
+    },
+    "test/jev-key.test.js": {
+      "blob": "3b9a458e91b3d42e52d1df18e619b735a09b00af",
+      "mode": "100644",
+      "lines": 65
+    },
+    "test/language.test.js": {
+      "blob": "5f53233043ec7697f02ef2f4fb248cab08980e72",
+      "mode": "100644",
+      "lines": 66
+    },
+    "test/mention-first-help.test.js": {
+      "blob": "ab1f5b4cccab5cbe487ae371ce061d89dab29ae2",
+      "mode": "100644",
+      "lines": 136
+    },
+    "test/model-policy.test.js": {
+      "blob": "1912810885b582dee949e7d0e45fd32e982c6d0b",
+      "mode": "100644",
+      "lines": 62
+    },
+    "test/model-routing-round2.test.js": {
+      "blob": "21b01aee0a33233419ab615873ffe2b44a090072",
+      "mode": "100644",
+      "lines": 256
+    },
+    "test/model-routing-round3.test.js": {
+      "blob": "d035ebce65883e2cdf7bf1bb5edba3a99a78b1d1",
+      "mode": "100644",
+      "lines": 115
+    },
+    "test/openrouter-smoke.test.js": {
+      "blob": "68e3e6b4eafa55ca0557e6eb52c0dcde9e683c0a",
+      "mode": "100644",
+      "lines": 117
+    },
+    "test/pipeline-executors.test.js": {
+      "blob": "3ec2e78e6f59504f6129eadcba5e86ae90af6c86",
+      "mode": "100644",
+      "lines": 89
+    },
+    "test/pipeline-telegram.test.js": {
+      "blob": "2d14cc5eb31dccd66c702a8ef7a63a292a48f18b",
+      "mode": "100644",
+      "lines": 160
+    },
+    "test/pr-ai-audit.test.js": {
+      "blob": "fcf0ccc2f5557be994adb6059f100d59f891b9c5",
+      "mode": "100644",
+      "lines": 115
+    },
+    "test/pr-planning.test.js": {
+      "blob": "8e9a26d3e97341d91b9c71234567fabdfa83a4b4",
+      "mode": "100644",
+      "lines": 81
+    },
+    "test/process-lifetime-descendants.test.js": {
+      "blob": "41b538f2ec1ed373c38b343f56a3f09e2402cecf",
+      "mode": "100644",
+      "lines": 110
+    },
+    "test/process-lifetime-foreign-uid.test.js": {
+      "blob": "e6c615bfe0fbc98736de759955b30c5a984c4def",
+      "mode": "100644",
+      "lines": 220
+    },
+    "test/process-lifetime-races.test.js": {
+      "blob": "4e7a226affa8fbe2f914ccb44cfa1e649f421e00",
+      "mode": "100644",
+      "lines": 129
+    },
+    "test/process-lifetime-round1.test.js": {
+      "blob": "6179bacb2e3af901d28ff40036fd4eb1ec35104f",
+      "mode": "100644",
+      "lines": 197
+    },
+    "test/process-lifetime.test.js": {
+      "blob": "8b0e89bcbd83b89dca15d9344b918c6054d6dbeb",
+      "mode": "100644",
+      "lines": 217
+    },
+    "test/release-build-reporter.test.js": {
+      "blob": "3309fff4a2e721823f96d21743d9ff7cecee5a49",
+      "mode": "100644",
+      "lines": 151
+    },
+    "test/release-mobile-evidence.test.js": {
+      "blob": "5c0c1823088e2e5159cfae1ae23c6b9c4c2d1216",
+      "mode": "100644",
+      "lines": 250
+    },
+    "test/repository-identity-fixture.js": {
+      "blob": "709682e19b9ca4128a03f5e0e687d94421c7669a",
+      "mode": "100644",
+      "lines": 23
+    },
+    "test/resolution-policy.test.js": {
+      "blob": "37ed105c0458f3bca1843c82ca6caf5fa48a3d3d",
+      "mode": "100644",
+      "lines": 400
+    },
+    "test/retention.test.js": {
+      "blob": "35b067cc98259ed847c109d6200256c78a0be0f9",
+      "mode": "100644",
+      "lines": 221
+    },
+    "test/review-attempts.test.js": {
+      "blob": "6740bb8c566ff3f75f750331955be2ef89d954da",
+      "mode": "100644",
+      "lines": 249
+    },
+    "test/review-live-config.test.js": {
+      "blob": "115e63ee108a0bbb15f0ea4e74a80a61a7ce2024",
+      "mode": "100644",
+      "lines": 67
+    },
+    "test/review-timeout.test.js": {
+      "blob": "14df9c0e86205a91208b257807d8c7cdb5fae7dc",
+      "mode": "100644",
+      "lines": 144
+    },
+    "test/review-turns.test.js": {
+      "blob": "0bb41cb85444bd71df2a1d507012ee1c6f848e45",
+      "mode": "100644",
+      "lines": 173
+    },
+    "test/runtime-config.test.js": {
+      "blob": "b19dee8811122a0662d94756f0c51e6eb3265236",
+      "mode": "100644",
+      "lines": 86
+    },
+    "test/runtime-routing-compat.test.js": {
+      "blob": "15850cd97c7be20707326caf943361381cc808e8",
+      "mode": "100644",
+      "lines": 67
+    },
+    "test/serve-journal-idle.test.js": {
+      "blob": "9d64d9103586da6ba5f3785825590cdfdf3800e2",
+      "mode": "100644",
+      "lines": 106
+    },
+    "test/serve-launchd.test.js": {
+      "blob": "8e479547fbdf1c28687a63cb22ecd46ffa715510",
+      "mode": "100644",
+      "lines": 429
+    },
+    "test/task-inbox.test.js": {
+      "blob": "a20b2aba018559108e231cb8544c2f3c4f19698c",
+      "mode": "100644",
+      "lines": 103
+    },
+    "test/task-questions.test.js": {
+      "blob": "abab60bfa1b62de6c56a30b8c13abe0319881fcf",
+      "mode": "100644",
+      "lines": 166
+    },
+    "test/telegram-reliability.test.js": {
+      "blob": "7f0bc7a4d4320b8519c94964aa88413836f5c2c8",
+      "mode": "100644",
+      "lines": 199
+    },
+    "test/telegram.test.js": {
+      "blob": "6662cd4bc5067d71e726fb57cd92c6c3cb3680f4",
+      "mode": "100644",
+      "lines": 360
+    },
+    "workflows/issue-to-pr.yaml": {
+      "blob": "276f8bf891a91a7248b853bab7dc04d2a4b6ac53",
+      "mode": "100644",
+      "lines": 45
+    }
+  },
+  "role_configs": {
+    "config/bots/ai_engineer.json": {
+      "role": "ai-engineer",
+      "id": "ai_engineer",
+      "username": "GoGoLabs_AI_Bot"
+    },
+    "config/bots/backend_engineer.json": {
+      "role": "backend-engineer",
+      "id": "backend_engineer",
+      "username": "GoGoLabs_BE_Bot"
+    },
+    "config/bots/business_analyst.json": {
+      "role": "business-analyst",
+      "id": "business_analyst",
+      "username": "GoGoLabs_BA_Bot"
+    },
+    "config/bots/code_reviewer.json": {
+      "role": "code-reviewer",
+      "id": "code_reviewer",
+      "username": "GoGoLabs_Review_Bot"
+    },
+    "config/bots/data_engineer.json": {
+      "role": "data-engineer",
+      "id": "data_engineer",
+      "username": "GoGoLabs_Data_Bot"
+    },
+    "config/bots/database_engineer.json": {
+      "role": "database-engineer",
+      "id": "database_engineer",
+      "username": "GoGoLabs_DB_Bot"
+    },
+    "config/bots/delivery_manager.json": {
+      "role": "delivery-manager",
+      "id": "delivery_manager",
+      "username": "GoGoLabs_DM_Bot"
+    },
+    "config/bots/devops_engineer.json": {
+      "role": "devops-engineer",
+      "id": "devops_engineer",
+      "username": "GoGoLabs_DevOps_Bot"
+    },
+    "config/bots/frontend_engineer.json": {
+      "role": "frontend-engineer",
+      "id": "frontend_engineer",
+      "username": "GoGoLabs_FE_Bot"
+    },
+    "config/bots/mobile_engineer.json": {
+      "role": "mobile-engineer",
+      "id": "mobile_engineer",
+      "username": "GoGoLabs_Mobile_Bot"
+    },
+    "config/bots/pm.json": {
+      "role": "project-manager",
+      "id": "pm",
+      "username": "GoGoLabs_PM_Bot"
+    },
+    "config/bots/product_designer.json": {
+      "role": "product-designer",
+      "id": "product_designer",
+      "username": "GoGoLabs_Design_Bot"
+    },
+    "config/bots/product_manager.json": {
+      "role": "product-manager",
+      "id": "product_manager",
+      "username": "GoGoLabs_Product_Bot"
+    },
+    "config/bots/product_owner.json": {
+      "role": "product-owner",
+      "id": "product_owner",
+      "username": "GoGoLabs_PO_Bot"
+    },
+    "config/bots/qa_engineer.json": {
+      "role": "qa-engineer",
+      "id": "qa_engineer",
+      "username": "GoGoLabs_QA_Bot"
+    },
+    "config/bots/release_manager.json": {
+      "role": "release-manager",
+      "id": "release_manager",
+      "username": "GoGoLabs_Release_Bot"
+    },
+    "config/bots/security_engineer.json": {
+      "role": "security-engineer",
+      "id": "security_engineer",
+      "username": "GoGoLabs_Security_Bot"
+    },
+    "config/bots/solution_architect.json": {
+      "role": "solution-architect",
+      "id": "solution_architect",
+      "username": "GoGoLabs_SA_Bot"
+    },
+    "config/bots/sre_engineer.json": {
+      "role": "sre-engineer",
+      "id": "sre_engineer",
+      "username": "GoGoLabs_SRE_Bot"
+    },
+    "config/bots/support_engineer.json": {
+      "role": "support-engineer",
+      "id": "support_engineer",
+      "username": "GoGoLabs_Support_Bot"
+    },
+    "config/bots/tech_lead.json": {
+      "role": "tech-lead",
+      "id": "tech_lead",
+      "username": "GoGoLabs_TL_Bot"
+    },
+    "config/bots/technical_writer.json": {
+      "role": "technical-writer",
+      "id": "technical_writer",
+      "username": "GoGoLabs_Docs_Bot"
+    },
+    "config/bots/test_automation_engineer.json": {
+      "role": "test-automation-engineer",
+      "id": "test_automation_engineer",
+      "username": "GoGoLabs_AutoTest_Bot"
+    },
+    "config/bots/ui_engineer.json": {
+      "role": "ui-engineer",
+      "id": "ui_engineer",
+      "username": "GoGoLabs_UI_Bot"
+    },
+    "config/bots/ux_researcher.json": {
+      "role": "ux-researcher",
+      "id": "ux_researcher",
+      "username": "GoGoLabs_UX_Bot"
+    }
+  },
+  "telegram_command_lines": [
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45,
+    46,
+    47,
+    48,
+    49,
+    50,
+    51,
+    52,
+    53,
+    54,
+    55,
+    56,
+    57
+  ],
+  "agent_manager": {
+    "path": "scripts/setup-agent-manager-ssm.sh",
+    "provision_ref": "/gogo-agentic/telegram/bots/agent-manager/token",
+    "lines": [
+      7
+    ]
+  }
+}

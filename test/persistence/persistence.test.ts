@@ -1,0 +1,195 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { ConnectionBroker, postgresPool, scopeKey } from '../../src/persistence/postgres.ts';
+import type { Connection, ConnectionPool } from '../../src/persistence/postgres.ts';
+import { FileDenialJournal, genesis, Recovery } from '../../src/persistence/journal.ts';
+import type { Denial } from '../../src/persistence/journal.ts';
+import { planDigest, sha256 } from '../../src/contracts/digests.ts';
+import { Commands } from '../../src/persistence/commands.ts';
+import { ArtifactEncryption } from '../../src/persistence/brain.ts';
+import { authenticate, gogo, personal, planAuthority, ownerGrant, grantRef } from '../contracts/fixtures.ts';
+
+function instrumentPool(ready = true) {
+  const calls: { statement: string; parameters: unknown[] }[] = [];
+  const releases: (boolean | undefined)[] = [];
+  const connection: Connection = {
+    query(statement, parameters = []) {
+      calls.push({ statement, parameters });
+      return Promise.resolve({ rows: [{ ready }], rowCount: 1 });
+    },
+    release(destroy) { releases.push(destroy); },
+  };
+  const pool: ConnectionPool = { connect() { return Promise.resolve(connection); }, end() { return Promise.resolve(); } };
+  return { calls, releases, pool };
+}
+
+void test('BrokerUsesOnlyVerifiedBindingsAndTransactionLocalSettings', async () => {
+  const { calls, releases, pool } = instrumentPool();
+  const broker = new ConnectionBroker(pool, { head() { return Promise.resolve(genesis); } });
+  const owner = authenticate('owner');
+  await assert.rejects(broker.run({ ...owner }, { purpose: 'review', action: 'read' }, () => assert.fail('forged context reached SQL')), /invalid_or_stale_scope/);
+  assert.equal(calls.length, 0);
+  assert.equal(await broker.run(owner, { purpose: 'review', action: 'export' }, () => Promise.resolve(17)), 17);
+  assert.equal(calls[0]?.statement, 'BEGIN');
+  assert.deepEqual(calls[1]?.parameters, ['0', genesis.hash]);
+  assert.equal(calls[2]?.statement.match(/set_config\([^)]*, true\)/g)?.length, 13);
+  assert.deepEqual(calls[2]?.parameters.slice(0, 8),
+    [owner.principal.subject.actorId, owner.principal.subject.principalId, 'organization',
+      gogo.organizationId, gogo.workspaceId, gogo.productId, 'review', 'export']);
+  assert.equal(calls[3]?.statement, 'COMMIT');
+  assert.deepEqual(releases, [false]);
+  assert.notEqual(scopeKey(gogo), scopeKey(personal));
+});
+
+void test('BrokerFailsClosedOnWatermarkMismatchMissingAuthorityAndAbortedWork', async () => {
+  const { calls, releases, pool } = instrumentPool(false);
+  const deny = new ConnectionBroker(pool, { head() { return Promise.resolve(genesis); } });
+  const owner = authenticate('owner');
+  const request = { purpose: 'review', action: 'read' } as const;
+  await assert.rejects(deny.run(owner, request, () => assert.fail('closed gate')), /denial_authority_unavailable/);
+  assert.deepEqual(calls.map(call => call.statement), ['BEGIN', 'SELECT v2.lock_open_gate($1, $2) AS ready', 'ROLLBACK']);
+  assert.deepEqual(releases, [true]);
+
+  const open = instrumentPool();
+  await assert.rejects(new ConnectionBroker(open.pool, { head() { throw new Error('witness_lost'); } })
+    .run(owner, request, () => assert.fail('lost authority')), /witness_lost/);
+  assert.deepEqual(open.calls.map(call => call.statement), ['BEGIN', 'ROLLBACK']);
+  await assert.rejects(new ConnectionBroker(open.pool, { head() { return Promise.resolve(genesis); } }).run(owner, request, () => Promise.reject(new Error('abort'))), /abort/);
+  assert.equal(open.calls.at(-1)?.statement, 'ROLLBACK');
+  assert.deepEqual(open.releases, [true, true]);
+  assert.throws(() => postgresPool('unused', 17), /invalid_pool_cap/);
+});
+
+void test('JournalIdempotencyIntegrityAndInterruptedWitness', async t => {
+  const directory = await mkdtemp(join(import.meta.dirname, '.journal-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const custody = join(directory, 'witness');
+  await mkdir(custody);
+  const witness = join(custody, 'head');
+  const log = join(directory, 'denials.jsonl');
+  const key = Buffer.alloc(32, 9);
+  const journal = new FileDenialJournal(directory, witness, key);
+  await journal.initialize();
+  assert.deepEqual(await journal.head(), genesis);
+  const oldWitness = await readFile(witness);
+  const deny: Denial = { kind: 'revoke_grant', scope: gogo, commandId: 'revoke-1', targetId: 'example-grant' };
+  const one = await journal.append(deny);
+  assert.deepEqual(await journal.append(deny), one);
+  await assert.rejects(journal.append({ ...deny, targetId: 'another' }), /denial_command_conflict/);
+  const reopened = new FileDenialJournal(directory, witness, key);
+  assert.deepEqual(await reopened.head(), { sequence: 1, hash: one.hash });
+
+  await writeFile(witness, oldWitness);
+  await assert.rejects(reopened.head(), /journal_unwitnessed_tail/);
+  await assert.rejects(reopened.append({ ...deny, commandId: 'different' }), /journal_unwitnessed_tail/);
+  assert.deepEqual(await reopened.append(deny), one);
+  const two = await reopened.append({ kind: 'tombstone_document', scope: gogo, brainId: 'brain', targetId: 'doc', commandId: 'deny-doc' });
+  assert.equal(two.sequence, 2);
+  assert.equal(two.previous, one.hash);
+  const contents = await readFile(log, 'utf8');
+  await writeFile(log, contents.replace('example-grant', 'changed'));
+  await assert.rejects(reopened.head(), /journal_integrity_error/);
+  await writeFile(log, contents.split('\n')[0] + '\n');
+  await assert.rejects(reopened.head(), /journal_witness_mismatch/);
+  await writeFile(log, contents.slice(0, -1));
+  await assert.rejects(reopened.head(), /journal_truncated/);
+});
+
+void test('ArtifactEnvelopeBindsKeyScopeBrainAndEvidence', async () => {
+  const plaintext = Buffer.from('synthetic artifact');
+  const reference = { evidenceId: 'fixture-artifact', revision: 1, digest: sha256(plaintext) };
+  const binding = { scope: gogo, brainId: 'fixture-brain', reference };
+  const keys = new Map([['gogo-key', Buffer.alloc(32, 4)], ['gogo-key-copy', Buffer.alloc(32, 4)]]);
+  const encryption = new ArtifactEncryption(id => Promise.resolve(keys.get(id)));
+  const sealed = await encryption.seal('gogo-key', plaintext, binding);
+  assert.deepEqual(await encryption.open('gogo-key', sealed, binding), plaintext);
+  await assert.rejects(encryption.open('gogo-key-copy', sealed, binding));
+  await assert.rejects(encryption.open('gogo-key', sealed, { ...binding, scope: personal }));
+  await assert.rejects(encryption.open('gogo-key', sealed, { ...binding, reference: { ...reference, revision: 2 } }));
+  keys.delete('gogo-key');
+  await assert.rejects(encryption.open('gogo-key', sealed, binding), /artifact_key_unavailable/);
+});
+
+void test('F-03 retrying a pending denial cannot reopen an unreconciled restore', async t => {
+  const directory = await mkdtemp(join(import.meta.dirname, '.journal-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const journal = new FileDenialJournal(directory, join(directory, 'witness'), Buffer.alloc(32, 9));
+  await journal.initialize();
+  const pending: Denial = { kind: 'revoke_grant', scope: gogo, commandId: 'pending-denial', targetId: 'grant' };
+  const state = { watermark: 0, head: genesis.hash, is_open: false, pending: pending as Denial | null, restore_required: false };
+  const denials: Record<string, unknown>[] = [];
+  const connection: Connection = {
+    query(sql, parameters = []) {
+      if (sql.startsWith('SELECT watermark')) return Promise.resolve({ rows: [{ ...state }], rowCount: 1 });
+      if (sql.startsWith('SELECT sequence')) return Promise.resolve({ rows: denials, rowCount: denials.length });
+      if (sql.startsWith('INSERT INTO v2.denials')) {
+        const [sequence, command_id, scope_id, kind, brain_id, target_id, entry_hash] = parameters;
+        denials.push({ sequence, command_id, scope_id, kind, brain_id, target_id, entry_hash });
+      }
+      if (sql.includes('SET watermark=')) {
+        state.watermark = Number(parameters[0]);
+        state.head = String(parameters[1]);
+      }
+      if (sql.includes('restore_required=true')) state.restore_required = true;
+      if (sql.includes('restore_required=false')) state.restore_required = false;
+      if (sql.includes('is_open=true')) { state.is_open = true; state.pending = null; }
+      return Promise.resolve({ rows: [], rowCount: 1 });
+    },
+    release() {},
+  };
+  const pool: ConnectionPool = { connect: () => Promise.resolve(connection), end: () => Promise.resolve() };
+  const recovery = () => new Recovery(pool, journal);
+  await assert.rejects(recovery().restore(() => Promise.reject(new Error('artifact reconciliation failed'))), /artifact reconciliation failed/);
+  await assert.rejects(recovery().apply(pending), /recovery_required/);
+  assert.equal(state.is_open, false);
+  await recovery().restore(head => Promise.resolve(assert.equal(head.sequence, 1)));
+  assert.equal(state.is_open, true);
+  await recovery().apply(pending);
+  assert.equal(denials.length, 1);
+});
+
+void test('F-05 admission rejects configuration and budget drift despite matching stored approval', async () => {
+  const context = authenticate('owner');
+  const live = planAuthority();
+  const path = { scope: gogo, goalId: live.plan.path.goalId };
+  const approval = {
+    version: 1, canonicalizationVersion: 1, path: live.plan.path, approvalId: 'approval-1', commandId: 'approve-1',
+    decidedAt: '2026-01-02T00:00:00Z', owner: live.owner, decision: 'approve', planDigest: planDigest(live.plan),
+    planRevision: live.plan.revision, scopeEpoch: live.scopeEpoch, effectiveConfigDigest: live.effectiveConfigDigest,
+    grantSnapshotDigest: live.grantSnapshotDigest, taskId: null, authorization: grantRef(ownerGrant.grantId),
+  };
+  const connection: Connection = {
+    query(sql) {
+      let rows: Record<string, unknown>[] = [];
+      if (sql.includes(' AS ready')) rows = [{ ready: true }];
+      if (sql.includes('FROM v2.goal_heads')) rows = [{ revision: live.revision, sequence: live.revision,
+        scope_epoch: live.scopeEpoch, plan_id: live.plan.path.planId, admission_open: false }];
+      if (sql.includes('FROM v2.plan_versions')) rows = [{ plan: live.plan, digest: planDigest(live.plan), goal: {
+        version: 1, path, environmentId: 'fixture', owner: live.owner, phase: 'intake',
+        workflowSequence: 0, projectionLag: 0, objective: 'Fixture', createdAt: '2026-01-01T00:00:00Z',
+      } }];
+      if (sql.includes('FROM v2.approvals')) rows = [{ body: approval }];
+      if (sql.includes(' AS allowed')) rows = [{ allowed: true }];
+      if (sql.includes('clock_timestamp')) rows = [{ now: new Date('2026-01-02T00:00:00Z') }];
+      return Promise.resolve({ rows, rowCount: 1 });
+    },
+    release() {},
+  };
+  const pool: ConnectionPool = { connect: () => Promise.resolve(connection), end: () => Promise.resolve() };
+  for (const key of ['effectiveConfigDigest', 'budgetPolicyDigest'] as const) {
+    const authority = {
+      resolvePlanDigests: () => Promise.resolve({
+        effectiveConfigDigest: live.effectiveConfigDigest, grantSnapshotDigest: live.grantSnapshotDigest,
+        budgetPolicyDigest: live.budgetPolicyDigest, [key]: 'b'.repeat(64),
+      }),
+      resolveDecision() { return assert.fail('unexpected decision'); },
+      resolveReplan() { return assert.fail('unexpected replan'); },
+      authorizeAdmission: () => Promise.resolve(ownerGrant),
+    };
+    const commands = new Commands(new ConnectionBroker(pool, { head: () => Promise.resolve(genesis) }), authority);
+    await assert.rejects(commands.execute(context, { path, expectedRevision: live.revision,
+      commandId: 'admit-1', eventId: 'event-1', correlationId: 'trace-1', kind: 'admit_plan', approvalId: approval.approvalId }), /stale_plan_binding/);
+  }
+});

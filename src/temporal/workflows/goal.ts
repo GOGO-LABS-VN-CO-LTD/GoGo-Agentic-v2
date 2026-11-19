@@ -21,6 +21,7 @@ export async function goalWorkflow(start: Start): Promise<void> {
   const ref = { goal: state.goal, lineage };
   // Preserve this marker while compatible workers can replay these histories.
   const localHistoryLimits = patched('v2-goal-history-limits');
+  const orderedTurns = patched('v2-reasoning-trigger');
   const control = proxyActivities<ControlActivities>({
     startToCloseTimeout: '10 seconds', scheduleToCloseTimeout: '45 seconds',
     retry: { maximumAttempts: 3, initialInterval: '1 second', maximumInterval: '5 seconds' },
@@ -65,13 +66,19 @@ export async function goalWorkflow(start: Start): Promise<void> {
         }
       }
       if (state.pending) {
-        const next = reduce(state, state.pending.control);
+        const kind = state.pending.control.kind;
+        const next = reduce(state, state.pending.control, orderedTurns);
         const result = await control.commit({ ref, before: state.cursor, pending: state.pending, phase: next.phase,
           wait: next.wait, admission: next.admission });
         if (result.kind === 'fenced') {
           state.fence = true;
           work?.scope.cancel();
           continue;
+        }
+        if (orderedTurns) {
+          if (!next.reasoning) next.reasoningTrigger = null;
+          else if (kind === 'start_reasoning' || kind === 'start_approved_reasoning'
+              || (kind === 'answer' && !state.reasoning) || kind === 'resume') next.reasoningTrigger = result.cursor;
         }
         Object.assign(state, next, { cursor: result.cursor, pending: null });
         if (!state.reasoning && work) {
@@ -91,10 +98,11 @@ export async function goalWorkflow(start: Start): Promise<void> {
           continue;
         }
       }
-      if (state.reasoning && !work && Date.now() >= nextReasoningAt) {
+      if (state.reasoning && (!orderedTurns || !state.admission) && !work && Date.now() >= nextReasoningAt) {
         const current = { scope: new CancellationScope(), done: false, stalled: false, startSequence: state.cursor.sequence };
         work = current;
-        void current.scope.run(() => actions.reason(anchor())).then((result: Awaited<ReturnType<ReasoningActivities['reason']>>) => {
+        void current.scope.run(() => actions.reason(orderedTurns && state.reasoningTrigger
+          ? { ...anchor(), trigger: state.reasoningTrigger } : anchor())).then((result: Awaited<ReturnType<ReasoningActivities['reason']>>) => {
           current.stalled = result === 'superseded';
           if (result === 'queued' && work === current) nextReasoningAt = Date.now() + POLL_MS;
         }, () => {

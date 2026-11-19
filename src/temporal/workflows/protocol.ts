@@ -23,6 +23,8 @@ export type Snapshot = {
   admission: boolean;
   reasoning: boolean;
   approvedReasoning?: boolean;
+  reauthorizeAnswer?: boolean;
+  reasoningTrigger?: Cursor | null;
   pausedFrom: Goal['phase'] | null;
   fence: boolean;
   pending: Pending | null;
@@ -46,7 +48,8 @@ export type ControlActivities = {
   stall: (anchor: Anchor) => Promise<void>;
   fence: (ref: GoalRef) => Promise<void>;
 };
-export type ReasoningActivities = { reason: (anchor: Anchor) => Promise<'complete' | 'superseded' | 'queued'> };
+export type ReasoningAnchor = Anchor & { trigger?: Cursor };
+export type ReasoningActivities = { reason: (anchor: ReasoningAnchor) => Promise<'complete' | 'superseded' | 'queued'> };
 
 export const ENVELOPE_BYTES = 4096;
 export const WORKFLOW_TYPE = 'goalWorkflow';
@@ -63,7 +66,7 @@ export function terminal(phase: Goal['phase']): boolean {
   return phase === 'cancelled' || phase === 'completed' || phase === 'abandoned';
 }
 
-function propose(state: Snapshot, control: Control): Snapshot {
+function propose(state: Snapshot, control: Control, orderedTurns: boolean): Snapshot {
   if (terminal(state.phase)) return state;
   const phase = state.phase;
   switch (control.kind) {
@@ -78,7 +81,7 @@ function propose(state: Snapshot, control: Control): Snapshot {
     case 'reasoned':
       if (phase === 'executing' && state.approvedReasoning && state.reasoning) {
         return { ...state, phase: control.wait ? 'waiting_input' : 'executing', wait: control.wait,
-          reasoning: false, approvedReasoning: Boolean(control.wait) };
+          reasoning: false, approvedReasoning: Boolean(control.wait), ...(orderedTurns ? { reauthorizeAnswer: false } : {}) };
       }
       return phase === 'reasoning'
         ? { ...state, phase: control.wait ? 'waiting_input' : 'planning', wait: control.wait, reasoning: false } : state;
@@ -90,7 +93,8 @@ function propose(state: Snapshot, control: Control): Snapshot {
     case 'expire':
       if (phase !== 'waiting_input' || state.wait?.digest !== control.digest || state.wait.epoch !== control.epoch) return state;
       return control.kind === 'answer'
-        ? { ...state, phase: state.approvedReasoning ? 'executing' : 'reasoning', wait: null, reasoning: true }
+        ? { ...state, phase: state.approvedReasoning ? 'executing' : 'reasoning', wait: null, reasoning: true,
+          ...(orderedTurns && state.approvedReasoning && state.reauthorizeAnswer ? { admission: true, reauthorizeAnswer: false } : {}) }
         : { ...state, phase: 'paused', wait: null, approvedReasoning: false, pausedFrom: state.approvedReasoning ? 'executing' : 'reasoning' };
     case 'plan':
       return phase === 'intake' || phase === 'planning' || phase === 'critiquing' || phase === 'replanning'
@@ -99,7 +103,8 @@ function propose(state: Snapshot, control: Control): Snapshot {
       return phase === 'awaiting_approval' || phase === 'replanning'
         ? { ...state, phase: 'awaiting_approval', admission: true } : state;
     case 'admitted':
-      return phase === 'awaiting_approval' ? { ...state, phase: 'executing', admission: false } : state;
+      return phase === 'awaiting_approval' || (orderedTurns && phase === 'executing' && state.admission)
+        ? { ...state, phase: 'executing', admission: false } : state;
     case 'reject':
     case 'material_replan':
       if (phase === 'cancelling') return state;
@@ -114,7 +119,8 @@ function propose(state: Snapshot, control: Control): Snapshot {
       return { ...state, phase: 'cancelling', wait: null, admission: false, reasoning: false, pausedFrom: null };
     case 'resume': {
       if (phase !== 'paused') return state;
-      if (state.wait) return { ...state, phase: 'waiting_input', pausedFrom: null };
+      if (state.wait) return { ...state, phase: 'waiting_input', pausedFrom: null,
+        ...(orderedTurns && state.approvedReasoning ? { reauthorizeAnswer: true } : {}) };
       const next = state.pausedFrom ?? 'intake';
       return { ...state, phase: next === 'executing' || next === 'verifying' ? 'awaiting_approval' : next,
         reasoning: next === 'reasoning', pausedFrom: null, admission: next === 'executing' || next === 'verifying' };
@@ -130,7 +136,7 @@ function propose(state: Snapshot, control: Control): Snapshot {
   }
 }
 
-export function reduce(state: Snapshot, control: Control): Snapshot {
-  const next = propose(state, control);
+export function reduce(state: Snapshot, control: Control, orderedTurns = true): Snapshot {
+  const next = propose(state, control, orderedTurns);
   return next.phase === state.phase || goalEdges[state.phase].includes(next.phase) ? next : state;
 }

@@ -43,6 +43,28 @@ export class ProviderSlots {
     }
   }
 
+  #enqueue(provider: Provider, tenant: string, request: string) {
+    const now = Date.now();
+    this.#db.prepare('DELETE FROM queue WHERE expires <= ?').run(now);
+    this.#db.prepare(`INSERT INTO queue (provider,tenant,request,expires) VALUES (?,?,?,?)
+      ON CONFLICT (provider,tenant,request) DO UPDATE SET expires=excluded.expires`).run(provider, tenant, request, now + 180_000);
+  }
+
+  #next(provider: Provider) {
+    return this.#db.prepare(`SELECT tenant,request FROM queue WHERE provider=?
+      ORDER BY tenant IS (SELECT tenant FROM last_served WHERE provider=?), ordinal LIMIT 1`).get(provider, provider);
+  }
+
+  enqueue(provider: Provider, tenant: string, request: string) {
+    return this.#transaction(() => {
+      const holder = this.read(provider);
+      if (holder?.tenant === tenant && holder.request === request) return false;
+      this.#enqueue(provider, digest.parse(tenant), id.parse(request));
+      const next = this.#next(provider);
+      return !holder && next?.tenant === tenant && next.request === request;
+    });
+  }
+
   claim(provider: Provider, tenantInput: string, requestInput: string, nonceInput: string): Turn | null {
     const tenant = digest.parse(tenantInput);
     const request = id.parse(requestInput);
@@ -50,13 +72,9 @@ export class ProviderSlots {
     return this.#transaction(() => {
       const holder = this.read(provider);
       if (holder?.tenant === tenant && holder.request === request) return null;
-      const now = Date.now();
-      this.#db.prepare('DELETE FROM queue WHERE expires <= ?').run(now);
-      this.#db.prepare(`INSERT INTO queue (provider,tenant,request,expires) VALUES (?,?,?,?)
-        ON CONFLICT (provider,tenant,request) DO UPDATE SET expires=excluded.expires`).run(provider, tenant, request, now + 180_000);
+      this.#enqueue(provider, tenant, request);
       if (holder) return null;
-      const next = this.#db.prepare(`SELECT tenant,request FROM queue WHERE provider=?
-        ORDER BY tenant IS (SELECT tenant FROM last_served WHERE provider=?), ordinal LIMIT 1`).get(provider, provider);
+      const next = this.#next(provider);
       if (next?.tenant !== tenant || next.request !== request) return null;
       this.#db.prepare("INSERT INTO slots VALUES (?,?,?,?,'held')").run(provider, tenant, request, nonce);
       this.#db.prepare('DELETE FROM queue WHERE provider=? AND tenant=? AND request=?').run(provider, tenant, request);

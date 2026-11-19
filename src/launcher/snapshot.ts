@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { canonicalDigest, sha256 } from '../contracts/digests.ts';
@@ -46,7 +46,7 @@ export async function makeSnapshot(root: string, input: SnapshotSpec, evidence: 
       await mkdir(resolve(target, '..'), { recursive: true, mode: 0o755 });
       await writeFile(target, file.bytes, { flag: 'wx', mode: 0o444 });
     }
-    await chmod(tree, 0o555);
+    // Docker mounts the private tree read-only. Its owner can remove it after release.
     return { runDir, tree, digest: canonicalDigest(spec), dispose: () => rm(runDir, { force: true, recursive: true }) };
   } catch (error) {
     await rm(runDir, { force: true, recursive: true });

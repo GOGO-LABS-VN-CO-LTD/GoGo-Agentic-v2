@@ -6,11 +6,11 @@ import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, GoalPathSchema } from '../contracts/scope.ts';
 import type { GoalPath, Product } from '../contracts/scope.ts';
-import { Commands, currentOrder, goalKey, lockGoal, workflowKey } from '../persistence/commands.ts';
+import { Commands, currentOrder, goalKey, lockGoal, reasoningTrigger, workflowKey } from '../persistence/commands.ts';
 import { scopeKey } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
-import { anchorSchema, goalRefSchema, project, stepSchema, waitDigest, waitRefSchema } from './wire.ts';
-import type { Anchor, ControlActivities, Cursor, GoalRef, Poll, ReasoningActivities, Step, WaitRef } from './workflows/protocol.ts';
+import { anchorSchema, goalRefSchema, project, reasoningAnchorSchema, stepSchema, waitDigest, waitRefSchema } from './wire.ts';
+import type { Anchor, ControlActivities, Cursor, GoalRef, Poll, ReasoningActivities, ReasoningAnchor, Step, WaitRef } from './workflows/protocol.ts';
 import type { WorkerControl } from '../contracts/lifecycle.ts';
 
 type Head = Awaited<ReturnType<typeof lockGoal>>;
@@ -158,40 +158,66 @@ export class GoalOrder {
     await this.#run(ref, async (sql, path) => { await fence(sql, path); }, () => undefined);
   }
 
-  async claim(input: Anchor): Promise<Claim> {
-    const anchor = anchorSchema.parse(input);
-    return this.#run<Claim>(anchor.ref, async (sql, path, head) => {
-      const proof = lockedProof(anchor);
-      if (!currentOrder(head, proof)) return { status: 'superseded' };
-      if (head.workflow_phase !== 'reasoning') {
-        if (head.workflow_phase !== 'executing' || !head.admission_open) return { status: 'superseded' };
-        const trigger = await sql.query(`SELECT 1 FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2
-          AND sequence=$3 AND workflow_control->>'kind' IN ('start_approved_reasoning','answer')`,
-        [...goalKey(path), proof.sequence]);
-        if (trigger.rowCount !== 1) return { status: 'superseded' };
-      }
-      const keys = [...goalKey(path), proof.sequence];
+  #eligible(input: ReasoningAnchor) {
+    const anchor = reasoningAnchorSchema.parse(input);
+    return async (sql: Sql, path: GoalPath, head: Head) => {
+      if (!currentOrder(head, lockedProof(anchor))
+          || (head.workflow_phase === 'executing' && !head.admission_open)) return false;
+      const trigger = anchor.trigger ?? anchor.cursor;
+      return (await reasoningTrigger(sql, path, trigger.sequence, head))?.token === trigger.token;
+    };
+  }
+
+  candidate(input: ReasoningAnchor): Promise<Claim> {
+    const eligible = this.#eligible(input);
+    return this.#run<Claim>(input.ref, async (sql, path, head) => {
+      if (!await eligible(sql, path, head)) return { status: 'superseded' };
+      const existing = await sql.query(`SELECT 1 FROM v2.reasoning_segments
+        WHERE scope_id=$1 AND goal_id=$2 AND status='running'`, [...goalKey(path)]);
+      return existing.rowCount ? { status: 'uncertain' } : { status: 'ready', path };
+    }, () => ({ status: 'superseded' }));
+  }
+
+  async claim(input: ReasoningAnchor): Promise<Claim> {
+    const eligible = this.#eligible(input);
+    return this.#run<Claim>(input.ref, async (sql, path, head) => {
+      if (!await eligible(sql, path, head)) return { status: 'superseded' };
+      const keys = [...goalKey(path), (input.trigger ?? input.cursor).sequence];
       const inserted = await sql.query(`INSERT INTO v2.reasoning_segments VALUES ($1,$2,$3,'running')
         ON CONFLICT DO NOTHING`, keys);
       if (inserted.rowCount === 1) return { status: 'ready', path };
       const existing = (await sql.query(`SELECT status FROM v2.reasoning_segments
         WHERE scope_id=$1 AND goal_id=$2 AND (sequence=$3 OR status='running')
         ORDER BY (status='running') DESC LIMIT 1`, keys)).rows[0];
+      if (existing?.status === 'queued') {
+        // Re-enter the same immutable turn after a confirmed unavailable attempt.
+        await sql.query(`SAVEPOINT reasoning_claim`);
+        try {
+          await sql.query(`UPDATE v2.reasoning_segments SET status='running'
+            WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3 AND status='queued'`, keys);
+          return { status: 'ready', path };
+        } catch (error) {
+          if (!(error instanceof Error && 'code' in error && error.code === '23505'
+              && 'constraint' in error && error.constraint === 'one_live_reasoning_segment')) throw error;
+          await sql.query(`ROLLBACK TO SAVEPOINT reasoning_claim`);
+          return { status: 'busy' };
+        }
+      }
       return { status: existing?.status === 'running' ? 'uncertain' : existing ? 'superseded' : 'busy' };
     }, () => ({ status: 'superseded' }));
   }
 
-  async defer(input: Anchor): Promise<'queued' | 'superseded'> {
+  async defer(input: ReasoningAnchor): Promise<'queued' | 'superseded'> {
     return this.#run<'queued' | 'superseded'>(input.ref, async (sql, path) => {
-      const deleted = await sql.query(`DELETE FROM v2.reasoning_segments
+      const updated = await sql.query(`UPDATE v2.reasoning_segments SET status='queued'
         WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3 AND status='running'`,
-      [...goalKey(path), input.cursor.sequence]);
-      return deleted.rowCount === 1 ? 'queued' : 'superseded';
+      [...goalKey(path), (input.trigger ?? input.cursor).sequence]);
+      return updated.rowCount === 1 ? 'queued' : 'superseded';
     }, () => 'superseded');
   }
 
-  async finish(input: Anchor, path: GoalPath, control: Reasoned): ReturnType<ReasoningActivities['reason']> {
-    return await this.commands.finishReasoning(this.worker, path, lockedProof(input), control) ? 'complete' : 'superseded';
+  async finish(input: ReasoningAnchor, path: GoalPath, control: Reasoned): ReturnType<ReasoningActivities['reason']> {
+    return await this.commands.finishReasoning(this.worker, path, lockedProof({ ref: input.ref, cursor: input.trigger ?? input.cursor }), control) ? 'complete' : 'superseded';
   }
 }
 

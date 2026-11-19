@@ -10,8 +10,8 @@ export async function reconcileReasoning(effects: Effects, store: ReasoningStore
   verifyStop: () => Promise<EvidenceRef | null>) {
   const proof = await verifyStop();
   if (!proof) throw new Error('reasoning_stop_unverified');
-  const observed = await store.readObserved(path, turn.intent.expectedRevision);
-  const started = await store.readAttemptStarted(turn);
+  const observed = await store.readObserved(path, turn);
+  const started = (await store.attemptStart(turn)) === 'started';
   // Settlement is independent of the dispatch acknowledgement. Write it before
   // making the attempt terminal so a crash can resume with the ledger intact.
   await store.settleAfterReadback(path, settlement(turn.invocation, observed?.receipt ?? (!started ? {

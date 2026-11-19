@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { STATE_QUERY, WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
-import type { ControlActivities, Pending, Snapshot, Step } from '../../src/temporal/workflows/protocol.ts';
+import type { ControlActivities, Pending, ReasoningActivities, Snapshot, Step } from '../../src/temporal/workflows/protocol.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { namespace } from '../integration/temporal-fixture.ts';
 import { withTopology } from '../integration/temporal-topology.ts';
@@ -64,6 +64,48 @@ void test('Workflow behavior on the pinned Temporal server', {
         await run.result();
         assert.equal(events[2]?.control.kind, 'expire');
         assert.ok(timerObservedAt >= deadlineMs, 'timer activity ran before the Owner deadline');
+      }));
+    });
+
+    await t.test('G2-05 Temporal schedules the approved trigger after a usage projection', async st => {
+      const goal = 'e'.repeat(64);
+      const token = (sequence: number) => sequence.toString(16).padStart(64, '0');
+      const events: Pending['control'][] = [
+        { kind: 'plan' }, { kind: 'approve' }, { kind: 'admitted' },
+        { kind: 'start_approved_reasoning' }, { kind: 'other' },
+      ];
+      let observed: Parameters<ReasoningActivities['reason']>[0] | undefined;
+      const activities = {
+        poll: ({ cursor }) => {
+          const control = events[cursor.sequence];
+          return Promise.resolve(control
+            ? { kind: 'event', sequence: cursor.sequence + 1, fingerprint: token(cursor.sequence + 1), control }
+            : { kind: 'idle' });
+        },
+        commit: ({ pending }) => Promise.resolve({ kind: 'ok', cursor: { sequence: pending.sequence, token: token(pending.sequence) } }),
+        admit: () => Promise.resolve('blocked'),
+        timer: () => Promise.resolve('blocked'),
+        stall: () => Promise.resolve(),
+        fence: () => Promise.resolve(),
+        reason: input => {
+          observed = input;
+          return Promise.resolve('queued');
+        },
+      } satisfies ControlActivities & ReasoningActivities;
+      const taskQueue = 'unit-reasoning-trigger';
+      const worker = await Worker.create({ ...workerOptions, taskQueue, activities });
+      const signal = AbortSignal.any([st.signal, AbortSignal.timeout(25_000)]);
+      await worker.runUntil(() => first.connection.withAbortSignal(signal, async () => {
+        const run = await client.workflow.start(WORKFLOW_TYPE, {
+          workflowId: 'unit-reasoning-trigger', taskQueue, args: [{ goal, reasoningQueue: taskQueue }],
+        });
+        try {
+          while (!observed) await delay(50, undefined, { signal });
+          assert.deepEqual(observed.cursor, { sequence: 5, token: token(5) });
+          assert.deepEqual(observed.trigger, { sequence: 4, token: token(4) });
+        } finally {
+          await run.terminate();
+        }
       }));
     });
 

@@ -24,3 +24,11 @@ export function cliArgs(role: Role): string[] {
     '--no-session-persistence', '--setting-sources', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
     '--tools', '', '--disable-slash-commands'];
 }
+
+// One registered provider destination per dedicated read-only launcher manifest.
+// #43 also checks the exact registered manifest hash and the live capability grant.
+export function launcherTool(provider: 'codex' | 'claude') {
+  const manifestId = `reasoning-launcher-${provider}`;
+  return { manifestId, manifestVersion: 'launcher-v1', argumentSchemaVersion: 'reasoning-args-v1',
+    capabilityId: manifestId, purpose: 'reasoning-launch', destination: provider };
+}

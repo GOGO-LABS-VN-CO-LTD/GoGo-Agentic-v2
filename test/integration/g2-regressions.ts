@@ -1,0 +1,294 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { TestContext } from 'node:test';
+import { z } from 'zod';
+import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
+import { DockerLauncher } from '../../src/launcher/docker.ts';
+import type { DockerClient } from '../../src/launcher/docker.ts';
+import { ProviderSlots } from '../../src/launcher/slots.ts';
+import { scopeKey, withConnection } from '../../src/persistence/postgres.ts';
+import type { ConnectionBroker, ConnectionPool } from '../../src/persistence/postgres.ts';
+import { ROUTES } from '../../src/reasoning/routes.ts';
+import { evidence, gogo, productB } from '../contracts/fixtures.ts';
+import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
+import { fields } from './temporal-fixture.ts';
+
+function latch() {
+  let open!: () => void;
+  const pending = new Promise<void>(resolve => { open = resolve; });
+  return { open, pending };
+}
+
+const image = 'sha256:' + 'a'.repeat(64);
+const dockerId = 'b'.repeat(64);
+const sidecar = 'fixture-egress-codex';
+const modelName = ROUTES.investigator.model;
+const prompt = z.object({ evidence: z.array(z.object({ ref: z.unknown(), text: z.string() })).min(1) });
+
+function launcherFixture(home: string, start: (input: string) => Promise<number>, { omitReceipt = false } = {}) {
+  const launched: string[] = [];
+  const runs = new Map<string, { code: number; labels: Record<string, string> }>();
+  const docker: DockerClient = async (args, options) => {
+    let output = '';
+    let exit = 0;
+    if (args[0] === 'info') output = 'fixture-daemon';
+    if (args[0] === 'image') output = image;
+    if (args[0] === 'run') {
+      const name = args[args.indexOf('--name') + 1] ?? assert.fail('container name missing');
+      const input = prompt.parse(JSON.parse(options?.input ?? ''));
+      const item = input.evidence[0]!;
+      launched.push(item.text);
+      const labels: Record<string, string> = {};
+      for (const [index, value] of args.entries()) {
+        if (value !== '--label') continue;
+        const [key, label] = args[index + 1]!.split('=');
+        assert.ok(key && label);
+        labels[key] = label;
+      }
+      exit = await start(item.text);
+      runs.set(name, { code: exit, labels });
+      output = [
+        { type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({
+          kind: 'proposal', citations: [item.ref], summary: 'Stub proposal', claims: [
+            { kind: 'verified_fact', statement: item.text, citation: item.ref, start: 0, end: Buffer.byteLength(item.text) },
+          ],
+        }) } },
+        { type: 'turn.completed', model: modelName, request_id: `fixture-call-${launched.length}`, usage: { input_tokens: 12, output_tokens: 3 } },
+      ].map(value => JSON.stringify(value)).join('\n');
+      if (omitReceipt) output = '';
+    }
+    if (args[0] === 'container' && args[1] === 'inspect') {
+      const name = args[2]!;
+      const proxy = name === sidecar;
+      const run = runs.get(name);
+      output = JSON.stringify([{ Id: dockerId, Image: image, Name: '/' + name,
+        Config: { Cmd: proxy ? ['proxy','codex'] : ['codex'], Labels: proxy ? { 'gogo.v2.egress': 'codex' } : run?.labels },
+        Mounts: proxy ? [{ Type: 'volume', Destination: '/run/egress', Name: name, RW: true }] : [],
+        State: { Running: proxy, ExitCode: run?.code ?? 0, OOMKilled: false } }]);
+    }
+    return { code: exit, output, interrupted: false };
+  };
+  return { launched, launcher: new DockerLauncher(docker, {
+    image, egressImage: image, operatorHome: home, daemonId: 'fixture-daemon', egressPrefix: 'fixture-egress',
+  }) };
+}
+
+export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, broker: ConnectionBroker) {
+  const bindingsA = await seedReasoningScope(admin, gogo);
+  const bindingsB = await seedReasoningScope(admin, productB);
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'g2-launcher-')));
+  const root = join(home, 'snapshots');
+  await mkdir(root);
+  await mkdir(join(home, '.codex'));
+  await writeFile(join(home, '.codex/auth.json'), '{}', { mode: 0o600 });
+  const slots = new ProviderSlots(join(home, 'slots.sqlite'));
+  t.after(async () => {
+    slots.close();
+    await rm(home, { recursive: true, force: true });
+  });
+  // The main persistence suite uses a separate window. End it before opening this series.
+  await closeWindow(admin, gogo, 'rls-window');
+  await openWindow(admin, gogo, 'g2-window');
+
+  await t.test('G2-02 pre-plan Owner turn uses the physical start fence without opening plan admission', async () => {
+    const fixture = await reasoningFixture(admin, broker, bindingsA, 'g2-preplan');
+    const turn = await fixture.begin();
+    const { launcher, launched } = launcherFixture(home, async () => {
+      assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: [] });
+      return 0;
+    });
+    assert.equal(await fixture.run(await fixture.runtime(launcher, slots, root)), 'complete');
+    assert.equal(launched.length, 1);
+    assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
+    const head = await withConnection(admin, sql => sql.query(
+      'SELECT plan_id,admission_open FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)', fixture.keys));
+    assert.deepEqual(head.rows, [{ plan_id: null, admission_open: false }]);
+  });
+
+  await t.test('G2-04 an accepted answer reauthorizes after stop and resume and keeps its trigger', async () => {
+    const fixture = await reasoningFixture(admin, broker, bindingsA, 'g2-answer', { approved: true });
+    await fixture.begin();
+    assert.equal((await fixture.order.claim(fixture.anchor())).status, 'ready');
+    const wait = { kind: 'question', reference: evidence, epoch: 5, deadline: new Date(Date.now() + 60_000).toISOString() } as const;
+    assert.equal(await fixture.order.finish(fixture.anchor(), fixture.path, { kind: 'reasoned', checkpoint: evidence, wait }), 'complete');
+    await fixture.project();
+    await fixture.execute({ ...fields(fixture.path, 'stop', 6), kind: 'goal_control', control: { kind: 'stop' } });
+    await fixture.project();
+    await fixture.execute({ ...fields(fixture.path, 'resume', 7), kind: 'goal_control', control: { kind: 'resume', evidence } });
+    await fixture.project();
+    const answer = await fixture.execute({ ...fields(fixture.path, 'answer', 8), kind: 'goal_control',
+      control: { kind: 'answer', wait: evidence, epoch: 5, answer: evidence } });
+    await fixture.project();
+    const trigger = fixture.anchor().cursor;
+    assert.equal(answer.sequence, trigger.sequence);
+    assert.equal(await fixture.order.admit(fixture.anchor()), 'ok');
+    await fixture.project();
+    const claimed = { ...fixture.anchor(), trigger };
+    assert.equal((await fixture.order.claim(claimed)).status, 'ready');
+    const stored = await withConnection(admin, sql => sql.query(
+      'SELECT workflow_control FROM v2.outbox WHERE (scope_id,goal_id,sequence)=($1,$2,$3)', [...fixture.keys, answer.sequence]));
+    assert.deepEqual(stored.rows[0]?.workflow_control, { kind: 'answer', wait: evidence, epoch: 5, answer: evidence });
+    await fixture.order.defer(claimed);
+  });
+
+  await t.test('G2-05 projected usage preserves the approved trigger and stop supersedes it', async () => {
+    const fixture = await reasoningFixture(admin, broker, bindingsA, 'g2-usage', { approved: true });
+    await fixture.begin();
+    const trigger = fixture.anchor().cursor;
+    await fixture.appendPlanningUsage(trigger.sequence);
+    await fixture.project();
+    const claimed = { ...fixture.anchor(), trigger };
+    assert.equal(claimed.cursor.sequence, trigger.sequence + 1);
+    const { launcher } = launcherFixture(home, () => Promise.resolve(0));
+    assert.equal(await fixture.run(await fixture.runtime(launcher, slots, root), claimed), 'complete');
+
+    const stopped = await reasoningFixture(admin, broker, bindingsA, 'g2-stop', { approved: true });
+    await stopped.begin();
+    const stoppedTrigger = stopped.anchor().cursor;
+    await stopped.execute({ ...fields(stopped.path, 'stop', stoppedTrigger.sequence), kind: 'goal_control', control: { kind: 'stop' } });
+    await stopped.project();
+    assert.equal((await stopped.order.claim({ ...stopped.anchor(), trigger: stoppedTrigger })).status, 'superseded');
+  });
+
+  await t.test('G2-07 another approved and enabled read tool cannot start the CLI launcher', async () => {
+    const fixture = await reasoningFixture(admin, broker, bindingsA, 'g2-tool', { approved: true, wrongTool: true });
+    const turn = await fixture.begin();
+    const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0));
+    assert.equal(await fixture.run(await fixture.runtime(launcher, slots, root)), 'superseded');
+    assert.deepEqual(launched, []);
+    assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: undefined, statuses: [] });
+    const segments = await withConnection(admin, sql => sql.query(
+      'SELECT status FROM v2.reasoning_segments WHERE (scope_id,goal_id)=($1,$2)', fixture.keys));
+    assert.deepEqual(segments.rows, [{ status: 'queued' }]);
+  });
+
+  await t.test('G2-09 unavailable CLI stays queued and an unacknowledged notice is redelivered with its original ID', async () => {
+    const fixture = await reasoningFixture(admin, broker, bindingsA, 'g2-unavailable', { approved: true });
+    const turn = await fixture.begin();
+    const notifications: string[] = [];
+    const unavailable = launcherFixture(home, () => Promise.resolve(1));
+    const run = await fixture.runtime(unavailable.launcher, slots, root, { notify(event) {
+      assert.equal(event.code, 'provider_unavailable');
+      notifications.push(event.eventId);
+      return notifications.length === 1 ? Promise.reject(new Error('stub send failed')) : Promise.resolve();
+    } });
+    const trigger = fixture.anchor().cursor;
+    assert.equal(await fixture.run(run), 'queued');
+    await fixture.project();
+    assert.equal(fixture.snapshot.phase, 'executing');
+    assert.equal(fixture.snapshot.wait, null);
+    assert.equal(fixture.snapshot.reasoning, true);
+    assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
+    const saved = await withConnection(admin, sql => sql.query(`SELECT body FROM v2.usage_ledger
+      WHERE scope_id=$1 AND invocation_id=$2 AND kind='settlement'`, [fixture.keys[0], turn.invocation.invocationId]));
+    const receipt = UsageLedgerRecordSchema.parse(saved.rows[0]?.body);
+    assert.equal(receipt.kind, 'settlement');
+    assert.deepEqual(receipt.invocation.requested, turn.invocation.requested);
+    assert.deepEqual(receipt.units.inputTokens, { status: 'reported', value: 12 });
+    assert.deepEqual(notifications.length, 1);
+    assert.equal(await fixture.run(run, { ...fixture.anchor(), trigger }), 'queued');
+    assert.deepEqual(notifications, [notifications[0], notifications[0]]);
+    const notices = await withConnection(admin, sql => sql.query(`SELECT delivered_at IS NOT NULL AS delivered FROM v2.outbox
+      WHERE (scope_id,goal_id)=($1,$2) AND delivery_channel='reasoning-notice'`, fixture.keys));
+    assert.deepEqual(notices.rows, [{ delivered: true }]);
+    assert.equal(unavailable.launched.length, 1, 'the settled invocation must not replay');
+    const replacement = await fixture.bindTurn(1);
+    const available = launcherFixture(home, () => Promise.resolve(0));
+    assert.equal(await fixture.run(await fixture.runtime(available.launcher, slots, root), { ...fixture.anchor(), trigger }), 'complete');
+    assert.deepEqual(replacement.invocation.requested, turn.invocation.requested);
+    assert.deepEqual(await fixture.dbState(replacement.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
+  });
+
+  await t.test('G2-06 Product B registers while GoGo holds the database claim and gets the same provider next', async () => {
+    const first = await reasoningFixture(admin, broker, bindingsA, 'g2-gogo-first', { approved: true });
+    const second = await reasoningFixture(admin, broker, bindingsA, 'g2-gogo-second', { approved: true });
+    const other = await reasoningFixture(admin, broker, bindingsB, 'g2-product-b', { approved: true, window: 'g2-window-b' });
+    await first.begin();
+    await second.begin();
+    const bTurn = await other.begin();
+    const entered = latch();
+    const release = latch();
+    const { launcher, launched } = launcherFixture(home, async text => {
+      if (text.endsWith(first.path.goalId)) {
+        entered.open();
+        await release.pending;
+      }
+      return 0;
+    });
+    const active = first.run(await first.runtime(launcher, slots, root));
+    try {
+      await Promise.race([entered.pending, active.then(() => assert.fail('GoGo never launched'))]);
+      assert.equal(await second.run(await second.runtime(launcher, slots, root)), 'queued');
+      assert.equal(await other.run(await other.runtime(launcher, slots, root)), 'queued');
+      const waiting = await withConnection(admin, sql => sql.query(`SELECT code FROM v2.reasoning_notices
+        WHERE (scope_id,goal_id)=($1,$2)`, other.keys));
+      assert.deepEqual(waiting.rows, [{ code: 'provider_busy' }], 'Product B must reach the provider queue before the DB claim');
+    } finally {
+      release.open();
+      assert.equal(await active, 'complete');
+    }
+    const aTrigger = second.anchor().cursor;
+    const bTrigger = other.anchor().cursor;
+    await second.project();
+    await other.project();
+    await closeWindow(admin, gogo, first.window);
+    await openWindow(admin, productB, other.window);
+    try {
+      assert.equal(await second.run(await second.runtime(launcher, slots, root), { ...second.anchor(), trigger: aTrigger }), 'queued');
+      assert.equal(await other.run(await other.runtime(launcher, slots, root), { ...other.anchor(), trigger: bTrigger }), 'complete');
+      assert.deepEqual(await other.dbState(bTurn.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
+      assert.deepEqual(launched, ['Stub evidence for g2-gogo-first', 'Stub evidence for g2-product-b']);
+      assert.equal(slots.read('codex'), null);
+      assert.deepEqual(await readdir(root), []);
+    } finally {
+      await closeWindow(admin, productB, other.window);
+    }
+  });
+
+  await t.test('G2-08 uncertain execution keeps both its reservation and the reconciliation claim', async () => {
+    const window = 'g2-window-uncertain';
+    await openWindow(admin, gogo, window);
+    const fixture = await reasoningFixture(admin, broker, bindingsA, 'g2-uncertain', { approved: true, window });
+    const turn = await fixture.begin();
+    const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0), { omitReceipt: true });
+    const run = await fixture.runtime(launcher, slots, root);
+    const trigger = fixture.anchor().cursor;
+    await assert.rejects(fixture.run(run), /Goal activity unavailable/);
+    assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: ['unknown'] });
+    assert.equal(launched.length, 1);
+    await fixture.project();
+    await assert.rejects(fixture.run(run, { ...fixture.anchor(), trigger }), /requires reconciliation/);
+    const retained = await withConnection(admin, sql => sql.query(`SELECT w.calls,s.status
+      FROM v2.reasoning_windows w JOIN v2.reasoning_segments s USING(scope_id)
+      WHERE (w.scope_id,w.window_id,s.goal_id)=($1,$2,$3)`, [fixture.keys[0], window, fixture.path.goalId]));
+    assert.deepEqual(retained.rows, [{ calls: 1, status: 'running' }]);
+    await closeWindow(admin, gogo, window);
+    // Explicit fixture readback emulates an operator resolving this known stub
+    // before the next independent database case. The Activity never unlocks it.
+    await withConnection(admin, sql => sql.query(`UPDATE v2.reasoning_segments SET status='reconciled'
+      WHERE (scope_id,goal_id)=($1,$2)`, fixture.keys));
+  });
+
+  await t.test('G2-08 start rechecks the invocation window on database time and retains the count', async () => {
+    const window = 'g2-window-expiry';
+    await openWindow(admin, gogo, window);
+    const fixture = await reasoningFixture(admin, broker, bindingsA, 'g2-expiry', { approved: true, window });
+    const turn = await fixture.begin();
+    let resolverCalls = 0;
+    const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0));
+    assert.equal(await fixture.run(await fixture.runtime(launcher, slots, root, {
+      async resolveEffect(...args) {
+        if (++resolverCalls === 3) await closeWindow(admin, gogo, window);
+        return fixture.resolve(...args);
+      },
+    })), 'superseded');
+    assert.equal(resolverCalls, 3);
+    assert.deepEqual(launched, []);
+    assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: false, statuses: ['unknown','absent'] });
+    const windowState = await withConnection(admin, sql => sql.query(
+      'SELECT calls FROM v2.reasoning_windows WHERE (scope_id,window_id)=($1,$2)', [scopeKey(gogo), window]));
+    assert.deepEqual(windowState.rows, [{ calls: 1 }]);
+  });
+}

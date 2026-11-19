@@ -106,7 +106,7 @@ export class ContextCollector {
     private readonly now = Date.now) {}
 
   async use<T>(context: TenantContext, target: GoalPath, items: readonly ScopedEvidence[], stage: Stage, caller: AbortSignal,
-    consume: (items: readonly Collected[], signal: AbortSignal) => T | Promise<T>): Promise<T> {
+    consume: (items: readonly Collected[], signal: AbortSignal, sql: Sql) => T | Promise<T>): Promise<T> {
     const path = GoalPathSchema.parse({ scope: target.scope, goalId: target.goalId });
     requireContext(context, path.scope, context.scopeEpoch);
     const refs = z.array(ScopedEvidence).max(64).parse(items);
@@ -132,7 +132,7 @@ export class ContextCollector {
             throw new EvidenceFailure('stale_evidence');
           }
           consuming = true;
-          return consume(collected.map(({ value }) => value), signal);
+          return consume(collected.map(({ value }) => value), signal, sql);
         }), readoutMs, 'evidence_readout_timeout');
       } catch (error) {
         caller.throwIfAborted();

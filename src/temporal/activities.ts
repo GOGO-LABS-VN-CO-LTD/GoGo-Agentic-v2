@@ -4,12 +4,13 @@ import type { WorkerControl } from '../contracts/lifecycle.ts';
 import type { GoalPath } from '../contracts/scope.ts';
 import type { GoalOrder } from './store.ts';
 import { ensureEnvelope, goalRefSchema } from './wire.ts';
-import type { Anchor, ControlActivities, ReasoningActivities } from './workflows/protocol.ts';
+import type { ControlActivities, ReasoningActivities, ReasoningAnchor } from './workflows/protocol.ts';
 
 type Outcome = Extract<WorkerControl, { kind: 'reasoned' }>;
-export type RunReasoning = (input: {
-  path: GoalPath; commandId: string; expectedRevision: number; signal: AbortSignal; progress(): void;
-}) => Promise<Outcome | 'queued'>;
+type ReasoningInput = { path: GoalPath; commandId: string; expectedRevision: number; signal: AbortSignal; progress(): void };
+export type RunReasoning = ((input: ReasoningInput) => Promise<Outcome | 'queued' | 'rejected'>) & {
+  prepare?: (input: ReasoningInput) => Promise<boolean>;
+};
 
 async function bounded<T>(work: () => Promise<T>): Promise<T> {
   try {
@@ -33,21 +34,28 @@ export function controlActivities(order: GoalOrder): ControlActivities {
 
 export function reasoningActivities(order: GoalOrder, run: RunReasoning): ReasoningActivities {
   return {
-    reason: async (input: Anchor) => {
+    reason: async (input: ReasoningAnchor) => {
       const outcome = await bounded<Awaited<ReturnType<ReasoningActivities['reason']>> | 'uncertain'>(async () => {
         heartbeat();
+        const expectedRevision = (input.trigger ?? input.cursor).sequence;
+        const signal = Context.current().cancellationSignal;
+        const args = { commandId: `${input.ref.goal}/${expectedRevision}`, expectedRevision, signal,
+          progress: () => { heartbeat(); signal.throwIfAborted(); } };
+        if (run.prepare) {
+          const candidate = await order.candidate(input);
+          if (candidate.status === 'uncertain') return 'uncertain';
+          if (candidate.status !== 'ready' || !await run.prepare({ ...args, path: candidate.path })) return 'queued';
+        }
+        signal.throwIfAborted();
         const claim = await order.claim(input);
         if (claim.status === 'busy' || claim.status === 'superseded') return 'queued';
         if (claim.status !== 'ready') return 'uncertain';
-        const signal = Context.current().cancellationSignal;
-        const commandId = `${input.ref.goal}/${input.cursor.sequence}`;
+        const response = await run({ ...args, path: claim.path });
+        if (response === 'queued' || response === 'rejected') {
+          const release = await order.defer(input);
+          return response === 'rejected' ? 'superseded' : release;
+        }
         signal.throwIfAborted();
-        const response = await run({
-          path: claim.path, commandId, expectedRevision: input.cursor.sequence, signal,
-          progress: () => { heartbeat(); signal.throwIfAborted(); },
-        });
-        signal.throwIfAborted();
-        if (response === 'queued') return order.defer(input);
         const result = WorkerControlSchema.parse(response);
         if (result.kind !== 'reasoned') throw new Error('invalid_reasoning_result');
         return order.finish(input, claim.path, result);

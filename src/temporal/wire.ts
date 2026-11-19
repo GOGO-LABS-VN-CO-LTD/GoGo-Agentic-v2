@@ -12,6 +12,7 @@ export const cursorSchema = z.strictObject({ sequence: revision, token: digest.n
   cursor => (cursor.sequence === 0) === (cursor.token === null), 'invalid_cursor');
 export const goalRefSchema = z.strictObject({ goal: digest, lineage: z.uuid() });
 export const anchorSchema = z.strictObject({ ref: goalRefSchema, cursor: cursorSchema });
+export const reasoningAnchorSchema = anchorSchema.extend({ trigger: cursorSchema.optional() });
 export const waitRefSchema = z.strictObject({
   kind: z.enum(['question', 'handoff', 'approval', 'timer']), digest, epoch: revision, deadlineMs: revision, recipientDigest: digest.optional(),
 });

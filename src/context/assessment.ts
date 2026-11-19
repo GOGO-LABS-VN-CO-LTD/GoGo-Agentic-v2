@@ -72,15 +72,18 @@ export function contextUnknowns(evidence: readonly Collected[], raw: ContextRequ
 }
 
 // V1 #12 / #125 question parity. Validate the original strings without rewriting them.
-const control = /[\p{Cc}\p{Cf}]/u;
-const urlOrMention = /(?:\b(?:[a-z][a-z\d+.-]*:\/\/|https?:|ftp:|mailto:|www\.|t\.me\/)|@[\p{L}\p{N}_]|\/goal-)/iu;
-const shell = /(?:`|\$\(|\$\{|&&|\|\||[<>|;]|\b(?:bash|zsh|sh|cmd|powershell)\s+-|\b(?:sudo|curl|wget|rm|chmod|chown|eval|exec|npx)\s+\S|\b(?:git|npm|pnpm|docker)\s+(?:-|add\b|build\b|checkout\b|clone\b|commit\b|exec\b|fetch\b|install\b|pull\b|push\b|reset\b|run\b|status\b)|\b(?:cat|cp|mv)\s+[~/.-])/iu;
+const control = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+const urlOrMention = /(?:https?:|\b(?:[a-z][a-z\d+.-]*:\/\/|ftp:|mailto:|www\.|t\.me\/)|@[\p{L}\p{N}_]|\/goal-)/iu;
+const shell = /(?:`|\$\(|\$\{|&&|\|\||[<>|;]|(?:^|\s)(?:sudo|curl|bash|sh)\s|\b(?:bash|zsh|sh|cmd|powershell)\s+-|\b(?:sudo|curl|wget|rm|chmod|chown|eval|exec|npx)\s+\S|\b(?:git|npm|pnpm|docker)\s+(?:-|add\b|build\b|checkout\b|clone\b|commit\b|exec\b|fetch\b|install\b|pull\b|push\b|reset\b|run\b|status\b)|\b(?:cat|cp|mv)\s+[~/.-])/iu;
 function safeText(value: string) {
   return value.length <= 700 && value.trim().length > 0 && !control.test(value)
     && !urlOrMention.test(value) && !shell.test(value);
 }
 export const SafeQuestion = QuestionSchema.refine(question =>
-  [question.wording, ...question.options.map(option => option.wording)].every(safeText), 'unsafe_context_question');
+  question.wording.trim().length >= 8 && safeText(question.wording)
+  && question.wording.replace(/^(?:PM|BA|Claude)\s*:\s*/iu, '').trim().length > 0
+  && question.options.length !== 1 && question.options.length <= 5
+  && question.options.every(option => option.wording.length <= 90 && safeText(option.wording)), 'unsafe_context_question');
 
 const Decisions = z.strictObject({ decisionIds: z.array(id).max(1024) });
 export const DecisionNeed = z.strictObject({

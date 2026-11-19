@@ -36,6 +36,8 @@ export const CommandSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...commandFields, kind: z.literal('checkpoint'), checkpointId: id, graphVersion: id,
     inputDigest: digest, servedIdentity: ModelIdentitySchema, output: ReasoningOutputSchema }),
   z.strictObject({ ...commandFields, kind: z.literal('goal_control'), control: z.union([OwnerControlSchema, WorkerControlSchema]) }),
+  z.strictObject({ ...commandFields, kind: z.literal('reasoning_notice'), sequence: revision, attempt: id,
+    provider: z.enum(['codex','claude']), code: id }),
   z.strictObject({ ...commandFields, kind: z.literal('append_usage'), record: UsageLedgerRecordSchema }),
 ]);
 export type Command = z.infer<typeof CommandSchema>;
@@ -93,10 +95,10 @@ export async function databaseTime(sql: Sql): Promise<string> {
 }
 
 export async function loadPlan(sql: Sql, context: TenantContext, path: GoalPath,
-  head: Awaited<ReturnType<typeof lockGoal>>): Promise<PlanState> {
+  head: Awaited<ReturnType<typeof lockGoal>>, planId = head.plan_id): Promise<PlanState> {
   const result = await sql.query(`SELECT p.body AS plan, g.body AS goal, p.digest FROM v2.plan_versions p
     JOIN v2.goals g USING (scope_id, goal_id) WHERE p.scope_id=$1 AND p.goal_id=$2 AND p.plan_id=$3`,
-  [...goalKey(path), head.plan_id]);
+  [...goalKey(path), planId]);
   const row = result.rows[0];
   if (!row) return deny('plan_unavailable');
   const plan = PlanVersionSchema.parse(row.plan);
@@ -168,6 +170,21 @@ export class Commands {
     return this.broker.run(context, { purpose: 'command', action: 'read' }, sql => this.#execute(sql, context, command, proof));
   }
 
+  recordReasoningNotice(context: TenantContext, path: GoalPath, fields: {
+    sequence: number; attempt: string; provider: 'codex' | 'claude'; code: string;
+  }) {
+    requireContext(context, path.scope, context.scopeEpoch);
+    return this.broker.run(context, { purpose: 'command', action: 'read' }, async sql => {
+      const head = await lockGoal(sql, path);
+      const key = canonicalDigest({ path, ...fields });
+      const existing = await sql.query(`SELECT 1 FROM v2.reasoning_notices WHERE scope_id=$1 AND goal_id=$2
+        AND sequence=$3 AND attempt=$4 AND code=$5 AND event_id IS NOT NULL`, [...goalKey(path), fields.sequence, fields.attempt, fields.code]);
+      if (existing.rowCount) return;
+      await this.#execute(sql, context, CommandSchema.parse({ ...fields, path, kind: 'reasoning_notice',
+        commandId: key, eventId: key, correlationId: key, expectedRevision: head.revision }));
+    });
+  }
+
   // A reasoning result and its slot release are one transaction.
   async finishReasoning(context: TenantContext, path: GoalPath, proof: OrderedProof,
     control: Extract<WorkerControl, { kind: 'reasoned' }>): Promise<boolean> {
@@ -181,11 +198,7 @@ export class Commands {
       const source = await sql.query(`SELECT 1 FROM v2.workflow_steps WHERE scope_id=$1 AND goal_id=$2
         AND sequence=$3 AND lineage=$4 AND token=$5 AND phase IN ('reasoning','executing')`, [...keys, proof.lineage, proof.token]);
       if (source.rowCount !== 1) return false;
-      // A segment can persist G1 checkpoints and usage on its own turn. Plan,
-      // wait, approval and stop changes supersede the segment.
-      const superseding = await sql.query(`SELECT 1 FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND sequence>$3
-        AND (workflow_control IS NOT NULL OR body->>'kind' NOT IN ('goal_phase', 'usage')) LIMIT 1`, keys);
-      if (superseding.rowCount !== 0) return false;
+      if (!await reasoningTrigger(sql, path, proof.sequence, head)) return false;
       const released = await sql.query(`UPDATE v2.reasoning_segments SET status='complete'
         WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3 AND status='running'`, keys);
       if (released.rowCount !== 1) return false;
@@ -230,8 +243,9 @@ export class Commands {
     const { actorId, principalId } = context.principal.subject;
     await sql.query(`INSERT INTO v2.inbox (scope_id,goal_id,command_id,event_id,actor_id,principal_id,request_hash,body)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [...keys, command.commandId, event.eventId, actorId, principalId, requestHash, event]);
-    await sql.query(`INSERT INTO v2.outbox (scope_id,goal_id,sequence,command_id,event_id,body,workflow_control)
-      VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...keys, event.sequence, event.commandId, event.eventId, event, mutation.control ?? null]);
+    await sql.query(`INSERT INTO v2.outbox (scope_id,goal_id,sequence,command_id,event_id,body,workflow_control,delivery_channel)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [...keys, event.sequence, event.commandId, event.eventId, event, mutation.control ?? null,
+      command.kind === 'reasoning_notice' ? 'reasoning-notice' : 'events']);
     await sql.query(`INSERT INTO v2.audit
       (scope_id,goal_id,sequence,command_id,actor_id,principal_id,purpose,correlation_id,event_kind,reference_digest)
       VALUES ($1,$2,$3,$4,$5,$6,'command',$7,$8,$9)`,
@@ -332,8 +346,12 @@ export class Commands {
           || approval.grantSnapshotDigest !== live.grantSnapshotDigest) {
           return deny('current_owner_approval_required');
         }
-        if (context.channel !== 'worker' || !proof || !currentOrder(head, proof)
-            || !['awaiting_approval', 'replanning'].includes(head.workflow_phase ?? '')) return deny('workflow_order_required');
+        if (context.channel !== 'worker' || !proof || !currentOrder(head, proof)) return deny('workflow_order_required');
+        const reauthorizeAnswer = head.workflow_phase === 'executing' && !head.admission_open
+          && await pendingAnswer(sql, command.path, head);
+        if (!reauthorizeAnswer && !['awaiting_approval', 'replanning'].includes(head.workflow_phase ?? '')) {
+          return deny('workflow_order_required');
+        }
         if (!head.workflow_approval_requested) return deny('workflow_order_required');
         if (head.workflow_needs_reconciliation) {
           const reconcile = this.authority.reconcileAdmission?.bind(this.authority);
@@ -419,11 +437,45 @@ export class Commands {
           needsReconciliation: control.kind === 'resume' ? false : head.workflow_needs_reconciliation || closesAdmission,
           reference: reference(command.commandId, control) };
       }
+      case 'reasoning_notice': {
+        if (context.channel !== 'worker') return deny('workflow_worker_required');
+        await sql.query(`INSERT INTO v2.reasoning_notices (scope_id,goal_id,sequence,attempt,provider,code,event_id)
+          VALUES ($1,$2,$3,$4,$5,$6,$7)
+          ON CONFLICT (scope_id,goal_id,sequence,attempt,code) DO UPDATE SET event_id=excluded.event_id
+          WHERE v2.reasoning_notices.event_id IS NULL`,
+        [...keys, command.sequence, command.attempt, command.provider, command.code, command.eventId]);
+        return { ...state, kind: 'goal_phase', reference: reference(command.eventId, command) };
+      }
       case 'append_usage':
         await appendUsage(sql, command.record, command.path);
         return { ...state, kind: 'usage', reference: reference(command.record.recordId, command.record) };
     }
   }
+}
+
+// A turn retains its trigger while usage, checkpoint metadata and ordered answer
+// reauthorization advance the Goal. All other controls supersede it.
+export async function reasoningTrigger(sql: Sql, path: GoalPath, sequence: number,
+  head: Awaited<ReturnType<typeof lockGoal>>) {
+  if (head.workflow_fenced || sequence > head.workflow_sequence) return null;
+  const row = (await sql.query(`SELECT o.workflow_control->>'kind' AS kind,s.token,s.phase
+    FROM v2.outbox o JOIN v2.workflow_steps s USING(scope_id,goal_id,sequence)
+    WHERE o.scope_id=$1 AND o.goal_id=$2 AND o.sequence=$3 AND s.lineage=$4
+      AND NOT EXISTS (SELECT 1 FROM v2.outbox later
+        WHERE (later.scope_id,later.goal_id)=(o.scope_id,o.goal_id) AND later.sequence>o.sequence
+          AND NOT ((later.workflow_control IS NULL AND later.body->>'kind' IN ('goal_phase','usage'))
+            OR COALESCE(later.workflow_control->>'kind'='admitted' AND o.workflow_control->>'kind'='answer', false)))`,
+  [...goalKey(path), sequence, head.workflow_lineage])).rows[0];
+  if (!row || row.phase !== head.workflow_phase
+      || (row.phase === 'reasoning' ? !['start_reasoning','answer','resume'].includes(String(row.kind))
+        : row.phase !== 'executing' || !['start_approved_reasoning','answer'].includes(String(row.kind)))) return null;
+  return { kind: row.kind, token: row.token };
+}
+
+async function pendingAnswer(sql: Sql, path: GoalPath, head: Awaited<ReturnType<typeof lockGoal>>) {
+  const row = (await sql.query(`SELECT sequence FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2
+    AND workflow_control->>'kind'='answer' ORDER BY sequence DESC LIMIT 1`, [...goalKey(path)])).rows[0];
+  return Boolean(row && (await reasoningTrigger(sql, path, Number(row.sequence), head))?.kind === 'answer');
 }
 
 export function currentOrder(head: z.infer<typeof HeadSchema>, proof: OrderedProof): boolean {
@@ -432,26 +484,28 @@ export function currentOrder(head: z.infer<typeof HeadSchema>, proof: OrderedPro
 }
 
 export type OutboxClaim = { event: Event; workerId: string; fencingToken: string };
+type DeliveryChannel = 'events' | 'reasoning-notice';
 type DeliveryAck = { eventId: string; workerId: string; fencingToken: string };
 const outboxRequest = { purpose: 'jobs', action: 'read' } as const;
 
 // Only the earliest unacknowledged event can be locked or reclaimed for a Goal.
 export async function claimNext(broker: ConnectionBroker, context: TenantContext, path: GoalPath,
-  options: { workerId: string; leaseMs: number }): Promise<OutboxClaim | null> {
+  options: { workerId: string; leaseMs: number; channel?: DeliveryChannel }): Promise<OutboxClaim | null> {
   requireContext(context, path.scope, context.scopeEpoch);
   const workerId = id.parse(options.workerId);
   const leaseMs = z.int().positive().max(2_147_483_647).parse(options.leaseMs);
   const fencingToken = randomUUID();
   return broker.run(context, outboxRequest, async sql => {
     const result = await sql.query(`WITH candidate AS (
-      SELECT scope_id, goal_id, sequence FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2
-        AND sequence=(SELECT min(sequence) FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND delivered_at IS NULL)
+      SELECT scope_id, goal_id, sequence FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND delivery_channel=$6
+        AND sequence=(SELECT min(sequence) FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2
+          AND delivery_channel=$6 AND delivered_at IS NULL)
         AND delivered_at IS NULL AND (claim_expires_at IS NULL OR claim_expires_at <= clock_timestamp())
       FOR UPDATE SKIP LOCKED
     ) UPDATE v2.outbox o SET claimant_id=$3, claim_token=$4,
       claim_expires_at=clock_timestamp() + $5::integer * interval '1 millisecond'
     FROM candidate c WHERE (o.scope_id,o.goal_id,o.sequence) = (c.scope_id,c.goal_id,c.sequence)
-    RETURNING o.body`, [...goalKey(path), workerId, fencingToken, leaseMs]);
+    RETURNING o.body`, [...goalKey(path), workerId, fencingToken, leaseMs, options.channel ?? 'events']);
     const row = result.rows[0];
     return row ? { event: EventSchema.parse(row.body), workerId, fencingToken } : null;
   });
@@ -478,8 +532,8 @@ export function ackDelivery(broker: ConnectionBroker, context: TenantContext, pa
 
 // The receiver deduplicates by the committed event ID, including after a lost reply.
 export async function deliverNext(broker: ConnectionBroker, context: TenantContext, path: GoalPath,
-  deliver: (event: Event) => Promise<void>): Promise<boolean> {
-  const claim = await claimNext(broker, context, path, { workerId: randomUUID(), leaseMs: 30_000 });
+  deliver: (event: Event) => Promise<void>, channel: DeliveryChannel = 'events'): Promise<boolean> {
+  const claim = await claimNext(broker, context, path, { workerId: randomUUID(), leaseMs: 30_000, channel });
   if (!claim) return false;
   const ack = { eventId: claim.event.eventId, workerId: claim.workerId, fencingToken: claim.fencingToken };
   try {

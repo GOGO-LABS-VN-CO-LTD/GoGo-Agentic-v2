@@ -64,3 +64,18 @@ void test('workflow projections discard even ID-shaped payload data', () => {
   assert.ok(!JSON.stringify(projected).includes(secret));
   assert.equal(projected.control.kind, 'reasoned');
 });
+
+void test('G2-04 an approved wait resumed after stop orders reauthorization after accepting the answer', () => {
+  const answer = { kind: 'answer', digest: wait.digest, epoch: wait.epoch } as const;
+  for (const kind of ['question', 'handoff'] as const) {
+    const waiting: Snapshot = { ...initial, phase: 'waiting_input', approvedReasoning: true, wait: { ...wait, kind } };
+    const resumed = reduce(reduce(waiting, { kind: 'stop' }), { kind: 'resume' });
+    assert.deepEqual(resumed.wait, waiting.wait);
+    const answered = reduce(resumed, answer);
+    assert.equal(answered.phase, 'executing');
+    assert.equal(answered.wait, null);
+    assert.equal(answered.reasoning, true);
+    assert.equal(answered.admission, true);
+    assert.equal(reduce(answered, { kind: 'admitted' }).admission, false);
+  }
+});

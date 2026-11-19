@@ -222,11 +222,13 @@ export class Effects {
       evidenceId: attempt.deliveryAttemptId, revision: sequence, digest: canonicalDigest({ attempt, status }),
     };
     const fence = token ? `WHERE EXISTS (SELECT 1 FROM v2.leases
-      WHERE (scope_id,goal_id,plan_id,task_id,run_id,lease_id,epoch) = ($1,$2,$3,$4,$5,$13,$14)
+      WHERE (scope_id,goal_id,plan_id,task_id,run_id,lease_id,epoch) =
+        ($1::text,$2::text,$3::text,$4::text,$5::text,$13::text,$14::bigint)
         AND state='held' AND expires_at > clock_timestamp())` : '';
     const result = await sql.query(`INSERT INTO v2.effect_receipts
       (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,status,evidence_id,evidence_revision,evidence_digest)
-      SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12 ${fence}`,
+      SELECT $1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::text,
+        $8::bigint,$9::text,$10::text,$11::bigint,$12::text ${fence}`,
     [...attemptKey(attempt), sequence, status, receipt.evidenceId, receipt.revision, receipt.digest,
       ...(token ? [token.leaseId, token.leaseEpoch] : [])]);
     if (result.rowCount !== 1) return deny('effect_reconciliation_required');

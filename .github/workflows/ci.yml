@@ -53,12 +53,12 @@ jobs:
               npm run check"'
   integration:
     # E-03 (Owner 2026-11-19): PostgreSQL/pgvector integration must run for
-    # real on GitHub-hosted Linux (Docker-capable lane per Owner decision
+    # real on Blacksmith Linux runners (Owner 2026-11-20; Docker-capable lane per Owner decision
     # 2026-11-19) and fail when the suite is skipped. Runs once per PR head
     # and on pushes to develop/master; group-branch pushes rely on the PR run.
     # PROVISIONAL / OWNER DECISION PENDING: timeout and hosted-minute budget.
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 20
     permissions:
       contents: read

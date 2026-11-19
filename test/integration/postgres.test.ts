@@ -108,6 +108,7 @@ const principals = {
   personal: { scope: personal, role: 'owner', actorId: 'personal-owner', principalId: 'personal-owner' },
 } as const;
 const epoch = 3;
+const planningEvidencePurpose = 'planning-evidence';
 const early = '2020-01-01T00:00:00Z';
 const future = '2999-01-01T00:00:00Z';
 const bytes = Buffer.from('synthetic artifact');
@@ -203,9 +204,11 @@ async function seed(admin: ConnectionPool) {
     for (const p of Object.values(principals)) {
       const permissions = p === principals.gogo
         ? ['read','export','goal_read','command','jobs','dispatch','finance'] : ['read','export','goal_read','command','jobs'];
+      const purposes = ['command', 'jobs', 'dispatch', 'knowledge'];
+      if (p === principals.gogo) purposes.push(planningEvidencePurpose);
       await sql.query(`INSERT INTO v2.memberships
         (scope_id,principal_id,actor_id,role,epoch,purposes,privileges) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-      [scopeKey(p.scope), p.principalId, p.actorId, p.role, epoch, ['command','jobs','dispatch','knowledge'], permissions]);
+      [scopeKey(p.scope), p.principalId, p.actorId, p.role, epoch, purposes, permissions]);
     }
     await seedBrain(sql, { version: 1, kind: 'company', scope: organization, brainId: 'brain',
       ownerPrincipalId: principals.company.principalId, keyId: 'company-key' }, contexts.company, [contexts.gogo]);
@@ -230,7 +233,7 @@ async function seed(admin: ConnectionPool) {
   });
 }
 
-function contextFixture(broker: ConnectionBroker, path: GoalPath, scopes: Scope[], prefix = 'company-') {
+function contextFixture(broker: ConnectionBroker, path: GoalPath, scopes: Scope[], prefix = 'company-', purpose = 'knowledge') {
   const origin = { kind: 'source', locator: 'private-fixture', sourceRevision: 'rev-1' } as const;
   const receipts: DenialReceipt[] = [];
   const reader = new ArtifactEvidenceReader(encryption.open.bind(encryption));
@@ -245,7 +248,7 @@ function contextFixture(broker: ConnectionBroker, path: GoalPath, scopes: Scope[
     };
     return { binding, reader };
   });
-  const api = new ContextCollector(broker, { read: 'knowledge', export: 'knowledge' }, registeredEvidence(entries),
+  const api = new ContextCollector(broker, { read: purpose, export: purpose }, registeredEvidence(entries),
     receipt => receipts.push(receipt));
   return { api, receipts };
 }
@@ -1565,13 +1568,14 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const label = 'g3-candidate';
     const { path: target } = await seedOutboxGoal(label);
     const keys = [scopeKey(gogo), target.goalId];
+    // Keep these grants outside the knowledge purpose shared by the revocation tests.
     await provision(admin, async sql => {
       for (const action of ['read', 'export'] as const) await storeGrant(sql, direct('g3-' + action, contexts.company, contexts.gogo, {
-        version: 1, capabilityId: 'g3-company-document', action, purpose: 'knowledge', exportAllowed: action === 'export',
+        version: 1, capabilityId: 'g3-company-document', action, purpose: planningEvidencePurpose, exportAllowed: action === 'export',
         resource: { scope: organization, kind: 'document', resourceId: 'document' },
       }), contexts.company);
     });
-    const { api, receipts } = contextFixture(broker, target, [organization], 'g3-');
+    const { api, receipts } = contextFixture(broker, target, [organization], 'g3-', planningEvidencePurpose);
     const sources = [{ scope: organization, brain: 'brain', ref: evidence }];
     const exported = await api.use(contexts.gogo, target, sources, 'export', t.signal, provenanceManifest);
     const { candidate } = await assembleCandidates(contexts.gogo, {

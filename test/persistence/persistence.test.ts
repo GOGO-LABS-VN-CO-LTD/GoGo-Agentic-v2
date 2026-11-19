@@ -2,14 +2,45 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ConnectionBroker, postgresPool, scopeKey } from '../../src/persistence/postgres.ts';
+import pg from 'pg';
+import { ConnectionBroker, postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
 import type { Connection, ConnectionPool } from '../../src/persistence/postgres.ts';
 import { FileDenialJournal, genesis, Recovery } from '../../src/persistence/journal.ts';
 import type { Denial } from '../../src/persistence/journal.ts';
 import { planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { Commands } from '../../src/persistence/commands.ts';
-import { ArtifactEncryption } from '../../src/persistence/brain.ts';
+import { ArtifactEncryption, BrainQueries } from '../../src/persistence/brain.ts';
 import { authenticate, gogo, personal, planAuthority, ownerGrant, grantRef } from '../contracts/fixtures.ts';
+
+void test('E-06 a checked-out driver error rejects work and discards that client', async t => {
+  const release = t.mock.fn<(destroy?: boolean) => void>();
+  const client = Object.assign(new pg.Client(), { release });
+  const replacement = Object.assign(new pg.Client(), { release: t.mock.fn() });
+  const connect = t.mock.method(pg.Pool.prototype, 'connect', () => Promise.resolve(client));
+  connect.mock.mockImplementationOnce(() => Promise.resolve(replacement), 1);
+  const pool = postgresPool('fixture', 1);
+  t.after(() => pool.end());
+  let enter!: () => void;
+  let resume!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const paused = new Promise<void>(resolve => { resume = resolve; });
+  const operation = withConnection(pool, async () => {
+    enter();
+    await paused;
+  });
+  const failure = new Error('server terminated checked-out connection');
+  try {
+    await entered;
+    assert.doesNotThrow(() => client.emit('error', failure), 'unchecked client error would crash the process');
+    await assert.rejects(operation, failure);
+    assert.deepEqual(release.mock.calls.map(call => call.arguments), [[true]]);
+    assert.equal(await withConnection(pool, () => Promise.resolve(42)), 42);
+    assert.equal(replacement.release.mock.callCount(), 1);
+  } finally {
+    resume();
+    await Promise.allSettled([operation]);
+  }
+});
 
 function instrumentPool(ready = true) {
   const calls: { statement: string; parameters: unknown[] }[] = [];
@@ -23,6 +54,66 @@ function instrumentPool(ready = true) {
   };
   const pool: ConnectionPool = { connect() { return Promise.resolve(connection); }, end() { return Promise.resolve(); } };
   return { calls, releases, pool };
+}
+
+for (const cause of ['deadline', 'disconnect'] as const) {
+  void test(`E-10 ${cause} aborts a paused export before the next write`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const log = t.mock.method(console, 'error', () => {});
+    const digest = 'a'.repeat(64);
+    const source = { version: 1, scope: gogo, brainId: 'brain', sourceId: 'source', sourceRevision: 'rev',
+      aclRevision: 1, collectorPrincipalId: 'collector', digest, observedAt: '2026-01-01T00:00:00Z' };
+    const rows = ['first', 'second'].map(documentId => ({ body: { version: 1, scope: gogo, brainId: 'brain',
+      documentId, source, digest, classification: 'private', freshUntil: '2999-01-01T00:00:00Z' } }));
+    const { pool } = instrumentPool();
+    const client = await pool.connect();
+    let disconnect!: (error: Error) => void;
+    client.failure = new Promise<never>((_resolve, reject) => { disconnect = reject; });
+    const query = client.query.bind(client);
+    client.query = (statement, parameters) => statement.startsWith('SELECT body FROM v2.documents')
+      ? Promise.resolve({ rows, rowCount: rows.length }) : query(statement, parameters);
+    const api = new BrainQueries(new ConnectionBroker(pool, { head: () => Promise.resolve(genesis) }));
+    let enter!: () => void;
+    let resume!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const paused = new Promise<void>(resolve => { resume = resolve; });
+    const emitted: string[] = [];
+    let callbacks = 0;
+    let observedAbort = false;
+    const result = api.export(authenticate('owner'), 'review', gogo, 'brain', () => Promise.resolve(true),
+      async (document, signal) => {
+        callbacks++;
+        enter();
+        await paused;
+        observedAbort = signal?.aborted === true;
+        signal?.throwIfAborted();
+        emitted.push(document.documentId);
+      });
+    const outcome = Promise.allSettled([result]);
+    let settled = false;
+    void outcome.then(() => { settled = true; });
+    try {
+      await entered;
+      if (cause === 'deadline') t.mock.timers.tick(5_000);
+      else {
+        disconnect(new Error('disconnected'));
+        resume();
+      }
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.ok(settled, 'export must fail while the writer is still paused');
+    } finally {
+      resume();
+      await outcome;
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    await assert.rejects(result, cause === 'deadline' ? /export_emit_timeout/ : /disconnected/);
+    assert.equal(observedAbort, true);
+    assert.equal(callbacks, 1);
+    assert.deepEqual(emitted, []);
+    assert.ok(log.mock.calls.some(call => call.arguments[0] === JSON.stringify({
+      event: 'brain_export', status: 'failed', brainId: 'brain',
+    })));
+  });
 }
 
 void test('BrokerUsesOnlyVerifiedBindingsAndTransactionLocalSettings', async () => {

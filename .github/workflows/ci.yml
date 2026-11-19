@@ -51,3 +51,60 @@ jobs:
               test \$(npm -v) = 10.9.7
               npm ci --no-audit --no-fund
               npm run check"'
+  integration:
+    # E-03 (Owner 2026-11-19): PostgreSQL/pgvector integration must run for
+    # real on GitHub-hosted Linux (Docker-capable lane per Owner decision
+    # 2026-11-19) and fail when the suite is skipped. Runs once per PR head
+    # and on pushes to develop/master; group-branch pushes rely on the PR run.
+    # PROVISIONAL / OWNER DECISION PENDING: timeout and hosted-minute budget.
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    concurrency:
+      group: integration-${{ github.event.pull_request.head.sha || github.sha }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.2
+      - name: PostgreSQL integration (${{ env.CANDIDATE_SHA }})
+        run: |
+          set -o pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(node -v)" = v22.22.2
+          npm install -g npm@10.9.7 >/dev/null
+          test "$(npm -v)" = 10.9.7
+          npm ci --no-audit --no-fund
+          npm run test:it 2>&1 | tee integration.log
+      - name: Reject a skipped or empty integration run
+        run: |
+          grep -Eq '^# tests [1-9]' integration.log || { echo 'integration suite ran no tests'; exit 1; }
+          grep -Eq '^# skipped 0$' integration.log || { echo 'integration suite skipped tests'; grep -E '^# (tests|pass|fail|skipped)' integration.log; exit 1; }
+          grep -Eq '^# todo 0$' integration.log || { echo 'integration suite has TODO tests'; exit 1; }
+          grep -Eq '^# fail 0$' integration.log || { echo 'integration failures'; exit 1; }
+          # Count direct database cases inside the named suite. The container-builder unit test
+          # and any other test files do not satisfy this minimum.
+          awk -v minimum=42 '
+            /^# Subtest: PostgreSQL [+] pgvector persistence and restore$/ { suites++; in_suite=1; next }
+            in_suite && /^    ok [0-9]+ - / {
+              if ($0 ~ / # (SKIP|TODO)( |$)/) invalid=1;
+              passed++;
+            }
+            in_suite && /^    not ok [0-9]+ - / { invalid=1 }
+            in_suite && /^(ok|not ok) [0-9]+ - / {
+              if ($0 ~ /^ok [0-9]+ - PostgreSQL [+] pgvector persistence and restore$/) completed++;
+              in_suite=0;
+            }
+            END {
+              printf "PostgreSQL database cases passed: %d (minimum %d)\n", passed, minimum;
+              if (suites != 1 || completed != 1 || invalid || passed < minimum) exit 1;
+            }
+          ' integration.log

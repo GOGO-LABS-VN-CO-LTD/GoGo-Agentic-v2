@@ -11,12 +11,16 @@ import type { TenantContext } from '../contracts/identity.ts';
 import { requireContext } from '../contracts/identity.ts';
 import { RemoteObservationSchema, transitionAction } from '../contracts/transitions.ts';
 import { requireUsageRun, UsageInvocationSchema } from '../contracts/usage.ts';
+import { transactionIO, withTimeout } from './postgres.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
 import { assertControlGrant, databaseTime, goalKey, loadPlan, lockGoal, resolvePlanAuthority } from './commands.ts';
 import type { PlanState, ResolvePlanDigests } from './commands.ts';
 
 type Observation = Exclude<z.infer<typeof RemoteObservationSchema>, { kind: 'dispatch' }>;
 type DispatchObservation = Extract<Observation, { kind: 'single_match' | 'response_lost' }>;
+export type EffectFenceToken = Readonly<{ leaseId: string; leaseEpoch: number; attemptId: string }>;
+const dispatchRequest = { purpose: 'dispatch', action: 'read' } as const;
+const invokeTimeoutSchema = z.int().positive().max(2_147_483_647);
 const attemptKey = (attempt: DeliveryAttempt) => [...goalKey(attempt.path), attempt.path.planId, attempt.path.taskId,
   attempt.path.executionRunId, attempt.logicalActionId, attempt.deliveryAttemptId];
 
@@ -30,35 +34,66 @@ export class Effects {
     private readonly resolvePlanDigests: ResolvePlanDigests) {}
 
   async dispatch(context: TenantContext, requested: ActionIntent, attemptInput: DeliveryAttempt, args: unknown,
-    invoke: (attempt: DeliveryAttempt) => Promise<DispatchObservation>): Promise<string> {
+    invoke: (attempt: DeliveryAttempt, token: EffectFenceToken, signal: AbortSignal) => Promise<DispatchObservation>,
+    options: { invokeTimeoutMs?: number } = {}): Promise<'confirmed' | 'unknown'> {
     const intent = ActionIntentSchema.parse(requested);
     const attempt = DeliveryAttemptSchema.parse(attemptInput);
     requireContext(context, attempt.path.scope, context.scopeEpoch);
     if (!sameRun(attempt.path, intent.path) || attempt.logicalActionId !== intent.logicalActionId) return deny('attempt_binding_mismatch');
     const boundArgs: unknown = JSON.parse(canonicalize(1, args));
+    const invokeTimeoutMs = invokeTimeoutSchema.parse(options.invokeTimeoutMs ?? 30_000);
     const keys = attemptKey(attempt);
-    const claim = await this.broker.run(context, { purpose: 'dispatch', action: 'read' }, async sql => {
+    const claim = await this.broker.run(context, dispatchRequest, async sql => {
       const state = await this.#state(sql, context, intent);
       const latest = await this.#latest(sql, attempt);
       const expected = latest ? Number(latest.sequence) + 1 : 1;
       if (expected !== attempt.sequence || (latest && latest.status !== 'absent')) return deny('effect_reconciliation_required');
-      const invocation = await this.#authorize(sql, context, intent, attempt, boundArgs, state, latest);
+      const authorized = await this.#authorize(sql, context, intent, attempt, boundArgs, state, latest);
+      const token: EffectFenceToken = Object.freeze({ ...authorized.lease, attemptId: attempt.deliveryAttemptId });
       await sql.query(`INSERT INTO v2.delivery_attempts
-        (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,invocation_id,body)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [...keys, attempt.sequence, invocation, attempt]);
-      return { prior: latest, invocation };
+        (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,invocation_id,body,lease_id,lease_epoch)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+      [...keys, attempt.sequence, authorized.invocation, attempt, token.leaseId, token.leaseEpoch]);
+      return { prior: latest, invocation: authorized.invocation, token };
     });
-    // The attempt is durable now. A crash before or after invoke requires authoritative readback.
-    return this.broker.run(context, { purpose: 'dispatch', action: 'read' }, async sql => {
+
+    // Preserve the live authority recheck after the attempt commits.
+    await this.broker.run(context, dispatchRequest, async sql => {
       const state = await this.#state(sql, context, intent);
-      const latest = await this.#latest(sql, attempt);
-      if (latest?.attempt_id !== attempt.deliveryAttemptId || latest.status !== null) return deny('effect_reconciliation_required');
-      const invocation = await this.#authorize(sql, context, intent, attempt, boundArgs, state, claim.prior);
-      if (invocation !== claim.invocation) return deny('budget_reservation_unavailable');
-      let observation: DispatchObservation;
-      try { observation = await invoke(attempt); }
-      catch { observation = { kind: 'response_lost' }; }
-      return this.#receipt(sql, attempt, 'dispatched', observation, 1);
+      const authorized = await this.#authorize(sql, context, intent, attempt, boundArgs, state, claim.prior);
+      this.#requireClaim(authorized, claim);
+      await this.#requirePending(sql, attempt, claim.token, false);
+    });
+
+    const input = structuredClone(attempt);
+    const launchBy = await this.broker.run(context, dispatchRequest, async sql => {
+      const state = await this.#state(sql, context, intent);
+      if (state.revision !== intent.expectedRevision || state.scopeEpoch !== intent.scopeEpoch) {
+        return deny('stale_plan_binding');
+      }
+      const authorized = await this.#authorize(sql, context, intent, attempt, boundArgs, state, claim.prior);
+      this.#requireClaim(authorized, claim);
+      await this.#requirePending(sql, attempt, claim.token, false);
+      return this.#start(sql, attempt, claim.token, invokeTimeoutMs);
+    });
+    let observation: DispatchObservation = { kind: 'response_lost' };
+    try {
+      if (performance.now() <= launchBy) {
+        const result = RemoteObservationSchema.parse(await withTimeout(signal => invoke(input, claim.token, signal),
+          invokeTimeoutMs, 'effect_invoke_timeout'));
+        if (result.kind === 'single_match') observation = result;
+      }
+    } catch {
+      // A failed call leaves the remote outcome unverified.
+    }
+
+    return this.broker.run(context, dispatchRequest, async sql => {
+      const head = await lockGoal(sql, attempt.path);
+      if (head.plan_id !== attempt.path.planId || head.scope_epoch !== intent.scopeEpoch) return deny('effect_reconciliation_required');
+      await this.#lockLease(sql, attempt, claim.token.leaseId);
+      await this.#requirePending(sql, attempt, claim.token, true);
+      return this.#receipt(sql, attempt, 'dispatched', observation, 1,
+        observation.kind === 'single_match' ? claim.token : undefined);
     });
   }
 
@@ -66,16 +101,70 @@ export class Effects {
     readback: (attempt: DeliveryAttempt) => Promise<Observation>): Promise<string> {
     const attempt = DeliveryAttemptSchema.parse(attemptInput);
     requireContext(context, attempt.path.scope, context.scopeEpoch);
-    return this.broker.run(context, { purpose: 'dispatch', action: 'read' }, async sql => {
+    const pending = await this.broker.run(context, dispatchRequest, async sql => {
       await lockGoal(sql, attempt.path);
-      const latest = await this.#latest(sql, attempt);
-      if (latest?.attempt_id !== attempt.deliveryAttemptId || canonicalDigest(latest.body) !== canonicalDigest(attempt)
-          || (latest.status !== null && latest.status !== 'unknown')) return deny('effect_reconciliation_required');
-      const observation = RemoteObservationSchema.parse(await readback(attempt));
-      if (observation.kind === 'dispatch' || observation.kind === 'response_lost') return deny('readback_unavailable');
+      return this.#reconcilable(sql, attempt);
+    });
+    const observation = RemoteObservationSchema.parse(await readback(structuredClone(attempt)));
+    if (observation.kind === 'dispatch' || observation.kind === 'response_lost') return deny('readback_unavailable');
+    return this.broker.run(context, dispatchRequest, async sql => {
+      await lockGoal(sql, attempt.path);
+      if (typeof pending.lease_id === 'string') await this.#lockLease(sql, attempt, pending.lease_id);
+      const latest = await this.#reconcilable(sql, attempt);
       if (latest.status === null) await this.#receipt(sql, attempt, 'dispatched', { kind: 'response_lost' }, 1);
       return this.#receipt(sql, attempt, 'unknown', observation, 2);
     });
+  }
+
+  #requireClaim(authorized: { invocation: string; lease: Pick<EffectFenceToken, 'leaseId' | 'leaseEpoch'> },
+    claim: { invocation: string; token: EffectFenceToken }) {
+    if (authorized.invocation !== claim.invocation) return deny('budget_reservation_unavailable');
+    if (authorized.lease.leaseId !== claim.token.leaseId || authorized.lease.leaseEpoch !== claim.token.leaseEpoch) {
+      return deny('stale_lease_or_execution');
+    }
+  }
+
+  async #requirePending(sql: Sql, attempt: DeliveryAttempt, token: EffectFenceToken, started: boolean) {
+    const latest = await this.#latest(sql, attempt);
+    if (latest?.attempt_id !== token.attemptId || latest.status !== null || latest.lease_id !== token.leaseId
+        || Number(latest.lease_epoch) !== token.leaseEpoch || (latest.started_at !== null) !== started) {
+      return deny('effect_reconciliation_required');
+    }
+  }
+
+  async #start(sql: Sql, attempt: DeliveryAttempt, token: EffectFenceToken, timeoutMs: number) {
+    // Authorization already locked the Goal and the lease row. The UPDATE's clock check
+    // leaves a full invocation budget and the commit linearizes start against lease changes.
+    const beforeUpdate = performance.now();
+    const result = await sql.query(`WITH instant AS (SELECT clock_timestamp() AS now)
+      UPDATE v2.delivery_attempts a SET started_at=instant.now FROM v2.leases l CROSS JOIN instant
+      WHERE (a.scope_id,a.goal_id,a.plan_id,a.task_id,a.run_id,a.action_id,a.attempt_id)=($1,$2,$3,$4,$5,$6,$7)
+        AND a.started_at IS NULL AND a.lease_id=$8 AND a.lease_epoch=$9
+        AND (l.scope_id,l.goal_id,l.plan_id,l.task_id,l.run_id,l.lease_id,l.epoch)=($1,$2,$3,$4,$5,$8,$9)
+        AND l.state='held' AND l.expires_at >= instant.now + $10::integer * interval '1 millisecond'
+      RETURNING (extract(epoch FROM l.expires_at - instant.now) * 1000)::double precision AS remaining_ms`,
+    [...attemptKey(attempt), token.leaseId, token.leaseEpoch, timeoutMs]);
+    if (result.rowCount !== 1) return deny('stale_lease_or_execution');
+    // Charge elapsed commit/transport time conservatively without comparing host and database clocks.
+    return beforeUpdate + z.number().parse(result.rows[0]?.remaining_ms) - timeoutMs;
+  }
+
+  async #reconcilable(sql: Sql, attempt: DeliveryAttempt) {
+    const latest = await this.#latest(sql, attempt);
+    if (latest?.attempt_id !== attempt.deliveryAttemptId || canonicalDigest(latest.body) !== canonicalDigest(attempt)
+        || (latest.status !== null && latest.status !== 'unknown')) return deny('effect_reconciliation_required');
+    return latest;
+  }
+
+  async #lockLease(sql: Sql, attempt: DeliveryAttempt, leaseId: string) {
+    return (await sql.query(`SELECT epoch, state, expires_at FROM v2.leases
+      WHERE (scope_id,goal_id,plan_id,task_id,run_id,lease_id) = ($1,$2,$3,$4,$5,$6) FOR SHARE`,
+    [...attemptKey(attempt).slice(0, 5), leaseId])).rows[0];
+  }
+
+  async #leaseCurrent(sql: Sql, row: Record<string, unknown> | undefined, epoch: number) {
+    return row?.state === 'held' && Number(row.epoch) === epoch
+      && z.date().parse(row.expires_at).getTime() > Date.parse(await databaseTime(sql));
   }
 
   async #state(sql: Sql, context: TenantContext, intent: ActionIntent) {
@@ -85,7 +174,8 @@ export class Effects {
   }
 
   async #latest(sql: Sql, attempt: DeliveryAttempt) {
-    const result = await sql.query(`SELECT a.attempt_id, a.sequence, a.body, r.status, r.evidence_id, r.evidence_revision, r.evidence_digest
+    const result = await sql.query(`SELECT a.attempt_id, a.sequence, a.body, a.lease_id, a.lease_epoch, a.started_at,
+      r.status, r.evidence_id, r.evidence_revision, r.evidence_digest
       FROM v2.delivery_attempts a LEFT JOIN LATERAL (
         SELECT status,evidence_id,evidence_revision,evidence_digest FROM v2.effect_receipts r
         WHERE (r.scope_id,r.goal_id,r.plan_id,r.task_id,r.run_id,r.action_id,r.attempt_id) =
@@ -106,8 +196,7 @@ export class Effects {
       JOIN v2.leases l ON (l.scope_id,l.goal_id,l.plan_id,l.task_id,l.run_id,l.lease_id) =
         (i.scope_id,i.goal_id,i.plan_id,i.task_id,i.run_id,e.body#>>'{isolation,leaseId}')
       JOIN v2.execution_bindings b ON (b.scope_id,b.worktree_id,b.lease_id) = (l.scope_id,l.worktree_id,l.lease_id)
-      WHERE (i.scope_id,i.goal_id,i.plan_id,i.task_id,i.run_id,i.action_id) = ($1,$2,$3,$4,$5,$6)
-      FOR SHARE OF l`, keys)).rows[0];
+      WHERE (i.scope_id,i.goal_id,i.plan_id,i.task_id,i.run_id,i.action_id) = ($1,$2,$3,$4,$5,$6)`, keys)).rows[0];
     if (!row) return deny('missing_effect_artifact_or_lease');
     const recorded = ActionIntentSchema.parse(row.intent);
     const execution = AgentExecutionSchema.parse(row.execution);
@@ -144,7 +233,8 @@ export class Effects {
       || invocation.work.kind !== 'execution' || invocation.work.fixRoundId !== intent.fixRoundId) {
       return deny('budget_reservation_unavailable');
     }
-    const { budgetAuthorized, ...facts } = await this.resolve(context, intent, args, state);
+    const effectFacts = await transactionIO(() => this.resolve(context, intent, args, state));
+    const { budgetAuthorized, ...facts } = effectFacts;
     if (budgetAuthorized !== true) return deny('budget_policy_denied');
     const live = await resolvePlanAuthority(context, state, this.resolvePlanDigests);
     const now = await databaseTime(sql);
@@ -162,18 +252,34 @@ export class Effects {
       .some(risk => risk === 'high' || risk === 'critical')) {
       await assertControlGrant(sql, findGrant(taskApproval.authorization.grantId), taskApproval);
     }
-    return invocation.invocationId;
+    const lockedLease = await this.#lockLease(sql, attempt, lease.leaseId);
+    if (!await this.#leaseCurrent(sql, lockedLease, lease.epoch)) return deny('stale_lease_or_execution');
+    return { invocation: invocation.invocationId, lease: { leaseId: lease.leaseId, leaseEpoch: lease.epoch } };
   }
 
-  async #receipt(sql: Sql, attempt: DeliveryAttempt, current: 'dispatched' | 'unknown', observation: Observation, sequence: number) {
+  #receipt(sql: Sql, attempt: DeliveryAttempt, current: 'dispatched', observation: DispatchObservation,
+    sequence: 1, token?: EffectFenceToken): Promise<'confirmed' | 'unknown'>;
+  #receipt(sql: Sql, attempt: DeliveryAttempt, current: 'unknown', observation: Observation, sequence: 2): Promise<string>;
+  async #receipt(sql: Sql, attempt: DeliveryAttempt, current: 'dispatched' | 'unknown', observation: Observation,
+    sequence: number, token?: EffectFenceToken) {
     const status = transitionAction(current, observation);
     const receipt = 'receipt' in observation ? observation.receipt : {
       evidenceId: attempt.deliveryAttemptId, revision: sequence, digest: canonicalDigest({ attempt, status }),
     };
-    await sql.query(`INSERT INTO v2.effect_receipts
+    const fence = token ? `WHERE EXISTS (SELECT 1 FROM v2.leases
+      WHERE (scope_id,goal_id,plan_id,task_id,run_id,lease_id,epoch) =
+        ($1::text,$2::text,$3::text,$4::text,$5::text,$13::text,$14::bigint)
+        AND state='held' AND expires_at > clock_timestamp())` : '';
+    const result = await sql.query(`INSERT INTO v2.effect_receipts
       (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,status,evidence_id,evidence_revision,evidence_digest)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-    [...attemptKey(attempt), sequence, status, receipt.evidenceId, receipt.revision, receipt.digest]);
+      SELECT $1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::text,
+        $8::bigint,$9::text,$10::text,$11::bigint,$12::text ${fence}`,
+    [...attemptKey(attempt), sequence, status, receipt.evidenceId, receipt.revision, receipt.digest,
+      ...(token ? [token.leaseId, token.leaseEpoch] : [])]);
+    if (result.rowCount !== 1) {
+      if (token) return this.#receipt(sql, attempt, 'dispatched', { kind: 'response_lost' }, 1);
+      return deny('effect_reconciliation_required');
+    }
     return status;
   }
 }

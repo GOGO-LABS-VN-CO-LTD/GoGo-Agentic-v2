@@ -24,9 +24,11 @@ import { Role, ROUTES } from './routes.ts';
 
 export const LaunchArguments = z.strictObject({
   role: Role, snapshot: snapshotSpec, input: ScopedEvidence, evidence: z.array(ScopedEvidence).max(31),
-  grantEpoch: revision, previous: EvidenceRefSchema.nullable(),
+  grantEpoch: revision, previous: EvidenceRefSchema.nullable(), critiqueRequestDigest: digest.optional(),
 }).refine(args => new Set([args.input, ...args.evidence].map(item => canonicalDigest(item.ref))).size === args.evidence.length + 1,
-  'ambiguous_reasoning_evidence');
+  'ambiguous_reasoning_evidence')
+  .refine(args => args.critiqueRequestDigest === undefined || (args.role === 'challenger' && args.previous === null),
+    'invalid_critique_launch_binding');
 export type LaunchArguments = z.infer<typeof LaunchArguments>;
 const TurnRequest = z.strictObject({
   args: LaunchArguments, intent: ActionIntentSchema, attempt: DeliveryAttemptSchema,

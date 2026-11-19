@@ -3,16 +3,23 @@ import { test } from 'node:test';
 import { ContextCollector, provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
 import type { DenialReceipt, EvidenceBinding, EvidenceReader, Origin } from '../../src/context/collection.ts';
 import { recordOwnerDecision, requireEffect } from '../../src/contracts/admission.ts';
-import { canonicalDigest, planDigest, sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { applyReplan } from '../../src/contracts/transitions.ts';
 import type { Finding, ReplanDecision } from '../../src/contracts/domain.ts';
 import type { EvidenceRef } from '../../src/contracts/scope.ts';
 import type { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import { assembleCandidates, revalidateCandidateEvidence } from '../../src/planning/candidates.ts';
 import type { PlanningAuthority } from '../../src/planning/candidates.ts';
+import { PlanCritic } from '../../src/planning/critique.ts';
+import type { CritiqueDispatch, CritiqueVerification } from '../../src/planning/critique.ts';
+import { critiqueState } from '../../src/planning/critique-ledger.ts';
+import type { CritiqueLedger, CritiqueRecord } from '../../src/planning/critique-ledger.ts';
+import { critiqueDispatch } from '../../src/reasoning/critique-dispatch.ts';
+import { ROUTES } from '../../src/reasoning/routes.ts';
+import { challenger, clearCritique, confirmedCritique } from '../fixtures/critique.ts';
 import {
   args, approvedAction, authenticate, callback, capability, critic, decisionAuthority, effectAuthority, epoch, gogo,
-  grant, grantAuthority, grantRef, hash, model, now, owner, planAuthority, planPath, productB, reviewer, start, end, tool, worker,
+  grant, grantAuthority, grantRef, hash, model, now, owner, ownerGrant, planAuthority, planPath, productB, reviewer, start, end, tool, worker,
 } from '../contracts/fixtures.ts';
 
 const subject = authenticate('owner');
@@ -356,4 +363,342 @@ void test('P9 a candidate DAG fences affected consumers and retains prior findin
   assert.deepEqual(result.retainedApproval, approval);
   assert.equal(result.replacementApprovalRequired, true);
   assert.equal(planDigest(candidate.plan), approval.planDigest);
+});
+
+const objector = authenticate('reviewer');
+type CriticRequest = Parameters<CritiqueDispatch['run']>[1];
+
+function objection(request: CriticRequest, reason: string, severity = 'P1') {
+  const output = clearCritique(request);
+  const first = output.reviews[0]!;
+  return { reviews: [{ ...first, verdict: 'objected', objections: [{
+    severity, reason, evidence: [request.evidence[0]!.ref], affectedTaskIds: request.plan.tasks.map(task => task.path.taskId),
+  }] }, ...output.reviews.slice(1)] };
+}
+
+async function critiqueFixture(risk: 'low' | 'medium' | 'high' | 'critical' | 'cross-repo' = 'cross-repo', compact = false) {
+  const f = await prepared();
+  const { authority, reply } = f;
+  authority.pinnedModels.push(challenger);
+  if (risk !== 'cross-repo') {
+    authority.planIds = [planPath.planId];
+    authority.repositories = [repository(backend)];
+    authority.evidence = authority.evidence.slice(0, 3);
+    authority.exported = await f.collector.use(subject, path, authority.evidence, 'export', signal, provenanceManifest);
+    authority.requirements = { contracts: [], acceptance: repoCheck(backend).acceptance };
+    reply.candidate.tasks = [{ ...reply.candidate.tasks[0]!, produces: [] }];
+    reply.candidate.risk = risk;
+    reply.alternatives = [];
+  }
+  const { candidate } = await f.assemble();
+  const live = { ...planAuthority(), plan: candidate.plan, revision: candidate.plan.revision };
+  const reviewAuthority = {
+    live, policy: { effectiveConfigDigest: hash, ownerEnabledCompact: compact, infrastructure: false, securitySensitive: false, skillDigest: hash },
+    requirements: authority.requirements, evidence: authority.evidence,
+  };
+  const entries: CritiqueRecord[] = [];
+  const ledger: CritiqueLedger = {
+    read(_context, plan) {
+      const lineage = new Set([planDigest(plan)]);
+      let parent = plan.planning?.parent;
+      while (parent) {
+        assert.ok(!lineage.has(parent.digest));
+        lineage.add(parent.digest);
+        const schedule = entries.find(record => record.planDigest === parent?.digest && record.entry.kind === 'schedule');
+        parent = schedule?.entry.kind === 'schedule' ? schedule.entry.parent : null;
+      }
+      return Promise.resolve(structuredClone(entries.filter(record => lineage.has(record.planDigest))));
+    },
+    append(_context, plan, entry) {
+      const planDigestValue = planDigest(plan);
+      if (!entries.some(record => record.planDigest === planDigestValue && canonicalDigest(record.entry) === canonicalDigest(entry))) {
+        entries.push({ planDigest: planDigestValue, entry: structuredClone(entry) });
+      }
+      return Promise.resolve();
+    },
+  };
+  const requests: CriticRequest[] = [];
+  const notices = new Set<string>();
+  const transport: CritiqueDispatch = {
+    run: (_context, request) => {
+      requests.push(request);
+      return Promise.resolve(confirmedCritique(request));
+    },
+    queueAndNotify: (_context, request, reason) => {
+      notices.add(`${request.turnId}:${reason}`);
+      return Promise.resolve();
+    },
+  };
+  type Verification = Omit<Extract<CritiqueVerification, { kind: 'verified' }>, 'actor' | 'planDigest' | 'findingId'>;
+  const proof: Verification = { kind: 'verified', result: 'pass', evidence: authority.evidence[0]! };
+  const resolver: { closure: Omit<CritiqueVerification, 'actor' | 'planDigest' | 'findingId'> } = { closure: proof };
+  const service = () => new PlanCritic(ledger, f.collector, transport, (context, planDigest, finding) =>
+    Promise.resolve({ ...resolver.closure, actor: context.principal.subject, planDigest, findingId: finding.findingId } as CritiqueVerification));
+  return { ...f, candidate, live, reviewAuthority, entries, requests, notices, transport, service, proof, resolver,
+    review: () => service().review(objector, candidate, reviewAuthority, signal) };
+}
+
+void test('C1 independent challenge covers all disciplines and counts the served Claude family once at every tier', async () => {
+  const cases = [
+    ['low', false, 'standard', 4], ['low', true, 'compact', 1], ['medium', true, 'dependencies', 4],
+    ['high', true, 'specialist', 4], ['critical', true, 'specialist', 4], ['cross-repo', true, 'specialist', 4],
+  ] as const;
+  for (const [risk, enabled, profile, count] of cases) {
+    const f = await critiqueFixture(risk, enabled);
+    const result = await f.review();
+    assert.equal(result.kind, 'reviewed');
+    assert.ok(result.ready);
+    assert.equal(result.schedule?.profile, profile);
+    assert.deepEqual(result.families, ['claude']);
+    assert.equal(f.requests.length, count);
+    assert.deepEqual(f.requests.flatMap(request => request.review.map(item => item.discipline)), ['ba', 'architecture', 'qa', 'security']);
+    assert.ok(f.requests.every(request => request.freshSession && request.readOnly && request.route.model === challenger.model));
+    if (profile === 'dependencies') assert.ok(f.requests[1]!.review[0]!.focus.includes('uncertain contracts and dependencies'));
+    if (profile === 'specialist') assert.ok(f.requests[1]!.review[0]!.focus.includes('specialist verification evidence'));
+  }
+  for (const flag of ['securitySensitive', 'infrastructure'] as const) {
+    const f = await critiqueFixture('low', true);
+    f.reviewAuthority.policy[flag] = true;
+    assert.equal((await f.review()).kind, 'reviewed');
+    assert.ok(f.requests.every(request => request.profile === 'specialist'));
+  }
+});
+
+void test('C2 rejects a same-family alias, a reused session, mismatched requests and a same-family author', async () => {
+  const f = await critiqueFixture();
+  f.transport.run = (_context, request) => Promise.resolve(confirmedCritique(request, clearCritique(request), { ...model, model: 'other-gpt' }));
+  await assert.rejects(f.review(), /invalid_or_dependent_critique/);
+  f.transport.run = (_context, request) => {
+    const response = confirmedCritique(request);
+    response.receipt.requestDigest = hash;
+    return Promise.resolve(response);
+  };
+  await assert.rejects(f.review(), /invalid_or_dependent_critique/);
+  f.transport.run = (_context, request) => {
+    const response = confirmedCritique(request);
+    response.receipt.sessionId = 'reused-session';
+    return Promise.resolve(response);
+  };
+  await assert.rejects(f.review(), /invalid_or_dependent_critique/);
+  assert.equal(critiqueState(f.candidate.plan, f.entries).ready, false);
+  const { candidate } = await f.assemble(f.reply, { ...f.authority,
+    author: { ...f.authority.author, servedModel: challenger } });
+  await assert.rejects(f.service().review(objector, candidate, { ...f.reviewAuthority, live: { ...f.live, plan: candidate.plan } }, signal),
+    /invalid_or_dependent_critique/);
+});
+
+void test('C3 rejects malformed verdicts, forged references and unauthorized or changed export evidence', async () => {
+  const f = await critiqueFixture('low', true);
+  for (const output of [{ approvals: [] }, { reviews: [] }, { reviews: [{ discipline: 'qa', verdict: 'clear', citations: [], objections: [] }] }]) {
+    f.transport.run = (_context, request) => Promise.resolve(confirmedCritique(request, output));
+    await assert.rejects(f.review(), /malformed_plan_critique/);
+  }
+  f.transport.run = (_context, request) => {
+    const output = clearCritique(request);
+    output.reviews[0]!.citations[0] = { ...output.reviews[0]!.citations[0]!, revision: 100 };
+    return Promise.resolve(confirmedCritique(request, output));
+  };
+  await assert.rejects(f.review(), /unauthorized_critique_evidence/);
+  f.transport.run = (_context, request) => {
+    const output = objection(request, 'unsafe_disclosure');
+    output.reviews[0]!.objections.push({
+      reason: 'unsafe_disclosure', affectedTaskIds: ['task-1'], severity: 'P0',
+      evidence: [{ ...request.evidence[0]!.ref, evidenceId: 'not-exported' }],
+    });
+    return Promise.resolve(confirmedCritique(request, output));
+  };
+  await assert.rejects(f.review(), /unauthorized_critique_evidence/);
+  f.transport.run = (_context, request) => {
+    f.state.allowed = false;
+    return Promise.resolve(confirmedCritique(request));
+  };
+  await assert.rejects(f.review(), /evidence_denied/);
+  assert.equal(critiqueState(f.candidate.plan, f.entries).ready, false);
+  assert.ok(!JSON.stringify(f.entries).includes(sensitive));
+});
+
+void test('C4 conflicting verdicts preserve missing AC and unsound rollback objections until verified closure', async () => {
+  const f = await critiqueFixture();
+  const plan = structuredClone(f.candidate.plan);
+  plan.planning!.checks[0]!.bindings[0]!.acceptance = [];
+  plan.planning!.rollback = 'Remove the data and leave recovery to a later release';
+  const canonicalBytes = planBytes(plan);
+  const candidate = { plan, canonicalBytes, digest: sha256(canonicalBytes) };
+  const live = { ...f.live, plan };
+  const review = () => f.service().review(objector, candidate, { ...f.reviewAuthority, live }, signal);
+  f.transport.run = (_context, request) => {
+    const checks = request.plan.planning!.checks.flatMap(check =>
+      check.bindings.flatMap(binding => binding.acceptance.map(ac => ac.assertionId)));
+    const missing = request.requirements.acceptance.some(id => !checks.includes(id));
+    const unsafe = request.plan.planning!.rollback.startsWith('Remove the data');
+    const response = request.slot === 'ba' && missing ? objection(request, 'missing_acceptance', 'P0')
+      : request.slot === 'qa' && unsafe ? objection(request, 'unsafe_rollback') : clearCritique(request);
+    return Promise.resolve(confirmedCritique(request, response));
+  };
+  const blocked = await review();
+  assert.equal(blocked.kind, 'reviewed');
+  assert.equal(blocked.ready, false);
+  const [missing, unsound] = blocked.open;
+  assert.deepEqual(new Set(blocked.open.map(finding => finding.dod.assertion)), new Set(['missing_acceptance', 'unsafe_rollback']));
+  const close = (context: typeof objector, findingId: string) => f.service().close(context, live, findingId, signal);
+  await assert.rejects(close(authenticate('worker'), missing!.findingId), /objector_verification_required/);
+  await assert.rejects(close(subject, missing!.findingId), /objector_verification_required/);
+  assert.deepEqual(await close(objector, missing!.findingId), { kind: 'verified' });
+  assert.deepEqual(await close(objector, missing!.findingId), { kind: 'verified' });
+  const ownerDecision = { ...f.proof, kind: 'owner_verified' as const, decisionId: 'explicit-finding-disposition',
+    authorization: grantRef(ownerGrant.grantId), grants: grantAuthority() };
+  f.resolver.closure = { ...ownerDecision, grants: { ...ownerDecision.grants, revokedGrantIds: [ownerGrant.grantId] } } as CritiqueVerification;
+  await assert.rejects(close(subject, unsound!.findingId), /grant_invalid_or_expired/);
+  f.resolver.closure = ownerDecision;
+  await assert.rejects(close(objector, unsound!.findingId), /current_owner_required/);
+  f.state.allowed = false;
+  await assert.rejects(close(subject, unsound!.findingId), /evidence_denied/);
+  f.state.allowed = true;
+  assert.deepEqual(await close(subject, unsound!.findingId), { kind: 'owner_verified' });
+  const final = await review();
+  assert.equal(final.kind, 'reviewed');
+  assert.ok(final.ready);
+  assert.deepEqual(final.current.find(entry => entry.kind === 'owner_verified'), {
+    actor: owner, kind: 'owner_verified', findingId: unsound!.findingId, evidence: f.proof.evidence.ref,
+    decisionId: 'explicit-finding-disposition', authorization: grantRef(ownerGrant.grantId),
+  });
+  assert.equal(f.entries.filter(record => record.entry.kind === 'verdict').length, 4);
+});
+
+void test('C5 queue and notify survive interrupted delivery while prior verdicts and the pinned route survive restart', async () => {
+  const f = await critiqueFixture();
+  let available = false;
+  f.transport.run = (_context, request) => {
+    f.requests.push(request);
+    return Promise.resolve(request.slot === 'architecture' && !available
+      ? { kind: 'unavailable', reason: 'provider_unavailable' } : confirmedCritique(request));
+  };
+  const deliver = f.transport.queueAndNotify;
+  f.transport.queueAndNotify = () => Promise.reject(new Error('simulated notice delivery failure'));
+  await assert.rejects(f.review(), /simulated notice delivery failure/);
+  assert.equal(critiqueState(f.candidate.plan, f.entries).ready, false);
+  assert.deepEqual(f.entries.map(record => record.entry.kind), ['schedule', 'verdict', 'deferred']);
+  f.transport.queueAndNotify = deliver;
+  assert.deepEqual(await f.review(), { kind: 'queued', slot: 'architecture', reason: 'provider_unavailable' });
+  available = true;
+  const result = await f.review();
+  assert.equal(result.kind, 'reviewed');
+  assert.ok(result.ready);
+  assert.equal(f.notices.size, 1);
+  assert.equal(f.requests.filter(request => request.slot === 'ba').length, 1);
+  assert.ok(f.requests.every(request => request.route.model === challenger.model));
+});
+
+void test('C6 changed bytes require fresh critique and inherit unresolved dissent even for a no-change verification', async () => {
+  const f = await critiqueFixture('low', true);
+  f.transport.run = (_context, request) => Promise.resolve(confirmedCritique(request, objection(request, 'unsound_scope')));
+  const first = await f.review();
+  assert.equal(first.kind, 'reviewed');
+  const [finding] = first.open;
+  const parent = { planId: f.candidate.plan.path.planId, revision: f.candidate.plan.revision, digest: f.candidate.digest };
+  const { candidate } = await f.assemble(f.reply, { ...f.authority, revision: 2, planIds: ['successor'], parent });
+  const live = { ...f.live, plan: candidate.plan, revision: candidate.plan.revision };
+  assert.notEqual(candidate.digest, f.candidate.digest);
+  assert.equal(critiqueState(candidate.plan, f.entries).ready, false);
+  f.transport.run = (_context, request) => Promise.resolve(confirmedCritique(request));
+  const successor = await f.service().review(objector, candidate, { ...f.reviewAuthority, live }, signal);
+  assert.equal(successor.kind, 'reviewed');
+  assert.equal(successor.ready, false);
+  assert.equal(successor.open[0]?.findingId, finding!.findingId);
+  assert.deepEqual(successor.affectedTasks.get(finding!.findingId), ['task-1']);
+  const changed = structuredClone(candidate.plan);
+  changed.planning!.interpretation = 'Revised interpretation';
+  const changedBytes = planBytes(changed);
+  await assert.rejects(f.service().review(objector, { plan: changed, canonicalBytes: changedBytes, digest: candidate.digest },
+    { ...f.reviewAuthority, live: { ...live, plan: changed } }, signal), /invalid_candidate_digest/);
+  f.resolver.closure = { ...f.proof, result: 'fail' } as unknown as CritiqueVerification;
+  await assert.rejects(f.service().close(objector, live, finding!.findingId, signal));
+  f.resolver.closure = f.proof;
+  await f.service().close(objector, live, finding!.findingId, signal);
+  assert.ok(critiqueState(candidate.plan, f.entries).ready);
+  assert.equal(critiqueState(f.candidate.plan, f.entries.filter(record => record.planDigest === f.candidate.digest)).ready, false);
+  assert.ok(f.entries.some(record => record.planDigest === candidate.digest && record.entry.kind === 'verified'));
+});
+
+void test('C7 Owner P2 choices remain pending until a verified debt receipt while P3 stays in the report', async () => {
+  const f = await critiqueFixture('low', true);
+  f.transport.run = (_context, request) => {
+    const output = objection(request, 'unsupported_claim', 'P2');
+    const fix = objection(request, 'insufficient_test_evidence', 'P2');
+    const p3 = objection(request, 'unvalidated_assumption', 'P3');
+    return Promise.resolve(confirmedCritique(request, { reviews: [
+      { ...output.reviews[0]!, objections: [output, p3, fix].flatMap(reply => reply.reviews[0]!.objections) },
+      ...output.reviews.slice(1),
+    ] }));
+  };
+  const result = await f.review();
+  assert.equal(result.kind, 'reviewed');
+  const [p2, p3, fix] = result.open;
+  const close = (context: typeof objector, findingId: string) => f.service().close(context, f.live, findingId, signal);
+  await assert.rejects(close(objector, p2!.findingId), /owner_fix_decision_required/);
+  f.resolver.closure = { kind: 'debt_confirmed', result: 'pass', decisionId: 'owner-p2-choice', evidence: f.proof.evidence } as CritiqueVerification;
+  await assert.rejects(close(objector, p2!.findingId), /owner_debt_decision_required/);
+  f.resolver.closure = { kind: 'owner_debt', decisionId: 'owner-p2-choice',
+    authorization: grantRef(ownerGrant.grantId), grants: grantAuthority() } as CritiqueVerification;
+  await assert.rejects(close(subject, p3!.findingId), /invalid_severity_disposition/);
+  await close(subject, p2!.findingId);
+  await close(subject, p2!.findingId);
+  assert.equal(f.entries.filter(record => record.entry.kind === 'owner_debt').length, 1);
+  assert.equal(critiqueState(f.candidate.plan, f.entries).ready, false);
+  f.resolver.closure = { kind: 'debt_confirmed', result: 'pass', decisionId: 'owner-p2-choice', evidence: f.proof.evidence } as CritiqueVerification;
+  await close(objector, p2!.findingId);
+  f.resolver.closure = { kind: 'owner_fix', decisionId: 'owner-p2-fix', authorization: grantRef(ownerGrant.grantId),
+    grants: grantAuthority() } as CritiqueVerification;
+  await close(subject, fix!.findingId);
+  f.resolver.closure = f.proof;
+  await close(objector, fix!.findingId);
+  const release = critiqueState(f.candidate.plan, f.entries);
+  assert.ok(release.ready);
+  assert.deepEqual(release.open, [p3]);
+});
+
+void test('C8 the #43 adapter reads a reply only after confirmed start and exact request binding', async () => {
+  const f = await critiqueFixture('low', true);
+  let status: 'unknown' | 'confirmed' = 'unknown';
+  let attempts = 0;
+  let readbacks = 0;
+  let wrongRequest = false;
+  f.transport.run = critiqueDispatch((_context, request) => {
+    const bound = effectAuthority(f.live, null).recordedIntent;
+    const attempt = { version: 1, path: bound.path, logicalActionId: bound.logicalActionId,
+      deliveryAttemptId: 'critique-attempt', sequence: 1, recordedAt: now };
+    const args = {
+      role: 'challenger', snapshot: { repositoryId: backend, commit, files: [{ path: 'README.md', digest: hash }] },
+      input: request.evidence[0], evidence: request.evidence.slice(1), grantEpoch: epoch, previous: null,
+      critiqueRequestDigest: wrongRequest ? hash : canonicalDigest(request),
+    };
+    const intent = { ...bound, approvedAction: { ...bound.approvedAction, argumentsDigest: canonicalDigest(args) } };
+    const invocation = { version: 1, invocationId: `invocation-${request.turnId}`, scope: request.plan.path.scope,
+      costCenterId: 'gogo', brainId: null, issueId: '10', agentRole: 'challenger', phase: 'critique',
+      traceId: request.turnId, correlationId: request.turnId, route: ROUTES.challenger.ledger, requested: challenger,
+      billingAccountId: 'claude-host', reservedAt: now, work: { kind: 'execution', run: intent.path,
+        deliveryAttemptId: attempt.deliveryAttemptId, fixRoundId: intent.fixRoundId } };
+    return Promise.resolve({ kind: 'prepared', turn: { args, intent, attempt, invocation },
+      effects: { dispatch: (_context, _intent, _attempt, dispatchedArgs) => {
+        assert.deepEqual(dispatchedArgs, args);
+        attempts++;
+        return Promise.resolve(status);
+      } },
+      invoke: () => assert.fail('the #43 test transport owns the launch callback'),
+      readback: () => {
+        readbacks++;
+        return Promise.resolve(confirmedCritique(request));
+      } });
+  }, f.transport.queueAndNotify).run;
+  assert.deepEqual(await f.review(), { kind: 'waiting_readback', slot: 'compact' });
+  assert.equal(readbacks, 0);
+  wrongRequest = true;
+  await assert.rejects(f.review(), /critique_dispatch_binding_mismatch/);
+  assert.equal(attempts, 1);
+  wrongRequest = false;
+  status = 'confirmed';
+  const complete = await f.review();
+  assert.equal(complete.kind, 'reviewed');
+  assert.ok(complete.ready);
+  assert.equal(readbacks, 1);
 });

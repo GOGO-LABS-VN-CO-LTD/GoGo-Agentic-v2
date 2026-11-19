@@ -26,6 +26,9 @@ import { ArtifactEncryption, BrainQueries, readArtifact } from '../../src/persis
 import { FileDenialJournal, Recovery } from '../../src/persistence/journal.ts';
 import type { Denial } from '../../src/persistence/journal.ts';
 import { Effects } from '../../src/persistence/effects.ts';
+import { PlanCritic } from '../../src/planning/critique.ts';
+import { PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
+import { challenger, clearCritique, confirmedCritique } from '../fixtures/critique.ts';
 import { assembleCandidates, revalidateCandidateEvidence } from '../../src/planning/candidates.ts';
 import { appendUsage } from '../../src/persistence/usage.ts';
 import { EMPTY_SCRATCH, GRAPH_VERSION } from '../../src/reasoning/graph.ts';
@@ -1558,7 +1561,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     });
   });
 
-  await t.test('V2-008 candidate bytes persist through current-plan load and Company grant revocation', async () => {
+  await t.test('V2-009 exact critique and verified closure gate candidate publication and survive fresh connections', async () => {
     const label = 'g3-candidate';
     const { path: target } = await seedOutboxGoal(label);
     const keys = [scopeKey(gogo), target.goalId];
@@ -1575,7 +1578,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       ...pinnedDigests, path: target, revision: 2, scopeEpoch: epoch, membershipEpoch: epoch, runtimeDigestVersion: 2,
       planIds: [label + '-plan'],
       parent: null, author: { subject: goal.owner, servedModel: model }, approvalCapabilityId: plan.approvalCapabilityId,
-      pinnedModels: [model], skillDigests: [], riskFloor: 'low', requirements: { acceptance: [], contracts: [] },
+      pinnedModels: [model, challenger], skillDigests: [pinnedDigests.effectiveConfigDigest], riskFloor: 'low', requirements: { acceptance: [], contracts: [] },
       ownerQuestions: [], evidence: sources, exported, rollback: 'Restore the prior backend contract',
       repositories: [{ repositoryId: 'GoGo-BE', installationId: 'fixture-install', baseRevision: 'a'.repeat(40),
         allowedPaths: ['src/'], riskFloor: 'low', actions: [], commands: [{ commandId: 'check', argv: ['npm', 'test'] }],
@@ -1602,7 +1605,43 @@ void test('PostgreSQL + pgvector persistence and restore', {
         { code: '23514', constraint: 'candidate_canonical_bytes' });
     }
     const command = { ...publish, path: target, commandId: label + '-publish', eventId: label + '-published', plan: candidate.plan };
-    const commands = new Commands(broker);
+    const commands = new Commands(broker, authority);
+    await assert.rejects(commands.execute(contexts.gogo, command), /independent_plan_critique_required/);
+    assert.equal((await readHead()).plan_id, null);
+
+    const reviewAuthority = {
+      live: { ...pinnedDigests, version: 1 as const, plan: candidate.plan, owner: goal.owner,
+        revision: candidate.plan.revision, scopeEpoch: epoch, membershipEpoch: epoch },
+      policy: { effectiveConfigDigest: pinnedDigests.effectiveConfigDigest, ownerEnabledCompact: true,
+        infrastructure: false, securitySensitive: false, skillDigest: pinnedDigests.effectiveConfigDigest },
+      requirements: { acceptance: [], contracts: [] }, evidence: sources,
+    };
+    const critic = () => new PlanCritic(new PostgresCritiqueLedger(broker), api, {
+      run: (_context, request) => {
+        const output = clearCritique(request);
+        const [ba] = output.reviews;
+        const objection = { ...ba!, verdict: 'objected', objections: [{
+          severity: 'P1', reason: 'unsafe_rollback', evidence: [evidence], affectedTaskIds: ['backend'],
+        }] };
+        return Promise.resolve(confirmedCritique(request, { reviews: [objection, ...output.reviews.slice(1)] }));
+      },
+      queueAndNotify: () => assert.fail('available fixture entered the queue'),
+    }, (context, digest, finding) => Promise.resolve({
+      kind: 'verified', actor: context.principal.subject, planDigest: digest, findingId: finding.findingId, result: 'pass', evidence: sources[0]!,
+    }));
+    const result = await critic().review(contexts.worker, candidate, reviewAuthority, t.signal);
+    assert.equal(result.kind, 'reviewed');
+    assert.equal(result.ready, false);
+    await assert.rejects(commands.execute(contexts.gogo, command), /independent_plan_critique_required/);
+    const changed = structuredClone(candidate.plan);
+    changed.planning!.interpretation = 'Changed plan interpretation';
+    await assert.rejects(commands.execute(contexts.gogo, { ...command, plan: changed }), /independent_plan_critique_required/);
+    const [finding] = result.open;
+    await critic().close(contexts.worker, reviewAuthority.live, finding!.findingId, t.signal);
+    const replay = await critic().review(contexts.worker, candidate, reviewAuthority, t.signal);
+    assert.equal(replay.kind, 'reviewed');
+    assert.ok(replay.ready);
+
     const event = await commands.execute(contexts.gogo, command);
     assert.deepEqual(await commands.execute(contexts.gogo, command), event);
     const head = await readHead();
@@ -1624,6 +1663,21 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await assert.rejects(revalidateCandidateEvidence(contexts.gogo, candidate, sources, api, t.signal), /evidence_denied/);
     assert.equal(receipts.at(-1)?.stage, 'citation');
     await reread();
+  });
+
+  await t.test('V2-009 critique ledger is append-only and denies cross-product reads', async () => {
+    const select = 'SELECT plan_digest,body FROM v2.plan_critique_entries WHERE goal_id=$1';
+    const args = ['g3-candidate'];
+    await broker.run(contexts.b, control, async sql => {
+      assert.equal((await sql.query(select, args)).rowCount, 0);
+    });
+    await broker.run(contexts.gogo, control, async sql => {
+      const records = await sql.query(select, args);
+      assert.equal(records.rowCount, 3);
+      assert.equal(new Set(records.rows.map(row => row.plan_digest)).size, 1);
+    });
+    await assert.rejects(broker.run(contexts.gogo, control,
+      sql => sql.query('DELETE FROM v2.plan_critique_entries WHERE goal_id=$1', args)), { code: '42501' });
   });
 
   await t.test('V2-008 legacy plan keeps its original digest and requires no candidate bytes', async () => {

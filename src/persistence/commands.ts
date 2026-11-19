@@ -21,6 +21,7 @@ import { scopeKey, transactionIO } from './postgres.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
 import { readArtifact } from './brain.ts';
 import type { ArtifactDecryptor } from './brain.ts';
+import { requirePlanCritique } from '../planning/critique-ledger.ts';
 import { appendUsage } from './usage.ts';
 import { UsageLedgerRecordSchema } from '../contracts/usage.ts';
 
@@ -159,6 +160,15 @@ export class Commands {
     return resolvePlanAuthority(context, state, authority.resolvePlanDigests.bind(authority));
   }
 
+  async #requireCandidateCritique(sql: Sql, context: TenantContext, candidate: PlanVersion, initialPublication = false) {
+    if (!candidate.planning) return;
+    const authority = this.authority ?? deny('candidate_authority_unavailable');
+    const current = PlanDigestsSchema.parse(await transactionIO(() => authority.resolvePlanDigests(context, candidate.path)));
+    if (candidate.effectiveConfigDigest !== current.effectiveConfigDigest || candidate.grantSnapshotDigest !== current.grantSnapshotDigest
+        || candidate.budgetPolicyDigest !== current.budgetPolicyDigest) return deny('stale_plan_binding');
+    await requirePlanCritique(sql, candidate, initialPublication);
+  }
+
   async execute(context: TenantContext, input: unknown): Promise<Event> {
     const command = CommandSchema.parse(input);
     requireContext(context, command.path.scope, context.scopeEpoch);
@@ -273,8 +283,8 @@ export class Commands {
       case 'publish_plan':
         if (!sameGoal(command.path, command.plan.path) || command.plan.scopeEpoch !== head.scope_epoch
             || command.plan.revision !== head.revision + 1 || head.plan_id !== null
-            || command.plan.planning?.parent
             || !sameSubject(command.plan.requestedBy, context.principal.subject)) return deny('invalid_plan_binding');
+        await this.#requireCandidateCritique(sql, context, command.plan, true);
         await insertPlan(sql, command.plan);
         return { ...state, planId: command.plan.path.planId, admissionOpen: false, kind: 'goal_phase',
           control: { kind: 'plan' }, reference: reference(command.plan.path.planId, command.plan) };
@@ -286,6 +296,7 @@ export class Commands {
         const approval = recordOwnerDecision(context, command.callback, {
           ...authority, live, commandId: command.commandId, grants: { ...authority.grants, now: await databaseTime(sql) },
         });
+        if (approval.decision === 'approve') await requirePlanCritique(sql, live.plan);
         await assertControlGrant(sql, authority.grants.grants.find(g => g.grantId === approval.authorization.grantId), approval);
         await sql.query(`INSERT INTO v2.approvals
           (scope_id,goal_id,plan_id,task_id,approval_id,callback_id,command_id,plan_digest,decision_sequence,body)
@@ -316,7 +327,7 @@ export class Commands {
         await assertControlGrant(sql, resolved.grants.grants.find(g => g.grantId === resolved.authorization.grant.grantId));
         const replacement = command.replacement;
         if (result.decision.impact === 'material') {
-          if (!replacement || !sameGoal(replacement.path, live.plan.path)
+          if (!replacement || (live.plan.planning && !replacement.planning) || !sameGoal(replacement.path, live.plan.path)
             || replacement.path.planId !== result.decision.replacementPlanId
             || replacement.revision !== head.revision + 1 || replacement.scopeEpoch !== head.scope_epoch + 1) {
             return deny('replacement_plan_binding_mismatch');
@@ -326,6 +337,7 @@ export class Commands {
             if (!parent || parent.planId !== live.plan.path.planId || parent.revision !== live.plan.revision
                 || parent.digest !== planDigest(live.plan)) return deny('replacement_plan_binding_mismatch');
           }
+          await this.#requireCandidateCritique(sql, context, replacement);
           await insertPlan(sql, replacement);
         } else if (replacement || !samePlan(result.decision.path, live.plan.path)) return deny('invalid_neutral_replan');
         await sql.query(`INSERT INTO v2.replan_decisions (scope_id,goal_id,plan_id,previous_approval_id,decision_id,body)
@@ -342,6 +354,7 @@ export class Commands {
         if (!this.authority?.authorizeAdmission) return deny('workflow_admission_unavailable');
         const live = await this.#livePlan(sql, context, command.path, head, this.authority);
         const plan = requireLivePlan(context, live);
+        await requirePlanCritique(sql, plan);
         const result = await sql.query(`SELECT body FROM v2.approvals WHERE scope_id=$1 AND goal_id=$2 AND plan_id=$3
           AND task_id IS NULL AND body->>'decision' IN ('approve','reject') ORDER BY decision_sequence DESC LIMIT 1`,
         [...keys, live.plan.path.planId]);

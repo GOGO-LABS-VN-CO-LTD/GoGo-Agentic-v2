@@ -97,6 +97,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
       throw error;
     });
     if (!turn) return 'queued';
+    if (turn.args.critiqueRequestDigest !== undefined) return 'rejected';
     const { args, attempt, invocation, intent } = turn;
     const route = ROUTES[args.role];
     const prior = args.previous && await store.readCheckpoint(path, args.previous, signal).catch(() => undefined);

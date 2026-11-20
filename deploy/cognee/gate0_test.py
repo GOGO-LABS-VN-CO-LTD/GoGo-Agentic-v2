@@ -1,0 +1,214 @@
+"""Offline regression tests for Gate 0. All host and Docker probes are stubbed."""
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import errno
+import importlib.util
+import io
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+import unittest
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location("gate0", Path(__file__).with_name("gate0.py"))
+gate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gate)
+
+RUN_ID = "a" * 32
+CONTAINER_ID = "b" * 64
+
+
+class SamplerTest(unittest.TestCase):
+    def test_full_container_id_matches_stats(self):
+        def probe(args, _label):
+            if "ps" in args:
+                self.assertIn("--no-trunc", args)
+                return CONTAINER_ID
+            if args[3] == "inspect":
+                self.assertEqual(args[-1], CONTAINER_ID)
+                return (f"running false 123 10 /var/lib/docker/containers/{CONTAINER_ID}/{CONTAINER_ID}-json.log "
+                        f"2000000000 {3 * gate.GiB} {3 * gate.GiB} 0 1 internal")
+            if "network" in args:
+                return "true"
+            return "1024\n20 /data\n4 /logs\n"
+
+        with patch.object(gate, "run", side_effect=probe):
+            details = gate.footprint(1024, 2048, RUN_ID)
+        stats = f"{CONTAINER_ID[:12]} 99.00%\n{CONTAINER_ID} 2.50%\n"
+        self.assertEqual(gate.cognee_cpu(stats, details["cognee_id"]), 2.5)
+        self.assertIsNone(gate.cognee_cpu(stats.splitlines()[0], details["cognee_id"]))
+
+    def test_iostat_deltas_use_matching_disks(self):
+        first = gate.iostat_totals("disk0 disk1\nKB/t xfrs MB KB/t xfrs MB\n16.0 100 1.50 3.0 50 2.00\n")
+        second = gate.iostat_totals("disk1 disk0\nKB/t xfrs MB KB/t xfrs MB\n3.0 59 2.12 16.0 120 1.75\n")
+        self.assertEqual(gate.disk_interval(first, second), {
+            "disk0": {"transfers": 20, "mb": .25}, "disk1": {"transfers": 9, "mb": .12},
+        })
+        with self.assertRaisesRegex(gate.Blocked, "reset"):
+            gate.disk_interval(second, first)
+        with self.assertRaisesRegex(gate.Blocked, "inventory changed"):
+            gate.disk_interval(first, {"disk1": second["disk1"]})
+
+    def test_missing_container_is_allowed_only_before_readiness(self):
+        outputs = {
+            "vm_stat": "", "memory_pressure": "System-wide memory free percentage: 40%",
+            "swap": "used = 100M", "docker_stats": "", "host_ps": "1024 2.00 /bin/ps\n",
+            "host_df": "header\nmac 100000000 50000000 50000000 50% /\n",
+            "guest": "/dev/root 100000000 50000000 50000000 50% /\nsome avg10=0.32 avg60=0.10 avg300=0.05\n",
+        }
+        with (patch.object(gate, "run", side_effect=lambda _args, label: outputs[label.split()[-1]]),
+              patch.object(gate, "disk_writes", return_value={"1": 42}),
+              patch.object(gate, "footprint", return_value={}), ThreadPoolExecutor() as pool):
+            gate.snapshot(pool, {}, "b", True, budget=(0, 0, RUN_ID))
+            for phase in "bcde":
+                with self.subTest(phase=phase), self.assertRaisesRegex(gate.Blocked, "stopped after readiness"):
+                    gate.snapshot(pool, {}, phase, False, budget=(0, 0, RUN_ID), require_cognee=True)
+            outputs["guest"] = "some avg10=0.32 avg60=0.10 avg300=0.05\n"
+            with self.assertRaisesRegex(gate.Blocked, "missing Colima disk free"):
+                gate.snapshot(pool, {}, "b", False, budget=(0, 0, RUN_ID), require_cognee=True)
+
+
+class OwnershipTest(unittest.TestCase):
+    def test_cleanup_uses_inspected_labels_and_preserves_foreign_resources(self):
+        owned = {
+            "container": CONTAINER_ID, "network": "c" * 64,
+            "volume": gate.resource_name("data", RUN_ID),
+        }
+        foreign_volume = gate.resource_name("pgdata", RUN_ID)
+        resources = {
+            "container": [owned["container"], "d" * 64],
+            "network": [owned["network"], "e" * 64],
+            "volume": [owned["volume"], foreign_volume, gate.MODEL_VOLUME],
+        }
+        removed = []
+
+        def probe(args, _label, **_options):
+            self.assertEqual(args[:3], gate.DOCKER)
+            kind, action, *rest = args[3:]
+            if kind == "ps" or action == "ls":
+                return "\n".join(resources["container" if kind == "ps" else kind])
+            resource = rest[-1]
+            self.assertNotEqual(resource, gate.MODEL_VOLUME)
+            if action == "inspect":
+                return json.dumps({
+                    gate.PROJECT_LABEL: gate.PROJECT,
+                    gate.RUN_LABEL: RUN_ID if resource == owned[kind] else "legacy-or-other-run",
+                })
+            self.assertEqual(action, "rm")
+            resources[kind].remove(resource)
+            removed.append((kind, resource))
+            return ""
+
+        with patch.object(gate, "docker_ready"), patch.object(gate, "run", side_effect=probe):
+            gate.cleanup(RUN_ID)
+            gate.cleanup(RUN_ID)
+        self.assertEqual(removed, list(owned.items()))
+
+    def test_compose_overlay_labels_all_created_resources(self):
+        images = {name: "fixture-image" for name in ("postgres", "temporal", "temporal-schema")}
+        for extra in (None, gate.phase_e_config(images)):
+            compose = json.loads(gate.compose_config(RUN_ID, extra))
+            for kind in ("services", "networks", "volumes"):
+                for resource in compose[kind].values():
+                    self.assertEqual(resource["labels"], {gate.RUN_LABEL: RUN_ID})
+            self.assertNotIn("models", compose["volumes"])
+        self.assertEqual(compose["services"]["postgres"]["volumes"], ["pgdata:/var/lib/postgresql/data"])
+
+    def test_client_passes_principal_via_stdin_and_uses_owned_network(self):
+        principal = b'{"token":"test-principal"}'
+        with patch.object(gate, "run") as command:
+            gate.client({"node": "local-image"}, RUN_ID, "ingest", config=principal)
+        args, _label = command.call_args.args
+        self.assertIn(f"{gate.RUN_LABEL}={RUN_ID}", args)
+        self.assertIn(gate.resource_name("net", RUN_ID), args)
+        self.assertNotIn(principal.decode(), " ".join(args))
+        self.assertEqual(command.call_args.kwargs["data"], principal)
+
+
+class TeardownTest(unittest.TestCase):
+    def setUp(self):
+        base = Path(self.enterContext(TemporaryDirectory()))
+        self.directory = base / "evidence"
+        self.directory.mkdir()
+        self.private = gate.private_path(self.directory, RUN_ID)
+        self.private.mkdir(mode=0o700)
+        (self.private / "principal.json").touch(mode=0o600)
+        self.events = []
+        self.pins = {"cognee": "pinned"}
+        gate.save(self.directory / "owns-project", {"id": RUN_ID})
+        gate.save(self.directory / "run.json", {"id": RUN_ID, "host": "mini", "pins": self.pins, "sha": "sha"})
+        for phase in "ab":
+            gate.save(self.directory / f"{phase}.json", {"status": "MEASURED"})
+        self.enterContext(patch.object(gate, "STOP", Event()))
+        self.enterContext(patch.object(gate, "run", side_effect=lambda _args, label: "sha" if label == "Checkout SHA" else ""))
+        self.enterContext(patch.object(gate, "pins", return_value=self.pins))
+        self.enterContext(patch.object(gate, "image_sizes", return_value={"cognee": 1024}))
+        self.enterContext(patch.object(gate, "model_cache", return_value=1024))
+        self.preflight = self.enterContext(patch.object(gate, "preflight"))
+        self.cleanup = self.enterContext(patch.object(
+            gate, "cleanup", side_effect=lambda run_id: self.events.append(("cleanup", run_id))))
+
+    def assert_cleaned(self):
+        self.cleanup.assert_called_once_with(RUN_ID)
+        self.assertFalse(self.private.exists())
+        self.assertFalse((self.directory / "owns-project").exists())
+
+    def test_stop_iteration_still_tears_down_before_recording_blocked(self):
+        save = gate.save
+        def log_save(path, value):
+            if path.name == "c.json":
+                self.events.append(("blocked", value["status"]))
+            save(path, value)
+        with (patch.object(gate, "snapshot", side_effect=StopIteration),
+              patch.object(gate, "save", side_effect=log_save),
+              self.assertRaises(gate.Blocked)):
+            gate.measure(self.directory, "mini", "phase", "c")
+        self.assert_cleaned()
+        self.assertEqual(self.events, [("cleanup", RUN_ID), ("blocked", "BLOCKED")])
+
+    def test_full_disk_during_sampling_and_blocked_evidence_still_tears_down(self):
+        def sample(_pool, values, *_args, **_options):
+            values["swap_bytes"] = 0
+
+        open_file = Path.open
+        def full_disk(path, mode="r", *args, **options):
+            if path.name in {"c.jsonl", "cleanup.tmp", "c.tmp"}:
+                self.events.append(("write", path.name))
+                raise OSError(errno.ENOSPC, "disk full")
+            return open_file(path, mode, *args, **options)
+
+        with (patch.object(gate, "snapshot", side_effect=sample),
+              patch.object(Path, "open", full_disk),
+              contextlib.redirect_stderr(io.StringIO()) as stderr,
+              self.assertRaises(gate.Blocked)):
+            gate.measure(self.directory, "mini", "phase", "c")
+        self.assert_cleaned()
+        self.assertEqual(self.events, [
+            ("write", "c.jsonl"), ("cleanup", RUN_ID), ("write", "cleanup.tmp"), ("write", "c.tmp"),
+        ])
+        self.assertIn("Could not persist BLOCKED evidence", stderr.getvalue())
+
+    def test_preflight_breach_uses_the_same_teardown(self):
+        self.preflight.side_effect = gate.Blocked("S-1 CI has priority")
+        with self.assertRaisesRegex(gate.Blocked, "S-1 CI has priority"):
+            gate.measure(self.directory, "mini", "preflight", "d")
+        self.assert_cleaned()
+        self.assertEqual(gate.load(self.directory / "preflight-d.json")["status"], "BLOCKED")
+
+    def test_corrupt_phase_metadata_still_tears_down(self):
+        (self.directory / "b.json").write_text("{")
+        with self.assertRaises(gate.Blocked):
+            gate.measure(self.directory, "mini", "phase", "c")
+        self.assert_cleaned()
+
+    def test_cleanup_failure_still_removes_token_and_keeps_retry_marker(self):
+        self.cleanup.side_effect = gate.Blocked("Docker unavailable")
+        with self.assertRaisesRegex(gate.Blocked, "Docker unavailable"):
+            gate.teardown(self.directory)
+        self.assertFalse(self.private.exists())
+        self.assertEqual(gate.ownership_id(self.directory), RUN_ID)
+
+
+if __name__ == "__main__":
+    unittest.main()

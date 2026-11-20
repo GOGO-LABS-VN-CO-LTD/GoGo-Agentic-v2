@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { text } from 'node:stream/consumers';
 import { pathToFileURL } from 'node:url';
@@ -176,7 +176,10 @@ async function main(): Promise<void> {
   const operation = process.argv[2];
   if (operation === 'ready') return client.ready();
   if (operation === 'bootstrap') {
-    console.log(JSON.stringify(await client.bootstrap()));
+    const output = process.argv[3];
+    if (!output) throw new Error('Missing principal file path');
+    const config = await client.bootstrap();
+    await writeFile(output, JSON.stringify(config), { flag: 'wx', mode: 0o600 });
     return;
   }
   const config: unknown = JSON.parse(await text(process.stdin));

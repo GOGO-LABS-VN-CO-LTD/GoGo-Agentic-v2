@@ -2,6 +2,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from decimal import Decimal
 import fcntl
 import json
 import os
@@ -9,14 +10,19 @@ from pathlib import Path
 import plistlib
 import re
 import signal
+import stat
 import subprocess
 import sys
 from threading import Event
 from time import monotonic
+from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 PROJECT = "gogo-brain"
+PROJECT_LABEL = "com.docker.compose.project"
+RUN_LABEL = "vn.gogo.gate0.run-id"
+MODEL_VOLUME = PROJECT + "_models"
 CONTEXT = "colima"
 DOCKER = ["docker", "--context", CONTEXT]
 GUEST = ["colima", "ssh", "--", "sudo", "-n", "sh", "-c"]
@@ -87,8 +93,6 @@ def host_check(expected):
     model = run(["sysctl", "-n", "hw.model"], "S-9 host model").strip()
     if host != expected or not model.startswith("Macmini"):
         raise Blocked("S-9 host does not match the expected Mac mini")
-    if run(["git", "status", "--porcelain", "--untracked-files=normal"], "checkout status").strip():
-        raise Blocked("Use a clean checkout at the reviewed SHA")
     return host
 
 
@@ -119,17 +123,19 @@ def docker_ready():
         raise Blocked("S-9 expected Linux Colima with /var/lib/docker and cgroup v2")
 
 
-def project_ids():
-    return run(DOCKER + ["ps", "-aq", "--filter", "label=com.docker.compose.project=" + PROJECT],
-               "S-9 project inventory").split()
+def project_resources(kind, run_id=None):
+    listing = {"container": ["ps", "-aq", "--no-trunc"],
+               "network": ["network", "ls", "-q", "--no-trunc"],
+               "volume": ["volume", "ls", "-q"]}
+    args = listing[kind] + ["--filter", f"label={PROJECT_LABEL}={PROJECT}"]
+    if run_id is not None:
+        args += ["--filter", f"label={RUN_LABEL}={run_id}"]
+    return run(DOCKER + args, f"S-9 project {kind} inventory").split()
 
 
 def no_project():
-    volumes = run(DOCKER + ["volume", "ls", "-q", "--filter", "label=com.docker.compose.project=" + PROJECT],
-                  "S-9 project volume inventory").split()
-    networks = run(DOCKER + ["network", "ls", "-q", "--filter", "label=com.docker.compose.project=" + PROJECT],
-                   "S-9 project network inventory").split()
-    if project_ids() or volumes or networks:
+    if any(resource != MODEL_VOLUME for kind in ("container", "network", "volume")
+           for resource in project_resources(kind)):
         raise Blocked("gogo-brain is already present; resolve ownership before Gate 0")
 
 
@@ -152,19 +158,23 @@ def pins():
 
 
 def image_sizes(images):
+    mounts = {"cognee": {"/cognee-storage", "/models"}, "postgres": {"/var/lib/postgresql/data"}}
     sizes = {}
     for name, ref in images.items():
-        output = run(DOCKER + ["image", "inspect", "--format", "{{.Os}}/{{.Architecture}} {{.Size}}", ref],
+        output = run(DOCKER + ["image", "inspect", "--format",
+                               "{{.Os}}/{{.Architecture}} {{.Size}} {{json .Config.Volumes}}", ref],
                      f"Missing locally pinned {name} image")
-        platform, size = output.split()
+        platform, size, volumes = output.split(maxsplit=2)
         if platform != "linux/arm64" or int(size) <= 0:
             raise Blocked(f"Pinned {name} image is not a local Linux arm64 image")
+        if set(json.loads(volumes) or {}) - mounts.get(name, set()):
+            raise Blocked(f"Pinned {name} image would create an unlabelled anonymous volume")
         sizes[name] = int(size)
     return sizes
 
 
 def model_cache():
-    mount = run(DOCKER + ["volume", "inspect", "--format", "{{.Mountpoint}}", PROJECT + "_models"],
+    mount = run(DOCKER + ["volume", "inspect", "--format", "{{.Mountpoint}}", MODEL_VOLUME],
                 "Model cache volume missing").strip()
     if mount != "/var/lib/docker/volumes/gogo-brain_models/_data":
         raise Blocked("Unexpected model cache mountpoint")
@@ -196,18 +206,24 @@ def disk_writes():
     return counters
 
 
-def footprint(image_size, models_size):
-    ids = run(DOCKER + ["ps", "-aq", "--filter", "label=com.docker.compose.project=" + PROJECT,
+def resource_name(kind, run_id):
+    return f"{PROJECT}_{kind}_{run_id}"
+
+
+def footprint(image_size, models_size, run_id):
+    ids = run(DOCKER + ["ps", "-aq", "--no-trunc", "--filter", f"label={PROJECT_LABEL}={PROJECT}",
+                       "--filter", f"label={RUN_LABEL}={run_id}",
                        "--filter", "label=com.docker.compose.service=cognee"], "S-8 Cognee inventory").split()
     if not ids:
         return {}
-    if len(ids) != 1:
-        raise Blocked("Unexpected number of Cognee containers")
+    if len(ids) != 1 or not re.fullmatch(r"[a-f0-9]{64}", ids[0]):
+        raise Blocked("Expected one full Cognee container ID")
+    network_name = resource_name("net", run_id)
     output = run(DOCKER + ["inspect", "--size", "--format",
                           "{{.State.Status}} {{.State.OOMKilled}} {{.State.Pid}} {{.SizeRw}} {{.LogPath}} "
                           "{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} "
                           "{{len .HostConfig.PortBindings}} {{len .NetworkSettings.Networks}} "
-                          "{{if index .NetworkSettings.Networks \"gogo-brain_brain-net\"}}internal{{end}}",
+                          '{{if index .NetworkSettings.Networks "' + network_name + '"}}internal{{end}}',
                           ids[0]], "S-8 Cognee state").split()
     status, oom = output[:2]
     if oom == "true":
@@ -220,7 +236,7 @@ def footprint(image_size, models_size):
     if (cpu, memory, swap, ports, networks, network) != (
             "2000000000", str(3 * GiB), str(3 * GiB), "0", "1", "internal"):
         raise Blocked("Cognee runtime limits or network attachments differ from the approved Compose service")
-    if run(DOCKER + ["network", "inspect", "--format", "{{.Internal}}", "gogo-brain_brain-net"],
+    if run(DOCKER + ["network", "inspect", "--format", "{{.Internal}}", network_name],
            "Cognee internal network check").strip() != "true":
         raise Blocked("Cognee network is not internal")
     if not pid.isdigit() or not writable.isdigit() or not re.fullmatch(r"/var/lib/docker/containers/[0-9a-f]+/[0-9a-f]+-json.log", logs):
@@ -228,7 +244,7 @@ def footprint(image_size, models_size):
     raw = run(GUEST + [
         f'cg=$(cut -d: -f3 /proc/{pid}/cgroup) && '
         'awk \'$1=="anon" {print $2}\' "/sys/fs/cgroup$cg/memory.stat" && '
-        'du -sk /var/lib/docker/volumes/gogo-brain_data/_data && '
+        f'du -sk /var/lib/docker/volumes/{resource_name("data", run_id)}/_data && '
         f'du -sk {logs}*'
     ], "Cognee cgroup RSS and disk footprint")
     lines = raw.splitlines()
@@ -258,18 +274,50 @@ def limits(sample, baseline_swap):
         raise Blocked("Disk cap: Cognee image, volumes, writable layer and logs exceed 10 GiB")
 
 
-def snapshot(pool, sample, phase, initial, baseline_swap=None, budget=None):
+def iostat_totals(raw):
+    devices, headings, totals = (line.split() for line in raw.strip().splitlines())
+    if (not devices or len(set(devices)) != len(devices)
+            or headings != ["KB/t", "xfrs", "MB"] * len(devices)
+            or len(totals) != len(headings)):
+        raise Blocked("S-9 unexpected iostat disk counters")
+    return {device: (int(totals[3 * index + 1]), Decimal(totals[3 * index + 2]))
+            for index, device in enumerate(devices)}
+
+
+def disk_interval(previous, current):
+    if previous.keys() != current.keys():
+        raise Blocked("S-9 iostat disk inventory changed")
+    result = {}
+    for device, (transfers, megabytes) in current.items():
+        old_transfers, old_megabytes = previous[device]
+        if transfers < old_transfers or megabytes < old_megabytes:
+            raise Blocked("S-9 iostat disk counters reset")
+        result[device] = {"transfers": transfers - old_transfers, "mb": float(megabytes - old_megabytes)}
+    return result
+
+
+def cognee_cpu(stats, container):
+    for line in stats.splitlines():
+        fields = line.split()
+        if fields and fields[0] == container:
+            return float(fields[1].removesuffix("%"))
+    return None
+
+
+def snapshot(pool, sample, phase, initial, baseline_swap=None, budget=None, *,
+             require_cognee=False, disk_counters=None):
     commands = {
         "vm_stat": ["vm_stat"],
         "memory_pressure": ["memory_pressure", "-Q"],
         "swap": ["sysctl", "vm.swapusage"],
-        "iostat": ["iostat", "-d", "-I", "-c", "1"],
         "docker_stats": DOCKER + ["stats", "--no-stream", "--no-trunc", "--format",
                                   "{{.ID}} {{.CPUPerc}} {{.MemUsage}} {{.MemPerc}} {{.BlockIO}} {{.PIDs}}"],
         "guest": GUEST + ["free -m && df -Pk /var/lib/docker | tail -n 1 && cat /proc/pressure/memory"],
         "host_ps": ["ps", "-axo", "rss=,pcpu=,comm="],
         "host_df": ["df", "-Pk", "/System/Volumes/Data"],
     }
+    if disk_counters is not None:
+        commands["iostat"] = ["iostat", "-d", "-I", "-c", "1"]
     future = {key: pool.submit(run, cmd, "S-9 sample " + key) for key, cmd in commands.items()}
     sample["utc"] = utc()
     counts = pool.submit(disk_writes)
@@ -286,25 +334,33 @@ def snapshot(pool, sample, phase, initial, baseline_swap=None, budget=None):
     sample["host_disk_free_bytes"] = int(sample["host_df"].splitlines()[1].split()[3]) * 1024
     pressure = re.search(r"System-wide memory free percentage:\s*(\d+)%", sample["memory_pressure"])
     sample["host_mem_free_pct"] = int(pressure[1])
-    disk = next(line for line in sample["guest"].splitlines() if re.search(r"\s\d+%\s", line))
+    disk = next((line for line in sample["guest"].splitlines() if re.search(r"\s\d+%\s", line)), None)
+    if disk is None:
+        raise Blocked("S-9 missing Colima disk free measurement")
     sample["guest_disk_free_bytes"] = int(disk.split()[3]) * 1024
     sample["guest_mem_psi_avg60"] = float(re.search(r"^some .*?\bavg60=([\d.]+)", sample["guest"], re.M)[1])
     runner_rule(sample["runner_workers"], phase, initial)
     limits(sample, sample["swap_bytes"] if baseline_swap is None else baseline_swap)
     if cognee:
         details = cognee.result()
-        if not details and phase in "cde":
-            raise Blocked("Cognee container is missing or stopped")
+        if not details and require_cognee:
+            raise Blocked("Cognee container is missing or stopped after readiness")
         sample.update(details)
         container = sample.pop("cognee_id", None)
-        for line in sample["docker_stats"].splitlines():
-            fields = line.split()
-            if container and fields and fields[0] == container:
-                sample["cognee_cpu_pct"] = float(fields[1].removesuffix("%"))
+        if container:
+            cpu = cognee_cpu(sample["docker_stats"], container)
+            if cpu is not None:
+                sample["cognee_cpu_pct"] = cpu
+            elif require_cognee:
+                raise Blocked("S-9 running Cognee container is missing from Docker stats")
         limits(sample, sample["swap_bytes"] if baseline_swap is None else baseline_swap)
+    if disk_counters is not None:
+        current = iostat_totals(sample.pop("iostat"))
+        sample["iostat"] = disk_interval(disk_counters, current) if disk_counters else None
+        disk_counters.update(current)
 
 
-def phase_e_file(directory, images):
+def phase_e_config(images):
     # Same pins, database plugin, schema versions and service limits as the integration fixture.
     database = "postgres"
     password = "gate0-fixture"  # Disposable, internal-network database only.
@@ -338,10 +394,10 @@ def phase_e_file(directory, images):
                   command + f" update-schema -d /etc/temporal/schema/postgresql/v12/{schema}/versioned"]
     unit = {"pull_policy": "never", "restart": "no", "networks": ["brain-net"],
             "cpus": 1, "mem_limit": "1g", "memswap_limit": "1g"}
-    file = directory / "phase-e.json"
-    save(file, {
+    return {
         "services": {
             "postgres": {**unit, "image": images["postgres"],
+                         "volumes": ["pgdata:/var/lib/postgresql/data"],
                          "environment": {"POSTGRES_PASSWORD": password},
                          "healthcheck": {"test": ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", database],
                                          "interval": "2s", "timeout": "2s", "retries": 30}},
@@ -359,37 +415,111 @@ def phase_e_file(directory, images):
             "temporal": {"content": json.dumps(config)},
             "dynamic": {"content": "{}"},
         },
-    })
-    return file
+    }
 
 
-def compose_for(directory):
-    extra = directory / "phase-e.json"
-    return COMPOSE + (["-f", str(extra)] if extra.exists() else [])
+def compose_config(run_id, extra=None):
+    config = extra if extra is not None else {"services": {}}
+    labels = {RUN_LABEL: run_id}
+    config["services"]["cognee"] = {}
+    for service in config["services"].values():
+        service["labels"] = labels
+    config["networks"] = {"brain-net": {"name": resource_name("net", run_id), "labels": labels}}
+    config["volumes"] = {"data": {"name": resource_name("data", run_id), "labels": labels}}
+    if extra is not None:
+        config["volumes"]["pgdata"] = {"name": resource_name("pgdata", run_id), "labels": labels}
+    return json.dumps(config).encode()
 
 
-def cleanup(directory):
-    if not (directory / "owns-project").exists():
+def owned_resources(kind, run_id):
+    template = "{{json .Config.Labels}}" if kind == "container" else "{{json .Labels}}"
+    for resource in project_resources(kind, run_id):
+        if kind == "volume":
+            # Docker removes volumes by name. Run-specific names are never reused.
+            if resource not in {resource_name("data", run_id), resource_name("pgdata", run_id)}:
+                continue
+        elif not re.fullmatch(r"[a-f0-9]{64}", resource):
+            raise Blocked(f"S-9 expected a full {kind} ID for cleanup")
+        labels = json.loads(run(DOCKER + [kind, "inspect", "--format", template, resource],
+                                f"Cannot verify Gate 0 {kind} ownership")) or {}
+        if labels.get(PROJECT_LABEL) == PROJECT and labels.get(RUN_LABEL) == run_id:
+            yield resource
+
+
+def ownership_id(directory):
+    marker = directory / "owns-project"
+    try:
+        run_id = load(marker).get("id")
+    except FileNotFoundError:
+        return None
+    except (ValueError, AttributeError):
+        run_id = None
+    if not isinstance(run_id, str) or not re.fullmatch(r"[a-f0-9]{32}", run_id):
+        raise Blocked("Missing valid run ownership ID; scoped cleanup needs attention")
+    return run_id
+
+
+def cleanup(run_id):
+    docker_ready()
+    for kind in ("container", "network", "volume"):
+        for resource in owned_resources(kind, run_id):
+            flags = ["--force"] if kind == "container" else []
+            run(DOCKER + [kind, "rm", *flags, resource], f"Scoped {kind} cleanup failed", timeout=15)
+    if any(next(owned_resources(kind, run_id), None) for kind in ("container", "network", "volume")):
+        raise Blocked("Gate 0 resources remain after scoped cleanup")
+
+
+def private_path(directory, run_id):
+    path = directory.parent / (".gogo-brain-gate0-" + run_id)
+    if path == directory:
+        raise Blocked("Principal directory must be outside the evidence directory")
+    return path
+
+
+def check_private(path, mode, kind):
+    info = path.lstat()
+    if info.st_uid != os.getuid() or not kind(info.st_mode) or stat.S_IMODE(info.st_mode) != mode:
+        raise Blocked(f"Gate 0 principal storage must be owned by the operator with mode {mode:04o}")
+
+
+def clear_principal(directory, run_id):
+    private = private_path(directory, run_id)
+    try:
+        check_private(private, 0o700, stat.S_ISDIR)
+    except FileNotFoundError:
         return
-    # A disposable Node client has the same project label. Remove it before
-    # the network, even if its attached host CLI was interrupted.
-    run(compose_for(directory) + ["down", "--volumes", "--remove-orphans", "--timeout", "2"],
-        "Scoped cleanup failed", timeout=40)
-    no_project()
+    (private / "principal.json").unlink(missing_ok=True)
+    private.rmdir()
+
+
+def teardown(directory):
+    run_id = ownership_id(directory)
+    if run_id is None:
+        return False
+    try:
+        cleanup(run_id)
+    finally:
+        clear_principal(directory, run_id)
+    # Retain the marker if either action fails, so cleanup can be retried.
     (directory / "owns-project").unlink()
-    (directory / "phase-e.json").unlink(missing_ok=True)
+    return True
 
 
-def client(images, operation, config=None, timeout=15):
+def client(images, run_id, operation, config=None, timeout=15, private=None):
     args = DOCKER + ["run", "--rm", "-i", "--pull=never",
-                    "--label", "com.docker.compose.project=gogo-brain",
+                    "--label", f"{PROJECT_LABEL}={PROJECT}", "--label", f"{RUN_LABEL}={run_id}",
                     "--label", "com.docker.compose.service=gate0-client",
-                    "--network", "gogo-brain_brain-net", "--read-only", "--cap-drop", "ALL",
+                    "--network", resource_name("net", run_id), "--read-only", "--cap-drop", "ALL",
                     "--security-opt", "no-new-privileges", "--cpus", "0.25",
                     "--memory", "128m", "--memory-swap", "128m", "--log-driver", "none",
                     "--mount", f"type=bind,src={ROOT / 'tools/gate0-cognee.ts'},dst=/gate0.mts,readonly",
-                    "--mount", f"type=bind,src={ROOT / 'test/fixtures/brain-synthetic'},dst=/fixtures,readonly",
-                    images["node"], "node", "--experimental-strip-types", "/gate0.mts", operation]
+                    "--mount", f"type=bind,src={ROOT / 'test/fixtures/brain-synthetic'},dst=/fixtures,readonly"]
+    if private is not None:
+        args += ["--user", f"{os.getuid()}:{os.getgid()}",
+                 "--mount", f"type=bind,src={private},dst=/gate0-private"]
+    args += [images["node"], "node", "--experimental-strip-types", "/gate0.mts", operation]
+    if private is not None:
+        args.append("/gate0-private/principal.json")
     return run(args, "Cognee " + operation, timeout=timeout, data=config, workload=True)
 
 
@@ -404,35 +534,42 @@ def wait_ready(check, label, seconds=120):
     raise Blocked(label)
 
 
-def work(phase, directory, images):
-    config = directory / "principal.json"
+def work(phase, directory, images, run_id, ready):
     if phase == "a":
         STOP.wait(30)
         return {}
     if phase == "b":
         start = monotonic()
-        run(COMPOSE + ["up", "-d", "--pull", "never", "--no-build", "cognee"],
-            "Cognee cold start", timeout=120, workload=True)
-        wait_ready(lambda: client(images, "ready", timeout=12),
+        run(COMPOSE + ["-f", "-", "up", "-d", "--no-recreate", "--pull", "never", "--no-build", "cognee"],
+            "Cognee cold start", timeout=120, data=compose_config(run_id), workload=True)
+        wait_ready(lambda: client(images, run_id, "ready", timeout=12),
                    "Cognee did not become healthy with authentication enforced")
+        ready.set()
         cold_ms = round((monotonic() - start) * 1000)
         STOP.wait(30)
         return {"cold_start_ms": cold_ms}
+    private = private_path(directory, run_id)
+    config = private / "principal.json"
     if phase == "c":
-        value = client(images, "bootstrap").encode()
-        config.write_bytes(value)
-        return {"ingestion_ms": int(client(images, "ingest", value, timeout=625))}
+        private.mkdir(mode=0o700)
+        client(images, run_id, "bootstrap", private=private)
+        check_private(config, 0o600, stat.S_ISREG)
+        return {"ingestion_ms": int(client(images, run_id, "ingest", config.read_bytes(), timeout=625))}
+    check_private(private, 0o700, stat.S_ISDIR)
+    check_private(config, 0o600, stat.S_ISREG)
     if phase == "e":
-        extra = phase_e_file(directory, images)
-        run(COMPOSE + ["-f", str(extra), "up", "-d", "--pull", "never", "--no-build", "temporal"],
-            "Phase e test dependency startup", timeout=120, workload=True)
+        run(COMPOSE + ["-f", "-", "up", "-d", "--no-recreate", "--pull", "never", "--no-build", "temporal"],
+            "Phase e test dependency startup", timeout=120,
+            data=compose_config(run_id, phase_e_config(images)), workload=True)
         def temporal_ready():
-            run(compose_for(directory) + ["run", "--rm", "--no-deps", "--pull", "never",
-                                         "--entrypoint", "temporal", "temporal-schema",
-                                         "operator", "cluster", "health", "--address", "temporal:7233"],
+            run(DOCKER + ["run", "--rm", "--pull=never", "--label", f"{PROJECT_LABEL}={PROJECT}",
+                          "--label", f"{RUN_LABEL}={run_id}", "--network", resource_name("net", run_id),
+                          "--cpus", "1", "--memory", "1g", "--memory-swap", "1g",
+                          "--entrypoint", "temporal", images["temporal-schema"],
+                          "operator", "cluster", "health", "--address", "temporal:7233"],
                 "Temporal health", timeout=10, workload=True)
         wait_ready(temporal_ready, "Temporal did not become ready")
-    times = [int(line) for line in client(images, "search", config.read_bytes(), timeout=525).splitlines()]
+    times = [int(line) for line in client(images, run_id, "search", config.read_bytes(), timeout=525).splitlines()]
     if len(times) != 100:
         raise Blocked("Expected exactly 100 successful searches")
     return {"searches": len(times), "max_search_ms": max(times)}
@@ -463,10 +600,12 @@ def summary(samples, metrics):
     return result
 
 
-def observe(phase, directory, sizes, models, meta):
-    samples = []
-    metrics = {}
+def observe(phase, directory, sizes, models, meta, samples):
     baseline = meta.get("resource_baseline_swap_bytes")
+    ready = Event()
+    if phase in "cde":
+        ready.set()
+    disk_counters = {}
     with ThreadPoolExecutor(max_workers=10) as pool:
         job = None
         try:
@@ -475,25 +614,24 @@ def observe(phase, directory, sizes, models, meta):
                 if STOP.is_set():
                     raise Blocked("Observation interrupted")
                 sample = {}
-                try:
-                    snapshot(pool, sample, phase, not samples, baseline,
-                             (sizes["cognee"], models) if phase != "a" else None)
-                    if baseline is None:
-                        baseline = sample["swap_bytes"]
-                    if monotonic() >= tick + 5:
-                        raise Blocked("S-9 sampling could not sustain the five-second cadence")
-                    if STOP.is_set():
-                        raise Blocked("Observation interrupted")
-                finally:
-                    with (directory / f"{phase}.jsonl").open("a") as evidence:
-                        evidence.write(json.dumps(sample) + "\n")
+                snapshot(pool, sample, phase, not samples, baseline,
+                         (sizes["cognee"], models, meta["id"]) if phase != "a" else None,
+                         require_cognee=ready.is_set(), disk_counters=disk_counters)
+                if baseline is None:
+                    baseline = sample["swap_bytes"]
+                if monotonic() >= tick + 5:
+                    raise Blocked("S-9 sampling could not sustain the five-second cadence")
+                if STOP.is_set():
+                    raise Blocked("Observation interrupted")
                 samples.append(sample)
+                with (directory / f"{phase}.jsonl").open("a") as evidence:
+                    evidence.write(json.dumps(sample) + "\n")
                 if job is None:
                     if phase == "b":
                         meta["resource_baseline_swap_bytes"] = sample["swap_bytes"]
                         save(directory / "run.json", meta)
-                        (directory / "owns-project").touch()
-                    job = pool.submit(work, phase, directory, meta["pins"])
+                        save(directory / "owns-project", {"id": meta["id"]})
+                    job = pool.submit(work, phase, directory, meta["pins"], meta["id"], ready)
                 elif job.done():
                     metrics = job.result()
                     result = summary(samples, metrics)
@@ -520,7 +658,6 @@ def observe(phase, directory, sizes, models, meta):
                     job.result()
                 except Exception:
                     pass
-            save(directory / f"{phase}-partial.json", summary(samples, metrics))
             raise
 
 
@@ -530,7 +667,8 @@ def preflight(phase, meta, sizes=None, models=None):
     with ThreadPoolExecutor(max_workers=9) as pool:
         sample = {}
         snapshot(pool, sample, phase, True, meta.get("resource_baseline_swap_bytes"),
-                 (sizes["cognee"], models) if sizes is not None else None)
+                 (sizes["cognee"], models, meta["id"]) if sizes is not None else None,
+                 require_cognee=sizes is not None)
     return sample
 
 
@@ -591,6 +729,9 @@ def report(directory):
     for phase, result in rows.items():
         if result["status"] == "BLOCKED":
             print(f"- Phase {phase} BLOCKED — {result['reason']}")
+        check = directory / f"preflight-{phase}.json"
+        if check.exists():
+            print(f"- Preflight {phase} BLOCKED — {load(check)['reason']}")
     print()
     print("| Limit / stop rule | Initial threshold | Measured margin / Owner decision |")
     print("| --- | --- | --- |")
@@ -606,12 +747,101 @@ def report(directory):
 def prepare_path(path):
     directory = Path(path).resolve()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    stat = directory.stat()
+    info = directory.stat()
     if not re.fullmatch(r"[A-Za-z0-9._-]+", directory.name):
-        raise Blocked("Run ID must use letters, digits, dots, underscores or dashes")
-    if stat.st_mode & 0o077 or stat.st_uid != os.getuid():
+        raise Blocked("Evidence directory basename must use letters, digits, dots, underscores or dashes")
+    if info.st_mode & 0o077 or info.st_uid != os.getuid():
         raise Blocked("Run directory must be private (0700) and owned by the operator")
     return directory
+
+
+def blocked_reason(error):
+    return str(error) if isinstance(error, Blocked) else "Host measurement or evidence could not be read or written"
+
+
+def record_blocked(path, reason, samples):
+    try:
+        metrics = summary(samples, {})
+    except Exception:
+        metrics = {}
+    try:
+        save(path, {"status": "BLOCKED", "reason": reason, "metrics": metrics})
+    except Exception:
+        print("Could not persist BLOCKED evidence", file=sys.stderr)
+
+
+def phase_order_error(directory, phase):
+    if (directory / f"{phase}.jsonl").exists() or (directory / f"{phase}.json").exists():
+        return "This phase has already started; preserve its evidence"
+    for earlier in "abcde"[: "abcde".index(phase)]:
+        path = directory / f"{earlier}.json"
+        if not path.exists() or load(path)["status"] != "MEASURED":
+            return f"Phase {earlier} must complete before {phase}"
+    return None
+
+
+def measure(directory, host, command, phase):
+    samples = []
+    keep_project = False
+    cleaned = False
+    reason = None
+    try:
+        if command == "phase":
+            rejection = phase_order_error(directory, phase)
+            if rejection:
+                keep_project = True
+                raise Blocked(rejection)
+        if run(["git", "status", "--porcelain", "--untracked-files=normal"], "checkout status").strip():
+            raise Blocked("Use a clean checkout at the reviewed SHA")
+        expected = {"host": host, "pins": pins(),
+                    "sha": run(["git", "rev-parse", "HEAD"], "Checkout SHA").strip()}
+        meta_path = directory / "run.json"
+        meta = load(meta_path) if meta_path.exists() else {**expected, "id": uuid4().hex}
+        if any(meta[key] != value for key, value in expected.items()):
+            raise Blocked("Run host, commit or pins have changed")
+        if phase in "cde" and ownership_id(directory) != meta["id"]:
+            raise Blocked("Gate 0 project is absent from this run")
+        preflight(phase, meta)
+        if phase in "ab":
+            no_project()
+        sizes = image_sizes(meta["pins"])
+        models = model_cache()
+        if sizes["cognee"] + models > 10 * GiB:
+            raise Blocked("Disk cap: Cognee image and models exceed 10 GiB")
+        if command == "preflight":
+            preflight(phase, meta, sizes if phase in "cde" else None, models)
+            keep_project = True
+        else:
+            save(meta_path, meta)
+            result = observe(phase, directory, sizes, models, meta, samples)
+            if phase != "e":
+                save(directory / f"{phase}.json", {"status": "MEASURED", "metrics": result})
+                keep_project = True
+    except Exception as error:
+        if keep_project:
+            raise
+        reason = blocked_reason(error)
+    finally:
+        if not keep_project:
+            try:
+                cleaned = teardown(directory)
+            except Exception as error:
+                cleanup_reason = blocked_reason(error) + "; scoped cleanup needs attention"
+                reason = f"{reason}. {cleanup_reason}" if reason else cleanup_reason
+    try:
+        if cleaned:
+            save(directory / "cleanup.json", {"utc": utc()})
+        if reason is None and command == "phase" and phase == "e":
+            save(directory / f"{phase}.json", {"status": "MEASURED", "metrics": result})
+    except Exception as error:
+        reason = reason or blocked_reason(error)
+    if reason:
+        if command == "phase" or cleaned or (directory / "owns-project").exists():
+            name = f"preflight-{phase}" if command == "preflight" else phase
+            record_blocked(directory / f"{name}.json", reason, samples)
+        raise Blocked(reason) from None
+    status = "READY" if command == "preflight" else "MEASURED"
+    print(f"{status} phase {phase}")
 
 
 def execute(args):
@@ -628,75 +858,15 @@ def execute(args):
             except BlockingIOError:
                 raise Blocked("A Gate 0 command is already running") from None
         if args.command == "cleanup":
-            (directory / "principal.json").unlink(missing_ok=True)
-            if (directory / "owns-project").exists():
-                docker_ready()
-                cleanup(directory)
+            if teardown(directory):
                 save(directory / "cleanup.json", {"utc": utc()})
             return
-        expected = {"id": directory.name, "host": host, "pins": pins(),
-                    "sha": run(["git", "rev-parse", "HEAD"], "Checkout SHA").strip()}
-        meta_path = directory / "run.json"
-        meta = load(meta_path) if meta_path.exists() else expected
-        if any(meta[key] != value for key, value in expected.items()):
-            raise Blocked("Run host, commit or pins have changed")
-        if args.command == "preflight":
-            phase = args.phase or "b"
-            preflight(phase, meta)
-            if phase in ("a", "b"):
-                no_project()
-            sizes = image_sizes(meta["pins"])
-            models = model_cache()
-            if sizes["cognee"] + models > 10 * GiB:
-                raise Blocked("Disk cap: Cognee image and models exceed 10 GiB")
-            preflight(phase, meta, sizes if phase in "cde" else None, models)
-            print(f"READY phase {phase}")
-            return
-        phase = args.phase
-        for index, letter in enumerate("abcde"):
-            if letter == phase:
-                if (directory / f"{letter}.jsonl").exists() or (directory / f"{letter}.json").exists():
-                    raise Blocked("This phase has already started; preserve its evidence")
-                break
-            earlier = directory / f"{letter}.json"
-            if not earlier.exists() or load(earlier)["status"] != "MEASURED":
-                raise Blocked(f"Phase {letter} must complete before {phase}")
-        if phase in "cde" and not (directory / "owns-project").exists():
-            raise Blocked("Gate 0 project is absent from this run")
-        save(meta_path, meta)
-        try:
-            preflight(phase, meta)
-            if phase in ("a", "b"):
-                no_project()
-            sizes = image_sizes(meta["pins"])
-            models = model_cache()
-            if sizes["cognee"] + models > 10 * GiB:
-                raise Blocked("Disk cap: Cognee image and models exceed 10 GiB")
-            result = observe(phase, directory, sizes, models, meta)
-            if phase == "e":
-                cleanup(directory)
-                (directory / "principal.json").unlink(missing_ok=True)
-                save(directory / "cleanup.json", {"utc": utc()})
-            save(directory / f"{phase}.json", {"status": "MEASURED", "metrics": result})
-            print(f"MEASURED phase {phase}")
-        except (Blocked, OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
-            reason = str(error) if isinstance(error, Blocked) else "Host measurement or metadata could not be read"
-            partial = directory / f"{phase}-partial.json"
-            save(directory / f"{phase}.json", {"status": "BLOCKED", "reason": reason,
-                                               "metrics": load(partial) if partial.exists() else {}})
-            (directory / "principal.json").unlink(missing_ok=True)
-            if (directory / "owns-project").exists():
-                try:
-                    cleanup(directory)
-                except Blocked as cleanup_error:
-                    raise Blocked(f"{reason}. {cleanup_error}; scoped cleanup needs attention") from None
-                save(directory / "cleanup.json", {"utc": utc()})
-            raise Blocked(reason) from None
+        measure(directory, host, args.command, args.phase or "b")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run", required=True, help="private evidence directory (basename is the run ID)")
+    parser.add_argument("--run", required=True, help="private evidence directory")
     parser.add_argument("--host", help="short hostname of the Owner's Mac mini (not the SSH alias)")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("preflight").add_argument("phase", choices="abcde", nargs="?")

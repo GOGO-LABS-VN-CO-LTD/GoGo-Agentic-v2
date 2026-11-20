@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { createServer, request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Duplex, PassThrough } from 'node:stream';
 import { text } from 'node:stream/consumers';
 import { test } from 'node:test';
@@ -128,4 +132,43 @@ void test('Gate 0 bootstrap uses distinct generated credentials and retains only
   assert.equal(form.get('password'), principal.password);
   assert.equal(create?.auth, 'Bearer ' + config.token);
   assert.match(create.body, /"name":"gate0-[a-f0-9]+"/);
+});
+
+void test('Gate 0 CLI saves bootstrap credentials only to a private file and redacts failures', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'gate0-client-'));
+  try {
+    const output = join(directory, 'principal.json');
+    const paths = { '/api/v1/datasets': schema('application/json', 'name') };
+    // Stub the child process fetch before loading the real CLI. No sockets are opened.
+    const stub = `globalThis.fetch = async url => {
+      const pathname = new URL(url).pathname;
+      if (pathname === '/openapi.json') return Response.json({ paths: ${JSON.stringify(paths)} });
+      if (pathname === '/api/v1/auth/login') return Response.json({ access_token: ${JSON.stringify(config.token)} });
+      return Response.json({ id: ${JSON.stringify(datasetId)} });
+    };`;
+    const cli = fileURLToPath(new URL('../../tools/gate0-cognee.ts', import.meta.url));
+    const args = ['--no-warnings', '--import', 'data:text/javascript,' + encodeURIComponent(stub), cli];
+    const created = spawnSync(process.execPath, [...args, 'bootstrap', output], { encoding: 'utf8' });
+    assert.equal(created.status, 0);
+    assert.equal(created.stdout + created.stderr, '');
+    assert.equal(statSync(output).mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(readFileSync(output, 'utf8')), config);
+
+    const existing = spawnSync(process.execPath, [...args, 'bootstrap', output], { encoding: 'utf8' });
+    const malformed = spawnSync(process.execPath, [...args, 'search'], { input: config.token, encoding: 'utf8' });
+    for (const result of [existing, malformed]) {
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
+      assert.equal(result.stderr.trim(), 'Cognee request or contract check failed');
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+void test('Gate 0 sampler and teardown regressions pass without host or Docker access', () => {
+  const suite = fileURLToPath(new URL('../../deploy/cognee/gate0_test.py', import.meta.url));
+  const result = spawnSync('python3', ['-IB', suite], { encoding: 'utf8' });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
 });

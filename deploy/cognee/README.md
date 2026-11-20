@@ -72,8 +72,10 @@ All six nonempty files are required for a passing suite.
    tuần tự. **e** lặp workload d khi PostgreSQL và Temporal server cùng
    chạy với Cognee. e dùng cùng image/phiên bản schema với integration
    fixture, nhưng đo tải đồng tồn tại thay vì chạy BR-02, BR-07 và BR-10.
-   Các dependency chỉ dùng network nội bộ. File principal tạm là
-   dữ liệu riêng tư, được cấp cho client qua stdin và xóa khi teardown.
+   Các dependency chỉ dùng network nội bộ. Bootstrap ghi principal vào
+   file quyền `0600` trong thư mục riêng quyền `0700` nằm cạnh thư mục
+   evidence. Các lệnh ingest và search đọc credential qua stdin. Teardown
+   xóa file và thư mục riêng, kể cả khi Docker báo lỗi cleanup.
 6. Sau e hoặc khi bị chặn, kiểm tra cleanup và tạo báo cáo. Đối chiếu
    lịch CI để ghi thời gian bị ảnh hưởng, ID job và điều kiện runner
    khi ký. Một run bị chặn không được tính là đạt. Giữ bằng chứng và dùng
@@ -106,22 +108,25 @@ gate phase a
 gate report > "$gate_run/report.md"
 ```
 
-`preflight` mặc định kiểm tra b, hoặc nhận phase cụ thể. Nó chỉ kiểm tra
-điều kiện chạy. Nếu nó chặn trước b, ghi nguyên dòng `BLOCKED` vào hồ sơ
-cửa sổ và giữ báo cáo ở trạng thái chưa hoàn tất. Các lệnh `phase` kiểm
-lại preflight, ghi nguyên nhân vào bằng chứng và dọn project nếu run đang
-sở hữu project. Nếu phiên SSH rớt hoặc cleanup lỗi, chạy lại
-`gate cleanup` từ cùng checkout và run directory. Cleanup dùng
-`docker compose -p gogo-brain down --volumes --remove-orphans` với các
-Compose file của run. Volume model ngoài Compose, các project khác,
-Colima và runner nằm ngoài phạm vi dọn. S‑9 khi SSH không tới được mini
-do Owner ghi từ phía gọi, vì lúc đó tool trên mini chưa khởi chạy.
+`preflight` mặc định kiểm tra b và cũng nhận phase cụ thể. Nếu nó chặn
+trước b, ghi nguyên dòng `BLOCKED` vào hồ sơ cửa sổ và giữ báo cáo ở
+trạng thái chưa hoàn tất. Khi run đang sở hữu project, lỗi preflight hoặc
+lỗi trong phase dẫn đến teardown trước khi thử ghi bằng chứng `BLOCKED`.
+Nếu phiên SSH rớt hoặc cleanup lỗi, chạy lại `gate cleanup` với cùng run
+directory trên mini. Cleanup kiểm tra cả label Compose project và label
+run ID ngay trước khi xóa từng container, network và data volume của run.
+Network và data volume có tên riêng theo run ID. Volume model ngoài Compose
+được giữ lại. S‑9 khi SSH không tới được mini do Owner ghi từ phía gọi,
+vì lúc đó tool trên mini chưa khởi chạy.
 
 ### Bằng chứng để ký
 
 Mỗi phase ghi JSONL với thời điểm UTC và mẫu 5 giây của `vm_stat`,
 `memory_pressure -Q`, `sysctl vm.swapusage`, `iostat -d`, `docker stats`
-và `free -m` trong guest. Peak host RSS là tổng RSS của tiến trình
+và `free -m` trong guest. Mẫu đầu mỗi phase đặt mốc iostat. Các mẫu sau
+ghi số lượt truyền và MB đọc/ghi của từng ổ đĩa trong khoảng 5 giây.
+Sau readiness, mọi mẫu b–e yêu cầu container Cognee của run đang chạy.
+Peak host RSS là tổng RSS của tiến trình
 macOS, có thể tính lặp trang chia sẻ. Host CPU là tổng `ps %CPU` theo
 đơn vị 100% mỗi core. Cognee RSS là `anon` từ cgroup v2 và CPU lấy từ
 Docker stats. Host bytes written là chênh lệch counter **Bytes (Write)**

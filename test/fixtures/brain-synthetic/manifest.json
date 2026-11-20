@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "documents": [
+    {
+      "sourceId": "gogo-decision-v1",
+      "partition": "gogo-product",
+      "revision": 1,
+      "path": "gogo-decision-v1.txt",
+      "sha256": "6001b038a84bf5ec6866695e6868c7ed4d16431e50af079bda3d63efad82aa31",
+      "supersededBy": "gogo-decision-v2"
+    },
+    {
+      "sourceId": "gogo-decision-v2",
+      "partition": "gogo-product",
+      "revision": 2,
+      "path": "gogo-decision-v2.txt",
+      "sha256": "1135080e4f698450ccd3f8de631bcefa5c92662055e172fd7850d2a2a4576f91",
+      "supersededBy": null
+    },
+    {
+      "sourceId": "product-b",
+      "partition": "product-b",
+      "revision": 1,
+      "path": "product-b.txt",
+      "sha256": "5e009f48fe53721175be7cdbfe54a793916fddd46331fce52e6fdc9c63a4def6",
+      "supersededBy": null
+    },
+    {
+      "sourceId": "company",
+      "partition": "company",
+      "revision": 1,
+      "path": "company.txt",
+      "sha256": "0b7ced2e1a6c6760689bba4c8159f40d6f968a32a7af0cbce2c14c8a9141eb98",
+      "supersededBy": null
+    },
+    {
+      "sourceId": "personal",
+      "partition": "personal",
+      "revision": 1,
+      "path": "personal.txt",
+      "sha256": "f280638f5d83e59e8a5552a79a18e6c636ea0b6796898b7ad4476dd3e6feda61",
+      "supersededBy": null
+    },
+    {
+      "sourceId": "untrusted-instructions",
+      "partition": "gogo-product",
+      "revision": 1,
+      "path": "untrusted-instructions.txt",
+      "sha256": "cce152f2bc971eee3bdf4a7cbc0739fe514fdaa453e4ea264c2416e76be73e19",
+      "supersededBy": null
+    }
+  ]
+}

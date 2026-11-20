@@ -1,0 +1,92 @@
+name: brain-real
+
+on:
+  schedule:
+    - cron: '15 21 * * *'
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Full commit SHA at the selected ref
+        required: true
+        type: string
+      operation:
+        description: Validate Compose, run the real suite, or clean up the test project
+        required: true
+        default: validate
+        type: choice
+        options: [validate, real, cleanup]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: brain-real
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    if: github.event_name == 'workflow_dispatch' || vars.BRAIN_REAL_GATE0 == 'approved'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      operation: ${{ steps.candidate.outputs.operation }}
+    steps:
+      - name: Verify selected candidate
+        id: candidate
+        env:
+          DISPATCH_SHA: ${{ inputs.candidate_sha }}
+          REQUESTED_OPERATION: ${{ inputs.operation }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            operation=real
+          else
+            [[ "$DISPATCH_SHA" == "$GITHUB_SHA" ]] || { echo "::error::Select the ref with the requested SHA."; exit 1; }
+            operation="$REQUESTED_OPERATION"
+          fi
+          case "$operation" in
+            validate|real|cleanup) echo "operation=$operation" >> "$GITHUB_OUTPUT";;
+            *) exit 1;;
+          esac
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Validate test-only Compose project
+        run: docker compose -f deploy/cognee/compose.yml config --quiet
+      - name: Require recorded Gate 0 and real suite before allocating the Mac mini
+        if: steps.candidate.outputs.operation == 'real'
+        env:
+          GATE0: ${{ vars.BRAIN_REAL_GATE0 }}
+        run: |
+          if [[ "$GATE0" != approved || ! -f deploy/cognee/run-real.sh ]]; then
+            echo 'BLOCKED: Gate 0 approval or the real test driver is missing.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+  brain-real:
+    needs: preflight
+    if: needs.preflight.outputs.operation == 'real' || needs.preflight.outputs.operation == 'cleanup'
+    runs-on:
+      group: gogo-pool
+      labels: [self-hosted, macOS, ARM64, gogo-shared]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        id: checkout
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Run the pinned Cognee suite against synthetic fixtures
+        if: needs.preflight.outputs.operation == 'real'
+        timeout-minutes: 27
+        run: bash deploy/cognee/run-real.sh
+      - name: Remove the Cognee test project and its disposable data
+        if: always() && steps.checkout.outcome == 'success'
+        run: docker compose -f deploy/cognee/compose.yml down --volumes --timeout 10
+      - uses: actions/upload-artifact@v4
+        if: always() && needs.preflight.outputs.operation == 'real'
+        with:
+          name: brain-real-${{ github.sha }}
+          path: brain-real-evidence/
+          if-no-files-found: warn
+          retention-days: 14

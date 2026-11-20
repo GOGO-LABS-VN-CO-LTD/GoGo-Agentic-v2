@@ -1,0 +1,53 @@
+# Test-only R03 service for the Mac mini. Gate 0 qualifies the initial limits.
+name: gogo-brain
+services:
+  cognee:
+    image: cognee/cognee:1.6.10@sha256:b000b272e7216d55e8e961b1badf8961d9f978d5d84b20e69a7757bac21d6906
+    pull_policy: never
+    restart: "no"
+    environment:
+      ENV: production
+      DEBUG: "false"
+      ENABLE_BACKEND_ACCESS_CONTROL: "true"
+      REQUIRE_AUTHENTICATION: "true"
+      HASH_API_KEY: "true"
+      TELEMETRY_DISABLED: "1"
+      CORS_ALLOWED_ORIGINS: ""
+      ALLOW_CYPHER_QUERY: "false"
+      ALLOW_DATABASE_INGESTION: "false"
+      ACCEPT_LOCAL_FILE_PATH: "false"
+      GRAPH_EXTRACTOR: gliner_demo
+      AUTO_FEEDBACK: "false"
+      COGNEE_LOG_FILE: "false"
+      HF_HOME: /models
+      HF_HUB_OFFLINE: "1"
+      DATASET_QUEUE_MAX_CONCURRENT: "1"
+      DATABASE_MAX_LRU_CACHE_SIZE: "2"
+      GLINER_INFERENCE_THREADS: "2"
+      EMBEDDING_BATCH_SIZE: "8"
+    volumes:
+      - data:/cognee-storage
+      - models:/models:ro
+    networks: [brain-net]
+    cpus: 2
+    mem_limit: 3g
+    memswap_limit: 3g
+    pids_limit: 512
+    oom_score_adj: 500
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  brain-net:
+    internal: true
+
+volumes:
+  data: {}
+  models:
+    external: true
+    name: gogo-brain_models

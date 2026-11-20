@@ -36,7 +36,8 @@ import { FileDenialJournal, Recovery } from '../../src/persistence/journal.ts';
 import type { Denial } from '../../src/persistence/journal.ts';
 import { Effects } from '../../src/persistence/effects.ts';
 import { critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
-import { critiqueEvidenceReader, PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
+import { critiqueEntryKey, critiqueEvidenceReader, PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
+import { attestCritique } from '../../src/planning/critique-attestation.ts';
 import { challenger, clearCritique, confirmedCritique, fixtureAuthor, fixtureReview, independentCritique, seedPlanCritique } from '../fixtures/critique.ts';
 import { assembleCandidates, revalidateCandidateEvidence } from '../../src/planning/candidates.ts';
 import { appendUsage } from '../../src/persistence/usage.ts';
@@ -1881,7 +1882,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       requirements: { acceptance: [], contracts: [] }, evidence: sources,
       readAuthor: (_context: unknown, item: { plan: PlanVersion }) => Promise.resolve(fixtureAuthor(item.plan)),
     };
-    const critic = (objecting = true) => new PlanCritic(new PostgresCritiqueLedger(broker, admin), api, {
+    const critic = (objecting = true) => new PlanCritic(new PostgresCritiqueLedger(broker, new ConnectionBroker(admin, journal, true)), api, {
       run: (_context, request) => {
         const output = clearCritique(request);
         if (!objecting) return Promise.resolve(confirmedCritique(request));
@@ -1969,6 +1970,109 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await assert.rejects(broker.run(contexts.gogo, control, sql => sql.query(`INSERT INTO v2.plan_critique_entries
       (scope_id,goal_id,plan_id,plan_digest,entry_id,body) VALUES ($1,$2,$3,$4,'closure:forged',$5)`,
     [scopeKey(gogo), target.goalId, draftPath.planId, planDigest(draft), { kind: 'owner_debt' }])), { code: '42501' });
+  });
+
+  await t.test('G3P-R01 critique attestation commits with its authorization or not at all', async t2 => {
+    const attestBroker = new ConnectionBroker(admin, journal, true);
+    const ledger = new PostgresCritiqueLedger(broker, attestBroker);
+    const draftFor = async (key: string) => {
+      const { path: target } = await seedOutboxGoal('g3p-r01-' + key);
+      const draftPath = { ...target, planId: 'g3p-r01-' + key + '-plan' };
+      const draft = { ...plan, path: draftPath, tasks: plan.tasks.map(task => ({ ...task, path: { ...task.path, ...draftPath } })) };
+      const [schedule, verdict] = independentCritique(draft);
+      return { target, draft, schedule: schedule!, verdict: verdict! };
+    };
+    const rows = (goalId: string) => withConnection(admin, sql => sql.query(
+      `SELECT e.entry_id, e.xmin::text AS entry_xmin, d.xmin::text AS draft_xmin
+         FROM v2.plan_critique_entries e LEFT JOIN v2.plan_critique_drafts d USING (scope_id,goal_id,plan_id,plan_digest)
+        WHERE e.goal_id=$1 ORDER BY e.entry_id`, [goalId]));
+
+    await t2.test('R01-a the attest backend dying while its insert waits leaves no attested row', async () => {
+      const { target, draft, schedule } = await draftFor('terminated');
+      const holder = await admin.connect();
+      try {
+        await holder.query('BEGIN');
+        await holder.query('LOCK TABLE v2.plan_critique_entries IN SHARE ROW EXCLUSIVE MODE');
+        const pending = ledger.append(contexts.worker, draft, schedule, attestCritique(contexts.worker, draft, schedule));
+        let victim: number | undefined;
+        for (let attempt = 0; attempt < 200 && victim === undefined; attempt += 1) {
+          const waiting = await withConnection(admin, sql => sql.query(`SELECT pid FROM pg_stat_activity
+            WHERE wait_event_type = 'Lock' AND query LIKE '%attest_plan_critique%' AND pid <> pg_backend_pid()`));
+          victim = waiting.rows[0]?.pid as number | undefined;
+          if (victim === undefined) await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        assert.ok(victim, 'append must be waiting on the critique table lock inside its own transaction');
+        await withConnection(admin, sql => sql.query('SELECT pg_terminate_backend($1)', [victim]));
+        await assert.rejects(pending);
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        holder.release();
+      }
+      assert.equal((await rows(target.goalId)).rowCount, 0);
+    });
+
+    await t2.test('R01-b draft and entry commit in one transaction', async () => {
+      const { target, draft, schedule } = await draftFor('one-commit');
+      await ledger.append(contexts.worker, draft, schedule, attestCritique(contexts.worker, draft, schedule));
+      const saved = await rows(target.goalId);
+      assert.deepEqual(saved.rows.map(row => row.entry_id), [critiqueEntryKey(schedule)]);
+      assert.equal(saved.rows[0]!.entry_xmin, saved.rows[0]!.draft_xmin);
+    });
+
+    await t2.test('R01-d the provisioning role can no longer write critique rows directly', async () => {
+      const { target, draft, schedule } = await draftFor('direct');
+      await assert.rejects(provision(admin, sql => sql.query(`INSERT INTO v2.plan_critique_entries
+        (scope_id,goal_id,plan_id,plan_digest,entry_id,body,attested) VALUES ($1,$2,$3,$4,'schedule',$5,true)`,
+      [scopeKey(gogo), target.goalId, draft.path.planId, planDigest(draft), schedule]).then(() => undefined)), { code: '42501' });
+      await assert.rejects(provision(admin, sql => sql.query(`INSERT INTO v2.plan_critique_drafts
+        (scope_id,goal_id,plan_id,plan_digest,body,canonical_bytes) VALUES ($1,$2,$3,$4,$5,$6)`,
+      [scopeKey(gogo), target.goalId, draft.path.planId, planDigest(draft), draft, planBytes(draft)]).then(() => undefined)), { code: '42501' });
+    });
+
+    await t2.test('R01-e the attest function refuses unbound, mismatched and app-role callers', async () => {
+      const { target, draft, schedule } = await draftFor('function');
+      const args = [scopeKey(gogo), target.goalId, draft.path.planId, planDigest(draft), 'schedule', schedule, draft, planBytes(draft), null];
+      const call = 'SELECT v2.attest_plan_critique($1,$2,$3,$4,$5,$6,$7,$8,$9)';
+      await assert.rejects(broker.run(contexts.worker, control, sql => sql.query(call, args)), { code: '42501' });
+      await assert.rejects(provision(admin, sql => sql.query(call, args).then(() => undefined)), /critique_scope_unavailable/);
+      await assert.rejects(attestBroker.run(contexts.worker, control, async sql => {
+        await sql.query('SET LOCAL ROLE v2_provision');
+        await sql.query(call, [...args.slice(0, 4), 'closure:forged', ...args.slice(5)]);
+      }), /critique_attestation_binding_mismatch/);
+      const debt = { kind: 'owner_debt', findingId: 'forged', actor: contexts.gogo.principal.subject, decisionId: 'forged',
+        authorization: { grantId: 'missing', revision: 1, revokeEpoch: 0 } };
+      await assert.rejects(attestBroker.run(contexts.gogo, control, async sql => {
+        await sql.query('SET LOCAL ROLE v2_provision');
+        await sql.query(call, [...args.slice(0, 4), 'owner-choice:forged', debt, null, null, {
+          scope: scopeKey(gogo), grantId: 'missing', revision: 1, revokeEpoch: 0, actorId: contexts.gogo.principal.subject.actorId,
+          principalId: contexts.gogo.principal.subject.principalId, resourceKind: 'goal', resourceId: target.goalId,
+          action: 'decide', purpose: 'command', capabilityId: 'missing', policyVersion: '1',
+        }]);
+      }), /current_owner_required/);
+      assert.equal((await rows(target.goalId)).rowCount, 0);
+    });
+
+    await t2.test('R01-f concurrent appends for one entry key leave exactly one row', async () => {
+      const { target, draft, schedule } = await draftFor('concurrent');
+      const other = { ...schedule, skillDigest: 'f'.repeat(64) };
+      const results = await Promise.allSettled([
+        ledger.append(contexts.worker, draft, schedule, attestCritique(contexts.worker, draft, schedule)),
+        ledger.append(contexts.worker, draft, other, attestCritique(contexts.worker, draft, other)),
+      ]);
+      assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+      const rejected = results.find(result => result.status === 'rejected');
+      assert.match(String((rejected as PromiseRejectedResult).reason), /critique_entry_conflict/);
+      assert.equal((await rows(target.goalId)).rowCount, 1);
+    });
+
+    await t2.test('R01-g replay is idempotent and a different body under the same key conflicts', async () => {
+      const { target, draft, schedule } = await draftFor('replay');
+      await ledger.append(contexts.worker, draft, schedule, attestCritique(contexts.worker, draft, schedule));
+      await ledger.append(contexts.worker, draft, schedule, attestCritique(contexts.worker, draft, schedule));
+      const other = { ...schedule, skillDigest: 'e'.repeat(64) };
+      await assert.rejects(ledger.append(contexts.worker, draft, other, attestCritique(contexts.worker, draft, other)), /critique_entry_conflict/);
+      assert.equal((await rows(target.goalId)).rowCount, 1);
+    });
   });
 
   await t.test('V2-009 critique ledger is append-only and denies cross-product reads', async () => {
@@ -2151,7 +2255,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await worker.project();
     const { root, home, slots } = await launcherEnvironment(t);
     const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0), { critique: true });
-    const critic = new PlanCritic(new PostgresCritiqueLedger(broker, admin), worker.collector, {
+    const critic = new PlanCritic(new PostgresCritiqueLedger(broker, new ConnectionBroker(admin, journal, true)), worker.collector, {
       run: () => assert.fail('runtime must use the configured #43 launch'), queueAndNotify: () => assert.fail('runtime must use the outbox'),
     }, () => assert.fail('no disposition is needed'));
     const readback = { candidate: { plan: replacement, canonicalBytes: planBytes(replacement), digest: planDigest(replacement) },

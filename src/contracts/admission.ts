@@ -99,7 +99,8 @@ function requireApproval(
     live.owner, plan.approvalCapabilityId, taskId);
 }
 
-export function requireEffect(context: TenantContext, input: unknown, actualArguments: unknown, authorityInput: unknown, prePlanReadOnly = false): ActionIntent {
+export function requireEffect(context: TenantContext, input: unknown, actualArguments: unknown, authorityInput: unknown,
+  prePlanReadOnly = false, verifiedBaseRevision?: string): ActionIntent {
   const authority = EffectAuthoritySchema.parse(authorityInput);
   const intent = ActionIntentSchema.parse(input);
   const { live, approval, execution, lease, registeredTool, isolation } = authority;
@@ -115,7 +116,7 @@ export function requireEffect(context: TenantContext, input: unknown, actualArgu
   if (!prePlanReadOnly) requireApproval(context, authority, approval, null, intent.planDigest);
   const task = plan.tasks.find(task => task.path.taskId === intent.path.taskId);
   const requested = intent.approvedAction;
-  if (!task || task.baseRevision !== authority.currentRepositoryRevision || task.repositoryId !== isolation.repositoryId
+  if (!task || (verifiedBaseRevision ?? task.baseRevision) !== authority.currentRepositoryRevision || task.repositoryId !== isolation.repositoryId
       || requested.argumentsDigest !== canonicalDigest(actualArguments) || !task.allowedActions.some(action =>
     sameCapability(action.capability, requested.capability) && sameGrant(action.grant, requested.grant)
     && action.argumentsDigest === requested.argumentsDigest

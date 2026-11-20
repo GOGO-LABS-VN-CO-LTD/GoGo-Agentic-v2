@@ -5,6 +5,7 @@ import {
 } from './scope.ts';
 import { CapabilitySchema, GrantRefSchema, ToolBindingSchema } from './expansion.ts';
 import type { EvidenceRef } from './scope.ts';
+import { ReplanRecordSchema } from './replan.ts';
 
 export const canonicalizationVersion = z.literal(1);
 export const runtimeDigestVersion = z.union([z.literal(1), z.literal(2)]);
@@ -66,6 +67,7 @@ export const PlanContractBindingSchema = z.strictObject({
 });
 const PlanMetadataSchema = z.strictObject({
   parent: PlanParentSchema.nullable(), author: z.strictObject({ subject: SubjectSchema, servedModel: ModelIdentitySchema }),
+  replan: ReplanRecordSchema.optional(),
   interpretation: text.trim().min(1), estimate: PlanEstimateSchema, runtimeDigestVersion,
   assumptions: z.array(AssumptionSchema).max(32), ownerQuestions: z.array(QuestionSchema).max(32),
   riskNotes: z.array(text.trim().min(1)).max(32), provenance: EvidenceManifestSchema,
@@ -186,7 +188,7 @@ const replanBase = {
   version, decisionId: id, path: PlanPathSchema, beforeDigest: digest, scopeEpoch: revision,
   expectedRevision: revision, affectedTaskIds: z.array(id).max(128),
   evidence: z.array(EvidenceRefSchema).min(1).max(128),
-  previousApprovalId: id, findingIds: z.array(id).max(128),
+  previousApprovalId: id.nullable(), findingIds: z.array(id).max(128),
 };
 export const ReplanDecisionSchema = z.discriminatedUnion('impact', [
   z.strictObject({ ...replanBase, impact: z.literal('neutral'), reason: z.literal('outside_paths_and_contracts'),

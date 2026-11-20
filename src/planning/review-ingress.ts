@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { canonicalDigest, planDigest } from '../contracts/digests.ts';
 import { QuestionSchema } from '../contracts/domain.ts';
+import type { ReplanEvidence } from '../contracts/replan.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext, TelegramAddress } from '../contracts/identity.ts';
 import { deny, digest, GoalPathSchema, id, ProductSchema, sameScope, sameSubject } from '../contracts/scope.ts';
@@ -9,9 +10,12 @@ import type { GoalPath } from '../contracts/scope.ts';
 import { deliverNext, goalKey, loadPlan, lockGoal, readGoalOwner } from '../persistence/commands.ts';
 import type { Command, CommandAuthority } from '../persistence/commands.ts';
 import type { ConnectionBroker } from '../persistence/postgres.ts';
+import { pendingTriggers, replanEscalated } from '../persistence/replan.ts';
 import type { GoalIngress } from '../temporal/ingress.ts';
 import { readPlanCritique } from './critique-ledger.ts';
 import { ReviewResponse, ReviewTicket, ReviewToken, reviewFacts, sameResponse } from './owner-review.ts';
+import { REPLAN_BUDGET } from './replan.ts';
+import { ReplanEvidenceSchema } from '../contracts/replan.ts';
 
 const access = { purpose: 'command', action: 'read' } as const;
 const callbackData = z.string().max(64).transform((value, ctx) => {
@@ -45,7 +49,15 @@ type Card = {
   buttons: Array<{ label: string; callbackData: string; kind: ReviewResponse['kind']; optionId?: string | undefined }>;
 };
 export type ReviewMessage = { kind: 'review'; card: Card }
-  | { kind: 'decision'; decision: ReviewResponse['kind']; receiptId: string };
+  | { kind: 'decision'; decision: ReviewResponse['kind']; receiptId: string }
+  | { kind: 'replan'; summary: string; evidence: ReplanEvidence['source'][]; successorDigest: string | null };
+
+const triggerLabels: Record<ReplanEvidence['kind'], string> = {
+  failed_verification: 'Verification failed', rejected_approval: 'The Owner rejected the plan',
+  owner_constraint: 'The Owner supplied a new constraint', scope_change: 'The Owner changed the scope',
+  invalidated_evidence: 'Planning evidence became invalid', invalidated_grant: 'A grant became invalid',
+  base_movement: 'The repository base moved',
+};
 
 export class OwnerReview {
   constructor(private readonly broker: ConnectionBroker, private readonly ingress: Pick<GoalIngress, 'submit'>,
@@ -72,7 +84,10 @@ export class OwnerReview {
       const prior = lineage && (await loadPlan(sql, context, path, head, lineage.planId)).plan;
       if (prior && planDigest(prior) !== lineage?.digest) return deny('plan_digest_mismatch');
       const { schedule, verdicts } = await readPlanCritique(sql, plan);
-      return { phase, revision: head.revision, scopeEpoch: head.scope_epoch, plan: {
+      const escalated = await replanEscalated(sql, path);
+      const triggers = await pendingTriggers(sql, plan.path);
+      return { phase, revision: head.revision, scopeEpoch: head.scope_epoch,
+        replan: { escalated, triggers, report: plan.planning.replan ?? null }, plan: {
         path: plan.path, revision: plan.revision, digest: planDigest(plan), manifestDigest: schedule?.manifestDigest ?? null,
         facts: reviewFacts(goal, plan, prior, verdicts.toSorted((a, b) => a.slot.localeCompare(b.slot)).map(entry => entry.critique)),
       } };
@@ -147,6 +162,34 @@ export class OwnerReview {
     await this.#requireOwner(context, path);
     const address = context.telegram ?? deny('review_topic_mismatch');
     return deliverNext(this.broker, context, path, async event => {
+      const replan = await this.broker.run(context, access, async sql => {
+        const goal = await readGoalOwner(sql, path);
+        if (!sameSubject(goal.owner, context.principal.subject)) return deny('goal_owner_required');
+        const keys = [...goalKey(path)];
+        const { rows } = await sql.query(`SELECT body,escalated FROM v2.replan_triggers
+          WHERE (scope_id,goal_id,sequence)=($1,$2,$3) ORDER BY trigger_digest`, [...keys, event.sequence]);
+        if (rows.length) return { triggers: rows.map(row => ReplanEvidenceSchema.parse(row.body)),
+          escalated: rows.some(row => row.escalated === true), successorDigest: null };
+        if (event.kind !== 'replan') return null;
+        const decision = (await sql.query(`SELECT body FROM v2.replan_decisions WHERE (scope_id,goal_id,decision_id)=($1,$2,$3)`,
+          [...keys, event.reference.evidenceId])).rows[0];
+        if (!decision || canonicalDigest(decision.body) !== event.reference.digest) return null;
+        const report = z.object({ replacementDigest: digest, triggerDigests: z.array(digest) }).safeParse(decision.body);
+        if (!report.success) return null;
+        const saved = await sql.query(`SELECT body FROM v2.replan_triggers
+          WHERE (scope_id,goal_id)=($1,$2) AND trigger_digest=ANY($3::text[]) AND plan_id=$4 ORDER BY sequence,trigger_digest`,
+        [...keys, report.data.triggerDigests, z.object({ path: z.object({ planId: id }) }).parse(decision.body).path.planId]);
+        return { triggers: saved.rows.map(row => ReplanEvidenceSchema.parse(row.body)),
+          escalated: false, successorDigest: report.data.replacementDigest };
+      });
+      if (replan) {
+        const reasons = [...new Set(replan.triggers.map(trigger => triggerLabels[trigger.kind]))].join('. ');
+        const next = replan.escalated ? `The replan limit of ${REPLAN_BUDGET} was reached. Owner action is required.`
+          : replan.successorDigest ? 'The successor needs fresh Owner approval.' : 'Admission is closed while the change is assessed.';
+        await gateway.send(address, event.eventId, { kind: 'replan', summary: `${reasons}. ${next}`,
+          evidence: replan.triggers.map(trigger => trigger.source), successorDigest: replan.successorDigest });
+        if (!replan.successorDigest) return;
+      }
       const row = await this.broker.run(context, access, async sql => (await sql.query(`SELECT r.body AS ticket, s.body AS response
         FROM v2.owner_reviews r LEFT JOIN v2.owner_review_responses s USING (scope_id,goal_id,review_id)
         WHERE (r.scope_id,r.goal_id)=($1,$2) AND (r.sequence=$3 OR s.sequence=$3)`,

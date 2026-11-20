@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { verifiedBase } from './replan.ts';
 import { requireEffect, EffectAuthoritySchema } from '../contracts/admission.ts';
 import type { EffectAuthority } from '../contracts/admission.ts';
 import { ActionIntentSchema, AgentExecutionSchema, ApprovalSchema, DeliveryAttemptSchema, LeaseSchema,
@@ -126,7 +127,9 @@ export class Effects {
       if (typeof pending.lease_id === 'string') await this.#lockLease(sql, attempt, pending.lease_id);
       const latest = await this.#reconcilable(sql, attempt);
       if (latest.status === null) await this.#receipt(sql, attempt, 'dispatched', { kind: 'response_lost' }, 1);
-      return this.#receipt(sql, attempt, 'unknown', observation, 2);
+      if (latest.status === 'quarantined' && observation.kind === 'ambiguous') return 'quarantined';
+      return this.#receipt(sql, attempt, latest.status === 'quarantined' ? 'quarantined' : 'unknown', observation,
+        latest.receipt_sequence ? Number(latest.receipt_sequence) + 1 : 2);
     });
   }
 
@@ -170,7 +173,7 @@ export class Effects {
   async #reconcilable(sql: Sql, attempt: DeliveryAttempt) {
     const latest = await this.#latest(sql, attempt);
     if (latest?.attempt_id !== attempt.deliveryAttemptId || canonicalDigest(latest.body) !== canonicalDigest(attempt)
-        || (latest.status !== null && latest.status !== 'unknown')) return deny('effect_reconciliation_required');
+        || (latest.status !== null && latest.status !== 'unknown' && latest.status !== 'quarantined')) return deny('effect_reconciliation_required');
     return latest;
   }
 
@@ -194,9 +197,9 @@ export class Effects {
 
   async #latest(sql: Sql, attempt: DeliveryAttempt) {
     const result = await sql.query(`SELECT a.attempt_id, a.sequence, a.body, a.lease_id, a.lease_epoch, a.started_at,
-      r.status, r.evidence_id, r.evidence_revision, r.evidence_digest
+      r.status, r.sequence AS receipt_sequence, r.evidence_id, r.evidence_revision, r.evidence_digest
       FROM v2.delivery_attempts a LEFT JOIN LATERAL (
-        SELECT status,evidence_id,evidence_revision,evidence_digest FROM v2.effect_receipts r
+        SELECT status,sequence,evidence_id,evidence_revision,evidence_digest FROM v2.effect_receipts r
         WHERE (r.scope_id,r.goal_id,r.plan_id,r.task_id,r.run_id,r.action_id,r.attempt_id) =
           (a.scope_id,a.goal_id,a.plan_id,a.task_id,a.run_id,a.action_id,a.attempt_id)
         ORDER BY r.sequence DESC LIMIT 1
@@ -209,6 +212,8 @@ export class Effects {
   async #authorize(sql: Sql, context: TenantContext, intent: ActionIntent, attempt: DeliveryAttempt,
     args: unknown, state: { head: EffectReadout['head']; plan: PlanState; prePlan: boolean }, prior: Record<string, unknown> | undefined) {
     const keys = attemptKey(attempt).slice(0, 6);
+    if ((await sql.query(`SELECT 1 FROM v2.task_fences WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)`,
+      keys.slice(0, 4))).rowCount) return deny('superseded_task_fenced');
     const row = (await sql.query(`SELECT i.body AS intent,i.invocation_id,e.body AS execution,l.body AS lease,b.body AS isolation,
       l.epoch AS lease_epoch,l.state AS lease_state,l.expires_at AS lease_expiry
       FROM v2.action_intents i JOIN v2.executions e USING (scope_id,goal_id,plan_id,task_id,run_id)
@@ -282,7 +287,8 @@ export class Effects {
       grants: { ...facts.grants, now }, live, approval, taskApproval, recordedIntent: checkedIntent, execution, lease, isolation,
       registeredTool, admissionOpen: state.head.admission_open, budgetReserved: true,
     });
-    requireEffect(context, intent, args, authority, reasoning?.prePlan === true);
+    const refresh = state.prePlan ? undefined : await verifiedBase(sql, intent.path, intent.path.taskId);
+    requireEffect(context, intent, args, authority, reasoning?.prePlan === true, refresh);
     if (!state.prePlan) await requirePlanCritique(sql, live.plan);
     const findGrant = (id: string) => authority.grants.grants.find(g => g.grantId === id);
     await assertControlGrant(sql, findGrant(intent.approvedAction.grant.grantId));
@@ -298,8 +304,8 @@ export class Effects {
 
   #receipt(sql: Sql, attempt: DeliveryAttempt, current: 'dispatched', observation: DispatchObservation,
     sequence: 1, token?: EffectFenceToken): Promise<'confirmed' | 'unknown'>;
-  #receipt(sql: Sql, attempt: DeliveryAttempt, current: 'unknown', observation: Observation, sequence: 2): Promise<string>;
-  async #receipt(sql: Sql, attempt: DeliveryAttempt, current: 'dispatched' | 'unknown', observation: Observation,
+  #receipt(sql: Sql, attempt: DeliveryAttempt, current: 'unknown' | 'quarantined', observation: Observation, sequence: number): Promise<string>;
+  async #receipt(sql: Sql, attempt: DeliveryAttempt, current: 'dispatched' | 'unknown' | 'quarantined', observation: Observation,
     sequence: number, token?: EffectFenceToken) {
     const status = transitionAction(current, observation);
     const receipt = 'receipt' in observation ? observation.receipt : {

@@ -8,9 +8,10 @@ permissions:
 jobs:
   v2:
     # Owner 2026-11-21: V2 CI no longer uses the Mac mini runners; the job runs
-    # on Blacksmith like the integration shards. PROVISIONAL: timeout and
-    # forecast are replaced with per-SHA observations at G1.
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    # on Sengi like GoGo-CMS (a fresh Ubuntu 24.04 x64 VM per job, Docker
+    # available; labels sengi-basic-<vCPU>-ubuntu-2404). PROVISIONAL: timeout
+    # and forecast are replaced with per-SHA observations at G1.
+    runs-on: sengi-basic-4-ubuntu-2404
     timeout-minutes: 20
     permissions:
       actions: read
@@ -56,7 +57,9 @@ jobs:
       matrix:
         suite: [postgres, temporal, launcher]
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master'
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    # Owner 2026-11-21: move one shard to Sengi to cut Blacksmith minutes; the
+    # Temporal suite is the longest (~8 min), so it runs on Sengi.
+    runs-on: ${{ matrix.suite == 'temporal' && 'sengi-basic-4-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2604' }}
     timeout-minutes: 20
     permissions:
       actions: read

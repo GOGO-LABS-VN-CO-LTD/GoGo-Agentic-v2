@@ -1,0 +1,722 @@
+"""Run the Owner's Gate 0 observation locally on the Mac mini."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import signal
+import subprocess
+import sys
+from threading import Event
+from time import monotonic
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+PROJECT = "gogo-brain"
+CONTEXT = "colima"
+DOCKER = ["docker", "--context", CONTEXT]
+GUEST = ["colima", "ssh", "--", "sudo", "-n", "sh", "-c"]
+COMPOSE = DOCKER + ["compose", "-p", PROJECT, "--env-file", "/dev/null",
+                    "-f", str(HERE / "compose.yml")]
+MiB = 1024**2
+GiB = 1024**3
+STOP = Event()
+
+
+class Blocked(Exception):
+    """Contains only an operator-safe rule and reason."""
+
+
+def utc():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def run(args, label, *, timeout=4, data=None, binary=False, workload=False):
+    if workload and STOP.is_set():
+        raise Blocked("Observation interrupted")
+    try:
+        with subprocess.Popen(args, cwd=ROOT, stdin=subprocess.PIPE if data is not None
+                              else subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, start_new_session=True) as process:
+            deadline = monotonic() + timeout
+            try:
+                while True:
+                    if (workload and STOP.is_set()) or monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(args, timeout)
+                    try:
+                        out, _ = process.communicate(data, timeout=min(.2, deadline - monotonic()))
+                        break
+                    except subprocess.TimeoutExpired:
+                        # communicate retains its input buffer after a polling timeout.
+                        data = None
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.communicate()
+                raise Blocked(label + ": timed out or interrupted") from None
+            if process.returncode:
+                if process.returncode == 7 and re.fullmatch(rb"(?:\d+\n)*S-7 \d+\n", out):
+                    elapsed = out.splitlines()[-1].split()[1].decode()
+                    raise Blocked(f"S-7 Cognee request exceeded its deadline ({elapsed} ms)")
+                raise Blocked(label + ": command failed")
+    except OSError:
+        raise Blocked(label + ": command unavailable") from None
+    return out if binary else out.decode()
+
+
+def save(path, value):
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(value, indent=2) + "\n")
+    temp.replace(path)
+
+
+def load(path):
+    return json.loads(path.read_text())
+
+
+def host_check(expected):
+    if sys.platform != "darwin":
+        raise Blocked("S-9 Gate 0 must run on the Owner's Mac mini")
+    host = run(["hostname", "-s"], "S-9 host identity").strip()
+    model = run(["sysctl", "-n", "hw.model"], "S-9 host model").strip()
+    if host != expected or not model.startswith("Macmini"):
+        raise Blocked("S-9 host does not match the expected Mac mini")
+    if run(["git", "status", "--porcelain", "--untracked-files=normal"], "checkout status").strip():
+        raise Blocked("Use a clean checkout at the reviewed SHA")
+    return host
+
+
+def workers():
+    # Read executable names only. Runner command lines can contain credentials.
+    processes = run(["ps", "-axo", "comm="], "S-1/S-2 runner process check")
+    return sum(Path(line.strip()).name == "Runner.Worker" for line in processes.splitlines())
+
+
+def runner_rule(count, phase, initial):
+    if phase == "a":
+        if count != 2:
+            raise Blocked(f"Baseline requires two ordinary CI workers throughout; observed {count}")
+    elif count:
+        rule = "S-1" if initial else "S-2"
+        raise Blocked(f"{rule} CI has priority: observed {count} Runner.Worker process(es)")
+
+
+def docker_ready():
+    run(["colima", "status"], "S-9 Colima is not running")
+    endpoint = run(["docker", "context", "inspect", CONTEXT, "--format",
+                    "{{.Endpoints.docker.Host}}"], "S-9 Colima Docker context").strip()
+    if not endpoint.startswith("unix://") or not endpoint.endswith("/.colima/default/docker.sock"):
+        raise Blocked("S-9 Docker context does not point at the local default Colima socket")
+    root = run(DOCKER + ["info", "--format", "{{.DockerRootDir}} {{.OSType}} {{.CgroupVersion}}"],
+               "S-9 Colima Docker daemon").strip()
+    if root != "/var/lib/docker linux 2":
+        raise Blocked("S-9 expected Linux Colima with /var/lib/docker and cgroup v2")
+
+
+def project_ids():
+    return run(DOCKER + ["ps", "-aq", "--filter", "label=com.docker.compose.project=" + PROJECT],
+               "S-9 project inventory").split()
+
+
+def no_project():
+    volumes = run(DOCKER + ["volume", "ls", "-q", "--filter", "label=com.docker.compose.project=" + PROJECT],
+                  "S-9 project volume inventory").split()
+    networks = run(DOCKER + ["network", "ls", "-q", "--filter", "label=com.docker.compose.project=" + PROJECT],
+                   "S-9 project network inventory").split()
+    if project_ids() or volumes or networks:
+        raise Blocked("gogo-brain is already present; resolve ownership before Gate 0")
+
+
+def image_pin(path, pattern):
+    match = re.search(pattern, path.read_text(), re.MULTILINE)
+    if not match:
+        raise Blocked("Image pin missing from repository")
+    return match[1]
+
+
+def pins():
+    return {
+        "cognee": image_pin(HERE / "compose.yml", r"^    image: (\S+@sha256:[a-f0-9]{64})$"),
+        # Use the existing pinned Node 22.22.2 Alpine runtime; no JS build or install.
+        "node": image_pin(ROOT / "test/reasoning/images.test.ts", r"NODE_BASE=(node:\S+@sha256:[a-f0-9]{64})'"),
+        "postgres": image_pin(ROOT / "test/integration/pg-fixture.ts", r"PGVECTOR_IMAGE = '(\S+@sha256:[a-f0-9]{64})'"),
+        "temporal": image_pin(ROOT / "src/temporal/topology.ts", r"TEMPORAL_SERVER_IMAGE = '(\S+@sha256:[a-f0-9]{64})'"),
+        "temporal-schema": image_pin(ROOT / "src/temporal/topology.ts", r"TEMPORAL_SCHEMA_IMAGE = '(\S+@sha256:[a-f0-9]{64})'"),
+    }
+
+
+def image_sizes(images):
+    sizes = {}
+    for name, ref in images.items():
+        output = run(DOCKER + ["image", "inspect", "--format", "{{.Os}}/{{.Architecture}} {{.Size}}", ref],
+                     f"Missing locally pinned {name} image")
+        platform, size = output.split()
+        if platform != "linux/arm64" or int(size) <= 0:
+            raise Blocked(f"Pinned {name} image is not a local Linux arm64 image")
+        sizes[name] = int(size)
+    return sizes
+
+
+def model_cache():
+    mount = run(DOCKER + ["volume", "inspect", "--format", "{{.Mountpoint}}", PROJECT + "_models"],
+                "Model cache volume missing").strip()
+    if mount != "/var/lib/docker/volumes/gogo-brain_models/_data":
+        raise Blocked("Unexpected model cache mountpoint")
+    models = run(GUEST + [
+        "find -L /var/lib/docker/volumes/gogo-brain_models/_data -type f -size +0c -print"
+    ], "Cannot inspect local model cache")
+    for model, pattern in {
+        "GLiNER": r"(?im)^.*gliner[^\n]*/[^\n]*(?:\.safetensors|pytorch_model\.bin)$",
+        "fastembed bge-small-en-v1.5": r"(?im)^.*bge-small-en-v1[._-]5[^\n]*/[^\n]*\.onnx$",
+    }.items():
+        if not re.search(pattern, models):
+            raise Blocked(f"Local {model} model weights missing")
+    return int(run(GUEST + [f"du -sk {mount}"], "Model cache disk usage").split()[0]) * 1024
+
+
+def swap_bytes(raw):
+    value, unit = re.search(r"\bused\s*=\s*([\d.]+)([KMGT])", raw).groups()
+    return round(float(value) * 1024 ** ("KMGT".index(unit) + 1))
+
+
+def disk_writes():
+    # macOS iostat -d combines reads and writes. IOKit keeps a separate write counter.
+    devices = plistlib.loads(run(
+        ["ioreg", "-a", "-r", "-d", "1", "-c", "IOBlockStorageDriver"], "Host write counters", binary=True))
+    counters = {str(item["IORegistryEntryID"]): item["Statistics"]["Bytes (Write)"]
+                for item in devices if "Bytes (Write)" in item.get("Statistics", {})}
+    if not counters or not all(isinstance(count, int) for count in counters.values()):
+        raise Blocked("No usable host write counters")
+    return counters
+
+
+def footprint(image_size, models_size):
+    ids = run(DOCKER + ["ps", "-aq", "--filter", "label=com.docker.compose.project=" + PROJECT,
+                       "--filter", "label=com.docker.compose.service=cognee"], "S-8 Cognee inventory").split()
+    if not ids:
+        return {}
+    if len(ids) != 1:
+        raise Blocked("Unexpected number of Cognee containers")
+    output = run(DOCKER + ["inspect", "--size", "--format",
+                          "{{.State.Status}} {{.State.OOMKilled}} {{.State.Pid}} {{.SizeRw}} {{.LogPath}} "
+                          "{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} "
+                          "{{len .HostConfig.PortBindings}} {{len .NetworkSettings.Networks}} "
+                          "{{if index .NetworkSettings.Networks \"gogo-brain_brain-net\"}}internal{{end}}",
+                          ids[0]], "S-8 Cognee state").split()
+    status, oom = output[:2]
+    if oom == "true":
+        raise Blocked("S-8 Cognee container was OOM-killed")
+    if status in ("exited", "dead"):
+        raise Blocked("Cognee container exited")
+    if status != "running":
+        return {}
+    pid, writable, logs, cpu, memory, swap, ports, networks, network = output[2:]
+    if (cpu, memory, swap, ports, networks, network) != (
+            "2000000000", str(3 * GiB), str(3 * GiB), "0", "1", "internal"):
+        raise Blocked("Cognee runtime limits or network attachments differ from the approved Compose service")
+    if run(DOCKER + ["network", "inspect", "--format", "{{.Internal}}", "gogo-brain_brain-net"],
+           "Cognee internal network check").strip() != "true":
+        raise Blocked("Cognee network is not internal")
+    if not pid.isdigit() or not writable.isdigit() or not re.fullmatch(r"/var/lib/docker/containers/[0-9a-f]+/[0-9a-f]+-json.log", logs):
+        raise Blocked("Cognee container metrics unavailable")
+    raw = run(GUEST + [
+        f'cg=$(cut -d: -f3 /proc/{pid}/cgroup) && '
+        'awk \'$1=="anon" {print $2}\' "/sys/fs/cgroup$cg/memory.stat" && '
+        'du -sk /var/lib/docker/volumes/gogo-brain_data/_data && '
+        f'du -sk {logs}*'
+    ], "Cognee cgroup RSS and disk footprint")
+    lines = raw.splitlines()
+    return {
+        "cognee_id": ids[0],
+        "cognee_rss_bytes": int(lines[0]),
+        "cognee_disk_bytes": image_size + models_size + int(writable) + sum(
+            int(line.split()[0]) * 1024 for line in lines[1:]),
+    }
+
+
+def limits(sample, baseline_swap):
+    if sample["host_disk_free_bytes"] < 40 * GiB or sample["guest_disk_free_bytes"] < 8 * GiB:
+        raise Blocked("S-3 disk free below minimum: "
+                      f"host {sample['host_disk_free_bytes'] / GiB:.2f} GiB (min 40), "
+                      f"Colima {sample['guest_disk_free_bytes'] / GiB:.2f} GiB (min 8)")
+    swap = sample["swap_bytes"]
+    if swap > 512 * MiB or swap - baseline_swap > 256 * MiB:
+        raise Blocked(f"S-4 swap used {swap / MiB:.2f} MiB (max 512), "
+                      f"run growth {(swap - baseline_swap) / MiB:+.2f} MiB (max +256)")
+    if sample["host_mem_free_pct"] < 25:
+        raise Blocked(f"S-5 host memory free {sample['host_mem_free_pct']}% (min 25%)")
+    psi = sample["guest_mem_psi_avg60"]
+    if psi > 10:
+        raise Blocked(f"S-6 guest memory PSI some avg60 {psi} (max 10)")
+    if sample.get("cognee_disk_bytes", 0) > 10 * GiB:
+        raise Blocked("Disk cap: Cognee image, volumes, writable layer and logs exceed 10 GiB")
+
+
+def snapshot(pool, sample, phase, initial, baseline_swap=None, budget=None):
+    commands = {
+        "vm_stat": ["vm_stat"],
+        "memory_pressure": ["memory_pressure", "-Q"],
+        "swap": ["sysctl", "vm.swapusage"],
+        "iostat": ["iostat", "-d", "-I", "-c", "1"],
+        "docker_stats": DOCKER + ["stats", "--no-stream", "--no-trunc", "--format",
+                                  "{{.ID}} {{.CPUPerc}} {{.MemUsage}} {{.MemPerc}} {{.BlockIO}} {{.PIDs}}"],
+        "guest": GUEST + ["free -m && df -Pk /var/lib/docker | tail -n 1 && cat /proc/pressure/memory"],
+        "host_ps": ["ps", "-axo", "rss=,pcpu=,comm="],
+        "host_df": ["df", "-Pk", "/System/Volumes/Data"],
+    }
+    future = {key: pool.submit(run, cmd, "S-9 sample " + key) for key, cmd in commands.items()}
+    sample["utc"] = utc()
+    counts = pool.submit(disk_writes)
+    cognee = pool.submit(footprint, *budget) if budget else None
+    for key, task in future.items():
+        sample[key] = task.result()
+    # Persist aggregate host values only, no runner arguments or process names.
+    processes = [line.split(maxsplit=2) for line in sample.pop("host_ps").splitlines()]
+    sample["host_rss_bytes"] = sum(int(row[0]) for row in processes) * 1024
+    sample["host_cpu_pct"] = round(sum(float(row[1]) for row in processes), 2)
+    sample["runner_workers"] = sum(Path(row[2]).name == "Runner.Worker" for row in processes)
+    sample["host_write_counters"] = counts.result()
+    sample["swap_bytes"] = swap_bytes(sample["swap"])
+    sample["host_disk_free_bytes"] = int(sample["host_df"].splitlines()[1].split()[3]) * 1024
+    pressure = re.search(r"System-wide memory free percentage:\s*(\d+)%", sample["memory_pressure"])
+    sample["host_mem_free_pct"] = int(pressure[1])
+    disk = next(line for line in sample["guest"].splitlines() if re.search(r"\s\d+%\s", line))
+    sample["guest_disk_free_bytes"] = int(disk.split()[3]) * 1024
+    sample["guest_mem_psi_avg60"] = float(re.search(r"^some .*?\bavg60=([\d.]+)", sample["guest"], re.M)[1])
+    runner_rule(sample["runner_workers"], phase, initial)
+    limits(sample, sample["swap_bytes"] if baseline_swap is None else baseline_swap)
+    if cognee:
+        details = cognee.result()
+        if not details and phase in "cde":
+            raise Blocked("Cognee container is missing or stopped")
+        sample.update(details)
+        container = sample.pop("cognee_id", None)
+        for line in sample["docker_stats"].splitlines():
+            fields = line.split()
+            if container and fields and fields[0] == container:
+                sample["cognee_cpu_pct"] = float(fields[1].removesuffix("%"))
+        limits(sample, sample["swap_bytes"] if baseline_swap is None else baseline_swap)
+
+
+def phase_e_file(directory, images):
+    # Same pins, database plugin, schema versions and service limits as the integration fixture.
+    database = "postgres"
+    password = "gate0-fixture"  # Disposable, internal-network database only.
+    stores = {}
+    migrations = []
+    for key, schema in (("primary", "temporal"), ("visibility", "visibility")):
+        name = "gate0_" + key
+        stores[key] = {"sql": {"pluginName": "postgres12", "databaseName": name,
+                              "connectAddr": "postgres:5432", "connectProtocol": "tcp",
+                              "user": database, "password": password, "maxConns": 4, "maxIdleConns": 2}}
+        migrations.append(f"temporal-sql-tool --ep postgres -p 5432 -u postgres --pw {password} "
+                          f"--plugin postgres12 --db {name}")
+    config = {
+        "log": {"level": "warn"},
+        "persistence": {"defaultStore": "primary", "visibilityStore": "visibility",
+                        "numHistoryShards": 1, "datastores": stores},
+        "global": {"membership": {"broadcastAddress": "127.0.0.1", "maxJoinDuration": "30s"}},
+        "services": {key: {"rpc": {"grpcPort": port, "membershipPort": port - 300, "bindOnIP": "0.0.0.0"}}
+                     for key, port in (("frontend", 7233), ("history", 7234), ("matching", 7235), ("worker", 7239))},
+        "clusterMetadata": {"enableGlobalNamespace": False, "failoverVersionIncrement": 10,
+                            "masterClusterName": "active", "currentClusterName": "active",
+                            "clusterInformation": {"active": {"enabled": True, "initialFailoverVersion": 1,
+                                                              "rpcName": "frontend", "rpcAddress": "127.0.0.1:7233"}}},
+        "dcRedirectionPolicy": {"policy": "noop"},
+        "publicClient": {"hostPort": "127.0.0.1:7233"},
+        "dynamicConfigClient": {"filepath": "/etc/temporal/config/gate0-dynamic.yaml", "pollInterval": "30s"},
+    }
+    setup = []
+    for command, schema in zip(migrations, ("temporal", "visibility")):
+        setup += [command + " create-database", command + " setup-schema -v 0.0",
+                  command + f" update-schema -d /etc/temporal/schema/postgresql/v12/{schema}/versioned"]
+    unit = {"pull_policy": "never", "restart": "no", "networks": ["brain-net"],
+            "cpus": 1, "mem_limit": "1g", "memswap_limit": "1g"}
+    file = directory / "phase-e.json"
+    save(file, {
+        "services": {
+            "postgres": {**unit, "image": images["postgres"],
+                         "environment": {"POSTGRES_PASSWORD": password},
+                         "healthcheck": {"test": ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", database],
+                                         "interval": "2s", "timeout": "2s", "retries": 30}},
+            "temporal-schema": {**unit, "image": images["temporal-schema"], "entrypoint": ["/bin/sh", "-ec"],
+                                "command": ["\n".join(setup)],
+                                "depends_on": {"postgres": {"condition": "service_healthy"}}},
+            "temporal": {**unit, "image": images["temporal"], "entrypoint": ["temporal-server"],
+                         "command": ["--root", "/etc/temporal", "--env", "gate0", "start"],
+                         "environment": {"GOMEMLIMIT": "750MiB", "GOMAXPROCS": "1"},
+                         "configs": [{"source": "temporal", "target": "/etc/temporal/config/gate0.yaml"},
+                                     {"source": "dynamic", "target": "/etc/temporal/config/gate0-dynamic.yaml"}],
+                         "depends_on": {"temporal-schema": {"condition": "service_completed_successfully"}}},
+        },
+        "configs": {
+            "temporal": {"content": json.dumps(config)},
+            "dynamic": {"content": "{}"},
+        },
+    })
+    return file
+
+
+def compose_for(directory):
+    extra = directory / "phase-e.json"
+    return COMPOSE + (["-f", str(extra)] if extra.exists() else [])
+
+
+def cleanup(directory):
+    if not (directory / "owns-project").exists():
+        return
+    # A disposable Node client has the same project label. Remove it before
+    # the network, even if its attached host CLI was interrupted.
+    run(compose_for(directory) + ["down", "--volumes", "--remove-orphans", "--timeout", "2"],
+        "Scoped cleanup failed", timeout=40)
+    no_project()
+    (directory / "owns-project").unlink()
+    (directory / "phase-e.json").unlink(missing_ok=True)
+
+
+def client(images, operation, config=None, timeout=15):
+    args = DOCKER + ["run", "--rm", "-i", "--pull=never",
+                    "--label", "com.docker.compose.project=gogo-brain",
+                    "--label", "com.docker.compose.service=gate0-client",
+                    "--network", "gogo-brain_brain-net", "--read-only", "--cap-drop", "ALL",
+                    "--security-opt", "no-new-privileges", "--cpus", "0.25",
+                    "--memory", "128m", "--memory-swap", "128m", "--log-driver", "none",
+                    "--mount", f"type=bind,src={ROOT / 'tools/gate0-cognee.ts'},dst=/gate0.mts,readonly",
+                    "--mount", f"type=bind,src={ROOT / 'test/fixtures/brain-synthetic'},dst=/fixtures,readonly",
+                    images["node"], "node", "--experimental-strip-types", "/gate0.mts", operation]
+    return run(args, "Cognee " + operation, timeout=timeout, data=config, workload=True)
+
+
+def wait_ready(check, label, seconds=120):
+    until = monotonic() + seconds
+    while not STOP.is_set() and monotonic() < until:
+        try:
+            check()
+            return
+        except Blocked:
+            STOP.wait(1)
+    raise Blocked(label)
+
+
+def work(phase, directory, images):
+    config = directory / "principal.json"
+    if phase == "a":
+        STOP.wait(30)
+        return {}
+    if phase == "b":
+        start = monotonic()
+        run(COMPOSE + ["up", "-d", "--pull", "never", "--no-build", "cognee"],
+            "Cognee cold start", timeout=120, workload=True)
+        wait_ready(lambda: client(images, "ready", timeout=12),
+                   "Cognee did not become healthy with authentication enforced")
+        cold_ms = round((monotonic() - start) * 1000)
+        STOP.wait(30)
+        return {"cold_start_ms": cold_ms}
+    if phase == "c":
+        value = client(images, "bootstrap").encode()
+        config.write_bytes(value)
+        return {"ingestion_ms": int(client(images, "ingest", value, timeout=625))}
+    if phase == "e":
+        extra = phase_e_file(directory, images)
+        run(COMPOSE + ["-f", str(extra), "up", "-d", "--pull", "never", "--no-build", "temporal"],
+            "Phase e test dependency startup", timeout=120, workload=True)
+        def temporal_ready():
+            run(compose_for(directory) + ["run", "--rm", "--no-deps", "--pull", "never",
+                                         "--entrypoint", "temporal", "temporal-schema",
+                                         "operator", "cluster", "health", "--address", "temporal:7233"],
+                "Temporal health", timeout=10, workload=True)
+        wait_ready(temporal_ready, "Temporal did not become ready")
+    times = [int(line) for line in client(images, "search", config.read_bytes(), timeout=525).splitlines()]
+    if len(times) != 100:
+        raise Blocked("Expected exactly 100 successful searches")
+    return {"searches": len(times), "max_search_ms": max(times)}
+
+
+def host_bytes_written(samples):
+    if len(samples) < 2:
+        return None
+    first = samples[0]["host_write_counters"]
+    end = samples[-1]["host_write_counters"]
+    if first.keys() != end.keys() or any(end[key] < first[key] for key in first):
+        raise Blocked("Host write counters changed devices or reset")
+    return sum(end[key] - first[key] for key in first)
+
+
+def summary(samples, metrics):
+    result = dict(metrics)
+    for key in ("host_rss_bytes", "host_cpu_pct", "cognee_rss_bytes", "cognee_cpu_pct",
+                "cognee_disk_bytes", "runner_workers", "swap_bytes", "guest_mem_psi_avg60"):
+        result["peak_" + key] = max((sample[key] for sample in samples if key in sample), default=None)
+    for key in ("host_disk_free_bytes", "guest_disk_free_bytes", "host_mem_free_pct"):
+        result["min_" + key] = min((sample[key] for sample in samples if key in sample), default=None)
+    if len(samples) >= 2:
+        start = samples[0]["swap_bytes"]
+        result.update(swap_delta_bytes=samples[-1]["swap_bytes"] - start,
+                      peak_swap_growth_bytes=max(sample["swap_bytes"] - start for sample in samples),
+                      host_bytes_written=host_bytes_written(samples))
+    return result
+
+
+def observe(phase, directory, sizes, models, meta):
+    samples = []
+    metrics = {}
+    baseline = meta.get("resource_baseline_swap_bytes")
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        job = None
+        try:
+            tick = monotonic()
+            while True:
+                if STOP.is_set():
+                    raise Blocked("Observation interrupted")
+                sample = {}
+                try:
+                    snapshot(pool, sample, phase, not samples, baseline,
+                             (sizes["cognee"], models) if phase != "a" else None)
+                    if baseline is None:
+                        baseline = sample["swap_bytes"]
+                    if monotonic() >= tick + 5:
+                        raise Blocked("S-9 sampling could not sustain the five-second cadence")
+                    if STOP.is_set():
+                        raise Blocked("Observation interrupted")
+                finally:
+                    with (directory / f"{phase}.jsonl").open("a") as evidence:
+                        evidence.write(json.dumps(sample) + "\n")
+                samples.append(sample)
+                if job is None:
+                    if phase == "b":
+                        meta["resource_baseline_swap_bytes"] = sample["swap_bytes"]
+                        save(directory / "run.json", meta)
+                        (directory / "owns-project").touch()
+                    job = pool.submit(work, phase, directory, meta["pins"])
+                elif job.done():
+                    metrics = job.result()
+                    result = summary(samples, metrics)
+                    if phase != "a" and any(result[key] is None for key in
+                                            ("peak_cognee_rss_bytes", "peak_cognee_cpu_pct", "peak_cognee_disk_bytes")):
+                        raise Blocked("Missing Cognee CPU, RSS or footprint samples")
+                    return result
+                tick += 5
+                if monotonic() >= tick:
+                    raise Blocked("S-9 sampling could not sustain the five-second cadence")
+                while not STOP.is_set() and monotonic() < tick:
+                    if job.done():
+                        # Surface workload failure immediately. A successful workload
+                        # still gets the next scheduled sample as its end measurement.
+                        job.result()
+                        STOP.wait(max(0, tick - monotonic()))
+                        break
+                    STOP.wait(min(.2, max(0, tick - monotonic())))
+        except BaseException:
+            STOP.set()
+            if job is not None:
+                # The worker observes STOP and reaps its local commands before teardown.
+                try:
+                    job.result()
+                except Exception:
+                    pass
+            save(directory / f"{phase}-partial.json", summary(samples, metrics))
+            raise
+
+
+def preflight(phase, meta, sizes=None, models=None):
+    runner_rule(workers(), phase, True)
+    docker_ready()
+    with ThreadPoolExecutor(max_workers=9) as pool:
+        sample = {}
+        snapshot(pool, sample, phase, True, meta.get("resource_baseline_swap_bytes"),
+                 (sizes["cognee"], models) if sizes is not None else None)
+    return sample
+
+
+COLUMNS = {
+    "peak_host_rss_bytes": "Host RSS (B)", "peak_host_cpu_pct": "Host CPU (% core)",
+    "peak_cognee_rss_bytes": "Cognee RSS (B)", "peak_cognee_cpu_pct": "Cognee CPU (% core)",
+    "swap_delta_bytes": "Swap Δ (B)", "peak_swap_growth_bytes": "Peak swap growth (B)",
+    "host_bytes_written": "Host written (B)", "peak_cognee_disk_bytes": "Cognee footprint (B)",
+    "ingestion_ms": "Ingestion (ms)", "cold_start_ms": "Cold start (ms)",
+    "searches": "Searches", "max_search_ms": "Max search (ms)",
+}
+
+STOP_COLUMNS = {
+    "peak_runner_workers": "Peak CI workers", "min_host_disk_free_bytes": "Min host free disk (B)",
+    "min_guest_disk_free_bytes": "Min Colima free disk (B)", "peak_swap_bytes": "Peak swap used (B)",
+    "min_host_mem_free_pct": "Min host memory free (%)", "peak_guest_mem_psi_avg60": "Peak Colima PSI avg60",
+}
+
+THRESHOLDS = [
+    ("CPU / RAM / disk", "Cognee ≤ 2 CPU / 3 GiB / 10 GiB"),
+    ("S-1 / S-2", "Zero CI workers before and during b–e"),
+    ("S-3", "Host ≥ 40 GiB, Colima ≥ 8 GiB free"),
+    ("S-4", "Swap used ≤ 512 MiB and run growth ≤ 256 MiB"),
+    ("S-5", "Host memory free ≥ 25%"),
+    ("S-6", "Colima memory PSI some avg60 ≤ 10"),
+    ("S-7", "Ingest ≤ 600 s, each search ≤ 5 s"),
+    ("S-8", "Zero Cognee OOM kills"),
+    ("S-9", "Owner Mac mini and Colima reachable, metrics available"),
+]
+
+
+def measurement_table(rows, columns):
+    print("| Phase | Status | " + " | ".join(columns.values()) + " |")
+    print("| --- " * (len(columns) + 2) + "|")
+    for phase, result in rows.items():
+        values = [result["metrics"].get(key) for key in columns]
+        cells = ["MEASURED " + str(value) if value is not None else "—" for value in values]
+        print(f"| {phase} | {result['status']} | " + " | ".join(cells) + " |")
+    print()
+
+
+def report(directory):
+    meta = load(directory / "run.json")
+    print("# Gate 0 Owner sign-off")
+    print()
+    print(f"Run **{meta['id']}**, host **{meta['host']}**, SHA **{meta['sha']}**.")
+    for name, ref in meta["pins"].items():
+        print(f"- {name} `{ref}`")
+    print()
+    print("MEASURED cells use the run, host, SHA and image digests above.")
+    print()
+    rows = {}
+    for phase in "abcde":
+        file = directory / f"{phase}.json"
+        rows[phase] = load(file) if file.exists() else {"status": "PENDING", "metrics": {}}
+    measurement_table(rows, COLUMNS)
+    measurement_table(rows, STOP_COLUMNS)
+    for phase, result in rows.items():
+        if result["status"] == "BLOCKED":
+            print(f"- Phase {phase} BLOCKED — {result['reason']}")
+    print()
+    print("| Limit / stop rule | Initial threshold | Measured margin / Owner decision |")
+    print("| --- | --- | --- |")
+    for rule, threshold in THRESHOLDS:
+        print(f"| {rule} | {threshold} | ___ |")
+    print()
+    complete = all(row["status"] == "MEASURED" for row in rows.values())
+    print("Evidence complete: " + ("yes" if complete else "no"))
+    print("Scoped cleanup verified: " + ("yes" if (directory / "cleanup.json").exists() else "no"))
+    print("CI interference / Owner / date (ICT): ___")
+
+
+def prepare_path(path):
+    directory = Path(path).resolve()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stat = directory.stat()
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", directory.name):
+        raise Blocked("Run ID must use letters, digits, dots, underscores or dashes")
+    if stat.st_mode & 0o077 or stat.st_uid != os.getuid():
+        raise Blocked("Run directory must be private (0700) and owned by the operator")
+    return directory
+
+
+def execute(args):
+    directory = Path(args.run).resolve()
+    if args.command == "report":
+        report(directory)
+        return
+    host = host_check(args.host)
+    directory = prepare_path(args.run)
+    with open(directory / ".lock", "a") as lock, open(Path.home() / ".gogo-brain-gate0.lock", "a") as project_lock:
+        for handle in (project_lock, lock):
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Blocked("A Gate 0 command is already running") from None
+        if args.command == "cleanup":
+            (directory / "principal.json").unlink(missing_ok=True)
+            if (directory / "owns-project").exists():
+                docker_ready()
+                cleanup(directory)
+                save(directory / "cleanup.json", {"utc": utc()})
+            return
+        expected = {"id": directory.name, "host": host, "pins": pins(),
+                    "sha": run(["git", "rev-parse", "HEAD"], "Checkout SHA").strip()}
+        meta_path = directory / "run.json"
+        meta = load(meta_path) if meta_path.exists() else expected
+        if any(meta[key] != value for key, value in expected.items()):
+            raise Blocked("Run host, commit or pins have changed")
+        if args.command == "preflight":
+            phase = args.phase or "b"
+            preflight(phase, meta)
+            if phase in ("a", "b"):
+                no_project()
+            sizes = image_sizes(meta["pins"])
+            models = model_cache()
+            if sizes["cognee"] + models > 10 * GiB:
+                raise Blocked("Disk cap: Cognee image and models exceed 10 GiB")
+            preflight(phase, meta, sizes if phase in "cde" else None, models)
+            print(f"READY phase {phase}")
+            return
+        phase = args.phase
+        for index, letter in enumerate("abcde"):
+            if letter == phase:
+                if (directory / f"{letter}.jsonl").exists() or (directory / f"{letter}.json").exists():
+                    raise Blocked("This phase has already started; preserve its evidence")
+                break
+            earlier = directory / f"{letter}.json"
+            if not earlier.exists() or load(earlier)["status"] != "MEASURED":
+                raise Blocked(f"Phase {letter} must complete before {phase}")
+        if phase in "cde" and not (directory / "owns-project").exists():
+            raise Blocked("Gate 0 project is absent from this run")
+        save(meta_path, meta)
+        try:
+            preflight(phase, meta)
+            if phase in ("a", "b"):
+                no_project()
+            sizes = image_sizes(meta["pins"])
+            models = model_cache()
+            if sizes["cognee"] + models > 10 * GiB:
+                raise Blocked("Disk cap: Cognee image and models exceed 10 GiB")
+            result = observe(phase, directory, sizes, models, meta)
+            if phase == "e":
+                cleanup(directory)
+                (directory / "principal.json").unlink(missing_ok=True)
+                save(directory / "cleanup.json", {"utc": utc()})
+            save(directory / f"{phase}.json", {"status": "MEASURED", "metrics": result})
+            print(f"MEASURED phase {phase}")
+        except (Blocked, OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
+            reason = str(error) if isinstance(error, Blocked) else "Host measurement or metadata could not be read"
+            partial = directory / f"{phase}-partial.json"
+            save(directory / f"{phase}.json", {"status": "BLOCKED", "reason": reason,
+                                               "metrics": load(partial) if partial.exists() else {}})
+            (directory / "principal.json").unlink(missing_ok=True)
+            if (directory / "owns-project").exists():
+                try:
+                    cleanup(directory)
+                except Blocked as cleanup_error:
+                    raise Blocked(f"{reason}. {cleanup_error}; scoped cleanup needs attention") from None
+                save(directory / "cleanup.json", {"utc": utc()})
+            raise Blocked(reason) from None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run", required=True, help="private evidence directory (basename is the run ID)")
+    parser.add_argument("--host", help="short hostname of the Owner's Mac mini (not the SSH alias)")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("preflight").add_argument("phase", choices="abcde", nargs="?")
+    sub.add_parser("phase").add_argument("phase", choices="abcde")
+    sub.add_parser("report")
+    sub.add_parser("cleanup")
+    args = parser.parse_args()
+    if args.command != "report" and not args.host:
+        parser.error("--host is required for this command")
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, lambda *_: STOP.set())
+    try:
+        execute(args)
+    except Blocked as error:
+        print("BLOCKED: " + str(error), file=sys.stderr)
+        sys.exit(1)
+    except Exception:
+        print("BLOCKED: Gate 0 could not read or persist its operational state", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

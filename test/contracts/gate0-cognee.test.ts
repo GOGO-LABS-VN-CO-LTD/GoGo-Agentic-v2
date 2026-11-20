@@ -1,0 +1,131 @@
+import assert from 'node:assert/strict';
+import { createServer, request } from 'node:http';
+import { Duplex, PassThrough } from 'node:stream';
+import { text } from 'node:stream/consumers';
+import { test } from 'node:test';
+import type { TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { CogneeClient } from '../../tools/gate0-cognee.ts';
+
+const datasetId = '10000000-0000-4000-8000-000000000009';
+const config = { token: 'gate0-principal', datasetId };
+const root = fileURLToPath(new URL('../fixtures/brain-synthetic/', import.meta.url));
+const schema = (mime: string, ...fields: string[]) => ({
+  post: { requestBody: { content: { [mime]: { schema: {
+    properties: Object.fromEntries(fields.map(field => [field, {}])),
+  } } } } },
+});
+
+type Request = { path: string | undefined; method: string | undefined; auth: string | undefined; body: string };
+
+function fixture(t: TestContext, paths: object, reply: (req: Request) => [number, unknown]) {
+  const calls: Request[] = [];
+  const server = createServer((req, res) => {
+    void text(req).then(body => {
+      const call = { path: req.url, method: req.method, auth: req.headers.authorization, body };
+      const [status, value] = req.url === '/openapi.json' ? [200, { paths }] : reply(call);
+      calls.push(call);
+      res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
+    }).catch(() => res.destroy());
+  });
+  // Feed the local HTTP server a duplex pair instead of opening a TCP listener.
+  // Both sides still parse the serialized HTTP request and response, including multipart.
+  const transport: typeof fetch = async (input, init) => {
+    const outgoing = new globalThis.Request(input, init);
+    const destination = new URL(outgoing.url);
+    const body = Buffer.from(await outgoing.arrayBuffer());
+    const headers = Object.fromEntries(outgoing.headers);
+    headers['content-length'] = String(body.length);
+    headers.connection = 'close';
+    return new Promise<Response>((resolve, reject) => {
+      const upstream = new PassThrough();
+      const downstream = new PassThrough();
+      const peer = Duplex.from({ readable: upstream, writable: downstream });
+      const socket = Duplex.from({ readable: downstream, writable: upstream });
+      const destroy = () => { peer.destroy(); socket.destroy(); };
+      server.emit('connection', peer);
+      const client = request(destination, {
+        method: outgoing.method, headers, createConnection: () => socket, signal: outgoing.signal,
+      }, response => {
+        void text(response).then(result => resolve(new Response(result, { status: response.statusCode ?? 500 })))
+          .catch(reject).finally(destroy);
+      });
+      client.on('error', error => { destroy(); reject(error); });
+      client.end(body);
+    });
+  };
+  t.after(() => server.close());
+  return { calls, client: new CogneeClient('http://127.0.0.1', transport) };
+}
+
+const ingestPaths = {
+  '/api/v1/add': schema('multipart/form-data', 'data', 'datasetId'),
+  '/api/v1/cognify': schema('application/json', 'datasetIds', 'runInBackground'),
+};
+
+void test('Gate 0 upload verifies fixture digests and uses the same principal and UUID for add and cognify', async t => {
+  const { client, calls } = fixture(t, ingestPaths, req => req.path === '/api/v1/add'
+    ? [200, {}] : [200, [{ status: 'PipelineRunCompleted' }]]);
+  await client.ingest(config, root);
+  const [add, cognify] = calls.filter(call => call.method === 'POST');
+  assert.equal(add?.path, '/api/v1/add');
+  assert.equal(add.auth, 'Bearer gate0-principal');
+  assert.match(add.body, new RegExp('name="datasetId"\\r\\n\\r\\n' + datasetId));
+  assert.equal(Array.from(add.body.matchAll(/name="data"; filename="[^"]+"/g)).length, 6);
+  assert.doesNotMatch(add.body, /name="datasetName"/);
+  assert.equal(cognify?.path, '/api/v1/cognify');
+  assert.equal(cognify.auth, add.auth);
+  assert.deepEqual(JSON.parse(cognify.body), { datasetIds: [datasetId], runInBackground: false });
+});
+
+const searchPaths = { '/api/v1/search': schema('application/json', 'dataset_ids', 'search_type', 'query_text') };
+
+void test('Gate 0 sends exactly 100 CHUNKS searches with the configured UUID and bearer token', async t => {
+  const { client, calls } = fixture(t, searchPaths, () => [200, []]);
+  const timings: number[] = [];
+  await client.searches(config, ms => timings.push(ms));
+  const searches = calls.filter(call => call.path === '/api/v1/search');
+  assert.equal(timings.length, 100);
+  assert.equal(searches.length, 100);
+  for (const call of searches) {
+    assert.equal(call.auth, 'Bearer gate0-principal');
+    assert.deepEqual(JSON.parse(call.body), {
+      dataset_ids: [datasetId], search_type: 'CHUNKS', query_text: 'What is the latest GoGo decision?',
+    });
+  }
+});
+
+void test('Gate 0 fails closed on missing scope and makes no fallback search after HTTP denial', async t => {
+  const { client, calls } = fixture(t, searchPaths, () => [403, { detail: 'private' }]);
+  await assert.rejects(client.searches({ token: config.token, datasetId: 'name-only' }, () => {}), /dataset UUID/);
+  await assert.rejects(client.searches({ datasetId }, () => {}), /principal credential/);
+  assert.equal(calls.length, 0);
+  await assert.rejects(client.searches(config, () => {}), /HTTP 403/);
+  assert.equal(calls.filter(call => call.method === 'POST').length, 1);
+});
+
+void test('Gate 0 rejects a cognify acknowledgement without completion', async t => {
+  const { client } = fixture(t, ingestPaths, req => req.path === '/api/v1/add'
+    ? [200, {}] : [200, { status: 'started' }]);
+  await assert.rejects(client.ingest(config, root), /did not confirm completion/);
+});
+
+void test('Gate 0 bootstrap uses distinct generated credentials and retains only the scoped principal config', async t => {
+  const { client, calls } = fixture(t, {
+    '/api/v1/datasets': schema('application/json', 'name'),
+  }, req => {
+    if (req.path === '/api/v1/auth/register') return [201, {}];
+    if (req.path === '/api/v1/auth/login') return [200, { access_token: config.token }];
+    return [201, { id: datasetId }];
+  });
+  assert.deepEqual(await client.bootstrap(), config);
+  const [register, login, create] = calls.filter(call => call.method === 'POST');
+  const principal: unknown = JSON.parse(register?.body ?? '{}');
+  assert.ok(principal && typeof principal === 'object' && 'email' in principal && 'password' in principal);
+  assert.match(String(principal.email), /^gate0-[a-f0-9]+@example\.invalid$/);
+  const form = new URLSearchParams(login?.body);
+  assert.equal(form.get('username'), principal.email);
+  assert.equal(form.get('password'), principal.password);
+  assert.equal(create?.auth, 'Bearer ' + config.token);
+  assert.match(create.body, /"name":"gate0-[a-f0-9]+"/);
+});

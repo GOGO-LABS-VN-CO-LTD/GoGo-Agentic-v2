@@ -9,4 +9,4 @@ Production rewrite of GoGo-Agentic as a TypeScript multi-agent software-engineer
 
 The [foundation records](docs/README.md) cover the TypeScript workspace, offline V1 parity inputs and verification commands.
 
-CI verifies the same candidate SHA in `v2` and the parallel Blacksmith jobs `integration-postgres`, `integration-temporal` and `integration-launcher`.
+CI verifies the same candidate SHA in `v2` (Sengi) and the parallel jobs `integration-postgres`, `integration-launcher` (Blacksmith) and `integration-temporal` (Sengi).

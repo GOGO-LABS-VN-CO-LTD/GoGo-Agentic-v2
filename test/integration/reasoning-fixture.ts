@@ -12,7 +12,7 @@ import type { DockerLauncher } from '../../src/launcher/docker.ts';
 import type { ProviderSlots } from '../../src/launcher/slots.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import { Commands, goalKey, workflowKey } from '../../src/persistence/commands.ts';
-import type { Command } from '../../src/persistence/commands.ts';
+import type { Command, CommandAuthority } from '../../src/persistence/commands.ts';
 import type { ResolveEffect } from '../../src/persistence/effects.ts';
 import { scopeKey, scopeParts, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionBroker, ConnectionPool } from '../../src/persistence/postgres.ts';
@@ -26,7 +26,7 @@ import type { ReasoningAnchor, Snapshot } from '../../src/temporal/workflows/pro
 import { callback, critic, decisionAuthority, effectAuthority, epoch, evidence, grant, grantAuthority, hash,
   model, organization, owner, planAuthority, planningMetadata, session, tool, worker } from '../contracts/fixtures.ts';
 import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
-import { provision, storeGrant } from './pg-fixture.ts';
+import { fixtureDispatchCheck, provision, storeGrant } from './pg-fixture.ts';
 import { environmentId, fields, goalFor } from './temporal-fixture.ts';
 
 const early = '2026-01-01T00:00:00Z';
@@ -75,8 +75,10 @@ export async function seedReasoningScope(admin: ConnectionPool, scope: Product) 
 type FixtureScope = Awaited<ReturnType<typeof seedReasoningScope>>;
 
 export async function reasoningFixture(admin: ConnectionPool, broker: ConnectionBroker, bindings: FixtureScope, goalId: string,
-  { approved = false, wrongTool = false, critique = false, startSequence, orderState, window = `${goalId}-window` }:
-  { approved?: boolean; wrongTool?: boolean; critique?: boolean; startSequence?: number; orderState?: Snapshot; window?: string } = {}) {
+  { approved = false, wrongTool = false, critique = false, startSequence, orderState, window = `${goalId}-window`, reconcileAdmission }: {
+    approved?: boolean; wrongTool?: boolean; critique?: boolean; startSequence?: number; orderState?: Snapshot; window?: string;
+    reconcileAdmission?: CommandAuthority['reconcileAdmission'];
+  } = {}) {
   const { scope, ownerContext, workerContext } = bindings;
   const path = { scope, goalId };
   const keys = [...goalKey(path)];
@@ -130,6 +132,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     resolveReplan: () => Promise.reject(new Error('fixture replan unavailable')),
     bindAnswer: (_context, _path, control) => Promise.resolve(control.answer.evidenceId === evidence.evidenceId),
     reconcileLifecycle: (_context, _path, control) => Promise.resolve(control.evidence.evidenceId === evidence.evidenceId),
+    ...(reconcileAdmission ? { reconcileAdmission } : {}),
   });
   const collector = new ContextCollector(broker, { read: 'knowledge', export: 'knowledge' }, registeredEvidence([{
     binding: { path, evidence: input, origin: { kind: 'file', repositoryId: repo,
@@ -155,9 +158,11 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     }
   };
   const sequence = startSequence ?? (approved ? 5 : 2);
-  const start = { ...fields(path, 'start', sequence - 1), kind: 'goal_control',
-    control: { kind: approved ? 'start_approved_reasoning' : 'start_reasoning' } } as const;
+  const start: Command = { ...fields(path, 'start', sequence - 1), kind: 'goal_control',
+    control: approved ? { kind: 'start_approved_reasoning' } : { kind: 'start_reasoning', question: 'What does the proof establish?' } } as const;
   const create = { ...fields(path, 'create', 0), kind: 'create_goal', goal: goalFor(path) } as const;
+  const publish = { ...fields(path, 'plan', 1), kind: 'publish_plan', plan: envelope } as const;
+  const approve = { ...fields(path, 'approve', 2), kind: 'record_decision', callback: callbackAt(2) } as const;
 
   await provision(admin, async sql => {
     const k = [keys[0], brainId];
@@ -224,9 +229,9 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     await project();
     if (approved) {
       await seedPlanCritique(admin, ownerContext, envelope);
-      await commands.execute(ownerContext, { ...fields(path, 'plan', 1), kind: 'publish_plan', plan: envelope });
+      await commands.execute(ownerContext, publish);
       await project();
-      await commands.execute(ownerContext, { ...fields(path, 'approve', 2), kind: 'record_decision', callback: callbackAt(2) });
+      await commands.execute(ownerContext, approve);
       await project();
       assert.equal(await order.admit(anchor()), 'ok');
       await project();
@@ -256,8 +261,12 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
         requested: model, route: 'codex_cli', billingAccountId: 'fixture', reservedAt: instant },
     } });
   };
-  const run = async (reason: Awaited<ReturnType<typeof runtime>>, input = anchor()) =>
-    new MockActivityEnvironment().run(reasoningActivities(order, reason).reason, input);
+  const run = async (reason: Awaited<ReturnType<typeof runtime>>, input = anchor()) => {
+    const env = new MockActivityEnvironment();
+    const activities = reasoningActivities(order, reason, fixtureDispatchCheck(snapshot));
+    return input.turn ? env.run(activities.runRecoveryTurn, { ref: input.ref, cursor: input.cursor }, input.turn)
+      : env.run(activities.reason, input);
+  };
   const dbState = (attempt: string) => withConnection(admin, async sql => {
     const start = (await sql.query(`SELECT started_at IS NOT NULL AS started FROM v2.delivery_attempts
       WHERE scope_id=$1 AND goal_id=$2 AND attempt_id=$3`, [...keys, attempt])).rows[0]?.started;
@@ -266,7 +275,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     return { start, statuses };
   });
   return { path, scope, keys, ownerContext, workerContext, plan: envelope, sequence, window, input, collector, commands, store, order, snapshot,
-    create, start, anchor, begin, bindTurn, project, resolve, runtime, run, execute, appendPlanningUsage, dbState };
+    create, publish, approve, start, anchor, begin, bindTurn, project, resolve, runtime, run, execute, appendPlanningUsage, dbState };
 }
 
 export async function openWindow(admin: ConnectionPool, scope: Product, window: string, lane: 'g2' | 'g3' = 'g2') {

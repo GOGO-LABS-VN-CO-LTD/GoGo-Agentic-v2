@@ -1,4 +1,3 @@
-import { providerVerifiedModel } from './cli.ts';
 import { goalEdges } from '../temporal/workflows/goal-edges.ts';
 import { z } from 'zod';
 import {
@@ -6,12 +5,13 @@ import {
   GoalStateSchema, HandoffSchema, HandoffStateSchema, LeaseStateSchema, ReplanDecisionSchema, TaskStateSchema,
 } from './domain.ts';
 import type { Finding, Handoff, ReplanDecision } from './domain.ts';
+import { providerVerifiedModel } from './cli.ts';
 import { PlanAuthoritySchema, requireLivePlan } from './admission.ts';
 import { canonicalDigest, planDigest } from './digests.ts';
 import { CapabilitySchema, GrantRefSchema } from './expansion.ts';
 import { GrantAuthoritySchema, requireGrant } from './identity.ts';
 import type { TenantContext } from './identity.ts';
-import { deny, EvidenceRefSchema, id, ModelIdentitySchema, revision, samePlan, sameSubject, SubjectSchema, version } from './scope.ts';
+import { deny, EvidenceRefSchema, id, revision, samePlan, sameSubject, SubjectSchema, version } from './scope.ts';
 
 function rules<T extends string>(schema: z.ZodType<T>, edges: Record<T, readonly T[]>) {
   return (current: unknown, next: unknown): T => {
@@ -135,11 +135,11 @@ export function validateCritique(
 ): z.infer<typeof CritiqueSchema> {
   const live = PlanAuthoritySchema.parse(liveInput);
   const plan = requireLivePlan(context, live);
-  const authorServed = ModelIdentitySchema.parse(authorServedInput);
-  const reviewerServed = ModelIdentitySchema.parse(reviewerServedInput);
+  const authorServed = providerVerifiedModel(authorServedInput);
+  const reviewerServed = providerVerifiedModel(reviewerServedInput);
   const critique = CritiqueSchema.parse(input);
   const allowed = new Set(z.array(EvidenceRefSchema).max(512).parse(evidenceInput).map(canonicalDigest));
-  if (authorServed.family === reviewerServed.family || !sameSubject(critique.reviewer, context.principal.subject)
+  if (!authorServed || !reviewerServed || authorServed.family === reviewerServed.family || !sameSubject(critique.reviewer, context.principal.subject)
       || canonicalDigest(reviewerServed) !== canonicalDigest(critique.servedModel)
       || ![authorServed, reviewerServed].every(served =>
         plan.pinnedModels.some(pinned => canonicalDigest(pinned) === canonicalDigest(served)))

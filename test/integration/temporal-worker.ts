@@ -1,4 +1,11 @@
+import { z } from 'zod';
+import { LifecycleRecordSchema } from '../../src/contracts/lifecycle.ts';
+import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { goalKey, workflowKey } from '../../src/persistence/commands.ts';
+import { originalOwnerQuestion } from '../../src/reasoning/store.ts';
+import { buildReasoningPrompt } from '../../src/reasoning/prompt.ts';
 import { once } from 'node:events';
+import { setInterval } from 'node:timers';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { postgresPool } from '../../src/persistence/postgres.ts';
 import { controlActivities, reasoningActivities } from '../../src/temporal/activities.ts';
@@ -7,7 +14,8 @@ import { runGoalWorkers, workflowsPath } from '../../src/temporal/worker.ts';
 import { workflowQueues } from '../../src/temporal/wire.ts';
 import type { ControlActivities } from '../../src/temporal/workflows/protocol.ts';
 import { evidence, gogo } from '../contracts/fixtures.ts';
-import { dependencies, environmentId, markers, namespace, question, testEpoch, workerContext } from './temporal-fixture.ts';
+import { dependencies, environmentId, markers, namespace, pathFor, question, retryScope, retryWorkerContext,
+  testEpoch, workerContext } from './temporal-fixture.ts';
 
 const { FIXTURE_APP_DB, FIXTURE_TEMPORAL, FIXTURE_MODE, FIXTURE_BUILD } = process.env;
 if (!FIXTURE_APP_DB || !FIXTURE_TEMPORAL || !FIXTURE_BUILD) throw new Error('missing Temporal process configuration');
@@ -29,10 +37,16 @@ try {
 
 async function runFixture(connection: NativeConnection, buildId: string) {
   const { broker, commands } = dependencies(pool);
-  const order = new GoalOrder(broker, workerContext, gogo, commands);
-  const queues = workflowQueues(environmentId, gogo);
+  const reasoningOnly = FIXTURE_MODE === 'reasoning-only';
+  const scope = reasoningOnly ? retryScope : gogo;
+  const order = new GoalOrder(broker, reasoningOnly ? retryWorkerContext : workerContext, scope, commands);
+  const queues = workflowQueues(environmentId, scope);
   const activities = controlActivities(order);
   const commit: ControlActivities['commit'] = async step => {
+    if (FIXTURE_MODE === 'kill-after-commit' && step.ref.goal === workflowKey(environmentId, pathFor('before-commit'))) {
+      process.send?.({ event: 'before-commit' });
+      await new Promise<void>(() => {});
+    }
     const result = await activities.commit(step);
     if (FIXTURE_MODE === 'kill-after-commit' && result.kind === 'ok') {
       process.send?.({ event: 'committed' });
@@ -49,6 +63,30 @@ async function runFixture(connection: NativeConnection, buildId: string) {
     activities: reasoningActivities(order, async input => {
       input.progress();
       process.send?.({ event: 'reasoning' });
+      if (reasoningOnly) {
+        const heartbeat = setInterval(() => {
+          if (!input.signal.aborted) input.progress();
+        }, 250);
+        try { await once(process, 'message', { signal: input.signal }); }
+        finally { clearInterval(heartbeat); }
+        throw new Error('fixture reasoning exited without a result');
+      }
+      if (FIXTURE_MODE === 'resume-question' && input.path.goalId === 'resume-question') {
+        const { kind, prompt } = await broker.run(workerContext, { purpose: 'command', action: 'read' }, async sql => {
+          const row = (await sql.query(`SELECT workflow_control FROM v2.outbox WHERE (scope_id,goal_id,sequence)=($1,$2,$3)`,
+            [...goalKey(input.path), input.expectedRevision])).rows[0];
+          const control = LifecycleRecordSchema.parse(row?.workflow_control);
+          const question = await originalOwnerQuestion(sql, input.path, control, input.expectedRevision);
+          return { kind: control.kind, prompt: buildReasoningPrompt('investigator',
+            { objective: 'Review the proof.', ...(question !== undefined && { question }) }, [], null, null) };
+        });
+        const task = z.object({ ownerTask: z.object({ question: z.string().optional() }) }).parse(JSON.parse(prompt ?? 'null'));
+        process.send?.({ event: kind + '/' + canonicalDigest(task.ownerTask.question ?? null) });
+        if (kind === 'start_reasoning') return 'queued';
+        const checkpoint = { ...question, revision: input.expectedRevision };
+        return { kind: 'reasoned', checkpoint, wait: kind === 'resume' ? { kind: 'question', reference: checkpoint,
+          epoch: input.expectedRevision, deadline: new Date(Date.now() + 60 * 60_000).toISOString() } : null };
+      }
       if (heartbeatLoss) {
         try { await once(process, 'message', { signal: input.signal }); }
         finally { process.send?.({ event: 'reasoning-exit' }); }
@@ -59,6 +97,12 @@ async function runFixture(connection: NativeConnection, buildId: string) {
         epoch: testEpoch, deadline: new Date(Date.now() + 60 * 60_000).toISOString() } };
     }) });
   try {
+    if (reasoningOnly) {
+      const runs = runGoalWorkers([reasoning]);
+      process.send?.({ event: 'ready' });
+      await runs;
+      return;
+    }
     const control = await Worker.create({ ...common, taskQueue: queues.control, workflowsPath,
       activities: { ...activities, commit } });
     const runs = runGoalWorkers([control, reasoning]);

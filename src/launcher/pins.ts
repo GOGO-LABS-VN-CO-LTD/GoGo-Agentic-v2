@@ -2,6 +2,10 @@ export const NODE_BASE = 'node:22.22.2-alpine@sha256:8ea2348b068a9544dae7317b4f3
 export const CODEX_CLI = '0.167.2';
 export const CLAUDE_CLI = '2.1.328';
 
+// Reserved by the versioned container entrypoint before it spawns a CLI.
+export const PRE_TURN_AUTH_EXIT = 77;
+export const PRE_TURN_AUTH_LABEL = 'gogo.v2.pre-turn-auth';
+
 export const PROVIDER_HOSTS = {
   codex: ['chatgpt.com', 'auth.openai.com', 'api.openai.com'],
   claude: ['api.anthropic.com'],

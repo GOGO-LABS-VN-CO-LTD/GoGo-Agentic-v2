@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { project, ensureEnvelope, workflowQueues } from '../../src/temporal/wire.ts';
-import { reduce, shouldRollover } from '../../src/temporal/workflows/protocol.ts';
+import { allowsWorkflowDispatch, reduce, shouldRollover } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot, WaitRef } from '../../src/temporal/workflows/protocol.ts';
 import { gogo, productB } from '../contracts/fixtures.ts';
 
@@ -41,6 +41,19 @@ void test('phase order preserves stop, cancel, verification and approval invaria
   assert.equal(reduce(reduce(running, { kind: 'verify' }), { kind: 'complete' }).phase, 'completed');
 });
 
+void test('R48-07 final start requires the matching live phase and an open dispatch path', () => {
+  const ref = { goal: initial.goal, lineage: 'run-1' };
+  const active: Snapshot = { ...initial, ...ref, phase: 'reasoning', reasoning: true };
+  assert.equal(allowsWorkflowDispatch(active, ref, 'reasoning'), true);
+  assert.equal(allowsWorkflowDispatch(active, ref, 'executing'), false);
+  assert.equal(allowsWorkflowDispatch({ ...active, phase: 'executing' }, ref), true);
+  for (const state of [null, { ...active, lineage: 'old' }, { ...active, fence: true },
+    { ...active, reasoning: false }, { ...active, reconciliationPending: true },
+    { ...active, recoveryThrough: 3 }, { ...active, admission: true }]) {
+    assert.equal(allowsWorkflowDispatch(state, ref, 'reasoning'), false);
+  }
+});
+
 void test('scope-derived queue isolation and envelope and history caps', () => {
   const queues = workflowQueues('fixture', gogo);
   assert.notEqual(queues.control, queues.reasoning);
@@ -55,10 +68,14 @@ void test('scope-derived queue isolation and envelope and history caps', () => {
 void test('workflow projections discard even ID-shaped payload data', () => {
   const secret = 'Opaque-looking-Company-canary';
   const reference = { evidenceId: secret, digest: 'a'.repeat(64), revision: 1 };
-  const projected = project({
+  const event = {
     version: 1, kind: 'goal_phase', path: { scope: gogo, goalId: secret }, sequence: 1, scopeEpoch: 1, eventId: secret,
     commandId: secret, reference, correlationId: secret, occurredAt: '2026-01-01T00:00:00Z',
-  }, { kind: 'reasoned', checkpoint: reference, wait: {
+  } as const;
+  const start = project(event, { kind: 'start_reasoning', question: secret });
+  assert.deepEqual(start.control, { kind: 'start_reasoning' });
+  assert.ok(!JSON.stringify(start).includes(secret));
+  const projected = project(event, { kind: 'reasoned', checkpoint: reference, wait: {
     kind: 'question', reference, epoch: 1, deadline: '2026-01-02T00:00:00Z',
   } });
   assert.ok(!JSON.stringify(projected).includes(secret));
@@ -91,21 +108,50 @@ void test('G2-04 an approved wait resumed after stop orders reauthorization afte
   }
 });
 
-void test('G2-13 markerless replay refuses to register handlers or resume the Goal', async () => {
+void test('G2-13 and V2-R01 markerless replay refuses to register handlers or resume the Goal', async () => {
   const { goalWorkflow } = await import('../../src/temporal/workflows/goal.ts');
   const handlers = new Map<string, unknown>();
+  let missing = '';
   const activator = { info: { runId: 'legacy' }, queryHandlers: handlers, signalHandlers: handlers,
-    patchInternal: (marker: string) => marker !== 'v2-reasoning-trigger',
+    patchInternal: (marker: string) => marker !== missing,
     dispatchBufferedSignals() { throw new Error('markerless workflow installed its wake handler'); } };
   Object.defineProperty(globalThis, '__TEMPORAL_ACTIVATOR__', { configurable: true, value: activator });
   try {
-    for (const continuation of [
-      { ...initial, phase: 'waiting_input', approvedReasoning: true, wait },
-      { ...initial, phase: 'executing', reasoning: true, cursor: { sequence: 5, token: 'e'.repeat(64) } },
-    ] satisfies Snapshot[]) {
-      await assert.rejects(goalWorkflow({ goal: initial.goal, reasoningQueue: initial.reasoningQueue, continuation }),
-        /unsupported_reasoning_history/);
+    for (const [marker, reason] of [
+      ['v2-reasoning-trigger', /unsupported_reasoning_history/],
+      ['v2-workflow-retry-budget', /unsupported_workflow_retry_history/],
+    ] as const) {
+      missing = marker;
+      for (const continuation of [
+        { ...initial, phase: 'waiting_input', approvedReasoning: true, wait },
+        { ...initial, phase: 'executing', reasoning: true, cursor: { sequence: 5, token: 'e'.repeat(64) } },
+      ] satisfies Snapshot[]) {
+        await assert.rejects(goalWorkflow({ goal: initial.goal, reasoningQueue: initial.reasoningQueue, continuation }), reason);
+      }
     }
     assert.equal(handlers.size, 0);
   } finally { Reflect.deleteProperty(globalThis, '__TEMPORAL_ACTIVATOR__'); }
+});
+
+void test('ApprovedReasoningStartRejectsStaleTriggerAndGeneration', async t => {
+  const ref = { goal: 'a'.repeat(64), lineage: '50acd9c5-395e-46d0-b82d-f729ca9356eb' };
+  const trigger = { sequence: 3, token: 'b'.repeat(64) };
+  const turn = { trigger, generation: 4, incidentId: '7cedc769-ada3-4dbf-b669-405c456a2667' };
+  const state = { ...ref, reasoningQueue: 'reasoning', cursor: trigger, phase: 'executing' as const, wait: null,
+    admission: false, fence: false, pending: null, wake: 3, pausedFrom: null, reasoning: true, approvedReasoning: true,
+    reasoningTrigger: trigger, recovery: { kind: 'Active' as const, generation: 4, parkGeneration: 0, turn } };
+  const check: (snapshot: Snapshot, goal: typeof ref, phase: 'approved_reasoning', proof: typeof turn) => boolean = allowsWorkflowDispatch;
+  assert.equal(check(state, ref, 'approved_reasoning', turn), true);
+  await t.test('ordinary execution cannot consume a reasoning proof', () => {
+    assert.equal(allowsWorkflowDispatch(state, ref, 'executing', turn), false);
+  });
+  await t.test('stale trigger', () => {
+    assert.equal(check(state, ref, 'approved_reasoning', { ...turn, trigger: { ...trigger, sequence: 2 } }), false);
+  });
+  await t.test('projected trigger differs from retained turn', () => {
+    assert.equal(check({ ...state, reasoningTrigger: { ...trigger, sequence: 5 } }, ref, 'approved_reasoning', turn), false);
+  });
+  await t.test('stale generation', () => {
+    assert.equal(check(state, ref, 'approved_reasoning', { ...turn, generation: 3 }), false);
+  });
 });

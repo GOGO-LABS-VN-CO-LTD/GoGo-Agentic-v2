@@ -66,6 +66,8 @@ export async function verifiedBase(sql: Sql, path: PlanPath, taskId: string) {
 }
 
 export async function requireReplanReconciliation(sql: Sql, path: GoalPath) {
+  // A pre-0006 attempt can have a lease and a null start timestamp. Only
+  // the existing effect receipt proves disposition for an unresolved row.
   const { rows } = await sql.query(`SELECT
     EXISTS (SELECT 1 FROM v2.leases WHERE (scope_id,goal_id)=($1,$2) AND state <> 'released')
     OR EXISTS (SELECT 1 FROM v2.delivery_attempts a LEFT JOIN LATERAL (
@@ -75,7 +77,6 @@ export async function requireReplanReconciliation(sql: Sql, path: GoalPath) {
       ORDER BY r.sequence DESC LIMIT 1
     ) latest ON true
     WHERE (a.scope_id,a.goal_id)=($1,$2)
-      AND (a.started_at IS NOT NULL OR a.lease_id IS NULL OR latest.status IN ('unknown','quarantined'))
       AND latest.status IS DISTINCT FROM 'confirmed' AND latest.status IS DISTINCT FROM 'absent') AS pending`, goalKeys(path));
   if (rows[0]?.pending !== false) return deny('replan_effect_reconciliation_required');
 }

@@ -231,7 +231,7 @@ export class PlanCritic {
       const critique = validateCritique(context, {
         version: 1, path: plan.path, planDigest: exactDigest, reviewer: context.principal.subject, servedModel: served,
         disciplines, findings: details.map(item => item.finding),
-      }, live, planning.author.servedModel, served, inputs.map(item => item.ref));
+      }, live, authorUsage, receipt.usage, inputs.map(item => item.ref));
       const verdict = Verdict.parse({ kind: 'verdict', slot, sessionId: receipt.sessionId, invocationId: receipt.invocationId,
         receipt: receipt.receipt, usage: receipt.usage, requestDigest, evidenceDigest: manifestDigest, critique,
         citations: [...new Map(evidence.map(ref => [canonicalDigest(ref), ref])).values()],

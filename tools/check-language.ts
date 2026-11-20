@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { lstatSync, readFileSync } from 'node:fs';
-import { basename, extname, isAbsolute, join, relative, sep } from 'node:path';
+import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
 import {
   distPath, git, gitEntries, javascriptPath, offlineGitEnv, repoRoot, runCheck, typescriptPath,
@@ -167,7 +167,25 @@ runCheck(() => {
   }
 
   const root = repoRoot();
-  const tracked = gitEntries(git(root, 'ls-files', '--stage', '-z'), /^(\d+ [a-f0-9]{40}) 0\t([\s\S]+)$/);
+  const entries = git(root, 'ls-files', '--stage', '-z');
+  const pending = git(root, 'ls-files', '--unmerged', '-z');
+  const mergePath = git(root, 'rev-parse', '--git-path', 'MERGE_HEAD').trimEnd();
+  const inspectWorktree = !flags.length && pending.length > 0 && lstatSync(resolve(root, mergePath), { throwIfNoEntry: false })?.isFile();
+  const tracked = gitEntries(inspectWorktree
+    ? entries.split('\0').filter(entry => /^\d+ [a-f0-9]{40} 0\t/.test(entry)).join('\0')
+    : entries, /^(\d+ [a-f0-9]{40}) 0\t([\s\S]+)$/);
+  if (inspectWorktree) {
+    // Local validation can run before the integrator stages the checked resolution.
+    const paths = new Set(pending.split('\0').filter(Boolean).map(entry => entry.slice(entry.indexOf('\t') + 1)));
+    for (const path of paths) {
+      const file = join(root, path);
+      const stat = lstatSync(file, { throwIfNoEntry: false });
+      if (!stat?.isFile() || /^(?:<{7} |\|{7} |={7}$|>{7} )/m.test(readFileSync(file, 'utf8'))) {
+        throw new Error(`Unresolved merge in working tree: ${path}`);
+      }
+      tracked.set(path, stat.mode & 0o111 ? '100755' : '100644');
+    }
+  }
   const shebangMatches = spawnSync('git', ['grep', '--cached', '-l', '-z', '-a', '-e', '^#!'],
     { cwd: root, env: offlineGitEnv, encoding: 'utf8' });
   if (shebangMatches.error || (shebangMatches.status !== 0 && shebangMatches.status !== 1)) {
@@ -193,7 +211,7 @@ runCheck(() => {
       const checkSyntax = mode === '100755' || !extname(path);
       const file = join(root, path);
       const stat = lstatSync(file, { throwIfNoEntry: false });
-      if (((checkSyntax || shebangPaths.has(path)) && isNodeScript(git(root, 'cat-file', 'blob', blob), checkSyntax)) ||
+      if ((blob && (checkSyntax || shebangPaths.has(path)) && isNodeScript(git(root, 'cat-file', 'blob', blob), checkSyntax)) ||
           (stat?.isFile() && isNodeScript(readFileSync(file, 'utf8'), checkSyntax || Boolean(stat.mode & 0o111)))) {
         failures.push(`Unauthorized tracked JavaScript: ${path}`);
       }

@@ -12,12 +12,16 @@ export const cursorSchema = z.strictObject({ sequence: revision, token: digest.n
   cursor => (cursor.sequence === 0) === (cursor.token === null), 'invalid_cursor');
 export const goalRefSchema = z.strictObject({ goal: digest, lineage: z.uuid() });
 export const anchorSchema = z.strictObject({ ref: goalRefSchema, cursor: cursorSchema });
-export const reasoningAnchorSchema = anchorSchema.extend({ trigger: cursorSchema.optional() });
+export const turnSchema = z.strictObject({ trigger: cursorSchema, generation: revision.min(1), incidentId: z.uuid() });
+export const readbackSchema = z.strictObject({ sequence: revision, generation: revision.nullable() });
+export const reasoningAnchorSchema = anchorSchema.extend({ trigger: cursorSchema.optional(), turn: turnSchema.optional() }).refine(
+  ({ cursor, trigger, turn }) => !turn || (turn.trigger.sequence === (trigger ?? cursor).sequence
+    && turn.trigger.token === (trigger ?? cursor).token), 'reasoning_trigger_mismatch');
 export const waitRefSchema = z.strictObject({
   kind: z.enum(['question', 'handoff', 'approval', 'timer']), digest, epoch: revision, deadlineMs: revision, recipientDigest: digest.optional(),
 });
 const simpleKinds = z.enum(['create', 'approve', 'admitted', 'reject', 'other',
-  'start_reasoning', 'start_approved_reasoning', 'stop', 'cancel', 'resume', 'finish_cancel', 'critique', 'verify', 'complete', 'stall']);
+  'start_reasoning', 'start_approved_reasoning', 'stop', 'cancel', 'resume', 'resume_blocked', 'finish_cancel', 'critique', 'verify', 'complete', 'stall']);
 const controlSchema = z.union([
   z.strictObject({ kind: simpleKinds }),
   z.strictObject({ kind: z.literal('reasoned'), wait: waitRefSchema.nullable() }),

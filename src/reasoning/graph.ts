@@ -10,13 +10,16 @@ import type { Role as ReasoningRole } from './routes.ts';
 export const GRAPH_VERSION = 'reasoning-v1';
 export const MAX_CORRECTIONS = 2;
 const citations = z.array(EvidenceRefSchema).min(1).max(32);
-const proposal = { citations, summary: z.string().trim().min(1).max(3000), claims: Claims.optional() };
-export const Reply = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('proposal'), ...proposal }),
-  z.strictObject({ kind: z.literal('question'), citations, question: SafeQuestion }),
-  z.strictObject({ kind: z.literal('objection'), ...proposal }),
-  z.strictObject({ kind: z.literal('cleared'), ...proposal, objection: digest.nullable() }),
-]);
+function replySchema<T extends z.ZodType>(claims: T) {
+  const proposal = { citations, summary: z.string().trim().min(1).max(3000), claims: claims.optional() };
+  return z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('proposal'), ...proposal }),
+    z.strictObject({ kind: z.literal('question'), citations, question: SafeQuestion }),
+    z.strictObject({ kind: z.literal('objection'), ...proposal }),
+    z.strictObject({ kind: z.literal('cleared'), ...proposal, objection: digest.nullable() }),
+  ]);
+}
+export const Reply = replySchema(Claims);
 export type Reply = z.infer<typeof Reply>;
 export const Scratch = z.strictObject({
   corrections: z.int().min(0).max(MAX_CORRECTIONS),
@@ -41,7 +44,7 @@ type Input = {
 };
 
 export function evaluate(input: Input, raw: unknown): Outcome {
-  const reply = Reply.parse(raw);
+  const reply = replySchema(z.unknown().transform(claims => verifyClaims(claims, input.evidence ?? []))).parse(raw);
   const evidence = new Set(input.allowed.map(canonicalDigest));
   if (!reply.citations.every(ref => evidence.has(canonicalDigest(ref)))) return deny('unverified_reasoning_citation');
   const { role, scratch, epoch } = input;
@@ -51,7 +54,6 @@ export function evaluate(input: Input, raw: unknown): Outcome {
   }
   if (input.evidence && !reply.claims) return deny('unclassified_reasoning_output');
   if (reply.claims) {
-    verifyClaims(reply.claims, input.evidence ?? []);
     const cited = new Set(reply.citations.map(canonicalDigest));
     if (reply.claims.some(claim => claim.kind === 'verified_fact' && !cited.has(canonicalDigest(claim.citation)))) {
       return deny('unverified_reasoning_citation');

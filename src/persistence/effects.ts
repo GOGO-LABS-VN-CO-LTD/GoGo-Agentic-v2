@@ -19,6 +19,7 @@ import { transactionIO, withTimeout } from './postgres.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
 import { assertControlGrant, databaseTime, goalKey, loadPlan, lockGoal, reasoningTrigger, resolvePlanBindings } from './commands.ts';
 import type { PlanState, ResolvePlanDigests } from './commands.ts';
+import type { DispatchPhase, GoalRef, Turn } from '../temporal/workflows/protocol.ts';
 
 type Observation = Exclude<z.infer<typeof RemoteObservationSchema>, { kind: 'dispatch' }>;
 type DispatchObservation = Extract<Observation, { kind: 'single_match' | 'response_lost' }>;
@@ -30,7 +31,7 @@ const attemptKey = (attempt: DeliveryAttempt) => [...goalKey(attempt.path), atte
 
 type EffectFacts = Pick<EffectAuthority, 'currentRepositoryRevision' | 'currentRisk' | 'grants'> & {
   budgetAuthorized: boolean;
-  reasoning?: { triggerRevision: number; prePlan: boolean; expiresAt: Date };
+  reasoning?: { triggerRevision: number; prePlan: boolean; expiresAt: Date; turn?: Turn };
 };
 export type EffectReadout = {
   sql: Sql; head: Awaited<ReturnType<typeof lockGoal>>; attempt: DeliveryAttempt;
@@ -39,10 +40,11 @@ export type EffectReadout = {
 // The resolver runs inside each #43 authority check with the Goal and denial gate locked.
 export type ResolveEffect = (context: TenantContext, intent: ActionIntent, args: unknown, state: PlanState,
   readout: EffectReadout) => Promise<EffectFacts>;
+export type CheckWorkflowDispatch = (ref: GoalRef, phase?: DispatchPhase, turn?: Turn) => Promise<boolean>;
 
 export class Effects {
   constructor(private readonly broker: ConnectionBroker, private readonly resolve: ResolveEffect,
-    private readonly resolvePlanDigests: ResolvePlanDigests) {}
+    private readonly resolvePlanDigests: ResolvePlanDigests, private readonly checkWorkflowDispatch?: CheckWorkflowDispatch) {}
 
   async dispatch(context: TenantContext, requested: ActionIntent, attemptInput: DeliveryAttempt, args: unknown,
     invoke: (attempt: DeliveryAttempt, token: EffectFenceToken, signal: AbortSignal) => Promise<DispatchObservation>,
@@ -85,6 +87,16 @@ export class Effects {
       const authorized = await this.#authorize(sql, context, intent, attempt, boundArgs, state, claim.prior);
       this.#requireClaim(authorized, claim);
       await this.#requirePending(sql, attempt, claim.token, false);
+      const { workflow_phase, workflow_lineage, workflow_key } = state.head;
+      if (workflow_key || workflow_lineage || workflow_phase) {
+        const check = this.checkWorkflowDispatch;
+        const phase = authorized.reasoning?.prePlan ? 'reasoning' : 'executing';
+        const dispatchPhase = authorized.reasoning && phase === 'executing' ? 'approved_reasoning' : phase;
+        if (workflow_phase !== phase || !workflow_lineage || !workflow_key || !check
+            || !await transactionIO(() => check({ goal: workflow_key, lineage: workflow_lineage }, dispatchPhase, authorized.reasoning?.turn))) {
+          return deny('workflow_recovery_required');
+        }
+      }
       const expiresAt = authorized.expiresAt && !authorized.reasoning
         ? new Date(authorized.expiresAt.getTime() - invokeTimeoutMs) : authorized.expiresAt;
       return this.#start(sql, attempt, claim.token, invokeTimeoutMs, expiresAt);
@@ -137,7 +149,10 @@ export class Effects {
     claim: { invocation: string; token: EffectFenceToken; reasoning?: EffectFacts['reasoning'] }) {
     if (authorized.invocation !== claim.invocation || authorized.reasoning?.prePlan !== claim.reasoning?.prePlan
         || authorized.reasoning?.triggerRevision !== claim.reasoning?.triggerRevision
-        || authorized.reasoning?.expiresAt.getTime() !== claim.reasoning?.expiresAt.getTime()) return deny('budget_reservation_unavailable');
+        || authorized.reasoning?.expiresAt.getTime() !== claim.reasoning?.expiresAt.getTime()
+        || authorized.reasoning?.turn?.generation !== claim.reasoning?.turn?.generation
+        || authorized.reasoning?.turn?.incidentId !== claim.reasoning?.turn?.incidentId
+        || authorized.reasoning?.turn?.trigger.token !== claim.reasoning?.turn?.trigger.token) return deny('budget_reservation_unavailable');
     if (authorized.lease.leaseId !== claim.token.leaseId || authorized.lease.leaseEpoch !== claim.token.leaseEpoch) {
       return deny('stale_lease_or_execution');
     }
@@ -190,6 +205,8 @@ export class Effects {
 
   async #state(sql: Sql, context: TenantContext, intent: ActionIntent) {
     const head = await lockGoal(sql, intent.path);
+    if (head.workflow_fenced || head.recovery_readback || (head.workflow_resume_sequence != null
+        && head.workflow_resume_sequence > head.workflow_sequence)) return deny('workflow_recovery_required');
     const prePlan = head.workflow_phase === 'reasoning' && !head.admission_open && head.plan_id !== intent.path.planId;
     if (!head.admission_open && !prePlan) return deny('current_owner_approval_required');
     return { head, prePlan, plan: await loadPlan(sql, context, intent.path, head, prePlan ? intent.path.planId : head.plan_id) };

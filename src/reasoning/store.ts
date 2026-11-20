@@ -1,9 +1,12 @@
+import type { Turn } from '../temporal/workflows/protocol.ts';
 import { z } from 'zod';
 import { canonicalDigest, canonicalize, sha256 } from '../contracts/digests.ts';
 import { ActionIntentSchema, DeliveryAttemptSchema, QuestionSchema } from '../contracts/domain.ts';
+import type { LifecycleRecord } from '../contracts/lifecycle.ts';
+import { LifecycleRecordSchema } from '../contracts/lifecycle.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
-import { deny, digest, EvidenceRefSchema, GoalPathSchema, id, revision, sameGoal, sameRun, SubjectSchema } from '../contracts/scope.ts';
+import { deny, digest, EvidenceRefSchema, GoalPathSchema, id, revision, sameGoal, sameRun, SubjectSchema, text } from '../contracts/scope.ts';
 import type { EvidenceRef, GoalPath } from '../contracts/scope.ts';
 import { UsageInvocationSchema } from '../contracts/usage.ts';
 import type { UsageSettlement } from '../contracts/usage.ts';
@@ -20,7 +23,8 @@ import { reserveG3 } from '../persistence/benchmark.ts';
 import { appendUsage } from '../persistence/usage.ts';
 import { snapshotSpec } from '../launcher/snapshot.ts';
 import { GRAPH_VERSION, Outcome, Scratch } from './graph.ts';
-import { CliReceipt } from './receipt.ts';
+import { LaunchFailure } from '../contracts/cli.ts';
+import { CliReceipt, hasTerminalReceipt } from './receipt.ts';
 import { Role, ROUTES } from './routes.ts';
 
 export const LaunchArguments = z.strictObject({
@@ -104,6 +108,35 @@ export function contentBinding(path: GoalPath, sequence: number, stage: ContentS
   } };
 }
 
+export async function originalOwnerQuestion(sql: Sql, path: GoalPath, control: LifecycleRecord, sequence: number) {
+  while (control.kind === 'answer') {
+    const ref = control.wait;
+    if (ref.revision >= sequence) return deny('invalid_reasoning_origin');
+    // Follow an accepted wait only through an exact checkpoint published by this Goal.
+    const origin = (await sql.query(`SELECT origin.workflow_control FROM v2.outbox origin
+      WHERE (origin.scope_id,origin.goal_id,origin.sequence)=($1,$2,$3)
+      AND EXISTS (SELECT 1 FROM v2.outbox result WHERE (result.scope_id,result.goal_id)=($1,$2)
+        AND result.sequence > origin.sequence AND result.sequence < $5
+        AND result.workflow_control->>'kind'='reasoned' AND result.workflow_control->'checkpoint'=$4::jsonb)`,
+    [...goalKey(path), ref.revision, ref, sequence])).rows[0];
+    control = LifecycleRecordSchema.parse(origin?.workflow_control);
+    sequence = ref.revision;
+  }
+  if (control.kind === 'resume') {
+    // Bind to the most recent Owner start projected into reasoning on this Goal's lineage.
+    // Starts issued during other phases (including while paused) do not replace that origin.
+    const origin = (await sql.query(`SELECT o.workflow_control FROM v2.workflow_steps resumed
+      JOIN v2.workflow_steps s USING (scope_id,goal_id,lineage)
+      JOIN v2.outbox o ON (o.scope_id,o.goal_id,o.sequence)=(s.scope_id,s.goal_id,s.sequence)
+      WHERE (resumed.scope_id,resumed.goal_id,resumed.sequence)=($1,$2,$3) AND resumed.phase='reasoning'
+        AND s.sequence<resumed.sequence AND s.phase='reasoning' AND o.workflow_control->>'kind'='start_reasoning'
+      ORDER BY s.sequence DESC LIMIT 1`, [...goalKey(path), sequence])).rows[0];
+    control = LifecycleRecordSchema.parse(origin?.workflow_control);
+  }
+  if (control.kind !== 'start_reasoning') return deny('invalid_reasoning_origin');
+  return control.question;
+}
+
 export class ReasoningStore {
   constructor(private readonly db: ConnectionBroker, readonly context: TenantContext, readonly collector: ContextCollector,
     private readonly encryption: ArtifactEncryption, private readonly keyId: string) {}
@@ -146,9 +179,9 @@ export class ReasoningStore {
     });
   }
 
-  load(path: GoalPath, sequence: number, claimed = true) {
+  load(path: GoalPath, sequence: number, claimed = true, claim?: Turn) {
     return this.db.run(this.context, request, async sql => {
-      const head = await this.#requireCurrent(sql, path, sequence, undefined, claimed);
+      const head = await this.#requireCurrent(sql, path, sequence, undefined, claimed, undefined, claim);
       const original = (await sql.query(`SELECT body FROM v2.reasoning_requests WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3`,
         [...goalKey(path), sequence])).rows[0];
       if (!original) return deny('approved_reasoning_request_unavailable');
@@ -156,8 +189,17 @@ export class ReasoningStore {
       const candidates = (await sql.query(`SELECT body,ordinal FROM v2.reasoning_retries WHERE scope_id=$1 AND goal_id=$2
         AND sequence=$3 ORDER BY ordinal`, [...goalKey(path), sequence])).rows;
       let turn = first;
-      for (const [index, candidate] of candidates.entries()) {
+      // The schema admits at most 19 replacements. Classify the final attempt even without one.
+      for (let index = 0; index <= candidates.length; index++) {
         if (!await this.#read(sql, path, sequence, 'retryable', turn.invocation.invocationId)) break;
+        // A pre-start retry has no observation. For an observed launch, even a legacy
+        // retryable row must agree with the authenticated receipt under today's fence.
+        const previous = await this.#recoveryReceipt(sql, path, sequence, turn.invocation.invocationId);
+        if (previous ? !hasTerminalReceipt(previous.receipt) : await this.#attemptStart(sql, turn) === 'started') {
+          return { kind: 'reconciliation_required' as const, attempt: turn.attempt.deliveryAttemptId, provider: ROUTES[turn.args.role].provider };
+        }
+        const candidate = candidates[index];
+        if (!candidate) return null;
         const next = parseTurn(candidate.body);
         if (candidate.ordinal !== index + 1 || canonicalDigest(next.args) !== canonicalDigest(first.args)
             || next.invocation.invocationId === turn.invocation.invocationId
@@ -170,7 +212,6 @@ export class ReasoningStore {
         }
         turn = next;
       }
-      if (await this.#read(sql, path, sequence, 'retryable', turn.invocation.invocationId)) return null;
       if (!sameGoal(path, turn.intent.path) || turn.intent.expectedRevision !== sequence || turn.args.grantEpoch !== head.scope_epoch
           || (head.workflow_phase === 'executing' ? turn.intent.path.planId !== head.plan_id : turn.intent.path.planId === head.plan_id)) {
         return deny('stale_reasoning_request');
@@ -181,25 +222,33 @@ export class ReasoningStore {
           || !task || task.repositoryId !== turn.args.snapshot.repositoryId || task.baseRevision !== turn.args.snapshot.commit
           || !turn.args.snapshot.files.every(file => task.allowedPaths.some(allowed => file.path === allowed
             || (allowed.endsWith('/') && file.path.startsWith(allowed))))) return deny('reasoning_outside_approved_plan');
-      const control = (await sql.query(`SELECT workflow_control FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3`,
-        [...goalKey(path), sequence])).rows[0]?.workflow_control;
-      const answer = z.object({ kind: z.literal('answer'), wait: EvidenceRefSchema, answer: EvidenceRefSchema }).safeParse(control);
-      if (turn.args.previous || answer.success) {
-        if (!answer.success || !turn.args.previous || canonicalDigest(answer.data.wait) !== canonicalDigest(turn.args.previous)) {
+      const row = (await sql.query(`SELECT o.workflow_control, g.body->>'objective' AS objective
+        FROM v2.outbox o JOIN v2.goals g USING (scope_id,goal_id)
+        WHERE o.scope_id=$1 AND o.goal_id=$2 AND o.sequence=$3`, [...goalKey(path), sequence])).rows[0];
+      const objective = text.parse(row?.objective);
+      const control = LifecycleRecordSchema.parse(row?.workflow_control);
+      if (turn.args.previous || control.kind === 'answer') {
+        if (control.kind !== 'answer' || !turn.args.previous || canonicalDigest(control.wait) !== canonicalDigest(turn.args.previous)) {
           return deny('reasoning_checkpoint_was_not_answered');
         }
-        const answered = canonicalDigest(answer.data.answer);
+        const answered = canonicalDigest(control.answer);
         if (![turn.args.input, ...turn.args.evidence].some(item => canonicalDigest(item.ref) === answered)) {
           return deny('reasoning_answer_evidence_unavailable');
         }
       }
-      return turn;
+      const question = head.workflow_phase === 'reasoning' ? await originalOwnerQuestion(sql, path, control, sequence) : undefined;
+      // Keep prompt data outside the exact turn body used by reservation and the physical start fence.
+      const ownerTask = { objective,
+        ...(head.workflow_phase === 'executing' && { task: { title: task.title, dod: task.dod } }),
+        ...(question !== undefined && { question }),
+      };
+      return { kind: 'ready' as const, turn, ownerTask };
     });
   }
 
   async authorizeStart(path: GoalPath, sequence: number, window: string, turn: TurnRequest,
-    manifestDigest: string, nonce: string, { sql, head, attempt, invocation }: EffectReadout) {
-    await this.#requireCurrent(sql, path, sequence, turn.args.grantEpoch, true, head);
+    manifestDigest: string, nonce: string, { sql, head, attempt, invocation }: EffectReadout, claim?: Turn) {
+    await this.#requireCurrent(sql, path, sequence, turn.args.grantEpoch, true, head, claim);
     if (canonicalDigest(invocation) !== canonicalDigest(turn.invocation) || canonicalDigest(attempt) !== canonicalDigest(turn.attempt)) {
       return deny('stale_reasoning_invocation');
     }
@@ -214,12 +263,12 @@ export class ReasoningStore {
           WHERE (r.scope_id,r.goal_id,r.sequence)=(t.scope_id,t.goal_id,t.sequence) AND r.body=$8::jsonb)`,
     [...goalKey(path), sequence, invocation.invocationId, window, canonicalDigest(turn), manifestDigest, turn, nonce])).rows[0];
     if (!row?.expiry) return deny('reasoning_window_unavailable');
-    return { triggerRevision: sequence, prePlan: head.workflow_phase === 'reasoning', expiresAt: z.date().parse(row.expiry) };
+    return { triggerRevision: sequence, prePlan: head.workflow_phase === 'reasoning', expiresAt: z.date().parse(row.expiry), ...(claim ? { turn: claim } : {}) };
   }
 
-  reserve(path: GoalPath, sequence: number, window: string, turn: TurnRequest, containerNonce: string, manifestDigest: string) {
+  reserve(path: GoalPath, sequence: number, window: string, turn: TurnRequest, containerNonce: string, manifestDigest: string, claim?: Turn) {
     return this.db.run(this.context, request, async sql => {
-      await this.#requireCurrent(sql, path, sequence, turn.args.grantEpoch);
+      await this.#requireCurrent(sql, path, sequence, turn.args.grantEpoch, true, undefined, claim);
       if (await this.#read(sql, path, sequence, 'prepared', turn.invocation.invocationId)) return deny('reasoning_reconciliation_required');
       const key = id.parse(window);
       const lane = (await sql.query('SELECT lane FROM v2.reasoning_windows WHERE scope_id=v2.selected_scope() AND window_id=$1',
@@ -252,8 +301,8 @@ export class ReasoningStore {
     });
   }
 
-  notice(path: GoalPath, sequence: number, attempt: string, provider: 'codex' | 'claude', code: string) {
-    return new Commands(this.db).recordReasoningNotice(this.context, path, { sequence, attempt, provider, code });
+  notice(path: GoalPath, sequence: number, attempt: string, provider: 'codex' | 'claude', code: string, failure?: LaunchFailure, recoveryIncident?: string) {
+    return new Commands(this.db).recordReasoningNotice(this.context, path, { sequence, attempt, provider, code, ...(failure ? { failure } : {}), ...(recoveryIncident ? { recoveryIncident } : {}) });
   }
 
   async pendingNoticeGoals(environmentId: string, after: string) {
@@ -267,32 +316,36 @@ export class ReasoningStore {
   }
 
   async deliverNotice(path: GoalPath, send: (event: {
-    eventId: string; path: GoalPath; provider: 'codex' | 'claude'; code: string; attempt: string;
+    eventId: string; path: GoalPath; provider: 'codex' | 'claude'; code: string; attempt: string; failure: LaunchFailure | null;
   }) => Promise<void>) {
     return deliverNext(this.db, this.context, path, async event => {
       const notice = await this.db.run(this.context, { purpose: 'jobs', action: 'read' }, async sql => {
-        const result = await sql.query(`SELECT provider,code,attempt FROM v2.reasoning_notices
+        const result = await sql.query(`SELECT provider,code,attempt,failure FROM v2.reasoning_notices
           WHERE scope_id=$1 AND goal_id=$2 AND event_id=$3`, [...goalKey(path), event.eventId]);
-        return z.object({ provider: z.enum(['codex','claude']), code: id, attempt: id }).parse(result.rows[0]);
+        return z.object({ provider: z.enum(['codex','claude']), code: id, attempt: id, failure: LaunchFailure.nullable() }).parse(result.rows[0]);
       });
       await send({ ...notice, path, eventId: event.eventId });
     }, 'reasoning-notice');
   }
 
   observe(path: GoalPath, sequence: number, turn: TurnRequest, observation: Observation,
-    manifest: z.infer<typeof Manifest>, search: readonly ScopedEvidence[] = []) {
+    manifest: z.infer<typeof Manifest>, search: readonly ScopedEvidence[] = [], claim?: Turn) {
     const record = Observation.parse(observation);
     return this.db.run(this.context, request, async sql => {
+      await lockGoal(sql, path, 'metadata');
+      await this.#requireHolder(sql, path, sequence, claim?.generation ?? null);
       await this.#writeContent(sql, path, sequence, 'observed', turn.invocation.invocationId, record,
         [turn.args.input, ...turn.args.evidence, ...search], manifest);
       await writeReadback(sql, this.encryption, this.keyId, path, sequence, turn.invocation.invocationId, record);
     });
   }
 
-  observeCritique(path: GoalPath, turn: TurnRequest, observation: CritiqueObservation, manifest: z.infer<typeof Manifest>) {
+  observeCritique(path: GoalPath, turn: TurnRequest, observation: CritiqueObservation, manifest: z.infer<typeof Manifest>, claim?: Turn) {
     const record = CritiqueObservation.parse(observation);
     const sequence = turn.intent.expectedRevision;
     return this.db.run(this.context, request, async sql => {
+      await lockGoal(sql, path, 'metadata');
+      await this.#requireHolder(sql, path, sequence, claim?.generation ?? null);
       await this.#writeContent(sql, path, sequence, 'observed', turn.invocation.invocationId, record,
         [turn.args.input, ...turn.args.evidence], manifest);
       await writeReadback(sql, this.encryption, this.keyId, path, sequence, turn.invocation.invocationId, record);
@@ -348,9 +401,12 @@ export class ReasoningStore {
     });
   }
 
-  retryable(path: GoalPath, sequence: number, turn: TurnRequest) {
-    return this.db.run(this.context, request, sql =>
-      this.#write(sql, path, sequence, 'retryable', turn.invocation.invocationId, {}));
+  retryable(path: GoalPath, sequence: number, turn: TurnRequest, claim?: Turn) {
+    return this.db.run(this.context, request, async sql => {
+      await lockGoal(sql, path, 'metadata');
+      await this.#requireHolder(sql, path, sequence, claim?.generation ?? null);
+      await this.#write(sql, path, sequence, 'retryable', turn.invocation.invocationId, {});
+    });
   }
 
   hasPreparation(path: GoalPath, sequence: number, turn: TurnRequest) {
@@ -372,11 +428,11 @@ export class ReasoningStore {
     });
   }
 
-  checkpoint(checkpoint: Checkpoint, manifest: z.infer<typeof Manifest>): Promise<EvidenceRef> {
+  checkpoint(checkpoint: Checkpoint, manifest: z.infer<typeof Manifest>, claim?: Turn): Promise<EvidenceRef> {
     const record = Checkpoint.parse(checkpoint);
     const ref = checkpointRef(record);
     return this.db.run(this.context, request, async sql => {
-      await this.#requireCurrent(sql, record.path, record.sequence, record.args.grantEpoch);
+      await this.#requireCurrent(sql, record.path, record.sequence, record.args.grantEpoch, true, undefined, claim);
       await this.#writeContent(sql, record.path, record.sequence, 'checkpoint', record.invocation, record,
         [record.args.input, ...record.args.evidence, ...(record.clarification?.search ?? [])], manifest);
       return ref;
@@ -407,29 +463,62 @@ export class ReasoningStore {
     });
   }
 
-  async attemptStart(turn: TurnRequest): Promise<'missing' | 'pending' | 'started'> {
+  async attemptStart(turn: TurnRequest) {
     return this.db.run(this.context, { purpose: 'dispatch', action: 'read' }, async sql => {
-      const { path, logicalActionId, deliveryAttemptId } = turn.attempt;
-      await lockGoal(sql, path);
-      const row = (await sql.query(`SELECT started_at IS NOT NULL AS started, invocation_id, body FROM v2.delivery_attempts
-        WHERE (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)=($1,$2,$3,$4,$5,$6,$7)`,
-      [...goalKey(path), path.planId, path.taskId, path.executionRunId, logicalActionId, deliveryAttemptId])).rows[0];
-      if (!row) return 'missing';
-      if (row.invocation_id !== turn.invocation.invocationId || canonicalDigest(row.body) !== canonicalDigest(turn.attempt)) return deny('reasoning_attempt_unavailable');
-      return z.boolean().parse(row.started) ? 'started' : 'pending';
+      await lockGoal(sql, turn.attempt.path);
+      return this.#attemptStart(sql, turn);
     });
   }
 
-  async readRecoveryReceipt(path: GoalPath, sequence: number, invocation: string) {
-    return this.db.run(this.context, request, async sql => {
-      const raw = await this.#read(sql, path, sequence, 'readback', invocation);
-      if (raw === undefined) return null;
-      const envelope = Envelope.parse(raw);
-      const bytes = await transactionIO(() => this.encryption.open(envelope.keyId, Buffer.from(envelope.ciphertext, 'base64'),
-        receiptBinding(path, sequence, invocation, envelope.digest)));
-      if (sha256(bytes) !== envelope.digest) return deny('reasoning_readback_invalid');
-      return Readback.parse(JSON.parse(bytes.toString('utf8')));
+  async verifyMissingAttempt(path: GoalPath, turn: TurnRequest) {
+    if (!sameGoal(path, turn.attempt.path)) return deny('reasoning_attempt_unavailable');
+    return this.db.run(this.context, { purpose: 'dispatch', action: 'read' }, async sql => {
+      const head = await lockGoal(sql, path);
+      const held = head.workflow_fenced || head.recovery_readback
+        || (['paused', 'cancelling'].includes(head.workflow_phase ?? '') && !head.admission_open);
+      if (!held || await this.#attemptStart(sql, turn) !== 'missing') return deny('reasoning_attempt_unavailable');
     });
+  }
+
+  markReconciledAbsence(path: GoalPath, turn: TurnRequest, proof: EvidenceRef) {
+    return this.db.run(this.context, request, async sql => {
+      const head = await lockGoal(sql, path);
+      if (!sameGoal(path, turn.attempt.path) || !(head.workflow_fenced || head.recovery_readback
+          || (['paused', 'cancelling'].includes(head.workflow_phase ?? '') && !head.admission_open))) {
+        return deny('reasoning_attempt_unavailable');
+      }
+      const sequence = turn.intent.expectedRevision;
+      const invocation = turn.invocation.invocationId;
+      const prepared = z.object({ turnDigest: digest }).parse(await this.#read(sql, path, sequence, 'prepared', invocation));
+      if (prepared.turnDigest !== canonicalDigest(turn)) return deny('reasoning_attempt_unavailable');
+      await sql.query(`INSERT INTO v2.reasoning_turns (scope_id,goal_id,sequence,stage,invocation_id,body)
+        VALUES ($1,$2,$3,'retryable',$4,$5) ON CONFLICT DO NOTHING`,
+      [...goalKey(path), sequence, invocation, { proof: EvidenceRefSchema.parse(proof) }]);
+    });
+  }
+
+  async #attemptStart(sql: Sql, turn: TurnRequest): Promise<'missing' | 'pending' | 'started'> {
+    const { path, logicalActionId, deliveryAttemptId } = turn.attempt;
+    const row = (await sql.query(`SELECT started_at IS NOT NULL AS started, invocation_id, body FROM v2.delivery_attempts
+      WHERE (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)=($1,$2,$3,$4,$5,$6,$7)`,
+    [...goalKey(path), path.planId, path.taskId, path.executionRunId, logicalActionId, deliveryAttemptId])).rows[0];
+    if (!row) return 'missing';
+    if (row.invocation_id !== turn.invocation.invocationId || canonicalDigest(row.body) !== canonicalDigest(turn.attempt)) return deny('reasoning_attempt_unavailable');
+    return z.boolean().parse(row.started) ? 'started' : 'pending';
+  }
+
+  readRecoveryReceipt(path: GoalPath, sequence: number, invocation: string) {
+    return this.db.run(this.context, request, sql => this.#recoveryReceipt(sql, path, sequence, invocation));
+  }
+
+  async #recoveryReceipt(sql: Sql, path: GoalPath, sequence: number, invocation: string) {
+    const raw = await this.#read(sql, path, sequence, 'readback', invocation);
+    if (raw === undefined) return null;
+    const envelope = Envelope.parse(raw);
+    const bytes = await transactionIO(() => this.encryption.open(envelope.keyId, Buffer.from(envelope.ciphertext, 'base64'),
+      receiptBinding(path, sequence, invocation, envelope.digest)));
+    if (sha256(bytes) !== envelope.digest) return deny('reasoning_readback_invalid');
+    return Readback.parse(JSON.parse(bytes.toString('utf8')));
   }
 
   async readObserved(path: GoalPath, turn: TurnRequest) {
@@ -441,17 +530,21 @@ export class ReasoningStore {
   }
 
   async #requireCurrent(sql: Sql, path: GoalPath, sequence: number, grantEpoch?: number, claimed = true,
-    locked?: Awaited<ReturnType<typeof lockGoal>>) {
+    locked?: Awaited<ReturnType<typeof lockGoal>>, claim?: Turn) {
     requireContext(this.context, path.scope, this.context.scopeEpoch);
     const head = locked ?? await lockGoal(sql, path);
-    if (!await reasoningTrigger(sql, path, sequence, head) || (head.workflow_phase === 'executing' && !head.admission_open)
+    const trigger = await reasoningTrigger(sql, path, sequence, head);
+    if (!trigger || (claim && (claim.trigger.sequence !== sequence || claim.trigger.token !== trigger.token)) || (head.workflow_phase === 'executing' && !head.admission_open)
         || (grantEpoch !== undefined && head.scope_epoch !== grantEpoch)) return deny('stale_reasoning_turn');
-    if (claimed) {
-      const row = await sql.query(`SELECT 1 FROM v2.reasoning_segments WHERE scope_id=$1 AND goal_id=$2
-        AND sequence=$3 AND status='running'`, [...goalKey(path), sequence]);
-      if (row.rowCount !== 1) return deny('stale_reasoning_claim');
-    }
+    if (claimed) await this.#requireHolder(sql, path, sequence, claim?.generation ?? null);
     return head;
+  }
+
+  async #requireHolder(sql: Sql, path: GoalPath, sequence: number, generation: number | null) {
+    const row = await sql.query(`SELECT 1 FROM v2.reasoning_segments WHERE scope_id=$1 AND goal_id=$2
+      AND sequence=$3 AND status='running' AND claim_generation IS NOT DISTINCT FROM $4::bigint`,
+    [...goalKey(path), sequence, generation]);
+    if (row.rowCount !== 1) return deny('stale_reasoning_claim');
   }
 
   async #read(sql: Sql, path: GoalPath, sequence: number, stage: Stage, invocation?: string) {

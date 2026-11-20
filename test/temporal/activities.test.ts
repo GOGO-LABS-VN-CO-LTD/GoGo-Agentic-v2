@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { ApplicationFailure } from '@temporalio/activity';
+import { Client, Connection } from '@temporalio/client';
+import { Metadata } from '@grpc/grpc-js';
+import { MockActivityEnvironment } from '@temporalio/testing';
+import { z } from 'zod';
+import { Commands } from '../../src/persistence/commands.ts';
+import { ConnectionBroker } from '../../src/persistence/postgres.ts';
+import { controlActivities, reasoningActivities, restoreCancellation } from '../../src/temporal/activities.ts';
+import { GoalOrder } from '../../src/temporal/store.ts';
+import { gogo } from '../contracts/fixtures.ts';
+import { pathFor, workerContext } from '../integration/temporal-fixture.ts';
+
+void test('V2-R01 Activity failures classify permanent causes and redact diagnostics', async () => {
+  const anchor = { ref: { goal: 'a'.repeat(64), lineage: '50acd9c5-395e-46d0-b82d-f729ca9356eb' },
+    cursor: { sequence: 0, token: null } };
+  const canary = 'provider-token-must-stay-out-of-history';
+  let inputError = new Error('uninitialized fixture');
+  const broker = new ConnectionBroker({ connect: () => Promise.reject(inputError), end: () => Promise.resolve() },
+    { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) });
+  const activities = controlActivities(new GoalOrder(broker, workerContext, gogo, new Commands(broker)));
+  const validate = (type: string, nonRetryable: boolean) => (error: unknown) => {
+    assert.ok(error instanceof ApplicationFailure);
+    assert.equal(error.type, type);
+    assert.equal(error.nonRetryable, nonRetryable);
+    assert.equal(error.cause, undefined);
+    assert.equal(error.details?.length ?? 0, 0);
+    assert.ok(!error.message.includes(canary));
+    return true;
+  };
+  await assert.rejects(activities.poll({ ...anchor, cursor: { sequence: -1, token: null } }),
+    validate('GOAL_INVALID_INPUT', true));
+  const badData = z.number().safeParse(canary);
+  assert.equal(badData.success, false);
+  for (const [cause, type, nonRetryable] of [
+    [new Error(`unsupported_reasoning_history: ${canary}`), 'GOAL_UNSUPPORTED_REASONING_HISTORY', true],
+    [new Error('grant_unavailable'), 'GOAL_AUTHORITY_REVOKED', true],
+    [Object.assign(new Error(canary), { code: '42P01' }), 'GOAL_SCHEMA_MISMATCH', true],
+    [badData.error, 'GOAL_SCHEMA_MISMATCH', true],
+    [Object.assign(new Error(canary), { code: '08006' }), 'GOAL_ACTIVITY_UNAVAILABLE', false],
+  ] as const) {
+    inputError = cause;
+    await assert.rejects(activities.poll(anchor), validate(type, nonRetryable));
+  }
+});
+
+void test('V2-R01 uncertain execution and its retained claim report reconciliation without retrying the Activity', async t => {
+  const broker = new ConnectionBroker({ connect: () => assert.fail('unexpected DB operation'), end: () => Promise.resolve() },
+    { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) });
+  const order = new GoalOrder(broker, workerContext, gogo, new Commands(broker));
+  const path = pathFor('uncertain-execution');
+  const input = { ref: { goal: 'a'.repeat(64), lineage: '50acd9c5-395e-46d0-b82d-f729ca9356eb' },
+    cursor: { sequence: 1, token: 'b'.repeat(64) } };
+  let claimed = false;
+  t.mock.method(order, 'claim', (): ReturnType<GoalOrder['claim']> => {
+    if (claimed) return Promise.resolve({ status: 'uncertain' });
+    claimed = true;
+    return Promise.resolve({ status: 'ready', path });
+  });
+  const run = t.mock.fn(() => Promise.reject(new Error('reasoning_effect_reconciliation_required')));
+  const { reason } = reasoningActivities(order, run);
+  const failure = { type: 'GOAL_REASONING_RECONCILIATION_REQUIRED', nonRetryable: true };
+  await assert.rejects(new MockActivityEnvironment().run(reason, input), { ...failure, message: 'Goal activity unavailable' });
+  await assert.rejects(new MockActivityEnvironment().run(reason, input), { ...failure, message: 'Goal reasoning requires reconciliation' });
+  assert.equal(run.mock.callCount(), 1);
+});
+
+void test('R48-04 immutable reasoning prepare rejections are permanent', async t => {
+  const broker = new ConnectionBroker({ connect: () => assert.fail('unexpected DB operation'), end: () => Promise.resolve() },
+    { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) });
+  const order = new GoalOrder(broker, workerContext, gogo, new Commands(broker));
+  t.mock.method(order, 'candidate', () => Promise.resolve({ status: 'ready', path: pathFor('invalid-prepare') }));
+  const input = { ref: { goal: 'a'.repeat(64), lineage: '50acd9c5-395e-46d0-b82d-f729ca9356eb' },
+    cursor: { sequence: 1, token: 'b'.repeat(64) } };
+  for (const [message, type, nonRetryable] of [
+    ['invalid_reasoning_retry', 'GOAL_INVALID_INPUT', true],
+    ['reasoning_outside_approved_plan', 'GOAL_AUTHORITY_REVOKED', true],
+    ['stale_reasoning_request', 'GOAL_AUTHORITY_REVOKED', true],
+    ['reasoning_checkpoint_was_not_answered', 'GOAL_INVALID_INPUT', true],
+    ['reasoning_answer_evidence_unavailable', 'GOAL_INVALID_INPUT', true],
+    ['unclassified fixture error', 'GOAL_ACTIVITY_UNAVAILABLE', false],
+  ] as const) {
+    const run = Object.assign(() => assert.fail('prepare rejection reached the runner'), {
+      prepare: () => Promise.reject(new Error(message)),
+    });
+    await assert.rejects(new MockActivityEnvironment().run(reasoningActivities(order, run).reason, input), {
+      type, nonRetryable, cause: undefined, details: [],
+    });
+  }
+});
+
+void test('CancelRpcPermissionDeniedParksOnFirstFailure', async t => {
+  const client = new Client({ connection: Connection.lazy() });
+  const execution = { workflowId: 'cancel-rpc-permission', runId: '50acd9c5-395e-46d0-b82d-f729ca9356eb' };
+  const rpc = t.mock.method(client.connection.workflowService, 'requestCancelWorkflowExecution', () =>
+    Promise.reject(Object.assign(new Error('private RPC diagnostic'), { code: 7, details: 'ACL', metadata: new Metadata() })));
+  try {
+    const env = new MockActivityEnvironment({ workflowExecution: execution }, { client });
+    await assert.rejects(env.run(restoreCancellation), {
+      type: 'GOAL_AUTHORITY_REVOKED', nonRetryable: true, cause: undefined, details: [],
+    });
+    assert.equal(rpc.mock.callCount(), 1);
+    assert.deepEqual(rpc.mock.calls[0]?.arguments[0]?.workflowExecution, execution);
+  } finally {
+    await client.connection.close();
+  }
+});
+
+void test('a superseded prepared candidate reaches inspection while capacity remains queued', async t => {
+  const broker = new ConnectionBroker({ connect: () => assert.fail('unexpected DB operation'), end: () => Promise.resolve() },
+    { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) });
+  const order = new GoalOrder(broker, workerContext, gogo, new Commands(broker));
+  const prepare = () => assert.fail('ineligible candidate reached launcher');
+  const activities = reasoningActivities(order, Object.assign(prepare, { prepare }));
+  const cursor = { sequence: 1, token: 'b'.repeat(64) };
+  const anchor = { ref: { goal: 'a'.repeat(64), lineage: '50acd9c5-395e-46d0-b82d-f729ca9356eb' }, cursor };
+  const turn = { trigger: cursor, generation: 1, incidentId: anchor.ref.lineage };
+  for (const status of ['busy', 'superseded'] as const) {
+    const candidate = t.mock.method(order, 'candidate', () => Promise.resolve({ status }));
+    assert.equal(await new MockActivityEnvironment().run(activities.runRecoveryTurn, anchor, turn),
+      status === 'busy' ? 'queued' : 'superseded');
+    candidate.mock.restore();
+  }
+});
+
+void test('a lost claim reply bypasses activity retries', async t => {
+  const broker = new ConnectionBroker({ connect: () => assert.fail('unexpected DB operation'), end: () => Promise.resolve() },
+    { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) });
+  const order = new GoalOrder(broker, workerContext, gogo, new Commands(broker));
+  t.mock.method(order, 'claim', () => Promise.reject(Object.assign(new Error('lost reply'), { code: '08006' })));
+  const activities = reasoningActivities(order, () => assert.fail('unknown claim reached provider'));
+  const cursor = { sequence: 1, token: 'b'.repeat(64) };
+  const anchor = { ref: { goal: 'a'.repeat(64), lineage: '50acd9c5-395e-46d0-b82d-f729ca9356eb' }, cursor };
+  await assert.rejects(new MockActivityEnvironment().run(activities.runRecoveryTurn, anchor,
+    { trigger: cursor, generation: 1, incidentId: anchor.ref.lineage }),
+  { type: 'GOAL_REASONING_RECONCILIATION_REQUIRED', nonRetryable: true });
+});

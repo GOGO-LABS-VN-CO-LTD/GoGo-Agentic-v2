@@ -183,8 +183,9 @@ export class ConnectionBroker {
 
 export const migrations = ['0001_identity.sql', '0002_brain.sql', '0003_control.sql', '0005_effect_fences.sql',
   '0006_effect_start.sql', '0007_workflow.sql', '0008_reasoning.sql', '0009_context.sql', '0010_reasoning_fences.sql',
-  '0011_reasoning_recovery.sql', '0012_candidate_bytes.sql', '0013_plan_critique.sql', '0014_planning_benchmark.sql',
-  '0015_owner_review.sql', '0016_replan.sql', '0017_owner_review_repair.sql', '0018_critique_authority.sql'] as const;
+  '0011_reasoning_recovery.sql', '0012_launcher_failure.sql', '0013_workflow_retry.sql', '0014_exhausted_reasoning_claim.sql', '0015_goal_recovery.sql',
+  '0016_candidate_bytes.sql', '0017_plan_critique.sql', '0018_planning_benchmark.sql', '0019_owner_review.sql',
+  '0020_replan.sql', '0021_owner_review_repair.sql', '0022_critique_authority.sql'] as const;
 
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys): Promise<void> {
   // SQL files are a deployment artifact next to src or two directories above the emitted module.

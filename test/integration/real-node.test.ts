@@ -1,4 +1,5 @@
 import { EvidenceRefSchema } from '../../src/contracts/scope.ts';
+import { providerVerifiedModel } from '../../src/contracts/cli.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -36,7 +37,7 @@ import { callback, critic, decisionAuthority, effectAuthority, epoch, gogo, gran
 import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
 import { approvalPath as path, dependencies, environmentId, fields, goalFor, namespace,
-  ownerContext, seedFixture, workerContext } from './temporal-fixture.ts';
+  ownerContext, scanHistory, seedFixture, workerContext } from './temporal-fixture.ts';
 import { withTopology } from './temporal-topology.ts';
 
 const realConfig = z.object({
@@ -193,7 +194,11 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
       const action = { ...base.plan.tasks[0]!.allowedActions[0]!, argumentsDigest: canonicalDigest(args), capability: manifest.capability,
         tool: { manifestId: manifest.manifestId, manifestVersion: manifest.manifestVersion, manifestHash: canonicalDigest(manifest),
           destination: manifest.destination, argumentSchemaVersion: manifest.argumentSchemaVersion } };
-      const tasks = [{ ...base.plan.tasks[0]!, baseRevision: commit, allowedPaths: ['README.md'], allowedActions: [action], evidence: [input.ref] }];
+      const objective = 'According to README.md, which branch integrates group PRs, and what is the current production-readiness status?';
+      const task = base.plan.tasks[0]!;
+      const tasks = [{ ...task, title: 'Report the branch and readiness status documented in README.md',
+        dod: [{ ...task.dod[0]!, assertion: 'Quote the README passages that establish both answers.' }],
+        baseRevision: commit, allowedPaths: ['README.md'], allowedActions: [action], evidence: [input.ref] }];
       const plan: PlanVersion = { ...base.plan, revision: 2, pinnedModels: [identity, critic], evidence: [input.ref], tasks,
         planning: planningMetadata({ requestedBy: base.plan.requestedBy, tasks, evidence: [input.ref] }, environmentId, identity) };
       const sequence = 5; // create, publish, approve, admit, start approved turn
@@ -215,7 +220,7 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
       const review = fixtureReview(planPath);
       return Promise.resolve({ ...digests, ...(review && { review }) });
     },
-        recipient: () => worker, notify: event => { t.diagnostic(JSON.stringify({ notice: event.code, attempt: event.attempt })); return Promise.resolve(); },
+        recipient: () => worker, notify: event => { t.diagnostic(JSON.stringify({ notice: event.code, attempt: event.attempt, failure: event.failure })); return Promise.resolve(); },
         v1Permit: async provider => provider === 'codex' && !watchdog.signal.aborted
           && (await hostPermit(env.V2_REAL_V1_PERMIT)).window === before.window ? () => {} : null,
       });
@@ -223,7 +228,10 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
       try {
         const order = new GoalOrder(broker, workerContext, gogo, commands);
         const config = { connection, namespace, environmentId, buildId: 'v2-real-node', order, scope: gogo };
-        const control = await createGoalWorker(config);
+        const control = await createGoalWorker({ ...config, notifyWorkflow: event => {
+          t.diagnostic(JSON.stringify({ workflowNotice: event.code, eventId: event.eventId }));
+          return Promise.resolve();
+        } });
         const guarded: typeof reason = input => reason({ ...input, signal: AbortSignal.any([input.signal, watchdog.signal]) });
         if (reason.cancelWaiter) guarded.cancelWaiter = reason.cancelWaiter;
         if (reason.relayNotices) guarded.relayNotices = reason.relayNotices;
@@ -243,7 +251,7 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
               await setTimeout(250, undefined, { signal });
             }
           };
-          await ingress.submit(ownerContext, { ...fields(path, 'create', 0), kind: 'create_goal', goal: goalFor(path) });
+          await ingress.submit(ownerContext, { ...fields(path, 'create', 0), kind: 'create_goal', goal: { ...goalFor(path), objective } });
           await seedPlanCritique(topology.admin, ownerContext, plan);
           await ingress.submit(ownerContext, { ...fields(path, 'plan', 1), kind: 'publish_plan', plan });
           await status(state => state.phase === 'awaiting_approval');
@@ -275,6 +283,8 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
           await ingress.submit(ownerContext, { ...fields(path, 'start', 4), kind: 'goal_control',
             control: { kind: 'start_approved_reasoning' } });
           await status(state => state.phase === 'waiting_input' || state.phase === 'paused');
+          const selected = plan.tasks[0]!;
+          scanHistory(await handle.fetchHistory(), [objective, selected.title, selected.dod[0]!.assertion]);
           const result = await withConnection(topology.admin, async sql => {
             const reference = (await sql.query(`SELECT workflow_control->'checkpoint' AS ref FROM v2.outbox
               WHERE scope_id=$1 AND goal_id=$2 AND workflow_control->>'kind'='reasoned'`, [...goalKey(path)])).rows[0]?.ref;
@@ -292,10 +302,23 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
           const ledger = UsageLedgerRecordSchema.parse(result.usage);
           assert.equal(ledger.kind, 'settlement');
           assert.deepEqual(ledger.served, identity);
-          assert.ok(checkpoint.outcome.kind !== 'wait');
-          assert.ok(checkpoint.outcome.reply.citations.some(ref => canonicalDigest(ref) === canonicalDigest(input.ref)));
+          assert.equal(ledger.servedSource, 'attested_requested');
+          assert.equal(providerVerifiedModel(ledger), null);
+          assert.equal(checkpoint.outcome.kind, 'handoff');
+          assert.equal(checkpoint.outcome.next, 'challenger');
+          const { reply } = checkpoint.outcome;
+          assert.equal(reply.kind, 'proposal');
+          const passages = (reply.claims ?? []).flatMap(claim => {
+            if (claim.kind !== 'verified_fact') return [];
+            assert.deepEqual(claim.citation, input.ref);
+            const passage = readme.subarray(claim.start, claim.end).toString('utf8');
+            assert.equal(claim.statement, passage);
+            return [passage];
+          });
+          assert.ok(passages.some(passage => /\bdevelop\b/.test(passage)), 'missing branch fact');
+          assert.ok(passages.some(passage => /not production ready/i.test(passage)), 'missing readiness fact');
           t.diagnostic(JSON.stringify({ invocation: ledger.invocation.invocationId, citation: input.ref,
-            served: ledger.served, receipt: result.receipts[0]?.evidence_digest, units: ledger.units, cost: ledger.cost }));
+            requested: ledger.invocation.requested, providerVerifiedModel: providerVerifiedModel(ledger), servedSource: ledger.servedSource, receipt: result.receipts[0]?.evidence_digest, units: ledger.units, cost: ledger.cost }));
         }));
       } finally { await connection.close(); }
     } finally { await pool.end(); }

@@ -1,5 +1,5 @@
 ALTER TABLE v2.outbox DROP CONSTRAINT outbox_delivery_channel_check;
-ALTER TABLE v2.outbox ADD CHECK (delivery_channel IN ('events','reasoning-notice','owner-review'));
+ALTER TABLE v2.outbox ADD CHECK (delivery_channel IN ('events','reasoning-notice','workflow-notice','owner-review'));
 
 ALTER POLICY scoped_read ON v2.plan_critique_entries USING (v2.owned(scope_id, 'command') OR v2.owned(scope_id, 'dispatch'));
 

@@ -9,27 +9,34 @@ import type { Collected, ContextCollector } from './collection.ts';
 import { EvidenceFailure, provenanceManifest, ScopedEvidence } from './collection.ts';
 
 export const MaterialUnknown = z.strictObject({ kind: z.literal('material_unknown'), statement: text, validationMethod: text });
-const Claim = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('verified_fact'), statement: text, citation: EvidenceRefSchema,
-    start: revision, end: revision }),
-  AssumptionSchema,
-  MaterialUnknown,
-]);
-export const Claims = z.array(Claim).max(32);
+const Fact = z.strictObject({ kind: z.literal('verified_fact'), statement: text, citation: EvidenceRefSchema });
+export const Claims = z.array(z.discriminatedUnion('kind', [
+  Fact.extend({ start: revision, end: revision }), AssumptionSchema, MaterialUnknown,
+])).max(32);
+const ProposedClaims = z.array(z.discriminatedUnion('kind', [
+  // Older prompts may elicit offsets alongside the quote. Only the server assigns the stored range.
+  Fact.extend({ quote: text, start: z.int().optional(), end: z.int().optional() }), AssumptionSchema, MaterialUnknown,
+])).max(32);
 const decode = (bytes: Uint8Array) => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
 const parseBytes = (item: Collected): unknown => JSON.parse(decode(item.bytes));
 
-export function verifyClaims(raw: unknown, evidence: readonly Collected[]) {
-  const claims = Claims.parse(raw);
+export function verifyClaims(raw: unknown, evidence: readonly Collected[]): z.infer<typeof Claims> {
+  const claims = ProposedClaims.parse(raw);
   const sources = new Map(evidence.map(item => [canonicalDigest(item.ref), item]));
   if (sources.size !== evidence.length) throw new Error('ambiguous_reasoning_evidence');
-  for (const claim of claims) {
-    if (claim.kind !== 'verified_fact') continue;
-    const source = sources.get(canonicalDigest(claim.citation));
-    if (!source || claim.end <= claim.start || claim.end > source.bytes.byteLength
-      || decode(source.bytes.subarray(claim.start, claim.end)) !== claim.statement) throw new Error('unverified_context_fact');
-  }
-  return claims;
+  return claims.map(claim => {
+    if (claim.kind !== 'verified_fact') return claim;
+    const { kind, statement, citation, quote } = claim;
+    const source = sources.get(canonicalDigest(citation));
+    if (!source || statement !== quote) throw new Error('unverified_context_fact');
+    const needle = Buffer.from(quote, 'utf8');
+    // Encoding replaces lone surrogates. Reject them to preserve exact text equality.
+    if (needle.toString('utf8') !== quote) throw new Error('unverified_context_fact');
+    const { bytes } = source;
+    const start = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).indexOf(needle);
+    if (start < 0) throw new Error('unverified_context_fact');
+    return { kind, statement, citation, start, end: start + needle.length };
+  });
 }
 
 const AcId = z.string().min(1).max(180);

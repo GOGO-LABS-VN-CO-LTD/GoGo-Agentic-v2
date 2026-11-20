@@ -6,7 +6,7 @@ type WorkflowRun = {
 type Job = { run_attempt: number; name: string; conclusion: string | null; steps?: { name: string; conclusion: string | null }[] };
 
 export async function findCiReceipt(
-  api: string, repository: string, token: string, candidate: string, request: typeof fetch = fetch,
+  api: string, repository: string, token: string, candidate: string, request: typeof fetch = fetch, shard?: string,
 ): Promise<number | null> {
   async function* pages<T>(path: string, key: string, filters: Record<string, string> = {}): AsyncGenerator<T> {
     const url = new URL(`${api}/repos/${repository}/actions/${path}`);
@@ -27,15 +27,21 @@ export async function findCiReceipt(
     }
   }
 
-  const verification = `Verify and build V2 (${candidate})`;
+  const shardSteps = {
+    'integration-postgres': `Reject a skipped or empty integration run (${candidate})`,
+    'integration-temporal': `Temporal lifecycle and workflow integration (${candidate})`,
+    'integration-launcher': `Supervised read-only launcher integration (${candidate})`,
+  };
+  const verification = shard ? shardSteps[shard as keyof typeof shardSteps] : `Verify and build V2 (${candidate})`;
+  if (!verification) throw new Error('Unknown integration shard');
   const runs = pages<WorkflowRun>('workflows/ci.yml/runs', 'workflow_runs', { head_sha: candidate });
   for await (const run of runs) {
     if (run.path !== '.github/workflows/ci.yml' || run.head_sha !== candidate ||
-        run.status !== 'completed' || run.conclusion !== 'success' ||
+        (!shard && (run.status !== 'completed' || run.conclusion !== 'success')) ||
         !Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) continue;
     const jobs = pages<Job>(`runs/${run.id}/attempts/${run.run_attempt}/jobs`, 'jobs');
     for await (const job of jobs) {
-      if (job.run_attempt === run.run_attempt && job.name === 'v2' && job.conclusion === 'success' &&
+      if (job.run_attempt === run.run_attempt && job.name === (shard ?? 'v2') && job.conclusion === 'success' &&
           job.steps?.some(step => step.name === verification && step.conclusion === 'success')) return run.id;
     }
   }
@@ -43,10 +49,10 @@ export async function findCiReceipt(
 }
 
 if (import.meta.main) {
-  const { GITHUB_API_URL, GITHUB_REPOSITORY, GH_TOKEN, CANDIDATE_SHA, GITHUB_OUTPUT } = process.env;
+  const { GITHUB_API_URL, GITHUB_REPOSITORY, GH_TOKEN, CANDIDATE_SHA, GITHUB_OUTPUT, CI_INTEGRATION_SHARD } = process.env;
   if (!GITHUB_API_URL || !GITHUB_REPOSITORY || !GH_TOKEN || !CANDIDATE_SHA || !GITHUB_OUTPUT ||
       !/^[a-f0-9]{40}$/.test(CANDIDATE_SHA)) throw new Error('Missing GitHub Actions receipt lookup context');
-  const receipt = await findCiReceipt(GITHUB_API_URL, GITHUB_REPOSITORY, GH_TOKEN, CANDIDATE_SHA);
+  const receipt = await findCiReceipt(GITHUB_API_URL, GITHUB_REPOSITORY, GH_TOKEN, CANDIDATE_SHA, fetch, CI_INTEGRATION_SHARD);
   appendFileSync(GITHUB_OUTPUT, `reused=${receipt !== null}\n`);
-  if (receipt !== null) console.log(`Reusing V2 verification for ${CANDIDATE_SHA} from CI run ${receipt}`);
+  if (receipt !== null) console.log(`Reusing ${CI_INTEGRATION_SHARD ?? 'V2'} verification for ${CANDIDATE_SHA} from CI run ${receipt}`);
 }

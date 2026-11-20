@@ -8,3 +8,5 @@ Production rewrite of GoGo-Agentic as a TypeScript multi-agent software-engineer
 - Status: **NOT PRODUCTION READY**.
 
 The [foundation records](docs/README.md) cover the TypeScript workspace, offline V1 parity inputs and verification commands.
+
+CI verifies the same candidate SHA in `v2` and the parallel Blacksmith jobs `integration-postgres`, `integration-temporal` and `integration-launcher`.

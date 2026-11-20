@@ -9,6 +9,7 @@ import { cliArgs, LAUNCH_MS, MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, CLI_ROUTES } fr
 import type { Role } from '../reasoning/routes.ts';
 import type { EffectFenceToken } from '../persistence/effects.ts';
 import { PRE_TURN_AUTH_EXIT, PRE_TURN_AUTH_LABEL } from './pins.ts';
+import { CLAUDE_TOKEN_MOUNT, isClaudeTokenFile } from './claude-token.ts';
 import { exactPath } from './snapshot.ts';
 import type { Turn } from './slots.ts';
 
@@ -96,12 +97,16 @@ function successful(result: Result) {
   return result.output.trim();
 }
 
-async function providerLogin(operatorHome: string, provider: Turn['provider']) {
+async function providerLogin(operatorHome: string, provider: Turn['provider'], claudeTokenFile?: string) {
   try {
-    const home = await exactPath(operatorHome);
-    const file = await exactPath(join(home, provider === 'codex' ? '.codex/auth.json' : '.claude/.credentials.json'));
+    const useToken = provider === 'claude' && claudeTokenFile !== undefined;
+    const file = await exactPath(useToken ? claudeTokenFile
+      : join(await exactPath(operatorHome), provider === 'codex' ? '.codex/auth.json' : '.claude/.credentials.json'));
     const auth = await stat(file);
-    if (auth.isFile() && auth.uid !== 0 && !(auth.mode & 0o077) && auth.size > 0) return { file, auth };
+    if (useToken ? isClaudeTokenFile(auth, process.getuid?.())
+      : auth.isFile() && auth.uid !== 0 && !(auth.mode & 0o077) && auth.size > 0) {
+      return { file, auth, destination: useToken ? CLAUDE_TOKEN_MOUNT : '/provider-auth' };
+    }
   } catch { /* Discard credential paths and filesystem diagnostics. */ }
   throw failed('unsafe_provider_login', undefined, 'auth');
 }
@@ -115,7 +120,7 @@ export type PreparedLaunch = {
 export class DockerLauncher {
   constructor(private readonly docker: DockerClient, private readonly config: {
     image: string; egressImage: string; operatorHome: string; daemonId: string;
-    egressPrefix: string;
+    egressPrefix: string; claudeTokenFile?: string;
   }) {}
 
   async #daemon(signal?: AbortSignal) {
@@ -172,7 +177,7 @@ export class DockerLauncher {
     const name = `v2-node-${z.uuid().parse(turn.nonce)}`;
     const sidecar = `${z.string().regex(/^[a-z][a-z0-9-]{2,40}$/).parse(this.config.egressPrefix)}-${provider}`;
     const tree = await exactPath(treeInput);
-    const { file, auth } = await providerLogin(this.config.operatorHome, provider);
+    const { file, auth, destination } = await providerLogin(this.config.operatorHome, provider, this.config.claudeTokenFile);
     await this.#daemon(signal);
     const [image, proxyImage, proxy] = await Promise.all([this.#image(this.config.image), this.#image(this.config.egressImage),
       this.#inspect(sidecar)]);
@@ -185,7 +190,7 @@ export class DockerLauncher {
     successful(await this.docker(['exec', proxy.Id, 'node', '--experimental-strip-types', entry, 'probe'],
       signal ? { signal } : undefined));
     const binds = ['--mount', `type=bind,src=${tree},dst=/repo,readonly`,
-      '--mount', `type=bind,src=${file},dst=/provider-auth,readonly`];
+      '--mount', `type=bind,src=${file},dst=${destination},readonly`];
     await this.#probeBinds(image, binds, signal);
     const scratch = `rw,nosuid,nodev,noexec,uid=${auth.uid},gid=${auth.gid},mode=0700,size=256m`;
     const command = [provider, ...cliArgs(role)];

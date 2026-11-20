@@ -27,7 +27,7 @@ export type ReasoningProvider = typeof ROUTES[Role]['provider'];
 
 export const LAUNCH_MS = 45_000;
 export const MAX_PROMPT_BYTES = 24 * 1024;
-export const MAX_OUTPUT_BYTES = 256 * 1024;
+export { MAX_OUTPUT_BYTES } from '../launcher/pins.ts';
 
 export function cliArgs(role: Role): string[] {
   const route = CLI_ROUTES[role];

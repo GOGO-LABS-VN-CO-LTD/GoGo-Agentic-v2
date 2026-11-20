@@ -33,7 +33,7 @@ Each local Docker daemon and pair of shared host accounts uses one mode-0700 ope
 | Provider | Approved hosts | Shared auth file |
 | --- | --- | --- |
 | Codex | `chatgpt.com`, `auth.openai.com`, `api.openai.com` | `~/.codex/auth.json` |
-| Claude | `api.anthropic.com` | `~/.claude/.credentials.json` |
+| Claude | `api.anthropic.com` | Operator token file. Without a configured token file, the launcher uses `~/.claude/.credentials.json`. |
 
 After a lost Docker client, watchdog exit, identity mismatch or restart with a hold, fence the provider. The operator must verify the original daemon, full container ID, image and turn/attempt labels. Remove by verified full ID and confirm absence on that daemon. An empty lookup alone cannot clear a lost create or establish provider-side absence. Use `reconcileReasoning` with an independently verified stop receipt and the exact attempt. It delegates to `Effects.reconcile`. A persisted verified observation can confirm the attempt. An unset G1 start marker plus authoritative stop can prove absence. A started attempt with missing readback stays quarantined. Reconcile usage from authoritative provider evidence through the G1 ledger. Never rerun the sample or release a quarantined slot solely because the host PID disappeared or was reused.
 
@@ -43,7 +43,7 @@ Apply migrations through `0014_exhausted_reasoning_claim.sql` using the existing
 
 | Host path | UID and reach | Disposition |
 | --- | --- | --- |
-| Shared provider login | DEV operator UID owns and refreshes the two host auth files. The launcher uses the file owner's UID and one read-only auth mount. | Owner accepted that prompt injection can expose the mounted provider token. No broader host credential access was approved. |
+| Shared provider login | DEV operator UID owns and maintains the host auth files. The launcher uses the file owner's UID and one read-only auth mount. | Owner accepted that prompt injection can expose the mounted provider token. No broader host credential access was approved. |
 | Docker supervisor and provider slots | DEV operator runs the Docker client against the registered daemon and owns the private snapshot/slot root. The daemon can read its mounts. The agent has no daemon socket. | Verify operator UID, daemon ID, state-root owner and credentials on the installed host. |
 | Egress sidecars | Container UID/GID 10001. Each sidecar owns one socket volume and has network access with the domain policy above. Agents mount only that provider volume read-only. | Verify image IDs, network and mounted volumes in DEV. |
 | Credential and effect brokers | Trusted worker service identity has scoped PostgreSQL command, export, finance and dispatch privileges. The launcher host account can read the approved auth file. | Record installed worker UID, DB role, key custody and allowed tool grant. |
@@ -58,13 +58,16 @@ V1's existing CLI path still uses the same host account. Its launcher has no ver
 
 1. Generate and review the lockfile with the two exact dependency pins. Then use `npm ci --no-audit --no-fund` and `npm run check`. The existing offline installation can run local checks, but contains neither LangGraph nor its dependencies.
 2. Run `npm run test:it`, `npm run test:temporal:it` and `npm run test:launcher:it` in the Docker-capable lane. The launcher job builds the egress and stub targets from the same digest-pinned base. It uses fake credentials and makes no model call. The PostgreSQL gate is unchanged.
-3. On the authorized DEV host run `npm run build:reasoning-images -- build` with `V2_DOCKER` set to the absolute Docker binary and `V2_DOCKER_HOST` to the approved Unix endpoint. Record the two printed candidate IDs for DEV review. Set `V2_EXPECTED_AGENT_DIGEST` and `V2_EXPECTED_EGRESS_DIGEST` to the approved full IDs and run `npm run build:reasoning-images -- verify`. Verification inspects both local objects by immutable ID before tagging either. The default command also verifies. After successful verification, set `V2_REAL_AGENT_IMAGE` and `V2_REAL_EGRESS_IMAGE` to the verified immutable IDs or their published registry tag+digest refs. Bring up the proxies with `npm run build:reasoning-images -- proxy`. Refresh both CLI logins on the host under the same exclusive window before running.
-4. Prepare a mode-0700 state root shared by all V2 workers on the Docker endpoint, and an independently refreshed V1 permit file conforming to the schema in the real-node test. The permit identifies the window and V1 receipt, sets `exclusiveCodexWindow`, `exclusiveClaudeWindow` and `g3VerifiedAuthor` to true, and records baseline, live measurements and stop thresholds. Capture numeric reserve before starting, refresh within 30 seconds and withdraw the permit on threshold crossing or lost monitoring. Approve export of the committed `README.md` of the selected local GoGo repository and point the runner at it.
+3. On the authorized DEV host run `npm run build:reasoning-images -- build` with `V2_DOCKER` set to the absolute Docker binary and `V2_DOCKER_HOST` to the approved Unix endpoint. Record the two printed candidate IDs for DEV review. Set `V2_EXPECTED_AGENT_DIGEST` and `V2_EXPECTED_EGRESS_DIGEST` to the approved full IDs and run `npm run build:reasoning-images -- verify`. Verification inspects both local objects by immutable ID before tagging either. The default command also verifies. After successful verification, set `V2_REAL_AGENT_IMAGE` and `V2_REAL_EGRESS_IMAGE` to the verified immutable IDs or their published registry tag+digest refs. Bring up the proxies with `npm run build:reasoning-images -- proxy`. Refresh the Codex CLI login on the host under the same exclusive window before running. Use the rebuilt agent image for the Claude token mount.
+4. Run `claude setup-token` once and save the token as a single line in a mode-0600 regular file outside the repository, owned by the operator. Use its canonical absolute path for `V2_REAL_CLAUDE_TOKEN_FILE`. The file accepts 32–4096 bytes including an optional final line ending. The launcher mounts it read-only and the container supplies `CLAUDE_CODE_OAUTH_TOKEN` to the Claude child. Prepare a mode-0700 state root shared by all V2 workers on the Docker endpoint and an independently refreshed V1 permit file conforming to the schema in the real-node test. The permit identifies the window and V1 receipt, sets `exclusiveCodexWindow`, `exclusiveClaudeWindow` and `g3VerifiedAuthor` to true, and records baseline, live measurements and stop thresholds. Capture numeric reserve before starting, refresh within 30 seconds and withdraw the permit on threshold crossing or lost monitoring. Approve export of the committed `README.md` of the selected local GoGo repository and point the runner at it.
+
+   Create a new state directory at a unique absolute path for every rerun and use a fresh one-use permit. Never delete the previous state directory with `rm -rf` and recreate it at the same path. On 2026-11-21, Docker Desktop VirtioFS kept a stale handle after that sequence and reported `bind source path does not exist` for bind sources under the recreated path.
 
 ```sh
 V2_REAL_NODE=g3-verified-author \
 V2_REAL_REPO=/absolute/approved-gogo-repo \
-V2_REAL_STATE=/absolute/private-v2-broker-state \
+V2_REAL_STATE=/absolute/private-v2-broker-state-new-run \
+V2_REAL_CLAUDE_TOKEN_FILE=/absolute/private-claude-token \
 V2_REAL_V1_PERMIT=/absolute/live-v1-permit.json \
 npm run test:real-node
 ```

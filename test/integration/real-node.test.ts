@@ -58,6 +58,7 @@ const realConfig = z.object({
   V2_REAL_AGENT_IMAGE: z.string().min(1),
   V2_REAL_EGRESS_IMAGE: z.string().min(1),
   V2_REAL_STATE: z.string().min(1),
+  V2_REAL_CLAUDE_TOKEN_FILE: z.string().min(1).optional(),
   V2_REAL_V1_PERMIT: z.string().min(1),
   V2_DOCKER: z.string().min(1),
   V2_DOCKER_HOST: z.string().startsWith('unix:///'),
@@ -179,7 +180,8 @@ void test('G3 verified author through real providers, critique, Owner approval a
   const daemon = await docker(['info', '--format', '{{.ID}}']);
   assert.equal(daemon.code, 0);
   const launcher = new DockerLauncher(docker, { image: env.V2_REAL_AGENT_IMAGE, egressImage: env.V2_REAL_EGRESS_IMAGE,
-    operatorHome: await realpath(homedir()), daemonId: daemon.output.trim(), egressPrefix: 'gogo-v2-egress' });
+    operatorHome: await realpath(homedir()), daemonId: daemon.output.trim(), egressPrefix: 'gogo-v2-egress',
+    ...(env.V2_REAL_CLAUDE_TOKEN_FILE !== undefined && { claudeTokenFile: env.V2_REAL_CLAUDE_TOKEN_FILE }) });
   const slots = new ProviderSlots(join(stateDir, 'slots.sqlite'));
   t.after(() => slots.close());
   // The supervised measurement process continually refreshes this file and

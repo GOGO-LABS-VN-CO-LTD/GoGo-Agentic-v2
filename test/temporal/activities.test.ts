@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ApplicationFailure } from '@temporalio/activity';
+import { MockActivityEnvironment } from '@temporalio/testing';
 import { z } from 'zod';
 import { Commands } from '../../src/persistence/commands.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
-import { controlActivities } from '../../src/temporal/activities.ts';
+import { controlActivities, reasoningActivities } from '../../src/temporal/activities.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import { gogo } from '../contracts/fixtures.ts';
-import { workerContext } from '../integration/temporal-fixture.ts';
+import { pathFor, workerContext } from '../integration/temporal-fixture.ts';
 
 void test('V2-R01 Activity failures classify permanent causes and redact diagnostics', async () => {
   const anchor = { ref: { goal: 'a'.repeat(64), lineage: '50acd9c5-395e-46d0-b82d-f729ca9356eb' },
@@ -40,4 +41,25 @@ void test('V2-R01 Activity failures classify permanent causes and redact diagnos
     inputError = cause;
     await assert.rejects(activities.poll(anchor), validate(type, nonRetryable));
   }
+});
+
+void test('V2-R01 uncertain execution and its retained claim report reconciliation without retrying the Activity', async t => {
+  const broker = new ConnectionBroker({ connect: () => assert.fail('unexpected DB operation'), end: () => Promise.resolve() },
+    { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) });
+  const order = new GoalOrder(broker, workerContext, gogo, new Commands(broker));
+  const path = pathFor('uncertain-execution');
+  const input = { ref: { goal: 'a'.repeat(64), lineage: '50acd9c5-395e-46d0-b82d-f729ca9356eb' },
+    cursor: { sequence: 1, token: 'b'.repeat(64) } };
+  let claimed = false;
+  t.mock.method(order, 'claim', (): ReturnType<GoalOrder['claim']> => {
+    if (claimed) return Promise.resolve({ status: 'uncertain' });
+    claimed = true;
+    return Promise.resolve({ status: 'ready', path });
+  });
+  const run = t.mock.fn(() => Promise.reject(new Error('reasoning_effect_reconciliation_required')));
+  const { reason } = reasoningActivities(order, run);
+  const failure = { type: 'GOAL_REASONING_RECONCILIATION_REQUIRED', nonRetryable: true };
+  await assert.rejects(new MockActivityEnvironment().run(reason, input), { ...failure, message: 'Goal activity unavailable' });
+  await assert.rejects(new MockActivityEnvironment().run(reason, input), { ...failure, message: 'Goal reasoning requires reconciliation' });
+  assert.equal(run.mock.callCount(), 1);
 });

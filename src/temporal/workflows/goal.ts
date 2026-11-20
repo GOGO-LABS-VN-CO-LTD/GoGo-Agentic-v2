@@ -1,8 +1,8 @@
 import {
-  CancellationScope, condition, continueAsNew, defineQuery, defineSignal, isCancellation, log, patched,
+  ActivityFailure, ApplicationFailure, CancellationScope, condition, continueAsNew, defineQuery, defineSignal, isCancellation, log, patched,
   proxyActivities, setHandler, uuid4, workflowInfo,
 } from '@temporalio/workflow';
-import { POLL_MS, reduce, RETRY_FENCE_SIGNAL, shouldRollover, STATE_QUERY, terminal, WAKE_SIGNAL } from './protocol.ts';
+import { POLL_MS, REASONING_RECONCILIATION_REQUIRED, reduce, RETRY_FENCE_SIGNAL, shouldRollover, STATE_QUERY, terminal, WAKE_SIGNAL } from './protocol.ts';
 import type { Anchor, BlockReason, ControlActivities, ReasoningActivities, Snapshot, WorkflowBlock } from './protocol.ts';
 import { retryTransition, TransitionBlocked } from './retry.ts';
 
@@ -185,9 +185,16 @@ export async function goalWorkflow(start: Start): Promise<void> {
         const trigger = state.reasoningTrigger;
         const progress = state.reasoningRetry ??= { failures: 0, retryAt: 0 };
         work = current;
-        void current.scope.run(() => retryTransition('reason', () =>
-          actions.reason(trigger ? { ...anchor(), trigger } : anchor()), progress)).then(result => {
-          current.stalled = result === 'superseded';
+        void current.scope.run(() => retryTransition('reason', async () => {
+          try {
+            return await actions.reason(trigger ? { ...anchor(), trigger } : anchor());
+          } catch (error) {
+            if (error instanceof ActivityFailure && error.cause instanceof ApplicationFailure
+                && error.cause.type === REASONING_RECONCILIATION_REQUIRED) return 'reconciliation_required';
+            throw error;
+          }
+        }, progress)).then(result => {
+          current.stalled = result === 'superseded' || result === 'reconciliation_required';
           if (work === current) {
             delete state.reasoningRetry;
             if (result === 'queued') nextReasoningAt = Date.now() + POLL_MS;

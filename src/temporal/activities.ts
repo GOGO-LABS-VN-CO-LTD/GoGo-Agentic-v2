@@ -6,7 +6,7 @@ import type { GoalPath } from '../contracts/scope.ts';
 import type { GoalOrder } from './store.ts';
 import { WorkflowBlockSchema } from '../persistence/commands.ts';
 import { anchorSchema, ensureEnvelope, goalRefSchema, reasoningAnchorSchema, stepSchema, waitRefSchema } from './wire.ts';
-import { blockReasons } from './workflows/protocol.ts';
+import { blockReasons, REASONING_RECONCILIATION_REQUIRED } from './workflows/protocol.ts';
 import type { BlockReason, ControlActivities, ReasoningActivities } from './workflows/protocol.ts';
 
 type Outcome = Extract<WorkerControl, { kind: 'reasoned' }>;
@@ -37,7 +37,6 @@ function permanentReason(error: unknown): BlockReason | undefined {
   if (authorityErrors.has(error.message)) return 'GOAL_AUTHORITY_REVOKED';
   if (schemaErrors.has(error.message)) return 'GOAL_SCHEMA_MISMATCH';
   if (invalidInputs.has(error.message)) return 'GOAL_INVALID_INPUT';
-  if (uncertainReasoning.has(error.message)) return 'GOAL_REASONING_FENCED';
   if (error.message === 'unsupported_reasoning_history' || error.message.startsWith('unsupported_reasoning_history:')) {
     return 'GOAL_UNSUPPORTED_REASONING_HISTORY';
   }
@@ -60,6 +59,9 @@ async function bounded<T>(work: () => Promise<T>): Promise<T> {
   } catch (error) {
     // Do not attach the caught exception, raw inputs, logs or failure details.
     if (error instanceof CancelledFailure) throw new CancelledFailure('Goal activity cancelled');
+    if (error instanceof Error && uncertainReasoning.has(error.message)) {
+      throw ApplicationFailure.nonRetryable('Goal activity unavailable', REASONING_RECONCILIATION_REQUIRED);
+    }
     const reason = permanentReason(error);
     if (reason) throw ApplicationFailure.nonRetryable('Goal activity requires operator recovery', reason);
     throw ApplicationFailure.retryable('Goal activity unavailable', 'GOAL_ACTIVITY_UNAVAILABLE');
@@ -115,7 +117,7 @@ export function reasoningActivities(order: GoalOrder, run: RunReasoning): Reason
         return order.finish(input, claim.path, result);
       });
       if (outcome === 'uncertain') {
-        throw ApplicationFailure.nonRetryable('Goal reasoning requires reconciliation', 'GOAL_REASONING_FENCED');
+        throw ApplicationFailure.nonRetryable('Goal reasoning requires reconciliation', REASONING_RECONCILIATION_REQUIRED);
       }
       return outcome;
     },

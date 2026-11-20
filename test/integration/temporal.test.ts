@@ -13,7 +13,7 @@ import { goalKey, workflowKey } from '../../src/persistence/commands.ts';
 import { postgresPool, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
-import { STATE_QUERY, WAKE_SIGNAL, reduce } from '../../src/temporal/workflows/protocol.ts';
+import { REASONING_RECONCILIATION_REQUIRED, STATE_QUERY, WAKE_SIGNAL, reduce } from '../../src/temporal/workflows/protocol.ts';
 import { gogo, evidence } from '../contracts/fixtures.ts';
 import {
   approvalPath, dependencies, environmentId, fields, fixtureCallback, fixturePlan, goalFor, markers, namespace,
@@ -185,33 +185,38 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     await replacement.kill('SIGTERM');
   });
 
-  await t.test('Heartbeat loss is surfaced without a second execution or automatic slot release', async st => {
+  await t.test('Heartbeat loss pauses for reconciliation and retains the claim without a permanent fence', async st => {
     const path = pathFor('heartbeat-loss');
     const worker = process(st, 'fixture-a', 'heartbeat-loss');
     await worker.wait('ready');
     await create(path);
     await control(path, 'start', 1, { kind: 'start_reasoning' });
     await worker.wait('reasoning');
-    const blocked = await stateAt(handle(path), s => s.blockRecorded === true, 'Goal to fence after heartbeat loss');
-    assert.equal(blocked.blocked?.reason, 'GOAL_REASONING_FENCED');
+    const paused = await stateAt(handle(path), s => s.phase === 'paused' || s.fence, 'Goal to pause after heartbeat loss');
+    assert.equal(paused.phase, 'paused');
+    assert.equal(paused.fence, false);
+    assert.equal(paused.blocked, undefined);
+    assert.equal(paused.reasoningRetry, undefined);
     const history = await handle(path).fetchHistory();
     assert.ok(history.events?.some(({ activityTaskStartedEventAttributes: started }) =>
       started?.attempt === 2 && decodeTimeoutType(started.lastFailure?.timeoutFailureInfo?.timeoutType) === TimeoutType.HEARTBEAT),
     'reasoning retry must follow a heartbeat timeout');
     assert.equal(worker.messages.filter(message => message === 'reasoning').length, 1);
-    const before = await withConnection(admin, sql => sql.query(
+    const claim = () => withConnection(admin, sql => sql.query(
       'SELECT status FROM v2.reasoning_segments WHERE scope_id=$1 AND goal_id=$2', [...goalKey(path)]));
-    assert.deepEqual(before.rows, [{ status: 'running' }]);
+    assert.deepEqual((await claim()).rows, [{ status: 'running' }]);
     const status = await ingress.status(ownerContext, path);
     await assert.rejects(control(path, 'unsafe-resume', status.commandRevision, {
-      kind: 'resume_blocked', blockId: blocked.blocked?.id, evidence: question,
+      kind: 'resume', evidence: question,
     }), /reconciliation_required/);
-    await assert.rejects(control(path, 'cancel', status.commandRevision, { kind: 'cancel', confirmed: true, reason: evidence }),
-      /workflow_recovery_required/);
     await worker.releaseReasoning();
     await worker.wait('reasoning-exit');
-    assert.equal((await inspectHead(path))?.admission_open, false);
-    await handle(path).terminate();
+    assert.partialDeepStrictEqual(await inspectHead(path), { admission_open: false, workflow_fenced: false });
+    const cancelled = await control(path, 'cancel', status.commandRevision, { kind: 'cancel', confirmed: true, reason: evidence });
+    await stateAt(handle(path), s => s.phase === 'cancelling');
+    await control(path, 'finish', cancelled.event.sequence, { kind: 'finish_cancel', evidence });
+    await handle(path).result();
+    assert.deepEqual((await claim()).rows, [{ status: 'reconciled' }]);
     await worker.kill('SIGTERM');
   });
 
@@ -396,11 +401,11 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     await worker.wait('ready');
     await create(path);
     await control(path, 'start', 1, { kind: 'start_reasoning' });
-    await stateAt(handle(path), s => s.blocked?.reason === 'GOAL_REASONING_FENCED' && s.blockRecorded === true);
+    await stateAt(handle(path), s => s.phase === 'paused');
     const history = await handle(path).fetchHistory();
     scanHistory(history);
     assert.ok(history.events?.some(event =>
-      event.activityTaskFailedEventAttributes?.failure?.applicationFailureInfo?.type === 'GOAL_REASONING_FENCED'));
+      event.activityTaskFailedEventAttributes?.failure?.applicationFailureInfo?.type === REASONING_RECONCILIATION_REQUIRED));
     scanHistory(await handle(path).describe());
     assert.equal(worker.messages.filter(message => message === 'reasoning').length, 1);
     await worker.kill('SIGTERM');

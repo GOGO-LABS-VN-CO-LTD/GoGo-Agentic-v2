@@ -16,6 +16,7 @@ export const blockReasons = [
   'GOAL_SCHEMA_MISMATCH', 'GOAL_INVALID_INPUT', 'GOAL_AUTHORITY_REVOKED', 'GOAL_UNSUPPORTED_REASONING_HISTORY',
   'GOAL_REASONING_FENCED', 'GOAL_PERMANENT_FAILURE', 'GOAL_RETRY_BUDGET_EXHAUSTED', 'GOAL_WORKFLOW_CANCELLED',
 ] as const;
+export const REASONING_RECONCILIATION_REQUIRED = 'GOAL_REASONING_RECONCILIATION_REQUIRED';
 export type BlockReason = typeof blockReasons[number];
 export type WorkflowBlock = { id: string; reason: BlockReason };
 export type RetryProgress = { failures: number; retryAt: number; reason?: BlockReason };

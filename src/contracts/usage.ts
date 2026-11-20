@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ServedSource, LaunchFailure } from './cli.ts';
+import { ServedSource, LaunchFailure } from './cli-diagnostics.ts';
 import { canonicalDigest } from './digests.ts';
 import {
   deny, id, ModelIdentitySchema, revision, RunPathSchema, sameRun, sameScope, ScopeSchema, TaskPathSchema,

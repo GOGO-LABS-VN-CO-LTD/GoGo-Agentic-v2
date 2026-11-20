@@ -99,7 +99,7 @@ export function contentBinding(path: GoalPath, sequence: number, stage: ContentS
   } };
 }
 
-async function originalOwnerQuestion(sql: Sql, path: GoalPath, control: LifecycleRecord, sequence: number) {
+export async function originalOwnerQuestion(sql: Sql, path: GoalPath, control: LifecycleRecord, sequence: number) {
   while (control.kind === 'answer') {
     const ref = control.wait;
     if (ref.revision >= sequence) return deny('invalid_reasoning_origin');
@@ -113,7 +113,19 @@ async function originalOwnerQuestion(sql: Sql, path: GoalPath, control: Lifecycl
     control = LifecycleRecordSchema.parse(origin?.workflow_control);
     sequence = ref.revision;
   }
-  return control.kind === 'start_reasoning' ? control.question : undefined;
+  if (control.kind === 'resume') {
+    // Bind to the most recent Owner start projected into reasoning on this Goal's lineage.
+    // Starts issued during other phases (including while paused) do not replace that origin.
+    const origin = (await sql.query(`SELECT o.workflow_control FROM v2.workflow_steps resumed
+      JOIN v2.workflow_steps s USING (scope_id,goal_id,lineage)
+      JOIN v2.outbox o ON (o.scope_id,o.goal_id,o.sequence)=(s.scope_id,s.goal_id,s.sequence)
+      WHERE (resumed.scope_id,resumed.goal_id,resumed.sequence)=($1,$2,$3) AND resumed.phase='reasoning'
+        AND s.sequence<resumed.sequence AND s.phase='reasoning' AND o.workflow_control->>'kind'='start_reasoning'
+      ORDER BY s.sequence DESC LIMIT 1`, [...goalKey(path), sequence])).rows[0];
+    control = LifecycleRecordSchema.parse(origin?.workflow_control);
+  }
+  if (control.kind !== 'start_reasoning') return deny('invalid_reasoning_origin');
+  return control.question;
 }
 
 export class ReasoningStore {
@@ -161,12 +173,17 @@ export class ReasoningStore {
       const candidates = (await sql.query(`SELECT body,ordinal FROM v2.reasoning_retries WHERE scope_id=$1 AND goal_id=$2
         AND sequence=$3 ORDER BY ordinal`, [...goalKey(path), sequence])).rows;
       let turn = first;
-      for (const [index, candidate] of candidates.entries()) {
+      // The schema admits at most 19 replacements. Classify the final attempt even without one.
+      for (let index = 0; index <= candidates.length; index++) {
         if (!await this.#read(sql, path, sequence, 'retryable', turn.invocation.invocationId)) break;
         // A pre-start retry has no observation. For an observed launch, even a legacy
         // retryable row must agree with the authenticated receipt under today's fence.
         const previous = await this.#recoveryReceipt(sql, path, sequence, turn.invocation.invocationId);
-        if (previous ? !hasTerminalReceipt(previous.receipt) : await this.#attemptStart(sql, turn) === 'started') return null;
+        if (previous ? !hasTerminalReceipt(previous.receipt) : await this.#attemptStart(sql, turn) === 'started') {
+          return { kind: 'reconciliation_required' as const, attempt: turn.attempt.deliveryAttemptId, provider: ROUTES[turn.args.role].provider };
+        }
+        const candidate = candidates[index];
+        if (!candidate) return null;
         const next = parseTurn(candidate.body);
         if (candidate.ordinal !== index + 1 || canonicalDigest(next.args) !== canonicalDigest(first.args)
             || next.invocation.invocationId === turn.invocation.invocationId
@@ -179,7 +196,6 @@ export class ReasoningStore {
         }
         turn = next;
       }
-      if (await this.#read(sql, path, sequence, 'retryable', turn.invocation.invocationId)) return null;
       if (!sameGoal(path, turn.intent.path) || turn.intent.expectedRevision !== sequence || turn.args.grantEpoch !== head.scope_epoch
           || (head.workflow_phase === 'executing' ? turn.intent.path.planId !== head.plan_id : turn.intent.path.planId === head.plan_id)) {
         return deny('stale_reasoning_request');
@@ -210,7 +226,7 @@ export class ReasoningStore {
         ...(head.workflow_phase === 'executing' && { task: { title: task.title, dod: task.dod } }),
         ...(question !== undefined && { question }),
       };
-      return { turn, ownerTask };
+      return { kind: 'ready' as const, turn, ownerTask };
     });
   }
 

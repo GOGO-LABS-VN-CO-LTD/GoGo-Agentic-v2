@@ -1,8 +1,8 @@
 import { z } from 'zod';
-import { LaunchFailure, ServedSource, launchFailure, projectCliDiagnostic } from '../contracts/cli.ts';
+import { CliReceipt, launchFailure, projectCliDiagnostic } from '../contracts/cli.ts';
 import { canonicalDigest } from '../contracts/digests.ts';
-import { id, ModelIdentitySchema } from '../contracts/scope.ts';
-import { RawUsageSchema, UsageLedgerRecordSchema, normalizeCliUsage } from '../contracts/usage.ts';
+import { id } from '../contracts/scope.ts';
+import { UsageLedgerRecordSchema, normalizeCliUsage } from '../contracts/usage.ts';
 import type { RawUsage, UsageInvocation, UsageSettlement } from '../contracts/usage.ts';
 import { PRE_TURN_AUTH_EXIT } from '../launcher/pins.ts';
 import { ROUTES } from './routes.ts';
@@ -27,12 +27,7 @@ const claudeResult = z.object({ type: z.literal('result'), result: z.string().op
   usage: z.object({ input_tokens: counter, output_tokens: counter, cache_read_input_tokens: counter,
     cache_creation_input_tokens: counter, reasoning_tokens: counter }),
 });
-export const CliReceipt = z.strictObject({
-  completedTurn: z.literal(true).optional(), preTurnRefusal: z.literal('auth').optional(),
-  servedSource: ServedSource.nullable().optional(), failure: LaunchFailure.optional(),
-  raw: RawUsageSchema, served: ModelIdentitySchema.nullable(), providerRequestId: id.nullable(),
-}).refine(value => value.raw.source !== 'codex_turn_completed' || value.servedSource !== 'provider_reported', 'codex_model_not_reported');
-export type CliReceipt = z.infer<typeof CliReceipt>;
+export { CliReceipt } from '../contracts/cli.ts';
 export const lost: CliReceipt = { servedSource: null, raw: { source: 'unavailable', reason: 'lost_response' }, served: null, providerRequestId: null };
 
 function codex(role: Role, output: string, invocation: string, launch?: VerifiedLaunch) {

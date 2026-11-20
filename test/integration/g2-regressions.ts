@@ -115,7 +115,8 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     const turn = await fixture.begin();
     await openCaseWindow(t, fixture);
     const loaded = await fixture.store.load(fixture.path, fixture.sequence, false);
-    assert.deepEqual(loaded?.ownerTask, { objective: fixture.create.goal.objective, question: 'What does the proof establish?' });
+    assert.ok(loaded?.kind === 'ready');
+    assert.deepEqual(loaded.ownerTask, { objective: fixture.create.goal.objective, question: 'What does the proof establish?' });
     const { launcher, launched } = launcherFixture(home, async () => {
       assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: [] });
       return 0;
@@ -165,7 +166,8 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     const claimed = { ...fixture.anchor(), trigger };
     assert.equal(claimed.cursor.sequence, trigger.sequence + 1);
     const pending = await fixture.store.load(fixture.path, trigger.sequence, false);
-    assert.equal(pending?.turn.invocation.invocationId, turn.invocation.invocationId);
+    assert.ok(pending?.kind === 'ready');
+    assert.equal(pending.turn.invocation.invocationId, turn.invocation.invocationId);
     const selected = fixture.plan.tasks.find(task => task.path.taskId === turn.intent.path.taskId)!;
     assert.deepEqual(pending?.ownerTask, { objective: fixture.create.goal.objective, task: { title: selected.title, dod: selected.dod } });
     const { launcher } = launcherFixture(home, () => Promise.resolve(0));
@@ -234,6 +236,45 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     assert.equal(await fixture.run(await fixture.runtime(available.launcher, slots, root), { ...fixture.anchor(), trigger }), 'complete');
     assert.deepEqual(replacement.invocation.requested, turn.invocation.requested);
     assert.deepEqual(await fixture.dbState(replacement.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
+  });
+
+  await t.test('R49-07 a legacy refusal fences its approved replacement and redelivers one reconciliation notice', async t => {
+    const { home, root, slots } = await launcherEnvironment(t);
+    const fixture = await caseFixture(t, bindingsA, 'r49-legacy-refusal', { approved: true });
+    const turn = await fixture.begin();
+    await openCaseWindow(t, fixture);
+    // Persist the encrypted readback in its historical form, before entrypoint refusal proofs existed.
+    const observe = fixture.store.observe.bind(fixture.store);
+    t.mock.method(fixture.store, 'observe', (...args: Parameters<typeof observe>) => {
+      const [path, sequence, request, observation, manifest, search] = args;
+      const { preTurnRefusal, ...legacy } = observation.receipt;
+      assert.equal(preTurnRefusal, 'auth');
+      return observe(path, sequence, request, { ...observation, receipt: { ...legacy,
+        failure: { class: 'auth', exitCode: 1, stderrTail: 'authentication rejected' } } }, manifest, search);
+    });
+    const { launcher, launched } = launcherFixture(home, () => Promise.resolve(PRE_TURN_AUTH_EXIT));
+    const notices: { attempt: string; code: string; eventId: string }[] = [];
+    const run = await fixture.runtime(launcher, slots, root, { notify(event) {
+      notices.push(event);
+      return notices.length === 2 ? Promise.reject(new Error('lost notice acknowledgement')) : Promise.resolve();
+    } });
+    const trigger = fixture.anchor().cursor;
+    assert.equal(await fixture.run(run), 'queued');
+    assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
+    const replacement = await fixture.bindTurn(1);
+    for (let i = 0; i < 3; i++) {
+      await fixture.project();
+      await assert.rejects(fixture.run(run, { ...fixture.anchor(), trigger }), /requires reconciliation/);
+    }
+    assert.deepEqual(notices.map(n => n.code), ['provider_unavailable', 'reconciliation_required', 'reconciliation_required']);
+    assert.ok(notices.every(n => n.attempt === turn.attempt.deliveryAttemptId));
+    assert.equal(notices[1]!.eventId, notices[2]!.eventId);
+    const persisted = await withConnection(admin, sql => sql.query(`SELECT n.event_id, o.delivered_at IS NOT NULL AS delivered
+      FROM v2.reasoning_notices n JOIN v2.outbox o USING(scope_id,goal_id,event_id)
+      WHERE (n.scope_id,n.goal_id)=($1,$2) AND n.code='reconciliation_required'`, fixture.keys));
+    assert.deepEqual(persisted.rows, [{ event_id: notices[1]!.eventId, delivered: true }]);
+    assert.deepEqual(await fixture.dbState(replacement.attempt.deliveryAttemptId), { start: undefined, statuses: [] });
+    assert.equal(launched.length, 1);
   });
 
   await t.test('G2-06 Product B registers while GoGo holds the database claim and gets the same provider next', async t => {

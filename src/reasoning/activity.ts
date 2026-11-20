@@ -86,10 +86,18 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
     store.deliverNotice(path, event =>
       withTimeout(() => config.notify({ ...event, code: Notice.parse(event.code) }), 2_000, 'notice_delivery_timeout'))
       .catch(() => false);
+  const loadTurn = async (path: GoalPath, sequence: number, claimed: boolean) => {
+    const result = await store.load(path, sequence, claimed);
+    if (result?.kind !== 'reconciliation_required') return result;
+    await store.notice(path, sequence, result.attempt, result.provider, result.kind);
+    await flush(path);
+    return result;
+  };
   const prepare: NonNullable<RunReasoning['prepare']> = async ({ path, expectedRevision, commandId }) => {
     await flush(path);
-    const loaded = await store.load(path, expectedRevision, false);
+    const loaded = await loadTurn(path, expectedRevision, false);
     if (!loaded) return false;
+    if (loaded.kind === 'reconciliation_required') return loaded.kind;
     const { turn } = loaded;
     const provider = ROUTES[turn.args.role].provider;
     if (slots.enqueue(provider, canonicalDigest(path.scope), commandId)) return true;
@@ -98,11 +106,12 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
   };
   const run: RunReasoning = async input => {
     const { path, expectedRevision: sequence, signal } = input;
-    const loaded = await store.load(path, sequence).catch(error => {
+    const loaded = await loadTurn(path, sequence, true).catch(error => {
       if (error instanceof Error && error.message === 'stale_reasoning_turn') return null;
       throw error;
     });
     if (!loaded) return 'queued';
+    if (loaded.kind === 'reconciliation_required') return loaded.kind;
     const { turn, ownerTask } = loaded;
     const { args, attempt, invocation, intent } = turn;
     const route = ROUTES[args.role];

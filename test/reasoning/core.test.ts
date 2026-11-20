@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -6,7 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { canonicalDigest, planDigest, sha256 } from '../../src/contracts/digests.ts';
-import * as cli from '../../src/contracts/cli.ts';
+import { providerVerifiedModel } from '../../src/contracts/cli.ts';
 import { allowedAuthority, matchesClientHello } from '../../src/launcher/egress.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { EMPTY_SCRATCH, evaluate, GRAPH_VERSION } from '../../src/reasoning/graph.ts';
@@ -255,7 +256,7 @@ void test('R49-01 request attestation yields only advisory output', async () => 
   assert.equal(result.proposal, undefined);
   assert.deepEqual(result.advisoryProposal, proposal);
   assert.equal(result.receipt.servedSource, 'attested_requested');
-  assert.equal(cli.providerVerifiedModel(settlement(invocation, result.receipt, true)), null);
+  assert.equal(providerVerifiedModel(settlement(invocation, result.receipt, true)), null);
   const synthesis = readCli('synthesis', output, 'final', { ...verified, model: ROUTES.synthesis.model });
   assert.equal(synthesis.receipt.failure?.class, 'identity_unverified');
   assert.equal(synthesis.proposal, undefined);
@@ -298,7 +299,7 @@ void test('R49-04 model-less Codex settlement rejects provider provenance and re
   assert.ok(UsageLedgerRecordSchema.safeParse(historical).success);
 });
 
-function continuationFixture(t: TestContext) {
+function continuationFixture(t: TestContext, resumed?: 'resume' | 'answer') {
   const path = { scope: gogo, goalId: intent.path.goalId };
   const first = { ...evidence, revision: 2 };
   const second = { ...evidence, revision: 5 };
@@ -308,7 +309,7 @@ function continuationFixture(t: TestContext) {
   const objective = 'Review the repository.';
   const commit = 'b'.repeat(40);
   const args = { role: 'investigator', snapshot: { repositoryId: 'example-repo', commit, files: [{ path: 'src/a.ts', digest: hash }] },
-    input: scoped, evidence: [], grantEpoch: epoch, previous: second };
+    input: scoped, evidence: [], grantEpoch: epoch, previous: resumed === 'resume' ? null : second };
   const turn = parseTurn({ args, invocation, intent: { ...intent, expectedRevision: sequence,
     approvedAction: { ...intent.approvedAction, argumentsDigest: canonicalDigest(args) } },
     attempt: { version: 1, path: intent.path, logicalActionId: intent.logicalActionId, deliveryAttemptId: 'attempt-1',
@@ -327,7 +328,7 @@ function continuationFixture(t: TestContext) {
       let rows: Record<string, unknown>[] = [];
       if (query.includes('FROM v2.goal_heads')) rows = [{ revision: sequence, sequence, scope_epoch: epoch, plan_id: null,
         admission_open: false, workflow_phase: 'reasoning', workflow_sequence: sequence }];
-      else if (query.includes('JOIN v2.workflow_steps')) rows = [{ phase: 'reasoning', kind: 'answer' }];
+      else if (query.includes('AS kind,s.token,s.phase')) rows = [{ phase: 'reasoning', kind: 'answer' }];
       else if (query.includes('FROM v2.reasoning_requests')) rows = [{ body: turn }];
       else if (retry.offered && query.includes('FROM v2.reasoning_retries')) {
         const deliveryAttemptId = 'replacement';
@@ -338,12 +339,14 @@ function continuationFixture(t: TestContext) {
       } else if (query.includes('FROM v2.delivery_attempts')) {
         rows = [{ started: retry.started, invocation_id: invocation.invocationId, body: turn.attempt }];
       } else if (query.includes('FROM v2.plan_versions')) rows = [{ plan, goal, digest: planDigest(plan) }];
-      else if (query.includes('AS objective')) rows = [{ objective, workflow_control: answer(second) }];
-      else if (query.includes('SELECT origin.workflow_control')) {
+      else if (query.includes('AS objective')) rows = [{ objective, workflow_control: resumed === 'resume' ? { kind: 'resume', evidence } : answer(second) }];
+      else if (query.includes("workflow_control->>'kind'='start_reasoning'")) {
+        rows = [{ workflow_control: { kind: 'start_reasoning', question } }];
+      } else if (query.includes('SELECT origin.workflow_control')) {
         const ref = visited.length ? first : second;
         assert.deepEqual(parameters, [scopeKey(gogo), path.goalId, ref.revision, ref, visited.length ? 5 : 8]);
         visited.push(ref.revision);
-        rows = [{ workflow_control: ref === second ? answer(first) : { kind: 'start_reasoning', question } }];
+        rows = [{ workflow_control: resumed ? { kind: 'resume', evidence } : ref === second ? answer(first) : { kind: 'start_reasoning', question } }];
       } else assert.match(query, /FROM v2.reasoning_(turns|retries)/);
       return Promise.resolve({ rows, rowCount: rows.length });
     },
@@ -356,7 +359,7 @@ function continuationFixture(t: TestContext) {
 void test('R49-03 store loads the original Owner question across two clarification answers', async t => {
   const { load, visited, objective, question } = continuationFixture(t);
   const loaded = await load();
-  assert.ok(loaded);
+  assert.ok(loaded?.kind === 'ready');
   assert.deepEqual(loaded.ownerTask, { objective, question });
   assert.deepEqual(visited, [5, 2]);
   assert.ok(buildReasoningPrompt('investigator', loaded.ownerTask, [], null, null)?.includes(JSON.stringify({ objective, question })));
@@ -370,9 +373,22 @@ void test('R49-02 historical retry marker still requires terminal readback or an
   const bytes = Buffer.from(JSON.stringify({ receipt, succeeded: false, observationDigest: hash }));
   t.mock.method(encryption, 'open', () => Promise.resolve(bytes));
   retry.body = { keyId: 'key', digest: sha256(bytes), ciphertext: 'QQ==' };
-  assert.equal(await load(), null);
+  assert.deepEqual(await load(), { kind: 'reconciliation_required', attempt: 'attempt-1', provider: 'codex' });
   retry.body = undefined;
-  assert.equal(await load(), null);
+  assert.deepEqual(await load(), { kind: 'reconciliation_required', attempt: 'attempt-1', provider: 'codex' });
   retry.started = false;
-  assert.equal((await load())?.turn.invocation.invocationId, 'next');
+  const replacement = await load();
+  assert.ok(replacement?.kind === 'ready');
+  assert.equal(replacement.turn.invocation.invocationId, 'next');
+});
+
+void test('R49-08 resumed and answered prompts retain the originating Owner wording', async t => {
+  for (const stage of ['resume', 'answer'] as const) {
+    const { load, question } = continuationFixture(t, stage);
+    const loaded = await load();
+    assert.ok(loaded && 'ownerTask' in loaded);
+    const prompt = buildReasoningPrompt('investigator', loaded.ownerTask, [], null, null);
+    assert.ok(prompt);
+    assert.deepEqual(z.object({ ownerTask: z.object({ question: z.string() }) }).parse(JSON.parse(prompt)).ownerTask, { question });
+  }
 });

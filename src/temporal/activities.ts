@@ -8,10 +8,10 @@ import type { ControlActivities, ReasoningActivities, ReasoningAnchor } from './
 
 type Outcome = Extract<WorkerControl, { kind: 'reasoned' }>;
 type ReasoningInput = { path: GoalPath; commandId: string; expectedRevision: number; signal: AbortSignal; progress(): void };
-export type RunReasoning = ((input: ReasoningInput) => Promise<Outcome | 'queued' | 'rejected'>) & {
+export type RunReasoning = ((input: ReasoningInput) => Promise<Outcome | 'queued' | 'rejected' | 'reconciliation_required'>) & {
   relayNotices?: (environmentId: string, signal: AbortSignal) => Promise<void>;
   cancelWaiter?: (commandId: string) => void;
-  prepare?: (input: ReasoningInput) => Promise<boolean>;
+  prepare?: (input: ReasoningInput) => Promise<boolean | 'reconciliation_required'>;
 };
 
 async function bounded<T>(work: () => Promise<T>): Promise<T> {
@@ -52,15 +52,19 @@ export function reasoningActivities(order: GoalOrder, run: RunReasoning): Reason
         if (run.prepare) {
           const candidate = await order.candidate(input);
           if (candidate.status === 'uncertain') return 'uncertain';
-          if (candidate.status !== 'ready' || !await run.prepare({ ...args, path: candidate.path })) return 'queued';
+          if (candidate.status !== 'ready') return 'queued';
+          const prepared = await run.prepare({ ...args, path: candidate.path });
+          if (prepared === 'reconciliation_required') return 'uncertain';
+          if (!prepared) return 'queued';
         }
         signal.throwIfAborted();
         const claim = await order.claim(input);
         if (claim.status === 'busy' || claim.status === 'superseded') return 'queued';
         if (claim.status !== 'ready') return 'uncertain';
         const response = await run({ ...args, path: claim.path });
-        if (response === 'queued' || response === 'rejected') {
+        if (response === 'queued' || response === 'rejected' || response === 'reconciliation_required') {
           const release = await order.defer(input);
+          if (response === 'reconciliation_required') return 'uncertain';
           return response === 'rejected' ? 'superseded' : release;
         }
         signal.throwIfAborted();

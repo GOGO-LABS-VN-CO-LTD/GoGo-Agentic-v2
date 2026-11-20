@@ -1,3 +1,4 @@
+import { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
 import { provenanceManifest } from '../../src/context/collection.ts';
 import { critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
@@ -1048,7 +1049,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
       const requestDigest = canonicalDigest(request);
       const { home, slots, root } = await launcherEnvironment(st);
       const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0), { critique: true });
-      const ledger = new PostgresCritiqueLedger(broker, admin);
+      const ledger = new PostgresCritiqueLedger(broker, new ConnectionBroker(admin, { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) }, true));
       const critic = new PlanCritic(ledger, f.collector, { run: () => assert.fail('expected runtime dispatch'),
         queueAndNotify: () => assert.fail('expected runtime notice') }, () => assert.fail('unexpected closure'));
       const runtime = await f.runtime(launcher, slots, root, { critique: { critic, resolve: (_path, lookup) =>

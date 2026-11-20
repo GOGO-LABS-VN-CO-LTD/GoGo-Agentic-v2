@@ -55,7 +55,7 @@ function launcherFixture(home: string, start: (input: string) => Promise<number>
       runs.set(name, { code: exit, command: args.slice(args.indexOf(image) + 1), labels });
       output = exit ? '' : codexReply({
         kind: 'proposal', citations: [item.ref], summary: 'Stub proposal', claims: [
-          { kind: 'verified_fact', statement: item.text, citation: item.ref, start: 0, end: Buffer.byteLength(item.text) },
+          { kind: 'verified_fact', statement: item.text, citation: item.ref, quote: item.text },
         ],
       });
       if (omitReceipt) output = '';

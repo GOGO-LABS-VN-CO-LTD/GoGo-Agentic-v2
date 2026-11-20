@@ -196,7 +196,8 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
           ? 'objection {kind,citations,summary,claims}, cleared {kind,citations,summary,claims,objection}, or question {kind,citations,question}'
           : 'proposal {kind,citations,summary,claims} or question {kind,citations,question}',
         questionShape: '{questionId,wording,options:[{optionId,wording}]}',
-        claimsShape: 'Every factual assertion must be a verified_fact with statement, citation and UTF-8 byte start/end offsets. '
+        claimsShape: 'For each factual assertion return {kind:"verified_fact",statement,citation,quote}. Copy an exact nonempty '
+          + 'passage from the cited evidence text into both quote and statement. Omit offsets. '
           + 'Use assumption or material_unknown with statement and validationMethod for other claims. Keep the summary advisory.',
         evidence: evidence.map(({ ref, provenance, bytes }) => ({
           ref, origin: provenance.origin, text: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes),

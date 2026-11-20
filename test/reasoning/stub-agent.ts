@@ -39,7 +39,7 @@ if (process.argv.includes('--hold')) {
       assert.ok(model && model.startsWith('gpt-'));
       process.stdout.write(codexReply({
         kind: 'proposal', summary: 'Stub proposal', citations: [first.ref],
-        claims: [{ kind: 'verified_fact', citation: first.ref, statement: tenant, start: 0, end: Buffer.byteLength(tenant) }],
+        claims: [{ kind: 'verified_fact', citation: first.ref, statement: tenant, quote: tenant }],
       }));
     } else process.stdout.write(codexSample);
   } finally { server.close(); }

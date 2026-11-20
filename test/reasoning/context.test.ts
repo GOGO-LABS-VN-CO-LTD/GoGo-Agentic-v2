@@ -13,7 +13,7 @@ import { ContextCollector, EvidenceFailure, provenanceManifest, registeredEviden
 import type { Collected, DenialReceipt, EvidenceBinding, EvidenceReader, Origin, SourceObservation } from '../../src/context/collection.ts';
 import { snapshotFiles } from '../../src/launcher/snapshot.ts';
 import type { ConnectionBroker } from '../../src/persistence/postgres.ts';
-import { EMPTY_SCRATCH, evaluate } from '../../src/reasoning/graph.ts';
+import { EMPTY_SCRATCH, evaluate, Outcome } from '../../src/reasoning/graph.ts';
 import { epoch, gogo, personal, productB, worker } from '../contracts/fixtures.ts';
 
 const head = 'a'.repeat(40);
@@ -169,16 +169,49 @@ function collected(origin: Origin, bytes: string): Collected {
 void test('facts resolve to exact bytes and assumptions carry a validation method', () => {
   const proof = collected(file, 'Tiếng Việt fact.');
   const claims = [
-    { kind: 'verified_fact', statement: 'Tiếng Việt', citation: proof.ref, start: 0, end: Buffer.byteLength('Tiếng Việt') },
+    { kind: 'verified_fact', statement: 'Tiếng Việt', citation: proof.ref, quote: 'Tiếng Việt' },
     { kind: 'assumption', statement: 'Consumer may be compatible', validationMethod: 'Compare contract versions' },
     { kind: 'material_unknown', statement: 'Unverified deployment target', validationMethod: 'Inspect the registered target' },
   ];
-  assert.deepEqual(verifyClaims(claims, [proof]), claims);
+  assert.deepEqual(verifyClaims(claims, [proof]), [
+    { kind: 'verified_fact', statement: 'Tiếng Việt', citation: proof.ref, start: 0, end: Buffer.byteLength('Tiếng Việt') },
+    ...claims.slice(1),
+  ]);
   assert.throws(() => verifyClaims([{ ...claims[0], statement: 'Invented fact' }], [proof]), /unverified_context_fact/);
   assert.throws(() => verifyClaims([{ kind: 'assumption', statement: 'No method' }], [proof]));
   const outcome = evaluate({ role: 'synthesis', allowed: [proof.ref], evidence: [proof], scratch: EMPTY_SCRATCH, epoch,
     recipient: () => worker }, { kind: 'proposal', summary: 'Advisory', citations: [proof.ref], claims });
   assert.equal(outcome.kind, 'wait');
+});
+
+void test('G3-R05 checkpoints the first matching UTF-8 byte range with absent or incorrect model offsets', () => {
+  const quote = 'đã duyệt';
+  const proof = collected(file, 'Hồ sơ: đã duyệt; đã duyệt.');
+  const graph = { role: 'synthesis' as const, allowed: [proof.ref], evidence: [proof], scratch: EMPTY_SCRATCH, epoch,
+    recipient: () => worker };
+  const fact = { kind: 'verified_fact', statement: quote, citation: proof.ref };
+  const proposal = { kind: 'proposal', summary: 'Advisory', citations: [proof.ref] };
+  for (const offsets of [{}, { start: 0, end: 1 }]) {
+    const outcome = evaluate(graph, { ...proposal, claims: [{ ...fact, quote, ...offsets }] });
+    assert.deepEqual(Outcome.parse(outcome), { kind: 'complete', scratch: EMPTY_SCRATCH, reply: {
+      ...proposal, claims: [{ ...fact, start: Buffer.byteLength('Hồ sơ: '), end: Buffer.byteLength('Hồ sơ: đã duyệt') }],
+    } });
+  }
+});
+
+void test('G3-R05 rejects the reply when a quote is absent from the exact cited revision', () => {
+  const proof = collected(file, 'Đã duyệt');
+  const other = collected(file, 'Đang chờ');
+  const graph = { role: 'synthesis' as const, allowed: [proof.ref, other.ref], evidence: [proof, other], scratch: EMPTY_SCRATCH,
+    epoch, recipient: () => worker };
+  const fact = { kind: 'verified_fact', statement: 'Đã duyệt', citation: proof.ref, quote: 'Đã duyệt' };
+  const proposal = { kind: 'proposal', summary: 'Advisory', citations: graph.allowed };
+  for (const invalid of [{ ...fact, statement: 'Đang chờ', quote: 'Đang chờ' },
+    { ...fact, citation: { ...proof.ref, revision: proof.ref.revision + 1 } },
+    { ...fact, statement: 'Đang chờ' }]) {
+    assert.throws(() => evaluate(graph, { ...proposal, claims: [fact, invalid] }), /unverified_context_fact/);
+  }
+  assert.throws(() => evaluate(graph, { ...proposal, claims: [{ ...fact, extra: true }] }));
 });
 
 void test('missing AC and conflicting producer/consumer versions block material context', () => {

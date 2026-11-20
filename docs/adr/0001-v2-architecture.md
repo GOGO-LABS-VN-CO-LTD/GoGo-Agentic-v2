@@ -15,9 +15,9 @@ flowchart TD
     P --> U[Personal domain / Personal Brain]
     O --> W[Temporal Goal lifecycle]
     W --> G[Bounded LangGraph Activity]
-    G --> R[ADR 0004 - trusted scope and restricted provider search]
-    U -->|Personal principal and Personal scope only| R
-    R --> D[(Registered source verification / PostgreSQL forced RLS)]
+    G --> R[Authorized evidence retrieval]
+    U -->|Current purpose-scoped grant| R
+    R --> D[(PostgreSQL forced RLS)]
     G --> C[Candidate plan and independent critique]
     C --> Q[Authenticated Owner decision on exact digest]
     Q --> T[PlanVersion / Task / AgentExecution]
@@ -26,7 +26,9 @@ flowchart TD
     E --> L[Invocation settlement]
 ```
 
-A connector reads a Company standards document under its scoped credential and records source revision, ACL version and content digest. An explicit grant names its approved Product B audience and purpose. Theo [ADR 0004](0004-brain-provider.md), provider giới hạn corpus trước scoring theo quyền hiện hành. Agentic kiểm lại grant, source ACL và registered passage qua protected reader dưới forced RLS. Retrieval returns evidence references and permission-checked citations. A bounded graph may use those references in a proposal. An independent served model family critiques it, with BA, Architecture, QA and Security coverage. The Owner sees the precise candidate, changes, open questions and costs. Approval binds canonical plan bytes, scoped paths/repos, commands, revisions, DAG, DoDs, risk, grants, budgets and pinned tools/models/skills. Reject/replan preserves original questions, options, findings and historical decisions. Neutral base drift refreshes evidence and repeats affected checks. Material or ambiguous changes fence affected work until the Owner approves the replacement. `plan-v2.md:133–138,170–188,272–280`.
+**Sơ đồ lịch sử.** Đề xuất [ADR 0004, sơ đồ 1](0004-brain-provider.md) thay thế bước retrieval khi ADR 0004 được Accepted.
+
+A connector reads a Company standards document under its scoped credential and records source revision, ACL version and content digest. An explicit grant names its approved Product B audience and purpose. **Phương án lịch sử cho bước retrieval, được thay thế trong đề xuất ADR 0004 (có hiệu lực khi ADR 0004 Accepted).** Forced RLS joins the live grant and source ACL before lexical/vector scoring. Theo [ADR 0004](0004-brain-provider.md), provider giới hạn corpus trước scoring theo quyền hiện hành. Agentic kiểm lại grant, source ACL và registered passage qua protected reader dưới forced RLS. Retrieval returns evidence references and permission-checked citations. A bounded graph may use those references in a proposal. An independent served model family critiques it, with BA, Architecture, QA and Security coverage. The Owner sees the precise candidate, changes, open questions and costs. Approval binds canonical plan bytes, scoped paths/repos, commands, revisions, DAG, DoDs, risk, grants, budgets and pinned tools/models/skills. Reject/replan preserves original questions, options, findings and historical decisions. Neutral base drift refreshes evidence and repeats affected checks. Material or ambiguous changes fence affected work until the Owner approves the replacement. `plan-v2.md:133–138,170–188,272–280`.
 
 After approval, revocation commits to the independent denial ledger before acknowledgement, closes relevant admission, invalidates grants/caches and fences later exports or effects. Preserve immutable decision bytes and deny dereference of the revoked evidence. If dispatch already recorded an authorized intent and the remote response is lost, read back the external effect. Adopt a single proven match, retry a proven absence only with current authority, and quarantine ambiguity. Maintain one logical action with distinct attempts and an invocation reservation per real call. Settle failed billable calls and duplicate stream endings once. Keep reported tokens, billed amount, list-price estimate, subscription allocation and unknowns distinct. Unbounded unknown exposure pauses the budget scope. Report coverage and a known subtotal. Shared costs originate once and allocate within authorized scopes. `plan-v2.md:141–166,186–188,204–206`.
 

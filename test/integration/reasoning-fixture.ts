@@ -120,16 +120,17 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
   const envelope: PlanVersion = { ...base.plan, path: planPath, revision: envelopeRevision, pinnedModels: [requested, critic], evidence: [ref], tasks,
     planning: planningMetadata({ requestedBy: base.plan.requestedBy, tasks, evidence: [ref] }, environmentId, requested) };
   const callbackAt = (revision: number) => ({ ...callback({ ...base, plan: envelope, revision }), callbackId: `${goalId}-callback`, expiresAt: future });
+  const resolvePlanDigests: CommandAuthority['resolvePlanDigests'] = (_context, planPath) => {
+    const review = fixtureReview(planPath);
+    return Promise.resolve({ ...digests, ...(review && { review }) });
+  };
   const commands = new Commands(broker, {
     resolveDecision: (_context, _id, live) => Promise.resolve({
       ...decisionAuthority(live, callbackAt(live.revision)), grants, approvalId: goalId + '-decision',
       authorization: { capability: approvalGrant.capability, grant: { grantId: approvalGrant.grantId,
         revision: approvalGrant.revision, revokeEpoch: approvalGrant.revokeEpoch } },
     }),
-    authorizeAdmission: () => Promise.resolve(approvalGrant), resolvePlanDigests: (_context, planPath) => {
-      const review = fixtureReview(planPath);
-      return Promise.resolve({ ...digests, ...(review && { review }) });
-    },
+    authorizeAdmission: () => Promise.resolve(approvalGrant), resolvePlanDigests,
     resolveReplan: () => Promise.reject(new Error('fixture replan unavailable')),
     bindAnswer: (_context, _path, control) => Promise.resolve(control.answer.evidenceId === evidence.evidenceId),
     reconcileLifecycle: (_context, _path, control) => Promise.resolve(control.evidence.evidenceId === evidence.evidenceId),
@@ -245,10 +246,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
   const resolve: ResolveEffect = () => Promise.resolve({ currentRepositoryRevision: commit, currentRisk: 'low', grants, budgetAuthorized: true });
   const runtime = async (launcher: DockerLauncher, slots: ProviderSlots, root: string, overrides: Partial<Parameters<typeof createReasoningActivity>[0]> = {}) =>
     createReasoningActivity({ store, broker, launcher, slots, root, window, resolveEffect: resolve,
-      resolvePlanDigests: (_context, planPath) => {
-      const review = fixtureReview(planPath);
-      return Promise.resolve({ ...digests, ...(review && { review }) });
-    }, requirements: () => Promise.resolve({ acceptance: [], contracts: [] }),
+      resolvePlanDigests, requirements: () => Promise.resolve({ acceptance: [], contracts: [] }),
       recipient: () => worker, v1Permit: () => Promise.resolve(() => {}), notify: () => Promise.resolve(), ...overrides });
   const execute = (command: Command) => commands.execute(ownerContext, command);
   const appendPlanningUsage = (revision: number) => {
@@ -275,7 +273,13 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
       WHERE scope_id=$1 AND goal_id=$2 AND attempt_id=$3 ORDER BY sequence`, [...keys, attempt])).rows.map(row => row.status);
     return { start, statuses };
   });
+  // Only after a DB-only case has finished, retire its stub's remaining claim.
+  const retireClaim = () => withConnection(admin, async sql => {
+    await sql.query(`UPDATE v2.reasoning_segments SET status='reconciled'
+      WHERE (scope_id,goal_id)=($1,$2) AND status='running'`, keys);
+  });
   return { path, scope, keys, ownerContext, workerContext, plan: envelope, sequence, window, input, collector, commands, store, order, snapshot,
+    resolvePlanDigests, retireClaim,
     create, publish, approve, start, anchor, begin, bindTurn, project, resolve, runtime, run, execute, appendPlanningUsage, dbState };
 }
 

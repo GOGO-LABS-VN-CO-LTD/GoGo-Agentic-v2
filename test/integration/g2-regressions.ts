@@ -111,11 +111,7 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
   const bindingsB = await seedReasoningScope(admin, productB);
   const caseFixture = async (t: TestContext, bindings: typeof bindingsA, goalId: string, options?: Parameters<typeof reasoningFixture>[4]) => {
     const fixture = await reasoningFixture(admin, broker, bindings, goalId, options);
-    // Retire this stub's remaining claim after the assertions. A running claim blocks every Goal in the database.
-    t.after(() => withConnection(admin, async sql => {
-      await sql.query(`UPDATE v2.reasoning_segments SET status='reconciled'
-        WHERE (scope_id,goal_id)=($1,$2) AND status='running'`, fixture.keys);
-    }));
+    t.after(fixture.retireClaim);
     return fixture;
   };
   const openCaseWindow = async (t: TestContext, { scope, window }: { scope: Product; window: string }) => {
@@ -195,7 +191,7 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
           Promise.resolve(allowsWorkflowDispatch(snapshot, ...args)));
         const effects = new Effects(broker, async (...args) => ({ ...await fixture.resolve(...args),
           reasoning: await fixture.store.authorizeStart(fixture.path, fixture.sequence, fixture.window, request, digest, nonce, args[4], turn),
-        }), () => Promise.resolve({ effectiveConfigDigest: 'a'.repeat(64), grantSnapshotDigest: 'a'.repeat(64), budgetPolicyDigest: 'a'.repeat(64) }), check);
+        }), fixture.resolvePlanDigests, check);
         const invoke = t.mock.fn(() => assert.fail('stale proof invoked the provider'));
         await assert.rejects(effects.dispatch(fixture.workerContext, request.intent, request.attempt, request.args, invoke), /workflow_recovery_required/);
         assert.equal(check.mock.callCount(), 1);

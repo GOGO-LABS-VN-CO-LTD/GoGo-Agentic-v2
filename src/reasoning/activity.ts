@@ -21,7 +21,7 @@ import type { DockerLauncher, PreparedLaunch } from '../launcher/docker.ts';
 import { makeSnapshot } from '../launcher/snapshot.ts';
 import type { ProviderSlots } from '../launcher/slots.ts';
 import type { Provider } from '../launcher/pins.ts';
-import { evaluate, GRAPH_VERSION, loadGraph } from './graph.ts';
+import { EMPTY_SCRATCH, evaluate, GRAPH_VERSION, loadGraph } from './graph.ts';
 import type { Outcome } from './graph.ts';
 import { CritiqueReply } from '../planning/critique.ts';
 import type { CritiqueAuthority, CritiqueDispatch, CritiqueRequest, PlanCritic } from '../planning/critique.ts';
@@ -122,7 +122,9 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
     const { args, attempt, invocation, intent } = turn;
     const route = ROUTES[args.role];
     const prior = args.previous && await store.readCheckpoint(path, args.previous, signal);
-    const scratch = nextScratch(prior, turn);
+    // A plan critique starts from its verified request. A graph Challenger
+    // continues the preceding reasoning checkpoint.
+    const scratch = critique ? EMPTY_SCRATCH : nextScratch(prior, turn);
 
     const attemptId = attempt.deliveryAttemptId;
     const notify = async (code: Notice, failure?: LaunchFailure) => {
@@ -413,10 +415,12 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
       },
     };
     const result = await runtime.critic.review(store.context, selected.candidate, selected.authority, signal, { requestDigest, dispatch });
-    if (result.kind === 'queued') {
-      slots.cancelQueued('claude', canonicalDigest(path.scope), input.commandId);
-      return 'queued';
+    // Keep a capacity waiter's place. Other outcomes no longer need a place
+    // in the queue, but a temporary deferral can retry the same command ID.
+    if (result.kind !== 'queued' || result.reason !== 'provider_busy') {
+      slots.withdrawQueued('claude', canonicalDigest(path.scope), input.commandId);
     }
+    if (result.kind === 'queued') return 'queued';
     if (result.kind !== 'reviewed') return deny('reasoning_effect_reconciliation_required');
     const confirmed = await store.confirmedCritique(path, turn, signal);
     if (!confirmed) return deny('critique_readback_mismatch');

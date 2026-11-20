@@ -94,11 +94,15 @@ export class ProviderSlots {
     return row ? holderSchema.parse(row) : null;
   }
 
+  withdrawQueued(provider: Provider, tenant: string, request: string) {
+    this.#db.prepare('DELETE FROM queue WHERE provider=? AND tenant=? AND request=?').run(provider, tenant, request);
+  }
+
   cancelQueued(provider: Provider, tenant: string, request: string) {
     this.#transaction(() => {
       // Cover every already scheduled poll through its three-minute schedule-to-close timeout.
       this.#db.prepare('INSERT OR REPLACE INTO cancelled VALUES (?,?,?,?)').run(provider, tenant, request, Date.now() + 180_000);
-      this.#db.prepare('DELETE FROM queue WHERE provider=? AND tenant=? AND request=?').run(provider, tenant, request);
+      this.withdrawQueued(provider, tenant, request);
     });
   }
 

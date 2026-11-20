@@ -2116,6 +2116,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const worker = await reasoningFixture(admin, broker, { ...bindings, ownerContext: f.cli }, f.target.goalId, {
       critique: true, envelopeRevision: 0, startSequence: 5, orderState: f.orderState,
     });
+    t.after(worker.retireClaim);
     const scoped = [worker.input];
     const provenance = await worker.collector.use(worker.workerContext, f.target, scoped, 'export', t.signal, provenanceManifest);
     const requirements = { acceptance: [], contracts: [] };

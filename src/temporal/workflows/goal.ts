@@ -4,6 +4,7 @@ import {
 } from '@temporalio/workflow';
 import { POLL_MS, REASONING_RECONCILIATION_REQUIRED, RECOVERY_POLL_MS, reduce, RETRY_FENCE_SIGNAL, shouldRollover, STATE_QUERY, terminal, WAKE_SIGNAL } from './protocol.ts';
 import type { Anchor, BlockReason, ControlActivities, ReasoningActivities, ReasoningAnchor, Snapshot, WorkflowBlock } from './protocol.ts';
+import { recoveryDriver } from './recovery.ts';
 import { retryTransition, TransitionBlocked } from './retry.ts';
 
 export const goalWake = defineSignal<[number]>(WAKE_SIGNAL);
@@ -26,6 +27,9 @@ export async function goalWorkflow(start: Start): Promise<void> {
   const localHistoryLimits = patched('v2-goal-history-limits');
   if (!patched('v2-reasoning-trigger')) throw new Error('unsupported_reasoning_history: missing v2-reasoning-trigger');
   if (!patched('v2-workflow-retry-budget')) throw new Error('unsupported_workflow_retry_history: missing v2-workflow-retry-budget');
+  if (patched('v2-goal-recovery-driver')) {
+    return recoveryDriver(state, start.cancelling ?? false, { state: goalState, wake: goalWake });
+  }
   const control = proxyActivities<ControlActivities>({
     startToCloseTimeout: '10 seconds', scheduleToCloseTimeout: '45 seconds',
     retry: { maximumAttempts: 3, initialInterval: '1 second', maximumInterval: '5 seconds' },

@@ -1,4 +1,6 @@
 import { ApplicationFailure, CancelledFailure, Context, heartbeat } from '@temporalio/activity';
+import { status as grpcStatus } from '@grpc/grpc-js';
+import { ServiceError, isGrpcServiceError } from '@temporalio/client';
 import { ZodError, z } from 'zod';
 import { WorkerControlSchema } from '../contracts/lifecycle.ts';
 import type { WorkerControl } from '../contracts/lifecycle.ts';
@@ -6,14 +8,15 @@ import type { GoalPath } from '../contracts/scope.ts';
 import type { GoalOrder } from './store.ts';
 import { WorkflowBlockSchema } from '../persistence/commands.ts';
 import type { CheckWorkflowDispatch } from '../persistence/effects.ts';
-import { anchorSchema, ensureEnvelope, goalRefSchema, reasoningAnchorSchema, stepSchema, waitRefSchema } from './wire.ts';
-import { blockReasons, REASONING_RECONCILIATION_REQUIRED } from './workflows/protocol.ts';
-import type { BlockReason, ControlActivities, ReasoningActivities } from './workflows/protocol.ts';
+import { anchorSchema, ensureEnvelope, goalRefSchema, reasoningAnchorSchema, stepSchema, turnSchema, waitRefSchema } from './wire.ts';
+import { blockReasons, classifyRecoveryFailure, REASONING_RECONCILIATION_REQUIRED } from './workflows/protocol.ts';
+import type { BlockReason, ControlActivities, Operation, ReasoningActivities, RecoveryActivities, Turn } from './workflows/protocol.ts';
 
 type Outcome = Extract<WorkerControl, { kind: 'reasoned' }>;
 type ReasoningInput = {
   path: GoalPath; commandId: string; expectedRevision: number; signal: AbortSignal; progress(): void;
   checkWorkflowDispatch?: CheckWorkflowDispatch;
+  turn?: Turn;
 };
 export type RunReasoning = ((input: ReasoningInput) => Promise<Outcome | 'queued' | 'rejected' | 'reconciliation_required'>) & {
   relayNotices?: (environmentId: string, signal: AbortSignal) => Promise<void>;
@@ -24,7 +27,7 @@ export type RunReasoning = ((input: ReasoningInput) => Promise<Outcome | 'queued
 const authorityErrors = new Set([
   'grant_unavailable', 'grant_invalid_or_expired', 'invalid_or_stale_scope', 'approval_grant_mismatch',
   'current_owner_approval_required', 'stale_plan_binding', 'stale_reasoning_grant_epoch', 'grant_subject_action_resource_mismatch',
-  'workflow_approval_missing', 'workflow_admission_unavailable',
+  'workflow_approval_missing', 'workflow_admission_unavailable', 'workflow_recovery_required', 'stale_reasoning_claim',
   'reasoning_outside_approved_plan', 'stale_reasoning_request',
 ]);
 const schemaErrors = new Set(['plan_unavailable', 'plan_digest_mismatch']);
@@ -37,6 +40,11 @@ const uncertainReasoning = new Set(['reasoning_effect_reconciliation_required', 
 const blockIdSchema = z.uuid();
 
 function permanentReason(error: unknown): BlockReason | undefined {
+  const rpc = error instanceof ServiceError ? error.cause : error;
+  if (isGrpcServiceError(rpc)) {
+    if (rpc.code === grpcStatus.PERMISSION_DENIED || rpc.code === grpcStatus.UNAUTHENTICATED) return 'GOAL_AUTHORITY_REVOKED';
+    if (rpc.code === grpcStatus.INVALID_ARGUMENT) return 'GOAL_INVALID_INPUT';
+  }
   if (error instanceof ApplicationFailure && error.nonRetryable) {
     return blockReasons.find(code => code === error.type) ?? 'GOAL_PERMANENT_FAILURE';
   }
@@ -61,17 +69,21 @@ function parseInput<T>(schema: z.ZodType<T>, input: unknown): T {
   return parsed.data;
 }
 
-async function bounded<T>(work: () => Promise<T>): Promise<T> {
+async function bounded<T>(work: () => Promise<T>, operation: Operation['kind'] = 'poll', possibleClaim = () => false): Promise<T> {
   try {
     return ensureEnvelope(await work());
   } catch (error) {
     // Do not attach the caught exception, raw inputs, logs or failure details.
-    if (error instanceof CancelledFailure) throw new CancelledFailure('Goal activity cancelled');
-    if (error instanceof Error && uncertainReasoning.has(error.message)) {
-      throw ApplicationFailure.nonRetryable('Goal activity unavailable', REASONING_RECONCILIATION_REQUIRED);
+    const cancelled = error instanceof CancelledFailure;
+    if (cancelled && operation !== 'reason') throw new CancelledFailure('Goal activity cancelled');
+    const reason = error instanceof Error && uncertainReasoning.has(error.message)
+      ? REASONING_RECONCILIATION_REQUIRED : permanentReason(error);
+    const failure = classifyRecoveryFailure({ cancelled, reason, possibleClaim: possibleClaim() }, operation);
+    if (failure.kind === 'uncertain') {
+      throw ApplicationFailure.nonRetryable('Goal activity unavailable', REASONING_RECONCILIATION_REQUIRED,
+        ...(reason && reason !== REASONING_RECONCILIATION_REQUIRED ? [reason] : []));
     }
-    const reason = permanentReason(error);
-    if (reason) throw ApplicationFailure.nonRetryable('Goal activity requires operator recovery', reason);
+    if (failure.kind === 'permanent') throw ApplicationFailure.nonRetryable('Goal activity requires operator recovery', failure.reason);
     throw ApplicationFailure.retryable('Goal activity unavailable', 'GOAL_ACTIVITY_UNAVAILABLE');
   }
 }
@@ -82,12 +94,33 @@ export function restoreCancellation(): Promise<void> {
     const run = info.workflowExecution;
     if (!run) throw ApplicationFailure.nonRetryable('Missing Goal workflow execution', 'GOAL_INVALID_INPUT');
     await client.workflow.getHandle(run.workflowId, run.runId).cancel();
-  });
+  }, 'restoreCancellation');
 }
 
-export function controlActivities(order: GoalOrder): ControlActivities {
+const incidentSchema = WorkflowBlockSchema.required({ generation: true, mode: true }).extend({
+  operation: z.enum(['poll', 'admit', 'commit', 'timer', 'reason', 'inspect', 'cleanup', 'hold', 'record', 'lookup', 'restoreCancellation']),
+  turn: turnSchema.optional(),
+  hold: z.boolean(),
+  notice: z.string().nullable(),
+});
+
+export function controlActivities(order: GoalOrder): ControlActivities & Omit<RecoveryActivities, 'runRecoveryTurn' | 'cleanupRecovery'> {
   return {
     restoreCancellation,
+    recoveryAdmit: input => bounded(async () => {
+      try { return await order.recoveryAdmit(parseInput(anchorSchema, input)); }
+      catch (error) {
+        if (error instanceof Error && error.message === 'reconciliation_required') {
+          throw ApplicationFailure.nonRetryable('Goal admission requires reconciliation', 'GOAL_ADMISSION_RECONCILIATION_REQUIRED');
+        }
+        throw error;
+      }
+    }, 'admit'),
+    recoveryTimer: (input, wait) => bounded(() => order.recoveryTimer(parseInput(anchorSchema, input), parseInput(waitRefSchema, wait)), 'timer'),
+    inspectTurn: (input, turn, seal) => bounded(() => order.inspectTurn(parseInput(anchorSchema, input), parseInput(turnSchema, turn), seal), 'inspect'),
+    holdRecovery: (ref, incident) => bounded(() => order.holdRecovery(parseInput(goalRefSchema, ref), parseInput(incidentSchema, incident)), 'hold'),
+    recordRecovery: (ref, incident) => bounded(() => order.recordRecovery(parseInput(goalRefSchema, ref), parseInput(incidentSchema, incident)), 'record'),
+    lookupRecovery: (ref, incident) => bounded(() => order.lookupRecovery(parseInput(goalRefSchema, ref), parseInput(incidentSchema, incident)), 'lookup'),
     poll: input => bounded(() => order.poll(parseInput(anchorSchema, input))),
     commit: input => bounded(() => order.commit(parseInput(stepSchema, input))),
     admit: input => bounded(async () => {
@@ -112,8 +145,9 @@ export function controlActivities(order: GoalOrder): ControlActivities {
   };
 }
 
-export function reasoningActivities(order: GoalOrder, run: RunReasoning, checkWorkflowDispatch?: CheckWorkflowDispatch): ReasoningActivities {
-  return {
+export function reasoningActivities(order: GoalOrder, run: RunReasoning, checkWorkflowDispatch?: CheckWorkflowDispatch):
+  ReasoningActivities & Pick<RecoveryActivities, 'runRecoveryTurn' | 'cleanupRecovery'> {
+  const actions: ReasoningActivities = {
     cancelWaiter: input => bounded(() => {
       const { ref, trigger } = parseInput(reasoningAnchorSchema, input);
       if (!trigger) throw new Error('missing_reasoning_trigger');
@@ -121,42 +155,64 @@ export function reasoningActivities(order: GoalOrder, run: RunReasoning, checkWo
       return Promise.resolve();
     }),
     reason: async raw => {
-      const outcome = await bounded<Awaited<ReturnType<ReasoningActivities['reason']>> | 'uncertain'>(async () => {
-        parseInput(reasoningAnchorSchema, raw);
-        const input = raw;
-        heartbeat();
-        const expectedRevision = (input.trigger ?? input.cursor).sequence;
-        const signal = Context.current().cancellationSignal;
-        const args = { commandId: `${input.ref.goal}/${expectedRevision}`, expectedRevision, signal,
-          ...(checkWorkflowDispatch ? { checkWorkflowDispatch } : {}),
-          progress: () => { heartbeat(); signal.throwIfAborted(); } };
-        if (run.prepare) {
-          const candidate = await order.candidate(input);
-          if (candidate.status === 'uncertain') return 'uncertain';
-          if (candidate.status !== 'ready') return 'queued';
-          const prepared = await run.prepare({ ...args, path: candidate.path });
-          if (prepared === 'reconciliation_required') return 'uncertain';
-          if (!prepared) return 'queued';
-        }
-        signal.throwIfAborted();
-        const claim = await order.claim(input);
-        if (claim.status === 'busy' || claim.status === 'superseded') return 'queued';
-        if (claim.status !== 'ready') return 'uncertain';
-        const response = await run({ ...args, path: claim.path });
-        if (response === 'reconciliation_required') return 'uncertain';
-        if (response === 'queued' || response === 'rejected') {
-          const release = await order.defer(input);
-          return response === 'rejected' ? 'superseded' : release;
-        }
-        signal.throwIfAborted();
-        const result = WorkerControlSchema.parse(response);
-        if (result.kind !== 'reasoned') throw new Error('invalid_reasoning_result');
-        return order.finish(input, claim.path, result);
-      });
-      if (outcome === 'uncertain') {
-        throw ApplicationFailure.nonRetryable('Goal reasoning requires reconciliation', REASONING_RECONCILIATION_REQUIRED);
-      }
-      return outcome;
+      const result = await reason(raw);
+      return result === 'deferred' ? 'queued' : result;
     },
+  };
+  async function reason(raw: Parameters<ReasoningActivities['reason']>[0]) {
+    let possibleClaim = false;
+    const outcome = await bounded<Awaited<ReturnType<ReasoningActivities['reason']>> | 'uncertain' | 'deferred'>(async () => {
+      parseInput(reasoningAnchorSchema, raw);
+      const input = raw;
+      heartbeat();
+      const expectedRevision = (input.trigger ?? input.cursor).sequence;
+      const signal = Context.current().cancellationSignal;
+      const args = { commandId: `${input.ref.goal}/${expectedRevision}${input.turn ? `/${input.turn.generation}` : ''}`,
+        expectedRevision, signal, ...(input.turn ? { turn: input.turn } : {}),
+        ...(checkWorkflowDispatch ? { checkWorkflowDispatch } : {}),
+        progress: () => { heartbeat(); signal.throwIfAborted(); } };
+      if (run.prepare) {
+        const candidate = await order.candidate(input);
+        if (candidate.status === 'uncertain') return 'uncertain';
+        if (candidate.status !== 'ready') return 'queued';
+        const prepared = await run.prepare({ ...args, path: candidate.path });
+        if (prepared === 'reconciliation_required') return 'uncertain';
+        if (!prepared) return 'queued';
+      }
+      signal.throwIfAborted();
+      const claim = await order.claim(input);
+      if (claim.status === 'busy') return 'queued';
+      if (claim.status === 'superseded') return input.turn ? 'superseded' : 'queued';
+      if (claim.status !== 'ready') return 'uncertain';
+      possibleClaim = Boolean(input.turn);
+      const response = await run({ ...args, path: claim.path });
+      if (response === 'reconciliation_required') return 'uncertain';
+      if (response === 'queued' || response === 'rejected') {
+        const release = await order.defer(input);
+        if (response === 'rejected') return 'superseded';
+        if (input.turn && release === 'queued') {
+          run.cancelWaiter?.(args.commandId);
+          return 'deferred';
+        }
+        return release;
+      }
+      signal.throwIfAborted();
+      const result = WorkerControlSchema.parse(response);
+      if (result.kind !== 'reasoned') throw new Error('invalid_reasoning_result');
+      return order.finish(input, claim.path, result);
+    }, raw.turn ? 'reason' : 'poll', () => possibleClaim);
+    if (outcome === 'uncertain') {
+      throw ApplicationFailure.nonRetryable('Goal reasoning requires reconciliation', REASONING_RECONCILIATION_REQUIRED);
+    }
+    return outcome;
+  }
+  return { ...actions,
+    runRecoveryTurn: (anchor, turn) => reason({ ...anchor, trigger: turn.trigger, turn }),
+    cleanupRecovery: (anchor, turn) => bounded(() => {
+      const { ref } = parseInput(anchorSchema, anchor);
+      const proof = parseInput(turnSchema, turn);
+      run.cancelWaiter?.(`${ref.goal}/${proof.trigger.sequence}/${proof.generation}`);
+      return Promise.resolve();
+    }, 'cleanup'),
   };
 }

@@ -1,3 +1,4 @@
+import type { Turn } from '../temporal/workflows/protocol.ts';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { authorizeClarification, contextUnknowns } from '../context/assessment.ts';
@@ -45,7 +46,7 @@ type Config = {
 // Pass this adapter to Effects for the dedicated read-only tool. #43 invokes
 // it again in its start transaction, after asynchronous launch preparation.
 export function authorizeReasoningEvidence(store: ReasoningStore, resolve: ResolveEffect, turn: TurnRequest,
-  window: string, manifestDigest: string, nonce: string, parent: AbortSignal, candidateRef?: EvidenceRef): ResolveEffect {
+  window: string, manifestDigest: string, nonce: string, parent: AbortSignal, candidateRef?: EvidenceRef, claim?: Turn): ResolveEffect {
   return async (context, intent, input, state, readout) => {
     if (context !== store.context) return deny('wrong_reasoning_context');
     const args = LaunchArguments.parse(input);
@@ -72,7 +73,7 @@ export function authorizeReasoningEvidence(store: ReasoningStore, resolve: Resol
     });
     const facts = await resolve(context, intent, args, state, readout);
     signal.throwIfAborted();
-    const reasoning = await store.authorizeStart(intent.path, intent.expectedRevision, window, turn, manifestDigest, nonce, readout);
+    const reasoning = await store.authorizeStart(intent.path, intent.expectedRevision, window, turn, manifestDigest, nonce, readout, claim);
     return { ...facts, reasoning };
   };
 }
@@ -86,16 +87,16 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
     store.deliverNotice(path, event =>
       withTimeout(() => config.notify({ ...event, code: Notice.parse(event.code) }), 2_000, 'notice_delivery_timeout'))
       .catch(() => false);
-  const loadTurn = async (path: GoalPath, sequence: number, claimed: boolean) => {
-    const result = await store.load(path, sequence, claimed);
+  const loadTurn = async (path: GoalPath, sequence: number, claimed: boolean, claim?: Turn) => {
+    const result = await store.load(path, sequence, claimed, claim);
     if (result?.kind !== 'reconciliation_required') return result;
-    await store.notice(path, sequence, result.attempt, result.provider, result.kind);
+    await store.notice(path, sequence, result.attempt, result.provider, result.kind, undefined, claim?.incidentId);
     await flush(path);
     return result;
   };
-  const prepare: NonNullable<RunReasoning['prepare']> = async ({ path, expectedRevision, commandId }) => {
+  const prepare: NonNullable<RunReasoning['prepare']> = async ({ path, expectedRevision, commandId, turn: claim }) => {
     await flush(path);
-    const loaded = await loadTurn(path, expectedRevision, false);
+    const loaded = await loadTurn(path, expectedRevision, false, claim);
     if (!loaded) return false;
     if (loaded.kind === 'reconciliation_required') return loaded.kind;
     const { turn } = loaded;
@@ -105,8 +106,8 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
     return false;
   };
   const run: RunReasoning = async input => {
-    const { path, expectedRevision: sequence, signal } = input;
-    const loaded = await loadTurn(path, sequence, true).catch(error => {
+    const { path, expectedRevision: sequence, signal, turn: claim } = input;
+    const loaded = await loadTurn(path, sequence, true, claim).catch(error => {
       if (error instanceof Error && error.message === 'stale_reasoning_turn') return null;
       throw error;
     });
@@ -115,13 +116,12 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
     const { turn, ownerTask } = loaded;
     const { args, attempt, invocation, intent } = turn;
     const route = ROUTES[args.role];
-    const prior = args.previous && await store.readCheckpoint(path, args.previous, signal).catch(() => undefined);
-    if (prior === undefined) return 'rejected';
+    const prior = args.previous && await store.readCheckpoint(path, args.previous, signal);
     const scratch = nextScratch(prior, turn);
 
     const attemptId = attempt.deliveryAttemptId;
     const notify = async (code: Notice, failure?: LaunchFailure) => {
-      await store.notice(path, sequence, attemptId, route.provider, code, failure);
+      await store.notice(path, sequence, attemptId, route.provider, code, failure, code === 'reconciliation_required' ? claim?.incidentId : undefined);
     };
     const wait = (code: string): Extract<Outcome, { kind: 'wait' }> => ({ kind: 'wait', code, scratch });
     let manifest: ReturnType<typeof provenanceManifest> = [];
@@ -145,7 +145,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
       const checkpoint = await store.checkpoint({
         version: 1, graph: GRAPH_VERSION, path, sequence, args, invocation: invocation.invocationId, outcome, receipt, manifest,
         ...(outcome.kind === 'question' && clarification ? { clarification } : {}),
-      }, [...manifest, ...decisionManifest]);
+      }, [...manifest, ...decisionManifest], claim);
       return { kind: 'reasoned' as const, checkpoint, wait: outcome.kind === 'complete' ? null : {
         kind: outcome.kind === 'wait' ? 'timer' as const : outcome.kind,
         reference: checkpoint, epoch: sequence, deadline: new Date(Date.now() + 30 * 60_000).toISOString(),
@@ -213,13 +213,13 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
       const launch = prepared;
       signal.throwIfAborted();
       const manifestDigest = canonicalDigest(manifest);
-      reserved = await store.reserve(path, sequence, config.window, turn, slot.nonce, manifestDigest);
+      reserved = await store.reserve(path, sequence, config.window, turn, slot.nonce, manifestDigest, claim);
       if (!reserved) {
         await notify('budget_exhausted');
         return persist(wait('budget_exhausted'), null);
       }
 
-      const effects = new Effects(config.broker, authorizeReasoningEvidence(store, config.resolveEffect, turn, config.window, manifestDigest, slot.nonce, signal, candidateRef),
+      const effects = new Effects(config.broker, authorizeReasoningEvidence(store, config.resolveEffect, turn, config.window, manifestDigest, slot.nonce, signal, candidateRef, claim),
         config.resolvePlanDigests, input.checkWorkflowDispatch);
       let observation: Observation | undefined;
       let confirmed = false;
@@ -274,19 +274,20 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
             }
           }
           observation = { outcome, receipt: parsed.receipt };
-          await store.observe(path, sequence, turn, observation, [...manifest, ...decisionManifest], clarification?.search);
+          await store.observe(path, sequence, turn, observation, [...manifest, ...decisionManifest], clarification?.search, claim);
           if (!hasTerminalReceipt(parsed.receipt)) return { kind: 'response_lost' };
           const receipt = { evidenceId: attemptId, revision: attempt.sequence, digest: canonicalDigest(observation) };
           return { kind: 'single_match', receipt };
         }, { invokeTimeoutMs: LAUNCH_MS }) === 'confirmed';
-      } catch {
+      } catch (error) {
         const start = await store.attemptStart(turn);
         if (!launch.didStart() && start !== 'started') {
           if (start === 'pending') {
             await effects.reconcile(store.context, attempt, () => Promise.resolve({ kind: 'proven_absence',
               receipt: { evidenceId: attemptId, revision: attempt.sequence, digest: canonicalDigest({ attempt, start }) } }));
           }
-          await store.retryable(path, sequence, turn);
+          await store.retryable(path, sequence, turn, claim);
+          if (claim) throw error;
           return 'rejected';
         }
       } finally {
@@ -304,12 +305,12 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
       }
       if (observation.outcome.kind === 'wait' && observation.outcome.code === 'provider_unavailable') {
         await notify('provider_unavailable', failure);
-        await store.retryable(path, sequence, turn);
+        await store.retryable(path, sequence, turn, claim);
         return 'queued';
       }
       return await persist(observation.outcome, observation.receipt);
     } catch (error) {
-      if (!reserved && !await store.hasPreparation(path, sequence, turn)) return 'rejected';
+      if (!claim && !reserved && !await store.hasPreparation(path, sequence, turn)) return 'rejected';
       throw error;
     } finally {
       clearInterval(pump);

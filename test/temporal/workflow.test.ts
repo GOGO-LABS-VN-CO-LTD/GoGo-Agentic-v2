@@ -1,9 +1,14 @@
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
+import { Metadata, status as grpcStatus } from '@grpc/grpc-js';
+import { listParkedGoalWorkflows } from '../../src/temporal/ingress.ts';
+import { workflowQueues } from '../../src/temporal/wire.ts';
+import { gogo } from '../contracts/fixtures.ts';
 import { test } from 'node:test';
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import { restoreCancellation } from '../../src/temporal/activities.ts';
-import { RETRY_FENCE_SIGNAL, STATE_QUERY, WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
-import type { ControlActivities, Pending, ReasoningActivities, Snapshot, Step } from '../../src/temporal/workflows/protocol.ts';
+import { REDRIVE_SIGNAL, WAKE_SIGNAL, STATE_QUERY, WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
+import type { ControlActivities, Incident, Pending, ReasoningActivities, RecoveryActivities, Snapshot, Step } from '../../src/temporal/workflows/protocol.ts';
 import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { namespace } from '../integration/temporal-fixture.ts';
@@ -14,6 +19,12 @@ const unusedRecovery = {
   block: () => assert.fail('unexpected workflow block'),
   resumeBlocked: () => assert.fail('unexpected resume check'),
 } satisfies Pick<ControlActivities, 'restoreCancellation' | 'block' | 'resumeBlocked'>;
+const recoveryReceipts = {
+  holdRecovery: () => Promise.resolve('held' as const),
+  lookupRecovery: () => Promise.resolve(null),
+  cleanupRecovery: () => Promise.resolve(),
+} satisfies Partial<RecoveryActivities>;
+const record = (incident: Incident, sequence = 2) => ({ kind: 'recorded' as const, eventId: incident.id, sequence });
 const unusedReconciliation = {
   pauseForReconciliation: () => assert.fail('unexpected reconciliation pause'),
   readReasoningClaim: () => assert.fail('unexpected reasoning claim read'),
@@ -41,7 +52,7 @@ void test('Workflow behavior on the pinned Temporal server', {
       // Worker.create can fail validation after allocating workflow threads.
       debugMode: true,
     } as const;
-    await t.test('V2-R01 transient retries recover or block and cancellation fencing parks at its budget', async st => {
+    await t.test('V2-R01 transient retries recover', async st => {
       const goal = 'f'.repeat(64);
       const token = 'a'.repeat(64);
       const attempts = new Map<string, number[]>();
@@ -74,15 +85,17 @@ void test('Workflow behavior on the pinned Temporal server', {
         admit: () => Promise.resolve('blocked'),
         timer: () => Promise.resolve('blocked'),
         stall: () => Promise.resolve(),
-        block: () => {
-          starts('fence');
+        ...recoveryReceipts,
+        block: unusedRecovery.block,
+        recordRecovery: (_ref, incident) => {
+          starts('record');
           if (workflowId() === 'retry-cancel' && !repaired) {
             throw ApplicationFailure.retryable('fixture fence outage', 'GOAL_ACTIVITY_UNAVAILABLE');
           }
-          return Promise.resolve('recorded');
+          return Promise.resolve(record(incident));
         },
         resumeBlocked: () => Promise.resolve(null),
-      } satisfies ControlActivities;
+      } satisfies ControlActivities & Partial<RecoveryActivities>;
       const taskQueue = 'unit-retry-budget';
       const worker = await Worker.create({ ...workerOptions, taskQueue, activities });
       const signal = AbortSignal.any([st.signal, AbortSignal.timeout(80_000)]);
@@ -103,36 +116,36 @@ void test('Workflow behavior on the pinned Temporal server', {
         await atState(cancelling, state => state.lineage !== null);
         await cancelling.cancel();
         await recovered.result();
-        const blocked = await atState(exhausted, state => state.blockRecorded === true);
-        assert.equal(blocked.blocked?.reason, 'GOAL_RETRY_BUDGET_EXHAUSTED');
+        const blocked = await atState(exhausted, state => !!state.recovery?.incident?.notice);
+        assert.equal(blocked.recovery?.incident?.reason, 'GOAL_RETRY_BUDGET_EXHAUSTED');
         assert.equal(blocked.admission, false);
         assert.equal(blocked.pending?.sequence, 1);
         assert.equal(attempts.get('retry-exhausted/commit')?.length, transitionRetry.attempts);
-        assert.equal(attempts.get('retry-exhausted/fence')?.length, 1);
+        assert.equal(attempts.get('retry-exhausted/record')?.length, 1);
         const timestamps = attempts.get('retry-recovered/commit') ?? [];
         assert.equal(timestamps.length, 4, 'two failed invocations plus two commits');
         assert.ok((timestamps[1] ?? 0) - (timestamps[0] ?? 0) >= transitionRetry.initialDelayMs);
         assert.ok((timestamps[2] ?? 0) - (timestamps[1] ?? 0) >= 2 * transitionRetry.initialDelayMs);
-        const cancelled = await atState(cancelling, state => state.blocked?.reason === 'GOAL_WORKFLOW_CANCELLED');
-        const blockId = cancelled.blocked?.id ?? assert.fail('missing cancellation fence');
-        while ((attempts.get('retry-cancel/fence')?.length ?? 0) < transitionRetry.attempts) {
+        const cancelled = await atState(cancelling, state => state.recovery?.kind === 'Parked' && state.recovery.incident?.reason === 'GOAL_WORKFLOW_CANCELLED');
+        const blockId = cancelled.recovery?.incident?.id ?? assert.fail('missing cancellation fence');
+        while ((attempts.get('retry-cancel/record')?.length ?? 0) < transitionRetry.attempts) {
           await delay(50, undefined, { signal });
         }
         // The final invocation still has SDK retries. Wait for the workflow to park.
         await delay(8_000, undefined, { signal });
-        assert.equal(attempts.get('retry-cancel/fence')?.length, transitionRetry.attempts);
-        assert.equal((await cancelling.query<Snapshot>(STATE_QUERY)).blockRecorded, false);
-        for (const warning of ['retry-recovered/commit', 'retry-exhausted/commit', 'retry-cancel/fence']) {
+        assert.equal(attempts.get('retry-cancel/record')?.length, transitionRetry.attempts);
+        assert.equal((await cancelling.query<Snapshot>(STATE_QUERY)).recovery?.incident?.notice, null);
+        for (const warning of ['retry-recovered/commit', 'retry-exhausted/commit', 'retry-cancel/record']) {
           assert.equal(retryWarnings.filter(value => value === warning).length, 1, warning);
         }
-        await cancelling.signal(RETRY_FENCE_SIGNAL, 'wrong-incident');
+        await cancelling.signal(REDRIVE_SIGNAL, { incidentId: 'wrong-incident', parkGeneration: cancelled.recovery?.parkGeneration });
         await delay(300, undefined, { signal });
-        assert.equal(attempts.get('retry-cancel/fence')?.length, transitionRetry.attempts);
+        assert.equal(attempts.get('retry-cancel/record')?.length, transitionRetry.attempts);
         repaired = true;
-        await cancelling.signal(RETRY_FENCE_SIGNAL, blockId);
+        await cancelling.signal(REDRIVE_SIGNAL, { incidentId: blockId, parkGeneration: cancelled.recovery?.parkGeneration });
         await assert.rejects(cancelling.result(), { name: 'WorkflowFailedError' });
         assert.equal((await cancelling.describe()).status.name, 'CANCELLED');
-        assert.equal(attempts.get('retry-cancel/fence')?.length, transitionRetry.attempts + 1);
+        assert.equal(attempts.get('retry-cancel/record')?.length, transitionRetry.attempts + 1);
         await exhausted.terminate();
       }));
     });
@@ -140,94 +153,103 @@ void test('Workflow behavior on the pinned Temporal server', {
     await t.test('R48-05 and R48-06 park permanent control failures during reconciliation and cancellation', async st => {
       const taskQueue = 'unit-control-recovery';
       const token = 'f'.repeat(64);
+      const cancellation = '0d0291a1-a4db-4568-b201-9d48d1fa309c';
+      const probeId = 'b5d94c9d-8b4d-412b-a15c-275b5db8e376';
       const fences: string[] = [];
       const probes: number[] = [];
       let repaired = false;
+      let probeRepaired = false;
       const permanent = () => { throw ApplicationFailure.nonRetryable('invalid fixture row', 'GOAL_SCHEMA_MISMATCH'); };
       const activities = {
-        ...unusedReconciliation,
+        ...recoveryReceipts,
         restoreCancellation,
-        poll: () => Context.current().info.workflowExecution?.workflowId === 'denied-cancel'
-          ? Promise.resolve({ kind: 'idle' } as const) : permanent(),
+        poll: () => Context.current().info.workflowExecution?.workflowId === 'reconcile-poll'
+          ? permanent() : Promise.resolve({ kind: 'idle' as const }),
         commit: permanent,
-        cancelWaiter: () => Promise.resolve(),
-        block: (_ref, block) => {
-          if (block.id === 'transient-probe') {
+        recordRecovery: (_ref, incident) => {
+          if (incident.id === probeId) {
             probes.push(Context.current().info.attempt);
-            throw ApplicationFailure.retryable('offline');
+            if (!probeRepaired) throw ApplicationFailure.retryable('offline');
           }
-          if (block.reason === 'GOAL_WORKFLOW_CANCELLED') {
-            fences.push(block.id);
+          if (incident.reason === 'GOAL_WORKFLOW_CANCELLED') {
+            fences.push(incident.id);
             if (!repaired) return permanent();
           }
-          return Promise.resolve('recorded');
+          return Promise.resolve(record(incident));
         },
-        resumeBlocked: () => Promise.resolve(null),
-      } satisfies Partial<ControlActivities & ReasoningActivities>;
+      } satisfies Partial<ControlActivities & RecoveryActivities>;
       const worker = await Worker.create({ ...workerOptions, taskQueue, activities });
       await worker.runUntil(async () => {
-        const start = (id: string, continuation?: Snapshot) => client.workflow.start(WORKFLOW_TYPE, {
-          workflowId: id, taskQueue, args: [{ goal: token, reasoningQueue: taskQueue, continuation }],
-        });
+        const ref = { goal: token, lineage: 'e417cae6-764c-496f-b0a8-925329c322aa' };
         const pending: Pending = { kind: 'event', sequence: 3, fingerprint: token, control: { kind: 'stop' } };
-        const initial: Snapshot = { goal: token, reasoningQueue: taskQueue, lineage: null,
-          phase: 'reasoning', cursor: { sequence: 2, token }, reconciliationPending: true,
-          reasoning: true, admission: false, fence: false, wait: null, pausedFrom: null, wake: 0, pending: null };
-        const [poll, commit, cancel, probe] = await Promise.all([
-          start('reconcile-poll', { ...initial, reconciliationPending: false,
-            reasoningRetry: { failures: transitionRetry.attempts, retryAt: 0, reason: 'GOAL_RETRY_BUDGET_EXHAUSTED' } }),
-          start('reconcile-commit', { ...initial, pending }), start('denied-cancel'),
-          start('last-fence-probe', { ...initial, fence: true, blocked: { id: 'transient-probe', reason: 'GOAL_SCHEMA_MISMATCH' },
-            blockRetryAt: 1, blockRecorded: false }),
+        const initial: Snapshot = { ...ref, reasoningQueue: taskQueue, phase: 'reasoning', cursor: { sequence: 2, token },
+          reasoning: true, admission: false, fence: false, wait: null, pausedFrom: null, wake: 0, pending,
+          recovery: { kind: 'CatchingUp', generation: 2, parkGeneration: 0, through: 4,
+            readback: { trigger: { sequence: 2, token }, generation: 1, incidentId: cancellation } } };
+        const probe: Incident = { mode: 'hard', reason: 'GOAL_RETRY_BUDGET_EXHAUSTED', generation: 3,
+          operation: 'poll', hold: true, notice: null, id: probeId };
+        const start = (id: string, continuation?: Snapshot, cancelling = false) => client.workflow.start(WORKFLOW_TYPE, {
+          workflowId: id, taskQueue, args: [{ goal: token, reasoningQueue: taskQueue, continuation, cancelling }],
+        });
+        const [poll, commit, cancel, delayed] = await Promise.all([
+          start('reconcile-poll', { ...initial, pending: null }), start('reconcile-commit', initial), start('denied-cancel'), start('last-fence-probe', {
+            ...initial, pending: null, recovery: { kind: 'Parked', generation: 3, parkGeneration: 1, incident: probe,
+              operation: { kind: 'record', ref, incident: probe }, action: 'redrive', probeAt: Date.now(),
+              failure: { kind: 'transient', reason: 'GOAL_RETRY_BUDGET_EXHAUSTED' } },
+          }),
         ]);
+        const until = async (handle: typeof cancel, ready: (state: Snapshot) => boolean) => {
+          const signal = AbortSignal.any([st.signal, AbortSignal.timeout(20_000)]);
+          for (;;) {
+            const state = await handle.query<Snapshot>(STATE_QUERY).catch(() => null);
+            if (state && ready(state)) return state;
+            await delay(100, undefined, { signal });
+          }
+        };
+        const repair = async (run: typeof cancel, state: Snapshot) => {
+          const parked = state.recovery;
+          assert.equal(parked?.kind, 'Parked');
+          await run.signal(REDRIVE_SIGNAL, { incidentId: parked?.incident?.id, parkGeneration: parked?.parkGeneration });
+          await assert.rejects(run.result(), { name: 'WorkflowFailedError' });
+          assert.equal((await run.describe()).status.name, 'CANCELLED');
+        };
         try {
           await cancel.cancel();
-          const until = async (handle: typeof poll, ready: (state: Snapshot) => boolean) => {
-            const signal = AbortSignal.any([st.signal, AbortSignal.timeout(20_000)]);
-            for (;;) {
-              const state = await handle.query<Snapshot>(STATE_QUERY).catch(() => null);
-              if (state && ready(state)) return state;
-              await delay(100, undefined, { signal });
-            }
-          };
-          for (const [run, expected] of [[poll, null], [commit, pending]] as const) {
-            const state = await until(run, s => s.blockRecorded === true);
-            assert.equal(state.blocked?.reason, 'GOAL_SCHEMA_MISMATCH');
-            assert.equal(state.reconciliationPending, Boolean(expected));
-            if (!expected) assert.equal(state.reasoningRetry?.reason, 'GOAL_RETRY_BUDGET_EXHAUSTED');
-            assert.deepEqual(state.pending, expected);
+          for (const [faulted, expected] of [[poll, null], [commit, pending]] as const) {
+            const fault = await until(faulted, s => !!s.recovery?.incident?.notice);
+            assert.equal(fault.recovery?.incident?.reason, 'GOAL_SCHEMA_MISMATCH');
+            assert.deepEqual(fault.recovery?.readback, initial.recovery?.readback);
+            assert.deepEqual(fault.pending, expected);
           }
-          const state = await until(cancel, s => s.blockRetryAt === null);
-          const id = state.blocked?.id ?? assert.fail('missing cancellation block');
-          assert.equal(state.blocked?.reason, 'GOAL_WORKFLOW_CANCELLED');
-          assert.equal(state.blockWriteFailure, 'GOAL_SCHEMA_MISMATCH');
-          assert.equal(state.blockRecorded, false);
-          await until(probe, s => s.blockRetryAt === null && s.blockWriteFailure === 'GOAL_RETRY_BUDGET_EXHAUSTED');
-          await cancel.signal(RETRY_FENCE_SIGNAL, 'wrong-incident');
+          const state = await until(cancel, s => s.recovery?.kind === 'Parked');
+          assert.equal(state.recovery?.kind === 'Parked' && state.recovery.failure.reason, 'GOAL_SCHEMA_MISMATCH');
+          assert.equal(state.recovery?.incident?.notice, null);
+          const id = state.recovery?.incident?.id ?? assert.fail('missing cancellation incident');
+          const pendingProbe = await until(delayed, s => s.recovery?.kind === 'Parked' && s.recovery.probeAt === undefined);
+          await cancel.signal(REDRIVE_SIGNAL, { incidentId: 'wrong-incident', parkGeneration: state.recovery?.parkGeneration });
           await delay(31_000, undefined, { signal: st.signal });
           assert.deepEqual(fences, [id], 'permanent write retried without operator redrive');
           assert.deepEqual(probes, [1, 2, 3], 'only one automatic probe, with bounded SDK retries');
+          assert.equal(pendingProbe.recovery?.incident?.notice, null);
+          probeRepaired = true;
+          await delayed.signal(REDRIVE_SIGNAL, { incidentId: probeId, parkGeneration: pendingProbe.recovery?.parkGeneration });
+          const recordedProbe = await until(delayed, s => !!s.recovery?.incident?.notice);
+          assert.equal(recordedProbe.recovery?.incident?.notice, probeId);
+          assert.deepEqual(probes, [1, 2, 3, 1]);
           repaired = true;
-          await cancel.signal(RETRY_FENCE_SIGNAL, id);
-          await assert.rejects(cancel.result(), { name: 'WorkflowFailedError' });
-          assert.equal((await cancel.describe()).status.name, 'CANCELLED');
+          await repair(cancel, state);
           assert.deepEqual(fences, [id, id]);
-
-          // Exercise the new run's normal entry point with the parked cancellation snapshot.
-          const continued = await client.workflow.start(WORKFLOW_TYPE, { workflowId: 'continued-denied-cancel', taskQueue,
-            args: [{ goal: token, reasoningQueue: taskQueue, continuation: state, cancelling: true }] });
+          const continued = await start('continued-denied-cancel', state, true);
           try {
-            await until(continued, s => s.blockRetryAt === null && s.blocked?.id === id);
+            const parked = await until(continued, s => s.recovery?.kind === 'Parked' && s.recovery.incident?.id === id);
             assert.deepEqual(fences, [id, id]);
-            await continued.signal(RETRY_FENCE_SIGNAL, id);
-            await assert.rejects(continued.result(), { name: 'WorkflowFailedError' });
-            assert.equal((await continued.describe()).status.name, 'CANCELLED');
+            await repair(continued, parked);
             assert.deepEqual(fences, [id, id, id]);
           } finally {
             if ((await continued.describe()).status.name === 'RUNNING') await continued.terminate();
           }
         } finally {
-          for (const run of [poll, commit, cancel, probe]) {
+          for (const run of [poll, commit, cancel, delayed]) {
             if ((await run.describe()).status.name === 'RUNNING') await run.terminate();
           }
         }
@@ -246,16 +268,17 @@ void test('Workflow behavior on the pinned Temporal server', {
         poll: ({ cursor }) => Promise.resolve(events[cursor.sequence] ?? { kind: 'idle' }),
         commit: (step: Step) => Promise.resolve({ kind: 'ok', cursor: { sequence: step.pending.sequence, token } }),
         admit: () => Promise.resolve('blocked'),
-        timer: (_anchor, wait) => {
+        timer: () => assert.fail('legacy timer scheduled'),
+        recoveryTimer: (_anchor, wait) => {
           timerObservedAt = Date.now();
           push({ kind: 'expire', digest: wait.digest, epoch: wait.epoch });
           push({ kind: 'cancel' });
           push({ kind: 'finish_cancel' });
-          return Promise.resolve('ok');
+          return Promise.resolve({ kind: 'applied', sequence: events.length - 2 });
         },
         stall: () => Promise.resolve(),
         ...unusedRecovery,
-      } satisfies ControlActivities;
+      } satisfies ControlActivities & Partial<RecoveryActivities>;
       const worker = await Worker.create({
         ...workerOptions, taskQueue: 'unit-control', activities,
       });
@@ -289,6 +312,7 @@ void test('Workflow behavior on the pinned Temporal server', {
       let observed: Parameters<ReasoningActivities['reason']>[0] | undefined;
       const activities = {
         ...unusedReconciliation,
+        recoveryAdmit: () => Promise.resolve({ kind: 'applied', sequence: 3 }),
         poll: ({ cursor }) => {
           const control = events[cursor.sequence];
           return Promise.resolve(control
@@ -301,11 +325,12 @@ void test('Workflow behavior on the pinned Temporal server', {
         stall: () => Promise.resolve(),
         ...unusedRecovery,
         cancelWaiter: () => Promise.resolve(),
-        reason: input => {
-          observed = input;
+        reason: () => assert.fail('legacy reasoning scheduled'),
+        runRecoveryTurn: (anchor, turn) => {
+          observed = { ...anchor, turn, trigger: turn.trigger };
           return Promise.resolve('queued');
         },
-      } satisfies ControlActivities & ReasoningActivities;
+      } satisfies ControlActivities & ReasoningActivities & Partial<RecoveryActivities>;
       const taskQueue = 'unit-reasoning-trigger';
       const worker = await Worker.create({ ...workerOptions, taskQueue, activities });
       const signal = AbortSignal.any([st.signal, AbortSignal.timeout(25_000)]);
@@ -321,6 +346,335 @@ void test('Workflow behavior on the pinned Temporal server', {
           await run.terminate();
         }
       }));
+    });
+
+    const waitFor = async (run: { query<T>(name: string): Promise<T> }, signal: AbortSignal,
+      predicate: (snapshot: Snapshot) => boolean) => {
+      for (;;) {
+        signal.throwIfAborted();
+        const snapshot = await run.query<Snapshot>(STATE_QUERY).catch(() => null);
+        if (snapshot && predicate(snapshot)) return snapshot;
+        await delay(40, undefined, { signal });
+      }
+    };
+    const parkedFor = (operation: string) => (snapshot: Snapshot) =>
+      snapshot.recovery?.kind === 'Parked' && snapshot.recovery.operation.kind === operation;
+    const repairArgs = ({ recovery }: Snapshot) => {
+      if (recovery?.kind !== 'Parked' || !recovery.incident) assert.fail('expected an incident at a parked step');
+      return { incidentId: recovery.incident.id, parkGeneration: recovery.parkGeneration };
+    };
+    const stop = { kind: 'event', sequence: 2, fingerprint: 'f'.repeat(64), control: { kind: 'stop' } } satisfies Pending;
+    const base: Snapshot = { goal: 'a'.repeat(64), lineage: null, reasoningQueue: '', wake: 0, fence: false,
+      phase: 'intake', wait: null, pausedFrom: null, reasoning: false, admission: false, pending: null,
+      cursor: { sequence: 1, token: 'a'.repeat(64) }, recovery: { kind: 'Active', generation: 0, parkGeneration: 0 } };
+    const permissionDenied = () => {
+      throw ApplicationFailure.nonRetryable('Goal activity requires operator recovery', 'GOAL_AUTHORITY_REVOKED');
+    };
+    const operatorEnv = 'test-operator-recovery';
+    const operatorQueue = workflowQueues(operatorEnv, gogo).control;
+    const startWith = (workflowId: string, continuation: Snapshot, taskQueue = workflowId) => client.workflow.start(WORKFLOW_TYPE, {
+      workflowId, taskQueue, args: [{ goal: base.goal, reasoningQueue: workflowId, continuation }],
+    });
+    const safeTerminate = async (run: Awaited<ReturnType<typeof startWith>>) => {
+      if ((await run.describe()).status.name === 'RUNNING') await run.terminate();
+    };
+
+    await t.test('Pre-claim reasoning failures spend four immutable logical invocations', async st => {
+      const id = 'reasoning-no-claim-retries';
+      const trigger = base.cursor;
+      const turn = { trigger, generation: 1, incidentId: '2ff7c322-0eb6-470b-b7a3-d62d43626eea' };
+      const reason = st.mock.fn<RecoveryActivities['runRecoveryTurn']>(() => {
+        throw ApplicationFailure.retryable('fixture queue unavailable', 'GOAL_ACTIVITY_UNAVAILABLE');
+      });
+      const inspect = st.mock.fn<RecoveryActivities['inspectTurn']>(() => Promise.resolve({ kind: 'unclaimed' }));
+      const worker = await Worker.create({ ...workerOptions, taskQueue: id, activities: {
+        ...recoveryReceipts, runRecoveryTurn: reason, inspectTurn: inspect,
+        poll: () => Promise.resolve({ kind: 'idle' as const }),
+        recordRecovery: (_ref: Parameters<RecoveryActivities['recordRecovery']>[0], incident: Incident) =>
+          Promise.resolve(record(incident)),
+      } });
+      await worker.runUntil(async () => {
+        const run = await startWith(id, { ...base, reasoningQueue: id, reasoning: true, reasoningTrigger: trigger,
+          phase: 'reasoning', recovery: { kind: 'Active', generation: 1, parkGeneration: 0, turn } });
+        const signal = AbortSignal.any([st.signal, AbortSignal.timeout(90_000)]);
+        try {
+          const snapshot = await waitFor(run, signal, s => !!s.recovery?.incident?.notice);
+          assert.equal(snapshot.recovery?.incident?.reason, 'GOAL_RETRY_BUDGET_EXHAUSTED');
+          assert.equal(snapshot.recovery?.incident?.id, turn.incidentId);
+          assert.equal(reason.mock.callCount(), transitionRetry.attempts * 3);
+          assert.deepEqual(inspect.mock.calls.map(call => call.arguments[2]), [false, false, false, true]);
+          const input = reason.mock.calls[0]?.arguments;
+          for (const call of reason.mock.calls) assert.deepEqual(call.arguments, input);
+          assert.equal(retryWarnings.filter(value => value === `${id}/reason`).length, 1);
+        } finally { await safeTerminate(run); }
+      });
+    });
+
+    await t.test('DueTimerMissingSourceParks', async st => {
+      const id = 'due-timer-missing-source';
+      const deadlineMs = Date.now() - 1000;
+      const wait = { kind: 'question', digest: 'b'.repeat(64), epoch: 1, deadlineMs } as const;
+      const notices = new Set<string>();
+      const timer = st.mock.fn<RecoveryActivities['recoveryTimer']>((_anchor, expected) => {
+        assert.deepEqual(expected, wait);
+        return Promise.resolve({ kind: 'integrity_failure' });
+      });
+      const activities = { ...recoveryReceipts, poll: () => Promise.resolve({ kind: 'idle' as const }), recoveryTimer: timer,
+        recordRecovery: (_ref, incident) => {
+          notices.add(incident.id);
+          return Promise.resolve(record(incident));
+        },
+      } satisfies Partial<ControlActivities & RecoveryActivities>;
+      const worker = await Worker.create({ ...workerOptions, taskQueue: id, activities });
+      await worker.runUntil(async () => {
+        const run = await startWith(id, { ...base, phase: 'waiting_input', wait, reasoningQueue: id });
+        try {
+          const snapshot = await waitFor(run, AbortSignal.any([st.signal, AbortSignal.timeout(12_000)]), parkedFor('lookup'));
+          assert.equal(snapshot.recovery?.incident?.reason, 'GOAL_RESTORE_DIVERGENCE');
+          assert.deepEqual(snapshot.wait, wait);
+          assert.deepEqual(snapshot.cursor, base.cursor);
+          assert.equal(timer.mock.callCount(), 1);
+          assert.deepEqual([...notices], [snapshot.recovery?.incident?.id]);
+        } finally { await safeTerminate(run); }
+      });
+    });
+
+    for (const operation of ['lookup', 'cleanup'] as const) {
+      await t.test(`RecordedIncidentStillDiscoverableAfterLookupOrCleanupFailure (${operation})`, async st => {
+        const id = `recorded-incident-${operation}`;
+        const turn = { trigger: base.cursor, generation: 1, incidentId: '01d8b2e5-3ab6-4994-864f-f71852905538' };
+        const incident: Incident = { id: turn.incidentId, generation: 2, operation: 'commit', mode: 'hard',
+          reason: 'GOAL_SCHEMA_MISMATCH', hold: true, notice: turn.incidentId, turn };
+        const activities = { ...recoveryReceipts,
+          lookupRecovery: operation === 'lookup' ? permissionDenied : recoveryReceipts.lookupRecovery,
+          cleanupRecovery: operation === 'cleanup' ? permissionDenied : recoveryReceipts.cleanupRecovery,
+        } satisfies Partial<RecoveryActivities>;
+        const worker = await Worker.create({ ...workerOptions, taskQueue: operatorQueue, activities });
+        await worker.runUntil(async () => {
+          const run = await startWith(id, { ...base, reasoningQueue: operatorQueue, pending: stop,
+            recovery: { kind: 'Active', generation: 2, parkGeneration: 0, incident,
+              ...(operation === 'cleanup' ? { cleanup: { anchor: { ref: { goal: base.goal, lineage: incident.id }, cursor: base.cursor }, turn } } : {}),
+            } }, operatorQueue);
+          try {
+            const snapshot = await waitFor(run, AbortSignal.any([st.signal, AbortSignal.timeout(12_000)]), parkedFor(operation));
+            assert.deepEqual(snapshot.pending, stop);
+            assert.equal(snapshot.recovery?.incident?.notice, incident.notice);
+            assert.equal(snapshot.recovery?.kind === 'Parked' && snapshot.recovery.failure.reason, 'GOAL_AUTHORITY_REVOKED');
+            assert.equal(snapshot.recovery?.kind === 'Parked' && snapshot.recovery.action, 'redrive');
+            const signal = AbortSignal.any([st.signal, AbortSignal.timeout(12_000)]);
+            for (;;) {
+              signal.throwIfAborted();
+              let found = false;
+              for await (const entry of listParkedGoalWorkflows(client, operatorEnv, gogo)) {
+                if (entry.workflowId !== run.workflowId || entry.kind !== 'parked') continue;
+                assert.equal(entry.operation, operation);
+                assert.equal(entry.incident?.notice, incident.notice);
+                assert.equal(entry.pendingSequence, stop.sequence);
+                assert.equal(entry.permittedAction, 'redrive');
+                found = true;
+              }
+              if (found) break;
+              await delay(40, undefined, { signal });
+            }
+            const history = await run.fetchHistory();
+            await Worker.runReplayHistory({ workflowsPath }, history);
+          } finally { await safeTerminate(run); }
+        });
+      });
+    }
+
+    await t.test('DuplicateRedriveAndOldHoldCannotRearmRecovery', async st => {
+      const id = 'duplicate-redrive';
+      const ref = { goal: base.goal, lineage: 'a1ae82c8-44d8-4a47-9dfe-3f182eba518a' };
+      const incident: Incident = { id: ref.lineage, mode: 'hard', operation: 'poll', generation: 1,
+        reason: 'GOAL_SCHEMA_MISMATCH', notice: null, hold: true };
+      const denied = st.mock.fn(permissionDenied);
+      const worker = await Worker.create({ ...workerOptions, taskQueue: id, activities: { recordRecovery: denied } });
+      await worker.runUntil(async () => {
+        const run = await startWith(id, { ...base, ...ref, reasoningQueue: id,
+          recovery: { kind: 'Recording', generation: 1, parkGeneration: 0, incident, operation: { kind: 'record', ref, incident } } });
+        const signal = AbortSignal.any([st.signal, AbortSignal.timeout(15_000)]);
+        try {
+          const first = repairArgs(await waitFor(run, signal, parkedFor('record')));
+          await Promise.all([run.signal(REDRIVE_SIGNAL, first), run.signal(REDRIVE_SIGNAL, first)]);
+          const second = repairArgs(await waitFor(run, signal, s => parkedFor('record')(s) && s.recovery?.parkGeneration === first.parkGeneration + 1));
+          assert.equal(first.incidentId, second.incidentId);
+          await run.signal(REDRIVE_SIGNAL, first);
+          await run.signal(WAKE_SIGNAL, 20);
+          await waitFor(run, signal, s => s.wake === 20);
+          assert.equal(denied.mock.callCount(), 2, 'duplicate and stale redrive may not re-invoke the failed write');
+        } finally { await safeTerminate(run); }
+      });
+    });
+
+    await t.test('DivergenceIsDiscoverableAndCancelCannotDiscardIt', async st => {
+      const id = 'divergence-with-cancellation';
+      const activities = { poll: () => Promise.resolve({ kind: 'fenced' as const }), ...recoveryReceipts,
+        recordRecovery: (_ref, incident) => Promise.resolve(record(incident)),
+      } satisfies Partial<ControlActivities & RecoveryActivities>;
+      const worker = await Worker.create({ ...workerOptions, taskQueue: id, activities });
+      await worker.runUntil(async () => {
+        const run = await startWith(id, { ...base, reasoningQueue: id });
+        const signal = AbortSignal.any([st.signal, AbortSignal.timeout(15_000)]);
+        try {
+          const quarantined = await waitFor(run, signal, parkedFor('lookup'));
+          await run.cancel();
+          const closing = await waitFor(run, signal, s => s.recovery?.cancelIntent === true);
+          assert.deepEqual(closing.recovery?.incident, quarantined.recovery?.incident);
+          assert.equal(closing.recovery?.kind === 'Parked' && closing.recovery.action, 'joint_restore');
+          assert.equal((await run.describe()).status.name, 'RUNNING');
+          assert.equal(closing.fence, true);
+        } finally { await safeTerminate(run); }
+      });
+    });
+
+    await t.test('CancellationExposesPriorIncidentAndPendingCancelWhileWriteDenied', async st => {
+      const id = 'pending-cancel-after-write-denied';
+      const notices: Incident[] = [];
+      let repaired = false;
+      const activities = { ...recoveryReceipts,
+        commit: permissionDenied,
+        recordRecovery: (_ref, incident) => {
+          if (!repaired) return permissionDenied();
+          notices.push(incident);
+          return Promise.resolve(record(incident, notices.length + 2));
+        },
+      } satisfies Partial<ControlActivities & RecoveryActivities>;
+      const worker = await Worker.create({ ...workerOptions, taskQueue: id, activities });
+      await worker.runUntil(async () => {
+        const run = await startWith(id, { ...base, reasoningQueue: id, pending: stop });
+        const signal = AbortSignal.any([st.signal, AbortSignal.timeout(12_000)]);
+        try {
+          const first = await waitFor(run, signal, parkedFor('record'));
+          await run.cancel();
+          const closing = await waitFor(run, signal, s => s.recovery?.cancelIntent === true);
+          assert.deepEqual(closing.recovery?.incident, first.recovery?.incident);
+          assert.deepEqual(closing.pending, stop);
+          assert.equal((await run.describe()).status.name, 'RUNNING');
+          assert.equal(notices.length, 0);
+          repaired = true;
+          await run.signal(REDRIVE_SIGNAL, repairArgs(closing));
+          await assert.rejects(run.result(), { name: 'WorkflowFailedError' });
+          assert.equal((await run.describe()).status.name, 'CANCELLED');
+          assert.equal(notices.length, 2);
+          assert.equal(notices[0]?.id, first.recovery?.incident?.id);
+          assert.equal(notices[1]?.reason, 'GOAL_WORKFLOW_CANCELLED');
+          assert.notEqual(notices[0]?.id, notices[1]?.id);
+        } finally { await safeTerminate(run); }
+      });
+    });
+
+    for (const denied of [false, true]) {
+      const name = denied ? 'ActualRolloverRestoreDeniedIsListedAndRedrivable' : 'ActualRolloverEndsSuccessorCancelled';
+      await t.test(name, async st => {
+        const options = { ...workerOptions, interceptors: {
+          workflowModules: [fileURLToPath(new URL('./force-rollover.ts', import.meta.url))],
+        } };
+        const notices = new Set<string>();
+        let allowRecord = false;
+        let allowRestore = !denied;
+        const rpc = st.mock.fn(async () => {
+          if (allowRestore) return restoreCancellation();
+          const service = Context.current().client.connection.workflowService;
+          const deniedRpc = st.mock.method(service, 'requestCancelWorkflowExecution', () =>
+            Promise.reject(Object.assign(new Error('private RPC diagnostic'), {
+              code: grpcStatus.PERMISSION_DENIED, details: 'ACL', metadata: new Metadata(),
+            })));
+          try { await restoreCancellation(); }
+          finally { deniedRpc.mock.restore(); }
+        });
+        const activities = { ...recoveryReceipts, poll: () => Promise.resolve({ kind: 'idle' as const }),
+          restoreCancellation: rpc,
+          recordRecovery: (_ref, incident) => {
+            if (!allowRecord) return permissionDenied();
+            notices.add(incident.id);
+            return Promise.resolve(record(incident));
+          },
+        } satisfies Partial<ControlActivities & RecoveryActivities>;
+        const worker = await Worker.create({ ...options, taskQueue: operatorQueue, activities });
+        await worker.runUntil(async () => {
+          const first = await startWith(name, { ...base, reasoningQueue: operatorQueue }, operatorQueue);
+          const latest = client.workflow.getHandle(first.workflowId);
+          const signal = AbortSignal.any([st.signal, AbortSignal.timeout(25_000)]);
+          try {
+            const firstRunId = (await first.describe()).runId;
+            const predecessor = client.workflow.getHandle(first.workflowId, firstRunId);
+            await waitFor(first, signal, s => s.lineage !== null);
+            await predecessor.cancel();
+            const initial = await waitFor(first, signal, parkedFor('record'));
+            const repair = repairArgs(initial);
+            await predecessor.signal(WAKE_SIGNAL, -1);
+            let secondRunId = firstRunId;
+            while (secondRunId === firstRunId) {
+              await delay(40, undefined, { signal });
+              secondRunId = (await latest.describe()).runId;
+            }
+            const successor = client.workflow.getHandle(first.workflowId, secondRunId);
+            assert.equal((await predecessor.describe()).status.name, 'CONTINUED_AS_NEW');
+            const parked = await waitFor(successor, signal, parkedFor('record'));
+            assert.deepEqual(repairArgs(parked), repair);
+            allowRecord = true;
+            await successor.signal(REDRIVE_SIGNAL, repair);
+            if (denied) {
+              const restored = await waitFor(successor, signal, parkedFor('restoreCancellation'));
+              await st.test('CancelRpcPermissionDeniedParksOnFirstFailure', () => {
+                assert.equal(restored.recovery?.kind === 'Parked' && restored.recovery.failure.reason, 'GOAL_AUTHORITY_REVOKED');
+                assert.equal(rpc.mock.callCount(), 1);
+              });
+              for (;;) {
+                signal.throwIfAborted();
+                let found = false;
+                for await (const entry of listParkedGoalWorkflows(client, operatorEnv, gogo)) {
+                  if (entry.workflowId !== successor.workflowId || entry.kind !== 'parked') continue;
+                  assert.equal(entry.operation, 'restoreCancellation');
+                  assert.equal(entry.permittedAction, 'redrive');
+                  assert.equal(entry.cancellationPending, true);
+                  found = true;
+                }
+                if (found) break;
+                await delay(40, undefined, { signal });
+              }
+              assert.equal((await successor.describe()).status.name, 'RUNNING');
+              assert.equal(restored.recovery?.incident?.id, repair.incidentId);
+              assert.equal(restored.recovery?.kind === 'Parked' && restored.recovery.failure.reason, 'GOAL_AUTHORITY_REVOKED');
+              assert.equal(rpc.mock.callCount(), 1, 'permission denial must park on the first RPC failure');
+              await successor.signal(REDRIVE_SIGNAL, repair);
+              await successor.signal(REDRIVE_SIGNAL, { ...repairArgs(restored), incidentId: 'wrong-incident' });
+              await successor.signal(WAKE_SIGNAL, 10);
+              await waitFor(successor, signal, s => s.wake === 10);
+              assert.equal(rpc.mock.callCount(), 1);
+              allowRestore = true;
+              await successor.signal(REDRIVE_SIGNAL, repairArgs(restored));
+            }
+            await assert.rejects(successor.result(), { name: 'WorkflowFailedError' });
+            assert.equal((await successor.describe()).status.name, 'CANCELLED');
+            assert.deepEqual([...notices], [repair.incidentId]);
+            for (const handle of [predecessor, successor]) {
+              await Worker.runReplayHistory({ workflowsPath, interceptors: options.interceptors }, await handle.fetchHistory());
+            }
+          } finally { await safeTerminate(first); }
+        });
+      });
+    }
+
+    await t.test('Compatible unmarked recovery history replays with the marked bundle', async () => {
+      const id = 'legacy-compatible-replay';
+      const events: Pending['control'][] = [{ kind: 'cancel' }, { kind: 'finish_cancel' }];
+      const worker = await Worker.create({ ...workerOptions, taskQueue: id,
+        patchActivationCallback: ({ patchId }) => patchId !== 'v2-goal-recovery-driver',
+        activities: {
+          poll: ({ cursor }: Parameters<ControlActivities['poll']>[0]) => {
+            const control = events[cursor.sequence];
+            return Promise.resolve(control ? { kind: 'event', sequence: cursor.sequence + 1, fingerprint: base.goal, control } : { kind: 'idle' });
+          },
+          commit: ({ pending }: Step) => Promise.resolve({ kind: 'ok', cursor: { sequence: pending.sequence, token: base.goal } }),
+        },
+      });
+      await worker.runUntil(async () => {
+        const run = await client.workflow.start(WORKFLOW_TYPE, { workflowId: id, taskQueue: id, args: [{ goal: base.goal, reasoningQueue: id }] });
+        await run.result();
+        await Worker.runReplayHistory({ workflowsPath }, await run.fetchHistory());
+      });
     });
 
     await t.test('continue-as-new carries Owner wait, pending commands and dedupe watermark', {

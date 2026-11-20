@@ -121,3 +121,20 @@ void test('G2-13 and V2-R01 markerless replay refuses to register handlers or re
     assert.equal(handlers.size, 0);
   } finally { Reflect.deleteProperty(globalThis, '__TEMPORAL_ACTIVATOR__'); }
 });
+
+void test('ApprovedReasoningStartRejectsStaleTriggerAndGeneration', async t => {
+  const ref = { goal: 'a'.repeat(64), lineage: '50acd9c5-395e-46d0-b82d-f729ca9356eb' };
+  const trigger = { sequence: 3, token: 'b'.repeat(64) };
+  const turn = { trigger, generation: 4, incidentId: '7cedc769-ada3-4dbf-b669-405c456a2667' };
+  const state = { ...ref, reasoningQueue: 'reasoning', cursor: trigger, phase: 'executing' as const, wait: null,
+    admission: false, fence: false, pending: null, wake: 3, pausedFrom: null, reasoning: true, approvedReasoning: true,
+    reasoningTrigger: trigger, recovery: { kind: 'Active' as const, generation: 4, parkGeneration: 0, turn } };
+  const check: (snapshot: Snapshot, goal: typeof ref, phase: 'executing', proof: typeof turn) => boolean = allowsWorkflowDispatch;
+  assert.equal(check(state, ref, 'executing', turn), true);
+  await t.test('stale trigger', () => {
+    assert.equal(check(state, ref, 'executing', { ...turn, trigger: { ...trigger, sequence: 2 } }), false);
+  });
+  await t.test('stale generation', () => {
+    assert.equal(check(state, ref, 'executing', { ...turn, generation: 3 }), false);
+  });
+});

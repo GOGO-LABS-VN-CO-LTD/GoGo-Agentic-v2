@@ -1,6 +1,6 @@
-import { ActivityFailure, ApplicationFailure, isCancellation, log, sleep } from '@temporalio/workflow';
-import { blockReasons } from './protocol.ts';
-import type { BlockReason, RetryProgress } from './protocol.ts';
+import { ActivityFailure, ApplicationFailure, isCancellation, log, sleep, TimeoutFailure } from '@temporalio/workflow';
+import { blockReasons, classifyRecoveryFailure, REASONING_RECONCILIATION_REQUIRED } from './protocol.ts';
+import type { BlockReason, InvocationBudget, Operation, OperationKey, RecoveryFailure, RetryProgress } from './protocol.ts';
 
 // PROVISIONAL / OWNER DECISION PENDING. Counts Activity invocations, each
 // independently limited by its own Temporal retry policy and timeouts.
@@ -34,4 +34,26 @@ export async function retryTransition<T>(operation: string, run: () => Promise<T
     }
   }
   throw new TransitionBlocked(progress.reason);
+}
+
+export function nextInvocationFailure(budget: InvocationBudget, operation: OperationKey, now: number): InvocationBudget {
+  const failures = budget.failures + 1;
+  const warned = budget.warned || failures >= transitionRetry.warnAt;
+  if (warned && !budget.warned) log.warn('Goal transition retry threshold reached', { operation: operation.kind, attempt: failures });
+  return { ...budget, failures, warned,
+    eligibleAt: now + Math.min(transitionRetry.initialDelayMs * 2 ** (failures - 1), transitionRetry.maxDelayMs) };
+}
+
+export function workflowFailure(error: unknown, operation: Operation['kind'], cancelling: boolean): RecoveryFailure {
+  const cause = error instanceof ActivityFailure ? error.cause : error;
+  const reportedUncertainty = cause instanceof ApplicationFailure && cause.type === REASONING_RECONCILIATION_REQUIRED;
+  const uncertain = reportedUncertainty || (cause instanceof TimeoutFailure &&
+    (cause.timeoutType === 'HEARTBEAT' || cause.timeoutType === 'START_TO_CLOSE'));
+  const primary = reportedUncertainty ? blockReasons.find(code => code === cause.details?.[0]) : undefined;
+  return classifyRecoveryFailure({
+    cancelled: isCancellation(error), possibleClaim: uncertain,
+    ...(cause instanceof ApplicationFailure && cause.nonRetryable && {
+      reason: primary ?? blockReasons.find(code => code === cause.type) ?? 'GOAL_PERMANENT_FAILURE',
+    }),
+  }, operation, cancelling);
 }

@@ -18,7 +18,10 @@ export const workflowsPath = fileURLToPath(new URL(import.meta.url.endsWith('.ts
 type WorkerConfig = {
   connection: NativeConnection; namespace: string; environmentId: string; scope: Product; buildId: string; order: GoalOrder;
 };
-type ControlWorkerConfig = WorkerConfig & { notifyWorkflow: (event: WorkflowNotice) => Promise<void> };
+// Resolve after the Owner channel has durably accepted this event ID. A retry
+// may present the same ID after an ACK timeout or a control-worker restart.
+export type OwnerNoticeReceiver = (event: WorkflowNotice) => Promise<void>;
+type ControlWorkerConfig = WorkerConfig & { notifyWorkflow: OwnerNoticeReceiver };
 
 export function createGoalWorker(config: ControlWorkerConfig): Promise<Worker>;
 export function createGoalWorker(config: WorkerConfig, reasoning: RunReasoning): Promise<Worker>;

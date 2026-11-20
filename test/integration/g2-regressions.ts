@@ -1,8 +1,10 @@
 import { PRE_TURN_AUTH_EXIT, PRE_TURN_AUTH_LABEL } from '../../src/launcher/pins.ts';
+import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { TestContext } from 'node:test';
 import { z } from 'zod';
 import type { Product } from '../../src/contracts/scope.ts';
@@ -11,10 +13,12 @@ import { DockerLauncher } from '../../src/launcher/docker.ts';
 import type { DockerClient } from '../../src/launcher/docker.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { allowsWorkflowDispatch } from '../../src/temporal/workflows/protocol.ts';
+import type { Anchor, Incident, Turn } from '../../src/temporal/workflows/protocol.ts';
 import { Effects } from '../../src/persistence/effects.ts';
 import { reconcileReasoning } from '../../src/reasoning/reconcile.ts';
 import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
-import type { ConnectionBroker, ConnectionPool } from '../../src/persistence/postgres.ts';
+import type { ConnectionBroker, ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { codexReply } from '../reasoning/codex-sample.ts';
 import { evidence, gogo, productB } from '../contracts/fixtures.ts';
 import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
@@ -108,6 +112,304 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     await openWindow(admin, scope, window);
     t.after(() => closeWindow(admin, scope, window));
   };
+
+  const turnFor = (anchor: Anchor, generation: number): Turn => ({
+    trigger: anchor.cursor, generation, incidentId: randomUUID(),
+  });
+  const incidentFor = (mode: Incident['mode'], generation: number, turn?: Turn): Incident => ({
+    id: turn?.incidentId ?? randomUUID(), mode, generation, operation: turn ? 'inspect' : 'commit',
+    reason: turn ? 'GOAL_REASONING_RECONCILIATION_REQUIRED' : 'GOAL_AUTHORITY_REVOKED',
+    ...(turn ? { turn, retained: { sequence: turn.trigger.sequence, generation: turn.generation } } : {}),
+    hold: false, notice: null,
+  });
+
+  await t.test('DisposedClaimCannotDeferFinishOrStartReplacement', async t => {
+    const fixture = await caseFixture(t, bindingsA, 'r48-disposed-claim');
+    const request = await fixture.begin();
+    await openCaseWindow(t, fixture);
+    const anchor = fixture.anchor();
+    const turn = turnFor(anchor, 1);
+    const old = { ...anchor, trigger: turn.trigger, turn };
+    assert.equal((await fixture.order.claim(old)).status, 'ready');
+    const incident = incidentFor('hard', 2, turn);
+    assert.equal(await fixture.order.holdRecovery(anchor.ref, incident), 'held');
+    const notice = await fixture.order.recordRecovery(anchor.ref, incident);
+    assert.equal(notice.kind, 'recorded');
+    if (notice.kind !== 'recorded') return;
+    await fixture.execute({ ...fields(fixture.path, 'dispose', notice.sequence), kind: 'goal_control',
+      control: { kind: 'resume_blocked', blockId: incident.id, evidence } });
+    assert.equal(await fixture.order.lookupRecovery(anchor.ref, incident), notice.sequence + 1);
+    await fixture.project();
+    const replacement = { ...turn, generation: 3, incidentId: randomUUID() };
+    const current = { ...fixture.anchor(), trigger: turn.trigger, turn: replacement };
+    assert.equal((await fixture.order.claim(current)).status, 'ready');
+    assert.equal(await fixture.order.defer(old), 'superseded');
+    assert.equal(await fixture.order.finish(old, fixture.path, { kind: 'reasoned', checkpoint: evidence, wait: null }), 'superseded');
+    await assert.rejects(fixture.store.reserve(fixture.path, fixture.sequence, fixture.window, request, randomUUID(), 'a'.repeat(64), turn),
+      /stale_reasoning_claim/);
+    const nonce = randomUUID();
+    const digest = 'b'.repeat(64);
+    assert.equal(await fixture.store.reserve(fixture.path, fixture.sequence, fixture.window, request, nonce, digest, replacement), true);
+    const effects = new Effects(broker, async (...args) => ({ ...await fixture.resolve(...args),
+      reasoning: await fixture.store.authorizeStart(fixture.path, fixture.sequence, fixture.window, request, digest, nonce, args[4], turn),
+    }), () => Promise.resolve({ effectiveConfigDigest: 'a'.repeat(64), grantSnapshotDigest: 'a'.repeat(64), budgetPolicyDigest: 'a'.repeat(64) }));
+    const invoke = t.mock.fn(() => assert.fail('disposed claim invoked the replacement'));
+    await assert.rejects(effects.dispatch(fixture.workerContext, request.intent, request.attempt, request.args, invoke), /stale_reasoning_claim/);
+    assert.equal(invoke.mock.callCount(), 0);
+    const claim = await withConnection(admin, sql => sql.query(`SELECT status,claim_generation::integer AS generation
+      FROM v2.reasoning_segments WHERE scope_id=$1 AND goal_id=$2`, fixture.keys));
+    assert.deepEqual(claim.rows, [{ status: 'running', generation: replacement.generation }]);
+    assert.deepEqual(await fixture.dbState(request.attempt.deliveryAttemptId), { start: undefined, statuses: [] });
+  });
+
+  await t.test('ApprovedReasoningStartRejectsStaleTriggerAndGeneration', async t => {
+    for (const stale of ['trigger', 'generation'] as const) {
+      const fixture = await caseFixture(t, bindingsA, `r48-approved-${stale}`, { approved: true });
+      const request = await fixture.begin();
+      await openWindow(admin, fixture.scope, fixture.window);
+      try {
+        const anchor = fixture.anchor();
+        const turn = turnFor(anchor, 2);
+        const proof = stale === 'trigger' ? { ...turn, trigger: { ...turn.trigger, sequence: turn.trigger.sequence - 1 } }
+          : { ...turn, generation: 1 };
+        assert.equal((await fixture.order.claim({ ...anchor, trigger: turn.trigger, turn })).status, 'ready');
+        const nonce = randomUUID();
+        const digest = 'b'.repeat(64);
+        assert.equal(await fixture.store.reserve(fixture.path, fixture.sequence, fixture.window, request, nonce, digest, turn), true);
+        const snapshot = { ...fixture.snapshot, recovery: { kind: 'Active' as const, turn: proof, generation: proof.generation, parkGeneration: 0 } };
+        const check = t.mock.fn((...args: Parameters<typeof allowsWorkflowDispatch> extends [unknown, ...infer T] ? T : never) =>
+          Promise.resolve(allowsWorkflowDispatch(snapshot, ...args)));
+        const effects = new Effects(broker, async (...args) => ({ ...await fixture.resolve(...args),
+          reasoning: await fixture.store.authorizeStart(fixture.path, fixture.sequence, fixture.window, request, digest, nonce, args[4], turn),
+        }), () => Promise.resolve({ effectiveConfigDigest: 'a'.repeat(64), grantSnapshotDigest: 'a'.repeat(64), budgetPolicyDigest: 'a'.repeat(64) }), check);
+        const invoke = t.mock.fn(() => assert.fail('stale proof invoked the provider'));
+        await assert.rejects(effects.dispatch(fixture.workerContext, request.intent, request.attempt, request.args, invoke), /workflow_recovery_required/);
+        assert.equal(check.mock.callCount(), 1);
+        assert.deepEqual(check.mock.calls[0]?.arguments, [anchor.ref, 'approved_reasoning', turn]);
+        assert.equal(invoke.mock.callCount(), 0);
+        assert.deepEqual(await fixture.dbState(request.attempt.deliveryAttemptId), { start: false, statuses: [] });
+      } finally {
+        await closeWindow(admin, fixture.scope, fixture.window);
+        await withConnection(admin, sql => sql.query(`UPDATE v2.reasoning_segments SET status='reconciled'
+          WHERE scope_id=$1 AND goal_id=$2`, fixture.keys));
+      }
+    }
+  });
+
+  await t.test('LauncherFirstDiesBeforeAckControlDeliversSameId', async t => {
+    for (const launcherFirst of [true, false]) {
+      const fixture = await caseFixture(t, bindingsA, launcherFirst ? 'r48-launcher-first' : 'r48-control-first');
+      const request = await fixture.begin();
+      const anchor = fixture.anchor();
+      const turn = turnFor(anchor, 1);
+      const incident = incidentFor('readback', 2, turn);
+      assert.equal((await fixture.order.claim({ ...anchor, turn })).status, 'ready');
+      const launcher = () => fixture.store.notice(fixture.path, fixture.sequence, request.attempt.deliveryAttemptId,
+        'codex', 'reconciliation_required', undefined, turn.incidentId);
+      if (launcherFirst) await launcher();
+      assert.equal(await fixture.order.holdRecovery(anchor.ref, incident), 'held');
+      const recorded = await fixture.order.recordRecovery(anchor.ref, incident);
+      assert.equal(recorded.kind, 'recorded');
+      if (recorded.kind !== 'recorded') continue;
+      if (!launcherFirst) await launcher();
+      const audit = await withConnection(admin, sql => sql.query(`SELECT event_id,delivery_channel,recovery_notice_event_id
+        FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND (recovery_incident=$3 OR recovery_notice_event_id IS NOT NULL)
+        ORDER BY sequence`, [...fixture.keys, incident.id]));
+      assert.equal(audit.rows.length, 2);
+      assert.deepEqual(audit.rows[0], { event_id: recorded.eventId, delivery_channel: 'workflow-notice', recovery_notice_event_id: null });
+      assert.equal(audit.rows[1]?.recovery_notice_event_id, recorded.eventId);
+      const received = new Set<string>();
+      const sent: string[] = [];
+      const accept = (id: string) => { sent.push(id); received.add(id); };
+      await assert.rejects(fixture.order.deliverNotice(fixture.path, ({ eventId }) => {
+        accept(eventId);
+        return Promise.reject(new Error('lost ACK'));
+      }), /lost ACK/);
+      assert.equal(await fixture.order.deliverNotice(fixture.path, ({ eventId }) => {
+        accept(eventId);
+        return Promise.resolve();
+      }), true);
+      assert.deepEqual(sent, [recorded.eventId, recorded.eventId]);
+      assert.deepEqual([...received], [recorded.eventId]);
+      assert.equal(await fixture.order.deliverNotice(fixture.path, () => assert.fail('acked notice redelivered')), false);
+      const ack = await withConnection(admin, sql => sql.query(`SELECT delivered_at IS NOT NULL AS acked FROM v2.outbox
+        WHERE scope_id=$1 AND goal_id=$2 AND event_id=$3`, [...fixture.keys, recorded.eventId]));
+      assert.deepEqual(ack.rows, [{ acked: true }]);
+      await withConnection(admin, sql => sql.query(`UPDATE v2.reasoning_segments SET status='reconciled'
+        WHERE scope_id=$1 AND goal_id=$2`, fixture.keys));
+    }
+  });
+
+  await t.test('DuplicateRedriveAndOldHoldCannotRearmRecovery', async t => {
+    const fixture = await caseFixture(t, bindingsA, 'r48-old-hold');
+    await fixture.execute(fixture.create);
+    await fixture.project();
+    const ref = fixture.anchor().ref;
+    const first = incidentFor('hard', 1);
+    const second = incidentFor('hard', 2);
+    for (const incident of [first, second]) {
+      assert.equal(await fixture.order.holdRecovery(ref, incident), 'held');
+      const record = await fixture.order.recordRecovery(ref, incident);
+      if (record.kind !== 'recorded') assert.fail('missing notice receipt');
+      await fixture.execute({ ...fields(fixture.path, `dispose-${incident.generation}`, record.sequence), kind: 'goal_control',
+        control: { kind: 'resume_blocked', blockId: incident.id, evidence } });
+      assert.equal(await fixture.order.lookupRecovery(ref, incident), record.sequence + 1);
+      await fixture.project();
+      assert.equal(await fixture.order.holdRecovery(ref, incident), 'stale');
+      assert.deepEqual(await fixture.order.recordRecovery(ref, incident), record);
+    }
+    assert.equal(await fixture.order.holdRecovery(ref, first), 'stale');
+    assert.deepEqual(await fixture.order.poll(fixture.anchor()), { kind: 'idle' });
+    const rows = await withConnection(admin, sql => sql.query(`SELECT workflow_fenced,recovery_generation::integer AS generation
+      FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2`, fixture.keys));
+    assert.deepEqual(rows.rows, [{ workflow_fenced: false, generation: 2 }]);
+  });
+
+  await t.test('StallSurvivesUsageCommitRace', async t => {
+    const fixture = await caseFixture(t, bindingsA, 'r48-stall-usage');
+    await fixture.begin();
+    const anchor = fixture.anchor();
+    const turn = turnFor(anchor, 1);
+    assert.equal((await fixture.order.claim({ ...anchor, turn })).status, 'ready');
+    const inspected = await fixture.order.inspectTurn(anchor, turn, true);
+    assert.deepEqual(inspected, { kind: 'readback', retained: { sequence: turn.trigger.sequence, generation: turn.generation } });
+    const incident = incidentFor('readback', 2, turn);
+    assert.equal(await fixture.order.holdRecovery(anchor.ref, incident), 'held');
+    const usage = await fixture.appendPlanningUsage(fixture.sequence);
+    const record = await fixture.order.recordRecovery(anchor.ref, incident);
+    if (record.kind !== 'recorded') assert.fail('missing readback notice');
+    assert.equal(record.sequence, usage.sequence + 1);
+    await fixture.project();
+    assert.equal(fixture.snapshot.cursor.sequence, record.sequence);
+    assert.equal(fixture.snapshot.phase, 'paused');
+    const notices = await withConnection(admin, sql => sql.query(`SELECT event_id FROM v2.outbox
+      WHERE scope_id=$1 AND goal_id=$2 AND delivery_channel='workflow-notice'`, fixture.keys));
+    assert.deepEqual(notices.rows, [{ event_id: record.eventId }]);
+  });
+
+  await t.test('Result-receipt replay projects the matching reasoning completion once', async t => {
+    const fixture = await caseFixture(t, bindingsA, 'r48-result-receipt');
+    await fixture.begin();
+    const anchor = fixture.anchor();
+    const turn = turnFor(anchor, 1);
+    const input = { ...anchor, turn };
+    assert.equal((await fixture.order.claim(input)).status, 'ready');
+    const result = { kind: 'reasoned', checkpoint: evidence, wait: null } as const;
+    assert.equal(await fixture.order.finish(input, fixture.path, result), 'complete');
+    assert.deepEqual(await fixture.order.inspectTurn(anchor, turn, true), { kind: 'completed' });
+    assert.equal(await fixture.order.finish(input, fixture.path, result), 'superseded');
+    await fixture.project();
+    assert.equal(fixture.snapshot.phase, 'planning');
+    assert.equal(fixture.snapshot.cursor.sequence, anchor.cursor.sequence + 1);
+    const rows = await withConnection(admin, sql => sql.query(`SELECT delivery_channel,workflow_control->>'kind' AS control
+      FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND sequence>$3`, [...fixture.keys, anchor.cursor.sequence]));
+    assert.deepEqual(rows.rows, [{ delivery_channel: 'events', control: 'reasoned' }]);
+  });
+
+  await t.test('DueTimerMissingSourceParks', async t => {
+    const fixture = await caseFixture(t, bindingsA, 'r48-missing-timer-source');
+    await fixture.begin();
+    const input = fixture.anchor();
+    const turn = turnFor(input, 1);
+    const deadline = new Date(Date.now() - 1000).toISOString();
+    assert.equal((await fixture.order.claim({ ...input, turn })).status, 'ready');
+    assert.equal(await fixture.order.finish({ ...input, turn }, fixture.path, {
+      kind: 'reasoned', checkpoint: evidence, wait: { kind: 'question', reference: evidence, epoch: fixture.sequence, deadline },
+    }), 'complete');
+    await fixture.project();
+    assert.equal(fixture.snapshot.phase, 'waiting_input');
+    const wait = fixture.snapshot.wait ?? assert.fail('missing ordered deadline');
+    const sourceSequence = fixture.snapshot.cursor.sequence;
+    await fixture.appendPlanningUsage(sourceSequence);
+    await fixture.project();
+    await withConnection(admin, sql => sql.query(`UPDATE v2.outbox SET workflow_control=NULL
+      WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3`, [...fixture.keys, sourceSequence]));
+    assert.deepEqual(await fixture.order.recoveryTimer(fixture.anchor(), wait), { kind: 'integrity_failure' });
+    const restore = { ...incidentFor('restore', 2), reason: 'GOAL_RESTORE_DIVERGENCE' as const };
+    assert.equal(await fixture.order.holdRecovery(fixture.anchor().ref, restore), 'held');
+    const receipt = await fixture.order.recordRecovery(fixture.anchor().ref, restore);
+    if (receipt.kind !== 'recorded') assert.fail('missing restore incident event');
+    await assert.rejects(fixture.execute({ ...fields(fixture.path, 'unsafe-resume', receipt.sequence), kind: 'goal_control',
+      control: { kind: 'resume_blocked', blockId: restore.id, evidence } }), /workflow_block_mismatch/);
+    assert.deepEqual(await fixture.order.poll(fixture.anchor()), { kind: 'fenced' });
+  });
+
+  async function waitForGoalLock(sql: Sql, minimum: number) {
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      await sql.query('SELECT pg_stat_clear_snapshot()');
+      const locked = await sql.query(`SELECT COUNT(*)::integer AS waiting FROM pg_stat_activity
+        WHERE wait_event_type='Lock' AND query LIKE 'SELECT * FROM v2.goal_heads WHERE scope_id=%FOR UPDATE'`);
+      if (Number(locked.rows[0]?.waiting) >= minimum) return;
+      await delay(20);
+    }
+    assert.fail('expected a competing transaction to wait for the Goal lock');
+  }
+
+  for (const holdFirst of [true, false]) {
+    await t.test(holdFirst ? 'Goal hold wins the final start lock' : 'Durable start wins the Goal hold lock', async t => {
+      const fixture = await caseFixture(t, bindingsA, holdFirst ? 'r48-hold-first' : 'r48-start-first');
+      const request = await fixture.begin();
+      await openCaseWindow(t, fixture);
+      const anchor = fixture.anchor();
+      const turn = turnFor(anchor, 1);
+      assert.equal((await fixture.order.claim({ ...anchor, turn })).status, 'ready');
+      const nonce = randomUUID();
+      const proof = 'a'.repeat(64);
+      assert.equal(await fixture.store.reserve(fixture.path, fixture.sequence, fixture.window, request, nonce, proof, turn), true);
+      const incident = incidentFor('hard', 2, turn);
+      const checked = latch();
+      const unlocked = latch();
+      const entered = latch();
+      const check = t.mock.fn(async () => {
+        checked.open();
+        await unlocked.pending;
+        return true;
+      });
+      const effects = new Effects(broker, async (...args) => ({ ...await fixture.resolve(...args),
+        reasoning: await fixture.store.authorizeStart(fixture.path, fixture.sequence, fixture.window, request, proof, nonce, args[4], turn),
+      }), () => Promise.resolve({ effectiveConfigDigest: proof, grantSnapshotDigest: proof, budgetPolicyDigest: proof }), check);
+      const invoke = t.mock.fn(async () => {
+        assert.equal((await fixture.dbState(request.attempt.deliveryAttemptId)).start, true);
+        entered.open();
+        return { kind: 'response_lost' as const };
+      });
+      if (holdFirst) {
+        const dispatch = () => effects.dispatch(fixture.workerContext, request.intent, request.attempt, request.args, invoke);
+        const racing = await withConnection(admin, client => transaction(client, async sql => {
+          await sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR UPDATE', fixture.keys);
+          const holding = fixture.order.holdRecovery(anchor.ref, incident);
+          await waitForGoalLock(sql, 1);
+          const launched = assert.rejects(dispatch(), /workflow_recovery_required/);
+          await waitForGoalLock(sql, 2);
+          return { holding, launched };
+        }));
+        assert.equal(await racing.holding, 'held');
+        await racing.launched;
+        assert.equal(check.mock.callCount(), 0);
+        assert.equal(invoke.mock.callCount(), 0);
+        assert.equal((await fixture.dbState(request.attempt.deliveryAttemptId)).start, undefined);
+      } else {
+        const dispatched = effects.dispatch(fixture.workerContext, request.intent, request.attempt, request.args, invoke);
+        try {
+          await Promise.race([checked.pending, dispatched.then(() => assert.fail('start bypassed live check'))]);
+          const holding = fixture.order.holdRecovery(anchor.ref, incident);
+          await withConnection(admin, sql => waitForGoalLock(sql, 1));
+          unlocked.open();
+          await Promise.race([entered.pending, dispatched.then(() => assert.fail('start never invoked'))]);
+          assert.equal(await holding, 'held');
+          await dispatched.catch(() => undefined);
+          assert.equal(invoke.mock.callCount(), 1);
+          assert.equal((await fixture.dbState(request.attempt.deliveryAttemptId)).start, true);
+        } finally { unlocked.open(); }
+      }
+      const record = await fixture.order.recordRecovery(anchor.ref, incident);
+      assert.equal(record.kind, 'recorded');
+      const retained = await withConnection(admin, sql => sql.query(`SELECT status FROM v2.reasoning_segments
+        WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3`, [...fixture.keys, fixture.sequence]));
+      assert.deepEqual(retained.rows, [{ status: 'running' }]);
+    });
+  }
 
   await t.test('R48-07 a live fence closes pre-plan dispatch before the database hold', async t => {
     const { home, root, slots } = await launcherEnvironment(t);

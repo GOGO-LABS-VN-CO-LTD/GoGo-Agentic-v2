@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ApplicationFailure } from '@temporalio/activity';
+import { Client, Connection } from '@temporalio/client';
+import { Metadata } from '@grpc/grpc-js';
 import { MockActivityEnvironment } from '@temporalio/testing';
 import { z } from 'zod';
 import { Commands } from '../../src/persistence/commands.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
-import { controlActivities, reasoningActivities } from '../../src/temporal/activities.ts';
+import { controlActivities, reasoningActivities, restoreCancellation } from '../../src/temporal/activities.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import { gogo } from '../contracts/fixtures.ts';
 import { pathFor, workerContext } from '../integration/temporal-fixture.ts';
@@ -85,5 +87,22 @@ void test('R48-04 immutable reasoning prepare rejections are permanent', async t
     await assert.rejects(new MockActivityEnvironment().run(reasoningActivities(order, run).reason, input), {
       type, nonRetryable, cause: undefined, details: [],
     });
+  }
+});
+
+void test('CancelRpcPermissionDeniedParksOnFirstFailure', async t => {
+  const client = new Client({ connection: Connection.lazy() });
+  const execution = { workflowId: 'cancel-rpc-permission', runId: '50acd9c5-395e-46d0-b82d-f729ca9356eb' };
+  const rpc = t.mock.method(client.connection.workflowService, 'requestCancelWorkflowExecution', () =>
+    Promise.reject(Object.assign(new Error('private RPC diagnostic'), { code: 7, details: 'ACL', metadata: new Metadata() })));
+  try {
+    const env = new MockActivityEnvironment({ workflowExecution: execution }, { client });
+    await assert.rejects(env.run(restoreCancellation), {
+      type: 'GOAL_AUTHORITY_REVOKED', nonRetryable: true, cause: undefined, details: [],
+    });
+    assert.equal(rpc.mock.callCount(), 1);
+    assert.deepEqual(rpc.mock.calls[0]?.arguments[0]?.workflowExecution, execution);
+  } finally {
+    await client.connection.close();
   }
 });

@@ -17,6 +17,10 @@ import type { WorkerControl } from '../contracts/lifecycle.ts';
 type Head = Awaited<ReturnType<typeof lockGoal>>;
 type Reasoned = Extract<WorkerControl, { kind: 'reasoned' }>;
 type Claim = { status: 'ready'; path: GoalPath } | { status: 'busy' | 'uncertain' | 'superseded' };
+const planReviewErrors = new Set(['stale_critique_evidence', 'independent_plan_critique_required', 'invalid_plan_acceptance_mapping',
+  'invalid_plan_contract_binding', 'unbound_plan_question', 'planning_review_authority_unavailable', 'review_manifest_mismatch',
+  'critique_predecessor_required', 'source_changed', 'stale_evidence', 'stale_ci', 'wrong_repository', 'artifact_digest_mismatch',
+  'invalid_evidence_metadata', 'missing_evidence']);
 const request = { purpose: 'command', action: 'read' } as const;
 const lockedProof = (anchor: Anchor) => ({ lineage: anchor.ref.lineage, sequence: anchor.cursor.sequence, token: anchor.cursor.token ?? '' });
 export type WorkflowNotice = { path: GoalPath; eventId: string; code: BlockReason };
@@ -143,12 +147,13 @@ export class GoalOrder {
         if (now.getTime() < wait.deadlineMs) return { outcome: { kind: 'not_due', eligibleAt: wait.deadlineMs } } as const;
         // Resolve the reference from DB, never reconstruct it from a history digest.
         const rows = (await sql.query(`SELECT workflow_control FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2
-          AND sequence <= $3 AND workflow_control->>'kind'='reasoned' ORDER BY sequence DESC LIMIT 1`,
+          AND sequence <= $3 AND workflow_control->>'kind' IN ('reasoned','plan','material_replan')
+          AND workflow_control->'wait'->>'kind' IS NOT NULL ORDER BY sequence DESC LIMIT 1`,
         [...goalKey(path), proof.sequence])).rows;
-        if (!wait || !rows[0]) return null;
+        if (!rows[0]) return null;
         const record = LifecycleRecordSchema.parse(rows[0].workflow_control);
-        if (record.kind !== 'reasoned' || !record.wait || wait.epoch < record.wait.epoch
-            || wait.digest !== waitDigest(record.wait.reference)) return null;
+        if ((record.kind !== 'reasoned' && record.kind !== 'plan' && record.kind !== 'material_replan') || !record.wait
+            || wait.epoch < record.wait.epoch || wait.digest !== waitDigest(record.wait.reference)) return null;
         return { ...fields, kind: 'goal_control', control: { kind: 'expire', wait: record.wait.reference, epoch: wait.epoch } };
       }
       const row = (await sql.query(`SELECT body FROM v2.approvals WHERE scope_id=$1 AND goal_id=$2 AND plan_id=$3
@@ -177,6 +182,11 @@ export class GoalOrder {
           return Promise.resolve({ kind: 'integrity_failure' });
         }, () => ({ kind: 'integrity_failure' }));
       }
+      if (operation === 'admit') {
+        if (error.message === 'review_execution_blocked') return { kind: 'awaiting_authorization' };
+        if (error.message === 'evidence_denied') return { kind: 'disposition_required', reason: 'GOAL_AUTHORITY_REVOKED' };
+        if (planReviewErrors.has(error.message)) return { kind: 'disposition_required', reason: 'GOAL_PLAN_REVIEW_REQUIRED' };
+      }
       throw error;
     }
   }
@@ -185,7 +195,10 @@ export class GoalOrder {
   recoveryTimer(anchor: Anchor, wait: WaitRef) { return this.#ordered(anchor, 'timer', waitRefSchema.parse(wait)); }
   async admit(anchor: Anchor) {
     const result = await this.recoveryAdmit(anchor);
-    if (result.kind === 'disposition_required' && result.reason) return deny('reconciliation_required');
+    if (result.kind === 'disposition_required' && result.reason) {
+      if (result.reason === 'GOAL_ADMISSION_RECONCILIATION_REQUIRED') return deny('reconciliation_required');
+      return deny(result.reason);
+    }
     return result.kind === 'applied' ? 'ok' : 'blocked';
   }
   async timer(anchor: Anchor, wait: WaitRef) { return (await this.recoveryTimer(anchor, wait)).kind === 'applied' ? 'ok' : 'blocked'; }

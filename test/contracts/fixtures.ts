@@ -88,11 +88,30 @@ export const task: PlanTask = {
   baseRevision: 'revision-a', risk: 'low', dependencies: [], allowedPaths: ['src/'],
   commands: [{ commandId: 'verify', argv: ['npm', 'test'] }], dod: [dod], allowedActions: [approvedAction], evidence: [evidence],
 };
+export function planningMetadata(plan: Pick<PlanVersion, 'requestedBy' | 'tasks' | 'evidence'>,
+  environmentId = 'fixture', servedModel = model): NonNullable<PlanVersion['planning']> {
+  return {
+    parent: null, author: { subject: plan.requestedBy, servedModel },
+    interpretation: 'Verify the planned change', estimate: { minutes: 5, costMicrodollars: 0 }, runtimeDigestVersion: 2,
+    assumptions: [], ownerQuestions: [], riskNotes: [],
+    provenance: plan.evidence.map(ref => ({ ref, provenanceDigest: canonicalDigest({ source: 'fixture', ref }),
+      kind: 'input', collectedAt: start, freshUntil: '2999-01-01T00:00:00Z' })),
+    repositories: [...new Set(plan.tasks.map(task => task.repositoryId))].map(repositoryId =>
+      ({ repositoryId, installationId: 'fixture-install' })),
+    rollback: 'Restore the prior revision',
+    checks: plan.tasks.map(task => ({ taskId: task.path.taskId, bindings: task.dod.map(dod => ({
+      dodId: dod.dodId, commandId: task.commands[0]!.commandId, owner: plan.requestedBy, environmentId, acceptance: [],
+    })) })),
+    contracts: [], alternatives: [],
+  };
+}
+
 export function planAuthority(tasks: PlanTask[] = [task]): PlanAuthority {
   const plan: PlanVersion = {
     version: 1, canonicalizationVersion: 1, path: planPath, revision: 1, scopeEpoch: epoch, requestedBy: owner,
     approvalCapabilityId: ownerCapability.capabilityId, effectiveConfigDigest: hash, grantSnapshotDigest: hash,
     budgetPolicyDigest: hash, risk: 'low', pinnedModels: [model, critic], skillDigests: [hash], tasks, evidence: [evidence],
+    planning: planningMetadata({ requestedBy: owner, tasks, evidence: [evidence] }),
   };
   return {
     version: 1, plan, owner, membershipEpoch: epoch, scopeEpoch: epoch, revision: authRevision,

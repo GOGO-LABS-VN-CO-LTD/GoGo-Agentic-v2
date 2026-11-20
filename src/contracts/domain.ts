@@ -4,12 +4,26 @@ import {
   revision, RunPathSchema, sameScope, sameTask, SubjectSchema, TaskPathSchema, text, timestamp, version,
 } from './scope.ts';
 import { CapabilitySchema, GrantRefSchema, ToolBindingSchema } from './expansion.ts';
+import type { EvidenceRef } from './scope.ts';
+import { ReplanRecordSchema } from './replan.ts';
 
 export const canonicalizationVersion = z.literal(1);
 export const runtimeDigestVersion = z.union([z.literal(1), z.literal(2)]);
 const evidence = z.array(EvidenceRefSchema).max(128);
 const severity = z.enum(['P0', 'P1', 'P2', 'P3']);
 export const RiskSchema = z.enum(['low', 'medium', 'high', 'critical']);
+export const QuestionSchema = z.strictObject({ questionId: id, wording: text,
+  options: z.array(z.strictObject({ optionId: id, wording: text })).max(20),
+}).refine(q => new Set(q.options.map(o => o.optionId)).size === q.options.length, 'duplicate_option');
+export type Question = z.infer<typeof QuestionSchema>;
+export const AssumptionSchema = z.strictObject({
+  kind: z.literal('assumption'), statement: text.trim().min(1), validationMethod: text.trim().min(1),
+});
+export const EvidenceManifestSchema = z.array(z.strictObject({
+  ref: EvidenceRefSchema, provenanceDigest: digest, kind: z.enum([
+    'source', 'architecture', 'acceptance', 'decision', 'input', 'contract', 'issue', 'file', 'pr', 'ci',
+  ]), collectedAt: timestamp, freshUntil: timestamp,
+})).max(64);
 export const GoalStateSchema = z.enum(['intake', 'reasoning', 'waiting_input', 'planning', 'critiquing',
   'awaiting_approval', 'executing', 'verifying', 'replanning', 'paused', 'cancelling', 'cancelled', 'completed', 'abandoned']);
 export const TaskStateSchema = z.enum(['pending', 'ready', 'running', 'verifying', 'succeeded', 'failed', 'fenced', 'cancelled']);
@@ -42,12 +56,37 @@ export const PlanTaskSchema = z.strictObject({
   dod: z.array(DoDSchema).min(1).max(128), allowedActions: z.array(ApprovedActionSchema).max(128), evidence,
 });
 export type PlanTask = z.infer<typeof PlanTaskSchema>;
+export const PlanEstimateSchema = z.strictObject({ minutes: z.int().positive(), costMicrodollars: revision });
+export const PlanParentSchema = z.strictObject({ planId: id, revision, digest });
+export const PlanCheckBindingSchema = z.strictObject({
+  dodId: id, commandId: id, owner: SubjectSchema, environmentId: id,
+  acceptance: z.array(z.strictObject({ assertionId: z.string().min(1).max(180), evidence: EvidenceRefSchema })).max(128),
+});
+export const PlanContractBindingSchema = z.strictObject({
+  contractId: id, version: id, producer: id, consumers: z.array(id).min(1).max(128), evidence: evidence.min(2),
+});
+const PlanMetadataSchema = z.strictObject({
+  parent: PlanParentSchema.nullable(), author: z.strictObject({ subject: SubjectSchema, servedModel: ModelIdentitySchema }),
+  replan: ReplanRecordSchema.optional(),
+  interpretation: text.trim().min(1), estimate: PlanEstimateSchema, runtimeDigestVersion,
+  assumptions: z.array(AssumptionSchema).max(32), ownerQuestions: z.array(QuestionSchema).max(32),
+  riskNotes: z.array(text.trim().min(1)).max(32), provenance: EvidenceManifestSchema,
+  repositories: z.array(z.strictObject({ repositoryId: id, installationId: id })).min(1).max(128),
+  rollback: text.trim().min(1),
+  checks: z.array(z.strictObject({
+    taskId: id, bindings: z.array(PlanCheckBindingSchema).min(1).max(128),
+  })).min(1).max(128),
+  contracts: z.array(PlanContractBindingSchema).max(32),
+  alternatives: z.array(z.strictObject({
+    ...PlanParentSchema.shape, estimate: PlanEstimateSchema, reason: text.trim().min(1),
+  })).max(8),
+});
 export const PlanVersionSchema = z.strictObject({
   version, canonicalizationVersion, path: PlanPathSchema, revision, scopeEpoch: revision,
   requestedBy: SubjectSchema, approvalCapabilityId: id, effectiveConfigDigest: digest, grantSnapshotDigest: digest,
   budgetPolicyDigest: digest, risk: RiskSchema,
   pinnedModels: z.array(ModelIdentitySchema).max(128), skillDigests: z.array(digest).max(128),
-  tasks: z.array(PlanTaskSchema).min(1).max(128), evidence,
+  tasks: z.array(PlanTaskSchema).min(1).max(128), evidence, planning: PlanMetadataSchema,
 }).superRefine((plan, ctx) => {
   const tasks = new Map(plan.tasks.map(task => [task.path.taskId, task]));
   const checking = new Set<string>();
@@ -65,6 +104,35 @@ export const PlanVersionSchema = z.strictObject({
   if (tasks.size !== plan.tasks.length || plan.tasks.some(task =>
     !sameTask(task.path, { ...plan.path, taskId: task.path.taskId }) || !validDependencies(task.path.taskId))) {
     ctx.addIssue({ code: 'custom', path: ['tasks'], message: 'wrong_task_parent_or_invalid_dag' });
+    return;
+  }
+  const { planning } = plan;
+  const manifest = new Map(planning.provenance.map(item => [item.ref.evidenceId, item.ref]));
+  const bound = (ref: EvidenceRef) => {
+    const match = manifest.get(ref.evidenceId);
+    return match?.digest === ref.digest && match.revision === ref.revision;
+  };
+  const checks = new Map(planning.checks.map(check => [check.taskId, check.bindings]));
+  const repos = new Set(plan.tasks.map(task => task.repositoryId));
+  const coveredRepos = new Set(planning.repositories.map(repo => repo.repositoryId));
+  if (manifest.size !== planning.provenance.length || plan.evidence.length !== manifest.size
+      || new Set(plan.evidence.map(ref => ref.evidenceId)).size !== manifest.size || !plan.evidence.every(bound)
+      || coveredRepos.size !== planning.repositories.length || coveredRepos.size !== repos.size
+      || [...repos].some(repo => !coveredRepos.has(repo))
+      || checks.size !== planning.checks.length || checks.size !== tasks.size
+      || plan.tasks.some(task => {
+        const bindings = checks.get(task.path.taskId);
+        const dod = new Map(task.dod.map(item => [item.dodId, item]));
+        return !bindings || bindings.length !== task.dod.length || dod.size !== task.dod.length
+          || new Set(bindings.map(item => item.dodId)).size !== dod.size || !task.evidence.every(bound)
+          || bindings.some(item => !dod.get(item.dodId)?.evidenceRequired
+            || !task.commands.some(command => command.commandId === item.commandId && !!command.argv[0]?.trim())
+            || !item.acceptance.every(acceptance => bound(acceptance.evidence)));
+      })
+      || planning.contracts.some(contract => !tasks.has(contract.producer)
+        || !contract.consumers.every(consumer => tasks.has(consumer) && consumer !== contract.producer)
+        || !contract.evidence.every(bound))) {
+    ctx.addIssue({ code: 'custom', path: ['planning'], message: 'invalid_plan_metadata_binding' });
   }
 });
 export type PlanVersion = z.infer<typeof PlanVersionSchema>;
@@ -120,7 +188,7 @@ const replanBase = {
   version, decisionId: id, path: PlanPathSchema, beforeDigest: digest, scopeEpoch: revision,
   expectedRevision: revision, affectedTaskIds: z.array(id).max(128),
   evidence: z.array(EvidenceRefSchema).min(1).max(128),
-  previousApprovalId: id, findingIds: z.array(id).max(128),
+  previousApprovalId: id.nullable(), findingIds: z.array(id).max(128),
 };
 export const ReplanDecisionSchema = z.discriminatedUnion('impact', [
   z.strictObject({ ...replanBase, impact: z.literal('neutral'), reason: z.literal('outside_paths_and_contracts'),
@@ -131,10 +199,6 @@ export const ReplanDecisionSchema = z.discriminatedUnion('impact', [
 ]);
 export type ReplanDecision = z.infer<typeof ReplanDecisionSchema>;
 
-export const QuestionSchema = z.strictObject({ questionId: id, wording: text,
-  options: z.array(z.strictObject({ optionId: id, wording: text })).max(20),
-}).refine(q => new Set(q.options.map(o => o.optionId)).size === q.options.length, 'duplicate_option');
-export type Question = z.infer<typeof QuestionSchema>;
 export const HandoffSchema = z.strictObject({
   version, path: TaskPathSchema, handoffId: id, from: SubjectSchema, recipient: SubjectSchema,
   grant: GrantRefSchema, epoch: revision, scopeEpoch: revision, planDigest: digest,

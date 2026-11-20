@@ -6,15 +6,16 @@ export type GoalRef = { goal: string; lineage: string };
 export type WaitRef = { kind: 'question' | 'handoff' | 'approval' | 'timer'; digest: string; epoch: number; deadlineMs: number; recipientDigest?: string | undefined };
 export type Control =
   | { kind: 'reasoned'; wait: WaitRef | null }
+  | { kind: 'plan' | 'material_replan'; wait?: WaitRef | undefined }
   | { kind: 'reassign_handoff'; digest: string; epoch: number; recipientDigest: string }
   | { kind: 'answer' | 'expire'; digest: string; epoch: number }
-  | { kind: 'create' | 'plan' | 'approve' | 'admitted' | 'reject' | 'material_replan' | 'other'
+  | { kind: 'create' | 'approve' | 'admitted' | 'reject' | 'other'
       | 'start_reasoning' | 'start_approved_reasoning' | 'stop' | 'cancel' | 'resume' | 'resume_blocked'
       | 'finish_cancel' | 'critique' | 'verify' | 'complete' | 'stall' };
 
 export const REASONING_RECONCILIATION_REQUIRED = 'GOAL_REASONING_RECONCILIATION_REQUIRED';
 export const blockReasons = [
-  'GOAL_SCHEMA_MISMATCH', 'GOAL_INVALID_INPUT', 'GOAL_AUTHORITY_REVOKED', 'GOAL_UNSUPPORTED_REASONING_HISTORY',
+  'GOAL_PLAN_REVIEW_REQUIRED', 'GOAL_SCHEMA_MISMATCH', 'GOAL_INVALID_INPUT', 'GOAL_AUTHORITY_REVOKED', 'GOAL_UNSUPPORTED_REASONING_HISTORY',
   'GOAL_REASONING_FENCED', 'GOAL_PERMANENT_FAILURE', 'GOAL_RETRY_BUDGET_EXHAUSTED', 'GOAL_WORKFLOW_CANCELLED',
   'GOAL_ADMISSION_RECONCILIATION_REQUIRED', 'GOAL_RESTORE_DIVERGENCE', REASONING_RECONCILIATION_REQUIRED,
 ] as const;
@@ -78,7 +79,8 @@ export type OrderedOutcome =
   | { kind: 'applied'; sequence: number }
   | { kind: 'advanced'; sequence: number }
   | { kind: 'not_due'; eligibleAt: number }
-  | { kind: 'disposition_required'; reason?: 'GOAL_ADMISSION_RECONCILIATION_REQUIRED' }
+  | { kind: 'awaiting_authorization' }
+  | { kind: 'disposition_required'; reason?: 'GOAL_ADMISSION_RECONCILIATION_REQUIRED' | 'GOAL_PLAN_REVIEW_REQUIRED' | 'GOAL_AUTHORITY_REVOKED' }
   | { kind: 'integrity_failure' };
 export type ClaimInspection =
   | { kind: 'unclaimed' }
@@ -219,7 +221,7 @@ function propose(state: Snapshot, control: Control, orderedTurns: boolean): Snap
         : { ...state, phase: 'paused', wait: null, approvedReasoning: false, pausedFrom: state.approvedReasoning ? 'executing' : 'reasoning' };
     case 'plan':
       return phase === 'intake' || phase === 'planning' || phase === 'critiquing' || phase === 'replanning'
-        ? { ...state, phase: 'awaiting_approval', wait: null, admission: false } : state;
+        ? { ...state, phase: control.wait ? 'waiting_input' : 'awaiting_approval', wait: control.wait ?? null, admission: false } : state;
     case 'approve':
       return phase === 'awaiting_approval' || phase === 'replanning'
         ? { ...state, phase: 'awaiting_approval', admission: true } : state;
@@ -230,8 +232,12 @@ function propose(state: Snapshot, control: Control, orderedTurns: boolean): Snap
     case 'reject':
     case 'material_replan':
       if (phase === 'cancelling') return state;
-      if (phase === 'paused') return { ...state, wait: null, pausedFrom: 'replanning', admission: false };
-      return { ...state, phase: 'replanning', wait: null, approvedReasoning: false, admission: false, reasoning: false };
+      {
+        const wait = control.kind === 'material_replan' ? control.wait ?? null : null;
+        if (phase === 'paused') return { ...state, wait, pausedFrom: 'replanning', admission: false,
+          ...(wait && { approvedReasoning: false }) };
+        return { ...state, phase: wait ? 'waiting_input' : 'replanning', wait, approvedReasoning: false, admission: false, reasoning: false };
+      }
     case 'stop':
     case 'stall':
       return phase === 'paused' || phase === 'cancelling' ? state : {

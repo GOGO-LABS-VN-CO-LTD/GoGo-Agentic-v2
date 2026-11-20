@@ -1,3 +1,4 @@
+export { CliReceipt } from '../contracts/cli.ts';
 import { z } from 'zod';
 import { CliReceipt, launchFailure, projectCliDiagnostic } from '../contracts/cli.ts';
 import { canonicalDigest } from '../contracts/digests.ts';
@@ -27,7 +28,6 @@ const claudeResult = z.object({ type: z.literal('result'), result: z.string().op
   usage: z.object({ input_tokens: counter, output_tokens: counter, cache_read_input_tokens: counter,
     cache_creation_input_tokens: counter, reasoning_tokens: counter }),
 });
-export { CliReceipt } from '../contracts/cli.ts';
 export const lost: CliReceipt = { servedSource: null, raw: { source: 'unavailable', reason: 'lost_response' }, served: null, providerRequestId: null };
 
 function codex(role: Role, output: string, invocation: string, launch?: VerifiedLaunch) {

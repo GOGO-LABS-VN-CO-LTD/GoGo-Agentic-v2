@@ -18,7 +18,7 @@ type ReasoningInput = {
   checkWorkflowDispatch?: CheckWorkflowDispatch;
   turn?: Turn;
 };
-export type RunReasoning = ((input: ReasoningInput) => Promise<Outcome | 'queued' | 'rejected' | 'reconciliation_required'>) & {
+export type RunReasoning = ((input: ReasoningInput) => Promise<Outcome | { kind: 'invalid_input'; code: string } | 'queued' | 'rejected' | 'reconciliation_required'>) & {
   relayNotices?: (environmentId: string, signal: AbortSignal) => Promise<void>;
   cancelWaiter?: (commandId: string) => void;
   prepare?: (input: ReasoningInput) => Promise<boolean | 'reconciliation_required'>;
@@ -50,6 +50,7 @@ function permanentReason(error: unknown): BlockReason | undefined {
   }
   if (error instanceof ZodError) return 'GOAL_SCHEMA_MISMATCH';
   if (!(error instanceof Error)) return undefined;
+  if (error.message === 'GOAL_PLAN_REVIEW_REQUIRED' || error.message === 'GOAL_AUTHORITY_REVOKED') return error.message;
   if (authorityErrors.has(error.message)) return 'GOAL_AUTHORITY_REVOKED';
   if (schemaErrors.has(error.message)) return 'GOAL_SCHEMA_MISMATCH';
   if (invalidInputs.has(error.message)) return 'GOAL_INVALID_INPUT';
@@ -179,6 +180,13 @@ export function reasoningActivities(order: GoalOrder, run: RunReasoning, checkWo
       if (claim.status === 'superseded') return input.turn ? 'superseded' : 'queued';
       if (claim.status !== 'ready') return 'uncertain';
       const response = await run({ ...args, path: claim.path });
+      if (typeof response === 'object' && response.kind === 'invalid_input') {
+        if (await order.defer(input) !== 'queued') return 'uncertain';
+        possibleClaim = false;
+        const reason = response.code === 'context_prompt_too_large' ? 'GOAL_INVALID_INPUT'
+          : response.code === 'evidence_denied' ? 'GOAL_AUTHORITY_REVOKED' : 'GOAL_PLAN_REVIEW_REQUIRED';
+        throw ApplicationFailure.nonRetryable('Critique input requires correction', reason);
+      }
       if (response === 'reconciliation_required') return 'uncertain';
       if (response === 'queued' || response === 'rejected') {
         const release = await order.defer(input);

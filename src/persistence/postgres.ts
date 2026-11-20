@@ -154,7 +154,8 @@ export interface DenialAuthority {
 }
 
 export class ConnectionBroker {
-  constructor(private readonly pool: ConnectionPool, private readonly denials: DenialAuthority) {}
+  constructor(private readonly pool: ConnectionPool, private readonly denials: DenialAuthority,
+    private readonly assumeAppRole = false) {}
 
   async run<T>(context: TenantContext, request: { purpose: string; action: 'read' | 'export' }, work: (sql: Sql) => Promise<T>): Promise<T> {
     if (!context?.principal) return deny('invalid_or_stale_scope');
@@ -164,6 +165,7 @@ export class ConnectionBroker {
     const action = z.enum(['read', 'export']).parse(request.action);
     const [kind, root, workspace, product] = scopeParts(principal.scope);
     return withConnection(this.pool, client => transaction(client, async sql => {
+      if (this.assumeAppRole) await sql.query('SET LOCAL ROLE v2_app');
       const head = JournalHeadSchema.parse(await transactionIO(() => this.denials.head()));
       const gate = await sql.query('SELECT v2.lock_open_gate($1, $2) AS ready', [String(head.sequence), head.hash]);
       if (gate.rows[0]?.ready !== true) return deny('denial_authority_unavailable');
@@ -183,7 +185,9 @@ export class ConnectionBroker {
 
 export const migrations = ['0001_identity.sql', '0002_brain.sql', '0003_control.sql', '0005_effect_fences.sql',
   '0006_effect_start.sql', '0007_workflow.sql', '0008_reasoning.sql', '0009_context.sql', '0010_reasoning_fences.sql',
-  '0011_reasoning_recovery.sql', '0012_launcher_failure.sql', '0013_workflow_retry.sql', '0014_exhausted_reasoning_claim.sql', '0015_goal_recovery.sql'] as const;
+  '0011_reasoning_recovery.sql', '0012_launcher_failure.sql', '0013_workflow_retry.sql', '0014_exhausted_reasoning_claim.sql', '0015_goal_recovery.sql',
+  '0016_candidate_bytes.sql', '0017_plan_critique.sql', '0018_planning_benchmark.sql', '0019_owner_review.sql',
+  '0020_replan.sql', '0021_owner_review_repair.sql', '0022_critique_authority.sql', '0023_verified_reviews.sql'] as const;
 
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys): Promise<void> {
   // SQL files are a deployment artifact next to src or two directories above the emitted module.

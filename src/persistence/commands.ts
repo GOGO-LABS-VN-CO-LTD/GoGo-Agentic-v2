@@ -1,41 +1,67 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { OwnerControlSchema, WorkerControlSchema } from '../contracts/lifecycle.ts';
+import { LifecycleRecordSchema, OwnerControlSchema, WorkerControlSchema } from '../contracts/lifecycle.ts';
 import type { LifecycleRecord, OwnerControl, WorkerControl } from '../contracts/lifecycle.ts';
 import {
-  ApprovalSchema, CallbackSchema, EventSchema, FindingSchema, GoalSchema, PlanVersionSchema, ReasoningOutputSchema, ReplanDecisionSchema,
+  ApprovalSchema, CallbackSchema, EventSchema, FindingSchema, GoalSchema, PlanVersionSchema, QuestionSchema, ReasoningOutputSchema, ReplanDecisionSchema,
 } from '../contracts/domain.ts';
-import type { Event, Goal, PlanVersion } from '../contracts/domain.ts';
+import type { Approval, Callback, Event, Goal, PlanVersion, Question } from '../contracts/domain.ts';
+import { ReplanEvidenceSchema } from '../contracts/replan.ts';
+import type { ReplanCompletion, ReplanEvidence } from '../contracts/replan.ts';
 import { DecisionAuthoritySchema, PlanDigestsSchema, recordOwnerDecision, ReasoningAuthoritySchema, requireLivePlan,
   validateReasoningOutput } from '../contracts/admission.ts';
 import type { DecisionAuthority, PlanAuthority, PlanDigests } from '../contracts/admission.ts';
 import { applyReplan, ReplanAuthoritySchema } from '../contracts/transitions.ts';
-import { canonicalDigest, planDigest } from '../contracts/digests.ts';
+import { canonicalDigest, planBytes, planDigest, sha256 } from '../contracts/digests.ts';
 import { matchesApprovalResource } from '../contracts/expansion.ts';
 import type { Grant } from '../contracts/expansion.ts';
 import { requireContext, sameGrant } from '../contracts/identity.ts';
-import type { TenantContext } from '../contracts/identity.ts';
-import { deny, EvidenceRefSchema, GoalPathSchema, id, ModelIdentitySchema, digest, revision, sameGoal, samePlan, sameSubject } from '../contracts/scope.ts';
-import type { GoalPath, PlanPath } from '../contracts/scope.ts';
+import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
+import type { EvidenceRef } from '../contracts/scope.ts';
+import { deny, EvidenceRefSchema, GoalPathSchema, id, ModelIdentitySchema, digest, revision, sameGoal, samePlan, sameScope, sameSubject } from '../contracts/scope.ts';
+import type { GoalPath, PlanPath, Product } from '../contracts/scope.ts';
 import { scopeKey, transactionIO } from './postgres.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
 import { readArtifact } from './brain.ts';
 import type { ArtifactDecryptor } from './brain.ts';
+import type { PlanReviewAuthority } from '../planning/critique-ledger.ts';
+import { followsCritiqueAncestor, readPlanCritique, requirePlanCritique } from '../planning/critique-ledger.ts';
+import { planQuestion, planQuestionReference, reviewButtons, reviewDeadline, ReviewResponse, ReviewTicket,
+  ReviewToken, sameResponse } from '../planning/owner-review.ts';
 import { appendUsage } from './usage.ts';
 import { LaunchFailure } from '../contracts/cli.ts';
 import { UsageLedgerRecordSchema } from '../contracts/usage.ts';
+import { analyzeReplan, isMaterial, replacementUsesInvalidatedEvidence, triggerReferences } from '../planning/replan.ts';
+import { openReplanEscalation, pendingTriggers, recordTrigger, replanBudgetReached, replanEscalated, requireReplanReconciliation,
+  retainedFindingReferences, verifiedBase, verifiedCompletions } from './replan.ts';
+
+import type { CompletionReadback } from './replan.ts';
 import { readbackSchema } from '../temporal/wire.ts';
 import { blockReasons, REASONING_RECONCILIATION_REQUIRED } from '../temporal/workflows/protocol.ts';
 import type { WorkflowBlock } from '../temporal/workflows/protocol.ts';
 
 type ReplanAuthority = z.infer<typeof ReplanAuthoritySchema>;
 
+function parseGeneratedValue<T>(schema: z.ZodType<T>, input: unknown, code: string): T {
+  const result = schema.safeParse(input);
+  if (!result.success) throw Object.assign(new Error(code, { cause: result.error }), { code });
+  return result.data;
+}
+
 const commandFields = { path: GoalPathSchema, commandId: id, eventId: id, correlationId: id, expectedRevision: revision };
 export const CommandSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...commandFields, kind: z.literal('create_goal'), goal: GoalSchema }),
   z.strictObject({ ...commandFields, kind: z.literal('publish_plan'), plan: PlanVersionSchema }),
   z.strictObject({ ...commandFields, kind: z.literal('record_decision'), callback: CallbackSchema }),
+  z.strictObject({ ...commandFields, kind: z.literal('open_owner_review'), reviewId: z.uuid(), taskId: id.nullable(), sourceSequence: revision.optional(), replacesReview: z.uuid().optional() }),
+  z.strictObject({ ...commandFields, kind: z.literal('respond_owner_review'), reviewId: z.uuid(), token: ReviewToken,
+    planDigest: digest.nullable(), response: ReviewResponse }),
+  z.strictObject({ ...commandFields, kind: z.literal('answer_plan_question'), reviewId: z.uuid(), planDigest: digest,
+    answer: EvidenceRefSchema }),
+  z.strictObject({ ...commandFields, kind: z.literal('resolve_replan_exhaustion'), triggerDigest: digest,
+    planDigest: digest, decision: z.enum(['repair', 'end']) }),
   z.strictObject({ ...commandFields, kind: z.literal('apply_replan'), decision: ReplanDecisionSchema, replacement: PlanVersionSchema.nullable() }),
+  z.strictObject({ ...commandFields, kind: z.literal('record_replan_evidence'), source: EvidenceRefSchema }),
   z.strictObject({ ...commandFields, kind: z.literal('admit_plan'), approvalId: id }),
   z.strictObject({ ...commandFields, kind: z.literal('checkpoint'), checkpointId: id, graphVersion: id,
     inputDigest: digest, servedIdentity: ModelIdentitySchema, output: ReasoningOutputSchema }),
@@ -51,12 +77,25 @@ export const WorkflowBlockSchema = z.strictObject({ id: z.uuid(), reason: BlockR
   inspectRequired: z.boolean().optional(), legacyReceipt: z.literal(true).optional() });
 type InternalCommand = Command | (Pick<Command, keyof typeof commandFields> & { kind: 'workflow_block'; block: WorkflowBlock });
 // The composition root supplies these from the current configuration, grant and budget authorities.
-export type ResolvePlanDigests = (context: TenantContext, path: PlanPath) => Promise<PlanDigests>;
+export type ResolvePlanDigests = (context: TenantContext, path: PlanPath) => Promise<PlanDigests & { review?: PlanReviewAuthority }>;
 export type PlanState = Omit<PlanAuthority, keyof PlanDigests>;
 export type CommandAuthority = {
   resolvePlanDigests: ResolvePlanDigests;
   resolveDecision(context: TenantContext, callbackId: string, live: PlanAuthority): Promise<DecisionAuthority>;
+  authorizeReviewDecision?(context: TenantContext, callback: Callback, live: PlanAuthority):
+    Promise<Pick<DecisionAuthority, 'grants' | 'authorization'>>;
+  verifyReviewTopic?(context: TenantContext, path: GoalPath, address: TelegramAddress): Promise<boolean>;
+  reviewTelegramProduct?: Product;
+  resolveReviewQuestion?(context: TenantContext, path: GoalPath, wait: EvidenceRef): Promise<Question>;
+  verifyPlanQuestionAnswer?(context: TenantContext, path: GoalPath, input: {
+    question: EvidenceRef; answer: EvidenceRef; planDigest: string;
+  }): Promise<boolean>;
+  captureReviewInput?(context: TenantContext, path: GoalPath, input: {
+    wait: EvidenceRef | null; question: Question | null; planDigest: string | null; response: ReviewResponse; responseId: string;
+  }): Promise<EvidenceRef>;
   authorizeAdmission?(context: TenantContext, approvalId: string, live: PlanAuthority): Promise<Grant>;
+  // Trusted scheduler/readback owns the headless cap, slot and Goal-topic facts.
+  reviewExecution?(path: GoalPath, plan: PlanVersion, approval: Approval): Promise<'eligible' | 'queued' | 'confirm_run' | 'blocked'>;
   resolveCheckpoint?(context: TenantContext, checkpointId: string, live: PlanAuthority): Promise<{
     state: z.infer<typeof ReasoningAuthoritySchema>;
     artifactBrainId: string;
@@ -70,6 +109,16 @@ export type CommandAuthority = {
     kind: 'resume' | 'resume_blocked' | 'finish_cancel' | 'complete'
   }>): Promise<boolean>;
   resolveReplan(context: TenantContext, decisionId: string, live: PlanAuthority): Promise<ReplanAuthority>;
+  // Server-side readback of an existing verifier, Owner input, revocation or source receipt.
+  // The command and model output carry only the reference, never the interpreted receipt.
+  readReplanEvidence?(context: TenantContext, source: EvidenceRef, plan: PlanVersion): Promise<ReplanEvidence | null>;
+  // Recheck V2-007 provenance, freshness and live authorization. Completion
+  // checks also establish that the result still holds at the successor revision.
+  validateReplanEvidence?(context: TenantContext, candidate: PlanVersion, carried: readonly ReplanCompletion[]): Promise<void>;
+  readReplanCompletionProof?(context: TenantContext, successor: PlanVersion, proof: ReplanCompletion):
+    Promise<z.infer<typeof CompletionReadback> | null>;
+  readReplanCompletions?(context: TenantContext, parent: PlanVersion, candidate: PlanVersion,
+    eligible: readonly string[]): Promise<ReplanCompletion[]>;
 };
 const OrderedProofSchema = z.strictObject({ lineage: z.uuid(), sequence: revision, token: digest });
 type OrderedProof = z.infer<typeof OrderedProofSchema>;
@@ -110,21 +159,34 @@ export async function databaseTime(sql: Sql): Promise<string> {
 
 export async function loadPlan(sql: Sql, context: TenantContext, path: GoalPath,
   head: Awaited<ReturnType<typeof lockGoal>>, planId = head.plan_id): Promise<PlanState> {
-  const result = await sql.query(`SELECT p.body AS plan, g.body AS goal, p.digest FROM v2.plan_versions p
+  const result = await sql.query(`SELECT p.body AS plan, g.body AS goal, p.digest, p.canonical_bytes FROM v2.plan_versions p
     JOIN v2.goals g USING (scope_id, goal_id) WHERE p.scope_id=$1 AND p.goal_id=$2 AND p.plan_id=$3`,
   [...goalKey(path), planId]);
   const row = result.rows[0];
   if (!row) return deny('plan_unavailable');
   const plan = PlanVersionSchema.parse(row.plan);
   const goal = GoalSchema.parse(row.goal);
-  if (planDigest(plan) !== row.digest) return deny('plan_digest_mismatch');
+  const bytes = planBytes(plan);
+  if (sha256(bytes) !== row.digest || bytes !== row.canonical_bytes) return deny('plan_digest_mismatch');
   return { version: 1, plan, owner: goal.owner, revision: head.revision, scopeEpoch: head.scope_epoch,
     membershipEpoch: context.scopeEpoch };
 }
 
+export async function resolvePlanBindings(context: TenantContext, path: PlanPath, resolve: ResolvePlanDigests) {
+  const { review, ...bindings } = await transactionIO(() => resolve(context, path));
+  return { review, digests: PlanDigestsSchema.parse(bindings) };
+}
+
 export async function resolvePlanAuthority(context: TenantContext, state: PlanState, resolve: ResolvePlanDigests): Promise<PlanAuthority> {
-  const current = PlanDigestsSchema.parse(await transactionIO(() => resolve(context, state.plan.path)));
-  return { ...state, ...current };
+  return { ...state, ...(await resolvePlanBindings(context, state.plan.path, resolve)).digests };
+}
+
+export async function checkPlanReview(sql: Sql, context: TenantContext, plan: PlanVersion, resolve: ResolvePlanDigests,
+  publishing = false) {
+  const { review, digests: current } = await resolvePlanBindings(context, plan.path, resolve);
+  if (plan.effectiveConfigDigest !== current.effectiveConfigDigest || plan.grantSnapshotDigest !== current.grantSnapshotDigest
+      || plan.budgetPolicyDigest !== current.budgetPolicyDigest) return deny('stale_plan_binding');
+  return requirePlanCritique(sql, context, plan, review, publishing);
 }
 
 export async function assertControlGrant(sql: Sql, grant: Grant | undefined,
@@ -152,18 +214,101 @@ async function insertGoal(sql: Sql, goal: Goal, epoch: number) {
 
 async function insertPlan(sql: Sql, plan: PlanVersion) {
   const keys = [...goalKey(plan.path), plan.path.planId];
-  await sql.query(`INSERT INTO v2.plan_versions (scope_id,goal_id,plan_id,revision,digest,body)
-    VALUES ($1,$2,$3,$4,$5,$6)`, [...keys, plan.revision, planDigest(plan), plan]);
+  const bytes = planBytes(plan);
+  await sql.query(`INSERT INTO v2.plan_versions (scope_id,goal_id,plan_id,revision,digest,body,canonical_bytes)
+    VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...keys, plan.revision, sha256(bytes), plan, bytes]);
   await sql.query(`INSERT INTO v2.plan_tasks (scope_id,goal_id,plan_id,task_id)
     SELECT $1,$2,$3,unnest($4::text[])`, [...keys, plan.tasks.map(task => task.path.taskId)]);
 }
 
 type Mutation = {
   kind: Event['kind']; reference: Event['reference']; planId: string | null; scopeEpoch: number; admissionOpen: boolean; control?: LifecycleRecord; needsReconciliation?: boolean;
+  deliveryChannel?: DeliveryChannel;
 };
 
+async function planControl(sql: Sql, plan: PlanVersion, sequence: number, kind: 'plan' | 'material_replan'): Promise<LifecycleRecord> {
+  const question = planQuestion(plan);
+  if (!question) return { kind };
+  return { kind, wait: { kind: 'question', reference: planQuestionReference(plan, question), epoch: sequence,
+    deadline: reviewDeadline(await databaseTime(sql)) } };
+}
+
+async function currentWait(sql: Sql, path: GoalPath, head: Awaited<ReturnType<typeof lockGoal>>) {
+  const wait = head.workflow_wait;
+  if (head.workflow_phase !== 'waiting_input' || wait?.kind !== 'question') return deny('stale_goal_wait');
+  const row = (await sql.query(`SELECT workflow_control FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2
+    AND sequence <= $3 AND workflow_control->>'kind' IN ('reasoned','plan','material_replan')
+    AND workflow_control->'wait'->>'kind' IS NOT NULL ORDER BY sequence DESC LIMIT 1`,
+  [...goalKey(path), head.workflow_sequence])).rows[0];
+  const record = LifecycleRecordSchema.parse(row?.workflow_control);
+  if ((record.kind !== 'reasoned' && record.kind !== 'plan' && record.kind !== 'material_replan')
+      || !record.wait || record.wait.epoch !== wait.epoch
+      || canonicalDigest(record.wait.reference) !== wait.digest) return deny('stale_goal_wait');
+  return { wait: record.wait, source: record.kind === 'reasoned' ? 'reasoning' as const : 'plan' as const };
+}
+
+export async function readGoalOwner(sql: Sql, path: GoalPath) {
+  const row = (await sql.query('SELECT body FROM v2.goals WHERE scope_id=$1 AND goal_id=$2', [...goalKey(path)])).rows[0];
+  return GoalSchema.parse(row?.body);
+}
+
+function reviewOwner(context: TenantContext, goal: Goal) {
+  if (context.channel === 'worker' || context.principal.role !== 'owner'
+      || !sameSubject(context.principal.subject, goal.owner)) return deny('goal_owner_required');
+}
+
+export async function reviewRevisionCurrent(sql: Sql, path: GoalPath, issued: number, current: number) {
+  if (issued > current) return false;
+  const result = await sql.query(`SELECT 1 FROM v2.outbox WHERE (scope_id,goal_id)=($1,$2)
+    AND sequence > $3 AND sequence <= $4 AND body->>'kind' <> 'usage' LIMIT 1`, [...goalKey(path), issued, current]);
+  return result.rowCount === 0;
+}
+
+export async function reviewSourceCurrent(sql: Sql, path: GoalPath, head: Awaited<ReturnType<typeof lockGoal>>,
+  sequence: number, plan: PlanVersion | undefined) {
+  const row = (await sql.query(`SELECT body, workflow_control FROM v2.outbox
+    WHERE (scope_id,goal_id,sequence)=($1,$2,$3) AND delivery_channel='owner-review'`, [...goalKey(path), sequence])).rows[0];
+  if (!row || head.workflow_terminal_pending || ['cancelled', 'cancelling', 'completed', 'abandoned'].includes(head.workflow_phase ?? '')) return false;
+  const control = LifecycleRecordSchema.safeParse(row.workflow_control).data;
+  if (control?.kind === 'reasoned' || control?.kind === 'plan' || control?.kind === 'material_replan') {
+    if (control.wait) return head.workflow_wait?.digest === canonicalDigest(control.wait.reference)
+      && head.workflow_wait.epoch === control.wait.epoch && head.workflow_wait.deadlineMs > Date.parse(await databaseTime(sql));
+    if (!plan || control.kind === 'reasoned' || head.admission_open || (await pendingTriggers(sql, plan.path)).some(isMaterial)) return false;
+    const event = EventSchema.parse(row.body);
+    if (control.kind === 'plan') return event.reference.digest === planDigest(plan) && !(await latestPlanDecision(sql, plan.path));
+    const report = (await sql.query(`SELECT body FROM v2.replan_decisions WHERE (scope_id,goal_id,decision_id)=($1,$2,$3)`,
+      [...goalKey(path), event.reference.evidenceId])).rows[0]?.body;
+    return z.object({ replacementDigest: digest }).safeParse(report).data?.replacementDigest === planDigest(plan)
+      && !(await latestPlanDecision(sql, plan.path));
+  }
+  return false;
+}
+
+async function latestPlanDecision(sql: Sql, path: PlanPath) {
+  const row = (await sql.query(`SELECT body FROM v2.approvals
+    WHERE (scope_id,goal_id,plan_id)=($1,$2,$3) AND task_id IS NULL AND body->>'decision' IN ('approve','reject')
+    ORDER BY decision_sequence DESC LIMIT 1`, [...goalKey(path), path.planId])).rows[0];
+  return row ? ApprovalSchema.parse(row.body) : null;
+}
+
+async function runConfirmation(sql: Sql, approval: Approval) {
+  const { rows } = await sql.query(`SELECT body->>'kind' AS kind, body->>'runRequired' AS required
+    FROM v2.owner_review_responses WHERE (scope_id,goal_id)=($1,$2) AND body->>'approvalId'=$3
+    UNION ALL SELECT 'approval', 'true' FROM v2.owner_run_requirements WHERE (scope_id,goal_id,approval_id)=($1,$2,$3)`,
+  [...goalKey(approval.path), approval.approvalId]);
+  return { required: rows.some(row => row.required === 'true'),
+    confirmed: rows.some(row => row.kind === 'run') };
+}
+
 export class Commands {
-  constructor(private readonly broker: ConnectionBroker, private readonly authority?: CommandAuthority) {}
+  constructor(private readonly broker: ConnectionBroker, private readonly authority?: CommandAuthority,
+    private readonly verifiedAnswerBroker?: ConnectionBroker) {}
+
+  #commandBroker(context: TenantContext, command: Command) {
+    if (command.kind !== 'answer_plan_question') return this.broker;
+    if (context.channel !== 'worker' || !this.verifiedAnswerBroker) return deny('plan_question_answer_authority_unavailable');
+    return this.verifiedAnswerBroker;
+  }
 
   async #livePlan(sql: Sql, context: TenantContext, path: GoalPath, head: Awaited<ReturnType<typeof lockGoal>>,
     authority: CommandAuthority): Promise<PlanAuthority> {
@@ -171,17 +316,192 @@ export class Commands {
     return resolvePlanAuthority(context, state, authority.resolvePlanDigests.bind(authority));
   }
 
+  async #verifyReviewTopic(context: TenantContext, path: GoalPath) {
+    if (context.channel !== 'gogo_telegram') return;
+    const product = this.authority?.reviewTelegramProduct;
+    const verify = this.authority?.verifyReviewTopic?.bind(this.authority);
+    const address = context.telegram;
+    if (!product || !sameScope(product, path.scope) || !verify || !address
+        || !await transactionIO(() => verify(context, path, address))) return deny('review_topic_mismatch');
+  }
+
+  #reviewNotice(path: GoalPath): Pick<Mutation, 'deliveryChannel'> {
+    const product = this.authority?.reviewTelegramProduct;
+    return product && sameScope(product, path.scope) ? { deliveryChannel: 'owner-review' } : {};
+  }
+
+  async #reviewExecution(path: GoalPath, plan: PlanVersion, approval: Approval) {
+    const policy = this.authority?.reviewExecution?.bind(this.authority);
+    return policy ? transactionIO(() => policy(path, plan, approval)) : 'blocked';
+  }
+
+  async #canConfirmRun(sql: Sql, path: GoalPath, plan: PlanVersion, approval: Approval) {
+    const execution = await this.#reviewExecution(path, plan, approval);
+    const run = await runConfirmation(sql, approval);
+    return !run.confirmed && (execution === 'confirm_run' || (execution === 'eligible' && run.required));
+  }
+
+  async #saveDecision(sql: Sql, context: TenantContext, live: PlanAuthority, callback: Callback, authority: DecisionAuthority,
+    command: Command, head: Awaited<ReturnType<typeof lockGoal>>, manifestDigest?: string) {
+    const approval = recordOwnerDecision(context, callback, {
+      ...authority, live, commandId: command.commandId, grants: { ...authority.grants, now: await databaseTime(sql) },
+    });
+    const keys = [...goalKey(command.path)];
+    if (approval.decision === 'approve') {
+      if (planQuestion(live.plan) || head.workflow_phase === 'waiting_input') return deny('goal_question_unanswered');
+      const schedule = await checkPlanReview(sql, context, live.plan, this.authority?.resolvePlanDigests ?? deny('candidate_authority_unavailable'));
+      if (manifestDigest && manifestDigest !== schedule.manifestDigest) return deny('review_manifest_mismatch');
+      const prior = await latestPlanDecision(sql, live.plan.path);
+      if (prior?.decision === 'reject') return deny('rejected_plan_requires_successor');
+      await this.#requireNoMaterialReplan(sql, live.plan.path);
+      if (prior?.decision === 'approve' && approval.taskId === null && !head.admission_open) {
+        const run = await runConfirmation(sql, prior);
+        if (run.required) return deny('queued_plan_requires_run_confirmation');
+      }
+    }
+    await assertControlGrant(sql, authority.grants.grants.find(g => g.grantId === approval.authorization.grantId), approval);
+    const result = await sql.query(`INSERT INTO v2.approvals
+      (scope_id,goal_id,plan_id,task_id,approval_id,callback_id,command_id,plan_digest,decision_sequence,body)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (scope_id,callback_id) DO NOTHING`,
+    [...keys, approval.path.planId, approval.taskId, approval.approvalId, callback.callbackId,
+      approval.commandId, approval.planDigest, head.sequence + 1, approval]);
+    if (result.rowCount !== 1) return deny('decision_callback_replayed');
+    if (approval.decision === 'approve' && approval.taskId === null) {
+      const execution = await this.#reviewExecution(command.path, live.plan, approval);
+      if (execution !== 'eligible') {
+        await sql.query('INSERT INTO v2.owner_run_requirements VALUES ($1,$2,$3)', [...keys, approval.approvalId]);
+      }
+    }
+    return approval;
+  }
+
+  async #requireNoMaterialReplan(sql: Sql, path: PlanPath) {
+    if (await replanEscalated(sql, path)) return deny('replan_budget_exhausted');
+    if ((await pendingTriggers(sql, path)).some(isMaterial)) return deny('material_replan_pending');
+  }
+
+  async #replanInputs(sql: Sql, context: TenantContext, command: Extract<Command, { kind: 'apply_replan' }>,
+    head: Awaited<ReturnType<typeof lockGoal>>) {
+    if (!this.authority) return deny('replan_authority_unavailable');
+    if (['cancelling', 'cancelled', 'completed', 'abandoned'].includes(head.workflow_phase ?? '') || head.workflow_terminal_pending) {
+      return deny('replan_unavailable');
+    }
+    if (await replanEscalated(sql, command.path)) return deny('replan_budget_exhausted');
+    const live = await this.#livePlan(sql, context, command.path, head, this.authority);
+    const material = command.decision.impact === 'material';
+    const pending = await pendingTriggers(sql, live.plan.path);
+    const requested = new Set(command.decision.evidence.map(canonicalDigest));
+    const triggers = material ? pending : pending.filter(trigger => requested.has(canonicalDigest(trigger.source)));
+    const evidenceKeys = (refs: EvidenceRef[]) => refs.map(canonicalDigest).sort();
+    if (!triggers.length || material !== pending.some(isMaterial)
+        || canonicalDigest(evidenceKeys(command.decision.evidence)) !== canonicalDigest(evidenceKeys(triggerReferences(triggers)))) {
+      return deny('recorded_replan_evidence_required');
+    }
+    const priorApproval = await latestPlanDecision(sql, live.plan.path);
+    const findings = await sql.query(`SELECT DISTINCT ON (finding_id) body FROM v2.findings
+      WHERE (scope_id,goal_id,plan_id)=($1,$2,$3) ORDER BY finding_id,revision DESC`,
+    [...goalKey(command.path), live.plan.path.planId]);
+    const resolved = ReplanAuthoritySchema.parse(await transactionIO(
+      this.authority.resolveReplan.bind(this.authority, context, command.decision.decisionId, live)));
+    const result = applyReplan(context, command.decision, {
+      ...resolved, live, priorApproval,
+      ownerRequested: triggers.some(trigger => trigger.kind === 'rejected_approval' && trigger.source.evidenceId === priorApproval?.approvalId),
+      findings: findings.rows.map(row => FindingSchema.parse(row.body)),
+      grants: { ...resolved.grants, now: await databaseTime(sql) },
+    });
+    await assertControlGrant(sql, resolved.grants.grants.find(g => g.grantId === resolved.authorization.grant.grantId));
+    return { live, pending, triggers, result };
+  }
+
+  async #materialCandidate(sql: Sql, context: TenantContext, candidate: PlanVersion | null, parent: PlanVersion,
+    decision: Extract<z.infer<typeof ReplanDecisionSchema>, { impact: 'material' }>, head: Awaited<ReturnType<typeof lockGoal>>,
+    triggers: ReplanEvidence[], fenced: readonly string[]) {
+    if (!candidate || !sameGoal(candidate.path, parent.path) || candidate.path.planId !== decision.replacementPlanId
+        || candidate.revision <= parent.revision || candidate.revision > head.revision + 1 || candidate.scopeEpoch !== head.scope_epoch + 1
+        || !sameSubject(candidate.requestedBy, parent.requestedBy) || !await followsCritiqueAncestor(sql, candidate, parent)) {
+      return deny('replacement_plan_binding_mismatch');
+    }
+    if (await replanBudgetReached(sql, candidate.path)) return deny('replan_budget_exhausted');
+    // Strip caller-supplied impact data before reading any completion proof.
+    const planning = { ...candidate.planning };
+    delete planning.replan;
+    const draft = { ...candidate, planning };
+    if (triggers.some(trigger => replacementUsesInvalidatedEvidence(draft, trigger)
+      || (trigger.kind === 'invalidated_grant' && draft.tasks.some(task => task.allowedActions
+        .some(action => action.grant.grantId === trigger.grantId))))) return deny('invalidated_replan_binding');
+    const unresolved = parent.planning.ownerQuestions.filter(question =>
+      !draft.planning.ownerQuestions.some(next => canonicalDigest(next) === canonicalDigest(question)));
+    for (const question of unresolved) {
+      const answered = await sql.query(`SELECT 1 FROM v2.owner_replan_requests r JOIN v2.approvals a USING (scope_id,goal_id,approval_id)
+        WHERE (r.scope_id,r.goal_id,a.plan_id,a.plan_digest)=($1,$2,$3,$4)
+          AND a.body->>'decision'='answer' AND r.body->'question'=$5::jsonb`,
+      [...goalKey(parent.path), parent.path.planId, planDigest(parent), planQuestionReference(parent, question)]);
+      if (!answered.rowCount) return deny('unbound_plan_question');
+    }
+    const { diff, affected, expand } = analyzeReplan(parent, draft, triggers, fenced);
+    const eligible = parent.tasks.map(task => task.path.taskId).filter(taskId => !affected.includes(taskId));
+    const read = this.authority?.readReplanCompletions?.bind(this.authority);
+    const proofs = read && eligible.length ? await transactionIO(() => read(context, parent, draft, eligible)) : [];
+    const verify = this.authority?.readReplanCompletionProof?.bind(this.authority);
+    const carried = await verifiedCompletions(sql, parent, draft, eligible, proofs, expand,
+      proof => verify ? transactionIO(() => verify(context, draft, proof)) : Promise.resolve(null),
+      grant => assertControlGrant(sql, grant));
+    const replacement = parseGeneratedValue(PlanVersionSchema, { ...draft, planning: { ...planning, replan: {
+      triggers, rationale: decision.reason, diff, affected, carried, findings: await retainedFindingReferences(sql, parent.path),
+    } } }, 'invalid_replacement_plan');
+    if (triggers.some(trigger => replacementUsesInvalidatedEvidence(replacement, trigger))) return deny('invalidated_replan_binding');
+    const validate = this.authority?.validateReplanEvidence?.bind(this.authority) ?? deny('replan_evidence_authority_unavailable');
+    await transactionIO(() => validate(context, replacement, carried));
+    return replacement;
+  }
+
+  // Bind the trusted impact report into the bytes before independent critique.
+  async prepareReplan(context: TenantContext, input: unknown) {
+    const command = CommandSchema.parse(input);
+    if (command.kind !== 'apply_replan' || command.decision.impact !== 'material') return deny('material_replan_required');
+    const decision = command.decision;
+    requireContext(context, command.path.scope, context.scopeEpoch);
+    return this.broker.run(context, { purpose: 'command', action: 'read' }, async sql => {
+      const head = await lockGoal(sql, command.path);
+      if (head.workflow_fenced) return deny('workflow_recovery_required');
+      if (head.revision !== command.expectedRevision) return deny('revision_conflict');
+      const { live, triggers, result } = await this.#replanInputs(sql, context, command, head);
+      return this.#materialCandidate(sql, context, command.replacement, live.plan, decision, head, triggers, result.fenceTaskIds);
+    });
+  }
+
+  async #reviewQuestion(sql: Sql, context: TenantContext, path: GoalPath, head: Awaited<ReturnType<typeof lockGoal>>,
+    plan: PlanVersion | undefined) {
+    const { wait, source } = await currentWait(sql, path, head);
+    if (Date.parse(wait.deadline) <= Date.parse(await databaseTime(sql))) return deny('expired_goal_wait');
+    if (source === 'plan') {
+      const question = plan && planQuestion(plan);
+      if (!plan || !question || canonicalDigest(planQuestionReference(plan, question)) !== canonicalDigest(wait.reference)) {
+        return deny('stale_goal_wait');
+      }
+      return { wait, source, question };
+    }
+    if (wait.recipientDigest && wait.recipientDigest !== canonicalDigest(context.principal.subject)) return deny('goal_owner_required');
+    const resolve = this.authority?.resolveReviewQuestion?.bind(this.authority);
+    if (!resolve) return deny('goal_question_unavailable');
+    const question = QuestionSchema.parse(await transactionIO(() => resolve(context, path, wait.reference)));
+    return { wait, source, question };
+  }
+
   async execute(context: TenantContext, input: unknown): Promise<Event> {
     const command = CommandSchema.parse(input);
     requireContext(context, command.path.scope, context.scopeEpoch);
-    return this.broker.run(context, { purpose: 'command', action: 'read' }, sql => this.#execute(sql, context, command));
+    if (context.channel === 'gogo_telegram' && command.kind === 'goal_control' && command.control.kind === 'answer') {
+      return deny('owner_review_required');
+    }
+    return this.#commandBroker(context, command).run(context, { purpose: 'command', action: 'read' }, sql => this.#execute(sql, context, command));
   }
 
   async ordered(context: TenantContext, input: unknown, claim: unknown): Promise<Event> {
     const command = CommandSchema.parse(input);
     const proof = OrderedProofSchema.parse(claim);
     requireContext(context, command.path.scope, context.scopeEpoch);
-    return this.broker.run(context, { purpose: 'command', action: 'read' }, sql => this.#execute(sql, context, command, proof));
+    return this.#commandBroker(context, command).run(context, { purpose: 'command', action: 'read' }, sql => this.#execute(sql, context, command, proof));
   }
 
   recordReasoningNotice(context: TenantContext, path: GoalPath, fields: {
@@ -275,7 +595,7 @@ export class Commands {
       : command.kind === 'reasoning_notice' && command.code === 'reconciliation_required' ? command.recoveryIncident : undefined;
     const canonical = incidentId ? await recoveryNotice(sql, command.path, incidentId,
       command.kind === 'workflow_block' && command.block.retained?.generation === null ? command.block.retained.sequence : undefined) : null;
-    const channel = incidentId ? canonical ? 'events' : 'workflow-notice' : await deliveryChannel(sql, command);
+    const channel = incidentId ? canonical ? 'events' : 'workflow-notice' : mutation.deliveryChannel ?? await deliveryChannel(sql, command);
     await sql.query(`INSERT INTO v2.outbox (scope_id,goal_id,sequence,command_id,event_id,body,workflow_control,delivery_channel,recovery_incident,recovery_notice_event_id)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [...keys, event.sequence, event.commandId, event.eventId, event, mutation.control ?? null,
       channel, canonical ? null : incidentId ?? null, canonical?.eventId ?? null]);
@@ -307,82 +627,326 @@ export class Commands {
         return { ...state, kind: 'goal_phase', control: { kind: 'create' }, reference: reference(command.path.goalId, command.goal) };
       case 'publish_plan':
         if (!sameGoal(command.path, command.plan.path) || command.plan.scopeEpoch !== head.scope_epoch
-            || command.plan.revision !== head.revision + 1 || head.plan_id !== null
+            || command.plan.revision < 2 || command.plan.revision > head.revision + 1 || head.plan_id !== null
+            || command.plan.planning.replan
             || !sameSubject(command.plan.requestedBy, context.principal.subject)) return deny('invalid_plan_binding');
+        await checkPlanReview(sql, context, command.plan, this.authority?.resolvePlanDigests ?? deny('candidate_authority_unavailable'), true);
         await insertPlan(sql, command.plan);
-        return { ...state, planId: command.plan.path.planId, admissionOpen: false, kind: 'goal_phase',
-          control: { kind: 'plan' }, reference: reference(command.plan.path.planId, command.plan) };
+        return { ...state, ...this.#reviewNotice(command.path), planId: command.plan.path.planId, admissionOpen: false, kind: 'goal_phase',
+          control: await planControl(sql, command.plan, head.sequence + 1, 'plan'), reference: reference(command.plan.path.planId, command.plan) };
       case 'record_decision': {
         if (!this.authority) return deny('decision_authority_unavailable');
+        if (context.channel === 'gogo_telegram') return deny('owner_review_required');
         const live = await this.#livePlan(sql, context, command.path, head, this.authority);
         const authority = DecisionAuthoritySchema.parse(await transactionIO(
           this.authority.resolveDecision.bind(this.authority, context, command.callback.callbackId, live)));
-        const approval = recordOwnerDecision(context, command.callback, {
-          ...authority, live, commandId: command.commandId, grants: { ...authority.grants, now: await databaseTime(sql) },
-        });
-        await assertControlGrant(sql, authority.grants.grants.find(g => g.grantId === approval.authorization.grantId), approval);
-        await sql.query(`INSERT INTO v2.approvals
-          (scope_id,goal_id,plan_id,task_id,approval_id,callback_id,command_id,plan_digest,decision_sequence,body)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-        [...keys, approval.path.planId, approval.taskId, approval.approvalId, command.callback.callbackId,
-          approval.commandId, approval.planDigest, head.sequence + 1, approval]);
-        return { ...state, kind: 'approval', admissionOpen: approval.decision === 'reject' ? false : state.admissionOpen,
+        const approval = await this.#saveDecision(sql, context, live, command.callback, authority, command, head);
+        let escalated = false;
+        if (approval.decision === 'reject') {
+          await sql.query('INSERT INTO v2.owner_replan_requests VALUES ($1,$2,$3,$4)',
+            [...keys, approval.approvalId, { kind: 'reject', planDigest: approval.planDigest }]);
+          escalated = await recordTrigger(sql, live.plan, { kind: 'rejected_approval', path: live.plan.path,
+            planDigest: approval.planDigest, source: reference(approval.approvalId, approval),
+            taskIds: approval.taskId ? [approval.taskId] : [] }, head.sequence + 1);
+        }
+        return { ...state, ...(escalated && this.#reviewNotice(command.path)), kind: 'approval', admissionOpen: approval.decision === 'reject' ? false : state.admissionOpen,
           needsReconciliation: head.workflow_needs_reconciliation || approval.decision === 'reject',
-          control: approval.taskId !== null ? { kind: 'other' } : approval.decision === 'approve'
-            ? { kind: 'approve', approvalId: approval.approvalId }
-            : approval.decision === 'reject' ? { kind: 'reject' } : { kind: 'other' },
+          control: approval.decision === 'reject' ? { kind: 'reject' }
+            : approval.taskId === null && approval.decision === 'approve' ? { kind: 'approve', approvalId: approval.approvalId } : { kind: 'other' },
           reference: reference(approval.approvalId, approval) };
       }
+      case 'open_owner_review': {
+        if (!this.authority) return deny('decision_authority_unavailable');
+        reviewOwner(context, await readGoalOwner(sql, command.path));
+        await this.#verifyReviewTopic(context, command.path);
+        if (head.sequence !== head.workflow_sequence) return deny('workflow_order_required');
+        const live = head.plan_id ? await this.#livePlan(sql, context, command.path, head, this.authority) : null;
+        const plan = live ? requireLivePlan(context, live) : undefined;
+        if (command.sourceSequence !== undefined
+            && !await reviewSourceCurrent(sql, command.path, head, command.sourceSequence, plan)) {
+          return deny('owner_review_source_superseded');
+        }
+        const question = head.workflow_phase === 'waiting_input'
+          ? await this.#reviewQuestion(sql, context, command.path, head, plan) : null;
+        if (command.replacesReview) {
+          const prior = (await sql.query(`SELECT r.body, r.source_sequence FROM v2.owner_reviews r
+            WHERE (r.scope_id,r.goal_id,r.review_id)=($1,$2,$3)
+              AND (r.body->>'expiresAt')::timestamptz <= clock_timestamp()
+              AND NOT EXISTS (SELECT 1 FROM v2.owner_review_responses s WHERE (s.scope_id,s.goal_id,s.review_id)=(r.scope_id,r.goal_id,r.review_id))
+              AND NOT EXISTS (SELECT 1 FROM v2.owner_reviews n WHERE (n.scope_id,n.goal_id,n.replaces_review)=(r.scope_id,r.goal_id,r.review_id))`,
+          [...keys, command.replacesReview])).rows[0];
+          const old = prior && ReviewTicket.parse(prior.body);
+          if (!prior || !old || (prior.source_sequence === null ? undefined : Number(prior.source_sequence)) !== command.sourceSequence
+              || old.scopeEpoch !== head.scope_epoch || old.membershipEpoch !== context.scopeEpoch
+              || canonicalDigest(old.telegram) !== canonicalDigest(context.telegram ?? null)
+              || (old.plan?.digest ?? null) !== (plan ? planDigest(plan) : null)
+              || (old.plan?.taskId ?? null) !== command.taskId
+              || (old.question?.digest ?? null) !== (question ? canonicalDigest(question.question) : null)
+              || (command.sourceSequence === undefined && !await reviewRevisionCurrent(sql, command.path, old.commandRevision, head.revision))) {
+            return deny('owner_review_source_superseded');
+          }
+        }
+        const planBlocked = Boolean(plan && planQuestion(plan));
+        if (!question && (!plan || (!['awaiting_approval', 'replanning', 'executing', 'verifying'].includes(head.workflow_phase ?? '')
+            && !(planBlocked && head.workflow_phase === 'paused')))) {
+          return deny('owner_review_unavailable');
+        }
+        if (plan) await this.#requireNoMaterialReplan(sql, plan.path);
+        const task = command.taskId ? plan?.tasks.find(task => task.path.taskId === command.taskId) : null;
+        if (command.taskId && (question || !task || ![plan?.risk, task.risk].some(risk => risk === 'high' || risk === 'critical'))) {
+          return deny('owner_review_task_unavailable');
+        }
+        const manifestDigest = plan && (await readPlanCritique(sql, plan)).schedule?.manifestDigest;
+        const approval = plan && !question && !task && !head.admission_open ? await latestPlanDecision(sql, plan.path) : null;
+        const runApprovalId = plan && approval?.decision === 'approve'
+          && await this.#canConfirmRun(sql, command.path, plan, approval) ? approval.approvalId : null;
+        const ticket = ReviewTicket.parse({ reviewId: command.reviewId, owner: context.principal.subject, sessionId: context.sessionId,
+          membershipEpoch: context.scopeEpoch, telegram: context.telegram ?? null, commandRevision: head.revision + 1,
+          scopeEpoch: head.scope_epoch, expiresAt: question?.wait.deadline ?? reviewDeadline(await databaseTime(sql)),
+          plan: plan ? { path: plan.path, digest: planDigest(plan), revision: plan.revision, manifestDigest, taskId: command.taskId,
+            confirmationDigest: task ? canonicalDigest({ planDigest: planDigest(plan), task }) : planDigest(plan) } : null,
+          question: question && { wait: question.wait, source: question.source, digest: canonicalDigest(question.question) },
+          runApprovalId, buttons: reviewButtons(question?.question, command.taskId, runApprovalId, planBlocked) });
+        await sql.query(`INSERT INTO v2.owner_reviews (scope_id,goal_id,review_id,sequence,body,source_sequence,replaces_review)
+          VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...keys, ticket.reviewId, head.sequence + 1, ticket, command.sourceSequence ?? null, command.replacesReview ?? null]);
+        return { ...state, kind: 'goal_phase', ...(ticket.telegram && { deliveryChannel: 'owner-review' }),
+          reference: reference(ticket.reviewId, ticket) };
+      }
+      case 'respond_owner_review': {
+        if (!this.authority) return deny('decision_authority_unavailable');
+        reviewOwner(context, await readGoalOwner(sql, command.path));
+        await this.#verifyReviewTopic(context, command.path);
+        const row = (await sql.query(`SELECT r.body, s.review_id AS consumed FROM v2.owner_reviews r
+          LEFT JOIN v2.owner_review_responses s USING (scope_id,goal_id,review_id)
+          WHERE (r.scope_id,r.goal_id,r.review_id)=($1,$2,$3)`, [...keys, command.reviewId])).rows[0];
+        if (!row || row.consumed) return deny('owner_review_unavailable_or_consumed');
+        const ticket = ReviewTicket.parse(row.body);
+        if (!sameSubject(ticket.owner, context.principal.subject) || ticket.sessionId !== context.sessionId
+            || ticket.membershipEpoch !== context.scopeEpoch || ticket.scopeEpoch !== head.scope_epoch
+            || !await reviewRevisionCurrent(sql, command.path, ticket.commandRevision, head.revision) || Date.parse(ticket.expiresAt) <= Date.parse(await databaseTime(sql))
+            || canonicalDigest(ticket.telegram) !== canonicalDigest(context.telegram ?? null)
+            || (ticket.plan?.digest ?? null) !== command.planDigest
+            || !ticket.buttons.some(button => button.token === command.token && sameResponse(button, command.response))) {
+          return deny('owner_review_binding_mismatch');
+        }
+        const live = head.plan_id ? await this.#livePlan(sql, context, command.path, head, this.authority) : null;
+        const plan = live ? requireLivePlan(context, live) : undefined;
+        if (plan ? !ticket.plan || !samePlan(ticket.plan.path, plan.path)
+            || ticket.plan.digest !== planDigest(plan) || ticket.plan.revision !== plan.revision : ticket.plan !== null) {
+          return deny('owner_review_binding_mismatch');
+        }
+        if (plan && (await readPlanCritique(sql, plan)).schedule?.manifestDigest !== ticket.plan?.manifestDigest) {
+          return deny('review_manifest_mismatch');
+        }
+        const response = command.response;
+        const answer = response.kind === 'answer' || response.kind === 'answer_text' ? response : null;
+        const question = answer && await this.#reviewQuestion(sql, context, command.path, head, plan);
+        if (answer && (!question || !ticket.question || canonicalDigest(question.wait) !== canonicalDigest(ticket.question.wait)
+            || canonicalDigest(question.question) !== ticket.question.digest || question.source !== ticket.question.source
+            || (answer.kind === 'answer' && !question.question.options.some(option => option.optionId === answer.optionId)))) {
+          return deny('owner_review_binding_mismatch');
+        }
+        let outcome: Mutation;
+        let responseRecord: object;
+        const capture = async () => {
+          const store = this.authority?.captureReviewInput?.bind(this.authority);
+          if (!store) return deny('goal_answer_unavailable');
+          return EvidenceRefSchema.parse(await transactionIO(() => store(context, command.path, {
+            wait: question ? question.wait.reference : null, question: question ? question.question : null,
+            planDigest: ticket.plan?.digest ?? null, response,
+            responseId: canonicalDigest({ reviewId: ticket.reviewId, token: command.token, response }),
+          })));
+        };
+        if (response.kind === 'run') {
+          const approval = plan && await latestPlanDecision(sql, plan.path);
+          if (!plan || !approval || approval.decision !== 'approve' || approval.approvalId !== ticket.runApprovalId
+              || !await this.#canConfirmRun(sql, command.path, plan, approval)) return deny('run_confirmation_unavailable');
+          await this.#requireNoMaterialReplan(sql, plan.path);
+          responseRecord = { kind: 'run', approvalId: approval.approvalId };
+          outcome = { ...state, kind: 'goal_phase', control: { kind: 'other' }, reference: reference(command.commandId, responseRecord) };
+        } else if (response.kind === 'question') {
+          if (!plan || !ticket.plan) return deny('owner_review_binding_mismatch');
+          responseRecord = { kind: 'question', planDigest: ticket.plan.digest, questionRef: await capture() };
+          outcome = { ...state, kind: 'goal_phase', control: { kind: 'other' }, reference: reference(command.commandId, responseRecord) };
+        } else if (response.kind === 'request_changes') {
+          if (!plan || !ticket.plan) return deny('owner_review_binding_mismatch');
+          const input = await capture();
+          responseRecord = { kind: 'request_changes', planDigest: ticket.plan.digest, input };
+          await recordTrigger(sql, plan, { kind: 'owner_constraint', path: plan.path, planDigest: ticket.plan.digest,
+            source: input, taskIds: [] }, head.sequence + 1);
+          outcome = { ...state, kind: 'replan', control: { kind: 'material_replan' }, admissionOpen: false,
+            needsReconciliation: true, reference: reference(command.commandId, responseRecord) };
+        } else if (answer && question && question.source === 'reasoning') {
+          if (head.sequence !== head.workflow_sequence) return deny('stale_goal_wait');
+          const answerRef = await capture();
+          outcome = await this.#apply(sql, context, { ...command, kind: 'goal_control',
+            control: { kind: 'answer', wait: question.wait.reference, epoch: question.wait.epoch, answer: answerRef } }, head, proof, finishingReasoning);
+          responseRecord = { kind: 'answer', answerRef };
+        } else {
+          const authorize = this.authority.authorizeReviewDecision?.bind(this.authority);
+          if (!authorize || !live || !ticket.plan) return deny('decision_authority_unavailable');
+          const action = answer ? 'answer' : response.kind === 'approve' ? 'approve' : 'reject';
+          const callback: Callback = { version: 1, path: ticket.plan.path, callbackId: `${ticket.reviewId}.${command.token}`, taskId: ticket.plan.taskId,
+            executionRunId: null, subject: ticket.owner, sessionId: ticket.sessionId, expiresAt: ticket.expiresAt, action,
+            planDigest: ticket.plan.digest, scopeEpoch: ticket.scopeEpoch, expectedRevision: head.revision };
+          const permission = await transactionIO(() => authorize(context, callback, live));
+          const authority = parseGeneratedValue(DecisionAuthoritySchema, { ...permission, version: 1, live, expected: callback,
+            approvalId: command.commandId, commandId: command.commandId }, 'invalid_owner_review_decision_authority');
+          const approval = await this.#saveDecision(sql, context, live, callback, authority, command, head, ticket.plan.manifestDigest);
+          responseRecord = { kind: response.kind, approvalId: approval.approvalId };
+          if (action !== 'approve') {
+            const input = 'text' in response ? { kind: response.kind, input: await capture() } : response;
+            await sql.query('INSERT INTO v2.owner_replan_requests VALUES ($1,$2,$3,$4)', [...keys, approval.approvalId,
+              { response: input, planDigest: approval.planDigest, question: question ? question.wait.reference : null }]);
+            await recordTrigger(sql, live.plan, {
+              kind: action === 'answer' ? 'owner_constraint' : 'rejected_approval', path: live.plan.path,
+              planDigest: approval.planDigest, source: reference(approval.approvalId, approval), taskIds: [] }, head.sequence + 1);
+          }
+          outcome = { ...state, kind: 'approval', admissionOpen: action === 'approve' && state.admissionOpen,
+            needsReconciliation: head.workflow_needs_reconciliation || action !== 'approve',
+            control: action === 'answer' ? { kind: 'material_replan' } : action === 'reject' ? { kind: 'reject' } : approval.taskId === null
+              ? { kind: 'approve', approvalId: approval.approvalId } : { kind: 'other' },
+            reference: reference(approval.approvalId, approval) };
+        }
+        await sql.query('INSERT INTO v2.owner_review_responses VALUES ($1,$2,$3,$4,$5)',
+          [...keys, ticket.reviewId, head.sequence + 1, responseRecord]);
+        return { ...outcome, ...this.#reviewNotice(command.path) };
+      }
+      case 'answer_plan_question': {
+        const verify = this.authority?.verifyPlanQuestionAnswer?.bind(this.authority);
+        if (context.channel !== 'worker' || !verify) return deny('plan_question_answer_authority_unavailable');
+        const row = (await sql.query(`SELECT body FROM v2.owner_review_responses
+          WHERE (scope_id,goal_id,review_id)=($1,$2,$3)`, [...keys, command.reviewId])).rows[0];
+        const request = z.object({ kind: z.literal('question'), planDigest: digest, questionRef: EvidenceRefSchema }).safeParse(row?.body);
+        if (!request.success || request.data.planDigest !== command.planDigest
+            || !await transactionIO(() => verify(context, command.path, { question: request.data.questionRef,
+              planDigest: command.planDigest, answer: command.answer }))) return deny('plan_question_answer_binding_mismatch');
+        const body = { reviewId: command.reviewId, question: request.data.questionRef, planDigest: command.planDigest, answer: command.answer };
+        await sql.query('SET LOCAL ROLE v2_provision');
+        await sql.query('INSERT INTO v2.owner_question_answers VALUES ($1,$2,$3,$4,$5,true)',
+          [...keys, command.reviewId, head.sequence + 1, body]);
+        await sql.query('SET LOCAL ROLE v2_app');
+        return { ...state, ...this.#reviewNotice(command.path), kind: 'goal_phase', reference: reference(command.reviewId, body) };
+      }
+      case 'resolve_replan_exhaustion': {
+        reviewOwner(context, await readGoalOwner(sql, command.path));
+        await this.#verifyReviewTopic(context, command.path);
+        const { plan } = await loadPlan(sql, context, command.path, head);
+        const escalation = await openReplanEscalation(sql, command.path);
+        if (!escalation || escalation.resolved || escalation.planId !== plan.path.planId || escalation.triggerDigest !== command.triggerDigest
+            || planDigest(plan) !== command.planDigest) return deny('replan_resolution_binding_mismatch');
+        await sql.query('INSERT INTO v2.replan_resolutions VALUES ($1,$2,$3,$4,$5,$6)',
+          [...keys, escalation.planId, escalation.triggerDigest, command.decision, head.sequence + 1]);
+        const end = command.decision === 'end';
+        return { ...state, admissionOpen: false, kind: 'replan',
+          control: end ? { kind: 'cancel', reason: reference(command.commandId, command), confirmed: true } : { kind: 'other' },
+          needsReconciliation: head.workflow_needs_reconciliation || end, reference: reference(command.commandId, command) };
+      }
+      case 'record_replan_evidence': {
+        const read = this.authority?.readReplanEvidence?.bind(this.authority);
+        if (!read || ['cancelling', 'cancelled', 'completed', 'abandoned'].includes(head.workflow_phase ?? '')) {
+          return deny('replan_evidence_authority_unavailable');
+        }
+        const { plan } = await loadPlan(sql, context, command.path, head);
+        const trigger = ReplanEvidenceSchema.safeParse(await transactionIO(() => read(context, command.source, plan)));
+        if (!trigger.success || trigger.data.kind === 'rejected_approval'
+            || canonicalDigest(trigger.data.source) !== canonicalDigest(command.source)) return deny('recorded_replan_evidence_required');
+        const evidence = trigger.data;
+        if (evidence.kind === 'owner_constraint' || evidence.kind === 'scope_change') {
+          reviewOwner(context, await readGoalOwner(sql, command.path));
+          await this.#verifyReviewTopic(context, command.path);
+        } else if (context.channel !== 'worker') return deny('replan_worker_required');
+        if (evidence.kind === 'base_movement') {
+          if (!evidence.taskIds.length || evidence.from === evidence.to) return deny('base_refresh_binding_mismatch');
+          for (const taskId of evidence.taskIds) {
+            const task = plan.tasks.find(item => item.path.taskId === taskId);
+            if (!task || task.repositoryId !== evidence.repositoryId
+                || evidence.from !== ((await verifiedBase(sql, plan.path, taskId)) ?? task.baseRevision)) {
+              return deny('base_refresh_binding_mismatch');
+            }
+          }
+        }
+        const escalated = await recordTrigger(sql, plan, evidence, head.sequence + 1);
+        const material = isMaterial(evidence);
+        return { ...state, ...((material || escalated) && this.#reviewNotice(command.path)), kind: 'replan',
+          control: material ? { kind: 'material_replan' } : { kind: 'other' },
+          admissionOpen: state.admissionOpen && !material,
+          needsReconciliation: head.workflow_needs_reconciliation || material,
+          reference: reference(command.commandId, evidence) };
+      }
       case 'apply_replan': {
-        if (!this.authority) return deny('replan_authority_unavailable');
-        const live = await this.#livePlan(sql, context, command.path, head, this.authority);
-        const resolved = ReplanAuthoritySchema.parse(await transactionIO(
-          this.authority.resolveReplan.bind(this.authority, context, command.decision.decisionId, live)));
-        const saved = await sql.query(`SELECT body FROM v2.approvals WHERE scope_id=$1 AND goal_id=$2 AND approval_id=$3`,
-          [...keys, command.decision.previousApprovalId]);
-        const findings = await sql.query(`SELECT DISTINCT ON (finding_id) body FROM v2.findings
-          WHERE scope_id=$1 AND goal_id=$2 AND plan_id=$3 ORDER BY finding_id, revision DESC`, [...keys, live.plan.path.planId]);
-        const result = applyReplan(context, command.decision, {
-          ...resolved, live, priorApproval: ApprovalSchema.parse(saved.rows[0]?.body),
-          findings: findings.rows.map(row => FindingSchema.parse(row.body)),
-          grants: { ...resolved.grants, now: await databaseTime(sql) },
-        });
-        await assertControlGrant(sql, resolved.grants.grants.find(g => g.grantId === resolved.authorization.grant.grantId));
-        const replacement = command.replacement;
-        if (result.decision.impact === 'material') {
-          if (!replacement || !sameGoal(replacement.path, live.plan.path)
-            || replacement.path.planId !== result.decision.replacementPlanId
-            || replacement.revision !== head.revision + 1 || replacement.scopeEpoch !== head.scope_epoch + 1) {
-            return deny('replacement_plan_binding_mismatch');
+        const { live, pending, triggers, result } = await this.#replanInputs(sql, context, command, head);
+        const decision = result.decision;
+        let consumed = triggers;
+        let replacement: PlanVersion | null = null;
+        if (decision.impact === 'material') {
+          if (head.recovery_readback || (head.workflow_resume_sequence ?? 0) > head.workflow_sequence) {
+            return deny('workflow_recovery_required');
+          }
+          replacement = await this.#materialCandidate(sql, context, command.replacement, live.plan, decision, head,
+            triggers, result.fenceTaskIds);
+          if (!command.replacement || planDigest(replacement) !== planDigest(command.replacement)) {
+            return deny('replan_report_binding_mismatch');
+          }
+          await checkPlanReview(sql, context, replacement, this.authority?.resolvePlanDigests ?? deny('candidate_authority_unavailable'), true);
+          await requireReplanReconciliation(sql, command.path);
+        } else {
+          const [base] = triggers;
+          if (command.replacement || !samePlan(decision.path, live.plan.path) || triggers.length !== 1
+              || base?.kind !== 'base_movement' || !base.unrelated || base.to !== decision.refreshedRevision
+              || canonicalDigest([...base.taskIds].sort()) !== canonicalDigest([...decision.affectedTaskIds].sort())) {
+            return deny('invalid_neutral_replan');
+          }
+          const read = this.authority?.readReplanEvidence?.bind(this.authority) ?? deny('replan_evidence_authority_unavailable');
+          if (canonicalDigest(await transactionIO(() => read(context, base.source, live.plan))) !== canonicalDigest(base)) {
+            return deny('base_refresh_binding_mismatch');
+          }
+          for (const taskId of base.taskIds) {
+            const task = live.plan.tasks.find(item => item.path.taskId === taskId);
+            if (base.from !== ((await verifiedBase(sql, live.plan.path, taskId)) ?? task?.baseRevision)) {
+              return deny('base_refresh_binding_mismatch');
+            }
+          }
+          // One exact fresh observation subsumes older observations of the same
+          // base and tasks. Disjoint repositories can be refreshed independently.
+          consumed = pending.filter(trigger => trigger.kind === 'base_movement' && trigger.repositoryId === base.repositoryId
+            && trigger.from === base.from && trigger.taskIds.every(taskId => base.taskIds.includes(taskId)));
+        }
+        const report = { ...decision, triggerDigests: consumed.map(trigger => trigger.source.digest),
+          replacementDigest: replacement ? planDigest(replacement) : null };
+        await sql.query(`INSERT INTO v2.replan_decisions (scope_id,goal_id,plan_id,previous_approval_id,decision_id,body)
+          VALUES ($1,$2,$3,$4,$5,$6)`, [...keys, live.plan.path.planId, decision.previousApprovalId, decision.decisionId, report]);
+        if (replacement) {
+          // These task fences and the new epoch become visible together. The first
+          // material trigger already closed admission before reconciliation.
+          const affected = new Set(replacement.planning.replan?.affected ?? []);
+          for (const task of live.plan.tasks.filter(task => affected.has(task.path.taskId))) {
+            await sql.query(`INSERT INTO v2.task_fences (scope_id,goal_id,plan_id,task_id,decision_id)
+              VALUES ($1,$2,$3,$4,$5)`, [...keys, live.plan.path.planId, task.path.taskId, decision.decisionId]);
           }
           await insertPlan(sql, replacement);
-        } else if (replacement || !samePlan(result.decision.path, live.plan.path)) return deny('invalid_neutral_replan');
-        await sql.query(`INSERT INTO v2.replan_decisions (scope_id,goal_id,plan_id,previous_approval_id,decision_id,body)
-          VALUES ($1,$2,$3,$4,$5,$6)`, [...keys, live.plan.path.planId,
-          result.decision.previousApprovalId, result.decision.decisionId, result.decision]);
-        for (const taskId of result.fenceTaskIds) {
-          await sql.query(`INSERT INTO v2.task_fences (scope_id,goal_id,plan_id,task_id,decision_id)
-            VALUES ($1,$2,$3,$4,$5)`, [...keys, live.plan.path.planId, taskId, result.decision.decisionId]);
         }
-        return { ...state, ...(replacement && { planId: replacement.path.planId, scopeEpoch: replacement.scopeEpoch, admissionOpen: false }),
-          kind: 'replan', needsReconciliation: head.workflow_needs_reconciliation || Boolean(replacement), control: { kind: replacement ? 'material_replan' : 'other' }, reference: reference(result.decision.decisionId, result.decision) };
+        return { ...state, ...(replacement && { ...this.#reviewNotice(command.path),
+          planId: replacement.path.planId, scopeEpoch: replacement.scopeEpoch, admissionOpen: false }),
+          kind: 'replan', needsReconciliation: head.workflow_needs_reconciliation || Boolean(replacement),
+          control: replacement ? await planControl(sql, replacement, head.sequence + 1, 'material_replan') : { kind: 'other' },
+          reference: reference(decision.decisionId, report) };
       }
       case 'admit_plan': {
         if (!this.authority?.authorizeAdmission) return deny('workflow_admission_unavailable');
         const live = await this.#livePlan(sql, context, command.path, head, this.authority);
         const plan = requireLivePlan(context, live);
-        const result = await sql.query(`SELECT body FROM v2.approvals WHERE scope_id=$1 AND goal_id=$2 AND plan_id=$3
-          AND task_id IS NULL AND body->>'decision' IN ('approve','reject') ORDER BY decision_sequence DESC LIMIT 1`,
-        [...keys, live.plan.path.planId]);
-        if (!result.rows[0]) return deny('current_owner_approval_required');
-        const approval = ApprovalSchema.parse(result.rows[0].body);
-        if (approval.approvalId !== command.approvalId || approval.decision !== 'approve'
+        if (planQuestion(plan)) return deny('goal_question_unanswered');
+        await checkPlanReview(sql, context, plan, this.authority.resolvePlanDigests);
+        const approval = await latestPlanDecision(sql, plan.path);
+        if (!approval || approval.approvalId !== command.approvalId || approval.decision !== 'approve'
           || approval.scopeEpoch !== head.scope_epoch || !sameSubject(approval.owner, live.owner)
           || !samePlan(approval.path, plan.path) || approval.planDigest !== planDigest(plan)
           || approval.planRevision !== plan.revision || approval.effectiveConfigDigest !== live.effectiveConfigDigest
           || approval.grantSnapshotDigest !== live.grantSnapshotDigest) {
           return deny('current_owner_approval_required');
         }
+        await this.#requireNoMaterialReplan(sql, plan.path);
         if (context.channel !== 'worker' || !proof || !currentOrder(head, proof)) return deny('workflow_order_required');
         const reauthorizeAnswer = head.workflow_phase === 'executing' && !head.admission_open
           && await pendingAnswer(sql, command.path, head);
@@ -392,6 +956,10 @@ export class Commands {
           return deny('workflow_order_required');
         }
         if (!head.workflow_approval_requested) return deny('workflow_order_required');
+        const run = await runConfirmation(sql, approval);
+        const execution = await this.#reviewExecution(command.path, plan, approval);
+        if ((execution !== 'eligible' && execution !== 'confirm_run')
+            || ((run.required || execution === 'confirm_run') && !run.confirmed)) return deny('review_execution_blocked');
         if (head.workflow_needs_reconciliation) {
           const reconcile = this.authority.reconcileAdmission?.bind(this.authority);
           if (!reconcile || !await transactionIO(() => reconcile(context, command.path, live))) return deny('reconciliation_required');
@@ -441,6 +1009,8 @@ export class Commands {
             || (control.kind === 'reasoned' ? !finishingReasoning : !currentOrder(head, proof)))) {
           return deny('workflow_order_required');
         }
+        if ((control.kind === 'start_reasoning' || control.kind === 'start_approved_reasoning')
+            && await replanEscalated(sql, command.path)) return deny('replan_budget_exhausted');
         if (control.kind === 'resume_blocked') {
           if ((!head.workflow_fenced && !head.recovery_readback) || head.workflow_block?.id !== control.blockId
               || head.workflow_block.reason === 'GOAL_WORKFLOW_CANCELLED' || head.workflow_block.mode === 'restore'
@@ -478,6 +1048,9 @@ export class Commands {
                 || !await transactionIO(() => reassign(context, command.path, control))) return deny('invalid_handoff_reassignment');
           }
           if (control.kind === 'answer') {
+            if (wait.kind === 'question' && (await currentWait(sql, command.path, head)).source === 'plan') {
+              return deny('owner_review_required');
+            }
             if (wait.kind === 'handoff' && wait.recipientDigest
                 && canonicalDigest(context.principal.subject) !== wait.recipientDigest) return deny('stale_handoff_recipient');
             if (now >= wait.deadlineMs) return deny('expired_goal_wait');
@@ -509,7 +1082,8 @@ export class Commands {
           [...keys, retained?.sequence ?? null, retained?.generation ?? null]);
         }
         const closesAdmission = ['stop', 'cancel', 'expire', 'stall', 'complete'].includes(control.kind);
-        return { ...state, control, kind: 'goal_phase', admissionOpen: closesAdmission ? false : state.admissionOpen,
+        return { ...state, ...(control.kind === 'reasoned' && control.wait?.kind === 'question'
+          && this.#reviewNotice(command.path)), control, kind: 'goal_phase', admissionOpen: closesAdmission ? false : state.admissionOpen,
           needsReconciliation: control.kind === 'resume' ? false : head.workflow_needs_reconciliation || closesAdmission,
           reference: reference(control.kind === 'stall' ? control.reason ?? 'GOAL_REASONING_FENCED' : command.commandId, control) };
       }
@@ -614,7 +1188,7 @@ export function currentOrder(head: z.infer<typeof HeadSchema>, proof: OrderedPro
 }
 
 export type OutboxClaim = { event: Event; workerId: string; fencingToken: string };
-type DeliveryChannel = 'events' | 'reasoning-notice' | 'workflow-notice';
+type DeliveryChannel = 'events' | 'reasoning-notice' | 'workflow-notice' | 'owner-review';
 type DeliveryAck = { eventId: string; workerId: string; fencingToken: string };
 const outboxRequest = { purpose: 'jobs', action: 'read' } as const;
 export const recoveryDelivery = `(delivery_channel='workflow-notice' OR (delivery_channel='reasoning-notice' AND EXISTS (

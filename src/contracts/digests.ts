@@ -32,8 +32,13 @@ export function canonicalDigest(value: unknown): string {
   return sha256(canonicalize(1, value));
 }
 
+export function planBytes(plan: PlanVersion): string {
+  const parsed = PlanVersionSchema.parse(plan);
+  return canonicalize(parsed.canonicalizationVersion, parsed);
+}
+
 export function planDigest(plan: PlanVersion): string {
-  return canonicalDigest(PlanVersionSchema.parse(plan));
+  return sha256(planBytes(plan));
 }
 
 export function approvalDigest(approval: Approval): string {

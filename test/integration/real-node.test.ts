@@ -32,8 +32,9 @@ import { createGoalWorker } from '../../src/temporal/worker.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { STATE_QUERY } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
-import { callback, decisionAuthority, effectAuthority, epoch, gogo, grantAuthority, hash,
-  ownerGrant, planAuthority, tool, worker, workerGrant } from '../contracts/fixtures.ts';
+import { callback, critic, decisionAuthority, effectAuthority, epoch, gogo, grantAuthority, hash,
+  ownerGrant, planAuthority, planningMetadata, tool, worker, workerGrant } from '../contracts/fixtures.ts';
+import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
 import { approvalPath as path, dependencies, environmentId, fields, goalFor, namespace,
   ownerContext, scanHistory, seedFixture, workerContext } from './temporal-fixture.ts';
@@ -180,7 +181,11 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
         resolveDecision: (_context, _id, live) => Promise.resolve({
           ...decisionAuthority(live, { ...callback(live), expiresAt: future }), grants,
         }),
-        authorizeAdmission: () => Promise.resolve(liveOwnerGrant), resolvePlanDigests: () => Promise.resolve(digests),
+        reviewExecution: async () => !watchdog.signal.aborted && (await hostPermit(env.V2_REAL_V1_PERMIT)).window === before.window ? 'eligible' : 'blocked',
+        authorizeAdmission: () => Promise.resolve(liveOwnerGrant), resolvePlanDigests: (_context, planPath) => {
+      const review = fixtureReview(planPath);
+      return Promise.resolve({ ...digests, ...(review && { review }) });
+    },
         resolveReplan: () => Promise.reject(new Error('single turn fixture')),
       });
       const args = LaunchArguments.parse({ role: 'investigator', snapshot: {
@@ -192,10 +197,11 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
           destination: manifest.destination, argumentSchemaVersion: manifest.argumentSchemaVersion } };
       const objective = 'According to README.md, which branch integrates group PRs, and what is the current production-readiness status?';
       const task = base.plan.tasks[0]!;
-      const plan: PlanVersion = { ...base.plan, revision: 2, pinnedModels: [identity], evidence: [input.ref],
-        tasks: [{ ...task, title: 'Report the branch and readiness status documented in README.md',
-          dod: [{ ...task.dod[0]!, assertion: 'Quote the README passages that establish both answers.' }],
-          baseRevision: commit, allowedPaths: ['README.md'], allowedActions: [action], evidence: [input.ref] }] };
+      const tasks = [{ ...task, title: 'Report the branch and readiness status documented in README.md',
+        dod: [{ ...task.dod[0]!, assertion: 'Quote the README passages that establish both answers.' }],
+        baseRevision: commit, allowedPaths: ['README.md'], allowedActions: [action], evidence: [input.ref] }];
+      const plan: PlanVersion = { ...base.plan, revision: 2, pinnedModels: [identity, critic], evidence: [input.ref], tasks,
+        planning: planningMetadata({ requestedBy: base.plan.requestedBy, tasks, evidence: [input.ref] }, environmentId, identity) };
       const sequence = 5; // create, publish, approve, admit, start approved turn
       const fixture = effectAuthority({ ...base, plan, revision: sequence }, null);
       const attempt = { version: 1, path: fixture.recordedIntent.path, logicalActionId: fixture.recordedIntent.logicalActionId,
@@ -211,7 +217,10 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
         store, broker, slots, launcher, root, window: before.window, requirements: () => Promise.resolve({ acceptance: [], contracts: [] }),
         resolveEffect: () => Promise.resolve({ currentRepositoryRevision: git(['rev-parse', 'HEAD^{commit}']).toString().trim(), currentRisk: 'low',
           grants, budgetAuthorized: !watchdog.signal.aborted }),
-        resolvePlanDigests: () => Promise.resolve(digests),
+        resolvePlanDigests: (_context, planPath) => {
+      const review = fixtureReview(planPath);
+      return Promise.resolve({ ...digests, ...(review && { review }) });
+    },
         recipient: () => worker, notify: event => { t.diagnostic(JSON.stringify({ notice: event.code, attempt: event.attempt, failure: event.failure })); return Promise.resolve(); },
         v1Permit: async provider => provider === 'codex' && !watchdog.signal.aborted
           && (await hostPermit(env.V2_REAL_V1_PERMIT)).window === before.window ? () => {} : null,
@@ -244,6 +253,7 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
             }
           };
           await ingress.submit(ownerContext, { ...fields(path, 'create', 0), kind: 'create_goal', goal: { ...goalFor(path), objective } });
+          await seedPlanCritique(topology.admin, ownerContext, plan);
           await ingress.submit(ownerContext, { ...fields(path, 'plan', 1), kind: 'publish_plan', plan });
           await status(state => state.phase === 'awaiting_approval');
           await ingress.submit(ownerContext, { ...fields(path, 'approve', 2), kind: 'record_decision',
@@ -294,6 +304,7 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
           assert.equal(ledger.kind, 'settlement');
           assert.deepEqual(ledger.served, identity);
           assert.equal(ledger.servedSource, 'attested_requested');
+          assert.equal(providerVerifiedModel(ledger), null);
           assert.equal(checkpoint.outcome.kind, 'handoff');
           assert.equal(checkpoint.outcome.next, 'challenger');
           const { reply } = checkpoint.outcome;

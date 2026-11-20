@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { LaunchFailure, ServedSource } from './cli-diagnostics.ts';
-import { ModelIdentitySchema, id } from './scope.ts';
+import { canonicalDigest } from './digests.ts';
+import { id, ModelIdentitySchema } from './scope.ts';
 import { RawUsageSchema, UsageLedgerRecordSchema } from './usage.ts';
 
 export { LaunchFailure, ServedSource, launchFailure, projectCliDiagnostic } from './cli-diagnostics.ts';
@@ -14,9 +15,9 @@ export type CliReceipt = z.infer<typeof CliReceipt>;
 
 // Historical rows reach plan review without passing through today's append validator.
 export function providerVerifiedModel(evidence: unknown) {
-  const receipt = CliReceipt.safeParse(evidence).data;
-  const record = receipt ?? UsageLedgerRecordSchema.safeParse(evidence).data;
-  if (!record || ('kind' in record && record.kind !== 'settlement')
+  const record = CliReceipt.safeParse(evidence).data ?? UsageLedgerRecordSchema.safeParse(evidence).data;
+  if (!record || ('kind' in record && (record.kind !== 'settlement' || record.outcome !== 'succeeded'
+        || canonicalDigest(record.invocation.requested) !== canonicalDigest(record.served)))
       || record.servedSource !== 'provider_reported' || !record.served) return null;
   const sources = Array.isArray(record.raw) ? record.raw : [record.raw];
   if (sources.every(raw => raw.source === 'claude_result')) {

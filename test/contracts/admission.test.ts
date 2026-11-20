@@ -209,7 +209,7 @@ await test('A5 critique uses actual served family and only the objector closes a
   assert.throws(() => validateCritique(objector, { ...input, servedModel: model }, live, author, reviewerEvidence, [evidence]), /invalid_or_dependent_critique/);
   assert.throws(() => validateCritique(objector, input, live, author, reviewerEvidence, []), /invalid_or_dependent_critique/);
   // R49-06: exercise the old ledger row in either seat, including the family-counting shortcut.
-  for (const invalid of [historical, { servedSource: 'provider_reported', served: model },
+  for (const invalid of [historical, model, { ...author, outcome: 'failed' }, { servedSource: 'provider_reported', served: model },
     { ...author, raw: historical.raw }, { ...reviewerEvidence, served: model }]) {
     assert.throws(() => validateCritique(objector, input, live, invalid, reviewerEvidence, [evidence]), /invalid_or_dependent_critique/);
     assert.deepEqual(independentCritiqueFamilies(invalid, [validated]), []);

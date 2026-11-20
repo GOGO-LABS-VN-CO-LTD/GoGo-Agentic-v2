@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { canonicalDigest, planDigest, sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { providerVerifiedModel } from '../../src/contracts/cli.ts';
 import { allowedAuthority, matchesClientHello } from '../../src/launcher/egress.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
@@ -338,7 +338,9 @@ function continuationFixture(t: TestContext, resumed?: 'resume' | 'answer') {
         rows = [{ body: parameters.includes('retryable') ? {} : retry.body }];
       } else if (query.includes('FROM v2.delivery_attempts')) {
         rows = [{ started: retry.started, invocation_id: invocation.invocationId, body: turn.attempt }];
-      } else if (query.includes('FROM v2.plan_versions')) rows = [{ plan, goal, digest: planDigest(plan) }];
+      } else if (query.includes('FROM v2.plan_versions')) {
+        rows = [{ plan, goal, digest: planDigest(plan), canonical_bytes: planBytes(plan) }];
+      }
       else if (query.includes('AS objective')) rows = [{ objective, workflow_control: resumed === 'resume' ? { kind: 'resume', evidence } : answer(second) }];
       else if (query.includes("workflow_control->>'kind'='start_reasoning'")) {
         rows = [{ workflow_control: { kind: 'start_reasoning', question } }];

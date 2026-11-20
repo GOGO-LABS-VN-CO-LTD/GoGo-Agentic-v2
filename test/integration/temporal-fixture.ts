@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { fixtureReviewFor } from '../fixtures/critique.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { Goal, PlanVersion } from '../../src/contracts/domain.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
@@ -7,7 +8,7 @@ import type { CommandAuthority } from '../../src/persistence/commands.ts';
 import { ConnectionBroker, scopeKey, scopeParts } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { callback, decisionAuthority, epoch, evidence, gogo, hash, owner, ownerGrant, planAuthority, session, worker,
-  organization, workspace, grantAuthority } from '../contracts/fixtures.ts';
+  organization, workspace, grantAuthority, planningMetadata } from '../contracts/fixtures.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
 
 export const environmentId = 'dev-temporal-fixture';
@@ -34,7 +35,8 @@ export const retryWorkerContext = createTrustedAdapter(() => ({
 }))(null);
 export const pathFor = (goalId: string): GoalPath => ({ scope: gogo, goalId });
 export const approvalPath = pathFor('goal-1');
-export const fixturePlan: PlanVersion = { ...planAuthority().plan, revision: 2 };
+const basePlan = planAuthority().plan;
+export const fixturePlan: PlanVersion = { ...basePlan, revision: 2, planning: planningMetadata(basePlan, environmentId) };
 export const fixtureCallback = { ...callback({ ...planAuthority(), plan: fixturePlan, revision: 2 }),
   expiresAt: '2999-01-01T00:00:00Z' };
 const grant = { ...ownerGrant, kind: 'direct', expiresAt: '2999-01-01T00:00:00Z' } as const;
@@ -50,11 +52,15 @@ export const fields = (path: GoalPath, key: string, expectedRevision: number) =>
 export function dependencies(pool: ConnectionPool) {
   const broker = new ConnectionBroker(pool, { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) });
   const authority: CommandAuthority = {
-    resolvePlanDigests: () => Promise.resolve({ effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash }),
+    resolvePlanDigests: (_context, path) => {
+      const review = path.planId === fixturePlan.path.planId ? fixtureReviewFor(fixturePlan) : undefined;
+      return Promise.resolve({ effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash, ...(review && { review }) });
+    },
     resolveDecision: (_context, _id, live) => Promise.resolve({
       ...decisionAuthority(live, fixtureCallback), grants: { ...grantAuthority([grant]), denyWatermark: 0, replayedDenyWatermark: 0 },
     }),
     resolveReplan: () => Promise.reject(new Error('fixture replan unavailable')),
+    reviewExecution: () => Promise.resolve('eligible'),
     authorizeAdmission: () => Promise.resolve(grant),
     bindAnswer: (_context, _path, control) => Promise.resolve(control.answer.evidenceId === evidence.evidenceId),
     reconcileLifecycle: (_context, _path, control) => Promise.resolve(control.evidence.evidenceId === evidence.evidenceId),

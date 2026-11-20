@@ -234,6 +234,7 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
           if (result.reason) begin(operation, result.reason, 'hard');
           else begin(operation, divergence.reason, 'restore');
         }
+        if (result.kind === 'awaiting_authorization') await condition(() => state.wake !== wake || rollover(), POLL_MS);
         if (result.kind === 'not_due') await condition(() => state.wake !== wake || rollover(),
           Math.min(POLL_MS, Math.max(1000, result.eligibleAt - Date.now())));
         break;

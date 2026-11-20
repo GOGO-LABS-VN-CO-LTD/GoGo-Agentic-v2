@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdir, realpath, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { realpath, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { makeSnapshot } from '../../src/launcher/snapshot.ts';
@@ -325,31 +325,6 @@ void test('G2-03 the service user can dispose a populated snapshot', async () =>
     await rm(root, { force: true, recursive: true }).catch(() => undefined);
   }
 });
-
-for (const traversalMode of [undefined, 0o711] as const) {
-  const expected = traversalMode ?? 0o700;
-  void test(`snapshot root and run directory use mode ${expected.toString(8)}`, async t => {
-    const state = await realpath(await mkdtemp(join(tmpdir(), 'v2-snapshot-mode-')));
-    t.after(() => rm(state, { force: true, recursive: true }));
-    const root = join(state, 'snapshots');
-    await mkdir(root, { mode: 0o700 });
-    const marker = join(state, 'window.used');
-    await writeFile(marker, 'fixture', { mode: 0o600 });
-    const source = { ...file, locator: 'docs/README.md' };
-    const item = collected(source, 'read-only fixture');
-    const snapshot = await makeSnapshot(root, { commit: head, repositoryId: source.repositoryId,
-      files: [{ path: source.locator, digest: item.ref.digest }] }, [item], signal, traversalMode);
-    const mode = async (path: string) => (await stat(path)).mode & 0o777;
-    const umask = process.umask();
-    assert.equal(await mode(state), 0o700);
-    assert.equal(await mode(marker), 0o600 & ~umask);
-    assert.equal(await mode(root), expected);
-    assert.equal(await mode(snapshot.runDir), expected);
-    assert.equal(await mode(snapshot.tree), 0o777 & ~umask);
-    assert.equal(await mode(join(snapshot.tree, 'docs')), 0o755 & ~umask);
-    assert.equal(await mode(join(snapshot.tree, source.locator)), 0o444 & ~umask);
-  });
-}
 
 void test('a resumed challenger gets the authorized candidate through clarification checkpoints', async () => {
   const bound = fixture();

@@ -1,5 +1,4 @@
-import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { canonicalDigest, sha256 } from '../contracts/digests.ts';
@@ -14,7 +13,6 @@ export const snapshotSpec = z.strictObject({
   files: z.array(z.strictObject({ path: relativeFile, digest })).min(1).max(32),
 }).refine(spec => new Set(spec.files.map(file => file.path)).size === spec.files.length);
 export type SnapshotSpec = z.infer<typeof snapshotSpec>;
-export type SnapshotTraversalMode = 0o700 | 0o711;
 
 export async function exactPath(path: string) {
   if (!isAbsolute(path) || resolve(path) !== path || path.includes(',') || await realpath(path) !== path) {
@@ -33,13 +31,11 @@ export function snapshotFiles(spec: SnapshotSpec, evidence: readonly Collected[]
   });
 }
 
-export async function makeSnapshot(root: string, input: SnapshotSpec, evidence: readonly Collected[],
-  signal: AbortSignal, traversalMode: SnapshotTraversalMode = 0o700) {
+export async function makeSnapshot(root: string, input: SnapshotSpec, evidence: readonly Collected[], signal: AbortSignal) {
   const spec = snapshotSpec.parse(input);
   const files = snapshotFiles(spec, evidence);
   await exactPath(root);
-  const prefix = traversalMode === 0o711 ? `node-${randomUUID()}-` : 'node-';
-  const runDir = await mkdtemp(join(root, prefix));
+  const runDir = await mkdtemp(join(root, 'node-'));
   const tree = join(runDir, 'tree');
   try {
     await mkdir(tree);
@@ -49,10 +45,6 @@ export async function makeSnapshot(root: string, input: SnapshotSpec, evidence: 
       const target = join(tree, file.path);
       await mkdir(resolve(target, '..'), { recursive: true, mode: 0o755 });
       await writeFile(target, file.bytes, { flag: 'wx', mode: 0o444 });
-    }
-    if (traversalMode === 0o711) {
-      await chmod(runDir, traversalMode);
-      await chmod(root, traversalMode);
     }
     // Docker mounts the private tree read-only. Its owner can remove it after release.
     return { runDir, tree, digest: canonicalDigest(spec), dispose: () => rm(runDir, { force: true, recursive: true }) };

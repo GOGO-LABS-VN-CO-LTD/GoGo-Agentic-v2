@@ -19,7 +19,6 @@ import type { RunReasoning } from '../temporal/activities.ts';
 import { LauncherError, PreStartLauncherError } from '../launcher/docker.ts';
 import type { DockerLauncher, PreparedLaunch } from '../launcher/docker.ts';
 import { makeSnapshot } from '../launcher/snapshot.ts';
-import type { SnapshotTraversalMode } from '../launcher/snapshot.ts';
 import type { ProviderSlots } from '../launcher/slots.ts';
 import type { Provider } from '../launcher/pins.ts';
 import type { ApiTurn } from './api-turn.ts';
@@ -45,7 +44,6 @@ type Notice = z.infer<typeof Notice>;
 const noticeProvider = (provider: ReasoningProvider): Provider => provider === 'openrouter' ? 'codex' : provider;
 type Config = {
   store: ReasoningStore; broker: ConnectionBroker; resolveEffect: ResolveEffect; resolvePlanDigests: ResolvePlanDigests; slots: ProviderSlots; launcher: DockerLauncher; root: string; window: string;
-  snapshotTraversalMode?: SnapshotTraversalMode;
   apiTurn?: ApiTurn;
   critique?: {
     critic: PlanCritic;
@@ -242,7 +240,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
       }) : buildReasoningPrompt(args.role, ownerTask, evidence, preceding, scratch.objection);
       if (prompt === null || Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) return await persist(wait('context_prompt_too_large'), null);
       if (!apiTurn) {
-        snapshot = await makeSnapshot(config.root, args.snapshot, evidence, signal, config.snapshotTraversalMode);
+        snapshot = await makeSnapshot(config.root, args.snapshot, evidence, signal);
         try { prepared = await launcher.prepare(slot, args.role, snapshot.tree, prompt, signal); }
         catch (error) {
           signal.throwIfAborted();

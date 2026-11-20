@@ -10,3 +10,4 @@ Production rewrite of GoGo-Agentic as a TypeScript multi-agent software-engineer
 The [foundation records](docs/README.md) cover the TypeScript workspace, offline V1 parity inputs and verification commands.
 
 CI verifies the same candidate SHA in `v2` (Sengi) and the parallel jobs `integration-postgres`, `integration-launcher` (Blacksmith) and `integration-temporal` (Sengi).
+On pull requests, CI uses the changed paths to select checks for the candidate SHA. ADRs, `dev/` and root Markdown other than `README.md` can skip both checks. Other docs and unit-test-only changes run `v2`. Runtime, CI and unclassified changes also run the PostgreSQL, Temporal and launcher integration shards. The `integration` check reports success for a scope-approved skip. Pushes to `develop` or `master` and manual dispatches select the full suite. See [ADR 0002](docs/adr/0002-workspace-and-ci.md).

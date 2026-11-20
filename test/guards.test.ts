@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { registerSchema } from '../tools/check-ac.ts';
 import { readDeltaRegister } from '../tools/check-parity.ts';
+import { classify } from '../tools/ci-scope.ts';
 import { git, offlineGitEnv, readJson, repoRoot, v1Repository } from '../tools/inputs.ts';
 import { historyPath, readV1History } from '../tools/v1-history.ts';
 
@@ -61,6 +62,117 @@ function languageFixture(): string {
   stage(directory, 'src/probe.ts', fixture('strict-source'));
   return directory;
 }
+
+void describe('CI scope', () => {
+  const none = { v2: false, integration: false };
+  const v2 = { v2: true, integration: false };
+  const all = { v2: true, integration: true };
+
+  void it('classifies each path independently and uses the widest scope for a mixed diff', () => {
+    const cases = [
+      [none, ['docs/adr/0002-workspace-and-ci.md', 'dev/handoffs/note.md', 'CHANGELOG.md']],
+      [v2, ['README.md', '.hidden.md', 'docs/adr/nested/DIST/note.md', 'docs/ac-register.json', 'docs/inputs/approved-dag.txt', 'docs/parity/v1-parity-inventory.md',
+        'docs/adr/helper.ts', 'test/guards.test.ts', 'test/reasoning/core.test.ts', 'test/contracts/wire.test.ts',
+        'tools/check-ac.ts', 'tools/inputs.ts', 'tools/lint.ts', 'eslint.config.ts']],
+      [all, ['.github/workflows/brain-real.yml', 'tools/ci-scope.ts', 'src/worker.ts', 'migrations/0001_identity.sql',
+        'deploy/reasoning/README.md', 'test/integration/postgres.test.ts', 'test/persistence/persistence.test.ts',
+        'test/temporal/workflow.test.ts', 'test/launcher/agent.test.ts', 'test/fixtures/critique.ts',
+        'package.json', 'package-lock.json', '.nvmrc', '.dockerignore', 'tsconfig.build.json', 'test/tsconfig.json',
+        'Dockerfile', 'Dockerfile.dev', 'worker.Dockerfile', 'tools/find-ci-receipt.ts', 'tools/reasoning-images.ts',
+        'test/contracts/fixtures.ts', 'test/reasoning/codex-sample.ts', 'test/reasoning/stub-agent.ts',
+        'test/reasoning/new-helper.ts', 'dev/helper.js', 'dev/helper.ts', 'unknown/path.txt', 'src-old/worker.ts']],
+    ] as const;
+    for (const [expected, paths] of cases) {
+      for (const path of paths) assert.deepEqual(classify([path], () => true), expected, path);
+    }
+    assert.deepEqual(classify(['docs/adr/decision.md']), v2);
+    assert.deepEqual(classify(['docs/adr/decision.md', 'README.md'], () => true), v2);
+    assert.deepEqual(classify(['README.md', 'docs/adr/decision.md', 'src/worker.ts'], () => true), all);
+  });
+
+  void it('fails open for an empty diff or more than 3,000 paths', () => {
+    const paths = Array.from({ length: 3_000 }, (_, index) => `docs/adr/note-${index}.md`);
+    assert.deepEqual(classify([]), all);
+    assert.deepEqual(classify(paths, () => true), none);
+    assert.deepEqual(classify([...paths, 'README-note.md'], () => true), all);
+  });
+
+  void it('checks paths, blobs and modes from both sides of a three-dot Git diff', () => {
+    const directory = temporaryDirectory();
+    git(directory, 'init', '--quiet', '--template=');
+    git(directory, 'config', 'diff.renames', 'true');
+    const commit = (message: string): string => {
+      git(directory, '-c', 'user.name=CI Scope', '-c', 'user.email=ci@example.test',
+        'commit', '--quiet', '--no-gpg-sign', '-m', message);
+      return git(directory, 'rev-parse', 'HEAD').trim();
+    };
+    stage(directory, 'dev/dist/note.md', 'Old note.\n');
+    stage(directory, 'dev/.md', 'Old note.\n');
+    stage(directory, 'dev/script.md', 'Original documentation.\n');
+    stage(directory, 'src/old.md', 'Moved out of src.\n');
+    stage(directory, 'docs/adr/old.md', 'Moved into src.\n');
+    stage(directory, 'docs/register.md', 'Deleted by the PR.\n');
+    stage(directory, 'docs/adr/shebang.md', '#!/usr/bin/env node\nconsole.log(1);\n');
+    stage(directory, 'docs/adr/mode.md', 'Mode-only change.\n');
+    stage(directory, 'docs/adr/executable.md', 'Executable in the ancestor.\n');
+    chmodSync(join(directory, 'docs/adr/executable.md'), 0o755);
+    git(directory, 'update-index', '--chmod=+x', '--', 'docs/adr/executable.md');
+    stage(directory, 'docs/adr/space and\nnewline.md', 'Original documentation.\n');
+    const ancestor = commit('Common ancestor');
+    stage(directory, 'src/base-only.ts', 'export {};\n');
+    const base = commit('Advance base only');
+
+    const output = join(directory, 'github-output');
+    const script = join(project, 'tools', 'ci-scope.ts');
+    const detect = (head: string, expected: typeof all): string => {
+      writeFileSync(output, '');
+      const result = spawnSync(process.execPath, [script, base, head], {
+        cwd: directory, env: { ...offlineGitEnv, GITHUB_OUTPUT: output }, encoding: 'utf8',
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(readFileSync(output, 'utf8'), `v2=${expected.v2}\nintegration=${expected.integration}\n`);
+      return result.stderr;
+    };
+
+    git(directory, 'checkout', '--quiet', '--detach', ancestor);
+    stage(directory, 'docs/adr/space and\nnewline.md', 'Documentation only.\n');
+    detect(commit('Documentation on PR head'), none);
+    git(directory, 'rm', '--quiet', 'docs/adr/old.md');
+    detect(commit('Delete an ADR'), v2);
+    git(directory, 'checkout', '--quiet', '--detach', ancestor);
+    git(directory, 'rm', '--quiet', 'docs/register.md');
+    detect(commit('Delete a V2 path'), v2);
+    git(directory, 'mv', 'src/old.md', 'docs/adr/new.md');
+    detect(commit('Rename a source file into ADRs'), all);
+    git(directory, 'checkout', '--quiet', '--detach', ancestor);
+    git(directory, 'mv', 'docs/adr/old.md', 'src/new.md');
+    detect(commit('Rename an ADR into source'), all);
+
+    for (const [path, content, expected] of [
+      ['dev/dist/note.md', 'Documentation only.\n', v2],
+      ['dev/.md', 'console.log(1);\n', v2],
+      ['dev/added.md', 'New documentation.\n', v2],
+      ['dev/helper.js', 'console.log(1);\n', all],
+      ['docs/adr/helper.ts', 'export {};\n', v2],
+      ['dev/script.md', '#!/usr/bin/env node\nconsole.log(1);\n', v2],
+      ['docs/adr/shebang.md', 'Now plain Markdown.\n', v2],
+    ] as const) {
+      git(directory, 'checkout', '--quiet', '--detach', ancestor);
+      stage(directory, path, content);
+      detect(commit(`Change ${path}`), expected);
+    }
+    for (const [mode, path] of [['+x', 'docs/adr/mode.md'], ['-x', 'docs/adr/executable.md']] as const) {
+      git(directory, 'checkout', '--quiet', '--detach', ancestor);
+      chmodSync(join(directory, path), mode === '+x' ? 0o755 : 0o644);
+      git(directory, 'update-index', `--chmod=${mode}`, '--', path);
+      detect(commit(`Set ${mode} on ${path}`), v2);
+    }
+
+    const diagnostic = /CI scope could not be computed\. Running all checks\./;
+    assert.doesNotMatch(detect(ancestor, all), diagnostic);
+    assert.match(detect('f'.repeat(40), all), diagnostic);
+  });
+});
 
 // The test runner tracks completion and failures for each registered test.
 void describe('language-lock command', () => {

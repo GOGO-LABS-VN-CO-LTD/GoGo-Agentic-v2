@@ -1384,6 +1384,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     ['budget-policy', /stale_plan_binding/],
     ['budget-authority', /budget_policy_denied/],
     ['repository', /outside_approved_plan/],
+    ['critique-evidence', /stale_critique_evidence/],
     ['unchanged', null],
   ] as const) {
     await t.test(`E-08 start resolves current authority after authorization commits (${change})`, async () => {
@@ -1402,11 +1403,17 @@ void test('PostgreSQL + pgvector persistence and restore', {
         if (commits === 2 && change === 'budget-authority') return { ...facts, budgetAuthorized: false };
         if (commits === 2 && change === 'repository') return { ...facts, currentRepositoryRevision: 'new-head' };
         return facts;
-      }, async () => {
-        const digests = await resolvePlanDigests(contexts.gogo, intent.path);
-        if (commits === 2 && change === 'config') return { ...digests, effectiveConfigDigest: 'b'.repeat(64) };
-        if (commits === 2 && change === 'budget-policy') return { ...digests, budgetPolicyDigest: 'b'.repeat(64) };
-        return digests;
+      }, async (context, planPath) => {
+        const bindings = await resolvePlanDigests(context, planPath);
+        if (commits === 2 && change === 'config') return { ...bindings, effectiveConfigDigest: 'b'.repeat(64) };
+        if (commits === 2 && change === 'budget-policy') return { ...bindings, budgetPolicyDigest: 'b'.repeat(64) };
+        if (commits === 2 && change === 'critique-evidence') {
+          const review = bindings.review ?? assert.fail('dispatch fixture evidence');
+          return { ...bindings, review: { ...review, readEvidence: () => Promise.resolve({
+            manifestDigest: sha256('moved CI head'), acceptance: [],
+          }) } };
+        }
+        return bindings;
       }, checkMainDispatch);
       let invokes = 0;
       const result = dispatcher.dispatch(contexts.gogo, intent, attempt, args, () => {
@@ -1564,7 +1571,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     }
   });
 
-  await t.test('upgrade from pre-0005 preserves a populated unresolved attempt', async () => {
+  await t.test('upgrade from pre-0005 preserves a populated unresolved attempt', async upgrade => {
     await inspect(host, sql => sql.query('CREATE DATABASE v2_pre_0005'));
     const legacyAdmin = pool('v2_pre_0005');
     const legacyApp = pool('v2_pre_0005', 'app');
@@ -1645,7 +1652,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       }), /effect_reconciliation_required/);
       assert.equal(invokes, 0);
       assert.equal(await upgraded.reconcile(contexts.gogo, attempt, () => Promise.resolve(remoteSuccess)), 'confirmed');
-      await t.test('G3-16 an upgraded pre-0006 lease-backed attempt fences replacement until authoritative readback', async () => {
+      await upgrade.test('G3-16 an upgraded pre-0006 lease-backed attempt fences replacement until authoritative readback', async () => {
         const read = () => legacyBroker.run(contexts.gogo, control, sql => requireReplanReconciliation(sql, path));
         await assert.rejects(read, /replan_effect_reconciliation_required/);
         assert.equal(await upgraded.reconcile(contexts.gogo, legacy.attempt, () => Promise.resolve(remoteSuccess)), 'confirmed');

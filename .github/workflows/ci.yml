@@ -51,21 +51,22 @@ jobs:
               test \$(npm -v) = 10.9.7
               npm ci --no-audit --no-fund
               npm run check"'
-  integration:
-    # E-03 (Owner 2026-11-19): PostgreSQL/pgvector integration must run for
-    # real on Blacksmith Linux runners (Owner 2026-11-20; Docker-capable lane per Owner decision
-    # 2026-11-19) and fail when the suite is skipped. Runs once per PR head
-    # and on pushes to develop/master; group-branch pushes rely on the PR run.
-    # PROVISIONAL / OWNER DECISION PENDING: timeout and hosted-minute budget.
+  integration-suite:
+    name: integration-${{ matrix.suite }}
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [postgres, temporal, launcher]
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master'
     runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 20
     permissions:
+      actions: read
       contents: read
     env:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     concurrency:
-      group: integration-${{ github.event.pull_request.head.sha || github.sha }}
+      group: integration-${{ matrix.suite }}-${{ github.event.pull_request.head.sha || github.sha }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
@@ -75,16 +76,29 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22.22.2
-      - name: PostgreSQL integration (${{ env.CANDIDATE_SHA }})
+          cache: npm
+      - name: Look up successful integration verification for this SHA
+        id: receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_INTEGRATION_SHARD: integration-${{ matrix.suite }}
         run: |
-          set -o pipefail
+          node tools/find-ci-receipt.ts
+      - name: Install integration dependencies
+        if: steps.receipt.outputs.reused != 'true'
+        run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           test "$(node -v)" = v22.22.2
           npm install -g npm@10.9.7 >/dev/null
           test "$(npm -v)" = 10.9.7
           npm ci --no-audit --no-fund
+      - name: PostgreSQL integration (${{ env.CANDIDATE_SHA }})
+        if: matrix.suite == 'postgres' && steps.receipt.outputs.reused != 'true'
+        run: |
+          set -o pipefail
           npm run test:it 2>&1 | tee integration.log
-      - name: Reject a skipped or empty integration run
+      - name: Reject a skipped or empty integration run (${{ env.CANDIDATE_SHA }})
+        if: matrix.suite == 'postgres' && steps.receipt.outputs.reused != 'true'
         run: |
           grep -Eq '^# tests [1-9]' integration.log || { echo 'integration suite ran no tests'; exit 1; }
           grep -Eq '^# skipped 0$' integration.log || { echo 'integration suite skipped tests'; grep -E '^# (tests|pass|fail|skipped)' integration.log; exit 1; }
@@ -110,18 +124,36 @@ jobs:
           ' integration.log
       - name: Temporal lifecycle and workflow integration (${{ env.CANDIDATE_SHA }})
         timeout-minutes: 19
+        if: matrix.suite == 'temporal' && steps.receipt.outputs.reused != 'true'
         run: |
           set -o pipefail
           npm run test:temporal:it 2>&1 | tee temporal-integration.log
+          grep -Eq '^# tests [1-9]' temporal-integration.log
+          grep -Eq '^# fail 0$' temporal-integration.log
           grep -Eq '^ok [0-9]+ - Temporal 1\.32\.2 and PostgreSQL durable Goal lifecycle$' temporal-integration.log
           grep -Eq '^ok [0-9]+ - Workflow behavior on the pinned Temporal server$' temporal-integration.log
           grep -Eq '^# skipped 0$' temporal-integration.log
           grep -Eq '^# todo 0$' temporal-integration.log
       - name: Supervised read-only launcher integration (${{ env.CANDIDATE_SHA }})
+        if: matrix.suite == 'launcher' && steps.receipt.outputs.reused != 'true'
         run: |
           set -o pipefail
           npm run test:launcher:it 2>&1 | tee launcher-integration.log
+          grep -Eq '^# tests [1-9]' launcher-integration.log
+          grep -Eq '^# fail 0$' launcher-integration.log
           grep -Eq '^ok [0-9]+ - LangGraph and Docker launcher isolation, fairness and quarantine$' launcher-integration.log
           grep -Eq '^ *ok [0-9]+ - G2-02 combined Temporal to \\?#43 to Docker launcher with stub credentials$' launcher-integration.log
           grep -Eq '^# skipped 0$' launcher-integration.log
           grep -Eq '^# todo 0$' launcher-integration.log
+
+  integration:
+    # Keep the established check context and fail if any required suite did not pass.
+    if: ${{ always() && (github.event_name == 'pull_request' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master') }}
+    needs: integration-suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: All integration suites passed
+        env:
+          INTEGRATION_RESULT: ${{ needs.integration-suite.result }}
+        run: test "$INTEGRATION_RESULT" = success

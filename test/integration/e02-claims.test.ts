@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
-import type { IntegrationCaseRunner } from './case-ids.ts';
+import type { TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Event } from '../../src/contracts/domain.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
@@ -17,7 +17,7 @@ type Fixture = {
 };
 
 // Registered by postgres.test.ts inside the existing V2_PG_IT PostgreSQL harness.
-function outboxClaimFixture({ broker, context }: Fixture) {
+export async function testOutboxClaims(t: TestContext, { broker, context, seed, ackRows }: Fixture) {
   const claim = async (path: GoalPath, workerId: string, leaseMs: number) => {
     const result = await claimNext(broker, context, path, { workerId, leaseMs });
     assert.ok(result, 'worker did not claim the event');
@@ -41,13 +41,7 @@ function outboxClaimFixture({ broker, context }: Fixture) {
   const ack = (delivery: OutboxClaim, workerId = delivery.workerId, fencingToken = delivery.fencingToken) =>
     ackDelivery(broker, context, delivery.event.path, { eventId: delivery.event.eventId, workerId, fencingToken });
 
-  return { claim, reclaim, ack };
-}
-
-export async function testOutboxClaims(runCase: IntegrationCaseRunner<Fixture>) {
-  await runCase('E-02 worker crash after deliver before ACK redelivers with the same event ID', async (_t, fixture) => {
-    const { broker, context, seed, ackRows } = fixture;
-    const { claim, reclaim, ack } = outboxClaimFixture(fixture);
+  await t.test('E-02 worker crash after deliver before ACK redelivers with the same event ID', async () => {
     const target = await seed('e02-claim-crash');
     const delivered: string[] = [];
     const first = await claim(target.path, 'worker-a', 500);
@@ -61,9 +55,7 @@ export async function testOutboxClaims(runCase: IntegrationCaseRunner<Fixture>) 
     assert.equal(await claimNext(broker, context, target.path, { workerId: 'worker-c', leaseMs: 500 }), null);
   });
 
-  await runCase('E-02 duplicate delivery keeps one ACK', async (_t, fixture) => {
-    const { broker, context, seed, ackRows } = fixture;
-    const { claim, reclaim, ack } = outboxClaimFixture(fixture);
+  await t.test('E-02 duplicate delivery keeps one ACK', async () => {
     const target = await seed('e02-claim-duplicate');
     const original = await claim(target.path, 'worker-a', 500);
     const duplicate = await reclaim(target.path);
@@ -78,9 +70,7 @@ export async function testOutboxClaims(runCase: IntegrationCaseRunner<Fixture>) 
     assert.equal(await claimNext(broker, context, target.path, { workerId: 'worker-c', leaseMs: 500 }), null);
   });
 
-  await runCase('E-02 stale worker cannot ACK after expiry and reclaim', async (_t, fixture) => {
-    const { broker, context, seed, ackRows } = fixture;
-    const { claim, reclaim, ack } = outboxClaimFixture(fixture);
+  await t.test('E-02 stale worker cannot ACK after expiry and reclaim', async () => {
     const target = await seed('e02-claim-fence');
     const stale = await claim(target.path, 'worker-a', 1_000);
     assert.equal(await claimNext(broker, context, target.path, { workerId: 'worker-b', leaseMs: 30_000 }), null,

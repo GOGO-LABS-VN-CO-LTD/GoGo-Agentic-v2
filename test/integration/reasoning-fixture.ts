@@ -7,7 +7,7 @@ import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contra
 import type { PlanVersion } from '../../src/contracts/domain.ts';
 import type { Brain, Document, Source, ToolManifest } from '../../src/contracts/expansion.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
-import type { Organization, Product } from '../../src/contracts/scope.ts';
+import type { Product } from '../../src/contracts/scope.ts';
 import type { DockerLauncher } from '../../src/launcher/docker.ts';
 import type { ProviderSlots } from '../../src/launcher/slots.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
@@ -24,10 +24,9 @@ import { GoalOrder } from '../../src/temporal/store.ts';
 import { reduce } from '../../src/temporal/workflows/protocol.ts';
 import type { ReasoningAnchor, Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import { callback, critic, decisionAuthority, effectAuthority, epoch, evidence, grant, grantAuthority, hash,
-  model, owner as baseOwner, planAuthority, planningMetadata, session, tool, worker as baseWorker } from '../contracts/fixtures.ts';
+  model, organization, owner, planAuthority, planningMetadata, session, tool, worker } from '../contracts/fixtures.ts';
 import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import { fixtureDispatchCheck, provision, storeGrant } from './pg-fixture.ts';
-import type { fixtureIds } from './case-ids.ts';
 import { environmentId, fields, goalFor } from './temporal-fixture.ts';
 
 const early = '2026-01-01T00:00:00Z';
@@ -40,16 +39,11 @@ const access = { purpose: 'command', action: 'read' } as const;
 const digests = { effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash };
 export const proofText = (goalId: string) => `Stub evidence for ${goalId}`;
 
-export function reasoningContexts(scope: Product, ids?: ReturnType<typeof fixtureIds>) {
-  const owner = ids ? ids.subject(baseOwner) : baseOwner;
-  const worker = ids ? ids.subject(baseWorker) : baseWorker;
+export async function seedReasoningScope(admin: ConnectionPool, scope: Product) {
   const authenticate = createTrustedAdapter((role: 'owner' | 'worker') => role === 'owner'
     ? session(owner, scope, 'owner') : { ...session(worker, scope, 'service'), channel: 'worker' });
-  return { ownerContext: authenticate('owner'), workerContext: authenticate('worker') };
-}
-
-export async function seedReasoningScope(admin: ConnectionPool, scope: Product, ids?: ReturnType<typeof fixtureIds>) {
-  const { ownerContext, workerContext } = reasoningContexts(scope, ids);
+  const ownerContext = authenticate('owner');
+  const workerContext = authenticate('worker');
   const manifest: ToolManifest = { ...tool, workspace: scope, manifestId: pin.manifestId, manifestVersion: pin.manifestVersion,
     argumentSchemaVersion: pin.argumentSchemaVersion, approvalClass: 'read_only', destination: pin.destination,
     capability: { ...tool.capability, capabilityId: pin.capabilityId, purpose: pin.purpose,
@@ -60,7 +54,6 @@ export async function seedReasoningScope(admin: ConnectionPool, scope: Product, 
   const wrong: ToolManifest = { ...tool, workspace: scope, manifestId: 'g2-alternate-reader', approvalClass: 'read_only',
     capability: { ...tool.capability, resource: { kind: 'tool', resourceId: 'g2-alternate-reader', scope } } };
   await provision(admin, async sql => {
-    const organization: Organization = { version: scope.version, kind: scope.kind, organizationId: scope.organizationId };
     for (const parent of [organization, { ...organization, workspaceId: scope.workspaceId }, scope]) {
       await sql.query('INSERT INTO v2.scopes(root_kind,root_id,workspace,product) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING', scopeParts(parent));
     }
@@ -82,13 +75,11 @@ export async function seedReasoningScope(admin: ConnectionPool, scope: Product, 
 type FixtureScope = Awaited<ReturnType<typeof seedReasoningScope>>;
 
 export async function reasoningFixture(admin: ConnectionPool, broker: ConnectionBroker, bindings: FixtureScope, goalId: string,
-  { approved = false, wrongTool = false, critique = false, envelopeRevision = 2, startSequence, orderState, window = `${goalId}-window`, reconcileAdmission }: {
-    approved?: boolean; wrongTool?: boolean; critique?: boolean; envelopeRevision?: number; startSequence?: number; orderState?: Snapshot; window?: string;
+  { approved = false, wrongTool = false, critique = false, startSequence, orderState, window = `${goalId}-window`, reconcileAdmission }: {
+    approved?: boolean; wrongTool?: boolean; critique?: boolean; startSequence?: number; orderState?: Snapshot; window?: string;
     reconcileAdmission?: CommandAuthority['reconcileAdmission'];
   } = {}) {
   const { scope, ownerContext, workerContext } = bindings;
-  const owner = ownerContext.principal.subject;
-  const worker = workerContext.principal.subject;
   const path = { scope, goalId };
   const keys = [...goalKey(path)];
   const encryptionKey = randomBytes(32);
@@ -105,14 +96,14 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
   const route = ROUTES[role];
   const requested = { provider: route.provider, model: route.model, family: route.family };
   const manifest = critique ? bindings.challengerManifest : wrongTool ? bindings.wrong : bindings.manifest;
-  const planPath = { ...path, planId: `${goalId}-${critique ? 'critique' : approved ? 'approved' : 'preplan'}` };
+  const planPath = { ...path, planId: critique ? 'critique-launch-envelope' : approved ? 'approved-fixture' : 'preplan-fixture' };
   const taskPath = { ...planPath, taskId: 'read-proof' };
-  const modelGrant = { ...grant(worker, manifest.capability, goalId + '-tool', scope), grantor: owner, kind: 'direct' as const, expiresAt: future };
+  const modelGrant = { ...grant(worker, manifest.capability, goalId + '-tool', scope), kind: 'direct' as const, expiresAt: future };
   const base = planAuthority();
   const approvalGrant = { ...grant(owner, { ...base.plan.tasks[0]!.allowedActions[0]!.capability,
     capabilityId: base.plan.approvalCapabilityId, action: 'approve', purpose: 'owner-review', exportAllowed: false,
     resource: { ...planPath, kind: 'approval', resourceId: planPath.planId, taskId: null },
-  }, goalId + '-approve', scope), grantor: owner, kind: 'direct' as const, expiresAt: future };
+  }, goalId + '-approve', scope), kind: 'direct' as const, expiresAt: future };
   const grants = { ...grantAuthority([approvalGrant, modelGrant]), denyWatermark: 0, replayedDenyWatermark: 0 };
   const input = { scope, brain: brainId, ref };
   const baseArgs = LaunchArguments.parse({ role, snapshot: {
@@ -125,9 +116,9 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
       destination: manifest.destination, argumentSchemaVersion: manifest.argumentSchemaVersion } };
   const tasks = [{ ...base.plan.tasks[0]!, path: taskPath, repositoryId: repo, baseRevision: commit,
     allowedPaths: ['proof.txt'], allowedActions: [action], evidence: [ref] }];
-  const envelope: PlanVersion = { ...base.plan, path: planPath, requestedBy: owner, revision: envelopeRevision, pinnedModels: [requested, critic], evidence: [ref], tasks,
-    planning: planningMetadata({ requestedBy: owner, tasks, evidence: [ref] }, environmentId, requested) };
-  const callbackAt = (revision: number) => ({ ...callback({ ...base, plan: envelope, revision }, owner), callbackId: `${goalId}-callback`, expiresAt: future });
+  const envelope: PlanVersion = { ...base.plan, path: planPath, revision: 2, pinnedModels: [requested, critic], evidence: [ref], tasks,
+    planning: planningMetadata({ requestedBy: base.plan.requestedBy, tasks, evidence: [ref] }, environmentId, requested) };
+  const callbackAt = (revision: number) => ({ ...callback({ ...base, plan: envelope, revision }), callbackId: `${goalId}-callback`, expiresAt: future });
   const commands = new Commands(broker, {
     resolveDecision: (_context, _id, live) => Promise.resolve({
       ...decisionAuthority(live, callbackAt(live.revision)), grants, approvalId: goalId + '-decision',
@@ -169,7 +160,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
   const sequence = startSequence ?? (approved ? 5 : 2);
   const start: Command = { ...fields(path, 'start', sequence - 1), kind: 'goal_control',
     control: approved ? { kind: 'start_approved_reasoning' } : { kind: 'start_reasoning', question: 'What does the proof establish?' } } as const;
-  const create = { ...fields(path, 'create', 0), kind: 'create_goal', goal: { ...goalFor(path), owner } } as const;
+  const create = { ...fields(path, 'create', 0), kind: 'create_goal', goal: goalFor(path) } as const;
   const publish = { ...fields(path, 'plan', 1), kind: 'publish_plan', plan: envelope } as const;
   const approve = { ...fields(path, 'approve', 2), kind: 'record_decision', callback: callbackAt(2) } as const;
 

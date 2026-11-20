@@ -21,10 +21,9 @@ import { reconcileReasoning } from '../../src/reasoning/reconcile.ts';
 import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionBroker, ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { codexReply } from '../reasoning/codex-sample.ts';
-import { evidence } from '../contracts/fixtures.ts';
-import { closeWindow, openWindow, proofText, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
+import { evidence, gogo, productB } from '../contracts/fixtures.ts';
+import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
 import { fields } from './temporal-fixture.ts';
-import type { fixtureIds, IntegrationCaseRunner } from './case-ids.ts';
 
 function latch() {
   let open!: () => void;
@@ -107,34 +106,24 @@ export async function launcherEnvironment(t: TestContext) {
   return { home, root, slots };
 }
 
-type DatabaseCase = {
-  admin: ConnectionPool;
-  broker: ConnectionBroker;
-  gogo: Product;
-  productB: Product;
-  ids: ReturnType<typeof fixtureIds>;
-};
-
-function reasoningCase({ admin, broker, ids }: DatabaseCase) {
-  const bindings = new Map<string, ReturnType<typeof seedReasoningScope>>();
-  const caseFixture = async (scope: Product, goalId: string, options?: Parameters<typeof reasoningFixture>[4]) => {
-    const key = scopeKey(scope);
-    let seeded = bindings.get(key);
-    if (!seeded) {
-      seeded = seedReasoningScope(admin, scope, ids);
-      bindings.set(key, seeded);
-    }
-    return reasoningFixture(admin, broker, await seeded, ids.id(goalId), options);
+export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, broker: ConnectionBroker) {
+  const bindingsA = await seedReasoningScope(admin, gogo);
+  const bindingsB = await seedReasoningScope(admin, productB);
+  const caseFixture = async (t: TestContext, bindings: typeof bindingsA, goalId: string, options?: Parameters<typeof reasoningFixture>[4]) => {
+    const fixture = await reasoningFixture(admin, broker, bindings, goalId, options);
+    // Retire this stub's remaining claim after the assertions. A running claim blocks every Goal in the database.
+    t.after(() => withConnection(admin, async sql => {
+      await sql.query(`UPDATE v2.reasoning_segments SET status='reconciled'
+        WHERE (scope_id,goal_id)=($1,$2) AND status='running'`, fixture.keys);
+    }));
+    return fixture;
   };
   const openCaseWindow = async (t: TestContext, { scope, window }: { scope: Product; window: string }) => {
+    // The database excludes overlapping windows even across products.
     await openWindow(admin, scope, window);
     t.after(() => closeWindow(admin, scope, window));
   };
 
-  return { caseFixture, openCaseWindow };
-}
-
-export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCase>) {
   const turnFor = (anchor: Anchor, generation: number): Turn => ({
     trigger: anchor.cursor, generation, incidentId: randomUUID(),
   });
@@ -145,10 +134,8 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     hold: false, notice: null,
   });
 
-  await runCase('DisposedClaimCannotDeferFinishOrStartReplacement', async (t, database) => {
-    const { admin, broker, gogo } = database;
-    const { caseFixture, openCaseWindow } = reasoningCase(database);
-    const fixture = await caseFixture(gogo, 'r48-disposed-claim');
+  await t.test('DisposedClaimCannotDeferFinishOrStartReplacement', async t => {
+    const fixture = await caseFixture(t, bindingsA, 'r48-disposed-claim');
     const request = await fixture.begin();
     await openCaseWindow(t, fixture);
     const anchor = fixture.anchor();
@@ -189,11 +176,9 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     assert.deepEqual(await fixture.dbState(request.attempt.deliveryAttemptId), { start: undefined, statuses: [] });
   });
 
-  await runCase('ApprovedReasoningStartRejectsStaleTriggerAndGeneration', async (t, database) => {
-    const { admin, broker, gogo } = database;
-    const { caseFixture } = reasoningCase(database);
+  await t.test('ApprovedReasoningStartRejectsStaleTriggerAndGeneration', async t => {
     for (const stale of ['trigger', 'generation'] as const) {
-      const fixture = await caseFixture(gogo, `r48-approved-${stale}`, { approved: true });
+      const fixture = await caseFixture(t, bindingsA, `r48-approved-${stale}`, { approved: true });
       const request = await fixture.begin();
       await openWindow(admin, fixture.scope, fixture.window);
       try {
@@ -225,11 +210,9 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     }
   });
 
-  await runCase('LauncherFirstDiesBeforeAckControlDeliversSameId', async (t, database) => {
-    const { admin, gogo } = database;
-    const { caseFixture } = reasoningCase(database);
+  await t.test('LauncherFirstDiesBeforeAckControlDeliversSameId', async t => {
     for (const launcherFirst of [true, false]) {
-      const fixture = await caseFixture(gogo, launcherFirst ? 'r48-launcher-first' : 'r48-control-first');
+      const fixture = await caseFixture(t, bindingsA, launcherFirst ? 'r48-launcher-first' : 'r48-control-first');
       const request = await fixture.begin();
       const anchor = fixture.anchor();
       const turn = turnFor(anchor, 1);
@@ -271,10 +254,8 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     }
   });
 
-  await runCase('DuplicateRedriveAndOldHoldCannotRearmRecovery', async (t, database) => {
-    const { admin, gogo } = database;
-    const { caseFixture } = reasoningCase(database);
-    const fixture = await caseFixture(gogo, 'r48-old-hold');
+  await t.test('DuplicateRedriveAndOldHoldCannotRearmRecovery', async t => {
+    const fixture = await caseFixture(t, bindingsA, 'r48-old-hold');
     await fixture.execute(fixture.create);
     await fixture.project();
     const ref = fixture.anchor().ref;
@@ -298,10 +279,8 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     assert.deepEqual(rows.rows, [{ workflow_fenced: false, generation: 2 }]);
   });
 
-  await runCase('legacy block adoption preserves an already committed disposition and its Owner event ID', async (t, database) => {
-    const { admin, gogo } = database;
-    const { caseFixture } = reasoningCase(database);
-    const fixture = await caseFixture(gogo, 'r48-adopt-disposed');
+  await t.test('legacy block adoption preserves an already committed disposition and its Owner event ID', async t => {
+    const fixture = await caseFixture(t, bindingsA, 'r48-adopt-disposed');
     await fixture.execute(fixture.create);
     await fixture.project();
     const { ref, cursor } = fixture.anchor();
@@ -322,11 +301,9 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     assert.deepEqual(notices.rows, [{ event_id: original }]);
   });
 
-  await runCase('marked claim inspection seals late claimants and replays the sealed generation', async (t, database) => {
-    const { admin, gogo } = database;
-    const { caseFixture } = reasoningCase(database);
+  await t.test('marked claim inspection seals late claimants and replays the sealed generation', async t => {
     for (const claimFirst of [true, false]) {
-      const fixture = await caseFixture(gogo, 'r48-seal-' + String(claimFirst));
+      const fixture = await caseFixture(t, bindingsA, 'r48-seal-' + String(claimFirst));
       await fixture.begin();
       const anchor = fixture.anchor();
       const turn = turnFor(anchor, 1);
@@ -352,10 +329,8 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     }
   });
 
-  await runCase('StallSurvivesUsageCommitRace', async (t, database) => {
-    const { admin, gogo } = database;
-    const { caseFixture } = reasoningCase(database);
-    const fixture = await caseFixture(gogo, 'r48-stall-usage');
+  await t.test('StallSurvivesUsageCommitRace', async t => {
+    const fixture = await caseFixture(t, bindingsA, 'r48-stall-usage');
     await fixture.begin();
     const anchor = fixture.anchor();
     const turn = turnFor(anchor, 1);
@@ -376,10 +351,8 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     assert.deepEqual(notices.rows, [{ event_id: record.eventId }]);
   });
 
-  await runCase('Result-receipt replay projects the matching reasoning completion once', async (t, database) => {
-    const { admin, gogo } = database;
-    const { caseFixture } = reasoningCase(database);
-    const fixture = await caseFixture(gogo, 'r48-result-receipt');
+  await t.test('Result-receipt replay projects the matching reasoning completion once', async t => {
+    const fixture = await caseFixture(t, bindingsA, 'r48-result-receipt');
     await fixture.begin();
     const anchor = fixture.anchor();
     const turn = turnFor(anchor, 1);
@@ -397,10 +370,8 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     assert.deepEqual(rows.rows, [{ delivery_channel: 'events', control: 'reasoned' }]);
   });
 
-  await runCase('DueTimerMissingSourceParks', async (t, database) => {
-    const { admin, gogo } = database;
-    const { caseFixture } = reasoningCase(database);
-    const fixture = await caseFixture(gogo, 'r48-missing-timer-source');
+  await t.test('DueTimerMissingSourceParks', async t => {
+    const fixture = await caseFixture(t, bindingsA, 'r48-missing-timer-source');
     await fixture.begin();
     const input = fixture.anchor();
     const turn = turnFor(input, 1);
@@ -440,10 +411,8 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
   }
 
   for (const holdFirst of [true, false]) {
-    await runCase(holdFirst ? 'Goal hold wins the final start lock' : 'Durable start wins the Goal hold lock', async (t, database) => {
-      const { admin, broker, gogo } = database;
-      const { caseFixture, openCaseWindow } = reasoningCase(database);
-      const fixture = await caseFixture(gogo, holdFirst ? 'r48-hold-first' : 'r48-start-first');
+    await t.test(holdFirst ? 'Goal hold wins the final start lock' : 'Durable start wins the Goal hold lock', async t => {
+      const fixture = await caseFixture(t, bindingsA, holdFirst ? 'r48-hold-first' : 'r48-start-first');
       const request = await fixture.begin();
       await openCaseWindow(t, fixture);
       const anchor = fixture.anchor();
@@ -506,11 +475,9 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     });
   }
 
-  await runCase('R48-07 a live fence closes pre-plan dispatch before the database hold', async (t, database) => {
-    const { gogo } = database;
-    const { caseFixture, openCaseWindow } = reasoningCase(database);
+  await t.test('R48-07 a live fence closes pre-plan dispatch before the database hold', async t => {
     const { home, root, slots } = await launcherEnvironment(t);
-    const fixture = await caseFixture(gogo, 'preplan-live-fence');
+    const fixture = await caseFixture(t, bindingsA, 'preplan-live-fence');
     const turn = await fixture.begin();
     await openCaseWindow(t, fixture);
     fixture.snapshot.fence = true;
@@ -520,11 +487,9 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     assert.equal((await fixture.dbState(turn.attempt.deliveryAttemptId)).start, false);
   });
 
-  await runCase('R48-09 exhausted readback and late claims serialize in either order', async (t, database) => {
-    const { gogo } = database;
-    const { caseFixture } = reasoningCase(database);
+  await t.test('R48-09 exhausted readback and late claims serialize in either order', async t => {
     for (const queued of [false, true]) {
-      const fixture = await caseFixture(gogo, queued ? 'late-queued' : 'late-first');
+      const fixture = await caseFixture(t, bindingsA, queued ? 'late-queued' : 'late-first');
       await fixture.begin();
       const input = fixture.anchor();
       if (queued) {
@@ -549,11 +514,9 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     }
   });
 
-  await runCase('G2-02 pre-plan Owner turn uses the physical start fence without opening plan admission', async (t, database) => {
-    const { admin, gogo } = database;
-    const { caseFixture, openCaseWindow } = reasoningCase(database);
+  await t.test('G2-02 pre-plan Owner turn uses the physical start fence without opening plan admission', async t => {
     const { home, root, slots } = await launcherEnvironment(t);
-    const fixture = await caseFixture(gogo, 'g2-preplan');
+    const fixture = await caseFixture(t, bindingsA, 'g2-preplan');
     const turn = await fixture.begin();
     await openCaseWindow(t, fixture);
     const loaded = await fixture.store.load(fixture.path, fixture.sequence, false);
@@ -571,10 +534,8 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     assert.deepEqual(head.rows, [{ plan_id: null, admission_open: false }]);
   });
 
-  await runCase('G2-04 an accepted answer reauthorizes after stop and resume and keeps its trigger', async (t, database) => {
-    const { admin, gogo } = database;
-    const { caseFixture } = reasoningCase(database);
-    const fixture = await caseFixture(gogo, 'g2-answer', { approved: true });
+  await t.test('G2-04 an accepted answer reauthorizes after stop and resume and keeps its trigger', async t => {
+    const fixture = await caseFixture(t, bindingsA, 'g2-answer', { approved: true });
     await fixture.begin();
     assert.equal((await fixture.order.claim(fixture.anchor())).status, 'ready');
     const wait = { kind: 'question', reference: evidence, epoch: 5, deadline: new Date(Date.now() + 60_000).toISOString() } as const;
@@ -599,11 +560,9 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     await fixture.order.defer(claimed);
   });
 
-  await runCase('G2-05 projected usage preserves the approved trigger and stop supersedes it', async (t, database) => {
-    const { gogo } = database;
-    const { caseFixture, openCaseWindow } = reasoningCase(database);
+  await t.test('G2-05 projected usage preserves the approved trigger and stop supersedes it', async t => {
     const { home, root, slots } = await launcherEnvironment(t);
-    const fixture = await caseFixture(gogo, 'g2-usage', { approved: true });
+    const fixture = await caseFixture(t, bindingsA, 'g2-usage', { approved: true });
     const turn = await fixture.begin();
     await openCaseWindow(t, fixture);
     const trigger = fixture.anchor().cursor;
@@ -619,7 +578,7 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     const { launcher } = launcherFixture(home, () => Promise.resolve(0));
     assert.equal(await fixture.run(await fixture.runtime(launcher, slots, root), claimed), 'complete');
 
-    const stopped = await caseFixture(gogo, 'g2-stop', { approved: true });
+    const stopped = await caseFixture(t, bindingsA, 'g2-stop', { approved: true });
     await stopped.begin();
     const stoppedTrigger = stopped.anchor().cursor;
     await stopped.execute({ ...fields(stopped.path, 'stop', stoppedTrigger.sequence), kind: 'goal_control', control: { kind: 'stop' } });
@@ -627,11 +586,9 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     assert.equal((await stopped.order.claim({ ...stopped.anchor(), trigger: stoppedTrigger })).status, 'superseded');
   });
 
-  await runCase('G2-07 another approved and enabled read tool cannot start the CLI launcher', async (t, database) => {
-    const { admin, gogo } = database;
-    const { caseFixture, openCaseWindow } = reasoningCase(database);
+  await t.test('G2-07 another approved and enabled read tool cannot start the CLI launcher', async t => {
     const { home, root, slots } = await launcherEnvironment(t);
-    const fixture = await caseFixture(gogo, 'g2-tool', { approved: true, wrongTool: true });
+    const fixture = await caseFixture(t, bindingsA, 'g2-tool', { approved: true, wrongTool: true });
     const turn = await fixture.begin();
     await openCaseWindow(t, fixture);
     const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0));
@@ -645,11 +602,9 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     assert.deepEqual(segments.rows, [{ status: 'queued' }]);
   });
 
-  await runCase('marked reasoning defers a V1-held slot without spending a provider attempt', async (t, database) => {
-    const { admin, gogo } = database;
-    const { caseFixture } = reasoningCase(database);
+  await t.test('marked reasoning defers a V1-held slot without spending a provider attempt', async t => {
     const { home, root, slots } = await launcherEnvironment(t);
-    const fixture = await caseFixture(gogo, 'r48-v1-reserve');
+    const fixture = await caseFixture(t, bindingsA, 'r48-v1-reserve');
     const request = await fixture.begin();
     const anchor = fixture.anchor();
     const turn = turnFor(anchor, 1);
@@ -664,11 +619,9 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     assert.deepEqual(rows.rows, [{ delivery_channel: 'reasoning-notice', code: 'v1_reserved' }]);
   });
 
-  await runCase('G2-09 unavailable CLI stays queued and an unacknowledged notice is redelivered with its original ID', async (t, database) => {
-    const { admin, gogo } = database;
-    const { caseFixture, openCaseWindow } = reasoningCase(database);
+  await t.test('G2-09 unavailable CLI stays queued and an unacknowledged notice is redelivered with its original ID', async t => {
     const { home, root, slots } = await launcherEnvironment(t);
-    const fixture = await caseFixture(gogo, 'g2-unavailable', { approved: true });
+    const fixture = await caseFixture(t, bindingsA, 'g2-unavailable', { approved: true });
     const turn = await fixture.begin();
     await openCaseWindow(t, fixture);
     const notifications: string[] = [];
@@ -715,11 +668,9 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     assert.deepEqual(await fixture.dbState(replacement.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
   });
 
-  await runCase('R49-07 a legacy refusal fences its approved replacement and redelivers one reconciliation notice', async (t, database) => {
-    const { admin, gogo } = database;
-    const { caseFixture, openCaseWindow } = reasoningCase(database);
+  await t.test('R49-07 a legacy refusal fences its approved replacement and redelivers one reconciliation notice', async t => {
     const { home, root, slots } = await launcherEnvironment(t);
-    const fixture = await caseFixture(gogo, 'r49-legacy-refusal', { approved: true });
+    const fixture = await caseFixture(t, bindingsA, 'r49-legacy-refusal', { approved: true });
     const turn = await fixture.begin();
     await openCaseWindow(t, fixture);
     // Persist the encrypted readback in its historical form, before entrypoint refusal proofs existed.
@@ -762,13 +713,11 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     assert.equal(launched.length, 1);
   });
 
-  await runCase('G2-06 Product B registers while GoGo holds the database claim and gets the same provider next', async (t, database) => {
-    const { admin, gogo, productB } = database;
-    const { caseFixture, openCaseWindow } = reasoningCase(database);
+  await t.test('G2-06 Product B registers while GoGo holds the database claim and gets the same provider next', async t => {
     const { home, root, slots } = await launcherEnvironment(t);
-    const first = await caseFixture(gogo, 'g2-gogo-first', { approved: true });
-    const second = await caseFixture(gogo, 'g2-gogo-second', { approved: true, window: first.window });
-    const other = await caseFixture(productB, 'g2-product-b', { approved: true });
+    const first = await caseFixture(t, bindingsA, 'g2-gogo-first', { approved: true });
+    const second = await caseFixture(t, bindingsA, 'g2-gogo-second', { approved: true, window: first.window });
+    const other = await caseFixture(t, bindingsB, 'g2-product-b', { approved: true });
     await first.begin();
     await second.begin();
     const bTurn = await other.begin();
@@ -805,16 +754,14 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     assert.equal(await second.run(await second.runtime(launcher, slots, root), { ...second.anchor(), trigger: aTrigger }), 'queued');
     assert.equal(await other.run(await other.runtime(launcher, slots, root), { ...other.anchor(), trigger: bTrigger }), 'complete');
     assert.deepEqual(await other.dbState(bTurn.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
-    assert.deepEqual(launched, [proofText(first.path.goalId), proofText(other.path.goalId)]);
+    assert.deepEqual(launched, ['Stub evidence for g2-gogo-first', 'Stub evidence for g2-product-b']);
     assert.equal(slots.read('codex'), null);
     assert.deepEqual(await readdir(root), []);
   });
 
-  await runCase('G2-08 uncertain execution keeps both its reservation and the reconciliation claim', async (t, database) => {
-    const { admin, gogo } = database;
-    const { caseFixture, openCaseWindow } = reasoningCase(database);
+  await t.test('G2-08 uncertain execution keeps both its reservation and the reconciliation claim', async t => {
     const { home, root, slots } = await launcherEnvironment(t);
-    const fixture = await caseFixture(gogo, 'g2-uncertain', { approved: true });
+    const fixture = await caseFixture(t, bindingsA, 'g2-uncertain', { approved: true });
     const turn = await fixture.begin();
     await openCaseWindow(t, fixture);
     const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0), { omitReceipt: true });
@@ -834,11 +781,9 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     assert.deepEqual(retained.rows, [{ calls: 1, status: 'running' }]);
   });
 
-  await runCase('G2-08 start rechecks the invocation window on database time and retains the count', async (t, database) => {
-    const { admin, gogo } = database;
-    const { caseFixture, openCaseWindow } = reasoningCase(database);
+  await t.test('G2-08 start rechecks the invocation window on database time and retains the count', async t => {
     const { home, root, slots } = await launcherEnvironment(t);
-    const fixture = await caseFixture(gogo, 'g2-expiry', { approved: true });
+    const fixture = await caseFixture(t, bindingsA, 'g2-expiry', { approved: true });
     const turn = await fixture.begin();
     const { window } = fixture;
     await openCaseWindow(t, fixture);
@@ -860,11 +805,9 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
     assert.deepEqual(windowState.rows, [{ calls: 1 }]);
   });
 
-  await runCase('G2-14 a concurrent window closure waits for the physical start transaction', async (t, database) => {
-    const { admin, gogo } = database;
-    const { caseFixture, openCaseWindow } = reasoningCase(database);
+  await t.test('G2-14 a concurrent window closure waits for the physical start transaction', async t => {
     const { home, root, slots } = await launcherEnvironment(t);
-    const fixture = await caseFixture(gogo, 'g2-window-lock');
+    const fixture = await caseFixture(t, bindingsA, 'g2-window-lock');
     const turn = await fixture.begin();
     await openCaseWindow(t, fixture);
     const authorize = fixture.store.authorizeStart.bind(fixture.store);
@@ -894,11 +837,9 @@ export async function g2DatabaseCases(runCase: IntegrationCaseRunner<DatabaseCas
   });
 
   for (const change of ['revoked','expired'] as const) {
-    await runCase(`G2-12 ${change} evidence denies output but permits receipt settlement and #43 readback`, async (t, database) => {
-      const { admin, broker, gogo } = database;
-      const { caseFixture, openCaseWindow } = reasoningCase(database);
+    await t.test(`G2-12 ${change} evidence denies output but permits receipt settlement and #43 readback`, async t => {
       const { home, root, slots } = await launcherEnvironment(t);
-      const fixture = await caseFixture(gogo, 'g2-readback-' + change);
+      const fixture = await caseFixture(t, bindingsA, 'g2-readback-' + change);
       const turn = await fixture.begin();
       await openCaseWindow(t, fixture);
       const observe = fixture.store.observe.bind(fixture.store);

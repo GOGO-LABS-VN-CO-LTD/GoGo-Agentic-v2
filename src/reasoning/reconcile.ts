@@ -1,7 +1,7 @@
 import type { EvidenceRef, GoalPath } from '../contracts/scope.ts';
 import type { Effects } from '../persistence/effects.ts';
 import type { ReasoningStore, TurnRequest } from './store.ts';
-import { settlement } from './receipt.ts';
+import { hasTerminalReceipt, settlement } from './receipt.ts';
 
 // Readback is the existing #43 reconciliation path. An independently verified
 // stop alone cannot prove that an already started provider call was absent.
@@ -14,10 +14,10 @@ export async function reconcileReasoning(effects: Effects, store: ReasoningStore
   // Settlement is independent of the dispatch acknowledgement. Write it before
   // making the attempt terminal so a crash can resume with the ledger intact.
   await store.settleAfterReadback(path, settlement(turn.invocation, observed?.receipt ?? (!started ? {
-    raw: { source: 'unavailable', reason: 'unavailable' }, served: null, providerRequestId: null,
+    raw: { source: 'unavailable', reason: 'unavailable' }, servedSource: null, served: null, providerRequestId: null,
   } : undefined), observed?.succeeded ?? false));
   return effects.reconcile(store.context, turn.attempt, attempt => {
-    if (observed && observed.receipt.raw.source !== 'unavailable') {
+    if (observed && hasTerminalReceipt(observed.receipt)) {
       return Promise.resolve({ kind: 'single_match', receipt: { evidenceId: attempt.deliveryAttemptId,
         revision: attempt.sequence, digest: observed.observationDigest } });
     }

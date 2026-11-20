@@ -1,3 +1,4 @@
+import { codexReply, codexSample } from './codex-sample.ts';
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
@@ -36,12 +37,10 @@ if (process.argv.includes('--hold')) {
     if (first && typeof first === 'object' && 'ref' in first) {
       const model = process.argv[process.argv.indexOf('--model') + 1];
       assert.ok(model && model.startsWith('gpt-'));
-      console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({
+      process.stdout.write(codexReply({
         kind: 'proposal', summary: 'Stub proposal', citations: [first.ref],
-        claims: [{ kind: 'verified_fact', citation: first.ref, statement: tenant, start: 0, end: Buffer.byteLength(tenant) }],
-      }) } }));
-      console.log(JSON.stringify({ type: 'turn.completed', model, request_id: 'docker-stub-receipt',
-        usage: { input_tokens: 12, output_tokens: 3 } }));
-    } else console.log('stub-complete');
+        claims: [{ kind: 'verified_fact', citation: first.ref, statement: tenant, quote: tenant }],
+      }));
+    } else process.stdout.write(codexSample);
   } finally { server.close(); }
 }

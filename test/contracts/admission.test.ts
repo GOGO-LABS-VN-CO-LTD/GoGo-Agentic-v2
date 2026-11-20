@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { recordOwnerDecision, requireCallback, requireEffect, validateReasoningOutput } from '../../src/contracts/admission.ts';
+import { normalizeCliUsage } from '../../src/contracts/usage.ts';
 import { approvalDigest, planDigest } from '../../src/contracts/digests.ts';
 import { createTrustedAdapter, requireContext, requireDelegation, requireGrant } from '../../src/contracts/identity.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
@@ -188,12 +189,42 @@ await test('A5 critique uses actual served family and only the objector closes a
   const finding = findingFor(live);
   const input = { version: 1, path: planPath, planDigest: finding.planDigest, reviewer, servedModel: critic, disciplines: ['qa'], findings: [finding] };
   const objector = authenticate('reviewer');
-  const valid = validateCritique(objector, input, live, model, critic, [evidence]);
+  const raw = [{ source: 'codex_turn_completed', eventId: 'turn', usage: {} }];
+  const units = normalizeCliUsage(raw);
+  const historical = { version: 1, kind: 'settlement', invocation: {
+    version: 1, invocationId: 'inv', scope: gogo, costCenterId: 'gogo', brainId: null, issueId: null,
+    work: { kind: 'planning', goalId: planPath.goalId, planningWorkId: 'draft' }, agentRole: 'author', phase: 'plan',
+    traceId: 'trace', correlationId: 'corr', requested: model, route: 'codex_cli', billingAccountId: 'account', reservedAt: start,
+  }, recordId: 'settled', recordedAt: now, outcome: 'succeeded', served: model, servedSource: 'provider_reported',
+  providerRequestId: null, raw, units, cost: { kind: 'cli_without_bill' } };
+  const author = { ...historical, invocation: { ...historical.invocation, route: 'api' },
+    raw: [{ source: 'provider', eventId: 'api-turn', sourceVersion: 'v1', usage: {} }] };
+  const reviewerEvidence = { served: critic, servedSource: 'provider_reported', providerRequestId: null,
+    raw: { source: 'claude_result', eventId: 'claude-turn', usage: {} } };
+  const valid = validateCritique(objector, input, live, author, reviewerEvidence, [evidence]);
   assert.deepEqual(valid, input);
-  assert.deepEqual(independentCritiqueFamilies(model, [valid, valid]), [critic.family]);
-  assert.throws(() => validateCritique(objector, input, live, { ...model, family: critic.family }, critic, [evidence]), /invalid_or_dependent_critique/);
-  assert.throws(() => validateCritique(objector, { ...input, servedModel: model }, live, model, critic, [evidence]), /invalid_or_dependent_critique/);
-  assert.throws(() => validateCritique(objector, input, live, model, critic, []), /invalid_or_dependent_critique/);
+  const validated = { critique: valid, reviewerEvidence };
+  assert.deepEqual(independentCritiqueFamilies(author, [validated, validated]), [critic.family]);
+  assert.throws(() => validateCritique(objector, input, live, { ...author, served: { ...model, family: critic.family } }, reviewerEvidence, [evidence]), /invalid_or_dependent_critique/);
+  assert.throws(() => validateCritique(objector, { ...input, servedModel: model }, live, author, reviewerEvidence, [evidence]), /invalid_or_dependent_critique/);
+  assert.throws(() => validateCritique(objector, input, live, author, reviewerEvidence, []), /invalid_or_dependent_critique/);
+  // R49-06: exercise the old ledger row in either seat, including the family-counting shortcut.
+  for (const invalid of [historical, { servedSource: 'provider_reported', served: model },
+    { ...author, raw: historical.raw }, { ...reviewerEvidence, served: model }]) {
+    assert.throws(() => validateCritique(objector, input, live, invalid, reviewerEvidence, [evidence]), /invalid_or_dependent_critique/);
+    assert.deepEqual(independentCritiqueFamilies(invalid, [validated]), []);
+  }
+  const reversed = { ...input, servedModel: model, findings: [{ ...finding, servedModel: model }] };
+  assert.deepEqual(validateCritique(objector, reversed, live, reviewerEvidence, author, [evidence]), reversed);
+  assert.throws(() => validateCritique(objector, reversed, live, reviewerEvidence, historical, [evidence]), /invalid_or_dependent_critique/);
+  assert.deepEqual(independentCritiqueFamilies(reviewerEvidence, [{ critique: { ...valid, servedModel: model }, reviewerEvidence: historical }]), []);
+  for (const source of ['attested_requested', null, undefined]) {
+    const unverified = { ...author, servedSource: source };
+    assert.deepEqual(independentCritiqueFamilies(unverified, [validated]), []);
+    assert.deepEqual(independentCritiqueFamilies(author, [{ critique: valid, reviewerEvidence: { ...reviewerEvidence, servedSource: source } }]), []);
+    assert.throws(() => validateCritique(objector, input, live, unverified, reviewerEvidence, [evidence]), /invalid_or_dependent_critique/);
+    assert.throws(() => validateCritique(objector, input, live, author, { ...reviewerEvidence, servedSource: source }, [evidence]), /invalid_or_dependent_critique/);
+  }
   const verifying = { ...finding, state: 'verifying' };
   const verified = { version: 1, findingId: finding.findingId, planDigest: finding.planDigest,
     verifiedBy: reviewer, result: 'pass', evidence, exactRevision: 'after' };

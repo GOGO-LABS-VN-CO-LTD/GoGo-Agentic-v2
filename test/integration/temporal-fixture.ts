@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { Goal, PlanVersion } from '../../src/contracts/domain.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
@@ -12,6 +13,17 @@ import { provision, storeGrant } from './pg-fixture.ts';
 export const environmentId = 'dev-temporal-fixture';
 export const namespace = 'gogo-v2-fixture';
 export const markers = ['PROMPT-canary:::9911', 'CLI-canary:::9922', 'PERSONAL-canary:::9933', 'COMPANY-canary:::9944'];
+export function scanHistory(value: unknown, forbidden = markers, visited = new Set<object>()): void {
+  if (typeof value === 'string') {
+    for (const marker of forbidden) assert.ok(!value.includes(marker), 'content canary in Temporal history');
+  } else if (value instanceof Uint8Array) {
+    scanHistory(Buffer.from(value).toString('utf8'), forbidden, visited);
+  } else if (value && typeof value === 'object' && !visited.has(value)) {
+    visited.add(value);
+    for (const part of Object.values(value)) scanHistory(part, forbidden, visited);
+  }
+}
+
 export const authenticate = createTrustedAdapter((name: 'owner' | 'worker') =>
   name === 'owner' ? session(owner, gogo, 'owner') : { ...session(worker, gogo, 'service'), channel: 'worker', sessionId: 'worker-session' });
 export const ownerContext = authenticate('owner');

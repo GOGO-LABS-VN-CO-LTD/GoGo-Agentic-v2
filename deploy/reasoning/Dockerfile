@@ -7,6 +7,7 @@ USER 10001:10001
 ENTRYPOINT ["node", "--disable-warning=ExperimentalWarning", "--experimental-strip-types", "/opt/agent/container-entry.ts"]
 
 FROM egress AS agent
+LABEL gogo.v2.pre-turn-auth="v1"
 ARG CODEX_CLI
 ARG CLAUDE_CLI
 USER root
@@ -22,5 +23,6 @@ ENTRYPOINT ["/sbin/tini", "--", "node", "--disable-warning=ExperimentalWarning",
 
 FROM egress AS stub
 COPY src/launcher/egress.ts src/launcher/pins.ts /src/launcher/
-COPY test/reasoning/stub-agent.ts /test/reasoning/
+COPY test/fixtures/codex-0.167.2-exec-json-sample.jsonl /test/fixtures/
+COPY test/reasoning/stub-agent.ts test/reasoning/codex-sample.ts /test/reasoning/
 ENTRYPOINT ["node", "--disable-warning=ExperimentalWarning", "--experimental-strip-types", "/test/reasoning/stub-agent.ts"]

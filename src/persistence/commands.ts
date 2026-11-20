@@ -22,6 +22,7 @@ import type { ConnectionBroker, Sql } from './postgres.ts';
 import { readArtifact } from './brain.ts';
 import type { ArtifactDecryptor } from './brain.ts';
 import { appendUsage } from './usage.ts';
+import { LaunchFailure } from '../contracts/cli.ts';
 import { UsageLedgerRecordSchema } from '../contracts/usage.ts';
 
 type ReplanAuthority = z.infer<typeof ReplanAuthoritySchema>;
@@ -37,7 +38,7 @@ export const CommandSchema = z.discriminatedUnion('kind', [
     inputDigest: digest, servedIdentity: ModelIdentitySchema, output: ReasoningOutputSchema }),
   z.strictObject({ ...commandFields, kind: z.literal('goal_control'), control: z.union([OwnerControlSchema, WorkerControlSchema]) }),
   z.strictObject({ ...commandFields, kind: z.literal('reasoning_notice'), sequence: revision, attempt: id,
-    provider: z.enum(['codex','claude']), code: id }),
+    provider: z.enum(['codex','claude']), code: id, failure: LaunchFailure.optional() }),
   z.strictObject({ ...commandFields, kind: z.literal('append_usage'), record: UsageLedgerRecordSchema }),
 ]);
 export type Command = z.infer<typeof CommandSchema>;
@@ -171,7 +172,7 @@ export class Commands {
   }
 
   recordReasoningNotice(context: TenantContext, path: GoalPath, fields: {
-    sequence: number; attempt: string; provider: 'codex' | 'claude'; code: string;
+    sequence: number; attempt: string; provider: 'codex' | 'claude'; code: string; failure?: LaunchFailure;
   }) {
     requireContext(context, path.scope, context.scopeEpoch);
     return this.broker.run(context, { purpose: 'command', action: 'read' }, async sql => {
@@ -439,11 +440,11 @@ export class Commands {
       }
       case 'reasoning_notice': {
         if (context.channel !== 'worker') return deny('workflow_worker_required');
-        await sql.query(`INSERT INTO v2.reasoning_notices (scope_id,goal_id,sequence,attempt,provider,code,event_id)
-          VALUES ($1,$2,$3,$4,$5,$6,$7)
+        await sql.query(`INSERT INTO v2.reasoning_notices (scope_id,goal_id,sequence,attempt,provider,code,event_id,failure)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
           ON CONFLICT (scope_id,goal_id,sequence,attempt,code) DO UPDATE SET event_id=excluded.event_id
           WHERE v2.reasoning_notices.event_id IS NULL`,
-        [...keys, command.sequence, command.attempt, command.provider, command.code, command.eventId]);
+        [...keys, command.sequence, command.attempt, command.provider, command.code, command.eventId, command.failure ?? null]);
         return { ...state, kind: 'goal_phase', reference: reference(command.eventId, command) };
       }
       case 'append_usage':

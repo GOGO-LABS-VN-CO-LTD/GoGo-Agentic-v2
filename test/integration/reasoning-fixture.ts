@@ -145,8 +145,8 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     }
   };
   const sequence = approved ? 5 : 2;
-  const start = { ...fields(path, 'start', sequence - 1), kind: 'goal_control',
-    control: { kind: approved ? 'start_approved_reasoning' : 'start_reasoning' } } as const;
+  const start: Command = { ...fields(path, 'start', sequence - 1), kind: 'goal_control',
+    control: approved ? { kind: 'start_approved_reasoning' } : { kind: 'start_reasoning', question: 'What does the proof establish?' } } as const;
   const create = { ...fields(path, 'create', 0), kind: 'create_goal', goal: goalFor(path) } as const;
 
   await provision(admin, async sql => {

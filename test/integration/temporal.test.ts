@@ -9,6 +9,7 @@ import type { TestContext } from 'node:test';
 import type { GoalPath } from '../../src/contracts/scope.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import type { WorkflowHandle } from '@temporalio/client';
+import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { goalKey, workflowKey } from '../../src/persistence/commands.ts';
 import { postgresPool, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
@@ -16,7 +17,7 @@ import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { STATE_QUERY, WAKE_SIGNAL, reduce } from '../../src/temporal/workflows/protocol.ts';
 import { gogo, evidence } from '../contracts/fixtures.ts';
 import {
-  approvalPath, dependencies, environmentId, fields, fixtureCallback, fixturePlan, goalFor, markers, namespace,
+  approvalPath, dependencies, environmentId, fields, fixtureCallback, fixturePlan, goalFor, markers, namespace, scanHistory,
   ownerContext, pathFor, question, seedFixture, workerContext,
 } from './temporal-fixture.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
@@ -72,17 +73,6 @@ async function eventually<T>(signal: AbortSignal, description: string, read: () 
     await delay(100, undefined, { signal });
   }
   return assert.fail('Timed out waiting for ' + description);
-}
-
-function scanHistory(value: unknown, visited = new Set<object>()): void {
-  if (typeof value === 'string') {
-    for (const marker of markers) assert.ok(!value.includes(marker), 'content canary in Temporal history');
-  } else if (value instanceof Uint8Array) {
-    scanHistory(Buffer.from(value).toString('utf8'), visited);
-  } else if (value && typeof value === 'object' && !visited.has(value)) {
-    visited.add(value);
-    for (const part of Object.values(value)) scanHistory(part, visited);
-  }
 }
 
 void test('Temporal 1.32.2 and PostgreSQL durable Goal lifecycle', {
@@ -293,12 +283,36 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     await restart.kill('SIGTERM');
   });
 
+  await t.test('R49-08 resumed and answered Temporal activities recover the original question from PostgreSQL', async st => {
+    const path = pathFor('resume-question');
+    const wording = 'Which README passage establishes the second condition?';
+    const digest = canonicalDigest(wording);
+    const worker = process(st, 'fixture-b', 'resume-question');
+    await worker.wait('ready');
+    await create(path);
+    await control(path, 'start', 1, { kind: 'start_reasoning', question: wording });
+    await worker.wait('start_reasoning/' + digest);
+    await control(path, 'pause', 2, { kind: 'stop' });
+    await stateAt(handle(path), s => s.phase === 'paused');
+    await control(path, 'ignored', 3, { kind: 'start_reasoning', question: 'This start was issued while paused.' });
+    await stateAt(handle(path), s => s.phase === 'paused' && s.cursor.sequence === 4);
+    await control(path, 'resume', 4, { kind: 'resume', evidence });
+    const waiting = await stateAt(handle(path), s => s.phase === 'waiting_input');
+    assert.ok(worker.messages.includes('resume/' + digest));
+    assert.equal(waiting.wait?.epoch, 5);
+    await control(path, 'answer', 6, { kind: 'answer', wait: { ...question, revision: 5 }, epoch: 5, answer: evidence });
+    await stateAt(handle(path), s => s.phase === 'planning');
+    assert.ok(worker.messages.includes('answer/' + digest));
+    scanHistory(await handle(path).fetchHistory(), [...markers, wording]);
+    await worker.kill('SIGTERM');
+  });
+
   await t.test('Raw provider, CLI, Personal and Company canaries never enter recorded history', async st => {
     const path = pathFor('canaries');
     const worker = process(st, 'fixture-b', 'raw-error');
     await worker.wait('ready');
     await create(path);
-    await control(path, 'start', 1, { kind: 'start_reasoning' });
+    await control(path, 'start', 1, { kind: 'start_reasoning', question: markers.join(' ') });
     await stateAt(handle(path), s => s.phase === 'paused');
     const history = await handle(path).fetchHistory();
     scanHistory(history);

@@ -5,12 +5,13 @@ import {
   GoalStateSchema, HandoffSchema, HandoffStateSchema, LeaseStateSchema, ReplanDecisionSchema, TaskStateSchema,
 } from './domain.ts';
 import type { Finding, Handoff, ReplanDecision } from './domain.ts';
+import { providerVerifiedModel } from './cli.ts';
 import { PlanAuthoritySchema, requireLivePlan } from './admission.ts';
 import { canonicalDigest, planDigest } from './digests.ts';
 import { CapabilitySchema, GrantRefSchema } from './expansion.ts';
 import { GrantAuthoritySchema, requireGrant } from './identity.ts';
 import type { TenantContext } from './identity.ts';
-import { deny, EvidenceRefSchema, id, ModelIdentitySchema, revision, samePlan, sameSubject, SubjectSchema, version } from './scope.ts';
+import { deny, EvidenceRefSchema, id, revision, samePlan, sameSubject, SubjectSchema, version } from './scope.ts';
 
 function rules<T extends string>(schema: z.ZodType<T>, edges: Record<T, readonly T[]>) {
   return (current: unknown, next: unknown): T => {
@@ -134,11 +135,11 @@ export function validateCritique(
 ): z.infer<typeof CritiqueSchema> {
   const live = PlanAuthoritySchema.parse(liveInput);
   const plan = requireLivePlan(context, live);
-  const authorServed = ModelIdentitySchema.parse(authorServedInput);
-  const reviewerServed = ModelIdentitySchema.parse(reviewerServedInput);
+  const authorServed = providerVerifiedModel(authorServedInput);
+  const reviewerServed = providerVerifiedModel(reviewerServedInput);
   const critique = CritiqueSchema.parse(input);
   const allowed = new Set(z.array(EvidenceRefSchema).max(512).parse(evidenceInput).map(canonicalDigest));
-  if (authorServed.family === reviewerServed.family || !sameSubject(critique.reviewer, context.principal.subject)
+  if (!authorServed || !reviewerServed || authorServed.family === reviewerServed.family || !sameSubject(critique.reviewer, context.principal.subject)
       || canonicalDigest(reviewerServed) !== canonicalDigest(critique.servedModel)
       || ![authorServed, reviewerServed].every(served =>
         plan.pinnedModels.some(pinned => canonicalDigest(pinned) === canonicalDigest(served)))
@@ -153,8 +154,18 @@ export function validateCritique(
   return critique;
 }
 
-export function independentCritiqueFamilies(author: z.infer<typeof ModelIdentitySchema>, validated: readonly z.infer<typeof CritiqueSchema>[]): string[] {
-  return [...new Set(validated.map(critique => critique.servedModel.family).filter(family => family !== author.family))];
+export function independentCritiqueFamilies(authorEvidence: unknown,
+  validated: readonly { critique: z.infer<typeof CritiqueSchema>; reviewerEvidence: unknown }[]): string[] {
+  const author = providerVerifiedModel(authorEvidence);
+  if (!author) return [];
+  const families = new Set<string>();
+  for (const { critique, reviewerEvidence } of validated) {
+    const reviewer = providerVerifiedModel(reviewerEvidence);
+    if (reviewer && reviewer.family !== author.family && canonicalDigest(reviewer) === canonicalDigest(critique.servedModel)) {
+      families.add(reviewer.family);
+    }
+  }
+  return [...families];
 }
 
 const FindingVerificationSchema = z.strictObject({

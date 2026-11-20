@@ -153,7 +153,7 @@ void test('P2 a measurable DoD binds a trusted command, receipt, AC, owner and e
   const f = await prepared();
   const { candidate } = await f.assemble();
   const task = candidate.plan.tasks.find(task => task.repositoryId === backend)!;
-  const bound = candidate.plan.planning!.checks.find(check => check.taskId === task.path.taskId)!.bindings[0]!;
+  const bound = candidate.plan.planning.checks.find(check => check.taskId === task.path.taskId)!.bindings[0]!;
   assert.deepEqual(bound, { dodId: task.dod[0]!.dodId, commandId: task.commands[1]!.commandId, owner,
     environmentId: 'dev-test', acceptance: [{ assertionId: `#9:${backend} / 1.01`, evidence: f.authority.evidence[1]!.ref }] });
   assert.equal(task.dod[0]!.verificationCheckId, 'presence-receipt');
@@ -180,7 +180,7 @@ void test('P2 a measurable DoD binds a trusted command, receipt, AC, owner and e
 void test('P3 GoGo BE produces the compatible contract before CMS and Mobile consume it', async () => {
   const f = await prepared();
   const { candidate } = await f.assemble();
-  const [contract] = candidate.plan.planning!.contracts;
+  const [contract] = candidate.plan.planning.contracts;
   assert.deepEqual(contract, { contractId, version: 'v1', producer: 'task-1', consumers: ['cms', 'mobile'],
     evidence: f.authority.evidence.slice(2).map(item => item.ref) });
   assert.deepEqual(candidate.plan.tasks.map(task => [task.path.taskId, task.dependencies]), [
@@ -206,7 +206,7 @@ void test('P4 immutable alternatives and canonical ordering bind scope, cost, qu
   const before = await f.assemble();
   const { candidate, alternatives } = before;
   const [option] = alternatives;
-  assert.deepEqual(candidate.plan.planning!.alternatives, [{
+  assert.deepEqual(candidate.plan.planning.alternatives, [{
     planId: 'slower-plan', revision: 1, digest: option!.digest,
     estimate: { minutes: 35, costMicrodollars: 2500 }, reason: f.reply.alternatives[0]!.reason,
   }]);
@@ -229,9 +229,9 @@ void test('P4 immutable alternatives and canonical ordering bind scope, cost, qu
   assert.notEqual((await f.assemble(permuted, shuffled)).candidate.digest, candidate.digest);
   const successor = await f.assemble(f.reply, { ...f.authority, scopeEpoch: epoch + 1, revision: 7,
     planIds: ['next-plan', 'slower-plan'], parent: { planId: planPath.planId, revision: 1, digest: candidate.digest } });
-  assert.deepEqual(successor.candidate.plan.planning!.parent, { planId: planPath.planId, revision: 1, digest: candidate.digest });
+  assert.deepEqual(successor.candidate.plan.planning.parent, { planId: planPath.planId, revision: 1, digest: candidate.digest });
   assert.notEqual(successor.candidate.digest, candidate.digest);
-  assert.deepEqual(candidate.plan.planning!.ownerQuestions, f.authority.ownerQuestions);
+  assert.deepEqual(candidate.plan.planning.ownerQuestions, f.authority.ownerQuestions);
   const change = structuredClone(f.reply);
   change.alternatives[0]!.draft.estimate.costMicrodollars++;
   assert.notEqual((await f.assemble(change)).candidate.digest, candidate.digest);
@@ -536,17 +536,17 @@ void test('C3 rejects malformed verdicts, forged references and unauthorized or 
 void test('C4 conflicting verdicts preserve missing AC and unsound rollback objections until verified closure', async () => {
   const f = await critiqueFixture();
   const plan = structuredClone(f.candidate.plan);
-  plan.planning!.checks[0]!.bindings[0]!.acceptance = [];
-  plan.planning!.rollback = 'Remove the data and leave recovery to a later release';
+  plan.planning.checks[0]!.bindings[0]!.acceptance = [];
+  plan.planning.rollback = 'Remove the data and leave recovery to a later release';
   const canonicalBytes = planBytes(plan);
   const candidate = { plan, canonicalBytes, digest: sha256(canonicalBytes) };
   const live = { ...f.live, plan };
   const review = () => f.service().review(objector, candidate, { ...f.reviewAuthority, live }, signal);
   f.transport.run = (_context, request) => {
-    const checks = request.plan.planning!.checks.flatMap(check =>
+    const checks = request.plan.planning.checks.flatMap(check =>
       check.bindings.flatMap(binding => binding.acceptance.map(ac => ac.assertionId)));
     const missing = request.requirements.acceptance.some(id => !checks.includes(id));
-    const unsafe = request.plan.planning!.rollback.startsWith('Remove the data');
+    const unsafe = request.plan.planning.rollback.startsWith('Remove the data');
     const response = request.slot === 'ba' && missing ? objection(request, 'missing_acceptance', 'P0')
       : request.slot === 'qa' && unsafe ? objection(request, 'unsafe_rollback') : clearCritique(request);
     return Promise.resolve(confirmedCritique(request, response));
@@ -623,7 +623,7 @@ void test('C6 changed bytes require fresh critique and inherit unresolved dissen
   assert.equal(successor.open[0]?.findingId, finding!.findingId);
   assert.deepEqual(successor.affectedTasks.get(finding!.findingId), ['task-1']);
   const changed = structuredClone(candidate.plan);
-  changed.planning!.interpretation = 'Revised interpretation';
+  changed.planning.interpretation = 'Revised interpretation';
   const changedBytes = planBytes(changed);
   await assert.rejects(f.service().review(objector, { plan: changed, canonicalBytes: changedBytes, digest: candidate.digest },
     { ...f.reviewAuthority, live: { ...live, plan: changed } }, signal), /invalid_candidate_digest/);

@@ -55,7 +55,7 @@ function entryKey(entry: CritiqueEntry) {
 
 async function history(sql: Sql, plan: PlanVersion): Promise<CritiqueRecord[]> {
   const { path } = plan;
-  const parent = plan.planning?.parent;
+  const parent = plan.planning.parent;
   const result = await sql.query(`WITH RECURSIVE history(plan_id,plan_digest,revision) AS (
     SELECT $3::text,$4::text,$5::bigint
     UNION
@@ -99,7 +99,7 @@ export class PostgresCritiqueLedger implements CritiqueLedger {
 }
 
 export function critiqueState(plan: PlanVersion, records: readonly CritiqueRecord[]) {
-  const author = plan.planning?.author ?? deny('candidate_required');
+  const { author, parent } = plan.planning;
   const exactDigest = planDigest(plan);
   const current = records.filter(record => record.planDigest === exactDigest).map(record => record.entry);
   const schedule = current.find(entry => entry.kind === 'schedule');
@@ -124,7 +124,7 @@ export function critiqueState(plan: PlanVersion, records: readonly CritiqueRecor
     !closed.has(findingId) || (ownerChoices.get(findingId)?.kind === 'owner_debt' && !debtReceipts.has(findingId)));
   const families = independentCritiqueFamilies(author.servedModel, verdicts.map(entry => entry.critique));
   const complete = schedule && schedule.planRevision === plan.revision && plan.skillDigests.includes(schedule.skillDigest)
-    && canonicalDigest(schedule.parent) === canonicalDigest(plan.planning!.parent)
+    && canonicalDigest(schedule.parent) === canonicalDigest(parent)
     && slotsFor(schedule.profile).length === verdicts.length
     && slotsFor(schedule.profile).every(slot => verdicts.some(entry =>
       entry.slot === slot && entry.evidenceDigest === schedule.manifestDigest && samePlan(entry.critique.path, plan.path)
@@ -137,7 +137,6 @@ export function critiqueState(plan: PlanVersion, records: readonly CritiqueRecor
 }
 
 export async function requirePlanCritique(sql: Sql, plan: PlanVersion, initialPublication = false) {
-  if (!plan.planning) return;
   const records = await history(sql, plan);
   const { parent } = plan.planning;
   if (initialPublication && parent && !records.some(record => record.planDigest === parent.digest

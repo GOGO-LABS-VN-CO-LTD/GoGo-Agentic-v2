@@ -65,7 +65,7 @@ const PlannerReply = z.strictObject({
 type Draft = z.infer<typeof Draft>;
 type Repository = z.infer<typeof Repository>;
 type Manifest = z.infer<typeof EvidenceManifestSchema>;
-type Planning = NonNullable<PlanVersion['planning']>;
+type Planning = PlanVersion['planning'];
 
 function byKey<T>(key: (item: T) => string) {
   return (a: T, b: T) => {
@@ -182,14 +182,6 @@ function buildPlan(context: TenantContext, input: PlanningAuthority, draft: Draf
   if (requiredAc.size !== mapped.size) return deny('invalid_plan_acceptance_mapping');
   const ownerQuestions = select(indexed(input.ownerQuestions, item => item.questionId, 'ambiguous_planning_authority'),
     draft.ownerQuestions, 'unbound_plan_question');
-  const structure = PlanVersionSchema.parse({
-    version: 1, canonicalizationVersion: 1, path, revision: input.revision, scopeEpoch: input.scopeEpoch,
-    requestedBy: context.principal.subject, approvalCapabilityId: input.approvalCapabilityId,
-    effectiveConfigDigest: input.effectiveConfigDigest, grantSnapshotDigest: input.grantSnapshotDigest,
-    budgetPolicyDigest: input.budgetPolicyDigest, risk: highestRisk(input.riskFloor, draft.risk, ...tasks.map(task => task.risk)),
-    pinnedModels: [...input.pinnedModels].sort(byKey(canonicalDigest)), skillDigests: [...input.skillDigests].sort(),
-    tasks, evidence: [],
-  });
   const contracts = contractBindings(draft, input.requirements, collected);
   const cited = new Set([...citations, ...tasks.flatMap(task => task.evidence), ...contracts.flatMap(contract => contract.evidence),
     ...acceptanceRefs.values()].map(canonicalDigest));
@@ -202,7 +194,14 @@ function buildPlan(context: TenantContext, input: PlanningAuthority, draft: Draf
     repositories: [...new Set(tasks.map(task => task.repositoryId))].sort().map(repositoryId =>
       ({ repositoryId, installationId: repositories.get(repositoryId)!.installationId })),
   };
-  return { ...structure, evidence: provenance.map(item => item.ref), planning };
+  return PlanVersionSchema.parse({
+    version: 1, canonicalizationVersion: 1, path, revision: input.revision, scopeEpoch: input.scopeEpoch,
+    requestedBy: context.principal.subject, approvalCapabilityId: input.approvalCapabilityId,
+    effectiveConfigDigest: input.effectiveConfigDigest, grantSnapshotDigest: input.grantSnapshotDigest,
+    budgetPolicyDigest: input.budgetPolicyDigest, risk: highestRisk(input.riskFloor, draft.risk, ...tasks.map(task => task.risk)),
+    pinnedModels: [...input.pinnedModels].sort(byKey(canonicalDigest)), skillDigests: [...input.skillDigests].sort(),
+    tasks, evidence: provenance.map(item => item.ref), planning,
+  });
 }
 
 // The artifact admits references and safe control copy. Match full source
@@ -296,9 +295,9 @@ export async function assembleCandidates(context: TenantContext, authority: Plan
     const primary = buildPlan(context, input, candidate, input.planIds[0]!, repositories, collected);
     const options = rejected.map(({ plan, reason }) => ({ candidate: artifact(plan), reason }))
       .sort(byKey(item => item.candidate.plan.path.planId));
-    primary.planning!.alternatives = options.map(({ candidate: option, reason }) => ({
+    primary.planning.alternatives = options.map(({ candidate: option, reason }) => ({
       planId: option.plan.path.planId, revision: option.plan.revision, digest: option.digest,
-      estimate: option.plan.planning!.estimate, reason,
+      estimate: option.plan.planning.estimate, reason,
     }));
     rejectCopiedEvidence([primary, ...rejected.map(item => item.plan)], collected);
     return freeze({ candidate: artifact(primary), alternatives: options.map(item => item.candidate) });
@@ -311,7 +310,7 @@ export async function revalidateCandidateEvidence(context: TenantContext, candid
   registered: readonly ScopedEvidence[], collector: ContextCollector, signal: AbortSignal): Promise<void> {
   const verified = artifact(candidate.plan);
   const planning = verified.plan.planning;
-  if (!planning || verified.canonicalBytes !== candidate.canonicalBytes || verified.digest !== candidate.digest) {
+  if (verified.canonicalBytes !== candidate.canonicalBytes || verified.digest !== candidate.digest) {
     return deny('invalid_candidate_digest');
   }
   const references = select(indexed(registered, item => canonicalDigest(item.ref), 'ambiguous_planning_evidence'),

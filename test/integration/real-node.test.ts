@@ -31,8 +31,9 @@ import { createGoalWorker } from '../../src/temporal/worker.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { STATE_QUERY } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
-import { callback, decisionAuthority, effectAuthority, epoch, gogo, grantAuthority, hash,
-  ownerGrant, planAuthority, tool, worker, workerGrant } from '../contracts/fixtures.ts';
+import { callback, critic, decisionAuthority, effectAuthority, epoch, gogo, grantAuthority, hash,
+  ownerGrant, planAuthority, planningMetadata, tool, worker, workerGrant } from '../contracts/fixtures.ts';
+import { seedPlanCritique } from '../fixtures/critique.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
 import { approvalPath as path, dependencies, environmentId, fields, goalFor, namespace,
   ownerContext, seedFixture, workerContext } from './temporal-fixture.ts';
@@ -189,8 +190,9 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
       const action = { ...base.plan.tasks[0]!.allowedActions[0]!, argumentsDigest: canonicalDigest(args), capability: manifest.capability,
         tool: { manifestId: manifest.manifestId, manifestVersion: manifest.manifestVersion, manifestHash: canonicalDigest(manifest),
           destination: manifest.destination, argumentSchemaVersion: manifest.argumentSchemaVersion } };
-      const plan: PlanVersion = { ...base.plan, revision: 2, pinnedModels: [identity], evidence: [input.ref],
-        tasks: [{ ...base.plan.tasks[0]!, baseRevision: commit, allowedPaths: ['README.md'], allowedActions: [action], evidence: [input.ref] }] };
+      const tasks = [{ ...base.plan.tasks[0]!, baseRevision: commit, allowedPaths: ['README.md'], allowedActions: [action], evidence: [input.ref] }];
+      const plan: PlanVersion = { ...base.plan, revision: 2, pinnedModels: [identity, critic], evidence: [input.ref], tasks,
+        planning: planningMetadata({ requestedBy: base.plan.requestedBy, tasks, evidence: [input.ref] }, environmentId, identity) };
       const sequence = 5; // create, publish, approve, admit, start approved turn
       const fixture = effectAuthority({ ...base, plan, revision: sequence }, null);
       const attempt = { version: 1, path: fixture.recordedIntent.path, logicalActionId: fixture.recordedIntent.logicalActionId,
@@ -236,6 +238,7 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
             }
           };
           await ingress.submit(ownerContext, { ...fields(path, 'create', 0), kind: 'create_goal', goal: goalFor(path) });
+          await seedPlanCritique(broker, ownerContext, plan);
           await ingress.submit(ownerContext, { ...fields(path, 'plan', 1), kind: 'publish_plan', plan });
           await status(state => state.phase === 'awaiting_approval');
           await ingress.submit(ownerContext, { ...fields(path, 'approve', 2), kind: 'record_decision',

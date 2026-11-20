@@ -6,7 +6,7 @@ import type { CommandAuthority } from '../../src/persistence/commands.ts';
 import { ConnectionBroker, scopeKey, scopeParts } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { callback, decisionAuthority, epoch, evidence, gogo, hash, owner, ownerGrant, planAuthority, session, worker,
-  organization, workspace, grantAuthority } from '../contracts/fixtures.ts';
+  organization, workspace, grantAuthority, planningMetadata } from '../contracts/fixtures.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
 
 export const environmentId = 'dev-temporal-fixture';
@@ -18,7 +18,8 @@ export const ownerContext = authenticate('owner');
 export const workerContext = authenticate('worker');
 export const pathFor = (goalId: string): GoalPath => ({ scope: gogo, goalId });
 export const approvalPath = pathFor('goal-1');
-export const fixturePlan: PlanVersion = { ...planAuthority().plan, revision: 2 };
+const basePlan = planAuthority().plan;
+export const fixturePlan: PlanVersion = { ...basePlan, revision: 2, planning: planningMetadata(basePlan, environmentId) };
 export const fixtureCallback = { ...callback({ ...planAuthority(), plan: fixturePlan, revision: 2 }),
   expiresAt: '2999-01-01T00:00:00Z' };
 const grant = { ...ownerGrant, kind: 'direct', expiresAt: '2999-01-01T00:00:00Z' } as const;

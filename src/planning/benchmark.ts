@@ -28,7 +28,7 @@ export function observeV2(candidateInput: { plan: unknown; digest: string }, cri
     plan: candidateInput.plan, digest: candidateInput.digest,
   });
   const { plan, digest: hash } = candidate;
-  if (!plan.planning || planDigest(plan) !== hash) return deny('invalid_benchmark_candidate');
+  if (planDigest(plan) !== hash) return deny('invalid_benchmark_candidate');
   const review = critiqueState(plan, critique);
   if (review.open.some(finding => finding.severity === 'P0' || finding.severity === 'P1') && supplemental.startsWork) {
     return deny('benchmark_candidate_has_blocking_critique');

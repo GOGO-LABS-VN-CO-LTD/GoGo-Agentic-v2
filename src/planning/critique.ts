@@ -57,7 +57,7 @@ const focus = {
   security: ['least privilege', 'evidence ACLs', 'disclosure', 'trust boundaries'],
 };
 function reviewProfile(plan: PlanAuthority['plan'], policy: z.infer<typeof Policy>): z.infer<typeof Profile> {
-  if (plan.planning!.repositories.length > 1 || policy.infrastructure || policy.securitySensitive
+  if (plan.planning.repositories.length > 1 || policy.infrastructure || policy.securitySensitive
       || [plan.risk, ...plan.tasks.map(task => task.risk)].some(risk => risk === 'high' || risk === 'critical')) return 'specialist';
   if (plan.risk === 'medium' || plan.tasks.some(task => task.risk === 'medium')) return 'dependencies';
   return policy.ownerEnabledCompact ? 'compact' : 'standard';
@@ -93,7 +93,7 @@ export class PlanCritic {
   async review(context: TenantContext, candidate: PlanCandidate, authority: Authority, signal: AbortSignal) {
     const { live } = authority;
     const plan = PlanVersionSchema.parse(requireLivePlan(context, live));
-    const planning = plan.planning ?? deny('candidate_required');
+    const { planning } = plan;
     const exactDigest = planDigest(plan);
     if (exactDigest !== candidate.digest || planBytes(plan) !== candidate.canonicalBytes || planDigest(candidate.plan) !== exactDigest) {
       return deny('invalid_candidate_digest');

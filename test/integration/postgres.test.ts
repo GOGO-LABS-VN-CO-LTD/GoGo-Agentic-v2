@@ -10,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ArtifactEvidenceReader } from '../../src/context/artifacts.ts';
 import { ContextCollector, provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
 import type { DenialReceipt, EvidenceBinding } from '../../src/context/collection.ts';
-import { canonicalDigest, planDigest, sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { TenantContext, VerifiedSession } from '../../src/contracts/identity.ts';
 import type { Brain, Document, Grant, MemoryRecord, Source } from '../../src/contracts/expansion.ts';
@@ -29,7 +29,7 @@ import type { Denial } from '../../src/persistence/journal.ts';
 import { Effects } from '../../src/persistence/effects.ts';
 import { PlanCritic } from '../../src/planning/critique.ts';
 import { PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
-import { challenger, clearCritique, confirmedCritique } from '../fixtures/critique.ts';
+import { challenger, clearCritique, confirmedCritique, seedPlanCritique } from '../fixtures/critique.ts';
 import { assembleCandidates, revalidateCandidateEvidence } from '../../src/planning/candidates.ts';
 import { appendUsage } from '../../src/persistence/usage.ts';
 import { EMPTY_SCRATCH, GRAPH_VERSION } from '../../src/reasoning/graph.ts';
@@ -38,7 +38,8 @@ import { g2DatabaseCases } from './g2-regressions.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import { reduce } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
-import { gogo, organization, personal, productB, planAuthority, model, tool, isolation, args, effectAuthority } from '../contracts/fixtures.ts';
+import { gogo, organization, personal, productB, planAuthority, planningMetadata, model, tool, isolation, args,
+  effectAuthority } from '../contracts/fixtures.ts';
 import { testOutboxClaims } from './e02-claims.test.ts';
 import type { DispatchWorkerInput } from './fixtures/dispatch-worker.ts';
 import { bootstrap, CONTAINER_QUOTA, PGVECTOR_IMAGE, provision, storeGrant } from './pg-fixture.ts';
@@ -132,8 +133,14 @@ const contexts = { company: authenticate('company'), gogo: authenticate('gogo'),
 const goal: Goal = { version: 1, path, environmentId: 'dev-fixture', owner: contexts.gogo.principal.subject,
   phase: 'intake', workflowSequence: 0, projectionLag: 0, objective: 'Copied Goal fixture', createdAt: early };
 const basePlan = planAuthority().plan;
-const plan: PlanVersion = { ...basePlan, requestedBy: goal.owner, revision: 2 };
+const plan: PlanVersion = { ...basePlan, requestedBy: goal.owner, revision: 2,
+  planning: planningMetadata({ ...basePlan, requestedBy: goal.owner }, goal.environmentId) };
 const goalKey = [scopeKey(gogo), path.goalId];
+const replacementPath = { ...plan.path, planId: 'replanned' };
+const replacementPlan: PlanVersion = { ...plan, path: replacementPath, revision: 6, scopeEpoch: epoch + 1,
+  planning: { ...plan.planning, parent: { planId: plan.path.planId, revision: plan.revision, digest: planDigest(plan) } },
+  tasks: plan.tasks.map(task => ({ ...task, path: { ...task.path, ...replacementPath } })),
+};
 const control = { purpose: 'command', action: 'read' } as const;
 const read = { purpose: 'knowledge', action: 'read' } as const;
 const inspect = (pool: ConnectionPool, work: (sql: Sql) => Promise<unknown>) => withConnection(pool, work);
@@ -604,7 +611,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const newPlan = { ...plan, path: newPlanPath,
       tasks: plan.tasks.map(task => ({ ...task, path: { ...task.path, ...newPlanPath } })),
     };
-    const second = await new Commands(broker).execute(contexts.gogo, { ...publish, path: target.path,
+    await seedPlanCritique(broker, contexts.gogo, newPlan);
+    const second = await new Commands(broker, authority).execute(contexts.gogo, { ...publish, path: target.path,
       commandId: label + '-publish', eventId: label + '-published', plan: newPlan });
     return { ...target, second, plan: newPlan };
   }
@@ -635,6 +643,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await t.test('PreCommitAbortDuplicateEventAndCompetingWriters', async () => {
     const commands = new Commands(broker, authority);
     await commands.execute(contexts.gogo, create);
+    await seedPlanCritique(broker, contexts.gogo, plan);
     await assert.rejects(commands.execute(contexts.gogo, { ...publish, eventId: create.eventId }), { code: '23505' });
     await broker.run(contexts.gogo, control, async sql => {
       assert.equal((await sql.query('SELECT * FROM v2.plan_versions')).rowCount, 0);
@@ -1405,11 +1414,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await inspect(legacyAdmin, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));
       const legacyBroker = new ConnectionBroker(legacyApp, journal);
       // Seed the historical layout before the workflow columns and restore hook exist.
+      const historicalPlan: Partial<PlanVersion> = { ...plan };
+      delete historicalPlan.planning;
       await legacyBroker.run(contexts.gogo, control, async sql => {
         await sql.query('INSERT INTO v2.goals (scope_id,goal_id,owner_id,owner_actor,body) VALUES ($1,$2,$3,$4,$5)',
           [...goalKey, goal.owner.principalId, goal.owner.actorId, goal]);
         await sql.query('INSERT INTO v2.plan_versions (scope_id,goal_id,plan_id,revision,digest,body) VALUES ($1,$2,$3,$4,$5,$6)',
-          [...goalKey, plan.path.planId, plan.revision, planDigest(plan), plan]);
+          [...goalKey, plan.path.planId, plan.revision, canonicalDigest(historicalPlan), historicalPlan]);
         await sql.query(`INSERT INTO v2.plan_tasks (scope_id,goal_id,plan_id,task_id) SELECT $1,$2,$3,unnest($4::text[])`,
           [...goalKey, plan.path.planId, plan.tasks.map(task => task.path.taskId)]);
         await sql.query(`INSERT INTO v2.goal_heads (scope_id,goal_id,plan_id,revision,scope_epoch,admission_open,sequence)
@@ -1423,6 +1434,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
       [...fixture.runKey, intent.logicalActionId, attempt.deliveryAttemptId, 'invocation-legacy-inflight', attempt]));
 
       await migrate(legacyAdmin);
+      // Supply current plan bytes so dispatch reaches the migrated unresolved-attempt guard.
+      await inspect(legacyAdmin, sql => sql.query(`UPDATE v2.plan_versions SET body=$4,digest=$5,canonical_bytes=$6
+        WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)`, [...goalKey, plan.path.planId, plan, planDigest(plan), planBytes(plan)]));
       await legacyBroker.run(contexts.gogo, control, async sql => {
         const row = (await sql.query(`SELECT body, lease_id, lease_epoch, to_jsonb(a)->>'started_at' AS started
           FROM v2.delivery_attempts a WHERE attempt_id=$1`, [attempt.deliveryAttemptId])).rows[0];
@@ -1535,7 +1549,6 @@ void test('PostgreSQL + pgvector persistence and restore', {
         [...goalKey, plan.path.planId, finding.taskId, finding.findingId, finding]);
       return (await sql.query('SELECT body FROM v2.approvals WHERE approval_id=$1', ['approval-owner'])).rows[0]?.body;
     });
-    const replacementPath = { ...plan.path, planId: 'replanned' };
     const decision: ReplanDecision = {
       version: 1, decisionId: 'replan', path: plan.path, beforeDigest: planDigest(plan), scopeEpoch: epoch,
       expectedRevision: 5, affectedTaskIds: [plan.tasks[0]!.path.taskId], evidence: [evidence],
@@ -1550,10 +1563,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
         });
       },
     });
-    const replacement = { ...plan, path: replacementPath, revision: 6, scopeEpoch: epoch + 1,
-      tasks: plan.tasks.map(task => ({ ...task, path: { ...task.path, ...replacementPath } })),
-    };
-    await replan.execute(contexts.gogo, { ...commandFields('replan', 5), kind: 'apply_replan', decision, replacement });
+    const command = { ...commandFields('replan', 5), kind: 'apply_replan', decision, replacement: replacementPlan } as const;
+    const unplanned: Partial<PlanVersion> = { ...replacementPlan };
+    delete unplanned.planning;
+    await assert.rejects(replan.execute(contexts.gogo, { ...command, replacement: unplanned }), /planning/);
+    await assert.rejects(replan.execute(contexts.gogo, command), /independent_plan_critique_required/);
+    await seedPlanCritique(broker, contexts.gogo, replacementPlan);
+    await replan.execute(contexts.gogo, command);
     await assert.rejects(replan.execute(contexts.gogo, { ...commandFields('reopen-stale', 6), kind: 'admit_plan',
       approvalId: 'approval-owner' }), /current_owner_approval_required/);
     await broker.run(contexts.gogo, control, async sql => {
@@ -1639,7 +1655,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.equal(result.ready, false);
     await assert.rejects(commands.execute(contexts.gogo, command), /independent_plan_critique_required/);
     const changed = structuredClone(candidate.plan);
-    changed.planning!.interpretation = 'Changed plan interpretation';
+    changed.planning.interpretation = 'Changed plan interpretation';
     await assert.rejects(commands.execute(contexts.gogo, { ...command, plan: changed }), /independent_plan_critique_required/);
     const [finding] = result.open;
     await critic().close(contexts.worker, reviewAuthority.live, finding!.findingId, t.signal);
@@ -1685,15 +1701,30 @@ void test('PostgreSQL + pgvector persistence and restore', {
       sql => sql.query('DELETE FROM v2.plan_critique_entries WHERE goal_id=$1', args)), { code: '42501' });
   });
 
-  await t.test('V2-008 legacy plan keeps its original digest and requires no candidate bytes', async () => {
-    const saved = await seedOutbox('g3-legacy');
+  await t.test('V2-R02 new Goals reject plans without planning metadata and store canonical bytes for critiqued plans', async () => {
+    const { path: target } = await seedOutboxGoal('r02-unplanned');
+    const targetPath = { ...target, planId: 'r02-plan' };
+    const candidate = { ...plan, path: targetPath,
+      tasks: plan.tasks.map(task => ({ ...task, path: { ...task.path, ...targetPath } })) };
+    const unplanned: Partial<PlanVersion> = { ...candidate };
+    delete unplanned.planning;
+    const command = { ...publish, path: target, commandId: 'r02-publish', eventId: 'r02-published', plan: candidate };
+    const commands = new Commands(broker, authority);
+    await assert.rejects(commands.execute(contexts.gogo, { ...command, plan: unplanned }), /planning/);
     await broker.run(contexts.gogo, control, async sql => {
-      const head = await lockGoal(sql, saved.path);
-      const current = await loadPlan(sql, contexts.gogo, saved.path, head);
+      const head = await lockGoal(sql, target);
+      assert.equal(head.plan_id, null);
+      assert.equal(head.revision, 1);
+    });
+    await seedPlanCritique(broker, contexts.gogo, candidate);
+    await commands.execute(contexts.gogo, command);
+    await broker.run(contexts.gogo, control, async sql => {
+      const head = await lockGoal(sql, target);
+      const current = await loadPlan(sql, contexts.gogo, target, head);
       const result = await sql.query('SELECT canonical_bytes,digest FROM v2.plan_versions WHERE (scope_id,goal_id) = ($1,$2)',
-        [scopeKey(gogo), saved.path.goalId]);
-      assert.deepEqual(result.rows, [{ canonical_bytes: null, digest: canonicalDigest(saved.plan) }]);
-      assert.deepEqual(current.plan, saved.plan);
+        [scopeKey(gogo), target.goalId]);
+      assert.deepEqual(result.rows, [{ canonical_bytes: planBytes(candidate), digest: planDigest(candidate) }]);
+      assert.deepEqual(current.plan, candidate);
       assert.equal(head.admission_open, false);
     });
   });
@@ -1886,10 +1917,6 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
   await t.test('F-02 a replacement plan takes a fresh decision without changing product membership', async () => {
     const originalBroker = new ConnectionBroker(pool('test', 'app'), journal);
-    const replacementPath = { ...plan.path, planId: 'replanned' };
-    const replacement = { ...plan, path: replacementPath, revision: 6, scopeEpoch: epoch + 1,
-      tasks: plan.tasks.map(task => ({ ...task, path: { ...task.path, ...replacementPath } })),
-    };
     const freshGrant = direct('fresh-owner-grant', contexts.gogo, contexts.gogo, {
       ...ownerGrant.capability, resource: { ...replacementPath, kind: 'approval', resourceId: replacementPath.planId, taskId: null },
     });
@@ -1899,7 +1926,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       async resolveDecision(context, callbackId, live) {
         const previous = await authority.resolveDecision(context, callbackId, live);
         return { ...previous, expected: { ...previous.expected, callbackId, path: replacementPath,
-          planDigest: planDigest(replacement), expectedRevision: 6, scopeEpoch: epoch + 1 },
+          planDigest: planDigest(replacementPlan), expectedRevision: 6, scopeEpoch: epoch + 1 },
           grants: { ...previous.grants, grants: [freshGrant] },
           authorization: { capability: freshGrant.capability, grant: { grantId: freshGrant.grantId, revision: 2, revokeEpoch: 4 } },
           approvalId: 'fresh-approval',
@@ -1910,7 +1937,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     };
     const commands = new Commands(originalBroker, trustedAuthority);
     const expected = (await trustedAuthority.resolveDecision(contexts.gogo, 'fresh-callback',
-      { ...planAuthority(), plan: replacement })).expected;
+      { ...planAuthority(), plan: replacementPlan })).expected;
     const fresh = { ...commandFields('fresh-decision', 6), kind: 'record_decision', callback: expected } as const;
     await assert.rejects(commands.execute(contexts.gogo, { ...fresh, callback: { ...expected, scopeEpoch: epoch } }), /callback_binding_mismatch/);
     assert.equal((await commands.execute(contexts.gogo, fresh)).scopeEpoch, epoch + 1);
@@ -1920,6 +1947,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const siblingPlan = { ...plan, path: siblingPlanPath,
       tasks: plan.tasks.map(task => ({ ...task, path: { ...task.path, ...siblingPlanPath } })),
     };
+    await seedPlanCritique(originalBroker, contexts.gogo, siblingPlan);
     assert.equal((await commands.execute(contexts.gogo,
       { ...commandFields('sibling-publish', 1), path: siblingPath, kind: 'publish_plan', plan: siblingPlan })).scopeEpoch, epoch);
   });

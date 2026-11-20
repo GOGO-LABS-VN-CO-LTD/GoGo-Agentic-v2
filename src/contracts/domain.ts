@@ -84,7 +84,7 @@ export const PlanVersionSchema = z.strictObject({
   requestedBy: SubjectSchema, approvalCapabilityId: id, effectiveConfigDigest: digest, grantSnapshotDigest: digest,
   budgetPolicyDigest: digest, risk: RiskSchema,
   pinnedModels: z.array(ModelIdentitySchema).max(128), skillDigests: z.array(digest).max(128),
-  tasks: z.array(PlanTaskSchema).min(1).max(128), evidence, planning: PlanMetadataSchema.optional(),
+  tasks: z.array(PlanTaskSchema).min(1).max(128), evidence, planning: PlanMetadataSchema,
 }).superRefine((plan, ctx) => {
   const tasks = new Map(plan.tasks.map(task => [task.path.taskId, task]));
   const checking = new Set<string>();
@@ -105,34 +105,32 @@ export const PlanVersionSchema = z.strictObject({
     return;
   }
   const { planning } = plan;
-  if (planning) {
-    const manifest = new Map(planning.provenance.map(item => [item.ref.evidenceId, item.ref]));
-    const bound = (ref: EvidenceRef) => {
-      const match = manifest.get(ref.evidenceId);
-      return match?.digest === ref.digest && match.revision === ref.revision;
-    };
-    const checks = new Map(planning.checks.map(check => [check.taskId, check.bindings]));
-    const repos = new Set(plan.tasks.map(task => task.repositoryId));
-    const coveredRepos = new Set(planning.repositories.map(repo => repo.repositoryId));
-    if (manifest.size !== planning.provenance.length || plan.evidence.length !== manifest.size
-        || new Set(plan.evidence.map(ref => ref.evidenceId)).size !== manifest.size || !plan.evidence.every(bound)
-        || coveredRepos.size !== planning.repositories.length || coveredRepos.size !== repos.size
-        || [...repos].some(repo => !coveredRepos.has(repo))
-        || checks.size !== planning.checks.length || checks.size !== tasks.size
-        || plan.tasks.some(task => {
-          const bindings = checks.get(task.path.taskId);
-          const dod = new Map(task.dod.map(item => [item.dodId, item]));
-          return !bindings || bindings.length !== task.dod.length || dod.size !== task.dod.length
-            || new Set(bindings.map(item => item.dodId)).size !== dod.size || !task.evidence.every(bound)
-            || bindings.some(item => !dod.get(item.dodId)?.evidenceRequired
-              || !task.commands.some(command => command.commandId === item.commandId && !!command.argv[0]?.trim())
-              || !item.acceptance.every(acceptance => bound(acceptance.evidence)));
-        })
-        || planning.contracts.some(contract => !tasks.has(contract.producer)
-          || !contract.consumers.every(consumer => tasks.has(consumer) && consumer !== contract.producer)
-          || !contract.evidence.every(bound))) {
-      ctx.addIssue({ code: 'custom', path: ['planning'], message: 'invalid_plan_metadata_binding' });
-    }
+  const manifest = new Map(planning.provenance.map(item => [item.ref.evidenceId, item.ref]));
+  const bound = (ref: EvidenceRef) => {
+    const match = manifest.get(ref.evidenceId);
+    return match?.digest === ref.digest && match.revision === ref.revision;
+  };
+  const checks = new Map(planning.checks.map(check => [check.taskId, check.bindings]));
+  const repos = new Set(plan.tasks.map(task => task.repositoryId));
+  const coveredRepos = new Set(planning.repositories.map(repo => repo.repositoryId));
+  if (manifest.size !== planning.provenance.length || plan.evidence.length !== manifest.size
+      || new Set(plan.evidence.map(ref => ref.evidenceId)).size !== manifest.size || !plan.evidence.every(bound)
+      || coveredRepos.size !== planning.repositories.length || coveredRepos.size !== repos.size
+      || [...repos].some(repo => !coveredRepos.has(repo))
+      || checks.size !== planning.checks.length || checks.size !== tasks.size
+      || plan.tasks.some(task => {
+        const bindings = checks.get(task.path.taskId);
+        const dod = new Map(task.dod.map(item => [item.dodId, item]));
+        return !bindings || bindings.length !== task.dod.length || dod.size !== task.dod.length
+          || new Set(bindings.map(item => item.dodId)).size !== dod.size || !task.evidence.every(bound)
+          || bindings.some(item => !dod.get(item.dodId)?.evidenceRequired
+            || !task.commands.some(command => command.commandId === item.commandId && !!command.argv[0]?.trim())
+            || !item.acceptance.every(acceptance => bound(acceptance.evidence)));
+      })
+      || planning.contracts.some(contract => !tasks.has(contract.producer)
+        || !contract.consumers.every(consumer => tasks.has(consumer) && consumer !== contract.producer)
+        || !contract.evidence.every(bound))) {
+    ctx.addIssue({ code: 'custom', path: ['planning'], message: 'invalid_plan_metadata_binding' });
   }
 });
 export type PlanVersion = z.infer<typeof PlanVersionSchema>;

@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { MockActivityEnvironment } from '@temporalio/testing';
 import { ArtifactEvidenceReader } from '../../src/context/artifacts.ts';
 import { ContextCollector, registeredEvidence } from '../../src/context/collection.ts';
-import { canonicalDigest, planDigest, sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { PlanVersion } from '../../src/contracts/domain.ts';
 import type { Brain, Document, Source, ToolManifest } from '../../src/contracts/expansion.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
@@ -23,8 +23,9 @@ import { reasoningActivities } from '../../src/temporal/activities.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import { reduce } from '../../src/temporal/workflows/protocol.ts';
 import type { ReasoningAnchor, Snapshot } from '../../src/temporal/workflows/protocol.ts';
-import { callback, decisionAuthority, effectAuthority, epoch, evidence, grant, grantAuthority, hash,
-  model, organization, owner, planAuthority, session, tool, worker } from '../contracts/fixtures.ts';
+import { callback, critic, decisionAuthority, effectAuthority, epoch, evidence, grant, grantAuthority, hash,
+  model, organization, owner, planAuthority, planningMetadata, session, tool, worker } from '../contracts/fixtures.ts';
+import { seedPlanCritique } from '../fixtures/critique.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
 import { environmentId, fields, goalFor } from './temporal-fixture.ts';
 
@@ -106,9 +107,10 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     argumentsDigest: canonicalDigest(args),
     tool: { manifestId: manifest.manifestId, manifestVersion: manifest.manifestVersion, manifestHash: canonicalDigest(manifest),
       destination: manifest.destination, argumentSchemaVersion: manifest.argumentSchemaVersion } };
-  const plan: PlanVersion = { ...base.plan, path: planPath, revision: 2, pinnedModels: [requested], evidence: [ref],
-    tasks: [{ ...base.plan.tasks[0]!, path: taskPath, repositoryId: repo, baseRevision: commit,
-      allowedPaths: ['proof.txt'], allowedActions: [action], evidence: [ref] }] };
+  const tasks = [{ ...base.plan.tasks[0]!, path: taskPath, repositoryId: repo, baseRevision: commit,
+    allowedPaths: ['proof.txt'], allowedActions: [action], evidence: [ref] }];
+  const plan: PlanVersion = { ...base.plan, path: planPath, revision: 2, pinnedModels: [requested, critic], evidence: [ref], tasks,
+    planning: planningMetadata({ requestedBy: base.plan.requestedBy, tasks, evidence: [ref] }, environmentId, requested) };
   const callbackAt = (revision: number) => ({ ...callback({ ...base, plan, revision }), callbackId: `${goalId}-callback`, expiresAt: future });
   const commands = new Commands(broker, {
     resolveDecision: (_context, _id, live) => Promise.resolve({
@@ -181,8 +183,8 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
       route: route.ledger, billingAccountId: 'fixture', reservedAt: early } });
     if (!approved && ordinal === 0) {
       await withConnection(admin, async sql => {
-        await sql.query('INSERT INTO v2.plan_versions VALUES ($1,$2,$3,$4,$5,$6)',
-          [...keys, plan.path.planId, plan.revision, planDigest(plan), plan]);
+        await sql.query(`INSERT INTO v2.plan_versions (scope_id,goal_id,plan_id,revision,digest,body,canonical_bytes)
+          VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...keys, plan.path.planId, plan.revision, planDigest(plan), plan, planBytes(plan)]);
         await sql.query('INSERT INTO v2.plan_tasks VALUES ($1,$2,$3,$4)', [...keys, plan.path.planId, run.taskId]);
       });
     }
@@ -208,6 +210,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     await commands.execute(ownerContext, create);
     await project();
     if (approved) {
+      await seedPlanCritique(broker, ownerContext, plan);
       await commands.execute(ownerContext, { ...fields(path, 'plan', 1), kind: 'publish_plan', plan });
       await project();
       await commands.execute(ownerContext, { ...fields(path, 'approve', 2), kind: 'record_decision', callback: callbackAt(2) });

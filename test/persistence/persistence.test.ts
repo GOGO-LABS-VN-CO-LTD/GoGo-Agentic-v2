@@ -7,10 +7,11 @@ import { ConnectionBroker, postgresPool, scopeKey, withConnection } from '../../
 import type { Connection, ConnectionPool } from '../../src/persistence/postgres.ts';
 import { FileDenialJournal, genesis, Recovery } from '../../src/persistence/journal.ts';
 import type { Denial } from '../../src/persistence/journal.ts';
-import { planDigest, sha256 } from '../../src/contracts/digests.ts';
+import { planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { Commands } from '../../src/persistence/commands.ts';
 import { ArtifactEncryption, BrainQueries } from '../../src/persistence/brain.ts';
 import { authenticate, gogo, personal, planAuthority, ownerGrant, grantRef } from '../contracts/fixtures.ts';
+import { independentCritique } from '../fixtures/critique.ts';
 
 void test('0009 keeps the migration role and brackets the policy function ownership transfers', async () => {
   const sql = await readFile(new URL('../../migrations/0009_context.sql', import.meta.url), 'utf8');
@@ -268,13 +269,18 @@ void test('F-05 admission rejects configuration and budget drift despite matchin
       if (sql.includes(' AS ready')) rows = [{ ready: true }];
       if (sql.includes('FROM v2.goal_heads')) rows = [{ revision: live.revision, sequence: live.revision,
         scope_epoch: live.scopeEpoch, plan_id: live.plan.path.planId, admission_open: false }];
-      if (sql.includes('FROM v2.plan_versions')) rows = [{ plan: live.plan, digest: planDigest(live.plan), goal: {
+      if (sql.includes('FROM v2.plan_versions')) rows = [{ plan: live.plan, digest: planDigest(live.plan),
+        canonical_bytes: planBytes(live.plan), goal: {
         version: 1, path, environmentId: 'fixture', owner: live.owner, phase: 'intake',
         workflowSequence: 0, projectionLag: 0, objective: 'Fixture', createdAt: '2026-01-01T00:00:00Z',
       } }];
+      if (sql.includes('WITH RECURSIVE history')) {
+        rows = independentCritique(live.plan).map(body => ({ plan_digest: planDigest(live.plan), body }));
+      }
       if (sql.includes('FROM v2.approvals')) rows = [{ body: approval }];
       if (sql.includes(' AS allowed')) rows = [{ allowed: true }];
       if (sql.includes('clock_timestamp')) rows = [{ now: new Date('2026-01-02T00:00:00Z') }];
+      if (sql.includes(' AS fresh')) rows = [{ fresh: true }];
       return Promise.resolve({ rows, rowCount: 1 });
     },
     release() {},

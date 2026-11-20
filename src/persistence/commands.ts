@@ -105,7 +105,7 @@ export async function loadPlan(sql: Sql, context: TenantContext, path: GoalPath,
   const plan = PlanVersionSchema.parse(row.plan);
   const goal = GoalSchema.parse(row.goal);
   const bytes = planBytes(plan);
-  if (sha256(bytes) !== row.digest || (plan.planning && bytes !== row.canonical_bytes)) return deny('plan_digest_mismatch');
+  if (sha256(bytes) !== row.digest || bytes !== row.canonical_bytes) return deny('plan_digest_mismatch');
   return { version: 1, plan, owner: goal.owner, revision: head.revision, scopeEpoch: head.scope_epoch,
     membershipEpoch: context.scopeEpoch };
 }
@@ -142,7 +142,7 @@ async function insertPlan(sql: Sql, plan: PlanVersion) {
   const keys = [...goalKey(plan.path), plan.path.planId];
   const bytes = planBytes(plan);
   await sql.query(`INSERT INTO v2.plan_versions (scope_id,goal_id,plan_id,revision,digest,body,canonical_bytes)
-    VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...keys, plan.revision, sha256(bytes), plan, plan.planning ? bytes : null]);
+    VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...keys, plan.revision, sha256(bytes), plan, bytes]);
   await sql.query(`INSERT INTO v2.plan_tasks (scope_id,goal_id,plan_id,task_id)
     SELECT $1,$2,$3,unnest($4::text[])`, [...keys, plan.tasks.map(task => task.path.taskId)]);
 }
@@ -161,7 +161,6 @@ export class Commands {
   }
 
   async #requireCandidateCritique(sql: Sql, context: TenantContext, candidate: PlanVersion, initialPublication = false) {
-    if (!candidate.planning) return;
     const authority = this.authority ?? deny('candidate_authority_unavailable');
     const current = PlanDigestsSchema.parse(await transactionIO(() => authority.resolvePlanDigests(context, candidate.path)));
     if (candidate.effectiveConfigDigest !== current.effectiveConfigDigest || candidate.grantSnapshotDigest !== current.grantSnapshotDigest
@@ -327,16 +326,14 @@ export class Commands {
         await assertControlGrant(sql, resolved.grants.grants.find(g => g.grantId === resolved.authorization.grant.grantId));
         const replacement = command.replacement;
         if (result.decision.impact === 'material') {
-          if (!replacement || (live.plan.planning && !replacement.planning) || !sameGoal(replacement.path, live.plan.path)
+          if (!replacement || !sameGoal(replacement.path, live.plan.path)
             || replacement.path.planId !== result.decision.replacementPlanId
             || replacement.revision !== head.revision + 1 || replacement.scopeEpoch !== head.scope_epoch + 1) {
             return deny('replacement_plan_binding_mismatch');
           }
-          if (replacement.planning) {
-            const parent = replacement.planning.parent;
-            if (!parent || parent.planId !== live.plan.path.planId || parent.revision !== live.plan.revision
-                || parent.digest !== planDigest(live.plan)) return deny('replacement_plan_binding_mismatch');
-          }
+          const parent = replacement.planning.parent;
+          if (!parent || parent.planId !== live.plan.path.planId || parent.revision !== live.plan.revision
+              || parent.digest !== planDigest(live.plan)) return deny('replacement_plan_binding_mismatch');
           await this.#requireCandidateCritique(sql, context, replacement);
           await insertPlan(sql, replacement);
         } else if (replacement || !samePlan(result.decision.path, live.plan.path)) return deny('invalid_neutral_replan');

@@ -15,6 +15,7 @@ import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { STATE_QUERY, WAKE_SIGNAL, reduce } from '../../src/temporal/workflows/protocol.ts';
 import { gogo, evidence } from '../contracts/fixtures.ts';
+import { seedPlanCritique } from '../fixtures/critique.ts';
 import {
   approvalPath, dependencies, environmentId, fields, fixtureCallback, fixturePlan, goalFor, markers, namespace,
   ownerContext, pathFor, question, seedFixture, workerContext,
@@ -214,6 +215,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     const worker = process(st, 'fixture-b');
     await worker.wait('ready');
     await create(approvalPath);
+    await seedPlanCritique(broker, ownerContext, fixturePlan);
     await submit(approvalPath, 'plan', 1, { kind: 'publish_plan', plan: fixturePlan });
     await stateAt(handle(approvalPath), s => s.phase === 'awaiting_approval');
     const decision = { ...fields(approvalPath, 'approve', 2), kind: 'record_decision', callback: fixtureCallback };

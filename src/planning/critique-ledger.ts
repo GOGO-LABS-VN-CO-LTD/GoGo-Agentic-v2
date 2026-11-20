@@ -13,8 +13,8 @@ import type { ContextCollector } from '../context/collection.ts';
 import { GrantRefSchema } from '../contracts/expansion.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, digest, EvidenceRefSchema, id, SubjectSchema, samePlan, sameSubject, timestamp, revision } from '../contracts/scope.ts';
-import { scopeKey, transaction, withConnection, withTimeout } from '../persistence/postgres.ts';
-import type { ConnectionBroker, ConnectionPool, Sql } from '../persistence/postgres.ts';
+import { scopeKey, withTimeout } from '../persistence/postgres.ts';
+import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 
 export const disciplines = ['ba', 'architecture', 'qa', 'security'] as const;
 export const Discipline = z.enum(disciplines);
@@ -116,7 +116,12 @@ async function latestDraft(sql: Sql, plan: PlanVersion) {
 }
 
 export class PostgresCritiqueLedger implements CritiqueLedger {
-  constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly writer?: ConnectionPool) {}
+  /**
+   * `attest` must run on a pool whose login may assume both `v2_app` and `v2_provision`
+   * (a `ConnectionBroker` built with `assumeAppRole`). Authorization and the attested write
+   * share that one transaction, so the write can never commit without its authorization.
+   */
+  constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly attest?: Pick<ConnectionBroker, 'run'>) {}
 
   read(context: TenantContext, plan: PlanVersion) {
     return this.broker.run(context, { purpose: 'command', action: 'read' }, sql => history(sql, plan));
@@ -126,14 +131,13 @@ export class PostgresCritiqueLedger implements CritiqueLedger {
     const plan = PlanVersionSchema.parse(input);
     const entry = Entry.parse(entryInput);
     const attestation = critiqueAttestation(context, plan, entry, proof);
-    if (!this.writer || !attestation) return Promise.reject(new Error('critique_writer_required'));
+    if (!this.attest || !attestation) return Promise.reject(new Error('critique_writer_required'));
     const { path } = plan;
     const keys = [scopeKey(path.scope), path.goalId, path.planId, planDigest(plan), critiqueEntryKey(entry)];
-    return this.broker.run(context, { purpose: 'command', action: 'read' }, async sql => {
+    return this.attest.run(context, { purpose: 'command', action: 'read' }, async sql => {
       const head = (await sql.query('SELECT plan_id FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2) FOR UPDATE',
         keys.slice(0, 2))).rows[0];
       if (!head) return deny('goal_unavailable');
-      const writer = this.writer ?? deny('critique_writer_required');
       if (entry.kind === 'verdict' && (context.channel !== 'worker' || !sameSubject(context.principal.subject, entry.critique.reviewer)
           || !samePlan(path, entry.critique.path) || entry.critique.planDigest !== keys[3]
           || canonicalDigest(providerVerifiedModel(entry.usage)) !== canonicalDigest(entry.critique.servedModel))) {
@@ -175,15 +179,18 @@ export class PostgresCritiqueLedger implements CritiqueLedger {
           }
         }
       }
-      await withConnection(writer, client => transaction(client, async storage => {
-        await storage.query('SET LOCAL ROLE v2_provision');
-        if (entry.kind === 'schedule') {
-          await storage.query(`INSERT INTO v2.plan_critique_drafts (scope_id,goal_id,plan_id,plan_digest,body,canonical_bytes)
-            VALUES ($1,$2,$3,$4,$5,$6)`, [...keys.slice(0, 4), plan, planBytes(plan)]);
-        }
-        await storage.query(`INSERT INTO v2.plan_critique_entries
-          (scope_id,goal_id,plan_id,plan_digest,entry_id,body,attested) VALUES ($1,$2,$3,$4,$5,$6,true)`, [...keys, entry]);
-      }));
+      const grant = attestation.grant && {
+        scope: scopeKey(attestation.grant.capability.resource.scope), grantId: attestation.grant.grantId,
+        revision: attestation.grant.revision, revokeEpoch: attestation.grant.revokeEpoch,
+        actorId: attestation.grant.grantee.actorId, principalId: attestation.grant.grantee.principalId,
+        resourceKind: attestation.grant.capability.resource.kind, resourceId: attestation.grant.capability.resource.resourceId,
+        action: attestation.grant.capability.action, purpose: attestation.grant.capability.purpose,
+        capabilityId: attestation.grant.capability.capabilityId, policyVersion: attestation.grant.policyVersion,
+      };
+      await sql.query('SET LOCAL ROLE v2_provision');
+      await sql.query('SELECT v2.attest_plan_critique($1,$2,$3,$4,$5,$6,$7,$8,$9)', [...keys, entry,
+        entry.kind === 'schedule' ? plan : null, entry.kind === 'schedule' ? planBytes(plan) : null, grant ?? null]);
+      await sql.query('SET LOCAL ROLE v2_app');
     });
   }
 }

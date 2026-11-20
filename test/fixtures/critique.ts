@@ -13,8 +13,7 @@ import type { UsageSettlement, UsageUnit } from '../../src/contracts/usage.ts';
 import type { CliReceipt } from '../../src/contracts/cli.ts';
 import type { PlanReviewAuthority } from '../../src/planning/critique-ledger.ts';
 import type { PlanPath } from '../../src/contracts/scope.ts';
-import { scopeKey } from '../../src/persistence/postgres.ts';
-import { provision } from '../integration/pg-fixture.ts';
+import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import { reviewer } from '../contracts/fixtures.ts';
 
 const { provider, model, family } = ROUTES.challenger;
@@ -101,12 +100,13 @@ export function independentCritique(plan: PlanVersion, requirements: ContextRequ
 export async function seedPlanCritique(admin: ConnectionPool, _context: TenantContext, plan: PlanVersion, requirements?: ContextRequirements) {
   const keys = [scopeKey(plan.path.scope), plan.path.goalId, plan.path.planId, planDigest(plan)];
   registered.set(canonicalDigest(plan.path), fixtureReviewFor(plan));
-  await provision(admin, async sql => {
+  // Seeded as the bootstrap superuser: 0024 removed every direct write path to the critique tables.
+  await withConnection(admin, client => transaction(client, async sql => {
     await sql.query(`INSERT INTO v2.plan_critique_drafts (scope_id,goal_id,plan_id,plan_digest,body,canonical_bytes)
       VALUES ($1,$2,$3,$4,$5,$6)`, [...keys, plan, planBytes(plan)]);
     for (const entry of independentCritique(plan, requirements)) {
       await sql.query(`INSERT INTO v2.plan_critique_entries (scope_id,goal_id,plan_id,plan_digest,entry_id,body,attested)
         VALUES ($1,$2,$3,$4,$5,$6,true)`, [...keys, critiqueEntryKey(entry), entry]);
     }
-  });
+  }));
 }

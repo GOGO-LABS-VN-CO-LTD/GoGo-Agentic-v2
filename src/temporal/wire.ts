@@ -17,7 +17,7 @@ export const waitRefSchema = z.strictObject({
   kind: z.enum(['question', 'handoff', 'approval', 'timer']), digest, epoch: revision, deadlineMs: revision, recipientDigest: digest.optional(),
 });
 const simpleKinds = z.enum(['create', 'plan', 'approve', 'admitted', 'reject', 'material_replan', 'other',
-  'start_reasoning', 'start_approved_reasoning', 'stop', 'cancel', 'resume', 'finish_cancel', 'critique', 'verify', 'complete', 'stall']);
+  'start_reasoning', 'start_approved_reasoning', 'stop', 'cancel', 'resume', 'resume_blocked', 'finish_cancel', 'critique', 'verify', 'complete', 'stall']);
 const controlSchema = z.union([
   z.strictObject({ kind: simpleKinds }),
   z.strictObject({ kind: z.literal('reasoned'), wait: waitRefSchema.nullable() }),

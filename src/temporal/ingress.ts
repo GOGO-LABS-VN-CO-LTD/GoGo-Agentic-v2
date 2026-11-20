@@ -34,11 +34,12 @@ export class GoalIngress {
     requireContext(context, path.scope, context.scopeEpoch);
     await bindGoal(this.broker, context, path, this.environmentId);
     return this.broker.run(context, access, async sql => {
-      const head = await lockGoal(sql, path);
+      const head = await lockGoal(sql, path, 'metadata');
       return {
         phase: head.workflow_phase ?? 'intake', workflowSequence: head.workflow_sequence,
         projectionLag: head.sequence - head.workflow_sequence, planId: head.plan_id,
         commandRevision: head.revision, admissionOpen: head.admission_open, fenced: head.workflow_fenced,
+        blocked: head.workflow_fenced ? head.workflow_block ?? null : null,
       };
     });
   }

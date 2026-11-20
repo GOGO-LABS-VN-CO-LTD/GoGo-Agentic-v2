@@ -4,7 +4,8 @@ import { Worker } from '@temporalio/worker';
 import type { NativeConnection, WorkerOptions } from '@temporalio/worker';
 import type { Product } from '../contracts/scope.ts';
 import { id } from '../contracts/scope.ts';
-import type { GoalOrder } from './store.ts';
+import type { GoalOrder, WorkflowNotice } from './store.ts';
+import { withTimeout } from '../persistence/postgres.ts';
 import { controlActivities, reasoningActivities } from './activities.ts';
 import type { RunReasoning } from './activities.ts';
 import { workflowQueues } from './wire.ts';
@@ -15,23 +16,42 @@ export const workflowsPath = fileURLToPath(new URL(import.meta.url.endsWith('.ts
 type WorkerConfig = {
   connection: NativeConnection; namespace: string; environmentId: string; scope: Product; buildId: string; order: GoalOrder;
 };
+type ControlWorkerConfig = WorkerConfig & { notifyWorkflow: (event: WorkflowNotice) => Promise<void> };
 
-export function createGoalWorker(config: WorkerConfig, reasoning?: RunReasoning): Promise<Worker> {
+export function createGoalWorker(config: ControlWorkerConfig): Promise<Worker>;
+export function createGoalWorker(config: WorkerConfig, reasoning: RunReasoning): Promise<Worker>;
+export function createGoalWorker(config: WorkerConfig & Partial<ControlWorkerConfig>, reasoning?: RunReasoning): Promise<Worker> {
   const queues = workflowQueues(config.environmentId, config.scope);
   const common: WorkerOptions = {
     connection: config.connection, namespace: config.namespace, buildId: id.parse(config.buildId),
     taskQueue: reasoning ? queues.reasoning : queues.control,
     shutdownGraceTime: '20 seconds', shutdownForceTime: '30 seconds',
   };
-  const relay = reasoning?.relayNotices;
-  return reasoning ? Worker.create({
+  const notify = config.notifyWorkflow;
+  if (!reasoning && !notify) throw new Error('workflow_notice_adapter_required');
+  const relay = reasoning ? reasoning.relayNotices : notify && (async (environmentId: string, signal: AbortSignal) => {
+    let after = '';
+    while (!signal.aborted) {
+      const paths = await config.order.pendingNoticeGoals(environmentId, after);
+      for (const path of paths) {
+        if (signal.aborted) return;
+        await config.order.deliverNotice(path, event =>
+          withTimeout(() => notify(event), 2_000, 'notice_delivery_timeout')).catch(() => {
+          process.emitWarning('Goal workflow notice delivery failed');
+        });
+        after = path.goalId;
+      }
+      if (paths.length < 32) return;
+    }
+  });
+  return Worker.create({
     plugins: relay ? [{
-      name: 'reasoning-notice-relay',
+      name: reasoning ? 'reasoning-notice-relay' : 'workflow-notice-relay',
       async runWorker(worker, next) {
         const stop = new AbortController();
         const consume = async () => {
           while (!stop.signal.aborted) {
-            await relay(config.environmentId, stop.signal).catch(() => process.emitWarning('Reasoning notice scan failed'));
+            await relay(config.environmentId, stop.signal).catch(() => process.emitWarning('Goal notice scan failed'));
             await delay(1000, undefined, { signal: stop.signal }).catch(() => undefined);
           }
         };
@@ -40,11 +60,9 @@ export function createGoalWorker(config: WorkerConfig, reasoning?: RunReasoning)
         finally { stop.abort(); await running; }
       },
     }] : [],
-    ...common, activities: reasoningActivities(config.order, reasoning),
-    maxConcurrentActivityTaskExecutions: 1,
-  }) : Worker.create({
-    ...common, workflowsPath, activities: controlActivities(config.order),
-    maxConcurrentActivityTaskExecutions: 4,
+    ...common,
+    ...(reasoning ? { activities: reasoningActivities(config.order, reasoning), maxConcurrentActivityTaskExecutions: 1 }
+      : { workflowsPath, activities: controlActivities(config.order), maxConcurrentActivityTaskExecutions: 4 }),
   });
 }
 

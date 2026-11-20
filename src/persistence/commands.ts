@@ -23,6 +23,8 @@ import { readArtifact } from './brain.ts';
 import type { ArtifactDecryptor } from './brain.ts';
 import { appendUsage } from './usage.ts';
 import { UsageLedgerRecordSchema } from '../contracts/usage.ts';
+import { blockReasons } from '../temporal/workflows/protocol.ts';
+import type { WorkflowBlock } from '../temporal/workflows/protocol.ts';
 
 type ReplanAuthority = z.infer<typeof ReplanAuthoritySchema>;
 
@@ -41,6 +43,9 @@ export const CommandSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...commandFields, kind: z.literal('append_usage'), record: UsageLedgerRecordSchema }),
 ]);
 export type Command = z.infer<typeof CommandSchema>;
+export const BlockReasonSchema = z.enum(blockReasons);
+export const WorkflowBlockSchema = z.strictObject({ id: z.uuid(), reason: BlockReasonSchema });
+type InternalCommand = Command | (Pick<Command, keyof typeof commandFields> & { kind: 'workflow_block'; block: WorkflowBlock });
 // The composition root supplies these from the current configuration, grant and budget authorities.
 export type ResolvePlanDigests = (context: TenantContext, path: PlanPath) => Promise<PlanDigests>;
 export type PlanState = Omit<PlanAuthority, keyof PlanDigests>;
@@ -58,7 +63,7 @@ export type CommandAuthority = {
     control: Extract<OwnerControl, { kind: 'reassign_handoff' }>): Promise<boolean>;
   reconcileAdmission?(context: TenantContext, path: GoalPath, live: PlanAuthority): Promise<boolean>;
   reconcileLifecycle?(context: TenantContext, path: GoalPath, control: Extract<OwnerControl, {
-    kind: 'resume' | 'finish_cancel' | 'complete'
+    kind: 'resume' | 'resume_blocked' | 'finish_cancel' | 'complete'
   }>): Promise<boolean>;
   resolveReplan(context: TenantContext, decisionId: string, live: PlanAuthority): Promise<ReplanAuthority>;
 };
@@ -71,6 +76,8 @@ const HeadSchema = z.object({
   workflow_key: digest.nullish(), workflow_lineage: z.uuid().nullish(), workflow_phase: z.string().nullish(),
   workflow_sequence: z.coerce.number().pipe(revision).default(0), workflow_token: digest.nullish(),
   workflow_fenced: z.boolean().default(false),
+  workflow_block: WorkflowBlockSchema.nullish(),
+  workflow_resume_sequence: z.coerce.number().pipe(revision).nullable().optional(),
   workflow_terminal_pending: z.boolean().default(false),
   workflow_needs_reconciliation: z.boolean().default(false),
   workflow_approval_requested: z.boolean().default(false),
@@ -83,10 +90,11 @@ const HeadSchema = z.object({
 export const workflowKey = (environmentId: string, path: GoalPath) => canonicalDigest({ environmentId, path });
 export const goalKey = (path: GoalPath) => [scopeKey(path.scope), path.goalId] as const;
 
-export async function lockGoal(sql: Sql, path: GoalPath) {
+export async function lockGoal(sql: Sql, path: GoalPath, read: 'projection' | 'metadata' = 'projection') {
   const result = await sql.query('SELECT * FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR UPDATE', [...goalKey(path)]);
   if (result.rows.length !== 1) return deny('goal_unavailable');
-  return HeadSchema.parse(result.rows[0]);
+  // A malformed persisted wait can itself be the cause of a fence.
+  return HeadSchema.parse(read === 'metadata' ? { ...result.rows[0], workflow_wait: null } : result.rows[0]);
 }
 
 export async function databaseTime(sql: Sql): Promise<string> {
@@ -185,6 +193,15 @@ export class Commands {
     });
   }
 
+  // Called under the Goal lock by GoalOrder. The fence and its notice commit together.
+  async recordWorkflowBlock(sql: Sql, context: TenantContext, path: GoalPath, block: WorkflowBlock, revision: number) {
+    requireContext(context, path.scope, context.scopeEpoch);
+    if (context.channel !== 'worker') return deny('workflow_worker_required');
+    const key = canonicalDigest({ path, block });
+    await this.#execute(sql, context, { kind: 'workflow_block', block, path, commandId: key, eventId: key,
+      correlationId: key, expectedRevision: revision });
+  }
+
   // A reasoning result and its slot release are one transaction.
   async finishReasoning(context: TenantContext, path: GoalPath, proof: OrderedProof,
     control: Extract<WorkerControl, { kind: 'reasoned' }>): Promise<boolean> {
@@ -210,7 +227,7 @@ export class Commands {
     });
   }
 
-  async #execute(sql: Sql, context: TenantContext, command: Command, proof?: OrderedProof, finishingReasoning = false): Promise<Event> {
+  async #execute(sql: Sql, context: TenantContext, command: InternalCommand, proof?: OrderedProof, finishingReasoning = false): Promise<Event> {
     const keys = [...goalKey(command.path)];
     if (command.kind === 'create_goal') {
       if (!sameGoal(command.path, command.goal.path) || command.expectedRevision !== 0
@@ -219,7 +236,7 @@ export class Commands {
       }
       await insertGoal(sql, command.goal, context.scopeEpoch);
     }
-    const head = await lockGoal(sql, command.path);
+    const head = await lockGoal(sql, command.path, command.kind === 'workflow_block' ? 'metadata' : 'projection');
     const requestHash = canonicalDigest(command);
     const existing = await sql.query(`SELECT request_hash, body FROM v2.inbox
       WHERE scope_id=$1 AND command_id=$2`, [keys[0], command.commandId]);
@@ -228,9 +245,10 @@ export class Commands {
       if (saved.request_hash !== requestHash) return deny('command_id_conflict');
       return EventSchema.parse(saved.body);
     }
-    if (head.workflow_fenced) return deny('workflow_recovery_required');
+    const resuming = command.kind === 'goal_control' && command.control.kind === 'resume_blocked';
+    if (head.workflow_fenced && !resuming && command.kind !== 'workflow_block') return deny('workflow_recovery_required');
     if ((head.workflow_terminal_pending || ['cancelled', 'completed', 'abandoned'].includes(head.workflow_phase ?? ''))
-        && command.kind !== 'append_usage') {
+        && command.kind !== 'append_usage' && command.kind !== 'workflow_block' && !resuming) {
       return deny('goal_terminal');
     }
     if (head.revision !== command.expectedRevision) return deny('revision_conflict');
@@ -245,22 +263,26 @@ export class Commands {
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [...keys, command.commandId, event.eventId, actorId, principalId, requestHash, event]);
     await sql.query(`INSERT INTO v2.outbox (scope_id,goal_id,sequence,command_id,event_id,body,workflow_control,delivery_channel)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [...keys, event.sequence, event.commandId, event.eventId, event, mutation.control ?? null,
-      command.kind === 'reasoning_notice' ? 'reasoning-notice' : 'events']);
+      command.kind === 'reasoning_notice' ? 'reasoning-notice' : command.kind === 'workflow_block' ? 'workflow-notice' : 'events']);
     await sql.query(`INSERT INTO v2.audit
       (scope_id,goal_id,sequence,command_id,actor_id,principal_id,purpose,correlation_id,event_kind,reference_digest)
       VALUES ($1,$2,$3,$4,$5,$6,'command',$7,$8,$9)`,
     [...keys, event.sequence, event.commandId, actorId, principalId, event.correlationId, event.kind, event.reference.digest]);
     const updated = await sql.query(`UPDATE v2.goal_heads SET revision=$3,sequence=$4,scope_epoch=$5,plan_id=$6,admission_open=$7,
-      workflow_needs_reconciliation=$9,workflow_terminal_pending=$10 WHERE scope_id=$1 AND goal_id=$2 AND revision=$8`, [
+      workflow_needs_reconciliation=$9,workflow_terminal_pending=$10,workflow_fenced=$11,workflow_block=$12,
+      workflow_resume_sequence=$13 WHERE scope_id=$1 AND goal_id=$2 AND revision=$8`, [
       ...keys, head.revision + 1, event.sequence, mutation.scopeEpoch, mutation.planId, mutation.admissionOpen, head.revision,
       mutation.needsReconciliation ?? head.workflow_needs_reconciliation,
       head.workflow_terminal_pending || mutation.control?.kind === 'complete' || mutation.control?.kind === 'finish_cancel',
+      head.workflow_fenced || command.kind === 'workflow_block',
+      command.kind === 'workflow_block' ? command.block : head.workflow_block ?? null,
+      command.kind === 'workflow_block' ? null : resuming ? event.sequence : head.workflow_resume_sequence ?? null,
     ]);
     if (updated.rowCount !== 1) return deny('revision_conflict');
     return event;
   }
 
-  async #apply(sql: Sql, context: TenantContext, command: Command, head: Awaited<ReturnType<typeof lockGoal>>,
+  async #apply(sql: Sql, context: TenantContext, command: InternalCommand, head: Awaited<ReturnType<typeof lockGoal>>,
     proof: OrderedProof | undefined, finishingReasoning: boolean): Promise<Mutation> {
     const keys = [...goalKey(command.path)];
     const state = { planId: head.plan_id, scopeEpoch: head.scope_epoch, admissionOpen: head.admission_open };
@@ -349,7 +371,9 @@ export class Commands {
         if (context.channel !== 'worker' || !proof || !currentOrder(head, proof)) return deny('workflow_order_required');
         const reauthorizeAnswer = head.workflow_phase === 'executing' && !head.admission_open
           && await pendingAnswer(sql, command.path, head);
-        if (!reauthorizeAnswer && !['awaiting_approval', 'replanning'].includes(head.workflow_phase ?? '')) {
+        const reauthorizeBlock = !head.admission_open && ['executing', 'verifying'].includes(head.workflow_phase ?? '')
+          && head.workflow_resume_sequence != null && head.workflow_resume_sequence <= head.workflow_sequence;
+        if (!reauthorizeAnswer && !reauthorizeBlock && !['awaiting_approval', 'replanning'].includes(head.workflow_phase ?? '')) {
           return deny('workflow_order_required');
         }
         if (!head.workflow_approval_requested) return deny('workflow_order_required');
@@ -399,6 +423,18 @@ export class Commands {
             || (control.kind === 'reasoned' ? !finishingReasoning : !currentOrder(head, proof)))) {
           return deny('workflow_order_required');
         }
+        if (control.kind === 'resume_blocked') {
+          if (!head.workflow_fenced || head.workflow_block?.id !== control.blockId
+              || head.workflow_block.reason === 'GOAL_WORKFLOW_CANCELLED' || head.workflow_resume_sequence != null) {
+            return deny('workflow_block_mismatch');
+          }
+          const reconcile = this.authority?.reconcileLifecycle?.bind(this.authority);
+          if (!reconcile || !await transactionIO(() => reconcile(context, command.path, control))) return deny('reconciliation_required');
+          // Only after the resolver proves exit and effect disposition may the immutable turn retry.
+          await sql.query(`UPDATE v2.reasoning_segments SET status='queued'
+            WHERE scope_id=$1 AND goal_id=$2 AND status='running'`, keys);
+          return { ...state, control, kind: 'goal_phase', reference: reference(command.commandId, control) };
+        }
         if (control.kind === 'start_approved_reasoning' && (head.workflow_phase !== 'executing' || !head.admission_open
             || head.sequence !== head.workflow_sequence || head.workflow_needs_reconciliation
             || (await sql.query("SELECT 1 FROM v2.reasoning_segments WHERE scope_id=$1 AND goal_id=$2 AND status='running'", keys)).rowCount)) {
@@ -446,6 +482,8 @@ export class Commands {
         [...keys, command.sequence, command.attempt, command.provider, command.code, command.eventId]);
         return { ...state, kind: 'goal_phase', reference: reference(command.eventId, command) };
       }
+      case 'workflow_block':
+        return { ...state, admissionOpen: false, kind: 'goal_phase', reference: reference(command.block.reason, command.block) };
       case 'append_usage':
         await appendUsage(sql, command.record, command.path);
         return { ...state, kind: 'usage', reference: reference(command.record.recordId, command.record) };
@@ -457,15 +495,19 @@ export class Commands {
 // reauthorization advance the Goal. All other controls supersede it.
 export async function reasoningTrigger(sql: Sql, path: GoalPath, sequence: number,
   head: Awaited<ReturnType<typeof lockGoal>>) {
-  if (head.workflow_fenced || sequence > head.workflow_sequence) return null;
+  if (head.workflow_fenced || sequence > head.workflow_sequence
+      || (head.workflow_resume_sequence != null && head.workflow_resume_sequence > head.workflow_sequence)) return null;
   const row = (await sql.query(`SELECT o.workflow_control->>'kind' AS kind,s.token,s.phase
     FROM v2.outbox o JOIN v2.workflow_steps s USING(scope_id,goal_id,sequence)
     WHERE o.scope_id=$1 AND o.goal_id=$2 AND o.sequence=$3 AND s.lineage=$4
       AND NOT EXISTS (SELECT 1 FROM v2.outbox later
         WHERE (later.scope_id,later.goal_id)=(o.scope_id,o.goal_id) AND later.sequence>o.sequence
           AND NOT ((later.workflow_control IS NULL AND later.body->>'kind' IN ('goal_phase','usage'))
+            OR COALESCE(later.workflow_control->>'kind'='resume_blocked', false)
+            OR COALESCE(later.workflow_control->>'kind'='admitted' AND later.sequence>$5
+              AND o.workflow_control->>'kind'='start_approved_reasoning', false)
             OR COALESCE(later.workflow_control->>'kind'='admitted' AND o.workflow_control->>'kind'='answer', false)))`,
-  [...goalKey(path), sequence, head.workflow_lineage])).rows[0];
+  [...goalKey(path), sequence, head.workflow_lineage, head.workflow_resume_sequence ?? null])).rows[0];
   if (!row || row.phase !== head.workflow_phase
       || (row.phase === 'reasoning' ? !['start_reasoning','answer','resume'].includes(String(row.kind))
         : row.phase !== 'executing' || !['start_approved_reasoning','answer'].includes(String(row.kind)))) return null;
@@ -484,7 +526,7 @@ export function currentOrder(head: z.infer<typeof HeadSchema>, proof: OrderedPro
 }
 
 export type OutboxClaim = { event: Event; workerId: string; fencingToken: string };
-type DeliveryChannel = 'events' | 'reasoning-notice';
+type DeliveryChannel = 'events' | 'reasoning-notice' | 'workflow-notice';
 type DeliveryAck = { eventId: string; workerId: string; fencingToken: string };
 const outboxRequest = { purpose: 'jobs', action: 'read' } as const;
 

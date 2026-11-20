@@ -184,6 +184,8 @@ export class Effects {
 
   async #state(sql: Sql, context: TenantContext, intent: ActionIntent) {
     const head = await lockGoal(sql, intent.path);
+    if (head.workflow_fenced || (head.workflow_resume_sequence != null
+        && head.workflow_resume_sequence > head.workflow_sequence)) return deny('workflow_recovery_required');
     const prePlan = head.workflow_phase === 'reasoning' && !head.admission_open && head.plan_id !== intent.path.planId;
     if (!head.admission_open && !prePlan) return deny('current_owner_approval_required');
     return { head, prePlan, plan: await loadPlan(sql, context, intent.path, head, prePlan ? intent.path.planId : head.plan_id) };

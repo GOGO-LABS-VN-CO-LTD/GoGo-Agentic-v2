@@ -9,7 +9,16 @@ export type Control =
   | { kind: 'reassign_handoff'; digest: string; epoch: number; recipientDigest: string }
   | { kind: 'answer' | 'expire'; digest: string; epoch: number }
   | { kind: 'create' | 'plan' | 'approve' | 'admitted' | 'reject' | 'material_replan' | 'other'
-      | 'start_reasoning' | 'start_approved_reasoning' | 'stop' | 'cancel' | 'resume' | 'finish_cancel' | 'critique' | 'verify' | 'complete' | 'stall' };
+      | 'start_reasoning' | 'start_approved_reasoning' | 'stop' | 'cancel' | 'resume' | 'resume_blocked'
+      | 'finish_cancel' | 'critique' | 'verify' | 'complete' | 'stall' };
+
+export const blockReasons = [
+  'GOAL_SCHEMA_MISMATCH', 'GOAL_INVALID_INPUT', 'GOAL_AUTHORITY_REVOKED', 'GOAL_UNSUPPORTED_REASONING_HISTORY',
+  'GOAL_REASONING_FENCED', 'GOAL_PERMANENT_FAILURE', 'GOAL_RETRY_BUDGET_EXHAUSTED', 'GOAL_WORKFLOW_CANCELLED',
+] as const;
+export type BlockReason = typeof blockReasons[number];
+export type WorkflowBlock = { id: string; reason: BlockReason };
+export type RetryProgress = { failures: number; retryAt: number; reason?: BlockReason };
 
 export type Pending = { kind: 'event'; sequence: number; fingerprint: string; control: Control };
 export type Poll = Pending | { kind: 'idle' } | { kind: 'fenced' };
@@ -27,6 +36,11 @@ export type Snapshot = {
   reasoningTrigger?: Cursor | null;
   pausedFrom: Goal['phase'] | null;
   fence: boolean;
+  blocked?: WorkflowBlock | null;
+  blockRecorded?: boolean;
+  recoveryThrough?: number;
+  reasoningRetry?: RetryProgress;
+  stallPending?: boolean;
   pending: Pending | null;
   wake: number;
 };
@@ -46,7 +60,8 @@ export type ControlActivities = {
   admit: (anchor: Anchor) => Promise<'ok' | 'blocked'>;
   timer: (anchor: Anchor, wait: WaitRef) => Promise<'ok' | 'blocked'>;
   stall: (anchor: Anchor) => Promise<void>;
-  fence: (ref: GoalRef) => Promise<void>;
+  block: (ref: GoalRef, block: WorkflowBlock) => Promise<'recorded' | 'fenced'>;
+  resumeBlocked: (ref: GoalRef, blockId: string) => Promise<number | null>;
 };
 export type ReasoningAnchor = Anchor & { trigger?: Cursor };
 export type ReasoningActivities = { cancelWaiter: (anchor: ReasoningAnchor) => Promise<void>; reason: (anchor: ReasoningAnchor) => Promise<'complete' | 'superseded' | 'queued'> };
@@ -54,6 +69,7 @@ export type ReasoningActivities = { cancelWaiter: (anchor: ReasoningAnchor) => P
 export const ENVELOPE_BYTES = 4096;
 export const WORKFLOW_TYPE = 'goalWorkflow';
 export const WAKE_SIGNAL = 'goalWake';
+export const RETRY_FENCE_SIGNAL = 'goalRetryFence';
 export const STATE_QUERY = 'goalState';
 export const POLL_MS = 15_000;
 
@@ -103,6 +119,7 @@ function propose(state: Snapshot, control: Control, orderedTurns: boolean): Snap
       return phase === 'awaiting_approval' || phase === 'replanning'
         ? { ...state, phase: 'awaiting_approval', admission: true } : state;
     case 'admitted':
+      if (orderedTurns && state.phase === 'verifying' && state.admission) return { ...state, admission: false };
       return phase === 'awaiting_approval' || (orderedTurns && phase === 'executing' && state.admission)
         ? { ...state, phase: 'executing', admission: false } : state;
     case 'reject':
@@ -125,6 +142,9 @@ function propose(state: Snapshot, control: Control, orderedTurns: boolean): Snap
       return { ...state, phase: next === 'executing' || next === 'verifying' ? 'awaiting_approval' : next,
         reasoning: next === 'reasoning', pausedFrom: null, admission: next === 'executing' || next === 'verifying' };
     }
+    case 'resume_blocked':
+      return { ...state, admission: state.admission || phase === 'executing' || phase === 'verifying',
+        ...(state.approvedReasoning && state.wait ? { reauthorizeAnswer: true } : {}) };
     case 'finish_cancel':
       return phase === 'cancelling' ? { ...state, phase: 'cancelled' } : state;
     case 'critique':

@@ -80,20 +80,26 @@ void test('G2-04 an approved wait resumed after stop orders reauthorization afte
   }
 });
 
-void test('G2-13 markerless replay refuses to register handlers or resume the Goal', async () => {
+void test('G2-13 and V2-R01 markerless replay refuses to register handlers or resume the Goal', async () => {
   const { goalWorkflow } = await import('../../src/temporal/workflows/goal.ts');
   const handlers = new Map<string, unknown>();
+  let missing = '';
   const activator = { info: { runId: 'legacy' }, queryHandlers: handlers, signalHandlers: handlers,
-    patchInternal: (marker: string) => marker !== 'v2-reasoning-trigger',
+    patchInternal: (marker: string) => marker !== missing,
     dispatchBufferedSignals() { throw new Error('markerless workflow installed its wake handler'); } };
   Object.defineProperty(globalThis, '__TEMPORAL_ACTIVATOR__', { configurable: true, value: activator });
   try {
-    for (const continuation of [
-      { ...initial, phase: 'waiting_input', approvedReasoning: true, wait },
-      { ...initial, phase: 'executing', reasoning: true, cursor: { sequence: 5, token: 'e'.repeat(64) } },
-    ] satisfies Snapshot[]) {
-      await assert.rejects(goalWorkflow({ goal: initial.goal, reasoningQueue: initial.reasoningQueue, continuation }),
-        /unsupported_reasoning_history/);
+    for (const [marker, reason] of [
+      ['v2-reasoning-trigger', /unsupported_reasoning_history/],
+      ['v2-workflow-retry-budget', /unsupported_workflow_retry_history/],
+    ] as const) {
+      missing = marker;
+      for (const continuation of [
+        { ...initial, phase: 'waiting_input', approvedReasoning: true, wait },
+        { ...initial, phase: 'executing', reasoning: true, cursor: { sequence: 5, token: 'e'.repeat(64) } },
+      ] satisfies Snapshot[]) {
+        await assert.rejects(goalWorkflow({ goal: initial.goal, reasoningQueue: initial.reasoningQueue, continuation }), reason);
+      }
     }
     assert.equal(handlers.size, 0);
   } finally { Reflect.deleteProperty(globalThis, '__TEMPORAL_ACTIVATOR__'); }

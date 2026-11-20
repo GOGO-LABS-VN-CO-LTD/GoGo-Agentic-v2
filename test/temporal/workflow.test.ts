@@ -1,20 +1,32 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { STATE_QUERY, WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
+import { ApplicationFailure, Context } from '@temporalio/activity';
+import { RETRY_FENCE_SIGNAL, STATE_QUERY, WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
 import type { ControlActivities, Pending, ReasoningActivities, Snapshot, Step } from '../../src/temporal/workflows/protocol.ts';
+import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { namespace } from '../integration/temporal-fixture.ts';
 import { withTopology } from '../integration/temporal-topology.ts';
+
+const unusedRecovery = {
+  block: () => assert.fail('unexpected workflow block'),
+  resumeBlocked: () => assert.fail('unexpected resume check'),
+} satisfies Pick<ControlActivities, 'block' | 'resumeBlocked'>;
 
 void test('Workflow behavior on the pinned Temporal server', {
   skip: process.env.V2_TEMPORAL_UNIT !== '1' ? 'Run on the DEV Docker host with npm run test:temporal:unit' : false,
   timeout: 480_000,
 }, t => withTopology(async ({ first }) => {
-  const [{ Client }, { NativeConnection, Runtime, Worker }, { workflowsPath }] = await Promise.all([
+  const [{ Client }, { DefaultLogger, NativeConnection, Runtime, Worker }, { workflowsPath }] = await Promise.all([
     import('@temporalio/client'), import('@temporalio/worker'), import('../../src/temporal/worker.ts'),
   ]);
   // Reserve SIGTERM for the Node test runner's file deadline.
-  Runtime.install({ shutdownSignals: [] });
+  const retryWarnings: string[] = [];
+  Runtime.install({ shutdownSignals: [], logger: new DefaultLogger('WARN', entry => {
+    if (entry.message === 'Goal transition retry threshold reached') {
+      retryWarnings.push(`${String(entry.meta?.workflowId)}/${String(entry.meta?.operation)}`);
+    }
+  }) });
   const connection = await NativeConnection.connect({ address: first.address });
   try {
     const client = new Client({ connection: first.connection, namespace });
@@ -23,6 +35,100 @@ void test('Workflow behavior on the pinned Temporal server', {
       // Worker.create can fail validation after allocating workflow threads.
       debugMode: true,
     } as const;
+    await t.test('V2-R01 transient retries recover or block and cancellation fencing parks at its budget', async st => {
+      const goal = 'f'.repeat(64);
+      const token = 'a'.repeat(64);
+      const attempts = new Map<string, number[]>();
+      const workflowId = () => Context.current().info.workflowExecution?.workflowId ?? assert.fail('missing Workflow context');
+      const starts = (operation: string) => {
+        const { attempt } = Context.current().info;
+        const key = `${workflowId()}/${operation}`;
+        const series = attempts.get(key) ?? [];
+        if (attempt === 1) series.push(Date.now());
+        attempts.set(key, series);
+        return series.length;
+      };
+      const events: Pending['control'][] = [{ kind: 'cancel' }, { kind: 'finish_cancel' }];
+      let repaired = false;
+      const activities = {
+        poll: ({ cursor }) => {
+          const kind = events[cursor.sequence];
+          return Promise.resolve(workflowId() === 'retry-cancel' || !kind ? { kind: 'idle' }
+            : { kind: 'event', sequence: cursor.sequence + 1, fingerprint: token, control: kind });
+        },
+        commit: ({ pending }) => {
+          const runs = starts('commit');
+          if (workflowId() === 'retry-exhausted' || (pending.sequence === 1 && runs <= 2)) {
+            throw ApplicationFailure.retryable('fixture temporary outage', 'GOAL_ACTIVITY_UNAVAILABLE');
+          }
+          return Promise.resolve({ kind: 'ok', cursor: { sequence: pending.sequence, token } });
+        },
+        admit: () => Promise.resolve('blocked'),
+        timer: () => Promise.resolve('blocked'),
+        stall: () => Promise.resolve(),
+        block: () => {
+          starts('fence');
+          if (workflowId() === 'retry-cancel' && !repaired) {
+            throw ApplicationFailure.retryable('fixture fence outage', 'GOAL_ACTIVITY_UNAVAILABLE');
+          }
+          return Promise.resolve('recorded');
+        },
+        resumeBlocked: () => Promise.resolve(null),
+      } satisfies ControlActivities;
+      const taskQueue = 'unit-retry-budget';
+      const worker = await Worker.create({ ...workerOptions, taskQueue, activities });
+      const signal = AbortSignal.any([st.signal, AbortSignal.timeout(80_000)]);
+      await worker.runUntil(() => first.connection.withAbortSignal(signal, async () => {
+        const start = (workflowId: string) => client.workflow.start(WORKFLOW_TYPE, {
+          workflowId, taskQueue, args: [{ goal, reasoningQueue: taskQueue }],
+        });
+        const [recovered, exhausted, cancelling] = await Promise.all([
+          start('retry-recovered'), start('retry-exhausted'), start('retry-cancel'),
+        ]);
+        const atState = async (run: typeof cancelling, match: (state: Snapshot) => boolean) => {
+          for (;;) {
+            const state = await run.query<Snapshot>(STATE_QUERY).catch(() => null);
+            if (state && match(state)) return state;
+            await delay(50, undefined, { signal });
+          }
+        };
+        await atState(cancelling, state => state.lineage !== null);
+        await cancelling.cancel();
+        await recovered.result();
+        const blocked = await atState(exhausted, state => state.blockRecorded === true);
+        assert.equal(blocked.blocked?.reason, 'GOAL_RETRY_BUDGET_EXHAUSTED');
+        assert.equal(blocked.admission, false);
+        assert.equal(blocked.pending?.sequence, 1);
+        assert.equal(attempts.get('retry-exhausted/commit')?.length, transitionRetry.attempts);
+        assert.equal(attempts.get('retry-exhausted/fence')?.length, 1);
+        const timestamps = attempts.get('retry-recovered/commit') ?? [];
+        assert.equal(timestamps.length, 4, 'two failed invocations plus two commits');
+        assert.ok((timestamps[1] ?? 0) - (timestamps[0] ?? 0) >= transitionRetry.initialDelayMs);
+        assert.ok((timestamps[2] ?? 0) - (timestamps[1] ?? 0) >= 2 * transitionRetry.initialDelayMs);
+        const cancelled = await atState(cancelling, state => state.blocked?.reason === 'GOAL_WORKFLOW_CANCELLED');
+        const blockId = cancelled.blocked?.id ?? assert.fail('missing cancellation fence');
+        while ((attempts.get('retry-cancel/fence')?.length ?? 0) < transitionRetry.attempts) {
+          await delay(50, undefined, { signal });
+        }
+        // The final invocation still has SDK retries. Wait for the workflow to park.
+        await delay(8_000, undefined, { signal });
+        assert.equal(attempts.get('retry-cancel/fence')?.length, transitionRetry.attempts);
+        assert.equal((await cancelling.query<Snapshot>(STATE_QUERY)).blockRecorded, false);
+        for (const warning of ['retry-recovered/commit', 'retry-exhausted/commit', 'retry-cancel/fence']) {
+          assert.equal(retryWarnings.filter(value => value === warning).length, 1, warning);
+        }
+        await cancelling.signal(RETRY_FENCE_SIGNAL, 'wrong-incident');
+        await delay(300, undefined, { signal });
+        assert.equal(attempts.get('retry-cancel/fence')?.length, transitionRetry.attempts);
+        repaired = true;
+        await cancelling.signal(RETRY_FENCE_SIGNAL, blockId);
+        await assert.rejects(cancelling.result(), { name: 'WorkflowFailedError' });
+        assert.equal((await cancelling.describe()).status.name, 'CANCELLED');
+        assert.equal(attempts.get('retry-cancel/fence')?.length, transitionRetry.attempts + 1);
+        await exhausted.terminate();
+      }));
+    });
+
     await t.test('workflow owns the wait deadline', { timeout: 120_000 }, async st => {
       const goal = 'a'.repeat(64);
       const events: Pending[] = [];
@@ -42,7 +148,7 @@ void test('Workflow behavior on the pinned Temporal server', {
           return Promise.resolve('ok');
         },
         stall: () => Promise.resolve(),
-        fence: () => Promise.resolve(),
+        ...unusedRecovery,
       } satisfies ControlActivities;
       const worker = await Worker.create({
         ...workerOptions, taskQueue: 'unit-control', activities,
@@ -86,7 +192,7 @@ void test('Workflow behavior on the pinned Temporal server', {
         admit: () => Promise.resolve('blocked'),
         timer: () => Promise.resolve('blocked'),
         stall: () => Promise.resolve(),
-        fence: () => Promise.resolve(),
+        ...unusedRecovery,
         cancelWaiter: () => Promise.resolve(),
         reason: input => {
           observed = input;
@@ -134,7 +240,7 @@ void test('Workflow behavior on the pinned Temporal server', {
         admit: () => Promise.resolve('blocked'),
         timer: () => assert.fail('wait expired before history rollover'),
         stall: () => Promise.resolve(),
-        fence: () => Promise.resolve(),
+        ...unusedRecovery,
       } satisfies ControlActivities;
       const worker = await Worker.create({ ...workerOptions, taskQueue: 'unit-rollover', activities });
       const signal = AbortSignal.any([st.signal, AbortSignal.timeout(155_000)]);

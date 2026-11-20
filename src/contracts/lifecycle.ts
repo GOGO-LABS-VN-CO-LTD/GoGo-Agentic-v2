@@ -20,6 +20,7 @@ export const OwnerControlSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('stop') }),
   z.strictObject({ kind: z.literal('cancel'), reason: EvidenceRefSchema, confirmed: z.literal(true) }),
   z.strictObject({ kind: z.literal('resume'), evidence: EvidenceRefSchema }),
+  z.strictObject({ kind: z.literal('resume_blocked'), blockId: z.uuid(), evidence: EvidenceRefSchema }),
   z.strictObject({ kind: z.literal('finish_cancel'), evidence: EvidenceRefSchema }),
   z.strictObject({ kind: z.literal('critique') }),
   z.strictObject({ kind: z.literal('verify') }),

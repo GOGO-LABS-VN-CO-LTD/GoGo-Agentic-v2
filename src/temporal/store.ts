@@ -6,11 +6,11 @@ import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, GoalPathSchema } from '../contracts/scope.ts';
 import type { GoalPath, Product } from '../contracts/scope.ts';
-import { Commands, currentOrder, goalKey, lockGoal, reasoningTrigger, workflowKey } from '../persistence/commands.ts';
+import { BlockReasonSchema, Commands, currentOrder, deliverNext, goalKey, lockGoal, reasoningTrigger, workflowKey } from '../persistence/commands.ts';
 import { scopeKey } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 import { anchorSchema, goalRefSchema, project, reasoningAnchorSchema, stepSchema, waitDigest, waitRefSchema } from './wire.ts';
-import type { Anchor, ControlActivities, Cursor, GoalRef, Poll, ReasoningActivities, ReasoningAnchor, Step, WaitRef } from './workflows/protocol.ts';
+import type { Anchor, BlockReason, ControlActivities, Cursor, GoalRef, Poll, ReasoningActivities, ReasoningAnchor, Step, WaitRef, WorkflowBlock } from './workflows/protocol.ts';
 import type { WorkerControl } from '../contracts/lifecycle.ts';
 
 type Head = Awaited<ReturnType<typeof lockGoal>>;
@@ -18,20 +18,16 @@ type Reasoned = Extract<WorkerControl, { kind: 'reasoned' }>;
 type Claim = { status: 'ready'; path: GoalPath } | { status: 'busy' | 'uncertain' | 'superseded' };
 const request = { purpose: 'command', action: 'read' } as const;
 const lockedProof = (anchor: Anchor) => ({ lineage: anchor.ref.lineage, sequence: anchor.cursor.sequence, token: anchor.cursor.token ?? '' });
+export type WorkflowNotice = { path: GoalPath; eventId: string; code: BlockReason };
 
 async function eventAt(sql: Sql, path: GoalPath, sequence: number) {
   const row = (await sql.query(`SELECT body,workflow_control FROM v2.outbox
     WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3`, [...goalKey(path), sequence])).rows[0];
-  if (!row) return null;
-  try {
-    return project(EventSchema.parse(row.body), row.workflow_control);
-  } catch {
-    return null;
-  }
+  return row ? project(EventSchema.parse(row.body), row.workflow_control) : null;
 }
 
 async function fence(sql: Sql, path: GoalPath) {
-  await sql.query(`UPDATE v2.goal_heads SET workflow_fenced=true,admission_open=false
+  await sql.query(`UPDATE v2.goal_heads SET workflow_fenced=true,admission_open=false,workflow_block=NULL,workflow_resume_sequence=NULL
     WHERE scope_id=$1 AND goal_id=$2`, [...goalKey(path)]);
   return { kind: 'fenced' } as const;
 }
@@ -55,20 +51,22 @@ export class GoalOrder {
     if (worker.channel !== 'worker') deny('workflow_worker_required');
   }
 
-  async #run<T>(input: GoalRef, work: (sql: Sql, path: GoalPath, head: Head) => Promise<T>, missing: () => T): Promise<T> {
+  async #run<T>(input: GoalRef, work: (sql: Sql, path: GoalPath, head: Head) => Promise<T>, missing: () => T,
+    read: 'projection' | 'metadata' = 'projection'): Promise<T> {
     const ref = goalRefSchema.parse(input);
     return this.broker.run(this.worker, request, async sql => {
       const row = (await sql.query('SELECT goal_id FROM v2.goal_heads WHERE scope_id=$1 AND workflow_key=$2',
         [scopeKey(this.scope), ref.goal])).rows[0];
       if (!row) return missing();
       const path = GoalPathSchema.parse({ scope: this.scope, goalId: row.goal_id });
-      return work(sql, path, await lockGoal(sql, path));
+      return work(sql, path, await lockGoal(sql, path, read));
     });
   }
 
   async verifyRestoredCursor(input: Anchor): Promise<boolean> {
     const { ref, cursor } = anchorSchema.parse(input);
     return this.#run(ref, async (sql, path, head) => {
+      if (head.workflow_fenced) return false;
       const matches = await sameProjection(sql, path, head, ref, cursor);
       if (!matches) await fence(sql, path);
       return matches;
@@ -78,7 +76,8 @@ export class GoalOrder {
   async poll(input: Anchor): Promise<Poll> {
     const { ref, cursor } = anchorSchema.parse(input);
     return this.#run(ref, async (sql, path, head) => {
-      if (!head.workflow_lineage && !head.workflow_fenced && cursor.sequence === 0 && head.workflow_sequence === 0) {
+      if (head.workflow_fenced) return { kind: 'fenced' };
+      if (!head.workflow_lineage && cursor.sequence === 0 && head.workflow_sequence === 0) {
         await sql.query('UPDATE v2.goal_heads SET workflow_lineage=$3 WHERE scope_id=$1 AND goal_id=$2', [...goalKey(path), ref.lineage]);
         head.workflow_lineage = ref.lineage;
       }
@@ -92,7 +91,8 @@ export class GoalOrder {
     const step = stepSchema.parse(input);
     const { ref, before, pending, phase } = step;
     return this.#run(ref, async (sql, path, head) => {
-      if (head.workflow_fenced || pending.sequence !== before.sequence + 1) return fence(sql, path);
+      if (head.workflow_fenced) return { kind: 'fenced' };
+      if (pending.sequence !== before.sequence + 1) return fence(sql, path);
       const actual = await eventAt(sql, path, pending.sequence);
       if (!actual || canonicalDigest(actual) !== canonicalDigest(pending)) return fence(sql, path);
       const token = canonicalDigest(step);
@@ -128,15 +128,16 @@ export class GoalOrder {
         const rows = (await sql.query(`SELECT workflow_control FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2
           AND sequence <= $3 AND workflow_control->>'kind'='reasoned' ORDER BY sequence DESC LIMIT 1`,
         [...goalKey(path), proof.sequence])).rows;
-        const record = LifecycleRecordSchema.safeParse(rows[0]?.workflow_control);
-        if (!wait || !record.success || record.data.kind !== 'reasoned' || !record.data.wait
-          || wait.epoch < record.data.wait.epoch || wait.digest !== waitDigest(record.data.wait.reference)) return null;
-        return { ...fields, kind: 'goal_control', control: { kind: 'expire', wait: record.data.wait.reference, epoch: wait.epoch } };
+        if (!wait || !rows[0]) return null;
+        const record = LifecycleRecordSchema.parse(rows[0].workflow_control);
+        if (record.kind !== 'reasoned' || !record.wait || wait.epoch < record.wait.epoch
+            || wait.digest !== waitDigest(record.wait.reference)) return null;
+        return { ...fields, kind: 'goal_control', control: { kind: 'expire', wait: record.wait.reference, epoch: wait.epoch } };
       }
       const row = (await sql.query(`SELECT body FROM v2.approvals WHERE scope_id=$1 AND goal_id=$2 AND plan_id=$3
         AND task_id IS NULL AND body->>'decision' IN ('approve','reject') ORDER BY decision_sequence DESC LIMIT 1`,
       [...goalKey(path), head.plan_id])).rows[0];
-      if (!row) return null;
+      if (!row) return deny('workflow_approval_missing');
       const approval = ApprovalSchema.parse(row.body);
       return { ...fields, kind: 'admit_plan', approvalId: approval.approvalId };
     }, () => null);
@@ -145,8 +146,8 @@ export class GoalOrder {
       await this.commands.ordered(this.worker, candidate, proof);
       return 'ok';
     } catch (error) {
-      if (error instanceof Error && ['current_owner_approval_required', 'workflow_order_required', 'revision_conflict',
-        'stale_plan_binding', 'grant_unavailable', 'workflow_recovery_required', 'reconciliation_required', 'goal_wait_not_due', 'stale_goal_wait'].includes(error.message)) return 'blocked';
+      if (error instanceof Error && ['workflow_order_required', 'revision_conflict', 'workflow_recovery_required',
+        'reconciliation_required', 'goal_wait_not_due', 'stale_goal_wait'].includes(error.message)) return 'blocked';
       throw error;
     }
   }
@@ -154,8 +155,48 @@ export class GoalOrder {
   admit(anchor: Anchor) { return this.#ordered(anchor, 'admit'); }
   timer(anchor: Anchor, wait: WaitRef) { return this.#ordered(anchor, 'timer', waitRefSchema.parse(wait)); }
   async stall(anchor: Anchor) { await this.#ordered(anchor, 'stall'); }
-  async fence(ref: GoalRef) {
-    await this.#run(ref, async (sql, path) => { await fence(sql, path); }, () => undefined);
+  block(ref: GoalRef, block: WorkflowBlock): ReturnType<ControlActivities['block']> {
+    return this.#run<'recorded' | 'fenced'>(ref, async (sql, path, head) => {
+      if (head.workflow_lineage && head.workflow_lineage !== ref.lineage) return 'fenced';
+      if (head.workflow_block?.id === block.id) return 'recorded';
+      if (head.workflow_fenced && (!head.workflow_block || block.reason !== 'GOAL_WORKFLOW_CANCELLED')) return 'fenced';
+      if (!head.workflow_lineage) {
+        await sql.query('UPDATE v2.goal_heads SET workflow_lineage=$3 WHERE scope_id=$1 AND goal_id=$2', [...goalKey(path), ref.lineage]);
+      }
+      await this.commands.recordWorkflowBlock(sql, this.worker, path, block, head.revision);
+      return 'recorded';
+    }, () => 'fenced', 'metadata');
+  }
+
+  resumeBlocked(ref: GoalRef, blockId: string): ReturnType<ControlActivities['resumeBlocked']> {
+    return this.#run<number | null>(ref, async (sql, path, head) => {
+      if (head.workflow_lineage !== ref.lineage || head.workflow_block?.id !== blockId
+          || head.workflow_resume_sequence == null) return null;
+      const sequence = head.workflow_resume_sequence;
+      const row = (await sql.query(`SELECT workflow_control FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3`,
+        [...goalKey(path), sequence])).rows[0];
+      const control = LifecycleRecordSchema.parse(row?.workflow_control);
+      if (control.kind !== 'resume_blocked' || control.blockId !== blockId) return null;
+      if (head.workflow_fenced) {
+        await sql.query('UPDATE v2.goal_heads SET workflow_fenced=false WHERE scope_id=$1 AND goal_id=$2', [...goalKey(path)]);
+      }
+      return sequence;
+    }, () => null);
+  }
+
+  pendingNoticeGoals(environmentId: string, after: string): Promise<GoalPath[]> {
+    return this.broker.run(this.worker, { purpose: 'jobs', action: 'read' }, async sql => {
+      const rows = await sql.query(`SELECT DISTINCT o.goal_id FROM v2.outbox o JOIN v2.goals g USING (scope_id,goal_id)
+        WHERE o.scope_id=$1 AND g.body->>'environmentId'=$2 AND o.goal_id>$3
+          AND o.delivery_channel='workflow-notice' AND o.delivered_at IS NULL ORDER BY o.goal_id LIMIT 32`,
+      [scopeKey(this.scope), environmentId, after]);
+      return rows.rows.map(row => GoalPathSchema.parse({ scope: this.scope, goalId: row.goal_id }));
+    });
+  }
+
+  deliverNotice(path: GoalPath, send: (notice: WorkflowNotice) => Promise<void>): Promise<boolean> {
+    return deliverNext(this.broker, this.worker, path, event =>
+      send({ path, eventId: event.eventId, code: BlockReasonSchema.parse(event.reference.evidenceId) }), 'workflow-notice');
   }
 
   #eligible(input: ReasoningAnchor) {
@@ -225,7 +266,7 @@ export class GoalOrder {
 // taken from the DB and checked against the calling composition root.
 export async function bindGoal(broker: ConnectionBroker, context: TenantContext, path: GoalPath, environmentId: string) {
   return broker.run(context, request, async sql => {
-    const head = await lockGoal(sql, path);
+    const head = await lockGoal(sql, path, 'metadata');
     const row = (await sql.query('SELECT body->>\'environmentId\' AS environment FROM v2.goals WHERE scope_id=$1 AND goal_id=$2',
       [...goalKey(path)])).rows[0];
     if (row?.environment !== environmentId) return deny('workflow_environment_mismatch');

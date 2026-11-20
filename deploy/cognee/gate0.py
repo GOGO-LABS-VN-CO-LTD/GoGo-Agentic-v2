@@ -431,19 +431,19 @@ def compose_config(run_id, extra=None):
     return json.dumps(config).encode()
 
 
-def owned_resources(kind, run_id):
+def remove_owned(kind, resource, run_id):
+    if kind == "volume":
+        # Docker removes volumes by name. Run-specific names are never reused.
+        if resource not in {resource_name("data", run_id), resource_name("pgdata", run_id)}:
+            return
+    elif not re.fullmatch(r"[a-f0-9]{64}", resource):
+        raise Blocked(f"S-9 expected a full {kind} ID for cleanup")
     template = "{{json .Config.Labels}}" if kind == "container" else "{{json .Labels}}"
-    for resource in project_resources(kind, run_id):
-        if kind == "volume":
-            # Docker removes volumes by name. Run-specific names are never reused.
-            if resource not in {resource_name("data", run_id), resource_name("pgdata", run_id)}:
-                continue
-        elif not re.fullmatch(r"[a-f0-9]{64}", resource):
-            raise Blocked(f"S-9 expected a full {kind} ID for cleanup")
-        labels = json.loads(run(DOCKER + [kind, "inspect", "--format", template, resource],
-                                f"Cannot verify Gate 0 {kind} ownership")) or {}
-        if labels.get(PROJECT_LABEL) == PROJECT and labels.get(RUN_LABEL) == run_id:
-            yield resource
+    labels = json.loads(run(DOCKER + [kind, "inspect", "--format", template, resource],
+                            f"Cannot verify Gate 0 {kind} ownership"))
+    if isinstance(labels, dict) and labels.get(PROJECT_LABEL) == PROJECT and labels.get(RUN_LABEL) == run_id:
+        flags = ["--force"] if kind == "container" else []
+        run(DOCKER + [kind, "rm", *flags, resource], f"Scoped {kind} cleanup failed", timeout=15)
 
 
 def ownership_id(directory):
@@ -461,18 +461,42 @@ def ownership_id(directory):
 
 def cleanup(run_id):
     docker_ready()
-    for kind in ("container", "network", "volume"):
-        for resource in owned_resources(kind, run_id):
-            flags = ["--force"] if kind == "container" else []
-            run(DOCKER + [kind, "rm", *flags, resource], f"Scoped {kind} cleanup failed", timeout=15)
-    if any(next(owned_resources(kind, run_id), None) for kind in ("container", "network", "volume")):
-        raise Blocked("Gate 0 resources remain after scoped cleanup")
+    kinds = ("container", "network", "volume")
+    for kind in kinds:
+        try:
+            resources = project_resources(kind, run_id)
+        except Blocked:
+            continue
+        for resource in resources:
+            try:
+                remove_owned(kind, resource, run_id)
+            except (Blocked, ValueError):
+                # An auto-removed client may disappear before inspect or rm.
+                # The final label inventory determines whether cleanup succeeded.
+                continue
+
+    pending = []
+    for kind in kinds:
+        try:
+            remaining = project_resources(kind, run_id)
+        except Blocked:
+            pending.append(f"{kind} inventory unavailable")
+            continue
+        if kind == "volume":
+            remaining = [resource for resource in remaining if resource != MODEL_VOLUME]
+        if remaining:
+            pending.append(f"{kind} remaining: {', '.join(remaining)}")
+    if pending:
+        raise Blocked("Scoped cleanup incomplete: " + "; ".join(pending))
+    print("Scoped cleanup verified: no run-labelled containers, networks or non-cache volumes remain")
 
 
 def private_path(directory, run_id):
-    path = directory.parent / (".gogo-brain-gate0-" + run_id)
-    if path == directory:
-        raise Blocked("Principal directory must be outside the evidence directory")
+    root = (Path.home() / ".local/state/gogo-brain-gate0").resolve()
+    path = root / run_id
+    evidence = directory.resolve().parent
+    if path.is_relative_to(evidence) or evidence.is_relative_to(path):
+        raise Blocked("Principal directory must be outside the evidence tree")
     return path
 
 
@@ -551,7 +575,7 @@ def work(phase, directory, images, run_id, ready):
     private = private_path(directory, run_id)
     config = private / "principal.json"
     if phase == "c":
-        private.mkdir(mode=0o700)
+        private.mkdir(mode=0o700, parents=True)
         client(images, run_id, "bootstrap", private=private)
         check_private(config, 0o600, stat.S_ISREG)
         return {"ingestion_ms": int(client(images, run_id, "ingest", config.read_bytes(), timeout=625))}

@@ -82,12 +82,20 @@ class OwnershipTest(unittest.TestCase):
             "volume": [owned["volume"], foreign_volume, gate.MODEL_VOLUME],
         }
         removed = []
+        listed = set()
 
         def probe(args, _label, **_options):
             self.assertEqual(args[:3], gate.DOCKER)
             kind, action, *rest = args[3:]
             if kind == "ps" or action == "ls":
-                return "\n".join(resources["container" if kind == "ps" else kind])
+                kind = "container" if kind == "ps" else kind
+                self.assertIn(f"label={gate.PROJECT_LABEL}={gate.PROJECT}", rest)
+                self.assertIn(f"label={gate.RUN_LABEL}={RUN_ID}", rest)
+                if kind not in listed:
+                    listed.add(kind)
+                    return "\n".join(resources[kind])
+                # Foreign resources observed in the first snapshot no longer match.
+                return "\n".join(r for r in resources[kind] if r in (owned[kind], gate.MODEL_VOLUME))
             resource = rest[-1]
             self.assertNotEqual(resource, gate.MODEL_VOLUME)
             if action == "inspect":
@@ -104,6 +112,50 @@ class OwnershipTest(unittest.TestCase):
             gate.cleanup(RUN_ID)
             gate.cleanup(RUN_ID)
         self.assertEqual(removed, list(owned.items()))
+
+    def test_disappearing_client_and_persistent_failure_do_not_interrupt_cleanup(self):
+        for stage in ("inspect", "rm"):
+            for disappears in (True, False):
+                with self.subTest(stage=stage, disappears=disappears):
+                    resources = {"container": [CONTAINER_ID, "c" * 64], "network": ["d" * 64],
+                                 "volume": [gate.resource_name("data", RUN_ID)]}
+                    queries = []
+
+                    def inventory(kind, run_id):
+                        self.assertEqual(run_id, RUN_ID)
+                        queries.append(kind)
+                        return resources[kind].copy()
+
+                    def probe(args, _label, **_options):
+                        kind, action = args[3:5]
+                        resource = args[-1]
+                        if resource == CONTAINER_ID and action == stage:
+                            if disappears:
+                                resources[kind].remove(resource)
+                            raise gate.Blocked("command failed")
+                        if action == "inspect":
+                            return json.dumps({gate.PROJECT_LABEL: gate.PROJECT, gate.RUN_LABEL: RUN_ID})
+                        self.assertEqual(action, "rm")
+                        resources[kind].remove(resource)
+                        return ""
+
+                    with (patch.object(gate, "docker_ready"), patch.object(gate, "run", side_effect=probe),
+                          patch.object(gate, "project_resources", side_effect=inventory)):
+                        if disappears:
+                            gate.cleanup(RUN_ID)
+                        else:
+                            with self.assertRaisesRegex(gate.Blocked, "container remaining: " + CONTAINER_ID):
+                                gate.cleanup(RUN_ID)
+                    self.assertEqual(queries, ["container", "network", "volume"] * 2)
+                    self.assertEqual(resources, {"container": [] if disappears else [CONTAINER_ID],
+                                                 "network": [], "volume": []})
+
+    def test_failed_final_query_is_reported_and_other_kinds_are_verified(self):
+        with (patch.object(gate, "docker_ready"),
+              patch.object(gate, "project_resources", side_effect=[
+                  [], [], [], gate.Blocked("query failed"), [], ["unexpected-labelled-volume"],
+              ]), self.assertRaisesRegex(gate.Blocked, "container inventory unavailable.*unexpected-labelled-volume")):
+            gate.cleanup(RUN_ID)
 
     def test_compose_overlay_labels_all_created_resources(self):
         images = {name: "fixture-image" for name in ("postgres", "temporal", "temporal-schema")}
@@ -129,10 +181,11 @@ class OwnershipTest(unittest.TestCase):
 class TeardownTest(unittest.TestCase):
     def setUp(self):
         base = Path(self.enterContext(TemporaryDirectory()))
-        self.directory = base / "evidence"
-        self.directory.mkdir()
+        self.enterContext(patch.object(Path, "home", return_value=base))
+        self.directory = base / "gate0-evidence" / "run"
+        self.directory.mkdir(parents=True)
         self.private = gate.private_path(self.directory, RUN_ID)
-        self.private.mkdir(mode=0o700)
+        self.private.mkdir(mode=0o700, parents=True)
         (self.private / "principal.json").touch(mode=0o600)
         self.events = []
         self.pins = {"cognee": "pinned"}
@@ -148,6 +201,14 @@ class TeardownTest(unittest.TestCase):
         self.preflight = self.enterContext(patch.object(gate, "preflight"))
         self.cleanup = self.enterContext(patch.object(
             gate, "cleanup", side_effect=lambda run_id: self.events.append(("cleanup", run_id))))
+
+    def test_principal_is_outside_evidence_parent_and_removed_at_teardown(self):
+        self.assertFalse(self.private.is_relative_to(self.directory.parent.resolve()))
+        self.assertEqual(list(self.directory.parent.rglob("principal.json")), [])
+        with self.assertRaisesRegex(gate.Blocked, "outside the evidence tree"):
+            gate.private_path(self.private.parent / "run", RUN_ID)
+        gate.teardown(self.directory)
+        self.assert_cleaned()
 
     def assert_cleaned(self):
         self.cleanup.assert_called_once_with(RUN_ID)

@@ -3,10 +3,50 @@ on:
   pull_request:
   push:
     branches: [master, develop, 'feature/GOGO-*-v2-*']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  scope:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      v2: ${{ steps.classify.outputs.v2 }}
+      integration: ${{ steps.classify.outputs.integration }}
+    steps:
+      - uses: actions/checkout@v4
+        id: checkout
+        continue-on-error: true
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        id: node
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
+        with:
+          node-version: 22.22.2
+      - name: Classify PR paths
+        id: classify
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          CHECKOUT_RESULT: ${{ steps.checkout.outcome }}
+          NODE_RESULT: ${{ steps.node.outcome }}
+        run: |
+          # Use the common ancestor's classifier so a PR cannot skip checks by editing it.
+          if [[ "$CHECKOUT_RESULT" == success && "$NODE_RESULT" == success ]] &&
+            merge_base=$(git merge-base --all -- "$PR_BASE" "$PR_HEAD") &&
+            git restore --source="$merge_base" --worktree -- tools/ci-scope.ts &&
+            node tools/ci-scope.ts "$PR_BASE" "$PR_HEAD"; then
+            exit 0
+          fi
+          printf 'v2=true\nintegration=true\n' >> "$GITHUB_OUTPUT"
+
   v2:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.v2 != 'false') }}
     # Owner 2026-11-21: V2 CI no longer uses the Mac mini runners; the job runs
     # on Sengi like GoGo-CMS (a fresh Ubuntu 24.04 x64 VM per job, Docker
     # available; labels sengi-basic-<vCPU>-ubuntu-2404). PROVISIONAL: timeout
@@ -56,7 +96,12 @@ jobs:
       fail-fast: false
       matrix:
         suite: [postgres, temporal, launcher]
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master'
+    needs: scope
+    if: >-
+      ${{ !cancelled() &&
+        (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
+         github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master') &&
+        (needs.scope.result != 'success' || needs.scope.outputs.integration != 'false') }}
     # Owner 2026-11-21: move one shard to Sengi to cut Blacksmith minutes; the
     # Temporal suite is the longest (~8 min), so it runs on Sengi.
     runs-on: ${{ matrix.suite == 'temporal' && 'sengi-basic-4-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2604' }}
@@ -148,13 +193,19 @@ jobs:
           grep -Eq '^# todo 0$' launcher-integration.log
 
   integration:
-    # Keep the established check context and fail if any required suite did not pass.
-    if: ${{ always() && (github.event_name == 'pull_request' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master') }}
-    needs: integration-suite
+    # Keep the established check context, including PRs scoped out of all shards.
+    if: >-
+      ${{ always() &&
+        (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
+         github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master') }}
+    needs: [scope, integration-suite]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: All integration suites passed
+      - name: Verify integration result
         env:
           INTEGRATION_RESULT: ${{ needs.integration-suite.result }}
-        run: test "$INTEGRATION_RESULT" = success
+          SKIPPED_BY_SCOPE: ${{ needs.scope.result == 'success' && needs.scope.outputs.integration == 'false' }}
+        run: |
+          [[ "$INTEGRATION_RESULT" == success ||
+             ( "$INTEGRATION_RESULT" == skipped && "$SKIPPED_BY_SCOPE" == true ) ]]

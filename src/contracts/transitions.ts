@@ -1,3 +1,4 @@
+import { providerVerifiedModel } from './cli.ts';
 import { goalEdges } from '../temporal/workflows/goal-edges.ts';
 import { z } from 'zod';
 import {
@@ -153,8 +154,18 @@ export function validateCritique(
   return critique;
 }
 
-export function independentCritiqueFamilies(author: z.infer<typeof ModelIdentitySchema>, validated: readonly z.infer<typeof CritiqueSchema>[]): string[] {
-  return [...new Set(validated.map(critique => critique.servedModel.family).filter(family => family !== author.family))];
+export function independentCritiqueFamilies(authorEvidence: unknown,
+  validated: readonly { critique: z.infer<typeof CritiqueSchema>; reviewerEvidence: unknown }[]): string[] {
+  const author = providerVerifiedModel(authorEvidence);
+  if (!author) return [];
+  const families = new Set<string>();
+  for (const { critique, reviewerEvidence } of validated) {
+    const reviewer = providerVerifiedModel(reviewerEvidence);
+    if (reviewer && reviewer.family !== author.family && canonicalDigest(reviewer) === canonicalDigest(critique.servedModel)) {
+      families.add(reviewer.family);
+    }
+  }
+  return [...families];
 }
 
 const FindingVerificationSchema = z.strictObject({

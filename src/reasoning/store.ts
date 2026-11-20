@@ -24,11 +24,11 @@ import { CliReceipt } from './receipt.ts';
 import { Role, ROUTES } from './routes.ts';
 
 export const LaunchArguments = z.strictObject({
-  role: Role, snapshot: snapshotSpec, input: ScopedEvidence, evidence: z.array(ScopedEvidence).max(31),
+  role: Role, snapshot: snapshotSpec, input: ScopedEvidence, evidence: z.array(ScopedEvidence).max(63),
   grantEpoch: revision, previous: EvidenceRefSchema.nullable(), critiqueRequestDigest: digest.optional(),
 }).refine(args => new Set([args.input, ...args.evidence].map(item => canonicalDigest(item.ref))).size === args.evidence.length + 1,
   'ambiguous_reasoning_evidence')
-  .refine(args => args.critiqueRequestDigest === undefined || (args.role === 'challenger' && args.previous === null),
+  .refine(args => args.critiqueRequestDigest === undefined ? args.evidence.length <= 31 : (args.role === 'challenger' && args.previous === null),
     'invalid_critique_launch_binding');
 export type LaunchArguments = z.infer<typeof LaunchArguments>;
 const TurnRequest = z.strictObject({
@@ -40,7 +40,7 @@ const TurnRequest = z.strictObject({
   if (intent.approvedAction.argumentsDigest !== canonicalDigest(args) || intent.approvedAction.capability.action !== 'read'
       || intent.approvedAction.tool === null || !sameRun(intent.path, attempt.path) || attempt.logicalActionId !== intent.logicalActionId
       || work.kind !== 'execution' || !sameRun(work.run, intent.path) || work.deliveryAttemptId !== attempt.deliveryAttemptId
-      || invocation.agentRole !== args.role || invocation.route !== route.ledger
+      || Boolean(args.critiqueRequestDigest) !== (invocation.phase === 'critique') || invocation.agentRole !== args.role || invocation.route !== route.ledger
       || requested.provider !== route.provider || requested.model !== route.model || requested.family !== route.family) {
     ctx.addIssue({ code: 'custom', message: 'invalid_reasoning_turn_binding' });
   }
@@ -62,6 +62,9 @@ const HistoricalQuestion = z.strictObject({ kind: z.literal('question'), scratch
 export const StoredCheckpoint = Checkpoint.extend({ outcome: z.union([Outcome, HistoricalQuestion]) });
 export const Observation = z.strictObject({ outcome: Outcome, receipt: CliReceipt });
 export type Observation = z.infer<typeof Observation>;
+const CritiqueObservation = z.strictObject({ outcome: z.object({ kind: z.literal('critique'), output: z.json() }),
+  receipt: CliReceipt, requestDigest: digest });
+type CritiqueObservation = z.infer<typeof CritiqueObservation>;
 const request = { purpose: 'command', action: 'read' } as const;
 type ContentStage = 'observed' | 'checkpoint';
 type Stage = 'prepared' | ContentStage | 'retryable' | 'readback';
@@ -81,9 +84,11 @@ function receiptBinding(path: GoalPath, sequence: number, invocation: string, di
 
 export async function writeReadback(sql: Sql, encryption: ArtifactEncryption, keyId: string, path: GoalPath,
   sequence: number, invocation: string, observation: unknown) {
-  const { outcome, receipt } = z.object({ outcome: z.object({ kind: z.enum(['wait','question','handoff','complete']) }),
-    receipt: CliReceipt }).parse(observation);
-  const proof = Readback.parse({ receipt, succeeded: outcome.kind !== 'wait',
+  const { outcome, receipt } = z.object({ outcome: z.union([
+    z.object({ kind: z.enum(['wait','question','handoff','complete']) }), CritiqueObservation.shape.outcome,
+  ]), receipt: CliReceipt }).parse(observation);
+  const succeeded = outcome.kind === 'critique' ? outcome.output !== null : outcome.kind !== 'wait';
+  const proof = Readback.parse({ receipt, succeeded,
     observationDigest: canonicalDigest(observation) });
   const bytes = Buffer.from(canonicalize(1, proof));
   const digest = sha256(bytes);
@@ -281,6 +286,65 @@ export class ReasoningStore {
       await this.#writeContent(sql, path, sequence, 'observed', turn.invocation.invocationId, record,
         [turn.args.input, ...turn.args.evidence, ...search], manifest);
       await writeReadback(sql, this.encryption, this.keyId, path, sequence, turn.invocation.invocationId, record);
+    });
+  }
+
+  observeCritique(path: GoalPath, turn: TurnRequest, observation: CritiqueObservation, manifest: z.infer<typeof Manifest>) {
+    const record = CritiqueObservation.parse(observation);
+    const sequence = turn.intent.expectedRevision;
+    return this.db.run(this.context, request, async sql => {
+      await this.#writeContent(sql, path, sequence, 'observed', turn.invocation.invocationId, record,
+        [turn.args.input, ...turn.args.evidence], manifest);
+      await writeReadback(sql, this.encryption, this.keyId, path, sequence, turn.invocation.invocationId, record);
+    });
+  }
+
+  async confirmedCritique(path: GoalPath, turn: TurnRequest, signal: AbortSignal) {
+    const sequence = turn.intent.expectedRevision;
+    const { path: attemptPath, logicalActionId, deliveryAttemptId } = turn.attempt;
+    const saved = await this.db.run(this.context, request, async sql => {
+      const latest = (await sql.query(`SELECT r.status,r.evidence_id,r.evidence_revision,r.evidence_digest FROM v2.effect_receipts r
+        JOIN v2.delivery_attempts a USING (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)
+        WHERE (r.scope_id,r.goal_id,r.plan_id,r.task_id,r.run_id,r.action_id,r.attempt_id,a.invocation_id)=($1,$2,$3,$4,$5,$6,$7,$8)
+        AND a.started_at IS NOT NULL ORDER BY r.sequence DESC LIMIT 1`,
+      [...goalKey(path), attemptPath.planId, attemptPath.taskId, attemptPath.executionRunId, logicalActionId, deliveryAttemptId,
+        turn.invocation.invocationId])).rows[0];
+      if (latest?.status !== 'confirmed') return null;
+      return { receipt: EvidenceRefSchema.parse({ evidenceId: latest.evidence_id, revision: Number(latest.evidence_revision),
+        digest: latest.evidence_digest }),
+      metadata: await this.#read(sql, path, sequence, 'observed', turn.invocation.invocationId) };
+    });
+    if (!saved) return null;
+    return this.#withContent(this.context, path, sequence, 'observed', saved.metadata, 'citation', signal, raw => {
+      const observed = CritiqueObservation.parse(raw);
+      if (observed.requestDigest !== turn.args.critiqueRequestDigest || canonicalDigest(observed) !== saved.receipt.digest) {
+        return deny('critique_readback_mismatch');
+      }
+      const session = observed.receipt.raw;
+      if (session.source !== 'claude_result') return deny('critique_readback_mismatch');
+      return { kind: 'confirmed' as const, output: observed.outcome.output, receipt: {
+        requestDigest: observed.requestDigest, outputDigest: canonicalDigest(observed.outcome.output), sessionId: session.eventId, invocationId: turn.invocation.invocationId,
+        receipt: saved.receipt, usage: observed.receipt,
+      } };
+    });
+  }
+
+  async releaseCritiqueLease(path: GoalPath, turn: TurnRequest) {
+    if (!turn.args.critiqueRequestDigest) return deny('critique_lease_binding_mismatch');
+    await this.db.run(this.context, request, async sql => {
+      await lockGoal(sql, path);
+      const { path: run, logicalActionId, deliveryAttemptId } = turn.attempt;
+      const result = await sql.query(`UPDATE v2.leases l SET state='released',body=jsonb_set(l.body,'{state}','"released"')
+        FROM v2.delivery_attempts a WHERE (a.scope_id,a.goal_id,a.plan_id,a.task_id,a.run_id,a.action_id,a.attempt_id,a.invocation_id)=
+          ($1,$2,$3,$4,$5,$6,$7,$8) AND a.started_at IS NOT NULL
+        AND (l.scope_id,l.goal_id,l.plan_id,l.task_id,l.run_id,l.lease_id,l.epoch)=
+          (a.scope_id,a.goal_id,a.plan_id,a.task_id,a.run_id,a.lease_id,a.lease_epoch) AND l.state IN ('held','released')
+        AND (SELECT status FROM v2.effect_receipts r
+          WHERE (r.scope_id,r.goal_id,r.plan_id,r.task_id,r.run_id,r.action_id,r.attempt_id)=
+            (a.scope_id,a.goal_id,a.plan_id,a.task_id,a.run_id,a.action_id,a.attempt_id)
+          ORDER BY r.sequence DESC LIMIT 1)='confirmed'`,
+      [...goalKey(path), run.planId, run.taskId, run.executionRunId, logicalActionId, deliveryAttemptId, turn.invocation.invocationId]);
+      if (result.rowCount !== 1) return deny('critique_lease_binding_mismatch');
     });
   }
 

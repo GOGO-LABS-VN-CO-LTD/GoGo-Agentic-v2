@@ -1,7 +1,9 @@
+import { CliReceipt } from '../contracts/cli.ts';
+export { CliReceipt } from '../contracts/cli.ts';
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
-import { id, ModelIdentitySchema } from '../contracts/scope.ts';
-import { RawUsageSchema, UsageLedgerRecordSchema, normalizeCliUsage } from '../contracts/usage.ts';
+import { id } from '../contracts/scope.ts';
+import { UsageLedgerRecordSchema, normalizeCliUsage } from '../contracts/usage.ts';
 import type { RawUsage, UsageInvocation, UsageSettlement } from '../contracts/usage.ts';
 import { ROUTES } from './routes.ts';
 import type { Role } from './routes.ts';
@@ -18,10 +20,6 @@ const claudeResult = z.object({ type: z.literal('result'), result: z.string().op
   usage: z.object({ input_tokens: counter, output_tokens: counter, cache_read_input_tokens: counter,
     cache_creation_input_tokens: counter, reasoning_tokens: counter }),
 });
-export const CliReceipt = z.strictObject({
-  raw: RawUsageSchema, served: ModelIdentitySchema.nullable(), providerRequestId: id.nullable(),
-});
-export type CliReceipt = z.infer<typeof CliReceipt>;
 const lost: CliReceipt = { raw: { source: 'unavailable', reason: 'lost_response' }, served: null, providerRequestId: null };
 
 function codex(role: Role, output: string, invocation: string) {
@@ -43,6 +41,7 @@ function codex(role: Role, output: string, invocation: string) {
   return {
     receipt: CliReceipt.parse({
       raw: { source: 'codex_turn_completed', eventId: invocation, usage: turn.usage },
+      servedSource: turn.model === route.model ? 'attested_requested' : null,
       served: turn.model ? { provider: route.provider, family: route.family, model: turn.model } : null,
       providerRequestId: turn.request_id ?? null,
     }),
@@ -58,6 +57,7 @@ function claude(output: string) {
       raw: { source: 'claude_result', eventId: result.session_id, usage: result.usage,
         ...(result.total_cost_usd === undefined ? {} : { total_cost_usd: result.total_cost_usd.toFixed(12).replace(/\.?0+$/, '') || '0' }),
         ...(result.duration_ms === undefined ? {} : { duration_ms: result.duration_ms }) },
+      servedSource: models.length === 1 ? 'provider_reported' : null,
       served: models.length === 1 ? { provider: 'claude', family: 'claude', model: models[0] } : null,
       providerRequestId: result.request_id ?? null,
     }),
@@ -92,7 +92,7 @@ export function settlement(invocation: UsageInvocation, receipt: CliReceipt = lo
   const record = UsageLedgerRecordSchema.parse({
     version: 1, kind: 'settlement', invocation, recordId: canonicalDigest({ invocation, kind: 'settlement' }),
     recordedAt, outcome: raw.source === 'unavailable' ? 'lost_response' : ok ? 'succeeded' : 'failed',
-    served: receipt.served, providerRequestId: receipt.providerRequestId, units, raw: [raw], cost,
+    served: receipt.served, ...(receipt.servedSource !== undefined && { servedSource: receipt.servedSource }), providerRequestId: receipt.providerRequestId, units, raw: [raw], cost,
   });
   if (record.kind !== 'settlement') throw new Error('invalid_settlement');
   return record;

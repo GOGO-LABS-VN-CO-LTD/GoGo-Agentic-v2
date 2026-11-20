@@ -1,3 +1,4 @@
+import { ServedSource } from './cli-diagnostics.ts';
 import { z } from 'zod';
 import { canonicalDigest } from './digests.ts';
 import {
@@ -73,6 +74,7 @@ export const UsageLedgerRecordSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...ledgerBase, kind: z.literal('reservation') }),
   z.strictObject({ ...ledgerBase, kind: z.literal('settlement'),
     outcome: z.enum(['succeeded', 'failed', 'lost_response']), served: ModelIdentitySchema.nullable(),
+    servedSource: ServedSource.nullable().optional(),
     providerRequestId: id.nullable(), raw: z.array(RawUsageSchema).min(1).max(128),
     units: UsageUnitsSchema, cost: UsageCostSchema,
   }),

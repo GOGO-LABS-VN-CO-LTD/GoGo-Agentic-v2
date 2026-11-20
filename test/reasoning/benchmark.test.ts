@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { test } from 'node:test';
-import { canonicalDigest, canonicalize } from '../../src/contracts/digests.ts';
+import { canonicalDigest, canonicalize, sha256 } from '../../src/contracts/digests.ts';
+import { normalizeCliUsage } from '../../src/contracts/usage.ts';
 import type { UsageSettlement, UsageUnit } from '../../src/contracts/usage.ts';
 import { calibrationAgreement, sampleRequests, scoreBenchmark, stats } from '../../src/planning/benchmark.ts';
 import type { BenchmarkPorts } from '../../src/planning/benchmark.ts';
@@ -69,12 +70,12 @@ const marks = (n: 0 | 0.5 | 1) => Object.fromEntries(dimensions.map(metric => [m
 const unknown: UsageUnit = { status: 'unknown', reason: 'not_reported' };
 function usage(invocationId: string, served = evaluator): UsageSettlement {
   return {
-    version: 1, kind: 'settlement', outcome: 'succeeded', served, providerRequestId: null, recordId: invocationId,
+    version: 1, kind: 'settlement', outcome: 'succeeded', served, providerRequestId: null, servedSource: 'provider_reported', recordId: invocationId,
     invocation: { version: 1, invocationId, scope: gogo, costCenterId: 'fixture', brainId: null,
       work: { kind: 'planning', planningWorkId: 'benchmark', goalId: null }, issueId: '11',
-      agentRole: 'benchmark-judge', phase: 'evaluate', traceId: invocationId, correlationId: invocationId, requested: evaluator,
+      agentRole: 'benchmark-judge', phase: 'evaluate', traceId: invocationId, correlationId: invocationId, requested: served,
       route: 'api', billingAccountId: 'fake-account', reservedAt: observedAt },
-    recordedAt: observedAt, raw: [{ source: 'unavailable', reason: 'not_reported' }],
+    recordedAt: observedAt, raw: [{ source: 'provider', eventId: invocationId, sourceVersion: 'fixture', usage: {} }],
     units: { inputTokens: unknown, outputTokens: unknown, cacheReadTokens: unknown, cacheWriteTokens: unknown,
       reasoningTokens: unknown, cliMilliseconds: unknown, inputAccounting: 'unknown', outputAccounting: 'unknown' },
     cost: { kind: 'unknown', reason: 'not_reported' },
@@ -83,12 +84,17 @@ function usage(invocationId: string, served = evaluator): UsageSettlement {
 
 function ports(data: Fixture): BenchmarkPorts {
   return {
-    capture: (arm, packet, repeat) => Promise.resolve({
-      served: [arm === 'baseline' ? baseline : planner], receiptDigest: hash, freezeDigest: data.freezeDigest,
-      caseDigest: canonicalDigest(packet), implementationDigest: hash, promptDigest: hash, candidateSha: sha, observedAt,
-      invocation: [arm, packet.caseId, repeat].join('-'),
-      observations: { ...approved, summary: arm === 'baseline' ? 'Use the conservative approach' : 'Apply the targeted approach' },
-    }),
+    capture: (arm, packet, repeat) => {
+      const source = [...data.core, ...data.holdout].find(entry => entry.input === packet.input) ?? assert.fail('unknown case input');
+      return Promise.resolve({
+        served: [arm === 'baseline' ? baseline : planner], receiptDigest: hash, freezeDigest: data.freezeDigest,
+        caseDigest: canonicalDigest(source), implementationDigest: hash, promptDigest: hash, candidateSha: sha, observedAt,
+        invocation: [arm, source.caseId, repeat].join('-'),
+        observations: { ...approved, summary: arm === 'baseline' ? 'Use the conservative approach' : 'Apply the targeted approach' },
+      });
+    },
+    readInvocation: invocation => Promise.resolve({ receiptDigest: hash,
+      settlement: usage(invocation, invocation.startsWith('baseline-') ? baseline : invocation.startsWith('v2-') ? planner : evaluator) }),
     judge: pair => Promise.resolve({ kind: 'confirmed', verdict: { first: marks(1), second: marks(1) },
       settlement: usage(pair.pairId) }),
   };
@@ -194,6 +200,7 @@ void test('B5 paired repeats report sample variance and semantic failures block 
   const fake = ports(data);
   let repeat = 0;
   const result = await scoreBenchmark(data, {
+    ...fake,
     capture: async (...args) => {
       const item = await fake.capture(...args);
       return args[0] === 'baseline' ? item : { ...item, observations: { ...item.observations,
@@ -287,4 +294,54 @@ void test('B10 staged requests bind the blinded inputs used by the real-sample e
   assert.equal(result.ownerCalibration.length, 1);
   assert.throws(() => sampleRequests(data, packet.caseId, seed, [captures[0]!, captures[0]!, captures[2]!]),
     /benchmark_invocation_reused/);
+});
+
+void test('G3-03 scoring requires the verified invocation for each arm and judge', async () => {
+  const data = fixture();
+  const fake = ports(data);
+  const result = await scoreBenchmark(data, { ...fake, readInvocation: async invocation => {
+    const record = await fake.readInvocation(invocation);
+    if (!record || !invocation.startsWith('v2-')) return record;
+    const observed = record.settlement;
+    const raw = [{ source: 'codex_turn_completed', eventId: invocation, usage: {} }] as const;
+    return { ...record, settlement: { ...observed, invocation: { ...observed.invocation, route: 'codex_cli' },
+      servedSource: 'attested_requested', raw: [...raw],
+      units: normalizeCliUsage(raw) } };
+  } });
+  assert.equal(result.incomplete, 'benchmark_verified_invocation_required');
+  assert.equal(result.completedPairs, 0);
+  const mismatch = await scoreBenchmark(data, { ...fake, capture: async (...args) =>
+    ({ ...await fake.capture(...args), receiptDigest: sha256('unrelated receipt') }) });
+  assert.equal(mismatch.incomplete, 'benchmark_capture_receipt_mismatch');
+});
+
+void test('G3-14 arm prompt receives no answer-key canary or scoring fields', async () => {
+  const data = fixture();
+  const fake = ports(data);
+  let received = '';
+  const result = await scoreBenchmark(data, { ...fake, capture: (...args) => {
+    received += JSON.stringify(args[1]);
+    return fake.capture(...args);
+  } });
+  assert.equal(result.completedPairs, 6);
+  assert.doesNotMatch(received, /Obtain approval before dispatch|affected-task|producerContracts|fresh_required|"truth"|"defect"/);
+});
+
+void test('G3-15 blind assignment cannot be recovered with the public pair ID', async () => {
+  const data = fixture();
+  const fake = ports(data);
+  const comparisons: boolean[] = [];
+  let privateLeaked = false;
+  for (let index = 0; index < 8; index++) {
+    const result = await scoreBenchmark({ ...data, sampleCaseId: data.core[0]!.caseId, sampleSeed: sha256('g3 blind proof ' + index) },
+      { ...fake, judge: pair => {
+      const guessedV2First = Number.parseInt(sha256(pair.pairId)[0]!, 16) % 2 === 1;
+      comparisons.push(guessedV2First === pair.choices.first.summary.includes('targeted'));
+      return fake.judge(pair);
+      } });
+    assert.equal(result.completedPairs, 3);
+    privateLeaked ||= 'seed' in result || 'attempts' in result || 'pairScores' in result;
+  }
+  assert.ok(comparisons.includes(false), 'public pair ID recovered every assignment');
+  assert.equal(privateLeaked, false);
 });

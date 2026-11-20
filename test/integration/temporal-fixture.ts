@@ -1,3 +1,4 @@
+import { fixtureReviewFor } from '../fixtures/critique.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { Goal, PlanVersion } from '../../src/contracts/domain.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
@@ -35,7 +36,10 @@ export const fields = (path: GoalPath, key: string, expectedRevision: number) =>
 export function dependencies(pool: ConnectionPool) {
   const broker = new ConnectionBroker(pool, { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) });
   const authority: CommandAuthority = {
-    resolvePlanDigests: () => Promise.resolve({ effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash }),
+    resolvePlanDigests: (_context, path) => {
+      const review = path.planId === fixturePlan.path.planId ? fixtureReviewFor(fixturePlan) : undefined;
+      return Promise.resolve({ effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash, ...(review && { review }) });
+    },
     resolveDecision: (_context, _id, live) => Promise.resolve({
       ...decisionAuthority(live, fixtureCallback), grants: { ...grantAuthority([grant]), denyWatermark: 0, replayedDenyWatermark: 0 },
     }),

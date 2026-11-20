@@ -27,11 +27,12 @@ function latch() {
 
 const image = 'sha256:' + 'a'.repeat(64);
 const dockerId = 'b'.repeat(64);
-const sidecar = 'fixture-egress-codex';
 const modelName = ROUTES.investigator.model;
 const prompt = z.object({ evidence: z.array(z.object({ ref: z.unknown(), text: z.string() })).min(1) });
 
-function launcherFixture(home: string, start: (input: string) => Promise<number>, { omitReceipt = false } = {}) {
+export function launcherFixture(home: string, start: (input: string) => Promise<number>, { omitReceipt = false, critique = false } = {}) {
+  const provider = critique ? 'claude' : 'codex';
+  const sidecar = 'fixture-egress-' + provider;
   const launched: string[] = [];
   const runs = new Map<string, { code: number; labels: Record<string, string> }>();
   const docker: DockerClient = async (args, options) => {
@@ -62,6 +63,13 @@ function launcherFixture(home: string, start: (input: string) => Promise<number>
         }) } },
         { type: 'turn.completed', model: modelName, request_id: `fixture-call-${attemptId}`, usage: { input_tokens: 12, output_tokens: 3 } },
       ].map(value => JSON.stringify(value)).join('\n');
+      if (critique) {
+        const review = z.object({ review: z.array(z.object({ discipline: z.string() })) }).parse(JSON.parse(options?.input ?? ''));
+        output = JSON.stringify({ type: 'result', result: JSON.stringify({ reviews: review.review.map(({ discipline }) => ({
+          discipline, citations: [item.ref], objections: [], verdict: 'clear',
+        })) }), is_error: false, session_id: attemptId, modelUsage: { [ROUTES.challenger.model]: {} },
+        usage: { input_tokens: 12, output_tokens: 3 } });
+      }
       if (omitReceipt) output = '';
     }
     if (args[0] === 'container' && args[1] === 'inspect') {
@@ -69,7 +77,7 @@ function launcherFixture(home: string, start: (input: string) => Promise<number>
       const proxy = name === sidecar;
       const run = runs.get(name);
       output = JSON.stringify([{ Id: dockerId, Image: image, Name: '/' + name,
-        Config: { Cmd: proxy ? ['proxy','codex'] : ['codex'], Labels: proxy ? { 'gogo.v2.egress': 'codex' } : run?.labels },
+        Config: { Cmd: proxy ? ['proxy',provider] : [provider], Labels: proxy ? { 'gogo.v2.egress': provider } : run?.labels },
         Mounts: proxy ? [{ Type: 'volume', Destination: '/run/egress', Name: name, RW: true }] : [],
         State: { Running: proxy, ExitCode: run?.code ?? 0, OOMKilled: false } }]);
     }
@@ -80,12 +88,14 @@ function launcherFixture(home: string, start: (input: string) => Promise<number>
   }) };
 }
 
-async function launcherEnvironment(t: TestContext) {
+export async function launcherEnvironment(t: TestContext) {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'g2-launcher-')));
   const root = join(home, 'snapshots');
   await mkdir(root);
   await mkdir(join(home, '.codex'));
   await writeFile(join(home, '.codex/auth.json'), '{}', { mode: 0o600 });
+  await mkdir(join(home, '.claude'));
+  await writeFile(join(home, '.claude/.credentials.json'), '{}', { mode: 0o600 });
   const slots = new ProviderSlots(join(home, 'slots.sqlite'));
   t.after(async () => {
     slots.close();

@@ -144,7 +144,8 @@ function contractBindings(draft: Draft, requirements: ContextRequirements, colle
     const requiresProducer = (taskId: string, visited: Set<string>): boolean => {
       if (visited.has(taskId)) return false;
       visited.add(taskId);
-      return tasks.get(taskId)!.dependencies.some(dep => dep === source.taskId || requiresProducer(dep, visited));
+      const task = tasks.get(taskId) ?? deny('wrong_task_parent_or_invalid_dag');
+      return task.dependencies.some(dep => dep === source.taskId || requiresProducer(dep, visited));
     };
     if (consuming.some(task => !requiresProducer(task.taskId, new Set()))) return deny('missing_plan_contract_dependency');
     const bindings = evidence.filter(item => item.contractId === contractId
@@ -180,8 +181,9 @@ function buildPlan(context: TenantContext, input: PlanningAuthority, draft: Draf
   const checks = resolved.map(result => result.checks);
   const mapped = new Set(checks.flatMap(check => check.bindings.flatMap(binding => binding.acceptance.map(item => item.assertionId))));
   if (requiredAc.size !== mapped.size) return deny('invalid_plan_acceptance_mapping');
-  const ownerQuestions = select(indexed(input.ownerQuestions, item => item.questionId, 'ambiguous_planning_authority'),
-    draft.ownerQuestions, 'unbound_plan_question');
+  const questions = indexed(input.ownerQuestions, item => item.questionId, 'ambiguous_planning_authority');
+  select(questions, draft.ownerQuestions, 'unbound_plan_question');
+  const ownerQuestions = [...questions.values()];
   const contracts = contractBindings(draft, input.requirements, collected);
   const cited = new Set([...citations, ...tasks.flatMap(task => task.evidence), ...contracts.flatMap(contract => contract.evidence),
     ...acceptanceRefs.values()].map(canonicalDigest));
@@ -270,7 +272,7 @@ export async function assembleCandidates(context: TenantContext, authority: Plan
   const assigned = new Set(input.planIds.slice(1));
   if (input.planIds.length !== 1 + alternatives.length || new Set(input.planIds).size !== input.planIds.length
       || alternatives.some(option => !assigned.delete(option.planId))
-      || (input.parent && (input.planIds.includes(input.parent.planId) || input.parent.revision >= input.revision))) {
+      || (input.parent && (input.planIds.includes(input.parent.planId) || input.parent.revision > input.revision))) {
     return deny('invalid_candidate_identity');
   }
   if (!input.pinnedModels.some(model => canonicalDigest(model) === canonicalDigest(input.author.servedModel))) {

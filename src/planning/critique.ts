@@ -1,18 +1,21 @@
+import { attestCritique } from './critique-attestation.ts';
 import { z } from 'zod';
 import { canonicalDigest, planBytes, planDigest } from '../contracts/digests.ts';
 import { requireLivePlan } from '../contracts/admission.ts';
 import type { PlanAuthority } from '../contracts/admission.ts';
 import { FindingSchema, PlanVersionSchema } from '../contracts/domain.ts';
 import type { Finding } from '../contracts/domain.ts';
+import type { Grant } from '../contracts/expansion.ts';
 import { GrantRefSchema } from '../contracts/expansion.ts';
 import { checkApprovalGrant, GrantAuthoritySchema } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
-import { deny, digest, EvidenceRefSchema, id, sameSubject, SubjectSchema } from '../contracts/scope.ts';
+import { deny, digest, EvidenceRefSchema, id, sameScope, sameSubject, SubjectSchema } from '../contracts/scope.ts';
 import { transitionFinding, validateCritique } from '../contracts/transitions.ts';
 import { EvidenceFailure, provenanceManifest, ScopedEvidence } from '../context/collection.ts';
 import type { ContextCollector } from '../context/collection.ts';
 import { ContextRequirements } from '../context/assessment.ts';
-import { CliReceipt } from '../reasoning/receipt.ts';
+import { CliReceipt, providerVerifiedModel } from '../contracts/cli.ts';
+import { UsageLedgerRecordSchema } from '../contracts/usage.ts';
 import { ROUTES } from '../reasoning/routes.ts';
 import type { PlanCandidate } from './candidates.ts';
 import { coverage, critiqueState, Discipline, slotsFor, Verdict } from './critique-ledger.ts';
@@ -30,14 +33,14 @@ const objections = z.array(z.strictObject({
   evidence: z.array(EvidenceRefSchema).min(1).max(16),
   affectedTaskIds: z.array(id).min(1).max(128),
 })).max(32);
-const Reply = z.strictObject({
+export const CritiqueReply = z.strictObject({
   reviews: z.array(z.strictObject({
     discipline: Discipline, verdict: z.enum(['clear', 'objected']),
     citations: z.array(EvidenceRefSchema).min(1).max(64), objections,
   }).refine(review => (review.verdict === 'objected') === Boolean(review.objections.length))).min(1).max(4),
 });
 const DispatchReceipt = z.strictObject({
-  requestDigest: digest, sessionId: id, invocationId: id, receipt: EvidenceRefSchema, usage: CliReceipt,
+  requestDigest: digest, sessionId: id, invocationId: id, outputDigest: digest, receipt: EvidenceRefSchema, usage: CliReceipt,
 });
 const proof = { result: z.literal('pass'), evidence: ScopedEvidence };
 const owner = { decisionId: id, authorization: GrantRefSchema, grants: GrantAuthoritySchema };
@@ -63,7 +66,7 @@ function reviewProfile(plan: PlanAuthority['plan'], policy: z.infer<typeof Polic
   return policy.ownerEnabledCompact ? 'compact' : 'standard';
 }
 
-type Request = {
+export type CritiqueRequest = {
   turnId: string; planDigest: string; plan: PlanCandidate['plan']; profile: z.infer<typeof Profile>; slot: z.infer<typeof Slot>;
   review: { discipline: z.infer<typeof Discipline>; focus: string[] }[];
   route: typeof challenger; skillDigest: string; freshSession: true; readOnly: true;
@@ -76,21 +79,43 @@ type DispatchResult = { kind: 'confirmed'; receipt: unknown; output: unknown }
 // The composition root binds these to #43 confirmed readback and the G2 durable
 // retry/notice path. The dispatch adapter materializes the manifest at the start fence.
 export interface CritiqueDispatch {
-  run: (context: TenantContext, request: Request, signal: AbortSignal) => Promise<DispatchResult>;
-  queueAndNotify: (context: TenantContext, request: Request, reason: z.infer<typeof DeferReason>,
+  run: (context: TenantContext, request: CritiqueRequest, signal: AbortSignal) => Promise<DispatchResult>;
+  queueAndNotify: (context: TenantContext, request: CritiqueRequest, reason: z.infer<typeof DeferReason>,
     signal: AbortSignal) => Promise<void>;
 }
-type Authority = {
+export type CritiqueAuthority = {
   live: PlanAuthority; policy: z.infer<typeof Policy>; requirements: z.infer<typeof ContextRequirements>;
   evidence: readonly ScopedEvidence[];
+  readAuthor(context: TenantContext, candidate: PlanCandidate, signal: AbortSignal): Promise<unknown>;
 };
 type Verify = (context: TenantContext, planDigest: string, finding: Finding, signal: AbortSignal) => Promise<CritiqueVerification>;
+
+export function critiqueRequests(plan: PlanCandidate['plan'], policy: CritiqueAuthority['policy'],
+  requirements: CritiqueAuthority['requirements'], evidence: readonly ScopedEvidence[], manifestDigest: string) {
+  const exactDigest = planDigest(plan);
+  const profile = reviewProfile(plan, policy);
+  const inputs = [...evidence].sort((a, b) => a.ref.evidenceId < b.ref.evidenceId ? -1 : 1);
+  return slotsFor(profile).map((slot): CritiqueRequest => {
+      const review = coverage(slot).map(discipline => ({ discipline, focus: [
+        ...focus[discipline],
+        ...(profile === 'dependencies' ? ['uncertain contracts and dependencies'] : []),
+        ...(profile === 'specialist' ? ['failure containment', 'cross-boundary impact', 'specialist verification evidence'] : []),
+      ] }));
+      const binding = { planDigest: exactDigest, profile, slot, route: challenger, skillDigest: policy.skillDigest, requirements, manifestDigest };
+      return { ...binding, turnId: canonicalDigest(binding), plan, review, evidence: inputs, freshSession: true, readOnly: true };
+  });
+}
 
 export class PlanCritic {
   constructor(private readonly ledger: CritiqueLedger, private readonly collector: ContextCollector,
     private readonly dispatch: CritiqueDispatch, private readonly verify: Verify) {}
 
-  async review(context: TenantContext, candidate: PlanCandidate, authority: Authority, signal: AbortSignal) {
+  #record(context: TenantContext, plan: PlanCandidate['plan'], entry: CritiqueEntry, grant?: Grant) {
+    return this.ledger.append(context, plan, entry, attestCritique(context, plan, entry, grant));
+  }
+
+  async review(context: TenantContext, candidate: PlanCandidate, authority: CritiqueAuthority, signal: AbortSignal,
+    selected?: { requestDigest: string; dispatch: CritiqueDispatch }) {
     const { live } = authority;
     const plan = PlanVersionSchema.parse(requireLivePlan(context, live));
     const { planning } = plan;
@@ -101,7 +126,18 @@ export class PlanCritic {
     const policy = Policy.parse(authority.policy);
     if (policy.effectiveConfigDigest !== live.effectiveConfigDigest || !plan.skillDigests.includes(policy.skillDigest)
         || !plan.pinnedModels.some(pin => canonicalDigest(pin) === canonicalDigest(challenger))) return deny('unpinned_critique_route');
-    if (planning.author.servedModel.family === challenger.family) return deny('invalid_or_dependent_critique');
+    const authorReadback = z.strictObject({ planDigest: digest, usage: UsageLedgerRecordSchema })
+      .safeParse(await authority.readAuthor(context, candidate, signal)).data;
+    const authorUsage = authorReadback?.usage;
+    const authorModel = providerVerifiedModel(authorUsage);
+    const authorInvocation = authorUsage?.kind === 'settlement' && authorUsage.invocation;
+    const independent = authorReadback?.planDigest === exactDigest && authorInvocation && authorInvocation.phase === 'plan'
+      && sameScope(authorInvocation.scope, plan.path.scope)
+      && (authorInvocation.work.kind === 'planning' && authorInvocation.work.goalId === plan.path.goalId
+        || authorInvocation.work.kind === 'execution' && authorInvocation.work.run.goalId === plan.path.goalId)
+      && authorModel
+      && canonicalDigest(authorModel) === canonicalDigest(planning.author.servedModel) && authorModel.family !== challenger.family;
+    const dispatch = selected?.dispatch ?? this.dispatch;
 
     const profile = reviewProfile(plan, policy);
     const requirements = ContextRequirements.parse(authority.requirements);
@@ -122,44 +158,52 @@ export class PlanCritic {
     });
 
     const { manifestDigest, freshUntil } = await checkEvidence();
-    await this.ledger.append(context, plan, { kind: 'schedule', profile, planRevision: plan.revision, manifestDigest, freshUntil, parent: planning.parent,
-      requirementsDigest: canonicalDigest(requirements), skillDigest: policy.skillDigest });
+    const requirementsDigest = canonicalDigest(requirements);
     const state = critiqueState(plan, await this.ledger.read(context, plan));
-    for (const slot of slotsFor(profile)) {
-      const review = coverage(slot).map(discipline => ({ discipline, focus: [
-        ...focus[discipline],
-        ...(profile === 'dependencies' ? ['uncertain contracts and dependencies'] : []),
-        ...(profile === 'specialist' ? ['failure containment', 'cross-boundary impact', 'specialist verification evidence'] : []),
-      ] }));
-      const binding = { planDigest: exactDigest, profile, slot, route: challenger, skillDigest: policy.skillDigest, requirements, manifestDigest };
-      const request: Request = { ...binding, turnId: canonicalDigest(binding), plan, review, evidence: inputs, freshSession: true, readOnly: true };
+    let matched = false;
+    for (const request of critiqueRequests(plan, policy, requirements, inputs, manifestDigest)) {
+      const { slot } = request;
       const requestDigest = canonicalDigest(request);
+      if (selected && selected.requestDigest !== requestDigest) continue;
+      matched = true;
+      if (!independent || !authorUsage) {
+        await dispatch.queueAndNotify(context, request, 'independent_family_unverified', signal);
+        return { kind: 'queued' as const, slot, reason: 'independent_family_unverified' as const };
+      }
+      await this.#record(context, plan, { kind: 'schedule', profile, planRevision: plan.revision, manifestDigest, freshUntil,
+        parent: planning.parent, evidence: inputs, authorUsage, requirementsDigest, skillDigest: policy.skillDigest });
       for (const entry of state.current) {
         if (entry.kind === 'deferred' && entry.turnId === request.turnId) {
-          await this.dispatch.queueAndNotify(context, request, entry.reason, signal);
+          await dispatch.queueAndNotify(context, request, entry.reason, signal);
         }
       }
       if (state.verdicts.some(entry => entry.slot === slot)) continue;
       signal.throwIfAborted();
-      const result = await this.dispatch.run(context, request, signal);
+      const result = await dispatch.run(context, request, signal);
       signal.throwIfAborted();
       if (result.kind === 'unavailable') {
-        await this.ledger.append(context, plan, { kind: 'deferred', slot, turnId: request.turnId, reason: result.reason });
-        await this.dispatch.queueAndNotify(context, request, result.reason, signal);
+        await this.#record(context, plan, { kind: 'deferred', slot, turnId: request.turnId, reason: result.reason });
+        await dispatch.queueAndNotify(context, request, result.reason, signal);
         return { kind: 'queued' as const, slot, reason: result.reason };
       }
       if (result.kind === 'unconfirmed') return { kind: 'waiting_readback' as const, slot };
       if ((await checkEvidence()).manifestDigest !== manifestDigest) throw new EvidenceFailure('source_changed');
       const receipt = DispatchReceipt.parse(result.receipt);
-      const served = receipt.usage.served;
-      if (!served || served.family === planning.author.servedModel.family || canonicalDigest(served) !== canonicalDigest(challenger)
-          || receipt.requestDigest !== requestDigest || state.verdicts.some(entry =>
-            entry.sessionId === receipt.sessionId || entry.invocationId === receipt.invocationId)) {
+      if (receipt.requestDigest !== requestDigest || state.verdicts.some(entry =>
+        entry.sessionId === receipt.sessionId || entry.invocationId === receipt.invocationId)) {
         return deny('invalid_or_dependent_critique');
       }
-      const parsed = Reply.safeParse(result.output);
+      const served = providerVerifiedModel(receipt.usage);
+      if (!served) {
+        await dispatch.queueAndNotify(context, request, 'independent_family_unverified', signal);
+        return { kind: 'queued' as const, slot, reason: 'independent_family_unverified' as const };
+      }
+      if (served.family === authorModel.family || canonicalDigest(served) !== canonicalDigest(challenger)) {
+        return deny('invalid_or_dependent_critique');
+      }
+      const parsed = CritiqueReply.safeParse(result.output);
       if (!parsed.success) return deny('malformed_plan_critique');
-      if (receipt.receipt.digest !== canonicalDigest(parsed.data)) return deny('critique_readback_mismatch');
+      if (receipt.outputDigest !== canonicalDigest(parsed.data)) return deny('critique_readback_mismatch');
       const byDiscipline = new Map(parsed.data.reviews.map(item => [item.discipline, item]));
       const disciplines = coverage(slot);
       if (parsed.data.reviews.length !== disciplines.length || disciplines.some(key => !byDiscipline.has(key))) {
@@ -189,12 +233,13 @@ export class PlanCritic {
         disciplines, findings: details.map(item => item.finding),
       }, live, planning.author.servedModel, served, inputs.map(item => item.ref));
       const verdict = Verdict.parse({ kind: 'verdict', slot, sessionId: receipt.sessionId, invocationId: receipt.invocationId,
-        receipt: receipt.receipt, evidenceDigest: manifestDigest, critique,
+        receipt: receipt.receipt, usage: receipt.usage, requestDigest, evidenceDigest: manifestDigest, critique,
         citations: [...new Map(evidence.map(ref => [canonicalDigest(ref), ref])).values()],
         objections: details.map(({ finding, affectedTaskIds }) => ({ findingId: finding.findingId, affectedTaskIds })) });
-      await this.ledger.append(context, plan, verdict);
+      await this.#record(context, plan, verdict);
       state.verdicts.push(verdict);
     }
+    if (selected && !matched) return deny('critique_dispatch_binding_mismatch');
     return { kind: 'reviewed' as const, ...critiqueState(plan, await this.ledger.read(context, plan)) };
   }
 
@@ -213,11 +258,12 @@ export class PlanCritic {
     }
     const disposition = Verification.parse(raw);
     const { kind } = disposition;
+    let grant: Grant | undefined;
     if (kind === 'owner_verified' || kind === 'owner_debt' || kind === 'owner_fix') {
       if (context.channel === 'worker' || context.principal.role !== 'owner' || !sameSubject(actor, live.owner)) {
         return deny('current_owner_required');
       }
-      checkApprovalGrant(context, plan.path, live.membershipEpoch, disposition.grants, disposition.authorization,
+      grant = checkApprovalGrant(context, plan.path, live.membershipEpoch, disposition.grants, disposition.authorization,
         live.owner, plan.approvalCapabilityId, null);
     }
     const choice = state.ownerChoices.get(findingId);
@@ -227,13 +273,15 @@ export class PlanCritic {
         if (choice.kind !== kind || choice.decisionId !== disposition.decisionId) return deny('owner_choice_already_recorded');
         return { kind };
       }
-      await this.ledger.append(context, plan, { kind, findingId, actor,
-        decisionId: disposition.decisionId, authorization: disposition.authorization });
+      await this.#record(context, plan, { kind, findingId, actor,
+        decisionId: disposition.decisionId, authorization: disposition.authorization }, grant);
       return { kind };
     }
     if (choice?.kind === 'owner_debt' && kind !== 'debt_confirmed') return deny('owner_debt_receipt_required');
+    if (finding.severity === 'P2' && (kind === 'verified' || kind === 'owner_verified') && choice?.kind !== 'owner_fix') {
+      return deny('owner_fix_decision_required');
+    }
     if (kind === 'verified') {
-      if (finding.severity === 'P2' && choice?.kind !== 'owner_fix') return deny('owner_fix_decision_required');
       transitionFinding(context, { ...finding, state: 'verifying', path: plan.path, planDigest: exactDigest,
         taskId: null, exactRevision: exactDigest }, 'resolved', live, exactDigest, {
         version: 1, findingId, planDigest: exactDigest, exactRevision: exactDigest, verifiedBy: actor,
@@ -244,15 +292,16 @@ export class PlanCritic {
       return deny('owner_debt_decision_required');
     }
 
-    await this.collector.use(context, plan.path, [disposition.evidence], 'citation', signal, () => undefined);
+    const proofDigest = await this.collector.use(context, plan.path, [disposition.evidence], 'citation', signal,
+      items => canonicalDigest(provenanceManifest(items)));
     signal.throwIfAborted();
     const evidence = disposition.evidence.ref;
-    const bound = { findingId, actor, evidence };
+    const bound = { findingId, actor, evidence, source: disposition.evidence, proofDigest };
     const entry: CritiqueEntry = disposition.kind === 'owner_verified'
       ? { ...bound, kind: disposition.kind, decisionId: disposition.decisionId, authorization: disposition.authorization }
       : disposition.kind === 'debt_confirmed' ? { ...bound, kind: disposition.kind, decisionId: disposition.decisionId }
         : { ...bound, kind: disposition.kind };
-    await this.ledger.append(context, plan, entry);
+    await this.#record(context, plan, entry, grant);
     return { kind };
   }
 }

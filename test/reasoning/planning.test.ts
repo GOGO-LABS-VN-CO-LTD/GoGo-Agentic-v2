@@ -17,7 +17,7 @@ import { critiqueState } from '../../src/planning/critique-ledger.ts';
 import type { CritiqueLedger, CritiqueRecord } from '../../src/planning/critique-ledger.ts';
 import { critiqueDispatch } from '../../src/reasoning/critique-dispatch.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
-import { challenger, clearCritique, confirmedCritique } from '../fixtures/critique.ts';
+import { challenger, clearCritique, confirmedCritique, fixtureAuthor } from '../fixtures/critique.ts';
 import {
   args, approvedAction, authenticate, callback, capability, critic, decisionAuthority, effectAuthority, epoch, gogo,
   grant, grantAuthority, grantRef, hash, model, now, owner, ownerGrant, planAuthority, planPath, productB, reviewer, start, end, tool, worker,
@@ -396,6 +396,7 @@ async function critiqueFixture(risk: 'low' | 'medium' | 'high' | 'critical' | 'c
   const reviewAuthority = {
     live, policy: { effectiveConfigDigest: hash, ownerEnabledCompact: compact, infrastructure: false, securitySensitive: false, skillDigest: hash },
     requirements: authority.requirements, evidence: authority.evidence,
+    readAuthor: (_context: unknown, candidate: { plan: typeof live.plan }) => Promise.resolve(fixtureAuthor(candidate.plan)),
   };
   const entries: CritiqueRecord[] = [];
   const ledger: CritiqueLedger = {
@@ -480,10 +481,10 @@ void test('B9 benchmark captures the canonical planner and served critique witho
   assert.throws(() => observeV2({ ...f.candidate, digest: hash }, f.entries, observation), /invalid_benchmark_candidate/);
 });
 
-void test('C2 rejects a same-family alias, a reused session, mismatched requests and a same-family author', async () => {
+void test('C2 queues unverified aliases and same-family authors and rejects reused sessions or mismatched requests', async () => {
   const f = await critiqueFixture();
   f.transport.run = (_context, request) => Promise.resolve(confirmedCritique(request, clearCritique(request), { ...model, model: 'other-gpt' }));
-  await assert.rejects(f.review(), /invalid_or_dependent_critique/);
+  assert.deepEqual(await f.review(), { kind: 'queued', slot: 'ba', reason: 'independent_family_unverified' });
   f.transport.run = (_context, request) => {
     const response = confirmedCritique(request);
     response.receipt.requestDigest = hash;
@@ -499,8 +500,8 @@ void test('C2 rejects a same-family alias, a reused session, mismatched requests
   assert.equal(critiqueState(f.candidate.plan, f.entries).ready, false);
   const { candidate } = await f.assemble(f.reply, { ...f.authority,
     author: { ...f.authority.author, servedModel: challenger } });
-  await assert.rejects(f.service().review(objector, candidate, { ...f.reviewAuthority, live: { ...f.live, plan: candidate.plan } }, signal),
-    /invalid_or_dependent_critique/);
+  assert.deepEqual(await f.service().review(objector, candidate, { ...f.reviewAuthority, live: { ...f.live, plan: candidate.plan } }, signal),
+    { kind: 'queued', slot: 'ba', reason: 'independent_family_unverified' });
 });
 
 void test('C3 rejects malformed verdicts, forged references and unauthorized or changed export evidence', async () => {
@@ -577,6 +578,8 @@ void test('C4 conflicting verdicts preserve missing AC and unsound rollback obje
   assert.deepEqual(final.current.find(entry => entry.kind === 'owner_verified'), {
     actor: owner, kind: 'owner_verified', findingId: unsound!.findingId, evidence: f.proof.evidence.ref,
     decisionId: 'explicit-finding-disposition', authorization: grantRef(ownerGrant.grantId),
+    source: f.proof.evidence,
+    proofDigest: canonicalDigest(await f.collector.use(subject, path, [f.proof.evidence], 'citation', signal, provenanceManifest)),
   });
   assert.equal(f.entries.filter(record => record.entry.kind === 'verdict').length, 4);
 });
@@ -652,6 +655,9 @@ void test('C7 Owner P2 choices remain pending until a verified debt receipt whil
   const [p2, p3, fix] = result.open;
   const close = (context: typeof objector, findingId: string) => f.service().close(context, f.live, findingId, signal);
   await assert.rejects(close(objector, p2!.findingId), /owner_fix_decision_required/);
+  f.resolver.closure = { ...f.proof, kind: 'owner_verified', decisionId: 'skip-p2-choice',
+    authorization: grantRef(ownerGrant.grantId), grants: grantAuthority() } as CritiqueVerification;
+  await assert.rejects(close(subject, p2!.findingId), /owner_fix_decision_required/);
   f.resolver.closure = { kind: 'debt_confirmed', result: 'pass', decisionId: 'owner-p2-choice', evidence: f.proof.evidence } as CritiqueVerification;
   await assert.rejects(close(objector, p2!.findingId), /owner_debt_decision_required/);
   f.resolver.closure = { kind: 'owner_debt', decisionId: 'owner-p2-choice',
@@ -679,13 +685,15 @@ void test('C8 the #43 adapter reads a reply only after confirmed start and exact
   let attempts = 0;
   let readbacks = 0;
   let wrongRequest = false;
+  let extraPrimary = false;
   f.transport.run = critiqueDispatch((_context, request) => {
     const bound = effectAuthority(f.live, null).recordedIntent;
     const attempt = { version: 1, path: bound.path, logicalActionId: bound.logicalActionId,
       deliveryAttemptId: 'critique-attempt', sequence: 1, recordedAt: now };
     const args = {
       role: 'challenger', snapshot: { repositoryId: backend, commit, files: [{ path: 'README.md', digest: hash }] },
-      input: request.evidence[0], evidence: request.evidence.slice(1), grantEpoch: epoch, previous: null,
+      input: extraPrimary ? { ...request.evidence[0]!, ref: { ...request.evidence[0]!.ref, evidenceId: 'extra-primary' } } : request.evidence[0],
+      evidence: extraPrimary ? request.evidence : request.evidence.slice(1), grantEpoch: epoch, previous: null,
       critiqueRequestDigest: wrongRequest ? hash : canonicalDigest(request),
     };
     const intent = { ...bound, approvedAction: { ...bound.approvedAction, argumentsDigest: canonicalDigest(args) } };
@@ -712,9 +720,27 @@ void test('C8 the #43 adapter reads a reply only after confirmed start and exact
   await assert.rejects(f.review(), /critique_dispatch_binding_mismatch/);
   assert.equal(attempts, 1);
   wrongRequest = false;
+  extraPrimary = true;
+  await assert.rejects(f.review(), /critique_dispatch_binding_mismatch/, 'G3-07 rejects an extra primary input before #43');
+  assert.equal(attempts, 1);
+  extraPrimary = false;
   status = 'confirmed';
   const complete = await f.review();
   assert.equal(complete.kind, 'reviewed');
   assert.ok(complete.ready);
   assert.equal(readbacks, 1);
+});
+
+void test('G3-08 an omitted model question survives from the trusted planning input', async () => {
+  const f = await prepared();
+  f.reply.candidate.ownerQuestions = [];
+  const { candidate } = await f.assemble();
+  assert.deepEqual(candidate.plan.planning.ownerQuestions, f.authority.ownerQuestions);
+});
+
+void test('G3-17 a missing contract dependency returns the stable DAG error', async () => {
+  const f = await prepared();
+  const consumer = f.reply.candidate.tasks.find(task => task.consumes.length > 0) ?? assert.fail('missing consumer');
+  consumer.dependencies.unshift('missing-contract-dependency');
+  await assert.rejects(f.assemble(), /wrong_task_parent_or_invalid_dag/);
 });

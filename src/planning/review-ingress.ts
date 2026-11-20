@@ -5,14 +5,14 @@ import { QuestionSchema } from '../contracts/domain.ts';
 import type { ReplanEvidence } from '../contracts/replan.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext, TelegramAddress } from '../contracts/identity.ts';
-import { deny, digest, GoalPathSchema, id, ProductSchema, sameScope, sameSubject } from '../contracts/scope.ts';
+import { deny, digest, EvidenceRefSchema, GoalPathSchema, id, ProductSchema, sameScope, sameSubject } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
-import { deliverNext, goalKey, loadPlan, lockGoal, readGoalOwner } from '../persistence/commands.ts';
+import { deliverNext, goalKey, loadPlan, lockGoal, readGoalOwner, reviewRevisionCurrent, reviewSourceCurrent } from '../persistence/commands.ts';
 import type { Command, CommandAuthority } from '../persistence/commands.ts';
 import type { ConnectionBroker } from '../persistence/postgres.ts';
-import { pendingTriggers, replanEscalated } from '../persistence/replan.ts';
+import { openReplanEscalation, pendingTriggers } from '../persistence/replan.ts';
 import type { GoalIngress } from '../temporal/ingress.ts';
-import { readPlanCritique } from './critique-ledger.ts';
+import { readCritiqueDraft, readPlanCritique } from './critique-ledger.ts';
 import { ReviewResponse, ReviewTicket, ReviewToken, reviewFacts, sameResponse } from './owner-review.ts';
 import { REPLAN_BUDGET } from './replan.ts';
 import { ReplanEvidenceSchema } from '../contracts/replan.ts';
@@ -50,7 +50,8 @@ type Card = {
 };
 export type ReviewMessage = { kind: 'review'; card: Card }
   | { kind: 'decision'; decision: ReviewResponse['kind']; receiptId: string }
-  | { kind: 'replan'; summary: string; evidence: ReplanEvidence['source'][]; successorDigest: string | null };
+  | { kind: 'question_answer'; planDigest: string; answer: z.infer<typeof EvidenceRefSchema> }
+  | { kind: 'replan'; summary: string; evidence: ReplanEvidence['source'][]; successorDigest: string | null; resolution?: { triggerDigest: string; planDigest: string } };
 
 const triggerLabels: Record<ReplanEvidence['kind'], string> = {
   failed_verification: 'Verification failed', rejected_approval: 'The Owner rejected the plan',
@@ -81,14 +82,23 @@ export class OwnerReview {
       if (!head.plan_id) return { phase, revision: head.revision, scopeEpoch: head.scope_epoch, plan: null };
       const { plan } = await loadPlan(sql, context, path, head);
       const lineage = plan.planning.parent;
-      const prior = lineage && (await loadPlan(sql, context, path, head, lineage.planId)).plan;
+      const prior = lineage && ((await readCritiqueDraft(sql, plan.path, lineage))
+        ?? (await loadPlan(sql, context, path, head, lineage.planId)).plan);
       if (prior && planDigest(prior) !== lineage?.digest) return deny('plan_digest_mismatch');
       const { schedule, verdicts } = await readPlanCritique(sql, plan);
-      const escalated = await replanEscalated(sql, path);
+      const escalation = await openReplanEscalation(sql, path);
       const triggers = await pendingTriggers(sql, plan.path);
+      const exactDigest = planDigest(plan);
+      const { rows } = await sql.query(`SELECT q.body->'questionRef' AS question, a.body->'answer' AS answer
+        FROM v2.owner_review_responses q LEFT JOIN v2.owner_question_answers a USING (scope_id,goal_id,review_id)
+        WHERE (q.scope_id,q.goal_id)=($1,$2) AND q.body->>'kind'='question' AND q.body->>'planDigest'=$3
+        ORDER BY q.sequence`, [...goalKey(path), exactDigest]);
+      const questions = rows.map(row => ({
+        question: EvidenceRefSchema.parse(row.question), answer: EvidenceRefSchema.nullable().parse(row.answer),
+      }));
       return { phase, revision: head.revision, scopeEpoch: head.scope_epoch,
-        replan: { escalated, triggers, report: plan.planning.replan ?? null }, plan: {
-        path: plan.path, revision: plan.revision, digest: planDigest(plan), manifestDigest: schedule?.manifestDigest ?? null,
+        replan: { escalated: Boolean(escalation), escalation: escalation?.triggerDigest ?? null, triggers, report: plan.planning.replan ?? null }, plan: {
+        path: plan.path, revision: plan.revision, digest: exactDigest, manifestDigest: schedule?.manifestDigest ?? null, questions,
         facts: reviewFacts(goal, plan, prior, verdicts.toSorted((a, b) => a.slot.localeCompare(b.slot)).map(entry => entry.critique)),
       } };
     });
@@ -124,7 +134,9 @@ export class OwnerReview {
   async #card(context: TenantContext, path: GoalPath, ticket: ReviewTicket, referenceDigest: string): Promise<Card> {
     if (canonicalDigest(ticket) !== referenceDigest) return deny('owner_review_binding_mismatch');
     const status = await this.status(context, path);
-    if (status.revision !== ticket.commandRevision || status.scopeEpoch !== ticket.scopeEpoch
+    const current = await this.broker.run(context, access, sql =>
+      reviewRevisionCurrent(sql, path, ticket.commandRevision, status.revision));
+    if (!current || status.scopeEpoch !== ticket.scopeEpoch
         || (status.plan?.digest ?? null) !== (ticket.plan?.digest ?? null)
         || (status.plan?.manifestDigest ?? null) !== (ticket.plan?.manifestDigest ?? null)) return deny('stale_owner_review');
     let question = null;
@@ -154,8 +166,15 @@ export class OwnerReview {
       && (confirmation.kind === 'cli' || confirmation.token === candidate.token));
     if (!button || (confirmation.kind === 'cli' && (confirmation.digest !== (ticket.plan?.confirmationDigest ?? null)
         || confirmation.task !== Boolean(ticket.plan?.taskId)))) return deny('owner_review_binding_mismatch');
-    return this.ingress.submit(context, { ...this.#fields(path, ticket.commandRevision), kind: 'respond_owner_review',
+    const { revision } = await this.status(context, path);
+    return this.ingress.submit(context, { ...this.#fields(path, revision), kind: 'respond_owner_review',
       reviewId, token: button.token, planDigest: ticket.plan?.digest ?? null, response } satisfies Command);
+  }
+
+  async resolveExhaustion(context: TenantContext, path: GoalPath, triggerDigest: string, planDigest: string, decision: 'repair' | 'end') {
+    const { revision } = await this.status(context, path);
+    return this.ingress.submit(context, { ...this.#fields(path, revision), kind: 'resolve_replan_exhaustion',
+      triggerDigest, planDigest, decision } satisfies Command);
   }
 
   async relay<Delivery>(context: TenantContext, path: GoalPath, gateway: TelegramReviewGateway<Delivery>) {
@@ -166,10 +185,14 @@ export class OwnerReview {
         const goal = await readGoalOwner(sql, path);
         if (!sameSubject(goal.owner, context.principal.subject)) return deny('goal_owner_required');
         const keys = [...goalKey(path)];
-        const { rows } = await sql.query(`SELECT body,escalated FROM v2.replan_triggers
+        const { rows } = await sql.query(`SELECT body,escalated,trigger_digest FROM v2.replan_triggers
           WHERE (scope_id,goal_id,sequence)=($1,$2,$3) ORDER BY trigger_digest`, [...keys, event.sequence]);
-        if (rows.length) return { triggers: rows.map(row => ReplanEvidenceSchema.parse(row.body)),
-          escalated: rows.some(row => row.escalated === true), successorDigest: null };
+        if (rows.length) {
+          const escalation = rows.find(row => row.escalated === true);
+          return { triggers: rows.map(row => ReplanEvidenceSchema.parse(row.body)),
+            resolution: escalation && { triggerDigest: digest.parse(escalation.trigger_digest),
+              planDigest: ReplanEvidenceSchema.parse(escalation.body).planDigest }, successorDigest: null };
+        }
         if (event.kind !== 'replan') return null;
         const decision = (await sql.query(`SELECT body FROM v2.replan_decisions WHERE (scope_id,goal_id,decision_id)=($1,$2,$3)`,
           [...keys, event.reference.evidenceId])).rows[0];
@@ -180,14 +203,14 @@ export class OwnerReview {
           WHERE (scope_id,goal_id)=($1,$2) AND trigger_digest=ANY($3::text[]) AND plan_id=$4 ORDER BY sequence,trigger_digest`,
         [...keys, report.data.triggerDigests, z.object({ path: z.object({ planId: id }) }).parse(decision.body).path.planId]);
         return { triggers: saved.rows.map(row => ReplanEvidenceSchema.parse(row.body)),
-          escalated: false, successorDigest: report.data.replacementDigest };
+          resolution: undefined, successorDigest: report.data.replacementDigest };
       });
       if (replan) {
         const reasons = [...new Set(replan.triggers.map(trigger => triggerLabels[trigger.kind]))].join('. ');
-        const next = replan.escalated ? `The replan limit of ${REPLAN_BUDGET} was reached. Owner action is required.`
+        const next = replan.resolution ? `The replan limit of ${REPLAN_BUDGET} was reached. Owner action is required.`
           : replan.successorDigest ? 'The successor needs fresh Owner approval.' : 'Admission is closed while the change is assessed.';
         await gateway.send(address, event.eventId, { kind: 'replan', summary: `${reasons}. ${next}`,
-          evidence: replan.triggers.map(trigger => trigger.source), successorDigest: replan.successorDigest });
+          evidence: replan.triggers.map(trigger => trigger.source), successorDigest: replan.successorDigest, ...(replan.resolution && { resolution: replan.resolution }) });
         if (!replan.successorDigest) return;
       }
       const row = await this.broker.run(context, access, async sql => (await sql.query(`SELECT r.body AS ticket, s.body AS response
@@ -195,18 +218,27 @@ export class OwnerReview {
         WHERE (r.scope_id,r.goal_id)=($1,$2) AND (r.sequence=$3 OR s.sequence=$3)`,
       [...goalKey(path), event.sequence])).rows[0]);
       if (!row) {
-        // The ordered publication/wait event asks the relay to issue a card.
-        // The new ticket and its send intent commit together. If the relay
-        // crashes before this ACK, the Goal revision proves issuance advanced.
-        const { revision } = await this.status(context, path);
-        if (revision !== event.sequence) return;
-        const reviewId = randomUUID();
-        try {
-          await this.ingress.submit(context, { ...this.#fields(path, revision, reviewId),
-            kind: 'open_owner_review', reviewId, taskId: null } satisfies Command);
-        } catch (error) {
-          if (!(error instanceof Error) || !['revision_conflict', 'owner_review_unavailable', 'expired_goal_wait', 'goal_terminal'].includes(error.message)) {
-            throw error;
+        const next = await this.broker.run(context, access, async sql => {
+          const head = await lockGoal(sql, path);
+          if (head.workflow_sequence < event.sequence) return deny('owner_review_source_not_projected');
+          const issued = await sql.query(`SELECT 1 FROM v2.owner_reviews
+            WHERE (scope_id,goal_id,source_sequence)=($1,$2,$3)`, [...goalKey(path), event.sequence]);
+          if (issued.rowCount) return null;
+          const answer = (await sql.query(`SELECT body FROM v2.owner_question_answers
+            WHERE (scope_id,goal_id,sequence)=($1,$2,$3)`, [...goalKey(path), event.sequence])).rows[0];
+          if (answer) return { answer: z.object({ planDigest: digest, answer: EvidenceRefSchema }).parse(answer.body) };
+          const plan = head.plan_id ? (await loadPlan(sql, context, path, head)).plan : undefined;
+          return await reviewSourceCurrent(sql, path, head, event.sequence, plan) ? { revision: head.revision } : null;
+        });
+        if (next && 'answer' in next) {
+          await gateway.send(address, event.eventId, { kind: 'question_answer', ...next.answer });
+        } else if (next) {
+          const reviewId = randomUUID();
+          try {
+            await this.ingress.submit(context, { ...this.#fields(path, next.revision, reviewId),
+              kind: 'open_owner_review', sourceSequence: event.sequence, reviewId, taskId: null } satisfies Command);
+          } catch (error) {
+            if (!(error instanceof Error) || error.message !== 'owner_review_source_superseded') throw error;
           }
         }
         return;
@@ -235,7 +267,7 @@ export class OwnerReview {
 }
 
 // The command layer receives only the checked Goal binding and a verified context.
-type ReviewIngress = Pick<OwnerReview, 'open' | 'status' | 'respond'>;
+type ReviewIngress = Pick<OwnerReview, 'open' | 'status' | 'respond'> & Partial<Pick<OwnerReview, 'resolveExhaustion'>>;
 
 export async function telegramReview<Delivery>(reviews: ReviewIngress, gateway: TelegramReviewGateway<Delivery>, delivery: Delivery) {
   const { context, path: unparsedPath, input } = await gateway.verify(delivery);
@@ -265,6 +297,9 @@ export function gogoGoal(reviews: ReviewIngress, context: TenantContext, argv: r
   if (context.channel !== 'cli') return deny('cli_session_required');
   const [verb, goalId, reviewId, confirmation, value, ...extra] = argv;
   const path = { scope: ProductSchema.parse(context.principal.scope), goalId: id.parse(goalId) };
+  if ((verb === 'repair' || verb === 'end') && argv.length === 4 && reviews.resolveExhaustion) {
+    return reviews.resolveExhaustion(context, path, digest.parse(reviewId), digest.parse(confirmation), verb);
+  }
   if (verb === 'status' && argv.length === 2) return reviews.status(context, path);
   if (verb === 'review' && argv.length === 2) return reviews.open(context, path);
   if (verb === 'review-node' && argv.length === 3) return reviews.open(context, path, id.parse(reviewId));

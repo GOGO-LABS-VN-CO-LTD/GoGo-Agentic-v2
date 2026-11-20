@@ -11,11 +11,15 @@ V2-011 uses the G1 approval contract and the ordered Goal inbox for both CLI and
 
 `verifyReviewTopic` checks the current route and ACL on each interaction and relay. Telegram tickets bind the verified actor and principal, session, membership epoch, and bot, chat, topic, and numeric sender as well as the Goal, action, digest, revision, scope epoch, and expiry. The gateway can reconstruct the same verified session after restart. Product B uses CLI/API. Telegram credentials and polling belong to the later gateway integration.
 
+Apply `0017_owner_review_repair.sql` through the migration runner. Plan and wait cards are issued from their durable source event. A queued approval records the same separate **Run** confirmation through direct commands and cards. **Ask a question** records the question on the exact plan and accepts a separately verified answer. **Request changes** records an Owner constraint, and **Reject** records the rejection.
+
+When the replan limit is reached, use `gogo-goal repair GOAL TRIGGER_DIGEST PLAN_DIGEST` to authorize one more material repair or `gogo-goal end GOAL TRIGGER_DIGEST PLAN_DIGEST` to start cancellation with reconciliation. Both digests are available in the escalation notice and Goal status.
+
 ## Waits and replan
 
 The first unresolved question on a published plan creates an ordered V2-005 wait. The Owner can answer the exact question or reject/request changes to the candidate. An answer records its original question and starts a replan request so a successor can incorporate it. The successor needs current independent critique and another explicit approval. If the wait expires, the Owner can still request a replan of the incomplete candidate.
 
-For a reasoning question, use `ReasoningStore.reviewQuestion` to resolve the original, authorized encrypted checkpoint and retain its exact wording and option IDs. The composition root uses `captureReviewInput` to store free text and reasoning answers as protected artifacts, and `bindAnswer` to verify the evidence before resuming the existing wait. Persist the input idempotently by response ID in that storage. The command journal and workflow history carry references, digests, and bounded control data. Each reject, change request, and plan clarification is recoverable for V2-012 from `owner_replan_requests`. Material replacement advances the Goal scope epoch, fences affected tasks, and retains immutable approvals and their evidence.
+For a reasoning question, use `ReasoningStore.reviewQuestion` to resolve the original, authorized encrypted checkpoint and retain its exact wording and option IDs. The composition root uses `captureReviewInput` to store free text and reasoning answers as protected artifacts, and `bindAnswer` to verify the evidence before resuming the existing wait. Persist the input idempotently by response ID in that storage. The command journal and workflow history carry references, digests, and bounded control data. Rejections and plan answers keep their linked request in `owner_replan_requests`. Request changes records the captured Owner constraint through the replan trigger ledger. Material replacement advances the Goal scope epoch, fences affected tasks, and retains immutable approvals and their evidence.
 
 ## Replay and recovery
 

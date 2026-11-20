@@ -1,3 +1,9 @@
+import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
+import { provenanceManifest } from '../../src/context/collection.ts';
+import { critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
+import { PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
+import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
+import { launcherEnvironment, launcherFixture } from './g2-regressions.ts';
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
@@ -14,8 +20,8 @@ import { postgresPool, withConnection } from '../../src/persistence/postgres.ts'
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { STATE_QUERY, WAKE_SIGNAL, reduce } from '../../src/temporal/workflows/protocol.ts';
-import { gogo, evidence } from '../contracts/fixtures.ts';
-import { seedPlanCritique } from '../fixtures/critique.ts';
+import { gogo, evidence, model, planAuthority, productB } from '../contracts/fixtures.ts';
+import { challenger, fixtureAuthor, seedPlanCritique } from '../fixtures/critique.ts';
 import {
   approvalPath, dependencies, environmentId, fields, fixtureCallback, fixturePlan, goalFor, markers, namespace,
   ownerContext, pathFor, question, seedFixture, workerContext,
@@ -215,7 +221,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     const worker = process(st, 'fixture-b');
     await worker.wait('ready');
     await create(approvalPath);
-    await seedPlanCritique(broker, ownerContext, fixturePlan);
+    await seedPlanCritique(admin, ownerContext, fixturePlan);
     await submit(approvalPath, 'plan', 1, { kind: 'publish_plan', plan: fixturePlan });
     await stateAt(handle(approvalPath), s => s.phase === 'awaiting_approval');
     const decision = { ...fields(approvalPath, 'approve', 2), kind: 'record_decision', callback: fixtureCallback };
@@ -310,4 +316,57 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     assert.equal(worker.messages.filter(message => message === 'reasoning').length, 1);
     await worker.kill('SIGTERM');
   });
+  await t.test('G3-02 Temporal reasoning worker records a receipt-backed read-only critique', async st => {
+    const bindings = await seedReasoningScope(admin, productB);
+    const f = await reasoningFixture(admin, broker, bindings, 'g3-temporal-critique', { critique: true });
+    const scoped = [f.input];
+    const provenance = await f.collector.use(f.workerContext, f.path, scoped, 'export', st.signal, provenanceManifest);
+    const planPath = { ...f.path, planId: 'temporal-g3-draft' };
+    const plan = { ...f.plan, path: planPath, pinnedModels: [model, challenger],
+      tasks: f.plan.tasks.map(task => ({ ...task, path: { ...task.path, ...planPath }, risk: 'low' as const })),
+      risk: 'low' as const, planning: { ...f.plan.planning, author: { ...f.plan.planning.author, servedModel: model }, provenance } };
+    const candidate = { plan, digest: planDigest(plan), canonicalBytes: planBytes(plan) };
+    const policy = { effectiveConfigDigest: plan.effectiveConfigDigest, ownerEnabledCompact: true,
+      infrastructure: false, securitySensitive: false, skillDigest: plan.skillDigests[0]! };
+    const requirements = { acceptance: [], contracts: [] };
+    const [request] = critiqueRequests(plan, policy, requirements, scoped, canonicalDigest(provenance));
+    const requestDigest = canonicalDigest(request);
+    const { home, slots, root } = await launcherEnvironment(st);
+    const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0), { critique: true });
+    const ledger = new PostgresCritiqueLedger(broker, admin);
+    const critic = new PlanCritic(ledger, f.collector, { run: () => assert.fail('expected runtime dispatch'),
+      queueAndNotify: () => assert.fail('expected runtime notice') }, () => assert.fail('unexpected closure'));
+    const runtime = await f.runtime(launcher, slots, root, { critique: { critic, resolve: (_path, lookup) =>
+      Promise.resolve(lookup === requestDigest ? { candidate, authority: {
+        live: { ...planAuthority(), owner: plan.requestedBy, plan, revision: plan.revision }, policy, requirements,
+        evidence: scoped, readAuthor: () => Promise.resolve(fixtureAuthor(plan)),
+      } } : null) } });
+    const { NativeConnection } = await import('@temporalio/worker');
+    const { createGoalWorker } = await import('../../src/temporal/worker.ts');
+    const connection = await NativeConnection.connect({ address: endpoint.address });
+    const config = { connection, environmentId, scope: productB, namespace, order: f.order, buildId: 'g3-stub-worker' };
+    const controlWorker = await createGoalWorker(config);
+    const reasonWorker = await createGoalWorker(config, runtime);
+    const loops = [controlWorker.run(), reasonWorker.run()];
+    st.after(async () => {
+      for (const worker of [controlWorker, reasonWorker]) if (worker.getState() === 'RUNNING') worker.shutdown();
+      await Promise.all(loops);
+      await connection.close();
+      await closeWindow(admin, productB, f.window);
+    });
+    const g3Ingress = new GoalIngress(broker, f.commands, client, environmentId);
+    await g3Ingress.submit(f.ownerContext, f.create);
+    await stateAt(handle(f.path), state => state.cursor.sequence === 1);
+    const turn = await f.bindTurn(0, requestDigest);
+    await openWindow(admin, productB, f.window, 'g3');
+    await g3Ingress.submit(f.ownerContext, f.start);
+    await stateAt(handle(f.path), state => state.phase === 'planning' && state.cursor.sequence === 3);
+    assert.deepEqual(await f.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
+    const records = await ledger.read(f.workerContext, plan);
+    const verdicts = records.filter(record => record.entry.kind === 'verdict');
+    assert.equal(verdicts.length, 1);
+    assert.equal(launched.length, 1);
+    scanHistory(await handle(f.path).fetchHistory());
+  });
+
 }

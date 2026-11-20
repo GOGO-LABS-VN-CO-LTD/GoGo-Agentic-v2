@@ -1,3 +1,4 @@
+import { fixtureAuthor } from '../fixtures/critique.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { recordOwnerDecision, requireCallback, requireEffect, validateReasoningOutput } from '../../src/contracts/admission.ts';
@@ -190,7 +191,11 @@ await test('A5 critique uses actual served family and only the objector closes a
   const objector = authenticate('reviewer');
   const valid = validateCritique(objector, input, live, model, critic, [evidence]);
   assert.deepEqual(valid, input);
-  assert.deepEqual(independentCritiqueFamilies(model, [valid, valid]), [critic.family]);
+  const reviewerEvidence = { raw: { source: 'claude_result', eventId: 'independent-critique', usage: {} },
+    servedSource: 'provider_reported', served: critic, providerRequestId: null };
+  const receipts = [{ critique: valid, reviewerEvidence }, { critique: valid, reviewerEvidence }];
+  assert.deepEqual(independentCritiqueFamilies(fixtureAuthor(live.plan).usage, receipts), [critic.family]);
+  assert.deepEqual(independentCritiqueFamilies(model, receipts), []);
   assert.throws(() => validateCritique(objector, input, live, { ...model, family: critic.family }, critic, [evidence]), /invalid_or_dependent_critique/);
   assert.throws(() => validateCritique(objector, { ...input, servedModel: model }, live, model, critic, [evidence]), /invalid_or_dependent_critique/);
   assert.throws(() => validateCritique(objector, input, live, model, critic, []), /invalid_or_dependent_critique/);

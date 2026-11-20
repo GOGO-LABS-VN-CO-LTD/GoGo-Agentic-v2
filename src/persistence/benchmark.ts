@@ -1,8 +1,8 @@
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
 import type { TenantContext } from '../contracts/identity.ts';
-import { deny, digest, sameScope } from '../contracts/scope.ts';
-import { UsageInvocationSchema } from '../contracts/usage.ts';
+import { deny, digest, id, sameScope } from '../contracts/scope.ts';
+import { UsageInvocationSchema, UsageLedgerRecordSchema } from '../contracts/usage.ts';
 import type { UsageInvocation, UsageSettlement } from '../contracts/usage.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
 import { scopeKey } from './postgres.ts';
@@ -40,6 +40,21 @@ export class BenchmarkLedger {
 
   settle(settlement: UsageSettlement) {
     return this.broker.run(this.context, command, sql => appendUsage(sql, settlement));
+  }
+
+  readInvocation(invocationId: string) {
+    return this.broker.run(this.context, { purpose: 'dispatch', action: 'read' }, async sql => {
+      const row = (await sql.query(`SELECT u.body,latest.evidence_digest FROM v2.usage_ledger u
+        JOIN v2.delivery_attempts a USING (scope_id,invocation_id)
+        JOIN LATERAL (SELECT status,evidence_digest FROM v2.effect_receipts r
+          WHERE (r.scope_id,r.goal_id,r.plan_id,r.task_id,r.run_id,r.action_id,r.attempt_id)=
+            (a.scope_id,a.goal_id,a.plan_id,a.task_id,a.run_id,a.action_id,a.attempt_id)
+          ORDER BY r.sequence DESC LIMIT 1) latest ON latest.status='confirmed'
+        WHERE (u.scope_id,u.invocation_id)=($1,$2) AND u.kind='settlement' AND a.started_at IS NOT NULL`,
+      [scopeKey(this.context.principal.scope), id.parse(invocationId)])).rows[0];
+      const settlement = UsageLedgerRecordSchema.safeParse(row?.body).data;
+      return settlement?.kind === 'settlement' ? { settlement, receiptDigest: digest.parse(row?.evidence_digest) } : null;
+    });
   }
 
   async claimHoldout(sealDigest: string, receipt: unknown) {

@@ -1,7 +1,8 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { canonicalDigest, planDigest, sha256 } from '../contracts/digests.ts';
+import { canonicalDigest, planDigest } from '../contracts/digests.ts';
 import { ModelIdentitySchema, deny, digest, id, timestamp } from '../contracts/scope.ts';
+import { providerVerifiedModel } from '../contracts/cli.ts';
 import { UsageLedgerRecordSchema } from '../contracts/usage.ts';
 import { PlanVersionSchema } from '../contracts/domain.ts';
 import type { UsageSettlement } from '../contracts/usage.ts';
@@ -16,7 +17,7 @@ type Arm = typeof arms[number];
 export type HardFailure = typeof hardFailures[number];
 
 export const capture = z.strictObject({
-  served: z.array(ModelIdentitySchema).min(1).max(8), invocation: id, receiptDigest: digest, freezeDigest: digest,
+  served: z.array(ModelIdentitySchema).min(1).max(8), invocation: id, receiptDigest: digest, supportingInvocations: z.array(id).max(7).optional(), freezeDigest: digest,
   caseDigest: digest, implementationDigest: digest, promptDigest: digest, observedAt: timestamp,
   candidateSha: z.string().regex(/^[a-f0-9]{40}$/), observations,
 });
@@ -70,9 +71,13 @@ export type BlindPair = {
   truth: CasePacket['truth']; choices: { first: Observations; second: Observations };
 };
 
+const publicPairId = (seed: string, packet: CasePacket, repeat: number) =>
+  canonicalDigest({ seed, caseDigest: canonicalDigest(packet), repeat });
+
 function blindPair(seed: string, packet: CasePacket, repeat: number, captures: Record<Arm, Capture>) {
-  const pairId = canonicalDigest({ seed, caseDigest: canonicalDigest(packet), repeat });
-  const order: readonly Arm[] = Number.parseInt(sha256(pairId).slice(0, 1), 16) % 2 ? ['v2', 'baseline'] : arms;
+  const pairId = publicPairId(seed, packet, repeat);
+  const assignmentByte = createHmac('sha256', Buffer.from(seed, 'hex')).update('blind-assignment:' + pairId).digest()[0]!;
+  const order: readonly Arm[] = assignmentByte % 2 ? ['v2', 'baseline'] : arms;
   const { truth } = packet;
   const anonymize = (value: string) => 'ref-' + canonicalDigest({ seed, pairId, value }).slice(0, 24);
   const identities = arms.flatMap(arm => captures[arm].served.flatMap(identity => [identity.model, identity.provider, identity.family]));
@@ -105,8 +110,12 @@ const checkpoint = z.strictObject({
 const release = z.strictObject({ sha: checkpoint.shape.sha, checkpoint, ownerSignature: z.base64(),
   unseal: z.strictObject({ at: timestamp, accessLogDigest: digest, custodianSignature: z.base64() }) });
 
+export type ArmInput = Pick<CasePacket, 'input' | 'domain' | 'sourceRevision'>;
+export type InvocationReadback = { settlement: UsageSettlement; receiptDigest: string };
 export interface BenchmarkPorts {
-  capture(arm: Arm, packet: CasePacket, repeat: number): Promise<Capture>;
+  capture(arm: Arm, packet: ArmInput, repeat: number): Promise<Capture>;
+  readInvocation(invocationId: string): Promise<InvocationReadback | null>;
+  queueAndNotify?(pairId: string, reason: 'independent_family_unverified'): Promise<void>;
   judge(pair: BlindPair): Promise<
     { kind: 'confirmed'; verdict: unknown; settlement: UsageSettlement }
     | { kind: 'incomplete'; code: 'route_unavailable' | 'budget_exhausted' | 'waiting_readback' | 'export_denied'; settlement?: UsageSettlement }>;
@@ -119,7 +128,7 @@ type Campaign = {
 };
 type Rated = {
   caseId: string; domain: CasePacket['domain']; risk: CasePacket['risk']; repeat: number;
-  pairId: string; judgeInvocationId: string; results: Record<Arm, Scores>;
+  pairId: string; judgeInvocationId: string; judgeReceiptDigest: string; results: Record<Arm, Scores>;
 };
 
 export function stats(values: readonly number[]) {
@@ -164,6 +173,15 @@ function checkCapture(input: unknown, manifest: FreezeManifest, arm: Arm, packet
       || item.served.some(identity => identity.provider === 'openrouter' && openRouterFamily(identity.model) !== identity.family)
       || item.observations.summary !== scrubGoal(item.observations.summary)) return deny('benchmark_capture_mismatch');
   return item;
+}
+
+async function readInvocation(ports: BenchmarkPorts, invocation: string) {
+  const readback = await ports.readInvocation(invocation);
+  const settlement = UsageLedgerRecordSchema.safeParse(readback?.settlement).data;
+  const model = providerVerifiedModel(settlement);
+  if (!readback || !model || settlement?.kind !== 'settlement' || settlement.invocation.invocationId !== invocation
+      || !digest.safeParse(readback.receiptDigest).success) return deny('benchmark_verified_invocation_required');
+  return { ...readback, model };
 }
 
 function verifiedCore(campaign: Pick<Campaign, 'freeze' | 'core' | 'trust'>) {
@@ -251,8 +269,23 @@ export async function scoreBenchmark(campaign: Campaign, ports: BenchmarkPorts) 
     }
     scoring: for (const packet of packets) {
       for (let repeat = 0; repeat < manifest.repeats; repeat++) {
+        const pairId = publicPairId(seed, packet, repeat);
+        const read = (invocation: string) => readInvocation(ports, invocation).catch(async (error: unknown) => {
+          if (error instanceof Error && error.message === 'benchmark_verified_invocation_required') {
+            await ports.queueAndNotify?.(pairId, 'independent_family_unverified');
+          }
+          throw error;
+        });
         const get = async (arm: Arm) => {
-          const item = checkCapture(await ports.capture(arm, structuredClone(packet), repeat), manifest, arm, packet, freezeDigest);
+          const { input, domain, sourceRevision } = packet;
+          const item = checkCapture(await ports.capture(arm, { input, domain, sourceRevision }, repeat),
+            manifest, arm, packet, freezeDigest);
+          const [primary, ...supporting] = await Promise.all([item.invocation, ...(item.supportingInvocations ?? [])]
+            .map(read));
+          const models = [primary!, ...supporting].map(entry => entry.model);
+          if (primary?.receiptDigest !== item.receiptDigest || canonicalDigest(models) !== canonicalDigest(item.served)) {
+            return deny('benchmark_capture_receipt_mismatch');
+          }
           if (Date.parse(item.observedAt) < earliestCapture
               || (qualification && arm === 'v2' && item.candidateSha !== qualification.sha)) return deny('benchmark_capture_mismatch');
           return item;
@@ -261,8 +294,10 @@ export async function scoreBenchmark(campaign: Campaign, ports: BenchmarkPorts) 
         const observedAuthors = arms.flatMap(arm => captures[arm].served);
         for (const arm of arms) {
           const item = captures[arm];
-          if (invocations.has(item.invocation)) return deny('benchmark_invocation_reused');
-          invocations.add(item.invocation);
+          for (const invocation of [item.invocation, ...(item.supportingInvocations ?? [])]) {
+            if (invocations.has(invocation)) return deny('benchmark_invocation_reused');
+            invocations.add(invocation);
+          }
           const codes = semanticFailures(packet, item.observations);
           if (codes.length) failures.push({ caseId: packet.caseId, repeat, arm, codes });
         }
@@ -284,8 +319,10 @@ export async function scoreBenchmark(campaign: Campaign, ports: BenchmarkPorts) 
           incomplete = judgment.code;
           break scoring;
         }
-        const judge = judgment.settlement.served;
         const invocation = judgment.settlement.invocation.invocationId;
+        const readback = await read(invocation);
+        const judge = readback.model;
+        if (canonicalDigest(readback.settlement) !== canonicalDigest(judgment.settlement)) return deny('BlindCorpusIntegrity');
         if (!judge || judgment.settlement.outcome !== 'succeeded'
             || judgment.settlement.invocation.phase !== 'evaluate'
             || !independent(judge.family, observedAuthors)
@@ -295,7 +332,7 @@ export async function scoreBenchmark(campaign: Campaign, ports: BenchmarkPorts) 
         const marks = verdict.parse(judgment.verdict);
         const v2slot = assignment.first === 'v2' ? 'first' : 'second';
         rows.push({ caseId: packet.caseId, domain: packet.domain, risk: packet.risk, repeat, pairId: payload.pairId, judgeInvocationId: invocation,
-          results: { v2: marks[v2slot], baseline: marks[v2slot === 'first' ? 'second' : 'first'] } });
+          judgeReceiptDigest: readback.receiptDigest, results: { v2: marks[v2slot], baseline: marks[v2slot === 'first' ? 'second' : 'first'] } });
         if (!qualification && repeat === 0 && manifest.core.some(entry => entry.caseId === packet.caseId && entry.split === 'calibration')) {
           calibration.push({ pair: payload, judge: marks });
         }
@@ -303,7 +340,8 @@ export async function scoreBenchmark(campaign: Campaign, ports: BenchmarkPorts) 
     }
   } catch (error) {
     incomplete = error instanceof Error && ['BlindCorpusIntegrity', 'benchmark_holdout_integrity',
-      'benchmark_invocation_reused', 'benchmark_capture_mismatch'].includes(error.message) ? error.message : 'invalid_or_unavailable_benchmark_evidence';
+      'benchmark_invocation_reused', 'benchmark_capture_mismatch', 'benchmark_verified_invocation_required',
+      'benchmark_capture_receipt_mismatch'].includes(error.message) ? error.message : 'invalid_or_unavailable_benchmark_evidence';
   }
   const aggregate = comparison(rows, packets);
   const targets = qualification?.checkpoint.targets;
@@ -316,8 +354,8 @@ export async function scoreBenchmark(campaign: Campaign, ports: BenchmarkPorts) 
   const result = { runId, kind, freezeDigest, qualification: qualification ?? null, targetStatus: targets ? 'OWNER SIGNED' : provisional,
     verdict: incomplete ? 'incomplete' : failures.some(item => item.arm === 'v2') || regressions.length ? 'blocked'
       : targets ? 'pass' : 'measured', incomplete, expectedPairs: packets.length * manifest.repeats,
-    completedPairs: rows.length, aggregate, failures, regressions, attempts, pairScores: rows, seed, usage };
-  await ports.save?.({ ...result, calibrationJudgeScores: calibration.map(({ pair, judge }) =>
+    completedPairs: rows.length, aggregate, failures, regressions, usage };
+  await ports.save?.({ ...result, attempts, pairScores: rows, seed, calibrationJudgeScores: calibration.map(({ pair, judge }) =>
     ({ pairId: pair.pairId, ...judge })) });
   return { ...result, ownerCalibration: calibration.map(item => item.pair) };
 }

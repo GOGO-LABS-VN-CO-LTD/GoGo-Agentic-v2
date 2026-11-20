@@ -1,3 +1,4 @@
+import { requirePlanCritique } from '../planning/critique-ledger.ts';
 import { z } from 'zod';
 import { verifiedBase } from './replan.ts';
 import { requireEffect, EffectAuthoritySchema } from '../contracts/admission.ts';
@@ -14,10 +15,9 @@ import { requireContext } from '../contracts/identity.ts';
 import { RemoteObservationSchema, transitionAction } from '../contracts/transitions.ts';
 import { requireUsageRun, UsageInvocationSchema } from '../contracts/usage.ts';
 import type { UsageInvocation } from '../contracts/usage.ts';
-import { requirePlanCritique } from '../planning/critique-ledger.ts';
 import { transactionIO, withTimeout } from './postgres.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
-import { assertControlGrant, databaseTime, goalKey, loadPlan, lockGoal, reasoningTrigger, resolvePlanAuthority } from './commands.ts';
+import { assertControlGrant, databaseTime, goalKey, loadPlan, lockGoal, reasoningTrigger, resolvePlanBindings } from './commands.ts';
 import type { PlanState, ResolvePlanDigests } from './commands.ts';
 
 type Observation = Exclude<z.infer<typeof RemoteObservationSchema>, { kind: 'dispatch' }>;
@@ -278,8 +278,8 @@ export class Effects {
     if (state.prePlan !== (reasoning?.prePlan === true) || (!state.head.admission_open && !state.prePlan)) {
       return deny('current_owner_approval_required');
     }
-    const live = await resolvePlanAuthority(context, { ...state.plan, revision: reasoning?.triggerRevision ?? state.plan.revision },
-      this.resolvePlanDigests);
+    const { review, digests } = await resolvePlanBindings(context, state.plan.plan.path, this.resolvePlanDigests);
+    const live = { ...state.plan, ...digests, revision: reasoning?.triggerRevision ?? state.plan.revision };
     const now = await databaseTime(sql);
     if (leaseExpiry <= Date.parse(now)) return deny('stale_lease_or_execution');
     const authority = EffectAuthoritySchema.parse({
@@ -289,7 +289,7 @@ export class Effects {
     });
     const refresh = state.prePlan ? undefined : await verifiedBase(sql, intent.path, intent.path.taskId);
     requireEffect(context, intent, args, authority, reasoning?.prePlan === true, refresh);
-    if (!state.prePlan) await requirePlanCritique(sql, live.plan);
+    if (!state.prePlan) await requirePlanCritique(sql, context, live.plan, review);
     const findGrant = (id: string) => authority.grants.grants.find(g => g.grantId === id);
     await assertControlGrant(sql, findGrant(intent.approvedAction.grant.grantId));
     if (approval && !reasoning?.prePlan) await assertControlGrant(sql, findGrant(approval.authorization.grantId), approval);

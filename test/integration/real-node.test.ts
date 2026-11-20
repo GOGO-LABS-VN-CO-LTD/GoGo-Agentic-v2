@@ -33,7 +33,7 @@ import { STATE_QUERY } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import { callback, critic, decisionAuthority, effectAuthority, epoch, gogo, grantAuthority, hash,
   ownerGrant, planAuthority, planningMetadata, tool, worker, workerGrant } from '../contracts/fixtures.ts';
-import { seedPlanCritique } from '../fixtures/critique.ts';
+import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
 import { approvalPath as path, dependencies, environmentId, fields, goalFor, namespace,
   ownerContext, seedFixture, workerContext } from './temporal-fixture.ts';
@@ -180,7 +180,10 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
         resolveDecision: (_context, _id, live) => Promise.resolve({
           ...decisionAuthority(live, { ...callback(live), expiresAt: future }), grants,
         }),
-        authorizeAdmission: () => Promise.resolve(liveOwnerGrant), resolvePlanDigests: () => Promise.resolve(digests),
+        authorizeAdmission: () => Promise.resolve(liveOwnerGrant), resolvePlanDigests: (_context, planPath) => {
+      const review = fixtureReview(planPath);
+      return Promise.resolve({ ...digests, ...(review && { review }) });
+    },
         resolveReplan: () => Promise.reject(new Error('single turn fixture')),
       });
       const args = LaunchArguments.parse({ role: 'investigator', snapshot: {
@@ -208,7 +211,10 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
         store, broker, slots, launcher, root, window: before.window, requirements: () => Promise.resolve({ acceptance: [], contracts: [] }),
         resolveEffect: () => Promise.resolve({ currentRepositoryRevision: git(['rev-parse', 'HEAD^{commit}']).toString().trim(), currentRisk: 'low',
           grants, budgetAuthorized: !watchdog.signal.aborted }),
-        resolvePlanDigests: () => Promise.resolve(digests),
+        resolvePlanDigests: (_context, planPath) => {
+      const review = fixtureReview(planPath);
+      return Promise.resolve({ ...digests, ...(review && { review }) });
+    },
         recipient: () => worker, notify: event => { t.diagnostic(JSON.stringify({ notice: event.code, attempt: event.attempt })); return Promise.resolve(); },
         v1Permit: async provider => provider === 'codex' && !watchdog.signal.aborted
           && (await hostPermit(env.V2_REAL_V1_PERMIT)).window === before.window ? () => {} : null,
@@ -238,7 +244,7 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
             }
           };
           await ingress.submit(ownerContext, { ...fields(path, 'create', 0), kind: 'create_goal', goal: goalFor(path) });
-          await seedPlanCritique(broker, ownerContext, plan);
+          await seedPlanCritique(topology.admin, ownerContext, plan);
           await ingress.submit(ownerContext, { ...fields(path, 'plan', 1), kind: 'publish_plan', plan });
           await status(state => state.phase === 'awaiting_approval');
           await ingress.submit(ownerContext, { ...fields(path, 'approve', 2), kind: 'record_decision',

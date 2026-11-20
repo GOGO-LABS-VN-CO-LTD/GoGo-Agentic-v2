@@ -58,25 +58,26 @@ export interface JudgeAuthority {
     signal: AbortSignal): Promise<boolean>;
   resolveEffect: ResolveEffect;
   resolvePlanDigests: ResolvePlanDigests;
-  queueAndNotify(pairId: string, reason: Defer, signal: AbortSignal): Promise<void>;
+  queueAndNotify(pairId: string, reason: Defer | 'independent_family_unverified', signal: AbortSignal): Promise<void>;
 }
 
 const unit = (value: number | undefined, reason: 'not_reported' | 'lost_response' = 'not_reported'): UsageUnit =>
   value === undefined ? { status: 'unknown', reason } : { status: 'reported', value };
 function settlement(invocation: UsageInvocation, result?: z.infer<typeof reply>): UsageSettlement {
   const usage = result?.usage;
-  const raw: RawUsage = !usage || !result ? { source: 'unavailable', reason: result ? 'not_reported' : 'lost_response' }
+  const raw: RawUsage = !result ? { source: 'unavailable', reason: 'lost_response' }
     : { source: 'provider', eventId: result.id, sourceVersion: 'openrouter-chat-v1', usage: {
-      ...(usage.prompt_tokens === undefined ? {} : { input_tokens: usage.prompt_tokens }),
-      ...(usage.completion_tokens === undefined ? {} : { output_tokens: usage.completion_tokens }),
-      ...(usage.prompt_tokens_details?.cached_tokens === undefined ? {} : { cache_read_input_tokens: usage.prompt_tokens_details.cached_tokens }),
-      ...(usage.prompt_tokens_details?.cache_write_tokens === undefined ? {} : { cache_creation_input_tokens: usage.prompt_tokens_details.cache_write_tokens }),
-      ...(usage.completion_tokens_details?.reasoning_tokens === undefined ? {} : { reasoning_tokens: usage.completion_tokens_details.reasoning_tokens }),
+      ...(usage?.prompt_tokens === undefined ? {} : { input_tokens: usage.prompt_tokens }),
+      ...(usage?.completion_tokens === undefined ? {} : { output_tokens: usage.completion_tokens }),
+      ...(usage?.prompt_tokens_details?.cached_tokens === undefined ? {} : { cache_read_input_tokens: usage.prompt_tokens_details.cached_tokens }),
+      ...(usage?.prompt_tokens_details?.cache_write_tokens === undefined ? {} : { cache_creation_input_tokens: usage.prompt_tokens_details.cache_write_tokens }),
+      ...(usage?.completion_tokens_details?.reasoning_tokens === undefined ? {} : { reasoning_tokens: usage.completion_tokens_details.reasoning_tokens }),
     } };
   const missing = result ? 'not_reported' : 'lost_response';
   const entry = UsageLedgerRecordSchema.parse({
     version: 1, kind: 'settlement', invocation, recordId: canonicalDigest({ invocation, kind: 'settlement' }),
     recordedAt: new Date().toISOString(), served: result?.model === invocation.requested.model ? invocation.requested : null,
+    servedSource: result?.model === invocation.requested.model ? 'provider_reported' : null,
     outcome: result ? 'succeeded' : 'lost_response', providerRequestId: result?.id ?? null,
     raw: [raw], units: { inputTokens: unit(usage?.prompt_tokens, missing), outputTokens: unit(usage?.completion_tokens, missing),
       cacheReadTokens: unit(usage?.prompt_tokens_details?.cached_tokens, missing),

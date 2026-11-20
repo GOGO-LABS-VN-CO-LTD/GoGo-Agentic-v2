@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { canonicalDigest } from '../src/contracts/digests.ts';
 import { deny, digest, id } from '../src/contracts/scope.ts';
+import type { BenchmarkPorts } from '../src/planning/benchmark.ts';
 import { capture, sampleRequests, scoreBenchmark } from '../src/planning/benchmark.ts';
 import { readFreeze } from '../src/planning/benchmark-corpus.ts';
 import { openRouterJudge } from '../src/reasoning/benchmark-judge.ts';
@@ -14,6 +15,7 @@ import type { JudgeAuthority } from '../src/reasoning/benchmark-judge.ts';
 // authority and G2 retry/outbox worker.
 export interface DevBenchmark {
   authority: JudgeAuthority;
+  readInvocation: BenchmarkPorts['readInvocation'];
   close(): Promise<void>;
 }
 
@@ -52,17 +54,19 @@ async function main() {
     entry.caseId === cfg.sampleCaseId && entry.split === 'calibration')) return deny('benchmark_dev_sample_profile_required');
   const manifestDigest = canonicalDigest({ manifest, caseId: cfg.sampleCaseId, captures: cfg.captures });
   const approvalPath = join(root, 'judge-requests.json');
+  const custodyPath = join(root, 'assignment-custody.json');
   if (operation === '--prepare') {
     const seed = randomBytes(32).toString('hex');
     const requests = sampleRequests(campaign, cfg.sampleCaseId, seed, cfg.captures);
-    await writePrivate(approvalPath, { manifestDigest, seed, requests });
+    await writePrivate(custodyPath, { manifestDigest, seed });
+    await writePrivate(approvalPath, { manifestDigest, requests });
     console.log(JSON.stringify({ requests: requests.length, openRouterCalls: 0 }));
     return;
   }
 
   const providerKey = process.env.OPENROUTER_API_KEY;
   if (!providerKey?.trim()) return deny('benchmark_openrouter_key_required');
-  const approval = review.parse(JSON.parse(await readFile(approvalPath, 'utf8')));
+  const approval = review.parse(JSON.parse(await readFile(custodyPath, 'utf8')));
   if (approval.manifestDigest !== manifestDigest) return deny('benchmark_prepared_sample_changed');
   sampleRequests(campaign, cfg.sampleCaseId, approval.seed, cfg.captures);
 
@@ -79,6 +83,8 @@ async function main() {
   try {
     const result = await scoreBenchmark({ ...campaign, sampleCaseId: cfg.sampleCaseId, sampleSeed: approval.seed }, {
       capture: (arm, _packet, repeat) => Promise.resolve(cfg.captures[repeat]![arm]),
+      readInvocation: invocation => dev.readInvocation(invocation),
+      queueAndNotify: (pairId, reason) => dev.authority.queueAndNotify(pairId, reason, signal),
       judge: openRouterJudge(dev.authority, manifest, providerKey, signal),
       save: data => writePrivate(join(root, 'score-receipt.json'), data),
     });

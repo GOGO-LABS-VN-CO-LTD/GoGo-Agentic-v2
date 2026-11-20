@@ -113,13 +113,14 @@ function currentGrant(authority: GrantAuthority, ref: GrantRef): Grant {
 export function checkApprovalGrant(
   context: TenantContext, path: PlanPath, membershipEpoch: number, authority: GrantAuthority, ref: GrantRef,
   owner: Subject, capabilityId: string, taskId: string | null,
-): void {
+): Grant {
   requireContext(context, path.scope, membershipEpoch);
   const grant = currentGrant(authority, ref);
   const capability = grant.capability;
   if (!sameSubject(grant.grantee, owner) || !sameScope(grant.granteeScope, path.scope)
       || capability.capabilityId !== capabilityId || capability.action !== 'approve'
       || !matchesApprovalResource(capability.resource, path, taskId)) deny('approval_grant_mismatch');
+  return grant;
 }
 
 export function requireGrant(

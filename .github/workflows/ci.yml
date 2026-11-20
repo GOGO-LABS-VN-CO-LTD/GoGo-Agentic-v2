@@ -97,11 +97,7 @@ jobs:
       matrix:
         suite: [postgres, temporal, launcher]
     needs: scope
-    if: >-
-      ${{ !cancelled() &&
-        (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
-         github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master') &&
-        (needs.scope.result != 'success' || needs.scope.outputs.integration != 'false') }}
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.integration != 'false') }}
     # Owner 2026-11-21: move one shard to Sengi to cut Blacksmith minutes; the
     # Temporal suite is the longest (~8 min), so it runs on Sengi.
     runs-on: ${{ matrix.suite == 'temporal' && 'sengi-basic-4-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2604' }}
@@ -194,10 +190,7 @@ jobs:
 
   integration:
     # Keep the established check context, including PRs scoped out of all shards.
-    if: >-
-      ${{ always() &&
-        (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
-         github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master') }}
+    if: ${{ always() }}
     needs: [scope, integration-suite]
     runs-on: ubuntu-latest
     timeout-minutes: 2

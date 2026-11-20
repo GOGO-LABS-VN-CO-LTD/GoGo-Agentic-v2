@@ -72,7 +72,7 @@ void describe('CI scope', () => {
     const cases = [
       [none, ['docs/adr/0002-workspace-and-ci.md', 'dev/handoffs/note.md', 'CHANGELOG.md']],
       [v2, ['README.md', 'docs/ac-register.json', 'docs/inputs/approved-dag.txt', 'docs/parity/v1-parity-inventory.md',
-        'test/guards.test.ts', 'test/reasoning/core.test.ts', 'test/contracts/wire.test.ts',
+        'docs/adr/helper.ts', 'test/guards.test.ts', 'test/reasoning/core.test.ts', 'test/contracts/wire.test.ts',
         'tools/check-ac.ts', 'tools/inputs.ts', 'tools/lint.ts', 'eslint.config.ts']],
       [all, ['.github/workflows/brain-real.yml', 'tools/ci-scope.ts', 'src/worker.ts', 'migrations/0001_identity.sql',
         'deploy/reasoning/README.md', 'test/integration/postgres.test.ts', 'test/persistence/persistence.test.ts',
@@ -80,23 +80,24 @@ void describe('CI scope', () => {
         'package.json', 'package-lock.json', '.nvmrc', '.dockerignore', 'tsconfig.build.json', 'test/tsconfig.json',
         'Dockerfile', 'Dockerfile.dev', 'worker.Dockerfile', 'tools/find-ci-receipt.ts', 'tools/reasoning-images.ts',
         'test/contracts/fixtures.ts', 'test/reasoning/codex-sample.ts', 'test/reasoning/stub-agent.ts',
-        'test/reasoning/new-helper.ts', 'unknown/path.txt', 'src-old/worker.ts']],
+        'test/reasoning/new-helper.ts', 'dev/helper.js', 'dev/helper.ts', 'unknown/path.txt', 'src-old/worker.ts']],
     ] as const;
     for (const [expected, paths] of cases) {
-      for (const path of paths) assert.deepEqual(classify([path]), expected, path);
+      for (const path of paths) assert.deepEqual(classify([path], () => true), expected, path);
     }
-    assert.deepEqual(classify(['docs/adr/decision.md', 'README.md']), v2);
-    assert.deepEqual(classify(['README.md', 'docs/adr/decision.md', 'src/worker.ts']), all);
+    assert.deepEqual(classify(['docs/adr/decision.md']), v2);
+    assert.deepEqual(classify(['docs/adr/decision.md', 'README.md'], () => true), v2);
+    assert.deepEqual(classify(['README.md', 'docs/adr/decision.md', 'src/worker.ts'], () => true), all);
   });
 
   void it('fails open for an empty diff or more than 3,000 paths', () => {
     const paths = Array.from({ length: 3_000 }, (_, index) => `docs/adr/note-${index}.md`);
     assert.deepEqual(classify([]), all);
-    assert.deepEqual(classify(paths), none);
-    assert.deepEqual(classify([...paths, 'README-note.md']), all);
+    assert.deepEqual(classify(paths, () => true), none);
+    assert.deepEqual(classify([...paths, 'README-note.md'], () => true), all);
   });
 
-  void it('reads a three-dot diff and counts both sides of a rename and deleted paths', () => {
+  void it('checks paths, blobs and modes from both sides of a three-dot Git diff', () => {
     const directory = temporaryDirectory();
     git(directory, 'init', '--quiet', '--template=');
     git(directory, 'config', 'diff.renames', 'true');
@@ -108,19 +109,25 @@ void describe('CI scope', () => {
     stage(directory, 'src/old.md', 'Moved out of src.\n');
     stage(directory, 'docs/adr/old.md', 'Moved into src.\n');
     stage(directory, 'docs/register.md', 'Deleted by the PR.\n');
+    stage(directory, 'docs/adr/shebang.md', '#!/usr/bin/env node\nconsole.log(1);\n');
+    stage(directory, 'docs/adr/mode.md', 'Mode-only change.\n');
+    stage(directory, 'docs/adr/executable.md', 'Executable in the ancestor.\n');
+    chmodSync(join(directory, 'docs/adr/executable.md'), 0o755);
+    git(directory, 'update-index', '--chmod=+x', '--', 'docs/adr/executable.md');
     const ancestor = commit('Common ancestor');
     stage(directory, 'src/base-only.ts', 'export {};\n');
     const base = commit('Advance base only');
 
     const output = join(directory, 'github-output');
     const script = join(project, 'tools', 'ci-scope.ts');
-    const detect = (head: string, expected: typeof all): void => {
+    const detect = (head: string, expected: typeof all): string => {
       writeFileSync(output, '');
       const result = spawnSync(process.execPath, [script, base, head], {
         cwd: directory, env: { ...offlineGitEnv, GITHUB_OUTPUT: output }, encoding: 'utf8',
       });
       assert.equal(result.status, 0, result.stderr);
       assert.equal(readFileSync(output, 'utf8'), `v2=${expected.v2}\nintegration=${expected.integration}\n`);
+      return result.stderr;
     };
 
     git(directory, 'checkout', '--quiet', '--detach', ancestor);
@@ -133,8 +140,27 @@ void describe('CI scope', () => {
     git(directory, 'checkout', '--quiet', '--detach', ancestor);
     git(directory, 'mv', 'docs/adr/old.md', 'src/new.md');
     detect(commit('Rename an ADR into source'), all);
-    detect(ancestor, all);
-    detect('f'.repeat(40), all);
+
+    for (const [path, content, expected] of [
+      ['dev/helper.js', 'console.log(1);\n', all],
+      ['docs/adr/helper.ts', 'export {};\n', v2],
+      ['dev/script.md', '#!/usr/bin/env node\nconsole.log(1);\n', v2],
+      ['docs/adr/shebang.md', 'Now plain Markdown.\n', v2],
+    ] as const) {
+      git(directory, 'checkout', '--quiet', '--detach', ancestor);
+      stage(directory, path, content);
+      detect(commit(`Change ${path}`), expected);
+    }
+    for (const [mode, path] of [['+x', 'docs/adr/mode.md'], ['-x', 'docs/adr/executable.md']] as const) {
+      git(directory, 'checkout', '--quiet', '--detach', ancestor);
+      chmodSync(join(directory, path), mode === '+x' ? 0o755 : 0o644);
+      git(directory, 'update-index', `--chmod=${mode}`, '--', path);
+      detect(commit(`Set ${mode} on ${path}`), v2);
+    }
+
+    const diagnostic = /CI scope could not be computed\. Running all checks\./;
+    assert.doesNotMatch(detect(ancestor, all), diagnostic);
+    assert.match(detect('f'.repeat(40), all), diagnostic);
   });
 });
 

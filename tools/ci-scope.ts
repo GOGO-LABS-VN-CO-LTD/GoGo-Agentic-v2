@@ -1,10 +1,13 @@
+import { isUtf8 } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 
 type Scope = { v2: boolean; integration: boolean };
 type Tier = 'none' | 'v2' | 'all';
+type BlobSide = { mode: string; oid: string };
 
 const MAX_FILES = 3_000;
+const offlineGitEnv = { ...process.env, GIT_NO_LAZY_FETCH: '1' };
 // First match wins. Unknown paths run both checks.
 const rules: ReadonlyArray<readonly [RegExp, Tier]> = [
   [/^\.github\/workflows\/|^tools\/ci-scope\.ts$/, 'all'],
@@ -14,9 +17,8 @@ const rules: ReadonlyArray<readonly [RegExp, Tier]> = [
   [/^tools\/(?:find-ci-receipt|reasoning-images)\.ts$/, 'all'],
   // The integration suites import the contract fixture and build the launcher stub image.
   [/^test\/(?:contracts\/fixtures\.ts|reasoning\/(?:codex-sample|stub-agent)\.ts)$/, 'all'],
-  [/^(?:docs\/adr|dev)\//, 'none'],
   [/^README\.md$/, 'v2'],
-  [/^[^/]*\.md$/, 'none'],
+  [/^(?:(?:docs\/adr|dev)\/(?:[^/]+\/)*)?[^/]*\.md$/, 'none'],
   // AC and parity checks consume offline documentation inputs.
   [/^docs\//, 'v2'],
   // Keep new test helpers on the fail-open path until their consumers are known.
@@ -24,34 +26,57 @@ const rules: ReadonlyArray<readonly [RegExp, Tier]> = [
   [/^eslint\.config\.ts$|^tools\/(?:check-[^/]+|inputs|lint)\.ts$/, 'v2'],
 ];
 
-export function classify(paths: readonly string[]): Scope {
+export function classify(paths: readonly string[], isPlainMarkdown: (path: string) => boolean = () => false): Scope {
   if (paths.length === 0 || paths.length > MAX_FILES) return { v2: true, integration: true };
 
   let v2 = false;
   for (const path of paths) {
     const tier = rules.find(([pattern]) => pattern.test(path))?.[1] ?? 'all';
     if (tier === 'all') return { v2: true, integration: true };
-    v2 ||= tier === 'v2';
+    v2 ||= tier === 'v2' || !isPlainMarkdown(path);
   }
   return { v2, integration: false };
 }
 
-function changedPaths(base: string | undefined, head: string | undefined): string[] {
+function changedPaths(base: string | undefined, head: string | undefined): Map<string, BlobSide[]> {
   const sha = /^[a-f0-9]{40}$/;
   if (!base || !head || !sha.test(base) || !sha.test(head)) {
     throw new Error('Expected the full PR base and head commit SHAs');
   }
   // Keep a rename as a deletion plus an addition so both paths count.
   const diff = execFileSync('git', [
-    'diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--ignore-submodules=none', `${base}...${head}`, '--',
-  ], { env: { ...process.env, GIT_NO_LAZY_FETCH: '1' } });
-  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(diff).split('\0').slice(0, -1);
+    'diff', '--raw', '--no-abbrev', '-z', '--no-renames', '--no-ext-diff', '--ignore-submodules=none', `${base}...${head}`, '--',
+  ], { env: offlineGitEnv });
+  const fields = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(diff).split('\0');
+  if (fields.pop() !== '' || fields.length % 2 !== 0) throw new Error('Invalid raw Git diff');
+
+  const paths = new Map<string, BlobSide[]>();
+  for (let index = 0; index < fields.length; index += 2) {
+    const [, oldMode, newMode, oldOid, newOid] =
+      /^:([0-7]{6}) ([0-7]{6}) ([a-f0-9]{40}) ([a-f0-9]{40}) [ADMT]$/.exec(fields[index] ?? '') ?? [];
+    const path = fields[index + 1];
+    if (!oldMode || !newMode || !oldOid || !newOid || !path || paths.has(path)) throw new Error('Invalid raw Git diff entry');
+    paths.set(path, [
+      { mode: oldMode, oid: oldOid },
+      { mode: newMode, oid: newOid },
+    ].filter(({ mode }) => mode !== '000000'));
+  }
+  return paths;
+}
+
+function isPlainMarkdown(sides: readonly BlobSide[]): boolean {
+  return sides.length > 0 && sides.every(({ mode, oid }) => {
+    if (mode !== '100644') return false;
+    const blob = execFileSync('git', ['cat-file', 'blob', oid], { env: offlineGitEnv });
+    return isUtf8(blob) && !blob.includes(0) && !/^\uFEFF?#!/.test(blob.toString('utf8'));
+  });
 }
 
 if (import.meta.main) {
   let scope: Scope;
   try {
-    scope = classify(changedPaths(process.argv[2], process.argv[3]));
+    const paths = changedPaths(process.argv[2], process.argv[3]);
+    scope = classify([...paths.keys()], path => isPlainMarkdown(paths.get(path) ?? []));
   } catch (error) {
     console.warn('CI scope could not be computed. Running all checks.', error);
     scope = { v2: true, integration: true };

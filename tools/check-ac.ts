@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { compareSets, gate, gates, issueId, nonblank, parseJson, readJson, taskId, unique } from './inputs.ts';
 
 const tally = z.record(gate, z.number().int().nonnegative());
+const exactNonblank = z.string().refine((value) => value.trim().length > 0);
 const summary = z.object({
   source_checkboxes: z.number(),
   atomic_assertions: z.number(),
@@ -33,10 +34,10 @@ export const registerSchema = z.object({
       gate,
       assertions: z.array(z.strictObject({
         id: nonblank,
-        assertion: nonblank,
+        assertion: exactNonblank,
         accountable_task: taskId,
-        closing_evidence: z.string().refine((value) => value.trim().length > 0),
-        environment: nonblank,
+        closing_evidence: exactNonblank,
+        environment: exactNonblank,
         gate,
         prerequisites: z.array(nonblank),
       })).min(1),
@@ -50,33 +51,29 @@ type Assertion = Issue['checkboxes'][number]['assertions'][number];
 const expectedTasks = Array.from({ length: 40 }, (_, index) => taskNumber(index + 1));
 const approvedEdgeCount = 173;
 const approvedDagDigest = '912abd1ca65b6dcb0455dbc74a4c72bfb80f57ad7bba65df53bf567786a55df8';
-const evidenceBaselineDigest = '17840ccbd12046266da4edc505a598cb110b6007a899ba24a65875f43a97e378';
+const assertionBaselineDigest = '7bd058908456a18b79700dca99d5bacf74afcdbc25cec37420dc12797be8edf4';
 
-function checkEvidenceBaseline(inputs: string, assertions: Assertion[]): void {
+export const pinnedAssertionFields = ['accountable_task', 'gate', 'assertion', 'environment', 'closing_evidence'] as const;
+
+export function assertionFieldDigests(assertion: Assertion): string[] {
+  return pinnedAssertionFields.map((field) => createHash('sha256').update(assertion[field], 'utf8').digest('hex'));
+}
+
+function readAssertionBaseline(inputs: string): Map<string, string[]> {
   const bytes = readFileSync(join(inputs, 'ac-evidence-baseline.tsv'));
-  if (createHash('sha256').update(bytes).digest('hex') !== evidenceBaselineDigest) {
-    throw new Error('AC evidence baseline SHA-256 mismatch');
+  if (createHash('sha256').update(bytes).digest('hex') !== assertionBaselineDigest) {
+    throw new Error('AC assertion baseline SHA-256 mismatch');
   }
-  const requirements = new Map<string, string>();
-  for (const line of bytes.toString('utf8').trimEnd().split('\n')) {
-    const [digest, id] = line.split('\t');
-    if (!id || !digest || !/^[a-f0-9]{64}$/.test(digest) || requirements.has(id)) {
-      throw new Error(`Invalid AC evidence baseline entry: ${line}`);
+  const requirements = new Map<string, string[]>();
+  for (const line of bytes.toString('utf8').slice(0, -1).split('\n')) {
+    const [id, ...digests] = line.split('\t');
+    if (!id || digests.length !== pinnedAssertionFields.length ||
+        !digests.every((digest) => /^[a-f0-9]{64}$/.test(digest)) || requirements.has(id)) {
+      throw new Error(`Invalid AC assertion baseline entry: ${line}`);
     }
-    requirements.set(id, digest);
+    requirements.set(id, digests);
   }
-
-  const inOverlay = (id: string) => /^#(?:3[1-9]|40):/.test(id);
-  const expectedOverlay = [...requirements.keys()].filter(inOverlay);
-  if (expectedOverlay.length !== 226) throw new Error('A3 evidence baseline must cover 226 atomic IDs');
-  compareSets(assertions.map(({ id }) => id).filter(inOverlay), expectedOverlay, 'A3 atomic assertion IDs');
-
-  for (const { id, closing_evidence } of assertions) {
-    const digest = createHash('sha256').update(closing_evidence).digest('hex');
-    if (requirements.get(id) !== digest) {
-      throw new Error(`${id}: closing evidence requirement disagrees with the baseline`);
-    }
-  }
+  return requirements;
 }
 
 function taskNumber(number: number): string {
@@ -303,6 +300,17 @@ export function checkAc(docs: string): void {
   compareSets(issues, expectedIssues, 'AC register issues');
 
   const assertions = register.issues.flatMap((issue) => issue.checkboxes.flatMap((box) => box.assertions));
+  const baseline = readAssertionBaseline(inputs);
+  for (const assertion of assertions) {
+    // Unknown IDs are diagnosed by the parent and ID coverage checks below.
+    const expected = baseline.get(assertion.id);
+    if (!expected) continue;
+    for (const [index, digest] of assertionFieldDigests(assertion).entries()) {
+      if (digest !== expected[index]) {
+        throw new Error(`${assertion.id}: ${pinnedAssertionFields[index]} disagrees with the baseline`);
+      }
+    }
+  }
   const evidenceScopes = new Set(assertions.map(({ accountable_task, gate }) => `${accountable_task}.${gate}`));
   const markdownRows: string[] = [];
   const ids: string[] = [];
@@ -345,7 +353,13 @@ export function checkAc(docs: string): void {
     markdownRows.push(markdownRow(issue.issue, issue.task, actual));
   }
   unique(ids, 'Atomic assertion IDs');
-  checkEvidenceBaseline(inputs, assertions);
+  const inOverlay = (id: string) => /^#(?:3[1-9]|40):/.test(id);
+  const expectedIds = [...baseline.keys()];
+  const expectedOverlay = expectedIds.filter(inOverlay);
+  if (expectedOverlay.length !== 226) throw new Error('A3 assertion baseline must cover 226 atomic IDs');
+  if (expectedIds.length !== 1253) throw new Error('AC assertion baseline must cover 1253 atomic IDs');
+  compareSets(ids.filter(inOverlay), expectedOverlay, 'A3 atomic assertion IDs');
+  compareSets(ids, expectedIds, 'AC atomic assertion IDs');
 
   const all = register.issues.flatMap((issue) => issue.checkboxes);
   const actual = totals(all);

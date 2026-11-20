@@ -3,7 +3,7 @@ import { providerVerifiedModel } from '../../src/contracts/cli.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, realpath, readdir, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -58,6 +58,7 @@ const realConfig = z.object({
   V2_REAL_AGENT_IMAGE: z.string().min(1),
   V2_REAL_EGRESS_IMAGE: z.string().min(1),
   V2_REAL_STATE: z.string().min(1),
+  V2_REAL_SNAPSHOT_TRAVERSAL: z.literal('0711').optional(),
   V2_REAL_V1_PERMIT: z.string().min(1),
   V2_DOCKER: z.string().min(1),
   V2_DOCKER_HOST: z.string().startsWith('unix:///'),
@@ -152,6 +153,18 @@ void test('G3 verified author through real providers, critique, Owner approval a
   assert.ok(process.stdin.isTTY, 'the Owner must be present at the CLI');
   const before = await hostPermit(env.V2_REAL_V1_PERMIT);
   const stateDir = await realpath(env.V2_REAL_STATE);
+  const slotFile = join(stateDir, 'slots.sqlite');
+  const snapshotTraversalMode = env.V2_REAL_SNAPSHOT_TRAVERSAL === '0711' ? 0o711 : 0o700;
+  if (snapshotTraversalMode === 0o711) {
+    // SQLite derives permissions for new WAL and SHM files from the database.
+    await (await open(slotFile, 'a', 0o600)).close();
+    const entries = await readdir(stateDir);
+    for (const name of ['slots.sqlite', 'slots.sqlite-wal', 'slots.sqlite-shm', 'slots.sqlite-journal']) {
+      if (!entries.includes(name)) continue;
+      const metadata = await stat(join(stateDir, name));
+      assert.ok(metadata.isFile() && (metadata.mode & 0o777) === 0o600, `${name} must be mode 0600`);
+    }
+  }
   // Burn the receipt before any test activity. A fresh DB cannot repeat the same operator window.
   await writeFile(join(stateDir, `real-${before.window}.used`), before.v1Receipt + '\n', { flag: 'wx', mode: 0o600 });
   const root = join(stateDir, 'snapshots');
@@ -180,7 +193,7 @@ void test('G3 verified author through real providers, critique, Owner approval a
   assert.equal(daemon.code, 0);
   const launcher = new DockerLauncher(docker, { image: env.V2_REAL_AGENT_IMAGE, egressImage: env.V2_REAL_EGRESS_IMAGE,
     operatorHome: await realpath(homedir()), daemonId: daemon.output.trim(), egressPrefix: 'gogo-v2-egress' });
-  const slots = new ProviderSlots(join(stateDir, 'slots.sqlite'));
+  const slots = new ProviderSlots(slotFile);
   t.after(() => slots.close());
   // The supervised measurement process continually refreshes this file and
   // revokes the permit when V1 reaches a threshold. Cancellation kills Docker
@@ -244,7 +257,7 @@ void test('G3 verified author through real providers, critique, Owner approval a
       let stopReason: string | undefined;
       const callOpenRouter = openRouterTurn(env.V2_REAL_OPENROUTER_KEY);
       const reason = await createReasoningActivity({
-        store, broker, slots, launcher, root, window: before.window, requirements: () => Promise.resolve(requirements),
+        store, broker, slots, launcher, root, snapshotTraversalMode, window: before.window, requirements: () => Promise.resolve(requirements),
         resolveEffect: () => Promise.resolve({ currentRepositoryRevision: git(['rev-parse', 'HEAD^{commit}']).toString().trim(), currentRisk: 'low',
           grants, budgetAuthorized: !watchdog.signal.aborted && !providerStopped }),
         resolvePlanDigests,

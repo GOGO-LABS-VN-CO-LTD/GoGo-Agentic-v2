@@ -35,6 +35,12 @@ import { pendingTriggers, recordTrigger, replanBudgetReached, replanEscalated, r
 
 type ReplanAuthority = z.infer<typeof ReplanAuthoritySchema>;
 
+function parseGeneratedValue<T>(schema: z.ZodType<T>, input: unknown, code: string): T {
+  const result = schema.safeParse(input);
+  if (!result.success) throw Object.assign(new Error(code, { cause: result.error }), { code });
+  return result.data;
+}
+
 const commandFields = { path: GoalPathSchema, commandId: id, eventId: id, correlationId: id, expectedRevision: revision };
 export const CommandSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...commandFields, kind: z.literal('create_goal'), goal: GoalSchema }),
@@ -358,9 +364,9 @@ export class Commands {
     const read = this.authority?.readReplanCompletions?.bind(this.authority);
     const proofs = read && eligible.length ? await transactionIO(() => read(context, parent, draft, eligible)) : [];
     const carried = await verifiedCompletions(sql, parent, draft, eligible, proofs, expand);
-    const replacement = PlanVersionSchema.parse({ ...draft, planning: { ...planning, replan: {
+    const replacement = parseGeneratedValue(PlanVersionSchema, { ...draft, planning: { ...planning, replan: {
       triggers, rationale: decision.reason, diff, affected, carried, findings: await retainedFindingReferences(sql, parent.path),
-    } } });
+    } } }, 'invalid_replacement_plan');
     if (triggers.some(trigger => replacementUsesInvalidatedEvidence(replacement, trigger))) return deny('invalidated_replan_binding');
     const validate = this.authority?.validateReplanEvidence?.bind(this.authority) ?? deny('replan_evidence_authority_unavailable');
     await transactionIO(() => validate(context, replacement, carried));
@@ -640,12 +646,12 @@ export class Commands {
           const authorize = this.authority.authorizeReviewDecision?.bind(this.authority);
           if (!authorize || !live || !ticket.plan) return deny('decision_authority_unavailable');
           const action = answer ? 'answer' : response.kind === 'approve' ? 'approve' : 'reject';
-          const callback: Callback = { version: 1, path: ticket.plan.path, callbackId: command.token, taskId: ticket.plan.taskId,
+          const callback: Callback = { version: 1, path: ticket.plan.path, callbackId: `${ticket.reviewId}.${command.token}`, taskId: ticket.plan.taskId,
             executionRunId: null, subject: ticket.owner, sessionId: ticket.sessionId, expiresAt: ticket.expiresAt, action,
             planDigest: ticket.plan.digest, scopeEpoch: ticket.scopeEpoch, expectedRevision: ticket.commandRevision };
           const permission = await transactionIO(() => authorize(context, callback, live));
-          const authority = DecisionAuthoritySchema.parse({ ...permission, version: 1, live, expected: callback,
-            approvalId: command.commandId, commandId: command.commandId });
+          const authority = parseGeneratedValue(DecisionAuthoritySchema, { ...permission, version: 1, live, expected: callback,
+            approvalId: command.commandId, commandId: command.commandId }, 'invalid_owner_review_decision_authority');
           const approval = await this.#saveDecision(sql, context, live, callback, authority, command, head, ticket.plan.manifestDigest);
           responseRecord = { kind: response.kind, approvalId: approval.approvalId };
           if (approval.decision === 'approve' && approval.taskId === null) {

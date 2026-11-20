@@ -87,7 +87,9 @@ export function analyzeReplan(before: PlanVersion, after: PlanVersion, triggers:
     const current = next ? read(next) : null;
     return same(previous, current) ? [] : [{ taskId, before: previous, after: current }];
   });
-  const diff: ReplanRecord['diff'] = { added, removed, changed, bindings, scope: deltas(taskScope), dod: deltas(task => task.dod) };
+  const dod = deltas(task => task.dod.map(({ dodId, assertion, verificationCheckId, evidenceRequired }) =>
+    ({ dodId, assertion, verificationCheckId, evidenceRequired })));
+  const diff: ReplanRecord['diff'] = { added, removed, changed, bindings, scope: deltas(taskScope), dod };
   return { diff, affected: [...expand(affected)].sort(), expand };
 }
 

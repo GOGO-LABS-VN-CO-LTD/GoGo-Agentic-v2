@@ -1954,6 +1954,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const [prior] = await f.readRows('approvals');
     const decision = ApprovalSchema.parse(prior?.body);
     assert.equal(decision.decision, 'reject');
+    const { rows: [saved] } = await broker.run(contexts.gogo, control, sql => sql.query(
+      'SELECT callback_id FROM v2.approvals WHERE scope_id=$1 AND goal_id=$2 AND approval_id=$3',
+      [scopeKey(gogo), f.target.goalId, decision.approvalId]));
+    assert.equal(saved?.callback_id, reject.callbackData);
     assert.deepEqual((await f.readRows('owner_replan_requests')).map(row => row.body),
       [{ response: { kind: 'reject' }, planDigest: planDigest(f.candidate), question: null }]);
     await orderThrough(broker, f.commands, 4, f.orderState);

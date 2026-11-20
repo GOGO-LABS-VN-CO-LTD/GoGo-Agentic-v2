@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { canonicalDigest, planDigest } from '../../src/contracts/digests.ts';
 import type { ReplanCompletion, ReplanEvidence } from '../../src/contracts/replan.ts';
-import { ReplanEvidenceSchema } from '../../src/contracts/replan.ts';
+import { ReplanEvidenceSchema, ReplanRecordSchema } from '../../src/contracts/replan.ts';
 import { analyzeReplan, carryCompletions, isMaterial, taskInputDigest, validCompletion } from '../../src/planning/replan.ts';
 import { planAuthority, planningMetadata, task } from '../contracts/fixtures.ts';
 
@@ -29,6 +29,7 @@ await test('V2-012 changed contract invalidates its producer, consumers, and dow
   assert.deepEqual(affected, ['added', 'backend', 'cms', 'mobile', 'removed']);
   assert.deepEqual(diff.scope.find(delta => delta.taskId === 'backend')?.after?.allowedPaths, ['src/', 'contracts/']);
   assert.equal(diff.dod.find(delta => delta.taskId === 'cms')?.after?.[0]?.assertion, 'Verify the new schema');
+  assert.deepEqual(ReplanRecordSchema.parse({ triggers: [trigger], rationale: 'dod', diff, affected, carried: [], findings: [] }).diff, diff);
   assert.throws(() => ReplanEvidenceSchema.parse({ ...trigger, kind: 'model_requested' }));
 });
 

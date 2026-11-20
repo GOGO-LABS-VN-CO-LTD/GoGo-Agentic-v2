@@ -6,6 +6,8 @@ Core uses approved isolated verification and rehearsal. M is the Mac record or i
 
 ## Counts
 
+The [approved task DAG](inputs/approved-dag.txt) has 40 tasks and 173 dependency edges.
+
 Epic #1 carries 40 task roll-up boxes. The totals below cover the 333 acceptance and DoD checkboxes across #2–#41.
 
 | Issue | Task | Checkboxes | Assertions | core | M | H | B | S |

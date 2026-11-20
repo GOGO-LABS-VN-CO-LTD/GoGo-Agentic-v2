@@ -4,8 +4,9 @@ import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
+import { registerSchema } from '../tools/check-ac.ts';
 import { readDeltaRegister } from '../tools/check-parity.ts';
-import { git, offlineGitEnv, repoRoot, v1Repository } from '../tools/inputs.ts';
+import { git, offlineGitEnv, readJson, repoRoot, v1Repository } from '../tools/inputs.ts';
 import { historyPath, readV1History } from '../tools/v1-history.ts';
 
 const project = resolve(import.meta.dirname, '..');
@@ -297,6 +298,45 @@ void describe('register command', () => {
       requireFailure('check-registers', directory, expected);
     });
   }
+
+  const snapshotMutations = [
+    ['a missing Depends on line', /^\*\*Depends on:\*\* .*\n/m, '', '#25: missing Depends on line'],
+    ['a missing issue dependency', ', V2-034 (#35)', '', '#25 snapshot DAG: missing [V2-034], extra []'],
+    ['an incorrect issue dependency with the correct count', 'V2-034 (#35)', 'V2-033 (#34)',
+      '#25 snapshot DAG: missing [V2-034], extra [V2-033]'],
+  ] as const;
+
+  for (const [name, target, replacement, expected] of snapshotMutations) {
+    void it(`rejects ${name} even with a refreshed snapshot hash`, () => {
+      const directory = recordsFixture();
+      const snapshotPath = 'docs/inputs/issues/25.json';
+      const registerPath = 'docs/ac-register.json';
+      const snapshot = JSON.parse(readFileSync(join(directory, snapshotPath), 'utf8')) as { body: string };
+      const body = snapshot.body.replace(target, replacement);
+      assert.notEqual(body, snapshot.body);
+      const changed = `${JSON.stringify({ ...snapshot, body })}\n`;
+      write(directory, snapshotPath, changed);
+
+      const register = readJson(join(directory, registerPath), registerSchema);
+      const issue = register.issues.find((entry) => entry.issue === '#25');
+      assert.ok(issue);
+      issue.source_sha256 = createHash('sha256').update(changed).digest('hex');
+      write(directory, registerPath, `${JSON.stringify(register, null, 2)}\n`);
+      requireFailure('check-registers', directory, expected);
+    });
+  }
+
+  void it('rejects a missing A3 core prerequisite in an atomic assertion', () => {
+    const directory = recordsFixture();
+    const path = 'docs/ac-register.json';
+    const register = readJson(join(directory, path), registerSchema);
+    const assertion = register.issues.find((entry) => entry.issue === '#40')?.checkboxes[0]?.assertions[0];
+    assert.ok(assertion);
+    assert.ok(assertion.prerequisites.includes('V2-034.core'));
+    assertion.prerequisites = assertion.prerequisites.filter((ref) => ref !== 'V2-034.core');
+    write(directory, path, `${JSON.stringify(register, null, 2)}\n`);
+    requireFailure('check-registers', directory, `${assertion.id} core predecessors: missing [V2-034]`);
+  });
 
   void it('F-10 requires the delta register to cover the pinned V1 commits', () => {
     const directory = recordsFixture();

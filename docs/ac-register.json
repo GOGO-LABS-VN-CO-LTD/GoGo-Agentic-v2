@@ -31,7 +31,7 @@
       "interpretation": "The Mac record is mandatory under every eligible hosting decision. Fair turns and replay are distinct from the witnessed simultaneous-product record."
     }
   ],
-  "epic_rollup_sha256": "a5a83a2de75691103f529dea12fdf705597660f23bf623eb8003842d3ebb0347",
+  "epic_rollup_sha256": "6e4ca6421ea3ddc1bbdd022accefd9bd96495c7d6bc2afb4a4d342f03d2d026f",
   "summary": {
     "issues": 40,
     "source_checkboxes": 333,
@@ -11983,7 +11983,7 @@
       "issue": "#25",
       "task": "V2-024",
       "source": "issues/25.json",
-      "source_sha256": "129549c7744dbd4906169384f444784d433caafa18b3aefea4673178c1a85329",
+      "source_sha256": "093de363d4aa17233745fd0d3d55263bad1c7e05fe52fbbbb0fefd7d4fe87e45",
       "depends_on": [
         "V2-010",
         "V2-011",
@@ -11996,7 +11996,8 @@
         "V2-020",
         "V2-021",
         "V2-022",
-        "V2-023"
+        "V2-023",
+        "V2-034"
       ],
       "summary": {
         "source_checkboxes": 11,
@@ -12044,7 +12045,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12066,7 +12068,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12088,7 +12091,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12135,7 +12139,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12157,7 +12162,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12179,7 +12185,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12201,7 +12208,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             }
           ]
@@ -12233,7 +12241,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12255,7 +12264,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12277,7 +12287,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12299,7 +12310,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12321,7 +12333,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             }
           ]
@@ -12353,7 +12366,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12375,7 +12389,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12397,7 +12412,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12419,7 +12435,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             }
           ]
@@ -12451,7 +12468,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12473,7 +12491,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12495,7 +12514,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12517,7 +12537,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             }
           ]
@@ -12549,7 +12570,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12571,7 +12593,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12593,7 +12616,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12615,7 +12639,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             }
           ]
@@ -12647,7 +12672,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12669,7 +12695,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12716,7 +12743,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12738,7 +12766,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12760,7 +12789,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12782,7 +12812,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             }
           ]
@@ -12814,7 +12845,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             }
           ]
@@ -12846,7 +12878,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12894,7 +12927,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12916,7 +12950,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12938,7 +12973,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12960,7 +12996,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -12982,7 +13019,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             },
             {
@@ -13004,7 +13042,8 @@
                 "V2-020.core",
                 "V2-021.core",
                 "V2-022.core",
-                "V2-023.core"
+                "V2-023.core",
+                "V2-034.core"
               ]
             }
           ]
@@ -18536,9 +18575,10 @@
       "issue": "#33",
       "task": "V2-032",
       "source": "issues/33.json",
-      "source_sha256": "8527b68a5eede63a928a504c5d88f280ed7b2bbbd5c005d9495c76037db8be8d",
+      "source_sha256": "d6e52a0ddfd2e6d64067654dd5240daa5b6f2e71dee7cb9b93a684846e2af8ee",
       "depends_on": [
         "V2-019",
+        "V2-029",
         "V2-030",
         "V2-031",
         "V2-035",
@@ -18580,6 +18620,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -18595,6 +18636,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -18610,6 +18652,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -18635,6 +18678,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -18650,6 +18694,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -18675,6 +18720,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -18690,6 +18736,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -18705,6 +18752,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -18720,6 +18768,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -18735,6 +18784,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -18775,6 +18825,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -18790,6 +18841,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -18805,6 +18857,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -18820,6 +18873,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -18845,6 +18899,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -18860,6 +18915,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -18875,6 +18931,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -18890,6 +18947,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -18905,6 +18963,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -18930,6 +18989,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -18945,6 +19005,7 @@
               "gate": "core",
               "prerequisites": [
                 "V2-019.core",
+                "V2-029.core",
                 "V2-030.core",
                 "V2-031.core",
                 "V2-035.core",
@@ -21519,11 +21580,14 @@
       "issue": "#40",
       "task": "V2-039",
       "source": "issues/40.json",
-      "source_sha256": "21aa72e55713cd5f055f4f8cccf5a9f37f2f5b54d7298c0e19457f3a7e6677e5",
+      "source_sha256": "b37f14e7bf62dd2cdccde3c45253b28bc8428af89cb888259425e1aafc7f14c7",
       "depends_on": [
         "V2-023",
         "V2-029",
         "V2-030",
+        "V2-032",
+        "V2-033",
+        "V2-034",
         "V2-035"
       ],
       "summary": {
@@ -21564,6 +21628,9 @@
                 "V2-023.core",
                 "V2-029.core",
                 "V2-030.core",
+                "V2-032.core",
+                "V2-033.core",
+                "V2-034.core",
                 "V2-035.core"
               ]
             },
@@ -21578,6 +21645,9 @@
                 "V2-023.core",
                 "V2-029.core",
                 "V2-030.core",
+                "V2-032.core",
+                "V2-033.core",
+                "V2-034.core",
                 "V2-035.core"
               ]
             },
@@ -21592,6 +21662,9 @@
                 "V2-023.core",
                 "V2-029.core",
                 "V2-030.core",
+                "V2-032.core",
+                "V2-033.core",
+                "V2-034.core",
                 "V2-035.core"
               ]
             }
@@ -21616,6 +21689,9 @@
                 "V2-023.core",
                 "V2-029.core",
                 "V2-030.core",
+                "V2-032.core",
+                "V2-033.core",
+                "V2-034.core",
                 "V2-035.core"
               ]
             },
@@ -21630,6 +21706,9 @@
                 "V2-023.core",
                 "V2-029.core",
                 "V2-030.core",
+                "V2-032.core",
+                "V2-033.core",
+                "V2-034.core",
                 "V2-035.core"
               ]
             }
@@ -21654,6 +21733,9 @@
                 "V2-023.core",
                 "V2-029.core",
                 "V2-030.core",
+                "V2-032.core",
+                "V2-033.core",
+                "V2-034.core",
                 "V2-035.core"
               ]
             },
@@ -21668,6 +21750,9 @@
                 "V2-023.core",
                 "V2-029.core",
                 "V2-030.core",
+                "V2-032.core",
+                "V2-033.core",
+                "V2-034.core",
                 "V2-035.core"
               ]
             },
@@ -21723,6 +21808,9 @@
                 "V2-023.core",
                 "V2-029.core",
                 "V2-030.core",
+                "V2-032.core",
+                "V2-033.core",
+                "V2-034.core",
                 "V2-035.core"
               ]
             },
@@ -21737,6 +21825,9 @@
                 "V2-023.core",
                 "V2-029.core",
                 "V2-030.core",
+                "V2-032.core",
+                "V2-033.core",
+                "V2-034.core",
                 "V2-035.core"
               ]
             },
@@ -21751,6 +21842,9 @@
                 "V2-023.core",
                 "V2-029.core",
                 "V2-030.core",
+                "V2-032.core",
+                "V2-033.core",
+                "V2-034.core",
                 "V2-035.core"
               ]
             },
@@ -21765,6 +21859,9 @@
                 "V2-023.core",
                 "V2-029.core",
                 "V2-030.core",
+                "V2-032.core",
+                "V2-033.core",
+                "V2-034.core",
                 "V2-035.core"
               ]
             },
@@ -21779,6 +21876,9 @@
                 "V2-023.core",
                 "V2-029.core",
                 "V2-030.core",
+                "V2-032.core",
+                "V2-033.core",
+                "V2-034.core",
                 "V2-035.core"
               ]
             }
@@ -21803,6 +21903,9 @@
                 "V2-023.core",
                 "V2-029.core",
                 "V2-030.core",
+                "V2-032.core",
+                "V2-033.core",
+                "V2-034.core",
                 "V2-035.core"
               ]
             },
@@ -21817,6 +21920,9 @@
                 "V2-023.core",
                 "V2-029.core",
                 "V2-030.core",
+                "V2-032.core",
+                "V2-033.core",
+                "V2-034.core",
                 "V2-035.core"
               ]
             },
@@ -21831,6 +21937,9 @@
                 "V2-023.core",
                 "V2-029.core",
                 "V2-030.core",
+                "V2-032.core",
+                "V2-033.core",
+                "V2-034.core",
                 "V2-035.core"
               ]
             },
@@ -21845,6 +21954,9 @@
                 "V2-023.core",
                 "V2-029.core",
                 "V2-030.core",
+                "V2-032.core",
+                "V2-033.core",
+                "V2-034.core",
                 "V2-035.core"
               ]
             },
@@ -21859,6 +21971,9 @@
                 "V2-023.core",
                 "V2-029.core",
                 "V2-030.core",
+                "V2-032.core",
+                "V2-033.core",
+                "V2-034.core",
                 "V2-035.core"
               ]
             }
@@ -21883,6 +21998,9 @@
                 "V2-023.core",
                 "V2-029.core",
                 "V2-030.core",
+                "V2-032.core",
+                "V2-033.core",
+                "V2-034.core",
                 "V2-035.core"
               ]
             },
@@ -21897,6 +22015,9 @@
                 "V2-023.core",
                 "V2-029.core",
                 "V2-030.core",
+                "V2-032.core",
+                "V2-033.core",
+                "V2-034.core",
                 "V2-035.core"
               ]
             },

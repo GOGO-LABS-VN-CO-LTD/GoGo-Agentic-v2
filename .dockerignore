@@ -10,3 +10,6 @@
 !test/
 !test/reasoning/
 !test/reasoning/stub-agent.ts
+!test/reasoning/codex-sample.ts
+!test/fixtures/
+!test/fixtures/codex-0.167.2-exec-json-sample.jsonl

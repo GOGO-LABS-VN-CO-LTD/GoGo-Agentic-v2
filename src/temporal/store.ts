@@ -123,8 +123,16 @@ export class GoalOrder {
       if (!currentOrder(head, proof)) return null;
       const id = canonicalDigest({ anchor, operation });
       const fields = { path, commandId: id, eventId: id, correlationId: id, expectedRevision: anchor.cursor.sequence };
-      if (operation === 'reconcile') return { ...fields, kind: 'goal_control',
-        control: { kind: 'stall', reason: REASONING_RECONCILIATION_REQUIRED } };
+      if (operation === 'reconcile') {
+        // A retained claim can belong to an earlier turn. A fenced prepare can have no claim yet.
+        const row = (await sql.query(`SELECT COALESCE(
+          (SELECT sequence FROM v2.reasoning_segments WHERE scope_id=$1 AND goal_id=$2 AND status='running'),
+          (SELECT sequence FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND sequence<=$3
+            AND workflow_control->>'kind' IN ('start_reasoning','start_approved_reasoning','resume','answer')
+            ORDER BY sequence DESC LIMIT 1)) AS sequence`, [...goalKey(path), proof.sequence])).rows[0];
+        return { ...fields, kind: 'goal_control', control: { kind: 'stall', reason: REASONING_RECONCILIATION_REQUIRED,
+          ...(row?.sequence != null && { reasoningSequence: Number(row.sequence) }) } };
+      }
       if (operation === 'stall') return { ...fields, kind: 'goal_control', control: { kind: 'stall' } };
       if (operation === 'timer') {
         // Resolve the reference from DB, never reconstruct it from a history digest.

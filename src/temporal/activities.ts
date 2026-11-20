@@ -15,10 +15,10 @@ type ReasoningInput = {
   path: GoalPath; commandId: string; expectedRevision: number; signal: AbortSignal; progress(): void;
   checkWorkflowDispatch?: CheckWorkflowDispatch;
 };
-export type RunReasoning = ((input: ReasoningInput) => Promise<Outcome | 'queued' | 'rejected'>) & {
+export type RunReasoning = ((input: ReasoningInput) => Promise<Outcome | 'queued' | 'rejected' | 'reconciliation_required'>) & {
   relayNotices?: (environmentId: string, signal: AbortSignal) => Promise<void>;
   cancelWaiter?: (commandId: string) => void;
-  prepare?: (input: ReasoningInput) => Promise<boolean>;
+  prepare?: (input: ReasoningInput) => Promise<boolean | 'reconciliation_required'>;
 };
 
 const authorityErrors = new Set([
@@ -30,7 +30,7 @@ const authorityErrors = new Set([
 const schemaErrors = new Set(['plan_unavailable', 'plan_digest_mismatch']);
 const invalidInputs = new Set([
   'invalid_transition', 'missing_reasoning_trigger', 'invalid_reasoning_result', 'workflow_envelope_too_large',
-  'invalid_reasoning_retry', 'reasoning_checkpoint_was_not_answered', 'reasoning_answer_evidence_unavailable',
+  'invalid_reasoning_retry', 'invalid_reasoning_origin', 'reasoning_checkpoint_was_not_answered', 'reasoning_answer_evidence_unavailable',
 ]);
 const uncertainReasoning = new Set(['reasoning_effect_reconciliation_required', 'reasoning_cleanup_requires_reconciliation',
   'reasoning_reconciliation_required']);
@@ -133,13 +133,17 @@ export function reasoningActivities(order: GoalOrder, run: RunReasoning, checkWo
         if (run.prepare) {
           const candidate = await order.candidate(input);
           if (candidate.status === 'uncertain') return 'uncertain';
-          if (candidate.status !== 'ready' || !await run.prepare({ ...args, path: candidate.path })) return 'queued';
+          if (candidate.status !== 'ready') return 'queued';
+          const prepared = await run.prepare({ ...args, path: candidate.path });
+          if (prepared === 'reconciliation_required') return 'uncertain';
+          if (!prepared) return 'queued';
         }
         signal.throwIfAborted();
         const claim = await order.claim(input);
         if (claim.status === 'busy' || claim.status === 'superseded') return 'queued';
         if (claim.status !== 'ready') return 'uncertain';
         const response = await run({ ...args, path: claim.path });
+        if (response === 'reconciliation_required') return 'uncertain';
         if (response === 'queued' || response === 'rejected') {
           const release = await order.defer(input);
           return response === 'rejected' ? 'superseded' : release;

@@ -1,52 +1,61 @@
 import { z } from 'zod';
+import { CliReceipt, launchFailure, projectCliDiagnostic } from '../contracts/cli.ts';
 import { canonicalDigest } from '../contracts/digests.ts';
-import { id, ModelIdentitySchema } from '../contracts/scope.ts';
-import { RawUsageSchema, UsageLedgerRecordSchema, normalizeCliUsage } from '../contracts/usage.ts';
+import { id } from '../contracts/scope.ts';
+import { UsageLedgerRecordSchema, normalizeCliUsage } from '../contracts/usage.ts';
 import type { RawUsage, UsageInvocation, UsageSettlement } from '../contracts/usage.ts';
+import { PRE_TURN_AUTH_EXIT } from '../launcher/pins.ts';
 import { ROUTES } from './routes.ts';
 import type { Role } from './routes.ts';
 
 const json = (line: string): unknown => JSON.parse(line);
 const counter = z.int().nonnegative().optional();
-const codexTurn = z.object({ type: z.literal('turn.completed'), model: id.optional(), request_id: id.optional(),
-  usage: z.object({ input_tokens: counter, cached_input_tokens: counter, output_tokens: counter, reasoning_tokens: counter }) });
-const codexMessage = z.object({ type: z.literal('item.completed'),
-  item: z.object({ type: z.literal('agent_message'), text: z.string() }) });
+const codexUsage = z.strictObject({ input_tokens: z.int().nonnegative(), cached_input_tokens: z.int().nonnegative(),
+  cache_write_input_tokens: z.int().nonnegative(), output_tokens: z.int().nonnegative(), reasoning_output_tokens: z.int().nonnegative() });
+const codexTurn = z.object({ type: z.literal('turn.completed'), usage: codexUsage.partial().strip() });
+const codexFailure = z.object({ type: z.literal('turn.failed'), error: z.object({ message: z.string() }) });
+const codexMessage = z.strictObject({ type: z.literal('item.completed'),
+  item: z.strictObject({ id, type: z.literal('agent_message'), text: z.string() }) });
+const completedStream = z.tuple([
+  z.strictObject({ type: z.literal('thread.started'), thread_id: z.uuid() }),
+  z.strictObject({ type: z.literal('turn.started') }), codexMessage, codexTurn.extend({ usage: codexUsage }).strict(),
+]);
+type VerifiedLaunch = { code: number; model: string; stderr: string; preTurnRefusal?: 'auth' };
 const claudeResult = z.object({ type: z.literal('result'), result: z.string().optional(), is_error: z.boolean(),
-  session_id: id, request_id: id.optional(), modelUsage: z.record(id, z.unknown()).optional(),
+  session_id: id, modelUsage: z.record(id, z.object({})).optional(),
   duration_ms: counter, total_cost_usd: z.number().nonnegative().optional(),
   usage: z.object({ input_tokens: counter, output_tokens: counter, cache_read_input_tokens: counter,
     cache_creation_input_tokens: counter, reasoning_tokens: counter }),
 });
-export const CliReceipt = z.strictObject({
-  raw: RawUsageSchema, served: ModelIdentitySchema.nullable(), providerRequestId: id.nullable(),
-});
-export type CliReceipt = z.infer<typeof CliReceipt>;
-const lost: CliReceipt = { raw: { source: 'unavailable', reason: 'lost_response' }, served: null, providerRequestId: null };
+export { CliReceipt } from '../contracts/cli.ts';
+export const lost: CliReceipt = { servedSource: null, raw: { source: 'unavailable', reason: 'lost_response' }, served: null, providerRequestId: null };
 
-function codex(role: Role, output: string, invocation: string) {
-  const events = output.trim().split('\n').flatMap(line => {
-    try { return [json(line)]; }
-    catch { return []; }
+function codex(role: Role, output: string, invocation: string, launch?: VerifiedLaunch) {
+  const events = output.trim().split('\n').map(line => {
+    try { return json(line); }
+    catch { return null; }
   });
   const turns = events.flatMap(event => {
     const result = codexTurn.safeParse(event);
     return result.success ? [result.data] : [];
   });
-  const messages = events.flatMap(event => {
-    const result = codexMessage.safeParse(event);
-    return result.success ? [result.data.item.text] : [];
-  });
   const turn = turns.length === 1 ? turns[0] : undefined;
   const route = ROUTES[role];
-  if (!turn) return { receipt: lost, reply: undefined };
+  if (!turn) {
+    const failed = codexFailure.safeParse(events.at(-1));
+    return { receipt: lost, reply: undefined, error: failed.data?.error.message };
+  }
+  const stream = completedStream.safeParse(events);
+  const diagnostic = projectCliDiagnostic(launch?.stderr ?? '');
+  const attested = launch?.code === 0 && launch.model === route.model && stream.success
+    && diagnostic !== 'model rerouted' && diagnostic !== 'model unavailable';
   return {
     receipt: CliReceipt.parse({
       raw: { source: 'codex_turn_completed', eventId: invocation, usage: turn.usage },
-      served: turn.model ? { provider: route.provider, family: route.family, model: turn.model } : null,
-      providerRequestId: turn.request_id ?? null,
+      served: attested ? { provider: route.provider, family: route.family, model: launch.model } : null,
+      servedSource: attested ? 'attested_requested' : null, providerRequestId: null,
     }),
-    reply: messages.length === 1 ? messages[0] : undefined,
+    reply: stream.success ? stream.data[2].item.text : undefined,
   };
 }
 
@@ -59,21 +68,48 @@ function claude(output: string) {
         ...(result.total_cost_usd === undefined ? {} : { total_cost_usd: result.total_cost_usd.toFixed(12).replace(/\.?0+$/, '') || '0' }),
         ...(result.duration_ms === undefined ? {} : { duration_ms: result.duration_ms }) },
       served: models.length === 1 ? { provider: 'claude', family: 'claude', model: models[0] } : null,
-      providerRequestId: result.request_id ?? null,
+      servedSource: models.length === 1 ? 'provider_reported' : null, providerRequestId: null,
     }),
-    reply: result.is_error ? undefined : result.result,
+    reply: result.is_error ? undefined : result.result, error: result.is_error ? result.result ?? '' : undefined,
   };
 }
 
-export function readCli(role: Role, output: string, invocation: string): { receipt: CliReceipt; proposal: unknown } {
-  try {
-    const response = ROUTES[role].provider === 'codex' ? codex(role, output, invocation) : claude(output);
-    if (response.reply !== undefined) {
-      try { return { receipt: response.receipt, proposal: json(response.reply) }; }
-      catch { /* Keep trusted usage even when the model output is malformed. */ }
+export function readCli(role: Role, output: string, invocation: string, launch?: VerifiedLaunch): { receipt: CliReceipt; proposal: unknown; advisoryProposal?: unknown } {
+  const route = ROUTES[role];
+  let response;
+  try { response = route.provider === 'codex' ? codex(role, output, invocation, launch) : claude(output); }
+  catch { response = { receipt: lost, reply: undefined }; }
+  const receipt = { ...response.receipt };
+  const code = launch?.code ?? null;
+  const stderr = launch?.stderr ?? '';
+  if ((code !== null && code !== 0) || response.error !== undefined) {
+    const errorText = response.error || stderr;
+    const reason = launchFailure(code, errorText);
+    receipt.failure = launchFailure(code, stderr, reason.class);
+    if (launch?.preTurnRefusal === 'auth' && code === PRE_TURN_AUTH_EXIT && output === '') {
+      receipt.preTurnRefusal = 'auth';
+      receipt.failure = launchFailure(code, stderr, 'auth');
+      receipt.raw = { source: 'unavailable', reason: 'not_reported' };
     }
-    return { receipt: response.receipt, proposal: undefined };
-  } catch { return { receipt: lost, proposal: undefined }; }
+  } else if ((receipt.servedSource === 'attested_requested' && role === 'synthesis')
+      || (launch && launch.model !== route.model) || receipt.served?.model !== route.model) {
+    receipt.failure = launchFailure(code, stderr, 'identity_unverified');
+  }
+  if (code === 0 && response.error === undefined && response.reply !== undefined) receipt.completedTurn = true;
+  if (!receipt.failure && response.reply !== undefined) {
+    try {
+      const proposal = json(response.reply);
+      return receipt.servedSource === 'attested_requested' ? { receipt, proposal: undefined, advisoryProposal: proposal }
+        : { receipt, proposal };
+    } catch { /* Keep usage when the proposal fails graph validation. */ }
+  }
+  return { receipt, proposal: undefined };
+}
+
+export function hasTerminalReceipt(receipt: CliReceipt): boolean {
+  if (receipt.raw.source !== 'unavailable') return !receipt.failure || (receipt.completedTurn === true && receipt.failure.exitCode === 0);
+  return receipt.raw.reason === 'not_reported' && receipt.preTurnRefusal === 'auth'
+    && receipt.failure?.class === 'auth' && receipt.failure.exitCode === PRE_TURN_AUTH_EXIT;
 }
 
 export function settlement(invocation: UsageInvocation, receipt: CliReceipt = lost, ok = false): UsageSettlement {
@@ -91,8 +127,9 @@ export function settlement(invocation: UsageInvocation, receipt: CliReceipt = lo
       : { kind: 'cli_without_bill' };
   const record = UsageLedgerRecordSchema.parse({
     version: 1, kind: 'settlement', invocation, recordId: canonicalDigest({ invocation, kind: 'settlement' }),
-    recordedAt, outcome: raw.source === 'unavailable' ? 'lost_response' : ok ? 'succeeded' : 'failed',
-    served: receipt.served, providerRequestId: receipt.providerRequestId, units, raw: [raw], cost,
+    recordedAt, outcome: !hasTerminalReceipt(receipt) ? 'lost_response' : ok && !receipt.failure ? 'succeeded' : 'failed',
+    served: receipt.served, ...(receipt.servedSource !== undefined ? { servedSource: receipt.servedSource } : {}),
+    ...(receipt.failure ? { failure: receipt.failure } : {}), providerRequestId: receipt.providerRequestId, units, raw: [raw], cost,
   });
   if (record.kind !== 'settlement') throw new Error('invalid_settlement');
   return record;

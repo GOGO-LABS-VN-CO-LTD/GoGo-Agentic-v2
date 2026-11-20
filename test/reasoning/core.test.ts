@@ -1,20 +1,29 @@
+import { z } from 'zod';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { canonicalDigest } from '../../src/contracts/digests.ts';
+import type { TestContext } from 'node:test';
+import { canonicalDigest, planDigest, sha256 } from '../../src/contracts/digests.ts';
+import { providerVerifiedModel } from '../../src/contracts/cli.ts';
 import { allowedAuthority, matchesClientHello } from '../../src/launcher/egress.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { EMPTY_SCRATCH, evaluate, GRAPH_VERSION } from '../../src/reasoning/graph.ts';
-import { readCli, settlement } from '../../src/reasoning/receipt.ts';
+import { hasTerminalReceipt, readCli, settlement } from '../../src/reasoning/receipt.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
-import { Checkpoint, checkpointRef, nextScratch, parseTurn } from '../../src/reasoning/store.ts';
+import { ReasoningStore, Checkpoint, checkpointRef, nextScratch, parseTurn } from '../../src/reasoning/store.ts';
 import { reduce } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
+import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import type { UsageInvocation } from '../../src/contracts/usage.ts';
-import { effectAuthority, evidence, gogo, productB, planAuthority, hash, epoch, worker, owner } from '../contracts/fixtures.ts';
+import { authenticate, effectAuthority, evidence, gogo, productB, planAuthority, hash, epoch, worker, owner } from '../contracts/fixtures.ts';
+
+import { ConnectionBroker, scopeKey } from '../../src/persistence/postgres.ts';
+import { ArtifactEncryption } from '../../src/persistence/brain.ts';
+import { ContextCollector } from '../../src/context/collection.ts';
+import { buildReasoningPrompt } from '../../src/reasoning/prompt.ts';
 
 const scoped = { scope: gogo, brain: 'product-brain', ref: evidence };
 const proposal = { kind: 'proposal', citations: [evidence], summary: 'Verified repository evidence.' };
@@ -101,13 +110,87 @@ void test('approved workflow waits are epoch-bound and replan fences reasoning',
   assert.equal(reduce(replan, { kind: 'reasoned', wait: null }), replan);
 });
 
+const sample = new URL('../fixtures/codex-0.167.2-exec-json-sample.jsonl', import.meta.url);
+const verified = { code: 0, model: route.model, stderr: '' };
+
+void test('G3-R04 recorded Codex 0.167.2 response attests the verified pinned launch', async () => {
+  const output = await readFile(sample, 'utf8');
+  const { receipt, proposal } = readCli('investigator', output, invocation.invocationId, verified);
+  const row = settlement(invocation, receipt, true);
+  assert.deepEqual(row.served, invocation.requested);
+  assert.equal(row.servedSource, 'attested_requested');
+  const standalone = readCli('investigator', output, invocation.invocationId).receipt;
+  assert.equal(standalone.served, null);
+  assert.equal(standalone.failure?.class, 'identity_unverified');
+  assert.equal(row.providerRequestId, null);
+  assert.deepEqual(row.units.cacheWriteTokens, { status: 'reported', value: 0 });
+  assert.deepEqual(row.units.reasoningTokens, { status: 'reported', value: 0 });
+  assert.equal(proposal, undefined); // The recorded agent reply is plain text.
+});
+
+void test('G3-R03 failed launch records safe diagnostic and exit in settlement', async () => {
+  const output = await readFile(sample, 'utf8');
+  const { receipt } = readCli('investigator', output, invocation.invocationId, {
+    ...verified, code: 1, stderr: 'HTTP 401 Unauthorized Bearer secret-token prompt content',
+  });
+  const row = settlement(invocation, receipt);
+  assert.deepEqual(row.failure, { class: 'auth', exitCode: 1, stderrTail: 'authentication rejected' });
+  assert.equal(row.served, null);
+  assert.equal(row.servedSource, null);
+  assert.deepEqual(row.units.inputTokens, { status: 'reported', value: 13504 });
+});
+
+void test('Codex attestation fails closed on reroute, unexpected events or a different pin', async () => {
+  const output = await readFile(sample, 'utf8');
+  for (const [stream, launch] of [
+    [output, { ...verified, model: ROUTES.supervisor.model }],
+    [output, { ...verified, stderr: 'model rerouted: old -> new' + ' '.repeat(4096) }],
+    [output + '{"type":"error"}', verified], [output + 'invalid', verified],
+    [output.replace('"turn.completed"', '"turn.completed","model":"unexpected"'), verified],
+  ] as const) {
+    const { receipt } = readCli('investigator', stream, invocation.invocationId, launch);
+    assert.equal(receipt.served, null);
+    assert.equal(receipt.servedSource, null);
+    assert.equal(receipt.failure?.class, 'identity_unverified');
+  }
+});
+
+void test('a refusal without usage queues the pin while an ambiguous failed exit requires readback', () => {
+  for (const [output, stderr, expectedClass, outcome] of [
+    ['', 'HTTP 401 Unauthorized', 'auth', 'lost_response'],
+    ['{"type":"turn.failed","error":{"message":"model_not_found: private text"}}', '', 'identity_unverified', 'lost_response'],
+    ['', 'TLS connection failed: private text', 'egress', 'lost_response'],
+    ['', 'deadline exceeded private text', 'timeout', 'lost_response'],
+    ['', 'private text', 'cli_error', 'lost_response'],
+  ] as const) {
+    const { receipt } = readCli('investigator', output, 'invocation', { ...verified, code: 1, stderr });
+    const row = settlement(invocation, receipt);
+    assert.equal(row.failure?.class, expectedClass);
+    assert.equal(row.outcome, outcome);
+    assert.equal(row.served, null);
+    assert.doesNotMatch(JSON.stringify(row), /private text/);
+  }
+});
+
+void test('Claude accepts only its pinned, single modelUsage key', () => {
+  const model = ROUTES.challenger.model;
+  for (const models of [[model], ['other'], [], [model, 'other']]) {
+    const output = JSON.stringify({ type: 'result', is_error: false, result: '{}', session_id: 'session',
+      modelUsage: Object.fromEntries(models.map(key => [key, {}])), usage: {} });
+    const { receipt } = readCli('challenger', output, 'invocation', { ...verified, model });
+    assert.equal(receipt.served?.model, models.length === 1 ? models[0] : undefined);
+    assert.equal(receipt.servedSource, models.length === 1 ? 'provider_reported' : null);
+    assert.equal(receipt.failure?.class, models.length === 1 && models[0] === model ? undefined : 'identity_unverified');
+  }
+});
+
 void test('CLI receipts keep reported units, missing served identity and billed-response loss distinct', () => {
-  const response = JSON.stringify({ type: 'turn.completed', request_id: 'request-1', usage: { input_tokens: 12 } });
+  const response = JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 12 } });
   const parsed = readCli('investigator', response + '\ninvalid model reply', invocation.invocationId);
   assert.equal(parsed.proposal, undefined);
   const billed = settlement(invocation, parsed.receipt);
   assert.deepEqual(billed.units.inputTokens, { status: 'reported', value: 12 });
-  assert.equal(billed.providerRequestId, 'request-1');
+  assert.equal(billed.providerRequestId, null);
   assert.equal(billed.served, null);
   const lost = settlement(invocation);
   assert.equal(lost.outcome, 'lost_response');
@@ -165,4 +248,147 @@ void test('G2-15 a stopped waiter cannot rejoin through a delayed poll', () => {
     slots.release(active);
     assert.ok(slots.claim('codex', a, 'eligible', randomUUID()));
   } finally { slots.close(); }
+});
+
+void test('R49-01 request attestation yields only advisory output', async () => {
+  const output = (await readFile(sample, 'utf8')).replace('"OK"', JSON.stringify(JSON.stringify(proposal)));
+  const result = readCli('investigator', output, invocation.invocationId, verified);
+  assert.equal(result.proposal, undefined);
+  assert.deepEqual(result.advisoryProposal, proposal);
+  assert.equal(result.receipt.servedSource, 'attested_requested');
+  assert.equal(providerVerifiedModel(settlement(invocation, result.receipt, true)), null);
+  const synthesis = readCli('synthesis', output, 'final', { ...verified, model: ROUTES.synthesis.model });
+  assert.equal(synthesis.receipt.failure?.class, 'identity_unverified');
+  assert.equal(synthesis.proposal, undefined);
+  assert.equal(synthesis.advisoryProposal, undefined);
+});
+
+void test('R49-02 diagnostics and old text-derived readback cannot release a started attempt', () => {
+  for (const [code, output, stderr] of [
+    [1, '', 'authentication succeeded before connection lost'],
+    [1, '', 'model_not_found'],
+    [77, '', 'authentication rejected'],
+    [77, '{"type":"turn.started"}', 'authentication rejected'],
+  ] as const) {
+    const { receipt } = readCli('investigator', output, 'invocation', { ...verified, code, stderr });
+    assert.equal(hasTerminalReceipt(receipt), false);
+    assert.equal(settlement(invocation, receipt).outcome, 'lost_response');
+  }
+  const claudeError = JSON.stringify({ type: 'result', is_error: true, result: 'authentication failed',
+    session_id: 'session', usage: {} });
+  assert.equal(hasTerminalReceipt(readCli('challenger', claudeError, 'invocation', {
+    ...verified, model: ROUTES.challenger.model,
+  }).receipt), false);
+  const proven = { ...verified, code: 77, stderr: '', preTurnRefusal: 'auth' as const };
+  const receipt = readCli('investigator', '', 'invocation', proven).receipt;
+  assert.equal(hasTerminalReceipt(receipt), true);
+  assert.equal(settlement(invocation, receipt).outcome, 'failed');
+  for (const [output, code] of [[' ', 77], ['{"type":"turn.started"}', 77], ['', 1]] as const) {
+    assert.equal(hasTerminalReceipt(readCli('investigator', output, 'invocation', { ...proven, code }).receipt), false);
+  }
+  assert.equal(hasTerminalReceipt({ raw: { source: 'unavailable', reason: 'not_reported' }, served: null,
+    providerRequestId: null, failure: { class: 'auth', exitCode: 1, stderrTail: 'authentication rejected' } }), false);
+});
+
+void test('R49-04 model-less Codex settlement rejects provider provenance and reads historical rows', async () => {
+  const output = await readFile(sample, 'utf8');
+  const row = settlement(invocation, readCli('investigator', output, invocation.invocationId, verified).receipt);
+  assert.equal(UsageLedgerRecordSchema.safeParse({ ...row, servedSource: 'provider_reported' }).success, false);
+  const { servedSource, ...historical } = row;
+  assert.equal(servedSource, 'attested_requested');
+  assert.ok(UsageLedgerRecordSchema.safeParse(historical).success);
+});
+
+function continuationFixture(t: TestContext, resumed?: 'resume' | 'answer') {
+  const path = { scope: gogo, goalId: intent.path.goalId };
+  const first = { ...evidence, revision: 2 };
+  const second = { ...evidence, revision: 5 };
+  const answer = (wait: typeof first) => ({ kind: 'answer', wait, epoch: wait.revision, answer: evidence });
+  const sequence = 8;
+  const question = 'Which branch of the approved repository?';
+  const objective = 'Review the repository.';
+  const commit = 'b'.repeat(40);
+  const args = { role: 'investigator', snapshot: { repositoryId: 'example-repo', commit, files: [{ path: 'src/a.ts', digest: hash }] },
+    input: scoped, evidence: [], grantEpoch: epoch, previous: resumed === 'resume' ? null : second };
+  const turn = parseTurn({ args, invocation, intent: { ...intent, expectedRevision: sequence,
+    approvedAction: { ...intent.approvedAction, argumentsDigest: canonicalDigest(args) } },
+    attempt: { version: 1, path: intent.path, logicalActionId: intent.logicalActionId, deliveryAttemptId: 'attempt-1',
+      sequence: 1, recordedAt: invocation.reservedAt } });
+  const base = planAuthority().plan;
+  const plan = { ...base, pinnedModels: [invocation.requested], tasks: base.tasks.map(task => ({ ...task, baseRevision: commit })) };
+  const goal = { version: 1, path, environmentId: 'dev', owner, phase: 'reasoning', workflowSequence: sequence,
+    projectionLag: 0, objective, createdAt: invocation.reservedAt };
+  const unexpected = () => assert.fail('unexpected external read');
+  const broker = new ConnectionBroker({ connect: unexpected, end: unexpected }, { head: unexpected });
+  const visited: number[] = [];
+  const retry = { offered: false, body: undefined as unknown, started: true };
+  const encryption = new ArtifactEncryption(unexpected);
+  t.mock.method(broker, 'run', (...[, , work]: Parameters<ConnectionBroker['run']>) => work({
+    query(query, parameters) {
+      let rows: Record<string, unknown>[] = [];
+      if (query.includes('FROM v2.goal_heads')) rows = [{ revision: sequence, sequence, scope_epoch: epoch, plan_id: null,
+        admission_open: false, workflow_phase: 'reasoning', workflow_sequence: sequence }];
+      else if (query.includes('AS kind,s.token,s.phase')) rows = [{ phase: 'reasoning', kind: 'answer' }];
+      else if (query.includes('FROM v2.reasoning_requests')) rows = [{ body: turn }];
+      else if (retry.offered && query.includes('FROM v2.reasoning_retries')) {
+        const deliveryAttemptId = 'replacement';
+        rows = [{ ordinal: 1, body: { ...turn, attempt: { ...turn.attempt, deliveryAttemptId },
+          invocation: { ...invocation, invocationId: 'next', work: { ...invocation.work, deliveryAttemptId } } } }];
+      } else if (retry.offered && parameters?.includes(invocation.invocationId) && query.includes('FROM v2.reasoning_turns')) {
+        rows = [{ body: parameters.includes('retryable') ? {} : retry.body }];
+      } else if (query.includes('FROM v2.delivery_attempts')) {
+        rows = [{ started: retry.started, invocation_id: invocation.invocationId, body: turn.attempt }];
+      } else if (query.includes('FROM v2.plan_versions')) rows = [{ plan, goal, digest: planDigest(plan) }];
+      else if (query.includes('AS objective')) rows = [{ objective, workflow_control: resumed === 'resume' ? { kind: 'resume', evidence } : answer(second) }];
+      else if (query.includes("workflow_control->>'kind'='start_reasoning'")) {
+        rows = [{ workflow_control: { kind: 'start_reasoning', question } }];
+      } else if (query.includes('SELECT origin.workflow_control')) {
+        const ref = visited.length ? first : second;
+        assert.deepEqual(parameters, [scopeKey(gogo), path.goalId, ref.revision, ref, visited.length ? 5 : 8]);
+        visited.push(ref.revision);
+        rows = [{ workflow_control: resumed ? { kind: 'resume', evidence } : ref === second ? answer(first) : { kind: 'start_reasoning', question } }];
+      } else assert.match(query, /FROM v2.reasoning_(turns|retries)/);
+      return Promise.resolve({ rows, rowCount: rows.length });
+    },
+  }));
+  const collector = new ContextCollector(broker, { read: 'knowledge', export: 'knowledge' }, unexpected, unexpected);
+  const store = new ReasoningStore(broker, authenticate('worker'), collector, encryption, 'key');
+  return { load: () => store.load(path, sequence, false), retry, encryption, visited, objective, question };
+}
+
+void test('R49-03 store loads the original Owner question across two clarification answers', async t => {
+  const { load, visited, objective, question } = continuationFixture(t);
+  const loaded = await load();
+  assert.ok(loaded?.kind === 'ready');
+  assert.deepEqual(loaded.ownerTask, { objective, question });
+  assert.deepEqual(visited, [5, 2]);
+  assert.ok(buildReasoningPrompt('investigator', loaded.ownerTask, [], null, null)?.includes(JSON.stringify({ objective, question })));
+});
+
+void test('R49-02 historical retry marker still requires terminal readback or an unstarted attempt', async t => {
+  const { load, retry, encryption } = continuationFixture(t);
+  retry.offered = true;
+  const receipt = { raw: { source: 'unavailable', reason: 'not_reported' }, served: null, providerRequestId: null,
+    failure: { class: 'auth', exitCode: 1, stderrTail: 'authentication rejected' } };
+  const bytes = Buffer.from(JSON.stringify({ receipt, succeeded: false, observationDigest: hash }));
+  t.mock.method(encryption, 'open', () => Promise.resolve(bytes));
+  retry.body = { keyId: 'key', digest: sha256(bytes), ciphertext: 'QQ==' };
+  assert.deepEqual(await load(), { kind: 'reconciliation_required', attempt: 'attempt-1', provider: 'codex' });
+  retry.body = undefined;
+  assert.deepEqual(await load(), { kind: 'reconciliation_required', attempt: 'attempt-1', provider: 'codex' });
+  retry.started = false;
+  const replacement = await load();
+  assert.ok(replacement?.kind === 'ready');
+  assert.equal(replacement.turn.invocation.invocationId, 'next');
+});
+
+void test('R49-08 resumed and answered prompts retain the originating Owner wording', async t => {
+  for (const stage of ['resume', 'answer'] as const) {
+    const { load, question } = continuationFixture(t, stage);
+    const loaded = await load();
+    assert.ok(loaded && 'ownerTask' in loaded);
+    const prompt = buildReasoningPrompt('investigator', loaded.ownerTask, [], null, null);
+    assert.ok(prompt);
+    assert.deepEqual(z.object({ ownerTask: z.object({ question: z.string() }) }).parse(JSON.parse(prompt)).ownerTask, { question });
+  }
 });

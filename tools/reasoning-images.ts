@@ -19,30 +19,33 @@ if (command === 'proxy') {
   for (const provider of ['codex', 'claude'] as const) {
     run(egressArguments('gogo-v2-egress-' + provider, provider, image));
   }
-} else if (!command) {
-  const directory = mkdtempSync(join(tmpdir(), 'v2-image-pins-'));
+} else if (!command || command === 'verify' || command === 'build') {
+  const directory = command === 'build' ? mkdtempSync(join(tmpdir(), 'v2-image-pins-')) : null;
   try {
     const images = (['egress', 'agent'] as const).map(target => {
       const tag = `gogo-v2-${target}:v2-006`;
       const pin = `V2_EXPECTED_${target.toUpperCase()}_DIGEST`;
-      const iidFile = join(directory, target);
-      run(['build', '--load', '--file', 'deploy/reasoning/Dockerfile', '--target', target, '--iidfile', iidFile,
-        '--build-arg', `NODE_BASE=${NODE_BASE}`, '--build-arg', `CODEX_CLI=${CODEX_CLI}`, '--build-arg',
-        `CLAUDE_CLI=${CLAUDE_CLI}`, '.']);
-      const builtId = readFileSync(iidFile, 'utf8').trim();
-      if (!/^sha256:[0-9a-f]{64}$/.test(builtId)) throw new Error(`invalid_reasoning_image_build_id ${target}`);
-      const id = run(['image', 'inspect', '--format', '{{.Id}}', builtId], true);
+      let id = process.env[pin];
+      if (directory) {
+        const iidFile = join(directory, target);
+        run(['build', '--load', '--file', 'deploy/reasoning/Dockerfile', '--target', target, '--iidfile', iidFile,
+          '--build-arg', `NODE_BASE=${NODE_BASE}`, '--build-arg', `CODEX_CLI=${CODEX_CLI}`, '--build-arg',
+          `CLAUDE_CLI=${CLAUDE_CLI}`, '.']);
+        id = readFileSync(iidFile, 'utf8').trim();
+      }
+      if (!id) throw new Error(`missing_reasoning_image_pin ${pin}`);
       if (!/^sha256:[0-9a-f]{64}$/.test(id)) throw new Error(`invalid_reasoning_image_id ${target}`);
+      if (run(['image', 'inspect', '--format', '{{.Id}}', id], true) !== id) {
+        throw new Error(`reasoning_image_digest_mismatch ${pin}`);
+      }
       process.stdout.write(`${tag} ${id}\n`);
-      return { id, pin, tag };
+      return { tag, id };
     });
-    for (const { id, pin } of images) {
-      const expected = process.env[pin];
-      if (!expected) throw new Error(`missing_reasoning_image_pin ${pin}`);
-      if (id !== expected) throw new Error(`reasoning_image_digest_mismatch ${pin}`);
+    if (!directory) {
+      if (images[0]?.id === images[1]?.id) throw new Error('duplicate_reasoning_image_pins');
+      for (const { id, tag } of images) run(['image', 'tag', id, tag]);
     }
-    for (const { id, tag } of images) run(['image', 'tag', id, tag]);
   } finally {
-    rmSync(directory, { recursive: true, force: true });
+    if (directory) rmSync(directory, { recursive: true, force: true });
   }
 } else throw new Error('invalid_reasoning_image_command');

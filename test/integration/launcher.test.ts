@@ -1,3 +1,4 @@
+import { codexSample } from '../reasoning/codex-sample.ts';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
@@ -159,7 +160,8 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
             const usage = UsageLedgerRecordSchema.parse(saved.receipt);
             assert.equal(usage.kind, 'settlement');
             assert.deepEqual(usage.served, turn.invocation.requested);
-            assert.deepEqual(usage.units.inputTokens, { status: 'reported', value: 12 });
+            assert.equal(usage.servedSource, 'attested_requested');
+            assert.deepEqual(usage.units.inputTokens, { status: 'reported', value: 13504 });
             assert.equal(slots.read('codex'), null, 'G2-03 cleanup must not quarantine a confirmed removed container');
             assert.deepEqual(await readdir(snapshots), []);
             await t.test('G2-09 idle worker redelivers and acknowledges a notice after the Goal enters its handoff wait', async () => {
@@ -219,7 +221,7 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
   const token = { leaseId: 'fixture-lease', leaseEpoch: 1, attemptId: 'fixture-attempt' };
   const launch = await launcher.prepare(first, 'investigator', tree, 'gogo');
   active.add('v2-node-' + first.nonce);
-  assert.match((await launch.start(token, t.signal)).output, /stub-complete/);
+  assert.equal((await launch.start(token, t.signal)).output, codexSample);
   assert.equal(await launch.cleanup(), true);
   assert.equal(await run(['ps', '-aq', '--filter', `label=gogo.v2.turn=${first.nonce}`]), '');
   slots.release(first);
@@ -228,7 +230,7 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
   assert.ok(second);
   const isolated = await launcher.prepare(second, 'investigator', otherTree, 'product-b');
   active.add('v2-node-' + second.nonce);
-  assert.match((await isolated.start(token, t.signal)).output, /stub-complete/);
+  assert.equal((await isolated.start(token, t.signal)).output, codexSample);
   slots.release(second);
 
   const third = slots.claim('codex', a, 'gogo-2', randomUUID());

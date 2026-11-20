@@ -22,8 +22,9 @@ import type { ConnectionBroker, Sql } from './postgres.ts';
 import { readArtifact } from './brain.ts';
 import type { ArtifactDecryptor } from './brain.ts';
 import { appendUsage } from './usage.ts';
+import { LaunchFailure } from '../contracts/cli.ts';
 import { UsageLedgerRecordSchema } from '../contracts/usage.ts';
-import { blockReasons } from '../temporal/workflows/protocol.ts';
+import { blockReasons, REASONING_RECONCILIATION_REQUIRED } from '../temporal/workflows/protocol.ts';
 import type { WorkflowBlock } from '../temporal/workflows/protocol.ts';
 
 type ReplanAuthority = z.infer<typeof ReplanAuthoritySchema>;
@@ -39,7 +40,7 @@ export const CommandSchema = z.discriminatedUnion('kind', [
     inputDigest: digest, servedIdentity: ModelIdentitySchema, output: ReasoningOutputSchema }),
   z.strictObject({ ...commandFields, kind: z.literal('goal_control'), control: z.union([OwnerControlSchema, WorkerControlSchema]) }),
   z.strictObject({ ...commandFields, kind: z.literal('reasoning_notice'), sequence: revision, attempt: id,
-    provider: z.enum(['codex','claude']), code: id }),
+    provider: z.enum(['codex','claude']), code: id, failure: LaunchFailure.optional() }),
   z.strictObject({ ...commandFields, kind: z.literal('append_usage'), record: UsageLedgerRecordSchema }),
 ]);
 export type Command = z.infer<typeof CommandSchema>;
@@ -179,7 +180,7 @@ export class Commands {
   }
 
   recordReasoningNotice(context: TenantContext, path: GoalPath, fields: {
-    sequence: number; attempt: string; provider: 'codex' | 'claude'; code: string;
+    sequence: number; attempt: string; provider: 'codex' | 'claude'; code: string; failure?: LaunchFailure;
   }) {
     requireContext(context, path.scope, context.scopeEpoch);
     return this.broker.run(context, { purpose: 'command', action: 'read' }, async sql => {
@@ -262,10 +263,10 @@ export class Commands {
     const { actorId, principalId } = context.principal.subject;
     await sql.query(`INSERT INTO v2.inbox (scope_id,goal_id,command_id,event_id,actor_id,principal_id,request_hash,body)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [...keys, command.commandId, event.eventId, actorId, principalId, requestHash, event]);
-    const workflowNotice = command.kind === 'workflow_block' || mutation.control?.kind === 'stall';
+    const channel = await deliveryChannel(sql, command);
     await sql.query(`INSERT INTO v2.outbox (scope_id,goal_id,sequence,command_id,event_id,body,workflow_control,delivery_channel)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [...keys, event.sequence, event.commandId, event.eventId, event, mutation.control ?? null,
-      workflowNotice ? 'workflow-notice' : command.kind === 'reasoning_notice' ? 'reasoning-notice' : 'events']);
+      channel]);
     await sql.query(`INSERT INTO v2.audit
       (scope_id,goal_id,sequence,command_id,actor_id,principal_id,purpose,correlation_id,event_kind,reference_digest)
       VALUES ($1,$2,$3,$4,$5,$6,'command',$7,$8,$9)`,
@@ -478,11 +479,11 @@ export class Commands {
       }
       case 'reasoning_notice': {
         if (context.channel !== 'worker') return deny('workflow_worker_required');
-        await sql.query(`INSERT INTO v2.reasoning_notices (scope_id,goal_id,sequence,attempt,provider,code,event_id)
-          VALUES ($1,$2,$3,$4,$5,$6,$7)
+        await sql.query(`INSERT INTO v2.reasoning_notices (scope_id,goal_id,sequence,attempt,provider,code,event_id,failure)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
           ON CONFLICT (scope_id,goal_id,sequence,attempt,code) DO UPDATE SET event_id=excluded.event_id
           WHERE v2.reasoning_notices.event_id IS NULL`,
-        [...keys, command.sequence, command.attempt, command.provider, command.code, command.eventId]);
+        [...keys, command.sequence, command.attempt, command.provider, command.code, command.eventId, command.failure ?? null]);
         return { ...state, kind: 'goal_phase', reference: reference(command.eventId, command) };
       }
       case 'workflow_block':
@@ -492,6 +493,32 @@ export class Commands {
         return { ...state, kind: 'usage', reference: reference(command.record.recordId, command.record) };
     }
   }
+}
+
+// The Goal lock serializes the launcher report and ordered pause. Keep both audit records,
+// but send the first Owner notice even if its acknowledgement is still outstanding.
+async function deliveryChannel(sql: Sql, command: InternalCommand): Promise<DeliveryChannel> {
+  if (command.kind === 'workflow_block') return 'workflow-notice';
+  if (command.kind === 'goal_control' && command.control.kind === 'stall') {
+    const { reason, reasoningSequence } = command.control;
+    if (reason === REASONING_RECONCILIATION_REQUIRED && reasoningSequence !== undefined) {
+      const notice = await sql.query(`SELECT 1 FROM v2.reasoning_notices n JOIN v2.outbox o USING(scope_id,goal_id,event_id)
+        WHERE n.scope_id=$1 AND n.goal_id=$2 AND n.sequence=$3 AND n.code='reconciliation_required'
+          AND o.delivery_channel='reasoning-notice' LIMIT 1`, [...goalKey(command.path), reasoningSequence]);
+      if (notice.rowCount) return 'events';
+    }
+    return 'workflow-notice';
+  }
+  if (command.kind === 'reasoning_notice') {
+    if (command.code === 'reconciliation_required') {
+      const notice = await sql.query(`SELECT 1 FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2
+        AND delivery_channel='workflow-notice' AND workflow_control @> $3::jsonb LIMIT 1`,
+      [...goalKey(command.path), { kind: 'stall', reason: REASONING_RECONCILIATION_REQUIRED, reasoningSequence: command.sequence }]);
+      if (notice.rowCount) return 'events';
+    }
+    return 'reasoning-notice';
+  }
+  return 'events';
 }
 
 async function workflowBlockRecorded(sql: Sql, path: GoalPath, block: WorkflowBlock): Promise<boolean> {

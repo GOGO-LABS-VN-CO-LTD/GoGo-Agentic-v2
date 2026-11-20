@@ -1,3 +1,9 @@
+import { z } from 'zod';
+import { LifecycleRecordSchema } from '../../src/contracts/lifecycle.ts';
+import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { goalKey } from '../../src/persistence/commands.ts';
+import { originalOwnerQuestion } from '../../src/reasoning/store.ts';
+import { buildReasoningPrompt } from '../../src/reasoning/prompt.ts';
 import { once } from 'node:events';
 import { setInterval } from 'node:timers';
 import { NativeConnection, Worker } from '@temporalio/worker';
@@ -60,6 +66,22 @@ async function runFixture(connection: NativeConnection, buildId: string) {
         try { await once(process, 'message', { signal: input.signal }); }
         finally { clearInterval(heartbeat); }
         throw new Error('fixture reasoning exited without a result');
+      }
+      if (FIXTURE_MODE === 'resume-question' && input.path.goalId === 'resume-question') {
+        const { kind, prompt } = await broker.run(workerContext, { purpose: 'command', action: 'read' }, async sql => {
+          const row = (await sql.query(`SELECT workflow_control FROM v2.outbox WHERE (scope_id,goal_id,sequence)=($1,$2,$3)`,
+            [...goalKey(input.path), input.expectedRevision])).rows[0];
+          const control = LifecycleRecordSchema.parse(row?.workflow_control);
+          const question = await originalOwnerQuestion(sql, input.path, control, input.expectedRevision);
+          return { kind: control.kind, prompt: buildReasoningPrompt('investigator',
+            { objective: 'Review the proof.', ...(question !== undefined && { question }) }, [], null, null) };
+        });
+        const task = z.object({ ownerTask: z.object({ question: z.string().optional() }) }).parse(JSON.parse(prompt ?? 'null'));
+        process.send?.({ event: kind + '/' + canonicalDigest(task.ownerTask.question ?? null) });
+        if (kind === 'start_reasoning') return 'queued';
+        const checkpoint = { ...question, revision: input.expectedRevision };
+        return { kind: 'reasoned', checkpoint, wait: kind === 'resume' ? { kind: 'question', reference: checkpoint,
+          epoch: input.expectedRevision, deadline: new Date(Date.now() + 60 * 60_000).toISOString() } : null };
       }
       if (heartbeatLoss) {
         try { await once(process, 'message', { signal: input.signal }); }

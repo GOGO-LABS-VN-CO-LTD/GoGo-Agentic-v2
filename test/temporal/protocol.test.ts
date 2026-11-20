@@ -68,10 +68,14 @@ void test('scope-derived queue isolation and envelope and history caps', () => {
 void test('workflow projections discard even ID-shaped payload data', () => {
   const secret = 'Opaque-looking-Company-canary';
   const reference = { evidenceId: secret, digest: 'a'.repeat(64), revision: 1 };
-  const projected = project({
+  const event = {
     version: 1, kind: 'goal_phase', path: { scope: gogo, goalId: secret }, sequence: 1, scopeEpoch: 1, eventId: secret,
     commandId: secret, reference, correlationId: secret, occurredAt: '2026-01-01T00:00:00Z',
-  }, { kind: 'reasoned', checkpoint: reference, wait: {
+  } as const;
+  const start = project(event, { kind: 'start_reasoning', question: secret });
+  assert.deepEqual(start.control, { kind: 'start_reasoning' });
+  assert.ok(!JSON.stringify(start).includes(secret));
+  const projected = project(event, { kind: 'reasoned', checkpoint: reference, wait: {
     kind: 'question', reference, epoch: 1, deadline: '2026-01-02T00:00:00Z',
   } });
   assert.ok(!JSON.stringify(projected).includes(secret));

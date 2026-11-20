@@ -1975,8 +1975,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
   await t.test('G3P-R01 critique attestation commits with its authorization or not at all', async t2 => {
     // The admin pool has one connection; lock holders and observers need their own.
-    const observer = pool('test', undefined, 4);
+    const observer = pool('test', undefined, 2);
     const attestPool = pool('test', undefined, 2);
+    // Release the reservations: later cases need the shared application pool cap.
+    t2.after(() => Promise.all([close(observer), close(attestPool)]).then(() => undefined));
     const attestBroker = new ConnectionBroker(attestPool, journal, true);
     const ledger = new PostgresCritiqueLedger(broker, attestBroker);
     const draftFor = async (key: string) => {

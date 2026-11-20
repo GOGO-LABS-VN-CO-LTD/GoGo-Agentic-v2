@@ -1,4 +1,4 @@
-import { CancellationScope, condition, continueAsNew, defineSignal, isCancellation, log, proxyActivities, setHandler, uuid4, workflowInfo } from '@temporalio/workflow';
+import { CancellationScope, condition, continueAsNew, defineSignal, isCancellation, log, patched, proxyActivities, setHandler, uuid4, workflowInfo } from '@temporalio/workflow';
 import type { QueryDefinition, SignalDefinition } from '@temporalio/workflow';
 import { POLL_MS, RECOVERY_POLL_MS, REDRIVE_SIGNAL, reduce, shouldRollover, terminal } from './protocol.ts';
 import type { Anchor, BlockReason, ControlActivities, Incident, InvocationBudget, Operation, Recovery, RecoveryActivities,
@@ -198,12 +198,6 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
         else if (kind === 'start_reasoning' || kind === 'start_approved_reasoning' || kind === 'resume'
             || (kind === 'answer' && !state.reasoning)) next.reasoningTrigger = result.cursor;
         const prior = current.turn;
-        Object.assign(state, next, { cursor: result.cursor, pending: null, recovery: current });
-        if (next.reasoning && next.reasoningTrigger && (next.reasoningTrigger.sequence !== prior?.trigger.sequence
-            || next.reasoningTrigger.token !== prior?.trigger.token)) {
-          delete current.nextTurnAt;
-          newTurn(next.reasoningTrigger);
-        }
         if (!next.reasoning && prior) {
           delete current.turn;
           if (kind === 'reasoned') {
@@ -217,7 +211,16 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
             const interrupted = task?.operation ?? current.reasonOperation ?? { kind: 'reason' as const, anchor: { ref, cursor: step.before }, turn: prior };
             current.cleanup = { anchor: interrupted.anchor, turn: prior };
             inspect(interrupted, { kind: 'uncertain', reason: 'GOAL_REASONING_RECONCILIATION_REQUIRED' }, true);
+            // Keep the stop pending until inspection and waiter retirement finish.
+            // Reapplying this exact step verifies its existing projection receipt.
+            if (kind === 'stop' && patched('v2-stop-retires-recovery-waiter')) break;
           }
+        }
+        Object.assign(state, next, { cursor: result.cursor, pending: null, recovery: current });
+        if (next.reasoning && next.reasoningTrigger && (next.reasoningTrigger.sequence !== prior?.trigger.sequence
+            || next.reasoningTrigger.token !== prior?.trigger.token)) {
+          delete current.nextTurnAt;
+          newTurn(next.reasoningTrigger);
         }
         break;
       }

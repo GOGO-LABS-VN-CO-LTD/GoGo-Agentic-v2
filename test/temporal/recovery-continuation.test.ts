@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
+import { ProviderSlots } from '../../src/launcher/slots.ts';
 import type { Operation, Snapshot } from '../../src/temporal/workflows/protocol.ts';
 
 // Run the marked entry point up to its next SDK command, without starting a server.
@@ -58,6 +60,38 @@ void test('service cancellation records cleanup for a queued turn between activi
   const state: Snapshot = { ...base, recovery: { kind: 'Active', cancelIntent: true, turn, generation: 1, parkGeneration: 0 } };
   await activate(state, name => name === 'inspectTurn' ? { kind: 'unclaimed' } : undefined);
   assert.deepEqual(state.recovery?.cleanup, { anchor, turn });
+});
+
+void test('a queued Goal retires its waiter before the workflow publishes paused', async t => {
+  const slots = new ProviderSlots(':memory:');
+  t.after(() => slots.close());
+  const active = slots.claim('codex', 'd'.repeat(64), 'active', randomUUID());
+  assert.ok(active);
+  const waiter = `${ref.goal}/${turn.trigger.sequence}/${turn.generation}`;
+  assert.equal(slots.enqueue('codex', ref.goal, waiter), false);
+  const state: Snapshot = { ...base, pending: { kind: 'event', sequence: 5, fingerprint: 'c'.repeat(64), control: { kind: 'stop' } },
+    recovery: { kind: 'Active', generation: 1, parkGeneration: 0, turn } };
+  let released = false;
+  let eligible = false;
+  const observePause = () => {
+    if (released || state.phase !== 'paused') return;
+    released = true;
+    slots.release(active);
+    eligible = !!slots.claim('codex', ref.goal, 'eligible', randomUUID());
+  };
+  await activate(state, name => {
+    observePause();
+    if (name === 'commit') return { kind: 'ok', cursor: { sequence: 5, token: 'e'.repeat(64) } };
+    if (name === 'inspectTurn') return { kind: 'unclaimed' };
+    if (name === 'cleanupRecovery') {
+      slots.cancelQueued('codex', ref.goal, waiter);
+      return Promise.resolve();
+    }
+    return undefined;
+  });
+  assert.equal(state.phase, 'paused');
+  assert.ok(eligible, 'stopped Goal blocked the next eligible waiter');
+  assert.equal(state.recovery?.incident, undefined);
 });
 
 void test('unverifiable inspection requires inspection redrive before disposition', async () => {

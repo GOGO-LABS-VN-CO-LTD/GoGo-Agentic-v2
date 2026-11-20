@@ -338,6 +338,66 @@ void describe('register command', () => {
     requireFailure('check-registers', directory, `${assertion.id} core predecessors: missing [V2-034]`);
   });
 
+  const overlayId = '#31:Definition of Done / 1.01';
+  const renamedOverlayId = '#31:Definition of Done / 1.99';
+  for (const [name, mutation, expected] of [
+    ['a renamed A3 atomic ID with unchanged counts', { id: renamedOverlayId },
+      `A3 atomic assertion IDs: missing [${overlayId}], extra [${renamedOverlayId}]`],
+    ['fake closing evidence', { closing_evidence: 'receipt:FAKE' },
+      `${overlayId}: closing evidence requirement disagrees with the baseline`],
+  ] as const) {
+    void it(`rejects ${name}`, () => {
+      const directory = recordsFixture();
+      const path = 'docs/ac-register.json';
+      const register = readJson(join(directory, path), registerSchema);
+      const assertion = register.issues.find((entry) => entry.issue === '#31')?.checkboxes
+        .flatMap((box) => box.assertions).find((row) => row.id === overlayId);
+      assert.ok(assertion);
+      Object.assign(assertion, mutation);
+      write(directory, path, `${JSON.stringify(register, null, 2)}\n`);
+      requireFailure('check-registers', directory, expected);
+    });
+  }
+
+  function refreshFixture() {
+    const directory = recordsFixture();
+    const docs = join(directory, 'docs');
+    const handoff = join(directory, 'handoff');
+    cpSync(join(docs, 'inputs/issues'), join(handoff, 'issues-v2repo'), { recursive: true });
+    for (const number of [25, 33, 40]) {
+      const { body } = JSON.parse(readFileSync(join(docs, `inputs/issues/${number}.json`), 'utf8')) as { body: string };
+      write(handoff, `issue-sync-a3/${number}.after.md`, body);
+    }
+    return { directory, docs, handoff };
+  }
+
+  for (const [number, expected] of [
+    [2, '#2: snapshot bytes disagree with the handoff mirror'],
+    [25, '#25: snapshot body disagrees with the A3 handoff .after.md'],
+    [1, '#1: snapshot disagrees with the approved A3 Epic summary'],
+  ] as const) {
+    void it(`refuses to rehash unauthorized changes to #${number}`, () => {
+      const { directory, docs, handoff } = refreshFixture();
+      const path = `inputs/issues/${number}.json`;
+      const snapshot = JSON.parse(readFileSync(join(docs, path), 'utf8')) as { body: string };
+      snapshot.body += '\nUnauthorized change outside any checkbox.\n';
+      write(docs, path, `${JSON.stringify(snapshot)}\n`);
+      const registerPaths = ['ac-register.json', 'ac-register.md'];
+      const originals = registerPaths.map((file) => readFileSync(join(docs, file)));
+      requireFailure('refresh-ac', directory, expected, docs, handoff);
+      assert.deepEqual(registerPaths.map((file) => readFileSync(join(docs, file))), originals);
+    });
+  }
+
+  void it('refreshes approved inputs idempotently after the mirror is synced', () => {
+    const { directory, docs, handoff } = refreshFixture();
+    const registerPaths = ['ac-register.json', 'ac-register.md'];
+    const originals = registerPaths.map((file) => readFileSync(join(docs, file)));
+    const result = invoke('refresh-ac', directory, docs, handoff);
+    assert.equal(result.status, 0, result.output);
+    assert.deepEqual(registerPaths.map((file) => readFileSync(join(docs, file))), originals);
+  });
+
   void it('F-10 requires the delta register to cover the pinned V1 commits', () => {
     const directory = recordsFixture();
     const path = 'docs/v1-delta-register.md';

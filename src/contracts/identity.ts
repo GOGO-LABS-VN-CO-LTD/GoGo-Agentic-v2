@@ -4,11 +4,18 @@ import type { Capability, Grant, GrantRef } from './expansion.ts';
 import { deny, id, PrincipalSchema, ProductSchema, revision, sameScope, sameSubject, ScopeSchema, timestamp, version } from './scope.ts';
 import type { PlanPath, Principal, Product, Scope, Subject } from './scope.ts';
 
+export const TelegramAddressSchema = z.strictObject({
+  botId: z.string().regex(/^[1-9][0-9]{0,19}$/), chatId: z.string().regex(/^-?[1-9][0-9]{0,19}$/),
+  topicId: z.string().regex(/^[1-9][0-9]{0,19}$/), userId: z.string().regex(/^[1-9][0-9]{0,19}$/),
+});
+export type TelegramAddress = z.infer<typeof TelegramAddressSchema>;
+
 export const VerifiedSessionSchema = z.strictObject({
   version, channel: z.enum(['cli', 'api', 'gogo_telegram', 'worker']),
   authenticatedActorId: id, selectedPrincipal: PrincipalSchema, boundScope: ScopeSchema,
   scopeEpoch: revision, sessionId: id,
-});
+  telegram: TelegramAddressSchema.optional(),
+}).refine(session => !session.telegram || session.channel === 'gogo_telegram', 'invalid_telegram_binding');
 export type VerifiedSession = z.infer<typeof VerifiedSessionSchema>;
 
 const contextBrand: unique symbol = Symbol('TenantContext');
@@ -23,6 +30,7 @@ export type TenantContext = Readonly<{
   scopeEpoch: number;
   channel: VerifiedSession['channel'];
   sessionId: string;
+  telegram?: Readonly<TelegramAddress>;
 }>;
 
 // Only the composition root supplies this resolver. Credentials and selection requests are untrusted.
@@ -39,6 +47,7 @@ export function createTrustedAdapter<Credential>(
           && (!telegramProduct || !sameScope(session.boundScope, telegramProduct)))) deny('invalid_principal_binding');
     const context: TenantContext = Object.freeze({
       [contextBrand]: true as const, scopeEpoch: session.scopeEpoch, channel: session.channel, sessionId: session.sessionId,
+      ...(session.telegram && { telegram: Object.freeze(session.telegram) }),
       principal: Object.freeze({
         ...principal, subject: Object.freeze(principal.subject), scope: Object.freeze(principal.scope),
       }),

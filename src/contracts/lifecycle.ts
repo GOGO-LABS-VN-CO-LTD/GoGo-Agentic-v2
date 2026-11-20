@@ -35,11 +35,11 @@ export const LifecycleRecordSchema = z.discriminatedUnion('kind', [
   ...OwnerControlSchema.options,
   ...WorkerControlSchema.options,
   z.strictObject({ kind: z.literal('create') }),
-  z.strictObject({ kind: z.literal('plan') }),
+  z.strictObject({ kind: z.literal('plan'), wait: WaitSchema.optional() }),
   z.strictObject({ kind: z.literal('approve'), approvalId: id }),
   z.strictObject({ kind: z.literal('admitted'), approvalId: id }),
   z.strictObject({ kind: z.literal('reject') }),
-  z.strictObject({ kind: z.literal('material_replan') }),
+  z.strictObject({ kind: z.literal('material_replan'), wait: WaitSchema.optional() }),
   z.strictObject({ kind: z.literal('other') }),
 ]);
 export type LifecycleRecord = z.infer<typeof LifecycleRecordSchema>;

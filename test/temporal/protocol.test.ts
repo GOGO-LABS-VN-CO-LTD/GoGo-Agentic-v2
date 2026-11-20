@@ -65,6 +65,17 @@ void test('workflow projections discard even ID-shaped payload data', () => {
   assert.equal(projected.control.kind, 'reasoned');
 });
 
+void test('V2-011 an exact plan question pauses admission and rejection returns it to replanning', () => {
+  const pending = reduce(initial, { kind: 'plan', wait });
+  assert.equal(pending.phase, 'waiting_input');
+  assert.deepEqual(pending.wait, wait);
+  assert.equal(reduce(pending, { kind: 'approve' }).admission, false);
+  const replanning = reduce(pending, { kind: 'reject' });
+  assert.equal(replanning.phase, 'replanning');
+  assert.equal(replanning.wait, null);
+  assert.equal(reduce(replanning, { kind: 'material_replan', wait }).phase, 'waiting_input');
+});
+
 void test('G2-04 an approved wait resumed after stop orders reauthorization after accepting the answer', () => {
   const answer = { kind: 'answer', digest: wait.digest, epoch: wait.epoch } as const;
   for (const kind of ['question', 'handoff'] as const) {

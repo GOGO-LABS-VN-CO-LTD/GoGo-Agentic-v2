@@ -1,0 +1,235 @@
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import { canonicalDigest, planDigest } from '../contracts/digests.ts';
+import { QuestionSchema } from '../contracts/domain.ts';
+import { requireContext } from '../contracts/identity.ts';
+import type { TenantContext, TelegramAddress } from '../contracts/identity.ts';
+import { deny, digest, GoalPathSchema, id, ProductSchema, sameScope, sameSubject } from '../contracts/scope.ts';
+import type { GoalPath } from '../contracts/scope.ts';
+import { deliverNext, goalKey, loadPlan, lockGoal, readGoalOwner } from '../persistence/commands.ts';
+import type { Command, CommandAuthority } from '../persistence/commands.ts';
+import type { ConnectionBroker } from '../persistence/postgres.ts';
+import type { GoalIngress } from '../temporal/ingress.ts';
+import { readPlanCritique } from './critique-ledger.ts';
+import { ReviewResponse, ReviewTicket, ReviewToken, reviewFacts, sameResponse } from './owner-review.ts';
+
+const access = { purpose: 'command', action: 'read' } as const;
+const callbackData = z.string().max(64).transform((value, ctx) => {
+  const [reviewId, token, ...extra] = value.split('.');
+  const parts = z.tuple([z.uuid(), ReviewToken]).safeParse([reviewId, token]);
+  if (!parts.success || extra.length) {
+    ctx.addIssue({ code: 'custom', message: 'invalid_review_callback' });
+    return z.NEVER;
+  }
+  return parts.data;
+});
+const responseKind = z.enum(['approve', 'reject', 'request_changes', 'question', 'answer', 'answer_text', 'run']);
+const notice = z.object({ kind: responseKind });
+
+export interface TelegramReviewGateway<Delivery> {
+  // Verify transport provenance, sender and the configured Goal topic before
+  // returning an update and server-issued TenantContext for that same delivery.
+  verify(delivery: Delivery): Promise<{ context: TenantContext; path: GoalPath; input: unknown }>;
+  // Deduplicate a committed intent by eventId, including after a lost send reply.
+  send(address: TelegramAddress, eventId: string, message: ReviewMessage): Promise<void>;
+}
+
+type PlanStatus = Awaited<ReturnType<OwnerReview['status']>>;
+type Card = {
+  reviewId: string;
+  taskId: string | null;
+  confirmationDigest: string | null;
+  expiresAt: string;
+  status: PlanStatus;
+  question: z.infer<typeof QuestionSchema> | null;
+  buttons: Array<{ label: string; callbackData: string; kind: ReviewResponse['kind']; optionId?: string | undefined }>;
+};
+export type ReviewMessage = { kind: 'review'; card: Card }
+  | { kind: 'decision'; decision: ReviewResponse['kind']; receiptId: string };
+
+export class OwnerReview {
+  constructor(private readonly broker: ConnectionBroker, private readonly ingress: Pick<GoalIngress, 'submit'>,
+    private readonly authority: Pick<CommandAuthority, 'reviewTelegramProduct' | 'verifyReviewTopic' | 'resolveReviewQuestion'> = {}) {}
+
+  async #requireOwner(context: TenantContext, path: GoalPath) {
+    requireContext(context, path.scope, context.scopeEpoch);
+    if (context.channel === 'worker' || context.principal.role !== 'owner') return deny('goal_owner_required');
+    const product = this.authority.reviewTelegramProduct;
+    if (context.channel === 'gogo_telegram' && (!product || !sameScope(product, path.scope) || !context.telegram
+        || !await this.authority.verifyReviewTopic?.(context, path, context.telegram))) return deny('review_topic_mismatch');
+  }
+
+  async status(context: TenantContext, path: GoalPath) {
+    await this.#requireOwner(context, path);
+    return this.broker.run(context, access, async sql => {
+      const head = await lockGoal(sql, path);
+      const goal = await readGoalOwner(sql, path);
+      if (!sameSubject(goal.owner, context.principal.subject)) return deny('goal_owner_required');
+      const phase = head.workflow_phase ?? 'intake';
+      if (!head.plan_id) return { phase, revision: head.revision, scopeEpoch: head.scope_epoch, plan: null };
+      const { plan } = await loadPlan(sql, context, path, head);
+      const lineage = plan.planning.parent;
+      const prior = lineage && (await loadPlan(sql, context, path, head, lineage.planId)).plan;
+      if (prior && planDigest(prior) !== lineage?.digest) return deny('plan_digest_mismatch');
+      const { schedule, verdicts } = await readPlanCritique(sql, plan);
+      return { phase, revision: head.revision, scopeEpoch: head.scope_epoch, plan: {
+        path: plan.path, revision: plan.revision, digest: planDigest(plan), manifestDigest: schedule?.manifestDigest ?? null,
+        facts: reviewFacts(goal, plan, prior, verdicts.toSorted((a, b) => a.slot.localeCompare(b.slot)).map(entry => entry.critique)),
+      } };
+    });
+  }
+
+  #fields(path: GoalPath, expectedRevision: number, commandId: string = randomUUID()) {
+    return { path, expectedRevision, commandId, eventId: commandId, correlationId: commandId };
+  }
+
+  async open(context: TenantContext, path: GoalPath, taskId: string | null = null) {
+    const { revision } = await this.status(context, path);
+    const reviewId = randomUUID();
+    const { event } = await this.ingress.submit(context, { ...this.#fields(path, revision, reviewId),
+      kind: 'open_owner_review', reviewId, taskId } satisfies Command);
+    return this.#card(context, path, await this.#ticket(context, path, reviewId), event.reference.digest);
+  }
+
+  async #ticket(context: TenantContext, path: GoalPath, reviewId: string) {
+    await this.#requireOwner(context, path);
+    return this.broker.run(context, access, async sql => {
+      const row = (await sql.query(`SELECT r.body, s.review_id AS consumed FROM v2.owner_reviews r
+        LEFT JOIN v2.owner_review_responses s USING (scope_id,goal_id,review_id)
+        WHERE (r.scope_id,r.goal_id,r.review_id)=($1,$2,$3)`, [...goalKey(path), z.uuid().parse(reviewId)])).rows[0];
+      if (!row || row.consumed) return deny('owner_review_unavailable_or_consumed');
+      const ticket = ReviewTicket.parse(row.body);
+      if (!sameSubject(ticket.owner, context.principal.subject) || ticket.sessionId !== context.sessionId
+          || ticket.membershipEpoch !== context.scopeEpoch
+          || canonicalDigest(ticket.telegram) !== canonicalDigest(context.telegram ?? null)) return deny('owner_review_binding_mismatch');
+      return ticket;
+    });
+  }
+
+  async #card(context: TenantContext, path: GoalPath, ticket: ReviewTicket, referenceDigest: string): Promise<Card> {
+    if (canonicalDigest(ticket) !== referenceDigest) return deny('owner_review_binding_mismatch');
+    const status = await this.status(context, path);
+    if (status.revision !== ticket.commandRevision || status.scopeEpoch !== ticket.scopeEpoch
+        || (status.plan?.digest ?? null) !== (ticket.plan?.digest ?? null)
+        || (status.plan?.manifestDigest ?? null) !== (ticket.plan?.manifestDigest ?? null)) return deny('stale_owner_review');
+    let question = null;
+    if (ticket.question) {
+      const resolve = this.authority.resolveReviewQuestion;
+      question = ticket.question.source === 'plan' ? status.plan?.facts.note.questions[0]
+        : await resolve?.(context, path, ticket.question.wait.reference);
+      question = QuestionSchema.parse(question);
+      if (canonicalDigest(question) !== ticket.question.digest) return deny('owner_review_binding_mismatch');
+    }
+    const labels = { approve: ticket.plan?.taskId ? 'Approve high-risk task' : 'Approve', reject: 'Reject',
+      request_changes: 'Request changes', question: 'Ask a question', answer: 'Answer', answer_text: 'Reply', run: 'Run' };
+    return { reviewId: ticket.reviewId, taskId: ticket.plan?.taskId ?? null,
+      confirmationDigest: ticket.plan?.confirmationDigest ?? null, expiresAt: ticket.expiresAt, status, question,
+      buttons: ticket.buttons.map(button => ({
+      kind: button.kind, ...(button.optionId && { optionId: button.optionId }),
+      label: question?.options.find(option => option.optionId === button.optionId)?.wording ?? labels[button.kind],
+      callbackData: `${ticket.reviewId}.${button.token}`,
+    })) };
+  }
+
+  async respond(context: TenantContext, path: GoalPath, reviewId: string, response: ReviewResponse,
+    confirmation: { kind: 'cli'; digest: string | null; task: boolean } | { kind: 'telegram'; token: string }) {
+    const ticket = await this.#ticket(context, path, reviewId);
+    if ((context.channel === 'gogo_telegram') !== (confirmation.kind === 'telegram')) return deny('owner_review_binding_mismatch');
+    const button = ticket.buttons.find(candidate => sameResponse(candidate, response)
+      && (confirmation.kind === 'cli' || confirmation.token === candidate.token));
+    if (!button || (confirmation.kind === 'cli' && (confirmation.digest !== (ticket.plan?.confirmationDigest ?? null)
+        || confirmation.task !== Boolean(ticket.plan?.taskId)))) return deny('owner_review_binding_mismatch');
+    return this.ingress.submit(context, { ...this.#fields(path, ticket.commandRevision), kind: 'respond_owner_review',
+      reviewId, token: button.token, planDigest: ticket.plan?.digest ?? null, response } satisfies Command);
+  }
+
+  async relay<Delivery>(context: TenantContext, path: GoalPath, gateway: TelegramReviewGateway<Delivery>) {
+    await this.#requireOwner(context, path);
+    const address = context.telegram ?? deny('review_topic_mismatch');
+    return deliverNext(this.broker, context, path, async event => {
+      const row = await this.broker.run(context, access, async sql => (await sql.query(`SELECT r.body AS ticket, s.body AS response
+        FROM v2.owner_reviews r LEFT JOIN v2.owner_review_responses s USING (scope_id,goal_id,review_id)
+        WHERE (r.scope_id,r.goal_id)=($1,$2) AND (r.sequence=$3 OR s.sequence=$3)`,
+      [...goalKey(path), event.sequence])).rows[0]);
+      if (!row) {
+        // The ordered publication/wait event asks the relay to issue a card.
+        // The new ticket and its send intent commit together. If the relay
+        // crashes before this ACK, the Goal revision proves issuance advanced.
+        const { revision } = await this.status(context, path);
+        if (revision !== event.sequence) return;
+        const reviewId = randomUUID();
+        try {
+          await this.ingress.submit(context, { ...this.#fields(path, revision, reviewId),
+            kind: 'open_owner_review', reviewId, taskId: null } satisfies Command);
+        } catch (error) {
+          if (!(error instanceof Error) || !['revision_conflict', 'owner_review_unavailable', 'expired_goal_wait', 'goal_terminal'].includes(error.message)) {
+            throw error;
+          }
+        }
+        return;
+      }
+      const ticket = ReviewTicket.parse(row.ticket);
+      // A historical address is never used to route a delivery after rebinding.
+      if ((ticket.telegram && canonicalDigest(ticket.telegram) !== canonicalDigest(address))
+          || ticket.membershipEpoch !== context.scopeEpoch
+          || !sameSubject(ticket.owner, context.principal.subject)) return;
+      if (event.reference.evidenceId !== ticket.reviewId) {
+        const response = notice.parse(row.response);
+        await gateway.send(address, event.eventId, { kind: 'decision', decision: response.kind, receiptId: event.reference.evidenceId });
+        return;
+      }
+      if (!ticket.telegram || row.response || Date.parse(ticket.expiresAt) <= Date.now()) return;
+      let card: Card;
+      try {
+        card = await this.#card(context, path, ticket, event.reference.digest);
+      } catch (error) {
+        if (error instanceof Error && error.message === 'stale_owner_review') return;
+        throw error;
+      }
+      await gateway.send(address, event.eventId, { kind: 'review', card });
+    }, 'owner-review');
+  }
+}
+
+// The command layer receives only the checked Goal binding and a verified context.
+type ReviewIngress = Pick<OwnerReview, 'open' | 'status' | 'respond'>;
+
+export async function telegramReview<Delivery>(reviews: ReviewIngress, gateway: TelegramReviewGateway<Delivery>, delivery: Delivery) {
+  const { context, path: unparsedPath, input } = await gateway.verify(delivery);
+  const path = GoalPathSchema.parse(unparsedPath);
+  if (context.channel !== 'gogo_telegram' || !context.telegram) return deny('review_topic_mismatch');
+  requireContext(context, path.scope, context.scopeEpoch);
+  const update = z.union([
+    z.strictObject({ command: z.enum(['/goal-review', '/goal-status']) }),
+    z.strictObject({ command: z.literal('/goal-review-node'), taskId: id }),
+    z.strictObject({ callbackData, response: ReviewResponse }),
+    z.strictObject({ command: z.enum(['/goal-approve', '/goal-reject', '/goal-request-changes', '/goal-question', '/goal-answer', '/goal-run']),
+      callbackData, response: ReviewResponse }),
+  ]).parse(input);
+  if (!('callbackData' in update)) {
+    if (update.command === '/goal-review-node') return reviews.open(context, path, update.taskId);
+    return update.command === '/goal-review' ? reviews.open(context, path) : reviews.status(context, path);
+  }
+  const command = update.response.kind === 'answer_text' || update.response.kind === 'answer' ? '/goal-answer'
+    : '/goal-' + update.response.kind.replace('_', '-');
+  if ('command' in update && update.command !== command) return deny('owner_review_binding_mismatch');
+  const [reviewId, token] = update.callbackData;
+  return reviews.respond(context, path, reviewId, update.response, { kind: 'telegram', token });
+}
+
+// The CLI host resolves its authenticated OS/session identity before parsing argv.
+export function gogoGoal(reviews: ReviewIngress, context: TenantContext, argv: readonly string[]) {
+  if (context.channel !== 'cli') return deny('cli_session_required');
+  const [verb, goalId, reviewId, confirmation, value, ...extra] = argv;
+  const path = { scope: ProductSchema.parse(context.principal.scope), goalId: id.parse(goalId) };
+  if (verb === 'status' && argv.length === 2) return reviews.status(context, path);
+  if (verb === 'review' && argv.length === 2) return reviews.open(context, path);
+  if (verb === 'review-node' && argv.length === 3) return reviews.open(context, path, id.parse(reviewId));
+  if (extra.length || !reviewId) return deny('invalid_owner_review_command');
+  const normalized = verb === 'approve-node' ? 'approve' : verb?.replaceAll('-', '_');
+  const kind = responseKind.parse(normalized);
+  const body = kind === 'answer' ? { kind, optionId: value } : value !== undefined ? { kind, text: value } : { kind };
+  const response = ReviewResponse.parse(body);
+  const exactDigest = confirmation === '-' && (kind === 'answer' || kind === 'answer_text') ? null : digest.parse(confirmation);
+  return reviews.respond(context, path, reviewId, response, { kind: 'cli', digest: exactDigest, task: verb === 'approve-node' });
+}

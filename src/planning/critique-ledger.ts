@@ -87,6 +87,9 @@ export class PostgresCritiqueLedger implements CritiqueLedger {
     const { path } = plan;
     const keys = [scopeKey(path.scope), path.goalId, path.planId, planDigest(plan), entryKey(entry)];
     return this.broker.run(context, { purpose: 'command', action: 'read' }, async sql => {
+      // Serialize dispositions and verdicts with the Goal's approval and dispatch checks.
+      if ((await sql.query('SELECT 1 FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2) FOR UPDATE',
+        keys.slice(0, 2))).rowCount !== 1) return deny('goal_unavailable');
       const result = await sql.query(`INSERT INTO v2.plan_critique_entries
         (scope_id,goal_id,plan_id,plan_digest,entry_id,body) VALUES ($1,$2,$3,$4,$5,$6)
         ON CONFLICT (scope_id,goal_id,plan_id,plan_digest,entry_id) DO NOTHING`, [...keys, entry]);
@@ -147,4 +150,9 @@ export async function requirePlanCritique(sql: Sql, plan: PlanVersion, initialPu
   if (!state.ready || !state.schedule) return deny('independent_plan_critique_required');
   const result = await sql.query('SELECT clock_timestamp() < $1::timestamptz AS fresh', [state.schedule.freshUntil]);
   if (result.rows[0]?.fresh !== true) return deny('stale_critique_evidence');
+  return state.schedule;
+}
+
+export async function readPlanCritique(sql: Sql, plan: PlanVersion) {
+  return critiqueState(plan, await history(sql, plan));
 }

@@ -16,13 +16,14 @@ import type { TenantContext, VerifiedSession } from '../../src/contracts/identit
 import type { Brain, Document, Grant, MemoryRecord, Source } from '../../src/contracts/expansion.ts';
 import type { GoalPath, Scope } from '../../src/contracts/scope.ts';
 import { ApprovalSchema } from '../../src/contracts/domain.ts';
-import type { DeliveryAttempt, Event, Finding, Goal, PlanVersion, ReplanDecision } from '../../src/contracts/domain.ts';
+import type { Approval, DeliveryAttempt, Event, Finding, Goal, PlanVersion, ReplanDecision } from '../../src/contracts/domain.ts';
 import type { UsageInvocation, UsageLedgerRecord } from '../../src/contracts/usage.ts';
 import { BenchmarkLedger, reserveG3 } from '../../src/persistence/benchmark.ts';
 import { ConnectionBroker, migrate, migrations, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { Commands, deliverNext, loadPlan, lockGoal, workflowKey } from '../../src/persistence/commands.ts';
 import type { Command, CommandAuthority } from '../../src/persistence/commands.ts';
+import { OwnerReview, gogoGoal, telegramReview } from '../../src/planning/review-ingress.ts';
 import { ArtifactEncryption, BrainQueries, readArtifact } from '../../src/persistence/brain.ts';
 import { FileDenialJournal, Recovery } from '../../src/persistence/journal.ts';
 import type { Denial } from '../../src/persistence/journal.ts';
@@ -44,6 +45,7 @@ import { testOutboxClaims } from './e02-claims.test.ts';
 import type { DispatchWorkerInput } from './fixtures/dispatch-worker.ts';
 import { bootstrap, CONTAINER_QUOTA, PGVECTOR_IMAGE, provision, storeGrant } from './pg-fixture.ts';
 import { closeWindow } from './reasoning-fixture.ts';
+import { address, RecordingTelegram, replaySession } from '../fixtures/telegram-review.ts';
 
 function latch() {
   let open!: () => void;
@@ -617,6 +619,88 @@ void test('PostgreSQL + pgvector persistence and restore', {
       commandId: label + '-publish', eventId: label + '-published', plan: newPlan });
     return { ...target, second, plan: newPlan };
   }
+
+  async function reviewFixture(label: string, questions: PlanVersion['planning']['ownerQuestions'] = []) {
+    const { path: target } = await seedOutboxGoal(label);
+    const newPath = { ...target, planId: label + '-plan' };
+    const candidate: PlanVersion = { ...plan, path: newPath, planning: { ...plan.planning, ownerQuestions: questions },
+      tasks: plan.tasks.map(task => ({ ...task, path: { ...newPath, taskId: task.path.taskId } })) };
+    const targetReplanGrant = direct(label + '-replan', contexts.gogo, contexts.gogo, {
+      ...replanGrant.capability, resource: { kind: 'plan', scope: gogo, resourceId: candidate.path.planId },
+    });
+    const grantFor = (targetPlan: PlanVersion, action: 'approve' | 'reject' | 'answer') => direct(
+      targetPlan.path.planId + '-' + action, contexts.gogo, contexts.gogo, {
+        ...ownerGrant.capability, action,
+        resource: { ...targetPlan.path, kind: 'approval', resourceId: targetPlan.path.planId, taskId: null },
+      });
+    await provision(admin, async sql => {
+      await storeGrant(sql, targetReplanGrant, contexts.gogo);
+      for (const action of ['approve', 'reject', 'answer'] as const) await storeGrant(sql, grantFor(candidate, action), contexts.gogo);
+    });
+    let replan: ReplanDecision | undefined;
+    let predecessor: Approval | undefined;
+    let execution: Awaited<ReturnType<NonNullable<CommandAuthority['reviewExecution']>>> = 'eligible';
+    const policy: CommandAuthority = {
+      ...authority, reviewTelegramProduct: gogo, reviewExecution: () => Promise.resolve(execution),
+      verifyReviewTopic: (_context, goalPath, sender) => Promise.resolve(
+        canonicalDigest(target) === canonicalDigest(goalPath) && canonicalDigest(sender) === canonicalDigest(address)),
+      authorizeReviewDecision(_context, callback, live) {
+        const grant = grantFor(live.plan, ApprovalSchema.shape.decision.parse(callback.action));
+        return Promise.resolve({ grants: { ...grantSnapshot, grants: [grant] },
+          authorization: { grant: { grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch },
+            capability: grant.capability } });
+      },
+      authorizeAdmission: (_context, _approvalId, live) => Promise.resolve(grantFor(live.plan, 'approve')),
+      reconcileAdmission: () => Promise.resolve(true),
+      resolveReplan: (_context, _decisionId, live) => {
+        assert.ok(replan && predecessor);
+        return Promise.resolve({ version: 1, live, trustedDecision: replan, provenEquivalent: [], findings: [], priorApproval: predecessor,
+          grants: { ...grantSnapshot, grants: [targetReplanGrant] },
+          authorization: { grant: { grantId: targetReplanGrant.grantId, revision: 2, revokeEpoch: 4 }, capability: targetReplanGrant.capability } });
+      },
+    };
+    const compose = () => {
+      const commands = new Commands(broker, policy);
+      return { commands, reviews: new OwnerReview(broker, {
+        submit: async (context, input) => ({ event: await commands.execute(context, input), delivery: 'sent' }),
+      }, policy) };
+    };
+    const { commands, reviews } = compose();
+    await seedPlanCritique(broker, contexts.gogo, candidate);
+    await commands.execute(contexts.gogo, { ...commandFields(label + '-publish', 1), path: target, kind: 'publish_plan', plan: candidate });
+    const orderState = initialOrder(target);
+    await orderThrough(broker, commands, 2, orderState);
+    const session = replaySession(contexts.gogo, target);
+    const telegram = session(address);
+    const gateway = new RecordingTelegram(session);
+    const cli = createTrustedAdapter(() => ({ version: 1, channel: 'cli', authenticatedActorId: goal.owner.actorId,
+      selectedPrincipal: contexts.gogo.principal, boundScope: gogo, scopeEpoch: epoch, sessionId: 'verified-cli-owner' }))(null);
+    const replay = (input: unknown, overrides = {}, service = reviews) => telegramReview(service, gateway,
+      { address, path: target, input, verified: true, ...overrides });
+    const readRows = async (table: 'approvals' | 'owner_replan_requests' | 'owner_review_responses') =>
+      broker.run(contexts.gogo, control, async sql => (await sql.query(
+        `SELECT body FROM v2.${table} WHERE scope_id=$1 AND goal_id=$2`, [scopeKey(gogo), target.goalId])).rows);
+    const successor = async (approvalId: string, expectedRevision: number) => {
+      predecessor = (await readRows('approvals')).map(row => ApprovalSchema.parse(row.body)).find(row => row.approvalId === approvalId);
+      assert.ok(predecessor);
+      const path = { ...target, planId: label + '-successor' };
+      const replacement: PlanVersion = { ...candidate, path, revision: expectedRevision + 1, scopeEpoch: epoch + 1,
+        planning: { ...candidate.planning, ownerQuestions: [], parent: {
+          planId: candidate.path.planId, digest: planDigest(candidate), revision: candidate.revision,
+        } }, tasks: candidate.tasks.map(task => ({ ...task, path: { ...path, taskId: task.path.taskId } })) };
+      replan = { version: 1, decisionId: label + '-material', path: candidate.path, beforeDigest: planDigest(candidate),
+        expectedRevision, scopeEpoch: epoch, affectedTaskIds: candidate.tasks.map(task => task.path.taskId), evidence: [evidence],
+        previousApprovalId: approvalId, findingIds: [], impact: 'material', reason: 'dod', replacementPlanId: path.planId };
+      await seedPlanCritique(broker, contexts.gogo, replacement);
+      await provision(admin, sql => storeGrant(sql, grantFor(replacement, 'approve'), contexts.gogo));
+      await commands.execute(contexts.gogo, { ...commandFields(replan.decisionId, expectedRevision), path: target,
+        kind: 'apply_replan', decision: replan, replacement });
+      return replacement;
+    };
+    return { candidate, target, orderState, ...compose(), compose, readRows, gateway, replay, telegram, cli, successor,
+      execution: (status: typeof execution) => { execution = status; } };
+  }
+
 
   await t.test('F-04 SQL approval grants are bound to the full Goal, plan and task path', async () => {
     const taskId = plan.tasks[0]!.path.taskId;
@@ -1773,6 +1857,141 @@ void test('PostgreSQL + pgvector persistence and restore', {
       assert.ok(!JSON.stringify(raw.rows).includes(quote), 'command authority exposed the revoked Company quote');
       assert.equal((await sql.query('SELECT * FROM v2.reasoning_content WHERE scope_id=$1 AND goal_id=$2', keys)).rowCount, 0);
     });
+  });
+
+  await t.test('V2-011 Telegram card relay recovers a lost reply and commits one exact-digest approval', async () => {
+    const f = await reviewFixture('v2-011-card');
+    assert.equal(await f.reviews.relay(f.telegram, f.target, f.gateway), true); // Publication -> ticket.
+    f.gateway.failAfterSend = true;
+    await assert.rejects(f.reviews.relay(f.telegram, f.target, f.gateway), /fixture_lost_send_reply/);
+    const restarted = f.compose();
+    assert.equal(await restarted.reviews.relay(f.telegram, f.target, f.gateway), true);
+    assert.equal(f.gateway.messages.size, 1);
+    const [message] = f.gateway.messages.values();
+    assert.ok(message?.kind === 'review');
+    const { card } = message;
+    const approve = card.buttons.find(button => button.kind === 'approve');
+    const reject = card.buttons.find(button => button.kind === 'reject');
+    assert.ok(approve && reject);
+    assert.equal(card.status.plan?.digest, planDigest(f.candidate));
+    assert.equal(Object.keys(card.status.plan?.facts ?? {}).length, 9);
+    assert.equal(card.status.plan?.facts.reviewer.length, 4);
+    assert.ok(Buffer.byteLength(approve.callbackData) <= 64);
+    const update = { callbackData: approve.callbackData, response: { kind: 'approve' } };
+    for (const wrong of [{ botId: '1002' }, { chatId: '-2002' }, { topicId: '302' }, { userId: '402' }]) {
+      await assert.rejects(f.replay(update, { address: { ...address, ...wrong } }), /review_topic_mismatch/);
+    }
+    await assert.rejects(f.replay(update, { verified: false }), /unverified_telegram_delivery/);
+    await assert.rejects(f.replay(update, { path: { ...f.target, scope: productB } }), /invalid_or_stale_scope/);
+    await assert.rejects(f.replay(update, { path: { ...f.target, goalId: 'another-goal' } }), /review_topic_mismatch/);
+    const other = await reviewFixture('v2-011-cross-goal');
+    await assert.rejects(other.replay(update), /owner_review_unavailable_or_consumed/);
+    await assert.rejects(f.replay({ ...update, callbackData: reject.callbackData }), /owner_review_binding_mismatch/);
+    const responses = await Promise.allSettled([f.replay(update, {}, restarted.reviews), f.replay(update)]);
+    assert.equal(responses.filter(response => response.status === 'fulfilled').length, 1);
+    await assert.rejects(f.replay(update, {}, f.compose().reviews), /owner_review_unavailable_or_consumed/);
+    const [record] = await f.readRows('approvals');
+    const approval = ApprovalSchema.parse(record?.body);
+    assert.equal(approval.planDigest, planDigest(f.candidate));
+    assert.equal(approval.planRevision, f.candidate.revision);
+    assert.equal(approval.scopeEpoch, epoch);
+    assert.equal((await f.readRows('owner_review_responses')).length, 1);
+    assert.equal(await restarted.reviews.relay(f.telegram, f.target, f.gateway), true);
+    assert.equal([...f.gateway.messages.values()].filter(message => message.kind === 'decision').length, 1);
+    await restarted.commands.ordered(contexts.worker, { ...commandFields('v2-011-admit', 4), path: f.target,
+      kind: 'admit_plan', approvalId: approval.approvalId }, await orderThrough(broker, restarted.commands, 4, f.orderState));
+  });
+
+  await t.test('V2-011 reject records a request, material replacement fences the old approval, and CLI approves the successor', async () => {
+    const f = await reviewFixture('v2-011-reject');
+    const card = await f.reviews.open(f.telegram, f.target);
+    const reject = card.buttons.find(button => button.kind === 'reject');
+    assert.ok(reject);
+    await f.replay({ command: '/goal-reject', callbackData: reject.callbackData, response: { kind: 'reject' } });
+    const [prior] = await f.readRows('approvals');
+    const decision = ApprovalSchema.parse(prior?.body);
+    assert.equal(decision.decision, 'reject');
+    assert.deepEqual((await f.readRows('owner_replan_requests')).map(row => row.body),
+      [{ response: { kind: 'reject' }, planDigest: planDigest(f.candidate), question: null }]);
+    await orderThrough(broker, f.commands, 4, f.orderState);
+    assert.equal(f.orderState.phase, 'replanning');
+    const oldCard = await f.reviews.open(f.telegram, f.target);
+    const oldApprove = oldCard.buttons.find(button => button.kind === 'approve');
+    assert.ok(oldApprove);
+    await assert.rejects(f.replay({ callbackData: oldApprove.callbackData, response: { kind: 'approve' } }), /rejected_plan_requires_successor/);
+    const replacement = await f.successor(decision.approvalId, 5);
+    await orderThrough(broker, f.commands, 6, f.orderState);
+    await assert.rejects(f.replay({ callbackData: oldApprove.callbackData, response: { kind: 'approve' } }), /revision_conflict/);
+    await assert.rejects(f.commands.execute(contexts.worker, { ...commandFields('rejected-old', 6), path: f.target,
+      kind: 'admit_plan', approvalId: decision.approvalId }), /current_owner_approval_required/);
+    const preview = await f.reviews.open(f.cli, f.target);
+    const approve = (hash: string) => gogoGoal(f.reviews, f.cli, ['approve', f.target.goalId, preview.reviewId, hash]);
+    await assert.rejects(() => approve(planDigest(f.candidate)), /owner_review_binding_mismatch/);
+    await approve(planDigest(replacement));
+    const decisions = (await f.readRows('approvals')).map(row => ApprovalSchema.parse(row.body));
+    assert.equal(decisions.length, 2);
+    assert.ok(decisions.some(approval => approval.decision === 'approve' && approval.scopeEpoch === epoch + 1
+      && approval.planDigest === planDigest(replacement)));
+  });
+
+  await t.test('V2-011 a durable question preserves options and rejects model-authored or mismatched answers', async () => {
+    const question = { questionId: 'owner-question', wording: 'Choose the original option, please.',
+      options: [{ optionId: 'keep', wording: 'Keep the exact wording.' }, { optionId: 'change', wording: 'Change the wording.' }] };
+    const f = await reviewFixture('v2-011-question', [question]);
+    assert.equal(f.orderState.phase, 'waiting_input');
+    const card = await f.reviews.open(f.telegram, f.target);
+    assert.deepEqual(card.question, question);
+    assert.equal(card.buttons.some(button => button.kind === 'approve'), false);
+    const choice = card.buttons.find(button => button.optionId === 'keep');
+    assert.ok(choice);
+    await orderThrough(broker, f.commands, 3, f.orderState);
+    const [reviewId, token] = choice.callbackData.split('.');
+    const response = { kind: 'answer', optionId: 'keep' };
+    await assert.rejects(f.commands.execute(contexts.worker, { ...commandFields('model-approval', 3), path: f.target,
+      kind: 'respond_owner_review', reviewId, token, planDigest: planDigest(f.candidate), response }), /goal_owner_required/);
+    await assert.rejects(f.replay({ callbackData: choice.callbackData, response: { ...response, optionId: 'change' } }),
+      /owner_review_binding_mismatch/);
+    await f.replay({ callbackData: choice.callbackData, response }, {}, f.compose().reviews);
+    await orderThrough(broker, f.commands, 4, f.orderState);
+    assert.equal(f.orderState.phase, 'replanning');
+    const [request] = await f.readRows('owner_replan_requests');
+    assert.deepEqual((request?.body as { response: unknown }).response, response);
+  });
+
+  await t.test('V2-011 an approved queued Goal needs a distinct Owner Run confirmation', async () => {
+    const f = await reviewFixture('v2-011-queued');
+    f.execution('queued');
+    const preview = await f.reviews.open(f.cli, f.target);
+    const digest = preview.confirmationDigest ?? assert.fail('missing digest');
+    await gogoGoal(f.reviews, f.cli, ['approve', f.target.goalId, preview.reviewId, digest]);
+    const approval = ApprovalSchema.parse((await f.readRows('approvals'))[0]?.body);
+    const proof = await orderThrough(broker, f.commands, 4, f.orderState);
+    const admit: Command = { ...commandFields('v2-011-queued-admit', 4), path: f.target,
+      kind: 'admit_plan', approvalId: approval.approvalId };
+    await assert.rejects(f.commands.ordered(contexts.worker, admit, proof), /review_execution_blocked/);
+    f.execution('eligible');
+    await assert.rejects(f.commands.ordered(contexts.worker, admit, proof), /review_execution_blocked/);
+    const runCard = await f.reviews.open(f.telegram, f.target);
+    const [run] = runCard.buttons;
+    assert.equal(run?.kind, 'run');
+    await f.replay({ command: '/goal-run', callbackData: run?.callbackData, response: { kind: 'run' } });
+    const runProof = await orderThrough(broker, f.commands, 6, f.orderState);
+    await f.commands.ordered(contexts.worker, { ...admit, expectedRevision: 6 }, runProof);
+    assert.equal((await f.readRows('approvals')).length, 1);
+  });
+
+  await t.test('V2-011 a revoked grant cannot consume a previously issued approval button', async () => {
+    const f = await reviewFixture('v2-011-revoked');
+    const card = await f.reviews.open(f.telegram, f.target);
+    const approve = card.buttons.find(button => button.kind === 'approve');
+    assert.ok(approve);
+    await provision(admin, async sql => {
+      await sql.query('UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch+1 WHERE (scope_id,grant_id)=($1,$2)',
+        [scopeKey(gogo), f.candidate.path.planId + '-approve']);
+    });
+    await assert.rejects(f.replay({ callbackData: approve.callbackData, response: { kind: 'approve' } }), /grant_unavailable/);
+    assert.deepEqual(await f.readRows('owner_review_responses'), []);
+    assert.deepEqual(await f.readRows('approvals'), []);
   });
 
   // Snapshot the application database before acknowledged denies, using a separate maintenance DB.

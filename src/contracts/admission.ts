@@ -60,7 +60,7 @@ export function recordOwnerDecision(context: TenantContext, input: unknown, auth
   const callback = requireCallback(context, input, authority.expected, live, authority.grants.now);
   const decision = ApprovalSchema.shape.decision.parse(callback.action);
   const { capability, grant } = authorization;
-  if (context.principal.role !== 'owner' || !sameSubject(context.principal.subject, live.owner)
+  if (context.channel === 'worker' || context.principal.role !== 'owner' || !sameSubject(context.principal.subject, live.owner)
       || callback.executionRunId !== null || capability.action !== decision
       || capability.capabilityId !== live.plan.approvalCapabilityId
       || !matchesApprovalResource(capability.resource, callback.path, callback.taskId)) return deny('current_owner_required');

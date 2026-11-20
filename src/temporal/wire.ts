@@ -16,11 +16,12 @@ export const reasoningAnchorSchema = anchorSchema.extend({ trigger: cursorSchema
 export const waitRefSchema = z.strictObject({
   kind: z.enum(['question', 'handoff', 'approval', 'timer']), digest, epoch: revision, deadlineMs: revision, recipientDigest: digest.optional(),
 });
-const simpleKinds = z.enum(['create', 'plan', 'approve', 'admitted', 'reject', 'material_replan', 'other',
+const simpleKinds = z.enum(['create', 'approve', 'admitted', 'reject', 'other',
   'start_reasoning', 'start_approved_reasoning', 'stop', 'cancel', 'resume', 'finish_cancel', 'critique', 'verify', 'complete', 'stall']);
 const controlSchema = z.union([
   z.strictObject({ kind: simpleKinds }),
   z.strictObject({ kind: z.literal('reasoned'), wait: waitRefSchema.nullable() }),
+  z.strictObject({ kind: z.enum(['plan', 'material_replan']), wait: waitRefSchema.optional() }),
   z.strictObject({ kind: z.literal('reassign_handoff'), digest, epoch: revision, recipientDigest: digest }),
   z.strictObject({ kind: z.enum(['answer', 'expire']), digest, epoch: revision }),
 ]);
@@ -44,10 +45,14 @@ export function project(event: Event, record: unknown): Pending {
   const saved = record === null || record === undefined ? { kind: 'other' } as const : LifecycleRecordSchema.parse(record);
   let control: Control;
   switch (saved.kind) {
-    case 'reasoned': {
+    case 'reasoned':
+    case 'plan':
+    case 'material_replan': {
       const { wait } = saved;
-      control = { kind: saved.kind, wait: wait ? { kind: wait.kind, digest: waitDigest(wait.reference),
-        epoch: wait.epoch, deadlineMs: Date.parse(wait.deadline), ...(wait.recipientDigest ? { recipientDigest: wait.recipientDigest } : {}) } : null };
+      const ref = wait && { kind: wait.kind, digest: waitDigest(wait.reference), epoch: wait.epoch,
+        deadlineMs: Date.parse(wait.deadline), ...(wait.recipientDigest ? { recipientDigest: wait.recipientDigest } : {}) };
+      control = saved.kind === 'reasoned' ? { kind: saved.kind, wait: ref ?? null }
+        : { kind: saved.kind, ...(ref && { wait: ref }) };
       break;
     }
     case 'reassign_handoff':

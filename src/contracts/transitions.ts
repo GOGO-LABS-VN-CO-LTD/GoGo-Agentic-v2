@@ -195,6 +195,7 @@ export function transitionFinding(
 
 export const ReplanAuthoritySchema = z.strictObject({
   version, live: PlanAuthoritySchema, priorApproval: ApprovalSchema,
+  ownerRequested: z.boolean().optional(),
   findings: z.array(FindingSchema), provenEquivalent: z.array(id), trustedDecision: ReplanDecisionSchema,
   grants: GrantAuthoritySchema, authorization: z.strictObject({ grant: GrantRefSchema, capability: CapabilitySchema }),
 });
@@ -219,7 +220,8 @@ export function applyReplan(context: TenantContext, input: unknown, authorityInp
       || decision.scopeEpoch !== live.scopeEpoch || decision.expectedRevision !== live.revision
       || canonicalDigest(decision) !== canonicalDigest(authority.trustedDecision)
       || !samePlan(priorApproval.path, plan.path) || priorApproval.approvalId !== decision.previousApprovalId
-      || priorApproval.planDigest !== decision.beforeDigest || priorApproval.decision !== 'approve' || priorApproval.taskId !== null
+      || priorApproval.planDigest !== decision.beforeDigest || priorApproval.taskId !== null
+      || (priorApproval.decision !== 'approve' && !(decision.impact === 'material' && authority.ownerRequested))
       || new Set(decision.findingIds).size !== decision.findingIds.length || decision.findingIds.length !== findings.length
       || findings.some(f => !samePlan(f.path, plan.path) || !decision.findingIds.includes(f.findingId))
       || decision.affectedTaskIds.some(task => !taskIds.has(task))) return deny('replan_binding_mismatch');

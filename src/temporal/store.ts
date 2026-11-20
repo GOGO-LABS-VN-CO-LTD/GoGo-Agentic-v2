@@ -126,10 +126,12 @@ export class GoalOrder {
       if (operation === 'timer') {
         // Resolve the reference from DB, never reconstruct it from a history digest.
         const rows = (await sql.query(`SELECT workflow_control FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2
-          AND sequence <= $3 AND workflow_control->>'kind'='reasoned' ORDER BY sequence DESC LIMIT 1`,
+          AND sequence <= $3 AND workflow_control->>'kind' IN ('reasoned','plan','material_replan')
+          AND workflow_control->'wait'->>'kind' IS NOT NULL ORDER BY sequence DESC LIMIT 1`,
         [...goalKey(path), proof.sequence])).rows;
         const record = LifecycleRecordSchema.safeParse(rows[0]?.workflow_control);
-        if (!wait || !record.success || record.data.kind !== 'reasoned' || !record.data.wait
+        if (!wait || !record.success || !['reasoned','plan','material_replan'].includes(record.data.kind)
+          || !('wait' in record.data) || !record.data.wait || !('reference' in record.data.wait)
           || wait.epoch < record.data.wait.epoch || wait.digest !== waitDigest(record.data.wait.reference)) return null;
         return { ...fields, kind: 'goal_control', control: { kind: 'expire', wait: record.data.wait.reference, epoch: wait.epoch } };
       }
@@ -146,7 +148,8 @@ export class GoalOrder {
       return 'ok';
     } catch (error) {
       if (error instanceof Error && ['current_owner_approval_required', 'workflow_order_required', 'revision_conflict',
-        'stale_plan_binding', 'grant_unavailable', 'workflow_recovery_required', 'reconciliation_required', 'goal_wait_not_due', 'stale_goal_wait'].includes(error.message)) return 'blocked';
+        'stale_plan_binding', 'grant_unavailable', 'workflow_recovery_required', 'reconciliation_required', 'review_execution_blocked',
+        'goal_wait_not_due', 'stale_goal_wait'].includes(error.message)) return 'blocked';
       throw error;
     }
   }

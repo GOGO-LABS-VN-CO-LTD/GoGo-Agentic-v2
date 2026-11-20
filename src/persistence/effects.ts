@@ -13,6 +13,7 @@ import { requireContext } from '../contracts/identity.ts';
 import { RemoteObservationSchema, transitionAction } from '../contracts/transitions.ts';
 import { requireUsageRun, UsageInvocationSchema } from '../contracts/usage.ts';
 import type { UsageInvocation } from '../contracts/usage.ts';
+import { requirePlanCritique } from '../planning/critique-ledger.ts';
 import { transactionIO, withTimeout } from './postgres.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
 import { assertControlGrant, databaseTime, goalKey, loadPlan, lockGoal, reasoningTrigger, resolvePlanAuthority } from './commands.ts';
@@ -282,6 +283,7 @@ export class Effects {
       registeredTool, admissionOpen: state.head.admission_open, budgetReserved: true,
     });
     requireEffect(context, intent, args, authority, reasoning?.prePlan === true);
+    if (!state.prePlan) await requirePlanCritique(sql, live.plan);
     const findGrant = (id: string) => authority.grants.grants.find(g => g.grantId === id);
     await assertControlGrant(sql, findGrant(intent.approvedAction.grant.grantId));
     if (approval && !reasoning?.prePlan) await assertControlGrant(sql, findGrant(approval.authorization.grantId), approval);

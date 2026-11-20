@@ -126,6 +126,13 @@ export class ReasoningStore {
     });
   }
 
+  reviewQuestion(viewer: TenantContext, path: GoalPath, ref: EvidenceRef) {
+    return this.displayCheckpoint(viewer, path, ref, AbortSignal.timeout(3_000), outcome => {
+      if (outcome.kind !== 'question' || outcome.reply.kind !== 'question') return deny('goal_question_unavailable');
+      return outcome.reply.question;
+    });
+  }
+
   owner(path: GoalPath) {
     return this.db.run(this.context, request, async sql => {
       const row = (await sql.query('SELECT owner_actor,owner_id FROM v2.goals WHERE scope_id=$1 AND goal_id=$2',

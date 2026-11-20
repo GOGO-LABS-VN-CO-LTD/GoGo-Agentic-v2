@@ -16,7 +16,7 @@ import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { STATE_QUERY, WAKE_SIGNAL, reduce } from '../../src/temporal/workflows/protocol.ts';
 import { gogo, evidence } from '../contracts/fixtures.ts';
 import {
-  approvalPath, dependencies, environmentId, fields, fixtureCallback, fixturePlan, goalFor, markers, namespace,
+  approvalPath, dependencies, environmentId, fields, fixtureCallback, fixturePlan, goalFor, markers, namespace, scanHistory,
   ownerContext, pathFor, question, seedFixture, workerContext,
 } from './temporal-fixture.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
@@ -72,17 +72,6 @@ async function eventually<T>(signal: AbortSignal, description: string, read: () 
     await delay(100, undefined, { signal });
   }
   return assert.fail('Timed out waiting for ' + description);
-}
-
-function scanHistory(value: unknown, visited = new Set<object>()): void {
-  if (typeof value === 'string') {
-    for (const marker of markers) assert.ok(!value.includes(marker), 'content canary in Temporal history');
-  } else if (value instanceof Uint8Array) {
-    scanHistory(Buffer.from(value).toString('utf8'), visited);
-  } else if (value && typeof value === 'object' && !visited.has(value)) {
-    visited.add(value);
-    for (const part of Object.values(value)) scanHistory(part, visited);
-  }
 }
 
 void test('Temporal 1.32.2 and PostgreSQL durable Goal lifecycle', {
@@ -298,7 +287,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     const worker = process(st, 'fixture-b', 'raw-error');
     await worker.wait('ready');
     await create(path);
-    await control(path, 'start', 1, { kind: 'start_reasoning' });
+    await control(path, 'start', 1, { kind: 'start_reasoning', question: markers.join(' ') });
     await stateAt(handle(path), s => s.phase === 'paused');
     const history = await handle(path).fetchHistory();
     scanHistory(history);

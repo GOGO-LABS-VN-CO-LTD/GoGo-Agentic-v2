@@ -1,9 +1,10 @@
 import { z } from 'zod';
 import { canonicalDigest, canonicalize, sha256 } from '../contracts/digests.ts';
 import { ActionIntentSchema, DeliveryAttemptSchema, QuestionSchema } from '../contracts/domain.ts';
+import { LifecycleRecordSchema } from '../contracts/lifecycle.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
-import { deny, digest, EvidenceRefSchema, GoalPathSchema, id, revision, sameGoal, sameRun, SubjectSchema } from '../contracts/scope.ts';
+import { deny, digest, EvidenceRefSchema, GoalPathSchema, id, revision, sameGoal, sameRun, SubjectSchema, text } from '../contracts/scope.ts';
 import type { EvidenceRef, GoalPath } from '../contracts/scope.ts';
 import { UsageInvocationSchema } from '../contracts/usage.ts';
 import type { UsageSettlement } from '../contracts/usage.ts';
@@ -167,19 +168,26 @@ export class ReasoningStore {
           || !task || task.repositoryId !== turn.args.snapshot.repositoryId || task.baseRevision !== turn.args.snapshot.commit
           || !turn.args.snapshot.files.every(file => task.allowedPaths.some(allowed => file.path === allowed
             || (allowed.endsWith('/') && file.path.startsWith(allowed))))) return deny('reasoning_outside_approved_plan');
-      const control = (await sql.query(`SELECT workflow_control FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3`,
-        [...goalKey(path), sequence])).rows[0]?.workflow_control;
-      const answer = z.object({ kind: z.literal('answer'), wait: EvidenceRefSchema, answer: EvidenceRefSchema }).safeParse(control);
-      if (turn.args.previous || answer.success) {
-        if (!answer.success || !turn.args.previous || canonicalDigest(answer.data.wait) !== canonicalDigest(turn.args.previous)) {
+      const row = (await sql.query(`SELECT o.workflow_control, g.body->>'objective' AS objective
+        FROM v2.outbox o JOIN v2.goals g USING (scope_id,goal_id)
+        WHERE o.scope_id=$1 AND o.goal_id=$2 AND o.sequence=$3`, [...goalKey(path), sequence])).rows[0];
+      const objective = text.parse(row?.objective);
+      const control = LifecycleRecordSchema.parse(row?.workflow_control);
+      if (turn.args.previous || control.kind === 'answer') {
+        if (control.kind !== 'answer' || !turn.args.previous || canonicalDigest(control.wait) !== canonicalDigest(turn.args.previous)) {
           return deny('reasoning_checkpoint_was_not_answered');
         }
-        const answered = canonicalDigest(answer.data.answer);
+        const answered = canonicalDigest(control.answer);
         if (![turn.args.input, ...turn.args.evidence].some(item => canonicalDigest(item.ref) === answered)) {
           return deny('reasoning_answer_evidence_unavailable');
         }
       }
-      return turn;
+      // Keep prompt data outside the exact turn body used by reservation and the physical start fence.
+      const ownerTask = { objective,
+        ...(head.workflow_phase === 'executing' && { task: { title: task.title, dod: task.dod } }),
+        ...(control.kind === 'start_reasoning' && control.question !== undefined && { question: control.question }),
+      };
+      return { turn, ownerTask };
     });
   }
 

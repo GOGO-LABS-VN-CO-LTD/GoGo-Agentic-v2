@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { digest, EvidenceRefSchema, id, revision, timestamp } from './scope.ts';
+import { digest, EvidenceRefSchema, id, revision, text, timestamp } from './scope.ts';
 
 export const WaitSchema = z.strictObject({
   kind: z.enum(['question', 'handoff', 'approval', 'timer']),
@@ -13,7 +13,7 @@ export type GoalWait = z.infer<typeof WaitSchema>;
 // These are application commands. Only the safe projection in temporal/wire.ts
 // crosses the Temporal boundary.
 export const OwnerControlSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('start_reasoning') }),
+  z.strictObject({ kind: z.literal('start_reasoning'), question: text.optional() }),
   z.strictObject({ kind: z.literal('start_approved_reasoning') }),
   z.strictObject({ kind: z.literal('reassign_handoff'), wait: EvidenceRefSchema, epoch: revision, recipientDigest: digest }),
   z.strictObject({ kind: z.literal('answer'), wait: EvidenceRefSchema, epoch: revision, answer: EvidenceRefSchema }),

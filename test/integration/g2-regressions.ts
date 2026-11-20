@@ -113,6 +113,8 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     const fixture = await caseFixture(t, bindingsA, 'g2-preplan');
     const turn = await fixture.begin();
     await openCaseWindow(t, fixture);
+    const loaded = await fixture.store.load(fixture.path, fixture.sequence, false);
+    assert.deepEqual(loaded?.ownerTask, { objective: fixture.create.goal.objective, question: 'What does the proof establish?' });
     const { launcher, launched } = launcherFixture(home, async () => {
       assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: [] });
       return 0;
@@ -162,7 +164,9 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     const claimed = { ...fixture.anchor(), trigger };
     assert.equal(claimed.cursor.sequence, trigger.sequence + 1);
     const pending = await fixture.store.load(fixture.path, trigger.sequence, false);
-    assert.equal(pending?.invocation.invocationId, turn.invocation.invocationId);
+    assert.equal(pending?.turn.invocation.invocationId, turn.invocation.invocationId);
+    const selected = fixture.plan.tasks.find(task => task.path.taskId === turn.intent.path.taskId)!;
+    assert.deepEqual(pending?.ownerTask, { objective: fixture.create.goal.objective, task: { title: selected.title, dod: selected.dod } });
     const { launcher } = launcherFixture(home, () => Promise.resolve(0));
     assert.equal(await fixture.run(await fixture.runtime(launcher, slots, root), claimed), 'complete');
 

@@ -11,6 +11,8 @@ import { v1PromptVectors } from '../contracts/v1-question-vectors.ts';
 import { authorizeClarification, contextUnknowns, resolveQuestion, SafeQuestion, verifyClaims } from '../../src/context/assessment.ts';
 import { ContextCollector, EvidenceFailure, provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
 import type { Collected, DenialReceipt, EvidenceBinding, EvidenceReader, Origin, SourceObservation } from '../../src/context/collection.ts';
+import { precedingForPrompt } from '../../src/reasoning/prompt.ts';
+import { Checkpoint, checkpointRef } from '../../src/reasoning/store.ts';
 import { snapshotFiles } from '../../src/launcher/snapshot.ts';
 import type { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import { EMPTY_SCRATCH, evaluate, Outcome } from '../../src/reasoning/graph.ts';
@@ -322,4 +324,26 @@ void test('G2-03 the service user can dispose a populated snapshot', async () =>
   } finally {
     await rm(root, { force: true, recursive: true }).catch(() => undefined);
   }
+});
+
+void test('a resumed challenger gets the authorized candidate through clarification checkpoints', async () => {
+  const bound = fixture();
+  const items = await bound.collector().use(context, path, [bound.evidence], 'assembly', signal, itemsOnly);
+  const args = { role: 'investigator', input: bound.evidence, evidence: [], grantEpoch: epoch, previous: null,
+    snapshot: { repositoryId: 'github-id-1', commit: head, files: [{ path: 'README.md', digest: bound.evidence.ref.digest }] } };
+  const reply = { kind: 'proposal', citations: [bound.evidence.ref], summary: 'Candidate.' };
+  const candidate = Checkpoint.parse({ version: 1, graph: 'reasoning-v1', path, sequence: 4, args, receipt: null,
+    invocation: 'turn-4', manifest: provenanceManifest(items),
+    outcome: { kind: 'handoff', reply, scratch: EMPTY_SCRATCH, next: 'challenger', recipient: worker, epoch } });
+  const candidateRef = checkpointRef(candidate);
+  const clarification = Checkpoint.parse({ ...candidate, sequence: 6, args: { ...args, role: 'challenger', previous: candidateRef },
+    outcome: { kind: 'question', scratch: EMPTY_SCRATCH, reply: { kind: 'question', citations: reply.citations,
+      question: { questionId: 'clarify', wording: 'Which scope should we review?', options: [] } } } });
+  const read = (ref: typeof candidateRef) => {
+    assert.deepEqual(ref, candidateRef);
+    return Promise.resolve(candidate);
+  };
+  assert.deepEqual(await precedingForPrompt('challenger', clarification, items, read), { preceding: candidate.outcome, candidateRef });
+  await assert.rejects(precedingForPrompt('challenger', clarification, [], read), /missing_evidence/);
+  await assert.rejects(precedingForPrompt('challenger', clarification, items, () => Promise.reject(new Error('revoked'))), /revoked/);
 });

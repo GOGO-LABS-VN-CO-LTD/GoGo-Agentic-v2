@@ -28,6 +28,10 @@ export const authenticate = createTrustedAdapter((name: 'owner' | 'worker') =>
   name === 'owner' ? session(owner, gogo, 'owner') : { ...session(worker, gogo, 'service'), channel: 'worker', sessionId: 'worker-session' });
 export const ownerContext = authenticate('owner');
 export const workerContext = authenticate('worker');
+export const retryScope = { ...gogo, productId: 'workflow-retry-fixture' };
+export const retryWorkerContext = createTrustedAdapter(() => ({
+  ...session(worker, retryScope, 'service'), channel: 'worker',
+}))(null);
 export const pathFor = (goalId: string): GoalPath => ({ scope: gogo, goalId });
 export const approvalPath = pathFor('goal-1');
 export const fixturePlan: PlanVersion = { ...planAuthority().plan, revision: 2 };

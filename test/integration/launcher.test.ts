@@ -116,7 +116,8 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
         const connection = await NativeConnection.connect({ address: topology.first.address });
         try {
           const config = { connection, namespace, environmentId, buildId: 'v2-g2-composed', order: fixture.order, scope: gogo };
-          const controls = await createGoalWorker(config);
+          const controls = await createGoalWorker({ ...config,
+            notifyWorkflow: () => assert.fail('successful launcher fixture fenced the Goal') });
           const activities = await createGoalWorker(config, reason);
           const client = new Client({ namespace, connection: topology.first.connection });
           const ingress = new GoalIngress(broker, fixture.commands, client, environmentId);

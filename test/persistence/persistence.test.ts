@@ -7,8 +7,8 @@ import { ConnectionBroker, postgresPool, scopeKey, withConnection } from '../../
 import type { Connection, ConnectionPool } from '../../src/persistence/postgres.ts';
 import { FileDenialJournal, genesis, Recovery } from '../../src/persistence/journal.ts';
 import type { Denial } from '../../src/persistence/journal.ts';
-import { planDigest, sha256 } from '../../src/contracts/digests.ts';
-import { Commands } from '../../src/persistence/commands.ts';
+import { canonicalDigest, planDigest, sha256 } from '../../src/contracts/digests.ts';
+import { Commands, currentOrder, lockGoal, workflowBlockRecorded } from '../../src/persistence/commands.ts';
 import { ArtifactEncryption, BrainQueries } from '../../src/persistence/brain.ts';
 import { authenticate, gogo, personal, planAuthority, ownerGrant, grantRef } from '../contracts/fixtures.ts';
 
@@ -294,4 +294,28 @@ void test('F-05 admission rejects configuration and budget drift despite matchin
     await assert.rejects(commands.execute(context, { path, expectedRevision: live.revision,
       commandId: 'admit-1', eventId: 'event-1', correlationId: 'trace-1', kind: 'admit_plan', approvalId: approval.approvalId }), /stale_plan_binding/);
   }
+});
+
+void test('readback closes an otherwise current ordered worker proof', async () => {
+  const proof = { lineage: 'a1ae82c8-44d8-4a47-9dfe-3f182eba518a', sequence: 2, token: 'c'.repeat(64) };
+  const row = { sequence: 2, revision: 2, scope_epoch: 1, plan_id: null, admission_open: false,
+    workflow_sequence: 2, workflow_lineage: proof.lineage, workflow_token: proof.token };
+  const head = await lockGoal({ query: () => Promise.resolve({ rows: [row], rowCount: 1 }) }, { scope: gogo, goalId: 'readback' });
+  assert.equal(currentOrder(head, proof), true);
+  assert.equal(currentOrder({ ...head, recovery_readback: '417d4da7-ac7b-4a05-a616-adcae4dacdb0' }, proof), false);
+});
+
+void test('a converted incident resolves the original event ID from the legacy outbox', async () => {
+  const path = { scope: gogo, goalId: 'legacy-recovery' };
+  const legacy = { id: 'a1ae82c8-44d8-4a47-9dfe-3f182eba518a', reason: 'GOAL_SCHEMA_MISMATCH' } as const;
+  const eventId = canonicalDigest({ path, block: legacy });
+  const event = { version: 1, path, eventId, commandId: eventId, correlationId: eventId, sequence: 3,
+    kind: 'goal_phase', scopeEpoch: 1, occurredAt: '2026-11-20T00:00:00Z',
+    reference: { evidenceId: legacy.reason, revision: 3, digest: canonicalDigest(legacy) } };
+  const sql = { query: (_statement: string, parameters?: unknown[]) =>
+    Promise.resolve(parameters?.includes(eventId) ? { rows: [{ body: event }], rowCount: 1 } : { rows: [], rowCount: 0 }) };
+  assert.deepEqual(await workflowBlockRecorded(sql, path, legacy), event);
+  const converted = { ...legacy, generation: 1, mode: 'hard', legacyReceipt: true } as const;
+  assert.deepEqual(await workflowBlockRecorded(sql, path, converted), event);
+  assert.equal(await workflowBlockRecorded(sql, path, { ...converted, reason: 'GOAL_WORKFLOW_CANCELLED' }), null);
 });

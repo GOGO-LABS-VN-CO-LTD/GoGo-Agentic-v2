@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { REASONING_RECONCILIATION_REQUIRED } from '../temporal/workflows/protocol.ts';
 import { digest, EvidenceRefSchema, id, revision, text, timestamp } from './scope.ts';
 
 export const WaitSchema = z.strictObject({
@@ -20,6 +21,7 @@ export const OwnerControlSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('stop') }),
   z.strictObject({ kind: z.literal('cancel'), reason: EvidenceRefSchema, confirmed: z.literal(true) }),
   z.strictObject({ kind: z.literal('resume'), evidence: EvidenceRefSchema }),
+  z.strictObject({ kind: z.literal('resume_blocked'), blockId: z.uuid(), evidence: EvidenceRefSchema }),
   z.strictObject({ kind: z.literal('finish_cancel'), evidence: EvidenceRefSchema }),
   z.strictObject({ kind: z.literal('critique') }),
   z.strictObject({ kind: z.literal('verify') }),
@@ -28,7 +30,8 @@ export const OwnerControlSchema = z.discriminatedUnion('kind', [
 export const WorkerControlSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('reasoned'), checkpoint: EvidenceRefSchema, wait: WaitSchema.nullable() }),
   z.strictObject({ kind: z.literal('expire'), wait: EvidenceRefSchema, epoch: revision }),
-  z.strictObject({ kind: z.literal('stall') }),
+  z.strictObject({ kind: z.literal('stall'), reason: z.literal(REASONING_RECONCILIATION_REQUIRED).optional(),
+    reasoningSequence: revision.optional() }),
 ]);
 
 export const LifecycleRecordSchema = z.discriminatedUnion('kind', [

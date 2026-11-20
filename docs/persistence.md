@@ -106,3 +106,10 @@ The table uses the exact suffixes after `#5:` in the AC register. Reverify the p
 | P0 Tenant/Brain persistence — #31 #32 #33 #35 #36 / 2.05 | H · independent-host recovery with signed targets, V2-025.H and drill #26 |
 
 See [Temporal Goal lifecycle](temporal.md) for ordered admission, worker replay and joint restore.
+
+
+### Goal recovery ownership
+
+Migration `0015_goal_recovery.sql` adds a monotonic recovery generation to the Goal, a generation to the reasoning claim and a scoped unique recovery UUID on canonical notice rows. It retains previous outbox IDs, acknowledgements and unresolved effect attempts. A legacy running row without a claim generation requires readback. A replacement claim can release, checkpoint or start only under its own generation. A delayed hold cannot overwrite a disposed generation.
+
+The Goal lock orders claim inspection, sealing and hold changes against the transaction that records `started_at`. Final start checks both PostgreSQL authority and the matching live Temporal Goal, lineage, phase and reasoning trigger and generation where applicable. The ordered incident receipt and the Owner notice acknowledgement have separate lifecycles. A launcher and control worker reporting the same incident reference the same event ID. Preserve the compatible workflow bundle and both stores when performing a joint restore.

@@ -1,3 +1,4 @@
+import type { Turn } from '../temporal/workflows/protocol.ts';
 import { z } from 'zod';
 import { canonicalDigest, canonicalize, sha256 } from '../contracts/digests.ts';
 import { ActionIntentSchema, DeliveryAttemptSchema, QuestionSchema } from '../contracts/domain.ts';
@@ -163,9 +164,9 @@ export class ReasoningStore {
     });
   }
 
-  load(path: GoalPath, sequence: number, claimed = true) {
+  load(path: GoalPath, sequence: number, claimed = true, claim?: Turn) {
     return this.db.run(this.context, request, async sql => {
-      const head = await this.#requireCurrent(sql, path, sequence, undefined, claimed);
+      const head = await this.#requireCurrent(sql, path, sequence, undefined, claimed, undefined, claim);
       const original = (await sql.query(`SELECT body FROM v2.reasoning_requests WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3`,
         [...goalKey(path), sequence])).rows[0];
       if (!original) return deny('approved_reasoning_request_unavailable');
@@ -231,8 +232,8 @@ export class ReasoningStore {
   }
 
   async authorizeStart(path: GoalPath, sequence: number, window: string, turn: TurnRequest,
-    manifestDigest: string, nonce: string, { sql, head, attempt, invocation }: EffectReadout) {
-    await this.#requireCurrent(sql, path, sequence, turn.args.grantEpoch, true, head);
+    manifestDigest: string, nonce: string, { sql, head, attempt, invocation }: EffectReadout, claim?: Turn) {
+    await this.#requireCurrent(sql, path, sequence, turn.args.grantEpoch, true, head, claim);
     if (canonicalDigest(invocation) !== canonicalDigest(turn.invocation) || canonicalDigest(attempt) !== canonicalDigest(turn.attempt)) {
       return deny('stale_reasoning_invocation');
     }
@@ -247,12 +248,12 @@ export class ReasoningStore {
           WHERE (r.scope_id,r.goal_id,r.sequence)=(t.scope_id,t.goal_id,t.sequence) AND r.body=$8::jsonb)`,
     [...goalKey(path), sequence, invocation.invocationId, window, canonicalDigest(turn), manifestDigest, turn, nonce])).rows[0];
     if (!row?.expiry) return deny('reasoning_window_unavailable');
-    return { triggerRevision: sequence, prePlan: head.workflow_phase === 'reasoning', expiresAt: z.date().parse(row.expiry) };
+    return { triggerRevision: sequence, prePlan: head.workflow_phase === 'reasoning', expiresAt: z.date().parse(row.expiry), ...(claim ? { turn: claim } : {}) };
   }
 
-  reserve(path: GoalPath, sequence: number, window: string, turn: TurnRequest, containerNonce: string, manifestDigest: string) {
+  reserve(path: GoalPath, sequence: number, window: string, turn: TurnRequest, containerNonce: string, manifestDigest: string, claim?: Turn) {
     return this.db.run(this.context, request, async sql => {
-      await this.#requireCurrent(sql, path, sequence, turn.args.grantEpoch);
+      await this.#requireCurrent(sql, path, sequence, turn.args.grantEpoch, true, undefined, claim);
       if (await this.#read(sql, path, sequence, 'prepared', turn.invocation.invocationId)) return deny('reasoning_reconciliation_required');
       const reserved = (await sql.query('SELECT v2.reserve_g2_cli($1) AS allowed', [id.parse(window)])).rows[0]?.allowed;
       if (reserved !== true) return false;
@@ -272,8 +273,8 @@ export class ReasoningStore {
     });
   }
 
-  notice(path: GoalPath, sequence: number, attempt: string, provider: 'codex' | 'claude', code: string, failure?: LaunchFailure) {
-    return new Commands(this.db).recordReasoningNotice(this.context, path, { sequence, attempt, provider, code, ...(failure ? { failure } : {}) });
+  notice(path: GoalPath, sequence: number, attempt: string, provider: 'codex' | 'claude', code: string, failure?: LaunchFailure, recoveryIncident?: string) {
+    return new Commands(this.db).recordReasoningNotice(this.context, path, { sequence, attempt, provider, code, ...(failure ? { failure } : {}), ...(recoveryIncident ? { recoveryIncident } : {}) });
   }
 
   async pendingNoticeGoals(environmentId: string, after: string) {
@@ -300,18 +301,23 @@ export class ReasoningStore {
   }
 
   observe(path: GoalPath, sequence: number, turn: TurnRequest, observation: Observation,
-    manifest: z.infer<typeof Manifest>, search: readonly ScopedEvidence[] = []) {
+    manifest: z.infer<typeof Manifest>, search: readonly ScopedEvidence[] = [], claim?: Turn) {
     const record = Observation.parse(observation);
     return this.db.run(this.context, request, async sql => {
+      await lockGoal(sql, path, 'metadata');
+      await this.#requireHolder(sql, path, sequence, claim?.generation ?? null);
       await this.#writeContent(sql, path, sequence, 'observed', turn.invocation.invocationId, record,
         [turn.args.input, ...turn.args.evidence, ...search], manifest);
       await writeReadback(sql, this.encryption, this.keyId, path, sequence, turn.invocation.invocationId, record);
     });
   }
 
-  retryable(path: GoalPath, sequence: number, turn: TurnRequest) {
-    return this.db.run(this.context, request, sql =>
-      this.#write(sql, path, sequence, 'retryable', turn.invocation.invocationId, {}));
+  retryable(path: GoalPath, sequence: number, turn: TurnRequest, claim?: Turn) {
+    return this.db.run(this.context, request, async sql => {
+      await lockGoal(sql, path, 'metadata');
+      await this.#requireHolder(sql, path, sequence, claim?.generation ?? null);
+      await this.#write(sql, path, sequence, 'retryable', turn.invocation.invocationId, {});
+    });
   }
 
   hasPreparation(path: GoalPath, sequence: number, turn: TurnRequest) {
@@ -333,11 +339,11 @@ export class ReasoningStore {
     });
   }
 
-  checkpoint(checkpoint: Checkpoint, manifest: z.infer<typeof Manifest>): Promise<EvidenceRef> {
+  checkpoint(checkpoint: Checkpoint, manifest: z.infer<typeof Manifest>, claim?: Turn): Promise<EvidenceRef> {
     const record = Checkpoint.parse(checkpoint);
     const ref = checkpointRef(record);
     return this.db.run(this.context, request, async sql => {
-      await this.#requireCurrent(sql, record.path, record.sequence, record.args.grantEpoch);
+      await this.#requireCurrent(sql, record.path, record.sequence, record.args.grantEpoch, true, undefined, claim);
       await this.#writeContent(sql, record.path, record.sequence, 'checkpoint', record.invocation, record,
         [record.args.input, ...record.args.evidence, ...(record.clarification?.search ?? [])], manifest);
       return ref;
@@ -375,6 +381,33 @@ export class ReasoningStore {
     });
   }
 
+  async verifyMissingAttempt(path: GoalPath, turn: TurnRequest) {
+    if (!sameGoal(path, turn.attempt.path)) return deny('reasoning_attempt_unavailable');
+    return this.db.run(this.context, { purpose: 'dispatch', action: 'read' }, async sql => {
+      const head = await lockGoal(sql, path);
+      const held = head.workflow_fenced || head.recovery_readback
+        || (['paused', 'cancelling'].includes(head.workflow_phase ?? '') && !head.admission_open);
+      if (!held || await this.#attemptStart(sql, turn) !== 'missing') return deny('reasoning_attempt_unavailable');
+    });
+  }
+
+  markReconciledAbsence(path: GoalPath, turn: TurnRequest, proof: EvidenceRef) {
+    return this.db.run(this.context, request, async sql => {
+      const head = await lockGoal(sql, path);
+      if (!sameGoal(path, turn.attempt.path) || !(head.workflow_fenced || head.recovery_readback
+          || (['paused', 'cancelling'].includes(head.workflow_phase ?? '') && !head.admission_open))) {
+        return deny('reasoning_attempt_unavailable');
+      }
+      const sequence = turn.intent.expectedRevision;
+      const invocation = turn.invocation.invocationId;
+      const prepared = z.object({ turnDigest: digest }).parse(await this.#read(sql, path, sequence, 'prepared', invocation));
+      if (prepared.turnDigest !== canonicalDigest(turn)) return deny('reasoning_attempt_unavailable');
+      await sql.query(`INSERT INTO v2.reasoning_turns (scope_id,goal_id,sequence,stage,invocation_id,body)
+        VALUES ($1,$2,$3,'retryable',$4,$5) ON CONFLICT DO NOTHING`,
+      [...goalKey(path), sequence, invocation, { proof: EvidenceRefSchema.parse(proof) }]);
+    });
+  }
+
   async #attemptStart(sql: Sql, turn: TurnRequest): Promise<'missing' | 'pending' | 'started'> {
     const { path, logicalActionId, deliveryAttemptId } = turn.attempt;
     const row = (await sql.query(`SELECT started_at IS NOT NULL AS started, invocation_id, body FROM v2.delivery_attempts
@@ -408,17 +441,21 @@ export class ReasoningStore {
   }
 
   async #requireCurrent(sql: Sql, path: GoalPath, sequence: number, grantEpoch?: number, claimed = true,
-    locked?: Awaited<ReturnType<typeof lockGoal>>) {
+    locked?: Awaited<ReturnType<typeof lockGoal>>, claim?: Turn) {
     requireContext(this.context, path.scope, this.context.scopeEpoch);
     const head = locked ?? await lockGoal(sql, path);
-    if (!await reasoningTrigger(sql, path, sequence, head) || (head.workflow_phase === 'executing' && !head.admission_open)
+    const trigger = await reasoningTrigger(sql, path, sequence, head);
+    if (!trigger || (claim && (claim.trigger.sequence !== sequence || claim.trigger.token !== trigger.token)) || (head.workflow_phase === 'executing' && !head.admission_open)
         || (grantEpoch !== undefined && head.scope_epoch !== grantEpoch)) return deny('stale_reasoning_turn');
-    if (claimed) {
-      const row = await sql.query(`SELECT 1 FROM v2.reasoning_segments WHERE scope_id=$1 AND goal_id=$2
-        AND sequence=$3 AND status='running'`, [...goalKey(path), sequence]);
-      if (row.rowCount !== 1) return deny('stale_reasoning_claim');
-    }
+    if (claimed) await this.#requireHolder(sql, path, sequence, claim?.generation ?? null);
     return head;
+  }
+
+  async #requireHolder(sql: Sql, path: GoalPath, sequence: number, generation: number | null) {
+    const row = await sql.query(`SELECT 1 FROM v2.reasoning_segments WHERE scope_id=$1 AND goal_id=$2
+      AND sequence=$3 AND status='running' AND claim_generation IS NOT DISTINCT FROM $4::bigint`,
+    [...goalKey(path), sequence, generation]);
+    if (row.rowCount !== 1) return deny('stale_reasoning_claim');
   }
 
   async #read(sql: Sql, path: GoalPath, sequence: number, stage: Stage, invocation?: string) {

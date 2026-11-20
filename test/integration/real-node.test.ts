@@ -220,7 +220,10 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
       try {
         const order = new GoalOrder(broker, workerContext, gogo, commands);
         const config = { connection, namespace, environmentId, buildId: 'v2-real-node', order, scope: gogo };
-        const control = await createGoalWorker(config);
+        const control = await createGoalWorker({ ...config, notifyWorkflow: event => {
+          t.diagnostic(JSON.stringify({ workflowNotice: event.code, eventId: event.eventId }));
+          return Promise.resolve();
+        } });
         const guarded: typeof reason = input => reason({ ...input, signal: AbortSignal.any([input.signal, watchdog.signal]) });
         if (reason.cancelWaiter) guarded.cancelWaiter = reason.cancelWaiter;
         if (reason.relayNotices) guarded.relayNotices = reason.relayNotices;

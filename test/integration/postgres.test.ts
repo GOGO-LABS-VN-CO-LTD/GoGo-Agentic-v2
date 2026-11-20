@@ -1989,20 +1989,22 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
     await t2.test('R01-a the attest backend dying while its insert waits leaves no attested row', async () => {
       const { target, draft, schedule } = await draftFor('terminated');
-      const holder = await admin.connect();
+      // The attest broker owns the single admin connection; lock holder and observer need their own.
+      const observer = pool('test', undefined, 2);
+      const holder = await observer.connect();
       try {
         await holder.query('BEGIN');
         await holder.query('LOCK TABLE v2.plan_critique_entries IN SHARE ROW EXCLUSIVE MODE');
         const pending = ledger.append(contexts.worker, draft, schedule, attestCritique(contexts.worker, draft, schedule));
         let victim: number | undefined;
         for (let attempt = 0; attempt < 200 && victim === undefined; attempt += 1) {
-          const waiting = await withConnection(admin, sql => sql.query(`SELECT pid FROM pg_stat_activity
+          const waiting = await withConnection(observer, sql => sql.query(`SELECT pid FROM pg_stat_activity
             WHERE wait_event_type = 'Lock' AND query LIKE '%attest_plan_critique%' AND pid <> pg_backend_pid()`));
           victim = waiting.rows[0]?.pid as number | undefined;
           if (victim === undefined) await new Promise(resolve => setTimeout(resolve, 25));
         }
         assert.ok(victim, 'append must be waiting on the critique table lock inside its own transaction');
-        await withConnection(admin, sql => sql.query('SELECT pg_terminate_backend($1)', [victim]));
+        await withConnection(observer, sql => sql.query('SELECT pg_terminate_backend($1)', [victim]));
         await assert.rejects(pending);
       } finally {
         await holder.query('ROLLBACK').catch(() => undefined);

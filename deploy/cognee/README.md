@@ -20,8 +20,8 @@ Verify this allowlist separately from the membership of runner `gogo-brain-real`
 The adapter change supplies `deploy/cognee/run-real.sh`, the resource and
 stop checks, and the real test suite. The driver executes only on a reviewed
 candidate. It uses the control Compose path in `BRAIN_REAL_COMPOSE` and writes
-redacted evidence to `BRAIN_REAL_EVIDENCE_DIR`. Gate 0 itself runs in the
-separate owner window when the owner pauses the CI runner.
+redacted evidence to `BRAIN_REAL_EVIDENCE_DIR`. Gate 0 runs in a separate
+Owner-approved window.
 
 The optional MacBook relay needs its separately reviewed digest and session
 window. This Compose file supplies the internal Mac mini service used by the
@@ -32,3 +32,127 @@ Use the workflow's `cleanup` operation to remove leftovers from the
 cleanup. The real job attempts cleanup before uploading the current
 attempt's TAP, stats, redacted Cognee log, auth posture, pin, and rebuild time.
 All six nonempty files are required for a passing suite.
+
+## Gate 0 · Refs #9
+
+### Cửa sổ đo do Owner duyệt
+
+1. Chốt giờ với Owner và báo trước cho người dùng CI. Ưu tiên **04:15 ICT
+   (21:15 UTC ngày hôm trước)**. Dùng checkout sạch tại SHA đã review trên
+   Mac mini qua `ssh gogo-obs`. Dùng Colima profile và Docker context
+   `colima` mặc định đang chạy, với quyền đọc số liệu trong VM qua
+   `sudo -n`. Cần Python 3.9+ và Docker Compose hỗ trợ
+   `configs.content`. Checkout phải nằm trong đường dẫn Colima đã chia sẻ.
+   Giữ độc quyền tên project `gogo-brain` trong cửa sổ đo và tránh dispatch
+   `brain-real` cùng lúc.
+2. Chuẩn bị sẵn các image Linux ARM64 đúng digest từ `compose.yml`, pin Node
+   trong repo và pin PostgreSQL, Temporal server, Temporal schema tool của
+   integration suite. Kiểm tra model cache volume `gogo-brain_models` có
+   weights GLiNER và ONNX của fastembed bge-small-en-v1.5. Việc đưa image
+   và model vào host là bước riêng đã được Owner duyệt. Gate 0 dùng
+   `--pull=never` và không cài hay tải gì. Không gắn API key, port, relay
+   hoặc Docker socket vào container.
+3. Đo **a** khi cả hai runner đang chạy job CI thông thường và project
+   `gogo-brain` vắng mặt. Giữ mẫu trong khoảng 30 giây. Nếu chưa đủ hai
+   job, đợi lần chồng lấp tự nhiên. Nếu số worker đổi giữa baseline,
+   ghi `BLOCKED` và dùng cửa sổ khác. Lưu ID job và thời gian từ hồ sơ CI
+   để Owner đối chiếu. Gate 0 chỉ đọc tên tiến trình `Runner.Worker`.
+4. Đợi CI xong trước **b–e**. Khi cả hai runner rảnh, **không cần pause
+   runner**. Nếu còn job đang chạy, S‑1 chặn b–e. Để CI chạy hết hoặc
+   dời cửa sổ. Nếu việc giữ lịch thực sự cần pause một runner, báo Owner
+   runner/job cụ thể và hành động cần duyệt. Chỉ Owner thực hiện thao tác
+   runner và xác nhận worker đã rời host trước khi đo. Gate 0 không pause,
+   cancel, stop hoặc restart runner. Job CI xuất hiện trong b–e kích S‑2
+   và Gate 0 dọn project của mình ngay ở lần phát hiện đầu tiên.
+5. Chạy b–e liền nhau từ cùng phiên SSH. **b** đo cold start từ lúc gọi
+   Compose tới `/health` thành công và kiểm tra không credential bị
+   từ chối, sau đó giữ idle khoảng 30 giây. **c** tạo principal và một
+   dataset riêng, upload toàn bộ manifest đã đối chiếu SHA-256 rồi chờ
+   Cognify xác nhận ingest đồng bộ. **d** gửi 100 truy vấn `CHUNKS`
+   tuần tự. **e** lặp workload d khi PostgreSQL và Temporal server cùng
+   chạy với Cognee. e dùng cùng image/phiên bản schema với integration
+   fixture, nhưng đo tải đồng tồn tại thay vì chạy BR-02, BR-07 và BR-10.
+   Các dependency chỉ dùng network nội bộ. Bootstrap ghi principal vào
+   file quyền `0600` trong thư mục riêng quyền `0700` tại
+   `~/.local/state/gogo-brain-gate0/<run-id>/`, ngoài toàn bộ cây evidence.
+   Các lệnh ingest và search đọc credential qua stdin. Teardown xóa file
+   và thư mục riêng, kể cả khi Docker báo lỗi cleanup.
+6. Sau e hoặc khi bị chặn, kiểm tra cleanup và tạo báo cáo. Đối chiếu
+   lịch CI để ghi thời gian bị ảnh hưởng, ID job và điều kiện runner
+   khi ký. Một run bị chặn không được tính là đạt. Giữ bằng chứng và dùng
+   run ID mới nếu Owner duyệt cửa sổ đo mới. Owner ký giới hạn đo được
+   với margin trước khi đặt `BRAIN_REAL_GATE0=approved`.
+
+Thực hiện các lệnh dưới đây **trên mini**, trong checkout ở bước 1.
+Dùng thư mục evidence ngoài checkout, quyền `0700`, tên duy nhất cho run.
+
+```sh
+gate() {
+  deploy/cognee/gate0.sh --run "$gate_run" --host "$gate_host" "$@"
+}
+gate_host="$(hostname -s)"
+gate_run="$HOME/gate0-evidence/$(date -u +%Y%m%dT%H%M%SZ)"
+
+# Khi cả hai runner đang chạy ordinary CI.
+gate phase a
+
+# Sau khi a MEASURED và cả hai runner đã rảnh.
+(
+  set -e
+  trap 'gate cleanup' EXIT
+  gate preflight b
+  gate phase b
+  gate phase c
+  gate phase d
+  gate phase e
+)
+gate report > "$gate_run/report.md"
+```
+
+`preflight` mặc định kiểm tra b và cũng nhận phase cụ thể. Nếu nó chặn
+trước b, ghi nguyên dòng `BLOCKED` vào hồ sơ cửa sổ và giữ báo cáo ở
+trạng thái chưa hoàn tất. Khi run đang sở hữu project, lỗi preflight hoặc
+lỗi trong phase dẫn đến teardown trước khi thử ghi bằng chứng `BLOCKED`.
+Nếu phiên SSH rớt hoặc cleanup lỗi, chạy lại `gate cleanup` với cùng run
+directory trên mini. Cleanup kiểm tra cả label Compose project và label
+run ID ngay trước khi xóa từng container, network và data volume của run.
+Nếu một resource đã biến mất hoặc gặp lỗi, cleanup tiếp tục với các resource
+còn lại. Cuối lượt, cleanup truy vấn lại cả hai label cho từng loại và báo
+resource còn sót hoặc loại chưa xác minh được. Network và data volume có tên
+riêng theo run ID. Volume model ngoài Compose được giữ lại. S‑9 khi SSH không tới được mini do Owner ghi từ phía gọi,
+vì lúc đó tool trên mini chưa khởi chạy.
+
+### Bằng chứng để ký
+
+Mỗi phase ghi JSONL với thời điểm UTC và mẫu 5 giây của `vm_stat`,
+`memory_pressure -Q`, `sysctl vm.swapusage`, `iostat -d`, `docker stats`
+và `free -m` trong guest. Mẫu đầu mỗi phase đặt mốc iostat. Các mẫu sau
+ghi số lượt truyền và MB đọc/ghi của từng ổ đĩa trong khoảng 5 giây.
+Sau readiness, mọi mẫu b–e yêu cầu container Cognee của run đang chạy.
+Peak host RSS là tổng RSS của tiến trình
+macOS, có thể tính lặp trang chia sẻ. Host CPU là tổng `ps %CPU` theo
+đơn vị 100% mỗi core. Cognee RSS là `anon` từ cgroup v2 và CPU lấy từ
+Docker stats. Host bytes written là chênh lệch counter **Bytes (Write)**
+của IOKit giữa mẫu đầu và cuối, gồm tải toàn host và khác với footprint
+Cognee. Footprint cộng image, model cache, data volume, writable layer
+và log Cognee. Mốc tăng swap của b–e là mẫu đầu của b. Báo cáo cũng cho
+thấy chênh lệch swap theo từng phase. Thời gian ingest bao gồm upload
+và Cognify. Cold start kết thúc ở readiness có auth, còn lần tải model
+đầu tiên được tính vào ingest. Giá trị thiếu hoặc không áp dụng để trống.
+
+| Giới hạn hoặc rule | Ngưỡng khởi đầu để Owner ký sau khi đo | Giá trị/margin và quyết định |
+| --- | --- | --- |
+| Cognee CPU, RAM và disk | 2 CPU, 3 GiB RAM, 10 GiB footprint. Docker áp trần CPU/RAM; tool chặn footprint vượt trần khi lấy mẫu. | ___ |
+| S-1 | b–e bắt đầu khi có 0 `Runner.Worker` | ___ |
+| S-2 | Dừng b–e khi phát hiện worker | ___ |
+| S-3 | Host còn ≥ 40 GiB, `/var/lib/docker` trong Colima còn ≥ 8 GiB | ___ |
+| S-4 | Swap host ≤ 512 MiB, tăng ≤ 256 MiB kể từ mốc bắt đầu | ___ |
+| S-5 | `memory_pressure` host báo free ≥ 25% | ___ |
+| S-6 | PSI memory `some avg60` trong Colima ≤ 10 | ___ |
+| S-7 | Ingest ≤ 600 s, từng search ≤ 5 s | ___ |
+| S-8 | Không có Cognee OOM kill | ___ |
+| S-9 | Mini và Colima truy cập được, đủ dữ liệu đo | ___ |
+
+Báo cáo gắn run ID, hostname, SHA và toàn bộ image pin vào các ô
+`MEASURED`. Với swap khoảng 55% của 2 GiB, S‑4 sẽ chặn nếu đo thực tế
+xác nhận mức đó. Dời cửa sổ khi cần và giữ nguyên ngưỡng.

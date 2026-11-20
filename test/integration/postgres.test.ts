@@ -2082,8 +2082,23 @@ void test('PostgreSQL + pgvector persistence and restore', {
         await assert.rejects(withConnection(observer, sql => sql.query(
           'SELECT 1 FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2) FOR UPDATE NOWAIT', [scopeKey(gogo), target.goalId])),
         { code: '55P03' }, 'the Goal row must be locked by the inserting transaction');
-        await withConnection(observer, sql => sql.query('SELECT pg_terminate_backend($1)', [victim]));
-        await assert.rejects(pending);
+        await withConnection(admin, async probe => {
+          const probePid = (await probe.query('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+          const probeResult = Promise.allSettled([probe.query(
+            'SELECT 1 FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2) FOR UPDATE', [scopeKey(gogo), target.goalId])]);
+          try {
+            const [blocked] = await waitFor(`SELECT pg_blocking_pids($1) AS blockers
+              WHERE cardinality(pg_blocking_pids($1)) > 0`, [probePid], 1);
+            assert.ok((blocked!.blockers as number[]).includes(victim), 'the inserting PID must block the Goal row probe');
+            await withConnection(observer, sql => sql.query('SELECT pg_terminate_backend($1)', [victim]));
+            await assert.rejects(pending);
+            const [result] = await probeResult;
+            assert.equal(result.status, 'fulfilled');
+          } finally {
+            await holder.query('SELECT pg_cancel_backend($1)', [probePid]);
+            await probeResult;
+          }
+        });
       } finally {
         await holder.query('ROLLBACK').catch(() => undefined);
         holder.release();
@@ -2146,10 +2161,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
         actorId: g.grantee.actorId, principalId: g.grantee.principalId, resourceKind: g.capability.resource.kind,
         resourceId: g.capability.resource.resourceId, action: g.capability.action, purpose: g.capability.purpose,
         capabilityId: g.capability.capabilityId, policyVersion: g.policyVersion });
-      const call = (entry: object, ownerGrant: object) => attestBroker.run(contexts.gogo, control, async sql => {
+      const call = (entry: object, ownerGrant: object, digest = planDigest(draft)) => attestBroker.run(contexts.gogo, control, async sql => {
         await sql.query('SET LOCAL ROLE v2_provision');
         await sql.query('SELECT v2.attest_plan_critique($1,$2,$3,$4,$5,$6,null,null,$7)', [scopeKey(gogo), target.goalId,
-          draft.path.planId, planDigest(draft), 'owner-choice:g3p-bound', entry, ownerGrant]);
+          draft.path.planId, digest, 'owner-choice:g3p-bound', entry, ownerGrant]);
       });
       const viaOther = { ...choice('owner_debt', 'g3p-bound', 'g3p-other'),
         authorization: { grantId: other.grantId, revision: other.revision, revokeEpoch: other.revokeEpoch } };
@@ -2157,6 +2172,20 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const staleRevision = { ...choice('owner_debt', 'g3p-bound', 'g3p-stale'),
         authorization: { grantId: grant.grantId, revision: grant.revision + 1, revokeEpoch: grant.revokeEpoch } };
       await assert.rejects(call(staleRevision, asJson(grant)), /current_owner_required/);
+      const debt = choice('owner_debt', 'g3p-bound', 'g3p-typed');
+      const ownerGrant = asJson(grant);
+      await assert.rejects(call(debt, ownerGrant, '0'.repeat(64)), /current_owner_required/);
+      const missingId = { revision: grant.revision, revokeEpoch: grant.revokeEpoch };
+      await assert.rejects(call({ ...debt, authorization: missingId }, { ...ownerGrant, grantId: undefined }), /current_owner_required/);
+      const stringRevision = { ...debt.authorization, revision: String(grant.revision) };
+      await assert.rejects(call({ ...debt, authorization: stringRevision }, ownerGrant), /current_owner_required/);
+      await assert.rejects(call({ ...debt, authorization: stringRevision }, { ...ownerGrant, ...stringRevision }), /current_owner_required/);
+      const wrongCapability = direct('g3p-r01-other-approval', contexts.gogo, contexts.gogo, {
+        ...grant.capability, capabilityId: draft.approvalCapabilityId + '-other',
+      });
+      await provision(admin, sql => storeGrant(sql, wrongCapability, contexts.gogo));
+      await assert.rejects(call({ ...debt, authorization: { grantId: wrongCapability.grantId,
+        revision: wrongCapability.revision, revokeEpoch: wrongCapability.revokeEpoch } }, asJson(wrongCapability)), /current_owner_required/);
       assert.equal((await counts(target.goalId)).entries, 2);
       await call(choice('owner_debt', 'g3p-bound', 'g3p-ok'), asJson(grant));
       assert.equal((await counts(target.goalId)).entries, 3);

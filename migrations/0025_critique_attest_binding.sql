@@ -1,6 +1,9 @@
 -- A50-01: an Owner disposition is authorised only by a live approval grant for this exact plan.
 -- Resource kind, resource, action, purpose, grantee and scope are fixed by the function, not taken from
 -- the caller, and the entry must name the grant's exact revision and revoke epoch.
+CREATE POLICY critique_attest_draft_read ON v2.plan_critique_drafts FOR SELECT TO v2_owner
+  USING (v2.owned(scope_id, 'command'));
+
 CREATE OR REPLACE FUNCTION v2.attest_plan_critique(row_scope text, target_goal text, target_plan text, target_digest text,
   target_entry text, entry jsonb, draft jsonb, draft_bytes text, owner_grant jsonb) RETURNS text
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
@@ -9,6 +12,8 @@ DECLARE
   expected text;
   saved jsonb;
   goal_owner record;
+  entry_auth jsonb := entry->'authorization';
+  required_capability text;
 BEGIN
   IF NOT v2.owned(row_scope, 'command') THEN
     RAISE EXCEPTION 'critique_scope_unavailable' USING ERRCODE = '42501';
@@ -39,14 +44,25 @@ BEGIN
         OR owner_grant->>'principalId' IS DISTINCT FROM v2.setting('principal')
         OR entry->'actor'->>'actorId' IS DISTINCT FROM v2.setting('actor')
         OR entry->'actor'->>'principalId' IS DISTINCT FROM v2.setting('principal')
-        OR entry->'authorization'->>'grantId' IS DISTINCT FROM owner_grant->>'grantId'
-        OR entry->'authorization'->>'revision' IS DISTINCT FROM owner_grant->>'revision'
-        OR entry->'authorization'->>'revokeEpoch' IS DISTINCT FROM owner_grant->>'revokeEpoch'
-        OR owner_grant->>'scope' IS DISTINCT FROM row_scope
-        OR NOT COALESCE(v2.control_grant(row_scope, owner_grant->>'grantId', (owner_grant->>'revision')::bigint,
+        OR jsonb_typeof(owner_grant->'grantId') IS DISTINCT FROM 'string'
+        OR jsonb_typeof(owner_grant->'revision') IS DISTINCT FROM 'number'
+        OR jsonb_typeof(owner_grant->'revokeEpoch') IS DISTINCT FROM 'number'
+        OR entry_auth->'grantId' IS DISTINCT FROM owner_grant->'grantId'
+        OR entry_auth->'revision' IS DISTINCT FROM owner_grant->'revision'
+        OR entry_auth->'revokeEpoch' IS DISTINCT FROM owner_grant->'revokeEpoch'
+        OR owner_grant->>'scope' IS DISTINCT FROM row_scope THEN
+      RAISE EXCEPTION 'current_owner_required' USING ERRCODE = '42501';
+    END IF;
+    SELECT body->>'approvalCapabilityId' INTO required_capability FROM v2.plan_critique_drafts
+      WHERE (scope_id, goal_id, plan_id, plan_digest) = (row_scope, target_goal, target_plan, target_digest)
+        AND jsonb_typeof(body->'approvalCapabilityId') = 'string';
+    IF required_capability IS NULL OR required_capability = '' THEN
+      RAISE EXCEPTION 'current_owner_required' USING ERRCODE = '42501';
+    END IF;
+    IF NOT COALESCE(v2.control_grant(row_scope, owner_grant->>'grantId', (owner_grant->>'revision')::bigint,
           (owner_grant->>'revokeEpoch')::bigint, v2.setting('actor'), v2.setting('principal'),
           'approval', target_plan, 'approve', 'command',
-          owner_grant->>'capabilityId', owner_grant->>'policyVersion', target_goal, target_plan, NULL), false) THEN
+          required_capability, owner_grant->>'policyVersion', target_goal, target_plan, NULL), false) THEN
       RAISE EXCEPTION 'current_owner_required' USING ERRCODE = '42501';
     END IF;
   END IF;

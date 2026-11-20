@@ -307,6 +307,9 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
             && args.role === 'supervisor';
           const proposal = advisory ? parsed.advisoryProposal : parsed.proposal;
           let outcome: Outcome = wait(apiResult?.overReserve ? 'budget_exhausted' : 'provider_unavailable');
+          if (failure?.openRouter?.stage === 'parse' && parsed.receipt.completedTurn) {
+            outcome = wait('invalid_reasoning_output');
+          }
           if (!failure && (apiResult || parsed.code === 0) && (advisory || (served?.provider === route.provider && served.model === route.model && served.family === route.family))) {
             try {
               const current = await recheck(execution);

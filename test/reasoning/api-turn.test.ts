@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { providerVerifiedModel } from '../../src/contracts/cli.ts';
+import { CliReceipt, providerVerifiedModel } from '../../src/contracts/cli.ts';
 import type { UsageInvocation } from '../../src/contracts/usage.ts';
 import { openRouterTurn } from '../../src/reasoning/api-turn.ts';
-import { settlement } from '../../src/reasoning/receipt.ts';
+import { hasTerminalReceipt, settlement } from '../../src/reasoning/receipt.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
 import { gogo } from '../contracts/fixtures.ts';
 
 const { provider, model, family } = ROUTES.investigator;
 const requested = { provider, model, family };
+const tokens = { prompt_tokens: 3, completion_tokens: 2 };
 const body = { id: 'provider-event', model, choices: [{ message: { content: '{"kind":"proposal"}' } }],
-  usage: { prompt_tokens: 3, completion_tokens: 2, cost: 0.00001 } };
+  usage: { ...tokens, cost: 0.00001 } };
 const invocation: UsageInvocation = {
   version: 1, invocationId: 'api-invocation', scope: gogo, costCenterId: 'gogo', brainId: null,
   issueId: '10', agentRole: 'investigator', phase: 'plan', traceId: 'test', correlationId: 'test',
@@ -25,12 +26,14 @@ void test('OpenRouter pins the route and records the echoed identity, usage and 
     assert.equal(init?.signal, signal);
     assert.equal(init?.redirect, 'error');
     assert.ok(typeof init?.body === 'string');
-    const request: unknown = JSON.parse(init.body);
+    const request = JSON.parse(init.body) as { usage?: { include?: boolean } };
     assert.partialDeepStrictEqual(request, { model, provider: { only: ['openai'], allow_fallbacks: false,
       require_parameters: true, max_price: { prompt: 5, completion: 30, request: 0, image: 0 } } });
-    return Promise.resolve(Response.json(body));
+    const usage = { ...tokens, ...(request.usage?.include === true && { cost: 0.28 }) };
+    return Promise.resolve(Response.json({ ...body, usage }, { status: 200 }));
   });
   const result = await turn('investigator', 'bounded prompt', signal);
+  assert.equal(result.billedUsd, 0.28);
   assert.deepEqual(result.proposal, { kind: 'proposal' });
   assert.deepEqual(providerVerifiedModel(result.receipt), requested);
   const row = settlement(invocation, result.receipt, true, result.billedUsd);
@@ -38,20 +41,37 @@ void test('OpenRouter pins the route and records the echoed identity, usage and 
   assert.equal(row.providerRequestId, body.id);
   assert.deepEqual(row.units.inputTokens, { status: 'reported', value: 3 });
   assert.equal(row.cost.kind, 'provider_billed');
-  assert.equal(row.cost.amount, '0.00001');
+  assert.equal(row.cost.amount, '0.28');
   assert.equal(providerVerifiedModel({ ...result.receipt, providerRequestId: null }), null);
   assert.equal(providerVerifiedModel({ ...result.receipt, providerRequestId: 'other-event' }), null);
   assert.equal(providerVerifiedModel({ ...row, providerRequestId: null }), null);
   assert.equal(providerVerifiedModel({ ...row, providerRequestId: 'other-event' }), null);
 });
 
-for (const [name, response] of [
-  ['alias echo', () => Response.json({ ...body, model: model + ':alias' })],
-  ['different echo', () => Response.json({ ...body, model: ROUTES.synthesis.model })],
-  ['missing model', () => Response.json({ ...body, model: undefined })],
-  ['null model', () => Response.json({ ...body, model: null })],
-  ['missing id', () => Response.json({ ...body, id: undefined })],
-  ['non-2xx', () => Response.json(body, { status: 429 })],
+for (const [name, usage] of [['cost', tokens], ['usage', undefined]] as const) {
+  void test('OpenRouter retains a terminal receipt when the provider omits ' + name, async () => {
+    const turn = openRouterTurn('stub-key', () => Promise.resolve(Response.json({ ...body, usage })));
+    const result = await turn('investigator', 'bounded prompt', new AbortController().signal);
+    assert.equal(result.billedUsd, undefined);
+    assert.equal(hasTerminalReceipt(result.receipt), true);
+    const row = settlement(invocation, result.receipt, true, result.billedUsd);
+    assert.equal(row.outcome, 'succeeded');
+    assert.deepEqual(row.cost, { kind: 'unknown', reason: 'not_reported' });
+  });
+}
+
+for (const [name, stage, response] of [
+  ['alias echo', 'model_mismatch', () => Response.json({ ...body, model: model + ':alias' })],
+  ['different echo', 'model_mismatch', () => Response.json({ ...body, model: ROUTES.synthesis.model })],
+  ['missing model', 'model_mismatch', () => Response.json({ ...body, model: undefined })],
+  ['null model', 'model_mismatch', () => Response.json({ ...body, model: null })],
+  ['missing id', 'identity', () => Response.json({ ...body, id: undefined })],
+  ['non-2xx', 'http_status', () => new Response('private response body', { status: 429 })],
+  ['invalid JSON', 'parse', () => new Response('private response body')],
+  ['invalid envelope', 'parse', () => Response.json(null)],
+  ['failed stream', 'read', () => new Response(new ReadableStream({
+    start(controller) { controller.error(new Error('stub-key bounded prompt private response body')); },
+  }))],
 ] as const) {
   void test('OpenRouter rejects ' + name, async () => {
     let calls = 0;
@@ -66,6 +86,14 @@ for (const [name, response] of [
     assert.equal(result.proposal, undefined);
     assert.equal(providerVerifiedModel(result.receipt), null);
     const row = settlement(invocation, result.receipt, false, result.billedUsd);
+    const identity = stage === 'model_mismatch' || stage === 'identity';
+    assert.deepEqual(CliReceipt.parse(result.receipt).failure, {
+      class: identity ? 'identity_unverified' : 'cli_error',
+      exitCode: stage === 'model_mismatch' ? 0 : null,
+      stderrTail: '',
+      openRouter: { httpStatus: stage === 'http_status' ? 429 : 200, stage },
+    });
+    assert.deepEqual(row.failure, result.receipt.failure);
     assert.equal(providerVerifiedModel(row), null);
     if (result.receipt.raw.source === 'provider') {
       assert.equal(row.cost.kind, 'provider_billed');
@@ -73,6 +101,28 @@ for (const [name, response] of [
     } else assert.equal(row.outcome, 'lost_response');
   });
 }
+
+void test('OpenRouter records a read failure without an HTTP status when fetch rejects', async () => {
+  const turn = openRouterTurn('stub-key', () => Promise.reject(new Error('stub-key bounded prompt')));
+  const result = await turn('investigator', 'bounded prompt', new AbortController().signal);
+  assert.equal(hasTerminalReceipt(result.receipt), false);
+  assert.deepEqual(result.receipt.failure, {
+    class: 'cli_error', exitCode: null, stderrTail: '', openRouter: { httpStatus: null, stage: 'read' },
+  });
+});
+
+void test('OpenRouter preserves billed cost and terminal usage when proposal JSON is malformed', async () => {
+  const turn = openRouterTurn('stub-key', () => Promise.resolve(Response.json({
+    ...body, choices: [{ message: { content: 'private response body' } }],
+  })));
+  const result = await turn('investigator', 'bounded prompt', new AbortController().signal);
+  assert.equal(result.proposal, undefined);
+  assert.equal(result.billedUsd, body.usage.cost);
+  assert.equal(hasTerminalReceipt(result.receipt), true);
+  assert.deepEqual(result.receipt.failure, {
+    class: 'cli_error', exitCode: 0, stderrTail: '', openRouter: { httpStatus: 200, stage: 'parse' },
+  });
+});
 
 void test('OpenRouter retains the bill and rejects output when billed cost exceeds reserve', async () => {
   const turn = openRouterTurn('stub-key', () => Promise.resolve(Response.json({ ...body,
@@ -82,6 +132,7 @@ void test('OpenRouter retains the bill and rejects output when billed cost excee
   assert.equal(result.overReserve, true);
   assert.equal(result.proposal, undefined);
   const row = settlement(invocation, result.receipt, true, result.billedUsd);
+  assert.deepEqual(row.failure?.openRouter, { httpStatus: 200, stage: 'over_reserve' });
   assert.equal(row.outcome, 'failed');
   assert.equal(row.cost.kind, 'provider_billed');
   assert.equal(row.cost.amount, '1.251');

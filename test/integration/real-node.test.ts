@@ -264,6 +264,8 @@ void test('G3 verified author through real providers, critique, Owner approval a
             knownOpenRouterUsd += result.billedUsd;
             unknownOpenRouterCharges--;
           }
+          const diagnostic = result.receipt.failure?.openRouter;
+          if (diagnostic) t.diagnostic(JSON.stringify({ openRouter: diagnostic }));
           providerStopped = !providerVerifiedModel(result.receipt) || result.overReserve === true;
           return result;
         },

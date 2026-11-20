@@ -5,6 +5,10 @@ const failureClass = z.enum(['auth', 'egress', 'timeout', 'cli_error', 'identity
 const safeTail = z.enum(['', '[redacted]', 'authentication rejected', 'connection failed', 'timed out', 'model rerouted', 'model unavailable']);
 export const LaunchFailure = z.strictObject({
   class: failureClass, exitCode: z.int().min(0).max(255).nullable(), stderrTail: safeTail,
+  openRouter: z.strictObject({
+    httpStatus: z.int().min(100).max(599).nullable(),
+    stage: z.enum(['http_status', 'read', 'parse', 'identity', 'model_mismatch', 'over_reserve']),
+  }).optional(),
 });
 export type LaunchFailure = z.infer<typeof LaunchFailure>;
 

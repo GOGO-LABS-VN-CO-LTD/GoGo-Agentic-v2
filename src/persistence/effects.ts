@@ -83,7 +83,9 @@ export class Effects {
       const authorized = await this.#authorize(sql, context, intent, attempt, boundArgs, state, claim.prior);
       this.#requireClaim(authorized, claim);
       await this.#requirePending(sql, attempt, claim.token, false);
-      return this.#start(sql, attempt, claim.token, invokeTimeoutMs, authorized.expiresAt);
+      const expiresAt = authorized.expiresAt && !authorized.reasoning
+        ? new Date(authorized.expiresAt.getTime() - invokeTimeoutMs) : authorized.expiresAt;
+      return this.#start(sql, attempt, claim.token, invokeTimeoutMs, expiresAt);
     });
     let observation: DispatchObservation = { kind: 'response_lost' };
     try {
@@ -250,6 +252,19 @@ export class Effects {
       return deny('budget_reservation_unavailable');
     }
     const registeredTool = manifest ? ToolManifestSchema.parse(manifest.body) : null;
+    const g3Judge = invocation.agentRole === 'benchmark-judge' || intent.approvedAction.capability.purpose === 'benchmark-judge';
+    let judgeWindowExpiry: Date | null = null;
+    if (g3Judge) {
+      if (invocation.phase !== 'evaluate' || invocation.route !== 'api' || invocation.requested.provider !== 'openrouter') {
+        return deny('invalid_g3_reservation_route');
+      }
+      const g3 = await sql.query(`SELECT v2.lock_g2_window(w.window_id) AS ends_at FROM v2.g3_reservations r JOIN v2.reasoning_windows w
+        USING (scope_id,window_id) WHERE r.scope_id=v2.selected_scope() AND r.invocation_id=$1
+        AND r.micros > 0 AND w.lane='g3' AND clock_timestamp() < w.ends_at
+        AND clock_timestamp() >= w.starts_at`, [invocation.invocationId]);
+      if (!g3.rows[0]?.ends_at) return deny('g3_window_unavailable');
+      judgeWindowExpiry = z.date().parse(g3.rows[0]?.ends_at);
+    }
     const effectFacts = await transactionIO(() => this.resolve(context, intent, args, state.plan,
       { sql, head: state.head, attempt, invocation, manifest: registeredTool }));
     const { budgetAuthorized, reasoning, ...facts } = effectFacts;
@@ -276,7 +291,7 @@ export class Effects {
     }
     const lockedLease = await this.#lockLease(sql, attempt, lease.leaseId);
     if (!await this.#leaseCurrent(sql, lockedLease, lease.epoch)) return deny('stale_lease_or_execution');
-    return { invocation: invocation.invocationId, reasoning, expiresAt: reasoning?.expiresAt ?? null, lease: { leaseId: lease.leaseId, leaseEpoch: lease.epoch } };
+    return { invocation: invocation.invocationId, reasoning, expiresAt: reasoning?.expiresAt ?? judgeWindowExpiry, lease: { leaseId: lease.leaseId, leaseEpoch: lease.epoch } };
   }
 
   #receipt(sql: Sql, attempt: DeliveryAttempt, current: 'dispatched', observation: DispatchObservation,

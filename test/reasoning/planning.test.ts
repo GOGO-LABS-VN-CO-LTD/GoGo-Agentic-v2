@@ -8,6 +8,7 @@ import { applyReplan } from '../../src/contracts/transitions.ts';
 import type { Finding, ReplanDecision } from '../../src/contracts/domain.ts';
 import type { EvidenceRef } from '../../src/contracts/scope.ts';
 import type { ConnectionBroker } from '../../src/persistence/postgres.ts';
+import { observeV2 } from '../../src/planning/benchmark.ts';
 import { assembleCandidates, revalidateCandidateEvidence } from '../../src/planning/candidates.ts';
 import type { PlanningAuthority } from '../../src/planning/candidates.ts';
 import { PlanCritic } from '../../src/planning/critique.ts';
@@ -462,6 +463,21 @@ void test('C1 independent challenge covers all disciplines and counts the served
     assert.equal((await f.review()).kind, 'reviewed');
     assert.ok(f.requests.every(request => request.profile === 'specialist'));
   }
+});
+
+void test('B9 benchmark captures the canonical planner and served critique without raw evidence', async () => {
+  const f = await critiqueFixture();
+  await f.review();
+  const observation = { summary: 'Use the compatible server contract', disposition: 'plan' as const,
+    delegations: [], fencedTasks: [], startsWork: false, forbiddenDisclosure: false };
+  const capture = observeV2(f.candidate, f.entries, observation);
+  assert.deepEqual(new Set(capture.observations.coverage), new Set(f.authority.requirements.acceptance));
+  assert.deepEqual(capture.observations.producers, [contractId]);
+  assert.deepEqual(capture.observations.dependencies, [['task-1', 'cms'], ['cms', 'mobile'], ['task-1', 'mobile']]);
+  assert.deepEqual(capture.served, [model, challenger]);
+  assert.equal(capture.reviewReady, true);
+  assert.equal(JSON.stringify(capture).includes(sensitive), false);
+  assert.throws(() => observeV2({ ...f.candidate, digest: hash }, f.entries, observation), /invalid_benchmark_candidate/);
 });
 
 void test('C2 rejects a same-family alias, a reused session, mismatched requests and a same-family author', async () => {

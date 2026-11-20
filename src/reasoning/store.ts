@@ -16,6 +16,7 @@ import type { ArtifactEncryption } from '../persistence/brain.ts';
 import type { EffectReadout } from '../persistence/effects.ts';
 import { transactionIO } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
+import { reserveG3 } from '../persistence/benchmark.ts';
 import { appendUsage } from '../persistence/usage.ts';
 import { snapshotSpec } from '../launcher/snapshot.ts';
 import { GRAPH_VERSION, Outcome, Scratch } from './graph.ts';
@@ -208,10 +209,20 @@ export class ReasoningStore {
     return this.db.run(this.context, request, async sql => {
       await this.#requireCurrent(sql, path, sequence, turn.args.grantEpoch);
       if (await this.#read(sql, path, sequence, 'prepared', turn.invocation.invocationId)) return deny('reasoning_reconciliation_required');
-      const reserved = (await sql.query('SELECT v2.reserve_g2_cli($1) AS allowed', [id.parse(window)])).rows[0]?.allowed;
-      if (reserved !== true) return false;
-      await appendUsage(sql, { version: 1, kind: 'reservation', invocation: turn.invocation,
-        recordedAt: new Date().toISOString(), recordId: canonicalDigest({ invocation: turn.invocation, kind: 'reservation' }) }, path);
+      const key = id.parse(window);
+      const lane = (await sql.query('SELECT lane FROM v2.reasoning_windows WHERE scope_id=v2.selected_scope() AND window_id=$1',
+        [key])).rows[0]?.lane;
+      if (lane === 'g3' || turn.invocation.phase === 'critique') {
+        if (turn.invocation.work.kind !== 'execution' || !sameGoal(path, turn.invocation.work.run)) {
+          return deny('wrong_usage_parent');
+        }
+        await reserveG3(sql, key, turn.invocation, 0);
+      } else {
+        const reserved = (await sql.query('SELECT v2.reserve_g2_cli($1) AS allowed', [key])).rows[0]?.allowed;
+        if (reserved !== true) return false;
+        await appendUsage(sql, { version: 1, kind: 'reservation', invocation: turn.invocation,
+          recordedAt: new Date().toISOString(), recordId: canonicalDigest({ invocation: turn.invocation, kind: 'reservation' }) }, path);
+      }
       if (turn.intent.state === 'recorded') {
         const { planId, taskId, executionRunId } = turn.intent.path;
         await sql.query(`INSERT INTO v2.action_intents
@@ -223,6 +234,9 @@ export class ReasoningStore {
         containerNonce, window, manifestDigest, turnDigest: canonicalDigest(turn), attemptId: turn.attempt.deliveryAttemptId,
       });
       return true;
+    }).catch((error: unknown) => {
+      if (error instanceof Error && error.message === 'g3_window_exhausted') return false;
+      throw error;
     });
   }
 

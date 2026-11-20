@@ -17,7 +17,8 @@ import type { Brain, Document, Grant, MemoryRecord, Source } from '../../src/con
 import type { GoalPath, Scope } from '../../src/contracts/scope.ts';
 import { ApprovalSchema } from '../../src/contracts/domain.ts';
 import type { DeliveryAttempt, Event, Finding, Goal, PlanVersion, ReplanDecision } from '../../src/contracts/domain.ts';
-import type { UsageLedgerRecord } from '../../src/contracts/usage.ts';
+import type { UsageInvocation, UsageLedgerRecord } from '../../src/contracts/usage.ts';
+import { BenchmarkLedger, reserveG3 } from '../../src/persistence/benchmark.ts';
 import { ConnectionBroker, migrate, migrations, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { Commands, deliverNext, loadPlan, lockGoal, workflowKey } from '../../src/persistence/commands.ts';
@@ -2090,4 +2091,88 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await Promise.all([...active].map(close));
   await g2DatabaseCases(t, pool(), new ConnectionBroker(pool('test', 'app', 4), journal));
 
+  await t.test('V2-010 G3 reserves calls and OpenRouter ceilings together before dispatch', async t => {
+    const database = pool();
+    const application = pool('test', 'app', 2);
+    const broker = new ConnectionBroker(application, journal);
+    const window = 'g3-window-fixture';
+    const key = [scopeKey(gogo), window];
+    await provision(database, async sql => {
+      await sql.query(`INSERT INTO v2.reasoning_windows
+        (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane)
+        VALUES ($1,$2,clock_timestamp(),clock_timestamp()+interval '10 minutes',2,250000,'g3')`, key);
+    });
+    t.after(async () => {
+      await closeWindow(database, gogo, window);
+      await Promise.all([close(application), close(database)]);
+    });
+    const ledger = new BenchmarkLedger(broker, contexts.gogo, window);
+    const evaluation = (invocationId: string): UsageInvocation => ({
+      version: 1, invocationId, scope: gogo, costCenterId: 'g3', brainId: null,
+      work: { kind: 'planning', planningWorkId: 'benchmark-fixture', goalId: null },
+      issueId: '11', agentRole: 'benchmark-judge', phase: 'evaluate', traceId: invocationId,
+      correlationId: invocationId, requested: { provider: 'openrouter', model: 'stub/judge', family: 'stub' },
+      route: 'api', billingAccountId: 'g3-fixture', reservedAt: new Date().toISOString(),
+    });
+    const reservations = await Promise.all([ledger.reserve(evaluation('g3-first')), ledger.reserve(evaluation('g3-second'))]);
+    assert.equal(reservations.filter(Boolean).length, 1);
+    await broker.run(contexts.gogo, control, async sql => {
+      const excluded = await sql.query('SELECT v2.reserve_g2_cli($1) AS allowed', [window]);
+      assert.equal(excluded.rows[0]?.allowed, false);
+      const rollup = await sql.query(`SELECT w.calls,w.reserved_micros,count(r.*)::int AS holds
+        FROM v2.reasoning_windows w JOIN v2.g3_reservations r USING (scope_id,window_id)
+        WHERE w.scope_id=$1 AND w.window_id=$2 GROUP BY w.calls,w.reserved_micros`, key);
+      assert.deepEqual(rollup.rows, [{ calls: 1, reserved_micros: 250000, holds: 1 }]);
+      const retained = await sql.query("SELECT count(*)::int AS count FROM v2.usage_reservations WHERE invocation_id IN ('g3-first','g3-second')");
+      assert.deepEqual(retained.rows, [{ count: 1 }]);
+    });
+    const cli: UsageInvocation = { ...evaluation('g3-critique'), phase: 'critique', route: 'claude_cli',
+      requested: { provider: 'claude', model: 'claude-fable-5-2', family: 'claude' } };
+    assert.equal(await broker.run(contexts.gogo, control, sql => reserveG3(sql, window, cli, 0)), true);
+    await assert.rejects(broker.run(contexts.gogo, control, sql => reserveG3(sql, window,
+      { ...cli, invocationId: 'g3-extra-critique' }, 0)), /g3_window_exhausted/);
+    const seal = canonicalDigest({ holdout: 'fixture' });
+    const runId = randomUUID();
+    const claim = { runId, qualification: { checkpoint: { sealDigest: seal } } };
+    assert.equal(await ledger.claimHoldout(seal, claim), true);
+    assert.equal(await ledger.claimHoldout(seal, { ...claim, runId: randomUUID() }), false);
+    await ledger.saveHoldout({ ...claim, verdict: 'incomplete' });
+    await assert.rejects(ledger.saveHoldout({ ...claim, verdict: 'pass' }), /(?:duplicate key|benchmark_record_claim_missing)/);
+  });
+
+  await t.test('ExportPurposeIsolation revokes one of two grants for the same principal and document', async () => {
+    const owner = contexts.company;
+    const recipient = contexts.gogo;
+    const brainId = 'purpose-isolation';
+    const purposes = ['isolation-revoked', 'isolation-surviving'] as const;
+    const resource = { scope: organization, kind: 'document', resourceId: 'document' } as const;
+    await provision(pool(), async sql => {
+      await sql.query(`UPDATE v2.memberships SET purposes=purposes || $4::v2.id[]
+        WHERE (scope_id,principal_id,actor_id)=($1,$2,$3)`, [scopeKey(gogo), principals.gogo.principalId, principals.gogo.actorId, purposes]);
+      await seedBrain(sql, { version: 1, kind: 'company', scope: organization, brainId,
+        ownerPrincipalId: principals.company.principalId, keyId: 'company-key' }, owner, [recipient]);
+      for (const purpose of purposes) {
+        await storeGrant(sql, direct(purpose, owner, recipient, {
+          version: 1, capabilityId: 'isolation-export', action: 'export', purpose, exportAllowed: true, resource,
+        }), owner);
+      }
+    });
+    const reader = new BrainQueries(new ConnectionBroker(pool('test', 'app'), journal));
+    const deliver = async (purpose: string) => {
+      const callbacks: string[] = [];
+      await reader.export(recipient, purpose, organization, brainId, () => Promise.resolve(true), (document, signal) => {
+        signal.throwIfAborted();
+        callbacks.push(document.documentId);
+        return Promise.resolve();
+      });
+      return callbacks;
+    };
+    const [revoked, surviving] = purposes;
+    assert.deepEqual(await deliver(revoked), ['document']);
+    assert.deepEqual(await deliver(surviving), ['document']);
+    const recovery = new Recovery(pool('test', 'recovery'), journal);
+    await recovery.apply({ kind: 'revoke_grant', scope: organization, targetId: revoked, commandId: 'revoke-isolated-export' });
+    assert.deepEqual(await deliver(revoked), []);
+    assert.deepEqual(await deliver(surviving), ['document']);
+  });
 });

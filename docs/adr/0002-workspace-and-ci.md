@@ -29,11 +29,11 @@ Run `npm run advise:v1-deltas -- /path/to/GoGo-Agentic` at each group gate and b
 
 ## Runner and evidence
 
-Pull requests and pushes to `develop`, `master` and `feature/GOGO-*-v2-*` trigger the `v2` job. It checks out the exact event head and runs the root package in the pinned Linux `node:22.22.2` image through Colima on `gogo-pool` with labels `self-hosted`, `macOS`, `ARM64` and `gogo-shared`. Installation needs registry access in CI. Checkout uses `contents: read` and the job uses `actions: read` for receipt lookup.
+Pull requests and pushes to `develop`, `master` and `feature/GOGO-*-v2-*` trigger the `v2` job. It checks out the exact event head and runs the root package in the pinned Linux `node:22.22.2` image on the Blacksmith runner `blacksmith-4vcpu-ubuntu-2604` (Owner 2026-11-21: V2 CI does not use the Mac mini runners). Installation needs registry access in CI. Checkout uses `contents: read` and the job uses `actions: read` for receipt lookup.
 
 A concurrency key serializes runs for the same candidate SHA. After a completed successful verification step for that exact SHA, subsequent jobs log the original run ID and reuse its receipt. Preserve the verification run and record reuse, cancellation and retry outcomes. Where branch protection is unavailable, verify and record the exact-head job manually.
 
-The V2 timeout and Part A forecast are **PROVISIONAL / OWNER DECISION PENDING**. At G1 DEV records per-SHA durations, tested revision, runner and reasons for canceled, skipped or retried jobs. Track self-hosted occupancy and billed minutes separately. The approved mini cap is two simultaneous jobs total. Book the GOGO-LABS-VN-CO-LTD/GoGo-Agentic#164 readiness regression repetitions on the mini outside CI hours and record the 20 outcomes. Capture the V1 Linux regression in the V1 repository at baseline, after relevant V1/config/compatibility changes, and before final parity. G1 and release acceptance require their own recorded evidence.
+The V2 timeout and Part A forecast are **PROVISIONAL / OWNER DECISION PENDING**. At G1 DEV records per-SHA durations, tested revision, runner and reasons for canceled, skipped or retried jobs. Track billed Blacksmith minutes per job. Book the GOGO-LABS-VN-CO-LTD/GoGo-Agentic#164 readiness regression repetitions on the mini outside CI hours and record the 20 outcomes. Capture the V1 Linux regression in the V1 repository at baseline, after relevant V1/config/compatibility changes, and before final parity. G1 and release acceptance require their own recorded evidence.
 
 ## Dispositions
 

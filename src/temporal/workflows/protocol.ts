@@ -15,6 +15,7 @@ export type Control =
 export const blockReasons = [
   'GOAL_SCHEMA_MISMATCH', 'GOAL_INVALID_INPUT', 'GOAL_AUTHORITY_REVOKED', 'GOAL_UNSUPPORTED_REASONING_HISTORY',
   'GOAL_REASONING_FENCED', 'GOAL_PERMANENT_FAILURE', 'GOAL_RETRY_BUDGET_EXHAUSTED', 'GOAL_WORKFLOW_CANCELLED',
+  'GOAL_ADMISSION_RECONCILIATION_REQUIRED',
 ] as const;
 export const REASONING_RECONCILIATION_REQUIRED = 'GOAL_REASONING_RECONCILIATION_REQUIRED';
 export type BlockReason = typeof blockReasons[number];
@@ -41,6 +42,7 @@ export type Snapshot = {
   blockRecorded?: boolean;
   recoveryThrough?: number;
   reasoningRetry?: RetryProgress;
+  reconciliationPending?: boolean;
   stallPending?: boolean;
   pending: Pending | null;
   wake: number;
@@ -61,6 +63,8 @@ export type ControlActivities = {
   admit: (anchor: Anchor) => Promise<'ok' | 'blocked'>;
   timer: (anchor: Anchor, wait: WaitRef) => Promise<'ok' | 'blocked'>;
   stall: (anchor: Anchor) => Promise<void>;
+  pauseForReconciliation: (anchor: Anchor) => Promise<'ok' | 'blocked'>;
+  readReasoningClaim: (anchor: ReasoningAnchor) => Promise<'running' | 'finished' | 'unclaimed'>;
   block: (ref: GoalRef, block: WorkflowBlock) => Promise<'recorded' | 'fenced'>;
   resumeBlocked: (ref: GoalRef, blockId: string) => Promise<number | null>;
 };
@@ -73,6 +77,7 @@ export const WAKE_SIGNAL = 'goalWake';
 export const RETRY_FENCE_SIGNAL = 'goalRetryFence';
 export const STATE_QUERY = 'goalState';
 export const POLL_MS = 15_000;
+export const RECOVERY_POLL_MS = 30_000;
 
 // Reserve room for the current activity, a wake-up batch, and the rollover.
 export function shouldRollover(events: number, bytes: number): boolean {

@@ -5,12 +5,16 @@ import type { WorkerControl } from '../contracts/lifecycle.ts';
 import type { GoalPath } from '../contracts/scope.ts';
 import type { GoalOrder } from './store.ts';
 import { WorkflowBlockSchema } from '../persistence/commands.ts';
+import type { CheckWorkflowDispatch } from '../persistence/effects.ts';
 import { anchorSchema, ensureEnvelope, goalRefSchema, reasoningAnchorSchema, stepSchema, waitRefSchema } from './wire.ts';
 import { blockReasons, REASONING_RECONCILIATION_REQUIRED } from './workflows/protocol.ts';
 import type { BlockReason, ControlActivities, ReasoningActivities } from './workflows/protocol.ts';
 
 type Outcome = Extract<WorkerControl, { kind: 'reasoned' }>;
-type ReasoningInput = { path: GoalPath; commandId: string; expectedRevision: number; signal: AbortSignal; progress(): void };
+type ReasoningInput = {
+  path: GoalPath; commandId: string; expectedRevision: number; signal: AbortSignal; progress(): void;
+  checkWorkflowDispatch?: CheckWorkflowDispatch;
+};
 export type RunReasoning = ((input: ReasoningInput) => Promise<Outcome | 'queued' | 'rejected'>) & {
   relayNotices?: (environmentId: string, signal: AbortSignal) => Promise<void>;
   cancelWaiter?: (commandId: string) => void;
@@ -21,9 +25,13 @@ const authorityErrors = new Set([
   'grant_unavailable', 'grant_invalid_or_expired', 'invalid_or_stale_scope', 'approval_grant_mismatch',
   'current_owner_approval_required', 'stale_plan_binding', 'stale_reasoning_grant_epoch', 'grant_subject_action_resource_mismatch',
   'workflow_approval_missing', 'workflow_admission_unavailable',
+  'reasoning_outside_approved_plan', 'stale_reasoning_request',
 ]);
 const schemaErrors = new Set(['plan_unavailable', 'plan_digest_mismatch']);
-const invalidInputs = new Set(['invalid_transition', 'missing_reasoning_trigger', 'invalid_reasoning_result', 'workflow_envelope_too_large']);
+const invalidInputs = new Set([
+  'invalid_transition', 'missing_reasoning_trigger', 'invalid_reasoning_result', 'workflow_envelope_too_large',
+  'invalid_reasoning_retry', 'reasoning_checkpoint_was_not_answered', 'reasoning_answer_evidence_unavailable',
+]);
 const uncertainReasoning = new Set(['reasoning_effect_reconciliation_required', 'reasoning_cleanup_requires_reconciliation',
   'reasoning_reconciliation_required']);
 const blockIdSchema = z.uuid();
@@ -72,15 +80,29 @@ export function controlActivities(order: GoalOrder): ControlActivities {
   return {
     poll: input => bounded(() => order.poll(parseInput(anchorSchema, input))),
     commit: input => bounded(() => order.commit(parseInput(stepSchema, input))),
-    admit: input => bounded(() => order.admit(parseInput(anchorSchema, input))),
+    admit: input => bounded(async () => {
+      try {
+        return await order.admit(parseInput(anchorSchema, input));
+      } catch (error) {
+        if (error instanceof Error && error.message === 'reconciliation_required') {
+          throw ApplicationFailure.nonRetryable('Goal admission requires reconciliation', 'GOAL_ADMISSION_RECONCILIATION_REQUIRED');
+        }
+        throw error;
+      }
+    }),
     timer: (input, wait) => bounded(() => order.timer(parseInput(anchorSchema, input), parseInput(waitRefSchema, wait))),
     stall: input => bounded(() => order.stall(parseInput(anchorSchema, input))),
+    pauseForReconciliation: input => bounded(() => order.pauseForReconciliation(parseInput(anchorSchema, input))),
+    readReasoningClaim: input => bounded(() => {
+      parseInput(reasoningAnchorSchema, input);
+      return order.readReasoningClaim(input);
+    }),
     block: (input, block) => bounded(() => order.block(parseInput(goalRefSchema, input), parseInput(WorkflowBlockSchema, block))),
     resumeBlocked: (input, blockId) => bounded(() => order.resumeBlocked(parseInput(goalRefSchema, input), parseInput(blockIdSchema, blockId))),
   };
 }
 
-export function reasoningActivities(order: GoalOrder, run: RunReasoning): ReasoningActivities {
+export function reasoningActivities(order: GoalOrder, run: RunReasoning, checkWorkflowDispatch?: CheckWorkflowDispatch): ReasoningActivities {
   return {
     cancelWaiter: input => bounded(() => {
       const { ref, trigger } = parseInput(reasoningAnchorSchema, input);
@@ -96,6 +118,7 @@ export function reasoningActivities(order: GoalOrder, run: RunReasoning): Reason
         const expectedRevision = (input.trigger ?? input.cursor).sequence;
         const signal = Context.current().cancellationSignal;
         const args = { commandId: `${input.ref.goal}/${expectedRevision}`, expectedRevision, signal,
+          ...(checkWorkflowDispatch ? { checkWorkflowDispatch } : {}),
           progress: () => { heartbeat(); signal.throwIfAborted(); } };
         if (run.prepare) {
           const candidate = await order.candidate(input);

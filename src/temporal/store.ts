@@ -146,6 +146,7 @@ export class GoalOrder {
       await this.commands.ordered(this.worker, candidate, proof);
       return 'ok';
     } catch (error) {
+      if (operation === 'admit' && error instanceof Error && error.message === 'reconciliation_required') throw error;
       if (error instanceof Error && ['workflow_order_required', 'revision_conflict', 'workflow_recovery_required',
         'reconciliation_required', 'goal_wait_not_due', 'stale_goal_wait'].includes(error.message)) return 'blocked';
       throw error;
@@ -155,14 +156,21 @@ export class GoalOrder {
   admit(anchor: Anchor) { return this.#ordered(anchor, 'admit'); }
   timer(anchor: Anchor, wait: WaitRef) { return this.#ordered(anchor, 'timer', waitRefSchema.parse(wait)); }
   async stall(anchor: Anchor) { await this.#ordered(anchor, 'stall'); }
-  block(ref: GoalRef, block: WorkflowBlock): ReturnType<ControlActivities['block']> {
+  pauseForReconciliation(anchor: Anchor) { return this.#ordered(anchor, 'stall'); }
+
+  async block(ref: GoalRef, block: WorkflowBlock): ReturnType<ControlActivities['block']> {
+    // Commit the dispatch hold independently of the audit and Owner outbox write.
+    const held = await this.#run(ref, async (sql, path, head) => {
+      if (head.workflow_lineage && head.workflow_lineage !== ref.lineage) return false;
+      if (head.workflow_block?.id === block.id) return true;
+      if (head.workflow_fenced && (!head.workflow_block || block.reason !== 'GOAL_WORKFLOW_CANCELLED')) return false;
+      await sql.query(`UPDATE v2.goal_heads SET workflow_lineage=$3,workflow_fenced=true,admission_open=false,
+        workflow_block=$4,workflow_resume_sequence=NULL WHERE scope_id=$1 AND goal_id=$2`, [...goalKey(path), ref.lineage, block]);
+      return true;
+    }, () => false, 'metadata');
+    if (!held) return 'fenced';
     return this.#run<'recorded' | 'fenced'>(ref, async (sql, path, head) => {
-      if (head.workflow_lineage && head.workflow_lineage !== ref.lineage) return 'fenced';
-      if (head.workflow_block?.id === block.id) return 'recorded';
-      if (head.workflow_fenced && (!head.workflow_block || block.reason !== 'GOAL_WORKFLOW_CANCELLED')) return 'fenced';
-      if (!head.workflow_lineage) {
-        await sql.query('UPDATE v2.goal_heads SET workflow_lineage=$3 WHERE scope_id=$1 AND goal_id=$2', [...goalKey(path), ref.lineage]);
-      }
+      if (head.workflow_lineage !== ref.lineage || head.workflow_block?.id !== block.id) return 'fenced';
       await this.commands.recordWorkflowBlock(sql, this.worker, path, block, head.revision);
       return 'recorded';
     }, () => 'fenced', 'metadata');
@@ -207,6 +215,17 @@ export class GoalOrder {
       const trigger = anchor.trigger ?? anchor.cursor;
       return (await reasoningTrigger(sql, path, trigger.sequence, head))?.token === trigger.token;
     };
+  }
+
+  readReasoningClaim(input: ReasoningAnchor): ReturnType<ControlActivities['readReasoningClaim']> {
+    const { ref, cursor, trigger } = reasoningAnchorSchema.parse(input);
+    return this.#run<'running' | 'finished' | 'unclaimed'>(ref, async (sql, path, head) => {
+      if (head.workflow_lineage !== ref.lineage) return 'finished';
+      const row = (await sql.query(`SELECT status FROM v2.reasoning_segments
+        WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3`, [...goalKey(path), (trigger ?? cursor).sequence])).rows[0];
+      if (row?.status === 'running') return 'running';
+      return row?.status === 'complete' || row?.status === 'reconciled' ? 'finished' : 'unclaimed';
+    }, () => 'finished', 'metadata');
   }
 
   candidate(input: ReasoningAnchor): Promise<Claim> {

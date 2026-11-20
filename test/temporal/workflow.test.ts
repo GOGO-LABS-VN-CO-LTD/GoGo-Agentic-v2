@@ -12,6 +12,10 @@ const unusedRecovery = {
   block: () => assert.fail('unexpected workflow block'),
   resumeBlocked: () => assert.fail('unexpected resume check'),
 } satisfies Pick<ControlActivities, 'block' | 'resumeBlocked'>;
+const unusedReconciliation = {
+  pauseForReconciliation: () => assert.fail('unexpected reconciliation pause'),
+  readReasoningClaim: () => assert.fail('unexpected reasoning claim read'),
+} satisfies Pick<ControlActivities, 'pauseForReconciliation' | 'readReasoningClaim'>;
 
 void test('Workflow behavior on the pinned Temporal server', {
   skip: process.env.V2_TEMPORAL_UNIT !== '1' ? 'Run on the DEV Docker host with npm run test:temporal:unit' : false,
@@ -51,6 +55,7 @@ void test('Workflow behavior on the pinned Temporal server', {
       const events: Pending['control'][] = [{ kind: 'cancel' }, { kind: 'finish_cancel' }];
       let repaired = false;
       const activities = {
+        ...unusedReconciliation,
         poll: ({ cursor }) => {
           const kind = events[cursor.sequence];
           return Promise.resolve(workflowId() === 'retry-cancel' || !kind ? { kind: 'idle' }
@@ -137,6 +142,7 @@ void test('Workflow behavior on the pinned Temporal server', {
       const push = (control: Pending['control']) => events.push({ kind: 'event', sequence: events.length + 1, fingerprint: token, control });
       push({ kind: 'start_reasoning' });
       const activities = {
+        ...unusedReconciliation,
         poll: ({ cursor }) => Promise.resolve(events[cursor.sequence] ?? { kind: 'idle' }),
         commit: (step: Step) => Promise.resolve({ kind: 'ok', cursor: { sequence: step.pending.sequence, token } }),
         admit: () => Promise.resolve('blocked'),
@@ -182,6 +188,7 @@ void test('Workflow behavior on the pinned Temporal server', {
       ];
       let observed: Parameters<ReasoningActivities['reason']>[0] | undefined;
       const activities = {
+        ...unusedReconciliation,
         poll: ({ cursor }) => {
           const control = events[cursor.sequence];
           return Promise.resolve(control
@@ -226,6 +233,7 @@ void test('Workflow behavior on the pinned Temporal server', {
       for (let i = 0; i < 850; i++) controls.push({ kind: 'other' });
       const commits = new Set<number>();
       const activities = {
+        ...unusedReconciliation,
         poll: ({ cursor }) => {
           const control = controls[cursor.sequence];
           return Promise.resolve(control

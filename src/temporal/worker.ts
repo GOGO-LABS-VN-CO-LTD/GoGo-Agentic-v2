@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { Worker } from '@temporalio/worker';
+import { Client } from '@temporalio/client';
 import type { NativeConnection, WorkerOptions } from '@temporalio/worker';
 import type { Product } from '../contracts/scope.ts';
 import { id } from '../contracts/scope.ts';
@@ -9,6 +10,7 @@ import { withTimeout } from '../persistence/postgres.ts';
 import { controlActivities, reasoningActivities } from './activities.ts';
 import type { RunReasoning } from './activities.ts';
 import { workflowQueues } from './wire.ts';
+import { workflowDispatchCheck } from './ingress.ts';
 
 export const workflowsPath = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? './workflows/goal.ts' : './workflows/goal.js',
   import.meta.url));
@@ -61,7 +63,9 @@ export function createGoalWorker(config: WorkerConfig & Partial<ControlWorkerCon
       },
     }] : [],
     ...common,
-    ...(reasoning ? { activities: reasoningActivities(config.order, reasoning), maxConcurrentActivityTaskExecutions: 1 }
+    ...(reasoning ? { activities: reasoningActivities(config.order, reasoning,
+      workflowDispatchCheck(new Client({ connection: config.connection, namespace: config.namespace }))),
+      maxConcurrentActivityTaskExecutions: 1 }
       : { workflowsPath, activities: controlActivities(config.order), maxConcurrentActivityTaskExecutions: 4 }),
   });
 }

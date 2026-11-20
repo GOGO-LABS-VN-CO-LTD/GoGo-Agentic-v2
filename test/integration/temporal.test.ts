@@ -7,23 +7,26 @@ import { fileURLToPath } from 'node:url';
 import { decodeTimeoutType, TimeoutType } from '@temporalio/common';
 import type { TestContext } from 'node:test';
 import type { GoalPath } from '../../src/contracts/scope.ts';
-import type { Snapshot, Step } from '../../src/temporal/workflows/protocol.ts';
+import type { Anchor, Snapshot, Step } from '../../src/temporal/workflows/protocol.ts';
 import type { WorkflowHandle } from '@temporalio/client';
 import { goalKey, workflowKey } from '../../src/persistence/commands.ts';
+import { Effects } from '../../src/persistence/effects.ts';
 import { postgresPool, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
-import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
+import { controlActivities } from '../../src/temporal/activities.ts';
+import { opaqueWorkflowId, workflowQueues } from '../../src/temporal/wire.ts';
 import { REASONING_RECONCILIATION_REQUIRED, STATE_QUERY, WAKE_SIGNAL, reduce } from '../../src/temporal/workflows/protocol.ts';
-import { gogo, evidence } from '../contracts/fixtures.ts';
+import { gogo, evidence, hash } from '../contracts/fixtures.ts';
 import {
   approvalPath, dependencies, environmentId, fields, fixtureCallback, fixturePlan, goalFor, markers, namespace,
-  ownerContext, pathFor, question, seedFixture, workerContext,
+  ownerContext, pathFor, question, retryScope, seedFixture, workerContext,
 } from './temporal-fixture.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import type { WorkflowNotice } from '../../src/temporal/store.ts';
 import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
 import { buildSchemaTools, buildTemporalServer, buildTopologyPostgres, withTopology } from './temporal-topology.ts';
 import type { TemporalTopology } from './temporal-topology.ts';
+import { openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
 
 for (const [name, build] of [
   ['Temporal server', buildTemporalServer],
@@ -97,13 +100,15 @@ void test('Temporal 1.32.2 and PostgreSQL durable Goal lifecycle', {
 }));
 
 async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool: ConnectionPool) {
-  const [{ Client }, { NativeConnection, Runtime, Worker }, { GoalIngress }, { createGoalWorker, workflowsPath }] = await Promise.all([
+  const [{ Client }, { NativeConnection, Runtime, Worker }, { GoalIngress, listParkedGoalWorkflows, workflowDispatchCheck },
+    { createGoalWorker, workflowsPath }] = await Promise.all([
     import('@temporalio/client'), import('@temporalio/worker'), import('../../src/temporal/ingress.ts'),
     import('../../src/temporal/worker.ts'),
   ]);
   const { admin, app } = topology;
   await seedFixture(admin);
   const { broker, commands } = dependencies(pool);
+  const retryBindings = await seedReasoningScope(admin, retryScope);
   let endpoint = topology.first;
   let client = new Client({ connection: endpoint.connection, namespace });
   let ingress = new GoalIngress(broker, commands, client, environmentId);
@@ -124,6 +129,8 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
       WHERE scope_id=$1 AND goal_id=$2`, [...goalKey(path)])).rows[0]);
   const process = (subtest: TestContext, buildId: string, mode?: string) =>
     startProcess(subtest, endpoint.address, app, buildId, mode);
+  const noticesFor = (path: GoalPath) => withConnection(admin, async sql => (await sql.query(`SELECT event_id,delivered_at
+    FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND delivery_channel='workflow-notice'`, [...goalKey(path)])).rows);
 
   const waitPath = pathFor('restart-wait');
   await t.test('Process kill preserves same Goal and Owner wait, duplicate delivery and compatible replay', async st => {
@@ -218,6 +225,191 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     await handle(path).result();
     assert.deepEqual((await claim()).rows, [{ status: 'reconciled' }]);
     await worker.kill('SIGTERM');
+  });
+
+  await t.test('R48-01 refused admission parks once, notifies the Owner and waits for a recorded disposition', async st => {
+    let disposition = false;
+    let checks = 0;
+    const fixture = await reasoningFixture(admin, broker, retryBindings, 'admission-reconcile', {
+      approved: true, reconcileAdmission: () => { checks++; return Promise.resolve(disposition); },
+    });
+    const { path } = fixture;
+    const connection = await NativeConnection.connect({ address: endpoint.address });
+    try {
+      const recoveredIngress = new GoalIngress(broker, fixture.commands, client, environmentId);
+      const submit = (command: object) => recoveredIngress.submit(fixture.ownerContext, command);
+      const delivered: WorkflowNotice[] = [];
+      const worker = await createGoalWorker({ connection, namespace, environmentId, scope: retryScope,
+        buildId: 'fixture-retry-admission', order: fixture.order,
+        notifyWorkflow: notice => { delivered.push(notice); return Promise.resolve(); } });
+      await worker.runUntil(async () => {
+        await submit(fixture.create);
+        await submit(fixture.publish);
+        // Set the same durable bit a stop or a material replan leaves behind.
+        await withConnection(admin, sql => sql.query(`UPDATE v2.goal_heads SET workflow_needs_reconciliation=true
+          WHERE scope_id=$1 AND goal_id=$2`, fixture.keys));
+        await submit(fixture.approve);
+        const run = handle(path);
+        const blocked = await stateAt(run, state => state.blockRecorded === true);
+        const status = await recoveredIngress.status(fixture.ownerContext, path);
+        const reason = 'GOAL_ADMISSION_RECONCILIATION_REQUIRED';
+        assert.equal(blocked.blocked?.reason, reason);
+        assert.equal(blocked.admission, false);
+        assert.equal(status.admissionOpen, false);
+        await eventually(st.signal, 'admission notice ACK', async () => {
+          const rows = await noticesFor(path);
+          return rows[0]?.delivered_at ? rows[0] : null;
+        });
+        assert.deepEqual(delivered.map(notice => notice.code), [reason]);
+        const resume = { ...fields(path, 'resume-admission', status.commandRevision), kind: 'goal_control',
+          control: { kind: 'resume_blocked', blockId: blocked.blocked?.id, evidence } };
+        await assert.rejects(submit({ ...resume, control: { ...resume.control, evidence: question } }), /reconciliation_required/);
+        disposition = true;
+        assert.equal(checks, 1);
+        assert.equal((await run.query<Snapshot>(STATE_QUERY)).fence, true);
+        const resumed = await submit(resume);
+        await stateAt(run, state => state.phase === 'executing' && state.cursor.sequence > resumed.event.sequence);
+        assert.equal((await recoveredIngress.status(fixture.ownerContext, path)).admissionOpen, true);
+        assert.equal(checks, 2);
+        assert.equal((await noticesFor(path)).length, 1);
+        await run.terminate();
+      });
+    } finally { await connection.close(); }
+  });
+
+  await t.test('R48-02 a worker killed after durable start leaves the claim and reservation for readback', async st => {
+    const fixture = await reasoningFixture(admin, broker, retryBindings, 'reasoning-queue-offline');
+    const { path, workerContext, store, window, sequence } = fixture;
+    await openWindow(admin, retryScope, window);
+    await fixture.execute(fixture.create);
+    const turn = await fixture.bindTurn();
+    const worker = process(st, 'fixture-reasoning-only', 'reasoning-only');
+    await worker.wait('ready');
+    const connection = await NativeConnection.connect({ address: endpoint.address });
+    try {
+      const controls = await Worker.create({ connection, namespace, workflowsPath,
+        taskQueue: workflowQueues(environmentId, retryScope).control,
+        activities: controlActivities(fixture.order),
+        interceptors: { workflowModules: [fileURLToPath(new URL('./fixtures/reasoning-timeout.ts', import.meta.url))] } });
+      const testIngress = new GoalIngress(broker, fixture.commands, client, environmentId);
+      await controls.runUntil(async () => {
+        await testIngress.submit(fixture.ownerContext, fixture.start);
+        await worker.wait('reasoning');
+        const nonce = 'fixture-nonce';
+        assert.equal(await store.reserve(path, sequence, window, turn, nonce, hash), true);
+        const effects = new Effects(broker, async (...args) => ({
+          ...await fixture.resolve(...args),
+          reasoning: await store.authorizeStart(path, sequence, window, turn, hash, nonce, args[4]),
+        }), () => Promise.resolve({ effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash }));
+        // Kill the held Activity from the invocation callback, after #43 commits started_at.
+        assert.equal(await effects.dispatch(workerContext, turn.intent, turn.attempt, turn.args, async () => {
+          assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: [] });
+          await worker.kill('SIGKILL');
+          return { kind: 'response_lost' };
+        }), 'unknown');
+        const run = handle(path);
+        const paused = await stateAt(run, state => state.phase === 'paused' || state.fence);
+        assert.equal(paused.phase, 'paused');
+        assert.equal(paused.fence, false);
+        assert.equal(paused.blocked, undefined);
+        const history = await run.fetchHistory();
+        assert.equal(history.events?.filter(event => event.activityTaskScheduledEventAttributes?.activityType?.name === 'reason').length,
+          transitionRetry.attempts);
+        assert.equal(worker.messages.filter(event => event === 'reasoning').length, 1);
+        const claim = await withConnection(admin, sql => sql.query(`SELECT status FROM v2.reasoning_segments
+          WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3`, [...fixture.keys, sequence]));
+        assert.deepEqual(claim.rows, [{ status: 'running' }]);
+        const ledger = await withConnection(admin, sql => sql.query(`SELECT kind FROM v2.usage_ledger
+          WHERE scope_id=$1 AND invocation_id=$2`, [fixture.keys[0], turn.invocation.invocationId]));
+        assert.deepEqual(ledger.rows, [{ kind: 'reservation' }]);
+        assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: ['unknown'] });
+        const status = await testIngress.status(fixture.ownerContext, path);
+        await assert.rejects(testIngress.submit(fixture.ownerContext, { ...fields(path, 'unsafe-resume', status.commandRevision),
+          kind: 'goal_control', control: { kind: 'resume', evidence: question } }), /reconciliation_required/);
+        assert.equal((await noticesFor(path)).length, 0);
+        // The synthetic invocation made no remote write. Reconcile before freeing the global claim for later cases.
+        await effects.reconcile(workerContext, turn.attempt, () => Promise.resolve({ kind: 'proven_absence', receipt: evidence }));
+        const cancelled = await testIngress.submit(fixture.ownerContext, { ...fields(path, 'cancel', status.commandRevision),
+          kind: 'goal_control', control: { kind: 'cancel', confirmed: true, reason: evidence } });
+        await stateAt(run, state => state.phase === 'cancelling');
+        await testIngress.submit(fixture.ownerContext, { ...fields(path, 'finish-cancel', cancelled.event.sequence),
+          kind: 'goal_control', control: { kind: 'finish_cancel', evidence } });
+        await run.result();
+      });
+    } finally { await connection.close(); }
+  });
+
+  await t.test('R48-03 notice write exhaustion holds an executing Goal and recovers without an incident signal', async st => {
+    const fixture = await reasoningFixture(admin, broker, retryBindings, 'fence-storage-recovery', { approved: true });
+    const { path } = fixture;
+    let failPoll = false;
+    let failNotice = true;
+    let attempts = 0;
+    const record = fixture.commands.recordWorkflowBlock.bind(fixture.commands);
+    st.mock.method(fixture.commands, 'recordWorkflowBlock', (...args: Parameters<typeof record>) => {
+      attempts++;
+      if (failNotice) throw Object.assign(new Error('fixture notice storage outage'), { code: '08006' });
+      return record(...args);
+    });
+    class FaultyOrder extends GoalOrder {
+      override poll(input: Anchor): ReturnType<GoalOrder['poll']> {
+        if (failPoll && input.ref.goal === workflowKey(environmentId, path)) {
+          throw new Error('unsupported_reasoning_history');
+        }
+        return super.poll(input);
+      }
+    }
+    const order = new FaultyOrder(broker, fixture.workerContext, retryScope, fixture.commands);
+    const deliveries: WorkflowNotice[] = [];
+    const connection = await NativeConnection.connect({ address: endpoint.address });
+    try {
+      const worker = await createGoalWorker({ connection, namespace, environmentId, scope: retryScope,
+        buildId: 'fixture-retry-fence', order, notifyWorkflow: notice => { deliveries.push(notice); return Promise.resolve(); } });
+      const testIngress = new GoalIngress(broker, fixture.commands, client, environmentId);
+      await worker.runUntil(async () => {
+        for (const command of [fixture.create, fixture.publish, fixture.approve]) await testIngress.submit(fixture.ownerContext, command);
+        const run = handle(path);
+        const executing = await stateAt(run, state => state.phase === 'executing');
+        const ref = { goal: executing.goal, lineage: executing.lineage ?? assert.fail('missing lineage') };
+        assert.equal((await inspectHead(path))?.admission_open, true);
+        const turn = await fixture.bindTurn();
+        failPoll = true;
+        await run.signal(WAKE_SIGNAL, executing.wake + 1);
+        await eventually(st.signal, 'last fence write attempt', () => Promise.resolve(
+          attempts === transitionRetry.attempts * 3 ? true : null));
+        assert.partialDeepStrictEqual(await inspectHead(path), { admission_open: false, workflow_fenced: true });
+        const parked = await eventually(st.signal, 'unrecorded fence in operator listing', async () => {
+          for await (const entry of listParkedGoalWorkflows(client, environmentId, retryScope)) {
+            if (entry.kind === 'parked' && entry.workflowId === run.workflowId) return entry;
+          }
+          return null;
+        });
+        assert.equal(await workflowDispatchCheck(client)(ref), false);
+        const effects = new Effects(broker, () => assert.fail('dispatch reached the resolver while parked'),
+          () => assert.fail('dispatch reached plan authority while parked'));
+        await assert.rejects(effects.dispatch(fixture.workerContext, turn.intent, turn.attempt, turn.args,
+          () => assert.fail('dispatch started an effect while parked')), /workflow_recovery_required/);
+        assert.deepEqual(await noticesFor(path), []);
+        const { commandRevision } = await testIngress.status(fixture.ownerContext, path);
+        await assert.rejects(testIngress.submit(fixture.ownerContext, { ...fields(path, 'premature-resume', commandRevision),
+          kind: 'goal_control', control: { kind: 'resume_blocked', blockId: parked.block.id, evidence } }), /workflow_block_mismatch/);
+        failPoll = false;
+        failNotice = false;
+        const recorded = await stateAt(run, state => state.blockRecorded === true);
+        assert.deepEqual(recorded.blocked, parked.block);
+        const notice = await eventually(st.signal, 'recovered notice ACK', async () => {
+          const rows = await noticesFor(path);
+          assert.equal(rows.length, 1);
+          return rows[0]?.delivered_at ? rows[0] : null;
+        });
+        assert.deepEqual(deliveries.map(({ eventId, code }) => [eventId, code]), [[notice.event_id, parked.block.reason]]);
+        assert.equal(attempts, transitionRetry.attempts * 3 + 1);
+        for await (const entry of listParkedGoalWorkflows(client, environmentId, retryScope)) {
+          assert.notEqual(entry.workflowId, run.workflowId);
+        }
+        await run.terminate();
+      });
+    } finally { await connection.close(); }
   });
 
   await t.test('V2-R01 permanent and exhausted commits fence, notify and preserve ingress for ordered Owner resume', async st => {

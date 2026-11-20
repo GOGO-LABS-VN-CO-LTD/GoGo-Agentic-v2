@@ -193,11 +193,12 @@ export class Commands {
     });
   }
 
-  // Called under the Goal lock by GoalOrder. The fence and its notice commit together.
+  // Called under the Goal lock by GoalOrder after the dispatch hold commits.
   async recordWorkflowBlock(sql: Sql, context: TenantContext, path: GoalPath, block: WorkflowBlock, revision: number) {
     requireContext(context, path.scope, context.scopeEpoch);
     if (context.channel !== 'worker') return deny('workflow_worker_required');
     const key = canonicalDigest({ path, block });
+    if (await workflowBlockRecorded(sql, path, block)) return;
     await this.#execute(sql, context, { kind: 'workflow_block', block, path, commandId: key, eventId: key,
       correlationId: key, expectedRevision: revision });
   }
@@ -425,7 +426,8 @@ export class Commands {
         }
         if (control.kind === 'resume_blocked') {
           if (!head.workflow_fenced || head.workflow_block?.id !== control.blockId
-              || head.workflow_block.reason === 'GOAL_WORKFLOW_CANCELLED' || head.workflow_resume_sequence != null) {
+              || head.workflow_block.reason === 'GOAL_WORKFLOW_CANCELLED' || head.workflow_resume_sequence != null
+              || !await workflowBlockRecorded(sql, command.path, head.workflow_block)) {
             return deny('workflow_block_mismatch');
           }
           const reconcile = this.authority?.reconcileLifecycle?.bind(this.authority);
@@ -489,6 +491,12 @@ export class Commands {
         return { ...state, kind: 'usage', reference: reference(command.record.recordId, command.record) };
     }
   }
+}
+
+async function workflowBlockRecorded(sql: Sql, path: GoalPath, block: WorkflowBlock): Promise<boolean> {
+  const result = await sql.query(`SELECT 1 FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND event_id=$3
+    AND delivery_channel='workflow-notice'`, [...goalKey(path), canonicalDigest({ path, block })]);
+  return result.rowCount === 1;
 }
 
 // A turn retains its trigger while usage, checkpoint metadata and ordered answer

@@ -17,6 +17,7 @@ import { transactionIO, withTimeout } from './postgres.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
 import { assertControlGrant, databaseTime, goalKey, loadPlan, lockGoal, reasoningTrigger, resolvePlanAuthority } from './commands.ts';
 import type { PlanState, ResolvePlanDigests } from './commands.ts';
+import type { GoalRef } from '../temporal/workflows/protocol.ts';
 
 type Observation = Exclude<z.infer<typeof RemoteObservationSchema>, { kind: 'dispatch' }>;
 type DispatchObservation = Extract<Observation, { kind: 'single_match' | 'response_lost' }>;
@@ -37,10 +38,11 @@ export type EffectReadout = {
 // The resolver runs inside each #43 authority check with the Goal and denial gate locked.
 export type ResolveEffect = (context: TenantContext, intent: ActionIntent, args: unknown, state: PlanState,
   readout: EffectReadout) => Promise<EffectFacts>;
+export type CheckWorkflowDispatch = (ref: GoalRef) => Promise<boolean>;
 
 export class Effects {
   constructor(private readonly broker: ConnectionBroker, private readonly resolve: ResolveEffect,
-    private readonly resolvePlanDigests: ResolvePlanDigests) {}
+    private readonly resolvePlanDigests: ResolvePlanDigests, private readonly checkWorkflowDispatch?: CheckWorkflowDispatch) {}
 
   async dispatch(context: TenantContext, requested: ActionIntent, attemptInput: DeliveryAttempt, args: unknown,
     invoke: (attempt: DeliveryAttempt, token: EffectFenceToken, signal: AbortSignal) => Promise<DispatchObservation>,
@@ -83,6 +85,13 @@ export class Effects {
       const authorized = await this.#authorize(sql, context, intent, attempt, boundArgs, state, claim.prior);
       this.#requireClaim(authorized, claim);
       await this.#requirePending(sql, attempt, claim.token, false);
+      const { workflow_phase, workflow_lineage, workflow_key } = state.head;
+      if (workflow_phase === 'executing' && workflow_lineage) {
+        const check = this.checkWorkflowDispatch;
+        if (!workflow_key || !check || !await transactionIO(() => check({ goal: workflow_key, lineage: workflow_lineage }))) {
+          return deny('workflow_recovery_required');
+        }
+      }
       return this.#start(sql, attempt, claim.token, invokeTimeoutMs, authorized.expiresAt);
     });
     let observation: DispatchObservation = { kind: 'response_lost' };

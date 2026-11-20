@@ -2,8 +2,8 @@ import {
   ActivityFailure, ApplicationFailure, CancellationScope, condition, continueAsNew, defineQuery, defineSignal, isCancellation, log, patched,
   proxyActivities, setHandler, uuid4, workflowInfo,
 } from '@temporalio/workflow';
-import { POLL_MS, REASONING_RECONCILIATION_REQUIRED, reduce, RETRY_FENCE_SIGNAL, shouldRollover, STATE_QUERY, terminal, WAKE_SIGNAL } from './protocol.ts';
-import type { Anchor, BlockReason, ControlActivities, ReasoningActivities, Snapshot, WorkflowBlock } from './protocol.ts';
+import { POLL_MS, REASONING_RECONCILIATION_REQUIRED, RECOVERY_POLL_MS, reduce, RETRY_FENCE_SIGNAL, shouldRollover, STATE_QUERY, terminal, WAKE_SIGNAL } from './protocol.ts';
+import type { Anchor, BlockReason, ControlActivities, ReasoningActivities, ReasoningAnchor, Snapshot, WorkflowBlock } from './protocol.ts';
 import { retryTransition, TransitionBlocked } from './retry.ts';
 
 export const goalWake = defineSignal<[number]>(WAKE_SIGNAL);
@@ -11,7 +11,7 @@ export const goalRetryFence = defineSignal<[string]>(RETRY_FENCE_SIGNAL);
 export const goalState = defineQuery<Snapshot>(STATE_QUERY);
 
 type Start = { goal: string; reasoningQueue: string; continuation?: Snapshot };
-type ReasoningWork = { scope: CancellationScope; done: boolean; stalled: boolean; failure?: TransitionBlocked };
+type ReasoningWork = { scope: CancellationScope; done: boolean; stalled: boolean; failure?: TransitionBlocked; input: ReasoningAnchor };
 
 export async function goalWorkflow(start: Start): Promise<void> {
   const state: Snapshot = start.continuation ?? {
@@ -36,6 +36,7 @@ export async function goalWorkflow(start: Start): Promise<void> {
   });
   let work: ReasoningWork | undefined;
   let nextReasoningAt = 0;
+  let nextReconciliationAt = 0;
   let repairWake = 0;
   setHandler(goalState, () => state.fence ? { ...state, admission: false } : state);
   setHandler(goalWake, (sequence: number) => {
@@ -60,15 +61,19 @@ export async function goalWorkflow(start: Start): Promise<void> {
     while (!state.blockRecorded) {
       const observedRepair = repairWake;
       try {
-        if (await retryTransition('fence', () => control.block(ref, block)) === 'fenced') return false;
+        if (await retryTransition('fence', () => control.block(ref, block)) === 'fenced') return 'fenced';
         state.blockRecorded = true;
       } catch (error) {
         if (!(error instanceof TransitionBlocked)) throw error;
         log.error('Goal fence could not be persisted', { blockId: block.id, reason: error.reason });
+        if (patched('v2-goal-fence-recovery-timer')) {
+          await condition(() => repairWake !== observedRepair, RECOVERY_POLL_MS);
+          return 'retry';
+        }
         await condition(() => repairWake !== observedRepair);
       }
     }
-    return true;
+    return 'recorded';
   };
   const cleanupWaiter = async () => {
     const trigger = state.reasoningTrigger;
@@ -94,10 +99,14 @@ export async function goalWorkflow(start: Start): Promise<void> {
     }
     try {
       if (scope.consideredCancelled) await scope.cancelRequested;
+      const reconciliationDelay = nextReconciliationAt - Date.now();
+      if (reconciliationDelay > 0) await condition(() => false, reconciliationDelay);
       const block = state.blocked;
       if (block) {
         if (!state.blockRecorded) {
-          if (!await persistBlock(block)) {
+          const persisted = await persistBlock(block);
+          if (persisted === 'retry') continue;
+          if (persisted === 'fenced') {
             state.blocked = null;
             continue;
           }
@@ -152,7 +161,7 @@ export async function goalWorkflow(start: Start): Promise<void> {
         }
         if (kind === 'stop' || kind === 'cancel' || kind === 'stall' || kind === 'material_replan' || kind === 'reject') {
           stopWork();
-          await cleanupWaiter();
+          if (kind !== 'stall' || !state.reconciliationPending) await cleanupWaiter();
         }
         if (!next.reasoning) next.reasoningTrigger = null;
         else if (kind === 'start_reasoning' || kind === 'start_approved_reasoning'
@@ -161,13 +170,33 @@ export async function goalWorkflow(start: Start): Promise<void> {
           stopWork();
           delete next.reasoningRetry;
           delete state.reasoningRetry;
+          delete next.reconciliationPending;
+          delete state.reconciliationPending;
           next.stallPending = false;
         }
         Object.assign(state, next, { cursor: result.cursor, pending: null });
         if (result.cursor.sequence >= (state.recoveryThrough ?? Infinity)) delete state.recoveryThrough;
         continue;
       }
-      if (work?.done && work.failure) throw work.failure;
+      if (work?.done && work.failure) {
+        const { failure, input } = work;
+        if (failure.reason !== 'GOAL_RETRY_BUDGET_EXHAUSTED' || !patched('v2-goal-read-exhausted-claim')) throw failure;
+        const claim = await retryTransition('readReasoningClaim', () => control.readReasoningClaim(input));
+        if (claim === 'unclaimed') {
+          delete state.reasoningRetry;
+          throw failure;
+        }
+        if (claim === 'running') state.reconciliationPending = true;
+        delete state.reasoningRetry;
+        stopWork();
+        continue;
+      }
+      if (state.reconciliationPending) {
+        if (await retryTransition('pauseForReconciliation', () => control.pauseForReconciliation(anchor())) === 'blocked') {
+          await condition(() => state.wake !== observedWake, POLL_MS);
+        }
+        continue;
+      }
       if (state.admission) {
         if (await retryTransition('admit', () => control.admit(anchor())) === 'ok') continue;
       }
@@ -181,8 +210,9 @@ export async function goalWorkflow(start: Start): Promise<void> {
         continue;
       }
       if (state.reasoning && !state.admission && !work && Date.now() >= nextReasoningAt) {
-        const current: ReasoningWork = { scope: new CancellationScope(), done: false, stalled: false };
         const trigger = state.reasoningTrigger;
+        const current: ReasoningWork = { scope: new CancellationScope(), done: false, stalled: false,
+          input: trigger ? { ...anchor(), trigger } : anchor() };
         const progress = state.reasoningRetry ??= { failures: 0, retryAt: 0 };
         work = current;
         void current.scope.run(() => retryTransition('reason', async () => {
@@ -213,13 +243,19 @@ export async function goalWorkflow(start: Start): Promise<void> {
       await condition(() => state.wake !== observedWake || work?.done === true, Math.min(POLL_MS, remaining));
     } catch (error) {
       if (error instanceof TransitionBlocked) {
+        if (state.reconciliationPending || (state.reasoningRetry?.reason === 'GOAL_RETRY_BUDGET_EXHAUSTED'
+            && patched('v2-goal-recover-claim-read'))) {
+          log.error('Goal reasoning reconciliation is waiting for the control store', { reason: error.reason });
+          nextReconciliationAt = Date.now() + RECOVERY_POLL_MS;
+          continue;
+        }
         beginBlock(error.reason);
         continue;
       }
       if (!isCancellation(error)) throw error;
       const block = beginBlock('GOAL_WORKFLOW_CANCELLED');
       await CancellationScope.nonCancellable(async () => {
-        await persistBlock(block);
+        while (await persistBlock(block) === 'retry') { /* Retry on the recovery timer during cancellation. */ }
         await cleanupBlockedWaiter();
       });
       throw error;

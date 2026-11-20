@@ -1,4 +1,4 @@
-import { WorkflowExecutionAlreadyStartedError } from '@temporalio/client';
+import { WorkflowClient, WorkflowExecutionAlreadyStartedError } from '@temporalio/client';
 import type { Client } from '@temporalio/client';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
@@ -6,13 +6,39 @@ import type { GoalPath, Product } from '../contracts/scope.ts';
 import { id } from '../contracts/scope.ts';
 import { CommandSchema, goalKey, lockGoal } from '../persistence/commands.ts';
 import type { Commands } from '../persistence/commands.ts';
+import type { CheckWorkflowDispatch } from '../persistence/effects.ts';
 import { scopeKey } from '../persistence/postgres.ts';
 import type { ConnectionBroker } from '../persistence/postgres.ts';
 import { bindGoal } from './store.ts';
 import { ensureEnvelope, opaqueWorkflowId, workflowQueues } from './wire.ts';
-import { WAKE_SIGNAL, WORKFLOW_TYPE } from './workflows/protocol.ts';
+import { STATE_QUERY, WAKE_SIGNAL, WORKFLOW_TYPE } from './workflows/protocol.ts';
+import type { Snapshot } from './workflows/protocol.ts';
 
 const access = { purpose: 'command', action: 'read' } as const;
+
+export function workflowDispatchCheck(client: Client): CheckWorkflowDispatch {
+  const workflows = new WorkflowClient({ ...client.workflow.options, connection: client.connection,
+    queryRejectCondition: 'NOT_OPEN' });
+  return async ref => {
+    const state = await client.connection.withDeadline(Date.now() + 2_000, () =>
+      workflows.getHandle(opaqueWorkflowId(ref.goal)).query<Snapshot>(STATE_QUERY)).catch(() => null);
+    return state?.goal === ref.goal && state.lineage === ref.lineage && state.phase === 'executing' && !state.fence && !state.admission
+      && !state.reconciliationPending && !state.reasoningRetry?.reason;
+  };
+}
+
+// For trusted Temporal operators. Visibility locates runs even during an application DB outage.
+export async function* listParkedGoalWorkflows(client: Client, environmentId: string, scope: Product) {
+  const queue = workflowQueues(environmentId, scope).control;
+  const query = `WorkflowType = '${WORKFLOW_TYPE}' AND ExecutionStatus = 'Running' AND TaskQueue = '${queue}'`;
+  const runs = client.workflow.list({ query, pageSize: 32 });
+  for await (const { workflowId } of runs) {
+    const state = await client.connection.withDeadline(Date.now() + 3_000, () =>
+      client.workflow.getHandle(workflowId).query<Snapshot>(STATE_QUERY)).catch(() => null);
+    if (!state) yield { workflowId, kind: 'unavailable' as const };
+    else if (state.blocked && !state.blockRecorded) yield { workflowId, kind: 'parked' as const, block: state.blocked };
+  }
+}
 
 export class GoalIngress {
   constructor(private readonly broker: ConnectionBroker, private readonly commands: Commands,

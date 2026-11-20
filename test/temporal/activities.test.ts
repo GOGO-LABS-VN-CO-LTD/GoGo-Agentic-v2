@@ -63,3 +63,27 @@ void test('V2-R01 uncertain execution and its retained claim report reconciliati
   await assert.rejects(new MockActivityEnvironment().run(reason, input), { ...failure, message: 'Goal reasoning requires reconciliation' });
   assert.equal(run.mock.callCount(), 1);
 });
+
+void test('R48-04 immutable reasoning prepare rejections are permanent', async t => {
+  const broker = new ConnectionBroker({ connect: () => assert.fail('unexpected DB operation'), end: () => Promise.resolve() },
+    { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) });
+  const order = new GoalOrder(broker, workerContext, gogo, new Commands(broker));
+  t.mock.method(order, 'candidate', () => Promise.resolve({ status: 'ready', path: pathFor('invalid-prepare') }));
+  const input = { ref: { goal: 'a'.repeat(64), lineage: '50acd9c5-395e-46d0-b82d-f729ca9356eb' },
+    cursor: { sequence: 1, token: 'b'.repeat(64) } };
+  for (const [message, type, nonRetryable] of [
+    ['invalid_reasoning_retry', 'GOAL_INVALID_INPUT', true],
+    ['reasoning_outside_approved_plan', 'GOAL_AUTHORITY_REVOKED', true],
+    ['stale_reasoning_request', 'GOAL_AUTHORITY_REVOKED', true],
+    ['reasoning_checkpoint_was_not_answered', 'GOAL_INVALID_INPUT', true],
+    ['reasoning_answer_evidence_unavailable', 'GOAL_INVALID_INPUT', true],
+    ['unclassified fixture error', 'GOAL_ACTIVITY_UNAVAILABLE', false],
+  ] as const) {
+    const run = Object.assign(() => assert.fail('prepare rejection reached the runner'), {
+      prepare: () => Promise.reject(new Error(message)),
+    });
+    await assert.rejects(new MockActivityEnvironment().run(reasoningActivities(order, run).reason, input), {
+      type, nonRetryable, cause: undefined, details: [],
+    });
+  }
+});

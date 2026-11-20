@@ -215,7 +215,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
       }
 
       const effects = new Effects(config.broker, authorizeReasoningEvidence(store, config.resolveEffect, turn, config.window, manifestDigest, slot.nonce, signal),
-        config.resolvePlanDigests);
+        config.resolvePlanDigests, input.checkWorkflowDispatch);
       let observation: Observation | undefined;
       let confirmed = false;
       try {

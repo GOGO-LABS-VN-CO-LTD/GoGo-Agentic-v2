@@ -71,7 +71,7 @@ void describe('CI scope', () => {
   void it('classifies each path independently and uses the widest scope for a mixed diff', () => {
     const cases = [
       [none, ['docs/adr/0002-workspace-and-ci.md', 'dev/handoffs/note.md', 'CHANGELOG.md']],
-      [v2, ['README.md', 'docs/ac-register.json', 'docs/inputs/approved-dag.txt', 'docs/parity/v1-parity-inventory.md',
+      [v2, ['README.md', '.hidden.md', 'docs/adr/nested/DIST/note.md', 'docs/ac-register.json', 'docs/inputs/approved-dag.txt', 'docs/parity/v1-parity-inventory.md',
         'docs/adr/helper.ts', 'test/guards.test.ts', 'test/reasoning/core.test.ts', 'test/contracts/wire.test.ts',
         'tools/check-ac.ts', 'tools/inputs.ts', 'tools/lint.ts', 'eslint.config.ts']],
       [all, ['.github/workflows/brain-real.yml', 'tools/ci-scope.ts', 'src/worker.ts', 'migrations/0001_identity.sql',
@@ -106,6 +106,9 @@ void describe('CI scope', () => {
         'commit', '--quiet', '--no-gpg-sign', '-m', message);
       return git(directory, 'rev-parse', 'HEAD').trim();
     };
+    stage(directory, 'dev/dist/note.md', 'Old note.\n');
+    stage(directory, 'dev/.md', 'Old note.\n');
+    stage(directory, 'dev/script.md', 'Original documentation.\n');
     stage(directory, 'src/old.md', 'Moved out of src.\n');
     stage(directory, 'docs/adr/old.md', 'Moved into src.\n');
     stage(directory, 'docs/register.md', 'Deleted by the PR.\n');
@@ -114,6 +117,7 @@ void describe('CI scope', () => {
     stage(directory, 'docs/adr/executable.md', 'Executable in the ancestor.\n');
     chmodSync(join(directory, 'docs/adr/executable.md'), 0o755);
     git(directory, 'update-index', '--chmod=+x', '--', 'docs/adr/executable.md');
+    stage(directory, 'docs/adr/space and\nnewline.md', 'Original documentation.\n');
     const ancestor = commit('Common ancestor');
     stage(directory, 'src/base-only.ts', 'export {};\n');
     const base = commit('Advance base only');
@@ -133,6 +137,9 @@ void describe('CI scope', () => {
     git(directory, 'checkout', '--quiet', '--detach', ancestor);
     stage(directory, 'docs/adr/space and\nnewline.md', 'Documentation only.\n');
     detect(commit('Documentation on PR head'), none);
+    git(directory, 'rm', '--quiet', 'docs/adr/old.md');
+    detect(commit('Delete an ADR'), v2);
+    git(directory, 'checkout', '--quiet', '--detach', ancestor);
     git(directory, 'rm', '--quiet', 'docs/register.md');
     detect(commit('Delete a V2 path'), v2);
     git(directory, 'mv', 'src/old.md', 'docs/adr/new.md');
@@ -142,6 +149,9 @@ void describe('CI scope', () => {
     detect(commit('Rename an ADR into source'), all);
 
     for (const [path, content, expected] of [
+      ['dev/dist/note.md', 'Documentation only.\n', v2],
+      ['dev/.md', 'console.log(1);\n', v2],
+      ['dev/added.md', 'New documentation.\n', v2],
       ['dev/helper.js', 'console.log(1);\n', all],
       ['docs/adr/helper.ts', 'export {};\n', v2],
       ['dev/script.md', '#!/usr/bin/env node\nconsole.log(1);\n', v2],

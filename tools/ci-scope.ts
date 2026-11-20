@@ -1,6 +1,7 @@
 import { isUtf8 } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
+import { posix } from 'node:path';
 
 type Scope = { v2: boolean; integration: boolean };
 type Tier = 'none' | 'v2' | 'all';
@@ -26,6 +27,11 @@ const rules: ReadonlyArray<readonly [RegExp, Tier]> = [
   [/^eslint\.config\.ts$|^tools\/(?:check-[^/]+|inputs|lint)\.ts$/, 'v2'],
 ];
 
+function canSkipMarkdown(path: string): boolean {
+  // Match the language lock's dist exclusion even on case-sensitive filesystems.
+  return !/(?:^|\/)dist\//i.test(path) && !posix.basename(path).startsWith('.');
+}
+
 export function classify(paths: readonly string[], isPlainMarkdown: (path: string) => boolean = () => false): Scope {
   if (paths.length === 0 || paths.length > MAX_FILES) return { v2: true, integration: true };
 
@@ -33,7 +39,7 @@ export function classify(paths: readonly string[], isPlainMarkdown: (path: strin
   for (const path of paths) {
     const tier = rules.find(([pattern]) => pattern.test(path))?.[1] ?? 'all';
     if (tier === 'all') return { v2: true, integration: true };
-    v2 ||= tier === 'v2' || !isPlainMarkdown(path);
+    v2 ||= tier === 'v2' || !canSkipMarkdown(path) || !isPlainMarkdown(path);
   }
   return { v2, integration: false };
 }
@@ -59,7 +65,7 @@ function changedPaths(base: string | undefined, head: string | undefined): Map<s
     paths.set(path, [
       { mode: oldMode, oid: oldOid },
       { mode: newMode, oid: newOid },
-    ].filter(({ mode }) => mode !== '000000'));
+    ]);
   }
   return paths;
 }

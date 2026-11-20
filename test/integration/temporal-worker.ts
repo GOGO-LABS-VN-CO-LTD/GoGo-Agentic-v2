@@ -13,12 +13,15 @@ import { GoalOrder } from '../../src/temporal/store.ts';
 import { runGoalWorkers, workflowsPath } from '../../src/temporal/worker.ts';
 import { workflowQueues } from '../../src/temporal/wire.ts';
 import type { ControlActivities } from '../../src/temporal/workflows/protocol.ts';
-import { evidence, gogo } from '../contracts/fixtures.ts';
-import { dependencies, environmentId, markers, namespace, pathFor, question, retryScope, retryWorkerContext,
-  testEpoch, workerContext } from './temporal-fixture.ts';
+import { evidence } from '../contracts/fixtures.ts';
+import { fixtureIds } from './case-ids.ts';
+import { reasoningContexts } from './reasoning-fixture.ts';
+import { environmentId, markers, namespace, question, retryProduct, temporalFixture, testEpoch } from './temporal-fixture.ts';
 
-const { FIXTURE_APP_DB, FIXTURE_TEMPORAL, FIXTURE_MODE, FIXTURE_BUILD } = process.env;
-if (!FIXTURE_APP_DB || !FIXTURE_TEMPORAL || !FIXTURE_BUILD) throw new Error('missing Temporal process configuration');
+const { FIXTURE_APP_DB, FIXTURE_TEMPORAL, FIXTURE_MODE, FIXTURE_BUILD, FIXTURE_CASE } = process.env;
+if (!FIXTURE_APP_DB || !FIXTURE_TEMPORAL || !FIXTURE_BUILD || !FIXTURE_CASE) throw new Error('missing Temporal process configuration');
+const ids = fixtureIds(FIXTURE_CASE);
+const fixture = temporalFixture(FIXTURE_CASE);
 // The file watchdog can terminate the test runner before its child cleanup runs.
 const exitOnParentDisconnect = () => { process.exit(1); };
 process.once('disconnect', exitOnParentDisconnect);
@@ -36,14 +39,15 @@ try {
 }
 
 async function runFixture(connection: NativeConnection, buildId: string) {
-  const { broker, commands } = dependencies(pool);
+  const { broker, commands } = fixture.dependencies(pool);
   const reasoningOnly = FIXTURE_MODE === 'reasoning-only';
-  const scope = reasoningOnly ? retryScope : gogo;
-  const order = new GoalOrder(broker, reasoningOnly ? retryWorkerContext : workerContext, scope, commands);
+  const scope = reasoningOnly ? ids.scope(retryProduct) : fixture.gogo;
+  const { workerContext } = reasoningOnly ? reasoningContexts(scope, ids) : fixture;
+  const order = new GoalOrder(broker, workerContext, scope, commands);
   const queues = workflowQueues(environmentId, scope);
   const activities = controlActivities(order);
   const commit: ControlActivities['commit'] = async step => {
-    if (FIXTURE_MODE === 'kill-after-commit' && step.ref.goal === workflowKey(environmentId, pathFor('before-commit'))) {
+    if (FIXTURE_MODE === 'kill-after-commit' && step.ref.goal === workflowKey(environmentId, fixture.pathFor('before-commit'))) {
       process.send?.({ event: 'before-commit' });
       await new Promise<void>(() => {});
     }
@@ -71,7 +75,7 @@ async function runFixture(connection: NativeConnection, buildId: string) {
         finally { clearInterval(heartbeat); }
         throw new Error('fixture reasoning exited without a result');
       }
-      if (FIXTURE_MODE === 'resume-question' && input.path.goalId === 'resume-question') {
+      if (FIXTURE_MODE === 'resume-question' && input.path.goalId === ids.id('resume-question')) {
         const { kind, prompt } = await broker.run(workerContext, { purpose: 'command', action: 'read' }, async sql => {
           const row = (await sql.query(`SELECT workflow_control FROM v2.outbox WHERE (scope_id,goal_id,sequence)=($1,$2,$3)`,
             [...goalKey(input.path), input.expectedRevision])).rows[0];

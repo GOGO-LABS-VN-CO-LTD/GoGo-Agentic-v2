@@ -23,7 +23,9 @@ export function providerVerifiedModel(evidence: unknown) {
   if (sources.every(raw => raw.source === 'claude_result')) {
     return record.served.provider === 'claude' && record.served.family === 'claude' ? record.served : null;
   }
-  if ('kind' in record) return sources.every(raw => raw.source === 'provider') ? record.served : null;
-  return record.served.provider === 'openrouter' && record.providerRequestId !== null
-    && sources.every(raw => raw.source === 'provider' && raw.eventId === record.providerRequestId) ? record.served : null;
+  if (record.served.provider === 'openrouter') {
+    return record.providerRequestId !== null
+      && sources.every(raw => raw.source === 'provider' && raw.eventId === record.providerRequestId) ? record.served : null;
+  }
+  return 'kind' in record && sources.every(raw => raw.source === 'provider') ? record.served : null;
 }

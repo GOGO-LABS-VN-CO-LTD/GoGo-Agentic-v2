@@ -64,7 +64,8 @@ const HistoricalQuestion = z.strictObject({ kind: z.literal('question'), scratch
   reply: z.strictObject({ kind: z.literal('question'), citations: z.array(EvidenceRefSchema).min(1).max(32), question: QuestionSchema }),
 });
 export const StoredCheckpoint = Checkpoint.extend({ outcome: z.union([Outcome, HistoricalQuestion]) });
-export const Observation = z.strictObject({ outcome: Outcome, receipt: CliReceipt });
+const billedUsdSchema = z.number().nonnegative().optional();
+export const Observation = z.strictObject({ outcome: Outcome, receipt: CliReceipt, billedUsd: billedUsdSchema });
 export type Observation = z.infer<typeof Observation>;
 const CritiqueObservation = z.strictObject({ outcome: z.object({ kind: z.literal('critique'), output: z.json() }),
   receipt: CliReceipt, requestDigest: digest });
@@ -77,7 +78,7 @@ export const ContentMetadata = z.strictObject({
   manifest: Manifest, decisionDigest: digest.optional(),
 });
 
-const Readback = z.strictObject({ receipt: CliReceipt, succeeded: z.boolean(), observationDigest: digest });
+const Readback = z.strictObject({ receipt: CliReceipt, succeeded: z.boolean(), observationDigest: digest, billedUsd: billedUsdSchema });
 const Envelope = z.strictObject({ keyId: id, digest, ciphertext: z.base64() });
 
 function receiptBinding(path: GoalPath, sequence: number, invocation: string, digest: string) {
@@ -88,12 +89,12 @@ function receiptBinding(path: GoalPath, sequence: number, invocation: string, di
 
 export async function writeReadback(sql: Sql, encryption: ArtifactEncryption, keyId: string, path: GoalPath,
   sequence: number, invocation: string, observation: unknown) {
-  const { outcome, receipt } = z.object({ outcome: z.union([
+  const { outcome, receipt, billedUsd } = z.object({ outcome: z.union([
     z.object({ kind: z.enum(['wait','question','handoff','complete']) }), CritiqueObservation.shape.outcome,
-  ]), receipt: CliReceipt }).parse(observation);
+  ]), receipt: CliReceipt, billedUsd: billedUsdSchema }).parse(observation);
   const succeeded = outcome.kind === 'critique' ? outcome.output !== null : outcome.kind !== 'wait';
   const proof = Readback.parse({ receipt, succeeded,
-    observationDigest: canonicalDigest(observation) });
+    observationDigest: canonicalDigest(observation), ...(billedUsd !== undefined && { billedUsd }) });
   const bytes = Buffer.from(canonicalize(1, proof));
   const digest = sha256(bytes);
   const ciphertext = await transactionIO(() => encryption.seal(keyId, bytes, receiptBinding(path, sequence, invocation, digest)));

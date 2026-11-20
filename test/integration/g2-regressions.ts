@@ -17,12 +17,13 @@ import { allowsWorkflowDispatch } from '../../src/temporal/workflows/protocol.ts
 import type { Anchor, Incident, Turn } from '../../src/temporal/workflows/protocol.ts';
 import { Effects } from '../../src/persistence/effects.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
+import { openRouterTurn } from '../../src/reasoning/api-turn.ts';
 import { reconcileReasoning } from '../../src/reasoning/reconcile.ts';
 import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionBroker, ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { codexReply } from '../reasoning/codex-sample.ts';
 import { evidence, gogo, productB } from '../contracts/fixtures.ts';
-import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
+import { closeWindow, openWindow, proofText, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
 import { fields } from './temporal-fixture.ts';
 
 function latch() {
@@ -114,9 +115,9 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     t.after(fixture.retireClaim);
     return fixture;
   };
-  const openCaseWindow = async (t: TestContext, { scope, window }: { scope: Product; window: string }) => {
+  const openCaseWindow = async (t: TestContext, { scope, window }: { scope: Product; window: string }, lane?: 'g3') => {
     // The database excludes overlapping windows even across products.
-    await openWindow(admin, scope, window);
+    await openWindow(admin, scope, window, lane);
     t.after(() => closeWindow(admin, scope, window));
   };
 
@@ -832,12 +833,14 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
   });
 
-  for (const change of ['revoked','expired'] as const) {
+  for (const change of ['revoked','expired','provider-bill'] as const) {
     await t.test(`G2-12 ${change} evidence denies output but permits receipt settlement and #43 readback`, async t => {
       const { home, root, slots } = await launcherEnvironment(t);
-      const fixture = await caseFixture(t, bindingsA, 'g2-readback-' + change);
+      const paid = change === 'provider-bill';
+      const goalId = 'g2-readback-' + change;
+      const fixture = await caseFixture(t, bindingsA, goalId, { investigator: paid });
       const turn = await fixture.begin();
-      await openCaseWindow(t, fixture);
+      await openCaseWindow(t, fixture, paid ? 'g3' : undefined);
       const observe = fixture.store.observe.bind(fixture.store);
       let digest: string | undefined;
       t.mock.method(fixture.store, 'observe', async (...args: Parameters<typeof observe>) => {
@@ -847,7 +850,14 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
       });
       t.mock.method(fixture.store, 'settle', () => Promise.reject(new Error('fixture worker exited before settlement')));
       const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0));
-      await assert.rejects(fixture.run(await fixture.runtime(launcher, slots, root)), /Goal activity unavailable/);
+      const text = proofText(goalId);
+      const apiTurn = openRouterTurn('fixture-key', () => Promise.resolve(Response.json({
+        id: 'readback-provider-event', model: ROUTES.investigator.model, usage: { prompt_tokens: 13504, cost: 0.00042 },
+        choices: [{ message: { content: JSON.stringify({ kind: 'proposal', summary: 'Read the supplied evidence',
+          citations: [fixture.input.ref], claims: [{ kind: 'verified_fact', statement: text, citation: fixture.input.ref, quote: text }],
+        }) } }],
+      })));
+      await assert.rejects(fixture.run(await fixture.runtime(launcher, slots, root, paid ? { apiTurn } : {})), /Goal activity unavailable/);
       assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: ['unknown'] });
       assert.ok(digest);
       const brain = turn.args.input.brain;
@@ -867,8 +877,12 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
         const settled = UsageLedgerRecordSchema.parse(ledger.rows[0]?.body);
         assert.equal(settled.kind, 'settlement');
         assert.deepEqual(settled.units.inputTokens, { status: 'reported', value: 13504 });
+        if (paid) {
+          assert.equal(settled.outcome, 'succeeded');
+          assert.partialDeepStrictEqual(settled.cost, { kind: 'provider_billed', amount: '0.00042', sourceId: 'readback-provider-event' });
+        }
       });
-      assert.equal(launched.length, 1);
+      assert.equal(launched.length, paid ? 0 : 1);
       await withConnection(admin, sql => sql.query(`UPDATE v2.reasoning_turns SET body=jsonb_set(body,'{digest}',to_jsonb(repeat('f',64)))
         WHERE (scope_id,goal_id,stage,invocation_id)=($1,$2,'readback',$3)`, [...fixture.keys, turn.invocation.invocationId]));
       await assert.rejects(fixture.store.readRecoveryReceipt(fixture.path, fixture.sequence, turn.invocation.invocationId));

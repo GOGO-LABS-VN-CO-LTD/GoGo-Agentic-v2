@@ -41,6 +41,8 @@ void test('OpenRouter pins the route and records the echoed identity, usage and 
   assert.equal(row.cost.amount, '0.00001');
   assert.equal(providerVerifiedModel({ ...result.receipt, providerRequestId: null }), null);
   assert.equal(providerVerifiedModel({ ...result.receipt, providerRequestId: 'other-event' }), null);
+  assert.equal(providerVerifiedModel({ ...row, providerRequestId: null }), null);
+  assert.equal(providerVerifiedModel({ ...row, providerRequestId: 'other-event' }), null);
 });
 
 for (const [name, response] of [
@@ -74,7 +76,7 @@ for (const [name, response] of [
 
 void test('OpenRouter retains the bill and rejects output when billed cost exceeds reserve', async () => {
   const turn = openRouterTurn('stub-key', () => Promise.resolve(Response.json({ ...body,
-    usage: { ...body.usage, cost: 1.251 },
+    usage: { ...body.usage, prompt_tokens: 'malformed', cost: 1.251 },
   })));
   const result = await turn('investigator', 'bounded prompt', new AbortController().signal);
   assert.equal(result.overReserve, true);

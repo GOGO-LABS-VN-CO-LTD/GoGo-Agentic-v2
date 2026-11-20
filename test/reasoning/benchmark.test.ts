@@ -70,7 +70,8 @@ const marks = (n: 0 | 0.5 | 1) => Object.fromEntries(dimensions.map(metric => [m
 const unknown: UsageUnit = { status: 'unknown', reason: 'not_reported' };
 function usage(invocationId: string, served = evaluator): UsageSettlement {
   return {
-    version: 1, kind: 'settlement', outcome: 'succeeded', served, providerRequestId: null, servedSource: 'provider_reported', recordId: invocationId,
+    version: 1, kind: 'settlement', outcome: 'succeeded', served, providerRequestId: invocationId,
+    servedSource: 'provider_reported', recordId: invocationId,
     invocation: { version: 1, invocationId, scope: gogo, costCenterId: 'fixture', brainId: null,
       work: { kind: 'planning', planningWorkId: 'benchmark', goalId: null }, issueId: '11',
       agentRole: 'benchmark-judge', phase: 'evaluate', traceId: invocationId, correlationId: invocationId, requested: served,

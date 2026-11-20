@@ -22,9 +22,11 @@ import { ArtifactEvidenceReader } from '../../src/context/artifacts.ts';
 import { ContextCollector, provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
 import { createReasoningActivity } from '../../src/reasoning/activity.ts';
 import { openRouterTurn } from '../../src/reasoning/api-turn.ts';
+import { MAX_CORRECTIONS } from '../../src/reasoning/graph.ts';
 import { launcherTool, ROUTES } from '../../src/reasoning/routes.ts';
 import { LaunchArguments, parseTurn, ReasoningStore } from '../../src/reasoning/store.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
+import { reasoningApiReserveMicros } from '../../src/persistence/benchmark.ts';
 import { Commands, goalKey, workflowKey } from '../../src/persistence/commands.ts';
 import { ConnectionBroker, postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
@@ -160,12 +162,15 @@ void test('G3 verified author through real providers, critique, Owner approval a
   });
   const commit = git(['rev-parse', 'HEAD^{commit}']).toString().trim();
   const readme = git(['show', `${commit}:README.md`]);
-  let openRouterUsd = 0;
+  let knownOpenRouterUsd = 0;
+  let unknownOpenRouterCharges = 0;
+  let openRouterCalls = 0;
   const after = async () => {
     const report = await hostPermit(env.V2_REAL_V1_PERMIT);
     assert.equal(report.window, before.window);
     t.diagnostic(JSON.stringify({ window: report.window, v1Receipt: report.v1Receipt,
-      baseline: before.baseline, before: before.measurement, after: report.measurement, openRouterUsd }));
+      baseline: before.baseline, before: before.measurement, after: report.measurement,
+      knownOpenRouterUsd, unknownOpenRouterCharges, openRouterReservedMicros: openRouterCalls * reasoningApiReserveMicros }));
   };
   t.after(after);
 
@@ -251,8 +256,13 @@ void test('G3 verified author through real providers, critique, Owner approval a
         v1Permit: async () => await permitCurrent() ? () => {} : null,
         apiTurn: async (role, prompt, signal) => {
           assert.ok(!providerStopped && await permitCurrent(), 'OpenRouter permit unavailable');
+          openRouterCalls++;
+          unknownOpenRouterCharges++;
           const result = await callOpenRouter(role, prompt, signal);
-          openRouterUsd += result.billedUsd ?? 0;
+          if (result.billedUsd !== undefined) {
+            knownOpenRouterUsd += result.billedUsd;
+            unknownOpenRouterCharges--;
+          }
           providerStopped = !providerVerifiedModel(result.receipt) || result.overReserve === true;
           return result;
         },
@@ -390,14 +400,19 @@ void test('G3 verified author through real providers, critique, Owner approval a
           const supervisor = await runTurn('supervisor');
           assert.equal(supervisor.checkpoint?.outcome.kind, 'handoff');
           assert.equal(supervisor.usage.servedSource, 'attested_requested');
-          const author = await runTurn('investigator');
-          assert.equal(author.checkpoint?.outcome.kind, 'handoff');
-          assert.equal(author.checkpoint.outcome.next, 'challenger');
-          assert.deepEqual(providerVerifiedModel(author.checkpoint.receipt), modelFor('investigator'));
-          const challenge = await runTurn('challenger');
-          assert.equal(challenge.checkpoint?.outcome.kind, 'handoff');
-          assert.equal(challenge.checkpoint.outcome.next, 'synthesis');
-          assert.notEqual(challenge.usage.served?.family, author.usage.served?.family);
+          let corrections = 0;
+          for (;;) {
+            const author = await runTurn('investigator');
+            assert.equal(author.checkpoint?.outcome.kind, 'handoff');
+            assert.equal(author.checkpoint.outcome.next, 'challenger');
+            assert.deepEqual(providerVerifiedModel(author.checkpoint.receipt), modelFor('investigator'));
+            const challenge = await runTurn('challenger');
+            assert.equal(challenge.checkpoint?.outcome.kind, 'handoff');
+            assert.notEqual(challenge.usage.served?.family, author.usage.served?.family);
+            if (challenge.checkpoint.outcome.next === 'synthesis') break;
+            assert.equal(challenge.checkpoint.outcome.next, 'investigator');
+            assert.ok(++corrections <= MAX_CORRECTIONS, 'challenger correction limit exceeded');
+          }
           const synthesis = await runTurn('synthesis');
           assert.equal(synthesis.checkpoint?.outcome.kind, 'complete');
           const { reply } = synthesis.checkpoint.outcome;
@@ -438,6 +453,8 @@ void test('G3 verified author through real providers, critique, Owner approval a
           for (const [name, usage] of [
             ['alias', { ...synthesis.usage, served: { ...modelFor('synthesis'), model: 'openai/gpt-6.2-astra:alias' } }],
             ['null model', { ...synthesis.usage, served: null, servedSource: null }],
+            ['missing provider request ID', { ...synthesis.usage, providerRequestId: null }],
+            ['mismatched provider request ID', { ...synthesis.usage, providerRequestId: 'wrong-provider-event' }],
             ['forged Codex source', { ...supervisor.usage, servedSource: 'provider_reported' }],
           ] as const) {
             const rejected = await critic.review(workerContext, candidate, { ...authority,
@@ -484,7 +501,9 @@ void test('G3 verified author through real providers, critique, Owner approval a
               [scopeKey(gogo), before.window])).rows[0],
           }));
           assert.equal(admitted.head?.admission_open, true);
-          assert.deepEqual(admitted.budget, { calls: 8, reserved_micros: 2_500_000 });
+          assert.equal(openRouterCalls, 2 + corrections);
+          assert.deepEqual(admitted.budget, { calls: 8 + 2 * corrections,
+            reserved_micros: openRouterCalls * reasoningApiReserveMicros });
           scanHistory(await handle.fetchHistory(), [objective, title, dod.assertion, reply.summary]);
           t.diagnostic(JSON.stringify({ planDigest: candidate.digest, critique: 'passed', admission: 'open', ...admitted.budget }));
         }));

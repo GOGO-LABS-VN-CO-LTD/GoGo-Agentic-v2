@@ -338,7 +338,8 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
               outcome = { kind: 'wait', code, scratch };
             }
           }
-          observation = { outcome, receipt: parsed.receipt };
+          observation = { outcome, receipt: parsed.receipt,
+            ...(apiResult?.billedUsd !== undefined && { billedUsd: apiResult.billedUsd }) };
           await store.observe(path, sequence, turn, observation, [...manifest, ...decisionManifest], clarification?.search, claim);
           if (!hasTerminalReceipt(parsed.receipt)) return { kind: 'response_lost' };
           const receipt = { evidenceId: attemptId, revision: attempt.sequence, digest: canonicalDigest(observation) };

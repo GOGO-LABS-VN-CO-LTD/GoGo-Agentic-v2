@@ -10,9 +10,10 @@ export const openRouterEndpoint = 'https://openrouter.ai/api/v1/chat/completions
 const maxTokens = 4_096;
 const maxPrice = { prompt: 5, completion: 30, request: 0, image: 0 };
 const counter = z.int().nonnegative().optional();
+const providerCost = z.object({ cost: z.number().nonnegative().optional() });
 export const openRouterReply = z.object({
   id: id.optional(), model: id.optional(), choices: z.array(z.unknown()).nullish(),
-  usage: z.object({ prompt_tokens: counter, completion_tokens: counter, cost: z.number().nonnegative().optional(),
+  usage: providerCost.extend({ prompt_tokens: counter, completion_tokens: counter,
     prompt_tokens_details: z.object({ cached_tokens: counter, cache_write_tokens: counter }).nullish(),
     completion_tokens_details: z.object({ reasoning_tokens: counter }).nullish(),
   }).nullish(),
@@ -89,7 +90,7 @@ export function openRouterTurn(key: string, fetcher: typeof fetch = fetch): ApiT
       choices: openRouterReply.shape.choices.safeParse(envelope.data.choices).data,
     };
     if (!result.id) return { receipt: { ...lost, failure: launchFailure(null, '', 'identity_unverified') }, proposal: undefined };
-    const billedUsd = result.usage?.cost;
+    const billedUsd = providerCost.safeParse(envelope.data.usage).data?.cost;
     const overReserve = billedUsd !== undefined && billedUsd * 1_000_000 > reasoningApiReserveMicros;
     const served = result.id && result.model === route.model && openRouterFamily(result.model) === route.family
       ? { provider: route.provider, model: route.model, family: route.family } : null;

@@ -51,6 +51,10 @@ export async function seedReasoningScope(admin: ConnectionPool, scope: Product) 
   const claude = launcherTool('claude');
   const challengerManifest: ToolManifest = { ...manifest, manifestId: claude.manifestId, destination: claude.destination, capability: { ...manifest.capability,
     capabilityId: claude.capabilityId, resource: { ...manifest.capability.resource, resourceId: claude.manifestId } } };
+  const router = launcherTool('openrouter');
+  const investigatorManifest: ToolManifest = { ...manifest, manifestId: router.manifestId, destination: router.destination,
+    capability: { ...manifest.capability, capabilityId: router.capabilityId, exportAllowed: true,
+      resource: { ...manifest.capability.resource, resourceId: router.manifestId } } };
   const wrong: ToolManifest = { ...tool, workspace: scope, manifestId: 'g2-alternate-reader', approvalClass: 'read_only',
     capability: { ...tool.capability, resource: { kind: 'tool', resourceId: 'g2-alternate-reader', scope } } };
   await provision(admin, async sql => {
@@ -64,20 +68,22 @@ export async function seedReasoningScope(admin: ConnectionPool, scope: Product) 
         ON CONFLICT (scope_id,principal_id,actor_id) DO NOTHING`,
       [scopeKey(scope), principal.subject.principalId, principal.subject.actorId, principal.role, epoch]);
     }
-    for (const entry of [manifest, challengerManifest, wrong]) {
+    for (const entry of [manifest, challengerManifest, investigatorManifest, wrong]) {
       const key = [scopeKey(scope), entry.manifestId, entry.manifestVersion];
       await sql.query('INSERT INTO v2.tool_manifests VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING', [...key, canonicalDigest(entry), entry]);
       await sql.query('INSERT INTO v2.tool_enablement VALUES ($1,$2,$3,true) ON CONFLICT DO NOTHING', key);
     }
   });
-  return { scope, ownerContext, workerContext, manifest, challengerManifest, wrong };
+  return { scope, ownerContext, workerContext, manifest, challengerManifest, investigatorManifest, wrong };
 }
 
 type FixtureScope = Awaited<ReturnType<typeof seedReasoningScope>>;
 
 export async function reasoningFixture(admin: ConnectionPool, broker: ConnectionBroker, bindings: FixtureScope, goalId: string,
-  { approved = false, wrongTool = false, critique = false, envelopeRevision = 2, startSequence, orderState, window = `${goalId}-window`, reconcileAdmission }: {
-    approved?: boolean; wrongTool?: boolean; critique?: boolean; envelopeRevision?: number; startSequence?: number; orderState?: Snapshot; window?: string;
+  { approved = false, wrongTool = false, critique = false, investigator = false, envelopeRevision = 2, startSequence, orderState,
+    window = `${goalId}-window`, reconcileAdmission }: {
+    approved?: boolean; wrongTool?: boolean; critique?: boolean; investigator?: boolean; envelopeRevision?: number;
+    startSequence?: number; orderState?: Snapshot; window?: string;
     reconcileAdmission?: CommandAuthority['reconcileAdmission'];
   } = {}) {
   const { scope, ownerContext, workerContext } = bindings;
@@ -93,10 +99,11 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     collectorPrincipalId: worker.principalId, observedAt: early, digest: ref.digest };
   const doc: Document = { version: 1, scope, brainId, documentId: goalId + '-document', classification: 'private',
     digest: ref.digest, source, freshUntil: future };
-  const role = critique ? 'challenger' : 'supervisor';
+  const role = critique ? 'challenger' : investigator ? 'investigator' : 'supervisor';
   const route = ROUTES[role];
   const requested = { provider: route.provider, model: route.model, family: route.family };
-  const manifest = critique ? bindings.challengerManifest : wrongTool ? bindings.wrong : bindings.manifest;
+  const manifest = critique ? bindings.challengerManifest : investigator ? bindings.investigatorManifest
+    : wrongTool ? bindings.wrong : bindings.manifest;
   const planPath = { ...path, planId: critique ? 'critique-launch-envelope' : approved ? 'approved-fixture' : 'preplan-fixture' };
   const taskPath = { ...planPath, taskId: 'read-proof' };
   const modelGrant = { ...grant(worker, manifest.capability, goalId + '-tool', scope), kind: 'direct' as const, expiresAt: future };

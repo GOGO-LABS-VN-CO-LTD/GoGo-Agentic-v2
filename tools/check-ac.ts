@@ -48,6 +48,15 @@ type Issue = z.infer<typeof registerSchema>['issues'][number];
 type Assertion = Issue['checkboxes'][number]['assertions'][number];
 
 const expectedTasks = Array.from({ length: 40 }, (_, index) => taskNumber(index + 1));
+const approvedEdgeCount = 173;
+const approvedDagDigest = '912abd1ca65b6dcb0455dbc74a4c72bfb80f57ad7bba65df53bf567786a55df8';
+
+// Owner decision 11 adds these edges after the issue snapshots and AC register were captured.
+const a3AddedPredecessors = new Map<string, string[]>([
+  ['V2-024', ['V2-034']],
+  ['V2-032', ['V2-029']],
+  ['V2-039', ['V2-032', 'V2-033', 'V2-034']],
+]);
 
 function taskNumber(number: number): string {
   return `V2-${String(number).padStart(3, '0')}`;
@@ -64,7 +73,10 @@ function approvedDag(path: string): Map<string, string[]> {
     graph.set(task, predecessors);
   }
   compareSets(graph.keys(), expectedTasks, 'Approved DAG tasks');
-  if ([...graph.values()].flat().length !== 168) throw new Error('Approved DAG must have 168 edges');
+  const edgeCount = [...graph.values()].flat().length;
+  if (edgeCount !== approvedEdgeCount) {
+    throw new Error(`Approved DAG must have ${approvedEdgeCount} edges (found ${edgeCount})`);
+  }
 
   const remaining = new Map(graph);
   while (remaining.size) {
@@ -72,6 +84,13 @@ function approvedDag(path: string): Map<string, string[]> {
     if (!ready.length) throw new Error('Approved DAG contains a cycle');
     for (const [task] of ready) remaining.delete(task);
   }
+  const canonical = [...graph.keys()].sort().map((task) => {
+    const predecessors = [...(graph.get(task) ?? [])].sort().map((dep) => dep.slice(3));
+    return `${task.slice(3)}<-${predecessors.join(',')}\n`;
+  }).join('');
+  const digest = createHash('sha256').update(canonical, 'utf8').digest('hex');
+  if (digest !== approvedDagDigest) throw new Error(`Approved DAG SHA-256 mismatch (found ${digest})`);
+  console.log(`Approved DAG passed. ${graph.size} tasks, ${edgeCount} edges, SHA-256 ${digest}.`);
   return graph;
 }
 
@@ -265,11 +284,12 @@ export function checkAc(docs: string): void {
       }
       return match[1];
     });
-    const predecessors = graph.get(issue.task) ?? [];
+    const addedPredecessors = a3AddedPredecessors.get(issue.task) ?? [];
+    const snapshotPredecessors = (graph.get(issue.task) ?? []).filter((dep) => !addedPredecessors.includes(dep));
     unique(sourceDeps, `${issue.issue} snapshot dependencies`);
     unique(issue.depends_on, `${issue.issue} registered dependencies`);
-    compareSets(sourceDeps, predecessors, `${issue.issue} snapshot DAG`);
-    compareSets(issue.depends_on, predecessors, `${issue.issue} registered DAG`);
+    compareSets(sourceDeps, snapshotPredecessors, `${issue.issue} snapshot DAG`);
+    compareSets(issue.depends_on, snapshotPredecessors, `${issue.issue} registered DAG`);
 
     const expected = sourceCheckboxes(body, issue.issue);
     const registered = issue.checkboxes.map((box) => box.locator);
@@ -291,7 +311,7 @@ export function checkAc(docs: string): void {
           throw new Error(`${assertion.id}: invalid assertion ID for parent ${prefix}`);
         }
         ids.push(assertion.id);
-        checkPrerequisites(assertion, issue.task, predecessors, evidenceScopes);
+        checkPrerequisites(assertion, issue.task, snapshotPredecessors, evidenceScopes);
       }
     }
     const actual = totals(issue.checkboxes);

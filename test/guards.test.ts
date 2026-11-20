@@ -264,12 +264,39 @@ void describe('register command', () => {
 
   void it('reconciles the frozen records without Git metadata or V1 objects', () => {
     const result = invoke('check-registers', recordsFixture());
+    assert.ok(result.output.includes('40 tasks, 173 edges, SHA-256 912abd1ca65b6dcb0455dbc74a4c72bfb80f57ad7bba65df53bf567786a55df8'), result.output);
     assert.ok(result.output.includes('40 issues, 333 checkboxes, 1253 assertions'), result.output);
     assert.ok(result.output.includes('Epic #1 roll-up passed. 40 task checkboxes.'), result.output);
     assert.ok(result.output.includes('407 paths, 32 open issues, 638 rows'), result.output);
     assert.ok(result.output.includes('8 commits through 9faf52cbc2ea5dc9e1dcf24a2e141eed88f2b469.'), result.output);
     assert.equal(result.status, 0);
   });
+
+  const dagPath = 'docs/inputs/approved-dag.txt';
+  const dagMutations = [
+    ['the previous 168-edge DAG', (dag: string) => dag
+      .replace('021 022 023 034\n', '021 022 023\n')
+      .replace('032      019 029', '032      019')
+      .replace('039      023 029 030 032 033 034 035', '039      023 029 030 035'),
+    'Approved DAG must have 173 edges (found 168)'],
+    ['a wrong edge with the correct count', (dag: string) => dag.replace('039      023 029', '039      019 029'),
+      'Approved DAG SHA-256 mismatch'],
+    ['a cycle with the correct edge count', (dag: string) => dag.replace('002      001\n', '002      028\n'),
+      'Approved DAG contains a cycle'],
+    ['one missing edge', (dag: string) => dag.replace('032      019 029', '032      019'),
+      'Approved DAG must have 173 edges (found 172)'],
+  ] as const;
+
+  for (const [name, mutate, expected] of dagMutations) {
+    void it(`rejects ${name}`, () => {
+      const directory = recordsFixture();
+      const original = readFileSync(join(directory, dagPath), 'utf8');
+      const changed = mutate(original);
+      assert.notEqual(changed, original);
+      write(directory, dagPath, changed);
+      requireFailure('check-registers', directory, expected);
+    });
+  }
 
   void it('F-10 requires the delta register to cover the pinned V1 commits', () => {
     const directory = recordsFixture();

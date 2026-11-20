@@ -67,6 +67,7 @@ export type Step = {
 };
 export type Anchor = { ref: GoalRef; cursor: Cursor };
 export type ControlActivities = {
+  restoreCancellation: () => Promise<void>;
   poll: (anchor: Anchor) => Promise<Poll>;
   commit: (step: Step) => Promise<{ kind: 'ok'; cursor: Cursor } | { kind: 'fenced' }>;
   admit: (anchor: Anchor) => Promise<'ok' | 'blocked'>;

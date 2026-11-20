@@ -76,8 +76,18 @@ async function bounded<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
+export function restoreCancellation(): Promise<void> {
+  return bounded(async () => {
+    const { info, client } = Context.current();
+    const run = info.workflowExecution;
+    if (!run) throw ApplicationFailure.nonRetryable('Missing Goal workflow execution', 'GOAL_INVALID_INPUT');
+    await client.workflow.getHandle(run.workflowId, run.runId).cancel();
+  });
+}
+
 export function controlActivities(order: GoalOrder): ControlActivities {
   return {
+    restoreCancellation,
     poll: input => bounded(() => order.poll(parseInput(anchorSchema, input))),
     commit: input => bounded(() => order.commit(parseInput(stepSchema, input))),
     admit: input => bounded(async () => {

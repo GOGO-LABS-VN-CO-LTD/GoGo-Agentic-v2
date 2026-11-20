@@ -122,8 +122,26 @@ export async function goalWorkflow(start: Start): Promise<void> {
   };
   // Continue-as-new starts a new root cancellation scope. Restore the service
   // cancellation before running any normal work in that execution.
-  if (start.cancelling && !CancellationScope.current().consideredCancelled) {
-    await CancellationScope.nonCancellable(() => getExternalWorkflowHandle(workflowInfo().workflowId).cancel());
+  const root = CancellationScope.current();
+  if (start.cancelling && !root.consideredCancelled) {
+    await CancellationScope.nonCancellable(async () => {
+      if (!patched('v2-restore-cancellation-via-activity')) {
+        await getExternalWorkflowHandle(workflowInfo().workflowId).cancel();
+        return;
+      }
+      while (!root.consideredCancelled) {
+        const observedRepair = repairWake;
+        try {
+          await retryTransition('restoreCancellation', () => control.restoreCancellation());
+          return;
+        } catch (error) {
+          if (!(error instanceof TransitionBlocked)) throw error;
+          log.error('Goal cancellation request could not be restored', { blockId: state.blocked?.id, reason: error.reason });
+          await condition(() => root.consideredCancelled || repairWake !== observedRepair || needsRollover());
+          if (!root.consideredCancelled && needsRollover()) await rollover(true);
+        }
+      }
+    });
   }
   while (!terminal(state.phase) || state.fence || state.cursor.sequence < (state.recoveryThrough ?? 0)) {
     const scope = CancellationScope.current();

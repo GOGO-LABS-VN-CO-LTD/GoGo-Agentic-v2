@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ApplicationFailure, Context } from '@temporalio/activity';
+import { restoreCancellation } from '../../src/temporal/activities.ts';
 import { RETRY_FENCE_SIGNAL, STATE_QUERY, WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
 import type { ControlActivities, Pending, ReasoningActivities, Snapshot, Step } from '../../src/temporal/workflows/protocol.ts';
 import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
@@ -9,9 +10,10 @@ import { namespace } from '../integration/temporal-fixture.ts';
 import { withTopology } from '../integration/temporal-topology.ts';
 
 const unusedRecovery = {
+  restoreCancellation: () => assert.fail('unexpected cancellation restore'),
   block: () => assert.fail('unexpected workflow block'),
   resumeBlocked: () => assert.fail('unexpected resume check'),
-} satisfies Pick<ControlActivities, 'block' | 'resumeBlocked'>;
+} satisfies Pick<ControlActivities, 'restoreCancellation' | 'block' | 'resumeBlocked'>;
 const unusedReconciliation = {
   pauseForReconciliation: () => assert.fail('unexpected reconciliation pause'),
   readReasoningClaim: () => assert.fail('unexpected reasoning claim read'),
@@ -56,6 +58,7 @@ void test('Workflow behavior on the pinned Temporal server', {
       let repaired = false;
       const activities = {
         ...unusedReconciliation,
+        restoreCancellation: unusedRecovery.restoreCancellation,
         poll: ({ cursor }) => {
           const kind = events[cursor.sequence];
           return Promise.resolve(workflowId() === 'retry-cancel' || !kind ? { kind: 'idle' }
@@ -143,6 +146,7 @@ void test('Workflow behavior on the pinned Temporal server', {
       const permanent = () => { throw ApplicationFailure.nonRetryable('invalid fixture row', 'GOAL_SCHEMA_MISMATCH'); };
       const activities = {
         ...unusedReconciliation,
+        restoreCancellation,
         poll: () => Context.current().info.workflowExecution?.workflowId === 'denied-cancel'
           ? Promise.resolve({ kind: 'idle' } as const) : permanent(),
         commit: permanent,
@@ -195,6 +199,9 @@ void test('Workflow behavior on the pinned Temporal server', {
           }
           const state = await until(cancel, s => s.blockRetryAt === null);
           const id = state.blocked?.id ?? assert.fail('missing cancellation block');
+          assert.equal(state.blocked?.reason, 'GOAL_WORKFLOW_CANCELLED');
+          assert.equal(state.blockWriteFailure, 'GOAL_SCHEMA_MISMATCH');
+          assert.equal(state.blockRecorded, false);
           await until(probe, s => s.blockRetryAt === null && s.blockWriteFailure === 'GOAL_RETRY_BUDGET_EXHAUSTED');
           await cancel.signal(RETRY_FENCE_SIGNAL, 'wrong-incident');
           await delay(31_000, undefined, { signal: st.signal });

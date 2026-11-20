@@ -165,12 +165,13 @@ void test('G3 verified author through real providers, critique, Owner approval a
   let knownOpenRouterUsd = 0;
   let unknownOpenRouterCharges = 0;
   let openRouterCalls = 0;
+  let openRouterReservedMicros: number | 'unavailable' = 'unavailable';
   const after = async () => {
+    t.diagnostic(JSON.stringify({ window: before.window, knownOpenRouterUsd, unknownOpenRouterCharges, openRouterReservedMicros }));
     const report = await hostPermit(env.V2_REAL_V1_PERMIT);
     assert.equal(report.window, before.window);
     t.diagnostic(JSON.stringify({ window: report.window, v1Receipt: report.v1Receipt,
-      baseline: before.baseline, before: before.measurement, after: report.measurement,
-      knownOpenRouterUsd, unknownOpenRouterCharges, openRouterReservedMicros: openRouterCalls * reasoningApiReserveMicros }));
+      baseline: before.baseline, before: before.measurement, after: report.measurement }));
   };
   t.after(after);
 
@@ -508,6 +509,17 @@ void test('G3 verified author through real providers, critique, Owner approval a
           t.diagnostic(JSON.stringify({ planDigest: candidate.digest, critique: 'passed', admission: 'open', ...admitted.budget }));
         }));
       } finally { await connection.close(); }
-    } finally { await pool.end(); }
+    } finally {
+      try {
+        const { rows } = await withConnection(topology.admin, sql => sql.query(
+          'SELECT reserved_micros FROM v2.reasoning_windows WHERE scope_id=$1 AND window_id=$2',
+          [scopeKey(gogo), before.window]));
+        const reserved = rows[0]?.reserved_micros;
+        if (typeof reserved === 'number') openRouterReservedMicros = reserved;
+      } catch {
+        // Leave the diagnostic unavailable and preserve any original test failure.
+      }
+      await pool.end();
+    }
   });
 });

@@ -30,7 +30,7 @@ export const openRouterPin = z.strictObject({ provider: id, certifiedContextToke
   pricingReceipt: z.string().regex(/^[0-9a-f]{64}$/) });
 export type OpenRouterPin = z.infer<typeof openRouterPin>;
 export const judgeTransportDigest = (pin: OpenRouterPin) =>
-  canonicalDigest({ endpoint, pin: openRouterPin.parse(pin), deadlineMs, maxTokens, pricing, responseVersion: 1 });
+  canonicalDigest({ endpoint, pin: openRouterPin.parse(pin), deadlineMs, maxTokens, pricing, requestVersion: 2, responseVersion: 1 });
 
 const reply = openRouterReply.extend({ id, model: id });
 const preparedCall = z.strictObject({ intent: ActionIntentSchema, attempt: DeliveryAttemptSchema, invocation: UsageInvocationSchema });
@@ -108,7 +108,7 @@ export function openRouterJudge(authority: JudgeAuthority, freeze: Pick<FreezeMa
           method: 'POST', redirect: 'error', signal: AbortSignal.any([signal, deadline]),
           headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            model: invocation.requested.model, max_tokens: maxTokens, temperature: 0, stream: false,
+            model: invocation.requested.model, max_tokens: maxTokens, stream: false,
             provider: { only: [pin.provider], allow_fallbacks: false, require_parameters: true, max_price: pricing },
             response_format: { type: 'json_object' },
             messages: [{ role: 'system', content: judgeInstruction }, { role: 'user', content }],

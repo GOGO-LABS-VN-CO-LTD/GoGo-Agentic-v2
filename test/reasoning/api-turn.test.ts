@@ -21,18 +21,22 @@ const invocation: UsageInvocation = {
 
 void test('OpenRouter pins the route and records the echoed identity, usage and billed cost', async () => {
   const signal = new AbortController().signal;
+  let request: { usage?: { include?: boolean } } | undefined;
   const turn = openRouterTurn('stub-key', (url, init) => {
     assert.equal(url, 'https://openrouter.ai/api/v1/chat/completions');
     assert.equal(init?.signal, signal);
     assert.equal(init?.redirect, 'error');
     assert.ok(typeof init?.body === 'string');
-    const request = JSON.parse(init.body) as { usage?: { include?: boolean } };
-    assert.partialDeepStrictEqual(request, { model, provider: { only: ['openai'], allow_fallbacks: false,
-      require_parameters: true, max_price: { prompt: 5, completion: 30, request: 0, image: 0 } } });
+    request = JSON.parse(init.body) as { usage?: { include?: boolean } };
     const usage = { ...tokens, ...(request.usage?.include === true && { cost: 0.28 }) };
     return Promise.resolve(Response.json({ ...body, usage }, { status: 200 }));
   });
   const result = await turn('investigator', 'bounded prompt', signal);
+  assert.ok(request);
+  assert.equal(Object.hasOwn(request, 'temperature'), false, 'OpenRouter request must omit temperature');
+  assert.partialDeepStrictEqual(request, { model, usage: { include: true },
+    provider: { only: ['openai'], allow_fallbacks: false,
+      require_parameters: true, max_price: { prompt: 5, completion: 30, request: 0, image: 0 } } });
   assert.equal(result.billedUsd, 0.28);
   assert.deepEqual(result.proposal, { kind: 'proposal' });
   assert.deepEqual(providerVerifiedModel(result.receipt), requested);

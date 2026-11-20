@@ -63,7 +63,7 @@ export function openRouterTurn(key: string, fetcher: typeof fetch = fetch): ApiT
         method: 'POST', redirect: 'error', signal,
         headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          model: route.model, max_tokens: maxTokens, temperature: 0, stream: false,
+          model: route.model, max_tokens: maxTokens, stream: false,
           usage: { include: true },
           provider: { only: ['openai'], allow_fallbacks: false, require_parameters: true, max_price: maxPrice },
           response_format: { type: 'json_object' },

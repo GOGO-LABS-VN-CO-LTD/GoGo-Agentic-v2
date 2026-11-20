@@ -2,7 +2,7 @@ ARG NODE_BASE
 FROM ${NODE_BASE} AS egress
 RUN addgroup -g 10001 agent && adduser -D -u 10001 -G agent agent \
  && mkdir -p /run/egress && chown 10001:10001 /run/egress
-COPY src/launcher/pins.ts src/launcher/egress.ts src/launcher/container-entry.ts /opt/agent/
+COPY src/launcher/pins.ts src/launcher/egress.ts src/launcher/container-entry.ts src/launcher/claude-token.ts /opt/agent/
 USER 10001:10001
 ENTRYPOINT ["node", "--disable-warning=ExperimentalWarning", "--experimental-strip-types", "/opt/agent/container-entry.ts"]
 

@@ -985,6 +985,15 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
       event.activityTaskFailedEventAttributes?.failure?.applicationFailureInfo?.type === REASONING_RECONCILIATION_REQUIRED));
     scanHistory(await handle(path).describe());
     assert.equal(worker.messages.filter(message => message === 'reasoning').length, 1);
+    // The throwing stub has exited without starting an effect. Resolve its retained claim before the next Goal runs.
+    const status = await ingress.status(ownerContext, path);
+    const cancelled = await control(path, 'cancel', status.commandRevision, { kind: 'cancel', confirmed: true, reason: evidence });
+    await stateAt(handle(path), s => s.phase === 'cancelling');
+    await control(path, 'finish', cancelled.event.sequence, { kind: 'finish_cancel', evidence });
+    await handle(path).result();
+    const claim = await withConnection(admin, sql => sql.query(
+      'SELECT status FROM v2.reasoning_segments WHERE scope_id=$1 AND goal_id=$2', [...goalKey(path)]));
+    assert.deepEqual(claim.rows, [{ status: 'reconciled' }]);
     await worker.kill('SIGTERM');
   });
   await t.test('G3-02 Temporal reasoning worker records a receipt-backed read-only critique', async st => {

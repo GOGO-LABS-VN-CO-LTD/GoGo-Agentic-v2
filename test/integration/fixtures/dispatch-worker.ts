@@ -7,6 +7,8 @@ import { Effects } from '../../../src/persistence/effects.ts';
 import type { ResolveEffect } from '../../../src/persistence/effects.ts';
 import { ConnectionBroker, postgresPool } from '../../../src/persistence/postgres.ts';
 import type { JournalHead } from '../../../src/persistence/postgres.ts';
+import { fixtureDispatchCheck } from '../pg-fixture.ts';
+import type { Snapshot } from '../../../src/temporal/workflows/protocol.ts';
 
 export type DispatchWorkerInput = {
   connectionString: string;
@@ -17,13 +19,15 @@ export type DispatchWorkerInput = {
   args: unknown;
   facts: Awaited<ReturnType<ResolveEffect>>;
   digests: PlanDigests;
+  workflow: Snapshot;
 };
 
 async function dispatch(input: DispatchWorkerInput) {
   const context = createTrustedAdapter(() => input.session)(undefined);
   const pool = postgresPool(input.connectionString, 1);
   const broker = new ConnectionBroker(pool, { head: () => Promise.resolve(input.head) });
-  const effects = new Effects(broker, () => Promise.resolve(input.facts), () => Promise.resolve(input.digests));
+  const effects = new Effects(broker, () => Promise.resolve(input.facts), () => Promise.resolve(input.digests),
+    fixtureDispatchCheck(input.workflow));
   try {
     await effects.dispatch(context, input.intent, input.attempt, input.args, async () => {
       process.send?.('invoke-entered');

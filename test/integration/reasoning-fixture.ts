@@ -25,7 +25,7 @@ import { reduce } from '../../src/temporal/workflows/protocol.ts';
 import type { ReasoningAnchor, Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import { callback, decisionAuthority, effectAuthority, epoch, evidence, grant, grantAuthority, hash,
   model, organization, owner, planAuthority, session, tool, worker } from '../contracts/fixtures.ts';
-import { provision, storeGrant } from './pg-fixture.ts';
+import { fixtureDispatchCheck, provision, storeGrant } from './pg-fixture.ts';
 import { environmentId, fields, goalFor } from './temporal-fixture.ts';
 
 const early = '2026-01-01T00:00:00Z';
@@ -243,9 +243,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     } });
   };
   const run = async (reason: Awaited<ReturnType<typeof runtime>>, input = anchor()) =>
-    new MockActivityEnvironment().run(reasoningActivities(order, reason, ref =>
-      Promise.resolve(ref.goal === snapshot.goal && ref.lineage === snapshot.lineage && snapshot.phase === 'executing'
-        && !snapshot.fence && !snapshot.admission)).reason, input);
+    new MockActivityEnvironment().run(reasoningActivities(order, reason, fixtureDispatchCheck(snapshot)).reason, input);
   const dbState = (attempt: string) => withConnection(admin, async sql => {
     const start = (await sql.query(`SELECT started_at IS NOT NULL AS started FROM v2.delivery_attempts
       WHERE scope_id=$1 AND goal_id=$2 AND attempt_id=$3`, [...keys, attempt])).rows[0]?.started;

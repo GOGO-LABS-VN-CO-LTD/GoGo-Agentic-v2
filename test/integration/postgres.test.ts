@@ -36,7 +36,7 @@ import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import { gogo, organization, personal, productB, planAuthority, model, tool, isolation, args, effectAuthority } from '../contracts/fixtures.ts';
 import { testOutboxClaims } from './e02-claims.test.ts';
 import type { DispatchWorkerInput } from './fixtures/dispatch-worker.ts';
-import { bootstrap, CONTAINER_QUOTA, PGVECTOR_IMAGE, provision, storeGrant } from './pg-fixture.ts';
+import { bootstrap, CONTAINER_QUOTA, fixtureDispatchCheck, PGVECTOR_IMAGE, provision, storeGrant } from './pg-fixture.ts';
 import { closeWindow } from './reasoning-fixture.ts';
 
 function latch() {
@@ -254,6 +254,7 @@ function initialOrder(target: GoalPath): Snapshot {
   };
 }
 const mainOrder = initialOrder(path);
+const checkMainDispatch = fixtureDispatchCheck(mainOrder);
 
 async function orderThrough(broker: ConnectionBroker, commands: Commands, sequence: number, orderState = mainOrder) {
   const order = new GoalOrder(broker, contexts.worker, gogo, commands);
@@ -662,6 +663,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const admit = { ...commandFields('admit', 3), kind: 'admit_plan', approvalId: 'approval-owner' };
     await assert.rejects(commands.execute(contexts.worker, admit), /workflow_order_required/);
     await commands.ordered(contexts.worker, admit, await orderThrough(broker, commands, 3));
+    await orderThrough(broker, commands, 4);
     await commands.execute(contexts.gogo, { ...commandFields('usage', 4), kind: 'append_usage', record: usage });
     await assert.rejects(broker.run(contexts.gogo, control, sql =>
       readArtifact(sql, gogo, 'brain', { ...evidence, evidenceId: 'missing' }, () => assert.fail('missing artifact decrypted'))),
@@ -894,7 +896,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     }
   });
 
-  const effects = new Effects(broker, resolveEffect, resolvePlanDigests);
+  const effects = new Effects(broker, resolveEffect, resolvePlanDigests, checkMainDispatch);
   type DispatchFixture = Awaited<ReturnType<typeof seedDispatch>>;
   const lostReply = { kind: 'response_lost' } as const;
   const remoteSuccess = { kind: 'single_match', receipt: evidence } as const;
@@ -988,14 +990,16 @@ void test('PostgreSQL + pgvector persistence and restore', {
       return { ...commandFields(callbackId, revision), path: target.path, kind: 'record_decision', callback: resolved.expected };
     }
     await commands.execute(contexts.gogo, await decision(initialApproval, 2));
+    const order = initialOrder(target.path);
     await commands.ordered(contexts.worker, { ...commandFields(label + '-admit', 3), path: target.path,
-      kind: 'admit_plan', approvalId: initialApproval }, await orderThrough(broker, commands, 3, initialOrder(target.path)));
+      kind: 'admit_plan', approvalId: initialApproval }, await orderThrough(broker, commands, 3, order));
+    await orderThrough(broker, commands, 4, order);
     const nextDecision = await decision(label + '-decision', 4);
     const fixture = await seedDispatch(label, target.plan, 4);
     const dispatcher = new Effects(broker, async () => {
       const current = await resolveEffect();
       return { ...current, grants: { ...grantSnapshot, grants: [approveGrant, toolGrant] } };
-    }, resolvePlanDigests);
+    }, resolvePlanDigests, fixtureDispatchCheck(order));
     return { fixture, dispatcher, commands, nextDecision };
   }
 
@@ -1043,7 +1047,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const fixture = await seedDispatch('invoke-connection');
     const applicationName = 'e01-invoke';
     const dispatchPool = pool('test', 'app', 1, applicationName);
-    const dispatcher = new Effects(new ConnectionBroker(dispatchPool, journal), resolveEffect, resolvePlanDigests);
+    const dispatcher = new Effects(new ConnectionBroker(dispatchPool, journal), resolveEffect, resolvePlanDigests, checkMainDispatch);
     const dispatch = dispatchPaused(fixture, dispatcher);
     try {
       await within(dispatch.pending, 'invoke did not start');
@@ -1113,7 +1117,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
         // The second authorization observes the durable attempt and resolves live facts before invoking.
         if (++checks === 2) await pause();
         return resolveEffect();
-      }, resolvePlanDigests);
+      }, resolvePlanDigests, checkMainDispatch);
       return dispatcher.dispatch(contexts.gogo, fixture.intent, fixture.attempt, args, () => {
         invokes++;
         return Promise.resolve(remoteSuccess);
@@ -1188,7 +1192,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const dispatcher = new Effects(launchBroker, () => {
         authorityChecks++;
         return resolveEffect();
-      }, resolvePlanDigests);
+      }, resolvePlanDigests, checkMainDispatch);
       const [outcome] = await Promise.allSettled([dispatcher.dispatch(contexts.gogo, fixture.intent, fixture.attempt, args, () => {
         invokes++;
         return Promise.resolve(remoteSuccess);
@@ -1228,7 +1232,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
         if (commits === 2 && change === 'config') return { ...digests, effectiveConfigDigest: 'b'.repeat(64) };
         if (commits === 2 && change === 'budget-policy') return { ...digests, budgetPolicyDigest: 'b'.repeat(64) };
         return digests;
-      });
+      }, checkMainDispatch);
       let invokes = 0;
       const result = dispatcher.dispatch(contexts.gogo, intent, attempt, args, () => {
         invokes++;
@@ -1457,7 +1461,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       connectionString: databaseUri('test', 'app', 'e01-killed-worker'), head: await journal.head(),
       session: { version: 1, channel: 'api', scopeEpoch: epoch, sessionId: contexts.gogo.sessionId,
         boundScope: gogo, authenticatedActorId: goal.owner.actorId, selectedPrincipal: contexts.gogo.principal },
-      intent: fixture.intent, attempt: fixture.attempt, args, facts: await resolveEffect(), digests: pinnedDigests,
+      intent: fixture.intent, attempt: fixture.attempt, args, facts: await resolveEffect(), digests: pinnedDigests, workflow: mainOrder,
     };
     const worker = fork(new URL('./fixtures/dispatch-worker.ts', import.meta.url), {
       execArgv: ['--import', 'tsx'],

@@ -10,6 +10,7 @@ import { BlockReasonSchema, Commands, currentOrder, deliverNext, goalKey, lockGo
 import { scopeKey } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 import { anchorSchema, goalRefSchema, project, reasoningAnchorSchema, stepSchema, waitDigest, waitRefSchema } from './wire.ts';
+import { REASONING_RECONCILIATION_REQUIRED } from './workflows/protocol.ts';
 import type { Anchor, BlockReason, ControlActivities, Cursor, GoalRef, Poll, ReasoningActivities, ReasoningAnchor, Step, WaitRef, WorkflowBlock } from './workflows/protocol.ts';
 import type { WorkerControl } from '../contracts/lifecycle.ts';
 
@@ -112,7 +113,7 @@ export class GoalOrder {
     }, () => ({ kind: 'fenced' }));
   }
 
-  async #ordered(input: Anchor, operation: 'admit' | 'timer' | 'stall', wait?: WaitRef): Promise<'ok' | 'blocked'> {
+  async #ordered(input: Anchor, operation: 'admit' | 'timer' | 'stall' | 'reconcile', wait?: WaitRef): Promise<'ok' | 'blocked'> {
     const anchor = anchorSchema.parse(input);
     const proof = lockedProof(anchor);
     if (!proof.token) return 'blocked';
@@ -122,6 +123,8 @@ export class GoalOrder {
       if (!currentOrder(head, proof)) return null;
       const id = canonicalDigest({ anchor, operation });
       const fields = { path, commandId: id, eventId: id, correlationId: id, expectedRevision: anchor.cursor.sequence };
+      if (operation === 'reconcile') return { ...fields, kind: 'goal_control',
+        control: { kind: 'stall', reason: REASONING_RECONCILIATION_REQUIRED } };
       if (operation === 'stall') return { ...fields, kind: 'goal_control', control: { kind: 'stall' } };
       if (operation === 'timer') {
         // Resolve the reference from DB, never reconstruct it from a history digest.
@@ -156,7 +159,7 @@ export class GoalOrder {
   admit(anchor: Anchor) { return this.#ordered(anchor, 'admit'); }
   timer(anchor: Anchor, wait: WaitRef) { return this.#ordered(anchor, 'timer', waitRefSchema.parse(wait)); }
   async stall(anchor: Anchor) { await this.#ordered(anchor, 'stall'); }
-  pauseForReconciliation(anchor: Anchor) { return this.#ordered(anchor, 'stall'); }
+  pauseForReconciliation(anchor: Anchor) { return this.#ordered(anchor, 'reconcile'); }
 
   async block(ref: GoalRef, block: WorkflowBlock): ReturnType<ControlActivities['block']> {
     // Commit the dispatch hold independently of the audit and Owner outbox write.
@@ -220,9 +223,15 @@ export class GoalOrder {
   readReasoningClaim(input: ReasoningAnchor): ReturnType<ControlActivities['readReasoningClaim']> {
     const { ref, cursor, trigger } = reasoningAnchorSchema.parse(input);
     return this.#run<'running' | 'finished' | 'unclaimed'>(ref, async (sql, path, head) => {
-      if (head.workflow_lineage !== ref.lineage) return 'finished';
+      if (head.workflow_lineage !== ref.lineage || (head.workflow_resume_sequence ?? 0) > cursor.sequence) return 'finished';
+      const keys = [...goalKey(path), (trigger ?? cursor).sequence];
+      // claim() takes the same Goal lock. Seal both an absent and a deferred turn
+      // before reporting exhaustion, including after a lost Activity completion.
+      await sql.query(`INSERT INTO v2.reasoning_segments (scope_id,goal_id,sequence,status) VALUES ($1,$2,$3,'exhausted')
+        ON CONFLICT (scope_id,goal_id,sequence) DO UPDATE SET status='exhausted'
+        WHERE reasoning_segments.status='queued'`, keys);
       const row = (await sql.query(`SELECT status FROM v2.reasoning_segments
-        WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3`, [...goalKey(path), (trigger ?? cursor).sequence])).rows[0];
+        WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3`, keys)).rows[0];
       if (row?.status === 'running') return 'running';
       return row?.status === 'complete' || row?.status === 'reconciled' ? 'finished' : 'unclaimed';
     }, () => 'finished', 'metadata');
@@ -232,9 +241,12 @@ export class GoalOrder {
     const eligible = this.#eligible(input);
     return this.#run<Claim>(input.ref, async (sql, path, head) => {
       if (!await eligible(sql, path, head)) return { status: 'superseded' };
-      const existing = await sql.query(`SELECT 1 FROM v2.reasoning_segments
-        WHERE scope_id=$1 AND goal_id=$2 AND status='running'`, [...goalKey(path)]);
-      return existing.rowCount ? { status: 'uncertain' } : { status: 'ready', path };
+      const existing = (await sql.query(`SELECT status FROM v2.reasoning_segments
+        WHERE scope_id=$1 AND goal_id=$2 AND (sequence=$3 OR status='running')
+        ORDER BY (status='running') DESC LIMIT 1`, [...goalKey(path), (input.trigger ?? input.cursor).sequence])).rows[0];
+      if (existing?.status === 'running') return { status: 'uncertain' };
+      if (existing && existing.status !== 'queued') return { status: 'superseded' };
+      return { status: 'ready', path };
     }, () => ({ status: 'superseded' }));
   }
 

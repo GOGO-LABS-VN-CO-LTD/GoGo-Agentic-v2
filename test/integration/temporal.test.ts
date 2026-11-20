@@ -15,7 +15,7 @@ import { postgresPool, withConnection } from '../../src/persistence/postgres.ts'
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { controlActivities } from '../../src/temporal/activities.ts';
 import { opaqueWorkflowId, workflowQueues } from '../../src/temporal/wire.ts';
-import { REASONING_RECONCILIATION_REQUIRED, STATE_QUERY, WAKE_SIGNAL, reduce } from '../../src/temporal/workflows/protocol.ts';
+import { REASONING_RECONCILIATION_REQUIRED, RETRY_FENCE_SIGNAL, STATE_QUERY, WORKFLOW_TYPE, WAKE_SIGNAL, reduce } from '../../src/temporal/workflows/protocol.ts';
 import { gogo, evidence, hash } from '../contracts/fixtures.ts';
 import {
   approvalPath, dependencies, environmentId, fields, fixtureCallback, fixturePlan, goalFor, markers, namespace,
@@ -26,7 +26,7 @@ import type { WorkflowNotice } from '../../src/temporal/store.ts';
 import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
 import { buildSchemaTools, buildTemporalServer, buildTopologyPostgres, withTopology } from './temporal-topology.ts';
 import type { TemporalTopology } from './temporal-topology.ts';
-import { openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
+import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
 
 for (const [name, build] of [
   ['Temporal server', buildTemporalServer],
@@ -277,6 +277,65 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     } finally { await connection.close(); }
   });
 
+  await t.test('R48-07 pre-plan final start checks Temporal while the independent DB hold is denied', async st => {
+    const fixture = await reasoningFixture(admin, broker, retryBindings, 'preplan-fence-before-hold');
+    const { path, sequence, window, workerContext, store } = fixture;
+    const turn = await fixture.begin();
+    await openWindow(admin, retryScope, window);
+    st.after(() => closeWindow(admin, retryScope, window));
+    const input = fixture.anchor();
+    assert.equal((await fixture.order.claim(input)).status, 'ready');
+    assert.ok(await store.reserve(path, sequence, window, turn, 'fixture-nonce', hash));
+    let denyHold = true;
+    class FaultyOrder extends GoalOrder {
+      override poll(anchor: Anchor): ReturnType<GoalOrder['poll']> {
+        if (anchor.ref.goal === input.ref.goal) throw new Error('plan_digest_mismatch');
+        return super.poll(anchor);
+      }
+      override block(...args: Parameters<GoalOrder['block']>): ReturnType<GoalOrder['block']> {
+        if (denyHold) throw Object.assign(new Error('denied hold'), { code: '42501' });
+        return super.block(...args);
+      }
+    }
+    const order = new FaultyOrder(broker, workerContext, retryScope, fixture.commands);
+    const connection = await NativeConnection.connect({ address: endpoint.address });
+    try {
+      const queue = workflowQueues(environmentId, retryScope);
+      const worker = await createGoalWorker({ connection, namespace, environmentId, scope: retryScope,
+        buildId: 'fixture-preplan-fence', order, notifyWorkflow: () => Promise.resolve() });
+      await worker.runUntil(async () => {
+        const run = await client.workflow.start(WORKFLOW_TYPE, { workflowId: opaqueWorkflowId(input.ref.goal),
+          taskQueue: queue.control, args: [{ goal: input.ref.goal, reasoningQueue: queue.reasoning,
+            continuation: { ...fixture.snapshot, reasoningQueue: queue.reasoning, reasoningTrigger: input.cursor } }] });
+        try {
+          const state = await stateAt(run, s => s.fence && !!s.blocked);
+          const id = state.blocked?.id ?? assert.fail('missing recoverable incident');
+          assert.equal(state.blockRecorded, false);
+          assert.partialDeepStrictEqual(await inspectHead(path), { admission_open: false, workflow_fenced: false });
+          const effects = new Effects(broker, async (...args) => ({ ...await fixture.resolve(...args),
+            reasoning: await store.authorizeStart(path, sequence, window, turn, hash, 'fixture-nonce', args[4]),
+          }), () => Promise.resolve({ effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash }),
+          workflowDispatchCheck(client));
+          let calls = 0;
+          await assert.rejects(effects.dispatch(workerContext, turn.intent, turn.attempt, turn.args, () => {
+            calls++;
+            return Promise.resolve({ kind: 'response_lost' });
+          }), /workflow_recovery_required/);
+          assert.equal(calls, 0);
+          const parked = await stateAt(run, s => s.blockRetryAt === null);
+          assert.equal(parked.blockWriteFailure, 'GOAL_AUTHORITY_REVOKED');
+          assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: false, statuses: [] });
+          await effects.reconcile(workerContext, turn.attempt, () => Promise.resolve({ kind: 'proven_absence', receipt: evidence }));
+          assert.equal(await order.defer(input), 'queued');
+          denyHold = false;
+          await run.signal(RETRY_FENCE_SIGNAL, id);
+          await stateAt(run, s => s.blockRecorded === true);
+          await eventually(st.signal, 'pre-plan incident ACK', async () => (await noticesFor(path))[0]?.delivered_at ?? null);
+        } finally { await run.terminate(); }
+      });
+    } finally { await connection.close(); }
+  });
+
   await t.test('R48-02 a worker killed after durable start leaves the claim and reservation for readback', async st => {
     const fixture = await reasoningFixture(admin, broker, retryBindings, 'reasoning-queue-offline');
     const { path, workerContext, store, window, sequence } = fixture;
@@ -295,12 +354,14 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
       await controls.runUntil(async () => {
         await testIngress.submit(fixture.ownerContext, fixture.start);
         await worker.wait('reasoning');
+        const active = await handle(path).query<Snapshot>(STATE_QUERY);
+        const pauseInput = { ref: { goal: active.goal, lineage: active.lineage ?? assert.fail('missing lineage') }, cursor: active.cursor };
         const nonce = 'fixture-nonce';
         assert.equal(await store.reserve(path, sequence, window, turn, nonce, hash), true);
         const effects = new Effects(broker, async (...args) => ({
           ...await fixture.resolve(...args),
           reasoning: await store.authorizeStart(path, sequence, window, turn, hash, nonce, args[4]),
-        }), () => Promise.resolve({ effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash }));
+        }), () => Promise.resolve({ effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash }), workflowDispatchCheck(client));
         // Kill the held Activity from the invocation callback, after #43 commits started_at.
         assert.equal(await effects.dispatch(workerContext, turn.intent, turn.attempt, turn.args, async () => {
           assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: [] });
@@ -326,7 +387,8 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
         const status = await testIngress.status(fixture.ownerContext, path);
         await assert.rejects(testIngress.submit(fixture.ownerContext, { ...fields(path, 'unsafe-resume', status.commandRevision),
           kind: 'goal_control', control: { kind: 'resume', evidence: question } }), /reconciliation_required/);
-        assert.equal((await noticesFor(path)).length, 0);
+        assert.equal(await fixture.order.pauseForReconciliation(pauseInput), 'blocked', 'replayed pause after a lost Activity reply');
+        assert.equal((await noticesFor(path)).length, 1, 'R48-08 ordered pause must enqueue one Owner notice');
         // The synthetic invocation made no remote write. Reconcile before freeing the global claim for later cases.
         await effects.reconcile(workerContext, turn.attempt, () => Promise.resolve({ kind: 'proven_absence', receipt: evidence }));
         const cancelled = await testIngress.submit(fixture.ownerContext, { ...fields(path, 'cancel', status.commandRevision),
@@ -335,6 +397,23 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
         await testIngress.submit(fixture.ownerContext, { ...fields(path, 'finish-cancel', cancelled.event.sequence),
           kind: 'goal_control', control: { kind: 'finish_cancel', evidence } });
         await run.result();
+      });
+      // Restart only the control queue. The reasoning worker is still offline.
+      const deliveries: WorkflowNotice[] = [];
+      const relay = await createGoalWorker({ connection, namespace, environmentId, scope: retryScope,
+        buildId: 'fixture-offline-notice', order: fixture.order, notifyWorkflow: notice => {
+          deliveries.push(notice);
+          return deliveries.length === 1 ? Promise.reject(new Error('lost Owner ACK')) : Promise.resolve();
+        } });
+      await relay.runUntil(async () => {
+        const notice = await eventually(st.signal, 'readback notice ACK', async () => {
+          const rows = await noticesFor(path);
+          assert.equal(rows.length, 1);
+          return rows[0]?.delivered_at ? rows[0] : null;
+        });
+        assert.deepEqual(deliveries.map(({ eventId, code }) => [eventId, code]),
+          Array.from({ length: 2 }, () => [notice.event_id, REASONING_RECONCILIATION_REQUIRED]));
+        assert.equal(await fixture.order.deliverNotice(path, () => assert.fail('duplicate notice')), false);
       });
     } finally { await connection.close(); }
   });
@@ -384,7 +463,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
           }
           return null;
         });
-        assert.equal(await workflowDispatchCheck(client)(ref), false);
+        assert.equal(await workflowDispatchCheck(client)(ref, 'executing'), false);
         const effects = new Effects(broker, () => assert.fail('dispatch reached the resolver while parked'),
           () => assert.fail('dispatch reached plan authority while parked'));
         await assert.rejects(effects.dispatch(fixture.workerContext, turn.intent, turn.attempt, turn.args,

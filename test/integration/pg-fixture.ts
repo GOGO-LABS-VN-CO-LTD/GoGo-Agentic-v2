@@ -2,6 +2,14 @@ import type { Grant } from '../../src/contracts/expansion.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import { migrate, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
+import { allowsWorkflowDispatch } from '../../src/temporal/workflows/protocol.ts';
+import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
+import type { CheckWorkflowDispatch } from '../../src/persistence/effects.ts';
+
+// The DB-only suite drives the ordered workflow snapshot through poll/commit.
+export function fixtureDispatchCheck(state: Snapshot): CheckWorkflowDispatch {
+  return (ref, phase) => Promise.resolve(allowsWorkflowDispatch(state, ref, phase));
+}
 
 export const PGVECTOR_IMAGE = 'pgvector/pgvector:0.8.1-pg17@sha256:3e8b3adfd27b5707128f60956f62a793c3c9326ea8cfaf0eab7adccb5d700b21';
 // Testcontainers takes memory in GiB.

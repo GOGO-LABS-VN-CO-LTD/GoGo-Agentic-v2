@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { project, ensureEnvelope, workflowQueues } from '../../src/temporal/wire.ts';
-import { reduce, shouldRollover } from '../../src/temporal/workflows/protocol.ts';
+import { allowsWorkflowDispatch, reduce, shouldRollover } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot, WaitRef } from '../../src/temporal/workflows/protocol.ts';
 import { gogo, productB } from '../contracts/fixtures.ts';
 
@@ -39,6 +39,19 @@ void test('phase order preserves stop, cancel, verification and approval invaria
   assert.equal(reduce(running, { kind: 'material_replan' }).admission, false);
   assert.equal(reduce(running, { kind: 'complete' }), running);
   assert.equal(reduce(reduce(running, { kind: 'verify' }), { kind: 'complete' }).phase, 'completed');
+});
+
+void test('R48-07 final start requires the matching live phase and an open dispatch path', () => {
+  const ref = { goal: initial.goal, lineage: 'run-1' };
+  const active: Snapshot = { ...initial, ...ref, phase: 'reasoning', reasoning: true };
+  assert.equal(allowsWorkflowDispatch(active, ref, 'reasoning'), true);
+  assert.equal(allowsWorkflowDispatch(active, ref, 'executing'), false);
+  assert.equal(allowsWorkflowDispatch({ ...active, phase: 'executing' }, ref), true);
+  for (const state of [null, { ...active, lineage: 'old' }, { ...active, fence: true },
+    { ...active, reasoning: false }, { ...active, reconciliationPending: true },
+    { ...active, recoveryThrough: 3 }, { ...active, admission: true }]) {
+    assert.equal(allowsWorkflowDispatch(state, ref, 'reasoning'), false);
+  }
 });
 
 void test('scope-derived queue isolation and envelope and history caps', () => {

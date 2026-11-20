@@ -12,12 +12,12 @@ export type Control =
       | 'start_reasoning' | 'start_approved_reasoning' | 'stop' | 'cancel' | 'resume' | 'resume_blocked'
       | 'finish_cancel' | 'critique' | 'verify' | 'complete' | 'stall' };
 
+export const REASONING_RECONCILIATION_REQUIRED = 'GOAL_REASONING_RECONCILIATION_REQUIRED';
 export const blockReasons = [
   'GOAL_SCHEMA_MISMATCH', 'GOAL_INVALID_INPUT', 'GOAL_AUTHORITY_REVOKED', 'GOAL_UNSUPPORTED_REASONING_HISTORY',
   'GOAL_REASONING_FENCED', 'GOAL_PERMANENT_FAILURE', 'GOAL_RETRY_BUDGET_EXHAUSTED', 'GOAL_WORKFLOW_CANCELLED',
-  'GOAL_ADMISSION_RECONCILIATION_REQUIRED',
+  'GOAL_ADMISSION_RECONCILIATION_REQUIRED', REASONING_RECONCILIATION_REQUIRED,
 ] as const;
-export const REASONING_RECONCILIATION_REQUIRED = 'GOAL_REASONING_RECONCILIATION_REQUIRED';
 export type BlockReason = typeof blockReasons[number];
 export type WorkflowBlock = { id: string; reason: BlockReason };
 export type RetryProgress = { failures: number; retryAt: number; reason?: BlockReason };
@@ -40,6 +40,9 @@ export type Snapshot = {
   fence: boolean;
   blocked?: WorkflowBlock | null;
   blockRecorded?: boolean;
+  // A timestamp allows one delayed probe. Null parks writes until an incident-specific redrive.
+  blockRetryAt?: number | null;
+  blockWriteFailure?: BlockReason;
   recoveryThrough?: number;
   reasoningRetry?: RetryProgress;
   reconciliationPending?: boolean;
@@ -47,6 +50,12 @@ export type Snapshot = {
   pending: Pending | null;
   wake: number;
 };
+
+export function allowsWorkflowDispatch(state: Snapshot | null, ref: GoalRef, phase: 'executing' | 'reasoning' = 'executing') {
+  return state?.goal === ref.goal && state.lineage === ref.lineage && state.phase === phase
+    && (phase === 'executing' || state.reasoning) && !state.fence && !state.admission
+    && !state.stallPending && !state.recoveryThrough && !state.reconciliationPending && !state.reasoningRetry?.reason;
+}
 
 export type Step = {
   ref: GoalRef;

@@ -11,7 +11,7 @@ import { scopeKey } from '../persistence/postgres.ts';
 import type { ConnectionBroker } from '../persistence/postgres.ts';
 import { bindGoal } from './store.ts';
 import { ensureEnvelope, opaqueWorkflowId, workflowQueues } from './wire.ts';
-import { STATE_QUERY, WAKE_SIGNAL, WORKFLOW_TYPE } from './workflows/protocol.ts';
+import { allowsWorkflowDispatch, STATE_QUERY, WAKE_SIGNAL, WORKFLOW_TYPE } from './workflows/protocol.ts';
 import type { Snapshot } from './workflows/protocol.ts';
 
 const access = { purpose: 'command', action: 'read' } as const;
@@ -19,11 +19,10 @@ const access = { purpose: 'command', action: 'read' } as const;
 export function workflowDispatchCheck(client: Client): CheckWorkflowDispatch {
   const workflows = new WorkflowClient({ ...client.workflow.options, connection: client.connection,
     queryRejectCondition: 'NOT_OPEN' });
-  return async ref => {
+  return async (ref, phase = 'executing') => {
     const state = await client.connection.withDeadline(Date.now() + 2_000, () =>
       workflows.getHandle(opaqueWorkflowId(ref.goal)).query<Snapshot>(STATE_QUERY)).catch(() => null);
-    return state?.goal === ref.goal && state.lineage === ref.lineage && state.phase === 'executing' && !state.fence && !state.admission
-      && !state.reconciliationPending && !state.reasoningRetry?.reason;
+    return allowsWorkflowDispatch(state, ref, phase);
   };
 }
 

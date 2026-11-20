@@ -262,9 +262,10 @@ export class Commands {
     const { actorId, principalId } = context.principal.subject;
     await sql.query(`INSERT INTO v2.inbox (scope_id,goal_id,command_id,event_id,actor_id,principal_id,request_hash,body)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [...keys, command.commandId, event.eventId, actorId, principalId, requestHash, event]);
+    const workflowNotice = command.kind === 'workflow_block' || mutation.control?.kind === 'stall';
     await sql.query(`INSERT INTO v2.outbox (scope_id,goal_id,sequence,command_id,event_id,body,workflow_control,delivery_channel)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [...keys, event.sequence, event.commandId, event.eventId, event, mutation.control ?? null,
-      command.kind === 'reasoning_notice' ? 'reasoning-notice' : command.kind === 'workflow_block' ? 'workflow-notice' : 'events']);
+      workflowNotice ? 'workflow-notice' : command.kind === 'reasoning_notice' ? 'reasoning-notice' : 'events']);
     await sql.query(`INSERT INTO v2.audit
       (scope_id,goal_id,sequence,command_id,actor_id,principal_id,purpose,correlation_id,event_kind,reference_digest)
       VALUES ($1,$2,$3,$4,$5,$6,'command',$7,$8,$9)`,
@@ -434,7 +435,7 @@ export class Commands {
           if (!reconcile || !await transactionIO(() => reconcile(context, command.path, control))) return deny('reconciliation_required');
           // Only after the resolver proves exit and effect disposition may the immutable turn retry.
           await sql.query(`UPDATE v2.reasoning_segments SET status='queued'
-            WHERE scope_id=$1 AND goal_id=$2 AND status='running'`, keys);
+            WHERE scope_id=$1 AND goal_id=$2 AND status IN ('running','exhausted')`, keys);
           return { ...state, control, kind: 'goal_phase', reference: reference(command.commandId, control) };
         }
         if (control.kind === 'start_approved_reasoning' && (head.workflow_phase !== 'executing' || !head.admission_open
@@ -473,7 +474,7 @@ export class Commands {
         const closesAdmission = ['stop', 'cancel', 'expire', 'stall', 'complete'].includes(control.kind);
         return { ...state, control, kind: 'goal_phase', admissionOpen: closesAdmission ? false : state.admissionOpen,
           needsReconciliation: control.kind === 'resume' ? false : head.workflow_needs_reconciliation || closesAdmission,
-          reference: reference(command.commandId, control) };
+          reference: reference(control.kind === 'stall' ? control.reason ?? 'GOAL_REASONING_FENCED' : command.commandId, control) };
       }
       case 'reasoning_notice': {
         if (context.channel !== 'worker') return deny('workflow_worker_required');

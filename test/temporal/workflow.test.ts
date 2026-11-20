@@ -134,6 +134,99 @@ void test('Workflow behavior on the pinned Temporal server', {
       }));
     });
 
+    await t.test('R48-05 and R48-06 park permanent control failures during reconciliation and cancellation', async st => {
+      const taskQueue = 'unit-control-recovery';
+      const token = 'f'.repeat(64);
+      const fences: string[] = [];
+      const probes: number[] = [];
+      let repaired = false;
+      const permanent = () => { throw ApplicationFailure.nonRetryable('invalid fixture row', 'GOAL_SCHEMA_MISMATCH'); };
+      const activities = {
+        ...unusedReconciliation,
+        poll: () => Context.current().info.workflowExecution?.workflowId === 'denied-cancel'
+          ? Promise.resolve({ kind: 'idle' } as const) : permanent(),
+        commit: permanent,
+        cancelWaiter: () => Promise.resolve(),
+        block: (_ref, block) => {
+          if (block.id === 'transient-probe') {
+            probes.push(Context.current().info.attempt);
+            throw ApplicationFailure.retryable('offline');
+          }
+          if (block.reason === 'GOAL_WORKFLOW_CANCELLED') {
+            fences.push(block.id);
+            if (!repaired) return permanent();
+          }
+          return Promise.resolve('recorded');
+        },
+        resumeBlocked: () => Promise.resolve(null),
+      } satisfies Partial<ControlActivities & ReasoningActivities>;
+      const worker = await Worker.create({ ...workerOptions, taskQueue, activities });
+      await worker.runUntil(async () => {
+        const start = (id: string, continuation?: Snapshot) => client.workflow.start(WORKFLOW_TYPE, {
+          workflowId: id, taskQueue, args: [{ goal: token, reasoningQueue: taskQueue, continuation }],
+        });
+        const pending: Pending = { kind: 'event', sequence: 3, fingerprint: token, control: { kind: 'stop' } };
+        const initial: Snapshot = { goal: token, reasoningQueue: taskQueue, lineage: null,
+          phase: 'reasoning', cursor: { sequence: 2, token }, reconciliationPending: true,
+          reasoning: true, admission: false, fence: false, wait: null, pausedFrom: null, wake: 0, pending: null };
+        const [poll, commit, cancel, probe] = await Promise.all([
+          start('reconcile-poll', { ...initial, reconciliationPending: false,
+            reasoningRetry: { failures: transitionRetry.attempts, retryAt: 0, reason: 'GOAL_RETRY_BUDGET_EXHAUSTED' } }),
+          start('reconcile-commit', { ...initial, pending }), start('denied-cancel'),
+          start('last-fence-probe', { ...initial, fence: true, blocked: { id: 'transient-probe', reason: 'GOAL_SCHEMA_MISMATCH' },
+            blockRetryAt: 1, blockRecorded: false }),
+        ]);
+        try {
+          await cancel.cancel();
+          const until = async (handle: typeof poll, ready: (state: Snapshot) => boolean) => {
+            const signal = AbortSignal.any([st.signal, AbortSignal.timeout(20_000)]);
+            for (;;) {
+              const state = await handle.query<Snapshot>(STATE_QUERY).catch(() => null);
+              if (state && ready(state)) return state;
+              await delay(100, undefined, { signal });
+            }
+          };
+          for (const [run, expected] of [[poll, null], [commit, pending]] as const) {
+            const state = await until(run, s => s.blockRecorded === true);
+            assert.equal(state.blocked?.reason, 'GOAL_SCHEMA_MISMATCH');
+            assert.equal(state.reconciliationPending, Boolean(expected));
+            if (!expected) assert.equal(state.reasoningRetry?.reason, 'GOAL_RETRY_BUDGET_EXHAUSTED');
+            assert.deepEqual(state.pending, expected);
+          }
+          const state = await until(cancel, s => s.blockRetryAt === null);
+          const id = state.blocked?.id ?? assert.fail('missing cancellation block');
+          await until(probe, s => s.blockRetryAt === null && s.blockWriteFailure === 'GOAL_RETRY_BUDGET_EXHAUSTED');
+          await cancel.signal(RETRY_FENCE_SIGNAL, 'wrong-incident');
+          await delay(31_000, undefined, { signal: st.signal });
+          assert.deepEqual(fences, [id], 'permanent write retried without operator redrive');
+          assert.deepEqual(probes, [1, 2, 3], 'only one automatic probe, with bounded SDK retries');
+          repaired = true;
+          await cancel.signal(RETRY_FENCE_SIGNAL, id);
+          await assert.rejects(cancel.result(), { name: 'WorkflowFailedError' });
+          assert.equal((await cancel.describe()).status.name, 'CANCELLED');
+          assert.deepEqual(fences, [id, id]);
+
+          // Exercise the new run's normal entry point with the parked cancellation snapshot.
+          const continued = await client.workflow.start(WORKFLOW_TYPE, { workflowId: 'continued-denied-cancel', taskQueue,
+            args: [{ goal: token, reasoningQueue: taskQueue, continuation: state, cancelling: true }] });
+          try {
+            await until(continued, s => s.blockRetryAt === null && s.blocked?.id === id);
+            assert.deepEqual(fences, [id, id]);
+            await continued.signal(RETRY_FENCE_SIGNAL, id);
+            await assert.rejects(continued.result(), { name: 'WorkflowFailedError' });
+            assert.equal((await continued.describe()).status.name, 'CANCELLED');
+            assert.deepEqual(fences, [id, id, id]);
+          } finally {
+            if ((await continued.describe()).status.name === 'RUNNING') await continued.terminate();
+          }
+        } finally {
+          for (const run of [poll, commit, cancel, probe]) {
+            if ((await run.describe()).status.name === 'RUNNING') await run.terminate();
+          }
+        }
+      });
+    });
+
     await t.test('workflow owns the wait deadline', { timeout: 120_000 }, async st => {
       const goal = 'a'.repeat(64);
       const events: Pending[] = [];

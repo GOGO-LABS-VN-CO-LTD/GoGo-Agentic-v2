@@ -38,7 +38,7 @@ export type EffectReadout = {
 // The resolver runs inside each #43 authority check with the Goal and denial gate locked.
 export type ResolveEffect = (context: TenantContext, intent: ActionIntent, args: unknown, state: PlanState,
   readout: EffectReadout) => Promise<EffectFacts>;
-export type CheckWorkflowDispatch = (ref: GoalRef) => Promise<boolean>;
+export type CheckWorkflowDispatch = (ref: GoalRef, phase?: 'executing' | 'reasoning') => Promise<boolean>;
 
 export class Effects {
   constructor(private readonly broker: ConnectionBroker, private readonly resolve: ResolveEffect,
@@ -86,9 +86,11 @@ export class Effects {
       this.#requireClaim(authorized, claim);
       await this.#requirePending(sql, attempt, claim.token, false);
       const { workflow_phase, workflow_lineage, workflow_key } = state.head;
-      if (workflow_phase === 'executing' && workflow_lineage) {
+      if (workflow_key || workflow_lineage || workflow_phase) {
         const check = this.checkWorkflowDispatch;
-        if (!workflow_key || !check || !await transactionIO(() => check({ goal: workflow_key, lineage: workflow_lineage }))) {
+        const phase = authorized.reasoning?.prePlan ? 'reasoning' : 'executing';
+        if (workflow_phase !== phase || !workflow_lineage || !workflow_key || !check
+            || !await transactionIO(() => check({ goal: workflow_key, lineage: workflow_lineage }, phase))) {
           return deny('workflow_recovery_required');
         }
       }

@@ -11,7 +11,7 @@ export class TransitionBlocked extends Error {
 }
 
 export async function retryTransition<T>(operation: string, run: () => Promise<T>,
-  progress: RetryProgress = { failures: 0, retryAt: 0 }): Promise<T> {
+  progress: RetryProgress = { failures: 0, retryAt: 0 }, attempts: number = transitionRetry.attempts): Promise<T> {
   while (!progress.reason) {
     const delay = progress.retryAt - Date.now();
     if (delay > 0) await sleep(delay);
@@ -25,7 +25,7 @@ export async function retryTransition<T>(operation: string, run: () => Promise<T
         break;
       }
       const attempt = ++progress.failures;
-      if (attempt >= transitionRetry.attempts) {
+      if (attempt >= attempts) {
         progress.reason = 'GOAL_RETRY_BUDGET_EXHAUSTED';
         break;
       }

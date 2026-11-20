@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { REASONING_RECONCILIATION_REQUIRED } from '../temporal/workflows/protocol.ts';
 import { digest, EvidenceRefSchema, id, revision, timestamp } from './scope.ts';
 
 export const WaitSchema = z.strictObject({
@@ -29,7 +30,7 @@ export const OwnerControlSchema = z.discriminatedUnion('kind', [
 export const WorkerControlSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('reasoned'), checkpoint: EvidenceRefSchema, wait: WaitSchema.nullable() }),
   z.strictObject({ kind: z.literal('expire'), wait: EvidenceRefSchema, epoch: revision }),
-  z.strictObject({ kind: z.literal('stall') }),
+  z.strictObject({ kind: z.literal('stall'), reason: z.literal(REASONING_RECONCILIATION_REQUIRED).optional() }),
 ]);
 
 export const LifecycleRecordSchema = z.discriminatedUnion('kind', [

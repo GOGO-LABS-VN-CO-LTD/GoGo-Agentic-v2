@@ -112,6 +112,45 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     t.after(() => closeWindow(admin, scope, window));
   };
 
+  await t.test('R48-07 a live fence closes pre-plan dispatch before the database hold', async t => {
+    const { home, root, slots } = await launcherEnvironment(t);
+    const fixture = await caseFixture(t, bindingsA, 'preplan-live-fence');
+    const turn = await fixture.begin();
+    await openCaseWindow(t, fixture);
+    fixture.snapshot.fence = true;
+    const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0));
+    assert.equal(await fixture.run(await fixture.runtime(launcher, slots, root)), 'superseded');
+    assert.deepEqual(launched, []);
+    assert.equal((await fixture.dbState(turn.attempt.deliveryAttemptId)).start, false);
+  });
+
+  await t.test('R48-09 exhausted readback and late claims serialize in either order', async t => {
+    for (const queued of [false, true]) {
+      const fixture = await caseFixture(t, bindingsA, queued ? 'late-queued' : 'late-first');
+      await fixture.begin();
+      const input = fixture.anchor();
+      if (queued) {
+        assert.equal((await fixture.order.claim(input)).status, 'ready');
+        assert.equal(await fixture.order.readReasoningClaim(input), 'running');
+        assert.equal(await fixture.order.defer(input), 'queued');
+      }
+      assert.equal(await fixture.order.readReasoningClaim(input), 'unclaimed');
+      assert.equal((await fixture.order.claim(input)).status, 'superseded');
+      assert.equal(await fixture.order.readReasoningClaim(input), 'unclaimed', 'lost readback reply');
+      assert.equal((await fixture.order.candidate(input)).status, 'superseded');
+      const block = { id: '83690ad4-3704-427b-b424-ffeebaebb238', reason: 'GOAL_RETRY_BUDGET_EXHAUSTED' } as const;
+      assert.equal(await fixture.order.block(input.ref, block), 'recorded');
+      const resume = await fixture.execute({ ...fields(fixture.path, 'resume', input.cursor.sequence + 1),
+        kind: 'goal_control', control: { kind: 'resume_blocked', blockId: block.id, evidence } });
+      assert.equal(await fixture.order.resumeBlocked(input.ref, block.id), resume.sequence);
+      await fixture.project();
+      assert.equal(await fixture.order.readReasoningClaim(input), 'finished', 'late read cannot seal a disposed turn');
+      const resumed = { ...fixture.anchor(), trigger: input.cursor };
+      assert.equal((await fixture.order.claim(resumed)).status, 'ready');
+      assert.equal(await fixture.order.defer(resumed), 'queued');
+    }
+  });
+
   await t.test('G2-02 pre-plan Owner turn uses the physical start fence without opening plan admission', async t => {
     const { home, root, slots } = await launcherEnvironment(t);
     const fixture = await caseFixture(t, bindingsA, 'g2-preplan');

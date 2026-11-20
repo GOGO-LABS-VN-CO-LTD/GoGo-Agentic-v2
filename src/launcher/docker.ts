@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { launchFailure } from '../contracts/cli.ts';
 import type { LaunchFailure } from '../contracts/cli.ts';
-import { cliArgs, LAUNCH_MS, MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, ROUTES } from '../reasoning/routes.ts';
+import { cliArgs, LAUNCH_MS, MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, CLI_ROUTES } from '../reasoning/routes.ts';
 import type { Role } from '../reasoning/routes.ts';
 import type { EffectFenceToken } from '../persistence/effects.ts';
 import { PRE_TURN_AUTH_EXIT, PRE_TURN_AUTH_LABEL } from './pins.ts';
@@ -123,7 +123,7 @@ export class DockerLauncher {
   }
 
   async prepare(turn: Turn, role: Role, treeInput: string, prompt: string): Promise<PreparedLaunch> {
-    const { provider } = ROUTES[role];
+    const { provider } = CLI_ROUTES[role];
     if (turn.provider !== provider || Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) throw new Error('invalid_agent_input');
     const name = `v2-node-${turn.nonce}`;
     const sidecar = `${z.string().regex(/^[a-z][a-z0-9-]{2,40}$/).parse(this.config.egressPrefix)}-${provider}`;
@@ -187,7 +187,7 @@ export class DockerLauncher {
             throw failed('agent_watchdog_or_removal', result);
           }
           if (!clean) throw failed('agent_watchdog_or_removal', result);
-          return { code: result.code, output: result.output, model: ROUTES[role].model, stderr: result.stderr ?? '',
+          return { code: result.code, output: result.output, model: CLI_ROUTES[role].model, stderr: result.stderr ?? '',
             ...(observed.Config.Labels?.[PRE_TURN_AUTH_LABEL] === 'v1' && result.code === PRE_TURN_AUTH_EXIT
               && result.output === '' && { preTurnRefusal: 'auth' as const }) };
         })();

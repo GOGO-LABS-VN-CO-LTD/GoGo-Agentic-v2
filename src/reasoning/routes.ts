@@ -2,19 +2,27 @@ import { z } from 'zod';
 
 export const Role = z.enum(['supervisor', 'investigator', 'challenger', 'synthesis']);
 export type Role = z.infer<typeof Role>;
-export const ROUTES = {
+export const CLI_ROUTES = {
   supervisor: { provider: 'codex', model: 'gpt-6.2-astra', family: 'gpt', ledger: 'codex_cli' },
   investigator: { provider: 'codex', model: 'gpt-6.2-sol', family: 'gpt', ledger: 'codex_cli' },
   challenger: { provider: 'claude', model: 'claude-fable-5-2', family: 'claude', ledger: 'claude_cli' },
   synthesis: { provider: 'codex', model: 'gpt-6.2-astra', family: 'gpt', ledger: 'codex_cli' },
 } as const satisfies Record<Role, { provider: 'codex' | 'claude'; model: string; family: string; ledger: string }>;
 
+export const ROUTES = {
+  ...CLI_ROUTES,
+  investigator: { provider: 'openrouter', model: 'openai/gpt-6.2-sol', family: 'gpt', ledger: 'api' },
+  synthesis: { provider: 'openrouter', model: 'openai/gpt-6.2-astra', family: 'gpt', ledger: 'api' },
+} as const;
+
+export type ReasoningProvider = typeof ROUTES[Role]['provider'];
+
 export const LAUNCH_MS = 45_000;
 export const MAX_PROMPT_BYTES = 24 * 1024;
 export const MAX_OUTPUT_BYTES = 256 * 1024;
 
 export function cliArgs(role: Role): string[] {
-  const route = ROUTES[role];
+  const route = CLI_ROUTES[role];
   if (route.provider === 'codex') return [
     'exec', '--json', '--ephemeral', '--skip-git-repo-check', '--ignore-user-config', '--ignore-rules',
     '--sandbox', 'read-only', '--config', 'approval_policy="never"', '--config', 'web_search="disabled"',
@@ -27,7 +35,7 @@ export function cliArgs(role: Role): string[] {
 
 // One registered provider destination per dedicated read-only launcher manifest.
 // #43 also checks the exact registered manifest hash and the live capability grant.
-export function launcherTool(provider: 'codex' | 'claude') {
+export function launcherTool(provider: ReasoningProvider) {
   const manifestId = `reasoning-launcher-${provider}`;
   return { manifestId, manifestVersion: 'launcher-v1', argumentSchemaVersion: 'reasoning-args-v1',
     capabilityId: manifestId, purpose: 'reasoning-launch', destination: provider };

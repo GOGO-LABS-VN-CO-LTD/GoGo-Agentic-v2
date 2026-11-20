@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { digest, id } from '../contracts/scope.ts';
-import type { Provider } from './pins.ts';
+import type { ReasoningProvider as Provider } from '../reasoning/routes.ts';
 
 const holderSchema = z.object({ tenant: digest, request: id, nonce: z.uuid(), state: z.enum(['held', 'quarantined']) });
 type Holder = z.infer<typeof holderSchema>;

@@ -22,7 +22,7 @@
     "test:temporal:it": "V2_TEMPORAL_IT=1 V2_TEMPORAL_UNIT=1 node --import tsx --test --test-reporter=tap --test-concurrency=1 --test-timeout=540000 test/integration/temporal.test.ts test/temporal/workflow.test.ts",
     "test:launcher:it": "node --import tsx --test --test-reporter=tap --test-concurrency=1 test/integration/launcher.test.ts",
     "bench:sample": "node --import tsx tools/bench-sample.ts",
-    "test:real-node": "node --import tsx --test --test-reporter=tap --test-concurrency=1 test/integration/real-node.test.ts",
+    "test:real-node": "V2_REAL_NODE_ENTRY=npm node --import tsx --test --experimental-test-isolation=none --test-reporter=tap --test-concurrency=1 test/integration/real-node.test.ts",
     "build:reasoning-images": "node --import tsx tools/reasoning-images.ts",
     "test:temporal:unit": "V2_TEMPORAL_UNIT=1 node --import tsx --test --test-concurrency=1 --test-timeout=540000 test/temporal/*.test.ts"
   },

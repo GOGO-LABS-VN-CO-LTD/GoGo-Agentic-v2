@@ -10,11 +10,19 @@ import { appendUsage } from './usage.ts';
 
 const command = { purpose: 'command', action: 'read' } as const;
 export const judgeReserveMicros = 250_000;
+export const reasoningApiReserveMicros = 1_250_000;
+
+export function apiReserveMicros(invocation: UsageInvocation): number | null {
+  if (invocation.route !== 'api' || invocation.requested.provider !== 'openrouter') return null;
+  if (invocation.phase === 'evaluate' && invocation.agentRole === 'benchmark-judge') return judgeReserveMicros;
+  if ((invocation.phase === 'plan' || invocation.phase === 'execute')
+      && (invocation.agentRole === 'investigator' || invocation.agentRole === 'synthesis')) return reasoningApiReserveMicros;
+  return null;
+}
 
 export async function reserveG3(sql: Sql, window: string, input: UsageInvocation, micros: number): Promise<boolean> {
   const invocation = UsageInvocationSchema.parse(input);
-  if ((invocation.route === 'api' && (invocation.requested.provider !== 'openrouter'
-      || invocation.phase !== 'evaluate' || micros !== judgeReserveMicros))
+  if ((invocation.route === 'api' && micros !== apiReserveMicros(invocation))
       || (invocation.route !== 'api' && (!['codex_cli', 'claude_cli'].includes(invocation.route) || micros !== 0))) {
     return deny('invalid_g3_reservation_route');
   }

@@ -12,7 +12,7 @@ import { allowedAuthority, matchesClientHello } from '../../src/launcher/egress.
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { EMPTY_SCRATCH, evaluate, GRAPH_VERSION } from '../../src/reasoning/graph.ts';
 import { hasTerminalReceipt, readCli, settlement } from '../../src/reasoning/receipt.ts';
-import { ROUTES } from '../../src/reasoning/routes.ts';
+import { CLI_ROUTES, ROUTES } from '../../src/reasoning/routes.ts';
 import { ReasoningStore, Checkpoint, checkpointRef, nextScratch, parseTurn } from '../../src/reasoning/store.ts';
 import { reduce } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
@@ -28,7 +28,7 @@ import { buildReasoningPrompt } from '../../src/reasoning/prompt.ts';
 const scoped = { scope: gogo, brain: 'product-brain', ref: evidence };
 const proposal = { kind: 'proposal', citations: [evidence], summary: 'Verified repository evidence.' };
 const graphInput = { allowed: [evidence], scratch: EMPTY_SCRATCH, epoch, recipient: () => worker };
-const route = ROUTES.investigator;
+const route = CLI_ROUTES.investigator;
 const intent = effectAuthority(planAuthority(), null).recordedIntent;
 const invocation: UsageInvocation = {
   version: 1, invocationId: 'invocation-1', scope: gogo, costCenterId: 'gogo', brainId: null, issueId: '7',
@@ -78,8 +78,11 @@ void test('checkpoint loss, old versions, poisoned scratch, stale route and othe
   const args = { role: 'investigator', snapshot, input: scoped, evidence: [], grantEpoch: epoch, previous: null } as const;
   const attempt = { version: 1, path: intent.path, logicalActionId: intent.logicalActionId, deliveryAttemptId: 'attempt-1',
     sequence: 1, recordedAt: invocation.reservedAt };
-  const turn = parseTurn({ args, intent: { ...intent, approvedAction: { ...intent.approvedAction,
-    argumentsDigest: canonicalDigest(args) } }, attempt, invocation });
+  const { ledger: apiRoute, ...requested } = ROUTES.investigator;
+  const bound = { args, intent: { ...intent, approvedAction: { ...intent.approvedAction,
+    argumentsDigest: canonicalDigest(args) } }, attempt };
+  assert.throws(() => parseTurn({ ...bound, invocation }), /invalid_reasoning_turn_binding/);
+  const turn = parseTurn({ ...bound, invocation: { ...invocation, requested, route: apiRoute } });
   const record = Checkpoint.parse({ version: 1, graph: GRAPH_VERSION, path: { scope: gogo, goalId: intent.path.goalId },
     sequence: 4, args, invocation: invocation.invocationId,
     outcome: evaluate({ ...graphInput, role: 'investigator' }, proposal), receipt: null });
@@ -257,7 +260,7 @@ void test('R49-01 request attestation yields only advisory output', async () => 
   assert.deepEqual(result.advisoryProposal, proposal);
   assert.equal(result.receipt.servedSource, 'attested_requested');
   assert.equal(providerVerifiedModel(settlement(invocation, result.receipt, true)), null);
-  const synthesis = readCli('synthesis', output, 'final', { ...verified, model: ROUTES.synthesis.model });
+  const synthesis = readCli('synthesis', output, 'final', { ...verified, model: CLI_ROUTES.synthesis.model });
   assert.equal(synthesis.receipt.failure?.class, 'identity_unverified');
   assert.equal(synthesis.proposal, undefined);
   assert.equal(synthesis.advisoryProposal, undefined);
@@ -299,6 +302,8 @@ void test('R49-04 model-less Codex settlement rejects provider provenance and re
   assert.ok(UsageLedgerRecordSchema.safeParse(historical).success);
 });
 
+const cliInvocation = invocation;
+
 function continuationFixture(t: TestContext, resumed?: 'resume' | 'answer') {
   const path = { scope: gogo, goalId: intent.path.goalId };
   const first = { ...evidence, revision: 2 };
@@ -308,8 +313,11 @@ function continuationFixture(t: TestContext, resumed?: 'resume' | 'answer') {
   const question = 'Which branch of the approved repository?';
   const objective = 'Review the repository.';
   const commit = 'b'.repeat(40);
-  const args = { role: 'investigator', snapshot: { repositoryId: 'example-repo', commit, files: [{ path: 'src/a.ts', digest: hash }] },
+  const args = { role: 'supervisor', snapshot: { repositoryId: 'example-repo', commit, files: [{ path: 'src/a.ts', digest: hash }] },
     input: scoped, evidence: [], grantEpoch: epoch, previous: resumed === 'resume' ? null : second };
+  const invocation = { ...cliInvocation, agentRole: 'supervisor', requested: {
+    provider: ROUTES.supervisor.provider, model: ROUTES.supervisor.model, family: ROUTES.supervisor.family,
+  } };
   const turn = parseTurn({ args, invocation, intent: { ...intent, expectedRevision: sequence,
     approvedAction: { ...intent.approvedAction, argumentsDigest: canonicalDigest(args) } },
     attempt: { version: 1, path: intent.path, logicalActionId: intent.logicalActionId, deliveryAttemptId: 'attempt-1',

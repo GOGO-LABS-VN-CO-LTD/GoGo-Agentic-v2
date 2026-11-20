@@ -93,7 +93,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     collectorPrincipalId: worker.principalId, observedAt: early, digest: ref.digest };
   const doc: Document = { version: 1, scope, brainId, documentId: goalId + '-document', classification: 'private',
     digest: ref.digest, source, freshUntil: future };
-  const role = critique ? 'challenger' : 'investigator';
+  const role = critique ? 'challenger' : 'supervisor';
   const route = ROUTES[role];
   const requested = { provider: route.provider, model: route.model, family: route.family };
   const manifest = critique ? bindings.challengerManifest : wrongTool ? bindings.wrong : bindings.manifest;

@@ -269,7 +269,10 @@ void test('G3 verified author through real providers, critique, Owner approval a
         },
         critique: { critic, resolve: () => Promise.resolve(critique) },
       });
+      // Reserve revisions for both turn envelopes and the candidate before it is published.
+      let planRevision = 0;
       const provisionTurn = async (role: Role, sequence: number, previous: EvidenceRef | null, critiqueRequestDigest?: string) => {
+        const revision = ++planRevision;
         const name = 'real-' + sequence;
         const identity = modelFor(role);
         const route = ROUTES[role];
@@ -281,11 +284,11 @@ void test('G3 verified author through real providers, critique, Owner approval a
           grant: { grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch },
           tool: { manifestId: manifest.manifestId, manifestVersion: manifest.manifestVersion, manifestHash: canonicalDigest(manifest),
             destination: manifest.destination, argumentSchemaVersion: manifest.argumentSchemaVersion } };
-        const planPath = { ...path, planId: name + '-envelope' };
+        const planPath = { ...path, planId: `real-${revision}-envelope` };
         const tasks = base.plan.tasks.map(item => ({ ...item, path: { ...planPath, taskId: item.path.taskId },
           repositoryId: args.snapshot.repositoryId, baseRevision: commit, allowedPaths: ['README.md'],
           allowedActions: [action], evidence: [input.ref] }));
-        const plan: PlanVersion = { ...base.plan, path: planPath, revision: 1, pinnedModels: [identity], tasks, evidence: [input.ref],
+        const plan: PlanVersion = { ...base.plan, path: planPath, revision, pinnedModels: [identity], tasks, evidence: [input.ref],
           planning: planningMetadata({ requestedBy: owner, tasks, evidence: [input.ref] }, environmentId, identity) };
         const sample = effectAuthority({ ...base, plan, revision: sequence }, null);
         const run = { ...tasks[0]!.path, executionRunId: name + '-run' };
@@ -363,13 +366,13 @@ void test('G3 verified author through real providers, critique, Owner approval a
           let state = await status(item => item.cursor.sequence === 1);
           let previous: EvidenceRef | null = null;
           const runTurn = async (role: Role, requestDigest?: string) => {
-            const revision = state.cursor.sequence;
-            const turn = await provisionTurn(role, revision + 1, previous, requestDigest);
+            const cursorSequence = state.cursor.sequence;
+            const turn = await provisionTurn(role, cursorSequence + 1, previous, requestDigest);
             const control = previous
               ? { kind: 'answer' as const, wait: previous, epoch: state.wait!.epoch, answer: input.ref }
               : { kind: 'start_reasoning' as const };
-            await ingress.submit(ownerContext, { ...fields(path, 'turn-' + revision, revision), kind: 'goal_control', control });
-            state = await status(item => item.cursor.sequence >= revision + 2 && !item.reasoning
+            await ingress.submit(ownerContext, { ...fields(path, 'turn-' + cursorSequence, cursorSequence), kind: 'goal_control', control });
+            state = await status(item => item.cursor.sequence >= cursorSequence + 2 && !item.reasoning
               && (item.phase === 'planning' || item.phase === 'waiting_input'));
             const result = await withConnection(topology.admin, async sql => {
               const reference = (await sql.query(`SELECT workflow_control->'checkpoint' AS ref FROM v2.outbox
@@ -432,7 +435,7 @@ void test('G3 verified author through real providers, critique, Owner approval a
           const title = 'Verify the integration branch and readiness in the pinned README';
           const dod = { ...task.dod[0]!, assertion: 'Record both verified README passages and the Git commit used for the check' };
           const { candidate } = await assembleCandidates(ownerContext, {
-            ...digests, path, revision: state.cursor.sequence + 1, scopeEpoch: epoch, membershipEpoch: epoch, runtimeDigestVersion: 2,
+            ...digests, path, revision: ++planRevision, scopeEpoch: epoch, membershipEpoch: epoch, runtimeDigestVersion: 2,
             planIds: [base.plan.path.planId], parent: null, approvalCapabilityId: base.plan.approvalCapabilityId,
             author: { subject: owner, servedModel: modelFor('synthesis') }, pinnedModels: [modelFor('synthesis'), modelFor('challenger')],
             skillDigests: [hash], riskFloor: 'low', requirements, ownerQuestions: [], evidence: [input], exported,

@@ -119,8 +119,7 @@ jobs:
         if: needs.preflight.outputs.operation == 'real'
         run: |
           raw=$(mktemp -d "$RUNNER_TEMP/brain-raw-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.XXXXXX")
-          publish=$(mktemp -d "$RUNNER_TEMP/brain-export-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.XXXXXX")
-          printf 'raw=%s\nexport=%s\n' "$raw" "$publish" >> "$GITHUB_OUTPUT"
+          printf 'raw=%s\n' "$raw" >> "$GITHUB_OUTPUT"
       - name: Run the reviewed candidate against pinned Cognee
         id: suite
         if: needs.preflight.outputs.operation == 'real'
@@ -141,25 +140,63 @@ jobs:
         if: always() && steps.evidence.outcome == 'success'
         env:
           RAW: ${{ steps.evidence.outputs.raw }}
-          EXPORT: ${{ steps.evidence.outputs.export }}
           SUITE_OUTCOME: ${{ steps.suite.outcome }}
+        shell: python3 {0}
         run: |
-          missing=0
-          for file in tap.log stats.jsonl cognee-redacted.log auth-posture.txt pin.json rebuild-time.json; do
-            if [[ -f "$RAW/$file" && ! -L "$RAW/$file" && -s "$RAW/$file" ]]; then
-              cp -- "$RAW/$file" "$EXPORT/$file"
-            else
-              missing=1
-            fi
-          done
-          if [[ "$SUITE_OUTCOME" == success && "$missing" != 0 ]]; then
-            echo '::error::Real suite succeeded without the required evidence.'
-            exit 1
-          fi
+          import errno
+          import os
+          import shutil
+          import stat
+          import tempfile
+
+          names = ("tap.log", "stats.jsonl", "cognee-redacted.log", "auth-posture.txt", "pin.json", "rebuild-time.json")
+          directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+          publish = tempfile.mkdtemp(prefix="brain-export-", dir=os.environ["RUNNER_TEMP"])
+          dest = os.open(publish, directory_flags)
+          raw = os.open(os.environ["RAW"], directory_flags)
+          staged = {}
+          for name in names:
+              try:
+                  info = os.stat(name, dir_fd=raw, follow_symlinks=False)
+                  if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size:
+                      continue
+                  fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=raw)
+              except FileNotFoundError:
+                  continue
+              except OSError as exc:
+                  if exc.errno == errno.ELOOP:
+                      continue
+                  raise
+              if not os.path.samestat(info, os.fstat(fd)):
+                  os.close(fd)
+                  raise SystemExit("::error::Evidence source changed during collection.")
+              with os.fdopen(fd, "rb") as source:
+                  flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                  with os.fdopen(os.open(name, flags, 0o600, dir_fd=dest), "wb") as target:
+                      shutil.copyfileobj(source, target)
+                      target.flush()
+                      staged[name] = os.fstat(target.fileno())
+
+          if not os.path.samestat(os.fstat(dest), os.lstat(publish)) or set(os.listdir(dest)) != staged.keys():
+              raise SystemExit("::error::Unexpected evidence export contents.")
+          for name, copied in staged.items():
+              info = os.stat(name, dir_fd=dest, follow_symlinks=False)
+              if not os.path.samestat(info, copied) or info.st_ctime_ns != copied.st_ctime_ns or not info.st_size:
+                  raise SystemExit("::error::Invalid staged evidence file.")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"export={publish}", file=output)
+          if os.environ["SUITE_OUTCOME"] == "success" and staged.keys() != set(names):
+              raise SystemExit("::error::Real suite succeeded without the required evidence.")
       - uses: actions/upload-artifact@v4
-        if: always() && steps.evidence.outcome == 'success'
+        if: always() && steps.collect.outputs.export != ''
         with:
           name: brain-real-${{ needs.preflight.outputs.sha }}-${{ github.run_attempt }}
-          path: ${{ steps.evidence.outputs.export }}/
+          path: |
+            ${{ steps.collect.outputs.export }}/tap.log
+            ${{ steps.collect.outputs.export }}/stats.jsonl
+            ${{ steps.collect.outputs.export }}/cognee-redacted.log
+            ${{ steps.collect.outputs.export }}/auth-posture.txt
+            ${{ steps.collect.outputs.export }}/pin.json
+            ${{ steps.collect.outputs.export }}/rebuild-time.json
           if-no-files-found: ${{ steps.suite.outcome == 'success' && 'error' || 'ignore' }}
           retention-days: 14

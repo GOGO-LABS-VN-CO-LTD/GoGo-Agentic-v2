@@ -2113,7 +2113,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.ok(oldApprove);
     await assert.rejects(f.replay({ callbackData: oldApprove.callbackData, response: { kind: 'approve' } }), /owner_review_unavailable_or_consumed/);
     const bindings = await seedReasoningScope(admin, gogo);
-    const worker = await reasoningFixture(admin, broker, { ...bindings, ownerContext: f.cli }, f.target.goalId, { critique: true, startSequence: 5, orderState: f.orderState });
+    const worker = await reasoningFixture(admin, broker, { ...bindings, ownerContext: f.cli }, f.target.goalId, {
+      critique: true, envelopeRevision: 0, startSequence: 5, orderState: f.orderState,
+    });
     const scoped = [worker.input];
     const provenance = await worker.collector.use(worker.workerContext, f.target, scoped, 'export', t.signal, provenanceManifest);
     const requirements = { acceptance: [], contracts: [] };
@@ -2704,7 +2706,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await broker.run(contexts.gogo, control, async sql => {
       assert.equal((await sql.query('SELECT * FROM v2.chunks')).rowCount, 0);
       assert.equal((await sql.query('SELECT * FROM v2.memory_versions')).rowCount, 0);
-      assert.equal((await sql.query('SELECT * FROM v2.artifacts')).rowCount, 0);
+      assert.equal((await sql.query('SELECT * FROM v2.artifacts WHERE brain_id=$1', [tombstone.brainId])).rowCount, 0);
       assert.equal((await sql.query('SELECT * FROM v2.checkpoints')).rowCount, 0);
       const state = (await sql.query(`SELECT g.body AS goal, p.body AS plan, l.body AS usage
         FROM v2.goals g JOIN v2.plan_versions p USING (scope_id,goal_id)

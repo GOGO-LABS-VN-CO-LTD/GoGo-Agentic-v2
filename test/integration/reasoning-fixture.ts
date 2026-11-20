@@ -60,7 +60,8 @@ export async function seedReasoningScope(admin: ConnectionPool, scope: Product) 
     for (const context of [ownerContext, workerContext]) {
       const { principal } = context;
       await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
-        VALUES ($1,$2,$3,$4,$5,ARRAY['command','jobs','dispatch','knowledge'],ARRAY['read','export','goal_read','command','jobs','dispatch','finance'])`,
+        VALUES ($1,$2,$3,$4,$5,ARRAY['command','jobs','dispatch','knowledge'],ARRAY['read','export','goal_read','command','jobs','dispatch','finance'])
+        ON CONFLICT (scope_id,principal_id,actor_id) DO NOTHING`,
       [scopeKey(scope), principal.subject.principalId, principal.subject.actorId, principal.role, epoch]);
     }
     for (const entry of [manifest, challengerManifest, wrong]) {
@@ -75,8 +76,8 @@ export async function seedReasoningScope(admin: ConnectionPool, scope: Product) 
 type FixtureScope = Awaited<ReturnType<typeof seedReasoningScope>>;
 
 export async function reasoningFixture(admin: ConnectionPool, broker: ConnectionBroker, bindings: FixtureScope, goalId: string,
-  { approved = false, wrongTool = false, critique = false, startSequence, orderState, window = `${goalId}-window`, reconcileAdmission }: {
-    approved?: boolean; wrongTool?: boolean; critique?: boolean; startSequence?: number; orderState?: Snapshot; window?: string;
+  { approved = false, wrongTool = false, critique = false, envelopeRevision = 2, startSequence, orderState, window = `${goalId}-window`, reconcileAdmission }: {
+    approved?: boolean; wrongTool?: boolean; critique?: boolean; envelopeRevision?: number; startSequence?: number; orderState?: Snapshot; window?: string;
     reconcileAdmission?: CommandAuthority['reconcileAdmission'];
   } = {}) {
   const { scope, ownerContext, workerContext } = bindings;
@@ -116,7 +117,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
       destination: manifest.destination, argumentSchemaVersion: manifest.argumentSchemaVersion } };
   const tasks = [{ ...base.plan.tasks[0]!, path: taskPath, repositoryId: repo, baseRevision: commit,
     allowedPaths: ['proof.txt'], allowedActions: [action], evidence: [ref] }];
-  const envelope: PlanVersion = { ...base.plan, path: planPath, revision: 2, pinnedModels: [requested, critic], evidence: [ref], tasks,
+  const envelope: PlanVersion = { ...base.plan, path: planPath, revision: envelopeRevision, pinnedModels: [requested, critic], evidence: [ref], tasks,
     planning: planningMetadata({ requestedBy: base.plan.requestedBy, tasks, evidence: [ref] }, environmentId, requested) };
   const callbackAt = (revision: number) => ({ ...callback({ ...base, plan: envelope, revision }), callbackId: `${goalId}-callback`, expiresAt: future });
   const commands = new Commands(broker, {

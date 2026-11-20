@@ -2477,7 +2477,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     changed = false;
     await approve();
     const approval = ApprovalSchema.parse((await f.readRows('approvals'))[0]?.body);
-    await f.commands.ordered(contexts.worker, { ...commandFields('g3-fresh-admit', 4), path: f.target,
+    await f.commands.ordered(contexts.worker, { ...commandFields(f.target.goalId + '-admit', 4), path: f.target,
       kind: 'admit_plan', approvalId: approval.approvalId }, await orderThrough(broker, f.commands, 4, f.orderState));
 
     const trigger = { evidenceId: 'g3-fresh-source', revision: 1, digest: sha256('changed safe base') };

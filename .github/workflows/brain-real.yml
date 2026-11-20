@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       candidate_sha:
-        description: Full commit SHA at the selected ref
+        description: Full commit SHA of the reviewed candidate
         required: true
         type: string
       operation:
@@ -28,65 +28,138 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || vars.BRAIN_REAL_GATE0 == 'approved'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     outputs:
       operation: ${{ steps.candidate.outputs.operation }}
+      sha: ${{ steps.candidate.outputs.sha }}
+      attempt: ${{ steps.candidate.outputs.attempt }}
+      job_minutes: ${{ steps.budget.outputs.job_minutes }}
+      driver_minutes: ${{ steps.budget.outputs.driver_minutes }}
     steps:
-      - name: Verify selected candidate
+      - name: Select immutable candidate and verify the control ref
         id: candidate
         env:
           DISPATCH_SHA: ${{ inputs.candidate_sha }}
           REQUESTED_OPERATION: ${{ inputs.operation }}
+          REF_PROTECTED: ${{ github.ref_protected }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
             operation=real
+            candidate="$GITHUB_SHA"
           else
-            [[ "$DISPATCH_SHA" == "$GITHUB_SHA" ]] || { echo "::error::Select the ref with the requested SHA."; exit 1; }
             operation="$REQUESTED_OPERATION"
+            candidate="$DISPATCH_SHA"
           fi
-          case "$operation" in
-            validate|real|cleanup) echo "operation=$operation" >> "$GITHUB_OUTPUT";;
-            *) exit 1;;
-          esac
+          [[ "$candidate" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Provide a full candidate SHA."; exit 1; }
+          case "$operation" in validate|real|cleanup) ;; *) exit 1;; esac
+          if [[ "$operation" != validate && ("$GITHUB_REF" != refs/heads/develop || "$REF_PROTECTED" != true) ]]; then
+            echo 'BLOCKED: Real and cleanup operations require the protected develop workflow.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          printf 'operation=%s\nsha=%s\nattempt=%s\n' "$operation" "$candidate" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
+          path: control
           persist-credentials: false
-      - name: Validate test-only Compose project
-        run: docker compose -f deploy/cognee/compose.yml config --quiet
-      - name: Require recorded Gate 0 and real suite before allocating the Mac mini
-        if: steps.candidate.outputs.operation == 'real'
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.candidate.outputs.sha }}
+          path: candidate
+          persist-credentials: false
+      - name: Verify checkout and validate candidate Compose project
+        env:
+          CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
+        run: |
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE_SHA"
+          docker compose -f candidate/deploy/cognee/compose.yml config --quiet
+      - name: Require Gate 0 approval and an available driver
+        if: steps.candidate.outputs.operation != 'validate'
         env:
           GATE0: ${{ vars.BRAIN_REAL_GATE0 }}
         run: |
-          if [[ "$GATE0" != approved || ! -f deploy/cognee/run-real.sh ]]; then
+          if [[ "$GATE0" != approved || ! -f candidate/deploy/cognee/run-real.sh || -L candidate/deploy/cognee/run-real.sh ]]; then
             echo 'BLOCKED: Gate 0 approval or the real test driver is missing.' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+      - name: Allocate remaining Mac mini time for the ICT day
+        id: budget
+        if: steps.candidate.outputs.operation != 'validate'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 control/deploy/cognee/daily-budget.py
 
   brain-real:
     needs: preflight
-    if: needs.preflight.outputs.operation == 'real' || needs.preflight.outputs.operation == 'cleanup'
+    if: >-
+      github.ref == 'refs/heads/develop' && github.ref_protected &&
+      needs.preflight.outputs.attempt == github.run_attempt &&
+      (needs.preflight.outputs.operation == 'real' || needs.preflight.outputs.operation == 'cleanup')
     runs-on:
       group: gogo-pool
       labels: [self-hosted, macOS, ARM64, gogo-shared]
-    timeout-minutes: 30
+    timeout-minutes: ${{ fromJSON(needs.preflight.outputs.job_minutes || '3') }}
     steps:
       - uses: actions/checkout@v4
-        id: checkout
+        id: control
         with:
           ref: ${{ github.sha }}
+          path: control
           persist-credentials: false
-      - name: Run the pinned Cognee suite against synthetic fixtures
+      - uses: actions/checkout@v4
         if: needs.preflight.outputs.operation == 'real'
-        timeout-minutes: 27
-        run: bash deploy/cognee/run-real.sh
-      - name: Remove the Cognee test project and its disposable data
-        if: always() && steps.checkout.outcome == 'success'
-        run: docker compose -f deploy/cognee/compose.yml down --volumes --timeout 10
-      - uses: actions/upload-artifact@v4
-        if: always() && needs.preflight.outputs.operation == 'real'
         with:
-          name: brain-real-${{ github.sha }}
-          path: brain-real-evidence/
-          if-no-files-found: warn
+          ref: ${{ needs.preflight.outputs.sha }}
+          path: candidate
+          persist-credentials: false
+      - name: Prepare fresh evidence paths
+        id: evidence
+        if: needs.preflight.outputs.operation == 'real'
+        run: |
+          raw=$(mktemp -d "$RUNNER_TEMP/brain-raw-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.XXXXXX")
+          publish=$(mktemp -d "$RUNNER_TEMP/brain-export-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.XXXXXX")
+          printf 'raw=%s\nexport=%s\n' "$raw" "$publish" >> "$GITHUB_OUTPUT"
+      - name: Run the reviewed candidate against pinned Cognee
+        id: suite
+        if: needs.preflight.outputs.operation == 'real'
+        timeout-minutes: ${{ fromJSON(needs.preflight.outputs.driver_minutes || '1') }}
+        env:
+          BRAIN_REAL_CANDIDATE_SHA: ${{ needs.preflight.outputs.sha }}
+          BRAIN_REAL_EVIDENCE_DIR: ${{ steps.evidence.outputs.raw }}
+          BRAIN_REAL_COMPOSE: ${{ github.workspace }}/control/deploy/cognee/compose.yml
+        working-directory: candidate
+        run: |
+          test "$(git rev-parse HEAD)" = "$BRAIN_REAL_CANDIDATE_SHA"
+          bash deploy/cognee/run-real.sh
+      - name: Remove the Cognee test project and its disposable data
+        if: always() && steps.control.outcome == 'success'
+        run: docker compose -f control/deploy/cognee/compose.yml down --volumes --timeout 10
+      - name: Stage designated redacted evidence files
+        id: collect
+        if: always() && steps.evidence.outcome == 'success'
+        env:
+          RAW: ${{ steps.evidence.outputs.raw }}
+          EXPORT: ${{ steps.evidence.outputs.export }}
+          SUITE_OUTCOME: ${{ steps.suite.outcome }}
+        run: |
+          missing=0
+          for file in tap.log stats.jsonl cognee-redacted.log auth-posture.txt pin.json rebuild-time.json; do
+            if [[ -f "$RAW/$file" && ! -L "$RAW/$file" && -s "$RAW/$file" ]]; then
+              cp -- "$RAW/$file" "$EXPORT/$file"
+            else
+              missing=1
+            fi
+          done
+          if [[ "$SUITE_OUTCOME" == success && "$missing" != 0 ]]; then
+            echo '::error::Real suite succeeded without the required evidence.'
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.evidence.outcome == 'success'
+        with:
+          name: brain-real-${{ needs.preflight.outputs.sha }}-${{ github.run_attempt }}
+          path: ${{ steps.evidence.outputs.export }}/
+          if-no-files-found: ${{ steps.suite.outcome == 'success' && 'error' || 'ignore' }}
           retention-days: 14

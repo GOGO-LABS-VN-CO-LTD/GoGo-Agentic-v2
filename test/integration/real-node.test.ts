@@ -207,7 +207,7 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
         resolveEffect: () => Promise.resolve({ currentRepositoryRevision: git(['rev-parse', 'HEAD^{commit}']).toString().trim(), currentRisk: 'low',
           grants, budgetAuthorized: !watchdog.signal.aborted }),
         resolvePlanDigests: () => Promise.resolve(digests),
-        recipient: () => worker, notify: event => { t.diagnostic(JSON.stringify({ notice: event.code, attempt: event.attempt })); return Promise.resolve(); },
+        recipient: () => worker, notify: event => { t.diagnostic(JSON.stringify({ notice: event.code, attempt: event.attempt, failure: event.failure })); return Promise.resolve(); },
         v1Permit: async provider => provider === 'codex' && !watchdog.signal.aborted
           && (await hostPermit(env.V2_REAL_V1_PERMIT)).window === before.window ? () => {} : null,
       });
@@ -283,10 +283,11 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
           const ledger = UsageLedgerRecordSchema.parse(result.usage);
           assert.equal(ledger.kind, 'settlement');
           assert.deepEqual(ledger.served, identity);
+          assert.equal(ledger.servedSource, 'attested_requested');
           assert.ok(checkpoint.outcome.kind !== 'wait');
           assert.ok(checkpoint.outcome.reply.citations.some(ref => canonicalDigest(ref) === canonicalDigest(input.ref)));
           t.diagnostic(JSON.stringify({ invocation: ledger.invocation.invocationId, citation: input.ref,
-            served: ledger.served, receipt: result.receipts[0]?.evidence_digest, units: ledger.units, cost: ledger.cost }));
+            served: ledger.served, servedSource: ledger.servedSource, receipt: result.receipts[0]?.evidence_digest, units: ledger.units, cost: ledger.cost }));
         }));
       } finally { await connection.close(); }
     } finally { await pool.end(); }

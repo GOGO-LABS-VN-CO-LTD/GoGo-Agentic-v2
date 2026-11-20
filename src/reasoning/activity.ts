@@ -4,6 +4,8 @@ import { authorizeClarification, contextUnknowns } from '../context/assessment.t
 import type { ContextRequirements, DecisionNeed } from '../context/assessment.ts';
 import { EvidenceFailure, provenanceManifest } from '../context/collection.ts';
 import type { Collected } from '../context/collection.ts';
+import { launchFailure } from '../contracts/cli.ts';
+import type { LaunchFailure } from '../contracts/cli.ts';
 import { canonicalDigest } from '../contracts/digests.ts';
 import { deny, sameScope } from '../contracts/scope.ts';
 import type { GoalPath, Subject } from '../contracts/scope.ts';
@@ -13,13 +15,14 @@ import type { ResolvePlanDigests } from '../persistence/commands.ts';
 import { withTimeout } from '../persistence/postgres.ts';
 import type { ConnectionBroker } from '../persistence/postgres.ts';
 import type { RunReasoning } from '../temporal/activities.ts';
+import { LauncherError } from '../launcher/docker.ts';
 import type { DockerLauncher, PreparedLaunch } from '../launcher/docker.ts';
 import { makeSnapshot } from '../launcher/snapshot.ts';
 import type { ProviderSlots } from '../launcher/slots.ts';
 import type { Provider } from '../launcher/pins.ts';
 import { evaluate, GRAPH_VERSION, loadGraph } from './graph.ts';
 import type { Outcome } from './graph.ts';
-import { readCli, settlement } from './receipt.ts';
+import { hasTerminalReceipt, lost, readCli, settlement } from './receipt.ts';
 import { launcherTool, LAUNCH_MS, MAX_PROMPT_BYTES, ROUTES } from './routes.ts';
 import type { Role } from './routes.ts';
 import { LaunchArguments, nextScratch } from './store.ts';
@@ -35,7 +38,7 @@ type Config = {
   recipient(path: GoalPath, role: Role): Subject;
   // A trusted operator adapter ensures the shared V1 credential slot and measured host reserve.
   v1Permit(provider: Provider): Promise<(() => void) | null>;
-  notify(event: { path: GoalPath; provider: Provider; code: Notice; attempt: string; eventId: string }): Promise<void>;
+  notify(event: { path: GoalPath; provider: Provider; code: Notice; attempt: string; eventId: string; failure?: LaunchFailure | null }): Promise<void>;
 };
 
 // Pass this adapter to Effects for the dedicated read-only tool. #43 invokes
@@ -104,8 +107,8 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
     const scratch = nextScratch(prior, turn);
 
     const attemptId = attempt.deliveryAttemptId;
-    const notify = async (code: Notice) => {
-      await store.notice(path, sequence, attemptId, route.provider, code);
+    const notify = async (code: Notice, failure?: LaunchFailure) => {
+      await store.notice(path, sequence, attemptId, route.provider, code, failure);
     };
     const wait = (code: string): Extract<Outcome, { kind: 'wait' }> => ({ kind: 'wait', code, scratch });
     let manifest: ReturnType<typeof provenanceManifest> = [];
@@ -149,6 +152,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
     let snapshot: Awaited<ReturnType<typeof makeSnapshot>> | undefined;
     let quarantine = false;
     let reserved = false;
+    let failure: LaunchFailure | undefined;
     // Heartbeats carry no input, process output, evidence or token.
     const pump = setInterval(() => { if (!signal.aborted) input.progress(); }, 750);
     try {
@@ -200,9 +204,10 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
       });
       if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) return await persist(wait('context_prompt_too_large'), null);
       try { prepared = await launcher.prepare(slot, args.role, snapshot.tree, prompt); }
-      catch {
+      catch (error) {
         quarantine = true;
-        await notify('provider_quarantined');
+        failure = error instanceof LauncherError ? error.failure : launchFailure(null);
+        await notify('provider_quarantined', failure);
         return persist(wait('provider_quarantined'), null);
       }
       const launch = prepared;
@@ -222,11 +227,19 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
         confirmed = await effects.dispatch(store.context, intent, attempt, args, async (_attempt, fence, deadline) => {
           // The #43 start transaction just rechecked the exact export manifest.
           const execution = AbortSignal.any([deadline, signal]);
-          const response = await launch.start(fence, execution);
-          const parsed = readCli(args.role, response.output, invocation.invocationId);
+          // The effect deadline can win the race against Docker close/inspect.
+          deadline.addEventListener('abort', () => { failure ??= launchFailure(null, '', 'timeout'); }, { once: true });
+          let response;
+          try { response = await launch.start(fence, execution); }
+          catch (error) {
+            failure ??= error instanceof LauncherError ? error.failure : launchFailure(null);
+            throw error;
+          }
+          const parsed = readCli(args.role, response.output, invocation.invocationId, response);
+          failure = parsed.receipt.failure;
           const served = parsed.receipt.served;
           let outcome: Outcome = wait('provider_unavailable');
-          if (response.code === 0 && served?.model === route.model && served.family === route.family) {
+          if (!failure && response.code === 0 && served?.model === route.model && served.family === route.family) {
             try {
               const current = await recheck(execution);
               const decision = config.decision;
@@ -248,6 +261,10 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
             } catch (error) {
               const code = error instanceof EvidenceFailure ? error.code : 'invalid_reasoning_output';
               if (code === 'policy_unavailable' || code === 'github_unavailable') await notify('context_recovery_required');
+              if (code === 'invalid_reasoning_output') {
+                failure = launchFailure(response.code, response.stderr, 'cli_error');
+                parsed.receipt.failure = failure;
+              }
               clarification = undefined;
               decisionManifest = [];
               outcome = { kind: 'wait', code, scratch };
@@ -255,7 +272,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
           }
           observation = { outcome, receipt: parsed.receipt };
           await store.observe(path, sequence, turn, observation, [...manifest, ...decisionManifest], clarification?.search);
-          if (parsed.receipt.raw.source === 'unavailable') return { kind: 'response_lost' };
+          if (!hasTerminalReceipt(parsed.receipt)) return { kind: 'response_lost' };
           const receipt = { evidenceId: attemptId, revision: attempt.sequence, digest: canonicalDigest(observation) };
           return { kind: 'single_match', receipt };
         }, { invokeTimeoutMs: LAUNCH_MS }) === 'confirmed';
@@ -272,16 +289,18 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
       } finally {
         // A receipt can survive a rejected/lost effect ack. Never replay it as a
         // fresh call. If there is no observed usage, preserve a reasoned unknown.
-        await store.settle(path, settlement(invocation, observation?.receipt ?? (!launch.didStart() ? {
-          raw: { source: 'unavailable', reason: 'pending_reconciliation' }, served: null, providerRequestId: null,
-        } : undefined), observation?.outcome.kind !== 'wait' && confirmed));
+        if (launch.didStart() && !observation) failure ??= launchFailure(null);
+        let receipt = observation?.receipt;
+        if (!receipt && failure) receipt = { ...lost, failure };
+        if (!receipt && !launch.didStart()) receipt = { ...lost, raw: { source: 'unavailable', reason: 'pending_reconciliation' } };
+        await store.settle(path, settlement(invocation, receipt, observation?.outcome.kind !== 'wait' && confirmed));
       }
       if (!confirmed || !observation) {
-        await notify('reconciliation_required');
+        await notify('reconciliation_required', failure);
         return deny('reasoning_effect_reconciliation_required');
       }
       if (observation.outcome.kind === 'wait' && observation.outcome.code === 'provider_unavailable') {
-        await notify('provider_unavailable');
+        await notify('provider_unavailable', failure);
         await store.retryable(path, sequence, turn);
         return 'queued';
       }
@@ -295,7 +314,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
         const stopped = !prepared || await prepared.cleanup();
         if (quarantine || !stopped) {
           slots.quarantine(slot);
-          if (!quarantine) await notify('provider_quarantined');
+          if (!quarantine) await notify('provider_quarantined', failure ?? launchFailure(null));
         } else {
           await snapshot?.dispose();
           releaseV1?.();

@@ -2,13 +2,15 @@ import { spawn } from 'node:child_process';
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
+import { launchFailure } from '../contracts/cli.ts';
+import type { LaunchFailure } from '../contracts/cli.ts';
 import { cliArgs, LAUNCH_MS, MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, ROUTES } from '../reasoning/routes.ts';
 import type { Role } from '../reasoning/routes.ts';
 import type { EffectFenceToken } from '../persistence/effects.ts';
 import { exactPath } from './snapshot.ts';
 import type { Turn } from './slots.ts';
 
-type Result = { code: number | null; output: string; interrupted: boolean };
+type Result = { code: number | null; output: string; interrupted: boolean; stderr?: string; timedOut?: boolean };
 export type DockerClient = (argv: readonly string[], options?: {
   input?: string; signal?: AbortSignal; timeout?: number;
 }) => Promise<Result>;
@@ -16,12 +18,13 @@ export type DockerClient = (argv: readonly string[], options?: {
 export function dockerClient(binary: string, socket: string): DockerClient {
   if (!binary.startsWith('/') || !socket.startsWith('unix:///')) throw new Error('invalid_local_docker_endpoint');
   return (argv, options = {}) => new Promise((resolve, reject) => {
-    const signal = AbortSignal.any([AbortSignal.timeout(options.timeout ?? 3500),
-      ...(options.signal ? [options.signal] : [])]);
+    const timer = AbortSignal.timeout(options.timeout ?? 3500);
+    const signal = options.signal ? AbortSignal.any([timer, options.signal]) : timer;
     signal.throwIfAborted();
     const child = spawn(binary, [...argv], { env: { PATH: '/usr/bin:/bin', DOCKER_HOST: socket },
       stdio: ['pipe', 'pipe', 'pipe'] });
     const chunks: Buffer[] = [];
+    const stderr: Buffer[] = [];
     let size = 0;
     let interrupted = false;
     const stop = () => {
@@ -37,14 +40,19 @@ export function dockerClient(binary: string, socket: string): DockerClient {
       size += chunk.length;
       if (size > MAX_OUTPUT_BYTES) stop();
     };
-    child.stderr.on('data', read);
+    child.stderr.on('data', (chunk: Buffer) => {
+      read(chunk);
+      if (!interrupted) stderr.push(chunk);
+    });
     child.stdout.on('data', (chunk: Buffer) => {
       read(chunk);
       if (!interrupted) chunks.push(chunk);
     });
     child.once('close', code => {
       signal.removeEventListener('abort', stop);
-      resolve({ code, interrupted, output: Buffer.concat(chunks).toString('utf8') });
+      resolve({ code, interrupted, stderr: Buffer.concat(stderr).toString('utf8'),
+        timedOut: timer.aborted || (signal.reason instanceof Error && signal.reason.message === 'effect_invoke_timeout'),
+        output: Buffer.concat(chunks).toString('utf8') });
     });
     child.stdin.end(options.input);
   });
@@ -62,13 +70,22 @@ const inspectSchema = z.array(z.object({
   State: z.object({ Running: z.boolean(), ExitCode: z.int(), OOMKilled: z.boolean() }),
 })).length(1);
 
+export class LauncherError extends Error {
+  constructor(message: string, readonly failure: LaunchFailure) { super(message); }
+}
+
+function failed(message: string, result?: Result, kind?: LaunchFailure['class']) {
+  return new LauncherError(message, launchFailure(result?.code ?? null, result?.stderr,
+    result?.timedOut ? 'timeout' : kind));
+}
+
 function successful(result: Result) {
-  if (result.code !== 0 || result.interrupted) throw new Error('docker_unavailable');
+  if (result.code !== 0 || result.interrupted) throw failed('docker_unavailable', result);
   return result.output.trim();
 }
 
 export type PreparedLaunch = {
-  start(token: EffectFenceToken, signal: AbortSignal): Promise<{ code: number; output: string }>;
+  start(token: EffectFenceToken, signal: AbortSignal): Promise<{ code: number; output: string; model: string; stderr: string }>;
   cleanup(): Promise<boolean>;
   didStart(): boolean;
 };
@@ -81,7 +98,7 @@ export class DockerLauncher {
 
   async #daemon() {
     if (successful(await this.docker(['info', '--format', '{{.ID}}'])) !== this.config.daemonId || !this.config.daemonId) {
-      throw new Error('unexpected_docker_daemon');
+      throw failed('unexpected_docker_daemon', undefined, 'identity_unverified');
     }
   }
 
@@ -103,7 +120,7 @@ export class DockerLauncher {
     const home = await exactPath(this.config.operatorHome);
     const file = await exactPath(join(home, provider === 'codex' ? '.codex/auth.json' : '.claude/.credentials.json'));
     const auth = await stat(file);
-    if (!auth.isFile() || auth.uid === 0 || (auth.mode & 0o077) || auth.size < 1) throw new Error('unsafe_provider_login');
+    if (!auth.isFile() || auth.uid === 0 || (auth.mode & 0o077) || auth.size < 1) throw failed('unsafe_provider_login', undefined, 'auth');
     await this.#daemon();
     const [image, proxyImage, proxy] = await Promise.all([this.#image(this.config.image), this.#image(this.config.egressImage),
       this.#inspect(sidecar)]);
@@ -111,17 +128,18 @@ export class DockerLauncher {
         || proxy.Config.Cmd?.join(' ') !== 'proxy ' + provider || proxy.Mounts.length !== 1
         || !proxy.Mounts.some(mount => mount.Type === 'volume' && mount.Destination === '/run/egress'
           && mount.Name === sidecar && mount.RW)) {
-      throw new Error('unverified_provider_egress');
+      throw failed('unverified_provider_egress', undefined, 'egress');
     }
     successful(await this.docker(['exec', proxy.Id, 'node', '--experimental-strip-types', entry, 'probe']));
-    const scratch = `rw,nosuid,nodev,noexec,uid=${auth.uid},gid=${auth.gid},mode=0700,size=32m`;
+    const scratch = `rw,nosuid,nodev,noexec,uid=${auth.uid},gid=${auth.gid},mode=0700,size=1g`;
+    const command = [provider, ...cliArgs(role)];
     const argv = ['run', '--interactive', '--name', name, '--label', `gogo.v2.turn=${turn.nonce}`,
       ...controls, '--network=none', '--user', `${auth.uid}:${auth.gid}`, '--workdir=/repo',
       '--tmpfs', `/scratch:${scratch}`, '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=16m',
       '--mount', `type=bind,src=${tree},dst=/repo,readonly`,
       '--mount', `type=bind,src=${file},dst=/provider-auth,readonly`,
       '--mount', `type=volume,src=${sidecar},dst=/run/egress,readonly,volume-nocopy`,
-      image, provider, ...cliArgs(role)];
+      image, ...command];
     let started = false;
     let client: Promise<Result> | undefined;
     let identity: string | undefined;
@@ -143,22 +161,25 @@ export class DockerLauncher {
           const result = await client;
           if (result.interrupted || result.code === null || [125, 126, 127].includes(result.code)) {
             uncertain = true;
-            throw new Error('docker_client_lost');
+            throw failed('docker_client_lost', result);
           }
           await this.#daemon();
           const observed = await this.#inspect(name);
           if (!observed || observed.Name !== '/' + name || observed.Image !== image
               || observed.Config.Labels?.['gogo.v2.turn'] !== turn.nonce
               || observed.Config.Labels?.['gogo.v2.attempt'] !== token.attemptId
-              || observed.State.Running || observed.State.ExitCode !== result.code) throw new Error('unverified_container_identity');
+              || JSON.stringify(observed.Config.Cmd) !== JSON.stringify(command)
+              || observed.State.Running || observed.State.ExitCode !== result.code) {
+            throw failed('unverified_container_identity', result, 'identity_unverified');
+          }
           identity = observed.Id;
           clean = await confirmRemoval(identity);
           if (observed.State.OOMKilled || result.code >= 124) {
             uncertain = true;
-            throw new Error('agent_watchdog_or_removal');
+            throw failed('agent_watchdog_or_removal', result);
           }
-          if (!clean) throw new Error('agent_watchdog_or_removal');
-          return { code: result.code, output: result.output };
+          if (!clean) throw failed('agent_watchdog_or_removal', result);
+          return { code: result.code, output: result.output, model: ROUTES[role].model, stderr: result.stderr ?? '' };
         })();
       },
       didStart: () => started,

@@ -19,6 +19,7 @@ import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 import { appendUsage } from '../persistence/usage.ts';
 import { snapshotSpec } from '../launcher/snapshot.ts';
 import { GRAPH_VERSION, Outcome, Scratch } from './graph.ts';
+import { LaunchFailure } from '../contracts/cli.ts';
 import { CliReceipt } from './receipt.ts';
 import { Role, ROUTES } from './routes.ts';
 
@@ -224,8 +225,8 @@ export class ReasoningStore {
     });
   }
 
-  notice(path: GoalPath, sequence: number, attempt: string, provider: 'codex' | 'claude', code: string) {
-    return new Commands(this.db).recordReasoningNotice(this.context, path, { sequence, attempt, provider, code });
+  notice(path: GoalPath, sequence: number, attempt: string, provider: 'codex' | 'claude', code: string, failure?: LaunchFailure) {
+    return new Commands(this.db).recordReasoningNotice(this.context, path, { sequence, attempt, provider, code, ...(failure ? { failure } : {}) });
   }
 
   async pendingNoticeGoals(environmentId: string, after: string) {
@@ -239,13 +240,13 @@ export class ReasoningStore {
   }
 
   async deliverNotice(path: GoalPath, send: (event: {
-    eventId: string; path: GoalPath; provider: 'codex' | 'claude'; code: string; attempt: string;
+    eventId: string; path: GoalPath; provider: 'codex' | 'claude'; code: string; attempt: string; failure: LaunchFailure | null;
   }) => Promise<void>) {
     return deliverNext(this.db, this.context, path, async event => {
       const notice = await this.db.run(this.context, { purpose: 'jobs', action: 'read' }, async sql => {
-        const result = await sql.query(`SELECT provider,code,attempt FROM v2.reasoning_notices
+        const result = await sql.query(`SELECT provider,code,attempt,failure FROM v2.reasoning_notices
           WHERE scope_id=$1 AND goal_id=$2 AND event_id=$3`, [...goalKey(path), event.eventId]);
-        return z.object({ provider: z.enum(['codex','claude']), code: id, attempt: id }).parse(result.rows[0]);
+        return z.object({ provider: z.enum(['codex','claude']), code: id, attempt: id, failure: LaunchFailure.nullable() }).parse(result.rows[0]);
       });
       await send({ ...notice, path, eventId: event.eventId });
     }, 'reasoning-notice');

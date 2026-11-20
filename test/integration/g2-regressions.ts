@@ -14,7 +14,7 @@ import { Effects } from '../../src/persistence/effects.ts';
 import { reconcileReasoning } from '../../src/reasoning/reconcile.ts';
 import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionBroker, ConnectionPool } from '../../src/persistence/postgres.ts';
-import { ROUTES } from '../../src/reasoning/routes.ts';
+import { codexReply } from '../reasoning/codex-sample.ts';
 import { evidence, gogo, productB } from '../contracts/fixtures.ts';
 import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
 import { fields } from './temporal-fixture.ts';
@@ -28,12 +28,11 @@ function latch() {
 const image = 'sha256:' + 'a'.repeat(64);
 const dockerId = 'b'.repeat(64);
 const sidecar = 'fixture-egress-codex';
-const modelName = ROUTES.investigator.model;
 const prompt = z.object({ evidence: z.array(z.object({ ref: z.unknown(), text: z.string() })).min(1) });
 
 function launcherFixture(home: string, start: (input: string) => Promise<number>, { omitReceipt = false } = {}) {
   const launched: string[] = [];
-  const runs = new Map<string, { code: number; labels: Record<string, string> }>();
+  const runs = new Map<string, { code: number; command: readonly string[]; labels: Record<string, string> }>();
   const docker: DockerClient = async (args, options) => {
     let output = '';
     let exit = 0;
@@ -51,17 +50,14 @@ function launcherFixture(home: string, start: (input: string) => Promise<number>
         assert.ok(key && label);
         labels[key] = label;
       }
-      const attemptId = labels['gogo.v2.attempt'] ?? assert.fail('attempt label missing');
+      assert.ok(labels['gogo.v2.attempt']);
       exit = await start(item.text);
-      runs.set(name, { code: exit, labels });
-      output = [
-        { type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({
-          kind: 'proposal', citations: [item.ref], summary: 'Stub proposal', claims: [
-            { kind: 'verified_fact', statement: item.text, citation: item.ref, start: 0, end: Buffer.byteLength(item.text) },
-          ],
-        }) } },
-        { type: 'turn.completed', model: modelName, request_id: `fixture-call-${attemptId}`, usage: { input_tokens: 12, output_tokens: 3 } },
-      ].map(value => JSON.stringify(value)).join('\n');
+      runs.set(name, { code: exit, command: args.slice(args.indexOf(image) + 1), labels });
+      output = exit ? '' : codexReply({
+        kind: 'proposal', citations: [item.ref], summary: 'Stub proposal', claims: [
+          { kind: 'verified_fact', statement: item.text, citation: item.ref, start: 0, end: Buffer.byteLength(item.text) },
+        ],
+      });
       if (omitReceipt) output = '';
     }
     if (args[0] === 'container' && args[1] === 'inspect') {
@@ -69,11 +65,11 @@ function launcherFixture(home: string, start: (input: string) => Promise<number>
       const proxy = name === sidecar;
       const run = runs.get(name);
       output = JSON.stringify([{ Id: dockerId, Image: image, Name: '/' + name,
-        Config: { Cmd: proxy ? ['proxy','codex'] : ['codex'], Labels: proxy ? { 'gogo.v2.egress': 'codex' } : run?.labels },
+        Config: { Cmd: proxy ? ['proxy','codex'] : run?.command, Labels: proxy ? { 'gogo.v2.egress': 'codex' } : run?.labels },
         Mounts: proxy ? [{ Type: 'volume', Destination: '/run/egress', Name: name, RW: true }] : [],
         State: { Running: proxy, ExitCode: run?.code ?? 0, OOMKilled: false } }]);
     }
-    return { code: exit, output, interrupted: false };
+    return { code: exit, output, stderr: exit ? '401 Unauthorized' : '', interrupted: false };
   };
   return { launched, launcher: new DockerLauncher(docker, {
     image, egressImage: image, operatorHome: home, daemonId: 'fixture-daemon', egressPrefix: 'fixture-egress',
@@ -203,6 +199,7 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     const unavailable = launcherFixture(home, () => Promise.resolve(1));
     const run = await fixture.runtime(unavailable.launcher, slots, root, { notify(event) {
       assert.equal(event.code, 'provider_unavailable');
+      assert.deepEqual(event.failure, { class: 'auth', exitCode: 1, stderrTail: 'authentication rejected' });
       notifications.push(event.eventId);
       return notifications.length === 1 ? Promise.reject(new Error('stub send failed')) : Promise.resolve();
     } });
@@ -218,7 +215,8 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     const receipt = UsageLedgerRecordSchema.parse(saved.rows[0]?.body);
     assert.equal(receipt.kind, 'settlement');
     assert.deepEqual(receipt.invocation.requested, turn.invocation.requested);
-    assert.deepEqual(receipt.units.inputTokens, { status: 'reported', value: 12 });
+    assert.deepEqual(receipt.units.inputTokens, { status: 'unknown', reason: 'not_reported' });
+    assert.deepEqual(receipt.failure, { class: 'auth', exitCode: 1, stderrTail: 'authentication rejected' });
     assert.deepEqual(notifications.length, 1);
     assert.equal(await fixture.run(run, { ...fixture.anchor(), trigger }), 'queued');
     assert.deepEqual(notifications, [notifications[0], notifications[0]]);
@@ -390,7 +388,7 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
           [fixture.keys[0], turn.invocation.invocationId]);
         const settled = UsageLedgerRecordSchema.parse(ledger.rows[0]?.body);
         assert.equal(settled.kind, 'settlement');
-        assert.deepEqual(settled.units.inputTokens, { status: 'reported', value: 12 });
+        assert.deepEqual(settled.units.inputTokens, { status: 'reported', value: 13504 });
       });
       assert.equal(launched.length, 1);
       await withConnection(admin, sql => sql.query(`UPDATE v2.reasoning_turns SET body=jsonb_set(body,'{digest}',to_jsonb(repeat('f',64)))

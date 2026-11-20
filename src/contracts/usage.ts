@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ServedSource, LaunchFailure } from './cli.ts';
 import { canonicalDigest } from './digests.ts';
 import {
   deny, id, ModelIdentitySchema, revision, RunPathSchema, sameRun, sameScope, ScopeSchema, TaskPathSchema,
@@ -35,7 +36,7 @@ export const RawUsageSchema = z.discriminatedUnion('source', [
     ...counters, cache_read_input_tokens: unit.optional(), cache_creation_input_tokens: unit.optional(),
   }), total_cost_usd: decimal.optional(), duration_ms: unit.optional() }),
   z.strictObject({ source: z.literal('codex_turn_completed'), eventId: id, usage: z.strictObject({
-    ...counters, cached_input_tokens: unit.optional(),
+    ...counters, cached_input_tokens: unit.optional(), cache_write_input_tokens: unit.optional(), reasoning_output_tokens: unit.optional(),
   }) }),
   z.strictObject({ source: z.literal('provider'), eventId: id, sourceVersion: id, usage: z.strictObject({
     ...counters, cache_read_input_tokens: unit.optional(), cache_creation_input_tokens: unit.optional(),
@@ -73,6 +74,7 @@ export const UsageLedgerRecordSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...ledgerBase, kind: z.literal('reservation') }),
   z.strictObject({ ...ledgerBase, kind: z.literal('settlement'),
     outcome: z.enum(['succeeded', 'failed', 'lost_response']), served: ModelIdentitySchema.nullable(),
+    servedSource: ServedSource.nullable().optional(), failure: LaunchFailure.optional(),
     providerRequestId: id.nullable(), raw: z.array(RawUsageSchema).min(1).max(128),
     units: UsageUnitsSchema, cost: UsageCostSchema,
   }),
@@ -87,6 +89,9 @@ export const UsageLedgerRecordSchema = z.discriminatedUnion('kind', [
       || !sameScope(row.task.scope, row.invocation.scope)
       || (row.invocation.work.goalId !== null && row.task.goalId !== row.invocation.work.goalId))) invalid('wrong_task_link');
   if (row.kind !== 'settlement') return;
+  if (row.servedSource !== undefined && Boolean(row.servedSource) !== Boolean(row.served)) invalid('missing_served_identity');
+  if (row.servedSource === 'attested_requested' && (row.invocation.route !== 'codex_cli'
+      || canonicalDigest(row.served) !== canonicalDigest(row.invocation.requested))) invalid('invalid_attested_route');
   const eventIds = row.raw.flatMap(raw => 'eventId' in raw ? [raw.eventId] : []);
   if (new Set(eventIds).size !== eventIds.length) invalid('duplicate_usage_event');
   const route = row.invocation.route;
@@ -147,7 +152,9 @@ function normalizedCliUnits(events: RawUsage[]): UsageUnits | null {
   }
   if (!events.every(event => event.source === 'codex_turn_completed')
       || new Set(events.map(event => event.eventId)).size !== events.length) return null;
-  const counters = events.map(event => event.usage);
+  const counters = events.map(({ usage }) => ({
+    ...usage, reasoning_tokens: usage.reasoning_output_tokens ?? usage.reasoning_tokens,
+  }));
   function sum(category: keyof (typeof counters)[number]): UsageUnit {
     const values = counters.map(value => value[category]);
     const total = values.reduce<number | undefined>((total, value) =>
@@ -156,7 +163,8 @@ function normalizedCliUnits(events: RawUsage[]): UsageUnits | null {
   }
   const normalized = UsageUnitsSchema.safeParse({
     inputTokens: sum('input_tokens'), outputTokens: sum('output_tokens'), cacheReadTokens: sum('cached_input_tokens'),
-    cacheWriteTokens: reported(undefined), reasoningTokens: sum('reasoning_tokens'), cliMilliseconds: reported(undefined),
+    cacheWriteTokens: sum('cache_write_input_tokens'),
+    reasoningTokens: sum('reasoning_tokens'), cliMilliseconds: reported(undefined),
     inputAccounting: 'includes_cache', outputAccounting: 'includes_reasoning',
   });
   return normalized.success ? normalized.data : null;

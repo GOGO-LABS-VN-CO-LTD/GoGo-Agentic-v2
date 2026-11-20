@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -101,13 +101,87 @@ void test('approved workflow waits are epoch-bound and replan fences reasoning',
   assert.equal(reduce(replan, { kind: 'reasoned', wait: null }), replan);
 });
 
+const sample = new URL('../fixtures/codex-0.167.2-exec-json-sample.jsonl', import.meta.url);
+const verified = { code: 0, model: route.model, stderr: '' };
+
+void test('G3-R04 recorded Codex 0.167.2 response attests the verified pinned launch', async () => {
+  const output = await readFile(sample, 'utf8');
+  const { receipt, proposal } = readCli('investigator', output, invocation.invocationId, verified);
+  const row = settlement(invocation, receipt, true);
+  assert.deepEqual(row.served, invocation.requested);
+  assert.equal(row.servedSource, 'attested_requested');
+  const standalone = readCli('investigator', output, invocation.invocationId).receipt;
+  assert.equal(standalone.served, null);
+  assert.equal(standalone.failure?.class, 'identity_unverified');
+  assert.equal(row.providerRequestId, null);
+  assert.deepEqual(row.units.cacheWriteTokens, { status: 'reported', value: 0 });
+  assert.deepEqual(row.units.reasoningTokens, { status: 'reported', value: 0 });
+  assert.equal(proposal, undefined); // The recorded agent reply is plain text.
+});
+
+void test('G3-R03 failed launch records safe diagnostic and exit in settlement', async () => {
+  const output = await readFile(sample, 'utf8');
+  const { receipt } = readCli('investigator', output, invocation.invocationId, {
+    ...verified, code: 1, stderr: 'HTTP 401 Unauthorized Bearer secret-token prompt content',
+  });
+  const row = settlement(invocation, receipt);
+  assert.deepEqual(row.failure, { class: 'auth', exitCode: 1, stderrTail: 'authentication rejected' });
+  assert.equal(row.served, null);
+  assert.equal(row.servedSource, null);
+  assert.deepEqual(row.units.inputTokens, { status: 'reported', value: 13504 });
+});
+
+void test('Codex attestation fails closed on reroute, unexpected events or a different pin', async () => {
+  const output = await readFile(sample, 'utf8');
+  for (const [stream, launch] of [
+    [output, { ...verified, model: ROUTES.supervisor.model }],
+    [output, { ...verified, stderr: 'model rerouted: old -> new' + ' '.repeat(4096) }],
+    [output + '{"type":"error"}', verified], [output + 'invalid', verified],
+    [output.replace('"turn.completed"', '"turn.completed","model":"unexpected"'), verified],
+  ] as const) {
+    const { receipt } = readCli('investigator', stream, invocation.invocationId, launch);
+    assert.equal(receipt.served, null);
+    assert.equal(receipt.servedSource, null);
+    assert.equal(receipt.failure?.class, 'identity_unverified');
+  }
+});
+
+void test('a refusal without usage queues the pin while an ambiguous failed exit requires readback', () => {
+  for (const [output, stderr, expectedClass, outcome] of [
+    ['', 'HTTP 401 Unauthorized', 'auth', 'failed'],
+    ['{"type":"turn.failed","error":{"message":"model_not_found: private text"}}', '', 'identity_unverified', 'failed'],
+    ['', 'TLS connection failed: private text', 'egress', 'lost_response'],
+    ['', 'deadline exceeded private text', 'timeout', 'lost_response'],
+    ['', 'private text', 'cli_error', 'lost_response'],
+  ] as const) {
+    const { receipt } = readCli('investigator', output, 'invocation', { ...verified, code: 1, stderr });
+    const row = settlement(invocation, receipt);
+    assert.equal(row.failure?.class, expectedClass);
+    assert.equal(row.outcome, outcome);
+    assert.equal(row.served, null);
+    assert.doesNotMatch(JSON.stringify(row), /private text/);
+  }
+});
+
+void test('Claude accepts only its pinned, single modelUsage key', () => {
+  const model = ROUTES.challenger.model;
+  for (const models of [[model], ['other'], [], [model, 'other']]) {
+    const output = JSON.stringify({ type: 'result', is_error: false, result: '{}', session_id: 'session',
+      modelUsage: Object.fromEntries(models.map(key => [key, {}])), usage: {} });
+    const { receipt } = readCli('challenger', output, 'invocation', { ...verified, model });
+    assert.equal(receipt.served?.model, models.length === 1 ? models[0] : undefined);
+    assert.equal(receipt.servedSource, models.length === 1 ? 'provider_reported' : null);
+    assert.equal(receipt.failure?.class, models.length === 1 && models[0] === model ? undefined : 'identity_unverified');
+  }
+});
+
 void test('CLI receipts keep reported units, missing served identity and billed-response loss distinct', () => {
-  const response = JSON.stringify({ type: 'turn.completed', request_id: 'request-1', usage: { input_tokens: 12 } });
+  const response = JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 12 } });
   const parsed = readCli('investigator', response + '\ninvalid model reply', invocation.invocationId);
   assert.equal(parsed.proposal, undefined);
   const billed = settlement(invocation, parsed.receipt);
   assert.deepEqual(billed.units.inputTokens, { status: 'reported', value: 12 });
-  assert.equal(billed.providerRequestId, 'request-1');
+  assert.equal(billed.providerRequestId, null);
   assert.equal(billed.served, null);
   const lost = settlement(invocation);
   assert.equal(lost.outcome, 'lost_response');

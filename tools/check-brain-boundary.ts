@@ -90,9 +90,10 @@ function bindingNames(checker: ts.TypeChecker, element: ts.BindingElement) {
   if (ts.isComputedPropertyName(key)) return alternatives(checker, key.expression);
 }
 
-function propertyBoundaries(checker: ts.TypeChecker, receiver: ts.Expression, names: readonly string[] | undefined,
+function propertyBoundaries(checker: ts.TypeChecker, receiver: ts.Expression | ts.BindingPattern, names: readonly string[] | undefined,
   seen: ReadonlySet<ts.Symbol>): Boundary[] {
-  const global = boundaries(checker, receiver, seen).includes('globalObject');
+  const pattern = ts.isObjectBindingPattern(receiver) || ts.isArrayBindingPattern(receiver);
+  const global = !pattern && boundaries(checker, receiver, seen).includes('globalObject');
   if (!names?.length) return global ? ['computed', 'transport'] : ['computed'];
   return names.flatMap((name): Boundary[] => {
     if (name === 'query') return ['sql'];
@@ -100,7 +101,8 @@ function propertyBoundaries(checker: ts.TypeChecker, receiver: ts.Expression, na
     if (name === 'createRequire') return ['loaderFactory'];
     if (rawTransport.test(name)) return ['transport'];
     if (global && ambientObject.test(name)) return ['globalObject'];
-    return symbolBoundaries(checker, checker.getPropertyOfType(checker.getTypeAtLocation(receiver), name), seen);
+    const target = symbolBoundaries(checker, checker.getPropertyOfType(checker.getTypeAtLocation(receiver), name), seen);
+    return pattern && !target.length ? ['computed'] : target;
   });
 }
 
@@ -149,7 +151,18 @@ function symbolBoundaries(checker: ts.TypeChecker, candidate: ts.Symbol | undefi
     return boundaries(checker, declaration.initializer, next);
   }
   if (declaration && ts.isBindingElement(declaration)) {
-    const variable = declaration.parent.parent;
+    const pattern = declaration.parent;
+    let owner = pattern.parent;
+    while (ts.isBindingElement(owner)) owner = owner.parent.parent;
+    if (ts.isParameter(owner)) {
+      // Callers can supply a value even when the parameter or element has a default.
+      const names = ts.isObjectBindingPattern(pattern) && !declaration.dotDotDotToken
+        ? bindingNames(checker, declaration) : undefined;
+      const supplied = propertyBoundaries(checker, pattern, names, next);
+      const fallback = declaration.initializer ? boundaries(checker, declaration.initializer, next) : [];
+      return [...supplied, ...fallback];
+    }
+    const variable = pattern.parent;
     if (ts.isVariableDeclaration(variable) && variable.initializer && ts.isObjectBindingPattern(declaration.parent)) {
       return propertyBoundaries(checker, variable.initializer, bindingNames(checker, declaration), next);
     }

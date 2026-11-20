@@ -105,3 +105,21 @@ void test('Brain boundary resolves loader aliases and refuses unknown transport 
     ['src/application.ts', "const { ['qu' + 'ery']: run } = sql; run('SELECT id FROM v2.documents'); const ambient = globalThis; ambient['setTimeout'](work, 1)"],
   ])), []);
 });
+
+void test('Brain boundary checks calls through destructured parameters', () => {
+  const fixtures: [string, RegExp][] = [
+    ['const run = ({ query }: Sql) => query(`SELECT * FROM ${x}`)', /SQL statement cannot be resolved/],
+    ['function run([{ db: { query: exec = fallback } = sql }] = clients) { exec(statement) }', /SQL statement cannot be resolved/],
+    ['const run = ({ module: { require: load } } = context) => load(sdk)', /unapproved module boundary/],
+    ['const run = ({ ["fe" + "tch"]: send }) => send(url)', /aliased transport/],
+    ['const run = ([send = globalThis["fe" + "tch"]]) => send(url)', /aliased transport/],
+    ['const run = ({ [key]: exec }) => exec(statement)', /computed call target/],
+    ['const run = ([, [exec]] = rows) => exec(statement)', /computed call target/],
+    ['const run = ({ exec = fallback }) => exec(statement)', /computed call target/],
+  ];
+  for (const [code, expected] of fixtures) {
+    assert.match(brainBoundaryViolations(new Map([['src/application.ts', code]])).join('\n'), expected, code);
+  }
+  const safe = "const run = ([{ query: exec }] = clients) => exec('SELECT id FROM v2.documents')";
+  assert.deepEqual(brainBoundaryViolations(new Map([['src/application.ts', safe]])), []);
+});

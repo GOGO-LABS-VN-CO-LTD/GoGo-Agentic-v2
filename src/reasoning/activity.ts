@@ -16,7 +16,7 @@ import type { ResolvePlanDigests } from '../persistence/commands.ts';
 import { withTimeout } from '../persistence/postgres.ts';
 import type { ConnectionBroker } from '../persistence/postgres.ts';
 import type { RunReasoning } from '../temporal/activities.ts';
-import { LauncherError } from '../launcher/docker.ts';
+import { LauncherError, PreStartLauncherError } from '../launcher/docker.ts';
 import type { DockerLauncher, PreparedLaunch } from '../launcher/docker.ts';
 import { makeSnapshot } from '../launcher/snapshot.ts';
 import type { ProviderSlots } from '../launcher/slots.ts';
@@ -241,10 +241,15 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
       if (prompt === null || Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) return await persist(wait('context_prompt_too_large'), null);
       if (!apiTurn) {
         snapshot = await makeSnapshot(config.root, args.snapshot, evidence, signal);
-        try { prepared = await launcher.prepare(slot, args.role, snapshot.tree, prompt); }
+        try { prepared = await launcher.prepare(slot, args.role, snapshot.tree, prompt, signal); }
         catch (error) {
-          quarantine = true;
+          signal.throwIfAborted();
           failure = error instanceof LauncherError ? error.failure : launchFailure(null);
+          if (error instanceof PreStartLauncherError) {
+            await notify('provider_unavailable', failure);
+            return 'queued';
+          }
+          quarantine = true;
           await notify('provider_quarantined', failure);
           return persist(wait('provider_quarantined'), null);
         }

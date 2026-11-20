@@ -46,7 +46,7 @@ export function launcherFixture(home: string, start: (input: string) => Promise<
     let exit = 0;
     if (args[0] === 'info') output = 'fixture-daemon';
     if (args[0] === 'image') output = image;
-    if (args[0] === 'run') {
+    if (args[0] === 'run' && !args.includes('--entrypoint')) {
       const name = args[args.indexOf('--name') + 1] ?? assert.fail('container name missing');
       const input = prompt.parse(JSON.parse(options?.input ?? ''));
       const item = input.evidence[0]!;

@@ -97,7 +97,7 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
         const fixture = await reasoningFixture(topology.admin, broker, bindings, 'g2-composed');
         await openWindow(topology.admin, gogo, fixture.window);
         const dockerWithFenceCheck: DockerClient = async (args, options) => {
-          if (args[0] === 'run') {
+          if (args[0] === 'run' && !args.includes('--entrypoint')) {
             const name = args[args.indexOf('--name') + 1] ?? assert.fail('container name missing');
             active.add(name);
             const label = args.find(value => value.startsWith('gogo.v2.attempt=')) ?? assert.fail('attempt label missing');
@@ -236,7 +236,7 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
   const third = slots.claim('codex', a, 'gogo-2', randomUUID());
   assert.ok(third);
   const stalledClient: DockerClient = (args, options) =>
-    docker(args[0] === 'run' ? [...args, '--hold'] : args, options);
+    docker(args[0] === 'run' && !args.includes('--entrypoint') ? [...args, '--hold'] : args, options);
   const stalled = await new DockerLauncher(stalledClient, conf).prepare(third, 'investigator', tree, '');
   const cancel = new AbortController();
   const name = 'v2-node-' + third.nonce;

@@ -98,8 +98,8 @@ jobs:
       needs.preflight.outputs.attempt == github.run_attempt &&
       (needs.preflight.outputs.operation == 'real' || needs.preflight.outputs.operation == 'cleanup')
     runs-on:
-      group: gogo-pool
-      labels: [self-hosted, macOS, ARM64, gogo-shared]
+      group: brain-real
+      labels: [self-hosted, macOS, ARM64]
     timeout-minutes: ${{ fromJSON(needs.preflight.outputs.job_minutes || '3') }}
     steps:
       - uses: actions/checkout@v4

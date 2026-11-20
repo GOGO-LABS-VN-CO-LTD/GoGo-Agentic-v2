@@ -12,6 +12,11 @@ Both operations require recorded Gate 0 approval (`BRAIN_REAL_GATE0=approved`)
 and the real test driver at the candidate SHA. Hosted preflight subtracts
 earlier allocations from the 30 Mac mini runner-minutes per ICT day.
 
+The Mac mini job uses the dedicated `brain-real` runner group. In the group's
+workflow access settings, select **Selected workflows** and allow only
+`GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/.github/workflows/brain-real.yml@refs/heads/develop`.
+Verify this allowlist separately from the membership of runner `gogo-brain-real`.
+
 The adapter change supplies `deploy/cognee/run-real.sh`, the resource and
 stop checks, and the real test suite. The driver executes only on a reviewed
 candidate. It uses the control Compose path in `BRAIN_REAL_COMPOSE` and writes

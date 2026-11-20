@@ -35,12 +35,13 @@ export interface ActivityBrainAuthority {
 }
 
 const brand: unique symbol = Symbol('AuthorizedBrainCall');
-const calls = new WeakSet<AuthorizedBrainCall>();
 export type AuthorizedBrainCall = Readonly<{ [brand]: true; toJSON(): never }>;
 
-export function createActivityBrainCalls(authority: ActivityBrainAuthority, now = Date.now) {
+export function createCallRegistry(authority: ActivityBrainAuthority, now = Date.now) {
+  const calls = new WeakSet<AuthorizedBrainCall>();
   const state = new WeakMap<AuthorizedBrainCall, {
-    request: BrainCallRequest; requestScope: z.infer<typeof GoalPathSchema>['scope']; fingerprint: string; generation: number; remaining: number;
+    request: BrainCallRequest; requestScope: z.infer<typeof GoalPathSchema>['scope']; fingerprint: string; generation: number;
+    remaining: number; routeDigest?: string; credentialDigest?: string;
   }>();
 
   async function admit(request: BrainCallRequest, signal: AbortSignal) {
@@ -75,8 +76,8 @@ export function createActivityBrainCalls(authority: ActivityBrainAuthority, now 
     return { fingerprint, generation, sources, context, execution };
   }
 
-  return {
-    async mint(input: BrainCallRequest, signal: AbortSignal): Promise<AuthorizedBrainCall> {
+  return Object.freeze({
+    mint: Object.freeze(async (input: BrainCallRequest, signal: AbortSignal): Promise<AuthorizedBrainCall> => {
       const request = Request.parse(input);
       const issued = await admit(request, signal);
       if (!issued || request.deadline <= now()) throw new Error('brain_call_denied');
@@ -87,7 +88,7 @@ export function createActivityBrainCalls(authority: ActivityBrainAuthority, now 
       calls.add(call);
       state.set(call, { request, requestScope: issued.execution.path.scope, fingerprint: issued.fingerprint, generation: issued.generation, remaining: request.budget.requests });
       return call;
-    },
+    }),
     inspect(call: AuthorizedBrainCall, operation: BrainCallRequest['operation']) {
       const bound = calls.has(call) ? state.get(call) : undefined;
       if (!bound || bound.request.operation !== operation) return;
@@ -103,6 +104,14 @@ export function createActivityBrainCalls(authority: ActivityBrainAuthority, now 
             return undefined;
           }
         },
+        pinRoute(digest: string) {
+          bound.routeDigest ??= digest;
+          return bound.routeDigest === digest;
+        },
+        pinCredential(digest: string) {
+          bound.credentialDigest ??= digest;
+          return bound.credentialDigest === digest;
+        },
         hasRequest: () => bound.remaining > 0,
         spendRequest() {
           if (bound.remaining === 0) return false;
@@ -111,7 +120,5 @@ export function createActivityBrainCalls(authority: ActivityBrainAuthority, now 
         },
       };
     },
-  };
+  });
 }
-
-export type ActivityBrainCalls = ReturnType<typeof createActivityBrainCalls>;

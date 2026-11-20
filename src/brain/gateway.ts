@@ -3,7 +3,8 @@ import { canonicalDigest } from '../contracts/digests.ts';
 import type { ContextCollector } from '../context/collection.ts';
 import type { BrainAdapter, Binding, CredentialProvider } from './adapter.ts';
 import { BindingSchema, CredentialSchema, RecallReplySchema, RetrieveReplySchema } from './adapter.ts';
-import type { ActivityBrainCalls, AuthorizedBrainCall } from './call.ts';
+import { createCallRegistry } from './call.ts';
+import type { ActivityBrainAuthority, AuthorizedBrainCall } from './call.ts';
 import {
   BRAIN_PORT_VERSION, CallReceiptSchema, CapabilityManifestSchema, EvidenceQuerySchema,
 } from './port.ts';
@@ -18,12 +19,29 @@ const BindingKeySchema = z.object({
 });
 const routeKey = (scope: unknown, brainScope: unknown, brain: string) => canonicalDigest([scope, brainScope, brain]);
 
-export class BrainGateway implements BrainReadPort {
-  #routes = new Map<string, { binding: Binding; adapter: BrainAdapter; manifestDigest: string }>();
+type RouteConfig = { binding: unknown; adapter: BrainAdapter };
+type Inspect = ReturnType<typeof createCallRegistry>['inspect'];
 
-  constructor(private readonly calls: ActivityBrainCalls, private readonly collector: ContextCollector,
-    private readonly credentials: CredentialProvider, routes: readonly { binding: unknown; adapter: BrainAdapter }[],
+// Only mint is passed to the Activity. Gateway construction stays with trusted composition.
+export function createActivityBrainCalls(authority: ActivityBrainAuthority, now = Date.now) {
+  const { mint, inspect } = createCallRegistry(authority, now);
+  return Object.freeze({
+    mint,
+    createGateway: Object.freeze((collector: ContextCollector, credentials: CredentialProvider, routes: readonly RouteConfig[]) => {
+      const gateway = new BrainGateway(inspect, collector, credentials, routes, now);
+      return Object.freeze(gateway);
+    }),
+  });
+}
+
+class BrainGateway implements BrainReadPort {
+  #routes = new Map<string, { binding: Binding; adapter: BrainAdapter; manifestDigest: string; routeDigest: string }>();
+  #inspect: Inspect;
+
+  constructor(inspect: Inspect, private readonly collector: ContextCollector,
+    private readonly credentials: CredentialProvider, routes: readonly RouteConfig[],
     private readonly now = Date.now) {
+    this.#inspect = inspect;
     const seen = new Set<string>();
     for (const route of routes) {
       const target = BindingKeySchema.safeParse(route.binding);
@@ -34,7 +52,8 @@ export class BrainGateway implements BrainReadPort {
       seen.add(key);
       const parsed = BindingSchema.safeParse(route.binding);
       if (parsed.success) this.#routes.set(key, {
-        binding: parsed.data, adapter: route.adapter, manifestDigest: canonicalDigest(parsed.data.manifest),
+        binding: parsed.data, adapter: route.adapter,
+        routeDigest: canonicalDigest(parsed.data), manifestDigest: canonicalDigest(parsed.data.manifest),
       });
     }
   }
@@ -57,7 +76,7 @@ export class BrainGateway implements BrainReadPort {
 
   async #invoke<T extends Data>(call: AuthorizedBrainCall, operation: Operation, caller: AbortSignal, input?: unknown): Promise<Result<T>> {
     const started = this.now();
-    const bound = this.calls.inspect(call, operation);
+    const bound = this.#inspect(call, operation);
     const query = EvidenceQuerySchema.safeParse(input).data;
     const requestDigest = canonicalDigest({ operation, binding: bound?.fingerprint ?? null, query: query ?? null });
     let attempts = 0;
@@ -101,34 +120,34 @@ export class BrainGateway implements BrainReadPort {
       if (!initial || (route && route.binding.manifest.generation !== bound.generation)) return { kind: 'denied' };
       if (operation === 'propose') return { kind: 'unsupported' };
       if (!route) return { kind: 'unavailable' };
-      const { adapter, binding, manifestDigest } = route;
+      const { adapter, binding, manifestDigest, routeDigest } = route;
       const { manifest, limits } = binding;
       const activated = CapabilityManifestSchema.safeParse(adapter.activatedManifest);
       if (!activated.success || canonicalDigest(activated.data) !== manifestDigest) return { kind: 'unsupported' };
       if (!manifest.restrictedSearch || !manifest.principalCredential || !manifest.opaqueDatasetId || !manifest.provenance) {
         return { kind: 'unsupported' };
       }
+      if (!bound.pinRoute(routeDigest)) return { kind: 'denied' };
       if (operation === 'capabilities') return { kind: 'ok', value: CapabilityManifestSchema.parse(manifest) };
       if (!manifest.operations.some(action => action === operation)) return { kind: 'unsupported' };
       if (!query || Buffer.byteLength(query.text) > limits.queryBytes) return { kind: 'invalid' };
       if (!manifest.retrievalOnlyModes.includes(query.mode)) return { kind: 'unsupported' };
       if (!this.collector.allowsCitationPurpose(bound.request.purpose)) return { kind: 'denied' };
 
-      let credential: z.infer<typeof CredentialSchema> | undefined;
       for (let attempt = 0; attempt < limits.attempts; attempt++) {
         const live = await bound.reauthorize(signal);
         checkTime();
         if (!live) return { kind: 'denied' };
-        const next = CredentialSchema.safeParse(await this.credentials(live.context, BindingSchema.parse(binding), signal)).data;
+        const credential = CredentialSchema.safeParse(await this.credentials(live.context, BindingSchema.parse(binding), signal)).data;
         checkTime();
         const authorized = await bound.reauthorize(signal);
         checkTime();
         if (!authorized) return { kind: 'denied' };
-        if (!next || next.principalId !== authorized.context.principal.subject.principalId
-            || (credential && (next.principalId !== credential.principalId || next.secret !== credential.secret))) {
+        if (!credential || credential.principalId !== authorized.context.principal.subject.principalId) {
           return { kind: 'unavailable' };
         }
-        credential = next;
+        // Keep the credential fingerprint private to the call registry across invocations.
+        if (!bound.pinCredential(canonicalDigest(credential))) return { kind: 'denied' };
         if (!bound.spendRequest()) return { kind: 'denied' };
 
         let bytes: Uint8Array;

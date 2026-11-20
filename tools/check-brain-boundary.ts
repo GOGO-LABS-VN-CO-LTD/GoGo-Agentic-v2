@@ -12,6 +12,7 @@ const applicationPackages = new Set([
   'node:path', 'node:sqlite', 'node:timers/promises', 'node:url',
 ]);
 const localSockets = new Set(['src/launcher/container-entry.ts', 'src/launcher/egress.ts']);
+const ambientObject = /^(?:globalThis|global|window|self|navigator)$/;
 const rawTransport = /^(?:fetch|XMLHttpRequest|WebSocket|EventSource|sendBeacon)$/;
 const providerLiteral = /\b(?:cognee|brain-net)\b|https?:\/\/(?:[\w-]+\.)*(?:openrouter\.ai|openai\.com|anthropic\.com|cohere\.ai|pinecone\.io)\b/i;
 const sqlKeyword = /\b(?:select|with|insert|update|delete|merge|truncate|alter|create|drop|copy|join|from|lock|table)\b/i;
@@ -73,6 +74,109 @@ function alternatives(checker: ts.TypeChecker, expression: ts.Expression, depth 
   }
 }
 
+type Boundary = 'loader' | 'loaderFactory' | 'sql' | 'transport' | 'globalObject' | 'computed';
+
+function resolvedSymbol(checker: ts.TypeChecker, symbol: ts.Symbol | undefined) {
+  return symbol && (symbol.flags & ts.SymbolFlags.Alias) ? checker.getAliasedSymbol(symbol) : symbol;
+}
+
+function immutable(declaration: ts.VariableDeclaration) {
+  return ts.isVariableDeclarationList(declaration.parent) && !!(declaration.parent.flags & ts.NodeFlags.Const);
+}
+
+function bindingNames(checker: ts.TypeChecker, element: ts.BindingElement) {
+  const key = element.propertyName ?? element.name;
+  if (ts.isIdentifier(key) || ts.isStringLiteralLike(key)) return [key.text];
+  if (ts.isComputedPropertyName(key)) return alternatives(checker, key.expression);
+}
+
+function propertyBoundaries(checker: ts.TypeChecker, receiver: ts.Expression, names: readonly string[] | undefined,
+  seen: ReadonlySet<ts.Symbol>): Boundary[] {
+  const global = boundaries(checker, receiver, seen).includes('globalObject');
+  if (!names?.length) return global ? ['computed', 'transport'] : ['computed'];
+  return names.flatMap((name): Boundary[] => {
+    if (name === 'query') return ['sql'];
+    if (name === 'require' || name === 'getBuiltinModule') return ['loader'];
+    if (name === 'createRequire') return ['loaderFactory'];
+    if (rawTransport.test(name)) return ['transport'];
+    if (global && ambientObject.test(name)) return ['globalObject'];
+    return symbolBoundaries(checker, checker.getPropertyOfType(checker.getTypeAtLocation(receiver), name), seen);
+  });
+}
+
+function boundaries(checker: ts.TypeChecker, expression: ts.Expression, seen: ReadonlySet<ts.Symbol> = new Set()): Boundary[] {
+  if (ts.isParenthesizedExpression(expression) || ts.isAsExpression(expression) || ts.isTypeAssertionExpression(expression)
+      || ts.isNonNullExpression(expression) || ts.isSatisfiesExpression(expression)) {
+    return boundaries(checker, expression.expression, seen);
+  }
+  if (ts.isConditionalExpression(expression)) {
+    return [...boundaries(checker, expression.whenTrue, seen), ...boundaries(checker, expression.whenFalse, seen)];
+  }
+  if (ts.isCallExpression(expression)) {
+    return boundaries(checker, expression.expression, seen).includes('loaderFactory') ? ['loader'] : [];
+  }
+  if (ts.isPropertyAccessExpression(expression)) {
+    return propertyBoundaries(checker, expression.expression, [expression.name.text], seen);
+  }
+  if (ts.isElementAccessExpression(expression)) {
+    return propertyBoundaries(checker, expression.expression, alternatives(checker, expression.argumentExpression), seen);
+  }
+  if (ts.isIdentifier(expression)) {
+    const symbol = ts.isShorthandPropertyAssignment(expression.parent)
+      ? checker.getShorthandAssignmentValueSymbol(expression.parent)
+      : checker.getSymbolAtLocation(expression);
+    if (!symbol || !symbol.declarations?.length) {
+      if (expression.text === 'require') return ['loader'];
+      if (rawTransport.test(expression.text)) return ['transport'];
+      if (ambientObject.test(expression.text)) return ['globalObject'];
+    }
+    const imported = symbol?.declarations?.find(ts.isImportSpecifier);
+    if (imported && (imported.propertyName ?? imported.name).text === 'createRequire'
+        && ts.isImportDeclaration(imported.parent.parent.parent)
+        && ts.isStringLiteral(imported.parent.parent.parent.moduleSpecifier)
+        && imported.parent.parent.parent.moduleSpecifier.text === 'node:module') return ['loaderFactory'];
+    return symbolBoundaries(checker, symbol, seen);
+  }
+  return [];
+}
+
+function symbolBoundaries(checker: ts.TypeChecker, candidate: ts.Symbol | undefined, seen: ReadonlySet<ts.Symbol>): Boundary[] {
+  const symbol = resolvedSymbol(checker, candidate);
+  if (!symbol || seen.has(symbol)) return [];
+  const next = new Set([...seen, symbol]);
+  const declaration = symbol.valueDeclaration;
+  if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer && immutable(declaration)) {
+    return boundaries(checker, declaration.initializer, next);
+  }
+  if (declaration && ts.isBindingElement(declaration)) {
+    const variable = declaration.parent.parent;
+    if (ts.isVariableDeclaration(variable) && variable.initializer && ts.isObjectBindingPattern(declaration.parent)) {
+      return propertyBoundaries(checker, variable.initializer, bindingNames(checker, declaration), next);
+    }
+  }
+  return [];
+}
+
+function isReference(node: ts.Expression) {
+  if (!ts.isIdentifier(node)) return true;
+  const parent = node.parent;
+  if (ts.isShorthandPropertyAssignment(parent)) return true;
+  return !ts.isImportSpecifier(parent) && !ts.isExportSpecifier(parent)
+    && !ts.isImportClause(parent) && !ts.isNamespaceImport(parent)
+    && !ts.isBindingElement(parent) && !ts.isTypeNode(parent)
+    && (!('name' in parent) || parent.name !== node)
+    && (!('propertyName' in parent) || parent.propertyName !== node);
+}
+
+function isBoundaryUse(node: ts.Expression) {
+  const parent = node.parent;
+  if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.expression === node) return true;
+  if (ts.isVariableDeclaration(parent) && parent.initializer === node && immutable(parent)) return true;
+  return ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent) || ts.isNonNullExpression(parent)
+    || ts.isTypeAssertionExpression(parent) || ts.isSatisfiesExpression(parent)
+    || (ts.isConditionalExpression(parent) && parent.condition !== node);
+}
+
 function sqlViolation(value: string, adapter: boolean): string | undefined {
   const sql = value.replace(/\/\*[\s\S]*?\*\/|--[^\r\n]*/g, ' ').replace(/"/g, '');
   if (sqlKeyword.test(sql) && chunks.test(sql)) return 'application SQL touches v2.chunks';
@@ -123,16 +227,13 @@ export function brainBoundaryViolations(files: ReadonlyMap<string, string>): str
         checkModule(node, node.moduleSpecifier);
       }
       if (ts.isExternalModuleReference(node)) checkModule(node, node.expression);
-      if (ts.isCallExpression(node)) {
-        const expr = node.expression;
-        if (expr.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(expr) && /^(?:require|requirePackage)$/.test(expr.text))) {
-          checkModule(node, node.arguments[0]);
-        }
-        const method = ts.isPropertyAccessExpression(expr) ? expr.name.text
-          : ts.isElementAccessExpression(expr) ? alternatives(checker, expr.argumentExpression)?.[0] : undefined;
-        const input = node.arguments[0];
-        if (!adapter && method === 'query' && input && !alternatives(checker, input)) {
-          // PostgreSQL infrastructure forwards already guarded statements and checked-in migrations.
+      if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+        const target = boundaries(checker, node.expression);
+        const input = node.arguments?.[0];
+        if (node.expression.kind === ts.SyntaxKind.ImportKeyword || target.includes('loader')) checkModule(node, input);
+        if (target.includes('computed')) report(node, 'computed call target cannot be resolved statically');
+        if (target.includes('sql') && (!input || !alternatives(checker, input))) {
+          // PostgreSQL infrastructure forwards guarded statements and checked-in migrations.
           const forwarding = path === 'src/persistence/postgres.ts'
             && ['client.query(statement, parameters)', 'sql.query(script.sql)'].includes(node.getText(source));
           if (!forwarding) report(node, 'SQL statement cannot be resolved statically');
@@ -144,9 +245,29 @@ export function brainBoundaryViolations(files: ReadonlyMap<string, string>): str
       }
       if (ts.isExpression(node)) {
         const values = alternatives(checker, node) ?? [];
-        if (!adapter && ts.isElementAccessExpression(node)
-            && alternatives(checker, node.argumentExpression)?.some(value => rawTransport.test(value))) {
-          report(node, 'computed direct transport outside the Brain adapter');
+        if (isReference(node)) {
+          const target = boundaries(checker, node);
+          if (!adapter && target.includes('transport')) {
+            report(node, 'computed or aliased transport outside the Brain adapter');
+          }
+          if (!adapter && target.includes('globalObject')) {
+            const parent = node.parent;
+            const member = (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent))
+              && parent.expression === node;
+            if (!member && !isBoundaryUse(node)) report(node, 'unresolved access to the global transport boundary');
+            if (ts.isVariableDeclaration(parent) && ts.isObjectBindingPattern(parent.name)) {
+              for (const element of parent.name.elements) {
+                const names = bindingNames(checker, element);
+                if (element.dotDotDotToken || !names?.length || names.some(name => rawTransport.test(name))) {
+                  report(element, 'unresolved or forbidden global transport binding');
+                }
+              }
+            }
+          }
+          const guarded = target.includes('loader') || target.includes('loaderFactory') || target.includes('sql');
+          // A wrapper can call a sink with a static argument. Passing the sink as a value
+          // to an untracked consumer would skip that check.
+          if (guarded && !isBoundaryUse(node)) report(node, 'boundary reference escapes static checking');
         }
         const violations = new Set(values.map(value => sqlViolation(value, adapter)));
         for (const message of violations) if (message) report(node, message);

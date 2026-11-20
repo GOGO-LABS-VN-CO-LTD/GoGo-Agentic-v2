@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { BrainGateway } from '../../src/brain/gateway.ts';
-import { createActivityBrainCalls } from '../../src/brain/call.ts';
+import { createActivityBrainCalls } from '../../src/brain/gateway.ts';
 import type { AuthorizedBrainCall, BrainCallRequest, RegisteredSource } from '../../src/brain/call.ts';
 import type { Binding, Candidate, CredentialProvider } from '../../src/brain/adapter.ts';
 import { brainEvidence } from '../../src/brain/context.ts';
@@ -160,12 +159,12 @@ function fixture(options: { use?: RegisteredSource['use']; forMemory?: boolean; 
   });
   const gateway = (adapter: ScriptedAdapter, config: unknown = { ...binding, brainScope: sourceScope },
     credentialProvider = credentials, additional: { binding: Binding; adapter: ScriptedAdapter }[] = []) =>
-    new BrainGateway(calls, collector, credentialProvider, [{ binding: config, adapter }, ...additional], () => state.now);
+    calls.createGateway(collector, credentialProvider, [{ binding: config, adapter }, ...additional]);
   const mint = (change: Partial<BrainCallRequest> = {}) => calls.mint({
     brain, brainScope: sourceScope, operation: 'retrieve', purpose,
     correlationId: 'correlation-1', budget: { requests: 4 }, deadline: state.now + 10_000, ...change,
   }, signal);
-  return { candidate, source, calls, gateway, mint, state };
+  return { candidate, source, mintCapability: calls.mint, gateway, mint, state };
 }
 
 void test('capabilities and reserved propose are local; an unsupported or stale adapter is never called', async () => {
@@ -235,6 +234,52 @@ void test('unavailable and rate-limited retry on exactly the same binding within
   }
   assert.equal(other.calls.length, 0);
   assert.equal(f.state.queries.length, 0);
+});
+
+void test('the frozen mint capability cannot replace the gateway verifier', async () => {
+  const f = fixture();
+  const adapter = new ScriptedAdapter(manifest, () => success([]));
+  const api = f.gateway(adapter, binding, () => assert.fail('credential lookup for a forged call'));
+  const real = await f.mint();
+  const forged = { ...real };
+  assert.deepEqual(Object.keys(f.mintCapability), []);
+  assert.equal(Reflect.set(f.mintCapability, 'inspect', () => ({ forged: true })), false);
+  assert.equal(Reflect.set(f.mintCapability, 'mint', () => forged), false);
+  assert.equal((await api.retrieve(forged, query, signal)).kind, 'denied');
+  assert.equal(adapter.calls.length, 0);
+});
+
+void test('one call pins its activated route and credential across gateways and invocations', async () => {
+  const f = fixture();
+  const original = new ScriptedAdapter(manifest, () => fail('unavailable'));
+  const call = await f.mint();
+  const api = f.gateway(original);
+  assert.equal((await api.retrieve(call, query, signal)).kind, 'unavailable');
+  assert.equal(original.calls.length, 1);
+  const alternateManifest = { ...manifest, provider: 'other-provider', adapterVersion: '2' };
+  for (const config of [
+    { ...binding, endpoint: 'https://other-endpoint.example' },
+    { ...binding, dataset: { ...binding.dataset, id: 'other-dataset' } },
+    { ...binding, manifest: alternateManifest },
+  ]) {
+    const alternate = new ScriptedAdapter(config.manifest, () => success([], config.manifest));
+    const other = f.gateway(alternate, config, () => assert.fail('credential lookup for a different route'));
+    assert.equal((await other.retrieve(call, query, signal)).kind, 'denied');
+    assert.equal(alternate.calls.length, 0);
+  }
+
+  let secret = 'scoped-secret';
+  const retry = new ScriptedAdapter(manifest, () => success([]));
+  const sameRoute = f.gateway(retry, binding, (context, config) => {
+    assert.deepEqual(config, binding);
+    return Promise.resolve({ kind: 'principal', principalId: context.principal.subject.principalId, secret });
+  });
+  secret = 'rotated-secret';
+  assert.equal((await sameRoute.retrieve(call, query, signal)).kind, 'denied');
+  assert.equal(retry.calls.length, 0);
+  secret = 'scoped-secret';
+  assert.equal((await sameRoute.retrieve(call, query, signal)).kind, 'ok');
+  assert.equal(retry.calls.length, 1);
 });
 
 void test('endpoint, dataset and credential provider change through configuration', async () => {

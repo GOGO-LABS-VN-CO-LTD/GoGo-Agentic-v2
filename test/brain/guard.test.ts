@@ -42,3 +42,66 @@ void test('Brain boundary detects SQL, direct and indirect provider transports, 
     ['test/historical.js', 'export {}'],
   ])), []);
 });
+
+void test('Brain boundary resolves aliased, wrapped, destructured and re-exported SQL sinks', () => {
+  const sqlCases = [
+    "const q = sql.query; q(\`SELECT * FROM \${process.env.TABLE}\`)",
+    "const q = sql.query; const run = (s: string) => q(s); run(process.env.STATEMENT)",
+    "const q = sql.query; consume({ q })",
+    "const { ['qu' + 'ery']: run } = sql; run(process.env.STATEMENT)",
+    "const run = sql[process.env.METHOD]; run(process.env.STATEMENT)",
+    "const run = sql[enabled ? 'other' : 'query']; run(process.env.STATEMENT)",
+  ];
+  for (const code of sqlCases) {
+    assert.match(brainBoundaryViolations(new Map([['src/application.ts', code]])).join('\n'),
+      /SQL statement cannot be resolved|computed call target cannot be resolved|boundary reference escapes/, code);
+  }
+  const reexport = new Map([
+    ['src/statements.ts', 'export const run = sql.query;'],
+    ['src/barrel.ts', "export { run as execute } from './statements.ts'"],
+    ['src/application.ts', "import { execute as query } from './barrel.ts'; query(process.env.STATEMENT)"],
+  ]);
+  assert.match(brainBoundaryViolations(reexport).join('\n'), /src\/application.ts:1: SQL statement cannot be resolved/);
+  reexport.set('src/application.ts', "import * as statements from './barrel.ts'; statements.execute(process.env.STATEMENT)");
+  assert.match(brainBoundaryViolations(reexport).join('\n'), /src\/application.ts:1: SQL statement cannot be resolved/);
+  reexport.set('src/application.ts', "import * as statements from './barrel.ts'; const { execute: run } = statements; run(process.env.STATEMENT)");
+  assert.match(brainBoundaryViolations(reexport).join('\n'), /src\/application.ts:1: SQL statement cannot be resolved/);
+  reexport.set('src/application.ts', "import { execute } from './barrel.ts'; const run = () => execute('SELECT id FROM v2.documents'); run()");
+  assert.deepEqual(brainBoundaryViolations(reexport), []);
+});
+
+void test('Brain boundary resolves loader aliases and refuses unknown transport lookups', () => {
+  const loader = new Map([
+    ['src/persistence/postgres.ts', 'import { createRequire as makeLoader } from "node:module"; const load = makeLoader(import.meta.url);'],
+  ]);
+  const setup = loader.get('src/persistence/postgres.ts');
+  loader.set('src/persistence/postgres.ts', setup + " const alias = load; alias('pg');");
+  assert.deepEqual(brainBoundaryViolations(loader), []);
+  for (const code of [
+    "const alias = load; alias(process.env.SDK)",
+    "const run = (name: string) => load(name); run(process.env.SDK)",
+    "const { require: alias } = module; alias(process.env.SDK)",
+  ]) {
+    loader.set('src/persistence/postgres.ts', setup + code);
+    assert.match(brainBoundaryViolations(loader).join('\n'), /unapproved module boundary/, code);
+  }
+
+  loader.set('src/persistence/postgres.ts', setup + ' export { load };');
+  loader.set('src/loader.ts', "export { load as resolve } from './persistence/postgres.ts'");
+  loader.set('src/application.ts', "import { resolve as run } from './loader.ts'; run(process.env.SDK)");
+  assert.match(brainBoundaryViolations(loader).join('\n'), /src\/application.ts:1: provider SDK, MCP or unapproved module boundary/);
+
+  const transports = [
+    'globalThis[process.env.TRANSPORT](url)',
+    'const ambient = globalThis; const request = ambient["fe" + "tch"]; request(url)',
+    'const ambient = globalThis; const { [process.env.TRANSPORT]: request } = ambient; request(url)',
+    'const { ["fe" + "tch"]: request } = globalThis; request(url)',
+    'const request = (key: string) => globalThis[key]; request(process.env.TRANSPORT)(url)',
+  ];
+  for (const code of transports) {
+    assert.match(brainBoundaryViolations(new Map([['src/application.ts', code]])).join('\n'), /transport/, code);
+  }
+  assert.deepEqual(brainBoundaryViolations(new Map([
+    ['src/application.ts', "const { ['qu' + 'ery']: run } = sql; run('SELECT id FROM v2.documents'); const ambient = globalThis; ambient['setTimeout'](work, 1)"],
+  ])), []);
+});

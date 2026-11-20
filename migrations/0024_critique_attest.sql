@@ -23,7 +23,7 @@ BEGIN
     WHEN kind IN ('owner_debt', 'owner_fix') THEN 'owner-choice:' || (entry->>'findingId')
     WHEN kind IN ('verified', 'owner_verified', 'debt_confirmed') THEN 'closure:' || (entry->>'findingId')
   END;
-  IF expected IS NULL OR expected <> target_entry THEN
+  IF expected IS NULL OR expected IS DISTINCT FROM target_entry THEN
     RAISE EXCEPTION 'critique_attestation_binding_mismatch' USING ERRCODE = '22023';
   END IF;
   IF (kind = 'schedule') <> (draft IS NOT NULL AND draft_bytes IS NOT NULL) THEN
@@ -34,6 +34,11 @@ BEGIN
         OR goal_owner.owner_actor IS DISTINCT FROM v2.setting('actor')
         OR goal_owner.owner_id IS DISTINCT FROM v2.setting('principal')
         OR owner_grant IS NULL
+        OR owner_grant->>'actorId' IS DISTINCT FROM v2.setting('actor')
+        OR owner_grant->>'principalId' IS DISTINCT FROM v2.setting('principal')
+        OR entry->'actor'->>'actorId' IS DISTINCT FROM v2.setting('actor')
+        OR entry->'actor'->>'principalId' IS DISTINCT FROM v2.setting('principal')
+        OR entry->'authorization'->>'grantId' IS DISTINCT FROM owner_grant->>'grantId'
         OR NOT COALESCE(v2.control_grant(owner_grant->>'scope', owner_grant->>'grantId', (owner_grant->>'revision')::bigint,
           (owner_grant->>'revokeEpoch')::bigint, owner_grant->>'actorId', owner_grant->>'principalId',
           owner_grant->>'resourceKind', owner_grant->>'resourceId', owner_grant->>'action', owner_grant->>'purpose',
@@ -65,7 +70,6 @@ CREATE POLICY critique_attest_goal ON v2.goals FOR SELECT TO v2_owner USING (v2.
 CREATE POLICY critique_attest_read ON v2.plan_critique_entries FOR SELECT TO v2_owner USING (v2.owned(scope_id, 'command'));
 CREATE POLICY critique_attest_insert ON v2.plan_critique_entries FOR INSERT TO v2_owner
   WITH CHECK (attested AND v2.owned(scope_id, 'command'));
-CREATE POLICY critique_attest_draft_read ON v2.plan_critique_drafts FOR SELECT TO v2_owner USING (v2.owned(scope_id, 'command'));
 CREATE POLICY critique_attest_draft_insert ON v2.plan_critique_drafts FOR INSERT TO v2_owner
   WITH CHECK (v2.owned(scope_id, 'command'));
 

@@ -37,6 +37,7 @@ import type { Denial } from '../../src/persistence/journal.ts';
 import { Effects } from '../../src/persistence/effects.ts';
 import { critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
 import { critiqueEntryKey, critiqueEvidenceReader, PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
+import type { CritiqueEntry } from '../../src/planning/critique-ledger.ts';
 import { attestCritique } from '../../src/planning/critique-attestation.ts';
 import { challenger, clearCritique, confirmedCritique, fixtureAuthor, fixtureReview, independentCritique, seedPlanCritique } from '../fixtures/critique.ts';
 import { assembleCandidates, revalidateCandidateEvidence } from '../../src/planning/candidates.ts';
@@ -1973,52 +1974,107 @@ void test('PostgreSQL + pgvector persistence and restore', {
   });
 
   await t.test('G3P-R01 critique attestation commits with its authorization or not at all', async t2 => {
-    const attestBroker = new ConnectionBroker(admin, journal, true);
+    // The admin pool has one connection; lock holders and observers need their own.
+    const observer = pool('test', undefined, 4);
+    const attestPool = pool('test', undefined, 2);
+    const attestBroker = new ConnectionBroker(attestPool, journal, true);
     const ledger = new PostgresCritiqueLedger(broker, attestBroker);
     const draftFor = async (key: string) => {
       const { path: target } = await seedOutboxGoal('g3p-r01-' + key);
       const draftPath = { ...target, planId: 'g3p-r01-' + key + '-plan' };
       const draft = { ...plan, path: draftPath, tasks: plan.tasks.map(task => ({ ...task, path: { ...task.path, ...draftPath } })) };
       const [schedule, verdict] = independentCritique(draft);
-      return { target, draft, schedule: schedule!, verdict: verdict! };
+      return { target, draft, schedule: schedule!, verdict: verdict! as Extract<CritiqueEntry, { kind: 'verdict' }> };
     };
-    const rows = (goalId: string) => withConnection(admin, sql => sql.query(
-      `SELECT e.entry_id, e.xmin::text AS entry_xmin, d.xmin::text AS draft_xmin
-         FROM v2.plan_critique_entries e LEFT JOIN v2.plan_critique_drafts d USING (scope_id,goal_id,plan_id,plan_digest)
-        WHERE e.goal_id=$1 ORDER BY e.entry_id`, [goalId]));
+    const counts = async (goalId: string) => {
+      const result = await withConnection(observer, sql => sql.query(`SELECT
+        (SELECT count(*) FROM v2.plan_critique_entries WHERE goal_id=$1)::int AS entries,
+        (SELECT count(*) FROM v2.plan_critique_drafts WHERE goal_id=$1)::int AS drafts`, [goalId]));
+      return result.rows[0] as { entries: number; drafts: number };
+    };
+    const waitFor = async (sqlText: string, args: unknown[], want: number) => {
+      for (let attempt = 0; attempt < 400; attempt += 1) {
+        const rows = (await withConnection(observer, sql => sql.query(sqlText, args))).rows;
+        if (rows.length >= want) return rows;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      return assert.fail('timed out waiting for ' + sqlText);
+    };
+    // Real pool whose connection is terminated server-side the moment the authorising COMMIT is sent.
+    const commitFaultPool = (inner: ConnectionPool): ConnectionPool => ({
+      end: () => inner.end(),
+      async connect() {
+        const client = await inner.connect();
+        const pid = (await client.query('SELECT pg_backend_pid() AS pid')).rows[0]!.pid as number;
+        return new Proxy(client, { get(target, key, receiver) {
+          const value = Reflect.get(target, key, receiver) as unknown;
+          if (key !== 'query') return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+          return async (text: string, values?: unknown[]) => {
+            if (text === 'COMMIT') {
+              await withConnection(observer, sql => sql.query('SELECT pg_terminate_backend($1)', [pid]));
+            }
+            return target.query(text, values);
+          };
+        } });
+      },
+    });
+    const ownerSetup = async (key: string, findingIds: string[]) => {
+      const { target, draft, schedule, verdict } = await draftFor(key);
+      const findings = findingIds.map(findingId => ({
+        version: 1, path: draft.path, taskId: null, findingId, severity: 'P2', state: 'open', discipline: 'qa',
+        objector: verdict.critique.reviewer, servedModel: verdict.critique.servedModel, planDigest: planDigest(draft),
+        exactRevision: planDigest(draft), dod: draft.tasks[0]!.dod[0]!, evidence: [evidence], previousFindingRevision: null, resolution: null,
+      }));
+      const objecting = { ...verdict, critique: { ...verdict.critique, findings },
+        objections: findingIds.map(findingId => ({ findingId, affectedTaskIds: [] })) } as typeof verdict;
+      const keys = [scopeKey(gogo), target.goalId, draft.path.planId, planDigest(draft)];
+      await withConnection(admin, client => transaction(client, async sql => {
+        await sql.query(`INSERT INTO v2.plan_critique_drafts (scope_id,goal_id,plan_id,plan_digest,body,canonical_bytes)
+          VALUES ($1,$2,$3,$4,$5,$6)`, [...keys, draft, planBytes(draft)]);
+        for (const entry of [schedule, objecting]) {
+          await sql.query(`INSERT INTO v2.plan_critique_entries (scope_id,goal_id,plan_id,plan_digest,entry_id,body,attested)
+            VALUES ($1,$2,$3,$4,$5,$6,true)`, [...keys, critiqueEntryKey(entry), entry]);
+        }
+      }));
+      const grant = direct('g3p-r01-owner-' + key, contexts.gogo, contexts.gogo, {
+        version: 1, capabilityId: draft.approvalCapabilityId, action: 'approve', purpose: 'command', exportAllowed: false,
+        resource: { ...draft.path, kind: 'approval', resourceId: draft.path.planId, taskId: null },
+      });
+      await provision(admin, sql => storeGrant(sql, grant, contexts.gogo));
+      const choice = (kind: 'owner_debt' | 'owner_fix', findingId: string, decisionId: string) => ({
+        kind, findingId, actor: contexts.gogo.principal.subject, decisionId,
+        authorization: { grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch },
+      });
+      return { target, draft, grant, choice };
+    };
 
-    await t2.test('R01-a the attest backend dying while its insert waits leaves no attested row', async () => {
+    await t2.test('R01-a terminating the authorising backend at COMMIT leaves no entry and no draft', async () => {
+      const { target, draft, schedule } = await draftFor('commit-fault');
+      const faulty = new PostgresCritiqueLedger(broker, new ConnectionBroker(commitFaultPool(attestPool), journal, true));
+      await assert.rejects(faulty.append(contexts.worker, draft, schedule, attestCritique(contexts.worker, draft, schedule)));
+      assert.deepEqual(await counts(target.goalId), { entries: 0, drafts: 0 });
+    });
+
+    await t2.test('R01-b the backend writing the entry is the one holding the Goal lock, and dying leaves nothing', async () => {
       const { target, draft, schedule } = await draftFor('terminated');
-      // The attest broker owns the single admin connection; lock holder and observer need their own.
-      const observer = pool('test', undefined, 2);
       const holder = await observer.connect();
       try {
         await holder.query('BEGIN');
         await holder.query('LOCK TABLE v2.plan_critique_entries IN SHARE ROW EXCLUSIVE MODE');
         const pending = ledger.append(contexts.worker, draft, schedule, attestCritique(contexts.worker, draft, schedule));
-        let victim: number | undefined;
-        for (let attempt = 0; attempt < 200 && victim === undefined; attempt += 1) {
-          const waiting = await withConnection(observer, sql => sql.query(`SELECT pid FROM pg_stat_activity
-            WHERE wait_event_type = 'Lock' AND query LIKE '%attest_plan_critique%' AND pid <> pg_backend_pid()`));
-          victim = waiting.rows[0]?.pid as number | undefined;
-          if (victim === undefined) await new Promise(resolve => setTimeout(resolve, 25));
-        }
-        assert.ok(victim, 'append must be waiting on the critique table lock inside its own transaction');
+        const [waiting] = await waitFor(`SELECT pid FROM pg_stat_activity
+          WHERE wait_event_type = 'Lock' AND query LIKE '%attest_plan_critique%' AND pid <> pg_backend_pid()`, [], 1);
+        const victim = waiting!.pid as number;
+        const goalLock = await withConnection(observer, sql => sql.query(`SELECT 1 FROM pg_locks
+          WHERE pid = $1 AND relation = 'v2.goal_heads'::regclass AND granted`, [victim]));
+        assert.equal(goalLock.rowCount, 1, 'the inserting backend must also hold the Goal lock taken by authorization');
         await withConnection(observer, sql => sql.query('SELECT pg_terminate_backend($1)', [victim]));
         await assert.rejects(pending);
       } finally {
         await holder.query('ROLLBACK').catch(() => undefined);
         holder.release();
       }
-      assert.equal((await rows(target.goalId)).rowCount, 0);
-    });
-
-    await t2.test('R01-b draft and entry commit in one transaction', async () => {
-      const { target, draft, schedule } = await draftFor('one-commit');
-      await ledger.append(contexts.worker, draft, schedule, attestCritique(contexts.worker, draft, schedule));
-      const saved = await rows(target.goalId);
-      assert.deepEqual(saved.rows.map(row => row.entry_id), [critiqueEntryKey(schedule)]);
-      assert.equal(saved.rows[0]!.entry_xmin, saved.rows[0]!.draft_xmin);
+      assert.deepEqual(await counts(target.goalId), { entries: 0, drafts: 0 });
     });
 
     await t2.test('R01-d the provisioning role can no longer write critique rows directly', async () => {
@@ -2041,30 +2097,55 @@ void test('PostgreSQL + pgvector persistence and restore', {
         await sql.query('SET LOCAL ROLE v2_provision');
         await sql.query(call, [...args.slice(0, 4), 'closure:forged', ...args.slice(5)]);
       }), /critique_attestation_binding_mismatch/);
-      const debt = { kind: 'owner_debt', findingId: 'forged', actor: contexts.gogo.principal.subject, decisionId: 'forged',
-        authorization: { grantId: 'missing', revision: 1, revokeEpoch: 0 } };
-      await assert.rejects(attestBroker.run(contexts.gogo, control, async sql => {
-        await sql.query('SET LOCAL ROLE v2_provision');
-        await sql.query(call, [...args.slice(0, 4), 'owner-choice:forged', debt, null, null, {
-          scope: scopeKey(gogo), grantId: 'missing', revision: 1, revokeEpoch: 0, actorId: contexts.gogo.principal.subject.actorId,
-          principalId: contexts.gogo.principal.subject.principalId, resourceKind: 'goal', resourceId: target.goalId,
-          action: 'decide', purpose: 'command', capabilityId: 'missing', policyVersion: '1',
-        }]);
-      }), /current_owner_required/);
-      assert.equal((await rows(target.goalId)).rowCount, 0);
+      assert.deepEqual(await counts(target.goalId), { entries: 0, drafts: 0 });
     });
 
-    await t2.test('R01-f concurrent appends for one entry key leave exactly one row', async () => {
-      const { target, draft, schedule } = await draftFor('concurrent');
-      const other = { ...schedule, skillDigest: 'f'.repeat(64) };
-      const results = await Promise.allSettled([
-        ledger.append(contexts.worker, draft, schedule, attestCritique(contexts.worker, draft, schedule)),
-        ledger.append(contexts.worker, draft, other, attestCritique(contexts.worker, draft, other)),
-      ]);
+    await t2.test('R01-h an Owner disposition with a live grant is attested; after revocation it is refused', async () => {
+      const { target, draft, grant, choice } = await ownerSetup('grant', ['g3p-first', 'g3p-second']);
+      const debt = choice('owner_debt', 'g3p-first', 'g3p-debt');
+      await ledger.append(contexts.gogo, draft, debt, attestCritique(contexts.gogo, draft, debt, grant));
+      assert.equal((await counts(target.goalId)).entries, 3);
+      await provision(admin, sql => sql.query('UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch+1 WHERE (scope_id,grant_id)=($1,$2)',
+        [scopeKey(gogo), grant.grantId]).then(() => undefined));
+      const fix = choice('owner_fix', 'g3p-second', 'g3p-fix');
+      await assert.rejects(ledger.append(contexts.gogo, draft, fix, attestCritique(contexts.gogo, draft, fix, grant)), /grant_unavailable/);
+      const ownerGrant = { scope: scopeKey(gogo), grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch,
+        actorId: grant.grantee.actorId, principalId: grant.grantee.principalId, resourceKind: grant.capability.resource.kind,
+        resourceId: grant.capability.resource.resourceId, action: grant.capability.action, purpose: grant.capability.purpose,
+        capabilityId: grant.capability.capabilityId, policyVersion: grant.policyVersion };
+      await assert.rejects(attestBroker.run(contexts.gogo, control, async sql => {
+        await sql.query('SET LOCAL ROLE v2_provision');
+        await sql.query('SELECT v2.attest_plan_critique($1,$2,$3,$4,$5,$6,null,null,$7)', [scopeKey(gogo), target.goalId,
+          draft.path.planId, planDigest(draft), critiqueEntryKey(fix), fix, ownerGrant]);
+      }), /current_owner_required/);
+      assert.equal((await counts(target.goalId)).entries, 3);
+    });
+
+    await t2.test('R01-f concurrent Owner decisions on one finding: both wait on the Goal lock, exactly one is recorded', async () => {
+      const { target, draft, grant, choice } = await ownerSetup('concurrent', ['g3p-race']);
+      const holder = await observer.connect();
+      let results: PromiseSettledResult<void>[];
+      try {
+        await holder.query('BEGIN');
+        await holder.query('SELECT 1 FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2) FOR UPDATE', [scopeKey(gogo), target.goalId]);
+        const debt = choice('owner_debt', 'g3p-race', 'g3p-race-debt');
+        const fix = choice('owner_fix', 'g3p-race', 'g3p-race-fix');
+        const racing = Promise.allSettled([
+          ledger.append(contexts.gogo, draft, debt, attestCritique(contexts.gogo, draft, debt, grant)),
+          ledger.append(contexts.gogo, draft, fix, attestCritique(contexts.gogo, draft, fix, grant)),
+        ]);
+        await waitFor(`SELECT l.pid FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+          WHERE NOT l.granted AND a.wait_event_type = 'Lock' AND a.query LIKE '%goal_heads%' AND l.pid <> pg_backend_pid()`, [], 2);
+        await holder.query('COMMIT');
+        results = await racing;
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        holder.release();
+      }
       assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
-      const rejected = results.find(result => result.status === 'rejected');
-      assert.match(String((rejected as PromiseRejectedResult).reason), /critique_entry_conflict/);
-      assert.equal((await rows(target.goalId)).rowCount, 1);
+      const loser = results.find(result => result.status === 'rejected') as PromiseRejectedResult;
+      assert.match(String(loser.reason), /owner_choice_already_recorded|critique_entry_conflict/);
+      assert.equal((await counts(target.goalId)).entries, 3);
     });
 
     await t2.test('R01-g replay is idempotent and a different body under the same key conflicts', async () => {
@@ -2073,7 +2154,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await ledger.append(contexts.worker, draft, schedule, attestCritique(contexts.worker, draft, schedule));
       const other = { ...schedule, skillDigest: 'e'.repeat(64) };
       await assert.rejects(ledger.append(contexts.worker, draft, other, attestCritique(contexts.worker, draft, other)), /critique_entry_conflict/);
-      assert.equal((await rows(target.goalId)).rowCount, 1);
+      assert.deepEqual(await counts(target.goalId), { entries: 1, drafts: 1 });
     });
   });
 

@@ -26,7 +26,7 @@ flowchart TD
     E --> L[Invocation settlement]
 ```
 
-**Sơ đồ lịch sử.** Đề xuất [ADR 0004, sơ đồ 1](0004-brain-provider.md) thay thế bước retrieval khi ADR 0004 được Accepted.
+**Sơ đồ hiện hành; sẽ thành lịch sử khi ADR 0004 được Accepted.** Đề xuất [ADR 0004, sơ đồ 1](0004-brain-provider.md) thay thế bước retrieval khi đó.
 
 A connector reads a Company standards document under its scoped credential and records source revision, ACL version and content digest. An explicit grant names its approved Product B audience and purpose. **Phương án lịch sử cho bước retrieval, được thay thế trong đề xuất ADR 0004 (có hiệu lực khi ADR 0004 Accepted).** Forced RLS joins the live grant and source ACL before lexical/vector scoring. Theo [ADR 0004](0004-brain-provider.md), provider giới hạn corpus trước scoring theo quyền hiện hành. Agentic kiểm lại grant, source ACL và registered passage qua protected reader dưới forced RLS. Retrieval returns evidence references and permission-checked citations. A bounded graph may use those references in a proposal. An independent served model family critiques it, with BA, Architecture, QA and Security coverage. The Owner sees the precise candidate, changes, open questions and costs. Approval binds canonical plan bytes, scoped paths/repos, commands, revisions, DAG, DoDs, risk, grants, budgets and pinned tools/models/skills. Reject/replan preserves original questions, options, findings and historical decisions. Neutral base drift refreshes evidence and repeats affected checks. Material or ambiguous changes fence affected work until the Owner approves the replacement. `plan-v2.md:133–138,170–188,272–280`.
 

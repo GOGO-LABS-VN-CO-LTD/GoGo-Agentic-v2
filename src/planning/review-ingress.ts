@@ -213,7 +213,7 @@ export class OwnerReview {
           evidence: replan.triggers.map(trigger => trigger.source), successorDigest: replan.successorDigest, ...(replan.resolution && { resolution: replan.resolution }) });
         if (!replan.successorDigest) return;
       }
-      const row = await this.broker.run(context, access, async sql => (await sql.query(`SELECT r.body AS ticket, s.body AS response
+      const row = await this.broker.run(context, access, async sql => (await sql.query(`SELECT r.body AS ticket, r.source_sequence, (r.body->>'expiresAt')::timestamptz <= clock_timestamp() AS expired, s.body AS response
         FROM v2.owner_reviews r LEFT JOIN v2.owner_review_responses s USING (scope_id,goal_id,review_id)
         WHERE (r.scope_id,r.goal_id)=($1,$2) AND (r.sequence=$3 OR s.sequence=$3)`,
       [...goalKey(path), event.sequence])).rows[0]);
@@ -253,7 +253,21 @@ export class OwnerReview {
         await gateway.send(address, event.eventId, { kind: 'decision', decision: response.kind, receiptId: event.reference.evidenceId });
         return;
       }
-      if (!ticket.telegram || row.response || Date.parse(ticket.expiresAt) <= Date.now()) return;
+      if (!ticket.telegram || row.response) return;
+      if (row.expired === true) {
+        // A question ticket lives until the underlying wait deadline.
+        if (ticket.question && Date.parse(ticket.question.wait.deadline) <= Date.parse(ticket.expiresAt)) return;
+        const { revision } = await this.status(context, path);
+        const reviewId = randomUUID();
+        try {
+          await this.ingress.submit(context, { ...this.#fields(path, revision, reviewId), kind: 'open_owner_review',
+            reviewId, replacesReview: ticket.reviewId, taskId: ticket.plan?.taskId ?? null,
+            ...(row.source_sequence != null && { sourceSequence: Number(row.source_sequence) }) } satisfies Command);
+        } catch (error) {
+          if (!(error instanceof Error) || !['owner_review_source_superseded', 'goal_terminal'].includes(error.message)) throw error;
+        }
+        return;
+      }
       let card: Card;
       try {
         card = await this.#card(context, path, ticket, event.reference.digest);
@@ -277,10 +291,15 @@ export async function telegramReview<Delivery>(reviews: ReviewIngress, gateway: 
   const update = z.union([
     z.strictObject({ command: z.enum(['/goal-review', '/goal-status']) }),
     z.strictObject({ command: z.literal('/goal-review-node'), taskId: id }),
+    z.strictObject({ command: z.enum(['/goal-repair', '/goal-end']), triggerDigest: digest, planDigest: digest }),
     z.strictObject({ callbackData, response: ReviewResponse }),
     z.strictObject({ command: z.enum(['/goal-approve', '/goal-reject', '/goal-request-changes', '/goal-question', '/goal-answer', '/goal-run']),
       callbackData, response: ReviewResponse }),
   ]).parse(input);
+  if ('triggerDigest' in update) {
+    if (!reviews.resolveExhaustion) return deny('replan_resolution_unavailable');
+    return reviews.resolveExhaustion(context, path, update.triggerDigest, update.planDigest, update.command === '/goal-repair' ? 'repair' : 'end');
+  }
   if (!('callbackData' in update)) {
     if (update.command === '/goal-review-node') return reviews.open(context, path, update.taskId);
     return update.command === '/goal-review' ? reviews.open(context, path) : reviews.status(context, path);

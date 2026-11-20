@@ -7,7 +7,7 @@ import { CritiqueSchema, PlanParentSchema, PlanVersionSchema, QuestionSchema } f
 import type { Finding, PlanVersion } from '../contracts/domain.ts';
 import { CliReceipt, providerVerifiedModel } from '../contracts/cli.ts';
 import { UsageLedgerRecordSchema } from '../contracts/usage.ts';
-import { acceptanceEvidence, ContextRequirements } from '../context/assessment.ts';
+import { acceptanceEvidence, contractEvidence, ContextRequirements } from '../context/assessment.ts';
 import { provenanceManifest, ScopedEvidence } from '../context/collection.ts';
 import type { ContextCollector } from '../context/collection.ts';
 import { GrantRefSchema } from '../contracts/expansion.ts';
@@ -230,13 +230,13 @@ export function critiqueState(plan: PlanVersion, records: readonly CritiqueRecor
 
 export type CritiqueEvidenceReader = (context: TenantContext, path: PlanVersion['path'],
   sources: readonly z.infer<typeof ScopedEvidence>[], signal: AbortSignal, stage?: 'export' | 'citation') => Promise<{
-    manifestDigest: string; acceptance: { assertionId: string; ref: z.infer<typeof EvidenceRefSchema> }[];
+    manifestDigest: string; contracts: ReturnType<typeof contractEvidence>; acceptance: { assertionId: string; ref: z.infer<typeof EvidenceRefSchema> }[];
   }>;
 
 export function critiqueEvidenceReader(collector: ContextCollector): CritiqueEvidenceReader {
   return (context, path, sources, signal, stage = 'export') => collector.use(context, path, sources, stage, signal, items => ({
     manifestDigest: canonicalDigest(provenanceManifest(items)),
-    acceptance: acceptanceEvidence(items),
+    acceptance: acceptanceEvidence(items), contracts: contractEvidence(items),
   }));
 }
 
@@ -273,6 +273,30 @@ export async function requirePlanCritique(sql: Sql, context: TenantContext, plan
     const acceptance = new Set(observed.acceptance.map(({ assertionId, ref }) => canonicalDigest({ assertionId, ref })));
     if (mapped.some(({ assertionId, evidence: ref }) => !acceptance.has(canonicalDigest({ assertionId, ref })))) {
       return deny('invalid_plan_acceptance_mapping');
+    }
+    const tasks = new Map(plan.tasks.map(task => [task.path.taskId, task]));
+    const reaches = (start: string, producer: string, seen: Set<string>): boolean => {
+      if (seen.has(start)) return false;
+      seen.add(start);
+      return !!tasks.get(start)?.dependencies.some(dep => dep === producer || reaches(dep, producer, seen));
+    };
+    const edges = new Map(plan.planning.contracts.map(contract => [contract.contractId, contract]));
+    if (edges.size !== plan.planning.contracts.length || edges.size !== requirements.contracts.length
+        || new Set(requirements.contracts.map(item => item.contractId)).size !== edges.size) return deny('invalid_plan_contract_binding');
+    for (const { contractId, producer, consumers } of requirements.contracts) {
+      const edge = edges.get(contractId);
+      if (!edge || tasks.get(edge.producer)?.repositoryId !== producer
+          || consumers.some(repo => !edge.consumers.some(task => tasks.get(task)?.repositoryId === repo))
+          || edge.consumers.some(task => !consumers.includes(tasks.get(task)!.repositoryId) || !reaches(task, edge.producer, new Set()))) {
+        return deny('invalid_plan_contract_binding');
+      }
+      const evidence = observed.contracts.filter(item => item.contractId === contractId);
+      const participants = [{ role: 'producer', repositoryId: producer }, ...consumers.map(repositoryId => ({ role: 'consumer', repositoryId }))];
+      if (participants.some(({ role, repositoryId }) => evidence.filter(item => item.role === role && item.repositoryId === repositoryId).length !== 1)
+          || evidence.length !== participants.length || evidence.some(item => item.version !== edge.version)
+          || canonicalDigest(evidence.map(item => canonicalDigest(item.ref)).sort()) !== canonicalDigest(edge.evidence.map(canonicalDigest).sort())) {
+        return deny('invalid_plan_contract_binding');
+      }
     }
     for (const entry of state.current) {
       if ('proofDigest' in entry && (await authority.readEvidence(context, plan.path, [entry.source], signal, 'citation')).manifestDigest !== entry.proofDigest) {

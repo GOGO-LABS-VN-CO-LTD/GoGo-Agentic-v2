@@ -13,7 +13,7 @@ const Fact = z.strictObject({ kind: z.literal('verified_fact'), statement: text,
 export const Claims = z.array(z.discriminatedUnion('kind', [
   Fact.extend({ start: revision, end: revision }), AssumptionSchema, MaterialUnknown,
 ])).max(32);
-const ProposedClaims = z.array(z.discriminatedUnion('kind', [
+export const ProposedClaims = z.array(z.discriminatedUnion('kind', [
   // Older prompts may elicit offsets alongside the quote. Only the server assigns the stored range.
   Fact.extend({ quote: text, start: z.int().optional(), end: z.int().optional() }), AssumptionSchema, MaterialUnknown,
 ])).max(32);

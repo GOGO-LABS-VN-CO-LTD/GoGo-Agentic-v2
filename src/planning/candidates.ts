@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { Claims, ContextRequirements, SafeQuestion, acceptanceEvidence, contextUnknowns, contractEvidence, verifyClaims } from '../context/assessment.ts';
+import { ProposedClaims, ContextRequirements, SafeQuestion, acceptanceEvidence, contextUnknowns, contractEvidence, verifyClaims } from '../context/assessment.ts';
 import { EvidenceFailure, ScopedEvidence, commitId, provenanceManifest } from '../context/collection.ts';
 import type { Collected, ContextCollector } from '../context/collection.ts';
 import { PlanDigestsSchema } from '../contracts/admission.ts';
@@ -55,7 +55,7 @@ const TaskDraft = z.strictObject({
 });
 const Draft = z.strictObject({
   interpretation: copy, estimate: PlanEstimateSchema, risk: RiskSchema, riskNotes: z.array(copy).max(32),
-  claims: Claims.min(1), ownerQuestions: ids.max(32), evidence: refs.min(1),
+  claims: ProposedClaims.min(1), ownerQuestions: ids.max(32), evidence: refs.min(1),
   tasks: z.array(TaskDraft).min(1).max(128),
 });
 const PlannerReply = z.strictObject({

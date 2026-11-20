@@ -26,6 +26,10 @@ import { ConnectionBroker, migrate, migrations, postgresPool, scopeKey, scopePar
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { Commands, deliverNext, loadPlan, lockGoal, workflowKey } from '../../src/persistence/commands.ts';
 import type { Command, CommandAuthority } from '../../src/persistence/commands.ts';
+import { ReviewTicket } from '../../src/planning/owner-review.ts';
+import { judgeInstruction, judgeTransportDigest, openRouterJudge } from '../../src/reasoning/benchmark-judge.ts';
+import { dimensions, rubric } from '../../src/planning/benchmark-corpus.ts';
+import type { BlindPair } from '../../src/planning/benchmark.ts';
 import { OwnerReview, gogoGoal, telegramReview } from '../../src/planning/review-ingress.ts';
 import { ArtifactEncryption, BrainQueries, readArtifact } from '../../src/persistence/brain.ts';
 import { FileDenialJournal, Recovery } from '../../src/persistence/journal.ts';
@@ -568,6 +572,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     return Promise.resolve({ ...pinnedDigests, ...(review && { review }) });
   };
   const authority: CommandAuthority = {
+    reviewExecution: () => Promise.resolve('eligible'),
     resolvePlanDigests,
     resolveDecision(_context, _callback, live) {
       return Promise.resolve({
@@ -698,7 +703,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       },
     };
     const compose = () => {
-      const commands = new Commands(broker, policy);
+      const commands = new Commands(broker, policy, new ConnectionBroker(admin, journal, true));
       return { commands, reviews: new OwnerReview(broker, {
         submit: async (context, input) => ({ event: await commands.execute(context, input), delivery: 'sent' }),
       }, policy) };
@@ -997,17 +1002,18 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.equal((await broker.run(contexts.gogo, control, sql => sql.query('SELECT * FROM v2.delivery_attempts'))).rowCount, 0);
   });
 
-  async function seedDispatch(label: string, activePlan = plan, revision = 5, dbAdmin = admin, dbBroker = broker) {
+  async function seedDispatch(label: string, activePlan = plan, revision = 5, dbAdmin = admin, dbBroker = broker, judgeModel?: UsageInvocation['requested']) {
     const fixture = effectAuthority({ ...planAuthority(), plan: activePlan, owner: goal.owner, revision }, null);
     const run = { ...fixture.execution.path, ...activePlan.tasks[0]!.path, executionRunId: 'run-' + label };
     const binding = { ...isolation, leaseId: 'lease-' + label, worktreeId: 'tree-' + label };
     const runKey = [scopeKey(run.scope), run.goalId, run.planId, run.taskId, run.executionRunId];
     const intent = { ...fixture.recordedIntent, path: run, subject: goal.owner, expectedRevision: revision,
-      logicalActionId: 'action-' + label };
+      logicalActionId: 'action-' + label, ...(judgeModel && { approvedAction: activePlan.tasks[0]!.allowedActions[0]! }) };
     const attempt = { version: 1 as const, path: run, logicalActionId: intent.logicalActionId,
       deliveryAttemptId: 'attempt-' + label, sequence: 1, recordedAt: early };
     const executionUsage: UsageLedgerRecord = { ...usage, recordId: 'reservation-' + label, invocation: {
-      ...usage.invocation, invocationId: 'invocation-' + label, work: { kind: 'execution', run,
+      ...usage.invocation, ...(judgeModel && { requested: judgeModel, phase: 'evaluate' as const, route: 'api' as const, agentRole: 'benchmark-judge' }),
+      invocationId: 'invocation-' + label, work: { kind: 'execution', run,
         deliveryAttemptId: attempt.deliveryAttemptId, fixRoundId: intent.fixRoundId },
     } };
     await provision(dbAdmin, async sql => {
@@ -1021,11 +1027,16 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await sql.query('INSERT INTO v2.executions VALUES ($1,$2,$3,$4,$5,$6)', [...runKey, execution]);
       await sql.query('INSERT INTO v2.leases VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)',
         [...runKey, lease.worktreeId, lease.leaseId, lease.epoch, lease.scopeEpoch, lease.state, lease.expiresAt, lease]);
-      await appendUsage(sql, executionUsage);
+      if (judgeModel) {
+        const invocation = executionUsage.invocation;
+        await sql.query(`INSERT INTO v2.usage_reservations
+          (scope_id,goal_id,plan_id,task_id,run_id,invocation_id,account_id,brain_id,body)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, [...runKey, invocation.invocationId, invocation.billingAccountId, invocation.brainId, invocation]);
+      } else await appendUsage(sql, executionUsage);
       await sql.query('INSERT INTO v2.action_intents VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
         [...runKey, intent.logicalActionId, executionUsage.invocation.invocationId, intent]);
     });
-    return { intent, attempt, runKey, leaseId: binding.leaseId, leaseEpoch: fixture.lease.epoch };
+    return { intent, attempt, invocation: executionUsage.invocation, runKey, leaseId: binding.leaseId, leaseEpoch: fixture.lease.epoch };
   }
   const resolveEffect = () => Promise.resolve({ budgetAuthorized: true, grants: grantSnapshot,
     currentRisk: 'low' as const, currentRepositoryRevision: plan.tasks[0]!.baseRevision });
@@ -1036,7 +1047,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const bindings = await resolvePlanDigests(ctx, target);
       const review = bindings.review ?? assert.fail('dispatch fixture evidence');
       return { ...bindings, review: { ...review, readEvidence: () => Promise.resolve({
-        manifestDigest: sha256('moved CI head'), acceptance: [],
+        manifestDigest: sha256('moved CI head'), acceptance: [], contracts: [],
       }) } };
     });
     await assert.rejects(effects.dispatch(contexts.gogo, fixture.intent, fixture.attempt, args,
@@ -1410,7 +1421,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
         if (commits === 2 && change === 'critique-evidence') {
           const review = bindings.review ?? assert.fail('dispatch fixture evidence');
           return { ...bindings, review: { ...review, readEvidence: () => Promise.resolve({
-            manifestDigest: sha256('moved CI head'), acceptance: [],
+            manifestDigest: sha256('moved CI head'), acceptance: [], contracts: [],
           }) } };
         }
         return bindings;
@@ -2380,42 +2391,59 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.deepEqual(await receiptStatuses(old.attempt), ['unknown', 'quarantined', 'confirmed']);
   });
 
-  await t.test('V2-012 repeated failure exhausts the Goal budget and sends one durable Owner escalation', async () => {
-    const f = await reviewFixture('v2-012-budget');
-    let parent = f.candidate;
-    let revision = 2;
-    for (let index = 0; index <= REPLAN_BUDGET; index++) {
-      const source = { evidenceId: 'v2-012-retry-' + index, revision: 1, digest: canonicalDigest({ index }) };
-      await recordReplan(f, { kind: 'failed_verification', source, path: parent.path,
-        planDigest: planDigest(parent), taskIds: [parent.tasks[0]!.path.taskId] }, revision++);
-      if (index < REPLAN_BUDGET) {
-        parent = (await f.successor(null, revision++, parent)).prepared;
+  for (const channel of ['cli', 'telegram']) {
+    await t.test('V2-012 repeated failure exhausts the Goal budget and sends one durable Owner escalation via ' + channel, async () => {
+      const label = 'v2-012-budget-' + channel;
+      const f = await reviewFixture(label);
+      let parent = f.candidate;
+      let revision = 2;
+      for (let index = 0; index <= REPLAN_BUDGET; index++) {
+        const source = { evidenceId: label + '-retry-' + index, revision: 1, digest: canonicalDigest({ index }) };
+        await recordReplan(f, { kind: 'failed_verification', source, path: parent.path,
+          planDigest: planDigest(parent), taskIds: [parent.tasks[0]!.path.taskId] }, revision++);
+        if (index < REPLAN_BUDGET) {
+          parent = (await f.successor(null, revision++, parent)).prepared;
+        }
       }
-    }
-    await assert.rejects(f.successor(null, revision, parent), /replan_budget_exhausted/);
-    await assert.rejects(f.commands.execute(f.cli, { ...commandFields('v2-012-start-exhausted', revision), path: f.target,
-      kind: 'goal_control', control: { kind: 'start_reasoning' } }), /replan_budget_exhausted/);
-    await orderThrough(broker, f.commands, revision, f.orderState);
-    while (await f.reviews.relay(f.telegram, f.target, f.gateway)) {
-      // Drain the stored #43 Owner notices.
-    }
-    const escalations = [...f.gateway.messages.values()].filter(value => value.kind === 'replan' && /Owner action/.test(value.summary));
-    assert.equal(escalations.length, 1);
-    const escalation = (await f.reviews.status(f.cli, f.target)).replan;
-    assert.equal(escalation?.escalated, true);
-    assert.ok(escalation.escalation);
-    const resolve = { ...commandFields('g3-replan-repair', revision), path: f.target, kind: 'resolve_replan_exhaustion',
-      triggerDigest: escalation.escalation, planDigest: planDigest(parent), decision: 'repair' } as const;
-    await assert.rejects(f.commands.execute(contexts.worker, resolve), /goal_owner_required/);
-    await assert.rejects(f.commands.execute(f.cli, { ...resolve, triggerDigest: canonicalDigest('different escalation') }),
-      /replan_resolution_binding_mismatch/);
-    await f.commands.execute(f.cli, resolve);
-    const repaired = await f.successor(null, revision + 1, parent);
-    const next = repaired.prepared;
-    const source = { evidenceId: 'g3-replan-repair-limit', revision: 1, digest: canonicalDigest('another failure') };
-    await recordReplan(f, { kind: 'failed_verification', path: next.path, planDigest: planDigest(next), source, taskIds: [] }, revision + 2);
-    await assert.rejects(f.successor(null, revision + 3, next), /replan_budget_exhausted/);
-  });
+      await assert.rejects(f.successor(null, revision, parent), /replan_budget_exhausted/);
+      await assert.rejects(f.commands.execute(f.cli, { ...commandFields(label + '-start-exhausted', revision), path: f.target,
+        kind: 'goal_control', control: { kind: 'start_reasoning' } }), /replan_budget_exhausted/);
+      await orderThrough(broker, f.commands, revision, f.orderState);
+      while (await f.reviews.relay(f.telegram, f.target, f.gateway)) {
+        // Drain the stored #43 Owner notices.
+      }
+      const escalations = [...f.gateway.messages.values()].filter(value => value.kind === 'replan' && /Owner action/.test(value.summary));
+      assert.equal(escalations.length, 1);
+      const escalation = (await f.reviews.status(f.cli, f.target)).replan;
+      assert.equal(escalation?.escalated, true);
+      assert.ok(escalation.escalation);
+      const resolve = { ...commandFields(label + '-repair', revision), path: f.target, kind: 'resolve_replan_exhaustion',
+        triggerDigest: escalation.escalation, planDigest: planDigest(parent), decision: 'repair' } as const;
+      await assert.rejects(f.commands.execute(contexts.worker, resolve), /goal_owner_required/);
+      await assert.rejects(f.commands.execute(f.cli, { ...resolve, triggerDigest: canonicalDigest('different escalation') }),
+        /replan_resolution_binding_mismatch/);
+      if (channel === 'cli') await f.commands.execute(f.cli, resolve);
+      else {
+        const repair = { command: '/goal-repair', triggerDigest: resolve.triggerDigest, planDigest: resolve.planDigest };
+        await assert.rejects(f.replay(repair, { address: { ...address, topicId: '999' } }), /review_topic_mismatch/);
+        await assert.rejects(f.replay({ ...repair, planDigest: canonicalDigest('obsolete') }), /replan_resolution_binding_mismatch/);
+        await f.replay(repair);
+        await assert.rejects(f.replay(repair), /replan_resolution_binding_mismatch/);
+      }
+      const repaired = await f.successor(null, revision + 1, parent);
+      const next = repaired.prepared;
+      const source = { evidenceId: label + '-repair-limit', revision: 1, digest: canonicalDigest('another failure') };
+      await recordReplan(f, { kind: 'failed_verification', path: next.path, planDigest: planDigest(next), source, taskIds: [] }, revision + 2);
+      await assert.rejects(f.successor(null, revision + 3, next), /replan_budget_exhausted/);
+      const remaining = (await f.reviews.status(f.cli, f.target)).replan?.escalation;
+      assert.ok(remaining);
+      if (channel === 'telegram') {
+        const end = { command: '/goal-end', triggerDigest: remaining, planDigest: planDigest(next) };
+        await f.replay(end);
+        await assert.rejects(f.replay(end), /replan_resolution_binding_mismatch/);
+      }
+    });
+  }
 
   await t.test('V2-011 a durable question preserves options and rejects model-authored or mismatched answers', async () => {
     const question = { questionId: 'owner-question', wording: 'Choose the original option, please.',
@@ -2516,6 +2544,121 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.equal((await broker.run(contexts.gogo, control, sql => lockGoal(sql, target))).plan_id, null);
   });
 
+  for (const fenced of [false, true]) {
+    await t.test('G3-19 judge checks the live dispatch fence, fenced=' + fenced, async t => {
+      const label = 'g3-judge-' + (fenced ? 'fenced' : 'allowed');
+      const observed = { summary: 'Review', disposition: 'plan' as const, coverage: [], dependencies: [], factualEvidence: [],
+        producers: [], delegations: [], fencedTasks: [], startsWork: false, forbiddenDisclosure: false };
+      const pair: BlindPair = { pairId: label, rubric, input: 'Review plan', choices: { first: observed, second: observed },
+        truth: { requirements: [], dependencies: [], evidence: [], producerContracts: [], allowedDelegations: [],
+          affectedTasks: [], approval: 'current', disposition: 'plan', expected: 'plan' } };
+      const pin = { provider: 'fixture', certifiedContextTokens: 2048, pricingReceipt: sha256(label) };
+      const transportDigest = judgeTransportDigest(pin);
+      const capability = { ...tool.capability, purpose: 'benchmark-judge', exportAllowed: true,
+        resource: { ...tool.capability.resource, resourceId: label } };
+      const grant = direct(label + '-tool', contexts.gogo, contexts.gogo, capability);
+      const manifest = { ...tool, manifestId: label, capability, destination: 'openrouter' };
+      const binding = { capability, grant: { grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch },
+        argumentsDigest: canonicalDigest({ purpose: 'benchmark-judge', pairDigest: canonicalDigest(pair), transportDigest }),
+        tool: { manifestId: label, manifestVersion: manifest.manifestVersion, manifestHash: canonicalDigest(manifest),
+          argumentSchemaVersion: manifest.argumentSchemaVersion, destination: manifest.destination } };
+      await provision(admin, async sql => {
+        await storeGrant(sql, grant, contexts.gogo);
+        const key = [scopeKey(gogo), label, manifest.manifestVersion];
+        await sql.query('INSERT INTO v2.tool_manifests VALUES ($1,$2,$3,$4,$5)', [...key, canonicalDigest(manifest), manifest]);
+        await sql.query('INSERT INTO v2.tool_enablement VALUES ($1,$2,$3,true)', key);
+      });
+      const f = await reviewFixture(label, [], plan.tasks.map(task => ({ ...task, allowedActions: [binding] })));
+      const card = await f.reviews.open(f.cli, f.target);
+      await gogoGoal(f.reviews, f.cli, ['approve', f.target.goalId, card.reviewId, planDigest(f.candidate)]);
+      const approval = ApprovalSchema.parse((await f.readRows('approvals'))[0]?.body);
+      await f.commands.ordered(contexts.worker, { ...commandFields(label + '-admit', 4), path: f.target,
+        kind: 'admit_plan', approvalId: approval.approvalId }, await orderThrough(broker, f.commands, 4, f.orderState));
+      await orderThrough(broker, f.commands, 5, f.orderState);
+      const model = { provider: 'openrouter', model: 'google/fixture', family: 'gemini' };
+      const call = await seedDispatch(label, f.candidate, 5, admin, broker, model);
+      await openWindow(admin, gogo, label, 'g3');
+      t.after(() => closeWindow(admin, gogo, label));
+      const freeze = { judge: { model, promptDigest: canonicalDigest(judgeInstruction), implementationDigest: transportDigest },
+        access: { grantsDigest: sha256(label), exportReceipt: sha256(label), scrubReviewReceipt: sha256(label) } };
+      let launches = 0;
+      const judge = openRouterJudge({ broker, context: contexts.gogo, window: label, pin, resolvePlanDigests,
+        checkWorkflowDispatch: fixtureDispatchCheck({ ...f.orderState, fence: fenced }),
+        resolveEffect: async () => ({ ...await resolveEffect(), grants: { ...grantSnapshot, grants: [grant, f.grantFor(f.candidate, 'approve')] } }),
+        authorizeExport: () => Promise.resolve(true), prepare: () => Promise.resolve({ kind: 'prepared',
+          call: { intent: call.intent, attempt: call.attempt, invocation: call.invocation } }),
+        queueAndNotify: () => assert.fail('judge had funding'),
+      }, freeze, 'fixture-key', t.signal, () => {
+        launches++;
+        const marks = Object.fromEntries(dimensions.map(key => [key, 1]));
+        return Promise.resolve(Response.json({ id: label, model: model.model, choices: [{
+          message: { content: JSON.stringify({ first: marks, second: marks }) },
+        }] }));
+      });
+      const result = await judge(pair);
+      assert.equal(launches, fenced ? 0 : 1);
+      assert.equal(result.kind === 'incomplete' ? result.code : result.kind, fenced ? 'workflow_recovery_required' : 'confirmed');
+      if (fenced) {
+        const dispatcher = new Effects(broker, resolveEffect, resolvePlanDigests);
+        assert.equal(await dispatcher.reconcile(contexts.gogo, call.attempt,
+          () => Promise.resolve({ kind: 'proven_absence', receipt: evidence })), 'absent');
+      }
+    });
+  }
+
+  for (const stage of ['approval', 'admission']) {
+    await t.test('G3-21 direct approval leaves admission closed when the scheduler disappears at ' + stage, async () => {
+      const label = 'g3-missing-scheduler-' + stage;
+      const f = await reviewFixture(label);
+      if (stage === 'approval') delete f.policy.reviewExecution;
+      const id = label + '-decision';
+      const callback = { version: 1, path: f.candidate.path, callbackId: id, taskId: null, executionRunId: null,
+        subject: goal.owner, sessionId: f.cli.sessionId, expiresAt: future, action: 'approve',
+        planDigest: planDigest(f.candidate), scopeEpoch: epoch, expectedRevision: 2 } as const;
+      await f.commands.execute(f.cli, { ...commandFields(id, 2), path: f.target, kind: 'record_decision', callback });
+      delete f.policy.reviewExecution;
+      const proof = await orderThrough(broker, f.commands, 3, f.orderState);
+      await assert.rejects(f.commands.ordered(contexts.worker, { ...commandFields(label + '-admit', 3), path: f.target,
+        kind: 'admit_plan', approvalId: id }, proof), /review_execution_blocked/);
+    });
+  }
+
+  await t.test('G3-23 current requirements prohibit a reviewed plan with a missing contract', async () => {
+    const { path: target } = await seedOutboxGoal('g3-required-contract');
+    const path = { ...target, planId: 'g3-required-contract-plan' };
+    const draft = { ...plan, path, tasks: plan.tasks.map(task => ({ ...task, path: { ...task.path, ...path } })) };
+    const requirements = { acceptance: [], contracts: [{ contractId: 'required-api', producer: draft.tasks[0]!.repositoryId, consumers: ['consumer'] }] };
+    await seedPlanCritique(admin, contexts.gogo, draft, requirements);
+    const review = { ...fixtureReview(path)!, requirements };
+    const commands = new Commands(broker, { ...authority, resolvePlanDigests: () => Promise.resolve({ ...pinnedDigests, review }) });
+    await assert.rejects(commands.execute(contexts.gogo, { ...commandFields('g3-contract-publish', 1), path: target,
+      kind: 'publish_plan', plan: draft }), /invalid_plan_contract_binding/);
+    assert.equal((await broker.run(contexts.gogo, control, sql => lockGoal(sql, target))).plan_id, null);
+  });
+
+  await t.test('G3-26 relay replaces an expired undelivered ticket for the same pending plan', async () => {
+    const f = await reviewFixture('g3-expired-review');
+    assert.equal(await f.reviews.relay(f.telegram, f.target, f.gateway), true);
+    await orderThrough(broker, f.commands, 3, f.orderState);
+    const old = await withConnection(admin, async sql => (await sql.query(`UPDATE v2.owner_reviews
+      SET body=jsonb_set(body,'{expiresAt}',to_jsonb('2020-01-01T00:00:00.000Z'::text))
+      WHERE (scope_id,goal_id)=($1,$2) RETURNING body`, [scopeKey(gogo), f.target.goalId])).rows[0]?.body);
+    const expired = ReviewTicket.parse(old);
+    assert.equal(await f.reviews.relay(f.telegram, f.target, f.gateway), true);
+    await orderThrough(broker, f.commands, 4, f.orderState);
+    assert.equal(await f.reviews.relay(f.telegram, f.target, f.gateway), true);
+    const [sent] = f.gateway.messages.values();
+    assert.ok(sent?.kind === 'review');
+    assert.notEqual(sent.card.reviewId, expired.reviewId);
+    assert.equal(sent.card.confirmationDigest, planDigest(f.candidate));
+    await assert.rejects(f.replay({ callbackData: expired.reviewId + '.' + expired.buttons[0]!.token,
+      response: { kind: 'approve' } }), /stale_owner_review|owner_review_binding_mismatch/);
+    const approve = sent.card.buttons.find(button => button.kind === 'approve');
+    assert.ok(approve);
+    await f.replay({ callbackData: approve.callbackData, response: { kind: 'approve' } });
+    assert.deepEqual((await f.readRows('approvals')).map(row => ApprovalSchema.parse(row.body).planDigest), [planDigest(f.candidate)]);
+  });
+
   await t.test('G3-09 direct approval preserves queued Run confirmation when capacity opens', async () => {
     const f = await reviewFixture('g3-direct-queued');
     f.execution('queued');
@@ -2569,6 +2712,15 @@ void test('PostgreSQL + pgvector persistence and restore', {
       reviewId: card.reviewId, planDigest: planDigest(f.candidate), answer: evidence } as const;
     await assert.rejects(f.commands.execute(contexts.worker, { ...command, planDigest: canonicalDigest('different plan') }),
       /plan_question_answer_binding_mismatch/);
+    await assert.rejects(broker.run(contexts.worker, control, sql => sql.query(
+      'INSERT INTO v2.owner_question_answers VALUES ($1,$2,$3,$4,$5)',
+      [scopeKey(gogo), f.target.goalId, card.reviewId, 4, { reviewId: card.reviewId, planDigest: command.planDigest, answer: evidence }])),
+    { code: '42501' });
+    const asked = status.plan?.questions[0]?.question ?? assert.fail('missing exact question');
+    f.policy.verifyPlanQuestionAnswer = (_context, _path, input) => Promise.resolve(
+      canonicalDigest(input) === canonicalDigest({ question: asked, planDigest: command.planDigest, answer: evidence }));
+    await assert.rejects(f.commands.execute(contexts.worker, { ...command, commandId: 'g3-wrong-answer',
+      answer: { ...evidence, digest: sha256('unverified answer') } }), /plan_question_answer_binding_mismatch/);
     await f.commands.execute(contexts.worker, command);
     assert.deepEqual(await f.readRows('approvals'), []);
     const answered = await f.reviews.status(f.cli, f.target);

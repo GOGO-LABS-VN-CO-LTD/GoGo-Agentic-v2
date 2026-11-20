@@ -26,7 +26,7 @@ import {
 const subject = authenticate('owner');
 const signal = new AbortController().signal;
 const commit = 'a'.repeat(40);
-const sensitive = 'PRIVATE_PLANNING_CANARY: Internal staffing forecast and compensation for the next migration wave.';
+const sensitive = 'PRIVATE_PLANNING_CANARY: Đội ngũ · Internal staffing forecast and compensation for the next migration wave.';
 const { scope, goalId } = planPath;
 const path = { scope, goalId };
 const backend = 'GoGo-BE';
@@ -131,6 +131,16 @@ async function prepared(mobileVersion = 'v1') {
   return { ...f, assemble: (raw: unknown = f.reply, binding = f.authority) =>
     assembleCandidates(subject, binding, raw, f.collector, signal) };
 }
+
+void test('G3-18 verifies wire quotes against authorized multibyte bytes for both drafts', async () => {
+  const f = await prepared();
+  const fact = { kind: 'verified_fact', statement: 'Đội ngũ', quote: 'Đội ngũ', citation: f.proof.ref };
+  const candidate = { ...f.reply.candidate, claims: [fact] };
+  const alternative = { ...f.reply.alternatives[0]!, draft: candidate };
+  await f.assemble({ candidate, alternatives: [alternative] });
+  await assert.rejects(f.assemble({ candidate, alternatives: [{ ...alternative,
+    draft: { ...candidate, claims: [{ ...fact, statement: 'missing', quote: 'missing' }] } }] }), /unverified_context_fact/);
+});
 
 void test('P1 V1 DAG parity rejects invalid dependencies, duplicate tasks, and display injection', async () => {
   const f = await prepared();

@@ -17,6 +17,10 @@ import type { WorkerControl } from '../contracts/lifecycle.ts';
 type Head = Awaited<ReturnType<typeof lockGoal>>;
 type Reasoned = Extract<WorkerControl, { kind: 'reasoned' }>;
 type Claim = { status: 'ready'; path: GoalPath } | { status: 'busy' | 'uncertain' | 'superseded' };
+const planReviewErrors = new Set(['stale_critique_evidence', 'independent_plan_critique_required', 'invalid_plan_acceptance_mapping',
+  'invalid_plan_contract_binding', 'unbound_plan_question', 'planning_review_authority_unavailable', 'review_manifest_mismatch',
+  'critique_predecessor_required', 'source_changed', 'stale_evidence', 'stale_ci', 'wrong_repository', 'artifact_digest_mismatch',
+  'invalid_evidence_metadata', 'missing_evidence']);
 const request = { purpose: 'command', action: 'read' } as const;
 const lockedProof = (anchor: Anchor) => ({ lineage: anchor.ref.lineage, sequence: anchor.cursor.sequence, token: anchor.cursor.token ?? '' });
 export type WorkflowNotice = { path: GoalPath; eventId: string; code: BlockReason };
@@ -178,7 +182,11 @@ export class GoalOrder {
           return Promise.resolve({ kind: 'integrity_failure' });
         }, () => ({ kind: 'integrity_failure' }));
       }
-      if (operation === 'admit' && error.message === 'review_execution_blocked') return { kind: 'awaiting_authorization' };
+      if (operation === 'admit') {
+        if (error.message === 'review_execution_blocked') return { kind: 'awaiting_authorization' };
+        if (error.message === 'evidence_denied') return { kind: 'disposition_required', reason: 'GOAL_AUTHORITY_REVOKED' };
+        if (planReviewErrors.has(error.message)) return { kind: 'disposition_required', reason: 'GOAL_PLAN_REVIEW_REQUIRED' };
+      }
       throw error;
     }
   }
@@ -187,7 +195,10 @@ export class GoalOrder {
   recoveryTimer(anchor: Anchor, wait: WaitRef) { return this.#ordered(anchor, 'timer', waitRefSchema.parse(wait)); }
   async admit(anchor: Anchor) {
     const result = await this.recoveryAdmit(anchor);
-    if (result.kind === 'disposition_required' && result.reason) return deny('reconciliation_required');
+    if (result.kind === 'disposition_required' && result.reason) {
+      if (result.reason === 'GOAL_ADMISSION_RECONCILIATION_REQUIRED') return deny('reconciliation_required');
+      return deny(result.reason);
+    }
     return result.kind === 'applied' ? 'ok' : 'blocked';
   }
   async timer(anchor: Anchor, wait: WaitRef) { return (await this.recoveryTimer(anchor, wait)).kind === 'applied' ? 'ok' : 'blocked'; }

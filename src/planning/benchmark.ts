@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { canonicalDigest, planDigest } from '../contracts/digests.ts';
-import { ModelIdentitySchema, deny, digest, id, timestamp } from '../contracts/scope.ts';
+import { ModelIdentitySchema, deny, digest, id, sameScope, timestamp } from '../contracts/scope.ts';
 import { providerVerifiedModel } from '../contracts/cli.ts';
 import { UsageLedgerRecordSchema } from '../contracts/usage.ts';
 import { PlanVersionSchema } from '../contracts/domain.ts';
@@ -111,6 +111,12 @@ const release = z.strictObject({ sha: checkpoint.shape.sha, checkpoint, ownerSig
   unseal: z.strictObject({ at: timestamp, accessLogDigest: digest, custodianSignature: z.base64() }) });
 
 export type ArmInput = Pick<CasePacket, 'input' | 'domain' | 'sourceRevision'>;
+// The capture adapter supplies observations. The independent readback adapter derives
+// this binding from the confirmed operation's stored input and output.
+export function armCaptureDigest(arm: Arm, packet: ArmInput, repeat: number, item: Capture) {
+  const { freezeDigest, caseDigest, implementationDigest, promptDigest, candidateSha, observations, observedAt } = item;
+  return canonicalDigest({ invocation: item.invocation, supportingInvocations: item.supportingInvocations ?? [], arm, packet, repeat, freezeDigest, caseDigest, implementationDigest, promptDigest, candidateSha, observations, observedAt });
+}
 export type InvocationReadback = { settlement: UsageSettlement; receiptDigest: string };
 export interface BenchmarkPorts {
   capture(arm: Arm, packet: ArmInput, repeat: number): Promise<Capture>;
@@ -118,7 +124,7 @@ export interface BenchmarkPorts {
   queueAndNotify?(pairId: string, reason: 'independent_family_unverified'): Promise<void>;
   judge(pair: BlindPair): Promise<
     { kind: 'confirmed'; verdict: unknown; settlement: UsageSettlement }
-    | { kind: 'incomplete'; code: 'route_unavailable' | 'budget_exhausted' | 'waiting_readback' | 'export_denied'; settlement?: UsageSettlement }>;
+    | { kind: 'incomplete'; code: 'route_unavailable' | 'budget_exhausted' | 'waiting_readback' | 'export_denied' | 'workflow_recovery_required'; settlement?: UsageSettlement }>;
   claimHoldout?(sealDigest: string, receipt: unknown): Promise<boolean>;
   save?(receipt: unknown): Promise<void>;
 }
@@ -283,7 +289,13 @@ export async function scoreBenchmark(campaign: Campaign, ports: BenchmarkPorts) 
           const [primary, ...supporting] = await Promise.all([item.invocation, ...(item.supportingInvocations ?? [])]
             .map(read));
           const models = [primary!, ...supporting].map(entry => entry.model);
-          if (primary?.receiptDigest !== item.receiptDigest || canonicalDigest(models) !== canonicalDigest(item.served)) {
+          const packetInput = { input, domain, sourceRevision };
+          if (!primary || primary.settlement.invocation.phase !== 'plan'
+              || primary.receiptDigest !== armCaptureDigest(arm, packetInput, repeat, item)
+              || [primary, ...supporting].some(record => !sameScope(primary.settlement.invocation.scope, record.settlement.invocation.scope)
+                || record.settlement.outcome !== 'succeeded'
+                || record.settlement.invocation.agentRole === 'benchmark-judge')
+              || primary.receiptDigest !== item.receiptDigest || canonicalDigest(models) !== canonicalDigest(item.served)) {
             return deny('benchmark_capture_receipt_mismatch');
           }
           if (Date.parse(item.observedAt) < earliestCapture

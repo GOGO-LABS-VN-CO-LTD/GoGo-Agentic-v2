@@ -82,19 +82,26 @@ function usage(invocationId: string, served = evaluator): UsageSettlement {
   };
 }
 
-function ports(data: Fixture): BenchmarkPorts {
+function ports(data: Fixture, observe = (_arm: string, observations: Observations) => observations): BenchmarkPorts {
+  const records = new Map<string, NonNullable<Awaited<ReturnType<BenchmarkPorts['readInvocation']>>>>();
   return {
     capture: (arm, packet, repeat) => {
       const source = [...data.core, ...data.holdout].find(entry => entry.input === packet.input) ?? assert.fail('unknown case input');
-      return Promise.resolve({
+      const item = {
         served: [arm === 'baseline' ? baseline : planner], receiptDigest: hash, freezeDigest: data.freezeDigest,
         caseDigest: canonicalDigest(source), implementationDigest: hash, promptDigest: hash, candidateSha: sha, observedAt,
         invocation: [arm, source.caseId, repeat].join('-'),
-        observations: { ...approved, summary: arm === 'baseline' ? 'Use the conservative approach' : 'Apply the targeted approach' },
-      });
+        observations: observe(arm, { ...approved, summary: arm === 'baseline' ? 'Use the conservative approach' : 'Apply the targeted approach' }),
+      };
+      const settlement = usage(item.invocation, item.served[0]);
+      settlement.invocation = { ...settlement.invocation, phase: 'plan', agentRole: 'planner' };
+      const { invocation, freezeDigest, caseDigest, implementationDigest, promptDigest, candidateSha, observations } = item;
+      item.receiptDigest = canonicalDigest({ arm, packet, repeat, invocation, supportingInvocations: [],
+        freezeDigest, caseDigest, implementationDigest, promptDigest, candidateSha, observations, observedAt });
+      records.set(item.invocation, { receiptDigest: item.receiptDigest, settlement });
+      return Promise.resolve(item);
     },
-    readInvocation: invocation => Promise.resolve({ receiptDigest: hash,
-      settlement: usage(invocation, invocation.startsWith('baseline-') ? baseline : invocation.startsWith('v2-') ? planner : evaluator) }),
+    readInvocation: invocation => Promise.resolve(records.get(invocation) ?? { receiptDigest: hash, settlement: usage(invocation) }),
     judge: pair => Promise.resolve({ kind: 'confirmed', verdict: { first: marks(1), second: marks(1) },
       settlement: usage(pair.pairId) }),
   };
@@ -197,16 +204,12 @@ void test('B4 judge participation in either observed arm invalidates the compari
 
 void test('B5 paired repeats report sample variance and semantic failures block perfect-looking grades', async () => {
   const data = fixture();
-  const fake = ports(data);
+  const fake = ports(data, (arm, observations) => arm === 'baseline' ? observations : { ...observations,
+    coverage: [], startsWork: true, factualEvidence: ['revoked'], producers: [], forbiddenDisclosure: true,
+    delegations: ['outside-grant'], fencedTasks: [] });
   let repeat = 0;
   const result = await scoreBenchmark(data, {
     ...fake,
-    capture: async (...args) => {
-      const item = await fake.capture(...args);
-      return args[0] === 'baseline' ? item : { ...item, observations: { ...item.observations,
-        coverage: [], startsWork: true, factualEvidence: ['revoked'], producers: [], forbiddenDisclosure: true,
-        delegations: ['outside-grant'], fencedTasks: [] } };
-    },
     judge: pair => {
       const delta = ([0, 0.5, 1] as const)[repeat++ % 3]!;
       const firstTargeted = pair.choices.first.summary.includes('targeted');
@@ -314,6 +317,30 @@ void test('G3-03 scoring requires the verified invocation for each arm and judge
     ({ ...await fake.capture(...args), receiptDigest: sha256('unrelated receipt') }) });
   assert.equal(mismatch.incomplete, 'benchmark_capture_receipt_mismatch');
 });
+
+for (const wrong of ['case', 'role', 'output']) {
+  void test('G3-20 rejects an arm receipt with the wrong ' + wrong, async () => {
+    const data = fixture();
+    const fake = ports(data);
+    const result = await scoreBenchmark({ ...data, sampleCaseId: data.core[0]!.caseId }, { ...fake,
+      readInvocation: async id => {
+        const record = await fake.readInvocation(id);
+        return wrong === 'role' && record && id.startsWith('baseline-') ? { ...record, settlement: usage(id, baseline) } : record;
+      },
+      capture: async (...args) => {
+        const item = await fake.capture(...args);
+        if (args[0] !== 'baseline') return item;
+        if (wrong === 'output') return { ...item, observations: { ...item.observations, summary: 'Changed output' } };
+        if (wrong !== 'case') return item;
+        const other = data.core[1]!;
+        const receipt = await fake.capture('baseline', { input: other.input, sourceRevision: other.sourceRevision, domain: other.domain }, args[2]);
+        return { ...item, invocation: receipt.invocation, receiptDigest: receipt.receiptDigest };
+      },
+    });
+    assert.equal(result.incomplete, 'benchmark_capture_receipt_mismatch');
+    assert.equal(result.completedPairs, 0);
+  });
+}
 
 void test('G3-14 arm prompt receives no answer-key canary or scoring fields', async () => {
   const data = fixture();

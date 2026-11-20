@@ -130,6 +130,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
       authorization: { capability: approvalGrant.capability, grant: { grantId: approvalGrant.grantId,
         revision: approvalGrant.revision, revokeEpoch: approvalGrant.revokeEpoch } },
     }),
+    reviewExecution: () => Promise.resolve('eligible'),
     authorizeAdmission: () => Promise.resolve(approvalGrant), resolvePlanDigests,
     resolveReplan: () => Promise.reject(new Error('fixture replan unavailable')),
     bindAnswer: (_context, _path, control) => Promise.resolve(control.answer.evidenceId === evidence.evidenceId),

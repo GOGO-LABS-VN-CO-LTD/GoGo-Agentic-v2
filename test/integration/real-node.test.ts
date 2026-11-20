@@ -181,6 +181,7 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
         resolveDecision: (_context, _id, live) => Promise.resolve({
           ...decisionAuthority(live, { ...callback(live), expiresAt: future }), grants,
         }),
+        reviewExecution: async () => !watchdog.signal.aborted && (await hostPermit(env.V2_REAL_V1_PERMIT)).window === before.window ? 'eligible' : 'blocked',
         authorizeAdmission: () => Promise.resolve(liveOwnerGrant), resolvePlanDigests: (_context, planPath) => {
       const review = fixtureReview(planPath);
       return Promise.resolve({ ...digests, ...(review && { review }) });

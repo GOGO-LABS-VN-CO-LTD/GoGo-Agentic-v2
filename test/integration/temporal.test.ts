@@ -23,7 +23,7 @@ import { controlActivities, reasoningActivities } from '../../src/temporal/activ
 import { opaqueWorkflowId, workflowQueues } from '../../src/temporal/wire.ts';
 import { REASONING_RECONCILIATION_REQUIRED, REDRIVE_SIGNAL, STATE_QUERY, WORKFLOW_TYPE, WAKE_SIGNAL, reduce } from '../../src/temporal/workflows/protocol.ts';
 import { gogo, evidence, hash, model, planAuthority, productB } from '../contracts/fixtures.ts';
-import { challenger, fixtureAuthor, seedPlanCritique } from '../fixtures/critique.ts';
+import { challenger, fixtureAuthor, fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import {
   approvalPath, dependencies, environmentId, fields, fixtureCallback, fixturePlan, goalFor, markers, namespace, scanHistory,
   ownerContext, pathFor, question, retryScope, seedFixture, workerContext,
@@ -278,6 +278,38 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
         assert.equal((await recoveredIngress.status(fixture.ownerContext, path)).admissionOpen, true);
         assert.equal(checks, 2);
         assert.equal((await noticesFor(path)).length, 1);
+        await run.terminate();
+      });
+    } finally { await connection.close(); }
+  });
+
+  await t.test('G3-27 ordered admission reports changed evidence in one hard incident', async st => {
+    const f = await reasoningFixture(admin, broker, retryBindings, 'g3-stale-admission', { approved: true });
+    const ingress = new GoalIngress(broker, f.commands, client, environmentId);
+    // Stage approval before starting the control worker so evidence changes strictly between approval and admission.
+    await ingress.submit(f.ownerContext, f.create);
+    await seedPlanCritique(admin, f.ownerContext, f.plan);
+    await ingress.submit(f.ownerContext, f.publish);
+    await ingress.submit(f.ownerContext, f.approve);
+    const review = fixtureReview(f.plan.path) ?? assert.fail('missing fixture authority');
+    let reads = 0;
+    review.readEvidence = () => {
+      reads++;
+      return Promise.resolve({ manifestDigest: canonicalDigest('changed-source'), acceptance: [], contracts: [] });
+    };
+    const connection = await NativeConnection.connect({ address: endpoint.address });
+    try {
+      const delivered: WorkflowNotice[] = [];
+      const worker = await createGoalWorker({ connection, namespace, environmentId, scope: retryScope, order: f.order,
+        buildId: 'g3-stale-admission', notifyWorkflow: notice => { delivered.push(notice); return Promise.resolve(); } });
+      await worker.runUntil(async () => {
+        const run = handle(f.path);
+        const state = await stateAt(run, state => !!state.recovery?.incident?.notice);
+        assert.equal(state.recovery?.incident?.mode, 'hard');
+        assert.equal(state.recovery?.incident?.reason, 'GOAL_PLAN_REVIEW_REQUIRED');
+        assert.equal(reads, 1);
+        await eventually(st.signal, 'stale critique notice', () => Promise.resolve(delivered.length === 1 ? true : null));
+        assert.deepEqual(delivered.map(item => item.code), ['GOAL_PLAN_REVIEW_REQUIRED']);
         await run.terminate();
       });
     } finally { await connection.close(); }
@@ -996,57 +1028,71 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     assert.deepEqual(claim.rows, [{ status: 'reconciled' }]);
     await worker.kill('SIGTERM');
   });
-  await t.test('G3-02 Temporal reasoning worker records a receipt-backed read-only critique', async st => {
-    const bindings = await seedReasoningScope(admin, productB);
-    const f = await reasoningFixture(admin, broker, bindings, 'g3-temporal-critique', { critique: true });
-    const scoped = [f.input];
-    const provenance = await f.collector.use(f.workerContext, f.path, scoped, 'export', st.signal, provenanceManifest);
-    const planPath = { ...f.path, planId: 'temporal-g3-draft' };
-    const plan = { ...f.plan, path: planPath, pinnedModels: [model, challenger],
-      tasks: f.plan.tasks.map(task => ({ ...task, path: { ...task.path, ...planPath }, risk: 'low' as const })),
-      risk: 'low' as const, planning: { ...f.plan.planning, author: { ...f.plan.planning.author, servedModel: model }, provenance } };
-    const candidate = { plan, digest: planDigest(plan), canonicalBytes: planBytes(plan) };
-    const policy = { effectiveConfigDigest: plan.effectiveConfigDigest, ownerEnabledCompact: true,
-      infrastructure: false, securitySensitive: false, skillDigest: plan.skillDigests[0]! };
-    const requirements = { acceptance: [], contracts: [] };
-    const [request] = critiqueRequests(plan, policy, requirements, scoped, canonicalDigest(provenance));
-    const requestDigest = canonicalDigest(request);
-    const { home, slots, root } = await launcherEnvironment(st);
-    const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0), { critique: true });
-    const ledger = new PostgresCritiqueLedger(broker, admin);
-    const critic = new PlanCritic(ledger, f.collector, { run: () => assert.fail('expected runtime dispatch'),
-      queueAndNotify: () => assert.fail('expected runtime notice') }, () => assert.fail('unexpected closure'));
-    const runtime = await f.runtime(launcher, slots, root, { critique: { critic, resolve: (_path, lookup) =>
-      Promise.resolve(lookup === requestDigest ? { candidate, authority: {
-        live: { ...planAuthority(), owner: plan.requestedBy, plan, revision: plan.revision }, policy, requirements,
-        evidence: scoped, readAuthor: () => Promise.resolve(fixtureAuthor(plan)),
-      } } : null) } });
-    const { NativeConnection } = await import('@temporalio/worker');
-    const { createGoalWorker } = await import('../../src/temporal/worker.ts');
-    const connection = await NativeConnection.connect({ address: endpoint.address });
-    const config = { connection, environmentId, scope: productB, namespace, order: f.order, buildId: 'g3-stub-worker' };
-    const controlWorker = await createGoalWorker({ ...config, notifyWorkflow: () => Promise.resolve() });
-    const reasonWorker = await createGoalWorker(config, runtime);
-    const loops = [controlWorker.run(), reasonWorker.run()];
-    st.after(async () => {
-      for (const worker of [controlWorker, reasonWorker]) if (worker.getState() === 'RUNNING') worker.shutdown();
-      await Promise.all(loops);
-      await connection.close();
-      await closeWindow(admin, productB, f.window);
+  const critiqueBindings = await seedReasoningScope(admin, productB);
+  for (const variant of ['confirmed', 'missing_context', 'oversize'] as const) {
+    await t.test('G3-02/G3-24 Temporal critique ' + variant, async st => {
+      const f = await reasoningFixture(admin, broker, critiqueBindings, 'g3-critique-' + variant, { critique: true });
+      st.after(f.retireClaim);
+      const scoped = [f.input];
+      const provenance = await f.collector.use(f.workerContext, f.path, scoped, 'export', st.signal, provenanceManifest);
+      const planPath = { ...f.path, planId: 'temporal-g3-draft' };
+      const plan = { ...f.plan, path: planPath, pinnedModels: [model, challenger],
+        tasks: f.plan.tasks.map(task => ({ ...task, path: { ...task.path, ...planPath }, risk: 'low' as const })),
+        risk: 'low' as const, planning: { ...f.plan.planning, author: { ...f.plan.planning.author, servedModel: model }, provenance } };
+      if (variant === 'oversize') plan.planning.riskNotes = Array.from({ length: 20 }, () => 'x'.repeat(1500));
+      const candidate = { plan, digest: planDigest(plan), canonicalBytes: planBytes(plan) };
+      const policy = { effectiveConfigDigest: plan.effectiveConfigDigest, ownerEnabledCompact: true,
+        infrastructure: false, securitySensitive: false, skillDigest: plan.skillDigests[0]! };
+      const requirements = { acceptance: variant === 'missing_context' ? ['missing-register'] : [], contracts: [] };
+      const [request] = critiqueRequests(plan, policy, requirements, scoped, canonicalDigest(provenance));
+      const requestDigest = canonicalDigest(request);
+      const { home, slots, root } = await launcherEnvironment(st);
+      const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0), { critique: true });
+      const ledger = new PostgresCritiqueLedger(broker, admin);
+      const critic = new PlanCritic(ledger, f.collector, { run: () => assert.fail('expected runtime dispatch'),
+        queueAndNotify: () => assert.fail('expected runtime notice') }, () => assert.fail('unexpected closure'));
+      const runtime = await f.runtime(launcher, slots, root, { critique: { critic, resolve: (_path, lookup) =>
+        Promise.resolve(lookup === requestDigest ? { candidate, authority: {
+          live: { ...planAuthority(), owner: plan.requestedBy, plan, revision: plan.revision }, policy, requirements,
+          evidence: scoped, readAuthor: () => Promise.resolve(fixtureAuthor(plan)),
+        } } : null) } });
+      const { NativeConnection } = await import('@temporalio/worker');
+      const { createGoalWorker } = await import('../../src/temporal/worker.ts');
+      const connection = await NativeConnection.connect({ address: endpoint.address });
+      const config = { connection, environmentId, scope: productB, namespace, order: f.order, buildId: 'g3-stub-worker' };
+      const controlWorker = await createGoalWorker({ ...config, notifyWorkflow: () => Promise.resolve() });
+      const reasonWorker = await createGoalWorker(config, runtime);
+      const loops = [controlWorker.run(), reasonWorker.run()];
+      st.after(async () => {
+        for (const worker of [controlWorker, reasonWorker]) if (worker.getState() === 'RUNNING') worker.shutdown();
+        await Promise.all(loops);
+        await connection.close();
+        await closeWindow(admin, productB, f.window);
+      });
+      const g3Ingress = new GoalIngress(broker, f.commands, client, environmentId);
+      await g3Ingress.submit(f.ownerContext, f.create);
+      await stateAt(handle(f.path), state => state.cursor.sequence === 1);
+      const turn = await f.bindTurn(0, requestDigest);
+      await openWindow(admin, productB, f.window, 'g3');
+      await g3Ingress.submit(f.ownerContext, f.start);
+      if (variant !== 'confirmed') {
+        const state = await stateAt(handle(f.path), state => !!state.recovery?.incident?.notice);
+        assert.equal(state.recovery?.incident?.mode, 'hard');
+        assert.equal(state.recovery?.incident?.reason, variant === 'oversize' ? 'GOAL_INVALID_INPUT' : 'GOAL_PLAN_REVIEW_REQUIRED');
+        assert.deepEqual(await f.dbState(turn.attempt.deliveryAttemptId), { start: undefined, statuses: [] });
+        assert.equal(launched.length, 0);
+        await handle(f.path).terminate();
+        return;
+      }
+      await stateAt(handle(f.path), state => state.phase === 'planning' && state.cursor.sequence === 3);
+      assert.deepEqual(await f.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
+      const records = await ledger.read(f.workerContext, plan);
+      const verdicts = records.filter(record => record.entry.kind === 'verdict');
+      assert.equal(verdicts.length, 1);
+      assert.equal(launched.length, 1);
+      scanHistory(await handle(f.path).fetchHistory());
+      await handle(f.path).terminate();
     });
-    const g3Ingress = new GoalIngress(broker, f.commands, client, environmentId);
-    await g3Ingress.submit(f.ownerContext, f.create);
-    await stateAt(handle(f.path), state => state.cursor.sequence === 1);
-    const turn = await f.bindTurn(0, requestDigest);
-    await openWindow(admin, productB, f.window, 'g3');
-    await g3Ingress.submit(f.ownerContext, f.start);
-    await stateAt(handle(f.path), state => state.phase === 'planning' && state.cursor.sequence === 3);
-    assert.deepEqual(await f.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
-    const records = await ledger.read(f.workerContext, plan);
-    const verdicts = records.filter(record => record.entry.kind === 'verdict');
-    assert.equal(verdicts.length, 1);
-    assert.equal(launched.length, 1);
-    scanHistory(await handle(f.path).fetchHistory());
-  });
+  }
 
 }

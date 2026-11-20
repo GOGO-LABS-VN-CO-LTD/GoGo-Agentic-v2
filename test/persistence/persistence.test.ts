@@ -17,7 +17,7 @@ void test('G3 migrations follow the launcher and Goal recovery migrations', asyn
   const expected = [
     '0012_launcher_failure.sql', '0013_workflow_retry.sql', '0014_exhausted_reasoning_claim.sql', '0015_goal_recovery.sql',
     '0016_candidate_bytes.sql', '0017_plan_critique.sql', '0018_planning_benchmark.sql', '0019_owner_review.sql',
-    '0020_replan.sql', '0021_owner_review_repair.sql', '0022_critique_authority.sql',
+    '0020_replan.sql', '0021_owner_review_repair.sql', '0022_critique_authority.sql', '0023_verified_reviews.sql',
   ];
   const registered = migrations.slice(migrations.indexOf('0011_reasoning_recovery.sql') + 1);
   assert.deepEqual(registered.slice(0, expected.length), expected);

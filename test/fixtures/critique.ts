@@ -65,7 +65,7 @@ export function fixtureAuthor(plan: PlanVersion): { planDigest: string; usage: U
 
 export const fixtureReviewFor = (plan: PlanVersion): PlanReviewAuthority => ({
   requirements: { acceptance: [], contracts: [] }, ownerQuestions: plan.planning.ownerQuestions,
-  readEvidence: () => Promise.resolve({ manifestDigest: canonicalDigest(plan.planning.provenance), acceptance: [] }),
+  readEvidence: () => Promise.resolve({ manifestDigest: canonicalDigest(plan.planning.provenance), acceptance: [], contracts: [] }),
 });
 
 const registered = new Map<string, PlanReviewAuthority>();

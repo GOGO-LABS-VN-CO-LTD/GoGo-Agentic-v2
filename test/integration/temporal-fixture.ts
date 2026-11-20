@@ -60,6 +60,7 @@ export function dependencies(pool: ConnectionPool) {
       ...decisionAuthority(live, fixtureCallback), grants: { ...grantAuthority([grant]), denyWatermark: 0, replayedDenyWatermark: 0 },
     }),
     resolveReplan: () => Promise.reject(new Error('fixture replan unavailable')),
+    reviewExecution: () => Promise.resolve('eligible'),
     authorizeAdmission: () => Promise.resolve(grant),
     bindAnswer: (_context, _path, control) => Promise.resolve(control.answer.evidenceId === evidence.evidenceId),
     reconcileLifecycle: (_context, _path, control) => Promise.resolve(control.evidence.evidenceId === evidence.evidenceId),

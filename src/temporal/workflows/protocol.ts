@@ -15,7 +15,7 @@ export type Control =
 
 export const REASONING_RECONCILIATION_REQUIRED = 'GOAL_REASONING_RECONCILIATION_REQUIRED';
 export const blockReasons = [
-  'GOAL_SCHEMA_MISMATCH', 'GOAL_INVALID_INPUT', 'GOAL_AUTHORITY_REVOKED', 'GOAL_UNSUPPORTED_REASONING_HISTORY',
+  'GOAL_PLAN_REVIEW_REQUIRED', 'GOAL_SCHEMA_MISMATCH', 'GOAL_INVALID_INPUT', 'GOAL_AUTHORITY_REVOKED', 'GOAL_UNSUPPORTED_REASONING_HISTORY',
   'GOAL_REASONING_FENCED', 'GOAL_PERMANENT_FAILURE', 'GOAL_RETRY_BUDGET_EXHAUSTED', 'GOAL_WORKFLOW_CANCELLED',
   'GOAL_ADMISSION_RECONCILIATION_REQUIRED', 'GOAL_RESTORE_DIVERGENCE', REASONING_RECONCILIATION_REQUIRED,
 ] as const;
@@ -80,7 +80,7 @@ export type OrderedOutcome =
   | { kind: 'advanced'; sequence: number }
   | { kind: 'not_due'; eligibleAt: number }
   | { kind: 'awaiting_authorization' }
-  | { kind: 'disposition_required'; reason?: 'GOAL_ADMISSION_RECONCILIATION_REQUIRED' }
+  | { kind: 'disposition_required'; reason?: 'GOAL_ADMISSION_RECONCILIATION_REQUIRED' | 'GOAL_PLAN_REVIEW_REQUIRED' | 'GOAL_AUTHORITY_REVOKED' }
   | { kind: 'integrity_failure' };
 export type ClaimInspection =
   | { kind: 'unclaimed' }

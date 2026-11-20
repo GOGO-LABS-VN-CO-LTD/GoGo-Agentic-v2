@@ -53,7 +53,7 @@ export const CommandSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...commandFields, kind: z.literal('create_goal'), goal: GoalSchema }),
   z.strictObject({ ...commandFields, kind: z.literal('publish_plan'), plan: PlanVersionSchema }),
   z.strictObject({ ...commandFields, kind: z.literal('record_decision'), callback: CallbackSchema }),
-  z.strictObject({ ...commandFields, kind: z.literal('open_owner_review'), reviewId: z.uuid(), taskId: id.nullable(), sourceSequence: revision.optional() }),
+  z.strictObject({ ...commandFields, kind: z.literal('open_owner_review'), reviewId: z.uuid(), taskId: id.nullable(), sourceSequence: revision.optional(), replacesReview: z.uuid().optional() }),
   z.strictObject({ ...commandFields, kind: z.literal('respond_owner_review'), reviewId: z.uuid(), token: ReviewToken,
     planDigest: digest.nullable(), response: ReviewResponse }),
   z.strictObject({ ...commandFields, kind: z.literal('answer_plan_question'), reviewId: z.uuid(), planDigest: digest,
@@ -296,12 +296,19 @@ async function runConfirmation(sql: Sql, approval: Approval) {
     FROM v2.owner_review_responses WHERE (scope_id,goal_id)=($1,$2) AND body->>'approvalId'=$3
     UNION ALL SELECT 'approval', 'true' FROM v2.owner_run_requirements WHERE (scope_id,goal_id,approval_id)=($1,$2,$3)`,
   [...goalKey(approval.path), approval.approvalId]);
-  return { reviewed: rows.length > 0, required: rows.some(row => row.required === 'true'),
+  return { required: rows.some(row => row.required === 'true'),
     confirmed: rows.some(row => row.kind === 'run') };
 }
 
 export class Commands {
-  constructor(private readonly broker: ConnectionBroker, private readonly authority?: CommandAuthority) {}
+  constructor(private readonly broker: ConnectionBroker, private readonly authority?: CommandAuthority,
+    private readonly verifiedAnswerBroker?: ConnectionBroker) {}
+
+  #commandBroker(context: TenantContext, command: Command) {
+    if (command.kind !== 'answer_plan_question') return this.broker;
+    if (context.channel !== 'worker' || !this.verifiedAnswerBroker) return deny('plan_question_answer_authority_unavailable');
+    return this.verifiedAnswerBroker;
+  }
 
   async #livePlan(sql: Sql, context: TenantContext, path: GoalPath, head: Awaited<ReturnType<typeof lockGoal>>,
     authority: CommandAuthority): Promise<PlanAuthority> {
@@ -361,7 +368,7 @@ export class Commands {
     if (result.rowCount !== 1) return deny('decision_callback_replayed');
     if (approval.decision === 'approve' && approval.taskId === null) {
       const execution = await this.#reviewExecution(command.path, live.plan, approval);
-      if (execution === 'queued' || execution === 'confirm_run') {
+      if (execution !== 'eligible') {
         await sql.query('INSERT INTO v2.owner_run_requirements VALUES ($1,$2,$3)', [...keys, approval.approvalId]);
       }
     }
@@ -487,14 +494,14 @@ export class Commands {
     if (context.channel === 'gogo_telegram' && command.kind === 'goal_control' && command.control.kind === 'answer') {
       return deny('owner_review_required');
     }
-    return this.broker.run(context, { purpose: 'command', action: 'read' }, sql => this.#execute(sql, context, command));
+    return this.#commandBroker(context, command).run(context, { purpose: 'command', action: 'read' }, sql => this.#execute(sql, context, command));
   }
 
   async ordered(context: TenantContext, input: unknown, claim: unknown): Promise<Event> {
     const command = CommandSchema.parse(input);
     const proof = OrderedProofSchema.parse(claim);
     requireContext(context, command.path.scope, context.scopeEpoch);
-    return this.broker.run(context, { purpose: 'command', action: 'read' }, sql => this.#execute(sql, context, command, proof));
+    return this.#commandBroker(context, command).run(context, { purpose: 'command', action: 'read' }, sql => this.#execute(sql, context, command, proof));
   }
 
   recordReasoningNotice(context: TenantContext, path: GoalPath, fields: {
@@ -655,11 +662,29 @@ export class Commands {
         if (head.sequence !== head.workflow_sequence) return deny('workflow_order_required');
         const live = head.plan_id ? await this.#livePlan(sql, context, command.path, head, this.authority) : null;
         const plan = live ? requireLivePlan(context, live) : undefined;
-        const question = head.workflow_phase === 'waiting_input'
-          ? await this.#reviewQuestion(sql, context, command.path, head, plan) : null;
         if (command.sourceSequence !== undefined
             && !await reviewSourceCurrent(sql, command.path, head, command.sourceSequence, plan)) {
           return deny('owner_review_source_superseded');
+        }
+        const question = head.workflow_phase === 'waiting_input'
+          ? await this.#reviewQuestion(sql, context, command.path, head, plan) : null;
+        if (command.replacesReview) {
+          const prior = (await sql.query(`SELECT r.body, r.source_sequence FROM v2.owner_reviews r
+            WHERE (r.scope_id,r.goal_id,r.review_id)=($1,$2,$3)
+              AND (r.body->>'expiresAt')::timestamptz <= clock_timestamp()
+              AND NOT EXISTS (SELECT 1 FROM v2.owner_review_responses s WHERE (s.scope_id,s.goal_id,s.review_id)=(r.scope_id,r.goal_id,r.review_id))
+              AND NOT EXISTS (SELECT 1 FROM v2.owner_reviews n WHERE (n.scope_id,n.goal_id,n.replaces_review)=(r.scope_id,r.goal_id,r.review_id))`,
+          [...keys, command.replacesReview])).rows[0];
+          const old = prior && ReviewTicket.parse(prior.body);
+          if (!prior || !old || (prior.source_sequence === null ? undefined : Number(prior.source_sequence)) !== command.sourceSequence
+              || old.scopeEpoch !== head.scope_epoch || old.membershipEpoch !== context.scopeEpoch
+              || canonicalDigest(old.telegram) !== canonicalDigest(context.telegram ?? null)
+              || (old.plan?.digest ?? null) !== (plan ? planDigest(plan) : null)
+              || (old.plan?.taskId ?? null) !== command.taskId
+              || (old.question?.digest ?? null) !== (question ? canonicalDigest(question.question) : null)
+              || (command.sourceSequence === undefined && !await reviewRevisionCurrent(sql, command.path, old.commandRevision, head.revision))) {
+            return deny('owner_review_source_superseded');
+          }
         }
         const planBlocked = Boolean(plan && planQuestion(plan));
         if (!question && (!plan || (!['awaiting_approval', 'replanning', 'executing', 'verifying'].includes(head.workflow_phase ?? '')
@@ -682,8 +707,8 @@ export class Commands {
             confirmationDigest: task ? canonicalDigest({ planDigest: planDigest(plan), task }) : planDigest(plan) } : null,
           question: question && { wait: question.wait, source: question.source, digest: canonicalDigest(question.question) },
           runApprovalId, buttons: reviewButtons(question?.question, command.taskId, runApprovalId, planBlocked) });
-        await sql.query(`INSERT INTO v2.owner_reviews (scope_id,goal_id,review_id,sequence,body,source_sequence)
-          VALUES ($1,$2,$3,$4,$5,$6)`, [...keys, ticket.reviewId, head.sequence + 1, ticket, command.sourceSequence ?? null]);
+        await sql.query(`INSERT INTO v2.owner_reviews (scope_id,goal_id,review_id,sequence,body,source_sequence,replaces_review)
+          VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...keys, ticket.reviewId, head.sequence + 1, ticket, command.sourceSequence ?? null, command.replacesReview ?? null]);
         return { ...state, kind: 'goal_phase', ...(ticket.telegram && { deliveryChannel: 'owner-review' }),
           reference: reference(ticket.reviewId, ticket) };
       }
@@ -796,9 +821,11 @@ export class Commands {
         if (!request.success || request.data.planDigest !== command.planDigest
             || !await transactionIO(() => verify(context, command.path, { question: request.data.questionRef,
               planDigest: command.planDigest, answer: command.answer }))) return deny('plan_question_answer_binding_mismatch');
-        const body = { reviewId: command.reviewId, planDigest: command.planDigest, answer: command.answer };
-        await sql.query('INSERT INTO v2.owner_question_answers VALUES ($1,$2,$3,$4,$5)',
+        const body = { reviewId: command.reviewId, question: request.data.questionRef, planDigest: command.planDigest, answer: command.answer };
+        await sql.query('SET LOCAL ROLE v2_provision');
+        await sql.query('INSERT INTO v2.owner_question_answers VALUES ($1,$2,$3,$4,$5,true)',
           [...keys, command.reviewId, head.sequence + 1, body]);
+        await sql.query('SET LOCAL ROLE v2_app');
         return { ...state, ...this.#reviewNotice(command.path), kind: 'goal_phase', reference: reference(command.reviewId, body) };
       }
       case 'resolve_replan_exhaustion': {
@@ -930,11 +957,9 @@ export class Commands {
         }
         if (!head.workflow_approval_requested) return deny('workflow_order_required');
         const run = await runConfirmation(sql, approval);
-        if (run.reviewed || this.authority.reviewExecution) {
-          const execution = await this.#reviewExecution(command.path, plan, approval);
-          if ((execution !== 'eligible' && execution !== 'confirm_run')
-              || ((run.required || execution === 'confirm_run') && !run.confirmed)) return deny('review_execution_blocked');
-        }
+        const execution = await this.#reviewExecution(command.path, plan, approval);
+        if ((execution !== 'eligible' && execution !== 'confirm_run')
+            || ((run.required || execution === 'confirm_run') && !run.confirmed)) return deny('review_execution_blocked');
         if (head.workflow_needs_reconciliation) {
           const reconcile = this.authority.reconcileAdmission?.bind(this.authority);
           if (!reconcile || !await transactionIO(() => reconcile(context, command.path, live))) return deny('reconciliation_required');

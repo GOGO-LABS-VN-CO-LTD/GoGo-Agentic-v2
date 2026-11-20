@@ -74,6 +74,7 @@ export type CritiqueRequest = {
 };
 type DispatchResult = { kind: 'confirmed'; receipt: unknown; output: unknown }
   | { kind: 'unavailable'; reason: z.infer<typeof DeferReason> }
+  | { kind: 'invalid_input'; code: string }
   | { kind: 'unconfirmed' };
 
 // The composition root binds these to #43 confirmed readback and the G2 durable
@@ -186,6 +187,7 @@ export class PlanCritic {
         await dispatch.queueAndNotify(context, request, result.reason, signal);
         return { kind: 'queued' as const, slot, reason: result.reason };
       }
+      if (result.kind === 'invalid_input') return result;
       if (result.kind === 'unconfirmed') return { kind: 'waiting_readback' as const, slot };
       if ((await checkEvidence()).manifestDigest !== manifestDigest) throw new EvidenceFailure('source_changed');
       const receipt = DispatchReceipt.parse(result.receipt);

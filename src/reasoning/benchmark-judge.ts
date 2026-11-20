@@ -9,7 +9,7 @@ import type { FreezeManifest } from '../planning/benchmark-corpus.ts';
 import { openRouterFamily, scores } from '../planning/benchmark-corpus.ts';
 import { BenchmarkLedger, judgeReserveMicros } from '../persistence/benchmark.ts';
 import { Effects } from '../persistence/effects.ts';
-import type { ResolveEffect } from '../persistence/effects.ts';
+import type { CheckWorkflowDispatch, ResolveEffect } from '../persistence/effects.ts';
 import type { ResolvePlanDigests } from '../persistence/commands.ts';
 import type { ConnectionBroker } from '../persistence/postgres.ts';
 import type { TenantContext } from '../contracts/identity.ts';
@@ -56,6 +56,7 @@ export interface JudgeAuthority {
     signal: AbortSignal): Promise<{ kind: 'prepared'; call: PreparedJudge } | { kind: 'unavailable'; reason: Defer }>;
   authorizeExport(pairDigest: string, access: FreezeManifest['access'], readout: Parameters<ResolveEffect>[4],
     signal: AbortSignal): Promise<boolean>;
+  checkWorkflowDispatch: CheckWorkflowDispatch;
   resolveEffect: ResolveEffect;
   resolvePlanDigests: ResolvePlanDigests;
   queueAndNotify(pairId: string, reason: Defer | 'independent_family_unverified', signal: AbortSignal): Promise<void>;
@@ -63,9 +64,10 @@ export interface JudgeAuthority {
 
 const unit = (value: number | undefined, reason: 'not_reported' | 'lost_response' = 'not_reported'): UsageUnit =>
   value === undefined ? { status: 'unknown', reason } : { status: 'reported', value };
-function settlement(invocation: UsageInvocation, result?: z.infer<typeof reply>): UsageSettlement {
+function settlement(invocation: UsageInvocation, result: z.infer<typeof reply> | undefined, started: boolean): UsageSettlement {
   const usage = result?.usage;
-  const raw: RawUsage = !result ? { source: 'unavailable', reason: 'lost_response' }
+  const missing = result || !started ? 'not_reported' : 'lost_response';
+  const raw: RawUsage = !result ? { source: 'unavailable', reason: missing }
     : { source: 'provider', eventId: result.id, sourceVersion: 'openrouter-chat-v1', usage: {
       ...(usage?.prompt_tokens === undefined ? {} : { input_tokens: usage.prompt_tokens }),
       ...(usage?.completion_tokens === undefined ? {} : { output_tokens: usage.completion_tokens }),
@@ -73,12 +75,11 @@ function settlement(invocation: UsageInvocation, result?: z.infer<typeof reply>)
       ...(usage?.prompt_tokens_details?.cache_write_tokens === undefined ? {} : { cache_creation_input_tokens: usage.prompt_tokens_details.cache_write_tokens }),
       ...(usage?.completion_tokens_details?.reasoning_tokens === undefined ? {} : { reasoning_tokens: usage.completion_tokens_details.reasoning_tokens }),
     } };
-  const missing = result ? 'not_reported' : 'lost_response';
   const entry = UsageLedgerRecordSchema.parse({
     version: 1, kind: 'settlement', invocation, recordId: canonicalDigest({ invocation, kind: 'settlement' }),
     recordedAt: new Date().toISOString(), served: result?.model === invocation.requested.model ? invocation.requested : null,
     servedSource: result?.model === invocation.requested.model ? 'provider_reported' : null,
-    outcome: result ? 'succeeded' : 'lost_response', providerRequestId: result?.id ?? null,
+    outcome: result ? 'succeeded' : started ? 'lost_response' : 'failed', providerRequestId: result?.id ?? null,
     raw: [raw], units: { inputTokens: unit(usage?.prompt_tokens, missing), outputTokens: unit(usage?.completion_tokens, missing),
       cacheReadTokens: unit(usage?.prompt_tokens_details?.cached_tokens, missing),
       cacheWriteTokens: unit(usage?.prompt_tokens_details?.cache_write_tokens, missing),
@@ -93,7 +94,7 @@ function settlement(invocation: UsageInvocation, result?: z.infer<typeof reply>)
   return entry;
 }
 
-export function openRouterJudge(authority: JudgeAuthority, freeze: FreezeManifest, key: string, signal: AbortSignal,
+export function openRouterJudge(authority: JudgeAuthority, freeze: Pick<FreezeManifest, 'judge' | 'access'>, key: string, signal: AbortSignal,
   fetcher: typeof fetch = fetch): BenchmarkPorts['judge'] {
   const pin = openRouterPin.parse(authority.pin);
   const transportDigest = judgeTransportDigest(pin);
@@ -133,9 +134,10 @@ export function openRouterJudge(authority: JudgeAuthority, freeze: FreezeManifes
       }
       signal.throwIfAborted();
       return authority.resolveEffect(context, requested, boundArgs, state, readout);
-    }, authority.resolvePlanDigests);
+    }, authority.resolvePlanDigests, authority.checkWorkflowDispatch);
     let result: z.infer<typeof reply> | undefined;
     let value: unknown;
+    let refusal: unknown;
     let started = false;
     let confirmed = false;
     try {
@@ -164,16 +166,22 @@ export function openRouterJudge(authority: JudgeAuthority, freeze: FreezeManifes
           evidenceId: invocation.invocationId, revision: 1, digest: canonicalDigest({ request: args, response: value, id: result.id }),
         } };
       }, { invokeTimeoutMs: deadlineMs }) === 'confirmed';
-    } catch {
+    } catch (error) {
+      refusal = error;
       // A failed fence or lost readback consumes the reservation. Preserve the observed
       // usage if available and leave reconciliation to the broker before any new attempt.
     }
-    const usage = settlement(invocation, result);
+    const usage = settlement(invocation, result, started);
     await ledger.settle(usage);
     if (result?.usage?.cost !== undefined && result.usage.cost * 1_000_000 > judgeReserveMicros) {
       return { kind: 'incomplete', code: 'budget_exhausted', settlement: usage };
     }
-    if (!confirmed) return { kind: 'incomplete', code: started ? 'waiting_readback' : 'export_denied', settlement: usage };
+    if (!started && refusal instanceof Error) {
+      if (refusal.message === 'benchmark_export_not_current') return { kind: 'incomplete', code: 'export_denied', settlement: usage };
+      if (refusal.message === 'workflow_recovery_required') return { kind: 'incomplete', code: 'workflow_recovery_required', settlement: usage };
+      throw refusal;
+    }
+    if (!confirmed) return { kind: 'incomplete', code: 'waiting_readback', settlement: usage };
     return { kind: 'confirmed', verdict: value, settlement: usage };
   };
 }

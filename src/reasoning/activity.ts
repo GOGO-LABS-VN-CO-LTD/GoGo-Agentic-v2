@@ -142,7 +142,10 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
     });
     const persist = async (outcome: Outcome, receipt: Observation['receipt'] | null) => {
       signal.throwIfAborted();
-      if (critique) return 'rejected' as const;
+      if (critique && outcome.kind === 'wait') {
+        if (outcome.code === 'provider_quarantined' || outcome.code === 'budget_exhausted') return 'queued' as const;
+        return { kind: 'invalid_input' as const, code: outcome.code };
+      }
       if (outcome.kind !== 'wait') {
         await recheck(signal);
         if (outcome.kind === 'question' && clarification) {
@@ -404,9 +407,10 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
         if (existing) return existing;
         let reason: Notice | undefined;
         const result = await perform(input, turn, ownerTask, request, notice => { reason = notice; });
-        if (typeof result !== 'string' && result.kind === 'confirmed') return result;
+        if (typeof result !== 'string' && (result.kind === 'confirmed' || result.kind === 'invalid_input')) return result;
         if (reason === 'provider_busy' || reason === 'provider_unavailable' || reason === 'v1_reserved'
             || reason === 'budget_exhausted' || reason === 'provider_quarantined') return { kind: 'unavailable', reason };
+        if (result === 'rejected') return { kind: 'invalid_input', code: 'stale_reasoning_turn' };
         return { kind: 'unconfirmed' };
       },
       async queueAndNotify(_context, _request, reason) {
@@ -420,6 +424,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
     if (result.kind !== 'queued' || result.reason !== 'provider_busy') {
       slots.withdrawQueued('claude', canonicalDigest(path.scope), input.commandId);
     }
+    if (result.kind === 'invalid_input') return result;
     if (result.kind === 'queued') return 'queued';
     if (result.kind !== 'reviewed') return deny('reasoning_effect_reconciliation_required');
     const confirmed = await store.confirmedCritique(path, turn, signal);

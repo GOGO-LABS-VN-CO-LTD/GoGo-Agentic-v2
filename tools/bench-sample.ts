@@ -8,8 +8,8 @@ import { deny, digest, id } from '../src/contracts/scope.ts';
 import type { BenchmarkPorts } from '../src/planning/benchmark.ts';
 import { capture, sampleRequests, scoreBenchmark } from '../src/planning/benchmark.ts';
 import { readFreeze } from '../src/planning/benchmark-corpus.ts';
-import { openRouterJudge } from '../src/reasoning/benchmark-judge.ts';
-import type { JudgeAuthority } from '../src/reasoning/benchmark-judge.ts';
+import { openRouterJudge } from './benchmark-judge.ts';
+import type { JudgeAuthority } from './benchmark-judge.ts';
 
 // Operator-owned composition connects the isolated DEV database, live export
 // authority and G2 retry/outbox worker.

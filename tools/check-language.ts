@@ -200,7 +200,10 @@ runCheck(() => {
     }
   }
   const configs = new Set(['tsconfig.json', ...paths.filter((path) => /^tsconfig.*\.json$/i.test(basename(path)))]);
-  failures.push(...checkConfigs(root, [...configs], sources));
+  // Compilation reads the worktree. A tracked TypeScript file can be removed or
+  // moved before its deletion is staged. Index checks above still inspect tracked JS.
+  const presentSources = sources.filter(path => lstatSync(join(root, path), { throwIfNoEntry: false }));
+  failures.push(...checkConfigs(root, [...configs], presentSources));
   if (failures.length) throw new Error(failures.join('\n'));
   console.log('Language lock passed. Tracked handwritten JavaScript and suffixless Node scripts: 0.');
 });

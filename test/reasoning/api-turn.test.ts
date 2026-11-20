@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { CliReceipt, providerVerifiedModel } from '../../src/contracts/cli.ts';
 import type { UsageInvocation } from '../../src/contracts/usage.ts';
 import { apiReserveMicros } from '../../src/persistence/benchmark.ts';
-import { openRouterTurn } from '../../src/reasoning/api-turn.ts';
+import { openRouterTurn } from '../../tools/openrouter-turn.ts';
 import { hasTerminalReceipt, settlement } from '../../src/reasoning/receipt.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
 import { gogo } from '../contracts/fixtures.ts';

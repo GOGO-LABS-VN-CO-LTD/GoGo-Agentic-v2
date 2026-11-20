@@ -21,7 +21,7 @@ import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { ArtifactEvidenceReader } from '../../src/context/artifacts.ts';
 import { ContextCollector, provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
 import { createReasoningActivity } from '../../src/reasoning/activity.ts';
-import { openRouterTurn } from '../../src/reasoning/api-turn.ts';
+import { openRouterTurn } from '../../tools/openrouter-turn.ts';
 import { MAX_CORRECTIONS } from '../../src/reasoning/graph.ts';
 import { launcherTool, reasoningApiReserveMicros, ROUTES } from '../../src/reasoning/routes.ts';
 import { LaunchArguments, parseTurn, ReasoningStore } from '../../src/reasoning/store.ts';

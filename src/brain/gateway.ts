@@ -1,0 +1,216 @@
+import { z } from 'zod';
+import { canonicalDigest } from '../contracts/digests.ts';
+import type { ContextCollector } from '../context/collection.ts';
+import type { BrainAdapter, Binding, CredentialProvider } from './adapter.ts';
+import { BindingSchema, CredentialSchema, RecallReplySchema, RetrieveReplySchema } from './adapter.ts';
+import type { ActivityBrainCalls, AuthorizedBrainCall } from './call.ts';
+import {
+  BRAIN_PORT_VERSION, CallReceiptSchema, CapabilityManifestSchema, EvidenceQuerySchema,
+} from './port.ts';
+import type { BrainReadPort, CapabilityManifest, CitedHit, CitedMemory, EvidenceQuery, Failure, Operation, Result, Usage } from './port.ts';
+import { verifyCandidate } from './verification.ts';
+
+type Data = CapabilityManifest | (CitedHit | CitedMemory)[];
+type Completion = { kind: 'ok'; value: Data; reasons?: Failure[] } | { kind: Failure };
+const retryable = (failure: Failure) => failure === 'unavailable' || failure === 'rate_limited';
+const BindingKeySchema = z.object({
+  callerScope: BindingSchema.shape.callerScope, brainScope: BindingSchema.shape.brainScope, brain: BindingSchema.shape.brain,
+});
+const routeKey = (scope: unknown, brainScope: unknown, brain: string) => canonicalDigest([scope, brainScope, brain]);
+
+export class BrainGateway implements BrainReadPort {
+  #routes = new Map<string, { binding: Binding; adapter: BrainAdapter; manifestDigest: string }>();
+
+  constructor(private readonly calls: ActivityBrainCalls, private readonly collector: ContextCollector,
+    private readonly credentials: CredentialProvider, routes: readonly { binding: unknown; adapter: BrainAdapter }[],
+    private readonly now = Date.now) {
+    const seen = new Set<string>();
+    for (const route of routes) {
+      const target = BindingKeySchema.safeParse(route.binding);
+      if (!target.success) continue;
+      const { callerScope, brainScope, brain } = target.data;
+      const key = routeKey(callerScope, brainScope, brain);
+      if (seen.has(key)) throw new Error('duplicate_brain_binding');
+      seen.add(key);
+      const parsed = BindingSchema.safeParse(route.binding);
+      if (parsed.success) this.#routes.set(key, {
+        binding: parsed.data, adapter: route.adapter, manifestDigest: canonicalDigest(parsed.data.manifest),
+      });
+    }
+  }
+
+  capabilities(call: AuthorizedBrainCall, signal: AbortSignal) {
+    return this.#invoke<CapabilityManifest>(call, 'capabilities', signal);
+  }
+
+  retrieve(call: AuthorizedBrainCall, query: EvidenceQuery, signal: AbortSignal) {
+    return this.#invoke<CitedHit[]>(call, 'retrieve', signal, query);
+  }
+
+  recall(call: AuthorizedBrainCall, query: EvidenceQuery, signal: AbortSignal) {
+    return this.#invoke<CitedMemory[]>(call, 'recall', signal, query);
+  }
+
+  propose(call: AuthorizedBrainCall, signal: AbortSignal) {
+    return this.#invoke<never>(call, 'propose', signal);
+  }
+
+  async #invoke<T extends Data>(call: AuthorizedBrainCall, operation: Operation, caller: AbortSignal, input?: unknown): Promise<Result<T>> {
+    const started = this.now();
+    const bound = this.calls.inspect(call, operation);
+    const query = EvidenceQuerySchema.safeParse(input).data;
+    const requestDigest = canonicalDigest({ operation, binding: bound?.fingerprint ?? null, query: query ?? null });
+    let attempts = 0;
+    let usage: Usage = { status: 'unknown' };
+    const finish = (result: Completion): Result<T> => {
+      const retry = result.kind !== 'ok' && retryable(result.kind) ? 'bounded' : 'never';
+      const receipt = CallReceiptSchema.parse({
+        version: BRAIN_PORT_VERSION, requestDigest, operation, generation: bound?.generation ?? null,
+        startedAt: new Date(started).toISOString(), finishedAt: new Date(this.now()).toISOString(),
+        outcome: result.kind, attempts, retry, usage,
+      });
+      if (result.kind !== 'ok') return { kind: result.kind, retry, receipt };
+      const reasons = result.reasons ?? [];
+      // The entry point fixes the operation, and each branch returns that operation's schema.
+      return { kind: 'ok', value: result.value as T, degraded: reasons.length > 0,
+        omitted: reasons.length, reasons: [...new Set(reasons)], receipt };
+    };
+    if (!bound) return finish({ kind: 'denied' });
+    if (bound.request.deadline <= started) return finish({ kind: 'denied' });
+    if (caller.aborted) return finish({ kind: 'cancelled' });
+
+    const route = this.#routes.get(routeKey(bound.requestScope, bound.request.brainScope, bound.request.brain));
+    const deadline = Math.min(bound.request.deadline, started + (route?.binding.limits.deadlineMs ?? 4_000));
+    const lifetime = new AbortController();
+    const signal = AbortSignal.any([caller, lifetime.signal]);
+    const timer = setTimeout(() => lifetime.abort(), Math.max(0, deadline - this.now()));
+    const checkTime = () => {
+      if (this.now() >= deadline) lifetime.abort();
+      signal.throwIfAborted();
+    };
+    const abortKind = () => caller.aborted ? 'cancelled' : 'timeout';
+    let onAbort: (() => void) | undefined;
+    const interrupted = new Promise<Completion>(resolve => {
+      onAbort = () => resolve({ kind: abortKind() });
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+
+    const run = async (): Promise<Completion> => {
+      const initial = await bound.reauthorize(signal);
+      checkTime();
+      if (!initial || (route && route.binding.manifest.generation !== bound.generation)) return { kind: 'denied' };
+      if (operation === 'propose') return { kind: 'unsupported' };
+      if (!route) return { kind: 'unavailable' };
+      const { adapter, binding, manifestDigest } = route;
+      const { manifest, limits } = binding;
+      const activated = CapabilityManifestSchema.safeParse(adapter.activatedManifest);
+      if (!activated.success || canonicalDigest(activated.data) !== manifestDigest) return { kind: 'unsupported' };
+      if (!manifest.restrictedSearch || !manifest.principalCredential || !manifest.opaqueDatasetId || !manifest.provenance) {
+        return { kind: 'unsupported' };
+      }
+      if (operation === 'capabilities') return { kind: 'ok', value: CapabilityManifestSchema.parse(manifest) };
+      if (!manifest.operations.some(action => action === operation)) return { kind: 'unsupported' };
+      if (!query || Buffer.byteLength(query.text) > limits.queryBytes) return { kind: 'invalid' };
+      if (!manifest.retrievalOnlyModes.includes(query.mode)) return { kind: 'unsupported' };
+      if (!this.collector.allowsCitationPurpose(bound.request.purpose)) return { kind: 'denied' };
+
+      let credential: z.infer<typeof CredentialSchema> | undefined;
+      for (let attempt = 0; attempt < limits.attempts; attempt++) {
+        const live = await bound.reauthorize(signal);
+        checkTime();
+        if (!live) return { kind: 'denied' };
+        const next = CredentialSchema.safeParse(await this.credentials(live.context, BindingSchema.parse(binding), signal)).data;
+        checkTime();
+        const authorized = await bound.reauthorize(signal);
+        checkTime();
+        if (!authorized) return { kind: 'denied' };
+        if (!next || next.principalId !== authorized.context.principal.subject.principalId
+            || (credential && (next.principalId !== credential.principalId || next.secret !== credential.secret))) {
+          return { kind: 'unavailable' };
+        }
+        credential = next;
+        if (!bound.spendRequest()) return { kind: 'denied' };
+
+        let bytes: Uint8Array;
+        const previousUsage = usage;
+        usage = { status: 'unknown' };
+        attempts++;
+        try {
+          bytes = await adapter.search({
+            operation: operation === 'recall' ? 'recall' : 'retrieve', query: EvidenceQuerySchema.parse(query),
+            endpoint: binding.endpoint, datasetId: binding.dataset.id, credential: CredentialSchema.parse(credential),
+            deadline, maxResponseBytes: limits.responseBytes,
+          }, signal);
+        } catch {
+          checkTime();
+          if (attempt + 1 < limits.attempts && bound.hasRequest()) continue;
+          return { kind: 'unavailable' };
+        }
+        checkTime();
+        if (!(bytes instanceof Uint8Array) || bytes.byteLength > limits.responseBytes) return { kind: 'invalid' };
+        let raw: unknown;
+        try {
+          raw = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+        } catch {
+          return { kind: 'invalid' };
+        }
+        const reply = (operation === 'recall' ? RecallReplySchema : RetrieveReplySchema).safeParse(raw);
+        if (!reply.success) return { kind: 'invalid' };
+        if (canonicalDigest(reply.data.manifest) !== manifestDigest) return { kind: 'unsupported' };
+        const reported = reply.data.usage;
+        if (attempts === 1) usage = reported;
+        else if (previousUsage.status === 'known' && reported.status === 'known'
+          && Number.isSafeInteger(previousUsage.units + reported.units)) {
+          usage = { status: 'known', units: previousUsage.units + reported.units };
+        }
+        if (reply.data.kind !== 'ok') {
+          if (retryable(reply.data.kind) && attempt + 1 < limits.attempts && bound.hasRequest()) continue;
+          return { kind: reply.data.kind };
+        }
+        if (reply.data.candidates.length > query.limit) return { kind: 'invalid' };
+        const current = await bound.reauthorize(signal);
+        checkTime();
+        if (!current) return { kind: 'denied' };
+        const registered = new Map(current.sources.map(source => [source.locatorDigest, source]));
+        const values: (CitedHit | CitedMemory)[] = [];
+        const reasons: Failure[] = [];
+        for (const candidate of reply.data.candidates) {
+          checkTime();
+          const result = await verifyCandidate(this.collector, current.context, current.execution.path,
+            registered.get(candidate.locatorDigest), candidate, signal, this.now);
+          checkTime();
+          if (result.kind === 'ok') values.push(result.value);
+          else reasons.push(result.kind);
+        }
+        const final = await bound.reauthorize(signal);
+        checkTime();
+        if (!final) return { kind: 'denied' };
+        for (let index = values.length - 1; index >= 0; index--) {
+          const hit = values[index];
+          if (hit && Date.parse(hit.freshUntil) <= this.now()) {
+            values.splice(index, 1);
+            reasons.push('stale');
+          }
+        }
+        if (!values.length && reasons.length) {
+          const outcome = reasons.every(reason => reason === reasons[0]) ? reasons[0] : 'unverified';
+          return { kind: outcome ?? 'unverified' };
+        }
+        return { kind: 'ok', value: values, reasons };
+      }
+      return { kind: 'unavailable' };
+    };
+
+    try {
+      const result = await Promise.race([run(), interrupted]);
+      checkTime();
+      return finish(result);
+    } catch {
+      return finish({ kind: signal.aborted ? abortKind() : 'unavailable' });
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+      lifetime.abort();
+    }
+  }
+}

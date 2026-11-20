@@ -361,7 +361,7 @@ void describe('register command', () => {
     ['a renamed A3 atomic ID with unchanged counts', { id: renamedOverlayId },
       `A3 atomic assertion IDs: missing [${overlayId}], extra [${renamedOverlayId}]`],
     ['fake closing evidence', { closing_evidence: 'receipt:FAKE' },
-      `${overlayId}: closing evidence requirement disagrees with the baseline`],
+      `${overlayId}: closing_evidence disagrees with the baseline`],
   ] as const) {
     void it(`rejects ${name}`, () => {
       const directory = recordsFixture();
@@ -375,6 +375,36 @@ void describe('register command', () => {
       requireFailure('check-registers', directory, expected);
     });
   }
+
+  for (const [field, replacement] of [
+    ['accountable_task', 'V2-033'],
+    ['assertion', 'GoGo sources/docs preserve source metadata'],
+    ['environment', 'Production'],
+    ['gate', 'M'],
+  ] as const) {
+    void it(`rejects F-01 drift in ${field} on a #33 assertion`, () => {
+      const directory = recordsFixture();
+      const path = 'docs/ac-register.json';
+      const register = readJson(join(directory, path), registerSchema);
+      const assertion = register.issues.find((entry) => entry.issue === '#33')?.checkboxes[0]?.assertions[0];
+      assert.ok(assertion);
+      assert.notEqual(assertion[field], replacement);
+      Object.assign(assertion, { [field]: replacement });
+      write(directory, path, `${JSON.stringify(register, null, 2)}\n`);
+      requireFailure('check-registers', directory, `${assertion.id}: ${field} disagrees with the baseline`);
+    });
+  }
+
+  void it('requires explicit regeneration with a nonblank AC baseline change record', () => {
+    const directory = temporaryDirectory();
+    const usage = 'Usage: node --import tsx tools/generate-ac-baseline.ts';
+    const record = 'change-record.md';
+    write(directory, record, ' \n');
+    requireFailure('generate-ac-baseline', directory, usage, '--change-record', record, 'HEAD');
+    requireFailure('generate-ac-baseline', directory, usage, '--regenerate', 'HEAD');
+    requireFailure('generate-ac-baseline', directory, 'AC baseline change record must be nonblank',
+      '--regenerate', '--change-record', record, 'HEAD');
+  });
 
   function refreshFixture() {
     const directory = recordsFixture();

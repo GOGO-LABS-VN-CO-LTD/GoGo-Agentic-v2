@@ -12,7 +12,7 @@ const summary = z.object({
   assertions_by_gate: tally,
 });
 
-const registerSchema = z.object({
+export const registerSchema = z.object({
   schema_version: z.literal(1),
   plan_version: z.literal('v2'),
   epic_rollup_sha256: z.string().regex(/^[a-f0-9]{64}$/),
@@ -35,7 +35,7 @@ const registerSchema = z.object({
         id: nonblank,
         assertion: nonblank,
         accountable_task: taskId,
-        closing_evidence: nonblank,
+        closing_evidence: z.string().refine((value) => value.trim().length > 0),
         environment: nonblank,
         gate,
         prerequisites: z.array(nonblank),
@@ -50,19 +50,40 @@ type Assertion = Issue['checkboxes'][number]['assertions'][number];
 const expectedTasks = Array.from({ length: 40 }, (_, index) => taskNumber(index + 1));
 const approvedEdgeCount = 173;
 const approvedDagDigest = '912abd1ca65b6dcb0455dbc74a4c72bfb80f57ad7bba65df53bf567786a55df8';
+const evidenceBaselineDigest = '17840ccbd12046266da4edc505a598cb110b6007a899ba24a65875f43a97e378';
 
-// Owner decision 11 adds these edges after the issue snapshots and AC register were captured.
-const a3AddedPredecessors = new Map<string, string[]>([
-  ['V2-024', ['V2-034']],
-  ['V2-032', ['V2-029']],
-  ['V2-039', ['V2-032', 'V2-033', 'V2-034']],
-]);
+function checkEvidenceBaseline(inputs: string, assertions: Assertion[]): void {
+  const bytes = readFileSync(join(inputs, 'ac-evidence-baseline.tsv'));
+  if (createHash('sha256').update(bytes).digest('hex') !== evidenceBaselineDigest) {
+    throw new Error('AC evidence baseline SHA-256 mismatch');
+  }
+  const requirements = new Map<string, string>();
+  for (const line of bytes.toString('utf8').trimEnd().split('\n')) {
+    const [digest, id] = line.split('\t');
+    if (!id || !digest || !/^[a-f0-9]{64}$/.test(digest) || requirements.has(id)) {
+      throw new Error(`Invalid AC evidence baseline entry: ${line}`);
+    }
+    requirements.set(id, digest);
+  }
+
+  const inOverlay = (id: string) => /^#(?:3[1-9]|40):/.test(id);
+  const expectedOverlay = [...requirements.keys()].filter(inOverlay);
+  if (expectedOverlay.length !== 226) throw new Error('A3 evidence baseline must cover 226 atomic IDs');
+  compareSets(assertions.map(({ id }) => id).filter(inOverlay), expectedOverlay, 'A3 atomic assertion IDs');
+
+  for (const { id, closing_evidence } of assertions) {
+    const digest = createHash('sha256').update(closing_evidence).digest('hex');
+    if (requirements.get(id) !== digest) {
+      throw new Error(`${id}: closing evidence requirement disagrees with the baseline`);
+    }
+  }
+}
 
 function taskNumber(number: number): string {
   return `V2-${String(number).padStart(3, '0')}`;
 }
 
-function approvedDag(path: string): Map<string, string[]> {
+export function approvedDag(path: string): Map<string, string[]> {
   const graph = new Map<string, string[]>();
   for (const line of readFileSync(path, 'utf8').trimEnd().split('\n')) {
     const [number, ...deps] = line.trim().split(/\s+/);
@@ -94,7 +115,7 @@ function approvedDag(path: string): Map<string, string[]> {
   return graph;
 }
 
-function sourceCheckboxes(body: string, issue: string) {
+export function sourceCheckboxes(body: string, issue: string) {
   let heading = '(preamble)';
   let ordinal = 0;
   const checkboxes = [];
@@ -142,6 +163,22 @@ function checkEpic(path: string, digest: string): void {
   });
   unique(tasks, '#1 roll-up tasks');
   compareSets(tasks, expectedTasks, '#1 roll-up tasks');
+}
+
+export function sourceDependencies(body: string, issue: string): string[] {
+  const dependencyLines = [...body.matchAll(/^\*\*Depends on:\*\* (.+)$/gm)];
+  const dependencyLine = dependencyLines[0]?.[1];
+  if (!dependencyLine) throw new Error(`${issue}: missing Depends on line`);
+  if (dependencyLines.length > 1) throw new Error(`${issue}: multiple Depends on lines`);
+  const dependencies = dependencyLine === 'None' ? [] : dependencyLine.split(', ').map((part) => {
+    const match = /^(V2-\d{3}) \(#(\d+)\)$/.exec(part);
+    if (!match?.[1] || match[1] !== taskNumber(Number(match[2]) - 1)) {
+      throw new Error(`${issue}: malformed Depends on entry ${part}`);
+    }
+    return match[1];
+  });
+  unique(dependencies, `${issue} snapshot dependencies`);
+  return dependencies;
 }
 
 const specialReceipt = /^(?:receipt:[A-Z0-9][A-Z0-9-]*|input:[A-Z][A-Z0-9-]*|milestone:[A-Z][A-Z0-9-]*|authorization:[A-Za-z][A-Za-z0-9-]*)$/;
@@ -265,8 +302,8 @@ export function checkAc(docs: string): void {
   unique(issues, 'AC register issues');
   compareSets(issues, expectedIssues, 'AC register issues');
 
-  const evidenceScopes = new Set(register.issues.flatMap((issue) =>
-    issue.checkboxes.flatMap((box) => box.assertions.map((assertion) => `${assertion.accountable_task}.${assertion.gate}`))));
+  const assertions = register.issues.flatMap((issue) => issue.checkboxes.flatMap((box) => box.assertions));
+  const evidenceScopes = new Set(assertions.map(({ accountable_task, gate }) => `${accountable_task}.${gate}`));
   const markdownRows: string[] = [];
   const ids: string[] = [];
   for (const issue of register.issues) {
@@ -275,21 +312,10 @@ export function checkAc(docs: string): void {
       throw new Error(`${issue.issue}: incorrect task or source path`);
     }
     const body = readSnapshot(join(inputs, issue.source), number, issue.source_sha256);
-    const dependencyLine = /^\*\*Depends on:\*\* (.+)$/m.exec(body)?.[1];
-    if (!dependencyLine) throw new Error(`${issue.issue}: missing Depends on line`);
-    const sourceDeps = dependencyLine === 'None' ? [] : dependencyLine.split(', ').map((part) => {
-      const match = /^(V2-\d{3}) \(#(\d+)\)$/.exec(part);
-      if (!match?.[1] || match[1] !== taskNumber(Number(match[2]) - 1)) {
-        throw new Error(`${issue.issue}: malformed Depends on entry ${part}`);
-      }
-      return match[1];
-    });
-    const addedPredecessors = a3AddedPredecessors.get(issue.task) ?? [];
-    const snapshotPredecessors = (graph.get(issue.task) ?? []).filter((dep) => !addedPredecessors.includes(dep));
-    unique(sourceDeps, `${issue.issue} snapshot dependencies`);
+    const predecessors = graph.get(issue.task) ?? [];
     unique(issue.depends_on, `${issue.issue} registered dependencies`);
-    compareSets(sourceDeps, snapshotPredecessors, `${issue.issue} snapshot DAG`);
-    compareSets(issue.depends_on, snapshotPredecessors, `${issue.issue} registered DAG`);
+    compareSets(sourceDependencies(body, issue.issue), predecessors, `${issue.issue} snapshot DAG`);
+    compareSets(issue.depends_on, predecessors, `${issue.issue} registered DAG`);
 
     const expected = sourceCheckboxes(body, issue.issue);
     const registered = issue.checkboxes.map((box) => box.locator);
@@ -311,7 +337,7 @@ export function checkAc(docs: string): void {
           throw new Error(`${assertion.id}: invalid assertion ID for parent ${prefix}`);
         }
         ids.push(assertion.id);
-        checkPrerequisites(assertion, issue.task, snapshotPredecessors, evidenceScopes);
+        checkPrerequisites(assertion, issue.task, predecessors, evidenceScopes);
       }
     }
     const actual = totals(issue.checkboxes);
@@ -319,6 +345,7 @@ export function checkAc(docs: string): void {
     markdownRows.push(markdownRow(issue.issue, issue.task, actual));
   }
   unique(ids, 'Atomic assertion IDs');
+  checkEvidenceBaseline(inputs, assertions);
 
   const all = register.issues.flatMap((issue) => issue.checkboxes);
   const actual = totals(all);

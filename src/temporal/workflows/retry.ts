@@ -2,8 +2,8 @@ import { ActivityFailure, ApplicationFailure, isCancellation, log, sleep, Timeou
 import { blockReasons, classifyRecoveryFailure, REASONING_RECONCILIATION_REQUIRED } from './protocol.ts';
 import type { BlockReason, InvocationBudget, Operation, OperationKey, RecoveryFailure, RetryProgress } from './protocol.ts';
 
-// PROVISIONAL / OWNER DECISION PENDING. Counts Activity invocations, each
-// independently limited by its own Temporal retry policy and timeouts.
+// Owner-approved through the checkpoint. Count workflow invocations separately
+// from the SDK attempts allowed by each activity's retry policy.
 export const transitionRetry = { attempts: 4, warnAt: 2, initialDelayMs: 1_000, maxDelayMs: 4_000 } as const;
 
 export class TransitionBlocked extends Error {

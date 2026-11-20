@@ -20,7 +20,7 @@ export const blockReasons = [
 ] as const;
 export type BlockReason = typeof blockReasons[number];
 export type WorkflowBlock = { id: string; reason: BlockReason; generation?: number | undefined;
-  mode?: 'hard' | 'readback' | 'restore' | 'cancellation' | undefined; retained?: Readback | undefined; inspectRequired?: boolean | undefined };
+  legacyReceipt?: true | undefined; mode?: 'hard' | 'readback' | 'restore' | 'cancellation' | undefined; retained?: Readback | undefined; inspectRequired?: boolean | undefined };
 export type RetryProgress = { failures: number; retryAt: number; reason?: BlockReason };
 
 export type Pending = { kind: 'event'; sequence: number; fingerprint: string; control: Control };
@@ -61,7 +61,8 @@ export type RecoveryProgress = {
   nextTurnAt?: number;
   afterNotice?: number;
   cleanup?: { anchor: Anchor; turn: Turn };
-  inspection?: { reason: BlockReason; abandoned: boolean; retry?: { operation: OperationKey; budget: InvocationBudget } };
+  inspection?: { source?: Operation; reason: BlockReason; abandoned: boolean; retry?: { operation: OperationKey; budget: InvocationBudget } };
+  reasonBudget?: InvocationBudget;
   reasonOperation?: Extract<Operation, { kind: 'reason' }>;
   fenceProbeUsed?: boolean;
   afterRecording?: { operation: OperationKey; failure: RecoveryFailure };
@@ -77,10 +78,11 @@ export type OrderedOutcome =
   | { kind: 'applied'; sequence: number }
   | { kind: 'advanced'; sequence: number }
   | { kind: 'not_due'; eligibleAt: number }
-  | { kind: 'disposition_required' }
+  | { kind: 'disposition_required'; reason?: 'GOAL_ADMISSION_RECONCILIATION_REQUIRED' }
   | { kind: 'integrity_failure' };
 export type ClaimInspection =
-  | { kind: 'unclaimed' | 'completed' }
+  | { kind: 'unclaimed' }
+  | { kind: 'completed'; sequence: number }
   | { kind: 'readback'; retained?: Readback };
 export type HoldOutcome = 'held' | 'stale' | 'conflict';
 export type NoticeReceipt = { kind: 'recorded'; eventId: string; sequence: number } | { kind: 'conflict' };
@@ -127,7 +129,8 @@ export type DispatchPhase = 'executing' | 'reasoning' | 'approved_reasoning';
 
 export function allowsWorkflowDispatch(state: Snapshot | null, ref: GoalRef, phase: DispatchPhase = 'executing',
   proof?: Turn): boolean {
-  const approvedReasoning = phase === 'approved_reasoning' || (phase === 'executing' && !!proof);
+  if (phase === 'executing' && proof) return false;
+  const approvedReasoning = phase === 'approved_reasoning';
   const reasoning = phase === 'reasoning' || approvedReasoning;
   if (state?.goal !== ref.goal || state.lineage !== ref.lineage || state.phase !== (approvedReasoning ? 'executing' : phase)
       || state.fence || state.admission || state.stallPending || state.recoveryThrough || state.reconciliationPending
@@ -138,7 +141,8 @@ export function allowsWorkflowDispatch(state: Snapshot | null, ref: GoalRef, pha
   if (!reasoning) return true;
   const turn = recovery.turn;
   return !!proof && !!turn && proof.generation === turn.generation && proof.incidentId === turn.incidentId
-    && proof.trigger.sequence === turn.trigger.sequence && proof.trigger.token === turn.trigger.token;
+    && proof.trigger.sequence === turn.trigger.sequence && proof.trigger.token === turn.trigger.token
+    && turn.trigger.sequence === state.reasoningTrigger?.sequence && turn.trigger.token === state.reasoningTrigger.token;
 }
 
 export type Step = {

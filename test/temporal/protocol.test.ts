@@ -129,12 +129,18 @@ void test('ApprovedReasoningStartRejectsStaleTriggerAndGeneration', async t => {
   const state = { ...ref, reasoningQueue: 'reasoning', cursor: trigger, phase: 'executing' as const, wait: null,
     admission: false, fence: false, pending: null, wake: 3, pausedFrom: null, reasoning: true, approvedReasoning: true,
     reasoningTrigger: trigger, recovery: { kind: 'Active' as const, generation: 4, parkGeneration: 0, turn } };
-  const check: (snapshot: Snapshot, goal: typeof ref, phase: 'executing', proof: typeof turn) => boolean = allowsWorkflowDispatch;
-  assert.equal(check(state, ref, 'executing', turn), true);
+  const check: (snapshot: Snapshot, goal: typeof ref, phase: 'approved_reasoning', proof: typeof turn) => boolean = allowsWorkflowDispatch;
+  assert.equal(check(state, ref, 'approved_reasoning', turn), true);
+  await t.test('ordinary execution cannot consume a reasoning proof', () => {
+    assert.equal(allowsWorkflowDispatch(state, ref, 'executing', turn), false);
+  });
   await t.test('stale trigger', () => {
-    assert.equal(check(state, ref, 'executing', { ...turn, trigger: { ...trigger, sequence: 2 } }), false);
+    assert.equal(check(state, ref, 'approved_reasoning', { ...turn, trigger: { ...trigger, sequence: 2 } }), false);
+  });
+  await t.test('projected trigger differs from retained turn', () => {
+    assert.equal(check({ ...state, reasoningTrigger: { ...trigger, sequence: 5 } }, ref, 'approved_reasoning', turn), false);
   });
   await t.test('stale generation', () => {
-    assert.equal(check(state, ref, 'executing', { ...turn, generation: 3 }), false);
+    assert.equal(check(state, ref, 'approved_reasoning', { ...turn, generation: 3 }), false);
   });
 });

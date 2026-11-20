@@ -4,7 +4,7 @@ import type { Client } from '@temporalio/client';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import type { GoalPath, Product } from '../contracts/scope.ts';
-import { id } from '../contracts/scope.ts';
+import { id, ProductSchema } from '../contracts/scope.ts';
 import { CommandSchema, goalKey, lockGoal, workflowKey } from '../persistence/commands.ts';
 import type { Commands } from '../persistence/commands.ts';
 import type { CheckWorkflowDispatch } from '../persistence/effects.ts';
@@ -50,6 +50,11 @@ export async function* listParkedGoalWorkflows(client: Client, environmentId: st
   }
 }
 
+function requireOperator(context: TenantContext, scope: Product) {
+  requireContext(context, scope, context.scopeEpoch);
+  if (context.principal.role !== 'owner' || context.channel !== 'cli') throw new Error('goal_operator_owner_required');
+}
+
 const redriveSchema = z.strictObject({ incidentId: z.uuid(), parkGeneration: z.int().positive() });
 
 export class GoalIngress {
@@ -69,12 +74,23 @@ export class GoalIngress {
   }
 
   async redrive(context: TenantContext, path: GoalPath, input: unknown): Promise<void> {
-    requireContext(context, path.scope, context.scopeEpoch);
-    if (context.principal.role !== 'owner' || context.channel !== 'cli') throw new Error('goal_operator_owner_required');
+    requireOperator(context, path.scope);
     const request = redriveSchema.parse(input);
     const workflowId = opaqueWorkflowId(workflowKey(this.environmentId, path));
     await this.client.connection.withDeadline(Date.now() + 3_000, () =>
       this.client.workflow.getHandle(workflowId).signal(REDRIVE_SIGNAL, request));
+  }
+
+  // The CLI host supplies the verified session. Identity and scope never come from argv.
+  async operatorCli(context: TenantContext, argv: readonly string[], writeLine: (line: string) => void) {
+    const scope = ProductSchema.parse(context.principal.scope);
+    requireOperator(context, scope);
+    if (argv.length === 1 && argv[0] === 'list') {
+      for await (const entry of listParkedGoalWorkflows(this.client, this.environmentId, scope)) writeLine(JSON.stringify(entry));
+      return;
+    }
+    const [, goalId, incidentId, generation] = z.tuple([z.literal('redrive'), id, z.uuid(), z.string().regex(/^[1-9][0-9]*$/)]).parse(argv);
+    await this.redrive(context, { scope, goalId }, { incidentId, parkGeneration: Number(generation) });
   }
 
   async status(context: TenantContext, path: GoalPath) {

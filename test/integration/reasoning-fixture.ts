@@ -242,8 +242,12 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
         requested: model, route: 'codex_cli', billingAccountId: 'fixture', reservedAt: instant },
     } });
   };
-  const run = async (reason: Awaited<ReturnType<typeof runtime>>, input = anchor()) =>
-    new MockActivityEnvironment().run(reasoningActivities(order, reason, fixtureDispatchCheck(snapshot)).reason, input);
+  const run = async (reason: Awaited<ReturnType<typeof runtime>>, input = anchor()) => {
+    const env = new MockActivityEnvironment();
+    const activities = reasoningActivities(order, reason, fixtureDispatchCheck(snapshot));
+    return input.turn ? env.run(activities.runRecoveryTurn, { ref: input.ref, cursor: input.cursor }, input.turn)
+      : env.run(activities.reason, input);
+  };
   const dbState = (attempt: string) => withConnection(admin, async sql => {
     const start = (await sql.query(`SELECT started_at IS NOT NULL AS started FROM v2.delivery_attempts
       WHERE scope_id=$1 AND goal_id=$2 AND attempt_id=$3`, [...keys, attempt])).rows[0]?.started;

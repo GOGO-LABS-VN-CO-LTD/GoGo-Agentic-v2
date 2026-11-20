@@ -48,7 +48,7 @@ export type Command = z.infer<typeof CommandSchema>;
 export const BlockReasonSchema = z.enum(blockReasons);
 export const WorkflowBlockSchema = z.strictObject({ id: z.uuid(), reason: BlockReasonSchema, generation: revision.optional(),
   mode: z.enum(['hard', 'readback', 'restore', 'cancellation']).optional(), retained: readbackSchema.optional(),
-  inspectRequired: z.boolean().optional() });
+  inspectRequired: z.boolean().optional(), legacyReceipt: z.literal(true).optional() });
 type InternalCommand = Command | (Pick<Command, keyof typeof commandFields> & { kind: 'workflow_block'; block: WorkflowBlock });
 // The composition root supplies these from the current configuration, grant and budget authorities.
 export type ResolvePlanDigests = (context: TenantContext, path: PlanPath) => Promise<PlanDigests>;
@@ -569,6 +569,7 @@ export async function recoveryNotice(sql: Sql, path: GoalPath, incidentId: strin
 }
 
 function workflowBlockKey(path: GoalPath, block: WorkflowBlock) {
+  if (block.legacyReceipt) return canonicalDigest({ path, block: { id: block.id, reason: block.reason } });
   return block.generation === undefined ? canonicalDigest({ path, block })
     : canonicalDigest({ path, incidentId: block.id, operation: 'record' });
 }
@@ -608,7 +609,7 @@ async function pendingAnswer(sql: Sql, path: GoalPath, head: Awaited<ReturnType<
 }
 
 export function currentOrder(head: z.infer<typeof HeadSchema>, proof: OrderedProof): boolean {
-  return !head.workflow_fenced && head.workflow_lineage === proof.lineage
+  return !head.workflow_fenced && !head.recovery_readback && head.workflow_lineage === proof.lineage
     && head.workflow_sequence === proof.sequence && head.sequence === proof.sequence && head.workflow_token === proof.token;
 }
 

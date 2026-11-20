@@ -165,10 +165,8 @@ export class GoalOrder {
       return { kind: 'applied', sequence: event.sequence };
     } catch (error) {
       if (!(error instanceof Error)) throw error;
-      if (error.message === 'reconciliation_required') {
-        if (operation === 'admit') throw error;
-        return { kind: 'disposition_required' };
-      }
+      if (error.message === 'reconciliation_required') return operation === 'admit'
+        ? { kind: 'disposition_required', reason: 'GOAL_ADMISSION_RECONCILIATION_REQUIRED' } : { kind: 'disposition_required' };
       if (error.message === 'goal_wait_not_due' && wait) return { kind: 'not_due', eligibleAt: wait.deadlineMs };
       if (['workflow_order_required', 'revision_conflict', 'workflow_recovery_required', 'stale_goal_wait'].includes(error.message)) {
         return this.#run<OrderedOutcome>(anchor.ref, (_sql, _path, head) => {
@@ -185,7 +183,11 @@ export class GoalOrder {
 
   recoveryAdmit(anchor: Anchor) { return this.#ordered(anchor, 'admit'); }
   recoveryTimer(anchor: Anchor, wait: WaitRef) { return this.#ordered(anchor, 'timer', waitRefSchema.parse(wait)); }
-  async admit(anchor: Anchor) { return (await this.recoveryAdmit(anchor)).kind === 'applied' ? 'ok' : 'blocked'; }
+  async admit(anchor: Anchor) {
+    const result = await this.recoveryAdmit(anchor);
+    if (result.kind === 'disposition_required' && result.reason) return deny('reconciliation_required');
+    return result.kind === 'applied' ? 'ok' : 'blocked';
+  }
   async timer(anchor: Anchor, wait: WaitRef) { return (await this.recoveryTimer(anchor, wait)).kind === 'applied' ? 'ok' : 'blocked'; }
   async stall(anchor: Anchor) { await this.#ordered(anchor, 'stall'); }
   async pauseForReconciliation(anchor: Anchor) {
@@ -210,10 +212,15 @@ export class GoalOrder {
           && incident.mode !== 'cancellation' && incident.mode !== 'restore') return 'conflict';
       if (head.workflow_fenced && !head.workflow_block && incident.mode !== 'restore') return 'conflict';
       const block = recoveryBlock(incident);
+      const previous = head.workflow_block;
+      const adopting = incident.legacyReceipt && previous?.id === incident.id && previous.generation === undefined;
+      if (incident.legacyReceipt && !adopting && (previous || incident.hold)) return 'conflict';
+      if (adopting && (previous.reason !== incident.reason ||
+          (incident.hold && !await workflowBlockRecorded(sql, path, previous)))) return 'conflict';
       await sql.query(`UPDATE v2.goal_heads SET workflow_lineage=$3,workflow_fenced=$4,admission_open=false,
-        workflow_block=$5,workflow_resume_sequence=NULL,recovery_generation=$6,recovery_readback=$7
+        workflow_block=$5,workflow_resume_sequence=$8,recovery_generation=$6,recovery_readback=$7
         WHERE scope_id=$1 AND goal_id=$2`, [...goalKey(path), ref.lineage, incident.mode !== 'readback', block,
-        incident.generation, incident.mode === 'readback' ? incident.id : null]);
+        incident.generation, incident.mode === 'readback' ? incident.id : null, adopting ? head.workflow_resume_sequence ?? null : null]);
       return 'held';
     }, () => 'conflict', 'metadata');
   }
@@ -270,9 +277,9 @@ export class GoalOrder {
       if (row?.status === 'complete' && Number(row.claim_generation) === turn.generation) {
         const proof = lockedProof({ ref: input.ref, cursor: turn.trigger });
         const commandId = canonicalDigest({ goal: head.workflow_key, proof, generation: turn.generation, operation: 'reasoned' });
-        const result = await sql.query(`SELECT 1 FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND command_id=$3
+        const result = await sql.query(`SELECT sequence FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND command_id=$3
           AND workflow_control->>'kind'='reasoned'`, [...goalKey(path), commandId]);
-        return result.rowCount === 1 ? { kind: 'completed' } : { kind: 'readback' };
+        return result.rowCount === 1 ? { kind: 'completed', sequence: Number(result.rows[0]?.sequence) } : { kind: 'readback' };
       }
       if (row?.claim_generation != null && Number(row.claim_generation) > turn.generation) return { kind: 'readback' };
       const unresolved = await sql.query(`SELECT 1 FROM v2.reasoning_turns t
@@ -306,7 +313,7 @@ export class GoalOrder {
     }, () => false, 'metadata');
     if (!held) return 'fenced';
     return this.#run<'recorded' | 'fenced'>(ref, async (sql, path, head) => {
-      if (head.workflow_lineage !== ref.lineage || head.workflow_block?.id !== block.id) return 'fenced';
+      if (head.recovery_generation > 0 || head.workflow_lineage !== ref.lineage || head.workflow_block?.id !== block.id) return 'fenced';
       await this.commands.recordWorkflowBlock(sql, this.worker, path, block, head.revision);
       return 'recorded';
     }, () => 'fenced', 'metadata');
@@ -348,7 +355,7 @@ export class GoalOrder {
     const anchor = reasoningAnchorSchema.parse(input);
     return async (sql: Sql, path: GoalPath, head: Head) => {
       if (head.recovery_readback || head.workflow_fenced || head.workflow_lineage !== anchor.ref.lineage
-          || (!anchor.turn && !currentOrder(head, lockedProof(anchor)))
+          || (!anchor.turn && (head.recovery_generation > 0 || !currentOrder(head, lockedProof(anchor))))
           || (anchor.turn && (head.workflow_sequence < anchor.cursor.sequence || head.recovery_generation >= anchor.turn.generation))
           || (head.workflow_phase === 'executing' && !head.admission_open)) return false;
       const trigger = anchor.trigger ?? anchor.cursor;
@@ -359,7 +366,7 @@ export class GoalOrder {
   readReasoningClaim(input: ReasoningAnchor): ReturnType<ControlActivities['readReasoningClaim']> {
     const { ref, cursor, trigger } = reasoningAnchorSchema.parse(input);
     return this.#run<'running' | 'finished' | 'unclaimed'>(ref, async (sql, path, head) => {
-      if (head.workflow_lineage !== ref.lineage || (head.workflow_resume_sequence ?? 0) > cursor.sequence) return 'finished';
+      if (head.recovery_generation > 0 || head.workflow_lineage !== ref.lineage || (head.workflow_resume_sequence ?? 0) > cursor.sequence) return 'finished';
       const keys = [...goalKey(path), (trigger ?? cursor).sequence];
       // claim() takes the same Goal lock. Seal both an absent and a deferred turn
       // before reporting exhaustion, including after a lost Activity completion.
@@ -433,8 +440,8 @@ export class GoalOrder {
 }
 
 function recoveryBlock(incident: Incident): WorkflowBlock {
-  const { id, reason, generation, mode, retained, inspectRequired } = incident;
-  return { id, reason, generation, mode, ...(retained ? { retained } : {}), ...(inspectRequired ? { inspectRequired } : {}) };
+  const { id, reason, generation, mode, retained, inspectRequired, legacyReceipt } = incident;
+  return { id, reason, generation, mode, ...(legacyReceipt ? { legacyReceipt } : {}), ...(retained ? { retained } : {}), ...(inspectRequired ? { inspectRequired } : {}) };
 }
 
 // Resolves a persisted Goal, including pre-migration rows. The environment is

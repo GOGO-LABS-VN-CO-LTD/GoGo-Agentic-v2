@@ -28,7 +28,7 @@ const authorityErrors = new Set([
   'grant_unavailable', 'grant_invalid_or_expired', 'invalid_or_stale_scope', 'approval_grant_mismatch',
   'current_owner_approval_required', 'stale_plan_binding', 'stale_reasoning_grant_epoch', 'grant_subject_action_resource_mismatch',
   'workflow_approval_missing', 'workflow_admission_unavailable', 'workflow_recovery_required', 'stale_reasoning_claim',
-  'reasoning_outside_approved_plan', 'stale_reasoning_request',
+  'reasoning_outside_approved_plan', 'stale_reasoning_request', 'stale_reasoning_turn',
 ]);
 const schemaErrors = new Set(['plan_unavailable', 'plan_digest_mismatch']);
 const invalidInputs = new Set([
@@ -107,15 +107,7 @@ const incidentSchema = WorkflowBlockSchema.required({ generation: true, mode: tr
 export function controlActivities(order: GoalOrder): ControlActivities & Omit<RecoveryActivities, 'runRecoveryTurn' | 'cleanupRecovery'> {
   return {
     restoreCancellation,
-    recoveryAdmit: input => bounded(async () => {
-      try { return await order.recoveryAdmit(parseInput(anchorSchema, input)); }
-      catch (error) {
-        if (error instanceof Error && error.message === 'reconciliation_required') {
-          throw ApplicationFailure.nonRetryable('Goal admission requires reconciliation', 'GOAL_ADMISSION_RECONCILIATION_REQUIRED');
-        }
-        throw error;
-      }
-    }, 'admit'),
+    recoveryAdmit: input => bounded(() => order.recoveryAdmit(parseInput(anchorSchema, input)), 'admit'),
     recoveryTimer: (input, wait) => bounded(() => order.recoveryTimer(parseInput(anchorSchema, input), parseInput(waitRefSchema, wait)), 'timer'),
     inspectTurn: (input, turn, seal) => bounded(() => order.inspectTurn(parseInput(anchorSchema, input), parseInput(turnSchema, turn), seal), 'inspect'),
     holdRecovery: (ref, incident) => bounded(() => order.holdRecovery(parseInput(goalRefSchema, ref), parseInput(incidentSchema, incident)), 'hold'),
@@ -174,17 +166,18 @@ export function reasoningActivities(order: GoalOrder, run: RunReasoning, checkWo
       if (run.prepare) {
         const candidate = await order.candidate(input);
         if (candidate.status === 'uncertain') return 'uncertain';
-        if (candidate.status !== 'ready') return 'queued';
+        if (candidate.status !== 'ready') return input.turn && candidate.status === 'superseded' ? 'superseded' : 'queued';
         const prepared = await run.prepare({ ...args, path: candidate.path });
         if (prepared === 'reconciliation_required') return 'uncertain';
         if (!prepared) return 'queued';
       }
       signal.throwIfAborted();
+      // The transaction can acquire the slot and lose its reply.
+      possibleClaim = Boolean(input.turn);
       const claim = await order.claim(input);
       if (claim.status === 'busy') return 'queued';
       if (claim.status === 'superseded') return input.turn ? 'superseded' : 'queued';
       if (claim.status !== 'ready') return 'uncertain';
-      possibleClaim = Boolean(input.turn);
       const response = await run({ ...args, path: claim.path });
       if (response === 'reconciliation_required') return 'uncertain';
       if (response === 'queued' || response === 'rejected') {

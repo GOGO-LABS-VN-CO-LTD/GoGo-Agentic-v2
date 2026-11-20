@@ -304,10 +304,8 @@ export class ReasoningStore {
     manifest: z.infer<typeof Manifest>, search: readonly ScopedEvidence[] = [], claim?: Turn) {
     const record = Observation.parse(observation);
     return this.db.run(this.context, request, async sql => {
-      if (claim) {
-        await lockGoal(sql, path, 'metadata');
-        await this.#requireHolder(sql, path, sequence, claim.generation);
-      }
+      await lockGoal(sql, path, 'metadata');
+      await this.#requireHolder(sql, path, sequence, claim?.generation ?? null);
       await this.#writeContent(sql, path, sequence, 'observed', turn.invocation.invocationId, record,
         [turn.args.input, ...turn.args.evidence, ...search], manifest);
       await writeReadback(sql, this.encryption, this.keyId, path, sequence, turn.invocation.invocationId, record);
@@ -316,10 +314,8 @@ export class ReasoningStore {
 
   retryable(path: GoalPath, sequence: number, turn: TurnRequest, claim?: Turn) {
     return this.db.run(this.context, request, async sql => {
-      if (claim) {
-        await lockGoal(sql, path, 'metadata');
-        await this.#requireHolder(sql, path, sequence, claim.generation);
-      }
+      await lockGoal(sql, path, 'metadata');
+      await this.#requireHolder(sql, path, sequence, claim?.generation ?? null);
       await this.#write(sql, path, sequence, 'retryable', turn.invocation.invocationId, {});
     });
   }

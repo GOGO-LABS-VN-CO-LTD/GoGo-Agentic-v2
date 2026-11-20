@@ -116,6 +116,7 @@ void test('Workflow behavior on the pinned Temporal server', {
         await atState(cancelling, state => state.lineage !== null);
         await cancelling.cancel();
         await recovered.result();
+        assert.equal(attempts.get('retry-recovered/record')?.length ?? 0, 0);
         const blocked = await atState(exhausted, state => !!state.recovery?.incident?.notice);
         assert.equal(blocked.recovery?.incident?.reason, 'GOAL_RETRY_BUDGET_EXHAUSTED');
         assert.equal(blocked.admission, false);
@@ -375,7 +376,7 @@ void test('Workflow behavior on the pinned Temporal server', {
     const startWith = (workflowId: string, continuation: Snapshot, taskQueue = workflowId) => client.workflow.start(WORKFLOW_TYPE, {
       workflowId, taskQueue, args: [{ goal: base.goal, reasoningQueue: workflowId, continuation }],
     });
-    const safeTerminate = async (run: Awaited<ReturnType<typeof startWith>>) => {
+    const safeTerminate = async (run: Pick<Awaited<ReturnType<typeof startWith>>, 'describe' | 'terminate'>) => {
       if ((await run.describe()).status.name === 'RUNNING') await run.terminate();
     };
 
@@ -387,7 +388,8 @@ void test('Workflow behavior on the pinned Temporal server', {
         throw ApplicationFailure.retryable('fixture queue unavailable', 'GOAL_ACTIVITY_UNAVAILABLE');
       });
       const inspect = st.mock.fn<RecoveryActivities['inspectTurn']>(() => Promise.resolve({ kind: 'unclaimed' }));
-      const worker = await Worker.create({ ...workerOptions, taskQueue: id, activities: {
+      const worker = await Worker.create({ ...workerOptions, taskQueue: id,
+        interceptors: { workflowModules: [fileURLToPath(new URL('./force-rollover.ts', import.meta.url))] }, activities: {
         ...recoveryReceipts, runRecoveryTurn: reason, inspectTurn: inspect,
         poll: () => Promise.resolve({ kind: 'idle' as const }),
         recordRecovery: (_ref: Parameters<RecoveryActivities['recordRecovery']>[0], incident: Incident) =>
@@ -398,7 +400,14 @@ void test('Workflow behavior on the pinned Temporal server', {
           phase: 'reasoning', recovery: { kind: 'Active', generation: 1, parkGeneration: 0, turn } });
         const signal = AbortSignal.any([st.signal, AbortSignal.timeout(90_000)]);
         try {
-          const snapshot = await waitFor(run, signal, s => !!s.recovery?.incident?.notice);
+          const latest = client.workflow.getHandle(id);
+          const predecessor = client.workflow.getHandle(id, (await run.describe()).runId);
+          await waitFor(predecessor, signal, s => s.recovery?.kind === 'Retrying'
+            && s.recovery.operation.kind === 'reason' && s.recovery.budget.failures === 3);
+          await predecessor.signal(WAKE_SIGNAL, -1);
+          const snapshot = await waitFor(latest, signal, s => !!s.recovery?.incident?.notice);
+          assert.equal((await predecessor.describe()).status.name, 'CONTINUED_AS_NEW');
+          assert.notEqual((await latest.describe()).runId, (await predecessor.describe()).runId);
           assert.equal(snapshot.recovery?.incident?.reason, 'GOAL_RETRY_BUDGET_EXHAUSTED');
           assert.equal(snapshot.recovery?.incident?.id, turn.incidentId);
           assert.equal(reason.mock.callCount(), transitionRetry.attempts * 3);
@@ -406,7 +415,7 @@ void test('Workflow behavior on the pinned Temporal server', {
           const input = reason.mock.calls[0]?.arguments;
           for (const call of reason.mock.calls) assert.deepEqual(call.arguments, input);
           assert.equal(retryWarnings.filter(value => value === `${id}/reason`).length, 1);
-        } finally { await safeTerminate(run); }
+        } finally { await safeTerminate(client.workflow.getHandle(id)); }
       });
     });
 
@@ -673,7 +682,12 @@ void test('Workflow behavior on the pinned Temporal server', {
       await worker.runUntil(async () => {
         const run = await client.workflow.start(WORKFLOW_TYPE, { workflowId: id, taskQueue: id, args: [{ goal: base.goal, reasoningQueue: id }] });
         await run.result();
-        await Worker.runReplayHistory({ workflowsPath }, await run.fetchHistory());
+        const history = await run.fetchHistory();
+        const patches = history.events?.flatMap(event => Object.values(event.markerRecordedEventAttributes?.details ?? {})
+          .flatMap(details => details.payloads?.map(payload => Buffer.from(payload.data ?? []).toString('utf8')) ?? [])) ?? [];
+        assert.ok(patches.some(payload => payload.includes('v2-workflow-retry-budget')));
+        assert.ok(patches.every(payload => !payload.includes('v2-goal-recovery-driver')));
+        await Worker.runReplayHistory({ workflowsPath }, history);
       });
     });
 

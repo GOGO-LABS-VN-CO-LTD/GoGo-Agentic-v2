@@ -1323,6 +1323,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
         const ref = checkpointRef(record);
         const observed = { receipt, outcome: record.outcome };
         const wait = { kind, reference: ref, epoch: 1, deadline: future };
+        const lineage = randomUUID();
+        const workflow = workflowKey(goal.environmentId, target);
         await withConnection(db, client => transaction(client, async sql => {
           const keys = [scopeKey(gogo), target.goalId];
           await sql.query('INSERT INTO v2.goals VALUES ($1,$2,$3,$4,$5)',
@@ -1338,18 +1340,27 @@ void test('PostgreSQL + pgvector persistence and restore', {
             await sql.query(`INSERT INTO v2.outbox(scope_id,goal_id,sequence,command_id,event_id,body,workflow_control)
               VALUES ($1,$2,$3,$4,$4,$5,$6)`, [...keys, sequence, eventId, event, control]);
           }
-          const lineage = randomUUID();
           const projectedWait = { kind, epoch: 1, digest: canonicalDigest(ref), deadlineMs: Date.parse(future) };
           await sql.query(`INSERT INTO v2.workflow_steps VALUES ($1,$2,1,$3,$4,$4,'reasoning',NULL,false),
             ($1,$2,2,$3,$4,$4,'waiting_input',$5,false)`, [...keys, lineage, ref.digest, projectedWait]);
           await sql.query(`INSERT INTO v2.goal_heads (scope_id,goal_id,revision,sequence,scope_epoch,workflow_phase,
-            workflow_lineage,workflow_sequence,workflow_token,workflow_wait)
-            VALUES ($1,$2,2,2,$3,'waiting_input',$4,2,$5,$6)`, [...keys, epoch, lineage, ref.digest, projectedWait]);
+            workflow_lineage,workflow_sequence,workflow_token,workflow_wait,workflow_key)
+            VALUES ($1,$2,2,2,$3,'waiting_input',$4,2,$5,$6,$7)`, [...keys, epoch, lineage, ref.digest, projectedWait, workflow]);
           await sql.query("INSERT INTO v2.reasoning_segments VALUES ($1,$2,1,'complete')", keys);
+          if (kind === 'question') await sql.query("INSERT INTO v2.reasoning_segments VALUES ($1,$2,2,'running')", keys);
           await sql.query(`INSERT INTO v2.reasoning_turns VALUES
             ($1,$2,1,'prepared',$3),($1,$2,1,'checkpoint',$4),($1,$2,1,'observed',$5)`, [...keys, { invocation }, record, observed]);
         }));
         checks.push(async () => {
+          const ids = await reader.run(contexts.worker, control, sql => sql.query(
+            'SELECT event_id FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 ORDER BY sequence', [scopeKey(gogo), target.goalId]));
+          assert.deepEqual(ids.rows, [1, 2].map(sequence => ({ event_id: target.goalId + '-' + sequence })));
+          if (kind === 'question') {
+            const order = new GoalOrder(reader, contexts.worker, gogo, new Commands(reader));
+            const trigger = { sequence: 1, token: ref.digest };
+            assert.deepEqual(await order.inspectTurn({ ref: { goal: workflow, lineage }, cursor: { sequence: 2, token: ref.digest } },
+              { trigger, generation: 1, incidentId: randomUUID() }, true), { kind: 'readback', retained: { sequence: 2, generation: null } });
+          }
           const observations = await reader.run(contexts.worker, control, sql => sql.query(
             `SELECT invocation_id FROM v2.reasoning_turns
              WHERE scope_id=$1 AND goal_id=$2 AND sequence=1 AND stage='observed'`, [scopeKey(gogo), target.goalId]));

@@ -59,6 +59,8 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
       hold: false, notice: null };
     if (current.incident && current.incident.id !== incident.id) current.priorIncident = current.incident;
     delete current.reasonOperation;
+    delete current.reasonBudget;
+    delete current.through;
     delete current.inspection;
     delete current.fenceProbeUsed;
     transition({ ...fields(), generation, incident, kind: 'Recording', operation: { kind: 'hold', ref, incident } });
@@ -87,9 +89,10 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
       const incident = current.incident;
       if (blocked && incident) {
         incident.id = blocked.id;
+        incident.legacyReceipt = true;
         if (legacyNoticeRecorded) incident.hold = true;
         if (deadline !== undefined) {
-          transition({ ...fields(), kind: 'Parked', operation: { kind: 'hold', ref, incident }, action: 'redrive',
+          transition({ ...fields(), kind: 'Parked', parkGeneration: 1, operation: { kind: 'hold', ref, incident }, action: 'redrive',
             failure: { kind: deadline === null ? 'permanent' : 'transient', reason: failure ?? incident.reason },
             ...(deadline === null ? {} : { probeAt: deadline }) });
         }
@@ -98,12 +101,6 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
   }
   if (carriedCancellation) current.cancelIntent = true;
   if (current.cancelIntent && current.kind === 'Parked' && current.action === 'disposition') quiescent();
-  if (current.reasonOperation) {
-    const { anchor: previous, turn } = current.reasonOperation;
-    current.inspection = { reason: 'GOAL_REASONING_RECONCILIATION_REQUIRED', abandoned: false };
-    delete current.reasonOperation;
-    transition({ ...fields(), kind: 'InspectingTurn', operation: { kind: 'inspect', anchor: previous, turn, seal: true } });
-  }
   state.recovery = current;
 
   setHandler(handlers.state, () => {
@@ -134,12 +131,13 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
     outcome?: 'complete' | 'superseded' | 'queued' | 'deferred'; failure?: RecoveryFailure } | undefined;
 
   const inspect = (operation: NonNullable<RecoveryProgress['reasonOperation']>, failure: RecoveryFailure,
-    abandoned: boolean, retry?: Frame) => {
+    abandoned: boolean, retry?: Frame, source?: Operation) => {
     task?.scope.cancel();
     task = undefined;
     delete current.reasonOperation;
+    delete current.reasonBudget;
     const input = { kind: 'inspect', anchor: operation.anchor, turn: operation.turn, seal: !retry } as const;
-    transition({ ...fields(), inspection: { reason: failure.reason, abandoned, ...(retry ? { retry } : {}) },
+    transition({ ...fields(), inspection: { reason: failure.reason, abandoned, ...(source ? { source } : {}), ...(retry ? { retry } : {}) },
       kind: 'InspectingTurn', operation: input });
   };
   const park = (operation: Operation, failure: RecoveryFailure, action: 'redrive' | 'disposition' | 'joint_restore', probeAt?: number) => {
@@ -159,17 +157,17 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
         && failure.kind === 'transient' && !budget.probeUsed && !current.fenceProbeUsed ? Date.now() + RECOVERY_POLL_MS : undefined);
     } else if (operation.kind === 'inspect') {
       current.readback = operation.turn;
-      current.afterRecording = { operation, failure };
-      begin(operation, current.inspection?.reason ?? failure.reason, 'readback', operation.turn, undefined, true);
+      current.afterRecording = { operation: { ...operation, seal: true }, failure };
+      begin(current.inspection?.source ?? operation, current.inspection?.reason ?? failure.reason, 'readback', operation.turn, undefined, true);
     } else if (operation.kind === 'cleanup') {
       current.afterRecording = { operation, failure };
       begin(operation, failure.reason, 'hard', operation.turn);
     } else if (task || current.turn) {
       const turn = task?.operation.turn ?? current.turn;
       if (!turn) throw new Error('missing_recovery_turn');
-      const interrupted = task?.operation ?? { kind: 'reason' as const, anchor: anchor(), turn };
+      const interrupted = task?.operation ?? current.reasonOperation ?? { kind: 'reason' as const, anchor: anchor(), turn };
       current.readback = interrupted.turn;
-      inspect(interrupted, failure, false);
+      inspect(interrupted, failure, false, undefined, operation);
     } else {
       begin(operation, failure.reason, 'hard');
     }
@@ -179,8 +177,12 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
     switch (operation.kind) {
       case 'poll': {
         const result = await control.poll(operation.anchor);
-        if (result.kind === 'fenced') begin(operation, divergence.reason, 'restore');
-        else if (result.kind === 'event') state.pending = result;
+        const promised = Math.max(current.through ?? 0, current.afterNotice ?? 0);
+        if (result.kind === 'fenced' || (result.kind === 'idle' && promised > state.cursor.sequence)) {
+          begin(operation, divergence.reason, 'restore');
+          return { kind: 'fenced' } as const;
+        }
+        if (result.kind === 'event') state.pending = result;
         return result;
       }
       case 'commit': {
@@ -204,14 +206,15 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
         }
         if (!next.reasoning && prior) {
           delete current.turn;
-          if (task && kind === 'reasoned') {
-            task.scope.cancel();
+          if (kind === 'reasoned') {
+            task?.scope.cancel();
             task = undefined;
             delete current.reasonOperation;
+            delete current.reasonBudget;
           }
           const heldForReadback = current.incident?.mode === 'readback' && current.incident.turn?.generation === prior.generation;
           if (kind !== 'reasoned' && !heldForReadback) {
-            const interrupted = task?.operation ?? { kind: 'reason' as const, anchor: { ref, cursor: step.before }, turn: prior };
+            const interrupted = task?.operation ?? current.reasonOperation ?? { kind: 'reason' as const, anchor: { ref, cursor: step.before }, turn: prior };
             current.cleanup = { anchor: interrupted.anchor, turn: prior };
             inspect(interrupted, { kind: 'uncertain', reason: 'GOAL_REASONING_RECONCILIATION_REQUIRED' }, true);
           }
@@ -220,12 +223,16 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
       }
       case 'admit':
       case 'timer': {
+        const wake = state.wake;
         const result = operation.kind === 'admit' ? await control.recoveryAdmit(operation.anchor)
           : await control.recoveryTimer(operation.anchor, operation.wait);
         if (result.kind === 'integrity_failure') begin(operation, divergence.reason, 'restore');
-        if (result.kind === 'disposition_required') begin(operation, 'GOAL_ADMISSION_RECONCILIATION_REQUIRED', 'hard');
-        if (result.kind === 'not_due') await condition(() => state.wake > state.cursor.sequence,
-          Math.max(1, result.eligibleAt - Date.now(), 1000));
+        if (result.kind === 'disposition_required') {
+          if (result.reason) begin(operation, result.reason, 'hard');
+          else begin(operation, divergence.reason, 'restore');
+        }
+        if (result.kind === 'not_due') await condition(() => state.wake !== wake || rollover(),
+          Math.min(POLL_MS, Math.max(1000, result.eligibleAt - Date.now())));
         break;
       }
       case 'inspect': {
@@ -244,30 +251,46 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
         }
         const inspection = current.inspection;
         delete current.inspection;
+        const source = inspection?.source ?? { kind: 'reason' as const, anchor: operation.anchor, turn: operation.turn };
         if (result.kind === 'readback') {
           current.readback = operation.turn;
           if (current.cancelIntent || !result.retained) current.cleanup ??= { anchor: operation.anchor, turn: operation.turn };
+          if (!result.retained) {
+            const failure = { kind: 'uncertain', reason: 'GOAL_REASONING_RECONCILIATION_REQUIRED' } as const;
+            current.afterRecording = { operation: { ...operation, seal: true }, failure };
+          }
           if (current.cancelIntent && !current.incident) {
-            begin(operation, 'GOAL_WORKFLOW_CANCELLED', 'cancellation', operation.turn, result.retained);
+            begin(operation, 'GOAL_WORKFLOW_CANCELLED', 'cancellation', operation.turn, result.retained, !result.retained);
           } else {
             const reason = inspection?.reason;
-            begin(operation, reason && reason !== 'GOAL_RETRY_BUDGET_EXHAUSTED' ? reason : 'GOAL_REASONING_RECONCILIATION_REQUIRED',
-              'readback', operation.turn, result.retained);
+            begin(source, reason && (inspection?.source || reason !== 'GOAL_RETRY_BUDGET_EXHAUSTED') ? reason : 'GOAL_REASONING_RECONCILIATION_REQUIRED',
+              'readback', operation.turn, result.retained, !result.retained);
           }
+        } else if (current.cancelIntent && inspection?.reason === 'GOAL_WORKFLOW_CANCELLED') {
+          begin(operation, 'GOAL_WORKFLOW_CANCELLED', 'cancellation', operation.turn,
+            result.kind === 'unclaimed' ? { sequence: operation.turn.trigger.sequence, generation: operation.turn.generation } : undefined);
+        } else if (result.kind === 'completed') {
+          if (inspection?.source) begin(source, inspection.reason, 'hard', operation.turn);
+          else current.through = Math.max(current.through ?? 0, result.sequence);
         } else if (result.kind === 'unclaimed' && inspection?.retry) {
           transition({ ...fields(), kind: 'Retrying', ...inspection.retry });
         } else if (result.kind === 'unclaimed' && !inspection?.abandoned) {
           const reason = inspection?.reason ?? 'GOAL_RETRY_BUDGET_EXHAUSTED';
           const mode = reason === 'GOAL_REASONING_RECONCILIATION_REQUIRED' ? 'readback' : 'hard';
-          begin(operation, reason, mode, operation.turn,
+          begin(source, reason, mode, operation.turn,
             { sequence: operation.turn.trigger.sequence, generation: operation.turn.generation });
         }
         break;
       }
       case 'hold': {
         const result = await control.holdRecovery(operation.ref, operation.incident);
-        if (result !== 'held') park(operation, divergence, 'joint_restore');
-        else {
+        if (result === 'conflict' || (result === 'stale' &&
+            !(operation.incident.legacyReceipt && operation.incident.mode === 'hard'))) park(operation, divergence, 'joint_restore');
+        else if (result === 'stale') {
+          // A disposition may commit before the reply. Verify the record and
+          // lookup against this incident before catching up.
+          transition({ ...fields(), kind: 'Recording', operation: { kind: 'record', ref, incident: operation.incident } });
+        } else {
           const incident = { ...operation.incident, hold: true };
           if (incident.notice) quiescent({ ...fields(), incident });
           else transition({ ...fields(), incident, kind: 'Recording', operation: { kind: 'record', ref, incident } });
@@ -322,16 +345,15 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
     }
   };
 
-  let reasonBudget = initialBudget;
   const execute = async ({ operation, budget }: Frame) => {
     const before = current;
     if (budget.eligibleAt > Date.now()) await condition(() => rollover(), budget.eligibleAt - Date.now());
-    if (rollover() && !task && operation.kind !== 'reason') {
+    if (rollover() && !task) {
       transition({ ...fields(), kind: 'Retrying', operation, budget });
       await continueRun();
     }
     try {
-      if (operation.kind === 'reason') reasonBudget = budget;
+      if (operation.kind === 'reason') current.reasonBudget = budget;
       const result = await advance(operation);
       if (current === before) quiescent();
       return result;
@@ -391,6 +413,15 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
         await execute({ operation: current.operation, budget: current.kind === 'Retrying' ? current.budget : initialBudget });
         continue;
       }
+      // A rollover can interrupt a reasoning activity while an independent control
+      // operation is retrying. Finish the saved control step before inspecting.
+      if (!task && current.reasonOperation) {
+        const operation = current.reasonOperation;
+        if (closing) current.cleanup ??= { anchor: operation.anchor, turn: operation.turn };
+        if (current.reasonBudget && !closing) fail(operation, { kind: 'transient', reason: 'GOAL_RETRY_BUDGET_EXHAUSTED' }, current.reasonBudget);
+        else inspect(operation, { kind: 'uncertain', reason: closing ? 'GOAL_WORKFLOW_CANCELLED' : 'GOAL_REASONING_RECONCILIATION_REQUIRED' }, closing);
+        continue;
+      }
       const incident = current.incident;
       if (closing && incident?.mode !== 'cancellation') {
         if (incident) {
@@ -398,8 +429,10 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
           delete current.incident;
         }
         const turn = task?.operation.turn ?? current.turn ?? current.readback;
-        if (task) {
-          inspect(task.operation, { kind: 'uncertain', reason: 'GOAL_WORKFLOW_CANCELLED' }, true);
+        if (turn) current.cleanup ??= { anchor: task?.operation.anchor ?? anchor(), turn };
+        if (turn && (task || (!incident && !current.readback))) {
+          const interrupted = task?.operation ?? { kind: 'reason' as const, anchor: anchor(), turn };
+          inspect(interrupted, { kind: 'uncertain', reason: 'GOAL_WORKFLOW_CANCELLED' }, true);
           continue;
         }
         begin({ kind: 'restoreCancellation', ref }, 'GOAL_WORKFLOW_CANCELLED', 'cancellation', turn,
@@ -417,7 +450,6 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
       }
       if (current.through && state.cursor.sequence >= current.through && !state.pending) {
         const turn = current.readback ?? current.incident?.turn;
-        if (turn && current.cleanup?.turn.generation === turn.generation) delete current.cleanup;
         delete current.through;
         delete current.afterNotice;
         delete current.incident;
@@ -437,13 +469,14 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
       }
       if (task?.failure) {
         const { operation, failure } = task;
-        fail(operation, failure, reasonBudget);
+        fail(operation, failure, current.reasonBudget ?? initialBudget);
         continue;
       }
       if (task?.outcome) {
         const { operation, outcome } = task;
         task = undefined;
         delete current.reasonOperation;
+        delete current.reasonBudget;
         current.nextTurnAt = Date.now() + POLL_MS;
         if (outcome === 'deferred') newTurn(operation.turn.trigger);
         if (outcome === 'superseded') inspect(operation,

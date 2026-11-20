@@ -108,7 +108,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
   const run: RunReasoning = async input => {
     const { path, expectedRevision: sequence, signal, turn: claim } = input;
     const loaded = await loadTurn(path, sequence, true, claim).catch(error => {
-      if (error instanceof Error && error.message === 'stale_reasoning_turn') return null;
+      if (!claim && error instanceof Error && error.message === 'stale_reasoning_turn') return null;
       throw error;
     });
     if (!loaded) return 'queued';

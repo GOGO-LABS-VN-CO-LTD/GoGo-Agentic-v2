@@ -106,3 +106,33 @@ void test('CancelRpcPermissionDeniedParksOnFirstFailure', async t => {
     await client.connection.close();
   }
 });
+
+void test('a superseded prepared candidate reaches inspection while capacity remains queued', async t => {
+  const broker = new ConnectionBroker({ connect: () => assert.fail('unexpected DB operation'), end: () => Promise.resolve() },
+    { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) });
+  const order = new GoalOrder(broker, workerContext, gogo, new Commands(broker));
+  const prepare = () => assert.fail('ineligible candidate reached launcher');
+  const activities = reasoningActivities(order, Object.assign(prepare, { prepare }));
+  const cursor = { sequence: 1, token: 'b'.repeat(64) };
+  const anchor = { ref: { goal: 'a'.repeat(64), lineage: '50acd9c5-395e-46d0-b82d-f729ca9356eb' }, cursor };
+  const turn = { trigger: cursor, generation: 1, incidentId: anchor.ref.lineage };
+  for (const status of ['busy', 'superseded'] as const) {
+    const candidate = t.mock.method(order, 'candidate', () => Promise.resolve({ status }));
+    assert.equal(await new MockActivityEnvironment().run(activities.runRecoveryTurn, anchor, turn),
+      status === 'busy' ? 'queued' : 'superseded');
+    candidate.mock.restore();
+  }
+});
+
+void test('a lost claim reply bypasses activity retries', async t => {
+  const broker = new ConnectionBroker({ connect: () => assert.fail('unexpected DB operation'), end: () => Promise.resolve() },
+    { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) });
+  const order = new GoalOrder(broker, workerContext, gogo, new Commands(broker));
+  t.mock.method(order, 'claim', () => Promise.reject(Object.assign(new Error('lost reply'), { code: '08006' })));
+  const activities = reasoningActivities(order, () => assert.fail('unknown claim reached provider'));
+  const cursor = { sequence: 1, token: 'b'.repeat(64) };
+  const anchor = { ref: { goal: 'a'.repeat(64), lineage: '50acd9c5-395e-46d0-b82d-f729ca9356eb' }, cursor };
+  await assert.rejects(new MockActivityEnvironment().run(activities.runRecoveryTurn, anchor,
+    { trigger: cursor, generation: 1, incidentId: anchor.ref.lineage }),
+  { type: 'GOAL_REASONING_RECONCILIATION_REQUIRED', nonRetryable: true });
+});

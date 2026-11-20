@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { LifecycleRecordSchema } from '../../src/contracts/lifecycle.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
-import { goalKey } from '../../src/persistence/commands.ts';
+import { goalKey, workflowKey } from '../../src/persistence/commands.ts';
 import { originalOwnerQuestion } from '../../src/reasoning/store.ts';
 import { buildReasoningPrompt } from '../../src/reasoning/prompt.ts';
 import { once } from 'node:events';
@@ -14,7 +14,7 @@ import { runGoalWorkers, workflowsPath } from '../../src/temporal/worker.ts';
 import { workflowQueues } from '../../src/temporal/wire.ts';
 import type { ControlActivities } from '../../src/temporal/workflows/protocol.ts';
 import { evidence, gogo } from '../contracts/fixtures.ts';
-import { dependencies, environmentId, markers, namespace, question, retryScope, retryWorkerContext,
+import { dependencies, environmentId, markers, namespace, pathFor, question, retryScope, retryWorkerContext,
   testEpoch, workerContext } from './temporal-fixture.ts';
 
 const { FIXTURE_APP_DB, FIXTURE_TEMPORAL, FIXTURE_MODE, FIXTURE_BUILD } = process.env;
@@ -43,6 +43,10 @@ async function runFixture(connection: NativeConnection, buildId: string) {
   const queues = workflowQueues(environmentId, scope);
   const activities = controlActivities(order);
   const commit: ControlActivities['commit'] = async step => {
+    if (FIXTURE_MODE === 'kill-after-commit' && step.ref.goal === workflowKey(environmentId, pathFor('before-commit'))) {
+      process.send?.({ event: 'before-commit' });
+      await new Promise<void>(() => {});
+    }
     const result = await activities.commit(step);
     if (FIXTURE_MODE === 'kill-after-commit' && result.kind === 'ok') {
       process.send?.({ event: 'committed' });

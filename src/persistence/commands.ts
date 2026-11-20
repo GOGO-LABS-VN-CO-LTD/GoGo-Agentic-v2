@@ -574,7 +574,7 @@ function workflowBlockKey(path: GoalPath, block: WorkflowBlock) {
 }
 
 export async function workflowBlockRecorded(sql: Sql, path: GoalPath, block: WorkflowBlock): Promise<Event | null> {
-  const result = await sql.query(`SELECT body FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND event_id=$3`, [...goalKey(path), canonicalDigest({ path, block })]);
+  const result = await sql.query(`SELECT body FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND event_id=$3`, [...goalKey(path), workflowBlockKey(path, block)]);
   return result.rows[0] ? EventSchema.parse(result.rows[0].body) : null;
 }
 

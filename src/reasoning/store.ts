@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { canonicalDigest, canonicalize, sha256 } from '../contracts/digests.ts';
 import { ActionIntentSchema, DeliveryAttemptSchema, QuestionSchema } from '../contracts/domain.ts';
+import type { LifecycleRecord } from '../contracts/lifecycle.ts';
 import { LifecycleRecordSchema } from '../contracts/lifecycle.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
@@ -21,7 +22,7 @@ import { appendUsage } from '../persistence/usage.ts';
 import { snapshotSpec } from '../launcher/snapshot.ts';
 import { GRAPH_VERSION, Outcome, Scratch } from './graph.ts';
 import { LaunchFailure } from '../contracts/cli.ts';
-import { CliReceipt } from './receipt.ts';
+import { CliReceipt, hasTerminalReceipt } from './receipt.ts';
 import { Role, ROUTES } from './routes.ts';
 
 export const LaunchArguments = z.strictObject({
@@ -98,6 +99,23 @@ export function contentBinding(path: GoalPath, sequence: number, stage: ContentS
   } };
 }
 
+async function originalOwnerQuestion(sql: Sql, path: GoalPath, control: LifecycleRecord, sequence: number) {
+  while (control.kind === 'answer') {
+    const ref = control.wait;
+    if (ref.revision >= sequence) return deny('invalid_reasoning_origin');
+    // Follow an accepted wait only through an exact checkpoint published by this Goal.
+    const origin = (await sql.query(`SELECT origin.workflow_control FROM v2.outbox origin
+      WHERE (origin.scope_id,origin.goal_id,origin.sequence)=($1,$2,$3)
+      AND EXISTS (SELECT 1 FROM v2.outbox result WHERE (result.scope_id,result.goal_id)=($1,$2)
+        AND result.sequence > origin.sequence AND result.sequence < $5
+        AND result.workflow_control->>'kind'='reasoned' AND result.workflow_control->'checkpoint'=$4::jsonb)`,
+    [...goalKey(path), ref.revision, ref, sequence])).rows[0];
+    control = LifecycleRecordSchema.parse(origin?.workflow_control);
+    sequence = ref.revision;
+  }
+  return control.kind === 'start_reasoning' ? control.question : undefined;
+}
+
 export class ReasoningStore {
   constructor(private readonly db: ConnectionBroker, readonly context: TenantContext, readonly collector: ContextCollector,
     private readonly encryption: ArtifactEncryption, private readonly keyId: string) {}
@@ -145,6 +163,10 @@ export class ReasoningStore {
       let turn = first;
       for (const [index, candidate] of candidates.entries()) {
         if (!await this.#read(sql, path, sequence, 'retryable', turn.invocation.invocationId)) break;
+        // A pre-start retry has no observation. For an observed launch, even a legacy
+        // retryable row must agree with the authenticated receipt under today's fence.
+        const previous = await this.#recoveryReceipt(sql, path, sequence, turn.invocation.invocationId);
+        if (previous ? !hasTerminalReceipt(previous.receipt) : await this.#attemptStart(sql, turn) === 'started') return null;
         const next = parseTurn(candidate.body);
         if (candidate.ordinal !== index + 1 || canonicalDigest(next.args) !== canonicalDigest(first.args)
             || next.invocation.invocationId === turn.invocation.invocationId
@@ -182,10 +204,11 @@ export class ReasoningStore {
           return deny('reasoning_answer_evidence_unavailable');
         }
       }
+      const question = head.workflow_phase === 'reasoning' ? await originalOwnerQuestion(sql, path, control, sequence) : undefined;
       // Keep prompt data outside the exact turn body used by reservation and the physical start fence.
       const ownerTask = { objective,
         ...(head.workflow_phase === 'executing' && { task: { title: task.title, dod: task.dod } }),
-        ...(control.kind === 'start_reasoning' && control.question !== undefined && { question: control.question }),
+        ...(question !== undefined && { question }),
       };
       return { turn, ownerTask };
     });
@@ -329,29 +352,35 @@ export class ReasoningStore {
     });
   }
 
-  async attemptStart(turn: TurnRequest): Promise<'missing' | 'pending' | 'started'> {
+  async attemptStart(turn: TurnRequest) {
     return this.db.run(this.context, { purpose: 'dispatch', action: 'read' }, async sql => {
-      const { path, logicalActionId, deliveryAttemptId } = turn.attempt;
-      await lockGoal(sql, path);
-      const row = (await sql.query(`SELECT started_at IS NOT NULL AS started, invocation_id, body FROM v2.delivery_attempts
-        WHERE (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)=($1,$2,$3,$4,$5,$6,$7)`,
-      [...goalKey(path), path.planId, path.taskId, path.executionRunId, logicalActionId, deliveryAttemptId])).rows[0];
-      if (!row) return 'missing';
-      if (row.invocation_id !== turn.invocation.invocationId || canonicalDigest(row.body) !== canonicalDigest(turn.attempt)) return deny('reasoning_attempt_unavailable');
-      return z.boolean().parse(row.started) ? 'started' : 'pending';
+      await lockGoal(sql, turn.attempt.path);
+      return this.#attemptStart(sql, turn);
     });
   }
 
-  async readRecoveryReceipt(path: GoalPath, sequence: number, invocation: string) {
-    return this.db.run(this.context, request, async sql => {
-      const raw = await this.#read(sql, path, sequence, 'readback', invocation);
-      if (raw === undefined) return null;
-      const envelope = Envelope.parse(raw);
-      const bytes = await transactionIO(() => this.encryption.open(envelope.keyId, Buffer.from(envelope.ciphertext, 'base64'),
-        receiptBinding(path, sequence, invocation, envelope.digest)));
-      if (sha256(bytes) !== envelope.digest) return deny('reasoning_readback_invalid');
-      return Readback.parse(JSON.parse(bytes.toString('utf8')));
-    });
+  async #attemptStart(sql: Sql, turn: TurnRequest): Promise<'missing' | 'pending' | 'started'> {
+    const { path, logicalActionId, deliveryAttemptId } = turn.attempt;
+    const row = (await sql.query(`SELECT started_at IS NOT NULL AS started, invocation_id, body FROM v2.delivery_attempts
+      WHERE (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)=($1,$2,$3,$4,$5,$6,$7)`,
+    [...goalKey(path), path.planId, path.taskId, path.executionRunId, logicalActionId, deliveryAttemptId])).rows[0];
+    if (!row) return 'missing';
+    if (row.invocation_id !== turn.invocation.invocationId || canonicalDigest(row.body) !== canonicalDigest(turn.attempt)) return deny('reasoning_attempt_unavailable');
+    return z.boolean().parse(row.started) ? 'started' : 'pending';
+  }
+
+  readRecoveryReceipt(path: GoalPath, sequence: number, invocation: string) {
+    return this.db.run(this.context, request, sql => this.#recoveryReceipt(sql, path, sequence, invocation));
+  }
+
+  async #recoveryReceipt(sql: Sql, path: GoalPath, sequence: number, invocation: string) {
+    const raw = await this.#read(sql, path, sequence, 'readback', invocation);
+    if (raw === undefined) return null;
+    const envelope = Envelope.parse(raw);
+    const bytes = await transactionIO(() => this.encryption.open(envelope.keyId, Buffer.from(envelope.ciphertext, 'base64'),
+      receiptBinding(path, sequence, invocation, envelope.digest)));
+    if (sha256(bytes) !== envelope.digest) return deny('reasoning_readback_invalid');
+    return Readback.parse(JSON.parse(bytes.toString('utf8')));
   }
 
   async readObserved(path: GoalPath, turn: TurnRequest) {

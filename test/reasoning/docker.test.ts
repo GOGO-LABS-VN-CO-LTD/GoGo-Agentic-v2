@@ -24,7 +24,9 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
   const turn = { provider: 'codex' as const, tenant: canonicalDigest(gogo), request: 'run-1', nonce };
   const labels = { 'gogo.v2.turn': nonce, 'gogo.v2.attempt': token.attemptId };
   const calls: (readonly string[])[] = [];
-  let mode: 'valid' | 'lost' | 'wrong' | 'wrong_model' | 'resistant' | 'watchdog' = 'valid';
+  let authLabel = false;
+  let refusalOutput = '';
+  let mode: 'valid' | 'lost' | 'wrong' | 'wrong_model' | 'resistant' | 'watchdog' | 'preflight' = 'valid';
   const docker: DockerClient = (args, options) => {
     calls.push(args);
     let output = '';
@@ -33,7 +35,8 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     if (args[0] === 'image') output = image;
     if (args[0] === 'run') {
       assert.equal(options?.input, 'sample');
-      code = mode === 'watchdog' ? 124 : mode === 'resistant' ? 137 : 0;
+      if (mode === 'preflight') output = refusalOutput;
+      code = mode === 'preflight' ? 77 : mode === 'watchdog' ? 124 : mode === 'resistant' ? 137 : 0;
       if (mode === 'lost') return Promise.resolve({ code: null, output: '', interrupted: true });
     }
     if (args[1] === 'inspect' && args[0] === 'container') {
@@ -41,9 +44,9 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
       const egress = name === 'fixture-egress-codex';
       output = JSON.stringify([{ Id: containerId, Image: image, Name: '/' + name,
         Config: { Cmd: egress ? ['proxy', 'codex'] : ['codex', ...cliArgs(mode === 'wrong_model' ? 'supervisor' : 'investigator')],
-          Labels: egress ? { 'gogo.v2.egress': 'codex' } : mode === 'wrong' ? {} : labels },
+          Labels: egress ? { 'gogo.v2.egress': 'codex' } : mode === 'wrong' ? {} : { ...labels, ...(authLabel && { 'gogo.v2.pre-turn-auth': 'v1' }) } },
         Mounts: egress ? [{ Type: 'volume', Destination: '/run/egress', Name: name, RW: true }] : [],
-        State: { Running: egress, ExitCode: mode === 'watchdog' ? 124 : mode === 'resistant' ? 137 : 0, OOMKilled: false } }]);
+        State: { Running: egress, ExitCode: mode === 'preflight' ? 77 : mode === 'watchdog' ? 124 : mode === 'resistant' ? 137 : 0, OOMKilled: false } }]);
     }
     return Promise.resolve({ code, output, interrupted: false });
   };
@@ -67,9 +70,19 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
   assert.ok(run.includes(`type=bind,src=${root}/.codex/auth.json,dst=/provider-auth,readonly`));
   assert.equal(run.some(arg => arg.includes('docker.sock') || arg.includes('/.aws') || arg.includes('/.claude')), false);
   assert.equal((await pending).model, 'gpt-6.2-sol');
-  assert.ok(run.some(arg => arg.startsWith('/scratch:') && arg.includes('noexec') && arg.endsWith('size=1g')));
+  assert.ok(run.some(arg => arg.startsWith('/scratch:') && arg.includes('noexec') && arg.endsWith('size=256m')));
+  assert.ok(run.includes('--memory=512m'), 'D-08 agent memory cap');
   assert.equal(await started.cleanup(), true);
   assert.ok(calls.some(args => args[1] === 'rm' && args[3] === containerId));
+
+  mode = 'preflight';
+  for (const [versioned, output, refusal] of [[false, '', undefined], [true, '', 'auth'], [true, ' ', undefined]] as const) {
+    authLabel = versioned;
+    refusalOutput = output;
+    const prepared = await prepare();
+    assert.equal((await prepared.start(token, new AbortController().signal)).preTurnRefusal, refusal);
+    assert.equal(await prepared.cleanup(), true);
+  }
 
   for (const [failure, kind, exitCode] of [
     ['lost', 'cli_error', null], ['wrong', 'identity_unverified', 0], ['wrong_model', 'identity_unverified', 0],
@@ -94,4 +107,19 @@ void test('Docker attach keeps stdout and diagnostic stderr separate under the s
   assert.equal(result.code, 1);
   const oversized = await client(['-e', "process.stderr.write('x'.repeat(300000))"]);
   assert.equal(oversized.interrupted, true);
+});
+
+void test('R49-05 credential lookup failure is a path-free preflight auth diagnostic', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'v2-missing-auth-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const launcher = new DockerLauncher(() => assert.fail('docker called before preflight'), {
+    image, egressImage: image, operatorHome: root, daemonId: 'daemon', egressPrefix: 'fixture',
+  });
+  await assert.rejects(launcher.prepare({ provider: 'codex', tenant: 'tenant', request: 'run', nonce: randomUUID() },
+    'investigator', root, 'sample'), (error: unknown) => {
+    assert.ok(error instanceof LauncherError);
+    assert.deepEqual(error.failure, { class: 'auth', exitCode: null, stderrTail: '' });
+    assert.equal(error.message.includes(root), false);
+    return true;
+  });
 });

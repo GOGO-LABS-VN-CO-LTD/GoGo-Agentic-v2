@@ -1,5 +1,6 @@
 import { EvidenceFailure, provenanceManifest } from '../context/collection.ts';
 import type { Collected } from '../context/collection.ts';
+import { providerVerifiedModel } from '../contracts/cli.ts';
 import { canonicalDigest } from '../contracts/digests.ts';
 import type { EvidenceRef } from '../contracts/scope.ts';
 import type { Checkpoint } from './store.ts';
@@ -17,7 +18,7 @@ export type OwnerTask = {
 // A challenger can ask for clarification before finishing its review. Load the accepted
 // proposal through authorized checkpoints and keep the intervening questions Owner-facing.
 export async function precedingForPrompt(role: Role, prior: Checkpoint | null, evidence: readonly Collected[],
-  read: (ref: EvidenceRef) => Promise<Checkpoint>): Promise<{ preceding: Outcome | null; candidateRef?: EvidenceRef }> {
+  read: (ref: EvidenceRef) => Promise<Checkpoint>): Promise<{ preceding: Outcome | null; candidateRef?: EvidenceRef; candidateFamily?: string }> {
   if (!prior || prior.outcome.kind === 'wait') return { preceding: null };
   const current = new Map(evidence.map(item => [canonicalDigest(item.ref), item]));
   let source = prior;
@@ -34,7 +35,8 @@ export async function precedingForPrompt(role: Role, prior: Checkpoint | null, e
     const { outcome } = source;
     if (role !== 'challenger') return { preceding: outcome.kind === 'question' ? null : outcome };
     if (outcome.kind === 'handoff' && outcome.next === 'challenger' && outcome.reply.kind === 'proposal') {
-      return { preceding: outcome, ...(candidateRef && { candidateRef }) };
+      const author = providerVerifiedModel(source.receipt);
+      return { preceding: outcome, ...(candidateRef && { candidateRef }), ...(author && { candidateFamily: author.family }) };
     }
     const ref = source.args.previous;
     if (outcome.kind !== 'question' || source.args.role !== 'challenger' || !ref || ref.revision >= source.sequence) {

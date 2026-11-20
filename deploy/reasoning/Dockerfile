@@ -7,6 +7,7 @@ USER 10001:10001
 ENTRYPOINT ["node", "--disable-warning=ExperimentalWarning", "--experimental-strip-types", "/opt/agent/container-entry.ts"]
 
 FROM egress AS agent
+LABEL gogo.v2.pre-turn-auth="v1"
 ARG CODEX_CLI
 ARG CLAUDE_CLI
 USER root

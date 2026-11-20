@@ -1,3 +1,4 @@
+import { PRE_TURN_AUTH_EXIT, PRE_TURN_AUTH_LABEL } from '../../src/launcher/pins.ts';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -65,7 +66,7 @@ function launcherFixture(home: string, start: (input: string) => Promise<number>
       const proxy = name === sidecar;
       const run = runs.get(name);
       output = JSON.stringify([{ Id: dockerId, Image: image, Name: '/' + name,
-        Config: { Cmd: proxy ? ['proxy','codex'] : run?.command, Labels: proxy ? { 'gogo.v2.egress': 'codex' } : run?.labels },
+        Config: { Cmd: proxy ? ['proxy','codex'] : run?.command, Labels: proxy ? { 'gogo.v2.egress': 'codex' } : { ...run?.labels, [PRE_TURN_AUTH_LABEL]: 'v1' } },
         Mounts: proxy ? [{ Type: 'volume', Destination: '/run/egress', Name: name, RW: true }] : [],
         State: { Running: proxy, ExitCode: run?.code ?? 0, OOMKilled: false } }]);
     }
@@ -200,10 +201,10 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     const turn = await fixture.begin();
     await openCaseWindow(t, fixture);
     const notifications: string[] = [];
-    const unavailable = launcherFixture(home, () => Promise.resolve(1));
+    const unavailable = launcherFixture(home, () => Promise.resolve(PRE_TURN_AUTH_EXIT));
     const run = await fixture.runtime(unavailable.launcher, slots, root, { notify(event) {
       assert.equal(event.code, 'provider_unavailable');
-      assert.deepEqual(event.failure, { class: 'auth', exitCode: 1, stderrTail: 'authentication rejected' });
+      assert.deepEqual(event.failure, { class: 'auth', exitCode: PRE_TURN_AUTH_EXIT, stderrTail: 'authentication rejected' });
       notifications.push(event.eventId);
       return notifications.length === 1 ? Promise.reject(new Error('stub send failed')) : Promise.resolve();
     } });
@@ -220,7 +221,7 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     assert.equal(receipt.kind, 'settlement');
     assert.deepEqual(receipt.invocation.requested, turn.invocation.requested);
     assert.deepEqual(receipt.units.inputTokens, { status: 'unknown', reason: 'not_reported' });
-    assert.deepEqual(receipt.failure, { class: 'auth', exitCode: 1, stderrTail: 'authentication rejected' });
+    assert.deepEqual(receipt.failure, { class: 'auth', exitCode: PRE_TURN_AUTH_EXIT, stderrTail: 'authentication rejected' });
     assert.deepEqual(notifications.length, 1);
     assert.equal(await fixture.run(run, { ...fixture.anchor(), trigger }), 'queued');
     assert.deepEqual(notifications, [notifications[0], notifications[0]]);

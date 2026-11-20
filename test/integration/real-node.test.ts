@@ -1,4 +1,5 @@
 import { EvidenceRefSchema } from '../../src/contracts/scope.ts';
+import { providerVerifiedModel } from '../../src/contracts/cli.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -304,7 +305,7 @@ void test('one approved GoGo Codex turn through Temporal, Docker, PostgreSQL and
           assert.ok(passages.some(passage => /\bdevelop\b/.test(passage)), 'missing branch fact');
           assert.ok(passages.some(passage => /not production ready/i.test(passage)), 'missing readiness fact');
           t.diagnostic(JSON.stringify({ invocation: ledger.invocation.invocationId, citation: input.ref,
-            served: ledger.served, servedSource: ledger.servedSource, receipt: result.receipts[0]?.evidence_digest, units: ledger.units, cost: ledger.cost }));
+            requested: ledger.invocation.requested, providerVerifiedModel: providerVerifiedModel(ledger), servedSource: ledger.servedSource, receipt: result.receipts[0]?.evidence_digest, units: ledger.units, cost: ledger.cost }));
         }));
       } finally { await connection.close(); }
     } finally { await pool.end(); }

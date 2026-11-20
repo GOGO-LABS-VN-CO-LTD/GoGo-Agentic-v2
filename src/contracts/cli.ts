@@ -1,6 +1,13 @@
 import { z } from 'zod';
+import { ModelIdentitySchema } from './scope.ts';
 
 export const ServedSource = z.enum(['attested_requested', 'provider_reported']);
+// A receipt's legacy served field names the attested pin when its source is attested_requested.
+const reportedIdentity = z.object({ servedSource: z.literal('provider_reported'), served: ModelIdentitySchema });
+export function providerVerifiedModel(evidence: unknown) {
+  return reportedIdentity.safeParse(evidence).data?.served ?? null;
+}
+
 const failureClass = z.enum(['auth', 'egress', 'timeout', 'cli_error', 'identity_unverified']);
 const safeTail = z.enum(['', '[redacted]', 'authentication rejected', 'connection failed', 'timed out', 'model rerouted', 'model unavailable']);
 export const LaunchFailure = z.strictObject({

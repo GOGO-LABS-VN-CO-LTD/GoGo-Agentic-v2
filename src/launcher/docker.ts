@@ -7,6 +7,7 @@ import type { LaunchFailure } from '../contracts/cli.ts';
 import { cliArgs, LAUNCH_MS, MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, ROUTES } from '../reasoning/routes.ts';
 import type { Role } from '../reasoning/routes.ts';
 import type { EffectFenceToken } from '../persistence/effects.ts';
+import { PRE_TURN_AUTH_EXIT, PRE_TURN_AUTH_LABEL } from './pins.ts';
 import { exactPath } from './snapshot.ts';
 import type { Turn } from './slots.ts';
 
@@ -61,7 +62,7 @@ export function dockerClient(binary: string, socket: string): DockerClient {
 const imageId = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const containerId = z.string().regex(/^[a-f0-9]{64}$/);
 const configuredImage = z.union([imageId, z.string().regex(/^[\w./:-]+:[\w.-]+@sha256:[a-f0-9]{64}$/)]);
-const controls = ['--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--cpus=1', '--memory=512m',
+const controls = ['--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--cpus=1',
   '--pids-limit=64', '--ulimit=nofile=256:256', '--log-driver=none', '--pull=never'];
 const entry = '/opt/agent/container-entry.ts';
 const inspectSchema = z.array(z.object({
@@ -84,8 +85,18 @@ function successful(result: Result) {
   return result.output.trim();
 }
 
+async function providerLogin(operatorHome: string, provider: Turn['provider']) {
+  try {
+    const home = await exactPath(operatorHome);
+    const file = await exactPath(join(home, provider === 'codex' ? '.codex/auth.json' : '.claude/.credentials.json'));
+    const auth = await stat(file);
+    if (auth.isFile() && auth.uid !== 0 && !(auth.mode & 0o077) && auth.size > 0) return { file, auth };
+  } catch { /* Discard credential paths and filesystem diagnostics. */ }
+  throw failed('unsafe_provider_login', undefined, 'auth');
+}
+
 export type PreparedLaunch = {
-  start(token: EffectFenceToken, signal: AbortSignal): Promise<{ code: number; output: string; model: string; stderr: string }>;
+  start(token: EffectFenceToken, signal: AbortSignal): Promise<{ code: number; output: string; model: string; stderr: string; preTurnRefusal?: 'auth' }>;
   cleanup(): Promise<boolean>;
   didStart(): boolean;
 };
@@ -117,10 +128,7 @@ export class DockerLauncher {
     const name = `v2-node-${turn.nonce}`;
     const sidecar = `${z.string().regex(/^[a-z][a-z0-9-]{2,40}$/).parse(this.config.egressPrefix)}-${provider}`;
     const tree = await exactPath(treeInput);
-    const home = await exactPath(this.config.operatorHome);
-    const file = await exactPath(join(home, provider === 'codex' ? '.codex/auth.json' : '.claude/.credentials.json'));
-    const auth = await stat(file);
-    if (!auth.isFile() || auth.uid === 0 || (auth.mode & 0o077) || auth.size < 1) throw failed('unsafe_provider_login', undefined, 'auth');
+    const { file, auth } = await providerLogin(this.config.operatorHome, provider);
     await this.#daemon();
     const [image, proxyImage, proxy] = await Promise.all([this.#image(this.config.image), this.#image(this.config.egressImage),
       this.#inspect(sidecar)]);
@@ -131,10 +139,10 @@ export class DockerLauncher {
       throw failed('unverified_provider_egress', undefined, 'egress');
     }
     successful(await this.docker(['exec', proxy.Id, 'node', '--experimental-strip-types', entry, 'probe']));
-    const scratch = `rw,nosuid,nodev,noexec,uid=${auth.uid},gid=${auth.gid},mode=0700,size=1g`;
+    const scratch = `rw,nosuid,nodev,noexec,uid=${auth.uid},gid=${auth.gid},mode=0700,size=256m`;
     const command = [provider, ...cliArgs(role)];
     const argv = ['run', '--interactive', '--name', name, '--label', `gogo.v2.turn=${turn.nonce}`,
-      ...controls, '--network=none', '--user', `${auth.uid}:${auth.gid}`, '--workdir=/repo',
+      ...controls, '--memory=512m', '--network=none', '--user', `${auth.uid}:${auth.gid}`, '--workdir=/repo',
       '--tmpfs', `/scratch:${scratch}`, '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=16m',
       '--mount', `type=bind,src=${tree},dst=/repo,readonly`,
       '--mount', `type=bind,src=${file},dst=/provider-auth,readonly`,
@@ -179,7 +187,9 @@ export class DockerLauncher {
             throw failed('agent_watchdog_or_removal', result);
           }
           if (!clean) throw failed('agent_watchdog_or_removal', result);
-          return { code: result.code, output: result.output, model: ROUTES[role].model, stderr: result.stderr ?? '' };
+          return { code: result.code, output: result.output, model: ROUTES[role].model, stderr: result.stderr ?? '',
+            ...(observed.Config.Labels?.[PRE_TURN_AUTH_LABEL] === 'v1' && result.code === PRE_TURN_AUTH_EXIT
+              && result.output === '' && { preTurnRefusal: 'auth' as const }) };
         })();
       },
       didStart: () => started,
@@ -199,6 +209,6 @@ export class DockerLauncher {
 
 export function egressArguments(name: string, provider: 'codex' | 'claude', image: string) {
   if (!/^[a-z][a-z0-9-]{2,40}-(codex|claude)$/.test(name) || !name.endsWith('-' + provider)) throw new Error('invalid_egress_name');
-  return ['run', '--detach', '--name', name, ...controls, '--label', `gogo.v2.egress=${provider}`,
+  return ['run', '--detach', '--name', name, ...controls, '--memory=512m', '--label', `gogo.v2.egress=${provider}`,
     '--mount', `type=volume,src=${name},dst=/run/egress`, configuredImage.parse(image), 'proxy', provider];
 }

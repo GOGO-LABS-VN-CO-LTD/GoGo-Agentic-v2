@@ -4,6 +4,7 @@ import { canonicalDigest } from '../contracts/digests.ts';
 import { id, ModelIdentitySchema } from '../contracts/scope.ts';
 import { RawUsageSchema, UsageLedgerRecordSchema, normalizeCliUsage } from '../contracts/usage.ts';
 import type { RawUsage, UsageInvocation, UsageSettlement } from '../contracts/usage.ts';
+import { PRE_TURN_AUTH_EXIT } from '../launcher/pins.ts';
 import { ROUTES } from './routes.ts';
 import type { Role } from './routes.ts';
 
@@ -19,7 +20,7 @@ const completedStream = z.tuple([
   z.strictObject({ type: z.literal('thread.started'), thread_id: z.uuid() }),
   z.strictObject({ type: z.literal('turn.started') }), codexMessage, codexTurn.extend({ usage: codexUsage }).strict(),
 ]);
-type VerifiedLaunch = { code: number; model: string; stderr: string };
+type VerifiedLaunch = { code: number; model: string; stderr: string; preTurnRefusal?: 'auth' };
 const claudeResult = z.object({ type: z.literal('result'), result: z.string().optional(), is_error: z.boolean(),
   session_id: id, modelUsage: z.record(id, z.object({})).optional(),
   duration_ms: counter, total_cost_usd: z.number().nonnegative().optional(),
@@ -27,9 +28,10 @@ const claudeResult = z.object({ type: z.literal('result'), result: z.string().op
     cache_creation_input_tokens: counter, reasoning_tokens: counter }),
 });
 export const CliReceipt = z.strictObject({
+  completedTurn: z.literal(true).optional(), preTurnRefusal: z.literal('auth').optional(),
   servedSource: ServedSource.nullable().optional(), failure: LaunchFailure.optional(),
   raw: RawUsageSchema, served: ModelIdentitySchema.nullable(), providerRequestId: id.nullable(),
-});
+}).refine(value => value.raw.source !== 'codex_turn_completed' || value.servedSource !== 'provider_reported', 'codex_model_not_reported');
 export type CliReceipt = z.infer<typeof CliReceipt>;
 export const lost: CliReceipt = { servedSource: null, raw: { source: 'unavailable', reason: 'lost_response' }, served: null, providerRequestId: null };
 
@@ -77,7 +79,7 @@ function claude(output: string) {
   };
 }
 
-export function readCli(role: Role, output: string, invocation: string, launch?: VerifiedLaunch): { receipt: CliReceipt; proposal: unknown } {
+export function readCli(role: Role, output: string, invocation: string, launch?: VerifiedLaunch): { receipt: CliReceipt; proposal: unknown; advisoryProposal?: unknown } {
   const route = ROUTES[role];
   let response;
   try { response = route.provider === 'codex' ? codex(role, output, invocation, launch) : claude(output); }
@@ -89,24 +91,30 @@ export function readCli(role: Role, output: string, invocation: string, launch?:
     const errorText = response.error || stderr;
     const reason = launchFailure(code, errorText);
     receipt.failure = launchFailure(code, stderr, reason.class);
-    const refused = reason.class === 'auth' || projectCliDiagnostic(errorText) === 'model unavailable';
-    // A terminal rejection or pre-turn refusal permits another approved invocation.
-    // Partial output with a lost terminal event still requires effect readback.
-    if (code !== null && code !== 0 && receipt.raw.source === 'unavailable' && refused && (response.error !== undefined || !output.trim())) {
+    if (launch?.preTurnRefusal === 'auth' && code === PRE_TURN_AUTH_EXIT && output === '') {
+      receipt.preTurnRefusal = 'auth';
+      receipt.failure = launchFailure(code, stderr, 'auth');
       receipt.raw = { source: 'unavailable', reason: 'not_reported' };
     }
-  } else if ((launch && launch.model !== route.model) || receipt.served?.model !== route.model) {
+  } else if ((receipt.servedSource === 'attested_requested' && role === 'synthesis')
+      || (launch && launch.model !== route.model) || receipt.served?.model !== route.model) {
     receipt.failure = launchFailure(code, stderr, 'identity_unverified');
   }
+  if (code === 0 && response.error === undefined && response.reply !== undefined) receipt.completedTurn = true;
   if (!receipt.failure && response.reply !== undefined) {
-    try { return { receipt, proposal: json(response.reply) }; }
-    catch { /* Keep usage when the proposal fails graph validation. */ }
+    try {
+      const proposal = json(response.reply);
+      return receipt.servedSource === 'attested_requested' ? { receipt, proposal: undefined, advisoryProposal: proposal }
+        : { receipt, proposal };
+    } catch { /* Keep usage when the proposal fails graph validation. */ }
   }
   return { receipt, proposal: undefined };
 }
 
 export function hasTerminalReceipt(receipt: CliReceipt): boolean {
-  return receipt.raw.source !== 'unavailable' || receipt.raw.reason === 'not_reported' && Boolean(receipt.failure?.exitCode);
+  if (receipt.raw.source !== 'unavailable') return !receipt.failure || (receipt.completedTurn === true && receipt.failure.exitCode === 0);
+  return receipt.raw.reason === 'not_reported' && receipt.preTurnRefusal === 'auth'
+    && receipt.failure?.class === 'auth' && receipt.failure.exitCode === PRE_TURN_AUTH_EXIT;
 }
 
 export function settlement(invocation: UsageInvocation, receipt: CliReceipt = lost, ok = false): UsageSettlement {

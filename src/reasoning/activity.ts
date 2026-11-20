@@ -4,7 +4,7 @@ import { authorizeClarification, contextUnknowns } from '../context/assessment.t
 import type { ContextRequirements, DecisionNeed } from '../context/assessment.ts';
 import { EvidenceFailure, provenanceManifest } from '../context/collection.ts';
 import type { Collected } from '../context/collection.ts';
-import { launchFailure } from '../contracts/cli.ts';
+import { launchFailure, providerVerifiedModel } from '../contracts/cli.ts';
 import type { LaunchFailure } from '../contracts/cli.ts';
 import { canonicalDigest } from '../contracts/digests.ts';
 import { deny, sameScope } from '../contracts/scope.ts';
@@ -30,7 +30,7 @@ import { LaunchArguments, nextScratch } from './store.ts';
 import type { Observation, ReasoningStore, TurnRequest } from './store.ts';
 
 const Notice = z.enum(['provider_busy','v1_reserved','budget_exhausted','provider_unavailable','provider_quarantined',
-  'reconciliation_required','context_recovery_required']);
+  'reconciliation_required','context_recovery_required','independent_served_family_unverified']);
 type Notice = z.infer<typeof Notice>;
 type Config = {
   store: ReasoningStore; broker: ConnectionBroker; resolveEffect: ResolveEffect; resolvePlanDigests: ResolvePlanDigests; slots: ProviderSlots; launcher: DockerLauncher; root: string; window: string;
@@ -175,6 +175,10 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
         evidence = await store.evidence(path, args, 'assembly', signal, items => items);
         manifest = provenanceManifest(evidence);
         const history = await precedingForPrompt(args.role, prior, evidence, ref => store.readCheckpoint(path, ref, signal));
+        if (args.role === 'challenger' && (!history.candidateFamily || history.candidateFamily === route.family)) {
+          await notify('independent_served_family_unverified', launchFailure(null, '', 'identity_unverified'));
+          return 'queued';
+        }
         preceding = history.preceding;
         candidateRef = history.candidateRef;
         const unknowns = contextUnknowns(evidence, await config.requirements(path));
@@ -224,13 +228,16 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
           }
           const parsed = readCli(args.role, response.output, invocation.invocationId, response);
           failure = parsed.receipt.failure;
-          const served = parsed.receipt.served;
+          const served = providerVerifiedModel(parsed.receipt);
+          const advisory = parsed.receipt.servedSource === 'attested_requested'
+            && (args.role === 'investigator' || args.role === 'supervisor');
+          const proposal = advisory ? parsed.advisoryProposal : parsed.proposal;
           let outcome: Outcome = wait('provider_unavailable');
-          if (!failure && response.code === 0 && served?.model === route.model && served.family === route.family) {
+          if (!failure && response.code === 0 && (advisory || (served?.model === route.model && served.family === route.family))) {
             try {
               const current = await recheck(execution);
               const decision = config.decision;
-              const accepted = decision && await authorizeClarification(parsed.proposal, {
+              const accepted = decision && await authorizeClarification(proposal, {
                 context: store.context, path, collector: store.collector, signal: execution,
                 owner: () => store.owner(path), decision: questionId => decision(path, questionId, execution),
               });
@@ -244,7 +251,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
               outcome = await segment(() => Promise.resolve(evaluate({
                 role: args.role, allowed: current.map(item => item.ref), evidence: current, scratch, epoch: sequence,
                 recipient: role => config.recipient(path, role), ...(accepted ? { question: accepted.question } : {}),
-              }, accepted?.reply ?? parsed.proposal)), execution);
+              }, accepted?.reply ?? proposal)), execution);
             } catch (error) {
               const code = error instanceof EvidenceFailure ? error.code : 'invalid_reasoning_output';
               if (code === 'policy_unavailable' || code === 'github_unavailable') await notify('context_recovery_required');

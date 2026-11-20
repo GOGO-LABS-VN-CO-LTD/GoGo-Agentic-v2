@@ -92,6 +92,7 @@ export const UsageLedgerRecordSchema = z.discriminatedUnion('kind', [
   if (row.servedSource !== undefined && Boolean(row.servedSource) !== Boolean(row.served)) invalid('missing_served_identity');
   if (row.servedSource === 'attested_requested' && (row.invocation.route !== 'codex_cli'
       || canonicalDigest(row.served) !== canonicalDigest(row.invocation.requested))) invalid('invalid_attested_route');
+  if (row.servedSource === 'provider_reported' && row.invocation.route === 'codex_cli') invalid('codex_model_not_reported');
   const eventIds = row.raw.flatMap(raw => 'eventId' in raw ? [raw.eventId] : []);
   if (new Set(eventIds).size !== eventIds.length) invalid('duplicate_usage_event');
   const route = row.invocation.route;

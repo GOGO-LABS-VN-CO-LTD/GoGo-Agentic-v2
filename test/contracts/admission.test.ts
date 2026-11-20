@@ -188,12 +188,22 @@ await test('A5 critique uses actual served family and only the objector closes a
   const finding = findingFor(live);
   const input = { version: 1, path: planPath, planDigest: finding.planDigest, reviewer, servedModel: critic, disciplines: ['qa'], findings: [finding] };
   const objector = authenticate('reviewer');
-  const valid = validateCritique(objector, input, live, model, critic, [evidence]);
+  const author = { served: model, servedSource: 'provider_reported' };
+  const reviewerEvidence = { served: critic, servedSource: 'provider_reported' };
+  const valid = validateCritique(objector, input, live, author, reviewerEvidence, [evidence]);
   assert.deepEqual(valid, input);
-  assert.deepEqual(independentCritiqueFamilies(model, [valid, valid]), [critic.family]);
-  assert.throws(() => validateCritique(objector, input, live, { ...model, family: critic.family }, critic, [evidence]), /invalid_or_dependent_critique/);
-  assert.throws(() => validateCritique(objector, { ...input, servedModel: model }, live, model, critic, [evidence]), /invalid_or_dependent_critique/);
-  assert.throws(() => validateCritique(objector, input, live, model, critic, []), /invalid_or_dependent_critique/);
+  const validated = { critique: valid, reviewerEvidence };
+  assert.deepEqual(independentCritiqueFamilies(author, [validated, validated]), [critic.family]);
+  assert.throws(() => validateCritique(objector, input, live, { ...author, served: { ...model, family: critic.family } }, reviewerEvidence, [evidence]), /invalid_or_dependent_critique/);
+  assert.throws(() => validateCritique(objector, { ...input, servedModel: model }, live, author, reviewerEvidence, [evidence]), /invalid_or_dependent_critique/);
+  assert.throws(() => validateCritique(objector, input, live, author, reviewerEvidence, []), /invalid_or_dependent_critique/);
+  for (const source of ['attested_requested', null, undefined]) {
+    const unverified = { served: model, servedSource: source };
+    assert.deepEqual(independentCritiqueFamilies(unverified, [validated]), []);
+    assert.deepEqual(independentCritiqueFamilies(author, [{ critique: valid, reviewerEvidence: { served: critic, servedSource: source } }]), []);
+    assert.throws(() => validateCritique(objector, input, live, unverified, reviewerEvidence, [evidence]), /invalid_or_dependent_critique/);
+    assert.throws(() => validateCritique(objector, input, live, author, { served: critic, servedSource: source }, [evidence]), /invalid_or_dependent_critique/);
+  }
   const verifying = { ...finding, state: 'verifying' };
   const verified = { version: 1, findingId: finding.findingId, planDigest: finding.planDigest,
     verifiedBy: reviewer, result: 'pass', evidence, exactRevision: 'after' };

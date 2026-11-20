@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
-import { mkdirSync, symlinkSync } from 'node:fs';
+import { accessSync, constants, mkdirSync, symlinkSync } from 'node:fs';
+import { PRE_TURN_AUTH_EXIT } from './pins.ts';
 import { once } from 'node:events';
 import { BRIDGE_PORT, bridge, PROXY_SOCKET, serveProxy } from './egress.ts';
 import { createConnection } from 'node:net';
@@ -19,6 +20,8 @@ if (mode === 'proxy') {
 } else if (mode === 'agent') {
   const [binary, ...argv] = args;
   if (binary !== 'codex' && binary !== 'claude') throw new Error('invalid_cli');
+  try { accessSync('/provider-auth', constants.R_OK); }
+  catch { process.exit(PRE_TURN_AUTH_EXIT); }
   const server = bridge();
   await once(server, 'listening');
   mkdirSync('/scratch/codex');
@@ -29,7 +32,7 @@ if (mode === 'proxy') {
   const child = spawn('timeout', ['-s', 'TERM', '-k', '3', '40', binary, ...argv], { stdio: 'inherit', env });
   try {
     const [code] = await once(child, 'exit') as [number | null];
-    process.exitCode = code ?? 124;
+    process.exitCode = code === PRE_TURN_AUTH_EXIT ? 1 : code ?? 124;
   } finally {
     // Entry exit terminates remaining descendants through the container PID namespace.
     process.exit(process.exitCode ?? 125);

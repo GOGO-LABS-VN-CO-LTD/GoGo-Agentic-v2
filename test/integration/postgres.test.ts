@@ -169,39 +169,40 @@ const grantSnapshot = {
   replayedDenyWatermark: 0, grants: [ownerGrant, toolGrant, replanGrant], revokedGrantIds: [],
 };
 
-async function seedBrain(sql: Sql, brain: Brain, owner: TenantContext, readers: TenantContext[]) {
+async function seedBrain(sql: Sql, brain: Brain, owner: TenantContext, readers: TenantContext[],
+  { sourceId = 'source', documentId = 'document', memoryId = 'memory' } = {}) {
   const scope = scopeKey(brain.scope);
   const prefix = [scope, brain.brainId];
-  const source: Source = { version: 1, scope: brain.scope, brainId: brain.brainId, sourceId: 'source',
+  const source: Source = { version: 1, scope: brain.scope, brainId: brain.brainId, sourceId,
     sourceRevision: 'rev-1', aclRevision: 1, collectorPrincipalId: brain.ownerPrincipalId, digest: evidence.digest, observedAt: early };
-  const doc: Document = { version: 1, scope: brain.scope, brainId: brain.brainId, documentId: 'document', source,
+  const doc: Document = { version: 1, scope: brain.scope, brainId: brain.brainId, documentId, source,
     digest: evidence.digest, classification: 'private', freshUntil: future };
-  const memory: MemoryRecord = { version: 1, brain, memoryId: 'memory', revision: 1, ownerPrincipalId: brain.ownerPrincipalId,
+  const memory: MemoryRecord = { version: 1, brain, memoryId, revision: 1, ownerPrincipalId: brain.ownerPrincipalId,
     authorPrincipalId: brain.ownerPrincipalId, kind: 'semantic', classification: 'private', verification: { status: 'unverified' },
     document: doc, lineage: [evidence], contentRef: evidence, recordedAt: early, freshUntil: future, expiresAt: future,
     retentionPolicyId: 'fixture-retention', denyWatermark: 0 };
   await sql.query('INSERT INTO v2.brains (scope_id,brain_id,owner_id,key_id,body) VALUES ($1,$2,$3,$4,$5)',
     [...prefix, brain.ownerPrincipalId, brain.keyId, brain]);
-  await sql.query('INSERT INTO v2.sources VALUES ($1,$2,$3,$4,1,$5)', [...prefix, 'source', 'rev-1', source]);
+  await sql.query('INSERT INTO v2.sources VALUES ($1,$2,$3,$4,1,$5)', [...prefix, sourceId, 'rev-1', source]);
   await sql.query(`INSERT INTO v2.documents
     (scope_id,brain_id,document_id,source_id,source_revision,source_acl_revision,acl_revision,expires_at,body,document_revision)
     VALUES ($1,$2,$3,$4,$5,1,1,$6,$7,1)`,
-    [...prefix, 'document', 'source', 'rev-1', future, doc]);
+    [...prefix, documentId, sourceId, 'rev-1', future, doc]);
   for (const reader of [owner, ...readers]) {
     const key = [scopeKey(reader.principal.scope), reader.principal.subject.principalId, reader.principal.subject.actorId];
-    await sql.query("INSERT INTO v2.source_acl VALUES ($1,$2,'source',$3,$4,$5,1,true)", [...prefix, ...key]);
-    await sql.query("INSERT INTO v2.document_acl VALUES ($1,$2,'document',$3,$4,$5,1,true)", [...prefix, ...key]);
+    await sql.query('INSERT INTO v2.source_acl VALUES ($1,$2,$3,$4,$5,$6,1,true)', [...prefix, sourceId, ...key]);
+    await sql.query('INSERT INTO v2.document_acl VALUES ($1,$2,$3,$4,$5,$6,1,true)', [...prefix, documentId, ...key]);
   }
-  await sql.query("INSERT INTO v2.memory_identities(scope_id,brain_id,memory_id) VALUES ($1,$2,'memory')", prefix);
+  await sql.query('INSERT INTO v2.memory_identities(scope_id,brain_id,memory_id) VALUES ($1,$2,$3)', [...prefix, memoryId]);
   await sql.query(`INSERT INTO v2.memory_versions
     (scope_id,brain_id,memory_id,revision,document_id,expires_at,tombstoned,body,document_revision)
-    VALUES ($1,$2,'memory',1,'document',$3,false,$4,1)`, [...prefix, future, memory]);
-  await sql.query(`INSERT INTO v2.chunks VALUES ($1,$2,'document',1,$3,0,$3,to_tsvector('simple','fixture'),'[1,0]')`,
-    [...prefix, doc.digest]);
+    VALUES ($1,$2,$3,1,$4,$5,false,$6,1)`, [...prefix, memoryId, documentId, future, memory]);
+  await sql.query(`INSERT INTO v2.chunks VALUES ($1,$2,$3,1,$4,0,$4,to_tsvector('simple','fixture'),'[1,0]')`,
+    [...prefix, documentId, doc.digest]);
   await sql.query("INSERT INTO v2.artifacts VALUES ($1,$2,'artifact',1,$3,$4,$5)",
     [...prefix, evidence.digest, await encryption.seal(brain.keyId, bytes, { scope: brain.scope, brainId: brain.brainId, reference: evidence }), brain.keyId]);
-  await sql.query("INSERT INTO v2.artifact_documents VALUES ($1,$2,'artifact',1,$1,$2,'document','rev-1',$3,1)",
-    [...prefix, doc.digest]);
+  await sql.query("INSERT INTO v2.artifact_documents VALUES ($1,$2,'artifact',1,$1,$2,$3,'rev-1',$4,1)",
+    [...prefix, documentId, doc.digest]);
 }
 
 async function seed(admin: ConnectionPool) {
@@ -2172,13 +2173,18 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const owner = contexts.company;
     const recipient = contexts.gogo;
     const brainId = 'purpose-isolation';
+    const keyId = 'purpose-isolation-key';
+    const documentId = 'purpose-isolation-document';
     const purposes = ['isolation-revoked', 'isolation-surviving'] as const;
-    const resource = { scope: organization, kind: 'document', resourceId: 'document' } as const;
+    const resource = { scope: organization, kind: 'document', resourceId: documentId } as const;
+    fixtureKeys.set(keyId, randomBytes(32));
     await provision(pool(), async sql => {
       await sql.query(`UPDATE v2.memberships SET purposes=purposes || $4::v2.id[]
         WHERE (scope_id,principal_id,actor_id)=($1,$2,$3)`, [scopeKey(gogo), principals.gogo.principalId, principals.gogo.actorId, purposes]);
       await seedBrain(sql, { version: 1, kind: 'company', scope: organization, brainId,
-        ownerPrincipalId: principals.company.principalId, keyId: 'company-key' }, owner, [recipient]);
+        ownerPrincipalId: principals.company.principalId, keyId }, owner, [recipient], {
+        sourceId: 'purpose-isolation-source', documentId, memoryId: 'purpose-isolation-memory',
+      });
       for (const purpose of purposes) {
         await storeGrant(sql, direct(purpose, owner, recipient, {
           version: 1, capabilityId: 'isolation-export', action: 'export', purpose, exportAllowed: true, resource,
@@ -2196,11 +2202,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
       return callbacks;
     };
     const [revoked, surviving] = purposes;
-    assert.deepEqual(await deliver(revoked), ['document']);
-    assert.deepEqual(await deliver(surviving), ['document']);
+    assert.deepEqual(await deliver(revoked), [documentId]);
+    assert.deepEqual(await deliver(surviving), [documentId]);
     const recovery = new Recovery(pool('test', 'recovery'), journal);
     await recovery.apply({ kind: 'revoke_grant', scope: organization, targetId: revoked, commandId: 'revoke-isolated-export' });
     assert.deepEqual(await deliver(revoked), []);
-    assert.deepEqual(await deliver(surviving), ['document']);
+    assert.deepEqual(await deliver(surviving), [documentId]);
   });
 });

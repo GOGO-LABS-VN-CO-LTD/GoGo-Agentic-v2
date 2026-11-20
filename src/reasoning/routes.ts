@@ -9,11 +9,19 @@ export const CLI_ROUTES = {
   synthesis: { provider: 'codex', model: 'gpt-6.2-astra', family: 'gpt', ledger: 'codex_cli' },
 } as const satisfies Record<Role, { provider: 'codex' | 'claude'; model: string; family: string; ledger: string }>;
 
+export const openRouterSampling = z.strictObject({ temperature: z.number().optional() });
+export interface OpenRouterRoute {
+  readonly model: string;
+  readonly sampling?: z.infer<typeof openRouterSampling>;
+}
+
 export const ROUTES = {
   ...CLI_ROUTES,
   investigator: { provider: 'openrouter', model: 'openai/gpt-6.2-sol', family: 'gpt', ledger: 'api' },
   synthesis: { provider: 'openrouter', model: 'openai/gpt-6.2-astra', family: 'gpt', ledger: 'api' },
-} as const;
+} as const satisfies Record<Role, typeof CLI_ROUTES[Role] | (OpenRouterRoute & {
+  provider: 'openrouter'; family: string; ledger: 'api';
+})>;
 
 export type ReasoningProvider = typeof ROUTES[Role]['provider'];
 

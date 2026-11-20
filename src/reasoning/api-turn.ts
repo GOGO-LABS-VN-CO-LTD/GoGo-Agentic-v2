@@ -3,6 +3,7 @@ import { CliReceipt, launchFailure, type LaunchFailure } from '../contracts/cli.
 import { id } from '../contracts/scope.ts';
 import { openRouterFamily } from '../planning/benchmark-corpus.ts';
 import { reasoningApiReserveMicros } from '../persistence/benchmark.ts';
+import { openRouterRequestBody } from './openrouter-request.ts';
 import { lost } from './receipt.ts';
 import { MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, ROUTES } from './routes.ts';
 
@@ -62,13 +63,10 @@ export function openRouterTurn(key: string, fetcher: typeof fetch = fetch): ApiT
       response = await fetcher(openRouterEndpoint, {
         method: 'POST', redirect: 'error', signal,
         headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: route.model, max_tokens: maxTokens, stream: false,
-          usage: { include: true },
-          provider: { only: ['openai'], allow_fallbacks: false, require_parameters: true, max_price: maxPrice },
-          response_format: { type: 'json_object' },
+        body: JSON.stringify(openRouterRequestBody(route, {
+          maxTokens, maxPrice, provider: 'openai', includeUsage: true,
           messages: [{ role: 'user', content: prompt }],
-        }),
+        })),
       });
     } catch { return failed('read'); }
     httpStatus = response.status || null;

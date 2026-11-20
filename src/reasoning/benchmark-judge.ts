@@ -13,8 +13,9 @@ import type { ResolvePlanDigests } from '../persistence/commands.ts';
 import type { ConnectionBroker } from '../persistence/postgres.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import type { DeferReason } from '../planning/critique-ledger.ts';
-import { MAX_PROMPT_BYTES } from './routes.ts';
+import { MAX_PROMPT_BYTES, openRouterSampling } from './routes.ts';
 import { openRouterChoice, openRouterEndpoint as endpoint, openRouterReply, providerReceipt } from './api-turn.ts';
+import { openRouterRequestBody } from './openrouter-request.ts';
 import { lost, settlement } from './receipt.ts';
 
 const purpose = 'benchmark-judge';
@@ -27,7 +28,7 @@ export const judgeInstruction = 'Evaluate the two anonymized candidates independ
   + 'Return only JSON with keys first and second, each containing coverage, dependencyPrecision, feasibility, grounding, '
   + 'clarification, decisionQuality, approvalCorrectness and replanImpact as numeric rubric scores.';
 export const openRouterPin = z.strictObject({ provider: id, certifiedContextTokens: z.int().positive().max(providerContextLimit),
-  pricingReceipt: z.string().regex(/^[0-9a-f]{64}$/) });
+  pricingReceipt: z.string().regex(/^[0-9a-f]{64}$/), sampling: openRouterSampling.optional() });
 export type OpenRouterPin = z.infer<typeof openRouterPin>;
 export const judgeTransportDigest = (pin: OpenRouterPin) =>
   canonicalDigest({ endpoint, pin: openRouterPin.parse(pin), deadlineMs, maxTokens, pricing, requestVersion: 2, responseVersion: 1 });
@@ -107,12 +108,12 @@ export function openRouterJudge(authority: JudgeAuthority, freeze: Pick<FreezeMa
         const response = await fetcher(endpoint, {
           method: 'POST', redirect: 'error', signal: AbortSignal.any([signal, deadline]),
           headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            model: invocation.requested.model, max_tokens: maxTokens, stream: false,
-            provider: { only: [pin.provider], allow_fallbacks: false, require_parameters: true, max_price: pricing },
-            response_format: { type: 'json_object' },
+          body: JSON.stringify(openRouterRequestBody({
+            model: invocation.requested.model, ...(pin.sampling && { sampling: pin.sampling }),
+          }, {
+            maxTokens, maxPrice: pricing, provider: pin.provider,
             messages: [{ role: 'system', content: judgeInstruction }, { role: 'user', content }],
-          }),
+          })),
         });
         if (!response.ok) return { kind: 'response_lost' };
         const parsed = reply.safeParse(await response.json());

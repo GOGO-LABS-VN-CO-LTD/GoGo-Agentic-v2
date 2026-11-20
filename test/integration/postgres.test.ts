@@ -2180,6 +2180,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const stringRevision = { ...debt.authorization, revision: String(grant.revision) };
       await assert.rejects(call({ ...debt, authorization: stringRevision }, ownerGrant), /current_owner_required/);
       await assert.rejects(call({ ...debt, authorization: stringRevision }, { ...ownerGrant, ...stringRevision }), /current_owner_required/);
+      await assert.rejects(call({ ...debt, authorization: { ...debt.authorization, extra: true } }, ownerGrant), /current_owner_required/);
+      await assert.rejects(call({ ...debt, actor: { ...debt.actor, extra: true } }, ownerGrant), /current_owner_required/);
       const wrongCapability = direct('g3p-r01-other-approval', contexts.gogo, contexts.gogo, {
         ...grant.capability, capabilityId: draft.approvalCapabilityId + '-other',
       });
@@ -2187,8 +2189,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await assert.rejects(call({ ...debt, authorization: { grantId: wrongCapability.grantId,
         revision: wrongCapability.revision, revokeEpoch: wrongCapability.revokeEpoch } }, asJson(wrongCapability)), /current_owner_required/);
       assert.equal((await counts(target.goalId)).entries, 2);
-      await call(choice('owner_debt', 'g3p-bound', 'g3p-ok'), asJson(grant));
+      const valid = choice('owner_debt', 'g3p-bound', 'g3p-ok');
+      await call(valid, asJson(grant));
       assert.equal((await counts(target.goalId)).entries, 3);
+      const records = await ledger.read(contexts.gogo, draft);
+      assert.deepEqual(records.find(({ entry }) => entry.kind === 'owner_debt'), { planDigest: planDigest(draft), entry: valid });
     });
 
     await t2.test('R01-f concurrent Owner decisions on one finding: both wait on the Goal lock, exactly one is recorded', async () => {

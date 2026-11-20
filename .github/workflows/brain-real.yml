@@ -1,35 +1,202 @@
 name: brain-real
 
 on:
+  schedule:
+    - cron: '15 21 * * *'
   workflow_dispatch:
     inputs:
       candidate_sha:
-        description: Full commit SHA of the Compose candidate
+        description: Full commit SHA of the reviewed candidate
         required: true
         type: string
+      operation:
+        description: Validate Compose, run the real suite, or clean up the test project
+        required: true
+        default: validate
+        type: choice
+        options: [validate, real, cleanup]
 
 permissions:
   contents: read
 
+concurrency:
+  group: brain-real
+  cancel-in-progress: false
+
 jobs:
-  validate:
-    # The default-branch file must exist before GitHub can allowlist this workflow.
-    # This registration step has no path to the Mac mini.
+  preflight:
+    if: github.event_name == 'workflow_dispatch' || vars.BRAIN_REAL_GATE0 == 'approved'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      operation: ${{ steps.candidate.outputs.operation }}
+      sha: ${{ steps.candidate.outputs.sha }}
+      attempt: ${{ steps.candidate.outputs.attempt }}
+      job_minutes: ${{ steps.budget.outputs.job_minutes }}
+      driver_minutes: ${{ steps.budget.outputs.driver_minutes }}
     steps:
-      - name: Validate the candidate SHA
+      - name: Select immutable candidate and verify the control ref
+        id: candidate
         env:
-          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          DISPATCH_SHA: ${{ inputs.candidate_sha }}
+          REQUESTED_OPERATION: ${{ inputs.operation }}
+          REF_PROTECTED: ${{ github.ref_protected }}
         run: |
-          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Provide a full commit SHA."; exit 1; }
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            operation=real
+            candidate="$GITHUB_SHA"
+          else
+            operation="$REQUESTED_OPERATION"
+            candidate="$DISPATCH_SHA"
+          fi
+          [[ "$candidate" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Provide a full candidate SHA."; exit 1; }
+          case "$operation" in validate|real|cleanup) ;; *) exit 1;; esac
+          if [[ "$operation" != validate && ("$GITHUB_REF" != refs/heads/develop || "$REF_PROTECTED" != true) ]]; then
+            echo 'BLOCKED: Real and cleanup operations require the protected develop workflow.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          printf 'operation=%s\nsha=%s\nattempt=%s\n' "$operation" "$candidate" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.candidate_sha }}
+          ref: ${{ github.sha }}
+          path: control
           persist-credentials: false
-      - name: Validate the candidate Compose configuration
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.candidate.outputs.sha }}
+          path: candidate
+          persist-credentials: false
+      - name: Verify checkout and validate candidate Compose project
         env:
-          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
         run: |
-          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
-          docker compose -f deploy/cognee/compose.yml config --quiet
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE_SHA"
+          docker compose -f candidate/deploy/cognee/compose.yml config --quiet
+      - name: Require Gate 0 approval and an available driver
+        if: steps.candidate.outputs.operation != 'validate'
+        env:
+          GATE0: ${{ vars.BRAIN_REAL_GATE0 }}
+        run: |
+          if [[ "$GATE0" != approved || ! -f candidate/deploy/cognee/run-real.sh || -L candidate/deploy/cognee/run-real.sh ]]; then
+            echo 'BLOCKED: Gate 0 approval or the real test driver is missing.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - name: Allocate remaining Mac mini time for the ICT day
+        id: budget
+        if: steps.candidate.outputs.operation != 'validate'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 control/deploy/cognee/daily-budget.py
+
+  brain-real:
+    needs: preflight
+    if: >-
+      github.ref == 'refs/heads/develop' && github.ref_protected &&
+      needs.preflight.outputs.attempt == github.run_attempt &&
+      (needs.preflight.outputs.operation == 'real' || needs.preflight.outputs.operation == 'cleanup')
+    runs-on:
+      group: brain-real
+      labels: [self-hosted, macOS, ARM64]
+    timeout-minutes: ${{ fromJSON(needs.preflight.outputs.job_minutes || '3') }}
+    steps:
+      - uses: actions/checkout@v4
+        id: control
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: needs.preflight.outputs.operation == 'real'
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          path: candidate
+          persist-credentials: false
+      - name: Prepare fresh evidence paths
+        id: evidence
+        if: needs.preflight.outputs.operation == 'real'
+        run: |
+          raw=$(mktemp -d "$RUNNER_TEMP/brain-raw-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.XXXXXX")
+          printf 'raw=%s\n' "$raw" >> "$GITHUB_OUTPUT"
+      - name: Run the reviewed candidate against pinned Cognee
+        id: suite
+        if: needs.preflight.outputs.operation == 'real'
+        timeout-minutes: ${{ fromJSON(needs.preflight.outputs.driver_minutes || '1') }}
+        env:
+          BRAIN_REAL_CANDIDATE_SHA: ${{ needs.preflight.outputs.sha }}
+          BRAIN_REAL_EVIDENCE_DIR: ${{ steps.evidence.outputs.raw }}
+          BRAIN_REAL_COMPOSE: ${{ github.workspace }}/control/deploy/cognee/compose.yml
+        working-directory: candidate
+        run: |
+          test "$(git rev-parse HEAD)" = "$BRAIN_REAL_CANDIDATE_SHA"
+          bash deploy/cognee/run-real.sh
+      - name: Remove the Cognee test project and its disposable data
+        if: always() && steps.control.outcome == 'success'
+        run: docker compose -f control/deploy/cognee/compose.yml down --volumes --timeout 10
+      - name: Stage designated redacted evidence files
+        id: collect
+        if: always() && steps.evidence.outcome == 'success'
+        env:
+          RAW: ${{ steps.evidence.outputs.raw }}
+          SUITE_OUTCOME: ${{ steps.suite.outcome }}
+        shell: python3 {0}
+        run: |
+          import errno
+          import os
+          import shutil
+          import stat
+          import tempfile
+
+          names = ("tap.log", "stats.jsonl", "cognee-redacted.log", "auth-posture.txt", "pin.json", "rebuild-time.json")
+          directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+          publish = tempfile.mkdtemp(prefix="brain-export-", dir=os.environ["RUNNER_TEMP"])
+          dest = os.open(publish, directory_flags)
+          raw = os.open(os.environ["RAW"], directory_flags)
+          staged = {}
+          for name in names:
+              try:
+                  info = os.stat(name, dir_fd=raw, follow_symlinks=False)
+                  if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size:
+                      continue
+                  fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=raw)
+              except FileNotFoundError:
+                  continue
+              except OSError as exc:
+                  if exc.errno == errno.ELOOP:
+                      continue
+                  raise
+              if not os.path.samestat(info, os.fstat(fd)):
+                  os.close(fd)
+                  raise SystemExit("::error::Evidence source changed during collection.")
+              with os.fdopen(fd, "rb") as source:
+                  flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                  with os.fdopen(os.open(name, flags, 0o600, dir_fd=dest), "wb") as target:
+                      shutil.copyfileobj(source, target)
+                      target.flush()
+                      staged[name] = os.fstat(target.fileno())
+
+          if not os.path.samestat(os.fstat(dest), os.lstat(publish)) or set(os.listdir(dest)) != staged.keys():
+              raise SystemExit("::error::Unexpected evidence export contents.")
+          for name, copied in staged.items():
+              info = os.stat(name, dir_fd=dest, follow_symlinks=False)
+              if not os.path.samestat(info, copied) or info.st_ctime_ns != copied.st_ctime_ns or not info.st_size:
+                  raise SystemExit("::error::Invalid staged evidence file.")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"export={publish}", file=output)
+          if os.environ["SUITE_OUTCOME"] == "success" and staged.keys() != set(names):
+              raise SystemExit("::error::Real suite succeeded without the required evidence.")
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.collect.outputs.export != ''
+        with:
+          name: brain-real-${{ needs.preflight.outputs.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.collect.outputs.export }}/tap.log
+            ${{ steps.collect.outputs.export }}/stats.jsonl
+            ${{ steps.collect.outputs.export }}/cognee-redacted.log
+            ${{ steps.collect.outputs.export }}/auth-posture.txt
+            ${{ steps.collect.outputs.export }}/pin.json
+            ${{ steps.collect.outputs.export }}/rebuild-time.json
+          if-no-files-found: ${{ steps.suite.outcome == 'success' && 'error' || 'ignore' }}
+          retention-days: 14

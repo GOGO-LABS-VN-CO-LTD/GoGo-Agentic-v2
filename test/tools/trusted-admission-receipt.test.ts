@@ -89,6 +89,16 @@ function fixture(scope: Context['binding']['scope'] = 'full', policy = policySch
 
 type Fixture = ReturnType<typeof fixture>;
 
+function retainEvidenceJobs(f: Fixture, slots: readonly string[]) {
+  f.result.proofs = f.result.proofs.filter(proof => slots.includes(proof.slot));
+  const jobs = f.jobs.filter(job => f.result.proofs.some(proof => proof.jobId === job.id));
+  const page = f.evidence.jobPages[0];
+  assert.ok(page);
+  page.jobs = jobs;
+  page.totalCount = jobs.length;
+  f.repackResult();
+}
+
 async function legacyLookup(f: Fixture, shard?: string): Promise<number | null> {
   const candidate = f.context.binding.candidateSha;
   const gate = integrationShards.find(entry => entry.name === shard)?.gate ?? 'Verify and build V2';
@@ -194,16 +204,56 @@ void test('C4 binds the current PR target/base, candidate, policy, roster and bo
   }
 });
 
-void test('M1 rejects a successful v2 and one of the four integration shards', async t => {
+void test('TA1-F-01 reviewed policy matches the integration shard registry', () => {
+  const gates = fixture().context.policy.roster.filter(gate => gate.kind === 'tap');
+  assert.deepEqual(gates.map(({ slot }) => slot), integrationShards.map(({ name }) => name));
+  for (const shard of integrationShards) {
+    if (shard.kind !== 'temporal') continue;
+    assert.deepEqual(gates.find(({ slot }) => slot === shard.name), {
+      slot: shard.name, kind: 'tap', script: shard.script, title: shard.title, minimum: shard.minimum,
+    });
+  }
+});
+
+void test('TA1-F-01 rejects a full run missing only the Brain shard', t => {
   const f = fixture();
-  f.result.proofs.splice(2);
-  f.jobs.splice(2);
-  const page = f.evidence.jobPages[0];
-  assert.ok(page);
-  page.jobs = f.jobs;
-  page.totalCount = f.jobs.length;
-  f.repackResult();
-  await expectDenied(t, f, /roster size/, 'integration-postgres');
+  const successfulSlots = ['v2', ...integrationShards.filter(({ name }) => name !== 'integration-temporal-brain').map(({ name }) => name)];
+  retainEvidenceJobs(f, successfulSlots);
+  assert.deepEqual(f.result.proofs.map(({ slot }) => slot), successfulSlots);
+  t.diagnostic(`successfulSlots=${successfulSlots.join(',')}`);
+  assert.throws(() => verifyReceipt(f.context, f.evidence), /roster size/);
+});
+
+void test('TA1-F-04 rejects a one-shard matrix accepted by the legacy integration aggregate', t => {
+  const f = fixture();
+  const matrix = integrationShards.filter(shard => shard.kind === 'postgres');
+  assert.equal(matrix.length, 1);
+  const slots = matrix.map(({ name }) => name);
+  retainEvidenceJobs(f, ['v2', ...slots]);
+  const jobs = f.evidence.jobPages.flatMap(page => page.jobs);
+  assert.equal(jobs.length, 2);
+  const integrationResult = slots.every(slot => {
+    const proof = f.result.proofs.find(proof => proof.slot === slot);
+    const job = jobs.find(({ id }) => id === proof?.jobId);
+    return job?.status === 'completed' && job.conclusion === 'success';
+  }) ? 'success' : 'failure';
+  assert.equal(integrationResult, 'success');
+
+  // Replay the Verify integration result step from ci.yml on develop (41dcfa7).
+  const condition = '[[ "$INTEGRATION_RESULT" == success ||\n' +
+    '   ( "$INTEGRATION_RESULT" == skipped && "$SKIPPED_BY_SCOPE" == true ) ]]';
+  const legacy = spawnSync('bash', ['-c', condition], {
+    env: { ...process.env, INTEGRATION_RESULT: integrationResult, SKIPPED_BY_SCOPE: 'false' }, encoding: 'utf8',
+  });
+  assert.ifError(legacy.error);
+  t.diagnostic(`jobs=${hash(JSON.stringify(jobs))} matrix=${slots.join(',')} aggregateResult=${integrationResult} legacyStatus=${legacy.status}`);
+  if (baseline) {
+    assert.notEqual(legacy.status, 0, 'The legacy integration aggregate should reject an incomplete matrix');
+    return;
+  }
+  assert.equal(legacy.status, 0, legacy.stderr);
+  assert.throws(() => verifyReceipt(f.context, f.evidence), /roster size/);
+  t.diagnostic('verifyReceipt rejected the same job evidence for roster size');
 });
 
 void test('M1 rejects missing v2, duplicate slot or job, extra slot, cancellation and mixed attempts', () => {
@@ -233,7 +283,7 @@ void test('M1 pagination verifies all pages and rejects missing final pages or d
       title: 'Fixture suite', minimum: 1 });
   }
   const f = fixture('full', policy);
-  assert.equal(verifyReceipt(f.context, f.evidence).verifiedJobs.length, 103);
+  assert.equal(verifyReceipt(f.context, f.evidence).verifiedJobs.length, policy.roster.length);
   const [first, second] = f.evidence.jobPages;
   assert.ok(first && second);
   assert.throws(() => verifyReceipt(f.context, { ...f.evidence, jobPages: [first] }), /pagination/);
@@ -282,11 +332,14 @@ void test('M2 requires the assigned job and step, actual execution, correct suit
   }
 });
 
-void test('M2 accepts distinct job IDs on a fully rerun attempt, or the exact reduced roster', () => {
+void test('TA1-F-01 full runs require v2 plus all five shards, with reduced rosters for v2 and none', () => {
   const f = fixture();
-  assert.deepEqual(verifyReceipt(f.context, f.evidence).verifiedJobs.map(({ slot }) => slot),
-    ['v2', 'integration-postgres', 'integration-temporal-lifecycle', 'integration-temporal-workflow', 'integration-launcher']);
-  assert.equal(new Set(verifyReceipt(f.context, f.evidence).verifiedJobs.map(({ jobId }) => jobId)).size, 5);
+  const { verifiedJobs } = verifyReceipt(f.context, f.evidence);
+  assert.deepEqual(verifiedJobs.map(({ slot }) => slot), [
+    'v2', 'integration-postgres', 'integration-temporal-lifecycle', 'integration-temporal-workflow',
+    'integration-temporal-brain', 'integration-launcher',
+  ]);
+  assert.equal(new Set(verifiedJobs.map(({ jobId }) => jobId)).size, 6);
   for (const [scope, expected] of [['v2', ['v2']], ['none', []]] as const) {
     const reduced = fixture(scope);
     assert.deepEqual(verifyReceipt(reduced.context, reduced.evidence).verifiedJobs.map(({ slot }) => slot), expected);

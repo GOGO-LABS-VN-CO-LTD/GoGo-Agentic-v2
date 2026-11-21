@@ -2,10 +2,9 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { classify } from '../../tools/ci-scope.ts';
 import { hash, policyPath } from '../../tools/trusted-admission/contract.ts';
 import { inspect, parseTree, verifiedChanges } from '../../tools/trusted-admission/inspect.ts';
 
@@ -53,27 +52,51 @@ void test('C3 protected diff finds runtime and policy paths after the first 300'
   const candidate = snapshot('Candidate', base);
   const { evaluation, changedPaths: fullPaths, policyPaths } = inspect(dir, 'develop', base, candidate, base);
   assert.deepEqual(fullPaths.slice(0, 300), docs);
-  const observed = baseline
-    ? { full: classify(fullPaths.slice(0, 300), path => docs.includes(path)).integration, policyPaths: [] }
-    : { full: evaluation.scope === 'full', policyPaths };
-  t.diagnostic(`fixture=${hash(JSON.stringify(fullPaths))} candidate=${candidate} paths=${fullPaths.length} observed=${JSON.stringify(observed)}`);
-  assert.deepEqual(observed, { full: true, policyPaths: ['tools/z-verifier.ts'] });
+  assert.equal(evaluation.scope, 'full');
+  assert.deepEqual(policyPaths, ['tools/z-verifier.ts']);
   assert.equal(evaluation.policyChanged, true);
 });
 
-void test('C3 rejects a diff cut at a valid record boundary', t => {
-  const { git, write, snapshot } = newRepo(t);
+void test('TA1-F-03 rejects a whole-record omission accepted by the legacy CI scope CLI', t => {
+  const { dir, git, write, snapshot } = newRepo(t);
   write('docs/adr/note.md', 'Old text\n');
   const base = snapshot('Base');
   write('docs/adr/note.md', 'New text\n');
   write('tools/z-verifier.ts', 'export {};\n');
   const candidate = snapshot('Candidate', base);
-  const raw = git('diff-tree', '-r', '--raw', '--no-abbrev', '--no-commit-id', '-z', '--no-renames', base, candidate);
+  const raw = git('diff', '--raw', '--no-abbrev', '-z', '--no-renames', '--no-ext-diff', '--ignore-submodules=none',
+    `${base}...${candidate}`, '--');
   const firstRecord = raw.subarray(0, raw.indexOf(0, raw.indexOf(0) + 1) + 1);
   const baseTree = parseTree(git('ls-tree', '-r', '-z', base));
   const headTree = parseTree(git('ls-tree', '-r', '-z', candidate));
-  assert.equal(verifiedChanges(raw, baseTree, headTree).length, 2);
+  assert.deepEqual(verifiedChanges(raw, baseTree, headTree).map(({ path }) => path),
+    ['docs/adr/note.md', 'tools/z-verifier.ts']);
+
+  // Override only the raw diff response. The legacy CLI still parses it and reads the real blobs.
+  const rawFile = join(dir, 'partial-diff');
+  write('partial-diff', firstRecord);
+  const bin = join(dir, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'git'), '#!/bin/sh\nif [ "$1" = diff ]; then exec cat "$TA_DIFF_FILE"; fi\nPATH="$TA_GIT_PATH" exec git "$@"\n',
+    { mode: 0o755 });
+  const path = process.env.PATH ?? '/usr/bin:/bin';
+  const legacyScope = (gitPath: string) => spawnSync(process.execPath, [
+    '--import', import.meta.resolve('tsx'), join(root, 'tools/ci-scope.ts'), base, candidate,
+  ], { cwd: dir, env: { ...process.env, PATH: gitPath, TA_DIFF_FILE: rawFile, TA_GIT_PATH: path, GITHUB_OUTPUT: '' }, encoding: 'utf8' });
+  const complete = legacyScope(path);
+  assert.equal(complete.status, 0, complete.stderr);
+  assert.equal(complete.stdout, 'v2=true\nintegration=true\n');
+  const partial = legacyScope(`${bin}${delimiter}${path}`);
+  assert.ifError(partial.error);
+  t.diagnostic(`rawDiff=${hash(firstRecord)} bytes=${firstRecord.length}/${raw.length} legacyStatus=${partial.status} legacyScope=${JSON.stringify(partial.stdout)}`);
+  if (baseline) {
+    assert.notEqual(partial.status, 0, 'The legacy CI scope CLI should reject an incomplete raw diff');
+    return;
+  }
+  assert.equal(partial.status, 0, partial.stderr);
+  assert.equal(partial.stdout, 'v2=false\nintegration=false\n');
   assert.throws(() => verifiedChanges(firstRecord, baseTree, headTree), /incomplete/);
+  t.diagnostic('verifiedChanges rejected the same raw diff as incomplete');
   assert.throws(() => verifiedChanges(raw.subarray(0, -1), baseTree, headTree), /Truncated/);
 });
 
@@ -171,18 +194,39 @@ void test('policy digest covers mode, action pins and roster data from the prote
   const pin = snapshot('Updated action pin', base);
   assert.notEqual(inspect(dir, 'develop', base, pin, base).evaluation.proposedDigest, original);
   const nextPolicy = modeResult.policy;
-  nextPolicy.roster.push({ slot: 'integration-temporal-brain', kind: 'tap', script: 'test:brain:it',
-    title: 'Brain integration fixture', minimum: 1 });
+  const activeRosterSize = nextPolicy.roster.length;
+  nextPolicy.roster.push({ slot: 'integration-fixture', kind: 'tap', script: 'test:fixture:it',
+    title: 'Additional integration fixture', minimum: 1 });
   write(policyPath, JSON.stringify(nextPolicy));
   const proposed = snapshot('Proposed roster', pin);
   const shadow = inspect(dir, 'develop', base, proposed, base);
-  assert.equal(shadow.policy.roster.length, 5);
+  assert.equal(shadow.policy.roster.length, activeRosterSize);
   assert.equal(shadow.evaluation.policyChanged, true);
   assert.notEqual(shadow.evaluation.proposedDigest, original);
   const active = inspect(dir, 'develop', proposed, proposed, proposed);
-  assert.equal(active.policy.roster.length, 6);
+  assert.equal(active.policy.roster.length, activeRosterSize + 1);
   assert.notEqual(active.evaluation.rosterDigest, shadow.evaluation.rosterDigest);
 });
+
+// The Brain shard uses the scripted provider through the Activity fixture.
+for (const path of ['test/brain/activity-fixture.ts', 'test/brain/reasoning-harness.ts', 'test/brain/scripted.ts']) {
+  void test(`TA1-F-02 binds the Brain shard oracle ${path} to the policy digest`, t => {
+    const { dir, write, snapshot } = newRepo(t);
+    const content = readFileSync(join(root, path), 'utf8');
+    write(path, content);
+    const base = snapshot('Protected target');
+    write(path, `${content}\n// Changed oracle\n`);
+    const candidate = snapshot('Changed oracle', base);
+    const { evaluation, changedPaths, policyPaths } = inspect(dir, 'develop', base, candidate, base);
+    assert.deepEqual(changedPaths, [path]);
+    assert.equal(evaluation.scope, 'full');
+    assert.equal(evaluation.targetDigest, evaluation.policyDigest);
+    t.diagnostic(`policyChanged=${evaluation.policyChanged} targetDigest=${evaluation.targetDigest} proposedDigest=${evaluation.proposedDigest}`);
+    assert.equal(evaluation.policyChanged, true);
+    assert.notEqual(evaluation.proposedDigest, evaluation.targetDigest);
+    assert.deepEqual(policyPaths, [path]);
+  });
+}
 
 void test('inspect CLI emits JSON for a local Git repository and exits nonzero on invalid input', t => {
   const { dir, snapshot } = newRepo(t);

@@ -89,6 +89,8 @@ function isPolicyPath(path: string): boolean {
     /^(?:docs\/)?CODEOWNERS$/.test(path) ||
     /^docs\/(?:ac-register\.(?:json|md)|v1-delta-register\.md)$/.test(path) ||
     /^(?:package(?:-lock)?\.json|\.nvmrc|\.dockerignore|eslint\.config\.ts|test\/(?:guards\.test|contracts\/fixtures|reasoning\/(?:codex-sample|stub-agent))\.ts)$/.test(path) ||
+    // test/temporal/brain.test.ts imports these oracles through the Activity and reasoning fixtures.
+    /^test\/brain\/(?:activity-fixture|reasoning-harness|scripted)\.ts$/.test(path) ||
     /(?:^|\/)(?:tsconfig[^/]*\.json|Dockerfile(?:\.[^/]+)?|[^/]+\.Dockerfile(?:\.dockerignore)?)$/i.test(path);
 }
 

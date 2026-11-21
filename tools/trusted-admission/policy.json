@@ -25,6 +25,13 @@
       "minimum": 15
     },
     {
+      "slot": "integration-temporal-brain",
+      "kind": "tap",
+      "script": "test:temporal-brain:it",
+      "title": "F-04 Brain reauthorization through Temporal on the pinned server",
+      "minimum": 1
+    },
+    {
       "slot": "integration-launcher",
       "kind": "tap",
       "script": "test:launcher:it",

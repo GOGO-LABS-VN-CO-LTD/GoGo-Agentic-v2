@@ -4,7 +4,7 @@ import { POLL_MS, RECOVERY_POLL_MS, REDRIVE_SIGNAL, reduce, shouldRollover, term
 import type { Anchor, BlockReason, ControlActivities, Incident, InvocationBudget, Operation, Recovery, RecoveryActivities,
   RecoveryFailure, RecoveryProgress, Snapshot, Turn } from './protocol.ts';
 import { nextInvocationFailure, transitionRetry, workflowFailure } from './retry.ts';
-import type { goalWorkflow } from './goal.ts';
+import type { GoalStart } from './goal-driver.ts';
 import { activityDefaults } from './timing.ts';
 import type { WorkflowTestTiming } from './timing.ts';
 
@@ -37,7 +37,7 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
   const pollMs = testTiming?.pollMs ?? POLL_MS;
   const recoveryProbeMs = testTiming?.recoveryProbeMs ?? RECOVERY_POLL_MS;
   const control = proxyActivities<ControlActivities & RecoveryActivities>({
-    ...activityDefaults.control, retry: { ...activityDefaults.control.retry, ...testTiming?.controlRetry },
+    ...activityDefaults.control, ...testTiming?.control, retry: { ...activityDefaults.control.retry, ...testTiming?.controlRetry },
   });
   const reasoning = proxyActivities<RecoveryActivities>({
     taskQueue: state.reasoningQueue, ...activityDefaults.reasoning, ...testTiming?.reasoning,
@@ -122,7 +122,7 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
     const { continueAsNewSuggested, historyLength, historySize } = workflowInfo();
     return continueAsNewSuggested || shouldRollover(historyLength, historySize, testTiming?.rolloverEvents);
   };
-  const continueRun = () => continueAsNew<typeof goalWorkflow>({
+  const continueRun = () => continueAsNew<(start: GoalStart & { testTiming?: WorkflowTestTiming }) => Promise<void>>({
     goal: state.goal, reasoningQueue: state.reasoningQueue, continuation: state, ...(testTiming && { testTiming }),
   });
   const newTurn = (trigger: Turn['trigger']) => {

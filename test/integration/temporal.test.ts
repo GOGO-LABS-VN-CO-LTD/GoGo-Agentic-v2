@@ -36,7 +36,8 @@ import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
 import { buildSchemaTools, buildTemporalServer, buildTopologyPostgres, withTopology } from './temporal-topology.ts';
 import type { TemporalTopology } from './temporal-topology.ts';
 import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
-import { fastControlRetry, fastPollMs, fastStickyTimeout } from '../fixtures/temporal-timing.ts';
+import { fastControlRetry, fastPollMs, fastStickyTimeout, fixtureGate, fixtureGateTimeouts, TEST_GOAL_WORKFLOW_TYPE,
+  testWorkflowsPath } from '../fixtures/temporal-timing.ts';
 import { reasoningCrashTiming, reasoningTimeout } from './fixtures/reasoning-timeout.ts';
 
 for (const [name, build] of [
@@ -101,10 +102,12 @@ void test('Temporal 1.32.2 and PostgreSQL durable Goal lifecycle', {
 
 async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool: ConnectionPool) {
   const [{ Client }, { NativeConnection, Runtime, Worker }, { GoalIngress, listParkedGoalWorkflows, workflowDispatchCheck },
-    { createGoalWorker, workflowsPath }] = await Promise.all([
+    { createGoalWorker, goalWorkerOptions, workflowsPath }] = await Promise.all([
     import('@temporalio/client'), import('@temporalio/worker'), import('../../src/temporal/ingress.ts'),
     import('../../src/temporal/worker.ts'),
   ]);
+  const timedControlOptions = (config: Parameters<typeof goalWorkerOptions>[0]) =>
+    ({ ...goalWorkerOptions(config), workflowsPath: testWorkflowsPath });
   const { admin, app } = topology;
   await seedFixture(admin);
   const { broker, commands } = dependencies(pool);
@@ -126,7 +129,14 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
       if (!testTiming || input.workflowType !== WORKFLOW_TYPE) return next(input);
       const [start] = input.options.args;
       assert.ok(start && typeof start === 'object');
-      return next({ ...input, options: { ...input.options, args: [{ ...start, testTiming }] } });
+      return next({ ...input, workflowType: TEST_GOAL_WORKFLOW_TYPE,
+        options: { ...input.options, args: [{ ...start, testTiming }] } });
+    },
+    list(input, next) {
+      // Keep operator listing coverage for both workflow types on the fixture queues.
+      const query = input.query?.replace(`WorkflowType = '${WORKFLOW_TYPE}'`,
+        `WorkflowType IN ('${WORKFLOW_TYPE}', '${TEST_GOAL_WORKFLOW_TYPE}')`);
+      return next(query === undefined ? input : { ...input, query });
     },
   }] } });
   let client = makeClient();
@@ -406,7 +416,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     await worker.wait('ready');
     const connection = await NativeConnection.connect({ address: endpoint.address });
     try {
-      const controls = await Worker.create({ connection, namespace, workflowsPath,
+      const controls = await Worker.create({ connection, namespace, workflowsPath: testWorkflowsPath,
         taskQueue: workflowQueues(environmentId, retryScope).control,
         activities: controlActivities(fixture.order) });
       const testIngress = new GoalIngress(broker, fixture.commands, client, environmentId);
@@ -462,11 +472,11 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
       });
       // Restart only the control queue. The reasoning worker is still offline.
       const deliveries: WorkflowNotice[] = [];
-      const relay = await createGoalWorker({ connection, namespace, environmentId, scope: retryScope,
+      const relay = await Worker.create(timedControlOptions({ connection, namespace, environmentId, scope: retryScope,
         buildId: 'fixture-offline-notice', order: fixture.order, notifyWorkflow: notice => {
           deliveries.push(notice);
           return deliveries.length === 1 ? Promise.reject(new Error('lost Owner ACK')) : Promise.resolve();
-        } });
+        } }));
       await relay.runUntil(async () => {
         const notice = await eventually(st.signal, 'readback notice ACK', async () => {
           const rows = await noticesFor(path);
@@ -539,7 +549,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
         return child;
       })() : Promise.resolve(null));
       try {
-        const controls = await Worker.create({ connection, namespace, workflowsPath, taskQueue: queue.control,
+        const controls = await Worker.create({ connection, namespace, workflowsPath: testWorkflowsPath, taskQueue: queue.control,
           activities: controlActivities(order),
           ...(resumeWithFault && fastStickyTimeout),
         });
@@ -622,11 +632,11 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
             await testIngress.redrive(fixture.ownerContext, path, { incidentId: incident.id, parkGeneration: lookupPark.recovery?.parkGeneration });
           }
         });
-        const relay = await createGoalWorker({ connection, namespace, environmentId, scope: retryScope,
+        const relay = await Worker.create(timedControlOptions({ connection, namespace, environmentId, scope: retryScope,
           buildId: 'r48-recovery-matrix', order, notifyWorkflow: notice => {
             deliveries.push(notice);
             return Promise.resolve();
-          } });
+          } }));
         await relay.runUntil(async () => {
           const notice = await eventually(st.signal, 'control-only delivery ACK', async () =>
             (await noticesFor(path)).find(row => row.delivered_at) ?? null);
@@ -715,14 +725,15 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
   await t.test('R48-03 notice write exhaustion holds an executing Goal and recovers without an incident signal', async st => {
     const fixture = await reasoningFixture(admin, broker, retryBindings, 'fence-storage-recovery', { approved: true });
     const { path } = fixture;
-    setTiming(st, path, { ...fastControlRetry, recoveryProbeMs: 6_000 });
+    setTiming(st, path, { ...fastControlRetry, control: fixtureGateTimeouts, recoveryProbeMs: 1 });
+    const failureCount = 12;
+    const probe = fixtureGate();
     let failPoll = false;
-    let failNotice = true;
     let attempts = 0;
     const record = fixture.commands.recordWorkflowBlock.bind(fixture.commands);
     st.mock.method(fixture.commands, 'recordWorkflowBlock', (...args: Parameters<typeof record>) => {
       attempts++;
-      if (failNotice) throw Object.assign(new Error('fixture notice storage outage'), { code: '08006' });
+      if (attempts <= failureCount) throw Object.assign(new Error('fixture notice storage outage'), { code: '08006' });
       return record(...args);
     });
     class FaultyOrder extends GoalOrder {
@@ -737,60 +748,71 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     const deliveries: WorkflowNotice[] = [];
     const connection = await NativeConnection.connect({ address: endpoint.address });
     try {
-      const worker = await createGoalWorker({ connection, namespace, environmentId, scope: retryScope,
+      const options = timedControlOptions({ connection, namespace, environmentId, scope: retryScope,
         buildId: 'fixture-retry-fence', order, notifyWorkflow: notice => { deliveries.push(notice); return Promise.resolve(); } });
+      const activities = controlActivities(order);
+      const worker = await Worker.create({ ...options, activities: { ...activities,
+        async recordRecovery(...args: Parameters<typeof activities.recordRecovery>) {
+          // Hold the automatic probe before it opens a transaction or attempts a write.
+          if (attempts === failureCount) await probe.wait;
+          return activities.recordRecovery(...args);
+        },
+      } });
       const testIngress = new GoalIngress(broker, fixture.commands, client, environmentId);
       await worker.runUntil(async () => {
-        await testIngress.submit(fixture.ownerContext, fixture.create);
-        await seedPlanCritique(admin, fixture.ownerContext, fixture.plan);
-        await testIngress.submit(fixture.ownerContext, fixture.publish);
-        await testIngress.submit(fixture.ownerContext, fixture.approve);
-        const run = handle(path);
-        const executing = await stateAt(run, state => state.phase === 'executing');
-        const ref = { goal: executing.goal, lineage: executing.lineage ?? assert.fail('missing lineage') };
-        assert.equal((await inspectHead(path))?.admission_open, true);
-        const turn = await fixture.bindTurn();
-        failPoll = true;
-        await run.signal(WAKE_SIGNAL, executing.wake + 1);
-        await eventually(st.signal, 'last fence write attempt', () => Promise.resolve(
-          attempts === transitionRetry.attempts * 3 ? true : null));
-        assert.partialDeepStrictEqual(await inspectHead(path), { admission_open: false, workflow_fenced: true });
-        const parked = await eventually(st.signal, 'unrecorded fence in operator listing', async () => {
-          for await (const entry of listParkedGoalWorkflows(client, environmentId, retryScope)) {
-            if (entry.kind === 'parked' && entry.workflowId === run.workflowId && 'stage' in entry
-                && entry.stage === 'Parked' && entry.operation === 'record' && entry.incident.notice === null) return entry;
-          }
-          return null;
-        });
-        assert.equal(await workflowDispatchCheck(client)(ref, 'executing'), false);
-        const effects = new Effects(broker, () => assert.fail('dispatch reached the resolver while parked'),
-          () => assert.fail('dispatch reached plan authority while parked'));
-        await assert.rejects(effects.dispatch(fixture.workerContext, turn.intent, turn.attempt, turn.args,
-          () => assert.fail('dispatch started an effect while parked')), /workflow_recovery_required/);
-        assert.deepEqual(await noticesFor(path), []);
-        const { commandRevision } = await testIngress.status(fixture.ownerContext, path);
-        await assert.rejects(testIngress.submit(fixture.ownerContext, { ...fields(path, 'premature-resume', commandRevision),
-          kind: 'goal_control', control: { kind: 'resume_blocked', blockId: parked.block.id, evidence } }), /workflow_block_mismatch/);
-        failPoll = false;
-        failNotice = false;
-        const recorded = await stateAt(run, state => !!state.recovery?.incident?.notice);
-        assert.equal(recorded.recovery?.incident?.id, parked.block.id);
-        assert.equal(recorded.recovery?.incident?.reason, parked.block.reason);
-        const notice = await eventually(st.signal, 'recovered notice ACK', async () => {
-          const rows = await noticesFor(path);
-          assert.equal(rows.length, 1);
-          return rows[0]?.delivered_at ? rows[0] : null;
-        });
-        assert.deepEqual(deliveries.map(({ eventId, code }) => [eventId, code]), [[notice.event_id, parked.block.reason]]);
-        assert.equal(attempts, transitionRetry.attempts * 3 + 1);
-        const listed = await eventually(st.signal, 'recorded incident in operator listing', async () => {
-          for await (const entry of listParkedGoalWorkflows(client, environmentId, retryScope)) {
-            if (entry.kind === 'parked' && entry.workflowId === run.workflowId && 'incident' in entry) return entry;
-          }
-          return null;
-        });
-        assert.equal(listed.incident?.notice, notice.event_id);
-        await run.terminate();
+        try {
+          await testIngress.submit(fixture.ownerContext, fixture.create);
+          await seedPlanCritique(admin, fixture.ownerContext, fixture.plan);
+          await testIngress.submit(fixture.ownerContext, fixture.publish);
+          await testIngress.submit(fixture.ownerContext, fixture.approve);
+          const run = handle(path);
+          const executing = await stateAt(run, state => state.phase === 'executing');
+          const ref = { goal: executing.goal, lineage: executing.lineage ?? assert.fail('missing lineage') };
+          assert.equal((await inspectHead(path))?.admission_open, true);
+          const turn = await fixture.bindTurn();
+          failPoll = true;
+          await run.signal(WAKE_SIGNAL, executing.wake + 1);
+          await eventually(st.signal, 'last fence write attempt', () => Promise.resolve(
+            attempts === failureCount ? true : null));
+          assert.partialDeepStrictEqual(await inspectHead(path), { admission_open: false, workflow_fenced: true });
+          const parked = await eventually(st.signal, 'unrecorded fence in operator listing', async () => {
+            for await (const entry of listParkedGoalWorkflows(client, environmentId, retryScope)) {
+              if (entry.kind === 'parked' && entry.workflowId === run.workflowId && 'stage' in entry
+                  && entry.stage === 'Parked' && entry.operation === 'record' && entry.incident.notice === null) return entry;
+            }
+            return null;
+          });
+          assert.equal(await workflowDispatchCheck(client)(ref, 'executing'), false);
+          const effects = new Effects(broker, () => assert.fail('dispatch reached the resolver while parked'),
+            () => assert.fail('dispatch reached plan authority while parked'));
+          await assert.rejects(effects.dispatch(fixture.workerContext, turn.intent, turn.attempt, turn.args,
+            () => assert.fail('dispatch started an effect while parked')), /workflow_recovery_required/);
+          assert.deepEqual(await noticesFor(path), []);
+          const { commandRevision } = await testIngress.status(fixture.ownerContext, path);
+          await assert.rejects(testIngress.submit(fixture.ownerContext, { ...fields(path, 'premature-resume', commandRevision),
+            kind: 'goal_control', control: { kind: 'resume_blocked', blockId: parked.block.id, evidence } }), /workflow_block_mismatch/);
+          failPoll = false;
+          probe.release();
+          const recorded = await stateAt(run, state => !!state.recovery?.incident?.notice);
+          assert.equal(recorded.recovery?.incident?.id, parked.block.id);
+          assert.equal(recorded.recovery?.incident?.reason, parked.block.reason);
+          assert.equal(recorded.recovery?.fenceProbeUsed, true);
+          const notice = await eventually(st.signal, 'recovered notice ACK', async () => {
+            const rows = await noticesFor(path);
+            assert.equal(rows.length, 1);
+            return rows[0]?.delivered_at ? rows[0] : null;
+          });
+          assert.deepEqual(deliveries.map(({ eventId, code }) => [eventId, code]), [[notice.event_id, parked.block.reason]]);
+          const listed = await eventually(st.signal, 'recorded incident in operator listing', async () => {
+            for await (const entry of listParkedGoalWorkflows(client, environmentId, retryScope)) {
+              if (entry.kind === 'parked' && entry.workflowId === run.workflowId && 'incident' in entry) return entry;
+            }
+            return null;
+          });
+          assert.equal(listed.incident?.notice, notice.event_id);
+          assert.equal(attempts, failureCount + 1);
+          await run.terminate();
+        } finally { probe.release(); }
       });
     } finally { await connection.close(); }
   });
@@ -816,7 +838,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     const deliveries: WorkflowNotice[] = [];
     const connection = await NativeConnection.connect({ address: endpoint.address });
     try {
-      const controlWorker = await createGoalWorker({
+      const controlWorker = await Worker.create(timedControlOptions({
         connection, namespace, environmentId, scope: gogo, buildId: 'fixture-retry-budget', order,
         notifyWorkflow: notice => {
           const duplicate = deliveries.some(event => event.eventId === notice.eventId);
@@ -824,7 +846,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
           return notice.path.goalId === permanent.goalId && !duplicate
             ? Promise.reject(new Error('fixture lost response')) : Promise.resolve();
         },
-      });
+      }));
       await controlWorker.runUntil(async () => {
         await create(permanent);
         await create(exhausted);

@@ -13,8 +13,8 @@ import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { namespace } from '../integration/temporal-fixture.ts';
 import { withTopology } from '../integration/temporal-topology.ts';
-import { fastControlRetry, fastPollMs } from '../fixtures/temporal-timing.ts';
-import type { WorkflowTestTiming } from '../../src/temporal/workflows/timing.ts';
+import { fastControlRetry, fastPollMs, fixtureGate, fixtureGateTimeouts, TEST_GOAL_WORKFLOW_TYPE,
+  testWorkflowsPath } from '../fixtures/temporal-timing.ts';
 
 const unusedRecovery = {
   restoreCancellation: () => assert.fail('unexpected cancellation restore'),
@@ -99,10 +99,10 @@ void test('Workflow behavior on the pinned Temporal server', {
         resumeBlocked: () => Promise.resolve(null),
       } satisfies ControlActivities & Partial<RecoveryActivities>;
       const taskQueue = 'unit-retry-budget';
-      const worker = await Worker.create({ ...workerOptions, taskQueue, activities });
+      const worker = await Worker.create({ ...workerOptions, workflowsPath: testWorkflowsPath, taskQueue, activities });
       const signal = AbortSignal.any([st.signal, AbortSignal.timeout(80_000)]);
       await worker.runUntil(() => first.connection.withAbortSignal(signal, async () => {
-        const start = (workflowId: string) => client.workflow.start(WORKFLOW_TYPE, {
+        const start = (workflowId: string) => client.workflow.start(TEST_GOAL_WORKFLOW_TYPE, {
           workflowId, taskQueue, args: [{ goal, reasoningQueue: taskQueue, testTiming: fastControlRetry }],
         });
         const [recovered, exhausted, cancelling] = await Promise.all([
@@ -182,7 +182,7 @@ void test('Workflow behavior on the pinned Temporal server', {
           return Promise.resolve(record(incident));
         },
       } satisfies Partial<ControlActivities & RecoveryActivities>;
-      const worker = await Worker.create({ ...workerOptions, taskQueue, activities });
+      const worker = await Worker.create({ ...workerOptions, workflowsPath: testWorkflowsPath, taskQueue, activities });
       await worker.runUntil(async () => {
         const ref = { goal: token, lineage: 'e417cae6-764c-496f-b0a8-925329c322aa' };
         const pending: Pending = { kind: 'event', sequence: 3, fingerprint: token, control: { kind: 'stop' } };
@@ -192,7 +192,7 @@ void test('Workflow behavior on the pinned Temporal server', {
             readback: { trigger: { sequence: 2, token }, generation: 1, incidentId: cancellation } } };
         const probe: Incident = { mode: 'hard', reason: 'GOAL_RETRY_BUDGET_EXHAUSTED', generation: 3,
           operation: 'poll', hold: true, notice: null, id: probeId };
-        const start = (id: string, continuation?: Snapshot, cancelling = false) => client.workflow.start(WORKFLOW_TYPE, {
+        const start = (id: string, continuation?: Snapshot, cancelling = false) => client.workflow.start(TEST_GOAL_WORKFLOW_TYPE, {
           workflowId: id, taskQueue, args: [{ goal: token, reasoningQueue: taskQueue, continuation, cancelling, testTiming }],
         });
         const [poll, commit, cancel, delayed] = await Promise.all([
@@ -390,9 +390,9 @@ void test('Workflow behavior on the pinned Temporal server', {
     };
     const operatorEnv = 'test-operator-recovery';
     const operatorQueue = workflowQueues(operatorEnv, gogo).control;
-    const startWith = (workflowId: string, continuation: Snapshot, taskQueue = workflowId, testTiming?: WorkflowTestTiming) =>
+    const startWith = (workflowId: string, continuation: Snapshot, taskQueue = workflowId) =>
       client.workflow.start(WORKFLOW_TYPE, {
-        workflowId, taskQueue, args: [{ goal: base.goal, reasoningQueue: workflowId, continuation, ...(testTiming && { testTiming }) }],
+        workflowId, taskQueue, args: [{ goal: base.goal, reasoningQueue: workflowId, continuation }],
       });
     const safeTerminate = async (run: Pick<Awaited<ReturnType<typeof startWith>>, 'describe' | 'terminate'>) => {
       if ((await run.describe()).status.name === 'RUNNING') await run.terminate();
@@ -402,11 +402,19 @@ void test('Workflow behavior on the pinned Temporal server', {
       const id = 'reasoning-no-claim-retries';
       const trigger = base.cursor;
       const turn = { trigger, generation: 1, incidentId: '2ff7c322-0eb6-470b-b7a3-d62d43626eea' };
+      const invocationRunIds: string[] = [];
+      const thirdInspection = fixtureGate();
       const reason = st.mock.fn<RecoveryActivities['runRecoveryTurn']>(() => {
+        const { attempt, workflowExecution } = Context.current().info;
+        if (attempt === 1) invocationRunIds.push(workflowExecution?.runId ?? assert.fail('missing run ID'));
         throw ApplicationFailure.retryable('fixture queue unavailable', 'GOAL_ACTIVITY_UNAVAILABLE');
       });
-      const inspect = st.mock.fn<RecoveryActivities['inspectTurn']>(() => Promise.resolve({ kind: 'unclaimed' }));
-      const worker = await Worker.create({ ...workerOptions, taskQueue: id,
+      const inspect = st.mock.fn<RecoveryActivities['inspectTurn']>(async () => {
+        // Keep the failed third invocation in inspection until the rollover signal is accepted.
+        if (invocationRunIds.length === 3) await thirdInspection.wait;
+        return { kind: 'unclaimed' };
+      });
+      const worker = await Worker.create({ ...workerOptions, workflowsPath: testWorkflowsPath, taskQueue: id,
         interceptors: { workflowModules: [fileURLToPath(new URL('./force-rollover.ts', import.meta.url))] }, activities: {
         ...recoveryReceipts, runRecoveryTurn: reason, inspectTurn: inspect,
         poll: () => Promise.resolve({ kind: 'idle' as const }),
@@ -414,22 +422,30 @@ void test('Workflow behavior on the pinned Temporal server', {
           Promise.resolve(record(incident)),
       } });
       await worker.runUntil(async () => {
-        const run = await startWith(id, { ...base, reasoningQueue: id, reasoning: true, reasoningTrigger: trigger,
-          phase: 'reasoning', recovery: { kind: 'Active', generation: 1, parkGeneration: 0, turn } }, id, {
+        const continuation: Snapshot = { ...base, reasoningQueue: id, reasoning: true, reasoningTrigger: trigger,
+          phase: 'reasoning', recovery: { kind: 'Active', generation: 1, parkGeneration: 0, turn } };
+        const testTiming = {
+          ...fastControlRetry, control: fixtureGateTimeouts,
           reasoningRetry: { initialInterval: 200, maximumInterval: 1_000 },
-          // Leave time to observe the third failure and signal the predecessor.
-          invocation: { initialDelayMs: 500, maxDelayMs: 2_000 },
+        };
+        const run = await client.workflow.start(TEST_GOAL_WORKFLOW_TYPE, {
+          workflowId: id, taskQueue: id, args: [{ goal: base.goal, reasoningQueue: id, continuation, testTiming }],
         });
         const signal = AbortSignal.any([st.signal, AbortSignal.timeout(90_000)]);
         try {
           const latest = client.workflow.getHandle(id);
-          const predecessor = client.workflow.getHandle(id, (await run.describe()).runId);
-          await waitFor(predecessor, signal, s => s.recovery?.kind === 'Retrying'
-            && s.recovery.operation.kind === 'reason' && s.recovery.budget.failures === 3);
+          const predecessorId = run.firstExecutionRunId;
+          const predecessor = client.workflow.getHandle(id, predecessorId);
+          await waitFor(predecessor, signal, s => s.recovery?.kind === 'InspectingTurn'
+            && s.recovery.inspection?.retry?.operation.kind === 'reason'
+            && s.recovery.inspection.retry.budget.failures === 3);
           await predecessor.signal(WAKE_SIGNAL, -1);
+          thirdInspection.release();
           const snapshot = await waitFor(latest, signal, s => !!s.recovery?.incident?.notice);
           assert.equal((await predecessor.describe()).status.name, 'CONTINUED_AS_NEW');
-          assert.notEqual((await latest.describe()).runId, (await predecessor.describe()).runId);
+          const successorId = (await latest.describe()).runId;
+          assert.notEqual(successorId, predecessorId);
+          assert.deepEqual(invocationRunIds, [predecessorId, predecessorId, predecessorId, successorId]);
           assert.equal(snapshot.recovery?.incident?.reason, 'GOAL_RETRY_BUDGET_EXHAUSTED');
           assert.equal(snapshot.recovery?.incident?.id, turn.incidentId);
           assert.equal(reason.mock.callCount(), transitionRetry.attempts * 3);
@@ -437,7 +453,10 @@ void test('Workflow behavior on the pinned Temporal server', {
           const input = reason.mock.calls[0]?.arguments;
           for (const call of reason.mock.calls) assert.deepEqual(call.arguments, input);
           assert.equal(retryWarnings.filter(value => value === `${id}/reason`).length, 1);
-        } finally { await safeTerminate(client.workflow.getHandle(id)); }
+        } finally {
+          thirdInspection.release();
+          await safeTerminate(client.workflow.getHandle(id));
+        }
       });
     });
 
@@ -741,10 +760,10 @@ void test('Workflow behavior on the pinned Temporal server', {
         stall: () => Promise.resolve(),
         ...unusedRecovery,
       } satisfies ControlActivities;
-      const worker = await Worker.create({ ...workerOptions, taskQueue: 'unit-rollover', activities });
+      const worker = await Worker.create({ ...workerOptions, workflowsPath: testWorkflowsPath, taskQueue: 'unit-rollover', activities });
       const signal = AbortSignal.any([st.signal, AbortSignal.timeout(155_000)]);
       await worker.runUntil(() => first.connection.withAbortSignal(signal, async () => {
-        const firstRun = await client.workflow.start(WORKFLOW_TYPE, {
+        const firstRun = await client.workflow.start(TEST_GOAL_WORKFLOW_TYPE, {
           workflowId: 'unit-rollover', taskQueue: 'unit-rollover', args: [{ goal, reasoningQueue: 'unit-reasoning', testTiming }],
         });
         const latest = client.workflow.getHandle(firstRun.workflowId);

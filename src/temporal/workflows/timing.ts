@@ -18,9 +18,10 @@ type ActivityTiming = Pick<ActivityOptions, 'heartbeatTimeout' | 'startToCloseTi
 type ActivityRetryTiming = Pick<RetryPolicy, 'initialInterval' | 'maximumInterval'>;
 export type InvocationTiming = { initialDelayMs: number; maxDelayMs: number };
 
-// Fixtures pass overrides in the start input so replay and Continue-As-New use the same values.
+// The test entry point passes overrides through Continue-As-New for deterministic replay.
 // Keep retry budgets and backoff coefficients out of this configuration.
 export type WorkflowTestTiming = {
+  control?: Pick<ActivityTiming, 'startToCloseTimeout' | 'scheduleToCloseTimeout'>;
   controlRetry?: ActivityRetryTiming;
   reasoning?: ActivityTiming;
   reasoningRetry?: ActivityRetryTiming;

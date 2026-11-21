@@ -8,18 +8,19 @@ permissions:
   contents: read
 jobs:
   scope:
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       v2: ${{ steps.classify.outputs.v2 }}
       integration: ${{ steps.classify.outputs.integration }}
+      integration_matrix: ${{ steps.matrix.outputs.integration_matrix }}
     steps:
       - uses: actions/checkout@v4
         id: checkout
         continue-on-error: true
         with:
-          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         id: node
@@ -29,6 +30,7 @@ jobs:
           node-version: 22.22.2
       - name: Classify PR paths
         id: classify
+        if: github.event_name == 'pull_request'
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -43,6 +45,10 @@ jobs:
             exit 0
           fi
           printf 'v2=true\nintegration=true\n' >> "$GITHUB_OUTPUT"
+      - name: Load integration shards
+        id: matrix
+        if: steps.classify.outputs.integration != 'false'
+        run: node tools/ci-shards.ts
 
   v2:
     needs: scope
@@ -91,22 +97,15 @@ jobs:
               npm ci --no-audit --no-fund
               npm run check"'
   integration-suite:
-    name: integration-${{ matrix.suite }}
+    name: ${{ matrix.name }}
     strategy:
       fail-fast: false
-      matrix:
-        suite: [postgres, temporal-lifecycle, temporal-workflow, launcher]
-        include:
-          - suite: temporal-lifecycle
-            temporal_title: Temporal 1.32.2 and PostgreSQL durable Goal lifecycle
-            temporal_minimum: 23
-          - suite: temporal-workflow
-            temporal_title: Workflow behavior on the pinned Temporal server
-            temporal_minimum: 15
+      matrix: ${{ fromJSON(needs.scope.outputs.integration_matrix) }}
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.integration != 'false') }}
+    # A missing matrix skips these jobs and fails the aggregate unless scope opted out.
+    if: ${{ !cancelled() && needs.scope.outputs.integration_matrix != '' }}
     # Owner 2026-11-21: run both Temporal shards on Sengi.
-    runs-on: ${{ startsWith(matrix.suite, 'temporal-') && 'sengi-basic-4-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2604' }}
+    runs-on: ${{ matrix.kind == 'temporal' && 'sengi-basic-4-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2604' }}
     timeout-minutes: 20
     permissions:
       actions: read
@@ -114,7 +113,7 @@ jobs:
     env:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     concurrency:
-      group: integration-${{ matrix.suite }}-${{ github.event.pull_request.head.sha || github.sha }}
+      group: ${{ matrix.name }}-${{ github.event.pull_request.head.sha || github.sha }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
@@ -129,7 +128,7 @@ jobs:
         id: receipt
         env:
           GH_TOKEN: ${{ github.token }}
-          CI_INTEGRATION_SHARD: integration-${{ matrix.suite }}
+          CI_INTEGRATION_SHARD: ${{ matrix.name }}
         run: |
           node tools/find-ci-receipt.ts
       - name: Install integration dependencies
@@ -141,12 +140,13 @@ jobs:
           test "$(npm -v)" = 10.9.7
           npm ci --no-audit --no-fund
       - name: PostgreSQL integration (${{ env.CANDIDATE_SHA }})
-        if: matrix.suite == 'postgres' && steps.receipt.outputs.reused != 'true'
+        if: matrix.kind == 'postgres' && steps.receipt.outputs.reused != 'true'
         run: |
           set -o pipefail
           npm run test:it 2>&1 | tee integration.log
-      - name: Reject a skipped or empty integration run (${{ env.CANDIDATE_SHA }})
-        if: matrix.suite == 'postgres' && steps.receipt.outputs.reused != 'true'
+      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})
+        id: postgres-gate
+        if: matrix.kind == 'postgres' && steps.receipt.outputs.reused != 'true'
         run: |
           grep -Eq '^# tests [1-9]' integration.log || { echo 'integration suite ran no tests'; exit 1; }
           grep -Eq '^# skipped 0$' integration.log || { echo 'integration suite skipped tests'; grep -E '^# (tests|pass|fail|skipped)' integration.log; exit 1; }
@@ -170,13 +170,14 @@ jobs:
               if (suites != 1 || completed != 1 || invalid || passed < minimum) exit 1;
             }
           ' integration.log
-      - name: Temporal integration (${{ env.CANDIDATE_SHA }})
+      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})
+        id: temporal-gate
         timeout-minutes: 19
-        if: startsWith(matrix.suite, 'temporal-') && steps.receipt.outputs.reused != 'true'
+        if: matrix.kind == 'temporal' && steps.receipt.outputs.reused != 'true'
         env:
-          TEMPORAL_SCRIPT: test:${{ matrix.suite }}:it
-          TEMPORAL_TITLE: ${{ matrix.temporal_title }}
-          TEMPORAL_MINIMUM: ${{ matrix.temporal_minimum }}
+          TEMPORAL_SCRIPT: ${{ matrix.script }}
+          TEMPORAL_TITLE: ${{ matrix.title }}
+          TEMPORAL_MINIMUM: ${{ matrix.minimum }}
         run: |
           set -o pipefail
           npm run "$TEMPORAL_SCRIPT" 2>&1 | tee temporal-integration.log
@@ -201,8 +202,8 @@ jobs:
               if (minimum < 1 || suites != 1 || completed != 1 || invalid || passed < minimum) exit 1;
             }
           ' temporal-integration.log
-      - name: Supervised read-only launcher integration (${{ env.CANDIDATE_SHA }})
-        if: matrix.suite == 'launcher' && steps.receipt.outputs.reused != 'true'
+      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})
+        if: matrix.kind == 'launcher' && steps.receipt.outputs.reused != 'true'
         run: |
           set -o pipefail
           npm run test:launcher:it 2>&1 | tee launcher-integration.log

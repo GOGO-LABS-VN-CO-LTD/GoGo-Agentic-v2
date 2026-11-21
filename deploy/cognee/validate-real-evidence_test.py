@@ -1,0 +1,389 @@
+"""Offline tests for the host evidence boundary."""
+
+import copy
+import hashlib
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+import unittest
+
+validator = runpy.run_path(str(Path(__file__).with_name("validate-real-evidence.py")))
+IDS, MATRIX = validator["IDS"], validator["MATRIX"]
+canonical, validate = validator["canonical"], validator["validate"]
+
+
+# Independent access-log fixtures in the order issued by matrix.test.ts.
+TRACE = {
+    "BR-01": "anon deny ok",
+    "BR-03": "anon deny ok deny",
+    "BR-04": "anon deny ok ok ok create add cognify anon deny ok ok ok",
+    "BR-05": "create add cognify anon deny ok ok ok ok",
+    "BR-06": "anon deny ok ok create add cognify anon deny ok ok ok",
+    "BR-08": "anon deny ok",
+    "BR-09": "anon deny ok ok",
+    "BR-11": ("create add cognify anon deny ok ok ok delete ok ok ok ok "
+              "create add cognify create add cognify anon deny ok ok ok ok ok ok"),
+    "BR-12": ("create add cognify anon deny ok ok ok create add cognify anon deny ok ok ok ok "
+              "create add cognify anon deny ok ok ok ok"),
+    "BR-13": "grant ok revoke deny ok",
+    "BR-14": "ok ok",
+    "BR-17": "ok ok ok ok ok ok",
+    "BR-19": "anon deny ok anon deny ok register login grant anon deny ok revoke",
+    "BR-23": "anon deny ok ok ok ok ok ok anon deny ok ok ok ok ok ok",
+    "BR-25": "list deny deny detail1 deny deny detail2 deny deny detail3 deny deny detail4",
+    "BR-26": "deny deny list export foreignExport visualize foreignVisualize",
+    "BR-27": "register login create add cognify grant " + "anon deny ok ok ok " * 3 + "revoke",
+    "BR-29": "anon deny ok ok",
+    "BR-30": ("create create add cognify add cognify grant anon deny ok ok anon deny ok ok "
+              "read write deleteGrant share ok ok share deleteGrant write read revoke"),
+    "BR-31": "anon deny ok badLogin grant ok ok ok revoke",
+    "BR-33": ("create create add cognify add cognify grant anon deny ok ok anon deny ok ok "
+              "ok ok deny ok grant2 ok revoke2 deny ok revoke"),
+}
+
+
+def requests(row):
+    first = "00000000-0000-4000-8000-000000000001"
+    second = first[:-1] + "2"
+    permission = "/permissions/datasets/" + first + "?permission_name=read"
+    another = permission.replace(first, second)
+    export = "/datasets/" + first + "/export"
+    visualize = "/visualize?dataset_id=" + first
+    routes = {
+        "anon": ("POST", "/search", 401), "deny": ("POST", "/search", 403), "ok": ("POST", "/search", 200),
+        "create": ("POST", "/datasets", 200), "add": ("POST", "/add", 200), "cognify": ("POST", "/cognify", 200),
+        "grant": ("POST", permission, 200), "revoke": ("DELETE", permission, 200),
+        "grant2": ("POST", another, 200), "revoke2": ("DELETE", another, 200),
+        "delete": ("DELETE", "/delete", 204), "list": ("GET", "/datasets", 200),
+        "login": ("POST", "/auth/login", 200), "badLogin": ("POST", "/auth/login", 400),
+        "register": ("POST", "/auth/register", 201), "export": ("GET", export, 200),
+        "foreignExport": ("GET", export, 404), "visualize": ("GET", visualize, 200),
+        "foreignVisualize": ("GET", visualize, 403),
+    }
+    for n in range(1, 5):
+        routes[f"detail{n}"] = ("GET", "/datasets/" + first[:-1] + str(n), 403)
+    for name in ("read", "write", "delete", "share"):
+        route = "/permissions/principals/" + first + "/datasets?permission_name=" + name
+        routes["deleteGrant" if name == "delete" else name] = ("GET", route, 200)
+    return [routes[name] for name in TRACE[row].split()]
+
+
+def observations(row, records):
+    def access(method, target, status):
+        return f'INFO:     172.18.0.4:30123 - "{method} {target} HTTP/1.1" {status}'
+    return validator["observe"]([
+        access("GET", f"/brain-real/{row}/begin", 404),
+        *(access(method, "/api/v1" + route, status) for method, route, status in records),
+        access("GET", f"/brain-real/{row}/end", 404),
+    ])
+
+
+class OrderedRequests(unittest.TestCase):
+    def check(self, row, records, paused=True):
+        details = {"providerStatus": 403, "firstStatus": 403}
+        validator["corroborate"](row, details, observations(row, records)[row], paused)
+
+    def test_each_required_request_and_status(self):
+        for row in TRACE:
+            records = requests(row)
+            self.check(row, records)
+            for i, (method, path, status) in enumerate(records):
+                for change in ([], [(method, path, 500)], [("POST" if method == "GET" else "GET", path, status)],
+                               [(method, "/wrong-route", status)]):
+                    with self.subTest(row=row, index=i, change=change), self.assertRaises(ValueError):
+                        self.check(row, records[:i] + change + records[i + 1:])
+
+    def test_wired_activity_row_details(self):
+        valid = {
+            "BR-27": {"outcomes": ["ok", "denied", "denied", "denied", "ok", "denied", "ok"], "searchCalls": 3,
+                      "deniedProviderCalls": 0, "harness": "mock_activity_environment"},
+        }
+        wrong = {"BR-27": ("deniedProviderCalls", 1)}
+        with self.assertRaises(ValueError):
+            validator["validate_details"]("BR-27", {**valid["BR-27"], "harness": "temporal_server"})
+        for row in ("BR-07", "BR-10", "BR-28"):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                validator["validate_details"](row, {"outcomes": ["ok"], "searchCalls": 1})
+        for row, details in valid.items():
+            validator["validate_details"](row, details)
+            key, value = wrong[row]
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                validator["validate_details"](row, {**details, key: value})
+
+    def test_reordering_grant_and_revoke_rejects_pass(self):
+        records = requests("BR-13")
+        records[0], records[2] = records[2], records[0]
+        with self.assertRaises(ValueError):
+            self.check("BR-13", records)
+
+    def test_search_order_and_reported_denial(self):
+        records = requests("BR-03")
+        records[3] = (*records[3][:2], 404)
+        with self.assertRaises(ValueError):
+            self.check("BR-03", records)
+        records = requests("BR-08")
+        with self.assertRaises(ValueError):
+            self.check("BR-08", list(reversed(records)))
+
+    def test_distinct_datasets_and_permissions(self):
+        for row, original, duplicate in (("BR-25", "detail3", "detail2"), ("BR-30", "read", "write")):
+            records = requests(row)
+            tokens = TRACE[row].split()
+            records[tokens.index(original)] = records[tokens.index(duplicate)]
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                self.check(row, records)
+
+    def test_optional_provider_traffic_is_bounded_and_ordered(self):
+        records = requests("BR-09")
+        self.check("BR-09", records + records[-2:])
+        with self.assertRaises(ValueError):
+            self.check("BR-09", records, paused=False)
+        with self.assertRaises(ValueError):
+            self.check("BR-09", records + records[-1:] * 3)
+        # A denied wired turn makes no provider call; an extra search in BR-27 fails.
+        with self.assertRaises(ValueError):
+            self.check("BR-27", requests("BR-27")[:-1] + [requests("BR-27")[-2], requests("BR-27")[-1]])
+        records = requests("BR-11")
+        index = TRACE["BR-11"].split().index("delete")
+        catalog = requests("BR-25")[3][1] + "/data"
+        records[index:index + 1] = [("GET", catalog, 200), ("POST", "/delete", 200), *records[index + 1:index + 3]]
+        self.check("BR-11", records)
+        with self.assertRaises(ValueError):
+            self.check("BR-11", records + records[-1:])
+
+
+class Receipts(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.runtime = Path(self.temp.name, "runtime")
+        self.evidence = Path(self.temp.name, "evidence")
+        self.runtime.mkdir()
+        self.evidence.mkdir()
+        self.receipts = self.runtime / "receipts.jsonl"
+        self.tap = self.evidence / "tap.log"
+        self.run_id = "brain-real-123-1"
+        self.sha = "a" * 40
+        self.image = "b" * 64
+        self.openapi = "c" * 64
+        harness = Path(self.temp.name, "matrix.test.ts")
+        harness.write_bytes(b"// synthetic harness for receipt validation\n")
+        self.inputs = validator["input_digests"](Path(__file__).resolve().parents[2], harness)
+        pins, size = self.inputs
+        self.observations = observations("BR-06", requests("BR-06"))
+        fixture = pins["fixtureManifestDigest"]
+        metadata = {
+            "runId": self.run_id, "candidateSha": self.sha, "matrixDigest": MATRIX["matrixDigest"],
+            "fixtureManifestDigest": fixture, "harnessDigest": pins["harnessDigest"], "timestamp": "2026-11-21T04:00:00.000Z",
+            "versions": {"cognee": "1.6.10", "api": "1.0.0", "adapter": 1, "port": 1, "imageDigest": self.image,
+                         "openApiDigest": self.openapi, "postgresImage": validator["PG_IMAGE"], "node": "v22.22.2"},
+        }
+        self.entries = [{**metadata, "event": "run_start", "input": {
+            "partitions": validator["PARTITIONS"], "fixtureCount": size,
+        }}]
+        tap_lines = []
+        for index, (row, plan) in enumerate(IDS.items(), 1):
+            if row in validator["LANE_C"]:
+                status, actual, tag = "LANE_C", "outside_lane_b", "ok"
+            elif row == "BR-06":
+                status, tag = "PASS", "ok"
+                actual = {"protectedReads": 0, "outcome": "unverified", "before": fixture, "after": fixture,
+                          "verified": 1, "verifiedDigest": fixture, "omitted": 2, "reasons": ["denied", "unverified"]}
+            else:
+                status, actual, tag = "FAIL", "bootstrap_or_provider_contract_failed", "not ok"
+            proof = {"id": row, "input": {"fixtureManifestDigest": fixture, "scenario": plan}, "expected": plan,
+                     "actual": actual, "status": status}
+            self.entries.append({**metadata, **proof, "scope": "synthetic-lane-b",
+                                 "artifactDigest": hashlib.sha256(canonical(proof).encode()).hexdigest()})
+            tap_lines.append(f"    {tag} {index} - {row}")
+        self.tap.write_text("\n".join(tap_lines) + "\n")
+
+    def verify(self, successful=False):
+        fd = os.open(self.runtime, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            validate(fd, self.evidence, self.run_id, self.sha, self.image, self.openapi, 4000, successful,
+                     self.inputs, self.observations, False, 4000)
+        finally:
+            os.close(fd)
+
+    def write_receipts(self):
+        self.receipts.write_text("".join(canonical(entry) + "\n" for entry in self.entries))
+
+    def test_complete_failed_run_exports_validated_receipts(self):
+        self.write_receipts()
+        self.verify()
+        self.assertEqual(self.tap.read_text().count("# receipt "), 34)
+
+    def test_driver_collects_tmpfs_receipts_for_validator(self):
+        self.write_receipts()
+        self.runtime.joinpath("unrelated").write_text("private")
+        collected = Path(self.temp.name, "collected")
+        collected.mkdir()
+        docker = Path(self.temp.name, "docker")
+        docker.write_text('#!/bin/sh\n'
+                          '[ "$1 $2 $3 $4 $5 $6" = "exec -i --workdir /work suite node" ] || exit 9\n'
+                          'shift 6\nexec node "$@"\n')
+        docker.chmod(0o755)
+
+        def collect():
+            return subprocess.run(
+                ["bash", Path(__file__).with_name("collect-suite-evidence.sh"), "suite", collected],
+                cwd=self.runtime, env={**os.environ, "PATH": self.temp.name + ":" + os.environ["PATH"]},
+                capture_output=True, check=False)
+
+        result = collect()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(p.name for p in collected.iterdir()), ["receipts.jsonl"])
+        source = self.runtime
+        rebuild = source / "rebuild-time.json"
+        timing = {"runId": self.run_id, "fixtureManifestDigest": self.inputs[0]["fixtureManifestDigest"],
+                  "elapsedMs": 42, "budgetMs": 4000, "status": "measured"}
+        rebuild.write_text(canonical(timing))
+        self.assertEqual(collect().returncode, 0)
+        self.runtime = collected
+        self.verify()
+        self.assertEqual(self.tap.read_text().count("# receipt "), 34)
+        self.assertEqual((self.evidence / rebuild.name).read_text(), canonical(timing) + "\n")
+        self.runtime = source
+        rebuild.unlink()
+        rebuild.symlink_to(self.receipts)
+        self.assertNotEqual(collect().returncode, 0)
+        rebuild.unlink()
+        rebuild.write_bytes(b'x' * 2049)
+        self.assertNotEqual(collect().returncode, 0)
+
+    def test_missing_receipts_are_rejected(self):
+        with self.assertRaises(FileNotFoundError):
+            self.verify()
+
+    def test_duplicate_id_is_rejected_even_with_correct_line_count(self):
+        self.entries[-1] = self.entries[-2]
+        self.write_receipts()
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_mismatched_run_sha_or_matrix_is_rejected(self):
+        for key in ("runId", "candidateSha", "matrixDigest"):
+            with self.subTest(key=key):
+                original = self.entries[1][key]
+                self.entries[1][key] = "0" * len(original)
+                self.write_receipts()
+                with self.assertRaises(ValueError):
+                    self.verify()
+                self.entries[1][key] = original
+
+    def test_unexpected_nested_fields_never_enter_tap(self):
+        proof = self.entries[6]
+        proof["actual"]["credential"] = "synthetic-private-marker"
+        self.write_receipts()
+        with self.assertRaises(ValueError):
+            self.verify()
+        self.assertNotIn("synthetic-private-marker", self.tap.read_text())
+
+    def test_failed_rows_cannot_satisfy_success(self):
+        self.write_receipts()
+        with self.assertRaises(ValueError):
+            self.verify(successful=True)
+
+    def test_zero_search_br30_cannot_pass(self):
+        with self.assertRaises(ValueError):
+            validator["validate_details"]("BR-30", {"searchCalls": 0, "verified": 0})
+
+    def test_control_pins_reject_consistently_rewritten_metadata(self):
+        for field in ("fixtureManifestDigest", "harnessDigest"):
+            with self.subTest(field=field):
+                original = copy.deepcopy(self.entries)
+                for entry in self.entries:
+                    entry[field] = "0" * 64
+                    if "id" in entry and field == "fixtureManifestDigest":
+                        entry["input"][field] = entry[field]
+                        fields = {key: entry[key] for key in ("id", "input", "expected", "actual", "status")}
+                        entry["artifactDigest"] = hashlib.sha256(canonical(fields).encode()).hexdigest()
+                self.write_receipts()
+                with self.assertRaises(ValueError):
+                    self.verify()
+                self.entries = original
+
+    def test_pass_requires_matching_control_observations(self):
+        self.write_receipts()
+        for observation in ({}, observations("BR-06", requests("BR-06")[:-1])):
+            self.observations = observation
+            with self.assertRaises(ValueError):
+                self.verify()
+
+    def test_pass_receipts_need_grant_revoke_and_all_outsider_reads(self):
+        for row, actual in (("BR-13", {"firstSearchMs": 1, "firstStatus": 403}),
+                            ("BR-25", {"partitions": 4, "modes": validator["MODES"]})):
+            index = int(row[3:])
+            entry = self.entries[index]
+            entry.update(status="PASS", actual=actual)
+            proof = {key: entry[key] for key in ("id", "input", "expected", "actual", "status")}
+            entry["artifactDigest"] = hashlib.sha256(canonical(proof).encode()).hexdigest()
+            self.write_receipts()
+            self.tap.write_text(self.tap.read_text().replace(f"not ok {index} - {row}", f"ok {index} - {row}"))
+            records = requests(row)
+            self.observations.update(observations(row, records))
+            self.verify()
+            for i, (_, path, _) in enumerate(records):
+                if path != "/search":
+                    with self.subTest(row=row, index=i), self.assertRaises(ValueError):
+                        self.observations.update(observations(row, records[:i] + records[i + 1:]))
+                        self.verify()
+            self.observations.update(observations(row, records))
+
+    def test_provider_log_is_scoped_to_completed_rows(self):
+        def access(request, status):
+            return f'INFO:     172.18.0.4:30123 - "{request} HTTP/1.1" {status}\n'
+        search = access("POST /api/v1/search", "200 OK")
+        begin = access("GET /brain-real/BR-30/begin", "404 Not Found")
+        end = access("GET /brain-real/BR-30/end", "404 Not Found")
+        observe = validator["observe"]
+        self.assertEqual(observe([search, begin, search, end, search]), {"BR-30": [("POST", "/search", 200)]})
+        for invalid in ([begin, search], [begin, begin, end], [begin, end, begin, end]):
+            with self.assertRaises(ValueError):
+                observe(invalid)
+
+    def test_control_rejects_missing_or_extra_live_searches(self):
+        records = requests("BR-30")
+        for extra in (-1, 1):
+            index = TRACE["BR-30"].split().index("ok")
+            modified = records[:index] + [records[index]] * (1 + extra) + records[index + 1:]
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                validator["corroborate"]("BR-30", {}, observations("BR-30", modified)["BR-30"], False)
+
+    def test_gunicorn_log_projects_only_allowlisted_fields(self):
+        def access(request, status):
+            return f'172.18.0.4 - - [21/Nov/2026:08:14:10 +0000] "{request} HTTP/1.1" {status} 120 "-" "node"'
+        logs = [access("GET /brain-real/BR-26/begin", 404),
+                access("GET /api/v1/visualize?dataset_id=12345678-1234-4321-8765-123456789abc", 403),
+                access("GET /brain-real/BR-26/end", 404)]
+        self.assertEqual(validator["observe"](logs), {"BR-26": [("GET", "/visualize/#1", 403)]})
+
+    def test_acknowledgements_use_readonly_host_mount(self):
+        driver = Path(__file__).with_name("run-real.sh").read_text()
+        for name in ("paused", "resumed"):
+            self.assertIn(f'touch "$scratch/acks/{name}"', driver)
+        self.assertIn('source=$scratch/acks,target=/acks,readonly', driver)
+
+    def test_br32_records_owner_condition(self):
+        reason = "owner_p1c_missing_independent_pre_ranking_partition_evidence"
+        self.assertIn(reason, MATRIX["blockedCodes"])
+        entry = self.entries[32]
+        entry.update(status="BLOCKED", actual=reason)
+        fields = {key: entry[key] for key in ("id", "input", "expected", "actual", "status")}
+        entry["artifactDigest"] = hashlib.sha256(canonical(fields).encode()).hexdigest()
+        self.write_receipts()
+        self.verify()
+        with self.assertRaises(ValueError):
+            validator["validate_details"]("BR-32", {"searchCalls": 0})
+
+    def test_symlink_is_rejected(self):
+        self.receipts.symlink_to(self.tap)
+        with self.assertRaises(OSError):
+            self.verify()
+
+
+if __name__ == "__main__":
+    unittest.main()

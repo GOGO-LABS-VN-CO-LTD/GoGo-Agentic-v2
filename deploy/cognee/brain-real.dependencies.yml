@@ -1,0 +1,25 @@
+# Lane B Agentic registry. Cognee keeps its own disposable index and storage.
+services:
+  registry:
+    image: pgvector/pgvector:0.8.1-pg17@sha256:3e8b3adfd27b5707128f60956f62a793c3c9326ea8cfaf0eab7adccb5d700b21
+    pull_policy: never
+    restart: "no"
+    environment:
+      POSTGRES_DB: test
+      POSTGRES_USER: brain_fixture
+      POSTGRES_PASSWORD: disposable-registry-fixture
+    volumes:
+      - registry:/var/lib/postgresql/data
+    networks: [brain-net]
+    cpus: 1
+    mem_limit: 1g
+    memswap_limit: 1g
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: [CMD, pg_isready, -h, "127.0.0.1", -U, brain_fixture, -d, test]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+volumes:
+  registry: {}

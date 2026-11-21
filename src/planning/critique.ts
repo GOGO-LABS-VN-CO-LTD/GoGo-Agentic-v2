@@ -26,10 +26,11 @@ const Policy = z.strictObject({
   effectiveConfigDigest: digest, ownerEnabledCompact: z.boolean(), infrastructure: z.boolean(), securitySensitive: z.boolean(),
   skillDigest: digest,
 });
+export const CritiqueReason = z.enum(['missing_acceptance', 'unvalidated_assumption', 'incorrect_contract', 'missing_dependency', 'unsound_scope',
+  'insufficient_test_evidence', 'unsafe_rollback', 'excess_authority', 'unsafe_disclosure', 'unsupported_claim']);
 const objections = z.array(z.strictObject({
   severity: FindingSchema.shape.severity,
-  reason: z.enum(['missing_acceptance', 'unvalidated_assumption', 'incorrect_contract', 'missing_dependency', 'unsound_scope',
-    'insufficient_test_evidence', 'unsafe_rollback', 'excess_authority', 'unsafe_disclosure', 'unsupported_claim']),
+  reason: CritiqueReason,
   evidence: z.array(EvidenceRefSchema).min(1).max(16),
   affectedTaskIds: z.array(id).min(1).max(128),
 })).max(32);

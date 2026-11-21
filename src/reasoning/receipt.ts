@@ -4,9 +4,9 @@ import { CliReceipt, launchFailure, projectCliDiagnostic } from '../contracts/cl
 import { canonicalDigest } from '../contracts/digests.ts';
 import { id } from '../contracts/scope.ts';
 import { UsageLedgerRecordSchema, normalizeCliUsage } from '../contracts/usage.ts';
-import type { RawUsage, UsageInvocation, UsageSettlement } from '../contracts/usage.ts';
+import type { RawUsage, UsageInvocation, UsageSettlement, UsageUnit } from '../contracts/usage.ts';
 import { PRE_TURN_AUTH_EXIT } from '../launcher/pins.ts';
-import { ROUTES } from './routes.ts';
+import { CLI_ROUTES } from './routes.ts';
 import type { Role } from './routes.ts';
 
 const json = (line: string): unknown => JSON.parse(line);
@@ -40,7 +40,7 @@ function codex(role: Role, output: string, invocation: string, launch?: Verified
     return result.success ? [result.data] : [];
   });
   const turn = turns.length === 1 ? turns[0] : undefined;
-  const route = ROUTES[role];
+  const route = CLI_ROUTES[role];
   if (!turn) {
     const failed = codexFailure.safeParse(events.at(-1));
     return { receipt: lost, reply: undefined, error: failed.data?.error.message };
@@ -75,7 +75,7 @@ function claude(output: string) {
 }
 
 export function readCli(role: Role, output: string, invocation: string, launch?: VerifiedLaunch): { receipt: CliReceipt; proposal: unknown; advisoryProposal?: unknown } {
-  const route = ROUTES[role];
+  const route = CLI_ROUTES[role];
   let response;
   try { response = route.provider === 'codex' ? codex(role, output, invocation, launch) : claude(output); }
   catch { response = { receipt: lost, reply: undefined }; }
@@ -112,15 +112,24 @@ export function hasTerminalReceipt(receipt: CliReceipt): boolean {
     && receipt.failure?.class === 'auth' && receipt.failure.exitCode === PRE_TURN_AUTH_EXIT;
 }
 
-export function settlement(invocation: UsageInvocation, receipt: CliReceipt = lost, ok = false): UsageSettlement {
+export function settlement(invocation: UsageInvocation, receipt: CliReceipt = lost, ok = false, billedUsd?: number): UsageSettlement {
   const raw: RawUsage = receipt.raw;
   const unknown = { status: 'unknown', reason: raw.source === 'unavailable' ? raw.reason : 'not_reported' } as const;
-  const units = raw.source === 'unavailable' ? {
+  const unit = (value?: number): UsageUnit => value === undefined ? unknown : { status: 'reported', value };
+  const units = raw.source === 'provider' ? {
+    inputTokens: unit(raw.usage.input_tokens), outputTokens: unit(raw.usage.output_tokens),
+    cacheReadTokens: unit(raw.usage.cache_read_input_tokens), cacheWriteTokens: unit(raw.usage.cache_creation_input_tokens),
+    reasoningTokens: unit(raw.usage.reasoning_tokens), cliMilliseconds: unknown, inputAccounting: 'unknown', outputAccounting: 'unknown',
+  } : raw.source === 'unavailable' ? {
     inputTokens: unknown, outputTokens: unknown, cacheReadTokens: unknown, cacheWriteTokens: unknown,
     reasoningTokens: unknown, cliMilliseconds: unknown, inputAccounting: 'unknown', outputAccounting: 'unknown',
   } : normalizeCliUsage([raw]);
   const recordedAt = new Date().toISOString();
   const cost = raw.source === 'unavailable' ? { kind: 'unknown', reason: raw.reason }
+    : raw.source === 'provider' ? billedUsd === undefined ? { kind: 'unknown', reason: 'not_reported' } : {
+      kind: 'provider_billed', amount: billedUsd.toFixed(12).replace(/\.?0+$/, '') || '0', currency: 'USD',
+      sourceId: raw.eventId, sourceVersion: raw.sourceVersion, billingPeriod: recordedAt.slice(0, 7),
+    }
     : raw.source === 'claude_result' && raw.total_cost_usd !== undefined
       ? { kind: 'estimated', amount: raw.total_cost_usd, currency: 'USD', sourceId: raw.eventId,
         sourceVersion: 'claude-cli-result', tariffVersion: 'reported-list-price', billingPeriod: recordedAt.slice(0, 7) }

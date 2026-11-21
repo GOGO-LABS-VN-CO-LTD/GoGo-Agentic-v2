@@ -2,7 +2,7 @@
 
 ## Running the checks
 
-The `integration` job runs the PostgreSQL and pgvector suite on GitHub-hosted Linux for PR heads and pushes to `develop` or `master`. E-07 requires at least 42 passing database cases in the named suite and zero failures, skips or TODOs. Run the same suite from the repository root on DEV with Node 22.22.2 and npm 10.9.7.
+The `integration-postgres` job runs the PostgreSQL and pgvector suite on Blacksmith Linux for PR heads and pushes to `develop` or `master`. E-07 requires at least 42 passing database cases in the named suite and zero failures, skips or TODOs. Run the same suite from the repository root on DEV with Node 22.22.2 and npm 10.9.7.
 
 ```sh
 npm run test:it

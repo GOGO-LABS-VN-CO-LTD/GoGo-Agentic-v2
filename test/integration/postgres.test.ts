@@ -21,13 +21,14 @@ import type { Approval, DeliveryAttempt, Event, Finding, Goal, PlanVersion, Repl
 import type { ReplanCompletion, ReplanEvidence } from '../../src/contracts/replan.ts';
 import { REPLAN_BUDGET, taskInputDigest } from '../../src/planning/replan.ts';
 import type { UsageInvocation, UsageLedgerRecord } from '../../src/contracts/usage.ts';
-import { BenchmarkLedger, reserveG3 } from '../../src/persistence/benchmark.ts';
+import { apiReserveMicros, BenchmarkLedger, reserveG3 } from '../../src/persistence/benchmark.ts';
 import { ConnectionBroker, migrate, migrations, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { Commands, deliverNext, loadPlan, lockGoal, workflowKey } from '../../src/persistence/commands.ts';
 import type { Command, CommandAuthority } from '../../src/persistence/commands.ts';
 import { ReviewTicket } from '../../src/planning/owner-review.ts';
 import { judgeInstruction, judgeTransportDigest, openRouterJudge } from '../../src/reasoning/benchmark-judge.ts';
+import { ROUTES } from '../../src/reasoning/routes.ts';
 import { dimensions, rubric } from '../../src/planning/benchmark-corpus.ts';
 import type { BlindPair } from '../../src/planning/benchmark.ts';
 import { OwnerReview, gogoGoal, telegramReview } from '../../src/planning/review-ingress.ts';
@@ -3357,7 +3358,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await provision(database, async sql => {
       await sql.query(`INSERT INTO v2.reasoning_windows
         (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane)
-        VALUES ($1,$2,clock_timestamp(),clock_timestamp()+interval '10 minutes',2,250000,'g3')`, key);
+        VALUES ($1,$2,clock_timestamp(),clock_timestamp()+interval '10 minutes',2,475000,'g3')`, key);
     });
     t.after(async () => {
       await closeWindow(database, gogo, window);
@@ -3373,6 +3374,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
     });
     const reservations = await Promise.all([ledger.reserve(evaluation('g3-first')), ledger.reserve(evaluation('g3-second'))]);
     assert.equal(reservations.filter(Boolean).length, 1);
+    const { provider, model, family } = ROUTES.synthesis;
+    const synthesis: UsageInvocation = { ...evaluation('g3-synthesis'), phase: 'plan', agentRole: 'synthesis',
+      requested: { provider, model, family } };
+    const synthesisMicros = apiReserveMicros(synthesis);
+    assert.equal(synthesisMicros, 425_984);
+    await assert.rejects(broker.run(contexts.gogo, control, sql => reserveG3(sql, window, synthesis, synthesisMicros)),
+      /g3_window_exhausted/);
     await broker.run(contexts.gogo, control, async sql => {
       const excluded = await sql.query('SELECT v2.reserve_g2_cli($1) AS allowed', [window]);
       assert.equal(excluded.rows[0]?.allowed, false);
@@ -3380,7 +3388,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
         FROM v2.reasoning_windows w JOIN v2.g3_reservations r USING (scope_id,window_id)
         WHERE w.scope_id=$1 AND w.window_id=$2 GROUP BY w.calls,w.reserved_micros`, key);
       assert.deepEqual(rollup.rows, [{ calls: 1, reserved_micros: 250000, holds: 1 }]);
-      const retained = await sql.query("SELECT count(*)::int AS count FROM v2.usage_reservations WHERE invocation_id IN ('g3-first','g3-second')");
+      const retained = await sql.query("SELECT count(*)::int AS count FROM v2.usage_reservations WHERE invocation_id IN ('g3-first','g3-second','g3-synthesis')");
       assert.deepEqual(retained.rows, [{ count: 1 }]);
     });
     const cli: UsageInvocation = { ...evaluation('g3-critique'), phase: 'critique', route: 'claude_cli',

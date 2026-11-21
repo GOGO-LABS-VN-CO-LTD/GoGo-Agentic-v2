@@ -159,6 +159,13 @@ void test('P1 V1 DAG parity rejects invalid dependencies, duplicate tasks, and d
   }
 });
 
+void test('planner interpretations containing backticks are denied', async () => {
+  const f = await prepared();
+  const raw = structuredClone(f.reply);
+  raw.candidate.interpretation = 'Verify the `develop` branch.';
+  await assert.rejects(f.assemble(raw), /invalid_planner_output/);
+});
+
 void test('P2 a measurable DoD binds a trusted command, receipt, AC, owner and environment', async () => {
   const f = await prepared();
   const { candidate } = await f.assemble();

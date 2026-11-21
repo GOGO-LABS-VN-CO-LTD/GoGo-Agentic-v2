@@ -7,6 +7,7 @@
 !src/launcher/pins.ts
 !src/launcher/egress.ts
 !src/launcher/container-entry.ts
+!src/launcher/claude-token.ts
 !test/
 !test/reasoning/
 !test/reasoning/stub-agent.ts

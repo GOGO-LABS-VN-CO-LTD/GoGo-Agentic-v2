@@ -14,10 +14,31 @@ import type { TenantContext } from '../contracts/identity.ts';
 import { deny, EvidenceRefSchema, GoalPathSchema, id, ModelIdentitySchema, revision, SubjectSchema, text } from '../contracts/scope.ts';
 import type { EvidenceRef } from '../contracts/scope.ts';
 
-const unsafeDisplay = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}<>]|\*\*|__|~~|!?\[[^\]]*\]\(|(?:^|\s)(?:#{1,6}|[-+*])\s|\*[^*]+\*/u;
-const copy = text.refine(value => !!value.trim() && !unsafeDisplay.test(value) && !/[`{}]|_[^_]+_/u.test(value),
-'unsafe_plan_copy');
-const dodCopy = text.refine(value => !!value.trim() && !unsafeDisplay.test(value)
+const unsafeDisplay = {
+  control_characters: /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u,
+  angle_brackets: /[<>]/u,
+  markdown: /\*\*|__|~~|!?\[[^\]]*\]\(|(?:^|\s)(?:#{1,6}|[-+*])\s|\*[^*]+\*/u,
+};
+const unsafePlanCopy = {
+  ...unsafeDisplay,
+  backticks: /`/u,
+  braces: /[{}]/u,
+  underscore_emphasis: /_[^_]+_/u,
+};
+
+export function planCopyFailures(value: string): string[] {
+  const failures = Object.entries(unsafePlanCopy).flatMap(([rule, pattern]) => pattern.test(value) ? [rule] : []);
+  if (!text.safeParse(value).success) failures.push('length');
+  if (!value.trim()) failures.push('blank');
+  return failures;
+}
+
+export function isPlanCopy(value: string): boolean {
+  return planCopyFailures(value).length === 0;
+}
+
+const copy = text.refine(isPlanCopy, 'unsafe_plan_copy');
+const dodCopy = text.refine(value => !!value.trim() && !Object.values(unsafeDisplay).some(pattern => pattern.test(value))
   && !/(?<![\p{L}\p{N}_])_[^_]+_|_[^_]+_(?![\p{L}\p{N}_])|```|[a-z][a-z\d+.-]*:\/\/[^/?#\s]*@/iu.test(value), 'unsafe_plan_dod');
 const ids = z.array(id).max(128);
 const refs = z.array(EvidenceRefSchema).max(64);

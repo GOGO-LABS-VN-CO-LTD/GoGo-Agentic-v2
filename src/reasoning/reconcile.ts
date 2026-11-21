@@ -23,7 +23,7 @@ export async function reconcileReasoning(effects: Effects, store: ReasoningStore
   // making the attempt terminal so a crash can resume with the ledger intact.
   await store.settleAfterReadback(path, settlement(turn.invocation, observed?.receipt ?? (!started ? {
     raw: { source: 'unavailable', reason: 'unavailable' }, servedSource: null, served: null, providerRequestId: null,
-  } : undefined), observed?.succeeded ?? false));
+  } : undefined), observed?.succeeded ?? false, observed?.billedUsd));
   if (start === 'missing') {
     await store.markReconciledAbsence(path, turn, proof);
     return 'absent';

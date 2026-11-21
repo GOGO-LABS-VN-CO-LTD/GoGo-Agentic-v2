@@ -1,13 +1,15 @@
 import { spawn } from 'node:child_process';
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { launchFailure } from '../contracts/cli.ts';
 import type { LaunchFailure } from '../contracts/cli.ts';
-import { cliArgs, LAUNCH_MS, MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, ROUTES } from '../reasoning/routes.ts';
+import { cliArgs, LAUNCH_MS, MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, CLI_ROUTES } from '../reasoning/routes.ts';
 import type { Role } from '../reasoning/routes.ts';
 import type { EffectFenceToken } from '../persistence/effects.ts';
 import { PRE_TURN_AUTH_EXIT, PRE_TURN_AUTH_LABEL } from './pins.ts';
+import { CLAUDE_TOKEN_MOUNT, isClaudeTokenFile } from './claude-token.ts';
 import { exactPath } from './snapshot.ts';
 import type { Turn } from './slots.ts';
 
@@ -65,6 +67,9 @@ const configuredImage = z.union([imageId, z.string().regex(/^[\w./:-]+:[\w.-]+@s
 const controls = ['--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--cpus=1',
   '--pids-limit=64', '--ulimit=nofile=256:256', '--log-driver=none', '--pull=never'];
 const entry = '/opt/agent/container-entry.ts';
+const BIND_PROBE_MS = 6_000;
+const BIND_PROBE_ATTEMPTS = 10;
+const BIND_RETRY_MS = 500;
 const inspectSchema = z.array(z.object({
   Id: containerId, Image: imageId, Name: z.string(), Config: z.object({ Labels: z.record(z.string(), z.string()).nullable(), Cmd: z.array(z.string()).nullable() }),
   Mounts: z.array(z.object({ Type: z.string(), Destination: z.string(), Name: z.string().optional(), RW: z.boolean() })),
@@ -75,9 +80,16 @@ export class LauncherError extends Error {
   constructor(message: string, readonly failure: LaunchFailure) { super(message); }
 }
 
+export class PreStartLauncherError extends LauncherError {}
+
 function failed(message: string, result?: Result, kind?: LaunchFailure['class']) {
   return new LauncherError(message, launchFailure(result?.code ?? null, result?.stderr,
     result?.timedOut ? 'timeout' : kind));
+}
+
+function mountRejected(result: Result) {
+  return result.code === 125 && !result.interrupted && !result.timedOut && result.output === ''
+    && /^docker: Error response from daemon: invalid mount config for type "bind": /m.test(result.stderr ?? '');
 }
 
 function successful(result: Result) {
@@ -85,12 +97,16 @@ function successful(result: Result) {
   return result.output.trim();
 }
 
-async function providerLogin(operatorHome: string, provider: Turn['provider']) {
+async function providerLogin(operatorHome: string, provider: Turn['provider'], claudeTokenFile?: string) {
   try {
-    const home = await exactPath(operatorHome);
-    const file = await exactPath(join(home, provider === 'codex' ? '.codex/auth.json' : '.claude/.credentials.json'));
+    const useToken = provider === 'claude' && claudeTokenFile !== undefined;
+    const file = await exactPath(useToken ? claudeTokenFile
+      : join(await exactPath(operatorHome), provider === 'codex' ? '.codex/auth.json' : '.claude/.credentials.json'));
     const auth = await stat(file);
-    if (auth.isFile() && auth.uid !== 0 && !(auth.mode & 0o077) && auth.size > 0) return { file, auth };
+    if (useToken ? isClaudeTokenFile(auth, process.getuid?.())
+      : auth.isFile() && auth.uid !== 0 && !(auth.mode & 0o077) && auth.size > 0) {
+      return { file, auth, destination: useToken ? CLAUDE_TOKEN_MOUNT : '/provider-auth' };
+    }
   } catch { /* Discard credential paths and filesystem diagnostics. */ }
   throw failed('unsafe_provider_login', undefined, 'auth');
 }
@@ -104,11 +120,12 @@ export type PreparedLaunch = {
 export class DockerLauncher {
   constructor(private readonly docker: DockerClient, private readonly config: {
     image: string; egressImage: string; operatorHome: string; daemonId: string;
-    egressPrefix: string;
+    egressPrefix: string; claudeTokenFile?: string;
   }) {}
 
-  async #daemon() {
-    if (successful(await this.docker(['info', '--format', '{{.ID}}'])) !== this.config.daemonId || !this.config.daemonId) {
+  async #daemon(signal?: AbortSignal) {
+    const result = await this.docker(['info', '--format', '{{.ID}}'], signal ? { signal } : undefined);
+    if (successful(result) !== this.config.daemonId || !this.config.daemonId) {
       throw failed('unexpected_docker_daemon', undefined, 'identity_unverified');
     }
   }
@@ -122,14 +139,46 @@ export class DockerLauncher {
     return inspectSchema.parse(JSON.parse(json))[0];
   }
 
-  async prepare(turn: Turn, role: Role, treeInput: string, prompt: string): Promise<PreparedLaunch> {
-    const { provider } = ROUTES[role];
+  async #probeBinds(image: string, binds: readonly string[], parent?: AbortSignal) {
+    const timeout = AbortSignal.timeout(BIND_PROBE_MS);
+    const signal = parent ? AbortSignal.any([timeout, parent]) : timeout;
+    const argv = ['run', '--rm', ...controls, '--network=none', ...binds, '--entrypoint', '/bin/true', image];
+    let result: Result | undefined;
+    try {
+      for (let i = 0; i < BIND_PROBE_ATTEMPTS; ++i) {
+        if (i > 0) await delay(BIND_RETRY_MS, undefined, { signal });
+        signal.throwIfAborted();
+        result = await this.docker(argv, { signal });
+        signal.throwIfAborted();
+        if (result.code === 0 && !result.interrupted) return;
+        if (!mountRejected(result) || !result.stderr?.includes('bind source path does not exist:')) break;
+      }
+    } catch {
+      parent?.throwIfAborted();
+    }
+    throw new PreStartLauncherError('docker_bind_probe_failed',
+      launchFailure(result?.code ?? null, result?.stderr, timeout.aborted || result?.timedOut ? 'timeout' : 'cli_error'));
+  }
+
+  async #noTurnContainer(name: string, signal: AbortSignal) {
+    try {
+      await this.#daemon(signal);
+      const listed = await this.docker(['container', 'ls', '-aq', '--no-trunc', '--filter', `name=^/?${name}$`], { signal });
+      return !signal.aborted && !listed.timedOut && successful(listed) === '';
+    } catch {
+      return false;
+    }
+  }
+
+  async prepare(turn: Turn, role: Role, treeInput: string, prompt: string, signal?: AbortSignal): Promise<PreparedLaunch> {
+    signal?.throwIfAborted();
+    const { provider } = CLI_ROUTES[role];
     if (turn.provider !== provider || Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) throw new Error('invalid_agent_input');
-    const name = `v2-node-${turn.nonce}`;
+    const name = `v2-node-${z.uuid().parse(turn.nonce)}`;
     const sidecar = `${z.string().regex(/^[a-z][a-z0-9-]{2,40}$/).parse(this.config.egressPrefix)}-${provider}`;
     const tree = await exactPath(treeInput);
-    const { file, auth } = await providerLogin(this.config.operatorHome, provider);
-    await this.#daemon();
+    const { file, auth, destination } = await providerLogin(this.config.operatorHome, provider, this.config.claudeTokenFile);
+    await this.#daemon(signal);
     const [image, proxyImage, proxy] = await Promise.all([this.#image(this.config.image), this.#image(this.config.egressImage),
       this.#inspect(sidecar)]);
     if (proxy?.Image !== proxyImage || !proxy.State.Running || proxy.Config.Labels?.['gogo.v2.egress'] !== provider
@@ -138,18 +187,21 @@ export class DockerLauncher {
           && mount.Name === sidecar && mount.RW)) {
       throw failed('unverified_provider_egress', undefined, 'egress');
     }
-    successful(await this.docker(['exec', proxy.Id, 'node', '--experimental-strip-types', entry, 'probe']));
+    successful(await this.docker(['exec', proxy.Id, 'node', '--experimental-strip-types', entry, 'probe'],
+      signal ? { signal } : undefined));
+    const binds = ['--mount', `type=bind,src=${tree},dst=/repo,readonly`,
+      '--mount', `type=bind,src=${file},dst=${destination},readonly`];
+    await this.#probeBinds(image, binds, signal);
     const scratch = `rw,nosuid,nodev,noexec,uid=${auth.uid},gid=${auth.gid},mode=0700,size=256m`;
     const command = [provider, ...cliArgs(role)];
     const argv = ['run', '--interactive', '--name', name, '--label', `gogo.v2.turn=${turn.nonce}`,
       ...controls, '--memory=512m', '--network=none', '--user', `${auth.uid}:${auth.gid}`, '--workdir=/repo',
       '--tmpfs', `/scratch:${scratch}`, '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=16m',
-      '--mount', `type=bind,src=${tree},dst=/repo,readonly`,
-      '--mount', `type=bind,src=${file},dst=/provider-auth,readonly`,
+      ...binds,
       '--mount', `type=volume,src=${sidecar},dst=/run/egress,readonly,volume-nocopy`,
       image, ...command];
+    let invoked = false;
     let started = false;
-    let client: Promise<Result> | undefined;
     let identity: string | undefined;
     let clean = false;
     let uncertain = false;
@@ -160,13 +212,33 @@ export class DockerLauncher {
     };
     return {
       start: (token, signal) => {
-        if (started) throw new Error('agent_already_started');
+        if (invoked) throw new Error('agent_already_started');
         signal.throwIfAborted();
-        started = true;
-        client = this.docker([...argv.slice(0, 6), '--label', `gogo.v2.attempt=${token.attemptId}`, ...argv.slice(6)],
-          { input: prompt, signal, timeout: LAUNCH_MS });
+        invoked = true;
+        const args = [...argv.slice(0, 6), '--label', `gogo.v2.attempt=${token.attemptId}`, ...argv.slice(6)];
+        const run = () => {
+          signal.throwIfAborted();
+          started = true;
+          return this.docker(args, { input: prompt, signal, timeout: LAUNCH_MS });
+        };
+        const client = run();
         return (async () => {
-          const result = await client;
+          let result = await client;
+          // Only a daemon create rejection plus an empty lookup can rule out a late create.
+          if (mountRejected(result) && await this.#noTurnContainer(name, signal)) {
+            try {
+              await delay(BIND_RETRY_MS, undefined, { signal });
+              signal.throwIfAborted();
+            } catch (error) {
+              started = false;
+              throw error;
+            }
+            result = await run();
+            if (mountRejected(result) && await this.#noTurnContainer(name, signal)) {
+              started = false;
+              throw new PreStartLauncherError('docker_mount_rejected', launchFailure(result.code, result.stderr, 'cli_error'));
+            }
+          }
           if (result.interrupted || result.code === null || [125, 126, 127].includes(result.code)) {
             uncertain = true;
             throw failed('docker_client_lost', result);
@@ -187,7 +259,7 @@ export class DockerLauncher {
             throw failed('agent_watchdog_or_removal', result);
           }
           if (!clean) throw failed('agent_watchdog_or_removal', result);
-          return { code: result.code, output: result.output, model: ROUTES[role].model, stderr: result.stderr ?? '',
+          return { code: result.code, output: result.output, model: CLI_ROUTES[role].model, stderr: result.stderr ?? '',
             ...(observed.Config.Labels?.[PRE_TURN_AUTH_LABEL] === 'v1' && result.code === PRE_TURN_AUTH_EXIT
               && result.output === '' && { preTurnRefusal: 'auth' as const }) };
         })();

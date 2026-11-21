@@ -1,5 +1,6 @@
 import { requirePlanCritique } from '../planning/critique-ledger.ts';
 import { z } from 'zod';
+import { apiReserveMicros } from './benchmark.ts';
 import { verifiedBase } from './replan.ts';
 import { requireEffect, EffectAuthoritySchema } from '../contracts/admission.ts';
 import type { EffectAuthority } from '../contracts/admission.ts';
@@ -276,17 +277,19 @@ export class Effects {
     }
     const registeredTool = manifest ? ToolManifestSchema.parse(manifest.body) : null;
     const g3Judge = invocation.agentRole === 'benchmark-judge' || intent.approvedAction.capability.purpose === 'benchmark-judge';
-    let judgeWindowExpiry: Date | null = null;
-    if (g3Judge) {
-      if (invocation.phase !== 'evaluate' || invocation.route !== 'api' || invocation.requested.provider !== 'openrouter') {
+    let apiWindowExpiry: Date | null = null;
+    if (g3Judge || invocation.route === 'api') {
+      const reserve = apiReserveMicros(invocation);
+      if (reserve === null || g3Judge !== (invocation.phase === 'evaluate')
+          || intent.approvedAction.tool?.destination !== 'openrouter' || !intent.approvedAction.capability.exportAllowed) {
         return deny('invalid_g3_reservation_route');
       }
       const g3 = await sql.query(`SELECT v2.lock_g2_window(w.window_id) AS ends_at FROM v2.g3_reservations r JOIN v2.reasoning_windows w
         USING (scope_id,window_id) WHERE r.scope_id=v2.selected_scope() AND r.invocation_id=$1
-        AND r.micros > 0 AND w.lane='g3' AND clock_timestamp() < w.ends_at
-        AND clock_timestamp() >= w.starts_at`, [invocation.invocationId]);
+        AND r.micros = $2 AND w.lane='g3' AND clock_timestamp() < w.ends_at
+        AND clock_timestamp() >= w.starts_at`, [invocation.invocationId, reserve]);
       if (!g3.rows[0]?.ends_at) return deny('g3_window_unavailable');
-      judgeWindowExpiry = z.date().parse(g3.rows[0]?.ends_at);
+      apiWindowExpiry = z.date().parse(g3.rows[0]?.ends_at);
     }
     const effectFacts = await transactionIO(() => this.resolve(context, intent, args, state.plan,
       { sql, head: state.head, attempt, invocation, manifest: registeredTool }));
@@ -316,7 +319,7 @@ export class Effects {
     }
     const lockedLease = await this.#lockLease(sql, attempt, lease.leaseId);
     if (!await this.#leaseCurrent(sql, lockedLease, lease.epoch)) return deny('stale_lease_or_execution');
-    return { invocation: invocation.invocationId, reasoning, expiresAt: reasoning?.expiresAt ?? judgeWindowExpiry, lease: { leaseId: lease.leaseId, leaseEpoch: lease.epoch } };
+    return { invocation: invocation.invocationId, reasoning, expiresAt: reasoning?.expiresAt ?? apiWindowExpiry, lease: { leaseId: lease.leaseId, leaseEpoch: lease.epoch } };
   }
 
   #receipt(sql: Sql, attempt: DeliveryAttempt, current: 'dispatched', observation: DispatchObservation,

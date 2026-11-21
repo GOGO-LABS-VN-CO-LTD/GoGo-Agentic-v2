@@ -68,6 +68,9 @@ export type BrainTurns = (turn: BrainTurn, signal: AbortSignal) => Promise<Brain
 // The explicit opt-out for a reasoning Activity that runs without any Brain partition. Compared by
 // identity, so data (config, env, a request, a Temporal payload) cannot produce it. Only test
 // composition uses it; test/brain/no-brain.test.ts pins the application modules that may name it.
+// That guard covers this named constant only. The gate accepts any function, so a composition root
+// could also opt out with a function such as `async () => ({ kind: 'none' })`; only review of the
+// slice that adds the composition root (whose gate must be createBrainTurns) catches that.
 export const NO_BRAIN = Object.freeze({ kind: 'no_brain' as const });
 export type BrainGate = BrainTurns | typeof NO_BRAIN;
 

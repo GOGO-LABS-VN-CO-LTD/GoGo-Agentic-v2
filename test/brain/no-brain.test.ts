@@ -32,9 +32,10 @@ async function sources(directory: string): Promise<string[]> {
   return nested.flat();
 }
 
-// Only test composition may opt out. Application code names NO_BRAIN in two places: its
-// definition and the reasoning Activity's identity check. A production composition root that
-// chose it would have to edit this list, which makes the choice a reviewed change.
+// Application code names NO_BRAIN in two places: its definition and the reasoning Activity's
+// identity check. A production composition root that chose this constant would have to edit this
+// list. The guard covers the named constant only: a root passing its own function, for example
+// `async () => ({ kind: 'none' })`, also opts out and only review catches that.
 const NO_BRAIN_SOURCES = ['src/brain/activity.ts', 'src/reasoning/activity.ts'];
 void test('no application module can choose the NO_BRAIN opt-out', async () => {
   const naming: string[] = [];

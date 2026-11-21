@@ -213,7 +213,30 @@ fault_controller=$!
 suite_process=$!
 result=0
 wait "$suite_process" || result=$?
-bash "$control/collect-suite-evidence.sh" "$suite" "$scratch/runtime" || fail 'could not collect suite evidence'
+# Failure diagnostics for the job log. Candidate output is never echoed: only
+# control-chosen labels, BR IDs with a fixed verdict word, TAP counts and the
+# type/size of control-known evidence names are printed.
+suite_summary() {
+  local tap="$scratch/raw-tap" label id verdict name info
+  printf 'suite exit status: %d; raw-tap bytes: %d\n' "$result" "$(wc -c < "$tap" 2>/dev/null || echo 0)" >&2
+  for label in tests pass fail cancelled skipped todo; do
+    LC_ALL=C grep -a -E -o "^# $label [0-9]{1,6}$" "$tap" 2>/dev/null | tail -n 1 >&2 || true
+  done
+  for id in $(seq -w 1 33); do
+    verdict=$(LC_ALL=C grep -a -E -o "error: 'BR-$id (PASS|FAIL|BLOCKED) " "$tap" 2>/dev/null | head -n 1 | LC_ALL=C grep -a -E -o 'PASS|FAIL|BLOCKED' || true)
+    [[ -z "$verdict" ]] && LC_ALL=C grep -a -E -q "^ *ok [0-9]+ - BR-$id$" "$tap" 2>/dev/null && verdict=ok
+    printf 'BR-%s %s\n' "$id" "${verdict:-absent}" >&2
+  done
+  LC_ALL=C grep -a -E -q '^OCI runtime exec failed' "$tap" 2>/dev/null && printf 'label: oci_exec_failed\n' >&2
+  LC_ALL=C grep -a -E -q '^Error response from daemon' "$tap" 2>/dev/null && printf 'label: docker_daemon_error\n' >&2
+  LC_ALL=C grep -a -E -q '^(TypeError|SyntaxError|ReferenceError|Error)[:[ ]' "$tap" 2>/dev/null && printf 'label: node_uncaught_error\n' >&2
+  for name in receipts.jsonl rebuild-time.json pause.request unpause.request; do
+    info=$(docker exec "$suite" stat -c '%F %s' -- "/work/$name" 2>/dev/null) || info=missing
+    [[ "$info" =~ ^(regular\ file|regular\ empty\ file|directory|symbolic\ link)\ [0-9]{1,12}$|^missing$ ]] || info=unexpected
+    printf 'work/%s: %s\n' "$name" "$info" >&2
+  done
+}
+bash "$control/collect-suite-evidence.sh" "$suite" "$scratch/runtime" || { suite_summary; fail 'could not collect suite evidence'; }
 stop_fault_controller
 docker kill "$suite" >/dev/null || fail 'could not stop suite'
 (( $(wc -c < "$scratch/raw-tap") < suite_tap_max )) || fail 'suite output reached the TAP cap'

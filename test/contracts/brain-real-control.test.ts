@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -99,6 +99,21 @@ void test('brain-real preflight rejects missing or symlinked suite files at the 
   assert.ifError(ignored.error);
   assert.equal(ignored.status, 1, ignored.stderr);
   assert.match(ignored.stderr, /^BLOCKED: Candidate .*\(test\/brain-real\/provider\.ts\)\.$/m);
+
+  rmSync(join(candidate, '.gitattributes'));
+  for (const parent of ['test/brain-real', 'test']) {
+    const path = join(candidate, parent);
+    const target = join(cwd, 'outside-suite');
+    renameSync(path, target);
+    symlinkSync(target, path);
+    git('add', '-A');
+    const linkedParent = run();
+    assert.ifError(linkedParent.error);
+    assert.equal(linkedParent.status, 1, parent);
+    assert.match(linkedParent.stderr, /missing a regular suite file/);
+    rmSync(path);
+    renameSync(target, path);
+  }
 });
 
 void test('brain-real driver and preflight share one candidate export', () => {
@@ -108,80 +123,29 @@ void test('brain-real driver and preflight share one candidate export', () => {
   assert.doesNotMatch(workflow, /ls-tree/);
 });
 
-void test('brain-real suite container carries CPU, memory, PID, file and log caps', () => {
-  const run = driver.match(/^docker run --rm --pull never --name "\$suite"[\s\S]*?test\/brain-real\/matrix\.test\.ts.*$/m)?.[0];
+void test('brain-real suite container carries CPU, memory, PID, file and log caps', t => {
+  const run = driver.match(/^docker run --detach --pull never --name "\$suite"[\s\S]*?sleep infinity >\/dev\/null$/m)?.[0];
   assert.ok(run);
-  for (const flag of ['--cpus 1', '--memory 1g', '--memory-swap 1g', '--pids-limit 256', '--oom-score-adj 1000',
-    '--ulimit nofile=1024:1024', '--ulimit fsize=16777216:16777216', '--log-driver none', '--read-only']) {
-    assert.ok(run.includes(` ${flag} `), flag);
-  }
-  // Swap equal to memory: no swap for the suite.
-  assert.equal(run.match(/--memory (\S+)/)?.[1], run.match(/--memory-swap (\S+)/)?.[1]);
-  // Output is hard-capped before it reaches the host file, and a full cap fails the run.
-  assert.match(run, /2>&1 \| head -c "\$suite_tap_max" > "\$scratch\/raw-tap"$/);
-  assert.match(driver, /^\(\( \$\(wc -c < "\$scratch\/raw-tap"\) < suite_tap_max \)\) \|\| fail /m);
-  assert.match(driver, /^bash "\$control\/suite-quota\.sh" "\$scratch\/runtime" "\$scratch\/quota-exceeded" "\$suite" \\$/m);
-  assert.match(driver, /^\[\[ ! -e "\$scratch\/quota-exceeded" \]\] \|\| fail /m);
-  assert.match(driver, /^docker kill "\$suite" >\/dev\/null 2>&1$/m);
-  assert.match(driver, /^  \[\[ -z "\$quota_watch" \]\] \|\| kill "\$quota_watch"/m);
-});
-
-void test('brain-real /work quota stops the suite on size, entry count or unreadable content', t => {
-  const cases: [string, (work: string) => void, string][] = [
-    ['size', work => writeFileSync(join(work, 'big'), Buffer.alloc(80 * 1024)), 'size'],
-    ['entries', work => { for (let i = 0; i < 12; i++) writeFileSync(join(work, `r${i}`), ''); }, 'entries'],
-  ];
-  if (!root) {
-    cases.push(['unreadable', work => { mkdirSync(join(work, 'hidden')); chmodSync(join(work, 'hidden'), 0o000); },
-      'unreadable']);
-  }
-  for (const [name, fill, reason] of cases) {
-    const dir = mkdtempSync(join(tmpdir(), `brain-real-quota-${name}-`));
-    t.after(() => { spawnSync('chmod', ['-R', 'u+rwx', dir]); rmSync(dir, { recursive: true, force: true }); });
-    const { env, calls } = stubDocker(dir);
-    const work = join(dir, 'work');
-    mkdirSync(work);
-    fill(work);
-    const marker = join(dir, 'quota-exceeded');
-    const result = spawnSync('bash', [script('suite-quota.sh'), work, marker, 'brain-real-1-1-suite', '64', '10', '0.1'],
-      { env, encoding: 'utf8', timeout: 10_000 });
-    assert.ifError(result.error);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(readFileSync(marker, 'utf8'), `${reason}\n`, name);
-    assert.equal(calls(), 'kill brain-real-1-1-suite\n', name);
-  }
-
-  // One failed measurement (an entry removed mid-walk) is not a breach; a second in a row is.
-  const flaky = mkdtempSync(join(tmpdir(), 'brain-real-quota-flaky-'));
-  t.after(() => rmSync(flaky, { recursive: true, force: true }));
-  const stub = stubDocker(flaky);
-  const shim = join(flaky, 'bin', 'du');
-  writeFileSync(shim, [
-    '#!/usr/bin/env bash',
-    'count=$(( $(cat "$DU_COUNT" 2>/dev/null || echo 0) + 1 )); echo "$count" > "$DU_COUNT"',
-    '(( count == 2 )) && exit 1',
-    'exec /usr/bin/du "$@"',
-  ].join('\n') + '\n', { mode: 0o755 });
-  mkdirSync(join(flaky, 'work'));
-  const once = spawnSync('bash', [script('suite-quota.sh'), join(flaky, 'work'), join(flaky, 'quota-exceeded'),
-    'brain-real-1-1-suite', '64', '10', '0.1'], {
-    env: { ...stub.env, DU_COUNT: join(flaky, 'du-count') }, encoding: 'utf8', timeout: 1_000,
-  });
-  assert.equal(once.signal, 'SIGTERM', 'one transient measurement failure keeps the suite running');
-  assert.equal(existsSync(join(flaky, 'quota-exceeded')), false);
-  assert.equal(stub.calls(), '');
-
-  const dir = mkdtempSync(join(tmpdir(), 'brain-real-quota-ok-'));
+  const dir = mkdtempSync(join(tmpdir(), 'brain-real-mount-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const { env, calls } = stubDocker(dir);
-  const work = join(dir, 'work');
-  mkdirSync(work);
-  writeFileSync(join(work, 'receipt.json'), '{}');
-  const within = spawnSync('bash', [script('suite-quota.sh'), work, join(dir, 'quota-exceeded'), 'brain-real-1-1-suite',
-    '64', '10', '0.1'], { env, encoding: 'utf8', timeout: 1_000 });
-  assert.equal(within.signal, 'SIGTERM', 'a suite within its quota keeps running');
-  assert.equal(existsSync(join(dir, 'quota-exceeded')), false);
-  assert.equal(calls(), '');
+  execFileSync('bash', ['-ec', run], { env: { ...env, suite: 'suite', scratch: dir } });
+  const flags = calls();
+  for (const flag of ['--cpus 1', '--memory 1g', '--memory-swap 1g', '--pids-limit 256', '--oom-score-adj 1000',
+    '--ulimit nofile=1024:1024', '--ulimit fsize=16777216:16777216', '--log-driver none', '--read-only']) {
+    assert.ok(flags.includes(` ${flag} `), flag);
+  }
+  // Swap equal to memory: no swap for the suite.
+  assert.equal(flags.match(/--memory (\S+)/)?.[1], flags.match(/--memory-swap (\S+)/)?.[1]);
+  // Output is hard-capped before it reaches the host file, and a full cap fails the run.
+  assert.match(driver, /2>&1 \| head -c "\$suite_tap_max" > "\$scratch\/raw-tap"$/m);
+  assert.match(driver, /^\(\( \$\(wc -c < "\$scratch\/raw-tap"\) < suite_tap_max \)\) \|\| fail /m);
+  assert.match(flags, /--tmpfs \/work:rw,nosuid,nodev,size=64m,nr_inodes=4096,mode=1777 /);
+  assert.doesNotMatch(flags, /type=bind,[^ ]*target=\/work(?: |,)/);
+  const collect = driver.indexOf('bash "$control/collect-suite-evidence.sh" "$suite" "$scratch/runtime"');
+  assert.ok(collect > driver.indexOf('wait "$suite_process"'));
+  assert.ok(driver.indexOf('docker kill "$suite"') > collect);
+  assert.ok(driver.indexOf('"$control/validate-real-evidence.py" "$scratch/runtime"') > collect);
 });
 
 void test('brain-real scratch cleanup removes unreadable candidate data and fails when any remains', t => {
@@ -252,7 +216,7 @@ void test('brain-real cleanup purges scratch even when Docker cleanup fails', t 
 });
 
 void test('brain-real host scripts parse in Bash without executing Docker', () => {
-  for (const name of ['run-real.sh', 'cleanup-real.sh', 'cleanup-scratch.sh', 'export-candidate.sh', 'suite-quota.sh']) {
+  for (const name of ['run-real.sh', 'cleanup-real.sh', 'cleanup-scratch.sh', 'export-candidate.sh', 'collect-suite-evidence.sh']) {
     const result = spawnSync('bash', ['-n', fileURLToPath(new URL(name, deploy))], { encoding: 'utf8' });
     assert.ifError(result.error);
     assert.equal(result.status, 0, `${name}\n${result.stdout}${result.stderr}`);

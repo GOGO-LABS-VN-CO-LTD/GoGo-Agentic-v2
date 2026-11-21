@@ -10,9 +10,15 @@ dest=${3:?missing export directory}
 [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { printf '%s\n' 'BLOCKED: Candidate SHA is not a full object name.' >&2; exit 1; }
 [[ -d "$dest" && ! -L "$dest" && -z $(ls -A "$dest") ]] ||
   { printf '%s\n' 'BLOCKED: Candidate export needs a fresh directory.' >&2; exit 1; }
-git -C "$candidate" archive "$sha" | tar -x -C "$dest"
+# Keep the archive outside the extraction directory. The driver owns its parent
+# scratch directory and can purge it even if this helper is interrupted.
+archive=$(mktemp "${dest%/}.archive.XXXXXXXX")
+trap 'rm -f -- "$archive"' EXIT
+git -C "$candidate" archive --format=tar "$sha" > "$archive"
+tar -xf "$archive" -C "$dest"
 for path in test/brain-real/{matrix.test,provider,registry}.ts; do
-  if [[ ! -f "$dest/$path" || -L "$dest/$path" ]]; then
+  if ! listing=$(LC_ALL=C tar -tvf "$archive" -- "$path" 2>/dev/null) ||
+     [[ "$listing" != -* || -L "$dest/test" || -L "$dest/test/brain-real" || -L "$dest/$path" || ! -f "$dest/$path" ]]; then
     printf 'BLOCKED: Candidate is missing a regular suite file (%s).\n' "$path" >&2
     exit 1
   fi

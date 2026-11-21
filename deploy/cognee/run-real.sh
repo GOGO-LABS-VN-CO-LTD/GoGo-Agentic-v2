@@ -43,14 +43,19 @@ container=''
 sampler=''
 watchdog=''
 fault_controller=''
-quota_watch=''
 started=$SECONDS
 # Suite caps (README "Suite container caps"). With the registry this keeps
 # the Gate 0 phase e envelope: Cognee 2 CPU / 3 GiB plus two 1 CPU / 1 GiB
 # containers. No swap; the suite dies before Cognee under memory pressure.
 suite_tap_max=$(( 8 * 1024 * 1024 ))
-suite_work_kib=$(( 64 * 1024 ))
-suite_work_entries=4096
+
+stop_fault_controller() {
+  if [[ -n "$fault_controller" ]]; then
+    kill "$fault_controller" 2>/dev/null || true
+    wait "$fault_controller" 2>/dev/null || true
+    fault_controller=''
+  fi
+}
 
 finish() {
   status=$?
@@ -58,11 +63,7 @@ finish() {
   trap '' INT TERM HUP
   [[ -z "$watchdog" ]] || kill "$watchdog" 2>/dev/null || true
   [[ -z "$sampler" ]] || kill "$sampler" 2>/dev/null || true
-  [[ -z "$quota_watch" ]] || kill "$quota_watch" 2>/dev/null || true
-  if [[ -n "$fault_controller" ]]; then
-    kill "$fault_controller" 2>/dev/null || true
-    wait "$fault_controller" 2>/dev/null || true
-  fi
+  stop_fault_controller
   if [[ -n "$container" ]]; then
     # Export fixed fields only. Request paths, headers, messages and bodies
     # may contain fixture or credential material.
@@ -78,8 +79,7 @@ finish() {
   if [[ "$owns_project" == 1 ]]; then
     bash "$control/cleanup-real.sh" "$project" >/dev/null 2>&1 || status=1
   fi
-  # The suite left /work with modes of its choosing; remove it regardless and
-  # fail if any candidate data stays on the runner.
+  # Remove the exported candidate tree and staged evidence.
   bash "$control/cleanup-scratch.sh" "$evidence" || status=1
   exit "$status"
 }
@@ -164,19 +164,6 @@ sampler=$!
 
 export BRAIN_REAL=1 BRAIN_REAL_RUN_ID="$project" BRAIN_REAL_ENDPOINT=http://cognee:8000 BRAIN_REAL_IMAGE_SHA256="$image_digest"
 export BRAIN_REAL_SEARCH_MS BRAIN_REAL_INGEST_MS BRAIN_REAL_REBUILD_MS
-# Only the validated controls below can manipulate the project container.
-# The suite never mounts the Docker socket.
-(
-  trap 'docker unpause "$container" >/dev/null 2>&1 || true; exit' TERM
-  while [[ ! -e "$scratch/runtime/pause.request" ]]; do sleep 0.1; done
-  docker pause "$container" >/dev/null || exit 1
-  touch "$scratch/acks/paused"
-  until [[ -e "$scratch/runtime/unpause.request" ]]; do sleep 0.1; done
-  docker unpause "$container" >/dev/null || exit 1
-  touch "$scratch/acks/resumed"
-) &
-fault_controller=$!
-
 # No fixture or credential is used for the in-container egress check.
 docker exec "$container" sh -ec '
   awk "NR > 1 && \$2 == \"00000000\" { found=1 } END { exit found }" /proc/net/route
@@ -185,13 +172,11 @@ docker exec "$container" sh -ec '
     http://192.0.2.1/ || result=$?
   test "$result" = 7
 ' || fail 'external IPv4 route present or egress probe unavailable'
-printf '%s\n' 'offline-config-and-external-ipv4-route-blocked' > "$scratch/runtime/egress"
-cp "$evidence/auth-posture.txt" "$evidence/pin.json" "$evidence/cognee-redacted.log" "$scratch/runtime/"
-set +e
-# Output is hard-capped by head; the CLI dies on SIGPIPE and the container is
-# killed below. /work is capped by suite-quota.sh and the per-file fsize ulimit.
-(
-docker run --rm --pull never --name "$suite" --label "$label" --network "$network" --read-only \
+mkdir "$scratch/seed"
+printf '%s\n' 'offline-config-and-external-ipv4-route-blocked' > "$scratch/seed/egress"
+cp "$evidence/auth-posture.txt" "$evidence/pin.json" "$evidence/cognee-redacted.log" "$scratch/seed/"
+# Keep the tmpfs mounted after the test process exits, through evidence collection.
+docker run --detach --pull never --name "$suite" --label "$label" --network "$network" --read-only \
   --cpus 1 --memory 1g --memory-swap 1g --pids-limit 256 --oom-score-adj 1000 \
   --ulimit nofile=1024:1024 --ulimit fsize=16777216:16777216 --log-driver none \
   --cap-drop ALL --security-opt=no-new-privileges --user "$(id -u):$(id -g)" --workdir /suite \
@@ -200,25 +185,37 @@ docker run --rm --pull never --name "$suite" --label "$label" --network "$networ
   --mount "type=bind,source=$control/brain-real-matrix.json,target=/suite/deploy/cognee/brain-real-matrix.json,readonly" \
   --mount "type=bind,source=$dependencies,target=/suite/node_modules,readonly" \
   --mount "type=bind,source=$scratch/acks,target=/acks,readonly" \
-  --mount "type=bind,source=$scratch/runtime,target=/work" \
+  --mount "type=bind,source=$scratch/seed,target=/seed,readonly" \
+  --tmpfs /work:rw,nosuid,nodev,size=64m,nr_inodes=4096,mode=1777 \
   --env BRAIN_REAL --env BRAIN_REAL_RUN_ID --env BRAIN_REAL_ENDPOINT --env BRAIN_REAL_IMAGE_SHA256 \
   --env BRAIN_REAL_CANDIDATE_SHA --env BRAIN_REAL_OPENAPI_SHA256 --env BRAIN_REAL_SEARCH_MS --env BRAIN_REAL_INGEST_MS \
   --env BRAIN_REAL_REBUILD_MS --env BRAIN_REAL_EVIDENCE_DIR=/work \
-  "$BRAIN_REAL_NODE_IMAGE" node --import tsx --test --test-reporter=tap --test-concurrency=1 \
+  "$BRAIN_REAL_NODE_IMAGE" sleep infinity >/dev/null
+docker exec "$suite" sh -ec 'cp /seed/* /work/'
+
+# Only the validated controls below can manipulate the project container.
+# The suite never mounts the Docker socket.
+(
+  trap 'docker unpause "$container" >/dev/null 2>&1 || true; exit' TERM
+  while ! docker exec "$suite" test -f /work/pause.request; do sleep 0.1; done
+  docker pause "$container" >/dev/null || exit 1
+  touch "$scratch/acks/paused"
+  until docker exec "$suite" test -f /work/unpause.request; do sleep 0.1; done
+  docker unpause "$container" >/dev/null || exit 1
+  touch "$scratch/acks/resumed"
+) &
+fault_controller=$!
+
+(
+  docker exec "$suite" node --import tsx --test --test-reporter=tap --test-concurrency=1 \
     test/brain-real/matrix.test.ts 2>&1 | head -c "$suite_tap_max" > "$scratch/raw-tap"
 ) &
 suite_process=$!
-bash "$control/suite-quota.sh" "$scratch/runtime" "$scratch/quota-exceeded" "$suite" \
-  "$suite_work_kib" "$suite_work_entries" &
-quota_watch=$!
-wait "$suite_process"
-result=$?
-kill "$quota_watch" 2>/dev/null
-wait "$quota_watch" 2>/dev/null
-quota_watch=''
-docker kill "$suite" >/dev/null 2>&1
-set -e
-[[ ! -e "$scratch/quota-exceeded" ]] || fail "suite exceeded its /work quota ($(<"$scratch/quota-exceeded"))"
+result=0
+wait "$suite_process" || result=$?
+bash "$control/collect-suite-evidence.sh" "$suite" "$scratch/runtime" || fail 'could not collect suite evidence'
+stop_fault_controller
+docker kill "$suite" >/dev/null || fail 'could not stop suite'
 (( $(wc -c < "$scratch/raw-tap") < suite_tap_max )) || fail 'suite output reached the TAP cap'
 # Preserve only TAP structure and the fixed row IDs. Receipts supply diagnostics.
 LC_ALL=C awk '

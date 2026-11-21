@@ -5,6 +5,7 @@ import hashlib
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import tempfile
 import unittest
 
@@ -217,6 +218,44 @@ class Receipts(unittest.TestCase):
         self.write_receipts()
         self.verify()
         self.assertEqual(self.tap.read_text().count("# receipt "), 34)
+
+    def test_driver_collects_tmpfs_receipts_for_validator(self):
+        self.write_receipts()
+        self.runtime.joinpath("unrelated").write_text("private")
+        collected = Path(self.temp.name, "collected")
+        collected.mkdir()
+        docker = Path(self.temp.name, "docker")
+        docker.write_text('#!/bin/sh\n'
+                          '[ "$1 $2 $3 $4 $5 $6" = "exec -i --workdir /work suite node" ] || exit 9\n'
+                          'shift 6\nexec node "$@"\n')
+        docker.chmod(0o755)
+
+        def collect():
+            return subprocess.run(
+                ["bash", Path(__file__).with_name("collect-suite-evidence.sh"), "suite", collected],
+                cwd=self.runtime, env={**os.environ, "PATH": self.temp.name + ":" + os.environ["PATH"]},
+                capture_output=True, check=False)
+
+        result = collect()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(p.name for p in collected.iterdir()), ["receipts.jsonl"])
+        source = self.runtime
+        rebuild = source / "rebuild-time.json"
+        timing = {"runId": self.run_id, "fixtureManifestDigest": self.inputs[0]["fixtureManifestDigest"],
+                  "elapsedMs": 42, "budgetMs": 4000, "status": "measured"}
+        rebuild.write_text(canonical(timing))
+        self.assertEqual(collect().returncode, 0)
+        self.runtime = collected
+        self.verify()
+        self.assertEqual(self.tap.read_text().count("# receipt "), 34)
+        self.assertEqual((self.evidence / rebuild.name).read_text(), canonical(timing) + "\n")
+        self.runtime = source
+        rebuild.unlink()
+        rebuild.symlink_to(self.receipts)
+        self.assertNotEqual(collect().returncode, 0)
+        rebuild.unlink()
+        rebuild.write_bytes(b'x' * 2049)
+        self.assertNotEqual(collect().returncode, 0)
 
     def test_missing_receipts_are_rejected(self):
         with self.assertRaises(FileNotFoundError):

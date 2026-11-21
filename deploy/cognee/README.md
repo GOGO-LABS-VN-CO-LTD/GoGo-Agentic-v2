@@ -59,12 +59,13 @@ the host before the time budget ends:
 | Memory | `--memory 1g --memory-swap 1g` (no swap), `--oom-score-adj 1000` so the suite is killed before Cognee |
 | Processes | `--pids-limit 256`, `--ulimit nofile=1024:1024` |
 | One file in `/work` | `--ulimit fsize` 16 MiB |
-| `/work` total | 64 MiB and 4096 entries. `suite-quota.sh` checks every second, and an unreadable entry counts as a breach. On breach it kills the suite and the run fails BLOCKED. The bound is soft by one poll interval. |
+| `/work` total | The kernel limits the container tmpfs to 64 MiB and 4096 inodes at write time. |
 | stdout/stderr | Hard cap of 8 MiB through `head -c`. Reaching the cap fails the run. `--log-driver none` keeps no daemon-side copy. |
 
-The suite runs as the runner UID and may leave unreadable directories in
-`/work`. `cleanup-scratch.sh` restores owner permissions without following
-symlinks, removes the scratch, and exits 1 if any candidate data remains. The
+The suite runs as the runner UID. After the test process exits, the driver
+copies only bounded regular receipt and rebuild files from the live tmpfs for
+host validation. Removing the suite container discards its working files.
+`cleanup-scratch.sh` removes the host staging directory and exported tree. The
 driver calls it on exit. The workflow cleanup step calls it again through
 `cleanup-real.sh PROJECT RAW_DIR` for a driver that was killed.
 

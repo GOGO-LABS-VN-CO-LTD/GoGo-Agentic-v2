@@ -5,6 +5,7 @@ import errno
 import importlib.util
 import io
 from itertools import repeat
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -120,7 +121,12 @@ class BaselineTest(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         self.directory = root / "run"
-        self.options = ["--baseline-workers", "0", "--owner-decision-ref", "Refs #9 (test decision)"]
+        self.decision = root / "decision.md"
+        self.decision.write_bytes(b"- **2026-11-21 BLK-G0-A** Owner: phase a may run with 0 CI workers.\n")
+        digest = hashlib.sha256(self.decision.read_bytes()).hexdigest()
+        self.reference = f"source=decisions-log:BLK-G0-A date=2026-11-21 signer=Owner sha256={digest}"
+        self.options = ["--baseline-workers", "0", "--owner-decision-ref", self.reference,
+                        "--owner-decision-file", str(self.decision)]
         self.worker_counts = iter(())
         self.enterContext(patch.object(Path, "home", return_value=root))
         self.enterContext(patch.object(gate.signal, "signal"))
@@ -171,10 +177,10 @@ class BaselineTest(unittest.TestCase):
         self.assertEqual(self.cli(*self.options, "phase", "a"), "MEASURED phase a\n")
         evidence = gate.load(self.directory / "a.json")
         self.assertEqual(evidence["baseline_workers"], 0)
-        self.assertEqual(evidence["owner_decision_ref"], self.options[-1])
+        self.assertEqual(evidence["owner_decision_ref"], self.reference)
         self.assertEqual(evidence["metrics"]["peak_runner_workers"], 0)
         report = self.cli("report")
-        self.assertIn("Owner-decided deviation. Decision reference: " + self.options[-1], report)
+        self.assertIn("Owner-decided deviation. Decision reference: " + self.reference, report)
         self.assertIn(f"**{BASELINE_NOTE}**", report)
 
     def test_zero_workers_blocks_when_a_worker_appears(self):
@@ -187,7 +193,7 @@ class BaselineTest(unittest.TestCase):
         evidence = gate.load(self.directory / "a.json")
         self.assertEqual(evidence["status"], "BLOCKED")
         self.assertEqual(evidence["baseline_workers"], 0)
-        self.assertEqual(evidence["owner_decision_ref"], self.options[-1])
+        self.assertEqual(evidence["owner_decision_ref"], self.reference)
         self.assertIn(BASELINE_NOTE, self.cli("report"))
 
     def test_report_shows_early_block_without_run_metadata(self):
@@ -204,7 +210,7 @@ class BaselineTest(unittest.TestCase):
         self.assertIn("| a | BLOCKED |", report)
         self.assertIn(f"Phase a BLOCKED — {reason}", report)
         self.assertIn("Phase a baseline worker requirement: 0.", report)
-        self.assertIn("Decision reference: " + self.options[-1], report)
+        self.assertIn("Decision reference: " + self.reference, report)
         self.assertIn(f"**{BASELINE_NOTE}**", report)
         self.assertIn("Evidence complete: no", report)
 
@@ -229,6 +235,38 @@ class BaselineTest(unittest.TestCase):
         report = self.cli("report")
         self.assertIn("Phase a BLOCKED", report)
         self.assertIn(BASELINE_NOTE, report)
+
+    def test_unsigned_owner_reference_is_rejected_before_host_check(self):
+        self.worker_counts = repeat(0)
+        digest = self.reference.rsplit("=", 1)[1]
+        other = self.decision.with_name("other.md")
+        other.write_bytes(b"- **2026-11-21** unrelated text\n")
+        undated = self.decision.with_name("undated.md")
+        undated.write_bytes(b"Owner approves a zero-worker baseline.\n")
+        undated_digest = hashlib.sha256(undated.read_bytes()).hexdigest()
+        cases = [
+            ("free text", ["--owner-decision-ref", "Refs #9 (test decision)", "--owner-decision-file", str(self.decision)]),
+            ("legacy label", ["--owner-decision-ref", "decisions-log 2026-11-21 BLK-G0-A"]),
+            ("no decision file", ["--owner-decision-ref", self.reference]),
+            ("other signer", ["--owner-decision-ref", self.reference.replace("signer=Owner", "signer=Opus"),
+                              "--owner-decision-file", str(self.decision)]),
+            ("future date", ["--owner-decision-ref", self.reference.replace("date=2026-11-21", "date=2999-01-01"),
+                             "--owner-decision-file", str(self.decision)]),
+            ("hash of other bytes", ["--owner-decision-ref", self.reference, "--owner-decision-file", str(other)]),
+            ("wrong hash", ["--owner-decision-ref", self.reference.replace(digest, "0" * 64),
+                            "--owner-decision-file", str(self.decision)]),
+            ("record without the date", ["--owner-decision-ref", self.reference.replace(digest, undated_digest),
+                                         "--owner-decision-file", str(undated)]),
+            ("extra field", ["--owner-decision-ref", self.reference + " note=x", "--owner-decision-file", str(self.decision)]),
+            ("missing file", ["--owner-decision-ref", self.reference, "--owner-decision-file", str(self.decision) + ".gone"]),
+        ]
+        for name, options in cases:
+            with self.subTest(case=name), contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                    self.assertRaises(SystemExit) as error:
+                self.cli("--baseline-workers", "0", *options, "phase", "a")
+            self.assertEqual(error.exception.code, 2, stderr.getvalue())
+        gate.host_check.assert_not_called()
+        self.assertFalse((self.directory / "a.json").exists())
 
     def test_invalid_baseline_options_fail_before_host_check(self):
         for args in (("--baseline-workers", "3", "phase", "a"),

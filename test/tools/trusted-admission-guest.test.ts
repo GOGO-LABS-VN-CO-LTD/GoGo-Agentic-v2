@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir, userInfo } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
@@ -38,6 +38,8 @@ function guestFixture(t: TestContext) {
     input, stdio: ['pipe', 'pipe', 'pipe'],
   });
   writeFileSync(join(repo, 'input.txt'), 'tracked input\n');
+  mkdirSync(join(repo, 'docs', 'inputs'), { recursive: true });
+  writeFileSync(join(repo, 'docs', 'inputs', 'approved-dag.txt'), 'original\n');
   writeFileSync(join(repo, 'package.json'), JSON.stringify({
     name: 'admission-fixture', version: '1.0.0', scripts: {
       preinstall: 'printf "lifecycle write\\n" > input.txt',
@@ -87,9 +89,32 @@ void test('TA2-F-01 installs and runs the gate with lifecycle hooks disabled and
   assert.equal(fixture.status(), `admission-v1 ${fixture.sha} 0\n`);
   assert.equal(readFileSync(join(fixture.work(), 'dist', 'result'), 'utf8'), 'tracked input\n');
   assert.equal(existsSync(join(fixture.dir, 'home', 'precheck-ran')), false);
-  for (const path of ['', '.git', 'node_modules', 'input.txt', 'package.json']) {
-    assert.equal(statSync(join(fixture.work(), path)).mode & 0o222, 0, path);
+  overwriteCopiedDag(fixture.work(), join(fixture.work(), 'dist', 'docs'));
+  for (const path of ['', '.git', 'node_modules', 'input.txt', 'package.json', 'docs/inputs/approved-dag.txt']) {
+    assert.equal(statSync(join(fixture.work(), path)).mode & 0o022, 0, path);
   }
+});
+
+function overwriteCopiedDag(work: string, destination: string) {
+  cpSync(join(work, 'docs'), destination, { recursive: true });
+  const copied = join(destination, 'inputs', 'approved-dag.txt');
+  const original = readFileSync(copied, 'utf8');
+  writeFileSync(copied, 'changed copy\n');
+  assert.equal(readFileSync(copied, 'utf8'), 'changed copy\n');
+  assert.equal(readFileSync(join(work, 'docs', 'inputs', 'approved-dag.txt'), 'utf8'), original);
+}
+
+void test('TA2-F-01 admission cannot edit the source DAG and can overwrite its dist copy', {
+  skip: userInfo().username !== 'admission' && 'requires the admission guest account',
+}, t => {
+  const work = process.cwd();
+  const source = join(work, 'docs', 'inputs', 'approved-dag.txt');
+  assert.equal(statSync(source).uid, 0);
+  assert.equal(statSync(join(work, 'dist')).uid, userInfo().uid);
+  assert.throws(() => closeSync(openSync(source, 'r+')), { code: 'EACCES' });
+  const directory = mkdtempSync(join(work, 'dist', 'dag-fixture-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  overwriteCopiedDag(work, join(directory, 'docs'));
 });
 
 void test('TA2-F-01 refuses a receipt when the installed checkout no longer matches the commit', t => {

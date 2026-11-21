@@ -46,9 +46,9 @@ git diff --quiet --no-ext-diff --no-textconv HEAD --
 extra_paths=$(git ls-files --others -- . ':(exclude)node_modules')
 test -z "$extra_paths"
 
+# Keep owner-write on checked-out files so admission can edit its own copies.
+chmod -R go-w "$work"
 mkdir dist
-chmod -R a-w "$work"
-chmod u+w dist
 chown admission:admission dist
 as_admission npm --ignore-scripts run --silent "$command" >/dev/ttyS2 2>/dev/null
 # The candidate user never inherits the control port or a host handle.

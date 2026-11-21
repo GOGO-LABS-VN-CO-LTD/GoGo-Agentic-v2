@@ -2197,6 +2197,60 @@ void test('PostgreSQL + pgvector persistence and restore', {
       assert.deepEqual(records.find(({ entry }) => entry.kind === 'owner_debt'), { planDigest: planDigest(draft), entry: valid });
     });
 
+    await t2.test('R01-j a non-Owner holding v2_provision cannot forge an Owner attestation', async () => {
+      const { target, draft, grant, choice } = await ownerSetup('forged', ['g3p-forged']);
+      // Two non-Owner principals of the same product with command privilege: a second owner of the scope who is not
+      // the Goal Owner, and an employee. Each also holds its own live approval grant for this exact plan.
+      const member = (principalId: string, role: 'owner' | 'employee') => createTrustedAdapter(() => ({
+        version: 1, channel: 'api', scopeEpoch: epoch, sessionId: principalId, boundScope: gogo, authenticatedActorId: principalId,
+        selectedPrincipal: { version: 1, scope: gogo, role, subject: { actorId: principalId, principalId } },
+      } satisfies VerifiedSession))(undefined);
+      const secondOwner = member('g3p-second-owner', 'owner');
+      const employee = member('g3p-employee', 'employee');
+      const asJson = (g: typeof grant) => ({ scope: scopeKey(gogo), grantId: g.grantId, revision: g.revision, revokeEpoch: g.revokeEpoch,
+        actorId: g.grantee.actorId, principalId: g.grantee.principalId, resourceKind: g.capability.resource.kind,
+        resourceId: g.capability.resource.resourceId, action: g.capability.action, purpose: g.capability.purpose,
+        capabilityId: g.capability.capabilityId, policyVersion: g.policyVersion });
+      const ownGrant = (context: TenantContext) => direct('g3p-r01-forged-' + context.principal.subject.principalId, contexts.gogo,
+        context, grant.capability);
+      const grants = new Map([[secondOwner, ownGrant(secondOwner)], [employee, ownGrant(employee)]]);
+      await provision(admin, async sql => {
+        for (const context of [secondOwner, employee]) {
+          await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
+            VALUES ($1,$2,$2,$3,$4,$5,$6)`, [scopeKey(gogo), context.principal.subject.principalId, context.principal.role, epoch,
+            ['command'], ['goal_read', 'command']]);
+          await storeGrant(sql, grants.get(context)!, contexts.gogo);
+        }
+      });
+      const call = (context: TenantContext, entryId: string, entry: object, ownerGrant: object | null) =>
+        attestBroker.run(context, control, async sql => {
+          await sql.query('SET LOCAL ROLE v2_provision');
+          await sql.query('SELECT v2.attest_plan_critique($1,$2,$3,$4,$5,$6,null,null,$7)', [scopeKey(gogo), target.goalId,
+            draft.path.planId, planDigest(draft), entryId, entry, ownerGrant]);
+        });
+      const forged = choice('owner_debt', 'g3p-forged', 'g3p-forged-debt');
+      const selfIssued = (context: TenantContext) => {
+        const held = grants.get(context)!;
+        return { entry: { ...forged, actor: context.principal.subject,
+          authorization: { grantId: held.grantId, revision: held.revision, revokeEpoch: held.revokeEpoch } }, ownerGrant: asJson(held) };
+      };
+      for (const [name, context] of [['second owner', secondOwner], ['employee', employee]] as const) {
+        // Forgery: the entry and grant name the real Goal Owner, but the caller's session is someone else.
+        await assert.rejects(call(context, 'owner-choice:g3p-forged', forged, asJson(grant)), /current_owner_required/, name + ' as Owner');
+        // Self-consistent: the caller's own subject and its own live approval grant for this plan.
+        const own = selfIssued(context);
+        await assert.rejects(call(context, 'owner-choice:g3p-forged', own.entry, own.ownerGrant), /current_owner_required/, name + ' own grant');
+        // A non-Owner closure kind naming the Goal Owner as actor.
+        const closure = { kind: 'verified', actor: contexts.gogo.principal.subject, planDigest: planDigest(draft), findingId: 'g3p-forged',
+          result: 'pass', evidence };
+        await assert.rejects(call(context, 'closure:g3p-forged', closure, null), /critique_attestation_binding_mismatch/, name + ' closure');
+      }
+      assert.equal((await counts(target.goalId)).entries, 2, 'no forged entry was written');
+      // Positive control: the Goal Owner's own session with its live grant is attested once.
+      await call(contexts.gogo, 'owner-choice:g3p-forged', forged, asJson(grant));
+      assert.equal((await counts(target.goalId)).entries, 3);
+    });
+
     await t2.test('R01-f concurrent Owner decisions on one finding: both wait on the Goal lock, exactly one is recorded', async () => {
       const { target, draft, grant, choice } = await ownerSetup('concurrent', ['g3p-race']);
       const holder = await observer.connect();

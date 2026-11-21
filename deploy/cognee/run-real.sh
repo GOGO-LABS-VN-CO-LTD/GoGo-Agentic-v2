@@ -213,15 +213,28 @@ fault_controller=$!
 suite_process=$!
 result=0
 wait "$suite_process" || result=$?
-# Failure diagnostics for the job log: exit status, row verdict codes and TAP
-# totals only. Row lines carry BR IDs and fixed codes, never fixture text or
-# credentials; anything else in raw-tap stays on the runner and is purged.
+# Failure diagnostics for the job log. Candidate output is never echoed: only
+# control-chosen labels, BR IDs with a fixed verdict word, TAP counts and the
+# type/size of control-known evidence names are printed.
 suite_summary() {
-  printf 'suite exit status: %s; raw-tap bytes: %s\n' "$result" "$(wc -c < "$scratch/raw-tap" 2>/dev/null || echo 0)" >&2
-  LC_ALL=C grep -E -o "^ *(not ok|ok) [0-9]+ - BR-[0-9]{2}$|error: 'BR-[0-9]{2} (PASS|FAIL|BLOCKED) [a-z0-9_]+'|^# (tests|pass|fail|cancelled|skipped|todo) [0-9]+$|^(Error|TypeError|SyntaxError|ReferenceError)(\[[A-Z_]+\])?|code: '[A-Z_]+'|^(OCI runtime exec failed|Error response from daemon)[^'\"]{0,160}" \
-    "$scratch/raw-tap" 2>/dev/null | head -n 200 >&2 || true
-  # Names, types and sizes of the suite's evidence area (no contents).
-  docker exec "$suite" sh -c 'cd /work && for f in * .[!.]*; do [ -e "$f" ] || [ -L "$f" ] || continue; printf "%s %s %s\n" "$(stat -c %F "$f")" "$(stat -c %s "$f")" "$f"; done' 2>&1 | head -n 50 >&2 || true
+  local tap="$scratch/raw-tap" label id verdict name info
+  printf 'suite exit status: %d; raw-tap bytes: %d\n' "$result" "$(wc -c < "$tap" 2>/dev/null || echo 0)" >&2
+  for label in tests pass fail cancelled skipped todo; do
+    LC_ALL=C grep -E -o "^# $label [0-9]{1,6}$" "$tap" 2>/dev/null | tail -n 1 >&2 || true
+  done
+  for id in $(seq -w 1 33); do
+    verdict=$(LC_ALL=C grep -E -o "error: 'BR-$id (PASS|FAIL|BLOCKED) " "$tap" 2>/dev/null | head -n 1 | LC_ALL=C grep -E -o 'PASS|FAIL|BLOCKED' || true)
+    [[ -z "$verdict" ]] && LC_ALL=C grep -E -q "^ *ok [0-9]+ - BR-$id$" "$tap" 2>/dev/null && verdict=ok
+    printf 'BR-%s %s\n' "$id" "${verdict:-absent}" >&2
+  done
+  LC_ALL=C grep -E -q '^OCI runtime exec failed' "$tap" 2>/dev/null && printf 'label: oci_exec_failed\n' >&2
+  LC_ALL=C grep -E -q '^Error response from daemon' "$tap" 2>/dev/null && printf 'label: docker_daemon_error\n' >&2
+  LC_ALL=C grep -E -q '^(TypeError|SyntaxError|ReferenceError|Error)[:[ ]' "$tap" 2>/dev/null && printf 'label: node_uncaught_error\n' >&2
+  for name in receipts.jsonl rebuild-time.json pause.request unpause.request; do
+    info=$(docker exec "$suite" stat -c '%F %s' -- "/work/$name" 2>/dev/null) || info=missing
+    [[ "$info" =~ ^(regular\ file|regular\ empty\ file|directory|symbolic\ link)\ [0-9]{1,12}$|^missing$ ]] || info=unexpected
+    printf 'work/%s: %s\n' "$name" "$info" >&2
+  done
 }
 bash "$control/collect-suite-evidence.sh" "$suite" "$scratch/runtime" || { suite_summary; fail 'could not collect suite evidence'; }
 stop_fault_controller

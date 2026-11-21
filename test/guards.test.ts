@@ -7,6 +7,7 @@ import { afterEach, describe, it } from 'node:test';
 import { registerSchema } from '../tools/check-ac.ts';
 import { readDeltaRegister } from '../tools/check-parity.ts';
 import { classify } from '../tools/ci-scope.ts';
+import { integrationShards } from '../tools/ci-shards.ts';
 import { git, offlineGitEnv, readJson, repoRoot, v1Repository } from '../tools/inputs.ts';
 import { historyPath, readV1History } from '../tools/v1-history.ts';
 
@@ -78,7 +79,7 @@ void describe('CI scope', () => {
         'deploy/reasoning/README.md', 'test/integration/postgres.test.ts', 'test/persistence/persistence.test.ts',
         'test/temporal/workflow.test.ts', 'test/launcher/agent.test.ts', 'test/fixtures/critique.ts',
         'package.json', 'package-lock.json', '.nvmrc', '.dockerignore', 'tsconfig.build.json', 'test/tsconfig.json',
-        'Dockerfile', 'Dockerfile.dev', 'worker.Dockerfile', 'tools/find-ci-receipt.ts', 'tools/reasoning-images.ts',
+        'Dockerfile', 'Dockerfile.dev', 'worker.Dockerfile', 'tools/ci-shards.ts', 'tools/find-ci-receipt.ts', 'tools/reasoning-images.ts',
         'test/contracts/fixtures.ts', 'test/reasoning/codex-sample.ts', 'test/reasoning/stub-agent.ts',
         'test/reasoning/new-helper.ts', 'dev/helper.js', 'dev/helper.ts', 'unknown/path.txt', 'src-old/worker.ts']],
     ] as const;
@@ -366,22 +367,32 @@ void describe('F-11 receipt lookup', () => {
       assert.deepEqual(jobPaths, scenario.jobs ? [`/runs/${run.id}/attempts/${run.run_attempt}/jobs`] : []);
     });
   }
-  void it('reuses only the completed gate for the requested shard while other jobs run', async () => {
+  for (const { name: shard, gate: step } of integrationShards) {
+    void it(`reuses only the completed gate for ${shard} while other jobs run`, async () => {
+      const { findCiReceipt } = await import('../tools/find-ci-receipt.ts');
+      const gate = `${step} (${sha})`;
+      const wrongGate = { ...job, name: shard, steps: [{ name: gate.replace(sha, 'b'.repeat(40)), conclusion: 'success' }] };
+      const rightGate = { ...job, name: shard, steps: [{ name: gate, conclusion: 'success' }] };
+      const siblings = integrationShards.filter(entry => entry.name !== shard)
+        .map(entry => ({ ...rightGate, name: entry.name }));
+      const lookup = (jobs: unknown[]) => findCiReceipt('https://api.github.com', 'org/repo', 'token', sha, input => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        const payload = url.pathname.endsWith('/runs')
+          ? { workflow_runs: [{ ...run, status: 'in_progress', conclusion: null }] }
+          : { jobs };
+        return Promise.resolve(Response.json(payload));
+      }, shard);
+      assert.equal(await lookup([wrongGate, ...siblings]), null);
+      assert.equal(await lookup([{ ...rightGate, steps: [{ name: gate, conclusion: 'skipped' }] }]), null);
+      assert.equal(await lookup([rightGate]), run.id);
+    });
+  }
+
+  void it('rejects the retired integration-temporal shard before lookup', async () => {
     const { findCiReceipt } = await import('../tools/find-ci-receipt.ts');
-    const shard = 'integration-postgres';
-    const gate = `Reject a skipped or empty integration run (${sha})`;
-    const wrongGate = { ...job, name: shard, steps: [{ name: gate.replace(sha, 'b'.repeat(40)), conclusion: 'success' }] };
-    const rightGate = { ...job, name: shard, steps: [{ name: gate, conclusion: 'success' }] };
-    const lookup = (jobs: unknown[]) => findCiReceipt('https://api.github.com', 'org/repo', 'token', sha, input => {
-      const url = new URL(input instanceof Request ? input.url : input);
-      const payload = url.pathname.endsWith('/runs')
-        ? { workflow_runs: [{ ...run, status: 'in_progress', conclusion: null }] }
-        : { jobs };
-      return Promise.resolve(Response.json(payload));
-    }, shard);
-    assert.equal(await lookup([wrongGate, { ...rightGate, name: 'integration-temporal' }]), null);
-    assert.equal(await lookup([{ ...rightGate, steps: [{ name: gate, conclusion: 'skipped' }] }]), null);
-    assert.equal(await lookup([rightGate]), run.id);
+    const request: typeof fetch = () => assert.fail('Retired shard must not request receipts');
+    await assert.rejects(findCiReceipt('https://api.github.com', 'org/repo', 'token', sha, request, 'integration-temporal'),
+      { message: 'Unknown integration shard' });
   });
 });
 

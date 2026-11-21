@@ -1,4 +1,5 @@
 import { appendFileSync } from 'node:fs';
+import { integrationShards } from './ci-shards.ts';
 
 type WorkflowRun = {
   id: number; path: string; head_sha: string; run_attempt: number; status: string; conclusion: string | null;
@@ -27,13 +28,9 @@ export async function findCiReceipt(
     }
   }
 
-  const shardSteps = {
-    'integration-postgres': `Reject a skipped or empty integration run (${candidate})`,
-    'integration-temporal': `Temporal lifecycle and workflow integration (${candidate})`,
-    'integration-launcher': `Supervised read-only launcher integration (${candidate})`,
-  };
-  const verification = shard ? shardSteps[shard as keyof typeof shardSteps] : `Verify and build V2 (${candidate})`;
-  if (!verification) throw new Error('Unknown integration shard');
+  const gate = shard === undefined ? 'Verify and build V2' : integrationShards.find(entry => entry.name === shard)?.gate;
+  if (!gate) throw new Error('Unknown integration shard');
+  const verification = `${gate} (${candidate})`;
   const runs = pages<WorkflowRun>('workflows/ci.yml/runs', 'workflow_runs', { head_sha: candidate });
   for await (const run of runs) {
     if (run.path !== '.github/workflows/ci.yml' || run.head_sha !== candidate ||

@@ -15,7 +15,7 @@ const rules: ReadonlyArray<readonly [RegExp, Tier]> = [
   [/^(?:src|migrations|deploy|test\/(?:integration|persistence|temporal|launcher|fixtures))\//, 'all'],
   [/^(?:package(?:-lock)?\.json|\.nvmrc|\.dockerignore)$/, 'all'],
   [/(?:^|\/)(?:tsconfig[^/]*\.json|Dockerfile(?:\.[^/]+)?|[^/]+\.Dockerfile(?:\.dockerignore)?)$/i, 'all'],
-  [/^tools\/(?:find-ci-receipt|reasoning-images)\.ts$/, 'all'],
+  [/^tools\/(?:ci-shards|find-ci-receipt|reasoning-images)\.ts$/, 'all'],
   // The integration suites import the contract fixture and build the launcher stub image.
   [/^test\/(?:contracts\/fixtures\.ts|reasoning\/(?:codex-sample|stub-agent)\.ts)$/, 'all'],
   [/^README\.md$/, 'v2'],

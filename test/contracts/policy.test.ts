@@ -6,10 +6,10 @@ import { canonicalDigest, planDigest } from '../../src/contracts/digests.ts';
 import type { Resource } from '../../src/contracts/expansion.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import {
-  commandOperation, createOperationAuthorizer, decide, IdentityBindingSchema, LegacyBindingSchema, mapV1Acl,
+  commandOperation, createOperationAuthorizer, decide, IdentityBindingSchema, LegacyBindingSchema, mapV1Acl, registryInvariantViolations,
   OPERATION_REGISTRY, OperationSchema, PolicyBindingSchema, PolicyDecisionSchema, rolePolicyDigest,
 } from '../../src/contracts/policy.ts';
-import type { OperationId, PolicyAuthority, PolicyRequest } from '../../src/contracts/policy.ts';
+import type { Operation, OperationId, PolicyAuthority, PolicyRequest } from '../../src/contracts/policy.ts';
 import { CommandSchema } from '../../src/persistence/commands.ts';
 import {
   args, authenticate, callback, decisionAuthority, effectAuthority, epoch, gogo, grant, grantAuthority, grantRef,
@@ -230,7 +230,7 @@ await test('D-4 the real service worker admits with the Owner\'s current approva
   }
 });
 
-await test('D-8 approval_owner checks the Owner\'s grant in the approval stage, never a caller grant', () => {
+await test('D-8/D-22 approval_owner checks the Owner\'s grant in the approval stage, never a caller grant', () => {
   const { context, request, authority, permission } = admission();
   assert.equal(decide(context, { ...request, grant: grantRef(permission.grantId) }, {
     ...authority, grants: grantAuthority([ownerGrant, permission]) }).code, 'invalid_policy_request', 'caller grant on approval_owner');
@@ -427,11 +427,67 @@ await test('D-1/D-2/D-3/D-11/D-18 operation schema and role policy carry the aut
   }
 });
 
-await test('D-1..D-19 rolePolicyDigest moves with the contract and is pinned', () => {
-  // The registry is a contract: this digest moves only with a reviewed registry change (S1 was e8efd9b3…).
+await test('D-1..D-26 rolePolicyDigest moves with the contract and is pinned', () => {
+  // The registry is a contract: this digest moves only with a reviewed registry change (S1 was e8efd9b3…, S1b f58018e was 41dd6e55…).
   const pinned = { version: 1, policyId: 'role-policy-1', operations: OPERATION_REGISTRY.map(row => OperationSchema.parse(row)) } as const;
   assert.notEqual(rolePolicyDigest(pinned), 'e8efd9b30ed8bfcbc60bc38a35a5192863cd444a553b4205d75cd481d5d7a098');
-  assert.equal(rolePolicyDigest(pinned), '41dd6e55875aacbbc8b1df8f412bf4a1df501f4c1317fa421dac145613368b8f');
+  assert.notEqual(rolePolicyDigest(pinned), '41dd6e55875aacbbc8b1df8f412bf4a1df501f4c1317fa421dac145613368b8f');
+  assert.equal(rolePolicyDigest(pinned), '68e669a7e67dd62f1c8cf49a20d6b2df8da69a976bd604c940f19b0642dfb021');
+});
+
+await test('D-20/D-21/D-26 signing rows state the Owner role once; scope signing has no shared read', () => {
+  assert.deepEqual(registryInvariantViolations(OPERATION_REGISTRY), []);
+  const signingRows = OPERATION_REGISTRY.filter(row => row.approvalClass === 'owner_signature' || row.approvalClass === 'scope_owner_signature');
+  assert.ok(signingRows.length >= 14);
+  for (const row of signingRows) assert.deepEqual(row.roles, ['owner'], row.operationId);
+  const sample = OperationSchema.parse(OPERATION_REGISTRY.find(row => row.operationId === 'identity.bind'));
+  const signed = OperationSchema.parse(OPERATION_REGISTRY.find(row => row.operationId === 'plan.decide'));
+  for (const [name, row] of [
+    ['owner_signature admits admin', { ...signed, roles: ['owner', 'admin'] }],
+    ['owner_signature without owner', { ...signed, roles: ['admin'] }],
+    ['scope_owner_signature admits employee', { ...sample, roles: ['owner', 'employee'] }],
+    ['scope_owner_signature with shared read', { ...sample, sharedRead: true }],
+    ['scope_owner_signature with a caller grant', { ...sample, grantSubject: 'caller' }],
+  ] satisfies [string, Operation][]) {
+    assert.deepEqual(registryInvariantViolations([row]), [row.operationId], name);
+  }
+});
+
+await test('D-24 a handoff answer belongs to the wait recipient, selected from the trusted Goal head', () => {
+  const answer = { kind: 'goal_control', control: { kind: 'answer', wait: { evidenceId: 'w', revision: 1, digest: hash }, epoch: 1,
+    answer: { evidenceId: 'a', revision: 1, digest: hash } } } as const;
+  const recipientDigest = canonicalDigest(reviewer);
+  assert.equal(commandOperation(answer, { wait: { kind: 'handoff', recipientDigest } }), 'goal.control.handoff_answer');
+  assert.equal(commandOperation(answer, { wait: { kind: 'handoff' } }), 'goal.control.owner');
+  assert.equal(commandOperation(answer, { wait: { kind: 'question', recipientDigest } }), 'goal.control.owner');
+  assert.equal(commandOperation(answer), 'goal.control.owner');
+  assert.equal(commandOperation({ kind: 'goal_control', control: { kind: 'stop' } }, { wait: { kind: 'handoff', recipientDigest } }),
+    'goal.control.owner');
+  assert.equal(commandOperation(answer, { wait: { kind: 'handoff', recipientDigest: 'not-a-digest' } }), undefined);
+  const row = OPERATION_REGISTRY.find(entry => entry.operationId === 'goal.control.handoff_answer');
+  assert.deepEqual([row?.action, row?.resourceKinds, row?.channels, row?.roles, row?.privilege, row?.purposes, row?.approvalClass,
+    row?.grantSubject, row?.order], ['control', ['goal'], ['cli', 'api', 'gogo_telegram', 'worker'],
+    ['owner', 'admin', 'employee', 'specialist', 'service', 'external_agent'], 'command', ['execution'], 'none', 'none', 'none']);
+  const recipient = scenario('goal.control.handoff_answer', goal, { channel: 'gogo_telegram', role: 'specialist', subject: reviewer });
+  assert.equal(decide(recipient.context, recipient.request, { ...recipient.authority, handoffWait: { recipientDigest } }).code,
+    'allow', 'the recipient answers');
+  assert.equal(decide(recipient.context, recipient.request, recipient.authority).code, 'stale_handoff_recipient', 'missing wait fact');
+  assert.equal(decide(recipient.context, recipient.request, { ...recipient.authority,
+    handoffWait: { recipientDigest: canonicalDigest(owner) } }).code, 'stale_handoff_recipient', 'another recipient');
+  const ownerAnswer = scenario('goal.control.handoff_answer', goal);
+  assert.equal(decide(ownerAnswer.context, ownerAnswer.request, { ...ownerAnswer.authority, handoffWait: { recipientDigest } }).code,
+    'stale_handoff_recipient', 'the Goal Owner is not the recipient');
+});
+
+await test('D-25 every grant the gate can issue or delegate, it can revoke', () => {
+  const kinds = (operation: OperationId) => OPERATION_REGISTRY.find(row => row.operationId === operation)?.resourceKinds ?? [];
+  const revocable = new Set(kinds('grant.revoke'));
+  for (const kind of [...kinds('grant.issue_root'), ...kinds('grant.delegate')]) assert.ok(revocable.has(kind), 'not revocable: ' + kind);
+  for (const resource of [{ scope: gogo, kind: 'repository', resourceId: 'repo-123' },
+    { ...planAuthority().plan.path, kind: 'approval', resourceId: 'plan-1', taskId: null }] satisfies Resource[]) {
+    const revoke = scenario('grant.revoke', resource);
+    assert.equal(decide(revoke.context, revoke.request, revoke.authority).code, 'allow', 'scope Owner revokes ' + resource.kind);
+  }
 });
 
 await test('D-15 identity bindings record who named an admin', () => {
@@ -477,23 +533,28 @@ await test('U-V1-1/D-13 ACL mapping preserves Owner/member/viewer, never derives
   const acl = { users: [
     { id: '123456789', role: 'owner' }, { id: '987654321', role: 'member' }, { id: '555555555', role: 'viewer' },
   ] };
-  for (const user of mapV1Acl(acl)) assert.notEqual(user.role, 'admin', 'mapV1Acl yielded admin');
+  for (const user of mapV1Acl(acl).bindings) assert.notEqual(user.role, 'admin', 'mapV1Acl yielded admin');
   const next = seeded(7);
   for (let i = 0; i < 64; i++) {
     const role = ['owner', 'member', 'viewer'][next() % 3];
-    for (const user of mapV1Acl({ users: [{ id: String(1000 + (next() % 1_000_000)), role }] })) {
+    for (const user of mapV1Acl({ users: [{ id: String(1000 + (next() % 1_000_000)), role }] }).bindings) {
       assert.notEqual(user.role, 'admin', 'mapV1Acl yielded admin');
     }
   }
-  const mapped = mapV1Acl(acl);
-  assert.deepEqual(mapped, mapV1Acl(structuredClone(acl)));
+  const mapped = mapV1Acl(acl).bindings;
+  assert.deepEqual(mapV1Acl(acl), { bindings: mapV1Acl(structuredClone(acl)).bindings });
   assert.deepEqual(mapped, [
     { externalId: '123456789', role: 'owner', privileges: ['command', 'goal_read'] },
     { externalId: '987654321', role: 'employee', privileges: ['command', 'goal_read'] },
     { externalId: '555555555', role: 'employee', privileges: ['goal_read'] },
   ]);
   // V1 compares String(u.id), so a numeric id is the same identity.
-  assert.deepEqual(mapV1Acl({ users: [{ id: 987654321, role: 'member' }] }), [mapped[1]]);
+  assert.deepEqual(mapV1Acl({ users: [{ id: 987654321, role: 'member' }] }), { bindings: [mapped[1]] });
+  // D-23: the same SSM document may also carry the agent-manager pair; chat_id is returned and binds nothing.
+  for (const pair of [{ chat_id: '-1001234567', user_id: '123456789' }, { chat_id: -1001234567, user_id: 123456789 }]) {
+    assert.deepEqual(mapV1Acl({ ...acl, ...pair }), { bindings: mapped, chatId: '-1001234567' }, JSON.stringify(pair));
+  }
+  assert.deepEqual(mapV1Acl({ ...acl, user_id: '123456789' }), { bindings: mapped });
   for (const user of mapped) {
     const read = scenario('telegram.command.goal-status', goal, { role: user.role });
     const write = scenario('goal.create', goal, { channel: 'gogo_telegram', role: user.role });
@@ -509,7 +570,9 @@ await test('U-V1-1/D-13 ACL mapping preserves Owner/member/viewer, never derives
     { users: [{ id: '123', role: 'admin' }] }, { users: [{ id: '123', role: 'AgentManager' }] },
     { users: [{ id: '123', role: 'owner', roles: ['owner', 'member'] }] },
     { users: [{ id: '123', role: 'owner', name: 'Owner' }] },
-    { chat_id: '-1001234567', user_id: '123456789' }, { users: [] }, { users: [{ id: '012', role: 'owner' }] },
+    { chat_id: '-1001234567', user_id: '123456789' }, { chat_id: '-1001234567' }, { users: [] },
+    { ...acl, user_id: '987654321' }, { ...acl, user_id: '111111111' }, { ...acl, chat_id: 'chat' },
+    { ...acl, chat_id: '-1001234567', user_id: 1.5 }, { users: [{ id: '012', role: 'owner' }] },
     { users: [{ id: 1.5, role: 'owner' }] }, null,
   ];
   for (const input of ambiguous) assert.throws(() => mapV1Acl(input), /^Error: ambiguous_legacy_grant$/, JSON.stringify(input));

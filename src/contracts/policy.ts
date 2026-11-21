@@ -37,6 +37,7 @@ const allRoles = [...members, ...agents] as const;
 const evidenceKinds = ['brain', 'source', 'document', 'memory'] as const;
 const delegableKinds = ['agent', 'task', 'tool', ...evidenceKinds] as const;
 const scopeKinds = ['organization', 'personal_domain', 'workspace', 'product'] as const;
+const rootKinds = [...delegableKinds, 'repository', 'approval'] as const;
 
 type OperationOptions = Partial<Pick<Operation, 'approvalClass' | 'grantSubject' | 'order' | 'sharedRead'>>;
 
@@ -68,6 +69,9 @@ export const OPERATION_REGISTRY = Object.freeze([
   operation('goal.read', 'read', ['goal'], allChannels, allRoles, 'goal_read', ['planning', 'owner-review'], readOnly),
   operation('goal.control.owner', 'control', ['goal'], human, owner, 'command', ['execution'], signed),
   operation('goal.control.worker', 'control', ['goal'], worker, ['service'], 'command', ['execution'], { order: 'workflow' }),
+  // The recipient of a handoff answers it; decide() binds the caller to the wait's recipient digest.
+  operation('goal.control.handoff_answer', 'control', ['goal'], allChannels, allRoles, 'command', ['execution'],
+    { grantSubject: 'none' }),
   operation('plan.publish', 'publish', ['plan'], worker, ['service'], 'command', ['planning']),
   operation('plan.decide', 'decide', ['approval'], human, owner, 'command', ['owner-review'], signed),
   operation('plan.admit', 'admit', ['approval'], worker, ['service'], 'command', ['execution'],
@@ -103,9 +107,9 @@ export const OPERATION_REGISTRY = Object.freeze([
   operation('objection.close', 'close', ['task'], allChannels, allRoles, 'command', ['execution']),
   operation('grant.delegate', 'delegate', delegableKinds, ['cli', 'api', 'worker'], allRoles, 'command', ['access-control']),
   // The grantor or the scope Owner may revoke; decide() applies that rule using the trusted revocation fact.
-  operation('grant.revoke', 'revoke', delegableKinds, ['cli', 'api', 'worker'], allRoles, 'command', ['access-control'],
+  operation('grant.revoke', 'revoke', rootKinds, ['cli', 'api', 'worker'], allRoles, 'command', ['access-control'],
     { grantSubject: 'none' }),
-  operation('grant.issue_root', 'issue', [...delegableKinds, 'repository', 'approval'], provisioning, owner, 'command',
+  operation('grant.issue_root', 'issue', rootKinds, provisioning, owner, 'command',
     ['access-control'], scopeSigned),
   operation('identity.bind', 'bind', scopeKinds, provisioning, owner, 'command', ['access-control'], scopeSigned),
   telegram('goal-status', 'read', 'read'),
@@ -122,6 +126,17 @@ export const OPERATION_REGISTRY = Object.freeze([
 ]);
 
 export type OperationId = typeof OPERATION_REGISTRY[number]['operationId'];
+
+// Signing rows state the Owner role once, here; decide() does not re-check it. Scope signing has no shared read.
+type InvariantRow = Readonly<Pick<Operation, 'operationId' | 'approvalClass' | 'grantSubject' | 'sharedRead'>>
+  & { readonly roles: readonly Operation['roles'][number][] };
+export function registryInvariantViolations(registry: readonly InvariantRow[]): string[] {
+  return registry.filter(row => (row.approvalClass === 'owner_signature' || row.approvalClass === 'scope_owner_signature')
+    && (row.roles.length !== 1 || row.roles[0] !== 'owner')
+    || (row.approvalClass === 'scope_owner_signature' && (row.sharedRead || row.grantSubject !== 'none')))
+    .map(row => row.operationId);
+}
+if (registryInvariantViolations(OPERATION_REGISTRY).length > 0) throw new Error('invalid_operation_registry');
 const STATIC_COMMAND_OPERATIONS: Readonly<Record<string, OperationId>> = Object.freeze({
   create_goal: 'goal.create', publish_plan: 'plan.publish', record_decision: 'plan.decide',
   open_owner_review: 'owner_review.open', respond_owner_review: 'owner_review.respond', answer_plan_question: 'plan.answer',
@@ -130,14 +145,24 @@ const STATIC_COMMAND_OPERATIONS: Readonly<Record<string, OperationId>> = Object.
   reasoning_notice: 'reasoning.notice', append_usage: 'usage.append',
 });
 const CommandShape = z.object({ kind: z.string(), control: z.unknown().optional() });
+const CommandFacts = z.strictObject({
+  wait: z.object({ kind: z.string(), recipientDigest: digest.nullable().optional() }).optional(),
+}).optional();
 
 // goal_control maps by control kind: Owner controls are signed on a human channel, worker controls follow workflow order.
-export function commandOperation(command: unknown): OperationId | undefined {
+// An answer to a handoff wait with a recipient belongs to that recipient. `facts.wait` is read from the Goal head.
+export function commandOperation(command: unknown, facts?: unknown): OperationId | undefined {
   const parsed = CommandShape.safeParse(command);
-  if (!parsed.success) return undefined;
+  const known = CommandFacts.safeParse(facts);
+  if (!parsed.success || !known.success) return undefined;
   const { kind, control } = parsed.data;
   if (kind === 'goal_control') {
-    if (OwnerControlSchema.safeParse(control).success) return 'goal.control.owner';
+    const owned = OwnerControlSchema.safeParse(control);
+    const wait = known.data?.wait;
+    if (owned.success && owned.data.kind === 'answer' && wait?.kind === 'handoff' && wait.recipientDigest) {
+      return 'goal.control.handoff_answer';
+    }
+    if (owned.success) return 'goal.control.owner';
     return WorkerControlSchema.safeParse(control).success ? 'goal.control.worker' : undefined;
   }
   return Object.hasOwn(STATIC_COMMAND_OPERATIONS, kind) ? STATIC_COMMAND_OPERATIONS[kind] : undefined;
@@ -190,6 +215,7 @@ export const PolicyAuthoritySchema = z.strictObject({
   approval: ApprovalAuthoritySchema.optional(),
   goalOwner: SubjectSchema.optional(), workflowOrder: z.strictObject({ current: z.boolean() }).optional(),
   revocation: z.strictObject({ grantor: SubjectSchema, grantorActive: z.boolean() }).optional(),
+  handoffWait: z.strictObject({ recipientDigest: digest }).optional(),
 });
 export type PolicyAuthority = z.infer<typeof PolicyAuthoritySchema>;
 const ContextFacts = PolicyAuthoritySchema.pick({ membership: true, epoch: true, now: true }).strip();
@@ -257,7 +283,7 @@ const DenyCode = z.enum([
   'channel_not_allowed', 'environment_mismatch', 'role_not_allowed', 'cross_scope_resource',
   'grant_invalid_or_expired', 'grant_authority_unavailable', 'ambiguous_grant_authority', 'delegation_not_attenuated',
   'grant_subject_action_resource_mismatch', 'current_owner_approval_required',
-  'goal_owner_required', 'workflow_order_required', 'ambiguous_legacy_grant', 'scope_owner_required', 'revoke_not_authorized',
+  'goal_owner_required', 'workflow_order_required', 'ambiguous_legacy_grant', 'revoke_not_authorized', 'stale_handoff_recipient',
 ]);
 
 // Authority is resolved inside the caller's transaction. Input fields never select the membership or deployment.
@@ -348,18 +374,20 @@ export function decide(
       if (registered.action === 'export' && !verified.capability.exportAllowed) return finish('grant_subject_action_resource_mismatch');
     }
 
-    const scopeOwner = principal.role === 'owner' && sameScope(principal.scope, resource.scope);
-    if (registered.approvalClass === 'owner_signature') {
-      if (principal.role !== 'owner' || !authority.goalOwner || !sameSubject(principal.subject, authority.goalOwner)) {
-        return finish('goal_owner_required');
-      }
-    } else if (registered.approvalClass === 'scope_owner_signature' && !scopeOwner) {
-      return finish('scope_owner_required');
+    // scope_owner_signature needs no check here: its registry row (role owner, no shared read) is decided by steps 4 and 5.
+    if (registered.approvalClass === 'owner_signature'
+        && (!authority.goalOwner || !sameSubject(principal.subject, authority.goalOwner))) {
+      return finish('goal_owner_required');
     }
     if (registered.operationId === 'grant.revoke') {
       const revocation = authority.revocation;
       const grantor = revocation?.grantorActive === true && sameSubject(principal.subject, revocation.grantor);
+      const scopeOwner = principal.role === 'owner' && sameScope(principal.scope, resource.scope);
       if (!grantor && !scopeOwner) return finish('revoke_not_authorized');
+    }
+    if (registered.operationId === 'goal.control.handoff_answer'
+        && authority.handoffWait?.recipientDigest !== canonicalDigest(principal.subject)) {
+      return finish('stale_handoff_recipient');
     }
 
     const requiresApprovalCheck = registered.approvalClass === 'consumes_owner_approval'
@@ -407,16 +435,17 @@ function requestDigest(request: PolicyRequest): string {
 }
 
 const telegramId = z.string().regex(/^[1-9][0-9]{0,19}$/);
-// V1 shapes: `users[]` of `{id, role}` (string or numeric id, one role per id) is mapped. The single-user
-// agent-manager ACL `{chat_id, user_id}` carries no role, so it is refused like every other unmapped shape.
-const V1UserSchema = z.strictObject({
-  id: z.union([telegramId, z.int().positive().refine(Number.isSafeInteger).transform(String).pipe(telegramId)]),
-  role: z.enum(['owner', 'member', 'viewer']),
-});
+const numericId = (pattern: RegExp) =>
+  z.union([z.string().regex(pattern), z.int().refine(Number.isSafeInteger).transform(String).pipe(z.string().regex(pattern))]);
+// V1 reads one SSM document two ways: `users[]` of `{id, role}` (string or numeric id, one role per id) and the
+// agent-manager pair `chat_id` + `user_id`. Users are mapped; `user_id` must be a listed Owner; `chat_id` binds nothing.
 const TelegramAclSchema = z.strictObject({
-  users: z.array(V1UserSchema).min(1)
+  users: z.array(z.strictObject({ id: numericId(/^[1-9][0-9]{0,19}$/), role: z.enum(['owner', 'member', 'viewer']) })).min(1)
     .refine(users => new Set(users.map(user => user.id)).size === users.length, 'ambiguous_legacy_grant'),
-});
+  chat_id: numericId(/^-?[1-9][0-9]{0,19}$/).optional(),
+  user_id: numericId(/^[1-9][0-9]{0,19}$/).optional(),
+}).refine(acl => acl.user_id === undefined || acl.users.some(user => user.id === acl.user_id && user.role === 'owner'),
+  'ambiguous_legacy_grant');
 
 // An admin binding is imported only when the Owner names it; it never comes from a V1 role.
 export const LegacyBindingSchema = z.strictObject({ externalId: telegramId, role: z.literal('admin'), namedBy: id });
@@ -424,11 +453,12 @@ export const LegacyBindingSchema = z.strictObject({ externalId: telegramId, role
 export function mapV1Acl(input: unknown) {
   const parsed = TelegramAclSchema.safeParse(input);
   if (!parsed.success) return deny('ambiguous_legacy_grant');
-  return parsed.data.users.map(user => ({
+  const bindings = parsed.data.users.map(user => ({
     externalId: user.id,
     role: user.role === 'owner' ? 'owner' : 'employee',
     privileges: user.role === 'viewer' ? ['goal_read'] : ['command', 'goal_read'],
   } as const));
+  return { bindings, ...(parsed.data.chat_id !== undefined && { chatId: parsed.data.chat_id }) };
 }
 
 const authorizedBrand: unique symbol = Symbol('AuthorizedOperation');

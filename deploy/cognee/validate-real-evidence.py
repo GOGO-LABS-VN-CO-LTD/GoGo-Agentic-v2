@@ -223,8 +223,13 @@ def observe(lines):
         if not record:
             continue
         method, path, status = record.groups()
+        rewarm = re.fullmatch(r"/brain-real/(BR-\d{2}|bootstrap)/rewarm", path)
         marker = re.fullmatch(r"/brain-real/(BR-\d{2}|bootstrap)/(begin|end)", path)
-        if marker and method == "GET":
+        if rewarm and method == "GET":
+            # A re-warm marker belongs to the open window of the same row, never outside one.
+            require(active is not None and rewarm[1] == active)
+            rows[active].append((REWARM_MARK[0], REWARM_MARK[1], int(status), at))
+        elif marker and method == "GET":
             row, phase = marker.groups()
             require(row in IDS or row == "bootstrap")
             if phase == "begin":
@@ -290,6 +295,55 @@ WARMUP_MAX_MS = 6_000  # 5 s client bound plus rounding up of the measured durat
 WARMUP_TOLERANCE_MS = 250
 
 
+# Owner 2026-11-21 (option A, after LRU eviction made reopened datasets search in ~1.5 s): each
+# counted search is immediately preceded by one re-warm: a GET /brain-real/<row>/rewarm marker,
+# then one search 200 with the dataset owner's credential on the same dataset. It is excluded from
+# the verdict and its real duration is recorded (run_start bootstrapRewarmMs, row rewarmMs).
+# The control sees the re-warm's position, status and timing; the access log carries no body or
+# principal, so "same dataset, owner credential" is the candidate's claim (F-01).
+REWARM_MARK = ("GET", "rewarm", (404,))
+REWARM = search(200)
+# A counted search the harness issues without a re-warm, only where a plan says so: a retry
+# attempt right after a re-warmed one, a cancelled call finishing after unpause, or a gateway read
+# that may or may not reach the provider on a dataset searched just before it.
+UNWARMED = ("POST", "/search", (200,), "unwarmed")
+
+
+def rewarmed(plan):
+    result = []
+    for step in plan:
+        if len(step) == 4:
+            result.append(step[:3])
+            continue
+        if step[:2] == ("POST", "/search"):
+            result += [REWARM_MARK, REWARM]
+        result.append(step)
+    return result
+
+
+def observed_rewarms(events):
+    # Call only on a trace that matched a re-warmed plan: every marker is followed by its re-warm.
+    timings = []
+    for index, event in enumerate(events):
+        if event[:2] == REWARM_MARK[:2]:
+            following = events[index + 1]
+            require(following[:3] == ("POST", "/search", 200) and event[3] is not None and following[3] is not None)
+            timings.append(following[3] - event[3])
+    return timings
+
+
+def check_rewarms(claimed, events):
+    observed = observed_rewarms(events)
+    require(type(claimed) is list and len(claimed) == len(observed))
+    for value, seen in zip(claimed, observed):
+        count(value, WARMUP_MAX_MS)
+        require(seen >= 0 and abs(value - seen) <= WARMUP_TOLERANCE_MS)
+
+
+def prepared(plan):
+    return warmed(rewarmed(plan))
+
+
 def warmed(plan):
     result = []
     for step in plan:
@@ -349,15 +403,17 @@ def required_sequences(row, details):
     if row == "BR-13":
         return [[GRANT, OK, REVOKE, search(details["firstStatus"]), OK]]
     if row == "BR-09":
-        # Up to two cancelled calls may finish server-side after unpause.
-        return [POSTURE + [OK] * n for n in (1, 2, 3)]
+        # Paused calls are not re-warmed (they never reach Cognee before their deadline); up to two
+        # may finish server-side after unpause. The positive search after resume is re-warmed.
+        return [POSTURE + [UNWARMED] * n + [OK] for n in (0, 1, 2)]
     if row == "BR-11":
-        # The catalog fallback and up to two post-deletion gateway reads are optional.
+        # The catalog fallback is optional. Per mode: absent and positive searches, then a gateway
+        # read that may or may not reach the provider (not re-warmed: same dataset, just searched).
         return [
             FIXTURE + REGISTERED + [OK] + catalog + [(method, "/delete", (200, 204))]
-            + [OK] * n + FIXTURE * 2 + CITATIONS
+            + [OK, OK] + [UNWARMED] * first + [OK, OK] + [UNWARMED] * second + FIXTURE * 2 + CITATIONS
             for catalog in ([], [("GET", "/datasets/#1/data", (200,))])
-            for method in ("DELETE", "POST") for n in (4, 5, 6)
+            for method in ("DELETE", "POST") for first in (0, 1) for second in (0, 1)
         ]
     plans = {
         "BR-01": POSTURE,
@@ -377,7 +433,8 @@ def required_sequences(row, details):
         "BR-27": USER + FIXTURE + [GRANT] + TURN * 3 + [REVOKE],
         "BR-29": POSTURE + [OK],
         "BR-30": TWO_TARGETS + GRANTS + [OK, OK] + GRANTS + [REVOKE],
-        "BR-31": POSTURE + [("POST", "/auth/login", (400, 401)), GRANT, OK, OK, OK, REVOKE],
+        # The retry's second attempt follows the re-warmed first one on the same dataset.
+        "BR-31": POSTURE + [("POST", "/auth/login", (400, 401)), GRANT, OK, OK, UNWARMED, REVOKE],
         "BR-33": TWO_TARGETS + [OK, OK, DENIED, OK, ("POST", "/permissions/datasets/#2", (200,)), OK,
                                 ("DELETE", "/permissions/datasets/#2", (200,)), DENIED, OK, REVOKE],
     }
@@ -390,10 +447,13 @@ def corroborate(row, details, events, paused):
         # Each four-permission snapshot runs concurrently via Promise.all.
         # Sort only within its fixed window, preserving both search boundaries.
         events = list(events)
-        prefix = len(warmed(TWO_TARGETS))
-        for offset in (prefix, prefix + len(GRANTS) + 2):
+        plan = prepared(required_sequences(row, details)[0])
+        windows = [index for index, step in enumerate(plan) if step[1].startswith("/permissions/principals/")]
+        require(len(windows) == 2 * len(GRANTS))
+        for offset in (windows[0], windows[len(GRANTS)]):
+            require(windows[windows.index(offset) + len(GRANTS) - 1] == offset + len(GRANTS) - 1)
             events[offset:offset + len(GRANTS)] = sorted(events[offset:offset + len(GRANTS)])
-    for plan in map(warmed, required_sequences(row, details)):
+    for plan in map(prepared, required_sequences(row, details)):
         if matches(plan, events):
             return
     raise ValueError("invalid evidence")
@@ -412,9 +472,10 @@ def validate(directory, evidence, run, candidate, image, openapi, budget, succes
     start, *rows = map(decode, lines)
     require(type(start) is dict and start.keys() == METADATA | {"event", "input"})
     require(start["event"] == "run_start")
-    shape(start["input"], "partitions fixtureCount bootstrapWarmupMs")
+    shape(start["input"], "partitions fixtureCount bootstrapWarmupMs bootstrapRewarmMs")
     # One warm-up per bootstrap partition; fewer only when bootstrap failed (then no row can pass).
     warmup_durations(start["input"]["bootstrapWarmupMs"], len(PARTITIONS))
+    warmup_durations(start["input"]["bootstrapRewarmMs"], 64)
     require(start["input"]["partitions"] == PARTITIONS)
     count(start["input"]["fixtureCount"], 256)
     pins, fixture_count = inputs
@@ -454,14 +515,17 @@ def validate(directory, evidence, run, candidate, image, openapi, budget, succes
         if row in LANE_C:
             require(status == "LANE_C" and actual == "outside_lane_b")
         elif status == "PASS":
-            require(row in observations and type(actual) is dict and "warmupMs" in actual)
-            warmups = actual["warmupMs"]
+            require(row in observations and type(actual) is dict and "warmupMs" in actual and "rewarmMs" in actual)
+            warmups, rewarms = actual["warmupMs"], actual["rewarmMs"]
             warmup_durations(warmups)
-            actual = {key: value for key, value in actual.items() if key != "warmupMs"}
+            warmup_durations(rewarms, 128)
+            actual = {key: value for key, value in actual.items() if key not in ("warmupMs", "rewarmMs")}
             validate_details(row, actual)
             corroborate(row, actual, observations[row], paused)
             # One warm-up per cognify in this row, each agreeing with the control-observed timing.
             check_warmups(warmups, observations[row])
+            # One re-warm per re-warmed counted search, each agreeing with the control timing.
+            check_rewarms(rewarms, observations[row])
             if row == "BR-09":
                 require(actual["deadlinesMs"] == [min(200, search_ms), search_ms])
             if row == "BR-11":
@@ -476,9 +540,10 @@ def validate(directory, evidence, run, candidate, image, openapi, budget, succes
     if any(entry["status"] == "PASS" for entry in rows):
         # A passing row needs the whole bootstrap trace: exactly one warm-up per partition and no
         # other search, with each recorded duration matching the control-observed timing.
-        require("bootstrap" in observations and matches(warmed(BOOTSTRAP), observations["bootstrap"]))
+        require("bootstrap" in observations and matches(prepared(BOOTSTRAP), observations["bootstrap"]))
         require(len(start["input"]["bootstrapWarmupMs"]) == len(PARTITIONS))
         check_warmups(start["input"]["bootstrapWarmupMs"], observations["bootstrap"])
+        check_rewarms(start["input"]["bootstrapRewarmMs"], observations["bootstrap"])
     require(successful == all(entry["status"] in {"PASS", "LANE_C"} for entry in rows))
 
     measured = next((entry["actual"]["elapsedMs"] for entry in rows

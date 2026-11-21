@@ -22,7 +22,7 @@ TRACE = {
     "BR-05": "create add cognify warm anon deny ok ok ok ok",
     "BR-06": "anon deny ok ok create add cognify warm anon deny ok ok ok",
     "BR-08": "anon deny ok",
-    "BR-09": "anon deny ok ok",
+    "BR-09": "anon deny ok ok",  # paused calls never reach Cognee; up to two may land late
     "BR-11": ("create add cognify warm anon deny ok ok ok delete ok ok ok ok "
               "create add cognify warm create add cognify warm anon deny ok ok ok ok ok ok"),
     "BR-12": ("create add cognify warm anon deny ok ok ok create add cognify warm anon deny ok ok ok ok "
@@ -38,7 +38,7 @@ TRACE = {
     "BR-29": "anon deny ok ok",
     "BR-30": ("create create add cognify warm add cognify warm grant anon deny ok ok anon deny ok ok "
               "read write deleteGrant share ok ok share deleteGrant write read revoke"),
-    "BR-31": "anon deny ok badLogin grant ok ok ok revoke",
+    "BR-31": "anon deny ok badLogin grant ok ok late revoke",
     "BR-33": ("create create add cognify warm add cognify warm grant anon deny ok ok anon deny ok ok "
               "ok ok deny ok grant2 ok revoke2 deny ok revoke"),
 }
@@ -46,6 +46,23 @@ TRACE = {
 BOOTSTRAP_TRACE = ("anonList register login " + "register login create add cognify warm " * 4
                    + "anon deny ok " + TRACE["BR-25"])
 WARM_MS = 1544
+REWARM_MS = 412
+# Counted searches. Each one is preceded by its re-warm marker and re-warm search (Owner
+# 2026-11-21, option A); `late` is a counted search the plan allows without a re-warm.
+COUNTED = {"anon", "deny", "ok"}
+
+
+def tokens_of(trace):
+    expanded = []
+    for token in trace.split():
+        if token in COUNTED:
+            expanded += ["mark", "rewarm"]
+        expanded.append(token)
+    return expanded
+
+
+def rewarms_in(trace, ms=REWARM_MS):
+    return [ms] * tokens_of(trace).count("rewarm")
 
 
 def requests(row, trace=None):
@@ -77,10 +94,15 @@ def requests(row, trace=None):
     for name in ("read", "write", "delete", "share"):
         route = "/permissions/principals/" + first + "/datasets?permission_name=" + name
         routes["deleteGrant" if name == "delete" else name] = ("GET", route, 200)
-    return [routes[name] for name in (trace or TRACE[row]).split()]
+    routes["mark"] = ("GET", "@rewarm", 404)
+    routes["rewarm"] = ("POST", "/search", 200)
+    routes["late"] = ("POST", "/search", 200)
+    routes["catalog"] = ("GET", "/datasets/" + first + "/data", 200)
+    routes["postDelete"] = ("POST", "/delete", 200)
+    return [routes[name] for name in tokens_of(trace or TRACE[row])]
 
 
-def observations(row, records, warm_ms=WARM_MS, stamped=True):
+def observations(row, records, warm_ms=WARM_MS, stamped=True, rewarm_ms=REWARM_MS):
     # Lines as `docker logs --timestamps` emits them. Each line is 10 ms after the previous one,
     # except a warm-up response, which arrives warm_ms after its cognify response.
     clock = [1_795_000_000_000.0]
@@ -99,7 +121,9 @@ def observations(row, records, warm_ms=WARM_MS, stamped=True):
     for record in records:
         method, route, status = record
         warm = previous is not None and previous[:2] == ("POST", "/cognify") and route == "/search"
-        lines.append(access(method, "/api/v1" + route, status, warm_ms if warm else 10.0))
+        rewarm = previous is not None and previous[1] == "@rewarm" and route == "/search"
+        target = f"/brain-real/{row}/rewarm" if route == "@rewarm" else "/api/v1" + route
+        lines.append(access(method, target, status, warm_ms if warm else rewarm_ms if rewarm else 10.0))
         previous = record
     lines.append(access("GET", f"/brain-real/{row}/end", 404))
     return validator["observe"](lines)
@@ -139,7 +163,7 @@ class OrderedRequests(unittest.TestCase):
 
     def test_each_cognify_needs_exactly_one_warmup(self):
         for row in [row for row in TRACE if "cognify" in TRACE[row]]:
-            tokens = TRACE[row].split()
+            tokens = tokens_of(TRACE[row])
             records = requests(row)
             index = tokens.index("warm")
             with self.subTest(row=row, change="missing"), self.assertRaises(ValueError):
@@ -151,7 +175,7 @@ class OrderedRequests(unittest.TestCase):
 
     def test_outsider_reads_use_the_real_dataset_routes(self):
         records = requests("BR-25")
-        tokens = TRACE["BR-25"].split()
+        tokens = tokens_of(TRACE["BR-25"])
         for token, leak in (("outsiderData2", ("GET", "/datasets/00000000-0000-4000-8000-000000000002/data", 200)),
                             ("outsiderGraph3", ("GET", "/datasets/00000000-0000-4000-8000-000000000003/graph", 200)),
                             ("outsiderData1", requests(None, "bareDetail1")[0]),
@@ -169,7 +193,7 @@ class OrderedRequests(unittest.TestCase):
 
     def test_search_order_and_reported_denial(self):
         records = requests("BR-03")
-        records[3] = (*records[3][:2], 404)
+        records[-1] = (*records[-1][:2], 404)
         with self.assertRaises(ValueError):
             self.check("BR-03", records)
         records = requests("BR-08")
@@ -179,28 +203,70 @@ class OrderedRequests(unittest.TestCase):
     def test_distinct_datasets_and_permissions(self):
         for row, original, duplicate in (("BR-25", "outsiderData3", "outsiderData2"), ("BR-30", "read", "write")):
             records = requests(row)
-            tokens = TRACE[row].split()
+            tokens = tokens_of(TRACE[row])
             records[tokens.index(original)] = records[tokens.index(duplicate)]
             with self.subTest(row=row), self.assertRaises(ValueError):
                 self.check(row, records)
 
     def test_optional_provider_traffic_is_bounded_and_ordered(self):
         records = requests("BR-09")
-        self.check("BR-09", records + records[-2:])
+        for late in ("", "late ", "late late "):
+            self.check("BR-09", requests(None, "anon deny ok " + late + "ok"))
         with self.assertRaises(ValueError):
             self.check("BR-09", records, paused=False)
-        with self.assertRaises(ValueError):
-            self.check("BR-09", records + records[-1:] * 3)
+        for invalid in ("anon deny ok late late late ok", "anon deny ok ok late",
+                        "anon deny ok late"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.check("BR-09", requests(None, invalid))
         # A denied wired turn makes no provider call; an extra search in BR-27 fails.
         with self.assertRaises(ValueError):
             self.check("BR-27", requests("BR-27")[:-1] + [requests("BR-27")[-2], requests("BR-27")[-1]])
-        records = requests("BR-11")
-        index = TRACE["BR-11"].split().index("delete")
-        catalog = requests("BR-25")[3][1] + "/data"
-        records[index:index + 1] = [("GET", catalog, 200), ("POST", "/delete", 200), *records[index + 1:index + 3]]
-        self.check("BR-11", records)
+        trace = TRACE["BR-11"]
+        for after in ("ok ok late ok ok", "ok ok ok ok late", "ok ok late ok ok late"):
+            self.check("BR-11", requests(None, trace.replace("delete ok ok ok ok", "catalog postDelete " + after)))
+        for invalid in ("ok ok late late ok ok", "late ok ok ok ok", "ok ok ok ok late late"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.check("BR-11", requests(None, trace.replace("delete ok ok ok ok", "delete " + invalid)))
         with self.assertRaises(ValueError):
-            self.check("BR-11", records + records[-1:])
+            self.check("BR-11", requests("BR-11") + requests("BR-11")[-1:])
+
+    def test_each_counted_search_has_exactly_one_rewarm(self):
+        # Owner 2026-11-21 (option A): one re-warm right before each counted search, never counted.
+        for row in TRACE:
+            tokens = tokens_of(TRACE[row])
+            records = requests(row)
+            if "mark" not in tokens:
+                continue
+            self.check(row, records)  # the correctly re-warmed trace passes
+            index = tokens.index("mark")
+            variants = {
+                "missing re-warm": records[:index] + records[index + 2:],
+                "missing marker": records[:index] + records[index + 1:],
+                "missing re-warm search": records[:index + 1] + records[index + 2:],
+                "two re-warms": records[:index + 2] + records[index:index + 2] + records[index + 2:],
+                # The re-warm stands in for the counted search: the counted search itself is absent.
+                "re-warm counted toward verdict": records[:index + 2] + records[index + 3:],
+                "re-warm denied": records[:index + 1] + [("POST", "/search", 403)] + records[index + 2:],
+                "marker after re-warm": records[:index] + [records[index + 1], records[index]] + records[index + 2:],
+                "unpaired extra re-warm at end": records + records[index:index + 2],
+            }
+            for name, changed in variants.items():
+                with self.subTest(row=row, change=name), self.assertRaises(ValueError):
+                    self.check(row, changed)
+
+    def test_rewarm_marker_only_inside_its_own_window(self):
+        def access(request, status="404 Not Found"):
+            return f'INFO:     172.18.0.4:30123 - "{request} HTTP/1.1" {status}\n'
+        begin, end = access("GET /brain-real/BR-01/begin"), access("GET /brain-real/BR-01/end")
+        observe = validator["observe"]
+        self.assertEqual(observe([begin, access("GET /brain-real/BR-01/rewarm"), end]),
+                         {"BR-01": [("GET", "rewarm", 404, None)]})
+        for invalid in ([access("GET /brain-real/BR-01/rewarm"), begin, end],
+                        [begin, end, access("GET /brain-real/BR-01/rewarm")],
+                        [begin, access("GET /brain-real/BR-03/rewarm"), end],
+                        [access("GET /brain-real/bootstrap/rewarm")]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                observe(invalid)
 
 
 class Receipts(unittest.TestCase):
@@ -232,6 +298,7 @@ class Receipts(unittest.TestCase):
         }
         self.entries = [{**metadata, "event": "run_start", "input": {
             "partitions": validator["PARTITIONS"], "fixtureCount": size, "bootstrapWarmupMs": [WARM_MS] * 4,
+            "bootstrapRewarmMs": rewarms_in(BOOTSTRAP_TRACE),
         }}]
         tap_lines = []
         for index, (row, plan) in enumerate(IDS.items(), 1):
@@ -241,7 +308,7 @@ class Receipts(unittest.TestCase):
                 status, tag = "PASS", "ok"
                 actual = {"protectedReads": 0, "outcome": "unverified", "before": fixture, "after": fixture,
                           "verified": 1, "verifiedDigest": fixture, "omitted": 2, "reasons": ["denied", "unverified"],
-                          "warmupMs": [1544]}
+                          "warmupMs": [1544], "rewarmMs": rewarms_in(TRACE["BR-06"])}
             else:
                 status, actual, tag = "FAIL", "bootstrap_or_provider_contract_failed", "not ok"
             proof = {"id": row, "input": {"fixtureManifestDigest": fixture, "scenario": plan}, "expected": plan,
@@ -323,6 +390,13 @@ class Receipts(unittest.TestCase):
             "row warm-up beyond bound": lambda e: e[row]["actual"].__setitem__("warmupMs", [60_000]),
             "bootstrap warm-ups missing": lambda e: e[0]["input"].pop("bootstrapWarmupMs"),
             "bootstrap warm-ups too many": lambda e: e[0]["input"].__setitem__("bootstrapWarmupMs", [1] * 5),
+            "row re-warms missing": lambda e: e[row]["actual"].pop("rewarmMs"),
+            "row re-warm count short": lambda e: e[row]["actual"]["rewarmMs"].pop(),
+            "row re-warm count long": lambda e: e[row]["actual"]["rewarmMs"].append(REWARM_MS),
+            "row re-warm not a duration": lambda e: e[row]["actual"]["rewarmMs"].__setitem__(0, "412"),
+            "row re-warm beyond bound": lambda e: e[row]["actual"]["rewarmMs"].__setitem__(0, 60_000),
+            "bootstrap re-warms missing": lambda e: e[0]["input"].pop("bootstrapRewarmMs"),
+            "bootstrap re-warm count short": lambda e: e[0]["input"]["bootstrapRewarmMs"].pop(),
         }
         for name, change in cases.items():
             with self.subTest(name):
@@ -344,7 +418,7 @@ class Receipts(unittest.TestCase):
         self.verify()
 
     def test_bootstrap_trace_has_one_warmup_per_partition_and_no_other_search(self):
-        tokens = BOOTSTRAP_TRACE.split()
+        tokens = tokens_of(BOOTSTRAP_TRACE)
         records = requests(None, BOOTSTRAP_TRACE)
         first_warm = tokens.index("warm")
         variants = {
@@ -378,6 +452,19 @@ class Receipts(unittest.TestCase):
                                      **observations("BR-06", requests("BR-06"), row_ms)}
                 with self.assertRaises(ValueError):
                     self.verify()
+        # Re-warms are timed from their marker line to their search line, like the warm-ups.
+        for name, (bootstrap_ms, row_ms) in {"row re-warm longer than claimed": (REWARM_MS, REWARM_MS + 251),
+                                             "row re-warm shorter than claimed": (REWARM_MS, 1),
+                                             "bootstrap re-warm longer than claimed": (REWARM_MS + 400, REWARM_MS)}.items():
+            with self.subTest(name):
+                self.observations = {**observations("bootstrap", bootstrap, rewarm_ms=bootstrap_ms),
+                                     **observations("BR-06", requests("BR-06"), rewarm_ms=row_ms)}
+                with self.assertRaises(ValueError):
+                    self.verify()
+        for row_ms in (REWARM_MS - 80, REWARM_MS + 200):
+            self.observations = {**observations("bootstrap", bootstrap),
+                                 **observations("BR-06", requests("BR-06"), rewarm_ms=row_ms)}
+            self.verify()
         with self.subTest("unstamped log"):
             self.observations = {**observations("bootstrap", bootstrap, stamped=False),
                                  **observations("BR-06", requests("BR-06"), stamped=False)}
@@ -448,8 +535,10 @@ class Receipts(unittest.TestCase):
                 self.verify()
 
     def test_pass_receipts_need_grant_revoke_and_all_outsider_reads(self):
-        for row, actual in (("BR-13", {"firstSearchMs": 1, "firstStatus": 403, "warmupMs": []}),
-                            ("BR-25", {"partitions": 4, "modes": validator["MODES"], "warmupMs": []})):
+        for row, actual in (("BR-13", {"firstSearchMs": 1, "firstStatus": 403, "warmupMs": [],
+                                       "rewarmMs": rewarms_in(TRACE["BR-13"])}),
+                            ("BR-25", {"partitions": 4, "modes": validator["MODES"], "warmupMs": [],
+                                       "rewarmMs": rewarms_in(TRACE["BR-25"])})):
             index = int(row[3:])
             entry = self.entries[index]
             entry.update(status="PASS", actual=actual)
@@ -461,7 +550,7 @@ class Receipts(unittest.TestCase):
             self.observations.update(observations(row, records))
             self.verify()
             for i, (_, path, _) in enumerate(records):
-                if path != "/search":
+                if path not in ("/search", "@rewarm"):
                     with self.subTest(row=row, index=i), self.assertRaises(ValueError):
                         self.observations.update(observations(row, records[:i] + records[i + 1:]))
                         self.verify()
@@ -502,7 +591,7 @@ class Receipts(unittest.TestCase):
     def test_control_rejects_missing_or_extra_live_searches(self):
         records = requests("BR-30")
         for extra in (-1, 1):
-            index = TRACE["BR-30"].split().index("ok")
+            index = tokens_of(TRACE["BR-30"]).index("ok")
             modified = records[:index] + [records[index]] * (1 + extra) + records[index + 1:]
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 validator["corroborate"]("BR-30", {}, observations("BR-30", modified)["BR-30"], False)

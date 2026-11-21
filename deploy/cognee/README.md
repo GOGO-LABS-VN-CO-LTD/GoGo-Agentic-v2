@@ -70,6 +70,25 @@ re-signed at 2 CPU / 6 GiB / 10 GiB before `BRAIN_REAL_GATE0=approved` is used f
 The warm-up search after each cognify stays as well. It is never measured, and the validator times
 it from the daemon timestamps of the access log.
 
+Re-warm before each counted search (Owner decision 2026-11-21, option A). With more than eight
+datasets open, the LRU evicts the oldest, and the first search on a reopened dataset took about
+1.5 s, over `SEARCH_MS=1000` (manual runs 9028–9030: BR-13, 14, 17, 19 and 23). The harness
+therefore re-warms right before every counted search: a `GET /brain-real/<row>/rewarm` marker, then
+one search on the same dataset with its owner's credential under the 5 s admin bound. The re-warm is
+excluded from the verdict, and its real duration is recorded (`bootstrapRewarmMs`, row `rewarmMs`).
+`SEARCH_MS` is unchanged. The validator applies the same rules as for the post-cognify warm-up. Each
+re-warm sits inside its row's window, directly before its counted search. Its duration must match
+the marker-to-search timing within 250 ms. There is exactly one per counted search, and an unpaired
+re-warm, a second re-warm, a missing one, or a re-warm standing in for the counted search fails the
+row. Only three counted searches carry no re-warm, and only where the plan says so: the second
+attempt of the BR-31 retry, a BR-09 call that finishes after unpause, and the BR-11 gateway read
+that may or may not reach the provider. The access log carries no body or principal, so "same
+dataset, owner credential" is the harness's claim, covered by a unit test, not something the
+control can see (F-01). The rule that rejects searches outside the windows still applies.
+**Production finding for G8:** a dataset reopened after LRU eviction answers its first search in
+about 1.5 s, so production sizing of `DATABASE_MAX_LRU_CACHE_SIZE` against the working set of
+datasets (and its memory, about 0.35–0.44 GB per open dataset) needs a decision there.
+
 Suite container caps. Gate 0 phase e runs Cognee (2 CPU, 6 GiB, 10 GiB) beside
 two 1 CPU / 1 GiB containers (Postgres and Temporal). The real run uses the
 same cap envelope: Cognee, the registry at 1 CPU / 1 GiB and the suite at

@@ -2276,10 +2276,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
       // Grant and membership revocation touch no denial journal, so the shared restore fixture is unaffected.
       const revoker = pool('test', undefined, 1, 'r01c-revoker');
       t3.after(() => close(revoker).then(() => undefined));
-      type Append = { entered: Promise<number | undefined>; resume: () => Promise<void>; result: Promise<unknown> };
       type Grant = Awaited<ReturnType<typeof ownerSetup>>['grant'];
       type Draft = Awaited<ReturnType<typeof ownerSetup>>['draft'];
-      const realAppend = async (draft: Draft, entry: CritiqueEntry, grant: Grant): Promise<Append> => {
+      const realAppend = async (draft: Draft, entry: CritiqueEntry, grant: Grant) => {
         const holder = await observer.connect();
         await holder.query('BEGIN');
         await holder.query('LOCK TABLE v2.plan_critique_entries IN SHARE ROW EXCLUSIVE MODE');
@@ -2295,34 +2294,14 @@ void test('PostgreSQL + pgvector persistence and restore', {
           await holder.query('ROLLBACK').finally(() => holder.release());
         } };
       };
-      // Mutant: authorize in one transaction, commit, then write in another without re-checking the authority.
-      const splitAppend = (draft: Draft, entry: CritiqueEntry, grant: Grant): Promise<Append> => {
-        const keys = [scopeKey(gogo), draft.path.goalId, draft.path.planId, planDigest(draft), critiqueEntryKey(entry)];
-        const paused = pauseCallback(async pause => {
-          await attestBroker.run(contexts.gogo, control, sql => sql.query(`SELECT v2.control_grant($1,$2,$3,$4,$5,$6,'approval',$7,
-            'approve','command',$8,$9,$10,$7,NULL) AS allowed`, [scopeKey(gogo), grant.grantId, grant.revision, grant.revokeEpoch,
-            grant.grantee.actorId, grant.grantee.principalId, draft.path.planId, grant.capability.capabilityId, grant.policyVersion,
-            draft.path.goalId]));
-          await pause();
-          await withConnection(observer, sql => sql.query(`INSERT INTO v2.plan_critique_entries
-            (scope_id,goal_id,plan_id,plan_digest,entry_id,body,attested) VALUES ($1,$2,$3,$4,$5,$6,true)`, [...keys, entry]));
-        });
-        paused.result.catch(() => undefined);
-        let released = false;
-        return Promise.resolve({ entered: paused.pending.then(() => undefined), result: paused.result, resume: () => {
-          if (!released) paused.resume();
-          released = true;
-          return Promise.resolve();
-        } });
-      };
       const asProvision = (statement: string) => withConnection(revoker, client => transaction(client, async sql => {
         await sql.query('SET LOCAL ROLE v2_provision');
         await sql.query(statement, [scopeKey(gogo), principals.gogo.principalId]);
       }));
-      const scenario = async (key: string, start: typeof realAppend, revoke: (grant: Grant) => string, restore: string | null,
+      const scenario = async (key: string, revoke: (grant: Grant) => string, restore: string | null,
         refused: RegExp) => {
         const { target, draft, grant, choice } = await ownerSetup('r01c-' + key, ['r01c-' + key + '-a', 'r01c-' + key + '-b']);
-        const append = await start(draft, choice('owner_debt', 'r01c-' + key + '-a', 'r01c-' + key + '-debt'), grant);
+        const append = await realAppend(draft, choice('owner_debt', 'r01c-' + key + '-a', 'r01c-' + key + '-debt'), grant);
         let revoking: Promise<unknown> = Promise.resolve();
         try {
           const appendPid = await append.entered;
@@ -2342,9 +2321,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
             'revocation must wait on the open append backend');
         } finally {
           await append.resume();
-          await append.result.catch(() => undefined);
+          await append.result;
         }
-        await append.result;
         await within(revoking, 'revocation did not finish after the append committed', 10_000);
         try {
           assert.equal((await counts(target.goalId)).entries, 3, 'the append authorized before revocation commits once');
@@ -2357,11 +2335,41 @@ void test('PostgreSQL + pgvector persistence and restore', {
       };
       const revokeGrant = () => 'UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch+1 WHERE (scope_id,grant_id)=($1,$2)';
       const deactivate = () => 'UPDATE v2.memberships SET active=false WHERE (scope_id,principal_id)=($1,$2)';
-      await scenario('grant', realAppend, revokeGrant, null, /grant_unavailable/);
-      await scenario('membership', realAppend, deactivate,
+      await scenario('grant', revokeGrant, null, /grant_unavailable/);
+      await scenario('membership', deactivate,
         'UPDATE v2.memberships SET active=true WHERE (scope_id,principal_id)=($1,$2)', /goal_unavailable/);
-      // The same assertions detect an append that splits authorization from its write.
-      await assert.rejects(scenario('split', splitAppend, revokeGrant, null, /grant_unavailable/), assert.AssertionError);
+      const { target, draft, grant, choice } = await ownerSetup('r01c-split', ['r01c-split-a']);
+      const entry = choice('owner_debt', 'r01c-split-a', 'r01c-split-debt');
+      const keys = [scopeKey(gogo), target.goalId, draft.path.planId, planDigest(draft), critiqueEntryKey(entry)];
+      const readEntry = () => withConnection(observer, sql => sql.query(`SELECT body,attested FROM v2.plan_critique_entries
+        WHERE (scope_id,goal_id,plan_id,plan_digest,entry_id)=($1,$2,$3,$4,$5)`, keys));
+      // Mutant: commit authorization, then park before the independent write.
+      const splitAppend = pauseCallback(async pause => {
+        const checked = await attestBroker.run(contexts.gogo, control, sql => sql.query(`SELECT v2.control_grant($1,$2,$3,$4,$5,$6,'approval',$7,
+          'approve','command',$8,$9,$10,$7,NULL) AS allowed`, [scopeKey(gogo), grant.grantId, grant.revision, grant.revokeEpoch,
+          grant.grantee.actorId, grant.grantee.principalId, draft.path.planId, grant.capability.capabilityId, grant.policyVersion,
+          target.goalId]));
+        assert.equal(checked.rows[0]?.allowed, true);
+        await pause();
+        await withConnection(observer, sql => sql.query(`INSERT INTO v2.plan_critique_entries
+          (scope_id,goal_id,plan_id,plan_digest,entry_id,body,attested) VALUES ($1,$2,$3,$4,$5,$6,true)`, [...keys, entry]));
+      });
+      await splitAppend.pending;
+      try {
+        await within(provision(revoker, async sql => {
+          const updated = await sql.query(revokeGrant(), [scopeKey(gogo), grant.grantId]);
+          assert.equal(updated.rowCount, 1);
+        }), 'revocation did not commit while the split append was parked', 10_000);
+        await assert.rejects(ledger.append(contexts.gogo, draft, entry, attestCritique(contexts.gogo, draft, entry, grant)),
+          /grant_unavailable/);
+        assert.deepEqual((await readEntry()).rows, []);
+        assert.equal((await counts(target.goalId)).entries, 2);
+      } finally {
+        splitAppend.resume();
+        await splitAppend.result;
+      }
+      assert.deepEqual((await readEntry()).rows, [{ body: entry, attested: true }]);
+      assert.equal((await counts(target.goalId)).entries, 3);
     });
 
     await t2.test('R01-f concurrent Owner decisions on one finding: both wait on the Goal lock, exactly one is recorded', async () => {

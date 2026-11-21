@@ -51,12 +51,23 @@ type Assertion = Issue['checkboxes'][number]['assertions'][number];
 const expectedTasks = Array.from({ length: 40 }, (_, index) => taskNumber(index + 1));
 const approvedEdgeCount = 173;
 const approvedDagDigest = '912abd1ca65b6dcb0455dbc74a4c72bfb80f57ad7bba65df53bf567786a55df8';
-const assertionBaselineDigest = '7bd058908456a18b79700dca99d5bacf74afcdbc25cec37420dc12797be8edf4';
+const assertionBaselineDigest = '54ae7028d5e9eea5d65159ad26601f85d0f45cc2cdda59243840b50f90e9d325';
 
-export const pinnedAssertionFields = ['accountable_task', 'gate', 'assertion', 'environment', 'closing_evidence'] as const;
+const pinnedTextFields = ['accountable_task', 'gate', 'assertion', 'environment', 'closing_evidence'] as const;
+export const pinnedAssertionFields = [...pinnedTextFields, 'prerequisites'] as const;
+
+// A core assertion's direct `V2-nnn.core` references are pinned to the approved DAG by the predecessor check and are
+// rewritten by refresh-ac when an edge is added, so they stay outside the digest. Every other prerequisite is pinned.
+// The set is sorted, so reordering is not a change; dropping, adding or substituting a reference is.
+export function pinnedPrerequisites(assertion: Pick<Assertion, 'gate' | 'prerequisites'>): string[] {
+  return assertion.prerequisites
+    .filter((ref) => assertion.gate !== 'core' || !/^V2-\d{3}\.core$/.test(ref))
+    .sort();
+}
 
 export function assertionFieldDigests(assertion: Assertion): string[] {
-  return pinnedAssertionFields.map((field) => createHash('sha256').update(assertion[field], 'utf8').digest('hex'));
+  const sha256 = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
+  return [...pinnedTextFields.map((field) => sha256(assertion[field])), sha256(JSON.stringify(pinnedPrerequisites(assertion)))];
 }
 
 function readAssertionBaseline(inputs: string): Map<string, string[]> {
@@ -305,8 +316,9 @@ export function checkAc(docs: string): void {
     // Unknown IDs are diagnosed by the parent and ID coverage checks below.
     const expected = baseline.get(assertion.id);
     if (!expected) continue;
+    // Prerequisites are compared after the structural prerequisite rules below, which give the specific diagnosis.
     for (const [index, digest] of assertionFieldDigests(assertion).entries()) {
-      if (digest !== expected[index]) {
+      if (pinnedAssertionFields[index] !== 'prerequisites' && digest !== expected[index]) {
         throw new Error(`${assertion.id}: ${pinnedAssertionFields[index]} disagrees with the baseline`);
       }
     }
@@ -353,6 +365,13 @@ export function checkAc(docs: string): void {
     markdownRows.push(markdownRow(issue.issue, issue.task, actual));
   }
   unique(ids, 'Atomic assertion IDs');
+  const prerequisiteIndex = pinnedAssertionFields.indexOf('prerequisites');
+  for (const assertion of assertions) {
+    const expected = baseline.get(assertion.id);
+    if (expected && assertionFieldDigests(assertion)[prerequisiteIndex] !== expected[prerequisiteIndex]) {
+      throw new Error(`${assertion.id}: prerequisites disagrees with the baseline`);
+    }
+  }
   const inOverlay = (id: string) => /^#(?:3[1-9]|40):/.test(id);
   const expectedIds = [...baseline.keys()];
   const expectedOverlay = expectedIds.filter(inOverlay);

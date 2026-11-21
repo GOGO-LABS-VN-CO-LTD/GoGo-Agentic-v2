@@ -1774,6 +1774,54 @@ void test('PostgreSQL + pgvector persistence and restore', {
         recordAllow(sql, 'rcpt-reconcile-dispatch-2', 'effect.dispatch', 'dispatch', binding)), { code: '23505' });
       await broker.run(contexts.gogo, dispatch, sql => recordAllow(sql, 'rcpt-reconcile-3', 'effect.reconcile', 'dispatch', binding));
       assert.deepEqual(await decisionRows('rcpt-reconcile-dispatch-2'), []);
+
+      // D-40: the relaxed legacy kind never names a leased attempt and never authorizes a dispatch.
+      // Mutant: drop `a.lease_id IS NULL` from the legacy_attempt link rule and the first row commits.
+      const legacy = { kind: 'legacy_attempt', attemptId };
+      let reachedCommit = false;
+      await assert.rejects(broker.run(contexts.gogo, dispatch, async sql => {
+        await recordAllow(sql, 'rcpt-legacy-leased', 'effect.reconcile', 'dispatch', legacy);
+        reachedCommit = true;
+      }), /policy_allow_unlinked/);
+      assert.ok(reachedCommit);
+      for (const [label, operation, shape] of [['rcpt-legacy-dispatch', 'effect.dispatch', legacy],
+        ['rcpt-legacy-extra-key', 'effect.reconcile', { ...legacy, leaseId: fixture.leaseId }]] as const) {
+        await assert.rejects(broker.run(contexts.gogo, dispatch, sql => recordAllow(sql, label, operation, 'dispatch', shape)),
+          /policy_allow_not_authorized/, label);
+      }
+      for (const label of ['rcpt-legacy-leased', 'rcpt-legacy-dispatch', 'rcpt-legacy-extra-key']) {
+        assert.deepEqual(await decisionRows(label), [], label);
+      }
+    });
+
+    await t2.test('D-37 a Telegram command writes an unlinked ingress receipt beside its domain command receipt', async () => {
+      await assert.rejects(broker.run(contexts.gogo, control, sql =>
+        recordAllow(sql, 'rcpt-telegram-command-kind', 'telegram.command.goal-approve', 'command', commandBinding)),
+      /policy_allow_not_authorized/);
+      assert.deepEqual(await decisionRows('rcpt-telegram-command-kind'), []);
+      // The S2 SQL does not tie an ingress operation to its domain command; the approve → record_decision wiring is
+      // 015/S4. A create_goal stands in for the domain command so the inbox link is real.
+      const label = 'rcpt-telegram-ingress';
+      const target = { ...path, goalId: label };
+      const receiptBroker = new class extends ConnectionBroker {
+        override run<T>(context: TenantContext, request: Parameters<ConnectionBroker['run']>[1], work: (sql: Sql) => Promise<T>) {
+          return super.run(context, request, async sql => {
+            const result = await work(sql);
+            await recordAllow(sql, label + '-telegram', 'telegram.command.goal-approve', 'command', { kind: 'read' });
+            await recordAllow(sql, label + '-domain', 'goal.create', 'command', { kind: 'command', goalId: target.goalId, commandId: label });
+            return result;
+          });
+        }
+      }(app, { head: () => journal.head() }, false, fixtureDeployment);
+      await new Commands(receiptBroker).execute(contexts.gogo,
+        { ...commandFields(label, 0), path: target, kind: 'create_goal', goal: { ...goal, path: target } });
+      const rows = await withConnection(admin, async sql => (await sql.query(`SELECT operation,binding_kind,command_id
+        FROM v2.policy_decisions WHERE correlation_id IN ($1,$2) AND outcome='allow' ORDER BY operation`,
+      [label + '-telegram', label + '-domain'])).rows);
+      assert.deepEqual(rows, [
+        { operation: 'goal.create', binding_kind: 'command', command_id: label },
+        { operation: 'telegram.command.goal-approve', binding_kind: 'read', command_id: null },
+      ]);
     });
 
     await t2.test('D-32 agent.use is an unlinked dispatch check that requires a live agent grant', async () => {
@@ -2435,6 +2483,16 @@ void test('PostgreSQL + pgvector persistence and restore', {
       }), /effect_reconciliation_required/);
       assert.equal(invokes, 0);
       assert.equal(await upgraded.reconcile(contexts.gogo, attempt, () => Promise.resolve(remoteSuccess)), 'confirmed');
+      // D-40: the unleased legacy attempt is reconcilable through the gate's receipt writer with its own kind.
+      // S4b will write this row inside Effects.reconcile, choosing the kind from the stored attempt row.
+      const legacyReceipt = { decisionId: sha256('legacy-reconcile'), correlationId: 'legacy-reconcile',
+        requestDigest: sha256('legacy-reconcile:request'), targetDigest: sha256('legacy-reconcile:target') };
+      await legacyBroker.run(contexts.gogo, { purpose: 'dispatch', action: 'read' }, sql =>
+        sql.query('SELECT v2.record_policy_allow($1,$2,$3,$4)', [legacyReceipt, 'effect.reconcile', 'dispatch',
+          { kind: 'legacy_attempt', attemptId: attempt.deliveryAttemptId }]));
+      assert.deepEqual((await withConnection(legacyAdmin, sql => sql.query(`SELECT operation,binding_kind,attempt_id,lease_id
+        FROM v2.policy_decisions WHERE outcome='allow' AND binding_kind='legacy_attempt'`))).rows,
+      [{ operation: 'effect.reconcile', binding_kind: 'legacy_attempt', attempt_id: attempt.deliveryAttemptId, lease_id: null }]);
       await upgrade.test('G3-16 an upgraded pre-0006 lease-backed attempt fences replacement until authoritative readback', async () => {
         const read = () => legacyBroker.run(contexts.gogo, control, sql => requireReplanReconciliation(sql, path));
         await assert.rejects(read, /replan_effect_reconciliation_required/);

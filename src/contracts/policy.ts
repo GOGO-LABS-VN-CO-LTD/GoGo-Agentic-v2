@@ -205,6 +205,8 @@ export type PolicyRequest = z.infer<typeof PolicyRequestSchema>;
 export const PolicyBindingSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('command'), goalId: id, commandId: id }),
   z.strictObject({ kind: z.literal('attempt'), attemptId: id, leaseId: id, leaseEpoch: revision }),
+  // A pre-0005 attempt has no lease; SQL accepts this kind only for effect.reconcile on an unleased attempt.
+  z.strictObject({ kind: z.literal('legacy_attempt'), attemptId: id }),
   z.strictObject({ kind: z.literal('invocation'), invocationId: id }),
   z.strictObject({ kind: z.literal('policy_mutation'), commandId: id }),
   z.strictObject({ kind: z.literal('read') }),

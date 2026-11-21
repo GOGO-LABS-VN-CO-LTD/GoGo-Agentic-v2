@@ -685,3 +685,13 @@ await test('Astra confirm F-04 early denials keep a valid binding and the first 
   const malformed = decide(context, request, other, { kind: 'command', commandId: 'command-1' });
   assert.deepEqual([malformed.code, malformed.binding], ['environment_mismatch', null]);
 });
+
+await test('D-38 a legacy attempt binding names only the attempt', () => {
+  const { context, request, authority } = scenario('goal.create', goal);
+  const legacy = { kind: 'legacy_attempt', attemptId: 'attempt-1' } as const;
+  const decision = decide(context, request, authority, legacy);
+  assert.deepEqual([decision.code, decision.binding], ['allow', legacy]);
+  assert.notEqual(decision.decisionId, decide(context, request, authority, { ...legacy, attemptId: 'attempt-2' }).decisionId);
+  assert.equal(decide(context, request, authority, { ...legacy, leaseId: 'lease-1' }).code, 'invalid_policy_authority');
+  assert.equal(decide(context, request, authority, { kind: 'legacy_attempt' }).code, 'invalid_policy_authority');
+});

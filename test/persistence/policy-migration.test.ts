@@ -47,9 +47,19 @@ await test('D-34 every registry operation has exactly one allow-receipt writer w
   const files = migrationFiles();
   const { allow, rows, definers } = receiptOperations(files);
   const sqlOperations = [...rows.map(row => row.operation), ...definers.map(row => row.operation)];
+  // D-39: effect.reconcile is the one operation with two kinds (leased `attempt`, pre-0005 `legacy_attempt`).
   for (const row of OPERATION_REGISTRY) {
-    assert.equal(sqlOperations.filter(operation => operation === row.operationId).length, 1,
-      'allow-receipt writers for ' + row.operationId);
+    assert.equal(sqlOperations.filter(operation => operation === row.operationId).length,
+      row.operationId === 'effect.reconcile' ? 2 : 1, 'allow-receipt writers for ' + row.operationId);
+  }
+  assert.deepEqual(rows.filter(row => row.kind === 'legacy_attempt'),
+    [{ operation: 'effect.reconcile', kind: 'legacy_attempt', privilege: 'dispatch' }]);
+  // D-37: every Telegram command is an unlinked ingress check; the domain command carries the linked receipt.
+  const telegram = OPERATION_REGISTRY.filter(row => row.operationId.startsWith('telegram.command.'));
+  assert.equal(telegram.length, 11);
+  for (const row of telegram) {
+    assert.deepEqual(rows.filter(sql => sql.operation === row.operationId).map(sql => [sql.kind, sql.privilege]),
+      [['read', row.privilege]], row.operationId);
   }
   const registry = new Map(OPERATION_REGISTRY.map(row => [row.operationId as string, row]));
   for (const operation of sqlOperations) assert.ok(registry.has(operation), 'SQL operation missing from the registry: ' + operation);
@@ -67,14 +77,14 @@ await test('D-34 every registry operation has exactly one allow-receipt writer w
   assert.match(latestDefinition(files, 'authorize_revocation')?.body ?? '', /v2\.revoke_authorized\(/);
   // An explain binding is a preview and can never become a receipt.
   assert.doesNotMatch(allow.text, /explain/i, allow.file);
-  assert.deepEqual([...new Set(rows.map(row => row.kind))].sort(), ['attempt', 'command', 'invocation', 'read']);
+  assert.deepEqual([...new Set(rows.map(row => row.kind))].sort(), ['attempt', 'command', 'invocation', 'legacy_attempt', 'read']);
 });
 
 await test('D-34 the parser sees a dropped or duplicated operation', () => {
   const files = migrationFiles();
   const dropped = files.map(([name, text]) => [name, text.replace("'effect.preplan_read', 'effect.reconcile') THEN", "'effect.preplan_read', 'effect.unknown') THEN")] as const);
   const operations = receiptOperations(dropped).rows.map(row => row.operation);
-  assert.equal(operations.includes('effect.reconcile'), false);
+  assert.equal(operations.filter(operation => operation === 'effect.reconcile').length, 1);
   assert.equal(operations.includes('effect.unknown'), true);
   const duplicated = files.map(([name, text]) => [name, text.replace("WHEN operation = 'agent.use' THEN 'dispatch'",
     "WHEN operation IN ('agent.use', 'goal.read') THEN 'dispatch'")] as const);

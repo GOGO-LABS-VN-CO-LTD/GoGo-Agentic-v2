@@ -163,6 +163,7 @@ CREATE TABLE v2.policy_decisions (
     WHEN 'attempt' THEN num_nonnulls(attempt_id, lease_id, lease_epoch) = 3 AND num_nonnulls(goal_id, command_id, invocation_id) = 0
     WHEN 'invocation' THEN invocation_id IS NOT NULL AND num_nonnulls(goal_id, command_id, attempt_id, lease_id, lease_epoch) = 0
     WHEN 'policy_mutation' THEN command_id IS NOT NULL AND num_nonnulls(goal_id, attempt_id, lease_id, lease_epoch, invocation_id) = 0
+    WHEN 'legacy_attempt' THEN attempt_id IS NOT NULL AND num_nonnulls(goal_id, command_id, lease_id, lease_epoch, invocation_id) = 0
     ELSE (binding_kind IS NULL OR binding_kind = 'read') AND num_nonnulls(goal_id, command_id, attempt_id, lease_id, lease_epoch, invocation_id) = 0
   END)
 );
@@ -200,6 +201,8 @@ BEGIN
       WHERE (a.scope_id, a.attempt_id, a.lease_id, a.lease_epoch) =
         (NEW.scope_id, NEW.attempt_id, NEW.lease_id, NEW.lease_epoch)
         AND (a.started_at IS NOT NULL OR NEW.operation = 'effect.reconcile'))
+    WHEN 'legacy_attempt' THEN NOT EXISTS (SELECT 1 FROM v2.delivery_attempts a
+      WHERE (a.scope_id, a.attempt_id) = (NEW.scope_id, NEW.attempt_id) AND a.lease_id IS NULL)
     WHEN 'invocation' THEN NOT EXISTS (SELECT 1 FROM v2.usage_reservations u
       WHERE (u.scope_id, u.invocation_id) = (NEW.scope_id, NEW.invocation_id))
     -- A revocation's allow row commits with the pending denial it authorized.
@@ -249,31 +252,41 @@ CREATE FUNCTION v2.record_policy_allow(receipt jsonb, operation text, privilege 
   grant_ref jsonb DEFAULT NULL) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 DECLARE g v2.grants%ROWTYPE;
+  expected text;
 BEGIN
   -- Pin the receipt privilege and shape to the operation. A caller cannot
   -- describe a command as a read to omit its business-row link.
-  IF v2.binding(privilege) IS NOT TRUE OR privilege IS DISTINCT FROM CASE binding->>'kind'
+  -- PL/pgSQL ends an IF condition at its first THEN, so the nested CASE is computed first.
+  expected := CASE binding->>'kind'
     WHEN 'command' THEN CASE
       WHEN operation = 'usage.append' THEN 'finance'
       WHEN operation IN ('goal.create', 'goal.control.owner', 'goal.control.worker', 'goal.control.handoff_answer',
         'plan.publish', 'plan.decide', 'plan.decide.reject', 'plan.decide.answer', 'plan.admit', 'owner_review.open',
         'owner_review.respond', 'plan.answer',
         'replan.resolve_exhaustion', 'replan.apply', 'replan.record_evidence', 'reasoning.checkpoint', 'reasoning.notice',
-        'handoff.send', 'handoff.accept', 'handoff.reassign', 'handoff.complete', 'objection.close',
-        'telegram.command.goal-review', 'telegram.command.goal-review-node', 'telegram.command.goal-repair',
-        'telegram.command.goal-end', 'telegram.command.goal-approve', 'telegram.command.goal-reject',
-        'telegram.command.goal-request-changes', 'telegram.command.goal-question', 'telegram.command.goal-answer',
-        'telegram.command.goal-run') THEN 'command'
+        'handoff.send', 'handoff.accept', 'handoff.reassign', 'handoff.complete', 'objection.close') THEN 'command'
     END
     WHEN 'attempt' THEN CASE WHEN operation IN ('effect.dispatch', 'effect.preplan_read', 'effect.reconcile') THEN 'dispatch' END
+    -- A pre-0005 attempt has no lease. Only reconciliation may name it, never a dispatch.
+    WHEN 'legacy_attempt' THEN CASE WHEN operation = 'effect.reconcile' THEN 'dispatch' END
     WHEN 'invocation' THEN CASE WHEN operation = 'model.dispatch' THEN 'dispatch' END
     WHEN 'read' THEN CASE
       WHEN operation IN ('goal.read', 'scope.read', 'telegram.command.goal-status') THEN 'goal_read'
+      -- Telegram write commands are ingress checks; the domain command they front carries the linked receipt.
+      WHEN operation IN ('telegram.command.goal-review', 'telegram.command.goal-review-node', 'telegram.command.goal-repair',
+        'telegram.command.goal-end', 'telegram.command.goal-approve', 'telegram.command.goal-reject',
+        'telegram.command.goal-request-changes', 'telegram.command.goal-question', 'telegram.command.goal-answer',
+        'telegram.command.goal-run') THEN 'command'
       WHEN operation = 'evidence.export' THEN 'export'
       WHEN operation IN ('evidence.read', 'connector.read', 'cli.read', 'repository.read') THEN 'read'
       WHEN operation = 'agent.use' THEN 'dispatch'
     END
-  END THEN
+  END;
+  IF v2.binding(privilege) IS NOT TRUE OR privilege IS DISTINCT FROM expected THEN
+    RAISE EXCEPTION 'policy_allow_not_authorized' USING ERRCODE = '42501';
+  END IF;
+  IF binding->>'kind' = 'legacy_attempt' AND (SELECT array_agg(key ORDER BY key) FROM jsonb_object_keys(binding) key)
+      IS DISTINCT FROM ARRAY['attemptId', 'kind'] THEN
     RAISE EXCEPTION 'policy_allow_not_authorized' USING ERRCODE = '42501';
   END IF;
   -- Acting as an agent role is an entitlement: it is allowed only on a live grant for that role.

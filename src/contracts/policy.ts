@@ -1,0 +1,396 @@
+import { z } from 'zod';
+import { EffectAuthoritySchema, PlanAuthoritySchema, requireEffect, requireLivePlan } from './admission.ts';
+import { canonicalDigest, planDigest } from './digests.ts';
+import { ApprovalSchema } from './domain.ts';
+import { GrantRefSchema, matchesApprovalResource, ResourceSchema, sameResource } from './expansion.ts';
+import type { Resource } from './expansion.ts';
+import { checkApprovalGrant, GrantAuthoritySchema, requireContext, requireGrant, VerifiedSessionSchema } from './identity.ts';
+import type { TenantContext } from './identity.ts';
+import {
+  deny, digest, id, PlanPathSchema, PrincipalSchema, revision, samePlan, sameScope, sameSubject, ScopeSchema,
+  SubjectSchema, timestamp, version,
+} from './scope.ts';
+
+const channel = VerifiedSessionSchema.shape.channel;
+const role = PrincipalSchema.shape.role;
+const privilege = z.enum(['read', 'export', 'brain_write', 'goal_read', 'command', 'jobs', 'dispatch', 'finance']);
+const resourceKind = z.enum([...ResourceSchema.options[1].shape.kind.options, ResourceSchema.options[0].shape.kind.value]);
+
+export const OperationSchema = z.strictObject({
+  version, operationId: id, channels: z.array(channel), roles: z.array(role), resourceKinds: z.array(resourceKind),
+  action: id, purposes: z.array(id), privilege, approvalClass: z.enum(['none', 'read_only', 'owner_approval']),
+  grantRequired: z.boolean(), sharedRead: z.boolean(),
+});
+export type Operation = z.infer<typeof OperationSchema>;
+
+const human = ['cli', 'api', 'gogo_telegram'] as const;
+const worker = ['worker'] as const;
+const allChannels = [...human, ...worker] as const;
+const owner = ['owner'] as const;
+const members = ['owner', 'admin', 'employee'] as const;
+const agents = ['specialist', 'service', 'external_agent'] as const;
+const allRoles = [...members, ...agents] as const;
+const evidenceKinds = ['brain', 'source', 'document', 'memory'] as const;
+
+function operation<const Id extends string>(
+  operationId: Id, action: string, resourceKinds: readonly Resource['kind'][],
+  channels: readonly Operation['channels'][number][], roles: readonly Operation['roles'][number][],
+  privilege: Operation['privilege'], purposes: readonly string[],
+  approvalClass: Operation['approvalClass'] = 'none', sharedRead = false,
+) {
+  return Object.freeze({
+    version: 1, operationId, action, resourceKinds: Object.freeze([...resourceKinds]), channels: Object.freeze([...channels]),
+    roles: Object.freeze([...roles]), privilege, purposes: Object.freeze([...purposes]), approvalClass,
+    grantRequired: true, sharedRead,
+  } as const);
+}
+
+function telegram<const Id extends string>(name: Id, action: string, readOnly = false) {
+  return operation(`telegram.command.${name}`, action, ['goal'], ['gogo_telegram'], readOnly ? members : owner,
+    readOnly ? 'goal_read' : 'command', ['owner-review'], readOnly ? 'read_only' : 'none');
+}
+
+export const OPERATION_REGISTRY = Object.freeze([
+  operation('goal.create', 'create', ['goal'], human, members, 'command', ['planning']),
+  operation('goal.read', 'read', ['goal'], allChannels, allRoles, 'goal_read', ['planning', 'owner-review'], 'read_only'),
+  operation('goal.control', 'control', ['goal'], allChannels, ['owner', 'service'], 'command', ['execution']),
+  operation('plan.publish', 'publish', ['plan'], worker, ['service'], 'command', ['planning']),
+  operation('plan.decide', 'decide', ['approval'], human, owner, 'command', ['owner-review']),
+  operation('plan.admit', 'admit', ['approval'], worker, owner, 'command', ['execution'], 'owner_approval'),
+  operation('owner_review.open', 'open', ['approval'], allChannels, ['owner', 'service'], 'command', ['owner-review']),
+  operation('owner_review.respond', 'respond', ['approval'], human, owner, 'command', ['owner-review']),
+  operation('plan.answer', 'answer', ['plan'], human, owner, 'command', ['owner-review']),
+  operation('replan.resolve_exhaustion', 'resolve', ['plan'], human, owner, 'command', ['owner-review']),
+  operation('replan.apply', 'replan', ['plan'], worker, ['service'], 'command', ['planning']),
+  operation('replan.record_evidence', 'record', ['plan'], worker, ['service'], 'command', ['planning']),
+  operation('reasoning.checkpoint', 'checkpoint', ['goal'], worker, ['service'], 'command', ['reason']),
+  operation('reasoning.notice', 'record', ['goal'], worker, ['service'], 'command', ['reason']),
+  operation('usage.append', 'append', ['usage'], worker, ['service'], 'finance', ['metering']),
+  operation('effect.dispatch', 'dispatch', ['tool', 'repository', 'task'], worker, ['owner', ...agents],
+    'dispatch', ['execution', 'verify'], 'owner_approval'),
+  operation('effect.preplan_read', 'read', ['tool', 'repository'], worker, ['owner', ...agents],
+    'dispatch', ['reason', 'verify'], 'read_only'),
+  operation('effect.reconcile', 'read', ['task'], worker, ['service'], 'dispatch', ['execution'], 'read_only'),
+  operation('evidence.read', 'read', evidenceKinds, allChannels, allRoles, 'read', ['reason', 'verify'], 'read_only', true),
+  operation('evidence.export', 'export', evidenceKinds, ['cli', 'api', 'worker'], ['owner', 'admin', ...agents],
+    'export', ['verify'], 'none', true),
+  operation('scope.read', 'read', ['organization', 'personal_domain', 'workspace', 'product'], ['cli', 'api'], members,
+    'goal_read', ['planning'], 'read_only'),
+  operation('agent.use', 'use', ['agent'], worker, allRoles, 'dispatch', ['reason', 'execution']),
+  operation('connector.read', 'read', ['tool'], allChannels, allRoles, 'read', ['reason', 'verify'], 'read_only'),
+  operation('cli.read', 'read', ['tool'], ['cli', 'worker'], allRoles, 'read', ['reason', 'verify'], 'read_only'),
+  operation('repository.read', 'read', ['repository'], allChannels, allRoles, 'read', ['reason', 'verify'], 'read_only'),
+  operation('model.dispatch', 'dispatch', ['tool'], worker, ['owner', ...agents], 'dispatch', ['reason']),
+  operation('handoff.send', 'send', ['task'], allChannels, allRoles, 'command', ['execution']),
+  operation('handoff.accept', 'accept', ['task'], allChannels, allRoles, 'command', ['execution']),
+  operation('handoff.reassign', 'reassign', ['task'], allChannels, allRoles, 'command', ['execution']),
+  operation('handoff.complete', 'complete', ['task'], allChannels, allRoles, 'command', ['execution']),
+  operation('objection.close', 'close', ['task'], allChannels, allRoles, 'command', ['execution']),
+  operation('grant.delegate', 'delegate', ['agent', 'task', 'tool', ...evidenceKinds], ['cli', 'api', 'worker'],
+    allRoles, 'command', ['access-control']),
+  operation('grant.revoke', 'revoke', ['agent', 'task', 'tool', ...evidenceKinds], ['cli', 'api'],
+    owner, 'command', ['access-control']),
+  telegram('goal-status', 'read', true),
+  telegram('goal-review', 'open'),
+  telegram('goal-review-node', 'open'),
+  telegram('goal-repair', 'resolve'),
+  telegram('goal-end', 'resolve'),
+  telegram('goal-approve', 'approve'),
+  telegram('goal-reject', 'reject'),
+  telegram('goal-request-changes', 'request_changes'),
+  telegram('goal-question', 'question'),
+  telegram('goal-answer', 'answer'),
+  telegram('goal-run', 'run'),
+]);
+
+export type OperationId = typeof OPERATION_REGISTRY[number]['operationId'];
+export const COMMAND_OPERATIONS = Object.freeze({
+  create_goal: 'goal.create', publish_plan: 'plan.publish', record_decision: 'plan.decide',
+  open_owner_review: 'owner_review.open', respond_owner_review: 'owner_review.respond', answer_plan_question: 'plan.answer',
+  resolve_replan_exhaustion: 'replan.resolve_exhaustion', apply_replan: 'replan.apply',
+  record_replan_evidence: 'replan.record_evidence', admit_plan: 'plan.admit', checkpoint: 'reasoning.checkpoint',
+  goal_control: 'goal.control', reasoning_notice: 'reasoning.notice', append_usage: 'usage.append',
+} satisfies Record<string, OperationId>);
+
+export const RolePolicySchema = z.strictObject({
+  version, policyId: id, operations: z.array(OperationSchema).refine(rows =>
+    new Set(rows.map(row => row.operationId)).size === rows.length, 'duplicate_policy_operation'),
+});
+export type RolePolicy = z.infer<typeof RolePolicySchema>;
+
+export function rolePolicyDigest(policy: RolePolicy): string {
+  return canonicalDigest({ policy, registry: OPERATION_REGISTRY });
+}
+
+export const PolicyEpochSchema = z.strictObject({
+  version, scopeEpoch: revision, denyWatermark: revision, denyHead: digest, rolePolicyDigest: digest, environmentId: id,
+});
+export type PolicyEpoch = z.infer<typeof PolicyEpochSchema>;
+
+export const PolicyRequestSchema = z.strictObject({
+  version, operation: id, resource: ResourceSchema, purpose: id, grant: GrantRefSchema.optional(),
+  approval: z.strictObject({ path: PlanPathSchema, taskId: id.nullable(), planDigest: digest }).optional(),
+  expectedRevision: revision.optional(), correlationId: id,
+});
+export type PolicyRequest = z.infer<typeof PolicyRequestSchema>;
+
+const MembershipSchema = z.strictObject({
+  principal: PrincipalSchema, active: z.boolean(), scopeEpoch: revision,
+  purposes: z.array(id), privileges: z.array(privilege),
+});
+const ApprovalAuthoritySchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('plan'), live: PlanAuthoritySchema, approval: ApprovalSchema }),
+  z.strictObject({ kind: z.literal('effect'), effect: EffectAuthoritySchema, arguments: z.json() }),
+]);
+
+export const PolicyAuthoritySchema = z.strictObject({
+  version, now: timestamp, channel, environmentId: id, epoch: PolicyEpochSchema, membership: MembershipSchema,
+  rolePolicy: RolePolicySchema, registryRow: OperationSchema.optional(), grants: GrantAuthoritySchema,
+  approval: ApprovalAuthoritySchema.optional(),
+});
+export type PolicyAuthority = z.infer<typeof PolicyAuthoritySchema>;
+const ContextFacts = PolicyAuthoritySchema.pick({ membership: true, epoch: true, now: true }).strip();
+const RegistryFact = z.object({ registryRow: OperationSchema });
+const EndpointFacts = PolicyAuthoritySchema.pick({ channel: true, environmentId: true }).strip();
+const PolicyFact = PolicyAuthoritySchema.pick({ rolePolicy: true }).strip();
+const GrantStageAuthority = PolicyAuthoritySchema.extend({ approval: z.unknown().optional() });
+const OperationName = PolicyRequestSchema.pick({ operation: true }).strip();
+
+export const IdentityBindingSchema = z.strictObject({
+  version, channel, externalDigest: digest, actorId: id, scopeId: id, principalId: id, epoch: revision, active: z.boolean(),
+});
+
+const DecisionFields = z.strictObject({
+  version, outcome: z.enum(['allow', 'deny']), code: id, operation: id.nullable(), subject: SubjectSchema.nullable(),
+  scope: ScopeSchema.nullable(), role: role.nullable(), channel: channel.nullable(), environmentId: id.nullable(),
+  policyDigest: digest.nullable(), requestDigest: digest.nullable(), targetDigest: digest.nullable(),
+  grant: GrantRefSchema.nullable(), epoch: PolicyEpochSchema.nullable(), decidedAt: timestamp.nullable(),
+});
+export const PolicyDecisionSchema = DecisionFields.extend({ decisionId: digest });
+export type PolicyDecision = z.infer<typeof PolicyDecisionSchema>;
+
+function ownerApproval(context: TenantContext, request: PolicyRequest,
+  authority: Pick<PolicyAuthority, 'now' | 'grants' | 'approval'>): void {
+  const binding = request.approval;
+  const evidence = authority.approval;
+  if (!binding || !evidence) return deny('current_owner_approval_required');
+
+  if (evidence.kind === 'effect') {
+    const prePlan = request.operation === 'effect.preplan_read';
+    const effect = evidence.effect;
+    const { recordedIntent: intent } = effect;
+    if ((!prePlan && request.operation !== 'effect.dispatch')
+        || !samePlan(binding.path, intent.path) || binding.taskId !== intent.path.taskId
+        || binding.planDigest !== intent.planDigest
+        || (request.expectedRevision !== undefined && request.expectedRevision !== intent.expectedRevision)
+        || !sameResource(request.resource, intent.approvedAction.capability.resource)) {
+      return deny('current_owner_approval_required');
+    }
+    requireEffect(context, intent, evidence.arguments, { ...effect, grants: authority.grants }, prePlan);
+    return;
+  }
+
+  const { live, approval } = evidence;
+  const plan = requireLivePlan(context, live);
+  if (request.operation !== 'plan.admit' || binding.taskId !== null || approval.taskId !== null
+      || !matchesApprovalResource(request.resource, binding.path, null) || !samePlan(binding.path, plan.path)
+      || !samePlan(approval.path, plan.path) || binding.planDigest !== planDigest(plan)
+      || approval.planDigest !== binding.planDigest || approval.decision !== 'approve'
+      || !sameSubject(approval.owner, live.owner) || approval.planRevision !== plan.revision
+      || approval.scopeEpoch !== live.scopeEpoch || approval.effectiveConfigDigest !== live.effectiveConfigDigest
+      || approval.grantSnapshotDigest !== live.grantSnapshotDigest || Date.parse(approval.decidedAt) > Date.parse(authority.now)
+      || (request.expectedRevision !== undefined && request.expectedRevision !== live.revision)) {
+    return deny('current_owner_approval_required');
+  }
+  checkApprovalGrant(context, plan.path, live.membershipEpoch, authority.grants, approval.authorization,
+    live.owner, plan.approvalCapabilityId, null);
+}
+
+const DenyCode = z.enum([
+  'invalid_or_stale_scope', 'unregistered_operation', 'invalid_policy_request', 'invalid_policy_authority',
+  'channel_not_allowed', 'environment_mismatch', 'role_not_allowed', 'cross_scope_resource',
+  'grant_invalid_or_expired', 'grant_authority_unavailable', 'ambiguous_grant_authority', 'delegation_not_attenuated',
+  'grant_subject_action_resource_mismatch', 'current_owner_approval_required',
+]);
+
+// Authority is resolved inside the caller's transaction. Input fields never select the membership or deployment.
+export function decide(context: TenantContext, requestInput: unknown, authorityInput: unknown): PolicyDecision {
+  let principal: TenantContext['principal'] | undefined;
+  let boundChannel: TenantContext['channel'] | undefined;
+  let request: PolicyRequest | undefined;
+  let operationId: string | undefined;
+  let epoch: PolicyEpoch | undefined;
+  let now: string | undefined;
+  let code = 'allow';
+  try {
+    requireContext(context, context.principal.scope, context.scopeEpoch);
+    principal = context.principal;
+    boundChannel = context.channel;
+    const inputs = ContextFacts.safeParse(authorityInput);
+    if (!inputs.success) return finish('invalid_or_stale_scope');
+    const { membership, epoch: currentEpoch } = inputs.data;
+    epoch = currentEpoch;
+    now = inputs.data.now;
+    requireContext(context, membership.principal.scope, membership.scopeEpoch);
+    if (!membership.active || !sameSubject(principal.subject, membership.principal.subject)
+        || principal.role !== membership.principal.role || epoch.scopeEpoch !== membership.scopeEpoch) {
+      return finish('invalid_or_stale_scope');
+    }
+
+    const named = OperationName.safeParse(requestInput);
+    operationId = named.data?.operation;
+    const registered = OPERATION_REGISTRY.find(row => row.operationId === operationId);
+    if (!registered) return finish('unregistered_operation');
+    const registryRow = RegistryFact.safeParse(authorityInput);
+    if (!registryRow.success || canonicalDigest(registryRow.data.registryRow) !== canonicalDigest(registered)) {
+      return finish('unregistered_operation');
+    }
+
+    const endpoint = EndpointFacts.safeParse(authorityInput);
+    if (!endpoint.success || endpoint.data.channel !== context.channel || !registered.channels.some(value => value === context.channel)) {
+      return finish('channel_not_allowed');
+    }
+    if (endpoint.data.environmentId !== epoch.environmentId) return finish('environment_mismatch');
+
+    const parsed = PolicyRequestSchema.safeParse(requestInput);
+    if (!parsed.success) return finish('invalid_policy_request');
+    request = parsed.data;
+    const policyInput = PolicyFact.safeParse(authorityInput);
+    if (!policyInput.success || rolePolicyDigest(policyInput.data.rolePolicy) !== epoch.rolePolicyDigest) {
+      return finish('role_not_allowed');
+    }
+    const rule = policyInput.data.rolePolicy.operations.find(row => row.operationId === registered.operationId);
+    const purpose = request.purpose;
+    if (!rule || !registered.roles.some(value => value === principal?.role) || !rule.roles.includes(principal.role)
+        || !rule.channels.includes(context.channel) || !registered.purposes.includes(purpose) || !rule.purposes.includes(purpose)
+        || !membership.purposes.includes(purpose) || !membership.privileges.includes(registered.privilege)
+        || rule.action !== registered.action || rule.approvalClass !== registered.approvalClass
+        || rule.privilege !== registered.privilege || rule.grantRequired !== registered.grantRequired) {
+      return finish('role_not_allowed');
+    }
+
+    const resource = request.resource;
+    if ((!sameScope(principal.scope, resource.scope) && !(registered.sharedRead && rule.sharedRead))
+        || !registered.resourceKinds.includes(resource.kind) || !rule.resourceKinds.includes(resource.kind)) {
+      return finish('cross_scope_resource');
+    }
+
+    const checked = GrantStageAuthority.safeParse(authorityInput);
+    if (!checked.success) return finish('invalid_policy_authority');
+    const authority = checked.data;
+    if (authority.grants.now !== now || authority.grants.denyWatermark !== epoch.denyWatermark) {
+      return finish('grant_authority_unavailable');
+    }
+    if (registered.grantRequired || request.grant) {
+      const ref = request.grant;
+      const capability = ref && authority.grants.grants.find(grant => grant.grantId === ref.grantId)?.capability;
+      if (!capability || !ref) return finish('grant_invalid_or_expired');
+      const verified = requireGrant(context, principal.scope, epoch.scopeEpoch, authority.grants, ref, {
+        ...capability, resource, action: registered.action, purpose,
+      });
+      if (registered.action === 'export' && !verified.capability.exportAllowed) return finish('grant_subject_action_resource_mismatch');
+    }
+    const requiresApprovalCheck = registered.approvalClass === 'owner_approval' || registered.operationId === 'effect.preplan_read';
+    const approval = ApprovalAuthoritySchema.optional().safeParse(authority.approval);
+    if (!approval.success) return finish(requiresApprovalCheck ? 'current_owner_approval_required' : 'invalid_policy_authority');
+    if (requiresApprovalCheck) {
+      try {
+        ownerApproval(context, request, { now, grants: authority.grants, ...(approval.data && { approval: approval.data }) });
+      } catch {
+        return finish('current_owner_approval_required');
+      }
+    }
+  } catch (error) {
+    const known = DenyCode.safeParse(error instanceof Error ? error.message : undefined);
+    code = known.data ?? (principal ? 'invalid_policy_authority' : 'invalid_or_stale_scope');
+  }
+  return finish(code);
+
+  function finish(result: string): PolicyDecision {
+    // Denials still bind a well-formed request, even when evaluation stopped before its resource was checked.
+    if (principal && !request) {
+      try {
+        request = PolicyRequestSchema.safeParse(requestInput).data;
+      } catch {
+        // Non-data inputs do not have a canonical policy request.
+      }
+    }
+    const body: z.infer<typeof DecisionFields> = {
+      version: 1, outcome: result === 'allow' ? 'allow' : 'deny', code: result,
+      operation: operationId ?? request?.operation ?? null, subject: principal?.subject ?? null, scope: principal?.scope ?? null,
+      role: principal?.role ?? null, channel: boundChannel ?? null, environmentId: epoch?.environmentId ?? null,
+      policyDigest: epoch?.rolePolicyDigest ?? null, requestDigest: request ? requestDigest(request) : null,
+      targetDigest: request ? canonicalDigest(request.resource) : null, grant: request?.grant ?? null,
+      epoch: epoch ?? null, decidedAt: now ?? null,
+    };
+    return { ...body, decisionId: canonicalDigest(body) };
+  }
+}
+
+function requestDigest(request: PolicyRequest): string {
+  const { grant, approval, expectedRevision, ...fields } = request;
+  return canonicalDigest({ ...fields, grant: grant ?? null, approval: approval ?? null, expectedRevision: expectedRevision ?? null });
+}
+
+const TelegramAclSchema = z.strictObject({
+  users: z.array(z.strictObject({
+    id: z.string().regex(/^[1-9][0-9]{0,19}$/), role: z.enum(['owner', 'member', 'viewer']),
+  })).refine(users => new Set(users.map(user => user.id)).size === users.length, 'duplicate_telegram_identity'),
+});
+
+export function mapV1Acl(input: unknown) {
+  return TelegramAclSchema.parse(input).users.map(user => ({
+    externalId: user.id,
+    role: user.role === 'owner' ? 'owner' : 'employee',
+    privileges: user.role === 'viewer' ? ['goal_read'] : ['command', 'goal_read'],
+  } as const));
+}
+
+const authorizedBrand: unique symbol = Symbol('AuthorizedOperation');
+export type AuthorizedOperation<Op extends OperationId = OperationId> =
+  Readonly<{ [authorizedBrand]: Op; toJSON(): never }>;
+
+// PolicyGate supplies the transaction-local recheck and runs work before leaving that same transaction.
+export function createOperationAuthorizer(recheck: (decision: Readonly<PolicyDecision>) => Promise<boolean>) {
+  const authorized = new WeakMap<AuthorizedOperation, {
+    operation: OperationId; targetDigest: string; epochDigest: string; deadline: number;
+  }>();
+
+  function requireAuthorizedOperation<Op extends OperationId>(
+    token: unknown, operation: Op, resource: Resource, epoch: PolicyEpoch,
+  ): asserts token is AuthorizedOperation<Op> {
+    const binding = authorized.get(token as AuthorizedOperation);
+    if (!binding || binding.operation !== operation || binding.deadline <= Date.now()
+        || binding.targetDigest !== canonicalDigest(resource) || binding.epochDigest !== canonicalDigest(epoch)) {
+      return deny('invalid_authorized_operation');
+    }
+  }
+
+  async function authorize<Op extends OperationId, T>(
+    context: TenantContext, operation: Op, request: unknown, authority: unknown, deadline: number,
+    work: (token: AuthorizedOperation<Op>) => Promise<T>,
+  ): Promise<T> {
+    const decision = decide(context, request, authority);
+    if (decision.outcome !== 'allow' || decision.operation !== operation || !decision.targetDigest || !decision.epoch
+        || !Number.isSafeInteger(deadline) || deadline <= Date.now()) {
+      return deny('operation_not_authorized');
+    }
+    const binding = { operation, targetDigest: decision.targetDigest, epochDigest: canonicalDigest(decision.epoch), deadline };
+    if (await recheck(Object.freeze(decision)) !== true || deadline <= Date.now()) return deny('operation_not_authorized');
+    const token: AuthorizedOperation<Op> = {
+      [authorizedBrand]: operation,
+      toJSON: () => deny('authorized_operation_not_serializable'),
+    };
+    Object.defineProperty(token, 'toJSON', { enumerable: false });
+    Object.freeze(token);
+    authorized.set(token, binding);
+    try {
+      return await work(token);
+    } finally {
+      authorized.delete(token);
+    }
+  }
+
+  // Consumers use the inspector of their configured gate so another issuer cannot mint their tokens.
+  return Object.freeze({ authorize, requireAuthorizedOperation });
+}

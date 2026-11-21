@@ -9,6 +9,7 @@ import type { Binding, BrainAdapter, CredentialProvider } from '../../src/brain/
 import type { AuthorizedBrainCall } from '../../src/brain/call.ts';
 import { createActivityBrainCalls } from '../../src/brain/gateway.ts';
 import { BrainTurnOutcomeSchema, createBrainTurns } from '../../src/brain/activity.ts';
+import { runInActivity } from './activity-context.ts';
 import type { BrainTurnOutcome } from '../../src/brain/activity.ts';
 import { ContextCollector } from '../../src/context/collection.ts';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
@@ -330,12 +331,12 @@ class Run {
     let sequence = 0;
     const turn = async (participant: { role: string; critic?: string }, info: { attempt?: number } = {}): Promise<BrainTurnOutcome> => {
       sequence++;
-      // Loaded per turn so a missing optional package fails only the wired rows.
-      const { MockActivityEnvironment } = await import('@temporalio/testing');
-      const raw: unknown = await new MockActivityEnvironment({
-        workflowExecution: { workflowId: 'goal-' + sha256(this.env.runId), runId: randomUUID() },
+      // An Activity context without @temporalio/testing: its native worker bridge does not load
+      // on the suite's musl image (live run 9033: gnu_get_libc_version symbol not found).
+      const raw: unknown = await runInActivity({
+        workflowId: 'goal-' + sha256(this.env.runId), runId: randomUUID(),
         activityId: String(sequence), attempt: info.attempt ?? 1,
-      }).run(turns, { path: goal, role: participant.role, critiqueRequestDigest: participant.critic ?? null,
+      }, turns, { path: goal, role: participant.role, critiqueRequestDigest: participant.critic ?? null,
         deliveryAttemptId: 'attempt-' + String(sequence), evidence: refs }, signal);
       return BrainTurnOutcomeSchema.parse(raw);
     };

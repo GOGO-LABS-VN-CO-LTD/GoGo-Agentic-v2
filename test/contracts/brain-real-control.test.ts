@@ -150,6 +150,46 @@ void test('brain-real suite container carries CPU, memory, PID, file and log cap
   assert.ok(driver.indexOf('"$control/validate-real-evidence.py" "$scratch/runtime"') > collect);
 });
 
+void test('brain-real pins one auth secret per run, only in the Compose up environment', t => {
+  const start = driver.indexOf("jwt_secret=$(od");
+  const end = driver.indexOf("jwt_secret=''\n", start);
+  assert.ok(start > 0 && end > start);
+  const snippet = driver.slice(start, end + "jwt_secret=''\n".length);
+  const dir = mkdtempSync(join(tmpdir(), 'brain-real-secret-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'docker'), [
+    '#!/usr/bin/env bash',
+    'printf "argv=%s\\n" "$*" >> "$STUB_LOG"',
+    'printf "env=%s\\n" "${BRAIN_JWT_SECRET:-}" >> "$STUB_LOG"',
+  ].join('\n') + '\n', { mode: 0o755 });
+  const log = join(dir, 'log');
+  const runs = [1, 2].map(() => {
+    writeFileSync(log, '');
+    const out = execFileSync('bash', ['-ec', [
+      'fail() { echo "BLOCKED: $1" >&2; exit 1; }', 'compose=(docker compose --project-name p)',
+      snippet, 'printf "after=%s\\n" "$jwt_secret"; printf "exported=%s\\n" "${BRAIN_JWT_SECRET:-}"'].join('\n')],
+    { env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}`, STUB_LOG: log }, encoding: 'utf8' });
+    const calls = readFileSync(log, 'utf8');
+    const secret = calls.match(/^env=(.*)$/m)?.[1] ?? '';
+    assert.match(secret, /^[a-f0-9]{64}$/);
+    assert.match(calls, /^argv=compose --project-name p up --detach /m);
+    assert.ok(!calls.match(/^argv=.*$/m)?.[0].includes(secret), 'secret never in argv');
+    // Cleared after the one Compose call and never exported to later children or output.
+    assert.equal(out, 'after=\nexported=\n');
+    return secret;
+  });
+  assert.notEqual(runs[0], runs[1]);
+  // Cognee must hold it before any measurement, and must not report a generated one.
+  assert.match(driver, /^ {2}test -n "\$FASTAPI_USERS_JWT_SECRET"$/m);
+  assert.match(driver, /grep -Fc 'FASTAPI_USERS_JWT_SECRET is not set'/);
+  assert.equal((driver.match(/BRAIN_JWT_SECRET/g) ?? []).length, 1);
+  assert.doesNotMatch(driver, /set -x|echo "\$jwt_secret|printf[^\n]*jwt_secret/);
+  const compose = readFileSync(new URL('compose.yml', deploy), 'utf8');
+  assert.match(compose, /^ {6}FASTAPI_USERS_JWT_SECRET: \$\{BRAIN_JWT_SECRET:-\}$/m);
+});
+
 void test('brain-real scratch cleanup removes unreadable candidate data and fails when any remains', t => {
   const dir = mkdtempSync(join(tmpdir(), 'brain-real-scratch-'));
   t.after(() => { spawnSync('chmod', ['-R', 'u+rwx', dir]); rmSync(dir, { recursive: true, force: true }); });

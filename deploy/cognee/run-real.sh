@@ -45,7 +45,7 @@ watchdog=''
 fault_controller=''
 started=$SECONDS
 # Suite caps (README "Suite container caps"). With the registry this keeps
-# the Gate 0 phase e envelope: Cognee 2 CPU / 3 GiB plus two 1 CPU / 1 GiB
+# the Gate 0 phase e envelope: Cognee 2 CPU / 6 GiB plus two 1 CPU / 1 GiB
 # containers. No swap; the suite dies before Cognee under memory pressure.
 suite_tap_max=$(( 8 * 1024 * 1024 ))
 
@@ -118,7 +118,12 @@ cognee_image_id=$(docker image inspect --format '{{.Id}}' "$image") || fail 'pin
   fail 'pinned Node image missing or wrong architecture'
 
 owns_project=1
-"${compose[@]}" up --detach --pull never --wait --wait-timeout 60 cognee registry >/dev/null
+# One JWT secret per run, so a Cognee worker restart keeps the run's tokens valid. It reaches only
+# the environment of this one Compose process (never argv, the suite, a log or evidence).
+jwt_secret=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+[[ "$jwt_secret" =~ ^[a-f0-9]{64}$ ]] || fail 'could not generate the run auth secret'
+BRAIN_JWT_SECRET=$jwt_secret "${compose[@]}" up --detach --pull never --wait --wait-timeout 60 cognee registry >/dev/null
+jwt_secret=''
 container=$("${compose[@]}" ps --quiet cognee)
 [[ "$container" =~ ^[a-f0-9]{12,64}$ ]] || fail 'unexpected Cognee container identity'
 [[ $(docker inspect --format '{{.Image}}' "$container") == "$cognee_image_id" ]] || fail 'running image differs from pin'
@@ -130,6 +135,7 @@ docker exec "$container" sh -ec '
   test "$REQUIRE_AUTHENTICATION" = true
   test "$TELEMETRY_DISABLED" = 1
   test "$HF_HUB_OFFLINE" = 1
+  test -n "$FASTAPI_USERS_JWT_SECRET"
   if env | cut -d= -f1 | LC_ALL=C grep -Eq "^(DEFAULT_USER_|LLM_API_KEY$|OPENAI_API_KEY$)"; then exit 1; fi
 ' || fail 'unsafe Cognee runtime configuration'
 
@@ -142,6 +148,9 @@ else
   printf '%s\n' 'auth posture: unconfirmed' > "$evidence/auth-posture.txt"
   fail 'live startup posture is missing'
 fi
+# Cognee warns at startup when it falls back to a per-process random JWT secret.
+generated=$(docker logs "$container" 2>&1 | LC_ALL=C grep -Fc 'FASTAPI_USERS_JWT_SECRET is not set' || true)
+[[ "$generated" == 0 ]] || fail 'Cognee generated a per-process auth secret'
 printf 'startup auth posture matched; raw fields removed\n' > "$evidence/cognee-redacted.log"
 printf '{"runId":"%s","candidateSha":"%s","image":"%s","node":"%s","openApiDigest":"%s","lockDigest":"%s"}\n' \
   "$project" "$BRAIN_REAL_CANDIDATE_SHA" "$image" "$BRAIN_REAL_NODE_IMAGE" "$BRAIN_REAL_OPENAPI_SHA256" "${lock%% *}" > "$evidence/pin.json"

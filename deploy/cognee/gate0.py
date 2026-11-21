@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import secrets
 import signal
 import stat
 import subprocess
@@ -30,6 +31,8 @@ COMPOSE = DOCKER + ["compose", "-p", PROJECT, "--env-file", "/dev/null",
                     "-f", str(HERE / "compose.yml")]
 MiB = 1024**2
 GiB = 1024**3
+# Owner 2026-11-21: Cognee RAM cap 3 -> 6 GiB (compose.yml); CPU 2 and disk 10 GiB unchanged.
+COGNEE_MEMORY = 6 * GiB
 DEFAULT_BASELINE_WORKERS = 2
 STOP = Event()
 
@@ -42,13 +45,13 @@ def utc():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def run(args, label, *, timeout=4, data=None, binary=False, workload=False):
+def run(args, label, *, timeout=4, data=None, binary=False, workload=False, env=None):
     if workload and STOP.is_set():
         raise Blocked("Observation interrupted")
     try:
         with subprocess.Popen(args, cwd=ROOT, stdin=subprocess.PIPE if data is not None
                               else subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, start_new_session=True) as process:
+                              stderr=subprocess.DEVNULL, start_new_session=True, env=env) as process:
             deadline = monotonic() + timeout
             try:
                 while True:
@@ -249,7 +252,7 @@ def footprint(image_size, models_size, run_id):
         return {}
     pid, writable, logs, cpu, memory, swap, ports, networks, network = output[2:]
     if (cpu, memory, swap, ports, networks, network) != (
-            "2000000000", str(3 * GiB), str(3 * GiB), "0", "1", "internal"):
+            "2000000000", str(COGNEE_MEMORY), str(COGNEE_MEMORY), "0", "1", "internal"):
         raise Blocked("Cognee runtime limits or network attachments differ from the approved Compose service")
     if run(DOCKER + ["network", "inspect", "--format", "{{.Internal}}", network_name],
            "Cognee internal network check").strip() != "true":
@@ -562,6 +565,18 @@ def client(images, run_id, operation, config=None, timeout=15, private=None):
     return run(args, "Cognee " + operation, timeout=timeout, data=config, workload=True)
 
 
+def auth_environment():
+    # One JWT secret per Gate 0 run, set when phase b creates Cognee. Phases c-e never recreate it,
+    # and a worker restart keeps the run's tokens valid. The secret exists only in the environment of
+    # this one Compose process: never argv, a log, the report or evidence.
+    return {**os.environ, "BRAIN_JWT_SECRET": secrets.token_hex(32)}
+
+
+def check_auth_secret():
+    run(COMPOSE + ["exec", "-T", "cognee", "sh", "-ec", 'test -n "$FASTAPI_USERS_JWT_SECRET"'],
+        "Cognee auth secret is not pinned for this run", timeout=15, workload=True)
+
+
 def wait_ready(check, label, seconds=120):
     until = monotonic() + seconds
     while not STOP.is_set() and monotonic() < until:
@@ -580,9 +595,11 @@ def work(phase, directory, images, run_id, ready):
     if phase == "b":
         start = monotonic()
         run(COMPOSE + ["-f", "-", "up", "-d", "--no-recreate", "--pull", "never", "--no-build", "cognee"],
-            "Cognee cold start", timeout=120, data=compose_config(run_id), workload=True)
+            "Cognee cold start", timeout=120, data=compose_config(run_id), workload=True,
+            env=auth_environment())
         wait_ready(lambda: client(images, run_id, "ready", timeout=12),
                    "Cognee did not become healthy with authentication enforced")
+        check_auth_secret()
         ready.set()
         cold_ms = round((monotonic() - start) * 1000)
         STOP.wait(30)
@@ -728,7 +745,7 @@ STOP_COLUMNS = {
 }
 
 THRESHOLDS = [
-    ("CPU / RAM / disk", "Cognee ≤ 2 CPU / 3 GiB / 10 GiB"),
+    ("CPU / RAM / disk", "Cognee ≤ 2 CPU / 6 GiB / 10 GiB"),
     ("S-1 / S-2", "Zero CI workers before and during b–e"),
     ("S-3", "Host ≥ 40 GiB, Colima ≥ 8 GiB free"),
     ("S-4", "Swap used ≤ 512 MiB and run growth ≤ 256 MiB"),

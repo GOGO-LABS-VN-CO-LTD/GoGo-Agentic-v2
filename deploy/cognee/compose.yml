@@ -26,17 +26,29 @@ services:
       DATASET_QUEUE_MAX_CONCURRENT: "1"
       # Owner 2026-11-21 (option A): with 2 the suite's >2 datasets evicted each other, and a reopened
       # dataset made its next search take ~1.5 s (same search repeated: 1526 ms -> 71 ms). With 8:
-      # search p50 63 ms, p95 78 ms, max 100 ms; Cognee RAM peak 2.81 of 3 GiB.
+      # search p50 63 ms, p95 78 ms, max 100 ms; Cognee RAM peak 2.81 of 3 GiB with only the 4 bootstrap
+      # datasets open (the 5th dataset OOMed, hence the 6 GiB limit below).
       DATABASE_MAX_LRU_CACHE_SIZE: "8"
       GLINER_INFERENCE_THREADS: "2"
       EMBEDDING_BATCH_SIZE: "8"
+      # Cognee 1.6.10 signs JWTs with a per-process random secret when this is empty, so a worker
+      # restart (e.g. after an OOM kill) rejects every token issued before it. The driver and Gate 0
+      # generate one secret per run and pass it only through the Compose process environment; it is
+      # never printed or written to evidence. Empty here keeps `config`/`down` usable without it, and
+      # both starters check inside the container that it is set before any measurement.
+      FASTAPI_USERS_JWT_SECRET: ${BRAIN_JWT_SECRET:-}
     volumes:
       - data:/cognee-storage
       - models:/models:ro
     networks: [brain-net]
     cpus: 2
-    mem_limit: 3g
-    memswap_limit: 3g
+    # Owner 2026-11-21: 3 GiB -> 6 GiB (Colima VM 10 GiB). Measured on the mini (runs 9021-9027):
+    # each open dataset keeps two child processes (LanceDB vector + Kuzu graph) of ~0.35-0.44 GB RSS
+    # in total while it stays in the LRU (8), and the main worker holds ~2.2 GB of models, so LRU 8
+    # needs ~5 GB. At 3 GiB the worker was OOM-killed at the 5th dataset (sometimes the 4th cognify).
+    # CPU 2 and the 10 GiB disk cap are unchanged. Gate 0 must be re-measured and re-signed.
+    mem_limit: 6g
+    memswap_limit: 6g
     pids_limit: 512
     oom_score_adj: 500
     cap_drop: [ALL]

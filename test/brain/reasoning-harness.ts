@@ -63,7 +63,7 @@ export async function harness(t: TestContext, role: Role,
     origin: { kind: 'file', repositoryId: 'repo-1', installationId: 'install-1', sourceRevision: commit, locator: 'README.md' },
     collector: 'fixture', collectedAt: start, freshUntil: '2026-12-31T00:00:00Z', corpusRevision: 'fixture',
     brainAclRevision: hash, lineage: [], contentDigest: world.evidence.ref.digest } };
-  const calls = { stages: [] as string[], reserve: 0, checkpoints: [] as Checkpoint[], notices: [] as string[], apiTurn: 0,
+  const calls = { stages: [] as string[], reserve: 0, checkpoints: [] as Checkpoint[], notices: [] as string[], noticeProviders: [] as unknown[], apiTurn: 0,
     finish: 0, defer: 0, prepare: 0, effects: 0, planDigests: 0, recipients: 0 };
   const store = {
     context: authenticate('worker'),
@@ -81,8 +81,9 @@ export async function harness(t: TestContext, role: Role,
       calls.checkpoints.push(record);
       return Promise.resolve({ evidenceId: `checkpoint-${calls.checkpoints.length}`, revision: 1, digest: hash });
     },
-    notice: (_path: unknown, _sequence: unknown, _attempt: unknown, _provider: unknown, code: string) => {
+    notice: (_path: unknown, _sequence: unknown, _attempt: unknown, provider: unknown, code: string) => {
       calls.notices.push(code);
+      calls.noticeProviders.push(provider);
       return Promise.resolve();
     },
     hasPreparation: () => Promise.resolve(true),

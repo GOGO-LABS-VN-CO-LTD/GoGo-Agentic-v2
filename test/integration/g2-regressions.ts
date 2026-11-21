@@ -207,6 +207,19 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     }
   });
 
+  await t.test('OpenRouterNoticeKeepsItsProvider', async t => {
+    // P2: an OpenRouter route's durable notice is stored and delivered as openrouter, not codex.
+    const fixture = await caseFixture(t, bindingsA, 'p2-openrouter-notice');
+    const request = await fixture.begin();
+    await fixture.store.notice(fixture.path, fixture.sequence, request.attempt.deliveryAttemptId, 'openrouter', 'provider_unavailable');
+    const delivered: string[] = [];
+    assert.equal(await fixture.store.deliverNotice(fixture.path, event => {
+      delivered.push(event.provider);
+      return Promise.resolve();
+    }), true);
+    assert.deepEqual(delivered, ['openrouter']);
+  });
+
   await t.test('LauncherFirstDiesBeforeAckControlDeliversSameId', async t => {
     for (const launcherFirst of [true, false]) {
       const fixture = await caseFixture(t, bindingsA, launcherFirst ? 'r48-launcher-first' : 'r48-control-first');

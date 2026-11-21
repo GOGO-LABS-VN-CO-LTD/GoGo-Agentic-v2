@@ -1,0 +1,372 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { test } from 'node:test';
+import type { TestContext } from 'node:test';
+import { integrationShards } from '../../tools/ci-shards.ts';
+import { findCiReceipt } from '../../tools/find-ci-receipt.ts';
+import { hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
+import type { Context, Evidence, RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
+import { verifyReceipt } from '../../tools/trusted-admission/verify.ts';
+
+const root = resolve(import.meta.dirname, '../..');
+const baseline = process.env.TA_FIXTURE_BASELINE === '1';
+const sha = (digit: string) => digit.repeat(40);
+const digest = (digit: string) => digit.repeat(64);
+
+function fixture(scope: Context['binding']['scope'] = 'full', policy = policySchema.parse(
+  JSON.parse(readFileSync(join(root, policyPath), 'utf8')),
+)) {
+  const roster = selectRoster(policy, scope);
+  const binding: Context['binding'] = {
+    repositoryId: 900, pullRequest: 82, target: 'develop', baseSha: sha('1'), mergeBaseSha: sha('2'),
+    candidateSha: sha('3'), policySha: sha('4'), policyVersion: policy.version, policyDigest: digest('5'),
+    targetDigest: digest('5'), proposedDigest: digest('5'), policyChanged: false,
+    scope, rosterDigest: rosterDigest(roster),
+  };
+  const controller = { runId: 200, attempt: 2, workflow: {
+    id: 40, path: '.github/workflows/controller.yml', ref: 'refs/heads/develop', revision: sha('4'), blob: sha('a'),
+  } };
+  const executor = { runId: 201, attempt: 3, workflow: {
+    id: 41, path: '.github/workflows/ci.yml', ref: 'refs/heads/develop', revision: sha('4'), blob: sha('b'),
+  } };
+  const slots = Object.fromEntries(roster.map(({ slot }, index) => [slot, { jobId: 1000 + index, gateStep: 4 }]));
+  const context: Context = {
+    binding: structuredClone(binding), policy, controller: structuredClone(controller),
+    executor: structuredClone(executor), slots,
+  };
+  const request: RequestManifest = {
+    schemaVersion, binding, roster: structuredClone(roster),
+    controller: { runId: controller.runId, attempt: controller.attempt }, nonce: digest('6'),
+  };
+  const payload = (record: RequestManifest | ResultManifest, artifact: Omit<Evidence['request']['artifact'], 'contentDigest'>) => {
+    const text = JSON.stringify(record);
+    return { artifact: { ...artifact, contentDigest: hash(text) }, text };
+  };
+  const requestPayload = payload(request, { ...request.controller, artifactId: 500 });
+  const executorAttempt = { runId: executor.runId, attempt: executor.attempt };
+  const result: ResultManifest = {
+    schemaVersion, controllerArtifact: requestPayload.artifact, nonce: request.nonce, executor: executorAttempt,
+    proofs: roster.map((gate, index) => ({
+      ...executorAttempt, slot: gate.slot, jobId: 1000 + index, gateStep: 4, gateVersion: policy.gateVersion,
+      inputDigest: requestPayload.artifact.contentDigest, measuredSha: binding.candidateSha,
+      executed: true, exitCode: 0, gateConclusion: 'success',
+      observation: gate.kind === 'check' ? { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true } :
+        {
+          kind: 'tap', script: gate.script, title: gate.title, suiteCount: 1, suitePassed: true,
+          tests: gate.minimum + 2, directPassed: gate.minimum, failed: 0, skipped: 0, todo: 0,
+          ...(gate.requiredCase ? { requiredCase: gate.requiredCase } : {}),
+        },
+    })),
+  };
+  const successfulRun = { repositoryId: binding.repositoryId, status: 'completed', conclusion: 'success' };
+  const jobs = result.proofs.map(proof => ({
+    id: proof.jobId, ...executorAttempt, status: 'completed', conclusion: 'success',
+    steps: [{ number: 3, status: 'completed', conclusion: 'success' },
+      { number: proof.gateStep, status: 'completed', conclusion: 'success' }],
+  }));
+  const jobPages = Array.from({ length: Math.max(1, Math.ceil(jobs.length / 100)) }, (_, index) => ({
+    ...executorAttempt, page: index + 1, totalCount: jobs.length, jobs: jobs.slice(index * 100, (index + 1) * 100),
+  }));
+  const evidence: Evidence = {
+    controller: { ...controller, ...successfulRun, event: 'pull_request_target' },
+    executor: { ...executor, ...successfulRun, event: 'workflow_run' },
+    request: requestPayload, result: payload(result, { ...executorAttempt, artifactId: 501 }), jobPages,
+  };
+  function repackResult() {
+    evidence.result = payload(result, evidence.result.artifact);
+  }
+  function repackRequest() {
+    evidence.request = payload(request, evidence.request.artifact);
+    result.controllerArtifact = evidence.request.artifact;
+    for (const proof of result.proofs) proof.inputDigest = evidence.request.artifact.contentDigest;
+    repackResult();
+  }
+  return { context, evidence, request, result, repackResult, repackRequest, jobs };
+}
+
+type Fixture = ReturnType<typeof fixture>;
+
+function retainEvidenceJobs(f: Fixture, slots: readonly string[]) {
+  f.result.proofs = f.result.proofs.filter(proof => slots.includes(proof.slot));
+  const jobs = f.jobs.filter(job => f.result.proofs.some(proof => proof.jobId === job.id));
+  const page = f.evidence.jobPages[0];
+  assert.ok(page);
+  page.jobs = jobs;
+  page.totalCount = jobs.length;
+  f.repackResult();
+}
+
+async function legacyLookup(f: Fixture, shard?: string): Promise<number | null> {
+  const candidate = f.context.binding.candidateSha;
+  const gate = integrationShards.find(entry => entry.name === shard)?.gate ?? 'Verify and build V2';
+  // The fixture only projects display labels to the old API contract. Numeric
+  // job/step bindings, checkout measurement and wrapper results are unavailable there.
+  const mockFetch: typeof fetch = input => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.pathname.endsWith('/runs')) {
+      return Promise.resolve(Response.json({ workflow_runs: [{
+        id: f.evidence.executor.runId, run_attempt: f.evidence.executor.attempt, path: f.evidence.executor.workflow.path,
+        head_sha: candidate, status: f.evidence.executor.status, conclusion: f.evidence.executor.conclusion,
+        event: f.evidence.executor.event, workflow_id: f.evidence.executor.workflow.id,
+      }] }));
+    }
+    assert.match(url.pathname, /\/attempts\/\d+\/jobs$/);
+    const jobs = f.evidence.jobPages.flatMap(page => page.jobs).flatMap(job => {
+      const proof = f.result.proofs.find(proof => proof.jobId === job.id && proof.slot === (shard ?? 'v2'));
+      if (!proof) return [];
+      return [{
+        run_attempt: job.attempt, name: proof.slot, conclusion: job.conclusion,
+        steps: job.steps.map(step => ({
+          name: step.number === proof.gateStep ? `${gate} (${candidate})` : 'Setup',
+          conclusion: step.conclusion,
+        })),
+      }];
+    });
+    return Promise.resolve(Response.json({ jobs }));
+  };
+  return findCiReceipt('https://api.example.invalid', 'example/fixture', 'fixture', candidate, mockFetch, shard);
+}
+
+async function expectDenied(t: TestContext, f: Fixture, reason: RegExp, shard?: string) {
+  const evidence = `fixture=${hash(JSON.stringify(f.evidence))} candidate=${f.context.binding.candidateSha} executor=${f.evidence.executor.runId}/${f.evidence.executor.attempt}`;
+  if (baseline) {
+    const receipt = await legacyLookup(f, shard);
+    t.diagnostic(`${evidence} legacyReceipt=${receipt}`);
+    assert.equal(receipt, null, 'Safety assertion: legacy lookup must reject this fixture');
+  } else {
+    assert.throws(() => verifyReceipt(f.context, f.evidence), reason);
+    t.diagnostic(`${evidence} verifier=denied`);
+  }
+}
+
+void test('C4 rejects same-path workflow from another revision', async t => {
+  const f = fixture();
+  f.evidence.executor.workflow.revision = sha('f');
+  await expectDenied(t, f, /producer/);
+});
+
+void test('C4 rejects a branch push claiming the requested candidate', async t => {
+  const f = fixture();
+  f.evidence.executor.event = 'push';
+  await expectDenied(t, f, /producer/);
+});
+
+void test('C4 rejects a familiar display label with a stale measured checkout', async t => {
+  const f = fixture();
+  const proof = f.result.proofs[0];
+  assert.ok(proof);
+  proof.measuredSha = sha('f');
+  f.repackResult();
+  await expectDenied(t, f, /Execution proof binding mismatch/);
+});
+
+void test('C4 denies wrong repo, ID, ref, path, blob or latest attempt before considering success', () => {
+  const changes: ((f: Fixture) => void)[] = [
+    f => { f.evidence.controller.repositoryId++; },
+    f => { f.evidence.controller.workflow.id++; },
+    f => { f.evidence.executor.workflow.ref = 'refs/heads/master'; },
+    f => { f.evidence.executor.workflow.ref = 'refs/tags/develop'; },
+    f => { f.evidence.executor.workflow.path = '.github/workflows/other.yml'; },
+    f => { f.evidence.executor.workflow.blob = sha('f'); },
+    f => { f.evidence.executor.attempt++; f.evidence.executor.conclusion = 'failure'; },
+    f => { f.evidence.executor.conclusion = 'failure'; },
+  ];
+  for (const change of changes) {
+    const f = fixture();
+    change(f);
+    assert.throws(() => verifyReceipt(f.context, f.evidence), /producer|workflow.*ref/s);
+  }
+});
+
+void test('C4 binds the current PR target/base, candidate, policy, roster and both artifacts', () => {
+  const changes: ((f: Fixture) => void)[] = [
+    f => { f.context.binding.pullRequest++; },
+    f => { f.context.binding.target = 'master'; },
+    f => { f.context.binding.baseSha = sha('f'); },
+    f => { f.context.binding.candidateSha = sha('f'); },
+    f => { f.context.binding.policyDigest = digest('f'); },
+    f => { f.context.binding.policySha = sha('f'); },
+    f => { f.context.binding.rosterDigest = digest('f'); },
+    f => { f.request.roster.pop(); f.repackRequest(); },
+    f => { f.request.controller.attempt++; f.repackRequest(); },
+    f => { f.result.nonce = digest('f'); f.repackResult(); },
+    f => { f.result.controllerArtifact = { ...f.result.controllerArtifact, artifactId: 503 }; f.repackResult(); },
+    f => { f.evidence.request.text += ' '; },
+    f => { f.evidence.result.artifact.runId++; },
+  ];
+  for (const change of changes) {
+    const f = fixture();
+    change(f);
+    assert.throws(() => verifyReceipt(f.context, f.evidence), /request|digest mismatch|policy or roster/i);
+  }
+});
+
+void test('TA1-F-01 reviewed policy matches the integration shard registry', () => {
+  const gates = fixture().context.policy.roster.filter(gate => gate.kind === 'tap');
+  assert.deepEqual(gates.map(({ slot }) => slot), integrationShards.map(({ name }) => name));
+  for (const shard of integrationShards) {
+    if (shard.kind !== 'temporal') continue;
+    assert.deepEqual(gates.find(({ slot }) => slot === shard.name), {
+      slot: shard.name, kind: 'tap', script: shard.script, title: shard.title, minimum: shard.minimum,
+    });
+  }
+});
+
+void test('TA1-F-01 rejects a full run missing only the Brain shard', t => {
+  const f = fixture();
+  const successfulSlots = ['v2', ...integrationShards.filter(({ name }) => name !== 'integration-temporal-brain').map(({ name }) => name)];
+  retainEvidenceJobs(f, successfulSlots);
+  assert.deepEqual(f.result.proofs.map(({ slot }) => slot), successfulSlots);
+  t.diagnostic(`successfulSlots=${successfulSlots.join(',')}`);
+  assert.throws(() => verifyReceipt(f.context, f.evidence), /roster size/);
+});
+
+void test('TA1-F-04 rejects a one-shard matrix accepted by the legacy integration aggregate', t => {
+  const f = fixture();
+  const matrix = integrationShards.filter(shard => shard.kind === 'postgres');
+  assert.equal(matrix.length, 1);
+  const slots = matrix.map(({ name }) => name);
+  retainEvidenceJobs(f, ['v2', ...slots]);
+  const jobs = f.evidence.jobPages.flatMap(page => page.jobs);
+  assert.equal(jobs.length, 2);
+  const integrationResult = slots.every(slot => {
+    const proof = f.result.proofs.find(proof => proof.slot === slot);
+    const job = jobs.find(({ id }) => id === proof?.jobId);
+    return job?.status === 'completed' && job.conclusion === 'success';
+  }) ? 'success' : 'failure';
+  assert.equal(integrationResult, 'success');
+
+  // Replay the Verify integration result step from ci.yml on develop (41dcfa7).
+  const condition = '[[ "$INTEGRATION_RESULT" == success ||\n' +
+    '   ( "$INTEGRATION_RESULT" == skipped && "$SKIPPED_BY_SCOPE" == true ) ]]';
+  const legacy = spawnSync('bash', ['-c', condition], {
+    env: { ...process.env, INTEGRATION_RESULT: integrationResult, SKIPPED_BY_SCOPE: 'false' }, encoding: 'utf8',
+  });
+  assert.ifError(legacy.error);
+  t.diagnostic(`jobs=${hash(JSON.stringify(jobs))} matrix=${slots.join(',')} aggregateResult=${integrationResult} legacyStatus=${legacy.status}`);
+  if (baseline) {
+    assert.notEqual(legacy.status, 0, 'The legacy integration aggregate should reject an incomplete matrix');
+    return;
+  }
+  assert.equal(legacy.status, 0, legacy.stderr);
+  assert.throws(() => verifyReceipt(f.context, f.evidence), /roster size/);
+  t.diagnostic('verifyReceipt rejected the same job evidence for roster size');
+});
+
+void test('M1 rejects missing v2, duplicate slot or job, extra slot, cancellation and mixed attempts', () => {
+  const changes: ((f: Fixture) => void)[] = [
+    f => { f.result.proofs.shift(); },
+    f => { f.result.proofs[1] = { ...f.result.proofs[2]! }; },
+    f => { f.result.proofs[1]!.jobId = f.result.proofs[2]!.jobId; },
+    f => { f.result.proofs[1]!.slot = 'integration-extra'; },
+    f => { f.result.proofs[1]!.attempt--; },
+    f => { f.evidence.jobPages[0]!.jobs[1]!.conclusion = 'cancelled'; },
+    f => { f.evidence.jobPages[0]!.jobs[1]!.conclusion = 'neutral'; },
+    f => { f.evidence.jobPages[0]!.jobs[1]!.attempt--; },
+    f => { f.evidence.jobPages[0]!.jobs[1]!.id = f.evidence.jobPages[0]!.jobs[0]!.id; },
+  ];
+  for (const change of changes) {
+    const f = fixture();
+    change(f);
+    f.repackResult();
+    assert.throws(() => verifyReceipt(f.context, f.evidence), /proof|job/i);
+  }
+});
+
+void test('M1 pagination verifies all pages and rejects missing final pages or duplicate page numbers', () => {
+  const policy = fixture().context.policy;
+  for (let index = 0; index < 98; index++) {
+    policy.roster.push({ slot: `integration-fixture-${index}`, kind: 'tap', script: 'test:fixture',
+      title: 'Fixture suite', minimum: 1 });
+  }
+  const f = fixture('full', policy);
+  assert.equal(verifyReceipt(f.context, f.evidence).verifiedJobs.length, policy.roster.length);
+  const [first, second] = f.evidence.jobPages;
+  assert.ok(first && second);
+  assert.throws(() => verifyReceipt(f.context, { ...f.evidence, jobPages: [first] }), /pagination/);
+  assert.throws(() => verifyReceipt(f.context, { ...f.evidence, jobPages: [first, { ...second, page: 1 }] }), /job pages/);
+});
+
+void test('M2 rejects a successful display step without the policy minimum', async t => {
+  const f = fixture();
+  const observation = f.result.proofs[1]?.observation;
+  assert.ok(observation?.kind === 'tap');
+  observation.directPassed = 41;
+  f.repackResult();
+  await expectDenied(t, f, /Suite observation/, 'integration-postgres');
+});
+
+void test('M2 requires the assigned job and step, actual execution, correct suite and combined launcher case', () => {
+  const changes: ((f: Fixture) => void)[] = [
+    f => { [f.result.proofs[1]!.jobId, f.result.proofs[2]!.jobId] = [f.result.proofs[2]!.jobId, f.result.proofs[1]!.jobId]; },
+    f => { f.result.proofs[1]!.gateStep = 3; },
+    f => { f.evidence.jobPages[0]!.jobs[1]!.steps.pop(); },
+    f => { f.evidence.jobPages[0]!.jobs[1]!.steps[1]!.conclusion = 'skipped'; },
+    f => { f.result.proofs[1]!.executed = false; },
+    f => { f.result.proofs[1]!.exitCode = 1; },
+    f => { f.result.proofs[1]!.gateConclusion = 'skipped'; },
+    f => {
+      const observation = f.result.proofs[1]?.observation;
+      assert.ok(observation?.kind === 'tap');
+      observation.title = 'Builder suite';
+    },
+    f => {
+      const observation = f.result.proofs.at(-1)?.observation;
+      assert.ok(observation?.kind === 'tap');
+      delete observation.requiredCase;
+    },
+    f => {
+      const observation = f.result.proofs[0]?.observation;
+      assert.ok(observation?.kind === 'check');
+      observation.buildPassed = false;
+    },
+  ];
+  for (const change of changes) {
+    const f = fixture();
+    change(f);
+    f.repackResult();
+    assert.throws(() => verifyReceipt(f.context, f.evidence), /execution proof|gate|suite observation|build/i);
+  }
+});
+
+void test('TA1-F-01 full runs require v2 plus all five shards, with reduced rosters for v2 and none', () => {
+  const f = fixture();
+  const { verifiedJobs } = verifyReceipt(f.context, f.evidence);
+  assert.deepEqual(verifiedJobs.map(({ slot }) => slot), [
+    'v2', 'integration-postgres', 'integration-temporal-lifecycle', 'integration-temporal-workflow',
+    'integration-temporal-brain', 'integration-launcher',
+  ]);
+  assert.equal(new Set(verifiedJobs.map(({ jobId }) => jobId)).size, 6);
+  for (const [scope, expected] of [['v2', ['v2']], ['none', []]] as const) {
+    const reduced = fixture(scope);
+    assert.deepEqual(verifyReceipt(reduced.context, reduced.evidence).verifiedJobs.map(({ slot }) => slot), expected);
+  }
+});
+
+void test('verify CLI emits receipt evidence and rejects malformed manifests without stdout', t => {
+  const f = fixture();
+  const directory = mkdtempSync(join(tmpdir(), 'admission-receipt-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const contextFile = join(directory, 'context.json');
+  const evidenceFile = join(directory, 'evidence.json');
+  writeFileSync(contextFile, JSON.stringify(f.context));
+  writeFileSync(evidenceFile, JSON.stringify(f.evidence));
+  const invoke = () => spawnSync(process.execPath, [
+    '--import', 'tsx', 'tools/trusted-admission.ts', 'verify', contextFile, evidenceFile,
+  ], { cwd: root, encoding: 'utf8' });
+  const verified = invoke();
+  assert.equal(verified.status, 0, verified.stderr);
+  assert.match(verified.stdout, /"verifiedJobs": \[/);
+
+  const unsupportedManifest = JSON.stringify({ ...f.result, schemaVersion: 2 });
+  f.evidence.result.text = unsupportedManifest;
+  f.evidence.result.artifact.contentDigest = hash(unsupportedManifest);
+  writeFileSync(evidenceFile, JSON.stringify(f.evidence));
+  const rejected = invoke();
+  assert.equal(rejected.status, 1);
+  assert.equal(rejected.stdout, '');
+  assert.match(rejected.stderr, /schemaVersion/);
+});

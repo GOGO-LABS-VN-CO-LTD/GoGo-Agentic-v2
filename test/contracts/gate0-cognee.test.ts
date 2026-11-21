@@ -82,7 +82,8 @@ void test('Gate 0 upload verifies fixture digests and uses the same principal an
   assert.deepEqual(JSON.parse(cognify.body), { datasetIds: [datasetId], runInBackground: false });
 });
 
-const searchPaths = { '/api/v1/search': schema('application/json', 'dataset_ids', 'search_type', 'query_text') };
+// Field names of the pinned Cognee 1.6.10 OpenAPI (sha256 03806e12…): the query field is `query`.
+const searchPaths = { '/api/v1/search': schema('application/json', 'datasetIds', 'searchType', 'query') };
 
 void test('Gate 0 sends exactly 100 CHUNKS searches with the configured UUID and bearer token', async t => {
   const { client, calls } = fixture(t, searchPaths, () => [200, []]);
@@ -94,7 +95,7 @@ void test('Gate 0 sends exactly 100 CHUNKS searches with the configured UUID and
   for (const call of searches) {
     assert.equal(call.auth, 'Bearer gate0-principal');
     assert.deepEqual(JSON.parse(call.body), {
-      dataset_ids: [datasetId], search_type: 'CHUNKS', query_text: 'What is the latest GoGo decision?',
+      datasetIds: [datasetId], searchType: 'CHUNKS', query: 'What is the latest GoGo decision?',
     });
   }
 });

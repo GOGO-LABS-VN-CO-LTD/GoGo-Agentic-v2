@@ -145,7 +145,7 @@ export class CogneeClient {
   async searches(config: unknown, onSuccess: (ms: number) => void): Promise<void> {
     const { token, datasetId } = parseConfig(config);
     const [ids, mode, query] = await this.fields('/search', 'application/json', [
-      ['datasetIds', 'dataset_ids'], ['searchType', 'search_type'], ['queryText', 'query_text'],
+      ['datasetIds', 'dataset_ids'], ['searchType', 'search_type'], ['query', 'queryText', 'query_text'],
     ]);
     if (!ids || !mode || !query) throw new Error('Unsupported search schema');
     for (let i = 0; i < 100; i++) {

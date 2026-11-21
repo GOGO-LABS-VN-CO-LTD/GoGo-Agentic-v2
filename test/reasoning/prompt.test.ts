@@ -12,6 +12,7 @@ import type { CritiqueAuthority, PlanCritic } from '../../src/planning/critique.
 import { DockerLauncher } from '../../src/launcher/docker.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
+import { NO_BRAIN } from '../../src/brain/activity.ts';
 import { createReasoningActivity } from '../../src/reasoning/activity.ts';
 import { EMPTY_SCRATCH, evaluate } from '../../src/reasoning/graph.ts';
 import { buildCritiquePrompt, buildReasoningPrompt } from '../../src/reasoning/prompt.ts';
@@ -150,6 +151,7 @@ void test('an oversized slot-2 critique prompt returns context_prompt_too_large 
   const launcher = new DockerLauncher(fail, { image, egressImage: image, operatorHome: root, daemonId: 'fixture', egressPrefix: 'fixture' });
   const prepare = t.mock.method(launcher, 'prepare', fail);
   const reasoning = await createReasoningActivity({
+      brain: NO_BRAIN,
     store: store as unknown as ReasoningStore, slots, launcher, root, window: 'fixture',
     broker: new ConnectionBroker({ connect: fail, end: fail }, { head: fail }),
     resolveEffect: fail, resolvePlanDigests: fail, recipient: fail, requirements: fail, notify: fail,

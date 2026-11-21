@@ -20,6 +20,7 @@ import { dockerClient, DockerLauncher } from '../../src/launcher/docker.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { ArtifactEvidenceReader } from '../../src/context/artifacts.ts';
 import { ContextCollector, provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
+import { NO_BRAIN } from '../../src/brain/activity.ts';
 import { createReasoningActivity } from '../../src/reasoning/activity.ts';
 import { openRouterTurn } from '../../src/reasoning/api-turn.ts';
 import { MAX_CORRECTIONS } from '../../src/reasoning/graph.ts';
@@ -247,6 +248,7 @@ void test('G3 verified author through real providers, critique, Owner approval a
       let stopReason: string | undefined;
       const callOpenRouter = openRouterTurn(env.V2_REAL_OPENROUTER_KEY);
       const reason = await createReasoningActivity({
+      brain: NO_BRAIN,
         store, broker, slots, launcher, root, window: before.window, requirements: () => Promise.resolve(requirements),
         resolveEffect: () => Promise.resolve({ currentRepositoryRevision: git(['rev-parse', 'HEAD^{commit}']).toString().trim(), currentRisk: 'low',
           grants, budgetAuthorized: !watchdog.signal.aborted && !providerStopped }),

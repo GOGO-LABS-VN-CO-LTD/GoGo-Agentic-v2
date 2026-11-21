@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { z } from 'zod';
+import { CritiqueReply } from '../../src/planning/critique.ts';
 import { EMPTY_SCRATCH, evaluate } from '../../src/reasoning/graph.ts';
-import { buildReasoningPrompt } from '../../src/reasoning/prompt.ts';
+import { buildCritiquePrompt, buildReasoningPrompt } from '../../src/reasoning/prompt.ts';
 import { MAX_PROMPT_BYTES, Role } from '../../src/reasoning/routes.ts';
-import { dod, evidence, worker } from '../contracts/fixtures.ts';
+import { dod, evidence, planAuthority, worker } from '../contracts/fixtures.ts';
 
 const objective = 'Which branch integrates group PRs?';
 const task = { title: 'Check README.md', dod: [dod] };
@@ -12,6 +13,45 @@ const schema = z.object({ instruction: z.string(), role: z.string(), expected: z
   claimsShape: z.string(), displayText: z.string(), questionShape: z.string(), challengerCriteria: z.string().optional(),
   ownerTask: z.unknown(), evidence: z.array(z.unknown()),
   preceding: z.unknown(), objection: z.string().nullable() });
+
+const critique = {
+  plan: planAuthority().plan,
+  review: [{ discipline: 'ba' as const, focus: ['acceptance coverage'] },
+    { discipline: 'qa' as const, focus: ['test evidence'] }],
+  requirements: { acceptance: [], contracts: [] },
+};
+const objectionFields = CritiqueReply.shape.reviews.element.shape.objections.element.shape;
+
+function critiqueReply(reason: string) {
+  const [ba, qa] = critique.review;
+  return { reviews: [
+    { discipline: ba!.discipline, verdict: 'objected', citations: [evidence], objections: [
+      { severity: objectionFields.severity.options[0], reason, evidence: [evidence],
+        affectedTaskIds: [critique.plan.tasks[0]!.path.taskId] },
+    ] },
+    { discipline: qa!.discipline, verdict: 'clear', citations: [evidence], objections: [] },
+  ] };
+}
+
+void test('the critique prompt lists every allowed severity and reason from the reply schema', () => {
+  const raw = buildCritiquePrompt({ objective }, critique, []);
+  const { instruction } = z.object({ instruction: z.string() }).parse(JSON.parse(raw));
+  assert.ok(instruction.includes(`severity from ${JSON.stringify(objectionFields.severity.options)}`));
+  assert.ok(instruction.includes(`reason from ${JSON.stringify(objectionFields.reason.options)}`));
+});
+
+void test('the critique reply rejects a free-text objection reason', () => {
+  const reply = CritiqueReply.safeParse(critiqueReply('The plan omits the acceptance checks.'));
+  assert.equal(reply.success, false);
+  assert.deepEqual(reply.error?.issues.map(issue => issue.path), [['reviews', 0, 'objections', 0, 'reason']]);
+});
+
+void test('a critique reply following the instruction parses with objected and clear reviews', () => {
+  const [reason] = objectionFields.reason.options;
+  assert.ok(reason);
+  const reply = critiqueReply(reason);
+  assert.deepEqual(CritiqueReply.parse(reply), reply);
+});
 
 void test('the executing task and the Owner pre-plan question reach the prompt as data', () => {
   for (const ownerTask of [{ objective, task }, { objective, question: 'Which source verifies this?' }, { objective }]) {

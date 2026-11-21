@@ -4,8 +4,10 @@ import contextlib
 import errno
 import importlib.util
 import io
+from itertools import repeat
 import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
@@ -17,6 +19,14 @@ spec.loader.exec_module(gate)
 
 RUN_ID = "a" * 32
 CONTAINER_ID = "b" * 64
+SAMPLE_OUTPUTS = {
+    "vm_stat": "", "memory_pressure": "System-wide memory free percentage: 40%",
+    "swap": "used = 100M", "docker_stats": "", "host_ps": "1024 2.00 /bin/ps\n",
+    "host_df": "header\nmac 100000000 50000000 50000000 50% /\n",
+    "guest": "/dev/root 100000000 50000000 50000000 50% /\nsome avg10=0.32 avg60=0.10 avg300=0.05\n",
+    "iostat": "disk0\nKB/t xfrs MB\n16.0 100 1.50\n",
+}
+BASELINE_NOTE = "baseline without concurrent CI; CI interference not measured by phase a"
 
 
 class SamplerTest(unittest.TestCase):
@@ -51,12 +61,7 @@ class SamplerTest(unittest.TestCase):
             gate.disk_interval(first, {"disk1": second["disk1"]})
 
     def test_missing_container_is_allowed_only_before_readiness(self):
-        outputs = {
-            "vm_stat": "", "memory_pressure": "System-wide memory free percentage: 40%",
-            "swap": "used = 100M", "docker_stats": "", "host_ps": "1024 2.00 /bin/ps\n",
-            "host_df": "header\nmac 100000000 50000000 50000000 50% /\n",
-            "guest": "/dev/root 100000000 50000000 50000000 50% /\nsome avg10=0.32 avg60=0.10 avg300=0.05\n",
-        }
+        outputs = SAMPLE_OUTPUTS.copy()
         with (patch.object(gate, "run", side_effect=lambda _args, label: outputs[label.split()[-1]]),
               patch.object(gate, "disk_writes", return_value={"1": 42}),
               patch.object(gate, "footprint", return_value={}), ThreadPoolExecutor() as pool):
@@ -67,6 +72,130 @@ class SamplerTest(unittest.TestCase):
             outputs["guest"] = "some avg10=0.32 avg60=0.10 avg300=0.05\n"
             with self.assertRaisesRegex(gate.Blocked, "missing Colima disk free"):
                 gate.snapshot(pool, {}, "b", False, budget=(0, 0, RUN_ID), require_cognee=True)
+
+
+class BaselineTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.directory = root / "run"
+        self.options = ["--baseline-workers", "0", "--owner-decision-ref", "Refs #9 (test decision)"]
+        self.worker_counts = iter(())
+        self.enterContext(patch.object(Path, "home", return_value=root))
+        self.enterContext(patch.object(gate.signal, "signal"))
+        self.enterContext(patch.object(gate, "STOP", Event()))
+        self.enterContext(patch.object(gate, "host_check", return_value="mini"))
+        self.enterContext(patch.object(gate, "run", side_effect=self.probe))
+        self.enterContext(patch.object(gate, "disk_writes", return_value={"1": 42}))
+        self.enterContext(patch.object(gate, "docker_ready"))
+        self.enterContext(patch.object(gate, "no_project"))
+        self.enterContext(patch.object(gate, "pins", return_value={"cognee": "pinned"}))
+        self.enterContext(patch.object(gate, "image_sizes", return_value={"cognee": 1024}))
+        self.enterContext(patch.object(gate, "model_cache", return_value=1024))
+        self.enterContext(patch.object(gate, "work", return_value={}))
+
+    def probe(self, _args, label):
+        if label == "checkout status":
+            return ""
+        if label == "Checkout SHA":
+            return "sha"
+        if label == "S-1/S-2 runner process check":
+            return "Runner.Worker\n" * next(self.worker_counts)
+        key = label.removeprefix("S-9 sample ")
+        if key == "host_ps":
+            return SAMPLE_OUTPUTS[key] + "1024 2.00 /runner/Runner.Worker\n" * next(self.worker_counts)
+        return SAMPLE_OUTPUTS[key]
+
+    def cli(self, *args):
+        with (patch.object(sys, "argv", ["gate0", "--run", str(self.directory), "--host", "mini", *args]),
+              contextlib.redirect_stdout(io.StringIO()) as stdout):
+            gate.main()
+        return stdout.getvalue()
+
+    def test_default_requires_two_workers(self):
+        self.worker_counts = repeat(2)
+        self.assertEqual(self.cli("preflight", "a"), "READY phase a\n")
+        self.worker_counts = iter([0])
+        with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+            self.cli("phase", "a")
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn("Baseline requires two ordinary CI workers throughout; observed 0", stderr.getvalue())
+        self.assertEqual(gate.load(self.directory / "a.json")["baseline_workers"], 2)
+        gate.runner_rule(2, "a", initial=False)
+        with self.assertRaisesRegex(gate.Blocked, "observed 1"):
+            gate.runner_rule(1, "a", initial=False)
+
+    def test_zero_workers_measured_and_reported(self):
+        self.worker_counts = repeat(0)
+        self.assertEqual(self.cli(*self.options, "phase", "a"), "MEASURED phase a\n")
+        evidence = gate.load(self.directory / "a.json")
+        self.assertEqual(evidence["baseline_workers"], 0)
+        self.assertEqual(evidence["owner_decision_ref"], self.options[-1])
+        self.assertEqual(evidence["metrics"]["peak_runner_workers"], 0)
+        report = self.cli("report")
+        self.assertIn("Owner-decided deviation. Decision reference: " + self.options[-1], report)
+        self.assertIn(f"**{BASELINE_NOTE}**", report)
+
+    def test_zero_workers_blocks_when_a_worker_appears(self):
+        # Initial worker probe, preflight sample, first observation, next observation.
+        self.worker_counts = iter([0, 0, 0, 1])
+        with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+            self.cli(*self.options, "phase", "a")
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn("Baseline requires 0 ordinary CI workers throughout; observed 1", stderr.getvalue())
+        evidence = gate.load(self.directory / "a.json")
+        self.assertEqual(evidence["status"], "BLOCKED")
+        self.assertEqual(evidence["baseline_workers"], 0)
+        self.assertEqual(evidence["owner_decision_ref"], self.options[-1])
+        self.assertIn(BASELINE_NOTE, self.cli("report"))
+
+    def test_report_shows_early_block_without_run_metadata(self):
+        reason = "Use a clean checkout at the reviewed SHA"
+        with (patch.object(gate, "run", return_value=" M tracked-file\n"),
+              contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as error):
+            self.cli(*self.options, "phase", "a")
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn(reason, stderr.getvalue())
+        self.assertFalse((self.directory / "run.json").exists())
+
+        report = self.cli("report")
+        self.assertIn("Run metadata unavailable", report)
+        self.assertIn("| a | BLOCKED |", report)
+        self.assertIn(f"Phase a BLOCKED — {reason}", report)
+        self.assertIn("Phase a baseline worker requirement: 0.", report)
+        self.assertIn("Decision reference: " + self.options[-1], report)
+        self.assertIn(f"**{BASELINE_NOTE}**", report)
+        self.assertIn("Evidence complete: no", report)
+
+    def test_one_worker_is_rejected_before_host_check(self):
+        self.worker_counts = repeat(1)
+        options = ["--baseline-workers", "1", *self.options[2:]]
+        for command in ("phase", "preflight"):
+            with self.subTest(command=command):
+                with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+                    self.cli(*options, command, "a")
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("invalid choice", stderr.getvalue())
+        gate.host_check.assert_not_called()
+
+    def test_zero_worker_preflight_and_initial_mismatch(self):
+        self.worker_counts = repeat(0)
+        self.assertEqual(self.cli(*self.options, "preflight", "a"), "READY phase a\n")
+        self.worker_counts = repeat(1)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            self.cli(*self.options, "phase", "a")
+        self.assertEqual(error.exception.code, 1)
+        report = self.cli("report")
+        self.assertIn("Phase a BLOCKED", report)
+        self.assertIn(BASELINE_NOTE, report)
+
+    def test_invalid_baseline_options_fail_before_host_check(self):
+        for args in (("--baseline-workers", "3", "phase", "a"),
+                     ("--baseline-workers", "0", "phase", "a"),
+                     (*self.options, "phase", "b")):
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                self.cli(*args)
+            self.assertEqual(error.exception.code, 2)
+        gate.host_check.assert_not_called()
 
 
 class OwnershipTest(unittest.TestCase):

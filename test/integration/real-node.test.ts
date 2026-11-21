@@ -47,7 +47,7 @@ import type { Role } from '../../src/reasoning/routes.ts';
 import { fixtureBroker, provision, storeGrant } from './pg-fixture.ts';
 import { assertReadmePreflight, branchFact, readinessFact } from './real-node-readme.ts';
 import { approvalPath as path, dependencies, environmentId, fields, goalFor, namespace,
-  ownerContext, scanHistory, seedFixture, workerContext } from './temporal-fixture.ts';
+  ownerContext, scanHistory, seedFixture } from './temporal-fixture.ts';
 import { withTopology } from './temporal-topology.ts';
 
 const realConfig = z.object({
@@ -202,7 +202,7 @@ void test('G3 verified author through real providers, critique, Owner approval a
   await withTopology(async topology => {
     const pool = postgresPool(topology.app, 4);
     try {
-      await seedFixture(topology.admin);
+      const { ownerContext, workerContext } = await seedFixture(topology.admin);
       const encryptionKey = randomBytes(32);
       const encryption = new ArtifactEncryption(() => Promise.resolve(encryptionKey));
       const input = await seedEvidence(topology.admin, readme, commit, encryption);

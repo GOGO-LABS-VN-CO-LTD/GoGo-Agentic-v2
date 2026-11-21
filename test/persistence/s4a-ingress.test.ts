@@ -25,7 +25,7 @@ const roleContext = (role: typeof cli.principal.role, channel: typeof cli.channe
   ...session(owner, gogo, role), channel,
 }))(null);
 
-function harness(context = cli, options: { grant?: boolean; exportAllowed?: boolean; purposes?: readonly string[] } = {}) {
+async function harness(context = cli, options: { grant?: boolean; exportAllowed?: boolean; purposes?: readonly string[] } = {}) {
   const writes: string[] = [];
   const decisions: { outcome: 'allow' | 'deny'; operation: string; value: unknown }[] = [];
   let grant: Grant | undefined;
@@ -59,7 +59,9 @@ function harness(context = cli, options: { grant?: boolean; exportAllowed?: bool
     }),
   };
   const principals = new PrincipalBroker(pool, { head: () => Promise.resolve(genesis) }, fixtureDeployment,
-    (credential: string) => Promise.resolve({ channel: 'cli', externalId: credential, sessionId: 'credential-session' }));
+    (credential: string) => Promise.resolve({ channel: context.channel, externalId: context.telegram?.userId ?? credential,
+      sessionId: context.sessionId, ...(context.telegram && { telegram: context.telegram }) }), gogo);
+  const resolved = await principals.resolve('fixture-credential', context.principal.scope);
   const gate = new PolicyGate(principals);
   const policy = { gate, grant: (_context: typeof cli, request: Readonly<PolicyRequest>): Promise<GrantRef | undefined> => {
     if (options.grant !== true) return Promise.resolve(undefined);
@@ -69,7 +71,7 @@ function harness(context = cli, options: { grant?: boolean; exportAllowed?: bool
   } };
   const commands = new Commands(principals.transactions, policy);
   const ingress = new GoalIngress(principals.transactions, commands, {} as Client, fixtureDeployment.environmentId, policy);
-  return { principals, gate, policy, commands, ingress, writes, decisions };
+  return { context: resolved, principals, gate, policy, commands, ingress, writes, decisions };
 }
 
 function direct(resource: Resource, purpose: string, action: string, exportAllowed: boolean, context: typeof cli): Grant {
@@ -87,29 +89,29 @@ void test('S4a R-ROLE-1 command privilege cannot override the registered role at
     [roleContext('admin'), { ...command, kind: 'record_decision', callback: callback(planAuthority()) }, 'plan.decide'],
   ] as const;
   for (const [context, input, operation] of cases) {
-    const f = harness(context);
-    await assert.rejects(f.ingress.submit(context, input), PolicyDenied);
+    const f = await harness(context);
+    await assert.rejects(f.ingress.submit(f.context, input), PolicyDenied);
     assert.deepEqual(f.decisions, [{ outcome: 'deny', operation, value: 'role_not_allowed' }]);
     assert.deepEqual(f.writes, []);
   }
 });
 
 void test('S4a R-APR-1/R-APR-2 human admission, worker signing and model text are refused', async () => {
-  const f = harness();
-  await assert.rejects(f.commands.execute(cli, { ...command, kind: 'admit_plan', approvalId: 'approval-1' }), PolicyDenied);
+  const f = await harness();
+  await assert.rejects(f.commands.execute(f.context, { ...command, kind: 'admit_plan', approvalId: 'approval-1' }), PolicyDenied);
   assert.deepEqual(f.decisions, [{ outcome: 'deny', operation: 'plan.admit', value: 'channel_not_allowed' }]);
   const service = roleContext('service', 'worker');
-  const worker = harness(service);
-  await assert.rejects(worker.commands.execute(service, { ...command, kind: 'record_decision', callback: callback(planAuthority()) }), PolicyDenied);
+  const worker = await harness(service);
+  await assert.rejects(worker.commands.execute(worker.context, { ...command, kind: 'record_decision', callback: callback(planAuthority()) }), PolicyDenied);
   assert.deepEqual(worker.decisions, [{ outcome: 'deny', operation: 'plan.decide', value: 'channel_not_allowed' }]);
-  await assert.rejects(worker.commands.execute(service, 'approved'), { name: 'ZodError' });
+  await assert.rejects(worker.commands.execute(worker.context, 'approved'), { name: 'ZodError' });
   assert.deepEqual([...worker.writes, ...f.writes], []);
 });
 
 void test('S4a R-APR-2 Telegram delivery needs an ingress receipt before the domain command', async () => {
   const topic = replaySession(cli, path)(address);
-  const f = harness(topic);
-  const gateway = new RecordingTelegram(replaySession(cli, path));
+  const f = await harness(topic);
+  const gateway = new RecordingTelegram(() => f.context);
   const reviews = new OwnerReview(f.principals.transactions, { submit: () => assert.fail('review reached command') }, f.policy);
   await assert.rejects(telegramReview(reviews, gateway, { path, address, verified: true, input: {
     command: '/goal-approve', callbackData: 'c497a8bb-91ed-4b36-ae6c-dc0faa0e22c2.ABCDEF1234567890123456', response: { kind: 'approve' },
@@ -120,7 +122,7 @@ void test('S4a R-APR-2 Telegram delivery needs an ingress receipt before the dom
 
 void test('S4a R-B-POS-1 B CLI status uses the explicit bound scope and a read receipt', async () => {
   const b = createTrustedAdapter(() => session(owner, productB, 'owner'))(null);
-  const f = harness(b, { grant: true });
+  const f = await harness(b, { grant: true });
   const result: string[] = [];
   const cliArgs = ['status', 'b-goal'];
   const run = (argv: string[]) => scopedGoalCli(f.ingress, f.principals, 'b-credential', argv, line => result.push(line));
@@ -130,17 +132,17 @@ void test('S4a R-B-POS-1 B CLI status uses the explicit bound scope and a read r
   assert.match(result[0] ?? '', /"commandRevision":1/);
   assert.deepEqual(f.decisions, [{ outcome: 'allow', operation: 'goal.read', value: { kind: 'read' } }]);
   const reviews = new OwnerReview(f.principals.transactions, { submit: () => assert.fail('unexpected dispatch') }, f.policy);
-  await assert.rejects(gogoGoal(reviews, b, ['status', 'b-goal']), PolicyDenied);
+  await assert.rejects(gogoGoal(reviews, f.context, ['status', 'b-goal']), PolicyDenied);
   assert.equal(f.decisions.at(-1)?.value, 'policy_sql_recheck_denied');
-  await assert.rejects(reviews.respond(b, path, 'c497a8bb-91ed-4b36-ae6c-dc0faa0e22c2', { kind: 'approve' },
+  await assert.rejects(reviews.respond(f.context, path, 'c497a8bb-91ed-4b36-ae6c-dc0faa0e22c2', { kind: 'approve' },
     { kind: 'cli', digest: planDigest(planAuthority().plan), task: false }), PolicyDenied);
   assert.deepEqual(f.decisions.at(-1), { outcome: 'deny', operation: 'owner_review.respond', value: 'cross_scope_resource' });
 });
 
 void test('S4a operator list and redrive are denied before Temporal without their scoped grants', async () => {
-  const f = harness();
-  await assert.rejects(f.ingress.operatorCli(cli, ['list'], () => assert.fail('unauthorized list')), PolicyDenied);
-  await assert.rejects(f.ingress.redrive(cli, path, { incidentId: 'c497a8bb-91ed-4b36-ae6c-dc0faa0e22c2', parkGeneration: 1 }), PolicyDenied);
+  const f = await harness();
+  await assert.rejects(f.ingress.operatorCli(f.context, ['list'], () => assert.fail('unauthorized list')), PolicyDenied);
+  await assert.rejects(f.ingress.redrive(f.context, path, { incidentId: 'c497a8bb-91ed-4b36-ae6c-dc0faa0e22c2', parkGeneration: 1 }), PolicyDenied);
   assert.deepEqual(f.decisions, ['scope.read', 'goal.read'].map(operation => ({
     outcome: 'deny', operation, value: 'grant_invalid_or_expired',
   })));
@@ -152,13 +154,13 @@ void test('S4a R-EXP-1 export denies before emission without export permission, 
     [{ grant: true, exportAllowed: true }, false, 'policy_sql_recheck_denied'],
     [{ grant: true, exportAllowed: true, purposes: ['reason'] }, true, 'role_not_allowed'],
   ] as const) {
-    const f = harness(cli, options);
+    const f = await harness(cli, options);
     const brain = new BrainQueries(f.policy);
     const item = { scope: gogo, brain: 'brain', ref: evidence };
     const collector = new ContextCollector(f.principals.transactions, { read: 'reason', export: 'verify' },
       () => Promise.resolve(undefined), () => {}, f.policy, () => Promise.resolve(consent));
-    await assert.rejects(brain.export(cli, 'verify', gogo, 'brain', () => Promise.resolve(consent), () => assert.fail('emitted')), PolicyDenied);
-    await assert.rejects(collector.use(cli, path, [item], 'export', new AbortController().signal, () => assert.fail('readout')),
+    await assert.rejects(brain.export(f.context, 'verify', gogo, 'brain', () => Promise.resolve(consent), () => assert.fail('emitted')), PolicyDenied);
+    await assert.rejects(collector.use(f.context, path, [item], 'export', new AbortController().signal, () => assert.fail('readout')),
       (error: unknown) => error instanceof EvidenceFailure && error.code === 'evidence_denied');
     assert.deepEqual(f.decisions, Array.from({ length: 2 }, () => ({ outcome: 'deny', operation: 'evidence.export', value: code })));
   }
@@ -178,16 +180,16 @@ void test('S4a evidence read gate precedes the reader and the export grant expos
     }),
     read: () => { reads++; return Promise.resolve(bytes); },
   } }]);
-  const denied = harness();
-  const allowed = harness(cli, { grant: true, exportAllowed: true });
+  const denied = await harness();
+  const allowed = await harness(cli, { grant: true, exportAllowed: true });
   const collector = (f: typeof denied) => new ContextCollector(f.principals.transactions, { read: 'reason', export: 'verify' },
     resolve, () => {}, f.policy, () => Promise.resolve(true), () => Date.parse('2026-11-21T00:00:00Z'));
   const signal = new AbortController().signal;
-  await assert.rejects(new BrainQueries(denied.policy).documents(cli, 'reason', gogo, 'brain'), PolicyDenied);
-  await assert.rejects(collector(denied).use(cli, path, [item], 'assembly', signal, () => assert.fail('ungranted readout')), EvidenceFailure);
+  await assert.rejects(new BrainQueries(denied.policy).documents(denied.context, 'reason', gogo, 'brain'), PolicyDenied);
+  await assert.rejects(collector(denied).use(denied.context, path, [item], 'assembly', signal, () => assert.fail('ungranted readout')), EvidenceFailure);
   assert.equal(reads, 0);
   assert.deepEqual(denied.decisions, Array.from({ length: 2 }, () => ({ outcome: 'deny', operation: 'evidence.read', value: 'grant_invalid_or_expired' })));
-  const collected = await collector(allowed).use(cli, path, [item], 'export', signal, result => result.map(entry => entry.ref));
+  const collected = await collector(allowed).use(allowed.context, path, [item], 'export', signal, result => result.map(entry => entry.ref));
   assert.equal(reads, 1);
   assert.deepEqual(collected, [item.ref]);
   assert.deepEqual(allowed.decisions, [{ outcome: 'allow', operation: 'evidence.export', value: { kind: 'read' } }]);

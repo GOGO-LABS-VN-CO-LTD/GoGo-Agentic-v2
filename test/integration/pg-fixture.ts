@@ -1,3 +1,6 @@
+import { sha256 } from '../../src/contracts/digests.ts';
+import { genesis } from '../../src/persistence/journal.ts';
+import { PrincipalBroker } from '../../src/persistence/policy.ts';
 import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
@@ -24,6 +27,24 @@ export const fixturePolicyDigest = rolePolicyDigest(fixtureDeployment.rolePolicy
 
 export function fixtureBroker(pool: ConnectionPool, denials: DenialAuthority, assumeAppRole = false) {
   return new ConnectionBroker(pool, denials, assumeAppRole, fixtureDeployment);
+}
+
+const fixtureJournal = { head: () => Promise.resolve(genesis) };
+
+export async function seedFixtureIdentity(sql: Sql, context: TenantContext) {
+  const { subject, role, scope } = context.principal;
+  await sql.query(`INSERT INTO v2.identity_bindings (channel,external_digest,actor_id,scope_id,principal_id,epoch,active,named_by)
+    VALUES ($1,$2,$3,$4,$5,$6,true,$7) ON CONFLICT DO NOTHING`,
+  [context.channel, sha256(context.telegram?.userId ?? subject.principalId), subject.actorId, scopeKey(scope),
+    subject.principalId, context.scopeEpoch, role === 'admin' ? 'fixture-owner' : null]);
+}
+
+export function resolveFixtureIdentity(pool: ConnectionPool, context: TenantContext, journal: DenialAuthority = fixtureJournal) {
+  const { scope, subject } = context.principal;
+  const broker = new PrincipalBroker(pool, journal, fixtureDeployment, (externalId: string) => Promise.resolve({
+    channel: context.channel, sessionId: context.sessionId, externalId, ...(context.telegram && { telegram: context.telegram }),
+  }), 'productId' in scope ? scope : undefined);
+  return broker.resolve(context.telegram?.userId ?? subject.principalId, scope);
 }
 
 export async function seedDeployment(admin: ConnectionPool) {

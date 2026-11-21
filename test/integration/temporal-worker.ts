@@ -1,3 +1,4 @@
+import { resolveFixtureIdentity } from './pg-fixture.ts';
 import { z } from 'zod';
 import { LifecycleRecordSchema } from '../../src/contracts/lifecycle.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
@@ -39,7 +40,8 @@ async function runFixture(connection: NativeConnection, buildId: string) {
   const { broker, commands } = dependencies(pool);
   const reasoningOnly = FIXTURE_MODE === 'reasoning-only';
   const scope = reasoningOnly ? retryScope : gogo;
-  const order = new GoalOrder(broker, reasoningOnly ? retryWorkerContext : workerContext, scope, commands);
+  const context = await resolveFixtureIdentity(pool, reasoningOnly ? retryWorkerContext : workerContext);
+  const order = new GoalOrder(broker, context, scope, commands);
   const queues = workflowQueues(environmentId, scope);
   const activities = controlActivities(order);
   const commit: ControlActivities['commit'] = async step => {
@@ -72,7 +74,7 @@ async function runFixture(connection: NativeConnection, buildId: string) {
         throw new Error('fixture reasoning exited without a result');
       }
       if (FIXTURE_MODE === 'resume-question' && input.path.goalId === 'resume-question') {
-        const { kind, prompt } = await broker.run(workerContext, { purpose: 'command', action: 'read' }, async sql => {
+        const { kind, prompt } = await broker.run(context, { purpose: 'command', action: 'read' }, async sql => {
           const row = (await sql.query(`SELECT workflow_control FROM v2.outbox WHERE (scope_id,goal_id,sequence)=($1,$2,$3)`,
             [...goalKey(input.path), input.expectedRevision])).rows[0];
           const control = LifecycleRecordSchema.parse(row?.workflow_control);

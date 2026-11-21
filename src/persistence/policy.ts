@@ -1,46 +1,29 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { canonicalDigest, sha256 } from '../contracts/digests.ts';
+import { canonicalDigest } from '../contracts/digests.ts';
 import { GrantRefSchema, GrantSchema, ResourceSchema, sameResource } from '../contracts/expansion.ts';
 import type { Grant, Resource } from '../contracts/expansion.ts';
-import { createTrustedAdapter, requireContext, TelegramAddressSchema, VerifiedSessionSchema } from '../contracts/identity.ts';
-import type { TenantContext, VerifiedSession } from '../contracts/identity.ts';
+import { requireContext } from '../contracts/identity.ts';
+import type { TenantContext } from '../contracts/identity.ts';
 import {
   createOperationAuthorizer, decide, IdentityBindingSchema, OPERATION_REGISTRY, OperationSchema,
-  PolicyAuthoritySchema, PolicyDecisionSchema, PolicyRequestSchema, rolePolicyDigest, RolePolicySchema,
+  PolicyDecisionSchema, PolicyRequestSchema, RolePolicySchema,
 } from '../contracts/policy.ts';
 import type {
   AuthorizedOperation, Operation, OperationId, PolicyAuthority, PolicyBinding, PolicyDecision, PolicyRequest,
 } from '../contracts/policy.ts';
-import { deny, digest, id, PrincipalSchema, ProductSchema, revision, ScopeSchema, SubjectSchema } from '../contracts/scope.ts';
+import { deny, id, ProductSchema, ScopeSchema, SubjectSchema } from '../contracts/scope.ts';
 import type { Product, Scope } from '../contracts/scope.ts';
 import { Recovery } from './journal.ts';
 import type { Denial, DenialJournal } from './journal.ts';
-import {
-  bindTenantSettings, ConnectionBroker, JournalHeadSchema, postgresPool, requireTransaction, rollbackWith,
-  scopeKey, tenantBinding, transaction, transactionIO, withConnection,
-} from './postgres.ts';
-import type { ConnectionPool, DenialAuthority, DeploymentPolicy, JournalHead, Sql } from './postgres.ts';
+import { postgresPool, requireTransaction, rollbackWith, scopeKey, tenantBinding, transaction, withConnection } from './postgres.ts';
+import type { ConnectionPool, DeploymentPolicy, JournalHead, Sql } from './postgres.ts';
+import { PrincipalBroker, receipt } from './principal-broker.ts';
+import type { CredentialVerifier } from './principal-broker.ts';
 
-const AuthenticatedIdentitySchema = z.strictObject({
-  channel: VerifiedSessionSchema.shape.channel,
-  externalId: z.string().min(1).max(512),
-  sessionId: id,
-  telegram: TelegramAddressSchema.optional(),
-});
-export type AuthenticatedIdentity = z.infer<typeof AuthenticatedIdentitySchema>;
-export type CredentialVerifier<Credential> = (credential: Credential) => Promise<AuthenticatedIdentity>;
+export { PrincipalBroker };
+export type { AuthenticatedIdentity, CredentialVerifier } from './principal-broker.ts';
 
-const membershipRow = z.object({
-  role: PrincipalSchema.shape.role, active: z.boolean(), epoch: z.coerce.number().pipe(revision),
-  purposes: PolicyAuthoritySchema.shape.membership.shape.purposes,
-  privileges: PolicyAuthoritySchema.shape.membership.shape.privileges,
-  environment_id: id.nullable(), policy_digest: digest.nullable(), now: z.date(),
-});
-const identityRow = z.object({
-  scope_id: z.string(), actor_id: id, principal_id: id, role: PrincipalSchema.shape.role,
-  epoch: z.coerce.number().pipe(revision),
-});
 const operations = new Map<string, Operation>(OPERATION_REGISTRY.map(row => [row.operationId, OperationSchema.parse(row)]));
 const accessControl = { purpose: 'access-control', action: 'read' } as const;
 const operationName = PolicyRequestSchema.pick({ operation: true }).strip();
@@ -51,152 +34,14 @@ function reportReceiptFailure(code: 'policy_receipt_unavailable', decisionId: st
   process.emitWarning(decisionId, { code });
 }
 
-// The deployment (environment + role-policy digest) whose broker authenticated a context. A context resolved by one
-// broker is refused by a broker of another deployment in the same process.
-const resolvedDeployment = new WeakMap<TenantContext, string>();
-
 export class PolicyDenied extends Error {
   constructor(readonly decisionId: string) {
     super('denied');
   }
 }
 
-export class PrincipalBroker<Credential> {
-  readonly #mint: (session: VerifiedSession) => TenantContext;
-  readonly #deployment;
-  readonly #rolePolicy;
-  readonly transactions: ConnectionBroker;
-
-  constructor(private readonly pool: ConnectionPool, private readonly journal: DenialAuthority, deployment: DeploymentPolicy,
-    private readonly verify: CredentialVerifier<Credential>, telegramProduct?: Product) {
-    this.#rolePolicy = RolePolicySchema.parse(deployment.rolePolicy);
-    this.#deployment = { environmentId: id.parse(deployment.environmentId), policyDigest: rolePolicyDigest(this.#rolePolicy) };
-    this.#mint = createTrustedAdapter(session => session, telegramProduct);
-    this.transactions = new ConnectionBroker(pool, journal, true, {
-      environmentId: this.#deployment.environmentId, rolePolicy: this.#rolePolicy,
-    });
-  }
-
-  get environmentId() { return this.#deployment.environmentId; }
-  get #deploymentKey() { return this.#deployment.environmentId + '|' + this.#deployment.policyDigest; }
-
-  #requireDeployment(context: TenantContext) {
-    const origin = resolvedDeployment.get(context);
-    if (origin !== undefined && origin !== this.#deploymentKey) deny('invalid_principal_binding');
-  }
-  get policyDigest() { return this.#deployment.policyDigest; }
-
-  async head(): Promise<JournalHead> {
-    return JournalHeadSchema.parse(await transactionIO(() => this.journal.head()));
-  }
-
-  async #lock(sql: Sql, head: JournalHead) {
-    const locked = await sql.query('SELECT v2.lock_open_gate($1,$2) AS ready', [String(head.sequence), head.hash]);
-    if (locked.rows[0]?.ready !== true) deny('denial_authority_unavailable');
-  }
-
-  async resolve(credential: Credential, requestedScope: Scope): Promise<TenantContext> {
-    const scope = ScopeSchema.parse(requestedScope);
-    const identity = AuthenticatedIdentitySchema.parse(await this.verify(credential));
-    if (identity.channel === 'gogo_telegram' && (!identity.telegram || identity.telegram.userId !== identity.externalId)) {
-      return deny('invalid_principal_binding');
-    }
-    return withConnection(this.pool, client => transaction(client, async sql => {
-      await sql.query('SET LOCAL ROLE v2_app');
-      const head = await this.head();
-      await this.#lock(sql, head);
-      const { rows } = await sql.query('SELECT * FROM v2.resolve_principal($1,$2,$3)', [
-        identity.channel, sha256(identity.externalId), scopeKey(scope),
-      ]);
-      const member = identityRow.safeParse(rows[0]);
-      if (rows.length !== 1 || !member.success || member.data.scope_id !== scopeKey(scope)) return deny('invalid_principal_binding');
-      const { actor_id: actorId, principal_id: principalId, role, epoch } = member.data;
-      const context = this.#mint({
-        version: 1, authenticatedActorId: actorId, boundScope: scope, channel: identity.channel,
-        sessionId: identity.sessionId, scopeEpoch: epoch, ...(identity.telegram && { telegram: identity.telegram }),
-        selectedPrincipal: { version: 1, scope, role, subject: { actorId, principalId } },
-      });
-      // The database fences the deployment on every later use (`v2.binding()`); this binds the context to it in process.
-      resolvedDeployment.set(context, this.#deploymentKey);
-      return context;
-    }));
-  }
-
-  async bind(sql: Sql, context: TenantContext, request: Parameters<typeof bindTenantSettings>[2], head: JournalHead) {
-    this.#requireDeployment(context);
-    await bindTenantSettings(sql, context, request, head, this.#deployment);
-  }
-
-  async join(sql: Sql, context: TenantContext, purpose: string, action: 'read' | 'export'): Promise<JournalHead> {
-    requireTransaction(sql);
-    this.#requireDeployment(context);
-    const bound = tenantBinding(sql);
-    if (bound) {
-      if (bound.context !== context || bound.request.purpose !== purpose || bound.request.action !== action
-          || bound.deployment?.environmentId !== this.environmentId || bound.deployment.policyDigest !== this.policyDigest) {
-        return deny('policy_transaction_binding_mismatch');
-      }
-      await this.#lock(sql, bound.head);
-      return bound.head;
-    }
-    const head = await this.head();
-    await this.#lock(sql, head);
-    await this.bind(sql, context, { purpose, action }, head);
-    return head;
-  }
-
-  async authority(sql: Sql, context: TenantContext, head: JournalHead, registryRow?: Operation): Promise<PolicyAuthority> {
-    // node-postgres decodes text[] but returns arrays of the v2.id domain as strings.
-    const { rows } = await sql.query(`SELECT role, active, epoch, purposes::text[] AS purposes,
-      privileges, environment_id, policy_digest, now FROM v2.policy_facts()`);
-    const member = rows[0] && membershipRow.parse(rows[0]);
-    const now = member?.now.toISOString() ?? '1970-01-01T00:00:00.000Z';
-    return {
-      version: 1, now, channel: context.channel, environmentId: this.environmentId,
-      epoch: {
-        version: 1, scopeEpoch: member?.epoch ?? context.scopeEpoch, denyWatermark: head.sequence, denyHead: head.hash,
-        environmentId: member?.environment_id ?? 'deployment-unavailable',
-        rolePolicyDigest: member?.policy_digest ?? '0'.repeat(64),
-      },
-      membership: {
-        principal: { ...context.principal, role: member?.role ?? context.principal.role },
-        active: member?.active ?? false, scopeEpoch: member?.epoch ?? context.scopeEpoch,
-        purposes: member?.purposes ?? [], privileges: member?.privileges ?? [],
-      },
-      // Pass a copy to transaction-local consumers so they cannot mutate the broker's release configuration.
-      rolePolicy: RolePolicySchema.parse(this.#rolePolicy), ...(registryRow && { registryRow }),
-      grants: {
-        version: 1, now, policyVersion: this.#rolePolicy.policyId, denyWatermark: head.sequence,
-        replayedDenyWatermark: head.sequence, grants: [], revokedGrantIds: [],
-      },
-    };
-  }
-
-  async recordDenial(context: TenantContext, head: JournalHead, decision: PolicyDecision, correlationId: string,
-    signal: OperatorSignal) {
-    try {
-      await withConnection(this.pool, client => transaction(client, async sql => {
-        await sql.query('SET LOCAL ROLE v2_app');
-        await this.bind(sql, context, accessControl, head);
-        await sql.query('SELECT v2.record_policy_denial($1,$2,$3,$4)', [
-          receipt(decision, correlationId), decision.operation, decision.code, decision.grant,
-        ]);
-      }));
-    } catch {
-      signal('policy_receipt_unavailable', decision.decisionId);
-    }
-  }
-}
-
 type BoundPrincipals = Pick<PrincipalBroker<never>,
   'transactions' | 'join' | 'bind' | 'authority' | 'head' | 'recordDenial' | 'environmentId' | 'policyDigest'>;
-
-function receipt(decision: PolicyDecision, correlationId: string) {
-  return {
-    decisionId: decision.decisionId, requestDigest: decision.requestDigest, targetDigest: decision.targetDigest, correlationId,
-    ...(decision.binding?.kind === 'policy_mutation' && { commandId: decision.binding.commandId }),
-  };
-}
 
 const decisionBody = PolicyDecisionSchema.omit({ decisionId: true }).strip();
 

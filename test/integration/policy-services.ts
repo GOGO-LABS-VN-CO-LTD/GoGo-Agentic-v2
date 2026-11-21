@@ -120,6 +120,18 @@ export async function policyServiceCases(t: TestContext, f: Fixture) {
   await member('s3-b-owner', productB);
   const bOwner = await principals.resolve('s3-b-owner', productB);
 
+  await t.test('G4S3-F-02 a valid database identity cannot be resolved or rebound under another deployment', async () => {
+    for (const deployment of [{ ...fixtureDeployment, environmentId: 'other-environment' },
+      { ...fixtureDeployment, rolePolicy: { ...fixtureDeployment.rolePolicy, policyId: 'other-policy' } }]) {
+      const other = new PrincipalBroker(app, journal, deployment, verify);
+      await assert.rejects(other.resolve('s3-owner', gogo), /invalid_principal_binding/);
+      await assert.rejects(other.transactions.run(owner, planning, () => assert.fail('foreign deployment received SQL')),
+        /invalid_principal_binding/);
+    }
+    assert.equal(await principals.transactions.run(owner, planning, async sql =>
+      (await sql.query("SELECT v2.binding('command') AS allowed")).rows[0]?.allowed), true);
+  });
+
   await t.test('I-ROOT-1 and I-BIND-1 scope Owners provision live identities before any Goal exists', async () => {
     assert.deepEqual(await rows('SELECT 1 FROM v2.goals'), []);
     await member('s3-company-owner', organization);

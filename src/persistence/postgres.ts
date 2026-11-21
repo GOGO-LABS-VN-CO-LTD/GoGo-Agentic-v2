@@ -1,5 +1,7 @@
 import { createRequire } from 'node:module';
 import { readFile } from 'node:fs/promises';
+import { requirePrincipalOrigin } from './principal-broker.ts';
+import type { DeploymentBinding } from './principal-broker.ts';
 import type { ReasoningMigrationKeys } from '../reasoning/migrate.ts';
 import { z } from 'zod';
 import { sha256 } from '../contracts/digests.ts';
@@ -193,7 +195,6 @@ export interface DenialAuthority {
 export type DeploymentPolicy = { environmentId: string; rolePolicy: RolePolicy };
 type BrokerRequest = { purpose: string; action: 'read' | 'export'; order?: { lineage: string; sequence: number; token: string } };
 
-type DeploymentBinding = { environmentId: string; policyDigest: string };
 const tenantBindings = new WeakMap<Sql, { context: TenantContext; request: BrokerRequest; head: JournalHead;
   deployment: DeploymentBinding | undefined }>();
 
@@ -206,6 +207,7 @@ export async function bindTenantSettings(sql: Sql, context: TenantContext, reque
   head: JournalHead, deployment?: DeploymentBinding): Promise<void> {
   const { principal, scopeEpoch, sessionId } = context;
   requireContext(context, principal.scope, scopeEpoch);
+  requirePrincipalOrigin(context, deployment);
   const purpose = id.parse(request.purpose);
   const action = z.enum(['read', 'export']).parse(request.action);
   const [kind, root, workspace, product] = scopeParts(principal.scope);
@@ -218,7 +220,7 @@ export async function bindTenantSettings(sql: Sql, context: TenantContext, reque
     set_config('v2.policy', $15, true), set_config('v2.channel', $16, true)`, [
     principal.subject.actorId, principal.subject.principalId, kind, root, workspace, product, purpose, action,
     String(scopeEpoch), principal.role, String(head.sequence), head.hash, sessionId,
-    deployment?.environmentId ?? '', deployment?.policyDigest ?? '', context.channel,
+    deployment.environmentId, deployment.policyDigest, context.channel,
   ]);
   if (request.order) {
     const { lineage, sequence, token } = request.order;
@@ -233,9 +235,9 @@ export class ConnectionBroker {
 
   constructor(private readonly pool: ConnectionPool, private readonly denials: DenialAuthority,
     private readonly assumeAppRole = false, deployment?: DeploymentPolicy) {
-    this.deployment = deployment && {
+    this.deployment = deployment && Object.freeze({
       environmentId: id.parse(deployment.environmentId), policyDigest: rolePolicyDigest(RolePolicySchema.parse(deployment.rolePolicy)),
-    };
+    });
   }
 
   async run<T>(context: TenantContext, request: BrokerRequest, work: (sql: Sql) => Promise<T>): Promise<T> {

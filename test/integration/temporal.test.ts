@@ -30,7 +30,7 @@ import { gogo, evidence, hash, model, planAuthority, productB } from '../contrac
 import { challenger, fixtureAuthor, fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import {
   approvalPath, dependencies, environmentId, fields, fixtureCallback, fixturePlan, goalFor, markers, namespace, scanHistory,
-  ownerContext, pathFor, question, retryScope, seedFixture, workerContext,
+  pathFor, question, retryScope, seedFixture,
 } from './temporal-fixture.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import type { WorkflowNotice } from '../../src/temporal/store.ts';
@@ -106,7 +106,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     import('../../src/temporal/worker.ts'),
   ]);
   const { admin, app } = topology;
-  await seedFixture(admin);
+  const { ownerContext, workerContext } = await seedFixture(admin);
   const { broker, commands } = dependencies(pool);
   const retryBindings = await seedReasoningScope(admin, retryScope);
   const openCaseWindow = async (st: TestContext, window: string) => {

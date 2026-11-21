@@ -9,7 +9,7 @@ import { scopeKey, scopeParts } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { callback, decisionAuthority, epoch, evidence, gogo, hash, owner, ownerGrant, planAuthority, session, worker,
   organization, workspace, grantAuthority, planningMetadata } from '../contracts/fixtures.ts';
-import { fixtureBroker, provision, storeGrant } from './pg-fixture.ts';
+import { fixtureBroker, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
 
 export const environmentId = 'dev-temporal-fixture';
 export const namespace = 'gogo-v2-fixture';
@@ -79,8 +79,10 @@ export async function seedFixture(pool: ConnectionPool) {
         (scope_id,principal_id,actor_id,role,epoch,purposes,privileges) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
       [scopeKey(gogo), principal.subject.principalId, principal.subject.actorId, principal.role, scopeEpoch,
         ['command', 'jobs'], ['read', 'goal_read', 'command', 'jobs']]);
+      await seedFixtureIdentity(sql, context);
     }
     await storeGrant(sql, grant, ownerContext);
   });
+  return { ownerContext: await resolveFixtureIdentity(pool, ownerContext), workerContext: await resolveFixtureIdentity(pool, workerContext) };
 }
 export const testEpoch = epoch;

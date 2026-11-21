@@ -162,6 +162,11 @@ void test('G3 verified author through real providers, critique, Owner approval a
   });
   const commit = git(['rev-parse', 'HEAD^{commit}']).toString().trim();
   const readme = git(['show', `${commit}:README.md`]);
+  const readmeText = readme.toString('utf8');
+  const branchFact = /\bdevelop\b/;
+  const readinessFact = /not (?:yet )?production.ready/i;
+  assert.match(readmeText, branchFact, 'pinned README fixture is missing the integration branch statement');
+  assert.match(readmeText, readinessFact, 'pinned README fixture is missing the production-readiness statement');
   let knownOpenRouterUsd = 0;
   let unknownOpenRouterCharges = 0;
   let openRouterCalls = 0;
@@ -212,8 +217,8 @@ void test('G3 verified author through real providers, critique, Owner approval a
       }]), receipt => t.diagnostic(JSON.stringify(receipt)));
       const store = new ReasoningStore(broker, workerContext, collector, encryption, 'sample-key');
       const base = planAuthority();
-      const objective = 'Plan a read-only README verification. Identify the integration branch and production readiness with exact supporting quotes, '
-        + 'and describe a repeatable verification using git show. Use a plain-text summary with paraphrased findings '
+      const objective = 'Report the integration branch and production-readiness status as stated in the pinned README. '
+        + 'Provide exact supporting quotes and describe a repeatable verification using git show. Use a plain-text summary with paraphrased findings '
         + 'and put exact quotes only in the claims. Do not propose any changes.';
       const requirements = { acceptance: [], contracts: [] };
       const policy = { effectiveConfigDigest: hash, ownerEnabledCompact: false,
@@ -438,8 +443,8 @@ void test('G3 verified author through real providers, critique, Owner approval a
             assert.equal(quote, claim.statement);
             return [{ kind: 'verified_fact' as const, quote, statement: quote, citation: input.ref }];
           });
-          assert.ok(facts.some(({ quote }) => /\bdevelop\b/.test(quote)), 'missing branch fact');
-          assert.ok(facts.some(({ quote }) => /not (?:yet )?production.ready/i.test(quote)), 'missing readiness fact');
+          assert.ok(facts.some(({ quote }) => branchFact.test(quote)), 'missing branch fact');
+          assert.ok(facts.some(({ quote }) => readinessFact.test(quote)), 'missing readiness fact');
           const exported = await collector.use(ownerContext, path, [input], 'export', t.signal, provenanceManifest);
           const task = base.plan.tasks[0]!;
           const title = 'Verify the integration branch and readiness in the pinned README';

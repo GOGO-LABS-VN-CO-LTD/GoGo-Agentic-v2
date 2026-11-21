@@ -186,6 +186,33 @@ void test('facts resolve to exact bytes and assumptions carry a validation metho
   assert.equal(outcome.kind, 'wait');
 });
 
+void test('R02 challenger separates proposal corrections, assumptions and material unknowns', () => {
+  const proof = collected(file, 'Status: NOT PRODUCTION READY.');
+  const scratch = { ...EMPTY_SCRATCH, corrections: 1, objection: sha256('Earlier objection') };
+  const graph = { role: 'challenger' as const, allowed: [proof.ref], evidence: [proof], scratch, epoch,
+    recipient: () => worker };
+  const assumption = { kind: 'assumption', statement: 'The status line format may change',
+    validationMethod: 'Compare the formatting in the next README revision' };
+  const unknown = { kind: 'material_unknown', statement: 'Missing production-readiness statement in the pinned README',
+    validationMethod: 'Obtain the pinned README revision containing the production-readiness statement' };
+  const objection = { kind: 'objection', citations: graph.allowed,
+    summary: 'The proposal omits the readiness quote available in the pinned README', claims: [] };
+  const cleared = { kind: 'cleared', citations: graph.allowed, summary: 'The proposal satisfies the Goal',
+    objection: scratch.objection, claims: [assumption] };
+  const cases = [
+    { reply: objection, expected: { kind: 'handoff', next: 'investigator', recipient: worker, epoch, reply: objection,
+      scratch: { ...scratch, corrections: 2, objection: canonicalDigest(objection) } } },
+    { reply: cleared, expected: { kind: 'handoff', next: 'synthesis', recipient: worker, epoch, reply: cleared,
+      scratch: { ...scratch, objection: null } } },
+    { reply: { ...cleared, claims: [...cleared.claims, unknown] }, expected: {
+      kind: 'wait', code: 'context_material_unknown', scratch, unknowns: [unknown],
+    } },
+  ];
+  for (const { reply, expected } of cases) {
+    assert.deepEqual(Outcome.parse(evaluate(graph, reply)), expected);
+  }
+});
+
 void test('G3-R05 checkpoints the first matching UTF-8 byte range with absent or incorrect model offsets', () => {
   const quote = 'đã duyệt';
   const proof = collected(file, 'Hồ sơ: đã duyệt; đã duyệt.');

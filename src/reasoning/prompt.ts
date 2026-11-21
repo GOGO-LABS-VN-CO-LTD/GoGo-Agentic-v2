@@ -62,6 +62,14 @@ export function buildReasoningPrompt(role: Role, ownerTask: OwnerTask, evidence:
     claimsShape: 'For each factual assertion return {kind:"verified_fact",statement,citation,quote}. Copy an exact nonempty '
       + 'passage from the cited evidence text into both quote and statement. Omit offsets. '
       + 'Use assumption or material_unknown with statement and validationMethod for other claims. Keep the summary advisory.',
+    ...(role === 'challenger' && {
+      challengerCriteria: 'Return objection when the evidence is sufficient but the investigator misquotes the source, '
+        + 'omits a required quote, or draws a conclusion beyond the source. '
+        + 'Return cleared when the proposal satisfies the Goal, copying the open objection exactly, including null. '
+        + 'Use assumption only for non-material gaps that do not affect the disposition, with a concrete validationMethod. '
+        + 'Use material_unknown only when missing evidence or an Owner decision makes a Goal requirement impossible to assess. '
+        + 'Name the exact missing input in the statement.',
+    }),
     ownerTask,
     evidence: evidence.map(({ ref, provenance, bytes }) => ({
       ref, origin: provenance.origin, text: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes),

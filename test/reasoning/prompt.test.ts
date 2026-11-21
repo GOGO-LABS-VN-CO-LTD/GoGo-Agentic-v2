@@ -9,7 +9,8 @@ import { dod, evidence, worker } from '../contracts/fixtures.ts';
 const objective = 'Which branch integrates group PRs?';
 const task = { title: 'Check README.md', dod: [dod] };
 const schema = z.object({ instruction: z.string(), role: z.string(), expected: z.string(),
-  claimsShape: z.string(), questionShape: z.string(), ownerTask: z.unknown(), evidence: z.array(z.unknown()),
+  claimsShape: z.string(), questionShape: z.string(), challengerCriteria: z.string().optional(),
+  ownerTask: z.unknown(), evidence: z.array(z.unknown()),
   preceding: z.unknown(), objection: z.string().nullable() });
 
 void test('the executing task and the Owner pre-plan question reach the prompt as data', () => {
@@ -29,6 +30,20 @@ void test('the challenger receives the candidate separately from Owner-authored 
   const prompt = schema.parse(JSON.parse(raw));
   assert.deepEqual(prompt.preceding, preceding);
   assert.deepEqual(prompt.ownerTask, { objective, task });
+});
+
+void test('only the challenger receives the Goal-based disposition criteria', () => {
+  const raw = buildReasoningPrompt('challenger', { objective }, [], null, null);
+  assert.ok(raw);
+  const { challengerCriteria } = schema.parse(JSON.parse(raw));
+  assert.ok(challengerCriteria);
+  assert.match(challengerCriteria, /Return objection when the evidence is sufficient but the investigator misquotes the source, omits a required quote, or draws a conclusion beyond the source/);
+  assert.match(challengerCriteria, /Return cleared when the proposal satisfies the Goal, copying the open objection exactly, including null/);
+  assert.match(challengerCriteria, /Use assumption only for non-material gaps that do not affect the disposition, with a concrete validationMethod/);
+  assert.match(challengerCriteria, /Use material_unknown only when missing evidence or an Owner decision makes a Goal requirement impossible to assess\. Name the exact missing input in the statement/);
+  const investigator = buildReasoningPrompt('investigator', { objective }, [], null, null);
+  assert.ok(investigator);
+  assert.equal(schema.parse(JSON.parse(investigator)).challengerCriteria, undefined);
 });
 
 void test('escaped bytes of a valid maximum-length objective count toward the prompt cap', () => {

@@ -6,6 +6,7 @@ import { workflowQueues } from '../../src/temporal/wire.ts';
 import { gogo } from '../contracts/fixtures.ts';
 import { test } from 'node:test';
 import { ApplicationFailure, Context } from '@temporalio/activity';
+import type { WorkflowHandle } from '@temporalio/client';
 import { restoreCancellation } from '../../src/temporal/activities.ts';
 import { REDRIVE_SIGNAL, WAKE_SIGNAL, STATE_QUERY, WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
 import type { ControlActivities, Incident, Pending, ReasoningActivities, RecoveryActivities, Snapshot, Step } from '../../src/temporal/workflows/protocol.ts';
@@ -245,6 +246,8 @@ void test('Workflow behavior on the pinned Temporal server', {
           const id = state.recovery?.incident?.id ?? assert.fail('missing cancellation incident');
           const pendingProbe = await until(delayed, s => s.recovery?.kind === 'Parked' && s.recovery.probeAt === undefined);
           await cancel.signal(REDRIVE_SIGNAL, { incidentId: 'wrong-incident', parkGeneration: state.recovery?.parkGeneration });
+          await cancel.signal(WAKE_SIGNAL, state.wake + 1);
+          await until(cancel, s => s.wake > state.wake);
           await Promise.all([observeParkedTimers(cancel), observeParkedTimers(delayed)]);
           assert.deepEqual(fences, [id], 'permanent write retried without operator redrive');
           assert.deepEqual(probes, [1, 2, 3], 'only one automatic probe, with bounded SDK retries');
@@ -366,15 +369,32 @@ void test('Workflow behavior on the pinned Temporal server', {
       }));
     });
 
-    const waitFor = async (run: { query<T>(name: string): Promise<T> }, signal: AbortSignal,
-      predicate: (snapshot: Snapshot) => boolean) => {
+    const waitFor = (run: { query<T>(name: string): Promise<T> }, signal: AbortSignal,
+      predicate: (snapshot: Snapshot) => boolean) => first.connection.withAbortSignal(signal, async () => {
       for (;;) {
         signal.throwIfAborted();
         const snapshot = await run.query<Snapshot>(STATE_QUERY).catch(() => null);
         if (snapshot && predicate(snapshot)) return snapshot;
         await delay(40, undefined, { signal });
       }
-    };
+    });
+    const waitForSuccessor = (predecessor: WorkflowHandle, signal: AbortSignal) =>
+      first.connection.withAbortSignal(signal, async () => {
+        signal.throwIfAborted();
+        let previous = await predecessor.describe();
+        while (previous.status.name === 'RUNNING') {
+          await delay(40, undefined, { signal });
+          previous = await predecessor.describe();
+        }
+        assert.equal(previous.status.name, 'CONTINUED_AS_NEW');
+        const latest = client.workflow.getHandle(predecessor.workflowId);
+        for (;;) {
+          signal.throwIfAborted();
+          const { runId } = await latest.describe();
+          if (runId !== previous.runId) return { runId, handle: client.workflow.getHandle(predecessor.workflowId, runId) };
+          await delay(40, undefined, { signal });
+        }
+      });
     const parkedFor = (operation: string) => (snapshot: Snapshot) =>
       snapshot.recovery?.kind === 'Parked' && snapshot.recovery.operation.kind === operation;
     const repairArgs = ({ recovery }: Snapshot) => {
@@ -410,7 +430,7 @@ void test('Workflow behavior on the pinned Temporal server', {
         throw ApplicationFailure.retryable('fixture queue unavailable', 'GOAL_ACTIVITY_UNAVAILABLE');
       });
       const inspect = st.mock.fn<RecoveryActivities['inspectTurn']>(async () => {
-        // Keep the failed third invocation in inspection until the rollover signal is accepted.
+        // Request rollover while the third inspection is pending.
         if (invocationRunIds.length === 3) await thirdInspection.wait;
         return { kind: 'unclaimed' };
       });
@@ -433,7 +453,6 @@ void test('Workflow behavior on the pinned Temporal server', {
         });
         const signal = AbortSignal.any([st.signal, AbortSignal.timeout(90_000)]);
         try {
-          const latest = client.workflow.getHandle(id);
           const predecessorId = run.firstExecutionRunId;
           const predecessor = client.workflow.getHandle(id, predecessorId);
           await waitFor(predecessor, signal, s => s.recovery?.kind === 'InspectingTurn'
@@ -441,10 +460,8 @@ void test('Workflow behavior on the pinned Temporal server', {
             && s.recovery.inspection.retry.budget.failures === 3);
           await predecessor.signal(WAKE_SIGNAL, -1);
           thirdInspection.release();
-          const snapshot = await waitFor(latest, signal, s => !!s.recovery?.incident?.notice);
-          assert.equal((await predecessor.describe()).status.name, 'CONTINUED_AS_NEW');
-          const successorId = (await latest.describe()).runId;
-          assert.notEqual(successorId, predecessorId);
+          const { runId: successorId, handle: successor } = await waitForSuccessor(predecessor, signal);
+          const snapshot = await waitFor(successor, signal, s => !!s.recovery?.incident?.notice);
           assert.deepEqual(invocationRunIds, [predecessorId, predecessorId, predecessorId, successorId]);
           assert.equal(snapshot.recovery?.incident?.reason, 'GOAL_RETRY_BUDGET_EXHAUSTED');
           assert.equal(snapshot.recovery?.incident?.id, turn.incidentId);
@@ -644,23 +661,15 @@ void test('Workflow behavior on the pinned Temporal server', {
         const worker = await Worker.create({ ...options, taskQueue: operatorQueue, activities });
         await worker.runUntil(async () => {
           const first = await startWith(name, { ...base, reasoningQueue: operatorQueue }, operatorQueue);
-          const latest = client.workflow.getHandle(first.workflowId);
           const signal = AbortSignal.any([st.signal, AbortSignal.timeout(25_000)]);
           try {
-            const firstRunId = (await first.describe()).runId;
-            const predecessor = client.workflow.getHandle(first.workflowId, firstRunId);
+            const predecessor = client.workflow.getHandle(first.workflowId, first.firstExecutionRunId);
             await waitFor(first, signal, s => s.lineage !== null);
             await predecessor.cancel();
             const initial = await waitFor(first, signal, parkedFor('record'));
             const repair = repairArgs(initial);
             await predecessor.signal(WAKE_SIGNAL, -1);
-            let secondRunId = firstRunId;
-            while (secondRunId === firstRunId) {
-              await delay(40, undefined, { signal });
-              secondRunId = (await latest.describe()).runId;
-            }
-            const successor = client.workflow.getHandle(first.workflowId, secondRunId);
-            assert.equal((await predecessor.describe()).status.name, 'CONTINUED_AS_NEW');
+            const { handle: successor } = await waitForSuccessor(predecessor, signal);
             const parked = await waitFor(successor, signal, parkedFor('record'));
             assert.deepEqual(repairArgs(parked), repair);
             allowRecord = true;
@@ -766,26 +775,20 @@ void test('Workflow behavior on the pinned Temporal server', {
         const firstRun = await client.workflow.start(TEST_GOAL_WORKFLOW_TYPE, {
           workflowId: 'unit-rollover', taskQueue: 'unit-rollover', args: [{ goal, reasoningQueue: 'unit-reasoning', testTiming }],
         });
+        const originalRunId = firstRun.firstExecutionRunId;
+        const predecessor = client.workflow.getHandle(firstRun.workflowId, originalRunId);
+        await waitForSuccessor(predecessor, signal);
+        // The small history limit can roll over again before all commands are committed.
         const latest = client.workflow.getHandle(firstRun.workflowId);
-        const originalRunId = (await firstRun.describe()).runId;
-        const deadline = Date.now() + 150_000;
-        while (Date.now() < deadline) {
-          const state = await latest.query<Snapshot>(STATE_QUERY).catch(() => null);
-          if (state?.cursor.sequence === controls.length) {
-            assert.equal(state.phase, 'waiting_input');
-            assert.deepEqual(state.wait, wait);
-            assert.equal(state.lineage, originalRunId);
-            assert.notEqual((await latest.describe()).runId, originalRunId);
-            assert.equal(commits.size, controls.length);
-            const originalHistory = await client.workflow.getHandle(firstRun.workflowId, originalRunId).fetchHistory();
-            assert.ok(originalHistory.events && originalHistory.events.length < 5_000);
-            assert.ok(originalHistory.events.length >= testTiming.rolloverEvents);
-            await latest.terminate();
-            return;
-          }
-          await delay(50, undefined, { signal });
-        }
-        assert.fail('commands were not carried across continue-as-new');
+        const state = await waitFor(latest, signal, s => s.cursor.sequence === controls.length);
+        assert.equal(state.phase, 'waiting_input');
+        assert.deepEqual(state.wait, wait);
+        assert.equal(state.lineage, originalRunId);
+        assert.equal(commits.size, controls.length);
+        const originalHistory = await predecessor.fetchHistory();
+        assert.ok(originalHistory.events && originalHistory.events.length < 5_000);
+        assert.ok(originalHistory.events.length >= testTiming.rolloverEvents);
+        await latest.terminate();
       }));
     });
   } finally { await connection.close(); }

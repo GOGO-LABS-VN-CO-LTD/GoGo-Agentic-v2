@@ -181,15 +181,20 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     assert.deepEqual(resumed.wait, initial.wait);
     assert.equal((await handle(waitPath).describe()).runId, runId);
     assert.deepEqual((await create(waitPath)).event, created.event);
-    await handle(waitPath).signal(WAKE_SIGNAL, created.event.sequence);
-    await handle(waitPath).signal(WAKE_SIGNAL, created.event.sequence);
+    const waitingRun = handle(waitPath);
+    await waitingRun.signal(WAKE_SIGNAL, created.event.sequence);
+    await waitingRun.signal(WAKE_SIGNAL, created.event.sequence);
+    const wake = Math.max(resumed.wake, created.event.sequence) + 1;
+    await waitingRun.signal(WAKE_SIGNAL, wake);
+    const afterDuplicateWakes = await stateAt(waitingRun, s => s.wake >= wake, 'duplicate wakes processed');
+    assert.deepEqual(afterDuplicateWakes.wait, initial.wait);
     const waitEpoch = resumed.wait?.epoch ?? assert.fail('missing wait epoch');
     await assert.rejects(control(waitPath, 'stale', 3, { kind: 'answer', wait: question, epoch: waitEpoch - 1, answer: evidence }),
       /stale_goal_wait/);
     await assert.rejects(control(waitPath, 'out-of-scope', 3, {
       kind: 'answer', wait: question, epoch: waitEpoch, answer: { ...evidence, evidenceId: 'other-product-answer' },
     }), /goal_answer_unavailable/);
-    const history = await handle(waitPath).fetchHistory();
+    const history = await waitingRun.fetchHistory();
     assert.ok(history.events && history.events.length > 10);
     // Keep the Node test runner's SIGTERM watchdog available during replay.
     Runtime.install({ shutdownSignals: [] });

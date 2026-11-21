@@ -8,13 +8,14 @@ import type { CapabilityManifest, EvidenceQuery } from './port.ts';
 export const CandidateSchema = z.strictObject({
   locatorDigest: digest, sourceRevision: id, span: SpanSchema, score: z.number().optional(),
 });
+const UnverifiedCandidateSchema = z.strictObject({ kind: z.literal('unverified') });
 const envelope = { manifest: CapabilityManifestSchema, usage: UsageSchema };
 const failure = z.strictObject({ ...envelope, kind: FailureSchema });
 export const RetrieveReplySchema = z.union([failure, z.strictObject({
-  ...envelope, kind: z.literal('ok'), complete: z.literal(true), candidates: z.array(CandidateSchema).max(64),
+  ...envelope, kind: z.literal('ok'), complete: z.literal(true), candidates: z.array(z.union([CandidateSchema, UnverifiedCandidateSchema])).max(64),
 })]);
 export const RecallReplySchema = z.union([failure, z.strictObject({
-  ...envelope, kind: z.literal('ok'), complete: z.literal(true), candidates: z.array(CandidateSchema.extend({ memory: MemoryKey })).max(64),
+  ...envelope, kind: z.literal('ok'), complete: z.literal(true), candidates: z.array(z.union([CandidateSchema.extend({ memory: MemoryKey }), UnverifiedCandidateSchema])).max(64),
 })]);
 export type Candidate = z.infer<typeof CandidateSchema>;
 

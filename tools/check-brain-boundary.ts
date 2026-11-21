@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { javascriptPath, repoRoot, runCheck, typescriptPath } from './inputs.ts';
 
-const adapterPath = /^src\/brain\/adapters\/.+\.(?:ts|tsx|mts|cts)$/;
+const adapterPath = 'src/brain/adapters/cognee.ts';
 const applicationPackages = new Set([
   'zod', 'pg', '@grpc/grpc-js', '@langchain/langgraph', '@langchain/core/messages',
   '@temporalio/activity', '@temporalio/client', '@temporalio/worker', '@temporalio/workflow',
@@ -225,7 +225,7 @@ export function brainBoundaryViolations(files: ReadonlyMap<string, string>): str
   const checker = program.getTypeChecker();
 
   for (const [path, source] of sources) {
-    const adapter = adapterPath.test(path);
+    const adapter = path === adapterPath;
     const openRouter = openRouterTransport.has(path);
     const report = (node: ts.Node, message: string) => {
       const { line } = source.getLineAndCharacterOfPosition(node.getStart(source));

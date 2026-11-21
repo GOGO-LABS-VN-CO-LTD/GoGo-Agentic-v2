@@ -26,11 +26,15 @@ void test('Brain boundary detects SQL, direct and indirect provider transports, 
     "globalThis['fe' + 'tch'](process.env.URL)",
     "import { request } from 'node:https'",
     "import './brain/adapters/provider.ts'",
+    "import './brain/adapters/cognee.ts'",
     "import '../tools/benchmark-judge.ts'",
   ];
   for (const fixture of [...sql, ...provider]) {
     assert.ok(brainBoundaryViolations(new Map([['src/application.ts', fixture]])).length, fixture);
   }
+  assert.ok(brainBoundaryViolations(new Map([
+    ['src/brain/adapters/example.ts', "fetch('https://provider.example')"],
+  ])).length);
   assert.ok(brainBoundaryViolations(new Map([
     ['src/application.ts', "import { dataset } from './table.ts'; sql.query('SELECT * FROM ' + dataset)"],
     ['src/table.ts', "export const dataset = 'v2.' + 'chunks'"],
@@ -38,7 +42,7 @@ void test('Brain boundary detects SQL, direct and indirect provider transports, 
   assert.ok(brainBoundaryViolations(new Map([['src/legacy.js', 'export {}']])).length);
   assert.deepEqual(brainBoundaryViolations(new Map([
     ['src/application.ts', "sql.query('SELECT document_id FROM v2.documents WHERE brain_id = $1', [brain])"],
-    ['src/brain/adapters/example.ts', "import sdk from 'test-provider-sdk'; fetch('https://provider.example')"],
+    ['src/brain/adapters/cognee.ts', "import sdk from 'test-provider-sdk'; fetch('https://provider.example')"],
     ['test/historical.js', 'export {}'],
   ])), []);
 });

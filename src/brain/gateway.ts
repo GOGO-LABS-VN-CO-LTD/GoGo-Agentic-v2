@@ -22,13 +22,25 @@ const routeKey = (scope: unknown, brainScope: unknown, brain: string) => canonic
 type RouteConfig = { binding: unknown; adapter: BrainAdapter };
 type Inspect = ReturnType<typeof createCallRegistry>['inspect'];
 
+type SearchRequest = Parameters<BrainAdapter['search']>[0];
+type Authorizations = WeakMap<SearchRequest, {
+  signal: AbortSignal; manifestDigest: string; reauthorize: () => Promise<boolean>;
+}>;
+
 // Only mint is passed to the Activity. Gateway construction stays with trusted composition.
 export function createActivityBrainCalls(authority: ActivityBrainAuthority, now = Date.now) {
   const { mint, inspect } = createCallRegistry(authority, now);
+  const searchAuthorizations: Authorizations = new WeakMap();
+  async function verifySearchAuthorization(request: SearchRequest, signal: AbortSignal, manifest: CapabilityManifest) {
+    const authorization = searchAuthorizations.get(request);
+    if (!authorization || authorization.signal !== signal || authorization.manifestDigest !== canonicalDigest(manifest)) return false;
+    searchAuthorizations.delete(request);
+    return authorization.reauthorize();
+  }
   return Object.freeze({
-    mint,
+    mint, verifySearchAuthorization,
     createGateway: Object.freeze((collector: ContextCollector, credentials: CredentialProvider, routes: readonly RouteConfig[]) => {
-      const gateway = new BrainGateway(inspect, collector, credentials, routes, now);
+      const gateway = new BrainGateway(searchAuthorizations, inspect, collector, credentials, routes, now);
       return Object.freeze(gateway);
     }),
   });
@@ -38,9 +50,12 @@ class BrainGateway implements BrainReadPort {
   #routes = new Map<string, { binding: Binding; adapter: BrainAdapter; manifestDigest: string; routeDigest: string }>();
   #inspect: Inspect;
 
-  constructor(inspect: Inspect, private readonly collector: ContextCollector,
+  #searchAuthorizations: Authorizations;
+
+  constructor(authorizations: Authorizations, inspect: Inspect, private readonly collector: ContextCollector,
     private readonly credentials: CredentialProvider, routes: readonly RouteConfig[],
     private readonly now = Date.now) {
+    this.#searchAuthorizations = authorizations;
     this.#inspect = inspect;
     const seen = new Set<string>();
     for (const route of routes) {
@@ -154,16 +169,24 @@ class BrainGateway implements BrainReadPort {
         const previousUsage = usage;
         usage = { status: 'unknown' };
         attempts++;
+        const request: SearchRequest = Object.freeze({
+          operation, query: Object.freeze(EvidenceQuerySchema.parse(query)), endpoint: binding.endpoint,
+          datasetId: binding.dataset.id, credential: Object.freeze(CredentialSchema.parse(credential)),
+          deadline, maxResponseBytes: limits.responseBytes,
+        });
+        this.#searchAuthorizations.set(request, { signal, manifestDigest, reauthorize: async () => {
+          const current = await this.#inspect(call, operation)?.reauthorize(signal);
+          checkTime();
+          return current?.context.principal.subject.principalId === credential.principalId;
+        } });
         try {
-          bytes = await adapter.search({
-            operation: operation === 'recall' ? 'recall' : 'retrieve', query: EvidenceQuerySchema.parse(query),
-            endpoint: binding.endpoint, datasetId: binding.dataset.id, credential: CredentialSchema.parse(credential),
-            deadline, maxResponseBytes: limits.responseBytes,
-          }, signal);
+          bytes = await adapter.search(request, signal);
         } catch {
           checkTime();
           if (attempt + 1 < limits.attempts && bound.hasRequest()) continue;
           return { kind: 'unavailable' };
+        } finally {
+          this.#searchAuthorizations.delete(request);
         }
         checkTime();
         if (!(bytes instanceof Uint8Array) || bytes.byteLength > limits.responseBytes) return { kind: 'invalid' };
@@ -195,6 +218,10 @@ class BrainGateway implements BrainReadPort {
         const reasons: Failure[] = [];
         for (const candidate of reply.data.candidates) {
           checkTime();
+          if ('kind' in candidate) {
+            reasons.push('unverified');
+            continue;
+          }
           const result = await verifyCandidate(this.collector, current.context, current.execution.path,
             registered.get(candidate.locatorDigest), candidate, signal, this.now);
           checkTime();

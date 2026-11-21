@@ -102,7 +102,7 @@ def requests(row, trace=None):
     return [routes[name] for name in tokens_of(trace or TRACE[row])]
 
 
-def observations(row, records, warm_ms=WARM_MS, stamped=True, rewarm_ms=REWARM_MS):
+def observations(row, records, warm_ms=WARM_MS, stamped=True, rewarm_ms=REWARM_MS, gaps=None):
     # Lines as `docker logs --timestamps` emits them. Each line is 10 ms after the previous one,
     # except a warm-up response, which arrives warm_ms after its cognify response.
     clock = [1_795_000_000_000.0]
@@ -118,21 +118,22 @@ def observations(row, records, warm_ms=WARM_MS, stamped=True, rewarm_ms=REWARM_M
 
     lines = [access("GET", f"/brain-real/{row}/begin", 404)]
     previous = None
-    for record in records:
+    for index, record in enumerate(records):
         method, route, status = record
         warm = previous is not None and previous[:2] == ("POST", "/cognify") and route == "/search"
         rewarm = previous is not None and previous[1] == "@rewarm" and route == "/search"
         target = f"/brain-real/{row}/rewarm" if route == "@rewarm" else "/api/v1" + route
-        lines.append(access(method, target, status, warm_ms if warm else rewarm_ms if rewarm else 10.0))
+        gap = warm_ms if warm else rewarm_ms if rewarm else 10.0
+        lines.append(access(method, target, status, (gaps or {}).get(index, gap)))
         previous = record
     lines.append(access("GET", f"/brain-real/{row}/end", 404))
     return validator["observe"](lines)
 
 
 class OrderedRequests(unittest.TestCase):
-    def check(self, row, records, paused=True):
+    def check(self, row, records, paused=True, gaps=None):
         details = {"providerStatus": 403, "firstStatus": 403}
-        validator["corroborate"](row, details, observations(row, records)[row], paused)
+        validator["corroborate"](row, details, observations(row, records, gaps=gaps)[row], paused, 1000)
 
     def test_each_required_request_and_status(self):
         for row in TRACE:
@@ -230,6 +231,24 @@ class OrderedRequests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check("BR-11", requests("BR-11") + requests("BR-11")[-1:])
 
+    def test_deadlines_at_plan_named_exceptions(self):
+        for row, trace in (("BR-31", TRACE["BR-31"]),
+                           ("BR-11", TRACE["BR-11"].replace("delete ok ok", "delete ok ok late"))):
+            with self.subTest(row=row):
+                records = requests(None, trace)
+                index = tokens_of(trace).index("late")
+                self.check(row, records, gaps={index: 1000})
+                with self.assertRaises(ValueError):
+                    self.check(row, records, gaps={index: 1001})
+
+        trace = "anon deny ok late late ok"
+        records = requests(None, trace)
+        first = tokens_of(trace).index("late")
+        gaps = {first: 1500, first + 1: 1500}
+        self.check("BR-09", records, gaps=gaps)
+        with self.assertRaises(ValueError):
+            self.check("BR-09", records, gaps={**gaps, len(records) - 1: 1001})
+
     def test_each_counted_search_has_exactly_one_rewarm(self):
         # Owner 2026-11-21 (option A): one re-warm right before each counted search, never counted.
         for row in TRACE:
@@ -322,7 +341,7 @@ class Receipts(unittest.TestCase):
         fd = os.open(self.runtime, os.O_RDONLY | os.O_DIRECTORY)
         try:
             validate(fd, self.evidence, self.run_id, self.sha, self.image, self.openapi, 4000, successful,
-                     self.inputs, self.observations, False, 4000)
+                     self.inputs, self.observations, False, 1000)
         finally:
             os.close(fd)
 
@@ -475,6 +494,28 @@ class Receipts(unittest.TestCase):
             self.observations = {**observations("bootstrap", bootstrap), **observations("BR-06", requests("BR-06"), row_ms)}
             self.verify()
 
+    def test_counted_search_deadline_uses_its_own_control_timestamp(self):
+        self.write_receipts()
+        for row, trace in (("BR-06", TRACE["BR-06"]), ("bootstrap", BOOTSTRAP_TRACE)):
+            records = requests(None, trace)
+            for token in ("anon", "deny", "ok"):
+                index = tokens_of(trace).index(token)
+                for elapsed in (1000, 1001, 1500, -1):
+                    with self.subTest(row=row, token=token, elapsed=elapsed):
+                        self.observations.update(observations(row, records, gaps={index: elapsed}))
+                        if elapsed == 1000:
+                            self.verify()
+                        else:
+                            with self.assertRaises(ValueError):
+                                self.verify()
+            self.observations.update(observations(row, records))
+            events = self.observations[row]
+            index = tokens_of(trace).index("ok")
+            events[index] = (*events[index][:3], None)
+            with self.subTest(row=row, timestamp="missing"), self.assertRaises(ValueError):
+                self.verify()
+            self.observations.update(observations(row, records))
+
     def test_missing_receipts_are_rejected(self):
         with self.assertRaises(FileNotFoundError):
             self.verify()
@@ -594,7 +635,7 @@ class Receipts(unittest.TestCase):
             index = tokens_of(TRACE["BR-30"]).index("ok")
             modified = records[:index] + [records[index]] * (1 + extra) + records[index + 1:]
             with self.subTest(extra=extra), self.assertRaises(ValueError):
-                validator["corroborate"]("BR-30", {}, observations("BR-30", modified)["BR-30"], False)
+                validator["corroborate"]("BR-30", {}, observations("BR-30", modified)["BR-30"], False, 1000)
 
     def test_gunicorn_log_projects_only_allowlisted_fields(self):
         def access(request, status):

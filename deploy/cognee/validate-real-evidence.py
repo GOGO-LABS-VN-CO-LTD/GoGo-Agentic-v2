@@ -303,21 +303,21 @@ WARMUP_TOLERANCE_MS = 250
 # principal, so "same dataset, owner credential" is the candidate's claim (F-01).
 REWARM_MARK = ("GET", "rewarm", (404,))
 REWARM = search(200)
-# A counted search the harness issues without a re-warm, only where a plan says so: a retry
-# attempt right after a re-warmed one, a cancelled call finishing after unpause, or a gateway read
-# that may or may not reach the provider on a dataset searched just before it.
-UNWARMED = ("POST", "/search", (200,), "unwarmed")
+# The retry and optional post-delete read follow a search on the same dataset. Both are timed.
+UNWARMED = (*OK, "counted")
+# A paused call can finish server-side after cancellation, outside its client deadline.
+PAUSED_REPLY = (*OK, "paused")
 
 
 def rewarmed(plan):
     result = []
     for step in plan:
         if len(step) == 4:
-            result.append(step[:3])
-            continue
-        if step[:2] == ("POST", "/search"):
-            result += [REWARM_MARK, REWARM]
-        result.append(step)
+            result.append(step)
+        elif step[:2] == ("POST", "/search"):
+            result.extend([REWARM_MARK, REWARM, (*step, "counted")])
+        else:
+            result.append(step)
     return result
 
 
@@ -377,10 +377,20 @@ def check_warmups(claimed, events):
         require(seen >= 0 and abs(value - seen) <= WARMUP_TOLERANCE_MS)
 
 
-def matches(plan, events):
-    return len(plan) == len(events) and all(
-        (method, route) == event[:2] and event[2] in statuses
-        for (method, route, statuses), event in zip(plan, events))
+def trace_matches(plan, events, search_ms):
+    if len(plan) != len(events):
+        return False
+    previous_at = None
+    for step, (method, route, status, at) in zip(plan, events):
+        if step[:2] != (method, route) or status not in step[2]:
+            return False
+        if step[3:] == ("counted",):
+            # The previous response precedes dispatch (re-warm, or the prior search for
+            # an unwarmed retry/read). The gap bounds the counted request conservatively.
+            if previous_at is None or at is None or not 0 <= at - previous_at <= search_ms:
+                return False
+        previous_at = at
+    return True
 
 
 # Outsider reads on the real per-dataset routes of Cognee 1.6.10 (GET /datasets/{id} does not
@@ -405,7 +415,7 @@ def required_sequences(row, details):
     if row == "BR-09":
         # Paused calls are not re-warmed (they never reach Cognee before their deadline); up to two
         # may finish server-side after unpause. The positive search after resume is re-warmed.
-        return [POSTURE + [UNWARMED] * n + [OK] for n in (0, 1, 2)]
+        return [POSTURE + [PAUSED_REPLY] * n + [OK] for n in (0, 1, 2)]
     if row == "BR-11":
         # The catalog fallback is optional. Per mode: absent and positive searches, then a gateway
         # read that may or may not reach the provider (not re-warmed: same dataset, just searched).
@@ -441,7 +451,7 @@ def required_sequences(row, details):
     return [plans[row]]
 
 
-def corroborate(row, details, events, paused):
+def corroborate(row, details, events, paused, search_ms):
     require(row != "BR-09" or paused)
     if row == "BR-30":
         # Each four-permission snapshot runs concurrently via Promise.all.
@@ -454,7 +464,7 @@ def corroborate(row, details, events, paused):
             require(windows[windows.index(offset) + len(GRANTS) - 1] == offset + len(GRANTS) - 1)
             events[offset:offset + len(GRANTS)] = sorted(events[offset:offset + len(GRANTS)])
     for plan in map(prepared, required_sequences(row, details)):
-        if matches(plan, events):
+        if trace_matches(plan, events, search_ms):
             return
     raise ValueError("invalid evidence")
 
@@ -521,7 +531,7 @@ def validate(directory, evidence, run, candidate, image, openapi, budget, succes
             warmup_durations(rewarms, 128)
             actual = {key: value for key, value in actual.items() if key not in ("warmupMs", "rewarmMs")}
             validate_details(row, actual)
-            corroborate(row, actual, observations[row], paused)
+            corroborate(row, actual, observations[row], paused, search_ms)
             # One warm-up per cognify in this row, each agreeing with the control-observed timing.
             check_warmups(warmups, observations[row])
             # One re-warm per re-warmed counted search, each agreeing with the control timing.
@@ -540,7 +550,7 @@ def validate(directory, evidence, run, candidate, image, openapi, budget, succes
     if any(entry["status"] == "PASS" for entry in rows):
         # A passing row needs the whole bootstrap trace: exactly one warm-up per partition and no
         # other search, with each recorded duration matching the control-observed timing.
-        require("bootstrap" in observations and matches(prepared(BOOTSTRAP), observations["bootstrap"]))
+        require("bootstrap" in observations and trace_matches(prepared(BOOTSTRAP), observations["bootstrap"], search_ms))
         require(len(start["input"]["bootstrapWarmupMs"]) == len(PARTITIONS))
         check_warmups(start["input"]["bootstrapWarmupMs"], observations["bootstrap"])
         check_rewarms(start["input"]["bootstrapRewarmMs"], observations["bootstrap"])

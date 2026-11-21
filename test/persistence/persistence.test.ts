@@ -1,3 +1,4 @@
+import { LegacyCommandsFixture as Commands, LegacyBrainQueriesFixture as BrainQueries } from '../fixtures/legacy-ingress.ts';
 import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -9,8 +10,8 @@ import type { Connection, ConnectionPool } from '../../src/persistence/postgres.
 import { FileDenialJournal, genesis, Recovery } from '../../src/persistence/journal.ts';
 import type { Denial } from '../../src/persistence/journal.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
-import { Commands, currentOrder, lockGoal, workflowBlockRecorded } from '../../src/persistence/commands.ts';
-import { ArtifactEncryption, BrainQueries } from '../../src/persistence/brain.ts';
+import { currentOrder, lockGoal, workflowBlockRecorded } from '../../src/persistence/commands.ts';
+import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import { authenticate, gogo, personal, planAuthority, ownerGrant, grantRef } from '../contracts/fixtures.ts';
 import { independentCritique } from '../fixtures/critique.ts';
 

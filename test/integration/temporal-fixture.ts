@@ -1,9 +1,9 @@
+import { LegacyCommandsFixture as Commands } from '../fixtures/legacy-ingress.ts';
 import assert from 'node:assert/strict';
 import { fixtureReviewFor } from '../fixtures/critique.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { Goal, PlanVersion } from '../../src/contracts/domain.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
-import { Commands } from '../../src/persistence/commands.ts';
 import type { CommandAuthority } from '../../src/persistence/commands.ts';
 import { scopeKey, scopeParts } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';

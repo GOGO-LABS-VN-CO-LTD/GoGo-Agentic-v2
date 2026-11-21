@@ -1,3 +1,4 @@
+import { LegacyGoalIngressFixture as GoalIngress } from '../fixtures/legacy-ingress.ts';
 import { fixtureBroker } from './pg-fixture.ts';
 import { codexSample } from '../reasoning/codex-sample.ts';
 import assert from 'node:assert/strict';
@@ -13,7 +14,6 @@ import { EvidenceRefSchema } from '../../src/contracts/scope.ts';
 import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import { workflowKey } from '../../src/persistence/commands.ts';
 import { postgresPool, withConnection } from '../../src/persistence/postgres.ts';
-import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { createGoalWorker } from '../../src/temporal/worker.ts';
 import { STATE_QUERY } from '../../src/temporal/workflows/protocol.ts';

@@ -216,6 +216,8 @@ type PolicyChecks = {
   // S4 supplies the existing, operation-specific SQL proof on this same transaction.
   load?: (sql: Sql, request: PolicyRequest, snapshot: Pick<PolicyAuthority, 'now' | 'epoch'>) => Promise<OperationFacts>;
   recheck?: (sql: Sql, decision: Readonly<PolicyDecision>) => Promise<boolean>;
+  // A retry must reauthorize, but an exact committed inbox replay cannot acquire a second linked receipt.
+  commandReplay?: boolean;
 };
 
 export class PolicyGate {
@@ -320,17 +322,26 @@ export class PolicyGate {
     }
 
     const grant = decision.grant && { ...decision.grant, scopeId: scopeKey(request.resource.scope) };
+    const replay = checks.commandReplay === true && decision.binding.kind === 'command';
     try {
+      if (replay) await sql.query('SAVEPOINT policy_command_replay');
       await sql.query('SELECT v2.record_policy_allow($1,$2,$3,$4,$5)', [
         receipt(decision, request.correlationId), row.operationId, row.privilege, decision.binding, grant,
       ]);
     } catch (error) {
+      if (replay && error instanceof Error && error.message === 'duplicate_policy_allow'
+          && (error as { code?: string }).code === '23505') {
+        await sql.query('ROLLBACK TO SAVEPOINT policy_command_replay');
+        await sql.query('RELEASE SAVEPOINT policy_command_replay');
+        return Object.freeze(decision);
+      }
       if (databaseRefusal(error)) return reject(refusal(decision, 'policy_sql_recheck_denied'));
       return rollbackWith(sql, new Error('policy_receipt_unavailable'), () => {
         this.signal('policy_receipt_unavailable', decision.decisionId);
         return Promise.resolve();
       });
     }
+    if (replay) await sql.query('RELEASE SAVEPOINT policy_command_replay');
     const recorded = Object.freeze(decision);
     this.#recorded.add(recorded);
     return recorded;

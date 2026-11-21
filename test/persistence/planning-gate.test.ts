@@ -1,9 +1,9 @@
+import { LegacyCommandsFixture as Commands } from '../fixtures/legacy-ingress.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { canonicalDigest, canonicalize } from '../../src/contracts/digests.ts';
 import type { Approval, Callback, Goal, ReplanDecision } from '../../src/contracts/domain.ts';
 import type { Capability } from '../../src/contracts/expansion.ts';
-import { Commands } from '../../src/persistence/commands.ts';
 import type { CommandAuthority } from '../../src/persistence/commands.ts';
 import { genesis } from '../../src/persistence/journal.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';

@@ -2,12 +2,17 @@ import { z } from 'zod';
 import { canonicalDigest, sha256 } from '../contracts/digests.ts';
 export { EvidenceManifestSchema as Manifest } from '../contracts/domain.ts';
 import { GrantRefSchema } from '../contracts/expansion.ts';
+import type { GrantRef } from '../contracts/expansion.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
+import type { PolicyEpoch } from '../contracts/policy.ts';
 import { digest, EvidenceRefSchema, GoalPathSchema, id, OwnershipRootSchema, revision,
   sameGoal, sameScope, ScopeSchema, timestamp } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
-import { scopeKey, withTimeout } from '../persistence/postgres.ts';
+import { ingressRequest } from '../persistence/ingress-policy.ts';
+import type { IngressPolicy } from '../persistence/ingress-policy.ts';
+import { PolicyDenied } from '../persistence/policy.ts';
+import { scopeKey, transactionIO, withTimeout } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 
 export const ScopedEvidence = z.strictObject({ scope: ScopeSchema, brain: id, ref: EvidenceRefSchema });
@@ -52,6 +57,8 @@ export interface EvidenceReader {
   read(request: ReadRequest): Promise<Uint8Array>;
 }
 type Registered = { binding: EvidenceBinding; reader: EvidenceReader };
+type AuthorizedEvidence = Registered & { item: ScopedEvidence; access: Access | null; epoch: PolicyEpoch; grant: GrantRef | null };
+type ExportConsent = (context: TenantContext, path: GoalPath, item: ScopedEvidence, signal: AbortSignal) => Promise<boolean>;
 export type ResolveEvidence = (context: TenantContext, path: GoalPath, item: ScopedEvidence,
   signal: AbortSignal) => Promise<Registered | undefined>;
 
@@ -98,7 +105,7 @@ export class ContextCollector {
 
   constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly purposes: { read: string; export: string },
     private readonly resolve: ResolveEvidence, private readonly receipt: (receipt: DenialReceipt) => void,
-    private readonly now = Date.now) {}
+    private readonly policy: IngressPolicy, private readonly consent?: ExportConsent, private readonly now = Date.now) {}
 
   async use<T>(context: TenantContext, target: GoalPath, items: readonly ScopedEvidence[], stage: Stage, caller: AbortSignal,
     consume: (items: readonly Collected[], signal: AbortSignal, sql: Sql) => T | Promise<T>): Promise<T> {
@@ -116,11 +123,13 @@ export class ContextCollector {
           void sql.failure?.catch((error: unknown) => lifetime.abort(error));
           const signal = AbortSignal.any([deadline, lifetime.signal, caller]);
           signal.throwIfAborted();
+          const authorized = [];
+          for (const item of refs) authorized.push(await this.#authorizeEvidence(sql, context, path, item, action, signal));
           if ((await sql.query('SELECT v2.binding($1) AS allowed', [action])).rows[0]?.allowed !== true) {
             throw new EvidenceFailure('evidence_denied');
           }
           const collected = [];
-          for (const item of refs) collected.push(await this.#collect(context, path, item, action, sql, signal));
+          for (const entry of authorized) collected.push(await this.#collect(context, entry, action, sql, signal));
           for (const { resourceScope, access } of collected) await this.#checkGrant(sql, resourceScope, access);
           signal.throwIfAborted();
           if (collected.some(({ value }) => Date.parse(value.provenance.freshUntil) <= this.now())) {
@@ -131,7 +140,8 @@ export class ContextCollector {
         }), readoutMs, 'evidence_readout_timeout');
       } catch (error) {
         caller.throwIfAborted();
-        const failure = error instanceof EvidenceFailure ? error : new EvidenceFailure('policy_unavailable');
+        const failure = error instanceof EvidenceFailure ? error
+          : new EvidenceFailure(error instanceof PolicyDenied ? 'evidence_denied' : 'policy_unavailable');
         if (!consuming && transient.has(failure.code) && attempt < 2) continue;
         this.receipt({ stage, code: failure.code, requestDigest, attempts: attempt,
           disposition: failure.code === 'source_changed' || failure.code === 'stale_evidence' || failure.code === 'stale_ci' ? 'reinvestigate'
@@ -149,29 +159,44 @@ export class ContextCollector {
         access.kind, access.resourceId])).rows[0]?.allowed !== true) throw new EvidenceFailure('evidence_denied');
   }
 
-  async #collect(context: TenantContext, path: GoalPath, item: ScopedEvidence, action: 'read' | 'export', sql: Sql,
-    signal: AbortSignal): Promise<{ value: Collected; access: Access | null; resourceScope: string }> {
+  async #authorizeEvidence(sql: Sql, context: TenantContext, path: GoalPath, item: ScopedEvidence, action: 'read' | 'export', signal: AbortSignal) {
     // Product reasoning has no Personal export route.
-    if (item.scope.kind === 'personal_domain' || ('productId' in item.scope && !sameScope(item.scope, path.scope))) {
-      throw new EvidenceFailure('evidence_denied');
-    }
-    const registered = await this.resolve(context, path, item, signal);
-    if (!registered) throw new EvidenceFailure('missing_evidence');
-    const parsedBinding = Binding.safeParse(registered.binding);
-    if (!parsedBinding.success) throw new EvidenceFailure('invalid_evidence_metadata');
+    const allowedScope = item.scope.kind !== 'personal_domain' && (!('productId' in item.scope) || sameScope(item.scope, path.scope));
+    const operation = action === 'read' ? 'evidence.read' : 'evidence.export';
+    const registered = allowedScope ? await this.resolve(context, path, item, signal) : undefined;
+    const parsedBinding = Binding.safeParse(registered?.binding);
     const binding = parsedBinding.data;
+    const access = binding?.[action];
+    const resource = access && access.kind !== 'repository'
+      ? { scope: item.scope, kind: access.kind, resourceId: access.resourceId }
+      : { scope: item.scope, kind: 'brain' as const, resourceId: item.brain };
+    const request = await ingressRequest(this.policy, context, operation, resource, this.purposes[action], {},
+      access?.kind === 'repository' ? undefined : access?.grant);
+    const decision = await this.policy.gate.authorizeIn(sql, context, request, { kind: 'read' }, {
+      recheck: async () => allowedScope && (action === 'read' || await transactionIO(async () =>
+        await this.consent?.(context, path, item, signal) === true)),
+    });
+    if (!allowedScope) throw new EvidenceFailure('evidence_denied');
+    if (!registered) throw new EvidenceFailure('missing_evidence');
+    if (!binding) throw new EvidenceFailure('invalid_evidence_metadata');
+    if (!decision.epoch) throw new EvidenceFailure('policy_unavailable');
     if (!sameGoal(binding.path, path) || canonicalDigest(binding.evidence) !== canonicalDigest(item)) {
       throw new EvidenceFailure('evidence_denied');
     }
-    const access = binding[action];
     if (!access && !sameScope(item.scope, path.scope)) throw new EvidenceFailure('evidence_denied');
+    return { item, binding, access: access ?? null, reader: registered.reader, epoch: decision.epoch, grant: request.grant ?? null };
+  }
+
+  async #collect(context: TenantContext, entry: AuthorizedEvidence,
+    action: 'read' | 'export', sql: Sql, signal: AbortSignal): Promise<{ value: Collected; access: Access | null; resourceScope: string }> {
+    const { item, binding, access, reader, epoch, grant } = entry;
     const resourceScope = scopeKey(item.scope);
     await this.#checkGrant(sql, resourceScope, access);
 
     const request = { context, binding, sql, signal };
     const observe = async () => {
       signal.throwIfAborted();
-      const parsed = Observation.safeParse(await registered.reader.observe(request));
+      const parsed = Observation.safeParse(await reader.observe(request));
       if (!parsed.success) throw new EvidenceFailure('invalid_evidence_metadata');
       const value = parsed.data;
       if (Date.parse(value.collectedAt) > this.now() || Date.parse(value.freshUntil) <= this.now()) {
@@ -191,9 +216,9 @@ export class ContextCollector {
     matchesOrigin(binding.origin, before.origin);
     if (before.contentDigest !== item.ref.digest) throw new EvidenceFailure('artifact_digest_mismatch');
     const key = canonicalDigest({ subject: context.principal.subject, scope: context.principal.scope,
-      epoch: context.scopeEpoch, session: context.sessionId, root: ownershipRoot(item.scope), action, purpose: this.purposes[action], access, binding, before });
+      epoch, grant, session: context.sessionId, root: ownershipRoot(item.scope), action, purpose: this.purposes[action], access, binding, before });
     const cached = this.#cache.get(key);
-    const bytes = cached ?? Buffer.from(await registered.reader.read(request));
+    const bytes = cached ?? Buffer.from(await reader.read(request));
     if (canonicalDigest(before) !== canonicalDigest(await observe())) throw new EvidenceFailure('source_changed');
     if (bytes.byteLength > maxBytes || sha256(bytes) !== item.ref.digest) throw new EvidenceFailure('artifact_digest_mismatch');
     signal.throwIfAborted();

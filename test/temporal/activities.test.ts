@@ -1,3 +1,4 @@
+import { LegacyCommandsFixture as Commands } from '../fixtures/legacy-ingress.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ApplicationFailure } from '@temporalio/activity';
@@ -5,7 +6,6 @@ import { Client, Connection } from '@temporalio/client';
 import { Metadata } from '@grpc/grpc-js';
 import { MockActivityEnvironment } from '@temporalio/testing';
 import { z } from 'zod';
-import { Commands } from '../../src/persistence/commands.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import { controlActivities, reasoningActivities, restoreCancellation } from '../../src/temporal/activities.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';

@@ -1,4 +1,7 @@
+import { LegacyGoalIngressFixture as GoalIngress } from '../fixtures/legacy-ingress.ts';
 import { fixtureBroker } from './pg-fixture.ts';
+import { productBCliCase } from './s4a-ingress.ts';
+import { genesis } from '../../src/persistence/journal.ts';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
 import { provenanceManifest } from '../../src/context/collection.ts';
 import { critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
@@ -97,7 +100,7 @@ void test('Temporal 1.32.2 and PostgreSQL durable Goal lifecycle', {
 }));
 
 async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool: ConnectionPool) {
-  const [{ Client }, { NativeConnection, Runtime, Worker }, { GoalIngress, listParkedGoalWorkflows, workflowDispatchCheck },
+  const [{ Client }, { NativeConnection, Runtime, Worker }, { listParkedGoalWorkflows, workflowDispatchCheck },
     { createGoalWorker, workflowsPath }] = await Promise.all([
     import('@temporalio/client'), import('@temporalio/worker'), import('../../src/temporal/ingress.ts'),
     import('../../src/temporal/worker.ts'),
@@ -113,6 +116,8 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
   let endpoint = topology.first;
   let client = new Client({ connection: endpoint.connection, namespace });
   let ingress = new GoalIngress(broker, commands, client, environmentId);
+  await t.test('S4a R-B-POS-1 CLI credential creates and reads in Product B through Temporal',
+    () => productBCliCase(admin, pool, { head: () => Promise.resolve(genesis) }, client));
   const handle = (path: GoalPath) => client.workflow.getHandle(opaqueWorkflowId(workflowKey(environmentId, path)));
   const stateAt = (handle: WorkflowHandle, match: (state: Snapshot) => boolean, description = 'matching workflow state') =>
     eventually(t.signal, description, async () => {

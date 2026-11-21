@@ -32,7 +32,10 @@ The driver mounts the candidate export, control fixtures, control matrix and
 host pause acknowledgements read-only. The candidate suite runs inside the
 suite container. The host validator hashes the exported candidate harness and
 the control fixture manifest, then checks each PASS against the control matrix
-and Cognee access records between the probe markers. The TAP artifact includes
+and Cognee access records between the probe markers. A `POST /search` outside
+the bootstrap and row marker windows (before bootstrap, between windows, after
+the last row) invalidates the whole run, since it could warm Cognee unseen by
+any plan. The TAP artifact includes
 the redacted per-row HTTP counts.
 BR-32 remains BLOCKED under Owner condition P1-C until independent evidence
 covers pre-ranking isolation. The ranking probes only observe final hits.
@@ -45,10 +48,51 @@ The optional MacBook relay needs its separately reviewed digest and session
 window. This Compose file supplies the internal Mac mini service used by the
 real workflow and Gate 0.
 
-Suite container caps. Gate 0 phase e ran Cognee (2 CPU, 3 GiB, 10 GiB) beside
+Cognee dataset cache. Gate 0 measured Cognee with `DATABASE_MAX_LRU_CACHE_SIZE=2` and a single
+dataset. The suite touches more than two datasets. With 2, they evicted each other, and the next
+search on a reopened dataset took about 1.5 s (the same search repeated took 71 ms). By Owner
+decision 2026-11-21 (option A) the cache holds 8 datasets. With 8, a manual brain-real driver run
+measured search p50 63 ms, p95 78 ms and max 100 ms, with Cognee RAM peaking at 2.81 of 3 GiB while
+only the four bootstrap datasets were open. The sampler still fails the run on S-8 (OOM kill) or a
+breached cap.
+
+Cognee memory (Owner decision 2026-11-21: 3 GiB to 6 GiB, Colima VM 8 to 10 GiB; CPU 2 and disk
+10 GiB unchanged). Manual runs 9021-9027 measured each open dataset keeping two child processes
+(LanceDB vector and Kuzu graph), about 0.35-0.44 GB RSS together, for as long as the dataset stays in
+the LRU of 8. The main worker holds about 2.2 GB of models, so LRU 8 needs about 5 GB. At 3 GiB the
+worker was OOM-killed at the fifth dataset, and in three of six runs during the fourth bootstrap
+cognify. Cognee replaced the worker, and because it signs JWTs with a per-process random secret
+when none is set, every token issued before was rejected: the 401 cascade on the later rows. The
+driver and Gate 0 therefore set `FASTAPI_USERS_JWT_SECRET` from a fresh random value per run. It
+reaches only the environment of the Compose process that creates Cognee (never argv, logs, the suite
+or evidence), and both check inside the container that it is set. **Gate 0 must be re-measured and
+re-signed at 2 CPU / 6 GiB / 10 GiB before `BRAIN_REAL_GATE0=approved` is used for brain-real.**
+The warm-up search after each cognify stays as well. It is never measured, and the validator times
+it from the daemon timestamps of the access log.
+
+Re-warm before each counted search (Owner decision 2026-11-21, option A). With more than eight
+datasets open, the LRU evicts the oldest, and the first search on a reopened dataset took about
+1.5 s, over `SEARCH_MS=1000` (manual runs 9028–9030: BR-13, 14, 17, 19 and 23). The harness
+therefore re-warms right before every counted search: a `GET /brain-real/<row>/rewarm` marker, then
+one search on the same dataset with its owner's credential under the 5 s admin bound. The re-warm is
+excluded from the verdict, and its real duration is recorded (`bootstrapRewarmMs`, row `rewarmMs`).
+`SEARCH_MS` is unchanged. The validator applies the same rules as for the post-cognify warm-up. Each
+re-warm sits inside its row's window, directly before its counted search. Its duration must match
+the marker-to-search timing within 250 ms. There is exactly one per counted search, and an unpaired
+re-warm, a second re-warm, a missing one, or a re-warm standing in for the counted search fails the
+row. Only three counted searches carry no re-warm, and only where the plan says so: the second
+attempt of the BR-31 retry, a BR-09 call that finishes after unpause, and the BR-11 gateway read
+that may or may not reach the provider. The access log carries no body or principal, so "same
+dataset, owner credential" is the harness's claim, covered by a unit test, not something the
+control can see (F-01). The rule that rejects searches outside the windows still applies.
+**Production finding for G8:** a dataset reopened after LRU eviction answers its first search in
+about 1.5 s, so production sizing of `DATABASE_MAX_LRU_CACHE_SIZE` against the working set of
+datasets (and its memory, about 0.35–0.44 GB per open dataset) needs a decision there.
+
+Suite container caps. Gate 0 phase e runs Cognee (2 CPU, 6 GiB, 10 GiB) beside
 two 1 CPU / 1 GiB containers (Postgres and Temporal). The real run uses the
 same cap envelope: Cognee, the registry at 1 CPU / 1 GiB and the suite at
-1 CPU / 1 GiB, 4 CPU and 5 GiB in total. Gate 0 measured that envelope with
+1 CPU / 1 GiB, 4 CPU and 8 GiB in total. Gate 0 measures that envelope with
 other workloads, not with this suite. The suite's own usage is first measured
 by the first real run. These caps stop a faulty suite from starving Cognee or
 the host before the time budget ends:
@@ -221,7 +265,7 @@ và Cognify. Cold start kết thúc ở readiness có auth, còn lần tải mod
 
 | Giới hạn hoặc rule | Ngưỡng khởi đầu để Owner ký sau khi đo | Giá trị/margin và quyết định |
 | --- | --- | --- |
-| Cognee CPU, RAM và disk | 2 CPU, 3 GiB RAM, 10 GiB footprint. Docker áp trần CPU/RAM; tool chặn footprint vượt trần khi lấy mẫu. | ___ |
+| Cognee CPU, RAM và disk | 2 CPU, 6 GiB RAM (Owner 2026-11-21, trước đây 3 GiB; phải đo và ký lại), 10 GiB footprint. Docker áp trần CPU/RAM; tool chặn footprint vượt trần khi lấy mẫu. | ___ |
 | S-1 | b–e bắt đầu khi có 0 `Runner.Worker` | ___ |
 | S-2 | Dừng b–e khi phát hiện worker | ___ |
 | S-3 | Host còn ≥ 40 GiB, `/var/lib/docker` trong Colima còn ≥ 8 GiB | ___ |

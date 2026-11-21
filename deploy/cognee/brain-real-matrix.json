@@ -101,6 +101,7 @@
     "outsider_dataset_read_not_denied",
     "outsider_missing",
     "outsider_search_not_denied",
+    "owner_dataset_read_unavailable",
     "paused_request_not_cancelled",
     "paused_request_not_timed_out",
     "personal_list_exposure",

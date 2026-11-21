@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { judgeTransportDigest } from '../../tools/benchmark-judge.ts';
-import { openRouterTurn } from '../../tools/openrouter-turn.ts';
+import { openRouterTurn } from '../../src/reasoning/api-turn.ts';
 import { openRouterRequestBody } from '../../src/reasoning/openrouter-request.ts';
 import { Role, ROUTES } from '../../src/reasoning/routes.ts';
 import type { OpenRouterRoute } from '../../src/reasoning/routes.ts';

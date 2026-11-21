@@ -43,6 +43,36 @@ void test('Brain boundary detects SQL, direct and indirect provider transports, 
   ])), []);
 });
 
+void test('Brain boundary allows the OpenRouter transport only in src/reasoning/api-turn.ts', () => {
+  const code = [
+    "const endpoint = 'https://openrouter.ai/api/v1/chat/completions';",
+    'export function openRouterTurn(key: string, fetcher: typeof fetch = fetch) { return fetcher(endpoint); }',
+  ].join('\n');
+  assert.deepEqual(brainBoundaryViolations(new Map([['src/reasoning/api-turn.ts', code]])), []);
+  const other = 'src/reasoning/other/api-turn.ts';
+  assert.deepEqual(brainBoundaryViolations(new Map([[other, code]])), [
+    `${other}:1: direct transport or retrieval implementation outside the Brain adapter`,
+    `${other}:2: direct transport or retrieval implementation outside the Brain adapter`,
+    `${other}:2: direct transport or retrieval implementation outside the Brain adapter`,
+    `${other}:2: computed or aliased transport outside the Brain adapter`,
+  ]);
+});
+
+void test('Brain boundary still blocks Cognee and other forbidden transports in src/reasoning/api-turn.ts', () => {
+  for (const literal of ['cognee', 'brain-net', 'http://cognee:8000/api/v1/search',
+    'https://cognee.example/api/v1', 'https://openai.com/v1/chat/completions',
+    'https://openrouter.ai/api/v1/models']) {
+    const files = new Map([['src/reasoning/api-turn.ts', `const endpoint = '${literal}';`]]);
+    assert.match(brainBoundaryViolations(files).join('\n'), /direct transport or retrieval implementation/, literal);
+  }
+  for (const code of ['const send = fetch;', 'globalThis["fe" + "tch"](url)']) {
+    const files = new Map([['src/reasoning/api-turn.ts', code]]);
+    assert.match(brainBoundaryViolations(files).join('\n'), /computed or aliased transport/, code);
+  }
+  const files = new Map([['src/reasoning/api-turn.ts', "import '../brain/adapters/provider.ts';"]]);
+  assert.match(brainBoundaryViolations(files).join('\n'), /unapproved module boundary/);
+});
+
 void test('Brain boundary resolves aliased, wrapped, destructured and re-exported SQL sinks', () => {
   const sqlCases = [
     "const q = sql.query; q(\`SELECT * FROM \${process.env.TABLE}\`)",

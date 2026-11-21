@@ -14,7 +14,7 @@ import type { ConnectionBroker } from '../src/persistence/postgres.ts';
 import type { TenantContext } from '../src/contracts/identity.ts';
 import type { DeferReason } from '../src/planning/critique-ledger.ts';
 import { MAX_PROMPT_BYTES, openRouterSampling } from '../src/reasoning/routes.ts';
-import { openRouterChoice, openRouterEndpoint as endpoint, openRouterReply, providerReceipt } from './openrouter-turn.ts';
+import { openRouterChoice, openRouterEndpoint as endpoint, openRouterReply, providerReceipt } from '../src/reasoning/api-turn.ts';
 import { openRouterRequestBody } from '../src/reasoning/openrouter-request.ts';
 import { lost, settlement } from '../src/reasoning/receipt.ts';
 

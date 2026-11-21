@@ -13,7 +13,6 @@ Recall cần canonical head của memory ID do live policy cung cấp. Protected
 - `migrations/0002_brain.sql` lưu chunk schema, RLS và lexical index ban đầu. `test/integration/postgres.test.ts` giữ các fixture PostgreSQL cho isolation và lexical/vector search.
 - `docs/adr/0001-v2-architecture.md` và issue snapshot `docs/inputs/issues/34.json` lưu thiết kế retrieval và comparator ban đầu.
 - `tools/benchmark-judge.ts` chứa OpenRouter inference transport của benchmark dành cho operator. `tools/bench-sample.ts` gọi transport này. Integration test truyền test transport qua dependency injection. Guard chặn application import tool này.
-- `tools/openrouter-turn.ts` chứa OpenRouter inference transport cho real-node harness. Activity nhận `ApiTurn` qua dependency injection.
 
 ## Bằng chứng cho Refs #9
 

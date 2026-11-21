@@ -17,7 +17,7 @@ import { allowsWorkflowDispatch } from '../../src/temporal/workflows/protocol.ts
 import type { Anchor, Incident, Turn } from '../../src/temporal/workflows/protocol.ts';
 import { Effects } from '../../src/persistence/effects.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
-import { openRouterTurn } from '../../tools/openrouter-turn.ts';
+import { openRouterTurn } from '../../src/reasoning/api-turn.ts';
 import { reconcileReasoning } from '../../src/reasoning/reconcile.ts';
 import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionBroker, ConnectionPool, Sql } from '../../src/persistence/postgres.ts';

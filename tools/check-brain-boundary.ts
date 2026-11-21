@@ -12,6 +12,7 @@ const applicationPackages = new Set([
   'node:path', 'node:sqlite', 'node:timers/promises', 'node:url',
 ]);
 const localSockets = new Set(['src/launcher/container-entry.ts', 'src/launcher/egress.ts']);
+const openRouterTransport = new Set(['src/reasoning/api-turn.ts']);
 const ambientObject = /^(?:globalThis|global|window|self|navigator)$/;
 const rawTransport = /^(?:fetch|XMLHttpRequest|WebSocket|EventSource|sendBeacon)$/;
 const providerLiteral = /\b(?:cognee|brain-net)\b|https?:\/\/(?:[\w-]+\.)*(?:openrouter\.ai|openai\.com|anthropic\.com|cohere\.ai|pinecone\.io)\b/i;
@@ -225,6 +226,7 @@ export function brainBoundaryViolations(files: ReadonlyMap<string, string>): str
 
   for (const [path, source] of sources) {
     const adapter = adapterPath.test(path);
+    const openRouter = openRouterTransport.has(path);
     const report = (node: ts.Node, message: string) => {
       const { line } = source.getLineAndCharacterOfPosition(node.getStart(source));
       failures.push(`${path}:${line + 1}: ${message}`);
@@ -236,6 +238,14 @@ export function brainBoundaryViolations(files: ReadonlyMap<string, string>): str
       }
     }
     function visit(node: ts.Node) {
+      const fetchType = node.parent?.kind === ts.SyntaxKind.TypeQuery;
+      const parameter = fetchType ? node.parent.parent : node.parent;
+      const openRouterFetch = openRouter && ts.isIdentifier(node) && node.text === 'fetch'
+        && ts.isParameter(parameter) && ts.isIdentifier(parameter.name) && parameter.name.text === 'fetcher'
+        && ts.isFunctionDeclaration(parameter.parent) && parameter.parent.name?.text === 'openRouterTurn';
+      const fetchDefault = openRouterFetch && parameter.initializer === node;
+      const openRouterEndpoint = openRouter && ts.isStringLiteralLike(node)
+        && node.text === 'https://openrouter.ai/api/v1/chat/completions';
       if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
         checkModule(node, node.moduleSpecifier);
       }
@@ -253,14 +263,15 @@ export function brainBoundaryViolations(files: ReadonlyMap<string, string>): str
         }
       }
       if (!adapter && (ts.isIdentifier(node) || ts.isStringLiteralLike(node))
-          && (rawTransport.test(node.text) || searchCode.test(node.text) || providerLiteral.test(node.text))) {
+          && ((rawTransport.test(node.text) && !fetchDefault && !(openRouterFetch && fetchType))
+            || searchCode.test(node.text) || (providerLiteral.test(node.text) && !openRouterEndpoint))) {
         report(node, 'direct transport or retrieval implementation outside the Brain adapter');
       }
       if (ts.isExpression(node)) {
         const values = alternatives(checker, node) ?? [];
         if (isReference(node)) {
           const target = boundaries(checker, node);
-          if (!adapter && target.includes('transport')) {
+          if (!adapter && target.includes('transport') && !fetchDefault) {
             report(node, 'computed or aliased transport outside the Brain adapter');
           }
           if (!adapter && target.includes('globalObject')) {

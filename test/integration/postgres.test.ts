@@ -2197,7 +2197,12 @@ void test('PostgreSQL + pgvector persistence and restore', {
       assert.deepEqual(records.find(({ entry }) => entry.kind === 'owner_debt'), { planDigest: planDigest(draft), entry: valid });
     });
 
-    await t2.test('R01-j a non-Owner holding v2_provision cannot forge an Owner attestation', async () => {
+    await t2.test('R01-j a broker-authenticated non-Owner session cannot attest an Owner decision payload', async () => {
+      // Trust boundary: the session binding (actor, principal, role, scope) is set by the authenticated broker before
+      // the switch to v2_provision. This proves the function rejects Owner-decision *payloads* from such a session.
+      // Out of scope: a v2_provision holder that forges the session binding itself and calls the function directly.
+      // That residual was recorded and accepted by the Owner (owner-g3-post-merge-p1.md, G3P-R01 residuals,
+      // Owner decision 3); closing it needs per-principal DB credentials or signed settings, not this function.
       const { target, draft, grant, choice } = await ownerSetup('forged', ['g3p-forged']);
       // Two non-Owner principals of the same product with command privilege: a second owner of the scope who is not
       // the Goal Owner, and an employee. Each also holds its own live approval grant for this exact plan.
@@ -2235,7 +2240,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
           authorization: { grantId: held.grantId, revision: held.revision, revokeEpoch: held.revokeEpoch } }, ownerGrant: asJson(held) };
       };
       for (const [name, context] of [['second owner', secondOwner], ['employee', employee]] as const) {
-        // Forgery: the entry and grant name the real Goal Owner, but the caller's session is someone else.
+        // Payload forgery: the entry and grant name the real Goal Owner, but the authenticated session is someone else.
         await assert.rejects(call(context, 'owner-choice:g3p-forged', forged, asJson(grant)), /current_owner_required/, name + ' as Owner');
         // Self-consistent: the caller's own subject and its own live approval grant for this plan.
         const own = selfIssued(context);

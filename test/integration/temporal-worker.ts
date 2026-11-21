@@ -10,10 +10,11 @@ import { NativeConnection, Worker } from '@temporalio/worker';
 import { postgresPool } from '../../src/persistence/postgres.ts';
 import { controlActivities, reasoningActivities } from '../../src/temporal/activities.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
-import { runGoalWorkers, workflowsPath } from '../../src/temporal/worker.ts';
+import { runGoalWorkers } from '../../src/temporal/worker.ts';
 import { workflowQueues } from '../../src/temporal/wire.ts';
 import type { ControlActivities } from '../../src/temporal/workflows/protocol.ts';
 import { evidence, gogo } from '../contracts/fixtures.ts';
+import { fastProcessHandoff, testWorkflowsPath } from '../fixtures/temporal-timing.ts';
 import { dependencies, environmentId, markers, namespace, pathFor, question, retryScope, retryWorkerContext,
   testEpoch, workerContext } from './temporal-fixture.ts';
 
@@ -55,8 +56,9 @@ async function runFixture(connection: NativeConnection, buildId: string) {
     return result;
   };
   const heartbeatLoss = FIXTURE_MODE === 'heartbeat-loss';
-  const common = { connection, namespace, buildId, shutdownGraceTime: '20 seconds' as const,
-    shutdownForceTime: '30 seconds' as const };
+  const handoff = process.argv.includes('--fast-handoff') ? fastProcessHandoff
+    : { shutdownGraceTime: '20 seconds', shutdownForceTime: '30 seconds' } as const;
+  const common = { connection, namespace, buildId, ...handoff };
   const reasoning = await Worker.create({ ...common, taskQueue: queues.reasoning,
     // Let Temporal dispatch the retry while the original runner is still held.
     maxConcurrentActivityTaskExecutions: heartbeatLoss ? 2 : 1,
@@ -103,7 +105,7 @@ async function runFixture(connection: NativeConnection, buildId: string) {
       await runs;
       return;
     }
-    const control = await Worker.create({ ...common, taskQueue: queues.control, workflowsPath,
+    const control = await Worker.create({ ...common, taskQueue: queues.control, workflowsPath: testWorkflowsPath,
       activities: { ...activities, commit } });
     const runs = runGoalWorkers([control, reasoning]);
     process.send?.({ event: 'ready' });

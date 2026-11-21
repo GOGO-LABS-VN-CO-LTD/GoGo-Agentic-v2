@@ -5,6 +5,7 @@ import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import type { Operation, Snapshot } from '../../src/temporal/workflows/protocol.ts';
+import type { WorkflowTestTiming } from '../../src/temporal/workflows/timing.ts';
 
 // Run the marked entry point up to its next SDK command, without starting a server.
 Object.defineProperty(globalThis, 'AsyncLocalStorage', { configurable: true, value: AsyncLocalStorage });
@@ -19,11 +20,11 @@ const base: Snapshot = { ...ref, cursor, phase: 'reasoning', reasoning: true, re
 const reason = { kind: 'reason', anchor, turn } as const;
 const budget = { failures: 3, eligibleAt: 0, warned: true, probeUsed: false };
 
-async function activate(snapshot: Snapshot, reply?: (name: string) => unknown) {
+async function activate(snapshot: Snapshot, reply?: (name: string) => unknown, testTiming?: WorkflowTestTiming) {
   const pending = new Promise<never>(() => {});
   const calls: string[] = [];
   const activator = { queryHandlers: new Map(), signalHandlers: new Map(), blockedConditions: new Map(),
-    nextSeqs: { activity: 1, timer: 1, condition: 1 }, info: { runId: ref.lineage },
+    nextSeqs: { activity: 1, timer: 1, condition: 1 }, info: { runId: ref.lineage, historyLength: 12, historySize: 2_048 },
     rootScope: new RootCancellationScope(),
     bindCurrentRandom: (next: unknown) => next, dispatchBufferedSignals() {}, patchInternal: () => true, currentRandom: () => 0.25,
     interceptors: { outbound: [{ scheduleActivity({ activityType }: { activityType: string }) {
@@ -33,10 +34,16 @@ async function activate(snapshot: Snapshot, reply?: (name: string) => unknown) {
   };
   Object.defineProperty(globalThis, '__TEMPORAL_ACTIVATOR__', { configurable: true, value: activator });
   try {
-    await Promise.race([goalWorkflow({ goal: base.goal, reasoningQueue: base.reasoningQueue, continuation: snapshot }), setImmediate()]);
+    const start = { goal: base.goal, reasoningQueue: base.reasoningQueue, continuation: snapshot, testTiming };
+    await Promise.race([goalWorkflow(start), setImmediate()]);
     return calls;
   } finally { Reflect.deleteProperty(globalThis, '__TEMPORAL_ACTIVATOR__'); }
 }
+
+void test('production goal workflow ignores a timing override in its start input', async () => {
+  const state: Snapshot = { ...base, phase: 'intake', reasoning: false };
+  assert.deepEqual(await activate(state, undefined, { rolloverEvents: 1 }), ['poll']);
+});
 
 void test('legacy permanent write denial converts to an Owner-redrivable generation', async () => {
   const state: Snapshot = { ...base, phase: 'intake', reasoning: false, fence: true, blockRetryAt: null,

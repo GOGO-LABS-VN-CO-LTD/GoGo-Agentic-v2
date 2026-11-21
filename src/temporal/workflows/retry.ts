@@ -1,6 +1,7 @@
 import { ActivityFailure, ApplicationFailure, isCancellation, log, sleep, TimeoutFailure } from '@temporalio/workflow';
 import { blockReasons, classifyRecoveryFailure, REASONING_RECONCILIATION_REQUIRED } from './protocol.ts';
 import type { BlockReason, InvocationBudget, Operation, OperationKey, RecoveryFailure, RetryProgress } from './protocol.ts';
+import type { InvocationTiming } from './timing.ts';
 
 // Owner-approved through the checkpoint. Count workflow invocations separately
 // from the SDK attempts allowed by each activity's retry policy.
@@ -36,12 +37,13 @@ export async function retryTransition<T>(operation: string, run: () => Promise<T
   throw new TransitionBlocked(progress.reason);
 }
 
-export function nextInvocationFailure(budget: InvocationBudget, operation: OperationKey, now: number): InvocationBudget {
+export function nextInvocationFailure(budget: InvocationBudget, operation: OperationKey, now: number,
+  timing: InvocationTiming = transitionRetry): InvocationBudget {
   const failures = budget.failures + 1;
   const warned = budget.warned || failures >= transitionRetry.warnAt;
   if (warned && !budget.warned) log.warn('Goal transition retry threshold reached', { operation: operation.kind, attempt: failures });
   return { ...budget, failures, warned,
-    eligibleAt: now + Math.min(transitionRetry.initialDelayMs * 2 ** (failures - 1), transitionRetry.maxDelayMs) };
+    eligibleAt: now + Math.min(timing.initialDelayMs * 2 ** (failures - 1), timing.maxDelayMs) };
 }
 
 export function workflowFailure(error: unknown, operation: Operation['kind'], cancelling: boolean): RecoveryFailure {

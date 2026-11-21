@@ -4,7 +4,9 @@ import { POLL_MS, RECOVERY_POLL_MS, REDRIVE_SIGNAL, reduce, shouldRollover, term
 import type { Anchor, BlockReason, ControlActivities, Incident, InvocationBudget, Operation, Recovery, RecoveryActivities,
   RecoveryFailure, RecoveryProgress, Snapshot, Turn } from './protocol.ts';
 import { nextInvocationFailure, transitionRetry, workflowFailure } from './retry.ts';
-import type { goalWorkflow } from './goal.ts';
+import type { GoalStart } from './goal-driver.ts';
+import { activityDefaults } from './timing.ts';
+import type { WorkflowTestTiming } from './timing.ts';
 
 export type RecoveryRedrive = { incidentId: string; parkGeneration: number };
 export const goalRedrive = defineSignal<[RecoveryRedrive]>(REDRIVE_SIGNAL);
@@ -28,21 +30,21 @@ function progress(state: Recovery): RecoveryProgress {
 export async function recoveryDriver(state: Snapshot, carriedCancellation: boolean, handlers: {
   state: QueryDefinition<Snapshot, []>;
   wake: SignalDefinition<[number]>;
-}): Promise<void> {
+}, testTiming?: WorkflowTestTiming): Promise<void> {
   const ref = { goal: state.goal, lineage: state.lineage ?? workflowInfo().runId };
   const anchor = (): Anchor => ({ ref, cursor: state.cursor });
   const root = CancellationScope.current();
+  const pollMs = testTiming?.pollMs ?? POLL_MS;
+  const recoveryProbeMs = testTiming?.recoveryProbeMs ?? RECOVERY_POLL_MS;
   const control = proxyActivities<ControlActivities & RecoveryActivities>({
-    startToCloseTimeout: '10 seconds', scheduleToCloseTimeout: '45 seconds',
-    retry: { maximumAttempts: 3, initialInterval: '1 second', maximumInterval: '5 seconds' },
+    ...activityDefaults.control, ...testTiming?.control, retry: { ...activityDefaults.control.retry, ...testTiming?.controlRetry },
   });
   const reasoning = proxyActivities<RecoveryActivities>({
-    taskQueue: state.reasoningQueue, heartbeatTimeout: '5 seconds', startToCloseTimeout: '2 minutes',
-    scheduleToCloseTimeout: '3 minutes', retry: { maximumAttempts: 3, initialInterval: '2 seconds', maximumInterval: '10 seconds' },
+    taskQueue: state.reasoningQueue, ...activityDefaults.reasoning, ...testTiming?.reasoning,
+    retry: { ...activityDefaults.reasoning.retry, ...testTiming?.reasoningRetry },
   });
   const cleanup = proxyActivities<RecoveryActivities>({
-    taskQueue: state.reasoningQueue, startToCloseTimeout: '10 seconds', scheduleToCloseTimeout: '20 seconds',
-    retry: { maximumAttempts: 3 },
+    taskQueue: state.reasoningQueue, ...activityDefaults.cleanup,
   });
 
   let current: Recovery = state.recovery ?? { kind: 'Active', generation: 0, parkGeneration: 0 };
@@ -118,10 +120,10 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
 
   const rollover = () => {
     const { continueAsNewSuggested, historyLength, historySize } = workflowInfo();
-    return continueAsNewSuggested || shouldRollover(historyLength, historySize);
+    return continueAsNewSuggested || shouldRollover(historyLength, historySize, testTiming?.rolloverEvents);
   };
-  const continueRun = () => continueAsNew<typeof goalWorkflow>({
-    goal: state.goal, reasoningQueue: state.reasoningQueue, continuation: state,
+  const continueRun = () => continueAsNew<(start: GoalStart & { testTiming?: WorkflowTestTiming }) => Promise<void>>({
+    goal: state.goal, reasoningQueue: state.reasoningQueue, continuation: state, ...(testTiming && { testTiming }),
   });
   const newTurn = (trigger: Turn['trigger']) => {
     const generation = ++current.generation;
@@ -145,7 +147,7 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
       ...(probeAt === undefined ? {} : { probeAt }) });
   };
   const fail = (operation: Operation, failure: RecoveryFailure, budget: InvocationBudget) => {
-    const next = failure.kind === 'transient' ? nextInvocationFailure(budget, operation, Date.now()) : budget;
+    const next = failure.kind === 'transient' ? nextInvocationFailure(budget, operation, Date.now(), testTiming?.invocation) : budget;
     if (operation.kind === 'reason') {
       inspect(operation, failure, false, failure.kind === 'transient' && next.failures < transitionRetry.attempts
         ? { operation, budget: next } : undefined);
@@ -154,7 +156,7 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
     } else if (current.incident) {
       if (operation.kind === 'inspect') current.readback = operation.turn;
       park(operation, failure, 'redrive', (operation.kind === 'hold' || operation.kind === 'record')
-        && failure.kind === 'transient' && !budget.probeUsed && !current.fenceProbeUsed ? Date.now() + RECOVERY_POLL_MS : undefined);
+        && failure.kind === 'transient' && !budget.probeUsed && !current.fenceProbeUsed ? Date.now() + recoveryProbeMs : undefined);
     } else if (operation.kind === 'inspect') {
       current.readback = operation.turn;
       current.afterRecording = { operation: { ...operation, seal: true }, failure };
@@ -234,9 +236,9 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
           if (result.reason) begin(operation, result.reason, 'hard');
           else begin(operation, divergence.reason, 'restore');
         }
-        if (result.kind === 'awaiting_authorization') await condition(() => state.wake !== wake || rollover(), POLL_MS);
+        if (result.kind === 'awaiting_authorization') await condition(() => state.wake !== wake || rollover(), pollMs);
         if (result.kind === 'not_due') await condition(() => state.wake !== wake || rollover(),
-          Math.min(POLL_MS, Math.max(1000, result.eligibleAt - Date.now())));
+          Math.min(pollMs, Math.max(1000, result.eligibleAt - Date.now())));
         break;
       }
       case 'inspect': {
@@ -333,7 +335,7 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
         break;
       case 'restoreCancellation':
         await control.restoreCancellation();
-        await condition(() => root.consideredCancelled, POLL_MS);
+        await condition(() => root.consideredCancelled, pollMs);
         if (!root.consideredCancelled) throw new Error('missing_root_cancellation');
         break;
       case 'reason': {
@@ -386,11 +388,11 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
       if (current.kind === 'Parked') {
         const parked = current;
         if (parked.action === 'joint_restore') {
-          await condition(rollover, POLL_MS);
+          await condition(rollover, pollMs);
           continue;
         }
         if (parked.action === 'disposition' && !closing) {
-          await condition(() => state.wake !== observedWake || rollover(), POLL_MS);
+          await condition(() => state.wake !== observedWake || rollover(), pollMs);
           if (!rollover()) {
             await execute({ operation: parked.operation, budget: initialBudget });
             if (current.kind === 'Parked' && current.action === 'disposition' && current.incident?.mode === 'readback') {
@@ -404,7 +406,7 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
           continue;
         }
         if (parked.action === 'redrive') {
-          const delay = parked.probeAt === undefined ? POLL_MS : Math.max(0, parked.probeAt - Date.now());
+          const delay = parked.probeAt === undefined ? pollMs : Math.max(0, parked.probeAt - Date.now());
           await condition(() => !!parked.redriven || rollover(), delay);
           if (!rollover() && (parked.redriven || (parked.probeAt !== undefined && parked.probeAt <= Date.now()))) {
             if (!parked.redriven) current.fenceProbeUsed = true;
@@ -481,7 +483,7 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
         task = undefined;
         delete current.reasonOperation;
         delete current.reasonBudget;
-        current.nextTurnAt = Date.now() + POLL_MS;
+        current.nextTurnAt = Date.now() + pollMs;
         if (outcome === 'deferred') newTurn(operation.turn.trigger);
         if (outcome === 'superseded') inspect(operation,
           { kind: 'permanent', reason: 'GOAL_REASONING_FENCED' }, false);
@@ -509,7 +511,7 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
         continue;
       }
       await condition(() => state.wake !== observedWake || !!task?.outcome || !!task?.failure || rollover(),
-        wait ? Math.min(POLL_MS, wait.deadlineMs - Date.now()) : POLL_MS);
+        wait ? Math.min(pollMs, wait.deadlineMs - Date.now()) : pollMs);
     }
   }
 

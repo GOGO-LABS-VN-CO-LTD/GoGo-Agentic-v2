@@ -9,7 +9,7 @@ uses a disposable data volume and an external read-only model cache.
 real run or cleanup, select the protected `develop` workflow and pass the
 reviewed candidate's full SHA separately. The scheduled run is at 04:15 ICT.
 Both operations require recorded Gate 0 approval (`BRAIN_REAL_GATE0=approved`)
-and the real test driver at the candidate SHA. Hosted preflight subtracts
+and the real test controls on the protected ref. Hosted preflight subtracts
 earlier allocations from the 30 Mac mini runner-minutes per ICT day.
 
 The Mac mini job uses the dedicated `brain-real` runner group. In the group's
@@ -17,21 +17,127 @@ workflow access settings, select **Selected workflows** and allow only
 `GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/.github/workflows/brain-real.yml@refs/heads/develop`.
 Verify this allowlist separately from the membership of runner `gogo-brain-real`.
 
-The adapter change supplies `deploy/cognee/run-real.sh`, the resource and
-stop checks, and the real test suite. The driver executes only on a reviewed
-candidate. It uses the control Compose path in `BRAIN_REAL_COMPOSE` and writes
-redacted evidence to `BRAIN_REAL_EVIDENCE_DIR`. Gate 0 runs in a separate
-Owner-approved window.
+The protected `develop` checkout supplies the driver, Compose files, cleanup,
+synthetic fixtures, matrix and evidence validator. The reviewed candidate SHA
+supplies the adapter (`src/brain/`) and Lane B suite (`test/brain-real/`) from
+PR #69. A `real` run fails hosted preflight before requesting the Mac mini if
+that SHA lacks the suite entry point or either suite helper. Until the suite
+lands on `develop`, the scheduled `real` run is subject to the same check.
+
+Hosted preflight and the driver both export the candidate with
+`export-candidate.sh` (`git archive` plus the suite-file check), so an
+`export-ignore` attribute cannot hide a suite file from preflight only.
+
+The driver mounts the candidate export, control fixtures, control matrix and
+host pause acknowledgements read-only. The candidate suite runs inside the
+suite container. The host validator hashes the exported candidate harness and
+the control fixture manifest, then checks each PASS against the control matrix
+and Cognee access records between the probe markers. A `POST /search` outside
+the bootstrap and row marker windows (before bootstrap, between windows, after
+the last row) invalidates the whole run, since it could warm Cognee unseen by
+any plan. The TAP artifact includes
+the redacted per-row HTTP counts.
+BR-32 remains BLOCKED under Owner condition P1-C until independent evidence
+covers pre-ranking isolation. The ranking probes only observe final hits.
+
+Redacted evidence is written to
+`BRAIN_REAL_EVIDENCE_DIR`. Gate 0 runs in a separate Owner-approved window
+under the procedure below.
 
 The optional MacBook relay needs its separately reviewed digest and session
 window. This Compose file supplies the internal Mac mini service used by the
 real workflow and Gate 0.
 
-Use the workflow's `cleanup` operation to remove leftovers from the
-`gogo-brain` Compose project. The external model cache survives project
+Cognee dataset cache. Gate 0 measured Cognee with `DATABASE_MAX_LRU_CACHE_SIZE=2` and a single
+dataset. The suite touches more than two datasets. With 2, they evicted each other, and the next
+search on a reopened dataset took about 1.5 s (the same search repeated took 71 ms). By Owner
+decision 2026-11-21 (option A) the cache holds 8 datasets. With 8, a manual brain-real driver run
+measured search p50 63 ms, p95 78 ms and max 100 ms, with Cognee RAM peaking at 2.81 of 3 GiB while
+only the four bootstrap datasets were open. The sampler still fails the run on S-8 (OOM kill) or a
+breached cap.
+
+Cognee memory (Owner decision 2026-11-21: 3 GiB to 6 GiB, Colima VM 8 to 10 GiB; CPU 2 and disk
+10 GiB unchanged). Manual runs 9021-9027 measured each open dataset keeping two child processes
+(LanceDB vector and Kuzu graph), about 0.35-0.44 GB RSS together, for as long as the dataset stays in
+the LRU of 8. The main worker holds about 2.2 GB of models, so LRU 8 needs about 5 GB. At 3 GiB the
+worker was OOM-killed at the fifth dataset, and in three of six runs during the fourth bootstrap
+cognify. Cognee replaced the worker, and because it signs JWTs with a per-process random secret
+when none is set, every token issued before was rejected: the 401 cascade on the later rows. The
+driver and Gate 0 therefore set `FASTAPI_USERS_JWT_SECRET` from a fresh random value per run. It
+reaches only the environment of the Compose process that creates Cognee (never argv, logs, the suite
+or evidence), and both check inside the container that it is set. **Gate 0 must be re-measured and
+re-signed at 2 CPU / 6 GiB / 10 GiB before `BRAIN_REAL_GATE0=approved` is used for brain-real.**
+The warm-up search after each cognify stays as well. It is never measured, and the validator times
+it from the daemon timestamps of the access log.
+
+Re-warm before each counted search (Owner decision 2026-11-21, option A). With more than eight
+datasets open, the LRU evicts the oldest, and the first search on a reopened dataset took about
+1.5 s, over `SEARCH_MS=1000` (manual runs 9028–9030: BR-13, 14, 17, 19 and 23). The harness
+therefore re-warms right before every counted search: a `GET /brain-real/<row>/rewarm` marker, then
+one search on the same dataset with its owner's credential under the 5 s admin bound. The re-warm is
+excluded from the verdict, and its real duration is recorded (`bootstrapRewarmMs`, row `rewarmMs`).
+`SEARCH_MS` is unchanged. The validator applies the same rules as for the post-cognify warm-up. Each
+re-warm sits inside its row's window, directly before its counted search. Its duration must match
+the marker-to-search timing within 250 ms. There is exactly one per counted search, and an unpaired
+re-warm, a second re-warm, a missing one, or a re-warm standing in for the counted search fails the
+row. Only three counted searches carry no re-warm, and only where the plan says so: the second
+attempt of the BR-31 retry, a BR-09 call that finishes after unpause, and the BR-11 gateway read
+that may or may not reach the provider. The access log carries no body or principal, so "same
+dataset, owner credential" is the harness's claim, covered by a unit test, not something the
+control can see (F-01). The rule that rejects searches outside the windows still applies.
+**Production finding for G8:** a dataset reopened after LRU eviction answers its first search in
+about 1.5 s, so production sizing of `DATABASE_MAX_LRU_CACHE_SIZE` against the working set of
+datasets (and its memory, about 0.35–0.44 GB per open dataset) needs a decision there.
+
+Suite container caps. Gate 0 phase e runs Cognee (2 CPU, 6 GiB, 10 GiB) beside
+two 1 CPU / 1 GiB containers (Postgres and Temporal). The real run uses the
+same cap envelope: Cognee, the registry at 1 CPU / 1 GiB and the suite at
+1 CPU / 1 GiB, 4 CPU and 8 GiB in total. Gate 0 measures that envelope with
+other workloads, not with this suite. The suite's own usage is first measured
+by the first real run. These caps stop a faulty suite from starving Cognee or
+the host before the time budget ends:
+
+| Limit | Value |
+| --- | --- |
+| CPU | `--cpus 1` |
+| Memory | `--memory 1g --memory-swap 1g` (no swap), `--oom-score-adj 1000` so the suite is killed before Cognee |
+| Processes | `--pids-limit 256`, `--ulimit nofile=1024:1024` |
+| One file in `/work` | `--ulimit fsize` 16 MiB |
+| `/work` total | The kernel limits the container tmpfs to 64 MiB and 4096 inodes at write time. |
+| stdout/stderr | Hard cap of 8 MiB through `head -c`. Reaching the cap fails the run. `--log-driver none` keeps no daemon-side copy. |
+
+The suite runs as the runner UID. After the test process exits, the driver
+copies only bounded regular receipt and rebuild files from the live tmpfs for
+host validation. Removing the suite container discards its working files.
+`cleanup-scratch.sh` removes the host staging directory and exported tree. The
+driver calls it on exit. The workflow cleanup step calls it again through
+`cleanup-real.sh PROJECT RAW_DIR` for a driver that was killed.
+
+Use the workflow's `cleanup` operation with the exact
+`brain-real-RUN_ID-RUN_ATTEMPT` project name to remove leftovers. The external model cache survives project
 cleanup. The real job attempts cleanup before uploading the current
 attempt's TAP, stats, redacted Cognee log, auth posture, pin, and rebuild time.
-All six nonempty files are required for a passing suite.
+All six nonempty files and one validated receipt for every matrix row are
+required for a passing suite.
+
+The driver expects Gate 0 to provide the exact OpenAPI SHA-256, an approved
+Linux ARM64 Node image by digest, the absolute path to a read-only Linux ARM64
+`node_modules` bundle, and search, ingestion and rebuild budgets in milliseconds.
+The offline bundle carries `.brain-real-lock-sha256` for the candidate's lockfile.
+The workflow supplies those values through the corresponding `BRAIN_REAL_*`
+repository variables. It also passes the remaining step budget. The driver uses
+a distinct Compose project per workflow attempt and the fallback cleanup targets
+that same project.
+
+`npm test` runs the offline evidence validator tests with `python3` in isolated
+mode, using the same Python 3.11 environment as the Gate 0 contract tests.
+
+The Lane B matrix records each row in TAP comments and fails if a required
+assertion is missing or a row is blocked. Its PostgreSQL registry is a separate
+pinned service on the same internal network. Temporal Goal, reasoning, and
+handoff proofs depend on the Activity integration. Gate 0 must establish the
+actual search envelope, stable chunk provenance and single-source delete
+contract before the corresponding rows can pass.
 
 ## Gate 0 · Refs #9
 
@@ -159,7 +265,7 @@ và Cognify. Cold start kết thúc ở readiness có auth, còn lần tải mod
 
 | Giới hạn hoặc rule | Ngưỡng khởi đầu để Owner ký sau khi đo | Giá trị/margin và quyết định |
 | --- | --- | --- |
-| Cognee CPU, RAM và disk | 2 CPU, 3 GiB RAM, 10 GiB footprint. Docker áp trần CPU/RAM; tool chặn footprint vượt trần khi lấy mẫu. | ___ |
+| Cognee CPU, RAM và disk | 2 CPU, 6 GiB RAM (Owner 2026-11-21, trước đây 3 GiB; phải đo và ký lại), 10 GiB footprint. Docker áp trần CPU/RAM; tool chặn footprint vượt trần khi lấy mẫu. | ___ |
 | S-1 | b–e bắt đầu khi có 0 `Runner.Worker` | ___ |
 | S-2 | Dừng b–e khi phát hiện worker | ___ |
 | S-3 | Host còn ≥ 40 GiB, `/var/lib/docker` trong Colima còn ≥ 8 GiB | ___ |

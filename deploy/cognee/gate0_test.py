@@ -80,7 +80,7 @@ class SamplerTest(unittest.TestCase):
             if args[3] == "inspect":
                 self.assertEqual(args[-1], CONTAINER_ID)
                 return (f"running false 123 10 /var/lib/docker/containers/{CONTAINER_ID}/{CONTAINER_ID}-json.log "
-                        f"2000000000 {3 * gate.GiB} {3 * gate.GiB} 0 1 internal")
+                        f"2000000000 {6 * gate.GiB} {6 * gate.GiB} 0 1 internal")
             if "network" in args:
                 return "true"
             return "1024\n20 /data\n4 /logs\n"
@@ -337,6 +337,41 @@ class OwnershipTest(unittest.TestCase):
                     self.assertEqual(resource["labels"], {gate.RUN_LABEL: RUN_ID})
             self.assertNotIn("models", compose["volumes"])
         self.assertEqual(compose["services"]["postgres"]["volumes"], ["pgdata:/var/lib/postgresql/data"])
+
+    def test_phase_b_pins_a_fresh_auth_secret_only_in_the_compose_environment(self):
+        calls = []
+
+        def probe(args, label, **kwargs):
+            calls.append((args, label, kwargs))
+            return ""
+
+        secrets_seen = []
+        for _ in range(2):
+            calls.clear()
+            gate.STOP.clear()
+            with patch.object(gate, "run", side_effect=probe), patch.object(gate, "client"), \
+                    patch.object(gate.STOP, "wait"), TemporaryDirectory() as directory:
+                gate.work("b", Path(directory), {"node": "local-image"}, RUN_ID, Event())
+            up = [call for call in calls if "up" in call[0]]
+            self.assertEqual(len(up), 1)
+            secret = up[0][2]["env"]["BRAIN_JWT_SECRET"]
+            self.assertRegex(secret, r"^[a-f0-9]{64}$")
+            secrets_seen.append(secret)
+            for args, label, kwargs in calls:
+                # Never in argv, labels or stdin; only the cold-start Compose process gets it.
+                self.assertNotIn(secret, " ".join(args) + label + repr(kwargs.get("data")))
+                if call_env := kwargs.get("env"):
+                    self.assertIs(call_env, up[0][2]["env"])
+            check = [call for call in calls if "exec" in call[0]]
+            self.assertEqual(len(check), 1)
+            self.assertEqual(check[0][0][-1], 'test -n "$FASTAPI_USERS_JWT_SECRET"')
+            self.assertNotIn("env", check[0][2])
+        self.assertNotEqual(*secrets_seen)
+        compose = gate.HERE.joinpath("compose.yml").read_text()
+        self.assertRegex(compose, r"(?m)^      FASTAPI_USERS_JWT_SECRET: \$\{BRAIN_JWT_SECRET:-\}$")
+        self.assertRegex(compose, r"(?m)^    mem_limit: 6g$")
+        self.assertRegex(compose, r"(?m)^    memswap_limit: 6g$")
+        self.assertIn(("CPU / RAM / disk", "Cognee ≤ 2 CPU / 6 GiB / 10 GiB"), gate.THRESHOLDS)
 
     def test_client_passes_principal_via_stdin_and_uses_owned_network(self):
         principal = b'{"token":"test-principal"}'

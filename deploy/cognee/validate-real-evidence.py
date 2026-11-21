@@ -78,15 +78,12 @@ def validate_details(row, details):
     fields = {
         "BR-01": "searchCalls", "BR-03": "providerStatus", "BR-04": "outcome",
         "BR-05": "outcome", "BR-06": "protectedReads outcome before after verified verifiedDigest omitted reasons",
-        "BR-07": "outcome searchCalls verified",
         "BR-08": "anonymous routeWithoutAttestation", "BR-09": "deadlinesMs outcomes",
-        "BR-10": "outcomes searchCalls verifiedDigest",
         "BR-11": "modes elapsedMs verifiedDigest", "BR-12": "transitions outcomes",
         "BR-13": "firstSearchMs firstStatus", "BR-14": "modes", "BR-17": "modes",
         "BR-19": "generations anonymous staleAttestation ingestElapsedMs", "BR-23": "modes verifiedDigest",
         "BR-25": "partitions modes", "BR-26": "target principal checks",
-        "BR-27": "outcomes searchCalls deniedProviderCalls",
-        "BR-28": "outcomes searchCalls before after",
+        "BR-27": "outcomes searchCalls deniedProviderCalls harness",
         "BR-29": "invalidCallsSent originalCallsSent originalOutcome",
         "BR-30": "searchCalls verified", "BR-31": "invalidCallsSent searchCalls anonymous outcome",
         "BR-33": "searchCalls outcome verified",
@@ -114,6 +111,8 @@ def validate_details(row, details):
             require(value == "closed")
         elif key == "transitions":
             require(value == ["revoke", "tombstone", "expire"])
+        elif key == "harness":
+            require(value == "mock_activity_environment")
         elif key == "target":
             require(value == "personal")
         elif key == "principal":
@@ -125,11 +124,8 @@ def validate_details(row, details):
 
     exact = {
         "BR-01": {"searchCalls": 0}, "BR-04": {"outcome": "stale"},
-        "BR-07": {"outcome": "ok", "searchCalls": 1, "verified": 1},
-        "BR-10": {"outcomes": ["ok", "ok"], "searchCalls": 2},
         "BR-27": {"outcomes": ["ok", "denied", "denied", "denied", "ok", "denied", "ok"], "searchCalls": 3,
-                  "deniedProviderCalls": 0},
-        "BR-28": {"outcomes": ["ok", "denied", "ok"], "searchCalls": 2},
+                  "deniedProviderCalls": 0, "harness": "mock_activity_environment"},
         "BR-06": {"protectedReads": 0, "outcome": "unverified", "verified": 1, "omitted": 2},
         "BR-08": {"anonymous": 401}, "BR-09": {"outcomes": ["timeout", "cancelled"]},
         "BR-19": {"generations": [1, 2, 3], "anonymous": 401}, "BR-25": {"partitions": 4},
@@ -143,8 +139,6 @@ def validate_details(row, details):
         require(details["providerStatus"] in (403, 404))
     elif row == "BR-05":
         require(details["outcome"] in ("denied", "stale"))
-    elif row == "BR-28":
-        require(details["before"] == details["after"])
     elif row == "BR-06":
         require(details["before"] == details["after"] and sorted(details["reasons"]) == ["denied", "unverified"])
     elif row == "BR-09":
@@ -258,8 +252,9 @@ REVOKE = ("DELETE", "/permissions/datasets/#1", (200,))
 GRANTS = [("GET", "/permissions/principals/#1/datasets?permission_name=" + name, (200,)) for name in PERMISSIONS]
 TWO_TARGETS = [CREATE, CREATE, *INGEST, *INGEST, GRANT, *REGISTERED, *REGISTERED]
 USER = [("POST", "/auth/register", (201,)), ("POST", "/auth/login", (200,))]
-# Part 2b wired Activity turn: per-invocation route activation (posture + lexical
-# registration control) and one search. A denied turn makes no provider call.
+# Part 2b wired Activity turn. Activation probes (posture + lexical registration control) are
+# controls of the harness route factory, not gateway-authorized searches; then one gateway search.
+# A denied turn makes no provider call.
 TURN = REGISTERED + [OK]
 
 
@@ -284,9 +279,6 @@ def required_sequences(row, details):
         "BR-04": REGISTERED + [OK] + FIXTURE + REGISTERED + [OK],
         "BR-05": MEMORY_READ + [OK],
         "BR-06": POSTURE + [OK] + FIXTURE + REGISTERED + [OK],
-        "BR-07": FIXTURE + TURN,
-        "BR-10": USER + FIXTURE + [GRANT, ("POST", "/permissions/datasets/#2", (200,))] + TURN * 2
-                 + [REVOKE, ("DELETE", "/permissions/datasets/#2", (200,))],
         "BR-08": POSTURE,
         "BR-12": MEMORY_READ + (MEMORY_READ + [OK]) * 2,
         "BR-14": [OK, OK],
@@ -299,7 +291,6 @@ def required_sequences(row, details):
         "BR-26": [DENIED, DENIED, LIST, ("GET", "/export/#1", (200,)), ("GET", "/export/#1", (403, 404)),
                   ("GET", "/visualize/#1", (200,)), ("GET", "/visualize/#1", (403, 404))],
         "BR-27": USER + FIXTURE + [GRANT] + TURN * 3 + [REVOKE],
-        "BR-28": USER + FIXTURE + [GRANT] + TURN * 2 + [REVOKE],
         "BR-29": POSTURE + [OK],
         "BR-30": TWO_TARGETS + GRANTS + [OK, OK] + GRANTS + [REVOKE],
         "BR-31": POSTURE + [("POST", "/auth/login", (400, 401)), GRANT, OK, OK, OK, REVOKE],

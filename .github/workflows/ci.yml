@@ -104,8 +104,8 @@ jobs:
     needs: scope
     # A missing matrix skips these jobs and fails the aggregate unless scope opted out.
     if: ${{ !cancelled() && needs.scope.outputs.integration_matrix != '' }}
-    # Owner 2026-11-21: run both Temporal shards on Sengi.
-    runs-on: ${{ matrix.kind == 'temporal' && 'sengi-basic-4-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2604' }}
+    # Owner 2026-11-21: all integration shards on Blacksmith (Sengi queueing was too slow).
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 20
     permissions:
       actions: read

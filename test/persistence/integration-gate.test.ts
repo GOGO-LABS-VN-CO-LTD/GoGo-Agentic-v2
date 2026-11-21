@@ -65,7 +65,7 @@ void test('CI requires every direct case in each named Temporal suite', async t 
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
   const matrix = workflow.split('\n  integration-suite:\n')[1]?.split('\n  integration:\n')[0];
   assert.ok(matrix);
-  assert.ok(matrix.includes("runs-on: ${{ matrix.kind == 'temporal' && 'sengi-basic-4-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2604' }}"));
+  assert.ok(matrix.includes('runs-on: blacksmith-4vcpu-ubuntu-2604'));
   const heading = '      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})\n        id: temporal-gate\n';
   const step = matrix.split(heading)[1]?.split('\n      - name:')[0];
   assert.ok(step, 'expected Temporal gate step');

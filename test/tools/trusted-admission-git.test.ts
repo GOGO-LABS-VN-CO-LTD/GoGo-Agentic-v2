@@ -6,6 +6,7 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { hash, policyPath } from '../../tools/trusted-admission/contract.ts';
+import { requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
 import { inspect, parseTree, verifiedChanges } from '../../tools/trusted-admission/inspect.ts';
 
 const root = resolve(import.meta.dirname, '../..');
@@ -238,4 +239,29 @@ void test('inspect CLI emits JSON for a local Git repository and exits nonzero o
   const invalid = spawnSync(process.execPath, [...args, 'develop'], { cwd: root, encoding: 'utf8' });
   assert.equal(invalid.status, 1);
   assert.equal(invalid.stdout, '');
+});
+
+void test('S2 DoD 1 rejects forged scope=false in candidate workflow YAML', t => {
+  const { dir, write, snapshot } = newRepo(t);
+  const base = snapshot('Base');
+  write('.github/workflows/ci.yml', 'jobs:\n  scope:\n    outputs:\n      v2: "false"\n      integration: "false"\n');
+  write('src/runtime.ts', 'export const runtime = true;\n');
+  const candidate = snapshot('Candidate workflow claims to skip all suites', base);
+  const inspected = inspect(dir, 'develop', base, candidate, base);
+  assert.equal(inspected.evaluation.scope, 'full');
+  assert.equal(inspected.policy.roster.length, 6);
+  assert.throws(() => requireUnchangedPolicy(inspected.evaluation), /policy changed/);
+});
+
+void test('S2 DoD 4 rejects the candidate roster and a substituted protected policy', t => {
+  const { dir, write, snapshot } = newRepo(t);
+  const base = snapshot('Base');
+  const inactive = inspect(dir, 'develop', base, base, base);
+  write(policyPath, JSON.stringify({ ...inactive.policy, roster: inactive.policy.roster.slice(0, 2) }));
+  const candidate = snapshot('Candidate removes four shards', base);
+  const changed = inspect(dir, 'develop', base, candidate, base);
+  assert.equal(changed.policy.roster.length, 6);
+  assert.throws(() => requireUnchangedPolicy(changed.evaluation), /policy changed/);
+  const substituted = inspect(dir, 'develop', base, base, candidate);
+  assert.throws(() => requireUnchangedPolicy(substituted.evaluation), /differs from protected develop/);
 });

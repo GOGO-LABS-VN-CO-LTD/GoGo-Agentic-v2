@@ -55,10 +55,10 @@ export const requestManifestSchema = z.strictObject({
   controller: attempt,
   nonce: digest,
 });
-const observation = z.discriminatedUnion('kind', [
+export const observationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('check'), script, checkPassed: z.boolean(), buildPassed: z.boolean() }),
   z.strictObject({
-    kind: z.literal('tap'), script, title: label, suiteCount: count, suitePassed: z.boolean(),
+    kind: z.literal('tap'), script, title: label, minimum: id.optional(), suiteCount: count, suitePassed: z.boolean(),
     tests: count, directPassed: count, failed: count, skipped: count, todo: count,
     requiredCase: label.optional(),
   }),
@@ -66,7 +66,7 @@ const observation = z.discriminatedUnion('kind', [
 const proof = attempt.extend({
   slot, jobId: id, gateStep: id, gateVersion: id, inputDigest: digest,
   measuredSha: sha, executed: z.boolean(), exitCode: count, gateConclusion: label,
-  observation,
+  observation: observationSchema,
 });
 export const resultManifestSchema = z.strictObject({
   schemaVersion: z.literal(schemaVersion),
@@ -74,6 +74,7 @@ export const resultManifestSchema = z.strictObject({
   nonce: digest,
   executor: attempt,
   proofs: z.array(proof).max(256),
+  coordinatorCheckRunIds: z.array(id).min(2).max(3).optional(),
 });
 
 const workflow = z.strictObject({

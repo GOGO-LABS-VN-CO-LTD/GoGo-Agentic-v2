@@ -1,0 +1,143 @@
+import { execFileSync } from 'node:child_process';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { z } from 'zod';
+import { digest } from './contract.ts';
+import type { Policy, RequestManifest, ResultManifest } from './contract.ts';
+import { gateInput, writeGateRecord } from './control.ts';
+import { fetchObjects, git } from './github.ts';
+import { requireObservation } from './verify.ts';
+
+type Gate = Policy['roster'][number];
+type Observation = ResultManifest['proofs'][number]['observation'];
+const maxTap = 8 * 1024 * 1024;
+
+export function observeSuite(gate: Gate, tap: string): Observation {
+  if (gate.kind === 'check') return { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true };
+  const lines = tap.split(/\r?\n/);
+  const summary = (field: string) => {
+    const matches = lines.flatMap(line => {
+      const match = new RegExp(`^# ${field} (\\d+)$`).exec(line);
+      return match ? [Number(match[1])] : [];
+    });
+    return z.number().int().nonnegative().parse(matches.length === 1 ? matches[0] : undefined);
+  };
+  const unescape = (entry: string) => entry.replaceAll('\\#', '#');
+  let suiteCount = 0;
+  let suitePassed = false;
+  let inside = false;
+  let directPassed = 0;
+  let requiredCase: string | undefined;
+  for (const line of lines) {
+    if (`# Subtest: ${gate.title}` === unescape(line)) {
+      suiteCount++;
+      inside = true;
+      continue;
+    }
+    if (!inside) continue;
+    if (/^(?:ok|not ok) \d+ - /.test(line)) {
+      suitePassed = unescape(line.replace(/^ok \d+ - /, '')) === gate.title;
+      inside = false;
+    }
+    const name = /^    ok \d+ - (.+)$/.exec(line)?.[1];
+    if (name && !/ # (?:SKIP|TODO)(?: |$)/i.test(name)) {
+      directPassed++;
+      if (unescape(name) === gate.requiredCase) requiredCase = gate.requiredCase;
+    }
+    if (/^    (?:not ok \d+ - |ok \d+ - .* # (?:SKIP|TODO)(?: |$))/i.test(line)) {
+      throw new Error('Named suite has a failed, skipped, or incomplete direct case');
+    }
+  }
+  return { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount, suitePassed,
+    tests: summary('tests'), directPassed, failed: summary('fail'), skipped: summary('skipped'), todo: summary('todo'),
+    ...(requiredCase ? { requiredCase } : {}) };
+}
+
+export function guestResult(head: string, gate: Gate, status: string, tap: string): Observation {
+  if (status !== `admission-v1 ${head} 0\n` && status !== `admission-v1 ${head} 0\r\n`) {
+    throw new Error('Guest supervisor did not confirm successful execution at the requested SHA');
+  }
+  const observation = observeSuite(gate, tap);
+  requireObservation(observation, gate);
+  return observation;
+}
+
+export function requireGuestImage(pin: unknown) {
+  if (pin === null) throw new Error('Admission guest image is awaiting an approved pin on develop');
+  return z.strictObject({ url: z.url({ protocol: /^https$/ }).refine(value => {
+    const url = new URL(value);
+    return !url.username && !url.password;
+  }), sha256: digest }).parse(pin);
+}
+
+function boundedText(file: string, limit: number) {
+  if (statSync(file).size > limit) throw new Error('Guest data exceeded the receipt limit');
+  return readFileSync(file, 'utf8');
+}
+
+function executeGuest(request: RequestManifest, gate: Gate) {
+  const pin: unknown = JSON.parse(readFileSync(new URL('./guest-image.json', import.meta.url), 'utf8'));
+  const image = requireGuestImage(pin);
+  const directory = mkdtempSync(join(tmpdir(), 'admission-guest-'));
+  const runHost = (tool: string, args: string[], timeout = 180_000) => execFileSync(tool, args, {
+    cwd: directory, env: { PATH: process.env.PATH, HOME: directory }, timeout,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  try {
+    const objects = join(directory, 'objects');
+    const seed = join(directory, 'seed');
+    mkdirSync(objects);
+    mkdirSync(seed);
+    fetchObjects(objects, request.binding.pullRequest, true);
+    const measuredSha = git(objects, ['rev-parse', 'refs/admission/candidate']).toString().trim();
+    if (measuredSha !== request.binding.candidateSha) throw new Error('Candidate SHA changed before execution');
+    const pack = git(objects, ['pack-objects', '--stdout', '--revs'], { input: `${measuredSha}\n`, maxBuffer: 64 * 1024 * 1024 });
+    writeFileSync(join(seed, 'candidate.pack'), pack);
+    writeFileSync(join(seed, 'head'), `${measuredSha}\n`);
+    writeFileSync(join(seed, 'command'), `${gate.script}\n`);
+    copyFileSync(new URL('./guest.sh', import.meta.url), join(seed, 'guest.sh'));
+    // Only the seed is attached. No host filesystem, command files, socket, credentials or NIC.
+    runHost('xorriso', ['-as', 'mkisofs', '-quiet', '-r', '-J', '-V', 'ADMISSION', '-o', 'seed.iso', seed]);
+    runHost('curl', ['--fail', '--silent', '--show-error', '--proto', '=https', '--max-filesize', '4294967296',
+      '--output', 'guest.qcow2', '--url', image.url]);
+    if (runHost('sha256sum', ['guest.qcow2']).toString().split(/\s/, 1)[0] !== image.sha256) {
+      throw new Error('Admission guest image digest mismatch');
+    }
+    const diskInfo = JSON.parse(runHost('qemu-img', ['info', '--output=json', 'guest.qcow2']).toString()) as
+      { format?: string; 'backing-filename'?: string; 'format-specific'?: { data?: { 'data-file'?: string } } };
+    if (diskInfo.format !== 'qcow2' || diskInfo['backing-filename'] || diskInfo['format-specific']?.data?.['data-file']) {
+      throw new Error('Guest image must be self-contained');
+    }
+    chmodSync(join(directory, 'guest.qcow2'), 0o400);
+    runHost('qemu-system-x86_64', [
+      '-nodefaults', '-no-user-config', '-machine', 'q35,accel=kvm', '-cpu', 'host', '-m', '6G', '-smp', '2',
+      '-display', 'none', '-monitor', 'none', '-nic', 'none', '-no-reboot', '-snapshot',
+      '-sandbox', 'on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny',
+      '-drive', 'file=guest.qcow2,if=virtio,format=qcow2', '-cdrom', 'seed.iso',
+      '-serial', 'null', '-serial', 'file:status', '-serial', 'file:tap',
+    ], 20 * 60_000);
+    return { measuredSha, observation: guestResult(measuredSha, gate,
+      boundedText(join(directory, 'status'), 512), boundedText(join(directory, 'tap'), maxTap)) };
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+if (import.meta.main) {
+  try {
+    const { request, slot, record } = gateInput();
+    const destination = resolve(z.string().min(1).parse(process.argv[2]));
+    if (slot === 'none') writeGateRecord(destination, { ...record, measuredSha: null, observation: null });
+    else {
+      const gate = request.roster.find(entry => entry.slot === slot);
+      if (!gate) throw new Error('Slot is missing from protected roster');
+      writeGateRecord(destination, { ...record, ...executeGuest(request, gate) });
+    }
+  } catch (error) {
+    // Never replay untrusted serial output or a subprocess error containing arguments.
+    const message = error instanceof Error && !('stderr' in error) ? error.message : 'Admission guest host command failed';
+    console.error('Admission error:', message.replace(/[\r\n]/g, ' ').slice(0, 512));
+    process.exitCode = 1;
+  }
+}

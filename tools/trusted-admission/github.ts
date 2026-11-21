@@ -1,0 +1,153 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { z } from 'zod';
+import { hash, sha } from './contract.ts';
+import type { Evidence } from './contract.ts';
+
+export const numericId = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+const repositoryId = z.object({ id: numericId });
+export const runSchema = z.object({
+  id: numericId, run_attempt: numericId, workflow_id: numericId, path: z.string(),
+  event: z.string(), status: z.string(), conclusion: z.string().nullable(), head_sha: sha,
+  repository: repositoryId, head_repository: repositoryId,
+});
+export const stepSchema = z.object({
+  number: numericId, status: z.string(), conclusion: z.string().nullable(),
+});
+export const jobSchema = z.object({
+  id: numericId, run_id: numericId, run_attempt: numericId.optional(), head_sha: sha,
+  check_run_url: z.string(), status: z.string(), conclusion: z.string().nullable(),
+  steps: z.array(stepSchema),
+});
+export type Run = z.infer<typeof runSchema>;
+export type Job = z.infer<typeof jobSchema>;
+
+const manifestLimit = 1024 * 1024;
+const artifactSchema = z.object({
+  id: numericId, name: z.string(), expired: z.boolean(), size_in_bytes: numericId,
+  digest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  workflow_run: z.object({ id: numericId, repository_id: numericId, head_sha: sha }),
+});
+
+export function repositoryContext() {
+  const repository = z.string().regex(/^[\w.-]+\/[\w.-]+$/).parse(process.env.GITHUB_REPOSITORY);
+  const api = z.literal('https://api.github.com').parse(process.env.GITHUB_API_URL);
+  const id = numericId.parse(Number(process.env.GITHUB_REPOSITORY_ID));
+  return { repository, api, id };
+}
+
+async function boundedBody(response: Response, limit: number): Promise<Buffer> {
+  if (!response.body) throw new Error('Missing artifact download body');
+  const reader = response.body.getReader();
+  let length = 0;
+  const chunks: Uint8Array[] = [];
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      length += value.length;
+      if (length > limit) throw new Error('Artifact download is too large');
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel();
+  }
+  return Buffer.concat(chunks);
+}
+
+export class GitHub {
+  readonly context = repositoryContext();
+  private readonly token = z.string().min(1).parse(process.env.GH_TOKEN);
+
+  private async fetch(path: string, redirect: RequestRedirect = 'error') {
+    return fetch(`${this.context.api}/repos/${this.context.repository}${path ? `/${path}` : ''}`, {
+      redirect, signal: AbortSignal.timeout(30_000),
+      headers: { authorization: `Bearer ${this.token}`, accept: 'application/vnd.github+json',
+        'x-github-api-version': '2022-11-28' },
+    });
+  }
+
+  async json(path: string): Promise<unknown> {
+    const response = await this.fetch(path);
+    if (!response.ok) throw new Error(`GitHub metadata request failed (${response.status})`);
+    return response.json();
+  }
+
+  async run(id: number) {
+    return runSchema.parse(await this.json(`actions/runs/${id}`));
+  }
+
+  async jobs(run: Run): Promise<Job[]> {
+    const jobs: Job[] = [];
+    let total: number | undefined;
+    for (let page = 1; page <= 3; page++) {
+      const result = z.object({ total_count: z.number().int().nonnegative().max(300), jobs: z.array(jobSchema).max(100) })
+        .parse(await this.json(`actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100&page=${page}`));
+      total ??= result.total_count;
+      if (result.total_count !== total || result.jobs.length !== Math.min(100, total - jobs.length)) {
+        throw new Error('Incomplete or inconsistent Jobs API pagination');
+      }
+      jobs.push(...result.jobs);
+      if (jobs.length === total) return jobs;
+    }
+    throw new Error('Too many executor jobs');
+  }
+
+  async artifact(run: Run, name: string): Promise<Evidence['request']> {
+    const listing = z.object({ total_count: z.number().int().nonnegative(), artifacts: z.array(artifactSchema) })
+      .parse(await this.json(`actions/runs/${run.id}/artifacts?name=${encodeURIComponent(name)}&per_page=100`));
+    const entry = listing.artifacts[0];
+    if (listing.total_count !== 1 || listing.artifacts.length !== 1 || !entry || entry.name !== name ||
+        entry.expired || entry.workflow_run.id !== run.id || entry.workflow_run.repository_id !== this.context.id ||
+        entry.workflow_run.head_sha !== run.head_sha || entry.size_in_bytes > manifestLimit) {
+      throw new Error('Missing, ambiguous or foreign run artifact');
+    }
+    const redirect = await this.fetch(`actions/artifacts/${entry.id}/zip`, 'manual');
+    const location = new URL(redirect.headers.get('location') ?? '');
+    if (redirect.status !== 302 || location.protocol !== 'https:' || location.username || location.password) {
+      throw new Error('Invalid artifact download redirect');
+    }
+    // The signed storage URL is single-use here and never receives the job token.
+    const download = await fetch(location, { redirect: 'error', signal: AbortSignal.timeout(30_000) });
+    if (!download.ok) throw new Error('Artifact download failed');
+    const bytes = await boundedBody(download, manifestLimit);
+    if (`sha256:${hash(bytes)}` !== entry.digest) throw new Error('GitHub artifact digest mismatch');
+    const scratch = mkdtempSync(join(tmpdir(), 'admission-artifact-'));
+    try {
+      const archive = join(scratch, 'artifact.zip');
+      writeFileSync(archive, bytes);
+      const unzip = (args: string[]) => execFileSync('unzip', args, {
+        maxBuffer: manifestLimit, timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      if (unzip(['-Z1', archive]).toString() !== 'manifest.json\n') throw new Error('Unexpected artifact entry');
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(unzip(['-p', archive, 'manifest.json']));
+      return { artifact: { runId: run.id, attempt: run.run_attempt, artifactId: entry.id, contentDigest: hash(text) }, text };
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  }
+}
+
+export function git(directory: string, args: string[], { authenticate = false, maxBuffer = 1024 * 1024, input }: { authenticate?: boolean; maxBuffer?: number; input?: string } = {}) {
+  const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: '/nonexistent', GIT_CONFIG_NOSYSTEM: '1',
+    GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0' };
+  if (authenticate) {
+    const token = z.string().min(1).parse(process.env.GH_TOKEN);
+    env.GIT_CONFIG_COUNT = '1';
+    env.GIT_CONFIG_KEY_0 = 'http.https://github.com/.extraheader';
+    env.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}`;
+  }
+  return execFileSync('git', args, { cwd: directory, env, maxBuffer, ...(input === undefined ? {} : { input }), timeout: 180_000,
+    stdio: ['pipe', 'pipe', 'pipe'] });
+}
+
+export function fetchObjects(directory: string, pr: number, shallow = false) {
+  const { repository } = repositoryContext();
+  git(directory, ['init', '--bare', '--template=']);
+  git(directory, ['-c', 'fetch.fsckObjects=true', '-c', 'http.followRedirects=false', 'fetch', '--no-tags', '--no-recurse-submodules',
+    '--no-write-fetch-head', ...(shallow ? ['--depth=1'] : []),
+    `https://github.com/${repository}.git`, '+refs/heads/develop:refs/admission/develop',
+    `+refs/pull/${numericId.parse(pr)}/head:refs/admission/candidate`], { authenticate: true });
+}

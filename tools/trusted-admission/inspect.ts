@@ -85,12 +85,12 @@ export function verifiedChanges(bytes: Buffer, base: Tree, head: Tree): Change[]
 }
 
 function isPolicyPath(path: string): boolean {
-  return /^(?:\.github|deploy|tools|docs\/(?:inputs|parity)|test\/(?:brain-real|fixtures|integration|temporal|tools)|src\/launcher)\//.test(path) ||
+  // Protect every test oracle, including the fixtures imported by the Temporal Brain shard.
+  return /^(?:\.github|deploy|tools|docs\/(?:inputs|parity)|test|src\/launcher)\//.test(path) ||
+    /(?:^|\/)\.(?:gitattributes|gitmodules|npmrc)$/.test(path) ||
     /^(?:docs\/)?CODEOWNERS$/.test(path) ||
     /^docs\/(?:ac-register\.(?:json|md)|v1-delta-register\.md)$/.test(path) ||
-    /^(?:package(?:-lock)?\.json|\.nvmrc|\.dockerignore|eslint\.config\.ts|test\/(?:guards\.test|contracts\/fixtures|reasoning\/(?:codex-sample|stub-agent))\.ts)$/.test(path) ||
-    // test/temporal/brain.test.ts imports these oracles through the Activity and reasoning fixtures.
-    /^test\/brain\/(?:activity-fixture|reasoning-harness|scripted)\.ts$/.test(path) ||
+    /^(?:package(?:-lock)?\.json|\.nvmrc|\.dockerignore|eslint\.config\.ts)$/.test(path) ||
     /(?:^|\/)(?:tsconfig[^/]*\.json|Dockerfile(?:\.[^/]+)?|[^/]+\.Dockerfile(?:\.dockerignore)?)$/i.test(path);
 }
 

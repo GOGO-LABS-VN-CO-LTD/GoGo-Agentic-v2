@@ -1,9 +1,10 @@
+import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import pg from 'pg';
-import { ConnectionBroker, migrations, postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
+import { ConnectionBroker, migrations, recovery014Migrations, postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
 import type { Connection, ConnectionPool } from '../../src/persistence/postgres.ts';
 import { FileDenialJournal, genesis, Recovery } from '../../src/persistence/journal.ts';
 import type { Denial } from '../../src/persistence/journal.ts';
@@ -24,6 +25,14 @@ void test('G3 migrations follow the launcher and Goal recovery migrations', asyn
   for (const name of expected) {
     assert.ok((await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8')).trim());
   }
+});
+
+void test('V2-014 recovery is a strict forward-only extension of the normal migrations', async () => {
+  assert.equal(migrations.at(-1), '0026_policy.sql');
+  assert.deepEqual(recovery014Migrations, [...migrations, '0027_policy_recovery.sql']);
+  const recovery = await readFile(new URL('../../migrations/0027_policy_recovery.sql', import.meta.url), 'utf8');
+  assert.equal(recovery.trim().split(';').filter(Boolean).length, 1);
+  assert.match(recovery, /^REVOKE EXECUTE ON FUNCTION[\s\S]*FROM PUBLIC, v2_policy, v2_app, v2_runtime_admin, v2_provision, v2_recovery;\s*$/);
 });
 
 void test('0009 keeps the migration role and brackets the policy function ownership transfers', async () => {
@@ -143,19 +152,27 @@ for (const cause of ['deadline', 'disconnect'] as const) {
 
 void test('BrokerUsesOnlyVerifiedBindingsAndTransactionLocalSettings', async () => {
   const { calls, releases, pool } = instrumentPool();
-  const broker = new ConnectionBroker(pool, { head() { return Promise.resolve(genesis); } });
+  const rolePolicy = RolePolicySchema.parse({ version: 1, policyId: 'role-policy-1', operations: OPERATION_REGISTRY });
+  const deployment = { environmentId: 'dev', rolePolicy };
+  const broker = new ConnectionBroker(pool, { head() { return Promise.resolve(genesis); } }, false, deployment);
   const owner = authenticate('owner');
   await assert.rejects(broker.run({ ...owner }, { purpose: 'review', action: 'read' }, () => assert.fail('forged context reached SQL')), /invalid_or_stale_scope/);
   assert.equal(calls.length, 0);
   assert.equal(await broker.run(owner, { purpose: 'review', action: 'export' }, () => Promise.resolve(17)), 17);
   assert.equal(calls[0]?.statement, 'BEGIN');
   assert.deepEqual(calls[1]?.parameters, ['0', genesis.hash]);
-  assert.equal(calls[2]?.statement.match(/set_config\([^)]*, true\)/g)?.length, 13);
+  assert.equal(calls[2]?.statement.match(/set_config\([^)]*, true\)/g)?.length, 16);
   assert.deepEqual(calls[2]?.parameters.slice(0, 8),
     [owner.principal.subject.actorId, owner.principal.subject.principalId, 'organization',
       gogo.organizationId, gogo.workspaceId, gogo.productId, 'review', 'export']);
+  assert.deepEqual(calls[2]?.parameters.slice(13), ['dev', rolePolicyDigest(rolePolicy), owner.channel]);
   assert.equal(calls[3]?.statement, 'COMMIT');
-  assert.deepEqual(releases, [false]);
+  const order = { lineage: '5fc65669-dc09-4abe-9c62-e4f39bf9f599', sequence: 5, token: genesis.hash };
+  await broker.run(owner, { purpose: 'command', action: 'read', order }, () => Promise.resolve());
+  assert.match(calls[7]?.statement ?? '', /v2.order_lineage.*v2.order_sequence[\s\S]*v2.order_token/);
+  assert.deepEqual(calls[7]?.parameters, [order.lineage, '5', order.token]);
+  assert.equal(calls[8]?.statement, 'COMMIT');
+  assert.deepEqual(releases, [false, false]);
   assert.notEqual(scopeKey(gogo), scopeKey(personal));
 });
 

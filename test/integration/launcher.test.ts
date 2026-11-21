@@ -1,3 +1,4 @@
+import { fixtureBroker } from './pg-fixture.ts';
 import { codexSample } from '../reasoning/codex-sample.ts';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -11,7 +12,7 @@ import { NativeConnection } from '@temporalio/worker';
 import { EvidenceRefSchema } from '../../src/contracts/scope.ts';
 import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import { workflowKey } from '../../src/persistence/commands.ts';
-import { ConnectionBroker, postgresPool, withConnection } from '../../src/persistence/postgres.ts';
+import { postgresPool, withConnection } from '../../src/persistence/postgres.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { createGoalWorker } from '../../src/temporal/worker.ts';
@@ -92,7 +93,7 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
     await withTopology(async topology => {
       const pool = postgresPool(topology.app, 5);
       try {
-        const broker = new ConnectionBroker(pool, { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) });
+        const broker = fixtureBroker(pool, { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) });
         const bindings = await seedReasoningScope(topology.admin, gogo);
         const fixture = await reasoningFixture(topology.admin, broker, bindings, 'g2-composed');
         await openWindow(topology.admin, gogo, fixture.window);

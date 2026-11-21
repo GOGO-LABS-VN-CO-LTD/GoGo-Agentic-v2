@@ -4,6 +4,8 @@ import type { ReasoningMigrationKeys } from '../reasoning/migrate.ts';
 import { z } from 'zod';
 import { sha256 } from '../contracts/digests.ts';
 import { requireContext } from '../contracts/identity.ts';
+import { rolePolicyDigest, RolePolicySchema } from '../contracts/policy.ts';
+import type { RolePolicy } from '../contracts/policy.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, id, ScopeSchema } from '../contracts/scope.ts';
 import type { Scope } from '../contracts/scope.ts';
@@ -153,31 +155,58 @@ export interface DenialAuthority {
   head(): Promise<JournalHead>;
 }
 
-export class ConnectionBroker {
-  constructor(private readonly pool: ConnectionPool, private readonly denials: DenialAuthority,
-    private readonly assumeAppRole = false) {}
+export type DeploymentPolicy = { environmentId: string; rolePolicy: RolePolicy };
+type BrokerRequest = { purpose: string; action: 'read' | 'export'; order?: { lineage: string; sequence: number; token: string } };
 
-  async run<T>(context: TenantContext, request: { purpose: string; action: 'read' | 'export' }, work: (sql: Sql) => Promise<T>): Promise<T> {
+type DeploymentBinding = { environmentId: string; policyDigest: string };
+
+// Call only in a transaction. Mutators bind here and take their own exclusive gate lock in SQL.
+export async function bindTenantSettings(sql: Sql, context: TenantContext, request: BrokerRequest,
+  head: JournalHead, deployment?: DeploymentBinding): Promise<void> {
+  const { principal, scopeEpoch, sessionId } = context;
+  requireContext(context, principal.scope, scopeEpoch);
+  const purpose = id.parse(request.purpose);
+  const action = z.enum(['read', 'export']).parse(request.action);
+  const [kind, root, workspace, product] = scopeParts(principal.scope);
+  await sql.query(`SELECT set_config('v2.actor', $1, true), set_config('v2.principal', $2, true),
+    set_config('v2.root_kind', $3, true), set_config('v2.root_id', $4, true),
+    set_config('v2.workspace', $5, true), set_config('v2.product', $6, true),
+    set_config('v2.purpose', $7, true), set_config('v2.action', $8, true), set_config('v2.epoch', $9, true),
+    set_config('v2.role', $10, true), set_config('v2.watermark', $11, true), set_config('v2.head', $12, true),
+    set_config('v2.session', $13, true), set_config('v2.environment', $14, true),
+    set_config('v2.policy', $15, true), set_config('v2.channel', $16, true)`, [
+    principal.subject.actorId, principal.subject.principalId, kind, root, workspace, product, purpose, action,
+    String(scopeEpoch), principal.role, String(head.sequence), head.hash, sessionId,
+    deployment?.environmentId ?? '', deployment?.policyDigest ?? '', context.channel,
+  ]);
+  if (request.order) {
+    const { lineage, sequence, token } = request.order;
+    await sql.query(`SELECT set_config('v2.order_lineage', $1, true), set_config('v2.order_sequence', $2, true),
+      set_config('v2.order_token', $3, true)`, [lineage, String(sequence), token]);
+  }
+}
+
+export class ConnectionBroker {
+  private readonly deployment: DeploymentBinding | undefined;
+
+  constructor(private readonly pool: ConnectionPool, private readonly denials: DenialAuthority,
+    private readonly assumeAppRole = false, deployment?: DeploymentPolicy) {
+    this.deployment = deployment && {
+      environmentId: id.parse(deployment.environmentId), policyDigest: rolePolicyDigest(RolePolicySchema.parse(deployment.rolePolicy)),
+    };
+  }
+
+  async run<T>(context: TenantContext, request: BrokerRequest, work: (sql: Sql) => Promise<T>): Promise<T> {
     if (!context?.principal) return deny('invalid_or_stale_scope');
-    const { principal, scopeEpoch, sessionId } = context;
-    requireContext(context, principal.scope, scopeEpoch);
-    const purpose = id.parse(request.purpose);
-    const action = z.enum(['read', 'export']).parse(request.action);
-    const [kind, root, workspace, product] = scopeParts(principal.scope);
+    requireContext(context, context.principal.scope, context.scopeEpoch);
+    id.parse(request.purpose);
+    z.enum(['read', 'export']).parse(request.action);
     return withConnection(this.pool, client => transaction(client, async sql => {
       if (this.assumeAppRole) await sql.query('SET LOCAL ROLE v2_app');
       const head = JournalHeadSchema.parse(await transactionIO(() => this.denials.head()));
       const gate = await sql.query('SELECT v2.lock_open_gate($1, $2) AS ready', [String(head.sequence), head.hash]);
       if (gate.rows[0]?.ready !== true) return deny('denial_authority_unavailable');
-      await sql.query(`SELECT set_config('v2.actor', $1, true), set_config('v2.principal', $2, true),
-        set_config('v2.root_kind', $3, true), set_config('v2.root_id', $4, true),
-        set_config('v2.workspace', $5, true), set_config('v2.product', $6, true),
-        set_config('v2.purpose', $7, true), set_config('v2.action', $8, true), set_config('v2.epoch', $9, true),
-        set_config('v2.role', $10, true), set_config('v2.watermark', $11, true), set_config('v2.head', $12, true),
-        set_config('v2.session', $13, true)`, [
-        principal.subject.actorId, principal.subject.principalId, kind, root, workspace, product, purpose, action,
-        String(scopeEpoch), principal.role, String(head.sequence), head.hash, sessionId,
-      ]);
+      await bindTenantSettings(sql, context, request, head, this.deployment);
       return work(sql);
     }));
   }
@@ -188,12 +217,14 @@ export const migrations = ['0001_identity.sql', '0002_brain.sql', '0003_control.
   '0011_reasoning_recovery.sql', '0012_launcher_failure.sql', '0013_workflow_retry.sql', '0014_exhausted_reasoning_claim.sql', '0015_goal_recovery.sql',
   '0016_candidate_bytes.sql', '0017_plan_critique.sql', '0018_planning_benchmark.sql', '0019_owner_review.sql',
   '0020_replan.sql', '0021_owner_review_repair.sql', '0022_critique_authority.sql', '0023_verified_reviews.sql',
-  '0024_critique_attest.sql', '0025_critique_attest_binding.sql'] as const;
+  '0024_critique_attest.sql', '0025_critique_attest_binding.sql', '0026_policy.sql'] as const;
+export const recovery014Migrations = [...migrations, '0027_policy_recovery.sql'] as const;
 
-export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys): Promise<void> {
+export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys, release?: 'recovery/014'): Promise<void> {
   // SQL files are a deployment artifact next to src or two directories above the emitted module.
   const directory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';
-  const scripts = await Promise.all(migrations.map(async name => ({
+  const registered = release === 'recovery/014' ? recovery014Migrations : migrations;
+  const scripts = await Promise.all(registered.map(async name => ({
     name, sql: await readFile(new URL(directory + name, import.meta.url), 'utf8'),
   })));
   await withConnection(pool, client => transaction(client, async sql => {

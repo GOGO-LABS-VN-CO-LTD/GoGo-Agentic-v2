@@ -1,7 +1,8 @@
+import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
-import { migrate, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
-import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
+import { ConnectionBroker, migrate, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import type { ConnectionPool, DenialAuthority, Sql } from '../../src/persistence/postgres.ts';
 import { allowsWorkflowDispatch } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import type { CheckWorkflowDispatch } from '../../src/persistence/effects.ts';
@@ -17,15 +18,33 @@ export const CONTAINER_QUOTA = { cpu: 1, memory: 1 } as const;
 
 const inspect = (pool: ConnectionPool, work: (sql: Sql) => Promise<unknown>) => withConnection(pool, work);
 
+export const fixtureDeployment = { environmentId: 'dev-fixture',
+  rolePolicy: RolePolicySchema.parse({ version: 1, policyId: 'role-policy-1', operations: OPERATION_REGISTRY }) };
+export const fixturePolicyDigest = rolePolicyDigest(fixtureDeployment.rolePolicy);
+
+export function fixtureBroker(pool: ConnectionPool, denials: DenialAuthority, assumeAppRole = false) {
+  return new ConnectionBroker(pool, denials, assumeAppRole, fixtureDeployment);
+}
+
+export async function seedDeployment(admin: ConnectionPool) {
+  await provision(admin, async sql => {
+    await sql.query('INSERT INTO v2.deployment (environment_id,policy_digest) VALUES ($1,$2)',
+      [fixtureDeployment.environmentId, fixturePolicyDigest]);
+  });
+}
+
 export async function bootstrap(admin: ConnectionPool) {
   await inspect(admin, sql => sql.query(`
     CREATE ROLE v2_owner NOLOGIN NOSUPERUSER NOBYPASSRLS;
     CREATE ROLE v2_policy NOLOGIN NOSUPERUSER NOBYPASSRLS;
     CREATE ROLE v2_provision NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_runtime_admin NOLOGIN NOSUPERUSER NOBYPASSRLS;
     CREATE ROLE v2_recovery NOLOGIN NOSUPERUSER NOBYPASSRLS;
     CREATE ROLE v2_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
     GRANT v2_policy,v2_recovery TO v2_owner;
     CREATE ROLE v2_app_fixture LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE v2_app PASSWORD 'v2-app-fixture';
+    CREATE ROLE v2_runtime_admin_fixture LOGIN NOSUPERUSER NOBYPASSRLS
+      IN ROLE v2_app,v2_runtime_admin PASSWORD 'v2-runtime_admin-fixture';
     CREATE ROLE v2_recovery_fixture LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE v2_recovery PASSWORD 'v2-recovery-fixture';
     GRANT CREATE ON DATABASE test TO v2_owner;
     GRANT CREATE ON SCHEMA public TO v2_owner;
@@ -33,6 +52,7 @@ export async function bootstrap(admin: ConnectionPool) {
   `));
   await migrate(admin);
   await migrate(admin);
+  await seedDeployment(admin);
 }
 
 export async function provision(admin: ConnectionPool, work: (sql: Sql) => Promise<void>) {

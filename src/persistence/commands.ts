@@ -501,7 +501,8 @@ export class Commands {
     const command = CommandSchema.parse(input);
     const proof = OrderedProofSchema.parse(claim);
     requireContext(context, command.path.scope, context.scopeEpoch);
-    return this.#commandBroker(context, command).run(context, { purpose: 'command', action: 'read' }, sql => this.#execute(sql, context, command, proof));
+    return this.#commandBroker(context, command).run(context, { purpose: 'command', action: 'read', order: proof },
+      sql => this.#execute(sql, context, command, proof));
   }
 
   recordReasoningNotice(context: TenantContext, path: GoalPath, fields: {
@@ -822,7 +823,7 @@ export class Commands {
             || !await transactionIO(() => verify(context, command.path, { question: request.data.questionRef,
               planDigest: command.planDigest, answer: command.answer }))) return deny('plan_question_answer_binding_mismatch');
         const body = { reviewId: command.reviewId, question: request.data.questionRef, planDigest: command.planDigest, answer: command.answer };
-        await sql.query('SET LOCAL ROLE v2_provision');
+        await sql.query('SET LOCAL ROLE v2_runtime_admin');
         await sql.query('INSERT INTO v2.owner_question_answers VALUES ($1,$2,$3,$4,$5,true)',
           [...keys, command.reviewId, head.sequence + 1, body]);
         await sql.query('SET LOCAL ROLE v2_app');

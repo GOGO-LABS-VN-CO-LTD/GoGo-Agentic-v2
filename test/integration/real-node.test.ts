@@ -27,7 +27,7 @@ import { launcherTool, reasoningApiReserveMicros, ROUTES } from '../../src/reaso
 import { LaunchArguments, parseTurn, ReasoningStore } from '../../src/reasoning/store.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import { Commands, goalKey, workflowKey } from '../../src/persistence/commands.ts';
-import { ConnectionBroker, postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
+import { postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
@@ -44,7 +44,7 @@ import { attestCritique } from '../../src/planning/critique-attestation.ts';
 import { critiqueEvidenceReader, critiqueState, PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
 import type { EvidenceRef } from '../../src/contracts/scope.ts';
 import type { Role } from '../../src/reasoning/routes.ts';
-import { provision, storeGrant } from './pg-fixture.ts';
+import { fixtureBroker, provision, storeGrant } from './pg-fixture.ts';
 import { assertReadmePreflight, branchFact, readinessFact } from './real-node-readme.ts';
 import { approvalPath as path, dependencies, environmentId, fields, goalFor, namespace,
   ownerContext, scanHistory, seedFixture, workerContext } from './temporal-fixture.ts';
@@ -236,7 +236,7 @@ void test('G3 verified author through real providers, critique, Owner approval a
         bindAnswer: (_context, _path, answer) => Promise.resolve(canonicalDigest(answer.answer) === canonicalDigest(input.ref)),
         resolveReplan: () => Promise.reject(new Error('real-node requires the original candidate')),
       });
-      const attest = new ConnectionBroker(topology.admin, { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) }, true);
+      const attest = fixtureBroker(topology.admin, { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) }, true);
       const critiqueLedger = new PostgresCritiqueLedger(broker, attest);
       const critic = new PlanCritic(critiqueLedger, collector, {
         run: () => assert.fail('expected fenced Temporal critique dispatch'),

@@ -5,11 +5,11 @@ import type { Goal, PlanVersion } from '../../src/contracts/domain.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
 import { Commands } from '../../src/persistence/commands.ts';
 import type { CommandAuthority } from '../../src/persistence/commands.ts';
-import { ConnectionBroker, scopeKey, scopeParts } from '../../src/persistence/postgres.ts';
+import { scopeKey, scopeParts } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { callback, decisionAuthority, epoch, evidence, gogo, hash, owner, ownerGrant, planAuthority, session, worker,
   organization, workspace, grantAuthority, planningMetadata } from '../contracts/fixtures.ts';
-import { provision, storeGrant } from './pg-fixture.ts';
+import { fixtureBroker, provision, storeGrant } from './pg-fixture.ts';
 
 export const environmentId = 'dev-temporal-fixture';
 export const namespace = 'gogo-v2-fixture';
@@ -50,7 +50,7 @@ export const fields = (path: GoalPath, key: string, expectedRevision: number) =>
 });
 
 export function dependencies(pool: ConnectionPool) {
-  const broker = new ConnectionBroker(pool, { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) });
+  const broker = fixtureBroker(pool, { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) });
   const authority: CommandAuthority = {
     resolvePlanDigests: (_context, path) => {
       const review = path.planId === fixturePlan.path.planId ? fixtureReviewFor(fixturePlan) : undefined;

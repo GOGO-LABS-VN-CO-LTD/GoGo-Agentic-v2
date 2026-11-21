@@ -51,6 +51,10 @@ function reportReceiptFailure(code: 'policy_receipt_unavailable', decisionId: st
   process.emitWarning(decisionId, { code });
 }
 
+// The deployment (environment + role-policy digest) whose broker authenticated a context. A context resolved by one
+// broker is refused by a broker of another deployment in the same process.
+const resolvedDeployment = new WeakMap<TenantContext, string>();
+
 export class PolicyDenied extends Error {
   constructor(readonly decisionId: string) {
     super('denied');
@@ -74,6 +78,12 @@ export class PrincipalBroker<Credential> {
   }
 
   get environmentId() { return this.#deployment.environmentId; }
+  get #deploymentKey() { return this.#deployment.environmentId + '|' + this.#deployment.policyDigest; }
+
+  #requireDeployment(context: TenantContext) {
+    const origin = resolvedDeployment.get(context);
+    if (origin !== undefined && origin !== this.#deploymentKey) deny('invalid_principal_binding');
+  }
   get policyDigest() { return this.#deployment.policyDigest; }
 
   async head(): Promise<JournalHead> {
@@ -101,20 +111,25 @@ export class PrincipalBroker<Credential> {
       const member = identityRow.safeParse(rows[0]);
       if (rows.length !== 1 || !member.success || member.data.scope_id !== scopeKey(scope)) return deny('invalid_principal_binding');
       const { actor_id: actorId, principal_id: principalId, role, epoch } = member.data;
-      return this.#mint({
+      const context = this.#mint({
         version: 1, authenticatedActorId: actorId, boundScope: scope, channel: identity.channel,
         sessionId: identity.sessionId, scopeEpoch: epoch, ...(identity.telegram && { telegram: identity.telegram }),
         selectedPrincipal: { version: 1, scope, role, subject: { actorId, principalId } },
       });
+      // The database fences the deployment on every later use (`v2.binding()`); this binds the context to it in process.
+      resolvedDeployment.set(context, this.#deploymentKey);
+      return context;
     }));
   }
 
   async bind(sql: Sql, context: TenantContext, request: Parameters<typeof bindTenantSettings>[2], head: JournalHead) {
+    this.#requireDeployment(context);
     await bindTenantSettings(sql, context, request, head, this.#deployment);
   }
 
   async join(sql: Sql, context: TenantContext, purpose: string, action: 'read' | 'export'): Promise<JournalHead> {
     requireTransaction(sql);
+    this.#requireDeployment(context);
     const bound = tenantBinding(sql);
     if (bound) {
       if (bound.context !== context || bound.request.purpose !== purpose || bound.request.action !== action
@@ -204,7 +219,9 @@ type PolicyChecks = {
 };
 
 export class PolicyGate {
-  readonly #issuer = createOperationAuthorizer(() => Promise.resolve(false));
+  // Only decisions this gate rechecked in SQL and recorded in the work transaction can be minted, once each.
+  readonly #recorded = new WeakSet<Readonly<PolicyDecision>>();
+  readonly #issuer = createOperationAuthorizer(decision => Promise.resolve(this.#recorded.delete(decision)));
   readonly requireAuthorizedOperation: ReturnType<typeof createOperationAuthorizer>['requireAuthorizedOperation'] =
     this.#issuer.requireAuthorizedOperation;
 
@@ -241,8 +258,22 @@ export class PolicyGate {
     requireContext(context, context.principal.scope, context.scopeEpoch);
     const request = PolicyRequestSchema.safeParse(input).data;
     const row = operations.get(operationName.safeParse(input).data?.operation ?? '');
-    const head = await this.principals.join(sql, context, request?.purpose ?? accessControl.purpose,
-      row?.privilege === 'export' ? 'export' : 'read');
+    const bound = tenantBinding(sql);
+    let head: JournalHead;
+    try {
+      head = await this.principals.join(sql, context, request?.purpose ?? accessControl.purpose,
+        row?.privilege === 'export' ? 'export' : 'read');
+    } catch (error) {
+      // The transaction is bound to another purpose, action or context of this deployment: record the refusal under
+      // the identity that owns the transaction, after the rollback, and deny like any other refusal.
+      if (!(error instanceof Error) || error.message !== 'policy_transaction_binding_mismatch' || !bound
+          || bound.deployment?.environmentId !== this.principals.environmentId
+          || bound.deployment.policyDigest !== this.principals.policyDigest) throw error;
+      const owner = bound.context;
+      const decision = refusal(decide(owner, input, undefined, binding), 'policy_transaction_binding_mismatch');
+      return rollbackWith(sql, new PolicyDenied(decision.decisionId), () => this.principals.recordDenial(owner, bound.head,
+        decision, request?.correlationId ?? randomUUID(), this.signal));
+    }
     const authority = await this.principals.authority(sql, context, head, row);
     const reject = (decision: PolicyDecision): never => rollbackWith(sql, new PolicyDenied(decision.decisionId),
       () => this.principals.recordDenial(context, head, decision, request?.correlationId ?? randomUUID(), this.signal));
@@ -253,9 +284,10 @@ export class PolicyGate {
       'current_owner_approval_required', 'workflow_order_required', 'stale_handoff_recipient'].includes(decision.code))) {
       if (row.grantSubject === 'caller' && request.grant) {
         const { grant, resource } = request;
-        const { rows } = await sql.query('SELECT body FROM v2.policy_caller_grants($1,$2,$3,$4,$5,$6,$7,$8)', [
+        // SQL derives action and privilege from the operation, so a caller cannot read grants under a weaker privilege.
+        const { rows } = await sql.query('SELECT body FROM v2.policy_caller_grants($1,$2,$3,$4,$5,$6,$7)', [
           scopeKey(resource.scope), grant.grantId, grant.revision, grant.revokeEpoch,
-          resource.kind, resource.resourceId, row.action, row.privilege,
+          resource.kind, resource.resourceId, row.operationId,
         ]);
         authority.grants.grants = rows.map(result => GrantSchema.parse(result.body));
         authority.grants.policyVersion = authority.grants.grants[0]?.policyVersion ?? authority.grants.policyVersion;
@@ -299,7 +331,9 @@ export class PolicyGate {
         return Promise.resolve();
       });
     }
-    return Object.freeze(decision);
+    const recorded = Object.freeze(decision);
+    this.#recorded.add(recorded);
+    return recorded;
   }
 }
 

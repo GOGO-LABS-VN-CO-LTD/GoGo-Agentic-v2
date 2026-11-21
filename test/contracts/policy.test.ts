@@ -695,3 +695,25 @@ await test('D-38 a legacy attempt binding names only the attempt', () => {
   assert.equal(decide(context, request, authority, { ...legacy, leaseId: 'lease-1' }).code, 'invalid_policy_authority');
   assert.equal(decide(context, request, authority, { kind: 'legacy_attempt' }).code, 'invalid_policy_authority');
 });
+
+await test('G4S3-F-01 holding an issuer does not mint a token for an allow decision its recheck refuses', async () => {
+  const { context, request, authority } = scenario('goal.create', goal);
+  const decision = decide(context, request, authority, { kind: 'read' });
+  assert.equal(decision.outcome, 'allow');
+  let work = 0;
+  const refusing = createOperationAuthorizer(() => Promise.resolve(false));
+  await assert.rejects(refusing.authorizeDecision('goal.create', decision, Date.now() + 30_000, () => {
+    work++;
+    return Promise.resolve();
+  }), /operation_not_authorized/, 'forged allow minted a token');
+  assert.equal(work, 0);
+  const vouched = new WeakSet([decision]);
+  const vouching = createOperationAuthorizer(candidate => Promise.resolve(vouched.has(candidate)));
+  const inspect: (token: unknown) => void = token => vouching.requireAuthorizedOperation(token, 'goal.create', goal, authority.epoch);
+  assert.equal(await vouching.authorizeDecision('goal.create', decision, Date.now() + 30_000, token => {
+    inspect(token);
+    return Promise.resolve('ran');
+  }), 'ran');
+  await assert.rejects(vouching.authorizeDecision('goal.create', { ...decision }, Date.now() + 30_000, () => Promise.resolve()),
+    /operation_not_authorized/);
+});

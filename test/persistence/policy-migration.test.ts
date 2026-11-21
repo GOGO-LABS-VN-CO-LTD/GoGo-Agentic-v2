@@ -90,3 +90,17 @@ await test('D-34 the parser sees a dropped or duplicated operation', () => {
     "WHEN operation IN ('agent.use', 'goal.read') THEN 'dispatch'")] as const);
   assert.equal(receiptOperations(duplicated).rows.filter(row => row.operation === 'goal.read').length, 2);
 });
+
+await test('G4S3-F-04 policy_operation pins action, privilege, kinds and shared read of every caller-grant operation', () => {
+  const files = migrationFiles();
+  const body = latestDefinition(files, 'policy_operation')?.body ?? assert.fail('policy_operation is not defined');
+  const sql = Array.from(body.matchAll(/\('([a-z_.-]+)', '([a-z_]+)', '([a-z_]+)', ARRAY\[([^\]]*)\], (true|false)\)/g),
+    match => [match[1], match[2], match[3], Array.from((match[4] ?? '').matchAll(/'([a-z_]+)'/g), kind => kind[1]), match[5] === 'true']);
+  const registry = OPERATION_REGISTRY.filter(row => row.grantSubject === 'caller')
+    .map(row => [row.operationId, row.action, row.privilege, [...row.resourceKinds], row.sharedRead]);
+  assert.deepEqual(sql, registry);
+  const callerGrants = latestDefinition(files, 'policy_caller_grants')?.body ?? '';
+  assert.match(callerGrants, /operation_id text\)/);
+  assert.match(callerGrants, /v2\.binding\(o\.privilege\)/);
+  assert.doesNotMatch(callerGrants, /\bprivilege text\b/);
+});

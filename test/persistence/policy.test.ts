@@ -4,13 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { sha256 } from '../../src/contracts/digests.ts';
+import { rolePolicyDigest } from '../../src/contracts/policy.ts';
 import type { PolicyRequest } from '../../src/contracts/policy.ts';
 import { FileDenialJournal, genesis, Recovery } from '../../src/persistence/journal.ts';
 import type { Denial } from '../../src/persistence/journal.ts';
 import { PolicyDenied, PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey } from '../../src/persistence/postgres.ts';
 import type { Connection, ConnectionPool } from '../../src/persistence/postgres.ts';
-import { fixtureDeployment, fixturePolicyDigest } from '../integration/pg-fixture.ts';
+import { fixtureDeployment } from '../integration/pg-fixture.ts';
 import { authenticate, gogo, productB } from '../contracts/fixtures.ts';
 
 const owner = authenticate('owner');
@@ -25,7 +26,9 @@ const grant = {
   policyVersion: 'fixture-grants', delegationAllowed: false,
 };
 
-function fixture(options: { active?: boolean; failAllow?: boolean; failDenial?: boolean; failJournal?: boolean; hasDeployment?: boolean } = {}) {
+function fixture(options: { active?: boolean; failAllow?: boolean; failDenial?: boolean; failJournal?: boolean; hasDeployment?: boolean;
+  deployment?: typeof fixtureDeployment } = {}) {
+  const deployment = options.deployment ?? fixtureDeployment;
   const calls: { statement: string; args: unknown[] }[] = [];
   let leased = false;
   const signals: string[] = [];
@@ -46,8 +49,9 @@ function fixture(options: { active?: boolean; failAllow?: boolean; failDenial?: 
           }
           if (statement.includes('v2.policy_facts')) rows.push({
             role: 'owner', active: options.active ?? true, epoch: owner.scopeEpoch, purposes: ['planning'],
-            privileges: ['command', 'goal_read'], environment_id: options.hasDeployment === false ? null : fixtureDeployment.environmentId,
-            policy_digest: options.hasDeployment === false ? null : fixturePolicyDigest, now: new Date('2026-11-21T00:00:00Z'),
+            privileges: ['command', 'goal_read'], environment_id: options.hasDeployment === false ? null : deployment.environmentId,
+            policy_digest: options.hasDeployment === false ? null : rolePolicyDigest(deployment.rolePolicy),
+            now: new Date('2026-11-21T00:00:00Z'),
           });
           if (statement.includes('v2.policy_caller_grants')) rows.push({ body: grant });
           if ((statement.includes('v2.record_policy_allow') && options.failAllow)
@@ -60,7 +64,7 @@ function fixture(options: { active?: boolean; failAllow?: boolean; failDenial?: 
   };
   const broker = new PrincipalBroker(pool, {
     head: () => options.failJournal ? Promise.reject(new Error('journal_unavailable')) : Promise.resolve(genesis),
-  }, fixtureDeployment, (credential: string) => Promise.resolve({ channel: 'cli', externalId: credential, sessionId: 'verified-session' }));
+  }, deployment, (credential: string) => Promise.resolve({ channel: 'cli', externalId: credential, sessionId: 'verified-session' }));
   return { pool, calls, broker, signals, gate: new PolicyGate(broker, code => signals.push(code)) };
 }
 
@@ -229,4 +233,44 @@ void test('I-REV-3 Recovery authorizes new work once and requires its durable re
   assert.equal(projection.length, 1);
   assert.equal(recoveryGate.is_open, true);
   assert.deepEqual(await journal.head(), { sequence: 1, hash: recoveryGate.head });
+});
+
+void test('G4S3-F-02 a context resolved by one deployment is refused by a broker of another deployment', async () => {
+  const a = fixture();
+  const context = await a.broker.resolve('operator-account', gogo);
+  // Deployment B is consistent in its own database, so only the context's origin can tell the two apart.
+  const b = fixture({ deployment: { ...fixtureDeployment, rolePolicy: { ...fixtureDeployment.rolePolicy, policyId: 'other-role-policy' } } });
+  const forbidden = () => assert.fail('broker B ran work for a context it never authenticated');
+  await assert.rejects(b.gate.authorize(context, request, binding, forbidden), /invalid_principal_binding/);
+  await assert.rejects(b.broker.transactions.run(context, { purpose: 'planning', action: 'read' }, sql =>
+    b.broker.bind(sql, context, { purpose: 'planning', action: 'read' }, genesis)), /invalid_principal_binding/);
+  // The resolving broker and a broker of the same deployment still accept it.
+  assert.equal(await a.gate.authorize(context, request, binding, () => Promise.resolve('ran')), 'ran');
+  const sameDeployment = new PolicyGate(new PrincipalBroker(a.pool, { head: () => Promise.resolve(genesis) }, fixtureDeployment,
+    () => assert.fail('not called')));
+  assert.equal(await sameDeployment.authorize(context, request, binding, () => Promise.resolve('ran')), 'ran');
+});
+
+void test('G4S3-F-05 a transaction bound to another purpose gets a recorded refusal under its own identity', async () => {
+  const f = fixture();
+  let caught: unknown;
+  const work = f.broker.transactions.run(owner, { purpose: 'reason', action: 'read' }, async sql => {
+    await sql.query('write business row');
+    await f.gate.authorizeIn(sql, owner, request, binding).catch((error: unknown) => { caught = error; });
+  });
+  await assert.rejects(work, PolicyDenied);
+  assert.ok(caught instanceof PolicyDenied, 'the caller receives PolicyDenied, not an internal error');
+  const deny = f.calls.findIndex(entry => entry.statement.includes('v2.record_policy_denial'));
+  assert.ok(deny > f.calls.findIndex(entry => entry.statement === 'ROLLBACK'), 'the refusal is written after the rollback');
+  assert.equal(f.calls[deny]?.args[2], 'policy_transaction_binding_mismatch');
+  assert.equal((f.calls[deny]?.args[0] as { decisionId: string }).decisionId, caught.decisionId);
+  assert.equal(f.calls.some(entry => entry.statement.includes('v2.record_policy_allow')), false);
+});
+
+void test('G4S3-F-04 PolicyGate names the operation, not a privilege, when it reads caller grants', async () => {
+  const f = fixture();
+  await f.gate.authorize(owner, request, binding, () => Promise.resolve());
+  const read = f.calls.find(entry => entry.statement.includes('v2.policy_caller_grants'));
+  assert.equal(read?.args.length, 7);
+  assert.equal(read?.args.at(-1), 'goal.create');
 });

@@ -295,6 +295,27 @@ export async function policyServiceCases(t: TestContext, f: Fixture) {
     assert.deepEqual(signals, ['policy_receipt_unavailable']);
   });
 
+  await t.test('G4S3-F-04 policy_caller_grants derives the privilege from the operation under v2_app', async () => {
+    const agent = { scope: gogo, kind: 'agent', resourceId: 'reviewer' } as const;
+    const read = (who: TenantContext, held: Grant, operation: string) => principals.transactions.run(who, reason, async sql =>
+      (await sql.query('SELECT body FROM v2.policy_caller_grants($1,$2,$3,$4,$5,$6,$7)', [scopeKey(gogo), held.grantId,
+        held.revision, held.revokeEpoch, agent.kind, agent.resourceId, operation])).rowCount);
+    await member('s3-agent-dispatcher', gogo, 'specialist', ['dispatch']);
+    await member('s3-goal-reader', gogo, 'employee', ['goal_read']);
+    const dispatcher = await principals.resolve('s3-agent-dispatcher', gogo);
+    const reader = await principals.resolve('s3-goal-reader', gogo);
+    const dispatcherGrant = direct('s3-agent-dispatcher-use', owner, dispatcher, agent, 'use');
+    const readerGrant = direct('s3-goal-reader-use', owner, reader, agent, 'use');
+    await provision(db, async sql => {
+      await storeGrant(sql, dispatcherGrant, owner);
+      await storeGrant(sql, readerGrant, owner);
+    });
+    assert.equal(await read(dispatcher, dispatcherGrant, 'agent.use'), 1, 'positive control: dispatch membership reads its grant');
+    assert.equal(await read(reader, readerGrant, 'agent.use'), 0, 'goal_read membership reads an agent.use grant');
+    assert.equal(await read(reader, readerGrant, 'goal.read'), 0, 'an operation of another action or kind reads the grant');
+    assert.equal(await read(dispatcher, dispatcherGrant, 'not.registered'), 0);
+  });
+
   await t.test('I-DLG-1/2 and I-REV-1 delegation attenuates the parent and revocation invalidates children', async () => {
     await member('s3-delegator', gogo, 'employee');
     const delegator = await principals.resolve('s3-delegator', gogo);
@@ -338,6 +359,14 @@ export async function policyServiceCases(t: TestContext, f: Fixture) {
     await proveRevoked('s3-read-after-revoke');
     assert.equal((await rows('SELECT revoke_epoch FROM v2.grant_epochs WHERE grant_id=$1', [parent.grantId]))[0]?.revoke_epoch, '1');
     assert.equal((await decisions('s3-read-before-revoke'))[0]?.outcome, 'allow', 'historical receipt survives revocation');
+    // G4S3-F-06 / I-RCPT-3: the Owner re-reads the historical receipts through its own tenant connection after the grant
+    // is revoked and the Goal is fenced. The S3 fixture has no plan; the plan-level material replan re-run is S4a's.
+    assert.equal((await rows(`UPDATE v2.goal_heads SET workflow_fenced=true WHERE scope_id=$1 AND goal_id=$2
+      RETURNING workflow_fenced`, [scopeKey(gogo), goalId]))[0]?.workflow_fenced, true);
+    const ownerReads = await principals.transactions.run(owner, planning, async sql => (await sql.query(`SELECT correlation_id,outcome
+      FROM v2.policy_decisions WHERE correlation_id IN ('s3-read-before-revoke','s3-commit') ORDER BY correlation_id`)).rows);
+    assert.deepEqual(ownerReads, [{ correlation_id: 's3-commit', outcome: 'allow' },
+      { correlation_id: 's3-read-before-revoke', outcome: 'allow' }], 'Owner tenant read of fenced historical receipts');
     const live = 'v2.live_grant(text,text,bigint,bigint,text,text,text,text,text,text,text,text,text,text,text,text)';
     await sqlMutant(db, live, source => source.replace(/AND NOT EXISTS \(SELECT 1 FROM v2\.denials d[\s\S]*?g\.grant_id\)\)/, ''),
       async () => {

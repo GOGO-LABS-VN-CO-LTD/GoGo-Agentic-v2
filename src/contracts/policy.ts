@@ -519,11 +519,20 @@ export function createOperationAuthorizer(recheck: (decision: Readonly<PolicyDec
     if (decision.outcome !== 'allow' || decision.operation !== operation
         || !Number.isSafeInteger(deadline) || deadline <= Date.now()
         || await recheck(Object.freeze(decision)) !== true) return deny('operation_not_authorized');
-    return authorizeDecision(operation, decision, deadline, work);
+    return mint(operation, decision, deadline, work);
   }
 
-  // The persistence gate has already run its SQL recheck and written the receipt in the work transaction.
+  // For a decision the persistence gate already rechecked in SQL and recorded. The issuer's own recheck must still
+  // vouch for it, so holding the issuer is not enough to mint a token for an arbitrary allow decision.
   async function authorizeDecision<Op extends OperationId, T>(
+    operation: Op, decision: Readonly<PolicyDecision>, deadline: number,
+    work: (token: AuthorizedOperation<Op>) => Promise<T>,
+  ): Promise<T> {
+    if (await recheck(decision) !== true) return deny('operation_not_authorized');
+    return mint(operation, decision, deadline, work);
+  }
+
+  async function mint<Op extends OperationId, T>(
     operation: Op, decision: Readonly<PolicyDecision>, deadline: number,
     work: (token: AuthorizedOperation<Op>) => Promise<T>,
   ): Promise<T> {

@@ -47,7 +47,7 @@ function turnFor(role: Role, input: ScopedEvidence, critiqueRequestDigest?: stri
 // The real reasoning Activity with a stub store: the Brain gate must run before
 // assembly, budget reservation and any model launch.
 export async function harness(t: TestContext, role: Role,
-  options: { critique?: boolean; stopAtAssembly?: boolean; text?: string } = {}) {
+  options: { critique?: boolean; stopAtAssembly?: boolean; text?: string; v1Reserved?: boolean } = {}) {
   const world = brainWorld(options.text);
   const outcomes: BrainTurnOutcome[] = [];
   const brain: BrainTurns = async (turn, signal) => {
@@ -114,7 +114,7 @@ export async function harness(t: TestContext, role: Role,
     resolvePlanDigests: () => { calls.planDigests++; return fail(); },
     recipient: () => { calls.recipients++; return fail(); }, notify: fail,
     requirements: () => Promise.resolve(requirements),
-    v1Permit: () => Promise.resolve(() => {}),
+    v1Permit: () => Promise.resolve(options.v1Reserved ? null : () => {}),
     apiTurn: () => { calls.apiTurn++; return fail(); },
     brain,
     critique: { critic: critic as unknown as PlanCritic, resolve: () => Promise.resolve({

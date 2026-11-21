@@ -131,7 +131,9 @@ export class PrincipalBroker<Credential> {
   }
 
   async authority(sql: Sql, context: TenantContext, head: JournalHead, registryRow?: Operation): Promise<PolicyAuthority> {
-    const { rows } = await sql.query('SELECT * FROM v2.policy_facts()');
+    // node-postgres decodes text[] but returns arrays of the v2.id domain as strings.
+    const { rows } = await sql.query(`SELECT role, active, epoch, purposes::text[] AS purposes,
+      privileges, environment_id, policy_digest, now FROM v2.policy_facts()`);
     const member = rows[0] && membershipRow.parse(rows[0]);
     const now = member?.now.toISOString() ?? '1970-01-01T00:00:00.000Z';
     return {

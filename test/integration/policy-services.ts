@@ -313,7 +313,8 @@ export async function policyServiceCases(t: TestContext, f: Fixture) {
         mutant: (source: string) => source.replace('child.action, ', '').replace('parent.action, parent.purpose, parent.approval_goal_id', 'parent.purpose, parent.approval_goal_id') },
       { name: 'resource', who: delegator, body: (label: string) => ({
         ...child(label), capability: { ...parent.capability, resource: { ...brain, resourceId: 'another-brain' } },
-      }), mutant: (source: string) => source.replace('child.resource_id, ', '').replace('parent.resource_id, parent.action', 'parent.action') },
+      }), mutant: (source: string) => source.replace('child.resource_id, ', '')
+        .replace(/parent\.resource_id,\s+(parent\.action, parent\.purpose, parent\.approval_goal_id)/, '$1') },
       { name: 'export', who: delegator, body: (label: string) => ({ ...child(label), capability: { ...parent.capability, exportAllowed: true } }),
         mutant: (source: string) => source.replace(' OR (child.export_allowed AND NOT parent.export_allowed)', '') },
       { name: 'expiry', who: delegator, body: (label: string) => ({ ...child(label), expiresAt: '2301-01-01T00:00:00.000Z' }),

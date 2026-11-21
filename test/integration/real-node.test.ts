@@ -395,7 +395,12 @@ void test('G3 verified author through real providers, critique, Owner approval a
             const reference = EvidenceRefSchema.parse(result.reference);
             const usage = UsageLedgerRecordSchema.parse(result.usage);
             assert.equal(usage.kind, 'settlement');
-            if (usage.outcome !== 'succeeded') t.diagnostic(JSON.stringify({ role, outcome: usage.outcome, failure: usage.failure ?? null }));
+            if (usage.outcome !== 'succeeded') {
+              const waited = await store.readCheckpoint(path, reference, t.signal).catch(() => null);
+              const outcome = waited?.outcome as { kind?: string; code?: string } | undefined;
+              t.diagnostic(JSON.stringify({ role, outcome: usage.outcome, failure: usage.failure ?? null,
+                checkpoint: outcome ? { kind: outcome.kind, code: outcome.code ?? null } : null }));
+            }
             assert.equal(usage.outcome, 'succeeded');
             assert.deepEqual(usage.served, modelFor(role));
             assert.deepEqual(providerVerifiedModel(usage), role === 'supervisor' ? null : modelFor(role));

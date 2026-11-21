@@ -75,13 +75,33 @@ void test('S2 host gate checks exact guest SHA, suite title, direct minimum and 
   assert.ok(launcher?.kind === 'tap' && brain?.kind === 'tap');
   const status = `admission-v1 ${sha} 0\n`;
   const summary = '# tests 2\n# fail 0\n# skipped 0\n# todo 0\n';
-  const tap = `# Subtest: ${launcher.title}\n    ok 1 - G2-02 combined Temporal to \\#43 to Docker launcher with stub credentials\nok 1 - ${launcher.title}\n${summary}`;
+  const tap = `# Subtest: ${launcher.title}\n    ok 1 - G2-02 combined Temporal to \\#43 to Docker launcher with stub credentials\n    1..1\nok 1 - ${launcher.title}\n${summary}`;
   assert.equal(guestResult(sha, launcher, status, tap).kind, 'tap');
   assert.throws(() => guestResult('c'.repeat(40), launcher, status, tap), /requested SHA/);
   assert.throws(() => guestResult(sha, brain, status, tap), /Suite observation/);
   assert.throws(() => guestResult(sha, launcher, status, tap.replace('G2-02', 'G2-03')), /Suite observation/);
-  assert.throws(() => guestResult(sha, launcher, status, tap.replace('    ok', '        ok')), /Suite observation/);
+  assert.throws(() => guestResult(sha, launcher, status, tap.replace('    ok', '        ok')), /Suite observation|suite plan/);
   assert.throws(() => guestResult(sha, launcher, status, tap.replace('# skipped 0', '# skipped 1')), /Suite observation/);
+});
+
+void test('TA2-F-03 counts only unique direct ordinals within the suite plan', () => {
+  const gate = { kind: 'tap', slot: 'integration-fixture', script: 'test:fixture:it', title: 'Fixture suite', minimum: 2 } as const;
+  const status = `admission-v1 ${sha} 0\n`;
+  const tap = [
+    '# Subtest: Fixture suite', '    # Subtest: first case', '        ok 1 - nested', '        1..1',
+    '    ok 1 - first case', '    ok 2 - second case', '    1..2', 'ok 1 - Fixture suite',
+    '# tests 4', '# fail 0', '# skipped 0', '# todo 0', '',
+  ].join('\n');
+  assert.equal(guestResult(sha, gate, status, tap).kind, 'tap');
+  for (const [name, malformed] of [
+    ['duplicate ordinal', tap.replace('ok 2 - second', 'ok 1 - second')],
+    ['ordinal outside the plan', tap.replace('ok 2 - second', 'ok 3 - second')],
+    ['missing direct case', tap.replace('    1..2', '    1..3')],
+    ['missing plan', tap.replace('    1..2\n', '')],
+    ['duplicate plan', tap.replace('    1..2', '    1..2\n    1..2')],
+  ] as const) {
+    assert.throws(() => guestResult(sha, gate, status, malformed), /ordinal|suite plan/, name);
+  }
 });
 
 void test('S2 controller and observer have only trusted checkout and fixed entry points', () => {

@@ -209,6 +209,26 @@ void test('policy digest covers mode, action pins and roster data from the prote
   assert.notEqual(active.evaluation.rosterDigest, shadow.evaluation.rosterDigest);
 });
 
+for (const pin of ['TEMPORAL_SERVER_IMAGE', 'TEMPORAL_SCHEMA_IMAGE']) {
+  void test(`TA2-F-02 binds ${pin} to the protected policy digest`, t => {
+    const { dir, write, snapshot } = newRepo(t);
+    const path = 'src/temporal/topology.ts';
+    const content = readFileSync(join(root, path), 'utf8');
+    const changed = content.replace(new RegExp(`(${pin} = '[^']+@sha256:)[a-f0-9]{64}`),
+      (_, prefix: string) => prefix + '0'.repeat(64));
+    assert.notEqual(changed, content);
+    write(path, content);
+    const base = snapshot('Protected Temporal pins');
+    write(path, changed);
+    const candidate = snapshot('Changed one Temporal pin', base);
+    const { evaluation, policyPaths } = inspect(dir, 'develop', base, candidate, base);
+    assert.notEqual(evaluation.proposedDigest, evaluation.policyDigest);
+    assert.deepEqual(policyPaths, [path]);
+    assert.equal(evaluation.policyChanged, true);
+    assert.throws(() => requireUnchangedPolicy(evaluation), /policy changed/);
+  });
+}
+
 // The Brain shard uses the scripted provider through the Activity fixture.
 for (const path of ['test/brain/activity-fixture.ts', 'test/brain/reasoning-harness.ts', 'test/brain/scripted.ts']) {
   void test(`TA1-F-02 binds the Brain shard oracle ${path} to the policy digest`, t => {

@@ -87,6 +87,7 @@ export function verifiedChanges(bytes: Buffer, base: Tree, head: Tree): Change[]
 function isPolicyPath(path: string): boolean {
   // Protect every test oracle, including the fixtures imported by the Temporal Brain shard.
   return /^(?:\.github|deploy|tools|docs\/(?:inputs|parity)|test|src\/launcher)\//.test(path) ||
+    path === 'src/temporal/topology.ts' ||
     /(?:^|\/)\.(?:gitattributes|gitmodules|npmrc)$/.test(path) ||
     /^(?:docs\/)?CODEOWNERS$/.test(path) ||
     /^docs\/(?:ac-register\.(?:json|md)|v1-delta-register\.md)$/.test(path) ||

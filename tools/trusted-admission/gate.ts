@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -27,30 +27,48 @@ export function observeSuite(gate: Gate, tap: string): Observation {
   let suiteCount = 0;
   let suitePassed = false;
   let inside = false;
-  let directPassed = 0;
+  const directOrdinals = new Set<number>();
+  let plan: number | undefined;
   let requiredCase: string | undefined;
   for (const line of lines) {
     if (`# Subtest: ${gate.title}` === unescape(line)) {
+      if (suiteCount !== 0) throw new Error('Duplicate named suite');
       suiteCount++;
       inside = true;
       continue;
     }
     if (!inside) continue;
     if (/^(?:ok|not ok) \d+ - /.test(line)) {
+      if (plan === undefined || plan !== directOrdinals.size) {
+        throw new Error('Named suite plan does not match the direct case count');
+      }
+      for (const ordinal of directOrdinals) {
+        if (ordinal < 1 || ordinal > plan) throw new Error('Direct case ordinal is outside the suite plan');
+      }
       suitePassed = unescape(line.replace(/^ok \d+ - /, '')) === gate.title;
       inside = false;
+      continue;
     }
-    const name = /^    ok \d+ - (.+)$/.exec(line)?.[1];
-    if (name && !/ # (?:SKIP|TODO)(?: |$)/i.test(name)) {
-      directPassed++;
-      if (unescape(name) === gate.requiredCase) requiredCase = gate.requiredCase;
+    const planned = /^    1\.\.(\d+)$/.exec(line)?.[1];
+    if (planned !== undefined) {
+      if (plan !== undefined) throw new Error('Duplicate named suite plan');
+      plan = Number(planned);
     }
-    if (/^    (?:not ok \d+ - |ok \d+ - .* # (?:SKIP|TODO)(?: |$))/i.test(line)) {
+    const directCase = /^    (ok|not ok) (\d+) - (.+)$/.exec(line);
+    if (!directCase) continue;
+    const [, result, ordinalText, name = ''] = directCase;
+    if (result !== 'ok' || / # (?:SKIP|TODO)(?: |$)/i.test(name)) {
       throw new Error('Named suite has a failed, skipped, or incomplete direct case');
     }
+    const ordinal = Number(ordinalText);
+    if (!Number.isSafeInteger(ordinal) || directOrdinals.has(ordinal)) {
+      throw new Error('Invalid or duplicate direct case ordinal');
+    }
+    directOrdinals.add(ordinal);
+    if (unescape(name) === gate.requiredCase) requiredCase = gate.requiredCase;
   }
   return { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount, suitePassed,
-    tests: summary('tests'), directPassed, failed: summary('fail'), skipped: summary('skipped'), todo: summary('todo'),
+    tests: summary('tests'), directPassed: directOrdinals.size, failed: summary('fail'), skipped: summary('skipped'), todo: summary('todo'),
     ...(requiredCase ? { requiredCase } : {}) };
 }
 
@@ -74,6 +92,25 @@ export function requireGuestImage(pin: unknown) {
 function boundedText(file: string, limit: number) {
   if (statSync(file).size > limit) throw new Error('Guest data exceeded the receipt limit');
   return readFileSync(file, 'utf8');
+}
+
+export function captureGuestTap(directory: string): string {
+  // The untrusted TAP port reaches a bounded host pipe and never opens a host file.
+  const result = spawnSync('qemu-system-x86_64', [
+    '-nodefaults', '-no-user-config', '-machine', 'q35,accel=kvm', '-cpu', 'host', '-m', '6G', '-smp', '2',
+    '-display', 'none', '-monitor', 'none', '-nic', 'none', '-no-reboot', '-snapshot',
+    '-sandbox', 'on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny',
+    '-drive', 'file=guest.qcow2,if=virtio,format=qcow2', '-cdrom', 'seed.iso',
+    '-serial', 'null', '-serial', 'file:status', '-serial', 'stdio',
+  ], {
+    cwd: directory, env: { PATH: process.env.PATH, HOME: directory }, timeout: 20 * 60_000,
+    stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: maxTap, killSignal: 'SIGKILL',
+  });
+  if (result.error && 'code' in result.error && result.error.code === 'ENOBUFS') {
+    throw new Error('Guest TAP exceeded the receipt limit');
+  }
+  if (result.error || result.status !== 0) throw new Error('Admission guest host command failed');
+  return result.stdout.toString('utf8');
 }
 
 function executeGuest(request: RequestManifest, gate: Gate) {
@@ -110,15 +147,9 @@ function executeGuest(request: RequestManifest, gate: Gate) {
       throw new Error('Guest image must be self-contained');
     }
     chmodSync(join(directory, 'guest.qcow2'), 0o400);
-    runHost('qemu-system-x86_64', [
-      '-nodefaults', '-no-user-config', '-machine', 'q35,accel=kvm', '-cpu', 'host', '-m', '6G', '-smp', '2',
-      '-display', 'none', '-monitor', 'none', '-nic', 'none', '-no-reboot', '-snapshot',
-      '-sandbox', 'on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny',
-      '-drive', 'file=guest.qcow2,if=virtio,format=qcow2', '-cdrom', 'seed.iso',
-      '-serial', 'null', '-serial', 'file:status', '-serial', 'file:tap',
-    ], 20 * 60_000);
+    const tap = captureGuestTap(directory);
     return { measuredSha, observation: guestResult(measuredSha, gate,
-      boundedText(join(directory, 'status'), 512), boundedText(join(directory, 'tap'), maxTap)) };
+      boundedText(join(directory, 'status'), 512), tap) };
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

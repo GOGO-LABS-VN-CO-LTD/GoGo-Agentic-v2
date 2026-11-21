@@ -366,23 +366,28 @@ void describe('F-11 receipt lookup', () => {
       assert.deepEqual(jobPaths, scenario.jobs ? [`/runs/${run.id}/attempts/${run.run_attempt}/jobs`] : []);
     });
   }
-  void it('reuses only the completed gate for the requested shard while other jobs run', async () => {
-    const { findCiReceipt } = await import('../tools/find-ci-receipt.ts');
-    const shard = 'integration-postgres';
-    const gate = `Reject a skipped or empty integration run (${sha})`;
-    const wrongGate = { ...job, name: shard, steps: [{ name: gate.replace(sha, 'b'.repeat(40)), conclusion: 'success' }] };
-    const rightGate = { ...job, name: shard, steps: [{ name: gate, conclusion: 'success' }] };
-    const lookup = (jobs: unknown[]) => findCiReceipt('https://api.github.com', 'org/repo', 'token', sha, input => {
-      const url = new URL(input instanceof Request ? input.url : input);
-      const payload = url.pathname.endsWith('/runs')
-        ? { workflow_runs: [{ ...run, status: 'in_progress', conclusion: null }] }
-        : { jobs };
-      return Promise.resolve(Response.json(payload));
-    }, shard);
-    assert.equal(await lookup([wrongGate, { ...rightGate, name: 'integration-temporal' }]), null);
-    assert.equal(await lookup([{ ...rightGate, steps: [{ name: gate, conclusion: 'skipped' }] }]), null);
-    assert.equal(await lookup([rightGate]), run.id);
-  });
+  for (const [shard, sibling, step] of [
+    ['integration-postgres', 'integration-temporal-lifecycle', 'Reject a skipped or empty integration run'],
+    ['integration-temporal-lifecycle', 'integration-temporal-workflow', 'Temporal integration'],
+    ['integration-temporal-workflow', 'integration-temporal-lifecycle', 'Temporal integration'],
+  ] as const) {
+    void it(`reuses only the completed gate for ${shard} while other jobs run`, async () => {
+      const { findCiReceipt } = await import('../tools/find-ci-receipt.ts');
+      const gate = `${step} (${sha})`;
+      const wrongGate = { ...job, name: shard, steps: [{ name: gate.replace(sha, 'b'.repeat(40)), conclusion: 'success' }] };
+      const rightGate = { ...job, name: shard, steps: [{ name: gate, conclusion: 'success' }] };
+      const lookup = (jobs: unknown[]) => findCiReceipt('https://api.github.com', 'org/repo', 'token', sha, input => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        const payload = url.pathname.endsWith('/runs')
+          ? { workflow_runs: [{ ...run, status: 'in_progress', conclusion: null }] }
+          : { jobs };
+        return Promise.resolve(Response.json(payload));
+      }, shard);
+      assert.equal(await lookup([wrongGate, { ...rightGate, name: sibling }]), null);
+      assert.equal(await lookup([{ ...rightGate, steps: [{ name: gate, conclusion: 'skipped' }] }]), null);
+      assert.equal(await lookup([rightGate]), run.id);
+    });
+  }
 });
 
 void describe('register command', () => {

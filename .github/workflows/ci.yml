@@ -95,12 +95,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [postgres, temporal, launcher]
+        suite: [postgres, temporal-lifecycle, temporal-workflow, launcher]
+        include:
+          - suite: temporal-lifecycle
+            temporal_title: Temporal 1.32.2 and PostgreSQL durable Goal lifecycle
+            temporal_minimum: 23
+          - suite: temporal-workflow
+            temporal_title: Workflow behavior on the pinned Temporal server
+            temporal_minimum: 15
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.integration != 'false') }}
-    # Owner 2026-11-21: move one shard to Sengi to cut Blacksmith minutes; the
-    # Temporal suite is the longest (~8 min), so it runs on Sengi.
-    runs-on: ${{ matrix.suite == 'temporal' && 'sengi-basic-4-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2604' }}
+    # Owner 2026-11-21: run both Temporal shards on Sengi.
+    runs-on: ${{ startsWith(matrix.suite, 'temporal-') && 'sengi-basic-4-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2604' }}
     timeout-minutes: 20
     permissions:
       actions: read
@@ -164,18 +170,37 @@ jobs:
               if (suites != 1 || completed != 1 || invalid || passed < minimum) exit 1;
             }
           ' integration.log
-      - name: Temporal lifecycle and workflow integration (${{ env.CANDIDATE_SHA }})
+      - name: Temporal integration (${{ env.CANDIDATE_SHA }})
         timeout-minutes: 19
-        if: matrix.suite == 'temporal' && steps.receipt.outputs.reused != 'true'
+        if: startsWith(matrix.suite, 'temporal-') && steps.receipt.outputs.reused != 'true'
+        env:
+          TEMPORAL_SCRIPT: test:${{ matrix.suite }}:it
+          TEMPORAL_TITLE: ${{ matrix.temporal_title }}
+          TEMPORAL_MINIMUM: ${{ matrix.temporal_minimum }}
         run: |
           set -o pipefail
-          npm run test:temporal:it 2>&1 | tee temporal-integration.log
+          npm run "$TEMPORAL_SCRIPT" 2>&1 | tee temporal-integration.log
           grep -Eq '^# tests [1-9]' temporal-integration.log
           grep -Eq '^# fail 0$' temporal-integration.log
-          grep -Eq '^ok [0-9]+ - Temporal 1\.32\.2 and PostgreSQL durable Goal lifecycle$' temporal-integration.log
-          grep -Eq '^ok [0-9]+ - Workflow behavior on the pinned Temporal server$' temporal-integration.log
           grep -Eq '^# skipped 0$' temporal-integration.log
           grep -Eq '^# todo 0$' temporal-integration.log
+          # Count direct cases in the named suite, excluding nested tests and builder checks.
+          awk -v title="$TEMPORAL_TITLE" -v minimum="$TEMPORAL_MINIMUM" '
+            $0 == "# Subtest: " title { suites++; in_suite=1; next }
+            in_suite && /^    ok [0-9]+ - / {
+              if ($0 ~ / # (SKIP|TODO)( |$)/) invalid=1;
+              passed++;
+            }
+            in_suite && /^    not ok [0-9]+ - / { invalid=1 }
+            in_suite && /^(ok|not ok) [0-9]+ - / {
+              if (sub(/^ok [0-9]+ - /, "") && $0 == title) completed++;
+              in_suite=0;
+            }
+            END {
+              printf "%s cases passed: %d (minimum %d)\n", title, passed, minimum;
+              if (minimum < 1 || suites != 1 || completed != 1 || invalid || passed < minimum) exit 1;
+            }
+          ' temporal-integration.log
       - name: Supervised read-only launcher integration (${{ env.CANDIDATE_SHA }})
         if: matrix.suite == 'launcher' && steps.receipt.outputs.reused != 'true'
         run: |

@@ -25,6 +25,15 @@ export const integrationShards = [
     minimum: 15,
   },
   {
+    // R03 2b (F-04): Brain reauthorization through the reasoning Activity on the pinned server.
+    name: 'integration-temporal-brain',
+    kind: 'temporal',
+    gate: temporalGate,
+    script: 'test:temporal-brain:it',
+    title: 'F-04 Brain reauthorization through Temporal on the pinned server',
+    minimum: 1,
+  },
+  {
     name: 'integration-launcher',
     kind: 'launcher',
     gate: 'Supervised read-only launcher integration',

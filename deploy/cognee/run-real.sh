@@ -248,7 +248,8 @@ LC_ALL=C awk '
   /^[[:space:]]*(not )?ok [0-9]+ - (BR-[0-9][0-9]|brain-real pinned Cognee Lane B matrix)$/ ||
   /^[[:space:]]*# Subtest: (BR-[0-9][0-9]|brain-real pinned Cognee Lane B matrix)$/ { print }
 ' "$scratch/raw-tap" > "$evidence/tap.log"
-docker logs "$container" 2>&1 | python3 -IB "$control/validate-real-evidence.py" "$scratch/runtime" "$evidence" "$project" \
+# --timestamps: the daemon-observed time of each access line times the warm-up searches.
+docker logs --timestamps "$container" 2>&1 | python3 -IB "$control/validate-real-evidence.py" "$scratch/runtime" "$evidence" "$project" \
   "$BRAIN_REAL_CANDIDATE_SHA" "$image_digest" "$BRAIN_REAL_OPENAPI_SHA256" "$BRAIN_REAL_REBUILD_MS" "$result" \
   "$scratch/acks" "$scratch/source/test/brain-real/matrix.test.ts" ||
   fail 'invalid or incomplete matrix receipts'

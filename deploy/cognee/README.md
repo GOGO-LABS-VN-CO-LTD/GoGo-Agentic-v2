@@ -45,6 +45,15 @@ The optional MacBook relay needs its separately reviewed digest and session
 window. This Compose file supplies the internal Mac mini service used by the
 real workflow and Gate 0.
 
+Cognee dataset cache. Gate 0 measured Cognee with `DATABASE_MAX_LRU_CACHE_SIZE=2` and a single
+dataset. The suite touches more than two datasets. With 2, they evicted each other, and the next
+search on a reopened dataset took about 1.5 s (the same search repeated took 71 ms). By Owner
+decision 2026-11-21 (option A) the cache holds 8 datasets. With 8, a manual brain-real driver run
+measured search p50 63 ms, p95 78 ms and max 100 ms, with Cognee RAM peaking at 2.81 of 3 GiB. The
+3 GiB cap is unchanged, and the sampler still fails the run on S-8 (OOM kill) or a breached cap.
+The warm-up search after each cognify stays as well. It is never measured, and the validator times
+it from the daemon timestamps of the access log.
+
 Suite container caps. Gate 0 phase e ran Cognee (2 CPU, 3 GiB, 10 GiB) beside
 two 1 CPU / 1 GiB containers (Postgres and Temporal). The real run uses the
 same cap envelope: Cognee, the registry at 1 CPU / 1 GiB and the suite at

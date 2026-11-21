@@ -24,7 +24,10 @@ services:
       # Cognee only uses HF_HOME/hub for fastembed when it is writable; the cache is mounted read-only.
       FASTEMBED_CACHE_PATH: /models/hub
       DATASET_QUEUE_MAX_CONCURRENT: "1"
-      DATABASE_MAX_LRU_CACHE_SIZE: "2"
+      # Owner 2026-11-21 (option A): with 2 the suite's >2 datasets evicted each other, and a reopened
+      # dataset made its next search take ~1.5 s (same search repeated: 1526 ms -> 71 ms). With 8:
+      # search p50 63 ms, p95 78 ms, max 100 ms; Cognee RAM peak 2.81 of 3 GiB.
+      DATABASE_MAX_LRU_CACHE_SIZE: "8"
       GLINER_INFERENCE_THREADS: "2"
       EMBEDDING_BATCH_SIZE: "8"
     volumes:

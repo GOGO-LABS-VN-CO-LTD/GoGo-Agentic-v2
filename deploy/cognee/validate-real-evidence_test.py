@@ -32,7 +32,7 @@ TRACE = {
     "BR-17": "ok ok ok ok ok ok",
     "BR-19": "anon deny ok anon deny ok register login grant anon deny ok revoke",
     "BR-23": "anon deny ok ok ok ok ok ok anon deny ok ok ok ok ok ok",
-    "BR-25": "list deny deny detail1 deny deny detail2 deny deny detail3 deny deny detail4",
+    "BR-25": "list " + " ".join(f"deny deny ownerData{n} outsiderData{n} outsiderGraph{n}" for n in range(1, 5)),
     "BR-26": "deny deny list export foreignExport visualize foreignVisualize",
     "BR-27": "register login create add cognify warm grant " + "anon deny ok ok ok " * 3 + "revoke",
     "BR-29": "anon deny ok ok",
@@ -42,9 +42,13 @@ TRACE = {
     "BR-33": ("create create add cognify warm add cognify warm grant anon deny ok ok anon deny ok ok "
               "ok ok deny ok grant2 ok revoke2 deny ok revoke"),
 }
+# The shared bootstrap between /brain-real/bootstrap markers.
+BOOTSTRAP_TRACE = ("anonList register login " + "register login create add cognify warm " * 4
+                   + "anon deny ok " + TRACE["BR-25"])
+WARM_MS = 1544
 
 
-def requests(row):
+def requests(row, trace=None):
     first = "00000000-0000-4000-8000-000000000001"
     second = first[:-1] + "2"
     permission = "/permissions/datasets/" + first + "?permission_name=read"
@@ -63,22 +67,42 @@ def requests(row):
         "foreignExport": ("GET", export, 404), "visualize": ("GET", visualize, 200),
         "foreignVisualize": ("GET", visualize, 403),
     }
+    routes["anonList"] = ("GET", "/datasets", 401)
     for n in range(1, 5):
-        routes[f"detail{n}"] = ("GET", "/datasets/" + first[:-1] + str(n), 403)
+        dataset = "/datasets/" + first[:-1] + str(n)
+        routes[f"ownerData{n}"] = ("GET", dataset + "/data", 200)
+        routes[f"outsiderData{n}"] = ("GET", dataset + "/data", 403)
+        routes[f"outsiderGraph{n}"] = ("GET", dataset + "/graph", 404)
+        routes[f"bareDetail{n}"] = ("GET", dataset, 403)
     for name in ("read", "write", "delete", "share"):
         route = "/permissions/principals/" + first + "/datasets?permission_name=" + name
         routes["deleteGrant" if name == "delete" else name] = ("GET", route, 200)
-    return [routes[name] for name in TRACE[row].split()]
+    return [routes[name] for name in (trace or TRACE[row]).split()]
 
 
-def observations(row, records):
-    def access(method, target, status):
-        return f'INFO:     172.18.0.4:30123 - "{method} {target} HTTP/1.1" {status}'
-    return validator["observe"]([
-        access("GET", f"/brain-real/{row}/begin", 404),
-        *(access(method, "/api/v1" + route, status) for method, route, status in records),
-        access("GET", f"/brain-real/{row}/end", 404),
-    ])
+def observations(row, records, warm_ms=WARM_MS, stamped=True):
+    # Lines as `docker logs --timestamps` emits them. Each line is 10 ms after the previous one,
+    # except a warm-up response, which arrives warm_ms after its cognify response.
+    clock = [1_795_000_000_000.0]
+
+    def access(method, target, status, gap=10.0):
+        clock[0] += gap
+        stamp = ""
+        if stamped:
+            whole, fraction = divmod(round(clock[0] * 1_000_000), 1_000_000_000)
+            moment = validator["datetime"].fromtimestamp(whole, validator["timezone"].utc)
+            stamp = moment.strftime("%Y-%m-%dT%H:%M:%S") + f".{fraction:09d}Z "
+        return stamp + f'INFO:     172.18.0.4:30123 - "{method} {target} HTTP/1.1" {status}'
+
+    lines = [access("GET", f"/brain-real/{row}/begin", 404)]
+    previous = None
+    for record in records:
+        method, route, status = record
+        warm = previous is not None and previous[:2] == ("POST", "/cognify") and route == "/search"
+        lines.append(access(method, "/api/v1" + route, status, warm_ms if warm else 10.0))
+        previous = record
+    lines.append(access("GET", f"/brain-real/{row}/end", 404))
+    return validator["observe"](lines)
 
 
 class OrderedRequests(unittest.TestCase):
@@ -125,6 +149,18 @@ class OrderedRequests(unittest.TestCase):
             with self.subTest(row=row, change="denied"), self.assertRaises(ValueError):
                 self.check(row, records[:index] + [("POST", "/search", 403)] + records[index + 1:])
 
+    def test_outsider_reads_use_the_real_dataset_routes(self):
+        records = requests("BR-25")
+        tokens = TRACE["BR-25"].split()
+        for token, leak in (("outsiderData2", ("GET", "/datasets/00000000-0000-4000-8000-000000000002/data", 200)),
+                            ("outsiderGraph3", ("GET", "/datasets/00000000-0000-4000-8000-000000000003/graph", 200)),
+                            ("outsiderData1", requests(None, "bareDetail1")[0]),
+                            ("ownerData4", ("GET", "/datasets/00000000-0000-4000-8000-000000000004/data", 404))):
+            changed = list(records)
+            changed[tokens.index(token)] = leak
+            with self.subTest(token=token), self.assertRaises(ValueError):
+                self.check("BR-25", changed)
+
     def test_reordering_grant_and_revoke_rejects_pass(self):
         records = requests("BR-13")
         records[0], records[2] = records[2], records[0]
@@ -141,7 +177,7 @@ class OrderedRequests(unittest.TestCase):
             self.check("BR-08", list(reversed(records)))
 
     def test_distinct_datasets_and_permissions(self):
-        for row, original, duplicate in (("BR-25", "detail3", "detail2"), ("BR-30", "read", "write")):
+        for row, original, duplicate in (("BR-25", "outsiderData3", "outsiderData2"), ("BR-30", "read", "write")):
             records = requests(row)
             tokens = TRACE[row].split()
             records[tokens.index(original)] = records[tokens.index(duplicate)]
@@ -185,7 +221,8 @@ class Receipts(unittest.TestCase):
         harness.write_bytes(b"// synthetic harness for receipt validation\n")
         self.inputs = validator["input_digests"](Path(__file__).resolve().parents[2], harness)
         pins, size = self.inputs
-        self.observations = observations("BR-06", requests("BR-06"))
+        self.observations = {**observations("bootstrap", requests(None, BOOTSTRAP_TRACE)),
+                             **observations("BR-06", requests("BR-06"))}
         fixture = pins["fixtureManifestDigest"]
         metadata = {
             "runId": self.run_id, "candidateSha": self.sha, "matrixDigest": MATRIX["matrixDigest"],
@@ -194,7 +231,7 @@ class Receipts(unittest.TestCase):
                          "openApiDigest": self.openapi, "postgresImage": validator["PG_IMAGE"], "node": "v22.22.2"},
         }
         self.entries = [{**metadata, "event": "run_start", "input": {
-            "partitions": validator["PARTITIONS"], "fixtureCount": size, "bootstrapWarmupMs": [1544, 12, 9, 8],
+            "partitions": validator["PARTITIONS"], "fixtureCount": size, "bootstrapWarmupMs": [WARM_MS] * 4,
         }}]
         tap_lines = []
         for index, (row, plan) in enumerate(IDS.items(), 1):
@@ -306,6 +343,51 @@ class Receipts(unittest.TestCase):
         self.write_receipts()
         self.verify()
 
+    def test_bootstrap_trace_has_one_warmup_per_partition_and_no_other_search(self):
+        tokens = BOOTSTRAP_TRACE.split()
+        records = requests(None, BOOTSTRAP_TRACE)
+        first_warm = tokens.index("warm")
+        variants = {
+            "missing partition warm-up": records[:first_warm] + records[first_warm + 1:],
+            "extra unmeasured search": records[:first_warm + 1] + [("POST", "/search", 200)] + records[first_warm + 1:],
+            "warm-up denied": records[:first_warm] + [("POST", "/search", 403)] + records[first_warm + 1:],
+        }
+        self.write_receipts()
+        for name, changed in variants.items():
+            with self.subTest(name):
+                self.observations = {**observations("bootstrap", changed), **observations("BR-06", requests("BR-06"))}
+                with self.assertRaises(ValueError):
+                    self.verify()
+        with self.subTest("no bootstrap trace"):
+            self.observations = observations("BR-06", requests("BR-06"))
+            with self.assertRaises(ValueError):
+                self.verify()
+
+    def test_warmup_durations_match_control_timing(self):
+        self.write_receipts()
+        bootstrap = requests(None, BOOTSTRAP_TRACE)
+        cases = {
+            # The candidate claims 1544 ms; the daemon timestamps show otherwise.
+            "row warm-up shorter than claimed": (WARM_MS, 1),
+            "bootstrap warm-up shorter than claimed": (1, WARM_MS),
+            "row warm-up longer than claimed": (WARM_MS, WARM_MS + 251),
+        }
+        for name, (bootstrap_ms, row_ms) in cases.items():
+            with self.subTest(name):
+                self.observations = {**observations("bootstrap", bootstrap, bootstrap_ms),
+                                     **observations("BR-06", requests("BR-06"), row_ms)}
+                with self.assertRaises(ValueError):
+                    self.verify()
+        with self.subTest("unstamped log"):
+            self.observations = {**observations("bootstrap", bootstrap, stamped=False),
+                                 **observations("BR-06", requests("BR-06"), stamped=False)}
+            with self.assertRaises(ValueError):
+                self.verify()
+        # Within the tolerance both directions pass.
+        for row_ms in (WARM_MS - 200, WARM_MS + 200):
+            self.observations = {**observations("bootstrap", bootstrap), **observations("BR-06", requests("BR-06"), row_ms)}
+            self.verify()
+
     def test_missing_receipts_are_rejected(self):
         with self.assertRaises(FileNotFoundError):
             self.verify()
@@ -392,7 +474,7 @@ class Receipts(unittest.TestCase):
         begin = access("GET /brain-real/BR-30/begin", "404 Not Found")
         end = access("GET /brain-real/BR-30/end", "404 Not Found")
         observe = validator["observe"]
-        self.assertEqual(observe([search, begin, search, end, search]), {"BR-30": [("POST", "/search", 200)]})
+        self.assertEqual(observe([search, begin, search, end, search]), {"BR-30": [("POST", "/search", 200, None)]})
         for invalid in ([begin, search], [begin, begin, end], [begin, end, begin, end]):
             with self.assertRaises(ValueError):
                 observe(invalid)
@@ -411,7 +493,7 @@ class Receipts(unittest.TestCase):
         logs = [access("GET /brain-real/BR-26/begin", 404),
                 access("GET /api/v1/visualize?dataset_id=12345678-1234-4321-8765-123456789abc", 403),
                 access("GET /brain-real/BR-26/end", 404)]
-        self.assertEqual(validator["observe"](logs), {"BR-26": [("GET", "/visualize/#1", 403)]})
+        self.assertEqual(validator["observe"](logs), {"BR-26": [("GET", "/visualize/#1", 403, None)]})
 
     def test_acknowledgements_use_readonly_host_mount(self):
         driver = Path(__file__).with_name("run-real.sh").read_text()

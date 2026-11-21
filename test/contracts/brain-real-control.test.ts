@@ -141,6 +141,8 @@ void test('brain-real suite container carries CPU, memory, PID, file and log cap
   assert.match(driver, /2>&1 \| head -c "\$suite_tap_max" > "\$scratch\/raw-tap"$/m);
   assert.match(driver, /^\(\( \$\(wc -c < "\$scratch\/raw-tap"\) < suite_tap_max \)\) \|\| fail /m);
   assert.match(flags, /--tmpfs \/work:rw,nosuid,nodev,size=64m,nr_inodes=4096,mode=1777 /);
+  // The rootfs is read-only; tsx needs a writable, bounded /tmp for its transform cache.
+  assert.match(flags, /--tmpfs \/tmp:rw,nosuid,nodev,size=64m,nr_inodes=4096,mode=1777 /);
   assert.doesNotMatch(flags, /type=bind,[^ ]*target=\/work(?: |,)/);
   const collect = driver.indexOf('bash "$control/collect-suite-evidence.sh" "$suite" "$scratch/runtime"');
   assert.ok(collect > driver.indexOf('wait "$suite_process"'));

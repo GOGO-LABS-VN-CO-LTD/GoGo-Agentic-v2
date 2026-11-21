@@ -126,7 +126,8 @@ void test('Gate 0 bootstrap uses distinct generated credentials and retains only
   const [register, login, create] = calls.filter(call => call.method === 'POST');
   const principal: unknown = JSON.parse(register?.body ?? '{}');
   assert.ok(principal && typeof principal === 'object' && 'email' in principal && 'password' in principal);
-  assert.match(String(principal.email), /^gate0-[a-f0-9]+@example\.invalid$/);
+  // Cognee's EmailStr rejects special-use names such as .invalid; the Owner designated this address.
+  assert.equal(principal.email, 'namnh@gogo.id.vn');
   const form = new URLSearchParams(login?.body);
   assert.equal(form.get('username'), principal.email);
   assert.equal(form.get('password'), principal.password);

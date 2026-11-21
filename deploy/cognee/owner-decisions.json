@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "decisions": [
+    {
+      "id": "BLK-G0-A",
+      "source": "decisions-log",
+      "date": "2026-11-21",
+      "signer": "Owner",
+      "authorizes": {
+        "command": "gate0",
+        "phase": "a",
+        "baseline_workers": 0
+      },
+      "record": "- **2026-11-21 — Gate 0 phase a đo baseline 0 CI worker (BLK-G0-A, phương án A).** CI V2 đã rời mini (#65/#67) nên điều kiện \"2 worker suốt phase a\" không còn đạt được. Phase a chạy `--baseline-workers 0 --owner-decision-ref \"decisions-log 2026-11-21 BLK-G0-A\"`; báo cáo ghi \"baseline without concurrent CI; CI interference not measured by phase a\". Mặc định công cụ vẫn là 2. Ngưỡng S-1…S-9 và cap 2 CPU/3 GiB/10 GiB không đổi; worker xuất hiện giữa phase a → BLOCKED, chạy lại cửa sổ khác.",
+      "record_sha256": "6660fe4ac3e391b004d2949c23af57055f5586856b802889cfb1125c57ccea18"
+    }
+  ]
+}

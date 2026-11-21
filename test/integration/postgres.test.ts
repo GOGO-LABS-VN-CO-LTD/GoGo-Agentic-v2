@@ -2004,7 +2004,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
       return assert.fail('timed out waiting for ' + sqlText);
     };
     // Real pool whose connection is terminated server-side the moment the authorising COMMIT is sent.
-    const faults = { commits: 0, terminated: 0 };
+    // `missed` explains a fault that did not terminate the backend (G3P-R01 harness flake, run 44900870599).
+    const faults = { commits: 0, terminated: 0, missed: [] as string[] };
     const commitFaultPool = (inner: ConnectionPool): ConnectionPool => ({
       end: () => inner.end(),
       async connect() {
@@ -2016,8 +2017,18 @@ void test('PostgreSQL + pgvector persistence and restore', {
           return async (text: string, values?: unknown[]) => {
             if (text === 'COMMIT') {
               faults.commits += 1;
+              const activity = async () => {
+                const row = (await withConnection(observer, sql => sql.query(
+                  'SELECT state FROM pg_stat_activity WHERE pid = $1', [pid]))).rows[0] as { state: string | null } | undefined;
+                return row ? `present (state ${String(row.state)})` : 'absent';
+              };
+              const before = await activity();
               const killed = await withConnection(observer, sql => sql.query('SELECT pg_terminate_backend($1) AS ok', [pid]));
               if (killed.rows[0]?.ok === true) faults.terminated += 1;
+              else {
+                faults.missed.push(`pg_terminate_backend returned ${String(killed.rows[0]?.ok)}; `
+                  + `pid in pg_stat_activity before the kill: ${before}, after: ${await activity()}`);
+              }
               for (let attempt = 0; attempt < 200; attempt += 1) {
                 const alive = await withConnection(observer, sql => sql.query('SELECT 1 FROM pg_stat_activity WHERE pid = $1', [pid]));
                 if (!alive.rowCount) break;
@@ -2063,8 +2074,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const { target, draft, schedule } = await draftFor('commit-fault');
       const faulty = new PostgresCritiqueLedger(broker, new ConnectionBroker(commitFaultPool(attestPool), journal, true));
       await assert.rejects(faulty.append(contexts.worker, draft, schedule, attestCritique(contexts.worker, draft, schedule)));
-      assert.deepEqual(faults, { commits: 1, terminated: 1 }, 'the fault must hit the authorising COMMIT exactly once');
+      // The product invariant first: whatever the harness did, a failed authorising COMMIT leaves nothing.
       assert.deepEqual(await counts(target.goalId), { entries: 0, drafts: 0 });
+      assert.equal(faults.commits, 1, 'the fault must hit the authorising COMMIT exactly once');
+      assert.equal(faults.terminated, 1, 'the fault did not terminate the authorising backend: ' + faults.missed.join(' | '));
     });
 
     await t2.test('R01-b the backend writing the entry is the one holding the Goal lock, and dying leaves nothing', async () => {

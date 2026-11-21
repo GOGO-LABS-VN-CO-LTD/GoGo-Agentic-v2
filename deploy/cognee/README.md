@@ -167,8 +167,8 @@ contract before the corresponding rows can pass.
 3. Mặc định đo **a** khi cả hai runner đang chạy job CI thông thường và
    project `gogo-brain` vắng mặt. Giữ mẫu trong khoảng 30 giây. Nếu hai
    job khó chồng lấp sau khi V2 CI chuyển sang Sengi/Blacksmith, dùng
-   `--baseline-workers 0` với `--owner-decision-ref` trỏ đến quyết định đã
-   ghi của Owner. `--baseline-workers` chỉ nhận `0` hoặc `2`. Gate 0 yêu cầu đúng số
+   `--baseline-workers 0` với `--owner-decision-ref` trỏ đến quyết định Owner
+   đã đăng ký trong `owner-decisions.json` (xem bên dưới). `--baseline-workers` chỉ nhận `0` hoặc `2`. Gate 0 yêu cầu đúng số
    `Runner.Worker` đã chọn qua kiểm tra đầu phase và mọi mẫu. Nếu phát hiện
    số worker lệch, ghi `BLOCKED` và dùng cửa sổ khác. Lưu ID job nếu có và
    thời gian từ hồ sơ CI để Owner đối chiếu. Gate 0 chỉ đọc tên tiến trình.
@@ -225,8 +225,18 @@ gate report > "$gate_run/report.md"
 ```
 
 Quyết định `decisions-log 2026-11-21 BLK-G0-A` duyệt baseline 0 worker.
+Gate 0 chỉ nhận quyết định có trong `deploy/cognee/owner-decisions.json`, file được
+quản lý trong Git và vào develop qua PR control đã review. Run dùng đúng file tại SHA đã
+review vì Gate 0 từ chối checkout bẩn hoặc có file chưa track. Mỗi mục ghi `id`, `source`,
+`date`, `signer` (phải là `Owner`), phạm vi `authorizes` (Gate 0, phase a, 0 worker),
+nguyên văn `record` và `record_sha256` của nó. Caller chỉ nêu tên quyết định theo đúng lệnh
+Owner đã ký; không truyền record, hash, ngày hay signer. Gate 0 từ chối trước khi chạm host
+nếu tham chiếu không có trong registry, lệch nguồn hoặc ngày, signer khác `Owner`, record
+không khớp digest, hoặc phạm vi không phải phase a với 0 worker. Thêm quyết định mới cần PR
+riêng sửa registry. Đây là ràng buộc vào bản ghi đã review, không phải chữ ký mật mã; chữ ký
+thật của Owner cần hạ tầng định danh riêng (O-7).
 Dùng lệnh sau cho phase a trong run mới.
-Nếu chạy `preflight a` riêng, truyền cùng cặp tùy chọn trước `preflight a`.
+Nếu chạy `preflight a` riêng, truyền cùng các tùy chọn trước `preflight a`.
 
 ```sh
 gate --baseline-workers 0 --owner-decision-ref "decisions-log 2026-11-21 BLK-G0-A" phase a
@@ -277,7 +287,7 @@ và Cognify. Cold start kết thúc ở readiness có auth, còn lần tải mod
 | S-9 | Mini và Colima truy cập được, đủ dữ liệu đo | ___ |
 
 Báo cáo gắn run ID, hostname, SHA và toàn bộ image pin vào các ô
-`MEASURED`. Evidence `a.json` lưu `baseline_workers` và `owner_decision_ref`.
+`MEASURED`. Evidence `a.json` lưu `baseline_workers`, `owner_decision_ref` và `owner_decision` (id, source, date, signer, `record_sha256`, `registry_sha256`).
 Với baseline 0 worker, báo cáo ghi tham chiếu quyết định của Owner và
 hiện ghi chú **baseline without concurrent CI; CI interference not measured by phase a**.
 Nếu phase bị chặn trước khi có `run.json`, báo cáo đánh dấu metadata của run

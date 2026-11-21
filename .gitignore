@@ -3,3 +3,5 @@ dist/
 *.tsbuildinfo
 .DS_Store
 test/integration/.v2-pg-it-*/
+__pycache__/
+*.pyc

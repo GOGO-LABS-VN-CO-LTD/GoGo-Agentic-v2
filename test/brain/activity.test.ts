@@ -163,17 +163,20 @@ void test('F-04 the Brain composition runs only inside a Temporal Activity with 
   await assert.rejects(standalone.run(world.turns, { path: goal, role: 'investigator', critiqueRequestDigest: null,
     deliveryAttemptId: 'attempt-1', evidence: [world.evidence] }, new AbortController().signal));
   assert.equal(world.state.resolves.length, 0);
+  const recorded: BrainTurnOutcome[] = [];
   const duplicate = createBrainTurns({
     executions: { resolve: () => assert.fail('resolved a duplicate partition') },
     policy: () => assert.fail('authorized a duplicate partition'),
     snapshots: { resolve: () => Promise.resolve([...world.snapshot, ...world.snapshot]), derived: () => true },
     collector: world.collector, credentials: world.credentials, routes: () => assert.fail('activated a duplicate partition'),
-    record: () => assert.fail('recorded a duplicate partition'),
+    // The invalid snapshot is still audited (P2 early-return coverage).
+    record: (_binding, outcome) => { recorded.push(outcome); return Promise.resolve(); },
   });
   const result = BrainTurnOutcomeSchema.parse(await new MockActivityEnvironment({ workflowExecution: { workflowId, runId: 'run' } })
     .run(duplicate, { path: goal, role: 'investigator', critiqueRequestDigest: null, deliveryAttemptId: 'attempt-1',
       evidence: [world.evidence] }, new AbortController().signal));
   assert.equal(result.kind === 'context_recovery_required' && result.reason, 'invalid');
+  assert.deepEqual(recorded, [result]);
 });
 
 void test('R2B-F-04 a verified provider hit outside the frozen refs is dropped by the Activity', async () => {
@@ -321,4 +324,43 @@ void test('R2B-F-09 each invocation records its receipts and snapshot digest; a 
   world.state.recordFails = true;
   const unrecorded = await world.run({}, { activityId: '2' });
   assert.equal(unrecorded.kind === 'context_recovery_required' && unrecorded.reason, 'unavailable');
+});
+
+void test('P2 audit: every invocation leaves exactly one BrainRecord, early returns included', async () => {
+  const world = brainWorld();
+  const outcomes: BrainTurnOutcome[] = [];
+  let activity = 0;
+  const turn = async (change: Parameters<typeof world.run>[0] = {}) => {
+    activity++;
+    const outcome = await world.run(change, { activityId: String(activity) });
+    outcomes.push(outcome);
+    return outcome;
+  };
+  // Mint denial: no participant assignment yet.
+  assert.equal((await turn()).kind, 'denied');
+  world.state.assignments.set('builder:investigator', worker);
+  assert.equal((await turn()).kind, 'ok');
+  // No Brain-derived ref and an empty snapshot: nothing to authorize, still audited.
+  world.state.snapshot = [];
+  assert.equal((await turn({ evidence: [{ ...world.evidence, brain: 'repository-fixture' }] })).kind, 'none');
+  // A Brain-derived ref with no covering partition: invalid snapshot.
+  const uncovered = await turn();
+  assert.equal(uncovered.kind === 'context_recovery_required' && uncovered.reason, 'invalid');
+  // A snapshot ref outside the turn's frozen evidence: invalid snapshot.
+  world.state.snapshot = [world.partition(world.main)];
+  const unbound = await turn({ evidence: [] });
+  assert.equal(unbound.kind === 'context_recovery_required' && unbound.reason, 'invalid');
+  // Partition denial, provider failure and changed snapshot.
+  world.state.deniedBrains.add(brain);
+  assert.equal((await turn()).kind, 'denied');
+  world.state.deniedBrains.clear();
+  world.state.reply = () => success([world.extra.candidate]);
+  const changed = await turn();
+  assert.equal(changed.kind === 'context_recovery_required' && changed.reason, 'snapshot_changed');
+  assert.deepEqual(world.state.records, outcomes);
+  // A failed record on an early return still fails the turn closed.
+  world.state.recordFails = true;
+  world.state.snapshot = [];
+  const unaudited = await turn({ evidence: [{ ...world.evidence, brain: 'repository-fixture' }] });
+  assert.equal(unaudited.kind === 'context_recovery_required' && unaudited.reason, 'unavailable');
 });

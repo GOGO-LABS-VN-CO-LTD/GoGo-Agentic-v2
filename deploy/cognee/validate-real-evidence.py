@@ -244,6 +244,11 @@ def observe(lines):
             event = observed_event(method, path, status, ids)
             if event:
                 rows[active].append((*event, at))
+        else:
+            # A search outside the bootstrap and row windows (before bootstrap, between
+            # bootstrap/end and the first row, between rows, after the last) could warm a cache
+            # unseen by any plan, so it invalidates the whole run.
+            require(not (method == "POST" and path.partition("?")[0].rstrip("/") == "/api/v1/search"))
     require(active is None)
     return rows
 

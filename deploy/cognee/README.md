@@ -32,7 +32,10 @@ The driver mounts the candidate export, control fixtures, control matrix and
 host pause acknowledgements read-only. The candidate suite runs inside the
 suite container. The host validator hashes the exported candidate harness and
 the control fixture manifest, then checks each PASS against the control matrix
-and Cognee access records between the probe markers. The TAP artifact includes
+and Cognee access records between the probe markers. A `POST /search` outside
+the bootstrap and row marker windows (before bootstrap, between windows, after
+the last row) invalidates the whole run, since it could warm Cognee unseen by
+any plan. The TAP artifact includes
 the redacted per-row HTTP counts.
 BR-32 remains BLOCKED under Owner condition P1-C until independent evidence
 covers pre-ranking isolation. The ranking probes only observe final hits.

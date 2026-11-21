@@ -474,10 +474,30 @@ class Receipts(unittest.TestCase):
         begin = access("GET /brain-real/BR-30/begin", "404 Not Found")
         end = access("GET /brain-real/BR-30/end", "404 Not Found")
         observe = validator["observe"]
-        self.assertEqual(observe([search, begin, search, end, search]), {"BR-30": [("POST", "/search", 200, None)]})
-        for invalid in ([begin, search], [begin, begin, end], [begin, end, begin, end]):
+        other = access("GET /api/v1/datasets", "401 Unauthorized")
+        self.assertEqual(observe([other, begin, search, end, other]), {"BR-30": [("POST", "/search", 200, None)]})
+        for invalid in ([begin, search], [begin, begin, end], [begin, end, begin, end],
+                        [search, begin, search, end], [begin, search, end, search]):
             with self.assertRaises(ValueError):
                 observe(invalid)
+
+    def test_search_between_marker_windows_rejects_the_run(self):
+        # Astra F-02: a search after bootstrap/end and before BR-01/begin (or between two rows)
+        # warms Cognee outside every plan, so the whole trace is invalid, whatever its status.
+        def access(request, status):
+            return f'INFO:     172.18.0.4:30123 - "{request} HTTP/1.1" {status}\n'
+        marks = {name: access(f"GET /brain-real/{name}", "404 Not Found") for name in (
+            "bootstrap/begin", "bootstrap/end", "BR-01/begin", "BR-01/end", "BR-03/begin", "BR-03/end")}
+        window = access("POST /api/v1/search", "200 OK")
+        trace = [marks["bootstrap/begin"], window, marks["bootstrap/end"], marks["BR-01/begin"], window,
+                 marks["BR-01/end"], marks["BR-03/begin"], window, marks["BR-03/end"]]
+        observe = validator["observe"]
+        self.assertEqual(set(observe(trace)), {"bootstrap", "BR-01", "BR-03"})
+        for status in ("200 OK", "403 Forbidden", "401 Unauthorized"):
+            for gap in (3, 6):
+                for request in ("POST /api/v1/search", "POST /api/v1/search/"):
+                    with self.subTest(status=status, gap=gap, request=request), self.assertRaises(ValueError):
+                        observe(trace[:gap] + [access(request, status)] + trace[gap:])
 
     def test_control_rejects_missing_or_extra_live_searches(self):
         records = requests("BR-30")

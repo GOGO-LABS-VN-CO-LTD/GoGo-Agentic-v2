@@ -9,6 +9,9 @@ on:
         description: Full commit SHA of the reviewed candidate
         required: true
         type: string
+      cleanup_project:
+        description: Exact brain-real-RUN_ID-RUN_ATTEMPT project for cleanup operations
+        type: string
       operation:
         description: Validate Compose, run the real suite, or clean up the test project
         required: true
@@ -37,12 +40,14 @@ jobs:
       attempt: ${{ steps.candidate.outputs.attempt }}
       job_minutes: ${{ steps.budget.outputs.job_minutes }}
       driver_minutes: ${{ steps.budget.outputs.driver_minutes }}
+      cleanup_project: ${{ steps.candidate.outputs.cleanup_project }}
     steps:
       - name: Select immutable candidate and verify the control ref
         id: candidate
         env:
           DISPATCH_SHA: ${{ inputs.candidate_sha }}
           REQUESTED_OPERATION: ${{ inputs.operation }}
+          CLEANUP_PROJECT: ${{ inputs.cleanup_project }}
           REF_PROTECTED: ${{ github.ref_protected }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
@@ -58,6 +63,10 @@ jobs:
             echo 'BLOCKED: Real and cleanup operations require the protected develop workflow.' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+          if [[ "$operation" == cleanup ]]; then
+            [[ "$CLEANUP_PROJECT" =~ ^brain-real-[0-9]+-[0-9]+$ ]] || exit 1
+            printf 'cleanup_project=%s\n' "$CLEANUP_PROJECT" >> "$GITHUB_OUTPUT"
+          fi
           printf 'operation=%s\nsha=%s\nattempt=%s\n' "$operation" "$candidate" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
@@ -69,18 +78,35 @@ jobs:
           ref: ${{ steps.candidate.outputs.sha }}
           path: candidate
           persist-credentials: false
-      - name: Verify checkout and validate candidate Compose project
+      - name: Verify candidate SHA
+        env:
+          CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
+        run: test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE_SHA"
+      - name: Require the suite in the candidate commit
+        id: candidate-suite
+        if: steps.candidate.outputs.operation == 'real'
         env:
           CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
         run: |
-          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE_SHA"
-          docker compose -f candidate/deploy/cognee/compose.yml config --quiet
+          for path in test/brain-real/{matrix.test,provider,registry}.ts; do
+            case "$(git -C candidate ls-tree "$CANDIDATE_SHA" -- "$path")" in
+              '100644 blob '*|'100755 blob '*) ;;
+              *)
+                printf 'BLOCKED: Candidate is missing a regular suite file (%s).\n' "$path" | tee -a "$GITHUB_STEP_SUMMARY" >&2
+                exit 1
+                ;;
+            esac
+          done
+      - name: Validate control Compose project
+        run: |
+          docker compose --env-file /dev/null -f control/deploy/cognee/compose.yml \
+            -f control/deploy/cognee/brain-real.dependencies.yml config --quiet
       - name: Require Gate 0 approval and an available driver
         if: steps.candidate.outputs.operation != 'validate'
         env:
           GATE0: ${{ vars.BRAIN_REAL_GATE0 }}
         run: |
-          if [[ "$GATE0" != approved || ! -f candidate/deploy/cognee/run-real.sh || -L candidate/deploy/cognee/run-real.sh ]]; then
+          if [[ "$GATE0" != approved || ! -f control/deploy/cognee/run-real.sh || -L control/deploy/cognee/run-real.sh ]]; then
             echo 'BLOCKED: Gate 0 approval or the real test driver is missing.' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
@@ -126,18 +152,31 @@ jobs:
         timeout-minutes: ${{ fromJSON(needs.preflight.outputs.driver_minutes || '1') }}
         env:
           BRAIN_REAL_CANDIDATE_SHA: ${{ needs.preflight.outputs.sha }}
+          BRAIN_REAL_GATE0: ${{ vars.BRAIN_REAL_GATE0 }}
+          BRAIN_REAL_DRIVER_MINUTES: ${{ needs.preflight.outputs.driver_minutes }}
+          BRAIN_REAL_OPENAPI_SHA256: ${{ vars.BRAIN_REAL_OPENAPI_SHA256 }}
+          BRAIN_REAL_NODE_IMAGE: ${{ vars.BRAIN_REAL_NODE_IMAGE }}
+          BRAIN_REAL_NODE_MODULES: ${{ vars.BRAIN_REAL_NODE_MODULES }}
+          BRAIN_REAL_SEARCH_MS: ${{ vars.BRAIN_REAL_SEARCH_MS }}
+          BRAIN_REAL_INGEST_MS: ${{ vars.BRAIN_REAL_INGEST_MS }}
+          BRAIN_REAL_REBUILD_MS: ${{ vars.BRAIN_REAL_REBUILD_MS }}
           BRAIN_REAL_EVIDENCE_DIR: ${{ steps.evidence.outputs.raw }}
           BRAIN_REAL_COMPOSE: ${{ github.workspace }}/control/deploy/cognee/compose.yml
-        working-directory: candidate
-        run: |
-          test "$(git rev-parse HEAD)" = "$BRAIN_REAL_CANDIDATE_SHA"
-          bash deploy/cognee/run-real.sh
+          BRAIN_REAL_CANDIDATE_DIR: ${{ github.workspace }}/candidate
+        working-directory: control
+        run: bash deploy/cognee/run-real.sh
       - name: Remove the Cognee test project and its disposable data
-        if: always() && steps.control.outcome == 'success'
-        run: docker compose -f control/deploy/cognee/compose.yml down --volumes --timeout 10
+        id: cleanup
+        if: always() && steps.control.outcome == 'success' && needs.preflight.outputs.operation == 'real'
+        run: bash control/deploy/cognee/cleanup-real.sh "brain-real-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+      - name: Clean the specified real-test project on explicit dispatch
+        if: needs.preflight.outputs.operation == 'cleanup'
+        env:
+          PROJECT: ${{ needs.preflight.outputs.cleanup_project }}
+        run: bash control/deploy/cognee/cleanup-real.sh "$PROJECT"
       - name: Stage designated redacted evidence files
         id: collect
-        if: always() && steps.evidence.outcome == 'success'
+        if: always() && steps.evidence.outcome == 'success' && steps.cleanup.outcome == 'success'
         env:
           RAW: ${{ steps.evidence.outputs.raw }}
           SUITE_OUTCOME: ${{ steps.suite.outcome }}

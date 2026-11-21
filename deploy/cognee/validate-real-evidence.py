@@ -258,6 +258,28 @@ USER = [("POST", "/auth/register", (201,)), ("POST", "/auth/login", (200,))]
 TURN = REGISTERED + [OK]
 
 
+# BLK-BR-SEARCH (Owner 2026-11-21): every successful cognify is followed immediately by one
+# warm-up search with the dataset owner's credential (admin 5 s bound). It is not a measured
+# search; its real duration is recorded (run_start bootstrapWarmupMs, row details warmupMs).
+WARMUP = search(200)
+WARMUP_MAX_MS = 6_000  # 5 s client bound plus rounding up of the measured duration
+
+
+def warmed(plan):
+    result = []
+    for step in plan:
+        result.append(step)
+        if step[:2] == ("POST", "/cognify"):
+            result.append(WARMUP)
+    return result
+
+
+def warmup_durations(values, maximum=16):
+    require(type(values) is list and len(values) <= maximum)
+    for value in values:
+        count(value, WARMUP_MAX_MS)
+
+
 def required_sequences(row, details):
     if row == "BR-03":
         return [POSTURE + [search(details["providerStatus"])]]
@@ -306,9 +328,10 @@ def corroborate(row, details, events, paused):
         # Each four-permission snapshot runs concurrently via Promise.all.
         # Sort only within its fixed window, preserving both search boundaries.
         events = list(events)
-        for offset in (len(TWO_TARGETS), len(TWO_TARGETS) + len(GRANTS) + 2):
+        prefix = len(warmed(TWO_TARGETS))
+        for offset in (prefix, prefix + len(GRANTS) + 2):
             events[offset:offset + len(GRANTS)] = sorted(events[offset:offset + len(GRANTS)])
-    for plan in required_sequences(row, details):
+    for plan in map(warmed, required_sequences(row, details)):
         if len(plan) == len(events) and all(
             (method, route) == event[:2] and event[2] in statuses
             for (method, route, statuses), event in zip(plan, events)
@@ -330,7 +353,9 @@ def validate(directory, evidence, run, candidate, image, openapi, budget, succes
     start, *rows = map(decode, lines)
     require(type(start) is dict and start.keys() == METADATA | {"event", "input"})
     require(start["event"] == "run_start")
-    shape(start["input"], "partitions fixtureCount")
+    shape(start["input"], "partitions fixtureCount bootstrapWarmupMs")
+    # One warm-up per bootstrap partition; fewer only when bootstrap failed (then no row can pass).
+    warmup_durations(start["input"]["bootstrapWarmupMs"], len(PARTITIONS))
     require(start["input"]["partitions"] == PARTITIONS)
     count(start["input"]["fixtureCount"], 256)
     pins, fixture_count = inputs
@@ -370,8 +395,13 @@ def validate(directory, evidence, run, candidate, image, openapi, budget, succes
         if row in LANE_C:
             require(status == "LANE_C" and actual == "outside_lane_b")
         elif status == "PASS":
+            require(row in observations and type(actual) is dict and "warmupMs" in actual)
+            # One recorded warm-up per cognify observed inside this row.
+            warmup_durations(actual["warmupMs"])
+            cognified = sum(1 for event in observations[row] if event[:2] == ("POST", "/cognify"))
+            require(len(actual["warmupMs"]) == cognified)
+            actual = {key: value for key, value in actual.items() if key != "warmupMs"}
             validate_details(row, actual)
-            require(row in observations)
             corroborate(row, actual, observations[row], paused)
             if row == "BR-09":
                 require(actual["deadlinesMs"] == [min(200, search_ms), search_ms])
@@ -384,6 +414,8 @@ def validate(directory, evidence, run, candidate, image, openapi, budget, succes
         record = {key: entry[key] for key in ("id", "input", "expected", "actual", "status")}
         require(entry["artifactDigest"] == hashlib.sha256(canonical(record).encode()).hexdigest())
     require(seen == IDS.keys())
+    require(len(start["input"]["bootstrapWarmupMs"]) == len(PARTITIONS)
+            or all(entry["status"] != "PASS" for entry in rows))
     require(successful == all(entry["status"] in {"PASS", "LANE_C"} for entry in rows))
 
     measured = next((entry["actual"]["elapsedMs"] for entry in rows

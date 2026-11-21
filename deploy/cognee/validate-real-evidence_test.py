@@ -18,15 +18,15 @@ canonical, validate = validator["canonical"], validator["validate"]
 TRACE = {
     "BR-01": "anon deny ok",
     "BR-03": "anon deny ok deny",
-    "BR-04": "anon deny ok ok ok create add cognify anon deny ok ok ok",
-    "BR-05": "create add cognify anon deny ok ok ok ok",
-    "BR-06": "anon deny ok ok create add cognify anon deny ok ok ok",
+    "BR-04": "anon deny ok ok ok create add cognify warm anon deny ok ok ok",
+    "BR-05": "create add cognify warm anon deny ok ok ok ok",
+    "BR-06": "anon deny ok ok create add cognify warm anon deny ok ok ok",
     "BR-08": "anon deny ok",
     "BR-09": "anon deny ok ok",
-    "BR-11": ("create add cognify anon deny ok ok ok delete ok ok ok ok "
-              "create add cognify create add cognify anon deny ok ok ok ok ok ok"),
-    "BR-12": ("create add cognify anon deny ok ok ok create add cognify anon deny ok ok ok ok "
-              "create add cognify anon deny ok ok ok ok"),
+    "BR-11": ("create add cognify warm anon deny ok ok ok delete ok ok ok ok "
+              "create add cognify warm create add cognify warm anon deny ok ok ok ok ok ok"),
+    "BR-12": ("create add cognify warm anon deny ok ok ok create add cognify warm anon deny ok ok ok ok "
+              "create add cognify warm anon deny ok ok ok ok"),
     "BR-13": "grant ok revoke deny ok",
     "BR-14": "ok ok",
     "BR-17": "ok ok ok ok ok ok",
@@ -34,12 +34,12 @@ TRACE = {
     "BR-23": "anon deny ok ok ok ok ok ok anon deny ok ok ok ok ok ok",
     "BR-25": "list deny deny detail1 deny deny detail2 deny deny detail3 deny deny detail4",
     "BR-26": "deny deny list export foreignExport visualize foreignVisualize",
-    "BR-27": "register login create add cognify grant " + "anon deny ok ok ok " * 3 + "revoke",
+    "BR-27": "register login create add cognify warm grant " + "anon deny ok ok ok " * 3 + "revoke",
     "BR-29": "anon deny ok ok",
-    "BR-30": ("create create add cognify add cognify grant anon deny ok ok anon deny ok ok "
+    "BR-30": ("create create add cognify warm add cognify warm grant anon deny ok ok anon deny ok ok "
               "read write deleteGrant share ok ok share deleteGrant write read revoke"),
     "BR-31": "anon deny ok badLogin grant ok ok ok revoke",
-    "BR-33": ("create create add cognify add cognify grant anon deny ok ok anon deny ok ok "
+    "BR-33": ("create create add cognify warm add cognify warm grant anon deny ok ok anon deny ok ok "
               "ok ok deny ok grant2 ok revoke2 deny ok revoke"),
 }
 
@@ -54,6 +54,7 @@ def requests(row):
     routes = {
         "anon": ("POST", "/search", 401), "deny": ("POST", "/search", 403), "ok": ("POST", "/search", 200),
         "create": ("POST", "/datasets", 200), "add": ("POST", "/add", 200), "cognify": ("POST", "/cognify", 200),
+        "warm": ("POST", "/search", 200),
         "grant": ("POST", permission, 200), "revoke": ("DELETE", permission, 200),
         "grant2": ("POST", another, 200), "revoke2": ("DELETE", another, 200),
         "delete": ("DELETE", "/delete", 204), "list": ("GET", "/datasets", 200),
@@ -111,6 +112,18 @@ class OrderedRequests(unittest.TestCase):
             key, value = wrong[row]
             with self.subTest(row=row), self.assertRaises(ValueError):
                 validator["validate_details"](row, {**details, key: value})
+
+    def test_each_cognify_needs_exactly_one_warmup(self):
+        for row in [row for row in TRACE if "cognify" in TRACE[row]]:
+            tokens = TRACE[row].split()
+            records = requests(row)
+            index = tokens.index("warm")
+            with self.subTest(row=row, change="missing"), self.assertRaises(ValueError):
+                self.check(row, records[:index] + records[index + 1:])
+            with self.subTest(row=row, change="extra"), self.assertRaises(ValueError):
+                self.check(row, records[:index + 1] + [records[index]] + records[index + 1:])
+            with self.subTest(row=row, change="denied"), self.assertRaises(ValueError):
+                self.check(row, records[:index] + [("POST", "/search", 403)] + records[index + 1:])
 
     def test_reordering_grant_and_revoke_rejects_pass(self):
         records = requests("BR-13")
@@ -181,7 +194,7 @@ class Receipts(unittest.TestCase):
                          "openApiDigest": self.openapi, "postgresImage": validator["PG_IMAGE"], "node": "v22.22.2"},
         }
         self.entries = [{**metadata, "event": "run_start", "input": {
-            "partitions": validator["PARTITIONS"], "fixtureCount": size,
+            "partitions": validator["PARTITIONS"], "fixtureCount": size, "bootstrapWarmupMs": [1544, 12, 9, 8],
         }}]
         tap_lines = []
         for index, (row, plan) in enumerate(IDS.items(), 1):
@@ -190,7 +203,8 @@ class Receipts(unittest.TestCase):
             elif row == "BR-06":
                 status, tag = "PASS", "ok"
                 actual = {"protectedReads": 0, "outcome": "unverified", "before": fixture, "after": fixture,
-                          "verified": 1, "verifiedDigest": fixture, "omitted": 2, "reasons": ["denied", "unverified"]}
+                          "verified": 1, "verifiedDigest": fixture, "omitted": 2, "reasons": ["denied", "unverified"],
+                          "warmupMs": [1544]}
             else:
                 status, actual, tag = "FAIL", "bootstrap_or_provider_contract_failed", "not ok"
             proof = {"id": row, "input": {"fixtureManifestDigest": fixture, "scenario": plan}, "expected": plan,
@@ -254,6 +268,44 @@ class Receipts(unittest.TestCase):
         rebuild.write_bytes(b'x' * 2049)
         self.assertNotEqual(collect().returncode, 0)
 
+    def test_warmup_durations_are_recorded(self):
+        row = next(i for i, entry in enumerate(self.entries) if entry.get("id") == "BR-06")
+
+        def mutate(change):
+            entries = copy.deepcopy(self.entries)
+            change(entries)
+            for entry in entries[1:]:
+                proof = {key: entry[key] for key in ("id", "input", "expected", "actual", "status")}
+                entry["artifactDigest"] = hashlib.sha256(canonical(proof).encode()).hexdigest()
+            return entries
+
+        cases = {
+            "row warm-up missing": lambda e: e[row]["actual"].pop("warmupMs"),
+            "row warm-up count": lambda e: e[row]["actual"].__setitem__("warmupMs", [1544, 9]),
+            "row warm-up not a duration": lambda e: e[row]["actual"].__setitem__("warmupMs", ["1544"]),
+            "row warm-up beyond bound": lambda e: e[row]["actual"].__setitem__("warmupMs", [60_000]),
+            "bootstrap warm-ups missing": lambda e: e[0]["input"].pop("bootstrapWarmupMs"),
+            "bootstrap warm-ups too many": lambda e: e[0]["input"].__setitem__("bootstrapWarmupMs", [1] * 5),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                self.entries, original = mutate(change), self.entries
+                try:
+                    self.write_receipts()
+                    with self.assertRaises(ValueError):
+                        self.verify()
+                finally:
+                    self.entries = original
+        # A failed bootstrap may record fewer warm-ups, but then no row may pass.
+        self.entries[0]["input"]["bootstrapWarmupMs"] = [1544]
+        self.write_receipts()
+        with self.assertRaises(ValueError):
+            self.verify()
+        self.entries = mutate(lambda e: e[row].update(status="FAIL", actual="bootstrap_or_provider_contract_failed"))
+        self.tap.write_text(self.tap.read_text().replace(f"    ok {row} - BR-06", f"    not ok {row} - BR-06"))
+        self.write_receipts()
+        self.verify()
+
     def test_missing_receipts_are_rejected(self):
         with self.assertRaises(FileNotFoundError):
             self.verify()
@@ -314,8 +366,8 @@ class Receipts(unittest.TestCase):
                 self.verify()
 
     def test_pass_receipts_need_grant_revoke_and_all_outsider_reads(self):
-        for row, actual in (("BR-13", {"firstSearchMs": 1, "firstStatus": 403}),
-                            ("BR-25", {"partitions": 4, "modes": validator["MODES"]})):
+        for row, actual in (("BR-13", {"firstSearchMs": 1, "firstStatus": 403, "warmupMs": []}),
+                            ("BR-25", {"partitions": 4, "modes": validator["MODES"], "warmupMs": []})):
             index = int(row[3:])
             entry = self.entries[index]
             entry.update(status="PASS", actual=actual)

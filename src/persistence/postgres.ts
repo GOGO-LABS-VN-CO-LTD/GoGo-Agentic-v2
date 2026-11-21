@@ -262,7 +262,8 @@ const migrationsThroughS2 = ['0001_identity.sql', '0002_brain.sql', '0003_contro
   '0016_candidate_bytes.sql', '0017_plan_critique.sql', '0018_planning_benchmark.sql', '0019_owner_review.sql',
   '0020_replan.sql', '0021_owner_review_repair.sql', '0022_critique_authority.sql', '0023_verified_reviews.sql',
   '0024_critique_attest.sql', '0025_critique_attest_binding.sql', '0026_policy.sql'] as const;
-export const migrations = [...migrationsThroughS2, '0028_policy_facts.sql'] as const;
+const migrationsThroughS3 = [...migrationsThroughS2, '0028_policy_facts.sql'] as const;
+export const migrations = [...migrationsThroughS3, '0029_command_policy.sql'] as const;
 export const recovery014Migrations = [...migrationsThroughS2, '0027_policy_recovery.sql'] as const;
 
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys, release?: 'recovery/014'): Promise<void> {
@@ -281,8 +282,11 @@ export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMig
     if (release !== 'recovery/014' && history.rows.some(row => row.name === '0027_policy_recovery.sql')) {
       return deny('unknown_migration_history');
     }
-    const names = release === 'recovery/014' && !history.rows.some(row => row.name === '0028_policy_facts.sql')
-      ? recovery014Migrations : registered;
+    let names: readonly (typeof registered)[number][] = registered;
+    if (release === 'recovery/014' && !history.rows.some(row => row.name === '0029_command_policy.sql')) {
+      names = history.rows.some(row => row.name === '0028_policy_facts.sql')
+        ? [...migrationsThroughS3, '0027_policy_recovery.sql'] : recovery014Migrations;
+    }
     if (history.rows.length > names.length) return deny('unknown_migration_history');
     for (const [index, name] of names.entries()) {
       const source = sources.get(name);

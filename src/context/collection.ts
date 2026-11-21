@@ -108,12 +108,18 @@ export class ContextCollector {
     private readonly policy: IngressPolicy, private readonly consent?: ExportConsent, private readonly now = Date.now) {}
 
   async use<T>(context: TenantContext, target: GoalPath, items: readonly ScopedEvidence[], stage: Stage, caller: AbortSignal,
-    consume: (items: readonly Collected[], signal: AbortSignal, sql: Sql) => T | Promise<T>): Promise<T> {
+    consume: (items: readonly Collected[], signal: AbortSignal, sql?: Sql) => T | Promise<T>): Promise<T> {
     const path = GoalPathSchema.parse({ scope: target.scope, goalId: target.goalId });
     requireContext(context, path.scope, context.scopeEpoch);
     const refs = z.array(ScopedEvidence).max(64).parse(items);
     const requestDigest = canonicalDigest({ path, refs, subject: context.principal.subject });
     const action = stage === 'export' ? 'export' : 'read';
+    caller.throwIfAborted();
+    if (!refs.length) {
+      if (action === 'read') return consume([], caller);
+      this.receipt({ stage, code: 'evidence_denied', requestDigest, attempts: 1, disposition: 'abstain' });
+      throw new EvidenceFailure('evidence_denied');
+    }
     for (let attempt = 1; ; attempt++) {
       caller.throwIfAborted();
       let consuming = false;

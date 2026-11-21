@@ -584,6 +584,7 @@ export class ReasoningStore {
     const { inputs, manifest, invocation, keyId, digest, decisionDigest } = parsed.data;
     const lineage = canonicalDigest({ inputs, manifest, ...(decisionDigest ? { decisionDigest } : {}) });
     return this.collector.use(context, path, inputs, use, signal, async (evidence, lifetime, sql) => {
+      if (!sql) return deny('reasoning_evidence_changed');
       const current = provenanceManifest(evidence);
       const primary = decisionDigest ? current.slice(0, manifest.length) : current;
       if (canonicalDigest(primary) !== canonicalDigest(manifest)

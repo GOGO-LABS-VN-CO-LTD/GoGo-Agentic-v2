@@ -5,7 +5,7 @@ import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import type { GoalPath, Product } from '../contracts/scope.ts';
 import { deny, GoalPathSchema, id, ProductSchema } from '../contracts/scope.ts';
-import { CommandSchema, goalKey, readGoalHead, workflowKey } from '../persistence/commands.ts';
+import { CommandSchema, goalKey, readGoalHead, readGoalOwner, workflowKey } from '../persistence/commands.ts';
 import type { Commands } from '../persistence/commands.ts';
 import { goalResource, ingressRequest } from '../persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
@@ -74,14 +74,14 @@ export class GoalIngress {
 
   async redrive(context: TenantContext, path: GoalPath, input: unknown): Promise<void> {
     const request = redriveSchema.parse(input);
-    const policyRequest = await ingressRequest(this.policy, context, 'goal.read', goalResource(path), 'planning');
+    const target = GoalPathSchema.parse(path);
+    const policyRequest = await ingressRequest(this.policy, context, 'goal.redrive', goalResource(target), 'execution');
     await this.policy.gate.authorize(context, policyRequest, { kind: 'read' }, async sql => {
-      requireOperator(context, path.scope);
-      await readGoalHead(sql, path, this.environmentId);
-      const workflowId = opaqueWorkflowId(workflowKey(this.environmentId, path));
+      await readGoalHead(sql, target, this.environmentId);
+      const workflowId = opaqueWorkflowId(workflowKey(this.environmentId, target));
       await this.client.connection.withDeadline(Date.now() + 3_000, () =>
         this.client.workflow.getHandle(workflowId).signal(REDRIVE_SIGNAL, request));
-    }, { recheck: () => Promise.resolve(context.channel === 'cli' && context.principal.role === 'owner') });
+    }, { load: async sql => ({ goalOwner: (await readGoalOwner(sql, target)).owner }) });
   }
 
   // The CLI host supplies the verified session. Identity and scope never come from argv.

@@ -18,7 +18,7 @@ function legacyPolicy(broker: Pick<ConnectionBroker, 'run'>): IngressPolicy {
     grant: () => Promise.resolve(undefined),
     gate: {
       authorize: (context, request, _binding, work, checks) => broker.run(context, {
-        purpose: request.operation === 'goal.read' || request.operation === 'scope.read' || request.operation.startsWith('telegram.command.')
+        purpose: request.operation === 'goal.read' || request.operation === 'goal.redrive' || request.operation === 'scope.read' || request.operation.startsWith('telegram.command.')
           ? 'command' : request.purpose,
         action: request.operation === 'evidence.export' ? 'export' : 'read',
       }, async sql => {

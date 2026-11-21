@@ -440,7 +440,7 @@ await test('D-1..D-26 rolePolicyDigest moves with the contract and is pinned', (
   assert.notEqual(rolePolicyDigest(pinned), 'e8efd9b30ed8bfcbc60bc38a35a5192863cd444a553b4205d75cd481d5d7a098');
   assert.notEqual(rolePolicyDigest(pinned), '41dd6e55875aacbbc8b1df8f412bf4a1df501f4c1317fa421dac145613368b8f');
   assert.notEqual(rolePolicyDigest(pinned), '68e669a7e67dd62f1c8cf49a20d6b2df8da69a976bd604c940f19b0642dfb021');
-  assert.equal(rolePolicyDigest(pinned), 'e8bc2f49b0356ab07cc087476179ab304f2fb60ec6bbbf3e08d6d97bd716185f');
+  assert.equal(rolePolicyDigest(pinned), '4fffd29b0d4cb3137e0d93ababf72d5233b4dcc18a207c4bcb1744a26a7123c5');
 });
 
 await test('D-20/D-21/D-26 signing rows state the Owner role once; scope signing has no shared read', () => {

@@ -67,6 +67,7 @@ function telegram<const Id extends string>(name: Id, action: string, kind: 'read
 export const OPERATION_REGISTRY = Object.freeze([
   operation('goal.create', 'create', ['goal'], human, members, 'command', ['planning']),
   operation('goal.read', 'read', ['goal'], allChannels, allRoles, 'goal_read', ['planning', 'owner-review'], readOnly),
+  operation('goal.redrive', 'control', ['goal'], ['cli'], owner, 'command', ['execution'], signed),
   operation('goal.control.owner', 'control', ['goal'], human, owner, 'command', ['execution'], signed),
   operation('goal.control.worker', 'control', ['goal'], worker, ['service'], 'command', ['execution'], { order: 'workflow' }),
   // The recipient of a handoff answers it; decide() binds the caller to the wait's recipient digest.
@@ -83,8 +84,9 @@ export const OPERATION_REGISTRY = Object.freeze([
   operation('owner_review.respond', 'respond', ['approval'], human, owner, 'command', ['owner-review'], signed),
   operation('plan.answer', 'answer', ['plan'], human, owner, 'command', ['owner-review'], signed),
   operation('replan.resolve_exhaustion', 'resolve', ['plan'], human, owner, 'command', ['owner-review'], signed),
-  operation('replan.apply', 'replan', ['plan'], worker, ['service'], 'command', ['planning']),
+  operation('replan.apply', 'apply_replan', ['plan'], worker, ['service'], 'command', ['planning']),
   operation('replan.record_evidence', 'record', ['plan'], worker, ['service'], 'command', ['planning']),
+  operation('replan.record_owner_evidence', 'record', ['plan'], human, owner, 'command', ['planning'], signed),
   operation('reasoning.checkpoint', 'checkpoint', ['goal'], worker, ['service'], 'command', ['reason']),
   operation('reasoning.notice', 'record', ['goal'], worker, ['service'], 'command', ['reason']),
   operation('usage.append', 'append', ['usage'], worker, ['service'], 'finance', ['metering']),

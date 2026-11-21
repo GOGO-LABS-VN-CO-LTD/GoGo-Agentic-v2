@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Client } from '@temporalio/client';
 import { ContextCollector, EvidenceFailure, registeredEvidence } from '../../src/context/collection.ts';
-import { sha256, planDigest } from '../../src/contracts/digests.ts';
+import { canonicalDigest, sha256, planBytes, planDigest } from '../../src/contracts/digests.ts';
+import type { Event } from '../../src/contracts/domain.ts';
 import type { Grant, GrantRef, Resource } from '../../src/contracts/expansion.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { PolicyRequest } from '../../src/contracts/policy.ts';
 import { BrainQueries } from '../../src/persistence/brain.ts';
 import { Commands } from '../../src/persistence/commands.ts';
+import type { CommandAuthority } from '../../src/persistence/commands.ts';
 import { genesis } from '../../src/persistence/journal.ts';
 import { PolicyDenied, PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey } from '../../src/persistence/postgres.ts';
@@ -25,8 +27,12 @@ const roleContext = (role: typeof cli.principal.role, channel: typeof cli.channe
   ...session(owner, gogo, role), channel,
 }))(null);
 
-async function harness(context = cli, options: { grant?: boolean; exportAllowed?: boolean; purposes?: readonly string[] } = {}) {
+async function harness(context = cli, options: {
+  grant?: boolean; grantAction?: string; exportAllowed?: boolean; purposes?: readonly string[];
+  authority?: CommandAuthority; query?: (statement: string, args: readonly unknown[]) => Record<string, unknown>[] | undefined;
+} = {}) {
   const writes: string[] = [];
+  const signals: string[] = [];
   const decisions: { outcome: 'allow' | 'deny'; operation: string; value: unknown }[] = [];
   let grant: Grant | undefined;
   const pool: ConnectionPool = {
@@ -34,6 +40,11 @@ async function harness(context = cli, options: { grant?: boolean; exportAllowed?
     connect: () => Promise.resolve({
       release() {},
       query(statement, args = []) {
+        const fixtureRows = options.query?.(statement, args);
+        if (fixtureRows) {
+          if (/^(INSERT|UPDATE|DELETE) /i.test(statement)) writes.push(statement);
+          return Promise.resolve({ rows: fixtureRows, rowCount: fixtureRows.length });
+        }
         const rows: Record<string, unknown>[] = [];
         if (statement.includes('v2.lock_open_gate')) rows.push({ ready: true });
         else if (statement.includes('v2.resolve_principal') && args[2] === scopeKey(context.principal.scope)) rows.push({
@@ -53,6 +64,10 @@ async function harness(context = cli, options: { grant?: boolean; exportAllowed?
         else if (statement.includes('SELECT h.* FROM v2.goal_heads')) rows.push({
           revision: 1, sequence: 1, scope_epoch: context.scopeEpoch, plan_id: null, admission_open: false,
         });
+        else if (statement.includes('SELECT body FROM v2.goals')) rows.push({ body: {
+          version: 1, path, owner, phase: 'intake', objective: 'S4a Goal fixture', workflowSequence: 0, projectionLag: 0,
+          createdAt: '2026-01-01T00:00:00Z', environmentId: fixtureDeployment.environmentId,
+        } });
         else if (/^(INSERT|UPDATE|DELETE) /i.test(statement)) writes.push(statement);
         return Promise.resolve({ rows, rowCount: rows.length });
       },
@@ -65,13 +80,15 @@ async function harness(context = cli, options: { grant?: boolean; exportAllowed?
   const gate = new PolicyGate(principals);
   const policy = { gate, grant: (_context: typeof cli, request: Readonly<PolicyRequest>): Promise<GrantRef | undefined> => {
     if (options.grant !== true) return Promise.resolve(undefined);
-    const action = request.operation === 'evidence.export' ? 'export' : 'read';
+    const action = options.grantAction ?? (request.operation === 'evidence.export' ? 'export' : 'read');
     grant = direct(request.resource, request.purpose, action, options.exportAllowed === true, context);
     return Promise.resolve({ grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch });
   } };
-  const commands = new Commands(principals.transactions, policy);
-  const ingress = new GoalIngress(principals.transactions, commands, {} as Client, fixtureDeployment.environmentId, policy);
-  return { context: resolved, principals, gate, policy, commands, ingress, writes, decisions };
+  const commands = new Commands(principals.transactions, policy, options.authority, principals.transactions);
+  const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
+    workflow: { getHandle: () => ({ signal: (name: string) => { signals.push(name); return Promise.resolve(); } }) } } as unknown as Client;
+  const ingress = new GoalIngress(principals.transactions, commands, client, fixtureDeployment.environmentId, policy);
+  return { context: resolved, principals, gate, policy, commands, ingress, writes, decisions, signals };
 }
 
 function direct(resource: Resource, purpose: string, action: string, exportAllowed: boolean, context: typeof cli): Grant {
@@ -143,9 +160,46 @@ void test('S4a operator list and redrive are denied before Temporal without thei
   const f = await harness();
   await assert.rejects(f.ingress.operatorCli(f.context, ['list'], () => assert.fail('unauthorized list')), PolicyDenied);
   await assert.rejects(f.ingress.redrive(f.context, path, { incidentId: 'c497a8bb-91ed-4b36-ae6c-dc0faa0e22c2', parkGeneration: 1 }), PolicyDenied);
-  assert.deepEqual(f.decisions, ['scope.read', 'goal.read'].map(operation => ({
+  assert.deepEqual(f.decisions, ['scope.read', 'goal.redrive'].map(operation => ({
     outcome: 'deny', operation, value: 'grant_invalid_or_expired',
   })));
+});
+
+void test('G4S4A-F-01 read grants cannot signal redrive; the Goal Owner control grant can', async () => {
+  const incident = { incidentId: 'c497a8bb-91ed-4b36-ae6c-dc0faa0e22c2', parkGeneration: 1 };
+  const reader = await harness(cli, { grant: true });
+  await assert.rejects(reader.ingress.redrive(reader.context, path, incident), PolicyDenied);
+  assert.equal(reader.signals.length, 0);
+  assert.deepEqual(reader.decisions.map(({ outcome, operation }) => [outcome, operation]), [['deny', 'goal.redrive']]);
+  const operator = await harness(cli, { grant: true, grantAction: 'control' });
+  await operator.ingress.redrive(operator.context, path, incident);
+  assert.equal(operator.signals.length, 1);
+  assert.deepEqual(operator.decisions.map(({ outcome, operation }) => [outcome, operation]), [['allow', 'goal.redrive']]);
+});
+
+void test('G4S4A-F-06 empty evidence reads have no SQL and empty exports are denied', async () => {
+  const f = await harness();
+  const receipts: string[] = [];
+  const collector = new ContextCollector(f.principals.transactions, { read: 'reason', export: 'verify' },
+    () => assert.fail('empty batch resolved evidence'), receipt => receipts.push(receipt.code), f.policy,
+    () => assert.fail('empty batch asked for evidence consent'));
+  const signal = new AbortController().signal;
+  await collector.use(f.context, path, [], 'citation', signal, (items, _signal, sql) => {
+    assert.deepEqual(items, []);
+    assert.equal(sql, undefined);
+  });
+  await assert.rejects(collector.use(f.context, path, [], 'export', signal, () => assert.fail('empty export emitted')), EvidenceFailure);
+  assert.deepEqual(receipts, ['evidence_denied']);
+});
+
+void test('G4S4A-F-07 create requires the Goal Owner before writing an allow receipt', async () => {
+  const f = await harness(roleContext('employee'), { grant: true, grantAction: 'create' });
+  await assert.rejects(f.commands.execute(f.context, { ...command, kind: 'create_goal', goal: {
+    version: 1, path, owner, phase: 'intake', objective: 'S4a Goal fixture', workflowSequence: 0, projectionLag: 0,
+    createdAt: '2026-01-01T00:00:00Z', environmentId: fixtureDeployment.environmentId,
+  } }), PolicyDenied);
+  assert.deepEqual(f.decisions, [{ outcome: 'deny', operation: 'goal.create', value: 'policy_sql_recheck_denied' }]);
+  assert.deepEqual(f.writes, []);
 });
 
 void test('S4a R-EXP-1 export denies before emission without export permission, consent, or purpose', async () => {
@@ -193,4 +247,182 @@ void test('S4a evidence read gate precedes the reader and the export grant expos
   assert.equal(reads, 1);
   assert.deepEqual(collected, [item.ref]);
   assert.deepEqual(allowed.decisions, [{ outcome: 'allow', operation: 'evidence.export', value: { kind: 'read' } }]);
+});
+
+const replayTime = '2026-11-21T00:00:00Z';
+const expiresAt = '2300-01-01T00:00:00Z';
+
+function replayedEvent(input: Pick<Event, 'path' | 'commandId' | 'eventId' | 'correlationId'>): Event {
+  return { path: input.path, commandId: input.commandId, eventId: input.eventId, correlationId: input.correlationId,
+    version: 1, kind: 'goal_phase', sequence: 3, scopeEpoch: cli.scopeEpoch, occurredAt: replayTime, reference: evidence };
+}
+
+function inbox(input: object, event: Event) {
+  return { body: event, request_hash: canonicalDigest(input), actor_id: owner.actorId, principal_id: owner.principalId };
+}
+
+function planRows() {
+  const { plan } = planAuthority();
+  return [{ plan, digest: planDigest(plan), canonical_bytes: planBytes(plan), goal: {
+    version: 1, path, owner, phase: 'intake', objective: 'S4a Goal fixture', workflowSequence: 0, projectionLag: 0,
+    createdAt: '2026-01-01T00:00:00Z', environmentId: fixtureDeployment.environmentId,
+  } }];
+}
+
+void test('G4S4A-F-02 a recorded decision replay needs its callback session, channel and grant', async () => {
+  const live = planAuthority();
+  const signed = { ...callback(live), expiresAt };
+  const input = { ...command, expectedRevision: signed.expectedRevision, kind: 'record_decision', callback: signed };
+  const event = replayedEvent(input);
+  const grant = direct({ ...live.plan.path, kind: 'approval', taskId: null, resourceId: live.plan.path.planId },
+    'owner-review', 'approve', false, cli);
+  for (const [context, changedGrant, allowed] of [
+    [cli, false, true], [cli, true, false], [replaySession(cli, path)(address), false, false],
+    [createTrustedAdapter(() => ({ ...session(owner, gogo, 'owner'), sessionId: 'other-session' }))(null), false, false],
+  ] as const) {
+    const f = await harness(context, { grant: true, grantAction: 'approve', authority: {
+      resolvePlanDigests: () => Promise.resolve({
+        effectiveConfigDigest: live.effectiveConfigDigest, grantSnapshotDigest: live.grantSnapshotDigest, budgetPolicyDigest: live.budgetPolicyDigest,
+      }),
+      resolveDecision: (_context, _callback, resolved) => Promise.resolve({
+        version: 1, live: resolved, expected: signed, approvalId: 'approve-1', commandId: input.commandId,
+        authorization: { capability: { ...grant.capability, capabilityId: live.plan.approvalCapabilityId },
+          grant: { grantId: changedGrant ? 'different-grant' : grant.grantId, revision: 1, revokeEpoch: 1 } },
+        grants: { version: 1, now: replayTime, policyVersion: grant.policyVersion, denyWatermark: 0, replayedDenyWatermark: 0,
+          revokedGrantIds: [], grants: [{ ...grant, capability: { ...grant.capability, capabilityId: live.plan.approvalCapabilityId } }] },
+      }),
+      resolveReplan: () => assert.fail('unexpected replan'),
+    }, query: (sql) => {
+      if (sql.includes('FROM v2.inbox')) return [inbox(input, event)];
+      if (sql.includes('FROM v2.goal_heads')) return [{ revision: signed.expectedRevision + 1, sequence: event.sequence,
+        scope_epoch: cli.scopeEpoch, plan_id: live.plan.path.planId, admission_open: false }];
+      if (sql.includes('FROM v2.plan_versions')) return planRows();
+      if (sql.includes('clock_timestamp')) return [{ now: new Date(replayTime) }];
+      if (sql.includes('v2.policy_command_replay')) return [{ linked: true }];
+      if (sql.includes('v2.record_policy_allow')) throw Object.assign(new Error('duplicate_policy_allow'), { code: '23505' });
+    } });
+    if (allowed) {
+      assert.deepEqual(await f.commands.execute(f.context, input), event);
+      assert.deepEqual(f.decisions, []);
+    } else {
+      await assert.rejects(f.commands.execute(f.context, input), PolicyDenied);
+      assert.equal(f.decisions[0]?.outcome, 'deny');
+    }
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+void test('G4S4A-F-02 a consumed Owner review ticket still binds its session and Telegram topic', async () => {
+  const input = { ...command, expectedRevision: 2, kind: 'respond_owner_review', reviewId: 'c497a8bb-91ed-4b36-ae6c-dc0faa0e22c2',
+    token: 'ABCDEF1234567890123456', planDigest: null, response: { kind: 'question', text: 'How?' } };
+  const event = replayedEvent(input);
+  const telegram = replaySession(cli, path)(address);
+  const ticket = { reviewId: input.reviewId, owner, sessionId: telegram.sessionId, membershipEpoch: cli.scopeEpoch,
+    scopeEpoch: cli.scopeEpoch, telegram: address, commandRevision: 2, expiresAt, plan: null, question: null, runApprovalId: null,
+    buttons: [{ kind: 'question', token: input.token }] };
+  for (const [context, currentTopic, allowed] of [
+    [telegram, true, true], [telegram, false, false], [cli, true, false],
+  ] as const) {
+    const f = await harness(context, { grant: true, grantAction: 'respond', authority: {
+      reviewTelegramProduct: gogo, verifyReviewTopic: () => Promise.resolve(currentTopic),
+      resolvePlanDigests: () => assert.fail('unexpected plan lookup'),
+      resolveDecision: () => assert.fail('unexpected decision'),
+      resolveReplan: () => assert.fail('unexpected replan'),
+    }, query: sql => {
+      if (sql.includes('FROM v2.inbox')) return [inbox(input, event)];
+      if (sql.includes('FROM v2.goal_heads')) return [{ revision: 3, sequence: 3, scope_epoch: cli.scopeEpoch,
+        plan_id: null, admission_open: false }];
+      if (sql.includes('FROM v2.owner_reviews')) return [{ body: ticket }];
+      if (sql.includes('clock_timestamp')) return [{ now: new Date(replayTime) }];
+      if (sql.includes('v2.policy_command_replay')) return [{ linked: true }];
+      if (sql.includes('v2.record_policy_allow')) throw Object.assign(new Error('duplicate_policy_allow'), { code: '23505' });
+    } });
+    if (allowed) {
+      assert.deepEqual(await f.commands.execute(f.context, input), event);
+      assert.deepEqual(f.decisions, []);
+    } else {
+      await assert.rejects(f.commands.execute(f.context, input), PolicyDenied);
+      assert.deepEqual(f.decisions, [{ outcome: 'deny', operation: 'owner_review.respond', value: 'policy_sql_recheck_denied' }]);
+    }
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+void test('G4S4A-F-03 replay uses the committed wait and requires an exact linked receipt', async () => {
+  const input = { ...command, expectedRevision: 2, kind: 'goal_control',
+    control: { kind: 'answer', wait: evidence, epoch: 2, answer: { ...evidence, evidenceId: 'answer' } } };
+  const event = replayedEvent(input);
+  const prior = { kind: 'handoff', epoch: 2, digest: canonicalDigest(evidence), deadlineMs: Date.parse(expiresAt),
+    recipientDigest: canonicalDigest(owner) };
+  const current = { ...prior, kind: 'question', epoch: 5 };
+  for (const historicalOperation of ['goal.control.handoff_answer', 'goal.control.owner', undefined]) {
+    const f = await harness(cli, { grant: true, grantAction: 'control', query: (sql, args) => {
+      if (sql.includes('FROM v2.inbox')) return [inbox(input, event)];
+      if (sql.includes('FROM v2.goal_heads')) return [{ revision: 5, sequence: 5, scope_epoch: cli.scopeEpoch,
+        plan_id: null, admission_open: false, workflow_wait: current }];
+      if (sql.includes('SELECT wait FROM v2.workflow_steps')) return [{ wait: prior }];
+      if (sql.includes('v2.policy_command_replay')) {
+        assert.deepEqual(args.slice(0, 4), [path.goalId, input.commandId, canonicalDigest(input), 'goal.control.handoff_answer']);
+        return [{ linked: args[3] === historicalOperation }];
+      }
+      if (sql.includes('v2.record_policy_allow') && historicalOperation) {
+        throw Object.assign(new Error('duplicate_policy_allow'), { code: '23505' });
+      }
+    } });
+    if (historicalOperation === 'goal.control.handoff_answer') {
+      assert.deepEqual(await f.commands.execute(f.context, input), event);
+      assert.deepEqual(f.decisions, []);
+    } else {
+      await assert.rejects(f.commands.execute(f.context, input), PolicyDenied);
+      assert.deepEqual(f.decisions, [{
+        outcome: 'deny', operation: 'goal.control.handoff_answer', value: 'policy_command_receipt_mismatch',
+      }]);
+    }
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+void test('G4S4A-F-04 production plan answer is fail-closed for the Owner and verifier worker', async () => {
+  const { plan } = planAuthority();
+  for (const [context, reason] of [[cli, 'policy_sql_recheck_denied'], [roleContext('service', 'worker'), 'channel_not_allowed']] as const) {
+    const f = await harness(context, { grant: true, grantAction: 'answer', query: sql => sql.includes('FROM v2.goal_heads')
+      ? [{ revision: 2, sequence: 2, scope_epoch: cli.scopeEpoch, plan_id: plan.path.planId, admission_open: false }] : undefined });
+    await assert.rejects(f.commands.execute(f.context, { ...command, expectedRevision: 2, kind: 'answer_plan_question',
+      reviewId: 'c497a8bb-91ed-4b36-ae6c-dc0faa0e22c2', planDigest: planDigest(plan), answer: evidence }), PolicyDenied);
+    assert.deepEqual(f.decisions, [{ outcome: 'deny', operation: 'plan.answer', value: reason }]);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+void test('G4S4A-F-05 verified evidence selects the Owner or worker operation', async () => {
+  const { plan } = planAuthority();
+  const service = roleContext('service', 'worker');
+  for (const [kind, context, allowed] of [
+    ['owner_constraint', cli, true], ['scope_change', cli, true], ['failed_verification', service, true],
+    ['owner_constraint', service, false], ['failed_verification', cli, false],
+  ] as const) {
+    const f = await harness(context, { grant: true, grantAction: 'record', authority: {
+      readReplanEvidence: () => Promise.resolve({ kind, path: plan.path, planDigest: planDigest(plan), source: evidence,
+        taskIds: [plan.tasks[0]!.path.taskId] }),
+      resolvePlanDigests: () => assert.fail('unexpected plan digests'),
+      resolveDecision: () => assert.fail('unexpected decision'),
+      resolveReplan: () => assert.fail('unexpected replan'),
+    }, query: sql => {
+      if (sql.includes('FROM v2.goal_heads')) return [{ revision: 2, sequence: 2, scope_epoch: cli.scopeEpoch,
+        plan_id: plan.path.planId, admission_open: false }];
+      if (sql.includes('FROM v2.plan_versions')) return planRows();
+      if (sql.includes('clock_timestamp')) return [{ now: new Date(replayTime) }];
+      if (sql.startsWith('INSERT INTO v2.replan_triggers') || sql.startsWith('UPDATE v2.goal_heads')) return [{}];
+    } });
+    const result = f.commands.execute(f.context, { ...command, expectedRevision: 2, kind: 'record_replan_evidence', source: evidence });
+    if (allowed) {
+      assert.equal((await result).kind, 'replan');
+      assert.equal(f.writes.filter(sql => sql.startsWith('INSERT INTO v2.inbox')).length, 1);
+    } else {
+      await assert.rejects(result, PolicyDenied);
+      assert.deepEqual(f.writes, []);
+    }
+    assert.deepEqual(f.decisions.map(({ outcome, operation }) => [outcome, operation]),
+      [[allowed ? 'allow' : 'deny', kind === 'failed_verification' ? 'replan.record_evidence' : 'replan.record_owner_evidence']]);
+  }
 });

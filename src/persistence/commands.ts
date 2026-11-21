@@ -127,6 +127,9 @@ export type CommandAuthority = {
 };
 const OrderedProofSchema = z.strictObject({ lineage: z.uuid(), sequence: revision, token: digest });
 type OrderedProof = z.infer<typeof OrderedProofSchema>;
+const ProjectedWait = z.strictObject({
+  kind: z.enum(['question', 'handoff', 'approval', 'timer']), digest, epoch: revision, deadlineMs: revision, recipientDigest: digest.optional(),
+});
 
 const HeadSchema = z.object({
   revision: z.coerce.number().pipe(revision), sequence: z.coerce.number().pipe(revision),
@@ -142,10 +145,32 @@ const HeadSchema = z.object({
   workflow_needs_reconciliation: z.boolean().default(false),
   workflow_approval_requested: z.boolean().default(false),
   workflow_wake_sequence: z.coerce.number().pipe(revision).default(0),
-  workflow_wait: z.strictObject({
-    kind: z.enum(['question', 'handoff', 'approval', 'timer']), digest, epoch: revision, deadlineMs: revision, recipientDigest: digest.optional(),
-  }).nullish(),
+  workflow_wait: ProjectedWait.nullish(),
 });
+
+type PreparedCommand = {
+  decision?: { live: PlanAuthority; decision: DecisionAuthority };
+  replan?: { plan: PlanVersion; evidence: ReplanEvidence } | undefined;
+};
+
+function validGoalCreation(context: TenantContext, command: Extract<Command, { kind: 'create_goal' }>) {
+  return sameGoal(command.path, command.goal.path) && command.expectedRevision === 0
+    && context.principal.role === 'owner' && sameSubject(context.principal.subject, command.goal.owner);
+}
+
+function ownerReplanEvidence(evidence: ReplanEvidence) {
+  return evidence.kind === 'owner_constraint' || evidence.kind === 'scope_change';
+}
+
+function reviewTicketMatches(context: TenantContext, ticket: z.infer<typeof ReviewTicket>,
+  command: Extract<Command, { kind: 'respond_owner_review' }>, scopeEpoch: number, now: string) {
+  return sameSubject(ticket.owner, context.principal.subject) && ticket.sessionId === context.sessionId
+    && ticket.membershipEpoch === context.scopeEpoch && ticket.scopeEpoch === scopeEpoch
+    && Date.parse(ticket.expiresAt) > Date.parse(now)
+    && canonicalDigest(ticket.telegram) === canonicalDigest(context.telegram ?? null)
+    && (ticket.plan?.digest ?? null) === command.planDigest
+    && ticket.buttons.some(button => button.token === command.token && sameResponse(button, command.response));
+}
 
 export const workflowKey = (environmentId: string, path: GoalPath) => canonicalDigest({ environmentId, path });
 export const goalKey = (path: GoalPath) => [scopeKey(path.scope), path.goalId] as const;
@@ -336,13 +361,29 @@ export class Commands {
     return resolvePlanAuthority(context, state, authority.resolvePlanDigests.bind(authority));
   }
 
-  async #verifyReviewTopic(context: TenantContext, path: GoalPath) {
-    if (context.channel !== 'gogo_telegram') return;
+  async #reviewTopicMatches(context: TenantContext, path: GoalPath) {
+    if (context.channel !== 'gogo_telegram') return true;
     const product = this.authority?.reviewTelegramProduct;
     const verify = this.authority?.verifyReviewTopic?.bind(this.authority);
     const address = context.telegram;
-    if (!product || !sameScope(product, path.scope) || !verify || !address
-        || !await transactionIO(() => verify(context, path, address))) return deny('review_topic_mismatch');
+    return Boolean(product && sameScope(product, path.scope) && verify && address
+      && await transactionIO(() => verify(context, path, address)));
+  }
+
+  async #verifyReviewTopic(context: TenantContext, path: GoalPath) {
+    if (!await this.#reviewTopicMatches(context, path)) return deny('review_topic_mismatch');
+  }
+
+  async #replanEvidence(sql: Sql, context: TenantContext, command: Extract<Command, { kind: 'record_replan_evidence' }>,
+    head: z.infer<typeof HeadSchema>) {
+    const read = this.authority?.readReplanEvidence?.bind(this.authority);
+    if (!read || !head.plan_id || ['cancelling', 'cancelled', 'completed', 'abandoned'].includes(head.workflow_phase ?? '')) return;
+    const { plan } = await loadPlan(sql, context, command.path, head);
+    const evidence = ReplanEvidenceSchema.safeParse(await transactionIO(() => read(context, command.source, plan))).data;
+    if (evidence && evidence.kind !== 'rejected_approval' && samePlan(evidence.path, plan.path)
+        && evidence.planDigest === planDigest(plan) && canonicalDigest(evidence.source) === canonicalDigest(command.source)) {
+      return { plan, evidence };
+    }
   }
 
   #reviewNotice(path: GoalPath): Pick<Mutation, 'deliveryChannel'> {
@@ -528,9 +569,19 @@ export class Commands {
 
   async #authorizeCommand(sql: Sql, context: TenantContext, command: Command, purpose: string,
     head: z.infer<typeof HeadSchema> | undefined, proof: OrderedProof | undefined, finishingReasoning: boolean,
-    replay: Event | undefined) {
+    replay: Event | undefined, requestHash: string) {
     const { path, expectedRevision, correlationId } = command;
-    const operation = commandOperation(command, head?.workflow_wait ? { wait: head.workflow_wait } : undefined) ?? 'unregistered-command';
+    const prepared: PreparedCommand = {};
+    const answer = command.kind === 'goal_control' && command.control.kind === 'answer' ? command.control : undefined;
+    let wait = head?.workflow_wait;
+    if (replay && answer) {
+      const prior = (await sql.query(`SELECT wait FROM v2.workflow_steps WHERE (scope_id,goal_id,sequence)=($1,$2,$3)`,
+        [...goalKey(path), replay.sequence - 1])).rows[0];
+      wait = ProjectedWait.safeParse(prior?.wait).data;
+    }
+    if (command.kind === 'record_replan_evidence' && head) prepared.replan = await this.#replanEvidence(sql, context, command, head);
+    const operation = prepared.replan && ownerReplanEvidence(prepared.replan.evidence) ? 'replan.record_owner_evidence'
+      : commandOperation(command, wait ? { wait } : undefined) ?? 'unregistered-command';
     const row = operationRegistry.get(operation);
     let resource = goalResource(path);
     let approval: PolicyRequest['approval'];
@@ -538,7 +589,8 @@ export class Commands {
       'SELECT body FROM v2.owner_reviews WHERE (scope_id,goal_id,review_id)=($1,$2,$3)', [...goalKey(path), command.reviewId],
     )).rows[0]?.body).data : undefined;
     const planId = command.kind === 'publish_plan' ? command.plan.path.planId
-      : command.kind === 'record_decision' ? command.callback.path.planId : head?.plan_id ?? path.goalId;
+      : command.kind === 'record_decision' ? command.callback.path.planId
+        : replay && command.kind === 'apply_replan' ? command.decision.path.planId : ticket?.plan?.path.planId ?? head?.plan_id ?? path.goalId;
     if (row?.resourceKinds.includes('approval')) {
       const taskId = command.kind === 'record_decision' ? command.callback.taskId
         : command.kind === 'open_owner_review' ? command.taskId : ticket?.plan?.taskId ?? null;
@@ -553,25 +605,35 @@ export class Commands {
       if (saved?.approvalId === command.approvalId) approval = { path: { ...path, planId }, taskId: null, planDigest: saved.planDigest };
     }
     const request = await ingressRequest(this.policy, context, operation, resource, purpose,
-      { ...(!replay && { expectedRevision }), correlationId, ...(approval && { approval }) });
-    const rejectedTelegramAnswer = context.channel === 'gogo_telegram' && command.kind === 'goal_control' && command.control.kind === 'answer';
-    const prepared: { decision?: { live: PlanAuthority; decision: DecisionAuthority } } = {};
+      { expectedRevision, correlationId, ...(approval && { approval }) });
     await this.policy.gate.authorizeIn(sql, context, request, { kind: 'command', goalId: path.goalId, commandId: command.commandId }, {
-      commandReplay: Boolean(replay),
+      ...(replay && { commandReplay: { requestHash } }),
       recheck: async (_, decision) => {
-        if (rejectedTelegramAnswer || (command.kind === 'answer_plan_question' && (context.channel !== 'worker' || !this.verifiedAnswerBroker))) return false;
-        if (replay || command.kind !== 'record_decision') return true;
+        if (command.kind === 'answer_plan_question') return false;
+        if (answer && (context.channel === 'gogo_telegram' || (replay
+            && (wait?.epoch !== answer.epoch || wait.digest !== canonicalDigest(answer.wait))))) return false;
+        if (command.kind === 'create_goal') return validGoalCreation(context, command);
+        if (command.kind === 'record_replan_evidence') {
+          return Boolean(prepared.replan && (!ownerReplanEvidence(prepared.replan.evidence) || await this.#reviewTopicMatches(context, path)));
+        }
+        if (replay && command.kind === 'respond_owner_review') {
+          return Boolean(head && ticket && this.authority && (ticket.plan?.path.planId ?? null) === head.plan_id
+            && reviewTicketMatches(context, ticket, command, head.scope_epoch, await databaseTime(sql))
+            && await this.#reviewTopicMatches(context, path));
+        }
+        if (command.kind !== 'record_decision') return true;
         if (!head || !this.authority || context.channel === 'gogo_telegram') return false;
-        const live = await this.#livePlan(sql, context, path, head, this.authority);
+        // The command itself advanced the revision. Replay still checks the live plan and callback authority.
+        const live = await this.#livePlan(sql, context, path, replay ? { ...head, revision: expectedRevision } : head, this.authority);
         const resolve = this.authority.resolveDecision.bind(this.authority);
-        const authority = DecisionAuthoritySchema.parse(await transactionIO(() => resolve(context, command.callback.callbackId, live)));
-        if (!decision.grant || !sameGrant(decision.grant, authority.authorization.grant)) return false;
+        const authority = DecisionAuthoritySchema.safeParse(await transactionIO(() => resolve(context, command.callback.callbackId, live))).data;
+        if (!authority || !decision.grant || !sameGrant(decision.grant, authority.authorization.grant)) return false;
         const now = await databaseTime(sql);
         try {
           recordOwnerDecision(context, command.callback, { ...authority, live, commandId: command.commandId,
             grants: { ...authority.grants, now } });
         } catch (error) {
-          if (error instanceof Error && ['callback_binding_mismatch', 'current_owner_required', 'grant_invalid_or_expired',
+          if (error instanceof Error && ['callback_binding_mismatch', 'current_owner_required', 'stale_plan_binding', 'grant_invalid_or_expired',
             'grant_subject_action_resource_mismatch', 'delegation_not_attenuated'].includes(error.message)) return false;
           throw error;
         }
@@ -580,8 +642,7 @@ export class Commands {
       },
       load: async (_sql, _request, snapshot) => {
         const goalOwner = row?.approvalClass === 'owner_signature' && head ? (await readGoalOwner(sql, path)).owner : undefined;
-        const handoffWait = head?.workflow_wait?.kind === 'handoff' && head.workflow_wait.recipientDigest
-          ? { recipientDigest: head.workflow_wait.recipientDigest } : undefined;
+        const handoffWait = wait?.kind === 'handoff' && wait.recipientDigest ? { recipientDigest: wait.recipientDigest } : undefined;
         const replayedOrder = replay && proof && proof.sequence === replay.sequence - 1
           ? (await sql.query(`SELECT 1 FROM v2.workflow_steps WHERE (scope_id,goal_id,sequence,lineage,token)=($1,$2,$3,$4,$5)`,
             [...goalKey(path), proof.sequence, proof.lineage, proof.token])).rowCount === 1 : false;
@@ -597,13 +658,13 @@ export class Commands {
         if (!await controlGrantCurrent(sql, grant, saved)) return { workflowOrder };
         const ancestors = this.authority.resolveAdmissionAncestors?.bind(this.authority);
         const chain = grant.kind === 'delegated' && ancestors ? await transactionIO(() => ancestors(context, grant, live)) : [];
-        return { workflowOrder, approval: { kind: 'plan', live, approval: saved }, approvalGrants: {
+        return { workflowOrder, approval: { kind: 'plan', live: replay ? { ...live, revision: expectedRevision } : live, approval: saved }, approvalGrants: {
           version: 1, now: snapshot.now, policyVersion: grant.policyVersion, denyWatermark: snapshot.epoch.denyWatermark,
           replayedDenyWatermark: snapshot.epoch.denyWatermark, grants: [grant, ...chain], revokedGrantIds: [],
         } };
       },
     });
-    return prepared.decision;
+    return prepared;
   }
 
   recordReasoningNotice(context: TenantContext, path: GoalPath, fields: {
@@ -678,8 +739,8 @@ export class Commands {
     const subject = context.principal.subject;
     const replay = saved?.request_hash === requestHash && saved.actor_id === subject.actorId && saved.principal_id === subject.principalId
       ? EventSchema.parse(saved.body) : undefined;
-    const decision = command.kind === 'workflow_block' ? undefined
-      : await this.#authorizeCommand(sql, context, command, purpose, head, proof, finishingReasoning, replay);
+    const prepared = command.kind === 'workflow_block' ? undefined
+      : await this.#authorizeCommand(sql, context, command, purpose, head, proof, finishingReasoning, replay, requestHash);
     requireContext(context, command.path.scope, context.scopeEpoch);
     if (environmentId && (command.kind === 'create_goal' ? command.goal.environmentId !== environmentId
       : (await sql.query(`SELECT 1 FROM v2.goals WHERE (scope_id,goal_id)=($1,$2) AND body->>'environmentId'=$3`,
@@ -692,10 +753,7 @@ export class Commands {
       return replay;
     }
     if (command.kind === 'create_goal') {
-      if (!sameGoal(command.path, command.goal.path) || command.expectedRevision !== 0
-          || !sameSubject(context.principal.subject, command.goal.owner) || context.principal.role !== 'owner') {
-        return deny('invalid_goal_binding');
-      }
+      if (!validGoalCreation(context, command)) return deny('invalid_goal_binding');
       await insertGoal(sql, command.goal, context.scopeEpoch);
       head = await lockGoal(sql, command.path);
     }
@@ -708,7 +766,7 @@ export class Commands {
       return deny('goal_terminal');
     }
     if (head.revision !== command.expectedRevision) return deny('revision_conflict');
-    const mutation = await this.#apply(sql, context, command, head, proof, finishingReasoning, decision);
+    const mutation = await this.#apply(sql, context, command, head, proof, finishingReasoning, prepared);
     const event = EventSchema.parse({
       version: 1, path: command.path, eventId: command.eventId, commandId: command.commandId, kind: mutation.kind,
       sequence: head.sequence + 1, scopeEpoch: mutation.scopeEpoch, correlationId: command.correlationId,
@@ -744,7 +802,7 @@ export class Commands {
   }
 
   async #apply(sql: Sql, context: TenantContext, command: InternalCommand, head: Awaited<ReturnType<typeof lockGoal>>,
-    proof: OrderedProof | undefined, finishingReasoning: boolean, decisionAuthority?: { live: PlanAuthority; decision: DecisionAuthority }): Promise<Mutation> {
+    proof: OrderedProof | undefined, finishingReasoning: boolean, prepared?: PreparedCommand): Promise<Mutation> {
     const keys = [...goalKey(command.path)];
     const state = { planId: head.plan_id, scopeEpoch: head.scope_epoch, admissionOpen: head.admission_open };
     const reference = (evidenceId: string, body: unknown) => ({ evidenceId, revision: head.revision + 1, digest: canonicalDigest(body) });
@@ -763,8 +821,8 @@ export class Commands {
       case 'record_decision': {
         if (!this.authority) return deny('decision_authority_unavailable');
         if (context.channel === 'gogo_telegram') return deny('owner_review_required');
-        const live = decisionAuthority?.live ?? await this.#livePlan(sql, context, command.path, head, this.authority);
-        const authority = decisionAuthority?.decision ?? DecisionAuthoritySchema.parse(await transactionIO(
+        const live = prepared?.decision?.live ?? await this.#livePlan(sql, context, command.path, head, this.authority);
+        const authority = prepared?.decision?.decision ?? DecisionAuthoritySchema.parse(await transactionIO(
           this.authority.resolveDecision.bind(this.authority, context, command.callback.callbackId, live)));
         const approval = await this.#saveDecision(sql, context, live, command.callback, authority, command, head);
         let escalated = false;
@@ -847,12 +905,8 @@ export class Commands {
           WHERE (r.scope_id,r.goal_id,r.review_id)=($1,$2,$3)`, [...keys, command.reviewId])).rows[0];
         if (!row || row.consumed) return deny('owner_review_unavailable_or_consumed');
         const ticket = ReviewTicket.parse(row.body);
-        if (!sameSubject(ticket.owner, context.principal.subject) || ticket.sessionId !== context.sessionId
-            || ticket.membershipEpoch !== context.scopeEpoch || ticket.scopeEpoch !== head.scope_epoch
-            || !await reviewRevisionCurrent(sql, command.path, ticket.commandRevision, head.revision) || Date.parse(ticket.expiresAt) <= Date.parse(await databaseTime(sql))
-            || canonicalDigest(ticket.telegram) !== canonicalDigest(context.telegram ?? null)
-            || (ticket.plan?.digest ?? null) !== command.planDigest
-            || !ticket.buttons.some(button => button.token === command.token && sameResponse(button, command.response))) {
+        if (!reviewTicketMatches(context, ticket, command, head.scope_epoch, await databaseTime(sql))
+            || !await reviewRevisionCurrent(sql, command.path, ticket.commandRevision, head.revision)) {
           return deny('owner_review_binding_mismatch');
         }
         const live = head.plan_id ? await this.#livePlan(sql, context, command.path, head, this.authority) : null;
@@ -969,16 +1023,11 @@ export class Commands {
           needsReconciliation: head.workflow_needs_reconciliation || end, reference: reference(command.commandId, command) };
       }
       case 'record_replan_evidence': {
-        const read = this.authority?.readReplanEvidence?.bind(this.authority);
-        if (!read || ['cancelling', 'cancelled', 'completed', 'abandoned'].includes(head.workflow_phase ?? '')) {
+        if (!this.authority?.readReplanEvidence || ['cancelling', 'cancelled', 'completed', 'abandoned'].includes(head.workflow_phase ?? '')) {
           return deny('replan_evidence_authority_unavailable');
         }
-        const { plan } = await loadPlan(sql, context, command.path, head);
-        const trigger = ReplanEvidenceSchema.safeParse(await transactionIO(() => read(context, command.source, plan)));
-        if (!trigger.success || trigger.data.kind === 'rejected_approval'
-            || canonicalDigest(trigger.data.source) !== canonicalDigest(command.source)) return deny('recorded_replan_evidence_required');
-        const evidence = trigger.data;
-        if (evidence.kind === 'owner_constraint' || evidence.kind === 'scope_change') {
+        const { plan, evidence } = prepared?.replan ?? deny('recorded_replan_evidence_required');
+        if (ownerReplanEvidence(evidence)) {
           reviewOwner(context, await readGoalOwner(sql, command.path));
           await this.#verifyReviewTopic(context, command.path);
         } else if (context.channel !== 'worker') return deny('replan_worker_required');

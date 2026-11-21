@@ -62,7 +62,7 @@ type PolicyChecks = {
   load?: (sql: Sql, request: PolicyRequest, snapshot: Pick<PolicyAuthority, 'now' | 'epoch'>) => Promise<OperationFacts>;
   recheck?: (sql: Sql, decision: Readonly<PolicyDecision>) => Promise<boolean>;
   // A retry must reauthorize, but an exact committed inbox replay cannot acquire a second linked receipt.
-  commandReplay?: boolean;
+  commandReplay?: { requestHash: string };
 };
 
 export class PolicyGate {
@@ -166,27 +166,28 @@ export class PolicyGate {
       return reject(refusal(decision, 'policy_sql_recheck_denied'));
     }
 
+    if (checks.commandReplay) {
+      if (decision.binding.kind !== 'command') return reject(refusal(decision, 'policy_binding_required'));
+      const linked = await sql.query(`SELECT v2.policy_command_replay($1,$2,$3,$4,$5,$6,$7) AS linked`, [
+        decision.binding.goalId, decision.binding.commandId, checks.commandReplay.requestHash, row.operationId,
+        decision.requestDigest, decision.targetDigest, request.correlationId,
+      ]);
+      if (linked.rows[0]?.linked !== true) return reject(refusal(decision, 'policy_command_receipt_mismatch'));
+      return Object.freeze(decision);
+    }
+
     const grant = decision.grant && { ...decision.grant, scopeId: scopeKey(request.resource.scope) };
-    const replay = checks.commandReplay === true && decision.binding.kind === 'command';
     try {
-      if (replay) await sql.query('SAVEPOINT policy_command_replay');
       await sql.query('SELECT v2.record_policy_allow($1,$2,$3,$4,$5)', [
         receipt(decision, request.correlationId), row.operationId, row.privilege, decision.binding, grant,
       ]);
     } catch (error) {
-      if (replay && error instanceof Error && error.message === 'duplicate_policy_allow'
-          && (error as { code?: string }).code === '23505') {
-        await sql.query('ROLLBACK TO SAVEPOINT policy_command_replay');
-        await sql.query('RELEASE SAVEPOINT policy_command_replay');
-        return Object.freeze(decision);
-      }
       if (databaseRefusal(error)) return reject(refusal(decision, 'policy_sql_recheck_denied'));
       return rollbackWith(sql, new Error('policy_receipt_unavailable'), () => {
         this.signal('policy_receipt_unavailable', decision.decisionId);
         return Promise.resolve();
       });
     }
-    if (replay) await sql.query('RELEASE SAVEPOINT policy_command_replay');
     const recorded = Object.freeze(decision);
     this.#recorded.add(recorded);
     return recorded;

@@ -139,6 +139,15 @@ handoff proofs depend on the Activity integration. Gate 0 must establish the
 actual search envelope, stable chunk provenance and single-source delete
 contract before the corresponding rows can pass.
 
+## Evidence contract selection and C-OPS (A3 S1, Refs #81)
+
+Trusted policy in `contract-policy.json` selects the evidence contract before dispatch. The driver and the legacy validator refuse to run unless it selects `legacy`. Revision 2 of A3 (`a3-rev2`) needs `v2Admission: open`. A3 S1 ships with admission closed, so the v2 contract is dormant, and the contract version is never inferred from which files are present.
+
+- `cops.py` defines the versioned C-OPS channel. The suite writes one argument-free request per sequence number. Control checks the sequence, the per-row schedule, the quota and the order, runs only enabled operations, writes a filtered ack and appends a hash-chained `control-ops.jsonl` that a terminal record seals. S1 enables `pause`, `unpause` and `resource-mark`. The operations for BR-02, BR-16, BR-18, BR-28 and BR-32 are schema-only and refused until their steps merge. The legacy contract keeps its one-shot pause controller.
+- `sampler.py` is the host-side, read-only resource sampler (Owner D-6). It runs only `docker stats --no-stream` and `docker inspect`. Every sample carries the run ID, the candidate SHA and a timestamp.
+- `contract_v2.py` holds the ten-file set and the closed schemas of the four control files. The validator rejects resource data from another run, data outside the run window, gaps over 10 s and a component that is down outside a journaled outage. Its entry point stays dormant until trusted policy selects v2 and the row validators merge (S5, S8, S11).
+- `cops_test.py` runs offline in `npm run check` through `test/contracts/brain-real-control.test.ts`.
+
 ## Gate 0 · Refs #9
 
 ### Cửa sổ đo do Owner duyệt

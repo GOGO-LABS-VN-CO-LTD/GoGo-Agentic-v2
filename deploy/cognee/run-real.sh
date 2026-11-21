@@ -8,6 +8,10 @@ fail() { printf '%s\n' "BLOCKED: $1" >&2; exit 1; }
 [[ ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[0-9]+$ ]] || fail 'missing workflow run identity'
 [[ ${BRAIN_REAL_CANDIDATE_SHA:-} =~ ^[a-f0-9]{40}$ ]] || fail 'invalid candidate SHA'
 control=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+# Trusted policy selects the evidence contract before dispatch (A3 rev2 §2). Only legacy runs here;
+# the A3 revision 2 contract stays dormant until policy opens v2 admission.
+contract=$(python3 -IB "$control/cops.py" select "$control/contract-policy.json") || fail 'contract selection refused'
+[[ "$contract" == legacy ]] || fail 'contract v2 is dormant'
 compose_file=${BRAIN_REAL_COMPOSE:?}
 [[ "$compose_file" == "$control/compose.yml" ]] || fail 'protected Compose path required'
 candidate=${BRAIN_REAL_CANDIDATE_DIR:?}

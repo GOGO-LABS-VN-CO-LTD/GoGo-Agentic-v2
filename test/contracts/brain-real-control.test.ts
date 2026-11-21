@@ -271,3 +271,22 @@ void test('brain-real evidence validator regressions pass without host or Docker
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
+
+void test('A3 S1 C-OPS, read-only sampler and dormant v2 contract regressions pass without host or Docker access', () => {
+  const suite = fileURLToPath(new URL('cops_test.py', deploy));
+  const result = spawnSync('python3', ['-IB', suite], { encoding: 'utf8' });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
+void test('A3 S1 the driver selects the legacy contract before any Docker call, and v2 ships dormant', () => {
+  const policy = JSON.parse(readFileSync(new URL('contract-policy.json', deploy), 'utf8')) as unknown;
+  assert.deepEqual(policy, { version: 1, contractVersion: 'legacy', v2Admission: 'closed' });
+  const selection = driver.indexOf('cops.py" select "$control/contract-policy.json"');
+  assert.ok(selection > 0);
+  assert.match(driver, /\[\[ "\$contract" == legacy \]\] \|\| fail 'contract v2 is dormant'/);
+  assert.ok(selection < driver.indexOf('docker '), 'contract selection must precede the first Docker call');
+  const selected = spawnSync('python3', ['-IB', script('cops.py'), 'select', script('contract-policy.json')], { encoding: 'utf8' });
+  assert.equal(selected.status, 0, selected.stderr);
+  assert.equal(selected.stdout.trim(), 'legacy');
+});

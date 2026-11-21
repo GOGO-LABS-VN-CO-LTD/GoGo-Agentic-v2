@@ -20,8 +20,11 @@ TRACE = {
     "BR-04": "anon deny ok ok ok create add cognify anon deny ok ok ok",
     "BR-05": "create add cognify anon deny ok ok ok ok",
     "BR-06": "anon deny ok ok create add cognify anon deny ok ok ok",
+    "BR-07": "create add cognify anon deny ok ok ok",
     "BR-08": "anon deny ok",
     "BR-09": "anon deny ok ok",
+    "BR-10": ("register login create add cognify grant grant2 anon deny ok ok ok anon deny ok ok ok "
+              "revoke revoke2"),
     "BR-11": ("create add cognify anon deny ok ok ok delete ok ok ok ok "
               "create add cognify create add cognify anon deny ok ok ok ok ok ok"),
     "BR-12": ("create add cognify anon deny ok ok ok create add cognify anon deny ok ok ok ok "
@@ -33,6 +36,8 @@ TRACE = {
     "BR-23": "anon deny ok ok ok ok ok ok anon deny ok ok ok ok ok ok",
     "BR-25": "list deny deny detail1 deny deny detail2 deny deny detail3 deny deny detail4",
     "BR-26": "deny deny list export foreignExport visualize foreignVisualize",
+    "BR-27": "register login create add cognify grant " + "anon deny ok ok ok " * 3 + "revoke",
+    "BR-28": "register login create add cognify grant " + "anon deny ok ok ok " * 2 + "revoke",
     "BR-29": "anon deny ok ok",
     "BR-30": ("create create add cognify add cognify grant anon deny ok ok anon deny ok ok "
               "read write deleteGrant share ok ok share deleteGrant write read revoke"),
@@ -93,6 +98,22 @@ class OrderedRequests(unittest.TestCase):
                     with self.subTest(row=row, index=i, change=change), self.assertRaises(ValueError):
                         self.check(row, records[:i] + change + records[i + 1:])
 
+    def test_wired_activity_row_details(self):
+        valid = {
+            "BR-07": {"outcome": "ok", "searchCalls": 1, "verified": 1},
+            "BR-10": {"outcomes": ["ok", "ok"], "searchCalls": 2, "verifiedDigest": "a" * 64},
+            "BR-27": {"outcomes": ["ok", "denied", "denied", "denied", "ok", "denied", "ok"], "searchCalls": 3,
+                      "deniedProviderCalls": 0},
+            "BR-28": {"outcomes": ["ok", "denied", "ok"], "searchCalls": 2, "before": "b" * 64, "after": "b" * 64},
+        }
+        wrong = {"BR-07": ("verified", 2), "BR-10": ("outcomes", ["ok", "denied"]),
+                 "BR-27": ("deniedProviderCalls", 1), "BR-28": ("after", "c" * 64)}
+        for row, details in valid.items():
+            validator["validate_details"](row, details)
+            key, value = wrong[row]
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                validator["validate_details"](row, {**details, key: value})
+
     def test_reordering_grant_and_revoke_rejects_pass(self):
         records = requests("BR-13")
         records[0], records[2] = records[2], records[0]
@@ -123,6 +144,9 @@ class OrderedRequests(unittest.TestCase):
             self.check("BR-09", records, paused=False)
         with self.assertRaises(ValueError):
             self.check("BR-09", records + records[-1:] * 3)
+        # A denied wired turn makes no provider call; an extra search in BR-27 fails.
+        with self.assertRaises(ValueError):
+            self.check("BR-27", requests("BR-27")[:-1] + [requests("BR-27")[-2], requests("BR-27")[-1]])
         records = requests("BR-11")
         index = TRACE["BR-11"].split().index("delete")
         catalog = requests("BR-25")[3][1] + "/data"

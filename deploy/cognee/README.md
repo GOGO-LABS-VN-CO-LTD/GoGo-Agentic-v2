@@ -24,6 +24,10 @@ PR #69. A `real` run fails hosted preflight before requesting the Mac mini if
 that SHA lacks the suite entry point or either suite helper. Until the suite
 lands on `develop`, the scheduled `real` run is subject to the same check.
 
+Hosted preflight and the driver both export the candidate with
+`export-candidate.sh` (`git archive` plus the suite-file check), so an
+`export-ignore` attribute cannot hide a suite file from preflight only.
+
 The driver mounts the candidate export, control fixtures, control matrix and
 host pause acknowledgements read-only. The candidate suite runs inside the
 suite container. The host validator hashes the exported candidate harness and
@@ -40,6 +44,29 @@ under the procedure below.
 The optional MacBook relay needs its separately reviewed digest and session
 window. This Compose file supplies the internal Mac mini service used by the
 real workflow and Gate 0.
+
+Suite container caps. Gate 0 phase e ran Cognee (2 CPU, 3 GiB, 10 GiB) beside
+two 1 CPU / 1 GiB containers (Postgres and Temporal). The real run uses the
+same cap envelope: Cognee, the registry at 1 CPU / 1 GiB and the suite at
+1 CPU / 1 GiB, 4 CPU and 5 GiB in total. Gate 0 measured that envelope with
+other workloads, not with this suite. The suite's own usage is first measured
+by the first real run. These caps stop a faulty suite from starving Cognee or
+the host before the time budget ends:
+
+| Limit | Value |
+| --- | --- |
+| CPU | `--cpus 1` |
+| Memory | `--memory 1g --memory-swap 1g` (no swap), `--oom-score-adj 1000` so the suite is killed before Cognee |
+| Processes | `--pids-limit 256`, `--ulimit nofile=1024:1024` |
+| One file in `/work` | `--ulimit fsize` 16 MiB |
+| `/work` total | 64 MiB and 4096 entries. `suite-quota.sh` checks every second, and an unreadable entry counts as a breach. On breach it kills the suite and the run fails BLOCKED. The bound is soft by one poll interval. |
+| stdout/stderr | Hard cap of 8 MiB through `head -c`. Reaching the cap fails the run. `--log-driver none` keeps no daemon-side copy. |
+
+The suite runs as the runner UID and may leave unreadable directories in
+`/work`. `cleanup-scratch.sh` restores owner permissions without following
+symlinks, removes the scratch, and exits 1 if any candidate data remains. The
+driver calls it on exit. The workflow cleanup step calls it again through
+`cleanup-real.sh PROJECT RAW_DIR` for a driver that was killed.
 
 Use the workflow's `cleanup` operation with the exact
 `brain-real-RUN_ID-RUN_ATTEMPT` project name to remove leftovers. The external model cache survives project

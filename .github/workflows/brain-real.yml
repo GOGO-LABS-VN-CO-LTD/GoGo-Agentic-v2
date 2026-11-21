@@ -88,15 +88,12 @@ jobs:
         env:
           CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
         run: |
-          for path in test/brain-real/{matrix.test,provider,registry}.ts; do
-            case "$(git -C candidate ls-tree "$CANDIDATE_SHA" -- "$path")" in
-              '100644 blob '*|'100755 blob '*) ;;
-              *)
-                printf 'BLOCKED: Candidate is missing a regular suite file (%s).\n' "$path" | tee -a "$GITHUB_STEP_SUMMARY" >&2
-                exit 1
-                ;;
-            esac
-          done
+          # Same export as the Mac mini driver, so export-ignore cannot hide a suite file here.
+          export_dir=$(mktemp -d)
+          if ! message=$(bash control/deploy/cognee/export-candidate.sh "$PWD/candidate" "$CANDIDATE_SHA" "$export_dir" 2>&1); then
+            printf '%s\n' "$message" | tee -a "$GITHUB_STEP_SUMMARY" >&2
+            exit 1
+          fi
       - name: Validate control Compose project
         run: |
           docker compose --env-file /dev/null -f control/deploy/cognee/compose.yml \
@@ -168,7 +165,9 @@ jobs:
       - name: Remove the Cognee test project and its disposable data
         id: cleanup
         if: always() && steps.control.outcome == 'success' && needs.preflight.outputs.operation == 'real'
-        run: bash control/deploy/cognee/cleanup-real.sh "brain-real-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        env:
+          RAW: ${{ steps.evidence.outputs.raw }}
+        run: bash control/deploy/cognee/cleanup-real.sh "brain-real-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" "$RAW"
       - name: Clean the specified real-test project on explicit dispatch
         if: needs.preflight.outputs.operation == 'cleanup'
         env:

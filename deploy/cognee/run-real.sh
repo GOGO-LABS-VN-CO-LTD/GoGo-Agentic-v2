@@ -43,7 +43,14 @@ container=''
 sampler=''
 watchdog=''
 fault_controller=''
+quota_watch=''
 started=$SECONDS
+# Suite caps (README "Suite container caps"). With the registry this keeps
+# the Gate 0 phase e envelope: Cognee 2 CPU / 3 GiB plus two 1 CPU / 1 GiB
+# containers. No swap; the suite dies before Cognee under memory pressure.
+suite_tap_max=$(( 8 * 1024 * 1024 ))
+suite_work_kib=$(( 64 * 1024 ))
+suite_work_entries=4096
 
 finish() {
   status=$?
@@ -51,6 +58,7 @@ finish() {
   trap '' INT TERM HUP
   [[ -z "$watchdog" ]] || kill "$watchdog" 2>/dev/null || true
   [[ -z "$sampler" ]] || kill "$sampler" 2>/dev/null || true
+  [[ -z "$quota_watch" ]] || kill "$quota_watch" 2>/dev/null || true
   if [[ -n "$fault_controller" ]]; then
     kill "$fault_controller" 2>/dev/null || true
     wait "$fault_controller" 2>/dev/null || true
@@ -70,19 +78,21 @@ finish() {
   if [[ "$owns_project" == 1 ]]; then
     bash "$control/cleanup-real.sh" "$project" >/dev/null 2>&1 || status=1
   fi
-  rm -rf -- "$scratch"
+  # The suite left /work with modes of its choosing; remove it regardless and
+  # fail if any candidate data stays on the runner.
+  bash "$control/cleanup-scratch.sh" "$evidence" || status=1
   exit "$status"
 }
 trap finish EXIT
 trap 'exit 124' HUP INT TERM
 
 # Export only the reviewed tree. The candidate checkout and its .git stay off the mount.
-mkdir "$scratch/source" "$scratch/source/node_modules" "$scratch/runtime" "$scratch/acks"
-git -C "$candidate" archive "$BRAIN_REAL_CANDIDATE_SHA" | tar -x -C "$scratch/source"
+# Hosted preflight runs the same export, so both see the same archive content.
+mkdir "$scratch/source" "$scratch/runtime" "$scratch/acks"
+bash "$control/export-candidate.sh" "$candidate" "$BRAIN_REAL_CANDIDATE_SHA" "$scratch/source" ||
+  fail 'candidate archive is missing the brain-real suite'
+mkdir "$scratch/source/node_modules"
 chmod 755 "$scratch/source"
-for file in "$scratch/source"/test/brain-real/{matrix.test,provider,registry}.ts; do
-  [[ -f "$file" && ! -L "$file" ]] || fail 'candidate archive is missing the brain-real suite'
-done
 
 # Leave time for the project-scoped cleanup before the workflow's step deadline.
 (( BRAIN_REAL_DRIVER_MINUTES * 60 > 20 )) || fail 'insufficient driver budget'
@@ -178,7 +188,12 @@ docker exec "$container" sh -ec '
 printf '%s\n' 'offline-config-and-external-ipv4-route-blocked' > "$scratch/runtime/egress"
 cp "$evidence/auth-posture.txt" "$evidence/pin.json" "$evidence/cognee-redacted.log" "$scratch/runtime/"
 set +e
+# Output is hard-capped by head; the CLI dies on SIGPIPE and the container is
+# killed below. /work is capped by suite-quota.sh and the per-file fsize ulimit.
+(
 docker run --rm --pull never --name "$suite" --label "$label" --network "$network" --read-only \
+  --cpus 1 --memory 1g --memory-swap 1g --pids-limit 256 --oom-score-adj 1000 \
+  --ulimit nofile=1024:1024 --ulimit fsize=16777216:16777216 --log-driver none \
   --cap-drop ALL --security-opt=no-new-privileges --user "$(id -u):$(id -g)" --workdir /suite \
   --mount "type=bind,source=$scratch/source,target=/suite,readonly" \
   --mount "type=bind,source=$control/../../test/fixtures/brain-synthetic,target=/suite/test/fixtures/brain-synthetic,readonly" \
@@ -190,11 +205,21 @@ docker run --rm --pull never --name "$suite" --label "$label" --network "$networ
   --env BRAIN_REAL_CANDIDATE_SHA --env BRAIN_REAL_OPENAPI_SHA256 --env BRAIN_REAL_SEARCH_MS --env BRAIN_REAL_INGEST_MS \
   --env BRAIN_REAL_REBUILD_MS --env BRAIN_REAL_EVIDENCE_DIR=/work \
   "$BRAIN_REAL_NODE_IMAGE" node --import tsx --test --test-reporter=tap --test-concurrency=1 \
-    test/brain-real/matrix.test.ts > "$scratch/raw-tap" 2>&1 &
+    test/brain-real/matrix.test.ts 2>&1 | head -c "$suite_tap_max" > "$scratch/raw-tap"
+) &
 suite_process=$!
+bash "$control/suite-quota.sh" "$scratch/runtime" "$scratch/quota-exceeded" "$suite" \
+  "$suite_work_kib" "$suite_work_entries" &
+quota_watch=$!
 wait "$suite_process"
 result=$?
+kill "$quota_watch" 2>/dev/null
+wait "$quota_watch" 2>/dev/null
+quota_watch=''
+docker kill "$suite" >/dev/null 2>&1
 set -e
+[[ ! -e "$scratch/quota-exceeded" ]] || fail "suite exceeded its /work quota ($(<"$scratch/quota-exceeded"))"
+(( $(wc -c < "$scratch/raw-tap") < suite_tap_max )) || fail 'suite output reached the TAP cap'
 # Preserve only TAP structure and the fixed row IDs. Receipts supply diagnostics.
 LC_ALL=C awk '
   /^TAP version [0-9]+$/ || /^[[:space:]]*1\.\.[0-9]+$/ ||

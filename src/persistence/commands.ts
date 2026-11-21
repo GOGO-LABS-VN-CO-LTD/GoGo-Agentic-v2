@@ -149,6 +149,7 @@ const HeadSchema = z.object({
 });
 
 type PreparedCommand = {
+  responseTicket?: () => Promise<ReviewTicket>;
   decision?: { live: PlanAuthority; decision: DecisionAuthority };
   replan?: { plan: PlanVersion; evidence: ReplanEvidence } | undefined;
 };
@@ -531,6 +532,18 @@ export class Commands {
     });
   }
 
+  async #responseTicket(sql: Sql, context: TenantContext, command: Extract<Command, { kind: 'respond_owner_review' }>,
+    head: z.infer<typeof HeadSchema>, ticket: ReviewTicket | undefined, consumed: boolean, replay: boolean) {
+    if (!ticket || (!replay && consumed)) return deny('owner_review_unavailable_or_consumed');
+    await this.#verifyReviewTopic(context, command.path);
+    if ((ticket.plan?.path.planId ?? null) !== head.plan_id
+        || !reviewTicketMatches(context, ticket, command, head.scope_epoch, await databaseTime(sql))
+        || (!replay && !await reviewRevisionCurrent(sql, command.path, ticket.commandRevision, head.revision))) {
+      return deny('owner_review_binding_mismatch');
+    }
+    return ticket;
+  }
+
   async #reviewQuestion(sql: Sql, context: TenantContext, path: GoalPath, head: Awaited<ReturnType<typeof lockGoal>>,
     plan: PlanVersion | undefined) {
     const { wait, source } = await currentWait(sql, path, head);
@@ -585,9 +598,15 @@ export class Commands {
     const row = operationRegistry.get(operation);
     let resource = goalResource(path);
     let approval: PolicyRequest['approval'];
-    const ticket = command.kind === 'respond_owner_review' && head ? ReviewTicket.safeParse((await sql.query(
-      'SELECT body FROM v2.owner_reviews WHERE (scope_id,goal_id,review_id)=($1,$2,$3)', [...goalKey(path), command.reviewId],
-    )).rows[0]?.body).data : undefined;
+    const review = command.kind === 'respond_owner_review' && head ? (await sql.query(
+      `SELECT r.body, s.review_id AS consumed FROM v2.owner_reviews r LEFT JOIN v2.owner_review_responses s USING (scope_id,goal_id,review_id)
+       WHERE (r.scope_id,r.goal_id,r.review_id)=($1,$2,$3)`, [...goalKey(path), command.reviewId],
+    )).rows[0] : undefined;
+    const ticket = review && ReviewTicket.safeParse(review.body).data;
+    if (command.kind === 'respond_owner_review' && head) {
+      let checked: Promise<ReviewTicket> | undefined;
+      prepared.responseTicket = () => checked ??= this.#responseTicket(sql, context, command, head, ticket, Boolean(review?.consumed), Boolean(replay));
+    }
     const planId = command.kind === 'publish_plan' ? command.plan.path.planId
       : command.kind === 'record_decision' ? command.callback.path.planId
         : replay && command.kind === 'apply_replan' ? command.decision.path.planId : ticket?.plan?.path.planId ?? head?.plan_id ?? path.goalId;
@@ -616,10 +635,16 @@ export class Commands {
         if (command.kind === 'record_replan_evidence') {
           return Boolean(prepared.replan && (!ownerReplanEvidence(prepared.replan.evidence) || await this.#reviewTopicMatches(context, path)));
         }
-        if (replay && command.kind === 'respond_owner_review') {
-          return Boolean(head && ticket && this.authority && (ticket.plan?.path.planId ?? null) === head.plan_id
-            && reviewTicketMatches(context, ticket, command, head.scope_epoch, await databaseTime(sql))
-            && await this.#reviewTopicMatches(context, path));
+        if (command.kind === 'respond_owner_review') {
+          if (!prepared.responseTicket || !this.authority) return false;
+          try {
+            await prepared.responseTicket();
+            return true;
+          } catch (error) {
+            if (error instanceof Error && ['owner_review_unavailable_or_consumed', 'review_topic_mismatch',
+              'owner_review_binding_mismatch'].includes(error.message)) return false;
+            throw error;
+          }
         }
         if (command.kind !== 'record_decision') return true;
         if (!head || !this.authority || context.channel === 'gogo_telegram') return false;
@@ -899,16 +924,7 @@ export class Commands {
       case 'respond_owner_review': {
         if (!this.authority) return deny('decision_authority_unavailable');
         reviewOwner(context, await readGoalOwner(sql, command.path));
-        await this.#verifyReviewTopic(context, command.path);
-        const row = (await sql.query(`SELECT r.body, s.review_id AS consumed FROM v2.owner_reviews r
-          LEFT JOIN v2.owner_review_responses s USING (scope_id,goal_id,review_id)
-          WHERE (r.scope_id,r.goal_id,r.review_id)=($1,$2,$3)`, [...keys, command.reviewId])).rows[0];
-        if (!row || row.consumed) return deny('owner_review_unavailable_or_consumed');
-        const ticket = ReviewTicket.parse(row.body);
-        if (!reviewTicketMatches(context, ticket, command, head.scope_epoch, await databaseTime(sql))
-            || !await reviewRevisionCurrent(sql, command.path, ticket.commandRevision, head.revision)) {
-          return deny('owner_review_binding_mismatch');
-        }
+        const ticket = await prepared?.responseTicket?.() ?? deny('owner_review_unavailable_or_consumed');
         const live = head.plan_id ? await this.#livePlan(sql, context, command.path, head, this.authority) : null;
         const plan = live ? requireLivePlan(context, live) : undefined;
         if (plan ? !ticket.plan || !samePlan(ticket.plan.path, plan.path)

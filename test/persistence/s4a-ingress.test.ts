@@ -20,6 +20,7 @@ import { callback, evidence, gogo, owner, planAuthority, productB, session } fro
 import { fixtureDeployment, fixturePolicyDigest } from '../integration/pg-fixture.ts';
 import { address, RecordingTelegram, replaySession } from '../fixtures/telegram-review.ts';
 
+const parkedIncident = { incidentId: 'c497a8bb-91ed-4b36-ae6c-dc0faa0e22c2', parkGeneration: 1 };
 const path = { scope: gogo, goalId: planAuthority().plan.path.goalId };
 const cli = createTrustedAdapter(() => session(owner, gogo, 'owner'))(null);
 const command = { path, commandId: 'command-1', eventId: 'event-1', correlationId: 'correlation-1', expectedRevision: 0 };
@@ -29,6 +30,7 @@ const roleContext = (role: typeof cli.principal.role, channel: typeof cli.channe
 
 async function harness(context = cli, options: {
   grant?: boolean; grantAction?: string; exportAllowed?: boolean; purposes?: readonly string[];
+  temporalQuery?: () => unknown; temporalSignal?: () => void;
   authority?: CommandAuthority; query?: (statement: string, args: readonly unknown[]) => Record<string, unknown>[] | undefined;
 } = {}) {
   const writes: string[] = [];
@@ -86,7 +88,11 @@ async function harness(context = cli, options: {
   } };
   const commands = new Commands(principals.transactions, policy, options.authority, principals.transactions);
   const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
-    workflow: { getHandle: () => ({ signal: (name: string) => { signals.push(name); return Promise.resolve(); } }) } } as unknown as Client;
+    workflow: { getHandle: () => ({
+      query: () => Promise.resolve(options.temporalQuery ? options.temporalQuery() : { recovery: { kind: 'Parked', action: 'redrive',
+        incident: { id: parkedIncident.incidentId }, parkGeneration: parkedIncident.parkGeneration } }),
+      signal: (name: string) => { signals.push(name); options.temporalSignal?.(); return Promise.resolve(); },
+    }) } } as unknown as Client;
   const ingress = new GoalIngress(principals.transactions, commands, client, fixtureDeployment.environmentId, policy);
   return { context: resolved, principals, gate, policy, commands, ingress, writes, decisions, signals };
 }
@@ -175,6 +181,41 @@ void test('G4S4A-F-01 read grants cannot signal redrive; the Goal Owner control 
   await operator.ingress.redrive(operator.context, path, incident);
   assert.equal(operator.signals.length, 1);
   assert.deepEqual(operator.decisions.map(({ outcome, operation }) => [outcome, operation]), [['allow', 'goal.redrive']]);
+});
+
+void test('redrive commits its incident receipt before readback and resumes after a lost signal reply', async () => {
+  let failCommit = false;
+  let committed = false;
+  let delivered = false;
+  let readbacks = 0;
+  const f = await harness(cli, { grant: true, grantAction: 'control', query: (statement, args) => {
+    if (statement === 'BEGIN') committed = false;
+    if (statement.includes('v2.record_policy_allow')) assert.equal(
+      (args[0] as { correlationId: string }).correlationId, parkedIncident.incidentId + '/1');
+    if (statement === 'COMMIT') {
+      if (failCommit) throw new Error('commit failed');
+      committed = true;
+    }
+  }, temporalQuery: () => {
+    assert.ok(committed);
+    readbacks++;
+    return { recovery: { kind: 'Parked', action: 'redrive', incident: { id: parkedIncident.incidentId },
+      parkGeneration: delivered ? 2 : 1 } };
+  }, temporalSignal: () => {
+    assert.ok(committed);
+    delivered = true;
+    throw new Error('signal reply lost');
+  } });
+  const submit = () => f.ingress.redrive(f.context, path, parkedIncident);
+  failCommit = true;
+  await assert.rejects(submit(), /commit failed/);
+  assert.equal(readbacks, 0);
+  assert.deepEqual(f.signals, []);
+  failCommit = false;
+  await assert.rejects(submit(), /signal reply lost/);
+  await submit();
+  assert.equal(readbacks, 2);
+  assert.equal(f.signals.length, 1);
 });
 
 void test('G4S4A-F-06 empty evidence reads have no SQL and empty exports are denied', async () => {
@@ -320,8 +361,9 @@ void test('G4S4A-F-02 a consumed Owner review ticket still binds its session and
   const ticket = { reviewId: input.reviewId, owner, sessionId: telegram.sessionId, membershipEpoch: cli.scopeEpoch,
     scopeEpoch: cli.scopeEpoch, telegram: address, commandRevision: 2, expiresAt, plan: null, question: null, runApprovalId: null,
     buttons: [{ kind: 'question', token: input.token }] };
-  for (const [context, currentTopic, allowed] of [
-    [telegram, true, true], [telegram, false, false], [cli, true, false],
+  for (const [context, currentTopic, replay, consumed, allowed] of [
+    [telegram, true, true, true, true], [telegram, false, true, true, false], [cli, true, true, true, false],
+    [telegram, false, false, false, false], [cli, true, false, false, false], [telegram, true, false, true, false],
   ] as const) {
     const f = await harness(context, { grant: true, grantAction: 'respond', authority: {
       reviewTelegramProduct: gogo, verifyReviewTopic: () => Promise.resolve(currentTopic),
@@ -329,10 +371,10 @@ void test('G4S4A-F-02 a consumed Owner review ticket still binds its session and
       resolveDecision: () => assert.fail('unexpected decision'),
       resolveReplan: () => assert.fail('unexpected replan'),
     }, query: sql => {
-      if (sql.includes('FROM v2.inbox')) return [inbox(input, event)];
+      if (sql.includes('FROM v2.inbox')) return replay ? [inbox(input, event)] : [];
       if (sql.includes('FROM v2.goal_heads')) return [{ revision: 3, sequence: 3, scope_epoch: cli.scopeEpoch,
         plan_id: null, admission_open: false }];
-      if (sql.includes('FROM v2.owner_reviews')) return [{ body: ticket }];
+      if (sql.includes('FROM v2.owner_reviews')) return [{ body: ticket, consumed: consumed ? input.reviewId : null }];
       if (sql.includes('clock_timestamp')) return [{ now: new Date(replayTime) }];
       if (sql.includes('v2.policy_command_replay')) return [{ linked: true }];
       if (sql.includes('v2.record_policy_allow')) throw Object.assign(new Error('duplicate_policy_allow'), { code: '23505' });

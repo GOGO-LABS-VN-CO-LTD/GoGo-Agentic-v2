@@ -58,6 +58,8 @@ CREATE OR REPLACE FUNCTION v2.record_policy_allow(receipt jsonb, operation text,
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 DECLARE g v2.grants%ROWTYPE;
   expected text;
+  req jsonb;
+  target jsonb;
 BEGIN
   -- Pin the receipt privilege and shape to the operation. A caller cannot
   -- describe a command as a read to omit its business-row link.
@@ -100,7 +102,38 @@ BEGIN
   IF operation IN ('agent.use', 'goal.redrive', 'replan.record_owner_evidence') AND grant_ref IS NULL THEN
     RAISE EXCEPTION 'policy_allow_grant_invalid' USING ERRCODE = '42501';
   END IF;
-  IF grant_ref IS NOT NULL THEN
+  IF operation IN ('goal.redrive', 'replan.record_owner_evidence') THEN
+    -- Check the preimages of both persisted digests before resolving the exact requested grant.
+    req := (receipt->>'requestBytes')::jsonb;
+    target := (receipt->>'targetBytes')::jsonb;
+    IF (encode(sha256(convert_to(receipt->>'requestBytes', 'UTF8')), 'hex') = receipt->>'requestDigest'
+        AND encode(sha256(convert_to(receipt->>'targetBytes', 'UTF8')), 'hex') = receipt->>'targetDigest'
+        AND req->'resource' = target AND req->>'operation' = operation
+        AND req->>'correlationId' = receipt->>'correlationId' AND req->'grant' = (grant_ref - 'scopeId')
+        AND v2.json_scope(target->'scope') = v2.selected_scope()
+        AND COALESCE(grant_ref->>'scopeId', v2.selected_scope()) = v2.selected_scope()
+        AND v2.setting('role') = 'owner'
+        AND (v2.setting('channel') = 'cli' OR (operation = 'replan.record_owner_evidence'
+          AND v2.setting('channel') IN ('api', 'gogo_telegram')))
+        AND req->>'purpose' = v2.setting('purpose')
+        AND req->>'purpose' = CASE WHEN operation = 'goal.redrive' THEN 'execution' ELSE 'planning' END
+        AND EXISTS (SELECT 1 FROM v2.policy_caller_grants(v2.selected_scope(), grant_ref->>'grantId',
+          (grant_ref->>'revision')::bigint, (grant_ref->>'revokeEpoch')::bigint,
+          target->>'kind', target->>'resourceId', operation) AS candidate
+          WHERE candidate.body->>'grantId' = grant_ref->>'grantId'
+            AND candidate.body#>'{capability,resource}' = target)
+        AND EXISTS (SELECT 1 FROM v2.goals goal
+          WHERE (goal.scope_id, goal.owner_actor, goal.owner_id) =
+            (v2.selected_scope(), v2.setting('actor'), v2.setting('principal'))
+            AND goal.body->>'environmentId' = v2.setting('environment')
+            AND ((operation = 'goal.redrive' AND goal.goal_id = target->>'resourceId')
+              OR (operation = 'replan.record_owner_evidence' AND goal.goal_id = binding->>'goalId'
+                AND EXISTS (SELECT 1 FROM v2.plan_versions p WHERE (p.scope_id,p.goal_id,p.plan_id) =
+                  (goal.scope_id,goal.goal_id,target->>'resourceId')))))
+      ) IS NOT TRUE THEN
+      RAISE EXCEPTION 'policy_allow_grant_invalid' USING ERRCODE = '42501';
+    END IF;
+  ELSIF grant_ref IS NOT NULL THEN
     SELECT * INTO g FROM v2.grants
       WHERE (scope_id, grant_id, revision, revoke_epoch) =
         (COALESCE(grant_ref->>'scopeId', v2.selected_scope()), grant_ref->>'grantId',

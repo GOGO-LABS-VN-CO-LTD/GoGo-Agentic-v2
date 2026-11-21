@@ -451,7 +451,7 @@ export function decide(
       version: 1, outcome: result === 'allow' ? 'allow' : 'deny', code: result,
       operation: operationId ?? request?.operation ?? null, subject: principal?.subject ?? null, scope: principal?.scope ?? null,
       role: principal?.role ?? null, channel: boundChannel ?? null, environmentId: epoch?.environmentId ?? null,
-      policyDigest: epoch?.rolePolicyDigest ?? null, requestDigest: request ? requestDigest(request) : null,
+      policyDigest: epoch?.rolePolicyDigest ?? null, requestDigest: request ? canonicalDigest(policyRequestFields(request)) : null,
       targetDigest: request ? canonicalDigest(request.resource) : null, grant: request?.grant ?? null,
       epoch: epoch ?? null, decidedAt: now ?? null, binding,
     };
@@ -459,9 +459,9 @@ export function decide(
   }
 }
 
-function requestDigest(request: PolicyRequest): string {
+export function policyRequestFields(request: PolicyRequest) {
   const { grant, approval, expectedRevision, ...fields } = request;
-  return canonicalDigest({ ...fields, grant: grant ?? null, approval: approval ?? null, expectedRevision: expectedRevision ?? null });
+  return { ...fields, grant: grant ?? null, approval: approval ?? null, expectedRevision: expectedRevision ?? null };
 }
 
 const telegramId = z.string().regex(/^[1-9][0-9]{0,19}$/);

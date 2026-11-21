@@ -75,13 +75,21 @@ export class GoalIngress {
   async redrive(context: TenantContext, path: GoalPath, input: unknown): Promise<void> {
     const request = redriveSchema.parse(input);
     const target = GoalPathSchema.parse(path);
-    const policyRequest = await ingressRequest(this.policy, context, 'goal.redrive', goalResource(target), 'execution');
+    // The committed receipt identifies the target and the exact parked generation, including after a lost reply.
+    const correlationId = request.incidentId + '/' + request.parkGeneration;
+    const policyRequest = await ingressRequest(this.policy, context, 'goal.redrive', goalResource(target), 'execution', { correlationId });
     await this.policy.gate.authorize(context, policyRequest, { kind: 'read' }, async sql => {
       await readGoalHead(sql, target, this.environmentId);
-      const workflowId = opaqueWorkflowId(workflowKey(this.environmentId, target));
-      await this.client.connection.withDeadline(Date.now() + 3_000, () =>
-        this.client.workflow.getHandle(workflowId).signal(REDRIVE_SIGNAL, request));
     }, { load: async sql => ({ goalOwner: (await readGoalOwner(sql, target)).owner }) });
+
+    const handle = this.client.workflow.getHandle(opaqueWorkflowId(workflowKey(this.environmentId, target)));
+    await this.client.connection.withDeadline(Date.now() + 3_000, async () => {
+      const { recovery } = await handle.query<Snapshot>(STATE_QUERY);
+      if (recovery?.kind === 'Parked' && recovery.action === 'redrive' && !recovery.redriven
+          && recovery.incident?.id === request.incidentId && recovery.parkGeneration === request.parkGeneration) {
+        await handle.signal(REDRIVE_SIGNAL, request);
+      }
+    });
   }
 
   // The CLI host supplies the verified session. Identity and scope never come from argv.

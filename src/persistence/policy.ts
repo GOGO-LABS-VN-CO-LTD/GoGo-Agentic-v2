@@ -1,13 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { canonicalDigest } from '../contracts/digests.ts';
+import { canonicalDigest, canonicalize } from '../contracts/digests.ts';
 import { GrantRefSchema, GrantSchema, ResourceSchema, sameResource } from '../contracts/expansion.ts';
 import type { Grant, Resource } from '../contracts/expansion.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import {
   createOperationAuthorizer, decide, IdentityBindingSchema, OPERATION_REGISTRY, OperationSchema,
-  PolicyDecisionSchema, PolicyRequestSchema, RolePolicySchema,
+  PolicyDecisionSchema, policyRequestFields, PolicyRequestSchema, RolePolicySchema,
 } from '../contracts/policy.ts';
 import type {
   AuthorizedOperation, Operation, OperationId, PolicyAuthority, PolicyBinding, PolicyDecision, PolicyRequest,
@@ -177,9 +177,11 @@ export class PolicyGate {
     }
 
     const grant = decision.grant && { ...decision.grant, scopeId: scopeKey(request.resource.scope) };
+    const checkedRequest = row.operationId === 'goal.redrive' || row.operationId === 'replan.record_owner_evidence'
+      ? { requestBytes: canonicalize(1, policyRequestFields(request)), targetBytes: canonicalize(1, request.resource) } : undefined;
     try {
       await sql.query('SELECT v2.record_policy_allow($1,$2,$3,$4,$5)', [
-        receipt(decision, request.correlationId), row.operationId, row.privilege, decision.binding, grant,
+        { ...receipt(decision, request.correlationId), ...checkedRequest }, row.operationId, row.privilege, decision.binding, grant,
       ]);
     } catch (error) {
       if (databaseRefusal(error)) return reject(refusal(decision, 'policy_sql_recheck_denied'));

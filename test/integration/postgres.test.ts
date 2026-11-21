@@ -13,7 +13,7 @@ import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { requireReplanReconciliation } from '../../src/persistence/replan.ts';
 import { ArtifactEvidenceReader } from '../../src/context/artifacts.ts';
@@ -45,7 +45,7 @@ import { FileDenialJournal, Recovery } from '../../src/persistence/journal.ts';
 import type { Denial } from '../../src/persistence/journal.ts';
 import { PolicyAdmin, PolicyDenied, PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { policyPool, policyServiceCases } from './policy-services.ts';
-import { productBCliCase } from './s4a-ingress.ts';
+import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
 import { Effects } from '../../src/persistence/effects.ts';
 import { critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
 import { critiqueEntryKey, critiqueEvidenceReader, PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
@@ -396,9 +396,6 @@ void test('PostgreSQL + pgvector persistence and restore', {
     return context;
   }
 
-  await t.test('S4a R-B-POS-1 Product B commits and replays only its own goal with one linked allow',
-    () => productBCliCase(admin, app, journal));
-
   async function assertConnectionAvailable(applicationName: string, observedPool: ConnectionPool) {
     const activity = await withConnection(admin, sql => sql.query(`SELECT state FROM pg_stat_activity
       WHERE datname=current_database() AND application_name=$1 AND xact_start IS NOT NULL`, [applicationName]));
@@ -657,15 +654,17 @@ void test('PostgreSQL + pgvector persistence and restore', {
       route: 'local', billingAccountId: 'fixture-account', reservedAt: early } };
   const copyInputDigest = canonicalDigest({ goal, plan, usage });
 
-  async function seedOutboxGoal(label: string) {
+  async function seedOutboxGoal(label: string, writer = broker) {
     const newPath = { ...path, goalId: label };
-    const first = await new Commands(broker).execute(contexts.gogo, { ...create, path: newPath,
+    const first = await new Commands(writer).execute(contexts.gogo, { ...create, path: newPath,
       commandId: label + '-create', eventId: label + '-created', goal: { ...goal, path: newPath } });
     return { path: newPath, first };
   }
 
-  await t.test('G4S4A-F-09 PostgreSQL R-ROLE-1 denies three submissions and lets the same employee answer their handoff', async () => {
-    const { path: target, first } = await seedOutboxGoal('s4a-role');
+  type ReviewDatabase = { admin: ConnectionPool; app: ConnectionPool; runtimeAdmin: ConnectionPool; broker: ConnectionBroker };
+
+  async function roleHandoffCase({ admin, app, broker }: ReviewDatabase) {
+    const { path: target, first } = await seedOutboxGoal('s4a-role', broker);
     const keys = [scopeKey(gogo), target.goalId];
     const principals = new PrincipalBroker(app, journal, fixtureDeployment,
       (externalId: string) => Promise.resolve({ externalId, channel: 'api', sessionId: externalId }));
@@ -743,7 +742,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.equal(answers, 1);
     assert.deepEqual((await withConnection(admin, sql => sql.query(`SELECT operation,outcome FROM v2.policy_decisions
       WHERE command_id=$1`, [input.commandId]))).rows, [{ operation: 'goal.control.handoff_answer', outcome: 'allow' }]);
-  });
+  }
 
   async function seedOutbox(label: string) {
     const target = await seedOutboxGoal(label);
@@ -758,8 +757,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
   }
 
   async function reviewFixture(label: string, questions: PlanVersion['planning']['ownerQuestions'] = [],
-    taskDrafts = plan.tasks) {
-    const { path: target } = await seedOutboxGoal(label);
+    taskDrafts = plan.tasks, db: ReviewDatabase = { admin, app, runtimeAdmin, broker }) {
+    const { admin, app, runtimeAdmin, broker } = db;
+    const { path: target } = await seedOutboxGoal(label, broker);
     const newPath = { ...target, planId: label + '-plan' };
     const tasks = taskDrafts.map(task => ({ ...task, path: { ...newPath, taskId: task.path.taskId } }));
     const candidate: PlanVersion = { ...plan, path: newPath, tasks,
@@ -839,11 +839,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const orderState = initialOrder(target);
     await orderThrough(broker, commands, 2, orderState);
     const session = replaySession(contexts.gogo, target);
-    const telegram = await issueFixtureContext(session(address));
+    const telegram = await issueFixtureContext(session(address), admin);
     await provision(admin, sql => seedFixtureIdentity(sql, session({ ...address, userId: '402' })));
     const gateway = new RecordingTelegram(telegramAddress => resolveFixtureIdentity(app, session(telegramAddress), journal));
     const cli = await issueFixtureContext(createTrustedAdapter(() => ({ version: 1, channel: 'cli', authenticatedActorId: goal.owner.actorId,
-      selectedPrincipal: contexts.gogo.principal, boundScope: gogo, scopeEpoch: epoch, sessionId: 'verified-cli-owner' }))(null));
+      selectedPrincipal: contexts.gogo.principal, boundScope: gogo, scopeEpoch: epoch, sessionId: 'verified-cli-owner' }))(null), admin);
     const replay = (input: unknown, overrides = {}, service = reviews) => telegramReview(service, gateway,
       { address, path: target, input, verified: true, ...overrides });
     const readRows = async (table: 'approvals' | 'owner_replan_requests' | 'owner_review_responses') =>
@@ -887,6 +887,36 @@ void test('PostgreSQL + pgvector persistence and restore', {
       verifier: (value: typeof proofReadback) => { proofReadback = value; } };
   }
 
+
+  // These ingress cases commit their own audit/outbox rows. Keep them outside the legacy restore baseline.
+  await t.test('S4a PostgreSQL ingress', async suite => {
+    const name = 'v2_s4a_ingress';
+    await inspect(host, sql => sql.query('CREATE DATABASE v2_s4a_ingress'));
+    const admin = pool(name);
+    const app = pool(name, 'app', 2);
+    const runtimeAdmin = pool(name, 'runtime_admin');
+    const recover = pool(name, 'recovery');
+    try {
+      await inspect(admin, sql => sql.query(`GRANT CREATE ON DATABASE v2_s4a_ingress TO v2_owner;
+        GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+      await migrate(admin);
+      await seedDeployment(admin);
+      await seed(admin);
+      await new Recovery(recover, journal).restore(() => Promise.resolve());
+      const db = { admin, app, runtimeAdmin, broker: fixtureBroker(app, journal) };
+      await suite.test('S4a R-B-POS-1 Product B commits and replays only its own goal with one linked allow',
+        () => productBCliCase(admin, app, journal));
+      await suite.test('G4S4A-F-09 PostgreSQL R-ROLE-1 denies three submissions and lets the same employee answer their handoff',
+        () => roleHandoffCase(db));
+      await suite.test('S4a R-APR-1/R-APR-2 Owner Telegram signature and current worker admission have linked receipts',
+        child => ownerAdmissionCase(child, db));
+      await suite.test('S4a R-EXP-1 exact PostgreSQL document export requires a live export grant and consent',
+        () => documentExportCase(db));
+    } finally {
+      await Promise.all([admin, app, runtimeAdmin, recover].map(close));
+      await inspect(host, sql => sql.query('DROP DATABASE v2_s4a_ingress'));
+    }
+  });
 
   await t.test('F-04 SQL approval grants are bound to the full Goal, plan and task path', async () => {
     const taskId = plan.tasks[0]!.path.taskId;
@@ -3496,6 +3526,19 @@ void test('PostgreSQL + pgvector persistence and restore', {
         resource: { kind: 'plan', scope: gogo, resourceId: f.candidate.path.planId },
       });
       await provision(admin, sql => storeGrant(sql, recordGrant, human));
+      if (ownerEvidence) {
+        for (const [label, capability] of [
+          ['action', { ...recordGrant.capability, action: 'read' }],
+          ['target', { ...recordGrant.capability, resource: { ...recordGrant.capability.resource, resourceId: 'another-plan' } }],
+        ] as const) {
+          const wrong = direct(recordGrant.grantId + '-' + label, human, human, capability);
+          await provision(admin, sql => storeGrant(sql, wrong, human));
+          await assertRawGrantRefused(principals.transactions, human, { version: 1, operation: 'replan.record_owner_evidence',
+            purpose: 'planning', correlationId: wrong.grantId, resource: recordGrant.capability.resource,
+            grant: { grantId: wrong.grantId, revision: wrong.revision, revokeEpoch: wrong.revokeEpoch } },
+          { kind: 'command', goalId: f.target.goalId, commandId: wrong.grantId });
+        }
+      }
       const commands = new PolicyCommands(principals.transactions, {
         gate: new PolicyGate(principals), grant: () => Promise.resolve({ grantId: recordGrant.grantId,
           revision: recordGrant.revision, revokeEpoch: recordGrant.revokeEpoch }),
@@ -4491,8 +4534,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.deepEqual(await deliver(surviving), [documentId]);
   });
 
-  await t.test('S4a R-APR-1/R-APR-2 Owner Telegram signature and current worker admission have linked receipts', async t2 => {
-    const f = await reviewFixture('s4a-owner');
+  async function ownerAdmissionCase(t2: TestContext, db: ReviewDatabase) {
+    const { admin, app, broker } = db;
+    const f = await reviewFixture('s4a-owner', [], plan.tasks, db);
     const { target, candidate } = f;
     const refs = new Map<string, Grant>();
     const other = { actorId: 's4a-other-owner', principalId: 's4a-other-owner' };
@@ -4525,8 +4569,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
         await storeGrant(sql, grant, contexts.gogo);
       }
     });
-    const otherOwner = await issueFixtureContext(ownerAt(gogo, other, epoch));
-    const bOwner = await issueFixtureContext(ownerAt(productB, elsewhere, 1));
+    const otherOwner = await issueFixtureContext(ownerAt(gogo, other, epoch), admin);
+    const bOwner = await issueFixtureContext(ownerAt(productB, elsewhere, 1), admin);
     const principals = new PrincipalBroker(app, journal, fixtureDeployment, () => Promise.reject(new Error('fixture context already verified')));
     const policy: IngressPolicy = { gate: new PolicyGate(principals), grant: (_context, request) => {
       const grant = refs.get(request.operation);
@@ -4546,6 +4590,16 @@ void test('PostgreSQL + pgvector persistence and restore', {
       return rows.map(result => result.rows);
     });
     const beforeSigning = await snapshot();
+    const wrongSession = { ...commandFields('s4a-first-review-wrong-session', card.status.revision), path: target,
+      kind: 'respond_owner_review', reviewId: card.reviewId, planDigest: planDigest(candidate),
+      token: approve.callbackData.split('.')[1]!, response: { kind: 'approve' } };
+    const refusal = await commands.execute(f.cli, wrongSession).then(() => assert.fail('wrong session signed'), (error: unknown) => error);
+    assert.ok(refusal instanceof PolicyDenied);
+    assert.deepEqual((await withConnection(admin, sql => sql.query(`SELECT operation,outcome,code FROM v2.policy_decisions
+      WHERE decision_id=$1`, [refusal.decisionId]))).rows, [
+      { operation: 'owner_review.respond', outcome: 'deny', code: 'policy_sql_recheck_denied' },
+    ]);
+    assert.deepEqual(await snapshot(), beforeSigning);
     for (const subject of [otherOwner, bOwner]) {
       await assert.rejects(reviews.respond(subject, target, card.reviewId, { kind: 'approve' },
         { kind: 'cli', digest: card.confirmationDigest, task: false }), PolicyDenied);
@@ -4585,15 +4639,25 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.deepEqual(await snapshot(), before);
     const ownerGrant = f.grantFor(candidate, 'approve');
     const approvalKey = [scopeKey(gogo), target.goalId, approvalId];
-    const setDigest = (digest: string) => withConnection(admin, sql => sql.query(`UPDATE v2.approvals
+    // The FK rejects an approval digest with no matching immutable plan. Keep the approval intact
+    // and exercise the policy denial with a head that points at a different, valid plan digest.
+    await assert.rejects(withConnection(admin, sql => sql.query(`UPDATE v2.approvals
       SET plan_digest=$4,body=jsonb_set(body,'{planDigest}',to_jsonb($4::text)) WHERE (scope_id,goal_id,approval_id)=($1,$2,$3)`,
-    [...approvalKey, digest]));
+    [...approvalKey, sha256('old-plan-digest')])), { code: '23503' });
+    const nextPath = { ...candidate.path, planId: candidate.path.planId + '-next' };
+    const nextPlan = { ...candidate, path: nextPath, revision: candidate.revision + 1,
+      tasks: candidate.tasks.map(task => ({ ...task, path: { ...nextPath, taskId: task.path.taskId } })) };
+    await withConnection(admin, sql => sql.query(`INSERT INTO v2.plan_versions (scope_id,goal_id,plan_id,revision,digest,body,canonical_bytes)
+      VALUES ($1,$2,$3,$4,$5,$6,$7)`, [scopeKey(gogo), target.goalId, nextPath.planId, nextPlan.revision,
+      planDigest(nextPlan), nextPlan, planBytes(nextPlan)]));
+    const setPlan = (planId: string) => withConnection(admin, sql => sql.query(
+      'UPDATE v2.goal_heads SET plan_id=$3 WHERE (scope_id,goal_id)=($1,$2)', [scopeKey(gogo), target.goalId, planId]));
     const setEpoch = (scopeEpoch: number) => withConnection(admin, sql => sql.query(`UPDATE v2.goal_heads
       SET scope_epoch=$3 WHERE (scope_id,goal_id)=($1,$2)`, [scopeKey(gogo), target.goalId, scopeEpoch]));
     const setGrantEpoch = (grantEpoch: number) => withConnection(admin, sql => sql.query(`UPDATE v2.grant_epochs
       SET revoke_epoch=$3 WHERE (scope_id,grant_id)=($1,$2)`, [scopeKey(gogo), ownerGrant.grantId, grantEpoch]));
     for (const [change, restore] of [
-      [() => setDigest(sha256('old-plan-digest')), () => setDigest(planDigest(candidate))],
+      [() => setPlan(nextPath.planId), () => setPlan(candidate.path.planId)],
       [() => setEpoch(candidate.scopeEpoch + 1), () => setEpoch(candidate.scopeEpoch)],
       [() => setGrantEpoch(ownerGrant.revokeEpoch + 1), () => setGrantEpoch(ownerGrant.revokeEpoch)],
     ] as const) {
@@ -4623,9 +4687,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
       assert.equal((await sql.query(`SELECT 1 FROM v2.policy_decisions WHERE correlation_id=$1 AND outcome='deny'`,
         [input.correlationId])).rowCount, 6);
     });
-  });
+  }
 
-  await t.test('S4a R-EXP-1 exact PostgreSQL document export requires a live export grant and consent', async () => {
+  async function documentExportCase({ admin, app }: ReviewDatabase) {
     const brainId = 's4a-export-brain';
     const documentId = 's4a-export-document';
     const target = { scope: gogo, kind: 'document', resourceId: documentId } as const;
@@ -4661,5 +4725,5 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.deepEqual(received, []);
     await run('verify', true);
     assert.deepEqual(received, [documentId]);
-  });
+  }
 });

@@ -30,6 +30,7 @@ COMPOSE = DOCKER + ["compose", "-p", PROJECT, "--env-file", "/dev/null",
                     "-f", str(HERE / "compose.yml")]
 MiB = 1024**2
 GiB = 1024**3
+DEFAULT_BASELINE_WORKERS = 2
 STOP = Event()
 
 
@@ -102,10 +103,11 @@ def workers():
     return sum(Path(line.strip()).name == "Runner.Worker" for line in processes.splitlines())
 
 
-def runner_rule(count, phase, initial):
+def runner_rule(count, phase, initial, baseline_workers=DEFAULT_BASELINE_WORKERS):
     if phase == "a":
-        if count != 2:
-            raise Blocked(f"Baseline requires two ordinary CI workers throughout; observed {count}")
+        if count != baseline_workers:
+            expected = "two" if baseline_workers == DEFAULT_BASELINE_WORKERS else str(baseline_workers)
+            raise Blocked(f"Baseline requires {expected} ordinary CI workers throughout; observed {count}")
     elif count:
         rule = "S-1" if initial else "S-2"
         raise Blocked(f"{rule} CI has priority: observed {count} Runner.Worker process(es)")
@@ -305,7 +307,7 @@ def cognee_cpu(stats, container):
 
 
 def snapshot(pool, sample, phase, initial, baseline_swap=None, budget=None, *,
-             require_cognee=False, disk_counters=None):
+             require_cognee=False, disk_counters=None, baseline_workers=DEFAULT_BASELINE_WORKERS):
     commands = {
         "vm_stat": ["vm_stat"],
         "memory_pressure": ["memory_pressure", "-Q"],
@@ -339,7 +341,7 @@ def snapshot(pool, sample, phase, initial, baseline_swap=None, budget=None, *,
         raise Blocked("S-9 missing Colima disk free measurement")
     sample["guest_disk_free_bytes"] = int(disk.split()[3]) * 1024
     sample["guest_mem_psi_avg60"] = float(re.search(r"^some .*?\bavg60=([\d.]+)", sample["guest"], re.M)[1])
-    runner_rule(sample["runner_workers"], phase, initial)
+    runner_rule(sample["runner_workers"], phase, initial, baseline_workers)
     limits(sample, sample["swap_bytes"] if baseline_swap is None else baseline_swap)
     if cognee:
         details = cognee.result()
@@ -624,7 +626,7 @@ def summary(samples, metrics):
     return result
 
 
-def observe(phase, directory, sizes, models, meta, samples):
+def observe(phase, directory, sizes, models, meta, samples, *, baseline_workers=DEFAULT_BASELINE_WORKERS):
     baseline = meta.get("resource_baseline_swap_bytes")
     ready = Event()
     if phase in "cde":
@@ -640,7 +642,8 @@ def observe(phase, directory, sizes, models, meta, samples):
                 sample = {}
                 snapshot(pool, sample, phase, not samples, baseline,
                          (sizes["cognee"], models, meta["id"]) if phase != "a" else None,
-                         require_cognee=ready.is_set(), disk_counters=disk_counters)
+                         require_cognee=ready.is_set(), disk_counters=disk_counters,
+                         baseline_workers=baseline_workers)
                 if baseline is None:
                     baseline = sample["swap_bytes"]
                 if monotonic() >= tick + 5:
@@ -685,14 +688,14 @@ def observe(phase, directory, sizes, models, meta, samples):
             raise
 
 
-def preflight(phase, meta, sizes=None, models=None):
-    runner_rule(workers(), phase, True)
+def preflight(phase, meta, sizes=None, models=None, *, baseline_workers=DEFAULT_BASELINE_WORKERS):
+    runner_rule(workers(), phase, True, baseline_workers)
     docker_ready()
     with ThreadPoolExecutor(max_workers=9) as pool:
         sample = {}
         snapshot(pool, sample, phase, True, meta.get("resource_baseline_swap_bytes"),
                  (sizes["cognee"], models, meta["id"]) if sizes is not None else None,
-                 require_cognee=sizes is not None)
+                 require_cognee=sizes is not None, baseline_workers=baseline_workers)
     return sample
 
 
@@ -748,6 +751,14 @@ def report(directory):
     for phase in "abcde":
         file = directory / f"{phase}.json"
         rows[phase] = load(file) if file.exists() else {"status": "PENDING", "metrics": {}}
+    baseline_workers = rows["a"].get("baseline_workers", DEFAULT_BASELINE_WORKERS)
+    if rows["a"]["status"] != "PENDING":
+        print(f"Phase a baseline worker requirement: {baseline_workers}.")
+        if baseline_workers != DEFAULT_BASELINE_WORKERS:
+            print(f"Owner-decided deviation. Decision reference: {rows['a']['owner_decision_ref']}")
+            print()
+            print("**baseline without concurrent CI; CI interference not measured by phase a**")
+        print()
     measurement_table(rows, COLUMNS)
     measurement_table(rows, STOP_COLUMNS)
     for phase, result in rows.items():
@@ -783,13 +794,13 @@ def blocked_reason(error):
     return str(error) if isinstance(error, Blocked) else "Host measurement or evidence could not be read or written"
 
 
-def record_blocked(path, reason, samples):
+def record_blocked(path, reason, samples, evidence):
     try:
         metrics = summary(samples, {})
     except Exception:
         metrics = {}
     try:
-        save(path, {"status": "BLOCKED", "reason": reason, "metrics": metrics})
+        save(path, {"status": "BLOCKED", "reason": reason, "metrics": metrics, **evidence})
     except Exception:
         print("Could not persist BLOCKED evidence", file=sys.stderr)
 
@@ -804,7 +815,9 @@ def phase_order_error(directory, phase):
     return None
 
 
-def measure(directory, host, command, phase):
+def measure(directory, host, command, phase, *, baseline_workers=DEFAULT_BASELINE_WORKERS,
+            owner_decision_ref=None):
+    evidence = {"baseline_workers": baseline_workers, "owner_decision_ref": owner_decision_ref} if phase == "a" else {}
     samples = []
     keep_project = False
     cleaned = False
@@ -825,7 +838,10 @@ def measure(directory, host, command, phase):
             raise Blocked("Run host, commit or pins have changed")
         if phase in "cde" and ownership_id(directory) != meta["id"]:
             raise Blocked("Gate 0 project is absent from this run")
-        preflight(phase, meta)
+        if command == "phase" and phase == "a" and baseline_workers != DEFAULT_BASELINE_WORKERS:
+            # Keep the report available even if the deviating baseline fails preflight.
+            save(meta_path, meta)
+        preflight(phase, meta, baseline_workers=baseline_workers)
         if phase in "ab":
             no_project()
         sizes = image_sizes(meta["pins"])
@@ -833,13 +849,15 @@ def measure(directory, host, command, phase):
         if sizes["cognee"] + models > 10 * GiB:
             raise Blocked("Disk cap: Cognee image and models exceed 10 GiB")
         if command == "preflight":
-            preflight(phase, meta, sizes if phase in "cde" else None, models)
+            preflight(phase, meta, sizes if phase in "cde" else None, models,
+                      baseline_workers=baseline_workers)
             keep_project = True
         else:
             save(meta_path, meta)
-            result = observe(phase, directory, sizes, models, meta, samples)
+            result = observe(phase, directory, sizes, models, meta, samples,
+                             baseline_workers=baseline_workers)
             if phase != "e":
-                save(directory / f"{phase}.json", {"status": "MEASURED", "metrics": result})
+                save(directory / f"{phase}.json", {"status": "MEASURED", "metrics": result, **evidence})
                 keep_project = True
     except Exception as error:
         if keep_project:
@@ -862,7 +880,7 @@ def measure(directory, host, command, phase):
     if reason:
         if command == "phase" or cleaned or (directory / "owns-project").exists():
             name = f"preflight-{phase}" if command == "preflight" else phase
-            record_blocked(directory / f"{name}.json", reason, samples)
+            record_blocked(directory / f"{name}.json", reason, samples, evidence)
         raise Blocked(reason) from None
     status = "READY" if command == "preflight" else "MEASURED"
     print(f"{status} phase {phase}")
@@ -885,13 +903,18 @@ def execute(args):
             if teardown(directory):
                 save(directory / "cleanup.json", {"utc": utc()})
             return
-        measure(directory, host, args.command, args.phase or "b")
+        measure(directory, host, args.command, args.phase or "b", baseline_workers=args.baseline_workers,
+                owner_decision_ref=args.owner_decision_ref)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", required=True, help="private evidence directory")
     parser.add_argument("--host", help="short hostname of the Owner's Mac mini (not the SSH alias)")
+    parser.add_argument("--baseline-workers", type=int, choices=range(3), default=None,
+                        help="required ordinary CI workers in phase a (default: 2)")
+    parser.add_argument("--owner-decision-ref", type=str.strip,
+                        help="recorded Owner decision required for a phase-a baseline with fewer than two workers")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("preflight").add_argument("phase", choices="abcde", nargs="?")
     sub.add_parser("phase").add_argument("phase", choices="abcde")
@@ -900,6 +923,16 @@ def main():
     args = parser.parse_args()
     if args.command != "report" and not args.host:
         parser.error("--host is required for this command")
+    if args.baseline_workers is not None or args.owner_decision_ref is not None:
+        if args.command not in ("phase", "preflight") or args.phase != "a":
+            parser.error("baseline options are only valid for phase a or preflight a")
+    if args.baseline_workers is None:
+        args.baseline_workers = DEFAULT_BASELINE_WORKERS
+    if args.baseline_workers != DEFAULT_BASELINE_WORKERS:
+        if not args.owner_decision_ref or not args.owner_decision_ref.isprintable():
+            parser.error("--owner-decision-ref must be a nonempty, single-line reference for --baseline-workers 0 or 1")
+    elif args.owner_decision_ref is not None:
+        parser.error("--owner-decision-ref requires --baseline-workers 0 or 1")
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda *_: STOP.set())
     try:

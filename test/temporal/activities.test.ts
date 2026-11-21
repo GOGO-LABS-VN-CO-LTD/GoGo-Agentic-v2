@@ -36,6 +36,8 @@ void test('V2-R01 Activity failures classify permanent causes and redact diagnos
   for (const [cause, type, nonRetryable] of [
     [new Error(`unsupported_reasoning_history: ${canary}`), 'GOAL_UNSUPPORTED_REASONING_HISTORY', true],
     [new Error('grant_unavailable'), 'GOAL_AUTHORITY_REVOKED', true],
+    [new Error('admission_worker_required'), 'GOAL_AUTHORITY_REVOKED', true],
+    [Object.assign(new Error('admission_worker_required'), { code: '42501' }), 'GOAL_AUTHORITY_REVOKED', true],
     [Object.assign(new Error(canary), { code: '42P01' }), 'GOAL_SCHEMA_MISMATCH', true],
     [badData.error, 'GOAL_SCHEMA_MISMATCH', true],
     [Object.assign(new Error(canary), { code: '08006' }), 'GOAL_ACTIVITY_UNAVAILABLE', false],

@@ -208,6 +208,8 @@ export const PolicyBindingSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('invocation'), invocationId: id }),
   z.strictObject({ kind: z.literal('policy_mutation'), commandId: id }),
   z.strictObject({ kind: z.literal('read') }),
+  // A preview (015 `/help`): decide() evaluates it, but authorize() and the receipt functions refuse it.
+  z.strictObject({ kind: z.literal('explain') }),
 ]);
 export type PolicyBinding = z.infer<typeof PolicyBindingSchema>;
 
@@ -309,7 +311,17 @@ export function decide(
   let epoch: PolicyEpoch | undefined;
   let now: string | undefined;
   let binding: PolicyBinding | null = null;
+  let bindingValid = false;
   let code = 'allow';
+  // A valid trusted binding stays on every receipt, early denials included; a malformed one is reported
+  // only at the authority step so that earlier failures keep their codes.
+  try {
+    const bound = PolicyBindingSchema.nullable().optional().safeParse(bindingInput);
+    bindingValid = bound.success;
+    binding = bound.data ?? null;
+  } catch {
+    // A non-data binding is malformed; it is reported at the authority step.
+  }
   try {
     requireContext(context, context.principal.scope, context.scopeEpoch);
     principal = context.principal;
@@ -364,10 +376,7 @@ export function decide(
       return finish('cross_scope_resource');
     }
 
-    // The binding is a trusted fact like the authority; it is checked at the same step so earlier failures keep their codes.
-    const bound = PolicyBindingSchema.nullable().optional().safeParse(bindingInput);
-    if (!bound.success) return finish('invalid_policy_authority');
-    binding = bound.data ?? null;
+    if (!bindingValid) return finish('invalid_policy_authority');
     const checked = GrantStageAuthority.safeParse(authorityInput);
     if (!checked.success) return finish('invalid_policy_authority');
     const authority = checked.data;
@@ -502,6 +511,8 @@ export function createOperationAuthorizer(recheck: (decision: Readonly<PolicyDec
     context: TenantContext, operation: Op, request: unknown, authority: unknown, receiptBinding: PolicyBinding, deadline: number,
     work: (token: AuthorizedOperation<Op>) => Promise<T>,
   ): Promise<T> {
+    // An explain binding is a preview: it never authorizes work.
+    if ((receiptBinding as PolicyBinding | null)?.kind === 'explain') return deny('operation_not_authorized');
     const decision = decide(context, request, authority, receiptBinding);
     if (decision.outcome !== 'allow' || decision.operation !== operation || !decision.targetDigest || !decision.epoch
         || !Number.isSafeInteger(deadline) || deadline <= Date.now()) {

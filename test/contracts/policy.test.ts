@@ -653,3 +653,35 @@ await test('Astra F-04 a malformed binding does not mask earlier failures', () =
   assert.equal(decide(context, request, { ...authority, environmentId: 'other' }, malformed).code, 'environment_mismatch');
   assert.equal(decide(context, request, authority, malformed).code, 'invalid_policy_authority');
 });
+
+await test('D-29 an explain binding previews the decision but never authorizes work', async () => {
+  const { context, request, authority } = scenario('goal.create', goal);
+  const preview = decide(context, request, authority, { kind: 'explain' });
+  assert.deepEqual([preview.outcome, preview.binding], ['allow', { kind: 'explain' }]);
+  assert.notEqual(preview.decisionId, decide(context, request, authority, { kind: 'read' }).decisionId);
+  assert.equal(decide(context, { ...request, purpose: 'other-purpose' }, authority, { kind: 'explain' }).code, 'role_not_allowed');
+  let recheck = 0;
+  let work = 0;
+  const { authorize } = createOperationAuthorizer(() => { recheck++; return Promise.resolve(true); });
+  await assert.rejects(authorize(context, 'goal.create', request, authority, { kind: 'explain' }, Date.now() + 30_000, () => {
+    work++;
+    return Promise.resolve();
+  }), /operation_not_authorized/, 'explain reached work');
+  assert.deepEqual([recheck, work], [0, 0]);
+});
+
+await test('Astra confirm F-04 early denials keep a valid binding and the first deny code', () => {
+  const { context, request, authority } = scenario('goal.create', goal);
+  const other = { ...authority, environmentId: 'other' };
+  const first = { kind: 'command', goalId: 'goal-1', commandId: 'command-1' } as const;
+  const second = { ...first, commandId: 'command-2' } as const;
+  const denials = [decide(context, request, other, first), decide(context, request, other, second)];
+  assert.deepEqual(denials.map(denial => [denial.code, denial.binding]),
+    [['environment_mismatch', first], ['environment_mismatch', second]], 'early denial binding');
+  assert.notEqual(denials[0]?.decisionId, denials[1]?.decisionId);
+  const stale = { ...authority, membership: { ...authority.membership, scopeEpoch: epoch + 1 } };
+  assert.deepEqual([decide(context, request, stale, first).code, decide(context, request, stale, first).binding],
+    ['invalid_or_stale_scope', first]);
+  const malformed = decide(context, request, other, { kind: 'command', commandId: 'command-1' });
+  assert.deepEqual([malformed.code, malformed.binding], ['environment_mismatch', null]);
+});

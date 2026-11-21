@@ -31,6 +31,12 @@ The G1 review fixes, including F-12, revise migrations 0001–0003 in place beca
 
 ### V2-014 forward upgrade and recovery
 
+Before applying `0026_policy.sql`, check three prerequisites. Each one otherwise fails closed:
+
+- The cluster role `v2_runtime_admin` must exist. `0026` grants to it, and the migration aborts without it.
+- Every membership that will delegate a grant, issue a root grant, bind an identity or revoke a grant needs the purpose `access-control`. The mutators and `v2.revoke_authorized` refuse callers without it.
+- The worker principal that admits plans must have the role `service` on the `worker` channel. The admission guard and `Commands` refuse any other role with `admission_worker_required`.
+
 Apply `0026_policy.sql` with the normal migration list. As `v2_provision`, insert the singleton `v2.deployment` row with the configured environment ID and `rolePolicyDigest` for the release's role policy. Build each `ConnectionBroker` with that environment ID and role policy before starting traffic. Tenant RLS returns no rows while the deployment row is missing or the broker environment or digest differs. Provisioning updates to the deployment row serialize with grant and identity mutations through the recovery gate.
 
 Build `recovery/014` from the S2 revision with `migrate(pool, reasoningKeys, 'recovery/014')`. This appends `0027_policy_recovery.sql`, which revokes execution of delegation, root-grant issuance and identity binding. The environment and digest fences, admission guard, deferred receipt linkage and revocation path remain active. If a later build seeded another policy digest, restore the S2 digest through bootstrap provisioning and record the change before starting the recovery release. Restart with the same recovery list to verify migration history. Once `0027` has been applied, use this recovery build or a later build that includes the same migration and checksum.

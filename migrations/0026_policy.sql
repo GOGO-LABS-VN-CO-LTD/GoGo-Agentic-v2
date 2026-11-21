@@ -1,13 +1,15 @@
 GRANT CREATE ON SCHEMA v2 TO v2_policy;
 
 -- Opening admission is a distinct transition. A restore or any other caller may close it.
-CREATE POLICY admission_lookup ON v2.approvals FOR SELECT TO v2_policy USING (true);
-CREATE POLICY admission_lookup ON v2.plan_versions FOR SELECT TO v2_policy USING (true);
-CREATE POLICY admission_lookup ON v2.goals FOR SELECT TO v2_policy USING (true);
+-- The lookups stay inside the selected scope: v2_owner inherits v2_policy, and earlier
+-- migrations scope the owner's definer reads the same way (0005, 0024).
+CREATE POLICY admission_lookup ON v2.approvals FOR SELECT TO v2_policy USING (scope_id = v2.selected_scope());
+CREATE POLICY admission_lookup ON v2.plan_versions FOR SELECT TO v2_policy USING (scope_id = v2.selected_scope());
+CREATE POLICY admission_lookup ON v2.goals FOR SELECT TO v2_policy USING (scope_id = v2.selected_scope());
 GRANT SELECT ON v2.approvals, v2.plan_versions, v2.goals TO v2_policy;
 
 CREATE FUNCTION v2.guard_goal_head_admission() RETURNS trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2 AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 BEGIN
   IF NOT NEW.admission_open THEN
     RETURN NEW;
@@ -77,7 +79,7 @@ CREATE TRIGGER guard_policy_change BEFORE INSERT OR UPDATE OR DELETE ON v2.deplo
   FOR EACH STATEMENT EXECUTE FUNCTION v2.lock_policy_change();
 
 CREATE OR REPLACE FUNCTION v2.binding(privilege text) RETURNS boolean
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2 AS $$
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
   SELECT EXISTS (
     SELECT 1 FROM v2.memberships m CROSS JOIN v2.recovery_gate r CROSS JOIN v2.deployment d
     WHERE m.scope_id = v2.selected_scope() AND m.active
@@ -114,7 +116,7 @@ CREATE TRIGGER guard_policy_change BEFORE INSERT OR UPDATE OR DELETE ON v2.ident
 
 CREATE FUNCTION v2.resolve_principal(binding_channel text, external_hash text, requested_scope text)
 RETURNS TABLE (scope_id text, principal_id v2.id, actor_id v2.id, role text, epoch v2.counter)
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2 AS $$
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
   SELECT m.scope_id, m.principal_id, m.actor_id, m.role, m.epoch
   FROM v2.identity_bindings b JOIN v2.memberships m USING (scope_id, principal_id, actor_id)
   WHERE (b.channel, b.external_digest, b.scope_id) = (binding_channel, external_hash, requested_scope)
@@ -164,8 +166,9 @@ CREATE TABLE v2.policy_decisions (
     ELSE (binding_kind IS NULL OR binding_kind = 'read') AND num_nonnulls(goal_id, command_id, attempt_id, lease_id, lease_epoch, invocation_id) = 0
   END)
 );
+-- Reconcile may run several times for one attempt; only the dispatch receipt is unique per attempt.
 CREATE UNIQUE INDEX one_policy_allow_per_attempt ON v2.policy_decisions (scope_id, attempt_id)
-  WHERE outcome = 'allow' AND attempt_id IS NOT NULL;
+  WHERE outcome = 'allow' AND attempt_id IS NOT NULL AND operation IN ('effect.dispatch', 'effect.preplan_read');
 CREATE UNIQUE INDEX one_policy_allow_per_command ON v2.policy_decisions (scope_id, command_id)
   WHERE outcome = 'allow' AND binding_kind = 'command';
 CREATE UNIQUE INDEX one_policy_allow_per_invocation ON v2.policy_decisions (scope_id, invocation_id)
@@ -180,23 +183,28 @@ CREATE POLICY policy_decision_read ON v2.policy_decisions FOR SELECT TO v2_app
 CREATE POLICY policy_decision_append ON v2.policy_decisions FOR INSERT TO v2_owner WITH CHECK (true);
 GRANT SELECT ON v2.policy_decisions TO v2_app;
 
-CREATE POLICY policy_allow_lookup ON v2.inbox FOR SELECT TO v2_policy USING (true);
-CREATE POLICY policy_allow_lookup ON v2.delivery_attempts FOR SELECT TO v2_policy USING (true);
-CREATE POLICY policy_allow_lookup ON v2.usage_reservations FOR SELECT TO v2_policy USING (true);
+CREATE POLICY policy_allow_lookup ON v2.inbox FOR SELECT TO v2_policy USING (scope_id = v2.selected_scope());
+CREATE POLICY policy_allow_lookup ON v2.delivery_attempts FOR SELECT TO v2_policy USING (scope_id = v2.selected_scope());
+CREATE POLICY policy_allow_lookup ON v2.usage_reservations FOR SELECT TO v2_policy USING (scope_id = v2.selected_scope());
 GRANT SELECT ON v2.inbox, v2.delivery_attempts, v2.usage_reservations TO v2_policy;
 
 CREATE FUNCTION v2.check_policy_allow_link() RETURNS trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2 AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 BEGIN
   IF (CASE NEW.binding_kind
     WHEN 'command' THEN NOT EXISTS (SELECT 1 FROM v2.inbox i
       WHERE (i.scope_id, i.goal_id, i.command_id, i.actor_id, i.principal_id) =
         (NEW.scope_id, NEW.goal_id, NEW.command_id, NEW.actor_id, NEW.principal_id))
+    -- An attempt reconciled as absent never started, so reconcile needs only the attempt and lease.
     WHEN 'attempt' THEN NOT EXISTS (SELECT 1 FROM v2.delivery_attempts a
       WHERE (a.scope_id, a.attempt_id, a.lease_id, a.lease_epoch) =
-        (NEW.scope_id, NEW.attempt_id, NEW.lease_id, NEW.lease_epoch) AND a.started_at IS NOT NULL)
+        (NEW.scope_id, NEW.attempt_id, NEW.lease_id, NEW.lease_epoch)
+        AND (a.started_at IS NOT NULL OR NEW.operation = 'effect.reconcile'))
     WHEN 'invocation' THEN NOT EXISTS (SELECT 1 FROM v2.usage_reservations u
       WHERE (u.scope_id, u.invocation_id) = (NEW.scope_id, NEW.invocation_id))
+    -- A revocation's allow row commits with the pending denial it authorized.
+    WHEN 'policy_mutation' THEN NEW.operation = 'grant.revoke' AND NOT EXISTS (SELECT 1 FROM v2.recovery_gate r
+      WHERE r.singleton AND r.pending->>'commandId' = NEW.command_id)
     ELSE false
   END) THEN
     RAISE EXCEPTION 'policy_allow_unlinked' USING ERRCODE = '23514';
@@ -211,7 +219,7 @@ CREATE CONSTRAINT TRIGGER policy_allow_linked AFTER INSERT ON v2.policy_decision
 -- Only the definer entry points can choose the outcome and binding of an appended row.
 CREATE FUNCTION v2.append_policy_decision(receipt jsonb, operation text, outcome text, code text,
   binding jsonb, grant_ref jsonb) RETURNS void
-LANGUAGE plpgsql SET search_path = pg_catalog, v2 AS $$
+LANGUAGE plpgsql SET search_path = pg_catalog, v2, pg_temp AS $$
 BEGIN
   INSERT INTO v2.policy_decisions (decision_id, scope_id, actor_id, principal_id, role, session_id, channel,
     environment_id, operation, outcome, code, policy_digest, request_digest, target_digest,
@@ -231,7 +239,7 @@ BEGIN
 END $$;
 
 CREATE FUNCTION v2.record_policy_denial(receipt jsonb, operation text, code text, grant_ref jsonb DEFAULT NULL)
-RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2 AS $$
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 BEGIN
   -- The membership FK is the only authority check here, including inactive or stale memberships.
   PERFORM v2.append_policy_decision(receipt, operation, 'deny', code, NULL, grant_ref);
@@ -239,7 +247,7 @@ END $$;
 
 CREATE FUNCTION v2.record_policy_allow(receipt jsonb, operation text, privilege text, binding jsonb,
   grant_ref jsonb DEFAULT NULL) RETURNS void
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2 AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 DECLARE g v2.grants%ROWTYPE;
 BEGIN
   -- Pin the receipt privilege and shape to the operation. A caller cannot
@@ -257,15 +265,20 @@ BEGIN
         'telegram.command.goal-request-changes', 'telegram.command.goal-question', 'telegram.command.goal-answer',
         'telegram.command.goal-run') THEN 'command'
     END
-    WHEN 'attempt' THEN CASE WHEN operation IN ('effect.dispatch', 'effect.preplan_read') THEN 'dispatch' END
+    WHEN 'attempt' THEN CASE WHEN operation IN ('effect.dispatch', 'effect.preplan_read', 'effect.reconcile') THEN 'dispatch' END
     WHEN 'invocation' THEN CASE WHEN operation = 'model.dispatch' THEN 'dispatch' END
     WHEN 'read' THEN CASE
       WHEN operation IN ('goal.read', 'scope.read', 'telegram.command.goal-status') THEN 'goal_read'
       WHEN operation = 'evidence.export' THEN 'export'
       WHEN operation IN ('evidence.read', 'connector.read', 'cli.read', 'repository.read') THEN 'read'
+      WHEN operation = 'agent.use' THEN 'dispatch'
     END
   END THEN
     RAISE EXCEPTION 'policy_allow_not_authorized' USING ERRCODE = '42501';
+  END IF;
+  -- Acting as an agent role is an entitlement: it is allowed only on a live grant for that role.
+  IF operation = 'agent.use' AND grant_ref IS NULL THEN
+    RAISE EXCEPTION 'policy_allow_grant_invalid' USING ERRCODE = '42501';
   END IF;
   IF grant_ref IS NOT NULL THEN
     SELECT * INTO g FROM v2.grants
@@ -303,7 +316,7 @@ CREATE POLICY policy_grant_append ON v2.grants FOR INSERT TO v2_owner WITH CHECK
 CREATE POLICY policy_epoch_append ON v2.grant_epochs FOR INSERT TO v2_owner WITH CHECK (true);
 
 CREATE FUNCTION v2.personal_grant_owner(g v2.grants, owner_principal text) RETURNS boolean
-LANGUAGE sql STABLE SET search_path = pg_catalog, v2 AS $$
+LANGUAGE sql STABLE SET search_path = pg_catalog, v2, pg_temp AS $$
   SELECT split_part(g.scope_id, '|', 1) <> 'personal_domain' OR EXISTS (
     SELECT 1 FROM v2.brains b WHERE b.scope_id = g.scope_id AND b.owner_id = owner_principal
       AND b.brain_id = CASE g.resource_kind
@@ -318,7 +331,7 @@ ALTER FUNCTION v2.personal_grant_owner(v2.grants,text) OWNER TO v2_policy;
 -- This receives the stored contract body from the trusted runtime. Extract every indexed
 -- field from that body so the fields checked under the fence are the ones persisted.
 CREATE FUNCTION v2.policy_grant_row(grant_body jsonb) RETURNS v2.grants
-LANGUAGE sql STABLE SET search_path = pg_catalog, v2 AS $$
+LANGUAGE sql STABLE SET search_path = pg_catalog, v2, pg_temp AS $$
   SELECT ROW(
     v2.json_scope(grant_body#>'{capability,resource,scope}'), grant_body->>'grantId',
     (grant_body->>'revision')::bigint, (grant_body->>'revokeEpoch')::bigint, grant_body->>'policyVersion',
@@ -334,13 +347,13 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, v2 AS $$
 $$;
 
 CREATE FUNCTION v2.policy_grantee_active(g v2.grants) RETURNS boolean
-LANGUAGE sql STABLE SET search_path = pg_catalog, v2 AS $$
+LANGUAGE sql STABLE SET search_path = pg_catalog, v2, pg_temp AS $$
   SELECT EXISTS (SELECT 1 FROM v2.memberships m WHERE m.active
     AND (m.scope_id, m.actor_id, m.principal_id) = (g.grantee_scope, g.grantee_actor, g.grantee_principal))
 $$;
 
 CREATE FUNCTION v2.store_policy_grant(g v2.grants) RETURNS void
-LANGUAGE plpgsql SET search_path = pg_catalog, v2 AS $$
+LANGUAGE plpgsql SET search_path = pg_catalog, v2, pg_temp AS $$
 BEGIN
   INSERT INTO v2.grant_epochs (scope_id, grant_id, revision, revoke_epoch, policy_version)
     VALUES (g.scope_id, g.grant_id, g.revision, g.revoke_epoch, g.policy_version);
@@ -355,7 +368,7 @@ BEGIN
 END $$;
 
 CREATE FUNCTION v2.require_policy_mutation(watermark bigint, head_hash text, channels text[], owner_only boolean)
-RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, v2 AS $$
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, v2, pg_temp AS $$
 BEGIN
   IF watermark::text IS DISTINCT FROM v2.setting('watermark') OR head_hash IS DISTINCT FROM v2.setting('head')
       OR v2.setting('purpose') IS DISTINCT FROM 'access-control'
@@ -367,7 +380,7 @@ BEGIN
 END $$;
 
 CREATE FUNCTION v2.delegate_grant(child_body jsonb, watermark bigint, head_hash text, receipt jsonb) RETURNS void
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2 AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 DECLARE
   child v2.grants%ROWTYPE;
   parent v2.grants%ROWTYPE;
@@ -419,7 +432,7 @@ BEGIN
 END $$;
 
 CREATE FUNCTION v2.issue_root_grant(grant_body jsonb, watermark bigint, head_hash text, receipt jsonb) RETURNS void
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2 AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 DECLARE g v2.grants%ROWTYPE;
 BEGIN
   PERFORM 1 FROM v2.recovery_gate WHERE singleton FOR UPDATE;
@@ -441,7 +454,7 @@ BEGIN
 END $$;
 
 CREATE FUNCTION v2.bind_identity(binding_body jsonb, owner_decision text, watermark bigint, head_hash text, receipt jsonb)
-RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2 AS $$
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 DECLARE target_role text;
 BEGIN
   PERFORM 1 FROM v2.recovery_gate WHERE singleton FOR UPDATE;
@@ -471,7 +484,7 @@ END $$;
 
 CREATE FUNCTION v2.revoke_authorized(row_scope text, grant_key text, grant_revision bigint, grant_epoch bigint,
   actor text, principal text, member_epoch bigint, policy_hash text, environment text, caller_channel text)
-RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2 AS $$
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
   SELECT (caller_channel IN ('cli','api','worker')) IS TRUE AND EXISTS (
     SELECT 1 FROM v2.deployment d
     JOIN v2.grants g ON (g.scope_id, g.grant_id, g.revision, g.revoke_epoch) = (row_scope, grant_key, grant_revision, grant_epoch)
@@ -483,7 +496,38 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalo
   )
 $$;
 ALTER FUNCTION v2.revoke_authorized(text,text,bigint,bigint,text,text,bigint,text,text,text) OWNER TO v2_policy;
-GRANT EXECUTE ON FUNCTION v2.revoke_authorized(text,text,bigint,bigint,text,text,bigint,text,text,text) TO v2_recovery;
+
+-- The only writer of a grant.revoke allow row. Recovery.apply calls it in the gate-locked transaction
+-- that sets `pending`; the recovery connection binds no tenant settings, so every receipt field is an
+-- argument checked here. The check and the receipt cannot be separated.
+CREATE FUNCTION v2.authorize_revocation(row_scope text, grant_key text, grant_revision bigint, grant_epoch bigint,
+  actor text, principal text, member_epoch bigint, policy_hash text, environment text, caller_channel text,
+  session text, receipt jsonb) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
+DECLARE
+  gate v2.recovery_gate%ROWTYPE;
+  member_role text;
+BEGIN
+  SELECT * INTO gate FROM v2.recovery_gate WHERE singleton FOR UPDATE;
+  IF v2.revoke_authorized(row_scope, grant_key, grant_revision, grant_epoch, actor, principal, member_epoch,
+      policy_hash, environment, caller_channel) IS NOT TRUE THEN
+    RAISE EXCEPTION 'revoke_not_authorized' USING ERRCODE = '42501';
+  END IF;
+  SELECT m.role INTO member_role FROM v2.memberships m
+    WHERE (m.scope_id, m.actor_id, m.principal_id, m.epoch) = (row_scope, actor, principal, member_epoch);
+  INSERT INTO v2.policy_decisions (decision_id, scope_id, actor_id, principal_id, role, session_id, channel,
+    environment_id, operation, outcome, code, policy_digest, request_digest, target_digest,
+    grant_id, grant_revision, grant_epoch, deny_watermark, correlation_id, binding_kind, command_id)
+  VALUES (receipt->>'decisionId', row_scope, actor, principal, member_role, session, caller_channel, environment,
+    'grant.revoke', 'allow', 'allow', policy_hash, receipt->>'requestDigest', receipt->>'targetDigest',
+    grant_key, grant_revision, grant_epoch, gate.watermark, receipt->>'correlationId', 'policy_mutation',
+    receipt->>'commandId')
+  ON CONFLICT DO NOTHING;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'duplicate_policy_allow' USING ERRCODE = '23505';
+  END IF;
+  RETURN true;
+END $$;
 
 REVOKE EXECUTE ON FUNCTION v2.guard_goal_head_admission(), v2.resolve_principal(text,text,text),
   v2.check_policy_allow_link(), v2.append_policy_decision(jsonb,text,text,text,jsonb,jsonb),
@@ -491,8 +535,10 @@ REVOKE EXECUTE ON FUNCTION v2.guard_goal_head_admission(), v2.resolve_principal(
   v2.personal_grant_owner(v2.grants,text), v2.policy_grant_row(jsonb), v2.policy_grantee_active(v2.grants),
   v2.store_policy_grant(v2.grants), v2.require_policy_mutation(bigint,text,text[],boolean),
   v2.delegate_grant(jsonb,bigint,text,jsonb), v2.issue_root_grant(jsonb,bigint,text,jsonb),
-  v2.bind_identity(jsonb,text,bigint,text,jsonb), v2.revoke_authorized(text,text,bigint,bigint,text,text,bigint,text,text,text) FROM PUBLIC;
+  v2.bind_identity(jsonb,text,bigint,text,jsonb), v2.revoke_authorized(text,text,bigint,bigint,text,text,bigint,text,text,text),
+  v2.authorize_revocation(text,text,bigint,bigint,text,text,bigint,text,text,text,text,jsonb) FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION v2.delegate_grant(jsonb,bigint,text,jsonb), v2.issue_root_grant(jsonb,bigint,text,jsonb),
   v2.bind_identity(jsonb,text,bigint,text,jsonb) TO v2_runtime_admin;
+GRANT EXECUTE ON FUNCTION v2.authorize_revocation(text,text,bigint,bigint,text,text,bigint,text,text,text,text,jsonb) TO v2_recovery;
 REVOKE CREATE ON SCHEMA v2 FROM v2_policy;

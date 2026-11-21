@@ -949,6 +949,8 @@ export class Commands {
         }
         await this.#requireNoMaterialReplan(sql, plan.path);
         if (context.channel !== 'worker' || !proof || !currentOrder(head, proof)) return deny('workflow_order_required');
+        // Only the service worker consumes the Owner's approval; deny here so the refusal is a known code, not a raw 42501.
+        if (context.principal.role !== 'service') return deny('admission_worker_required');
         const reauthorizeAnswer = head.workflow_phase === 'executing' && !head.admission_open
           && await pendingAnswer(sql, command.path, head);
         const reauthorizeBlock = !head.admission_open && ['executing', 'verifying'].includes(head.workflow_phase ?? '')

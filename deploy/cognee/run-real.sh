@@ -187,6 +187,7 @@ docker run --detach --pull never --name "$suite" --label "$label" --network "$ne
   --mount "type=bind,source=$scratch/acks,target=/acks,readonly" \
   --mount "type=bind,source=$scratch/seed,target=/seed,readonly" \
   --tmpfs /work:rw,nosuid,nodev,size=64m,nr_inodes=4096,mode=1777 \
+  --tmpfs /tmp:rw,nosuid,nodev,size=64m,nr_inodes=4096,mode=1777 \
   --env BRAIN_REAL --env BRAIN_REAL_RUN_ID --env BRAIN_REAL_ENDPOINT --env BRAIN_REAL_IMAGE_SHA256 \
   --env BRAIN_REAL_CANDIDATE_SHA --env BRAIN_REAL_OPENAPI_SHA256 --env BRAIN_REAL_SEARCH_MS --env BRAIN_REAL_INGEST_MS \
   --env BRAIN_REAL_REBUILD_MS --env BRAIN_REAL_EVIDENCE_DIR=/work \

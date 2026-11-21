@@ -14,6 +14,8 @@ import { critiqueRequests } from '../../src/planning/critique.ts';
 import type { PlanCritic } from '../../src/planning/critique.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import { createReasoningActivity } from '../../src/reasoning/activity.ts';
+import { createProductionReasoning } from '../../src/reasoning/root.ts';
+import type { BrainAudit } from '../../src/reasoning/root.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
 import type { Role } from '../../src/reasoning/routes.ts';
 import { parseTurn } from '../../src/reasoning/store.ts';
@@ -47,7 +49,7 @@ function turnFor(role: Role, input: ScopedEvidence, critiqueRequestDigest?: stri
 // The real reasoning Activity with a stub store: the Brain gate must run before
 // assembly, budget reservation and any model launch.
 export async function harness(t: TestContext, role: Role,
-  options: { critique?: boolean; stopAtAssembly?: boolean; text?: string } = {}) {
+  options: { critique?: boolean; stopAtAssembly?: boolean; text?: string; production?: BrainAudit } = {}) {
   const world = brainWorld(options.text);
   const outcomes: BrainTurnOutcome[] = [];
   const brain: BrainTurns = async (turn, signal) => {
@@ -104,7 +106,7 @@ export async function harness(t: TestContext, role: Role,
       return result as Awaited<ReturnType<Review>>;
     },
   };
-  const run = await createReasoningActivity({
+  const deps = {
     store: store as unknown as ReasoningStore, slots, launcher, root, window: 'fixture',
     broker: new ConnectionBroker({ connect: fail, end: fail }, { head: fail }),
     // Effect dispatch, plan approval digests and handoff recipients are the paths a tool call or
@@ -115,12 +117,18 @@ export async function harness(t: TestContext, role: Role,
     requirements: () => Promise.resolve(requirements),
     v1Permit: () => Promise.resolve(() => {}),
     apiTurn: () => { calls.apiTurn++; return fail(); },
-    brain,
     critique: { critic: critic as unknown as PlanCritic, resolve: () => Promise.resolve({
       candidate: { plan: planAuthority().plan, canonicalBytes: '', digest: hash },
       authority: { live: planAuthority(), policy, requirements, evidence: [world.evidence], readAuthor: fail },
     }) },
-  });
+  };
+  // `production` builds the Activity through the src composition root with the live ports and a durable sink.
+  const audit = options.production;
+  const run = audit
+    ? await createProductionReasoning({ ...deps, brainPorts: world.ports, collector: world.collector,
+      audit: { record: async (binding, outcome, signal) => { await audit.record(binding, outcome, signal); outcomes.push(outcome); } },
+      brainOptions: { now: () => world.state.now } })
+    : await createReasoningActivity({ ...deps, brain });
   const path = { scope: goal.scope, goalId: goal.goalId };
   const order = {
     candidate: () => Promise.resolve({ status: 'ready', path }),

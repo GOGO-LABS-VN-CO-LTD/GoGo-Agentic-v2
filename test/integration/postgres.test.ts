@@ -23,6 +23,8 @@ import { REPLAN_BUDGET, taskInputDigest } from '../../src/planning/replan.ts';
 import type { UsageInvocation, UsageLedgerRecord } from '../../src/contracts/usage.ts';
 import { apiReserveMicros, BenchmarkLedger, reserveG3 } from '../../src/persistence/benchmark.ts';
 import { ConnectionBroker, migrate, migrations, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { PostgresBrainAudit } from '../../src/persistence/brain-audit.ts';
+import type { BrainTurnOutcome } from '../../src/brain/activity.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { Commands, deliverNext, loadPlan, lockGoal, workflowKey } from '../../src/persistence/commands.ts';
 import type { Command, CommandAuthority } from '../../src/persistence/commands.ts';
@@ -764,6 +766,36 @@ void test('PostgreSQL + pgvector persistence and restore', {
       verifier: (value: typeof proofReadback) => { proofReadback = value; } };
   }
 
+
+  await t.test('S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only', async () => {
+    const binding = (activityId: string, attempt = 1) => Object.freeze({
+      temporal: Object.freeze({ workflowId: 'goal-' + 'f'.repeat(64), runId: 'run-s10', activityId, attempt }),
+      path, participantId: 'builder:investigator', role: 'investigator', critiqueRequestDigest: null, deliveryAttemptId: 'attempt-s10',
+    });
+    const none: BrainTurnOutcome = { kind: 'none' };
+    const denied: BrainTurnOutcome = { kind: 'denied', snapshotDigest: sha256('snapshot'), receipts: [] };
+    const signal = new AbortController().signal;
+    const audit = new PostgresBrainAudit(broker, contexts.worker);
+    await audit.record(binding('1'), none, signal);
+    await audit.record(binding('1'), none, signal);
+    await assert.rejects(audit.record(binding('1'), denied, signal), /brain_record_conflict/);
+    await audit.record(binding('1', 2), denied, signal);
+    // A new process with its own pool and broker reads the same rows back for the exact Goal and participant.
+    const fresh = pool('test', 'app', 1, 's10-readback');
+    try {
+      const restarted = new PostgresBrainAudit(new ConnectionBroker(fresh, journal), contexts.worker);
+      assert.deepEqual((await restarted.read(path, 'builder:investigator')).map(row => [row.activityId, row.attempt, row.outcome.kind]),
+        [['1', 1, 'none'], ['1', 2, 'denied']]);
+      assert.deepEqual(await restarted.read(path, 'critic:' + 'a'.repeat(64)), []);
+      assert.deepEqual(await new PostgresBrainAudit(new ConnectionBroker(fresh, journal), contexts.b).read(path, 'builder:investigator'), []);
+    } finally {
+      await close(fresh);
+    }
+    for (const write of ["UPDATE v2.brain_turn_records SET outcome='ok'", 'DELETE FROM v2.brain_turn_records']) {
+      await assert.rejects(broker.run(contexts.worker, control, sql => sql.query(write)), { code: '42501' });
+    }
+    await assert.rejects(new PostgresBrainAudit(broker, contexts.b).record(binding('foreign'), none, signal), { code: '42501' });
+  });
 
   await t.test('F-04 SQL approval grants are bound to the full Goal, plan and task path', async () => {
     const taskId = plan.tasks[0]!.path.taskId;

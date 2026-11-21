@@ -47,8 +47,8 @@ Bằng chứng: `test/brain/activity.test.ts` và `test/brain/reasoning-brain.te
 ## Finding còn mở cho phần 2
 
 - **F-04 P1, đóng một phần.** Cơ chế đã có: Activity tin cậy theo từng invocation, gate bắt buộc, builder và critic dùng cùng snapshot với permission check riêng, deny trước I/O. Còn mở:
-  - Execution resolver, live policy, snapshot store, factory route và credential thật, cùng audit sink lưu bền.
-  - Composition root trong `src` cấu hình `Config.brain`.
+  - **Đã có (A3 S10 / D-8):** composition root `src/reasoning/root.ts`. `createProductionReasoning` dựng reasoning Activity với `brain = createProductionBrain(...)`, tức `createBrainTurns` trên các port live, đặt cuối cùng để không field nào ghi đè. Root không bao giờ dùng `NO_BRAIN` và từ chối khởi tạo (`brain_port_required:<port>`) khi thiếu port. Guard `test/brain/composition-root.test.ts` yêu cầu ít nhất một lệnh `createReasoningActivity` trong `src` và mỗi lệnh truyền `brain` là `createBrainTurns(...)`. Audit sink lưu bền `PostgresBrainAudit` (migration 0026) dùng cùng broker và database với reasoning path; sink lỗi hoặc quá hạn thì turn dừng ở `unavailable`. Root chỉ là factory: không có `main`, không đọc env hay SSM, không deploy.
+  - **Còn mở, là port bắt buộc của root:** execution resolver và live policy (G4 S6a-1, cần PolicyGate/PrincipalBroker của #74); snapshot store (G4 S6a-2); route và credential production (G8, #32/#34, chờ quyết định real-data host). Chưa có process nào của production gọi root.
   - Test `test/temporal/brain.test.ts` PASS trên Temporal server đã pin với exact head, gồm việc instruction truy hồi không tạo tool call hay approval khi chạy qua Temporal.
   - Receipt `brain-real` cho BR-27 trên exact candidate SHA. BR-07, BR-10 và BR-28 cần Temporal trong lane hoặc dòng kịch bản được sửa.
 - **F-05 P1** — Thêm concrete Cognee adapter và chạy `brain-real` trên exact candidate SHA với PostgreSQL và Temporal. Ghi receipt theo BR-ID cho scoped credential, opaque dataset, ACL trước ranking, revoke/delete/restore, forged call và mixed hits.

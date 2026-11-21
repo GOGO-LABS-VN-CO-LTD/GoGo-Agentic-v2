@@ -3,8 +3,11 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
-import { reviewer, worker } from '../contracts/fixtures.ts';
-import { searchText, secret, workflowId } from '../brain/activity-fixture.ts';
+import { ConnectionBroker, postgresPool, scopeKey, scopeParts } from '../../src/persistence/postgres.ts';
+import { PostgresBrainAudit } from '../../src/persistence/brain-audit.ts';
+import { authenticate, epoch, gogo, organization, reviewer, worker, workspace } from '../contracts/fixtures.ts';
+import { goal, searchText, secret, workflowId } from '../brain/activity-fixture.ts';
+import { provision } from '../integration/pg-fixture.ts';
 import { anchor, harness } from '../brain/reasoning-harness.ts';
 import { namespace, scanHistory } from '../integration/temporal-fixture.ts';
 import { withTopology } from '../integration/temporal-topology.ts';
@@ -14,7 +17,7 @@ const workflowsPath = fileURLToPath(new URL('./fixtures/brain-workflow.ts', impo
 void test('F-04 Brain reauthorization through Temporal on the pinned server', {
   skip: process.env.V2_TEMPORAL_UNIT !== '1' ? 'Run on the DEV Docker host with npm run test:temporal:unit' : false,
   timeout: 240_000,
-}, outer => withTopology(({ first }) => outer.test('builder, critic handoff, grant, revoke and retried turns', async t => {
+}, outer => withTopology(async ({ first, admin, app }) => { await outer.test('builder, critic handoff, grant, revoke and retried turns', async t => {
   const [{ Client }, { NativeConnection, Worker }] = await Promise.all([import('@temporalio/client'), import('@temporalio/worker')]);
   const connection = await NativeConnection.connect({ address: first.address });
   try {
@@ -100,4 +103,58 @@ void test('F-04 Brain reauthorization through Temporal on the pinned server', {
   } finally {
     await connection.close();
   }
-})));
+});
+
+await outer.test('S10 the production root records each Temporal turn durably and the audit reads back after a restart', async t => {
+  const [{ Client }, { NativeConnection, Worker }] = await Promise.all([import('@temporalio/client'), import('@temporalio/worker')]);
+  await provision(admin, async sql => {
+    for (const scope of [organization, workspace, gogo]) {
+      await sql.query('INSERT INTO v2.scopes(root_kind,root_id,workspace,product) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING',
+        scopeParts(scope));
+    }
+    const { principal } = authenticate('worker');
+    await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
+      VALUES ($1,$2,$3,$4,$5,$6,$7)`, [scopeKey(gogo), principal.subject.principalId, principal.subject.actorId, principal.role,
+      epoch, ['command'], ['command', 'goal_read']]);
+  });
+  const genesis = { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) };
+  const appPool = postgresPool(app, 2);
+  t.after(() => appPool.end());
+  const audit = new PostgresBrainAudit(new ConnectionBroker(appPool, genesis), authenticate('worker'));
+  const builder = await harness(t, 'investigator', { production: audit });
+  builder.world.state.assignments.set('builder:investigator', worker);
+  const connection = await NativeConnection.connect({ address: first.address });
+  try {
+    const queues = { builder: 'unit-s10-builder', control: 'unit-s10-control' };
+    const options = { connection, namespace, shutdownForceTime: '30 seconds', debugMode: true } as const;
+    const [control, builderWorker] = await Promise.all([
+      Worker.create({ ...options, taskQueue: queues.control, workflowsPath }),
+      Worker.create({ ...options, taskQueue: queues.builder, activities: { reason: builder.activities.reason } }),
+    ]);
+    const client = new Client({ connection: first.connection, namespace });
+    const run = async () => {
+      const handle = await client.workflow.start('brainTurns', { workflowId, taskQueue: queues.control,
+        args: [[{ taskQueue: queues.builder, anchor }]] });
+      await handle.signal('next-brain-turn');
+      assert.deepEqual(await handle.result(), ['advanced']);
+      assert.deepEqual(builder.outcomes.map(item => item.kind), ['ok']);
+      // A restarted process with a new pool reads the durable record for this exact Goal and participant.
+      const fresh = postgresPool(app, 1);
+      try {
+        const rows = await new PostgresBrainAudit(new ConnectionBroker(fresh, genesis), authenticate('worker'))
+          .read(goal, 'builder:investigator');
+        assert.deepEqual(rows.map(row => [row.workflowId, row.runId, row.attempt, row.outcome.kind]),
+          [[workflowId, handle.firstExecutionRunId, 1, 'ok']]);
+        assert.deepEqual(rows[0]?.outcome, builder.outcomes[0]);
+      } finally {
+        await fresh.end();
+      }
+    };
+    assert.ok(control && builderWorker);
+    await builderWorker.runUntil(() => control.runUntil(() => first.connection.withAbortSignal(
+      AbortSignal.any([t.signal, AbortSignal.timeout(120_000)]), run)));
+  } finally {
+    await connection.close();
+  }
+});
+}));

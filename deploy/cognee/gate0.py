@@ -1,7 +1,7 @@
 """Run the Owner's Gate 0 observation locally on the Mac mini."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from decimal import Decimal
 import fcntl
 import hashlib
@@ -843,44 +843,43 @@ def record_blocked(path, reason, samples, evidence):
         print("Could not persist BLOCKED evidence", file=sys.stderr)
 
 
-OWNER_DECISION_KEYS = ("source", "date", "signer", "sha256")
+# Owner decisions that authorize a Gate 0 deviation. The file is version controlled with this script and lands
+# through the reviewed control PR; Gate 0 refuses a dirty or untracked checkout, so the run uses the registry at the
+# reviewed SHA. The caller names a decision; it never supplies the record, its hash, date or signer.
+DECISIONS = Path(__file__).with_name("owner-decisions.json")
 
 
-def owner_decision(reference, path):
-    """Bind a phase-a deviation to an exact, dated Owner-signed decision record.
+def owner_decision(reference, registry=None):
+    """Resolve `<source> <YYYY-MM-DD> <ID>` against the registry entry that authorizes a zero-worker phase a.
 
-    The reference is `source=<label> date=<YYYY-MM-DD> signer=Owner sha256=<hex>`. The decision file holds the
-    record's exact bytes (for example the decisions-log entry or report); its SHA-256 must match and it must name
-    the same date. Returns the parsed fields, or raises ValueError.
+    Returns the registry fields recorded as evidence, or raises ValueError.
     """
-    if not reference or not reference.isprintable():
-        raise ValueError("--owner-decision-ref must be a single line")
-    fields = dict(part.split("=", 1) for part in reference.split(" ") if "=" in part)
-    if reference.count("=") != len(OWNER_DECISION_KEYS) or tuple(fields) != OWNER_DECISION_KEYS:
-        raise ValueError("--owner-decision-ref must be 'source=<label> date=<YYYY-MM-DD> signer=Owner sha256=<hex>'")
-    if not re.fullmatch(r"[A-Za-z0-9._:#/-]+", fields["source"]):
-        raise ValueError("--owner-decision-ref source must be a plain label")
+    match = re.fullmatch(r"([a-z0-9-]+) (\d{4}-\d{2}-\d{2}) ([A-Z0-9-]+)", reference or "")
+    if not match:
+        raise ValueError("--owner-decision-ref must be '<source> <YYYY-MM-DD> <ID>' of a registered Owner decision")
+    source, decided, identifier = match.groups()
+    path = registry or DECISIONS
     try:
-        decided = date.fromisoformat(fields["date"])
-    except ValueError:
-        raise ValueError("--owner-decision-ref date must be YYYY-MM-DD") from None
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", fields["date"]) or decided > date.today():
-        raise ValueError("--owner-decision-ref date must be a past or current YYYY-MM-DD")
-    if fields["signer"] != "Owner":
-        raise ValueError("--owner-decision-ref signer must be Owner")
-    if not re.fullmatch(r"[0-9a-f]{64}", fields["sha256"]):
-        raise ValueError("--owner-decision-ref sha256 must be 64 lowercase hex digits")
-    if not path:
-        raise ValueError("--owner-decision-file is required with --owner-decision-ref")
-    try:
-        record = Path(path).read_bytes()
-    except OSError:
-        raise ValueError("--owner-decision-file cannot be read") from None
-    if hashlib.sha256(record).hexdigest() != fields["sha256"]:
-        raise ValueError("--owner-decision-file does not match the referenced sha256")
-    if fields["date"].encode() not in record:
-        raise ValueError("--owner-decision-file does not record the referenced date")
-    return fields
+        raw = path.read_bytes()
+        entries = json.loads(raw)["decisions"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ValueError("Owner decision registry is unreadable") from None
+    found = [entry for entry in entries if isinstance(entry, dict) and entry.get("id") == identifier]
+    if len(found) != 1:
+        raise ValueError(f"--owner-decision-ref {identifier} is not a registered Owner decision")
+    entry = found[0]
+    record = entry.get("record")
+    if (entry.get("source"), entry.get("date")) != (source, decided):
+        raise ValueError(f"--owner-decision-ref source or date disagrees with registered decision {identifier}")
+    if entry.get("signer") != "Owner":
+        raise ValueError(f"Registered decision {identifier} is not signed by the Owner")
+    if (not isinstance(record, str) or hashlib.sha256(record.encode("utf-8")).hexdigest() != entry.get("record_sha256")
+            or decided not in record or identifier not in record):
+        raise ValueError(f"Registered decision {identifier} record does not match its digest, date and ID")
+    if entry.get("authorizes") != {"command": "gate0", "phase": "a", "baseline_workers": 0}:
+        raise ValueError(f"Registered decision {identifier} does not authorize a zero-worker phase a")
+    return {"id": identifier, "source": source, "date": decided, "signer": "Owner",
+            "record_sha256": entry["record_sha256"], "registry_sha256": hashlib.sha256(raw).hexdigest()}
 
 
 def phase_order_error(directory, phase):
@@ -993,10 +992,8 @@ def main():
     parser.add_argument("--baseline-workers", type=int, choices=(0, DEFAULT_BASELINE_WORKERS), default=None,
                         help="required ordinary CI workers in phase a (default: 2)")
     parser.add_argument("--owner-decision-ref", type=str.strip,
-                        help="source=<label> date=<YYYY-MM-DD> signer=Owner sha256=<hex> of the Owner decision "
-                             "required for a phase-a baseline with zero workers")
-    parser.add_argument("--owner-decision-file",
-                        help="exact bytes of the referenced Owner decision record (its SHA-256 must match)")
+                        help="'<source> <YYYY-MM-DD> <ID>' of a decision in owner-decisions.json that authorizes "
+                             "a phase-a baseline with zero workers")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("preflight").add_argument("phase", choices="abcde", nargs="?")
     sub.add_parser("phase").add_argument("phase", choices="abcde")
@@ -1005,7 +1002,7 @@ def main():
     args = parser.parse_args()
     if args.command != "report" and not args.host:
         parser.error("--host is required for this command")
-    if args.baseline_workers is not None or args.owner_decision_ref is not None or args.owner_decision_file is not None:
+    if args.baseline_workers is not None or args.owner_decision_ref is not None:
         if args.command not in ("phase", "preflight") or args.phase != "a":
             parser.error("baseline options are only valid for phase a or preflight a")
     if args.baseline_workers is None:
@@ -1013,11 +1010,11 @@ def main():
     args.owner_decision = None
     if args.baseline_workers == 0:
         try:
-            args.owner_decision = owner_decision(args.owner_decision_ref, args.owner_decision_file)
+            args.owner_decision = owner_decision(args.owner_decision_ref)
         except ValueError as error:
             parser.error(f"{error} for --baseline-workers 0")
-    elif args.owner_decision_ref is not None or args.owner_decision_file is not None:
-        parser.error("--owner-decision-ref and --owner-decision-file require --baseline-workers 0")
+    elif args.owner_decision_ref is not None:
+        parser.error("--owner-decision-ref requires --baseline-workers 0")
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda *_: STOP.set())
     try:

@@ -121,12 +121,9 @@ class BaselineTest(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         self.directory = root / "run"
-        self.decision = root / "decision.md"
-        self.decision.write_bytes(b"- **2026-11-21 BLK-G0-A** Owner: phase a may run with 0 CI workers.\n")
-        digest = hashlib.sha256(self.decision.read_bytes()).hexdigest()
-        self.reference = f"source=decisions-log:BLK-G0-A date=2026-11-21 signer=Owner sha256={digest}"
-        self.options = ["--baseline-workers", "0", "--owner-decision-ref", self.reference,
-                        "--owner-decision-file", str(self.decision)]
+        # The Owner's signed command, verbatim, resolved against the version-controlled registry.
+        self.reference = "decisions-log 2026-11-21 BLK-G0-A"
+        self.options = ["--baseline-workers", "0", "--owner-decision-ref", self.reference]
         self.worker_counts = iter(())
         self.enterContext(patch.object(Path, "home", return_value=root))
         self.enterContext(patch.object(gate.signal, "signal"))
@@ -236,29 +233,23 @@ class BaselineTest(unittest.TestCase):
         self.assertIn("Phase a BLOCKED", report)
         self.assertIn(BASELINE_NOTE, report)
 
-    def test_unsigned_owner_reference_is_rejected_before_host_check(self):
+    def test_registered_decision_is_recorded_with_its_digests(self):
         self.worker_counts = repeat(0)
-        digest = self.reference.rsplit("=", 1)[1]
-        other = self.decision.with_name("other.md")
-        other.write_bytes(b"- **2026-11-21** unrelated text\n")
-        undated = self.decision.with_name("undated.md")
-        undated.write_bytes(b"Owner approves a zero-worker baseline.\n")
-        undated_digest = hashlib.sha256(undated.read_bytes()).hexdigest()
+        self.assertEqual(self.cli(*self.options, "phase", "a"), "MEASURED phase a\n")
+        decision = gate.load(self.directory / "a.json")["owner_decision"]
+        registry = json.loads(gate.DECISIONS.read_text(encoding="utf-8"))["decisions"][0]
+        self.assertEqual(decision["id"], "BLK-G0-A")
+        self.assertEqual(decision["record_sha256"], hashlib.sha256(registry["record"].encode("utf-8")).hexdigest())
+        self.assertEqual(decision["registry_sha256"], hashlib.sha256(gate.DECISIONS.read_bytes()).hexdigest())
+
+    def test_unregistered_or_caller_supplied_owner_reference_is_rejected_before_host_check(self):
+        self.worker_counts = repeat(0)
         cases = [
-            ("free text", ["--owner-decision-ref", "Refs #9 (test decision)", "--owner-decision-file", str(self.decision)]),
-            ("legacy label", ["--owner-decision-ref", "decisions-log 2026-11-21 BLK-G0-A"]),
-            ("no decision file", ["--owner-decision-ref", self.reference]),
-            ("other signer", ["--owner-decision-ref", self.reference.replace("signer=Owner", "signer=Opus"),
-                              "--owner-decision-file", str(self.decision)]),
-            ("future date", ["--owner-decision-ref", self.reference.replace("date=2026-11-21", "date=2999-01-01"),
-                             "--owner-decision-file", str(self.decision)]),
-            ("hash of other bytes", ["--owner-decision-ref", self.reference, "--owner-decision-file", str(other)]),
-            ("wrong hash", ["--owner-decision-ref", self.reference.replace(digest, "0" * 64),
-                            "--owner-decision-file", str(self.decision)]),
-            ("record without the date", ["--owner-decision-ref", self.reference.replace(digest, undated_digest),
-                                         "--owner-decision-file", str(undated)]),
-            ("extra field", ["--owner-decision-ref", self.reference + " note=x", "--owner-decision-file", str(self.decision)]),
-            ("missing file", ["--owner-decision-ref", self.reference, "--owner-decision-file", str(self.decision) + ".gone"]),
+            ("free text", ["--owner-decision-ref", "Refs #9 (test decision)"]),
+            ("unknown decision", ["--owner-decision-ref", "decisions-log 2026-11-21 BLK-G0-Z"]),
+            ("wrong date", ["--owner-decision-ref", "decisions-log 2026-11-20 BLK-G0-A"]),
+            ("other source", ["--owner-decision-ref", "report 2026-11-21 BLK-G0-A"]),
+            ("self-made record file", ["--owner-decision-ref", self.reference, "--owner-decision-file", "decision.md"]),
         ]
         for name, options in cases:
             with self.subTest(case=name), contextlib.redirect_stderr(io.StringIO()) as stderr, \
@@ -267,6 +258,25 @@ class BaselineTest(unittest.TestCase):
             self.assertEqual(error.exception.code, 2, stderr.getvalue())
         gate.host_check.assert_not_called()
         self.assertFalse((self.directory / "a.json").exists())
+
+    def test_registry_entry_must_be_owner_signed_intact_and_scoped(self):
+        entry = json.loads(gate.DECISIONS.read_text(encoding="utf-8"))["decisions"][0]
+        tampered = [
+            ("other signer", {**entry, "signer": "Opus"}),
+            ("edited record", {**entry, "record": entry["record"] + " (edited)"}),
+            ("record of another decision", {**entry, "record": "2026-11-21 BLK-G0-B", "record_sha256":
+                                           hashlib.sha256(b"2026-11-21 BLK-G0-B").hexdigest()}),
+            ("phase b", {**entry, "authorizes": {**entry["authorizes"], "phase": "b"}}),
+            ("two workers", {**entry, "authorizes": {**entry["authorizes"], "baseline_workers": 2}}),
+            ("duplicate", None),
+        ]
+        for name, changed in tampered:
+            with self.subTest(case=name):
+                registry = self.directory.parent / f"registry-{len(name)}.json"
+                registry.write_text(json.dumps({"version": 1, "decisions": [entry, entry] if changed is None else [changed]}))
+                with self.assertRaises(ValueError):
+                    gate.owner_decision(self.reference, registry)
+        self.assertEqual(gate.owner_decision(self.reference)["id"], "BLK-G0-A")
 
     def test_invalid_baseline_options_fail_before_host_check(self):
         for args in (("--baseline-workers", "3", "phase", "a"),

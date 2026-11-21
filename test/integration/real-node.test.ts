@@ -397,9 +397,10 @@ void test('G3 verified author through real providers, critique, Owner approval a
             assert.equal(usage.kind, 'settlement');
             if (usage.outcome !== 'succeeded') {
               const waited = await store.readCheckpoint(path, reference, t.signal).catch(() => null);
-              const outcome = waited?.outcome as { kind?: string; code?: string } | undefined;
+              const outcome = waited?.outcome as { kind?: string; code?: string; unknowns?: { statement?: string }[] } | undefined;
               t.diagnostic(JSON.stringify({ role, outcome: usage.outcome, failure: usage.failure ?? null,
-                checkpoint: outcome ? { kind: outcome.kind, code: outcome.code ?? null } : null }));
+                checkpoint: outcome ? { kind: outcome.kind, code: outcome.code ?? null,
+                  unknowns: (outcome.unknowns ?? []).map(item => String(item.statement ?? '').slice(0, 240)) } : null }));
             }
             assert.equal(usage.outcome, 'succeeded');
             assert.deepEqual(usage.served, modelFor(role));

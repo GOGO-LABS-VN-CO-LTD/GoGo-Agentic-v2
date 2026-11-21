@@ -6,6 +6,7 @@ import { GrantRefSchema, matchesApprovalResource, ResourceSchema, sameResource }
 import type { Resource } from './expansion.ts';
 import { checkApprovalGrant, GrantAuthoritySchema, requireContext, requireGrant, VerifiedSessionSchema } from './identity.ts';
 import type { TenantContext } from './identity.ts';
+import { OwnerControlSchema, WorkerControlSchema } from './lifecycle.ts';
 import {
   deny, digest, id, PlanPathSchema, PrincipalSchema, revision, samePlan, sameScope, sameSubject, ScopeSchema,
   SubjectSchema, timestamp, version,
@@ -16,101 +17,131 @@ const role = PrincipalSchema.shape.role;
 const privilege = z.enum(['read', 'export', 'brain_write', 'goal_read', 'command', 'jobs', 'dispatch', 'finance']);
 const resourceKind = z.enum([...ResourceSchema.options[1].shape.kind.options, ResourceSchema.options[0].shape.kind.value]);
 
+// Signing an approval, signing as the scope Owner and consuming a signed approval are separate authority classes.
 export const OperationSchema = z.strictObject({
   version, operationId: id, channels: z.array(channel), roles: z.array(role), resourceKinds: z.array(resourceKind),
-  action: id, purposes: z.array(id), privilege, approvalClass: z.enum(['none', 'read_only', 'owner_approval']),
-  grantRequired: z.boolean(), sharedRead: z.boolean(),
+  action: id, purposes: z.array(id), privilege,
+  approvalClass: z.enum(['none', 'read_only', 'owner_signature', 'scope_owner_signature', 'consumes_owner_approval']),
+  grantSubject: z.enum(['caller', 'approval_owner', 'none']), order: z.enum(['none', 'workflow']), sharedRead: z.boolean(),
 });
 export type Operation = z.infer<typeof OperationSchema>;
 
 const human = ['cli', 'api', 'gogo_telegram'] as const;
 const worker = ['worker'] as const;
 const allChannels = [...human, ...worker] as const;
+const provisioning = ['cli', 'api'] as const;
 const owner = ['owner'] as const;
 const members = ['owner', 'admin', 'employee'] as const;
 const agents = ['specialist', 'service', 'external_agent'] as const;
 const allRoles = [...members, ...agents] as const;
 const evidenceKinds = ['brain', 'source', 'document', 'memory'] as const;
+const delegableKinds = ['agent', 'task', 'tool', ...evidenceKinds] as const;
+const scopeKinds = ['organization', 'personal_domain', 'workspace', 'product'] as const;
+
+type OperationOptions = Partial<Pick<Operation, 'approvalClass' | 'grantSubject' | 'order' | 'sharedRead'>>;
 
 function operation<const Id extends string>(
   operationId: Id, action: string, resourceKinds: readonly Resource['kind'][],
   channels: readonly Operation['channels'][number][], roles: readonly Operation['roles'][number][],
   privilege: Operation['privilege'], purposes: readonly string[],
-  approvalClass: Operation['approvalClass'] = 'none', sharedRead = false,
+  { approvalClass = 'none', grantSubject = 'caller', order = 'none', sharedRead = false }: OperationOptions = {},
 ) {
   return Object.freeze({
     version: 1, operationId, action, resourceKinds: Object.freeze([...resourceKinds]), channels: Object.freeze([...channels]),
     roles: Object.freeze([...roles]), privilege, purposes: Object.freeze([...purposes]), approvalClass,
-    grantRequired: true, sharedRead,
+    grantSubject, order, sharedRead,
   } as const);
 }
 
-function telegram<const Id extends string>(name: Id, action: string, readOnly = false) {
-  return operation(`telegram.command.${name}`, action, ['goal'], ['gogo_telegram'], readOnly ? members : owner,
-    readOnly ? 'goal_read' : 'command', ['owner-review'], readOnly ? 'read_only' : 'none');
+const readOnly = { approvalClass: 'read_only' } as const;
+const signed = { approvalClass: 'owner_signature' } as const;
+const scopeSigned = { approvalClass: 'scope_owner_signature', grantSubject: 'none' } as const;
+
+function telegram<const Id extends string>(name: Id, action: string, kind: 'read' | 'open' | 'sign') {
+  return operation(`telegram.command.${name}`, action, ['goal'], ['gogo_telegram'], kind === 'read' ? members : owner,
+    kind === 'read' ? 'goal_read' : 'command', ['owner-review'],
+    kind === 'read' ? readOnly : kind === 'sign' ? signed : {});
 }
 
 export const OPERATION_REGISTRY = Object.freeze([
   operation('goal.create', 'create', ['goal'], human, members, 'command', ['planning']),
-  operation('goal.read', 'read', ['goal'], allChannels, allRoles, 'goal_read', ['planning', 'owner-review'], 'read_only'),
-  operation('goal.control', 'control', ['goal'], allChannels, ['owner', 'service'], 'command', ['execution']),
+  operation('goal.read', 'read', ['goal'], allChannels, allRoles, 'goal_read', ['planning', 'owner-review'], readOnly),
+  operation('goal.control.owner', 'control', ['goal'], human, owner, 'command', ['execution'], signed),
+  operation('goal.control.worker', 'control', ['goal'], worker, ['service'], 'command', ['execution'], { order: 'workflow' }),
   operation('plan.publish', 'publish', ['plan'], worker, ['service'], 'command', ['planning']),
-  operation('plan.decide', 'decide', ['approval'], human, owner, 'command', ['owner-review']),
-  operation('plan.admit', 'admit', ['approval'], worker, owner, 'command', ['execution'], 'owner_approval'),
+  operation('plan.decide', 'decide', ['approval'], human, owner, 'command', ['owner-review'], signed),
+  operation('plan.admit', 'admit', ['approval'], worker, ['service'], 'command', ['execution'],
+    { approvalClass: 'consumes_owner_approval', grantSubject: 'approval_owner', order: 'workflow' }),
   operation('owner_review.open', 'open', ['approval'], allChannels, ['owner', 'service'], 'command', ['owner-review']),
-  operation('owner_review.respond', 'respond', ['approval'], human, owner, 'command', ['owner-review']),
-  operation('plan.answer', 'answer', ['plan'], human, owner, 'command', ['owner-review']),
-  operation('replan.resolve_exhaustion', 'resolve', ['plan'], human, owner, 'command', ['owner-review']),
+  operation('owner_review.respond', 'respond', ['approval'], human, owner, 'command', ['owner-review'], signed),
+  operation('plan.answer', 'answer', ['plan'], human, owner, 'command', ['owner-review'], signed),
+  operation('replan.resolve_exhaustion', 'resolve', ['plan'], human, owner, 'command', ['owner-review'], signed),
   operation('replan.apply', 'replan', ['plan'], worker, ['service'], 'command', ['planning']),
   operation('replan.record_evidence', 'record', ['plan'], worker, ['service'], 'command', ['planning']),
   operation('reasoning.checkpoint', 'checkpoint', ['goal'], worker, ['service'], 'command', ['reason']),
   operation('reasoning.notice', 'record', ['goal'], worker, ['service'], 'command', ['reason']),
   operation('usage.append', 'append', ['usage'], worker, ['service'], 'finance', ['metering']),
   operation('effect.dispatch', 'dispatch', ['tool', 'repository', 'task'], worker, ['owner', ...agents],
-    'dispatch', ['execution', 'verify'], 'owner_approval'),
+    'dispatch', ['execution', 'verify'], { approvalClass: 'consumes_owner_approval', grantSubject: 'caller' }),
   operation('effect.preplan_read', 'read', ['tool', 'repository'], worker, ['owner', ...agents],
-    'dispatch', ['reason', 'verify'], 'read_only'),
-  operation('effect.reconcile', 'read', ['task'], worker, ['service'], 'dispatch', ['execution'], 'read_only'),
-  operation('evidence.read', 'read', evidenceKinds, allChannels, allRoles, 'read', ['reason', 'verify'], 'read_only', true),
+    'dispatch', ['reason', 'verify'], readOnly),
+  operation('effect.reconcile', 'read', ['task'], worker, ['service'], 'dispatch', ['execution'], readOnly),
+  operation('evidence.read', 'read', evidenceKinds, allChannels, allRoles, 'read', ['reason', 'verify'],
+    { ...readOnly, sharedRead: true }),
   operation('evidence.export', 'export', evidenceKinds, ['cli', 'api', 'worker'], ['owner', 'admin', ...agents],
-    'export', ['verify'], 'none', true),
-  operation('scope.read', 'read', ['organization', 'personal_domain', 'workspace', 'product'], ['cli', 'api'], members,
-    'goal_read', ['planning'], 'read_only'),
+    'export', ['verify'], { sharedRead: true }),
+  operation('scope.read', 'read', scopeKinds, provisioning, members, 'goal_read', ['planning'], readOnly),
   operation('agent.use', 'use', ['agent'], worker, allRoles, 'dispatch', ['reason', 'execution']),
-  operation('connector.read', 'read', ['tool'], allChannels, allRoles, 'read', ['reason', 'verify'], 'read_only'),
-  operation('cli.read', 'read', ['tool'], ['cli', 'worker'], allRoles, 'read', ['reason', 'verify'], 'read_only'),
-  operation('repository.read', 'read', ['repository'], allChannels, allRoles, 'read', ['reason', 'verify'], 'read_only'),
+  operation('connector.read', 'read', ['tool'], allChannels, allRoles, 'read', ['reason', 'verify'], readOnly),
+  operation('cli.read', 'read', ['tool'], ['cli', 'worker'], allRoles, 'read', ['reason', 'verify'], readOnly),
+  operation('repository.read', 'read', ['repository'], allChannels, allRoles, 'read', ['reason', 'verify'], readOnly),
   operation('model.dispatch', 'dispatch', ['tool'], worker, ['owner', ...agents], 'dispatch', ['reason']),
   operation('handoff.send', 'send', ['task'], allChannels, allRoles, 'command', ['execution']),
   operation('handoff.accept', 'accept', ['task'], allChannels, allRoles, 'command', ['execution']),
   operation('handoff.reassign', 'reassign', ['task'], allChannels, allRoles, 'command', ['execution']),
   operation('handoff.complete', 'complete', ['task'], allChannels, allRoles, 'command', ['execution']),
   operation('objection.close', 'close', ['task'], allChannels, allRoles, 'command', ['execution']),
-  operation('grant.delegate', 'delegate', ['agent', 'task', 'tool', ...evidenceKinds], ['cli', 'api', 'worker'],
-    allRoles, 'command', ['access-control']),
-  operation('grant.revoke', 'revoke', ['agent', 'task', 'tool', ...evidenceKinds], ['cli', 'api'],
-    owner, 'command', ['access-control']),
-  telegram('goal-status', 'read', true),
-  telegram('goal-review', 'open'),
-  telegram('goal-review-node', 'open'),
-  telegram('goal-repair', 'resolve'),
-  telegram('goal-end', 'resolve'),
-  telegram('goal-approve', 'approve'),
-  telegram('goal-reject', 'reject'),
-  telegram('goal-request-changes', 'request_changes'),
-  telegram('goal-question', 'question'),
-  telegram('goal-answer', 'answer'),
-  telegram('goal-run', 'run'),
+  operation('grant.delegate', 'delegate', delegableKinds, ['cli', 'api', 'worker'], allRoles, 'command', ['access-control']),
+  // The grantor or the scope Owner may revoke; decide() applies that rule using the trusted revocation fact.
+  operation('grant.revoke', 'revoke', delegableKinds, ['cli', 'api', 'worker'], allRoles, 'command', ['access-control'],
+    { grantSubject: 'none' }),
+  operation('grant.issue_root', 'issue', [...delegableKinds, 'repository', 'approval'], provisioning, owner, 'command',
+    ['access-control'], scopeSigned),
+  operation('identity.bind', 'bind', scopeKinds, provisioning, owner, 'command', ['access-control'], scopeSigned),
+  telegram('goal-status', 'read', 'read'),
+  telegram('goal-review', 'open', 'open'),
+  telegram('goal-review-node', 'open', 'open'),
+  telegram('goal-repair', 'resolve', 'sign'),
+  telegram('goal-end', 'resolve', 'sign'),
+  telegram('goal-approve', 'approve', 'sign'),
+  telegram('goal-reject', 'reject', 'sign'),
+  telegram('goal-request-changes', 'request_changes', 'sign'),
+  telegram('goal-question', 'question', 'open'),
+  telegram('goal-answer', 'answer', 'sign'),
+  telegram('goal-run', 'run', 'sign'),
 ]);
 
 export type OperationId = typeof OPERATION_REGISTRY[number]['operationId'];
-export const COMMAND_OPERATIONS = Object.freeze({
+const STATIC_COMMAND_OPERATIONS: Readonly<Record<string, OperationId>> = Object.freeze({
   create_goal: 'goal.create', publish_plan: 'plan.publish', record_decision: 'plan.decide',
   open_owner_review: 'owner_review.open', respond_owner_review: 'owner_review.respond', answer_plan_question: 'plan.answer',
   resolve_replan_exhaustion: 'replan.resolve_exhaustion', apply_replan: 'replan.apply',
   record_replan_evidence: 'replan.record_evidence', admit_plan: 'plan.admit', checkpoint: 'reasoning.checkpoint',
-  goal_control: 'goal.control', reasoning_notice: 'reasoning.notice', append_usage: 'usage.append',
-} satisfies Record<string, OperationId>);
+  reasoning_notice: 'reasoning.notice', append_usage: 'usage.append',
+});
+const CommandShape = z.object({ kind: z.string(), control: z.unknown().optional() });
+
+// goal_control maps by control kind: Owner controls are signed on a human channel, worker controls follow workflow order.
+export function commandOperation(command: unknown): OperationId | undefined {
+  const parsed = CommandShape.safeParse(command);
+  if (!parsed.success) return undefined;
+  const { kind, control } = parsed.data;
+  if (kind === 'goal_control') {
+    if (OwnerControlSchema.safeParse(control).success) return 'goal.control.owner';
+    return WorkerControlSchema.safeParse(control).success ? 'goal.control.worker' : undefined;
+  }
+  return Object.hasOwn(STATIC_COMMAND_OPERATIONS, kind) ? STATIC_COMMAND_OPERATIONS[kind] : undefined;
+}
 
 export const RolePolicySchema = z.strictObject({
   version, policyId: id, operations: z.array(OperationSchema).refine(rows =>
@@ -134,6 +165,16 @@ export const PolicyRequestSchema = z.strictObject({
 });
 export type PolicyRequest = z.infer<typeof PolicyRequestSchema>;
 
+// The row a receipt is keyed to. Supplied by the caller's trusted code, never read from the request.
+export const PolicyBindingSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('command'), goalId: id, commandId: id }),
+  z.strictObject({ kind: z.literal('attempt'), attemptId: id, leaseId: id, leaseEpoch: revision }),
+  z.strictObject({ kind: z.literal('invocation'), invocationId: id }),
+  z.strictObject({ kind: z.literal('policy_mutation'), commandId: id }),
+  z.strictObject({ kind: z.literal('read') }),
+]);
+export type PolicyBinding = z.infer<typeof PolicyBindingSchema>;
+
 const MembershipSchema = z.strictObject({
   principal: PrincipalSchema, active: z.boolean(), scopeEpoch: revision,
   purposes: z.array(id), privileges: z.array(privilege),
@@ -147,6 +188,8 @@ export const PolicyAuthoritySchema = z.strictObject({
   version, now: timestamp, channel, environmentId: id, epoch: PolicyEpochSchema, membership: MembershipSchema,
   rolePolicy: RolePolicySchema, registryRow: OperationSchema.optional(), grants: GrantAuthoritySchema,
   approval: ApprovalAuthoritySchema.optional(),
+  goalOwner: SubjectSchema.optional(), workflowOrder: z.strictObject({ current: z.boolean() }).optional(),
+  revocation: z.strictObject({ grantor: SubjectSchema, grantorActive: z.boolean() }).optional(),
 });
 export type PolicyAuthority = z.infer<typeof PolicyAuthoritySchema>;
 const ContextFacts = PolicyAuthoritySchema.pick({ membership: true, epoch: true, now: true }).strip();
@@ -158,6 +201,7 @@ const OperationName = PolicyRequestSchema.pick({ operation: true }).strip();
 
 export const IdentityBindingSchema = z.strictObject({
   version, channel, externalDigest: digest, actorId: id, scopeId: id, principalId: id, epoch: revision, active: z.boolean(),
+  namedBy: id.nullable(),
 });
 
 const DecisionFields = z.strictObject({
@@ -165,6 +209,7 @@ const DecisionFields = z.strictObject({
   scope: ScopeSchema.nullable(), role: role.nullable(), channel: channel.nullable(), environmentId: id.nullable(),
   policyDigest: digest.nullable(), requestDigest: digest.nullable(), targetDigest: digest.nullable(),
   grant: GrantRefSchema.nullable(), epoch: PolicyEpochSchema.nullable(), decidedAt: timestamp.nullable(),
+  binding: PolicyBindingSchema.nullable(),
 });
 export const PolicyDecisionSchema = DecisionFields.extend({ decisionId: digest });
 export type PolicyDecision = z.infer<typeof PolicyDecisionSchema>;
@@ -190,6 +235,7 @@ function ownerApproval(context: TenantContext, request: PolicyRequest,
     return;
   }
 
+  // The Owner's approval grant is verified against the Goal Owner, never against the consuming worker.
   const { live, approval } = evidence;
   const plan = requireLivePlan(context, live);
   if (request.operation !== 'plan.admit' || binding.taskId !== null || approval.taskId !== null
@@ -211,21 +257,28 @@ const DenyCode = z.enum([
   'channel_not_allowed', 'environment_mismatch', 'role_not_allowed', 'cross_scope_resource',
   'grant_invalid_or_expired', 'grant_authority_unavailable', 'ambiguous_grant_authority', 'delegation_not_attenuated',
   'grant_subject_action_resource_mismatch', 'current_owner_approval_required',
+  'goal_owner_required', 'workflow_order_required', 'ambiguous_legacy_grant', 'scope_owner_required', 'revoke_not_authorized',
 ]);
 
 // Authority is resolved inside the caller's transaction. Input fields never select the membership or deployment.
-export function decide(context: TenantContext, requestInput: unknown, authorityInput: unknown): PolicyDecision {
+export function decide(
+  context: TenantContext, requestInput: unknown, authorityInput: unknown, bindingInput?: unknown,
+): PolicyDecision {
   let principal: TenantContext['principal'] | undefined;
   let boundChannel: TenantContext['channel'] | undefined;
   let request: PolicyRequest | undefined;
   let operationId: string | undefined;
   let epoch: PolicyEpoch | undefined;
   let now: string | undefined;
+  let binding: PolicyBinding | null = null;
   let code = 'allow';
   try {
     requireContext(context, context.principal.scope, context.scopeEpoch);
     principal = context.principal;
     boundChannel = context.channel;
+    const bound = PolicyBindingSchema.nullable().optional().safeParse(bindingInput);
+    if (!bound.success) return finish('invalid_policy_authority');
+    binding = bound.data ?? null;
     const inputs = ContextFacts.safeParse(authorityInput);
     if (!inputs.success) return finish('invalid_or_stale_scope');
     const { membership, epoch: currentEpoch } = inputs.data;
@@ -265,7 +318,8 @@ export function decide(context: TenantContext, requestInput: unknown, authorityI
         || !rule.channels.includes(context.channel) || !registered.purposes.includes(purpose) || !rule.purposes.includes(purpose)
         || !membership.purposes.includes(purpose) || !membership.privileges.includes(registered.privilege)
         || rule.action !== registered.action || rule.approvalClass !== registered.approvalClass
-        || rule.privilege !== registered.privilege || rule.grantRequired !== registered.grantRequired) {
+        || rule.privilege !== registered.privilege || rule.grantSubject !== registered.grantSubject
+        || rule.order !== registered.order) {
       return finish('role_not_allowed');
     }
 
@@ -281,7 +335,10 @@ export function decide(context: TenantContext, requestInput: unknown, authorityI
     if (authority.grants.now !== now || authority.grants.denyWatermark !== epoch.denyWatermark) {
       return finish('grant_authority_unavailable');
     }
-    if (registered.grantRequired || request.grant) {
+    // Only a caller-held grant is checked against the caller. An approval's grant belongs to the Goal Owner.
+    if (registered.grantSubject !== 'caller') {
+      if (request.grant) return finish('invalid_policy_request');
+    } else {
       const ref = request.grant;
       const capability = ref && authority.grants.grants.find(grant => grant.grantId === ref.grantId)?.capability;
       if (!capability || !ref) return finish('grant_invalid_or_expired');
@@ -290,7 +347,23 @@ export function decide(context: TenantContext, requestInput: unknown, authorityI
       });
       if (registered.action === 'export' && !verified.capability.exportAllowed) return finish('grant_subject_action_resource_mismatch');
     }
-    const requiresApprovalCheck = registered.approvalClass === 'owner_approval' || registered.operationId === 'effect.preplan_read';
+
+    const scopeOwner = principal.role === 'owner' && sameScope(principal.scope, resource.scope);
+    if (registered.approvalClass === 'owner_signature') {
+      if (principal.role !== 'owner' || !authority.goalOwner || !sameSubject(principal.subject, authority.goalOwner)) {
+        return finish('goal_owner_required');
+      }
+    } else if (registered.approvalClass === 'scope_owner_signature' && !scopeOwner) {
+      return finish('scope_owner_required');
+    }
+    if (registered.operationId === 'grant.revoke') {
+      const revocation = authority.revocation;
+      const grantor = revocation?.grantorActive === true && sameSubject(principal.subject, revocation.grantor);
+      if (!grantor && !scopeOwner) return finish('revoke_not_authorized');
+    }
+
+    const requiresApprovalCheck = registered.approvalClass === 'consumes_owner_approval'
+      || registered.operationId === 'effect.preplan_read';
     const approval = ApprovalAuthoritySchema.optional().safeParse(authority.approval);
     if (!approval.success) return finish(requiresApprovalCheck ? 'current_owner_approval_required' : 'invalid_policy_authority');
     if (requiresApprovalCheck) {
@@ -300,6 +373,7 @@ export function decide(context: TenantContext, requestInput: unknown, authorityI
         return finish('current_owner_approval_required');
       }
     }
+    if (registered.order === 'workflow' && authority.workflowOrder?.current !== true) return finish('workflow_order_required');
   } catch (error) {
     const known = DenyCode.safeParse(error instanceof Error ? error.message : undefined);
     code = known.data ?? (principal ? 'invalid_policy_authority' : 'invalid_or_stale_scope');
@@ -321,7 +395,7 @@ export function decide(context: TenantContext, requestInput: unknown, authorityI
       role: principal?.role ?? null, channel: boundChannel ?? null, environmentId: epoch?.environmentId ?? null,
       policyDigest: epoch?.rolePolicyDigest ?? null, requestDigest: request ? requestDigest(request) : null,
       targetDigest: request ? canonicalDigest(request.resource) : null, grant: request?.grant ?? null,
-      epoch: epoch ?? null, decidedAt: now ?? null,
+      epoch: epoch ?? null, decidedAt: now ?? null, binding,
     };
     return { ...body, decisionId: canonicalDigest(body) };
   }
@@ -332,14 +406,25 @@ function requestDigest(request: PolicyRequest): string {
   return canonicalDigest({ ...fields, grant: grant ?? null, approval: approval ?? null, expectedRevision: expectedRevision ?? null });
 }
 
+const telegramId = z.string().regex(/^[1-9][0-9]{0,19}$/);
+// V1 shapes: `users[]` of `{id, role}` (string or numeric id, one role per id) is mapped. The single-user
+// agent-manager ACL `{chat_id, user_id}` carries no role, so it is refused like every other unmapped shape.
+const V1UserSchema = z.strictObject({
+  id: z.union([telegramId, z.int().positive().refine(Number.isSafeInteger).transform(String).pipe(telegramId)]),
+  role: z.enum(['owner', 'member', 'viewer']),
+});
 const TelegramAclSchema = z.strictObject({
-  users: z.array(z.strictObject({
-    id: z.string().regex(/^[1-9][0-9]{0,19}$/), role: z.enum(['owner', 'member', 'viewer']),
-  })).refine(users => new Set(users.map(user => user.id)).size === users.length, 'duplicate_telegram_identity'),
+  users: z.array(V1UserSchema).min(1)
+    .refine(users => new Set(users.map(user => user.id)).size === users.length, 'ambiguous_legacy_grant'),
 });
 
+// An admin binding is imported only when the Owner names it; it never comes from a V1 role.
+export const LegacyBindingSchema = z.strictObject({ externalId: telegramId, role: z.literal('admin'), namedBy: id });
+
 export function mapV1Acl(input: unknown) {
-  return TelegramAclSchema.parse(input).users.map(user => ({
+  const parsed = TelegramAclSchema.safeParse(input);
+  if (!parsed.success) return deny('ambiguous_legacy_grant');
+  return parsed.data.users.map(user => ({
     externalId: user.id,
     role: user.role === 'owner' ? 'owner' : 'employee',
     privileges: user.role === 'viewer' ? ['goal_read'] : ['command', 'goal_read'],

@@ -6,14 +6,15 @@ import { canonicalDigest, planDigest } from '../../src/contracts/digests.ts';
 import type { Resource } from '../../src/contracts/expansion.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import {
-  COMMAND_OPERATIONS, createOperationAuthorizer, decide, mapV1Acl, OPERATION_REGISTRY, OperationSchema,
-  PolicyDecisionSchema, rolePolicyDigest,
+  commandOperation, createOperationAuthorizer, decide, IdentityBindingSchema, LegacyBindingSchema, mapV1Acl,
+  OPERATION_REGISTRY, OperationSchema, PolicyBindingSchema, PolicyDecisionSchema, rolePolicyDigest,
 } from '../../src/contracts/policy.ts';
 import type { OperationId, PolicyAuthority, PolicyRequest } from '../../src/contracts/policy.ts';
 import { CommandSchema } from '../../src/persistence/commands.ts';
 import {
   args, authenticate, callback, decisionAuthority, effectAuthority, epoch, gogo, grant, grantAuthority, grantRef,
-  hash, now, organization, owner, ownerGrant, personal, planAuthority, productB, seeded, session, worker, workerGrant, workspace,
+  hash, now, organization, owner, ownerGrant, personal, planAuthority, productB, reviewer, seeded, session, worker, workerGrant,
+  workspace,
 } from './fixtures.ts';
 
 function scenario(operation: OperationId, resource: Resource, options: {
@@ -38,9 +39,12 @@ function scenario(operation: OperationId, resource: Resource, options: {
       rolePolicyDigest: rolePolicyDigest(rolePolicy), environmentId: 'dev' },
     membership: { principal: context.principal, active: true, scopeEpoch: epoch, purposes: [purpose], privileges: [row.privilege] },
     grants: grantAuthority([permission]),
+    // Trusted facts: the Goal Owner of the target goal and the current workflow-order proof.
+    goalOwner: owner, workflowOrder: { current: true },
   };
   const request: PolicyRequest = {
-    version: 1, operation, resource, purpose, correlationId: 'policy-test', grant: grantRef(permission.grantId),
+    version: 1, operation, resource, purpose, correlationId: 'policy-test',
+    ...(row.grantSubject === 'caller' && { grant: grantRef(permission.grantId) }),
   };
   return { context, request, authority, permission, row };
 }
@@ -140,9 +144,17 @@ await test('U-REG-1 all current commands, dispatch/read operations and Telegram 
   const ids = OPERATION_REGISTRY.map(row => row.operationId);
   assert.equal(ids.length, new Set(ids).size);
   const kinds = CommandSchema.options.map(schema => schema.shape.kind.value);
-  assert.deepEqual(Object.keys(COMMAND_OPERATIONS).sort(), kinds.sort());
-  assert.equal(new Set(Object.values(COMMAND_OPERATIONS)).size, kinds.length);
-  for (const id of Object.values(COMMAND_OPERATIONS)) assert.equal(ids.filter(value => value === id).length, 1, id);
+  const mapped = kinds.flatMap(kind => kind === 'goal_control'
+    ? [[kind + '/stop', commandOperation({ kind, control: { kind: 'stop' } })] as const,
+      [kind + '/stall', commandOperation({ kind, control: { kind: 'stall' } })] as const]
+    : [[kind, commandOperation({ kind })] as const]);
+  for (const [kind, id] of mapped) {
+    assert.equal(ids.filter(value => value === id).length, 1, 'command kind without a registry row: ' + kind);
+  }
+  assert.equal(new Set(mapped.map(([, id]) => id)).size, mapped.length);
+  assert.equal(commandOperation({ kind: 'unknown_command' }), undefined);
+  assert.equal(commandOperation({ kind: 'toString' }), undefined);
+  assert.equal(commandOperation(null), undefined);
 
   // The Telegram ingress schema is local to its handler. Use its literals until 015 exposes the catalog.
   const ingress = readFileSync(new URL('../../src/planning/review-ingress.ts', import.meta.url), 'utf8');
@@ -153,7 +165,7 @@ await test('U-REG-1 all current commands, dispatch/read operations and Telegram 
 
   // ContextCollector.use and BrainQueries.documents/export share the evidence operations.
   const required = ['effect.dispatch', 'effect.preplan_read', 'effect.reconcile', 'evidence.read', 'evidence.export',
-    'goal.read', 'model.dispatch', 'handoff.accept', 'grant.delegate', 'grant.revoke'];
+    'goal.read', 'model.dispatch', 'handoff.accept', 'grant.delegate', 'grant.revoke', 'grant.issue_root', 'identity.bind'];
   for (const id of required) assert.equal(ids.filter(value => value === id).length, 1, id);
 });
 
@@ -194,30 +206,65 @@ await test('U-REG-2 each resource class requires a grant for the exact target', 
     grants: grantAuthority([]) }).code, 'grant_invalid_or_expired');
 });
 
-await test('U-DEC current Owner approval is bound to the plan, with the grant guard before the approval guard', () => {
+function admission() {
   const live = planAuthority();
-  const ownerContext = authenticate('owner');
-  const approval = recordOwnerDecision(ownerContext, callback(live), decisionAuthority(live));
+  const approval = recordOwnerDecision(authenticate('owner'), callback(live), decisionAuthority(live));
   const binding = { path: live.plan.path, planDigest: planDigest(live.plan), taskId: null };
-  const admission = scenario('plan.admit', { ...binding.path, kind: 'approval', resourceId: binding.path.planId, taskId: null });
-  const request = { ...admission.request, approval: binding };
-  const authority = { ...admission.authority, grants: grantAuthority([admission.permission, ownerGrant]),
-    approval: { kind: 'plan' as const, approval, live } };
-  assert.equal(decide(admission.context, request, authority).code, 'allow');
-  assert.equal(decide(admission.context, request, { ...authority,
-    grants: { ...authority.grants, revokedGrantIds: [ownerGrant.grantId] } }).code, 'current_owner_approval_required');
-  assert.equal(decide(admission.context, request, { ...authority, approval: undefined, grants: grantAuthority([]) }).code,
-    'grant_invalid_or_expired');
-  assert.equal(decide(admission.context, request, { ...authority, approval: 'forged', grants: grantAuthority([]) }).code,
-    'grant_invalid_or_expired');
-  assert.equal(decide(admission.context, { ...request, approval: { ...binding, planDigest: 'b'.repeat(64) } },
-    authority).code, 'current_owner_approval_required');
-  for (const role of ['employee', 'admin', 'specialist', 'service', 'external_agent'] as const) {
-    const nonOwner = scenario('plan.admit', admission.request.resource, { role });
-    assert.equal(decide(nonOwner.context, request, { ...nonOwner.authority, approval: authority.approval }).code,
-      'role_not_allowed');
-  }
+  const resource = { ...binding.path, kind: 'approval', resourceId: binding.path.planId, taskId: null } as const;
+  const base = scenario('plan.admit', resource, { role: 'service', subject: worker });
+  const request = { ...base.request, approval: binding };
+  const authority = { ...base.authority, grants: grantAuthority([ownerGrant]), approval: { kind: 'plan' as const, approval, live } };
+  return { ...base, live, approval, binding, resource, request, authority };
+}
 
+await test('D-4 the real service worker admits with the Owner\'s current approval; nobody else can', () => {
+  const { context, request, authority, resource } = admission();
+  assert.equal(decide(context, request, authority).code, 'allow', 'service worker admits with Owner approval');
+  const human = scenario('plan.admit', resource, { channel: 'cli' });
+  assert.equal(decide(human.context, request, { ...human.authority, approval: authority.approval }).code,
+    'channel_not_allowed', 'Owner on a human channel cannot admit');
+  for (const role of ['owner', 'employee', 'admin', 'specialist', 'external_agent'] as const) {
+    const other = scenario('plan.admit', resource, { role });
+    assert.equal(decide(other.context, request, { ...other.authority, approval: authority.approval }).code,
+      'role_not_allowed', role + ' on the worker channel cannot admit');
+  }
+});
+
+await test('D-8 approval_owner checks the Owner\'s grant in the approval stage, never a caller grant', () => {
+  const { context, request, authority, permission } = admission();
+  assert.equal(decide(context, { ...request, grant: grantRef(permission.grantId) }, {
+    ...authority, grants: grantAuthority([ownerGrant, permission]) }).code, 'invalid_policy_request', 'caller grant on approval_owner');
+  assert.equal(decide(context, request, { ...authority,
+    grants: { ...authority.grants, revokedGrantIds: [ownerGrant.grantId] } }).code, 'current_owner_approval_required',
+  'revoked Owner grant');
+  assert.equal(decide(context, request, { ...authority, grants: grantAuthority([]) }).code, 'current_owner_approval_required');
+  assert.equal(decide(context, request, { ...authority, approval: undefined }).code, 'current_owner_approval_required');
+  assert.equal(decide(context, request, { ...authority, approval: 'forged' }).code, 'current_owner_approval_required');
+  assert.equal(decide(context, { ...request, approval: { ...request.approval, planDigest: 'b'.repeat(64) } },
+    authority).code, 'current_owner_approval_required');
+  const issue = scenario('grant.issue_root', { scope: gogo, kind: 'tool', resourceId: 'tool-1' });
+  assert.equal(decide(issue.context, { ...issue.request, grant: grantRef(issue.permission.grantId) }, issue.authority).code,
+    'invalid_policy_request', 'caller grant on grantSubject none');
+});
+
+await test('D-10 workflow order is a trusted fact; missing or false denies', () => {
+  const { context, request, authority } = admission();
+  assert.equal(decide(context, request, { ...authority, workflowOrder: { current: false } }).code, 'workflow_order_required',
+    'admit with a stale order proof');
+  assert.equal(decide(context, request, { ...authority, workflowOrder: undefined }).code, 'workflow_order_required');
+  const control = scenario('goal.control.worker', goal, { role: 'service', subject: worker });
+  assert.equal(decide(control.context, control.request, control.authority).code, 'allow');
+  assert.equal(decide(control.context, control.request, { ...control.authority, workflowOrder: { current: false } }).code,
+    'workflow_order_required', 'worker command without workflow order');
+  assert.equal(decide(control.context, control.request, { ...control.authority, workflowOrder: { current: 'yes' } }).code,
+    'invalid_policy_authority');
+});
+
+await test('D-7 effect.dispatch consumes the Owner approval with the caller\'s grant checked first', () => {
+  const { live, approval, binding } = admission();
+  const row = OPERATION_REGISTRY.find(entry => entry.operationId === 'effect.dispatch');
+  assert.equal(row?.approvalClass, 'consumes_owner_approval');
+  assert.equal(row.grantSubject, 'caller');
   const effect = effectAuthority(live, approval);
   const { recordedIntent: intent } = effect;
   const dispatch = scenario('effect.dispatch', intent.approvedAction.capability.resource, { role: 'service', subject: worker });
@@ -225,11 +272,174 @@ await test('U-DEC current Owner approval is bound to the plan, with the grant gu
   const dispatchAuthority = { ...dispatch.authority, grants: grantAuthority([dispatch.permission, ownerGrant, workerGrant]),
     approval: { kind: 'effect' as const, effect, arguments: args } };
   assert.equal(decide(dispatch.context, dispatchRequest, dispatchAuthority).code, 'allow');
+  assert.equal(decide(dispatch.context, { ...dispatchRequest, grant: undefined }, { ...dispatchAuthority, approval: undefined }).code,
+    'grant_invalid_or_expired', 'grant guard runs before the approval guard');
   assert.equal(decide(dispatch.context, dispatchRequest, { ...dispatchAuthority,
     approval: { ...dispatchAuthority.approval, arguments: { ...args, path: 'src/substituted.ts' } } }).code,
   'current_owner_approval_required');
   assert.equal(decide(dispatch.context, dispatchRequest, { ...dispatchAuthority,
     approval: { ...dispatchAuthority.approval, effect: { ...effect, approval: null } } }).code, 'current_owner_approval_required');
+});
+
+const signing = ['plan.decide', 'owner_review.respond', 'plan.answer', 'replan.resolve_exhaustion', 'goal.control.owner',
+  'telegram.command.goal-approve', 'telegram.command.goal-reject', 'telegram.command.goal-request-changes',
+  'telegram.command.goal-answer', 'telegram.command.goal-run', 'telegram.command.goal-repair', 'telegram.command.goal-end',
+] as const satisfies OperationId[];
+function signingResource(operation: OperationId): Resource {
+  const kind = OPERATION_REGISTRY.find(row => row.operationId === operation)?.resourceKinds[0];
+  return kind === 'approval' ? { ...planAuthority().plan.path, kind, resourceId: 'plan-1', taskId: null }
+    : kind === 'plan' ? { scope: gogo, kind, resourceId: 'plan-1' } : goal;
+}
+
+await test('D-5/D-9 only the Goal Owner signs; a second owner, a missing fact and a service principal cannot', () => {
+  const secondOwner = { actorId: 'human-2', principalId: 'gogo-owner-2' };
+  for (const operation of signing) {
+    const resource = signingResource(operation);
+    const row = OPERATION_REGISTRY.find(entry => entry.operationId === operation);
+    assert.equal(row?.approvalClass, 'owner_signature', operation);
+    const signed = scenario(operation, resource);
+    assert.equal(decide(signed.context, signed.request, signed.authority).code, 'allow', operation);
+    const other = scenario(operation, resource, { subject: secondOwner });
+    assert.equal(decide(other.context, other.request, other.authority).code, 'goal_owner_required',
+      operation + ': a non-Goal-Owner owner cannot sign');
+    assert.equal(decide(signed.context, signed.request, { ...signed.authority, goalOwner: undefined }).code,
+      'goal_owner_required', operation + ': missing goalOwner');
+    const service = scenario(operation, resource, { role: 'service', subject: worker });
+    assert.equal(decide(service.context, service.request, service.authority).code, 'role_not_allowed', operation + ': service signing');
+  }
+  for (const operation of ['telegram.command.goal-review', 'telegram.command.goal-review-node', 'telegram.command.goal-question'] as const) {
+    assert.equal(OPERATION_REGISTRY.find(row => row.operationId === operation)?.approvalClass, 'none', operation);
+  }
+});
+
+await test('D-6 goal_control splits by control kind and by channel', () => {
+  assert.equal(commandOperation({ kind: 'goal_control', control: { kind: 'stop' } }), 'goal.control.owner');
+  assert.equal(commandOperation({ kind: 'goal_control', control: { kind: 'stall' } }), 'goal.control.worker');
+  assert.equal(commandOperation({ kind: 'goal_control', control: { kind: 'expire', wait: { evidenceId: 'w', revision: 1,
+    digest: 'a'.repeat(64) }, epoch: 1 } }), 'goal.control.worker');
+  assert.equal(commandOperation({ kind: 'goal_control', control: { kind: 'bogus' } }), undefined);
+  const workerOnHuman = scenario('goal.control.worker', goal, { channel: 'cli', role: 'service', subject: worker });
+  assert.equal(decide(workerOnHuman.context, workerOnHuman.request, workerOnHuman.authority).code, 'channel_not_allowed',
+    'goal.control.worker on a human channel');
+  const ownerOnWorker = scenario('goal.control.owner', goal, { channel: 'worker' });
+  assert.equal(decide(ownerOnWorker.context, ownerOnWorker.request, ownerOnWorker.authority).code, 'channel_not_allowed');
+  const serviceOwnerControl = scenario('goal.control.owner', goal, { role: 'service', subject: worker });
+  assert.equal(decide(serviceOwnerControl.context, serviceOwnerControl.request, serviceOwnerControl.authority).code,
+    'role_not_allowed');
+});
+
+await test('D-12/D-9 scope-Owner signing for root grants and identity binding needs no goalOwner', () => {
+  const vectors = [
+    ['grant.issue_root', { scope: gogo, kind: 'repository', resourceId: 'repo-123' }],
+    ['grant.issue_root', { ...planAuthority().plan.path, kind: 'approval', resourceId: 'plan-1', taskId: null }],
+    ['identity.bind', { scope: gogo, kind: 'product', resourceId: gogo.productId }],
+    ['identity.bind', { scope: personal, kind: 'personal_domain', resourceId: personal.personalDomainId }],
+  ] satisfies [OperationId, Resource][];
+  for (const [operation, resource] of vectors) {
+    const row = OPERATION_REGISTRY.find(entry => entry.operationId === operation);
+    assert.deepEqual([row?.approvalClass, row?.grantSubject, row?.channels, row?.roles],
+      ['scope_owner_signature', 'none', ['cli', 'api'], ['owner']]);
+    const signed = scenario(operation, resource, { scope: resource.scope, subject: { actorId: 'human-9', principalId: 'scope-owner' } });
+    assert.equal(decide(signed.context, signed.request, { ...signed.authority, goalOwner: undefined }).code, 'allow',
+      operation + ' by the scope Owner without goalOwner');
+    const admin = scenario(operation, resource, { scope: resource.scope, role: 'admin' });
+    assert.equal(decide(admin.context, admin.request, admin.authority).code, 'role_not_allowed', operation + ' by admin');
+    const foreign = scenario(operation, resource, { scope: productB });
+    assert.equal(decide(foreign.context, foreign.request, foreign.authority).code, 'cross_scope_resource',
+      operation + ' by the owner of another scope');
+  }
+  assert.deepEqual(OPERATION_REGISTRY.find(row => row.operationId === 'grant.issue_root')?.resourceKinds,
+    ['agent', 'task', 'tool', 'brain', 'source', 'document', 'memory', 'repository', 'approval']);
+});
+
+await test('D-16/D-17 grant.revoke: the active grantor or the scope Owner, nobody else', () => {
+  const resource = { scope: gogo, kind: 'tool', resourceId: 'tool-1' } as const;
+  const row = OPERATION_REGISTRY.find(entry => entry.operationId === 'grant.revoke');
+  assert.deepEqual([row?.channels, row?.roles, row?.approvalClass, row?.grantSubject],
+    [['cli', 'api', 'worker'], ['owner', 'admin', 'employee', 'specialist', 'service', 'external_agent'], 'none', 'none']);
+  const grantor = scenario('grant.revoke', resource, { channel: 'worker', role: 'service', subject: worker });
+  const byGrantor = { ...grantor.authority, revocation: { grantor: worker, grantorActive: true } };
+  assert.equal(decide(grantor.context, grantor.request, byGrantor).code, 'allow', 'active grantor revokes');
+  assert.equal(decide(grantor.context, grantor.request, { ...byGrantor, revocation: { grantor: worker, grantorActive: false } }).code,
+    'revoke_not_authorized', 'inactive grantor');
+  assert.equal(decide(grantor.context, grantor.request, grantor.authority).code, 'revoke_not_authorized', 'no revocation fact');
+  const employee = scenario('grant.revoke', resource, { role: 'employee', subject: reviewer });
+  assert.equal(decide(employee.context, employee.request, { ...employee.authority,
+    revocation: { grantor: worker, grantorActive: true } }).code, 'revoke_not_authorized', 'unrelated employee');
+  const scopeOwner = scenario('grant.revoke', resource);
+  assert.equal(decide(scopeOwner.context, scopeOwner.request, { ...scopeOwner.authority,
+    revocation: { grantor: worker, grantorActive: false } }).code, 'allow', 'scope Owner revokes');
+});
+
+await test('D-14/D-19 the trusted binding is part of the decision and its identity', () => {
+  const { context, request, authority } = scenario('goal.create', goal);
+  const bindings = [
+    { kind: 'command', goalId: 'goal-1', commandId: 'command-1' },
+    { kind: 'attempt', attemptId: 'attempt-1', leaseId: 'lease-1', leaseEpoch: 2 },
+    { kind: 'invocation', invocationId: 'invocation-1' },
+    { kind: 'policy_mutation', commandId: 'command-1' },
+    { kind: 'read' },
+  ] as const;
+  const unbound = decide(context, request, authority);
+  assert.equal(unbound.binding, null);
+  assert.deepEqual(decide(context, request, authority, null), unbound);
+  const ids = new Set([unbound.decisionId]);
+  for (const binding of bindings) {
+    assert.deepEqual(PolicyBindingSchema.parse(binding), binding);
+    const decision = PolicyDecisionSchema.parse(decide(context, request, authority, binding));
+    assert.equal(decision.code, 'allow');
+    assert.deepEqual(decision.binding, binding);
+    const { decisionId, ...fields } = decision;
+    assert.equal(decisionId, canonicalDigest(fields));
+    ids.add(decisionId);
+  }
+  assert.equal(ids.size, bindings.length + 1, 'every binding kind changes decisionId');
+  assert.notEqual(decide(context, request, authority, { ...bindings[1], leaseEpoch: 3 }).decisionId,
+    decide(context, request, authority, bindings[1]).decisionId);
+  assert.equal(decide(context, { ...request, binding: bindings[0] }, authority).code, 'invalid_policy_request',
+    'binding inside the request');
+  assert.equal(decide(context, request, authority, { kind: 'command', commandId: 'command-1' }).code, 'invalid_policy_authority');
+  assert.equal(decide(context, request, authority, { kind: 'read', extra: true }).code, 'invalid_policy_authority');
+});
+
+await test('D-1/D-2/D-3/D-11/D-18 operation schema and role policy carry the authority class, grant subject and order', () => {
+  const sample = OperationSchema.parse(OPERATION_REGISTRY[0]);
+  for (const approvalClass of ['none', 'read_only', 'owner_signature', 'scope_owner_signature', 'consumes_owner_approval']) {
+    assert.equal(OperationSchema.safeParse({ ...sample, approvalClass }).success, true, approvalClass);
+  }
+  assert.equal(OperationSchema.safeParse({ ...sample, approvalClass: 'owner_approval' }).success, false);
+  const { grantSubject, order, ...rest } = sample;
+  assert.deepEqual([grantSubject, order], ['caller', 'none']);
+  assert.equal(OperationSchema.safeParse({ ...rest, order }).success, false);
+  assert.equal(OperationSchema.safeParse({ ...rest, grantSubject }).success, false);
+  assert.equal(OperationSchema.safeParse({ ...sample, grantRequired: true }).success, false);
+  assert.equal(OperationSchema.safeParse({ ...sample, grantSubject: 'owner' }).success, false);
+  assert.equal(OperationSchema.safeParse({ ...sample, order: 'any' }).success, false);
+
+  // A role policy row cannot relax the grant subject, order or authority class of its registry row.
+  const { context, request, authority } = admission();
+  for (const change of [{ grantSubject: 'caller' }, { order: 'none' }, { approvalClass: 'none' }] as const) {
+    const relaxed = { ...authority.rolePolicy, operations: authority.rolePolicy.operations.map(row =>
+      row.operationId === 'plan.admit' ? { ...row, ...change } : row) };
+    assert.equal(decide(context, request, { ...authority, rolePolicy: relaxed,
+      epoch: { ...authority.epoch, rolePolicyDigest: rolePolicyDigest(relaxed) } }).code, 'role_not_allowed',
+    'role policy relaxes ' + Object.keys(change)[0]);
+  }
+});
+
+await test('D-1..D-19 rolePolicyDigest moves with the contract and is pinned', () => {
+  // The registry is a contract: this digest moves only with a reviewed registry change (S1 was e8efd9b3…).
+  const pinned = { version: 1, policyId: 'role-policy-1', operations: OPERATION_REGISTRY.map(row => OperationSchema.parse(row)) } as const;
+  assert.notEqual(rolePolicyDigest(pinned), 'e8efd9b30ed8bfcbc60bc38a35a5192863cd444a553b4205d75cd481d5d7a098');
+  assert.equal(rolePolicyDigest(pinned), '41dd6e55875aacbbc8b1df8f412bf4a1df501f4c1317fa421dac145613368b8f');
+});
+
+await test('D-15 identity bindings record who named an admin', () => {
+  const binding = { version: 1, channel: 'gogo_telegram', externalDigest: 'a'.repeat(64), actorId: 'human-1', scopeId: 'gogo',
+    principalId: 'gogo-owner', epoch: 3, active: true, namedBy: null } as const;
+  assert.deepEqual(IdentityBindingSchema.parse(binding), binding);
+  assert.equal(IdentityBindingSchema.parse({ ...binding, namedBy: 'owner-decision-1' }).namedBy, 'owner-decision-1');
+  assert.equal(IdentityBindingSchema.safeParse({ ...binding, namedBy: undefined }).success, false);
 });
 
 await test('U-AUTH-1 only the live rechecked token authorizes its operation, target and epoch', async () => {
@@ -263,10 +473,18 @@ await test('U-AUTH-1 only the live rechecked token authorizes its operation, tar
   assert.throws(() => assertToken(saved), /invalid_authorized_operation/);
 });
 
-await test('U-V1-1 ACL mapping preserves Owner/member/viewer and never derives admin', () => {
+await test('U-V1-1/D-13 ACL mapping preserves Owner/member/viewer, never derives admin, refuses ambiguous shapes', () => {
   const acl = { users: [
     { id: '123456789', role: 'owner' }, { id: '987654321', role: 'member' }, { id: '555555555', role: 'viewer' },
   ] };
+  for (const user of mapV1Acl(acl)) assert.notEqual(user.role, 'admin', 'mapV1Acl yielded admin');
+  const next = seeded(7);
+  for (let i = 0; i < 64; i++) {
+    const role = ['owner', 'member', 'viewer'][next() % 3];
+    for (const user of mapV1Acl({ users: [{ id: String(1000 + (next() % 1_000_000)), role }] })) {
+      assert.notEqual(user.role, 'admin', 'mapV1Acl yielded admin');
+    }
+  }
   const mapped = mapV1Acl(acl);
   assert.deepEqual(mapped, mapV1Acl(structuredClone(acl)));
   assert.deepEqual(mapped, [
@@ -274,6 +492,8 @@ await test('U-V1-1 ACL mapping preserves Owner/member/viewer and never derives a
     { externalId: '987654321', role: 'employee', privileges: ['command', 'goal_read'] },
     { externalId: '555555555', role: 'employee', privileges: ['goal_read'] },
   ]);
+  // V1 compares String(u.id), so a numeric id is the same identity.
+  assert.deepEqual(mapV1Acl({ users: [{ id: 987654321, role: 'member' }] }), [mapped[1]]);
   for (const user of mapped) {
     const read = scenario('telegram.command.goal-status', goal, { role: user.role });
     const write = scenario('goal.create', goal, { channel: 'gogo_telegram', role: user.role });
@@ -283,6 +503,19 @@ await test('U-V1-1 ACL mapping preserves Owner/member/viewer and never derives a
       membership: { ...write.authority.membership, privileges: [...user.privileges] } }).code,
     user.externalId === '555555555' ? 'role_not_allowed' : 'allow');
   }
-  for (const role of ['admin', 'AgentManager', 'unknown']) assert.throws(() => mapV1Acl({ users: [{ id: '123', role }] }));
-  assert.throws(() => mapV1Acl({ users: [...acl.users, { id: '555555555', role: 'owner' }] }), /duplicate_telegram_identity/);
+  const ambiguous: unknown[] = [
+    { users: [...acl.users, { id: '555555555', role: 'owner' }] },
+    { users: [...acl.users, { id: '555555555', role: 'viewer' }] },
+    { users: [{ id: '123', role: 'admin' }] }, { users: [{ id: '123', role: 'AgentManager' }] },
+    { users: [{ id: '123', role: 'owner', roles: ['owner', 'member'] }] },
+    { users: [{ id: '123', role: 'owner', name: 'Owner' }] },
+    { chat_id: '-1001234567', user_id: '123456789' }, { users: [] }, { users: [{ id: '012', role: 'owner' }] },
+    { users: [{ id: 1.5, role: 'owner' }] }, null,
+  ];
+  for (const input of ambiguous) assert.throws(() => mapV1Acl(input), /^Error: ambiguous_legacy_grant$/, JSON.stringify(input));
+
+  const named = { externalId: '123456789', role: 'admin', namedBy: 'owner-decision-1' } as const;
+  assert.deepEqual(LegacyBindingSchema.parse(named), named);
+  for (const invalid of [{ ...named, namedBy: '' }, { ...named, role: 'owner' }, { externalId: named.externalId, role: 'admin' },
+    { ...named, extra: true }]) assert.equal(LegacyBindingSchema.safeParse(invalid).success, false);
 });

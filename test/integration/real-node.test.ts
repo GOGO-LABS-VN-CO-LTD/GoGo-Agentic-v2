@@ -37,7 +37,7 @@ import { STATE_QUERY } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import { callback, decisionAuthority, effectAuthority, epoch, gogo, grantAuthority, hash, owner,
   ownerGrant, planAuthority, planningMetadata, tool, worker, workerGrant } from '../contracts/fixtures.ts';
-import { assembleCandidates } from '../../src/planning/candidates.ts';
+import { assembleCandidates, isPlanCopy, planCopyFailures } from '../../src/planning/candidates.ts';
 import { critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
 import type { CritiqueAuthority } from '../../src/planning/critique.ts';
 import { attestCritique } from '../../src/planning/critique-attestation.ts';
@@ -449,6 +449,9 @@ void test('G3 verified author through real providers, critique, Owner approval a
           const task = base.plan.tasks[0]!;
           const title = 'Verify the integration branch and readiness in the pinned README';
           const dod = { ...task.dod[0]!, assertion: 'Record both verified README passages and the Git commit used for the check' };
+          if (!isPlanCopy(reply.summary)) {
+            t.diagnostic(JSON.stringify({ failedRules: planCopyFailures(reply.summary), summaryLength: reply.summary.length }));
+          }
           const { candidate } = await assembleCandidates(ownerContext, {
             ...digests, path, revision: ++planRevision, scopeEpoch: epoch, membershipEpoch: epoch, runtimeDigestVersion: 2,
             planIds: [base.plan.path.planId], parent: null, approvalCapabilityId: base.plan.approvalCapabilityId,

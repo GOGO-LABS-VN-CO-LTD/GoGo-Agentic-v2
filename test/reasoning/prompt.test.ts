@@ -3,13 +3,13 @@ import { test } from 'node:test';
 import { z } from 'zod';
 import { EMPTY_SCRATCH, evaluate } from '../../src/reasoning/graph.ts';
 import { buildReasoningPrompt } from '../../src/reasoning/prompt.ts';
-import { MAX_PROMPT_BYTES } from '../../src/reasoning/routes.ts';
+import { MAX_PROMPT_BYTES, Role } from '../../src/reasoning/routes.ts';
 import { dod, evidence, worker } from '../contracts/fixtures.ts';
 
 const objective = 'Which branch integrates group PRs?';
 const task = { title: 'Check README.md', dod: [dod] };
 const schema = z.object({ instruction: z.string(), role: z.string(), expected: z.string(),
-  claimsShape: z.string(), questionShape: z.string(), challengerCriteria: z.string().optional(),
+  claimsShape: z.string(), displayText: z.string(), questionShape: z.string(), challengerCriteria: z.string().optional(),
   ownerTask: z.unknown(), evidence: z.array(z.unknown()),
   preceding: z.unknown(), objection: z.string().nullable() });
 
@@ -44,6 +44,19 @@ void test('only the challenger receives the Goal-based disposition criteria', ()
   const investigator = buildReasoningPrompt('investigator', { objective }, [], null, null);
   assert.ok(investigator);
   assert.equal(schema.parse(JSON.parse(investigator)).challengerCriteria, undefined);
+});
+
+void test('all roles require plain display text and preserve verbatim verified facts', () => {
+  for (const role of Role.options) {
+    const raw = buildReasoningPrompt(role, { objective }, [], null, null);
+    assert.ok(raw);
+    const { claimsShape, displayText } = schema.parse(JSON.parse(raw));
+    assert.match(displayText, /summary and model-written claim statements are plain display text/);
+    assert.match(displayText, /one paragraph of at most 600 characters/);
+    assert.match(displayText, /No Markdown, backticks, braces, angle brackets, emphasis, list markers or control characters/);
+    assert.match(displayText, /Copy verified_fact quotes and their matching statements verbatim/);
+    assert.match(claimsShape, /Copy an exact nonempty passage from the cited evidence text into both quote and statement/);
+  }
 });
 
 void test('escaped bytes of a valid maximum-length objective count toward the prompt cap', () => {

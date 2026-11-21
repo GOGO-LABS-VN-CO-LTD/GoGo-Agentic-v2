@@ -62,6 +62,10 @@ export function buildReasoningPrompt(role: Role, ownerTask: OwnerTask, evidence:
     claimsShape: 'For each factual assertion return {kind:"verified_fact",statement,citation,quote}. Copy an exact nonempty '
       + 'passage from the cited evidence text into both quote and statement. Omit offsets. '
       + 'Use assumption or material_unknown with statement and validationMethod for other claims. Keep the summary advisory.',
+    displayText: 'For every role, summary and model-written claim statements are plain display text. '
+      + 'Write each as one paragraph of at most 600 characters. '
+      + 'No Markdown, backticks, braces, angle brackets, emphasis, list markers or control characters. '
+      + 'Copy verified_fact quotes and their matching statements verbatim, even if the source uses formatting.',
     ...(role === 'challenger' && {
       challengerCriteria: 'Return objection when the evidence is sufficient but the investigator misquotes the source, '
         + 'omits a required quote, or draws a conclusion beyond the source. '

@@ -213,7 +213,17 @@ fault_controller=$!
 suite_process=$!
 result=0
 wait "$suite_process" || result=$?
-bash "$control/collect-suite-evidence.sh" "$suite" "$scratch/runtime" || fail 'could not collect suite evidence'
+# Failure diagnostics for the job log: exit status, row verdict codes and TAP
+# totals only. Row lines carry BR IDs and fixed codes, never fixture text or
+# credentials; anything else in raw-tap stays on the runner and is purged.
+suite_summary() {
+  printf 'suite exit status: %s; raw-tap bytes: %s\n' "$result" "$(wc -c < "$scratch/raw-tap" 2>/dev/null || echo 0)" >&2
+  LC_ALL=C grep -E -o "^ *(not ok|ok) [0-9]+ - BR-[0-9]{2}$|error: 'BR-[0-9]{2} (PASS|FAIL|BLOCKED) [a-z0-9_]+'|^# (tests|pass|fail|cancelled|skipped|todo) [0-9]+$|^(Error|TypeError|SyntaxError|ReferenceError)(\[[A-Z_]+\])?|code: '[A-Z_]+'|^(OCI runtime exec failed|Error response from daemon)[^'\"]{0,160}" \
+    "$scratch/raw-tap" 2>/dev/null | head -n 200 >&2 || true
+  # Names, types and sizes of the suite's evidence area (no contents).
+  docker exec "$suite" sh -c 'cd /work && for f in * .[!.]*; do [ -e "$f" ] || [ -L "$f" ] || continue; printf "%s %s %s\n" "$(stat -c %F "$f")" "$(stat -c %s "$f")" "$f"; done' 2>&1 | head -n 50 >&2 || true
+}
+bash "$control/collect-suite-evidence.sh" "$suite" "$scratch/runtime" || { suite_summary; fail 'could not collect suite evidence'; }
 stop_fault_controller
 docker kill "$suite" >/dev/null || fail 'could not stop suite'
 (( $(wc -c < "$scratch/raw-tap") < suite_tap_max )) || fail 'suite output reached the TAP cap'

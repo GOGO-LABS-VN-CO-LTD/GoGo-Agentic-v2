@@ -844,7 +844,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const newerDecision = (body: string) => (sql: Sql) => sql.query(`INSERT INTO v2.approvals
       (scope_id,goal_id,plan_id,task_id,approval_id,callback_id,command_id,plan_digest,decision_sequence,body)
       SELECT scope_id,goal_id,plan_id,task_id,'raw-'||approval_id,'raw-'||callback_id,'raw-'||command_id,plan_digest,
-        decision_sequence+1000,${body} FROM (${latestApproval}) a`, goalKey);
+        decision_sequence+1000,
+        -- approvals_check (0003) binds approval_id and command_id to the body, so rename them there too.
+        jsonb_set(jsonb_set(${body}, '{approvalId}', to_jsonb('raw-'||approval_id)), '{commandId}', to_jsonb('raw-'||command_id))
+      FROM (${latestApproval}) a`, goalKey);
     await assert.rejects(rawOpen(() => Promise.resolve()), /raw_admission_fixture_rollback/, 'raw harness positive control');
     assert.deepEqual(await readHead(), original);
     for (const [label, setup] of [
@@ -3285,7 +3288,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
       && approval.planDigest === planDigest(replacement));
     assert.ok(approved);
     const approvalRevision = preview.status.revision + 1;
-    await f.commands.ordered(contexts.admission, { ...commandFields('g3-fresh-admit', approvalRevision),
+    // Admission rereads the plan's critique evidence as the admitting principal. Since S2 only the service worker may
+    // admit, so this must be the service principal that collected and holds that evidence (as in production).
+    await f.commands.ordered(worker.workerContext, { ...commandFields('g3-fresh-admit', approvalRevision),
       path: f.target, kind: 'admit_plan', approvalId: approved.approvalId },
     await orderThrough(broker, f.commands, approvalRevision, f.orderState));
     assert.equal((await broker.run(contexts.gogo, control, sql => lockGoal(sql, f.target))).admission_open, true);

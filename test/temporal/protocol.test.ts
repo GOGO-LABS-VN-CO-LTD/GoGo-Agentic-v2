@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { project, ensureEnvelope, workflowQueues } from '../../src/temporal/wire.ts';
-import { allowsWorkflowDispatch, reduce, shouldRollover } from '../../src/temporal/workflows/protocol.ts';
+import { allowsWorkflowDispatch, POLL_MS, RECOVERY_POLL_MS, reduce, shouldRollover } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot, WaitRef } from '../../src/temporal/workflows/protocol.ts';
+import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
+import { activityDefaults } from '../../src/temporal/workflows/timing.ts';
 import { gogo, productB } from '../contracts/fixtures.ts';
 
 const initial: Snapshot = {
@@ -10,6 +12,28 @@ const initial: Snapshot = {
   phase: 'intake', wait: null, admission: false, reasoning: false, pausedFrom: null, fence: false, pending: null, wake: 0,
 };
 const wait: WaitRef = { kind: 'question', digest: 'b'.repeat(64), epoch: 4, deadlineMs: 1_900_000_000_000 };
+
+void test('production workflow timing and retry budgets retain their original defaults', () => {
+  assert.deepEqual(activityDefaults, {
+    control: {
+      startToCloseTimeout: '10 seconds', scheduleToCloseTimeout: '45 seconds',
+      retry: { maximumAttempts: 3, initialInterval: '1 second', maximumInterval: '5 seconds' },
+    },
+    reasoning: {
+      heartbeatTimeout: '5 seconds', startToCloseTimeout: '2 minutes', scheduleToCloseTimeout: '3 minutes',
+      retry: { maximumAttempts: 3, initialInterval: '2 seconds', maximumInterval: '10 seconds' },
+    },
+    cleanup: {
+      startToCloseTimeout: '10 seconds', scheduleToCloseTimeout: '20 seconds', retry: { maximumAttempts: 3 },
+    },
+  });
+  assert.deepEqual(transitionRetry, { attempts: 4, warnAt: 2, initialDelayMs: 1_000, maxDelayMs: 4_000 });
+  assert.equal(POLL_MS, 15_000);
+  assert.equal(RECOVERY_POLL_MS, 30_000);
+  assert.equal(shouldRollover(4_799, 3_749_999), false);
+  assert.equal(shouldRollover(4_800, 0), true);
+  assert.equal(shouldRollover(0, 3_750_000), true);
+});
 
 void test('phase order preserves stop, cancel, verification and approval invariants', () => {
   const started = reduce(initial, { kind: 'start_reasoning' });

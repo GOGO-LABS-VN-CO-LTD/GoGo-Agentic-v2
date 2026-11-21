@@ -26,6 +26,10 @@ type ControlWorkerConfig = WorkerConfig & { notifyWorkflow: OwnerNoticeReceiver 
 export function createGoalWorker(config: ControlWorkerConfig): Promise<Worker>;
 export function createGoalWorker(config: WorkerConfig, reasoning: RunReasoning): Promise<Worker>;
 export function createGoalWorker(config: WorkerConfig & Partial<ControlWorkerConfig>, reasoning?: RunReasoning): Promise<Worker> {
+  return Worker.create(goalWorkerOptions(config, reasoning));
+}
+
+export function goalWorkerOptions(config: WorkerConfig & Partial<ControlWorkerConfig>, reasoning?: RunReasoning): WorkerOptions {
   const queues = workflowQueues(config.environmentId, config.scope);
   const common: WorkerOptions = {
     connection: config.connection, namespace: config.namespace, buildId: id.parse(config.buildId),
@@ -49,7 +53,7 @@ export function createGoalWorker(config: WorkerConfig & Partial<ControlWorkerCon
       if (paths.length < 32) return;
     }
   });
-  return Worker.create({
+  return {
     plugins: relay ? [{
       name: reasoning ? 'reasoning-notice-relay' : 'workflow-notice-relay',
       async runWorker(worker, next) {
@@ -70,7 +74,7 @@ export function createGoalWorker(config: WorkerConfig & Partial<ControlWorkerCon
       workflowDispatchCheck(new Client({ connection: config.connection, namespace: config.namespace }))),
       maxConcurrentActivityTaskExecutions: 1 }
       : { workflowsPath, activities: controlActivities(config.order), maxConcurrentActivityTaskExecutions: 4 }),
-  });
+  };
 }
 
 export async function runGoalWorkers(workers: readonly Worker[]): Promise<void> {

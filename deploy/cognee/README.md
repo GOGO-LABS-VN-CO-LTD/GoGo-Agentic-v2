@@ -47,9 +47,15 @@ All six nonempty files are required for a passing suite.
    `brain-real` cùng lúc.
 2. Chuẩn bị sẵn các image Linux ARM64 đúng digest từ `compose.yml`, pin Node
    trong repo và pin PostgreSQL, Temporal server, Temporal schema tool của
-   integration suite. Kiểm tra model cache volume `gogo-brain_models` có
-   weights GLiNER và ONNX của fastembed bge-small-en-v1.5. Việc đưa image
-   và model vào host là bước riêng đã được Owner duyệt. Gate 0 dùng
+   integration suite. Chuẩn bị model cache volume `gogo-brain_models` với
+   weights GLiNER `fastino/gliner2.5-base-v1`, weights ONNX
+   `Qdrant/bge-small-en-v1.5-onnx-Q` và tokenizer `BAAI/bge-small-en-v1.5`.
+   Trong volume, dưới `hub/models--BAAI--bge-small-en-v1.5/`, đặt
+   `tokenizer.json` và `tokenizer_config.json` trong
+   `snapshots/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a/`. Ghi đúng revision
+   `5c38ec7c405ec4b44b94cc5a9bb96e735b38267a` vào `refs/main`, không thêm ký
+   tự xuống dòng. Việc đưa image và model vào host là bước riêng đã được
+   Owner duyệt. Gate 0 dùng
    `--pull=never` và không cài hay tải gì. Không gắn API key, port, relay
    hoặc Docker socket vào container.
 3. Mặc định đo **a** khi cả hai runner đang chạy job CI thông thường và

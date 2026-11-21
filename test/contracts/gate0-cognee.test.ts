@@ -168,7 +168,16 @@ void test('Gate 0 CLI saves bootstrap credentials only to a private file and red
   }
 });
 
-void test('Gate 0 sampler and teardown regressions pass without host or Docker access', () => {
+void test('Gate 0 Compose keeps the Cognee model cache offline and read-only', () => {
+  const compose = readFileSync(new URL('../../deploy/cognee/compose.yml', import.meta.url), 'utf8');
+  const cognee = compose.match(/^  cognee:\r?\n((?: {4}.*\r?\n)*)/m)?.[1];
+  assert.ok(cognee, 'Cognee service is missing');
+  assert.match(cognee, /^ {6}FASTEMBED_CACHE_PATH: \/models\/hub\r?$/m);
+  assert.match(cognee, /^ {6}HF_HUB_OFFLINE: (?:"1"|'1')\r?$/m);
+  assert.match(cognee, /^ {6}- models:\/models:ro\r?$/m);
+});
+
+void test('Gate 0 preflight, sampler and teardown regressions pass without host or Docker access', () => {
   const suite = fileURLToPath(new URL('../../deploy/cognee/gate0_test.py', import.meta.url));
   const result = spawnSync('python3', ['-IB', suite], { encoding: 'utf8' });
   assert.ifError(result.error);

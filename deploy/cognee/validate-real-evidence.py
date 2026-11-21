@@ -583,8 +583,22 @@ def validate(directory, evidence, run, candidate, image, openapi, budget, succes
         evidence.joinpath("rebuild-time.json").write_text(canonical(rebuild) + "\n")
 
 
+def legacy_selected(policy_path):
+    """This validator reads the legacy six-file contract only. Trusted policy selects the contract."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("cops", Path(__file__).with_name("cops.py"))
+    cops = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cops)
+    try:
+        return cops.select_contract(policy_path) == "legacy"
+    except cops.Refused:
+        return False
+
+
 if __name__ == "__main__":
     runtime_dir, destination, run_id, sha, image_digest, openapi_digest, rebuild_budget, result, acks, harness = sys.argv[1:]
+    if not legacy_selected(Path(__file__).with_name("contract-policy.json")):
+        raise SystemExit("brain-real receipt validation failed: legacy contract not selected")
     try:
         directory_fd = os.open(runtime_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:

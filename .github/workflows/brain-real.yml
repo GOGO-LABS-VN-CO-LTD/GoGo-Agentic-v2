@@ -41,6 +41,7 @@ jobs:
       job_minutes: ${{ steps.budget.outputs.job_minutes }}
       driver_minutes: ${{ steps.budget.outputs.driver_minutes }}
       cleanup_project: ${{ steps.candidate.outputs.cleanup_project }}
+      contract: ${{ steps.contract.outputs.contract }}
     steps:
       - name: Select immutable candidate and verify the control ref
         id: candidate
@@ -98,6 +99,18 @@ jobs:
         run: |
           docker compose --env-file /dev/null -f control/deploy/cognee/compose.yml \
             -f control/deploy/cognee/brain-real.dependencies.yml config --quiet
+      - name: Select the evidence contract from trusted control policy
+        id: contract
+        if: steps.candidate.outputs.operation == 'real'
+        run: |
+          # Trusted policy on the control checkout selects the contract before any Mac mini dispatch.
+          # A dormant or unknown contract stops here; the driver checks again before its first Docker call.
+          if ! contract=$(python3 -IB control/deploy/cognee/cops.py select control/deploy/cognee/contract-policy.json) ||
+             [[ "$contract" != legacy ]]; then
+            echo 'BLOCKED: trusted policy does not select a runnable evidence contract.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          printf 'contract=%s\n' "$contract" >> "$GITHUB_OUTPUT"
       - name: Require Gate 0 approval and an available driver
         if: steps.candidate.outputs.operation != 'validate'
         env:
@@ -119,7 +132,8 @@ jobs:
     if: >-
       github.ref == 'refs/heads/develop' && github.ref_protected &&
       needs.preflight.outputs.attempt == github.run_attempt &&
-      (needs.preflight.outputs.operation == 'real' || needs.preflight.outputs.operation == 'cleanup')
+      ((needs.preflight.outputs.operation == 'real' && needs.preflight.outputs.contract == 'legacy') ||
+        needs.preflight.outputs.operation == 'cleanup')
     runs-on:
       group: brain-real
       labels: [self-hosted, macOS, ARM64]

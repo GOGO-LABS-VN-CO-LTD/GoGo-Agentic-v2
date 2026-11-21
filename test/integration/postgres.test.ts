@@ -3096,6 +3096,86 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.equal((await journal.head()).sequence, 1);
   });
 
+  await t.test('RACE-01/02 revocation waits for an in-flight evidence transaction and the old authority reads nothing after', async t2 => {
+    // Real concurrency: one backend holds the recovery gate FOR SHARE inside a broker transaction while a second
+    // backend revokes. pg_blocking_pids proves the revoker waits on exactly that reader.
+    const superuser = pool('test', undefined, 2, 'race-provision');
+    const readerPool = pool('test', 'app', 1, 'race-reader');
+    const revokerPool = pool('test', 'recovery', 1, 'race-revoker');
+    t2.after(() => Promise.all([close(superuser), close(readerPool), close(revokerPool)]).then(() => undefined));
+    const readerBroker = new ConnectionBroker(readerPool, journal);
+    const document = { scope: organization, kind: 'document', resourceId: 'document' } as const;
+    const documents = (sql: Sql) => sql.query('SELECT 1 FROM v2.documents WHERE scope_id=$1', [scopeKey(organization)]);
+    const blockedBy = async (waiter: string) => {
+      for (let attempt = 0; attempt < 400; attempt += 1) {
+        const rows = (await withConnection(host, sql => sql.query(`SELECT w.pid FROM pg_stat_activity w, pg_stat_activity r
+          WHERE w.application_name = $1 AND r.application_name = 'race-reader' AND r.pid = ANY(pg_blocking_pids(w.pid))`,
+        [waiter]))).rows;
+        if (rows.length > 0) return;
+        await delay(25);
+      }
+      assert.fail(waiter + ' never waited on the in-flight reader');
+    };
+    const pausedRead = (context: TenantContext, query: (sql: Sql) => ReturnType<Sql['query']>) =>
+      pauseCallback(pause => readerBroker.run(context, read, async sql => {
+        const before = (await query(sql)).rowCount;
+        await pause();
+        return [before, (await query(sql)).rowCount];
+      }));
+
+    await t2.test('RACE-01 grant revocation: the gate closes and the journal appends only after the reader commits', async () => {
+      await provision(superuser, sql => storeGrant(sql, direct('race-read', contexts.company, contexts.gogo, {
+        version: 1, capabilityId: 'company-standard', action: 'read', purpose: 'knowledge', exportAllowed: false, resource: document,
+      }), contexts.company));
+      const headBefore = await journal.head();
+      const reader = pausedRead(contexts.gogo, documents);
+      await within(reader.pending, 'reader did not take the gate');
+      const revoking = new Recovery(revokerPool, journal)
+        .apply({ kind: 'revoke_grant', scope: organization, targetId: 'race-read', commandId: 'race-revoke-read' });
+      try {
+        await blockedBy('race-revoker');
+        assert.equal((await journal.head()).sequence, headBefore.sequence, 'no journal append while the reader holds the gate');
+      } finally {
+        reader.resume();
+      }
+      assert.deepEqual(await reader.result, [1, 1], 'the in-flight reader keeps one consistent authorization');
+      await within(revoking, 'revocation did not finish after the reader committed', 10_000);
+      assert.equal((await journal.head()).sequence, headBefore.sequence + 1);
+      assert.equal((await broker.run(contexts.gogo, read, documents)).rowCount, 0, 'revoked grant reads nothing');
+      // A transaction that read the journal head before the revocation cannot take the gate afterwards.
+      const stale = new ConnectionBroker(app, { head: () => Promise.resolve(headBefore) });
+      await assert.rejects(stale.run(contexts.gogo, read, documents), /denial_authority_unavailable/);
+    });
+
+    await t2.test('RACE-02 membership revocation waits for the reader; the old epoch reads nothing afterwards', async () => {
+      const member = createTrustedAdapter(() => ({
+        version: 1, channel: 'api', scopeEpoch: epoch, sessionId: 'race-member', boundScope: gogo, authenticatedActorId: 'race-member',
+        selectedPrincipal: { version: 1, scope: gogo, role: 'employee', subject: { actorId: 'race-member', principalId: 'race-member' } },
+      } satisfies VerifiedSession))(undefined);
+      await provision(superuser, async sql => {
+        await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
+          VALUES ($1,'race-member','race-member','employee',$2,$3,$4)`, [scopeKey(gogo), epoch, ['knowledge'], ['read', 'goal_read']]);
+      });
+      // A membership-only read: the Goals of the member's product, with no grant involved.
+      const goals = (sql: Sql) => sql.query('SELECT 1 FROM v2.goals WHERE scope_id=$1 LIMIT 1', [scopeKey(gogo)]);
+      const reader = pausedRead(member, goals);
+      await within(reader.pending, 'reader did not take the gate');
+      const revoking = withConnection(superuser, client => transaction(client, async sql => {
+        await sql.query("SELECT set_config('application_name', 'race-member-revoker', true)");
+        await sql.query('SET LOCAL ROLE v2_provision');
+        await sql.query(`UPDATE v2.memberships SET epoch=epoch+1 WHERE scope_id=$1 AND principal_id='race-member'`, [scopeKey(gogo)]);
+      }));
+      try {
+        await blockedBy('race-member-revoker');
+      } finally {
+        reader.resume();
+      }
+      assert.deepEqual(await reader.result, [1, 1]);
+      await within(revoking, 'membership revocation did not finish after the reader committed', 10_000);
+      assert.equal((await broker.run(member, read, goals)).rowCount, 0, 'the old membership epoch reads nothing');
+    });
+  });
+
   await t.test('V2-007 revoked Company read grant blocks citation despite a matching registered document', async () => {
     const path = { scope: gogo, goalId: 'evidence-fixture' };
     const { api, receipts } = contextFixture(broker, path, [organization]);

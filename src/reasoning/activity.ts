@@ -22,6 +22,8 @@ import { makeSnapshot } from '../launcher/snapshot.ts';
 import type { ProviderSlots } from '../launcher/slots.ts';
 import type { Provider } from '../launcher/pins.ts';
 import type { ApiTurn } from './api-turn.ts';
+import { NO_BRAIN, requireBrainEvidence } from '../brain/activity.ts';
+import type { BrainGate } from '../brain/activity.ts';
 import { EMPTY_SCRATCH, evaluate, GRAPH_VERSION, loadGraph } from './graph.ts';
 import type { Outcome } from './graph.ts';
 import { CritiqueReply } from '../planning/critique.ts';
@@ -45,6 +47,10 @@ const noticeProvider = (provider: ReasoningProvider): Provider => provider === '
 type Config = {
   store: ReasoningStore; broker: ConnectionBroker; resolveEffect: ResolveEffect; resolvePlanDigests: ResolvePlanDigests; slots: ProviderSlots; launcher: DockerLauncher; root: string; window: string;
   apiTurn?: ApiTurn;
+  // Trusted Brain composition (createBrainTurns), or NO_BRAIN as an explicit opt-out.
+  // Every turn re-proves its frozen Brain refs under its own participant before
+  // assembly, reservation or launch. Omitting the field is a type error.
+  brain: BrainGate;
   critique?: {
     critic: PlanCritic;
     resolve(path: GoalPath, requestDigest: string, signal: AbortSignal): Promise<{
@@ -95,6 +101,8 @@ export function authorizeReasoningEvidence(store: ReasoningStore, resolve: Resol
 }
 
 export async function createReasoningActivity(config: Config): Promise<RunReasoning> {
+  // The Brain gate is required: a composition passes createBrainTurns or the explicit NO_BRAIN opt-out.
+  if (typeof config.brain !== 'function' && config.brain !== NO_BRAIN) throw new Error('brain_gate_required');
   const segment = await loadGraph();
   const { store, slots, launcher } = config;
 
@@ -208,6 +216,11 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
       try {
         if (prior) await selection(prior.args);
         await selection(args);
+        const brain = config.brain;
+        if (typeof brain === 'function') {
+          requireBrainEvidence(await brain({ path, role: args.role, critiqueRequestDigest: args.critiqueRequestDigest ?? null,
+            deliveryAttemptId: attempt.deliveryAttemptId, evidence: [args.input, ...args.evidence] }, signal));
+        }
         evidence = await store.evidence(path, args, 'assembly', signal, items => items);
         manifest = provenanceManifest(evidence);
         if (!critique) {

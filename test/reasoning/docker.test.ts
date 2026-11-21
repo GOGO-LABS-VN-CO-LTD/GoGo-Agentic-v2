@@ -9,6 +9,7 @@ import { dockerClient, DockerLauncher, LauncherError, PreStartLauncherError } fr
 import type { DockerClient } from '../../src/launcher/docker.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
+import { NO_BRAIN } from '../../src/brain/activity.ts';
 import { createReasoningActivity } from '../../src/reasoning/activity.ts';
 import type { ReasoningStore, TurnRequest } from '../../src/reasoning/store.ts';
 import type { Collected } from '../../src/context/collection.ts';
@@ -245,6 +246,7 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     let permitReleased = false;
     try {
       const reasoning = await createReasoningActivity({
+      brain: NO_BRAIN,
         store: store as unknown as ReasoningStore, slots, launcher, root: snapshots, window: 'fixture',
         broker: new ConnectionBroker({ connect: fail, end: fail }, { head: fail }),
         resolveEffect: fail, resolvePlanDigests: fail, recipient: fail,

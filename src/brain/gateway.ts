@@ -19,7 +19,7 @@ const BindingKeySchema = z.object({
 });
 const routeKey = (scope: unknown, brainScope: unknown, brain: string) => canonicalDigest([scope, brainScope, brain]);
 
-type RouteConfig = { binding: unknown; adapter: BrainAdapter };
+export type RouteConfig = { binding: unknown; adapter: BrainAdapter };
 type Inspect = ReturnType<typeof createCallRegistry>['inspect'];
 
 type SearchRequest = Parameters<BrainAdapter['search']>[0];

@@ -16,6 +16,7 @@ import type { Command, CommandAuthority } from '../../src/persistence/commands.t
 import type { ResolveEffect } from '../../src/persistence/effects.ts';
 import { scopeKey, scopeParts, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionBroker, ConnectionPool } from '../../src/persistence/postgres.ts';
+import { NO_BRAIN } from '../../src/brain/activity.ts';
 import { createReasoningActivity } from '../../src/reasoning/activity.ts';
 import { launcherTool, ROUTES } from '../../src/reasoning/routes.ts';
 import { LaunchArguments, parseTurn, ReasoningStore } from '../../src/reasoning/store.ts';
@@ -255,7 +256,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
   const runtime = async (launcher: DockerLauncher, slots: ProviderSlots, root: string, overrides: Partial<Parameters<typeof createReasoningActivity>[0]> = {}) =>
     createReasoningActivity({ store, broker, launcher, slots, root, window, resolveEffect: resolve,
       resolvePlanDigests, requirements: () => Promise.resolve({ acceptance: [], contracts: [] }),
-      recipient: () => worker, v1Permit: () => Promise.resolve(() => {}), notify: () => Promise.resolve(), ...overrides });
+      recipient: () => worker, v1Permit: () => Promise.resolve(() => {}), notify: () => Promise.resolve(), brain: NO_BRAIN, ...overrides });
   const execute = (command: Command) => commands.execute(ownerContext, command);
   const appendPlanningUsage = (revision: number) => {
     const instant = new Date().toISOString();

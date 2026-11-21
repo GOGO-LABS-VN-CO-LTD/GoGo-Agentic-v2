@@ -8,6 +8,8 @@ import { activateCognee, COGNEE_RELEASE } from '../../src/brain/adapters/cognee.
 import type { Binding, BrainAdapter, CredentialProvider } from '../../src/brain/adapter.ts';
 import type { AuthorizedBrainCall } from '../../src/brain/call.ts';
 import { createActivityBrainCalls } from '../../src/brain/gateway.ts';
+import { BrainTurnOutcomeSchema, createBrainTurns } from '../../src/brain/activity.ts';
+import type { BrainTurnOutcome } from '../../src/brain/activity.ts';
 import { ContextCollector } from '../../src/context/collection.ts';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { CitedHit, Result } from '../../src/brain/port.ts';
@@ -227,7 +229,8 @@ class Run {
     return { route, mint, query, state, binding, adapter, rewarm };
   }
 
-  private async gatewayTarget(calls: ReturnType<typeof createActivityBrainCalls>, ds: Dataset, options: TargetOptions) {
+  private async gatewayTarget(calls: Pick<ReturnType<typeof createActivityBrainCalls>, 'verifySearchAuthorization'>, ds: Dataset,
+    options: TargetOptions) {
     const { marker = canaries['gogo-product'], brain = 'brain-real', registrations = [], user = ds.owner, alternate } = options;
     const probe = await this.posture(ds, marker, 1, user);
     const chunkKey = (id: string, documentId: string, chunkIndex: number, digest: string) =>
@@ -260,6 +263,82 @@ class Run {
       limits: { attempts: 2, deadlineMs: this.env.searchMs, queryBytes: 1024, responseBytes: 65536 },
     };
     return { binding, adapter, registrations, user, alternate };
+  }
+
+  // Part 2b wired path: the trusted per-invocation Activity composition (createBrainTurns)
+  // runs as a Temporal Activity execution and activates the pinned adapter only after
+  // every partition is authorized for the live participant.
+  brainTurns(ds: Dataset, options: TargetOptions & { brain: string; registrations: Registration[]; marker: string }) {
+    const authenticate = (subject: typeof worker) => createTrustedAdapter(() => ({
+      version: 1, channel: 'worker', selectedPrincipal: { version: 1, subject, scope: gogo, role: 'service' },
+      authenticatedActorId: subject.actorId, boundScope: gogo, scopeEpoch: epoch, sessionId: 'brain-real-turns',
+    }))(undefined);
+    const state = { io: 0, reads: 0, revoked: false, routes: 0, granted: new Set([worker.principalId]),
+      assignments: new Map<string, typeof worker>(), authorizations: [] as string[] };
+    const refs = options.registrations.map(entry => entry.source.evidence);
+    const collector = new ContextCollector({ run: (context, request, work) => {
+      state.reads++;
+      return this.registry.broker.run(context, request, work);
+    } }, { read: purpose, export: 'brain-real-export' }, resolve(options.registrations), () => undefined);
+    const turns = createBrainTurns({
+      executions: { resolve: binding => {
+        const subject = state.assignments.get(binding.participantId);
+        return Promise.resolve(subject && { context: authenticate(subject),
+          execution: { path: goal, participantId: binding.participantId } });
+      } },
+      policy: (context, _execution, request) => {
+        const principal = context.principal.subject.principalId;
+        state.authorizations.push(principal);
+        if (!state.granted.has(principal)) return Promise.resolve(undefined);
+        const grant = { grantId: 'brain-real-turn-grant', revision: 1, revokeEpoch: 1 };
+        const capability = { version: 1, capabilityId: 'brain-real-read', action: 'read', purpose: request.purpose,
+          exportAllowed: false, resource: { scope: request.brainScope, kind: 'brain', resourceId: request.brain } };
+        const issued = { version: 1, kind: 'direct', ...grant, grantee: context.principal.subject,
+          granteeScope: context.principal.scope, capability, policyVersion: 'brain-real', grantor: owner,
+          issuedAt: new Date(Date.now() - 1000).toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          delegationAllowed: false };
+        return Promise.resolve({
+          admission: { generation: 1, grantEpoch: 1, sources: options.registrations.map(entry => entry.source), capability, grant },
+          grants: { version: 1, now: new Date().toISOString(), policyVersion: 'brain-real', denyWatermark: 1,
+            replayedDenyWatermark: 1, grants: [issued], revokedGrantIds: state.revoked ? [grant.grantId] : [] },
+        });
+      },
+      snapshots: { resolve: () => Promise.resolve([{ brain: options.brain, brainScope: gogo, purpose,
+        search: { text: options.marker, mode: 'CHUNKS', limit: 8 }, refs }]), derived: ref => ref.brain === options.brain },
+      record: () => Promise.resolve(),
+      collector,
+      credentials: context => {
+        const selected = context.principal.subject.principalId === reviewer.principalId ? options.alternate : options.user ?? ds.owner;
+        return Promise.resolve(selected && { kind: 'principal', principalId: context.principal.subject.principalId, secret: selected.token });
+      },
+      routes: async verify => {
+        state.routes++;
+        const target = await this.gatewayTarget({ verifySearchAuthorization: verify }, ds, options);
+        const adapter: BrainAdapter = { get activatedManifest() { return target.adapter.activatedManifest; },
+          search: (input, abort) => {
+            state.io++;
+            return target.adapter.search(input, abort);
+          } };
+        // The turn's one gateway search is a counted search: re-warm its dataset right before it
+        // (Owner 2026-11-21 option A), after authorization and outside the gateway's deadline.
+        await this.provider.rewarm(ds.id);
+        return [{ binding: target.binding, adapter }];
+      },
+      deadlineMs: Math.max(this.env.searchMs * 4, 10_000),
+    });
+    let sequence = 0;
+    const turn = async (participant: { role: string; critic?: string }, info: { attempt?: number } = {}): Promise<BrainTurnOutcome> => {
+      sequence++;
+      // Loaded per turn so a missing optional package fails only the wired rows.
+      const { MockActivityEnvironment } = await import('@temporalio/testing');
+      const raw: unknown = await new MockActivityEnvironment({
+        workflowExecution: { workflowId: 'goal-' + sha256(this.env.runId), runId: randomUUID() },
+        activityId: String(sequence), attempt: info.attempt ?? 1,
+      }).run(turns, { path: goal, role: participant.role, critiqueRequestDigest: participant.critic ?? null,
+        deliveryAttemptId: 'attempt-' + String(sequence), evidence: refs }, signal);
+      return BrainTurnOutcomeSchema.parse(raw);
+    };
+    return { turn, state, refs };
   }
 
   gatewayControl() {
@@ -398,6 +477,22 @@ async function rebuiltCitations(run: Run, ds: Dataset, retained: Fixtures['docs'
   }
   return citations;
 }
+
+// One registered fixture in a fresh dataset, read through the wired Activity path.
+async function wired(run: Run, sourceId: string, marker: string, partition: Partition = 'gogo-product',
+  extra: Omit<TargetOptions, 'brain' | 'registrations' | 'marker'> = {}) {
+  const docs = run.corpus.docs.filter(doc => doc.sourceId === sourceId);
+  expect(docs.length === 1, 'wired_fixture_missing');
+  const ds = await run.provider.dataset(run.get(partition).owner);
+  await run.provider.ingest(ds, docs);
+  const brain = newBrain();
+  const registrations = await run.registry.register(brain, docs);
+  const turns = run.brainTurns(ds, { brain, registrations, marker, ...extra });
+  return { ...turns, ds, docs };
+}
+const builder = { role: 'investigator' };
+const participant = (turn: { role: string; critic?: string }) => turn.critic ? 'critic:' + turn.critic : 'builder:' + turn.role;
+const evidenceIds = (outcome: BrainTurnOutcome) => outcome.kind === 'ok' ? outcome.evidence.map(item => item.ref.evidenceId) : [];
 
 const cases: Partial<Record<number, (run: Run) => Promise<unknown>>> = {
   async 1(run) {
@@ -602,6 +697,7 @@ const cases: Partial<Record<number, (run: Run) => Promise<unknown>>> = {
       const artifact = await readFile(join(run.env.evidence, name), 'utf8');
       expect(run.provider.secrets.every(secret => !artifact.includes(secret)), 'credential_marker_present');
     }
+    // Part 2b is wired; the scan still needs a Temporal server inside the brain-real lane.
     blocked('requires_part_2b_temporal_workflow_history_scan');
   },
   async 23(run) {
@@ -627,6 +723,49 @@ const cases: Partial<Record<number, (run: Run) => Promise<unknown>>> = {
       expect(probe.allowed === 200 && denied(probe.foreign) && !probe.canaryExposed, 'personal_side_door_exposure');
     }
     return { target: 'personal', principal: 'company', checks: ['search', 'list', 'export', 'visualize'] };
+  },
+  async 27(run) {
+    const suffix = randomBytes(8).toString('hex');
+    const alternate = await run.provider.user('handoff', suffix);
+    const w = await wired(run, 'gogo-decision-v2', canaries['gogo-product'], 'gogo-product', { alternate });
+    await run.provider.permission(w.ds, alternate, 'POST');
+    try {
+      const key = participant(builder);
+      const outcomes: string[] = [];
+      let deniedProviderCalls = 0;
+      const step = async (expected: BrainTurnOutcome['kind'], code: string, info: { attempt?: number } = {}, who = builder) => {
+        const io = w.state.io;
+        const outcome = await w.turn(who, info);
+        expect(outcome.kind === expected, code);
+        if (outcome.kind !== 'ok') deniedProviderCalls += w.state.io - io;
+        if (expected !== 'ok') expect(w.state.io === io, code + '_after_io');
+        else expect(canonicalDigest(evidenceIds(outcome)) === canonicalDigest(['gogo-decision-v2']), code + '_canary');
+        outcomes.push(outcome.kind);
+      };
+      w.state.assignments.set(key, worker);
+      await step('ok', 'first_run_denied');
+      // Resume/retry: same Goal, thread and earlier call, principal changed to one without a grant.
+      w.state.assignments.set(key, reviewer);
+      await step('denied', 'resume_inherited_authority', { attempt: 2 });
+      w.state.assignments.delete(key);
+      await step('denied', 'missing_principal_not_denied', { attempt: 3 });
+      // Participant handoff: the reviewer reads only with its own grant and credential.
+      const handoff = { role: 'synthesis' };
+      w.state.assignments.set(participant(handoff), reviewer);
+      await step('denied', 'handoff_inherited_authority', {}, handoff);
+      w.state.granted.add(reviewer.principalId);
+      await step('ok', 'granted_handoff_denied', {}, handoff);
+      // Scheduled execution after revocation.
+      w.state.assignments.set(key, worker);
+      w.state.revoked = true;
+      await step('denied', 'scheduled_after_revoke_not_denied');
+      w.state.revoked = false;
+      await step('ok', 'scheduled_after_restore_denied');
+      // This row runs the Activity under MockActivityEnvironment, not a Temporal server.
+      return { outcomes, searchCalls: w.state.io, deniedProviderCalls, harness: 'mock_activity_environment' };
+    } finally {
+      await run.provider.permission(w.ds, alternate, 'DELETE');
+    }
   },
   async 29(run) {
     const g = await run.gatewayControl();
@@ -829,10 +968,14 @@ const cases: Partial<Record<number, (run: Run) => Promise<unknown>>> = {
 };
 
 const dependencies: Record<number, string> = {
-  2: 'requires_part_2b_temporal_goal_recovery', 7: 'requires_part_2b_temporal_reasoning',
-  10: 'requires_part_2b_builder_and_critique',
+  // The one-shot pause controller serves BR-09; a second pause cycle needs a controller change.
+  2: 'requires_part_2b_temporal_goal_recovery',
+  // Mini design §8.1: BR-07 and BR-10 need a real Temporal server in the lane, not a mock Activity.
+  7: 'requires_part_2b_temporal_reasoning', 10: 'requires_part_2b_builder_and_critique',
+  // BR-28 needs a write attempt with the coder's authority; the read port has no write operation.
+  // Running it needs a row amendment by the scenario owner.
+  28: 'requires_part_2b_reviewer_handoff',
   24: 'requires_gate0_approved_resource_sampler',
-  27: 'requires_part_2b_authenticated_execution_resolver', 28: 'requires_part_2b_reviewer_handoff',
 };
 
 void test('brain-real pinned Cognee Lane B matrix', { skip: process.env.BRAIN_REAL !== '1' }, async t => {

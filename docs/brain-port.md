@@ -18,9 +18,39 @@ Recall cần canonical head của memory ID do live policy cung cấp. Protected
 
 Standard check kiểm các hành vi BR-01, BR-02, BR-03, BR-04, BR-06, BR-07, BR-09, BR-10, BR-12 và BR-13 ở gateway bằng scripted adapter và phản hồi SQL có kiểm soát. Suite cũng kiểm invalid reply, rate limiting, forged call và mixed hits. Các test đi qua code của protected collector và artifact reader. Gate của A3 vẫn cần ma trận BR đã đối soát trên exact candidate SHA, gồm forged call, mixed hits, deletion/restore, memory revocation và ACL phía provider. Runtime receipt chứa request digest và metadata vận hành theo allowlist. Real harness cần gắn receipt với BR-ID của từng kịch bản.
 
+## Activity tin cậy và consumer (phần 2b)
+
+`src/brain/activity.ts` là composition tin cậy. `createBrainTurns` nhận execution resolver, live policy, kho snapshot đã đóng băng, collector, credential provider, factory route và audit sink. Mỗi lần gọi chạy trong một Temporal Activity và đọc identity của workflow, activity và attempt từ `Context.current()`, không lấy từ caller. Mỗi invocation tạo call registry và gateway riêng. Không có quyết định cấp quyền nào được giữ qua các invocation. Resolver nhận identity đó cùng participant và được hỏi lại ở mỗi lần kiểm của gateway. Câu trả lời của resolver phải đúng Goal và participant của turn, nếu không thì bị deny.
+
+Kho snapshot trả từng Brain partition gồm Brain, scope, purpose, query và các evidence ref. Mọi ref phải thuộc evidence đã đóng băng của turn và đúng Brain, scope của partition. Kho snapshot còn phân loại ref nào đến từ Brain retrieval. Nếu một ref như vậy không thuộc partition nào, kể cả khi kho trả danh sách rỗng, turn bị từ chối chứ không được coi là không có Brain evidence. Lịch sử workflow chỉ chứa ID và digest, không chứa query.
+
+Activity mint call cho mọi partition trước khi kích hoạt route hay làm provider I/O. Mỗi partition có đúng một search do gateway cấp quyền trong một invocation. Probe kích hoạt route không thuộc điều kiện này. Đó là nghĩa vụ của factory route: không search bằng credential khác credential của participant, hoặc được attest theo generation bên ngoài turn. Factory route trong `brain-real` là harness và có chạy các probe kiểm soát.
+
+Chỉ quyết định cấp quyền (`brain_call_denied` và các mã deny của grant, scope) mới thành `denied`. Resolver hoặc policy lỗi và reply policy sai dạng thành `unavailable`. Hết deadline thành `timeout`. Participant không có quyền nhận `denied` với zero lần gọi adapter, credential và route. Kết quả chỉ gồm ref, digest và receipt. Snapshot digest không phụ thuộc participant, nên builder và từng critic so được cùng một snapshot, mỗi bên với permission check riêng. Hit ngoài các ref đã đóng băng bị bỏ. Thiếu ref, lỗi provider, route không kích hoạt được hoặc snapshot không gắn với evidence đã đóng băng đều trả outcome tường minh, không bỏ qua im lặng. Mỗi invocation ghi receipt và snapshot digest vào audit sink `record` trước khi dùng outcome. Ghi thất bại thì turn dừng ở `unavailable`. Nơi lưu bền cho sink thuộc slice cung cấp composition thật.
+
+`createReasoningActivity` bắt buộc có `Config.brain`. Giá trị là composition này, hoặc hằng opt-out tường minh `NO_BRAIN`. Thiếu field là lỗi kiểu, và lúc chạy sẽ ném `brain_gate_required`. Với composition, `perform()` gọi nó cho mọi turn: builder, từng critique slot, resume, handoff và turn hẹn giờ. Lệnh gọi nằm sau bước selection và trước assembly, reservation hay launch model. `requireBrainEvidence` ánh xạ outcome vào failure sẵn có của collector:
+
+- `denied` thành `evidence_denied`. Builder chờ ở `evidence_denied`. Critique nhận `invalid_input` và được ánh xạ thành `GOAL_AUTHORITY_REVOKED`.
+- `unavailable`, `timeout`, `rate_limited` và `cancelled` thành `policy_unavailable`: gửi notice `context_recovery_required` rồi retry Activity.
+- `stale` thành `stale_evidence`. Snapshot đổi thành `source_changed`. Các lỗi còn lại thành `missing_evidence`.
+
+Nội dung Brain truy hồi là dữ liệu không tin cậy. Nó không có đường nào để mint `AuthorizedBrainCall`, tạo tool call, grant hay approval. R03 không khẳng định cô lập graph traversal.
+
+Bằng chứng: `test/brain/activity.test.ts` và `test/brain/reasoning-brain.test.ts` chạy Activity `reason` thật trong `MockActivityEnvironment`. `test/temporal/brain.test.ts` chạy cùng đường đó trên Temporal server đã pin, với `V2_TEMPORAL_UNIT=1`. Test này có fixture chứa instruction, một bước retry phía server và phép quét history. Trạng thái trong `brain-real`:
+
+- BR-27: probe đã viết qua `MockActivityEnvironment` và receipt ghi loại harness. Chưa chạy.
+- BR-07 và BR-10 vẫn bị chặn: theo thiết kế mini §8.1, hai dòng này cần Temporal server thật trong lane.
+- BR-28 vẫn bị chặn: dòng này cần thử ghi bằng quyền coder, nhưng read port không có thao tác ghi. Cần owner của kịch bản sửa dòng.
+- BR-02 vẫn bị chặn: pause controller của lane chỉ chạy một chu kỳ, và chu kỳ đó dành cho BR-09.
+- BR-20 vẫn chờ một Temporal server trong lane `brain-real` để quét history.
+
 ## Finding còn mở cho phần 2
 
-- **F-04 P1** — Nối trusted Activity với authenticated execution resolver và live policy. Kiểm qua Temporal đường resume, handoff, scheduled execution, builder và independent critique, gồm việc chặn reviewer sai quyền trước I/O và chặn retrieved instruction tạo tool call hoặc approval.
+- **F-04 P1, đóng một phần.** Cơ chế đã có: Activity tin cậy theo từng invocation, gate bắt buộc, builder và critic dùng cùng snapshot với permission check riêng, deny trước I/O. Còn mở:
+  - Execution resolver, live policy, snapshot store, factory route và credential thật, cùng audit sink lưu bền.
+  - Composition root trong `src` cấu hình `Config.brain`.
+  - Test `test/temporal/brain.test.ts` PASS trên Temporal server đã pin với exact head, gồm việc instruction truy hồi không tạo tool call hay approval khi chạy qua Temporal.
+  - Receipt `brain-real` cho BR-27 trên exact candidate SHA. BR-07, BR-10 và BR-28 cần Temporal trong lane hoặc dòng kịch bản được sửa.
 - **F-05 P1** — Thêm concrete Cognee adapter và chạy `brain-real` trên exact candidate SHA với PostgreSQL và Temporal. Ghi receipt theo BR-ID cho scoped credential, opaque dataset, ACL trước ranking, revoke/delete/restore, forged call và mixed hits.
 
 Administrative ingest, governed memory writes và restore thuộc các hạng mục riêng.

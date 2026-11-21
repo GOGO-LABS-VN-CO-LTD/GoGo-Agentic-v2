@@ -6,14 +6,14 @@ import { canonicalDigest, planDigest } from '../../src/contracts/digests.ts';
 import type { Resource } from '../../src/contracts/expansion.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import {
-  commandOperation, createOperationAuthorizer, decide, IdentityBindingSchema, LegacyBindingSchema, mapV1Acl, registryInvariantViolations,
+  commandOperation, createOperationAuthorizer, decide as decideRaw, IdentityBindingSchema, LegacyBindingSchema, mapV1Acl, registryInvariantViolations,
   OPERATION_REGISTRY, OperationSchema, PolicyBindingSchema, PolicyDecisionSchema, rolePolicyDigest,
 } from '../../src/contracts/policy.ts';
 import type { Operation, OperationId, PolicyAuthority, PolicyRequest } from '../../src/contracts/policy.ts';
 import { CommandSchema } from '../../src/persistence/commands.ts';
 import {
   args, authenticate, callback, decisionAuthority, effectAuthority, epoch, gogo, grant, grantAuthority, grantRef,
-  hash, now, organization, owner, ownerGrant, personal, planAuthority, productB, reviewer, seeded, session, worker, workerGrant,
+  hash, now, organization, owner, ownerCapability, ownerGrant, personal, planAuthority, productB, reviewer, seeded, session, worker, workerGrant,
   workspace,
 } from './fixtures.ts';
 
@@ -50,6 +50,11 @@ function scenario(operation: OperationId, resource: Resource, options: {
 }
 
 const goal = { kind: 'goal', scope: gogo, resourceId: 'goal-1' } as const;
+// Trusted receipt binding supplied by the gate. Tests that exercise a missing binding call decideRaw directly.
+const readBinding = { kind: 'read' } as const;
+function decide(context: Parameters<typeof decideRaw>[0], request: unknown, authority: unknown, binding: unknown = readBinding) {
+  return decideRaw(context, request, authority, binding);
+}
 
 await test('U-DEC-1/2 deny unknown inputs and evaluate failures in order', () => {
   const { context, request, authority } = scenario('goal.create', goal);
@@ -147,7 +152,9 @@ await test('U-REG-1 all current commands, dispatch/read operations and Telegram 
   const mapped = kinds.flatMap(kind => kind === 'goal_control'
     ? [[kind + '/stop', commandOperation({ kind, control: { kind: 'stop' } })] as const,
       [kind + '/stall', commandOperation({ kind, control: { kind: 'stall' } })] as const]
-    : [[kind, commandOperation({ kind })] as const]);
+    : kind === 'record_decision'
+      ? ['approve', 'reject', 'answer'].map(action => [kind + '/' + action, commandOperation({ kind, callback: { action } })] as const)
+      : [[kind, commandOperation({ kind })] as const]);
   for (const [kind, id] of mapped) {
     assert.equal(ids.filter(value => value === id).length, 1, 'command kind without a registry row: ' + kind);
   }
@@ -380,9 +387,9 @@ await test('D-14/D-19 the trusted binding is part of the decision and its identi
     { kind: 'policy_mutation', commandId: 'command-1' },
     { kind: 'read' },
   ] as const;
-  const unbound = decide(context, request, authority);
-  assert.equal(unbound.binding, null);
-  assert.deepEqual(decide(context, request, authority, null), unbound);
+  const unbound = decideRaw(context, request, authority);
+  assert.deepEqual([unbound.outcome, unbound.code, unbound.binding], ['deny', 'policy_binding_required', null]);
+  assert.deepEqual(decideRaw(context, request, authority, null), unbound);
   const ids = new Set([unbound.decisionId]);
   for (const binding of bindings) {
     assert.deepEqual(PolicyBindingSchema.parse(binding), binding);
@@ -428,11 +435,12 @@ await test('D-1/D-2/D-3/D-11/D-18 operation schema and role policy carry the aut
 });
 
 await test('D-1..D-26 rolePolicyDigest moves with the contract and is pinned', () => {
-  // The registry is a contract: this digest moves only with a reviewed registry change (S1 was e8efd9b3…, S1b f58018e was 41dd6e55…).
+  // The registry is a contract: this digest moves only with a reviewed registry change (S1 was e8efd9b3…, S1b was 41dd6e55…, R3.1 was 68e669a7…).
   const pinned = { version: 1, policyId: 'role-policy-1', operations: OPERATION_REGISTRY.map(row => OperationSchema.parse(row)) } as const;
   assert.notEqual(rolePolicyDigest(pinned), 'e8efd9b30ed8bfcbc60bc38a35a5192863cd444a553b4205d75cd481d5d7a098');
   assert.notEqual(rolePolicyDigest(pinned), '41dd6e55875aacbbc8b1df8f412bf4a1df501f4c1317fa421dac145613368b8f');
-  assert.equal(rolePolicyDigest(pinned), '68e669a7e67dd62f1c8cf49a20d6b2df8da69a976bd604c940f19b0642dfb021');
+  assert.notEqual(rolePolicyDigest(pinned), '68e669a7e67dd62f1c8cf49a20d6b2df8da69a976bd604c940f19b0642dfb021');
+  assert.equal(rolePolicyDigest(pinned), 'e8bc2f49b0356ab07cc087476179ab304f2fb60ec6bbbf3e08d6d97bd716185f');
 });
 
 await test('D-20/D-21/D-26 signing rows state the Owner role once; scope signing has no shared read', () => {
@@ -506,10 +514,10 @@ await test('U-AUTH-1 only the live rechecked token authorizes its operation, tar
   const assertToken = (value: unknown) => requireAuthorizedOperation(value, 'goal.create', goal, authority.epoch);
   const unrelatedGate = createOperationAuthorizer(() => Promise.resolve(false));
   const uncalled = () => assert.fail('must not start unauthorized work');
-  await assert.rejects(unrelatedGate.authorize(context, 'goal.create', request, authority, deadline, uncalled), /operation_not_authorized/);
-  await assert.rejects(authorize(context, 'goal.create', request, authority, Date.now(), uncalled), /operation_not_authorized/);
-  await assert.rejects(authorize(context, 'goal.create', receipt, authority, deadline, uncalled), /operation_not_authorized/);
-  const saved = await authorize(context, 'goal.create', request, authority, deadline, token => {
+  await assert.rejects(unrelatedGate.authorize(context, 'goal.create', request, authority, readBinding, deadline, uncalled), /operation_not_authorized/);
+  await assert.rejects(authorize(context, 'goal.create', request, authority, readBinding, Date.now(), uncalled), /operation_not_authorized/);
+  await assert.rejects(authorize(context, 'goal.create', receipt, authority, readBinding, deadline, uncalled), /operation_not_authorized/);
+  const saved = await authorize(context, 'goal.create', request, authority, readBinding, deadline, token => {
     assert.equal(Object.isFrozen(token), true);
     assertToken(token);
     const unrelatedInspector = unrelatedGate.requireAuthorizedOperation;
@@ -581,4 +589,67 @@ await test('U-V1-1/D-13 ACL mapping preserves Owner/member/viewer, never derives
   assert.deepEqual(LegacyBindingSchema.parse(named), named);
   for (const invalid of [{ ...named, namedBy: '' }, { ...named, role: 'owner' }, { externalId: named.externalId, role: 'admin' },
     { ...named, extra: true }]) assert.equal(LegacyBindingSchema.safeParse(invalid).success, false);
+});
+
+await test('Astra F-01 journal freshness is checked for operations that resolve no grant', () => {
+  for (const [operation, resource] of [
+    ['grant.issue_root', { scope: gogo, kind: 'repository', resourceId: 'repo-123' }],
+    ['identity.bind', { scope: gogo, kind: 'product', resourceId: gogo.productId }],
+    ['grant.revoke', { scope: gogo, kind: 'tool', resourceId: 'tool-1' }],
+    ['goal.control.handoff_answer', goal],
+  ] satisfies [OperationId, Resource][]) {
+    const { context, request, authority } = scenario(operation, resource);
+    const fresh = { ...authority, handoffWait: { recipientDigest: canonicalDigest(owner) } };
+    assert.equal(decide(context, request, fresh).code, 'allow', operation);
+    assert.equal(decide(context, request, { ...fresh,
+      grants: { ...fresh.grants, replayedDenyWatermark: fresh.grants.denyWatermark - 1 } }).code, 'grant_authority_unavailable',
+    operation + ' with a lagging journal replay');
+  }
+});
+
+await test('Astra F-02 a decision is authorized by the Owner\'s grant for that decision, never by a generic one', () => {
+  const resource = { ...planAuthority().plan.path, kind: 'approval', resourceId: 'plan-1', taskId: null } as const;
+  const approve = scenario('plan.decide', resource);
+  assert.equal(decide(approve.context, { ...approve.request, grant: grantRef(ownerGrant.grantId) }, { ...approve.authority,
+    grants: grantAuthority([ownerGrant]) }).code, 'allow', 'existing approve grant');
+  const generic = grant(owner, { ...ownerCapability, action: 'decide' }, 'decide-grant');
+  assert.equal(decide(approve.context, { ...approve.request, grant: grantRef(generic.grantId) }, { ...approve.authority,
+    grants: grantAuthority([generic]) }).code, 'grant_subject_action_resource_mismatch', 'a decide grant on the same target');
+  for (const [action, operation] of [['approve', 'plan.decide'], ['reject', 'plan.decide.reject'], ['answer', 'plan.decide.answer']] as const) {
+    assert.equal(commandOperation({ kind: 'record_decision', callback: { action } }), operation);
+    const decision = grant(owner, { ...ownerCapability, action }, action + '-grant');
+    const signed = scenario(operation, resource);
+    assert.equal(decide(signed.context, { ...signed.request, grant: grantRef(decision.grantId) }, { ...signed.authority,
+      grants: grantAuthority([decision]) }).code, 'allow', operation);
+    const wrong = grant(owner, { ...ownerCapability, action: action === 'approve' ? 'reject' : 'approve' }, 'wrong-grant');
+    assert.equal(decide(signed.context, { ...signed.request, grant: grantRef(wrong.grantId) }, { ...signed.authority,
+      grants: grantAuthority([wrong]) }).code, 'grant_subject_action_resource_mismatch', operation + ' with another decision grant');
+  }
+  assert.equal(commandOperation({ kind: 'record_decision', callback: { action: 'request_changes' } }), undefined);
+  assert.equal(commandOperation({ kind: 'record_decision' }), undefined);
+});
+
+await test('Astra F-03 an allow always carries its trusted binding, also through the authorizer', async () => {
+  const { context, request, authority } = scenario('goal.create', goal);
+  assert.equal(decideRaw(context, request, authority).code, 'policy_binding_required');
+  assert.equal(decideRaw(context, request, authority, null).code, 'policy_binding_required');
+  const binding = { kind: 'command', goalId: 'goal-1', commandId: 'command-1' } as const;
+  const seen: unknown[] = [];
+  const { authorize } = createOperationAuthorizer(decision => { seen.push(decision.binding); return Promise.resolve(true); });
+  assert.equal(await authorize(context, 'goal.create', request, authority, binding, Date.now() + 30_000, () => Promise.resolve('ran')),
+    'ran');
+  assert.deepEqual(seen, [binding]);
+  const uncalled = () => assert.fail('must not start unbound work');
+  await assert.rejects(authorize(context, 'goal.create', request, authority, null as unknown as typeof binding,
+    Date.now() + 30_000, uncalled), /operation_not_authorized/);
+});
+
+await test('Astra F-04 a malformed binding does not mask earlier failures', () => {
+  const { context, request, authority } = scenario('goal.create', goal);
+  const malformed = { kind: 'command', commandId: 'command-1' };
+  assert.equal(decide(context, request, { ...authority, membership: { ...authority.membership, scopeEpoch: epoch + 1 } }, malformed).code,
+    'invalid_or_stale_scope');
+  assert.equal(decide(context, { ...request, operation: 'missing.operation' }, authority, malformed).code, 'unregistered_operation');
+  assert.equal(decide(context, request, { ...authority, environmentId: 'other' }, malformed).code, 'environment_mismatch');
+  assert.equal(decide(context, request, authority, malformed).code, 'invalid_policy_authority');
 });

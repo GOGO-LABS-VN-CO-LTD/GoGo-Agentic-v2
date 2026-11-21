@@ -248,7 +248,8 @@ BEGIN
     WHEN 'command' THEN CASE
       WHEN operation = 'usage.append' THEN 'finance'
       WHEN operation IN ('goal.create', 'goal.control.owner', 'goal.control.worker', 'goal.control.handoff_answer',
-        'plan.publish', 'plan.decide', 'plan.admit', 'owner_review.open', 'owner_review.respond', 'plan.answer',
+        'plan.publish', 'plan.decide', 'plan.decide.reject', 'plan.decide.answer', 'plan.admit', 'owner_review.open',
+        'owner_review.respond', 'plan.answer',
         'replan.resolve_exhaustion', 'replan.apply', 'replan.record_evidence', 'reasoning.checkpoint', 'reasoning.notice',
         'handoff.send', 'handoff.accept', 'handoff.reassign', 'handoff.complete', 'objection.close',
         'telegram.command.goal-review', 'telegram.command.goal-review-node', 'telegram.command.goal-repair',

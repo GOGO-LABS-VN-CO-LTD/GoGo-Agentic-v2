@@ -73,7 +73,10 @@ export const OPERATION_REGISTRY = Object.freeze([
   operation('goal.control.handoff_answer', 'control', ['goal'], allChannels, allRoles, 'command', ['execution'],
     { grantSubject: 'none' }),
   operation('plan.publish', 'publish', ['plan'], worker, ['service'], 'command', ['planning']),
-  operation('plan.decide', 'decide', ['approval'], human, owner, 'command', ['owner-review'], signed),
+  // The Owner's decision grant carries the decision as its action (`recordOwnerDecision`), so each decision is its own row.
+  operation('plan.decide', 'approve', ['approval'], human, owner, 'command', ['owner-review'], signed),
+  operation('plan.decide.reject', 'reject', ['approval'], human, owner, 'command', ['owner-review'], signed),
+  operation('plan.decide.answer', 'answer', ['approval'], human, owner, 'command', ['owner-review'], signed),
   operation('plan.admit', 'admit', ['approval'], worker, ['service'], 'command', ['execution'],
     { approvalClass: 'consumes_owner_approval', grantSubject: 'approval_owner', order: 'workflow' }),
   operation('owner_review.open', 'open', ['approval'], allChannels, ['owner', 'service'], 'command', ['owner-review']),
@@ -138,13 +141,17 @@ export function registryInvariantViolations(registry: readonly InvariantRow[]): 
 }
 if (registryInvariantViolations(OPERATION_REGISTRY).length > 0) throw new Error('invalid_operation_registry');
 const STATIC_COMMAND_OPERATIONS: Readonly<Record<string, OperationId>> = Object.freeze({
-  create_goal: 'goal.create', publish_plan: 'plan.publish', record_decision: 'plan.decide',
+  create_goal: 'goal.create', publish_plan: 'plan.publish',
   open_owner_review: 'owner_review.open', respond_owner_review: 'owner_review.respond', answer_plan_question: 'plan.answer',
   resolve_replan_exhaustion: 'replan.resolve_exhaustion', apply_replan: 'replan.apply',
   record_replan_evidence: 'replan.record_evidence', admit_plan: 'plan.admit', checkpoint: 'reasoning.checkpoint',
   reasoning_notice: 'reasoning.notice', append_usage: 'usage.append',
 });
-const CommandShape = z.object({ kind: z.string(), control: z.unknown().optional() });
+const CommandShape = z.object({ kind: z.string(), control: z.unknown().optional(), callback: z.unknown().optional() });
+const DECISION_OPERATIONS: Readonly<Record<string, OperationId>> = Object.freeze({
+  approve: 'plan.decide', reject: 'plan.decide.reject', answer: 'plan.decide.answer',
+});
+const DecisionCallback = z.object({ action: z.string() });
 const CommandFacts = z.strictObject({
   wait: z.object({ kind: z.string(), recipientDigest: digest.nullable().optional() }).optional(),
 }).optional();
@@ -155,7 +162,11 @@ export function commandOperation(command: unknown, facts?: unknown): OperationId
   const parsed = CommandShape.safeParse(command);
   const known = CommandFacts.safeParse(facts);
   if (!parsed.success || !known.success) return undefined;
-  const { kind, control } = parsed.data;
+  const { kind, control, callback } = parsed.data;
+  if (kind === 'record_decision') {
+    const action = DecisionCallback.safeParse(callback).data?.action;
+    return action !== undefined && Object.hasOwn(DECISION_OPERATIONS, action) ? DECISION_OPERATIONS[action] : undefined;
+  }
   if (kind === 'goal_control') {
     const owned = OwnerControlSchema.safeParse(control);
     const wait = known.data?.wait;
@@ -284,6 +295,7 @@ const DenyCode = z.enum([
   'grant_invalid_or_expired', 'grant_authority_unavailable', 'ambiguous_grant_authority', 'delegation_not_attenuated',
   'grant_subject_action_resource_mismatch', 'current_owner_approval_required',
   'goal_owner_required', 'workflow_order_required', 'ambiguous_legacy_grant', 'revoke_not_authorized', 'stale_handoff_recipient',
+  'policy_binding_required',
 ]);
 
 // Authority is resolved inside the caller's transaction. Input fields never select the membership or deployment.
@@ -302,9 +314,6 @@ export function decide(
     requireContext(context, context.principal.scope, context.scopeEpoch);
     principal = context.principal;
     boundChannel = context.channel;
-    const bound = PolicyBindingSchema.nullable().optional().safeParse(bindingInput);
-    if (!bound.success) return finish('invalid_policy_authority');
-    binding = bound.data ?? null;
     const inputs = ContextFacts.safeParse(authorityInput);
     if (!inputs.success) return finish('invalid_or_stale_scope');
     const { membership, epoch: currentEpoch } = inputs.data;
@@ -355,10 +364,16 @@ export function decide(
       return finish('cross_scope_resource');
     }
 
+    // The binding is a trusted fact like the authority; it is checked at the same step so earlier failures keep their codes.
+    const bound = PolicyBindingSchema.nullable().optional().safeParse(bindingInput);
+    if (!bound.success) return finish('invalid_policy_authority');
+    binding = bound.data ?? null;
     const checked = GrantStageAuthority.safeParse(authorityInput);
     if (!checked.success) return finish('invalid_policy_authority');
     const authority = checked.data;
-    if (authority.grants.now !== now || authority.grants.denyWatermark !== epoch.denyWatermark) {
+    // Journal freshness is checked for every operation, including rows that never resolve a grant.
+    if (authority.grants.now !== now || authority.grants.denyWatermark !== epoch.denyWatermark
+        || authority.grants.replayedDenyWatermark !== authority.grants.denyWatermark) {
       return finish('grant_authority_unavailable');
     }
     // Only a caller-held grant is checked against the caller. An approval's grant belongs to the Goal Owner.
@@ -402,6 +417,8 @@ export function decide(
       }
     }
     if (registered.order === 'workflow' && authority.workflowOrder?.current !== true) return finish('workflow_order_required');
+    // An allow receipt is always keyed to the row it authorizes; null is reserved for unbound denials.
+    if (!binding) return finish('policy_binding_required');
   } catch (error) {
     const known = DenyCode.safeParse(error instanceof Error ? error.message : undefined);
     code = known.data ?? (principal ? 'invalid_policy_authority' : 'invalid_or_stale_scope');
@@ -482,10 +499,10 @@ export function createOperationAuthorizer(recheck: (decision: Readonly<PolicyDec
   }
 
   async function authorize<Op extends OperationId, T>(
-    context: TenantContext, operation: Op, request: unknown, authority: unknown, deadline: number,
+    context: TenantContext, operation: Op, request: unknown, authority: unknown, receiptBinding: PolicyBinding, deadline: number,
     work: (token: AuthorizedOperation<Op>) => Promise<T>,
   ): Promise<T> {
-    const decision = decide(context, request, authority);
+    const decision = decide(context, request, authority, receiptBinding);
     if (decision.outcome !== 'allow' || decision.operation !== operation || !decision.targetDigest || !decision.epoch
         || !Number.isSafeInteger(deadline) || deadline <= Date.now()) {
       return deny('operation_not_authorized');

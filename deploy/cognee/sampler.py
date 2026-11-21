@@ -89,6 +89,8 @@ def sample(run_id, candidate_sha, components, read=docker_read, wall=time.time, 
                 used, limit = row["MemUsage"].split("/")
                 entry.update(cpuPct=float(row["CPUPerc"].rstrip("%")), memBytes=memory_bytes(used), memLimit=memory_bytes(limit))
             record["containers"][name] = entry
+    except subprocess.TimeoutExpired:
+        record["error"] = "sampler_read_failed"
     except SamplerError as error:
         record["error"] = str(error)  # the daemon read failed: recorded, sampling continues
     return record
@@ -97,6 +99,8 @@ def sample(run_id, candidate_sha, components, read=docker_read, wall=time.time, 
 def summarize(samples):
     peaks = {}
     for item in samples:
+        if "error" in item:
+            continue  # partial reads do not contribute to coverage or peaks
         for name, entry in item["containers"].items():
             if "memBytes" in entry:
                 peak = peaks.setdefault(name, {"memBytes": 0, "cpuPct": 0.0})

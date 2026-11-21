@@ -198,6 +198,8 @@ def verify_journal(text, run_id, candidate_sha, expected_rows):
         "terminal": {"type", "count", "lastSeq", "at", "runId", "candidateSha", "prev", "digest"},
     }
     last_seq, active, problems = 0, None, []
+    opened_ns = None
+    operation_ends = []
     done = {}
     windows = {}
     for index, line in enumerate(lines):
@@ -220,10 +222,20 @@ def verify_journal(text, run_id, candidate_sha, expected_rows):
         if terminal:
             raise Refused("journal_not_sealed")
         if record["type"] == "row":
+            at_ns = record["atNs"]
+            if type(at_ns) is not int or at_ns < 0:
+                raise Refused("journal_clock")
             if record["phase"] == "open" and active is None:
                 active = record["row"]
+                opened_ns = at_ns
+                operation_ends.clear()
                 windows[active] = windows.get(active, 0) + 1
-            elif record["phase"] == "close" and active == record["row"]:
+            elif record["phase"] == "close" and active is not None and active == record["row"]:
+                if at_ns < opened_ns:
+                    raise Refused("journal_clock")
+                for seq, end_ns in operation_ends:
+                    if end_ns > at_ns:
+                        problems.append(f"op_outside_row_window:{seq}")
                 active = None
             else:
                 problems.append(f"row_window_out_of_order:{record['row']}")
@@ -233,14 +245,17 @@ def verify_journal(text, run_id, candidate_sha, expected_rows):
             continue
         if record["seq"] != last_seq + 1 or record["status"] not in ("done", "refused", "failed"):
             raise Refused("journal_sequence")
-        if not 0 <= record["startNs"] <= record["endNs"]:
+        start_ns, end_ns = record["startNs"], record["endNs"]
+        if type(start_ns) is not int or type(end_ns) is not int or not 0 <= start_ns <= end_ns:
             raise Refused("journal_clock")
         last_seq = record["seq"]
         expected_digest = digest({"v": PROTOCOL_VERSION, "seq": record["seq"], "row": record["row"], "op": record["op"]})
         if record["requestDigest"] != expected_digest:
             problems.append(f"request_digest_mismatch:{record['seq']}")
-        if record["row"] != active:
+        if active is None or record["row"] != active or start_ns < opened_ns:
             problems.append(f"op_outside_row_window:{record['seq']}")
+        else:
+            operation_ends.append((last_seq, end_ns))
         if record["status"] != "done":
             problems.append(f"op_{record['status']}:{record['row']}:{record['op']}:{record['code']}")
             continue

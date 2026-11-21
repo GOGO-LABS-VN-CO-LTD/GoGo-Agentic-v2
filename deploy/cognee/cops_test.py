@@ -2,6 +2,7 @@
 
 import json
 import runpy
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -182,6 +183,19 @@ class Channel(unittest.TestCase):
             cops.verify_journal("\n".join(lines), OTHER, SHA, {"BR-09", "BR-24"})
         self.assertEqual(caught.exception.code, "journal_chain_broken")
 
+    def test_confirmation_f04_operation_timestamps_must_fit_the_row_window(self):
+        self.full_run()
+        records = [json.loads(line) for line in self.journal.read_text().splitlines()]
+        for field, boundary, offset in (("startNs", records[0]["atNs"], -1), ("endNs", records[3]["atNs"], 1)):
+            for delta in (offset, 0):
+                with self.subTest(field=field, delta=delta):
+                    edited = [dict(record) for record in records]
+                    edited[1][field] = boundary + delta
+                    result = cops.verify_journal(rechain(edited), RUN, SHA, {"BR-09", "BR-24"})
+                    self.assertEqual(result["valid"], delta == 0)
+                    if delta:
+                        self.assertIn("op_outside_row_window:1", result["problems"])
+
 
 class Selection(unittest.TestCase):
     def policy(self, **value):
@@ -218,7 +232,7 @@ class Selection(unittest.TestCase):
         self.assertFalse(validator["legacy_selected"](self.policy(contractVersion="a3-rev2")))
 
 
-PROBE = {"version": 1, "runId": RUN, "candidateSha": SHA, "fixtures": [1, 2], "probeInterval": [1.0, 2.0],
+PROBE = {"version": 1, "runId": RUN, "candidateSha": SHA, "fixtures": [1, 2], "eventId": "probe-1", "probeInterval": [1.0, 2.0],
          "detectors": {"E1": {"verdict": "pass", "code": None}, "E2": {"verdict": "pass", "code": None},
                        "E3": {"verdict": "fail", "code": "foreign_candidate"}, "E4": {"verdict": "blocked", "code": "detector_dead"}},
          "e5Ref": "b" * 64}
@@ -229,6 +243,20 @@ TEMPORAL = {"version": 1, "runId": RUN, "candidateSha": SHA, "rows": {"BR-27": R
 
 
 class Manifest(unittest.TestCase):
+    def test_confirmation_f06_probe_requires_a_recorder_event_id(self):
+        missing = {key: value for key, value in PROBE.items() if key != "eventId"}
+        with self.assertRaises(Refused):
+            contract["validate_partition_probe"](missing, RUN, SHA)
+        for invalid in (None, True, 1, "", " "):
+            with self.subTest(invalid=invalid), self.assertRaises(Refused):
+                contract["validate_partition_probe"]({**PROBE, "eventId": invalid}, RUN, SHA)
+        contract["validate_partition_probe"](PROBE, RUN, SHA)
+
+    def test_confirmation_f06_control_file_version_is_an_integer(self):
+        for version in (True, 1.0):
+            with self.subTest(version=version), self.assertRaises(Refused):
+                contract["validate_temporal"]({**TEMPORAL, "version": version}, RUN, SHA)
+
     def test_exactly_ten_names(self):
         names = list(contract["TEN_FILES"])
         contract["validate_manifest"](names)
@@ -312,9 +340,10 @@ class Sampler(unittest.TestCase):
         foreign = sampler.sample(RUN, SHA, ["cognee"], read=self.reader(container(OTHER)), wall=lambda: 105, clock=lambda: 105)
         self.assertEqual(foreign["containers"]["cognee"], {"present": False})
         self.assertEqual(foreign["foreign"], ["a1" * 32])
-        resources = sampler.build_resources(RUN, SHA, [record, foreign], {}, [], [])
+        limits = {"cognee": 6 * 1024 ** 3}
+        resources = sampler.build_resources(RUN, SHA, [record, foreign], limits, [], [])
         with self.assertRaises(Refused) as caught:
-            contract["validate_resources"](resources, RUN, SHA, (100, 105), {"cognee": [[100, 105]]}, {}, [], [])
+            contract["validate_resources"](resources, RUN, SHA, (100, 105), {"cognee": [[100, 105]]}, limits, [], [])
         self.assertEqual(caught.exception.code, "resources_foreign_container")
 
     def test_a3s1_f05_pre_start_teardown_and_read_failures_never_stop_sampling(self):
@@ -338,6 +367,27 @@ class Sampler(unittest.TestCase):
         self.assertNotIn("error", records[2], "one removed container is not a daemon failure")
         self.assertEqual(records[3]["error"], "sampler_read_failed")
 
+    def test_confirmation_f05_docker_timeouts_are_recorded_and_the_next_tick_runs(self):
+        for command in ("ps", "stats", "inspect"):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as directory:
+                healthy = self.reader()
+                timed_out = False
+
+                def runner(argv, **options):
+                    nonlocal timed_out
+                    if argv[1] == command and not timed_out:
+                        timed_out = True
+                        raise subprocess.TimeoutExpired(argv, options["timeout"])
+                    return subprocess.CompletedProcess(argv, 0, stdout=healthy(argv[1:]))
+
+                out = Path(directory) / "samples.jsonl"
+                sampler.loop(RUN, SHA, ["cognee"], out, read=lambda args: sampler.docker_read(args, runner),
+                             sleep=lambda _: None, ticks=2)
+                failed, recovered = [json.loads(line) for line in out.read_text().splitlines()]
+                self.assertEqual(failed["error"], "sampler_read_failed")
+                self.assertNotIn("error", recovered)
+                self.assertGreater(recovered["containers"]["cognee"]["memBytes"], 0)
+
 
 class Resources(unittest.TestCase):
     LIMITS = {"cognee": 6 * 1024 ** 3}
@@ -353,12 +403,14 @@ class Resources(unittest.TestCase):
             record["error"] = error
         return record
 
-    def check(self, samples, window=(100, 120), lifecycle=None, outages=(), marks=(), mutate=None):
-        value = sampler.build_resources(RUN, SHA, samples, self.LIMITS, list(marks), [list(o) for o in outages])
+    def check(self, samples, window=(100, 120), lifecycle=None, outages=(), marks=(), mutate=None, limits=None):
+        limits = self.LIMITS if limits is None else limits
+        value = sampler.build_resources(RUN, SHA, samples, limits, list(marks), [list(o) for o in outages])
         if mutate:
+            value = json.loads(json.dumps(value))  # edit the receipt independently of control's inputs
             mutate(value)
         contract["validate_resources"](value, RUN, SHA, window, lifecycle or {"cognee": [[100, 120]]},
-                                       self.LIMITS, list(marks), list(outages))
+                                       limits, list(marks), list(outages))
 
     def refused(self, code, *args, **kwargs):
         with self.assertRaises(Refused) as caught:
@@ -367,6 +419,24 @@ class Resources(unittest.TestCase):
 
     def test_full_coverage_passes(self):
         self.check([self.item(t) for t in (100, 105, 110, 115, 120)])
+
+    def test_confirmation_f02_measured_limits_must_match_control(self):
+        samples = [self.item(t) for t in (100, 105, 110, 115, 120)]
+        samples[2]["containers"]["cognee"]["memLimit"] = 8 * 1024 ** 3
+        self.refused("resources_mem_limit", samples)
+        self.refused("resources_mem_limit", samples, limits={})
+
+    def test_confirmation_f02_gap_uses_elapsed_time_between_successful_reads(self):
+        samples = [self.item(t) for t in (100, 105, 110, 115, 120)]
+        for item, mono in zip(samples, (100, 105, 135, 140, 145)):
+            item["mono"] = mono
+        self.refused("resources_gap", samples)
+        samples[2]["error"] = "sampler_read_failed"
+        for item, mono in zip(samples, (100, 105, 110, 116, 121)):
+            item["mono"] = mono
+        self.refused("resources_gap", samples)
+        samples[3]["mono"] = 115
+        self.check(samples)
 
     def test_a3s1_f02_both_window_edges_must_be_covered(self):
         self.refused("resources_window_coverage", [self.item(t) for t in (110, 115, 120)])
@@ -393,11 +463,12 @@ class Resources(unittest.TestCase):
                 self.item(120, components=both)]
         for record in good[1:4]:
             record["containers"]["registry"] = self.item(0)["containers"]["cognee"]
-        self.check(good, lifecycle=lifecycle, outages=[["cognee", 104, 116]])
+        limits = {**self.LIMITS, "registry": 6 * 1024 ** 3}
+        self.check(good, lifecycle=lifecycle, outages=[["cognee", 104, 116]], limits=limits)
         lost = [good[0], good[1], good[4]]  # no host sample between 105 and 120
-        self.refused("resources_gap", lost, lifecycle=lifecycle, outages=[["cognee", 104, 116]])
+        self.refused("resources_gap", lost, lifecycle=lifecycle, outages=[["cognee", 104, 116]], limits=limits)
         error = [good[0], good[1], {**good[2], "error": "sampler_read_failed"}, good[3], good[4]]
-        self.check(error, lifecycle=lifecycle, outages=[["cognee", 104, 116]])  # one failed read inside the gap budget
+        self.check(error, lifecycle=lifecycle, outages=[["cognee", 104, 116]], limits=limits)
 
     def test_a3s1_f02_the_summary_is_recomputed_from_the_samples(self):
         samples = [self.item(t) for t in (100, 105, 110, 115, 120)]

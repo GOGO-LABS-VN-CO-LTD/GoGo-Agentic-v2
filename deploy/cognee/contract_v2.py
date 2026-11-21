@@ -38,7 +38,7 @@ def validate_manifest(names):
 
 
 def _bound(value, run_id, candidate_sha, keys):
-    if type(value) is not dict or set(value) != keys or value.get("version") != 1:
+    if type(value) is not dict or set(value) != keys or type(value["version"]) is not int or value["version"] != 1:
         raise Refused("control_file_shape")
     if value["runId"] != run_id or value["candidateSha"] != candidate_sha:
         raise Refused("control_file_other_run")
@@ -63,7 +63,10 @@ def _number(value):
 
 
 def validate_partition_probe(value, run_id, candidate_sha):
-    _bound(value, run_id, candidate_sha, {"version", "runId", "candidateSha", "fixtures", "probeInterval", "detectors", "e5Ref"})
+    _bound(value, run_id, candidate_sha, {"version", "runId", "candidateSha", "fixtures", "eventId", "probeInterval",
+                                          "detectors", "e5Ref"})
+    if type(value["eventId"]) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", value["eventId"]):
+        raise Refused("partition_probe_event_id")
     fixtures = value["fixtures"]
     if type(fixtures) is not list or not fixtures or len(set(fixtures)) != len(fixtures) \
             or not all(type(item) is int and item > 0 for item in fixtures):
@@ -130,9 +133,10 @@ def validate_resources(value, run_id, candidate_sha, window, lifecycle, limits, 
             raise Refused("resources_foreign_container")
         if not start - sampler.INTERVAL_S <= item["at"] <= end + sampler.INTERVAL_S:
             raise Refused("resources_outside_run_window")
-        if previous_mono is not None and item["mono"] <= previous_mono:
+        mono = item.get("mono")
+        if not _number(mono) or mono == float("inf") or (previous_mono is not None and mono <= previous_mono):
             raise Refused("resources_clock")
-        previous_mono = item["mono"]
+        previous_mono = mono
         if "error" in item:
             continue  # a failed read is not coverage
         if set(item["containers"]) != set(lifecycle):
@@ -148,11 +152,13 @@ def validate_resources(value, run_id, candidate_sha, window, lifecycle, limits, 
                 if not (entry.get("present") and entry.get("running")
                         and all(_number(entry.get(metric)) for metric in ("cpuPct", "memBytes", "memLimit"))):
                     raise Refused("resources_component_missing")
+            if "memLimit" in entry and (name not in limits or entry["memLimit"] != limits[name]):
+                raise Refused("resources_mem_limit")
         covered.append(item)
     if not covered or covered[0]["at"] > start + sampler.INTERVAL_S or covered[-1]["at"] < end - sampler.INTERVAL_S:
         raise Refused("resources_window_coverage")
     for before, after in zip(covered, covered[1:]):
-        if after["at"] - before["at"] > sampler.MAX_GAP_S:
+        if after["mono"] - before["mono"] > sampler.MAX_GAP_S:
             raise Refused("resources_gap")
     peaks = sampler.summarize(covered)
     margins = {name: limits[name] - peak["memBytes"] for name, peak in peaks.items() if name in limits}

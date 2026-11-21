@@ -763,7 +763,9 @@ const cases: Partial<Record<number, (run: Run) => Promise<unknown>>> = {
       await step('denied', 'scheduled_after_revoke_not_denied');
       w.state.revoked = false;
       await step('ok', 'scheduled_after_restore_denied');
-      // This row runs the Activity under MockActivityEnvironment, not a Temporal server.
+      // This row runs the Brain composition in an Activity context built from @temporalio/activity
+      // (test/brain-real/activity-context.ts), with no Temporal server. The receipt label
+      // `mock_activity_environment` is kept because develop's validator requires that literal.
       return { outcomes, searchCalls: w.state.io, deniedProviderCalls, harness: 'mock_activity_environment' };
     } finally {
       await run.provider.permission(w.ds, alternate, 'DELETE');

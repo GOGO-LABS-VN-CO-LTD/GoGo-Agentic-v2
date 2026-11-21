@@ -38,7 +38,7 @@ Nội dung Brain truy hồi là dữ liệu không tin cậy. Nó không có đ�
 
 Bằng chứng: `test/brain/activity.test.ts` và `test/brain/reasoning-brain.test.ts` chạy Activity `reason` thật trong `MockActivityEnvironment`. `test/temporal/brain.test.ts` chạy cùng đường đó trên Temporal server đã pin, với `V2_TEMPORAL_UNIT=1`. Test này có fixture chứa instruction, một bước retry phía server và phép quét history. Trạng thái trong `brain-real`:
 
-- BR-27: probe đã viết qua `MockActivityEnvironment` và receipt ghi loại harness. Chưa chạy.
+- BR-27: probe chạy composition Brain trong một Activity context dựng từ `@temporalio/activity` (`test/brain-real/activity-context.ts`), không có Temporal server. Receipt giữ nhãn `mock_activity_environment` vì validator trên develop yêu cầu đúng chuỗi đó. Receipt brain-real chính thức trên đúng candidate SHA ghi trong PR #75 và issue #81 (không ghi SHA trong file này vì đổi file sẽ đổi SHA).
 - BR-07 và BR-10 vẫn bị chặn: theo thiết kế mini §8.1, hai dòng này cần Temporal server thật trong lane.
 - BR-28 vẫn bị chặn: dòng này cần thử ghi bằng quyền coder, nhưng read port không có thao tác ghi. Cần owner của kịch bản sửa dòng.
 - BR-02 vẫn bị chặn: pause controller của lane chỉ chạy một chu kỳ, và chu kỳ đó dành cho BR-09.

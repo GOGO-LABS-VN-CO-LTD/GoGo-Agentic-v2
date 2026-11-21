@@ -478,6 +478,39 @@ void describe('register command', () => {
     requireFailure('check-registers', directory, `${assertion.id} core predecessors: missing [V2-034]`);
   });
 
+  // A dropped or substituted prerequisite must fail even when the structural prerequisite rules still pass.
+  for (const [name, id, dropped, substitute] of [
+    ['a dropped core evidence receipt', '#2:Acceptance criteria / 1.01', 'receipt:ADR-DISPOSITIONS-PM-ARCHITECT-SECURITY-OWNER', undefined],
+    ['a dropped Mac record receipt', '#2:P0 Multi-product architecture expansion — #31–#41 / 3.05', 'receipt:V2-027.M', undefined],
+    ['a substituted Mac record receipt', '#2:P0 Multi-product architecture expansion — #31–#41 / 3.05', 'receipt:V2-027.M', 'receipt:V2-040.M'],
+  ] as const) {
+    void it(`rejects ${name} in the AC baseline`, () => {
+      const directory = recordsFixture();
+      const path = 'docs/ac-register.json';
+      const register = readJson(join(directory, path), registerSchema);
+      const assertion = register.issues.flatMap((issue) => issue.checkboxes).flatMap((box) => box.assertions)
+        .find((row) => row.id === id);
+      assert.ok(assertion);
+      assert.ok(assertion.prerequisites.includes(dropped));
+      assertion.prerequisites = assertion.prerequisites.flatMap((ref) => ref !== dropped ? [ref] : substitute ? [substitute] : []);
+      write(directory, path, `${JSON.stringify(register, null, 2)}\n`);
+      requireFailure('check-registers', directory, `${id}: prerequisites disagrees with the baseline`);
+    });
+  }
+
+  void it('accepts reordered prerequisites in the AC baseline', () => {
+    const directory = recordsFixture();
+    const path = 'docs/ac-register.json';
+    const register = readJson(join(directory, path), registerSchema);
+    const assertion = register.issues.flatMap((issue) => issue.checkboxes).flatMap((box) => box.assertions)
+      .find((row) => row.id === '#2:P0 Multi-product architecture expansion — #31–#41 / 3.05');
+    assert.ok(assertion && assertion.prerequisites.length > 1);
+    assertion.prerequisites.reverse();
+    write(directory, path, `${JSON.stringify(register, null, 2)}\n`);
+    const result = invoke('check-registers', directory);
+    assert.equal(result.status, 0, result.output);
+  });
+
   const overlayId = '#31:Definition of Done / 1.01';
   const renamedOverlayId = '#31:Definition of Done / 1.99';
   for (const [name, mutation, expected] of [

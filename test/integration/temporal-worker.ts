@@ -14,6 +14,7 @@ import { runGoalWorkers, workflowsPath } from '../../src/temporal/worker.ts';
 import { workflowQueues } from '../../src/temporal/wire.ts';
 import type { ControlActivities } from '../../src/temporal/workflows/protocol.ts';
 import { evidence, gogo } from '../contracts/fixtures.ts';
+import { fastProcessHandoff } from '../fixtures/temporal-timing.ts';
 import { dependencies, environmentId, markers, namespace, pathFor, question, retryScope, retryWorkerContext,
   testEpoch, workerContext } from './temporal-fixture.ts';
 
@@ -55,8 +56,9 @@ async function runFixture(connection: NativeConnection, buildId: string) {
     return result;
   };
   const heartbeatLoss = FIXTURE_MODE === 'heartbeat-loss';
-  const common = { connection, namespace, buildId, shutdownGraceTime: '20 seconds' as const,
-    shutdownForceTime: '30 seconds' as const };
+  const handoff = process.argv.includes('--fast-handoff') ? fastProcessHandoff
+    : { shutdownGraceTime: '20 seconds', shutdownForceTime: '30 seconds' } as const;
+  const common = { connection, namespace, buildId, ...handoff };
   const reasoning = await Worker.create({ ...common, taskQueue: queues.reasoning,
     // Let Temporal dispatch the retry while the original runner is still held.
     maxConcurrentActivityTaskExecutions: heartbeatLoss ? 2 : 1,

@@ -13,6 +13,8 @@ import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { namespace } from '../integration/temporal-fixture.ts';
 import { withTopology } from '../integration/temporal-topology.ts';
+import { fastControlRetry, fastPollMs } from '../fixtures/temporal-timing.ts';
+import type { WorkflowTestTiming } from '../../src/temporal/workflows/timing.ts';
 
 const unusedRecovery = {
   restoreCancellation: () => assert.fail('unexpected cancellation restore'),
@@ -101,7 +103,7 @@ void test('Workflow behavior on the pinned Temporal server', {
       const signal = AbortSignal.any([st.signal, AbortSignal.timeout(80_000)]);
       await worker.runUntil(() => first.connection.withAbortSignal(signal, async () => {
         const start = (workflowId: string) => client.workflow.start(WORKFLOW_TYPE, {
-          workflowId, taskQueue, args: [{ goal, reasoningQueue: taskQueue }],
+          workflowId, taskQueue, args: [{ goal, reasoningQueue: taskQueue, testTiming: fastControlRetry }],
         });
         const [recovered, exhausted, cancelling] = await Promise.all([
           start('retry-recovered'), start('retry-exhausted'), start('retry-cancel'),
@@ -125,22 +127,22 @@ void test('Workflow behavior on the pinned Temporal server', {
         assert.equal(attempts.get('retry-exhausted/record')?.length, 1);
         const timestamps = attempts.get('retry-recovered/commit') ?? [];
         assert.equal(timestamps.length, 4, 'two failed invocations plus two commits');
-        assert.ok((timestamps[1] ?? 0) - (timestamps[0] ?? 0) >= transitionRetry.initialDelayMs);
-        assert.ok((timestamps[2] ?? 0) - (timestamps[1] ?? 0) >= 2 * transitionRetry.initialDelayMs);
-        const cancelled = await atState(cancelling, state => state.recovery?.kind === 'Parked' && state.recovery.incident?.reason === 'GOAL_WORKFLOW_CANCELLED');
+        assert.ok((timestamps[1] ?? 0) - (timestamps[0] ?? 0) >= fastControlRetry.invocation.initialDelayMs);
+        assert.ok((timestamps[2] ?? 0) - (timestamps[1] ?? 0) >= 2 * fastControlRetry.invocation.initialDelayMs);
+        const cancelled = await atState(cancelling, state => state.recovery?.kind === 'Parked'
+          && state.recovery.operation.kind === 'record' && state.recovery.probeAt !== undefined
+          && state.recovery.incident?.reason === 'GOAL_WORKFLOW_CANCELLED');
         const blockId = cancelled.recovery?.incident?.id ?? assert.fail('missing cancellation fence');
-        while ((attempts.get('retry-cancel/record')?.length ?? 0) < transitionRetry.attempts) {
-          await delay(50, undefined, { signal });
-        }
-        // The final invocation still has SDK retries. Wait for the workflow to park.
-        await delay(8_000, undefined, { signal });
         assert.equal(attempts.get('retry-cancel/record')?.length, transitionRetry.attempts);
         assert.equal((await cancelling.query<Snapshot>(STATE_QUERY)).recovery?.incident?.notice, null);
         for (const warning of ['retry-recovered/commit', 'retry-exhausted/commit', 'retry-cancel/record']) {
           assert.equal(retryWarnings.filter(value => value === warning).length, 1, warning);
         }
         await cancelling.signal(REDRIVE_SIGNAL, { incidentId: 'wrong-incident', parkGeneration: cancelled.recovery?.parkGeneration });
-        await delay(300, undefined, { signal });
+        // A wake sent after the invalid redrive proves the workflow processed both signals.
+        await cancelling.signal(WAKE_SIGNAL, cancelled.wake + 1);
+        const afterWrongRedrive = await atState(cancelling, state => state.wake > cancelled.wake);
+        assert.deepEqual(afterWrongRedrive.recovery, cancelled.recovery);
         assert.equal(attempts.get('retry-cancel/record')?.length, transitionRetry.attempts);
         repaired = true;
         await cancelling.signal(REDRIVE_SIGNAL, { incidentId: blockId, parkGeneration: cancelled.recovery?.parkGeneration });
@@ -153,6 +155,7 @@ void test('Workflow behavior on the pinned Temporal server', {
 
     await t.test('R48-05 and R48-06 park permanent control failures during reconciliation and cancellation', async st => {
       const taskQueue = 'unit-control-recovery';
+      const testTiming = { ...fastControlRetry, pollMs: fastPollMs, recoveryProbeMs: 2 * fastPollMs };
       const token = 'f'.repeat(64);
       const cancellation = '0d0291a1-a4db-4568-b201-9d48d1fa309c';
       const probeId = 'b5d94c9d-8b4d-412b-a15c-275b5db8e376';
@@ -190,7 +193,7 @@ void test('Workflow behavior on the pinned Temporal server', {
         const probe: Incident = { mode: 'hard', reason: 'GOAL_RETRY_BUDGET_EXHAUSTED', generation: 3,
           operation: 'poll', hold: true, notice: null, id: probeId };
         const start = (id: string, continuation?: Snapshot, cancelling = false) => client.workflow.start(WORKFLOW_TYPE, {
-          workflowId: id, taskQueue, args: [{ goal: token, reasoningQueue: taskQueue, continuation, cancelling }],
+          workflowId: id, taskQueue, args: [{ goal: token, reasoningQueue: taskQueue, continuation, cancelling, testTiming }],
         });
         const [poll, commit, cancel, delayed] = await Promise.all([
           start('reconcile-poll', { ...initial, pending: null }), start('reconcile-commit', initial), start('denied-cancel'), start('last-fence-probe', {
@@ -214,6 +217,20 @@ void test('Workflow behavior on the pinned Temporal server', {
           await assert.rejects(run.result(), { name: 'WorkflowFailedError' });
           assert.equal((await run.describe()).status.name, 'CANCELLED');
         };
+        const observeParkedTimers = async (run: typeof cancel) => {
+          const lastEvent = (await run.fetchHistory()).events?.at(-1)?.eventId ?? assert.fail('missing workflow history');
+          const signal = AbortSignal.any([st.signal, AbortSignal.timeout(20_000)]);
+          for (;;) {
+            const events = (await run.fetchHistory()).events ?? [];
+            const fired = events.filter(event => {
+              const started = event.timerFiredEventAttributes?.startedEventId;
+              return started != null && Number(started) > Number(lastEvent);
+            });
+            // Observe a full automatic-probe window after reaching the parked state.
+            if (fired.length * testTiming.pollMs >= testTiming.recoveryProbeMs) return;
+            await delay(50, undefined, { signal });
+          }
+        };
         try {
           await cancel.cancel();
           for (const [faulted, expected] of [[poll, null], [commit, pending]] as const) {
@@ -228,7 +245,7 @@ void test('Workflow behavior on the pinned Temporal server', {
           const id = state.recovery?.incident?.id ?? assert.fail('missing cancellation incident');
           const pendingProbe = await until(delayed, s => s.recovery?.kind === 'Parked' && s.recovery.probeAt === undefined);
           await cancel.signal(REDRIVE_SIGNAL, { incidentId: 'wrong-incident', parkGeneration: state.recovery?.parkGeneration });
-          await delay(31_000, undefined, { signal: st.signal });
+          await Promise.all([observeParkedTimers(cancel), observeParkedTimers(delayed)]);
           assert.deepEqual(fences, [id], 'permanent write retried without operator redrive');
           assert.deepEqual(probes, [1, 2, 3], 'only one automatic probe, with bounded SDK retries');
           assert.equal(pendingProbe.recovery?.incident?.notice, null);
@@ -373,9 +390,10 @@ void test('Workflow behavior on the pinned Temporal server', {
     };
     const operatorEnv = 'test-operator-recovery';
     const operatorQueue = workflowQueues(operatorEnv, gogo).control;
-    const startWith = (workflowId: string, continuation: Snapshot, taskQueue = workflowId) => client.workflow.start(WORKFLOW_TYPE, {
-      workflowId, taskQueue, args: [{ goal: base.goal, reasoningQueue: workflowId, continuation }],
-    });
+    const startWith = (workflowId: string, continuation: Snapshot, taskQueue = workflowId, testTiming?: WorkflowTestTiming) =>
+      client.workflow.start(WORKFLOW_TYPE, {
+        workflowId, taskQueue, args: [{ goal: base.goal, reasoningQueue: workflowId, continuation, ...(testTiming && { testTiming }) }],
+      });
     const safeTerminate = async (run: Pick<Awaited<ReturnType<typeof startWith>>, 'describe' | 'terminate'>) => {
       if ((await run.describe()).status.name === 'RUNNING') await run.terminate();
     };
@@ -397,7 +415,11 @@ void test('Workflow behavior on the pinned Temporal server', {
       } });
       await worker.runUntil(async () => {
         const run = await startWith(id, { ...base, reasoningQueue: id, reasoning: true, reasoningTrigger: trigger,
-          phase: 'reasoning', recovery: { kind: 'Active', generation: 1, parkGeneration: 0, turn } });
+          phase: 'reasoning', recovery: { kind: 'Active', generation: 1, parkGeneration: 0, turn } }, id, {
+          reasoningRetry: { initialInterval: 200, maximumInterval: 1_000 },
+          // Leave time to observe the third failure and signal the predecessor.
+          invocation: { initialDelayMs: 500, maxDelayMs: 2_000 },
+        });
         const signal = AbortSignal.any([st.signal, AbortSignal.timeout(90_000)]);
         try {
           const latest = client.workflow.getHandle(id);
@@ -696,9 +718,10 @@ void test('Workflow behavior on the pinned Temporal server', {
     }, async st => {
       const goal = 'c'.repeat(64);
       const token = 'd'.repeat(64);
+      const testTiming = { rolloverEvents: 160 };
       const wait = { kind: 'question', digest: token, epoch: 1, deadlineMs: Date.now() + 60 * 60_000 } as const;
       const controls: Pending['control'][] = [{ kind: 'start_reasoning' }, { kind: 'reasoned', wait }];
-      for (let i = 0; i < 850; i++) controls.push({ kind: 'other' });
+      for (let i = 0; i < 32; i++) controls.push({ kind: 'other' });
       const commits = new Set<number>();
       const activities = {
         ...unusedReconciliation,
@@ -722,7 +745,7 @@ void test('Workflow behavior on the pinned Temporal server', {
       const signal = AbortSignal.any([st.signal, AbortSignal.timeout(155_000)]);
       await worker.runUntil(() => first.connection.withAbortSignal(signal, async () => {
         const firstRun = await client.workflow.start(WORKFLOW_TYPE, {
-          workflowId: 'unit-rollover', taskQueue: 'unit-rollover', args: [{ goal, reasoningQueue: 'unit-reasoning' }],
+          workflowId: 'unit-rollover', taskQueue: 'unit-rollover', args: [{ goal, reasoningQueue: 'unit-reasoning', testTiming }],
         });
         const latest = client.workflow.getHandle(firstRun.workflowId);
         const originalRunId = (await firstRun.describe()).runId;
@@ -737,6 +760,7 @@ void test('Workflow behavior on the pinned Temporal server', {
             assert.equal(commits.size, controls.length);
             const originalHistory = await client.workflow.getHandle(firstRun.workflowId, originalRunId).fetchHistory();
             assert.ok(originalHistory.events && originalHistory.events.length < 5_000);
+            assert.ok(originalHistory.events.length >= testTiming.rolloverEvents);
             await latest.terminate();
             return;
           }

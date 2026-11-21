@@ -15,6 +15,7 @@ import type { TestContext } from 'node:test';
 import type { GoalPath } from '../../src/contracts/scope.ts';
 import type { Anchor, Snapshot, Step } from '../../src/temporal/workflows/protocol.ts';
 import type { WorkflowHandle } from '@temporalio/client';
+import type { WorkflowTestTiming } from '../../src/temporal/workflows/timing.ts';
 import { goalKey, workflowKey } from '../../src/persistence/commands.ts';
 import { reconcileReasoning } from '../../src/reasoning/reconcile.ts';
 import { Effects } from '../../src/persistence/effects.ts';
@@ -35,6 +36,8 @@ import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
 import { buildSchemaTools, buildTemporalServer, buildTopologyPostgres, withTopology } from './temporal-topology.ts';
 import type { TemporalTopology } from './temporal-topology.ts';
 import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
+import { fastControlRetry, fastPollMs, fastStickyTimeout } from '../fixtures/temporal-timing.ts';
+import { reasoningCrashTiming, reasoningTimeout } from './fixtures/reasoning-timeout.ts';
 
 for (const [name, build] of [
   ['Temporal server', buildTemporalServer],
@@ -47,8 +50,8 @@ for (const [name, build] of [
   });
 }
 
-function startProcess(t: TestContext, address: string, db: string, buildId: string, mode = 'normal') {
-  const child = fork(fileURLToPath(new URL('./temporal-worker.ts', import.meta.url)), [], {
+function startProcess(t: TestContext, address: string, db: string, buildId: string, mode = 'normal', fastHandoff = false) {
+  const child = fork(fileURLToPath(new URL('./temporal-worker.ts', import.meta.url)), fastHandoff ? ['--fast-handoff'] : [], {
     execArgv: ['--import', 'tsx'], env: { ...process.env, FIXTURE_APP_DB: db, FIXTURE_TEMPORAL: address,
       FIXTURE_MODE: mode, FIXTURE_BUILD: buildId },
   });
@@ -111,7 +114,22 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     st.after(() => closeWindow(admin, retryScope, window));
   };
   let endpoint = topology.first;
-  let client = new Client({ connection: endpoint.connection, namespace });
+  const testTimings = new Map<string, WorkflowTestTiming>();
+  const setTiming = (st: TestContext, path: GoalPath, timing: WorkflowTestTiming) => {
+    const id = opaqueWorkflowId(workflowKey(environmentId, path));
+    testTimings.set(id, timing);
+    st.after(() => { testTimings.delete(id); });
+  };
+  const makeClient = () => new Client({ connection: endpoint.connection, namespace, interceptors: { workflow: [{
+    signalWithStart(input, next) {
+      const testTiming = testTimings.get(input.options.workflowId);
+      if (!testTiming || input.workflowType !== WORKFLOW_TYPE) return next(input);
+      const [start] = input.options.args;
+      assert.ok(start && typeof start === 'object');
+      return next({ ...input, options: { ...input.options, args: [{ ...start, testTiming }] } });
+    },
+  }] } });
+  let client = makeClient();
   let ingress = new GoalIngress(broker, commands, client, environmentId);
   const handle = (path: GoalPath) => client.workflow.getHandle(opaqueWorkflowId(workflowKey(environmentId, path)));
   const stateAt = (handle: WorkflowHandle, match: (state: Snapshot) => boolean, description = 'matching workflow state') =>
@@ -128,14 +146,14 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
   const inspectHead = async (path: GoalPath) => withConnection(admin, async sql => (
     await sql.query(`SELECT admission_open,workflow_fenced,workflow_sequence,plan_id,revision FROM v2.goal_heads
       WHERE scope_id=$1 AND goal_id=$2`, [...goalKey(path)])).rows[0]);
-  const process = (subtest: TestContext, buildId: string, mode?: string) =>
-    startProcess(subtest, endpoint.address, app, buildId, mode);
+  const process = (subtest: TestContext, buildId: string, mode?: string, fastHandoff?: boolean) =>
+    startProcess(subtest, endpoint.address, app, buildId, mode, fastHandoff);
   const noticesFor = (path: GoalPath) => withConnection(admin, async sql => (await sql.query(`SELECT event_id,delivered_at
     FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND delivery_channel='workflow-notice'`, [...goalKey(path)])).rows);
 
   const waitPath = pathFor('restart-wait');
   await t.test('Process kill preserves same Goal and Owner wait, duplicate delivery and compatible replay', async st => {
-    let worker = process(st, 'fixture-a');
+    let worker = process(st, 'fixture-a', 'normal', true);
     await worker.wait('ready');
     const created = await create(waitPath);
     await control(waitPath, 'reason', 1, { kind: 'start_reasoning' });
@@ -145,7 +163,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     const started = performance.now();
     const queued = [1, 2, 3].map(i => pathFor(`queued-${i}`));
     for (const path of queued) await create(path);
-    worker = process(st, 'fixture-b');
+    worker = process(st, 'fixture-b', 'normal', true);
     await worker.wait('ready');
     for (const path of queued) await stateAt(handle(path), s => s.cursor.sequence === 1);
     const resumed = await stateAt(handle(waitPath), s => s.phase === 'waiting_input');
@@ -169,7 +187,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     scanHistory(history);
     assert.equal(worker.messages.filter(message => message === 'reasoning').length, 0);
     await worker.kill('SIGTERM');
-    const rollback = process(st, 'fixture-a');
+    const rollback = process(st, 'fixture-a', 'normal', true);
     await rollback.wait('ready');
     assert.deepEqual((await stateAt(handle(waitPath), s => s.phase === 'waiting_input')).wait, initial.wait);
     assert.equal((await handle(waitPath).describe()).runId, runId);
@@ -380,6 +398,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
   await t.test('R48-02 a worker killed after durable start leaves the claim and reservation for readback', async st => {
     const fixture = await reasoningFixture(admin, broker, retryBindings, 'reasoning-queue-offline');
     const { path, workerContext, store, window, sequence } = fixture;
+    setTiming(st, path, { ...reasoningCrashTiming, pollMs: fastPollMs });
     await openCaseWindow(st, window);
     await fixture.execute(fixture.create);
     const turn = await fixture.bindTurn();
@@ -389,8 +408,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     try {
       const controls = await Worker.create({ connection, namespace, workflowsPath,
         taskQueue: workflowQueues(environmentId, retryScope).control,
-        activities: controlActivities(fixture.order),
-        interceptors: { workflowModules: [fileURLToPath(new URL('./fixtures/reasoning-timeout.ts', import.meta.url))] } });
+        activities: controlActivities(fixture.order) });
       const testIngress = new GoalIngress(broker, fixture.commands, client, environmentId);
       await controls.runUntil(async () => {
         await testIngress.submit(fixture.ownerContext, fixture.start);
@@ -475,12 +493,17 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
       const afterStart = scenario === 'PermanentFailureAfterStartedAtRequiresReadback';
       const launcherFirst = scenario === 'LauncherFirstDiesBeforeAckControlDeliversSameId';
       const beforeStartDeath = scenario === 'ClaimedWorkerDiesBeforeStartedAt';
+      const resumeWithFault = scenario === 'ResumeAfterReadbackFaultPreservesTurnAndPendingStop';
+      setTiming(st, path, {
+        ...reasoningTimeout,
+        ...(resumeWithFault && { pollMs: fastPollMs }),
+      });
       const queue = workflowQueues(environmentId, retryScope);
       const connection = await NativeConnection.connect({ address: endpoint.address });
       const deliveries: WorkflowNotice[] = [];
       let invokes = 0;
       let lookupDenied = false;
-      let stopDenied = scenario === 'ResumeAfterReadbackFaultPreservesTurnAndPendingStop';
+      let stopDenied = resumeWithFault;
       let usageSequence: number | undefined;
       let completedLaunch: (() => void) | undefined;
       let inspectAllowed: (() => void) | undefined;
@@ -518,7 +541,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
       try {
         const controls = await Worker.create({ connection, namespace, workflowsPath, taskQueue: queue.control,
           activities: controlActivities(order),
-          interceptors: { workflowModules: [fileURLToPath(new URL('./fixtures/reasoning-timeout.ts', import.meta.url))] },
+          ...(resumeWithFault && fastStickyTimeout),
         });
         const reasonWorker = begun ? null : await Worker.create({ connection, namespace, taskQueue: queue.reasoning,
           activities: reasoningActivities(order, async input => {
@@ -692,6 +715,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
   await t.test('R48-03 notice write exhaustion holds an executing Goal and recovers without an incident signal', async st => {
     const fixture = await reasoningFixture(admin, broker, retryBindings, 'fence-storage-recovery', { approved: true });
     const { path } = fixture;
+    setTiming(st, path, { ...fastControlRetry, recoveryProbeMs: 6_000 });
     let failPoll = false;
     let failNotice = true;
     let attempts = 0;
@@ -733,7 +757,8 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
         assert.partialDeepStrictEqual(await inspectHead(path), { admission_open: false, workflow_fenced: true });
         const parked = await eventually(st.signal, 'unrecorded fence in operator listing', async () => {
           for await (const entry of listParkedGoalWorkflows(client, environmentId, retryScope)) {
-            if (entry.kind === 'parked' && entry.workflowId === run.workflowId) return entry;
+            if (entry.kind === 'parked' && entry.workflowId === run.workflowId && 'stage' in entry
+                && entry.stage === 'Parked' && entry.operation === 'record' && entry.incident.notice === null) return entry;
           }
           return null;
         });
@@ -773,6 +798,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
   await t.test('V2-R01 permanent and exhausted commits fence, notify and preserve ingress for ordered Owner resume', async st => {
     const permanent = pathFor('permanent-commit');
     const exhausted = pathFor('exhausted-commit');
+    for (const path of [permanent, exhausted]) setTiming(st, path, { ...fastControlRetry, pollMs: fastPollMs });
     const failed = new Map([[workflowKey(environmentId, permanent), 0], [workflowKey(environmentId, exhausted), 0]]);
     let repaired = false;
     class FaultyOrder extends GoalOrder {
@@ -908,7 +934,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     const newPath = pathFor('outage-queued');
     assert.equal((await create(newPath)).delivery, 'pending');
     endpoint = await topology.startServer();
-    client = new Client({ connection: endpoint.connection, namespace });
+    client = makeClient();
     ingress = new GoalIngress(broker, commands, client, environmentId);
     await ingress.flush(ownerContext, gogo);
     const worker = process(st, 'fixture-b');
@@ -923,7 +949,8 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
   await t.test('Restore mismatches fence workflow-ahead and database-ahead histories', async st => {
     const temporalAhead = pathFor('temporal-ahead');
     const dbAhead = pathFor('database-ahead');
-    const firstWorker = process(st, 'fixture-a');
+    for (const path of [temporalAhead, dbAhead]) setTiming(st, path, { pollMs: fastPollMs });
+    const firstWorker = process(st, 'fixture-a', 'normal', true);
     await firstWorker.wait('ready');
     await create(temporalAhead);
     await create(dbAhead);
@@ -944,7 +971,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     const committed = await order.commit({ ref, before: snapshot.cursor, pending, phase: next.phase,
       wait: next.wait, admission: next.admission });
     assert.equal(committed.kind, 'ok');
-    const restart = process(st, 'fixture-b');
+    const restart = process(st, 'fixture-b', 'normal', true);
     await restart.wait('ready');
     for (const path of [temporalAhead, dbAhead]) {
       await stateAt(handle(path), s => s.fence);

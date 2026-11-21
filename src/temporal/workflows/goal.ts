@@ -6,12 +6,15 @@ import { POLL_MS, REASONING_RECONCILIATION_REQUIRED, RECOVERY_POLL_MS, reduce, R
 import type { Anchor, BlockReason, ControlActivities, ReasoningActivities, ReasoningAnchor, Snapshot, WorkflowBlock } from './protocol.ts';
 import { recoveryDriver } from './recovery.ts';
 import { retryTransition, TransitionBlocked } from './retry.ts';
+import { activityDefaults } from './timing.ts';
+import type { WorkflowTestTiming } from './timing.ts';
 
 export const goalWake = defineSignal<[number]>(WAKE_SIGNAL);
 export const goalRetryFence = defineSignal<[string]>(RETRY_FENCE_SIGNAL);
 export const goalState = defineQuery<Snapshot>(STATE_QUERY);
 
-type Start = { goal: string; reasoningQueue: string; continuation?: Snapshot; cancelling?: boolean };
+type Start = { goal: string; reasoningQueue: string; continuation?: Snapshot; cancelling?: boolean;
+  testTiming?: WorkflowTestTiming };
 type ReasoningWork = { scope: CancellationScope; done: boolean; stalled: boolean; failure?: TransitionBlocked; input: ReasoningAnchor };
 
 export async function goalWorkflow(start: Start): Promise<void> {
@@ -28,15 +31,11 @@ export async function goalWorkflow(start: Start): Promise<void> {
   if (!patched('v2-reasoning-trigger')) throw new Error('unsupported_reasoning_history: missing v2-reasoning-trigger');
   if (!patched('v2-workflow-retry-budget')) throw new Error('unsupported_workflow_retry_history: missing v2-workflow-retry-budget');
   if (patched('v2-goal-recovery-driver')) {
-    return recoveryDriver(state, start.cancelling ?? false, { state: goalState, wake: goalWake });
+    return recoveryDriver(state, start.cancelling ?? false, { state: goalState, wake: goalWake }, start.testTiming);
   }
-  const control = proxyActivities<ControlActivities>({
-    startToCloseTimeout: '10 seconds', scheduleToCloseTimeout: '45 seconds',
-    retry: { maximumAttempts: 3, initialInterval: '1 second', maximumInterval: '5 seconds' },
-  });
+  const control = proxyActivities<ControlActivities>(activityDefaults.control);
   const actions = proxyActivities<ReasoningActivities>({
-    taskQueue: state.reasoningQueue, heartbeatTimeout: '5 seconds', startToCloseTimeout: '2 minutes',
-    scheduleToCloseTimeout: '3 minutes', retry: { maximumAttempts: 3, initialInterval: '2 seconds', maximumInterval: '10 seconds' },
+    taskQueue: state.reasoningQueue, ...activityDefaults.reasoning,
   });
   let work: ReasoningWork | undefined;
   let nextReasoningAt = 0;

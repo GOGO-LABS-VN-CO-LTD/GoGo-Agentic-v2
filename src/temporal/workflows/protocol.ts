@@ -181,8 +181,8 @@ export const POLL_MS = 15_000;
 export const RECOVERY_POLL_MS = 30_000;
 
 // Reserve room for the current activity, a wake-up batch, and the rollover.
-export function shouldRollover(events: number, bytes: number): boolean {
-  return events >= 4_800 || bytes >= 3_750_000;
+export function shouldRollover(events: number, bytes: number, eventLimit = 4_800): boolean {
+  return events >= eventLimit || bytes >= 3_750_000;
 }
 
 export function terminal(phase: Goal['phase']): boolean {

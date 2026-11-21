@@ -27,7 +27,7 @@ import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { Commands, deliverNext, loadPlan, lockGoal, workflowKey } from '../../src/persistence/commands.ts';
 import type { Command, CommandAuthority } from '../../src/persistence/commands.ts';
 import { ReviewTicket } from '../../src/planning/owner-review.ts';
-import { judgeInstruction, judgeTransportDigest, openRouterJudge } from '../../src/reasoning/benchmark-judge.ts';
+import { judgeInstruction, judgeTransportDigest, openRouterJudge } from '../../tools/benchmark-judge.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
 import { dimensions, rubric } from '../../src/planning/benchmark-corpus.ts';
 import type { BlindPair } from '../../src/planning/benchmark.ts';

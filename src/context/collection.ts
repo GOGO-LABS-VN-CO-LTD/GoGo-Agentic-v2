@@ -100,6 +100,10 @@ export class ContextCollector {
     private readonly resolve: ResolveEvidence, private readonly receipt: (receipt: DenialReceipt) => void,
     private readonly now = Date.now) {}
 
+  allowsCitationPurpose(purpose: string): boolean {
+    return this.purposes.read === purpose;
+  }
+
   async use<T>(context: TenantContext, target: GoalPath, items: readonly ScopedEvidence[], stage: Stage, caller: AbortSignal,
     consume: (items: readonly Collected[], signal: AbortSignal, sql: Sql) => T | Promise<T>): Promise<T> {
     const path = GoalPathSchema.parse({ scope: target.scope, goalId: target.goalId });
@@ -155,6 +159,7 @@ export class ContextCollector {
     if (item.scope.kind === 'personal_domain' || ('productId' in item.scope && !sameScope(item.scope, path.scope))) {
       throw new EvidenceFailure('evidence_denied');
     }
+    signal.throwIfAborted();
     const registered = await this.resolve(context, path, item, signal);
     if (!registered) throw new EvidenceFailure('missing_evidence');
     const parsedBinding = Binding.safeParse(registered.binding);

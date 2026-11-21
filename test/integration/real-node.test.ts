@@ -395,6 +395,7 @@ void test('G3 verified author through real providers, critique, Owner approval a
             const reference = EvidenceRefSchema.parse(result.reference);
             const usage = UsageLedgerRecordSchema.parse(result.usage);
             assert.equal(usage.kind, 'settlement');
+            if (usage.outcome !== 'succeeded') t.diagnostic(JSON.stringify({ role, outcome: usage.outcome, failure: usage.failure ?? null }));
             assert.equal(usage.outcome, 'succeeded');
             assert.deepEqual(usage.served, modelFor(role));
             assert.deepEqual(providerVerifiedModel(usage), role === 'supervisor' ? null : modelFor(role));

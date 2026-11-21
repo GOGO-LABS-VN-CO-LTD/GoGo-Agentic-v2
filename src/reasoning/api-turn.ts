@@ -2,14 +2,11 @@ import { z } from 'zod';
 import { CliReceipt, launchFailure, type LaunchFailure } from '../contracts/cli.ts';
 import { id } from '../contracts/scope.ts';
 import { openRouterFamily } from '../planning/benchmark-corpus.ts';
-import { reasoningApiReserveMicros } from '../persistence/benchmark.ts';
 import { openRouterRequestBody } from './openrouter-request.ts';
 import { lost } from './receipt.ts';
-import { MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, ROUTES } from './routes.ts';
+import { MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, OPENROUTER_MAX_COMPLETION_TOKENS, reasoningApiReserveMicros, ROUTES } from './routes.ts';
 
 export const openRouterEndpoint = 'https://openrouter.ai/api/v1/chat/completions';
-const maxTokens = 4_096;
-const maxPrice = { prompt: 5, completion: 30, request: 0, image: 0 };
 const counter = z.int().nonnegative().optional();
 const providerCost = z.object({ cost: z.number().nonnegative().optional() });
 export const openRouterReply = z.object({
@@ -64,7 +61,7 @@ export function openRouterTurn(key: string, fetcher: typeof fetch = fetch): ApiT
         method: 'POST', redirect: 'error', signal,
         headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
         body: JSON.stringify(openRouterRequestBody(route, {
-          maxTokens, maxPrice, provider: 'openai', includeUsage: true,
+          maxTokens: OPENROUTER_MAX_COMPLETION_TOKENS, maxPrice: route.maxPrice, provider: 'openai', includeUsage: true,
           messages: [{ role: 'user', content: prompt }],
         })),
       });
@@ -108,7 +105,7 @@ export function openRouterTurn(key: string, fetcher: typeof fetch = fetch): ApiT
     };
     if (!result.id) return failed('identity');
     const billedUsd = providerCost.safeParse(envelope.data.usage).data?.cost;
-    const overReserve = billedUsd !== undefined && billedUsd * 1_000_000 > reasoningApiReserveMicros;
+    const overReserve = billedUsd !== undefined && billedUsd * 1_000_000 > reasoningApiReserveMicros(route);
     const served = result.id && result.model === route.model && openRouterFamily(result.model) === route.family
       ? { provider: route.provider, model: route.model, family: route.family } : null;
     const receipt: CliReceipt = { ...providerReceipt(result, served), completedTurn: true };

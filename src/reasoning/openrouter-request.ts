@@ -3,12 +3,12 @@ import type { OpenRouterRoute } from './routes.ts';
 interface RequestOptions {
   messages: readonly { role: 'system' | 'user'; content: string }[];
   provider: string;
-  maxPrice: { prompt: number; completion: number; request: number; image: number };
+  maxPrice: OpenRouterRoute['maxPrice'];
   maxTokens: number;
   includeUsage?: boolean;
 }
 
-export function openRouterRequestBody(route: OpenRouterRoute, options: RequestOptions) {
+export function openRouterRequestBody(route: Pick<OpenRouterRoute, 'model' | 'sampling'>, options: RequestOptions) {
   const temperature = route.sampling?.temperature;
   return {
     model: route.model,

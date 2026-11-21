@@ -4,19 +4,24 @@ import type { TenantContext } from '../contracts/identity.ts';
 import { deny, digest, id, sameScope } from '../contracts/scope.ts';
 import { UsageInvocationSchema, UsageLedgerRecordSchema } from '../contracts/usage.ts';
 import type { UsageInvocation, UsageSettlement } from '../contracts/usage.ts';
+import { reasoningApiReserveMicros, ROUTES } from '../reasoning/routes.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
 import { scopeKey } from './postgres.ts';
 import { appendUsage } from './usage.ts';
 
 const command = { purpose: 'command', action: 'read' } as const;
 export const judgeReserveMicros = 250_000;
-export const reasoningApiReserveMicros = 1_250_000;
 
 export function apiReserveMicros(invocation: UsageInvocation): number | null {
   if (invocation.route !== 'api' || invocation.requested.provider !== 'openrouter') return null;
   if (invocation.phase === 'evaluate' && invocation.agentRole === 'benchmark-judge') return judgeReserveMicros;
   if ((invocation.phase === 'plan' || invocation.phase === 'execute')
-      && (invocation.agentRole === 'investigator' || invocation.agentRole === 'synthesis')) return reasoningApiReserveMicros;
+      && (invocation.agentRole === 'investigator' || invocation.agentRole === 'synthesis')) {
+    const route = ROUTES[invocation.agentRole];
+    if (invocation.requested.model === route.model && invocation.requested.family === route.family) {
+      return reasoningApiReserveMicros(route);
+    }
+  }
   return null;
 }
 

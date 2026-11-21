@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { CliReceipt, providerVerifiedModel } from '../../src/contracts/cli.ts';
 import type { UsageInvocation } from '../../src/contracts/usage.ts';
+import { apiReserveMicros } from '../../src/persistence/benchmark.ts';
 import { openRouterTurn } from '../../src/reasoning/api-turn.ts';
 import { hasTerminalReceipt, settlement } from '../../src/reasoning/receipt.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
@@ -129,8 +130,9 @@ void test('OpenRouter preserves billed cost and terminal usage when proposal JSO
 });
 
 void test('OpenRouter retains the bill and rejects output when billed cost exceeds reserve', async () => {
+  const billedUsd = 0.35;
   const turn = openRouterTurn('stub-key', () => Promise.resolve(Response.json({ ...body,
-    usage: { ...body.usage, prompt_tokens: 'malformed', cost: 1.251 },
+    usage: { ...body.usage, prompt_tokens: 'malformed', cost: billedUsd },
   })));
   const result = await turn('investigator', 'bounded prompt', new AbortController().signal);
   assert.equal(result.overReserve, true);
@@ -139,6 +141,19 @@ void test('OpenRouter retains the bill and rejects output when billed cost excee
   assert.deepEqual(row.failure?.openRouter, { httpStatus: 200, stage: 'over_reserve' });
   assert.equal(row.outcome, 'failed');
   assert.equal(row.cost.kind, 'provider_billed');
-  assert.equal(row.cost.amount, '1.251');
+  assert.equal(row.cost.amount, '0.35');
   assert.equal(providerVerifiedModel(row), null);
+});
+
+void test('OpenRouter synthesis uses its own billing reserve', async () => {
+  const { provider, model, family } = ROUTES.synthesis;
+  assert.equal(apiReserveMicros(invocation), 286_720);
+  assert.equal(apiReserveMicros({ ...invocation, agentRole: 'synthesis', requested: { provider, model, family } }), 425_984);
+  const turn = openRouterTurn('stub-key', () => Promise.resolve(Response.json({
+    ...body, model, usage: { ...body.usage, cost: 0.35 },
+  })));
+  const result = await turn('synthesis', 'bounded prompt', new AbortController().signal);
+  assert.equal(result.billedUsd, 0.35);
+  assert.deepEqual(result.proposal, { kind: 'proposal' });
+  assert.deepEqual(providerVerifiedModel(result.receipt), { provider, model, family });
 });

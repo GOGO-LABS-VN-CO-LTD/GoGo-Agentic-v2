@@ -19,7 +19,7 @@ import type { ArtifactEncryption } from '../persistence/brain.ts';
 import type { EffectReadout } from '../persistence/effects.ts';
 import { transactionIO } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
-import { reasoningApiReserveMicros, reserveG3 } from '../persistence/benchmark.ts';
+import { apiReserveMicros, reserveG3 } from '../persistence/benchmark.ts';
 import { appendUsage } from '../persistence/usage.ts';
 import { snapshotSpec } from '../launcher/snapshot.ts';
 import { GRAPH_VERSION, Outcome, Scratch } from './graph.ts';
@@ -278,7 +278,9 @@ export class ReasoningStore {
         if (turn.invocation.work.kind !== 'execution' || !sameGoal(path, turn.invocation.work.run)) {
           return deny('wrong_usage_parent');
         }
-        await reserveG3(sql, key, turn.invocation, turn.invocation.route === 'api' ? reasoningApiReserveMicros : 0);
+        const micros = turn.invocation.route === 'api' ? apiReserveMicros(turn.invocation) : 0;
+        if (micros === null) return deny('invalid_g3_reservation_route');
+        await reserveG3(sql, key, turn.invocation, micros);
       } else {
         const reserved = (await sql.query('SELECT v2.reserve_g2_cli($1) AS allowed', [key])).rows[0]?.allowed;
         if (reserved !== true) return false;

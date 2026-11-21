@@ -7,46 +7,56 @@ import { Role, ROUTES } from '../../src/reasoning/routes.ts';
 import type { OpenRouterRoute } from '../../src/reasoning/routes.ts';
 import snapshot from '../fixtures/openrouter-supported-parameters.json' with { type: 'json' };
 
-const supportedParameters: Readonly<Record<string, readonly string[]>> = snapshot.models;
+type Price = ReturnType<typeof openRouterRequestBody>['provider']['max_price'];
+const models: Readonly<Record<string, { supportedParameters: readonly string[]; price: Price }>> = snapshot.models;
 // These OpenRouter envelope fields are outside the model's supported_parameters list.
 const envelopeFields = new Set(['model', 'messages', 'stream', 'provider', 'usage']);
 
-function assertSupported(model: string, request: object) {
-  const supported = supportedParameters[model];
-  assert.ok(supported, `Missing OpenRouter capability snapshot entry for ${model}`);
+function assertSupported(model: string, request: ReturnType<typeof openRouterRequestBody>) {
+  const listed = models[model];
+  assert.ok(listed, `Missing OpenRouter capability snapshot entry for ${model}`);
   for (const parameter of Object.keys(request)) {
     if (!envelopeFields.has(parameter)) {
-      assert.ok(supported.includes(parameter), `${model} does not support ${parameter} (snapshot ${snapshot.retrievedAt})`);
+      assert.ok(listed.supportedParameters.includes(parameter), `${model} does not support ${parameter} (snapshot ${snapshot.retrievedAt})`);
     }
+  }
+  for (const unit of ['prompt', 'completion', 'request', 'image'] as const) {
+    const cap = request.provider.max_price[unit];
+    assert.ok(listed.price[unit] <= cap,
+      `${model} listed ${unit} price ${listed.price[unit]} exceeds cap ${cap} (snapshot ${snapshot.retrievedAt})`);
   }
 }
 
 const fixtureOptions = {
   messages: [{ role: 'user', content: 'fixture prompt' }], provider: 'fixture',
-  maxTokens: 32, maxPrice: { prompt: 5, completion: 30, request: 0, image: 0 },
+  maxTokens: 32, maxPrice: ROUTES.investigator.maxPrice,
 } as const;
 
 for (const role of Role.options) {
   const route = ROUTES[role];
   if (route.provider !== 'openrouter') continue;
-  void test(`OpenRouter ${role} sends only parameters supported by ${route.model}`, async () => {
+  void test(`OpenRouter ${role} fits the pinned parameters and pricing for ${route.model}`, async () => {
     assert.ok(role === 'investigator' || role === 'synthesis', `Missing API transport coverage for ${role}`);
-    let request: object | undefined;
+    let request: ReturnType<typeof openRouterRequestBody> | undefined;
     const turn = openRouterTurn('fixture-key', (_url, init) => {
       assert.ok(typeof init?.body === 'string');
-      request = JSON.parse(init.body) as object;
+      request = JSON.parse(init.body) as ReturnType<typeof openRouterRequestBody>;
       return Promise.resolve(new Response(null, { status: 400 }));
     });
     await turn(role, 'fixture prompt', new AbortController().signal);
     assert.ok(request);
-    assert.partialDeepStrictEqual(request, { model: route.model, usage: { include: true },
+    assert.partialDeepStrictEqual(request, { model: route.model, max_tokens: 4_096,
+      response_format: { type: 'json_object' }, usage: { include: true },
       provider: { require_parameters: true } });
     assertSupported(route.model, request);
+    assert.deepEqual(request.provider.max_price, route.maxPrice);
   });
 }
 
 void test('OpenRouter sends explicitly declared temperature, including zero', () => {
-  const route: OpenRouterRoute = { model: 'fixture/temperature-supported', sampling: { temperature: 0 } };
+  const route: Pick<OpenRouterRoute, 'model' | 'sampling'> = {
+    model: 'fixture/temperature-supported', sampling: { temperature: 0 },
+  };
   const request: unknown = JSON.parse(JSON.stringify(openRouterRequestBody(route, fixtureOptions)));
   assert.partialDeepStrictEqual(request, { model: route.model, temperature: 0, provider: { require_parameters: true } });
 });

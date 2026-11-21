@@ -23,10 +23,9 @@ import { ContextCollector, provenanceManifest, registeredEvidence } from '../../
 import { createReasoningActivity } from '../../src/reasoning/activity.ts';
 import { openRouterTurn } from '../../src/reasoning/api-turn.ts';
 import { MAX_CORRECTIONS } from '../../src/reasoning/graph.ts';
-import { launcherTool, ROUTES } from '../../src/reasoning/routes.ts';
+import { launcherTool, reasoningApiReserveMicros, ROUTES } from '../../src/reasoning/routes.ts';
 import { LaunchArguments, parseTurn, ReasoningStore } from '../../src/reasoning/store.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
-import { reasoningApiReserveMicros } from '../../src/persistence/benchmark.ts';
 import { Commands, goalKey, workflowKey } from '../../src/persistence/commands.ts';
 import { ConnectionBroker, postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
@@ -511,7 +510,8 @@ void test('G3 verified author through real providers, critique, Owner approval a
           assert.equal(admitted.head?.admission_open, true);
           assert.equal(openRouterCalls, 2 + corrections);
           assert.deepEqual(admitted.budget, { calls: 8 + 2 * corrections,
-            reserved_micros: openRouterCalls * reasoningApiReserveMicros });
+            reserved_micros: (1 + corrections) * reasoningApiReserveMicros(ROUTES.investigator)
+              + reasoningApiReserveMicros(ROUTES.synthesis) });
           scanHistory(await handle.fetchHistory(), [objective, title, dod.assertion, reply.summary]);
           t.diagnostic(JSON.stringify({ planDigest: candidate.digest, critique: 'passed', admission: 'open', ...admitted.budget }));
         }));

@@ -78,7 +78,8 @@ void test('checkpoint loss, old versions, poisoned scratch, stale route and othe
   const args = { role: 'investigator', snapshot, input: scoped, evidence: [], grantEpoch: epoch, previous: null } as const;
   const attempt = { version: 1, path: intent.path, logicalActionId: intent.logicalActionId, deliveryAttemptId: 'attempt-1',
     sequence: 1, recordedAt: invocation.reservedAt };
-  const { ledger: apiRoute, ...requested } = ROUTES.investigator;
+  const { ledger: apiRoute, model, provider, family } = ROUTES.investigator;
+  const requested = { model, provider, family };
   const bound = { args, intent: { ...intent, approvedAction: { ...intent.approvedAction,
     argumentsDigest: canonicalDigest(args) } }, attempt };
   assert.throws(() => parseTurn({ ...bound, invocation }), /invalid_reasoning_turn_binding/);

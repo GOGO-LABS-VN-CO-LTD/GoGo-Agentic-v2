@@ -13,12 +13,15 @@ export const openRouterSampling = z.strictObject({ temperature: z.number().optio
 export interface OpenRouterRoute {
   readonly model: string;
   readonly sampling?: z.infer<typeof openRouterSampling>;
+  readonly maxPrice: Readonly<{ prompt: number; completion: number; request: number; image: number }>;
 }
 
 export const ROUTES = {
   ...CLI_ROUTES,
-  investigator: { provider: 'openrouter', model: 'openai/gpt-6.2-sol', family: 'gpt', ledger: 'api' },
-  synthesis: { provider: 'openrouter', model: 'openai/gpt-6.2-astra', family: 'gpt', ledger: 'api' },
+  investigator: { provider: 'openrouter', model: 'openai/gpt-6.2-sol', family: 'gpt', ledger: 'api',
+    maxPrice: { prompt: 5, completion: 30, request: 0, image: 0 } },
+  synthesis: { provider: 'openrouter', model: 'openai/gpt-6.2-astra', family: 'gpt', ledger: 'api',
+    maxPrice: { prompt: 8, completion: 40, request: 0, image: 0 } },
 } as const satisfies Record<Role, typeof CLI_ROUTES[Role] | (OpenRouterRoute & {
   provider: 'openrouter'; family: string; ledger: 'api';
 })>;
@@ -27,7 +30,16 @@ export type ReasoningProvider = typeof ROUTES[Role]['provider'];
 
 export const LAUNCH_MS = 45_000;
 export const MAX_PROMPT_BYTES = 24 * 1024;
+export const OPENROUTER_MAX_COMPLETION_TOKENS = 4_096;
+// Reserve one token per UTF-8 byte plus headroom for the provider's chat framing.
+const openRouterPromptTokenCeiling = MAX_PROMPT_BYTES + 8 * 1024;
 export { MAX_OUTPUT_BYTES } from '../launcher/pins.ts';
+
+export function reasoningApiReserveMicros({ maxPrice }: OpenRouterRoute): number {
+  // Token prices are USD per million tokens. The fixed request price is USD.
+  return Math.ceil(openRouterPromptTokenCeiling * maxPrice.prompt
+    + OPENROUTER_MAX_COMPLETION_TOKENS * maxPrice.completion + 1_000_000 * maxPrice.request);
+}
 
 export function cliArgs(role: Role): string[] {
   const route = CLI_ROUTES[role];

@@ -80,7 +80,8 @@ void test('CI requires every direct case in each named Temporal suite', async t 
   await writeFile(join(directory, 'npm'), '#!/bin/sh\ntest "$1" = run && test "$2" = "$EXPECTED_SCRIPT" && cat tap.log\n', { mode: 0o700 });
 
   const temporalShards = integrationShards.filter(shard => shard.kind === 'temporal');
-  assert.equal(temporalShards.length, 3);
+  assert.deepEqual(temporalShards.map(shard => shard.name).sort(),
+    ['integration-temporal-brain', 'integration-temporal-lifecycle', 'integration-temporal-workflow']);
   for (const { name, script, title, minimum } of temporalShards) {
     const report = (count: number, outcome = `ok 2 - ${title}`) =>
       `ok 1 - container builder\n# Subtest: ${title}\n        ok 1 - nested case\n` +

@@ -320,7 +320,8 @@ class Run {
             return target.adapter.search(input, abort);
           } };
         // The turn's one gateway search is a counted search: re-warm its dataset right before it
-        // (Owner 2026-11-21 option A), after authorization and outside the gateway's deadline.
+        // (Owner 2026-11-21 option A), after authorization. It is outside the gateway's per-search
+        // SEARCH_MS bound but inside the turn's minted deadline, so a slow host ends the turn visibly.
         await this.provider.rewarm(ds.id);
         return [{ binding: target.binding, adapter }];
       },

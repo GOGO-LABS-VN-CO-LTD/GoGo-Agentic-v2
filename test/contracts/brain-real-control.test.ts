@@ -290,3 +290,47 @@ void test('A3 S1 the driver selects the legacy contract before any Docker call, 
   assert.equal(selected.status, 0, selected.stderr);
   assert.equal(selected.stdout.trim(), 'legacy');
 });
+
+void test('A3S1-F-07 the hosted preflight selects the contract from trusted control policy before Mac mini dispatch', t => {
+  const preflight = workflow.split(/^  brain-real:\s*$/m)[0] ?? '';
+  const step = preflight.match(/^        id: contract\r?\n((?: {8,}.*\r?\n)+)/m)?.[1];
+  assert.ok(step, 'contract selection step missing');
+  assert.match(step, /^        if: steps\.candidate\.outputs\.operation == 'real'\r?$/m);
+  assert.match(preflight, /^      contract: \$\{\{ steps\.contract\.outputs\.contract \}\}\r?$/m);
+  // Selection happens before the budget allocation that admits the self-hosted job.
+  assert.ok(preflight.indexOf('id: contract') < preflight.indexOf('id: budget'));
+  const job = workflow.split(/^  brain-real:\s*$/m)[1] ?? '';
+  assert.match(job, /needs\.preflight\.outputs\.operation == 'real' && needs\.preflight\.outputs\.contract == 'legacy'/);
+  assert.doesNotMatch(job, /needs\.preflight\.outputs\.operation == 'real' \|\|/);
+  const script = step.split(/^        run: \|\r?$/m)[1];
+  assert.ok(script);
+
+  // Run the step itself against the shipped policy and against dormant or unknown policies.
+  const run = (policy: unknown) => {
+    const cwd = mkdtempSync(join(tmpdir(), 'brain-real-contract-'));
+    t.after(() => rmSync(cwd, { recursive: true, force: true }));
+    mkdirSync(join(cwd, 'control/deploy/cognee'), { recursive: true });
+    writeFileSync(join(cwd, 'control/deploy/cognee/cops.py'), readFileSync(new URL('cops.py', deploy)));
+    writeFileSync(join(cwd, 'control/deploy/cognee/contract-policy.json'), JSON.stringify(policy));
+    const output = join(cwd, 'output');
+    const summary = join(cwd, 'summary');
+    writeFileSync(output, '');
+    writeFileSync(summary, '');
+    const result = spawnSync('bash', ['-euo', 'pipefail', '-c', script], {
+      cwd, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary },
+    });
+    return { status: result.status, output: readFileSync(output, 'utf8'), summary: readFileSync(summary, 'utf8') };
+  };
+  const shipped = JSON.parse(readFileSync(new URL('contract-policy.json', deploy), 'utf8')) as unknown;
+  assert.deepEqual(run(shipped), { status: 0, output: 'contract=legacy\n', summary: '' });
+  for (const policy of [
+    { version: 1, contractVersion: 'a3-rev2', v2Admission: 'closed' },
+    { version: 1, contractVersion: 'a3-rev2', v2Admission: 'open' },
+    { version: 1, contractVersion: 'unknown', v2Admission: 'closed' },
+  ]) {
+    const result = run(policy);
+    assert.notEqual(result.status, 0, JSON.stringify(policy));
+    assert.equal(result.output, '');
+    assert.match(result.summary, /BLOCKED: trusted policy does not select a runnable evidence contract/);
+  }
+});

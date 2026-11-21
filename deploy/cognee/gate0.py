@@ -738,14 +738,20 @@ def measurement_table(rows, columns):
 
 
 def report(directory):
-    meta = load(directory / "run.json")
+    try:
+        meta = load(directory / "run.json")
+    except FileNotFoundError:
+        meta = None
     print("# Gate 0 Owner sign-off")
     print()
-    print(f"Run **{meta['id']}**, host **{meta['host']}**, SHA **{meta['sha']}**.")
-    for name, ref in meta["pins"].items():
-        print(f"- {name} `{ref}`")
-    print()
-    print("MEASURED cells use the run, host, SHA and image digests above.")
+    if meta is None:
+        print("Run metadata unavailable (run.json is missing).")
+    else:
+        print(f"Run **{meta['id']}**, host **{meta['host']}**, SHA **{meta['sha']}**.")
+        for name, ref in meta["pins"].items():
+            print(f"- {name} `{ref}`")
+        print()
+        print("MEASURED cells use the run, host, SHA and image digests above.")
     print()
     rows = {}
     for phase in "abcde":
@@ -756,6 +762,7 @@ def report(directory):
         print(f"Phase a baseline worker requirement: {baseline_workers}.")
         if baseline_workers != DEFAULT_BASELINE_WORKERS:
             print(f"Owner-decided deviation. Decision reference: {rows['a']['owner_decision_ref']}")
+        if baseline_workers == 0:
             print()
             print("**baseline without concurrent CI; CI interference not measured by phase a**")
         print()
@@ -773,7 +780,7 @@ def report(directory):
     for rule, threshold in THRESHOLDS:
         print(f"| {rule} | {threshold} | ___ |")
     print()
-    complete = all(row["status"] == "MEASURED" for row in rows.values())
+    complete = meta is not None and all(row["status"] == "MEASURED" for row in rows.values())
     print("Evidence complete: " + ("yes" if complete else "no"))
     print("Scoped cleanup verified: " + ("yes" if (directory / "cleanup.json").exists() else "no"))
     print("CI interference / Owner / date (ICT): ___")
@@ -911,10 +918,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", required=True, help="private evidence directory")
     parser.add_argument("--host", help="short hostname of the Owner's Mac mini (not the SSH alias)")
-    parser.add_argument("--baseline-workers", type=int, choices=range(3), default=None,
+    parser.add_argument("--baseline-workers", type=int, choices=(0, DEFAULT_BASELINE_WORKERS), default=None,
                         help="required ordinary CI workers in phase a (default: 2)")
     parser.add_argument("--owner-decision-ref", type=str.strip,
-                        help="recorded Owner decision required for a phase-a baseline with fewer than two workers")
+                        help="recorded Owner decision required for a phase-a baseline with zero workers")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("preflight").add_argument("phase", choices="abcde", nargs="?")
     sub.add_parser("phase").add_argument("phase", choices="abcde")
@@ -928,11 +935,11 @@ def main():
             parser.error("baseline options are only valid for phase a or preflight a")
     if args.baseline_workers is None:
         args.baseline_workers = DEFAULT_BASELINE_WORKERS
-    if args.baseline_workers != DEFAULT_BASELINE_WORKERS:
+    if args.baseline_workers == 0:
         if not args.owner_decision_ref or not args.owner_decision_ref.isprintable():
-            parser.error("--owner-decision-ref must be a nonempty, single-line reference for --baseline-workers 0 or 1")
+            parser.error("--owner-decision-ref must be a nonempty, single-line reference for --baseline-workers 0")
     elif args.owner_decision_ref is not None:
-        parser.error("--owner-decision-ref requires --baseline-workers 0 or 1")
+        parser.error("--owner-decision-ref requires --baseline-workers 0")
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda *_: STOP.set())
     try:

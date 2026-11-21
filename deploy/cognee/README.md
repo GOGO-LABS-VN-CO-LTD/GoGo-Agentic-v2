@@ -54,9 +54,9 @@ All six nonempty files are required for a passing suite.
    hoặc Docker socket vào container.
 3. Mặc định đo **a** khi cả hai runner đang chạy job CI thông thường và
    project `gogo-brain` vắng mặt. Giữ mẫu trong khoảng 30 giây. Nếu hai
-   job khó chồng lấp sau khi V2 CI chuyển sang Sengi/Blacksmith, Owner có
-   thể duyệt `--baseline-workers 0` hoặc `--baseline-workers 1` và ghi lại
-   quyết định để truyền vào `--owner-decision-ref`. Gate 0 yêu cầu đúng số
+   job khó chồng lấp sau khi V2 CI chuyển sang Sengi/Blacksmith, dùng
+   `--baseline-workers 0` với `--owner-decision-ref` trỏ đến quyết định đã
+   ghi của Owner. `--baseline-workers` chỉ nhận `0` hoặc `2`. Gate 0 yêu cầu đúng số
    `Runner.Worker` đã chọn qua kiểm tra đầu phase và mọi mẫu. Nếu phát hiện
    số worker lệch, ghi `BLOCKED` và dùng cửa sổ khác. Lưu ID job nếu có và
    thời gian từ hồ sơ CI để Owner đối chiếu. Gate 0 chỉ đọc tên tiến trình.
@@ -112,12 +112,12 @@ gate phase a
 gate report > "$gate_run/report.md"
 ```
 
-Khi Owner đã duyệt baseline 0 worker, dùng lệnh sau cho phase a trong
-run mới. Đặt `owner_decision_ref` thành tham chiếu đến quyết định đã ghi.
+Quyết định `decisions-log 2026-11-21 BLK-G0-A` duyệt baseline 0 worker.
+Dùng lệnh sau cho phase a trong run mới.
 Nếu chạy `preflight a` riêng, truyền cùng cặp tùy chọn trước `preflight a`.
 
 ```sh
-gate --baseline-workers 0 --owner-decision-ref "$owner_decision_ref" phase a
+gate --baseline-workers 0 --owner-decision-ref "decisions-log 2026-11-21 BLK-G0-A" phase a
 ```
 
 `preflight` mặc định kiểm tra b và cũng nhận phase cụ thể. Nếu nó chặn
@@ -166,7 +166,9 @@ và Cognify. Cold start kết thúc ở readiness có auth, còn lần tải mod
 
 Báo cáo gắn run ID, hostname, SHA và toàn bộ image pin vào các ô
 `MEASURED`. Evidence `a.json` lưu `baseline_workers` và `owner_decision_ref`.
-Với baseline 0 hoặc 1 worker, báo cáo ghi tham chiếu quyết định của Owner và
+Với baseline 0 worker, báo cáo ghi tham chiếu quyết định của Owner và
 hiện ghi chú **baseline without concurrent CI; CI interference not measured by phase a**.
+Nếu phase bị chặn trước khi có `run.json`, báo cáo đánh dấu metadata của run
+chưa có, hiển thị lý do `BLOCKED` từ evidence và giữ trạng thái chưa hoàn tất.
 Với swap khoảng 55% của 2 GiB, S‑4 sẽ chặn nếu đo thực tế
 xác nhận mức đó. Dời cửa sổ khi cần và giữ nguyên ngưỡng.

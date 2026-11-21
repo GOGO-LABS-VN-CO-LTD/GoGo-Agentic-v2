@@ -148,10 +148,39 @@ class BaselineTest(unittest.TestCase):
         self.assertEqual(evidence["owner_decision_ref"], self.options[-1])
         self.assertIn(BASELINE_NOTE, self.cli("report"))
 
-    def test_nondefault_preflight_and_initial_mismatch(self):
+    def test_report_shows_early_block_without_run_metadata(self):
+        reason = "Use a clean checkout at the reviewed SHA"
+        with (patch.object(gate, "run", return_value=" M tracked-file\n"),
+              contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as error):
+            self.cli(*self.options, "phase", "a")
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn(reason, stderr.getvalue())
+        self.assertFalse((self.directory / "run.json").exists())
+
+        report = self.cli("report")
+        self.assertIn("Run metadata unavailable", report)
+        self.assertIn("| a | BLOCKED |", report)
+        self.assertIn(f"Phase a BLOCKED — {reason}", report)
+        self.assertIn("Phase a baseline worker requirement: 0.", report)
+        self.assertIn("Decision reference: " + self.options[-1], report)
+        self.assertIn(f"**{BASELINE_NOTE}**", report)
+        self.assertIn("Evidence complete: no", report)
+
+    def test_one_worker_is_rejected_before_host_check(self):
         self.worker_counts = repeat(1)
         options = ["--baseline-workers", "1", *self.options[2:]]
-        self.assertEqual(self.cli(*options, "preflight", "a"), "READY phase a\n")
+        for command in ("phase", "preflight"):
+            with self.subTest(command=command):
+                with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+                    self.cli(*options, command, "a")
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("invalid choice", stderr.getvalue())
+        gate.host_check.assert_not_called()
+
+    def test_zero_worker_preflight_and_initial_mismatch(self):
+        self.worker_counts = repeat(0)
+        self.assertEqual(self.cli(*self.options, "preflight", "a"), "READY phase a\n")
+        self.worker_counts = repeat(1)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
             self.cli(*self.options, "phase", "a")
         self.assertEqual(error.exception.code, 1)

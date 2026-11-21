@@ -44,59 +44,122 @@ def _bound(value, run_id, candidate_sha, keys):
         raise Refused("control_file_other_run")
 
 
+VERDICTS = ("pass", "fail", "blocked")
+CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+
+
+def _verdict(entry, keys):
+    """A closed verdict object: `pass` carries no code, `fail` and `blocked` carry a code."""
+    if type(entry) is not dict or set(entry) != keys or entry.get("verdict") not in VERDICTS:
+        raise Refused("verdict_shape")
+    if (entry["verdict"] == "pass") != (entry["code"] is None):
+        raise Refused("verdict_code")
+    if entry["code"] is not None and not (type(entry["code"]) is str and CODE.fullmatch(entry["code"])):
+        raise Refused("verdict_code")
+
+
+def _number(value):
+    return type(value) in (int, float) and value >= 0
+
+
 def validate_partition_probe(value, run_id, candidate_sha):
     _bound(value, run_id, candidate_sha, {"version", "runId", "candidateSha", "fixtures", "probeInterval", "detectors", "e5Ref"})
-    if type(value["fixtures"]) is not list or not all(type(item) is int and item > 0 for item in value["fixtures"]):
+    fixtures = value["fixtures"]
+    if type(fixtures) is not list or not fixtures or len(set(fixtures)) != len(fixtures) \
+            or not all(type(item) is int and item > 0 for item in fixtures):
         raise Refused("partition_probe_fixtures")
-    if type(value["detectors"]) is not dict or set(value["detectors"]) != {"E1", "E2", "E3", "E4"}:
+    interval = value["probeInterval"]
+    if type(interval) is not list or len(interval) != 2 or not all(map(_number, interval)) or interval[1] <= interval[0]:
+        raise Refused("partition_probe_interval")
+    detectors = value["detectors"]
+    if type(detectors) is not dict or set(detectors) != {"E1", "E2", "E3", "E4"}:
         raise Refused("partition_probe_detectors")
-    if any(result not in ("pass", "fail", "blocked") for result in value["detectors"].values()):
-        raise Refused("partition_probe_detectors")
-    if not DIGEST.fullmatch(str(value["e5Ref"])):
+    for entry in detectors.values():
+        _verdict(entry, {"verdict", "code"})
+    if type(value["e5Ref"]) is not str or not DIGEST.fullmatch(value["e5Ref"]):
         raise Refused("partition_probe_e5")
+
+
+TEMPORAL_ROW = {"verdict", "code", "activityIds", "participants", "auditDigest", "readbackDigest"}
 
 
 def validate_temporal(value, run_id, candidate_sha):
     _bound(value, run_id, candidate_sha, {"version", "runId", "candidateSha", "rows", "historyDigests", "scanCoverage", "verdict"})
-    if type(value["rows"]) is not dict or not all(re.fullmatch(r"BR-\d{2}", row) for row in value["rows"]):
+    rows = value["rows"]
+    if type(rows) is not dict or not rows or not all(type(row) is str and re.fullmatch(r"BR-\d{2}", row) for row in rows):
         raise Refused("temporal_rows")
-    if type(value["historyDigests"]) is not list or not all(DIGEST.fullmatch(str(item)) for item in value["historyDigests"]):
+    for entry in rows.values():
+        _verdict(entry, TEMPORAL_ROW)
+        for key in ("activityIds", "participants"):
+            if type(entry[key]) is not list or not entry[key] or not all(type(item) is str and item for item in entry[key]):
+                raise Refused("temporal_row_identity")
+        for key in ("auditDigest", "readbackDigest"):
+            if type(entry[key]) is not str or not DIGEST.fullmatch(entry[key]):
+                raise Refused("temporal_row_digest")
+    history = value["historyDigests"]
+    if type(history) is not list or not history or not all(type(item) is str and DIGEST.fullmatch(item) for item in history):
         raise Refused("temporal_history")
-    if value["scanCoverage"] != "all-ten-files" or value["verdict"] not in ("pass", "fail", "blocked"):
+    if value["scanCoverage"] != "all-ten-files" or value["verdict"] not in VERDICTS:
+        raise Refused("temporal_verdict")
+    # The run verdict follows the rows: pass only when every row passed, otherwise the worst row.
+    verdicts = {entry["verdict"] for entry in rows.values()}
+    expected = "fail" if "fail" in verdicts else "blocked" if "blocked" in verdicts else "pass"
+    if value["verdict"] != expected:
         raise Refused("temporal_verdict")
 
 
-def validate_resources(value, run_id, candidate_sha, run_start, run_end, journal_down, outage_component="cognee"):
-    """Bind every sample to this run and time window; gaps over 10 s only for a journaled outage."""
+def validate_resources(value, run_id, candidate_sha, window, lifecycle, limits, marks, outages):
+    """BR-24 (Owner D-6). `window` is control's measurement window, from before startup to after
+    teardown. `lifecycle` maps every expected component to the intervals in which control expects it
+    running. Samples must cover the whole window without a gap, every sample must list every expected
+    component, a component expected running must be present with its identity and metrics, and the
+    summary (peaks, limits, margins, marks, outages) must equal what the samples and control say."""
     keys = {"version", "runId", "candidateSha", "intervalS", "startedAt", "endedAt", "samples", "peaks", "limits",
             "margins", "marks", "down"}
     _bound(value, run_id, candidate_sha, keys)
     samples = value["samples"]
     if type(samples) is not list or not samples or value["intervalS"] != sampler.INTERVAL_S:
         raise Refused("resources_samples")
-    previous = None
+    start, end = window
+    previous_mono = None
+    covered = []
     for item in samples:
         if type(item) is not dict or item.get("runId") != run_id or item.get("candidateSha") != candidate_sha:
             raise Refused("resources_other_run")
-        if not run_start <= item["at"] <= run_end:
+        if item.get("foreign"):
+            raise Refused("resources_foreign_container")
+        if not start - sampler.INTERVAL_S <= item["at"] <= end + sampler.INTERVAL_S:
             raise Refused("resources_outside_run_window")
-        if previous is not None:
-            if item["mono"] <= previous["mono"]:
-                raise Refused("resources_clock")
-            if item["at"] - previous["at"] > sampler.MAX_GAP_S:
-                raise Refused("resources_gap")
-        previous = item
+        if previous_mono is not None and item["mono"] <= previous_mono:
+            raise Refused("resources_clock")
+        previous_mono = item["mono"]
+        if "error" in item:
+            continue  # a failed read is not coverage
+        if set(item["containers"]) != set(lifecycle):
+            raise Refused("resources_inventory")
         for name, entry in item["containers"].items():
-            if entry.get("oomKilled"):
-                raise Refused("resources_oom")
-            if not entry.get("running"):
-                # Only the controlled component may be down, and only inside a journaled interval.
-                if name != outage_component or not any(start <= item["at"] <= end for start, end in journal_down):
-                    raise Refused("resources_unjournaled_down")
-    if value["startedAt"] != samples[0]["at"] or value["endedAt"] != samples[-1]["at"]:
-        raise Refused("resources_window_summary")
-    if value["down"] != [list(interval) for interval in journal_down]:
-        raise Refused("resources_down_mismatch")
+            expected = any(begin <= item["at"] <= finish for begin, finish in lifecycle[name])
+            if entry.get("present"):
+                if entry.get("project") != run_id or not re.fullmatch(r"[a-f0-9]{64}", str(entry.get("id"))):
+                    raise Refused("resources_foreign_container")
+                if entry.get("oomKilled"):
+                    raise Refused("resources_oom")
+            if expected:
+                if not (entry.get("present") and entry.get("running")
+                        and all(_number(entry.get(metric)) for metric in ("cpuPct", "memBytes", "memLimit"))):
+                    raise Refused("resources_component_missing")
+        covered.append(item)
+    if not covered or covered[0]["at"] > start + sampler.INTERVAL_S or covered[-1]["at"] < end - sampler.INTERVAL_S:
+        raise Refused("resources_window_coverage")
+    for before, after in zip(covered, covered[1:]):
+        if after["at"] - before["at"] > sampler.MAX_GAP_S:
+            raise Refused("resources_gap")
+    peaks = sampler.summarize(covered)
+    margins = {name: limits[name] - peak["memBytes"] for name, peak in peaks.items() if name in limits}
+    if (value["startedAt"], value["endedAt"]) != (samples[0]["at"], samples[-1]["at"]) or value["peaks"] != peaks \
+            or value["limits"] != limits or value["margins"] != margins or value["marks"] != marks \
+            or value["down"] != [list(item) for item in outages]:
+        raise Refused("resources_summary")
 
 
 def validate_v2(policy_path, *_):

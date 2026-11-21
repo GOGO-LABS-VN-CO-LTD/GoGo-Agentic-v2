@@ -90,6 +90,8 @@ class Channel:
         self.previous = digest({"runId": run_id, "candidateSha": candidate_sha, "protocol": PROTOCOL_VERSION})
         self.count = 0
         self.closed = False
+        # The active row and its window are set by control from its own row markers, never by the suite.
+        self.active = None
 
     def _append(self, record):
         record = {**record, "prev": self.previous}
@@ -98,9 +100,25 @@ class Channel:
         with self.journal.open("a") as output:
             output.write(json.dumps({**record, "digest": self.previous}, sort_keys=True, separators=(",", ":")) + "\n")
 
+    def open_row(self, row):
+        """Control opens a row window. Only one row is active at a time."""
+        if self.closed or self.active is not None or not re.fullmatch(r"BR-\d{2}", row):
+            raise Refused("row_window_invalid")
+        self.active = row
+        self._append({"type": "row", "row": row, "phase": "open", "atNs": self.clock(), "at": self.wall()})
+
+    def close_row(self, row):
+        if self.active != row:
+            raise Refused("row_window_invalid")
+        self.active = None
+        self._append({"type": "row", "row": row, "phase": "close", "atNs": self.clock(), "at": self.wall()})
+
     def _check(self, request):
         if request["seq"] != self.last_seq + 1:
             raise Refused("sequence_gap_or_replay")
+        # The suite's row label must match the row control has open right now.
+        if request["row"] != self.active:
+            raise Refused("row_not_active")
         schedule = SCHEDULE.get(request["row"])
         if schedule is None:
             raise Refused("row_has_no_operations")
@@ -159,18 +177,29 @@ class Channel:
         return self.previous
 
 
-def verify_journal(text, run_id, candidate_sha):
-    """Check chain, sequence order, closed record shapes and the terminal seal of control-ops.jsonl."""
+def required_operations(row):
+    """The operations a row must complete, in order, with each repeated to its quota."""
+    return [name for name, quota in SCHEDULE[row] for _ in range(quota)]
+
+
+def verify_journal(text, run_id, candidate_sha, expected_rows):
+    """Check control-ops.jsonl. Chain, record shape and the terminal seal are integrity: a break
+    raises. Against the row plan, every expected row must have opened and closed, and inside its
+    window must have completed exactly its scheduled operations; every op must carry the digest of
+    its own request. Plan problems are returned, so a failed run's journal stays readable."""
     previous = digest({"runId": run_id, "candidateSha": candidate_sha, "protocol": PROTOCOL_VERSION})
     lines = text.splitlines()
     if not lines:
         raise Refused("journal_empty")
-    last_seq, ops = 0, 0
     shapes = {
         "op": {"type", "seq", "row", "op", "status", "code", "startNs", "endNs", "at", "requestDigest", "prev", "digest"},
         "refused": {"type", "seq", "row", "op", "code", "startNs", "endNs", "at", "requestDigest", "prev", "digest"},
+        "row": {"type", "row", "phase", "atNs", "at", "prev", "digest"},
         "terminal": {"type", "count", "lastSeq", "at", "runId", "candidateSha", "prev", "digest"},
     }
+    last_seq, active, problems = 0, None, []
+    done = {}
+    windows = {}
     for index, line in enumerate(lines):
         try:
             record = json.loads(line)
@@ -190,14 +219,43 @@ def verify_journal(text, run_id, candidate_sha):
             continue
         if terminal:
             raise Refused("journal_not_sealed")
-        if record["type"] == "op":
-            if record["seq"] != last_seq + 1 or record["status"] not in ("done", "refused", "failed"):
-                raise Refused("journal_sequence")
-            if not 0 <= record["startNs"] <= record["endNs"]:
-                raise Refused("journal_clock")
-            last_seq = record["seq"]
-            ops += 1
-    return {"ops": ops, "lastSeq": last_seq, "terminalDigest": previous}
+        if record["type"] == "row":
+            if record["phase"] == "open" and active is None:
+                active = record["row"]
+                windows[active] = windows.get(active, 0) + 1
+            elif record["phase"] == "close" and active == record["row"]:
+                active = None
+            else:
+                problems.append(f"row_window_out_of_order:{record['row']}")
+            continue
+        if record["type"] == "refused":
+            problems.append(f"request_refused:{record['code']}")
+            continue
+        if record["seq"] != last_seq + 1 or record["status"] not in ("done", "refused", "failed"):
+            raise Refused("journal_sequence")
+        if not 0 <= record["startNs"] <= record["endNs"]:
+            raise Refused("journal_clock")
+        last_seq = record["seq"]
+        expected_digest = digest({"v": PROTOCOL_VERSION, "seq": record["seq"], "row": record["row"], "op": record["op"]})
+        if record["requestDigest"] != expected_digest:
+            problems.append(f"request_digest_mismatch:{record['seq']}")
+        if record["row"] != active:
+            problems.append(f"op_outside_row_window:{record['seq']}")
+        if record["status"] != "done":
+            problems.append(f"op_{record['status']}:{record['row']}:{record['op']}:{record['code']}")
+            continue
+        done.setdefault(record["row"], []).append(record["op"])
+    if active is not None:
+        problems.append(f"row_not_closed:{active}")
+    for row in sorted(set(done) | set(windows) | set(expected_rows)):
+        if row not in expected_rows:
+            problems.append(f"unexpected_row:{row}")
+        elif windows.get(row) != 1:
+            problems.append(f"row_window_count:{row}:{windows.get(row, 0)}")
+        elif done.get(row, []) != required_operations(row):
+            problems.append(f"row_operations_mismatch:{row}")
+    return {"valid": not problems, "problems": problems, "ops": sum(map(len, done.values())), "lastSeq": last_seq,
+            "terminalDigest": previous}
 
 
 if __name__ == "__main__":

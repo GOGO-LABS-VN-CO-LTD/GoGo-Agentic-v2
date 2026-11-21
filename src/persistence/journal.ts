@@ -22,7 +22,7 @@ export const genesis: Readonly<JournalHead> = Object.freeze({ sequence: 0, hash:
 
 export interface DenialJournal extends DenialAuthority {
   read(): Promise<{ entries: Entry[]; head: JournalHead }>;
-  append(denial: Denial): Promise<Entry>;
+  append(denial: Denial, expected?: JournalHead): Promise<Entry>;
 }
 
 export class FileDenialJournal implements DenialJournal {
@@ -102,7 +102,7 @@ export class FileDenialJournal implements DenialJournal {
 
   async head(): Promise<JournalHead> { return (await this.read()).head; }
 
-  async append(input: Denial): Promise<Entry> {
+  async append(input: Denial, expected?: JournalHead): Promise<Entry> {
     const denial = DenialSchema.parse(input);
     const lock = join(this.directory, 'writer.lock');
     const handle = await open(lock, 'wx', 0o600);
@@ -110,6 +110,13 @@ export class FileDenialJournal implements DenialJournal {
       const { entries, head, witness } = await this.#readVerified();
       const previous = entries.find(entry => entry.denial.commandId === denial.commandId);
       if (previous && canonicalDigest(previous.denial) !== canonicalDigest(denial)) return deny('denial_command_conflict');
+      if (expected) {
+        const prefix = expected.sequence === 0 ? genesis.hash : entries[expected.sequence - 1]?.hash;
+        if (prefix !== expected.hash || (previous ? previous.sequence !== head.sequence
+          || head.sequence < expected.sequence || head.sequence > expected.sequence + 1 : head.sequence !== expected.sequence)) {
+          return deny('recovery_required');
+        }
+      }
       if (head.sequence !== witness.sequence) {
         // The only recoverable unwitnessed tail is this same pending command.
         if (previous?.sequence !== head.sequence || head.sequence !== witness.sequence + 1) {
@@ -200,12 +207,14 @@ export class Recovery {
     });
   }
 
-  async apply(input: Denial): Promise<void> {
+  async apply(input: Denial, authorize?: (sql: Sql, head: JournalHead) => Promise<void>): Promise<void> {
     const denial = DenialSchema.parse(input);
     await this.#exclusive(async client => {
       const pending = await transaction(client, async sql => {
         const current = await gate(sql);
         if (current.restore_required) return deny('recovery_required');
+        if (current.pending?.commandId === denial.commandId
+            && canonicalDigest(current.pending) !== canonicalDigest(denial)) return deny('denial_command_conflict');
         if (current.is_open) {
           const { head, entries } = await transactionIO(() => this.journal.read());
           if (current.pending || current.watermark !== head.sequence || current.head !== head.hash) {
@@ -214,16 +223,20 @@ export class Recovery {
           const previous = entries.find(entry => entry.denial.commandId === denial.commandId);
           if (previous) {
             if (canonicalDigest(previous.denial) !== canonicalDigest(denial)) return deny('denial_command_conflict');
-            return false;
+            return null;
           }
-        } else if (!current.pending || canonicalDigest(current.pending) !== canonicalDigest(denial)) {
-          return deny('recovery_required');
+          await authorize?.(sql, head);
+          await sql.query('UPDATE v2.recovery_gate SET is_open=false, pending=$1 WHERE singleton', [denial]);
+        } else {
+          if (!current.pending || canonicalDigest(current.pending) !== canonicalDigest(denial)) return deny('recovery_required');
+          if (authorize && (await sql.query('SELECT v2.has_pending_revocation_receipt() AS authorized')).rows[0]?.authorized !== true) {
+            return deny('recovery_required');
+          }
         }
-        await sql.query('UPDATE v2.recovery_gate SET is_open=false, pending=$1 WHERE singleton', [denial]);
-        return true;
+        return { sequence: current.watermark, hash: current.head };
       });
       if (!pending) return;
-      await this.journal.append(denial);
+      await this.journal.append(denial, pending);
       await this.#reopen(client, await this.#replay(client), false);
     });
   }

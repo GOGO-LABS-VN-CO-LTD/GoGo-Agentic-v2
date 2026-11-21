@@ -99,20 +99,53 @@ export function scopeParts(input: Scope): [string, string, string, string] {
 
 export function scopeKey(scope: Scope): string { return scopeParts(scope).join('|'); }
 
+type RollbackAction = { error: unknown; afterRollback?: () => Promise<void> };
+const activeTransactions = new WeakMap<Sql, { rollback?: RollbackAction }>();
+const releasedActions = new WeakMap<Connection, (() => Promise<void>)[]>();
+
+export function requireTransaction(sql: Sql): void {
+  if (!activeTransactions.has(sql)) deny('policy_transaction_required');
+}
+
+// A denial must survive the rollback, even when the caller catches it inside the transaction.
+export function rollbackWith(sql: Sql, error: unknown, afterRollback?: () => Promise<void>): never {
+  const state = activeTransactions.get(sql);
+  if (!state) return deny('policy_transaction_required');
+  state.rollback ??= { error, ...(afterRollback && { afterRollback }) };
+  throw state.rollback.error;
+}
+
 export async function transaction<T>(client: Connection, work: (sql: Sql) => Promise<T>): Promise<T> {
   await client.query('BEGIN');
+  const sql: Sql = {
+    ...(client.failure && { failure: client.failure }),
+    query: (statement, parameters) => client.query(statement, parameters),
+  };
+  const state: { rollback?: RollbackAction } = {};
+  activeTransactions.set(sql, state);
   try {
-    const result = await work(client);
+    const result = await work(sql);
+    if (state.rollback) throw state.rollback.error;
     await client.query('COMMIT');
     return result;
   } catch (error) {
     await client.query('ROLLBACK').catch(() => undefined);
+    if (state.rollback?.afterRollback) {
+      const actions = releasedActions.get(client);
+      if (actions) actions.push(state.rollback.afterRollback);
+      else await state.rollback.afterRollback();
+    }
     throw error;
+  } finally {
+    activeTransactions.delete(sql);
+    tenantBindings.delete(sql);
   }
 }
 
 export async function withConnection<T>(pool: ConnectionPool, work: (client: Connection) => Promise<T>): Promise<T> {
   const client = await pool.connect();
+  const actions: (() => Promise<void>)[] = [];
+  releasedActions.set(client, actions);
   let destroy = true;
   try {
     const operation = work(client);
@@ -120,7 +153,9 @@ export async function withConnection<T>(pool: ConnectionPool, work: (client: Con
     destroy = false;
     return result;
   } finally {
+    releasedActions.delete(client);
     client.release(destroy);
+    for (const action of actions) await action();
   }
 }
 
@@ -159,6 +194,12 @@ export type DeploymentPolicy = { environmentId: string; rolePolicy: RolePolicy }
 type BrokerRequest = { purpose: string; action: 'read' | 'export'; order?: { lineage: string; sequence: number; token: string } };
 
 type DeploymentBinding = { environmentId: string; policyDigest: string };
+const tenantBindings = new WeakMap<Sql, { context: TenantContext; request: BrokerRequest; head: JournalHead;
+  deployment: DeploymentBinding | undefined }>();
+
+export function tenantBinding(sql: Sql) {
+  return tenantBindings.get(sql);
+}
 
 // Call only in a transaction. Mutators bind here and take their own exclusive gate lock in SQL.
 export async function bindTenantSettings(sql: Sql, context: TenantContext, request: BrokerRequest,
@@ -184,6 +225,7 @@ export async function bindTenantSettings(sql: Sql, context: TenantContext, reque
     await sql.query(`SELECT set_config('v2.order_lineage', $1, true), set_config('v2.order_sequence', $2, true),
       set_config('v2.order_token', $3, true)`, [lineage, String(sequence), token]);
   }
+  tenantBindings.set(sql, { context, request: { ...request }, head, deployment });
 }
 
 export class ConnectionBroker {
@@ -212,21 +254,21 @@ export class ConnectionBroker {
   }
 }
 
-export const migrations = ['0001_identity.sql', '0002_brain.sql', '0003_control.sql', '0005_effect_fences.sql',
+const migrationsThroughS2 = ['0001_identity.sql', '0002_brain.sql', '0003_control.sql', '0005_effect_fences.sql',
   '0006_effect_start.sql', '0007_workflow.sql', '0008_reasoning.sql', '0009_context.sql', '0010_reasoning_fences.sql',
   '0011_reasoning_recovery.sql', '0012_launcher_failure.sql', '0013_workflow_retry.sql', '0014_exhausted_reasoning_claim.sql', '0015_goal_recovery.sql',
   '0016_candidate_bytes.sql', '0017_plan_critique.sql', '0018_planning_benchmark.sql', '0019_owner_review.sql',
   '0020_replan.sql', '0021_owner_review_repair.sql', '0022_critique_authority.sql', '0023_verified_reviews.sql',
   '0024_critique_attest.sql', '0025_critique_attest_binding.sql', '0026_policy.sql'] as const;
-export const recovery014Migrations = [...migrations, '0027_policy_recovery.sql'] as const;
+export const migrations = [...migrationsThroughS2, '0028_policy_facts.sql'] as const;
+export const recovery014Migrations = [...migrationsThroughS2, '0027_policy_recovery.sql'] as const;
 
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys, release?: 'recovery/014'): Promise<void> {
   // SQL files are a deployment artifact next to src or two directories above the emitted module.
   const directory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';
-  const registered = release === 'recovery/014' ? recovery014Migrations : migrations;
-  const scripts = await Promise.all(registered.map(async name => ({
-    name, sql: await readFile(new URL(directory + name, import.meta.url), 'utf8'),
-  })));
+  const registered = release === 'recovery/014' ? [...migrations, '0027_policy_recovery.sql'] : migrations;
+  const sources = new Map(await Promise.all(registered.map(async name =>
+    [name, await readFile(new URL(directory + name, import.meta.url), 'utf8')] as const)));
   await withConnection(pool, client => transaction(client, async sql => {
     await sql.query('SET LOCAL ROLE v2_owner');
     await sql.query("SELECT pg_advisory_xact_lock(171, 1)");
@@ -234,21 +276,28 @@ export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMig
       ordinal integer PRIMARY KEY, name text NOT NULL UNIQUE, digest text NOT NULL
     )`);
     const history = await sql.query('SELECT ordinal, name, digest FROM public.v2_migration_history ORDER BY ordinal');
-    if (history.rows.length > scripts.length) return deny('unknown_migration_history');
-    for (const [index, script] of scripts.entries()) {
-      const checksum = sha256(script.sql);
+    if (release !== 'recovery/014' && history.rows.some(row => row.name === '0027_policy_recovery.sql')) {
+      return deny('unknown_migration_history');
+    }
+    const names = release === 'recovery/014' && !history.rows.some(row => row.name === '0028_policy_facts.sql')
+      ? recovery014Migrations : registered;
+    if (history.rows.length > names.length) return deny('unknown_migration_history');
+    for (const [index, name] of names.entries()) {
+      const source = sources.get(name);
+      if (source === undefined) return deny('unknown_migration_history');
+      const checksum = sha256(source);
       const previous = history.rows[index];
       if (previous) {
-        if (previous.ordinal !== index + 1 || previous.name !== script.name || previous.digest !== checksum) {
+        if (previous.ordinal !== index + 1 || previous.name !== name || previous.digest !== checksum) {
           return deny('migration_history_mismatch');
         }
       } else {
-        await sql.query(script.sql);
-        if (script.name === '0011_reasoning_recovery.sql') {
+        await sql.query(source);
+        if (name === '0011_reasoning_recovery.sql') {
           const { migrateReasoningContent } = await import('../reasoning/migrate.ts');
           await migrateReasoningContent(sql, reasoningKeys);
         }
-        await sql.query('INSERT INTO public.v2_migration_history VALUES ($1, $2, $3)', [index + 1, script.name, checksum]);
+        await sql.query('INSERT INTO public.v2_migration_history VALUES ($1, $2, $3)', [index + 1, name, checksum]);
       }
     }
   }));

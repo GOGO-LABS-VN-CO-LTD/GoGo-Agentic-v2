@@ -35,11 +35,13 @@ Before applying `0026_policy.sql`, check three prerequisites. Each one otherwise
 
 - The cluster role `v2_runtime_admin` must exist. `0026` grants to it, and the migration aborts without it.
 - Every membership that will delegate a grant, issue a root grant, bind an identity or revoke a grant needs the purpose `access-control`. The mutators and `v2.revoke_authorized` refuse callers without it.
-- The worker principal that admits plans must have the role `service` on the `worker` channel. The admission guard and `Commands` refuse any other role with `admission_worker_required`.
+- The worker principal that admits plans must have the role `service` on the `worker` channel. The admission guard and `Commands` refuse any other role with `admission_worker_required`. The admitting service principal must also hold live read grants for the plan's critique evidence so it can re-read that evidence during admission.
 
 Apply `0026_policy.sql` with the normal migration list. As `v2_provision`, insert the singleton `v2.deployment` row with the configured environment ID and `rolePolicyDigest` for the release's role policy. Build each `ConnectionBroker` with that environment ID and role policy before starting traffic. Tenant RLS returns no rows while the deployment row is missing or the broker environment or digest differs. Provisioning updates to the deployment row serialize with grant and identity mutations through the recovery gate.
 
 Build `recovery/014` from the S2 revision with `migrate(pool, reasoningKeys, 'recovery/014')`. This appends `0027_policy_recovery.sql`, which revokes execution of delegation, root-grant issuance and identity binding. The environment and digest fences, admission guard, deferred receipt linkage and revocation path remain active. If a later build seeded another policy digest, restore the S2 digest through bootstrap provisioning and record the change before starting the recovery release. Restart with the same recovery list to verify migration history. Once `0027` has been applied, use this recovery build or a later build that includes the same migration and checksum.
+
+S3 adds `0028_policy_facts.sql` for scoped authority reads and verification of the pending revocation receipt. For a database that has applied `0028`, use the S3 recovery executable with the same `recovery/014` option. It verifies the S3 history and appends the same `0027` at the next ordinal.
 
 ## Service boundaries and signals
 

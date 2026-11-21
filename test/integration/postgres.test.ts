@@ -37,6 +37,8 @@ import { OwnerReview, gogoGoal, telegramReview } from '../../src/planning/review
 import { ArtifactEncryption, BrainQueries, readArtifact } from '../../src/persistence/brain.ts';
 import { FileDenialJournal, Recovery } from '../../src/persistence/journal.ts';
 import type { Denial } from '../../src/persistence/journal.ts';
+import { PolicyAdmin, PolicyDenied, PrincipalBroker } from '../../src/persistence/policy.ts';
+import { policyPool, policyServiceCases } from './policy-services.ts';
 import { Effects } from '../../src/persistence/effects.ts';
 import { critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
 import { critiqueEntryKey, critiqueEvidenceReader, PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
@@ -937,6 +939,37 @@ void test('PostgreSQL + pgvector persistence and restore', {
     }
   });
 
+  await t.test('V2-014 S3 policy services', async t2 => {
+    const name = 'v2_policy_services';
+    await inspect(host, sql => sql.query('CREATE DATABASE v2_policy_services'));
+    const [db, application, mutation, recover] = [pool(name), pool(name, 'app'), pool(name, 'runtime_admin'), pool(name, 'recovery')];
+    try {
+      const ledger = join(temporary, 'policy-services');
+      const entries = join(ledger, 'entries');
+      await mkdir(entries, { recursive: true, mode: 0o700 });
+      const journal = new FileDenialJournal(entries, join(ledger, 'head.json'), randomBytes(32));
+      await journal.initialize();
+      await inspect(db, sql => sql.query(`GRANT CREATE ON DATABASE v2_policy_services TO v2_owner;
+        GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+      await migrate(db);
+      await seedDeployment(db);
+      await seed(db);
+      await policyServiceCases(t2, {
+        db, app: application, mutation, recoveryPool: recover, journal, personalOwner: contexts.personal,
+        async seedGoal() {
+          const path = { scope: gogo, goalId: 's3-receipt-goal' };
+          const label = 's3-seed-goal';
+          await new Commands(fixtureBroker(application, journal)).execute(contexts.gogo, {
+            ...commandFields(label, 0), path, kind: 'create_goal', goal: { ...goal, path },
+          });
+        },
+      });
+    } finally {
+      await Promise.all([close(recover), close(mutation), close(application), close(db)]);
+      await inspect(host, sql => sql.query('DROP DATABASE v2_policy_services'));
+    }
+  });
+
   await t.test('I-RB-1 forward upgrade from 0025 and recovery/014 preserve data and the admission guard', async t2 => {
     const dbName = 'v2_policy_upgrade';
     await inspect(host, sql => sql.query('CREATE DATABASE v2_policy_upgrade'));
@@ -956,7 +989,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
         await sql.query('SET LOCAL ROLE v2_owner');
         await sql.query(`CREATE TABLE public.v2_migration_history
           (ordinal integer PRIMARY KEY, name text NOT NULL UNIQUE, digest text NOT NULL)`);
-        for (const [index, name] of migrations.slice(0, -1).entries()) {
+        for (const [index, name] of migrations.slice(0, migrations.indexOf('0026_policy.sql')).entries()) {
           const source = await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8');
           await sql.query(source);
           if (name === '0011_reasoning_recovery.sql') await migrateReasoningContent(sql);
@@ -1167,6 +1200,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
       await t2.test('I-DLG-3 delegation serializes revocation, membership and deployment changes', async () => {
         const grantee = await membership(gogo, 'policy-delegator', 'employee');
+        const principalBroker = new PrincipalBroker(application, denialJournal, fixtureDeployment, () =>
+          assert.fail('the fixture contexts are already authenticated'));
+        const policyAdmin = (mutations = mutation, recovery = policyRecovery) =>
+          new PolicyAdmin(principalBroker, mutations, recovery);
         const childGrant = (label: string, parent: Grant): Extract<Grant, { kind: 'delegated' }> => ({
           ...direct(label, grantee, contexts.admission, parent.capability), kind: 'delegated',
           parent: { grantId: parent.grantId, revision: parent.revision, revokeEpoch: parent.revokeEpoch },
@@ -1180,26 +1217,21 @@ void test('PostgreSQL + pgvector persistence and restore', {
           await provision(db, sql => storeGrant(sql, parent, contexts.gogo));
           return parent;
         };
-        const callDelegate = (label: string, child: Grant, head = genesisHead) =>
-          mutationTx(grantee, sql => sql.query(delegate, mutationArgs(child, label, head)), head);
-        const assertDenied = async (label: string, head: typeof genesisHead) => {
-          // Product evidence, read from the database: the refused mutator committed nothing, not even a receipt.
-          assert.deepEqual(await mutationState(label), { grants: 0, epochs: 0, allows: 0, denies: 0 });
-          // Fixture step standing in for S3 PolicyAdmin: the runtime role can still append the denial afterwards.
-          // This count proves the denial path is writable, not that the product wrote it (Fable S2 F-08).
-          await mutationTx(grantee, sql => sql.query('SELECT v2.record_policy_denial($1,$2,$3)',
-            [receipt(label), 'grant.delegate', 'policy_mutation_not_authorized']), head);
+        const callDelegate = (label: string, child: Extract<Grant, { kind: 'delegated' }>) =>
+          policyAdmin().delegate(grantee, child, label);
+        const assertDenied = async (label: string) => {
           assert.deepEqual(await mutationState(label), { grants: 0, epochs: 0, allows: 0, denies: 1 });
         };
-        const revokeParent = (parent: Grant) => policyRecovery.apply({ commandId: parent.grantId + '-revoke',
-          kind: 'revoke_grant', scope: gogo, targetId: parent.grantId });
+        const revokeParent = (parent: Grant, recovery = policyRecovery) => policyAdmin(mutation, recovery).revoke(contexts.gogo, {
+          grant: { grantId: parent.grantId, revision: parent.revision, revokeEpoch: parent.revokeEpoch },
+          resource: parent.capability.resource,
+        }, parent.grantId + '-revoke');
         const starting = 'dlg-before-revoke';
         const parent = await parentFor(starting);
         const child = childGrant(starting, parent);
         await callDelegate(starting, child);
         assert.deepEqual(await mutationState(starting), { grants: 1, epochs: 1, allows: 1, denies: 0 });
         await revokeParent(parent);
-        const head = await denialJournal.head();
         await withConnection(db, async sql => assert.equal((await sql.query(`SELECT v2.live_grant($1,$2,$3,$4,$5,$6,$1,
           'brain','brain','read','knowledge') AS live`, [scopeKey(gogo), child.grantId, child.revision, child.revokeEpoch,
           child.grantee.actorId, child.grantee.principalId])).rows[0]?.live, false));
@@ -1207,12 +1239,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
         const revoked = 'dlg-after-revoke';
         const revokedParent = await parentFor(revoked);
         const revokedChild = childGrant(revoked, revokedParent);
-        const beforeRevoke = () => callDelegate(revoked, revokedChild, head);
+        const beforeRevoke = () => callDelegate(revoked, revokedChild);
         await revokeParent(revokedParent);
-        await assert.rejects(beforeRevoke(), /policy_mutation_not_authorized/);
-        const current = await denialJournal.head();
-        await assert.rejects(callDelegate(revoked, revokedChild, current), /delegation_not_attenuated/);
-        await assertDenied(revoked, head);
+        await assert.rejects(beforeRevoke(), PolicyDenied);
+        await assertDenied(revoked);
 
         const deploymentFirst = 'dlg-deployment-first';
         const deploymentParent = await parentFor(deploymentFirst);
@@ -1229,7 +1259,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
             assert.fail('policy change did not wait for the recovery gate');
           });
         }
-        async function assertDelegationWaits(label: string, child: Grant, head: typeof genesisHead,
+        async function assertDelegationWaits(label: string, child: Extract<Grant, { kind: 'delegated' }>,
           changePolicy: (hold: (sql: Sql) => Promise<void>) => Promise<void>) {
           let changerPid: unknown;
           const change = pauseCallback(pause => changePolicy(async sql => {
@@ -1241,12 +1271,15 @@ void test('PostgreSQL + pgvector persistence and restore', {
             await within(change.pending, 'policy writer did not take the gate');
             const begun = latch();
             let delegatePid: unknown;
-            const blocked = mutationTx(grantee, async sql => {
-              delegatePid = (await sql.query('SELECT pg_backend_pid() AS pid')).rows[0]?.pid;
-              begun.open();
-              await sql.query(delegate, mutationArgs(child, label, head));
-            }, head);
-            denied = assert.rejects(blocked, /policy_mutation_not_authorized/);
+            const observed = policyPool(mutation, async (sql, statement, params) => {
+              if (statement.includes('v2.policy_mutation_fence')) {
+                delegatePid = (await sql.query('SELECT pg_backend_pid() AS pid')).rows[0]?.pid;
+                begun.open();
+              }
+              return sql.query(statement, params);
+            });
+            const blocked = policyAdmin(observed).delegate(grantee, child, label);
+            denied = assert.rejects(blocked, PolicyDenied);
             void denied.catch(() => undefined);
             await within(begun.wait, 'delegation did not start');
             await expectBlocked(delegatePid, changerPid);
@@ -1254,10 +1287,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
             change.resume();
             await Promise.all([change.result, denied]);
           }
-          await assertDenied(label, head);
+          await assertDenied(label);
         }
         try {
-          await assertDelegationWaits(deploymentFirst, deploymentChild, current, hold => provision(changePool, async sql => {
+          await assertDelegationWaits(deploymentFirst, deploymentChild, hold => provision(changePool, async sql => {
             await sql.query('UPDATE v2.deployment SET policy_digest=$1 WHERE singleton', [policyDigest2]);
             await hold(sql);
           }));
@@ -1266,15 +1299,18 @@ void test('PostgreSQL + pgvector persistence and restore', {
           const delegationFirst = 'dlg-exclusive-first';
           const next = childGrant(delegationFirst, deploymentParent);
           let gatePid: unknown;
-          const held = pauseCallback(pause => withConnection(db, client => transaction(client, async sql => {
-            gatePid = (await sql.query('SELECT pg_backend_pid() AS pid')).rows[0]?.pid;
-            await sql.query('SELECT 1 FROM v2.recovery_gate WHERE singleton FOR UPDATE');
-            assert.equal((await sql.query('SELECT policy_digest FROM v2.deployment')).rows[0]?.policy_digest, fixturePolicyDigest);
-            await pause();
-            await sql.query('SET LOCAL ROLE v2_runtime_admin');
-            await bindTenantSettings(sql, grantee, accessControl, current, deploymentBinding);
-            await sql.query(delegate, mutationArgs(next, delegationFirst, current));
-          })));
+          const held = pauseCallback(pause => {
+            const observed = policyPool(mutation, async (sql, statement, params) => {
+              const result = await sql.query(statement, params);
+              if (statement.includes('v2.policy_mutation_fence')) {
+                gatePid = (await sql.query('SELECT pg_backend_pid() AS pid')).rows[0]?.pid;
+                assert.equal(result.rows[0]?.ready, true);
+                await pause();
+              }
+              return result;
+            });
+            return policyAdmin(observed).delegate(grantee, next, delegationFirst);
+          });
           await within(held.pending, 'delegation did not take the gate');
           const writing = latch();
           let changerPid: unknown;
@@ -1300,7 +1336,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
           const blockedRevoke = 'dlg-revoke-while-waiting';
           const parentToRevoke = await parentFor(blockedRevoke);
-          await assertDelegationWaits(blockedRevoke, childGrant(blockedRevoke, parentToRevoke), current, hold => {
+          await assertDelegationWaits(blockedRevoke, childGrant(blockedRevoke, parentToRevoke), hold => {
             const intercepted: ConnectionPool = {
               end: () => Promise.resolve(),
               async connect() {
@@ -1312,20 +1348,17 @@ void test('PostgreSQL + pgvector persistence and restore', {
                 } };
               },
             };
-            return new Recovery(intercepted, denialJournal).apply({ kind: 'revoke_grant', scope: gogo,
-              commandId: blockedRevoke, targetId: parentToRevoke.grantId });
+            return revokeParent(parentToRevoke, new Recovery(intercepted, denialJournal));
           });
 
           const staleMembership = 'dlg-membership-first';
           const membershipParent = await parentFor(staleMembership);
           const membershipChild = childGrant(staleMembership, membershipParent);
-          const latest = await denialJournal.head();
-          await assertDelegationWaits(staleMembership, membershipChild, latest, hold => provision(changePool, async sql => {
+          await assertDelegationWaits(staleMembership, membershipChild, hold => provision(changePool, async sql => {
             await sql.query('UPDATE v2.memberships SET epoch=epoch+1 WHERE scope_id=$1 AND principal_id=$2',
               [scopeKey(gogo), grantee.principal.subject.principalId]);
             await hold(sql);
           }));
-          await assert.rejects(callDelegate(staleMembership, membershipChild, latest), /policy_mutation_not_authorized/);
         } finally {
           await Promise.all([close(changePool), close(observer)]);
         }

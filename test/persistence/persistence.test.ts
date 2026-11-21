@@ -27,9 +27,9 @@ void test('G3 migrations follow the launcher and Goal recovery migrations', asyn
   }
 });
 
-void test('V2-014 recovery is a strict forward-only extension of the normal migrations', async () => {
-  assert.equal(migrations.at(-1), '0026_policy.sql');
-  assert.deepEqual(recovery014Migrations, [...migrations, '0027_policy_recovery.sql']);
+void test('V2-014 preserves the S2 recovery cut when registering S3', async () => {
+  assert.deepEqual(migrations.slice(-2), ['0026_policy.sql', '0028_policy_facts.sql']);
+  assert.deepEqual(recovery014Migrations, [...migrations.slice(0, -1), '0027_policy_recovery.sql']);
   const recovery = await readFile(new URL('../../migrations/0027_policy_recovery.sql', import.meta.url), 'utf8');
   assert.equal(recovery.trim().split(';').filter(Boolean).length, 1);
   assert.match(recovery, /^REVOKE EXECUTE ON FUNCTION[\s\S]*FROM PUBLIC, v2_policy, v2_app, v2_runtime_admin, v2_provision, v2_recovery;\s*$/);

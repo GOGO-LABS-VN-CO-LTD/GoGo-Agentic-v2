@@ -516,12 +516,23 @@ export function createOperationAuthorizer(recheck: (decision: Readonly<PolicyDec
     // An explain binding is a preview: it never authorizes work.
     if ((receiptBinding as PolicyBinding | null)?.kind === 'explain') return deny('operation_not_authorized');
     const decision = decide(context, request, authority, receiptBinding);
+    if (decision.outcome !== 'allow' || decision.operation !== operation
+        || !Number.isSafeInteger(deadline) || deadline <= Date.now()
+        || await recheck(Object.freeze(decision)) !== true) return deny('operation_not_authorized');
+    return authorizeDecision(operation, decision, deadline, work);
+  }
+
+  // The persistence gate has already run its SQL recheck and written the receipt in the work transaction.
+  async function authorizeDecision<Op extends OperationId, T>(
+    operation: Op, decision: Readonly<PolicyDecision>, deadline: number,
+    work: (token: AuthorizedOperation<Op>) => Promise<T>,
+  ): Promise<T> {
     if (decision.outcome !== 'allow' || decision.operation !== operation || !decision.targetDigest || !decision.epoch
+        || !decision.binding || decision.binding.kind === 'explain'
         || !Number.isSafeInteger(deadline) || deadline <= Date.now()) {
       return deny('operation_not_authorized');
     }
     const binding = { operation, targetDigest: decision.targetDigest, epochDigest: canonicalDigest(decision.epoch), deadline };
-    if (await recheck(Object.freeze(decision)) !== true || deadline <= Date.now()) return deny('operation_not_authorized');
     const token: AuthorizedOperation<Op> = {
       [authorizedBrand]: operation,
       toJSON: () => deny('authorized_operation_not_serializable'),
@@ -537,5 +548,5 @@ export function createOperationAuthorizer(recheck: (decision: Readonly<PolicyDec
   }
 
   // Consumers use the inspector of their configured gate so another issuer cannot mint their tokens.
-  return Object.freeze({ authorize, requireAuthorizedOperation });
+  return Object.freeze({ authorize, authorizeDecision, requireAuthorizedOperation });
 }

@@ -45,6 +45,7 @@ import { critiqueEvidenceReader, critiqueState, PostgresCritiqueLedger } from '.
 import type { EvidenceRef } from '../../src/contracts/scope.ts';
 import type { Role } from '../../src/reasoning/routes.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
+import { assertReadmePreflight, branchFact, readinessFact } from './real-node-readme.ts';
 import { approvalPath as path, dependencies, environmentId, fields, goalFor, namespace,
   ownerContext, scanHistory, seedFixture, workerContext } from './temporal-fixture.ts';
 import { withTopology } from './temporal-topology.ts';
@@ -162,11 +163,7 @@ void test('G3 verified author through real providers, critique, Owner approval a
   });
   const commit = git(['rev-parse', 'HEAD^{commit}']).toString().trim();
   const readme = git(['show', `${commit}:README.md`]);
-  const readmeText = readme.toString('utf8');
-  const branchFact = /\bdevelop\b/;
-  const readinessFact = /not (?:yet )?production.ready/i;
-  assert.match(readmeText, branchFact, 'pinned README fixture is missing the integration branch statement');
-  assert.match(readmeText, readinessFact, 'pinned README fixture is missing the production-readiness statement');
+  assertReadmePreflight(readme.toString('utf8'));
   let knownOpenRouterUsd = 0;
   let unknownOpenRouterCharges = 0;
   let openRouterCalls = 0;

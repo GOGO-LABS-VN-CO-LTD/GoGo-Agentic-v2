@@ -29,6 +29,48 @@ SAMPLE_OUTPUTS = {
 BASELINE_NOTE = "baseline without concurrent CI; CI interference not measured by phase a"
 
 
+class ModelCacheTest(unittest.TestCase):
+    mount = "/var/lib/docker/volumes/gogo-brain_models/_data"
+    revision = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
+    tokenizer = "hub/models--BAAI--bge-small-en-v1.5"
+    weights = (
+        "hub/models--fastino--gliner2.5-base-v1/snapshots/gliner/model.safetensors",
+        "hub/models--Qdrant--bge-small-en-v1.5-onnx-Q/snapshots/onnx/model.onnx",
+    )
+    tokenizer_files = (
+        f"{tokenizer}/snapshots/{revision}/tokenizer.json",
+        f"{tokenizer}/snapshots/{revision}/tokenizer_config.json",
+        f"{tokenizer}/refs/main",
+    )
+
+    def check_cache(self, files, ref=None):
+        listing = "\n".join(f"{self.mount}/{file}" for file in files)
+        outputs = {
+            "Model cache volume missing": self.mount,
+            "Cannot inspect local model cache": listing,
+            "Cannot read local BAAI/bge-small-en-v1.5 tokenizer refs/main": ref or self.revision,
+            "Model cache disk usage": "42 /models",
+        }
+        with patch.object(gate, "run", side_effect=lambda _args, label: outputs[label]):
+            return gate.model_cache()
+
+    def test_weights_without_tokenizer_are_blocked(self):
+        with self.assertRaisesRegex(gate.Blocked, "BAAI/bge-small-en-v1.5 tokenizer"):
+            self.check_cache(self.weights)
+
+    def test_each_tokenizer_file_is_required(self):
+        for missing in self.tokenizer_files:
+            with self.subTest(missing=missing), self.assertRaisesRegex(gate.Blocked, Path(missing).name):
+                self.check_cache(self.weights + tuple(file for file in self.tokenizer_files if file != missing))
+
+    def test_tokenizer_ref_must_select_pinned_revision(self):
+        with self.assertRaisesRegex(gate.Blocked, "refs/main"):
+            self.check_cache(self.weights + self.tokenizer_files, ref="0" * 40)
+
+    def test_complete_cache_reports_disk_usage(self):
+        self.assertEqual(self.check_cache(self.weights + self.tokenizer_files), 42 * 1024)
+
+
 class SamplerTest(unittest.TestCase):
     def test_full_container_id_matches_stats(self):
         def probe(args, _label):

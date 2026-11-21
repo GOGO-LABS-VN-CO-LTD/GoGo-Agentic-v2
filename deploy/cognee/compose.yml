@@ -21,6 +21,8 @@ services:
       COGNEE_LOG_FILE: "false"
       HF_HOME: /models
       HF_HUB_OFFLINE: "1"
+      # Cognee only uses HF_HOME/hub for fastembed when it is writable; the cache is mounted read-only.
+      FASTEMBED_CACHE_PATH: /models/hub
       DATASET_QUEUE_MAX_CONCURRENT: "1"
       DATABASE_MAX_LRU_CACHE_SIZE: "2"
       GLINER_INFERENCE_THREADS: "2"

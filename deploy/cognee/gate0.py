@@ -189,6 +189,19 @@ def model_cache():
     }.items():
         if not re.search(pattern, models):
             raise Blocked(f"Local {model} model weights missing")
+
+    # FastEmbed uses the BAAI tokenizer separately from the Qdrant ONNX weights.
+    revision = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
+    tokenizer = "BAAI/bge-small-en-v1.5 tokenizer"
+    cache = f"{mount}/hub/models--BAAI--bge-small-en-v1.5"
+    files = set(models.splitlines())
+    for path in (f"snapshots/{revision}/tokenizer.json",
+                 f"snapshots/{revision}/tokenizer_config.json", "refs/main"):
+        if f"{cache}/{path}" not in files:
+            raise Blocked(f"Local {tokenizer} missing {path}")
+    ref = run(GUEST + [f"cat {cache}/refs/main"], f"Cannot read local {tokenizer} refs/main")
+    if ref != revision:
+        raise Blocked(f"Local {tokenizer} refs/main must point to {revision}")
     return int(run(GUEST + [f"du -sk {mount}"], "Model cache disk usage").split()[0]) * 1024
 
 

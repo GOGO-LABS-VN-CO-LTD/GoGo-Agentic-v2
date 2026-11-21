@@ -94,7 +94,8 @@ export class CogneeClient {
 
   async bootstrap(): Promise<Config> {
     const suffix = randomBytes(16).toString('hex');
-    const email = 'gate0-' + suffix + '@example.invalid';
+    // Owner-designated test principal (2026-11-21); each Gate 0 run starts on a fresh Cognee database.
+    const email = 'namnh@gogo.id.vn';
     const password = randomBytes(32).toString('base64url');
     await this.post('/auth/register', { email, password }, AbortSignal.timeout(5_000));
     const login = record(await this.request('/api/v1/auth/login', 'POST',
@@ -144,7 +145,7 @@ export class CogneeClient {
   async searches(config: unknown, onSuccess: (ms: number) => void): Promise<void> {
     const { token, datasetId } = parseConfig(config);
     const [ids, mode, query] = await this.fields('/search', 'application/json', [
-      ['datasetIds', 'dataset_ids'], ['searchType', 'search_type'], ['queryText', 'query_text'],
+      ['datasetIds', 'dataset_ids'], ['searchType', 'search_type'], ['query', 'queryText', 'query_text'],
     ]);
     if (!ids || !mode || !query) throw new Error('Unsupported search schema');
     for (let i = 0; i < 100; i++) {

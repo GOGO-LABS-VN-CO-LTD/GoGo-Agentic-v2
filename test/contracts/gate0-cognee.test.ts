@@ -82,7 +82,8 @@ void test('Gate 0 upload verifies fixture digests and uses the same principal an
   assert.deepEqual(JSON.parse(cognify.body), { datasetIds: [datasetId], runInBackground: false });
 });
 
-const searchPaths = { '/api/v1/search': schema('application/json', 'dataset_ids', 'search_type', 'query_text') };
+// Field names of the pinned Cognee 1.6.10 OpenAPI (sha256 03806e12…): the query field is `query`.
+const searchPaths = { '/api/v1/search': schema('application/json', 'datasetIds', 'searchType', 'query') };
 
 void test('Gate 0 sends exactly 100 CHUNKS searches with the configured UUID and bearer token', async t => {
   const { client, calls } = fixture(t, searchPaths, () => [200, []]);
@@ -94,7 +95,7 @@ void test('Gate 0 sends exactly 100 CHUNKS searches with the configured UUID and
   for (const call of searches) {
     assert.equal(call.auth, 'Bearer gate0-principal');
     assert.deepEqual(JSON.parse(call.body), {
-      dataset_ids: [datasetId], search_type: 'CHUNKS', query_text: 'What is the latest GoGo decision?',
+      datasetIds: [datasetId], searchType: 'CHUNKS', query: 'What is the latest GoGo decision?',
     });
   }
 });
@@ -126,7 +127,8 @@ void test('Gate 0 bootstrap uses distinct generated credentials and retains only
   const [register, login, create] = calls.filter(call => call.method === 'POST');
   const principal: unknown = JSON.parse(register?.body ?? '{}');
   assert.ok(principal && typeof principal === 'object' && 'email' in principal && 'password' in principal);
-  assert.match(String(principal.email), /^gate0-[a-f0-9]+@example\.invalid$/);
+  // Cognee's EmailStr rejects special-use names such as .invalid; the Owner designated this address.
+  assert.equal(principal.email, 'namnh@gogo.id.vn');
   const form = new URLSearchParams(login?.body);
   assert.equal(form.get('username'), principal.email);
   assert.equal(form.get('password'), principal.password);
@@ -166,7 +168,16 @@ void test('Gate 0 CLI saves bootstrap credentials only to a private file and red
   }
 });
 
-void test('Gate 0 sampler and teardown regressions pass without host or Docker access', () => {
+void test('Gate 0 Compose keeps the Cognee model cache offline and read-only', () => {
+  const compose = readFileSync(new URL('../../deploy/cognee/compose.yml', import.meta.url), 'utf8');
+  const cognee = compose.match(/^  cognee:\r?\n((?: {4}.*\r?\n)*)/m)?.[1];
+  assert.ok(cognee, 'Cognee service is missing');
+  assert.match(cognee, /^ {6}FASTEMBED_CACHE_PATH: \/models\/hub\r?$/m);
+  assert.match(cognee, /^ {6}HF_HUB_OFFLINE: (?:"1"|'1')\r?$/m);
+  assert.match(cognee, /^ {6}- models:\/models:ro\r?$/m);
+});
+
+void test('Gate 0 preflight, sampler and teardown regressions pass without host or Docker access', () => {
   const suite = fileURLToPath(new URL('../../deploy/cognee/gate0_test.py', import.meta.url));
   const result = spawnSync('python3', ['-IB', suite], { encoding: 'utf8' });
   assert.ifError(result.error);

@@ -14,7 +14,8 @@ import { SafeQuestion } from '../context/assessment.ts';
 import { Manifest, provenanceManifest, ScopedEvidence } from '../context/collection.ts';
 import type { Collected, ContextCollector } from '../context/collection.ts';
 import { snapshotFiles } from '../launcher/snapshot.ts';
-import { Commands, deliverNext, goalKey, loadPlan, lockGoal, reasoningTrigger } from '../persistence/commands.ts';
+import { deliverNext, goalKey, loadPlan, lockGoal, reasoningTrigger } from '../persistence/commands.ts';
+import type { Commands } from '../persistence/commands.ts';
 import type { ArtifactEncryption } from '../persistence/brain.ts';
 import type { EffectReadout } from '../persistence/effects.ts';
 import { transactionIO } from '../persistence/postgres.ts';
@@ -26,6 +27,7 @@ import { GRAPH_VERSION, Outcome, Scratch } from './graph.ts';
 import { LaunchFailure } from '../contracts/cli.ts';
 import { CliReceipt, hasTerminalReceipt } from './receipt.ts';
 import { Role, ROUTES } from './routes.ts';
+import type { ReasoningProvider } from './routes.ts';
 
 export const LaunchArguments = z.strictObject({
   role: Role, snapshot: snapshotSpec, input: ScopedEvidence, evidence: z.array(ScopedEvidence).max(63),
@@ -140,7 +142,8 @@ export async function originalOwnerQuestion(sql: Sql, path: GoalPath, control: L
 
 export class ReasoningStore {
   constructor(private readonly db: ConnectionBroker, readonly context: TenantContext, readonly collector: ContextCollector,
-    private readonly encryption: ArtifactEncryption, private readonly keyId: string) {}
+    private readonly encryption: ArtifactEncryption, private readonly keyId: string,
+    private readonly commands: Pick<Commands, 'recordReasoningNotice'>) {}
 
   evidence<T>(path: GoalPath, args: LaunchArguments, stage: 'selection' | 'assembly' | 'export' | 'citation', signal: AbortSignal,
     consume: (evidence: readonly Collected[], signal: AbortSignal) => T | Promise<T>) {
@@ -304,8 +307,8 @@ export class ReasoningStore {
     });
   }
 
-  notice(path: GoalPath, sequence: number, attempt: string, provider: 'codex' | 'claude', code: string, failure?: LaunchFailure, recoveryIncident?: string) {
-    return new Commands(this.db).recordReasoningNotice(this.context, path, { sequence, attempt, provider, code, ...(failure ? { failure } : {}), ...(recoveryIncident ? { recoveryIncident } : {}) });
+  notice(path: GoalPath, sequence: number, attempt: string, provider: ReasoningProvider, code: string, failure?: LaunchFailure, recoveryIncident?: string) {
+    return this.commands.recordReasoningNotice(this.context, path, { sequence, attempt, provider, code, ...(failure ? { failure } : {}), ...(recoveryIncident ? { recoveryIncident } : {}) });
   }
 
   async pendingNoticeGoals(environmentId: string, after: string) {
@@ -319,13 +322,13 @@ export class ReasoningStore {
   }
 
   async deliverNotice(path: GoalPath, send: (event: {
-    eventId: string; path: GoalPath; provider: 'codex' | 'claude'; code: string; attempt: string; failure: LaunchFailure | null;
+    eventId: string; path: GoalPath; provider: ReasoningProvider; code: string; attempt: string; failure: LaunchFailure | null;
   }) => Promise<void>) {
     return deliverNext(this.db, this.context, path, async event => {
       const notice = await this.db.run(this.context, { purpose: 'jobs', action: 'read' }, async sql => {
         const result = await sql.query(`SELECT provider,code,attempt,failure FROM v2.reasoning_notices
           WHERE scope_id=$1 AND goal_id=$2 AND event_id=$3`, [...goalKey(path), event.eventId]);
-        return z.object({ provider: z.enum(['codex','claude']), code: id, attempt: id, failure: LaunchFailure.nullable() }).parse(result.rows[0]);
+        return z.object({ provider: z.enum(['codex','claude','openrouter']), code: id, attempt: id, failure: LaunchFailure.nullable() }).parse(result.rows[0]);
       });
       await send({ ...notice, path, eventId: event.eventId });
     }, 'reasoning-notice');
@@ -582,6 +585,7 @@ export class ReasoningStore {
     const { inputs, manifest, invocation, keyId, digest, decisionDigest } = parsed.data;
     const lineage = canonicalDigest({ inputs, manifest, ...(decisionDigest ? { decisionDigest } : {}) });
     return this.collector.use(context, path, inputs, use, signal, async (evidence, lifetime, sql) => {
+      if (!sql) return deny('reasoning_evidence_changed');
       const current = provenanceManifest(evidence);
       const primary = decisionDigest ? current.slice(0, manifest.length) : current;
       if (canonicalDigest(primary) !== canonicalDigest(manifest)

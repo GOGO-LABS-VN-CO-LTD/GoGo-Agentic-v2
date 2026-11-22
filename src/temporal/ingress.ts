@@ -4,9 +4,12 @@ import type { Client } from '@temporalio/client';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import type { GoalPath, Product } from '../contracts/scope.ts';
-import { id, ProductSchema } from '../contracts/scope.ts';
-import { CommandSchema, goalKey, lockGoal, workflowKey } from '../persistence/commands.ts';
+import { deny, GoalPathSchema, id, ProductSchema } from '../contracts/scope.ts';
+import { CommandSchema, goalKey, readGoalHead, readGoalOwner, workflowKey } from '../persistence/commands.ts';
 import type { Commands } from '../persistence/commands.ts';
+import { goalResource, ingressRequest } from '../persistence/ingress-policy.ts';
+import type { IngressPolicy } from '../persistence/ingress-policy.ts';
+import type { PrincipalBroker } from '../persistence/policy.ts';
 import type { CheckWorkflowDispatch } from '../persistence/effects.ts';
 import { scopeKey } from '../persistence/postgres.ts';
 import type { ConnectionBroker } from '../persistence/postgres.ts';
@@ -59,34 +62,55 @@ const redriveSchema = z.strictObject({ incidentId: z.uuid(), parkGeneration: z.i
 
 export class GoalIngress {
   constructor(private readonly broker: ConnectionBroker, private readonly commands: Commands,
-    private readonly client: Client, private readonly environmentId: string) {
+    private readonly client: Client, private readonly environmentId: string, private readonly policy: IngressPolicy) {
     id.parse(environmentId);
   }
 
   async submit(context: TenantContext, input: unknown) {
     const command = CommandSchema.parse(input);
-    if (command.kind === 'create_goal' && command.goal.environmentId !== this.environmentId) {
-      throw new Error('workflow_environment_mismatch');
-    }
-    if (command.kind !== 'create_goal') await bindGoal(this.broker, context, command.path, this.environmentId);
-    const event = await this.commands.execute(context, command);
+    const event = await this.commands.execute(context, command, this.environmentId);
     return { event, delivery: await this.wake(context, command.path).catch(() => 'pending' as const) };
   }
 
   async redrive(context: TenantContext, path: GoalPath, input: unknown): Promise<void> {
-    requireOperator(context, path.scope);
     const request = redriveSchema.parse(input);
-    const workflowId = opaqueWorkflowId(workflowKey(this.environmentId, path));
-    await this.client.connection.withDeadline(Date.now() + 3_000, () =>
-      this.client.workflow.getHandle(workflowId).signal(REDRIVE_SIGNAL, request));
+    const target = GoalPathSchema.parse(path);
+    // The committed receipt identifies the target and the exact parked generation, including after a lost reply.
+    const correlationId = request.incidentId + '/' + request.parkGeneration;
+    const policyRequest = await ingressRequest(this.policy, context, 'goal.redrive', goalResource(target), 'execution', { correlationId });
+    await this.policy.gate.authorize(context, policyRequest, { kind: 'read' }, async sql => {
+      await readGoalHead(sql, target, this.environmentId);
+    }, { load: async sql => ({ goalOwner: (await readGoalOwner(sql, target)).owner }) });
+
+    const handle = this.client.workflow.getHandle(opaqueWorkflowId(workflowKey(this.environmentId, target)));
+    await this.client.connection.withDeadline(Date.now() + 3_000, async () => {
+      const { recovery } = await handle.query<Snapshot>(STATE_QUERY);
+      if (recovery?.kind === 'Parked' && recovery.action === 'redrive' && !recovery.redriven
+          && recovery.incident?.id === request.incidentId && recovery.parkGeneration === request.parkGeneration) {
+        await handle.signal(REDRIVE_SIGNAL, request);
+      }
+    });
   }
 
   // The CLI host supplies the verified session. Identity and scope never come from argv.
   async operatorCli(context: TenantContext, argv: readonly string[], writeLine: (line: string) => void) {
     const scope = ProductSchema.parse(context.principal.scope);
-    requireOperator(context, scope);
-    if (argv.length === 1 && argv[0] === 'list') {
+    if (context.channel !== 'cli' || (argv.length === 1 && argv[0] === 'list')) {
+      const request = await ingressRequest(this.policy, context, 'scope.read',
+        { kind: 'product', scope, resourceId: scope.productId }, 'planning');
+      await this.policy.gate.authorize(context, request, { kind: 'read' }, () => Promise.resolve(requireOperator(context, scope)),
+        { recheck: () => Promise.resolve(context.channel === 'cli' && context.principal.role === 'owner') });
       for await (const entry of listParkedGoalWorkflows(this.client, this.environmentId, scope)) writeLine(JSON.stringify(entry));
+      return;
+    }
+    if (argv[0] === 'create' && argv.length === 2) {
+      const command = CommandSchema.parse(parseJson(argv[1]));
+      if (command.kind !== 'create_goal') return deny('invalid_goal_cli_command');
+      writeLine(JSON.stringify(await this.submit(context, command)));
+      return;
+    }
+    if (argv[0] === 'status' && argv.length === 2) {
+      writeLine(JSON.stringify(await this.status(context, { scope, goalId: id.parse(argv[1]) })));
       return;
     }
     const [, goalId, incidentId, generation] = z.tuple([z.literal('redrive'), id, z.uuid(), z.string().regex(/^[1-9][0-9]*$/)]).parse(argv);
@@ -94,10 +118,10 @@ export class GoalIngress {
   }
 
   async status(context: TenantContext, path: GoalPath) {
-    requireContext(context, path.scope, context.scopeEpoch);
-    await bindGoal(this.broker, context, path, this.environmentId);
-    return this.broker.run(context, access, async sql => {
-      const head = await lockGoal(sql, path, 'metadata');
+    const target = GoalPathSchema.parse(path);
+    const request = await ingressRequest(this.policy, context, 'goal.read', goalResource(target), 'planning');
+    return this.policy.gate.authorize(context, request, { kind: 'read' }, async sql => {
+      const head = await readGoalHead(sql, target, this.environmentId);
       return {
         phase: head.workflow_phase ?? 'intake', workflowSequence: head.workflow_sequence,
         projectionLag: head.sequence - head.workflow_sequence, planId: head.plan_id,
@@ -141,4 +165,17 @@ export class GoalIngress {
       SET workflow_wake_sequence=GREATEST(workflow_wake_sequence,$3) WHERE scope_id=$1 AND goal_id=$2`, [...goalKey(path), sequence]));
     return status;
   }
+}
+
+function parseJson(value: string | undefined): unknown {
+  if (value === undefined) return deny('invalid_goal_cli_command');
+  return JSON.parse(value) as unknown;
+}
+
+export async function scopedGoalCli<Credential>(ingress: GoalIngress, principals: Pick<PrincipalBroker<Credential>, 'resolve'>,
+  credential: Credential, argv: readonly string[], writeLine: (line: string) => void) {
+  if (argv[0] !== '--scope' || argv.length < 3) return deny('explicit_goal_scope_required');
+  const scope = ProductSchema.parse(parseJson(argv[1]));
+  const context = await principals.resolve(credential, scope);
+  return ingress.operatorCli(context, argv.slice(2), writeLine);
 }

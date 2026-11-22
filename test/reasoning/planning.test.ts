@@ -1,6 +1,7 @@
+import { LegacyContextCollectorFixture as ContextCollector } from '../fixtures/legacy-ingress.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ContextCollector, provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
+import { provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
 import type { DenialReceipt, EvidenceBinding, EvidenceReader, Origin } from '../../src/context/collection.ts';
 import { recordOwnerDecision, requireEffect } from '../../src/contracts/admission.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';

@@ -1,3 +1,4 @@
+import { LegacyReasoningStoreFixture as ReasoningStore, LegacyContextCollectorFixture as ContextCollector } from '../fixtures/legacy-ingress.ts';
 import { z } from 'zod';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -13,7 +14,7 @@ import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { EMPTY_SCRATCH, evaluate, GRAPH_VERSION } from '../../src/reasoning/graph.ts';
 import { hasTerminalReceipt, readCli, settlement } from '../../src/reasoning/receipt.ts';
 import { CLI_ROUTES, ROUTES } from '../../src/reasoning/routes.ts';
-import { ReasoningStore, Checkpoint, checkpointRef, nextScratch, parseTurn } from '../../src/reasoning/store.ts';
+import { Checkpoint, checkpointRef, nextScratch, parseTurn } from '../../src/reasoning/store.ts';
 import { reduce } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
@@ -22,7 +23,6 @@ import { authenticate, effectAuthority, evidence, gogo, productB, planAuthority,
 
 import { ConnectionBroker, scopeKey } from '../../src/persistence/postgres.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
-import { ContextCollector } from '../../src/context/collection.ts';
 import { buildReasoningPrompt } from '../../src/reasoning/prompt.ts';
 
 const scoped = { scope: gogo, brain: 'product-brain', ref: evidence };

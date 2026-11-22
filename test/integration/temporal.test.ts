@@ -1,4 +1,7 @@
-import { ConnectionBroker } from '../../src/persistence/postgres.ts';
+import { LegacyGoalIngressFixture as GoalIngress } from '../fixtures/legacy-ingress.ts';
+import { fixtureBroker } from './pg-fixture.ts';
+import { productBCliCase } from './s4a-ingress.ts';
+import { genesis } from '../../src/persistence/journal.ts';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
 import { provenanceManifest } from '../../src/context/collection.ts';
 import { critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
@@ -28,7 +31,7 @@ import { gogo, evidence, hash, model, planAuthority, productB } from '../contrac
 import { challenger, fixtureAuthor, fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import {
   approvalPath, dependencies, environmentId, fields, fixtureCallback, fixturePlan, goalFor, markers, namespace, scanHistory,
-  ownerContext, pathFor, question, retryScope, seedFixture, workerContext,
+  pathFor, question, retryScope, seedFixture,
 } from './temporal-fixture.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import type { WorkflowNotice } from '../../src/temporal/store.ts';
@@ -101,7 +104,7 @@ void test('Temporal 1.32.2 and PostgreSQL durable Goal lifecycle', {
 }));
 
 async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool: ConnectionPool) {
-  const [{ Client }, { NativeConnection, Runtime, Worker }, { GoalIngress, listParkedGoalWorkflows, workflowDispatchCheck },
+  const [{ Client }, { NativeConnection, Runtime, Worker }, { listParkedGoalWorkflows, workflowDispatchCheck },
     { createGoalWorker, goalWorkerOptions, workflowsPath }] = await Promise.all([
     import('@temporalio/client'), import('@temporalio/worker'), import('../../src/temporal/ingress.ts'),
     import('../../src/temporal/worker.ts'),
@@ -109,7 +112,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
   const timedControlOptions = (config: Parameters<typeof goalWorkerOptions>[0]) =>
     ({ ...goalWorkerOptions(config), workflowsPath: testWorkflowsPath });
   const { admin, app } = topology;
-  await seedFixture(admin);
+  const { ownerContext, workerContext } = await seedFixture(admin);
   const { broker, commands } = dependencies(pool);
   const retryBindings = await seedReasoningScope(admin, retryScope);
   const openCaseWindow = async (st: TestContext, window: string) => {
@@ -141,6 +144,8 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
   }] } });
   let client = makeClient();
   let ingress = new GoalIngress(broker, commands, client, environmentId);
+  await t.test('S4a R-B-POS-1 CLI credential creates and reads in Product B through Temporal',
+    () => productBCliCase(admin, pool, { head: () => Promise.resolve(genesis) }, client));
   const handle = (path: GoalPath) => client.workflow.getHandle(opaqueWorkflowId(workflowKey(environmentId, path)));
   const stateAt = (handle: WorkflowHandle, match: (state: Snapshot) => boolean, description = 'matching workflow state') =>
     eventually(t.signal, description, async () => {
@@ -1103,7 +1108,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
       const requestDigest = canonicalDigest(request);
       const { home, slots, root } = await launcherEnvironment(st);
       const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0), { critique: true });
-      const ledger = new PostgresCritiqueLedger(broker, new ConnectionBroker(admin, { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) }, true));
+      const ledger = new PostgresCritiqueLedger(broker, fixtureBroker(admin, { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) }, true));
       const critic = new PlanCritic(ledger, f.collector, { run: () => assert.fail('expected runtime dispatch'),
         queueAndNotify: () => assert.fail('expected runtime notice') }, () => assert.fail('unexpected closure'));
       const runtime = await f.runtime(launcher, slots, root, { critique: { critic, resolve: (_path, lookup) =>

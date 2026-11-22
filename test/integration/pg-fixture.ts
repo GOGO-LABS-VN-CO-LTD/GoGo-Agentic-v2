@@ -1,7 +1,11 @@
+import { sha256 } from '../../src/contracts/digests.ts';
+import { genesis } from '../../src/persistence/journal.ts';
+import { PrincipalBroker } from '../../src/persistence/policy.ts';
+import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
-import { migrate, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
-import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
+import { ConnectionBroker, migrate, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import type { ConnectionPool, DenialAuthority, Sql } from '../../src/persistence/postgres.ts';
 import { allowsWorkflowDispatch } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import type { CheckWorkflowDispatch } from '../../src/persistence/effects.ts';
@@ -17,15 +21,51 @@ export const CONTAINER_QUOTA = { cpu: 1, memory: 1 } as const;
 
 const inspect = (pool: ConnectionPool, work: (sql: Sql) => Promise<unknown>) => withConnection(pool, work);
 
+export const fixtureDeployment = { environmentId: 'dev-fixture',
+  rolePolicy: RolePolicySchema.parse({ version: 1, policyId: 'role-policy-1', operations: OPERATION_REGISTRY }) };
+export const fixturePolicyDigest = rolePolicyDigest(fixtureDeployment.rolePolicy);
+
+export function fixtureBroker(pool: ConnectionPool, denials: DenialAuthority, assumeAppRole = false) {
+  return new ConnectionBroker(pool, denials, assumeAppRole, fixtureDeployment);
+}
+
+const fixtureJournal = { head: () => Promise.resolve(genesis) };
+
+export async function seedFixtureIdentity(sql: Sql, context: TenantContext) {
+  const { subject, role, scope } = context.principal;
+  await sql.query(`INSERT INTO v2.identity_bindings (channel,external_digest,actor_id,scope_id,principal_id,epoch,active,named_by)
+    VALUES ($1,$2,$3,$4,$5,$6,true,$7) ON CONFLICT DO NOTHING`,
+  [context.channel, sha256(context.telegram?.userId ?? subject.principalId), subject.actorId, scopeKey(scope),
+    subject.principalId, context.scopeEpoch, role === 'admin' ? 'fixture-owner' : null]);
+}
+
+export function resolveFixtureIdentity(pool: ConnectionPool, context: TenantContext, journal: DenialAuthority = fixtureJournal) {
+  const { scope, subject } = context.principal;
+  const broker = new PrincipalBroker(pool, journal, fixtureDeployment, (externalId: string) => Promise.resolve({
+    channel: context.channel, sessionId: context.sessionId, externalId, ...(context.telegram && { telegram: context.telegram }),
+  }), 'productId' in scope ? scope : undefined);
+  return broker.resolve(context.telegram?.userId ?? subject.principalId, scope);
+}
+
+export async function seedDeployment(admin: ConnectionPool) {
+  await provision(admin, async sql => {
+    await sql.query('INSERT INTO v2.deployment (environment_id,policy_digest) VALUES ($1,$2)',
+      [fixtureDeployment.environmentId, fixturePolicyDigest]);
+  });
+}
+
 export async function bootstrap(admin: ConnectionPool) {
   await inspect(admin, sql => sql.query(`
     CREATE ROLE v2_owner NOLOGIN NOSUPERUSER NOBYPASSRLS;
     CREATE ROLE v2_policy NOLOGIN NOSUPERUSER NOBYPASSRLS;
     CREATE ROLE v2_provision NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_runtime_admin NOLOGIN NOSUPERUSER NOBYPASSRLS;
     CREATE ROLE v2_recovery NOLOGIN NOSUPERUSER NOBYPASSRLS;
     CREATE ROLE v2_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
     GRANT v2_policy,v2_recovery TO v2_owner;
     CREATE ROLE v2_app_fixture LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE v2_app PASSWORD 'v2-app-fixture';
+    CREATE ROLE v2_runtime_admin_fixture LOGIN NOSUPERUSER NOBYPASSRLS
+      IN ROLE v2_app,v2_runtime_admin PASSWORD 'v2-runtime_admin-fixture';
     CREATE ROLE v2_recovery_fixture LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE v2_recovery PASSWORD 'v2-recovery-fixture';
     GRANT CREATE ON DATABASE test TO v2_owner;
     GRANT CREATE ON SCHEMA public TO v2_owner;
@@ -33,6 +73,7 @@ export async function bootstrap(admin: ConnectionPool) {
   `));
   await migrate(admin);
   await migrate(admin);
+  await seedDeployment(admin);
 }
 
 export async function provision(admin: ConnectionPool, work: (sql: Sql) => Promise<void>) {

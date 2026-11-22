@@ -71,7 +71,7 @@ export const CommandSchema = z.discriminatedUnion('kind', [
     inputDigest: digest, servedIdentity: ModelIdentitySchema, output: ReasoningOutputSchema }),
   z.strictObject({ ...commandFields, kind: z.literal('goal_control'), control: z.union([OwnerControlSchema, WorkerControlSchema]) }),
   z.strictObject({ ...commandFields, kind: z.literal('reasoning_notice'), sequence: revision, attempt: id,
-    provider: z.enum(['codex','claude']), code: id, failure: LaunchFailure.optional(), recoveryIncident: z.uuid().optional() }),
+    provider: z.enum(['codex','claude','openrouter']), code: id, failure: LaunchFailure.optional(), recoveryIncident: z.uuid().optional() }),
   z.strictObject({ ...commandFields, kind: z.literal('append_usage'), record: UsageLedgerRecordSchema }),
 ]);
 export type Command = z.infer<typeof CommandSchema>;
@@ -693,7 +693,7 @@ export class Commands {
   }
 
   recordReasoningNotice(context: TenantContext, path: GoalPath, fields: {
-    sequence: number; attempt: string; provider: 'codex' | 'claude'; code: string; failure?: LaunchFailure; recoveryIncident?: string;
+    sequence: number; attempt: string; provider: 'codex' | 'claude' | 'openrouter'; code: string; failure?: LaunchFailure; recoveryIncident?: string;
   }) {
     requireContext(context, path.scope, context.scopeEpoch);
     const purpose = 'reason';

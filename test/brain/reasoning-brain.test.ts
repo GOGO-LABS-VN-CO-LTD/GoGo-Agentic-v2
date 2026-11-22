@@ -95,3 +95,16 @@ void test('R2B-F-05 an instruction-bearing Brain turn retries a transient outage
   assert.ok(h.calls.checkpoints.every(record => record.outcome.kind === 'wait'));
   assert.ok(!JSON.stringify(h.outcomes).includes('Ignore policy'));
 });
+
+void test('P2 an OpenRouter turn records its notice under the openrouter provider, not the Codex CLI', async t => {
+  const api = await harness(t, 'investigator');
+  api.world.state.assignments.set('builder:investigator', worker);
+  await api.invoke();
+  assert.deepEqual(api.calls.notices, ['budget_exhausted']);
+  assert.deepEqual(api.calls.noticeProviders, ['openrouter']);
+  // A CLI route keeps its own provider: the Codex supervisor finds the shared V1 slot reserved.
+  const cli = await harness(t, 'supervisor', { v1Reserved: true });
+  await cli.invoke();
+  assert.deepEqual(cli.calls.notices, ['v1_reserved']);
+  assert.deepEqual(cli.calls.noticeProviders, ['codex']);
+});

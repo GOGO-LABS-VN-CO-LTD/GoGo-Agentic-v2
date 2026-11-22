@@ -256,6 +256,8 @@ export class ConnectionBroker {
   }
 }
 
+// Append only, in merge order. The runner is positional: history row N must equal the Nth name here,
+// so the file number is not the order. Never insert or reorder entries already applied anywhere.
 const migrationsThroughS2 = ['0001_identity.sql', '0002_brain.sql', '0003_control.sql', '0005_effect_fences.sql',
   '0006_effect_start.sql', '0007_workflow.sql', '0008_reasoning.sql', '0009_context.sql', '0010_reasoning_fences.sql',
   '0011_reasoning_recovery.sql', '0012_launcher_failure.sql', '0013_workflow_retry.sql', '0014_exhausted_reasoning_claim.sql', '0015_goal_recovery.sql',
@@ -263,8 +265,8 @@ const migrationsThroughS2 = ['0001_identity.sql', '0002_brain.sql', '0003_contro
   '0020_replan.sql', '0021_owner_review_repair.sql', '0022_critique_authority.sql', '0023_verified_reviews.sql',
   '0024_critique_attest.sql', '0025_critique_attest_binding.sql', '0026_policy.sql'] as const;
 const migrationsThroughS3 = [...migrationsThroughS2, '0028_policy_facts.sql'] as const;
-// #91 appends 0030 before 0031 once it lands; the order is positional.
-export const migrations = [...migrationsThroughS3, '0029_command_policy.sql', '0031_brain_turn_records.sql'] as const;
+export const migrations = [...migrationsThroughS3, '0029_command_policy.sql', '0030_notice_openrouter.sql',
+  '0031_brain_turn_records.sql'] as const;
 export const recovery014Migrations = [...migrationsThroughS2, '0027_policy_recovery.sql'] as const;
 
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys, release?: 'recovery/014'): Promise<void> {

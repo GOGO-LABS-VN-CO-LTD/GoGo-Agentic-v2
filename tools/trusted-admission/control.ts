@@ -25,10 +25,21 @@ const jobRecordSchema = z.strictObject({
 export type JobRecord = z.infer<typeof jobRecordSchema>;
 type Workflow = Context['controller']['workflow'];
 
+/** Hard reject: the target tip must carry exactly the protected policy that runs the chain. */
+export function requireProtectedPolicy(evaluation: Pick<Evaluation, 'targetDigest' | 'policyDigest'>): void {
+  if (evaluation.targetDigest !== evaluation.policyDigest) {
+    throw new Error('Admission policy differs from protected develop');
+  }
+}
+
+/**
+ * A candidate that proposes a policy change still runs the protected roster. Only the S3
+ * publisher may admit it, and only with an Owner approval bound to the exact proposed digest.
+ */
 export function requireUnchangedPolicy(evaluation: Evaluation): void {
-  if (evaluation.policyChanged || evaluation.targetDigest !== evaluation.policyDigest ||
-      evaluation.proposedDigest !== evaluation.policyDigest) {
-    throw new Error('Admission policy changed or differs from protected develop');
+  requireProtectedPolicy(evaluation);
+  if (evaluation.policyChanged || evaluation.proposedDigest !== evaluation.policyDigest) {
+    throw new Error('Admission policy changed; an Owner approval of the proposed digest is required');
   }
 }
 
@@ -42,7 +53,7 @@ export function observedProducer(run: Run, expected: Workflow, repositoryId: num
     status: run.status, conclusion: run.conclusion, workflow: expected };
 }
 
-function runtime(file: string) {
+export function runtime(file: string) {
   const revision = sha.parse(process.env.GITHUB_WORKFLOW_SHA);
   const { repository } = repositoryContext();
   const path = `.github/workflows/${file}`;
@@ -62,11 +73,11 @@ function ownCheckRun() {
   return numericId.parse(Number(process.env.ADMISSION_CHECK_RUN_ID));
 }
 
-function trigger() {
+export function trigger() {
   return JSON.parse(readFileSync(z.string().min(1).parse(process.env.GITHUB_EVENT_PATH), 'utf8')) as unknown;
 }
 
-function runFromEvent() {
+export function runFromEvent() {
   const event = z.object({ action: z.literal('completed'), workflow_run: runSchema }).parse(trigger());
   if (event.workflow_run.status !== 'completed' || event.workflow_run.conclusion !== 'success') {
     throw new Error('Expected a successful workflow_run completion');
@@ -83,13 +94,13 @@ async function workflow(gh: GitHub, file: string, revision: string): Promise<Wor
   return { id: registered.id, path, ref: develop, revision, blob: sha.parse(blob) };
 }
 
-async function requireCurrentDevelop(gh: GitHub, revision: string) {
+export async function requireCurrentDevelop(gh: GitHub, revision: string) {
   z.object({ id: z.literal(gh.context.id), default_branch: z.literal('develop') }).parse(await gh.json(''));
   const ref = z.object({ protected: z.literal(true), commit: z.object({ sha: z.literal(revision) }) });
   ref.parse(await gh.json('branches/develop'));
 }
 
-async function currentPR(gh: GitHub, pr: number) {
+export async function currentPR(gh: GitHub, pr: number) {
   return z.object({
     number: z.literal(pr), state: z.literal('open'),
     base: z.object({ ref: z.literal('develop'), repo: z.object({ id: z.literal(gh.context.id) }) }),
@@ -97,7 +108,7 @@ async function currentPR(gh: GitHub, pr: number) {
   }).parse(await gh.json(`pulls/${pr}`)).head.sha;
 }
 
-async function evaluation(gh: GitHub, pr: number, candidate: string, revision: string) {
+export async function evaluation(gh: GitHub, pr: number, candidate: string, revision: string) {
   await requireCurrentDevelop(gh, revision);
   if (await currentPR(gh, pr) !== candidate) throw new Error('PR head changed');
   const directory = mkdtempSync(join(tmpdir(), 'admission-git-'));
@@ -109,7 +120,7 @@ async function evaluation(gh: GitHub, pr: number, candidate: string, revision: s
       }
     }
     const inspected = inspect(directory, 'develop', revision, candidate, revision);
-    requireUnchangedPolicy(inspected.evaluation);
+    requireProtectedPolicy(inspected.evaluation);
     return inspected;
   } finally {
     rmSync(directory, { recursive: true, force: true });
@@ -148,7 +159,7 @@ async function loadRequest(gh: GitHub, revision: string, run: Run) {
       request.binding.policySha !== revision || request.binding.baseSha !== revision ||
       request.controller.runId !== run.id || request.controller.attempt !== run.run_attempt ||
       request.binding.rosterDigest !== rosterDigest(request.roster)) throw new Error('Foreign or invalid controller request');
-  requireUnchangedPolicy(request.binding);
+  requireProtectedPolicy(request.binding);
   return { observed, request, payload };
 }
 
@@ -282,9 +293,12 @@ export function verifierJobs(ghApi: string, run: Run, jobs: Job[], result: Resul
   }));
 }
 
-async function observe(gh: GitHub, directory: string) {
-  const revision = runtime(observerFile);
-  const event = runFromEvent();
+/**
+ * Re-derive the verified receipt for one executor run from GitHub metadata and Git objects.
+ * Shared by the shadow observer and the S3 publisher; neither trusts the other's output.
+ */
+export async function verifyExecution(gh: GitHub, revision: string, executorRunId: number, eventAttempt: number) {
+  const event = { id: executorRunId, run_attempt: eventAttempt };
   const run = await gh.run(event.id);
   if (run.run_attempt !== 1 || event.run_attempt !== 1) throw new Error('Executor requires a fresh controller request');
   const executorWorkflow = await workflow(gh, executorFile, revision);
@@ -326,7 +340,13 @@ async function observe(gh: GitHub, directory: string) {
       (await gh.run(parent.id)).run_attempt !== request.controller.attempt ||
       await currentPR(gh, request.binding.pullRequest) !== request.binding.candidateSha) throw new Error('Admission inputs moved');
   await requireCurrentDevelop(gh, revision);
-  manifest(directory, verified);
+  return verified;
+}
+
+async function observe(gh: GitHub, directory: string) {
+  const revision = runtime(observerFile);
+  const event = runFromEvent();
+  manifest(directory, await verifyExecution(gh, revision, event.id, event.run_attempt));
 }
 
 export function gateInput() {
@@ -338,7 +358,7 @@ export function gateInput() {
       request.controller.runId !== source.runId || request.controller.attempt !== source.attempt) {
     throw new Error('Unbound gate input');
   }
-  requireUnchangedPolicy(request.binding);
+  requireProtectedPolicy(request.binding);
   return { request, slot, record: {
     executor: ownAttempt(), requestArtifact: source, nonce: request.nonce, checkRunId: ownCheckRun(), slot,
   } };

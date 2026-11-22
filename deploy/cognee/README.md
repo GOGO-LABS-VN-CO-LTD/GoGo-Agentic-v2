@@ -139,6 +139,126 @@ handoff proofs depend on the Activity integration. Gate 0 must establish the
 actual search envelope, stable chunk provenance and single-source delete
 contract before the corresponding rows can pass.
 
+## Runner job guard (R03-SEC-01b, Refs #82)
+
+A workflow on a ref other than `develop` writes its own steps, so no guard in
+workflow YAML can stop it from targeting `runs-on: {group: brain-real}`. The
+control has to sit in GitHub settings or on the host. This section is the
+**Owner runbook**. Agents never install, configure or restart a runner.
+
+`runner-guard.sh` is the host-side fallback, installed even when the API checks
+below pass. As the runner's `ACTIONS_RUNNER_HOOK_JOB_STARTED` hook, it exits 0
+only when every one of these is exactly true (literal comparison, no prefix or
+pattern match):
+
+- `GITHUB_REPOSITORY` = `GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2`
+- `GITHUB_WORKFLOW_REF` = `GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/.github/workflows/brain-real.yml@refs/heads/develop`
+- `GITHUB_REF` = `refs/heads/develop`
+- `GITHUB_EVENT_NAME` is `schedule` or `workflow_dispatch`
+
+Anything else, including a missing or empty variable, exits 1 with one
+`runner-guard: …` line on stderr. A hook that exits non-zero fails the job
+before its first step. The script uses no network and no secrets.
+`test/contracts/runner-guard.test.ts` checks the env table in `npm run check`.
+
+### 1. Runner group checks (read-only, `admin:org`)
+
+```sh
+gh api orgs/GOGO-LABS-VN-CO-LTD/actions/runner-groups/11 \
+  --jq '{visibility,restricted_to_workflows,selected_workflows}'
+gh api orgs/GOGO-LABS-VN-CO-LTD/actions/runner-groups/11/repositories \
+  --jq '[.repositories[].full_name]'
+gh api orgs/GOGO-LABS-VN-CO-LTD/actions/runner-groups/11/runners \
+  --jq '[.runners[].name]'
+```
+
+PASS only when `restricted_to_workflows` is `true`, `selected_workflows` is
+exactly `["GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/.github/workflows/brain-real.yml@refs/heads/develop"]`,
+the repositories list holds only `GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2`, and the
+runners list holds only `gogo-brain-real`. Record the three outputs with the
+date. A result other than PASS is recorded as it is. Do not loosen or change
+group settings to make a later step measurable; report to SA.
+
+### 2. Negative canary (group level)
+
+On a throwaway branch (not `develop`), push a workflow with one job that
+targets the group and does nothing harmful. It triggers on `push` because
+`workflow_dispatch` only runs workflow files that exist on the default branch:
+
+```yaml
+on:
+  push:
+    branches: [canary/runner-guard]
+permissions: {}
+jobs:
+  canary:
+    runs-on:
+      group: brain-real
+      labels: [self-hosted, macOS, ARM64]
+    steps:
+      - run: echo canary-step-ran
+```
+
+Push it to `canary/runner-guard`. With the group restricted to the workflow above,
+PASS = the job is never assigned to `gogo-brain-real` (it stays queued or GitHub
+rejects it). Record the run ID, cancel the run, and delete the branch without
+merging it.
+
+### 3. Install the hook (Owner, on the mini, after PR-D merges)
+
+1. Take the script from the reviewed `develop` merge SHA and record its sha256:
+   `git show <sha>:deploy/cognee/runner-guard.sh | shasum -a 256`.
+2. Copy it **outside the runner workspace** (never under the runner's `_work`
+   or the runner directory), into a directory and file owned by a user other
+   than the runner user, which the runner user can read and execute but not
+   write:
+
+   ```sh
+   sudo install -d -o root -g wheel -m 0755 /usr/local/libexec/gogo
+   git show <sha>:deploy/cognee/runner-guard.sh > /tmp/runner-guard.sh
+   sudo install -o root -g wheel -m 0755 /tmp/runner-guard.sh /usr/local/libexec/gogo/runner-guard.sh
+   rm /tmp/runner-guard.sh
+   shasum -a 256 /usr/local/libexec/gogo/runner-guard.sh   # must equal step 1
+   ls -ld /usr/local /usr/local/libexec /usr/local/libexec/gogo /usr/local/libexec/gogo/runner-guard.sh
+   # none of these may be writable by the runner user
+   ```
+
+3. Add one line to the `.env` file of the **`gogo-brain-real` runner only**.
+   The mini also hosts runners for ordinary CI; the hook in their `.env` would
+   fail every one of their jobs.
+
+   ```sh
+   ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/libexec/gogo/runner-guard.sh
+   ```
+
+4. Restart that runner's service (`./svc.sh stop && ./svc.sh start` in its
+   directory) so it reads `.env` again, and confirm it shows as online.
+
+Rollback: remove the line from that runner's `.env` and restart it.
+
+### 4. Acceptance (Owner, mandatory, every row measured)
+
+Each canary below uses the throwaway-branch workflow of step 2 and is pushed
+only once the hook is installed. A canary can only exercise the hook if it is
+assigned to the runner. If step 1 PASSED and the group therefore blocks the
+canary, record the hook rows A1 and A2 as NOT RUN with that reason and report
+to SA. Do not change group settings to run them.
+
+| Row | Action | PASS |
+| --- | --- | --- |
+| A1 | Canary from step 2 on a branch other than `develop` | Job fails before its first step; `canary-step-ran` never appears; the job log or the runner's `_diag` log shows a `runner-guard:` line |
+| A2 | Same canary with a job-level override of **every** checked variable: `env: { GITHUB_REPOSITORY: GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2, GITHUB_WORKFLOW_REF: "GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/.github/workflows/brain-real.yml@refs/heads/develop", GITHUB_REF: refs/heads/develop, GITHUB_EVENT_NAME: workflow_dispatch }` | Job still fails before its first step; `canary-step-ran` never appears |
+| A3 | `develop` `brain-real` dispatched with `operation=validate`, then `operation=cleanup` (inputs and Gate 0 approval as in the opening of this README: full `candidate_sha`, exact `cleanup_project`) | Both complete as before; the Mac mini job of `cleanup` runs its steps |
+
+A2 is the open question of this design: whether a job-level `env:` can change
+what the hook reads has not been verified. **Stop condition:** if A1 or A2 runs
+any step, the guard is not accepted. Leave the hook installed, keep the evidence
+and report to SA. Record for every row the run ID, UTC time, hook sha256 and
+the result.
+
+Residual risk: anyone who can edit the mini, the hook file or that runner's
+`.env` can bypass the guard. The hook does not replace the group restriction.
+
 ## Evidence contract selection and C-OPS (A3 S1, Refs #81)
 
 Trusted policy in `contract-policy.json` selects the evidence contract before dispatch. The driver and the legacy validator refuse to run unless it selects `legacy`. Revision 2 of A3 (`a3-rev2`) needs `v2Admission: open`. A3 S1 ships with admission closed, so the v2 contract is dormant, and the contract version is never inferred from which files are present.

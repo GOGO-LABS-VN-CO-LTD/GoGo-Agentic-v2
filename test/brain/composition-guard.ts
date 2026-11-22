@@ -59,7 +59,10 @@ export function compositionViolations(files: ReadonlyMap<string, string>): { cal
     return { calls: 0, violations: ['createReasoningActivity or createBrainTurns declaration not found'] };
   }
   const factory: ts.Symbol = brainTurnsFactory;
-  const reasoningModule = program.getSourceFile(virtual(REASONING));
+  const exportsFactory = (module: ts.Symbol | undefined) => !!module && !!(module.flags & ts.SymbolFlags.Module)
+    && checker.getExportsOfModule(module).some(member => same(member, reasoning));
+  const valueSymbol = (node: ts.Identifier) => ts.isShorthandPropertyAssignment(node.parent)
+    ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
 
   const unwrap = (expression: ts.Expression): ts.Expression => ts.isParenthesizedExpression(expression)
     || ts.isAsExpression(expression) || ts.isSatisfiesExpression(expression) || ts.isNonNullExpression(expression)
@@ -137,13 +140,14 @@ export function compositionViolations(files: ReadonlyMap<string, string>): { cal
         const text = specifier && ts.isStringLiteralLike(specifier) ? specifier.text : undefined;
         const target = text === undefined ? undefined
           : ts.resolveModuleName(text, source.fileName, options, host).resolvedModule?.resolvedFileName ?? text;
-        if (!target || target === reasoningModule?.fileName) at(node, 'dynamic import of the reasoning Activity module');
+        const module = target && program.getSourceFile(target);
+        if (!target || (module && exportsFactory(checker.getSymbolAtLocation(module)))) at(node, 'dynamic import of the reasoning Activity module');
       }
-      if (ts.isNamespaceImport(node) && reasoningModule && source !== reasoningModule) {
+      if (ts.isNamespaceImport(node)) {
         const symbol = checker.getSymbolAtLocation(node.name);
-        if (resolve(symbol) === checker.getSymbolAtLocation(reasoningModule)) {
+        if (exportsFactory(resolve(symbol))) {
           const useOf = (child: ts.Node): void => {
-            if (ts.isIdentifier(child) && child !== node.name && checker.getSymbolAtLocation(child) === symbol
+            if (ts.isIdentifier(child) && child !== node.name && valueSymbol(child) === symbol
                 && !(ts.isPropertyAccessExpression(child.parent) && child.parent.expression === child)
                 && !ts.isQualifiedName(child.parent)) {
               at(child, 'namespace import of the reasoning Activity module used other than as ns.member');
@@ -154,7 +158,7 @@ export function compositionViolations(files: ReadonlyMap<string, string>): { cal
         }
       }
       // Only the declaration's own name is exempt: a wrapper inside src/reasoning/activity.ts is a call site too.
-      if (ts.isIdentifier(node) && node !== reasoningName && same(checker.getSymbolAtLocation(node), reasoning)
+      if (ts.isIdentifier(node) && node !== reasoningName && same(valueSymbol(node), reasoning)
           && !ts.isImportSpecifier(node.parent) && !ts.isExportSpecifier(node.parent) && !ts.isImportClause(node.parent)) {
         const reference = ts.isPropertyAccessExpression(node.parent) && node.parent.name === node ? node.parent : node;
         let outer: ts.Node = reference;

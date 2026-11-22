@@ -144,14 +144,36 @@ export async function transaction<T>(client: Connection, work: (sql: Sql) => Pro
   }
 }
 
-export async function withConnection<T>(pool: ConnectionPool, work: (client: Connection) => Promise<T>): Promise<T> {
+// Bound the caller's wait even when the underlying driver never settles.
+export async function untilAborted<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+  let abort!: () => void;
+  const stopped = new Promise<never>((_resolve, reject) => {
+    abort = () => reject(signal.reason instanceof Error ? signal.reason : new Error('transaction_aborted', { cause: signal.reason }));
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+  });
+  try {
+    return await Promise.race([stopped, operation]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+}
+
+export async function withConnection<T>(pool: ConnectionPool, work: (client: Connection) => Promise<T>,
+  signal?: AbortSignal): Promise<T> {
   const client = await pool.connect();
+  // If checkout itself outlasted the request, the idle client is still healthy.
+  if (signal?.aborted) {
+    client.release();
+    signal.throwIfAborted();
+  }
   const actions: (() => Promise<void>)[] = [];
   releasedActions.set(client, actions);
   let destroy = true;
   try {
     const operation = work(client);
-    const result = await (client.failure ? Promise.race([client.failure, operation]) : operation);
+    const connected = client.failure ? Promise.race([client.failure, operation]) : operation;
+    const result = await (signal ? untilAborted(connected, signal) : connected);
     destroy = false;
     return result;
   } finally {
@@ -240,7 +262,8 @@ export class ConnectionBroker {
     });
   }
 
-  async run<T>(context: TenantContext, request: BrokerRequest, work: (sql: Sql) => Promise<T>): Promise<T> {
+  async run<T>(context: TenantContext, request: BrokerRequest, work: (sql: Sql) => Promise<T>,
+    signal?: AbortSignal): Promise<T> {
     if (!context?.principal) return deny('invalid_or_stale_scope');
     requireContext(context, context.principal.scope, context.scopeEpoch);
     id.parse(request.purpose);
@@ -252,7 +275,7 @@ export class ConnectionBroker {
       if (gate.rows[0]?.ready !== true) return deny('denial_authority_unavailable');
       await bindTenantSettings(sql, context, request, head, this.deployment);
       return work(sql);
-    }));
+    }), signal);
   }
 }
 
@@ -267,12 +290,14 @@ const migrationsThroughS2 = ['0001_identity.sql', '0002_brain.sql', '0003_contro
 const migrationsThroughS3 = [...migrationsThroughS2, '0028_policy_facts.sql'] as const;
 export const migrations = [...migrationsThroughS3, '0029_command_policy.sql', '0030_notice_openrouter.sql',
   '0031_brain_turn_records.sql'] as const;
-export const recovery014Migrations = [...migrationsThroughS2, '0027_policy_recovery.sql'] as const;
+const recoveryScript = '0027_policy_recovery.sql';
+export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
+const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
 
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys, release?: 'recovery/014'): Promise<void> {
   // SQL files are a deployment artifact next to src or two directories above the emitted module.
   const directory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';
-  const registered = release === 'recovery/014' ? [...migrations, '0027_policy_recovery.sql'] : migrations;
+  const registered = release === 'recovery/014' ? [...migrationsThroughS3, recoveryScript] as const : migrations;
   const scripts = new Map(await Promise.all(registered.map(async name => {
     const sql = await readFile(new URL(directory + name, import.meta.url), 'utf8');
     return [name, { sql, digest: sha256(sql) }] as const;
@@ -287,10 +312,14 @@ export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMig
     if (release !== 'recovery/014' && history.rows.some(row => row.name === '0027_policy_recovery.sql')) {
       return deny('unknown_migration_history');
     }
-    let names: readonly (typeof registered)[number][] = registered;
-    if (release === 'recovery/014' && !history.rows.some(row => row.name === '0029_command_policy.sql')) {
-      names = history.rows.some(row => row.name === '0028_policy_facts.sql')
-        ? [...migrationsThroughS3, '0027_policy_recovery.sql'] : recovery014Migrations;
+    let names: readonly (typeof registered)[number][] = migrations;
+    if (release === 'recovery/014') {
+      // Only a complete rehearsed prefix, with or without its final recovery row, may start.
+      const manifest = recoveryManifests.find(candidate =>
+        (history.rows.length === candidate.length - 1 || history.rows.length === candidate.length)
+        && history.rows.every((row, i) => row.name === candidate[i]));
+      if (!manifest) return deny('recovery_014_unapproved_prefix');
+      names = manifest;
     }
     if (history.rows.length > names.length) return deny('unknown_migration_history');
     for (const [index, name] of names.entries()) {

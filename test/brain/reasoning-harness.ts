@@ -52,13 +52,13 @@ export type Production = { broker: Pick<ConnectionBroker, 'run'>; context?: Tena
 
 // Wraps the audit broker: an outcome counts as used by the turn only once its BrainRecord transaction committed.
 function committed(broker: Pick<ConnectionBroker, 'run'>, outcomes: BrainTurnOutcome[]): ConnectionBroker {
-  return { run: async (context, request, work) => {
+  return { run: async (context, request, work, signal) => {
     let written: BrainTurnOutcome | undefined;
     const result = await broker.run(context, request, sql => work({ ...sql, query: async (statement, parameters) => {
       const rows = await sql.query(statement, parameters);
       if (statement.includes('INSERT INTO v2.brain_turn_records')) written = parameters?.[9] as BrainTurnOutcome;
       return rows;
-    } }));
+    } }), signal);
     if (written) outcomes.push(written);
     return result;
   } } as Pick<ConnectionBroker, 'run'> as ConnectionBroker;

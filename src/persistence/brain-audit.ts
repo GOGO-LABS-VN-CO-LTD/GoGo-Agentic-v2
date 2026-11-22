@@ -5,8 +5,8 @@ import { canonicalDigest } from '../contracts/digests.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, id } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
-import { scopeKey } from './postgres.ts';
-import type { ConnectionBroker } from './postgres.ts';
+import { scopeKey, untilAborted, withTimeout } from './postgres.ts';
+import type { ConnectionBroker, Sql } from './postgres.ts';
 
 const access = { purpose: 'command', action: 'read' } as const;
 const RecordRow = z.object({
@@ -18,65 +18,71 @@ export type BrainTurnRecord = Readonly<{
   outcome: BrainTurnOutcome;
 }>;
 
-// The durable BrainRecord sink. It writes through the reasoning worker's own broker and database, so it is exactly
-// as available as the reasoning path: when PostgreSQL is down the turn cannot run either. `record` resolves only
-// after the row has committed. Any failure, including a hung database past `timeoutMs`, rejects, and
-// createBrainTurns then fails the turn closed (`context_recovery_required` / `unavailable`). A rejection before the
-// callback returned is never followed by a commit: the transaction carries the remaining budget as lock_timeout
-// and statement_timeout, and the callback rolls back if the deadline passed while a statement ran.
+// The primary key identifies the invocation. Delivery and outcome are immutable receipt content.
+async function receiptStatus(sql: Sql, keys: unknown[], deliveryAttemptId: string, outcome: BrainTurnOutcome) {
+  const saved = await sql.query(`SELECT delivery_attempt_id, body FROM v2.brain_turn_records
+    WHERE (scope_id,goal_id,workflow_id,run_id,activity_id,attempt,participant_id)=($1,$2,$3,$4,$5,$6,$7)`, keys);
+  const row = saved.rows[0];
+  if (!row) return 'absent';
+  return row.delivery_attempt_id === deliveryAttemptId && canonicalDigest(row.body) === canonicalDigest(outcome)
+    ? 'matched' : 'conflict';
+}
+
+// A turn can use the outcome only after its audit transaction is acknowledged.
 export class PostgresBrainAudit {
   constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly context: TenantContext,
     private readonly timeoutMs = 5_000) {
     Object.freeze(this);
   }
 
-  readonly record: BrainRecord = (binding, input, signal) => {
+  readonly record: BrainRecord = async (binding, input, signal) => {
     const outcome = BrainTurnOutcomeSchema.parse(input);
     const { temporal, path, participantId, deliveryAttemptId } = binding;
     const keys = [scopeKey(path.scope), path.goalId, temporal.workflowId, temporal.runId, temporal.activityId,
       temporal.attempt, participantId];
-    const deadline = Date.now() + this.timeoutMs;
-    const expired = new AbortController();
-    const timer = setTimeout(() => expired.abort(new Error('brain_record_timeout')), this.timeoutMs);
-    const stop = AbortSignal.any([expired.signal, signal]);
-    // The deadline reaches the transaction. PostgreSQL itself cancels a lock wait or statement at the remaining
-    // budget, and the callback re-checks the deadline as its last step, so a write that returns late rolls back
-    // instead of committing after the turn has already failed closed.
+    signal.throwIfAborted();
+    const deadline = performance.now() + this.timeoutMs;
+    const connection = new AbortController();
     let committing = false;
-    const write = this.broker.run(this.context, access, async sql => {
-      stop.throwIfAborted();
-      const budget = String(Math.max(1, deadline - Date.now()));
-      await sql.query(`SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true)`, [budget]);
-      stop.throwIfAborted();
-      const inserted = await sql.query(`INSERT INTO v2.brain_turn_records
-        (scope_id,goal_id,workflow_id,run_id,activity_id,attempt,participant_id,delivery_attempt_id,outcome,body)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING`, [...keys, deliveryAttemptId, outcome.kind, outcome]);
-      stop.throwIfAborted();
-      if (inserted.rowCount !== 1) {
-        // A replay of the same invocation is idempotent. A different outcome for it is an audit conflict.
-        const saved = await sql.query(`SELECT delivery_attempt_id, body FROM v2.brain_turn_records
-          WHERE (scope_id,goal_id,workflow_id,run_id,activity_id,attempt,participant_id)=($1,$2,$3,$4,$5,$6,$7)`, keys);
-        stop.throwIfAborted();
-        const row = saved.rows[0];
-        if (!row || row.delivery_attempt_id !== deliveryAttemptId || canonicalDigest(row.body) !== canonicalDigest(outcome)) {
+    const timer = setTimeout(() => connection.abort(new Error(
+      committing ? 'brain_record_commit_ack_timeout' : 'brain_record_timeout')), this.timeoutMs);
+    // Cancellation before COMMIT can roll back. Once sent, allow the remaining budget for its ACK.
+    const cancel = () => { if (!committing) connection.abort(signal.reason); };
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+      const write = this.broker.run(this.context, access, async sql => {
+        connection.signal.throwIfAborted();
+        const budget = String(Math.max(1, Math.ceil(deadline - performance.now())));
+        await sql.query(`SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true)`, [budget]);
+        connection.signal.throwIfAborted();
+        const inserted = await sql.query(`INSERT INTO v2.brain_turn_records
+          (scope_id,goal_id,workflow_id,run_id,activity_id,attempt,participant_id,delivery_attempt_id,outcome,body)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING`, [...keys, deliveryAttemptId, outcome.kind, outcome]);
+        if (inserted.rowCount !== 1 && await receiptStatus(sql, keys, deliveryAttemptId, outcome) !== 'matched') {
           return deny('brain_record_conflict');
         }
-      }
-      // Synchronous with the last check: from here only the COMMIT result decides the outcome.
-      committing = true;
-    });
-    return new Promise<void>((resolve, reject) => {
-      const abandon = () => {
-        if (!committing) reject(stop.reason instanceof Error ? stop.reason : new Error('brain_record_timeout'));
-      };
-      stop.addEventListener('abort', abandon, { once: true });
-      if (stop.aborted) abandon();
-      // A broker that resolves without running the callback to its end has not committed this row.
-      write.then(() => committing ? resolve() : reject(new Error('brain_record_not_committed')), reject).finally(() => {
-        clearTimeout(timer);
-        stop.removeEventListener('abort', abandon);
-      }).catch(() => undefined);
-    });
+        connection.signal.throwIfAborted();
+        if (performance.now() >= deadline) return deny('brain_record_timeout');
+        committing = true;
+      }, connection.signal);
+      await untilAborted(write, connection.signal);
+      if (!committing) return deny('brain_record_not_committed');
+    } catch (error) {
+      if (!committing) throw error;
+      // The write may already be durable. Use a separate checkout and bounded read, never replay the INSERT here.
+      const status = await withTimeout(readSignal => this.broker.run(this.context, access,
+        sql => receiptStatus(sql, keys, deliveryAttemptId, outcome), readSignal),
+      this.timeoutMs, 'brain_record_reconciliation_timeout').catch(() => 'unavailable');
+      if (status === 'matched') throw new Error('brain_record_commit_ack_lost', { cause: error });
+      if (status === 'conflict') throw new Error('brain_record_conflict', { cause: error });
+      throw new Error('brain_record_commit_unknown', { cause: error });
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', cancel);
+    }
+    signal.throwIfAborted();
+    // The ACK can win the promise race while the event loop is too busy to deliver the timer.
+    if (performance.now() >= deadline) return deny('brain_record_commit_ack_late');
   };
 
   // Read back the durable audit for an exact Goal and participant, for example after a restart.

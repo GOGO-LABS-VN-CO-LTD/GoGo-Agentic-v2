@@ -911,6 +911,28 @@ void test('PostgreSQL + pgvector persistence and restore', {
         [['1', 1, 'none'], ['1', 2, 'denied']]);
       assert.deepEqual(await restarted.read(path, 'critic:' + 'a'.repeat(64)), []);
       assert.deepEqual(await new PostgresBrainAudit(fixtureBroker(fresh, journal), contexts.b).read(path, 'builder:investigator'), []);
+
+      // Hide only the first COMMIT acknowledgement after PostgreSQL actually writes the receipt.
+      let hideAck = true;
+      const releases: (boolean | undefined)[] = [];
+      const dropAck: ConnectionPool = { end: () => fresh.end(), connect: async () => {
+        const client = await fresh.connect();
+        return { ...client, release(destroy) { releases.push(destroy); client.release(destroy); },
+          async query(statement, params) {
+            const result = await client.query(statement, params);
+            if (hideAck && statement === 'COMMIT') {
+              hideAck = false;
+              return new Promise<never>(() => undefined);
+            }
+            return result;
+          } };
+      } };
+      const uncertain = new PostgresBrainAudit(fixtureBroker(dropAck, journal), contexts.worker, 500);
+      await assert.rejects(uncertain.record(binding('lost-ack'), none, signal), /brain_record_commit_ack_lost/);
+      assert.deepEqual(releases, [true, false]);
+      await restarted.record(binding('lost-ack'), none, signal);
+      const receipts = await restarted.read(path, 'builder:investigator');
+      assert.equal(receipts.filter(row => row.activityId === 'lost-ack').length, 1);
     } finally {
       await close(fresh);
     }
@@ -947,8 +969,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await holding;
       const runs: Promise<unknown>[] = [];
       const auditBroker = fixtureBroker(auditPool, journal);
-      const tracked: Pick<ConnectionBroker, 'run'> = { run: (context, request, work) => {
-        const run = auditBroker.run(context, request, work);
+      const tracked: Pick<ConnectionBroker, 'run'> = { run: (context, request, work, signal) => {
+        const run = auditBroker.run(context, request, work, signal);
         runs.push(run.catch(() => undefined));
         return run;
       } };
@@ -974,6 +996,24 @@ void test('PostgreSQL + pgvector persistence and restore', {
     }
   });
 
+  // Build exactly the normal history that the historical deployment had on disk.
+  async function applyHistoricalMigrations(db: ConnectionPool, through: typeof migrations[number]) {
+    await withConnection(db, client => transaction(client, async sql => {
+      await sql.query('SET LOCAL ROLE v2_owner');
+      await sql.query(`CREATE TABLE IF NOT EXISTS public.v2_migration_history
+        (ordinal integer PRIMARY KEY, name text NOT NULL UNIQUE, digest text NOT NULL)`);
+      const history = await sql.query('SELECT name FROM public.v2_migration_history ORDER BY ordinal');
+      assert.deepEqual(history.rows.map(row => row.name), migrations.slice(0, history.rows.length));
+      for (const [index, name] of migrations.slice(0, migrations.indexOf(through) + 1).entries()) {
+        if (index < history.rows.length) continue;
+        const source = await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8');
+        await sql.query(source);
+        if (name === '0011_reasoning_recovery.sql') await migrateReasoningContent(sql);
+        await sql.query('INSERT INTO public.v2_migration_history VALUES ($1,$2,$3)', [index + 1, name, sha256(source)]);
+      }
+    }));
+  }
+
   // These ingress cases commit their own audit/outbox rows. Keep them outside the legacy restore baseline.
   await t.test('S4a PostgreSQL ingress', async suite => {
     const name = 'v2_s4a_ingress';
@@ -985,6 +1025,15 @@ void test('PostgreSQL + pgvector persistence and restore', {
     try {
       await inspect(admin, sql => sql.query(`GRANT CREATE ON DATABASE v2_s4a_ingress TO v2_owner;
         GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+      await suite.test('A3S10-F-05 recovery stops at 0029 before normal DDL or revocation', async () => {
+        await applyHistoricalMigrations(admin, '0029_command_policy.sql');
+        const history = () => withConnection(admin, sql => sql.query(
+          'SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal'));
+        const before = (await history()).rows;
+        assert.equal(before.at(-1)?.name, '0029_command_policy.sql');
+        await assert.rejects(migrate(admin, undefined, 'recovery/014'), /recovery_014_unapproved_prefix/);
+        assert.deepEqual((await history()).rows, before);
+      });
       await migrate(admin);
       await seedDeployment(admin);
       await seed(admin);
@@ -1218,17 +1267,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const policyRecovery = new Recovery(recover, denialJournal);
       await inspect(db, sql => sql.query(`GRANT CREATE ON DATABASE v2_policy_upgrade TO v2_owner;
         GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
-      await withConnection(db, client => transaction(client, async sql => {
-        await sql.query('SET LOCAL ROLE v2_owner');
-        await sql.query(`CREATE TABLE public.v2_migration_history
-          (ordinal integer PRIMARY KEY, name text NOT NULL UNIQUE, digest text NOT NULL)`);
-        for (const [index, name] of migrations.slice(0, migrations.indexOf('0026_policy.sql')).entries()) {
-          const source = await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8');
-          await sql.query(source);
-          if (name === '0011_reasoning_recovery.sql') await migrateReasoningContent(sql);
-          await sql.query('INSERT INTO public.v2_migration_history VALUES ($1,$2,$3)', [index + 1, name, sha256(source)]);
-        }
-      }));
+      await applyHistoricalMigrations(db, '0025_critique_attest_binding.sql');
       await seed(db);
       await policyRecovery.restore(() => Promise.resolve());
       const reader = fixtureBroker(application, denialJournal);
@@ -1241,7 +1280,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const brains = (await readBrain()).rows;
       assert.ok(brains.length > 0);
 
-      await migrate(db);
+      await applyHistoricalMigrations(db, '0028_policy_facts.sql');
       assert.equal((await readBrain()).rowCount, 0);
       await seedDeployment(db);
       assert.deepEqual((await readBrain()).rows, brains);

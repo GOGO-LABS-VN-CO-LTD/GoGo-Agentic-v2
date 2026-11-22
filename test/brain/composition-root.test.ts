@@ -11,6 +11,10 @@ import type { ConnectionBroker, Sql } from '../../src/persistence/postgres.ts';
 import { PostgresBrainAudit } from '../../src/persistence/brain-audit.ts';
 import { createProductionBrain } from '../../src/reasoning/root.ts';
 import type { BrainPorts } from '../../src/reasoning/root.ts';
+import { fixtureBroker } from '../integration/pg-fixture.ts';
+import { brokerOwner } from '../fixtures/broker-owner.ts';
+import { genesis } from '../../src/persistence/journal.ts';
+import { scopeKey } from '../../src/persistence/postgres.ts';
 import { authenticate, worker } from '../contracts/fixtures.ts';
 import { brainWorld, goal, runId, workflowId } from './activity-fixture.ts';
 import { compositionViolations } from './composition-guard.ts';
@@ -79,6 +83,14 @@ export const second = (config: Parameters<typeof reasoning.createReasoningActivi
     ['namespace member taken by element access', { 'src/reasoning/second.ts': `import * as reasoning from './activity.ts';
 export const make = reasoning['createReasoningActivity'];
 ` }],
+    ['factory stored by shorthand', { 'src/reasoning/second.ts': `import { createReasoningActivity as make } from './activity.ts';
+const factories = { make };
+export const second = (config: Parameters<typeof make>[0]) => factories.make(config);` }],
+    ['element access through a renamed re-export', {
+      'src/reasoning/barrel.ts': "export { createReasoningActivity as build } from './activity.ts';",
+      'src/reasoning/second.ts': `import * as reasoning from './barrel.ts';
+export const second = (config: Parameters<typeof reasoning.build>[0]) => reasoning['build'](config);`,
+    }],
     ['the factory passed around as a value', { 'src/reasoning/second.ts': `import { createReasoningActivity } from './activity.ts';
 export const make = createReasoningActivity;
 ` }],
@@ -279,9 +291,91 @@ void test('A3S10-F-01 the audit deadline reaches the transaction: a late write r
     await assert.rejects(audited(skipping).record(recordBinding, { kind: 'none' }, new AbortController().signal),
       /brain_record_not_committed/);
   });
-  await t.test('once the callback returned, the COMMIT result decides, not the timer', async () => {
-    const db = transactionalBroker(0, 150);
-    await audited(db.broker, 50).record(recordBinding, { kind: 'none' }, new AbortController().signal);
+  await t.test('an ACK inside the client budget confirms COMMIT', async () => {
+    const db = transactionalBroker(0, 10);
+    await audited(db.broker, 250).record(recordBinding, { kind: 'none' }, new AbortController().signal);
     assert.deepEqual([db.state.committed, db.state.rolledBack], [1, 0]);
   });
+});
+
+void test('A3S10-F-07 a blocked event loop cannot commit an expired write', async () => {
+  const commands: string[] = [];
+  const broker: Pick<ConnectionBroker, 'run'> = { run: async (_context, _request, work) => {
+    try {
+      const result = await work({ query: statement => {
+        if (statement.includes('INSERT')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+        return Promise.resolve({ rows: [], rowCount: 1 });
+      } });
+      commands.push('COMMIT');
+      return result;
+    } catch (error) {
+      commands.push('ROLLBACK');
+      throw error;
+    }
+  } };
+  await assert.rejects(audited(broker, 30).record(recordBinding, { kind: 'none' }, new AbortController().signal),
+    /brain_record_timeout/);
+  assert.deepEqual(commands, ['ROLLBACK']);
+});
+
+void test('A3S10-F-06 an acknowledged COMMIT past the client deadline still stops the turn', async () => {
+  const broker: Pick<ConnectionBroker, 'run'> = { run: async (_context, _request, work) => {
+    const result = await work({ query: () => Promise.resolve({ rows: [], rowCount: 1 }) });
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    return result;
+  } };
+  await assert.rejects(audited(broker, 30).record(recordBinding, { kind: 'none' }, new AbortController().signal),
+    /brain_record_commit_ack_late/);
+});
+
+void test('A3S10-F-06 a lost COMMIT ACK discards the client and reconciles the exact invocation', async t => {
+  for (const [receipt, code] of [
+    ['matched', 'brain_record_commit_ack_lost'], ['absent', 'brain_record_commit_unknown'],
+    ['different', 'brain_record_conflict'], ['unreachable', 'brain_record_commit_unknown'],
+  ] as const) {
+    await t.test(receipt, async () => {
+      const cancelled = new AbortController();
+      const releases: [number, boolean | undefined][] = [];
+      const reads: unknown[][] = [];
+      let connections = 0;
+      const broker = fixtureBroker({ end: () => Promise.resolve(), connect: () => {
+        const number = ++connections;
+        return Promise.resolve({
+          release: destroy => { releases.push([number, destroy]); },
+          query(statement, parameters = []) {
+            if (number === 1 && statement === 'COMMIT') {
+              if (receipt === 'matched') cancelled.abort();
+              return new Promise(() => undefined);
+            }
+            if (statement.includes('SELECT delivery_attempt_id, body')) {
+              assert.equal(number, 2);
+              reads.push(parameters);
+              if (receipt === 'unreachable') return new Promise(() => undefined);
+              const rows = receipt === 'absent' ? [] : [{ delivery_attempt_id: receipt === 'different' ? 'other' : 'attempt-1',
+                body: { kind: 'none' } }];
+              return Promise.resolve({ rows, rowCount: rows.length });
+            }
+            return Promise.resolve({ rows: [{ ready: true }], rowCount: 1 });
+          },
+        });
+      } }, { head: () => Promise.resolve(genesis) });
+      const audit = new PostgresBrainAudit(broker, brokerOwner, 80);
+      const watchdog = new AbortController();
+      const fallback = delay(1000, 'test_watchdog', { signal: watchdog.signal });
+      const error = await Promise.race([audit.record(recordBinding, { kind: 'none' }, cancelled.signal)
+        .then(() => 'resolved', (e: Error) => e.message), fallback]).finally(() => watchdog.abort());
+      assert.equal(error, code);
+      assert.deepEqual(reads, [[scopeKey(goal.scope), goal.goalId, workflowId, runId, '1', 1, recordBinding.participantId]]);
+      assert.deepEqual(releases, [[1, true], [2, receipt === 'unreachable']]);
+    });
+  }
+});
+
+void test('A3S10-F-06 an unacknowledged write stops reasoning before assembly and launch', { timeout: 2000 }, async t => {
+  const db = transactionalBroker(0, 250);
+  const h = await harness(t, 'investigator', { production: { broker: db.broker, auditTimeoutMs: 50 } });
+  h.world.state.assignments.set('builder:investigator', worker);
+  await assert.rejects(h.invoke(), (error: unknown) => error instanceof ApplicationFailure && error.type === 'GOAL_ACTIVITY_UNAVAILABLE');
+  assert.deepEqual(h.calls.stages, ['selection']);
+  assert.deepEqual([h.calls.reserve, h.calls.prepare, h.calls.apiTurn], [0, 0, 0]);
 });

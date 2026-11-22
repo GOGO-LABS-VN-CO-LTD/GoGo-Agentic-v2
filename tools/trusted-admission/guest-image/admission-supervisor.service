@@ -1,0 +1,22 @@
+# Installed by provision.sh into the admission guest image (GOGO-82). Runs the per-PR seed once, then powers off.
+[Unit]
+Description=GoGo trusted admission supervisor
+Wants=user@1000.service
+After=user@1000.service local-fs.target systemd-udevd.service
+# guest.sh powers off on exit; a failure before it starts must not leave the VM running until the host timeout.
+FailureAction=poweroff
+
+[Service]
+Type=oneshot
+# systemd expands $NAME in Exec lines; $$ passes a literal dollar to the shell.
+ExecStartPre=/bin/bash -c 'for _ in $$(seq 1 300); do [[ -S /run/user/1000/docker.sock ]] && exit 0; sleep 1; done; exit 1'
+ExecStartPre=/bin/mkdir -p /run/admission
+ExecStartPre=/bin/mount -t iso9660 -o ro,nosuid,nodev,noexec LABEL=ADMISSION /run/admission
+ExecStart=/bin/bash /run/admission/guest.sh
+StandardInput=null
+StandardOutput=null
+StandardError=null
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

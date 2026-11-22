@@ -1,0 +1,110 @@
+name: Guest image build
+# GOGO-82 PR 3: builds the trusted-admission guest qcow2 from tools/trusted-admission/guest-image/inputs.lock.json,
+# proves it with all 7 roster slots on develop HEAD (offline guest), then uploads it to the public bucket.
+# Dispatch only, develop only, protected checkout only: no candidate code is checked out or run.
+on:
+  workflow_dispatch:
+    inputs:
+      extra_lock_sha:
+        description: Optional commit whose package.json and package-lock.json blobs join the npm cache (read with git show, never checked out or run)
+        required: false
+        default: ''
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: guest-image-build
+  cancel-in-progress: false
+jobs:
+  refuse:
+    if: github.ref != 'refs/heads/develop'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Refuse non-develop ref
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          echo "::error::Guest image build runs only on refs/heads/develop, refused for $REF"
+          printf '## Guest image build\n\nREFUSED: ref `%s` is not `refs/heads/develop`. Nothing was built.\n' "$REF" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+  build:
+    if: github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-24.04
+    # GitHub binds an environment to a whole job, and the qcow2 cannot leave this runner except by the upload,
+    # so the environment sits here and its secrets are referenced only by the upload step's env.
+    environment: guest-image-publish
+    # Budget: setup + apt 5, inputs 15, image SBOMs 15, build VM 50, convert 10, grype 10,
+    # 7 slots x (20 min guest cap + 3 min host tools) = 161, upload + public check 15: 281 of 285 min.
+    timeout-minutes: 285
+    env:
+      BUILD_VM_TIMEOUT_MINUTES: '50'
+      WORK_DIR: /var/tmp/guest-image
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.22.2
+      - name: Install host tools
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso gpgv
+          sudo mkdir -p "$WORK_DIR"
+          sudo chown "$(id -u):$(id -g)" "$WORK_DIR"
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          test -w /dev/kvm
+      - name: Read extra lockfile blobs
+        if: inputs.extra_lock_sha != ''
+        env:
+          EXTRA_LOCK_SHA: ${{ inputs.extra_lock_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/trusted-admission/guest-image/extra-lock.sh "$EXTRA_LOCK_SHA" "$RUNNER_TEMP/extra-lock"
+      - name: Build the guest image
+        run: |
+          extra=()
+          if [[ -d "$RUNNER_TEMP/extra-lock" ]]; then extra=("$RUNNER_TEMP/extra-lock"); fi
+          bash tools/trusted-admission/guest-image/build.sh "$GITHUB_WORKSPACE" "$WORK_DIR" "$RUNNER_TEMP/guest-image" "${extra[@]}"
+      - name: Self-acceptance on develop HEAD
+        env:
+          EXPECTED_HEAD: ${{ github.workflow_sha }}
+        run: |
+          sha=$(jq -er .sha256 "$RUNNER_TEMP/guest-image/evidence/build.json")
+          # Same filesystem as the image, so runGuest receives a hard link instead of a second copy.
+          TMPDIR="$WORK_DIR" node tools/trusted-admission/guest-image/accept.ts "$RUNNER_TEMP/guest-image/guest.qcow2" "$sha" \
+            "$GITHUB_WORKSPACE" "$EXPECTED_HEAD" "$RUNNER_TEMP/guest-image/evidence"
+      - name: Upload qcow2 to the public bucket
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          GUEST_IMAGE_BASE_URL: ${{ secrets.GUEST_IMAGE_BASE_URL }}
+        run: bash tools/trusted-admission/guest-image/publish.sh "$RUNNER_TEMP/guest-image"
+      - name: Write summary
+        if: always()
+        run: |
+          E="$RUNNER_TEMP/guest-image/evidence"
+          {
+            echo '## Guest image build'
+            echo
+            if [[ -s "$E/build.json" ]]; then echo '```json'; jq . "$E/build.json"; echo '```'; else echo 'No image was built.'; fi
+            if [[ -s "$E/acceptance.json" ]]; then echo '```json'; jq '{ head, passed, slots }' "$E/acceptance.json"; echo '```'; fi
+            if [[ -s "$E/grype-summary.json" ]]; then echo '```json'; jq . "$E/grype-summary.json"; echo '```'; fi
+            if [[ -s "$E/publish.json" ]]; then echo '```json'; jq . "$E/publish.json"; echo '```'; else echo 'qcow2 NOT uploaded.'; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: guest-image-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/guest-image/evidence/
+          if-no-files-found: error
+          retention-days: 30

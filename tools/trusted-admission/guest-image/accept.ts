@@ -1,0 +1,86 @@
+import { execFileSync } from 'node:child_process';
+import { copyFileSync, linkSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { digest, policySchema, sha } from '../contract.ts';
+import type { Policy } from '../contract.ts';
+import { guestResult, runGuest, systemHost } from '../gate.ts';
+import type { GuestHost, GuestImage, GuestInput } from '../gate.ts';
+
+// GOGO-82 PR 3 self-acceptance: the freshly built image runs every roster slot on develop HEAD through the
+// same runGuest + guestResult path as admission. Only the download is replaced by a link to the local file.
+type Gate = Policy['roster'][number];
+type RunGuest = (image: GuestImage, input: GuestInput, host?: GuestHost) => { status: string; tap: string };
+
+export interface SlotResult { slot: string; script: string; passed: boolean; seconds: number; error?: string; tap?: string }
+
+export function localImageHost(qcow2: string, base: GuestHost = systemHost): GuestHost {
+  return {
+    run(tool, args, options) {
+      if (tool !== 'curl') return base.run(tool, args, options);
+      const output = args[args.indexOf('--output') + 1];
+      if (output !== 'guest.qcow2' || args.at(-2) !== '--url') throw new Error('Unexpected guest download shape');
+      const target = join(options.cwd, output);
+      // A hard link keeps one copy on the runner's small disk; runGuest removes only its own name.
+      try { linkSync(qcow2, target); } catch { copyFileSync(qcow2, target); }
+      return Buffer.alloc(0);
+    },
+    boot: directory => base.boot(directory),
+  };
+}
+
+function safeMessage(error: unknown) {
+  // Never replay a subprocess error that may carry arguments or output.
+  const message = error instanceof Error && !('stderr' in error) ? error.message : 'Admission guest host command failed';
+  return message.replace(/[\r\n]/g, ' ').slice(0, 512);
+}
+
+export function acceptImage(
+  { image, input, roster, host, run = runGuest, now = () => Date.now() }:
+  { image: GuestImage; input: Omit<GuestInput, 'script'>; roster: Gate[]; host: GuestHost; run?: RunGuest; now?: () => number },
+): SlotResult[] {
+  return roster.map(gate => {
+    const started = now();
+    let tap: string | undefined;
+    try {
+      const result = run(image, { ...input, script: gate.script }, host);
+      tap = result.tap;
+      guestResult(input.head, gate, result.status, result.tap);
+      return { slot: gate.slot, script: gate.script, passed: true, seconds: Math.round((now() - started) / 1000), tap };
+    } catch (error) {
+      return { slot: gate.slot, script: gate.script, passed: false, seconds: Math.round((now() - started) / 1000),
+        error: safeMessage(error), ...(tap === undefined ? {} : { tap }) };
+    }
+  });
+}
+
+function packHead(repo: string, expected: string) {
+  const head = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD']).toString().trim();
+  if (head !== expected) throw new Error('Checked-out HEAD is not the expected develop commit');
+  const pack = execFileSync('git', ['-C', repo, 'pack-objects', '--stdout', '--revs'],
+    { input: `${head}\n`, maxBuffer: 64 * 1024 * 1024 });
+  return { head, pack };
+}
+
+if (import.meta.main) {
+  try {
+    const [qcow2, imageSha256, repo, expected, out] = process.argv.slice(2);
+    if (!qcow2 || !imageSha256 || !repo || !expected || !out) {
+      throw new Error('Usage: accept.ts <guest.qcow2> <sha256> <repo> <expected-head> <out-dir>');
+    }
+    const roster = policySchema.parse(JSON.parse(readFileSync(resolve(repo, 'tools/trusted-admission/policy.json'), 'utf8'))).roster;
+    const input = packHead(resolve(repo), sha.parse(expected));
+    // The URL is never fetched: localImageHost answers the download with the built file.
+    const image = { url: 'https://guest-image.invalid/admission-guest.qcow2', sha256: digest.parse(imageSha256) };
+    const results = acceptImage({ image, input: { head: input.head, pack: input.pack }, roster, host: localImageHost(resolve(qcow2)) });
+    mkdirSync(join(resolve(out), 'tap'), { recursive: true });
+    for (const result of results) if (result.tap !== undefined) writeFileSync(join(resolve(out), 'tap', `${result.slot}.tap`), result.tap);
+    const summary = { head: input.head, imageSha256, passed: results.every(result => result.passed),
+      slots: results.map(result => ({ ...result, tap: undefined })) };
+    writeFileSync(join(resolve(out), 'acceptance.json'), `${JSON.stringify(summary, null, 2)}\n`);
+    for (const result of summary.slots) console.log(`${result.passed ? 'PASS' : 'FAIL'} ${result.slot} ${result.seconds}s${result.error ? ` ${result.error}` : ''}`);
+    if (!summary.passed) throw new Error('At least one roster slot failed on the built image');
+  } catch (error) {
+    console.error('Guest image self-acceptance failed:', safeMessage(error));
+    process.exitCode = 1;
+  }
+}

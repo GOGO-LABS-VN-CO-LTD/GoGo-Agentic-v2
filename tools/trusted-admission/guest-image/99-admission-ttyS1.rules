@@ -1,0 +1,2 @@
+# The supervisor status port belongs to root only; the admission user must never write it (guest.sh checks).
+KERNEL=="ttyS1", OWNER="root", GROUP="root", MODE="0600"

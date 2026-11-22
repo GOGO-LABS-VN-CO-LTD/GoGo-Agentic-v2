@@ -1,0 +1,64 @@
+import { createBrainTurns } from '../brain/activity.ts';
+import type { BrainExecutionResolver, BrainRoutes, BrainSnapshots, BrainTurns } from '../brain/activity.ts';
+import type { CredentialProvider } from '../brain/adapter.ts';
+import type { ActivityBrainAuthority } from '../brain/call.ts';
+import type { ContextCollector } from '../context/collection.ts';
+import { PostgresBrainAudit } from '../persistence/brain-audit.ts';
+import type { RunReasoning } from '../temporal/activities.ts';
+import { createReasoningActivity } from './activity.ts';
+
+type ReasoningConfig = Parameters<typeof createReasoningActivity>[0];
+
+// The live Brain inputs of the production composition. Each one is a required port; this root never substitutes a
+// default, a fallback or the explicit opt-out constant. Owning slices (G4 #74 merged PolicyGate and PrincipalBroker;
+// none of these ports is wired yet):
+// - executions: the current authenticated Activity resolved through PrincipalBroker on channel `worker` (G4 S6a-1).
+// - policy: `evidence.read` on the Brain through PolicyGate, a receipt per mint, deny before provider I/O (G4 S6a-1).
+// - snapshots: the frozen per-turn Brain partitions; an empty answer for a Brain-derived turn is an error (G4 S6a-2).
+// - credentials, routes: the per-principal provider credential and the one opaque dataset per binding (G8, #32/#34).
+export type BrainPorts = Readonly<{
+  executions: BrainExecutionResolver;
+  policy: ActivityBrainAuthority['authorize'];
+  snapshots: BrainSnapshots;
+  credentials: CredentialProvider;
+  routes: BrainRoutes;
+}>;
+
+const required = ['executions', 'policy', 'snapshots', 'credentials', 'routes'] as const;
+
+// `audit` is the durable sink itself, never a callback: a sink that resolves without a committed row would let the
+// turn use an unrecorded outcome.
+export function createProductionBrain(ports: BrainPorts, collector: ContextCollector, audit: PostgresBrainAudit,
+  options: Readonly<{ deadlineMs?: number; now?: () => number }> = {}): BrainTurns {
+  for (const name of required) {
+    const port: unknown = ports?.[name];
+    const usable = name === 'executions' ? typeof (port as BrainExecutionResolver | undefined)?.resolve === 'function'
+      : name === 'snapshots' ? typeof (port as BrainSnapshots | undefined)?.resolve === 'function'
+        && typeof (port as BrainSnapshots | undefined)?.derived === 'function'
+        : typeof port === 'function';
+    if (!usable) throw new Error(`brain_port_required:${name}`);
+  }
+  if (!collector) throw new Error('brain_port_required:collector');
+  // The exact class, frozen at construction: a subclass or a replaced `record` is not the durable sink.
+  if (!audit || Object.getPrototypeOf(audit) !== PostgresBrainAudit.prototype || !Object.isFrozen(audit)) {
+    throw new Error('brain_port_required:audit');
+  }
+  return createBrainTurns({
+    executions: ports.executions, policy: ports.policy, snapshots: ports.snapshots, credentials: ports.credentials,
+    routes: ports.routes, collector, record: audit.record,
+    ...(options.deadlineMs === undefined ? {} : { deadlineMs: options.deadlineMs }), ...(options.now ? { now: options.now } : {}),
+  });
+}
+
+// The production composition root of the reasoning Activity. Every turn (builder, critique slot, resume, handoff and
+// scheduled turn) passes the live Brain gate; `brain` is set last so no other field can replace it. The root builds
+// the durable audit itself from the reasoning worker's broker and context, so no caller can substitute a sink.
+export function createProductionReasoning(config: Omit<ReasoningConfig, 'brain'> & {
+  brainPorts: BrainPorts; collector: ContextCollector; brainOptions?: Parameters<typeof createProductionBrain>[3];
+  auditTimeoutMs?: number;
+}): Promise<RunReasoning> {
+  const { brainPorts, collector, brainOptions, auditTimeoutMs, ...reasoning } = config;
+  const audit = new PostgresBrainAudit(reasoning.broker, reasoning.store.context, auditTimeoutMs);
+  const brain = createProductionBrain(brainPorts, collector, audit, brainOptions);
+  return createReasoningActivity({ ...reasoning, brain });
+}

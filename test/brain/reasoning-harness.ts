@@ -13,7 +13,9 @@ import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { critiqueRequests } from '../../src/planning/critique.ts';
 import type { PlanCritic } from '../../src/planning/critique.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
+import type { TenantContext } from '../../src/contracts/identity.ts';
 import { createReasoningActivity } from '../../src/reasoning/activity.ts';
+import { createProductionReasoning } from '../../src/reasoning/root.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
 import type { Role } from '../../src/reasoning/routes.ts';
 import { parseTurn } from '../../src/reasoning/store.ts';
@@ -44,10 +46,28 @@ function turnFor(role: Role, input: ScopedEvidence, critiqueRequestDigest?: stri
   return parseTurn({ args, intent, attempt, invocation });
 }
 
+// `production` builds the Activity through the src composition root, which writes the durable audit through this
+// broker as `context` (the reasoning worker's own). Outcomes are captured only after their audit transaction commits.
+export type Production = { broker: Pick<ConnectionBroker, 'run'>; context?: TenantContext; auditTimeoutMs?: number };
+
+// Wraps the audit broker: an outcome counts as used by the turn only once its BrainRecord transaction committed.
+function committed(broker: Pick<ConnectionBroker, 'run'>, outcomes: BrainTurnOutcome[]): ConnectionBroker {
+  return { run: async (context, request, work, signal) => {
+    let written: BrainTurnOutcome | undefined;
+    const result = await broker.run(context, request, sql => work({ ...sql, query: async (statement, parameters) => {
+      const rows = await sql.query(statement, parameters);
+      if (statement.includes('INSERT INTO v2.brain_turn_records')) written = parameters?.[9] as BrainTurnOutcome;
+      return rows;
+    } }), signal);
+    if (written) outcomes.push(written);
+    return result;
+  } } as Pick<ConnectionBroker, 'run'> as ConnectionBroker;
+}
+
 // The real reasoning Activity with a stub store: the Brain gate must run before
 // assembly, budget reservation and any model launch.
 export async function harness(t: TestContext, role: Role,
-  options: { critique?: boolean; stopAtAssembly?: boolean; text?: string; v1Reserved?: boolean } = {}) {
+  options: { critique?: boolean; stopAtAssembly?: boolean; text?: string; v1Reserved?: boolean; production?: Production } = {}) {
   const world = brainWorld(options.text);
   const outcomes: BrainTurnOutcome[] = [];
   const brain: BrainTurns = async (turn, signal) => {
@@ -66,7 +86,7 @@ export async function harness(t: TestContext, role: Role,
   const calls = { stages: [] as string[], reserve: 0, checkpoints: [] as Checkpoint[], notices: [] as string[], noticeProviders: [] as unknown[], apiTurn: 0,
     finish: 0, defer: 0, prepare: 0, effects: 0, planDigests: 0, recipients: 0 };
   const store = {
-    context: authenticate('worker'),
+    context: options.production?.context ?? authenticate('worker'),
     load: () => Promise.resolve({ kind: 'ready' as const, turn, ownerTask: { objective: 'Read the frozen Brain evidence.' } }),
     evidence: <T>(_path: unknown, _args: unknown, stage: string, signal: AbortSignal,
       consume: (items: readonly Collected[], signal: AbortSignal) => T | Promise<T>) => {
@@ -105,7 +125,7 @@ export async function harness(t: TestContext, role: Role,
       return result as Awaited<ReturnType<Review>>;
     },
   };
-  const run = await createReasoningActivity({
+  const deps = {
     store: store as unknown as ReasoningStore, slots, launcher, root, window: 'fixture',
     broker: new ConnectionBroker({ connect: fail, end: fail }, { head: fail }),
     // Effect dispatch, plan approval digests and handoff recipients are the paths a tool call or
@@ -116,12 +136,17 @@ export async function harness(t: TestContext, role: Role,
     requirements: () => Promise.resolve(requirements),
     v1Permit: () => Promise.resolve(options.v1Reserved ? null : () => {}),
     apiTurn: () => { calls.apiTurn++; return fail(); },
-    brain,
     critique: { critic: critic as unknown as PlanCritic, resolve: () => Promise.resolve({
       candidate: { plan: planAuthority().plan, canonicalBytes: '', digest: hash },
       authority: { live: planAuthority(), policy, requirements, evidence: [world.evidence], readAuthor: fail },
     }) },
-  });
+  };
+  const production = options.production;
+  const run = production
+    ? await createProductionReasoning({ ...deps, broker: committed(production.broker, outcomes), brainPorts: world.ports,
+      collector: world.collector, brainOptions: { now: () => world.state.now },
+      ...(production.auditTimeoutMs === undefined ? {} : { auditTimeoutMs: production.auditTimeoutMs }) })
+    : await createReasoningActivity({ ...deps, brain });
   const path = { scope: goal.scope, goalId: goal.goalId };
   const order = {
     candidate: () => Promise.resolve({ status: 'ready', path }),

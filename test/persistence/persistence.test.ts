@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import pg from 'pg';
-import { migrations, recovery014Migrations, postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
+import { migrate, migrations, recovery014Migrations, postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
 import type { Connection, ConnectionPool } from '../../src/persistence/postgres.ts';
 import { FileDenialJournal, genesis, Recovery } from '../../src/persistence/journal.ts';
 import type { Denial } from '../../src/persistence/journal.ts';
@@ -30,11 +30,50 @@ void test('G3 migrations follow the launcher and Goal recovery migrations', asyn
 });
 
 void test('V2-014 preserves the S2 recovery cut when registering S3', async () => {
-  assert.deepEqual(migrations.slice(-4), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql', '0030_notice_openrouter.sql']);
+  assert.deepEqual(migrations.slice(-5), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
+    '0030_notice_openrouter.sql', '0031_brain_turn_records.sql']);
   assert.deepEqual(recovery014Migrations, [...migrations.slice(0, migrations.indexOf('0026_policy.sql') + 1), '0027_policy_recovery.sql']);
   const recovery = await readFile(new URL('../../migrations/0027_policy_recovery.sql', import.meta.url), 'utf8');
   assert.equal(recovery.trim().split(';').filter(Boolean).length, 1);
   assert.match(recovery, /^REVOKE EXECUTE ON FUNCTION[\s\S]*FROM PUBLIC, v2_policy, v2_app, v2_runtime_admin, v2_provision, v2_recovery;\s*$/);
+});
+
+void test('A3S10-F-05 recovery accepts only exact rehearsed prefixes and their completed histories', async t => {
+  const rows = await Promise.all(migrations.map(async (name, index) => ({ ordinal: index + 1, name,
+    digest: sha256(await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8')) })));
+  for (const [name, length, approved] of [['S2', 25, true], ['S3', 26, true], ['0029', 27, false],
+    ['0031', 29, false], ['incomplete', 24, false], ['bad digest', 26, false]] as const) {
+    await t.test(name, async () => {
+      const history: { ordinal: number; name: string; digest: string }[] = rows.slice(0, length);
+      if (name === 'bad digest') history[2] = { ...rows[2]!, digest: '0'.repeat(64) };
+      const writes: string[] = [];
+      const pool: ConnectionPool = { end: () => Promise.resolve(), connect: () => Promise.resolve({
+        release() {},
+        query(statement, parameters = []) {
+          if (statement.startsWith('INSERT INTO public.v2_migration_history')) {
+            const [ordinal, name, digest] = parameters as [number, string, string];
+            history.push({ ordinal, name, digest });
+          } else if (!/^(BEGIN|COMMIT|ROLLBACK|SET LOCAL ROLE|SELECT |CREATE TABLE IF NOT EXISTS public.v2_migration_history)/.test(statement)) {
+            writes.push(statement);
+          }
+          return Promise.resolve({ rows: statement.startsWith('SELECT ordinal') ? [...history] : [], rowCount: null });
+        },
+      }) };
+      if (approved) {
+        await migrate(pool, undefined, 'recovery/014');
+        await migrate(pool, undefined, 'recovery/014');
+        assert.equal(writes.length, 1);
+        assert.match(writes[0]!, /^REVOKE EXECUTE/);
+        assert.deepEqual(history.slice(length).map(row => [row.ordinal, row.name]), [[length + 1, '0027_policy_recovery.sql']]);
+        await assert.rejects(migrate(pool), /unknown_migration_history/);
+      } else {
+        await assert.rejects(migrate(pool, undefined, 'recovery/014'),
+          name === 'bad digest' ? /migration_history_mismatch/ : /recovery_014_unapproved_prefix/);
+        assert.deepEqual(writes, []);
+        assert.equal(history.length, length);
+      }
+    });
+  }
 });
 
 void test('0009 keeps the migration role and brackets the policy function ownership transfers', async () => {

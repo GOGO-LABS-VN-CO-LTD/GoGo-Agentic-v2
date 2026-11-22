@@ -31,6 +31,8 @@ import { REPLAN_BUDGET, taskInputDigest } from '../../src/planning/replan.ts';
 import type { UsageInvocation, UsageLedgerRecord } from '../../src/contracts/usage.ts';
 import { apiReserveMicros, BenchmarkLedger, reserveG3 } from '../../src/persistence/benchmark.ts';
 import { bindTenantSettings, ConnectionBroker, migrate, migrations, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { PostgresBrainAudit } from '../../src/persistence/brain-audit.ts';
+import type { BrainTurnOutcome } from '../../src/brain/activity.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { deliverNext, loadPlan, lockGoal, workflowKey } from '../../src/persistence/commands.ts';
 import type { Command, CommandAuthority } from '../../src/persistence/commands.ts';
@@ -888,6 +890,130 @@ void test('PostgreSQL + pgvector persistence and restore', {
   }
 
 
+  await t.test('S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only', async () => {
+    const binding = (activityId: string, attempt = 1) => Object.freeze({
+      temporal: Object.freeze({ workflowId: 'goal-' + 'f'.repeat(64), runId: 'run-s10', activityId, attempt }),
+      path, participantId: 'builder:investigator', role: 'investigator', critiqueRequestDigest: null, deliveryAttemptId: 'attempt-s10',
+    });
+    const none: BrainTurnOutcome = { kind: 'none' };
+    const denied: BrainTurnOutcome = { kind: 'denied', snapshotDigest: sha256('snapshot'), receipts: [] };
+    const signal = new AbortController().signal;
+    const audit = new PostgresBrainAudit(broker, contexts.worker);
+    await audit.record(binding('1'), none, signal);
+    await audit.record(binding('1'), none, signal);
+    await assert.rejects(audit.record(binding('1'), denied, signal), /brain_record_conflict/);
+    await audit.record(binding('1', 2), denied, signal);
+    // A new process with its own pool and broker reads the same rows back for the exact Goal and participant.
+    const fresh = pool('test', 'app', 1, 's10-readback');
+    try {
+      const restarted = new PostgresBrainAudit(fixtureBroker(fresh, journal), contexts.worker);
+      assert.deepEqual((await restarted.read(path, 'builder:investigator')).map(row => [row.activityId, row.attempt, row.outcome.kind]),
+        [['1', 1, 'none'], ['1', 2, 'denied']]);
+      assert.deepEqual(await restarted.read(path, 'critic:' + 'a'.repeat(64)), []);
+      assert.deepEqual(await new PostgresBrainAudit(fixtureBroker(fresh, journal), contexts.b).read(path, 'builder:investigator'), []);
+
+      // Hide only the first COMMIT acknowledgement after PostgreSQL actually writes the receipt.
+      let hideAck = true;
+      const releases: (boolean | undefined)[] = [];
+      const dropAck: ConnectionPool = { end: () => fresh.end(), connect: async () => {
+        const client = await fresh.connect();
+        return { ...client, release(destroy) { releases.push(destroy); client.release(destroy); },
+          async query(statement, params) {
+            const result = await client.query(statement, params);
+            if (hideAck && statement === 'COMMIT') {
+              hideAck = false;
+              return new Promise<never>(() => undefined);
+            }
+            return result;
+          } };
+      } };
+      const uncertain = new PostgresBrainAudit(fixtureBroker(dropAck, journal), contexts.worker, 500);
+      await assert.rejects(uncertain.record(binding('lost-ack'), none, signal), /brain_record_commit_ack_lost/);
+      assert.deepEqual(releases, [true, false]);
+      await restarted.record(binding('lost-ack'), none, signal);
+      const receipts = await restarted.read(path, 'builder:investigator');
+      assert.equal(receipts.filter(row => row.activityId === 'lost-ack').length, 1);
+    } finally {
+      await close(fresh);
+    }
+    for (const write of ["UPDATE v2.brain_turn_records SET outcome='ok'", 'DELETE FROM v2.brain_turn_records']) {
+      await assert.rejects(broker.run(contexts.worker, control, sql => sql.query(write)), { code: '42501' });
+    }
+    await assert.rejects(new PostgresBrainAudit(broker, contexts.b).record(binding('foreign'), none, signal), { code: '42501' });
+
+    // A3S10-F-04: the body kind must equal the outcome; a missing or JSON-null kind is not an unreadable audit row.
+    for (const [label, body] of [['missing kind', {}], ['JSON null kind', { kind: null }]] as const) {
+      await assert.rejects(broker.run(contexts.worker, control, sql => sql.query(`INSERT INTO v2.brain_turn_records
+        (scope_id,goal_id,workflow_id,run_id,activity_id,attempt,participant_id,delivery_attempt_id,outcome,body)
+        VALUES ($1,$2,'goal-s10-f04','run-s10','f04',1,'builder:investigator','attempt-s10','none',$3)`,
+      [scopeKey(path.scope), path.goalId, body])), { code: '23514' }, label);
+    }
+
+    // A3S10-F-01: an INSERT blocked on a lock past the audit deadline must not commit once the lock is released.
+    const late = binding('late');
+    const keys = [scopeKey(path.scope), path.goalId, late.temporal.workflowId, late.temporal.runId, 'late', 1, late.participantId];
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let locked!: () => void;
+    const holding = new Promise<void>(resolve => { locked = resolve; });
+    const holder = broker.run(contexts.worker, control, async sql => {
+      await sql.query(`INSERT INTO v2.brain_turn_records
+        (scope_id,goal_id,workflow_id,run_id,activity_id,attempt,participant_id,delivery_attempt_id,outcome,body)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,'attempt-s10','none','{"kind":"none"}')`, keys);
+      locked();
+      await held;
+      throw new Error('holder_rollback');
+    });
+    const auditPool = pool('test', 'app', 1, 's10-late');
+    try {
+      await holding;
+      const runs: Promise<unknown>[] = [];
+      const auditBroker = fixtureBroker(auditPool, journal);
+      const tracked: Pick<ConnectionBroker, 'run'> = { run: (context, request, work, signal) => {
+        const run = auditBroker.run(context, request, work, signal);
+        runs.push(run.catch(() => undefined));
+        return run;
+      } };
+      const started = Date.now();
+      await assert.rejects(new PostgresBrainAudit(tracked, contexts.worker, 300).record(late, none, signal));
+      assert.ok(Date.now() - started < 2_000, 'the audit gives up at its deadline');
+      await delay(300);
+      release();
+      await assert.rejects(holder, /holder_rollback/);
+      // Wait for the audit transaction itself to finish (COMMIT or ROLLBACK), then read from a fresh pool.
+      await Promise.race([Promise.all(runs), delay(10_000).then(() => assert.fail('audit transaction did not settle'))]);
+      const fresh = pool('test', 'app', 1, 's10-late-readback');
+      try {
+        const rows = await new PostgresBrainAudit(fixtureBroker(fresh, journal), contexts.worker).read(path, late.participantId);
+        assert.deepEqual(rows.filter(row => row.activityId === 'late'), [], 'no late record after the turn saw unavailable');
+      } finally {
+        await close(fresh);
+      }
+    } finally {
+      release();
+      await holder.catch(() => undefined);
+      await close(auditPool);
+    }
+  });
+
+  // Build exactly the normal history that the historical deployment had on disk.
+  async function applyHistoricalMigrations(db: ConnectionPool, through: typeof migrations[number]) {
+    await withConnection(db, client => transaction(client, async sql => {
+      await sql.query('SET LOCAL ROLE v2_owner');
+      await sql.query(`CREATE TABLE IF NOT EXISTS public.v2_migration_history
+        (ordinal integer PRIMARY KEY, name text NOT NULL UNIQUE, digest text NOT NULL)`);
+      const history = await sql.query('SELECT name FROM public.v2_migration_history ORDER BY ordinal');
+      assert.deepEqual(history.rows.map(row => row.name), migrations.slice(0, history.rows.length));
+      for (const [index, name] of migrations.slice(0, migrations.indexOf(through) + 1).entries()) {
+        if (index < history.rows.length) continue;
+        const source = await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8');
+        await sql.query(source);
+        if (name === '0011_reasoning_recovery.sql') await migrateReasoningContent(sql);
+        await sql.query('INSERT INTO public.v2_migration_history VALUES ($1,$2,$3)', [index + 1, name, sha256(source)]);
+      }
+    }));
+  }
+
   // These ingress cases commit their own audit/outbox rows. Keep them outside the legacy restore baseline.
   await t.test('S4a PostgreSQL ingress', async suite => {
     const name = 'v2_s4a_ingress';
@@ -899,6 +1025,15 @@ void test('PostgreSQL + pgvector persistence and restore', {
     try {
       await inspect(admin, sql => sql.query(`GRANT CREATE ON DATABASE v2_s4a_ingress TO v2_owner;
         GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+      await suite.test('A3S10-F-05 recovery stops at 0029 before normal DDL or revocation', async () => {
+        await applyHistoricalMigrations(admin, '0029_command_policy.sql');
+        const history = () => withConnection(admin, sql => sql.query(
+          'SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal'));
+        const before = (await history()).rows;
+        assert.equal(before.at(-1)?.name, '0029_command_policy.sql');
+        await assert.rejects(migrate(admin, undefined, 'recovery/014'), /recovery_014_unapproved_prefix/);
+        assert.deepEqual((await history()).rows, before);
+      });
       await migrate(admin);
       await seedDeployment(admin);
       await seed(admin);
@@ -1132,17 +1267,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const policyRecovery = new Recovery(recover, denialJournal);
       await inspect(db, sql => sql.query(`GRANT CREATE ON DATABASE v2_policy_upgrade TO v2_owner;
         GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
-      await withConnection(db, client => transaction(client, async sql => {
-        await sql.query('SET LOCAL ROLE v2_owner');
-        await sql.query(`CREATE TABLE public.v2_migration_history
-          (ordinal integer PRIMARY KEY, name text NOT NULL UNIQUE, digest text NOT NULL)`);
-        for (const [index, name] of migrations.slice(0, migrations.indexOf('0026_policy.sql')).entries()) {
-          const source = await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8');
-          await sql.query(source);
-          if (name === '0011_reasoning_recovery.sql') await migrateReasoningContent(sql);
-          await sql.query('INSERT INTO public.v2_migration_history VALUES ($1,$2,$3)', [index + 1, name, sha256(source)]);
-        }
-      }));
+      await applyHistoricalMigrations(db, '0025_critique_attest_binding.sql');
       await seed(db);
       await policyRecovery.restore(() => Promise.resolve());
       const reader = fixtureBroker(application, denialJournal);
@@ -1155,7 +1280,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const brains = (await readBrain()).rows;
       assert.ok(brains.length > 0);
 
-      await migrate(db);
+      await applyHistoricalMigrations(db, '0028_policy_facts.sql');
       assert.equal((await readBrain()).rowCount, 0);
       await seedDeployment(db);
       assert.deepEqual((await readBrain()).rows, brains);

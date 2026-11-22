@@ -15,6 +15,7 @@ import type { Capability, Grant } from '../../src/contracts/expansion.ts';
 import type { GoalPath, Subject } from '../../src/contracts/scope.ts';
 import type { ConnectionBroker, Sql } from '../../src/persistence/postgres.ts';
 import { epoch, gogo, organization, owner, worker } from '../contracts/fixtures.ts';
+import type { BrainPorts } from '../../src/reasoning/root.ts';
 import { ScriptedAdapter } from './scripted.ts';
 
 export const time = Date.parse('2026-01-02T00:00:00Z');
@@ -135,7 +136,8 @@ export function brainWorld(text = 'Committed revision proof.') {
     state.credentials++;
     return Promise.resolve({ kind: 'principal', principalId: context.principal.subject.principalId, secret });
   };
-  const turns: BrainTurns = createBrainTurns({
+  // The live ports, also used by the production composition root in test/brain/composition-root.test.ts.
+  const ports: BrainPorts = {
     executions: { resolve(execution) {
       state.resolves.push(execution);
       if (state.resolverFails > 0) {
@@ -169,7 +171,7 @@ export function brainWorld(text = 'Committed revision proof.') {
       resolve: () => Promise.resolve(state.snapshot),
       derived: ref => ref.brain === brain || ref.brain === otherBrain,
     },
-    collector, credentials,
+    credentials,
     routes(verify) {
       state.routes++;
       state.verifiers.add(verify);
@@ -181,6 +183,9 @@ export function brainWorld(text = 'Committed revision proof.') {
         { binding: { ...binding, brain: otherBrain, dataset: { kind: 'opaque_id', id: datasets[otherBrain] }, limits }, adapter },
       ]);
     },
+  };
+  const turns: BrainTurns = createBrainTurns({
+    ...ports, collector,
     record(_binding, outcome) {
       if (state.recordFails) return Promise.reject(new Error('audit_unavailable'));
       state.records.push(outcome);
@@ -198,6 +203,6 @@ export function brainWorld(text = 'Committed revision proof.') {
     return new MockActivityEnvironment({ workflowExecution: { workflowId, runId }, activityId: info.activityId ?? '1',
       attempt: info.attempt ?? 1 }).run(turns, full, new AbortController().signal).then(value => BrainTurnOutcomeSchema.parse(value));
   };
-  return { adapter, bytes: main.bytes, candidate: main.candidate, collector, credentials, evidence: main.evidence,
+  return { ports, adapter, bytes: main.bytes, candidate: main.candidate, collector, credentials, evidence: main.evidence,
     extra, other, partition, run, snapshot: state.snapshot, source: main.source, state, turns, main, datasets };
 }

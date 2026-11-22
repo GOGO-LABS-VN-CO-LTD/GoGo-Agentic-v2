@@ -54,3 +54,7 @@ node --import tsx tools/generate-ac-baseline.ts --regenerate --change-record pat
 ```
 
 Set `AC_SOURCE_COMMIT` to the approved revision before running the command. Review the candidate diff, then update the TSV and the pinned SHA-256 together and include the change record with the update. Run `npm run check`.
+
+#### Brain-real host controls
+
+The Mac mini runner `gogo-brain-real` sits in runner group `brain-real`, restricted to `.github/workflows/brain-real.yml@refs/heads/develop`; a negative canary on 2026-11-22 confirmed GitHub enforces it. The job-started hook `deploy/cognee/runner-guard.sh` is a second layer on the host. Its Owner runbook (install, acceptance rows A1–A3, rollback) is the "Runner job guard" section of `deploy/cognee/README.md`.

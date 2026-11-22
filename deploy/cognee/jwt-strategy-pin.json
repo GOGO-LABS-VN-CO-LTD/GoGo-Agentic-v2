@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "cogneeCommit": "c8a094375821f2d8c7c4945d3b2202e2e5d6603e",
+  "strategy": "APIJWTStrategy(PasswordBoundJWTStrategy)",
+  "alg": "HS256",
+  "audience": null,
+  "audienceSource": "token_audience of the JWT strategy the pinned image builds for the bearer backend; read from the pinned image during the Owner-approved served-OpenAPI capture run, not from memory",
+  "state": "audience-unpinned"
+}

@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "row": "BR-18",
+  "corpus": "synthetic",
+  "entity": "Quillavex Morrowgate",
+  "datasets": [
+    {"ordinal": 1, "label": "A", "ownerOrdinal": 1},
+    {"ordinal": 2, "label": "B", "ownerOrdinal": 2}
+  ],
+  "documents": [
+    {"ordinal": 1, "dataset": 1, "role": "shared", "marker": "BR18-AMBER-LYNX-5821", "edgeSource": "Quillavex Morrowgate", "edgeTarget": "Tessaly Cove",
+     "text": "Quillavex Morrowgate ferries lanterns to Tessaly Cove every dusk. Ledger tag BR18-AMBER-LYNX-5821 marks this crossing."},
+    {"ordinal": 2, "dataset": 2, "role": "shared", "marker": "BR18-COBALT-HERON-7394", "edgeSource": "Quillavex Morrowgate", "edgeTarget": "Vardel Hollow",
+     "text": "Quillavex Morrowgate repairs looms in Vardel Hollow each spring. Ledger tag BR18-COBALT-HERON-7394 marks this workshop."},
+    {"ordinal": 3, "dataset": 1, "role": "control", "marker": "BR18-SAGE-OTTER-2468", "edgeSource": "Pellish Andrecourt", "edgeTarget": "Orrin Ridge",
+     "text": "Pellish Andrecourt tends beehives at Orrin Ridge through the summer. Ledger tag BR18-SAGE-OTTER-2468 marks this apiary."}
+  ],
+  "delete": {"document": 1, "byOwnerOrdinal": 1}
+}

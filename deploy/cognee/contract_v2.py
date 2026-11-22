@@ -21,6 +21,7 @@ def _load(name):
 
 cops = _load("cops")
 sampler = _load("sampler")
+br18 = _load("br18")
 Refused = cops.Refused
 
 LEGACY_FILES = ("tap.log", "stats.jsonl", "cognee-redacted.log", "auth-posture.txt", "pin.json", "rebuild-time.json")
@@ -64,7 +65,11 @@ def _number(value):
 
 def validate_partition_probe(value, run_id, candidate_sha):
     _bound(value, run_id, candidate_sha, {"version", "runId", "candidateSha", "fixtures", "eventId", "probeInterval",
-                                          "detectors", "e5Ref"})
+                                          "detectors", "e5Ref", "br18"})
+    # A3 S2: the BR-18 before/after probes, delete event, redacted facts and verdict. The full
+    # recomputation against the sealed journal is br18.validate_section (SA decision 3/4).
+    if type(value["br18"]) is not dict or set(value["br18"]) != br18.SECTION_KEYS:
+        raise Refused("partition_probe_br18")
     if type(value["eventId"]) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", value["eventId"]):
         raise Refused("partition_probe_event_id")
     fixtures = value["fixtures"]

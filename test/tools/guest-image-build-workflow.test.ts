@@ -151,6 +151,16 @@ void test('GOGO-82 build verifies every input by sha256 and pinned signer before
       `unverified download ${file}`);
   }
   assert.match(builder, /check_sha "\$keyring" "\$\(lock \.ubuntu\.keyring\.sha256\)"/);
+  // GIB-F-06: the Packages hash comes from gpgv's verified output, never from the raw InRelease bytes.
+  assert.match(builder, /args\+=\(--output "\$sig\.verified" "\$sig"\)/);
+  assert.match(builder, /inside && \$3 == path \{ print \$1 \}' "\$dl\/docker-InRelease\.verified"\)/);
+  assert.equal((builder.match(/"\$dl\/docker-InRelease"/g) ?? []).length, 2);
+  // GIB-F-04: the extra lockfile's commit is evidence.
+  assert.match(source('extra-lock.sh'), /printf '%s\\n' "\$sha" > "\$dest\/commit"/);
+  assert.match(builder, /extra_lock_sha=\$\(cat "\$extra\/commit"\)\n  \[\[ \$extra_lock_sha =~ \^\[0-9a-f\]\{40\}\$ \]\] \|\| fail/);
+  assert.match(builder, /extraLockSha: \(if \$extraLockSha == "" then null else \$extraLockSha end\)/);
+  assert.match(builder, /jq -er '\.images\[\] \| "\\\(\.ref\) \\\(\.amd64\)"' "\$lockfile" > "\$payload\/images\.txt"/);
+  assert.match(builder, /for file in status provision\.log versions\.txt images-verified\.txt; do/);
   assert.match(builder, /node "\$here\/lock\.ts" prepare "\$repo" "\$lockfile" /);
   // The build VM gets the docker .debs on the payload disk and never talks to download.docker.com.
   assert.doesNotMatch(source('provision.sh'), /download\.docker\.com|curl |wget /);
@@ -173,8 +183,16 @@ void test('GOGO-82 provisioning follows design step 2: admission uid 1000, rootl
     /for controller in cpu cpuset io memory pids; do/,
     /systemctl disable --now docker\.service docker\.socket containerd\.service/,
     /as_user docker pull --quiet "\$ref"/,
-    /grep -qx "\$repo@\$\{ref##\*@\}"/,
+    /grep -x "\$repo@\$\{ref##\*@\}" >\/dev\/null/,
+    /while read -r ref amd64; do/,
+    // GIB-F-05: the locked linux/amd64 manifest is checked after the pull, without -q under pipefail.
+    /if ! as_user docker save --platform linux\/amd64 "\$ref" \| tar -t \| grep -x "blobs\/sha256\/\$\{amd64#sha256:\}" >\/dev\/null; then/,
+    /echo "\$ref linux\/amd64 \$amd64" >> "\$stage\/images-verified\.txt"/,
     /done < "\$payload\/images\.txt"/,
+    // GIB-F-03: npm may write only its cache in the admission home.
+    /find "\/home\/\$user" -mindepth 1 -path "\/home\/\$user\/\.npm" -prune -o -print/,
+    /home_paths > \/run\/home-before\.txt\nfor dir in "\$payload"\/npm\/\*\/; do/,
+    /done\nhome_paths > \/run\/home-after\.txt\nif ! diff \/run\/home-before\.txt \/run\/home-after\.txt; then .*exit 1; fi/,
     /as_user npm ci --ignore-scripts --no-audit --no-fund --registry="\$registry"/,
     /as_user npm ci --offline --ignore-scripts --no-audit --no-fund/,
     /rm -rf "\$work\/node_modules"/,
@@ -191,6 +209,7 @@ void test('GOGO-82 provisioning follows design step 2: admission uid 1000, rootl
     /echo ok > "\$stage\/status"\n$/,
   ]) assert.match(p, pattern);
   assert.doesNotMatch(p, /usermod -aG|adduser .* (?:sudo|dialout|tty|docker)|NOPASSWD|docker load/);
+  assert.doesNotMatch(p, /^\s*find "\/home\/\$user".*\.local\/share\/docker/m);
   const lock = JSON.parse(source('inputs.lock.json')) as { apt: { remove: string[] } };
   assert.deepEqual(lock.apt.remove, ['openssh-server', 'snapd']);
   assert.match(source('build.sh'), /^users: \[\]$/m);
@@ -229,6 +248,8 @@ function publishRun(t: TestContext, env: Record<string, string>, aws: (sha: stri
   const tool = (name: string, lines: string[]) => writeFileSync(join(bin, name),
     [`#!${process.execPath}`, "const fs = require('node:fs');", 'const args = process.argv.slice(2);', ...lines].join('\n'), { mode: 0o755 });
   tool('aws', [`fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');`, ...aws(sha)]);
+  // CI's check container has no jq: publish.sh must not need it.
+  tool('jq', ['process.exit(127);']);
   tool('curl', [
     "if (args.includes('--location')) process.exit(9);",
     "fs.writeFileSync(args[args.indexOf('--dump-header') + 1], 'HTTP/2 200\\r\\ncontent-type: application/octet-stream\\r\\n\\r\\n');",

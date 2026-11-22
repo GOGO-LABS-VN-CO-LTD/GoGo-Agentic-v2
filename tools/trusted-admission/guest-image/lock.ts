@@ -106,7 +106,13 @@ export function registryFindings(lockfile: string, registry: InputLock['npmRegis
   if (!parsed.success) return ['Lockfile is not an npm v3 lockfile'];
   const findings: string[] = [];
   for (const [path, entry] of Object.entries(parsed.data.packages)) {
-    if (path === '' || (entry.inBundle && !entry.resolved)) continue;
+    if (path === '') continue;
+    // Workspace or out-of-tree keys would let npm read a local path instead of a registry tarball.
+    if (!path.startsWith('node_modules/')) {
+      findings.push(`${path} is not under node_modules/`);
+      continue;
+    }
+    if (entry.inBundle && !entry.resolved) continue;
     if (entry.link) findings.push(`${path} is a linked package`);
     else if (!entry.resolved?.startsWith(registry)) findings.push(`${path} resolves outside ${registry}`);
     else if (!entry.integrity?.startsWith('sha512-')) findings.push(`${path} has no sha512 integrity`);

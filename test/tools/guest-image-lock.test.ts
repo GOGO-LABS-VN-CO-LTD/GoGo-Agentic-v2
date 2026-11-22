@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -118,6 +119,48 @@ void test('GOGO-82 refuses lockfiles that resolve outside registry.npmjs.org', (
     assert.match(registryFindings(lockfile({ 'node_modules/a': entry }), registry).join('\n'), finding);
   }
   assert.deepEqual(registryFindings(lockfile({ 'node_modules/a': ok }, 2), registry), ['Lockfile is not an npm v3 lockfile']);
+});
+
+// GIB-F-03: the guest repeats the registry check where npm runs (provision.sh); both must refuse the same lockfiles.
+const guestCheck = (() => {
+  const match = /node -e '\n([\s\S]*?)\n  ' "\$work\/package-lock\.json" "\$registry"/.exec(
+    readFileSync(join(root, 'tools/trusted-admission/guest-image/provision.sh'), 'utf8'));
+  assert.ok(match?.[1], 'provision.sh registry check not found');
+  return match[1];
+})();
+function guestAccepts(t: TestContext, text: string) {
+  const dir = mkdtempSync(join(tmpdir(), 'guest-image-npm-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'package-lock.json'), text);
+  const result = spawnSync(process.execPath, ['-e', guestCheck, join(dir, 'package-lock.json'), realLock.npmRegistry], { encoding: 'utf8' });
+  return result.status === 0;
+}
+
+void test('GIB-F-03 every package key other than the root must sit under node_modules/, on the host and in the guest', t => {
+  const registry = realLock.npmRegistry;
+  const accepted = [
+    readFileSync(join(root, 'package-lock.json'), 'utf8'),
+    lockfile({ 'node_modules/a': ok, 'node_modules/a/node_modules/b': { inBundle: true } }),
+  ];
+  for (const text of accepted) {
+    assert.deepEqual(registryFindings(text, registry), []);
+    assert.equal(guestAccepts(t, text), true);
+  }
+  const refused: [Record<string, object>, RegExp][] = [
+    [{ 'packages/a': ok }, /packages\/a is not under node_modules\//],
+    [{ 'packages/a': { inBundle: true } }, /packages\/a is not under node_modules\//],
+    [{ '../outside': ok }, /\.\.\/outside is not under node_modules\//],
+    [{ 'node_modules/a': { ...ok, resolved: 'git+ssh://git@github.com/x/a.git#0123' } }, /resolves outside/],
+    [{ 'node_modules/a': { link: true, resolved: 'packages/a' } }, /linked package/],
+    [{ 'node_modules/a': { ...ok, integrity: 'sha1-abc' } }, /no sha512 integrity/],
+    [{ 'node_modules/a': { inBundle: true, resolved: 'https://example.test/a.tgz', integrity: 'sha512-x' } }, /resolves outside/],
+  ];
+  for (const [packages, finding] of refused) {
+    const text = lockfile(packages);
+    assert.match(registryFindings(text, registry).join('\n'), finding);
+    assert.equal(guestAccepts(t, text), false, JSON.stringify(packages));
+  }
+  assert.equal(guestAccepts(t, lockfile({ 'node_modules/a': ok }, 2)), false);
 });
 
 void test('GOGO-82 prepare checks every cached lockfile and records exactly their sha256 values', t => {

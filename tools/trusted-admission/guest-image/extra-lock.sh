@@ -23,5 +23,6 @@ for file in package.json package-lock.json; do
   (( $(git -C "$git_dir" cat-file -s "$sha:$file") <= 16777216 )) || { echo "::error::$file is larger than 16 MiB"; exit 1; }
   git -C "$git_dir" show "$sha:$file" > "$dest/$file"
 done
-chmod 0644 "$dest"/package.json "$dest"/package-lock.json
+printf '%s\n' "$sha" > "$dest/commit"
+chmod 0644 "$dest"/package.json "$dest"/package-lock.json "$dest/commit"
 echo "extra lockfile sha256 $(sha256sum "$dest/package-lock.json" | cut -d' ' -f1) from $sha"

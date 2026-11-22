@@ -32,10 +32,13 @@ fetch() {
 }
 check_sha() { [[ "$(sha256sum "$1" | cut -d' ' -f1)" == "$2" ]] || fail "sha256 mismatch for $(basename "$1")"; }
 # verify_sig KEYRING SIGNATURE DATA FINGERPRINT...: gpgv exit 0 is not enough, the VALIDSIG signer must be pinned.
+# DATA '' = inline-signed file: gpgv writes only the verified content to SIGNATURE.verified, which is what callers read.
 verify_sig() {
-  local keyring=$1 sig=$2 data=$3 status want
+  local keyring=$1 sig=$2 data=$3 status want args
   shift 3
-  status=$(gpgv --keyring "$keyring" --status-fd 1 "$sig" ${data:+"$data"} 2>/dev/null) || fail "bad signature: $(basename "$sig")"
+  args=(--keyring "$keyring" --status-fd 1)
+  if [[ -n $data ]]; then args+=("$sig" "$data"); else rm -f "$sig.verified"; args+=(--output "$sig.verified" "$sig"); fi
+  status=$(gpgv "${args[@]}" 2>/dev/null) || fail "bad signature: $(basename "$sig")"
   [[ $(grep -c '^\[GNUPG:\] VALIDSIG ' <<<"$status") -eq 1 ]] || fail "expected one VALIDSIG for $(basename "$sig")"
   for want in "$@"; do
     awk -v want="$want" '$2 == "VALIDSIG" && ($3 == want || $NF == want) { found = 1 } END { exit !found }' <<<"$status" && return 0
@@ -46,7 +49,10 @@ verify_sig() {
 echo '::group::Lockfiles and repository pins'
 cp "$repo/package.json" "$repo/package-lock.json" "$payload/npm/0/"
 lock_dirs=("$payload/npm/0")
+extra_lock_sha=''
 if [[ -n $extra ]]; then
+  extra_lock_sha=$(cat "$extra/commit")
+  [[ $extra_lock_sha =~ ^[0-9a-f]{40}$ ]] || fail 'extra lockfile directory has no valid commit record'
   mkdir -p "$payload/npm/1"
   cp "$extra/package.json" "$extra/package-lock.json" "$payload/npm/1/"
   lock_dirs+=("$payload/npm/1")
@@ -95,7 +101,7 @@ component=$(lock .docker.component)
 fetch "$docker_repo/dists/$suite/InRelease" "$dl/docker-InRelease"
 verify_sig "$dl/docker.gpg" "$dl/docker-InRelease" '' "$(lock .docker.keyFingerprint)"
 packages_sha=$(awk -v path="$component/binary-amd64/Packages" '
-  /^SHA256:/ { inside = 1; next } /^[^ ]/ { inside = 0 } inside && $3 == path { print $1 }' "$dl/docker-InRelease")
+  /^SHA256:/ { inside = 1; next } /^[^ ]/ { inside = 0 } inside && $3 == path { print $1 }' "$dl/docker-InRelease.verified")
 [[ $packages_sha =~ ^[0-9a-f]{64}$ ]] || fail 'Docker InRelease lists no Packages sha256'
 fetch "$docker_repo/dists/$suite/$component/binary-amd64/Packages" "$dl/docker-Packages"
 check_sha "$dl/docker-Packages" "$packages_sha"
@@ -140,7 +146,8 @@ install -m 0755 "$bin/syft" "$payload/syft"
 install -m 0644 "$here/provision.sh" "$here/admission-supervisor.service" "$here/99-admission-ttyS1.rules" \
   "$here/delegate.conf" "$payload/"
 cp "$evidence/inputs.lock.resolved.json" "$payload/inputs.lock.json"
-lock '.images[].ref' > "$payload/images.txt"
+# One line per image: repo:tag@index-digest and the linux/amd64 manifest digest provision.sh must find after pull.
+jq -er '.images[] | "\(.ref) \(.amd64)"' "$lockfile" > "$payload/images.txt"
 {
   printf 'APT_URI=%q\n' "$(lock .apt.uri)"
   for key in suites components packages remove; do
@@ -183,7 +190,7 @@ truncate -s '<16M' "$work/serial.log"
 cp "$work/serial.log" "$evidence/build-serial.log"
 [[ $qemu_exit -eq 0 ]] || fail "build VM exited with $qemu_exit (124 = timeout after ${vm_timeout}s)"
 tar -xf "$work/out.raw" -C "$work/vmout" --no-same-owner --no-same-permissions
-for file in status provision.log versions.txt; do
+for file in status provision.log versions.txt images-verified.txt; do
   if [[ -f $work/vmout/$file && ! -L $work/vmout/$file ]]; then cp "$work/vmout/$file" "$evidence/"; fi
 done
 if [[ -f $work/vmout/rootfs.spdx.json && ! -L $work/vmout/rootfs.spdx.json ]]; then
@@ -225,8 +232,8 @@ jq -n --arg builtAt "$built_at" --arg sha256 "$image_sha" --argjson bytes "$byte
   --arg key "admission-guest-$(date -u +%Y%m%d)-${image_sha:0:12}.qcow2" \
   --arg inputsLockSha256 "$(sha256sum "$lockfile" | cut -d' ' -f1)" \
   --arg qemu "$(qemu-system-x86_64 --version | head -1)" --argjson info "$info" \
-  --slurpfile resolved "$evidence/inputs.lock.resolved.json" \
-  '{ builtAt: $builtAt, sha256: $sha256, bytes: $bytes, key: $key, inputsLockSha256: $inputsLockSha256,
+  --slurpfile resolved "$evidence/inputs.lock.resolved.json" --arg extraLockSha "$extra_lock_sha" \
+  '{ builtAt: $builtAt, extraLockSha: (if $extraLockSha == "" then null else $extraLockSha end), sha256: $sha256, bytes: $bytes, key: $key, inputsLockSha256: $inputsLockSha256,
      dockerBranch: $resolved[0].docker.branch, aptSnapshot: $resolved[0].apt.snapshot, npmLocks: $resolved[0].npmLocks,
      hostQemu: $qemu, virtualSize: $info."virtual-size" }' > "$evidence/build.json"
 cat "$evidence/build.json"

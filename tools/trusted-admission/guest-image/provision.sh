@@ -88,14 +88,26 @@ for controller in cpu cpuset io memory pids; do [[ " $controllers " == *" $contr
 as_user docker buildx version
 
 echo '== test images by repo:tag@index-digest (pull keeps RepoDigests)'
-while read -r ref; do
+while read -r ref amd64; do
   as_user docker pull --quiet "$ref"
   repo=${ref%%:*}
-  as_user docker image inspect --format '{{join .RepoDigests " "}}' "$ref" | tr ' ' '\n' | grep -qx "$repo@${ref##*@}"
+  as_user docker image inspect --format '{{join .RepoDigests " "}}' "$ref" | tr ' ' '\n' | grep -x "$repo@${ref##*@}" >/dev/null
+  # The pulled linux/amd64 manifest must be the locked one: its blob is in the image's own export.
+  # grep reads the whole listing (no -q), so pipefail never sees a SIGPIPE from docker save or tar.
+  if ! as_user docker save --platform linux/amd64 "$ref" | tar -t | grep -x "blobs/sha256/${amd64#sha256:}" >/dev/null; then
+    echo "$ref: linux/amd64 manifest $amd64 not found in the pulled image"; exit 1
+  fi
+  echo "$ref linux/amd64 $amd64" >> "$stage/images-verified.txt"
 done < "$payload/images.txt"
 
 echo '== npm cache (registry only, no scripts)'
 registry=$NPM_REGISTRY
+# npm ci --ignore-scripts may write only its cache: record every path in the home outside ~/.npm and
+# require the same set afterwards.
+home_paths() {
+  find "/home/$user" -mindepth 1 -path "/home/$user/.npm" -prune -o -print | LC_ALL=C sort
+}
+home_paths > /run/home-before.txt
 for dir in "$payload"/npm/*/; do
   work=$(mktemp -d "/home/$user/npm-build.XXXXXX")
   cp "$dir/package.json" "$dir/package-lock.json" "$work/"
@@ -104,8 +116,8 @@ for dir in "$payload"/npm/*/; do
   /usr/local/bin/node -e '
     const [file, registry] = process.argv.slice(1);
     const lock = JSON.parse(require("node:fs").readFileSync(file, "utf8"));
-    const bad = Object.entries(lock.packages).filter(([path, entry]) => path !== "" && !(entry.inBundle && !entry.resolved) &&
-      (entry.link || !String(entry.resolved).startsWith(registry) || !String(entry.integrity).startsWith("sha512-")));
+    const bad = Object.entries(lock.packages).filter(([path, entry]) => path !== "" && (!path.startsWith("node_modules/") ||
+      !(entry.inBundle && !entry.resolved) && (entry.link || !String(entry.resolved).startsWith(registry) || !String(entry.integrity).startsWith("sha512-"))));
     if (lock.lockfileVersion !== 3 || bad.length) { console.error("lockfile resolves outside", registry, bad.slice(0, 5)); process.exit(1); }
   ' "$work/package-lock.json" "$registry"
   (cd "$work" && as_user npm ci --ignore-scripts --no-audit --no-fund --registry="$registry" >/dev/null)
@@ -114,6 +126,9 @@ for dir in "$payload"/npm/*/; do
   (cd "$work" && as_user npm ci --offline --ignore-scripts --no-audit --no-fund >/dev/null)
   rm -rf "$work"
 done
+home_paths > /run/home-after.txt
+if ! diff /run/home-before.txt /run/home-after.txt; then echo 'npm wrote outside ~/.npm in the admission home'; exit 1; fi
+rm -f /run/home-before.txt /run/home-after.txt
 rm -rf "/home/$user/.npm/_logs" "/home/$user/.npm/_update-notifier-last-checked"
 
 echo '== supervisor + serial port'

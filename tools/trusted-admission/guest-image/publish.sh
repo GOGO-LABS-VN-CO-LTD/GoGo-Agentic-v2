@@ -8,8 +8,18 @@ out=$1
 evidence="$out/evidence"
 image="$out/guest.qcow2"
 summary=${GITHUB_STEP_SUMMARY:-/dev/null}
-key=$(jq -er .key "$evidence/build.json")
-sha=$(jq -er .sha256 "$evidence/build.json")
+# node, not jq: the workflow sets up Node and the CI check container has no jq. Values travel in env, never in code.
+json_field() { FILE=$1 FIELD=$2 node -e 'const v = JSON.parse(require("node:fs").readFileSync(process.env.FILE, "utf8"))[process.env.FIELD]; if (typeof v !== "string") process.exit(1); process.stdout.write(v);'; }
+write_publish() {
+  KEY=$key SHA=$sha node -e '
+    const [file, uploaded, extra] = process.argv.slice(1);
+    const record = uploaded === "false"
+      ? { uploaded: false, reason: "secrets absent", missing: extra.split(" "), key: process.env.KEY, sha256: process.env.SHA }
+      : { uploaded: true, object: uploaded, key: process.env.KEY, sha256: process.env.SHA, publicCheck: { http: 200, redirect: false, sha256Match: true } };
+    require("node:fs").writeFileSync(file, JSON.stringify(record, null, 2) + "\n");' "$evidence/publish.json" "$@"
+}
+key=$(json_field "$evidence/build.json" key)
+sha=$(json_field "$evidence/build.json" sha256)
 [[ $key =~ ^admission-guest-[0-9]{8}-[0-9a-f]{12}\.qcow2$ && ${key:25:12} == "${sha:0:12}" ]] || { echo '::error::invalid object key'; exit 1; }
 
 missing=()
@@ -20,8 +30,7 @@ if (( ${#missing[@]} )); then
   echo "::notice title=qcow2 NOT uploaded::guest-image-publish secrets absent (${missing[*]}). Build and self-acceptance ran; the image was discarded with the runner."
   # shellcheck disable=SC2016 # backticks are Markdown
   printf '\n**qcow2 NOT uploaded**: secrets absent (%s). Key would be `%s`, sha256 `%s`.\n' "${missing[*]}" "$key" "$sha" >> "$summary"
-  jq -n --arg key "$key" --arg sha256 "$sha" --arg missing "${missing[*]}" \
-    '{ uploaded: false, reason: "secrets absent", missing: ($missing | split(" ")), key: $key, sha256: $sha256 }' > "$evidence/publish.json"
+  write_publish false "${missing[*]}"
   exit 0
 fi
 [[ $(sha256sum "$image" | cut -d' ' -f1) == "$sha" ]] || { echo '::error::qcow2 changed after the build'; exit 1; }
@@ -38,7 +47,8 @@ head=$("${s3[@]}" head-object --bucket "$R2_BUCKET" --key "$key" --output json 2
 head_exit=$?
 set -e
 if (( head_exit == 0 )); then
-  if [[ $(jq -r '.Metadata.sha256 // empty' <<<"$head") == "$sha" ]]; then
+  stored=$(HEAD_JSON=$head node -e 'const m = JSON.parse(process.env.HEAD_JSON).Metadata; process.stdout.write(String((m && m.sha256) || ""));')
+  if [[ $stored == "$sha" ]]; then
     echo "::notice::$key already holds this image; not uploaded again"
     uploaded=existing
   else
@@ -60,9 +70,7 @@ public_sha=$(curl --fail --silent --show-error --proto '=https' --max-filesize 4
   { echo '::error::public URL download failed'; exit 1; }
 code=$(tr -d '\r' < "$headers" | awk 'NR == 1 { print $2 }')
 [[ $code == 200 && $public_sha == "$sha" ]] || { echo "::error::public URL check failed (HTTP $code, sha256 match: $([[ $public_sha == "$sha" ]] && echo yes || echo no))"; exit 1; }
-jq -n --arg key "$key" --arg sha256 "$sha" --arg uploaded "$uploaded" \
-  '{ uploaded: true, object: $uploaded, key: $key, sha256: $sha256, publicCheck: { http: 200, redirect: false, sha256Match: true } }' \
-  > "$evidence/publish.json"
+write_publish "$uploaded"
 # shellcheck disable=SC2016 # backticks are Markdown
 printf '\n**qcow2 uploaded** (%s): key `%s`, sha256 `%s`; public URL = GUEST_IMAGE_BASE_URL + key answered 200 without redirect, sha256 matched.\n' \
   "$uploaded" "$key" "$sha" >> "$summary"

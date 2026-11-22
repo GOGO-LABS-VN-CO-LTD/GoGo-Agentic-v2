@@ -113,31 +113,40 @@ export function captureGuestTap(directory: string): string {
   return result.stdout.toString('utf8');
 }
 
-function executeGuest(request: RequestManifest, gate: Gate) {
-  const pin: unknown = JSON.parse(readFileSync(new URL('./guest-image.json', import.meta.url), 'utf8'));
-  const image = requireGuestImage(pin);
+export type GuestImage = ReturnType<typeof requireGuestImage>;
+export interface GuestInput { head: string; pack: Buffer; script: string }
+export interface GuestHost {
+  run(tool: string, args: string[], options: { cwd: string; timeout: number }): Buffer;
+  boot(directory: string): string;
+}
+
+export const hostTimeout = 180_000;
+export const downloadMaxTime = 300;
+// The process limit stays above curl's own limit so curl reports the timeout and exits first.
+export const downloadTimeout = (downloadMaxTime + 30) * 1000;
+
+const systemHost: GuestHost = {
+  run: (tool, args, { cwd, timeout }) => execFileSync(tool, args, {
+    cwd, env: { PATH: process.env.PATH, HOME: cwd }, timeout, stdio: ['ignore', 'pipe', 'pipe'],
+  }),
+  boot: captureGuestTap,
+};
+
+// Shared by per-PR admission and the image smoke: download, verify and boot one pinned image.
+export function runGuest(image: GuestImage, input: GuestInput, host: GuestHost = systemHost) {
   const directory = mkdtempSync(join(tmpdir(), 'admission-guest-'));
-  const runHost = (tool: string, args: string[], timeout = 180_000) => execFileSync(tool, args, {
-    cwd: directory, env: { PATH: process.env.PATH, HOME: directory }, timeout,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  const runHost = (tool: string, args: string[], timeout = hostTimeout) => host.run(tool, args, { cwd: directory, timeout });
   try {
-    const objects = join(directory, 'objects');
     const seed = join(directory, 'seed');
-    mkdirSync(objects);
     mkdirSync(seed);
-    fetchObjects(objects, request.binding.pullRequest, true);
-    const measuredSha = git(objects, ['rev-parse', 'refs/admission/candidate']).toString().trim();
-    if (measuredSha !== request.binding.candidateSha) throw new Error('Candidate SHA changed before execution');
-    const pack = git(objects, ['pack-objects', '--stdout', '--revs'], { input: `${measuredSha}\n`, maxBuffer: 64 * 1024 * 1024 });
-    writeFileSync(join(seed, 'candidate.pack'), pack);
-    writeFileSync(join(seed, 'head'), `${measuredSha}\n`);
-    writeFileSync(join(seed, 'command'), `${gate.script}\n`);
+    writeFileSync(join(seed, 'candidate.pack'), input.pack);
+    writeFileSync(join(seed, 'head'), `${input.head}\n`);
+    writeFileSync(join(seed, 'command'), `${input.script}\n`);
     copyFileSync(new URL('./guest.sh', import.meta.url), join(seed, 'guest.sh'));
     // Only the seed is attached. No host filesystem, command files, socket, credentials or NIC.
     runHost('xorriso', ['-as', 'mkisofs', '-quiet', '-r', '-J', '-V', 'ADMISSION', '-o', 'seed.iso', seed]);
     runHost('curl', ['--fail', '--silent', '--show-error', '--proto', '=https', '--max-filesize', '4294967296',
-      '--output', 'guest.qcow2', '--url', image.url]);
+      '--max-time', String(downloadMaxTime), '--output', 'guest.qcow2', '--url', image.url], downloadTimeout);
     if (runHost('sha256sum', ['guest.qcow2']).toString().split(/\s/, 1)[0] !== image.sha256) {
       throw new Error('Admission guest image digest mismatch');
     }
@@ -147,12 +156,33 @@ function executeGuest(request: RequestManifest, gate: Gate) {
       throw new Error('Guest image must be self-contained');
     }
     chmodSync(join(directory, 'guest.qcow2'), 0o400);
-    const tap = captureGuestTap(directory);
-    return { measuredSha, observation: guestResult(measuredSha, gate,
-      boundedText(join(directory, 'status'), 512), tap) };
+    const tap = host.boot(directory);
+    return { status: boundedText(join(directory, 'status'), 512), tap };
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+}
+
+function preparePack(request: RequestManifest) {
+  const directory = mkdtempSync(join(tmpdir(), 'admission-pack-'));
+  try {
+    fetchObjects(directory, request.binding.pullRequest, true);
+    const head = git(directory, ['rev-parse', 'refs/admission/candidate']).toString().trim();
+    if (head !== request.binding.candidateSha) throw new Error('Candidate SHA changed before execution');
+    const pack = git(directory, ['pack-objects', '--stdout', '--revs'], { input: `${head}\n`, maxBuffer: 64 * 1024 * 1024 });
+    return { head, pack };
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+function executeGuest(request: RequestManifest, gate: Gate) {
+  const pin: unknown = JSON.parse(readFileSync(new URL('./guest-image.json', import.meta.url), 'utf8'));
+  // Refuse an unpinned image before any candidate object is fetched.
+  const image = requireGuestImage(pin);
+  const { head, pack } = preparePack(request);
+  const { status, tap } = runGuest(image, { head, pack, script: gate.script });
+  return { measuredSha: head, observation: guestResult(head, gate, status, tap) };
 }
 
 if (import.meta.main) {

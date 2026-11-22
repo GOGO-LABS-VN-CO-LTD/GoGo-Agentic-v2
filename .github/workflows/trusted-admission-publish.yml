@@ -51,8 +51,12 @@ jobs:
   publish:
     if: github.ref == 'refs/heads/develop'
     runs-on: ubuntu-24.04
-    # Queue lease is 5 min and a waiter gives up after 6 min; GitHub kills the job at 12.
-    timeout-minutes: 12
+    # GitHub grants one writer across controller, executor, dispatch and sweep events.
+    concurrency:
+      group: trusted-admission-develop-writer
+      queue: max
+    # The 30-minute job can wait out a 13-minute shadow lease and reconcile before publishing.
+    timeout-minutes: 30
     # The only job that may read the App key. Environment `trusted-admission` allows develop only.
     environment: trusted-admission
     steps:

@@ -110,7 +110,9 @@ void test('S2 controller and observer have only trusted checkout and fixed entry
   assert.match(controller, /\n  pull_request_target:\n    branches: \[develop\]/);
   for (const [text, command] of [[controller, 'prepare'], [observer, 'observe']] as const) {
     assert.deepEqual(text.match(/^ +ref:.*$/gm), ['          ref: ${{ github.workflow_sha }}']);
-    assert.doesNotMatch(text, /pull_request\.head|refs\/pull|head_sha|persist-credentials: true|:\s+write\b/);
+    // Only this top-level display field may reference the candidate. Checkout and steps stay protected.
+    const workflow = text.replace(/^run-name: admission-request\/\$\{\{ github.event.pull_request.number \}\}\/\$\{\{ github.event.pull_request.head.sha \}\}\n/m, '');
+    assert.doesNotMatch(workflow, /pull_request\.head|refs\/pull|head_sha|persist-credentials: true|:\s+write\b/);
     assert.deepEqual(text.match(/^        run: \|\n(?:^ {10}.+\n)+/gm), [
       '        run: |\n          npm ci --ignore-scripts --no-audit --no-fund\n' +
       `          node tools/trusted-admission/control.ts ${command} "$RUNNER_TEMP/admission-${command === 'prepare' ? 'request' : 'observation'}"\n`,

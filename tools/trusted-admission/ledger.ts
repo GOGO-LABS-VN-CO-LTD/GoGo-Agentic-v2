@@ -282,11 +282,10 @@ export function stillValid(
     return { valid: false, reason: 'approval deadline reached' };
   }
   const subject = { repositoryId: decision.repositoryId, target: decision.target, candidateSha: decision.candidateSha };
-  const approval = entries.find((entry): entry is Approval =>
-    entry.type === 'approval' && entry.approvalId === decision.approval?.approvalId);
-  if (!approval) return { valid: false, reason: 'approval missing from ledger' };
-  const verdict = checkApproval(approval, entries, decision.evaluation, policy, subject, 'ci-policy', now);
-  return verdict.valid ? { valid: true, reason: 'approval live' } : { valid: false, reason: verdict.reason };
+  const verdict = currentApproval(entries, decision.evaluation, policy, subject, 'ci-policy', now);
+  if (!verdict.valid) return verdict;
+  return verdict.approval.approvalId === decision.approval.approvalId
+    ? { valid: true, reason: 'approval live' } : { valid: false, reason: 'approval superseded' };
 }
 
 /** Projection-relevant part of a decision in schema order; equal projections make a retry a no-op. */

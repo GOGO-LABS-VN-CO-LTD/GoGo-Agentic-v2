@@ -8,18 +8,18 @@ import { test } from 'node:test';
 import { appJwt, installationToken, RestChecks } from '../../tools/trusted-admission/app.ts';
 import type { ChecksApi, CheckWrite } from '../../tools/trusted-admission/app.ts';
 import { hash } from '../../tools/trusted-admission/contract.ts';
-import { requireProtectedPolicy, requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
+import { controllerSubject, requireProtectedPolicy, requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
 import type { Evaluation } from '../../tools/trusted-admission/contract.ts';
 import {
   approvalPolicySchema, canonicalName, checkApproval, decide, decisionSchema, hour, ledgerName,
 } from '../../tools/trusted-admission/ledger.ts';
 import type { Approval, ApprovalPolicy, CheckRun, Decision, Receipt, Subject } from '../../tools/trusted-admission/ledger.ts';
 import {
-  append, appChecks, approvalFor, ledger, loadApprovalPolicy, lower, ownerDispatch, publish, revocationFor, revoke, sweep,
+  append, appChecks, approvalFor, approve, ledger, loadApprovalPolicy, lower, ownerDispatch, publish, publisherDeadline, revocationFor, revoke, shouldSweep, sweep,
 } from '../../tools/trusted-admission/publisher.ts';
 import type { Ctx, Dispatch } from '../../tools/trusted-admission/publisher.ts';
 import { markPending, onExecutorCompletion, reconcile, withLock } from '../../tools/trusted-admission/publisher.ts';
-import { history, leaseMs, opsName, readOps, requireLease } from '../../tools/trusted-admission/queue.ts';
+import { history, intentSchema, jobTimeoutMinutes, leaseMs, opsName, readOps, requireLease } from '../../tools/trusted-admission/queue.ts';
 
 // Offline unit tests. Every assumption about GitHub behaviour here (PATCH of a completed check,
 // app.id on read-back, filter=all listing, token scoping, dispatch actor fields) is a fake and
@@ -134,7 +134,7 @@ function setup(now = t0, overrides: Partial<ApprovalPolicy> = {}) {
   const clock = { now };
   const moved = { value: false };
   const ctx: Ctx = {
-    checks, policy: { ...policy, ...overrides }, subject, now: () => clock.now,
+    checks, policy: { ...policy, ...overrides }, subject, jobDeadline: Infinity, now: () => clock.now,
     sleep: ms => {
       clock.now = new Date(clock.now.getTime() + ms);
       return Promise.resolve();
@@ -545,7 +545,7 @@ void test('TA3-F-02 concurrent writers are serialized per subject: one canonical
   const [a, b] = await Promise.all([pub(ctx, receipt(false)), pub(ctx, other)]);
   assert.equal(checks.canonical().length, 1);
   assert.deepEqual([a.generation, b.generation].sort(), [1, 2]);
-  const ops = (await opsOf(ctx)).map(({ op }) => op.type);
+  const ops = (await opsOf(ctx)).map(({ op }) => op.type).filter(type => type !== 'snapshot');
   assert.deepEqual(ops, ['intent', 'intent', 'done', 'done']);
 });
 
@@ -576,10 +576,11 @@ void test('TA3-F-02 an accepted success whose read-back fails is lowered, and a 
   assert.ok(dead.clock.now.getTime() - start >= 2 * 60_000, 'waited for the live lease');
   const last = (await opsOf(dead.ctx)).at(-1)?.op;
   assert.ok(last?.type === 'done' && last.reconciled.includes(liveId));
-  // A predecessor whose lease outlasts the wait makes the waiter give up, fail closed.
+  // A lone waiter survives a full predecessor lease and reconciles before publishing.
   intent('f'.repeat(32), new Date(dead.clock.now.getTime() + leaseMs));
-  await assert.rejects(pub(dead.ctx, receipt(false)), /Timed out waiting/);
-  assert.equal(dead.checks.canonical()[0]?.conclusion, 'failure');
+  const logAt = dead.checks.writeLog.length;
+  await pub(dead.ctx, receipt(false));
+  assert.deepEqual(dead.checks.writeLog.slice(logAt), ['failure', 'success']);
 });
 
 void test('TA3-F-02 the holder never raises after its lease and a waiter gives up fail-closed', async () => {
@@ -697,6 +698,265 @@ void test('TA3 Q2 Owner reconcile retires duplicates, leaves one canonical check
   const live = checks.runs.filter(run => run.name === canonicalName('develop') && run.external_id === 'canonical');
   assert.equal(live.length, 1);
   assert.equal(live[0]?.conclusion, 'success');
-  assert.equal(checks.runs.filter(run => run.external_id === 'retired' && run.conclusion === 'failure').length, 1);
+  assert.equal(checks.runs.filter(run => run.external_id === 'retired' && run.conclusion === 'failure' &&
+    run.name === 'trusted-admission-retired/develop').length, 1);
+  assert.equal(checks.canonical().length, 1);
   assert.equal((await pub(ctx, receipt(false))).admit, true, 'no longer ambiguous');
+});
+
+void test('F02 remainder: revoke and sweep hold their own intent before inspecting or changing state', async () => {
+  for (const operation of ['revoke', 'sweep'] as const) {
+    const { ctx, checks } = setup();
+    await pub(ctx, receipt(false));
+    checks.beforeList = name => {
+      if (name !== canonicalName('develop') && name !== ledgerName('develop')) return;
+      const ops = checks.runs.filter(r => r.name === opsName('develop'));
+      const intents = ops.filter(r => r.output.title === 'intent').map(r => intentSchema.parse(JSON.parse(r.output.summary ?? '')));
+      const intent = intents.find(op => op.operation === operation);
+      assert.ok(intent && !ops.some(r => r.external_id === `done:${intent.opId}`), operation);
+    };
+    if (operation === 'revoke') await revoke(ctx, approval().approvalId, owner);
+    else assert.equal(await sweep(ctx, d('new')), 'lowered');
+    assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+  }
+});
+
+void test('F03 remainder: a duplicate success still verifies the protected tip and PR', async () => {
+  const { ctx, checks, moved } = setup();
+  await pub(ctx, receipt(false));
+  moved.value = true;
+  await assert.rejects(pub(ctx, receipt(false)), /develop moved/);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+});
+
+void test('F04 remainder: a successful protected run binds pending even if every artifact read fails', async () => {
+  const gh = Object.assign(Object.create(null) as import('../../tools/trusted-admission/github.ts').GitHub, {
+    context: { id: subject.repositoryId }, json: () => Promise.reject(new Error('metadata offline')),
+    artifact: () => Promise.reject(new Error('artifact offline')),
+  });
+  const run = { id: 801, run_attempt: 2, status: 'completed', conclusion: 'success', event: 'pull_request_target',
+    path: '.github/workflows/trusted-admission-controller.yml', workflow_id: 3, head_sha: policySha,
+    repository: { id: subject.repositoryId }, head_repository: { id: subject.repositoryId },
+    display_title: `admission-request/7/${candidate}` };
+  const wf = readFileSync(new URL('../../.github/workflows/trusted-admission-controller.yml', import.meta.url), 'utf8');
+  assert.match(wf, /^run-name: admission-request\/\$\{\{ github.event.pull_request.number \}\}\/\$\{\{ github.event.pull_request.head.sha \}\}$/m);
+  const { ctx, checks } = setup();
+  await pub(ctx, receipt(false));
+  const pending = await controllerSubject(gh, policySha, run);
+  assert.equal(pending.candidateSha, candidate);
+  await markPending(ctx, pending.request, pending.pullRequest);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+  assert.deepEqual(decisionOf(checks.canonical()[0]).request, { runId: 801, attempt: 2 });
+  await assert.rejects(controllerSubject(gh, policySha, { ...run, display_title: 'legacy title' }), /offline/);
+  await assert.rejects(controllerSubject(gh, policySha, { ...run, event: 'pull_request' }), /producer/);
+});
+
+void test('F05 remainder: invalidateBy reached inside freshness forbids both POST and PATCH success', async () => {
+  for (const patch of [false, true]) {
+    const { ctx, checks, clock } = setup(new Date(at(22).getTime() - 100));
+    await append(ctx, approval());
+    if (patch) await markPending(ctx, receipt().controllerArtifact, 7);
+    ctx.fresh = () => { clock.now = at(22); return Promise.resolve(); };
+    await assert.rejects(pub(ctx, receipt()), /deadline/i);
+    assert.equal(successWrites(checks), 0);
+  }
+});
+
+void test('F07 remainder: confirmation and sweep both reject a superseded approval', async () => {
+  const original = approval();
+  const replacement = approval({ approvalId: '2'.repeat(32), supersedes: original.approvalId });
+  for (const during of [false, true]) {
+    const { ctx, checks } = setup();
+    await append(ctx, original);
+    if (during) {
+      checks.afterWrite = run => {
+        if (run.conclusion !== 'success') return;
+        checks.insert(candidate, { name: ledgerName('develop'), external_id: `approve:${replacement.approvalId}`,
+          title: 'approval', conclusion: 'neutral', summary: JSON.stringify(replacement) });
+      };
+      await assert.rejects(pub(ctx, receipt()), /moved during publish/);
+    } else {
+      await pub(ctx, receipt());
+      await append(ctx, replacement);
+      assert.equal(await sweep(ctx, d('active')), 'lowered');
+    }
+    assert.match(decisionOf(checks.canonical()[0]).reason, /superseded/);
+  }
+});
+
+function seedIntent(checks: FakeChecks, leaseUntil: Date, opId = 'd'.repeat(32)) {
+  checks.insert(candidate, { name: opsName('develop'), external_id: `intent:${opId}`, title: 'intent',
+    conclusion: 'neutral', summary: JSON.stringify({ schemaVersion: 1, type: 'intent', opId, ...subject,
+      operation: 'publish', request: null, leaseUntil: leaseUntil.toISOString() }) });
+  return opId;
+}
+
+void test('F08 remainder: recovery and production sweep retain every intervening generation', async () => {
+  const { ctx, checks } = setup();
+  await pub(ctx, receipt(false));
+  seedIntent(checks, t0);
+  await pub(ctx, receipt(false));
+  await sweep(ctx, d('new tip'));
+  const decisions = history(await readOps(ctx)).decisions;
+  assert.deepEqual([...new Set(decisions.map(v => v.generation))], [1, 2, 3, 4]);
+  assert.match(decisions.find(v => v.generation === 2)?.reason ?? '', /interrupted/);
+  assert.equal(decisions.at(-1)?.admit, false);
+});
+
+void test('F09 remainder: ambiguous cleanup leaves an open intent on writer error and waiter timeout', async () => {
+  for (const waiting of [false, true]) {
+    const { ctx, checks, clock } = setup();
+    await pub(ctx, receipt(false));
+    if (waiting) {
+      seedIntent(checks, new Date(t0.getTime() + leaseMs));
+      ctx.jobDeadline = t0.getTime() + 40_000;
+    }
+    const original = checks.update.bind(checks);
+    checks.update = (id, body) => body.conclusion === 'failure'
+      ? Promise.reject(new Error('lower offline')) : original(id, body);
+    checks.failReadBack = 1;
+    await assert.rejects(pub(ctx, { ...receipt(false), verifiedJobs: [{ jobId: 77 }] }));
+    const ops = await readOps(ctx);
+    const own = ops.filter(v => v.op.type === 'intent').at(-1)?.op.opId;
+    assert.ok(own);
+    assert.ok(!ops.some(v => v.op.type === 'done' && v.op.opId === own), 'uncertain outcome must remain open');
+    assert.equal(checks.canonical()[0]?.conclusion, 'success');
+    checks.update = original;
+    checks.failReadBack = 0;
+    ctx.jobDeadline = Infinity;
+    clock.now = new Date(t0.getTime() + leaseMs);
+    await pub(ctx, receipt(false));
+    assert.ok((await readOps(ctx)).some(v => v.op.type === 'done' && v.op.reconciled.includes(own)));
+  }
+});
+
+void test('F09 legacy: an existing failed null done still requires recovery', async () => {
+  const { ctx, checks } = setup();
+  const opId = seedIntent(checks, t0);
+  checks.insert(candidate, { name: opsName('develop'), external_id: `done:${opId}`, title: 'done', conclusion: 'neutral',
+    summary: JSON.stringify({ schemaVersion: 1, type: 'done', opId, ...subject, decision: null, reconciled: [],
+      outcome: 'failed' }) });
+  await pub(ctx, receipt(false));
+  assert.deepEqual(checks.writeLog, ['failure', 'success']);
+});
+
+void test('F10 remainder: slow freshness consumes lease or real hosted job time before success', async () => {
+  const wf = readFileSync(new URL('../../.github/workflows/trusted-admission-publish.yml', import.meta.url), 'utf8');
+  assert.match(wf, new RegExp(`timeout-minutes: ${jobTimeoutMinutes}\\b`));
+  for (const job of [false, true]) {
+    const { ctx, checks, clock } = setup();
+    if (job) {
+      const started = t0.getTime() - jobTimeoutMinutes * 60_000 + 100_000;
+      ctx.jobDeadline = await publisherDeadline({ json: path => {
+        assert.equal(path, 'actions/runs/7/attempts/2/jobs');
+        return Promise.resolve({ total_count: 1, jobs: [{ run_id: 7, name: 'publish',
+          status: 'in_progress', started_at: new Date(started).toISOString() }] });
+      } }, 7, 2);
+    }
+    ctx.fresh = () => {
+      clock.now = new Date(t0.getTime() + (job ? 25_000 : leaseMs));
+      return Promise.resolve();
+    };
+    await assert.rejects(pub(ctx, receipt(false)), /lease expired/);
+    assert.equal(successWrites(checks), 0);
+  }
+});
+
+void test('F10 in-flight: a timed-out POST can land after cleanup and must be recovered', async () => {
+  const { ctx, checks } = setup();
+  let delayed: CheckWrite | undefined;
+  const create = checks.create.bind(checks);
+  checks.create = (sha, body) => {
+    if (body.conclusion !== 'success') return create(sha, body);
+    delayed = body;
+    return Promise.reject(new Error('transport timeout'));
+  };
+  await assert.rejects(pub(ctx, receipt(false)), /outcome unknown/);
+  assert.ok(delayed);
+  const intent = (await readOps(ctx))[0]?.op;
+  assert.ok(intent?.type === 'intent');
+  assert.ok(!(await readOps(ctx)).some(v => v.op.type === 'done' && v.op.opId === intent.opId));
+  checks.insert(candidate, delayed);
+  checks.create = create;
+  await assert.rejects(pub(ctx, receipt(false)), /Ambiguous/);
+  assert.ok(checks.canonical().every(run => run.conclusion === 'failure'));
+});
+
+void test('F11 remainder: GitHub serializes writer jobs and a missing own LIST entry cannot grant', async () => {
+  const { ctx, checks } = setup();
+  ctx.jobDeadline = t0.getTime() + 60_000;
+  const list = checks.list.bind(checks);
+  checks.list = async (sha, name) => (await list(sha, name)).filter(run => run.output.title !== 'intent');
+  let entered = false;
+  await assert.rejects(withLock(ctx, 'publish', null, () => { entered = true; return Promise.resolve(null); }), /Timed out/);
+  assert.equal(entered, false);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+  const wf = readFileSync(new URL('../../.github/workflows/trusted-admission-publish.yml', import.meta.url), 'utf8');
+  assert.match(wf, /\n    concurrency:\n      group: trusted-admission-develop-writer\n      queue: max\n/);
+});
+
+void test('F12 remainder: late or duplicate pending preserves completion; reconcile selects the current request', async () => {
+  const { ctx, checks } = setup();
+  const r = receipt(false);
+  await pub(ctx, r);
+  for (const runId of [800, 799]) await markPending(ctx, { runId, attempt: 1 }, 7);
+  assert.equal(checks.canonical()[0]?.conclusion, 'success');
+  assert.equal(checks.canonicalWrites, 1);
+  await markPending(ctx, { runId: 801, attempt: 1 }, 7);
+  assert.equal(history(await readOps(ctx)).latestExecutor, null);
+  await reconcile(ctx, () => Promise.reject(new Error('wrong executor')));
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+});
+
+void test('F13 remainder: concurrent revocations and approval dispatches append once and link in order', async () => {
+  const { ctx, checks, clock } = setup();
+  const inputs = { candidate_sha: candidate, pull_request: '7', proposed_digest: d('proposed'), scope: 'full' as const,
+    review_ref: approval().reviewRef, ttl_hours: '24' };
+  const issue = (id: number) => approve(ctx, evaluation(true), inputs, owner, dispatch({ runId: id }),
+    () => Promise.reject(new Error('no executor expected')));
+  await Promise.all([issue(7), issue(8)]);
+  const beforeReplay = await ledger(ctx);
+  clock.now = at(1);
+  await issue(7);
+  const entries = await ledger(ctx);
+  assert.equal(entries.length, 2);
+  assert.ok(entries[0]?.type === 'approval' && entries[1]?.type === 'approval');
+  assert.equal(entries[1].supersedes, entries[0].approvalId);
+  assert.deepEqual(entries, beforeReplay);
+  await Promise.all([revoke(ctx, entries[0].approvalId, owner), revoke(ctx, entries[0].approvalId, owner)]);
+  assert.equal((await ledger(ctx)).filter(e => e.type === 'revoke').length, 1);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+});
+
+void test('F14 remainder: sweep retries unreadable metadata, skips only a proven newer protected tip', async () => {
+  const context = { repository: 'example/repository', api: 'https://api.github.com' as const, id: subject.repositoryId };
+  for (const failure of ['timeout', '403', '503']) {
+    let calls = 0;
+    const gh = { context, json: () => { calls++; return Promise.reject(new Error(failure)); } };
+    await assert.rejects(shouldSweep(gh, policySha, () => Promise.resolve()), new RegExp(failure));
+    assert.equal(calls, 3);
+  }
+  for (const status of ['same', 'ahead', 'diverged']) {
+    let reads = 0;
+    const gh = { context, json: (path: string) => {
+      if (!path) return Promise.resolve({ id: subject.repositoryId, default_branch: 'develop' });
+      if (++reads === 1) return Promise.reject(new Error('transient'));
+      if (path === 'branches/develop') return Promise.resolve({ protected: true,
+        commit: { sha: status === 'same' ? policySha : candidate } });
+      assert.equal(path, `compare/${policySha}...${candidate}`);
+      return Promise.resolve({ status });
+    } };
+    const result = shouldSweep(gh, policySha, () => Promise.resolve());
+    if (status === 'diverged') await assert.rejects(result);
+    else assert.equal(await result, status === 'same');
+  }
+});
+
+void test('F09 acknowledged POST: cleanup reads the accepted ID even while LIST omits it', async () => {
+  const { ctx, checks } = setup();
+  const list = checks.list.bind(checks);
+  checks.list = (sha, name) => name === canonicalName('develop') ? Promise.resolve([]) : list(sha, name);
+  checks.failReadBack = 1;
+  await assert.rejects(pub(ctx, receipt(false)), /read-back timed out/);
+  assert.deepEqual(checks.canonical().map(run => run.conclusion), ['failure']);
 });

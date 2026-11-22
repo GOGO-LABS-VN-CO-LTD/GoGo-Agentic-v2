@@ -14,23 +14,23 @@ import {
 } from './ledger.ts';
 import type { Approval, ApprovalPolicy, Attempt, CheckRun, Decision, DecideOptions, Entry, Receipt, Revocation, Subject,
 } from './ledger.ts';
-import { history, readOps, requireLease, withSubjectLock } from './queue.ts';
+import { history, jobTimeoutMinutes, readOps, recordDecision, requireLease, UnknownWrite, withSubjectLock } from './queue.ts';
 import type { Held, Operation } from './queue.ts';
 
 /**
  * S3 publisher of `trusted-admission/<target>` (design §2.5, §3). Writer rules, because GitHub
  * check runs have no compare-and-set:
- *  - any writer may lower the canonical check to failure at any time;
+ *  - one GitHub Actions concurrency group serializes jobs, including sweep and Owner dispatch;
  *  - raising to success is read ledger → decide → write → read back → re-read ledger and
  *    canonical set, and lowering again if anything moved;
  *  - more than one canonical check, a malformed one, or an unreadable ledger is denied and
  *    needs an Owner reconcile before a new success;
- *  - every writer that may raise runs inside the per-subject queue (queue.ts), and re-reads the
+ *  - every canonical writer also journals its operation per subject (queue.ts) and re-reads the
  *    protected tip, policy and PR binding (`fresh`) right before raising and at confirmation.
  */
 export type Ctx = {
   checks: ChecksApi; policy: ApprovalPolicy; subject: Subject; now: () => Date;
-  sleep: (ms: number) => Promise<void>;
+  sleep: (ms: number) => Promise<void>; jobDeadline: number;
   // TA3-F-03: throws if protected develop, its policy or the PR binding moved since verification.
   fresh: () => Promise<void>;
 };
@@ -42,9 +42,19 @@ export function loadApprovalPolicy(file = approvalPolicyPath): ApprovalPolicy {
   return approvalPolicySchema.parse(JSON.parse(readFileSync(file, 'utf8')));
 }
 
-async function canonicalChecks(ctx: Ctx): Promise<Canonical[]> {
+async function canonicalChecks(ctx: Ctx, acknowledgedId?: number): Promise<Canonical[]> {
   const name = canonicalName(ctx.subject.target);
   const runs = await ctx.checks.list(ctx.subject.candidateSha, name);
+  // A just-accepted POST/PATCH may be missing or stale in LIST. Cleanup must cover its actual ID.
+  if (acknowledgedId !== undefined) {
+    const actual = await ctx.checks.get(acknowledgedId);
+    if (actual.id !== acknowledgedId || !authenticCheck(actual, ctx.policy.appId, ctx.subject, name, ctx.checks.repoApi)) {
+      throw new Error('Acknowledged canonical check is bound elsewhere');
+    }
+    const index = runs.findIndex(run => run.id === acknowledgedId);
+    if (index < 0) runs.push(actual);
+    else runs[index] = actual;
+  }
   // Duplicates retired by an Owner reconcile stay failure forever and are no longer canonical.
   return runs.filter(run => run.app?.id === ctx.policy.appId && run.name === name &&
     !(run.external_id === retiredExternalId && run.conclusion === 'failure')).map(run => {
@@ -85,10 +95,19 @@ function canonicalBody(ctx: Ctx, decision: Decision): CheckWrite {
 }
 
 /** Write one canonical decision and authenticate the read-back by check ID. */
-async function write(ctx: Ctx, existing: CheckRun | undefined, decision: Decision): Promise<CheckRun> {
+async function write(ctx: Ctx, existing: CheckRun | undefined, decision: Decision,
+  raise?: { held: Held; ready: () => Promise<void> }): Promise<CheckRun> {
   const body = canonicalBody(ctx, decision);
-  const written = existing ? await ctx.checks.update(existing.id, body)
-    : await ctx.checks.create(ctx.subject.candidateSha, body);
+  if (existing) {
+    const previous = decisionSchema.safeParse(safeJson(existing.output.summary));
+    if (previous.success && sameSubject(previous.data, ctx.subject)) await recordDecision(ctx, existing, previous.data);
+  }
+  if (raise) await raise.ready();
+  const written = await (existing ? ctx.checks.update(existing.id, body)
+    : ctx.checks.create(ctx.subject.candidateSha, body)).catch((cause: unknown) => {
+    throw new UnknownWrite('Canonical write outcome unknown', { cause });
+  });
+  if (raise) raise.held.canonicalId = written.id;
   const back = await ctx.checks.get(written.id);
   const parsed = decisionSchema.safeParse(safeJson(back.output.summary));
   if (back.id !== written.id || (existing && back.id !== existing.id) ||
@@ -97,13 +116,15 @@ async function write(ctx: Ctx, existing: CheckRun | undefined, decision: Decisio
       !parsed.success || parsed.data.generation !== decision.generation || projection(parsed.data) !== projection(decision)) {
     throw new Error('Canonical check read-back does not match the write');
   }
+  await recordDecision(ctx, back, parsed.data);
   return back;
 }
 
 /** Lower every canonical check of the subject to failure (fail closed); create one if none exists. */
 export async function lower(ctx: Ctx, reason: string, meta: Pick<DecideOptions, 'request' | 'pullRequest'> = {},
+  acknowledgedId?: number,
 ): Promise<Decision> {
-  const canonical = await canonicalChecks(ctx);
+  const canonical = await canonicalChecks(ctx, acknowledgedId);
   const deny = (generation: number, previous: Decision | null): Decision => ({
     ...decide(null, [], ctx.policy, ctx.subject, ctx.now(), {
       denial: reason, request: meta.request ?? previous?.request ?? null,
@@ -120,6 +141,11 @@ export async function lower(ctx: Ctx, reason: string, meta: Pick<DecideOptions, 
     const pendingUnchanged = !meta.request || newerRequest(decision?.request, meta.request) ||
       JSON.stringify(decision?.request) === JSON.stringify(meta.request);
     if (run.conclusion === 'failure' && decision && !decision.admit && pendingUnchanged) {
+      const back = await ctx.checks.get(run.id);
+      if (back.id !== run.id || !authenticCheck(back, ctx.policy.appId, ctx.subject, run.name, ctx.checks.repoApi) ||
+          back.status !== 'completed' || back.conclusion !== 'failure' || back.external_id !== canonicalExternalId ||
+          back.output.summary !== run.output.summary) throw new Error('Lowered check read-back failed');
+      await recordDecision(ctx, back, decision);
       last = decision;
       continue;
     }
@@ -151,35 +177,42 @@ export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, den
     ...(denial === undefined ? {} : { denial }), latestRequest: held.history.latestRequest,
   });
   const current = canonical[0];
-  if (current?.decision && projection(current.decision) === projection(desired) &&
-      current.run.conclusion === (desired.admit ? 'success' : 'failure')) {
-    return current.decision; // idempotent retry or duplicate delivery
-  }
-  const decision: Decision = { ...desired, generation: (current?.decision?.generation ?? 0) + 1 };
+  const unchanged = current?.decision && projection(current.decision) === projection(desired) &&
+    current.run.conclusion === (desired.admit ? 'success' : 'failure') ? current : null;
+  const decision = unchanged?.decision ?? { ...desired, generation: (current?.decision?.generation ?? 0) + 1 };
   if (!decision.admit || !decision.evaluation) {
-    await write(ctx, current?.run, decision);
+    if (!unchanged) await write(ctx, current?.run, decision);
     return decision;
   }
 
-  // Raising to success. Re-read the protected state first; deny wins on anything that moved,
-  // including a write whose outcome is unknown (the queue reconciles it if we die here).
-  requireLease(held, ctx.now());
-  await ctx.fresh();
-  const written = await write(ctx, current?.run, decision);
+  const ready = async () => {
+    await ctx.fresh();
+    const now = ctx.now();
+    requireLease(held, now);
+    if (decision.invalidateBy && now.getTime() >= Date.parse(decision.invalidateBy)) {
+      throw new Error('Approval deadline reached before raising');
+    }
+  };
+  if (unchanged) {
+    held.canonicalId = unchanged.run.id;
+    await ready();
+  }
+  const written = unchanged ? unchanged.run : await write(ctx, current?.run, decision, { held, ready });
   const confirmed = await (async () => {
     await ctx.fresh();
     const after = await canonicalChecks(ctx);
     const latest = await ledger(ctx);
     const ops = history(await readOps(ctx));
     const check = stillValid(decision, latest, ctx.policy, decision.evaluation?.policyDigest ?? '', ctx.now());
-    if (after.length !== 1 || after[0]?.run.id !== written.id || after[0].decision?.generation !== decision.generation) {
+    if (after.length !== 1 || after[0]?.run.id !== written.id || after[0].run.conclusion !== 'success' ||
+        after[0].decision?.generation !== decision.generation || projection(after[0].decision) !== projection(decision)) {
       return 'canonical check changed';
     }
     if (newerRequest(ops.latestRequest, decision.request)) return 'superseded by a newer admission request';
     return check.valid ? null : check.reason;
   })().catch((error: unknown) => error instanceof Error ? error.message : 'unreadable state');
   if (confirmed) {
-    await lower(ctx, `admission moved during publish: ${confirmed}`);
+    await lower(ctx, `admission moved during publish: ${confirmed}`, {}, written.id);
     throw new Error('Admission moved during publish; lowered');
   }
   return decision;
@@ -189,7 +222,7 @@ export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, den
 export function withLock(
   ctx: Ctx, operation: Operation, request: Attempt | null, body: (held: Held) => Promise<Decision | null>,
 ): Promise<Decision | null> {
-  return withSubjectLock(ctx, operation, request, reason => lower(ctx, reason), body);
+  return withSubjectLock(ctx, operation, request, (reason, held) => lower(ctx, reason, {}, held.canonicalId), body);
 }
 
 /** Append one ledger entry. A retry first reads back by external ID; nothing is created twice. */
@@ -209,7 +242,7 @@ export async function append(ctx: Ctx, entry: Entry): Promise<CheckRun> {
   }
   const created = await ctx.checks.create(ctx.subject.candidateSha, {
     name, external_id: external, conclusion: 'neutral', title: parsed.type, summary,
-  });
+  }).catch((cause: unknown) => { throw new UnknownWrite('Ledger write outcome unknown', { cause }); });
   const back = await ctx.checks.get(created.id);
   if (!matches(back) || back.output.summary !== summary) throw new Error('Ledger read-back does not match the write');
   return back;
@@ -266,27 +299,39 @@ export function approvalFor(
   });
 }
 
+export function approve(ctx: Ctx, evaluation: Evaluation, parsed: z.infer<typeof approveInputSchema>,
+  approverId: number, dispatch: Dispatch, verify: (executor: Attempt) => Promise<Receipt>) {
+  return withLock(ctx, 'approve', null, async held => {
+    const entries = await ledger(ctx);
+    const previous = latestApproval(entries, 'ci-policy')?.approvalId ?? null;
+    const proposed = approvalFor(evaluation, parsed, ctx.policy, ctx.subject, approverId, dispatch, ctx.now(), previous);
+    const existing = entries.find((e): e is Approval => e.type === 'approval' && e.approvalId === proposed.approvalId);
+    // A replay keeps the original issuance and chain link. append verifies the complete content.
+    const approval = existing ? approvalFor(evaluation, parsed, ctx.policy, ctx.subject, approverId,
+      dispatch, new Date(existing.issuedAt), existing.supersedes) : proposed;
+    await append(ctx, approval);
+    report('approval recorded:', { approvalId: approval.approvalId, expiresAt: approval.expiresAt });
+    const executor = held.history.latestExecutor;
+    if (!executor) return null;
+    return publish(ctx, held, await verify(executor));
+  });
+}
+
 export function revocationFor(approvalId: string, subject: Subject, revokerId: number, now: Date): Revocation {
   return revocationSchema.parse({
     schemaVersion: ledgerSchemaVersion, type: 'revoke', approvalId, ...subject, revokerId, revokedAt: now.toISOString(),
   });
 }
 
-/**
- * Revoke invalidates immediately and is retry-safe (TA3-F-06): lower first, reuse an existing
- * authenticated tombstone for the approval (or append one), then lower again with read-back,
- * and finally record the revoke as a queued operation so a dead raiser is reconciled.
- */
+/** Serialize tombstone lookup, append and confirmed lowering with every other writer. */
 export async function revoke(ctx: Ctx, approvalId: string, revokerId: number): Promise<void> {
-  const early = await lower(ctx, 'approval revoked').then(() => null, (error: unknown) => error);
-  const entries = await ledger(ctx).catch(() => null);
-  const existing = entries?.find(entry => entry.type === 'revoke' && entry.approvalId === approvalId);
-  if (!existing) await append(ctx, revocationFor(approvalId, ctx.subject, revokerId, ctx.now()));
-  await lower(ctx, 'approval revoked');
-  await withLock(ctx, 'revoke', null, () => lower(ctx, 'approval revoked'));
-  if (early instanceof Error && !(await canonicalChecks(ctx)).every(entry => entry.run.conclusion === 'failure')) {
-    throw early;
-  }
+  await withLock(ctx, 'revoke', null, async () => {
+    const entries = await ledger(ctx);
+    if (!entries.some(entry => entry.type === 'revoke' && entry.approvalId === approvalId)) {
+      await append(ctx, revocationFor(approvalId, ctx.subject, revokerId, ctx.now()));
+    }
+    return lower(ctx, 'approval revoked');
+  });
 }
 
 /**
@@ -300,23 +345,28 @@ export async function reconcile(ctx: Ctx, verify: (executor: Attempt) => Promise
     const runs = (await ctx.checks.list(ctx.subject.candidateSha, name))
       .filter(run => authenticCheck(run, ctx.policy.appId, ctx.subject, name, ctx.checks.repoApi))
       .sort((a, b) => a.id - b.id);
-    const survivor = runs.at(-1);
-    for (const run of runs.slice(0, -1)) {
-      if (run.external_id === retiredExternalId && run.conclusion === 'failure') continue;
-      const body = { name, external_id: retiredExternalId, conclusion: 'failure' as const, title: 'Retired duplicate',
-        summary: JSON.stringify({ ...decide(null, [], ctx.policy, ctx.subject, ctx.now(),
-          { denial: 'retired duplicate canonical check' }), generation: 1 }) };
+    const survivor = runs.filter(run => run.external_id !== retiredExternalId).at(-1);
+    for (const run of runs.filter(run => run.id !== survivor?.id)) {
+      const previous = decisionSchema.safeParse(safeJson(run.output.summary));
+      if (previous.success && sameSubject(previous.data, ctx.subject)) await recordDecision(ctx, run, previous.data);
+      const decision = { ...decide(null, [], ctx.policy, ctx.subject, ctx.now(),
+        { denial: 'retired duplicate canonical check' }), generation: (previous.success ? previous.data.generation : 0) + 1 };
+      const retiredName = `trusted-admission-retired/${ctx.subject.target}`;
+      const body = { ...canonicalBody(ctx, decision), name: retiredName, external_id: retiredExternalId };
       await ctx.checks.update(run.id, body);
       const back = await ctx.checks.get(run.id);
-      if (back.external_id !== retiredExternalId || back.conclusion !== 'failure') throw new Error('Retire read-back failed');
+      if (back.id !== run.id || !authenticCheck(back, ctx.policy.appId, ctx.subject, retiredName, ctx.checks.repoApi) ||
+          back.status !== 'completed' || back.external_id !== retiredExternalId || back.conclusion !== 'failure' ||
+          back.output.summary !== body.summary) throw new Error('Retire read-back failed');
+      await recordDecision(ctx, back, decision);
     }
     if (survivor && survivor.external_id !== canonicalExternalId) {
       throw new Error('Newest canonical candidate is not a canonical check; reconcile needs a new head');
     }
-    await lower(ctx, 'reconcile in progress');
+    const lowered = await lower(ctx, 'reconcile in progress');
     if ((await canonicalChecks(ctx)).length !== 1) throw new Error('Reconcile did not leave exactly one canonical check');
     const executor = held.history.latestExecutor;
-    if (!executor) return null;
+    if (!executor) return lowered;
     return publish(ctx, held, await verify(executor));
   });
 }
@@ -327,25 +377,30 @@ export async function reconcile(ctx: Ctx, verify: (executor: Attempt) => Promise
  * at merge time by itself (design §3); that is the S4 merge-consumer question.
  */
 export async function sweep(ctx: Ctx, activePolicyDigest: string): Promise<'kept' | 'lowered' | 'absent'> {
-  const canonical = await canonicalChecks(ctx);
-  if (canonical.length === 0) return 'absent';
-  if (canonical.length > 1 || canonical.some(entry => !entry.decision)) {
-    await lower(ctx, 'ambiguous canonical check; reconcile required');
-    return 'lowered';
-  }
-  const [{ run, decision }] = canonical as [Canonical & { decision: Decision }];
-  if (!decision.admit && run.conclusion === 'failure') return 'kept';
-  let entries: Entry[] | null = null;
-  try {
-    entries = await ledger(ctx);
-  } catch {
-    entries = null;
-  }
-  const check = entries ? stillValid(decision, entries, ctx.policy, activePolicyDigest, ctx.now()) : null;
-  // A success whose own decision is past its deadline is lowered even when the ledger is fine.
-  if (check?.valid && run.conclusion === 'success') return 'kept';
-  await lower(ctx, check?.reason ?? 'unreadable approval ledger');
-  return 'lowered';
+  let result: 'kept' | 'lowered' | 'absent' = 'absent';
+  await withLock(ctx, 'sweep', null, async () => {
+    const canonical = await canonicalChecks(ctx);
+    if (canonical.length === 0) return null;
+    if (canonical.length > 1 || canonical.some(entry => !entry.decision)) {
+      result = 'lowered';
+      return lower(ctx, 'ambiguous canonical check; reconcile required');
+    }
+    result = 'kept';
+    const [{ run, decision }] = canonical as [Canonical & { decision: Decision }];
+    if (!decision.admit && run.conclusion === 'failure') return null;
+    let entries: Entry[] | null = null;
+    try {
+      entries = await ledger(ctx);
+    } catch {
+      entries = null;
+    }
+    const check = entries ? stillValid(decision, entries, ctx.policy, activePolicyDigest, ctx.now()) : null;
+    // A success whose own decision is past its deadline is lowered even when the ledger is fine.
+    if (check?.valid && run.conclusion === 'success') return null;
+    result = 'lowered';
+    return lower(ctx, check?.reason ?? 'unreadable approval ledger');
+  });
+  return result;
 }
 
 export async function appChecks(env: NodeJS.ProcessEnv, key: string, policy: ApprovalPolicy, repository: string,
@@ -386,7 +441,10 @@ export async function onExecutorCompletion(
 
 /** TA3-F-04: a new protected controller request lowers the subject until that request finishes. */
 export function markPending(ctx: Ctx, request: Attempt, pullRequest: number): Promise<Decision | null> {
-  return withLock(ctx, 'pending', request, () => lower(ctx, 'admission request pending', { request, pullRequest }));
+  return withLock(ctx, 'pending', request, held => {
+    if (newerRequest(held.history.latestRequest, request) || held.history.latestExecutor) return Promise.resolve(null);
+    return lower(ctx, 'admission request pending', { request, pullRequest });
+  });
 }
 
 function dispatchFromEnv(event: unknown): Dispatch {
@@ -403,6 +461,34 @@ function report(label: string, value: unknown) {
   console.log(`${label} ${JSON.stringify(value)}`);
 }
 
+export async function publisherDeadline(gh: Pick<GitHub, 'json'>, runId: number, attempt: number) {
+  const page = z.object({ total_count: z.literal(1), jobs: z.tuple([z.object({ run_id: z.literal(runId),
+    run_attempt: z.literal(attempt).optional(), name: z.literal('publish'), status: z.literal('in_progress'),
+    started_at: z.iso.datetime() })]) }).parse(await gh.json(`actions/runs/${runId}/attempts/${attempt}/jobs`));
+  return Date.parse(page.jobs[0].started_at) + jobTimeoutMinutes * 60_000;
+}
+
+export async function shouldSweep(gh: Pick<GitHub, 'context' | 'json'>, revision: string, pause: (ms: number) => Promise<void>) {
+  return retryRead(async () => {
+    const tip = await control.currentDevelop(gh);
+    if (tip === revision) return true;
+    z.object({ status: z.literal('ahead') }).parse(await gh.json(`compare/${revision}...${tip}`));
+    return false;
+  }, pause);
+}
+
+async function retryRead<T>(read: () => Promise<T>, pause: (ms: number) => Promise<void>, deadline?: number): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await read();
+    } catch (error) {
+      const delay = Math.min(30_000, 1_000 * (attempt + 1));
+      if (deadline === undefined ? attempt === 2 : Date.now() + delay + 30_000 >= deadline) throw error;
+      await pause(delay);
+    }
+  }
+}
+
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 /** CLI body. The entry point removed the App key from process.env before any module loaded. */
@@ -410,11 +496,14 @@ export async function main(appKey: string) {
   const gh = new GitHub();
   const revision = control.runtime(publisherFile);
   const policy = loadApprovalPolicy();
+  const runId = z.coerce.number().int().positive().parse(process.env.GITHUB_RUN_ID);
+  const attempt = z.coerce.number().int().positive().parse(process.env.GITHUB_RUN_ATTEMPT);
+  const jobDeadline = await retryRead(() => publisherDeadline(gh, runId, attempt), sleep);
   const checks = await appChecks(process.env, appKey, policy, gh.context.repository, gh.context.id);
   const shadow = !appKey;
   const event = control.trigger();
   const ctxFor = (candidateSha: string, pullRequest: number | null): Ctx => ({
-    checks, policy, now: () => new Date(), sleep,
+    checks, policy, now: () => new Date(), sleep, jobDeadline,
     subject: { repositoryId: gh.context.id, target: 'develop', candidateSha: sha.parse(candidateSha) },
     fresh: async () => {
       // The checkout (and so the approval policy and epoch) is the protected tip only while
@@ -437,9 +526,7 @@ export async function main(appKey: string) {
   };
   const sweepAll = async () => {
     // Event-driven on every develop push; the invalidator always judges against the current tip.
-    try {
-      await control.requireCurrentDevelop(gh, revision);
-    } catch {
+    if (!await shouldSweep(gh, revision, sleep)) {
       report('develop moved; the run for the newer tip sweeps:', { revision });
       return;
     }
@@ -462,11 +549,9 @@ export async function main(appKey: string) {
     const run = z.object({ action: z.literal('completed'), workflow_run: z.object({
       id: z.number(), run_attempt: z.number(), path: z.string() }) }).parse(event).workflow_run;
     if (run.path === controllerPath || run.path.startsWith(`${controllerPath}@`)) {
-      const pending = await control.controllerSubject(gh, revision, run.id);
-      if (!pending) {
-        report('nothing to mark pending:', { controllerRunId: run.id });
-        return;
-      }
+      const completed = z.object({ workflow_run: control.completedControllerSchema }).parse(event).workflow_run;
+      if (completed.conclusion !== 'success') return;
+      const pending = await retryRead(() => control.controllerSubject(gh, revision, completed), sleep, jobDeadline);
       const ctx = ctxFor(pending.candidateSha, pending.pullRequest);
       if (shadow) report('shadow pending mark:', pending);
       else report('pending:', await markPending(ctx, pending.request, pending.pullRequest));
@@ -507,17 +592,8 @@ export async function main(appKey: string) {
       const pullRequest = Number(parsed.pull_request);
       const ctx = ctxFor(parsed.candidate_sha, pullRequest);
       const { evaluation } = await control.evaluation(gh, pullRequest, parsed.candidate_sha, revision);
-      const previous = latestApproval(await ledger(ctx), 'ci-policy')?.approvalId ?? null;
-      const approval = approvalFor(evaluation, parsed, policy, ctx.subject, approverId,
-        dispatchFromEnv(event), ctx.now(), previous);
-      await append(ctx, approval);
-      report('approval recorded:', { approvalId: approval.approvalId, expiresAt: approval.expiresAt });
-      const executor = history(await readOps(ctx)).latestExecutor;
-      if (executor) {
-        const receipt = await reverify(pullRequest, ctx)(executor);
-        report('published decision:', await withLock(ctx, 'publish', receipt.controllerArtifact,
-          held => publish(ctx, held, receipt)));
-      }
+      report('approval decision:', await approve(ctx, evaluation, parsed, approverId, dispatchFromEnv(event),
+        reverify(pullRequest, ctx)));
     } else if (operation === 'revoke') {
       const parsed = revokeInputSchema.parse(fields);
       await revoke(ctxFor(parsed.candidate_sha, null), parsed.approval_id, approverId);

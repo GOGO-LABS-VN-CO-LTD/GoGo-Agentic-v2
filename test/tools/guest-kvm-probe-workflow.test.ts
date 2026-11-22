@@ -41,7 +41,7 @@ void test('GOGO-82 KVM probe pins the stock image sha256 and fails on mismatch',
   assert.match(text, /IMAGE_URL: https:\/\/cloud-images\.ubuntu\.com\/releases\/noble\/release-20261017\/ubuntu-24\.04-server-cloudimg-amd64\.img\n/);
   assert.match(text, /if \[\[ "\$actual" != "\$IMAGE_SHA256" \]\]; then\n.*\n\s+puts error sha256-mismatch/);
   // A recorded error forbids the boot and makes the run fail.
-  assert.match(text, /if \[\[ "\$\(jq -r '\.error \/\/ empty' "\$S"\)" == "" \]\]; then\n\s+serial=/);
+  assert.match(text, /if \[\[ "\$\(jq -r '\.error \/\/ empty' "\$S"\)" == "" \]\]; then\n\s+boot_vm stock /);
   assert.match(text, /jq -e '\.result == "pass"'/);
   // GitHub's bash runs with -e: without set +e a failed boot aborts before the KVM verdict is written.
   assert.match(text, /run: \|\n\s+# .*\n\s+set \+e\n\s+set -uo pipefail\n/);
@@ -56,4 +56,43 @@ void test('GOGO-82 KVM probe measures the executor runner with the guest boot sh
   assert.match(text, /test -w \/dev\/kvm/);
   assert.match(text, /VmHWM/);
   assert.match(text, /puts kvm "\$kvm"/);
+});
+
+const env = (name: string) => Number((text.match(new RegExp(`\\n {6}${name}: '(\\d+)'\\n`)) ?? [])[1]);
+
+void test('KVM-F-01 an early QEMU exit is unusable only when stderr names KVM', () => {
+  assert.match(text, /grep -qiE 'Could not access KVM\|failed to initiali\[sz\]e kvm\|\/dev\/kvm\|KVM kernel module' "\$out\/qemu-stderr-stock\.log" && kvm_stderr=true/);
+  const verdict = text.split('\n').filter(line => /^\s+(?:if|elif|else) .*kvm=/.test(line)).map(line => line.trim());
+  assert.deepEqual(verdict, [
+    'if [[ "$(jq -r .kvmWritable "$S")" != true ]]; then kvm=unusable',
+    'elif [[ $boot == login || $boot == kernel-only ]]; then kvm=usable',
+    'elif [[ $boot == failed && $kvm_stderr == true ]]; then kvm=unusable',
+    'else kvm=undetermined; fi',
+  ]);
+});
+
+void test('KVM-F-02 RAM headroom is measured with the full 6 GiB guest preallocated', () => {
+  assert.match(text, /\n\s+boot_vm prealloc "\$PREALLOC_TIMEOUT_SECONDS" kernel -mem-prealloc\n/);
+  assert.match(text, /\(\( min_mem < 999999 \)\) && put memHeadroomMiB "\$min_mem"/);
+  assert.match(text, /puts preallocBoot "\$prealloc"/);
+  assert.match(text, /if \[\[ \$kvm == usable && \$boot == login && \$prealloc == ok \]\]; then puts result pass/);
+});
+
+void test('KVM-F-03 the serial log is read once more after the boot loop', () => {
+  const after = text.split('\n            done\n')[1]?.split('kill -TERM')[0] ?? '';
+  assert.match(after, /\[\[ \$kernel_s == null \]\] && grep -aq 'Linux version' "\$serial" && kernel_s=\$t\n/);
+  assert.match(after, /\[\[ \$login_s == null \]\] && grep -aqE '\[a-z0-9-\]\+ login:' "\$serial" && login_s=\$t\n/);
+});
+
+void test('KVM-F-04 the udev settle exit code is recorded', () => {
+  assert.match(text, /\n\s+sudo udevadm settle --timeout=10\n\s+put udevSettleExit "\$\?"\n/);
+});
+
+void test('KVM-F-05 the worst-case download and both boots fit the job timeout', () => {
+  assert.match(text, /--retry 1 --max-time "\$DOWNLOAD_MAX_SECONDS"/);
+  const timeout = Number((text.match(/\n {4}timeout-minutes: (\d+)\n {4}env:/) ?? [])[1]);
+  const download = env('DOWNLOAD_MAX_SECONDS'), boot = env('BOOT_TIMEOUT_SECONDS'), prealloc = env('PREALLOC_TIMEOUT_SECONDS');
+  for (const value of [timeout, download, boot, prealloc]) assert.ok(value > 0);
+  // Setup + apt 5 min, curl retry delay, two stop sequences, summary + upload 1 min.
+  assert.ok(5 * 60 + 2 * download + 10 + boot + 6 + prealloc + 6 + 60 <= timeout * 60);
 });

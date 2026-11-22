@@ -24,11 +24,15 @@ jobs:
   probe:
     if: github.ref == 'refs/heads/develop'
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    # Worst case: setup + apt <= 5 min, download 2 x 300 s + retry delay <= 11 min, stock boot 420 s +
+    # stop 6 s, preallocated boot 180 s + stop 6 s, summary + upload <= 1 min: about 27 of 30 min.
+    timeout-minutes: 30
     env:
       IMAGE_URL: https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64.img
       IMAGE_SHA256: 04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+      DOWNLOAD_MAX_SECONDS: '300'
       BOOT_TIMEOUT_SECONDS: '420'
+      PREALLOC_TIMEOUT_SECONDS: '180'
     steps:
       - name: Probe KVM, memory, disk and stock image boot
         id: probe
@@ -69,7 +73,8 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-          sudo udevadm settle --timeout=10 || true
+          sudo udevadm settle --timeout=10
+          put udevSettleExit "$?"
           puts devKvmAfter "$(kvm_line)"
           if test -w /dev/kvm; then put kvmWritable true; else put kvmWritable false; fi
           jq '{devKvmBefore, devKvmAfter, kvmWritable}' "$S"
@@ -89,7 +94,7 @@ jobs:
           echo '::group::Stock image'
           img="$work/stock.img"
           if [[ "$(jq -r '.error // empty' "$S")" == "" ]]; then
-            if curl --fail --silent --show-error --proto =https --location --retry 3 --max-time 600 -o "$img" "$IMAGE_URL"; then
+            if curl --fail --silent --show-error --proto =https --location --retry 1 --max-time "$DOWNLOAD_MAX_SECONDS" -o "$img" "$IMAGE_URL"; then
               actual="$(sha256sum "$img" | cut -d' ' -f1)"
               puts imageSha256 "$actual"
               put imageBytes "$(stat -c %s "$img")"
@@ -104,16 +109,16 @@ jobs:
           echo '::endgroup::'
 
           echo '::group::Boot'
-          boot=not-run
-          if [[ "$(jq -r '.error // empty' "$S")" == "" ]]; then
-            serial="$out/serial.log"
-            samples="$out/samples.tsv"
+          # boot_vm TAG LIMIT_S STOP(login|kernel) [extra qemu args]: sets kernel_s login_s qemu_exit hwm min_mem min_disk.
+          boot_vm() {
+            local tag=$1 limit=$2 stop=$3; shift 3
+            local serial="$out/serial-$tag.log" samples="$out/samples-$tag.tsv" pid start t rss h mem disk
             printf 't_s\tvmrss_kib\tvmhwm_kib\tmem_available_mib\tvar_tmp_avail_mib\n' > "$samples"
             TMPDIR="$work" qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m 6G -smp 2 -nic none -snapshot -nographic \
-              -drive "file=$img,if=virtio,format=qcow2" -no-reboot < /dev/null > "$serial" 2> "$out/qemu-stderr.log" &
+              "$@" -drive "file=$img,if=virtio,format=qcow2" -no-reboot < /dev/null > "$serial" 2> "$out/qemu-stderr-$tag.log" &
             pid=$!
             start=$SECONDS; kernel_s=null; login_s=null; hwm=0; min_mem=999999; min_disk=999999; qemu_exit=null
-            while (( SECONDS - start < BOOT_TIMEOUT_SECONDS )); do
+            while (( SECONDS - start < limit )); do
               if ! kill -0 "$pid" 2>/dev/null; then wait "$pid" && qemu_exit=0 || qemu_exit=$?; break; fi
               t=$(( SECONDS - start ))
               rss=$(awk '/^VmRSS:/ {print $2}' "/proc/$pid/status" 2>/dev/null || echo 0)
@@ -125,42 +130,67 @@ jobs:
               (( mem < min_mem )) && min_mem=$mem
               (( disk < min_disk )) && min_disk=$disk
               [[ $kernel_s == null ]] && grep -aq 'Linux version' "$serial" && kernel_s=$t
-              if grep -aqE '[a-z0-9-]+ login:' "$serial"; then login_s=$t; break; fi
+              [[ $login_s == null ]] && grep -aqE '[a-z0-9-]+ login:' "$serial" && login_s=$t
+              [[ $stop == login && $login_s != null ]] && break
+              [[ $stop == kernel && $kernel_s != null ]] && break
               sleep 2
             done
+            # Output written between the last sample and the exit or timeout still counts.
+            t=$(( SECONDS - start ))
+            [[ $kernel_s == null ]] && grep -aq 'Linux version' "$serial" && kernel_s=$t
+            [[ $login_s == null ]] && grep -aqE '[a-z0-9-]+ login:' "$serial" && login_s=$t
             if kill -0 "$pid" 2>/dev/null; then
               kill -TERM "$pid"; for _ in 1 2 3 4 5; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
               kill -KILL "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
             fi
+            truncate -s '<1M' "$serial"
+          }
+          boot=not-run; kvm_stderr=false; prealloc=not-run
+          if [[ "$(jq -r '.error // empty' "$S")" == "" ]]; then
+            boot_vm stock "$BOOT_TIMEOUT_SECONDS" login
             if [[ $login_s != null ]]; then boot=login
             elif [[ $kernel_s != null ]]; then boot=kernel-only
             # QEMU with accel=kvm exits at once when KVM cannot initialise; alive but silent is a serial problem.
             elif [[ $qemu_exit == null ]]; then boot=no-output
             else boot=failed; fi
+            grep -qiE 'Could not access KVM|failed to initiali[sz]e kvm|/dev/kvm|KVM kernel module' "$out/qemu-stderr-stock.log" && kvm_stderr=true
             put kernelBootSeconds "$kernel_s"
             put loginPromptSeconds "$login_s"
             put qemuExitBeforeLogin "$qemu_exit"
+            put qemuStderrNamesKvm "$kvm_stderr"
             put qemuPeakRssMiB "$(( hwm / 1024 ))"
             (( min_mem < 999999 )) && put minMemAvailableMiBDuringBoot "$min_mem"
             (( min_disk < 999999 )) && put minVarTmpAvailMiBDuringBoot "$min_disk"
-            puts qemuStderrTail "$(tail -c 2000 "$out/qemu-stderr.log")"
-            truncate -s '<1M' "$serial"
+            puts qemuStderrTail "$(tail -c 2000 "$out/qemu-stderr-stock.log")"
+            # A stock boot touches far less than 6 GiB; a preallocated boot holds the full guest RAM resident.
+            if [[ $boot == login || $boot == kernel-only ]]; then
+              boot_vm prealloc "$PREALLOC_TIMEOUT_SECONDS" kernel -mem-prealloc
+              if [[ $kernel_s != null ]]; then prealloc=ok
+              elif [[ $qemu_exit == null ]]; then prealloc=no-output
+              else prealloc=failed; fi
+              put preallocQemuExit "$qemu_exit"
+              put preallocPeakRssMiB "$(( hwm / 1024 ))"
+              (( min_mem < 999999 )) && put memHeadroomMiB "$min_mem"
+              puts preallocStderrTail "$(tail -c 2000 "$out/qemu-stderr-prealloc.log")"
+            fi
           fi
           puts boot "$boot"
+          puts preallocBoot "$prealloc"
           free -m > "$out/free-after.txt"
           df -h / /var/tmp /mnt > "$out/df-after.txt"
           rm -rf "$work"
           echo '::endgroup::'
 
-          # KVM is usable only when /dev/kvm is writable and QEMU with accel=kvm reached kernel boot.
-          # undetermined = /dev/kvm writable but the boot never ran (install, download or sha256 error)
-          # or QEMU stayed up without any serial output until the timeout.
+          # usable = /dev/kvm writable and QEMU with accel=kvm reached kernel boot.
+          # unusable = /dev/kvm not writable, or QEMU exited early with stderr naming KVM.
+          # undetermined = anything else: boot never ran (install, download, sha256 error), QEMU silent until
+          # the timeout, or an early exit whose stderr does not name KVM.
           if [[ "$(jq -r .kvmWritable "$S")" != true ]]; then kvm=unusable
           elif [[ $boot == login || $boot == kernel-only ]]; then kvm=usable
-          elif [[ $boot == not-run || $boot == no-output ]]; then kvm=undetermined
-          else kvm=unusable; fi
+          elif [[ $boot == failed && $kvm_stderr == true ]]; then kvm=unusable
+          else kvm=undetermined; fi
           puts kvm "$kvm"
-          if [[ $kvm == usable && $boot == login ]]; then puts result pass; else puts result fail; fi
+          if [[ $kvm == usable && $boot == login && $prealloc == ok ]]; then puts result pass; else puts result fail; fi
           cat "$S"
       - name: Write summary
         if: always()
@@ -174,13 +204,13 @@ jobs:
           {
             echo '## Guest KVM probe'
             echo
-            jq -r '"**KVM=\(.kvm // "undetermined")** · boot=\(.boot // "not-run") · result=\(.result // "fail")" + (if .error then " · error=\(.error)" else "" end)' "$S"
+            jq -r '"**KVM=\(.kvm // "undetermined")** · boot=\(.boot // "not-run") · prealloc6G=\(.preallocBoot // "not-run") · memHeadroomMiB=\(.memHeadroomMiB // "n/a") · result=\(.result // "fail")" + (if .error then " · error=\(.error)" else "" end)' "$S"
             echo
             echo '```json'
             jq . "$S"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          jq -e '.result == "pass"' "$S" > /dev/null || { echo "::error::$(jq -r '"KVM=\(.kvm // "undetermined") boot=\(.boot // "not-run") error=\(.error // "none")"' "$S")"; exit 1; }
+          jq -e '.result == "pass"' "$S" > /dev/null || { echo "::error::$(jq -r '"KVM=\(.kvm // "undetermined") boot=\(.boot // "not-run") prealloc6G=\(.preallocBoot // "not-run") error=\(.error // "none")"' "$S")"; exit 1; }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

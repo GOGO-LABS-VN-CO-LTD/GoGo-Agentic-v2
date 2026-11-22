@@ -11,7 +11,7 @@ import { createBrainAuthority } from '../../src/brain/authority.ts';
 import type { BrainRegistrations } from '../../src/brain/authority.ts';
 import { createCallRegistry } from '../../src/brain/call.ts';
 import type { BrainCallRequest } from '../../src/brain/call.ts';
-import { createBrainExecutions, reasoningSegmentOrder, verifyWorkerCredential, workerExternalDigest } from '../../src/brain/executions.ts';
+import { createBrainExecutions, createWorkerCredentialIssuer, reasoningSegmentOrder, workerExternalDigest } from '../../src/brain/executions.ts';
 import type { BrainAssignments } from '../../src/brain/executions.ts';
 import { sha256 } from '../../src/contracts/digests.ts';
 import type { Grant, GrantRef } from '../../src/contracts/expansion.ts';
@@ -20,7 +20,7 @@ import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { GoalPath, Scope, Subject } from '../../src/contracts/scope.ts';
 import { workflowKey } from '../../src/persistence/commands.ts';
 import { FileDenialJournal, Recovery } from '../../src/persistence/journal.ts';
-import { PolicyAdmin, PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
+import { PolicyAdmin, PolicyDenied, PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
@@ -39,7 +39,7 @@ const env = fixtureDeployment.environmentId;
 const brain = 's6a1-brain';
 const path: GoalPath = { scope: gogo, goalId: 's6a1-goal' };
 const critique = 'c'.repeat(64);
-type Seat = { scope: Scope; role: 'owner' | 'service' | 'specialist'; privileges: string[]; channel: 'cli' | 'worker' };
+type Seat = { scope: Scope; role: 'owner' | 'employee' | 'service' | 'specialist'; privileges: string[]; channel: 'cli' | 'worker' };
 const SEATS = {
   owner: { scope: gogo, role: 'owner', privileges: ['read', 'command', 'goal_read'], channel: 'cli' },
   bOwner: { scope: productB, role: 'owner', privileges: ['read', 'command', 'goal_read'], channel: 'cli' },
@@ -47,6 +47,7 @@ const SEATS = {
   builder: { scope: gogo, role: 'specialist', privileges: ['read'], channel: 'worker' },
   critic: { scope: gogo, role: 'specialist', privileges: ['read'], channel: 'worker' },
   ungranted: { scope: gogo, role: 'specialist', privileges: ['read'], channel: 'worker' },
+  employee: { scope: gogo, role: 'employee', privileges: ['read'], channel: 'worker' },
   cliOnly: { scope: gogo, role: 'specialist', privileges: ['read'], channel: 'worker' },
   bAgent: { scope: productB, role: 'specialist', privileges: ['read'], channel: 'worker' },
 } as const satisfies Record<string, Seat>;
@@ -98,18 +99,19 @@ async function setup(db: S6a1Database) {
     await provision(db.admin, sql => seedFixtureIdentity(sql, authenticate(name)));
     contexts[name] = await resolveFixtureIdentity(db.admin, authenticate(name), journal);
   }
-  const principals = new PrincipalBroker(db.app, journal, fixtureDeployment, verifyWorkerCredential);
+  const credentials = createWorkerCredentialIssuer();
+  const principals = new PrincipalBroker(db.app, journal, fixtureDeployment, credentials.verify);
   const admin = new PolicyAdmin(principals, db.runtimeAdmin, recovery);
   // Each agent principal gets its `worker` row through the identity.bind mutation; cliOnly gets the same digest on `cli`.
   const bind = (owner: TenantContext, name: Name, channel: 'worker' | 'cli' = 'worker') => admin.bindIdentity(owner, {
     version: 1, channel, scope: SEATS[name].scope, externalDigest: workerExternalDigest(env, subjectOf(name).principalId),
     ...subjectOf(name), epoch, active: true, namedBy: null,
   }, 's6a1-bind-' + name);
-  for (const name of ['builder', 'critic', 'ungranted'] as const) await bind(contexts.owner, name);
+  for (const name of ['builder', 'critic', 'ungranted', 'employee'] as const) await bind(contexts.owner, name);
   await bind(contexts.owner, 'cliOnly', 'cli');
   await bind(contexts.bOwner, 'bAgent');
   const grants = { builder: readGrant('builder', contexts.owner), critic: readGrant('critic', contexts.owner),
-    cliOnly: readGrant('cliOnly', contexts.owner) };
+    cliOnly: readGrant('cliOnly', contexts.owner), employee: readGrant('employee', contexts.owner) };
   await provision(db.admin, async sql => {
     await sql.query('INSERT INTO v2.brains (scope_id,brain_id,owner_id,key_id,body) VALUES ($1,$2,$3,$4,$5)',
       [scopeKey(gogo), brain, subjectOf('owner').principalId, 's6a1-key', { version: 1, kind: 'product', scope: gogo, brainId: brain,
@@ -120,12 +122,12 @@ async function setup(db: S6a1Database) {
   const assigned = new Map<string, Subject>([['builder:investigator', subjectOf('builder')], [`critic:${critique}`, subjectOf('critic')]]);
   const assignments: BrainAssignments = (_path, participant) => Promise.resolve(assigned.get(
     participant.kind === 'critic' ? `critic:${participant.requestDigest}` : `builder:${participant.role}`));
-  const executions = createBrainExecutions({ principals, assignments,
+  const executions = createBrainExecutions({ principals, credentials, assignments,
     order: reasoningSegmentOrder(fixtureBroker(db.app, journal, true), contexts.service) });
-  const spy = { registrations: 0, allowed: 0, refuse: false };
+  const spy = { registrations: 0, allowed: 0, refusal: undefined as Error | undefined };
   const registrations: BrainRegistrations = () => {
     spy.registrations++;
-    return spy.refuse ? Promise.reject(new Error('brain_provider_not_bound')) : Promise.resolve({ generation: 1, sources: [] });
+    return spy.refusal ? Promise.reject(spy.refusal) : Promise.resolve({ generation: 1, sources: [] });
   };
   const byPrincipal = new Map(Object.entries(grants).map(([name, grant]) => [subjectOf(name as Name).principalId, refOf(grant)]));
   // Product B's agent presents a valid GoGo grant identifier it does not hold (G-5).
@@ -142,7 +144,7 @@ async function setup(db: S6a1Database) {
      WHERE correlation_id=$1 ORDER BY recorded_at`, [correlationId])).rows as {
     outcome: string; code: string; operation: string; binding_kind: string | null; principal_id: string; channel: string;
     request_digest: string; grant_id: string | null }[]);
-  return { admin, principals, contexts, executions, policy, spy, assigned, grants, receipts,
+  return { admin, principals, credentials, contexts, executions, policy, spy, assigned, grants, receipts,
     cleanup: () => rm(directory, { recursive: true, force: true }) };
 }
 
@@ -176,6 +178,9 @@ export async function s6a1BrainCases(t: TestContext, db: S6a1Database) {
       assert.deepEqual(critic?.context.principal.subject, subjectOf('critic'));
       assert.notDeepEqual(builder?.context.principal.subject, critic?.context.principal.subject);
       assert.deepEqual(builder?.execution, { path, participantId: 'builder:investigator' });
+      f.assigned.set(`critic:${critique}`, subjectOf('builder'));
+      assert.equal(await f.executions.resolve(criticBinding, signal), undefined, 'critic cannot share the builder principal');
+      f.assigned.set(`critic:${critique}`, subjectOf('critic'));
       // Session ID records the Temporal identity: a retry attempt is a different session of the same principal.
       const retry = await f.executions.resolve({ ...builderBinding, temporal: { ...temporal, attempt: 2 } }, signal);
       assert.deepEqual(retry?.context.principal.subject, subjectOf('builder'));
@@ -187,6 +192,9 @@ export async function s6a1BrainCases(t: TestContext, db: S6a1Database) {
       const cases: [string, () => Promise<void> | void, ExecutionBinding][] = [
         ['assigned principal bound only on cli', () => { f.assigned.set('builder:investigator', subjectOf('cliOnly')); }, builderBinding],
         ['assigned principal of Product B', () => { f.assigned.set('builder:investigator', subjectOf('bAgent')); }, builderBinding],
+        ['assigned employee with a live worker binding and read grant', () => {
+          f.assigned.set('builder:investigator', subjectOf('employee'));
+        }, builderBinding],
         ['assigned subject with a foreign actor', () => {
           f.assigned.set('builder:investigator', { ...subjectOf('builder'), actorId: 's6a1-critic' });
         }, builderBinding],
@@ -261,14 +269,17 @@ export async function s6a1BrainCases(t: TestContext, db: S6a1Database) {
     });
 
     await t.test('S6a-1 registrations refusal: throw, zero allow rows committed, zero routes', async () => {
-      f.spy.refuse = true;
+      f.spy.registrations = 0;
+      f.spy.refusal = new PolicyDenied('s6a1-registration-refusal');
       try {
         const turn = await runTurn(f, 'critic', 's6a1-turn-refused');
         assert.deepEqual([turn.outcome.kind, 'reason' in turn.outcome ? turn.outcome.reason : null], ['context_recovery_required', 'unavailable']);
         assert.deepEqual([turn.routes, turn.credentials], [0, 0]);
+        assert.equal(f.spy.registrations, 1);
+        assert.notEqual(turn.correlationId, '');
         assert.deepEqual((await f.receipts(turn.correlationId)).filter(row => row.outcome === 'allow'), []);
       } finally {
-        f.spy.refuse = false;
+        f.spy.refusal = undefined;
       }
     });
 
@@ -288,7 +299,7 @@ type Fixture = Awaited<ReturnType<typeof setup>>;
 // Product B's agent, resolved by the same branded credential path on its own Goal of Product B.
 async function resolveB(f: Fixture): Promise<TenantContext> {
   const bPath = { scope: productB, goalId: path.goalId };
-  const executions = createBrainExecutions({ principals: f.principals,
+  const executions = createBrainExecutions({ principals: f.principals, credentials: f.credentials,
     assignments: () => Promise.resolve(subjectOf('bAgent')), order: () => Promise.resolve(true) });
   const resolved = await executions.resolve({ ...builderBinding, path: bPath,
     temporal: { ...temporal, workflowId: opaqueWorkflowId(workflowKey(env, bPath)) } }, new AbortController().signal).catch(() => undefined);

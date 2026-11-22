@@ -19,6 +19,12 @@ export type BrainRegistrations = (context: TenantContext, brainScope: Scope, bra
 const Registrations = z.object({ generation: revision, sources: z.array(z.unknown()).max(256) });
 const purpose = 'reason';
 
+class BrainRegistrationsUnavailable extends Error {
+  constructor(cause: unknown) {
+    super('brain_registrations_unavailable', { cause });
+  }
+}
+
 // A policy or binding refusal. An unavailable authority (closed denial gate, journal or grant authority) is an outage.
 export function refused(error: unknown): boolean {
   return error instanceof PolicyDenied || (error instanceof DomainDenial && !error.message.endsWith('_unavailable'));
@@ -49,7 +55,13 @@ export function createBrainAuthority(config: {
         const grants = rows.map(row => GrantSchema.parse(row.body));
         const issued = grants[0];
         if (!issued) throw new Error('brain_policy_authority_unavailable');
-        const facts = Registrations.parse(await transactionIO(() => registrations(context, call.brainScope, call.brain, signal)));
+        let facts: z.infer<typeof Registrations>;
+        try {
+          facts = Registrations.parse(await transactionIO(() => registrations(context, call.brainScope, call.brain, signal)));
+        } catch (error) {
+          signal.throwIfAborted();
+          throw new BrainRegistrationsUnavailable(error);
+        }
         signal.throwIfAborted();
         return {
           admission: { generation: facts.generation, grantEpoch: ref.revokeEpoch, sources: facts.sources, grant: ref,

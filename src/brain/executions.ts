@@ -1,5 +1,6 @@
 import { canonicalDigest, sha256 } from '../contracts/digests.ts';
 import type { TenantContext } from '../contracts/identity.ts';
+import { AGENT_ROLES } from '../contracts/policy.ts';
 import { sameGoal, sameScope, sameSubject } from '../contracts/scope.ts';
 import type { GoalPath, Subject } from '../contracts/scope.ts';
 import { goalKey, workflowKey } from '../persistence/commands.ts';
@@ -19,28 +20,33 @@ export type BrainExecutionOrder = (path: GoalPath, signal: AbortSignal) => Promi
 const brand: unique symbol = Symbol('WorkerCredential');
 // An in-process credential minted only by this module. Data (config, env, a payload) cannot produce one.
 export type WorkerCredential = Readonly<{ [brand]: true; toJSON(): never }>;
-const credentials = new WeakSet<WorkerCredential>();
-const identities = new WeakMap<WorkerCredential, AuthenticatedIdentity>();
+export type WorkerCredentialIssuer = Readonly<{ verify: CredentialVerifier<WorkerCredential> }>;
+const minters = new WeakMap<WorkerCredentialIssuer, (identity: AuthenticatedIdentity) => WorkerCredential>();
+const agentRoles = new Set<TenantContext['principal']['role']>(AGENT_ROLES);
 
-// The verifier the reasoning worker's PrincipalBroker is built with. It accepts only credentials this module minted.
-export const verifyWorkerCredential: CredentialVerifier<WorkerCredential> = Object.freeze((credential: WorkerCredential) => {
-  const identity = credentials.has(credential) ? identities.get(credential) : undefined;
-  return identity ? Promise.resolve({ ...identity }) : Promise.reject(new Error('worker_credential_invalid'));
-});
+// One issuer/verifier pair per reasoning worker. A real credential from one worker is invalid in every other worker.
+export function createWorkerCredentialIssuer(): WorkerCredentialIssuer {
+  const identities = new WeakMap<WorkerCredential, AuthenticatedIdentity>();
+  const issuer: WorkerCredentialIssuer = Object.freeze({
+    verify: Object.freeze((credential: WorkerCredential) => {
+      const identity = identities.get(credential);
+      return identity ? Promise.resolve({ ...identity }) : Promise.reject(new Error('worker_credential_invalid'));
+    }),
+  });
+  minters.set(issuer, identity => {
+    const credential: WorkerCredential = Object.freeze({
+      [brand]: true as const,
+      toJSON(): never { throw new Error('worker_credential_not_serializable'); },
+    });
+    identities.set(credential, Object.freeze(identity));
+    return credential;
+  });
+  return issuer;
+}
 
 // The external identity of an agent principal on channel `worker`; its digest is the `identity.bind` externalDigest.
 export const workerExternalId = (environmentId: string, principalId: string) => `worker:${environmentId}:${principalId}`;
 export const workerExternalDigest = (environmentId: string, principalId: string) => sha256(workerExternalId(environmentId, principalId));
-
-function mint(identity: AuthenticatedIdentity): WorkerCredential {
-  const credential: WorkerCredential = Object.freeze({
-    [brand]: true as const,
-    toJSON(): never { throw new Error('worker_credential_not_serializable'); },
-  });
-  credentials.add(credential);
-  identities.set(credential, Object.freeze(identity));
-  return credential;
-}
 
 const participantOf = (binding: ExecutionBinding): BrainParticipant | undefined => {
   const participant: BrainParticipant = binding.critiqueRequestDigest
@@ -65,9 +71,11 @@ export function reasoningSegmentOrder(broker: Pick<ConnectionBroker, 'run'>, con
 // creator, and nothing is cached. The Temporal run, activity and attempt are recorded in the session ID, not compared.
 export function createBrainExecutions(config: {
   principals: Pick<PrincipalBroker<WorkerCredential>, 'resolve' | 'environmentId'>;
-  assignments: BrainAssignments; order: BrainExecutionOrder;
+  credentials: WorkerCredentialIssuer; assignments: BrainAssignments; order: BrainExecutionOrder;
 }): BrainExecutionResolver {
   const { principals, assignments, order } = config;
+  const mint = minters.get(config.credentials);
+  if (!mint) throw new Error('worker_credential_issuer_invalid');
   return Object.freeze({
     async resolve(binding: ExecutionBinding, signal: AbortSignal) {
       signal.throwIfAborted();
@@ -79,11 +87,16 @@ export function createBrainExecutions(config: {
         signal.throwIfAborted();
         if (!subject || !await order(path, signal)) return;
         signal.throwIfAborted();
+        if (participant.kind === 'critic') {
+          const builder = await assignments(path, { kind: 'builder', role: binding.role }, signal);
+          signal.throwIfAborted();
+          if (!builder || builder.principalId === subject.principalId) return;
+        }
         const credential = mint({ channel: 'worker', externalId: workerExternalId(principals.environmentId, subject.principalId),
           sessionId: canonicalDigest(temporal) });
         const context = await principals.resolve(credential, path.scope);
         signal.throwIfAborted();
-        if (context.channel !== 'worker' || !sameSubject(context.principal.subject, subject)
+        if (context.channel !== 'worker' || !agentRoles.has(context.principal.role) || !sameSubject(context.principal.subject, subject)
             || !sameScope(context.principal.scope, path.scope)) return;
         const execution = { path: { scope: path.scope, goalId: path.goalId }, participantId: binding.participantId };
         return sameGoal(execution.path, path) ? { context, execution } : undefined;

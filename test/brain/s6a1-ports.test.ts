@@ -4,13 +4,13 @@ import type { ExecutionBinding } from '../../src/brain/activity.ts';
 import { createBrainAuthority } from '../../src/brain/authority.ts';
 import type { BrainRegistrations } from '../../src/brain/authority.ts';
 import type { BrainCallRequest } from '../../src/brain/call.ts';
-import { createBrainExecutions, verifyWorkerCredential, workerExternalId } from '../../src/brain/executions.ts';
+import { createBrainExecutions, createWorkerCredentialIssuer, workerExternalId } from '../../src/brain/executions.ts';
 import type { BrainParticipant, WorkerCredential } from '../../src/brain/executions.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
-import { deny } from '../../src/contracts/scope.ts';
+import { deny, DomainDenial } from '../../src/contracts/scope.ts';
 import type { GoalPath, Subject } from '../../src/contracts/scope.ts';
 import { workflowKey } from '../../src/persistence/commands.ts';
 import { PolicyDenied } from '../../src/persistence/policy.ts';
@@ -25,9 +25,10 @@ const environmentId = 'dev-fixture';
 const path: GoalPath = { scope: gogo, goalId: 's6a1-goal' };
 const signal = new AbortController().signal;
 const brain = 's6a1-brain';
-const workerContext = (subject: Subject, channel: 'worker' | 'cli' = 'worker'): TenantContext => createTrustedAdapter(() => ({
+const workerContext = (subject: Subject, channel: 'worker' | 'cli' = 'worker',
+  role: TenantContext['principal']['role'] = 'specialist'): TenantContext => createTrustedAdapter(() => ({
   version: 1, channel, scopeEpoch: epoch, sessionId: 's6a1-session', boundScope: gogo, authenticatedActorId: subject.actorId,
-  selectedPrincipal: { version: 1, scope: gogo, role: 'specialist', subject },
+  selectedPrincipal: { version: 1, scope: gogo, role, subject },
 }))(null);
 const call: BrainCallRequest = { brain, brainScope: gogo, operation: 'retrieve', purpose: 'reason', deadline: Date.now() + 60_000,
   correlationId: 's6a1-correlation', budget: { requests: 1 } };
@@ -54,13 +55,13 @@ function authorityWorld(outcome: 'allow' | 'deny' | 'outage' | 'unavailable' = '
       return work(sql, undefined as never, decision as never);
     },
   };
-  let refuse = false;
+  let refusal: Error | undefined;
   const registrations: BrainRegistrations = () => {
     events.push('registrations');
-    return refuse ? Promise.reject(new Error('brain_provider_not_bound')) : Promise.resolve({ generation: 7, sources: [] });
+    return refusal ? Promise.reject(refusal) : Promise.resolve({ generation: 7, sources: [] });
   };
   const authorize = createBrainAuthority({ gate, grant: () => Promise.resolve(ref), registrations });
-  return { authorize, events, requests, refuse: () => { refuse = true; } };
+  return { authorize, events, requests, refuse: (error: Error) => { refusal = error; } };
 }
 
 void test('S6a-1 authority asks PolicyGate for evidence.read on the Brain, then reads registrations', async () => {
@@ -87,10 +88,15 @@ void test('S6a-1 authority: a policy refusal is undefined with zero registration
     await assert.rejects(world.authorize(workerContext(worker), { path, participantId: 'builder:investigator' }, call, signal));
     assert.deepEqual(world.events, ['gate']);
   }
-  const refusing = authorityWorld();
-  refusing.refuse();
-  await assert.rejects(refusing.authorize(workerContext(worker), { path, participantId: 'builder:investigator' }, call, signal),
-    /brain_provider_not_bound/);
+  for (const error of [new PolicyDenied('registration-policy-refusal'), new DomainDenial('grant_invalid_or_expired')]) {
+    const refusing = authorityWorld();
+    refusing.refuse(error);
+    await assert.rejects(
+      refusing.authorize(workerContext(worker), { path, participantId: 'builder:investigator' }, call, signal),
+      /brain_registrations_unavailable/,
+    );
+    assert.deepEqual(refusing.events, ['gate', 'registrations']);
+  }
 });
 
 const binding = (overrides: Partial<ExecutionBinding> = {}): ExecutionBinding => ({
@@ -101,23 +107,25 @@ const binding = (overrides: Partial<ExecutionBinding> = {}): ExecutionBinding =>
 const critique = 'c'.repeat(64);
 
 function executionWorld() {
+  const credentials = createWorkerCredentialIssuer();
   const state = {
     assigned: new Map<string, Subject>([['builder:investigator', worker], [`critic:${critique}`, reviewer]]),
-    order: true, resolves: 0, assignments: [] as BrainParticipant[], identities: [] as unknown[],
+    order: true, resolves: 0, assignments: [] as BrainParticipant[], identities: [] as unknown[], credentials: [] as WorkerCredential[],
     resolve: (subject: Subject): Promise<TenantContext> => Promise.resolve(workerContext(subject)),
   };
   const principals = {
     environmentId,
     async resolve(credential: WorkerCredential) {
       state.resolves++;
-      const identity = await verifyWorkerCredential(credential);
+      state.credentials.push(credential);
+      const identity = await credentials.verify(credential);
       state.identities.push(identity);
       const subject = [...state.assigned.values()].find(item => workerExternalId(environmentId, item.principalId) === identity.externalId);
       return subject ? state.resolve(subject) : deny('invalid_principal_binding');
     },
   };
   const executions = createBrainExecutions({
-    principals,
+    principals, credentials,
     assignments: (_path, participant) => {
       state.assignments.push(participant);
       const key = participant.kind === 'critic' ? `critic:${participant.requestDigest}` : `builder:${participant.role}`;
@@ -125,14 +133,15 @@ function executionWorld() {
     },
     order: () => Promise.resolve(state.order),
   });
-  return { executions, state };
+  return { executions, state, credentials };
 }
 
 void test('S6a-1 executions: builder and critic resolve separately through a branded worker credential', async () => {
   const { executions, state } = executionWorld();
   const builder = await executions.resolve(binding(), signal);
   const critic = await executions.resolve(binding({ participantId: `critic:${critique}`, critiqueRequestDigest: critique }), signal);
-  assert.deepEqual(state.assignments, [{ kind: 'builder', role: 'investigator' }, { kind: 'critic', requestDigest: critique }]);
+  assert.deepEqual(state.assignments, [{ kind: 'builder', role: 'investigator' }, { kind: 'critic', requestDigest: critique },
+    { kind: 'builder', role: 'investigator' }]);
   assert.deepEqual(builder?.context.principal.subject, worker);
   assert.deepEqual(critic?.context.principal.subject, reviewer);
   assert.deepEqual(builder?.execution, { path, participantId: 'builder:investigator' });
@@ -155,6 +164,10 @@ void test('S6a-1 executions: wrong workflow, participant, order, subject or chan
     ['unassigned participant', world => { world.state.assigned.delete('builder:investigator'); return binding(); }],
     ['broker resolved another subject', world => { world.state.resolve = () => Promise.resolve(workerContext(reviewer)); return binding(); }],
     ['broker resolved a non-worker channel', world => { world.state.resolve = subject => Promise.resolve(workerContext(subject, 'cli')); return binding(); }],
+    ['broker resolved an employee principal', world => {
+      world.state.resolve = subject => Promise.resolve(workerContext(subject, 'worker', 'employee'));
+      return binding();
+    }],
     ['assigned principal has no live worker binding', world => {
       world.state.resolve = () => deny('invalid_principal_binding');
       return binding();
@@ -172,22 +185,25 @@ void test('S6a-1 executions: wrong workflow, participant, order, subject or chan
   await assert.rejects(outage.executions.resolve(binding(), signal), /connection reset/);
 });
 
+void test('S6a-1 executions: critic cannot share the builder principal', async () => {
+  const world = executionWorld();
+  world.state.assigned.set(`critic:${critique}`, worker);
+  assert.equal(await world.executions.resolve(
+    binding({ participantId: `critic:${critique}`, critiqueRequestDigest: critique }), signal), undefined);
+});
+
 void test('S6a-1 worker credential: only module-minted credentials verify and none serializes', async () => {
+  const workerA = executionWorld();
+  const workerB = executionWorld();
   const forged = Object.freeze({ toJSON: () => undefined }) as unknown as WorkerCredential;
-  await assert.rejects(verifyWorkerCredential(forged), /worker_credential_invalid/);
+  await assert.rejects(workerA.credentials.verify(forged), /worker_credential_invalid/);
   const forgedData = Object.freeze({ channel: 'worker', externalId: workerExternalId(environmentId, worker.principalId),
     sessionId: 'forged-session', toJSON: () => undefined }) as unknown as WorkerCredential;
-  await assert.rejects(verifyWorkerCredential(forgedData), /worker_credential_invalid/);
-  const { executions, state } = executionWorld();
-  let seen: WorkerCredential | undefined;
-  const original = verifyWorkerCredential;
-  state.resolve = subject => Promise.resolve(workerContext(subject));
-  const capture = createBrainExecutions({ principals: { environmentId, resolve: credential => {
-    seen = credential;
-    return original(credential).then(() => workerContext(worker));
-  } }, assignments: () => Promise.resolve(worker), order: () => Promise.resolve(true) });
-  assert.ok(await capture.resolve(binding(), signal));
-  assert.ok(seen);
+  await assert.rejects(workerA.credentials.verify(forgedData), /worker_credential_invalid/);
+  assert.ok(await workerA.executions.resolve(binding(), signal));
+  const seen = workerA.state.credentials[0] ?? assert.fail('worker A credential was not minted');
   assert.throws(() => JSON.stringify(seen), /worker_credential_not_serializable/);
-  assert.ok(await executions.resolve(binding(), signal));
+  await assert.rejects(workerB.credentials.verify(seen), /worker_credential_invalid/,
+    'a credential minted for worker A must not verify in worker B');
+  assert.ok(await workerB.executions.resolve(binding(), signal));
 });

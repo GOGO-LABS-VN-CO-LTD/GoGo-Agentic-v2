@@ -71,14 +71,20 @@ export interface ChecksApi {
   update(checkRunId: number, body: CheckWrite): Promise<CheckRun>;
 }
 
+// Explicit fields, no parameter properties: Node 22 strip-only type stripping rejects them (TA3-F-01).
 export class RestChecks implements ChecksApi {
   readonly repoApi: string;
+  private readonly fetcher: Fetch;
+  private readonly appId: number;
+  private readonly readToken: string;
+  private readonly writeToken: string | null;
 
-  constructor(
-    private readonly fetcher: Fetch, repository: string, private readonly appId: number,
-    private readonly readToken: string, private readonly writeToken: string | null,
-  ) {
+  constructor(fetcher: Fetch, repository: string, appId: number, readToken: string, writeToken: string | null) {
     this.repoApi = `${api}/repos/${repository}`;
+    this.fetcher = fetcher;
+    this.appId = appId;
+    this.readToken = readToken;
+    this.writeToken = writeToken;
   }
 
   async list(sha: string, name: string): Promise<CheckRun[]> {

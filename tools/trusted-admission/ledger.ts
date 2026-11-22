@@ -49,6 +49,8 @@ export const approvalSchema = z.strictObject({
   reviewedSha: sha,
   issuedAt: instant,
   expiresAt: instant,
+  // TA3-F-07: the approval this one replaces (the newest earlier one for subject and kind), or null.
+  supersedes: z.string().regex(/^[0-9a-f]{32}$/).nullable(),
 });
 export const revocationSchema = z.strictObject({
   schemaVersion: z.literal(ledgerSchemaVersion),
@@ -75,6 +77,9 @@ export const decisionSchema = z.strictObject({
   target,
   candidateSha: sha,
   approvalPolicyVersion: id,
+  // TA3-F-04/F-08: the PR and the protected controller request this decision belongs to.
+  pullRequest: id.nullable(),
+  request: attempt.nullable(),
   // Everything the invalidator needs without re-verifying expired artifacts.
   evaluation: evaluationSchema.nullable(),
   executor: attempt.nullable(),
@@ -126,7 +131,8 @@ export function readLedger(runs: CheckRun[], policy: ApprovalPolicy, subject: Su
   const name = ledgerName(subject.target);
   const entries: Entry[] = [];
   const seen = new Set<string>();
-  for (const run of runs) {
+  // Creation order (check-run IDs) is the ledger order; supersession is judged in this order.
+  for (const run of [...runs].sort((a, b) => a.id - b.id)) {
     if (run.app?.id !== policy.appId || run.name !== name) continue; // forged or unrelated: ignore
     if (!authenticCheck(run, policy.appId, subject, name, repoApi)) throw new Error('Ledger check is bound elsewhere');
     const entry = entrySchema.parse(JSON.parse(run.output.summary ?? ''));
@@ -169,36 +175,61 @@ export function checkApproval(
   return { valid: true, approval };
 }
 
-/** Pick the newest valid approval; report the reason of the newest candidate when none is valid. */
+/**
+ * TA3-F-07: only the newest approval for the subject and kind counts. Revoking or expiring it
+ * never falls back to an older approval; the Owner must decide again. The newest must name
+ * the previous one in `supersedes`, so two concurrent approvals deny until the Owner re-approves.
+ */
+export function latestApproval(entries: Entry[], kind: z.infer<typeof approvalKind>): Approval | undefined {
+  return entries.filter((entry): entry is Approval => entry.type === 'approval' && entry.kind === kind).at(-1);
+}
+
 export function currentApproval(
   entries: Entry[], evaluation: Evaluation, policy: ApprovalPolicy, subject: Subject,
   kind: z.infer<typeof approvalKind>, now: Date,
 ): Verdict {
-  const approvals = entries.filter((entry): entry is Approval => entry.type === 'approval' && entry.kind === kind)
-    .sort((a, b) => Date.parse(b.issuedAt) - Date.parse(a.issuedAt) || b.approvalId.localeCompare(a.approvalId));
-  let last: Verdict = { valid: false, reason: 'no Owner approval' };
-  for (const approval of approvals) {
-    const verdict = checkApproval(approval, entries, evaluation, policy, subject, kind, now);
-    if (verdict.valid) return verdict;
-    if (!last.valid && last.reason === 'no Owner approval') last = verdict;
-  }
-  return last;
+  const approvals = entries.filter((entry): entry is Approval => entry.type === 'approval' && entry.kind === kind);
+  const newest = approvals.at(-1);
+  if (!newest) return { valid: false, reason: 'no Owner approval' };
+  if (newest.supersedes !== (approvals.at(-2)?.approvalId ?? null)) return { valid: false, reason: 'approval chain broken' };
+  return checkApproval(newest, entries, evaluation, policy, subject, kind, now);
 }
 
+export type Attempt = z.infer<typeof attempt>;
 export type Receipt = {
   binding: Evaluation & { repositoryId: number; pullRequest: number };
+  controllerArtifact: { runId: number; attempt: number };
   executorArtifact: { runId: number; attempt: number };
   verifiedJobs: { jobId: number }[];
+};
+
+/** Lexicographic (runId, attempt) order of protected controller requests. */
+export function newerRequest(a: Attempt | null | undefined, b: Attempt | null | undefined): boolean {
+  if (!a) return false;
+  if (!b) return true;
+  return a.runId > b.runId || (a.runId === b.runId && a.attempt > b.attempt);
+}
+
+export type DecideOptions = {
+  denial?: string;
+  // Newest controller request recorded for the subject (pending marks and earlier decisions).
+  latestRequest?: Attempt | null;
+  request?: Attempt | null;
+  pullRequest?: number | null;
 };
 
 /** The decision the publisher wants on the canonical check, before a generation is assigned. */
 export function decide(
   receipt: Receipt | null, entries: Entry[], policy: ApprovalPolicy, subject: Subject, now: Date,
-  denial?: string,
+  options: DecideOptions = {},
 ): Omit<Decision, 'generation'> {
+  const { denial, latestRequest = null } = options;
+  const request = receipt ? { runId: receipt.controllerArtifact.runId, attempt: receipt.controllerArtifact.attempt }
+    : options.request ?? null;
   const base = {
     schemaVersion: ledgerSchemaVersion, repositoryId: subject.repositoryId, target: subject.target,
-    candidateSha: subject.candidateSha, approvalPolicyVersion: policy.version, decidedAt: now.toISOString(),
+    candidateSha: subject.candidateSha, approvalPolicyVersion: policy.version,
+    pullRequest: receipt?.binding.pullRequest ?? options.pullRequest ?? null, request, decidedAt: now.toISOString(),
   } as const;
   // A denial after verification keeps the executor so a later Owner approval can re-verify it.
   const executor = receipt ? { runId: receipt.executorArtifact.runId, attempt: receipt.executorArtifact.attempt } : null;
@@ -212,6 +243,8 @@ export function decide(
     Object.entries(receipt.binding).filter(([key]) => key !== 'repositoryId' && key !== 'pullRequest')));
   if (receipt.binding.repositoryId !== subject.repositoryId || evaluation.target !== subject.target ||
       evaluation.candidateSha !== subject.candidateSha) return deny('receipt is bound to another subject');
+  // TA3-F-04: only the current request may finish admission; an older run cannot re-raise.
+  if (newerRequest(latestRequest, request)) return deny('superseded by a newer admission request', evaluation);
   if (evaluation.targetDigest !== evaluation.policyDigest) return deny('target policy differs from protected', evaluation);
   const admitted = {
     ...base, admit: true, evaluation, executor, proofJobIds: receipt.verifiedJobs.map(job => job.jobId),
@@ -223,6 +256,8 @@ export function decide(
   if (!verdict.valid) return deny(`policy change: ${verdict.reason}`, evaluation);
   const { approval } = verdict;
   const invalidateBy = new Date(Date.parse(approval.expiresAt) - policy.invalidateMarginMinutes * 60_000);
+  // TA3-F-05: inside the invalidation margin a success is never (re)written.
+  if (now.getTime() >= invalidateBy.getTime()) return deny('policy change: approval deadline reached', evaluation);
   return {
     ...admitted, reason: 'verified receipt, Owner approved the proposed policy',
     approval: { approvalId: approval.approvalId, approverEpoch: approval.approverEpoch, expiresAt: approval.expiresAt },

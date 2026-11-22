@@ -18,7 +18,8 @@ import {
   append, appChecks, approvalFor, ledger, loadApprovalPolicy, lower, ownerDispatch, publish, revocationFor, revoke, sweep,
 } from '../../tools/trusted-admission/publisher.ts';
 import type { Ctx, Dispatch } from '../../tools/trusted-admission/publisher.ts';
-import { onExecutorCompletion } from '../../tools/trusted-admission/publisher.ts';
+import { markPending, onExecutorCompletion, reconcile, withLock } from '../../tools/trusted-admission/publisher.ts';
+import { history, leaseMs, opsName, readOps, requireLease } from '../../tools/trusted-admission/queue.ts';
 
 // Offline unit tests. Every assumption about GitHub behaviour here (PATCH of a completed check,
 // app.id on read-back, filter=all listing, token scoping, dispatch actor fields) is a fake and
@@ -42,6 +43,7 @@ const evaluation = (changed: boolean): Evaluation => ({
 });
 const receipt = (changed = true, overrides: Partial<Evaluation> = {}): Receipt => ({
   binding: { ...evaluation(changed), ...overrides, repositoryId: 819, pullRequest: 7 },
+  controllerArtifact: { runId: 800, attempt: 1 },
   executorArtifact: { runId: 900, attempt: 1 },
   verifiedJobs: [1, 2, 3, 4, 5, 6].map(jobId => ({ jobId })),
 });
@@ -49,7 +51,7 @@ const approval = (overrides: Partial<Approval> = {}): Approval => ({
   schemaVersion: 1, type: 'approval', approvalId: 'f'.repeat(32), ...subject, kind: 'ci-policy', scope: 'full',
   policySha, policyVersion: 1, policyDigest: d('active'), proposedDigest: d('proposed'), approvalPolicyVersion: 1,
   approverEpoch: 1, approverId: owner, reviewRef: 'https://github.com/example/repository/pull/7', reviewedSha: candidate,
-  issuedAt: t0.toISOString(), expiresAt: at(24).toISOString(), ...overrides,
+  issuedAt: t0.toISOString(), expiresAt: at(24).toISOString(), supersedes: null, ...overrides,
 });
 
 class FakeChecks implements ChecksApi {
@@ -59,6 +61,10 @@ class FakeChecks implements ChecksApi {
   afterWrite: ((run: CheckRun) => void) | undefined;
   corruptReadBack = false;
   staleReadBack: string | undefined;
+  failReadBack = 0;
+  beforeList: ((name: string) => void) | undefined;
+  canonicalWrites = 0;
+  writeLog: string[] = [];
   private next = 1000;
 
   insert(sha: string, body: CheckWrite, app = appId): CheckRun {
@@ -75,6 +81,7 @@ class FakeChecks implements ChecksApi {
   list(sha: string, name: string): Promise<CheckRun[]> {
     // Real listing is filtered by app_id; forged runs are still returned here to prove the
     // reader filters by app.id itself.
+    this.beforeList?.(name);
     return Promise.resolve(this.runs.filter(run => run.headSha === sha && run.name === name).map(run => structuredClone(run)));
   }
 
@@ -82,13 +89,22 @@ class FakeChecks implements ChecksApi {
     const run = this.runs.find(entry => entry.id === id);
     if (!run) return Promise.reject(new Error('404'));
     const copy = structuredClone(run);
-    if (this.corruptReadBack) copy.conclusion = copy.conclusion === 'success' ? 'failure' : 'success';
-    if (this.staleReadBack !== undefined) copy.output.summary = this.staleReadBack;
+    const canonical = copy.name === canonicalName('develop');
+    if (canonical && this.corruptReadBack) copy.conclusion = copy.conclusion === 'success' ? 'failure' : 'success';
+    if (canonical && this.staleReadBack !== undefined) copy.output.summary = this.staleReadBack;
+    if (canonical && this.failReadBack > 0) {
+      this.failReadBack--;
+      return Promise.reject(new Error('read-back timed out'));
+    }
     return Promise.resolve(copy);
   }
 
   create(sha: string, body: CheckWrite): Promise<CheckRun> {
     this.writes++;
+    if (body.name === canonicalName('develop')) {
+      this.canonicalWrites++;
+      this.writeLog.push(body.conclusion);
+    }
     const run = this.insert(sha, body);
     this.afterWrite?.(run);
     return Promise.resolve(run);
@@ -96,6 +112,10 @@ class FakeChecks implements ChecksApi {
 
   update(id: number, body: CheckWrite): Promise<CheckRun> {
     this.writes++;
+    if (body.name === canonicalName('develop') && body.external_id === 'canonical') {
+      this.canonicalWrites++;
+      this.writeLog.push(body.conclusion);
+    }
     const run = this.runs.find(entry => entry.id === id);
     if (!run) return Promise.reject(new Error('404'));
     Object.assign(run, { name: body.name, external_id: body.external_id, conclusion: body.conclusion,
@@ -112,8 +132,20 @@ class FakeChecks implements ChecksApi {
 function setup(now = t0, overrides: Partial<ApprovalPolicy> = {}) {
   const checks = new FakeChecks();
   const clock = { now };
-  const ctx: Ctx = { checks, policy: { ...policy, ...overrides }, subject, now: () => clock.now };
-  return { checks, clock, ctx };
+  const moved = { value: false };
+  const ctx: Ctx = {
+    checks, policy: { ...policy, ...overrides }, subject, now: () => clock.now,
+    sleep: ms => {
+      clock.now = new Date(clock.now.getTime() + ms);
+      return Promise.resolve();
+    },
+    fresh: () => moved.value ? Promise.reject(new Error('develop moved')) : Promise.resolve(),
+  };
+  return { checks, clock, ctx, moved };
+}
+
+function pub(ctx: Ctx, r: Receipt | null, denial?: string) {
+  return withLock(ctx, 'publish', r?.controllerArtifact ?? null, held => publish(ctx, held, r, denial)) as Promise<Decision>;
 }
 
 function decisionOf(run: CheckRun | undefined): Decision {
@@ -184,23 +216,23 @@ void test('S3 the chain carries a policy-changed candidate but never a target th
 void test('S3 publishes the canonical check with authenticated read-back and an idempotent retry', async () => {
   const { checks, ctx } = setup();
   await append(ctx, approval());
-  const first = await publish(ctx, receipt());
+  const first = await pub(ctx, receipt());
   assert.equal(first.admit, true);
   assert.equal(first.generation, 1);
   const [canonical] = checks.canonical();
   assert.equal(canonical?.conclusion, 'success');
   assert.equal(canonical?.external_id, 'canonical');
-  const writes = checks.writes;
-  const again = await publish(ctx, receipt());
-  assert.equal(checks.writes, writes, 'duplicate delivery writes nothing');
+  const writes = checks.canonicalWrites;
+  const again = await pub(ctx, receipt());
+  assert.equal(checks.canonicalWrites, writes, 'duplicate delivery writes nothing to the canonical check');
   assert.equal(again.generation, 1);
   assert.equal(checks.canonical().length, 1);
   // A read-back that still shows the previous generation (lost or reordered write) is rejected.
   checks.staleReadBack = checks.canonical()[0]?.output.summary ?? '';
-  await assert.rejects(publish(ctx, receipt(false)), /read-back/);
+  await assert.rejects(pub(ctx, receipt(false)), /read-back/);
   checks.staleReadBack = undefined;
   checks.corruptReadBack = true;
-  await assert.rejects(publish(ctx, { ...receipt(false), verifiedJobs: [{ jobId: 9 }] }), /read-back/);
+  await assert.rejects(pub(ctx, { ...receipt(false), verifiedJobs: [{ jobId: 9 }] }), /read-back/);
 });
 
 void test('S3 forged checks: same names from another App are ignored, own mis-bound ledger fails closed', async () => {
@@ -212,7 +244,7 @@ void test('S3 forged checks: same names from another App are ignored, own mis-bo
   checks.insert(candidate, { name: canonicalName('develop'), external_id: 'canonical', conclusion: 'success',
     title: 'Admitted', summary: JSON.stringify(forgedDecision) }, 999);
   assert.deepEqual(await ledger(ctx), []);
-  const decision = await publish(ctx, receipt());
+  const decision = await pub(ctx, receipt());
   assert.equal(decision.admit, false, 'forged approval does not admit');
   assert.equal(decision.generation, 1, 'forged canonical is not our generation');
   assert.equal(checks.canonical().length, 1);
@@ -220,14 +252,14 @@ void test('S3 forged checks: same names from another App are ignored, own mis-bo
   const other = setup();
   other.checks.insert(candidate, { name: ledgerName('develop'), external_id: `approve:${'f'.repeat(32)}`,
     conclusion: 'neutral', title: 'approval', summary: JSON.stringify(approval({ candidateSha: 'e'.repeat(40) })) });
-  await assert.rejects(publish(other.ctx, receipt()), /mis-bound/);
+  await assert.rejects(pub(other.ctx, receipt()), /mis-bound/);
   assert.equal(other.checks.canonical()[0]?.conclusion, 'failure');
 });
 
 void test('S3 A2 revoke lowers the same check ID immediately; a late completion cannot re-raise it (A3)', async () => {
   const { checks, ctx } = setup();
   await append(ctx, approval());
-  await publish(ctx, receipt());
+  await pub(ctx, receipt());
   const [before] = checks.canonical();
   await revoke(ctx, 'f'.repeat(32), owner);
   const [after] = checks.canonical();
@@ -235,7 +267,7 @@ void test('S3 A2 revoke lowers the same check ID immediately; a late completion 
   assert.equal(after?.conclusion, 'failure');
   assert.equal(decisionOf(after).generation, 2);
   assert.equal(decisionOf(after).reason, 'approval revoked');
-  const late = await publish(ctx, receipt());
+  const late = await pub(ctx, receipt());
   assert.equal(late.admit, false);
   assert.equal(late.reason, 'policy change: approval revoked');
   assert.equal(checks.canonical()[0]?.conclusion, 'failure');
@@ -244,10 +276,10 @@ void test('S3 A2 revoke lowers the same check ID immediately; a late completion 
 void test('S3 A3 an epoch bump or new protected policy denies a late completion on the same SHA', async () => {
   const { checks, ctx } = setup(t0, { approverEpoch: 2 });
   await append(ctx, approval());
-  assert.equal((await publish(ctx, receipt())).reason, 'policy change: approver epoch changed');
+  assert.equal((await pub(ctx, receipt())).reason, 'policy change: approver epoch changed');
   const moved = setup();
   await append(moved.ctx, approval());
-  const decision = await publish(moved.ctx, receipt(true, { policyDigest: d('new'), targetDigest: d('new') }));
+  const decision = await pub(moved.ctx, receipt(true, { policyDigest: d('new'), targetDigest: d('new') }));
   assert.equal(decision.reason, 'policy change: active policy changed');
   assert.equal(checks.canonical()[0]?.conclusion, 'failure');
 });
@@ -262,7 +294,7 @@ void test('S3 a revoke that lands while success is being written lowers it again
     checks.insert(candidate, { name: ledgerName('develop'), external_id: `revoke:${tomb.approvalId}`,
       conclusion: 'neutral', title: 'revoke', summary: JSON.stringify(tomb) });
   };
-  await assert.rejects(publish(ctx, receipt()), /moved during publish/);
+  await assert.rejects(pub(ctx, receipt()), /moved during publish/);
   assert.equal(checks.canonical()[0]?.conclusion, 'failure');
   assert.match(decisionOf(checks.canonical()[0]).reason, /approval revoked/);
 });
@@ -273,11 +305,11 @@ void test('S3 two canonical checks or a malformed one are lowered and need recon
     title: 'Admitted', summary: JSON.stringify({ ...decide(receipt(false), [], policy, subject, t0), generation }) }) as const;
   checks.insert(candidate, body(1));
   checks.insert(candidate, body(1));
-  await assert.rejects(publish(ctx, receipt(false)), /Ambiguous/);
+  await assert.rejects(pub(ctx, receipt(false)), /Ambiguous/);
   assert.deepEqual(checks.canonical().map(run => run.conclusion), ['failure', 'failure']);
   const malformed = setup();
   malformed.checks.insert(candidate, { ...body(1), summary: '{"admit":true}' });
-  await assert.rejects(publish(malformed.ctx, receipt(false)), /Ambiguous/);
+  await assert.rejects(pub(malformed.ctx, receipt(false)), /Ambiguous/);
   assert.equal(malformed.checks.canonical()[0]?.conclusion, 'failure');
 });
 
@@ -285,24 +317,24 @@ void test('S3 expiry and policy invalidator lowers before the deadline and keeps
   const { checks, clock, ctx } = setup();
   assert.equal(await sweep(ctx, d('active')), 'absent');
   await append(ctx, approval());
-  await publish(ctx, receipt());
+  await pub(ctx, receipt());
   clock.now = at(21.9);
   assert.equal(await sweep(ctx, d('active')), 'kept');
   assert.equal(await sweep({ ...ctx, policy: { ...policy, version: 2 } }, d('active')), 'lowered',
     'producer and consumer must use the same approval policy version');
   assert.equal(decisionOf(checks.canonical()[0]).reason, 'approval policy version changed');
-  await publish(ctx, receipt());
+  await pub(ctx, receipt());
   assert.equal(checks.canonical()[0]?.conclusion, 'success');
   assert.equal(await sweep(ctx, d('new protected policy')), 'lowered');
   const fresh = setup();
   await append(fresh.ctx, approval());
-  await publish(fresh.ctx, receipt());
+  await pub(fresh.ctx, receipt());
   fresh.clock.now = at(22); // 24 h expiry minus the 120 min margin
   assert.equal(await sweep(fresh.ctx, d('active')), 'lowered');
   assert.equal(fresh.checks.canonical()[0]?.conclusion, 'failure');
   assert.equal(await sweep(fresh.ctx, d('active')), 'kept', 'already denied');
   const plain = setup();
-  await publish(plain.ctx, receipt(false));
+  await pub(plain.ctx, receipt(false));
   plain.clock.now = at(1000);
   assert.equal(await sweep(plain.ctx, d('active')), 'kept', 'unchanged policy has no deadline');
   assert.equal(await sweep({ ...plain.ctx, policy: { ...policy, version: 2 } }, d('active')), 'lowered',
@@ -337,17 +369,17 @@ void test('S3 only an Owner in a first-attempt dispatch writes the ledger; appro
   }
   const inputs = { pull_request: '7', candidate_sha: candidate, scope: 'full', proposed_digest: d('proposed'),
     review_ref: 'https://github.com/example/repository/pull/7', ttl_hours: '24' } as const;
-  const made = approvalFor(evaluation(true), inputs, policy, subject, owner, dispatch(), t0);
+  const made = approvalFor(evaluation(true), inputs, policy, subject, owner, dispatch(), t0, null);
   assert.equal(made.expiresAt, at(24).toISOString());
-  assert.equal(made.approvalId, approvalFor(evaluation(true), inputs, policy, subject, owner, dispatch(), at(1)).approvalId);
+  assert.equal(made.approvalId, approvalFor(evaluation(true), inputs, policy, subject, owner, dispatch(), at(1), null).approvalId);
   assert.equal(checkApproval(made, [made], evaluation(true), policy, subject, 'ci-policy', t0).valid, true);
   assert.throws(() => approvalFor(evaluation(true), { ...inputs, candidate_sha: 'e'.repeat(40) }, policy, subject, owner,
-    dispatch(), t0), /SHA/);
-  assert.throws(() => approvalFor(evaluation(true), { ...inputs, scope: 'v2' }, policy, subject, owner, dispatch(), t0), /scope/);
+    dispatch(), t0, null), /SHA/);
+  assert.throws(() => approvalFor(evaluation(true), { ...inputs, scope: 'v2' }, policy, subject, owner, dispatch(), t0, null), /scope/);
   assert.throws(() => approvalFor(evaluation(true), { ...inputs, proposed_digest: d('x') }, policy, subject, owner,
-    dispatch(), t0), /digest/);
+    dispatch(), t0, null), /digest/);
   assert.throws(() => approvalFor(evaluation(true), { ...inputs, ttl_hours: '169' }, policy, subject, owner,
-    dispatch(), t0), /TTL/);
+    dispatch(), t0, null), /TTL/);
 });
 
 void test('S3 App JWT is RS256 from a throwaway key and the installation token is scoped to checks:write', async () => {
@@ -412,8 +444,11 @@ void test('S3 only the publisher workflow can reach the App key, from a protecte
   }
   const text = readFileSync(new URL('trusted-admission-publish.yml', directory), 'utf8');
   const triggers = text.split('\npermissions:\n')[0] ?? '';
-  // No schedule until the App key exists (shadow cron would only burn hosted minutes).
-  assert.deepEqual(triggers.match(/^  [a-z_]+:/gm), ['  workflow_run:', '  workflow_dispatch:']);
+  // No schedule (Owner decides cadence, Q6); invalidation is event-driven on develop pushes.
+  assert.deepEqual(triggers.match(/^  [a-z_]+:/gm), ['  workflow_run:', '  push:', '  workflow_dispatch:']);
+  assert.match(triggers, /\n  push:\n    branches: \[develop\]\n/);
+  assert.match(triggers, /workflows: \[Trusted admission request, Trusted admission executor\]/);
+  assert.doesNotMatch(triggers, /tags:|branches-ignore|paths/);
   assert.match(text, /\npermissions:\n  contents: read\n  actions: read\n  checks: read\n  pull-requests: read\njobs:/);
   assert.doesNotMatch(text, /:\s+write\b|actions\/cache|\bcache:/);
   assert.deepEqual(text.match(/^ +ref:.*$/gm), ['          ref: ${{ github.workflow_sha }}']);
@@ -484,4 +519,184 @@ void test('S3 the App key never reaches Git or unzip child processes of the publ
   assert.doesNotMatch(scrubbed, /throwaway-sentinel|ADMISSION_APP_PRIVATE_KEY/);
   const github = readFileSync(new URL('../../tools/trusted-admission/github.ts', import.meta.url), 'utf8');
   assert.match(github, /execFileSync\('unzip', args, \{[^}]*env: \{ PATH: process\.env\.PATH \}/);
+});
+
+// ---- Astra round 1 (TA3-F-01..F-08) ----
+
+const opsOf = async (ctx: Ctx) => readOps(ctx);
+const successWrites = (checks: FakeChecks) => checks.writeLog.filter(entry => entry === 'success').length;
+
+void test('TA3-F-01 the exact workflow command loads the publisher under Node strip-only type stripping', () => {
+  const root = new URL('../../', import.meta.url).pathname;
+  // Same command as the workflow step, plain node (no tsx loader), no GitHub environment.
+  const result = spawnSync(process.execPath, ['tools/trusted-admission/publish.ts'], {
+    cwd: root, encoding: 'utf8', env: { PATH: process.env.PATH ?? '' },
+  });
+  assert.doesNotMatch(result.stderr, /strip-only|SyntaxError|ERR_UNSUPPORTED/);
+  assert.equal(result.status, 1);
+  // It got past module loading and failed on the missing runtime context, as it should here.
+  assert.match(result.stderr, /^Admission publisher error: /m);
+  assert.match(result.stderr, /GITHUB_REPOSITORY|expected string/);
+});
+
+void test('TA3-F-02 concurrent writers are serialized per subject: one canonical check, consecutive generations', async () => {
+  const { checks, ctx } = setup();
+  const other = { ...receipt(false), verifiedJobs: [{ jobId: 9 }] };
+  const [a, b] = await Promise.all([pub(ctx, receipt(false)), pub(ctx, other)]);
+  assert.equal(checks.canonical().length, 1);
+  assert.deepEqual([a.generation, b.generation].sort(), [1, 2]);
+  const ops = (await opsOf(ctx)).map(({ op }) => op.type);
+  assert.deepEqual(ops, ['intent', 'intent', 'done', 'done']);
+});
+
+void test('TA3-F-02 an accepted success whose read-back fails is lowered, and a dead writer is reconciled', async () => {
+  const { checks, ctx } = setup();
+  checks.failReadBack = 1;
+  await assert.rejects(pub(ctx, receipt(false)), /timed out/);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure', 'unknown outcome lowered by the failing writer');
+  // A writer that died after raising: intent without done, lease expired, canonical green.
+  const dead = setup();
+  await pub(dead.ctx, receipt(false));
+  const intent = (opId: string, leaseUntil: Date) => dead.checks.insert(candidate, { name: opsName('develop'),
+    external_id: `intent:${opId}`, conclusion: 'neutral', title: 'intent', summary: JSON.stringify({ schemaVersion: 1,
+      type: 'intent', opId, ...subject, operation: 'publish', request: null, leaseUntil: leaseUntil.toISOString() }) });
+  const deadId = 'd'.repeat(32);
+  intent(deadId, new Date(dead.clock.now.getTime() - 1));
+  const before = dead.checks.writeLog.length;
+  await pub(dead.ctx, receipt(false));
+  const done = (await opsOf(dead.ctx)).at(-1)?.op;
+  assert.ok(done?.type === 'done');
+  assert.deepEqual(done.reconciled, [deadId]);
+  assert.deepEqual(dead.checks.writeLog.slice(before), ['failure', 'success'], 'lowered before the next grant');
+  // A live writer ahead is waited for until its lease ends, then reconciled.
+  const liveId = 'e'.repeat(32);
+  const start = dead.clock.now.getTime();
+  intent(liveId, new Date(start + 2 * 60_000));
+  await pub(dead.ctx, receipt(false));
+  assert.ok(dead.clock.now.getTime() - start >= 2 * 60_000, 'waited for the live lease');
+  const last = (await opsOf(dead.ctx)).at(-1)?.op;
+  assert.ok(last?.type === 'done' && last.reconciled.includes(liveId));
+  // A predecessor whose lease outlasts the wait makes the waiter give up, fail closed.
+  intent('f'.repeat(32), new Date(dead.clock.now.getTime() + leaseMs));
+  await assert.rejects(pub(dead.ctx, receipt(false)), /Timed out waiting/);
+  assert.equal(dead.checks.canonical()[0]?.conclusion, 'failure');
+});
+
+void test('TA3-F-02 the holder never raises after its lease and a waiter gives up fail-closed', async () => {
+  const { checks, clock, ctx } = setup();
+  checks.beforeList = name => {
+    if (name === ledgerName('develop')) clock.now = new Date(clock.now.getTime() + leaseMs);
+  };
+  await assert.rejects(pub(ctx, receipt(false)), /lease expired/);
+  assert.equal(successWrites(checks), 0);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+  assert.throws(() => requireLease({ opId: 'x', leaseUntil: t0.getTime() + 20_000, history: history([]) }, at(0)));
+  assert.doesNotThrow(() => requireLease({ opId: 'x', leaseUntil: t0.getTime() + 60_000, history: history([]) }, at(0)));
+});
+
+void test('TA3-F-03 a moved develop tip, policy or PR binding blocks raising and lowers at confirmation', async () => {
+  const before = setup();
+  before.moved.value = true;
+  await assert.rejects(pub(before.ctx, receipt(false)), /develop moved/);
+  assert.equal(successWrites(before.checks), 0, 'nothing raised once protected state moved');
+  assert.equal(before.checks.canonical()[0]?.conclusion, 'failure');
+  const during = setup();
+  let calls = 0;
+  during.ctx.fresh = () => ++calls > 1 ? Promise.reject(new Error('develop moved')) : Promise.resolve();
+  await assert.rejects(pub(during.ctx, receipt(false)), /moved during publish/);
+  assert.equal(during.checks.canonical()[0]?.conclusion, 'failure');
+  assert.match(decisionOf(during.checks.canonical()[0]).reason, /develop moved/);
+});
+
+void test('TA3-F-04 a new controller request holds the SHA pending; only that request may finish admission', async () => {
+  const { checks, ctx } = setup();
+  await pub(ctx, receipt(false));
+  assert.equal(checks.canonical()[0]?.conclusion, 'success');
+  await markPending(ctx, { runId: 801, attempt: 1 }, 7);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure', 'old success no longer counts');
+  // The new executor dies before writing a receipt: no subject, nothing published, still pending.
+  assert.equal(await onExecutorCompletion(() => Promise.reject(new Error('cancelled')), () => Promise.resolve(null),
+    () => Promise.reject(new Error('must not settle'))), 'nothing');
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+  const stale = await pub(ctx, receipt(false));
+  assert.equal(stale.reason, 'superseded by a newer admission request');
+  const current = await pub(ctx, { ...receipt(false), controllerArtifact: { runId: 801, attempt: 1 } });
+  assert.equal(current.admit, true);
+  assert.deepEqual(current.request, { runId: 801, attempt: 1 });
+});
+
+void test('TA3-F-05 inside the invalidation margin no success is written, also on an idempotent retry', async () => {
+  const short = setup();
+  await append(short.ctx, approval({ expiresAt: at(1).toISOString() }));
+  const decision = await pub(short.ctx, receipt());
+  assert.equal(decision.reason, 'policy change: approval deadline reached');
+  assert.equal(successWrites(short.checks), 0);
+  const { checks, clock, ctx } = setup();
+  await append(ctx, approval());
+  await pub(ctx, receipt());
+  clock.now = at(22.5);
+  const retry = await pub(ctx, receipt());
+  assert.equal(retry.admit, false);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+});
+
+void test('TA3-F-06 a revoke retry reuses the tombstone and always finishes lowering', async () => {
+  const { checks, clock, ctx } = setup();
+  await append(ctx, approval());
+  await pub(ctx, receipt());
+  // A first revoke appended its tombstone, then failed before lowering.
+  await append(ctx, revocationFor('f'.repeat(32), subject, owner, t0));
+  assert.equal(checks.canonical()[0]?.conclusion, 'success');
+  clock.now = at(1);
+  await revoke(ctx, 'f'.repeat(32), owner);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+  assert.equal(checks.runs.filter(run => run.external_id === `revoke:${'f'.repeat(32)}`).length, 1);
+});
+
+void test('TA3-F-07 only the newest approval counts: no fallback to an older one, broken chains deny', async () => {
+  const older = approval({ approvalId: '1'.repeat(32) });
+  const newer = approval({ approvalId: '2'.repeat(32), supersedes: older.approvalId, issuedAt: at(1).toISOString() });
+  const { ctx } = setup(at(2));
+  await append(ctx, older);
+  await append(ctx, newer);
+  assert.equal((await pub(ctx, receipt())).approval?.approvalId, newer.approvalId);
+  await revoke(ctx, newer.approvalId, owner);
+  const after = await pub(ctx, receipt());
+  assert.equal(after.admit, false, 'revoking the current approval does not revive the older one');
+  assert.equal(after.reason, 'policy change: approval revoked');
+  const broken = setup(at(2));
+  await append(broken.ctx, older);
+  await append(broken.ctx, { ...newer, supersedes: null });
+  assert.equal((await pub(broken.ctx, receipt())).reason, 'policy change: approval chain broken');
+});
+
+void test('TA3-F-08 decisions are kept append-only with PR, request, executor and proofs, also after lowering', async () => {
+  const { ctx } = setup();
+  await pub(ctx, receipt(false));
+  await lower(ctx, 'test');
+  await withLock(ctx, 'sweep', null, () => lower(ctx, 'approval revoked'));
+  const h = history(await opsOf(ctx));
+  assert.equal(h.decisions[0]?.generation, 1);
+  assert.equal(h.decisions[0]?.pullRequest, 7);
+  assert.deepEqual(h.decisions[0]?.request, { runId: 800, attempt: 1 });
+  assert.deepEqual(h.decisions[0]?.executor, { runId: 900, attempt: 1 });
+  assert.equal(h.decisions[0]?.proofJobIds.length, 6);
+  assert.deepEqual(h.latestExecutor, { runId: 900, attempt: 1 }, 'executor survives the lowered canonical check');
+  assert.equal(h.decisions.at(-1)?.admit, false);
+});
+
+void test('TA3 Q2 Owner reconcile retires duplicates, leaves one canonical check and re-publishes', async () => {
+  const { checks, ctx } = setup();
+  await pub(ctx, receipt(false));
+  const body = { name: canonicalName('develop'), external_id: 'canonical', conclusion: 'success' as const, title: 'Admitted',
+    summary: JSON.stringify({ ...decide(receipt(false), [], policy, subject, t0), generation: 1 }) };
+  checks.insert(candidate, body);
+  await assert.rejects(pub(ctx, receipt(false)), /Ambiguous/);
+  const decision = await reconcile(ctx, () => Promise.resolve(receipt(false)));
+  assert.equal(decision?.admit, true);
+  const live = checks.runs.filter(run => run.name === canonicalName('develop') && run.external_id === 'canonical');
+  assert.equal(live.length, 1);
+  assert.equal(live[0]?.conclusion, 'success');
+  assert.equal(checks.runs.filter(run => run.external_id === 'retired' && run.conclusion === 'failure').length, 1);
+  assert.equal((await pub(ctx, receipt(false))).admit, true, 'no longer ambiguous');
 });

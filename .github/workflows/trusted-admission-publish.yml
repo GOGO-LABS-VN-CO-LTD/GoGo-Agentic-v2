@@ -1,21 +1,25 @@
 name: Trusted admission publish
 on:
+  # Controller completion marks the new request pending; executor completion publishes.
   workflow_run:
-    workflows: [Trusted admission executor]
+    workflows: [Trusted admission request, Trusted admission executor]
     types: [completed]
+  # Event-driven invalidation: every develop push re-judges open PRs against the new tip.
+  push:
+    branches: [develop]
   workflow_dispatch:
     inputs:
       operation:
-        description: approve, revoke or sweep
+        description: approve, revoke, reconcile or sweep
         type: choice
-        options: [sweep, approve, revoke]
+        options: [sweep, approve, revoke, reconcile]
         required: true
       pull_request:
-        description: PR number (approve)
+        description: PR number (approve, reconcile)
         type: string
         required: false
       candidate_sha:
-        description: Exact PR head SHA (approve, revoke)
+        description: Exact PR head SHA (approve, revoke, reconcile)
         type: string
         required: false
       scope:
@@ -47,7 +51,8 @@ jobs:
   publish:
     if: github.ref == 'refs/heads/develop'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # Queue lease is 5 min and a waiter gives up after 6 min; GitHub kills the job at 12.
+    timeout-minutes: 12
     # The only job that may read the App key. Environment `trusted-admission` allows develop only.
     environment: trusted-admission
     steps:

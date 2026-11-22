@@ -344,6 +344,21 @@ export async function executionSubject(gh: GitHub, revision: string, executorRun
   }
 }
 
+/**
+ * Subject of a completed protected controller run (TA3-F-04 pending mark). Only a successful,
+ * authenticated controller request names it; anything else yields null.
+ */
+export async function controllerSubject(gh: GitHub, revision: string, controllerRunId: number) {
+  try {
+    const { request } = await loadRequest(gh, revision, await gh.run(controllerRunId));
+    return { repositoryId: request.binding.repositoryId, target: request.binding.target,
+      candidateSha: request.binding.candidateSha, pullRequest: request.binding.pullRequest,
+      request: { runId: request.controller.runId, attempt: request.controller.attempt } };
+  } catch {
+    return null;
+  }
+}
+
 async function observe(gh: GitHub, directory: string) {
   const revision = runtime(observerFile);
   const event = runFromEvent();

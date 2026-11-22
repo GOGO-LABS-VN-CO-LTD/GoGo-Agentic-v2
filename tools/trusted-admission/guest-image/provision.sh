@@ -89,14 +89,28 @@ as_user docker buildx version
 
 echo '== test images by repo:tag@index-digest (pull keeps RepoDigests)'
 while read -r ref amd64; do
-  as_user docker pull --quiet "$ref"
+  as_user docker pull --quiet --platform linux/amd64 "$ref"
   repo=${ref%%:*}
-  as_user docker image inspect --format '{{join .RepoDigests " "}}' "$ref" | tr ' ' '\n' | grep -x "$repo@${ref##*@}" >/dev/null
-  # The pulled linux/amd64 manifest must be the locked one: its blob is in the image's own export.
-  # grep reads the whole listing (no -q), so pipefail never sees a SIGPIPE from docker save or tar.
-  if ! as_user docker save --platform linux/amd64 "$ref" | tar -t | grep -x "blobs/sha256/${amd64#sha256:}" >/dev/null; then
-    echo "$ref: linux/amd64 manifest $amd64 not found in the pulled image"; exit 1
-  fi
+  as_user docker image inspect --format '{{join .RepoDigests " "}}' "$ref" | tr ' ' '\n' | grep -Fx "$repo@${ref##*@}" >/dev/null
+  # --raw preserves the index bytes, including whitespace, so its digest binds the platform lookup.
+  as_user docker buildx imagetools inspect --raw "$ref" | node -e '
+    const [ref, expected] = process.argv.slice(1);
+    const raw = require("node:fs").readFileSync(0);
+    const digest = require("node:crypto").createHash("sha256").update(raw).digest("hex");
+    if (!ref.endsWith("@sha256:" + digest)) throw new Error("Image index digest mismatch for " + ref);
+
+    const index = JSON.parse(raw);
+    const indexTypes = ["application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json"];
+    const manifestTypes = ["application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"];
+    if (index.schemaVersion !== 2 || !Array.isArray(index.manifests) ||
+        (index.mediaType !== undefined && !indexTypes.includes(index.mediaType))) {
+      throw new Error("Expected image index for " + ref);
+    }
+    const matches = index.manifests.filter(d => d.platform?.os === "linux" && d.platform?.architecture === "amd64");
+    if (matches.length !== 1 || !manifestTypes.includes(matches[0].mediaType) || matches[0].digest !== expected) {
+      throw new Error("Expected a unique linux/amd64 manifest " + expected + " for " + ref);
+    }
+  ' "$ref" "$amd64"
   echo "$ref linux/amd64 $amd64" >> "$stage/images-verified.txt"
 done < "$payload/images.txt"
 
@@ -116,7 +130,9 @@ for dir in "$payload"/npm/*/; do
   /usr/local/bin/node -e '
     const [file, registry] = process.argv.slice(1);
     const lock = JSON.parse(require("node:fs").readFileSync(file, "utf8"));
-    const bad = Object.entries(lock.packages).filter(([path, entry]) => path !== "" && (!path.startsWith("node_modules/") ||
+    const canonical = path => path.startsWith("node_modules/") && !path.includes("\\") && !path.includes("\0") &&
+      path.split("/").every(part => part !== "" && part !== "." && part !== "..");
+    const bad = Object.entries(lock.packages).filter(([path, entry]) => path !== "" && (!canonical(path) ||
       !(entry.inBundle && !entry.resolved) && (entry.link || !String(entry.resolved).startsWith(registry) || !String(entry.integrity).startsWith("sha512-"))));
     if (lock.lockfileVersion !== 3 || bad.length) { console.error("lockfile resolves outside", registry, bad.slice(0, 5)); process.exit(1); }
   ' "$work/package-lock.json" "$registry"

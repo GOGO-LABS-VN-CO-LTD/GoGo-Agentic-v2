@@ -123,7 +123,7 @@ void test('GOGO-82 refuses lockfiles that resolve outside registry.npmjs.org', (
 
 // GIB-F-03: the guest repeats the registry check where npm runs (provision.sh); both must refuse the same lockfiles.
 const guestCheck = (() => {
-  const match = /node -e '\n([\s\S]*?)\n  ' "\$work\/package-lock\.json" "\$registry"/.exec(
+  const match = /\/usr\/local\/bin\/node -e '\n([\s\S]*?)\n  ' "\$work\/package-lock\.json" "\$registry"/.exec(
     readFileSync(join(root, 'tools/trusted-admission/guest-image/provision.sh'), 'utf8'));
   assert.ok(match?.[1], 'provision.sh registry check not found');
   return match[1];
@@ -162,6 +162,21 @@ void test('GIB-F-03 every package key other than the root must sit under node_mo
   }
   assert.equal(guestAccepts(t, lockfile({ 'node_modules/a': ok }, 2)), false);
 });
+
+for (const runtime of ['host', 'guest'] as const) {
+  void test(`GIB-F-07 ${runtime} rejects noncanonical package paths before the bundled exemption`, t => {
+    const accepts = (text: string) => runtime === 'host'
+      ? registryFindings(text, realLock.npmRegistry).length === 0 : guestAccepts(t, text);
+    const nested = 'node_modules/@scope/parent/node_modules/@scope/child';
+    assert.ok(accepts(lockfile({ [nested]: ok })));
+    for (const path of ['node_modules/../fixture', 'node_modules/a/../b', 'node_modules/./a', 'node_modules//a',
+      'node_modules/a/', 'node_modules/', 'node_modules/a\\b', 'node_modules/a\0b']) {
+      for (const entry of [ok, { inBundle: true }]) {
+        assert.equal(accepts(lockfile({ [path]: entry })), false, JSON.stringify({ path, entry }));
+      }
+    }
+  });
+}
 
 void test('GOGO-82 prepare checks every cached lockfile and records exactly their sha256 values', t => {
   const develop = tree(t);

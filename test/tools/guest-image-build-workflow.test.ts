@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -182,11 +182,9 @@ void test('GOGO-82 provisioning follows design step 2: admission uid 1000, rootl
     /\[\[ \$info == 2\\\|systemd\\\|\*rootless\* \]\]/,
     /for controller in cpu cpuset io memory pids; do/,
     /systemctl disable --now docker\.service docker\.socket containerd\.service/,
-    /as_user docker pull --quiet "\$ref"/,
-    /grep -x "\$repo@\$\{ref##\*@\}" >\/dev\/null/,
+    /as_user docker pull --quiet --platform linux\/amd64 "\$ref"/,
+    /grep -Fx "\$repo@\$\{ref##\*@\}" >\/dev\/null/,
     /while read -r ref amd64; do/,
-    // GIB-F-05: the locked linux/amd64 manifest is checked after the pull, without -q under pipefail.
-    /if ! as_user docker save --platform linux\/amd64 "\$ref" \| tar -t \| grep -x "blobs\/sha256\/\$\{amd64#sha256:\}" >\/dev\/null; then/,
     /echo "\$ref linux\/amd64 \$amd64" >> "\$stage\/images-verified\.txt"/,
     /done < "\$payload\/images\.txt"/,
     // GIB-F-03: npm may write only its cache in the admission home.
@@ -213,6 +211,79 @@ void test('GOGO-82 provisioning follows design step 2: admission uid 1000, rootl
   const lock = JSON.parse(source('inputs.lock.json')) as { apt: { remove: string[] } };
   assert.deepEqual(lock.apt.remove, ['openssh-server', 'snapd']);
   assert.match(source('build.sh'), /^users: \[\]$/m);
+});
+
+// Run the provisioning loop with real descriptor bytes, tar and evidence files. Only the Docker transport is substituted.
+void test('GIB-F-08 image evidence requires the manifest descriptor from the pinned linux/amd64 index', async t => {
+  const work = mkdtempSync(join(tmpdir(), 'guest-image-index-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const blobs = join(work, 'blobs/sha256');
+  mkdirSync(blobs, { recursive: true });
+  const digest = (bytes: string) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+  const blob = (mediaType: string, bytes: string) => {
+    const id = digest(bytes);
+    writeFileSync(join(blobs, id.slice(7)), bytes);
+    return { mediaType, digest: id, size: Buffer.byteLength(bytes) };
+  };
+  const config = blob('application/vnd.oci.image.config.v1+json', '{"architecture":"amd64","os":"linux"}');
+  const layer = blob('application/vnd.oci.image.layer.v1.tar', 'fixture layer');
+  const mediaType = 'application/vnd.oci.image.manifest.v1+json';
+  const manifest = blob(mediaType, JSON.stringify({ schemaVersion: 2, mediaType, config, layers: [layer] }));
+  const dockerType = 'application/vnd.docker.distribution.manifest.v2+json';
+  const dockerManifest = blob(dockerType, JSON.stringify({ schemaVersion: 2, mediaType: dockerType,
+    config: { ...config, mediaType: 'application/vnd.docker.container.image.v1+json' },
+    layers: [{ ...layer, mediaType: 'application/vnd.docker.image.rootfs.diff.tar' }] }));
+  const amd64 = { ...manifest, platform: { architecture: 'amd64', os: 'linux' } };
+  const arm64 = { ...amd64, digest: digest('other manifest'), platform: { architecture: 'arm64', os: 'linux' } };
+  const index = { schemaVersion: 2, mediaType: 'application/vnd.oci.image.index.v1+json', manifests: [arm64, amd64] };
+  const loop = /^while read -r ref amd64; do\n[\s\S]*?^done < "\$payload\/images\.txt"$/m.exec(source('provision.sh'))?.[0];
+  assert.ok(loop);
+  const transport = `
+    set -euo pipefail
+    payload=$PWD
+    stage=$PWD
+    as_user() {
+      case "$1 $2" in
+        'docker pull') [[ \${!#} == "$PINNED_REF" ]] ;;
+        'docker image') [[ $3 == inspect && \${!#} == "$PINNED_REF" ]] && echo "fixture@\${PINNED_REF##*@}" ;;
+        'docker buildx') [[ $3 == imagetools && $4 == inspect && $5 == --raw && $6 == "$PINNED_REF" ]] && cat index.json ;;
+        'docker save') [[ "$*" == "docker save --platform linux/amd64 $PINNED_REF" ]] && tar -cf - blobs index.json ;;
+        *) return 2 ;;
+      esac
+    }
+  `;
+  const cases = [
+    { name: 'OCI amd64 manifest', index, pin: manifest.digest, pass: true },
+    { name: 'Docker manifest list', index: { ...index, mediaType: 'application/vnd.docker.distribution.manifest.list.v2+json',
+      manifests: [{ ...dockerManifest, platform: amd64.platform }] }, pin: dockerManifest.digest, pass: true },
+    { name: 'OCI index without optional mediaType', index: { schemaVersion: 2, manifests: [amd64] }, pin: manifest.digest, pass: true },
+    { name: 'unexpected index media type', index: { ...index, mediaType: config.mediaType }, pin: manifest.digest, pass: false },
+    { name: 'same-image config blob', index, pin: config.digest, pass: false },
+    { name: 'same-image layer blob', index, pin: layer.digest, pass: false },
+    { name: 'other architecture', index, pin: arm64.digest, pass: false },
+    { name: 'other OS', index: { ...index, manifests: [{ ...amd64, platform: { os: 'windows', architecture: 'amd64' } }] },
+      pin: manifest.digest, pass: false },
+    { name: 'config descriptor marked linux/amd64', index: { ...index, manifests: [{ ...config, platform: amd64.platform }] },
+      pin: config.digest, pass: false },
+    { name: 'ambiguous platform', index: { ...index, manifests: [amd64, { ...amd64, digest: arm64.digest }] }, pin: manifest.digest, pass: false },
+    { name: 'different index bytes', index, pin: manifest.digest, pass: false, tamper: true },
+  ];
+  for (const sample of cases) {
+    await t.test(sample.name, () => {
+      const raw = JSON.stringify(sample.index);
+      const ref = `fixture:latest@${digest(raw)}`;
+      writeFileSync(join(work, 'images.txt'), `${ref} ${sample.pin}\n`);
+      writeFileSync(join(work, 'index.json'), sample.tamper ? raw + '\n' : raw);
+      const evidence = join(work, 'images-verified.txt');
+      rmSync(evidence, { force: true });
+      const result = spawnSync('bash', ['-c', transport + loop], {
+        cwd: work, encoding: 'utf8', env: { PATH: process.env.PATH, PINNED_REF: ref },
+      });
+      assert.equal(result.status, sample.pass ? 0 : 1, `${result.stdout}\n${result.stderr}`);
+      if (sample.pass) assert.equal(readFileSync(evidence, 'utf8'), `${ref} linux/amd64 ${sample.pin}\n`);
+      else assert.equal(existsSync(evidence), false);
+    });
+  }
 });
 
 void test('GOGO-82 the supervisor, serial rule and delegation match the admission guest contract', () => {

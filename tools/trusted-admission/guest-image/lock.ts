@@ -108,7 +108,8 @@ export function registryFindings(lockfile: string, registry: InputLock['npmRegis
   for (const [path, entry] of Object.entries(parsed.data.packages)) {
     if (path === '') continue;
     // Workspace or out-of-tree keys would let npm read a local path instead of a registry tarball.
-    if (!path.startsWith('node_modules/')) {
+    if (!path.startsWith('node_modules/') || path.includes('\\') || path.includes('\0') ||
+        path.split('/').some(part => part === '' || part === '.' || part === '..')) {
       findings.push(`${path} is not under node_modules/`);
       continue;
     }

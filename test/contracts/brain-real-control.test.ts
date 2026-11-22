@@ -279,6 +279,16 @@ void test('A3 S1 C-OPS, read-only sampler and dormant v2 contract regressions pa
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
+void test('A3 S2 side-door contract, BR-16 twin fixture, protected cleanup and BR-18 manifest regressions pass offline', () => {
+  const suite = fileURLToPath(new URL('a3s2_test.py', deploy));
+  const result = spawnSync('python3', ['-IB', suite], { encoding: 'utf8' });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  // The contract pins the served OpenAPI digest S0 measured; v2 stays dormant.
+  const contract = JSON.parse(readFileSync(new URL('side-door-contract.json', deploy), 'utf8')) as { openApi: { sha256: string } };
+  assert.equal(contract.openApi.sha256, '03806e124e1c1b7ebde3546155f9fa0beb29217879324006555c29188fdfdc01');
+});
+
 void test('A3 S1 the driver selects the legacy contract before any Docker call, and v2 ships dormant', () => {
   const policy = JSON.parse(readFileSync(new URL('contract-policy.json', deploy), 'utf8')) as unknown;
   assert.deepEqual(policy, { version: 1, contractVersion: 'legacy', v2Admission: 'closed' });

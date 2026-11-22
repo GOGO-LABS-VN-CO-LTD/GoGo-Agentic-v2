@@ -33,6 +33,10 @@ SCHEDULE = {
 # A3 S1 enables only operations whose control side exists. The rest are schema-only until
 # their step (S2/S5/S7-C/S8) merges the executor, so a request for one is refused.
 ENABLED = frozenset({"pause", "unpause", "resource-mark"})
+# A3 S2 enables an operation for one row only: `probe` is shared with BR-28 (S7-C) and BR-32 (S8),
+# which stay dormant. The BR-16 ack stays filtered; the fixture travels only in the protected
+# scratch (fixture_scratch.py), never in the ack or the journal.
+ENABLED_BY_ROW = frozenset({("BR-16", "jwt-fixture"), ("BR-18", "probe")})
 REQUEST_KEYS = {"v", "seq", "row", "op"}
 
 
@@ -133,7 +137,7 @@ class Channel:
         position = names.index(request["op"])
         if any(name not in used for name in names[:position]):
             raise Refused("operation_out_of_order")
-        if request["op"] not in ENABLED:
+        if request["op"] not in ENABLED and (request["row"], request["op"]) not in ENABLED_BY_ROW:
             raise Refused("operation_dormant")
 
     def handle(self, raw):

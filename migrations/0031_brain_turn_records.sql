@@ -12,7 +12,8 @@ CREATE TABLE v2.brain_turn_records (
   participant_id v2.id NOT NULL,
   delivery_attempt_id v2.id NOT NULL,
   outcome text NOT NULL CHECK (outcome IN ('none', 'ok', 'denied', 'context_recovery_required')),
-  body jsonb NOT NULL CHECK (jsonb_typeof(body) = 'object' AND body->>'kind' = outcome),
+  -- IS NOT DISTINCT FROM yields FALSE, never NULL, when kind is missing or JSON null, so CHECK rejects the row.
+  body jsonb NOT NULL CHECK (jsonb_typeof(body) = 'object' AND body->>'kind' IS NOT DISTINCT FROM outcome),
   recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (scope_id, goal_id, workflow_id, run_id, activity_id, attempt, participant_id)
 );

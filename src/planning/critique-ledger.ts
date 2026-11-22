@@ -117,7 +117,7 @@ async function latestDraft(sql: Sql, plan: PlanVersion) {
 
 export class PostgresCritiqueLedger implements CritiqueLedger {
   /**
-   * `attest` must run on a pool whose login may assume both `v2_app` and `v2_provision`
+   * `attest` must run on a pool whose login may assume both `v2_app` and `v2_runtime_admin`
    * (a `ConnectionBroker` built with `assumeAppRole`). Authorization and the attested write
    * share that one transaction, so the write can never commit without its authorization.
    */
@@ -187,7 +187,7 @@ export class PostgresCritiqueLedger implements CritiqueLedger {
         action: attestation.grant.capability.action, purpose: attestation.grant.capability.purpose,
         capabilityId: attestation.grant.capability.capabilityId, policyVersion: attestation.grant.policyVersion,
       };
-      await sql.query('SET LOCAL ROLE v2_provision');
+      await sql.query('SET LOCAL ROLE v2_runtime_admin');
       await sql.query('SELECT v2.attest_plan_critique($1,$2,$3,$4,$5,$6,$7,$8,$9)', [...keys, entry,
         entry.kind === 'schedule' ? plan : null, entry.kind === 'schedule' ? planBytes(plan) : null, grant ?? null]);
       await sql.query('SET LOCAL ROLE v2_app');

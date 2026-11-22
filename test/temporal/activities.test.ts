@@ -1,3 +1,4 @@
+import { LegacyCommandsFixture as Commands } from '../fixtures/legacy-ingress.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ApplicationFailure } from '@temporalio/activity';
@@ -5,7 +6,6 @@ import { Client, Connection } from '@temporalio/client';
 import { Metadata } from '@grpc/grpc-js';
 import { MockActivityEnvironment } from '@temporalio/testing';
 import { z } from 'zod';
-import { Commands } from '../../src/persistence/commands.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import { controlActivities, reasoningActivities, restoreCancellation } from '../../src/temporal/activities.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
@@ -36,6 +36,8 @@ void test('V2-R01 Activity failures classify permanent causes and redact diagnos
   for (const [cause, type, nonRetryable] of [
     [new Error(`unsupported_reasoning_history: ${canary}`), 'GOAL_UNSUPPORTED_REASONING_HISTORY', true],
     [new Error('grant_unavailable'), 'GOAL_AUTHORITY_REVOKED', true],
+    [new Error('admission_worker_required'), 'GOAL_AUTHORITY_REVOKED', true],
+    [Object.assign(new Error('admission_worker_required'), { code: '42501' }), 'GOAL_AUTHORITY_REVOKED', true],
     [Object.assign(new Error(canary), { code: '42P01' }), 'GOAL_SCHEMA_MISMATCH', true],
     [badData.error, 'GOAL_SCHEMA_MISMATCH', true],
     [Object.assign(new Error(canary), { code: '08006' }), 'GOAL_ACTIVITY_UNAVAILABLE', false],

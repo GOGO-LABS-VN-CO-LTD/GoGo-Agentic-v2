@@ -1,8 +1,10 @@
+import type { DenialAuthority } from '../../src/persistence/postgres.ts';
+import { LegacyContextCollectorFixture as ContextCollector, LegacyCommandsFixture as Commands, LegacyReasoningStoreFixture as ReasoningStore } from '../fixtures/legacy-ingress.ts';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { MockActivityEnvironment } from '@temporalio/testing';
 import { ArtifactEvidenceReader } from '../../src/context/artifacts.ts';
-import { ContextCollector, registeredEvidence } from '../../src/context/collection.ts';
+import { registeredEvidence } from '../../src/context/collection.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { PlanVersion } from '../../src/contracts/domain.ts';
 import type { Brain, Document, Source, ToolManifest } from '../../src/contracts/expansion.ts';
@@ -11,7 +13,7 @@ import type { Product } from '../../src/contracts/scope.ts';
 import type { DockerLauncher } from '../../src/launcher/docker.ts';
 import type { ProviderSlots } from '../../src/launcher/slots.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
-import { Commands, goalKey, workflowKey } from '../../src/persistence/commands.ts';
+import { goalKey, workflowKey } from '../../src/persistence/commands.ts';
 import type { Command, CommandAuthority } from '../../src/persistence/commands.ts';
 import type { ResolveEffect } from '../../src/persistence/effects.ts';
 import { scopeKey, scopeParts, withConnection } from '../../src/persistence/postgres.ts';
@@ -19,7 +21,7 @@ import type { ConnectionBroker, ConnectionPool } from '../../src/persistence/pos
 import { NO_BRAIN } from '../../src/brain/activity.ts';
 import { createReasoningActivity } from '../../src/reasoning/activity.ts';
 import { launcherTool, ROUTES } from '../../src/reasoning/routes.ts';
-import { LaunchArguments, parseTurn, ReasoningStore } from '../../src/reasoning/store.ts';
+import { LaunchArguments, parseTurn } from '../../src/reasoning/store.ts';
 import { reasoningActivities } from '../../src/temporal/activities.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import { reduce } from '../../src/temporal/workflows/protocol.ts';
@@ -27,7 +29,7 @@ import type { ReasoningAnchor, Snapshot } from '../../src/temporal/workflows/pro
 import { callback, critic, decisionAuthority, effectAuthority, epoch, evidence, grant, grantAuthority, hash,
   model, organization, owner, planAuthority, planningMetadata, session, tool, worker } from '../contracts/fixtures.ts';
 import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
-import { fixtureDispatchCheck, provision, storeGrant } from './pg-fixture.ts';
+import { fixtureDispatchCheck, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
 import { environmentId, fields, goalFor } from './temporal-fixture.ts';
 
 const early = '2026-01-01T00:00:00Z';
@@ -40,7 +42,7 @@ const access = { purpose: 'command', action: 'read' } as const;
 const digests = { effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash };
 export const proofText = (goalId: string) => `Stub evidence for ${goalId}`;
 
-export async function seedReasoningScope(admin: ConnectionPool, scope: Product) {
+export async function seedReasoningScope(admin: ConnectionPool, scope: Product, journal?: DenialAuthority) {
   const authenticate = createTrustedAdapter((role: 'owner' | 'worker') => role === 'owner'
     ? session(owner, scope, 'owner') : { ...session(worker, scope, 'service'), channel: 'worker' });
   const ownerContext = authenticate('owner');
@@ -68,6 +70,7 @@ export async function seedReasoningScope(admin: ConnectionPool, scope: Product) 
         VALUES ($1,$2,$3,$4,$5,ARRAY['command','jobs','dispatch','knowledge'],ARRAY['read','export','goal_read','command','jobs','dispatch','finance'])
         ON CONFLICT (scope_id,principal_id,actor_id) DO NOTHING`,
       [scopeKey(scope), principal.subject.principalId, principal.subject.actorId, principal.role, epoch]);
+      await seedFixtureIdentity(sql, context);
     }
     for (const entry of [manifest, challengerManifest, investigatorManifest, wrong]) {
       const key = [scopeKey(scope), entry.manifestId, entry.manifestVersion];
@@ -75,7 +78,8 @@ export async function seedReasoningScope(admin: ConnectionPool, scope: Product) 
       await sql.query('INSERT INTO v2.tool_enablement VALUES ($1,$2,$3,true) ON CONFLICT DO NOTHING', key);
     }
   });
-  return { scope, ownerContext, workerContext, manifest, challengerManifest, investigatorManifest, wrong };
+  return { scope, ownerContext: await resolveFixtureIdentity(admin, ownerContext, journal),
+    workerContext: await resolveFixtureIdentity(admin, workerContext, journal), manifest, challengerManifest, investigatorManifest, wrong };
 }
 
 type FixtureScope = Awaited<ReturnType<typeof seedReasoningScope>>;

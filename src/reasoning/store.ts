@@ -14,7 +14,8 @@ import { SafeQuestion } from '../context/assessment.ts';
 import { Manifest, provenanceManifest, ScopedEvidence } from '../context/collection.ts';
 import type { Collected, ContextCollector } from '../context/collection.ts';
 import { snapshotFiles } from '../launcher/snapshot.ts';
-import { Commands, deliverNext, goalKey, loadPlan, lockGoal, reasoningTrigger } from '../persistence/commands.ts';
+import { deliverNext, goalKey, loadPlan, lockGoal, reasoningTrigger } from '../persistence/commands.ts';
+import type { Commands } from '../persistence/commands.ts';
 import type { ArtifactEncryption } from '../persistence/brain.ts';
 import type { EffectReadout } from '../persistence/effects.ts';
 import { transactionIO } from '../persistence/postgres.ts';
@@ -140,7 +141,8 @@ export async function originalOwnerQuestion(sql: Sql, path: GoalPath, control: L
 
 export class ReasoningStore {
   constructor(private readonly db: ConnectionBroker, readonly context: TenantContext, readonly collector: ContextCollector,
-    private readonly encryption: ArtifactEncryption, private readonly keyId: string) {}
+    private readonly encryption: ArtifactEncryption, private readonly keyId: string,
+    private readonly commands: Pick<Commands, 'recordReasoningNotice'>) {}
 
   evidence<T>(path: GoalPath, args: LaunchArguments, stage: 'selection' | 'assembly' | 'export' | 'citation', signal: AbortSignal,
     consume: (evidence: readonly Collected[], signal: AbortSignal) => T | Promise<T>) {
@@ -305,7 +307,7 @@ export class ReasoningStore {
   }
 
   notice(path: GoalPath, sequence: number, attempt: string, provider: 'codex' | 'claude', code: string, failure?: LaunchFailure, recoveryIncident?: string) {
-    return new Commands(this.db).recordReasoningNotice(this.context, path, { sequence, attempt, provider, code, ...(failure ? { failure } : {}), ...(recoveryIncident ? { recoveryIncident } : {}) });
+    return this.commands.recordReasoningNotice(this.context, path, { sequence, attempt, provider, code, ...(failure ? { failure } : {}), ...(recoveryIncident ? { recoveryIncident } : {}) });
   }
 
   async pendingNoticeGoals(environmentId: string, after: string) {
@@ -582,6 +584,7 @@ export class ReasoningStore {
     const { inputs, manifest, invocation, keyId, digest, decisionDigest } = parsed.data;
     const lineage = canonicalDigest({ inputs, manifest, ...(decisionDigest ? { decisionDigest } : {}) });
     return this.collector.use(context, path, inputs, use, signal, async (evidence, lifetime, sql) => {
+      if (!sql) return deny('reasoning_evidence_changed');
       const current = provenanceManifest(evidence);
       const primary = decisionDigest ? current.slice(0, manifest.length) : current;
       if (canonicalDigest(primary) !== canonicalDigest(manifest)

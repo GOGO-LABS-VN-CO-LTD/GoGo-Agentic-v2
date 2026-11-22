@@ -5,8 +5,10 @@ import { canonicalize, sha256 } from '../contracts/digests.ts';
 import { deny, EvidenceRefSchema, id, ScopeSchema } from '../contracts/scope.ts';
 import type { EvidenceRef, Scope } from '../contracts/scope.ts';
 import type { TenantContext } from '../contracts/identity.ts';
+import { ingressRequest } from './ingress-policy.ts';
+import type { IngressPolicy } from './ingress-policy.ts';
 import { scopeKey, transactionIO, withTimeout } from './postgres.ts';
-import type { ConnectionBroker, Sql } from './postgres.ts';
+import type { Sql } from './postgres.ts';
 
 export type ArtifactDecryptor = (keyId: string, ciphertext: Buffer, binding: {
   scope: Scope; brainId: string; reference: EvidenceRef;
@@ -57,23 +59,26 @@ export async function readArtifact(sql: Sql, scope: Scope, brain: string, ref: E
 }
 
 export class BrainQueries {
-  constructor(private readonly broker: ConnectionBroker) {}
+  constructor(private readonly policy: IngressPolicy) {}
 
-  documents(context: TenantContext, purpose: string, scope: Scope, brainId: string) {
-    return this.broker.run(context, { purpose, action: 'read' }, sql => this.#documents(sql, scope, brainId));
+  async documents(context: TenantContext, purpose: string, scope: Scope, brainId: string) {
+    const request = await ingressRequest(this.policy, context, 'evidence.read', { scope, kind: 'brain', resourceId: id.parse(brainId) }, purpose);
+    return this.policy.gate.authorize(context, request, { kind: 'read' }, sql => this.#documents(sql, scope, brainId));
   }
 
   // Consent is checked by the trusted API/connector under the same denial gate as readout.
   async export(context: TenantContext, purpose: string, scope: Scope, brainId: string,
     authorized: () => Promise<boolean>,
-    emit: (document: z.infer<typeof DocumentSchema>, signal: AbortSignal) => Promise<void>): Promise<void> {
+    emit: (document: z.infer<typeof DocumentSchema>, signal: AbortSignal) => Promise<void>, documentId?: string): Promise<void> {
     const lifetime = new AbortController();
     try {
-      await this.broker.run(context, { purpose, action: 'export' }, async sql => {
+      const resource = documentId === undefined ? { scope, kind: 'brain' as const, resourceId: id.parse(brainId) }
+        : { scope, kind: 'document' as const, resourceId: id.parse(documentId) };
+      const request = await ingressRequest(this.policy, context, 'evidence.export', resource, purpose);
+      await this.policy.gate.authorize(context, request, { kind: 'read' }, async sql => {
         // Notify a paused sink directly, before the broker finishes propagating the error.
         void sql.failure?.catch((reason: unknown) => lifetime.abort(reason));
-        if (!await transactionIO(authorized)) return deny('export_consent_required');
-        const documents = await this.#documents(sql, scope, brainId);
+        const documents = await this.#documents(sql, scope, brainId, documentId);
         await withTimeout(async deadline => {
           const signal = AbortSignal.any([lifetime.signal, deadline]);
           for (const document of documents) {
@@ -82,7 +87,7 @@ export class BrainQueries {
             await emit(document, signal);
           }
         }, 5_000, 'export_emit_timeout');
-      });
+      }, { recheck: () => transactionIO(authorized) });
     } catch (error) {
       console.error(JSON.stringify({ event: 'brain_export', status: 'failed', brainId: id.safeParse(brainId).data }));
       throw error;
@@ -91,9 +96,10 @@ export class BrainQueries {
     }
   }
 
-  async #documents(sql: Sql, scope: Scope, brainId: string) {
-    const result = await sql.query('SELECT body FROM v2.documents WHERE scope_id=$1 AND brain_id=$2 ORDER BY document_id',
-      [scopeKey(ScopeSchema.parse(scope)), id.parse(brainId)]);
+  async #documents(sql: Sql, scope: Scope, brainId: string, documentId?: string) {
+    const exact = documentId === undefined ? '' : ' AND document_id=$3';
+    const result = await sql.query(`SELECT body FROM v2.documents WHERE scope_id=$1 AND brain_id=$2${exact} ORDER BY document_id`,
+      [scopeKey(ScopeSchema.parse(scope)), id.parse(brainId), ...(documentId === undefined ? [] : [id.parse(documentId)])]);
     return result.rows.map(row => DocumentSchema.parse(row.body));
   }
 }

@@ -8,7 +8,13 @@
 !src/launcher/egress.ts
 !src/launcher/container-entry.ts
 !src/launcher/claude-token.ts
+!src/execution/
+!src/execution/internal/
+!src/execution/internal/supervisor.ts
 !test/
+!test/integration/
+!test/integration/fixtures/
+!test/integration/fixtures/g5-workload.ts
 !test/reasoning/
 !test/reasoning/stub-agent.ts
 !test/reasoning/codex-sample.ts

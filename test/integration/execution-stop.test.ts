@@ -1,0 +1,332 @@
+// G5 / V2-017 slice 1 real suite. Runs only in the integration-g5-stop CI shard on Linux with a
+// local Docker daemon: real launcher Docker client, real containers, real OS processes. Fault
+// injection wraps the real client (as in launcher.test.ts); there is no fake daemon here.
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { canonicalDigest } from '../../src/contracts/digests.ts';
+import type { ExecutionProvider, ProcessIdentity, StopResult } from '../../src/contracts/execution.ts';
+import { submitExecution } from '../../src/execution/index.ts';
+import { ExecutionInventory } from '../../src/execution/internal/inventory.ts';
+import { ProcessLifecycle, SLOT_LABEL } from '../../src/execution/internal/process-lifecycle.ts';
+import type { Limits, RunningProcess } from '../../src/execution/internal/process-lifecycle.ts';
+import { dockerClient } from '../../src/launcher/docker.ts';
+import type { DockerClient } from '../../src/launcher/docker.ts';
+import { NODE_BASE } from '../../src/launcher/pins.ts';
+import { ProviderSlots } from '../../src/launcher/slots.ts';
+import { executionRequest, fixtureAdmission, gogoTenant, operations, productBTenant } from '../execution/fixtures.ts';
+
+const limits: Limits = { startMs: 20_000, graceMs: 1_500, verifyMs: 15_000, heartbeatMs: 250, runMs: 600_000 };
+const workload = (mode: string, ...args: string[]) =>
+  ['node', '--disable-warning=ExperimentalWarning', '--experimental-strip-types', '/opt/g5-fixture/g5-workload.ts', mode, ...args];
+const supervisorExec = ['node', '--disable-warning=ExperimentalWarning', '--experimental-strip-types', '/opt/g5/supervisor.ts'];
+const thirdTenant = canonicalDigest({ fixture: 'g5-third-contender' });
+
+// Host-side oracle, independent of the mechanism: processes whose cgroup names the container.
+// Linux only; a missing /proc fails the suite instead of skipping it.
+function hostResidue(containerId: string): number {
+  assert.ok(existsSync('/proc/self/cgroup'), 'host /proc is required for the descendant oracle');
+  let count = 0;
+  for (const entry of readdirSync('/proc')) {
+    if (!/^[0-9]+$/.test(entry)) continue;
+    try { if (readFileSync(`/proc/${entry}/cgroup`, 'utf8').includes(containerId)) count++; } catch { /* exited */ }
+  }
+  return count;
+}
+
+void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
+  const started = Date.now();
+  const phases: Record<string, number> = {};
+  const mark = (name: string, since: number) => { phases[name] = Date.now() - since; };
+  const docker = dockerClient(process.env.V2_DOCKER ?? '/usr/bin/docker', process.env.V2_DOCKER_HOST ?? 'unix:///var/run/docker.sock');
+  const run = async (args: string[], timeout = 15_000) => {
+    const result = await docker(args, { timeout });
+    assert.equal(result.code, 0, `Docker command failed: ${args.slice(0, 3).join(' ')} ${result.stderr ?? ''}`);
+    return result.output.trim();
+  };
+  const suffix = randomUUID().slice(0, 12);
+  const tag = `v2-it-g5-stop:${suffix}`;
+  const host = await realpath(await mkdtemp(join(tmpdir(), 'v2-g5-stop-')));
+  const fixtureRoot = join(host, 'worktrees');
+  const artifactRoot = join(host, 'artifacts');
+  await mkdir(fixtureRoot);
+  await mkdir(artifactRoot);
+  const slotFile = join(host, 'slots.sqlite');
+  const inventoryDir = join(host, 'inventory');
+  const opened: ProviderSlots[] = [];
+  const openSlots = () => { const slots = new ProviderSlots(slotFile); opened.push(slots); return slots; };
+  t.after(async () => {
+    for (const slots of opened) slots.close();
+    const left = await docker(['container', 'ls', '-aq', '--no-trunc', '--filter', `ancestor=${tag}`], { timeout: 15_000 });
+    for (const id of left.output.split('\n').filter(Boolean)) await docker(['container', 'rm', '--force', id], { timeout: 15_000 });
+    await docker(['image', 'rm', '--force', tag], { timeout: 30_000 });
+    await rm(host, { recursive: true, force: true });
+  });
+
+  const setup = Date.now();
+  await run(['build', '-f', 'deploy/reasoning/Dockerfile', '--build-arg', `NODE_BASE=${NODE_BASE}`, '--target', 'g5-stop', '-t', tag, '.'], 240_000);
+  const image = await run(['image', 'inspect', '--format', '{{.Id}}', tag]);
+  const daemonId = await run(['info', '--format', '{{.ID}}']);
+  const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+  const config = { image, hostId: `ci-${suffix}`, bootId, daemonId, limits };
+  const inventory = new ExecutionInventory(inventoryDir);
+  const lifecycle = (client: DockerClient = docker, slots = openSlots(), overrides: Partial<typeof config> = {}) =>
+    new ProcessLifecycle(client, slots, inventory, { ...config, ...overrides });
+  const labelled = async () => (await run(['container', 'ls', '-aq', '--no-trunc', '--filter', `label=${SLOT_LABEL}`])).split('\n').filter(Boolean);
+  const awaitReady = async (subject: ProcessLifecycle, process: RunningProcess) => {
+    const deadline = Date.now() + 20_000;
+    while (!(await subject.state(process.identity.containerId))?.workloadReady) {
+      assert.ok(Date.now() < deadline, 'workload never reported readiness');
+      await delay(50);
+    }
+  };
+  const startRunning = async (subject: ProcessLifecycle, mode: string, overrides: Parameters<typeof executionRequest>[0] = {},
+    tenant = gogoTenant) => {
+    const outcome = await subject.start(fixtureAdmission(executionRequest({ attemptId: `attempt-${randomUUID()}`, ...overrides })),
+      { tenant, argv: workload(mode) });
+    assert.equal(outcome.kind, 'running', JSON.stringify(outcome));
+    if (outcome.kind !== 'running') throw new Error('unreachable');
+    await awaitReady(subject, outcome.process);
+    return outcome.process;
+  };
+  const assertVerified = async (result: StopResult, identity: ProcessIdentity, signals: readonly string[]) => {
+    assert.equal(result.outcome, 'verified_stopped', JSON.stringify(result));
+    if (result.outcome !== 'verified_stopped') return;
+    assert.ok(signals.includes(result.signal), `signal ${result.signal} not in ${signals.join(',')}`);
+    assert.equal(hostResidue(identity.containerId), 0, 'descendants alive after verified stop');
+    assert.equal(await run(['container', 'ls', '-aq', '--no-trunc', '--filter', `id=${identity.containerId}`]), '');
+    assert.equal(inventory.read(identity.slotNonce)?.phase, 'released');
+  };
+  mark('setup', setup);
+
+  await t.test('VerifiedStopUnder20ContendedRuns', async () => {
+    const since = Date.now();
+    const contenders = [gogoTenant, productBTenant, thirdTenant].map((tenant, index) => ({ tenant, index, subject: lifecycle() }));
+    const modes = ['graceful', 'ignore-term', 'escape', 'escape-ignore'] as const;
+    const expected = { 'graceful': ['TERM', 'INT'], 'ignore-term': ['KILL'], 'escape': ['TERM', 'INT'], 'escape-ignore': ['KILL'] } as const;
+    const results: StopResult[] = [];
+    for (let iteration = 0; iteration < 20; iteration++) {
+      const mode = modes[iteration % modes.length] ?? 'graceful';
+      const outcomes = await Promise.all(contenders.map(({ tenant, index, subject }) => subject.start(
+        fixtureAdmission(executionRequest({ invocationId: `contender-${index}`, attemptId: `attempt-${iteration}-${index}` })),
+        { tenant, argv: workload(mode) }).then(outcome => ({ outcome, subject }))));
+      const winners = outcomes.filter(({ outcome }) => outcome.kind === 'running');
+      assert.equal(winners.length, 1, `iteration ${iteration}: exactly one contender holds the provider slot`);
+      assert.equal(outcomes.filter(({ outcome }) => outcome.kind === 'busy').length, 2);
+      const [winner] = winners;
+      if (!winner || winner.outcome.kind !== 'running') throw new Error('unreachable');
+      const { process } = winner.outcome;
+      assert.equal((await labelled()).length, 1, 'at most one real container per provider');
+      await awaitReady(winner.subject, process);
+      assert.ok(hostResidue(process.identity.containerId) > 0, 'oracle sees the running workload');
+      const result = await winner.subject.stop(process, iteration % 5 === 0 ? 'INT' : 'TERM');
+      await assertVerified(result, process.identity, expected[mode]);
+      results.push(result);
+    }
+    const queue = openSlots();
+    for (const [index, tenant] of [gogoTenant, productBTenant, thirdTenant].entries()) queue.withdrawQueued('codex', tenant, `contender-${index}`);
+    assert.equal(results.length, 20);
+    assert.ok(results.every(result => result.outcome === 'verified_stopped'));
+    mark('contended20', since);
+  });
+
+  await t.test('NegativeControlTermOnlyAndClientExitAreNotStopProof', async () => {
+    const since = Date.now();
+    const subject = lifecycle();
+    const process = await startRunning(subject, 'escape-ignore');
+    const { containerId, pgid, processStart } = process.identity;
+    // TERM to the matched group alone: the TERM-ignoring leader and the escaped descendant survive.
+    assert.equal(await run(['exec', containerId, ...supervisorExec, 'signal', 'TERM', String(pgid), processStart]), '');
+    await delay(limits.graceMs * 2);
+    assert.equal(await run(['inspect', '--format', '{{.State.Running}}', containerId]), 'true');
+    assert.ok(hostResidue(containerId) >= 3, 'oracle detects survivors after a TERM-only stop');
+    // A Docker client that exits (here: killed by its timeout) proves nothing about the container.
+    const client = await docker(['attach', '--no-stdin', containerId], { timeout: 500 });
+    assert.equal(client.interrupted, true);
+    assert.equal(await run(['inspect', '--format', '{{.State.Running}}', containerId]), 'true');
+    assert.ok(hostResidue(containerId) >= 3);
+    await assertVerified(await subject.stop(process), process.identity, ['KILL']);
+    mark('negativeControl', since);
+  });
+
+  await t.test('ForeignIdentityOrReusedPidIsNeverSignalled', async () => {
+    const since = Date.now();
+    const codexSlots = openSlots();
+    const codex = lifecycle(docker, codexSlots);
+    const claude = lifecycle();
+    const a = await startRunning(codex, 'graceful');
+    const b = await startRunning(claude, 'graceful', { provider: 'claude', invocationId: 'invocation-b' }, productBTenant);
+    const notSignalled = async (process: RunningProcess) => {
+      assert.equal(await run(['inspect', '--format', '{{.State.Running}}', process.identity.containerId]), 'true');
+      const marker = await docker(['exec', process.identity.containerId, 'test', '-e', '/run/g5/workload-signal'], { timeout: 15_000 });
+      assert.equal(marker.code, 1, 'workload must not have received a signal');
+    };
+    // Same PID, different start time: what a reused PID looks like.
+    const reused = await codex.stopIdentity({ ...a.identity, processStart: String(BigInt(a.identity.processStart) + 1n) });
+    assert.ok(reused.outcome === 'stop_unconfirmed' && reused.reason === 'identity_mismatch', JSON.stringify(reused));
+    await notSignalled(a);
+    assert.equal(codexSlots.read('codex')?.state, 'quarantined');
+    assert.equal(codexSlots.claim('codex', thirdTenant, 'replacement', randomUUID()), null, 'no replacement while uncertain');
+    codexSlots.withdrawQueued('codex', thirdTenant, 'replacement');
+    // A recorded identity that points at another attempt's container.
+    const foreign = await codex.stopIdentity({ ...a.identity, containerId: b.identity.containerId });
+    assert.ok(foreign.outcome === 'stop_unconfirmed' && foreign.reason === 'identity_mismatch', JSON.stringify(foreign));
+    await notSignalled(b);
+    await notSignalled(a);
+    // Exact identity: verified stop, then release of the quarantined slot.
+    await assertVerified(await codex.stop(a), a.identity, ['TERM']);
+    await assertVerified(await claude.stop(b), b.identity, ['TERM']);
+    assert.equal(codexSlots.read('codex'), null);
+    mark('foreignIdentity', since);
+  });
+
+  await t.test('LostAckDaemonLossAndWorkerRestart', async () => {
+    const since = Date.now();
+    const lostRemoval: DockerClient = (argv, options) => argv[0] === 'container' && argv[1] === 'rm'
+      ? Promise.resolve({ code: null, output: '', interrupted: true }) : docker(argv, options);
+    const firstSlots = openSlots();
+    const first = lifecycle(lostRemoval, firstSlots);
+    const process = await startRunning(first, 'graceful');
+    const lost = await first.stop(process);
+    assert.ok(lost.outcome === 'stop_unconfirmed' && lost.reason === 'removal_unconfirmed', JSON.stringify(lost));
+    assert.equal(firstSlots.claim('codex', thirdTenant, 'replacement', randomUUID()), null);
+    firstSlots.withdrawQueued('codex', thirdTenant, 'replacement');
+    firstSlots.close();
+    // A different daemon identity after restart never reconciles the record.
+    const otherDaemon = lifecycle(docker, openSlots(), { daemonId: 'unrelated-daemon' });
+    assert.ok((await otherDaemon.reconcile()).some(entry => entry.slotNonce === process.identity.slotNonce && entry.outcome === 'skipped'));
+    // Worker restart: fresh slot handle and lifecycle, same durable slot file and inventory.
+    const restartedSlots = openSlots();
+    const restarted = lifecycle(docker, restartedSlots);
+    assert.equal(restartedSlots.read('codex')?.nonce, process.identity.slotNonce);
+    const outcomes = await restarted.reconcile();
+    assert.ok(outcomes.some(entry => entry.slotNonce === process.identity.slotNonce && entry.outcome === 'verified_stopped'));
+    assert.equal(hostResidue(process.identity.containerId), 0);
+    assert.equal(restartedSlots.read('codex'), null);
+
+    const daemonLost: DockerClient = (argv, options) => argv[0] === 'info'
+      ? Promise.resolve({ code: null, output: '', interrupted: true }) : docker(argv, options);
+    const blind = lifecycle(daemonLost, restartedSlots);
+    const running = await startRunning(lifecycle(docker, restartedSlots), 'ignore-term');
+    const unknown = await blind.stop(running);
+    assert.ok(unknown.outcome === 'stop_unconfirmed' && unknown.reason === 'daemon_unavailable');
+    assert.ok(hostResidue(running.identity.containerId) > 0, 'nothing was released or signalled');
+    assert.equal(restartedSlots.read('codex')?.state, 'quarantined');
+    assert.ok((await restarted.reconcile()).some(entry => entry.slotNonce === running.identity.slotNonce && entry.outcome === 'verified_stopped'));
+    assert.equal(hostResidue(running.identity.containerId), 0);
+    assert.equal(restartedSlots.read('codex'), null);
+    mark('restart', since);
+  });
+
+  await t.test('MaintenanceLoginLockContention', async () => {
+    const since = Date.now();
+    const slots = openSlots();
+    const subject = lifecycle(docker, slots);
+    const maintenance = slots.claim('codex', thirdTenant, 'maintenance', randomUUID());
+    assert.ok(maintenance, 'maintenance takes the same provider/login lock');
+    const before = await labelled();
+    assert.deepEqual(await subject.start(fixtureAdmission(executionRequest({ attemptId: 'attempt-maintenance' })),
+      { tenant: gogoTenant, argv: workload('graceful') }), { kind: 'busy' });
+    assert.deepEqual(await labelled(), before, 'no container is created while maintenance holds the lock');
+    slots.release(maintenance);
+    const process = await startRunning(subject, 'graceful', { attemptId: 'attempt-maintenance-2' });
+    assert.equal(slots.claim('codex', thirdTenant, 'maintenance-2', randomUUID()), null, 'maintenance waits for the run');
+    await assertVerified(await subject.stop(process), process.identity, ['TERM']);
+    slots.withdrawQueued('codex', thirdTenant, 'maintenance-2');
+    mark('maintenance', since);
+  });
+
+  await t.test('CancelInCreateStartWindow', async () => {
+    const since = Date.now();
+    const slots = openSlots();
+    const admission = fixtureAdmission(executionRequest({ attemptId: 'attempt-cancelled' }));
+    let created: string[] = [];
+    const outcome = await lifecycle(docker, slots).start(admission, { tenant: gogoTenant, argv: workload('graceful') }, {
+      afterCreate: async () => { created = await labelled(); admission.revoke(); },
+    });
+    assert.equal(created.length, 1, 'the container existed between create and start');
+    assert.ok(outcome.kind === 'ended' && outcome.result.outcome === 'never_started', JSON.stringify(outcome));
+    assert.deepEqual(await labelled(), []);
+    assert.equal(slots.read('codex'), null);
+    mark('cancelWindow', since);
+  });
+
+  await t.test('HeartbeatLossDeadlineAndCancelStop', async () => {
+    const since = Date.now();
+    const subject = lifecycle();
+    const stalled = await startRunning(subject, 'graceful');
+    const processes = JSON.parse(await run(['exec', stalled.identity.containerId, ...supervisorExec, 'inventory'])) as { pid: number; ppid: number }[];
+    const supervisorPid = processes.find(entry => entry.ppid === 1 && entry.pid !== stalled.identity.pid)?.pid;
+    assert.ok(supervisorPid, 'supervisor process found under init');
+    await run(['exec', stalled.identity.containerId, 'kill', '-STOP', String(supervisorPid)]);
+    const heartbeat = await subject.supervise(stalled, new AbortController().signal);
+    assert.ok('trigger' in heartbeat && heartbeat.trigger === 'heartbeat', JSON.stringify(heartbeat));
+    await assertVerified(heartbeat.result, stalled.identity, ['TERM', 'KILL']);
+
+    const short = lifecycle(docker, openSlots(), { limits: { ...limits, runMs: 1_000 } });
+    const overdue = await startRunning(short, 'ignore-term');
+    const deadline = await short.supervise(overdue, new AbortController().signal);
+    assert.ok('trigger' in deadline && deadline.trigger === 'deadline');
+    await assertVerified(deadline.result, overdue.identity, ['KILL']);
+
+    const cancel = new AbortController();
+    const cancelled = await startRunning(subject, 'graceful');
+    cancel.abort();
+    const stopped = await subject.supervise(cancelled, cancel.signal);
+    assert.ok('trigger' in stopped && stopped.trigger === 'cancel');
+    await assertVerified(stopped.result, cancelled.identity, ['TERM']);
+    mark('heartbeat', since);
+  });
+
+  await t.test('DeployFilenameUsageAndRedaction', async () => {
+    const since = Date.now();
+    const subject = lifecycle();
+    const outcome = await subject.start(fixtureAdmission(executionRequest({ attemptId: 'attempt-deploy' })),
+      { tenant: gogoTenant, argv: workload('print', 'deploy/reasoning/redeploy-notes.txt') });
+    assert.ok(outcome.kind === 'running', JSON.stringify(outcome));
+    const finished = await subject.finish(outcome.process);
+    await assertVerified(finished.result, outcome.process.identity, ['none']);
+    assert.ok(finished.result.outcome === 'verified_stopped' && finished.result.observation.exitCode === 0,
+      'a legal filename containing deploy is an ordinary argument');
+    assert.deepEqual(finished.usage && finished.usage.status, 'reported');
+    assert.match(finished.stderr, /opened deploy\/reasoning\/redeploy-notes\.txt Authorization: \[redacted\]/);
+    assert.doesNotMatch(finished.stderr + finished.output, /sk-fixture/);
+    mark('deployUsage', since);
+  });
+
+  await t.test('PublicEntryZeroSideEffectsWithDetectionControl', async () => {
+    const since = Date.now();
+    const slots = openSlots();
+    const providers: ExecutionProvider[] = ['codex', 'claude'];
+    const measure = async () => ({
+      containers: (await labelled()).length,
+      volumes: (await run(['volume', 'ls', '-q'])).split('\n').filter(Boolean).length,
+      inventoryRecords: inventory.list().length,
+      slotHolders: providers.filter(provider => slots.read(provider) !== null).length,
+      worktreeDirs: (await readdir(fixtureRoot)).length,
+      artifacts: (await readdir(artifactRoot)).length,
+    });
+    const before = await measure();
+    for (const operation of operations) {
+      for (const provider of providers) {
+        assert.deepEqual(await submitExecution(executionRequest({ operation, provider })), { status: 'denied', reason: 'policy_unavailable' });
+      }
+    }
+    assert.deepEqual(await measure(), before, 'the public entry has zero side effects under the production composition');
+    // Detection control: the same measurement sees the real mechanism's spawn, inventory and lock.
+    const process = await startRunning(lifecycle(docker, slots), 'graceful', { attemptId: 'attempt-detection' });
+    const during = await measure();
+    assert.equal(during.containers, before.containers + 1);
+    assert.equal(during.inventoryRecords, before.inventoryRecords + 1);
+    assert.equal(during.slotHolders, before.slotHolders + 1);
+    await assertVerified(await lifecycle(docker, slots).stop(process), process.identity, ['TERM']);
+    mark('publicEntry', since);
+  });
+
+  t.diagnostic(`g5-stop phases ms ${JSON.stringify(phases)} total ${Date.now() - started}`);
+});

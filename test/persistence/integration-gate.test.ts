@@ -111,3 +111,53 @@ void test('CI requires every direct case in each named Temporal suite', async t 
     }
   }
 });
+
+void test('G5 CI gate requires the named stop suite, its minimum and its required 20-run case', async t => {
+  const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const matrix = workflow.split('\n  integration-suite:\n')[1]?.split('\n  integration:\n')[0];
+  const heading = '      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})\n        id: g5-gate\n';
+  const step = matrix?.split(heading)[1]?.split('\n      - name:')[0];
+  assert.ok(step, 'expected G5 gate step');
+  assert.match(step, /if: matrix\.kind == 'g5' && steps.receipt.outputs.reused != 'true'/);
+  for (const field of ['script', 'title', 'minimum', 'requiredCase']) assert.ok(step.includes(`\${{ matrix.${field} }}`), field);
+  assert.ok(step.includes('set -o pipefail'));
+  const gate = step.split('        run: |\n')[1];
+  assert.ok(gate);
+  const shard = integrationShards.find(entry => entry.kind === 'g5');
+  assert.ok(shard && shard.name === 'integration-g5-stop' && shard.minimum >= 5);
+  const { script, title, minimum, requiredCase } = shard;
+  const directory = await mkdtemp(join(import.meta.dirname, '.integration-gate-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  // A missing suite file makes the npm script itself fail; pipefail must turn that red.
+  await writeFile(join(directory, 'npm'), '#!/bin/sh\ntest "$1" = run && test "$2" = "$EXPECTED_SCRIPT" && cat tap.log && exit "${NPM_EXIT:-0}"\n', { mode: 0o700 });
+  const cases = (names: string[], outcome = `ok 1 - ${title}`) =>
+    `# Subtest: ${title}\n        ok 1 - nested case\n` + names.map((name, i) => `    ok ${i + 1} - ${name}\n`).join('') +
+    `    1..${names.length}\n${outcome}\n# tests ${names.length + 2}\n# fail 0\n# skipped 0\n# todo 0\n`;
+  const full = [requiredCase, ...Array.from({ length: minimum - 1 }, (_, i) => `case ${i + 2}`)];
+  const runs = [
+    { label: 'full suite', log: cases(full), passes: true },
+    { label: 'npm script failed (missing suite file)', log: cases(full), exit: '1', passes: false },
+    { label: 'empty suite', log: cases([]), passes: false },
+    { label: 'below minimum', log: cases(full.slice(0, minimum - 1)), passes: false },
+    { label: 'missing required case', log: cases(full.map(name => name === requiredCase ? 'other case' : name)), passes: false },
+    { label: 'required case only nested', log: cases(full.slice(1).concat('case x')).replace('nested case', requiredCase), passes: false },
+    { label: 'TAP from another suite', log: cases(full).replaceAll(title, 'LangGraph and Docker launcher isolation, fairness and quarantine'), passes: false },
+    { label: 'suite failed', log: cases(full, `not ok 1 - ${title}`), passes: false },
+    { label: 'skipped case', log: cases(full).replace('# skipped 0', '# skipped 1'), passes: false },
+    { label: 'skip directive on a case', log: cases(full).replace('case 2', 'case 2 # SKIP'), passes: false },
+    { label: 'todo case', log: cases(full).replace('# todo 0', '# todo 1'), passes: false },
+  ];
+  for (const { label, log, passes, exit } of runs) {
+    await t.test(label, async () => {
+      await writeFile(join(directory, 'tap.log'), log);
+      const result = spawnSync('bash', ['-ec', gate], {
+        cwd: directory, encoding: 'utf8', env: {
+          ...process.env, PATH: `${directory}:${process.env.PATH}`, EXPECTED_SCRIPT: script, NPM_EXIT: exit ?? '0',
+          G5_SCRIPT: script, G5_TITLE: title, G5_MINIMUM: String(minimum), G5_REQUIRED_CASE: requiredCase,
+        },
+      });
+      assert.ifError(result.error);
+      assert.equal(result.status === 0, passes, result.stdout + result.stderr);
+    });
+  }
+});

@@ -64,7 +64,7 @@ export function dockerClient(binary: string, socket: string): DockerClient {
 const imageId = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const containerId = z.string().regex(/^[a-f0-9]{64}$/);
 const configuredImage = z.union([imageId, z.string().regex(/^[\w./:-]+:[\w.-]+@sha256:[a-f0-9]{64}$/)]);
-const controls = ['--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--cpus=1',
+export const controls = ['--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--cpus=1',
   '--pids-limit=64', '--ulimit=nofile=256:256', '--log-driver=none', '--pull=never'];
 const entry = '/opt/agent/container-entry.ts';
 const BIND_PROBE_MS = 6_000;

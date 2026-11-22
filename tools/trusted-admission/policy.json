@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "gateVersion": 1,
   "roster": [
     { "slot": "v2", "kind": "check", "script": "check" },
@@ -38,6 +38,14 @@
       "title": "LangGraph and Docker launcher isolation, fairness and quarantine",
       "minimum": 1,
       "requiredCase": "G2-02 combined Temporal to #43 to Docker launcher with stub credentials"
+    },
+    {
+      "slot": "integration-g5-stop",
+      "kind": "tap",
+      "script": "test:g5-stop:it",
+      "title": "G5 supervised stop",
+      "minimum": 5,
+      "requiredCase": "VerifiedStopUnder20ContendedRuns"
     }
   ]
 }

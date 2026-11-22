@@ -208,9 +208,10 @@ void test('TA1-F-01 reviewed policy matches the integration shard registry', () 
   const gates = fixture().context.policy.roster.filter(gate => gate.kind === 'tap');
   assert.deepEqual(gates.map(({ slot }) => slot), integrationShards.map(({ name }) => name));
   for (const shard of integrationShards) {
-    if (shard.kind !== 'temporal') continue;
+    if (shard.kind !== 'temporal' && shard.kind !== 'g5') continue;
     assert.deepEqual(gates.find(({ slot }) => slot === shard.name), {
       slot: shard.name, kind: 'tap', script: shard.script, title: shard.title, minimum: shard.minimum,
+      ...('requiredCase' in shard ? { requiredCase: shard.requiredCase } : {}),
     });
   }
 });
@@ -332,14 +333,14 @@ void test('M2 requires the assigned job and step, actual execution, correct suit
   }
 });
 
-void test('TA1-F-01 full runs require v2 plus all five shards, with reduced rosters for v2 and none', () => {
+void test('TA1-F-01 full runs require v2 plus all six shards, with reduced rosters for v2 and none', () => {
   const f = fixture();
   const { verifiedJobs } = verifyReceipt(f.context, f.evidence);
   assert.deepEqual(verifiedJobs.map(({ slot }) => slot), [
     'v2', 'integration-postgres', 'integration-temporal-lifecycle', 'integration-temporal-workflow',
-    'integration-temporal-brain', 'integration-launcher',
+    'integration-temporal-brain', 'integration-launcher', 'integration-g5-stop',
   ]);
-  assert.equal(new Set(verifiedJobs.map(({ jobId }) => jobId)).size, 6);
+  assert.equal(new Set(verifiedJobs.map(({ jobId }) => jobId)).size, 7);
   for (const [scope, expected] of [['v2', ['v2']], ['none', []]] as const) {
     const reduced = fixture(scope);
     assert.deepEqual(verifyReceipt(reduced.context, reduced.evidence).verifiedJobs.map(({ slot }) => slot), expected);

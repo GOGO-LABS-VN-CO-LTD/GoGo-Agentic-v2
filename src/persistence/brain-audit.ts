@@ -24,7 +24,9 @@ export type BrainTurnRecord = Readonly<{
 // createBrainTurns then fails the turn closed (`context_recovery_required` / `unavailable`).
 export class PostgresBrainAudit {
   constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly context: TenantContext,
-    private readonly timeoutMs = 5_000) {}
+    private readonly timeoutMs = 5_000) {
+    Object.freeze(this);
+  }
 
   readonly record: BrainRecord = (binding, input, signal) => {
     const outcome = BrainTurnOutcomeSchema.parse(input);

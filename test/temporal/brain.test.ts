@@ -3,11 +3,11 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
-import { ConnectionBroker, postgresPool, scopeKey, scopeParts } from '../../src/persistence/postgres.ts';
+import { postgresPool, scopeKey, scopeParts } from '../../src/persistence/postgres.ts';
 import { PostgresBrainAudit } from '../../src/persistence/brain-audit.ts';
 import { authenticate, epoch, gogo, organization, reviewer, worker, workspace } from '../contracts/fixtures.ts';
 import { goal, searchText, secret, workflowId } from '../brain/activity-fixture.ts';
-import { provision } from '../integration/pg-fixture.ts';
+import { fixtureBroker, provision, resolveFixtureIdentity, seedFixtureIdentity } from '../integration/pg-fixture.ts';
 import { anchor, harness } from '../brain/reasoning-harness.ts';
 import { namespace, scanHistory } from '../integration/temporal-fixture.ts';
 import { withTopology } from '../integration/temporal-topology.ts';
@@ -106,6 +106,7 @@ void test('F-04 Brain reauthorization through Temporal on the pinned server', {
 });
 
 await outer.test('S10 the production root records each Temporal turn durably and the audit reads back after a restart', async t => {
+  const genesis = { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) };
   const [{ Client }, { NativeConnection, Worker }] = await Promise.all([import('@temporalio/client'), import('@temporalio/worker')]);
   await provision(admin, async sql => {
     for (const scope of [organization, workspace, gogo]) {
@@ -116,12 +117,14 @@ await outer.test('S10 the production root records each Temporal turn durably and
     await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
       VALUES ($1,$2,$3,$4,$5,$6,$7)`, [scopeKey(gogo), principal.subject.principalId, principal.subject.actorId, principal.role,
       epoch, ['command'], ['command', 'goal_read']]);
+    await seedFixtureIdentity(sql, authenticate('worker'));
   });
-  const genesis = { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) };
+  // The reasoning worker's context, resolved through PrincipalBroker against the seeded deployment.
+  const context = await resolveFixtureIdentity(admin, authenticate('worker'), genesis);
   const appPool = postgresPool(app, 2);
   t.after(() => appPool.end());
-  const audit = new PostgresBrainAudit(new ConnectionBroker(appPool, genesis), authenticate('worker'));
-  const builder = await harness(t, 'investigator', { production: audit });
+  // The root builds PostgresBrainAudit from this broker and the worker context; the test passes no sink.
+  const builder = await harness(t, 'investigator', { production: { broker: fixtureBroker(appPool, genesis), context } });
   builder.world.state.assignments.set('builder:investigator', worker);
   const connection = await NativeConnection.connect({ address: first.address });
   try {
@@ -141,7 +144,7 @@ await outer.test('S10 the production root records each Temporal turn durably and
       // A restarted process with a new pool reads the durable record for this exact Goal and participant.
       const fresh = postgresPool(app, 1);
       try {
-        const rows = await new PostgresBrainAudit(new ConnectionBroker(fresh, genesis), authenticate('worker'))
+        const rows = await new PostgresBrainAudit(fixtureBroker(fresh, genesis), context)
           .read(goal, 'builder:investigator');
         assert.deepEqual(rows.map(row => [row.workflowId, row.runId, row.attempt, row.outcome.kind]),
           [[workflowId, handle.firstExecutionRunId, 1, 'ok']]);

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
+import { ApplicationFailure } from '@temporalio/activity';
 import { MockActivityEnvironment } from '@temporalio/testing';
 import { BrainTurnOutcomeSchema } from '../../src/brain/activity.ts';
 import type { BrainTurn } from '../../src/brain/activity.ts';
@@ -9,9 +10,10 @@ import type { ConnectionBroker, Sql } from '../../src/persistence/postgres.ts';
 import { PostgresBrainAudit } from '../../src/persistence/brain-audit.ts';
 import { createProductionBrain } from '../../src/reasoning/root.ts';
 import type { BrainPorts } from '../../src/reasoning/root.ts';
-import { authenticate } from '../contracts/fixtures.ts';
+import { authenticate, worker } from '../contracts/fixtures.ts';
 import { brainWorld, goal, runId, workflowId } from './activity-fixture.ts';
 import { compositionViolations } from './composition-guard.ts';
+import { harness } from './reasoning-harness.ts';
 
 const root = join(import.meta.dirname, '../..');
 
@@ -30,7 +32,7 @@ async function applicationFiles() {
 void test('S10 every createReasoningActivity call in src passes createBrainTurns, and there is a production root', async () => {
   const files = await applicationFiles();
   const { calls, violations } = compositionViolations(files);
-  assert.ok(calls >= 1, 'src has no production composition root for the reasoning Activity');
+  assert.equal(calls, 1, 'src must call createReasoningActivity exactly once, in the production root');
   assert.deepEqual(violations, []);
 });
 
@@ -54,6 +56,52 @@ void test('S10 the guard rejects an opt-out, a hand-written gate and an override
     const { violations } = compositionViolations(new Map([...files, [path, changed]]));
     assert.equal(violations.length, 1, name);
   }
+});
+
+void test('A3S10-F-02 the guard resolves symbols: alias, namespace, shadowing and a second call site are rejected', async () => {
+  const files = await applicationFiles();
+  const rootPath = 'src/reasoning/root.ts';
+  const original = files.get(rootPath) ?? assert.fail('missing production root');
+  const handGate = "async () => ({ kind: 'none' as const })";
+  const extra: [string, Record<string, string>][] = [
+    ['second call through an import alias', { 'src/reasoning/second.ts': `import { createReasoningActivity as make } from './activity.ts';
+import type { RunReasoning } from '../temporal/activities.ts';
+export function second(config: Parameters<typeof make>[0]): Promise<RunReasoning> {
+  return make({ ...config, brain: ${handGate} });
+}
+` }],
+    ['second call through a namespace import', { 'src/reasoning/second.ts': `import * as reasoning from './activity.ts';
+export const second = (config: Parameters<typeof reasoning.createReasoningActivity>[0]) =>
+  reasoning.createReasoningActivity({ ...config, brain: ${handGate} });
+` }],
+    ['namespace member taken by element access', { 'src/reasoning/second.ts': `import * as reasoning from './activity.ts';
+export const make = reasoning['createReasoningActivity'];
+` }],
+    ['the factory passed around as a value', { 'src/reasoning/second.ts': `import { createReasoningActivity } from './activity.ts';
+export const make = createReasoningActivity;
+` }],
+    ['a second, otherwise valid call site while the root exists', { 'src/reasoning/second.ts': `import { createBrainTurns } from '../brain/activity.ts';
+import { createReasoningActivity } from './activity.ts';
+export const second = (config: Parameters<typeof createReasoningActivity>[0], brain: Parameters<typeof createBrainTurns>[0]) =>
+  createReasoningActivity({ ...config, brain: createBrainTurns(brain) });
+` }],
+    ['a shadowed createBrainTurns in another scope', { [rootPath]: original
+      .replace("import { createBrainTurns } from '../brain/activity.ts';\n", '')
+      .replace('export function createProductionBrain(', `function createBrainTurns(_config: unknown) { return ${handGate}; }\nexport function createProductionBrain(`) }],
+    ['a shadowed const brain in another scope', { [rootPath]: original
+      .replace('const brain = createProductionBrain(brainPorts, collector, audit, brainOptions);', `const brain = ${handGate};`)
+      + `\nexport function unrelated(ports: BrainPorts, collector: ContextCollector, audit: PostgresBrainAudit) {
+  const brain = createProductionBrain(ports, collector, audit);
+  return brain;
+}
+` }],
+  ];
+  const accepted: string[] = [];
+  for (const [name, changes] of extra) {
+    for (const [path, code] of Object.entries(changes)) assert.notEqual(code, files.get(path), name + ' must change the source');
+    if (!compositionViolations(new Map([...files, ...Object.entries(changes)])).violations.length) accepted.push(name);
+  }
+  assert.deepEqual(accepted, []);
 });
 
 function audited(broker: Pick<ConnectionBroker, 'run'>, timeoutMs?: number) {
@@ -136,4 +184,44 @@ void test('S10 the production root refuses to start without every live Brain por
   }
   assert.throws(() => createProductionBrain(world.ports, world.collector, { record: undefined } as unknown as PostgresBrainAudit),
     { message: 'brain_port_required:audit' });
+  // A3S10-F-03: only the durable sink itself is accepted, never a callback that resolves without a committed row.
+  const resolveOnly = { record: () => Promise.resolve() } as unknown as PostgresBrainAudit;
+  class Subclass extends PostgresBrainAudit {}
+  const subclass = new Subclass(scriptedBroker(() => Promise.resolve({ rows: [], rowCount: 1 })).broker, authenticate('worker'));
+  for (const sink of [resolveOnly, subclass, Object.create(PostgresBrainAudit.prototype) as PostgresBrainAudit]) {
+    assert.throws(() => createProductionBrain(world.ports, world.collector, sink), { message: 'brain_port_required:audit' });
+  }
+  assert.throws(() => { (audit as { record: unknown }).record = () => Promise.resolve(); }, TypeError);
+});
+
+void test('A3S10-F-03 through createProductionReasoning a failed audit write blocks assembly, reservation and launch', async t => {
+  const cases: [string, Pick<ConnectionBroker, 'run'>][] = [
+    ['write rejected', scriptedBroker(() => Promise.reject(new Error('connection refused'))).broker],
+    ['broker unavailable', { run: () => Promise.reject(new Error('denial_authority_unavailable')) }],
+  ];
+  for (const [name, broker] of cases) {
+    await t.test(name, async t2 => {
+      const h = await harness(t2, 'investigator', { production: { broker } });
+      h.world.state.assignments.set('builder:investigator', worker);
+      // context_recovery_required/unavailable fails the Activity retryably: Temporal retries, nothing advances.
+      await assert.rejects(h.invoke(), (error: unknown) => error instanceof ApplicationFailure
+        && error.type === 'GOAL_ACTIVITY_UNAVAILABLE' && !error.nonRetryable);
+      assert.deepEqual(h.outcomes, [], 'no outcome was committed');
+      assert.deepEqual(h.calls.stages, ['selection']);
+      assert.equal(h.calls.reserve, 0);
+      assert.equal(h.calls.prepare, 0);
+      assert.equal(h.calls.apiTurn, 0);
+      assert.deepEqual([h.calls.checkpoints.length, h.calls.finish, h.world.adapter.calls.length], [0, 0, 1]);
+    });
+  }
+  await t.test('a committed write lets the same turn proceed', async t2 => {
+    const db = scriptedBroker(() => Promise.resolve({ rows: [], rowCount: 1 }));
+    const h = await harness(t2, 'investigator', { production: { broker: db.broker } });
+    h.world.state.assignments.set('builder:investigator', worker);
+    await h.invoke();
+    assert.deepEqual(h.outcomes.map(outcome => outcome.kind), ['ok']);
+    assert.deepEqual(h.calls.stages, ['selection', 'assembly']);
+    assert.equal(h.calls.reserve, 1);
+    assert.equal(db.statements.filter(entry => entry.statement.includes('INSERT INTO v2.brain_turn_records')).length, 1);
+  });
 });

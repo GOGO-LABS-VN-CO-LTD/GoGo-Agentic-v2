@@ -906,11 +906,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
     // A new process with its own pool and broker reads the same rows back for the exact Goal and participant.
     const fresh = pool('test', 'app', 1, 's10-readback');
     try {
-      const restarted = new PostgresBrainAudit(new ConnectionBroker(fresh, journal), contexts.worker);
+      const restarted = new PostgresBrainAudit(fixtureBroker(fresh, journal), contexts.worker);
       assert.deepEqual((await restarted.read(path, 'builder:investigator')).map(row => [row.activityId, row.attempt, row.outcome.kind]),
         [['1', 1, 'none'], ['1', 2, 'denied']]);
       assert.deepEqual(await restarted.read(path, 'critic:' + 'a'.repeat(64)), []);
-      assert.deepEqual(await new PostgresBrainAudit(new ConnectionBroker(fresh, journal), contexts.b).read(path, 'builder:investigator'), []);
+      assert.deepEqual(await new PostgresBrainAudit(fixtureBroker(fresh, journal), contexts.b).read(path, 'builder:investigator'), []);
     } finally {
       await close(fresh);
     }

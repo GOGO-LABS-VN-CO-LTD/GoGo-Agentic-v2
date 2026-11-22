@@ -1,38 +1,87 @@
 import ts from 'typescript';
 
-// Every createReasoningActivity call in application code must pass `brain` as the last property, and its value must be
-// a createBrainTurns(...) call, a const bound to one, or a call to a src function whose every return is one.
+const ROOT = 'src/reasoning/root.ts';
+const REASONING = 'src/reasoning/activity.ts';
+const BRAIN = 'src/brain/activity.ts';
+
+// The production composition rule, checked with the TypeScript type checker over an in-memory program of `files`
+// (so mutants can be checked without touching disk). Names are never trusted: every identifier is resolved to its
+// symbol, through import aliases and namespace imports.
+// - createReasoningActivity (the declaration in src/reasoning/activity.ts) is referenced in value position exactly
+//   once outside its own module, as the callee of one call in src/reasoning/root.ts. Type queries are allowed.
+// - That call passes an object literal whose last property is `brain`, and `brain` resolves to a createBrainTurns(...)
+//   call (the declaration in src/brain/activity.ts), a const bound to one, or a call to a src function declaration
+//   whose every return is one.
+// - A namespace import of src/reasoning/activity.ts may only be used as `ns.member`; a dynamic import of it is refused.
 export function compositionViolations(files: ReadonlyMap<string, string>): { calls: number; violations: string[] } {
-  const parsed = new Map([...files].map(([path, code]) => [path, ts.createSourceFile(path, code, ts.ScriptTarget.Latest, true)]));
-  const functions = new Map<string, ts.FunctionDeclaration>();
-  for (const source of parsed.values()) {
-    for (const statement of source.statements) {
-      if (ts.isFunctionDeclaration(statement) && statement.name && statement.body) functions.set(statement.name.text, statement);
-    }
+  const virtual = (path: string) => '/' + path;
+  const sources = new Map([...files].map(([path, code]) => [virtual(path),
+    ts.createSourceFile(virtual(path), code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)]));
+  const options: ts.CompilerOptions = { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.NodeNext,
+    moduleResolution: ts.ModuleResolutionKind.NodeNext, allowImportingTsExtensions: true, noEmit: true, noLib: true,
+    types: [], strict: true };
+  const host: ts.CompilerHost = {
+    getSourceFile: name => sources.get(name),
+    getDefaultLibFileName: () => '/lib.d.ts',
+    writeFile: () => undefined,
+    getCurrentDirectory: () => '/',
+    getCanonicalFileName: name => name,
+    useCaseSensitiveFileNames: () => true,
+    getNewLine: () => '\n',
+    fileExists: name => sources.has(name),
+    readFile: name => sources.get(name)?.text,
+    directoryExists: name => [...sources.keys()].some(key => key.startsWith(name.endsWith('/') ? name : name + '/')),
+    getDirectories: () => [],
+  };
+  const program = ts.createProgram([...sources.keys()], options, host);
+  const checker = program.getTypeChecker();
+  const violations: string[] = [];
+  const at = (node: ts.Node, message: string) => {
+    const source = node.getSourceFile();
+    const { line } = source.getLineAndCharacterOfPosition(node.getStart(source));
+    violations.push(`${source.fileName.slice(1)}:${line + 1}: ${message}`);
+  };
+  const resolve = (symbol: ts.Symbol | undefined) => symbol && symbol.flags & ts.SymbolFlags.Alias
+    ? checker.getAliasedSymbol(symbol) : symbol;
+  const declared = (path: string, name: string) => {
+    const source = program.getSourceFile(virtual(path));
+    const statement = source?.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node)
+      && node.name?.text === name && !!node.body);
+    return statement?.name && checker.getSymbolAtLocation(statement.name);
+  };
+  const reasoning = declared(REASONING, 'createReasoningActivity');
+  const brainTurnsFactory = declared(BRAIN, 'createBrainTurns');
+  if (!reasoning || !brainTurnsFactory) {
+    return { calls: 0, violations: ['createReasoningActivity or createBrainTurns declaration not found'] };
   }
-  function constInitializer(source: ts.SourceFile, name: string): ts.Expression | undefined {
-    let found: ts.Expression | undefined;
-    const visit = (node: ts.Node) => {
-      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name && node.initializer
-          && ts.isVariableDeclarationList(node.parent) && node.parent.flags & ts.NodeFlags.Const) found = node.initializer;
-      ts.forEachChild(node, visit);
-    };
-    visit(source);
-    return found;
-  }
-  function brainTurns(source: ts.SourceFile, expression: ts.Expression, seen: Set<string>): boolean {
-    if (ts.isParenthesizedExpression(expression) || ts.isAsExpression(expression) || ts.isSatisfiesExpression(expression)) {
-      return brainTurns(source, expression.expression, seen);
+  const reasoningModule = program.getSourceFile(virtual(REASONING));
+
+  const unwrap = (expression: ts.Expression): ts.Expression => ts.isParenthesizedExpression(expression)
+    || ts.isAsExpression(expression) || ts.isSatisfiesExpression(expression) || ts.isNonNullExpression(expression)
+    ? unwrap(expression.expression) : expression;
+  const calleeSymbol = (call: ts.CallExpression) => {
+    const callee = unwrap(call.expression);
+    if (ts.isIdentifier(callee)) return resolve(checker.getSymbolAtLocation(callee));
+    if (ts.isPropertyAccessExpression(callee)) return resolve(checker.getSymbolAtLocation(callee.name));
+    return undefined;
+  };
+  function brainTurns(expression: ts.Expression, seen: ReadonlySet<ts.Symbol>): boolean {
+    const value = unwrap(expression);
+    if (ts.isIdentifier(value)) {
+      const symbol = resolve(checker.getSymbolAtLocation(value));
+      const declaration = symbol?.valueDeclaration;
+      if (!symbol || seen.has(symbol) || !declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer
+          || !ts.isIdentifier(declaration.name) || !ts.isVariableDeclarationList(declaration.parent)
+          || !(declaration.parent.flags & ts.NodeFlags.Const)) return false;
+      return brainTurns(declaration.initializer, new Set([...seen, symbol]));
     }
-    if (ts.isIdentifier(expression)) {
-      const value = constInitializer(source, expression.text);
-      return !!value && !seen.has('const:' + expression.text) && brainTurns(source, value, new Set([...seen, 'const:' + expression.text]));
-    }
-    if (!ts.isCallExpression(expression) || !ts.isIdentifier(expression.expression)) return false;
-    const name = expression.expression.text;
-    if (name === 'createBrainTurns') return true;
-    const declaration = functions.get(name);
-    if (!declaration?.body || seen.has('fn:' + name)) return false;
+    if (!ts.isCallExpression(value)) return false;
+    const symbol = calleeSymbol(value);
+    if (!symbol) return false;
+    if (symbol === brainTurnsFactory) return true;
+    const declaration = symbol.valueDeclaration;
+    if (seen.has(symbol) || !declaration || !ts.isFunctionDeclaration(declaration) || !declaration.body
+        || !sources.has(declaration.getSourceFile().fileName)) return false;
     const returns: ts.Expression[] = [];
     let bare = false;
     const visit = (node: ts.Node) => {
@@ -44,30 +93,80 @@ export function compositionViolations(files: ReadonlyMap<string, string>): { cal
       ts.forEachChild(node, visit);
     };
     visit(declaration.body);
-    const owner = declaration.getSourceFile();
-    return !bare && returns.length > 0 && returns.every(value => brainTurns(owner, value, new Set([...seen, 'fn:' + name])));
+    return !bare && returns.length > 0 && returns.every(item => brainTurns(item, new Set([...seen, symbol])));
   }
+  function checkCall(call: ts.CallExpression) {
+    const argument = call.arguments.length === 1 ? call.arguments[0] : undefined;
+    const properties = argument && ts.isObjectLiteralExpression(argument) ? argument.properties : undefined;
+    const last = properties?.[properties.length - 1];
+    const named = (property: ts.ObjectLiteralElementLike) => !!property.name && ts.isIdentifier(property.name)
+      && property.name.text === 'brain';
+    let valid = false;
+    if (last && named(last)) {
+      if (ts.isShorthandPropertyAssignment(last)) {
+        // Resolve the shorthand to the binding it reads, not to whatever `brain` a name lookup would find first.
+        const symbol = resolve(checker.getShorthandAssignmentValueSymbol(last));
+        const declaration = symbol?.valueDeclaration;
+        valid = !!symbol && !!declaration && ts.isVariableDeclaration(declaration) && !!declaration.initializer
+          && ts.isVariableDeclarationList(declaration.parent) && !!(declaration.parent.flags & ts.NodeFlags.Const)
+          && brainTurns(declaration.initializer, new Set([symbol]));
+      } else if (ts.isPropertyAssignment(last)) valid = brainTurns(last.initializer, new Set());
+    }
+    if (!properties || !valid || properties.filter(named).length !== 1) {
+      at(call, 'createReasoningActivity must pass brain = createBrainTurns(...) last');
+    }
+  }
+
   let calls = 0;
-  const violations: string[] = [];
-  for (const [path, source] of parsed) {
+  for (const source of program.getSourceFiles()) {
+    if (!sources.has(source.fileName)) continue;
     const visit = (node: ts.Node) => {
-      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'createReasoningActivity') {
-        calls++;
-        const argument = node.arguments[0];
-        const properties = argument && ts.isObjectLiteralExpression(argument) ? argument.properties : undefined;
-        const last = properties?.[properties.length - 1];
-        const named = (property: ts.ObjectLiteralElementLike) => property.name && ts.isIdentifier(property.name)
-          && property.name.text === 'brain';
-        const value = last && named(last) ? ts.isShorthandPropertyAssignment(last) ? last.name
-          : ts.isPropertyAssignment(last) ? last.initializer : undefined : undefined;
-        if (!properties || !value || properties.filter(named).length !== 1 || !brainTurns(source, value, new Set())) {
-          const { line } = source.getLineAndCharacterOfPosition(node.getStart(source));
-          violations.push(`${path}:${line + 1}: createReasoningActivity must pass brain = createBrainTurns(...) last`);
+      if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) return; // type positions cannot invoke
+      if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+        // A specifier must be a string literal or a const bound to one; anything else could name the reasoning module.
+        const [argument] = node.arguments;
+        const declaration = argument && ts.isIdentifier(argument)
+          ? resolve(checker.getSymbolAtLocation(argument))?.valueDeclaration : undefined;
+        const specifier = declaration && ts.isVariableDeclaration(declaration) && ts.isVariableDeclarationList(declaration.parent)
+          && declaration.parent.flags & ts.NodeFlags.Const ? declaration.initializer : argument;
+        const text = specifier && ts.isStringLiteralLike(specifier) ? specifier.text : undefined;
+        const target = text === undefined ? undefined
+          : ts.resolveModuleName(text, source.fileName, options, host).resolvedModule?.resolvedFileName ?? text;
+        if (!target || target === reasoningModule?.fileName) at(node, 'dynamic import of the reasoning Activity module');
+      }
+      if (ts.isNamespaceImport(node) && reasoningModule && source !== reasoningModule) {
+        const symbol = checker.getSymbolAtLocation(node.name);
+        if (resolve(symbol) === checker.getSymbolAtLocation(reasoningModule)) {
+          const useOf = (child: ts.Node): void => {
+            if (ts.isIdentifier(child) && child !== node.name && checker.getSymbolAtLocation(child) === symbol
+                && !(ts.isPropertyAccessExpression(child.parent) && child.parent.expression === child)
+                && !ts.isQualifiedName(child.parent)) {
+              at(child, 'namespace import of the reasoning Activity module used other than as ns.member');
+            }
+            ts.forEachChild(child, useOf);
+          };
+          useOf(source);
+        }
+      }
+      if (ts.isIdentifier(node) && resolve(checker.getSymbolAtLocation(node)) === reasoning && source !== reasoningModule
+          && !ts.isImportSpecifier(node.parent) && !ts.isExportSpecifier(node.parent) && !ts.isImportClause(node.parent)) {
+        const reference = ts.isPropertyAccessExpression(node.parent) && node.parent.name === node ? node.parent : node;
+        let outer: ts.Node = reference;
+        while (ts.isParenthesizedExpression(outer.parent) || ts.isAsExpression(outer.parent)
+          || ts.isSatisfiesExpression(outer.parent) || ts.isNonNullExpression(outer.parent)) outer = outer.parent;
+        const call = outer.parent;
+        if (ts.isCallExpression(call) && call.expression === outer) {
+          calls++;
+          if (source.fileName !== virtual(ROOT)) at(call, 'createReasoningActivity is called only from the production root');
+          checkCall(call);
+        } else {
+          at(node, 'createReasoningActivity may only be called, never passed or stored');
         }
       }
       ts.forEachChild(node, visit);
     };
     visit(source);
   }
+  if (calls !== 1) violations.push(`expected exactly one createReasoningActivity call, in ${ROOT}; found ${calls}`);
   return { calls, violations };
 }

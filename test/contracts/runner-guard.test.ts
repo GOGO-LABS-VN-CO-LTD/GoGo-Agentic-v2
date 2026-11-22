@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 // R03-SEC-01b: deploy/cognee/runner-guard.sh is the ACTIONS_RUNNER_HOOK_JOB_STARTED
@@ -99,6 +103,83 @@ for (const [name, env] of rejected) {
     const result = run(env);
     assert.equal(result.status, 1, `exit ${String(result.status)}: ${result.stderr}`);
     assert.equal(result.stdout, '');
-    assert.match(result.stderr, /^runner-guard: [^\n]+\n$/);
+    assert.match(result.stderr, /^runner-guard: [^\n]+; no Runner\.Worker parent, job not terminated\n$/);
+  });
+}
+
+// PRD-F-01: exit 1 alone does not stop `if: always()` steps, because the runner
+// runs the hook as an ordinary pre-job step. On deny the guard SIGKILLs its
+// Runner.Worker: its parent, or its grandparent when macOS interposes
+// `node …/macos-run-invoker.js`. Each tree below is built from symlinks to bash,
+// which `ps` reports under the link name on Linux and macOS.
+const bash = '/bin/bash';
+const deniedEnv = { ...good, GITHUB_REF: 'refs/heads/feature/x' };
+
+type Tree = { top: string; mid?: 'invoker' | 'node-plain' | 'bash' | 'other-invoker' | undefined };
+
+function runTree(t: TestContext, tree: Tree, env: Partial<Record<Vars, string>>) {
+  const dir = mkdtempSync(join(tmpdir(), 'runner-guard-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  symlinkSync(bash, join(dir, tree.top));
+  symlinkSync(bash, join(dir, 'node'));
+  symlinkSync(bash, join(dir, 'nodejs'));
+  const invoker = join(dir, 'macos-run-invoker.js');
+  writeFileSync(invoker, '"$@"; echo "guard-exit=$?" >&2\n');
+  const q = (value: string) => `'${value}'`;
+  const guardCall = `${bash} -e ${guard}`;
+  const inner = {
+    none: guardCall,
+    invoker: `${q(join(dir, 'node'))} ${q(invoker)} ${guardCall}`,
+    'other-invoker': `${q(join(dir, 'nodejs'))} ${q(invoker)} ${guardCall}`,
+    'node-plain': `${q(join(dir, 'node'))} -c ${q(`${guardCall}; echo "guard-exit=$?" >&2`)}`,
+    bash: `${bash} -c ${q(`${guardCall}; echo "guard-exit=$?" >&2`)}`,
+  }[tree.mid ?? 'none'];
+  return spawnSync(join(dir, tree.top), ['-c', `${inner}; echo worker-survived`], {
+    env: { PATH: '/usr/bin:/bin', ...env },
+    encoding: 'utf8',
+  });
+}
+
+void test('runner guard deny SIGKILLs a parent named exactly Runner.Worker', t => {
+  const result = runTree(t, { top: 'Runner.Worker' }, deniedEnv);
+  assert.equal(result.signal, 'SIGKILL');
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /^runner-guard: ref is not refs\/heads\/develop; killed Runner\.Worker pid \d+\n$/);
+});
+
+void test('runner guard deny SIGKILLs Runner.Worker through the macOS node invoker', t => {
+  const result = runTree(t, { top: 'Runner.Worker', mid: 'invoker' }, deniedEnv);
+  assert.equal(result.signal, 'SIGKILL');
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /^runner-guard: ref is not refs\/heads\/develop; killed Runner\.Worker pid \d+\nguard-exit=1\n$/);
+});
+
+for (const top of ['Runner.Worker2', 'Runner.Listener', 'runner.worker', 'XRunner.Worker', 'Runner.Worke']) {
+  void test(`runner guard deny never kills a lookalike parent: ${top}`, t => {
+    const result = runTree(t, { top }, deniedEnv);
+    assert.equal(result.signal, null);
+    assert.equal(result.status, 0);
+    assert.equal(result.stdout, 'worker-survived\n');
+    assert.match(result.stderr, /^runner-guard: ref is not refs\/heads\/develop; no Runner\.Worker parent, job not terminated\n$/);
+  });
+}
+
+for (const mid of ['node-plain', 'bash', 'other-invoker'] as const) {
+  void test(`runner guard deny does not walk past a ${mid} parent to Runner.Worker`, t => {
+    const result = runTree(t, { top: 'Runner.Worker', mid }, deniedEnv);
+    assert.equal(result.signal, null);
+    assert.equal(result.stdout, 'worker-survived\n');
+    assert.match(result.stderr,
+      /^runner-guard: ref is not refs\/heads\/develop; no Runner\.Worker parent, job not terminated\nguard-exit=1\n$/);
+  });
+}
+
+for (const mid of [undefined, 'invoker'] as const) {
+  void test(`runner guard allow kills nothing (${mid ?? 'direct'})`, t => {
+    const result = runTree(t, { top: 'Runner.Worker', mid }, good);
+    assert.equal(result.signal, null);
+    assert.equal(result.status, 0);
+    assert.equal(result.stdout, 'worker-survived\n');
+    assert.equal(result.stderr, mid ? 'guard-exit=0\n' : '');
   });
 }

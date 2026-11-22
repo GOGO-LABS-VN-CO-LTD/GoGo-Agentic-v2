@@ -41,9 +41,6 @@ import type { Observation, ReasoningStore, TurnRequest } from './store.ts';
 const Notice = z.enum(['provider_busy','v1_reserved','budget_exhausted','provider_unavailable','provider_quarantined',
   'reconciliation_required','context_recovery_required','independent_family_unverified','independent_served_family_unverified']);
 type Notice = z.infer<typeof Notice>;
-// The existing notification table uses CLI-family buckets. Usage and effect
-// receipts carry the actual OpenRouter destination and model.
-const noticeProvider = (provider: ReasoningProvider): Provider => provider === 'openrouter' ? 'codex' : provider;
 type Config = {
   store: ReasoningStore; broker: ConnectionBroker; resolveEffect: ResolveEffect; resolvePlanDigests: ResolvePlanDigests; slots: ProviderSlots; launcher: DockerLauncher; root: string; window: string;
   apiTurn?: ApiTurn;
@@ -62,7 +59,8 @@ type Config = {
   recipient(path: GoalPath, role: Role): Subject;
   // A trusted operator adapter ensures the shared V1 credential slot and measured host reserve.
   v1Permit(provider: Provider): Promise<(() => void) | null>;
-  notify(event: { path: GoalPath; provider: Provider; code: Notice; attempt: string; eventId: string; failure?: LaunchFailure | null }): Promise<void>;
+  // Durable notices name the route's own provider: codex, claude or openrouter.
+  notify(event: { path: GoalPath; provider: ReasoningProvider; code: Notice; attempt: string; eventId: string; failure?: LaunchFailure | null }): Promise<void>;
 };
 
 // Pass this adapter to Effects for the dedicated read-only tool. #43 invokes
@@ -114,7 +112,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
   const loadTurn = async (path: GoalPath, sequence: number, claimed: boolean, claim?: Turn) => {
     const result = await store.load(path, sequence, claimed, claim);
     if (result?.kind !== 'reconciliation_required') return result;
-    await store.notice(path, sequence, result.attempt, noticeProvider(result.provider), result.kind, undefined, claim?.incidentId);
+    await store.notice(path, sequence, result.attempt, result.provider, result.kind, undefined, claim?.incidentId);
     await flush(path);
     return result;
   };
@@ -126,7 +124,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
     const { turn } = loaded;
     const provider = ROUTES[turn.args.role].provider;
     if (slots.enqueue(provider, canonicalDigest(path.scope), commandId)) return true;
-    await store.notice(path, expectedRevision, turn.attempt.deliveryAttemptId, noticeProvider(provider), 'provider_busy');
+    await store.notice(path, expectedRevision, turn.attempt.deliveryAttemptId, provider, 'provider_busy');
     return false;
   };
   const perform = async (input: Parameters<RunReasoning>[0], turn: TurnRequest, ownerTask: OwnerTask,
@@ -142,7 +140,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
     const attemptId = attempt.deliveryAttemptId;
     const notify = async (code: Notice, failure?: LaunchFailure) => {
       defer?.(code);
-      await store.notice(path, sequence, attemptId, noticeProvider(route.provider), code, failure,
+      await store.notice(path, sequence, attemptId, route.provider, code, failure,
         code === 'reconciliation_required' ? claim?.incidentId : undefined);
     };
     const wait = (code: string): Extract<Outcome, { kind: 'wait' }> => ({ kind: 'wait', code, scratch });

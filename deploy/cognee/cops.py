@@ -41,7 +41,8 @@ ENABLED_BY_ROW = frozenset({("BR-16", "jwt-fixture"), ("BR-18", "probe")})
 # (A3S2-F-09). The trusted executors live in s2_executors.py.
 RECEIPT_KEYS = {"row", "op", "receiptDigest"}
 # Typed, redacted evidence records control appends inside a row window (SA decision 3).
-EVIDENCE_KINDS = frozenset({"side-door-cell", "side-door-verdict", "br16-observations", "br16-verdict"})
+EVIDENCE_KINDS = frozenset({"side-door-cell", "side-door-verdict", "br16-observations", "br16-verdict",
+                            "br18-delete", "br18-facts"})
 EVIDENCE_MAX = 65536
 REQUEST_KEYS = {"v", "seq", "row", "op"}
 

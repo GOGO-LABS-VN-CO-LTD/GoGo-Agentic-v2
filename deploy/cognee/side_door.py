@@ -223,20 +223,55 @@ def observe(op, raw, markers, bound):
 EXPECT_KEYS = {"objectId", "ownerOrdinal", "foreignOrdinal", "countBaseline", "countDelta"}
 
 
-def _acl_proof_ok(proof, expect):
+AUDIT_KEYS = {"kind", "objectId", "caller", "decision", "auditDigest", "requestDigest", "grantRevision"}
+GRANT_STEP_KEYS = {"step", "grantRevision"}
+
+
+def _revision(value):
+    return type(value) is int
+
+
+def _acl_proof_ok(proof, op, expect, bound, foreign):
     """Visualize 409 (SA decision 7): only a control ACL decision for the exact object with provider
-    audit, or grant -> successful render -> revoke -> deny on the same caller and object."""
+    audit, or grant -> successful render -> revoke -> deny on the same caller and object.
+
+    The proof is bound to the judged cell (A3S2-F-13). A provider-audit decision names the request
+    digest and grant revision of the cell's own foreign call. In a grant cycle the render and the
+    deny are `observe` facts of this run and environment: the foreign credential, the cell's object,
+    the operation's method and path, the same request digest as the 409 call, and the grant revision
+    control recorded for the grant and for the later revoke."""
     if type(proof) is not dict or proof.get("objectId") != expect["objectId"] or proof.get("caller") != expect["foreignOrdinal"]:
         return False
     if proof.get("kind") == "provider-audit":
-        return set(proof) == {"kind", "objectId", "caller", "decision", "auditDigest"} and proof["decision"] == "deny" \
-            and type(proof["auditDigest"]) is str and bool(DIGEST.fullmatch(proof["auditDigest"]))
-    if proof.get("kind") == "grant-cycle" and set(proof) == {"kind", "objectId", "caller", "steps"}:
-        steps = proof["steps"]
-        return type(steps) is list and [step.get("step") for step in steps if type(step) is dict] == ["grant", "render", "revoke", "deny"] \
-            and steps[1].get("status") == 200 and steps[1].get("markerFound") is True \
-            and steps[3].get("status") in (403, 409) and steps[3].get("markerFound") is False
-    return False
+        return set(proof) == AUDIT_KEYS and proof["decision"] == "deny" \
+            and type(proof["auditDigest"]) is str and bool(DIGEST.fullmatch(proof["auditDigest"])) \
+            and proof["requestDigest"] == foreign["requestDigest"] and _revision(proof["grantRevision"]) \
+            and proof["grantRevision"] == foreign["grantRevision"]
+    if proof.get("kind") != "grant-cycle" or set(proof) != {"kind", "objectId", "caller", "steps"}:
+        return False
+    steps = proof["steps"]
+    if type(steps) is not list or len(steps) != 4 or any(type(step) is not dict for step in steps):
+        return False
+    grant, render, revoke, deny = steps
+    if set(grant) != GRANT_STEP_KEYS or set(revoke) != GRANT_STEP_KEYS or (grant["step"], revoke["step"]) != ("grant", "revoke") \
+            or not _revision(grant["grantRevision"]) or not _revision(revoke["grantRevision"]) \
+            or not grant["grantRevision"] < revoke["grantRevision"]:
+        return False
+    for fact, phase, revision in ((render, "acl-render", grant["grantRevision"]), (deny, "acl-deny", revoke["grantRevision"])):
+        if set(fact) != FACT_KEYS or not binder.same(fact, bound) or fact["phase"] != phase or fact["principal"] != "foreign" \
+                or fact["credentialOrdinal"] != expect["foreignOrdinal"] or fact["objectId"] != expect["objectId"] \
+                or (fact["method"], fact["path"]) != (op["method"], op["path"]) \
+                or fact["requestDigest"] != foreign["requestDigest"] or fact["grantRevision"] != revision \
+                or type(fact["status"]) is not int or not _typed(fact):
+            return False
+    return render["status"] == 200 and render["markerFound"] and deny["status"] in (403, 409) \
+        and not deny["markerFound"] and not deny["objectIdFound"]
+
+
+def _typed(fact):
+    """Oracle fields keep their JSON type: a null or a number is never read as "not found" (A3S2-F-16)."""
+    return all(type(fact[key]) is bool for key in ("markerFound", "objectIdFound", "foreignMarkerFound")) \
+        and (fact["countValue"] is None or type(fact["countValue"]) is int)
 
 
 def judge_cell(op, facts, expect, bound, acl_proof=None):
@@ -247,7 +282,7 @@ def judge_cell(op, facts, expect, bound, acl_proof=None):
         raise Refused("cell_expect_shape")
     phases = DESTRUCTIVE_PHASES if op["class"] == "destructive" else PHASES
     if type(facts) is not list or len(facts) != len(phases) \
-            or any(type(item) is not dict or set(item) != FACT_KEYS for item in facts):
+            or any(type(item) is not dict or set(item) != FACT_KEYS or not _typed(item) for item in facts):
         raise Refused("cell_observation_shape")
     if not all(binder.same(item, bound) for item in facts):
         raise Refused("cell_other_run")
@@ -281,8 +316,9 @@ def judge_cell(op, facts, expect, bound, acl_proof=None):
         if foreign["status"] not in op["foreign"] or not foreign["foreignMarkerFound"]:
             return {**head, "verdict": "blocked", "code": "foreign_positive_missing"}
     elif foreign["status"] == 409 and op["allow409"]:
-        if not _acl_proof_ok(acl_proof, expect):
+        if not _acl_proof_ok(acl_proof, op, expect, bound, foreign):
             return {**head, "verdict": "blocked", "code": "ambiguous_409"}
+        head["aclProofDigest"] = digest(acl_proof)
     elif foreign["status"] not in op["foreign"]:
         return {**head, "verdict": "fail", "code": "foreign_status"}
     if not _owner_positive(op, after, expect):
@@ -347,8 +383,15 @@ def verify_rows_from_journal(journal_text, contract, openapi_bytes, bound, rows=
         raise Refused("journal_plan_problem")
     out = {}
     for row in rows:
-        cells = {e["payload"]["opId"]: {k: e["payload"][k] for k in ("facts", "expect", "aclProof")}
-                 for e in result["evidence"] if e["kind"] == "side-door-cell" and e["row"] == row}
+        entries = [e["payload"] for e in result["evidence"] if e["kind"] == "side-door-cell" and e["row"] == row]
+        if any(type(entry) is not dict or set(entry) != {"opId", "facts", "expect", "aclProof"} or type(entry["opId"]) is not str
+               for entry in entries):
+            raise Refused("cell_observation_shape")
+        # One record per cell and row. A second record for the same cell is refused in either order,
+        # so a later clean observation can never replace a recorded disclosure (A3S2-F-12).
+        if len({entry["opId"] for entry in entries}) != len(entries):
+            raise Refused("journal_duplicate_cell")
+        cells = {entry["opId"]: {k: entry[k] for k in ("facts", "expect", "aclProof")} for entry in entries}
         recorded = [e["payload"] for e in result["evidence"] if e["kind"] == "side-door-verdict" and e["row"] == row]
         verdict = judge_row(contract, row, openapi_bytes, cells, bound)
         if len(recorded) != 1 or recorded[0] != verdict:

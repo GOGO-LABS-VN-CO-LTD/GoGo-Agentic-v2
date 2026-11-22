@@ -163,14 +163,15 @@ Trusted policy in `contract-policy.json` selects the evidence contract before di
     - A count reads one named field and must equal the baseline plus the seeded delta.
     - A destructive cell needs the owner's operation and its effect.
     - Observed disclosure is FAIL even when the cell is unresolved.
-    - A visualize `409` counts only with a provider-audit decision or a grant, render, revoke, deny cycle on the same caller and object.
-  - `judge_row` takes the served bytes, so a row cannot pass without the exact served set. `verify_rows_from_journal` recomputes both rows from the journal and refuses a recorded verdict that differs.
+    - A visualize `409` counts only with a provider-audit decision or a grant, render, revoke, deny cycle on the same caller and object. The audit decision names the request digest and grant revision of the judged call. The render and the deny are `observe` facts with the same binding, credential, object, route and request digest.
+    - Oracle fields keep their JSON type; a null is never read as "not found".
+  - `judge_row` takes the served bytes, so a row cannot pass without the exact served set. `verify_rows_from_journal` recomputes both rows from the journal and refuses a recorded verdict that differs. It also refuses a second record for the same cell and row, so a retry cannot replace a recorded disclosure.
   - `enumerate_served` lists method, required parameters and body for the re-probe once the bytes are captured.
 - **BR-16** (`jwt_fixture.py`, `jwt-strategy-pin.json`; Owner D-3).
   - Only `exp` changes. Every other claim must be identical in JSON type and value.
   - The audience comes from the pinned strategy record. It is `audience-unpinned` until the capture run, so the fixture refuses.
   - The password fingerprint is HMAC-SHA256 of the principal's current stored hash.
-  - The four surfaces are distinct real requests. The revoke check needs a still-valid token, a grant→read→revoke→deny order and zero data. `verify_from_journal` recomputes the verdict.
+  - The four surfaces are distinct real requests. The revoke check needs a still-valid token, a grant→read→revoke→deny order and zero data, on the method, route and object of one of the compared surfaces. `verify_from_journal` recomputes the verdict.
 - **Trusted executors** (`s2_executors.py`).
   - Executors for `jwt-fixture` and `probe` exist but stay dormant: `build_v2_executors` refuses unless policy selects `a3-rev2`.
   - The run key can only be generated, never injected.
@@ -182,6 +183,8 @@ Trusted policy in `contract-policy.json` selects the evidence contract before di
   - Each edge is a source→target pair.
   - Absence counts only from a successful, schema-valid response. Exposure is judged by the verified ref and the real edge, not by a substring match.
   - Probe records are refused if the journal shows any plan problem. Each probe needs its own event ID, and the delete event must fall between the two probes.
+  - Control journals the delete event (`br18-delete`) and each fact extraction (`br18-facts`: phase and facts digest) inside the BR-18 row window. `validate_section` requires the chain order probe before < delete < probe after and facts before < delete < facts after, and that the section carries exactly the journaled delete and facts.
+  - Control must write the `br18-delete` record from a delete it performed or witnessed itself. That producer is wired with the BR-18 candidate case in S3.
   - `partition-probe.json` carries the `br18` section, which `validate_section` recomputes.
 - **Tests.** `a3s2_test.py` runs offline in `npm run check`, with one test for each refusal and verdict code. No assertion prints a token.
 

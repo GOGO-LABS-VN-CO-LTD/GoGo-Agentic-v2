@@ -88,6 +88,22 @@ def judge(op, observed, proof=None, expect=EXPECT):
     return side["judge_cell"](op, observed, expect, BOUND, proof)
 
 
+def audit_proof(observed):
+    return {"kind": "provider-audit", "objectId": MARKERS["objectId"], "caller": 2, "decision": "deny", "auditDigest": "d" * 64,
+            "requestDigest": observed[1]["requestDigest"], "grantRevision": observed[1]["grantRevision"]}
+
+
+def acl_cycle(op, render=None, deny=None, render_status=200, render_body=OWNER_BODY, deny_body='{"detail":"conflict"}',
+              revoke_revision=9, query=None):
+    """grant (revision 8) -> foreign render -> revoke (revision 9) -> foreign deny, as observed facts."""
+    change = {} if query is None else {"query": query}
+    seen = side["observe"](op, raw(op, "acl-render", "foreign", render_status, render_body, grantRevision=8, **change), MARKERS, BOUND)
+    denied = side["observe"](op, raw(op, "acl-deny", "foreign", 409, deny_body, grantRevision=9, **change), MARKERS, BOUND)
+    return {"kind": "grant-cycle", "objectId": MARKERS["objectId"], "caller": 2,
+            "steps": [{"step": "grant", "grantRevision": 8}, {**seen, **(render or {})},
+                      {"step": "revoke", "grantRevision": revoke_revision}, {**denied, **(deny or {})}]}
+
+
 def complete_contract():
     value = contract()
     value["inventory"], value["unenumerated"] = "complete", []
@@ -207,17 +223,59 @@ class SideDoorContract(unittest.TestCase):
         op = op_of("SD-06")
         observed = facts(op, 409, '{"detail":"conflict"}')
         self.assertEqual(judge(op, observed)["code"], "ambiguous_409")
-        audit = {"kind": "provider-audit", "objectId": MARKERS["objectId"], "caller": 2, "decision": "deny", "auditDigest": "d" * 64}
-        self.assertEqual(judge(op, observed, audit)["verdict"], "pass")
-        cycle = {"kind": "grant-cycle", "objectId": MARKERS["objectId"], "caller": 2, "steps": [
-            {"step": "grant"}, {"step": "render", "status": 200, "markerFound": True}, {"step": "revoke"},
-            {"step": "deny", "status": 409, "markerFound": False}]}
+        audit = audit_proof(observed)
+        passed = judge(op, observed, audit)
+        self.assertEqual((passed["verdict"], passed["aclProofDigest"]), ("pass", side["digest"](audit)))
+        cycle = acl_cycle(op)
         self.assertEqual(judge(op, observed, cycle)["verdict"], "pass")
         self.assertEqual(judge(op, observed, {**audit, "objectId": "other"})["code"], "ambiguous_409")
-        render_error = copy.deepcopy(cycle)
-        render_error["steps"][1]["status"] = 500
+        render_error = acl_cycle(op, render_status=500)
         self.assertEqual(judge(op, observed, render_error)["code"], "ambiguous_409")
         self.assertEqual(judge(op_of("SD-01"), facts(op_of("SD-01"), 409, "{}"))["code"], "foreign_status")
+
+    def test_f13_a_409_proof_must_be_bound_observed_facts_of_this_cell(self):
+        op = op_of("SD-06")
+        observed = facts(op, 409, '{"detail":"conflict"}')
+        # The round-1 shape: self-declared steps and an audit digest bound to nothing.
+        declared = {"kind": "grant-cycle", "objectId": MARKERS["objectId"], "caller": 2, "steps": [
+            {"step": "grant"}, {"step": "render", "status": 200, "markerFound": True}, {"step": "revoke"},
+            {"step": "deny", "status": 409, "markerFound": False}]}
+        self.assertEqual(judge(op, observed, declared)["code"], "ambiguous_409")
+        unbound_audit = {"kind": "provider-audit", "objectId": MARKERS["objectId"], "caller": 2, "decision": "deny",
+                         "auditDigest": "d" * 64}
+        self.assertEqual(judge(op, observed, unbound_audit)["code"], "ambiguous_409")
+        self.assertEqual(judge(op, observed, {**audit_proof(observed), "requestDigest": "f" * 64})["code"], "ambiguous_409")
+        self.assertEqual(judge(op, observed, {**audit_proof(observed), "grantRevision": 8})["code"], "ambiguous_409")
+        other = op_of("SD-15")
+        cases = {"other request": acl_cycle(op, query={"dataset_id": "another-object"}),
+                 "owner credential": acl_cycle(op, render={"credentialOrdinal": 1}),
+                 "other object": acl_cycle(op, deny={"objectId": "another-object"}),
+                 "other route": acl_cycle(op, render={"path": other["path"]}),
+                 "other environment": acl_cycle(op, deny={"environment": {**ENV, "host": "elsewhere"}}),
+                 "render before the grant": acl_cycle(op, render={"grantRevision": 7}),
+                 "revoke not after grant": acl_cycle(op, revoke_revision=8, deny={"grantRevision": 8}),
+                 "deny still discloses": acl_cycle(op, deny_body=OWNER_BODY),
+                 "render without marker": acl_cycle(op, render_body="{}"),
+                 "untyped oracle": acl_cycle(op, deny={"markerFound": None})}
+        for name, proof in cases.items():
+            with self.subTest(name):
+                self.assertEqual(judge(op, observed, proof)["code"], "ambiguous_409")
+
+    def test_f16_oracle_fields_keep_their_type(self):
+        op = op_of()
+        for key, value in (("markerFound", None), ("objectIdFound", 0), ("foreignMarkerFound", "no"), ("countValue", "3")):
+            with self.subTest(key):
+                untyped = facts(op)
+                untyped[1][key] = value
+                self.assertEqual(produced(judge, op, untyped), "cell_observation_shape")
+        self.assertEqual(judge(op, facts(op))["verdict"], "pass")
+
+    def test_f12_a_second_record_for_one_cell_is_refused_in_either_order(self):
+        for order in ("leak-first", "leak-last"):
+            with self.subTest(order):
+                self.assertEqual(produced(side["verify_rows_from_journal"], _row_journal(duplicate=order), *_row_journal_args()),
+                                 "journal_duplicate_cell")
+        self.assertEqual(side["verify_rows_from_journal"](_row_journal(), *_row_journal_args())["BR-15"]["verdict"], "pass")
 
     def test_cell_order_binding_and_readback(self):
         op = op_of()
@@ -438,6 +496,19 @@ class JwtObservations(unittest.TestCase):
         self.assertEqual(produced(jwt["judge_observations"], comparisons(), unordered, BOUND), "br16_revocation_order")
         leaky = revocation(revoked={"hits": 2})
         self.assertEqual(jwt["judge_observations"](comparisons(), leaky, BOUND)["code"], "br16_revoked_token_reads")
+
+    def test_f14_the_revocation_names_a_compared_surface_and_object_with_typed_fields(self):
+        for name, change in (("route", {"route": "/health"}), ("method", {"method": None}), ("object", {"objectId": "other"}),
+                             ("object type", {"objectId": None}), ("uncompared method", {"method": "DELETE"})):
+            with self.subTest(name):
+                self.assertEqual(produced(jwt["judge_observations"], comparisons(), revocation(**change), BOUND),
+                                 "br16_revocation_surface")
+        for name, change in (("status", {"revoked": {"status": "403"}}), ("marker", {"revoked": {"markerFound": 0}})):
+            with self.subTest(name):
+                self.assertEqual(produced(jwt["judge_observations"], comparisons(), revocation(**change), BOUND),
+                                 "br16_revocation_shape")
+        search = revocation(method="POST", route="/api/v1/search")
+        self.assertEqual(jwt["judge_observations"](comparisons(), search, BOUND)["verdict"], "pass")
 
     def test_expired_twin_reading_data_fails_and_missing_live_positive_blocks(self):
         leak = surface("side-door", expired=(200, True, 1))
@@ -694,7 +765,16 @@ def raw_views():
         "aReadsB": {"status": 403, "body": "{}"}, "refs": dict(REFS)}
 
 
-def probe_journal(starts=((1000, 2000), (5000, 6000)), outside=False):
+def probe_journal(starts=((1000, 2000), (5000, 6000)), outside=False, events=("before", "delete", "after"), late=(),
+                  delete=None, observed=None):
+    """`events` are journaled between the two probes and `late` after the second one."""
+    observed = observed or br18["extract_facts"](manifest(), raw_views(), BOUND)
+
+    def mark(channel, name):
+        if name == "delete":
+            channel.record("br18-delete", "BR-18", delete or DELETE)
+        else:
+            channel.record("br18-facts", "BR-18", {"phase": name, "factsDigest": br18["phase_digest"](observed, name)})
     temp = Path(tempfile.mkdtemp())
     (temp / "acks").mkdir()
     ticks = iter([500, starts[0][0], starts[0][1], starts[1][0], starts[1][1], 7000])
@@ -702,12 +782,16 @@ def probe_journal(starts=((1000, 2000), (5000, 6000)), outside=False):
                            temp / "j", temp / "acks", clock=lambda: next(ticks))
     channel.open_row("BR-18")
     channel.handle(json.dumps({"v": 1, "seq": 1, "row": "BR-18", "op": "probe"}).encode())
+    for name in events:
+        mark(channel, name)
     if outside:
         channel.close_row("BR-18")
         channel.active = "BR-18"  # an op the row window does not cover, as a tampered control would leave
     channel.handle(json.dumps({"v": 1, "seq": 2, "row": "BR-18", "op": "probe"}).encode())
     channel.active = None if outside else channel.active
     if not outside:
+        for name in late:
+            mark(channel, name)
         channel.close_row("BR-18")
     channel.seal()
     text = (temp / "j").read_text()
@@ -766,6 +850,29 @@ class Br18(unittest.TestCase):
         same = probes()
         same[1]["eventId"] = "ev-1"
         self.assertEqual(produced(verdict_for, records=same), "br18_probe_binding")
+
+    def test_f15_the_delete_and_both_fact_extractions_are_journal_records_in_order(self):
+        observed = br18["extract_facts"](manifest(), raw_views(), BOUND)
+
+        def section_code(journal, delete=DELETE, facts=observed):
+            verdict = br18["judge_facts"](manifest(), facts, br18["validate_probes"](probes(), manifest(), journal, BOUND),
+                                          delete, FATE, BOUND)
+            section = {"probes": probes(), "delete": delete, "facts": facts, "entityFate": FATE, "verdict": verdict}
+            return produced(br18["validate_section"], section, manifest(), journal, BOUND)
+        self.assertEqual(section_code(probe_journal()), "pass")
+        # A delete event that exists only in the section, or differs from the journaled one.
+        self.assertEqual(section_code(probe_journal(events=("before", "after"))), "br18_delete_not_journaled")
+        self.assertEqual(section_code(probe_journal(), delete={**DELETE, "atNs": 3100}), "br18_delete_not_journaled")
+        self.assertEqual(section_code(probe_journal(events=("before", "delete", "delete", "after"))), "br18_delete_not_journaled")
+        # The section's clock value says "between"; the journal order says otherwise.
+        self.assertEqual(section_code(probe_journal(events=("before",), late=("delete", "after"))), "br18_event_order")
+        self.assertEqual(section_code(probe_journal(events=("delete", "before", "after"))), "br18_event_order")
+        # Facts that are not the ones control journaled when it extracted them.
+        swapped = raw_views()
+        swapped["aReadsB"] = {"status": 404, "body": "{}"}
+        other = br18["extract_facts"](manifest(), swapped, BOUND)
+        self.assertEqual(section_code(probe_journal(), facts=other), "br18_facts_not_journaled")
+        self.assertEqual(section_code(probe_journal(events=("delete", "after"))), "br18_facts_not_journaled")
 
     def test_store_change_survival_deletion_control_and_direct_read(self):
         self.assertEqual(verdict_for(records=probes("c" * 64))["code"], "b_store_changed")
@@ -983,6 +1090,8 @@ CASES = {
     ("side_door", "side_door_cell_unresolved"): lambda: row_with(lambda v, c: c.pop("SD-01")),
     ("side_door", "journal_verdict_mismatch"): lambda: produced(side["verify_rows_from_journal"], _row_journal(tamper=True),
                                                                 *_row_journal_args()),
+    ("side_door", "journal_duplicate_cell"): lambda: produced(side["verify_rows_from_journal"], _row_journal(duplicate="leak-first"),
+                                                              *_row_journal_args()),
     ("side_door", "journal_plan_problem"): lambda: produced(side["verify_rows_from_journal"], _row_journal(problem=True),
                                                             *_row_journal_args()),
     # jwt_fixture.py
@@ -1021,6 +1130,7 @@ CASES = {
     ("jwt_fixture", "br16_revocation_shape"): lambda: br16_case(revoke={k: v for k, v in revocation().items() if k != "granted"}),
     ("jwt_fixture", "br16_revocation_order"): lambda: br16_case(revoke=revocation(revokedAt=NOW + 40)),
     ("jwt_fixture", "br16_revocation_token"): lambda: br16_case(revoke=revocation(tokenExp=NOW + 30)),
+    ("jwt_fixture", "br16_revocation_surface"): lambda: br16_case(revoke=revocation(route="/health")),
     ("jwt_fixture", "br16_revoke_positive_missing"): lambda: br16_case(revoke=revocation(granted={"markerFound": False})),
     ("jwt_fixture", "br16_revoked_token_reads"): lambda: br16_case(revoke=revocation(revoked={"status": 200, "markerFound": True})),
     ("jwt_fixture", "journal_evidence_missing"): lambda: produced(jwt["verify_from_journal"], _br16_journal(observations=False), BOUND),
@@ -1074,6 +1184,10 @@ CASES = {
     ("br18", "br18_entity_fate"): lambda: judge18_case(fate={**FATE, "evidence": "nope"}),
     ("br18", "br18_section_shape"): lambda: produced(br18["validate_section"], {}, manifest(), probe_journal(), BOUND),
     ("br18", "br18_verdict_mismatch"): lambda: _section_case(),
+    ("br18", "br18_delete_not_journaled"): lambda: _section_case(journal=probe_journal(events=("before", "after")), tamper=False),
+    ("br18", "br18_facts_not_journaled"): lambda: _section_case(journal=probe_journal(events=("delete", "after")), tamper=False),
+    ("br18", "br18_event_order"): lambda: _section_case(journal=probe_journal(events=("before",), late=("delete", "after")),
+                                                        tamper=False),
 }
 
 
@@ -1096,16 +1210,23 @@ def _row_journal_args():
     return value, served_doc(value), BOUND
 
 
-def _row_journal(tamper=False, problem=False):
+def _row_journal(tamper=False, problem=False, duplicate=None):
     value, raw_bytes, _ = _row_journal_args()
     cells = passing_cells(value)
+    first = value["operations"][0]
+    leak = {"opId": first["id"], "facts": facts(first, 200, f'{{"nodes":["{MARKERS["marker"]}"]}}'), "expect": EXPECT,
+            "aclProof": None}
     temp = Path(tempfile.mkdtemp())
     (temp / "acks").mkdir()
     channel = cops.Channel(RUN, SHA, {}, temp / "j", temp / "acks")
     for row in ("BR-15", "BR-26"):
         channel.open_row(row)
+        if duplicate == "leak-first":
+            channel.record("side-door-cell", row, leak)
         for op_id, cell in cells.items():
             channel.record("side-door-cell", row, {"opId": op_id, **cell})
+        if duplicate == "leak-last":
+            channel.record("side-door-cell", row, leak)
         verdict = side["judge_row"](value, row, raw_bytes, cells, BOUND)
         channel.record("side-door-verdict", row, {**verdict, "verdict": "fail"} if tamper else verdict)
         channel.close_row(row)
@@ -1136,11 +1257,12 @@ def _br16_journal(tamper=False, problem=False, observations=True):
     return text
 
 
-def _section_case():
-    journal = probe_journal()
+def _section_case(journal=None, tamper=True):
+    journal = journal or probe_journal()
     observed = br18["extract_facts"](manifest(), raw_views(), BOUND)
     verdict = verdict_for(journal=journal)
-    section = {"probes": probes(), "delete": DELETE, "facts": observed, "entityFate": FATE, "verdict": {**verdict, "verdict": "fail"}}
+    section = {"probes": probes(), "delete": DELETE, "facts": observed, "entityFate": FATE,
+               "verdict": {**verdict, "verdict": "fail"} if tamper else verdict}
     return produced(br18["validate_section"], section, manifest(), journal, BOUND)
 
 

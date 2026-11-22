@@ -201,7 +201,8 @@ def _side_door_routes():
 def judge_observations(comparisons, revocation, bound):
     """BR-16 body oracle. Each surface compares the twins on its own real request: live reads the
     owner marker, expired gets 401 with zero data and hits. Independently, one still-valid token
-    reads while granted and is denied right after revoke, on the same route and object, in order."""
+    reads while granted and is denied right after revoke, in order, on the method, route and object
+    of one of the compared surfaces."""
     bound = binder.binding(bound["runId"], bound["candidateSha"], bound["environment"])
     if type(comparisons) is not list or sorted(item.get("surface") for item in comparisons if type(item) is dict) != sorted(SURFACES):
         raise Refused("br16_surfaces")
@@ -237,6 +238,13 @@ def judge_observations(comparisons, revocation, bound):
     if not binder.same(revocation, bound):
         raise Refused("br16_other_run")
     granted, revoked = revocation["granted"], revocation["revoked"]
+    if any(type(read["status"]) is not int or type(read["markerFound"]) is not bool for read in (granted, revoked)):
+        raise Refused("br16_revocation_shape")
+    # The revoke is judged on one of the compared protected requests and its object (A3S2-F-14).
+    compared = {(item["method"], item["route"], item["objectId"]) for item in comparisons}
+    if any(type(revocation[key]) is not str or not revocation[key] for key in ("method", "route", "objectId")) \
+            or (revocation["method"], revocation["route"], revocation["objectId"]) not in compared:
+        raise Refused("br16_revocation_surface")
     times = [revocation["grantedAt"], granted["at"], revocation["revokedAt"], revoked["at"]]
     if not all(type(t) in (int, float) for t in times) or times != sorted(times) or len(set(times)) != 4:
         raise Refused("br16_revocation_order")

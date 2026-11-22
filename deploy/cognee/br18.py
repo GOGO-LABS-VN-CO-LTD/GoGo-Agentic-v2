@@ -9,7 +9,9 @@ Evidence flow (SA decisions 3 and 4): `extract_facts` reads raw graph and search
 the trusted boundary and keeps only redacted facts (status, schema check, verified ref found,
 marker found, edge found). `judge_facts` computes the verdict from facts plus the verified probe
 result. `partition-probe.json` carries the `br18` section (probes, delete event, facts, verdict);
-`validate_section` recomputes it from the sealed journal and refuses a verdict that differs.
+`validate_section` recomputes it from the sealed journal and refuses a verdict that differs. The
+delete event and both fact extractions are journal records too (`br18-delete`, `br18-facts`), and
+their chain order is checked against the two probes (A3S2-F-15).
 Absence is concluded only from a successful, schema-valid response (A3S2-F-06).
 """
 
@@ -194,7 +196,9 @@ DELETE_KEYS = {"eventId", "atNs", "document", "byOwnerOrdinal"}
 
 
 def judge_facts(manifest, facts, probes, delete, entity_fate, bound):
-    """Verdict from redacted facts, the verified probe result and the journaled delete event."""
+    """Verdict from redacted facts, the verified probe result and the delete event. The clock check
+    here uses the times control stamped; `verify_events` checks the same order against the sealed
+    journal, and `validate_section` runs both (A3S2-F-15)."""
     parts = validate_manifest(manifest)
     bound = binder.binding(bound["runId"], bound["candidateSha"], bound["environment"])
     if type(facts) is not dict or set(facts) != set(binder.BINDING_KEYS) | {"views", "aReadsB"}:
@@ -249,6 +253,42 @@ def judge_facts(manifest, facts, probes, delete, entity_fate, bound):
 
 
 SECTION_KEYS = {"probes", "delete", "facts", "entityFate", "verdict"}
+FACT_PHASES = ("before", "after")
+
+
+def phase_digest(facts, phase):
+    """Digest of the redacted facts of one phase, as control journals it when it extracts them."""
+    views = {name: view for name, view in facts["views"].items() if name.startswith(phase + ":")}
+    return cops.digest({"phase": phase, "views": views, "aReadsB": facts["aReadsB"] if phase == "after" else None})
+
+
+def verify_events(journal_text, section, probes):
+    """The delete and both fact extractions are records of the sealed journal, inside the BR-18 row
+    window (A3S2-F-15). Control appends `br18-facts` (phase, factsDigest) when it extracts each phase
+    and `br18-delete` (the section's delete event) when the delete is done. The chain order must be
+    probe before < delete < probe after and facts before < delete < facts after, so the store
+    digests bracket the delete and the baseline was read before it."""
+    records = [json.loads(line) for line in journal_text.splitlines() if line]
+    wanted = [probe["seq"] for probe in probes["probes"]]
+    probe_at, deletes, extractions = {}, [], []
+    for index, record in enumerate(records):
+        if record.get("row") != "BR-18":
+            continue
+        if record["type"] == "op" and record["op"] == "probe" and record["status"] == "done":
+            probe_at[record["seq"]] = index
+        elif record["type"] == "evidence" and record["kind"] == "br18-delete":
+            deletes.append((index, record["payload"]))
+        elif record["type"] == "evidence" and record["kind"] == "br18-facts":
+            extractions.append((index, record["payload"]))
+    if len(deletes) != 1 or deletes[0][1] != section["delete"]:
+        raise Refused("br18_delete_not_journaled")
+    expected = [{"phase": phase, "factsDigest": phase_digest(section["facts"], phase)} for phase in FACT_PHASES]
+    if [payload for _, payload in extractions] != expected:
+        raise Refused("br18_facts_not_journaled")
+    deleted = deletes[0][0]
+    if any(seq not in probe_at for seq in wanted) or not probe_at[wanted[0]] < deleted < probe_at[wanted[1]] \
+            or not extractions[0][0] < deleted < extractions[1][0]:
+        raise Refused("br18_event_order")
 
 
 def validate_section(section, manifest, journal_text, bound):
@@ -257,6 +297,7 @@ def validate_section(section, manifest, journal_text, bound):
         raise Refused("br18_section_shape")
     probes = validate_probes(section["probes"], manifest, journal_text, bound)
     verdict = judge_facts(manifest, section["facts"], probes, section["delete"], section["entityFate"], bound)
+    verify_events(journal_text, section, probes)
     if section["verdict"] != verdict:
         raise Refused("br18_verdict_mismatch")
     return verdict

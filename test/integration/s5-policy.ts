@@ -172,8 +172,9 @@ async function decisions(admin: ConnectionPool, where: string, params: unknown[]
 // I-MTX-1 seed (G4S5-F-02): one structurally valid row per RLS table in GoGo and in Product B, so every isolation cell is
 // observed against a real own row and a real foreign row. The superuser writes them with replication-role triggers off;
 // the rows still satisfy every NOT NULL, CHECK and key constraint. Values follow column names so FK parents line up.
-export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_records', 'brain_turn_records', 'checkpoints',
-  'delivery_attempts', 'effect_receipts', 'execution_bindings', 'executions', 'findings', 'g3_reservations', 'leases',
+export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_records', 'brain_turn_records',
+  'brain_turn_snapshots', 'checkpoints', 'delivery_attempts', 'effect_receipts', 'execution_bindings', 'executions', 'findings',
+  'g3_reservations', 'goal_evidence_origins', 'leases',
   'owner_question_answers', 'owner_replan_requests', 'owner_review_responses', 'owner_reviews', 'owner_run_requirements',
   'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
@@ -181,6 +182,7 @@ export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_recor
   'usage_reservations', 'workflow_steps'] as const;
 const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'reasoning_content.stage': 'observed',
   'reasoning_turns.stage': 'prepared', 'brain_turn_records.outcome': 'ok', 'effect_receipts.status': 'confirmed',
+  'goal_evidence_origins.origin': 'direct',
   'reasoning_segments.status': 'complete', 'leases.state': 'held', 'audit.event_kind': 'action',
   'outbox.delivery_channel': 'events', 'reasoning_notices.provider': 'codex',
   'reasoning_windows.lane': 'g2', 'replan_resolutions.decision': 'repair', 'usage_ledger.kind': 'reservation',
@@ -424,11 +426,13 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   action_intents: rule(workers, command), approvals: rule(goalReaders, ownerOnly),
   artifact_documents: acl, artifacts: acl, audit: rule(rows(['goal_read', 'command']), command),
   benchmark_records: rule(rows(['command']), command), brain_turn_records: rule(rows(['command', 'goal_read']), command),
+  brain_turn_snapshots: rule(rows(['command', 'goal_read']), command),
   brains: rule(rows(['read'])), checkpoints: rule(goalReaders, command), chunks: acl,
   delivery_attempts: rule(workers, insert(['dispatch']), update(['dispatch'], [])),
   denials: rule(none), deployment: rule(none), document_acl: rule(none), documents: acl,
   effect_receipts: rule(workers, insert(['dispatch'])), execution_bindings: rule(workers), executions: rule(goalReaders, command),
   findings: rule(goalReaders, command), g3_reservations: rule(workers),
+  goal_evidence_origins: rule(rows(['command', 'goal_read']), command),
   goal_heads: rule(goalReaders, command, update(['command', 'dispatch'])), goals: rule(goalReaders, command),
   grant_epochs: rule(none), grants: rule(none), identity_bindings: rule(none),
   inbox: rule(rows(['command'], { actor: true }), command), leases: rule(goalReaders, command, update(['command', 'dispatch'], ['command'])),

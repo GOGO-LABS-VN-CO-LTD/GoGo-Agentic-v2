@@ -289,7 +289,7 @@ const migrationsThroughS2 = ['0001_identity.sql', '0002_brain.sql', '0003_contro
   '0024_critique_attest.sql', '0025_critique_attest_binding.sql', '0026_policy.sql'] as const;
 const migrationsThroughS3 = [...migrationsThroughS2, '0028_policy_facts.sql'] as const;
 export const migrations = [...migrationsThroughS3, '0029_command_policy.sql', '0030_notice_openrouter.sql',
-  '0031_brain_turn_records.sql'] as const;
+  '0031_brain_turn_records.sql', '0032_brain_snapshots.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;

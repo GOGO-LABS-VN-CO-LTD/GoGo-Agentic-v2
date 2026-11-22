@@ -30,8 +30,8 @@ void test('G3 migrations follow the launcher and Goal recovery migrations', asyn
 });
 
 void test('V2-014 preserves the S2 recovery cut when registering S3', async () => {
-  assert.deepEqual(migrations.slice(-5), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
-    '0030_notice_openrouter.sql', '0031_brain_turn_records.sql']);
+  assert.deepEqual(migrations.slice(-6), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
+    '0030_notice_openrouter.sql', '0031_brain_turn_records.sql', '0032_brain_snapshots.sql']);
   assert.deepEqual(recovery014Migrations, [...migrations.slice(0, migrations.indexOf('0026_policy.sql') + 1), '0027_policy_recovery.sql']);
   const recovery = await readFile(new URL('../../migrations/0027_policy_recovery.sql', import.meta.url), 'utf8');
   assert.equal(recovery.trim().split(';').filter(Boolean).length, 1);
@@ -42,7 +42,7 @@ void test('A3S10-F-05 recovery accepts only exact rehearsed prefixes and their c
   const rows = await Promise.all(migrations.map(async (name, index) => ({ ordinal: index + 1, name,
     digest: sha256(await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8')) })));
   for (const [name, length, approved] of [['S2', 25, true], ['S3', 26, true], ['0029', 27, false],
-    ['0031', 29, false], ['incomplete', 24, false], ['bad digest', 26, false]] as const) {
+    ['0031', 29, false], ['0032', 30, false], ['incomplete', 24, false], ['bad digest', 26, false]] as const) {
     await t.test(name, async () => {
       const history: { ordinal: number; name: string; digest: string }[] = rows.slice(0, length);
       if (name === 'bad digest') history[2] = { ...rows[2]!, digest: '0'.repeat(64) };

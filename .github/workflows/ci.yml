@@ -53,11 +53,11 @@ jobs:
   v2:
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.v2 != 'false') }}
-    # Owner 2026-11-21: V2 CI no longer uses the Mac mini runners; the job runs
-    # on Sengi like GoGo-CMS (a fresh Ubuntu 24.04 x64 VM per job, Docker
-    # available; labels sengi-basic-<vCPU>-ubuntu-2404). PROVISIONAL: timeout
-    # and forecast are replaced with per-SHA observations at G1.
-    runs-on: sengi-basic-4-ubuntu-2404
+    # Owner 2026-11-22: the job runs on Blacksmith like the integration shards
+    # (a fresh Ubuntu VM per job, Docker available), not Sengi and never the Mac
+    # mini (candidate code must not run on a self-hosted host). PROVISIONAL:
+    # timeout and forecast are replaced with per-SHA observations at G1.
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 20
     permissions:
       actions: read

@@ -35,7 +35,7 @@ Run `npm run advise:v1-deltas -- /path/to/GoGo-Agentic` at each group gate and b
 
 ## Runner and evidence
 
-When selected, `v2` checks out the exact event head and runs the root package in the pinned Linux `node:22.22.2` image on the Sengi runner `sengi-basic-4-ubuntu-2404`, as GoGo-CMS does (Owner 2026-11-21: V2 CI does not use the Mac mini runners). Installation needs registry access in CI. Checkout uses `contents: read` and the job uses `actions: read` for receipt lookup.
+When selected, `v2` checks out the exact event head and runs the root package in the pinned Linux `node:22.22.2` image on the Blacksmith runner `blacksmith-4vcpu-ubuntu-2604` (Owner 2026-11-22; earlier Sengi per Owner 2026-11-21; V2 CI never uses the Mac mini runners). Installation needs registry access in CI. Checkout uses `contents: read` and the job uses `actions: read` for receipt lookup.
 
 A concurrency key serializes runs for the same candidate SHA. After a completed successful verification step for that exact SHA, subsequent jobs log the original run ID and reuse its receipt. Preserve the verification run and record reuse, cancellation and retry outcomes. Where branch protection is unavailable, verify and record the exact-head job manually.
 

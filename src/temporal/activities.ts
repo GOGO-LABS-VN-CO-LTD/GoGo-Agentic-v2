@@ -28,7 +28,7 @@ const authorityErrors = new Set([
   'grant_unavailable', 'grant_invalid_or_expired', 'invalid_or_stale_scope', 'approval_grant_mismatch',
   'current_owner_approval_required', 'stale_plan_binding', 'stale_reasoning_grant_epoch', 'grant_subject_action_resource_mismatch',
   'workflow_approval_missing', 'workflow_admission_unavailable', 'workflow_recovery_required', 'stale_reasoning_claim',
-  'reasoning_outside_approved_plan', 'stale_reasoning_request', 'stale_reasoning_turn',
+  'reasoning_outside_approved_plan', 'stale_reasoning_request', 'stale_reasoning_turn', 'admission_worker_required',
 ]);
 const schemaErrors = new Set(['plan_unavailable', 'plan_digest_mismatch']);
 const invalidInputs = new Set([

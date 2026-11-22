@@ -2,22 +2,28 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { ArtifactEvidenceReader } from '../../src/context/artifacts.ts';
 import { registeredEvidence } from '../../src/context/collection.ts';
 import type { EvidenceBinding } from '../../src/context/collection.ts';
-import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { Document, MemoryRecord } from '../../src/contracts/expansion.ts';
-import { ConnectionBroker, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import type { IngressPolicy } from '../../src/persistence/ingress-policy.ts';
+import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
+import { postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
-import { epoch, gogo, organization, reviewer, worker } from '../contracts/fixtures.ts';
-import { bootstrap } from '../integration/pg-fixture.ts';
+import { authenticate, epoch, gogo, organization, owner, reviewer, worker } from '../contracts/fixtures.ts';
+import { bootstrap, fixtureDeployment, storeGrant } from '../integration/pg-fixture.ts';
 import type { Candidate } from '../../src/brain/adapter.ts';
 import type { RegisteredSource } from '../../src/brain/call.ts';
 import type { Fixtures } from './provider.ts';
 
 export const goal = { scope: gogo, goalId: 'brain-real-goal' };
-export const purpose = 'brain-real-read';
+export const purpose = 'reason';
 const scope = scopeKey(gogo);
 const registry = 'registry:5432/test';
 const head = { sequence: 0, hash: '0'.repeat(64) };
+
+function readGrant(brainId: string, principalId: string) {
+  return { grantId: brainId + ':' + principalId, revision: 1, revokeEpoch: 1 };
+}
 
 export class Registry {
   private readonly key = randomBytes(32);
@@ -25,7 +31,13 @@ export class Registry {
   private readonly reader = new ArtifactEvidenceReader(this.encryption.open.bind(this.encryption));
   private readonly admin = postgresPool('postgres://brain_fixture:disposable-registry-fixture@' + registry, 1);
   private readonly app = postgresPool('postgres://v2_app_fixture:v2-app-fixture@' + registry, 1);
-  readonly broker = new ConnectionBroker(this.app, { head: () => Promise.resolve(head) });
+  private readonly principals = new PrincipalBroker(this.app, { head: () => Promise.resolve(head) }, fixtureDeployment,
+    (credential: { externalId: string; sessionId: string }) => Promise.resolve({ ...credential, channel: 'worker' }));
+  readonly broker = this.principals.transactions;
+  readonly policy: IngressPolicy = {
+    gate: new PolicyGate(this.principals),
+    grant: (context, request) => Promise.resolve(readGrant(request.resource.resourceId, context.principal.subject.principalId)),
+  };
   private ready?: Promise<void>;
 
   private async prepare() {
@@ -35,12 +47,21 @@ export class Registry {
       for (const target of [organization, { ...organization, workspaceId: gogo.workspaceId }, gogo]) {
         await sql.query('INSERT INTO v2.scopes(root_kind,root_id,workspace,product) VALUES ($1,$2,$3,$4)', scopeParts(target));
       }
+      await sql.query(`INSERT INTO v2.memberships(scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
+        VALUES ($1,$2,$3,'owner',$4,ARRAY[$5]::v2.id[],ARRAY['read'])`, [scope, owner.principalId, owner.actorId, epoch, purpose]);
       for (const subject of [worker, reviewer]) {
         await sql.query(`INSERT INTO v2.memberships(scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
           VALUES ($1,$2,$3,'service',$4,ARRAY[$5]::v2.id[],ARRAY['read'])`,
         [scope, subject.principalId, subject.actorId, epoch, purpose]);
+        await sql.query(`INSERT INTO v2.identity_bindings(channel,external_digest,actor_id,scope_id,principal_id,epoch,active)
+          VALUES ('worker',$1,$2,$3,$4,$5,true)`, [sha256(subject.principalId), subject.actorId, scope, subject.principalId, epoch]);
       }
     }));
+  }
+
+  async identity(subject: typeof worker, sessionId: string) {
+    await (this.ready ??= this.prepare());
+    return this.principals.resolve({ externalId: subject.principalId, sessionId }, gogo);
   }
 
   async snapshot() {
@@ -63,6 +84,14 @@ export class Registry {
     return withConnection(this.admin, client => transaction(client, async sql => {
       await sql.query('INSERT INTO v2.brains (scope_id,brain_id,owner_id,key_id,body) VALUES ($1,$2,$3,$4,$5)',
         [...prefix, brain.ownerPrincipalId, brain.keyId, brain]);
+      for (const subject of [worker, reviewer]) {
+        await storeGrant(sql, {
+          version: 1, kind: 'direct', ...readGrant(brainId, subject.principalId), grantor: owner, grantee: subject, granteeScope: gogo,
+          capability: { version: 1, capabilityId: 'brain-real-read', action: 'read', purpose, exportAllowed: false,
+            resource: { kind: 'brain', scope: gogo, resourceId: brainId } },
+          policyVersion: fixtureDeployment.rolePolicy.policyId, issuedAt: at, expiresAt: freshUntil, delegationAllowed: false,
+        }, authenticate('owner'));
+      }
       const entries = [];
       for (const doc of docs) {
         const digest = doc.sha256;

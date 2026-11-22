@@ -4,7 +4,7 @@ import { activateCognee } from '../../src/brain/adapters/cognee.ts';
 import type { BrainAdapter } from '../../src/brain/adapter.ts';
 import { RetrieveReplySchema } from '../../src/brain/adapter.ts';
 import { createActivityBrainCalls } from '../../src/brain/gateway.ts';
-import { ContextCollector } from '../../src/context/collection.ts';
+import { LegacyContextCollectorFixture as ContextCollector } from '../fixtures/legacy-ingress.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import { epoch, gogo, owner, worker } from '../contracts/fixtures.ts';
 import { sha256 } from '../../src/contracts/digests.ts';

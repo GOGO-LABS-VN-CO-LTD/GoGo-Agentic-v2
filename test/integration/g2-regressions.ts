@@ -1,3 +1,4 @@
+import type { DenialAuthority } from '../../src/persistence/postgres.ts';
 import { PRE_TURN_AUTH_EXIT, PRE_TURN_AUTH_LABEL } from '../../src/launcher/pins.ts';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
@@ -107,9 +108,9 @@ export async function launcherEnvironment(t: TestContext) {
   return { home, root, slots };
 }
 
-export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, broker: ConnectionBroker) {
-  const bindingsA = await seedReasoningScope(admin, gogo);
-  const bindingsB = await seedReasoningScope(admin, productB);
+export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, broker: ConnectionBroker, journal: DenialAuthority) {
+  const bindingsA = await seedReasoningScope(admin, gogo, journal);
+  const bindingsB = await seedReasoningScope(admin, productB, journal);
   const caseFixture = async (t: TestContext, bindings: typeof bindingsA, goalId: string, options?: Parameters<typeof reasoningFixture>[4]) => {
     const fixture = await reasoningFixture(admin, broker, bindings, goalId, options);
     t.after(fixture.retireClaim);

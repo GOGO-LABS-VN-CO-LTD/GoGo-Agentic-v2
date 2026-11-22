@@ -65,7 +65,12 @@ type VerifySearch = ReturnType<typeof createActivityBrainCalls>['verifySearchAut
 // Routes are activated for one invocation with that invocation's verifier.
 export type BrainRoutes = (verify: VerifySearch, signal: AbortSignal) => Promise<readonly RouteConfig[]>;
 export type BrainTurns = (turn: BrainTurn, signal: AbortSignal) => Promise<BrainTurnOutcome>;
-// The explicit opt-out for a reasoning Activity that runs without any Brain partition.
+// The explicit opt-out for a reasoning Activity that runs without any Brain partition. Compared by
+// identity, so data (config, env, a request, a Temporal payload) cannot produce it. Only test
+// composition uses it; test/brain/no-brain.test.ts pins the application modules that may name it.
+// That guard covers this named constant only. The gate accepts any function, so a composition root
+// could also opt out with a function such as `async () => ({ kind: 'none' })`; only review of the
+// slice that adds the composition root (whose gate must be createBrainTurns) catches that.
 export const NO_BRAIN = Object.freeze({ kind: 'no_brain' as const });
 export type BrainGate = BrainTurns | typeof NO_BRAIN;
 
@@ -94,26 +99,39 @@ export function createBrainTurns(config: {
       workflowId: info.workflowExecution?.workflowId, runId: info.workflowExecution?.runId,
       activityId: info.activityId, attempt: info.attempt,
     }));
+    const participantId = participantOf(turn);
+    const binding: ExecutionBinding = Object.freeze({ temporal, path: turn.path, participantId, role: turn.role,
+      critiqueRequestDigest: turn.critiqueRequestDigest, deliveryAttemptId: turn.deliveryAttemptId });
     const snapshot = BrainSnapshotSchema.parse(await config.snapshots.resolve(turn.path, turn.evidence, signal));
     signal.throwIfAborted();
-    const derived = turn.evidence.filter(ref => config.snapshots.derived(ref));
-    if (!snapshot.length && !derived.length) return { kind: 'none' };
     const snapshotDigest = canonicalDigest(snapshot.map(({ brain, brainScope, purpose, search, refs }) => ({
       brain, brainScope, purpose, search: canonicalDigest(search), refs: refs.map(canonicalDigest).sort(),
     })));
     const outcome = (value: BrainTurnOutcome) => BrainTurnOutcomeSchema.parse(value);
+    // Every outcome is recorded before it is used, early returns included: `none` is the only
+    // evidence that a turn legitimately skipped the port, and `invalid` marks a trusted-store fault.
+    // A failed record fails the turn closed.
+    const settle = async (value: BrainTurnOutcome) => {
+      const result = outcome(value);
+      try {
+        await config.record(binding, result, signal);
+      } catch {
+        signal.throwIfAborted();
+        return outcome({ kind: 'context_recovery_required', snapshotDigest, reason: 'unavailable', receipts: [] });
+      }
+      return result;
+    };
+    const derived = turn.evidence.filter(ref => config.snapshots.derived(ref));
+    if (!snapshot.length && !derived.length) return settle({ kind: 'none' });
     const frozen = new Set(turn.evidence.map(canonicalDigest));
     const partitions = new Set(snapshot.map(item => canonicalDigest([item.brainScope, item.brain])));
     const covered = new Set(snapshot.flatMap(item => item.refs.map(canonicalDigest)));
     if (partitions.size !== snapshot.length || derived.some(ref => !covered.has(canonicalDigest(ref)))
         || snapshot.some(item => item.refs.some(ref => !frozen.has(canonicalDigest(ref))
         || ref.brain !== item.brain || !sameScope(ref.scope, item.brainScope)))) {
-      return outcome({ kind: 'context_recovery_required', snapshotDigest, reason: 'invalid', receipts: [] });
+      return settle({ kind: 'context_recovery_required', snapshotDigest, reason: 'invalid', receipts: [] });
     }
 
-    const participantId = participantOf(turn);
-    const binding: ExecutionBinding = Object.freeze({ temporal, path: turn.path, participantId, role: turn.role,
-      critiqueRequestDigest: turn.critiqueRequestDigest, deliveryAttemptId: turn.deliveryAttemptId });
     // The registry reports a failed re-authorization as "not authorized" whatever the cause.
     // Remember a resolver or policy outage here so it is retried, never reported as revocation.
     let outage = false;
@@ -135,16 +153,6 @@ export function createBrainTurns(config: {
       },
       authorize: (context, execution, request, signal) => live(() => config.policy(context, execution, request, signal)),
     }, now);
-    const settle = async (value: BrainTurnOutcome) => {
-      const result = outcome(value);
-      try {
-        await config.record(binding, result, signal);
-      } catch {
-        signal.throwIfAborted();
-        return outcome({ kind: 'context_recovery_required', snapshotDigest, reason: 'unavailable', receipts: [] });
-      }
-      return result;
-    };
     // Authorize every partition before any provider I/O, route activation included.
     const deadline = now() + deadlineMs;
     const minted: AuthorizedBrainCall[] = [];

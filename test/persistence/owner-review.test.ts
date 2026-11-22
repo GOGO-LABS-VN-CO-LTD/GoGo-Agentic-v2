@@ -33,6 +33,7 @@ void test('V2-011 replay Gateway routes approve and reject only after verified d
   const gateway = new RecordingTelegram(replaySession(cli, path));
   const received: unknown[] = [];
   const submit = {
+    authorizeTelegram: () => Promise.resolve(),
     open: () => assert.fail('unexpected review'),
     status: () => assert.fail('unexpected status'),
     respond(context: typeof cli, ...args: unknown[]) {

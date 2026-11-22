@@ -139,6 +139,15 @@ handoff proofs depend on the Activity integration. Gate 0 must establish the
 actual search envelope, stable chunk provenance and single-source delete
 contract before the corresponding rows can pass.
 
+## Evidence contract selection and C-OPS (A3 S1, Refs #81)
+
+Trusted policy in `contract-policy.json` selects the evidence contract before dispatch. The driver and the legacy validator refuse to run unless it selects `legacy`. Revision 2 of A3 (`a3-rev2`) needs `v2Admission: open`. A3 S1 ships with admission closed, so the v2 contract is dormant, and the contract version is never inferred from which files are present.
+
+- `cops.py` defines the versioned C-OPS channel. The suite writes one argument-free request per sequence number. Control opens and closes the active row window itself. A request whose row is not the open row never reaches an executor. Control checks the sequence, the per-row schedule, the quota and the order, runs only enabled operations, writes a filtered ack and appends a hash-chained `control-ops.jsonl` that a terminal record seals. The verifier checks the chain and checks the journal against the row plan. Every expected row must open and close once and complete exactly its scheduled operations inside its window, and each operation must carry its own request digest. Plan problems are returned, so a failed run's journal can still be read. S1 enables `pause`, `unpause` and `resource-mark`. The operations for BR-02, BR-16, BR-18, BR-28 and BR-32 are schema-only and refused until their steps merge. The legacy contract keeps its one-shot pause controller.
+- `sampler.py` is the host-side, read-only resource sampler (Owner D-6). It runs only `docker ps`, `docker stats --no-stream` and `docker inspect`. It takes its targets from the run's own Compose project label, then reads each container's labels and ID back. A container of another run is listed as foreign and never measured. A component that does not exist yet, or no longer exists, is recorded as absent, and a failed Docker read is recorded too. Neither stops sampling. Every sample carries the run ID, the candidate SHA and a timestamp.
+- `contract_v2.py` holds the ten-file set and the closed schemas of the four control files. For `resources.json`, the samples must cover control's whole measurement window, from before startup to after teardown, with no gap over 10 s. Every sample must list every expected component. A component that control's lifecycle expects running must be present with its identity and metrics. Peaks, limits, margins, marks and outages are recomputed or compared with control's record. The validator rejects data from another run and foreign containers. The temporal and partition-probe schemas are closed field by field. A `pass` verdict carries no code, `fail` and `blocked` carry one, and the run verdict follows its rows. Its entry point stays dormant until trusted policy selects v2 and the row validators merge (S5, S8, S11).
+- `cops_test.py` runs offline in `npm run check` through `test/contracts/brain-real-control.test.ts`.
+
 ## Gate 0 · Refs #9
 
 ### Cửa sổ đo do Owner duyệt
@@ -167,8 +176,8 @@ contract before the corresponding rows can pass.
 3. Mặc định đo **a** khi cả hai runner đang chạy job CI thông thường và
    project `gogo-brain` vắng mặt. Giữ mẫu trong khoảng 30 giây. Nếu hai
    job khó chồng lấp sau khi V2 CI chuyển sang Sengi/Blacksmith, dùng
-   `--baseline-workers 0` với `--owner-decision-ref` trỏ đến quyết định đã
-   ghi của Owner. `--baseline-workers` chỉ nhận `0` hoặc `2`. Gate 0 yêu cầu đúng số
+   `--baseline-workers 0` với `--owner-decision-ref` trỏ đến quyết định Owner
+   đã đăng ký trong `owner-decisions.json` (xem bên dưới). `--baseline-workers` chỉ nhận `0` hoặc `2`. Gate 0 yêu cầu đúng số
    `Runner.Worker` đã chọn qua kiểm tra đầu phase và mọi mẫu. Nếu phát hiện
    số worker lệch, ghi `BLOCKED` và dùng cửa sổ khác. Lưu ID job nếu có và
    thời gian từ hồ sơ CI để Owner đối chiếu. Gate 0 chỉ đọc tên tiến trình.
@@ -225,8 +234,18 @@ gate report > "$gate_run/report.md"
 ```
 
 Quyết định `decisions-log 2026-11-21 BLK-G0-A` duyệt baseline 0 worker.
+Gate 0 chỉ nhận quyết định có trong `deploy/cognee/owner-decisions.json`, file được
+quản lý trong Git và vào develop qua PR control đã review. Run dùng đúng file tại SHA đã
+review vì Gate 0 từ chối checkout bẩn hoặc có file chưa track. Mỗi mục ghi `id`, `source`,
+`date`, `signer` (phải là `Owner`), phạm vi `authorizes` (Gate 0, phase a, 0 worker),
+nguyên văn `record` và `record_sha256` của nó. Caller chỉ nêu tên quyết định theo đúng lệnh
+Owner đã ký; không truyền record, hash, ngày hay signer. Gate 0 từ chối trước khi chạm host
+nếu tham chiếu không có trong registry, lệch nguồn hoặc ngày, signer khác `Owner`, record
+không khớp digest, hoặc phạm vi không phải phase a với 0 worker. Thêm quyết định mới cần PR
+riêng sửa registry. Đây là ràng buộc vào bản ghi đã review, không phải chữ ký mật mã; chữ ký
+thật của Owner cần hạ tầng định danh riêng (O-7).
 Dùng lệnh sau cho phase a trong run mới.
-Nếu chạy `preflight a` riêng, truyền cùng cặp tùy chọn trước `preflight a`.
+Nếu chạy `preflight a` riêng, truyền cùng các tùy chọn trước `preflight a`.
 
 ```sh
 gate --baseline-workers 0 --owner-decision-ref "decisions-log 2026-11-21 BLK-G0-A" phase a
@@ -277,7 +296,7 @@ và Cognify. Cold start kết thúc ở readiness có auth, còn lần tải mod
 | S-9 | Mini và Colima truy cập được, đủ dữ liệu đo | ___ |
 
 Báo cáo gắn run ID, hostname, SHA và toàn bộ image pin vào các ô
-`MEASURED`. Evidence `a.json` lưu `baseline_workers` và `owner_decision_ref`.
+`MEASURED`. Evidence `a.json` lưu `baseline_workers`, `owner_decision_ref` và `owner_decision` (id, source, date, signer, `record_sha256`, `registry_sha256`).
 Với baseline 0 worker, báo cáo ghi tham chiếu quyết định của Owner và
 hiện ghi chú **baseline without concurrent CI; CI interference not measured by phase a**.
 Nếu phase bị chặn trước khi có `run.json`, báo cáo đánh dấu metadata của run

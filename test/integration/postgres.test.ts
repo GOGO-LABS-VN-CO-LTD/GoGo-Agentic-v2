@@ -1062,7 +1062,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await t.test('V2-014 S5 policy matrix and boundaries', async suite => {
     const name = 'v2_s5_policy';
     await inspect(host, sql => sql.query('CREATE DATABASE v2_s5_policy'));
-    const db = { admin: pool(name), app: pool(name, 'app', 2), single: pool(name, 'app', 1), recovery: pool(name, 'recovery') };
+    const db = { admin: pool(name), app: pool(name, 'app', 2), single: pool(name, 'app', 1), recovery: pool(name, 'recovery'),
+      runtimeAdmin: pool(name, 'runtime_admin') };
     try {
       await inspect(db.admin, sql => sql.query(`GRANT CREATE ON DATABASE v2_s5_policy TO v2_owner;
         GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));

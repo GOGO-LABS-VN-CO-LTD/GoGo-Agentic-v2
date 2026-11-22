@@ -34,3 +34,55 @@ void test('I-GATE-1 workflow_block is unreachable from the public command schema
     assert.ok(offset > order && (end < 0 || offset < end), `recordWorkflowBlock called outside GoalOrder at ${path}:${index + 1}`);
   }
 });
+
+// G4S5-F-01 class (b), SA disposition (fable-g4s5-f01-dispositions.md, owners per design Revision 3.8): these registry rows
+// have no production caller. test/integration/s5-policy.ts proves each is denied by PolicyGate on PostgreSQL; this guard fails
+// as soon as source could call one, so the row moves to class (a) with an executed allow and deny in the same change.
+const UNWIRED = ['agent.use', 'connector.read', 'cli.read', 'repository.read', 'model.dispatch', 'handoff.send', 'handoff.accept',
+  'handoff.reassign', 'handoff.complete', 'objection.close'] as const;
+const GATE_CALLS = ['ingressRequest(', 'adminRequest(', '.authorize(', 'authorizeIn(', 'checkIn('] as const;
+// Gate call sites in src/ at the pinned base, per file and pattern. Re-pinning requires the class (a) case in the same change.
+const PINNED_GATE_CALLS: Readonly<Record<string, Readonly<Partial<Record<typeof GATE_CALLS[number], number>>>>> = {
+  'brain/call.ts': { '.authorize(': 1 },
+  'context/collection.ts': { 'ingressRequest(': 1, 'authorizeIn(': 1 },
+  'execution/index.ts': { '.authorize(': 1 },
+  'persistence/brain.ts': { 'ingressRequest(': 2, '.authorize(': 2 },
+  'persistence/commands.ts': { 'ingressRequest(': 1, 'authorizeIn(': 1 },
+  'persistence/effects.ts': { 'ingressRequest(': 2, 'authorizeIn(': 2, 'checkIn(': 5 },
+  'persistence/policy.ts': { 'adminRequest(': 5, 'authorizeIn(': 4, 'checkIn(': 1 },
+  'planning/review-ingress.ts': { 'ingressRequest(': 3, '.authorize(': 2, 'authorizeIn(': 1 },
+  'temporal/ingress.ts': { 'ingressRequest(': 3, '.authorize(': 3 },
+};
+const occurrences = (text: string, needle: string) => text.split(needle).length - 1;
+
+void test('I-GATE-1 class (b): the gate call sites in src/ match the pinned list', () => {
+  const observed: Record<string, Partial<Record<typeof GATE_CALLS[number], number>>> = {};
+  for (const path of sources) {
+    const text = read(path);
+    const counts: Partial<Record<typeof GATE_CALLS[number], number>> = {};
+    for (const call of GATE_CALLS) if (occurrences(text, call)) counts[call] = occurrences(text, call);
+    if (Object.keys(counts).length) observed[relative('src', path)] = counts;
+  }
+  assert.deepEqual(observed, PINNED_GATE_CALLS,
+    `gate call sites changed: if this adds a caller for ${UNWIRED.join(', ')}, move that operation to class (a)`);
+});
+
+void test('I-GATE-1 class (b): no source outside the registry names an unwired operation', () => {
+  const named = sources.filter(path => relative('src', path) !== join('contracts', 'policy.ts')).flatMap(path => {
+    const text = read(path);
+    return [...UNWIRED.filter(operation => [`'${operation}'`, `"${operation}"`, `\`${operation}\``].some(quoted => text.includes(quoted))),
+      ...["'handoff.", '"handoff.', '`handoff.'].filter(prefix => text.includes(prefix))].map(operation => `${relative('src', path)}: ${operation}`);
+  });
+  assert.deepEqual(named, [], `move ${named.join('; ')} to class (a)`);
+});
+
+// The registry itself (src/contracts/policy.ts) defines the telegram rows from a template; a type-level template (`Extract<OperationId,
+// ...>`) builds no ID. Outside the registry the only runtime template is the telegram dispatch (statement at review-ingress.ts:372-373).
+void test('I-GATE-1 class (b): operation IDs are built from a template only at the telegram dispatch', () => {
+  const built = sources.filter(path => relative('src', path) !== join('contracts', 'policy.ts'))
+    .flatMap(path => read(path).split('\n').map((line, index) => ({ path, line, index })))
+    .filter(({ line }) => /`[a-z_]+\.[a-z_.-]*\$\{/.test(line) && !line.includes('Extract<OperationId'))
+    .map(({ path, index }) => `${relative('src', path)}:${index + 1}`);
+  assert.deepEqual(built, ['planning/review-ingress.ts:372'],
+    'a new template-built operation ID could name an unwired operation: move it to class (a)');
+});

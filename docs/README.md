@@ -2,9 +2,10 @@
 
 | Record | Purpose |
 | --- | --- |
-| [ADR 0001](adr/0001-v2-architecture.md) | Architecture, ownership, trust, state authorities, config sources, data lifecycle and rollback. PM, Architect, Security and Owner enter dispositions here. |
+| [ADR 0001](adr/0001-v2-architecture.md) | Accepted 2026-11-19, partially superseded by ADR 0004 · Architecture, ownership, trust, state authorities, config sources, data lifecycle and rollback. PM, Architect, Security and Owner enter dispositions here. |
 | [ADR 0002](adr/0002-workspace-and-ci.md) | V2 workspace, check commands, CI lane and offline inputs. |
 | [ADR 0003](adr/0003-separate-repository.md) | Owner decision on repository separation, issue numbering and the pinned V1 reference. |
+| [ADR 0004](adr/0004-brain-provider.md) | ACCEPTED WITH CONDITIONS 2026-11-21 · Brain provider and evidence authority; partially supersedes ADR 0001 (retrieval, index, embedding). |
 | [V1 parity inventory](parity/v1-parity-inventory.md) · [JSON](parity/v1-parity-inventory.json) | Observable V1 behavior, baseline source coverage, one accountable V2 issue and one verification vector per row. Includes dated staffing and unresolved evidence. |
 | [V2 acceptance criteria register](ac-register.md) · [JSON](ac-register.json) | Full source checkbox inventory and atomic obligations for #2–#41, with gate and evidence requirements. |
 | [V1 delta register](v1-delta-register.md) | Moving V1 master changes since the original plan baseline and their port/evidence disposition. |
@@ -44,7 +45,7 @@ After importing refreshed issue snapshots into a staged copy of `docs/`, run `no
 
 Fable F-01 extends the baseline under Owner decision 11. The five fields for all 1,253 IDs match the pre-sync register at `9fee843`. The 226 A3 IDs and the original closing-evidence digests are preserved.
 
-Each UTF-8 row contains the assertion ID followed by five lowercase SHA-256 digests in this order: `accountable_task`, `gate`, `assertion`, `environment`, `closing_evidence`. Hash the exact decoded UTF-8 string for each field without trimming or normalization. Separate columns with a single tab and end every row with LF. Sort rows lexicographically by ID using JavaScript string order. `tools/check-ac.ts` pins the SHA-256 of the full TSV bytes.
+Each UTF-8 row contains the assertion ID followed by six lowercase SHA-256 digests in this order: `accountable_task`, `gate`, `assertion`, `environment`, `closing_evidence`, `prerequisites`. Hash the exact decoded UTF-8 string for each of the first five fields without trimming or normalization. For `prerequisites`, hash the compact JSON array of the assertion's prerequisite references sorted in JavaScript string order. For a `core` assertion, leave out its direct `V2-nnn.core` references: the approved-DAG predecessor check pins them, and `refresh-ac` rewrites them when an edge is added. Dropping, adding or substituting any other prerequisite fails the check; reordering does not. The 2026-11-21 change record for this column is `dev/handoffs/agentic-v2/ac-baseline-change-prerequisites-20261121.md` in the GoGo workspace. Separate columns with a single tab and end every row with LF. Sort rows lexicographically by ID using JavaScript string order. `tools/check-ac.ts` pins the SHA-256 of the full TSV bytes.
 
 For an approved baseline change, create a nonblank change record documenting the approval, why the protected values are changing, and the source commit. Run the generator from the repository root with the record path and a local Git commit. The generator requires `--regenerate` and `--change-record`, reads the register at the supplied commit, and writes the candidate TSV to stdout. It reports the resolved source commit, change record path and candidate SHA-256 on stderr.
 

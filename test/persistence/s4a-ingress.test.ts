@@ -261,6 +261,38 @@ void test('S4a R-EXP-1 export denies before emission without export permission, 
   }
 });
 
+void test('authorized evidence reports missing and invalid registrations before the reader runs', async t => {
+  const f = await harness(cli, { grant: true });
+  const item = { scope: gogo, brain: 'brain', ref: evidence };
+  const invalid = { binding: { path, evidence: item, adapterId: '', read: null, export: null,
+    origin: { kind: 'source' as const, locator: 'fixture', sourceRevision: 'r1' } },
+    reader: { observe: () => assert.fail('invalid registration observed'), read: () => assert.fail('invalid registration read') } };
+  for (const [registration, code] of [[undefined, 'missing_evidence'], [invalid, 'invalid_evidence_metadata']] as const) {
+    const receipts: string[] = [];
+    const collector = new ContextCollector(f.principals.transactions, { read: 'reason', export: 'verify' },
+      () => Promise.resolve(registration), receipt => receipts.push(receipt.code), f.policy);
+    await assert.rejects(collector.use(f.context, path, [item], 'citation', t.signal, () => assert.fail('readout')), { code });
+    assert.deepEqual(receipts, [code]);
+  }
+});
+
+void test('cancelling a batch during authorization stops the next evidence resolution', async () => {
+  const f = await harness(cli, { grant: true });
+  const item = { scope: gogo, brain: 'brain', ref: evidence };
+  const cancel = new AbortController();
+  let resolved = 0;
+  const collector = new ContextCollector(f.principals.transactions, { read: 'reason', export: 'verify' },
+    () => {
+      resolved++;
+      cancel.abort(new Error('cancel evidence'));
+      return Promise.resolve({ binding: { path, evidence: item, adapterId: 'fixture', read: null, export: null,
+        origin: { kind: 'source', locator: 'fixture', sourceRevision: 'r1' } },
+        reader: { observe: () => assert.fail('cancelled evidence observed'), read: () => assert.fail('cancelled evidence read') } });
+    }, () => assert.fail('cancellation recorded as a denial'), f.policy);
+  await assert.rejects(collector.use(f.context, path, [item, item], 'citation', cancel.signal, () => assert.fail('readout')), /cancel evidence/);
+  assert.equal(resolved, 1);
+});
+
 void test('S4a evidence read gate precedes the reader and the export grant exposes only the exact evidence', async () => {
   const bytes = Buffer.from('s4a permitted evidence');
   const digest = sha256(bytes);

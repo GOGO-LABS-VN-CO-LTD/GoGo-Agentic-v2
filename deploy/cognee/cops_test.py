@@ -1,0 +1,493 @@
+"""Offline tests for C-OPS, the read-only sampler and the dormant A3 revision 2 contract."""
+
+import json
+import runpy
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+contract = runpy.run_path(str(here / "contract_v2.py"))
+cops, sampler = contract["cops"], contract["sampler"]
+Refused = cops.Refused
+RUN, SHA = "brain-real-123-1", "a" * 40
+OTHER = "brain-real-999-1"
+
+
+def request(seq, row, op, **extra):
+    return json.dumps({"v": 1, "seq": seq, "row": row, "op": op, **extra}).encode()
+
+
+def rechain(lines, run=RUN, sha=SHA):
+    """Recompute the hash chain after editing records, so only the plan check can catch the edit."""
+    previous = cops.digest({"runId": run, "candidateSha": sha, "protocol": cops.PROTOCOL_VERSION})
+    out = []
+    for record in lines:
+        record = {k: v for k, v in record.items() if k != "digest"}
+        record["prev"] = previous
+        previous = cops.digest(record)
+        out.append(json.dumps({**record, "digest": previous}))
+    return "\n".join(out)
+
+
+class Channel(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.journal, self.acks = root / "control-ops.jsonl", root / "acks"
+        self.acks.mkdir()
+        self.calls = []
+        ticks = iter(range(1000, 10**9, 7))
+        self.channel = cops.Channel(RUN, SHA, {op: (lambda op=op: self.calls.append(op)) for op in cops.ENABLED},
+                                    self.journal, self.acks, clock=lambda: next(ticks), wall=lambda: 1_795_000_000.0)
+
+    def refused(self, raw, code):
+        with self.assertRaises(Refused) as caught:
+            self.channel.handle(raw)
+        self.assertEqual(caught.exception.code, code)
+        self.assertEqual(self.calls, [], "a refused request must not reach an executor")
+
+    def full_run(self):
+        self.channel.open_row("BR-09")
+        self.channel.handle(request(1, "BR-09", "pause"))
+        self.channel.handle(request(2, "BR-09", "unpause"))
+        self.channel.close_row("BR-09")
+        self.channel.open_row("BR-24")
+        self.channel.handle(request(3, "BR-24", "resource-mark"))
+        self.channel.close_row("BR-24")
+        return self.channel.seal()
+
+    def test_enabled_sequence_runs_journals_and_acks(self):
+        terminal = self.full_run()
+        self.assertEqual(self.calls, ["pause", "unpause", "resource-mark"])
+        self.assertEqual(json.loads((self.acks / "2.json").read_text()), {"seq": 2, "status": "done"})
+        result = cops.verify_journal(self.journal.read_text(), RUN, SHA, {"BR-09", "BR-24"})
+        self.assertEqual(result, {"valid": True, "problems": [], "ops": 3, "lastSeq": 3, "terminalDigest": terminal})
+
+    def test_a3s1_f03_a_correct_label_at_the_wrong_time_never_reaches_the_executor(self):
+        self.refused(request(1, "BR-09", "pause"), "row_not_active")
+        self.setUp()
+        self.channel.open_row("BR-24")
+        self.refused(request(1, "BR-09", "pause"), "row_not_active")
+        self.setUp()
+        self.channel.open_row("BR-09")
+        self.channel.close_row("BR-09")
+        self.refused(request(1, "BR-09", "pause"), "row_not_active")
+
+    def test_row_windows_are_control_only_and_one_at_a_time(self):
+        self.channel.open_row("BR-09")
+        for call in (lambda: self.channel.open_row("BR-24"), lambda: self.channel.close_row("BR-24")):
+            with self.assertRaises(Refused):
+                call()
+
+    def test_sequence_gap_and_replay_are_refused(self):
+        self.channel.open_row("BR-09")
+        self.refused(request(2, "BR-09", "pause"), "sequence_gap_or_replay")
+        self.setUp()
+        self.channel.open_row("BR-09")
+        self.channel.handle(request(1, "BR-09", "pause"))
+        self.calls.clear()
+        self.refused(request(1, "BR-09", "pause"), "sequence_gap_or_replay")
+
+    def test_row_schedule_quota_and_order(self):
+        self.channel.open_row("BR-01")
+        self.refused(request(1, "BR-01", "pause"), "row_has_no_operations")
+        self.setUp()
+        self.channel.open_row("BR-09")
+        self.refused(request(1, "BR-09", "stop"), "operation_not_in_row_schedule")
+        self.setUp()
+        self.channel.open_row("BR-09")
+        self.refused(request(1, "BR-09", "unpause"), "operation_out_of_order")
+        self.setUp()
+        self.channel.open_row("BR-24")
+        self.channel.handle(request(1, "BR-24", "resource-mark"))
+        self.calls.clear()
+        self.refused(request(2, "BR-24", "resource-mark"), "operation_quota_exceeded")
+
+    def test_operations_of_later_steps_are_dormant(self):
+        self.channel.open_row("BR-02")
+        self.refused(request(1, "BR-02", "stop"), "operation_dormant")
+
+    def test_requests_carry_no_arguments_and_close_the_channel_when_malformed(self):
+        self.channel.open_row("BR-09")
+        self.refused(request(1, "BR-09", "pause", target="cognee"), "invalid_request")
+        self.refused(request(2, "BR-09", "pause"), "channel_closed")
+        self.setUp()
+        self.refused(b"x" * 300, "invalid_request")
+
+    def test_an_executor_failure_is_recorded_without_its_message(self):
+        def boom():
+            raise RuntimeError("secret detail")
+        self.channel.execute["pause"] = boom
+        self.channel.open_row("BR-09")
+        with self.assertRaises(Refused) as caught:
+            self.channel.handle(request(1, "BR-09", "pause"))
+        self.assertEqual(caught.exception.code, "executor_failed")
+        self.assertNotIn("secret detail", self.journal.read_text())
+        self.assertEqual(json.loads((self.acks / "1.json").read_text())["status"], "failed")
+
+    def test_a3s1_f04_a_sealed_valid_chain_missing_a_mandatory_operation_fails_the_plan(self):
+        self.channel.open_row("BR-09")
+        self.channel.handle(request(1, "BR-09", "pause"))
+        self.channel.close_row("BR-09")
+        self.channel.seal()
+        result = cops.verify_journal(self.journal.read_text(), RUN, SHA, {"BR-09"})
+        self.assertFalse(result["valid"])
+        self.assertIn("row_operations_mismatch:BR-09", result["problems"])
+        # An expected row that never ran is a plan failure too.
+        self.assertIn("row_window_count:BR-24:0", cops.verify_journal(self.journal.read_text(), RUN, SHA,
+                                                                      {"BR-09", "BR-24"})["problems"])
+
+    def test_a3s1_f04_failed_ops_and_wrong_request_digests_are_problems_not_counted_ops(self):
+        def boom():
+            raise RuntimeError("x")
+        self.channel.execute["unpause"] = boom
+        self.channel.open_row("BR-09")
+        self.channel.handle(request(1, "BR-09", "pause"))
+        with self.assertRaises(Refused):
+            self.channel.handle(request(2, "BR-09", "unpause"))
+        self.channel.close_row("BR-09")
+        self.channel.seal()
+        result = cops.verify_journal(self.journal.read_text(), RUN, SHA, {"BR-09"})
+        self.assertEqual(result["ops"], 1)
+        self.assertIn("op_failed:BR-09:unpause:executor_failed", result["problems"])
+        # The failed journal stays readable for diagnostics: no exception, the problems are listed.
+        self.setUp()
+        self.full_run()
+        records = [json.loads(line) for line in self.journal.read_text().splitlines()]
+        records[1]["requestDigest"] = "f" * 64
+        self.assertIn("request_digest_mismatch:1", cops.verify_journal(rechain(records), RUN, SHA, {"BR-09", "BR-24"})["problems"])
+        # An op moved before its row window opened, with a valid chain, is caught.
+        records[1]["requestDigest"] = cops.digest({"v": 1, "seq": 1, "row": "BR-09", "op": "pause"})
+        moved = [records[1], records[0], *records[2:]]
+        problems = cops.verify_journal(rechain(moved), RUN, SHA, {"BR-09", "BR-24"})["problems"]
+        self.assertIn("op_outside_row_window:1", problems)
+
+    def test_journal_tamper_truncation_and_other_run_are_rejected(self):
+        self.full_run()
+        lines = self.journal.read_text().splitlines()
+        tampered = json.loads(lines[1])
+        tampered["status"] = "refused"
+        cases = {
+            "journal_chain_broken": "\n".join([lines[0], json.dumps(tampered), *lines[2:]]),
+            "journal_not_sealed": "\n".join(lines[:-1]),
+            "journal_record_shape": "\n".join([lines[0], json.dumps({"type": "op"}), *lines[2:]]),
+        }
+        for code, text in cases.items():
+            with self.subTest(code), self.assertRaises(Refused) as caught:
+                cops.verify_journal(text, RUN, SHA, {"BR-09", "BR-24"})
+            self.assertEqual(caught.exception.code, code)
+        with self.assertRaises(Refused) as caught:
+            cops.verify_journal("\n".join(lines), OTHER, SHA, {"BR-09", "BR-24"})
+        self.assertEqual(caught.exception.code, "journal_chain_broken")
+
+    def test_confirmation_f04_operation_timestamps_must_fit_the_row_window(self):
+        self.full_run()
+        records = [json.loads(line) for line in self.journal.read_text().splitlines()]
+        for field, boundary, offset in (("startNs", records[0]["atNs"], -1), ("endNs", records[3]["atNs"], 1)):
+            for delta in (offset, 0):
+                with self.subTest(field=field, delta=delta):
+                    edited = [dict(record) for record in records]
+                    edited[1][field] = boundary + delta
+                    result = cops.verify_journal(rechain(edited), RUN, SHA, {"BR-09", "BR-24"})
+                    self.assertEqual(result["valid"], delta == 0)
+                    if delta:
+                        self.assertIn("op_outside_row_window:1", result["problems"])
+
+
+class Selection(unittest.TestCase):
+    def policy(self, **value):
+        path = Path(tempfile.mkdtemp()) / "contract-policy.json"
+        path.write_text(json.dumps({"version": 1, "contractVersion": "legacy", "v2Admission": "closed", **value}))
+        return path
+
+    def test_shipped_policy_selects_legacy_and_keeps_v2_dormant(self):
+        self.assertEqual(json.loads((here / "contract-policy.json").read_text()),
+                         {"version": 1, "contractVersion": "legacy", "v2Admission": "closed"})
+        self.assertEqual(cops.select_contract(here / "contract-policy.json"), "legacy")
+
+    def test_v2_needs_open_admission_and_unknown_versions_are_refused(self):
+        with self.assertRaises(Refused) as caught:
+            cops.select_contract(self.policy(contractVersion="a3-rev2"))
+        self.assertEqual(caught.exception.code, "contract_v2_dormant")
+        self.assertEqual(cops.select_contract(self.policy(contractVersion="a3-rev2", v2Admission="open")), "a3-rev2")
+        for bad in ({"contractVersion": "v1"}, {"v2Admission": "maybe"}, {"extra": True}):
+            with self.subTest(bad), self.assertRaises(Refused):
+                cops.select_contract(self.policy(**bad))
+
+    def test_v2_validator_is_dormant_even_when_selected(self):
+        with self.assertRaises(Refused) as caught:
+            contract["validate_v2"](here / "contract-policy.json")
+        self.assertEqual(caught.exception.code, "contract_v2_not_selected")
+        with self.assertRaises(Refused) as caught:
+            contract["validate_v2"](self.policy(contractVersion="a3-rev2", v2Admission="open"))
+        self.assertEqual(caught.exception.code, "contract_v2_validator_not_merged")
+
+    def test_legacy_validator_refuses_unless_legacy_is_selected(self):
+        validator = runpy.run_path(str(here / "validate-real-evidence.py"))
+        self.assertTrue(validator["legacy_selected"](here / "contract-policy.json"))
+        self.assertFalse(validator["legacy_selected"](self.policy(contractVersion="a3-rev2", v2Admission="open")))
+        self.assertFalse(validator["legacy_selected"](self.policy(contractVersion="a3-rev2")))
+
+
+PROBE = {"version": 1, "runId": RUN, "candidateSha": SHA, "fixtures": [1, 2], "eventId": "probe-1", "probeInterval": [1.0, 2.0],
+         "detectors": {"E1": {"verdict": "pass", "code": None}, "E2": {"verdict": "pass", "code": None},
+                       "E3": {"verdict": "fail", "code": "foreign_candidate"}, "E4": {"verdict": "blocked", "code": "detector_dead"}},
+         "e5Ref": "b" * 64}
+ROW = {"verdict": "pass", "code": None, "activityIds": ["5"], "participants": ["builder:investigator"],
+       "auditDigest": "c" * 64, "readbackDigest": "d" * 64}
+TEMPORAL = {"version": 1, "runId": RUN, "candidateSha": SHA, "rows": {"BR-27": ROW}, "historyDigests": ["e" * 64],
+            "scanCoverage": "all-ten-files", "verdict": "pass"}
+
+
+class Manifest(unittest.TestCase):
+    def test_confirmation_f06_probe_requires_a_recorder_event_id(self):
+        missing = {key: value for key, value in PROBE.items() if key != "eventId"}
+        with self.assertRaises(Refused):
+            contract["validate_partition_probe"](missing, RUN, SHA)
+        for invalid in (None, True, 1, "", " "):
+            with self.subTest(invalid=invalid), self.assertRaises(Refused):
+                contract["validate_partition_probe"]({**PROBE, "eventId": invalid}, RUN, SHA)
+        contract["validate_partition_probe"](PROBE, RUN, SHA)
+
+    def test_confirmation_f06_control_file_version_is_an_integer(self):
+        for version in (True, 1.0):
+            with self.subTest(version=version), self.assertRaises(Refused):
+                contract["validate_temporal"]({**TEMPORAL, "version": version}, RUN, SHA)
+
+    def test_exactly_ten_names(self):
+        names = list(contract["TEN_FILES"])
+        contract["validate_manifest"](names)
+        for bad, code in ((names[:-1], "manifest_missing_or_extra"), (names + ["extra.json"], "manifest_missing_or_extra"),
+                          (names + [names[0]], "manifest_duplicate"), (list(contract["LEGACY_FILES"]), "manifest_missing_or_extra")):
+            with self.subTest(bad), self.assertRaises(Refused) as caught:
+                contract["validate_manifest"](bad)
+            self.assertEqual(caught.exception.code, code)
+
+    def test_a3s1_f06_partition_probe_is_closed_field_by_field(self):
+        contract["validate_partition_probe"](PROBE, RUN, SHA)
+        detectors = PROBE["detectors"]
+        for name, value in (
+            ("other run", {**PROBE, "runId": OTHER}),
+            ("extra key", {**PROBE, "raw": "x"}),
+            ("detector missing", {**PROBE, "detectors": {"E1": detectors["E1"]}}),
+            ("interval not read before", {**PROBE, "probeInterval": "anything"}),
+            ("interval reversed", {**PROBE, "probeInterval": [2.0, 1.0]}),
+            ("fixtures empty", {**PROBE, "fixtures": []}),
+            ("fixtures duplicate", {**PROBE, "fixtures": [1, 1]}),
+            ("pass with a code", {**PROBE, "detectors": {**detectors, "E1": {"verdict": "pass", "code": "x"}}}),
+            ("fail without a code", {**PROBE, "detectors": {**detectors, "E3": {"verdict": "fail", "code": None}}}),
+            ("detector extra field", {**PROBE, "detectors": {**detectors, "E2": {"verdict": "pass", "code": None, "x": 1}}}),
+        ):
+            with self.subTest(name), self.assertRaises(Refused):
+                contract["validate_partition_probe"](value, RUN, SHA)
+
+    def test_a3s1_f06_temporal_is_closed_field_by_field_and_the_verdict_follows_the_rows(self):
+        contract["validate_temporal"](TEMPORAL, RUN, SHA)
+        contract["validate_temporal"]({**TEMPORAL, "rows": {"BR-27": {**ROW, "verdict": "blocked", "code": "x"}},
+                                       "verdict": "blocked"}, RUN, SHA)
+        for name, value in (
+            ("pass with no rows", {**TEMPORAL, "rows": {}}),
+            ("pass with no history", {**TEMPORAL, "historyDigests": []}),
+            ("history not a digest", {**TEMPORAL, "historyDigests": ["nope"]}),
+            ("partial coverage", {**TEMPORAL, "scanCoverage": "partial"}),
+            ("other sha", {**TEMPORAL, "candidateSha": "b" * 40}),
+            ("row extra field", {**TEMPORAL, "rows": {"BR-27": {**ROW, "raw": "x"}}}),
+            ("row without participants", {**TEMPORAL, "rows": {"BR-27": {**ROW, "participants": []}}}),
+            ("row digest", {**TEMPORAL, "rows": {"BR-27": {**ROW, "auditDigest": "x"}}}),
+            ("pass over a failed row", {**TEMPORAL, "rows": {"BR-27": {**ROW, "verdict": "fail", "code": "x"}}}),
+        ):
+            with self.subTest(name), self.assertRaises(Refused):
+                contract["validate_temporal"](value, RUN, SHA)
+
+
+def container(project, running=True, oom=False, cid="a1" * 32):
+    return {"Id": cid, "Name": "/x", "Config": {"Labels": {sampler.PROJECT_LABEL: project, sampler.SERVICE_LABEL: "cognee"}},
+            "State": {"Running": running, "OOMKilled": oom}}
+
+
+class Sampler(unittest.TestCase):
+    def reader(self, inspected=None, ps=("a1" * 32,), fail=False, gone=()):
+        calls = []
+
+        def read(args):
+            calls.append(args)
+            if fail:
+                raise sampler.SamplerError("sampler_read_failed")
+            if args[0] == "ps":
+                self.assertIn(f"label={sampler.PROJECT_LABEL}={RUN}", args)
+                return "\n".join(ps)
+            if args[0] == "stats":
+                return "\n".join(json.dumps({"ID": cid[:12], "CPUPerc": "12.5%", "MemUsage": "512MiB / 6GiB"}) for cid in args[5:])
+            if args[-1] in gone:
+                raise sampler.SamplerError("sampler_read_failed")
+            return json.dumps(inspected or container(RUN))
+        read.calls = calls
+        return read
+
+    def test_commands_are_read_only(self):
+        for args in (["exec", "x", "sh"], ["kill", "x"], ["stats", "x"], ["stop", "x"], ["rm", "x"], []):
+            with self.subTest(args), self.assertRaises(sampler.SamplerError):
+                sampler.docker_read(args, runner=lambda *a, **k: self.fail("ran a non-read-only command"))
+
+    def test_a3s1_f01_targets_come_from_the_run_and_another_runs_container_is_never_measured(self):
+        record = sampler.sample(RUN, SHA, ["cognee"], read=self.reader(), wall=lambda: 100, clock=lambda: 100)
+        self.assertEqual(record["containers"]["cognee"]["project"], RUN)
+        self.assertEqual(record["containers"]["cognee"]["memBytes"], 512 * 1024 ** 2)
+        # Same receipt identity, but the measurement source is another run's container.
+        foreign = sampler.sample(RUN, SHA, ["cognee"], read=self.reader(container(OTHER)), wall=lambda: 105, clock=lambda: 105)
+        self.assertEqual(foreign["containers"]["cognee"], {"present": False})
+        self.assertEqual(foreign["foreign"], ["a1" * 32])
+        limits = {"cognee": 6 * 1024 ** 3}
+        resources = sampler.build_resources(RUN, SHA, [record, foreign], limits, [], [])
+        with self.assertRaises(Refused) as caught:
+            contract["validate_resources"](resources, RUN, SHA, (100, 105), {"cognee": [[100, 105]]}, limits, [], [])
+        self.assertEqual(caught.exception.code, "resources_foreign_container")
+
+    def test_a3s1_f05_pre_start_teardown_and_read_failures_never_stop_sampling(self):
+        # Tick 1 pre-start (nothing exists), tick 2 running, tick 3 removed between ps and inspect,
+        # tick 4 the daemon read fails. The loop writes all four samples.
+        phases = [self.reader(ps=()), self.reader(), self.reader(gone=("a1" * 32,)), self.reader(fail=True)]
+        state = {"tick": 0}
+
+        def sleep(_):
+            state["tick"] += 1
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "samples.jsonl"
+            sampler.loop(RUN, SHA, ["cognee", "registry"], out, read=lambda args: phases[state["tick"]](args),
+                         sleep=sleep, ticks=4)
+            records = [json.loads(line) for line in out.read_text().splitlines()]
+        self.assertEqual(len(records), 4)
+        self.assertEqual(records[0]["containers"], {"cognee": {"present": False}, "registry": {"present": False}})
+        self.assertTrue(records[1]["containers"]["cognee"]["running"])
+        self.assertEqual(records[1]["containers"]["registry"], {"present": False})
+        self.assertEqual(records[2]["containers"]["cognee"], {"present": False})
+        self.assertNotIn("error", records[2], "one removed container is not a daemon failure")
+        self.assertEqual(records[3]["error"], "sampler_read_failed")
+
+    def test_confirmation_f05_docker_timeouts_are_recorded_and_the_next_tick_runs(self):
+        for command in ("ps", "stats", "inspect"):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as directory:
+                healthy = self.reader()
+                timed_out = False
+
+                def runner(argv, **options):
+                    nonlocal timed_out
+                    if argv[1] == command and not timed_out:
+                        timed_out = True
+                        raise subprocess.TimeoutExpired(argv, options["timeout"])
+                    return subprocess.CompletedProcess(argv, 0, stdout=healthy(argv[1:]))
+
+                out = Path(directory) / "samples.jsonl"
+                sampler.loop(RUN, SHA, ["cognee"], out, read=lambda args: sampler.docker_read(args, runner),
+                             sleep=lambda _: None, ticks=2)
+                failed, recovered = [json.loads(line) for line in out.read_text().splitlines()]
+                self.assertEqual(failed["error"], "sampler_read_failed")
+                self.assertNotIn("error", recovered)
+                self.assertGreater(recovered["containers"]["cognee"]["memBytes"], 0)
+
+
+class Resources(unittest.TestCase):
+    LIMITS = {"cognee": 6 * 1024 ** 3}
+
+    def item(self, at, running=True, present=True, components=("cognee",), error=None, metrics=True):
+        entry = {"present": present}
+        if present:
+            entry.update(id="a1" * 32, project=RUN, running=running, oomKilled=False)
+            if running and metrics:
+                entry.update(cpuPct=12.5, memBytes=512 * 1024 ** 2, memLimit=6 * 1024 ** 3)
+        record = {"runId": RUN, "candidateSha": SHA, "at": at, "mono": at, "containers": {name: dict(entry) for name in components}}
+        if error:
+            record["error"] = error
+        return record
+
+    def check(self, samples, window=(100, 120), lifecycle=None, outages=(), marks=(), mutate=None, limits=None):
+        limits = self.LIMITS if limits is None else limits
+        value = sampler.build_resources(RUN, SHA, samples, limits, list(marks), [list(o) for o in outages])
+        if mutate:
+            value = json.loads(json.dumps(value))  # edit the receipt independently of control's inputs
+            mutate(value)
+        contract["validate_resources"](value, RUN, SHA, window, lifecycle or {"cognee": [[100, 120]]},
+                                       limits, list(marks), list(outages))
+
+    def refused(self, code, *args, **kwargs):
+        with self.assertRaises(Refused) as caught:
+            self.check(*args, **kwargs)
+        self.assertEqual(caught.exception.code, code)
+
+    def test_full_coverage_passes(self):
+        self.check([self.item(t) for t in (100, 105, 110, 115, 120)])
+
+    def test_confirmation_f02_measured_limits_must_match_control(self):
+        samples = [self.item(t) for t in (100, 105, 110, 115, 120)]
+        samples[2]["containers"]["cognee"]["memLimit"] = 8 * 1024 ** 3
+        self.refused("resources_mem_limit", samples)
+        self.refused("resources_mem_limit", samples, limits={})
+
+    def test_confirmation_f02_gap_uses_elapsed_time_between_successful_reads(self):
+        samples = [self.item(t) for t in (100, 105, 110, 115, 120)]
+        for item, mono in zip(samples, (100, 105, 135, 140, 145)):
+            item["mono"] = mono
+        self.refused("resources_gap", samples)
+        samples[2]["error"] = "sampler_read_failed"
+        for item, mono in zip(samples, (100, 105, 110, 116, 121)):
+            item["mono"] = mono
+        self.refused("resources_gap", samples)
+        samples[3]["mono"] = 115
+        self.check(samples)
+
+    def test_a3s1_f02_both_window_edges_must_be_covered(self):
+        self.refused("resources_window_coverage", [self.item(t) for t in (110, 115, 120)])
+        self.refused("resources_window_coverage", [self.item(t) for t in (100, 105, 110)])
+
+    def test_a3s1_f02_a_mid_run_sample_without_components_is_rejected(self):
+        samples = [self.item(t) for t in (100, 105, 110, 115, 120)]
+        samples[2]["containers"] = {}
+        self.refused("resources_inventory", samples)
+
+    def test_a3s1_f02_a_running_component_needs_identity_and_metrics(self):
+        samples = [self.item(t) for t in (100, 105, 115, 120)] + [self.item(110, metrics=False)]
+        samples.sort(key=lambda item: item["at"])
+        self.refused("resources_component_missing", samples)
+        samples = [self.item(t) for t in (100, 105, 115, 120)] + [self.item(110, present=False)]
+        samples.sort(key=lambda item: item["at"])
+        self.refused("resources_component_missing", samples)
+
+    def test_a3s1_f02_host_samples_lost_while_cognee_is_stopped_are_rejected(self):
+        lifecycle = {"cognee": [[100, 104], [116, 120]], "registry": [[100, 120]]}
+        both = ("cognee", "registry")
+        good = [self.item(100, components=both), self.item(105, running=False, components=both),
+                self.item(110, running=False, components=both), self.item(115, running=False, components=both),
+                self.item(120, components=both)]
+        for record in good[1:4]:
+            record["containers"]["registry"] = self.item(0)["containers"]["cognee"]
+        limits = {**self.LIMITS, "registry": 6 * 1024 ** 3}
+        self.check(good, lifecycle=lifecycle, outages=[["cognee", 104, 116]], limits=limits)
+        lost = [good[0], good[1], good[4]]  # no host sample between 105 and 120
+        self.refused("resources_gap", lost, lifecycle=lifecycle, outages=[["cognee", 104, 116]], limits=limits)
+        error = [good[0], good[1], {**good[2], "error": "sampler_read_failed"}, good[3], good[4]]
+        self.check(error, lifecycle=lifecycle, outages=[["cognee", 104, 116]], limits=limits)
+
+    def test_a3s1_f02_the_summary_is_recomputed_from_the_samples(self):
+        samples = [self.item(t) for t in (100, 105, 110, 115, 120)]
+        for name, mutate in (("peaks", lambda v: v["peaks"]["cognee"].update(memBytes=1)),
+                             ("margins", lambda v: v["margins"].update(cognee=1)),
+                             ("limits", lambda v: v["limits"].update(cognee=1)),
+                             ("marks", lambda v: v.update(marks=[["BR-24", 110]])),
+                             ("down", lambda v: v.update(down=[["cognee", 1, 2]]))):
+            with self.subTest(name):
+                self.refused("resources_summary", samples, mutate=mutate)
+
+    def test_data_of_another_run_or_outside_the_window_is_rejected(self):
+        samples = [self.item(t) for t in (100, 105, 110, 115, 120)]
+        foreign = json.loads(json.dumps(samples))
+        foreign[1]["runId"] = OTHER
+        self.refused("resources_other_run", foreign)
+        self.refused("control_file_other_run", samples, mutate=lambda v: v.update(candidateSha="b" * 40))
+        self.refused("resources_outside_run_window", samples, window=(110, 120), lifecycle={"cognee": [[110, 120]]})
+
+
+if __name__ == "__main__":
+    unittest.main()

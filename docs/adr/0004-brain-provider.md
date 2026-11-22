@@ -1,6 +1,6 @@
 # ADR 0004 · Brain provider và thẩm quyền sử dụng evidence
 
-Status **ACCEPTED WITH CONDITIONS** từ 2026-11-21 cho nội dung tại commit `7b19e73986e552abc25a1bf1953c7b754c5f0cbc` (SHA-256 `d054fc03d992f77776461d45bf19cb2c021a5f3c757b27c83eabd1da53d9ad17`); phần Status và Disposition dưới đây được ghi sau khi chấp nhận nên không nằm trong digest đó. Release verdict **NOT PRODUCTION READY**.
+Status **ACCEPTED WITH CONDITIONS** từ 2026-11-21 cho nội dung tại commit `7b19e73986e552abc25a1bf1953c7b754c5f0cbc` (SHA-256 `d054fc03d992f77776461d45bf19cb2c021a5f3c757b27c83eabd1da53d9ad17`); phần Status và Disposition dưới đây được ghi sau khi chấp nhận nên không nằm trong digest đó. Release verdict **NOT PRODUCTION READY**. ADR này thay thế một phần [ADR 0001](0001-v2-architecture.md): các lựa chọn retrieval, index và embedding ở §1, §2 và §4; phần còn lại của ADR 0001 giữ nguyên hiệu lực.
 
 ## Bối cảnh và phương án
 

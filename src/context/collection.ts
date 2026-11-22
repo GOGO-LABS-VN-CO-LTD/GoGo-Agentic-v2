@@ -107,6 +107,10 @@ export class ContextCollector {
     private readonly resolve: ResolveEvidence, private readonly receipt: (receipt: DenialReceipt) => void,
     private readonly policy: IngressPolicy, private readonly consent?: ExportConsent, private readonly now = Date.now) {}
 
+  allowsCitationPurpose(purpose: string): boolean {
+    return this.purposes.read === purpose;
+  }
+
   async use<T>(context: TenantContext, target: GoalPath, items: readonly ScopedEvidence[], stage: Stage, caller: AbortSignal,
     consume: (items: readonly Collected[], signal: AbortSignal, sql?: Sql) => T | Promise<T>): Promise<T> {
     const path = GoalPathSchema.parse({ scope: target.scope, goalId: target.goalId });
@@ -169,6 +173,7 @@ export class ContextCollector {
     // Product reasoning has no Personal export route.
     const allowedScope = item.scope.kind !== 'personal_domain' && (!('productId' in item.scope) || sameScope(item.scope, path.scope));
     const operation = action === 'read' ? 'evidence.read' : 'evidence.export';
+    signal.throwIfAborted();
     const registered = allowedScope ? await this.resolve(context, path, item, signal) : undefined;
     const parsedBinding = Binding.safeParse(registered?.binding);
     const binding = parsedBinding.data;

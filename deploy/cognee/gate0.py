@@ -4,11 +4,13 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import plistlib
 import re
+import secrets
 import signal
 import stat
 import subprocess
@@ -30,6 +32,8 @@ COMPOSE = DOCKER + ["compose", "-p", PROJECT, "--env-file", "/dev/null",
                     "-f", str(HERE / "compose.yml")]
 MiB = 1024**2
 GiB = 1024**3
+# Owner 2026-11-21: Cognee RAM cap 3 -> 6 GiB (compose.yml); CPU 2 and disk 10 GiB unchanged.
+COGNEE_MEMORY = 6 * GiB
 DEFAULT_BASELINE_WORKERS = 2
 STOP = Event()
 
@@ -42,13 +46,13 @@ def utc():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def run(args, label, *, timeout=4, data=None, binary=False, workload=False):
+def run(args, label, *, timeout=4, data=None, binary=False, workload=False, env=None):
     if workload and STOP.is_set():
         raise Blocked("Observation interrupted")
     try:
         with subprocess.Popen(args, cwd=ROOT, stdin=subprocess.PIPE if data is not None
                               else subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, start_new_session=True) as process:
+                              stderr=subprocess.DEVNULL, start_new_session=True, env=env) as process:
             deadline = monotonic() + timeout
             try:
                 while True:
@@ -249,7 +253,7 @@ def footprint(image_size, models_size, run_id):
         return {}
     pid, writable, logs, cpu, memory, swap, ports, networks, network = output[2:]
     if (cpu, memory, swap, ports, networks, network) != (
-            "2000000000", str(3 * GiB), str(3 * GiB), "0", "1", "internal"):
+            "2000000000", str(COGNEE_MEMORY), str(COGNEE_MEMORY), "0", "1", "internal"):
         raise Blocked("Cognee runtime limits or network attachments differ from the approved Compose service")
     if run(DOCKER + ["network", "inspect", "--format", "{{.Internal}}", network_name],
            "Cognee internal network check").strip() != "true":
@@ -562,6 +566,18 @@ def client(images, run_id, operation, config=None, timeout=15, private=None):
     return run(args, "Cognee " + operation, timeout=timeout, data=config, workload=True)
 
 
+def auth_environment():
+    # One JWT secret per Gate 0 run, set when phase b creates Cognee. Phases c-e never recreate it,
+    # and a worker restart keeps the run's tokens valid. The secret exists only in the environment of
+    # this one Compose process: never argv, a log, the report or evidence.
+    return {**os.environ, "BRAIN_JWT_SECRET": secrets.token_hex(32)}
+
+
+def check_auth_secret():
+    run(COMPOSE + ["exec", "-T", "cognee", "sh", "-ec", 'test -n "$FASTAPI_USERS_JWT_SECRET"'],
+        "Cognee auth secret is not pinned for this run", timeout=15, workload=True)
+
+
 def wait_ready(check, label, seconds=120):
     until = monotonic() + seconds
     while not STOP.is_set() and monotonic() < until:
@@ -580,9 +596,11 @@ def work(phase, directory, images, run_id, ready):
     if phase == "b":
         start = monotonic()
         run(COMPOSE + ["-f", "-", "up", "-d", "--no-recreate", "--pull", "never", "--no-build", "cognee"],
-            "Cognee cold start", timeout=120, data=compose_config(run_id), workload=True)
+            "Cognee cold start", timeout=120, data=compose_config(run_id), workload=True,
+            env=auth_environment())
         wait_ready(lambda: client(images, run_id, "ready", timeout=12),
                    "Cognee did not become healthy with authentication enforced")
+        check_auth_secret()
         ready.set()
         cold_ms = round((monotonic() - start) * 1000)
         STOP.wait(30)
@@ -728,7 +746,7 @@ STOP_COLUMNS = {
 }
 
 THRESHOLDS = [
-    ("CPU / RAM / disk", "Cognee ≤ 2 CPU / 3 GiB / 10 GiB"),
+    ("CPU / RAM / disk", "Cognee ≤ 2 CPU / 6 GiB / 10 GiB"),
     ("S-1 / S-2", "Zero CI workers before and during b–e"),
     ("S-3", "Host ≥ 40 GiB, Colima ≥ 8 GiB free"),
     ("S-4", "Swap used ≤ 512 MiB and run growth ≤ 256 MiB"),
@@ -825,6 +843,45 @@ def record_blocked(path, reason, samples, evidence):
         print("Could not persist BLOCKED evidence", file=sys.stderr)
 
 
+# Owner decisions that authorize a Gate 0 deviation. The file is version controlled with this script and lands
+# through the reviewed control PR; Gate 0 refuses a dirty or untracked checkout, so the run uses the registry at the
+# reviewed SHA. The caller names a decision; it never supplies the record, its hash, date or signer.
+DECISIONS = Path(__file__).with_name("owner-decisions.json")
+
+
+def owner_decision(reference, registry=None):
+    """Resolve `<source> <YYYY-MM-DD> <ID>` against the registry entry that authorizes a zero-worker phase a.
+
+    Returns the registry fields recorded as evidence, or raises ValueError.
+    """
+    match = re.fullmatch(r"([a-z0-9-]+) (\d{4}-\d{2}-\d{2}) ([A-Z0-9-]+)", reference or "")
+    if not match:
+        raise ValueError("--owner-decision-ref must be '<source> <YYYY-MM-DD> <ID>' of a registered Owner decision")
+    source, decided, identifier = match.groups()
+    path = registry or DECISIONS
+    try:
+        raw = path.read_bytes()
+        entries = json.loads(raw)["decisions"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ValueError("Owner decision registry is unreadable") from None
+    found = [entry for entry in entries if isinstance(entry, dict) and entry.get("id") == identifier]
+    if len(found) != 1:
+        raise ValueError(f"--owner-decision-ref {identifier} is not a registered Owner decision")
+    entry = found[0]
+    record = entry.get("record")
+    if (entry.get("source"), entry.get("date")) != (source, decided):
+        raise ValueError(f"--owner-decision-ref source or date disagrees with registered decision {identifier}")
+    if entry.get("signer") != "Owner":
+        raise ValueError(f"Registered decision {identifier} is not signed by the Owner")
+    if (not isinstance(record, str) or hashlib.sha256(record.encode("utf-8")).hexdigest() != entry.get("record_sha256")
+            or decided not in record or identifier not in record):
+        raise ValueError(f"Registered decision {identifier} record does not match its digest, date and ID")
+    if entry.get("authorizes") != {"command": "gate0", "phase": "a", "baseline_workers": 0}:
+        raise ValueError(f"Registered decision {identifier} does not authorize a zero-worker phase a")
+    return {"id": identifier, "source": source, "date": decided, "signer": "Owner",
+            "record_sha256": entry["record_sha256"], "registry_sha256": hashlib.sha256(raw).hexdigest()}
+
+
 def phase_order_error(directory, phase):
     if (directory / f"{phase}.jsonl").exists() or (directory / f"{phase}.json").exists():
         return "This phase has already started; preserve its evidence"
@@ -836,8 +893,9 @@ def phase_order_error(directory, phase):
 
 
 def measure(directory, host, command, phase, *, baseline_workers=DEFAULT_BASELINE_WORKERS,
-            owner_decision_ref=None):
-    evidence = {"baseline_workers": baseline_workers, "owner_decision_ref": owner_decision_ref} if phase == "a" else {}
+            owner_decision_ref=None, owner_decision_record=None):
+    evidence = {"baseline_workers": baseline_workers, "owner_decision_ref": owner_decision_ref,
+                "owner_decision": owner_decision_record} if phase == "a" else {}
     samples = []
     keep_project = False
     cleaned = False
@@ -924,7 +982,7 @@ def execute(args):
                 save(directory / "cleanup.json", {"utc": utc()})
             return
         measure(directory, host, args.command, args.phase or "b", baseline_workers=args.baseline_workers,
-                owner_decision_ref=args.owner_decision_ref)
+                owner_decision_ref=args.owner_decision_ref, owner_decision_record=args.owner_decision)
 
 
 def main():
@@ -934,7 +992,8 @@ def main():
     parser.add_argument("--baseline-workers", type=int, choices=(0, DEFAULT_BASELINE_WORKERS), default=None,
                         help="required ordinary CI workers in phase a (default: 2)")
     parser.add_argument("--owner-decision-ref", type=str.strip,
-                        help="recorded Owner decision required for a phase-a baseline with zero workers")
+                        help="'<source> <YYYY-MM-DD> <ID>' of a decision in owner-decisions.json that authorizes "
+                             "a phase-a baseline with zero workers")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("preflight").add_argument("phase", choices="abcde", nargs="?")
     sub.add_parser("phase").add_argument("phase", choices="abcde")
@@ -948,9 +1007,12 @@ def main():
             parser.error("baseline options are only valid for phase a or preflight a")
     if args.baseline_workers is None:
         args.baseline_workers = DEFAULT_BASELINE_WORKERS
+    args.owner_decision = None
     if args.baseline_workers == 0:
-        if not args.owner_decision_ref or not args.owner_decision_ref.isprintable():
-            parser.error("--owner-decision-ref must be a nonempty, single-line reference for --baseline-workers 0")
+        try:
+            args.owner_decision = owner_decision(args.owner_decision_ref)
+        except ValueError as error:
+            parser.error(f"{error} for --baseline-workers 0")
     elif args.owner_decision_ref is not None:
         parser.error("--owner-decision-ref requires --baseline-workers 0")
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):

@@ -270,8 +270,10 @@ export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMig
   // SQL files are a deployment artifact next to src or two directories above the emitted module.
   const directory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';
   const registered = release === 'recovery/014' ? [...migrations, '0027_policy_recovery.sql'] : migrations;
-  const sources = new Map(await Promise.all(registered.map(async name =>
-    [name, await readFile(new URL(directory + name, import.meta.url), 'utf8')] as const)));
+  const scripts = new Map(await Promise.all(registered.map(async name => {
+    const sql = await readFile(new URL(directory + name, import.meta.url), 'utf8');
+    return [name, { sql, digest: sha256(sql) }] as const;
+  })));
   await withConnection(pool, client => transaction(client, async sql => {
     await sql.query('SET LOCAL ROLE v2_owner');
     await sql.query("SELECT pg_advisory_xact_lock(171, 1)");
@@ -289,21 +291,20 @@ export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMig
     }
     if (history.rows.length > names.length) return deny('unknown_migration_history');
     for (const [index, name] of names.entries()) {
-      const source = sources.get(name);
-      if (source === undefined) return deny('unknown_migration_history');
-      const checksum = sha256(source);
+      const script = scripts.get(name);
+      if (!script) return deny('unknown_migration_history');
       const previous = history.rows[index];
       if (previous) {
-        if (previous.ordinal !== index + 1 || previous.name !== name || previous.digest !== checksum) {
+        if (previous.ordinal !== index + 1 || previous.name !== name || previous.digest !== script.digest) {
           return deny('migration_history_mismatch');
         }
       } else {
-        await sql.query(source);
+        await sql.query(script.sql);
         if (name === '0011_reasoning_recovery.sql') {
           const { migrateReasoningContent } = await import('../reasoning/migrate.ts');
           await migrateReasoningContent(sql, reasoningKeys);
         }
-        await sql.query('INSERT INTO public.v2_migration_history VALUES ($1, $2, $3)', [index + 1, name, checksum]);
+        await sql.query('INSERT INTO public.v2_migration_history VALUES ($1, $2, $3)', [index + 1, name, script.digest]);
       }
     }
   }));

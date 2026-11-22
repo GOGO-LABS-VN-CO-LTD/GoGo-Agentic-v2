@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { TestContext } from 'node:test';
+import { MockActivityEnvironment } from '@temporalio/testing';
+import type { BrainTurnOutcome, BrainTurns } from '../../src/brain/activity.ts';
+import { EvidenceFailure } from '../../src/context/collection.ts';
+import type { Collected, ScopedEvidence } from '../../src/context/collection.ts';
+import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { DockerLauncher } from '../../src/launcher/docker.ts';
+import { ProviderSlots } from '../../src/launcher/slots.ts';
+import { critiqueRequests } from '../../src/planning/critique.ts';
+import type { PlanCritic } from '../../src/planning/critique.ts';
+import { ConnectionBroker } from '../../src/persistence/postgres.ts';
+import { createReasoningActivity } from '../../src/reasoning/activity.ts';
+import { ROUTES } from '../../src/reasoning/routes.ts';
+import type { Role } from '../../src/reasoning/routes.ts';
+import { parseTurn } from '../../src/reasoning/store.ts';
+import type { Checkpoint, ReasoningStore } from '../../src/reasoning/store.ts';
+import { reasoningActivities } from '../../src/temporal/activities.ts';
+import type { GoalOrder } from '../../src/temporal/store.ts';
+import { authenticate, effectAuthority, epoch, gogo, hash, planAuthority, start } from '../contracts/fixtures.ts';
+import { brainWorld, goal, runId, workflowId } from './activity-fixture.ts';
+
+const commit = 'a'.repeat(40);
+export const anchor = { ref: { goal: 'c'.repeat(64), lineage: runId }, cursor: { sequence: 1, token: 'b'.repeat(64) } };
+const policy = { effectiveConfigDigest: hash, ownerEnabledCompact: false, infrastructure: false, securitySensitive: false,
+  skillDigest: hash };
+const requirements = { acceptance: [], contracts: [] };
+
+function turnFor(role: Role, input: ScopedEvidence, critiqueRequestDigest?: string) {
+  const args = { role, snapshot: { repositoryId: 'repo-1', commit, files: [{ path: 'README.md', digest: input.ref.digest }] },
+    input, evidence: [], grantEpoch: epoch, previous: null, ...(critiqueRequestDigest ? { critiqueRequestDigest } : {}) };
+  const bound = effectAuthority(planAuthority(), null).recordedIntent;
+  const intent = { ...bound, approvedAction: { ...bound.approvedAction, argumentsDigest: canonicalDigest(args) } };
+  const deliveryAttemptId = `${role}-attempt`;
+  const attempt = { version: 1, path: intent.path, logicalActionId: intent.logicalActionId, deliveryAttemptId, sequence: 1, recordedAt: start };
+  const { provider, family, model, ledger } = ROUTES[role];
+  const invocation = { version: 1, invocationId: `${role}-invocation`, scope: gogo, costCenterId: 'gogo', brainId: null,
+    issueId: '9', agentRole: role, phase: critiqueRequestDigest ? 'critique' : 'execute', traceId: 'trace-1', correlationId: 'trace-1',
+    route: ledger, requested: { provider, family, model }, billingAccountId: 'host', reservedAt: start,
+    work: { kind: 'execution', run: intent.path, deliveryAttemptId, fixRoundId: intent.fixRoundId } };
+  return parseTurn({ args, intent, attempt, invocation });
+}
+
+// The real reasoning Activity with a stub store: the Brain gate must run before
+// assembly, budget reservation and any model launch.
+export async function harness(t: TestContext, role: Role,
+  options: { critique?: boolean; stopAtAssembly?: boolean; text?: string } = {}) {
+  const world = brainWorld(options.text);
+  const outcomes: BrainTurnOutcome[] = [];
+  const brain: BrainTurns = async (turn, signal) => {
+    const outcome = await world.turns(turn, signal);
+    outcomes.push(outcome);
+    return outcome;
+  };
+  const request = critiqueRequests(planAuthority().plan, policy, requirements, [world.evidence], hash)[0];
+  assert.ok(request);
+  const turn = turnFor(role, world.evidence, options.critique ? canonicalDigest(request) : undefined);
+  const item: Collected = { bytes: world.bytes, ref: world.evidence.ref, provenance: {
+    ref: world.evidence.ref, ownershipRoot: gogo, brain: world.evidence.brain,
+    origin: { kind: 'file', repositoryId: 'repo-1', installationId: 'install-1', sourceRevision: commit, locator: 'README.md' },
+    collector: 'fixture', collectedAt: start, freshUntil: '2026-12-31T00:00:00Z', corpusRevision: 'fixture',
+    brainAclRevision: hash, lineage: [], contentDigest: world.evidence.ref.digest } };
+  const calls = { stages: [] as string[], reserve: 0, checkpoints: [] as Checkpoint[], notices: [] as string[], apiTurn: 0,
+    finish: 0, defer: 0, prepare: 0, effects: 0, planDigests: 0, recipients: 0 };
+  const store = {
+    context: authenticate('worker'),
+    load: () => Promise.resolve({ kind: 'ready' as const, turn, ownerTask: { objective: 'Read the frozen Brain evidence.' } }),
+    evidence: <T>(_path: unknown, _args: unknown, stage: string, signal: AbortSignal,
+      consume: (items: readonly Collected[], signal: AbortSignal) => T | Promise<T>) => {
+      calls.stages.push(stage);
+      if (stage === 'assembly' && options.stopAtAssembly) return Promise.reject(new EvidenceFailure('stale_evidence'));
+      return Promise.resolve(consume([item], signal));
+    },
+    deliverNotice: () => Promise.resolve(false),
+    confirmedCritique: () => Promise.resolve(null),
+    reserve: () => { calls.reserve++; return Promise.resolve(false); },
+    checkpoint: (record: Checkpoint) => {
+      calls.checkpoints.push(record);
+      return Promise.resolve({ evidenceId: `checkpoint-${calls.checkpoints.length}`, revision: 1, digest: hash });
+    },
+    notice: (_path: unknown, _sequence: unknown, _attempt: unknown, _provider: unknown, code: string) => {
+      calls.notices.push(code);
+      return Promise.resolve();
+    },
+    hasPreparation: () => Promise.resolve(true),
+  };
+  const fail = () => assert.fail('unexpected launch, effect or persistence path');
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'v2-brain-reasoning-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const slots = new ProviderSlots(':memory:');
+  t.after(() => slots.close());
+  const image = `sha256:${hash}`;
+  const launcher = new DockerLauncher(fail, { image, egressImage: image, operatorHome: root, daemonId: 'fixture', egressPrefix: 'fixture' });
+  t.mock.method(launcher, 'prepare', () => { calls.prepare++; return fail(); });
+  type Review = PlanCritic['review'];
+  const critic = {
+    review: async (...[context, , , signal, selected]: Parameters<Review>) => {
+      assert.equal(selected?.requestDigest, canonicalDigest(request));
+      const result = await selected.dispatch.run(context, request, signal);
+      assert.equal(result.kind, 'invalid_input');
+      return result as Awaited<ReturnType<Review>>;
+    },
+  };
+  const run = await createReasoningActivity({
+    store: store as unknown as ReasoningStore, slots, launcher, root, window: 'fixture',
+    broker: new ConnectionBroker({ connect: fail, end: fail }, { head: fail }),
+    // Effect dispatch, plan approval digests and handoff recipients are the paths a tool call or
+    // approval would take. Each is counted and fails the turn if reached.
+    resolveEffect: () => { calls.effects++; return fail(); },
+    resolvePlanDigests: () => { calls.planDigests++; return fail(); },
+    recipient: () => { calls.recipients++; return fail(); }, notify: fail,
+    requirements: () => Promise.resolve(requirements),
+    v1Permit: () => Promise.resolve(() => {}),
+    apiTurn: () => { calls.apiTurn++; return fail(); },
+    brain,
+    critique: { critic: critic as unknown as PlanCritic, resolve: () => Promise.resolve({
+      candidate: { plan: planAuthority().plan, canonicalBytes: '', digest: hash },
+      authority: { live: planAuthority(), policy, requirements, evidence: [world.evidence], readAuthor: fail },
+    }) },
+  });
+  const path = { scope: goal.scope, goalId: goal.goalId };
+  const order = {
+    candidate: () => Promise.resolve({ status: 'ready', path }),
+    claim: () => Promise.resolve({ status: 'ready', path }),
+    finish: () => { calls.finish++; return Promise.resolve('advanced'); },
+    defer: () => { calls.defer++; return Promise.resolve('queued'); },
+  } as unknown as GoalOrder;
+  const activities = reasoningActivities(order, run);
+  const { reason } = activities;
+  const invoke = (info: { activityId?: string; attempt?: number } = {}) => new MockActivityEnvironment({
+    workflowExecution: { workflowId, runId }, activityId: info.activityId ?? '1', attempt: info.attempt ?? 1,
+  }).run(reason, anchor);
+  return { world, calls, outcomes, invoke, request, activities };
+}
+

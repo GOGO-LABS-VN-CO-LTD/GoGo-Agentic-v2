@@ -1,0 +1,103 @@
+name: Trusted admission executor
+on:
+  workflow_run:
+    workflows: [Trusted admission request]
+    types: [completed]
+permissions:
+  contents: read
+jobs:
+  plan:
+    if: github.event.workflow_run.conclusion == 'success' && github.ref == 'refs/heads/develop' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    # Private artifact and PR metadata reads are confined to this control job.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      request: ${{ steps.plan.outputs.request }}
+      artifact: ${{ steps.plan.outputs.artifact }}
+      coordinator: ${{ steps.plan.outputs.coordinator }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.22.2
+      - name: Validate controller request
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ADMISSION_CHECK_RUN_ID: ${{ job.check_run_id }}
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node tools/trusted-admission/control.ts plan
+  suite:
+    needs: plan
+    name: Admission / ${{ matrix.slot }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.22.2
+      - name: Admission host gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ADMISSION_CHECK_RUN_ID: ${{ job.check_run_id }}
+          ADMISSION_REQUEST: ${{ needs.plan.outputs.request }}
+          ADMISSION_REQUEST_ARTIFACT: ${{ needs.plan.outputs.artifact }}
+          ADMISSION_SLOT: ${{ matrix.slot }}
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          if [[ "$ADMISSION_SLOT" != none ]] && [[ "$(cat tools/trusted-admission/guest-image.json)" != null ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso
+          fi
+          node tools/trusted-admission/gate.ts "$RUNNER_TEMP/admission-job"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: admission-job-${{ github.run_attempt }}-${{ matrix.slot }}
+          path: ${{ runner.temp }}/admission-job/manifest.json
+          if-no-files-found: error
+          retention-days: 3
+  collect:
+    needs: [plan, suite]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.22.2
+      - name: Bind job IDs and write the executor receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ADMISSION_CHECK_RUN_ID: ${{ job.check_run_id }}
+          ADMISSION_PLAN_CHECK_RUN_ID: ${{ needs.plan.outputs.coordinator }}
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node tools/trusted-admission/control.ts collect "$RUNNER_TEMP/admission-result"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: admission-result-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/admission-result/manifest.json
+          if-no-files-found: error
+          retention-days: 3

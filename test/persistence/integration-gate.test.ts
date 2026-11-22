@@ -65,7 +65,7 @@ void test('CI requires every direct case in each named Temporal suite', async t 
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
   const matrix = workflow.split('\n  integration-suite:\n')[1]?.split('\n  integration:\n')[0];
   assert.ok(matrix);
-  assert.ok(matrix.includes("runs-on: ${{ matrix.kind == 'temporal' && 'sengi-basic-4-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2604' }}"));
+  assert.ok(matrix.includes('runs-on: blacksmith-4vcpu-ubuntu-2604'));
   const heading = '      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})\n        id: temporal-gate\n';
   const step = matrix.split(heading)[1]?.split('\n      - name:')[0];
   assert.ok(step, 'expected Temporal gate step');
@@ -80,7 +80,8 @@ void test('CI requires every direct case in each named Temporal suite', async t 
   await writeFile(join(directory, 'npm'), '#!/bin/sh\ntest "$1" = run && test "$2" = "$EXPECTED_SCRIPT" && cat tap.log\n', { mode: 0o700 });
 
   const temporalShards = integrationShards.filter(shard => shard.kind === 'temporal');
-  assert.equal(temporalShards.length, 2);
+  assert.deepEqual(temporalShards.map(shard => shard.name).sort(),
+    ['integration-temporal-brain', 'integration-temporal-lifecycle', 'integration-temporal-workflow']);
   for (const { name, script, title, minimum } of temporalShards) {
     const report = (count: number, outcome = `ok 2 - ${title}`) =>
       `ok 1 - container builder\n# Subtest: ${title}\n        ok 1 - nested case\n` +

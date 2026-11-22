@@ -40,7 +40,7 @@ jobs:
     needs: plan
     name: Admission / ${{ matrix.slot }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 32
+    timeout-minutes: 36
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -52,6 +52,18 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22.22.2
+      - name: Enable KVM for the admission guest
+        env:
+          ADMISSION_SLOT: ${{ matrix.slot }}
+        # Always runs so the host gate keeps a fixed step number; KVM is needed only when a guest boots.
+        run: |
+          if [[ "$ADMISSION_SLOT" != none ]] && [[ "$(cat tools/trusted-admission/guest-image.json)" != null ]]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+            sudo udevadm settle
+            test -w /dev/kvm
+          fi
       - name: Admission host gate
         env:
           GH_TOKEN: ${{ github.token }}

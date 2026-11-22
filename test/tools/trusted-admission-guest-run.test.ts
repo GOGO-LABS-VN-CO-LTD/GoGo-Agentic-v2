@@ -1,0 +1,106 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { test } from 'node:test';
+import type { TestContext } from 'node:test';
+import { hash } from '../../tools/trusted-admission/contract.ts';
+import { runGuest } from '../../tools/trusted-admission/gate.ts';
+import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
+
+const head = 'a'.repeat(40);
+const input = { head, pack: Buffer.from('candidate pack bytes'), script: 'test:fixture' };
+const image = (content: string) => ({ url: 'https://images.example.test/admission.qcow2', sha256: hash(content) });
+
+void test('GOGO-82 T1 the image download has its own limit above the default host command timeout', () => {
+  const calls: { tool: string; args: string[]; timeout: number }[] = [];
+  const host: GuestHost = {
+    run: (tool, args, { timeout }) => {
+      calls.push({ tool, args, timeout });
+      if (tool === 'curl') throw new Error('stop after download');
+      return Buffer.alloc(0);
+    },
+    boot: () => assert.fail('boot must not run'),
+  };
+  assert.throws(() => runGuest(image('unused'), input, host), /stop after download/);
+  const xorriso = calls.find(call => call.tool === 'xorriso');
+  const curl = calls.find(call => call.tool === 'curl');
+  assert.ok(xorriso && curl);
+  assert.equal(xorriso.timeout, 180_000);
+  const flag = curl.args.indexOf('--max-time');
+  assert.ok(flag >= 0, 'curl must bound the transfer itself');
+  const maxTime = Number(curl.args[flag + 1]);
+  assert.ok(Number.isInteger(maxTime) && maxTime >= 300, `--max-time ${maxTime}`);
+  // The process limit must outlast curl's own limit so curl, not SIGTERM, ends a slow transfer.
+  assert.ok(curl.timeout >= (maxTime + 30) * 1000, `timeout ${curl.timeout}`);
+  assert.deepEqual(curl.args.slice(-4), ['--output', 'guest.qcow2', '--url', 'https://images.example.test/admission.qcow2']);
+});
+
+// Fake host tools on PATH drive the real execFileSync/spawnSync paths without network, ISO tools or a VM.
+function fakeTools(t: TestContext, { content, info }: { content: string; info: object }) {
+  const dir = mkdtempSync(join(tmpdir(), 'admission-guest-run-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, 'bin');
+  const seen = join(dir, 'seen');
+  mkdirSync(bin);
+  mkdirSync(seen);
+  const marker = (name: string) => join(seen, name);
+  const tool = (name: string, lines: string[]) => writeFileSync(join(bin, name),
+    [`#!${process.execPath}`, "const fs = require('node:fs');", "const path = require('node:path');",
+      "const args = process.argv.slice(2);", ...lines].join('\n'), { mode: 0o755 });
+  tool('xorriso', [
+    "const seed = args.at(-1);",
+    `for (const file of fs.readdirSync(seed)) fs.copyFileSync(path.join(seed, file), path.join(${JSON.stringify(seen)}, 'seed-' + file));`,
+    "fs.writeFileSync(args[args.indexOf('-o') + 1], 'iso');",
+  ]);
+  tool('curl', [`fs.writeFileSync(args[args.indexOf('--output') + 1], ${JSON.stringify(content)});`]);
+  tool('sha256sum', [
+    "const digest = require('node:crypto').createHash('sha256').update(fs.readFileSync(args[0])).digest('hex');",
+    "console.log(digest + '  ' + args[0]);",
+  ]);
+  tool('qemu-img', [`fs.writeFileSync(${JSON.stringify(marker('qemu-img'))}, '');`, `console.log(${JSON.stringify(JSON.stringify(info))});`]);
+  tool('qemu-system-x86_64', [
+    `fs.writeFileSync(${JSON.stringify(marker('boot'))}, String(fs.statSync('guest.qcow2').mode & 0o777));`,
+    `fs.writeFileSync('status', ${JSON.stringify(`admission-v1 ${head} 0\n`)});`,
+    "process.stdout.write('TAP fixture\\n');",
+  ]);
+  const previous = process.env.PATH;
+  process.env.PATH = `${bin}${delimiter}${previous ?? '/usr/bin:/bin'}`;
+  t.after(() => { process.env.PATH = previous; });
+  return { booted: () => existsSync(marker('boot')), inspected: () => existsSync(marker('qemu-img')), seen: marker };
+}
+
+const qcow2 = { format: 'qcow2', 'virtual-size': 25769803776 };
+
+void test('GOGO-82 T5 runGuest boots a pinned standalone qcow2 with only the seed attached', t => {
+  const tools = fakeTools(t, { content: 'standalone image', info: qcow2 });
+  assert.deepEqual(runGuest(image('standalone image'), input), { status: `admission-v1 ${head} 0\n`, tap: 'TAP fixture\n' });
+  assert.equal(readFileSync(tools.seen('boot'), 'utf8'), String(0o400));
+  assert.equal(readFileSync(tools.seen('seed-head'), 'utf8'), `${head}\n`);
+  assert.equal(readFileSync(tools.seen('seed-command'), 'utf8'), 'test:fixture\n');
+  assert.equal(readFileSync(tools.seen('seed-candidate.pack'), 'utf8'), 'candidate pack bytes');
+  assert.equal(readFileSync(tools.seen('seed-guest.sh'), 'utf8'),
+    readFileSync(new URL('../../tools/trusted-admission/guest.sh', import.meta.url), 'utf8'));
+});
+
+void test('GOGO-82 T5 runGuest refuses an image whose sha256 differs from the pin before inspecting or booting it', t => {
+  const tools = fakeTools(t, { content: 'substituted image', info: qcow2 });
+  assert.throws(() => runGuest(image('pinned image'), input), /^Error: Admission guest image digest mismatch$/);
+  assert.equal(tools.inspected(), false);
+  assert.equal(tools.booted(), false);
+});
+
+void test('GOGO-82 T5 runGuest refuses a qcow2 that is not self-contained before booting it', async t => {
+  for (const [name, info] of [
+    ['backing file', { ...qcow2, 'backing-filename': '/var/tmp/base.img' }],
+    ['external data file', { ...qcow2, 'format-specific': { type: 'qcow2', data: { 'data-file': '/var/tmp/data.raw' } } }],
+    ['raw format', { ...qcow2, format: 'raw' }],
+  ] as const) {
+    await t.test(name, t => {
+      const tools = fakeTools(t, { content: 'pinned image', info });
+      assert.throws(() => runGuest(image('pinned image'), input), /^Error: Guest image must be self-contained$/);
+      assert.equal(tools.inspected(), true);
+      assert.equal(tools.booted(), false);
+    });
+  }
+});

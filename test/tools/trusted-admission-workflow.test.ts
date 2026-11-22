@@ -337,3 +337,30 @@ void test('S2 unprivileged suite jobs have no secrets, environment, Actions cach
       actions.filter(action => action?.startsWith('actions/checkout@')).length);
   }
 });
+
+void test('GOGO-82 T2 executor enables KVM in its own step before the host gate it binds', () => {
+  const suite = workflowText('executor').split('\n  suite:\n')[1]?.split('\n  collect:\n')[0];
+  assert.ok(suite);
+  assert.match(suite, /^    timeout-minutes: 36$/m);
+  const steps = suite.split(/^ {6}- /m).slice(1);
+  const kvm = steps.findIndex(step => step.startsWith('name: Enable KVM for the admission guest\n'));
+  const host = steps.findIndex(step => step.startsWith('name: Admission host gate\n'));
+  assert.ok(kvm >= 0 && host >= 0);
+  assert.equal(kvm, host - 1);
+  // GitHub numbers "Set up job" as step 1, so the gate's ordinal is its index plus two.
+  assert.equal(host + 2, gateStep);
+  const step = steps[kvm] ?? '';
+  // A step-level condition could change how the runner numbers steps; the guard lives in the script.
+  assert.doesNotMatch(step, /^ {8}if:/m);
+  const script = step.split('        run: |\n')[1] ?? '';
+  assert.deepEqual(script.trimEnd().split('\n').map(line => line.trim()), [
+    'if [[ "$ADMISSION_SLOT" != none ]] && [[ "$(cat tools/trusted-admission/guest-image.json)" != null ]]; then',
+    'echo \'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"\' | sudo tee /etc/udev/rules.d/99-kvm4all.rules',
+    'sudo udevadm control --reload-rules',
+    'sudo udevadm trigger --name-match=kvm',
+    'sudo udevadm settle',
+    'test -w /dev/kvm',
+    'fi',
+  ]);
+  assert.match(step, /^ {10}ADMISSION_SLOT: \$\{\{ matrix\.slot \}\}$/m);
+});

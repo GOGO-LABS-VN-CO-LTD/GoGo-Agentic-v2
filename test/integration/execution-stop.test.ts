@@ -113,7 +113,9 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     const since = Date.now();
     const contenders = [gogoTenant, productBTenant, thirdTenant].map((tenant, index) => ({ tenant, index, subject: lifecycle() }));
     const modes = ['graceful', 'ignore-term', 'escape', 'escape-ignore'] as const;
-    const expected = { 'graceful': ['TERM', 'INT'], 'ignore-term': ['KILL'], 'escape': ['TERM', 'INT'], 'escape-ignore': ['KILL'] } as const;
+    // 'none': the signal exec lost its result because the run ended the container under it; the
+    // stop is still proven by exit and removal readback, and KILL never happened.
+    const expected = { 'graceful': ['TERM', 'INT', 'none'], 'ignore-term': ['KILL'], 'escape': ['TERM', 'INT', 'none'], 'escape-ignore': ['KILL'] } as const;
     const results: StopResult[] = [];
     for (let iteration = 0; iteration < 20; iteration++) {
       const mode = modes[iteration % modes.length] ?? 'graceful';
@@ -184,8 +186,8 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     await notSignalled(b);
     await notSignalled(a);
     // Exact identity: verified stop, then release of the quarantined slot.
-    await assertVerified(await codex.stop(a), a.identity, ['TERM']);
-    await assertVerified(await claude.stop(b), b.identity, ['TERM']);
+    await assertVerified(await codex.stop(a), a.identity, ['TERM', 'none']);
+    await assertVerified(await claude.stop(b), b.identity, ['TERM', 'none']);
     assert.equal(codexSlots.read('codex'), null);
     mark('foreignIdentity', since);
   });
@@ -241,7 +243,7 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     slots.release(maintenance);
     const process = await startRunning(subject, 'graceful', { attemptId: 'attempt-maintenance-2' });
     assert.equal(slots.claim('codex', thirdTenant, 'maintenance-2', randomUUID()), null, 'maintenance waits for the run');
-    await assertVerified(await subject.stop(process), process.identity, ['TERM']);
+    await assertVerified(await subject.stop(process), process.identity, ['TERM', 'none']);
     slots.withdrawQueued('codex', thirdTenant, 'maintenance-2');
     mark('maintenance', since);
   });
@@ -284,7 +286,7 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     cancel.abort();
     const stopped = await subject.supervise(cancelled, cancel.signal);
     assert.ok('trigger' in stopped && stopped.trigger === 'cancel');
-    await assertVerified(stopped.result, cancelled.identity, ['TERM']);
+    await assertVerified(stopped.result, cancelled.identity, ['TERM', 'none']);
     mark('heartbeat', since);
   });
 
@@ -338,7 +340,7 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     assert.equal(during.containers, before.containers + 1);
     assert.equal(during.inventoryRecords, before.inventoryRecords + 1);
     assert.equal(during.slotHolders, before.slotHolders + 1);
-    await assertVerified(await lifecycle(docker, slots).stop(process), process.identity, ['TERM']);
+    await assertVerified(await lifecycle(docker, slots).stop(process), process.identity, ['TERM', 'none']);
     mark('publicEntry', since);
   });
 

@@ -19,7 +19,7 @@ const bootId = '0d4f7a9e-1111-4c2b-9a3e-5f6a7b8c9d0e';
 const limits = { startMs: 1_000, graceMs: 100, verifyMs: 1_000, heartbeatMs: 100, runMs: 60_000 };
 const ok = (output = ''): Result => ({ code: 0, output, interrupted: false, stderr: '' });
 
-function daemon(faults: { create?: 'interrupted' | 'reject'; signal?: number; rmLost?: boolean; rmAckLost?: boolean; ignoreTerm?: boolean } = {}) {
+function daemon(faults: { create?: 'interrupted' | 'reject'; signal?: number; signalExits?: boolean; rmLost?: boolean; rmAckLost?: boolean; ignoreTerm?: boolean } = {}) {
   const containers = new Map<string, Container>();
   const calls: string[][] = [];
   const stop = (c: Container, code: number) => {
@@ -62,7 +62,7 @@ function daemon(faults: { create?: 'interrupted' | 'reject'; signal?: number; rm
     }
     if (command === 'exec' && argv.includes('signal')) {
       const code = faults.signal ?? 0;
-      if (code === 0 && !faults.ignoreTerm) stop(c, 0);
+      if ((code === 0 || faults.signalExits) && !faults.ignoreTerm) stop(c, 0);
       return Promise.resolve({ code, output: '', interrupted: false });
     }
     if (command === 'exec' && argv.includes('inventory')) return Promise.resolve(ok('[{"pid":1,"ppid":0,"pgid":1,"start":"1"}]'));
@@ -158,6 +158,16 @@ void test('G5 unit: an unclear signal result (usage error or lost exec) quaranti
     assert.ok(!h.fake.calls.some(call => call[0] === 'kill'));
     assert.equal(h.slots.read('codex')?.state, 'quarantined');
   }
+});
+
+void test('G5 unit: a lost signal result is cleared only by readback of an exited container', async t => {
+  const h = harness(t, { signal: 137, signalExits: true });
+  const outcome = await h.lifecycle.start(fixtureAdmission(executionRequest()), spec);
+  assert.ok(outcome.kind === 'running');
+  const result = await h.lifecycle.stop(outcome.process);
+  assert.ok(result.outcome === 'verified_stopped' && result.signal === 'none', JSON.stringify(result));
+  assert.ok(!h.fake.calls.some(call => call[0] === 'kill'));
+  assert.equal(h.slots.read('codex'), null);
 });
 
 void test('G5 unit: TERM-ignoring workload escalates to KILL, then exit and removal readback release the slot', async t => {

@@ -286,12 +286,16 @@ export class ProcessLifecycle {
       if (observed.State.Running && first) {
         const sent = await this.docker(['exec', id, ...supervisor, 'signal', first, String(identity.pgid), identity.processStart],
           { timeout: limits.verifyMs });
-        // Never signal a reused PID or a foreign group. 4 = the group is already gone. Any other or
-        // unknown result leaves the outcome unclear, so the run is quarantined, not retried.
+        // Never signal a reused PID or a foreign group. 4 = the group is already gone.
         if (sent.code === 3 && !sent.interrupted) return this.#quarantine(record, 'identity_mismatch', id, identity);
-        if (sent.interrupted || (sent.code !== 0 && sent.code !== 4)) return this.#quarantine(record, 'signal_unconfirmed', id, identity);
-        if (sent.code === 0) signal = first;
+        const clear = !sent.interrupted && (sent.code === 0 || sent.code === 4);
+        if (clear && sent.code === 0) signal = first;
         observed = await this.#waitExit(id, limits.graceMs);
+        // An exec can lose its result when the signalled run ends the container under it. Only
+        // daemon readback of an exited container clears that; otherwise quarantine, never escalate.
+        if (!clear && (observed === 'unknown' || (observed !== 'absent' && observed.State.Running))) {
+          return this.#quarantine(record, 'signal_unconfirmed', id, identity);
+        }
       }
       if (observed !== 'absent' && (observed === 'unknown' || observed.State.Running)) {
         await this.docker(['kill', '--signal', 'KILL', id], { timeout: limits.verifyMs });

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { ApplicationFailure } from '@temporalio/activity';
 import { MockActivityEnvironment } from '@temporalio/testing';
 import { BrainTurnOutcomeSchema } from '../../src/brain/activity.ts';
@@ -223,5 +224,56 @@ void test('A3S10-F-03 through createProductionReasoning a failed audit write blo
     assert.deepEqual(h.calls.stages, ['selection', 'assembly']);
     assert.equal(h.calls.reserve, 1);
     assert.equal(db.statements.filter(entry => entry.statement.includes('INSERT INTO v2.brain_turn_records')).length, 1);
+  });
+});
+
+// A broker that models the transaction boundary: COMMIT happens only if `work` resolves, after `commitMs`.
+function transactionalBroker(insertMs: number, commitMs = 0) {
+  const state = { committed: 0, rolledBack: 0, statements: [] as string[] };
+  const broker: Pick<ConnectionBroker, 'run'> = {
+    run: async (_context, _request, work) => {
+      const sql: Sql = { query: async statement => {
+        state.statements.push(statement);
+        if (statement.includes('INSERT')) await delay(insertMs);
+        return { rows: [], rowCount: 1 };
+      } };
+      let result: Awaited<ReturnType<typeof work>>;
+      try {
+        result = await work(sql);
+      } catch (error) {
+        state.rolledBack++;
+        throw error;
+      }
+      await delay(commitMs);
+      state.committed++;
+      return result;
+    },
+  };
+  return { broker, state };
+}
+
+const recordBinding = Object.freeze({ temporal: Object.freeze({ workflowId, runId, activityId: '1', attempt: 1 }), path: goal,
+  participantId: 'builder:investigator', role: 'investigator', critiqueRequestDigest: null, deliveryAttemptId: 'attempt-1' });
+
+void test('A3S10-F-01 the audit deadline reaches the transaction: a late write rolls back, a returned callback commits', async t => {
+  await t.test('an INSERT that returns after the deadline rolls back instead of committing', async () => {
+    const db = transactionalBroker(150);
+    await assert.rejects(audited(db.broker, 50).record(recordBinding, { kind: 'none' }, new AbortController().signal),
+      /brain_record_timeout/);
+    await delay(250);
+    assert.deepEqual([db.state.committed, db.state.rolledBack], [0, 1], 'no late commit after the turn saw unavailable');
+  });
+  await t.test('the remaining budget bounds lock waits and statements in PostgreSQL', async () => {
+    const db = transactionalBroker(0);
+    await audited(db.broker, 400).record(recordBinding, { kind: 'none' }, new AbortController().signal);
+    const insert = db.state.statements.findIndex(statement => statement.includes('INSERT'));
+    const bound = db.state.statements.findIndex(statement => statement.includes("set_config('lock_timeout'")
+      && statement.includes("set_config('statement_timeout'"));
+    assert.ok(bound >= 0 && bound < insert, 'lock_timeout and statement_timeout are set before the INSERT');
+  });
+  await t.test('once the callback returned, the COMMIT result decides, not the timer', async () => {
+    const db = transactionalBroker(0, 150);
+    await audited(db.broker, 50).record(recordBinding, { kind: 'none' }, new AbortController().signal);
+    assert.deepEqual([db.state.committed, db.state.rolledBack], [1, 0]);
   });
 });

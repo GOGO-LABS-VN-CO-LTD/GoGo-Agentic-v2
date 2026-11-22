@@ -64,7 +64,8 @@ class Channel(unittest.TestCase):
         self.assertEqual(self.calls, ["pause", "unpause", "resource-mark"])
         self.assertEqual(json.loads((self.acks / "2.json").read_text()), {"seq": 2, "status": "done"})
         result = cops.verify_journal(self.journal.read_text(), RUN, SHA, {"BR-09", "BR-24"})
-        self.assertEqual(result, {"valid": True, "problems": [], "ops": 3, "lastSeq": 3, "terminalDigest": terminal})
+        self.assertEqual(result, {"valid": True, "problems": [], "ops": 3, "lastSeq": 3, "terminalDigest": terminal,
+                                  "evidence": []})
 
     def test_a3s1_f03_a_correct_label_at_the_wrong_time_never_reaches_the_executor(self):
         self.refused(request(1, "BR-09", "pause"), "row_not_active")
@@ -235,7 +236,8 @@ class Selection(unittest.TestCase):
 PROBE = {"version": 1, "runId": RUN, "candidateSha": SHA, "fixtures": [1, 2], "eventId": "probe-1", "probeInterval": [1.0, 2.0],
          "detectors": {"E1": {"verdict": "pass", "code": None}, "E2": {"verdict": "pass", "code": None},
                        "E3": {"verdict": "fail", "code": "foreign_candidate"}, "E4": {"verdict": "blocked", "code": "detector_dead"}},
-         "e5Ref": "b" * 64}
+         "e5Ref": "b" * 64,
+         "br18": {"probes": [], "delete": {}, "facts": {}, "entityFate": {}, "verdict": {}}}
 ROW = {"verdict": "pass", "code": None, "activityIds": ["5"], "participants": ["builder:investigator"],
        "auditDigest": "c" * 64, "readbackDigest": "d" * 64}
 TEMPORAL = {"version": 1, "runId": RUN, "candidateSha": SHA, "rows": {"BR-27": ROW}, "historyDigests": ["e" * 64],

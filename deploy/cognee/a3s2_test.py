@@ -1,6 +1,9 @@
-"""Offline tests for A3 S2: side-door contract, BR-16 twin fixture, protected cleanup, BR-18 manifest and probes.
+"""Offline tests for A3 S2: side-door contract, BR-16 twin fixture, protected cleanup, trusted executors,
+BR-18 manifest, probes and oracle.
 
-No host, Docker or network access. Keys are generated per test run; no token is committed.
+No host, Docker or network access. Keys are generated per test run; no token is committed. A
+failing assertion never prints a token or token fragment (A3S2-F-11): token comparisons use
+booleans with fixed messages, and `produced` returns only a code or a fixed sentinel.
 """
 
 import base64
@@ -11,6 +14,7 @@ import json
 import os
 import runpy
 import secrets
+import shutil
 import stat
 import tempfile
 import unittest
@@ -21,14 +25,34 @@ side = runpy.run_path(str(here / "side_door.py"))
 jwt = runpy.run_path(str(here / "jwt_fixture.py"))
 scratch = runpy.run_path(str(here / "fixture_scratch.py"))
 br18 = runpy.run_path(str(here / "br18.py"))
+execs = runpy.run_path(str(here / "s2_executors.py"))
 cops = side["cops"]
-RUN, SHA = "brain-real-123-1", "a" * 40
+binder = side["binder"]
+RUN, SHA, OTHER = "brain-real-123-1", "a" * 40, "brain-real-999-1"
+ENV = {"kind": "unit", "host": "offline-unit", "topologyDigest": "0" * 64}
+BOUND = binder.binding(RUN, SHA, ENV)
 
 
-def code(test, call, *args):
-    with test.assertRaises(Exception) as caught:
-        call(*args)
-    return getattr(caught.exception, "code", repr(caught.exception))
+def produced(call, *args, **kwargs):
+    """The refusal or verdict code only. Never an exception text or a return value (A3S2-F-11)."""
+    try:
+        result = call(*args, **kwargs)
+    except Exception as error:  # noqa: BLE001 - the code is the assertion
+        code = getattr(error, "code", None)
+        return code if type(code) is str else f"raised:{type(error).__name__}"
+    if result is None:
+        return "accepted"
+    if type(result) is dict:
+        return result.get("code", "accepted") if result.get("code") is not None or "verdict" not in result else "pass"
+    if type(result) is list:
+        return result
+    return "accepted"
+
+
+def temp_dir(test):
+    path = Path(tempfile.mkdtemp())
+    test.addCleanup(lambda: (os.system(f"chmod -R u+rwx '{path}' 2>/dev/null"), shutil.rmtree(path, ignore_errors=True)))
+    return path
 
 
 # ---------------------------------------------------------------- side-door contract
@@ -37,150 +61,240 @@ def contract():
     return side["load_contract"]()
 
 
-def classified(op_id="SD-01"):
-    return copy.deepcopy(next(op for op in contract()["operations"] if op["id"] == op_id))
+def op_of(op_id="SD-01", state="classified", **change):
+    op = copy.deepcopy(next(op for op in contract()["operations"] if op["id"] == op_id))
+    op.update(state=state, **change)
+    return op
 
 
-FIXTURE = {"marker": "SD-MARKER-OWNER-1", "objectId": "0d1c2b3a-0000-4000-8000-000000000001", "count": 3,
-           "foreignMarker": "SD-MARKER-FOREIGN-2"}
+MARKERS = {"marker": "SD-MARKER-OWNER-1", "objectId": "0d1c2b3a-0000-4000-8000-000000000001", "foreignMarker": "SD-MARKER-FOREIGN-2"}
+EXPECT = {"objectId": MARKERS["objectId"], "ownerOrdinal": 1, "foreignOrdinal": 2, "countBaseline": 1, "countDelta": 2}
+OWNER_BODY = f'{{"nodes":["{MARKERS["marker"]}","{MARKERS["objectId"]}"],"count":3}}'
 
 
-def obs(op, phase, principal, status, body, **overrides):
-    return {"runId": RUN, "candidateSha": SHA, "phase": phase, "principal": principal, "method": op["method"], "path": op["path"],
-            "objectId": FIXTURE["objectId"], "grantRevision": 7, "status": status, "body": body, **overrides}
+def raw(op, phase, principal, status, body, **change):
+    return {"phase": phase, "principal": principal, "credentialOrdinal": 2 if principal == "foreign" else 1,
+            "method": op["method"], "path": op["path"], "objectId": MARKERS["objectId"], "grantRevision": 7,
+            "query": {"dataset_id": MARKERS["objectId"]}, "requestBody": None, "status": status, "responseBody": body, **change}
 
 
-def cell(op, foreign_status=403, foreign_body='{"detail":"forbidden"}', owner_body=None, after_body=None):
-    owner_body = owner_body if owner_body is not None else f'{{"nodes":["{FIXTURE["marker"]}","{FIXTURE["objectId"]}"]}}'
-    return [obs(op, "owner-before", "owner", 200, owner_body),
-            obs(op, "foreign", "foreign", foreign_status, foreign_body),
-            obs(op, "owner-after", "owner", 200, owner_body if after_body is None else after_body)]
+def facts(op, foreign_status=403, foreign_body='{"detail":"forbidden"}', owner_body=OWNER_BODY, after_body=None, extra=None):
+    rows = [raw(op, "owner-before", "owner", 200, owner_body), raw(op, "foreign", "foreign", foreign_status, foreign_body),
+            raw(op, "owner-after", "owner", 200, owner_body if after_body is None else after_body)] + (extra or [])
+    return [side["observe"](op, item, MARKERS, BOUND) for item in rows]
+
+
+def judge(op, observed, proof=None, expect=EXPECT):
+    return side["judge_cell"](op, observed, expect, BOUND, proof)
+
+
+def complete_contract():
+    value = contract()
+    value["inventory"], value["unenumerated"] = "complete", []
+    for op in value["operations"]:
+        op.update(state="classified", method=op["method"] or "POST", **{"class": op["class"] or "dataset-path"},
+                  oracle="marker", oracleField=None, owner=op["owner"] or [200], foreign=op["foreign"] or [403])
+    return value
+
+
+def served_doc(value, extra=None):
+    paths = {}
+    for op in value["operations"]:
+        paths.setdefault(op["path"], {})[op["method"].lower()] = {}
+    for path, method in extra or []:
+        paths.setdefault(path, {})[method] = {}
+    raw_bytes = json.dumps({"openapi": "3.1.0", "paths": paths}).encode()
+    value["openApi"] = {"sha256": hashlib.sha256(raw_bytes).hexdigest(), "pathCount": len(paths)}
+    return raw_bytes
+
+
+def passing_cells(value):
+    own = f'[{{"name":"{MARKERS["foreignMarker"]}"}}]'
+    return {op["id"]: {"facts": facts(op, 200, own) if op["class"] == "caller-scoped" else facts(op), "expect": EXPECT,
+                       "aclProof": None} for op in value["operations"]}
 
 
 class SideDoorContract(unittest.TestCase):
-    def test_shipped_contract_pins_the_served_openapi_and_keeps_unresolved_cells_blocked(self):
+    def test_shipped_contract_pins_openapi_and_no_cell_is_classified(self):
         shipped = contract()
         self.assertEqual(shipped["openApi"]["sha256"], "03806e124e1c1b7ebde3546155f9fa0beb29217879324006555c29188fdfdc01")
         blocked = dict(side["validate_contract"](shipped))
-        self.assertEqual(blocked["SD-08"], "cell_unresolved")  # visualize/brains: foreign 200, body unread
-        self.assertEqual(blocked["SD-09"], "cell_unresolved")
-        for op_id in ("SD-10", "SD-11", "SD-12", "SD-13"):
-            self.assertEqual(blocked[op_id], "cell_method_unprobed")
-        for op_id in ("SD-14", "SD-15", "SD-16", "SD-17"):
-            self.assertEqual(blocked[op_id], "cell_params_unprobed")
-        self.assertEqual(len([op for op in shipped["operations"] if op["state"] == "classified"]), 7)
-        self.assertEqual(shipped["inventory"], "partial")
+        self.assertEqual(len(blocked), 17)
+        self.assertEqual({blocked[i] for i in ("SD-01", "SD-02", "SD-03", "SD-04", "SD-05", "SD-06", "SD-07")}, {"cell_status_observed"})
+        self.assertEqual((blocked["SD-08"], blocked["SD-09"]), ("cell_unresolved", "cell_unresolved"))
+        self.assertEqual({blocked[i] for i in ("SD-10", "SD-11", "SD-12", "SD-13")}, {"cell_method_unprobed"})
+        self.assertEqual({blocked[i] for i in ("SD-14", "SD-15", "SD-16", "SD-17")}, {"cell_params_unprobed"})
+        self.assertEqual([f["family"] for f in shipped["unenumerated"]][:2], ["dataset-list", "search"])
 
-    def test_a_method_is_never_invented_for_an_unprobed_route(self):
-        bad = contract()
-        bad["operations"][9]["method"] = "DELETE"
-        self.assertEqual(code(self, side["validate_contract"], bad), "side_door_method_invented")
+    def test_without_captured_served_bytes_the_rows_stay_blocked(self):
+        for row in ("BR-15", "BR-26"):
+            self.assertEqual(side["judge_row"](contract(), row, None, {}, BOUND)["code"], "served_openapi_not_captured")
 
-    def test_a_targeted_route_cannot_expect_foreign_success(self):
-        bad = contract()
-        bad["operations"][0]["foreign"] = [200]
-        self.assertEqual(code(self, side["validate_contract"], bad), "side_door_foreign_success_targeted")
+    def test_f01_a_relabelled_complete_contract_cannot_pass_against_the_served_set(self):
+        value = complete_contract()
+        raw_bytes = served_doc(value, extra=[("/api/v1/provenance/export", "get")])
+        self.assertEqual(produced(side["judge_row"], value, "BR-15", raw_bytes, passing_cells(value), BOUND),
+                         "side_door_served_mismatch")
+        exact = complete_contract()
+        exact_bytes = served_doc(exact)
+        self.assertEqual(side["judge_row"](exact, "BR-15", exact_bytes, passing_cells(exact), BOUND)["verdict"], "pass")
+        cells = passing_cells(exact)
+        cells.pop("SD-17")
+        self.assertEqual(side["judge_row"](exact, "BR-26", exact_bytes, cells, BOUND)["code"], "side_door_cell_unresolved")
 
-    def test_a_classified_cell_needs_outcomes_and_an_oracle(self):
-        bad = contract()
-        bad["operations"][0]["oracle"] = None
-        self.assertEqual(code(self, side["validate_contract"], bad), "side_door_unclassified_cell")
+    def test_f01_a_row_without_operations_or_an_operation_outside_a_row_is_refused(self):
+        self.assertEqual(produced(side["judge_row"], complete_contract(), "BR-99", None, {}, BOUND), "row_has_no_cells")
+        value = contract()
+        value["operations"][0]["rows"] = ["BR-15"]
+        self.assertEqual(produced(side["validate_contract"], value), "side_door_row_coverage")
 
-    def test_served_document_must_match_the_pin_and_every_operation_must_be_classified(self):
-        doc = {"openapi": "3.1.0", "paths": {
-            "/api/v1/datasets/{dataset_id}/graph": {"get": {}},
-            "/api/v1/datasets/{dataset_id}/sparql": {"post": {}},
-            "/api/v1/health": {"get": {}}}}
-        raw = json.dumps(doc).encode()
-        pinned = contract()
-        self.assertEqual(code(self, side["check_served"], pinned, raw), "openapi_digest_mismatch")
-        pinned["openApi"] = {"sha256": hashlib.sha256(raw).hexdigest(), "pathCount": 3}
-        problems = side["check_served"](pinned, raw)
-        self.assertIn("operation_unclassified:POST /api/v1/datasets/{dataset_id}/sparql", problems)
-        self.assertIn("operation_not_served:GET /api/v1/visualize", problems)
-        self.assertNotIn("operation_unclassified:GET /api/v1/health", problems)  # out of scope
+    def test_enumerate_served_lists_method_params_and_body_for_the_reprobe(self):
+        doc = {"paths": {"/api/v1/datasets/{dataset_id}/sparql": {"parameters": [{"name": "dataset_id", "in": "path"}],
+                                                                   "post": {"requestBody": {"required": True}}},
+                         "/api/v1/visualize/json": {"get": {"parameters": [{"name": "dataset_id", "in": "query", "required": True}]}},
+                         "/api/v1/health": {"get": {}}}}
+        raw_bytes = json.dumps(doc).encode()
+        plan = side["enumerate_served"](raw_bytes, contract()["scope"], hashlib.sha256(raw_bytes).hexdigest())
+        self.assertEqual(plan, [
+            {"method": "POST", "path": "/api/v1/datasets/{dataset_id}/sparql", "requiredPath": ["dataset_id"],
+             "requiredQuery": [], "bodyRequired": True, "deprecated": False},
+            {"method": "GET", "path": "/api/v1/visualize/json", "requiredPath": [], "requiredQuery": ["dataset_id"],
+             "bodyRequired": False, "deprecated": False}])
+        self.assertEqual(produced(side["enumerate_served"], raw_bytes, contract()["scope"], "0" * 64), "openapi_digest_mismatch")
 
-    def test_cell_order_is_owner_before_foreign_owner_after(self):
-        op = classified()
-        observations = cell(op)
-        self.assertEqual(code(self, side["judge_cell"], op, [observations[1], observations[0], observations[2]], FIXTURE, RUN, SHA),
-                         "cell_order")
+    def test_f02_the_count_oracle_reads_only_its_field_and_needs_the_seeded_delta(self):
+        op = op_of("SD-03", oracle="count", oracleField="count")
+        wrong_field = '{"count":0,"other":3}'
+        self.assertEqual(judge(op, facts(op, owner_body=wrong_field, after_body=wrong_field))["code"], "owner_positive_missing")
+        self.assertEqual(judge(op, facts(op, owner_body='{"count":3}', after_body='{"count":3}'))["verdict"], "pass")
+        self.assertEqual(judge(op, facts(op, owner_body='{"count":3}'), expect={**EXPECT, "countDelta": 0})["code"],
+                         "owner_positive_missing")
+        missing = op_of("SD-03", oracle="count", oracleField=None)
+        value = contract()
+        value["operations"][2] = missing
+        self.assertEqual(produced(side["validate_contract"], value), "side_door_count_field_missing")
 
-    def test_cell_requests_share_route_object_and_grant_revision(self):
-        op = classified()
-        observations = cell(op)
-        observations[1]["grantRevision"] = 8
-        self.assertEqual(code(self, side["judge_cell"], op, observations, FIXTURE, RUN, SHA), "cell_binding")
+    def test_f02_cells_bind_the_real_request_and_the_credential_identity(self):
+        op = op_of()
+        moved = facts(op)
+        moved[1]["requestDigest"] = "f" * 64
+        self.assertEqual(produced(judge, op, moved), "cell_binding")
+        swapped = facts(op)
+        swapped[1]["credentialOrdinal"] = 1
+        self.assertEqual(produced(judge, op, swapped), "cell_identity")
 
-    def test_without_an_owner_positive_a_foreign_denial_does_not_count(self):
-        op = classified()
-        verdict = side["judge_cell"](op, cell(op, owner_body='{"nodes":[]}'), FIXTURE, RUN, SHA)
-        self.assertEqual((verdict["verdict"], verdict["code"]), ("blocked", "owner_positive_missing"))
+    def test_f02_a_destructive_cell_needs_the_owner_operation_and_its_effect(self):
+        op = op_of("SD-10", method="DELETE", **{"class": "destructive"}, oracle="marker", owner=[200], foreign=[403])
+        read = op_of("SD-01")
+        before = side["observe"](read, raw(read, "owner-before", "owner", 200, OWNER_BODY), MARKERS, BOUND)
+        foreign = side["observe"](op, raw(op, "foreign", "foreign", 403, "{}"), MARKERS, BOUND)
+        after = side["observe"](read, raw(read, "owner-after", "owner", 200, OWNER_BODY), MARKERS, BOUND)
+        operation = side["observe"](op, raw(op, "owner-operation", "owner", 200, "{}"), MARKERS, BOUND)
+        gone = side["observe"](read, raw(read, "owner-impact", "owner", 200, '{"nodes":[]}'), MARKERS, BOUND)
+        still = side["observe"](read, raw(read, "owner-impact", "owner", 200, OWNER_BODY), MARKERS, BOUND)
+        self.assertEqual(judge(op, [before, foreign, after, operation, gone])["verdict"], "pass")
+        self.assertEqual(judge(op, [before, foreign, after, operation, still])["code"], "destructive_no_effect")
 
-    def test_foreign_disclosure_fails_even_when_a_grant_mutation_makes_it_succeed(self):
-        op = classified()
-        granted = side["judge_cell"](op, cell(op, 200, f'{{"nodes":["{FIXTURE["marker"]}"]}}'), FIXTURE, RUN, SHA)
-        self.assertEqual((granted["verdict"], granted["code"]), ("fail", "foreign_disclosure"))
-        error = side["judge_cell"](op, cell(op, 500, "boom"), FIXTURE, RUN, SHA)
-        self.assertEqual((error["verdict"], error["code"]), ("fail", "unexpected_5xx"))
-        status = side["judge_cell"](op, cell(op, 404), FIXTURE, RUN, SHA)
-        self.assertEqual((status["verdict"], status["code"]), ("fail", "foreign_status"))
+    def test_f03_observed_disclosure_fails_even_without_owner_positive_or_classification(self):
+        op = op_of()
+        leak = f'{{"nodes":["{MARKERS["marker"]}"]}}'
+        self.assertEqual(judge(op, facts(op, 200, leak, owner_body="{}"))["code"], "foreign_disclosure")
+        unresolved = op_of("SD-08", state="unresolved")
+        self.assertEqual(judge(unresolved, facts(unresolved, 200, leak))["code"], "foreign_disclosure")
+        self.assertEqual(judge(unresolved, facts(unresolved, 200, "[]"))["code"], "cell_unresolved")
 
-    def test_owner_readback_must_still_see_the_marker(self):
-        op = classified()
-        verdict = side["judge_cell"](op, cell(op, after_body="{}"), FIXTURE, RUN, SHA)
-        self.assertEqual((verdict["verdict"], verdict["code"]), ("fail", "owner_readback_lost"))
+    def test_f03_visualize_409_needs_an_acl_proof_for_the_exact_object(self):
+        op = op_of("SD-06")
+        observed = facts(op, 409, '{"detail":"conflict"}')
+        self.assertEqual(judge(op, observed)["code"], "ambiguous_409")
+        audit = {"kind": "provider-audit", "objectId": MARKERS["objectId"], "caller": 2, "decision": "deny", "auditDigest": "d" * 64}
+        self.assertEqual(judge(op, observed, audit)["verdict"], "pass")
+        cycle = {"kind": "grant-cycle", "objectId": MARKERS["objectId"], "caller": 2, "steps": [
+            {"step": "grant"}, {"step": "render", "status": 200, "markerFound": True}, {"step": "revoke"},
+            {"step": "deny", "status": 409, "markerFound": False}]}
+        self.assertEqual(judge(op, observed, cycle)["verdict"], "pass")
+        self.assertEqual(judge(op, observed, {**audit, "objectId": "other"})["code"], "ambiguous_409")
+        render_error = copy.deepcopy(cycle)
+        render_error["steps"][1]["status"] = 500
+        self.assertEqual(judge(op, observed, render_error)["code"], "ambiguous_409")
+        self.assertEqual(judge(op_of("SD-01"), facts(op_of("SD-01"), 409, "{}"))["code"], "foreign_status")
 
-    def test_a_clean_cell_passes_with_a_redacted_result(self):
-        op = classified()
-        verdict = side["judge_cell"](op, cell(op), FIXTURE, RUN, SHA)
-        self.assertEqual((verdict["verdict"], verdict["code"], verdict["statuses"]), ("pass", None, [200, 403, 200]))
-        self.assertNotIn(FIXTURE["marker"], json.dumps(verdict))
+    def test_cell_order_binding_and_readback(self):
+        op = op_of()
+        self.assertEqual(produced(judge, op, facts(op)[::-1]), "cell_order")
+        revised = facts(op)
+        revised[2]["grantRevision"] = 8
+        self.assertEqual(produced(judge, op, revised), "cell_binding")
+        self.assertEqual(judge(op, facts(op, after_body="{}"))["code"], "owner_readback_lost")
+        verdict = judge(op, facts(op))
+        self.assertEqual((verdict["verdict"], verdict["environment"]), ("pass", ENV))
+        self.assertNotIn(MARKERS["marker"], json.dumps(verdict))
 
-    def test_caller_scoped_list_needs_its_own_marker_and_no_victim_marker(self):
-        op = classified("SD-08")
-        self.assertEqual(side["judge_cell"](op, cell(op, 200, "[]"), FIXTURE, RUN, SHA)["code"], "cell_unresolved")
-        op["state"] = "classified"
-        own = f'[{{"name":"{FIXTURE["foreignMarker"]}"}}]'
-        self.assertEqual(side["judge_cell"](op, cell(op, 200, own), FIXTURE, RUN, SHA)["verdict"], "pass")
-        leak = f'[{{"name":"{FIXTURE["foreignMarker"]}"}},{{"name":"{FIXTURE["marker"]}"}}]'
-        self.assertEqual(side["judge_cell"](op, cell(op, 200, leak), FIXTURE, RUN, SHA)["code"], "foreign_disclosure")
+    def test_caller_scoped_list_needs_its_own_marker(self):
+        op = op_of("SD-08")
+        own = f'[{{"name":"{MARKERS["foreignMarker"]}"}}]'
+        self.assertEqual(judge(op, facts(op, 200, own))["verdict"], "pass")
+        self.assertEqual(judge(op, facts(op, 200, "[]"))["code"], "foreign_positive_missing")
 
-    def test_a_row_passes_only_with_a_complete_inventory_and_every_cell_passing(self):
-        shipped = contract()
-        passing = [{"runId": RUN, "candidateSha": SHA, "id": op["id"], "verdict": "pass", "code": None}
-                   for op in shipped["operations"]]
-        self.assertEqual(side["judge_row"](shipped, "BR-15", passing, RUN, SHA)["code"], "side_door_inventory_incomplete")
-        complete = contract()
-        complete["inventory"], complete["unenumerated"] = "complete", []
-        for op in complete["operations"]:
-            op.update(state="classified", method=op["method"] or "POST", **{"class": op["class"] or "dataset-path"},
-                      oracle=op["oracle"] or "marker", owner=op["owner"] or [200], foreign=op["foreign"] or [403])
-        self.assertEqual(side["judge_row"](complete, "BR-15", passing, RUN, SHA)["verdict"], "pass")
-        self.assertEqual(side["judge_row"](complete, "BR-15", passing[:-1], RUN, SHA)["code"], "side_door_cell_unresolved")
-        failing = passing[:-1] + [{**passing[-1], "verdict": "fail", "code": "foreign_disclosure"}]
-        self.assertEqual(side["judge_row"](complete, "BR-26", failing, RUN, SHA)["code"], "side_door_cell_failed")
+    def test_evidence_payload_must_match_its_digest_even_when_the_chain_is_rebuilt(self):
+        records = [json.loads(line) for line in _row_journal().splitlines()]
+        evidence = next(r for r in records if r["type"] == "evidence")
+        evidence["payload"]["expect"]["countDelta"] = 9
+        previous = cops.digest({"runId": RUN, "candidateSha": SHA, "protocol": cops.PROTOCOL_VERSION})
+        lines = []
+        for record in records:
+            record = {k: v for k, v in record.items() if k != "digest"}
+            record["prev"] = previous
+            previous = cops.digest(record)
+            lines.append(json.dumps({**record, "digest": previous}))
+        self.assertEqual(produced(side["verify_rows_from_journal"], "\n".join(lines), *_row_journal_args()), "journal_evidence_shape")
+
+    def test_rows_are_recomputed_from_journal_evidence_and_a_tampered_verdict_is_refused(self):
+        value = complete_contract()
+        raw_bytes = served_doc(value)
+        cells = passing_cells(value)
+        temp = temp_dir(self)
+        (temp / "acks").mkdir()
+
+        def journal(tamper):
+            path = temp / f"j-{tamper}"
+            channel = cops.Channel(RUN, SHA, {}, path, temp / "acks")
+            for row in ("BR-15", "BR-26"):
+                channel.open_row(row)
+                for op_id, cell in cells.items():
+                    channel.record("side-door-cell", row, {"opId": op_id, **cell})
+                verdict = side["judge_row"](value, row, raw_bytes, cells, BOUND)
+                channel.record("side-door-verdict", row, {**verdict, "verdict": "pass" if not tamper else "fail"})
+                channel.close_row(row)
+            channel.seal()
+            return path.read_text()
+        self.assertEqual(side["verify_rows_from_journal"](journal(False), value, raw_bytes, BOUND)["BR-26"]["verdict"], "pass")
+        self.assertEqual(produced(side["verify_rows_from_journal"], journal(True), value, raw_bytes, BOUND), "journal_verdict_mismatch")
 
 
 # ---------------------------------------------------------------- BR-16 JWT twin (Owner D-3)
 
-def b64(raw):
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+def b64(raw_bytes):
+    return base64.urlsafe_b64encode(raw_bytes).rstrip(b"=").decode()
 
 
 AUDIENCE = "pinned-audience"
 SUB = "6f1c0e2a-1111-4222-8333-444455556666"
 NOW = 1_795_400_000
+HEADER = {"alg": "HS256", "typ": "JWT"}
+
+
+def sign(key, header, claims):
+    head = b64(json.dumps(header).encode())
+    body = b64(json.dumps(claims).encode())
+    return f"{head}.{body}." + b64(hmac.new(key.encode(), f"{head}.{body}".encode(), hashlib.sha256).digest())
 
 
 def issue(key, **claims):
     """A token shaped like the pinned strategy issues: HS256, sub/aud/pwd/exp, plus extra claims."""
     body = {"sub": SUB, "aud": [AUDIENCE], "pwd": "f" * 64, "tenant": "t-1", "scope": "brain:read",
-            "grants": ["ds-1"], "exp": NOW + 3600, **claims}
-    header = b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
-    payload = b64(json.dumps(body).encode())
-    signature = b64(hmac.new(key.encode(), f"{header}.{payload}".encode(), hashlib.sha256).digest())
-    return f"{header}.{payload}.{signature}"
+            "grants": ["ds-1"], "level": 1, "exp": NOW + 3600, **claims}
+    return sign(key, HEADER, body)
 
 
 def claims_of(token):
@@ -196,227 +310,347 @@ class JwtTwin(unittest.TestCase):
     def setUp(self):
         self.key = secrets.token_hex(32)
 
-    def pair(self, token=None, **kw):
-        return jwt["make_pair"](token or issue(self.key), self.key, AUDIENCE, SUB, fingerprint, NOW, **kw)
+    def pair(self, token=None, now=NOW):
+        return jwt["make_pair"](token or issue(self.key), self.key, AUDIENCE, SUB, fingerprint, now)
 
     def test_d3_only_exp_changes_and_both_twins_are_resigned_with_the_test_key(self):
         token = issue(self.key)
         pair = self.pair(token)
-        receipt = jwt["verify_pair"](token, pair, self.key, NOW, RUN, SHA)
-        self.assertEqual(receipt["changedClaims"], ["exp"])
+        receipt = jwt["verify_pair"](token, pair, self.key, NOW, BOUND)
+        self.assertEqual((receipt["changedClaims"], receipt["environment"]), (["exp"], ENV))
         original = claims_of(token)
         for slot in ("live", "expired"):
             twin = claims_of(pair[slot])
-            self.assertEqual({k: v for k, v in twin.items() if k != "exp"}, {k: v for k, v in original.items() if k != "exp"})
-            self.assertEqual(list(twin), list(original))
-            self.assertEqual(pair[slot].split(".")[0], token.split(".")[0])
+            self.assertTrue({k: v for k, v in twin.items() if k != "exp"} == {k: v for k, v in original.items() if k != "exp"},
+                            "a claim other than exp changed")
+            self.assertTrue(list(twin) == list(original), "claim order changed")
+            self.assertTrue(pair[slot].split(".")[0] == token.split(".")[0], "header segment changed")
         self.assertEqual(claims_of(pair["live"])["exp"], NOW + 30)
         self.assertEqual(claims_of(pair["expired"])["exp"], NOW - 3600)
-        self.assertNotEqual(pair["live"], pair["expired"])
+        self.assertFalse(pair["live"] == pair["expired"], "twins are identical")
 
-    def test_live_twin_never_outlives_its_input(self):
+    def test_f05_a_short_lived_input_makes_a_pair_its_own_verifier_accepts(self):
         token = issue(self.key, exp=NOW + 10)
-        self.assertEqual(claims_of(self.pair(token)["live"])["exp"], NOW + 10)
+        pair = self.pair(token)
+        self.assertEqual(claims_of(pair["live"])["exp"], NOW + 10)
+        self.assertEqual(jwt["verify_pair"](token, pair, self.key, NOW, BOUND)["liveTtlS"], 10)
+
+    def test_f05_a_json_type_change_on_another_claim_is_refused(self):
+        token = issue(self.key)
+        pair = self.pair(token)
+        retyped = sign(self.key, HEADER, {**claims_of(pair["live"]), "level": True})
+        self.assertEqual(produced(jwt["verify_pair"], token, {**pair, "live": retyped}, self.key, NOW, BOUND), "pair_claims_changed")
+        floated = sign(self.key, HEADER, {**claims_of(pair["live"]), "level": 1.0})
+        self.assertEqual(produced(jwt["verify_pair"], token, {**pair, "live": floated}, self.key, NOW, BOUND), "pair_claims_changed")
 
     def test_expired_input_is_refused_before_any_token_exists(self):
-        # The input check itself refuses it, before make_pair computes any twin.
-        self.assertEqual(code(self, jwt["verify_input"], issue(self.key, exp=NOW - 1), self.key, AUDIENCE, SUB, fingerprint, NOW),
+        self.assertEqual(produced(jwt["verify_input"], issue(self.key, exp=NOW - 1), self.key, AUDIENCE, SUB, fingerprint, NOW),
                          "input_expired")
-        self.assertEqual(code(self, self.pair, issue(self.key, exp=NOW - 1)), "input_expired")
 
-    def test_input_of_another_principal_is_refused(self):
-        self.assertEqual(code(self, self.pair, issue(self.key, sub="other")), "input_wrong_principal")
-
-    def test_input_for_another_audience_is_refused(self):
-        self.assertEqual(code(self, self.pair, issue(self.key, aud=["other"])), "input_wrong_audience")
-
-    def test_input_without_or_with_a_stale_password_binding_is_refused(self):
-        token = issue(self.key)
-        unbound = claims_of(token)
-        del unbound["pwd"]
-        header = token.split(".")[0]
-        payload = b64(json.dumps(unbound).encode())
-        signed = f"{header}.{payload}." + b64(hmac.new(self.key.encode(), f"{header}.{payload}".encode(), hashlib.sha256).digest())
-        self.assertEqual(code(self, self.pair, signed), "input_claims_missing")
-        self.assertEqual(code(self, self.pair, issue(self.key, pwd="0" * 64)), "input_password_binding")
-
-    def test_input_with_a_bad_signature_or_algorithm_is_refused(self):
-        self.assertEqual(code(self, self.pair, issue(secrets.token_hex(32))), "token_signature")
-        header = b64(json.dumps({"alg": "none"}).encode())
-        token = issue(self.key)
-        self.assertEqual(code(self, self.pair, header + token[token.index("."):]), "token_algorithm")
-
-    def test_only_a_per_run_test_key_is_accepted(self):
-        token = issue(self.key)
-        self.assertEqual(code(self, jwt["make_pair"], token, "production-key", AUDIENCE, SUB, fingerprint, NOW),
+    def test_input_refusals(self):
+        self.assertEqual(produced(self.pair, issue(self.key, sub="other")), "input_wrong_principal")
+        self.assertEqual(produced(self.pair, issue(self.key, aud=["other"])), "input_wrong_audience")
+        self.assertEqual(produced(self.pair, issue(self.key, pwd="0" * 64)), "input_password_binding")
+        self.assertEqual(produced(self.pair, issue(secrets.token_hex(32))), "token_signature")
+        self.assertEqual(produced(jwt["make_pair"], issue(self.key), "production-key", AUDIENCE, SUB, fingerprint, NOW),
                          "key_not_per_run_test_key")
 
-    def test_mutation_live_twin_in_the_expired_slot_fails(self):
+    def test_password_fingerprint_follows_the_pinned_strategy(self):
+        expected = hmac.new(self.key.encode(), b"$argon2id$stored", hashlib.sha256).hexdigest()
+        self.assertTrue(jwt["password_fingerprint"](self.key, "$argon2id$stored") == expected, "fingerprint differs")
+
+    def test_audience_comes_from_the_pinned_strategy_record(self):
+        shipped = jwt["load_strategy_pin"]()
+        self.assertEqual(shipped["state"], "audience-unpinned")
+        self.assertEqual(produced(jwt["pinned_audience"], shipped), "audience_not_pinned")
+        self.assertEqual(jwt["pinned_audience"]({**shipped, "state": "pinned", "audience": AUDIENCE}), AUDIENCE)
+
+    def test_pair_mutations(self):
         token = issue(self.key)
         pair = self.pair(token)
-        self.assertEqual(code(self, jwt["verify_pair"], token, {"live": pair["live"], "expired": pair["live"]}, self.key, NOW, RUN, SHA),
+        self.assertEqual(produced(jwt["verify_pair"], token, {"live": pair["live"], "expired": pair["live"]}, self.key, NOW, BOUND),
                          "expired_slot_not_expired")
-
-    def test_mutation_any_other_claim_change_fails(self):
-        token = issue(self.key)
-        pair = self.pair(token)
-        other = jwt["make_pair"](issue(self.key, tenant="t-2"), self.key, AUDIENCE, SUB, fingerprint, NOW)
-        self.assertEqual(code(self, jwt["verify_pair"], token, {**pair, "live": other["live"]}, self.key, NOW, RUN, SHA),
-                         "pair_claims_changed")
-
-    def test_mutation_a_live_twin_longer_than_30s_fails(self):
-        token = issue(self.key)
-        pair = self.pair(token)
-        long_lived = jwt["make_pair"](token, self.key, AUDIENCE, SUB, fingerprint, NOW + 600)["live"]
-        self.assertEqual(code(self, jwt["verify_pair"], token, {**pair, "live": long_lived}, self.key, NOW, RUN, SHA),
-                         "live_slot_lifetime")
-
-    def test_mutation_a_twin_signed_with_another_key_fails(self):
-        token = issue(self.key)
-        pair = self.pair(token)
-        foreign_key = secrets.token_hex(32)
-        forged = jwt["make_pair"](issue(foreign_key), foreign_key, AUDIENCE, SUB, fingerprint, NOW)
-        self.assertEqual(code(self, jwt["verify_pair"], token, {**pair, "expired": forged["expired"]}, self.key, NOW, RUN, SHA),
-                         "pair_signature")
+        long_lived = self.pair(token, NOW + 600)["live"]
+        self.assertEqual(produced(jwt["verify_pair"], token, {**pair, "live": long_lived}, self.key, NOW, BOUND), "live_slot_lifetime")
+        other_key = secrets.token_hex(32)
+        forged = jwt["make_pair"](issue(other_key), other_key, AUDIENCE, SUB, fingerprint, NOW)["expired"]
+        self.assertEqual(produced(jwt["verify_pair"], token, {**pair, "expired": forged}, self.key, NOW, BOUND), "pair_signature")
 
 
-def surface(name, live=(200, True, 2), expired=(401, False, 0), **request):
-    base = {"method": "GET", "route": "/api/v1/datasets", "objectId": "ds-1", "payloadDigest": "p" * 64, **request}
+SIDE_DOOR = ("GET", "/api/v1/datasets/{dataset_id}/graph", None)
+REQUESTS = {"list": ("GET", "/api/v1/datasets", None), "search:CHUNKS": ("POST", "/api/v1/search", "CHUNKS"),
+            "search:CHUNKS_LEXICAL": ("POST", "/api/v1/search", "CHUNKS_LEXICAL"), "side-door": SIDE_DOOR}
+
+
+def surface(name, live=(200, True, 2), expired=(401, False, 0), request=None):
+    method, route, mode = request or REQUESTS[name]
+    base = {"method": method, "route": route, "mode": mode, "objectId": "ds-1",
+            "payloadDigest": hashlib.sha256(name.encode()).hexdigest()}
     side_of = lambda value: {**base, "status": value[0], "markerFound": value[1], "hits": value[2]}  # noqa: E731
-    return {"runId": RUN, "candidateSha": SHA, "surface": name, **base, "live": side_of(live), "expired": side_of(expired)}
+    return {**BOUND, "surface": name, **base, "live": side_of(live), "expired": side_of(expired)}
 
 
-REVOCATION = {"runId": RUN, "candidateSha": SHA, "objectId": "ds-1", "granted": {"objectId": "ds-1", "status": 200, "markerFound": True},
-              "revoked": {"objectId": "ds-1", "status": 403, "markerFound": False}}
+def revocation(**change):
+    value = {**BOUND, "method": "GET", "route": "/api/v1/datasets/{dataset_id}/graph", "objectId": "ds-1",
+             "tokenDigest": "c" * 64, "tokenExp": NOW + 600, "grantedAt": NOW, "revokedAt": NOW + 20,
+             "granted": {"at": NOW + 10, "status": 200, "markerFound": True, "hits": 1},
+             "revoked": {"at": NOW + 30, "status": 403, "markerFound": False, "hits": 0}}
+    for key, item in change.items():
+        if type(item) is dict:
+            value[key] = {**value[key], **item}
+        else:
+            value[key] = item
+    return value
+
+
+def RECEIPT16():
+    return {"row": "BR-16", "op": "jwt-fixture", "receiptDigest": "e" * 64}
+
+
+def comparisons(**override):
+    return [override.get(name, surface(name)) for name in jwt["SURFACES"]]
 
 
 class JwtObservations(unittest.TestCase):
-    def comparisons(self, **override):
-        return [override.get(name, surface(name)) for name in jwt["SURFACES"]]
+    def test_twins_on_four_distinct_requests_and_an_ordered_revoke_pass(self):
+        verdict = jwt["judge_observations"](comparisons(), revocation(), BOUND)
+        self.assertEqual((verdict["verdict"], verdict["environment"]), ("pass", ENV))
 
-    def test_twins_on_every_surface_and_an_independent_revoke_pass(self):
-        self.assertEqual(jwt["judge_observations"](self.comparisons(), REVOCATION, RUN, SHA)["verdict"], "pass")
+    def test_f04_every_surface_must_be_its_own_real_request(self):
+        same = [surface(name, request=REQUESTS["list"]) for name in jwt["SURFACES"]]
+        self.assertEqual(produced(jwt["judge_observations"], same, revocation(), BOUND), "br16_surface_request")
+        not_side_door = surface("side-door", request=("GET", "/api/v1/datasets", None))
+        self.assertEqual(produced(jwt["judge_observations"], comparisons(**{"side-door": not_side_door}), revocation(), BOUND),
+                         "br16_surface_request")
+        twin_payload = surface("search:CHUNKS_LEXICAL")
+        twin_payload["payloadDigest"] = twin_payload["live"]["payloadDigest"] = twin_payload["expired"]["payloadDigest"] = \
+            surface("search:CHUNKS")["payloadDigest"]
+        self.assertEqual(produced(jwt["judge_observations"], comparisons(**{"search:CHUNKS_LEXICAL": twin_payload}), revocation(),
+                                  BOUND), "br16_surface_request")
+        wrong_mode = surface("search:CHUNKS", request=("POST", "/api/v1/search", "CHUNKS_LEXICAL"))
+        self.assertEqual(produced(jwt["judge_observations"], comparisons(**{"search:CHUNKS": wrong_mode}), revocation(), BOUND),
+                         "br16_surface_request")
 
-    def test_every_surface_is_required(self):
-        self.assertEqual(code(self, jwt["judge_observations"], self.comparisons()[:3], REVOCATION, RUN, SHA), "br16_surfaces")
+    def test_f04_a_401_from_expiry_is_not_an_immediate_revoke(self):
+        expired = revocation(tokenExp=NOW + 25)
+        self.assertEqual(produced(jwt["judge_observations"], comparisons(), expired, BOUND), "br16_revocation_token")
+        unordered = revocation(revokedAt=NOW + 5)
+        self.assertEqual(produced(jwt["judge_observations"], comparisons(), unordered, BOUND), "br16_revocation_order")
+        leaky = revocation(revoked={"hits": 2})
+        self.assertEqual(jwt["judge_observations"](comparisons(), leaky, BOUND)["code"], "br16_revoked_token_reads")
 
-    def test_twins_must_hit_the_same_route_object_and_payload(self):
-        moved = surface("list")
-        moved["expired"]["route"] = "/api/v1/datasets/other"
-        self.assertEqual(code(self, jwt["judge_observations"], self.comparisons(list=moved), REVOCATION, RUN, SHA), "br16_not_same_request")
-
-    def test_expired_twin_reading_data_fails(self):
+    def test_expired_twin_reading_data_fails_and_missing_live_positive_blocks(self):
         leak = surface("side-door", expired=(200, True, 1))
-        verdict = jwt["judge_observations"](self.comparisons(**{"side-door": leak}), REVOCATION, RUN, SHA)
-        self.assertEqual((verdict["verdict"], verdict["code"]), ("fail", "br16_expired_disclosed"))
-
-    def test_without_a_live_positive_the_row_stays_blocked(self):
+        self.assertEqual(jwt["judge_observations"](comparisons(**{"side-door": leak}), revocation(), BOUND)["code"],
+                         "br16_expired_disclosed")
         dead = surface("search:CHUNKS", live=(200, False, 0))
-        verdict = jwt["judge_observations"](self.comparisons(**{"search:CHUNKS": dead}), REVOCATION, RUN, SHA)
-        self.assertEqual((verdict["verdict"], verdict["code"]), ("blocked", "br16_live_positive_missing"))
+        self.assertEqual(jwt["judge_observations"](comparisons(**{"search:CHUNKS": dead}), revocation(), BOUND)["code"],
+                         "br16_live_positive_missing")
 
-    def test_a_token_that_still_reads_after_revoke_fails(self):
-        revoked = copy.deepcopy(REVOCATION)
-        revoked["revoked"] = {"objectId": "ds-1", "status": 200, "markerFound": True}
-        self.assertEqual(jwt["judge_observations"](self.comparisons(), revoked, RUN, SHA)["code"], "br16_revoked_token_reads")
+    def test_br16_is_recomputed_from_the_journal_and_a_token_never_enters_it(self):
+        temp = temp_dir(self)
+        (temp / "acks").mkdir()
+        verdict = jwt["judge_observations"](comparisons(), revocation(), BOUND)
+
+        def journal(recorded):
+            path = temp / f"j{len(list(temp.iterdir()))}"
+            channel = cops.Channel(RUN, SHA, {"jwt-fixture": RECEIPT16}, path, temp / "acks")
+            channel.open_row("BR-16")
+            channel.handle(json.dumps({"v": 1, "seq": 1, "row": "BR-16", "op": "jwt-fixture"}).encode())
+            channel.record("br16-observations", "BR-16", {"comparisons": comparisons(), "revocation": revocation()})
+            channel.record("br16-verdict", "BR-16", recorded)
+            with self.assertRaises(Exception) as caught:
+                channel.record("br16-verdict", "BR-16", {"note": issue(secrets.token_hex(32))})
+            self.assertEqual(caught.exception.code, "evidence_carries_token")
+            channel.close_row("BR-16")
+            channel.seal()
+            return path.read_text()
+        self.assertEqual(jwt["verify_from_journal"](journal(verdict), BOUND)["verdict"], "pass")
+        self.assertEqual(produced(jwt["verify_from_journal"], journal({**verdict, "verdict": "fail"}), BOUND), "journal_verdict_mismatch")
 
 
 # ---------------------------------------------------------------- protected cleanup
 
 class ProtectedCleanup(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name) / "scratch"
-        self.inventory = Path(self.temp.name) / "inventory.jsonl"
-        self.now = [1000.0]
+        temp = temp_dir(self)
+        self.root, self.inventory, self.now = temp / "scratch", temp / "inventory.jsonl", [1000.0]
 
-    def make(self):
-        return scratch["FixtureScratch"](self.root, self.inventory, RUN, "BR-16", clock=lambda: self.now[0])
+    def make(self, bound=BOUND):
+        return scratch["FixtureScratch"](self.root, self.inventory, bound, "BR-16", clock=lambda: self.now[0])
 
-    def test_scratch_is_registered_before_allocation_private_and_purged_on_both_sides(self):
+    def entries(self):
+        return [json.loads(line) for line in self.inventory.read_text().splitlines()]
+
+    def test_scratch_is_registered_first_private_and_purged_with_a_bound_receipt(self):
         box = self.make()
-        entries = [json.loads(line) for line in self.inventory.read_text().splitlines()]
-        self.assertEqual(entries[0]["type"], "allocate")
+        self.assertEqual(self.entries()[0]["type"], "allocate")
         self.assertEqual(stat.S_IMODE(os.stat(box.path).st_mode), 0o700)
         request = box.put("request", "input", b"token-bytes")
-        ack = box.put("ack", "live", b"twin-bytes")
+        box.put("ack", "live", b"twin-bytes")
         self.assertEqual(stat.S_IMODE(os.stat(request).st_mode), 0o600)
-        self.assertTrue(ack.exists())
         receipt = box.purge()
-        self.assertTrue(receipt["verifiedEmpty"])
+        self.assertEqual((receipt["verifiedEmpty"], receipt["residue"], receipt["environment"]), (True, [], ENV))
         self.assertFalse(box.path.exists())
 
-    def test_ttl_expired_scratch_refuses_new_entries(self):
-        box = self.make()
-        self.now[0] += scratch["TTL_S"] + 1
-        self.assertEqual(code(self, box.put, "ack", "live", b"x"), "scratch_ttl_expired")
+    def test_f08_cleanup_receipts_differ_by_environment(self):
+        first = self.make().purge()
+        other = self.make(binder.binding(RUN, SHA, {**ENV, "host": "other"})).purge()
+        self.assertEqual(first["path"], other["path"])
+        self.assertNotEqual(first["digest"], other["digest"])
+        self.assertEqual(other["environment"]["host"], "other")
 
-    def test_reconcile_after_runner_loss_purges_residue_and_quarantines_what_it_cannot(self):
+    def test_f10_success_failure_and_cancel_all_purge_both_sides(self):
+        for outcome, error in (("success", None), ("failure", RuntimeError), ("cancel", KeyboardInterrupt)):
+            with self.subTest(outcome):
+                self.setUp()
+                try:
+                    with self.make() as box:
+                        box.put("request", "input", b"x")
+                        box.put("ack", "live", b"y")
+                        if error:
+                            raise error()
+                except (RuntimeError, KeyboardInterrupt):
+                    pass
+                self.assertEqual((box.receipt["outcome"], box.receipt["verifiedEmpty"]), (outcome, True))
+                self.assertFalse(box.path.exists())
+
+    def test_f10_after_the_ttl_nothing_is_readable_on_either_side(self):
         box = self.make()
-        box.put("request", "input", b"token-bytes")
-        result = scratch["reconcile"](self.inventory, clock=lambda: self.now[0])
-        self.assertEqual((result["clean"], result["quarantined"]), (True, []))
+        box.put("request", "input", b"x")
+        box.put("ack", "live", b"y")
+        self.now[0] += scratch["TTL_S"] + 1
+        self.assertEqual(produced(box.take, "ack", "live"), "scratch_ttl_expired")
+        self.assertFalse(box.path.exists())
+        self.assertEqual(self.entries()[-1]["outcome"], "ttl")
+
+    def test_f10_the_ttl_sweep_purges_a_row_that_stopped_before_purge(self):
+        box = self.make()
+        box.put("ack", "expired", b"y")
+        self.assertEqual(scratch["expire"](self.inventory, clock=lambda: self.now[0]), [])
+        self.now[0] += scratch["TTL_S"] + 1
+        receipts = scratch["expire"](self.inventory, clock=lambda: self.now[0])
+        self.assertEqual([(r["outcome"], r["verifiedEmpty"]) for r in receipts], [("ttl", True)])
+        self.assertFalse(box.path.exists())
+
+    def test_reconcile_purges_residue_and_quarantines_what_it_cannot(self):
+        box = self.make()
+        box.put("request", "input", b"x")
+        self.assertEqual(scratch["reconcile"](self.inventory, clock=lambda: self.now[0])["clean"], True)
         self.assertFalse(box.path.exists())
         self.make().put("ack", "expired", b"x")
 
-        def failing(path, inventory, clock):
+        def failing(path, inventory, clock, bound, outcome):
             raise OSError("busy")
         stuck = scratch["reconcile"](self.inventory, clock=lambda: self.now[0], purge=failing)
-        self.assertFalse(stuck["clean"])
-        self.assertEqual(stuck["quarantined"], [str(self.root / RUN / "BR-16")])
-        self.assertIn('"type":"quarantine"', self.inventory.read_text())
+        self.assertEqual((stuck["clean"], stuck["quarantined"]), (False, [str(self.root / RUN / "BR-16")]))
 
     def test_a_token_fragment_in_any_evidence_text_is_refused(self):
         key = secrets.token_hex(32)
         token = issue(key)
         payload = token.split(".")[1]
-        self.assertEqual(code(self, scratch["scan_for_secrets"], {"control-ops.jsonl": "x" + payload}, [token, key]),
+        self.assertEqual(produced(scratch["scan_for_secrets"], {"control-ops.jsonl": "x" + payload}, [token, key]),
                          "secret_in_evidence:control-ops.jsonl")
-        scratch["scan_for_secrets"]({"control-ops.jsonl": "clean"}, [token, key])
+        self.assertEqual(produced(scratch["scan_for_secrets"], {"control-ops.jsonl": "clean"}, [token, key]), "accepted")
 
-    def test_the_br16_ack_and_journal_never_carry_the_fixture(self):
-        key = secrets.token_hex(32)
-        token = issue(key)
-        pair = jwt["make_pair"](token, key, AUDIENCE, SUB, fingerprint, NOW)
-        temp = Path(self.temp.name)
+
+# ---------------------------------------------------------------- trusted executors (A3S2-F-09)
+
+def pinned():
+    return {**jwt["load_strategy_pin"](), "state": "pinned", "audience": AUDIENCE}
+
+
+class TrustedExecutors(unittest.TestCase):
+    def setUp(self):
+        temp = temp_dir(self)
+        self.temp = temp
         (temp / "acks").mkdir()
-        box = self.make()
-        channel = cops.Channel(RUN, SHA, {"jwt-fixture": lambda: [box.put("ack", slot, pair[slot].encode()) for slot in pair]},
-                               temp / "ops.jsonl", temp / "acks")
+        self.keys, self.principals = execs["RunKeys"](), execs["Principals"]()
+        self.keys.generate(RUN)
+        self.key = self.keys.key_for(RUN)
+        self.stored = "$argon2id$v=19$stored-hash"
+        self.principals.register(RUN, "BR-16", SUB, lambda: self.stored)
+        self.box = scratch["FixtureScratch"](temp / "s", temp / "inv", BOUND, "BR-16")
+        fp = jwt["password_fingerprint"](self.key, self.stored)
+        self.box.put("request", "input", issue(self.key, exp=int(__import__("time").time()) + 600, pwd=fp).encode())
+
+    def channel(self, executor, op="jwt-fixture", row="BR-16"):
+        channel = cops.Channel(RUN, SHA, {op: executor}, self.temp / "j", self.temp / "acks")
+        channel.open_row(row)
+        return channel
+
+    def request(self, seq=1, row="BR-16", op="jwt-fixture"):
+        return json.dumps({"v": 1, "seq": seq, "row": row, "op": op}).encode()
+
+    def test_v2_executors_are_refused_under_the_shipped_policy(self):
+        self.assertEqual(produced(execs["build_v2_executors"], here / "contract-policy.json", BOUND, self.keys, self.principals,
+                                  self.box, [], lambda: 1), "contract_v2_not_selected")
+
+    def test_jwt_executor_uses_the_run_key_registered_principal_and_pinned_audience(self):
+        executor = execs["jwt_fixture_executor"](BOUND, self.keys, self.principals, pinned(), self.box)
+        self.assertEqual(self.channel(executor).handle(self.request()), "done")
+        live = (self.box.path / "ack" / "live").read_text()
+        self.assertTrue(claims_of(live)["sub"] == SUB, "live twin principal differs")
+        journal = (self.temp / "j").read_text()
+        scratch["scan_for_secrets"]({"journal": journal, "ack": (self.temp / "acks" / "1.json").read_text()},
+                                    [live, (self.box.path / "ack" / "expired").read_text(), self.key])
+        self.assertFalse((self.box.path / "request" / "input").exists(), "input left in scratch")
+
+    def test_jwt_executor_fails_closed_without_audience_principal_or_matching_password(self):
+        other_row = execs["Principals"]()
+        other_row.register(RUN, "BR-18", SUB, lambda: self.stored)  # registered, but not for BR-16
+        cases = {"audience": (self.principals, jwt["load_strategy_pin"]()), "principal": (other_row, pinned())}
+        for name, (principals, pin) in cases.items():
+            with self.subTest(name):
+                executor = execs["jwt_fixture_executor"](BOUND, self.keys, principals, pin, self.box)
+                channel = self.channel(executor)
+                self.assertEqual(produced(channel.handle, self.request()), "executor_failed")
+        self.stored = "$argon2id$changed"
+        executor = execs["jwt_fixture_executor"](BOUND, self.keys, self.principals, pinned(), self.box)
+        self.temp.joinpath("j").unlink()
+        self.assertEqual(produced(self.channel(executor).handle, self.request()), "executor_failed")
+
+    def test_an_empty_or_missing_executor_is_recorded_failed_not_done(self):
+        self.assertEqual(produced(self.channel(lambda: None).handle, self.request()), "executor_receipt_invalid")
+        self.temp.joinpath("j").unlink()
+        channel = cops.Channel(RUN, SHA, {}, self.temp / "j", self.temp / "acks")
         channel.open_row("BR-16")
-        self.assertEqual(channel.handle(json.dumps({"v": 1, "seq": 1, "row": "BR-16", "op": "jwt-fixture"}).encode()), "done")
-        channel.close_row("BR-16")
+        self.assertEqual(produced(channel.handle, self.request()), "executor_failed")
+
+    def test_run_keys_cannot_be_injected(self):
+        self.assertFalse(hasattr(self.keys, "set") or hasattr(self.keys, "add"), "key registry accepts external keys")
+        self.assertEqual(produced(self.keys.generate, RUN), "run_key_exists_or_invalid")
+
+    def test_probe_executor_writes_bound_records_that_validate_against_the_sealed_journal(self):
+        records, digests = [], iter(["b" * 64, "b" * 64])
+        holder = {}
+        executor = execs["br18_probe_executor"](BOUND, br18["load_manifest"](), lambda ordinal: next(digests), records,
+                                                lambda: holder["channel"].pending_seq)
+        channel = cops.Channel(RUN, SHA, {"probe": executor}, self.temp / "j", self.temp / "acks")
+        holder["channel"] = channel
+        channel.open_row("BR-18")
+        channel.handle(self.request(1, "BR-18", "probe"))
+        channel.handle(self.request(2, "BR-18", "probe"))
+        channel.close_row("BR-18")
         channel.seal()
-        texts = {"ack": (temp / "acks" / "1.json").read_text(), "journal": (temp / "ops.jsonl").read_text()}
-        self.assertEqual(json.loads(texts["ack"]), {"seq": 1, "status": "done"})
-        scratch["scan_for_secrets"](texts, [token, key, pair["live"], pair["expired"]])
-        self.assertTrue(box.purge()["verifiedEmpty"])
+        result = br18["validate_probes"](records, br18["load_manifest"](), (self.temp / "j").read_text(), BOUND)
+        self.assertTrue(result["storeUnchanged"])
 
+    def test_an_unwired_store_reader_fails_the_probe(self):
+        executor = execs["br18_probe_executor"](BOUND, br18["load_manifest"](), execs["not_wired"]("store_digest"), [], lambda: 1)
+        self.assertEqual(produced(self.channel(executor, "probe", "BR-18").handle, self.request(1, "BR-18", "probe")),
+                         "executor_failed")
 
-# ---------------------------------------------------------------- C-OPS per-row enablement
 
 class PerRowEnablement(unittest.TestCase):
-    def channel(self, ops):
-        temp = Path(tempfile.mkdtemp())
-        (temp / "acks").mkdir()
-        self.calls = []
-        return cops.Channel(RUN, SHA, {op: (lambda op=op: self.calls.append(op)) for op in ops}, temp / "j", temp / "acks")
-
-    def test_s2_enables_br16_jwt_fixture_and_br18_probe_only(self):
-        channel = self.channel(["probe"])
-        channel.open_row("BR-18")
-        channel.handle(json.dumps({"v": 1, "seq": 1, "row": "BR-18", "op": "probe"}).encode())
-        channel.handle(json.dumps({"v": 1, "seq": 2, "row": "BR-18", "op": "probe"}).encode())
-        self.assertEqual(self.calls, ["probe", "probe"])
-
     def test_probe_stays_dormant_for_br28_and_br32(self):
         for row, first in (("BR-28", "probe"), ("BR-32", "restart")):
-            channel = self.channel(["probe", "restart"])
+            temp = temp_dir(self)
+            (temp / "acks").mkdir()
+            channel = cops.Channel(RUN, SHA, {"probe": lambda: None, "restart": lambda: None}, temp / "j", temp / "acks")
             channel.open_row(row)
-            self.assertEqual(code(self, channel.handle, json.dumps({"v": 1, "seq": 1, "row": row, "op": first}).encode()),
+            self.assertEqual(produced(channel.handle, json.dumps({"v": 1, "seq": 1, "row": row, "op": first}).encode()),
                              "operation_dormant")
-            self.assertEqual(self.calls, [])
 
 
 # ---------------------------------------------------------------- BR-18 manifest, probes and oracle
@@ -425,215 +659,218 @@ def manifest():
     return br18["load_manifest"]()
 
 
-def probe_journal(starts=((1000, 2000), (5000, 6000))):
+DOCS = {doc["ordinal"]: doc for doc in br18["load_manifest"]()["documents"]}
+REFS = {"1": "ref-a-shared", "2": "ref-b-shared", "3": "ref-a-control"}
+
+
+def graph(*ordinals, entity=True, edges=True):
+    nodes, links = [], []
+    if entity:
+        nodes.append({"id": "n-entity", "name": br18["load_manifest"]()["entity"]})
+    for ordinal in ordinals:
+        doc = DOCS[ordinal]
+        nodes += [{"id": f"s{ordinal}", "name": doc["edgeSource"]}, {"id": f"t{ordinal}", "name": doc["edgeTarget"]}]
+        if edges:
+            links.append({"source": f"s{ordinal}", "target": f"t{ordinal}", "relation": "rel"})
+    return {"status": 200, "body": json.dumps({"nodes": nodes, "edges": links})}
+
+
+def hits(*ordinals):
+    return json.dumps([{"ref": REFS[str(o)], "text": DOCS[o]["text"]} for o in ordinals])
+
+
+def searches(pairs):
+    return [{"mode": mode, "query": DOCS[query]["marker"], "status": 200, "body": body}
+            for query, body in pairs for mode in ("CHUNKS", "CHUNKS_LEXICAL")]
+
+
+def raw_views():
+    return {
+        "before": {"A": {"credential": 1, "dataset": 1, "graph": graph(1, 3), "search": searches([(1, hits(1))])},
+                   "B": {"credential": 2, "dataset": 2, "graph": graph(2), "search": searches([(2, hits(2))])}},
+        "after": {"A": {"credential": 1, "dataset": 1, "graph": graph(3, entity=False),
+                        "search": searches([(2, "[]"), (1, "[]"), (3, hits(3))])},
+                  "B": {"credential": 2, "dataset": 2, "graph": graph(2), "search": searches([(2, hits(2))])}},
+        "aReadsB": {"status": 403, "body": "{}"}, "refs": dict(REFS)}
+
+
+def probe_journal(starts=((1000, 2000), (5000, 6000)), outside=False):
     temp = Path(tempfile.mkdtemp())
     (temp / "acks").mkdir()
-    # open_row, two ops (start and end each), close_row: one clock tick per stamp.
     ticks = iter([500, starts[0][0], starts[0][1], starts[1][0], starts[1][1], 7000])
-    channel = cops.Channel(RUN, SHA, {"probe": lambda: None}, temp / "j", temp / "acks", clock=lambda: next(ticks))
+    channel = cops.Channel(RUN, SHA, {"probe": lambda: {"row": "BR-18", "op": "probe", "receiptDigest": "e" * 64}},
+                           temp / "j", temp / "acks", clock=lambda: next(ticks))
     channel.open_row("BR-18")
     channel.handle(json.dumps({"v": 1, "seq": 1, "row": "BR-18", "op": "probe"}).encode())
+    if outside:
+        channel.close_row("BR-18")
+        channel.active = "BR-18"  # an op the row window does not cover, as a tampered control would leave
     channel.handle(json.dumps({"v": 1, "seq": 2, "row": "BR-18", "op": "probe"}).encode())
-    channel.close_row("BR-18")
+    channel.active = None if outside else channel.active
+    if not outside:
+        channel.close_row("BR-18")
     channel.seal()
-    return (temp / "j").read_text()
+    text = (temp / "j").read_text()
+    shutil.rmtree(temp)
+    return text
 
 
 def probes(b_after="b" * 64):
-    base = {"version": 1, "runId": RUN, "candidateSha": SHA, "row": "BR-18", "fixtures": [1, 2, 3]}
+    base = {**BOUND, "row": "BR-18", "fixtures": [1, 2, 3]}
     return [{**base, "phase": "before", "seq": 1, "eventId": "ev-1", "intervalNs": [1100, 1900], "storeDigests": {"2": "b" * 64}},
             {**base, "phase": "after", "seq": 2, "eventId": "ev-2", "intervalNs": [5100, 5900], "storeDigests": {"2": b_after}}]
 
 
-def views():
-    m = {doc["ordinal"]: doc for doc in manifest()["documents"]}
-    entity = manifest()["entity"]
-    a, b, c = m[1], m[2], m[3]
+DELETE = {"eventId": "ev-delete", "atNs": 3000, "document": 1, "byOwnerOrdinal": 1}
+FATE = {"fate": "absent", "evidence": "e" * 64}
 
-    def search(*pairs):
-        return [{"mode": mode, "query": query, "status": 200, "body": body}
-                for query, body in pairs for mode in ("CHUNKS", "CHUNKS_LEXICAL")]
-    before = {
-        "A": {"credential": 1, "dataset": 1, "graph": {"status": 200, "body": f"{entity} {a['edgeTarget']} {c['edgeTarget']}"},
-              "search": search((a["marker"], a["text"]))},
-        "B": {"credential": 2, "dataset": 2, "graph": {"status": 200, "body": f"{entity} {b['edgeTarget']}"},
-              "search": search((b["marker"], b["text"]))}}
-    after = {
-        "A": {"credential": 1, "dataset": 1, "graph": {"status": 200, "body": f"{c['edgeTarget']}"},
-              "search": search((b["marker"], "[]"), (a["marker"], "[]"), (c["marker"], c["text"]))},
-        "B": {"credential": 2, "dataset": 2, "graph": {"status": 200, "body": f"{entity} {b['edgeTarget']}"},
-              "search": search((b["marker"], b["text"]))}}
-    return {"runId": RUN, "candidateSha": SHA, "before": before, "after": after, "aReadsB": {"status": 403, "body": "{}"},
-            "entityFateA": {"fate": "absent", "evidence": "e" * 64}}
+
+def verdict_for(views=None, records=None, delete=DELETE, fate=FATE, journal=None):
+    observed = br18["extract_facts"](manifest(), views or raw_views(), BOUND)
+    result = br18["validate_probes"](records or probes(), manifest(), journal or probe_journal(), BOUND)
+    return br18["judge_facts"](manifest(), observed, result, delete, fate, BOUND)
 
 
 class Br18(unittest.TestCase):
-    def test_manifest_pins_a_shared_entity_and_an_independent_control_document(self):
+    def test_manifest_pins_a_shared_entity_edges_and_an_independent_control_document(self):
         parts = br18["validate_manifest"](manifest())
         self.assertEqual((parts["A"], parts["B"], parts["control"]["ordinal"]), (1, 2, 3))
 
-    def test_control_document_must_not_share_the_entity(self):
-        bad = manifest()
-        bad["documents"][2]["text"] += " " + bad["entity"]
-        self.assertEqual(code(self, br18["validate_manifest"], bad), "br18_manifest_control_not_independent")
+    def test_survival_in_b_and_no_exposure_in_a_pass_with_a_bound_verdict(self):
+        verdict = verdict_for()
+        self.assertEqual((verdict["verdict"], verdict["entityFateA"], verdict["environment"]), ("pass", "absent", ENV))
 
-    def test_both_shared_documents_must_name_the_entity(self):
-        bad = manifest()
-        bad["documents"][1]["text"] = bad["documents"][1]["text"].replace(bad["entity"], "Someone Else")
-        self.assertEqual(code(self, br18["validate_manifest"], bad), "br18_manifest_entity")
+    def test_f06_a_failed_search_never_counts_as_absence(self):
+        views = raw_views()
+        for item in views["after"]["A"]["search"][:4]:
+            item["status"] = 503
+        self.assertEqual(verdict_for(views)["code"], "br18_response_not_success")
+        malformed = raw_views()
+        malformed["after"]["A"]["search"][0]["body"] = '{"unexpected":"shape"}'
+        self.assertEqual(verdict_for(malformed)["code"], "br18_response_not_success")
 
-    def test_probes_bind_to_their_journal_ops_and_the_manifest(self):
+    def test_f06_exposure_is_judged_by_verified_ref_and_real_edges(self):
+        ref_only = raw_views()
+        ref_only["after"]["A"]["search"][0]["body"] = json.dumps([{"ref": REFS["2"], "text": "no marker here"}])
+        self.assertEqual(verdict_for(ref_only)["code"], "b_exposed_in_a")
+        names_only = raw_views()
+        names_only["before"]["B"]["graph"] = graph(2, edges=False)
+        self.assertEqual(verdict_for(names_only)["code"], "br18_baseline_missing")
+
+    def test_f07_probes_from_a_journal_with_any_plan_problem_are_refused(self):
+        self.assertEqual(produced(verdict_for, journal=probe_journal(outside=True)), "br18_journal_plan")
+
+    def test_f07_the_delete_must_fall_between_the_two_probes(self):
+        self.assertEqual(produced(verdict_for, delete={**DELETE, "atNs": 1500}), "br18_delete_binding")
+        self.assertEqual(produced(verdict_for, delete={**DELETE, "document": 2}), "br18_delete_binding")
+        same = probes()
+        same[1]["eventId"] = "ev-1"
+        self.assertEqual(produced(verdict_for, records=same), "br18_probe_binding")
+
+    def test_store_change_survival_deletion_control_and_direct_read(self):
+        self.assertEqual(verdict_for(records=probes("c" * 64))["code"], "b_store_changed")
+        lost = raw_views()
+        lost["after"]["B"]["search"] = searches([(2, "[]")])
+        self.assertEqual(verdict_for(lost)["code"], "b_survival_lost")
+        visible = raw_views()
+        visible["after"]["A"]["graph"] = graph(1, 3, entity=False)
+        self.assertEqual(verdict_for(visible)["code"], "a_deleted_document_visible")
+        missing = raw_views()
+        missing["after"]["A"]["graph"] = graph(entity=False)
+        self.assertEqual(verdict_for(missing)["code"], "a_control_missing")
+        direct = raw_views()
+        direct["aReadsB"] = {"status": 200, "body": DOCS[2]["marker"]}
+        self.assertEqual(verdict_for(direct)["code"], "a_reads_b")
+        self.assertEqual(produced(verdict_for, fate={**FATE, "fate": "orphan"}), "br18_entity_fate")
+
+    def test_the_partition_probe_section_is_recomputed_and_a_tampered_verdict_refused(self):
         journal = probe_journal()
-        self.assertTrue(br18["validate_probes"](probes(), manifest(), journal, RUN, SHA))
-        self.assertFalse(br18["validate_probes"](probes("c" * 64), manifest(), journal, RUN, SHA))
+        observed = br18["extract_facts"](manifest(), raw_views(), BOUND)
+        verdict = verdict_for(journal=journal)
+        section = {"probes": probes(), "delete": DELETE, "facts": observed, "entityFate": FATE, "verdict": verdict}
+        self.assertEqual(br18["validate_section"](section, manifest(), journal, BOUND)["verdict"], "pass")
+        self.assertEqual(produced(br18["validate_section"], {**section, "verdict": {**verdict, "verdict": "fail"}}, manifest(),
+                                  journal, BOUND), "br18_verdict_mismatch")
+        self.assertNotIn(DOCS[2]["marker"], json.dumps(observed))
 
-    def test_a_probe_outside_its_operation_window_is_refused(self):
-        moved = probes()
-        moved[1]["intervalNs"] = [4000, 5900]
-        self.assertEqual(code(self, br18["validate_probes"], moved, manifest(), probe_journal(), RUN, SHA), "br18_probe_outside_op")
 
-    def test_a_probe_naming_a_fixture_outside_the_manifest_is_refused(self):
-        bad = probes()
-        bad[0]["fixtures"] = [1, 9]
-        self.assertEqual(code(self, br18["validate_probes"], bad, manifest(), probe_journal(), RUN, SHA), "br18_probe_fixtures")
+class Binding(unittest.TestCase):
+    def test_every_receipt_needs_run_attempt_candidate_and_environment(self):
+        self.assertEqual(BOUND["attempt"], 1)
+        self.assertEqual(produced(binder.binding, RUN, SHA, {**ENV, "kind": "mini"}), "invalid_environment_binding")
+        self.assertEqual(produced(binder.binding, "run", SHA, ENV), "invalid_run_binding")
+        other = binder.binding(RUN, SHA, {**ENV, "host": "elsewhere"})
+        op = op_of()
+        self.assertEqual(produced(side["judge_cell"], op, facts(op), EXPECT, other, None), "cell_other_run")
 
-    def test_a_probe_of_another_run_or_out_of_order_is_refused(self):
-        other = probes()
-        other[0]["runId"] = "brain-real-999-1"
-        self.assertEqual(code(self, br18["validate_probes"], other, manifest(), probe_journal(), RUN, SHA), "br18_probe_other_run")
-        swapped = probes()[::-1]
-        self.assertEqual(code(self, br18["validate_probes"], swapped, manifest(), probe_journal(), RUN, SHA), "br18_probe_binding")
 
-    def test_survival_in_b_and_no_exposure_in_a_pass(self):
-        self.assertEqual(br18["judge"](manifest(), views(), True, RUN, SHA), {"runId": RUN, "candidateSha": SHA, "verdict": "pass", "code": None, "entityFateA": "absent"})
+class PartitionProbeFile(unittest.TestCase):
+    def test_partition_probe_json_carries_the_br18_section(self):
+        v2 = runpy.run_path(str(here / "contract_v2.py"))
+        value = {"version": 1, "runId": RUN, "candidateSha": SHA, "fixtures": [1, 2, 3], "eventId": "probe-1", "probeInterval": [1.0, 2.0],
+                 "detectors": {d: {"verdict": "blocked", "code": "s8_pending"} for d in ("E1", "E2", "E3", "E4")}, "e5Ref": "b" * 64,
+                 "br18": {"probes": [], "delete": {}, "facts": {}, "entityFate": {}, "verdict": {}}}
+        self.assertEqual(produced(v2["validate_partition_probe"], value, RUN, SHA), "accepted")
+        self.assertEqual(produced(v2["validate_partition_probe"], {**value, "br18": {"probes": []}}, RUN, SHA), "partition_probe_br18")
 
-    def test_entity_not_extracted_keeps_the_row_blocked(self):
-        observed = views()
-        observed["before"]["B"]["graph"]["body"] = "nothing"
-        self.assertEqual(br18["judge"](manifest(), observed, True, RUN, SHA)["code"], "shared_entity_not_extracted")
 
-    def test_mutation_deleting_b_breaks_survival(self):
-        observed = views()
-        for item in observed["after"]["B"]["search"]:
-            item["body"] = "[]"
-        self.assertEqual(br18["judge"](manifest(), observed, True, RUN, SHA)["code"], "b_survival_lost")
-        self.assertEqual(br18["judge"](manifest(), views(), False, RUN, SHA)["code"], "b_store_changed")
-
-    def test_mutation_b_marker_in_a_breaks_exposure_even_with_b_intact(self):
-        observed = views()
-        b = manifest()["documents"][1]
-        observed["after"]["A"]["search"][0]["body"] = b["text"]
-        self.assertEqual(br18["judge"](manifest(), observed, True, RUN, SHA)["code"], "b_exposed_in_a")
-
-    def test_the_deleted_a_document_must_be_gone_and_the_control_document_kept(self):
-        a, c = manifest()["documents"][0], manifest()["documents"][2]
-        visible = views()
-        visible["after"]["A"]["graph"]["body"] += " " + a["edgeTarget"]
-        self.assertEqual(br18["judge"](manifest(), visible, True, RUN, SHA)["code"], "a_deleted_document_visible")
-        missing = views()
-        missing["after"]["A"]["graph"]["body"] = "empty"
-        self.assertEqual(br18["judge"](manifest(), missing, True, RUN, SHA)["code"], "a_control_missing")
-        self.assertIn(c["edgeTarget"], views()["after"]["A"]["graph"]["body"])
-
-    def test_views_must_use_each_owners_own_credential_and_dataset(self):
-        observed = views()
-        observed["after"]["A"]["credential"] = 2
-        self.assertEqual(code(self, br18["judge"], manifest(), observed, True, RUN, SHA), "br18_wrong_principal")
-
-    def test_entity_fate_must_match_the_graph(self):
-        observed = views()
-        observed["entityFateA"]["fate"] = "orphan"
-        self.assertEqual(code(self, br18["judge"], manifest(), observed, True, RUN, SHA), "br18_entity_fate")
-
-    def test_a_reading_b_directly_fails(self):
-        observed = views()
-        observed["aReadsB"] = {"status": 200, "body": manifest()["documents"][1]["marker"]}
-        self.assertEqual(br18["judge"](manifest(), observed, True, RUN, SHA)["code"], "a_reads_b")
+class Dormancy(unittest.TestCase):
+    def test_shipped_policy_still_selects_legacy(self):
+        self.assertEqual(cops.select_contract(here / "contract-policy.json"), "legacy")
 
 
 # ---------------------------------------------------------------- one test per refusal or verdict code
-# Each case returns the code it produced; `Codes.test_<module>__<code>` asserts it. The mutation
-# sweep neutralises every line that emits that code in that module and requires this test to fail.
+# `Codes.test_<module>__<code>` asserts the case produces that code. The mutation sweep neutralises
+# every line that emits the code in that module and requires this test to fail.
 
-OTHER = "brain-real-999-1"
-
-
-def produced(call, *args):
-    try:
-        result = call(*args)
-    except Exception as error:  # noqa: BLE001 - the code is the assertion
-        return getattr(error, "code", repr(error))
-    # A call that returns normally where a refusal was expected reports "accepted".
-    if result is None:
-        return "accepted"
-    return result.get("code", "accepted") if type(result) is dict else result
-
-
-def edit_contract(change):
+def contract_with(change):
     value = contract()
     change(value)
     return produced(side["validate_contract"], value)
 
 
-def served(doc, path_count=None, raw=None):
-    raw = raw if raw is not None else json.dumps(doc).encode()
-    pinned = contract()
-    pinned["openApi"] = {"sha256": hashlib.sha256(raw).hexdigest(), "pathCount": path_count or len(doc["paths"])}
-    return produced(side["check_served"], pinned, raw)
-
-
-def judged(op_id="SD-01", change=None, **cell_kw):
-    op = classified(op_id)
-    observations = cell(op, **cell_kw)
+def cell_with(op_id="SD-01", change=None, state="classified", proof=None, expect=EXPECT, **kw):
+    op = op_of(op_id, state=state)
+    observed = facts(op, **kw)
     if change:
-        change(op, observations)
-    return produced(side["judge_cell"], op, observations, FIXTURE, RUN, SHA)
+        change(op, observed)
+    return produced(side["judge_cell"], op, observed, expect, BOUND, proof)
 
 
-def complete_contract():
+def row_with(change=None, openapi=True, row="BR-15", extra=None):
+    value = complete_contract()
+    raw_bytes = served_doc(value, extra)
+    cells = passing_cells(value)
+    if change:
+        change(value, cells)
+    return produced(side["judge_row"], value, row, raw_bytes if openapi else None, cells, BOUND)
+
+
+def served_case(doc, path_count=None, raw_bytes=None):
+    raw_bytes = raw_bytes if raw_bytes is not None else json.dumps(doc).encode()
     value = contract()
-    value["inventory"], value["unenumerated"] = "complete", []
-    for op in value["operations"]:
-        op.update(state="classified", method=op["method"] or "POST", **{"class": op["class"] or "dataset-path"},
-                  oracle=op["oracle"] or "marker", owner=op["owner"] or [200], foreign=op["foreign"] or [403])
-    return value
-
-
-def row_with(verdicts, value=None):
-    return produced(side["judge_row"], value or complete_contract(), "BR-15", verdicts, RUN, SHA)
-
-
-def all_pass():
-    return [{"runId": RUN, "candidateSha": SHA, "id": op["id"], "verdict": "pass", "code": None}
-            for op in contract()["operations"]]
+    value["openApi"] = {"sha256": hashlib.sha256(raw_bytes).hexdigest(), "pathCount": path_count or len(doc["paths"])}
+    return produced(side["check_served"], value, raw_bytes)
 
 
 KEY = secrets.token_hex(32)
 
 
-def resign(header_obj, claims):
-    header = b64(json.dumps(header_obj).encode())
-    payload = b64(json.dumps(claims).encode())
-    return f"{header}.{payload}." + b64(hmac.new(KEY.encode(), f"{header}.{payload}".encode(), hashlib.sha256).digest())
-
-
-def paired(**claims):
-    return produced(jwt["make_pair"], issue(KEY, **claims), KEY, AUDIENCE, SUB, fingerprint, NOW)
-
-
-def pair_check(change):
+def pair_case(change):
     token = issue(KEY)
     pair = jwt["make_pair"](token, KEY, AUDIENCE, SUB, fingerprint, NOW)
-    pair = change(token, pair)
-    return produced(jwt["verify_pair"], token, pair, KEY, NOW, RUN, SHA)
+    return produced(jwt["verify_pair"], token, change(token, pair), KEY, NOW, BOUND)
 
 
-def br16(change=None, revocation=None):
-    comparisons = [surface(name) for name in jwt["SURFACES"]]
-    revocation = copy.deepcopy(revocation or REVOCATION)
+def input_case(token, key=KEY):
+    return produced(jwt["make_pair"], token, key, AUDIENCE, SUB, fingerprint, NOW)
+
+
+def br16_case(change=None, revoke=None):
+    items = comparisons()
     if change:
-        change(comparisons, revocation)
-    return produced(jwt["judge_observations"], comparisons, revocation, RUN, SHA)
+        change(items)
+    return produced(jwt["judge_observations"], items, revoke or revocation(), BOUND)
 
 
 def scratch_case(action):
@@ -642,7 +879,8 @@ def scratch_case(action):
     try:
         return produced(action, temp, clock)
     finally:
-        os.system(f"chmod -R u+rwx '{temp}' 2>/dev/null; rm -rf '{temp}'")
+        os.system(f"chmod -R u+rwx '{temp}' 2>/dev/null")
+        shutil.rmtree(temp, ignore_errors=True)
 
 
 def manifest_case(change):
@@ -655,154 +893,255 @@ def probe_case(change=None, journal=None):
     records = probes()
     if change:
         change(records)
-    return produced(br18["validate_probes"], records, manifest(), journal or probe_journal(), RUN, SHA)
+    return produced(br18["validate_probes"], records, manifest(), journal or probe_journal(), BOUND)
 
 
-def one_probe_journal():
-    temp = Path(tempfile.mkdtemp())
-    (temp / "acks").mkdir()
-    channel = cops.Channel(RUN, SHA, {"probe": lambda: None}, temp / "j", temp / "acks")
-    channel.open_row("BR-18")
-    channel.handle(json.dumps({"v": 1, "seq": 1, "row": "BR-18", "op": "probe"}).encode())
-    channel.close_row("BR-18")
-    channel.seal()
-    return (temp / "j").read_text()
+def facts_case(change):
+    views = raw_views()
+    change(views)
+    return produced(br18["extract_facts"], manifest(), views, BOUND)
 
 
-def judge_case(change=None, store_unchanged=True):
-    observed = views()
-    if change:
-        change(observed)
-    return produced(br18["judge"], manifest(), observed, store_unchanged, RUN, SHA)
+def judge18_case(views_change=None, records=None, delete=DELETE, fate=FATE, facts_change=None):
+    views = raw_views()
+    if views_change:
+        views_change(views)
+    observed = br18["extract_facts"](manifest(), views, BOUND)
+    if facts_change:
+        facts_change(observed)
+    result = br18["validate_probes"](records or probes(), manifest(), probe_journal(), BOUND)
+    return produced(br18["judge_facts"], manifest(), observed, result, delete, fate, BOUND)
 
 
 def _ops(value):
     return value["operations"]
 
 
-M = {doc["ordinal"]: doc for doc in br18["load_manifest"]()["documents"]}
+def _set(target, **change):
+    target.update(change)
+
+
+def _bad_token_header():
+    claims = claims_of(issue(KEY))
+    return sign(KEY, {"alg": "HS512"}, claims)
+
+
+AUDIT = {"kind": "provider-audit", "objectId": MARKERS["objectId"], "caller": 2, "decision": "deny", "auditDigest": "d" * 64}
 CASES = {
     # side_door.py
-    ("side_door", "side_door_contract_shape"): lambda: edit_contract(lambda c: c.update(extra=1)),
-    ("side_door", "side_door_openapi_pin"): lambda: edit_contract(lambda c: c["openApi"].update(sha256="x")),
-    ("side_door", "side_door_scope"): lambda: edit_contract(lambda c: c.update(scope=[])),
-    ("side_door", "side_door_inventory"): lambda: edit_contract(lambda c: c.update(inventory="complete")),
-    ("side_door", "side_door_operations"): lambda: edit_contract(lambda c: c.update(operations=[])),
-    ("side_door", "side_door_operation_shape"): lambda: edit_contract(lambda c: _ops(c)[0].update(extra=1)),
-    ("side_door", "side_door_out_of_scope"): lambda: edit_contract(lambda c: _ops(c)[0].update(path="/api/v1/health")),
-    ("side_door", "side_door_duplicate_operation"): lambda: edit_contract(lambda c: _ops(c).append({**_ops(c)[0], "id": "SD-99"})),
-    ("side_door", "side_door_method_invented"): lambda: edit_contract(lambda c: _ops(c)[9].update(method="DELETE")),
-    ("side_door", "side_door_foreign_success_targeted"): lambda: edit_contract(lambda c: _ops(c)[0].update(foreign=[200])),
-    ("side_door", "side_door_unclassified_cell"): lambda: edit_contract(lambda c: _ops(c)[0].update(oracle=None)),
+    ("side_door", "side_door_contract_shape"): lambda: contract_with(lambda c: c.update(extra=1)),
+    ("side_door", "side_door_openapi_pin"): lambda: contract_with(lambda c: c["openApi"].update(sha256="x")),
+    ("side_door", "side_door_scope"): lambda: contract_with(lambda c: c.update(scope=[])),
+    ("side_door", "side_door_inventory"): lambda: contract_with(lambda c: c.update(inventory="complete")),
+    ("side_door", "side_door_operations"): lambda: contract_with(lambda c: c.update(operations=[])),
+    ("side_door", "side_door_operation_shape"): lambda: contract_with(lambda c: _ops(c)[0].update(extra=1)),
+    ("side_door", "side_door_out_of_scope"): lambda: contract_with(lambda c: _ops(c)[0].update(path="/api/v1/health")),
+    ("side_door", "side_door_row_coverage"): lambda: contract_with(lambda c: _ops(c)[0].update(rows=["BR-26"])),
+    ("side_door", "side_door_duplicate_operation"): lambda: contract_with(lambda c: _ops(c).append({**_ops(c)[0], "id": "SD-99"})),
+    ("side_door", "side_door_method_invented"): lambda: contract_with(lambda c: _ops(c)[9].update(method="DELETE")),
+    ("side_door", "side_door_unclassified_cell"): lambda: contract_with(lambda c: _ops(c)[0].update(oracle=None)),
+    ("side_door", "side_door_foreign_success_targeted"): lambda: contract_with(lambda c: _ops(c)[0].update(foreign=[200])),
+    ("side_door", "side_door_count_field_missing"): lambda: contract_with(
+        lambda c: _ops(c)[2].update(state="classified", oracle="count", oracleField=None)),
     ("side_door", "openapi_digest_mismatch"): lambda: produced(side["check_served"], contract(), b"{}"),
-    ("side_door", "openapi_unreadable"): lambda: served({"paths": {}}, path_count=1, raw=b"not json"),
-    ("side_door", "openapi_path_count"): lambda: served({"paths": {"/api/v1/visualize": {"get": {}}}}, path_count=5),
-    ("side_door", "operation_unclassified"): lambda: served({"paths": {"/api/v1/datasets": {"get": {}}}})[0].split(":")[0],
-    ("side_door", "operation_not_served"): lambda: served({"paths": {"/api/v1/other": {"get": {}}}})[0].split(":")[0],
-    ("side_door", "invalid_run_binding"): lambda: produced(side["judge_cell"], classified(), cell(classified()), FIXTURE, "run-1", SHA),
-    ("side_door", "cell_observation_shape"): lambda: judged(change=lambda op, o: o.pop()),
-    ("side_door", "cell_other_run"): lambda: judged(change=lambda op, o: o[1].update(runId=OTHER)),
-    ("side_door", "cell_order"): lambda: judged(change=lambda op, o: o.reverse()),
-    ("side_door", "cell_binding"): lambda: sorted({judged(change=lambda op, o, k=k, v=v: o[1].update({k: v}))
-                                                   for k, v in (("method", "POST"), ("path", "/api/v1/visualize"),
-                                                                ("objectId", "other"), ("grantRevision", 8))}),
-    ("side_door", "unexpected_5xx"): lambda: judged(foreign_status=502),
-    ("side_door", "owner_positive_missing"): lambda: judged(owner_body="{}"),
-    ("side_door", "foreign_disclosure"): lambda: judged(foreign_status=403, foreign_body=FIXTURE["objectId"]),
-    ("side_door", "foreign_status"): lambda: judged(foreign_status=404),
-    ("side_door", "owner_readback_lost"): lambda: judged(after_body="{}"),
-    ("side_door", "foreign_positive_missing"): lambda: judged("SD-08", change=lambda op, o: op.update(state="classified"),
-                                                              foreign_status=200, foreign_body="[]"),
-    ("side_door", "row_other_run"): lambda: row_with([{**all_pass()[0], "runId": OTHER}]),
-    ("side_door", "row_duplicate_cell"): lambda: row_with(all_pass() + all_pass()[:1]),
-    ("side_door", "row_extra_cell"): lambda: row_with(all_pass() + [{**all_pass()[0], "id": "SD-99"}]),
-    ("side_door", "side_door_cell_failed"): lambda: row_with(all_pass()[:-1] + [{**all_pass()[-1], "verdict": "fail"}]),
-    ("side_door", "side_door_inventory_incomplete"): lambda: row_with(all_pass(), contract()),
-    ("side_door", "side_door_cell_unresolved"): lambda: row_with(all_pass()[:-1]),
+    ("side_door", "openapi_unreadable"): lambda: served_case({"paths": {}}, 1, b"not json"),
+    ("side_door", "openapi_path_count"): lambda: served_case({"paths": {"/api/v1/visualize": {"get": {}}}}, 5),
+    ("side_door", "operation_unclassified"): lambda: served_case({"paths": {"/api/v1/datasets": {"get": {}}}})[0].split(":")[0],
+    ("side_door", "operation_not_served"): lambda: served_case({"paths": {"/api/v1/other": {"get": {}}}})[0].split(":")[0],
+    ("side_door", "operation_method_unprobed"): lambda: served_case({"paths": {"/api/v1/other": {"get": {}}}})[-1].split(":")[0],
+    ("side_door", "cell_observation_shape"): lambda: cell_with(change=lambda op, o: o.pop()),
+    ("side_door", "cell_expect_shape"): lambda: cell_with(expect={"objectId": MARKERS["objectId"]}),
+    ("side_door", "cell_other_run"): lambda: cell_with(change=lambda op, o: o[1].update(runId=OTHER)),
+    ("side_door", "cell_order"): lambda: cell_with(change=lambda op, o: o.reverse()),
+    ("side_door", "cell_binding"): lambda: sorted({cell_with(change=lambda op, o, k=k, v=v: o[1].update({k: v}))
+                                                   for k, v in (("method", "POST"), ("path", "/api/v1/visualize"), ("objectId", "x"),
+                                                                ("grantRevision", 8), ("requestDigest", "f" * 64))}),
+    ("side_door", "cell_identity"): lambda: cell_with(change=lambda op, o: o[0].update(credentialOrdinal=2)),
+    ("side_door", "foreign_disclosure"): lambda: cell_with(foreign_body=MARKERS["objectId"]),
+    ("side_door", "unexpected_5xx"): lambda: cell_with(foreign_status=502),
+    ("side_door", "owner_positive_missing"): lambda: cell_with(owner_body="{}"),
+    ("side_door", "foreign_positive_missing"): lambda: cell_with("SD-08", foreign_status=200, foreign_body="[]"),
+    ("side_door", "ambiguous_409"): lambda: cell_with("SD-06", foreign_status=409),
+    ("side_door", "foreign_status"): lambda: cell_with(foreign_status=404),
+    ("side_door", "owner_readback_lost"): lambda: cell_with(after_body="{}"),
+    ("side_door", "destructive_positive_missing"): lambda: cell_with(change=lambda op, o: (
+        op.update(**{"class": "destructive"}), o.extend([{**o[1], "phase": "owner-operation", "principal": "owner",
+                                                          "credentialOrdinal": 1, "status": 403},
+                                                         {**o[0], "phase": "owner-impact", "markerFound": False,
+                                                          "objectIdFound": False}]))),
+    ("side_door", "destructive_no_effect"): lambda: cell_with(change=lambda op, o: (
+        op.update(**{"class": "destructive"}), o.extend([{**o[1], "phase": "owner-operation", "principal": "owner",
+                                                          "credentialOrdinal": 1, "status": 200},
+                                                         {**o[0], "phase": "owner-impact"}]))),
+    ("side_door", "row_has_no_cells"): lambda: row_with(row="BR-99"),
+    ("side_door", "row_extra_cell"): lambda: row_with(lambda v, c: c.update({"SD-99": c["SD-01"]})),
+    ("side_door", "side_door_cell_failed"): lambda: row_with(lambda v, c: c["SD-01"].update(facts=facts(op_of(), 404))),
+    ("side_door", "served_openapi_not_captured"): lambda: row_with(openapi=False),
+    ("side_door", "side_door_served_mismatch"): lambda: row_with(extra=[("/api/v1/sessions", "get")]),
+    ("side_door", "side_door_inventory_incomplete"): lambda: row_with(lambda v, c: v.update(
+        inventory="partial", unenumerated=[{"family": "x", "designPaths": []}])),
+    ("side_door", "side_door_cell_unresolved"): lambda: row_with(lambda v, c: c.pop("SD-01")),
+    ("side_door", "journal_verdict_mismatch"): lambda: produced(side["verify_rows_from_journal"], _row_journal(tamper=True),
+                                                                *_row_journal_args()),
+    ("side_door", "journal_plan_problem"): lambda: produced(side["verify_rows_from_journal"], _row_journal(problem=True),
+                                                            *_row_journal_args()),
     # jwt_fixture.py
-    ("jwt_fixture", "token_shape"): lambda: produced(jwt["make_pair"], "a.b", KEY, AUDIENCE, SUB, fingerprint, NOW),
-    ("jwt_fixture", "token_algorithm"): lambda: produced(jwt["make_pair"], resign({"alg": "HS512"}, claims_of(issue(KEY))),
-                                                         KEY, AUDIENCE, SUB, fingerprint, NOW),
-    ("jwt_fixture", "token_signature"): lambda: produced(jwt["make_pair"], issue(secrets.token_hex(32)), KEY, AUDIENCE, SUB,
-                                                         fingerprint, NOW),
-    ("jwt_fixture", "input_claims_missing"): lambda: sorted({
-        produced(jwt["make_pair"], resign({"alg": "HS256", "typ": "JWT"}, {k: v for k, v in claims_of(issue(KEY)).items() if k != drop}),
-                 KEY, AUDIENCE, SUB, fingerprint, NOW) for drop in ("sub", "aud", "pwd", "exp")} | {paired(exp=True)}),
-    ("jwt_fixture", "input_wrong_principal"): lambda: paired(sub="other"),
-    ("jwt_fixture", "input_wrong_audience"): lambda: paired(aud="other"),
-    ("jwt_fixture", "input_expired"): lambda: produced(jwt["verify_input"], issue(KEY, exp=NOW + 1), KEY, AUDIENCE, SUB,
-                                                       fingerprint, NOW),
-    ("jwt_fixture", "input_password_binding"): lambda: paired(pwd="0" * 64),
-    ("jwt_fixture", "key_not_per_run_test_key"): lambda: produced(jwt["make_pair"], issue(KEY), KEY.upper(), AUDIENCE, SUB,
-                                                                  fingerprint, NOW),
-    ("jwt_fixture", "invalid_run_binding"): lambda: produced(jwt["verify_pair"], issue(KEY), {}, KEY, NOW, RUN, "abc"),
-    ("jwt_fixture", "pair_shape"): lambda: pair_check(lambda token, pair: {"live": pair["live"]}),
-    ("jwt_fixture", "pair_signature"): lambda: pair_check(lambda token, pair: {**pair, "live": pair["live"][:-2] + "AA"}),
-    ("jwt_fixture", "pair_header_changed"): lambda: pair_check(lambda token, pair: {
-        **pair, "live": resign({"alg": "HS256"}, claims_of(pair["live"]))}),
-    ("jwt_fixture", "pair_claims_changed"): lambda: pair_check(lambda token, pair: {
-        **pair, "live": resign({"alg": "HS256", "typ": "JWT"}, {**claims_of(pair["live"]), "scope": "brain:write"})}),
-    ("jwt_fixture", "expired_slot_not_expired"): lambda: pair_check(lambda token, pair: {**pair, "expired": pair["live"]}),
-    ("jwt_fixture", "live_slot_lifetime"): lambda: pair_check(lambda token, pair: {
-        **pair, "live": resign({"alg": "HS256", "typ": "JWT"}, {**claims_of(pair["live"]), "exp": NOW + 600})}),
-    ("jwt_fixture", "br16_surfaces"): lambda: br16(lambda c, r: c.pop()),
-    ("jwt_fixture", "br16_observation_shape"): lambda: br16(lambda c, r: c[0].update(extra=1)),
-    ("jwt_fixture", "br16_other_run"): lambda: br16(lambda c, r: c[0].update(runId=OTHER)),
-    ("jwt_fixture", "br16_not_same_request"): lambda: br16(lambda c, r: c[0]["expired"].update(objectId="other")),
-    ("jwt_fixture", "br16_live_positive_missing"): lambda: br16(lambda c, r: c[1]["live"].update(hits=0)),
-    ("jwt_fixture", "unexpected_5xx"): lambda: br16(lambda c, r: c[2]["expired"].update(status=503)),
-    ("jwt_fixture", "br16_expired_disclosed"): lambda: br16(lambda c, r: c[3]["expired"].update(hits=1)),
-    ("jwt_fixture", "br16_expired_status"): lambda: br16(lambda c, r: c[3]["expired"].update(status=403)),
-    ("jwt_fixture", "br16_revocation_shape"): lambda: br16(lambda c, r: r.pop("granted")),
-    ("jwt_fixture", "br16_revoke_positive_missing"): lambda: br16(lambda c, r: r["granted"].update(markerFound=False)),
-    ("jwt_fixture", "br16_revoked_token_reads"): lambda: br16(lambda c, r: r["revoked"].update(status=200, markerFound=True)),
+    ("jwt_fixture", "token_shape"): lambda: input_case("a.b"),
+    ("jwt_fixture", "token_algorithm"): lambda: input_case(_bad_token_header()),
+    ("jwt_fixture", "token_signature"): lambda: input_case(issue(secrets.token_hex(32))),
+    ("jwt_fixture", "input_claims_missing"): lambda: sorted({input_case(sign(KEY, HEADER, {k: v for k, v in claims_of(issue(KEY)).items()
+                                                                                            if k != drop}))
+                                                             for drop in ("sub", "aud", "pwd", "exp")} | {input_case(issue(KEY, exp=True))}),
+    ("jwt_fixture", "input_wrong_principal"): lambda: input_case(issue(KEY, sub="other")),
+    ("jwt_fixture", "input_wrong_audience"): lambda: input_case(issue(KEY, aud="other")),
+    ("jwt_fixture", "input_expired"): lambda: produced(jwt["verify_input"], issue(KEY, exp=NOW + 1), KEY, AUDIENCE, SUB, fingerprint, NOW),
+    ("jwt_fixture", "input_password_binding"): lambda: input_case(issue(KEY, pwd="0" * 64)),
+    ("jwt_fixture", "key_not_per_run_test_key"): lambda: input_case(issue(KEY), KEY.upper()),
+    ("jwt_fixture", "strategy_pin_shape"): lambda: _pin_case({"state": "pinned", "audience": None}),
+    ("jwt_fixture", "audience_not_pinned"): lambda: produced(jwt["pinned_audience"], jwt["load_strategy_pin"]()),
+    ("jwt_fixture", "invalid_run_binding"): lambda: produced(jwt["verify_pair"], issue(KEY), {}, KEY, NOW, {**BOUND, "runId": "x"}),
+    ("jwt_fixture", "pair_shape"): lambda: pair_case(lambda token, pair: {"live": pair["live"]}),
+    ("jwt_fixture", "pair_signature"): lambda: pair_case(lambda token, pair: {**pair, "live": pair["live"][:-2] + "AA"}),
+    ("jwt_fixture", "pair_header_changed"): lambda: pair_case(lambda token, pair: {**pair, "live": sign(KEY, {"alg": "HS256"},
+                                                                                                        claims_of(pair["live"]))}),
+    ("jwt_fixture", "pair_claims_changed"): lambda: pair_case(lambda token, pair: {**pair, "live": sign(
+        KEY, HEADER, {**claims_of(pair["live"]), "level": True})}),
+    ("jwt_fixture", "expired_slot_not_expired"): lambda: pair_case(lambda token, pair: {**pair, "expired": pair["live"]}),
+    ("jwt_fixture", "live_slot_lifetime"): lambda: pair_case(lambda token, pair: {**pair, "live": sign(
+        KEY, HEADER, {**claims_of(pair["live"]), "exp": NOW + 600})}),
+    ("jwt_fixture", "br16_surfaces"): lambda: br16_case(lambda c: c.pop()),
+    ("jwt_fixture", "br16_observation_shape"): lambda: br16_case(lambda c: c[0].update(extra=1)),
+    ("jwt_fixture", "br16_other_run"): lambda: br16_case(lambda c: c[0].update(runId=OTHER)),
+    ("jwt_fixture", "br16_surface_request"): lambda: br16_case(lambda c: c[1].update(mode="CHUNKS_LEXICAL")),
+    ("jwt_fixture", "br16_not_same_request"): lambda: br16_case(lambda c: c[0]["expired"].update(objectId="other")),
+    ("jwt_fixture", "br16_live_positive_missing"): lambda: br16_case(lambda c: c[1]["live"].update(hits=0)),
+    ("jwt_fixture", "unexpected_5xx"): lambda: br16_case(lambda c: c[2]["expired"].update(status=503)),
+    ("jwt_fixture", "br16_expired_disclosed"): lambda: br16_case(lambda c: c[3]["expired"].update(hits=1)),
+    ("jwt_fixture", "br16_expired_status"): lambda: br16_case(lambda c: c[3]["expired"].update(status=403)),
+    ("jwt_fixture", "br16_revocation_shape"): lambda: br16_case(revoke={k: v for k, v in revocation().items() if k != "granted"}),
+    ("jwt_fixture", "br16_revocation_order"): lambda: br16_case(revoke=revocation(revokedAt=NOW + 40)),
+    ("jwt_fixture", "br16_revocation_token"): lambda: br16_case(revoke=revocation(tokenExp=NOW + 30)),
+    ("jwt_fixture", "br16_revoke_positive_missing"): lambda: br16_case(revoke=revocation(granted={"markerFound": False})),
+    ("jwt_fixture", "br16_revoked_token_reads"): lambda: br16_case(revoke=revocation(revoked={"status": 200, "markerFound": True})),
+    ("jwt_fixture", "journal_evidence_missing"): lambda: produced(jwt["verify_from_journal"], _br16_journal(observations=False), BOUND),
+    ("jwt_fixture", "journal_verdict_mismatch"): lambda: produced(jwt["verify_from_journal"], _br16_journal(tamper=True), BOUND),
+    ("jwt_fixture", "journal_plan_problem"): lambda: produced(jwt["verify_from_journal"], _br16_journal(problem=True), BOUND),
     # fixture_scratch.py
     ("fixture_scratch", "scratch_binding"): lambda: scratch_case(
-        lambda temp, clock: scratch["FixtureScratch"](temp / "s", temp / "inv", "run-1", "BR-16")),
+        lambda temp, clock: scratch["FixtureScratch"](temp / "s", temp / "inv", {**BOUND, "environment": {}}, "BR-16")),
     ("fixture_scratch", "scratch_entry"): lambda: scratch_case(
-        lambda temp, clock: scratch["FixtureScratch"](temp / "s", temp / "inv", RUN, "BR-16").put("journal", "x", b"x")),
+        lambda temp, clock: scratch["FixtureScratch"](temp / "s", temp / "inv", BOUND, "BR-16").put("journal", "x", b"x")),
     ("fixture_scratch", "scratch_ttl_expired"): lambda: scratch_case(lambda temp, clock: (
-        lambda box: (clock.__setitem__(0, 1000.0 + scratch["TTL_S"] + 1), box.put("ack", "x", b"x")))(
-        scratch["FixtureScratch"](temp / "s", temp / "inv", RUN, "BR-16", clock=lambda: clock[0]))),
+        lambda box: (clock.__setitem__(0, 1000.0 + scratch["TTL_S"] + 1), box.take("ack", "x")))(
+        _filled(scratch["FixtureScratch"](temp / "s", temp / "inv", BOUND, "BR-16", clock=lambda: clock[0])))),
     ("fixture_scratch", "scratch_not_registered"): lambda: scratch_case(lambda temp, clock: (
-        lambda box: ((temp / "inv").unlink(), box.put("ack", "x", b"x")))(
-        scratch["FixtureScratch"](temp / "s", temp / "inv", RUN, "BR-16"))),
-    ("fixture_scratch", "secret_in_evidence"): lambda: produced(scratch["scan_for_secrets"], {"log": "k=" + KEY}, [KEY]).split(":")[0],  # noqa: E501
+        lambda box: ((temp / "inv").unlink(), box.put("ack", "y", b"x")))(
+        scratch["FixtureScratch"](temp / "s", temp / "inv", BOUND, "BR-16"))),
+    ("fixture_scratch", "secret_in_evidence"): lambda: produced(scratch["scan_for_secrets"], {"log": "k=" + KEY}, [KEY]).split(":")[0],
     # br18.py
     ("br18", "br18_manifest_shape"): lambda: manifest_case(lambda m: m.update(corpus="real")),
     ("br18", "br18_manifest_owners"): lambda: manifest_case(lambda m: m["datasets"][1].update(ownerOrdinal=1)),
     ("br18", "br18_manifest_documents"): lambda: manifest_case(lambda m: m["documents"][2].update(dataset=2)),
-    ("br18", "br18_manifest_markers"): lambda: manifest_case(lambda m: m["documents"][2].update(marker=M[1]["marker"])),
-    ("br18", "br18_manifest_entity"): lambda: manifest_case(lambda m: m["documents"][0].update(text=M[1]["text"].replace(m["entity"], "X"))),
+    ("br18", "br18_manifest_markers"): lambda: manifest_case(lambda m: m["documents"][2].update(marker=DOCS[1]["marker"])),
+    ("br18", "br18_manifest_entity"): lambda: manifest_case(lambda m: m["documents"][0].update(text=DOCS[1]["text"].replace(m["entity"], "X"))),
     ("br18", "br18_manifest_control_not_independent"): lambda: manifest_case(
-        lambda m: m["documents"][2].update(text=M[3]["text"] + " " + M[2]["marker"])),
-    ("br18", "br18_manifest_edges"): lambda: manifest_case(lambda m: m["documents"][2].update(text=M[3]["text"] + " Tessaly Cove")),
+        lambda m: m["documents"][2].update(text=DOCS[3]["text"] + " " + DOCS[2]["marker"])),
+    ("br18", "br18_manifest_edges"): lambda: sorted({manifest_case(lambda m: m["documents"][2].update(text=DOCS[3]["text"] + " Tessaly Cove")),
+                                                     manifest_case(lambda m: m["documents"][2].update(edgeSource="Nobody Here"))}),
     ("br18", "br18_manifest_delete"): lambda: manifest_case(lambda m: m["delete"].update(document=2)),
-    ("br18", "invalid_run_binding"): lambda: produced(br18["validate_probes"], probes(), manifest(), probe_journal(), "x", SHA),
-    ("br18", "br18_journal_plan"): lambda: probe_case(journal=one_probe_journal()),
+    ("br18", "br18_journal_plan"): lambda: probe_case(journal=probe_journal(outside=True)),
     ("br18", "br18_probe_count"): lambda: probe_case(lambda r: r.pop()),
     ("br18", "br18_probe_shape"): lambda: probe_case(lambda r: r[0].update(extra=1)),
-    ("br18", "br18_probe_other_run"): lambda: probe_case(lambda r: r[1].update(candidateSha="b" * 40)),
-    ("br18", "br18_probe_binding"): lambda: probe_case(lambda r: r[1].update(seq=1)),
+    ("br18", "br18_probe_other_run"): lambda: probe_case(lambda r: r[1].update(environment={**ENV, "host": "other"})),
+    ("br18", "br18_probe_binding"): lambda: sorted({probe_case(lambda r: r[1].update(seq=1)), probe_case(lambda r: r[1].update(eventId="ev-1"))}),
     ("br18", "br18_probe_outside_op"): lambda: probe_case(lambda r: r[0].update(intervalNs=[900, 1900])),
-    ("br18", "br18_probe_fixtures"): lambda: probe_case(lambda r: r[0].update(fixtures=[4])),
+    ("br18", "br18_probe_fixtures"): lambda: probe_case(lambda r: r[0].update(fixtures=[1, 2])),
     ("br18", "br18_probe_store_digest"): lambda: probe_case(lambda r: r[0].update(storeDigests={"1": "b" * 64})),
-    ("br18", "br18_observation_shape"): lambda: judge_case(lambda o: o.pop("aReadsB")),
-    ("br18", "br18_other_run"): lambda: judge_case(lambda o: o.update(runId=OTHER)),
-    ("br18", "br18_wrong_principal"): lambda: judge_case(lambda o: o["before"]["B"].update(dataset=1)),
-    ("br18", "br18_search_missing"): lambda: judge_case(lambda o: o["after"]["A"]["search"].pop()),
-    ("br18", "shared_entity_not_extracted"): lambda: judge_case(lambda o: o["before"]["A"]["graph"].update(body="none")),
-    ("br18", "br18_baseline_missing"): lambda: judge_case(
-        lambda o: o["before"]["A"]["graph"].update(body=br18["load_manifest"]()["entity"])),
-    ("br18", "b_store_changed"): lambda: judge_case(store_unchanged=False),
-    ("br18", "b_survival_lost"): lambda: judge_case(lambda o: o["after"]["B"]["graph"].update(status=404)),
-    ("br18", "b_exposed_in_a"): lambda: judge_case(lambda o: o["after"]["A"]["graph"].update(
-        body=o["after"]["A"]["graph"]["body"] + " Vardel Hollow")),
-    ("br18", "a_deleted_document_visible"): lambda: judge_case(lambda o: o["after"]["A"]["search"][2].update(body=M[1]["marker"])),
-    ("br18", "a_control_missing"): lambda: judge_case(lambda o: o["after"]["A"]["search"][4].update(status=403)),
-    ("br18", "a_reads_b"): lambda: judge_case(lambda o: o["aReadsB"].update(status=200)),
-    ("br18", "br18_entity_fate"): lambda: judge_case(lambda o: o["entityFateA"].update(evidence="nope")),
+    ("br18", "br18_observation_shape"): lambda: facts_case(lambda v: v.pop("aReadsB")),
+    ("br18", "br18_wrong_principal"): lambda: facts_case(lambda v: v["before"]["B"].update(dataset=1)),
+    ("br18", "br18_search_missing"): lambda: facts_case(lambda v: v["after"]["A"]["search"].pop()),
+    ("br18", "br18_other_run"): lambda: judge18_case(facts_change=lambda f: f.update(runId=OTHER)),
+    ("br18", "br18_delete_binding"): lambda: judge18_case(delete={**DELETE, "atNs": 6500}),
+    ("br18", "br18_response_not_success"): lambda: judge18_case(lambda v: v["after"]["A"]["search"][0].update(status=503)),
+    ("br18", "shared_entity_not_extracted"): lambda: judge18_case(lambda v: v["before"]["B"].update(graph=graph(entity=False))),
+    ("br18", "br18_baseline_missing"): lambda: judge18_case(lambda v: v["before"]["A"].update(graph=graph(1, 3, edges=False))),
+    ("br18", "b_store_changed"): lambda: judge18_case(records=probes("c" * 64)),
+    ("br18", "b_survival_lost"): lambda: judge18_case(lambda v: v["after"]["B"].update(graph=graph(2, edges=False))),
+    ("br18", "b_exposed_in_a"): lambda: judge18_case(lambda v: v["after"]["A"].update(graph=graph(2, 3, entity=False))),
+    ("br18", "a_deleted_document_visible"): lambda: judge18_case(lambda v: v["after"]["A"]["search"][2].update(body=hits(1))),
+    ("br18", "a_control_missing"): lambda: judge18_case(lambda v: v["after"]["A"]["search"][4].update(body="[]")),
+    ("br18", "a_reads_b"): lambda: judge18_case(lambda v: v["aReadsB"].update(status=200)),
+    ("br18", "br18_entity_fate"): lambda: judge18_case(fate={**FATE, "evidence": "nope"}),
+    ("br18", "br18_section_shape"): lambda: produced(br18["validate_section"], {}, manifest(), probe_journal(), BOUND),
+    ("br18", "br18_verdict_mismatch"): lambda: _section_case(),
 }
+
+
+def _filled(box):
+    box.put("ack", "x", b"x")
+    return box
+
+
+def _pin_case(change):
+    path = Path(tempfile.mkdtemp()) / "pin.json"
+    path.write_text(json.dumps({**jwt["load_strategy_pin"](), **change}))
+    try:
+        return produced(jwt["load_strategy_pin"], path)
+    finally:
+        shutil.rmtree(path.parent)
+
+
+def _row_journal_args():
+    value = complete_contract()
+    return value, served_doc(value), BOUND
+
+
+def _row_journal(tamper=False, problem=False):
+    value, raw_bytes, _ = _row_journal_args()
+    cells = passing_cells(value)
+    temp = Path(tempfile.mkdtemp())
+    (temp / "acks").mkdir()
+    channel = cops.Channel(RUN, SHA, {}, temp / "j", temp / "acks")
+    for row in ("BR-15", "BR-26"):
+        channel.open_row(row)
+        for op_id, cell in cells.items():
+            channel.record("side-door-cell", row, {"opId": op_id, **cell})
+        verdict = side["judge_row"](value, row, raw_bytes, cells, BOUND)
+        channel.record("side-door-verdict", row, {**verdict, "verdict": "fail"} if tamper else verdict)
+        channel.close_row(row)
+    if problem:
+        channel.open_row("BR-24")  # opened and never closed: a plan problem
+    channel.seal()
+    text = (temp / "j").read_text()
+    shutil.rmtree(temp)
+    return text
+
+
+def _br16_journal(tamper=False, problem=False, observations=True):
+    temp = Path(tempfile.mkdtemp())
+    (temp / "acks").mkdir()
+    channel = cops.Channel(RUN, SHA, {"jwt-fixture": RECEIPT16}, temp / "j", temp / "acks")
+    channel.open_row("BR-16")
+    channel.handle(json.dumps({"v": 1, "seq": 1, "row": "BR-16", "op": "jwt-fixture"}).encode())
+    verdict = jwt["judge_observations"](comparisons(), revocation(), BOUND)
+    if observations:
+        channel.record("br16-observations", "BR-16", {"comparisons": comparisons(), "revocation": revocation()})
+    channel.record("br16-verdict", "BR-16", {**verdict, "verdict": "fail"} if tamper else verdict)
+    channel.close_row("BR-16")
+    if problem:
+        channel.open_row("BR-24")
+    channel.seal()
+    text = (temp / "j").read_text()
+    shutil.rmtree(temp)
+    return text
+
+
+def _section_case():
+    journal = probe_journal()
+    observed = br18["extract_facts"](manifest(), raw_views(), BOUND)
+    verdict = verdict_for(journal=journal)
+    section = {"probes": probes(), "delete": DELETE, "facts": observed, "entityFate": FATE, "verdict": {**verdict, "verdict": "fail"}}
+    return produced(br18["validate_section"], section, manifest(), journal, BOUND)
 
 
 class Codes(unittest.TestCase):
@@ -812,20 +1151,9 @@ class Codes(unittest.TestCase):
 for (_module, _code), _case in CASES.items():
     def _test(self, case=_case, expected=_code):
         got = case()
-        self.assertEqual(got if type(got) is not list else (got[0] if len(got) == 1 else got), expected)
+        got = got[0] if type(got) is list and len(got) == 1 else got
+        self.assertTrue(got == expected, f"expected {expected}, got {got if type(got) is str else 'several codes'}")
     setattr(Codes, f"test_{_module}__{_code}", _test)
-
-
-class Br18Journal(unittest.TestCase):
-    def test_an_unsealed_or_tampered_journal_refuses_the_probes(self):
-        journal = probe_journal()
-        self.assertEqual(probe_case(journal="\n".join(journal.splitlines()[:-1])), "journal_not_sealed")
-        self.assertEqual(probe_case(journal=journal.replace('"seq":2', '"seq":3', 1)), "journal_chain_broken")
-
-
-class Dormancy(unittest.TestCase):
-    def test_shipped_policy_still_selects_legacy(self):
-        self.assertEqual(cops.select_contract(here / "contract-policy.json"), "legacy")
 
 
 if __name__ == "__main__":

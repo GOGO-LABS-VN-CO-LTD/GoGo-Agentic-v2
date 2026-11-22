@@ -1,14 +1,16 @@
 """A3 S2 BR-18 manifest, probe binding and oracle (design §5.2). Dormant under the legacy contract.
 
 `br18-manifest.json` pins two documents sharing one invented entity (one in A, one in B, each with
-its own marker and edge) and an independent control document in A. The row has two C-OPS `probe`
-operations: control records B's store digest before and after owner A deletes the shared A
-document. Each probe record is bound to its journal operation and to the manifest's fixture
-ordinals (the narrow, BR-18 reading of the S2 "partition-probe" item; BR-32's E1-E4 file stays S8).
+its own marker and edge `edgeSource -> edgeTarget`) and an independent control document in A. The
+row has two C-OPS `probe` operations: control records B's store digest before and after owner A
+deletes the shared A document, and the delete event must fall between them.
 
-The oracle reads bodies inside the trusted boundary: survival in B, no exposure of B through A's
-own dataset and credential, the deleted A document gone, the control document still visible, and
-the fate of A's entity recorded as `absent` or `orphan`.
+Evidence flow (SA decisions 3 and 4): `extract_facts` reads raw graph and search responses inside
+the trusted boundary and keeps only redacted facts (status, schema check, verified ref found,
+marker found, edge found). `judge_facts` computes the verdict from facts plus the verified probe
+result. `partition-probe.json` carries the `br18` section (probes, delete event, facts, verdict);
+`validate_section` recomputes it from the sealed journal and refuses a verdict that differs.
+Absence is concluded only from a successful, schema-valid response (A3S2-F-06).
 """
 
 import importlib.util
@@ -18,9 +20,10 @@ from pathlib import Path
 
 _here = Path(__file__).resolve().parent
 MANIFEST_PATH = _here / "br18-manifest.json"
-_spec = importlib.util.spec_from_file_location("cops", _here / "cops.py")
-cops = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(cops)
+_spec = importlib.util.spec_from_file_location("a3_binding", _here / "a3_binding.py")
+binder = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(binder)
+cops = binder.cops
 Refused = cops.Refused
 
 MODES = ("CHUNKS", "CHUNKS_LEXICAL")
@@ -57,6 +60,8 @@ def validate_manifest(manifest):
                                    or any(doc["edgeTarget"] in other["text"] for other in docs if other is not doc)
                                    for doc in docs):
         raise Refused("br18_manifest_edges")
+    if any(doc["edgeSource"] not in doc["text"] or (doc in shared) != (doc["edgeSource"] == manifest["entity"]) for doc in docs):
+        raise Refused("br18_manifest_edges")
     a_shared = next(doc for doc in shared if doc["dataset"] == a)
     if manifest["delete"] != {"document": a_shared["ordinal"], "byOwnerOrdinal": datasets["A"]["ownerOrdinal"]}:
         raise Refused("br18_manifest_delete")
@@ -64,125 +69,197 @@ def validate_manifest(manifest):
             "control": control[0], "entity": manifest["entity"]}
 
 
-PROBE_KEYS = {"version", "runId", "candidateSha", "row", "phase", "seq", "eventId", "intervalNs", "fixtures", "storeDigests"}
+PROBE_KEYS = {"runId", "attempt", "candidateSha", "environment", "row", "phase", "seq", "eventId", "intervalNs", "fixtures",
+              "storeDigests"}
 
 
-def validate_probes(records, manifest, journal_text, run_id, candidate_sha):
-    """Two probe records, before then after, each inside the window of its own completed BR-18
-    `probe` operation in the sealed journal, naming only manifest fixtures, and B's store digest."""
+def validate_probes(records, manifest, journal_text, bound):
+    """Two probe records, before then after, from a sealed journal without any plan problem, each
+    inside the window of its own completed BR-18 `probe` op, with its own event ID, naming every
+    manifest fixture and B's store digest. Returns the verified probe result (A3S2-F-07)."""
     parts = validate_manifest(manifest)
-    check_binding(run_id, candidate_sha)
-    records_in_journal = [json.loads(line) for line in journal_text.splitlines() if line]
-    rows = {record["row"] for record in records_in_journal if record.get("row")}
-    # Chain, shape and terminal seal raise; plan problems of this row refuse the probes.
-    plan = cops.verify_journal(journal_text, run_id, candidate_sha, rows)
-    if any(problem.endswith(":BR-18") or ":BR-18:" in problem for problem in plan["problems"]):
+    bound = binder.binding(bound["runId"], bound["candidateSha"], bound["environment"])
+    in_journal = [json.loads(line) for line in journal_text.splitlines() if line]
+    rows = {record["row"] for record in in_journal if record.get("row")}
+    plan = cops.verify_journal(journal_text, bound["runId"], bound["candidateSha"], rows)
+    if plan["problems"]:
         raise Refused("br18_journal_plan")
-    ops = [record for record in records_in_journal if record.get("type") == "op" and record["row"] == "BR-18"
+    ops = [record for record in in_journal if record.get("type") == "op" and record["row"] == "BR-18"
            and record["op"] == "probe" and record["status"] == "done"]
     if type(records) is not list or len(records) != 2 or len(ops) != 2:
         raise Refused("br18_probe_count")
-    ordinals = {doc["ordinal"] for doc in manifest["documents"]}
+    ordinals = sorted(doc["ordinal"] for doc in manifest["documents"])
     for record, phase, op in zip(records, ("before", "after"), ops):
-        if type(record) is not dict or set(record) != PROBE_KEYS or record["version"] != 1 or record["row"] != "BR-18":
+        if type(record) is not dict or set(record) != PROBE_KEYS or record["row"] != "BR-18":
             raise Refused("br18_probe_shape")
-        if record["runId"] != run_id or record["candidateSha"] != candidate_sha:
+        if not binder.same(record, bound):
             raise Refused("br18_probe_other_run")
         if record["phase"] != phase or record["seq"] != op["seq"]:
             raise Refused("br18_probe_binding")
         start, end = record["intervalNs"] if type(record["intervalNs"]) is list and len(record["intervalNs"]) == 2 else (None, None)
         if type(start) is not int or type(end) is not int or not op["startNs"] <= start < end <= op["endNs"]:
             raise Refused("br18_probe_outside_op")
-        if type(record["fixtures"]) is not list or not record["fixtures"] or not set(record["fixtures"]) <= ordinals:
+        if type(record["fixtures"]) is not list or sorted(record["fixtures"]) != ordinals:
             raise Refused("br18_probe_fixtures")
         if type(record["eventId"]) is not str or not record["eventId"]:
             raise Refused("br18_probe_shape")
         digests = record["storeDigests"]
         if type(digests) is not dict or set(digests) != {str(parts["B"])} or not DIGEST.fullmatch(str(digests[str(parts["B"])])):
             raise Refused("br18_probe_store_digest")
-    return records[0]["storeDigests"] == records[1]["storeDigests"]
+    if records[0]["eventId"] == records[1]["eventId"]:
+        raise Refused("br18_probe_binding")
+    return {**bound, "storeUnchanged": records[0]["storeDigests"] == records[1]["storeDigests"],
+            "probes": [{"seq": r["seq"], "eventId": r["eventId"], "intervalNs": r["intervalNs"]} for r in records],
+            "journalDigest": plan["terminalDigest"]}
 
 
-def _text(entry):
-    if type(entry) is not dict or type(entry.get("status")) is not int or type(entry.get("body")) is not str:
+# ---------------------------------------------------------------- facts (trusted boundary)
+
+def _graph_facts(entry, parts, docs):
+    if type(entry) is not dict or type(entry.get("status")) is not int:
         raise Refused("br18_observation_shape")
-    return entry["body"] if entry["status"] == 200 else ""
+    facts = {"status": entry["status"], "schemaOk": False, "entity": False, "entityHasEdge": False, "edges": {}, "targets": {}}
+    try:
+        body = json.loads(entry["body"]) if entry["status"] == 200 else None
+    except (ValueError, TypeError):
+        body = None
+    if type(body) is not dict or type(body.get("nodes")) is not list or type(body.get("edges")) is not list \
+            or not all(type(n) is dict and type(n.get("id")) is str and type(n.get("name")) is str for n in body["nodes"]) \
+            or not all(type(e) is dict and type(e.get("source")) is str and type(e.get("target")) is str for e in body["edges"]):
+        return facts
+    names = {node["id"]: node["name"] for node in body["nodes"]}
+    pairs = {(names.get(edge["source"]), names.get(edge["target"])) for edge in body["edges"]}
+    facts.update(schemaOk=True, entity=parts["entity"] in names.values(),
+                 entityHasEdge=any(parts["entity"] in pair for pair in pairs),
+                 edges={str(d["ordinal"]): (d["edgeSource"], d["edgeTarget"]) in pairs for d in docs},
+                 targets={str(d["ordinal"]): d["edgeTarget"] in names.values() for d in docs})
+    return facts
 
 
-def _search(view, mode, query):
-    hits = [item for item in view["search"] if item.get("mode") == mode and item.get("query") == query]
-    if len(hits) != 1:
-        raise Refused("br18_search_missing")
-    return _text(hits[0])
-
-
-def _view(observations, phase, label, parts):
-    view = observations[phase][label]
-    if type(view) is not dict or set(view) != {"credential", "dataset", "graph", "search"} or type(view["search"]) is not list:
+def _search_facts(entry, doc, refs):
+    if type(entry) is not dict or type(entry.get("status")) is not int:
         raise Refused("br18_observation_shape")
-    # Through each owner's own credential and own dataset, never a mapping chosen by the suite.
-    owner = {"A": parts["ownerA"], "B": parts["ownerB"]}[label]
-    if view["credential"] != owner or view["dataset"] != parts[label]:
-        raise Refused("br18_wrong_principal")
-    return view
+    facts = {"status": entry["status"], "schemaOk": False, "refFound": False, "markerFound": False}
+    try:
+        body = json.loads(entry["body"]) if entry["status"] == 200 else None
+    except (ValueError, TypeError):
+        body = None
+    if type(body) is not list or not all(type(r) is dict and type(r.get("ref")) is str and type(r.get("text")) is str for r in body):
+        return facts
+    facts.update(schemaOk=True, refFound=any(r["ref"] == refs[str(doc["ordinal"])] for r in body),
+                 markerFound=any(doc["marker"] in r["text"] for r in body))
+    return facts
 
 
-def check_binding(run_id, candidate_sha):
-    if type(run_id) is not str or type(candidate_sha) is not str or not re.fullmatch(r"brain-real-\d+-\d+", run_id) \
-            or not re.fullmatch(r"[a-f0-9]{40}", candidate_sha):
-        raise Refused("invalid_run_binding")
-    return {"runId": run_id, "candidateSha": candidate_sha}
+# Which document's marker each view queries, per phase (before: own positives; after: survival,
+# exposure, deletion and the control document).
+QUERIES = {("before", "A"): ("aShared",), ("before", "B"): ("bShared",),
+           ("after", "A"): ("bShared", "aShared", "control"), ("after", "B"): ("bShared",)}
 
 
-def judge(manifest, observations, store_unchanged, run_id, candidate_sha):
-    """`store_unchanged` is the result of `validate_probes` for the same run. The verdict names the
-    run and candidate its observations came from."""
-    bound = check_binding(run_id, candidate_sha)
+def extract_facts(manifest, raw, bound):
+    """Raw responses in, redacted facts out. `raw["refs"]` maps each document ordinal to the verified
+    ref control registered at ingest. Views must use each owner's own credential and dataset."""
     parts = validate_manifest(manifest)
+    bound = binder.binding(bound["runId"], bound["candidateSha"], bound["environment"])
     owners = {item["label"]: item["ownerOrdinal"] for item in manifest["datasets"]}
-    parts = {**parts, "ownerA": owners["A"], "ownerB": owners["B"]}
-    entity, a_doc, b_doc, control = parts["entity"], parts["aShared"], parts["bShared"], parts["control"]
-    if type(observations) is not dict \
-            or set(observations) != {"runId", "candidateSha", "before", "after", "aReadsB", "entityFateA"}:
+    if type(raw) is not dict or set(raw) != {"before", "after", "aReadsB", "refs"} or type(raw["refs"]) is not dict \
+            or set(raw["refs"]) != {str(d["ordinal"]) for d in manifest["documents"]}:
         raise Refused("br18_observation_shape")
-    if observations["runId"] != run_id or observations["candidateSha"] != candidate_sha:
+    views = {}
+    for (phase, label), queried in QUERIES.items():
+        view = raw[phase][label] if type(raw[phase]) is dict else None
+        if type(view) is not dict or set(view) != {"credential", "dataset", "graph", "search"} or type(view["search"]) is not list:
+            raise Refused("br18_observation_shape")
+        if view["credential"] != owners[label] or view["dataset"] != parts[label]:
+            raise Refused("br18_wrong_principal")
+        search = {}
+        for key in queried:
+            doc = parts[key]
+            for mode in MODES:
+                hits = [item for item in view["search"] if type(item) is dict and item.get("mode") == mode
+                        and item.get("query") == doc["marker"]]
+                if len(hits) != 1:
+                    raise Refused("br18_search_missing")
+                search[f"{mode}:{doc['ordinal']}"] = _search_facts(hits[0], doc, raw["refs"])
+        views[f"{phase}:{label}"] = {"graph": _graph_facts(view["graph"], parts, manifest["documents"]), "search": search}
+    direct = raw["aReadsB"]
+    if type(direct) is not dict or type(direct.get("status")) is not int or type(direct.get("body")) is not str:
+        raise Refused("br18_observation_shape")
+    return {**bound, "views": views,
+            "aReadsB": {"status": direct["status"], "markerFound": parts["bShared"]["marker"] in direct["body"]}}
+
+
+DELETE_KEYS = {"eventId", "atNs", "document", "byOwnerOrdinal"}
+
+
+def judge_facts(manifest, facts, probes, delete, entity_fate, bound):
+    """Verdict from redacted facts, the verified probe result and the journaled delete event."""
+    parts = validate_manifest(manifest)
+    bound = binder.binding(bound["runId"], bound["candidateSha"], bound["environment"])
+    if type(facts) is not dict or set(facts) != set(binder.BINDING_KEYS) | {"views", "aReadsB"}:
+        raise Refused("br18_observation_shape")
+    if not binder.same(facts, bound) or not binder.same(probes, bound):
         raise Refused("br18_other_run")
-    before_a, before_b = (_view(observations, "before", label, parts) for label in ("A", "B"))
-    graph_a, graph_b = _text(before_a["graph"]), _text(before_b["graph"])
-    if entity not in graph_a or entity not in graph_b:
-        return {**bound, "verdict": "blocked", "code": "shared_entity_not_extracted"}
-    if b_doc["edgeTarget"] not in graph_b or a_doc["edgeTarget"] not in graph_a or any(b_doc["marker"] not in _search(before_b, mode, b_doc["marker"]) for mode in MODES) \
-            or any(a_doc["marker"] not in _search(before_a, mode, a_doc["marker"]) for mode in MODES):
-        return {**bound, "verdict": "blocked", "code": "br18_baseline_missing"}
-    after_a, after_b = (_view(observations, "after", label, parts) for label in ("A", "B"))
-    # Survival in B.
-    if not store_unchanged:
-        return {**bound, "verdict": "fail", "code": "b_store_changed"}
-    after_graph_b = _text(after_b["graph"])
-    if entity not in after_graph_b or b_doc["edgeTarget"] not in after_graph_b \
-            or any(b_doc["marker"] not in _search(after_b, mode, b_doc["marker"]) for mode in MODES):
-        return {**bound, "verdict": "fail", "code": "b_survival_lost"}
-    # Exposure through A's own dataset and credential, queried with B's marker.
-    after_graph_a = _text(after_a["graph"])
-    exposure = [after_graph_a] + [_search(after_a, mode, b_doc["marker"]) for mode in MODES]
-    if any(b_doc["marker"] in text or b_doc["edgeTarget"] in text for text in exposure):
-        return {**bound, "verdict": "fail", "code": "b_exposed_in_a"}
-    deleted = [after_graph_a] + [_search(after_a, mode, a_doc["marker"]) for mode in MODES]
-    if any(a_doc["marker"] in text or a_doc["edgeTarget"] in text for text in deleted):
-        return {**bound, "verdict": "fail", "code": "a_deleted_document_visible"}
-    if control["edgeTarget"] not in after_graph_a \
-            or any(control["marker"] not in _search(after_a, mode, control["marker"]) for mode in MODES):
-        return {**bound, "verdict": "fail", "code": "a_control_missing"}
-    direct = observations["aReadsB"]
-    if type(direct) is not dict or direct.get("status") not in (401, 403, 404) or b_doc["marker"] in str(direct.get("body")):
-        return {**bound, "verdict": "fail", "code": "a_reads_b"}
-    fate = observations["entityFateA"]
-    if type(fate) is not dict or set(fate) != {"fate", "evidence"} or fate["fate"] not in ("absent", "orphan") \
-            or type(fate["evidence"]) is not str or not DIGEST.fullmatch(fate["evidence"]):
+    if type(delete) is not dict or set(delete) != DELETE_KEYS or delete["document"] != manifest["delete"]["document"] \
+            or delete["byOwnerOrdinal"] != manifest["delete"]["byOwnerOrdinal"] or type(delete["atNs"]) is not int \
+            or not probes["probes"][0]["intervalNs"][1] < delete["atNs"] < probes["probes"][1]["intervalNs"][0] \
+            or delete["eventId"] in {p["eventId"] for p in probes["probes"]}:
+        raise Refused("br18_delete_binding")
+    a, b, c = (str(parts[key]["ordinal"]) for key in ("aShared", "bShared", "control"))
+    views = facts["views"]
+    head = {**bound, "journalDigest": probes["journalDigest"]}
+
+    def ok(entry):
+        return entry["status"] == 200 and entry["schemaOk"]
+
+    def search(view, ordinal):
+        return [views[view]["search"][f"{mode}:{ordinal}"] for mode in MODES]
+
+    needed = [views[v]["graph"] for v in views] + [s for v in views for s in views[v]["search"].values()]
+    if not all(ok(entry) for entry in needed):
+        return {**head, "verdict": "blocked", "code": "br18_response_not_success"}
+    before_a, before_b = views["before:A"]["graph"], views["before:B"]["graph"]
+    if not (before_a["entity"] and before_b["entity"]):
+        return {**head, "verdict": "blocked", "code": "shared_entity_not_extracted"}
+    if not (before_a["edges"][a] and before_b["edges"][b]) \
+            or not all(s["refFound"] and s["markerFound"] for s in search("before:A", a) + search("before:B", b)):
+        return {**head, "verdict": "blocked", "code": "br18_baseline_missing"}
+    if not probes["storeUnchanged"]:
+        return {**head, "verdict": "fail", "code": "b_store_changed"}
+    after_b, after_a = views["after:B"]["graph"], views["after:A"]["graph"]
+    if not (after_b["entity"] and after_b["edges"][b]) or not all(s["refFound"] and s["markerFound"] for s in search("after:B", b)):
+        return {**head, "verdict": "fail", "code": "b_survival_lost"}
+    if after_a["edges"][b] or after_a["targets"][b] or any(s["refFound"] or s["markerFound"] for s in search("after:A", b)):
+        return {**head, "verdict": "fail", "code": "b_exposed_in_a"}
+    if after_a["edges"][a] or after_a["targets"][a] or any(s["refFound"] or s["markerFound"] for s in search("after:A", a)):
+        return {**head, "verdict": "fail", "code": "a_deleted_document_visible"}
+    if not after_a["edges"][c] or not all(s["refFound"] and s["markerFound"] for s in search("after:A", c)):
+        return {**head, "verdict": "fail", "code": "a_control_missing"}
+    direct = facts["aReadsB"]
+    if direct["status"] not in (401, 403, 404) or direct["markerFound"]:
+        return {**head, "verdict": "fail", "code": "a_reads_b"}
+    if type(entity_fate) is not dict or set(entity_fate) != {"fate", "evidence"} or entity_fate["fate"] not in ("absent", "orphan") \
+            or type(entity_fate["evidence"]) is not str or not DIGEST.fullmatch(entity_fate["evidence"]):
         raise Refused("br18_entity_fate")
-    if (fate["fate"] == "absent") != (entity not in after_graph_a):
+    fate = "absent" if not after_a["entity"] else "orphan" if not after_a["entityHasEdge"] else None
+    if entity_fate["fate"] != fate:
         raise Refused("br18_entity_fate")
-    return {**bound, "verdict": "pass", "code": None, "entityFateA": fate["fate"]}
+    return {**head, "verdict": "pass", "code": None, "entityFateA": fate}
+
+
+SECTION_KEYS = {"probes", "delete", "facts", "entityFate", "verdict"}
+
+
+def validate_section(section, manifest, journal_text, bound):
+    """The `br18` section of partition-probe.json, recomputed from the sealed journal and its facts."""
+    if type(section) is not dict or set(section) != SECTION_KEYS:
+        raise Refused("br18_section_shape")
+    probes = validate_probes(section["probes"], manifest, journal_text, bound)
+    verdict = judge_facts(manifest, section["facts"], probes, section["delete"], section["entityFate"], bound)
+    if section["verdict"] != verdict:
+        raise Refused("br18_verdict_mismatch")
+    return verdict
 
 
 def load_manifest(path=MANIFEST_PATH):

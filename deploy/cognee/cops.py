@@ -37,6 +37,12 @@ ENABLED = frozenset({"pause", "unpause", "resource-mark"})
 # which stay dormant. The BR-16 ack stays filtered; the fixture travels only in the protected
 # scratch (fixture_scratch.py), never in the ack or the journal.
 ENABLED_BY_ROW = frozenset({("BR-16", "jwt-fixture"), ("BR-18", "probe")})
+# An S2 executor must return a receipt; an empty or wrong one is recorded as failed, never done
+# (A3S2-F-09). The trusted executors live in s2_executors.py.
+RECEIPT_KEYS = {"row", "op", "receiptDigest"}
+# Typed, redacted evidence records control appends inside a row window (SA decision 3).
+EVIDENCE_KINDS = frozenset({"side-door-cell", "side-door-verdict", "br16-observations", "br16-verdict"})
+EVIDENCE_MAX = 65536
 REQUEST_KEYS = {"v", "seq", "row", "op"}
 
 
@@ -96,6 +102,7 @@ class Channel:
         self.closed = False
         # The active row and its window are set by control from its own row markers, never by the suite.
         self.active = None
+        self.pending_seq = None
 
     def _append(self, record):
         record = {**record, "prev": self.previous}
@@ -155,7 +162,10 @@ class Channel:
         status, code = "done", None
         try:
             self._check(request)
-            self.execute[request["op"]]()
+            self.pending_seq = request["seq"]  # an executor may stamp its record with its own sequence
+            result = self.execute[request["op"]]()
+            if (request["row"], request["op"]) in ENABLED_BY_ROW and not _receipt_ok(result, request):
+                status, code = "failed", "executor_receipt_invalid"
         except Refused as error:
             status, code = "refused", error.code
         except Exception:  # noqa: BLE001 - an executor failure is recorded, never echoed
@@ -173,6 +183,19 @@ class Channel:
             raise Refused(code)
         return status
 
+    def record(self, kind, row, payload):
+        """Append one typed evidence record for the open row. Payloads are redacted facts: a value
+        that looks like a JWT is refused before it reaches the journal."""
+        if self.closed or self.active != row or kind not in EVIDENCE_KINDS:
+            raise Refused("evidence_outside_row_window")
+        text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        if len(text) > EVIDENCE_MAX:
+            raise Refused("evidence_too_large")
+        if re.search(r"eyJ[A-Za-z0-9_-]{4,}", text):
+            raise Refused("evidence_carries_token")
+        self._append({"type": "evidence", "kind": kind, "row": row, "payload": payload, "payloadDigest": digest(payload),
+                      "at": self.wall()})
+
     def seal(self):
         """Write the terminal record. A journal without it is not sealed and is invalid."""
         self._append({"type": "terminal", "count": self.count, "lastSeq": self.last_seq, "at": self.wall(),
@@ -181,9 +204,15 @@ class Channel:
         return self.previous
 
 
+def _receipt_ok(result, request):
+    return type(result) is dict and set(result) == RECEIPT_KEYS and result["row"] == request["row"] \
+        and result["op"] == request["op"] and type(result["receiptDigest"]) is str \
+        and re.fullmatch(r"[a-f0-9]{64}", result["receiptDigest"]) is not None
+
+
 def required_operations(row):
     """The operations a row must complete, in order, with each repeated to its quota."""
-    return [name for name, quota in SCHEDULE[row] for _ in range(quota)]
+    return [name for name, quota in SCHEDULE.get(row, ()) for _ in range(quota)]
 
 
 def verify_journal(text, run_id, candidate_sha, expected_rows):
@@ -200,7 +229,9 @@ def verify_journal(text, run_id, candidate_sha, expected_rows):
         "refused": {"type", "seq", "row", "op", "code", "startNs", "endNs", "at", "requestDigest", "prev", "digest"},
         "row": {"type", "row", "phase", "atNs", "at", "prev", "digest"},
         "terminal": {"type", "count", "lastSeq", "at", "runId", "candidateSha", "prev", "digest"},
+        "evidence": {"type", "kind", "row", "payload", "payloadDigest", "at", "prev", "digest"},
     }
+    evidence = []
     last_seq, active, problems = 0, None, []
     opened_ns = None
     operation_ends = []
@@ -244,6 +275,13 @@ def verify_journal(text, run_id, candidate_sha, expected_rows):
             else:
                 problems.append(f"row_window_out_of_order:{record['row']}")
             continue
+        if record["type"] == "evidence":
+            if record["kind"] not in EVIDENCE_KINDS or record["payloadDigest"] != digest(record["payload"]):
+                raise Refused("journal_evidence_shape")
+            if record["row"] != active:
+                problems.append(f"evidence_outside_row_window:{record['row']}")
+            evidence.append({"kind": record["kind"], "row": record["row"], "payload": record["payload"]})
+            continue
         if record["type"] == "refused":
             problems.append(f"request_refused:{record['code']}")
             continue
@@ -274,7 +312,7 @@ def verify_journal(text, run_id, candidate_sha, expected_rows):
         elif done.get(row, []) != required_operations(row):
             problems.append(f"row_operations_mismatch:{row}")
     return {"valid": not problems, "problems": problems, "ops": sum(map(len, done.values())), "lastSeq": last_seq,
-            "terminalDigest": previous}
+            "terminalDigest": previous, "evidence": evidence}
 
 
 if __name__ == "__main__":

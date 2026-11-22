@@ -143,19 +143,47 @@ contract before the corresponding rows can pass.
 
 Trusted policy in `contract-policy.json` selects the evidence contract before dispatch. The driver and the legacy validator refuse to run unless it selects `legacy`. Revision 2 of A3 (`a3-rev2`) needs `v2Admission: open`. A3 S1 ships with admission closed, so the v2 contract is dormant, and the contract version is never inferred from which files are present.
 
-- `cops.py` defines the versioned C-OPS channel. The suite writes one argument-free request per sequence number. Control opens and closes the active row window itself. A request whose row is not the open row never reaches an executor. Control checks the sequence, the per-row schedule, the quota and the order, runs only enabled operations, writes a filtered ack and appends a hash-chained `control-ops.jsonl` that a terminal record seals. The verifier checks the chain and checks the journal against the row plan. Every expected row must open and close once and complete exactly its scheduled operations inside its window, and each operation must carry its own request digest. Plan problems are returned, so a failed run's journal can still be read. S1 enables `pause`, `unpause` and `resource-mark`. S2 enables `jwt-fixture` for BR-16 and `probe` for BR-18 only, per row: `probe` stays refused for BR-28 and BR-32. The operations for BR-02, BR-28 and BR-32 are schema-only and refused until their steps merge. The legacy contract keeps its one-shot pause controller.
+- `cops.py` defines the versioned C-OPS channel. The suite writes one argument-free request per sequence number. Control opens and closes the active row window itself. A request whose row is not the open row never reaches an executor. Control checks the sequence, the per-row schedule, the quota and the order, runs only enabled operations, writes a filtered ack and appends a hash-chained `control-ops.jsonl` that a terminal record seals. The verifier checks the chain and checks the journal against the row plan. Every expected row must open and close once and complete exactly its scheduled operations inside its window, and each operation must carry its own request digest. Plan problems are returned, so a failed run's journal can still be read. S1 enables `pause`, `unpause` and `resource-mark`. S2 enables `jwt-fixture` for BR-16 and `probe` for BR-18 only, per row: `probe` stays refused for BR-28 and BR-32. An S2 operation is recorded `done` only when its trusted executor returns a well-formed receipt. Control can append typed, redacted `evidence` records inside a row window, and a value that looks like a JWT is refused. The operations for BR-02, BR-28 and BR-32 are schema-only and refused until their steps merge. The legacy contract keeps its one-shot pause controller.
 - `sampler.py` is the host-side, read-only resource sampler (Owner D-6). It runs only `docker ps`, `docker stats --no-stream` and `docker inspect`. It takes its targets from the run's own Compose project label, then reads each container's labels and ID back. A container of another run is listed as foreign and never measured. A component that does not exist yet, or no longer exists, is recorded as absent, and a failed Docker read is recorded too. Neither stops sampling. Every sample carries the run ID, the candidate SHA and a timestamp.
 - `contract_v2.py` holds the ten-file set and the closed schemas of the four control files. For `resources.json`, the samples must cover control's whole measurement window, from before startup to after teardown, with no gap over 10 s. Every sample must list every expected component. A component that control's lifecycle expects running must be present with its identity and metrics. Peaks, limits, margins, marks and outages are recomputed or compared with control's record. The validator rejects data from another run and foreign containers. The temporal and partition-probe schemas are closed field by field. A `pass` verdict carries no code, `fail` and `blocked` carry one, and the run verdict follows its rows. Its entry point stays dormant until trusted policy selects v2 and the row validators merge (S5, S8, S11).
 - `cops_test.py` runs offline in `npm run check` through `test/contracts/brain-real-control.test.ts`.
 
 ### A3 S2 contracts (dormant, Refs #81)
 
-- `side-door-contract.json` and `side_door.py` (BR-15/26, design §4). The contract pins the served OpenAPI by its full SHA-256 and lists what S0 run 6 observed: 7 GET routes classified (owner 200, foreign 403), `visualize/brains` and `visualize/brains-summary` unresolved (foreign 200, body unread), 4 routes whose served method was not probed and 4 whose required parameters were not probed. Dataset list, search, provenance, sessions, search history, forget and delete were never enumerated, so the inventory is `partial` and BR-15/26 stay BLOCKED. `check_served` compares the contract with the served document bytes: wrong digest, an unclassified in-scope operation, or a contract operation that is not served makes it invalid. `judge_cell` checks owner-before, foreign, owner-after on the same route, object and grant revision. Without an owner positive a foreign denial does not count. A 5xx response or a marker in a foreign body is FAIL. Only redacted digests leave the trusted boundary.
-- `jwt_fixture.py` (BR-16, Owner D-3). Control verifies the live input of the disposable principal it registered: signature, HS256, audience, expiry, subject and password binding. Any refusal happens before a token exists. Control then makes a live twin (at most 30 s, never past the input) and a separate expired negative fixture. Both copy every claim and change only `exp`, and both are re-signed with the per-run test key. `verify_pair` re-checks a pair from the tokens alone. `judge_observations` is the body oracle over list, both search modes, one side door and revoke.
-- `fixture_scratch.py` (protected cleanup). Each scratch has a 0700 request side and ack side per run and row. It is registered in the inventory before allocation, has a TTL, and is purged with a verified-empty receipt. After a runner loss, reconcile purges every residue or quarantines it. `scan_for_secrets` rejects any token or key fragment in evidence text.
-- `br18-manifest.json` and `br18.py` (BR-18, design §5.2). The manifest pins a shared invented entity in A and B and an independent control document in A. The two `probe` records must fall inside their own journaled operations and name only manifest fixtures. The oracle checks survival in B, no exposure through A's own dataset and credential, removal of the deleted document, the control document and the entity fate.
-- Every S2 verdict and receipt carries the run ID and candidate SHA. An observation from another run is refused. The BR-18 probes are read only from a journal whose chain and terminal seal verify.
-- `a3s2_test.py` runs offline in `npm run check`, with one test for each refusal and verdict code.
+- **Binding** (`a3_binding.py`). Every S2 receipt, verdict and cleanup record carries the run ID, the attempt, the full candidate SHA and the environment control actually ran in: `kind` (`unit`, `rehearsal` or `real`), `host`, and the digest of the measured topology record. A record from another run or another environment is refused.
+- **Side-door contract** (`side-door-contract.json`, `side_door.py`; BR-15/26, design §4).
+  - The contract pins the served OpenAPI SHA-256. No operation is `classified`, because S0 kept status codes only and discarded every body:
+    - 7 routes are `status-observed`;
+    - `visualize/brains` and `visualize/brains-summary` are `unresolved`;
+    - 4 routes are `method-unprobed` and 4 are `params-unprobed`;
+    - dataset list, search, provenance, sessions, search history, forget and delete are `unenumerated`.
+  - `observe` reads raw requests and responses inside the trusted boundary and keeps only redacted facts. Control writes those facts to `control-ops.jsonl` as typed `evidence` records.
+  - `judge_cell` rules:
+    - Request digest, credential identity, object and grant revision are bound for each phase.
+    - A count reads one named field and must equal the baseline plus the seeded delta.
+    - A destructive cell needs the owner's operation and its effect.
+    - Observed disclosure is FAIL even when the cell is unresolved.
+    - A visualize `409` counts only with a provider-audit decision or a grant, render, revoke, deny cycle on the same caller and object.
+  - `judge_row` takes the served bytes, so a row cannot pass without the exact served set. `verify_rows_from_journal` recomputes both rows from the journal and refuses a recorded verdict that differs.
+  - `enumerate_served` lists method, required parameters and body for the re-probe once the bytes are captured.
+- **BR-16** (`jwt_fixture.py`, `jwt-strategy-pin.json`; Owner D-3).
+  - Only `exp` changes. Every other claim must be identical in JSON type and value.
+  - The audience comes from the pinned strategy record. It is `audience-unpinned` until the capture run, so the fixture refuses.
+  - The password fingerprint is HMAC-SHA256 of the principal's current stored hash.
+  - The four surfaces are distinct real requests. The revoke check needs a still-valid token, a grant→read→revoke→deny order and zero data. `verify_from_journal` recomputes the verdict.
+- **Trusted executors** (`s2_executors.py`).
+  - Executors for `jwt-fixture` and `probe` exist but stay dormant: `build_v2_executors` refuses unless policy selects `a3-rev2`.
+  - The run key can only be generated, never injected.
+  - The BR-16 principal is the one control registered for that row.
+  - The store reader is `not_wired` until a live run.
+  - cops records `done` only for a well-formed executor receipt.
+- **Protected cleanup** (`fixture_scratch.py`). Scratch entries are purged on success, failure and cancel (`with` block) and when the TTL lapses (`take`/`put` and the `expire` sweep). Each purge writes a bound receipt computed from what is actually left on disk.
+- **BR-18** (`br18-manifest.json`, `br18.py`).
+  - Each edge is a source→target pair.
+  - Absence counts only from a successful, schema-valid response. Exposure is judged by the verified ref and the real edge, not by a substring match.
+  - Probe records are refused if the journal shows any plan problem. Each probe needs its own event ID, and the delete event must fall between the two probes.
+  - `partition-probe.json` carries the `br18` section, which `validate_section` recomputes.
+- **Tests.** `a3s2_test.py` runs offline in `npm run check`, with one test for each refusal and verdict code. No assertion prints a token.
 
 ## Gate 0 · Refs #9
 

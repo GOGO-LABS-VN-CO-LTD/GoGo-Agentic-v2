@@ -1,0 +1,230 @@
+import assert from 'node:assert/strict';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { z } from 'zod';
+import { RestChecks } from './app.ts';
+import { hash, selectRoster, sha, target } from './contract.ts';
+import { currentPR, evaluation, requireCurrentBinding, runtime, trigger, verifyExecution } from './control.ts';
+import { fixtureName, fixtures } from './e2e-fixtures.ts';
+import { GitHub, numericId } from './github.ts';
+import { approvalPolicyPath, approvalPolicySchema, authenticCheck, canonicalName, checkRunSchema, decisionSchema,
+  ledgerName, readLedger, stillValid } from './ledger.ts';
+import { history, opsName, readOps } from './queue.ts';
+
+const workflowFile = 'trusted-admission-e2e.yml';
+const runId = z.string().regex(/^[1-9]\d{0,15}$/).transform(Number).pipe(numericId);
+const appExpected = z.enum(['success', 'failure', 'newest-failed']);
+const inputsSchema = z.object({
+  scenario: z.enum(['scope', 'receipt', 'aggregate-only', 'timeout', 'app']),
+  fixture: z.string().optional(), pull_request: z.string().optional(), candidate_sha: z.string().optional(),
+  branch: z.string().optional(), evidence_run: z.string().optional(), prior_run: z.string().optional(),
+  app_ready: z.enum(['true', 'false']).optional(), app_expected: z.string().optional(),
+});
+
+const workflowPath = `.github/workflows/${workflowFile}`;
+
+async function timeoutEvidence(gh: GitHub) {
+  const id = numericId.parse(Number(process.env.GITHUB_RUN_ID));
+  const attempt = numericId.parse(Number(process.env.GITHUB_RUN_ATTEMPT));
+  const response = z.object({ jobs: z.array(z.object({
+    id: numericId, run_id: z.literal(id), name: z.string(), status: z.string(), conclusion: z.string().nullable(),
+    started_at: z.iso.datetime().nullable(), completed_at: z.iso.datetime().nullable(),
+    steps: z.array(z.object({ name: z.string(), conclusion: z.string().nullable() })),
+  })) }).parse(await gh.json(`actions/runs/${id}/attempts/${attempt}/jobs`));
+  const canaries = response.jobs.filter(job => job.name === 'S4 timeout canary');
+  assert.equal(canaries.length, 1);
+  const job = canaries[0]!;
+  assert.equal(job.status, 'completed');
+  assert.ok(job.conclusion === 'timed_out' || job.conclusion === 'cancelled');
+  assert.ok(job.started_at && job.completed_at);
+  assert.ok(Date.parse(job.completed_at) - Date.parse(job.started_at) >= 60_000);
+  const wait = job.steps.find(step => step.name === 'Wait longer than the job timeout');
+  assert.ok(wait?.conclusion === 'cancelled' || wait?.conclusion === 'timed_out', 'The wait step must have been interrupted');
+  assert.notEqual(job.steps.find(step => step.name === 'Completion marker')?.conclusion, 'success');
+  return { id, attempt, job, needsProviderLog: job.conclusion !== 'timed_out' };
+}
+
+async function legacyAggregate(gh: GitHub, id: number, candidateSha: string) {
+  const registered = z.object({ id: numericId, path: z.literal('.github/workflows/ci.yml') })
+    .parse(await gh.json('actions/workflows/ci.yml'));
+  const run = await gh.run(id);
+  assert.equal(run.repository.id, gh.context.id);
+  assert.equal(run.head_repository.id, gh.context.id);
+  assert.equal(run.head_sha, candidateSha);
+  assert.equal(run.workflow_id, registered.id);
+  assert.equal(run.event, 'pull_request');
+  assert.equal(run.status, 'completed');
+  const jobs = await gh.jobs(run);
+  const aggregates = jobs.filter(job => job.name === 'integration');
+  assert.equal(aggregates.length, 1);
+  const aggregate = aggregates[0]!;
+  assert.equal(aggregate.status, 'completed');
+  assert.equal(aggregate.conclusion, 'success');
+  return { runId: run.id, attempt: run.run_attempt, aggregateJobId: aggregate.id,
+    jobs: jobs.map(({ id: jobId, name, conclusion }) => ({ jobId, name, conclusion })) };
+}
+
+const previousAppSnapshot = z.object({
+  scenario: z.literal('app'), status: z.literal('PASS'),
+  result: z.object({
+    subject: z.object({ repositoryId: numericId, target, candidateSha: sha }),
+    checks: z.array(z.object({ id: numericId, externalId: z.string().nullable(), conclusion: z.string().nullable() })),
+  }),
+});
+
+async function appEvidence(gh: GitHub, revision: string, inputs: z.infer<typeof inputsSchema>) {
+  const branch = target.parse(inputs.branch);
+  const candidateSha = sha.parse(inputs.candidate_sha);
+  const pr = runId.parse(inputs.pull_request);
+  const expected = appExpected.parse(inputs.app_expected);
+  assert.equal(await currentPR(gh, pr, branch), candidateSha);
+
+  const policy = approvalPolicySchema.parse(JSON.parse(readFileSync(approvalPolicyPath, 'utf8')));
+  const subject = { repositoryId: gh.context.id, target: branch, candidateSha };
+  const name = canonicalName(branch);
+  const checks = new RestChecks(fetch, gh.context.repository, policy.appId, z.string().min(1).parse(process.env.GH_TOKEN), null);
+  const all = (await checks.list(candidateSha, name)).sort((a, b) => a.id - b.id);
+  assert.ok(all.length > 0, 'The configured App must have published a check');
+  assert.equal(new Set(all.map(check => check.id)).size, all.length);
+  const latest = all.at(-1)!;
+  const query = new URLSearchParams({ check_name: name, filter: 'latest', app_id: String(policy.appId), per_page: '100' });
+  const provider = z.object({ total_count: z.literal(1), check_runs: z.tuple([checkRunSchema]) })
+    .parse(await gh.json(`commits/${candidateSha}/check-runs?${query}`));
+  assert.deepEqual(provider.check_runs[0], latest, 'Latest read-back must select the highest ID');
+
+  for (const check of all) {
+    assert.ok(authenticCheck(check, policy.appId, subject, name, checks.repoApi));
+    assert.deepEqual(await checks.get(check.id), check);
+    assert.equal(check.status, 'completed');
+  }
+  if (expected === 'newest-failed') {
+    assert.equal(latest.conclusion, 'failure');
+    assert.ok(all.slice(0, -1).some(check => check.conclusion === 'success'), 'Expected an older success on the same SHA');
+  } else {
+    assert.equal(all.length, 1, 'The publisher must leave a single canonical check');
+    assert.equal(latest.conclusion, expected);
+    assert.equal(latest.external_id, 'canonical');
+  }
+  const decision = decisionSchema.parse(JSON.parse(latest.output.summary ?? ''));
+  assert.equal(decision.repositoryId, subject.repositoryId);
+  assert.equal(decision.target, branch);
+  assert.equal(decision.candidateSha, candidateSha);
+  assert.equal(decision.admit, expected === 'success');
+  const ledger = readLedger(await checks.list(candidateSha, ledgerName(branch)), policy, subject, checks.repoApi);
+  const ops = await readOps({ checks, policy, subject });
+  if (expected === 'success') {
+    const { evaluation: binding } = await evaluation(gh, pr, candidateSha, revision, branch);
+    assert.deepEqual(decision.evaluation, binding);
+    if (binding.policyChanged) assert.ok(decision.approval, 'Policy changes require an Owner approval');
+    assert.equal(decision.pullRequest, pr);
+    assert.ok(decision.executor);
+    const receipt = await verifyExecution(gh, revision, decision.executor.runId, decision.executor.attempt);
+    assert.deepEqual(receipt.binding, { ...binding, repositoryId: gh.context.id, pullRequest: pr });
+    assert.deepEqual(decision.proofJobIds, receipt.verifiedJobs.map(job => job.jobId));
+    assert.deepEqual(decision.request,
+      { runId: receipt.controllerArtifact.runId, attempt: receipt.controllerArtifact.attempt });
+    const validity = stillValid(decision, ledger, policy, binding.policyDigest, new Date());
+    assert.ok(validity.valid, validity.reason);
+  }
+
+  let transition;
+  if (inputs.prior_run) {
+    const registered = z.object({ id: numericId, path: z.literal(workflowPath) })
+      .parse(await gh.json(`actions/workflows/${workflowFile}`));
+    const run = await gh.run(runId.parse(inputs.prior_run));
+    assert.equal(run.workflow_id, registered.id);
+    assert.equal(run.repository.id, gh.context.id);
+    assert.equal(run.head_repository.id, gh.context.id);
+    assert.equal(run.event, 'workflow_dispatch');
+    assert.equal(run.head_branch, 'develop');
+    assert.equal(run.conclusion, 'success');
+    const prior = await gh.artifact(run, `admission-e2e-${run.run_attempt}`);
+    const previous = previousAppSnapshot.parse(JSON.parse(prior.text)).result;
+    assert.deepEqual(previous.subject, subject);
+    const old = previous.checks.find(check => check.id !== latest.id) ?? previous.checks[0];
+    assert.ok(old);
+    const back = await checks.get(old.id);
+    if (old.id === latest.id) {
+      assert.equal(old.externalId, 'canonical');
+      assert.deepEqual(back, latest);
+      assert.notEqual(back.conclusion, old.conclusion, 'Expected an in-place conclusion transition');
+    } else {
+      assert.ok(latest.id > old.id);
+      assert.ok(authenticCheck(back, policy.appId, subject, `trusted-admission-retired/${branch}`, checks.repoApi));
+      assert.equal(back.external_id, 'retired');
+      assert.equal(back.conclusion, 'failure');
+      assert.notEqual(back.external_id, old.externalId);
+    }
+    transition = { prior: prior.artifact, before: old, after: { id: back.id, externalId: back.external_id, conclusion: back.conclusion } };
+  }
+
+  const merge = z.object({ mergeable: z.boolean().nullable(), mergeable_state: z.string(), merge_commit_sha: sha.nullable() })
+    .parse(await gh.json(`pulls/${pr}`));
+  assert.equal(await currentPR(gh, pr, branch), candidateSha);
+  return { subject, pr, appId: policy.appId, checkedAt: new Date().toISOString(), decision, ledger,
+    checks: all.map(check => ({ id: check.id, externalId: check.external_id, conclusion: check.conclusion })),
+    latestId: latest.id, merge, transition, opsContext: opsName(branch),
+    operations: ops.map(({ run, op }) => ({ id: run.id, op })), latestRequest: history(ops).latestRequest };
+}
+
+async function main() {
+  const revision = runtime(workflowFile);
+  const gh = new GitHub();
+  if (process.env.GITHUB_EVENT_NAME !== 'workflow_dispatch') throw new Error('Expected a manual E2E run');
+  const { inputs } = z.object({ inputs: inputsSchema }).parse(trigger());
+  const scenario = inputs.scenario;
+  const directory = z.string().min(1).parse(process.argv[2]);
+  const summary = z.string().min(1).parse(process.env.GITHUB_STEP_SUMMARY);
+  const write = (status: 'PASS' | 'NOT RUN' | 'NEEDS LOG', result: unknown) => {
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, 'manifest.json'), JSON.stringify({
+      schemaVersion: 1, scenario, status, repositoryId: gh.context.id, revision,
+      runId: numericId.parse(Number(process.env.GITHUB_RUN_ID)), attempt: numericId.parse(Number(process.env.GITHUB_RUN_ATTEMPT)), result,
+    }, null, 2), { flag: 'wx' });
+    appendFileSync(summary, `## S4 ${scenario}: ${status}\n`);
+  };
+  if (scenario === 'timeout') {
+    const result = await timeoutEvidence(gh);
+    return write(result.needsProviderLog ? 'NEEDS LOG' : 'PASS', result);
+  }
+  if (scenario === 'app') {
+    if (inputs.app_ready !== 'true') {
+      appendFileSync(summary, 'App-dependent evidence is gated until the Owner completes the canary and S3 checkpoint.\n\n');
+      return write('NOT RUN', { reason: 'App checkpoint not confirmed' });
+    }
+    return write('PASS', await appEvidence(gh, revision, inputs));
+  }
+
+  const name = fixtureName.parse(inputs.fixture);
+  const fixture = fixtures[name];
+  const pr = runId.parse(inputs.pull_request);
+  const branch = target.parse(inputs.branch);
+  const candidate = sha.parse(inputs.candidate_sha);
+  const inspected = await evaluation(gh, pr, candidate, revision, branch);
+  const binding = { ...inspected.evaluation, repositoryId: gh.context.id, pullRequest: pr };
+  assert.deepEqual(inspected.changedPaths.toSorted(), [...fixture.paths].sort());
+  assert.equal(inspected.evaluation.scope, fixture.scope);
+  assert.equal(inspected.evaluation.policyChanged, false);
+  assert.deepEqual(selectRoster(inspected.policy, fixture.scope).map(gate => gate.slot), fixture.slots);
+  const evaluated = { fixture: name, fixtureDigest: hash(JSON.stringify(fixture)), ...inspected };
+  if (scenario === 'scope') {
+    await requireCurrentBinding(gh, binding);
+    return write('PASS', evaluated);
+  }
+
+  const id = runId.parse(inputs.evidence_run);
+  if (scenario === 'aggregate-only') {
+    const baseline = await legacyAggregate(gh, id, candidate);
+    await assert.rejects(verifyExecution(gh, revision, id, baseline.attempt), /Workflow producer identity/);
+    await requireCurrentBinding(gh, binding);
+    return write('PASS', { ...evaluated, baseline, failBefore: 'legacy integration aggregate succeeded without an admission receipt',
+      passAfter: 'protected verifier rejected a legacy producer' });
+  }
+
+  const receipt = await verifyExecution(gh, revision, id, 1);
+  assert.deepEqual(receipt.binding, binding);
+  assert.deepEqual(receipt.verifiedJobs.map(job => job.slot), fixture.slots);
+  return write('PASS', { ...evaluated, receipt });
+}
+
+if (import.meta.main) await main();

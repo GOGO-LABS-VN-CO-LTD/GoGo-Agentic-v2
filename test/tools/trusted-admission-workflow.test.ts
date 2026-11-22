@@ -299,7 +299,7 @@ void test('S2 controller and observer have only trusted checkout and fixed entry
   for (const [text, command] of [[controller, 'prepare'], [observer, 'observe']] as const) {
     assert.deepEqual(text.match(/^ +ref:.*$/gm), ['          ref: ${{ github.workflow_sha }}']);
     // Only this top-level display field may reference the candidate. Checkout and steps stay protected.
-    const workflow = text.replace(/^run-name: admission-request\/\$\{\{ github.event.pull_request.number \}\}\/\$\{\{ github.event.pull_request.head.sha \}\}\n/m, '');
+    const workflow = text.replace(/^run-name: admission-request\/[^\n]*\n/m, '');
     assert.doesNotMatch(workflow, /pull_request\.head|refs\/pull|head_sha|persist-credentials: true|:\s+write\b/);
     assert.deepEqual(text.match(/^        run: \|\n(?:^ {10}.+\n)+/gm), [
       '        run: |\n          npm ci --ignore-scripts --no-audit --no-fund\n' +
@@ -307,6 +307,41 @@ void test('S2 controller and observer have only trusted checkout and fixed entry
     ]);
     assert.equal([...text.matchAll(/^\s+run:/gm)].length, 1);
   }
+});
+
+void test('S4 evidence workflow uses a read-only job token and a bounded, isolated timeout canary', () => {
+  const workflow = workflowText('e2e');
+  assert.match(workflow, /\n  workflow_dispatch:/);
+  assert.match(workflow, /timeout-canary:\n    name: S4 timeout canary[\s\S]*?timeout-minutes: 1\n/);
+  assert.match(workflow, /name: Completion marker/);
+  assert.match(workflow, /node tools\/trusted-admission\/e2e\.ts/);
+  assert.match(workflow, /app_ready:[\s\S]*?default: false/);
+  assert.doesNotMatch(workflow, /secrets\.|environment:|:\s+write\b|pull_request\.head/);
+  assert.deepEqual(workflow.match(/^ +ref:.*$/gm), ['          ref: ${{ github.workflow_sha }}']);
+});
+
+void test('S4 App evidence reports NOT RUN before the canary and S3 checkpoint', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'admission-e2e-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const event = join(dir, 'event.json');
+  const summary = join(dir, 'summary.md');
+  const output = join(dir, 'result');
+  writeFileSync(event, JSON.stringify({ inputs: { scenario: 'app', app_ready: 'false' } }));
+  const revision = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const run = spawnSync(process.execPath, ['tools/trusted-admission/e2e.ts', output], {
+    encoding: 'utf8', timeout: 5_000,
+    env: {
+      PATH: process.env.PATH, GH_TOKEN: 'unit-only', GITHUB_API_URL: 'https://api.github.com',
+      GITHUB_REPOSITORY: 'example/fixture', GITHUB_REPOSITORY_ID: '1',
+      GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_EVENT_PATH: event, GITHUB_STEP_SUMMARY: summary,
+      GITHUB_WORKFLOW_REF: 'example/fixture/.github/workflows/trusted-admission-e2e.yml@refs/heads/develop',
+      GITHUB_REF: 'refs/heads/develop', GITHUB_WORKFLOW_SHA: revision, GITHUB_RUN_ID: '1', GITHUB_RUN_ATTEMPT: '1',
+    },
+  });
+  assert.ifError(run.error);
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(readFileSync(join(output, 'manifest.json'), 'utf8'), /"status": "NOT RUN"/);
+  assert.match(readFileSync(summary, 'utf8'), /S4 app: NOT RUN/);
 });
 
 void test('S2 requires a complete guest image pin before enabling suites', () => {

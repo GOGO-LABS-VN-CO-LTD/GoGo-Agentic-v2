@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { hash, sha } from './contract.ts';
-import type { Evidence } from './contract.ts';
+import type { Evaluation, Evidence } from './contract.ts';
 
 export const numericId = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const repositoryId = z.object({ id: numericId });
@@ -19,6 +19,7 @@ export const stepSchema = z.object({
 });
 export const jobSchema = z.object({
   id: numericId, run_id: numericId, run_attempt: numericId.optional(), head_sha: sha,
+  name: z.string().optional(),
   check_run_url: z.string(), status: z.string(), conclusion: z.string().nullable(),
   steps: z.array(stepSchema),
 });
@@ -144,11 +145,12 @@ export function git(directory: string, args: string[], { authenticate = false, m
     stdio: ['pipe', 'pipe', 'pipe'] });
 }
 
-export function fetchObjects(directory: string, pr: number, shallow = false) {
+export function fetchObjects(directory: string, pr: number, shallow = false, target: Evaluation['target'] = 'develop') {
   const { repository } = repositoryContext();
   git(directory, ['init', '--bare', '--template=']);
   git(directory, ['-c', 'fetch.fsckObjects=true', '-c', 'http.followRedirects=false', 'fetch', '--no-tags', '--no-recurse-submodules',
     '--no-write-fetch-head', ...(shallow ? ['--depth=1'] : []),
-    `https://github.com/${repository}.git`, '+refs/heads/develop:refs/admission/develop',
+    `https://github.com/${repository}.git`, `+refs/heads/${target}:refs/admission/target`,
+    ...(target === 'master' ? ['+refs/heads/develop:refs/admission/control'] : []),
     `+refs/pull/${numericId.parse(pr)}/head:refs/admission/candidate`], { authenticate: true });
 }

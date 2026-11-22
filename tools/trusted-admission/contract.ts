@@ -5,6 +5,9 @@ export const schemaVersion = 1;
 export const policyPath = 'tools/trusted-admission/policy.json';
 export const sha = z.string().regex(/^[0-9a-f]{40}$/).refine(value => value !== '0'.repeat(40));
 export const target = z.enum(['develop', 'master']);
+export function controllerEvent(branch: z.infer<typeof target>) {
+  return branch === 'develop' ? 'pull_request_target' : 'workflow_dispatch';
+}
 export const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const id = z.number().int().positive();
 const count = z.number().int().nonnegative();

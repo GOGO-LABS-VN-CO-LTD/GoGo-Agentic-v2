@@ -14,6 +14,11 @@ on:
         type: choice
         options: [sweep, approve, revoke, reconcile]
         required: true
+      target:
+        description: Protected PR target
+        type: choice
+        options: [develop, master]
+        default: develop
       pull_request:
         description: PR number (approve, reconcile)
         type: string

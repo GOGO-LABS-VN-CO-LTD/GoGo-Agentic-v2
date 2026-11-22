@@ -795,7 +795,7 @@ void test('F04 remainder: a successful protected run binds pending even if every
   const { gh } = controllerGh({ pull: { number: 7, head: candidate } });
   const run = controllerRun(candidate, { id: 801, run_attempt: 2 });
   const wf = readFileSync(new URL('../../.github/workflows/trusted-admission-controller.yml', import.meta.url), 'utf8');
-  assert.match(wf, /^run-name: admission-request\/\$\{\{ github.event.pull_request.number \}\}\/\$\{\{ github.event.pull_request.head.sha \}\}$/m);
+  assert.match(wf, /^run-name: admission-request\/\$\{\{ github.event.pull_request.number \|\| inputs.pull_request \}\}\/\$\{\{ github.event.pull_request.head.sha \|\| inputs.candidate_sha \}\}$/m);
   const { ctx, checks } = setup();
   await pub(ctx, receipt(false));
   const pending = await controllerSubject(gh, policySha, run);
@@ -805,6 +805,23 @@ void test('F04 remainder: a successful protected run binds pending even if every
   assert.deepEqual(decisionOf(checks.canonical()[0]).request, { runId: 801, attempt: 2 });
   await assert.rejects(controllerSubject(gh, policySha, { ...run, display_title: 'legacy title' }), /offline/);
   await assert.rejects(controllerSubject(gh, policySha, { ...run, event: 'pull_request' }), /producer/);
+  const master = { ...run, event: 'workflow_dispatch', head_branch: 'develop' };
+  await assert.rejects(controllerSubject(gh, policySha, master), /offline/);
+  await assert.rejects(controllerSubject(gh, policySha, { ...master, head_branch: 'master' }), /producer/);
+});
+
+void test('S4 a moved target tip lowers the same check even when the policy digest is unchanged', async () => {
+  const { ctx, checks } = setup();
+  const verified = receipt(false);
+  await pub(ctx, verified);
+  const original = checks.canonical()[0];
+  assert.ok(original);
+  assert.equal(original.conclusion, 'success');
+  assert.equal(await sweep(ctx, verified.binding.policyDigest, 'f'.repeat(40)), 'lowered');
+  const lowered = checks.canonical()[0];
+  assert.equal(lowered?.id, original.id);
+  assert.equal(lowered?.conclusion, 'failure');
+  assert.equal(decisionOf(lowered).reason, 'protected target tip moved');
 });
 
 void test('TA-NEW-01 controllerSubject never reads the controller at the candidate-controlled ref', async () => {

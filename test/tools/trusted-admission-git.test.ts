@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { hash, policyPath } from '../../tools/trusted-admission/contract.ts';
+import { hash, policyPath, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import { requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
+import { fixtures } from '../../tools/trusted-admission/e2e-fixtures.ts';
 import { inspect, parseTree, verifiedChanges } from '../../tools/trusted-admission/inspect.ts';
 
 const root = resolve(import.meta.dirname, '../..');
@@ -41,6 +42,30 @@ function newRepo(t: TestContext) {
   write(policyPath, policyBytes);
   return { dir, git, text, write, snapshot, reset };
 }
+
+void test('S4 docs-only fixtures classify with the same Git diff in both CI lanes', t => {
+  const { dir, write, snapshot, reset } = newRepo(t);
+  for (const fixture of Object.values(fixtures)) {
+    for (const path of fixture.paths) write(path, path.endsWith('.md') ? '# Fixture\n' : 'export {};\n');
+  }
+  const base = snapshot('Common base');
+  for (const [name, fixture] of Object.entries(fixtures)) {
+    reset(base);
+    for (const path of fixture.paths) write(path, path.endsWith('.md') ? '# Updated fixture\n' : 'export {};\n// S4 fixture\n');
+    const head = snapshot(name, base);
+    const { evaluation, policy, changedPaths } = inspect(dir, 'develop', base, head, base);
+    assert.deepEqual(changedPaths, fixture.paths);
+    assert.equal(evaluation.scope, fixture.scope);
+    assert.equal(evaluation.policyChanged, false);
+    assert.deepEqual(selectRoster(policy, evaluation.scope).map(gate => gate.slot), fixture.slots);
+    const legacy = spawnSync(process.execPath, [join(root, 'tools/ci-scope.ts'), base, head], {
+      cwd: dir, env: { ...process.env, GITHUB_OUTPUT: '' }, encoding: 'utf8',
+    });
+    assert.equal(legacy.status, 0, legacy.stderr);
+    assert.equal(legacy.stdout, `v2=${fixture.scope !== 'none'}\nintegration=${fixture.scope === 'full'}\n`);
+    t.diagnostic(`${name}: fixture=${hash(JSON.stringify(fixture))} base=${base} head=${head} scope=${evaluation.scope}`);
+  }
+});
 
 void test('C3 protected diff finds runtime and policy paths after the first 300', t => {
   const { dir, write, snapshot } = newRepo(t);

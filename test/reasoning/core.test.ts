@@ -15,6 +15,7 @@ import { EMPTY_SCRATCH, evaluate, GRAPH_VERSION } from '../../src/reasoning/grap
 import { hasTerminalReceipt, readCli, settlement } from '../../src/reasoning/receipt.ts';
 import { CLI_ROUTES, ROUTES } from '../../src/reasoning/routes.ts';
 import { Checkpoint, checkpointRef, nextScratch, parseTurn } from '../../src/reasoning/store.ts';
+import { reconcileReasoning } from '../../src/reasoning/reconcile.ts';
 import { reduce } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
@@ -23,6 +24,8 @@ import { authenticate, effectAuthority, evidence, gogo, productB, planAuthority,
 
 import { ConnectionBroker, scopeKey } from '../../src/persistence/postgres.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
+import { Effects } from '../../src/persistence/effects.ts';
+import { PolicyDenied } from '../../src/persistence/policy.ts';
 import { buildReasoningPrompt } from '../../src/reasoning/prompt.ts';
 
 const scoped = { scope: gogo, brain: 'product-brain', ref: evidence };
@@ -364,7 +367,32 @@ function continuationFixture(t: TestContext, resumed?: 'resume' | 'answer') {
   }));
   const collector = new ContextCollector(broker, { read: 'knowledge', export: 'knowledge' }, unexpected, unexpected);
   const store = new ReasoningStore(broker, authenticate('worker'), collector, encryption, 'key');
-  return { load: () => store.load(path, sequence, false), retry, encryption, visited, objective, question };
+  return { load: () => store.load(path, sequence, false), retry, encryption, visited, objective, question, store, turn, path };
+}
+
+for (const start of ['missing', 'started'] as const) {
+  void test(`G4S4B-F-02 reasoning recovery without a grant has no callbacks or writes (${start})`, async t => {
+    const { store, turn, path } = continuationFixture(t);
+    const unused = () => assert.fail('unexpected port');
+    const denied = new PolicyDenied('grant-required');
+    const broker = new ConnectionBroker({ connect: unused, end: unused }, { head: unused });
+    t.mock.method(broker, 'run', (...[, , work]: Parameters<ConnectionBroker['run']>) => work({ query: unused }));
+    const effects = new Effects(broker, unused, unused, {
+      grant: () => Promise.resolve(undefined),
+      gate: {
+        checkIn: () => Promise.reject(denied),
+        authorizeIn: unused, withAuthorizedIn: unused, requireAuthorizedOperation: unused,
+      },
+    });
+    const verifyStop = t.mock.fn(() => Promise.resolve(evidence));
+    const attemptStart = t.mock.method(store, 'attemptStart', () => Promise.resolve(start));
+    const readback = t.mock.method(store, 'readRecoveryReceipt', () => Promise.resolve(null));
+    const settle = t.mock.method(store, 'settleAfterReadback', () => Promise.resolve());
+    const mark = t.mock.method(store, 'markReconciledAbsence', () => Promise.resolve(true));
+    const [result] = await Promise.allSettled([reconcileReasoning(effects, store, path, turn, verifyStop)]);
+    for (const port of [verifyStop, attemptStart, readback, settle, mark]) assert.equal(port.mock.callCount(), 0);
+    assert.deepEqual(result, { status: 'rejected', reason: denied });
+  });
 }
 
 void test('R49-03 store loads the original Owner question across two clarification answers', async t => {

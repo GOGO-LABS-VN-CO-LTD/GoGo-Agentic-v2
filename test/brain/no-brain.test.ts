@@ -8,6 +8,10 @@ import { createReasoningActivity } from '../../src/reasoning/activity.ts';
 type ReasoningConfig = Parameters<typeof createReasoningActivity>[0];
 const root = join(import.meta.dirname, '../..');
 
+void test('S4b refuses to create a reasoning Activity without effect policy ports', async () => {
+  await assert.rejects(createReasoningActivity({ brain: NO_BRAIN } as ReasoningConfig), { message: 'effect_policy_required' });
+});
+
 // NO_BRAIN is a frozen object compared by identity. Data from config, environment, a request or
 // a Temporal payload is a copy, never that object, so it cannot switch the Brain gate off.
 void test('data shaped like the NO_BRAIN opt-out cannot switch the Brain gate off', async () => {

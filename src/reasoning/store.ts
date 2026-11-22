@@ -246,7 +246,7 @@ export class ReasoningStore {
         ...(head.workflow_phase === 'executing' && { task: { title: task.title, dod: task.dod } }),
         ...(question !== undefined && { question }),
       };
-      return { kind: 'ready' as const, turn, ownerTask };
+      return { kind: 'ready' as const, turn, ownerTask, prePlan: head.workflow_phase === 'reasoning' };
     });
   }
 
@@ -424,14 +424,12 @@ export class ReasoningStore {
     return this.db.run(this.context, request, sql => appendUsage(sql, record, path));
   }
 
-  settleAfterReadback(path: GoalPath, record: UsageSettlement) {
-    return this.db.run(this.context, request, async sql => {
-      const existing = await sql.query(`SELECT 1 FROM v2.usage_ledger WHERE scope_id=$1 AND invocation_id=$2
-        AND kind='settlement'`, [goalKey(path)[0], record.invocation.invocationId]);
-      // Any existing settlement is immutable. Provider corrections use the G1
-      // reconciliation/adjustment path with independent source evidence.
-      if (existing.rowCount === 0) await appendUsage(sql, record, path);
-    });
+  async settleAfterReadback(sql: Sql, path: GoalPath, record: UsageSettlement) {
+    const existing = await sql.query(`SELECT 1 FROM v2.usage_ledger WHERE scope_id=$1 AND invocation_id=$2
+      AND kind='settlement'`, [goalKey(path)[0], record.invocation.invocationId]);
+    // Any existing settlement is immutable. Provider corrections use the G1
+    // reconciliation/adjustment path with independent source evidence.
+    if (existing.rowCount === 0) await appendUsage(sql, record, path);
   }
 
   checkpoint(checkpoint: Checkpoint, manifest: z.infer<typeof Manifest>, claim?: Turn): Promise<EvidenceRef> {
@@ -476,31 +474,23 @@ export class ReasoningStore {
     });
   }
 
-  async verifyMissingAttempt(path: GoalPath, turn: TurnRequest) {
-    if (!sameGoal(path, turn.attempt.path)) return deny('reasoning_attempt_unavailable');
-    return this.db.run(this.context, { purpose: 'dispatch', action: 'read' }, async sql => {
-      const head = await lockGoal(sql, path);
-      const held = head.workflow_fenced || head.recovery_readback
-        || (['paused', 'cancelling'].includes(head.workflow_phase ?? '') && !head.admission_open);
-      if (!held || await this.#attemptStart(sql, turn) !== 'missing') return deny('reasoning_attempt_unavailable');
-    });
-  }
-
-  markReconciledAbsence(path: GoalPath, turn: TurnRequest, proof: EvidenceRef) {
-    return this.db.run(this.context, request, async sql => {
-      const head = await lockGoal(sql, path);
-      if (!sameGoal(path, turn.attempt.path) || !(head.workflow_fenced || head.recovery_readback
-          || (['paused', 'cancelling'].includes(head.workflow_phase ?? '') && !head.admission_open))) {
-        return deny('reasoning_attempt_unavailable');
-      }
-      const sequence = turn.intent.expectedRevision;
-      const invocation = turn.invocation.invocationId;
-      const prepared = z.object({ turnDigest: digest }).parse(await this.#read(sql, path, sequence, 'prepared', invocation));
-      if (prepared.turnDigest !== canonicalDigest(turn)) return deny('reasoning_attempt_unavailable');
-      await sql.query(`INSERT INTO v2.reasoning_turns (scope_id,goal_id,sequence,stage,invocation_id,body)
-        VALUES ($1,$2,$3,'retryable',$4,$5) ON CONFLICT DO NOTHING`,
-      [...goalKey(path), sequence, invocation, { proof: EvidenceRefSchema.parse(proof) }]);
-    });
+  async markReconciledAbsence(sql: Sql, path: GoalPath, turn: TurnRequest, proof: EvidenceRef, missing: boolean) {
+    const head = await lockGoal(sql, path);
+    if (!sameGoal(path, turn.attempt.path) || !(head.workflow_fenced || head.recovery_readback
+        || (['paused', 'cancelling'].includes(head.workflow_phase ?? '') && !head.admission_open))) {
+      return deny('reasoning_attempt_unavailable');
+    }
+    const sequence = turn.intent.expectedRevision;
+    const invocation = turn.invocation.invocationId;
+    if (missing && (await this.#attemptStart(sql, turn) !== 'missing'
+        || await this.#read(sql, path, sequence, 'readback', invocation) !== undefined)) return deny('reasoning_attempt_unavailable');
+    const prepared = await this.#read(sql, path, sequence, 'prepared', invocation);
+    if (missing && prepared === undefined) return false;
+    if (z.object({ turnDigest: digest }).parse(prepared).turnDigest !== canonicalDigest(turn)) return deny('reasoning_attempt_unavailable');
+    await sql.query(`INSERT INTO v2.reasoning_turns (scope_id,goal_id,sequence,stage,invocation_id,body)
+      VALUES ($1,$2,$3,'retryable',$4,$5) ON CONFLICT DO NOTHING`,
+    [...goalKey(path), sequence, invocation, { proof: EvidenceRefSchema.parse(proof) }]);
+    return true;
   }
 
   async #attemptStart(sql: Sql, turn: TurnRequest): Promise<'missing' | 'pending' | 'started'> {

@@ -29,7 +29,8 @@ import type { ReasoningAnchor, Snapshot } from '../../src/temporal/workflows/pro
 import { callback, critic, decisionAuthority, effectAuthority, epoch, evidence, grant, grantAuthority, hash,
   model, organization, owner, planAuthority, planningMetadata, session, tool, worker } from '../contracts/fixtures.ts';
 import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
-import { fixtureDispatchCheck, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
+import { fixtureDispatchCheck, fixtureEffectsPolicy, provision, resolveFixtureIdentity, seedFixtureIdentity, storeEffectGrant, storeGrant } from './pg-fixture.ts';
+import { reconcileTaskResource } from '../../src/persistence/effects.ts';
 import { environmentId, fields, goalFor } from './temporal-fixture.ts';
 
 const early = '2026-01-01T00:00:00Z';
@@ -67,7 +68,7 @@ export async function seedReasoningScope(admin: ConnectionPool, scope: Product, 
     for (const context of [ownerContext, workerContext]) {
       const { principal } = context;
       await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
-        VALUES ($1,$2,$3,$4,$5,ARRAY['command','jobs','dispatch','knowledge'],ARRAY['read','export','goal_read','command','jobs','dispatch','finance'])
+        VALUES ($1,$2,$3,$4,$5,ARRAY['command','jobs','dispatch','knowledge','reason','execution','verify'],ARRAY['read','export','goal_read','command','jobs','dispatch','finance'])
         ON CONFLICT (scope_id,principal_id,actor_id) DO NOTHING`,
       [scopeKey(scope), principal.subject.principalId, principal.subject.actorId, principal.role, epoch]);
       await seedFixtureIdentity(sql, context);
@@ -79,7 +80,8 @@ export async function seedReasoningScope(admin: ConnectionPool, scope: Product, 
     }
   });
   return { scope, ownerContext: await resolveFixtureIdentity(admin, ownerContext, journal),
-    workerContext: await resolveFixtureIdentity(admin, workerContext, journal), manifest, challengerManifest, investigatorManifest, wrong };
+    workerContext: await resolveFixtureIdentity(admin, workerContext, journal), manifest, challengerManifest, investigatorManifest, wrong,
+    effectPolicy: fixtureEffectsPolicy(admin, journal), journal };
 }
 
 type FixtureScope = Awaited<ReturnType<typeof seedReasoningScope>>;
@@ -92,6 +94,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     reconcileAdmission?: CommandAuthority['reconcileAdmission'];
   } = {}) {
   const { scope, ownerContext, workerContext } = bindings;
+  const { effectPolicy } = bindings;
   const path = { scope, goalId };
   const keys = [...goalKey(path)];
   const encryptionKey = randomBytes(32);
@@ -196,6 +199,10 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     await sql.query("INSERT INTO v2.artifact_documents VALUES ($1,$2,'proof',1,$1,$2,$3,$4,$5,1)", [...k, doc.documentId, commit, ref.digest]);
     await storeGrant(sql, modelGrant, ownerContext);
     await storeGrant(sql, approvalGrant, ownerContext);
+    const verification = manifest.capability.purpose === 'verify';
+    if (!verification) await storeEffectGrant(sql, ownerContext, workerContext, 'effect.preplan_read', manifest.capability.resource, 'reason');
+    await storeEffectGrant(sql, ownerContext, workerContext, 'effect.dispatch', manifest.capability.resource, verification ? 'verify' : 'execution');
+    await storeEffectGrant(sql, ownerContext, workerContext, 'effect.reconcile', reconcileTaskResource(taskPath), 'execution');
   });
 
   async function bindTurn(ordinal = 0, requestDigest?: string) {
@@ -256,9 +263,13 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     await project();
     return turn;
   }
-  const resolve: ResolveEffect = () => Promise.resolve({ currentRepositoryRevision: commit, currentRisk: 'low', grants, budgetAuthorized: true });
+  const resolve: ResolveEffect = async () => {
+    const watermark = (await bindings.journal?.head())?.sequence ?? 0;
+    return { currentRepositoryRevision: commit, currentRisk: 'low', budgetAuthorized: true,
+      grants: { ...grants, denyWatermark: watermark, replayedDenyWatermark: watermark } };
+  };
   const runtime = async (launcher: DockerLauncher, slots: ProviderSlots, root: string, overrides: Partial<Parameters<typeof createReasoningActivity>[0]> = {}) =>
-    createReasoningActivity({ store, broker, launcher, slots, root, window, resolveEffect: resolve,
+    createReasoningActivity({ store, broker, launcher, slots, root, window, resolveEffect: resolve, effectPolicy,
       resolvePlanDigests, requirements: () => Promise.resolve({ acceptance: [], contracts: [] }),
       recipient: () => worker, v1Permit: () => Promise.resolve(() => {}), notify: () => Promise.resolve(), brain: NO_BRAIN, ...overrides });
   const execute = (command: Command) => commands.execute(ownerContext, command);
@@ -292,7 +303,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
       WHERE (scope_id,goal_id)=($1,$2) AND status='running'`, keys);
   });
   return { path, scope, keys, ownerContext, workerContext, plan: envelope, sequence, window, input, collector, commands, store, order, snapshot,
-    resolvePlanDigests, retireClaim,
+    resolvePlanDigests, retireClaim, effectPolicy, prePlan: !approved,
     create, publish, approve, start, anchor, begin, bindTurn, project, resolve, runtime, run, execute, appendPlanningUsage, dbState };
 }
 

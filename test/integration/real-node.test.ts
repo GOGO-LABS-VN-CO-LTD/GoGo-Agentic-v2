@@ -45,7 +45,8 @@ import { attestCritique } from '../../src/planning/critique-attestation.ts';
 import { critiqueEvidenceReader, critiqueState, PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
 import type { EvidenceRef } from '../../src/contracts/scope.ts';
 import type { Role } from '../../src/reasoning/routes.ts';
-import { fixtureBroker, provision, storeGrant } from './pg-fixture.ts';
+import { fixtureBroker, fixtureEffectsPolicy, provision, storeEffectGrant, storeGrant } from './pg-fixture.ts';
+import { reconcileTaskResource } from '../../src/persistence/effects.ts';
 import { assertReadmePreflight, branchFact, readinessFact } from './real-node-readme.ts';
 import { approvalPath as path, dependencies, environmentId, fields, goalFor, namespace,
   ownerContext, scanHistory, seedFixture } from './temporal-fixture.ts';
@@ -110,7 +111,8 @@ const tools = Object.fromEntries(Object.values(ROUTES).map(({ provider }) => {
 const grants = { ...grantAuthority([liveOwnerGrant, ...Object.values(tools).map(item => item.grant)]), denyWatermark: 0, replayedDenyWatermark: 0 };
 const digests = { effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash };
 
-async function seedEvidence(admin: ConnectionPool, content: Buffer, commit: string, encryption: ArtifactEncryption) {
+async function seedEvidence(admin: ConnectionPool, content: Buffer, commit: string, encryption: ArtifactEncryption,
+  caller: Parameters<typeof storeEffectGrant>[2]) {
   const brain: Brain = { version: 1, kind: 'product', scope: gogo, brainId: 'gogo-sample',
     ownerPrincipalId: worker.principalId, keyId: 'sample-key' };
   const ref = { evidenceId: 'sample-readme', revision: 1, digest: sha256(content) };
@@ -120,7 +122,7 @@ async function seedEvidence(admin: ConnectionPool, content: Buffer, commit: stri
     digest: ref.digest, source, freshUntil: future };
   await provision(admin, async sql => {
     const keys = [scopeKey(gogo), brain.brainId];
-    await sql.query(`UPDATE v2.memberships SET purposes=ARRAY['command','jobs','dispatch','reason-export','reason-read'],
+    await sql.query(`UPDATE v2.memberships SET purposes=ARRAY['command','jobs','dispatch','reason-export','reason-read','reason','execution'],
       privileges=ARRAY['read','export','goal_read','command','jobs','dispatch','finance']
       WHERE scope_id=$1`, [keys[0]]);
     await sql.query('INSERT INTO v2.brains (scope_id,brain_id,owner_id,key_id,body) VALUES ($1,$2,$3,$4,$5)',
@@ -139,6 +141,8 @@ async function seedEvidence(admin: ConnectionPool, content: Buffer, commit: stri
       [...keys, commit, ref.digest]);
     for (const { manifest, grant } of Object.values(tools)) {
       await storeGrant(sql, grant, ownerContext);
+      await storeEffectGrant(sql, ownerContext, caller, 'effect.preplan_read', manifest.capability.resource, 'reason');
+      await storeEffectGrant(sql, ownerContext, caller, 'effect.dispatch', manifest.capability.resource, 'execution');
       const key = [keys[0], manifest.manifestId, manifest.manifestVersion];
       await sql.query('INSERT INTO v2.tool_manifests VALUES ($1,$2,$3,$4,$5)', [...key, canonicalDigest(manifest), manifest]);
       await sql.query('INSERT INTO v2.tool_enablement VALUES ($1,$2,$3,true)', key);
@@ -206,7 +210,7 @@ void test('G3 verified author through real providers, critique, Owner approval a
       const { ownerContext, workerContext } = await seedFixture(topology.admin);
       const encryptionKey = randomBytes(32);
       const encryption = new ArtifactEncryption(() => Promise.resolve(encryptionKey));
-      const input = await seedEvidence(topology.admin, readme, commit, encryption);
+      const input = await seedEvidence(topology.admin, readme, commit, encryption, workerContext);
       const { broker } = dependencies(pool);
       const collector = new ContextCollector(broker, { read: 'reason-read', export: 'reason-export' }, registeredEvidence([{
         binding: { path, evidence: input, origin: { kind: 'file', repositoryId: 'example-repo',
@@ -248,7 +252,7 @@ void test('G3 verified author through real providers, critique, Owner approval a
       let stopReason: string | undefined;
       const callOpenRouter = openRouterTurn(env.V2_REAL_OPENROUTER_KEY);
       const reason = await createReasoningActivity({
-      brain: NO_BRAIN,
+        brain: NO_BRAIN, effectPolicy: fixtureEffectsPolicy(pool),
         store, broker, slots, launcher, root, window: before.window, requirements: () => Promise.resolve(requirements),
         resolveEffect: () => Promise.resolve({ currentRepositoryRevision: git(['rev-parse', 'HEAD^{commit}']).toString().trim(), currentRisk: 'low',
           grants, budgetAuthorized: !watchdog.signal.aborted && !providerStopped }),
@@ -317,6 +321,7 @@ void test('G3 verified author through real providers, critique, Owner approval a
           await sql.query('INSERT INTO v2.plan_tasks VALUES ($1,$2,$3,$4)', keys.slice(0, 4));
         });
         await provision(topology.admin, async sql => {
+          await storeEffectGrant(sql, ownerContext, workerContext, 'effect.reconcile', reconcileTaskResource(run), 'execution');
           await sql.query('INSERT INTO v2.execution_bindings VALUES ($1,$2,$3,$4,$5,$6,$7)',
             [keys[0], isolation.queueId, isolation.credentialId, isolation.repositoryId, isolation.worktreeId, isolation.leaseId, isolation]);
           await sql.query('INSERT INTO v2.reasoning_requests VALUES ($1,$2,$3,$4)', [...goalKey(path), sequence, turn]);

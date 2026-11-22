@@ -127,7 +127,7 @@ void test('an oversized slot-2 critique prompt returns context_prompt_too_large 
   const fail = () => assert.fail('oversized critique reached launch or persistence');
   const store = {
     context: authenticate('worker'),
-    load: () => Promise.resolve({ kind: 'ready' as const, turn, ownerTask }),
+    load: () => Promise.resolve({ kind: 'ready' as const, turn, ownerTask, prePlan: true }),
     evidence: <T>(_path: unknown, _args: unknown, _stage: unknown, signal: AbortSignal,
       consume: (items: readonly Collected[], signal: AbortSignal) => T | Promise<T>) => Promise.resolve(consume([item], signal)),
     deliverNotice: () => Promise.resolve(false),
@@ -151,6 +151,7 @@ void test('an oversized slot-2 critique prompt returns context_prompt_too_large 
   const launcher = new DockerLauncher(fail, { image, egressImage: image, operatorHome: root, daemonId: 'fixture', egressPrefix: 'fixture' });
   const prepare = t.mock.method(launcher, 'prepare', fail);
   const reasoning = await createReasoningActivity({
+      effectPolicy: { grant: fail, gate: { authorizeIn: fail, checkIn: fail, withAuthorizedIn: fail, requireAuthorizedOperation: fail } },
       brain: NO_BRAIN,
     store: store as unknown as ReasoningStore, slots, launcher, root, window: 'fixture',
     broker: new ConnectionBroker({ connect: fail, end: fail }, { head: fail }),

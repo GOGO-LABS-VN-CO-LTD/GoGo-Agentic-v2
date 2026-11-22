@@ -8,7 +8,7 @@ import type { FreezeManifest } from '../src/planning/benchmark-corpus.ts';
 import { openRouterFamily, scores } from '../src/planning/benchmark-corpus.ts';
 import { BenchmarkLedger, judgeReserveMicros } from '../src/persistence/benchmark.ts';
 import { Effects } from '../src/persistence/effects.ts';
-import type { CheckWorkflowDispatch, ResolveEffect } from '../src/persistence/effects.ts';
+import type { CheckWorkflowDispatch, EffectsPolicy, ResolveEffect } from '../src/persistence/effects.ts';
 import type { ResolvePlanDigests } from '../src/persistence/commands.ts';
 import type { ConnectionBroker } from '../src/persistence/postgres.ts';
 import type { TenantContext } from '../src/contracts/identity.ts';
@@ -52,6 +52,7 @@ export interface JudgeAuthority {
   checkWorkflowDispatch: CheckWorkflowDispatch;
   resolveEffect: ResolveEffect;
   resolvePlanDigests: ResolvePlanDigests;
+  effectPolicy: EffectsPolicy;
   queueAndNotify(pairId: string, reason: Defer | 'independent_family_unverified', signal: AbortSignal): Promise<void>;
 }
 
@@ -95,7 +96,7 @@ export function openRouterJudge(authority: JudgeAuthority, freeze: Pick<FreezeMa
       }
       signal.throwIfAborted();
       return authority.resolveEffect(context, requested, boundArgs, state, readout);
-    }, authority.resolvePlanDigests, authority.checkWorkflowDispatch);
+    }, authority.resolvePlanDigests, authority.effectPolicy, authority.checkWorkflowDispatch);
     let result: z.infer<typeof reply> | undefined;
     let value: unknown;
     let refusal: unknown;

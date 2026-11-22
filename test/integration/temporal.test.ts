@@ -1,5 +1,5 @@
 import { LegacyGoalIngressFixture as GoalIngress } from '../fixtures/legacy-ingress.ts';
-import { fixtureBroker } from './pg-fixture.ts';
+import { assertPolicyDenial, fixtureBroker } from './pg-fixture.ts';
 import { productBCliCase } from './s4a-ingress.ts';
 import { genesis } from '../../src/persistence/journal.ts';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
@@ -22,7 +22,7 @@ import type { WorkflowTestTiming } from '../../src/temporal/workflows/timing.ts'
 import { goalKey, workflowKey } from '../../src/persistence/commands.ts';
 import { reconcileReasoning } from '../../src/reasoning/reconcile.ts';
 import { Effects } from '../../src/persistence/effects.ts';
-import { postgresPool, withConnection } from '../../src/persistence/postgres.ts';
+import { postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { controlActivities, reasoningActivities } from '../../src/temporal/activities.ts';
 import { opaqueWorkflowId, workflowQueues } from '../../src/temporal/wire.ts';
@@ -394,12 +394,12 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
           const effects = new Effects(broker, async (...args) => ({ ...await fixture.resolve(...args),
             reasoning: await store.authorizeStart(path, sequence, window, turn, hash, 'fixture-nonce', args[4], proof),
           }), () => Promise.resolve({ effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash }),
-          workflowDispatchCheck(client));
+          fixture.effectPolicy, workflowDispatchCheck(client));
           let calls = 0;
           await assert.rejects(effects.dispatch(workerContext, turn.intent, turn.attempt, turn.args, () => {
             calls++;
             return Promise.resolve({ kind: 'response_lost' });
-          }), /workflow_recovery_required/);
+          }, { prePlan: fixture.prePlan }), /workflow_recovery_required/);
           assert.equal(calls, 0);
           const parked = await stateAt(run, s => s.recovery?.kind === 'Parked');
           assert.equal(parked.recovery?.kind === 'Parked' && parked.recovery.failure.reason, 'GOAL_AUTHORITY_REVOKED');
@@ -441,13 +441,13 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
         const effects = new Effects(broker, async (...args) => ({
           ...await fixture.resolve(...args),
           reasoning: await store.authorizeStart(path, sequence, window, turn, hash, nonce, args[4], proof),
-        }), () => Promise.resolve({ effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash }), workflowDispatchCheck(client));
+        }), () => Promise.resolve({ effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash }), fixture.effectPolicy, workflowDispatchCheck(client));
         // Kill the held Activity from the invocation callback, after #43 commits started_at.
         assert.equal(await effects.dispatch(workerContext, turn.intent, turn.attempt, turn.args, async () => {
           assert.deepEqual(await fixture.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: [] });
           await worker.kill('SIGKILL');
           return { kind: 'response_lost' };
-        }), 'unknown');
+        }, { prePlan: fixture.prePlan }), 'unknown');
         const run = handle(path);
         const paused = await stateAt(run, state => state.phase === 'paused' || state.fence);
         assert.equal(paused.phase, 'paused');
@@ -573,12 +573,12 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
                 ...await fixture.resolve(...args),
                 reasoning: await store.authorizeStart(path, sequence, window, request, hash, nonce, args[4], proof),
               }), () => Promise.resolve({ effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash }),
-              workflowDispatchCheck(client));
+              fixture.effectPolicy, workflowDispatchCheck(client));
               assert.equal(await effects.dispatch(fixture.workerContext, request.intent, request.attempt, request.args, async () => {
                 invokes++;
                 assert.equal((await fixture.dbState(request.attempt.deliveryAttemptId)).start, true);
                 return { kind: 'response_lost' };
-              }), 'unknown');
+              }, { prePlan: fixture.prePlan }), 'unknown');
             }
             if (launcherFirst) await store.notice(path, sequence, request.attempt.deliveryAttemptId,
               'codex', 'reconciliation_required', undefined, proof.incidentId);
@@ -653,7 +653,23 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
           assert.deepEqual(deliveries.filter(message => message.path.goalId === path.goalId).map(message => message.eventId), [notice.event_id]);
           const effects = new Effects(broker, fixture.resolve, () => Promise.resolve({
             effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash,
+          }), fixture.effectPolicy);
+          const denied = new Effects(broker, fixture.resolve, fixture.resolvePlanDigests,
+            { ...fixture.effectPolicy, grant: () => Promise.resolve(undefined) });
+          const verifyStop = st.mock.fn(() => Promise.resolve(evidence));
+          const readback = st.mock.method(store, 'readRecoveryReceipt');
+          const recoveryState = () => withConnection(admin, async sql => ({
+            ledger: (await sql.query(`SELECT body FROM v2.usage_ledger WHERE scope_id=$1 AND invocation_id=$2 ORDER BY kind`,
+              [fixture.keys[0], request.invocation.invocationId])).rows,
+            retry: (await sql.query(`SELECT body FROM v2.reasoning_turns
+              WHERE scope_id=$1 AND goal_id=$2 AND invocation_id=$3 AND stage='retryable'`,
+            [...fixture.keys, request.invocation.invocationId])).rows,
           }));
+          const before = await recoveryState();
+          await assertPolicyDenial(admin, reconcileReasoning(denied, store, path, request, verifyStop), 'grant_invalid_or_expired');
+          assert.equal(verifyStop.mock.callCount(), 0);
+          assert.equal(readback.mock.callCount(), 0);
+          assert.deepEqual(await recoveryState(), before);
           const disposition = await reconcileReasoning(effects, store, path, request, () => Promise.resolve(evidence));
           assert.equal(disposition, afterStart ? 'quarantined' : 'absent');
           const status = await testIngress.status(fixture.ownerContext, path);
@@ -794,9 +810,9 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
           });
           assert.equal(await workflowDispatchCheck(client)(ref, 'executing'), false);
           const effects = new Effects(broker, () => assert.fail('dispatch reached the resolver while parked'),
-            () => assert.fail('dispatch reached plan authority while parked'));
-          await assert.rejects(effects.dispatch(fixture.workerContext, turn.intent, turn.attempt, turn.args,
-            () => assert.fail('dispatch started an effect while parked')), /workflow_recovery_required/);
+            () => assert.fail('dispatch reached plan authority while parked'), fixture.effectPolicy);
+          await assertPolicyDenial(admin, effects.dispatch(fixture.workerContext, turn.intent, turn.attempt, turn.args,
+            () => assert.fail('dispatch started an effect while parked'), { prePlan: fixture.prePlan }), 'workflow_recovery_required');
           assert.deepEqual(await noticesFor(path), []);
           const { commandRevision } = await testIngress.status(fixture.ownerContext, path);
           await assert.rejects(testIngress.submit(fixture.ownerContext, { ...fields(path, 'premature-resume', commandRevision),
@@ -1146,6 +1162,11 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
       }
       await stateAt(handle(f.path), state => state.phase === 'planning' && state.cursor.sequence === 3);
       assert.deepEqual(await f.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
+      const receipts = await withConnection(admin, sql => sql.query(`SELECT operation,binding_kind,lease_id
+        FROM v2.policy_decisions WHERE scope_id=$1 AND attempt_id=$2 AND outcome='allow'`,
+      [scopeKey(f.path.scope), turn.attempt.deliveryAttemptId]));
+      assert.deepEqual(receipts.rows, [{ operation: 'effect.preplan_read', binding_kind: 'attempt',
+        lease_id: turn.attempt.path.executionRunId.replace(/-run$/, '-lease') }]);
       const records = await ledger.read(f.workerContext, plan);
       const verdicts = records.filter(record => record.entry.kind === 'verdict');
       assert.equal(verdicts.length, 1);

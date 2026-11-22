@@ -8,6 +8,7 @@ import type { GoalPath } from '../contracts/scope.ts';
 import type { GoalOrder } from './store.ts';
 import { WorkflowBlockSchema } from '../persistence/commands.ts';
 import type { CheckWorkflowDispatch } from '../persistence/effects.ts';
+import { PolicyDenied } from '../persistence/policy.ts';
 import { anchorSchema, ensureEnvelope, goalRefSchema, reasoningAnchorSchema, stepSchema, turnSchema, waitRefSchema } from './wire.ts';
 import { blockReasons, classifyRecoveryFailure, REASONING_RECONCILIATION_REQUIRED } from './workflows/protocol.ts';
 import type { BlockReason, ControlActivities, Operation, ReasoningActivities, RecoveryActivities, Turn } from './workflows/protocol.ts';
@@ -40,6 +41,7 @@ const uncertainReasoning = new Set(['reasoning_effect_reconciliation_required', 
 const blockIdSchema = z.uuid();
 
 function permanentReason(error: unknown): BlockReason | undefined {
+  if (error instanceof PolicyDenied) return 'GOAL_AUTHORITY_REVOKED';
   const rpc = error instanceof ServiceError ? error.cause : error;
   if (isGrpcServiceError(rpc)) {
     if (rpc.code === grpcStatus.PERMISSION_DENIED || rpc.code === grpcStatus.UNAUTHENTICATED) return 'GOAL_AUTHORITY_REVOKED';

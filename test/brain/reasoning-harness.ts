@@ -87,7 +87,7 @@ export async function harness(t: TestContext, role: Role,
     finish: 0, defer: 0, prepare: 0, effects: 0, planDigests: 0, recipients: 0 };
   const store = {
     context: options.production?.context ?? authenticate('worker'),
-    load: () => Promise.resolve({ kind: 'ready' as const, turn, ownerTask: { objective: 'Read the frozen Brain evidence.' } }),
+    load: () => Promise.resolve({ kind: 'ready' as const, turn, ownerTask: { objective: 'Read the frozen Brain evidence.' }, prePlan: true }),
     evidence: <T>(_path: unknown, _args: unknown, stage: string, signal: AbortSignal,
       consume: (items: readonly Collected[], signal: AbortSignal) => T | Promise<T>) => {
       calls.stages.push(stage);
@@ -126,6 +126,7 @@ export async function harness(t: TestContext, role: Role,
     },
   };
   const deps = {
+    effectPolicy: { grant: fail, gate: { authorizeIn: fail, checkIn: fail, withAuthorizedIn: fail, requireAuthorizedOperation: fail } },
     store: store as unknown as ReasoningStore, slots, launcher, root, window: 'fixture',
     broker: new ConnectionBroker({ connect: fail, end: fail }, { head: fail }),
     // Effect dispatch, plan approval digests and handoff recipients are the paths a tool call or

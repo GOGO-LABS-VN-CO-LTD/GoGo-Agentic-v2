@@ -11,9 +11,11 @@ import {
 } from '../../src/contracts/policy.ts';
 import type { Operation, OperationId, PolicyAuthority, PolicyRequest } from '../../src/contracts/policy.ts';
 import { CommandSchema } from '../../src/persistence/commands.ts';
+import { PolicyGate } from '../../src/persistence/policy.ts';
+import { ConnectionBroker, transaction } from '../../src/persistence/postgres.ts';
 import {
   args, authenticate, callback, decisionAuthority, effectAuthority, epoch, gogo, grant, grantAuthority, grantRef,
-  hash, now, organization, owner, ownerCapability, ownerGrant, personal, planAuthority, productB, reviewer, seeded, session, worker, workerGrant,
+  hash, now, organization, owner, ownerCapability, ownerGrant, personal, planAuthority, productB, reviewer, seeded, session, worker,
   workspace,
 } from './fixtures.ts';
 
@@ -276,7 +278,7 @@ await test('D-7 effect.dispatch consumes the Owner approval with the caller\'s g
   const { recordedIntent: intent } = effect;
   const dispatch = scenario('effect.dispatch', intent.approvedAction.capability.resource, { role: 'service', subject: worker });
   const dispatchRequest = { ...dispatch.request, approval: { ...binding, taskId: intent.path.taskId } };
-  const dispatchAuthority = { ...dispatch.authority, grants: grantAuthority([dispatch.permission, ownerGrant, workerGrant]),
+  const dispatchAuthority = { ...dispatch.authority, grants: grantAuthority([dispatch.permission]),
     approval: { kind: 'effect' as const, effect, arguments: args } };
   assert.equal(decide(dispatch.context, dispatchRequest, dispatchAuthority).code, 'allow');
   assert.equal(decide(dispatch.context, { ...dispatchRequest, grant: undefined }, { ...dispatchAuthority, approval: undefined }).code,
@@ -286,6 +288,38 @@ await test('D-7 effect.dispatch consumes the Owner approval with the caller\'s g
   'current_owner_approval_required');
   assert.equal(decide(dispatch.context, dispatchRequest, { ...dispatchAuthority,
     approval: { ...dispatchAuthority.approval, effect: { ...effect, approval: null } } }).code, 'current_owner_approval_required');
+  assert.equal(decide(dispatch.context, dispatchRequest, { ...dispatchAuthority, approval: { ...dispatchAuthority.approval,
+    effect: { ...effect, grants: { ...effect.grants, denyWatermark: 3, replayedDenyWatermark: 3 } },
+  } }).code, 'current_owner_approval_required', 'an earlier domain grant snapshot cannot authorize start');
+});
+
+await test('I-EFF-1 a recorded allow can mint a start token once in its own transaction', async () => {
+  const { context, request, authority, permission } = scenario('goal.create', goal);
+  const head = { sequence: authority.epoch.denyWatermark, hash: authority.epoch.denyHead };
+  const unused = () => assert.fail('unexpected checkout');
+  const gate = new PolicyGate({ join: () => Promise.resolve(head), authority: () => Promise.resolve(authority),
+    environmentId: authority.environmentId, policyDigest: authority.epoch.rolePolicyDigest,
+    bind: () => Promise.resolve(), head: () => Promise.resolve(head), recordDenial: () => assert.fail('unexpected deny receipt'),
+    transactions: new ConnectionBroker({ connect: unused, end: unused }, { head: () => Promise.resolve(head) }),
+  });
+  const client = {
+    query: (statement: string) => Promise.resolve({
+      rows: statement.startsWith('SELECT body FROM v2.policy_caller_grants') ? [{ body: permission }] : [], rowCount: 1,
+    }),
+    release() {},
+  };
+  await transaction(client, async start => {
+    const decision = await gate.authorizeIn(start, context, request, { kind: 'command', goalId: 'goal-1', commandId: 'command-1' });
+    const work = () => assert.fail('unbound token reached work');
+    await transaction({ ...client }, other => assert.rejects(gate.withAuthorizedIn(other, 'goal.create', decision, work), /operation_not_authorized/));
+    await assert.rejects(gate.withAuthorizedIn(start, 'goal.create', { ...decision }, work), /operation_not_authorized/);
+    const requireOperation: PolicyGate['requireAuthorizedOperation'] = gate.requireAuthorizedOperation;
+    assert.equal(await gate.withAuthorizedIn(start, 'goal.create', decision, token => {
+      requireOperation(token, 'goal.create', goal, authority.epoch);
+      return Promise.resolve('used');
+    }), 'used');
+    await assert.rejects(gate.withAuthorizedIn(start, 'goal.create', decision, work), /operation_not_authorized/);
+  });
 });
 
 const signing = ['plan.decide', 'owner_review.respond', 'plan.answer', 'replan.resolve_exhaustion', 'goal.control.owner',

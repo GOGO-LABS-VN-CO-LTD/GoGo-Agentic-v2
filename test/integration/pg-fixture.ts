@@ -1,6 +1,7 @@
+import assert from 'node:assert/strict';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import { genesis } from '../../src/persistence/journal.ts';
-import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
+import { PolicyDenied, PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import type { Grant, Resource } from '../../src/contracts/expansion.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
@@ -43,6 +44,18 @@ export function fixtureEffectsPolicy(pool: ConnectionPool, journal: DenialAuthor
   return { gate: new PolicyGate(principals), grant: (context, { operation, resource, purpose }) => Promise.resolve(
     operation === 'effect.dispatch' || operation === 'effect.preplan_read' || operation === 'effect.reconcile'
       ? effectGrantRef(context, operation, resource, purpose) : undefined) };
+}
+
+export async function assertPolicyDenial(admin: ConnectionPool, operation: Promise<unknown>, code: string) {
+  let decisionId: string | undefined;
+  await assert.rejects(operation, (error: unknown) => {
+    assert.ok(error instanceof PolicyDenied);
+    decisionId = error.decisionId;
+    return true;
+  });
+  const { rows } = await withConnection(admin, sql => sql.query(
+    'SELECT outcome,code FROM v2.policy_decisions WHERE decision_id=$1', [decisionId]));
+  assert.deepEqual(rows, [{ outcome: 'deny', code }]);
 }
 
 export function storeEffectGrant(sql: Sql, issuer: TenantContext, caller: TenantContext,

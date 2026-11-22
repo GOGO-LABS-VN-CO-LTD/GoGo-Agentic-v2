@@ -26,6 +26,7 @@ import { codexReply } from '../reasoning/codex-sample.ts';
 import { evidence, gogo, productB } from '../contracts/fixtures.ts';
 import { closeWindow, openWindow, proofText, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
 import { fields } from './temporal-fixture.ts';
+import { assertPolicyDenial } from './pg-fixture.ts';
 
 function latch() {
   let open!: () => void;
@@ -166,7 +167,8 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
       reasoning: await fixture.store.authorizeStart(fixture.path, fixture.sequence, fixture.window, request, digest, nonce, args[4], turn),
     }), () => Promise.resolve({ effectiveConfigDigest: 'a'.repeat(64), grantSnapshotDigest: 'a'.repeat(64), budgetPolicyDigest: 'a'.repeat(64) }), fixture.effectPolicy);
     const invoke = t.mock.fn(() => assert.fail('disposed claim invoked the replacement'));
-    await assert.rejects(effects.dispatch(fixture.workerContext, request.intent, request.attempt, request.args, invoke, { prePlan: fixture.prePlan }), /stale_reasoning_claim/);
+    await assertPolicyDenial(admin, effects.dispatch(fixture.workerContext, request.intent, request.attempt, request.args,
+      invoke, { prePlan: fixture.prePlan }), 'stale_reasoning_claim');
     assert.equal(invoke.mock.callCount(), 0);
     const claim = await withConnection(admin, sql => sql.query(`SELECT status,claim_generation::integer AS generation
       FROM v2.reasoning_segments WHERE scope_id=$1 AND goal_id=$2`, fixture.keys));
@@ -455,7 +457,7 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
           await sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR UPDATE', fixture.keys);
           const holding = fixture.order.holdRecovery(anchor.ref, incident);
           await waitForGoalLock(sql, 1);
-          const launched = assert.rejects(dispatch(), /workflow_recovery_required/);
+          const launched = assertPolicyDenial(admin, dispatch(), 'workflow_recovery_required');
           await waitForGoalLock(sql, 2);
           return { holding, launched };
         }));

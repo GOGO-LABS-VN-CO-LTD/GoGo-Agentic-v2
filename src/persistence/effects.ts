@@ -9,8 +9,9 @@ import { ActionIntentSchema, AgentExecutionSchema, ApprovalSchema, DeliveryAttem
 import type { ActionIntent, DeliveryAttempt } from '../contracts/domain.ts';
 import { canonicalDigest, canonicalize } from '../contracts/digests.ts';
 import { ToolManifestSchema } from '../contracts/expansion.ts';
-import type { ToolManifest } from '../contracts/expansion.ts';
-import { deny, DomainDenial, EvidenceRefSchema, ExecutionIsolationSchema, sameRun } from '../contracts/scope.ts';
+import type { Resource, ToolManifest } from '../contracts/expansion.ts';
+import { deny, DomainDenial, EvidenceRefSchema, ExecutionIsolationSchema, id, sameRun } from '../contracts/scope.ts';
+import type { TaskPath } from '../contracts/scope.ts';
 import type { PolicyBinding } from '../contracts/policy.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { requireContext } from '../contracts/identity.ts';
@@ -33,6 +34,11 @@ export type EffectFenceToken = Readonly<{ leaseId: string; leaseEpoch: number; a
 const invokeTimeoutSchema = z.int().positive().max(2_147_483_647);
 const attemptKey = (attempt: DeliveryAttempt) => [...goalKey(attempt.path), attempt.path.planId, attempt.path.taskId,
   attempt.path.executionRunId, attempt.logicalActionId, attempt.deliveryAttemptId];
+const reconcileRequest = { purpose: 'execution', action: 'read' } as const;
+
+export function reconcileTaskResource({ scope, goalId, planId, taskId }: TaskPath): Resource {
+  return { kind: 'task', scope, resourceId: canonicalDigest({ goalId, planId, taskId }) };
+}
 
 type EffectFacts = Pick<EffectAuthority, 'currentRepositoryRevision' | 'currentRisk' | 'grants'> & {
   budgetAuthorized: boolean;
@@ -57,12 +63,21 @@ export function requireEffectsPolicy(policy: EffectsPolicy): void {
       || typeof policy.gate.requireAuthorizedOperation !== 'function') return deny('effect_policy_required');
 }
 
-function reconcileBinding(attempt: DeliveryAttempt, row: Record<string, unknown>):
+function reconcileBinding(row: Record<string, unknown>):
   Extract<PolicyBinding, { kind: 'attempt' | 'legacy_attempt' }> {
-  const attemptId = attempt.deliveryAttemptId;
+  const attemptId = id.parse(row.attempt_id);
   if (row.lease_id === null && row.lease_epoch === null) return { kind: 'legacy_attempt', attemptId };
   if (typeof row.lease_id !== 'string' || row.lease_epoch === null) return deny('effect_reconciliation_required');
   return { kind: 'attempt', attemptId, leaseId: row.lease_id, leaseEpoch: Number(row.lease_epoch) };
+}
+
+async function effectPolicyProof<T>(load: () => Promise<T>): Promise<T> {
+  try {
+    return await load();
+  } catch (error) {
+    if (error instanceof DomainDenial) throw new PolicyProofDenied(error.message);
+    throw error;
+  }
 }
 
 export class Effects {
@@ -108,14 +123,14 @@ export class Effects {
       let prior: Record<string, unknown> | undefined;
       let authorized: Awaited<ReturnType<typeof proof>> | undefined;
       const request = await buildRequest();
-      await gate.checkIn(sql, context, request, { kind: 'explain' }, { load: async (_sql, _request, snapshot) => {
+      await gate.checkIn(sql, context, request, { kind: 'explain' }, { load: (_sql, _request, snapshot) => effectPolicyProof(async () => {
         const state = await this.#state(sql, context, intent);
         prior = await this.#latest(sql, attempt);
         const expected = prior ? Number(prior.sequence) + 1 : 1;
         if (expected !== attempt.sequence || (prior && prior.status !== 'absent')) return deny('effect_reconciliation_required');
         authorized = await proof(sql, state, prior, snapshot.now);
         return approval(authorized);
-      } });
+      }) });
       if (!authorized) return deny('operation_not_authorized');
       const token: EffectFenceToken = Object.freeze({ ...authorized.lease, attemptId: attempt.deliveryAttemptId });
       await sql.query(`INSERT INTO v2.delivery_attempts
@@ -138,21 +153,16 @@ export class Effects {
       const request = await buildRequest();
       let start: { expiresAt: Date | null; head: EffectReadout['head']; reasoning: EffectFacts['reasoning'] } | undefined;
       const decision = await gate.authorizeIn(sql, context, request, { kind: 'attempt', ...claim.token }, {
-        load: async (_sql, _request, snapshot) => {
-          try {
-            const state = await this.#state(sql, context, intent);
-            const authorized = await proof(sql, state, claim.prior, snapshot.now);
-            this.#requireClaim(authorized, claim);
-            await this.#requirePending(sql, attempt, claim.token, false);
-            start = { expiresAt: authorized.expiresAt && !authorized.reasoning
-              ? new Date(authorized.expiresAt.getTime() - invokeTimeoutMs) : authorized.expiresAt,
-            head: authorized.head, reasoning: authorized.reasoning };
-            return approval(authorized);
-          } catch (error) {
-            if (error instanceof DomainDenial) throw new PolicyProofDenied(error.message);
-            throw error;
-          }
-        },
+        load: (_sql, _request, snapshot) => effectPolicyProof(async () => {
+          const state = await this.#state(sql, context, intent);
+          const authorized = await proof(sql, state, claim.prior, snapshot.now);
+          this.#requireClaim(authorized, claim);
+          await this.#requirePending(sql, attempt, claim.token, false);
+          start = { expiresAt: authorized.expiresAt && !authorized.reasoning
+            ? new Date(authorized.expiresAt.getTime() - invokeTimeoutMs) : authorized.expiresAt,
+          head: authorized.head, reasoning: authorized.reasoning };
+          return approval(authorized);
+        }),
       });
       if (!start || !decision.epoch) return deny('operation_not_authorized');
       const { expiresAt, head, reasoning } = start;
@@ -186,17 +196,28 @@ export class Effects {
     });
   }
 
+  #reconcileRequest(context: TenantContext, path: TaskPath) {
+    requireContext(context, path.scope, context.scopeEpoch);
+    return ingressRequest(this.policy, context, 'effect.reconcile', reconcileTaskResource(path), reconcileRequest.purpose);
+  }
+
+  async checkReconcile(context: TenantContext, path: TaskPath): Promise<void> {
+    await this.broker.run(context, reconcileRequest, async sql => {
+      const request = await this.#reconcileRequest(context, path);
+      await this.policy.gate.checkIn(sql, context, request, { kind: 'explain' });
+    });
+  }
+
   async reconcile(context: TenantContext, attemptInput: DeliveryAttempt,
     readback: (attempt: DeliveryAttempt) => Promise<Observation>): Promise<string> {
     const attempt = DeliveryAttemptSchema.parse(attemptInput);
-    requireContext(context, attempt.path.scope, context.scopeEpoch);
-    const reconcileRequest = { purpose: 'execution', action: 'read' } as const;
     const pending = await this.broker.run(context, reconcileRequest, async sql => {
+      const request = await this.#reconcileRequest(context, attempt.path);
+      await this.policy.gate.checkIn(sql, context, request, { kind: 'explain' });
+      // Dispatch and reconciliation serialize on the Goal row before reading the attempt.
       await lockGoal(sql, attempt.path);
       const latest = await this.#reconcilable(sql, attempt);
-      const binding = reconcileBinding(attempt, latest);
-      const request = await ingressRequest(this.policy, context, 'effect.reconcile',
-        { kind: 'task', scope: attempt.path.scope, resourceId: attempt.path.taskId }, reconcileRequest.purpose);
+      const binding = reconcileBinding(latest);
       await this.policy.gate.authorizeIn(sql, context, request, binding);
       return { binding, request };
     });
@@ -207,7 +228,7 @@ export class Effects {
       await lockGoal(sql, attempt.path);
       if (pending.binding.kind === 'attempt') await this.#lockLease(sql, attempt, pending.binding.leaseId);
       const latest = await this.#reconcilable(sql, attempt);
-      if (canonicalDigest(reconcileBinding(attempt, latest)) !== canonicalDigest(pending.binding)) {
+      if (canonicalDigest(reconcileBinding(latest)) !== canonicalDigest(pending.binding)) {
         return deny('effect_reconciliation_required');
       }
       if (latest.status === null) await this.#receipt(sql, attempt, 'dispatched', { kind: 'response_lost' }, 1);

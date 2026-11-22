@@ -46,6 +46,7 @@ import { critiqueEvidenceReader, critiqueState, PostgresCritiqueLedger } from '.
 import type { EvidenceRef } from '../../src/contracts/scope.ts';
 import type { Role } from '../../src/reasoning/routes.ts';
 import { fixtureBroker, fixtureEffectsPolicy, provision, storeEffectGrant, storeGrant } from './pg-fixture.ts';
+import { reconcileTaskResource } from '../../src/persistence/effects.ts';
 import { assertReadmePreflight, branchFact, readinessFact } from './real-node-readme.ts';
 import { approvalPath as path, dependencies, environmentId, fields, goalFor, namespace,
   ownerContext, scanHistory, seedFixture } from './temporal-fixture.ts';
@@ -145,10 +146,6 @@ async function seedEvidence(admin: ConnectionPool, content: Buffer, commit: stri
       const key = [keys[0], manifest.manifestId, manifest.manifestVersion];
       await sql.query('INSERT INTO v2.tool_manifests VALUES ($1,$2,$3,$4,$5)', [...key, canonicalDigest(manifest), manifest]);
       await sql.query('INSERT INTO v2.tool_enablement VALUES ($1,$2,$3,true)', key);
-    }
-    for (const task of planAuthority().plan.tasks) {
-      await storeEffectGrant(sql, ownerContext, caller, 'effect.reconcile',
-        { kind: 'task', scope: gogo, resourceId: task.path.taskId }, 'execution');
     }
   });
   return { scope: gogo, brain: brain.brainId, ref };
@@ -324,6 +321,7 @@ void test('G3 verified author through real providers, critique, Owner approval a
           await sql.query('INSERT INTO v2.plan_tasks VALUES ($1,$2,$3,$4)', keys.slice(0, 4));
         });
         await provision(topology.admin, async sql => {
+          await storeEffectGrant(sql, ownerContext, workerContext, 'effect.reconcile', reconcileTaskResource(run), 'execution');
           await sql.query('INSERT INTO v2.execution_bindings VALUES ($1,$2,$3,$4,$5,$6,$7)',
             [keys[0], isolation.queueId, isolation.credentialId, isolation.repositoryId, isolation.worktreeId, isolation.leaseId, isolation]);
           await sql.query('INSERT INTO v2.reasoning_requests VALUES ($1,$2,$3,$4)', [...goalKey(path), sequence, turn]);

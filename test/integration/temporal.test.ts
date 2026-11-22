@@ -1,5 +1,5 @@
 import { LegacyGoalIngressFixture as GoalIngress } from '../fixtures/legacy-ingress.ts';
-import { fixtureBroker } from './pg-fixture.ts';
+import { assertPolicyDenial, fixtureBroker } from './pg-fixture.ts';
 import { productBCliCase } from './s4a-ingress.ts';
 import { genesis } from '../../src/persistence/journal.ts';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
@@ -654,6 +654,22 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
           const effects = new Effects(broker, fixture.resolve, () => Promise.resolve({
             effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash,
           }), fixture.effectPolicy);
+          const denied = new Effects(broker, fixture.resolve, fixture.resolvePlanDigests,
+            { ...fixture.effectPolicy, grant: () => Promise.resolve(undefined) });
+          const verifyStop = st.mock.fn(() => Promise.resolve(evidence));
+          const readback = st.mock.method(store, 'readRecoveryReceipt');
+          const recoveryState = () => withConnection(admin, async sql => ({
+            ledger: (await sql.query(`SELECT body FROM v2.usage_ledger WHERE scope_id=$1 AND invocation_id=$2 ORDER BY kind`,
+              [fixture.keys[0], request.invocation.invocationId])).rows,
+            retry: (await sql.query(`SELECT body FROM v2.reasoning_turns
+              WHERE scope_id=$1 AND goal_id=$2 AND invocation_id=$3 AND stage='retryable'`,
+            [...fixture.keys, request.invocation.invocationId])).rows,
+          }));
+          const before = await recoveryState();
+          await assertPolicyDenial(admin, reconcileReasoning(denied, store, path, request, verifyStop), 'grant_invalid_or_expired');
+          assert.equal(verifyStop.mock.callCount(), 0);
+          assert.equal(readback.mock.callCount(), 0);
+          assert.deepEqual(await recoveryState(), before);
           const disposition = await reconcileReasoning(effects, store, path, request, () => Promise.resolve(evidence));
           assert.equal(disposition, afterStart ? 'quarantined' : 'absent');
           const status = await testIngress.status(fixture.ownerContext, path);
@@ -795,8 +811,8 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
           assert.equal(await workflowDispatchCheck(client)(ref, 'executing'), false);
           const effects = new Effects(broker, () => assert.fail('dispatch reached the resolver while parked'),
             () => assert.fail('dispatch reached plan authority while parked'), fixture.effectPolicy);
-          await assert.rejects(effects.dispatch(fixture.workerContext, turn.intent, turn.attempt, turn.args,
-            () => assert.fail('dispatch started an effect while parked'), { prePlan: fixture.prePlan }), /workflow_recovery_required/);
+          await assertPolicyDenial(admin, effects.dispatch(fixture.workerContext, turn.intent, turn.attempt, turn.args,
+            () => assert.fail('dispatch started an effect while parked'), { prePlan: fixture.prePlan }), 'workflow_recovery_required');
           assert.deepEqual(await noticesFor(path), []);
           const { commandRevision } = await testIngress.status(fixture.ownerContext, path);
           await assert.rejects(testIngress.submit(fixture.ownerContext, { ...fields(path, 'premature-resume', commandRevision),

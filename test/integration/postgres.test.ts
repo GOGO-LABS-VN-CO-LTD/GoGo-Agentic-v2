@@ -3,6 +3,7 @@ import { BrainQueries as PolicyBrainQueries } from '../../src/persistence/brain.
 import { Commands as PolicyCommands } from '../../src/persistence/commands.ts';
 import { OwnerReview as PolicyOwnerReview } from '../../src/planning/review-ingress.ts';
 import type { IngressPolicy } from '../../src/persistence/ingress-policy.ts';
+import { ingressRequest } from '../../src/persistence/ingress-policy.ts';
 import { mapV1Acl, rolePolicyDigest } from '../../src/contracts/policy.ts';
 import { migrateReasoningContent } from '../../src/reasoning/migrate.ts';
 import assert from 'node:assert/strict';
@@ -48,7 +49,7 @@ import type { Denial } from '../../src/persistence/journal.ts';
 import { PolicyAdmin, PolicyDenied, PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { policyPool, policyServiceCases } from './policy-services.ts';
 import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
-import { Effects } from '../../src/persistence/effects.ts';
+import { Effects, reconcileTaskResource } from '../../src/persistence/effects.ts';
 import { critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
 import { critiqueEntryKey, critiqueEvidenceReader, PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
 import type { CritiqueEntry } from '../../src/planning/critique-ledger.ts';
@@ -67,7 +68,7 @@ import { gogo, organization, personal, productB, planAuthority, planningMetadata
   effectAuthority } from '../contracts/fixtures.ts';
 import { testOutboxClaims } from './e02-claims.test.ts';
 import type { DispatchWorkerInput } from './fixtures/dispatch-worker.ts';
-import { resolveFixtureIdentity, seedFixtureIdentity, fixtureBroker, fixtureEffectsPolicy, storeEffectGrant, bootstrap, fixtureDeployment, fixturePolicyDigest, seedDeployment, CONTAINER_QUOTA, fixtureDispatchCheck, PGVECTOR_IMAGE, provision, storeGrant } from './pg-fixture.ts';
+import { assertPolicyDenial, resolveFixtureIdentity, seedFixtureIdentity, fixtureBroker, fixtureEffectsPolicy, storeEffectGrant, bootstrap, fixtureDeployment, fixturePolicyDigest, seedDeployment, CONTAINER_QUOTA, fixtureDispatchCheck, PGVECTOR_IMAGE, provision, storeGrant } from './pg-fixture.ts';
 import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
 import { address, RecordingTelegram, replaySession } from '../fixtures/telegram-review.ts';
 
@@ -1886,6 +1887,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const attempt = { version: 1 as const, path: run, logicalActionId: fixture.recordedIntent.logicalActionId,
       deliveryAttemptId: 'effect-attempt', sequence: 1, recordedAt: early };
     const intent = { ...fixture.recordedIntent, subject };
+    await provision(admin, sql => storeEffectGrant(sql, contexts.gogo, contexts.worker,
+      'effect.dispatch', intent.approvedAction.capability.resource, 'verify'));
     const executionUsage: UsageLedgerRecord = { ...usage, recordId: 'effect-reservation', invocation: {
       ...usage.invocation, invocationId: 'effect-invocation', work: { kind: 'execution', run, deliveryAttemptId: attempt.deliveryAttemptId, fixRoundId: null },
     } };
@@ -1900,7 +1903,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
         [...runKey, intent.logicalActionId, executionUsage.invocation.invocationId, intent]);
     });
     const effects = new Effects(broker, () => { throw new Error('stale lease reached external resolver'); }, resolvePlanDigests, effectPolicy);
-    await assert.rejects(effects.dispatch(contexts.worker, intent, attempt, args, () => assert.fail('stale lease reached remote dispatch')), /stale_lease_or_execution/);
+    await assert.rejects(effects.dispatch(contexts.worker, intent, attempt, args,
+      () => assert.fail('stale lease reached remote dispatch')), PolicyDenied);
+    assert.deepEqual((await dispatchPolicyRows(attempt)).map(({ outcome, code }) => ({ outcome, code })),
+      [{ outcome: 'deny', code: 'stale_lease_or_execution' }]);
     assert.equal((await broker.run(contexts.gogo, control, sql => sql.query('SELECT * FROM v2.delivery_attempts'))).rowCount, 0);
   });
 
@@ -1922,8 +1928,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await provision(dbAdmin, async sql => {
       const { resource, purpose } = intent.approvedAction.capability;
       await storeEffectGrant(sql, contexts.gogo, contexts.worker, 'effect.dispatch', resource, purpose === 'verify' ? 'verify' : 'execution');
-      await storeEffectGrant(sql, contexts.gogo, contexts.admission, 'effect.reconcile',
-        { kind: 'task', scope: run.scope, resourceId: run.taskId }, 'execution');
+      await storeEffectGrant(sql, contexts.gogo, contexts.admission, 'effect.reconcile', reconcileTaskResource(run), 'execution');
       await sql.query('INSERT INTO v2.execution_bindings VALUES ($1,$2,$3,$4,$5,$6,$7)',
         [scopeKey(gogo), binding.queueId, binding.credentialId, binding.repositoryId, binding.worktreeId, binding.leaseId, binding]);
     });
@@ -2167,8 +2172,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
         manifestDigest: sha256('moved CI head'), acceptance: [], contracts: [],
       }) } };
     }, effectPolicy);
-    await assert.rejects(effects.dispatch(contexts.worker, fixture.intent, fixture.attempt, args,
-      () => assert.fail('stale CI reached dispatch')), /stale_critique_evidence/);
+    await assertPolicyDenial(admin, effects.dispatch(contexts.worker, fixture.intent, fixture.attempt, args,
+      () => assert.fail('stale CI reached dispatch')), 'stale_critique_evidence');
     await broker.run(contexts.gogo, control, sql => sql.query(`UPDATE v2.leases SET state='released',
       body=jsonb_set(body,'{state}','"released"') WHERE (scope_id,goal_id,lease_id)=($1,$2,$3)`,
     [...goalKey, fixture.leaseId]));
@@ -2280,11 +2285,15 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const manifest = await seedDispatch('policy-wrong-manifest');
     let calls = 0;
     const invoke = () => { calls++; return Promise.resolve(remoteSuccess); };
-    await assert.rejects(effects.dispatch(contexts.worker, repo.intent, repo.attempt, args, invoke), /outside_approved_plan/);
-    await assert.rejects(effects.dispatch(contexts.worker, valid.intent, valid.attempt, { ...args, path: 'other/file' }, invoke),
-      /outside_approved_plan/);
-    assert.equal(await started(repo.attempt), undefined);
-    assert.equal(await started(valid.attempt), undefined);
+    for (const [fixture, requestedArgs] of [[repo, args], [valid, { ...args, path: 'other/file' }]] as const) {
+      const result = await effects.dispatch(contexts.worker, fixture.intent, fixture.attempt, requestedArgs, invoke)
+        .catch((error: unknown) => error);
+      assert.equal(await started(fixture.attempt), undefined);
+      assert.deepEqual((await dispatchPolicyRows(fixture.attempt)).map(({ outcome, code }) => ({ outcome, code })),
+        [{ outcome: 'deny', code: 'outside_approved_plan' }]);
+      assert.equal(calls, 0);
+      assert.ok(result instanceof PolicyDenied);
+    }
 
     const updateManifest = (value: typeof tool) => withConnection(admin, sql => sql.query(`UPDATE v2.tool_manifests
       SET digest=$4,body=$5 WHERE (scope_id,manifest_id,manifest_version)=($1,$2,$3)`,
@@ -2365,8 +2374,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await t.test('EffectAttemptIsCommittedBeforeDispatchAndLostReplyRequiresReadback', async () => {
     const fixture = await seedDispatch('remote');
     const { intent, attempt } = fixture;
-    await assert.rejects(effects.dispatch(contexts.worker, intent, attempt, { ...args, path: 'other' },
-      () => assert.fail('out-of-plan arguments reached remote')), /outside_approved_plan/);
+    await assertPolicyDenial(admin, effects.dispatch(contexts.worker, intent, attempt, { ...args, path: 'other' },
+      () => assert.fail('out-of-plan arguments reached remote')), 'outside_approved_plan');
     let invokes = 0;
     let durableAttempts: number | null | undefined;
     const result = await effects.dispatch(contexts.worker, intent, attempt, args, async () => {
@@ -2381,8 +2390,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.equal(result, 'unknown');
     assert.equal(durableAttempts, 1);
     await releaseLease(fixture);
-    await assert.rejects(effects.dispatch(contexts.worker, intent, attempt, args, () => assert.fail('redispatched')),
-      /effect_reconciliation_required/);
+    await assertPolicyDenial(admin, effects.dispatch(contexts.worker, intent, attempt, args,
+      () => assert.fail('redispatched')), 'effect_reconciliation_required');
     assert.equal(await effects.reconcile(contexts.admission, attempt, () => Promise.resolve({ kind: 'single_match', receipt: evidence })), 'confirmed');
     assert.equal(invokes, 1);
     assert.deepEqual(await receiptStatuses(attempt), ['unknown', 'confirmed']);
@@ -2583,10 +2592,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
   async function assertDispatchRequiresReconciliation({ intent, attempt }: DispatchFixture) {
     let unexpectedInvokes = 0;
     for (const retry of [attempt, { ...attempt, sequence: 2, deliveryAttemptId: attempt.deliveryAttemptId + '-retry' }]) {
-      await assert.rejects(effects.dispatch(contexts.worker, intent, retry, args, () => {
+      await assertPolicyDenial(admin, effects.dispatch(contexts.worker, intent, retry, args, () => {
         unexpectedInvokes++;
         return Promise.resolve(lostReply);
-      }), /effect_reconciliation_required/);
+      }), 'effect_reconciliation_required');
     }
     assert.equal(unexpectedInvokes, 0);
   }
@@ -2914,10 +2923,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const legacyService = await issueFixtureContext(contexts.admission, legacyAdmin);
       const upgraded = new Effects(legacyBroker, resolveEffect, resolvePlanDigests, fixtureEffectsPolicy(legacyApp, journal));
       let invokes = 0;
-      await assert.rejects(upgraded.dispatch(legacyWorker, intent, attempt, args, () => {
+      await assertPolicyDenial(legacyAdmin, upgraded.dispatch(legacyWorker, intent, attempt, args, () => {
         invokes++;
         return Promise.resolve(lostReply);
-      }), /current_owner_approval_required/);
+      }), 'current_owner_approval_required');
       assert.equal(invokes, 0);
       // Fixture-only bypass (Fable S2 F-04): the legacy database has no approval or workflow order that the guard
       // could accept, and the guard binds the superuser too. Disable it for this one UPDATE in a single transaction
@@ -2929,10 +2938,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
       }));
       await withConnection(legacyAdmin, async sql => assert.deepEqual((await sql.query(`SELECT tgenabled FROM pg_trigger
         WHERE tgname='goal_head_admission_guard'`)).rows, [{ tgenabled: 'O' }]));
-      await assert.rejects(upgraded.dispatch(legacyWorker, intent, attempt, args, () => {
+      await assertPolicyDenial(legacyAdmin, upgraded.dispatch(legacyWorker, intent, attempt, args, () => {
         invokes++;
         return Promise.resolve(lostReply);
-      }), /effect_reconciliation_required/);
+      }), 'effect_reconciliation_required');
       assert.equal(invokes, 0);
       assert.equal(await upgraded.reconcile(legacyService, attempt, () => Promise.resolve(remoteSuccess)), 'confirmed');
       assert.deepEqual((await withConnection(legacyAdmin, sql => sql.query(`SELECT operation,binding_kind,attempt_id,lease_id
@@ -3003,7 +3012,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
       assert.deepEqual(await receiptStatuses(fixture.attempt), []);
       await assertDispatchRequiresReconciliation(fixture);
       assert.equal(await effects.reconcile(contexts.admission, fixture.attempt, () => Promise.resolve(remoteSuccess)), 'confirmed');
-      assert.deepEqual(await dispatchPolicyRows(fixture.attempt), allow);
+      const receipts = await dispatchPolicyRows(fixture.attempt);
+      assert.deepEqual(receipts.filter(row => row.outcome === 'allow'), allow);
+      assert.deepEqual(receipts.filter(row => row.outcome === 'deny').map(row => row.code), ['effect_reconciliation_required']);
     });
   }
 
@@ -3033,7 +3044,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.equal(invokes, 1);
     assert.deepEqual(outcomes.filter(outcome => outcome.status === 'fulfilled'), [{ status: 'fulfilled', value: 'confirmed' }]);
     const [rejected] = outcomes.filter(outcome => outcome.status === 'rejected');
-    assert.match(String(rejected?.reason), /effect_reconciliation_required/);
+    const reason: unknown = rejected?.reason;
+    assert.ok(reason instanceof PolicyDenied);
+    await assertPolicyDenial(admin, Promise.reject(reason), 'effect_reconciliation_required');
     assert.deepEqual(await receiptStatuses(attempt), ['confirmed']);
   });
 
@@ -4155,8 +4168,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const dispatcher = new Effects(broker, async () => ({ ...await resolveEffect(), currentRepositoryRevision,
       grants: { ...grantSnapshot, grants: [...grantSnapshot.grants, f.grantFor(original, 'approve')] } }),
     resolvePlanDigests, effectPolicy, fixtureDispatchCheck(f.orderState));
-    await assert.rejects(dispatcher.dispatch(contexts.worker, refreshed.intent, refreshed.attempt, args,
-      () => assert.fail('stale base reached dispatch')), /outside_approved_plan/);
+    await assertPolicyDenial(admin, dispatcher.dispatch(contexts.worker, refreshed.intent, refreshed.attempt, args,
+      () => assert.fail('stale base reached dispatch')), 'outside_approved_plan');
     currentRepositoryRevision = moved.to;
     assert.equal(await dispatcher.dispatch(contexts.worker, refreshed.intent, refreshed.attempt, args,
       () => Promise.resolve(remoteSuccess)), 'confirmed');
@@ -4182,8 +4195,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
         source, taskIds: [old.intent.path.taskId] }, 5);
       const { apply } = await f.successor(approval.approvalId, 6, f.candidate, draft => draft, false);
       await assert.rejects(apply(), /replan_effect_reconciliation_required/);
-      await assert.rejects(oldDispatcher.dispatch(contexts.worker, old.intent, old.attempt, args,
-        () => assert.fail('fenced effect dispatched')), /current_owner_approval_required/);
+      await assertPolicyDenial(admin, oldDispatcher.dispatch(contexts.worker, old.intent, old.attempt, args,
+        () => assert.fail('fenced effect dispatched')), 'current_owner_approval_required');
       await releaseLease(old);
       assert.equal(await oldDispatcher.reconcile(contexts.admission, old.attempt, () => Promise.resolve({ kind: 'ambiguous' })), 'quarantined');
       await assert.rejects(apply(), /replan_effect_reconciliation_required/);
@@ -5210,12 +5223,14 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await t.test('I-DEP-1/I-RPL-1 a service binds its own intent and losing its tool grant before start prevents invoke', async t2 => {
     const caseAdmin = pool('test');
     const caseApp = pool('test', 'app', 2);
-    t2.after(async () => { await Promise.all([close(caseAdmin), close(caseApp)]); });
+    const caseRecoveryPool = pool('test', 'recovery');
+    const caseRecovery = new Recovery(caseRecoveryPool, journal);
+    t2.after(async () => { await Promise.all([close(caseAdmin), close(caseApp), close(caseRecoveryPool)]); });
     const scope = { ...gogo, productId: 's4b-effect-replay' };
     const caseBroker = fixtureBroker(caseApp, journal);
     const bindings = await seedReasoningScope(caseAdmin, scope, journal);
-    for (const revoke of [false, true]) {
-      const fixture = await reasoningFixture(caseAdmin, caseBroker, bindings, `s4b-live-effect-${String(revoke)}`);
+    for (const scenario of ['owner-intent', 'live', 'revoke-business', 'revoke-registry'] as const) {
+      const fixture = await reasoningFixture(caseAdmin, caseBroker, bindings, `s4b-live-effect-${scenario}`);
       const { workerContext, ownerContext, store, path, sequence, window } = fixture;
       const request = await fixture.begin();
       await openWindow(caseAdmin, scope, window);
@@ -5226,15 +5241,33 @@ void test('PostgreSQL + pgvector persistence and restore', {
         const nonce = randomUUID();
         const digest = sha256(nonce);
         assert.equal(await store.reserve(path, sequence, window, request, nonce, digest, proof), true);
+        let intent = request.intent;
+        if (scenario === 'owner-intent') {
+          const ownerGrant = direct('s4b-owner-tool', ownerContext, ownerContext, intent.approvedAction.capability);
+          await provision(caseAdmin, sql => storeGrant(sql, ownerGrant, ownerContext));
+          const { grantId, revision, revokeEpoch } = ownerGrant;
+          intent = { ...intent, subject: ownerContext.principal.subject,
+            approvedAction: { ...intent.approvedAction, grant: { grantId, revision, revokeEpoch } } };
+          const { goalId, planId, taskId, executionRunId } = intent.path;
+          // Use identical requested and stored bytes so the digest check passes before the subject check.
+          const { rowCount } = await withConnection(caseAdmin, sql => sql.query(`UPDATE v2.action_intents SET body=$7
+            WHERE (scope_id,goal_id,plan_id,task_id,run_id,action_id)=($1,$2,$3,$4,$5,$6)`,
+          [scopeKey(scope), goalId, planId, taskId, executionRunId, intent.logicalActionId, intent]));
+          assert.equal(rowCount, 1);
+        }
         const snapshot: Snapshot = { ...fixture.snapshot, reasoningTrigger: proof.trigger,
           recovery: { kind: 'Active', generation: proof.generation, parkGeneration: 0, turn: proof } };
         let committed = 0;
-        const grantId = request.intent.approvedAction.grant.grantId;
+        const registry = await ingressRequest(fixture.effectPolicy, workerContext, 'effect.preplan_read',
+          intent.approvedAction.capability.resource, 'reason');
+        const revokedGrant = scenario === 'revoke-registry' ? registry.grant ?? assert.fail('registry grant required')
+          : scenario === 'revoke-business' ? intent.approvedAction.grant : undefined;
         const replayBroker = new class extends ConnectionBroker {
           override async run<T>(context: TenantContext, active: Parameters<ConnectionBroker['run']>[1], work: (sql: Sql) => Promise<T>) {
             const result = await super.run(context, active, work);
-            if (++committed === 2 && revoke) {
-              await recovery().apply({ kind: 'revoke_grant', scope, targetId: grantId, commandId: 's4b-after-recheck' });
+            if (++committed === 2 && revokedGrant) {
+              await caseRecovery.apply({ kind: 'revoke_grant', scope, targetId: revokedGrant.grantId,
+                commandId: `s4b-after-recheck-${scenario}` });
             }
             return result;
           }
@@ -5244,26 +5277,20 @@ void test('PostgreSQL + pgvector persistence and restore', {
         }), fixture.resolvePlanDigests, fixture.effectPolicy, fixtureDispatchCheck(snapshot));
         let calls = 0;
         const invoke = () => { calls++; return Promise.resolve(remoteSuccess); };
-        if (!revoke) {
-          const ownerGrant = direct('s4b-owner-tool', ownerContext, ownerContext, request.intent.approvedAction.capability);
-          await provision(caseAdmin, sql => storeGrant(sql, ownerGrant, ownerContext));
-          const { grantId, revision, revokeEpoch } = ownerGrant;
-          const substituted = { ...request.intent, subject: ownerContext.principal.subject,
-            approvedAction: { ...request.intent.approvedAction, grant: { grantId, revision, revokeEpoch } } };
-          await assert.rejects(dispatcher.dispatch(workerContext, substituted, request.attempt, request.args, invoke, { prePlan: fixture.prePlan }), /intent_binding_mismatch/);
-          assert.equal(calls, 0);
-          assert.deepEqual(await fixture.dbState(request.attempt.deliveryAttemptId), { start: undefined, statuses: [] });
-          assert.equal(await dispatcher.dispatch(workerContext, request.intent, request.attempt, request.args, invoke, { prePlan: fixture.prePlan }), 'confirmed');
-        } else {
-          await assert.rejects(dispatcher.dispatch(workerContext, request.intent, request.attempt, request.args, invoke, { prePlan: fixture.prePlan }), PolicyDenied);
-          assert.equal(committed, 2);
-        }
-        assert.equal(calls, revoke ? 0 : 1);
-        assert.deepEqual(await fixture.dbState(request.attempt.deliveryAttemptId),
-          revoke ? { start: false, statuses: [] } : { start: true, statuses: ['confirmed'] });
+        const dispatch = dispatcher.dispatch(workerContext, intent, request.attempt, request.args, invoke, { prePlan: fixture.prePlan });
+        const live = scenario === 'live';
+        if (live) assert.equal(await dispatch, 'confirmed');
+        else await assert.rejects(dispatch, PolicyDenied);
+        if (revokedGrant) assert.equal(committed, 2);
+        assert.equal(calls, live ? 1 : 0);
+        assert.deepEqual(await fixture.dbState(request.attempt.deliveryAttemptId), {
+          start: scenario === 'owner-intent' ? undefined : live, statuses: live ? ['confirmed'] : [],
+        });
         const receipts = await withConnection(caseAdmin, sql => sql.query(`SELECT outcome,code,principal_id FROM v2.policy_decisions
           WHERE scope_id=$1 AND correlation_id=$2 AND operation='effect.preplan_read'`, [scopeKey(scope), request.attempt.deliveryAttemptId]));
-        assert.deepEqual(receipts.rows, [{ outcome: revoke ? 'deny' : 'allow', code: revoke ? 'grant_unavailable' : 'allow',
+        const codes = { 'owner-intent': 'intent_binding_mismatch', live: 'allow', 'revoke-business': 'grant_unavailable',
+          'revoke-registry': 'grant_invalid_or_expired' };
+        assert.deepEqual(receipts.rows, [{ outcome: live ? 'allow' : 'deny', code: codes[scenario],
           principal_id: workerContext.principal.subject.principalId }]);
       } finally {
         await closeWindow(caseAdmin, scope, window);

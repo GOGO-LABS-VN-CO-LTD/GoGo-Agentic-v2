@@ -30,6 +30,7 @@ import { callback, critic, decisionAuthority, effectAuthority, epoch, evidence, 
   model, organization, owner, planAuthority, planningMetadata, session, tool, worker } from '../contracts/fixtures.ts';
 import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import { fixtureDispatchCheck, fixtureEffectsPolicy, provision, resolveFixtureIdentity, seedFixtureIdentity, storeEffectGrant, storeGrant } from './pg-fixture.ts';
+import { reconcileTaskResource } from '../../src/persistence/effects.ts';
 import { environmentId, fields, goalFor } from './temporal-fixture.ts';
 
 const early = '2026-01-01T00:00:00Z';
@@ -201,7 +202,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     const verification = manifest.capability.purpose === 'verify';
     if (!verification) await storeEffectGrant(sql, ownerContext, workerContext, 'effect.preplan_read', manifest.capability.resource, 'reason');
     await storeEffectGrant(sql, ownerContext, workerContext, 'effect.dispatch', manifest.capability.resource, verification ? 'verify' : 'execution');
-    await storeEffectGrant(sql, ownerContext, workerContext, 'effect.reconcile', { scope, kind: 'task', resourceId: taskPath.taskId }, 'execution');
+    await storeEffectGrant(sql, ownerContext, workerContext, 'effect.reconcile', reconcileTaskResource(taskPath), 'execution');
   });
 
   async function bindTurn(ordinal = 0, requestDigest?: string) {

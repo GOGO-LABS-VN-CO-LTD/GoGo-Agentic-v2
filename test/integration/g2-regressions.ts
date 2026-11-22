@@ -16,7 +16,7 @@ import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { allowsWorkflowDispatch } from '../../src/temporal/workflows/protocol.ts';
 import type { Anchor, Incident, Turn } from '../../src/temporal/workflows/protocol.ts';
-import { Effects } from '../../src/persistence/effects.ts';
+import { Effects, reconcileTaskResource } from '../../src/persistence/effects.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
 import { openRouterTurn } from '../../src/reasoning/api-turn.ts';
 import { reconcileReasoning } from '../../src/reasoning/reconcile.ts';
@@ -132,6 +132,74 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     ...(turn ? { turn, retained: { sequence: turn.trigger.sequence, generation: turn.generation } } : {}),
     hold: false, notice: null,
   });
+
+  for (const scenario of ['missing-revoked', 'pending-revoked', 'missing-rollback', 'pending-rollback', 'missing-live', 'pending-live'] as const) {
+    await t.test('G4S4B-F-07 settlement and retry require a live reconcile grant: ' + scenario, async t => {
+      const fixture = await caseFixture(t, bindingsA, 's4b-' + scenario);
+      const { path, store, sequence, window, workerContext, effectPolicy } = fixture;
+      const request = await fixture.begin();
+      const anchor = fixture.anchor();
+      const turn = turnFor(anchor, 1);
+      assert.equal((await fixture.order.claim({ ...anchor, turn })).status, 'ready');
+      await openCaseWindow(t, fixture);
+      assert.equal(await store.reserve(path, sequence, window, request, randomUUID(), 'a'.repeat(64), turn), true);
+      const pending = scenario.startsWith('pending');
+      if (pending) {
+        const { attempt, invocation } = request;
+        await withConnection(admin, sql => sql.query(`INSERT INTO v2.delivery_attempts
+          (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,invocation_id,body,lease_id,lease_epoch)
+          SELECT scope_id,goal_id,plan_id,task_id,run_id,$6,$7,1,$8,$9,lease_id,epoch FROM v2.leases
+          WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)`,
+        [...fixture.keys, attempt.path.planId, attempt.path.taskId, attempt.path.executionRunId, attempt.logicalActionId,
+          attempt.deliveryAttemptId, invocation.invocationId, attempt]));
+      }
+      assert.equal(await fixture.order.holdRecovery(anchor.ref, incidentFor('readback', 2, turn)), 'held');
+      const grant = await effectPolicy.grant(workerContext, { version: 1, operation: 'effect.reconcile', purpose: 'execution',
+        resource: reconcileTaskResource(request.attempt.path), correlationId: scenario });
+      assert.ok(grant);
+      const revoke = async () => {
+        const result = await withConnection(admin, sql => sql.query(`UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch+1
+          WHERE scope_id=$1 AND grant_id=$2 AND revision=$3 AND revoke_epoch=$4`,
+        [fixture.keys[0], grant.grantId, grant.revision, grant.revokeEpoch]));
+        assert.equal(result.rowCount, 1);
+      };
+      if (scenario === 'pending-revoked') {
+        const read = store.readRecoveryReceipt.bind(store);
+        t.mock.method(store, 'readRecoveryReceipt', async (...args: Parameters<typeof read>) => {
+          const result = await read(...args);
+          await revoke();
+          return result;
+        });
+      }
+      const rollback = scenario.endsWith('rollback');
+      const failure = new Error('fixture failure after writing settlement');
+      if (rollback) {
+        const settle = store.settleAfterReadback.bind(store);
+        t.mock.method(store, 'settleAfterReadback', async (...args: Parameters<typeof settle>) => {
+          await settle(...args);
+          throw failure;
+        });
+      }
+      const effects = new Effects(broker, fixture.resolve, fixture.resolvePlanDigests, effectPolicy);
+      const recovery = reconcileReasoning(effects, store, path, request, async () => {
+        if (scenario === 'missing-revoked') await revoke();
+        return evidence;
+      });
+      const [result] = await Promise.allSettled([recovery]);
+      const live = scenario.endsWith('live');
+      const keys = [fixture.keys[0], request.invocation.invocationId];
+      await withConnection(admin, async sql => {
+        assert.deepEqual((await sql.query('SELECT kind FROM v2.usage_ledger WHERE scope_id=$1 AND invocation_id=$2 ORDER BY kind',
+          keys)).rows, live ? [{ kind: 'reservation' }, { kind: 'settlement' }] : [{ kind: 'reservation' }]);
+        assert.equal((await sql.query(`SELECT 1 FROM v2.reasoning_turns WHERE scope_id=$1 AND invocation_id=$2 AND stage='retryable'`,
+          keys)).rowCount, live ? 1 : 0);
+      });
+      assert.deepEqual((await fixture.dbState(request.attempt.deliveryAttemptId)).statuses, live && pending ? ['unknown', 'absent'] : []);
+      if (live) assert.deepEqual(result, { status: 'fulfilled', value: 'absent' });
+      else if (rollback) assert.deepEqual(result, { status: 'rejected', reason: failure });
+      else await assertPolicyDenial(admin, recovery, 'grant_invalid_or_expired');
+    });
+  }
 
   await t.test('DisposedClaimCannotDeferFinishOrStartReplacement', async t => {
     const fixture = await caseFixture(t, bindingsA, 'r48-disposed-claim');

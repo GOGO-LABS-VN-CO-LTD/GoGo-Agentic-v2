@@ -2180,8 +2180,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
   });
 
-  await t.test('F-05 dispatch rechecks configuration and budget policy after the attempt commits', async () => {
-    for (const key of ['effectiveConfigDigest', 'budgetPolicyDigest'] as const) {
+  for (const key of ['effectiveConfigDigest', 'budgetPolicyDigest'] as const) {
+    await t.test('G4S4B-F-08 post-claim denial records a single receipt for ' + key, async () => {
       const { intent, attempt } = await seedDispatch(key);
       let checks = 0;
       let invocations = 0;
@@ -2189,20 +2189,56 @@ void test('PostgreSQL + pgvector persistence and restore', {
         const current = await resolvePlanDigests(context, path);
         return ++checks === 1 ? current : { ...current, [key]: 'b'.repeat(64) };
       }, effectPolicy);
-      await assert.rejects(effects.dispatch(contexts.worker, intent, attempt, args, () => {
+      const dispatch = effects.dispatch(contexts.worker, intent, attempt, args, () => {
         invocations++;
         return Promise.resolve({ kind: 'response_lost' });
-      }), /stale_plan_binding/);
+      });
+      const [outcome] = await Promise.allSettled([dispatch]);
+      assert.deepEqual((await dispatchPolicyRows(attempt)).map(({ outcome, code }) => ({ outcome, code })),
+        [{ outcome: 'deny', code: 'stale_plan_binding' }]);
+      assert.ok(outcome.status === 'rejected' && outcome.reason instanceof PolicyDenied);
       assert.equal(checks, 2);
       assert.equal(invocations, 0);
       await broker.run(contexts.gogo, control, async sql => {
-        assert.equal((await sql.query('SELECT * FROM v2.delivery_attempts WHERE attempt_id=$1',
-          [attempt.deliveryAttemptId])).rowCount, 1);
+        assert.deepEqual((await sql.query('SELECT started_at FROM v2.delivery_attempts WHERE attempt_id=$1',
+          [attempt.deliveryAttemptId])).rows, [{ started_at: null }]);
         assert.equal((await sql.query('SELECT * FROM v2.effect_receipts WHERE attempt_id=$1',
           [attempt.deliveryAttemptId])).rowCount, 0);
       });
-    }
-  });
+    });
+  }
+
+  for (const expiring of ['registry', 'business'] as const) {
+    await t.test('G4S4B-F-09 start is fenced when workflow check outlasts the ' + expiring + ' grant', async t => {
+      const { intent, attempt } = await seedDispatch('expires-' + expiring);
+      const capability = intent.approvedAction.capability;
+      const registry = await ingressRequest(effectPolicy, contexts.worker, 'effect.dispatch', capability.resource, 'verify');
+      const target = expiring === 'registry' ? registry.grant : intent.approvedAction.grant;
+      assert.ok(target && registry.grant?.grantId !== intent.approvedAction.grant.grantId);
+      const setExpiry = (expiry: string) => withConnection(admin, sql => sql.query(`UPDATE v2.grants
+        SET expires_at=$3::text::timestamptz, body=jsonb_set(body, '{expiresAt}', to_jsonb($3::text))
+        WHERE scope_id=$1 AND grant_id=$2`, [scopeKey(gogo), target.grantId, expiry]));
+      t.after(async () => { await setExpiry(future); });
+      const expiresAt = new Date(Date.now() + 2_000).toISOString();
+      assert.equal((await setExpiry(expiresAt)).rowCount, 1);
+      const check = t.mock.fn(async (...input: Parameters<typeof checkMainDispatch>) => {
+        assert.ok(await checkMainDispatch(...input));
+        await delay(Math.max(0, Date.parse(expiresAt) - Date.now()) + 25);
+        return true;
+      });
+      const dispatcher = new Effects(broker, resolveEffect, resolvePlanDigests, effectPolicy, check);
+      const invoke = t.mock.fn(() => Promise.resolve({ kind: 'response_lost' as const }));
+      const dispatch = dispatcher.dispatch(contexts.worker, intent, attempt, args, invoke);
+      await Promise.allSettled([dispatch]);
+      assert.equal(check.mock.callCount(), 1);
+      assert.deepEqual((await withConnection(admin, sql => sql.query(
+        'SELECT started_at FROM v2.delivery_attempts WHERE attempt_id=$1', [attempt.deliveryAttemptId]))).rows,
+      [{ started_at: null }]);
+      assert.equal(invoke.mock.callCount(), 0);
+      await assertPolicyDenial(admin, dispatch, expiring === 'registry' ? 'grant_invalid_or_expired' : 'grant_unavailable');
+      assert.deepEqual((await dispatchPolicyRows(attempt)).map(row => row.outcome), ['deny']);
+    });
+  }
 
   const effects = new Effects(broker, resolveEffect, resolvePlanDigests, effectPolicy, checkMainDispatch);
   type DispatchFixture = Awaited<ReturnType<typeof seedDispatch>>;

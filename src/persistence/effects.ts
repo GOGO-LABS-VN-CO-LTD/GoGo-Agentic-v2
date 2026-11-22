@@ -9,7 +9,7 @@ import { ActionIntentSchema, AgentExecutionSchema, ApprovalSchema, DeliveryAttem
 import type { ActionIntent, DeliveryAttempt } from '../contracts/domain.ts';
 import { canonicalDigest, canonicalize } from '../contracts/digests.ts';
 import { ToolManifestSchema } from '../contracts/expansion.ts';
-import type { Resource, ToolManifest } from '../contracts/expansion.ts';
+import type { Grant, GrantRef, Resource, ToolManifest } from '../contracts/expansion.ts';
 import { deny, DomainDenial, EvidenceRefSchema, ExecutionIsolationSchema, id, sameRun } from '../contracts/scope.ts';
 import type { TaskPath } from '../contracts/scope.ts';
 import type { PolicyBinding } from '../contracts/policy.ts';
@@ -140,37 +140,43 @@ export class Effects {
       return { prior, invocation: authorized.invocation, reasoning: authorized.reasoning, token };
     });
 
-    // Preserve the live authority recheck after the attempt commits.
-    await this.broker.run(context, brokerRequest, async sql => {
+    const binding = { kind: 'attempt', ...claim.token } as const;
+    const pendingProof = async (sql: Sql, now: string) => {
       const state = await this.#state(sql, context, intent);
-      const authorized = await this.#authorize(sql, context, intent, attempt, boundArgs, state, claim.prior);
+      const authorized = await proof(sql, state, claim.prior, now);
       this.#requireClaim(authorized, claim);
       await this.#requirePending(sql, attempt, claim.token, false);
-    });
+      return authorized;
+    };
+    const checkPending = (sql: Sql, request: Awaited<ReturnType<typeof buildRequest>>) =>
+      gate.checkIn(sql, context, request, binding, {
+        load: (_sql, _request, snapshot) => effectPolicyProof(async () => approval(await pendingProof(sql, snapshot.now))),
+      });
+    await this.broker.run(context, brokerRequest, async sql => checkPending(sql, await buildRequest()));
 
     const input = structuredClone(attempt);
     const launchBy = await this.broker.run(context, brokerRequest, async sql => {
       const request = await buildRequest();
-      let start: { expiresAt: Date | null; head: EffectReadout['head']; reasoning: EffectFacts['reasoning'] } | undefined;
-      const decision = await gate.authorizeIn(sql, context, request, { kind: 'attempt', ...claim.token }, {
+      let start: Awaited<ReturnType<typeof pendingProof>> | undefined;
+      const decision = await gate.authorizeIn(sql, context, request, binding, {
         load: (_sql, _request, snapshot) => effectPolicyProof(async () => {
-          const state = await this.#state(sql, context, intent);
-          const authorized = await proof(sql, state, claim.prior, snapshot.now);
-          this.#requireClaim(authorized, claim);
-          await this.#requirePending(sql, attempt, claim.token, false);
-          start = { expiresAt: authorized.expiresAt && !authorized.reasoning
-            ? new Date(authorized.expiresAt.getTime() - invokeTimeoutMs) : authorized.expiresAt,
-          head: authorized.head, reasoning: authorized.reasoning };
-          return approval(authorized);
+          start = await pendingProof(sql, snapshot.now);
+          return approval(start);
         }),
       });
-      if (!start || !decision.epoch) return deny('operation_not_authorized');
-      const { expiresAt, head, reasoning } = start;
+      if (!start || !decision.epoch || !decision.grant) return deny('operation_not_authorized');
+      const { expiresAt, head, reasoning, businessGrant } = start;
+      const windowDeadline = expiresAt && !reasoning ? new Date(expiresAt.getTime() - invokeTimeoutMs) : expiresAt;
       const epoch = decision.epoch;
+      const registryGrant = decision.grant;
       return gate.withAuthorizedIn(sql, operation, decision, async token => {
         gate.requireAuthorizedOperation(token, operation, capability.resource, epoch);
         await this.#requireWorkflowDispatch(head, reasoning);
-        return this.#start(sql, attempt, claim.token, invokeTimeoutMs, expiresAt);
+        const deadline = await this.#start(sql, attempt, claim.token, invokeTimeoutMs, windowDeadline, operation, registryGrant, businessGrant);
+        if (deadline !== null) return deadline;
+        // A grant that expired during workflow I/O needs its denial recorded after the start transaction rolls back.
+        await checkPending(sql, request);
+        return deny('stale_lease_or_execution');
       });
     });
     let observation: DispatchObservation = { kind: 'response_lost' };
@@ -201,15 +207,17 @@ export class Effects {
     return ingressRequest(this.policy, context, 'effect.reconcile', reconcileTaskResource(path), reconcileRequest.purpose);
   }
 
-  async checkReconcile(context: TenantContext, path: TaskPath): Promise<void> {
+  async checkReconcile(context: TenantContext, path: TaskPath, work?: (sql: Sql) => Promise<void>): Promise<void> {
     await this.broker.run(context, reconcileRequest, async sql => {
       const request = await this.#reconcileRequest(context, path);
       await this.policy.gate.checkIn(sql, context, request, { kind: 'explain' });
+      await work?.(sql);
     });
   }
 
   async reconcile(context: TenantContext, attemptInput: DeliveryAttempt,
-    readback: (attempt: DeliveryAttempt) => Promise<Observation>): Promise<string> {
+    readback: (attempt: DeliveryAttempt) => Promise<Observation>,
+    commitReadback?: (sql: Sql, observation: Observation) => Promise<void>): Promise<string> {
     const attempt = DeliveryAttemptSchema.parse(attemptInput);
     const pending = await this.broker.run(context, reconcileRequest, async sql => {
       const request = await this.#reconcileRequest(context, attempt.path);
@@ -231,6 +239,7 @@ export class Effects {
       if (canonicalDigest(reconcileBinding(latest)) !== canonicalDigest(pending.binding)) {
         return deny('effect_reconciliation_required');
       }
+      await commitReadback?.(sql, observation);
       if (latest.status === null) await this.#receipt(sql, attempt, 'dispatched', { kind: 'response_lost' }, 1);
       if (latest.status === 'quarantined' && observation.kind === 'ambiguous') return 'quarantined';
       return this.#receipt(sql, attempt, latest.status === 'quarantined' ? 'quarantined' : 'unknown', observation,
@@ -271,21 +280,30 @@ export class Effects {
     }
   }
 
-  async #start(sql: Sql, attempt: DeliveryAttempt, token: EffectFenceToken, timeoutMs: number, expiresAt: Date | null) {
-    // Authorization already locked the Goal and the lease row. The UPDATE's clock check
-    // leaves a full invocation budget and the commit linearizes start against lease changes.
+  async #start(sql: Sql, attempt: DeliveryAttempt, token: EffectFenceToken, timeoutMs: number, expiresAt: Date | null,
+    operation: 'effect.dispatch' | 'effect.preplan_read', registry: GrantRef, business: Grant) {
+    // Both grant proofs use the UPDATE's statement time, after workflow I/O. Carry the
+    // earliest launch deadline through commit along with the remaining lease budget.
+    const { resource, action, purpose, capabilityId } = business.capability;
     const beforeUpdate = performance.now();
-    const result = await sql.query(`WITH instant AS (SELECT clock_timestamp() AS now)
+    const result = await sql.query(`WITH registry AS (
+        SELECT min((body->>'expiresAt')::timestamptz) AS expires_at
+        FROM v2.policy_caller_grants($1,$12,$13,$14,$15,$16,$17) HAVING count(*) > 0
+      ), instant AS (SELECT clock_timestamp() AS now,
+        LEAST(registry.expires_at, $18::timestamptz, $11::timestamptz) AS deadline FROM registry)
       UPDATE v2.delivery_attempts a SET started_at=instant.now FROM v2.leases l CROSS JOIN instant
       WHERE (a.scope_id,a.goal_id,a.plan_id,a.task_id,a.run_id,a.action_id,a.attempt_id)=($1,$2,$3,$4,$5,$6,$7)
         AND a.started_at IS NULL AND a.lease_id=$8 AND a.lease_epoch=$9
         AND (l.scope_id,l.goal_id,l.plan_id,l.task_id,l.run_id,l.lease_id,l.epoch)=($1,$2,$3,$4,$5,$8,$9)
         AND l.state='held' AND l.expires_at >= instant.now + $10::integer * interval '1 millisecond'
-        AND ($11::timestamptz IS NULL OR instant.now < $11::timestamptz)
+        AND instant.now < instant.deadline
+        AND v2.control_grant($1,$19,$20,$21,$22,$23,$15,$16,$24,$25,$26,$27,NULL,NULL,NULL)
       RETURNING (extract(epoch FROM LEAST(l.expires_at - $10::integer * interval '1 millisecond',
-        COALESCE($11::timestamptz,l.expires_at)) - instant.now) * 1000)::double precision AS remaining_ms`,
-    [...attemptKey(attempt), token.leaseId, token.leaseEpoch, timeoutMs, expiresAt]);
-    if (result.rowCount !== 1) return deny('stale_lease_or_execution');
+        instant.deadline) - instant.now) * 1000)::double precision AS remaining_ms`,
+    [...attemptKey(attempt), token.leaseId, token.leaseEpoch, timeoutMs, expiresAt, registry.grantId, registry.revision,
+      registry.revokeEpoch, resource.kind, resource.resourceId, operation, business.expiresAt, business.grantId, business.revision,
+      business.revokeEpoch, business.grantee.actorId, business.grantee.principalId, action, purpose, capabilityId, business.policyVersion]);
+    if (result.rowCount !== 1) return null;
     // Charge elapsed commit/transport time conservatively without comparing host and database clocks.
     return beforeUpdate + z.number().parse(result.rows[0]?.remaining_ms);
   }
@@ -333,7 +351,7 @@ export class Effects {
 
   async #authorize(sql: Sql, context: TenantContext, intent: ActionIntent, attempt: DeliveryAttempt,
     args: unknown, state: EffectState, prior: Record<string, unknown> | undefined,
-    policyTime?: string) {
+    policyTime: string) {
     const keys = attemptKey(attempt).slice(0, 6);
     if ((await sql.query(`SELECT 1 FROM v2.task_fences WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)`,
       keys.slice(0, 4))).rowCount) return deny('superseded_task_fenced');
@@ -409,14 +427,16 @@ export class Effects {
     if (leaseExpiry <= Date.parse(now)) return deny('stale_lease_or_execution');
     const authority = EffectAuthoritySchema.parse({
       ...facts, version: 1, currentRisk: RiskSchema.parse(facts.currentRisk),
-      grants: { ...facts.grants, now: policyTime ?? now }, live, approval, taskApproval, recordedIntent: checkedIntent, execution, lease, isolation,
+      grants: { ...facts.grants, now: policyTime }, live, approval, taskApproval, recordedIntent: checkedIntent, execution, lease, isolation,
       registeredTool, admissionOpen: state.head.admission_open, budgetReserved: true,
     });
     const refresh = state.prePlan ? undefined : await verifiedBase(sql, intent.path, intent.path.taskId);
     requireEffect(context, intent, args, authority, reasoning?.prePlan === true, refresh);
     if (!state.prePlan) await requirePlanCritique(sql, context, live.plan, review);
     const findGrant = (id: string) => authority.grants.grants.find(g => g.grantId === id);
-    await assertControlGrant(sql, findGrant(intent.approvedAction.grant.grantId));
+    const businessGrant = findGrant(intent.approvedAction.grant.grantId);
+    if (!businessGrant) return deny('grant_unavailable');
+    await assertControlGrant(sql, businessGrant);
     if (approval && !reasoning?.prePlan) await assertControlGrant(sql, findGrant(approval.authorization.grantId), approval);
     if (taskApproval && [facts.currentRisk, live.plan.risk, live.plan.tasks.find(t => t.path.taskId === intent.path.taskId)?.risk]
       .some(risk => risk === 'high' || risk === 'critical')) {
@@ -424,7 +444,7 @@ export class Effects {
     }
     const lockedLease = await this.#lockLease(sql, attempt, lease.leaseId);
     if (!await this.#leaseCurrent(sql, lockedLease, lease.epoch)) return deny('stale_lease_or_execution');
-    return { invocation: invocation.invocationId, reasoning, expiresAt: reasoning?.expiresAt ?? apiWindowExpiry,
+    return { invocation: invocation.invocationId, businessGrant, reasoning, expiresAt: reasoning?.expiresAt ?? apiWindowExpiry,
       lease: { leaseId: lease.leaseId, leaseEpoch: lease.epoch }, authority, verifiedBaseRevision: refresh };
   }
 

@@ -388,9 +388,7 @@ for (const start of ['missing', 'started'] as const) {
     const attemptStart = t.mock.method(store, 'attemptStart', () => Promise.resolve(start));
     const readback = t.mock.method(store, 'readRecoveryReceipt', () => Promise.resolve(null));
     const settle = t.mock.method(store, 'settleAfterReadback', () => Promise.resolve());
-    const mark = t.mock.method(store, 'markReconciledAbsence', () => Promise.resolve());
-    t.mock.method(store, 'verifyMissingAttempt', () => Promise.resolve());
-    t.mock.method(store, 'hasPreparation', () => Promise.resolve(true));
+    const mark = t.mock.method(store, 'markReconciledAbsence', () => Promise.resolve(true));
     const [result] = await Promise.allSettled([reconcileReasoning(effects, store, path, turn, verifyStop)]);
     for (const port of [verifyStop, attemptStart, readback, settle, mark]) assert.equal(port.mock.callCount(), 0);
     assert.deepEqual(result, { status: 'rejected', reason: denied });

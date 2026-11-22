@@ -15,29 +15,25 @@ export async function reconcileReasoning(effects: Effects, store: ReasoningStore
   const proof = EvidenceRefSchema.parse(stop);
   const start = await store.attemptStart(turn);
   const started = start === 'started';
-  const readReceipt = () => store.readRecoveryReceipt(path, turn.intent.expectedRevision, turn.invocation.invocationId);
-  // Settle before making the attempt terminal so a crash can resume with the ledger intact.
-  const settle = (observed: Awaited<ReturnType<ReasoningStore['readRecoveryReceipt']>>) =>
-    store.settleAfterReadback(path, settlement(turn.invocation, observed?.receipt ?? (!started ? {
-      raw: { source: 'unavailable', reason: 'unavailable' }, servedSource: null, served: null, providerRequestId: null,
-    } : undefined), observed?.succeeded ?? false, observed?.billedUsd));
+  let observed: Awaited<ReturnType<ReasoningStore['readRecoveryReceipt']>> = null;
+  const record = () => settlement(turn.invocation, observed?.receipt ?? (!started ? {
+    raw: { source: 'unavailable', reason: 'unavailable' }, servedSource: null, served: null, providerRequestId: null,
+  } : undefined), observed?.succeeded ?? false, observed?.billedUsd);
   if (start === 'missing') {
-    if (await readReceipt()) throw new Error('reasoning_attempt_unavailable');
-    await store.verifyMissingAttempt(path, turn);
-    if (!await store.hasPreparation(path, turn.intent.expectedRevision, turn)) return 'absent';
-    await settle(null);
-    await store.markReconciledAbsence(path, turn, proof);
+    await effects.checkReconcile(store.context, turn.attempt.path, async sql => {
+      if (await store.markReconciledAbsence(sql, path, turn, proof, true)) await store.settleAfterReadback(sql, path, record());
+    });
     return 'absent';
   }
-  const disposition = await effects.reconcile(store.context, turn.attempt, async attempt => {
-    const observed = await readReceipt();
-    await settle(observed);
+  return effects.reconcile(store.context, turn.attempt, async attempt => {
+    observed = await store.readRecoveryReceipt(path, turn.intent.expectedRevision, turn.invocation.invocationId);
     if (observed && hasTerminalReceipt(observed.receipt)) {
       return { kind: 'single_match', receipt: { evidenceId: attempt.deliveryAttemptId,
         revision: attempt.sequence, digest: observed.observationDigest } };
     }
     return started ? { kind: 'ambiguous' } : { kind: 'proven_absence', receipt: proof };
+  }, async (sql, observation) => {
+    await store.settleAfterReadback(sql, path, record());
+    if (observation.kind === 'proven_absence') await store.markReconciledAbsence(sql, path, turn, proof, false);
   });
-  if (disposition === 'absent') await store.markReconciledAbsence(path, turn, proof);
-  return disposition;
 }

@@ -22,7 +22,7 @@ const ok = (output = ''): Result => ({ code: 0, output, interrupted: false, stde
 
 type Faults = {
   create?: 'interrupted' | 'reject'; signal?: number; signalExits?: boolean; rmLost?: boolean; rmAckLost?: boolean;
-  ignoreTerm?: boolean; daemonId?: string; onInfo?: () => void; supervisorState?: string; release?: number; onRelease?: () => void;
+  ignoreTerm?: boolean; daemonId?: string; onInfo?: () => void; supervisorState?: string; release?: number; onRelease?: () => void; signalLostAndRemoved?: boolean;
 };
 function daemon(faults: Faults = {}) {
   const containers = new Map<string, Container>();
@@ -75,6 +75,11 @@ function daemon(faults: Faults = {}) {
       return Promise.resolve({ code, output: '', interrupted: false });
     }
     if (command === 'exec' && argv.includes('signal')) {
+      if (faults.signalLostAndRemoved) {
+        // The exec result is lost and the container is gone without any exit readback.
+        containers.delete(c.id);
+        return Promise.resolve({ code: null, output: '', interrupted: true });
+      }
       const code = faults.signal ?? 0;
       if ((code === 0 || faults.signalExits) && !faults.ignoreTerm) stop(c, 0);
       return Promise.resolve({ code, output: '', interrupted: false });
@@ -403,4 +408,12 @@ void test('G5S1-F-09 usage is reported for Codex and Claude, and pending with a 
   lc.running = false;
   lc.done?.({ code: null, output: '', interrupted: true });
   assert.deepEqual((await lost.lifecycle.finish(l)).usage, { status: 'pending', reason: 'lost_response' });
+});
+
+void test('G5S1 Q4 a lost signal result followed by an absent container is not proof', async t => {
+  const h = harness(t, { signalLostAndRemoved: true });
+  const process = await running(h);
+  const result = await h.lifecycle.stop(process);
+  assert.ok(result.outcome === 'stop_unconfirmed' && result.reason === 'signal_unconfirmed', JSON.stringify(result));
+  assert.equal(h.slots.read('codex')?.state, 'quarantined');
 });

@@ -3255,19 +3255,27 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
     await t2.test('R01-j a broker-authenticated non-Owner session cannot attest an Owner decision payload', async () => {
       // Trust boundary: the session binding (actor, principal, role, scope) is set by the authenticated broker before
-      // the switch to v2_provision. This proves the function rejects Owner-decision *payloads* from such a session.
-      // Out of scope: a v2_provision holder that forges the session binding itself and calls the function directly.
+      // the switch to v2_runtime_admin. This proves the function rejects Owner-decision *payloads* from such a session.
+      // Out of scope: a v2_runtime_admin holder that forges the session binding itself and calls the function directly.
       // That residual was recorded and accepted by the Owner (owner-g3-post-merge-p1.md, G3P-R01 residuals,
       // Owner decision 3); closing it needs per-principal DB credentials or signed settings, not this function.
       const { target, draft, grant, choice } = await ownerSetup('forged', ['g3p-forged']);
       // Two non-Owner principals of the same product with command privilege: a second owner of the scope who is not
       // the Goal Owner, and an employee. Each also holds its own live approval grant for this exact plan.
-      const member = (principalId: string, role: 'owner' | 'employee') => createTrustedAdapter(() => ({
-        version: 1, channel: 'api', scopeEpoch: epoch, sessionId: principalId, boundScope: gogo, authenticatedActorId: principalId,
-        selectedPrincipal: { version: 1, scope: gogo, role, subject: { actorId: principalId, principalId } },
-      } satisfies VerifiedSession))(undefined);
-      const secondOwner = member('g3p-second-owner', 'owner');
-      const employee = member('g3p-employee', 'employee');
+      const member = async (principalId: string, role: 'owner' | 'employee') => {
+        const identity = createTrustedAdapter(() => ({
+          version: 1, channel: 'api', scopeEpoch: epoch, sessionId: principalId, boundScope: gogo, authenticatedActorId: principalId,
+          selectedPrincipal: { version: 1, scope: gogo, role, subject: { actorId: principalId, principalId } },
+        } satisfies VerifiedSession))(undefined);
+        await provision(admin, async sql => {
+          await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
+            VALUES ($1,$2,$2,$3,$4,$5,$6)`, [scopeKey(gogo), principalId, role, epoch, ['command'], ['goal_read', 'command']]);
+          await seedFixtureIdentity(sql, identity);
+        });
+        return resolveFixtureIdentity(app, identity, journal);
+      };
+      const secondOwner = await member('g3p-second-owner', 'owner');
+      const employee = await member('g3p-employee', 'employee');
       const asJson = (g: typeof grant) => ({ scope: scopeKey(gogo), grantId: g.grantId, revision: g.revision, revokeEpoch: g.revokeEpoch,
         actorId: g.grantee.actorId, principalId: g.grantee.principalId, resourceKind: g.capability.resource.kind,
         resourceId: g.capability.resource.resourceId, action: g.capability.action, purpose: g.capability.purpose,
@@ -3276,16 +3284,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
         context, grant.capability);
       const grants = new Map([[secondOwner, ownGrant(secondOwner)], [employee, ownGrant(employee)]]);
       await provision(admin, async sql => {
-        for (const context of [secondOwner, employee]) {
-          await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
-            VALUES ($1,$2,$2,$3,$4,$5,$6)`, [scopeKey(gogo), context.principal.subject.principalId, context.principal.role, epoch,
-            ['command'], ['goal_read', 'command']]);
-          await storeGrant(sql, grants.get(context)!, contexts.gogo);
-        }
+        for (const held of grants.values()) await storeGrant(sql, held, contexts.gogo);
       });
       const call = (context: TenantContext, entryId: string, entry: object, ownerGrant: object | null) =>
         attestBroker.run(context, control, async sql => {
-          await sql.query('SET LOCAL ROLE v2_provision');
+          await sql.query('SET LOCAL ROLE v2_runtime_admin');
           await sql.query('SELECT v2.attest_plan_critique($1,$2,$3,$4,$5,$6,null,null,$7)', [scopeKey(gogo), target.goalId,
             draft.path.planId, planDigest(draft), entryId, entry, ownerGrant]);
         });

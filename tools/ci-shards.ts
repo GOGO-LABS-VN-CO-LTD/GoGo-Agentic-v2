@@ -38,6 +38,16 @@ export const integrationShards = [
     kind: 'launcher',
     gate: 'Supervised read-only launcher integration',
   },
+  {
+    // G5 #18 slice 1 (design Rev 2, Owner-go 2026-11-22): supervised stop on real Docker.
+    name: 'integration-g5-stop',
+    kind: 'g5',
+    gate: 'G5 stop gate',
+    script: 'test:g5-stop:it',
+    title: 'G5 supervised stop',
+    minimum: 5,
+    requiredCase: 'VerifiedStopUnder20ContendedRuns',
+  },
 ] as const;
 
 if (import.meta.main) {

@@ -1,0 +1,200 @@
+import { randomBytes } from 'node:crypto';
+import { z } from 'zod';
+import { hash, sha, target } from './contract.ts';
+import type { ChecksApi } from './app.ts';
+import { authenticCheck, decisionSchema, ledgerSchemaVersion, newerRequest } from './ledger.ts';
+import type { ApprovalPolicy, Attempt, CheckRun, Decision, Subject } from './ledger.ts';
+
+/**
+ * GitHub grants the publisher job its writer slot (including queued pushes/dispatches).
+ * The per-subject ops log orders requests and recovers writes interrupted inside that slot.
+ * A successful GET of an intent alone cannot establish visibility of its predecessors.
+ */
+const id = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+const opId = z.string().regex(/^[0-9a-f]{32}$/);
+const instant = z.iso.datetime({ offset: false, precision: 3 });
+const attempt = z.strictObject({ runId: id, attempt: id });
+const subjectFields = { repositoryId: id, target, candidateSha: sha };
+
+export const intentSchema = z.strictObject({
+  schemaVersion: z.literal(ledgerSchemaVersion), type: z.literal('intent'), opId, ...subjectFields,
+  operation: z.enum(['pending', 'publish', 'approve', 'revoke', 'reconcile', 'sweep']),
+  request: attempt.nullable(), leaseUntil: instant,
+});
+export const doneSchema = z.strictObject({
+  schemaVersion: z.literal(ledgerSchemaVersion), type: z.literal('done'), opId, ...subjectFields,
+  outcome: z.enum(['written', 'failed']), reconciled: z.array(opId).max(100), decision: decisionSchema.nullable(),
+});
+const snapshotSchema = z.strictObject({
+  schemaVersion: z.literal(ledgerSchemaVersion), type: z.literal('snapshot'), opId, ...subjectFields,
+  decision: decisionSchema,
+});
+const opSchema = z.discriminatedUnion('type', [intentSchema, doneSchema, snapshotSchema]);
+export type Intent = z.infer<typeof intentSchema>;
+export type Done = z.infer<typeof doneSchema>;
+export type Operation = Intent['operation'];
+
+export const opsName = (name: z.infer<typeof target>) => `trusted-admission-ops/${name}`;
+// Shadow recovery eligibility. The hosted job can wait through a full predecessor lease.
+export const leaseMs = 13 * 60_000;
+export const jobTimeoutMinutes = 30;
+const pollMs = 5_000;
+// Fence writes one REST timeout before lease expiry. Also leave time in the hosted job
+// for the authenticated read-back and a corrective write. Interrupted confirmation stays recoverable.
+export const raiseMarginMs = 30_000;
+const confirmationReserveMs = 2 * raiseMarginMs;
+
+export type QueueCtx = {
+  checks: ChecksApi; policy: ApprovalPolicy; subject: Subject; now: () => Date;
+  sleep: (ms: number) => Promise<void>; jobDeadline: number;
+};
+type Op = { run: CheckRun; op: z.infer<typeof opSchema> };
+
+export type History = {
+  decisions: Decision[];
+  latestRequest: Attempt | null;
+  latestExecutor: Attempt | null;
+};
+
+function sameSubject(a: Subject, b: Subject) {
+  return a.repositoryId === b.repositoryId && a.target === b.target && a.candidateSha === b.candidateSha;
+}
+
+/** Read the ops log of the pinned App, in creation order. Anything malformed or mis-bound throws. */
+export async function readOps(ctx: QueueCtx): Promise<Op[]> {
+  const name = opsName(ctx.subject.target);
+  const runs = (await ctx.checks.list(ctx.subject.candidateSha, name))
+    .filter(run => run.app?.id === ctx.policy.appId && run.name === name).sort((a, b) => a.id - b.id);
+  const seen = new Set<string>();
+  return runs.map(run => {
+    if (!authenticCheck(run, ctx.policy.appId, ctx.subject, name, ctx.checks.repoApi)) throw new Error('Ops check is bound elsewhere');
+    const op = opSchema.parse(JSON.parse(run.output.summary ?? ''));
+    const external = `${op.type}:${op.opId}`;
+    if (!sameSubject(op, ctx.subject) || run.external_id !== external ||
+        (op.type !== 'intent' && op.decision && !sameSubject(op.decision, ctx.subject)) || seen.has(external)) {
+      throw new Error('Ops entry is mis-bound or duplicated');
+    }
+    seen.add(external);
+    return { run, op };
+  });
+}
+
+export function history(ops: Op[]): History {
+  // A final decision can also appear in done (including records from the pre-snapshot format).
+  const generations = new Map<string, Decision>();
+  for (const { op } of ops) {
+    if (op.type !== 'intent' && op.decision) generations.set(JSON.stringify(op.decision), op.decision);
+  }
+  const decisions = [...generations.values()];
+  let latestRequest: Attempt | null = null;
+  let latestExecutor: Attempt | null = null;
+  for (const { op } of ops) {
+    const request = op.type === 'intent' ? op.request : op.decision?.request ?? null;
+    if (newerRequest(request, latestRequest)) latestRequest = request;
+  }
+  for (const decision of decisions) {
+    if (decision.executor && decision.request && !newerRequest(latestRequest, decision.request) &&
+        newerRequest(decision.executor, latestExecutor)) latestExecutor = decision.executor;
+  }
+  return { decisions, latestRequest, latestExecutor };
+}
+
+async function appendOp(ctx: QueueCtx, op: z.infer<typeof opSchema>): Promise<CheckRun> {
+  const name = opsName(ctx.subject.target);
+  const summary = JSON.stringify(opSchema.parse(op));
+  const created = await ctx.checks.create(ctx.subject.candidateSha, {
+    name, external_id: `${op.type}:${op.opId}`, conclusion: 'neutral', title: op.type, summary,
+  });
+  const back = await ctx.checks.get(created.id);
+  if (back.id !== created.id || !authenticCheck(back, ctx.policy.appId, ctx.subject, name, ctx.checks.repoApi) ||
+      back.external_id !== `${op.type}:${op.opId}` || back.output.summary !== summary) {
+    throw new Error('Ops read-back does not match the write');
+  }
+  return back;
+}
+
+// Archive each authenticated generation before it can be overwritten. Also captures a
+// predecessor's accepted write when it died before its own read-back.
+export async function recordDecision(ctx: QueueCtx, run: CheckRun, decision: Decision) {
+  const opId = hash(JSON.stringify([run.id, decisionSchema.parse(decision)])).slice(0, 32);
+  if ((await readOps(ctx)).some(({ op }) => op.type === 'snapshot' && op.opId === opId)) return;
+  await appendOp(ctx, { schemaVersion: ledgerSchemaVersion, type: 'snapshot', opId, ...ctx.subject, decision });
+}
+
+export type Held = { opId: string; leaseUntil: number; history: History; canonicalId?: number };
+
+/**
+ * Run `body` as the single writer for the subject. `lowerAll` is the fail-closed action used to
+ * reconcile unknown outcomes and to clean up after a failure; it must not need the lock.
+ */
+export async function withSubjectLock(
+  ctx: QueueCtx, operation: Operation, request: Attempt | null,
+  lowerAll: (reason: string, held: Held) => Promise<Decision>,
+  body: (held: Held) => Promise<Decision | null>,
+): Promise<Decision | null> {
+  const ownId = randomBytes(16).toString('hex');
+  const leaseUntil = ctx.now().getTime() + leaseMs;
+  const base = { schemaVersion: ledgerSchemaVersion, opId: ownId, ...ctx.subject } as const;
+  const own = await appendOp(ctx, { ...base, type: 'intent', operation, request,
+    leaseUntil: new Date(leaseUntil).toISOString() });
+  const giveUpAt = Math.min(leaseUntil + pollMs, ctx.jobDeadline - raiseMarginMs);
+  let ops: Op[];
+  let unknown: string[];
+  for (;;) {
+    ops = await readOps(ctx);
+    const finished = new Set<string>();
+    for (const { op } of ops) {
+      if (op.type === 'done' && (op.outcome === 'written' || op.decision?.admit === false)) {
+        finished.add(op.opId);
+        for (const reconciled of op.reconciled) finished.add(reconciled);
+      }
+    }
+    const ahead = ops.filter((entry): entry is { run: CheckRun; op: Intent } =>
+      entry.op.type === 'intent' && entry.run.id < own.id && !finished.has(entry.op.opId));
+    const now = ctx.now().getTime();
+    const visible = ops.some(({ run, op }) => run.id === own.id && op.type === 'intent' && op.opId === ownId);
+    if (visible && ahead.every(({ op }) => Date.parse(op.leaseUntil) <= now)) {
+      unknown = ahead.map(({ op }) => op.opId);
+      break;
+    }
+    if (now >= giveUpAt) {
+      // The workflow holds the GitHub writer slot. Only a confirmed denial may close a timeout.
+      const lowered = await lowerAll('writer queue timed out; lowered',
+        { opId: ownId, leaseUntil: 0, history: history(ops) });
+      await appendOp(ctx, { ...base, type: 'done', outcome: 'failed', reconciled: [], decision: lowered });
+      throw new Error('Timed out waiting for the subject writer queue');
+    }
+    const nextExpiry = Math.min(...ahead.map(({ op }) => Date.parse(op.leaseUntil)).filter(end => end > now));
+    await ctx.sleep(Math.min(pollMs, nextExpiry - now, giveUpAt - now));
+  }
+  const held: Held = { opId: ownId, leaseUntil: Math.min(leaseUntil, ctx.jobDeadline - confirmationReserveMs), history: history(ops) };
+  const finish = (outcome: Done['outcome'], decision: Decision | null) =>
+    appendOp(ctx, { ...base, type: 'done', outcome, reconciled: unknown, decision });
+  let renew = false;
+  let decision: Decision | null;
+  try {
+    if (unknown.length) {
+      decision = await lowerAll('unknown outcome of an interrupted publisher; reconciled', held);
+      renew = ctx.now().getTime() >= leaseUntil - raiseMarginMs;
+    } else {
+      decision = null;
+    }
+    if (!renew) decision = await body(held);
+  } catch (error) {
+    const lowered = await lowerAll('publisher failed; lowered', held).catch(() => null);
+    if (lowered && !(error instanceof UnknownWrite)) await finish('failed', lowered);
+    throw error;
+  }
+  // A lost read-back of done must never append a second done for the same intent.
+  await finish('written', decision);
+  if (renew) return withSubjectLock(ctx, operation, request, lowerAll, body);
+  return decision;
+}
+
+/** The holder never raises once its lease is (nearly) over; a later holder would treat it as dead. */
+export function requireLease(held: Held, now: Date): void {
+  if (now.getTime() >= held.leaseUntil - raiseMarginMs) throw new Error('Writer lease expired before raising');
+}
+
+// A transport failure may leave a request in flight even after an immediate cleanup succeeds.
+export class UnknownWrite extends Error {}

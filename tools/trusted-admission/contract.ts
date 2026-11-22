@@ -141,3 +141,25 @@ export function rosterDigest(roster: Policy['roster']): string {
   // The schema fixes property order. Roster order is part of the execution contract.
   return hash(JSON.stringify(z.array(gate).parse(roster)));
 }
+
+/** Hard reject: the target tip must carry exactly the protected policy that runs the chain. */
+export function requireProtectedPolicy(evaluation: Pick<Evaluation, 'targetDigest' | 'policyDigest'>): void {
+  if (evaluation.targetDigest !== evaluation.policyDigest) {
+    throw new Error('Admission policy differs from protected develop');
+  }
+}
+
+/**
+ * A candidate that proposes a policy change still runs the protected roster. Only the S3
+ * publisher may admit it, and only with an Owner approval bound to the exact proposed digest.
+ */
+export function policyUnchanged(evaluation: Evaluation): boolean {
+  return !evaluation.policyChanged && evaluation.proposedDigest === evaluation.policyDigest;
+}
+
+export function requireUnchangedPolicy(evaluation: Evaluation): void {
+  requireProtectedPolicy(evaluation);
+  if (!policyUnchanged(evaluation)) {
+    throw new Error('Admission policy changed; an Owner approval of the proposed digest is required');
+  }
+}

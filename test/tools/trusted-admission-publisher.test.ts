@@ -1,0 +1,962 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, verify } from 'node:crypto';
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { appJwt, installationToken, RestChecks } from '../../tools/trusted-admission/app.ts';
+import type { ChecksApi, CheckWrite } from '../../tools/trusted-admission/app.ts';
+import { hash } from '../../tools/trusted-admission/contract.ts';
+import { controllerSubject, requireProtectedPolicy, requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
+import type { Evaluation } from '../../tools/trusted-admission/contract.ts';
+import {
+  approvalPolicySchema, canonicalName, checkApproval, decide, decisionSchema, hour, ledgerName,
+} from '../../tools/trusted-admission/ledger.ts';
+import type { Approval, ApprovalPolicy, CheckRun, Decision, Receipt, Subject } from '../../tools/trusted-admission/ledger.ts';
+import {
+  append, appChecks, approvalFor, approve, ledger, loadApprovalPolicy, lower, ownerDispatch, publish, publisherDeadline, revocationFor, revoke, shouldSweep, sweep,
+} from '../../tools/trusted-admission/publisher.ts';
+import type { Ctx, Dispatch } from '../../tools/trusted-admission/publisher.ts';
+import { markPending, onExecutorCompletion, reconcile, withLock } from '../../tools/trusted-admission/publisher.ts';
+import { history, intentSchema, jobTimeoutMinutes, leaseMs, opsName, readOps, requireLease } from '../../tools/trusted-admission/queue.ts';
+
+// Offline unit tests. Every assumption about GitHub behaviour here (PATCH of a completed check,
+// app.id on read-back, filter=all listing, token scoping, dispatch actor fields) is a fake and
+// is re-proved by the S4 E2E on real GitHub.
+const appId = 5861007;
+const owner = 42;
+const repoApi = 'https://api.github.com/repos/example/repository';
+const candidate = 'c'.repeat(40);
+const policySha = 'a'.repeat(40);
+const d = (seed: string) => hash(seed);
+const t0 = new Date('2026-11-22T00:00:00.000Z');
+const at = (hours: number) => new Date(t0.getTime() + hours * hour);
+const subject: Subject = { repositoryId: 819, target: 'develop', candidateSha: candidate };
+const policy: ApprovalPolicy = {
+  version: 1, appId, ownerIds: [owner], approverEpoch: 1, maxTtlHours: 168, invalidateMarginMinutes: 120,
+};
+const evaluation = (changed: boolean): Evaluation => ({
+  target: 'develop', baseSha: policySha, mergeBaseSha: policySha, candidateSha: candidate, policySha,
+  policyVersion: 1, policyDigest: d('active'), targetDigest: d('active'),
+  proposedDigest: changed ? d('proposed') : d('active'), policyChanged: changed, scope: 'full', rosterDigest: d('roster'),
+});
+const receipt = (changed = true, overrides: Partial<Evaluation> = {}): Receipt => ({
+  binding: { ...evaluation(changed), ...overrides, repositoryId: 819, pullRequest: 7 },
+  controllerArtifact: { runId: 800, attempt: 1 },
+  executorArtifact: { runId: 900, attempt: 1 },
+  verifiedJobs: [1, 2, 3, 4, 5, 6].map(jobId => ({ jobId })),
+});
+const approval = (overrides: Partial<Approval> = {}): Approval => ({
+  schemaVersion: 1, type: 'approval', approvalId: 'f'.repeat(32), ...subject, kind: 'ci-policy', scope: 'full',
+  policySha, policyVersion: 1, policyDigest: d('active'), proposedDigest: d('proposed'), approvalPolicyVersion: 1,
+  approverEpoch: 1, approverId: owner, reviewRef: 'https://github.com/example/repository/pull/7', reviewedSha: candidate,
+  issuedAt: t0.toISOString(), expiresAt: at(24).toISOString(), supersedes: null, ...overrides,
+});
+
+class FakeChecks implements ChecksApi {
+  readonly repoApi = repoApi;
+  runs: (CheckRun & { headSha: string })[] = [];
+  writes = 0;
+  afterWrite: ((run: CheckRun) => void) | undefined;
+  corruptReadBack = false;
+  staleReadBack: string | undefined;
+  failReadBack = 0;
+  beforeList: ((name: string) => void) | undefined;
+  canonicalWrites = 0;
+  writeLog: string[] = [];
+  private next = 1000;
+
+  insert(sha: string, body: CheckWrite, app = appId): CheckRun {
+    const run = {
+      id: this.next++, name: body.name, head_sha: sha, headSha: sha, external_id: body.external_id, status: 'completed',
+      conclusion: body.conclusion, url: `${repoApi}/check-runs/${this.next}`, app: { id: app },
+      output: { title: body.title, summary: body.summary },
+    };
+    run.url = `${repoApi}/check-runs/${run.id}`;
+    this.runs.push(run);
+    return structuredClone(run);
+  }
+
+  list(sha: string, name: string): Promise<CheckRun[]> {
+    // Real listing is filtered by app_id; forged runs are still returned here to prove the
+    // reader filters by app.id itself.
+    this.beforeList?.(name);
+    return Promise.resolve(this.runs.filter(run => run.headSha === sha && run.name === name).map(run => structuredClone(run)));
+  }
+
+  get(id: number): Promise<CheckRun> {
+    const run = this.runs.find(entry => entry.id === id);
+    if (!run) return Promise.reject(new Error('404'));
+    const copy = structuredClone(run);
+    const canonical = copy.name === canonicalName('develop');
+    if (canonical && this.corruptReadBack) copy.conclusion = copy.conclusion === 'success' ? 'failure' : 'success';
+    if (canonical && this.staleReadBack !== undefined) copy.output.summary = this.staleReadBack;
+    if (canonical && this.failReadBack > 0) {
+      this.failReadBack--;
+      return Promise.reject(new Error('read-back timed out'));
+    }
+    return Promise.resolve(copy);
+  }
+
+  create(sha: string, body: CheckWrite): Promise<CheckRun> {
+    this.writes++;
+    if (body.name === canonicalName('develop')) {
+      this.canonicalWrites++;
+      this.writeLog.push(body.conclusion);
+    }
+    const run = this.insert(sha, body);
+    this.afterWrite?.(run);
+    return Promise.resolve(run);
+  }
+
+  update(id: number, body: CheckWrite): Promise<CheckRun> {
+    this.writes++;
+    if (body.name === canonicalName('develop') && body.external_id === 'canonical') {
+      this.canonicalWrites++;
+      this.writeLog.push(body.conclusion);
+    }
+    const run = this.runs.find(entry => entry.id === id);
+    if (!run) return Promise.reject(new Error('404'));
+    Object.assign(run, { name: body.name, external_id: body.external_id, conclusion: body.conclusion,
+      output: { title: body.title, summary: body.summary } });
+    this.afterWrite?.(run);
+    return Promise.resolve(structuredClone(run));
+  }
+
+  canonical() {
+    return this.runs.filter(run => run.name === canonicalName('develop') && run.app?.id === appId);
+  }
+}
+
+function setup(now = t0, overrides: Partial<ApprovalPolicy> = {}) {
+  const checks = new FakeChecks();
+  const clock = { now };
+  const moved = { value: false };
+  const ctx: Ctx = {
+    checks, policy: { ...policy, ...overrides }, subject, jobDeadline: Infinity, now: () => clock.now,
+    sleep: ms => {
+      clock.now = new Date(clock.now.getTime() + ms);
+      return Promise.resolve();
+    },
+    fresh: () => moved.value ? Promise.reject(new Error('develop moved')) : Promise.resolve(),
+  };
+  return { checks, clock, ctx, moved };
+}
+
+function pub(ctx: Ctx, r: Receipt | null, denial?: string) {
+  return withLock(ctx, 'publish', r?.controllerArtifact ?? null, held => publish(ctx, held, r, denial)) as Promise<Decision>;
+}
+
+function decisionOf(run: CheckRun | undefined): Decision {
+  return decisionSchema.parse(JSON.parse(run?.output.summary ?? ''));
+}
+
+void test('S3 approval policy pins App 5861007, caps TTL at 7 days and keeps Owner IDs unset until provisioned', () => {
+  const pinned = loadApprovalPolicy();
+  assert.equal(pinned.appId, appId);
+  assert.equal(pinned.maxTtlHours, 168);
+  assert.equal(pinned.ownerIds, null);
+  assert.throws(() => approvalPolicySchema.parse({ ...pinned, maxTtlHours: 169 }));
+  assert.throws(() => ownerDispatch(dispatch(), pinned), /Owner IDs are not pinned/);
+});
+
+void test('S3 A1 accepts only an approval bound to exact SHA, scope, policy, identity and live window', () => {
+  const entries = [approval()];
+  const ok = (a: Approval, now = t0, p = policy) => checkApproval(a, [a], evaluation(true), p, subject, 'ci-policy', now);
+  assert.equal(ok(approval()).valid, true);
+  const cases: [string, Approval, Date?, ApprovalPolicy?][] = [
+    ['wrong SHA', approval({ candidateSha: 'e'.repeat(40), reviewedSha: 'e'.repeat(40) })],
+    ['review SHA differs', approval({ reviewedSha: 'e'.repeat(40) })],
+    ['wrong approval kind', approval({ kind: 'brain-real' })],
+    ['wrong scope', approval({ scope: 'v2' })],
+    ['active policy changed', approval({ policyDigest: d('old') })],
+    ['active policy changed', approval({ policyVersion: 2 })],
+    ['active policy changed', approval({ policySha: 'b'.repeat(40) })],
+    ['proposed policy differs', approval({ proposedDigest: d('other') })],
+    ['approval policy version changed', approval({ approvalPolicyVersion: 2 })],
+    ['approver epoch changed', approval(), t0, { ...policy, approverEpoch: 2 }],
+    ['approver is not an Owner', approval({ approverId: 43 })],
+    ['TTL exceeds the limit', approval({ expiresAt: new Date(t0.getTime() + 168 * hour + 1).toISOString() })],
+    ['TTL exceeds the limit', approval({ expiresAt: t0.toISOString() })],
+    ['approval issued in the future', approval(), at(-1)],
+    ['approval expired', approval(), at(24)],
+  ];
+  for (const [reason, candidateApproval, now, p] of cases) {
+    assert.deepEqual(ok(candidateApproval, now, p), { valid: false, reason }, reason);
+  }
+  assert.equal(ok(approval({ expiresAt: at(168).toISOString() }), at(167)).valid, true, 'exactly 7 days is allowed');
+  assert.equal(ok(approval(), new Date(at(24).getTime() - 1)).valid, true, 'live one millisecond before expiry');
+  const revoked = [...entries, revocationFor('f'.repeat(32), subject, owner, t0)];
+  assert.deepEqual(checkApproval(approval(), revoked, evaluation(true), policy, subject, 'ci-policy', t0),
+    { valid: false, reason: 'approval revoked' });
+});
+
+void test('S3 policy-changed receipt is denied without a valid Owner approval; unchanged policy needs none', () => {
+  assert.equal(decide(receipt(false), [], policy, subject, t0).admit, true);
+  const denied = decide(receipt(true), [], policy, subject, t0);
+  assert.equal(denied.admit, false);
+  assert.equal(denied.reason, 'policy change: no Owner approval');
+  assert.deepEqual(denied.executor, { runId: 900, attempt: 1 }, 'kept so a later approval can re-verify');
+  const admitted = decide(receipt(true), [approval()], policy, subject, t0);
+  assert.equal(admitted.admit, true);
+  assert.equal(admitted.invalidateBy, new Date(at(24).getTime() - 120 * 60_000).toISOString());
+  assert.equal(decide(receipt(true, { targetDigest: d('x') }), [approval()], policy, subject, t0).admit, false);
+  assert.equal(decide(receipt(true, { candidateSha: 'e'.repeat(40) }), [approval()], policy, subject, t0).reason,
+    'receipt is bound to another subject');
+  assert.equal(decide(null, [approval()], policy, subject, t0).admit, false);
+});
+
+void test('S3 the chain carries a policy-changed candidate but never a target that differs from protected policy', () => {
+  assert.doesNotThrow(() => requireProtectedPolicy(evaluation(true)));
+  assert.throws(() => requireUnchangedPolicy(evaluation(true)), /Owner approval of the proposed digest/);
+  assert.throws(() => requireProtectedPolicy({ ...evaluation(true), targetDigest: d('foreign') }), /differs from protected/);
+});
+
+void test('S3 publishes the canonical check with authenticated read-back and an idempotent retry', async () => {
+  const { checks, ctx } = setup();
+  await append(ctx, approval());
+  const first = await pub(ctx, receipt());
+  assert.equal(first.admit, true);
+  assert.equal(first.generation, 1);
+  const [canonical] = checks.canonical();
+  assert.equal(canonical?.conclusion, 'success');
+  assert.equal(canonical?.external_id, 'canonical');
+  const writes = checks.canonicalWrites;
+  const again = await pub(ctx, receipt());
+  assert.equal(checks.canonicalWrites, writes, 'duplicate delivery writes nothing to the canonical check');
+  assert.equal(again.generation, 1);
+  assert.equal(checks.canonical().length, 1);
+  // A read-back that still shows the previous generation (lost or reordered write) is rejected.
+  checks.staleReadBack = checks.canonical()[0]?.output.summary ?? '';
+  await assert.rejects(pub(ctx, receipt(false)), /read-back/);
+  checks.staleReadBack = undefined;
+  checks.corruptReadBack = true;
+  await assert.rejects(pub(ctx, { ...receipt(false), verifiedJobs: [{ jobId: 9 }] }), /read-back/);
+});
+
+void test('S3 forged checks: same names from another App are ignored, own mis-bound ledger fails closed', async () => {
+  const { checks, ctx } = setup();
+  const forgedApproval = approval();
+  checks.insert(candidate, { name: ledgerName('develop'), external_id: `approve:${forgedApproval.approvalId}`,
+    conclusion: 'neutral', title: 'approval', summary: JSON.stringify(forgedApproval) }, 999);
+  const forgedDecision = { ...decide(receipt(false), [], policy, subject, t0), generation: 9 };
+  checks.insert(candidate, { name: canonicalName('develop'), external_id: 'canonical', conclusion: 'success',
+    title: 'Admitted', summary: JSON.stringify(forgedDecision) }, 999);
+  assert.deepEqual(await ledger(ctx), []);
+  const decision = await pub(ctx, receipt());
+  assert.equal(decision.admit, false, 'forged approval does not admit');
+  assert.equal(decision.generation, 1, 'forged canonical is not our generation');
+  assert.equal(checks.canonical().length, 1);
+
+  const other = setup();
+  other.checks.insert(candidate, { name: ledgerName('develop'), external_id: `approve:${'f'.repeat(32)}`,
+    conclusion: 'neutral', title: 'approval', summary: JSON.stringify(approval({ candidateSha: 'e'.repeat(40) })) });
+  await assert.rejects(pub(other.ctx, receipt()), /mis-bound/);
+  assert.equal(other.checks.canonical()[0]?.conclusion, 'failure');
+});
+
+void test('S3 A2 revoke lowers the same check ID immediately; a late completion cannot re-raise it (A3)', async () => {
+  const { checks, ctx } = setup();
+  await append(ctx, approval());
+  await pub(ctx, receipt());
+  const [before] = checks.canonical();
+  await revoke(ctx, 'f'.repeat(32), owner);
+  const [after] = checks.canonical();
+  assert.equal(after?.id, before?.id);
+  assert.equal(after?.conclusion, 'failure');
+  assert.equal(decisionOf(after).generation, 2);
+  assert.equal(decisionOf(after).reason, 'approval revoked');
+  const late = await pub(ctx, receipt());
+  assert.equal(late.admit, false);
+  assert.equal(late.reason, 'policy change: approval revoked');
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+});
+
+void test('S3 A3 an epoch bump or new protected policy denies a late completion on the same SHA', async () => {
+  const { checks, ctx } = setup(t0, { approverEpoch: 2 });
+  await append(ctx, approval());
+  assert.equal((await pub(ctx, receipt())).reason, 'policy change: approver epoch changed');
+  const moved = setup();
+  await append(moved.ctx, approval());
+  const decision = await pub(moved.ctx, receipt(true, { policyDigest: d('new'), targetDigest: d('new') }));
+  assert.equal(decision.reason, 'policy change: active policy changed');
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+});
+
+void test('S3 a revoke that lands while success is being written lowers it again (deny wins)', async () => {
+  const { checks, ctx } = setup();
+  await append(ctx, approval());
+  checks.afterWrite = run => {
+    if (run.name !== canonicalName('develop') || run.conclusion !== 'success') return;
+    checks.afterWrite = undefined;
+    const tomb = revocationFor('f'.repeat(32), subject, owner, t0);
+    checks.insert(candidate, { name: ledgerName('develop'), external_id: `revoke:${tomb.approvalId}`,
+      conclusion: 'neutral', title: 'revoke', summary: JSON.stringify(tomb) });
+  };
+  await assert.rejects(pub(ctx, receipt()), /moved during publish/);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+  assert.match(decisionOf(checks.canonical()[0]).reason, /approval revoked/);
+});
+
+void test('S3 two canonical checks or a malformed one are lowered and need reconciliation', async () => {
+  const { checks, ctx } = setup();
+  const body = (generation: number) => ({ name: canonicalName('develop'), external_id: 'canonical', conclusion: 'success',
+    title: 'Admitted', summary: JSON.stringify({ ...decide(receipt(false), [], policy, subject, t0), generation }) }) as const;
+  checks.insert(candidate, body(1));
+  checks.insert(candidate, body(1));
+  await assert.rejects(pub(ctx, receipt(false)), /Ambiguous/);
+  assert.deepEqual(checks.canonical().map(run => run.conclusion), ['failure', 'failure']);
+  const malformed = setup();
+  malformed.checks.insert(candidate, { ...body(1), summary: '{"admit":true}' });
+  await assert.rejects(pub(malformed.ctx, receipt(false)), /Ambiguous/);
+  assert.equal(malformed.checks.canonical()[0]?.conclusion, 'failure');
+});
+
+void test('S3 expiry and policy invalidator lowers before the deadline and keeps live decisions', async () => {
+  const { checks, clock, ctx } = setup();
+  assert.equal(await sweep(ctx, d('active')), 'absent');
+  await append(ctx, approval());
+  await pub(ctx, receipt());
+  clock.now = at(21.9);
+  assert.equal(await sweep(ctx, d('active')), 'kept');
+  assert.equal(await sweep({ ...ctx, policy: { ...policy, version: 2 } }, d('active')), 'lowered',
+    'producer and consumer must use the same approval policy version');
+  assert.equal(decisionOf(checks.canonical()[0]).reason, 'approval policy version changed');
+  await pub(ctx, receipt());
+  assert.equal(checks.canonical()[0]?.conclusion, 'success');
+  assert.equal(await sweep(ctx, d('new protected policy')), 'lowered');
+  const fresh = setup();
+  await append(fresh.ctx, approval());
+  await pub(fresh.ctx, receipt());
+  fresh.clock.now = at(22); // 24 h expiry minus the 120 min margin
+  assert.equal(await sweep(fresh.ctx, d('active')), 'lowered');
+  assert.equal(fresh.checks.canonical()[0]?.conclusion, 'failure');
+  assert.equal(await sweep(fresh.ctx, d('active')), 'kept', 'already denied');
+  const plain = setup();
+  await pub(plain.ctx, receipt(false));
+  plain.clock.now = at(1000);
+  assert.equal(await sweep(plain.ctx, d('active')), 'kept', 'unchanged policy has no deadline');
+  assert.equal(await sweep({ ...plain.ctx, policy: { ...policy, version: 2 } }, d('active')), 'lowered',
+    'a decision produced under another approval policy version is not consumed');
+  assert.equal(decisionOf(plain.checks.canonical()[0]).reason, 'approval policy version changed');
+  assert.equal(checks.canonical().length, 1);
+});
+
+void test('S3 ledger append is idempotent by external ID and rejects conflicting content', async () => {
+  const { checks, ctx } = setup();
+  await append(ctx, approval());
+  await append(ctx, approval());
+  assert.equal(checks.runs.filter(run => run.name === ledgerName('develop')).length, 1);
+  await assert.rejects(append(ctx, approval({ scope: 'v2' })), /different content/);
+  await assert.rejects(append(ctx, approval({ candidateSha: 'e'.repeat(40) })), /another subject/);
+  await lower(ctx, 'test');
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+});
+
+function dispatch(overrides: Partial<Dispatch> = {}): Dispatch {
+  return { runId: 5, runAttempt: 1, eventName: 'workflow_dispatch', actorId: owner, actor: 'owner',
+    triggeringActor: 'owner', senderId: owner, ...overrides };
+}
+
+void test('S3 only an Owner in a first-attempt dispatch writes the ledger; approval binds computed facts', () => {
+  assert.equal(ownerDispatch(dispatch(), policy), owner);
+  for (const forged of [
+    { actorId: 43, senderId: 43 }, { runAttempt: 2 }, { senderId: 43 }, { triggeringActor: 'agent' },
+    { eventName: 'workflow_run' },
+  ]) {
+    assert.throws(() => ownerDispatch(dispatch(forged), policy), /Only an Owner/);
+  }
+  const inputs = { pull_request: '7', candidate_sha: candidate, scope: 'full', proposed_digest: d('proposed'),
+    review_ref: 'https://github.com/example/repository/pull/7', ttl_hours: '24' } as const;
+  const made = approvalFor(evaluation(true), inputs, policy, subject, owner, dispatch(), t0, null);
+  assert.equal(made.expiresAt, at(24).toISOString());
+  assert.equal(made.approvalId, approvalFor(evaluation(true), inputs, policy, subject, owner, dispatch(), at(1), null).approvalId);
+  assert.equal(checkApproval(made, [made], evaluation(true), policy, subject, 'ci-policy', t0).valid, true);
+  assert.throws(() => approvalFor(evaluation(true), { ...inputs, candidate_sha: 'e'.repeat(40) }, policy, subject, owner,
+    dispatch(), t0, null), /SHA/);
+  assert.throws(() => approvalFor(evaluation(true), { ...inputs, scope: 'v2' }, policy, subject, owner, dispatch(), t0, null), /scope/);
+  assert.throws(() => approvalFor(evaluation(true), { ...inputs, proposed_digest: d('x') }, policy, subject, owner,
+    dispatch(), t0, null), /digest/);
+  assert.throws(() => approvalFor(evaluation(true), { ...inputs, ttl_hours: '169' }, policy, subject, owner,
+    dispatch(), t0, null), /TTL/);
+});
+
+void test('S3 App JWT is RS256 from a throwaway key and the installation token is scoped to checks:write', async () => {
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  const jwt = appJwt(appId, pem, t0);
+  const [header, payload, signature] = jwt.split('.') as [string, string, string];
+  assert.ok(verify('RSA-SHA256', Buffer.from(`${header}.${payload}`), publicKey, Buffer.from(signature, 'base64url')));
+  const claims = JSON.parse(Buffer.from(payload, 'base64url').toString()) as { iss: string; iat: number; exp: number };
+  assert.equal(claims.iss, String(appId));
+  assert.ok(claims.exp - claims.iat <= 600);
+
+  const calls: { url: string; body: unknown }[] = [];
+  const respond = (granted: unknown, installationApp = appId): typeof fetch => (input, init) => {
+    const url = input instanceof Request ? input.url : input.toString();
+    calls.push({ url, body: typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : undefined });
+    const body = url.endsWith('/installation') ? { id: 184311075, app_id: installationApp } : granted;
+    return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+  };
+  const good = { token: 'ghs_throwaway', permissions: { checks: 'write', metadata: 'read' }, repositories: [{ id: 819 }] };
+  assert.equal(await installationToken(respond(good), appId, pem, 'example/repository', 819, t0), 'ghs_throwaway');
+  assert.deepEqual(calls[1], { url: 'https://api.github.com/app/installations/184311075/access_tokens',
+    body: { repository_ids: [819], permissions: { checks: 'write' } } });
+  await assert.rejects(installationToken(respond(good, 1), appId, pem, 'example/repository', 819, t0));
+  await assert.rejects(installationToken(respond({ ...good, permissions: { checks: 'write', contents: 'write' } }),
+    appId, pem, 'example/repository', 819, t0));
+  await assert.rejects(installationToken(respond({ ...good, repositories: [{ id: 1 }] }),
+    appId, pem, 'example/repository', 819, t0));
+  const { privateKey: ec } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  assert.throws(() => appJwt(appId, ec.export({ type: 'pkcs8', format: 'pem' }).toString(), t0), /RSA/);
+});
+
+void test('S3 REST listing pins app_id and filter=all, fails closed on short pages, and refuses writes without a key', async () => {
+  const urls: string[] = [];
+  const page = (total: number, count: number): typeof fetch => input => {
+    urls.push(input instanceof Request ? input.url : input.toString());
+    return Promise.resolve(new Response(JSON.stringify({ total_count: total, check_runs: Array.from({ length: count }, (_, i) => ({
+      id: i + 1, name: 'trusted-admission/develop', head_sha: candidate, external_id: 'canonical', status: 'completed',
+      conclusion: 'failure', url: `${repoApi}/check-runs/${i + 1}`, app: { id: appId }, output: { title: null, summary: null },
+    })) }), { status: 200 }));
+  };
+  assert.equal((await new RestChecks(page(2, 2), 'example/repository', appId, 'read', null).list(candidate, 'x')).length, 2);
+  const query = new URL(urls[0] ?? '').searchParams;
+  assert.equal(query.get('filter'), 'all');
+  assert.equal(query.get('app_id'), String(appId));
+  await assert.rejects(new RestChecks(page(3, 2), 'example/repository', appId, 'read', null).list(candidate, 'x'),
+    /pagination/);
+  const readOnly = new RestChecks(page(0, 0), 'example/repository', appId, 'read', null);
+  await assert.rejects(readOnly.create(candidate, { name: 'x', external_id: 'x', conclusion: 'failure', title: 'x',
+    summary: 'x' }), /not provisioned/);
+  await assert.rejects(appChecks({ GH_TOKEN: 'read', ADMISSION_APP_ID: '1' }, 'pem', policy,
+    'example/repository', 819), /differs from the pinned App/);
+});
+
+void test('S3 only the publisher workflow can reach the App key, from a protected develop checkout', () => {
+  const directory = new URL('../../.github/workflows/', import.meta.url);
+  const files = readdirSync(directory).filter(file => /\.ya?ml$/.test(file));
+  for (const file of files) {
+    const text = readFileSync(new URL(file, directory), 'utf8');
+    if (file === 'trusted-admission-publish.yml') continue;
+    assert.doesNotMatch(text, /ADMISSION_APP_PRIVATE_KEY|environment:\s*trusted-admission/, file);
+  }
+  const text = readFileSync(new URL('trusted-admission-publish.yml', directory), 'utf8');
+  const triggers = text.split('\npermissions:\n')[0] ?? '';
+  // No schedule (Owner decides cadence, Q6); invalidation is event-driven on develop pushes.
+  assert.deepEqual(triggers.match(/^  [a-z_]+:/gm), ['  workflow_run:', '  push:', '  workflow_dispatch:']);
+  assert.match(triggers, /\n  push:\n    branches: \[develop\]\n/);
+  assert.match(triggers, /workflows: \[Trusted admission request, Trusted admission executor\]/);
+  assert.doesNotMatch(triggers, /tags:|branches-ignore|paths/);
+  assert.match(text, /\npermissions:\n  contents: read\n  actions: read\n  checks: read\n  pull-requests: read\njobs:/);
+  assert.doesNotMatch(text, /:\s+write\b|actions\/cache|\bcache:/);
+  assert.deepEqual(text.match(/^ +ref:.*$/gm), ['          ref: ${{ github.workflow_sha }}']);
+  assert.match(text, /if: github\.ref == 'refs\/heads\/develop'/);
+  assert.equal((text.match(/environment: trusted-admission/g) ?? []).length, 1);
+  for (const action of [...text.matchAll(/^\s+- uses: (\S+)$/gm)].map(match => match[1])) {
+    assert.match(action ?? '', /^actions\/(?:checkout|setup-node)@[0-9a-f]{40}$/);
+  }
+  assert.equal((text.match(/persist-credentials: false/g) ?? []).length, 1);
+  // The key appears once, as step env of the final publish step, never in npm ci or a run line.
+  assert.equal((text.match(/secrets\./g) ?? []).length, 1);
+  const steps = text.split(/\n      - /);
+  const keyed = steps.filter(step => step.includes('ADMISSION_APP_PRIVATE_KEY'));
+  assert.equal(keyed.length, 1);
+  assert.equal(keyed[0], steps.at(-1));
+  assert.match(keyed[0] ?? '', /run: node tools\/trusted-admission\/publish\.ts\n$/);
+  assert.doesNotMatch(text.split('\n').filter(line => /^\s+run:/.test(line)).join('\n'), /\$\{\{/);
+});
+
+void test('S3 executor completion: only verification failures become denials, publish failures propagate', async () => {
+  const settled: [string, Receipt | null, string | undefined][] = [];
+  const settle = (sha: string, r: Receipt | null, denial?: string) => {
+    settled.push([sha, r, denial]);
+    return Promise.resolve();
+  };
+  const fail = () => Promise.reject(new Error('unverifiable'));
+  assert.equal(await onExecutorCompletion(fail, () => Promise.resolve(null), settle), 'nothing');
+  assert.deepEqual(settled, []);
+  assert.equal(await onExecutorCompletion(fail, () => Promise.resolve(subject), settle), 'denied');
+  assert.deepEqual(settled, [[candidate, null, 'receipt verification failed']]);
+  assert.equal(await onExecutorCompletion(() => Promise.resolve(receipt()), () => Promise.resolve(null), settle), 'settled');
+  let subjectRead = false;
+  await assert.rejects(onExecutorCompletion(() => Promise.resolve(receipt()), () => {
+    subjectRead = true;
+    return Promise.resolve(subject);
+  }, () => Promise.reject(new Error('Canonical check read-back does not match the write'))), /read-back/);
+  assert.equal(subjectRead, false, 'a publish failure is not re-labelled as a verification failure');
+});
+
+void test('S3 the App key never reaches Git or unzip child processes of the publisher', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'admission-env-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dump = join(dir, 'env.txt');
+  // A fake git records its environment and prints an empty tree.
+  writeFileSync(join(dir, 'git'), `#!/bin/sh\nenv >> '${dump}'\n`);
+  chmodSync(join(dir, 'git'), 0o755);
+  const root = new URL('../../', import.meta.url).pathname;
+  const script = (takeFirst: boolean) => [
+    `const entry = await import(${JSON.stringify(join(root, 'tools/trusted-admission/publish.ts'))});`,
+    takeFirst ? 'const key = entry.takeAppKey();' : '',
+    `const { policyDigestAt } = await import(${JSON.stringify(join(root, 'tools/trusted-admission/inspect.ts'))});`,
+    `policyDigestAt(${JSON.stringify(dir)}, '${'a'.repeat(40)}');`,
+    takeFirst ? "if (key !== 'throwaway-sentinel' || process.env.ADMISSION_APP_PRIVATE_KEY) process.exit(3);" : '',
+  ].join('\n');
+  const runWith = (takeFirst: boolean) => {
+    writeFileSync(dump, '');
+    const result = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script(takeFirst)], {
+      cwd: root, encoding: 'utf8',
+      env: { PATH: `${dir}:${process.env.PATH ?? ''}`, ADMISSION_APP_PRIVATE_KEY: 'throwaway-sentinel' },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return readFileSync(dump, 'utf8');
+  };
+  // Positive control: loading inspect.ts before taking the key leaks it into the Git child.
+  assert.match(runWith(false), /throwaway-sentinel/);
+  const scrubbed = runWith(true);
+  assert.match(scrubbed, /PATH=/);
+  assert.doesNotMatch(scrubbed, /throwaway-sentinel|ADMISSION_APP_PRIVATE_KEY/);
+  const github = readFileSync(new URL('../../tools/trusted-admission/github.ts', import.meta.url), 'utf8');
+  assert.match(github, /execFileSync\('unzip', args, \{[^}]*env: \{ PATH: process\.env\.PATH \}/);
+});
+
+// ---- Astra round 1 (TA3-F-01..F-08) ----
+
+const opsOf = async (ctx: Ctx) => readOps(ctx);
+const successWrites = (checks: FakeChecks) => checks.writeLog.filter(entry => entry === 'success').length;
+
+void test('TA3-F-01 the exact workflow command loads the publisher under Node strip-only type stripping', () => {
+  const root = new URL('../../', import.meta.url).pathname;
+  // Same command as the workflow step, plain node (no tsx loader), no GitHub environment.
+  const result = spawnSync(process.execPath, ['tools/trusted-admission/publish.ts'], {
+    cwd: root, encoding: 'utf8', env: { PATH: process.env.PATH ?? '' },
+  });
+  assert.doesNotMatch(result.stderr, /strip-only|SyntaxError|ERR_UNSUPPORTED/);
+  assert.equal(result.status, 1);
+  // It got past module loading and failed on the missing runtime context, as it should here.
+  assert.match(result.stderr, /^Admission publisher error: /m);
+  assert.match(result.stderr, /GITHUB_REPOSITORY|expected string/);
+});
+
+void test('TA3-F-02 concurrent writers are serialized per subject: one canonical check, consecutive generations', async () => {
+  const { checks, ctx } = setup();
+  const other = { ...receipt(false), verifiedJobs: [{ jobId: 9 }] };
+  const [a, b] = await Promise.all([pub(ctx, receipt(false)), pub(ctx, other)]);
+  assert.equal(checks.canonical().length, 1);
+  assert.deepEqual([a.generation, b.generation].sort(), [1, 2]);
+  const ops = (await opsOf(ctx)).map(({ op }) => op.type).filter(type => type !== 'snapshot');
+  assert.deepEqual(ops, ['intent', 'intent', 'done', 'done']);
+});
+
+void test('TA3-F-02 an accepted success whose read-back fails is lowered, and a dead writer is reconciled', async () => {
+  const { checks, ctx } = setup();
+  checks.failReadBack = 1;
+  await assert.rejects(pub(ctx, receipt(false)), /timed out/);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure', 'unknown outcome lowered by the failing writer');
+  // A writer that died after raising: intent without done, lease expired, canonical green.
+  const dead = setup();
+  await pub(dead.ctx, receipt(false));
+  const intent = (opId: string, leaseUntil: Date) => dead.checks.insert(candidate, { name: opsName('develop'),
+    external_id: `intent:${opId}`, conclusion: 'neutral', title: 'intent', summary: JSON.stringify({ schemaVersion: 1,
+      type: 'intent', opId, ...subject, operation: 'publish', request: null, leaseUntil: leaseUntil.toISOString() }) });
+  const deadId = 'd'.repeat(32);
+  intent(deadId, new Date(dead.clock.now.getTime() - 1));
+  const before = dead.checks.writeLog.length;
+  await pub(dead.ctx, receipt(false));
+  const done = (await opsOf(dead.ctx)).at(-1)?.op;
+  assert.ok(done?.type === 'done');
+  assert.deepEqual(done.reconciled, [deadId]);
+  assert.deepEqual(dead.checks.writeLog.slice(before), ['failure', 'success'], 'lowered before the next grant');
+  // A live writer ahead is waited for until its lease ends, then reconciled.
+  const liveId = 'e'.repeat(32);
+  const start = dead.clock.now.getTime();
+  intent(liveId, new Date(start + 2 * 60_000));
+  await pub(dead.ctx, receipt(false));
+  assert.ok(dead.clock.now.getTime() - start >= 2 * 60_000, 'waited for the live lease');
+  const last = (await opsOf(dead.ctx)).at(-1)?.op;
+  assert.ok(last?.type === 'done' && last.reconciled.includes(liveId));
+  // A lone waiter survives a full predecessor lease and reconciles before publishing.
+  intent('f'.repeat(32), new Date(dead.clock.now.getTime() + leaseMs));
+  const logAt = dead.checks.writeLog.length;
+  await pub(dead.ctx, receipt(false));
+  assert.deepEqual(dead.checks.writeLog.slice(logAt), ['failure', 'success']);
+});
+
+void test('TA3-F-02 the holder never raises after its lease and a waiter gives up fail-closed', async () => {
+  const { checks, clock, ctx } = setup();
+  checks.beforeList = name => {
+    if (name === ledgerName('develop')) clock.now = new Date(clock.now.getTime() + leaseMs);
+  };
+  await assert.rejects(pub(ctx, receipt(false)), /lease expired/);
+  assert.equal(successWrites(checks), 0);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+  assert.throws(() => requireLease({ opId: 'x', leaseUntil: t0.getTime() + 20_000, history: history([]) }, at(0)));
+  assert.doesNotThrow(() => requireLease({ opId: 'x', leaseUntil: t0.getTime() + 60_000, history: history([]) }, at(0)));
+});
+
+void test('TA3-F-03 a moved develop tip, policy or PR binding blocks raising and lowers at confirmation', async () => {
+  const before = setup();
+  before.moved.value = true;
+  await assert.rejects(pub(before.ctx, receipt(false)), /develop moved/);
+  assert.equal(successWrites(before.checks), 0, 'nothing raised once protected state moved');
+  assert.equal(before.checks.canonical()[0]?.conclusion, 'failure');
+  const during = setup();
+  let calls = 0;
+  during.ctx.fresh = () => ++calls > 1 ? Promise.reject(new Error('develop moved')) : Promise.resolve();
+  await assert.rejects(pub(during.ctx, receipt(false)), /moved during publish/);
+  assert.equal(during.checks.canonical()[0]?.conclusion, 'failure');
+  assert.match(decisionOf(during.checks.canonical()[0]).reason, /develop moved/);
+});
+
+void test('TA3-F-04 a new controller request holds the SHA pending; only that request may finish admission', async () => {
+  const { checks, ctx } = setup();
+  await pub(ctx, receipt(false));
+  assert.equal(checks.canonical()[0]?.conclusion, 'success');
+  await markPending(ctx, { runId: 801, attempt: 1 }, 7);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure', 'old success no longer counts');
+  // The new executor dies before writing a receipt: no subject, nothing published, still pending.
+  assert.equal(await onExecutorCompletion(() => Promise.reject(new Error('cancelled')), () => Promise.resolve(null),
+    () => Promise.reject(new Error('must not settle'))), 'nothing');
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+  const stale = await pub(ctx, receipt(false));
+  assert.equal(stale.reason, 'superseded by a newer admission request');
+  const current = await pub(ctx, { ...receipt(false), controllerArtifact: { runId: 801, attempt: 1 } });
+  assert.equal(current.admit, true);
+  assert.deepEqual(current.request, { runId: 801, attempt: 1 });
+});
+
+void test('TA3-F-05 inside the invalidation margin no success is written, also on an idempotent retry', async () => {
+  const short = setup();
+  await append(short.ctx, approval({ expiresAt: at(1).toISOString() }));
+  const decision = await pub(short.ctx, receipt());
+  assert.equal(decision.reason, 'policy change: approval deadline reached');
+  assert.equal(successWrites(short.checks), 0);
+  const { checks, clock, ctx } = setup();
+  await append(ctx, approval());
+  await pub(ctx, receipt());
+  clock.now = at(22.5);
+  const retry = await pub(ctx, receipt());
+  assert.equal(retry.admit, false);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+});
+
+void test('TA3-F-06 a revoke retry reuses the tombstone and always finishes lowering', async () => {
+  const { checks, clock, ctx } = setup();
+  await append(ctx, approval());
+  await pub(ctx, receipt());
+  // A first revoke appended its tombstone, then failed before lowering.
+  await append(ctx, revocationFor('f'.repeat(32), subject, owner, t0));
+  assert.equal(checks.canonical()[0]?.conclusion, 'success');
+  clock.now = at(1);
+  await revoke(ctx, 'f'.repeat(32), owner);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+  assert.equal(checks.runs.filter(run => run.external_id === `revoke:${'f'.repeat(32)}`).length, 1);
+});
+
+void test('TA3-F-07 only the newest approval counts: no fallback to an older one, broken chains deny', async () => {
+  const older = approval({ approvalId: '1'.repeat(32) });
+  const newer = approval({ approvalId: '2'.repeat(32), supersedes: older.approvalId, issuedAt: at(1).toISOString() });
+  const { ctx } = setup(at(2));
+  await append(ctx, older);
+  await append(ctx, newer);
+  assert.equal((await pub(ctx, receipt())).approval?.approvalId, newer.approvalId);
+  await revoke(ctx, newer.approvalId, owner);
+  const after = await pub(ctx, receipt());
+  assert.equal(after.admit, false, 'revoking the current approval does not revive the older one');
+  assert.equal(after.reason, 'policy change: approval revoked');
+  const broken = setup(at(2));
+  await append(broken.ctx, older);
+  await append(broken.ctx, { ...newer, supersedes: null });
+  assert.equal((await pub(broken.ctx, receipt())).reason, 'policy change: approval chain broken');
+});
+
+void test('TA3-F-08 decisions are kept append-only with PR, request, executor and proofs, also after lowering', async () => {
+  const { ctx } = setup();
+  await pub(ctx, receipt(false));
+  await lower(ctx, 'test');
+  await withLock(ctx, 'sweep', null, () => lower(ctx, 'approval revoked'));
+  const h = history(await opsOf(ctx));
+  assert.equal(h.decisions[0]?.generation, 1);
+  assert.equal(h.decisions[0]?.pullRequest, 7);
+  assert.deepEqual(h.decisions[0]?.request, { runId: 800, attempt: 1 });
+  assert.deepEqual(h.decisions[0]?.executor, { runId: 900, attempt: 1 });
+  assert.equal(h.decisions[0]?.proofJobIds.length, 6);
+  assert.deepEqual(h.latestExecutor, { runId: 900, attempt: 1 }, 'executor survives the lowered canonical check');
+  assert.equal(h.decisions.at(-1)?.admit, false);
+});
+
+void test('TA3 Q2 Owner reconcile retires duplicates, leaves one canonical check and re-publishes', async () => {
+  const { checks, ctx } = setup();
+  await pub(ctx, receipt(false));
+  const body = { name: canonicalName('develop'), external_id: 'canonical', conclusion: 'success' as const, title: 'Admitted',
+    summary: JSON.stringify({ ...decide(receipt(false), [], policy, subject, t0), generation: 1 }) };
+  checks.insert(candidate, body);
+  await assert.rejects(pub(ctx, receipt(false)), /Ambiguous/);
+  const decision = await reconcile(ctx, () => Promise.resolve(receipt(false)));
+  assert.equal(decision?.admit, true);
+  const live = checks.runs.filter(run => run.name === canonicalName('develop') && run.external_id === 'canonical');
+  assert.equal(live.length, 1);
+  assert.equal(live[0]?.conclusion, 'success');
+  assert.equal(checks.runs.filter(run => run.external_id === 'retired' && run.conclusion === 'failure' &&
+    run.name === 'trusted-admission-retired/develop').length, 1);
+  assert.equal(checks.canonical().length, 1);
+  assert.equal((await pub(ctx, receipt(false))).admit, true, 'no longer ambiguous');
+});
+
+void test('F02 remainder: revoke and sweep hold their own intent before inspecting or changing state', async () => {
+  for (const operation of ['revoke', 'sweep'] as const) {
+    const { ctx, checks } = setup();
+    await pub(ctx, receipt(false));
+    checks.beforeList = name => {
+      if (name !== canonicalName('develop') && name !== ledgerName('develop')) return;
+      const ops = checks.runs.filter(r => r.name === opsName('develop'));
+      const intents = ops.filter(r => r.output.title === 'intent').map(r => intentSchema.parse(JSON.parse(r.output.summary ?? '')));
+      const intent = intents.find(op => op.operation === operation);
+      assert.ok(intent && !ops.some(r => r.external_id === `done:${intent.opId}`), operation);
+    };
+    if (operation === 'revoke') await revoke(ctx, approval().approvalId, owner);
+    else assert.equal(await sweep(ctx, d('new')), 'lowered');
+    assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+  }
+});
+
+void test('F03 remainder: a duplicate success still verifies the protected tip and PR', async () => {
+  const { ctx, checks, moved } = setup();
+  await pub(ctx, receipt(false));
+  moved.value = true;
+  await assert.rejects(pub(ctx, receipt(false)), /develop moved/);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+});
+
+void test('F04 remainder: a successful protected run binds pending even if every artifact read fails', async () => {
+  const gh = Object.assign(Object.create(null) as import('../../tools/trusted-admission/github.ts').GitHub, {
+    context: { id: subject.repositoryId }, json: () => Promise.reject(new Error('metadata offline')),
+    artifact: () => Promise.reject(new Error('artifact offline')),
+  });
+  const run = { id: 801, run_attempt: 2, status: 'completed', conclusion: 'success', event: 'pull_request_target',
+    path: '.github/workflows/trusted-admission-controller.yml', workflow_id: 3, head_sha: policySha,
+    repository: { id: subject.repositoryId }, head_repository: { id: subject.repositoryId },
+    display_title: `admission-request/7/${candidate}` };
+  const wf = readFileSync(new URL('../../.github/workflows/trusted-admission-controller.yml', import.meta.url), 'utf8');
+  assert.match(wf, /^run-name: admission-request\/\$\{\{ github.event.pull_request.number \}\}\/\$\{\{ github.event.pull_request.head.sha \}\}$/m);
+  const { ctx, checks } = setup();
+  await pub(ctx, receipt(false));
+  const pending = await controllerSubject(gh, policySha, run);
+  assert.equal(pending.candidateSha, candidate);
+  await markPending(ctx, pending.request, pending.pullRequest);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+  assert.deepEqual(decisionOf(checks.canonical()[0]).request, { runId: 801, attempt: 2 });
+  await assert.rejects(controllerSubject(gh, policySha, { ...run, display_title: 'legacy title' }), /offline/);
+  await assert.rejects(controllerSubject(gh, policySha, { ...run, event: 'pull_request' }), /producer/);
+});
+
+void test('F05 remainder: invalidateBy reached inside freshness forbids both POST and PATCH success', async () => {
+  for (const patch of [false, true]) {
+    const { ctx, checks, clock } = setup(new Date(at(22).getTime() - 100));
+    await append(ctx, approval());
+    if (patch) await markPending(ctx, receipt().controllerArtifact, 7);
+    ctx.fresh = () => { clock.now = at(22); return Promise.resolve(); };
+    await assert.rejects(pub(ctx, receipt()), /deadline/i);
+    assert.equal(successWrites(checks), 0);
+  }
+});
+
+void test('F07 remainder: confirmation and sweep both reject a superseded approval', async () => {
+  const original = approval();
+  const replacement = approval({ approvalId: '2'.repeat(32), supersedes: original.approvalId });
+  for (const during of [false, true]) {
+    const { ctx, checks } = setup();
+    await append(ctx, original);
+    if (during) {
+      checks.afterWrite = run => {
+        if (run.conclusion !== 'success') return;
+        checks.insert(candidate, { name: ledgerName('develop'), external_id: `approve:${replacement.approvalId}`,
+          title: 'approval', conclusion: 'neutral', summary: JSON.stringify(replacement) });
+      };
+      await assert.rejects(pub(ctx, receipt()), /moved during publish/);
+    } else {
+      await pub(ctx, receipt());
+      await append(ctx, replacement);
+      assert.equal(await sweep(ctx, d('active')), 'lowered');
+    }
+    assert.match(decisionOf(checks.canonical()[0]).reason, /superseded/);
+  }
+});
+
+function seedIntent(checks: FakeChecks, leaseUntil: Date, opId = 'd'.repeat(32)) {
+  checks.insert(candidate, { name: opsName('develop'), external_id: `intent:${opId}`, title: 'intent',
+    conclusion: 'neutral', summary: JSON.stringify({ schemaVersion: 1, type: 'intent', opId, ...subject,
+      operation: 'publish', request: null, leaseUntil: leaseUntil.toISOString() }) });
+  return opId;
+}
+
+void test('F08 remainder: recovery and production sweep retain every intervening generation', async () => {
+  const { ctx, checks } = setup();
+  await pub(ctx, receipt(false));
+  seedIntent(checks, t0);
+  await pub(ctx, receipt(false));
+  await sweep(ctx, d('new tip'));
+  const decisions = history(await readOps(ctx)).decisions;
+  assert.deepEqual([...new Set(decisions.map(v => v.generation))], [1, 2, 3, 4]);
+  assert.match(decisions.find(v => v.generation === 2)?.reason ?? '', /interrupted/);
+  assert.equal(decisions.at(-1)?.admit, false);
+});
+
+void test('F09 remainder: ambiguous cleanup leaves an open intent on writer error and waiter timeout', async () => {
+  for (const waiting of [false, true]) {
+    const { ctx, checks, clock } = setup();
+    await pub(ctx, receipt(false));
+    if (waiting) {
+      seedIntent(checks, new Date(t0.getTime() + leaseMs));
+      ctx.jobDeadline = t0.getTime() + 40_000;
+    }
+    const original = checks.update.bind(checks);
+    checks.update = (id, body) => body.conclusion === 'failure'
+      ? Promise.reject(new Error('lower offline')) : original(id, body);
+    checks.failReadBack = 1;
+    await assert.rejects(pub(ctx, { ...receipt(false), verifiedJobs: [{ jobId: 77 }] }));
+    const ops = await readOps(ctx);
+    const own = ops.filter(v => v.op.type === 'intent').at(-1)?.op.opId;
+    assert.ok(own);
+    assert.ok(!ops.some(v => v.op.type === 'done' && v.op.opId === own), 'uncertain outcome must remain open');
+    assert.equal(checks.canonical()[0]?.conclusion, 'success');
+    checks.update = original;
+    checks.failReadBack = 0;
+    ctx.jobDeadline = Infinity;
+    clock.now = new Date(t0.getTime() + leaseMs);
+    await pub(ctx, receipt(false));
+    assert.ok((await readOps(ctx)).some(v => v.op.type === 'done' && v.op.reconciled.includes(own)));
+  }
+});
+
+void test('F09 legacy: an existing failed null done still requires recovery', async () => {
+  const { ctx, checks } = setup();
+  const opId = seedIntent(checks, t0);
+  checks.insert(candidate, { name: opsName('develop'), external_id: `done:${opId}`, title: 'done', conclusion: 'neutral',
+    summary: JSON.stringify({ schemaVersion: 1, type: 'done', opId, ...subject, decision: null, reconciled: [],
+      outcome: 'failed' }) });
+  await pub(ctx, receipt(false));
+  assert.deepEqual(checks.writeLog, ['failure', 'success']);
+});
+
+void test('F10 remainder: slow freshness consumes lease or real hosted job time before success', async () => {
+  const wf = readFileSync(new URL('../../.github/workflows/trusted-admission-publish.yml', import.meta.url), 'utf8');
+  assert.match(wf, new RegExp(`timeout-minutes: ${jobTimeoutMinutes}\\b`));
+  for (const job of [false, true]) {
+    const { ctx, checks, clock } = setup();
+    if (job) {
+      const started = t0.getTime() - jobTimeoutMinutes * 60_000 + 100_000;
+      ctx.jobDeadline = await publisherDeadline({ json: path => {
+        assert.equal(path, 'actions/runs/7/attempts/2/jobs');
+        return Promise.resolve({ total_count: 1, jobs: [{ run_id: 7, name: 'publish',
+          status: 'in_progress', started_at: new Date(started).toISOString() }] });
+      } }, 7, 2);
+    }
+    ctx.fresh = () => {
+      clock.now = new Date(t0.getTime() + (job ? 25_000 : leaseMs));
+      return Promise.resolve();
+    };
+    await assert.rejects(pub(ctx, receipt(false)), /lease expired/);
+    assert.equal(successWrites(checks), 0);
+  }
+});
+
+void test('F10 in-flight: a timed-out POST can land after cleanup and must be recovered', async () => {
+  const { ctx, checks } = setup();
+  let delayed: CheckWrite | undefined;
+  const create = checks.create.bind(checks);
+  checks.create = (sha, body) => {
+    if (body.conclusion !== 'success') return create(sha, body);
+    delayed = body;
+    return Promise.reject(new Error('transport timeout'));
+  };
+  await assert.rejects(pub(ctx, receipt(false)), /outcome unknown/);
+  assert.ok(delayed);
+  const intent = (await readOps(ctx))[0]?.op;
+  assert.ok(intent?.type === 'intent');
+  assert.ok(!(await readOps(ctx)).some(v => v.op.type === 'done' && v.op.opId === intent.opId));
+  checks.insert(candidate, delayed);
+  checks.create = create;
+  await assert.rejects(pub(ctx, receipt(false)), /Ambiguous/);
+  assert.ok(checks.canonical().every(run => run.conclusion === 'failure'));
+});
+
+void test('F11 remainder: GitHub serializes writer jobs and a missing own LIST entry cannot grant', async () => {
+  const { ctx, checks } = setup();
+  ctx.jobDeadline = t0.getTime() + 60_000;
+  const list = checks.list.bind(checks);
+  checks.list = async (sha, name) => (await list(sha, name)).filter(run => run.output.title !== 'intent');
+  let entered = false;
+  await assert.rejects(withLock(ctx, 'publish', null, () => { entered = true; return Promise.resolve(null); }), /Timed out/);
+  assert.equal(entered, false);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+  const wf = readFileSync(new URL('../../.github/workflows/trusted-admission-publish.yml', import.meta.url), 'utf8');
+  assert.match(wf, /\n    concurrency:\n      group: trusted-admission-develop-writer\n      queue: max\n/);
+});
+
+void test('F12 remainder: late or duplicate pending preserves completion; reconcile selects the current request', async () => {
+  const { ctx, checks } = setup();
+  const r = receipt(false);
+  await pub(ctx, r);
+  for (const runId of [800, 799]) await markPending(ctx, { runId, attempt: 1 }, 7);
+  assert.equal(checks.canonical()[0]?.conclusion, 'success');
+  assert.equal(checks.canonicalWrites, 1);
+  await markPending(ctx, { runId: 801, attempt: 1 }, 7);
+  assert.equal(history(await readOps(ctx)).latestExecutor, null);
+  await reconcile(ctx, () => Promise.reject(new Error('wrong executor')));
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+});
+
+void test('F13 remainder: concurrent revocations and approval dispatches append once and link in order', async () => {
+  const { ctx, checks, clock } = setup();
+  const inputs = { candidate_sha: candidate, pull_request: '7', proposed_digest: d('proposed'), scope: 'full' as const,
+    review_ref: approval().reviewRef, ttl_hours: '24' };
+  const issue = (id: number) => approve(ctx, evaluation(true), inputs, owner, dispatch({ runId: id }),
+    () => Promise.reject(new Error('no executor expected')));
+  await Promise.all([issue(7), issue(8)]);
+  const beforeReplay = await ledger(ctx);
+  clock.now = at(1);
+  await issue(7);
+  const entries = await ledger(ctx);
+  assert.equal(entries.length, 2);
+  assert.ok(entries[0]?.type === 'approval' && entries[1]?.type === 'approval');
+  assert.equal(entries[1].supersedes, entries[0].approvalId);
+  assert.deepEqual(entries, beforeReplay);
+  await Promise.all([revoke(ctx, entries[0].approvalId, owner), revoke(ctx, entries[0].approvalId, owner)]);
+  assert.equal((await ledger(ctx)).filter(e => e.type === 'revoke').length, 1);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+});
+
+void test('F14 remainder: sweep retries unreadable metadata, skips only a proven newer protected tip', async () => {
+  const context = { repository: 'example/repository', api: 'https://api.github.com' as const, id: subject.repositoryId };
+  for (const failure of ['timeout', '403', '503']) {
+    let calls = 0;
+    const gh = { context, json: () => { calls++; return Promise.reject(new Error(failure)); } };
+    await assert.rejects(shouldSweep(gh, policySha, () => Promise.resolve()), new RegExp(failure));
+    assert.equal(calls, 3);
+  }
+  for (const status of ['same', 'ahead', 'diverged']) {
+    let reads = 0;
+    const gh = { context, json: (path: string) => {
+      if (!path) return Promise.resolve({ id: subject.repositoryId, default_branch: 'develop' });
+      if (++reads === 1) return Promise.reject(new Error('transient'));
+      if (path === 'branches/develop') return Promise.resolve({ protected: true,
+        commit: { sha: status === 'same' ? policySha : candidate } });
+      assert.equal(path, `compare/${policySha}...${candidate}`);
+      return Promise.resolve({ status });
+    } };
+    const result = shouldSweep(gh, policySha, () => Promise.resolve());
+    if (status === 'diverged') await assert.rejects(result);
+    else assert.equal(await result, status === 'same');
+  }
+});
+
+void test('F09 acknowledged POST: cleanup reads the accepted ID even while LIST omits it', async () => {
+  const { ctx, checks } = setup();
+  const list = checks.list.bind(checks);
+  checks.list = (sha, name) => name === canonicalName('develop') ? Promise.resolve([]) : list(sha, name);
+  checks.failReadBack = 1;
+  await assert.rejects(pub(ctx, receipt(false)), /read-back timed out/);
+  assert.deepEqual(checks.canonical().map(run => run.conclusion), ['failure']);
+});

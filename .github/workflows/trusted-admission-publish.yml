@@ -1,0 +1,77 @@
+name: Trusted admission publish
+on:
+  # Controller completion marks the new request pending; executor completion publishes.
+  workflow_run:
+    workflows: [Trusted admission request, Trusted admission executor]
+    types: [completed]
+  # Event-driven invalidation: every develop push re-judges open PRs against the new tip.
+  push:
+    branches: [develop]
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: approve, revoke, reconcile or sweep
+        type: choice
+        options: [sweep, approve, revoke, reconcile]
+        required: true
+      pull_request:
+        description: PR number (approve, reconcile)
+        type: string
+        required: false
+      candidate_sha:
+        description: Exact PR head SHA (approve, revoke, reconcile)
+        type: string
+        required: false
+      scope:
+        description: Scope the Owner approves, none / v2 / full (approve)
+        type: string
+        required: false
+      proposed_digest:
+        description: Proposed policy digest the Owner reviewed (approve)
+        type: string
+        required: false
+      review_ref:
+        description: GitHub PR or issue URL of the review (approve)
+        type: string
+        required: false
+      ttl_hours:
+        description: Approval lifetime in hours, at most 168 (approve)
+        type: string
+        required: false
+      approval_id:
+        description: Approval ID to revoke (revoke)
+        type: string
+        required: false
+permissions:
+  contents: read
+  actions: read
+  checks: read
+  pull-requests: read
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-24.04
+    # GitHub grants one writer across controller, executor, dispatch and sweep events.
+    concurrency:
+      group: trusted-admission-develop-writer
+      queue: max
+    # The 30-minute job can wait out a 13-minute shadow lease and reconcile before publishing.
+    timeout-minutes: 30
+    # The only job that may read the App key. Environment `trusted-admission` allows develop only.
+    environment: trusted-admission
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.22.2
+      - name: Install protected dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Publish trusted admission decision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ADMISSION_APP_ID: ${{ vars.ADMISSION_APP_ID }}
+          ADMISSION_APP_PRIVATE_KEY: ${{ secrets.ADMISSION_APP_PRIVATE_KEY }}
+        run: node tools/trusted-admission/publish.ts

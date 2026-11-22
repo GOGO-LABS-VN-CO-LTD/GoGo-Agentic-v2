@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "appId": 5861007,
+  "ownerIds": null,
+  "approverEpoch": 1,
+  "maxTtlHours": 168,
+  "invalidateMarginMinutes": 120
+}

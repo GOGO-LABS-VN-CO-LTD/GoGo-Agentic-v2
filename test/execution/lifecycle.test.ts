@@ -19,7 +19,7 @@ const bootId = '0d4f7a9e-1111-4c2b-9a3e-5f6a7b8c9d0e';
 const limits = { startMs: 1_000, graceMs: 100, verifyMs: 1_000, heartbeatMs: 100, runMs: 60_000 };
 const ok = (output = ''): Result => ({ code: 0, output, interrupted: false, stderr: '' });
 
-function daemon(faults: { create?: 'interrupted' | 'reject'; signal?: number; rmLost?: boolean; ignoreTerm?: boolean } = {}) {
+function daemon(faults: { create?: 'interrupted' | 'reject'; signal?: number; rmLost?: boolean; rmAckLost?: boolean; ignoreTerm?: boolean } = {}) {
   const containers = new Map<string, Container>();
   const calls: string[][] = [];
   const stop = (c: Container, code: number) => {
@@ -73,6 +73,8 @@ function daemon(faults: { create?: 'interrupted' | 'reject'; signal?: number; rm
     if (command === 'container' && rest[0] === 'rm') {
       if (faults.rmLost) return Promise.resolve({ code: null, output: '', interrupted: true });
       containers.delete(c.id);
+      // The daemon removed the container but the acknowledgement never reached the client.
+      if (faults.rmAckLost) return Promise.resolve({ code: null, output: '', interrupted: true });
       return Promise.resolve(ok());
     }
     return Promise.resolve({ code: 1, output: '', interrupted: false });
@@ -187,6 +189,17 @@ void test('G5 unit: lost removal acknowledgement quarantines; restart reconcile 
   assert.deepEqual((await after.reconcile()).map(entry => entry.outcome), ['verified_stopped']);
   assert.equal(h.slots.read('codex'), null);
   assert.ok(h.slots.claim('codex', productBTenant, 'replacement', randomUUID()));
+});
+
+void test('G5 unit: a removal whose acknowledgement was lost is not released by the same worker', async t => {
+  const h = harness(t, { rmAckLost: true });
+  const outcome = await h.lifecycle.start(fixtureAdmission(executionRequest()), spec);
+  assert.ok(outcome.kind === 'running');
+  const result = await h.lifecycle.stop(outcome.process);
+  assert.ok(result.outcome === 'stop_unconfirmed' && result.reason === 'removal_unconfirmed', JSON.stringify(result));
+  assert.equal(h.slots.read('codex')?.state, 'quarantined');
+  assert.deepEqual((await h.lifecycle.reconcile()).map(entry => entry.outcome), ['verified_stopped']);
+  assert.equal(h.slots.read('codex'), null);
 });
 
 void test('G5 unit: a durable receipt whose slot release crashed is completed by reconcile', async t => {

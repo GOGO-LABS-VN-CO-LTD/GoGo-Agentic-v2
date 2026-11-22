@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join, resolve } from 'node:path';
 import { test } from 'node:test';
-import { bindJobs, gateStep, observedProducer, verifierJobs } from '../../tools/trusted-admission/control.ts';
-import { hash, policySchema, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
+import { bindJobs, executionSubject, gateStep, observedProducer, verifierJobs } from '../../tools/trusted-admission/control.ts';
+import { hash, policyPath, policySchema, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
 import type { RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
 import { guestResult, requireGuestImage } from '../../tools/trusted-admission/gate.ts';
-import type { Job, Run } from '../../tools/trusted-admission/github.ts';
+import type { GitHub, Job, Run } from '../../tools/trusted-admission/github.ts';
 
 const workflowText = (file: string) => readFileSync(
   new URL(`../../.github/workflows/trusted-admission-${file}.yml`, import.meta.url), 'utf8',
@@ -20,7 +23,7 @@ const source = {
 } as const;
 const api = 'https://api.github.com/repos/example/repository';
 const run: Run = {
-  id: 431, run_attempt: 1, workflow_id: source.id, path: source.path, head_sha: sha,
+  id: 431, run_attempt: 1, workflow_id: source.id, path: source.path, head_sha: sha, head_branch: 'develop',
   event: 'workflow_run', repository: { id: 819 }, head_repository: { id: 819 },
   status: 'completed', conclusion: 'success',
 };
@@ -43,6 +46,191 @@ void test('S2 DoD 2 authenticates the protected executor and rejects green legac
   assert.throws(() => bindJobs(api, run, [job(99, 199)], [201]), /executor job/);
   assert.throws(() => bindJobs(api, run, [job(99, 201)], [201, 201]), /Duplicate/);
   assert.equal(bindJobs(api, run, [job(99, 201)], [201]).get(201)?.id, 99);
+});
+
+// Fields the run schema reads, copied from real GoGo-Agentic-v2 runs: controller 45012305782
+// (pull_request_target, PR #103) and executor 45012343154 (workflow_run on develop 63f35b8).
+const fixtureRun = (name: string) => JSON.parse(readFileSync(
+  new URL(`../fixtures/trusted-admission/run-${name}.json`, import.meta.url), 'utf8',
+)) as Run & { display_title: string };
+const realController = fixtureRun('pull_request_target');
+const realExecutor = fixtureRun('workflow_run');
+const realDevelop = realExecutor.head_sha;
+const controllerWorkflow = {
+  id: realController.workflow_id, path: realController.path, ref: 'refs/heads/develop', revision: realDevelop, blob: 'b'.repeat(40),
+} as const;
+const executorWorkflow = { ...controllerWorkflow, id: realExecutor.workflow_id, path: realExecutor.path };
+
+void test('TA-NEW-01 fixture lock: a real pull_request_target run reports the PR head, not the policy SHA', () => {
+  assert.equal(realController.event, 'pull_request_target');
+  assert.notEqual(realController.head_sha, realDevelop, 'PRT fixture must not carry head_sha === policy SHA');
+  assert.equal(realController.display_title, `admission-request/103/${realController.head_sha}`);
+  assert.equal(realExecutor.event, 'workflow_run');
+  assert.equal(realExecutor.head_branch, 'develop');
+});
+
+void test('TA-NEW-01 authenticates the real pull_request_target controller by workflow, not by head_sha', () => {
+  const repositoryId = realController.repository.id;
+  assert.deepEqual(observedProducer(realController, controllerWorkflow, repositoryId, 'pull_request_target'), {
+    runId: 45012305782, attempt: 1, repositoryId, event: 'pull_request_target',
+    status: 'completed', conclusion: 'success', workflow: controllerWorkflow,
+  });
+  assert.equal(observedProducer(realExecutor, executorWorkflow, repositoryId, 'workflow_run').runId, 45012343154);
+  for (const [name, foreign] of [
+    ['push run of the same file', { event: 'push' }],
+    ['pull_request run of the same file', { event: 'pull_request' }],
+    ['another workflow id', { workflow_id: realController.workflow_id + 1 }],
+    ['another workflow file', { path: '.github/workflows/ci.yml' }],
+    ['YAML from a PR branch', { path: `${realController.path}@refs/heads/feature/x` }],
+    ['fork head repository', { head_repository: { id: repositoryId + 1 } }],
+    ['another repository', { repository: { id: repositoryId + 1 } }],
+  ] as const) {
+    assert.throws(() => observedProducer({ ...realController, ...foreign }, controllerWorkflow, repositoryId, 'pull_request_target'),
+      /producer identity/, name);
+  }
+  for (const [name, foreign] of [
+    ['workflow_run head_sha is not the policy revision', { head_sha: realController.head_sha }],
+    ['workflow_run head_branch is not develop', { head_branch: 'feature/GOGO-19-worktree-lease' }],
+    ['workflow_run head_branch is missing', { head_branch: null }],
+    ['workflow_run of another event', { event: 'pull_request_target' }],
+  ] as const) {
+    assert.throws(() => observedProducer({ ...realExecutor, ...foreign }, executorWorkflow, repositoryId, 'workflow_run'),
+      /producer identity/, name);
+  }
+  // The PRT run never passes as a workflow_run producer, and no other event is accepted.
+  assert.throws(() => observedProducer(realController, controllerWorkflow, repositoryId, 'workflow_run'), /producer identity/);
+  assert.throws(() => observedProducer({ ...realController, event: 'push' }, controllerWorkflow, repositoryId, 'push'),
+    /producer identity/);
+});
+
+void test('TA-NEW-01 executionSubject binds a real controller request by candidate SHA and policy revision', async () => {
+  // workflow() reads the protected blob with `git ls-tree <revision>` in cwd. Use this checkout's HEAD
+  // (present on shallow CI checkouts too) in place of the fixture's develop SHA; every other field is real.
+  const revision = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const repositoryId = realController.repository.id;
+  const executorRun: Run = { ...realExecutor, head_sha: revision };
+  const digest = hash('policy');
+  const request = (binding: Partial<RequestManifest['binding']> = {}): RequestManifest => ({
+    schemaVersion, roster: [], controller: { runId: realController.id, attempt: realController.run_attempt }, nonce: hash('nonce'),
+    binding: {
+      target: 'develop', repositoryId, pullRequest: 103, scope: 'none', rosterDigest: rosterDigest([]),
+      baseSha: revision, mergeBaseSha: 'f'.repeat(40), candidateSha: realController.head_sha, policySha: revision, policyVersion: 1,
+      policyDigest: digest, targetDigest: digest, proposedDigest: digest, policyChanged: false, ...binding,
+    },
+  });
+  const subject = (runs: { executor?: Partial<Run>; controller?: Partial<Run> }, manifest: RequestManifest) => {
+    const requestText = JSON.stringify(manifest);
+    const result: ResultManifest = {
+      schemaVersion, nonce: manifest.nonce, executor: { runId: executorRun.id, attempt: 1 }, proofs: [], coordinatorCheckRunIds: [1, 2, 3],
+      controllerArtifact: { runId: realController.id, attempt: 1, artifactId: 9, contentDigest: hash(requestText) },
+    };
+    const registered: Record<string, number> = {
+      'actions/workflows/trusted-admission-controller.yml': realController.workflow_id,
+      'actions/workflows/trusted-admission-executor.yml': realExecutor.workflow_id,
+    };
+    const gh = Object.assign(Object.create(null) as GitHub, {
+      context: { id: repositoryId },
+      json: (path: string) => registered[path] ?
+        Promise.resolve({ id: registered[path], path: path.replace('actions/workflows/', '.github/workflows/'), state: 'active' }) :
+        Promise.reject(new Error(`unexpected metadata read ${path}`)),
+      run: (id: number) => Promise.resolve(id === executorRun.id ? { ...executorRun, ...runs.executor } :
+        id === realController.id ? { ...realController, ...runs.controller } : Promise.reject(new Error('unknown run'))),
+      artifact: (run: Run, name: string) => Promise.resolve(
+        run.id === executorRun.id && name === 'admission-result-1' ?
+          { artifact: { runId: run.id, attempt: 1, artifactId: 8, contentDigest: hash(JSON.stringify(result)) }, text: JSON.stringify(result) } :
+          run.id === realController.id && name === 'admission-request-1' ?
+            { artifact: result.controllerArtifact, text: requestText } : Promise.reject(new Error('unknown artifact'))),
+    });
+    return executionSubject(gh, revision, executorRun.id);
+  };
+  assert.deepEqual(await subject({}, request()), { repositoryId, target: 'develop', candidateSha: realController.head_sha });
+  for (const [name, runs, manifest] of [
+    ['controller head_sha differs from the request candidate', {}, request({ candidateSha: 'c'.repeat(40) })],
+    ['request policy SHA is not the protected revision', {}, request({ policySha: 'd'.repeat(40) })],
+    ['request base SHA is not the protected revision', {}, request({ baseSha: 'd'.repeat(40) })],
+    ['controller push run of the same file', { controller: { event: 'push' } }, request()],
+    ['controller with another workflow id', { controller: { workflow_id: 1 } }, request()],
+    ['unsuccessful controller', { controller: { conclusion: 'failure' } }, request()],
+    ['executor head_sha is not the revision', { executor: { head_sha: realController.head_sha } }, request()],
+    ['executor head_branch is not develop', { executor: { head_branch: 'feature/x' } }, request()],
+  ] as const) {
+    assert.equal(await subject(runs, manifest), null, name);
+  }
+});
+
+void test('TA-NEW-01b prepare admits a PR whose payload base.sha predates the protected develop tip', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'admission-prepare-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const env = { ...process.env, GIT_AUTHOR_DATE: '2026-11-22T00:00:00Z', GIT_COMMITTER_DATE: '2026-11-22T00:00:00Z' };
+  const repo = join(dir, 'repo');
+  mkdirSync(join(repo, 'tools/trusted-admission'), { recursive: true });
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
+  git('init', '--quiet', '--initial-branch=develop');
+  git('config', 'user.name', 'Admission fixture');
+  git('config', 'user.email', 'fixture@example.invalid');
+  writeFileSync(join(repo, policyPath), readFileSync(resolve(import.meta.dirname, '../..', policyPath)));
+  writeFileSync(join(repo, 'NOTES.md'), '# fixture\n');
+  git('add', '--all');
+  git('commit', '--quiet', '-m', 'old develop');
+  const staleBase = git('rev-parse', 'HEAD');
+  // The PR branched from the old develop and was not rebased (run 45012047265).
+  git('checkout', '--quiet', '-b', 'candidate');
+  writeFileSync(join(repo, 'NOTES.md'), '# fixture\n\nEdited by the PR.\n');
+  git('add', '--all');
+  git('commit', '--quiet', '-m', 'docs-only candidate');
+  const candidate = git('rev-parse', 'HEAD');
+  git('update-ref', 'refs/pull/103/head', candidate);
+  git('checkout', '--quiet', 'develop');
+  writeFileSync(join(repo, 'OTHER.md'), '# develop moved\n');
+  git('add', '--all');
+  git('commit', '--quiet', '-m', 'develop moved');
+  const revision = git('rev-parse', 'HEAD');
+
+  const repository = 'example/repository';
+  const repositoryId = realController.repository.id;
+  const remote = `https://github.com/${repository}.git`;
+  // fetchObjects passes only PATH to git, so the remote is rewritten by a git shim on PATH.
+  const bin = join(dir, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'git'), [
+    '#!/bin/sh',
+    `for arg; do shift; if [ "$arg" = '${remote}' ]; then set -- "$@" '${repo}'; else set -- "$@" "$arg"; fi; done`,
+    `PATH='${process.env.PATH ?? '/usr/bin:/bin'}' exec git "$@"`, '',
+  ].join('\n'), { mode: 0o755 });
+  const api = `https://api.github.com/repos/${repository}`;
+  const responses = {
+    [api]: { id: repositoryId, default_branch: 'develop' },
+    [`${api}/branches/develop`]: { protected: true, commit: { sha: revision } },
+    [`${api}/pulls/103`]: { number: 103, state: 'open', base: { ref: 'develop', repo: { id: repositoryId } }, head: { sha: candidate } },
+  };
+  const preload = join(dir, 'fake-api.mjs');
+  writeFileSync(preload, `const responses = ${JSON.stringify(responses)};\n` +
+    'globalThis.fetch = async input => { const url = String(input); if (!(url in responses)) throw new Error(`offline ${url}`);\n' +
+    '  return Response.json(responses[url]); };\n');
+  const eventFile = join(dir, 'event.json');
+  writeFileSync(eventFile, JSON.stringify({ action: 'synchronize', repository: { id: repositoryId }, pull_request: {
+    number: 103, head: { sha: candidate, ref: 'feature/GOGO-19-worktree-lease' }, base: { ref: 'develop', sha: staleBase },
+  } }));
+  const out = join(dir, 'request');
+  const result = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), '--import', preload,
+    resolve(import.meta.dirname, '../../tools/trusted-admission/control.ts'), 'prepare', out], {
+    cwd: repo, encoding: 'utf8', env: {
+      ...env, PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`, GH_TOKEN: 'offline-fixture',
+      GITHUB_REPOSITORY: repository, GITHUB_REPOSITORY_ID: String(repositoryId), GITHUB_API_URL: 'https://api.github.com',
+      GITHUB_WORKFLOW_SHA: revision, GITHUB_REF: 'refs/heads/develop', GITHUB_EVENT_PATH: eventFile,
+      GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/trusted-admission-controller.yml@refs/heads/develop`,
+      GITHUB_RUN_ID: String(realController.id), GITHUB_RUN_ATTEMPT: '1',
+    },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const manifest = JSON.parse(readFileSync(join(out, 'manifest.json'), 'utf8')) as RequestManifest;
+  assert.notEqual(staleBase, revision);
+  assert.deepEqual({ ...manifest.binding, policyDigest: undefined, targetDigest: undefined, proposedDigest: undefined }, {
+    target: 'develop', baseSha: revision, mergeBaseSha: staleBase, candidateSha: candidate, policySha: revision,
+    policyVersion: policy.version, policyDigest: undefined, targetDigest: undefined, proposedDigest: undefined,
+    policyChanged: false, scope: 'none', rosterDigest: rosterDigest([]), repositoryId, pullRequest: 103,
+  });
+  assert.deepEqual(manifest.controller, { runId: realController.id, attempt: 1 });
 });
 
 void test('S2 docs-only coordinator jobs yield an empty proof roster and unexpected jobs fail closed', () => {

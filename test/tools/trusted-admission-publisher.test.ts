@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, verify } from 'node:crypto';
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { appJwt, installationToken, RestChecks } from '../../tools/trusted-admission/app.ts';
 import type { ChecksApi, CheckWrite } from '../../tools/trusted-admission/app.ts';
-import { hash } from '../../tools/trusted-admission/contract.ts';
+import { hash, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
+import type { RequestManifest } from '../../tools/trusted-admission/contract.ts';
 import { controllerSubject, requireProtectedPolicy, requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
 import type { Evaluation } from '../../tools/trusted-admission/contract.ts';
 import {
@@ -729,15 +730,70 @@ void test('F03 remainder: a duplicate success still verifies the protected tip a
   assert.equal(checks.canonical()[0]?.conclusion, 'failure');
 });
 
-void test('F04 remainder: a successful protected run binds pending even if every artifact read fails', async () => {
+// Real pull_request_target controller run 45012305782 (PR #103): head_sha is the PR head, never the
+// policy SHA. controllerRun() retargets it to a test candidate and refuses a policy-SHA head.
+const realController = JSON.parse(readFileSync(
+  new URL('../fixtures/trusted-admission/run-pull_request_target.json', import.meta.url), 'utf8',
+)) as Parameters<typeof controllerSubject>[2];
+const controllerPath = '.github/workflows/trusted-admission-controller.yml';
+function controllerRun(head: string, overrides: Partial<Parameters<typeof controllerSubject>[2]> = {}) {
+  assert.notEqual(head, policySha, 'a pull_request_target controller run carries the PR head, not the policy SHA');
+  return { ...realController, head_sha: head, display_title: `admission-request/7/${head}`,
+    repository: { id: subject.repositoryId }, head_repository: { id: subject.repositoryId }, ...overrides };
+}
+type ControllerGh = { calls: string[]; gh: import('../../tools/trusted-admission/github.ts').GitHub };
+function controllerGh(options: {
+  pull?: { number: number; state?: string; head: string; base?: string }; compare?: string; workflowId?: number;
+  manifest?: RequestManifest | undefined; candidateRef?: string; repositoryId?: number;
+} = {}): ControllerGh {
+  const calls: string[] = [];
+  const pull = options.pull;
+  const repositoryId = options.repositoryId ?? subject.repositoryId;
   const gh = Object.assign(Object.create(null) as import('../../tools/trusted-admission/github.ts').GitHub, {
-    context: { id: subject.repositoryId }, json: () => Promise.reject(new Error('metadata offline')),
-    artifact: () => Promise.reject(new Error('artifact offline')),
+    context: { id: repositoryId },
+    json: (path: string) => {
+      calls.push(path);
+      if (pull && path === `pulls/${pull.number}`) {
+        return Promise.resolve({ number: pull.number, state: pull.state ?? 'open',
+          base: { ref: pull.base ?? 'develop', repo: { id: repositoryId } }, head: { sha: pull.head } });
+      }
+      if (path.startsWith('contents/')) {
+        // A read at a ref the candidate controls is the TA-NEW-01 defect.
+        if (options.candidateRef && path.endsWith(`?ref=${options.candidateRef}`)) {
+          return Promise.reject(new Error('read the controller at a candidate-controlled ref'));
+        }
+        return Promise.resolve({ sha: 'b'.repeat(40) });
+      }
+      if (path.startsWith('compare/')) return Promise.resolve({ status: options.compare ?? 'ahead' });
+      if (path === 'actions/workflows/trusted-admission-controller.yml') {
+        return Promise.resolve({ id: options.workflowId ?? realController.workflow_id, path: controllerPath, state: 'active' });
+      }
+      return Promise.reject(new Error('metadata offline'));
+    },
+    artifact: (run: { id: number; run_attempt: number }, name: string) => {
+      const text = JSON.stringify(options.manifest);
+      return options.manifest && name === `admission-request-${run.run_attempt}` ?
+        Promise.resolve({ artifact: { runId: run.id, attempt: run.run_attempt, artifactId: 9, contentDigest: hash(text) }, text }) :
+        Promise.reject(new Error('artifact offline'));
+    },
   });
-  const run = { id: 801, run_attempt: 2, status: 'completed', conclusion: 'success', event: 'pull_request_target',
-    path: '.github/workflows/trusted-admission-controller.yml', workflow_id: 3, head_sha: policySha,
-    repository: { id: subject.repositoryId }, head_repository: { id: subject.repositoryId },
-    display_title: `admission-request/7/${candidate}` };
+  return { calls, gh };
+}
+function controllerManifest(run: { id: number; run_attempt: number }, binding: Partial<RequestManifest['binding']> = {}): RequestManifest {
+  const digest = hash('policy');
+  return {
+    schemaVersion, roster: [], controller: { runId: run.id, attempt: run.run_attempt }, nonce: hash('nonce'),
+    binding: {
+      target: 'develop', repositoryId: subject.repositoryId, pullRequest: 7, scope: 'none', rosterDigest: rosterDigest([]),
+      baseSha: policySha, mergeBaseSha: 'f'.repeat(40), candidateSha: candidate, policySha, policyVersion: 1,
+      policyDigest: digest, targetDigest: digest, proposedDigest: digest, policyChanged: false, ...binding,
+    },
+  };
+}
+
+void test('F04 remainder: a successful protected run binds pending even if every artifact read fails', async () => {
+  const { gh } = controllerGh({ pull: { number: 7, head: candidate } });
+  const run = controllerRun(candidate, { id: 801, run_attempt: 2 });
   const wf = readFileSync(new URL('../../.github/workflows/trusted-admission-controller.yml', import.meta.url), 'utf8');
   assert.match(wf, /^run-name: admission-request\/\$\{\{ github.event.pull_request.number \}\}\/\$\{\{ github.event.pull_request.head.sha \}\}$/m);
   const { ctx, checks } = setup();
@@ -749,6 +805,203 @@ void test('F04 remainder: a successful protected run binds pending even if every
   assert.deepEqual(decisionOf(checks.canonical()[0]).request, { runId: 801, attempt: 2 });
   await assert.rejects(controllerSubject(gh, policySha, { ...run, display_title: 'legacy title' }), /offline/);
   await assert.rejects(controllerSubject(gh, policySha, { ...run, event: 'pull_request' }), /producer/);
+});
+
+void test('TA-NEW-01 controllerSubject never reads the controller at the candidate-controlled ref', async () => {
+  // The real run verbatim: develop 63f35b8 ran it for PR #103 at head 94d9916.
+  const revision = '63f35b8f9a202c320e60d8975ee6b1fd8adc37ee';
+  const head = realController.head_sha;
+  const gh = (manifest?: RequestManifest) =>
+    controllerGh({ pull: { number: 103, head }, candidateRef: head, manifest, repositoryId: realController.repository.id });
+  const titled = gh();
+  assert.deepEqual(await controllerSubject(titled.gh, revision, realController),
+    { candidateSha: head, pullRequest: 103, request: { runId: 45012305782, attempt: 1 } });
+  assert.deepEqual(titled.calls, ['pulls/103']);
+  // Without a run-name, the manifest's own policy SHA is the only ref read.
+  const untitled = { ...realController, display_title: 'Trusted admission controller' };
+  const manifest: RequestManifest = { ...controllerManifest(untitled, { candidateSha: head, pullRequest: 103,
+    policySha: revision, baseSha: revision, repositoryId: realController.repository.id }) };
+  const legacy = gh(manifest);
+  assert.deepEqual(await controllerSubject(legacy.gh, revision, untitled),
+    { candidateSha: head, pullRequest: 103, request: { runId: 45012305782, attempt: 1 } });
+  assert.ok(!legacy.calls.some(path => path.includes(`ref=${head}`)), legacy.calls.join(' '));
+  // PRA-F-02: the controller file is not read at all; GitHub runs the default branch's YAML.
+  assert.ok(!legacy.calls.some(path => path.startsWith('contents/')), legacy.calls.join(' '));
+});
+
+void test('TA-NEW-01 controllerSubject denies foreign, moved or unbound controller runs', async () => {
+  const pull = { number: 7, head: candidate };
+  // Every case is denied before the fix too; TA_FIXTURE_BASELINE=1 checks only that it is denied.
+  const baseline = process.env.TA_FIXTURE_BASELINE === '1';
+  const deny = async (name: string, run: Parameters<typeof controllerSubject>[2], options: Parameters<typeof controllerGh>[0], error: RegExp,
+    stale?: boolean) => {
+    await assert.rejects(controllerSubject(controllerGh({ candidateRef: candidate, ...options }).gh, policySha, run), (thrown: Error) => {
+      if (baseline) return true;
+      assert.match(thrown.message, error, name);
+      // PRA-F-01: a title-path deny is permanent (never retried); stale = the PR moved on.
+      if (stale !== undefined) assert.deepEqual({ name: thrown.name, stale: (thrown as Error & { stale?: boolean }).stale },
+        { name: 'SubjectDenied', stale }, name);
+      return true;
+    }, name);
+  };
+  await deny('run-name SHA differs from the run head', controllerRun(candidate, { display_title: `admission-request/7/${'e'.repeat(40)}` }),
+    { pull }, /run-name differs from its run head/, false);
+  await deny('PR closed', controllerRun(candidate), { pull: { ...pull, state: 'closed' } }, /not open into develop/, true);
+  await deny('PR base is not develop', controllerRun(candidate), { pull: { ...pull, base: 'master' } }, /not open into develop/, true);
+  await deny('PR head moved', controllerRun(candidate), { pull: { ...pull, head: 'e'.repeat(40) } }, /PR head changed/, true);
+  await deny('push run of the same file', controllerRun(candidate, { event: 'push' }), { pull }, /producer/, false);
+  await deny('unsuccessful controller', controllerRun(candidate, { conclusion: 'failure' }), { pull }, /producer/, false);
+  await deny('fork head repository', controllerRun(candidate, { head_repository: { id: 1 } }), { pull }, /producer/, false);
+  const untitled = controllerRun(candidate, { display_title: 'Trusted admission controller' });
+  await deny('manifest candidate differs from the run head', untitled,
+    { manifest: controllerManifest(untitled, { candidateSha: 'e'.repeat(40) }) }, /Foreign or invalid controller request/);
+  await deny('manifest policy SHA is not on protected develop', untitled,
+    { manifest: controllerManifest(untitled), compare: 'diverged' }, /identical/);
+  await deny('another workflow id', untitled,
+    { manifest: controllerManifest(untitled), workflowId: realController.workflow_id + 1 }, /producer identity/);
+});
+
+// PRA-F-01: the publisher job runs the real CLI (publish.ts -> main) with the App key, against a fake
+// GitHub API that keeps check runs in memory. A permanent deny must end the job at once instead of
+// holding the single develop writer until the job deadline; a transient read error is still retried.
+// The fake setTimeout logs every retry pause (>= 1 s), fires it at once, and aborts with exit 97 after
+// five, so a retried permanent deny fails fast instead of looping until the deadline.
+function publisherRun(t: import('node:test').TestContext, pulls: Array<{ status: number; body?: unknown }>,
+  run: Record<string, unknown> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'admission-publisher-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const repo = join(dir, 'repo');
+  mkdirSync(join(repo, 'tools/trusted-admission'), { recursive: true });
+  const env = { ...process.env, GIT_AUTHOR_DATE: '2026-11-22T00:00:00Z', GIT_COMMITTER_DATE: '2026-11-22T00:00:00Z' };
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
+  git('init', '--quiet', '--initial-branch=develop');
+  git('config', 'user.name', 'Admission fixture');
+  git('config', 'user.email', 'fixture@example.invalid');
+  writeFileSync(join(repo, 'tools/trusted-admission/approval-policy.json'),
+    readFileSync(new URL('../../tools/trusted-admission/approval-policy.json', import.meta.url)));
+  git('add', '--all');
+  git('commit', '--quiet', '-m', 'develop');
+  const revision = git('rev-parse', 'HEAD');
+  const repository = 'example/repository';
+  const repositoryId = realController.repository.id;
+  const key = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  const calls = join(dir, 'calls.log');
+  const preload = join(dir, 'fake-api.mjs');
+  writeFileSync(preload, String.raw`
+import { appendFileSync } from 'node:fs';
+const log = line => appendFileSync(${JSON.stringify(calls)}, line + '\n');
+const api = 'https://api.github.com', repoPath = '/repos/${repository}', repoApi = api + repoPath, repositoryId = ${repositoryId}, appId = ${appId};
+const pulls = ${JSON.stringify(pulls)}; let pullReads = 0;
+const runs = []; let next = 5000;
+const json = (body, status = 200) => Response.json(body ?? { message: 'fake' }, { status });
+const stored = run => structuredClone(run);
+const realSetTimeout = globalThis.setTimeout; let pauses = 0;
+globalThis.setTimeout = (fn, ms, ...args) => {
+  if (ms >= 1000) { log('PAUSE ' + ms); if (++pauses > 5) { log('ABORT retried past five pauses'); process.exit(97); } ms = 0; }
+  return realSetTimeout(fn, ms, ...args);
+};
+globalThis.fetch = async (input, init = {}) => {
+  const url = new URL(String(input)); const method = init.method ?? 'GET'; const path = url.origin + url.pathname;
+  log(method + ' ' + path);
+  const body = init.body ? JSON.parse(init.body) : undefined;
+  if (method === 'GET' && path === repoApi + '/actions/runs/900/attempts/1/jobs') return json({ total_count: 1, jobs: [{
+    run_id: 900, run_attempt: 1, name: 'publish', status: 'in_progress', started_at: new Date().toISOString() }] });
+  if (method === 'GET' && path === repoApi + '/installation') return json({ id: 77, app_id: appId });
+  if (method === 'POST' && path === api + '/app/installations/77/access_tokens') return json({ token: 'ghs_fixture',
+    permissions: { checks: 'write' }, repositories: [{ id: repositoryId }] });
+  if (method === 'GET' && path === repoApi) return json({ id: repositoryId, default_branch: 'develop' });
+  if (method === 'GET' && path === repoApi + '/branches/develop') return json({ protected: true, commit: { sha: '${revision}' } });
+  if (method === 'GET' && path === repoApi + '/pulls/103') { const r = pulls[Math.min(pullReads++, pulls.length - 1)]; return json(r.body, r.status); }
+  const listed = /^\/commits\/([0-9a-f]{40})\/check-runs$/.exec(url.pathname.slice(repoPath.length));
+  if (method === 'GET' && listed) {
+    const all = runs.filter(r => r.head_sha === listed[1] && r.name === url.searchParams.get('check_name'));
+    const page = Number(url.searchParams.get('page')); const size = Number(url.searchParams.get('per_page'));
+    return json({ total_count: all.length, check_runs: all.slice((page - 1) * size, page * size).map(stored) });
+  }
+  if (method === 'POST' && path === repoApi + '/check-runs') {
+    const id = next++;
+    const r = { id, name: body.name, head_sha: body.head_sha, external_id: body.external_id, status: body.status,
+      conclusion: body.conclusion, url: repoApi + '/check-runs/' + id, app: { id: appId }, output: body.output };
+    runs.push(r); log('WROTE ' + r.name + ' ' + r.conclusion + ' ' + r.output.title); return json(stored(r), 201);
+  }
+  const one = /^\/check-runs\/([0-9]+)$/.exec(url.pathname.slice(repoPath.length));
+  const found = one && runs.find(r => r.id === Number(one[1]));
+  if (method === 'GET' && found) return json(stored(found));
+  if (method === 'PATCH' && found) {
+    Object.assign(found, { name: body.name, external_id: body.external_id, status: body.status, conclusion: body.conclusion, output: body.output });
+    log('WROTE ' + found.name + ' ' + found.conclusion + ' ' + found.output.title); return json(stored(found));
+  }
+  throw new Error('offline ' + method + ' ' + path);
+};
+`);
+  const eventFile = join(dir, 'event.json');
+  writeFileSync(eventFile, JSON.stringify({ action: 'completed', workflow_run: { ...realController, ...run } }));
+  const result = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), '--import', preload,
+    new URL('../../tools/trusted-admission/publish.ts', import.meta.url).pathname], {
+    cwd: repo, encoding: 'utf8', timeout: 60_000, env: {
+      ...env, GH_TOKEN: 'offline-fixture', GITHUB_REPOSITORY: repository, GITHUB_REPOSITORY_ID: String(repositoryId),
+      GITHUB_API_URL: 'https://api.github.com', GITHUB_WORKFLOW_SHA: revision, GITHUB_REF: 'refs/heads/develop',
+      GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/trusted-admission-publish.yml@refs/heads/develop`,
+      GITHUB_EVENT_NAME: 'workflow_run', GITHUB_EVENT_PATH: eventFile, GITHUB_RUN_ID: '900', GITHUB_RUN_ATTEMPT: '1',
+      ADMISSION_APP_PRIVATE_KEY: key, ADMISSION_APP_ID: String(appId),
+    },
+  });
+  const log = existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n') : [];
+  return {
+    result, log,
+    pauses: log.filter(line => line.startsWith('PAUSE ')).length,
+    pullReads: log.filter(line => line === `GET https://api.github.com/repos/${repository}/pulls/103`).length,
+    checkWrites: log.filter(line => /^(POST|PATCH) https:\/\/api\.github\.com\/repos\/[^/]+\/[^/]+\/check-runs/.test(line)).length,
+    canonicalWrites: log.filter(line => line.startsWith(`WROTE ${canonicalName('develop')} `)),
+  };
+}
+const pullBody = (patch: Record<string, unknown> = {}) => ({ number: 103, state: 'open',
+  base: { ref: 'develop', repo: { id: realController.repository.id } }, head: { sha: realController.head_sha }, ...patch });
+
+void test('PRA-F-01 a stale controller subject ends the publisher at once: no retry pause, no pending mark', t => {
+  for (const [name, body] of [
+    ['PR head changed', pullBody({ head: { sha: 'e'.repeat(40) } })],
+    ['PR closed', pullBody({ state: 'closed' })],
+    ['PR merged', pullBody({ state: 'closed', merged: true })],
+    ['PR base is not develop', pullBody({ base: { ref: 'master', repo: { id: realController.repository.id } } })],
+  ] as const) {
+    const { result, log, pauses, pullReads, checkWrites } = publisherRun(t, [{ status: 200, body }]);
+    const why = `${name}: ${log.join(' | ')} | ${result.stderr}`;
+    assert.equal(pauses, 0, why);
+    assert.equal(result.status, 0, why);
+    assert.equal(pullReads, 1, why);
+    assert.equal(checkWrites, 0, why);
+    assert.match(result.stdout, /^controller subject denied, no pending mark: .*"stale":true/m, why);
+    assert.doesNotMatch(result.stdout, /^pending:/m, why);
+  }
+});
+
+void test('PRA-F-01 a foreign controller producer fails the publisher at once without a retry pause', t => {
+  for (const [name, run] of [
+    ['pull_request run of the controller file', { event: 'pull_request' }],
+    ['run-name SHA differs from the run head', { display_title: `admission-request/103/${'e'.repeat(40)}` }],
+  ] as const) {
+    const { result, log, pauses, pullReads, checkWrites } = publisherRun(t, [{ status: 200, body: pullBody() }], run);
+    const why = `${name}: ${log.join(' | ')} | ${result.stderr}`;
+    assert.equal(pauses, 0, why);
+    assert.equal(result.status, 1, why);
+    assert.equal(pullReads, 0, why);
+    assert.equal(checkWrites, 0, why);
+    assert.match(result.stdout, /^controller subject denied, no pending mark: .*"stale":false/m, why);
+    assert.match(result.stderr, /Admission publisher error: (Unexpected controller producer|Controller run-name differs)/, why);
+  }
+});
+
+void test('PRA-F-01 a transient GitHub read error (502, 429) is retried and then marks the subject pending', t => {
+  for (const status of [502, 429]) {
+    const { result, log, pauses, canonicalWrites } = publisherRun(t, [{ status }, { status: 200, body: pullBody() }]);
+    const why = `HTTP ${status}: ${log.join(' | ')} | ${result.stderr}`;
+    assert.equal(result.status, 0, why);
+    assert.equal(pauses, 1, why);
+    // The pending mark: the canonical check lowered to failure, naming this controller request.
+    assert.deepEqual(canonicalWrites, [`WROTE ${canonicalName('develop')} failure Denied`], why);
+    assert.match(result.stdout, new RegExp(`^pending: .*"request":\\{"runId":${realController.id},"attempt":1\\}`, 'm'), why);
+  }
 });
 
 void test('F05 remainder: invalidateBy reached inside freshness forbids both POST and PATCH success', async () => {

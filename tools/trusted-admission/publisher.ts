@@ -482,6 +482,8 @@ async function retryRead<T>(read: () => Promise<T>, pause: (ms: number) => Promi
     try {
       return await read();
     } catch (error) {
+      // Permanent: waiting cannot change the answer and would hold the single writer slot.
+      if (error instanceof control.SubjectDenied) throw error;
       const delay = Math.min(30_000, 1_000 * (attempt + 1));
       if (deadline === undefined ? attempt === 2 : Date.now() + delay + 30_000 >= deadline) throw error;
       await pause(delay);
@@ -551,7 +553,17 @@ export async function main(appKey: string) {
     if (run.path === controllerPath || run.path.startsWith(`${controllerPath}@`)) {
       const completed = z.object({ workflow_run: control.completedControllerSchema }).parse(event).workflow_run;
       if (completed.conclusion !== 'success') return;
-      const pending = await retryRead(() => control.controllerSubject(gh, revision, completed), sleep, jobDeadline);
+      let pending;
+      try {
+        pending = await retryRead(() => control.controllerSubject(gh, revision, completed), sleep, jobDeadline);
+      } catch (error) {
+        if (!(error instanceof control.SubjectDenied)) throw error;
+        report('controller subject denied, no pending mark:', {
+          controllerRunId: completed.id, attempt: completed.run_attempt, stale: error.stale, reason: error.message });
+        // A stale subject is routine (the PR moved on); anything else is not the protected producer.
+        if (error.stale) return;
+        throw error;
+      }
       const ctx = ctxFor(pending.candidateSha, pending.pullRequest);
       if (shadow) report('shadow pending mark:', pending);
       else report('pending:', await markPending(ctx, pending.request, pending.pullRequest));

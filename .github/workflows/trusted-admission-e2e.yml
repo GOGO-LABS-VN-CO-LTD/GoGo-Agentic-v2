@@ -8,9 +8,9 @@ on:
         options: [scope, receipt, aggregate-only, timeout, app]
         required: true
       fixture:
-        description: Expected PR diff for scope, receipt or aggregate-only
+        description: Expected PR diff for scope, receipt, aggregate-only or app
         type: choice
-        options: [adr, readme, mixed]
+        options: [adr, readme, mixed, runtime-rename, policy-edit]
       pull_request:
         description: Open fixture PR number
         type: string
@@ -23,6 +23,12 @@ on:
         options: [develop, master]
       evidence_run:
         description: Executor run ID for receipt, or legacy CI run ID for aggregate-only
+        type: string
+      incomplete_run:
+        description: Protected executor run missing a gate or proof for aggregate-only
+        type: string
+      control_run:
+        description: Protected executor run with v2 and all five shards for aggregate-only
         type: string
       app_ready:
         description: Owner has completed the canary and S3 checkpoint

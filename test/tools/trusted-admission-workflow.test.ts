@@ -7,7 +7,9 @@ import { test } from 'node:test';
 import { bindJobs, executionSubject, gateStep, observedProducer, verifierJobs } from '../../tools/trusted-admission/control.ts';
 import { hash, policyPath, policySchema, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
 import type { RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
+import { legacyGateEvidence, requireCurrentDecisionRequest, requireLegacyPullRequest } from '../../tools/trusted-admission/e2e.ts';
 import { guestResult, requireGuestImage } from '../../tools/trusted-admission/gate.ts';
+import { masterTipCompletion } from '../../tools/trusted-admission/publisher.ts';
 import type { GitHub, Job, Run } from '../../tools/trusted-admission/github.ts';
 
 const workflowText = (file: string) => readFileSync(
@@ -316,8 +318,47 @@ void test('S4 evidence workflow uses a read-only job token and a bounded, isolat
   assert.match(workflow, /name: Completion marker/);
   assert.match(workflow, /node tools\/trusted-admission\/e2e\.ts/);
   assert.match(workflow, /app_ready:[\s\S]*?default: false/);
+  assert.match(workflow, /incomplete_run:[\s\S]*?control_run:/);
+  assert.match(workflow, /options: \[adr, readme, mixed, runtime-rename, policy-edit\]/);
   assert.doesNotMatch(workflow, /secrets\.|environment:|:\s+write\b|pull_request\.head/);
   assert.deepEqual(workflow.match(/^ +ref:.*$/gm), ['          ref: ${{ github.workflow_sha }}']);
+});
+
+void test('S4 aggregate evidence binds PR, target, base and every expected legacy gate', () => {
+  const binding: RequestManifest['binding'] = {
+    repositoryId: 819, pullRequest: 82, target: 'master', baseSha: 'c'.repeat(40), mergeBaseSha: 'd'.repeat(40),
+    candidateSha: 'e'.repeat(40), policySha: sha, policyVersion: 1, policyDigest: hash('policy'),
+    targetDigest: hash('policy'), proposedDigest: hash('policy'), policyChanged: false, scope: 'full',
+    rosterDigest: hash('roster'),
+  };
+  const legacy = { ...run, event: 'pull_request', head_sha: binding.candidateSha, pull_requests: [{
+    number: binding.pullRequest, head: { ref: 'fixture', sha: binding.candidateSha },
+    base: { ref: binding.target, sha: binding.baseSha },
+  }] };
+  assert.doesNotThrow(() => requireLegacyPullRequest(legacy, binding));
+  assert.throws(() => requireLegacyPullRequest({ ...legacy, pull_requests: [{ ...legacy.pull_requests[0]!,
+    base: { ref: 'develop', sha: binding.baseSha } }] }, binding));
+
+  const slots = policy.roster.map(gate => gate.slot);
+  const jobs = slots.map((name, index) => ({ ...job(200 + index, 300 + index), name }));
+  assert.equal(legacyGateEvidence(jobs, slots).length, slots.length);
+  assert.throws(() => legacyGateEvidence(jobs.slice(1), slots), /v2/);
+  assert.throws(() => legacyGateEvidence(jobs, ['v2']), /integration-postgres/);
+});
+
+void test('S4 success rejects a journal request newer than the canonical decision request', () => {
+  assert.doesNotThrow(() => requireCurrentDecisionRequest({ runId: 8, attempt: 1 },
+    { request: { runId: 8, attempt: 1 } }));
+  assert.throws(() => requireCurrentDecisionRequest({ runId: 9, attempt: 1 },
+    { request: { runId: 8, attempt: 1 } }), /older admission request/);
+});
+
+void test('S4 master invalidation accepts only same-repository CI completions for protected master pushes', () => {
+  const master = { ...run, path: '.github/workflows/ci.yml', event: 'push', head_branch: 'master' };
+  assert.equal(masterTipCompletion(master, 819), true);
+  assert.equal(masterTipCompletion({ ...master, head_branch: 'develop' }, 819), false);
+  assert.equal(masterTipCompletion({ ...master, event: 'pull_request' }, 819), false);
+  assert.equal(masterTipCompletion({ ...master, repository: { id: 1 } }, 819), false);
 });
 
 void test('S4 App evidence reports NOT RUN before the canary and S3 checkpoint', t => {

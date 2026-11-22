@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -43,20 +43,33 @@ function newRepo(t: TestContext) {
   return { dir, git, text, write, snapshot, reset };
 }
 
-void test('S4 docs-only fixtures classify with the same Git diff in both CI lanes', t => {
+void test('S4 fixtures bind exact paths, rename scope and policy-change state in both CI lanes', t => {
   const { dir, write, snapshot, reset } = newRepo(t);
   for (const fixture of Object.values(fixtures)) {
-    for (const path of fixture.paths) write(path, path.endsWith('.md') ? '# Fixture\n' : 'export {};\n');
+    if (fixture.change === 'policy-edit') continue;
+    const paths = fixture.change === 'rename' ? fixture.paths.slice(1) : fixture.paths;
+    for (const path of paths) write(path, path.endsWith('.md') ? '# Fixture\n' : 'export {};\n');
   }
   const base = snapshot('Common base');
   for (const [name, fixture] of Object.entries(fixtures)) {
     reset(base);
-    for (const path of fixture.paths) write(path, path.endsWith('.md') ? '# Updated fixture\n' : 'export {};\n// S4 fixture\n');
+    if (fixture.change === 'rename') {
+      const [destination, source] = fixture.paths;
+      assert.ok(destination && source);
+      mkdirSync(dirname(join(dir, destination)), { recursive: true });
+      renameSync(join(dir, source), join(dir, destination));
+    } else if (fixture.change === 'policy-edit') {
+      write(policyPath, Buffer.concat([policyBytes, Buffer.from('\n')]));
+    } else {
+      for (const path of fixture.paths) {
+        write(path, path.endsWith('.md') ? '# Updated fixture\n' : 'export {};\n// S4 fixture\n');
+      }
+    }
     const head = snapshot(name, base);
     const { evaluation, policy, changedPaths } = inspect(dir, 'develop', base, head, base);
     assert.deepEqual(changedPaths, fixture.paths);
     assert.equal(evaluation.scope, fixture.scope);
-    assert.equal(evaluation.policyChanged, false);
+    assert.equal(evaluation.policyChanged, fixture.policyChanged);
     assert.deepEqual(selectRoster(policy, evaluation.scope).map(gate => gate.slot), fixture.slots);
     const legacy = spawnSync(process.execPath, [join(root, 'tools/ci-scope.ts'), base, head], {
       cwd: dir, env: { ...process.env, GITHUB_OUTPUT: '' }, encoding: 'utf8',

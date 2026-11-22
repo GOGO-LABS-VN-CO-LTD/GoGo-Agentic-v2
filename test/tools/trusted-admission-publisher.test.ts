@@ -445,10 +445,10 @@ void test('S3 only the publisher workflow can reach the App key, from a protecte
   }
   const text = readFileSync(new URL('trusted-admission-publish.yml', directory), 'utf8');
   const triggers = text.split('\npermissions:\n')[0] ?? '';
-  // No schedule (Owner decides cadence, Q6); invalidation is event-driven on develop pushes.
+  // No schedule (Owner decides cadence, Q6); invalidation is event-driven on protected branch movement.
   assert.deepEqual(triggers.match(/^  [a-z_]+:/gm), ['  workflow_run:', '  push:', '  workflow_dispatch:']);
   assert.match(triggers, /\n  push:\n    branches: \[develop\]\n/);
-  assert.match(triggers, /workflows: \[Trusted admission request, Trusted admission executor\]/);
+  assert.match(triggers, /workflows: \[Trusted admission request, Trusted admission executor, CI\]/);
   assert.doesNotMatch(triggers, /tags:|branches-ignore|paths/);
   assert.match(text, /\npermissions:\n  contents: read\n  actions: read\n  checks: read\n  pull-requests: read\njobs:/);
   assert.doesNotMatch(text, /:\s+write\b|actions\/cache|\bcache:/);

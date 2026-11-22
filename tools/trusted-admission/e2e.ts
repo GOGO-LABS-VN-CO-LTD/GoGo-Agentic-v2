@@ -7,9 +7,12 @@ import { hash, selectRoster, sha, target } from './contract.ts';
 import { currentPR, evaluation, requireCurrentBinding, runtime, trigger, verifyExecution } from './control.ts';
 import { fixtureName, fixtures } from './e2e-fixtures.ts';
 import { GitHub, numericId } from './github.ts';
+import type { Job, Run } from './github.ts';
 import { approvalPolicyPath, approvalPolicySchema, authenticCheck, canonicalName, checkRunSchema, decisionSchema,
-  ledgerName, readLedger, stillValid } from './ledger.ts';
+  ledgerName, newerRequest, readLedger, stillValid } from './ledger.ts';
+import type { Attempt, Decision } from './ledger.ts';
 import { history, opsName, readOps } from './queue.ts';
+import type { Evaluation, RequestManifest } from './contract.ts';
 
 const workflowFile = 'trusted-admission-e2e.yml';
 const runId = z.string().regex(/^[1-9]\d{0,15}$/).transform(Number).pipe(numericId);
@@ -17,7 +20,8 @@ const appExpected = z.enum(['success', 'failure', 'newest-failed']);
 const inputsSchema = z.object({
   scenario: z.enum(['scope', 'receipt', 'aggregate-only', 'timeout', 'app']),
   fixture: z.string().optional(), pull_request: z.string().optional(), candidate_sha: z.string().optional(),
-  branch: z.string().optional(), evidence_run: z.string().optional(), prior_run: z.string().optional(),
+  branch: z.string().optional(), evidence_run: z.string().optional(), incomplete_run: z.string().optional(),
+  control_run: z.string().optional(), prior_run: z.string().optional(),
   app_ready: z.enum(['true', 'false']).optional(), app_expected: z.string().optional(),
 });
 
@@ -44,24 +48,76 @@ async function timeoutEvidence(gh: GitHub) {
   return { id, attempt, job, needsProviderLog: job.conclusion !== 'timed_out' };
 }
 
-async function legacyAggregate(gh: GitHub, id: number, candidateSha: string) {
+type Fixture = typeof fixtures[keyof typeof fixtures];
+type Inspected = { evaluation: Evaluation; policy: Parameters<typeof selectRoster>[0]; changedPaths: string[] };
+
+function requireFixture(inspected: Inspected, fixture: Fixture) {
+  assert.deepEqual(inspected.changedPaths.toSorted(), [...fixture.paths].sort());
+  assert.equal(inspected.evaluation.scope, fixture.scope);
+  assert.equal(inspected.evaluation.policyChanged, fixture.policyChanged);
+  assert.deepEqual(selectRoster(inspected.policy, fixture.scope).map(gate => gate.slot), fixture.slots);
+}
+
+export function requireCurrentDecisionRequest(latestRequest: Attempt | null, decision: Pick<Decision, 'request'>) {
+  assert.equal(newerRequest(latestRequest, decision.request), false,
+    'Canonical success belongs to an older admission request');
+}
+
+export function requireLegacyPullRequest(run: Run, binding: RequestManifest['binding']) {
+  z.tuple([z.object({
+    number: z.literal(binding.pullRequest),
+    head: z.object({ sha: z.literal(binding.candidateSha) }),
+    base: z.object({ ref: z.literal(binding.target), sha: z.literal(binding.baseSha) }),
+  })]).parse(run.pull_requests);
+}
+
+export function legacyGateEvidence(jobs: Job[], expectedSlots: readonly string[]) {
+  const expected = new Set(expectedSlots);
+  return fixtures.mixed.slots.map(slot => {
+    const matching = jobs.filter(job => job.name === slot);
+    const successful = matching.filter(job => job.status === 'completed' && job.conclusion === 'success');
+    assert.equal(successful.length, expected.has(slot) ? 1 : 0,
+      `Legacy ${slot} result does not match the fixture roster`);
+    return { slot, jobs: matching.map(({ id, status, conclusion }) => ({ id, status, conclusion })) };
+  });
+}
+
+async function legacyAggregate(gh: GitHub, id: number, binding: RequestManifest['binding'], fixture: Fixture) {
   const registered = z.object({ id: numericId, path: z.literal('.github/workflows/ci.yml') })
     .parse(await gh.json('actions/workflows/ci.yml'));
   const run = await gh.run(id);
   assert.equal(run.repository.id, gh.context.id);
   assert.equal(run.head_repository.id, gh.context.id);
-  assert.equal(run.head_sha, candidateSha);
+  assert.equal(run.head_sha, binding.candidateSha);
   assert.equal(run.workflow_id, registered.id);
   assert.equal(run.event, 'pull_request');
   assert.equal(run.status, 'completed');
+  requireLegacyPullRequest(run, binding);
   const jobs = await gh.jobs(run);
+  const gates = legacyGateEvidence(jobs, fixture.slots);
   const aggregates = jobs.filter(job => job.name === 'integration');
   assert.equal(aggregates.length, 1);
   const aggregate = aggregates[0]!;
   assert.equal(aggregate.status, 'completed');
   assert.equal(aggregate.conclusion, 'success');
-  return { runId: run.id, attempt: run.run_attempt, aggregateJobId: aggregate.id,
+  return { runId: run.id, attempt: run.run_attempt, aggregateJobId: aggregate.id, gates,
     jobs: jobs.map(({ id: jobId, name, conclusion }) => ({ jobId, name, conclusion })) };
+}
+
+async function protectedExecutor(gh: GitHub, id: number, revision: string) {
+  const path = '.github/workflows/trusted-admission-executor.yml';
+  const registered = z.object({ id: numericId, path: z.literal(path) })
+    .parse(await gh.json('actions/workflows/trusted-admission-executor.yml'));
+  const run = await gh.run(id);
+  assert.equal(run.repository.id, gh.context.id);
+  assert.equal(run.head_repository.id, gh.context.id);
+  assert.equal(run.head_sha, revision);
+  assert.equal(run.workflow_id, registered.id);
+  assert.ok(run.path === path || run.path === `${path}@develop` || run.path === `${path}@refs/heads/develop`);
+  assert.equal(run.event, 'workflow_run');
+  assert.equal(run.status, 'completed');
+  assert.equal(run.run_attempt, 1, 'The proof-negative executor must be a fresh request, not a rerun');
+  return run;
 }
 
 const previousAppSnapshot = z.object({
@@ -112,8 +168,15 @@ async function appEvidence(gh: GitHub, revision: string, inputs: z.infer<typeof 
   assert.equal(decision.admit, expected === 'success');
   const ledger = readLedger(await checks.list(candidateSha, ledgerName(branch)), policy, subject, checks.repoApi);
   const ops = await readOps({ checks, policy, subject });
+  const opHistory = history(ops);
+  const fixture = inputs.fixture ? fixtures[fixtureName.parse(inputs.fixture)] : null;
+  const inspected = fixture ? await evaluation(gh, pr, candidateSha, revision, branch) : null;
+  if (fixture && inspected) {
+    requireFixture(inspected, fixture);
+    if (fixture.appExpected) assert.equal(expected, fixture.appExpected);
+  }
   if (expected === 'success') {
-    const { evaluation: binding } = await evaluation(gh, pr, candidateSha, revision, branch);
+    const { evaluation: binding } = inspected ?? await evaluation(gh, pr, candidateSha, revision, branch);
     assert.deepEqual(decision.evaluation, binding);
     if (binding.policyChanged) assert.ok(decision.approval, 'Policy changes require an Owner approval');
     assert.equal(decision.pullRequest, pr);
@@ -125,6 +188,14 @@ async function appEvidence(gh: GitHub, revision: string, inputs: z.infer<typeof 
       { runId: receipt.controllerArtifact.runId, attempt: receipt.controllerArtifact.attempt });
     const validity = stillValid(decision, ledger, policy, binding.policyDigest, new Date());
     assert.ok(validity.valid, validity.reason);
+    requireCurrentDecisionRequest(opHistory.latestRequest, decision);
+  } else if (fixture?.appExpected === 'failure') {
+    assert.ok(inspected);
+    assert.deepEqual(decision.evaluation, inspected.evaluation);
+    assert.equal(decision.pullRequest, pr);
+    assert.equal(decision.reason, 'policy change: no Owner approval');
+    assert.equal(decision.approval, null);
+    assert.ok(decision.executor, 'A policy denial must retain the verified executor');
   }
 
   let transition;
@@ -164,7 +235,7 @@ async function appEvidence(gh: GitHub, revision: string, inputs: z.infer<typeof 
   return { subject, pr, appId: policy.appId, checkedAt: new Date().toISOString(), decision, ledger,
     checks: all.map(check => ({ id: check.id, externalId: check.external_id, conclusion: check.conclusion })),
     latestId: latest.id, merge, transition, opsContext: opsName(branch),
-    operations: ops.map(({ run, op }) => ({ id: run.id, op })), latestRequest: history(ops).latestRequest };
+    operations: ops.map(({ run, op }) => ({ id: run.id, op })), latestRequest: opHistory.latestRequest };
 }
 
 async function main() {
@@ -202,10 +273,7 @@ async function main() {
   const candidate = sha.parse(inputs.candidate_sha);
   const inspected = await evaluation(gh, pr, candidate, revision, branch);
   const binding = { ...inspected.evaluation, repositoryId: gh.context.id, pullRequest: pr };
-  assert.deepEqual(inspected.changedPaths.toSorted(), [...fixture.paths].sort());
-  assert.equal(inspected.evaluation.scope, fixture.scope);
-  assert.equal(inspected.evaluation.policyChanged, false);
-  assert.deepEqual(selectRoster(inspected.policy, fixture.scope).map(gate => gate.slot), fixture.slots);
+  requireFixture(inspected, fixture);
   const evaluated = { fixture: name, fixtureDigest: hash(JSON.stringify(fixture)), ...inspected };
   if (scenario === 'scope') {
     await requireCurrentBinding(gh, binding);
@@ -214,11 +282,29 @@ async function main() {
 
   const id = runId.parse(inputs.evidence_run);
   if (scenario === 'aggregate-only') {
-    const baseline = await legacyAggregate(gh, id, candidate);
+    assert.equal(name, 'mixed', 'aggregate-only requires the full v2 plus five-shard fixture');
+    const baseline = await legacyAggregate(gh, id, binding, fixture);
     await assert.rejects(verifyExecution(gh, revision, id, baseline.attempt), /Workflow producer identity/);
+    const incompleteId = runId.parse(inputs.incomplete_run);
+    const incomplete = await protectedExecutor(gh, incompleteId, revision);
+    await assert.rejects(verifyExecution(gh, revision, incomplete.id, incomplete.run_attempt), error => {
+      assert.ok(error instanceof Error);
+      assert.doesNotMatch(error.message, /producer identity/, 'The negative run must be the protected executor');
+      assert.match(error.message, /executor|artifact|proof|gate|job|receipt/i,
+        'The protected executor must fail because its proof is incomplete');
+      return true;
+    });
+    const controlId = runId.parse(inputs.control_run);
+    assert.notEqual(incompleteId, controlId);
+    const controlRun = await protectedExecutor(gh, controlId, revision);
+    const control = await verifyExecution(gh, revision, controlRun.id, controlRun.run_attempt);
+    assert.deepEqual(control.binding, binding);
+    assert.deepEqual(control.verifiedJobs.map(job => job.slot), fixture.slots);
     await requireCurrentBinding(gh, binding);
-    return write('PASS', { ...evaluated, baseline, failBefore: 'legacy integration aggregate succeeded without an admission receipt',
-      passAfter: 'protected verifier rejected a legacy producer' });
+    return write('PASS', { ...evaluated, baseline,
+      negative: { runId: incomplete.id, attempt: incomplete.run_attempt, conclusion: incomplete.conclusion }, control,
+      failBefore: 'legacy integration aggregate and a protected executor missing proof were insufficient',
+      passAfter: 'protected verifier accepted only the full v2 plus five-shard receipt' });
   }
 
   const receipt = await verifyExecution(gh, revision, id, 1);

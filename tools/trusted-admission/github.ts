@@ -8,10 +8,12 @@ import type { Evaluation, Evidence } from './contract.ts';
 
 export const numericId = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const repositoryId = z.object({ id: numericId });
+const pullRequestRef = z.object({ ref: z.string(), sha });
 export const runSchema = z.object({
   id: numericId, run_attempt: numericId, workflow_id: numericId, path: z.string(),
   event: z.string(), status: z.string(), conclusion: z.string().nullable(), head_sha: sha,
   head_branch: z.string().nullable(),
+  pull_requests: z.array(z.object({ number: numericId, head: pullRequestRef, base: pullRequestRef })).optional(),
   repository: repositoryId, head_repository: repositoryId,
 });
 export const stepSchema = z.object({

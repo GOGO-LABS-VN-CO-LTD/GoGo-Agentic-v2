@@ -1,10 +1,10 @@
 name: Trusted admission publish
 on:
-  # Controller completion marks the new request pending; executor completion publishes.
+  # Controller/executor completion publishes. CI completion on a master push invalidates from protected develop.
   workflow_run:
-    workflows: [Trusted admission request, Trusted admission executor]
+    workflows: [Trusted admission request, Trusted admission executor, CI]
     types: [completed]
-  # Event-driven invalidation: every develop push re-judges open PRs against the new tip.
+  # A direct develop push remains the protected-policy invalidation path.
   push:
     branches: [develop]
   workflow_dispatch:

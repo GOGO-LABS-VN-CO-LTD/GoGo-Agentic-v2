@@ -4,7 +4,8 @@ import { hash, scopeSchema, sha, target } from './contract.ts';
 import type { Evaluation } from './contract.ts';
 import { installationToken, RestChecks } from './app.ts';
 import * as control from './control.ts';
-import { GitHub } from './github.ts';
+import { GitHub, runSchema } from './github.ts';
+import type { Run } from './github.ts';
 import { policyDigestAt } from './inspect.ts';
 import type { ChecksApi, CheckWrite } from './app.ts';
 import {
@@ -419,6 +420,14 @@ export async function appChecks(env: NodeJS.ProcessEnv, key: string, policy: App
 
 const publisherFile = 'trusted-admission-publish.yml';
 const controllerPath = '.github/workflows/trusted-admission-controller.yml';
+const ciPath = '.github/workflows/ci.yml';
+
+/** CI completion on a protected master push wakes the publisher running from protected develop. */
+export function masterTipCompletion(run: Run, repositoryId: number): boolean {
+  return run.repository.id === repositoryId && run.head_repository.id === repositoryId &&
+    (run.path === ciPath || run.path.startsWith(`${ciPath}@`)) && run.event === 'push' &&
+    run.head_branch === 'master' && run.status === 'completed';
+}
 
 /**
  * Executor completion. Only a verification failure turns into a denial for the subject the
@@ -555,8 +564,16 @@ export async function main(appKey: string) {
 
   const eventName = process.env.GITHUB_EVENT_NAME;
   if (eventName === 'workflow_run') {
-    const run = z.object({ action: z.literal('completed'), workflow_run: z.object({
-      id: z.number(), run_attempt: z.number(), path: z.string() }) }).parse(event).workflow_run;
+    const run = z.object({ action: z.literal('completed'), workflow_run: runSchema }).parse(event).workflow_run;
+    if (masterTipCompletion(run, gh.context.id)) {
+      const current = await control.currentTarget(gh, 'master');
+      if (run.head_sha !== current) {
+        report('master moved; the run for the newer tip sweeps:', { observed: run.head_sha, current });
+        return;
+      }
+      await sweepAll('master');
+      return;
+    }
     if (run.path === controllerPath || run.path.startsWith(`${controllerPath}@`)) {
       const completed = z.object({ workflow_run: control.completedControllerSchema }).parse(event).workflow_run;
       if (completed.conclusion !== 'success') return;

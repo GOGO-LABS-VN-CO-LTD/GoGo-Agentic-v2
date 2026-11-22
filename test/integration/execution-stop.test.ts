@@ -60,6 +60,11 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
   const inventoryDir = join(host, 'inventory');
   const opened: ProviderSlots[] = [];
   const openSlots = () => { const slots = new ProviderSlots(slotFile); opened.push(slots); return slots; };
+  const closeSlots = (slots: ProviderSlots) => {
+    const index = opened.indexOf(slots);
+    if (index >= 0) opened.splice(index, 1);
+    slots.close();
+  };
   t.after(async () => {
     for (const slots of opened) slots.close();
     const left = await docker(['container', 'ls', '-aq', '--no-trunc', '--filter', `ancestor=${tag}`], { timeout: 15_000 });
@@ -196,7 +201,7 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     assert.ok(lost.outcome === 'stop_unconfirmed' && lost.reason === 'removal_unconfirmed', JSON.stringify(lost));
     assert.equal(firstSlots.claim('codex', thirdTenant, 'replacement', randomUUID()), null);
     firstSlots.withdrawQueued('codex', thirdTenant, 'replacement');
-    firstSlots.close();
+    closeSlots(firstSlots);
     // A different daemon identity after restart never reconciles the record.
     const otherDaemon = lifecycle(docker, openSlots(), { daemonId: 'unrelated-daemon' });
     assert.ok((await otherDaemon.reconcile()).some(entry => entry.slotNonce === process.identity.slotNonce && entry.outcome === 'skipped'));

@@ -61,8 +61,9 @@ const supervisorState = z.object({
 export type SupervisorState = z.infer<typeof supervisorState>;
 const procList = z.array(z.object({ pid: z.int().positive(), ppid: z.int().nonnegative(), pgid: z.int().nonnegative(), start: processStartSchema }));
 
+// Bearer first, so the whole credential phrase is replaced before the token pattern matches.
 const secrets = [
-  /\bsk-(?:ant-)?[A-Za-z0-9_-]{8,}/g, /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
+  /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, /\bsk-(?:ant-)?[A-Za-z0-9_-]{8,}/g, /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
   /\bAKIA[0-9A-Z]{16}\b/g, /\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}/g,
 ];
 // Stored output never carries provider credentials or bearer material.
@@ -201,7 +202,7 @@ export class ProcessLifecycle {
     if (await this.#daemon() !== this.config.daemonId) return { kind: 'ended', result: this.#neverStarted(record, absent()) };
     const limits = this.#limits;
     const created = await this.docker(['create', '--init', '--name', name, '--label', `${SLOT_LABEL}=${nonce}`,
-      '--label', `${ATTEMPT_LABEL}=${request.attemptId}`, ...controls, '--memory=256m', '--network=none',
+      '--label', `${ATTEMPT_LABEL}=${request.attemptId}`, ...controls, '--memory=512m', '--network=none',
       '--tmpfs', `/run/g5:rw,nosuid,nodev,noexec,uid=${SUPERVISOR_UID},gid=${SUPERVISOR_UID},mode=0700,size=1m`,
       '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=16m', this.config.image,
       'run', '--ack-timeout-ms', String(limits.startMs), '--heartbeat-ms', String(limits.heartbeatMs), '--', ...argv],

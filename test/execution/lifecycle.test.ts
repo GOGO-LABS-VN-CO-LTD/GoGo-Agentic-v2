@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import type { DockerClient } from '../../src/launcher/docker.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { ExecutionInventory } from '../../src/execution/internal/inventory.ts';
-import { boundedLimits, ProcessLifecycle, SLOT_LABEL } from '../../src/execution/internal/process-lifecycle.ts';
+import { boundedLimits, ProcessLifecycle, redactOutput, SLOT_LABEL } from '../../src/execution/internal/process-lifecycle.ts';
 import { executionRequest, fixtureAdmission, gogoTenant, productBTenant } from './fixtures.ts';
 
 type Result = Awaited<ReturnType<DockerClient>>;
@@ -228,4 +228,11 @@ void test('G5 unit: deadlines come from bounded configuration', () => {
   assert.deepEqual(boundedLimits(limits), limits);
   assert.throws(() => boundedLimits({ ...limits, graceMs: 0 }), /graceMs/);
   assert.throws(() => boundedLimits({ ...limits, runMs: 7_200_000 }), /runMs/);
+});
+
+void test('G5 unit: stored output drops bearer phrases and provider tokens', () => {
+  const line = `opened deploy/reasoning/redeploy-notes.txt Authorization: Bearer sk-fixture-${'x'.repeat(24)}`;
+  assert.equal(redactOutput(line), 'opened deploy/reasoning/redeploy-notes.txt Authorization: [redacted]');
+  assert.equal(redactOutput(`key sk-ant-${'a'.repeat(20)} token ghp_${'b'.repeat(24)} AKIA${'C'.repeat(16)}`),
+    'key [redacted] token [redacted] [redacted]');
 });

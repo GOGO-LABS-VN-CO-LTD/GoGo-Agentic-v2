@@ -240,7 +240,11 @@ export function withBody(table: string, columns: readonly Column[], scope: Scope
     const fields = Object.fromEntries(Object.entries(row).filter(([name]) => name !== 'scope_id')
       .map(([name, value]) => [camel(name), typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value]));
     const path = { scope, goalId: row.goal_id ?? goalId, planId: row.plan_id ?? null, taskId: row.task_id ?? null, executionRunId: row.run_id ?? null };
-    const body: Record<string, unknown> = { version: 1, ...fields, path, scope, workspace: scope,
+    const body: Record<string, unknown> = table === 'brain_turn_snapshots'
+      ? { search: { text: 's5 fixture', mode: 'citations', limit: 1 }, refs: [{ scope,
+        brain: String(row.brain_id), ref: { evidenceId: `s5-evidence${String(row.brain_id)}`, revision: 1,
+          digest: sha256(`s5-evidence${String(row.brain_id)}`) } }] }
+      : { version: 1, ...fields, path, scope, workspace: scope,
       kind: row.kind ?? row.outcome ?? 'fixture', evidence: [], artifact: null, logicalActionId: row.action_id ?? null,
       state: row.state ?? 'recorded', decision: 'approve', expiresAt: row.expires_at ?? null, billingAccountId: row.account_id ?? null,
       owner: { actorId: row.owner_actor ?? owner, principalId: row.owner_id ?? owner } };

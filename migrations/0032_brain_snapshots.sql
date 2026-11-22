@@ -29,7 +29,16 @@ CREATE TABLE v2.brain_turn_snapshots (
   brain_scope_id text NOT NULL CHECK (length(brain_scope_id) BETWEEN 1 AND 512),
   brain_id v2.id NOT NULL,
   purpose v2.id NOT NULL,
-  body jsonb NOT NULL CHECK (jsonb_typeof(body) = 'object'),
+  body jsonb NOT NULL CONSTRAINT brain_turn_snapshot_body CHECK (CASE
+    WHEN jsonb_typeof(body) <> 'object' THEN false
+    WHEN NOT (body ?& ARRAY['search', 'refs']) THEN false
+    WHEN jsonb_typeof(body->'search') <> 'object' OR jsonb_typeof(body->'refs') <> 'array' THEN false
+    ELSE (body->'search') ?& ARRAY['text', 'mode', 'limit']
+      AND jsonb_typeof(body->'search'->'text') = 'string'
+      AND jsonb_typeof(body->'search'->'mode') = 'string'
+      AND jsonb_typeof(body->'search'->'limit') = 'number'
+      AND jsonb_array_length(body->'refs') BETWEEN 1 AND 64
+  END),
   recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (scope_id, goal_id, brain_scope_id, brain_id)
 );

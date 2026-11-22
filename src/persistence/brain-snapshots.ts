@@ -7,7 +7,7 @@ import { canonicalDigest } from '../contracts/digests.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, digest, GoalPathSchema, id, sameScope, ScopeSchema } from '../contracts/scope.ts';
 import type { GoalPath, Scope } from '../contracts/scope.ts';
-import { requireTransaction, scopeKey } from './postgres.ts';
+import { requireTransaction, rollbackWith, scopeKey } from './postgres.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
 
 // Design G4 Revision 3.9 (a)/(b). Both classes are positive rows. Only `direct` with the exact digest is not
@@ -25,6 +25,18 @@ const originKey = (scope: string, brain: string, evidenceId: string, revision: n
   JSON.stringify([scope, brain, evidenceId, revision]);
 const keyOf = (ref: ScopedEvidence) => originKey(scopeKey(ref.scope), ref.brain, ref.ref.evidenceId, ref.ref.revision);
 
+async function serializeKey(sql: Sql, table: string, keys: readonly unknown[]): Promise<void> {
+  await sql.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [JSON.stringify([table, ...keys])]);
+}
+
+function rollbackDenial(sql: Sql, code: string): never {
+  try {
+    return deny(code);
+  } catch (error) {
+    return rollbackWith(sql, error);
+  }
+}
+
 // scopeKey drops only the literal version, so a stored key maps back to exactly one Scope.
 function scopeFromKey(key: string): Scope {
   const [kind, first, workspaceId, productId, ...rest] = key.split('|');
@@ -35,19 +47,20 @@ function scopeFromKey(key: string): Scope {
 }
 
 // Writes one origin inside the caller's transaction. The same origin and digest again is a no-op; anything else
-// is `evidence_origin_conflict`. A concurrent first write surfaces as a unique violation and fails the transaction.
+// is `evidence_origin_conflict`. The per-key transaction lock makes concurrent first writes observe the winner.
 export async function recordOrigin(sql: Sql, path: GoalPath, ref: ScopedEvidence, origin: EvidenceOrigin): Promise<void> {
   requireTransaction(sql);
   const goal = GoalPathSchema.parse(path);
   const item = ScopedEvidence.parse(ref);
   const kind = EvidenceOriginSchema.parse(origin);
   const keys = [scopeKey(goal.scope), goal.goalId, scopeKey(item.scope), item.brain, item.ref.evidenceId, item.ref.revision];
+  await serializeKey(sql, 'goal_evidence_origins', keys);
   const saved = await sql.query(`SELECT digest, origin FROM v2.goal_evidence_origins
     WHERE (scope_id,goal_id,evidence_scope_id,brain_id,evidence_id,revision)=($1,$2,$3,$4,$5,$6)`, keys);
   const row = saved.rows[0];
   if (row) {
     if (row.origin === kind && row.digest === item.ref.digest) return;
-    return deny('evidence_origin_conflict');
+    return rollbackDenial(sql, 'evidence_origin_conflict');
   }
   await sql.query(`INSERT INTO v2.goal_evidence_origins
     (scope_id,goal_id,evidence_scope_id,brain_id,evidence_id,revision,digest,origin) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
@@ -68,11 +81,14 @@ export async function freezePartition(sql: Sql, path: GoalPath, partition: Brain
   }
   const body = { search: item.search, refs: item.refs };
   const keys = [scopeKey(goal.scope), goal.goalId, scopeKey(item.brainScope), item.brain];
+  await serializeKey(sql, 'brain_turn_snapshots', keys);
   const saved = await sql.query(`SELECT purpose, body FROM v2.brain_turn_snapshots
     WHERE (scope_id,goal_id,brain_scope_id,brain_id)=($1,$2,$3,$4)`, keys);
   const row = saved.rows[0];
   if (row) {
-    if (row.purpose !== item.purpose || canonicalDigest(row.body) !== canonicalDigest(body)) return deny('brain_snapshot_conflict');
+    if (row.purpose !== item.purpose || canonicalDigest(row.body) !== canonicalDigest(body)) {
+      return rollbackDenial(sql, 'brain_snapshot_conflict');
+    }
   } else {
     await sql.query(`INSERT INTO v2.brain_turn_snapshots (scope_id,goal_id,brain_scope_id,brain_id,purpose,body)
       VALUES ($1,$2,$3,$4,$5,$6)`, [...keys, item.purpose, body]);
@@ -94,16 +110,22 @@ export class PostgresBrainSnapshots implements BrainSnapshots {
     const goal = GoalPathSchema.parse(path);
     const items = evidence.map(ref => ScopedEvidence.parse(ref));
     const keys = items.map(ref => ({ s: scopeKey(ref.scope), b: ref.brain, e: ref.ref.evidenceId, r: ref.ref.revision }));
-    const { origins, partitions } = await this.broker.run(this.context, access, async sql => ({
-      origins: (await sql.query(`SELECT o.evidence_scope_id, o.brain_id, o.evidence_id, o.revision, o.digest, o.origin
+    const read = await this.broker.run(this.context, access, sql => sql.query(`WITH origins AS (
+        SELECT o.evidence_scope_id, o.brain_id, o.evidence_id, o.revision, o.digest, o.origin
         FROM v2.goal_evidence_origins o
         JOIN jsonb_to_recordset($3::jsonb) AS k(s text, b text, e text, r bigint)
           ON (o.evidence_scope_id, o.brain_id, o.evidence_id, o.revision) = (k.s, k.b, k.e, k.r)
-        WHERE o.scope_id = $1 AND o.goal_id = $2`, [scopeKey(goal.scope), goal.goalId, JSON.stringify(keys)])).rows,
-      partitions: (await sql.query(`SELECT brain_scope_id, brain_id, purpose, body FROM v2.brain_turn_snapshots
-        WHERE scope_id = $1 AND goal_id = $2 ORDER BY brain_scope_id, brain_id`, [scopeKey(goal.scope), goal.goalId])).rows,
-    }), signal);
+        WHERE o.scope_id = $1 AND o.goal_id = $2
+      ), partitions AS (
+        SELECT brain_scope_id, brain_id, purpose, body FROM v2.brain_turn_snapshots
+        WHERE scope_id = $1 AND goal_id = $2
+      ) SELECT
+        COALESCE((SELECT jsonb_agg(to_jsonb(o)) FROM origins o), '[]'::jsonb) AS origins,
+        COALESCE((SELECT jsonb_agg(to_jsonb(p) ORDER BY p.brain_scope_id, p.brain_id) FROM partitions p), '[]'::jsonb) AS partitions`,
+    [scopeKey(goal.scope), goal.goalId, JSON.stringify(keys)]), signal);
     signal.throwIfAborted();
+    const { origins, partitions } = z.object({ origins: z.array(z.unknown()), partitions: z.array(z.unknown()) })
+      .parse(read.rows[0]);
     const stored = new Map(origins.map(value => {
       const row = OriginRow.parse(value);
       return [originKey(row.evidence_scope_id, row.brain_id, row.evidence_id, row.revision), row] as const;
@@ -111,7 +133,10 @@ export class PostgresBrainSnapshots implements BrainSnapshots {
     for (const [index, ref] of evidence.entries()) {
       const item = items[index]!;
       const row = stored.get(keyOf(item));
-      this.#memo.set(ref, !(row?.origin === 'direct' && row.digest === item.ref.digest));
+      const derived = !(row?.origin === 'direct' && row.digest === item.ref.digest);
+      // The interface has no invocation token. If the same object leaks across overlapping Goals, never let one
+      // resolution downgrade another Goal's fail-closed classification.
+      this.#memo.set(ref, (this.#memo.get(ref) ?? false) || derived);
     }
     const frozen = new Set(items.map(canonicalDigest));
     const snapshot = partitions.map(value => {

@@ -10,7 +10,7 @@ import type { GoalPath } from '../../src/contracts/scope.ts';
 import { freezePartition, PostgresBrainSnapshots, recordOrigin } from '../../src/persistence/brain-snapshots.ts';
 import type { EvidenceOrigin } from '../../src/persistence/brain-snapshots.ts';
 import { scopeKey, withConnection } from '../../src/persistence/postgres.ts';
-import type { ConnectionBroker, ConnectionPool } from '../../src/persistence/postgres.ts';
+import type { ConnectionBroker, ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 
 // G4 S6a-2 (design Revision 3.9 (d)): the origin and snapshot store against real PostgreSQL, fed into the real
 // createBrainTurns gate. `worker` holds the command privilege in the Goal's scope; `foreign` is another scope.
@@ -118,8 +118,14 @@ export async function brainSnapshotCases(t: TestContext, db: BrainSnapshotDb) {
       [['c1', 'direct', sha256('c1')]]);
     // The same ref under another Goal is a separate row.
     await origin(goal('s6a2-conflict-other'), ref('c1'), 'brain_retrieval');
-    // freezePartition is one transaction: an origin conflict on any ref leaves neither the partition nor any origin.
-    await assert.rejects(freeze(path, partition([ref('f1'), ref('c1')])), /evidence_origin_conflict/);
+    // freezePartition poisons its transaction: catching the conflict inside the callback cannot commit its earlier inserts.
+    await assert.rejects(broker.run(worker, control, async sql => {
+      try {
+        await freezePartition(sql, path, partition([ref('f1'), ref('c1')]));
+      } catch (error) {
+        assert.match(String(error), /evidence_origin_conflict/);
+      }
+    }), /evidence_origin_conflict/);
     assert.deepEqual(await rows('brain_turn_snapshots', path.goalId), []);
     assert.deepEqual((await rows('goal_evidence_origins', path.goalId)).map(row => row.evidence_id), ['c1']);
     // An identical re-freeze is a no-op; a different one is refused.
@@ -129,6 +135,64 @@ export async function brainSnapshotCases(t: TestContext, db: BrainSnapshotDb) {
     assert.equal((await rows('brain_turn_snapshots', path.goalId)).length, 1);
     // The writers run only inside the caller's transaction.
     await assert.rejects(withConnection(db.admin, sql => recordOrigin(sql, path, ref('x'), 'direct')), /policy_transaction_required/);
+  });
+
+  await t.test('S6a-2 concurrent first writers serialize equal and conflicting origins and partitions', async () => {
+    async function overlap(first: (sql: Sql) => Promise<void>, contender: (sql: Sql) => Promise<void>) {
+      let markEntered!: () => void;
+      let releaseWinner!: () => void;
+      const entered = new Promise<void>(resolve => { markEntered = resolve; });
+      const release = new Promise<void>(resolve => { releaseWinner = resolve; });
+      const winner = broker.run(worker, control, async sql => {
+        await first(sql);
+        markEntered();
+        await release;
+      });
+      await entered;
+      let settled = false;
+      const second = broker.run(worker, control, contender).finally(() => { settled = true; });
+      await new Promise(resolve => setTimeout(resolve, 75));
+      const settledBeforeRelease = settled;
+      releaseWinner();
+      const results = await Promise.allSettled([winner, second]);
+      assert.equal(settledBeforeRelease, false, 'the contender waits for the uncommitted key on another connection');
+      return results;
+    }
+
+    const equalOriginPath = goal('s6a2-race-origin-equal');
+    const equalOrigin = ref('race-origin-equal');
+    assert.deepEqual((await overlap(
+      sql => recordOrigin(sql, equalOriginPath, equalOrigin, 'direct'),
+      sql => recordOrigin(sql, equalOriginPath, equalOrigin, 'direct'),
+    )).map(result => result.status), ['fulfilled', 'fulfilled']);
+    assert.equal((await rows('goal_evidence_origins', equalOriginPath.goalId)).length, 1);
+
+    const conflictOriginPath = goal('s6a2-race-origin-conflict');
+    const conflictOrigin = ref('race-origin-conflict');
+    const originResults = await overlap(
+      sql => recordOrigin(sql, conflictOriginPath, conflictOrigin, 'direct'),
+      sql => recordOrigin(sql, conflictOriginPath, conflictOrigin, 'brain_retrieval'),
+    );
+    assert.equal(originResults[0]?.status, 'fulfilled');
+    assert.equal(originResults[1]?.status, 'rejected');
+    assert.match(String(originResults[1]?.status === 'rejected' && originResults[1].reason), /evidence_origin_conflict/);
+
+    const equalPartitionPath = goal('s6a2-race-partition-equal');
+    const equalPartition = partition([ref('race-partition-equal')]);
+    assert.deepEqual((await overlap(
+      sql => freezePartition(sql, equalPartitionPath, equalPartition),
+      sql => freezePartition(sql, equalPartitionPath, equalPartition),
+    )).map(result => result.status), ['fulfilled', 'fulfilled']);
+    assert.equal((await rows('brain_turn_snapshots', equalPartitionPath.goalId)).length, 1);
+
+    const conflictPartitionPath = goal('s6a2-race-partition-conflict');
+    const partitionResults = await overlap(
+      sql => freezePartition(sql, conflictPartitionPath, partition([ref('race-partition-a')])),
+      sql => freezePartition(sql, conflictPartitionPath, partition([ref('race-partition-b')])),
+    );
+    assert.equal(partitionResults[0]?.status, 'fulfilled');
+    assert.equal(partitionResults[1]?.status, 'rejected');
+    assert.match(String(partitionResults[1]?.status === 'rejected' && partitionResults[1].reason), /brain_snapshot_conflict/);
   });
 
   await t.test('S6a-2 memo is per object: an equal copy, another Goal and a hidden row all count as Brain-derived', async () => {
@@ -148,6 +212,12 @@ export async function brainSnapshotCases(t: TestContext, db: BrainSnapshotDb) {
     assert.equal((await store.resolve(b, [fromB], signal())).length, 1);
     assert.equal(store.derived(fromB), true);
     assert.equal(store.derived(fromA), false);
+    // Reusing the exact same object across Goals is a caller bug, but it must fail closed instead of letting A's
+    // direct row overwrite B's Brain-derived classification before B calls derived().
+    const reused = ref('m1');
+    assert.equal((await store.resolve(b, [reused], signal())).length, 1);
+    assert.deepEqual(await store.resolve(a, [reused], signal()), []);
+    assert.equal(store.derived(reused), true);
     // Another store instance shares nothing.
     assert.equal(new PostgresBrainSnapshots(broker, worker).derived(fromA), true);
     // The foreign context cannot see Goal A's rows: no partition, and the ref is Brain-derived.
@@ -168,7 +238,12 @@ export async function brainSnapshotCases(t: TestContext, db: BrainSnapshotDb) {
     // A foreign scope cannot write into this Goal's scope.
     await assert.rejects(broker.run(foreign, control, sql => recordOrigin(sql, path, ref('a2'), 'direct')), { code: '42501' });
     await assert.rejects(broker.run(foreign, control, sql => freezePartition(sql, path, partition([ref('a3')]))), { code: '42501' });
-    for (const [label, body] of [['array body', []], ['string body', 'x']] as const) {
+    for (const [label, body] of [
+      ['array body', []], ['string body', 'x'], ['empty object', {}],
+      ['missing refs', { search }], ['missing search', { refs: [ref('body')] }],
+      ['refs is not an array', { search, refs: {} }], ['search is not an object', { search: [], refs: [ref('body')] }],
+      ['empty refs', { search, refs: [] }],
+    ] as const) {
       await assert.rejects(broker.run(worker, control, sql => sql.query(`INSERT INTO v2.brain_turn_snapshots
         (scope_id,goal_id,brain_scope_id,brain_id,purpose,body) VALUES ($1,'s6a2-check','k','b','p',$2::jsonb)`,
       [scopeKey(scope), JSON.stringify(body)])), { code: '23514' }, label);

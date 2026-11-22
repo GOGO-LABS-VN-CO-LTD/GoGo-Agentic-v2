@@ -22,6 +22,9 @@ function broker(origins: Record<string, unknown>[], partitions: Record<string, u
   const sql: Sql = { query: (statement, params = []) => {
     seen.statements.push(statement);
     seen.params.push(params);
+    if (statement.includes('goal_evidence_origins') && statement.includes('brain_turn_snapshots')) {
+      return Promise.resolve({ rows: [{ origins, partitions }], rowCount: 1 });
+    }
     return Promise.resolve({ rows: statement.includes('goal_evidence_origins') ? origins : partitions, rowCount: 0 });
   } };
   const value: Pick<ConnectionBroker, 'run'> = { run: (_context, _request, work) => work(sql) };
@@ -38,7 +41,7 @@ void test('S6a-2 store: only direct with the same digest is not Brain-derived; u
   assert.deepEqual([direct, retrieval, mismatch, unknown].map(item => store.derived(item)), [false, true, true, true]);
   assert.equal(store.derived(ref('d')), true, 'an equal copy was never resolved');
   // One read, bound to the exact Goal and to the turn's refs.
-  assert.equal(seen.statements.length, 2);
+  assert.equal(seen.statements.length, 1, 'origins and partitions share one PostgreSQL statement snapshot');
   assert.deepEqual(seen.params[0]!.slice(0, 2), [scopeKey(gogo), path.goalId]);
   assert.deepEqual(JSON.parse(seen.params[0]![2] as string), [direct, retrieval, mismatch, unknown]
     .map(item => ({ s: scopeKey(item.scope), b: item.brain, e: item.ref.evidenceId, r: 1 })));
@@ -97,4 +100,48 @@ void test('S6a-2 recordOrigin preserves an equal row and rejects a conflicting r
   await assert.rejects(transaction(connection, sql => recordOrigin(sql, path, item, 'brain_retrieval')),
     /evidence_origin_conflict/);
   assert.equal(statements.filter(statement => statement.includes('INSERT INTO v2.goal_evidence_origins')).length, 0);
+});
+
+void test('S6a-2 freezePartition poisons the transaction when its conflict is caught by the caller', async () => {
+  const conflict = ref('conflict');
+  const statements: string[] = [];
+  const connection: Connection = {
+    release() {},
+    query(statement, params = []) {
+      statements.push(statement);
+      if (statement.includes('SELECT digest, origin FROM v2.goal_evidence_origins') && params[4] === conflict.ref.evidenceId) {
+        return Promise.resolve({ rows: [{ digest: conflict.ref.digest, origin: 'direct' }], rowCount: 1 });
+      }
+      return Promise.resolve({ rows: [], rowCount: statement.startsWith('INSERT') ? 1 : null });
+    },
+  };
+  await assert.rejects(transaction(connection, async sql => {
+    try {
+      await freezePartition(sql, path, {
+        brain: 'brain-1', brainScope: gogo, purpose: 'p', search, refs: [ref('inserted-first'), conflict],
+      });
+    } catch (error) {
+      assert.match(String(error), /evidence_origin_conflict/);
+    }
+  }), /evidence_origin_conflict/);
+  assert.equal(statements.at(-1), 'ROLLBACK');
+  assert.ok(!statements.includes('COMMIT'));
+});
+
+void test('S6a-2 same ref object reused by overlapping Goals stays fail-closed', async () => {
+  const shared = ref('shared');
+  const direct = originRow(shared, 'direct');
+  const value: Pick<ConnectionBroker, 'run'> = {
+    run: (_context, _request, work) => work({ query: (statement, params = []) => {
+      const origins = params[1] === 'goal-direct' ? [direct] : [];
+      if (statement.includes('goal_evidence_origins') && statement.includes('brain_turn_snapshots')) {
+        return Promise.resolve({ rows: [{ origins, partitions: [] }], rowCount: 1 });
+      }
+      return Promise.resolve({ rows: statement.includes('goal_evidence_origins') ? origins : [], rowCount: 0 });
+    } }),
+  };
+  const store = new PostgresBrainSnapshots(value, context);
+  await store.resolve({ scope: gogo, goalId: 'goal-missing' }, [shared], new AbortController().signal);
+  await store.resolve({ scope: gogo, goalId: 'goal-direct' }, [shared], new AbortController().signal);
+  assert.equal(store.derived(shared), true, 'reuse cannot downgrade the missing-origin Goal to direct');
 });

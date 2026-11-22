@@ -1,3 +1,4 @@
+import type { DenialAuthority } from '../../src/persistence/postgres.ts';
 import { PRE_TURN_AUTH_EXIT, PRE_TURN_AUTH_LABEL } from '../../src/launcher/pins.ts';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
@@ -107,9 +108,9 @@ export async function launcherEnvironment(t: TestContext) {
   return { home, root, slots };
 }
 
-export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, broker: ConnectionBroker) {
-  const bindingsA = await seedReasoningScope(admin, gogo);
-  const bindingsB = await seedReasoningScope(admin, productB);
+export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, broker: ConnectionBroker, journal: DenialAuthority) {
+  const bindingsA = await seedReasoningScope(admin, gogo, journal);
+  const bindingsB = await seedReasoningScope(admin, productB, journal);
   const caseFixture = async (t: TestContext, bindings: typeof bindingsA, goalId: string, options?: Parameters<typeof reasoningFixture>[4]) => {
     const fixture = await reasoningFixture(admin, broker, bindings, goalId, options);
     t.after(fixture.retireClaim);
@@ -205,6 +206,19 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
           WHERE scope_id=$1 AND goal_id=$2`, fixture.keys));
       }
     }
+  });
+
+  await t.test('OpenRouterNoticeKeepsItsProvider', async t => {
+    // P2: an OpenRouter route's durable notice is stored and delivered as openrouter, not codex.
+    const fixture = await caseFixture(t, bindingsA, 'p2-openrouter-notice');
+    const request = await fixture.begin();
+    await fixture.store.notice(fixture.path, fixture.sequence, request.attempt.deliveryAttemptId, 'openrouter', 'provider_unavailable');
+    const delivered: string[] = [];
+    assert.equal(await fixture.store.deliverNotice(fixture.path, event => {
+      delivered.push(event.provider);
+      return Promise.resolve();
+    }), true);
+    assert.deepEqual(delivered, ['openrouter']);
   });
 
   await t.test('LauncherFirstDiesBeforeAckControlDeliversSameId', async t => {

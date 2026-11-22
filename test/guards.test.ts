@@ -320,7 +320,8 @@ void describe('ESLint command', () => {
 
 void it('F-11 serializes candidate verification and skips it on receipt reuse', () => {
   const workflow = readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8');
-  assert.match(workflow, /branches: \[master, develop, 'feature\/GOGO-\*-v2-\*'\]/);
+  // Feature branches run CI only through their PR: a push glob would start a second, serialized run per push.
+  assert.match(workflow, /push:\n    branches: \[master, develop\]\n/);
   assert.match(workflow, /cancel-in-progress: false/);
   assert.match(workflow, /if: steps\.receipt\.outputs\.reused != 'true'/);
 });

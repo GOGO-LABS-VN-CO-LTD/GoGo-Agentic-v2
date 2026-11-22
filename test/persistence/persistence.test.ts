@@ -1,16 +1,19 @@
+import { brokerOwner } from '../fixtures/broker-owner.ts';
+import { fixtureBroker, fixtureDeployment, fixturePolicyDigest } from '../integration/pg-fixture.ts';
+import { LegacyCommandsFixture as Commands, LegacyBrainQueriesFixture as BrainQueries } from '../fixtures/legacy-ingress.ts';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import pg from 'pg';
-import { ConnectionBroker, migrations, postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
+import { migrations, recovery014Migrations, postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
 import type { Connection, ConnectionPool } from '../../src/persistence/postgres.ts';
 import { FileDenialJournal, genesis, Recovery } from '../../src/persistence/journal.ts';
 import type { Denial } from '../../src/persistence/journal.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
-import { Commands, currentOrder, lockGoal, workflowBlockRecorded } from '../../src/persistence/commands.ts';
-import { ArtifactEncryption, BrainQueries } from '../../src/persistence/brain.ts';
-import { authenticate, gogo, personal, planAuthority, ownerGrant, grantRef } from '../contracts/fixtures.ts';
+import { currentOrder, lockGoal, workflowBlockRecorded } from '../../src/persistence/commands.ts';
+import { ArtifactEncryption } from '../../src/persistence/brain.ts';
+import { gogo, personal, planAuthority, ownerGrant, grantRef } from '../contracts/fixtures.ts';
 import { independentCritique } from '../fixtures/critique.ts';
 
 void test('G3 migrations follow the launcher and Goal recovery migrations', async () => {
@@ -24,6 +27,14 @@ void test('G3 migrations follow the launcher and Goal recovery migrations', asyn
   for (const name of expected) {
     assert.ok((await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8')).trim());
   }
+});
+
+void test('V2-014 preserves the S2 recovery cut when registering S3', async () => {
+  assert.deepEqual(migrations.slice(-4), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql', '0030_notice_openrouter.sql']);
+  assert.deepEqual(recovery014Migrations, [...migrations.slice(0, migrations.indexOf('0026_policy.sql') + 1), '0027_policy_recovery.sql']);
+  const recovery = await readFile(new URL('../../migrations/0027_policy_recovery.sql', import.meta.url), 'utf8');
+  assert.equal(recovery.trim().split(';').filter(Boolean).length, 1);
+  assert.match(recovery, /^REVOKE EXECUTE ON FUNCTION[\s\S]*FROM PUBLIC, v2_policy, v2_app, v2_runtime_admin, v2_provision, v2_recovery;\s*$/);
 });
 
 void test('0009 keeps the migration role and brackets the policy function ownership transfers', async () => {
@@ -97,7 +108,7 @@ for (const cause of ['deadline', 'disconnect'] as const) {
     const query = client.query.bind(client);
     client.query = (statement, parameters) => statement.startsWith('SELECT body FROM v2.documents')
       ? Promise.resolve({ rows, rowCount: rows.length }) : query(statement, parameters);
-    const api = new BrainQueries(new ConnectionBroker(pool, { head: () => Promise.resolve(genesis) }));
+    const api = new BrainQueries(fixtureBroker(pool, { head: () => Promise.resolve(genesis) }));
     let enter!: () => void;
     let resume!: () => void;
     const entered = new Promise<void>(resolve => { enter = resolve; });
@@ -105,7 +116,7 @@ for (const cause of ['deadline', 'disconnect'] as const) {
     const emitted: string[] = [];
     let callbacks = 0;
     let observedAbort = false;
-    const result = api.export(authenticate('owner'), 'review', gogo, 'brain', () => Promise.resolve(true),
+    const result = api.export(brokerOwner, 'review', gogo, 'brain', () => Promise.resolve(true),
       async (document, signal) => {
         callbacks++;
         enter();
@@ -143,36 +154,42 @@ for (const cause of ['deadline', 'disconnect'] as const) {
 
 void test('BrokerUsesOnlyVerifiedBindingsAndTransactionLocalSettings', async () => {
   const { calls, releases, pool } = instrumentPool();
-  const broker = new ConnectionBroker(pool, { head() { return Promise.resolve(genesis); } });
-  const owner = authenticate('owner');
+  const broker = fixtureBroker(pool, { head() { return Promise.resolve(genesis); } });
+  const owner = brokerOwner;
   await assert.rejects(broker.run({ ...owner }, { purpose: 'review', action: 'read' }, () => assert.fail('forged context reached SQL')), /invalid_or_stale_scope/);
   assert.equal(calls.length, 0);
   assert.equal(await broker.run(owner, { purpose: 'review', action: 'export' }, () => Promise.resolve(17)), 17);
   assert.equal(calls[0]?.statement, 'BEGIN');
   assert.deepEqual(calls[1]?.parameters, ['0', genesis.hash]);
-  assert.equal(calls[2]?.statement.match(/set_config\([^)]*, true\)/g)?.length, 13);
+  assert.equal(calls[2]?.statement.match(/set_config\([^)]*, true\)/g)?.length, 16);
   assert.deepEqual(calls[2]?.parameters.slice(0, 8),
     [owner.principal.subject.actorId, owner.principal.subject.principalId, 'organization',
       gogo.organizationId, gogo.workspaceId, gogo.productId, 'review', 'export']);
+  assert.deepEqual(calls[2]?.parameters.slice(13), [fixtureDeployment.environmentId, fixturePolicyDigest, owner.channel]);
   assert.equal(calls[3]?.statement, 'COMMIT');
-  assert.deepEqual(releases, [false]);
+  const order = { lineage: '5fc65669-dc09-4abe-9c62-e4f39bf9f599', sequence: 5, token: genesis.hash };
+  await broker.run(owner, { purpose: 'command', action: 'read', order }, () => Promise.resolve());
+  assert.match(calls[7]?.statement ?? '', /v2.order_lineage.*v2.order_sequence[\s\S]*v2.order_token/);
+  assert.deepEqual(calls[7]?.parameters, [order.lineage, '5', order.token]);
+  assert.equal(calls[8]?.statement, 'COMMIT');
+  assert.deepEqual(releases, [false, false]);
   assert.notEqual(scopeKey(gogo), scopeKey(personal));
 });
 
 void test('BrokerFailsClosedOnWatermarkMismatchMissingAuthorityAndAbortedWork', async () => {
   const { calls, releases, pool } = instrumentPool(false);
-  const deny = new ConnectionBroker(pool, { head() { return Promise.resolve(genesis); } });
-  const owner = authenticate('owner');
+  const deny = fixtureBroker(pool, { head() { return Promise.resolve(genesis); } });
+  const owner = brokerOwner;
   const request = { purpose: 'review', action: 'read' } as const;
   await assert.rejects(deny.run(owner, request, () => assert.fail('closed gate')), /denial_authority_unavailable/);
   assert.deepEqual(calls.map(call => call.statement), ['BEGIN', 'SELECT v2.lock_open_gate($1, $2) AS ready', 'ROLLBACK']);
   assert.deepEqual(releases, [true]);
 
   const open = instrumentPool();
-  await assert.rejects(new ConnectionBroker(open.pool, { head() { throw new Error('witness_lost'); } })
+  await assert.rejects(fixtureBroker(open.pool, { head() { throw new Error('witness_lost'); } })
     .run(owner, request, () => assert.fail('lost authority')), /witness_lost/);
   assert.deepEqual(open.calls.map(call => call.statement), ['BEGIN', 'ROLLBACK']);
-  await assert.rejects(new ConnectionBroker(open.pool, { head() { return Promise.resolve(genesis); } }).run(owner, request, () => Promise.reject(new Error('abort'))), /abort/);
+  await assert.rejects(fixtureBroker(open.pool, { head() { return Promise.resolve(genesis); } }).run(owner, request, () => Promise.reject(new Error('abort'))), /abort/);
   assert.equal(open.calls.at(-1)?.statement, 'ROLLBACK');
   assert.deepEqual(open.releases, [true, true]);
   assert.throws(() => postgresPool('unused', 17), /invalid_pool_cap/);
@@ -267,7 +284,7 @@ void test('F-03 retrying a pending denial cannot reopen an unreconciled restore'
 });
 
 void test('F-05 admission rejects configuration and budget drift despite matching stored approval', async () => {
-  const context = authenticate('owner');
+  const context = brokerOwner;
   const live = planAuthority();
   const path = { scope: gogo, goalId: live.plan.path.goalId };
   const approval = {
@@ -309,7 +326,7 @@ void test('F-05 admission rejects configuration and budget drift despite matchin
       resolveReplan() { return assert.fail('unexpected replan'); },
       authorizeAdmission: () => Promise.resolve(ownerGrant),
     };
-    const commands = new Commands(new ConnectionBroker(pool, { head: () => Promise.resolve(genesis) }), authority);
+    const commands = new Commands(fixtureBroker(pool, { head: () => Promise.resolve(genesis) }), authority);
     await assert.rejects(commands.execute(context, { path, expectedRevision: live.revision,
       commandId: 'admit-1', eventId: 'event-1', correlationId: 'trace-1', kind: 'admit_plan', approvalId: approval.approvalId }), /stale_plan_binding/);
   }

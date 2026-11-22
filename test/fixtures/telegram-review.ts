@@ -19,11 +19,11 @@ export class RecordingTelegram implements TelegramReviewGateway<RecordedUpdate> 
   readonly messages = new Map<string, ReviewMessage>();
   failAfterSend = false;
 
-  constructor(private readonly session: (address: TelegramAddress) => TenantContext) {}
+  constructor(private readonly session: (address: TelegramAddress) => TenantContext | Promise<TenantContext>) {}
 
-  verify(update: RecordedUpdate) {
-    if (!update.verified) return Promise.reject(new Error('unverified_telegram_delivery'));
-    return Promise.resolve({ context: this.session(update.address), path: update.path, input: update.input });
+  async verify(update: RecordedUpdate) {
+    if (!update.verified) throw new Error('unverified_telegram_delivery');
+    return { context: await this.session(update.address), path: update.path, input: update.input };
   }
 
   send(_address: TelegramAddress, eventId: string, message: ReviewMessage) {

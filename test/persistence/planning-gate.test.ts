@@ -1,18 +1,19 @@
+import { brokerOwner } from '../fixtures/broker-owner.ts';
+import { fixtureBroker } from '../integration/pg-fixture.ts';
+import { LegacyCommandsFixture as Commands } from '../fixtures/legacy-ingress.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { canonicalDigest, canonicalize } from '../../src/contracts/digests.ts';
 import type { Approval, Callback, Goal, ReplanDecision } from '../../src/contracts/domain.ts';
 import type { Capability } from '../../src/contracts/expansion.ts';
-import { Commands } from '../../src/persistence/commands.ts';
 import type { CommandAuthority } from '../../src/persistence/commands.ts';
 import { genesis } from '../../src/persistence/journal.ts';
-import { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
-import { authenticate, decisionAuthority, end, epoch, evidence, gogo, grant, grantAuthority, grantRef, now, owner,
+import { decisionAuthority, end, epoch, evidence, gogo, grant, grantAuthority, grantRef, now, owner,
   ownerGrant, planAuthority, planPath, task } from '../contracts/fixtures.ts';
 
 const path = { scope: gogo, goalId: planPath.goalId };
-const context = authenticate('owner');
+const context = brokerOwner;
 const goal: Goal = { version: 1, path, environmentId: 'fixture', owner, phase: 'intake',
   workflowSequence: 0, projectionLag: 0, objective: 'Test plan publication', createdAt: now };
 const live = planAuthority();
@@ -50,7 +51,7 @@ function commandFixture(storedPlan?: object, priorApproval?: Approval, replanAut
     resolveDecision: (_context, _id, current) => Promise.resolve(decisionAuthority(current, approvalCallback(current.plan))),
     resolveReplan: replanAuthority ?? (() => assert.fail('unexpected replan')),
   };
-  return { commands: new Commands(new ConnectionBroker(pool, { head: () => Promise.resolve(genesis) }), authority), writes };
+  return { commands: new Commands(fixtureBroker(pool, { head: () => Promise.resolve(genesis) }), authority), writes };
 }
 
 function approvalCallback(plan: object): Callback {

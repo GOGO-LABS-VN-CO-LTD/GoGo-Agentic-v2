@@ -6,9 +6,9 @@ import { createTrustedAdapter } from '../../../src/contracts/identity.ts';
 import type { VerifiedSession } from '../../../src/contracts/identity.ts';
 import { Effects } from '../../../src/persistence/effects.ts';
 import type { ResolveEffect } from '../../../src/persistence/effects.ts';
-import { ConnectionBroker, postgresPool } from '../../../src/persistence/postgres.ts';
+import { postgresPool } from '../../../src/persistence/postgres.ts';
 import type { JournalHead } from '../../../src/persistence/postgres.ts';
-import { fixtureDispatchCheck } from '../pg-fixture.ts';
+import { fixtureBroker, fixtureDispatchCheck, resolveFixtureIdentity } from '../pg-fixture.ts';
 import type { Snapshot } from '../../../src/temporal/workflows/protocol.ts';
 
 export type DispatchWorkerInput = {
@@ -25,12 +25,14 @@ export type DispatchWorkerInput = {
 };
 
 async function dispatch(input: DispatchWorkerInput) {
-  const context = createTrustedAdapter(() => input.session)(undefined);
+  const session = createTrustedAdapter(() => input.session)(undefined);
   const pool = postgresPool(input.connectionString, 1);
-  const broker = new ConnectionBroker(pool, { head: () => Promise.resolve(input.head) });
-  const effects = new Effects(broker, () => Promise.resolve(input.facts),
-    () => Promise.resolve({ ...input.digests, review: fixtureReviewFor(input.plan) }), fixtureDispatchCheck(input.workflow));
   try {
+    const journal = { head: () => Promise.resolve(input.head) };
+    const context = await resolveFixtureIdentity(pool, session, journal);
+    const broker = fixtureBroker(pool, journal);
+    const effects = new Effects(broker, () => Promise.resolve(input.facts),
+      () => Promise.resolve({ ...input.digests, review: fixtureReviewFor(input.plan) }), fixtureDispatchCheck(input.workflow));
     await effects.dispatch(context, input.intent, input.attempt, input.args, async () => {
       process.send?.('invoke-entered');
       // The parent kills this process while the remote response is still pending.

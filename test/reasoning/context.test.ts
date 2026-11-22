@@ -1,3 +1,4 @@
+import { LegacyContextCollectorFixture as ContextCollector } from '../fixtures/legacy-ingress.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { realpath, mkdtemp, rm } from 'node:fs/promises';
@@ -9,7 +10,7 @@ import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
 import { v1PromptVectors } from '../contracts/v1-question-vectors.ts';
 import { authorizeClarification, contextUnknowns, resolveQuestion, SafeQuestion, verifyClaims } from '../../src/context/assessment.ts';
-import { ContextCollector, EvidenceFailure, provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
+import { EvidenceFailure, provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
 import type { Collected, DenialReceipt, EvidenceBinding, EvidenceReader, Origin, SourceObservation } from '../../src/context/collection.ts';
 import { precedingForPrompt } from '../../src/reasoning/prompt.ts';
 import { Checkpoint, checkpointRef } from '../../src/reasoning/store.ts';

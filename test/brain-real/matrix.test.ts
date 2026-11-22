@@ -15,8 +15,7 @@ import { ContextCollector } from '../../src/context/collection.ts';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { CitedHit, Result } from '../../src/brain/port.ts';
 import { PGVECTOR_IMAGE } from '../integration/pg-fixture.ts';
-import { createTrustedAdapter } from '../../src/contracts/identity.ts';
-import { epoch, gogo, owner, productB, reviewer, worker } from '../contracts/fixtures.ts';
+import { gogo, owner, productB, reviewer, worker } from '../contracts/fixtures.ts';
 import { fixtures, modes, Provider } from './provider.ts';
 import type { Dataset, Fixtures, Hit, User, Mode } from './provider.ts';
 import { chunkRegistration, goal, newBrain, purpose, Registry, resolve } from './registry.ts';
@@ -159,16 +158,12 @@ class Run {
   async gateway(ds: Dataset, options: TargetOptions & {
     additional?: { dataset: Dataset; options: TargetOptions }[];
   } = {}) {
-    const authenticate = (subject: typeof worker) => createTrustedAdapter(() => ({
-      version: 1, channel: 'worker', selectedPrincipal: { version: 1, subject, scope: gogo, role: 'service' },
-      authenticatedActorId: subject.actorId, boundScope: gogo, scopeEpoch: epoch, sessionId: 'brain-real',
-    }));
     const state = { resolve: true, io: 0, reads: 0, generation: 1, clockOffsetMs: 0, revoked: false, subject: worker };
     const now = () => Date.now() + state.clockOffsetMs;
     const calls = createActivityBrainCalls({
-      resolve: () => Promise.resolve(state.resolve ? {
-        context: authenticate(state.subject)(undefined), execution: { path: goal, participantId: 'builder' },
-      } : undefined),
+      resolve: async () => state.resolve ? {
+        context: await this.registry.identity(state.subject, 'brain-real'), execution: { path: goal, participantId: 'builder' },
+      } : undefined,
       authorize: (context, _execution, request) => {
         const grant = { grantId: 'brain-real-grant', revision: 1, revokeEpoch: 1 };
         const capability = { version: 1, capabilityId: 'brain-real-read', action: 'read', purpose: request.purpose,
@@ -193,7 +188,7 @@ class Run {
       state.reads++;
       return this.registry.broker.run(context, request, work);
     } }, { read: purpose, export: 'brain-real-export' },
-    resolve(targets.flatMap(entry => entry.registrations)), () => undefined, now);
+    resolve(targets.flatMap(entry => entry.registrations)), () => undefined, this.registry.policy, undefined, now);
     const credentials: CredentialProvider = (context, selected) => {
       const entry = targets.find(entry => entry.binding.brain === selected.brain);
       const selectedUser = state.subject === reviewer ? entry?.alternate : entry?.user;
@@ -270,22 +265,18 @@ class Run {
   // runs as a Temporal Activity execution and activates the pinned adapter only after
   // every partition is authorized for the live participant.
   brainTurns(ds: Dataset, options: TargetOptions & { brain: string; registrations: Registration[]; marker: string }) {
-    const authenticate = (subject: typeof worker) => createTrustedAdapter(() => ({
-      version: 1, channel: 'worker', selectedPrincipal: { version: 1, subject, scope: gogo, role: 'service' },
-      authenticatedActorId: subject.actorId, boundScope: gogo, scopeEpoch: epoch, sessionId: 'brain-real-turns',
-    }))(undefined);
     const state = { io: 0, reads: 0, revoked: false, routes: 0, granted: new Set([worker.principalId]),
       assignments: new Map<string, typeof worker>(), authorizations: [] as string[] };
     const refs = options.registrations.map(entry => entry.source.evidence);
     const collector = new ContextCollector({ run: (context, request, work) => {
       state.reads++;
       return this.registry.broker.run(context, request, work);
-    } }, { read: purpose, export: 'brain-real-export' }, resolve(options.registrations), () => undefined);
+    } }, { read: purpose, export: 'brain-real-export' }, resolve(options.registrations), () => undefined, this.registry.policy);
     const turns = createBrainTurns({
-      executions: { resolve: binding => {
+      executions: { resolve: async binding => {
         const subject = state.assignments.get(binding.participantId);
-        return Promise.resolve(subject && { context: authenticate(subject),
-          execution: { path: goal, participantId: binding.participantId } });
+        return subject && { context: await this.registry.identity(subject, 'brain-real-turns'),
+          execution: { path: goal, participantId: binding.participantId } };
       } },
       policy: (context, _execution, request) => {
         const principal = context.principal.subject.principalId;

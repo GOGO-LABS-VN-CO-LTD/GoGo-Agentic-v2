@@ -1,3 +1,4 @@
+import { LegacyContextCollectorFixture as ContextCollector, LegacyReasoningStoreFixture as ReasoningStore, LegacyCommandsFixture as Commands, LegacyGoalIngressFixture as GoalIngress } from '../fixtures/legacy-ingress.ts';
 import { EvidenceRefSchema } from '../../src/contracts/scope.ts';
 import { providerVerifiedModel } from '../../src/contracts/cli.ts';
 import assert from 'node:assert/strict';
@@ -19,18 +20,17 @@ import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import { dockerClient, DockerLauncher } from '../../src/launcher/docker.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { ArtifactEvidenceReader } from '../../src/context/artifacts.ts';
-import { ContextCollector, provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
+import { provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
 import { NO_BRAIN } from '../../src/brain/activity.ts';
 import { createReasoningActivity } from '../../src/reasoning/activity.ts';
 import { openRouterTurn } from '../../src/reasoning/api-turn.ts';
 import { MAX_CORRECTIONS } from '../../src/reasoning/graph.ts';
 import { launcherTool, reasoningApiReserveMicros, ROUTES } from '../../src/reasoning/routes.ts';
-import { LaunchArguments, parseTurn, ReasoningStore } from '../../src/reasoning/store.ts';
+import { LaunchArguments, parseTurn } from '../../src/reasoning/store.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
-import { Commands, goalKey, workflowKey } from '../../src/persistence/commands.ts';
-import { ConnectionBroker, postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
+import { goalKey, workflowKey } from '../../src/persistence/commands.ts';
+import { postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
-import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import { createGoalWorker } from '../../src/temporal/worker.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
@@ -45,10 +45,10 @@ import { attestCritique } from '../../src/planning/critique-attestation.ts';
 import { critiqueEvidenceReader, critiqueState, PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
 import type { EvidenceRef } from '../../src/contracts/scope.ts';
 import type { Role } from '../../src/reasoning/routes.ts';
-import { provision, storeGrant } from './pg-fixture.ts';
+import { fixtureBroker, provision, storeGrant } from './pg-fixture.ts';
 import { assertReadmePreflight, branchFact, readinessFact } from './real-node-readme.ts';
 import { approvalPath as path, dependencies, environmentId, fields, goalFor, namespace,
-  ownerContext, scanHistory, seedFixture, workerContext } from './temporal-fixture.ts';
+  ownerContext, scanHistory, seedFixture } from './temporal-fixture.ts';
 import { withTopology } from './temporal-topology.ts';
 
 const realConfig = z.object({
@@ -203,7 +203,7 @@ void test('G3 verified author through real providers, critique, Owner approval a
   await withTopology(async topology => {
     const pool = postgresPool(topology.app, 4);
     try {
-      await seedFixture(topology.admin);
+      const { ownerContext, workerContext } = await seedFixture(topology.admin);
       const encryptionKey = randomBytes(32);
       const encryption = new ArtifactEncryption(() => Promise.resolve(encryptionKey));
       const input = await seedEvidence(topology.admin, readme, commit, encryption);
@@ -237,7 +237,7 @@ void test('G3 verified author through real providers, critique, Owner approval a
         bindAnswer: (_context, _path, answer) => Promise.resolve(canonicalDigest(answer.answer) === canonicalDigest(input.ref)),
         resolveReplan: () => Promise.reject(new Error('real-node requires the original candidate')),
       });
-      const attest = new ConnectionBroker(topology.admin, { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) }, true);
+      const attest = fixtureBroker(topology.admin, { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) }, true);
       const critiqueLedger = new PostgresCritiqueLedger(broker, attest);
       const critic = new PlanCritic(critiqueLedger, collector, {
         run: () => assert.fail('expected fenced Temporal critique dispatch'),

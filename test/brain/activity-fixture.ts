@@ -6,7 +6,8 @@ import type { Binding, BrainAdapter, Candidate, CredentialProvider } from '../..
 import type { RegisteredSource } from '../../src/brain/call.ts';
 import type { CapabilityManifest } from '../../src/brain/port.ts';
 import { ArtifactEvidenceReader } from '../../src/context/artifacts.ts';
-import { ContextCollector, registeredEvidence } from '../../src/context/collection.ts';
+import { LegacyContextCollectorFixture as ContextCollector } from '../fixtures/legacy-ingress.ts';
+import { registeredEvidence } from '../../src/context/collection.ts';
 import type { EvidenceBinding, ScopedEvidence } from '../../src/context/collection.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';

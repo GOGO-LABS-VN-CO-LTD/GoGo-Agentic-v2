@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { canonicalDigest } from '../../contracts/digests.ts';
@@ -9,11 +8,13 @@ import {
 import type {
   ExecutionProvider, ProcessIdentity, ProcessInventory, StopObservation, StopResult, StopUnconfirmedReason,
 } from '../../contracts/execution.ts';
+import { scopeKey } from '../../persistence/postgres.ts';
 import { controls } from '../../launcher/docker.ts';
 import type { DockerClient } from '../../launcher/docker.ts';
 import type { ProviderSlots, Turn } from '../../launcher/slots.ts';
 import { readCli } from '../../reasoning/receipt.ts';
 import type { Admission } from '../policy.ts';
+import { attestProcView, hostProcessProbe } from './host-processes.ts';
 import type { ExecutionInventory, InventoryRecord } from './inventory.ts';
 
 export const SUPERVISOR_ENTRY = '/opt/g5/supervisor.ts';
@@ -41,17 +42,6 @@ export function boundedLimits(limits: Limits): Limits {
 // Host-side descendant inventory, independent of the daemon: processes whose cgroup names the
 // container. null means the host process table cannot be observed (then nothing is released).
 export type ProcessProbe = (containerId: string) => number | null;
-export const hostProcessProbe: ProcessProbe = containerId => {
-  if (!existsSync('/proc/self/cgroup')) return null;
-  let count = 0;
-  for (const entry of readdirSync('/proc')) {
-    if (!/^[0-9]+$/.test(entry)) continue;
-    try { if (readFileSync(`/proc/${entry}/cgroup`, 'utf8').includes(containerIdSchema.parse(containerId))) count++; }
-    catch { /* The process exited while being read. */ }
-  }
-  return count;
-};
-
 export type LifecycleConfig = {
   image: string; hostId: string; bootId: string; daemonId: string; limits: Limits; processProbe?: ProcessProbe;
 };
@@ -65,7 +55,7 @@ export type Finished = { result: StopResult; output: string; stderr: string; usa
 const inspectSchema = z.array(z.object({
   Id: containerIdSchema, Image: imageIdSchema, Name: z.string(),
   Config: z.object({ Labels: z.record(z.string(), z.string()).nullable() }),
-  State: z.object({ Running: z.boolean(), ExitCode: z.int(), StartedAt: z.string() }),
+  State: z.object({ Pid: z.int().nonnegative(), Running: z.boolean(), ExitCode: z.int(), StartedAt: z.string() }),
 })).length(1);
 type Inspected = z.infer<typeof inspectSchema>[number];
 const neverStartedAt = '0001-01-01T00:00:00Z';
@@ -74,7 +64,7 @@ const supervisorState = z.object({
     pid: z.int().positive(), pgid: z.int().positive(), processStart: processStartSchema, bootId: z.uuid(),
   }).nullable(),
   gated: z.boolean(),
-  supervisor: z.object({ pid: z.int().positive(), state: z.string().regex(/^[A-Za-z]$/) }).nullable(),
+  supervisor: z.object({ pid: z.int().positive(), state: z.string().regex(/^[A-Za-z]$/), heartbeat: z.int().positive().nullable() }).nullable(),
   workloadReady: z.boolean(),
 });
 export type SupervisorState = z.infer<typeof supervisorState>;
@@ -104,12 +94,10 @@ function now() {
 
 export class ProcessLifecycle {
   readonly #limits: Limits;
-  readonly #probe: ProcessProbe;
 
   constructor(private readonly docker: DockerClient, private readonly slots: ProviderSlots,
     private readonly inventory: ExecutionInventory, private readonly config: LifecycleConfig) {
     this.#limits = boundedLimits(config.limits);
-    this.#probe = config.processProbe ?? hostProcessProbe;
     imageIdSchema.parse(config.image);
   }
 
@@ -151,6 +139,17 @@ export class ProcessLifecycle {
     return this.inventory.write({ ...record, ...change, updatedAt: now() });
   }
 
+  #advanceHeld(record: InventoryRecord, change: Partial<InventoryRecord>) {
+    return this.slots.withClaimLock(() => {
+      const holder = this.slots.read(record.provider);
+      const current = this.inventory.read(record.slotNonce);
+      if (holder?.nonce !== record.slotNonce || holder.state !== 'held' || current?.phase !== record.phase) {
+        throw new Error('stale_provider_turn');
+      }
+      return this.#write(current, change);
+    });
+  }
+
   #turn(record: InventoryRecord): Turn {
     return { provider: record.provider, tenant: record.tenant, request: record.request, nonce: record.slotNonce };
   }
@@ -169,10 +168,14 @@ export class ProcessLifecycle {
     return result;
   }
 
-  #neverStarted(record: InventoryRecord, containerId: string | null): StopResult {
+  #noStartProof(record: InventoryRecord, containerId: string | null): StopResult {
     const observation = this.#observation(record, { containerId, exited: false, removed: true, everStarted: false, exitCode: null, hostProcesses: null });
-    return this.#release(record, { version: 1, outcome: 'never_started', path: record.path, attemptId: record.attemptId,
-      slotNonce: record.slotNonce, observation, evidence: stopEvidence(observation), recordedAt: now() });
+    return { version: 1, outcome: 'never_started', path: record.path, attemptId: record.attemptId,
+      slotNonce: record.slotNonce, observation, evidence: stopEvidence(observation), recordedAt: now() };
+  }
+
+  #neverStarted(record: InventoryRecord, containerId: string | null): StopResult {
+    return this.#release(record, this.#noStartProof(record, containerId));
   }
 
   async #quarantine(record: InventoryRecord, reason: StopUnconfirmedReason, containerId: string | null,
@@ -209,25 +212,26 @@ export class ProcessLifecycle {
     if (!admission.active() || request.operation !== 'start') throw new Error('execution_not_admitted');
     const argv = z.array(z.string().min(1).max(4096)).min(1).max(64).parse(spec.argv);
     const nonce = randomUUID();
-    const turn = this.slots.claim(request.provider, spec.tenant, request.invocationId, nonce);
-    if (!turn) return { kind: 'busy' };
-    // A start intent is consumed exactly once per attempt. A retry needs a new attempt.
-    if (!this.inventory.consumeAttempt(request.attemptId, nonce)) {
-      this.slots.release(turn);
-      throw new Error('execution_attempt_consumed');
-    }
     const name = `g5-${nonce}`;
-    // Intent precedes create, keyed by the slot nonce.
-    let record = this.inventory.write({
-      version: 1, slotNonce: nonce, phase: 'intent', path: request.path, provider: request.provider, tenant: turn.tenant,
-      request: turn.request, attemptId: request.attemptId, invocationId: request.invocationId, sessionId: request.sessionId,
+    let record: InventoryRecord = {
+      version: 1, slotNonce: nonce, phase: 'claimed', path: request.path, provider: request.provider, tenant: spec.tenant,
+      request: request.invocationId, attemptId: request.attemptId, invocationId: request.invocationId, sessionId: request.sessionId,
       hostId: this.config.hostId, bootId: this.config.bootId, daemonId: this.config.daemonId, containerName: name,
       containerId: null, identity: null, stop: null, updatedAt: now(), exitObserved: null, startDispatched: false,
+    };
+    const turn = this.slots.claim(request.provider, spec.tenant, request.invocationId, nonce, {
+      scopeId: scopeKey(request.path.scope), attemptId: request.attemptId,
+      writeIntent: () => {
+        this.inventory.assertLegacyAttemptAvailable(request.path, request.attemptId);
+        this.inventory.write(record);
+      },
     });
+    if (!turn) return { kind: 'busy' };
     if (await this.#daemon() !== this.config.daemonId) return { kind: 'ended', result: this.#neverStarted(record, null) };
     // Admission is checked again immediately before each dispatch.
     if (!admission.active()) return { kind: 'ended', result: this.#neverStarted(record, null) };
     const limits = this.#limits;
+    record = this.#advanceHeld(record, { phase: 'intent' });
     const created = await this.docker(['create', '--init', '--name', name, '--label', `${SLOT_LABEL}=${nonce}`,
       '--label', `${ATTEMPT_LABEL}=${request.attemptId}`, ...controls, '--memory=512m', '--network=none',
       '--tmpfs', `/run/g5:rw,nosuid,nodev,noexec,uid=${SUPERVISOR_UID},gid=${SUPERVISOR_UID},mode=0700,size=1m`,
@@ -244,12 +248,12 @@ export class ProcessLifecycle {
       containerId = found?.length === 1 ? containerIdSchema.safeParse(found[0]).data ?? null : null;
       if (!containerId) return { kind: 'ended', result: await this.#quarantine(record, 'create_unknown', null, null) };
     }
-    record = this.#write(record, { phase: 'created', containerId });
+    record = this.#advanceHeld(record, { phase: 'created', containerId });
     await hooks.afterCreate?.();
     // Cancellation inside the create/start window reconciles the created container.
     if (!admission.active()) return { kind: 'ended', result: await this.#removeUnstarted(record, containerId) };
     // Durable before dispatch: a restart that finds this phase never assumes the run did not start.
-    record = this.#write(record, { phase: 'start_dispatched', startDispatched: true });
+    record = this.#advanceHeld(record, { phase: 'start_dispatched', startDispatched: true });
     // The attach client outlives the run deadline; supervise() enforces the deadline itself. A
     // client that exits (or is killed) is not proof of anything, so only a completed attach counts.
     const exited = this.docker(['start', '--attach', containerId], { timeout: limits.runMs + limits.graceMs + 2 * limits.verifyMs });
@@ -279,7 +283,10 @@ export class ProcessLifecycle {
       return { kind: 'ended', result: await this.#quarantine(record, 'identity_mismatch', containerId, candidate ?? null) };
     }
     // The identity is durable before the gate opens; the workload has not run a single instruction.
-    record = this.#write(record, { phase: 'running', identity: candidate });
+    const procView = this.config.processProbe ? null : attestProcView(containerId, observed.State.Pid, candidate.bootId);
+    record = this.#advanceHeld(record, { phase: 'running', identity: candidate, ...(procView && { procView }) });
+    if (!this.config.processProbe && !procView) return { kind: 'ended', result: await this.#terminate(record, candidate, 'TERM') };
+    if (!admission.active()) return { kind: 'ended', result: await this.#terminate(record, candidate, 'TERM') };
     const released = await this.docker(['exec', containerId, ...supervisor, 'release', String(candidate.pgid), candidate.processStart],
       { timeout: limits.verifyMs });
     if (released.code !== 0 || released.interrupted) {
@@ -289,17 +296,26 @@ export class ProcessLifecycle {
   }
 
   async #removeUnstarted(record: InventoryRecord, containerId: string): Promise<StopResult> {
+    // Claim removal under the same lock as start dispatch. An inspect from before that
+    // transition cannot prove that a later start never reached the daemon.
+    record = this.slots.withClaimLock(() => {
+      const latest = this.inventory.read(record.slotNonce);
+      if (!latest) throw new Error('execution_inventory_missing');
+      if (latest.startDispatched || (latest.stop && latest.stop.outcome !== 'stop_unconfirmed')) return latest;
+      return this.#write(latest, { phase: 'removing_unstarted', containerId });
+    });
+    if (record.stop && record.stop.outcome !== 'stop_unconfirmed') return this.#release(record, record.stop);
+    if (record.identity) return this.#terminate(record, record.identity, 'TERM');
+    if (record.startDispatched) return this.#quarantine(record, 'start_unknown', containerId, null);
     const observed = await this.#inspect(containerId);
     if (observed === 'unknown') return this.#quarantine(record, 'daemon_unavailable', containerId, null);
     if (observed === 'absent') {
-      // Absent is never_started only when start was durably never dispatched.
-      return !record.startDispatched ? this.#neverStarted(record, containerId)
-        : this.#quarantine(record, 'start_unknown', containerId, null);
+      return this.#neverStarted(record, containerId);
     }
     if (observed.Config.Labels?.[SLOT_LABEL] !== record.slotNonce) return this.#quarantine(record, 'identity_mismatch', containerId, null);
     // Started without a recorded identity stays quarantined (Revision 2, Q1).
     if (observed.State.StartedAt !== neverStartedAt) return this.#quarantine(record, 'start_unknown', containerId, null);
-    const removed = await this.docker(['container', 'rm', '--force', containerId], { timeout: this.#limits.verifyMs });
+    const removed = await this.docker(['container', 'rm', containerId], { timeout: this.#limits.verifyMs });
     const listed = await this.#listed(`id=${containerId}`);
     if (removed.code !== 0 || removed.interrupted || listed?.length !== 0) return this.#quarantine(record, 'removal_unconfirmed', containerId, null);
     return this.#neverStarted(record, containerId);
@@ -314,6 +330,9 @@ export class ProcessLifecycle {
     if (!record.identity || canonicalDigest(record.identity) !== canonicalDigest(identity)) {
       return this.#quarantine(record, 'identity_mismatch', identity.containerId, identity);
     }
+    if (record.stop?.outcome === 'verified_stopped' && canonicalDigest(record.stop.identity) === canonicalDigest(identity)) {
+      return record.phase === 'released' ? record.stop : this.#release(record, record.stop);
+    }
     const daemon = await this.#daemon();
     if (daemon === null) return this.#quarantine(record, 'daemon_unavailable', identity.containerId, identity);
     if (daemon !== identity.daemonId || daemon !== record.daemonId || daemon !== this.config.daemonId) {
@@ -322,9 +341,12 @@ export class ProcessLifecycle {
     const id = identity.containerId;
     let observed = await this.#inspect(id);
     if (observed === 'unknown') return this.#quarantine(record, 'daemon_unavailable', id, identity);
-    let requestedSignal: 'none' | 'INT' | 'TERM' = 'none';
-    let signalDelivery: 'not_requested' | 'confirmed' | 'group_gone' | 'unconfirmed' = 'not_requested';
-    let killed = false;
+    const history = record.exitObserved?.signals;
+    // A legacy exit observation cannot attest which signals were sent before the restart.
+    if (record.exitObserved && !history) return this.#quarantine(record, 'signal_unconfirmed', id, identity);
+    let requestedSignal: 'none' | 'INT' | 'TERM' = history?.requestedSignal ?? 'none';
+    let signalDelivery: 'not_requested' | 'confirmed' | 'group_gone' | 'unconfirmed' = history?.signalDelivery ?? 'not_requested';
+    let killed = history?.killed ?? false;
     if (observed === 'absent') {
       // Absence proves nothing unless this record already holds exit readback of the same container.
       if (record.exitObserved?.containerId !== id) return this.#quarantine(record, 'exit_unconfirmed', id, identity);
@@ -335,6 +357,10 @@ export class ProcessLifecycle {
         return this.#quarantine(record, 'identity_mismatch', id, identity);
       }
       if (observed.State.Running) {
+        if (!record.procView && !this.config.processProbe) {
+          const procView = attestProcView(id, observed.State.Pid, identity.bootId);
+          if (procView) record = this.#write(record, { procView });
+        }
         requestedSignal = first;
         const sent = await this.docker(['exec', id, ...supervisor, 'signal', first, String(identity.pgid), identity.processStart],
           { timeout: limits.verifyMs });
@@ -357,13 +383,13 @@ export class ProcessLifecycle {
         return this.#quarantine(record, 'exit_unconfirmed', id, identity);
       }
       const exitCode = observed.State.ExitCode >= 0 && observed.State.ExitCode <= 255 ? observed.State.ExitCode : 255;
-      record = this.#write(record, { phase: 'exited', exitObserved: { containerId: id, exitCode } });
+      record = this.#write(record, { phase: 'exited', exitObserved: { containerId: id, exitCode, signals: { requestedSignal, signalDelivery, killed } } });
       const removed = await this.docker(['container', 'rm', '--force', id], { timeout: limits.verifyMs });
       if (removed.code !== 0 || removed.interrupted) return this.#quarantine(record, 'removal_unconfirmed', id, identity);
     }
     const listed = await this.#listed(`id=${id}`);
     if (listed?.length !== 0) return this.#quarantine(record, 'removal_unconfirmed', id, identity);
-    const hostProcesses = this.#probe(id);
+    const hostProcesses = this.config.processProbe ? this.config.processProbe(id) : hostProcessProbe(id, record.procView, identity.bootId);
     if (hostProcesses === null) return this.#quarantine(record, 'descendants_unobservable', id, identity);
     if (hostProcesses > 0) return this.#quarantine(record, 'descendants_remaining', id, identity);
     const observation = this.#observation(record, { containerId: id, exited: true, removed: true, everStarted: true,
@@ -405,13 +431,17 @@ export class ProcessLifecycle {
     void running.exited.then(result => { settled = !result.interrupted; }, () => {});
     const deadline = Date.parse(running.identity.startedAt) + this.#limits.runMs;
     let stale = 0;
+    let lastBeat = 0;
     for (;;) {
       if (settled) return this.finish(running);
       if (cancel.aborted) return { result: await this.stop(running), trigger: 'cancel' };
       if (Date.now() > deadline) return { result: await this.stop(running), trigger: 'deadline' };
       const state = await this.state(running.identity.containerId);
-      const alive = state?.supervisor && !['T', 't', 'Z', 'X'].includes(state.supervisor.state);
-      stale = alive ? 0 : stale + 1;
+      const beat = state?.supervisor?.heartbeat;
+      if (beat != null && beat > lastBeat) {
+        lastBeat = beat;
+        stale = 0;
+      } else stale++;
       if (stale >= STALE_POLLS && !settled) return { result: await this.stop(running), trigger: 'heartbeat' };
       await delay(this.#limits.heartbeatMs);
     }
@@ -424,7 +454,7 @@ export class ProcessLifecycle {
     const live = await this.#daemon();
     for (const stored of this.inventory.list()) {
       if (stored.phase === 'released') continue;
-      let record = stored;
+      const record = stored;
       if (record.hostId !== this.config.hostId || record.bootId !== this.config.bootId || record.daemonId !== this.config.daemonId
           || live !== this.config.daemonId) {
         outcomes.push({ slotNonce: record.slotNonce, outcome: 'skipped' });
@@ -432,13 +462,19 @@ export class ProcessLifecycle {
       }
       let result: StopResult;
       if (record.stop && record.stop.outcome !== 'stop_unconfirmed') result = this.#release(record, record.stop);
-      else if (record.identity) result = await this.#terminate(record, record.identity, 'TERM');
+      else if (record.phase === 'claimed') {
+        const stopped = this.slots.withClaimLock(() => {
+          if (this.inventory.read(record.slotNonce)?.phase !== 'claimed') return null;
+          return this.#write(record, { phase: 'stopped', stop: this.#noStartProof(record, null) });
+        });
+        if (!stopped?.stop) continue;
+        result = this.#release(stopped, stopped.stop);
+      } else if (record.identity) result = await this.#terminate(record, record.identity, 'TERM');
       else {
         let containerId = record.containerId;
         if (!containerId) {
           const found = await this.#listed(`label=${SLOT_LABEL}=${record.slotNonce}`);
           containerId = found?.length === 1 ? containerIdSchema.safeParse(found[0]).data ?? null : null;
-          if (containerId) record = this.#write(record, { containerId });
         }
         result = containerId ? await this.#removeUnstarted(record, containerId)
           : await this.#quarantine(record, 'create_unknown', null, null);

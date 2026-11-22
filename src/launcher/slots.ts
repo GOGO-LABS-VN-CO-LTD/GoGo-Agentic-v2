@@ -29,6 +29,9 @@ export class ProviderSlots {
       CREATE TABLE IF NOT EXISTS slots (
         provider TEXT PRIMARY KEY, tenant TEXT NOT NULL, request TEXT NOT NULL, nonce TEXT NOT NULL, state TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS execution_attempts (
+        scope_id TEXT NOT NULL, attempt_id TEXT NOT NULL, PRIMARY KEY (scope_id, attempt_id)
+      );
       CREATE TABLE IF NOT EXISTS last_served (provider TEXT PRIMARY KEY, tenant TEXT NOT NULL);
     `);
   }
@@ -71,7 +74,8 @@ export class ProviderSlots {
     });
   }
 
-  claim(provider: Provider, tenantInput: string, requestInput: string, nonceInput: string): Turn | null {
+  claim(provider: Provider, tenantInput: string, requestInput: string, nonceInput: string,
+    execution?: { scopeId: string; attemptId: string; writeIntent: () => void }): Turn | null {
     const tenant = digest.parse(tenantInput);
     const request = id.parse(requestInput);
     const nonce = z.uuid().parse(nonceInput);
@@ -85,9 +89,20 @@ export class ProviderSlots {
       this.#db.prepare("INSERT INTO slots VALUES (?,?,?,?,'held')").run(provider, tenant, request, nonce);
       this.#db.prepare('DELETE FROM queue WHERE provider=? AND tenant=? AND request=?').run(provider, tenant, request);
       this.#db.prepare('INSERT OR REPLACE INTO last_served VALUES (?,?)').run(provider, tenant);
+      if (execution) {
+        const consumed = this.#db.prepare('INSERT INTO execution_attempts VALUES (?,?) ON CONFLICT DO NOTHING')
+          .run(execution.scopeId, execution.attemptId);
+        if (!consumed.changes) throw new Error('execution_attempt_consumed');
+        // Publish the pre-dispatch inventory before committing the holder and consumption together.
+        // A crash can leave a pre-dispatch file alone, never a committed holder without its file.
+        execution.writeIntent();
+      }
       return { provider, tenant, request, nonce };
     });
   }
+
+  // Serialize the pre-create transition and restart recovery against the transaction publishing a claim.
+  withClaimLock<T>(work: () => T): T { return this.#transaction(work); }
 
   read(provider: Provider): Holder | null {
     const row = this.#db.prepare('SELECT tenant,request,nonce,state FROM slots WHERE provider=?').get(provider);

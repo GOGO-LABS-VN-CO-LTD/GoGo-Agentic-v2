@@ -2,18 +2,20 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { containerIdSchema, daemonIdSchema, ExecutionProviderSchema, ProcessIdentitySchema, StopResultSchema } from '../../contracts/execution.ts';
-import { digest, id, RunPathSchema, timestamp, version } from '../../contracts/scope.ts';
+import { containerIdSchema, daemonIdSchema, ExecutionProviderSchema, ProcessIdentitySchema, RequestedSignalSchema, SignalDeliverySchema, StopResultSchema } from '../../contracts/execution.ts';
+import { digest, id, sameScope, RunPathSchema, timestamp, version } from '../../contracts/scope.ts';
 
 // start_dispatched is durable before `docker start`; exited is durable before `docker rm`.
-export const InventoryPhaseSchema = z.enum(['intent', 'created', 'start_dispatched', 'running', 'exited', 'stopped', 'quarantined', 'released']);
+export const InventoryPhaseSchema = z.enum(['claimed', 'intent', 'created', 'removing_unstarted', 'start_dispatched', 'running', 'exited', 'stopped', 'quarantined', 'released']);
 export const InventoryRecordSchema = z.strictObject({
   version, slotNonce: z.uuid(), phase: InventoryPhaseSchema, path: RunPathSchema, provider: ExecutionProviderSchema,
   tenant: digest, request: id, attemptId: id, invocationId: id, sessionId: id, hostId: id, bootId: z.uuid(),
   daemonId: daemonIdSchema, containerName: z.string().regex(/^g5-[0-9a-f-]{36}$/), containerId: containerIdSchema.nullable(),
   identity: ProcessIdentitySchema.nullable(), stop: StopResultSchema.nullable(), updatedAt: timestamp,
-  exitObserved: z.strictObject({ containerId: containerIdSchema, exitCode: z.int().min(0).max(255) }).nullable(),
-  startDispatched: z.boolean(),
+  exitObserved: z.strictObject({ containerId: containerIdSchema, exitCode: z.int().min(0).max(255),
+    signals: z.strictObject({ requestedSignal: RequestedSignalSchema, signalDelivery: SignalDeliverySchema, killed: z.boolean() }).optional(),
+  }).nullable(),
+  startDispatched: z.boolean(), procView: digest.optional(),
 }).refine(record => record.phase !== 'released' || record.stop?.outcome === 'verified_stopped'
   || record.stop?.outcome === 'never_started', 'release_requires_stop_proof');
 export type InventoryRecord = z.infer<typeof InventoryRecordSchema>;
@@ -35,22 +37,16 @@ export class ExecutionInventory {
     try { fsyncSync(handle); } finally { closeSync(handle); }
   }
 
-  // Exactly-once consumption of an attempt's start intent, durable across restarts. An exclusive
-  // create is atomic, so two workers racing on one attempt cannot both proceed.
-  consumeAttempt(attemptId: string, slotNonce: string): boolean {
-    const directory = join(this.directory, 'attempts');
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const file = join(directory, `${createHash('sha256').update(id.parse(attemptId)).digest('hex')}.json`);
-    let descriptor: number;
-    try { descriptor = openSync(file, 'wx', 0o600); } catch { return false; }
-    try {
-      writeSync(descriptor, JSON.stringify({ attemptId, slotNonce: z.uuid().parse(slotNonce) }));
-      fsyncSync(descriptor);
-    } finally {
-      closeSync(descriptor);
-    }
-    this.#syncDirectory(directory);
-    return true;
+  // Earlier workers used an attempt-only filename. Recover its scope from the immutable nonce.
+  // An incomplete legacy marker has no provable scope and stays consumed.
+  assertLegacyAttemptAvailable(path: InventoryRecord['path'], attemptId: string) {
+    const key = createHash('sha256').update(id.parse(attemptId)).digest('hex');
+    let marker: string;
+    try { marker = readFileSync(join(this.directory, 'attempts', key + '.json'), 'utf8'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+    const { slotNonce } = z.object({ slotNonce: z.uuid(), attemptId: z.literal(attemptId) }).parse(JSON.parse(marker));
+    const previous = this.read(slotNonce);
+    if (!previous || previous.attemptId !== attemptId || sameScope(previous.path.scope, path.scope)) throw new Error('execution_attempt_consumed');
   }
 
   write(input: InventoryRecord): InventoryRecord {
@@ -75,7 +71,10 @@ export class ExecutionInventory {
 
   read(nonce: string): InventoryRecord | null {
     let text: string;
-    try { text = readFileSync(this.#file(nonce), 'utf8'); } catch { return null; }
+    try { text = readFileSync(this.#file(nonce), 'utf8'); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
     return InventoryRecordSchema.parse(JSON.parse(text));
   }
 

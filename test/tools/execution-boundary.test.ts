@@ -102,3 +102,11 @@ void test('npm run check runs the G5 execution boundary guard on the repository'
   const result = spawnSync(process.execPath, ['--import', 'tsx', 'tools/check-execution-boundary.ts'], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
 });
+
+void test('G5S1-F-04 follows the createRequire import binding for direct and bound loaders', () => {
+  for (const body of ['const load = make(import.meta.url); export const l = load(name);',
+    'export const l = make(import.meta.url)(name);']) {
+    const source = "import { createRequire as make } from 'node:module';\n" + body;
+    assert.ok(check({ 'src/temporal/worker.ts': source }).some(v => v.includes('cannot be resolved statically')));
+  }
+});

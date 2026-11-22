@@ -1,21 +1,22 @@
 // In-container supervisor for G5 / V2-017. It runs under the container init (docker --init) with
 // Node's type stripping and no node_modules, so it uses Node builtins and erasable syntax only.
 //
-// The supervisor writes no state file. Identity and liveness come from the kernel (/proc), read by
+// The supervisor publishes its heartbeat in its kernel thread name. Identity and liveness come from the kernel (/proc), read by
 // a fresh `docker exec` of this file, so a workload with the same UID cannot forge them. The
 // workload starts behind a gate: its process group leader stops itself before exec and runs only
 // after the host has durably recorded the identity and sends `release`. The only file the workload
 // may write for the host is the readiness marker used by fixtures.
 import { spawn } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 
 export const STATE_DIR = '/run/g5';
 export const SUPERVISOR_EXIT = { identityMismatch: 3, groupGone: 4, notGated: 5, usage: 64, gateTimeout: 70 } as const;
 const READY_FILE = `${STATE_DIR}/workload-ready`;
 const signalNumbers: Partial<Record<string, number>> = { SIGINT: 2, SIGKILL: 9, SIGTERM: 15 };
-const signals = { INT: 'SIGINT', TERM: 'SIGTERM', KILL: 'SIGKILL', CONT: 'SIGCONT' } as const;
+const signals = { INT: 'SIGINT', TERM: 'SIGTERM', KILL: 'SIGKILL' } as const;
 type SignalName = keyof typeof signals;
-export type ProcStat = { pid: number; state: string; ppid: number; pgid: number; start: string };
+export type ProcStat = { pid: number; state: string; ppid: number; pgid: number; start: string; heartbeat: number | null; gateClosed: boolean; comm: string };
 const stopped = new Set(['T', 't']);
 
 // /proc/<pid>/stat: "pid (comm) state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt
@@ -32,7 +33,9 @@ export function parseStat(text: string): ProcStat | null {
   const start = fields[19];
   if (!Number.isSafeInteger(pid) || !/^[A-Za-z]$/.test(state) || !Number.isSafeInteger(ppid) || !Number.isSafeInteger(pgid)
       || start === undefined || !/^[0-9]{1,20}$/.test(start)) return null;
-  return { pid, state, ppid, pgid, start };
+  const comm = text.slice(open + 2, close);
+  const beat = /^g5-([cr])-(\d{1,10})$/.exec(comm);
+  return { pid, state, ppid, pgid, start, comm, heartbeat: beat ? Number(beat[2]) : null, gateClosed: beat?.[1] === 'c' };
 }
 
 function readStat(pid: number): ProcStat | null {
@@ -63,6 +66,19 @@ function option(args: string[], name: string, fallback: number) {
   return value;
 }
 
+// The supervisor owns both the watchdog and SIGCONT. Only successful delivery disarms the timer.
+export function armGate(timeout: number, expire: () => void) {
+  let closed = true;
+  const timer = setTimeout(() => { closed = false; expire(); }, timeout);
+  return (resume: () => void) => {
+    if (!closed) return false;
+    resume();
+    closed = false;
+    clearTimeout(timer);
+    return true;
+  };
+}
+
 function run(args: string[]) {
   const separator = args.indexOf('--');
   const [command, ...argv] = separator >= 0 ? args.slice(separator + 1) : [];
@@ -86,25 +102,60 @@ function run(args: string[]) {
   // process in the container PID namespace, including descendants that left the group.
   child.once('exit', (code, signal) => {
     exited = true;
-    process.exit(code ?? 128 + (signal ? signalNumbers[signal] ?? 0 : 0));
+    const exitCode = code ?? 128 + (signal ? signalNumbers[signal] ?? 0 : 0);
+    // Keep the namespace alive until the release exec has read the ACK, even for /bin/true.
+    // The helper marks itself before requesting release; its PID/start pair cannot be replayed.
+    const deadline = Date.now() + gateTimeout;
+    const waitForReader = () => {
+      if (reader && readStat(reader.pid)?.start === reader.start && Date.now() < deadline) setTimeout(waitForReader, 5);
+      else process.exit(exitCode);
+    };
+    waitForReader();
   });
-  // A gate the host never releases ends the run instead of waiting forever.
-  const deadline = Date.now() + gateTimeout;
-  let released = false;
-  const watch = setInterval(() => {
-    const leader = child.pid === undefined ? null : readStat(child.pid);
-    if (leader && !stopped.has(leader.state)) released = true;
-    if (released) clearInterval(watch);
-    else if (Date.now() > deadline && child.pid !== undefined) {
+  const openGate = armGate(gateTimeout, () => {
+    if (child.pid !== undefined) {
       try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ }
-      process.exit(SUPERVISOR_EXIT.gateTimeout);
     }
-  }, 20);
+    process.exit(SUPERVISOR_EXIT.gateTimeout);
+  });
+  // Only this thread group can write its kernel comm. The gate ACK and heartbeat remain
+  // readable by a separate exec even when the supervisor event loop stalls.
+  let sequence = 0;
+  let released = false;
+  let reader: ProcStat | null = null;
+  const heartbeat = () => writeFileSync('/proc/thread-self/comm', `g5-${released ? 'r' : 'c'}-${++sequence}`);
+  process.on('SIGUSR2', () => {
+    if (released || !child.pid) return;
+    const leader = readStat(child.pid);
+    if (!leader || leader.pgid !== leader.pid || !stopped.has(leader.state)) return;
+    reader = processes().find(entry => entry.comm === 'g5-release') ?? null;
+    if (!reader) return;
+    released = openGate(() => process.kill(-leader.pid, 'SIGCONT'));
+    heartbeat();
+  });
+  heartbeat();
+  setInterval(heartbeat, 50);
 }
 
-// Signal (or release) the group only when its leader still has the recorded start time.
-function signalGroup(args: string[], release: boolean) {
-  const [name, pgidText, start] = release ? ['CONT', ...args] : args;
+async function release(args: string[]) {
+  const { supervisor, leader } = derive(processes());
+  if (!supervisor || !leader || args.length !== 2 || args[0] !== String(leader.pgid) || args[1] !== leader.start) {
+    process.exit(SUPERVISOR_EXIT.identityMismatch);
+  }
+  if (!supervisor.gateClosed || !stopped.has(leader.state)) process.exit(SUPERVISOR_EXIT.notGated);
+  writeFileSync('/proc/thread-self/comm', 'g5-release');
+  process.kill(supervisor.pid, 'SIGUSR2');
+  // The host bounds this exec by verifyMs; a lost ACK goes through the stop protocol.
+  for (;;) {
+    const current = readStat(supervisor.pid);
+    if (!current || current.start !== supervisor.start) process.exit(SUPERVISOR_EXIT.groupGone);
+    if (current.heartbeat !== null && !current.gateClosed) return;
+    await delay(5);
+  }
+}
+
+function signalGroup(args: string[]) {
+  const [name, pgidText, start] = args;
   const pgid = Number(pgidText);
   if (!name || !(name in signals) || !Number.isSafeInteger(pgid) || pgid < 2 || !start || !/^[0-9]{1,20}$/.test(start)) {
     process.exit(SUPERVISOR_EXIT.usage);
@@ -113,23 +164,22 @@ function signalGroup(args: string[], release: boolean) {
   if (!leader) process.exit(SUPERVISOR_EXIT.groupGone);
   // A reused PID or a foreign process has a different start time or group.
   if (leader.start !== start || leader.pgid !== pgid) process.exit(SUPERVISOR_EXIT.identityMismatch);
-  if (release && !stopped.has(leader.state)) process.exit(SUPERVISOR_EXIT.notGated);
   process.kill(-pgid, signals[name as SignalName]);
 }
 
 const [mode, ...rest] = process.argv.slice(2);
 if (import.meta.url === `file://${process.argv[1] ?? ''}`) {
   if (mode === 'run') run(rest);
-  else if (mode === 'signal') signalGroup(rest, false);
-  else if (mode === 'release') signalGroup(rest, true);
+  else if (mode === 'signal') signalGroup(rest);
+  else if (mode === 'release') await release(rest);
   else if (mode === 'state') {
     const all = processes();
     const { supervisor, leader } = derive(all);
     process.stdout.write(JSON.stringify({
       identity: leader && supervisor ? { pid: leader.pid, pgid: leader.pgid, processStart: leader.start, supervisorPid: supervisor.pid,
         bootId: readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() } : null,
-      gated: leader ? stopped.has(leader.state) : false,
-      supervisor: supervisor ? { pid: supervisor.pid, state: supervisor.state } : null,
+      gated: Boolean(supervisor?.gateClosed && leader && stopped.has(leader.state)),
+      supervisor: supervisor ? { pid: supervisor.pid, state: supervisor.state, heartbeat: supervisor.heartbeat } : null,
       workloadReady: existsSync(READY_FILE),
     }));
   } else if (mode === 'inventory') process.stdout.write(JSON.stringify(processes()));

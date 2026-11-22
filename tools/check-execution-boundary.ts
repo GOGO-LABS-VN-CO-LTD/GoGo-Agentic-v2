@@ -61,17 +61,34 @@ function moduleEdges(source: ts.SourceFile, resolve: (specifier: string) => stri
   };
   const unresolved = (node: ts.Node, label: string) => edges.push({ target: null, specifier: label, line: line(node) });
   // `const load = createRequire(import.meta.url)` makes `load` a loader whose calls are checked.
+  const factoryNames = new Set(['createRequire']);
+  const moduleBindings = new Set<string>();
+  for (const statement of source.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)
+        || !['module', 'node:module'].includes(statement.moduleSpecifier.text)) continue;
+    const clause = statement.importClause;
+    if (clause?.name) moduleBindings.add(clause.name.text);
+    const bindings = clause?.namedBindings;
+    if (bindings && ts.isNamespaceImport(bindings)) moduleBindings.add(bindings.name.text);
+    if (bindings && ts.isNamedImports(bindings)) {
+      for (const specifier of bindings.elements) {
+        if ((specifier.propertyName ?? specifier.name).text === 'createRequire') factoryNames.add(specifier.name.text);
+      }
+    }
+  }
+  const isFactory = (node: ts.Node) => (ts.isIdentifier(node) && factoryNames.has(node.text))
+    || (ts.isPropertyAccessExpression(node) && node.name.text === 'createRequire'
+      && ts.isIdentifier(node.expression) && moduleBindings.has(node.expression.text));
   const factories = new Set<string>();
   for (const statement of source.statements) {
     if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)) continue;
     for (const declaration of statement.declarationList.declarations) {
       const initializer = declaration.initializer;
       if (ts.isIdentifier(declaration.name) && initializer && ts.isCallExpression(initializer)
-          && ts.isIdentifier(initializer.expression) && initializer.expression.text === 'createRequire'
+          && isFactory(initializer.expression)
           && declared.get(declaration.name.text) === 1) factories.add(declaration.name.text);
     }
   }
-  const isFactory = (node: ts.Node) => ts.isIdentifier(node) && node.text === 'createRequire';
   const isLoaderName = (node: ts.Node) => (ts.isIdentifier(node) && (node.text === 'require' || factories.has(node.text)))
     || (ts.isPropertyAccessExpression(node) && node.name.text === 'require')
     || (ts.isPropertyAccessExpression(node) && node.name.text === 'resolve' && ts.isMetaProperty(node.expression));

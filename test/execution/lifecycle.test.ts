@@ -22,6 +22,7 @@ const ok = (output = ''): Result => ({ code: 0, output, interrupted: false, stde
 
 type Faults = {
   create?: 'interrupted' | 'reject'; signal?: number; signalExits?: boolean; rmLost?: boolean; rmAckLost?: boolean;
+  heartbeat?: () => number; onInspect?: () => void;
   ignoreTerm?: boolean; daemonId?: string; onInfo?: () => void; supervisorState?: string; release?: number; onRelease?: () => void; signalLostAndRemoved?: boolean;
 };
 function daemon(faults: Faults = {}) {
@@ -54,9 +55,10 @@ function daemon(faults: Faults = {}) {
     }
     const c = containers.get(argv.at(command === 'container' || command === 'kill' ? -1 : command === 'start' ? 2 : 1) ?? '');
     if (command === 'container' && rest[0] === 'inspect') {
+      faults.onInspect?.();
       if (!c) return Promise.resolve({ code: 1, output: '', interrupted: false, stderr: 'Error: No such container' });
       return Promise.resolve(ok(JSON.stringify([{ Id: c.id, Image: image, Name: '/x', Config: { Labels: c.labels },
-        State: { Running: c.running, ExitCode: c.exitCode, StartedAt: c.startedAt } }])));
+        State: { Pid: c.running ? 710 : 0, Running: c.running, ExitCode: c.exitCode, StartedAt: c.startedAt } }])));
     }
     if (!c) return Promise.resolve({ code: 1, output: '', interrupted: false, stderr: 'missing' });
     if (command === 'start') {
@@ -66,7 +68,7 @@ function daemon(faults: Faults = {}) {
     }
     if (command === 'exec' && argv.includes('state')) {
       return Promise.resolve(ok(JSON.stringify({ identity: { pid: 7, pgid: 7, processStart: '123', bootId, supervisorPid: 6 },
-        gated: c.gated, supervisor: { pid: 6, state: faults.supervisorState ?? 'S' }, workloadReady: !c.gated })));
+        gated: c.gated, supervisor: { pid: 6, heartbeat: faults.heartbeat?.() ?? 1, state: faults.supervisorState ?? 'S' }, workloadReady: !c.gated })));
     }
     if (command === 'exec' && argv.includes('release')) {
       faults.onRelease?.();
@@ -416,4 +418,111 @@ void test('G5S1 Q4 a lost signal result followed by an absent container is not p
   const result = await h.lifecycle.stop(process);
   assert.ok(result.outcome === 'stop_unconfirmed' && result.reason === 'signal_unconfirmed', JSON.stringify(result));
   assert.equal(h.slots.read('codex')?.state, 'quarantined');
+});
+
+void test('G5S1-F-02 Created after start dispatch is quarantined without removal', async t => {
+  const h = harness(t);
+  const proc = await running(h);
+  const record = h.inventory.read(proc.turn.nonce);
+  const container = h.fake.containers.get(proc.identity.containerId);
+  assert.ok(record && container);
+  h.inventory.write({ ...record, phase: 'start_dispatched', identity: null });
+  container.running = false;
+  container.startedAt = '0001-01-01T00:00:00Z';
+  await h.lifecycle.reconcile();
+  const receipt = h.inventory.read(proc.turn.nonce)?.stop;
+  assert.ok(receipt?.outcome === 'stop_unconfirmed' && receipt.reason === 'start_unknown');
+  assert.equal(h.slots.read('codex')?.state, 'quarantined');
+  assert.ok(!h.fake.calls.some(call => call[1] === 'rm'));
+});
+
+void test('G5S1-F-06 revoke during identity inspect stops the still-gated workload', async t => {
+  const admission = fixtureAdmission(executionRequest());
+  const h = harness(t, { onInspect: () => admission.revoke() });
+  const outcome = await h.lifecycle.start(admission, spec);
+  assert.ok(outcome.kind === 'ended' && outcome.result.outcome === 'verified_stopped');
+  assert.ok(!h.fake.calls.some(call => call.includes('release')));
+  assert.equal(h.slots.read('codex'), null);
+});
+
+void test('G5S1-F-11 interrupted intent persistence rolls back claim and consume together', async t => {
+  const h = harness(t);
+  const write = h.inventory.write.bind(h.inventory);
+  h.inventory.write = input => {
+    write(input); // fsynced before the SQLite commit
+    throw new Error('interrupted write');
+  };
+  await assert.rejects(h.lifecycle.start(fixtureAdmission(executionRequest()), spec), /interrupted write/);
+  const slots = new ProviderSlots(join(h.dir, 'slots.sqlite'));
+  t.after(() => slots.close());
+  assert.equal(slots.read('codex'), null);
+  const inventory = new ExecutionInventory(h.inventory.directory);
+  const restarted = new ProcessLifecycle(h.fake.client, slots, inventory, h.config);
+  assert.deepEqual((await restarted.reconcile()).map(r => r.outcome), ['never_started']);
+  const result = await restarted.start(fixtureAdmission(executionRequest()), spec);
+  assert.ok(result.kind === 'running');
+  assert.equal((await restarted.stop(result.process)).outcome, 'verified_stopped');
+});
+
+void test('G5S1-F-11 committed claim before create is recoverable and consumed on restart', async t => {
+  const h = harness(t, { onInfo: () => { throw new Error('worker died'); } });
+  await assert.rejects(h.lifecycle.start(fixtureAdmission(executionRequest()), spec), /worker died/);
+  assert.ok(h.slots.read('codex'));
+  const slots = new ProviderSlots(join(h.dir, 'slots.sqlite'));
+  t.after(() => slots.close());
+  const restarted = new ProcessLifecycle(daemon().client, slots, new ExecutionInventory(h.inventory.directory), h.config);
+  assert.deepEqual((await restarted.reconcile()).map(r => r.outcome), ['never_started']);
+  assert.equal(slots.read('codex'), null);
+  await assert.rejects(restarted.start(fixtureAdmission(executionRequest()), spec), /execution_attempt_consumed/);
+});
+
+void test('G5S1-F-12 independent scopes may reuse an attempt ID and each scope consumes it once', async t => {
+  const h = harness(t);
+  const req = executionRequest();
+  await h.lifecycle.stop(await running(h, req));
+  const other = { ...req, path: { ...req.path, scope: { ...req.path.scope, productId: 'other' } } };
+  await h.lifecycle.stop(await running(h, other));
+  for (const request of [req, other]) {
+    await assert.rejects(h.lifecycle.start(fixtureAdmission(request), spec), /execution_attempt_consumed/);
+  }
+  assert.equal(h.fake.calls.filter(call => call[0] === 'start').length, 2);
+});
+
+void test('G5S1-F-13 restart preserves signal and escalation history across both removal ACK outcomes', async t => {
+  for (const removed of [true, false]) {
+    const faults = { rmLost: !removed, rmAckLost: removed, ignoreTerm: true };
+    const h = harness(t, faults);
+    const proc = await running(h);
+    assert.equal((await h.lifecycle.stop(proc, 'INT')).outcome, 'stop_unconfirmed');
+    faults.rmLost = faults.rmAckLost = false;
+    const restarted = new ProcessLifecycle(h.fake.client, h.slots, new ExecutionInventory(h.inventory.directory), h.config);
+    assert.deepEqual((await restarted.reconcile()).map(entry => entry.outcome), ['verified_stopped']);
+    const receipt = h.inventory.read(proc.turn.nonce)?.stop;
+    assert.ok(receipt?.outcome === 'verified_stopped');
+    assert.deepEqual([receipt.requestedSignal, receipt.signalDelivery, receipt.killed, receipt.observation.exitCode],
+      ['INT', 'confirmed', true, 137]);
+    assert.equal(h.fake.calls.filter(call => call[0] === 'kill').length, 1);
+  }
+});
+
+void test('G5S1-F-14 stalled supervisor sequence triggers heartbeat stop before deadline', async t => {
+  let polls = 0;
+  const h = harness(t, { supervisorState: 'D', heartbeat: () => Math.min(++polls, 5) });
+  const proc = await running(h);
+  const subject = new ProcessLifecycle(h.fake.client, h.slots, h.inventory, { ...h.config, limits: { ...limits, runMs: 3500 } });
+  const stopped = await subject.supervise(proc, new AbortController().signal);
+  assert.ok('trigger' in stopped && stopped.trigger === 'heartbeat');
+  assert.equal(polls, 8, 'progress resets staleness; three consecutive stale reads stop the workload');
+});
+
+void test('G5S1-F-02 cleanup in the created window fences a concurrent start', async t => {
+  const h = harness(t);
+  const restarted = new ProcessLifecycle(h.fake.client, h.slots, h.inventory, h.config);
+  await assert.rejects(h.lifecycle.start(fixtureAdmission(executionRequest()), spec, {
+    afterCreate: async () => {
+      assert.deepEqual((await restarted.reconcile()).map(entry => entry.outcome), ['never_started']);
+    },
+  }), /stale_provider_turn/);
+  assert.ok(!h.fake.calls.some(call => call[0] === 'start'));
+  assert.equal(h.slots.read('codex'), null);
 });

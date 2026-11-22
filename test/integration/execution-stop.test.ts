@@ -2,6 +2,9 @@
 // local Docker daemon: real launcher Docker client, real containers, real OS processes. Fault
 // injection wraps the real client (as in launcher.test.ts); there is no fake daemon here.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, realpath, rm } from 'node:fs/promises';
@@ -13,7 +16,8 @@ import { canonicalDigest } from '../../src/contracts/digests.ts';
 import type { ExecutionProvider, ProcessIdentity, StopResult } from '../../src/contracts/execution.ts';
 import { submitExecution } from '../../src/execution/index.ts';
 import { ExecutionInventory } from '../../src/execution/internal/inventory.ts';
-import { hostProcessProbe, ProcessLifecycle, redactOutput, SLOT_LABEL } from '../../src/execution/internal/process-lifecycle.ts';
+import { hostProcessProbe } from '../../src/execution/internal/host-processes.ts';
+import { ProcessLifecycle, redactOutput, SLOT_LABEL } from '../../src/execution/internal/process-lifecycle.ts';
 import type { Limits, RunningProcess } from '../../src/execution/internal/process-lifecycle.ts';
 import { dockerClient } from '../../src/launcher/docker.ts';
 import type { DockerClient } from '../../src/launcher/docker.ts';
@@ -21,7 +25,10 @@ import { NODE_BASE } from '../../src/launcher/pins.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { postgresPool, withConnection } from '../../src/persistence/postgres.ts';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
-import { bootstrap, CONTAINER_QUOTA, PGVECTOR_IMAGE } from './pg-fixture.ts';
+import { reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
+import { genesis } from '../../src/persistence/journal.ts';
+import { countRemoteCalls } from '../execution/remote-calls.ts';
+import { bootstrap, fixtureBroker, CONTAINER_QUOTA, PGVECTOR_IMAGE } from './pg-fixture.ts';
 import { executionRequest, fixtureAdmission, gogoTenant, operations, productBTenant } from '../execution/fixtures.ts';
 
 const limits: Limits = { startMs: 20_000, graceMs: 1_500, verifyMs: 15_000, heartbeatMs: 250, runMs: 600_000 };
@@ -37,7 +44,10 @@ function hostResidue(containerId: string): number {
   let count = 0;
   for (const entry of readdirSync('/proc')) {
     if (!/^[0-9]+$/.test(entry)) continue;
-    try { if (readFileSync(`/proc/${entry}/cgroup`, 'utf8').includes(containerId)) count++; } catch { /* exited */ }
+    try { if (readFileSync(`/proc/${entry}/cgroup`, 'utf8').includes(containerId)) count++; }
+    catch (error) {
+      if (!['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code ?? '') || existsSync(`/proc/${entry}`)) throw error;
+    }
   }
   return count;
 }
@@ -138,7 +148,7 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
       assert.equal((await labelled()).length, 1, 'at most one real container per provider');
       await awaitReady(winner.subject, process);
       assert.ok(hostResidue(process.identity.containerId) > 0, 'oracle sees the running workload');
-      assert.ok((hostProcessProbe(process.identity.containerId) ?? 0) > 0, 'positive control: the mechanism probe sees it too');
+      assert.ok((hostProcessProbe(process.identity.containerId, inventory.read(process.identity.slotNonce)?.procView, bootId) ?? 0) > 0, 'positive control: the mechanism probe sees it too');
       const first = iteration % 5 === 0 ? 'INT' : 'TERM';
       const result = await winner.subject.stop(process, first);
       await assertVerified(result, process.identity, { requested: [first], killed: killed[mode] });
@@ -220,6 +230,8 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     firstSlots.withdrawQueued('codex', thirdTenant, 'replacement');
     closeSlots(firstSlots);
     // A different daemon identity after restart never reconciles the record.
+    const signalHistory = inventory.read(process.identity.slotNonce)?.exitObserved?.signals;
+    assert.ok(signalHistory && signalHistory.requestedSignal === 'TERM');
     const otherDaemon = lifecycle(docker, openSlots(), { daemonId: 'unrelated-daemon' });
     assert.ok((await otherDaemon.reconcile()).some(entry => entry.slotNonce === process.identity.slotNonce && entry.outcome === 'skipped'));
     // Worker restart: fresh slot handle and lifecycle, same durable slot file and inventory.
@@ -230,6 +242,9 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     assert.ok(outcomes.some(entry => entry.slotNonce === process.identity.slotNonce && entry.outcome === 'verified_stopped'));
     assert.equal(hostResidue(process.identity.containerId), 0);
     assert.equal(restartedSlots.read('codex'), null);
+    const receipt = inventory.read(process.identity.slotNonce)?.stop;
+    assert.ok(receipt?.outcome === 'verified_stopped');
+    assert.deepEqual({ requestedSignal: receipt.requestedSignal, signalDelivery: receipt.signalDelivery, killed: receipt.killed }, signalHistory);
 
     const daemonLost: DockerClient = (argv, options) => argv[0] === 'info'
       ? Promise.resolve({ code: null, output: '', interrupted: true }) : docker(argv, options);
@@ -278,10 +293,51 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     mark('cancelWindow', since);
   });
 
+  await t.test('GateTimeoutAndImmediateWorkloadStop', async () => {
+    const abandoned = await docker(['run', '--rm', '--init', '--network=none', image, 'run', '--gate-timeout-ms', '250',
+      '--', '/bin/true'], { timeout: 15_000 });
+    assert.equal(abandoned.code, 70, 'no release was requested before the gate deadline');
+
+    const startMs = 2000;
+    const subject = lifecycle(docker, openSlots(), { limits: { ...limits, startMs } });
+    const started = await subject.start(fixtureAdmission(executionRequest({ attemptId: 'attempt-immediate-stop' })), {
+      tenant: gogoTenant, argv: ['/bin/sh', '-c', 'kill -STOP $$; exit 0'],
+    });
+    assert.ok(started.kind === 'running', JSON.stringify(started));
+    const { containerId, pgid, processStart } = started.process.identity;
+    await delay(startMs + 100);
+    assert.equal(await run(['inspect', '--format', '{{.State.Running}}', containerId]), 'true');
+    assert.equal((await subject.state(containerId))?.gated, false);
+    const replay = await docker(['exec', containerId, ...supervisorExec, 'release', String(pgid), processStart]);
+    assert.equal(replay.code, 5, 'a self-stopped workload cannot reopen the gate');
+    const result = await subject.stop(started.process);
+    assert.ok(result.outcome === 'verified_stopped' && result.requestedSignal === 'TERM', JSON.stringify(result));
+    assert.equal(hostResidue(containerId), 0);
+  });
+
+  await t.test('RevocationAtIdentityReadbackKeepsGateClosed', async () => {
+    const admission = fixtureAdmission(executionRequest({ attemptId: 'attempt-revoke-gated' }));
+    let released = false;
+    const subject = lifecycle(async (argv, options) => {
+      const observed = await docker(argv, options);
+      if (argv[0] === 'container' && argv[1] === 'inspect') admission.revoke();
+      if (argv.includes('release')) released = true;
+      return observed;
+    });
+    const outcome = await subject.start(admission, { tenant: gogoTenant, argv: workload('graceful') });
+    assert.ok(outcome.kind === 'ended' && outcome.result.outcome === 'verified_stopped', JSON.stringify(outcome));
+    assert.equal(released, false);
+    assert.equal(hostResidue(outcome.result.identity.containerId), 0);
+  });
+
   await t.test('HeartbeatLossDeadlineAndCancelStop', async () => {
     const since = Date.now();
     const subject = lifecycle();
     const stalled = await startRunning(subject, 'graceful');
+    const beat = (await subject.state(stalled.identity.containerId))?.supervisor?.heartbeat;
+    assert.ok(beat);
+    await delay(limits.heartbeatMs);
+    assert.ok(((await subject.state(stalled.identity.containerId))?.supervisor?.heartbeat ?? 0) > beat);
     const processes = JSON.parse(await run(['exec', stalled.identity.containerId, ...supervisorExec, 'inventory'])) as { pid: number; ppid: number }[];
     const supervisorPid = processes.find(entry => entry.ppid === 1 && entry.pid !== stalled.identity.pid)?.pid;
     assert.ok(supervisorPid, 'supervisor process found under init');
@@ -359,21 +415,14 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     mark('gateSession', since);
   });
 
-  await t.test('PublicEntryZeroSideEffectsWithDetectionControl', async () => {
+  await t.test('PublicEntryZeroSideEffectsWithDetectionControl', async st => {
     const since = Date.now();
     const slots = openSlots();
     const providers: ExecutionProvider[] = ['codex', 'claude'];
-    // Lease, binding and execution rows on a migrated V2 database. No writer exists in this slice;
-    // the detection control for these rows belongs to the #19 slice.
     const pg = await new PostgreSqlContainer(PGVECTOR_IMAGE).withDatabase('test').withResourcesQuota(CONTAINER_QUOTA).start();
     const admin = postgresPool(pg.getConnectionUri(), 2);
-    try {
-      await bootstrap(admin);
-    } catch (error) {
-      await admin.end();
-      await pg.stop();
-      throw error;
-    }
+    st.after(async () => { await admin.end(); await pg.stop(); });
+    await bootstrap(admin);
     const rows = () => withConnection(admin, async sql => {
       const counted = await sql.query(`SELECT (SELECT count(*) FROM v2.leases)::int AS leases,
         (SELECT count(*) FROM v2.execution_bindings)::int AS bindings, (SELECT count(*) FROM v2.executions)::int AS executions`);
@@ -386,7 +435,9 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
         `[${text.split('\n').filter(Boolean).join(',')}]`)) as { Type: string; RW: boolean }[][];
       return mounts.flat().filter(mount => mount.Type === 'bind' && mount.RW).length;
     };
+    let remoteCalls = 0;
     const measure = async () => ({
+      remoteCalls,
       ...(await rows()),
       writableBinds: await writableBinds(),
       containers: (await labelled()).length,
@@ -397,11 +448,13 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
       artifacts: (await readdir(artifactRoot)).length,
     });
     const before = await measure();
-    for (const operation of operations) {
-      for (const provider of providers) {
-        assert.deepEqual(await submitExecution(executionRequest({ operation, provider })), { status: 'denied', reason: 'policy_unavailable' });
+    remoteCalls += await countRemoteCalls(async () => {
+      for (const operation of operations) {
+        for (const provider of providers) {
+          assert.deepEqual(await submitExecution(executionRequest({ operation, provider })), { status: 'denied', reason: 'policy_unavailable' });
+        }
       }
-    }
+    });
     assert.deepEqual(await measure(), before, 'the public entry has zero side effects under the production composition');
     assert.deepEqual([before.leases, before.bindings, before.executions], [0, 0, 0]);
     // Detection control for writable bind mounts: a real RW bind is counted by the same measurement.
@@ -415,8 +468,30 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     assert.equal(during.inventoryRecords, before.inventoryRecords + 1);
     assert.equal(during.slotHolders, before.slotHolders + 1);
     await assertVerified(await lifecycle(docker, slots).stop(process), process.identity, { requested: ['TERM'], killed: false });
-    await admin.end();
-    await pg.stop();
+    // Exercise the same counters with a real registered Git worktree, a committed lease and HTTP.
+    const gitRoot = join(host, 'git-control');
+    execFileSync('git', ['init', '-q', gitRoot]);
+    execFileSync('git', ['-C', gitRoot, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+      'commit', '--allow-empty', '-qm', 'fixture']);
+    execFileSync('git', ['-C', gitRoot, 'worktree', 'add', '--quiet', '--detach', join(fixtureRoot, 'control')]);
+    const journal = { head: () => Promise.resolve(genesis) };
+    await withConnection(admin, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));
+    const bindings = await seedReasoningScope(admin, executionRequest().path.scope, journal);
+    const control = await reasoningFixture(admin, fixtureBroker(admin, journal, true), bindings, 'g5-lease-control');
+    await control.begin();
+    const server = createServer((_req, res) => res.end('ok'));
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    st.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    remoteCalls += await countRemoteCalls(async () => {
+      assert.equal(await (await fetch(`http://127.0.0.1:${address.port}/control`)).text(), 'ok');
+    });
+    const detected = await measure();
+    assert.equal(detected.remoteCalls, before.remoteCalls + 1);
+    assert.equal(detected.leases, before.leases + 1);
+    assert.equal(detected.worktreeDirs, before.worktreeDirs + 1);
     mark('publicEntry', since);
   });
 

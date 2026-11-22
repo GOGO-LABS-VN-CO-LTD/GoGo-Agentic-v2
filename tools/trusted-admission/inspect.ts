@@ -104,6 +104,14 @@ function policyDigest(entries: [string, Entry][]): string {
   return hash(JSON.stringify([schemaVersion, entries.map(([path, entry]) => [path, entry.mode, entry.oid])]));
 }
 
+/** Active policy digest of one commit in a (possibly shallow) trusted checkout, for the invalidator. */
+export function policyDigestAt(directory: string, commit: string): string {
+  if (!isAbsolute(directory)) throw new Error('Expected an absolute path to the trusted Git repository');
+  const tree = parseTree(execFileSync('git', ['ls-tree', '-r', '-z', '--full-tree', sha.parse(commit)],
+    { cwd: directory, env: gitEnv, maxBuffer, stdio: ['ignore', 'pipe', 'pipe'] }));
+  return policyDigest(policyEntries(tree));
+}
+
 function plainMarkdown(bytes: Buffer): boolean {
   return isUtf8(bytes) && !bytes.includes(0) && !/^\uFEFF?#!/.test(bytes.toString('utf8'));
 }

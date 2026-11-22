@@ -343,6 +343,24 @@ export async function verifyExecution(gh: GitHub, revision: string, executorRunI
   return verified;
 }
 
+/**
+ * Subject of an executor run whose receipt did not verify, so the publisher can publish a
+ * denial that supersedes an older success. Only a request from the authenticated protected
+ * controller names the subject; anything unreadable yields null and nothing is published.
+ */
+export async function executionSubject(gh: GitHub, revision: string, executorRunId: number) {
+  try {
+    const run = await gh.run(executorRunId);
+    observedProducer(run, await workflow(gh, executorFile, revision), gh.context.id, 'workflow_run');
+    const result = resultManifestSchema.parse(JSON.parse((await gh.artifact(run, `admission-result-${run.run_attempt}`)).text));
+    const { request } = await loadRequest(gh, revision, await gh.run(result.controllerArtifact.runId));
+    return { repositoryId: request.binding.repositoryId, target: request.binding.target,
+      candidateSha: request.binding.candidateSha };
+  } catch {
+    return null;
+  }
+}
+
 async function observe(gh: GitHub, directory: string) {
   const revision = runtime(observerFile);
   const event = runFromEvent();

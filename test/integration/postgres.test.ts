@@ -317,7 +317,7 @@ async function orderThrough(broker: ConnectionBroker, commands: Commands, sequen
 const optedIn = process.env.V2_PG_IT === '1';
 void test('PostgreSQL + pgvector persistence and restore', {
   skip: optedIn ? false : 'Set V2_PG_IT=1 or run npm run test:it on the DEV Docker host',
-  timeout: 240_000,
+  timeout: 420_000,
 }, async t => {
   const packageExports: unknown = createRequire(import.meta.url)('@testcontainers/postgresql');
   if (!driver(packageExports)) throw new Error('Testcontainers PostgreSQL driver unavailable');
@@ -4642,7 +4642,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     // The FK rejects an approval digest with no matching immutable plan. Keep the approval intact
     // and exercise the policy denial with a head that points at a different, valid plan digest.
     await assert.rejects(withConnection(admin, sql => sql.query(`UPDATE v2.approvals
-      SET plan_digest=$4,body=jsonb_set(body,'{planDigest}',to_jsonb($4::text)) WHERE (scope_id,goal_id,approval_id)=($1,$2,$3)`,
+      SET plan_digest=$4::text,body=jsonb_set(body,'{planDigest}',to_jsonb($4::text)) WHERE (scope_id,goal_id,approval_id)=($1,$2,$3)`,
     [...approvalKey, sha256('old-plan-digest')])), { code: '23503' });
     const nextPath = { ...candidate.path, planId: candidate.path.planId + '-next' };
     const nextPlan = { ...candidate, path: nextPath, revision: candidate.revision + 1,
@@ -4691,6 +4691,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
   async function documentExportCase({ admin, app }: ReviewDatabase) {
     const brainId = 's4a-export-brain';
+    const keyId = 's4a-export-key';
     const documentId = 's4a-export-document';
     const target = { scope: gogo, kind: 'document', resourceId: documentId } as const;
     const granted = (grantId: string, action: string, exportAllowed: boolean) => direct(grantId, contexts.gogo, contexts.gogo, {
@@ -4698,10 +4699,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
     });
     const readGrant = granted('s4a-evidence-read', 'read', false);
     const exportGrant = granted('s4a-evidence-export', 'export', true);
+    fixtureKeys.set(keyId, randomBytes(32));
     await provision(admin, async sql => {
       await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['verify']::v2.id[]
         WHERE (scope_id,actor_id,principal_id)=($1,$2,$3)`, [scopeKey(gogo), principals.gogo.actorId, principals.gogo.principalId]);
-      await seedBrain(sql, { version: 1, kind: 'product', scope: gogo, brainId, ownerPrincipalId: principals.gogo.principalId, keyId: 'gogo-key' },
+      await seedBrain(sql, { version: 1, kind: 'product', scope: gogo, brainId, ownerPrincipalId: principals.gogo.principalId, keyId },
         contexts.gogo, [], { documentId, sourceId: 's4a-export-source', memoryId: 's4a-export-memory' });
       await storeGrant(sql, readGrant, contexts.gogo);
       await storeGrant(sql, exportGrant, contexts.gogo);

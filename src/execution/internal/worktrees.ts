@@ -49,6 +49,14 @@ function repositoryIdentity(repository: string): string {
   return createHash('sha256').update(realpathSync(common)).digest('hex');
 }
 
+function runDirectory(entry: WorkspaceManifestEntry, binding: WorkspaceBinding): string {
+  const run = canonicalDigest(binding.path);
+  const root = resolve(entry.worktreeRoot);
+  const target = resolve(root, `run-${run}`);
+  if (!within(root, target)) throw new Error('worktree_run_root_denied');
+  return target;
+}
+
 export function inspectRepository(repository: string, ref: string): Pick<WorkspaceManifestEntry,
   'repositoryId' | 'canonicalRef' | 'baseOid' | 'worktreeId'> {
   const canonicalRef = fullRef.parse(git(repository, 'rev-parse', '--symbolic-full-name', ref));
@@ -89,7 +97,7 @@ export class TrustedWorkspaceRegistry {
       const normalized = resolve(entry.worktreeRoot);
       if (roots.has(normalized)) throw new Error('duplicate_worktree_root');
       roots.add(normalized);
-      const key = `${entry.repositoryId}\0${entry.canonicalRef}`;
+      const key = `${canonicalDigest(entry.scope)}\0${entry.repositoryId}\0${entry.canonicalRef}`;
       if (refs.has(key)) throw new Error('duplicate_ref_binding');
       refs.add(key);
     }
@@ -100,11 +108,13 @@ export class TrustedWorkspaceRegistry {
     return this.#entries.filter(entry => canonicalDigest(entry.scope) === tenant);
   }
 
-  binding(binding: WorkspaceBinding): WorkspaceManifestEntry {
-    return this.bindingFor(binding.path.scope, binding);
+  bindingFor(scope: Scope, binding: WorkspaceBinding): WorkspaceManifestEntry {
+    const bound = this.authorizeFor(scope, binding);
+    this.assertRoot(bound);
+    return bound;
   }
 
-  bindingFor(scope: Scope, binding: WorkspaceBinding): WorkspaceManifestEntry {
+  authorizeFor(scope: Scope, binding: WorkspaceBinding): WorkspaceManifestEntry {
     const parsed = WorkspaceBindingSchema.parse(binding);
     const tenant = canonicalDigest(ScopeSchema.parse(scope));
     if (canonicalDigest(parsed.path.scope) !== tenant) throw new Error('workspace_tenant_denied');
@@ -113,8 +123,7 @@ export class TrustedWorkspaceRegistry {
       && candidate.worktreeId === parsed.worktreeId);
     if (!entry || entry.baseOid !== parsed.baseOid || entry.credentialRef !== parsed.credentialRef
         || entry.allowedPathsDigest !== parsed.allowedPathsDigest) throw new Error('workspace_binding_denied');
-    this.assertRoot(entry);
-    return entry;
+    return { ...entry, worktreeRoot: runDirectory(entry, parsed) };
   }
 
   assertRoot(entry: WorkspaceManifestEntry): string {
@@ -128,8 +137,8 @@ export class TrustedWorkspaceRegistry {
     return root;
   }
 
-  assertPath(binding: WorkspaceBinding, path: string): string {
-    const entry = this.binding(binding);
+  assertPath(scope: Scope, binding: WorkspaceBinding, path: string): string {
+    const entry = this.bindingFor(scope, binding);
     const normalized = relativePath.parse(path);
     if (!entry.allowedPaths.some(prefix => normalized === prefix || normalized.startsWith(prefix + '/'))) {
       throw new Error('workspace_path_denied');
@@ -154,16 +163,23 @@ export class TrustedWorkspaceRegistry {
   }
 }
 
-export function createLinkedWorktree(repository: string, entry: WorkspaceManifestEntry): void {
+export function createLinkedWorktree(repository: string, entry: WorkspaceManifestEntry, binding: WorkspaceBinding): string {
   const parsed = WorkspaceManifestEntrySchema.parse(entry);
+  const bound = WorkspaceBindingSchema.parse(binding);
   const inspected = inspectRepository(repository, parsed.canonicalRef);
   if (inspected.repositoryId !== parsed.repositoryId || inspected.baseOid !== parsed.baseOid
-      || inspected.worktreeId !== parsed.worktreeId) throw new Error('repository_alias_mismatch');
-  mkdirSync(dirname(parsed.worktreeRoot), { recursive: true, mode: 0o700 });
+      || inspected.worktreeId !== parsed.worktreeId || bound.repositoryId !== parsed.repositoryId
+      || bound.canonicalRef !== parsed.canonicalRef || bound.baseOid !== parsed.baseOid
+      || bound.worktreeId !== parsed.worktreeId || canonicalDigest(bound.path.scope) !== canonicalDigest(parsed.scope)) {
+    throw new Error('repository_alias_mismatch');
+  }
+  mkdirSync(parsed.worktreeRoot, { recursive: true, mode: 0o700 });
   const tenant = realDirectory(parsed.tenantRoot);
-  const parent = realDirectory(dirname(parsed.worktreeRoot));
-  if (!within(tenant, parent) || existsSync(parsed.worktreeRoot)) throw new Error('worktree_root_denied');
-  git(repository, 'worktree', 'add', '--detach', parsed.worktreeRoot, parsed.baseOid);
+  const root = runDirectory(parsed, bound);
+  const parent = realDirectory(dirname(root));
+  if (!within(tenant, parent) || existsSync(root)) throw new Error('worktree_root_denied');
+  git(repository, 'worktree', 'add', '--detach', root, parsed.baseOid);
+  return root;
 }
 
 export function trustedIndexPath(worktreeRoot: string): string {

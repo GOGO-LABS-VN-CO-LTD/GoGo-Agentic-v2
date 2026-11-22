@@ -48,6 +48,16 @@ export const integrationShards = [
     minimum: 5,
     requiredCase: 'VerifiedStopUnder20ContendedRuns',
   },
+  {
+    // G5 #19 slice 2: full-migration PostgreSQL lease fencing and linked-worktree recovery.
+    name: 'integration-g5-workspace',
+    kind: 'g5',
+    gate: 'G5 workspace gate',
+    script: 'test:g5-workspace:it',
+    title: 'G5 workspace ownership',
+    minimum: 5,
+    requiredCase: 'FixRoundResumesSameSessionAndTree',
+  },
 ] as const;
 
 if (import.meta.main) {

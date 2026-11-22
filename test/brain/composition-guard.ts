@@ -43,17 +43,22 @@ export function compositionViolations(files: ReadonlyMap<string, string>): { cal
   };
   const resolve = (symbol: ts.Symbol | undefined) => symbol && symbol.flags & ts.SymbolFlags.Alias
     ? checker.getAliasedSymbol(symbol) : symbol;
+  const declaration = (path: string, name: string) => program.getSourceFile(virtual(path))?.statements
+    .find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === name && !!node.body);
   const declared = (path: string, name: string) => {
-    const source = program.getSourceFile(virtual(path));
-    const statement = source?.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node)
-      && node.name?.text === name && !!node.body);
+    const statement = declaration(path, name);
     return statement?.name && checker.getSymbolAtLocation(statement.name);
   };
+  // Compare local and export symbols of one declaration as the same function.
+  const canonical = (symbol: ts.Symbol | undefined) => symbol && checker.getExportSymbolOfSymbol(resolve(symbol) ?? symbol);
+  const same = (symbol: ts.Symbol | undefined, target: ts.Symbol) => !!symbol && canonical(symbol) === canonical(target);
+  const reasoningName = declaration(REASONING, 'createReasoningActivity')?.name;
   const reasoning = declared(REASONING, 'createReasoningActivity');
   const brainTurnsFactory = declared(BRAIN, 'createBrainTurns');
   if (!reasoning || !brainTurnsFactory) {
     return { calls: 0, violations: ['createReasoningActivity or createBrainTurns declaration not found'] };
   }
+  const factory: ts.Symbol = brainTurnsFactory;
   const reasoningModule = program.getSourceFile(virtual(REASONING));
 
   const unwrap = (expression: ts.Expression): ts.Expression => ts.isParenthesizedExpression(expression)
@@ -78,7 +83,7 @@ export function compositionViolations(files: ReadonlyMap<string, string>): { cal
     if (!ts.isCallExpression(value)) return false;
     const symbol = calleeSymbol(value);
     if (!symbol) return false;
-    if (symbol === brainTurnsFactory) return true;
+    if (same(symbol, factory)) return true;
     const declaration = symbol.valueDeclaration;
     if (seen.has(symbol) || !declaration || !ts.isFunctionDeclaration(declaration) || !declaration.body
         || !sources.has(declaration.getSourceFile().fileName)) return false;
@@ -148,7 +153,8 @@ export function compositionViolations(files: ReadonlyMap<string, string>): { cal
           useOf(source);
         }
       }
-      if (ts.isIdentifier(node) && resolve(checker.getSymbolAtLocation(node)) === reasoning && source !== reasoningModule
+      // Only the declaration's own name is exempt: a wrapper inside src/reasoning/activity.ts is a call site too.
+      if (ts.isIdentifier(node) && node !== reasoningName && same(checker.getSymbolAtLocation(node), reasoning)
           && !ts.isImportSpecifier(node.parent) && !ts.isExportSpecifier(node.parent) && !ts.isImportClause(node.parent)) {
         const reference = ts.isPropertyAccessExpression(node.parent) && node.parent.name === node ? node.parent : node;
         let outer: ts.Node = reference;

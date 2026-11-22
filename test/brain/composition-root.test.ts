@@ -62,6 +62,7 @@ void test('S10 the guard rejects an opt-out, a hand-written gate and an override
 void test('A3S10-F-02 the guard resolves symbols: alias, namespace, shadowing and a second call site are rejected', async () => {
   const files = await applicationFiles();
   const rootPath = 'src/reasoning/root.ts';
+  const REASONING_MODULE = 'src/reasoning/activity.ts';
   const original = files.get(rootPath) ?? assert.fail('missing production root');
   const handGate = "async () => ({ kind: 'none' as const })";
   const extra: [string, Record<string, string>][] = [
@@ -86,6 +87,8 @@ import { createReasoningActivity } from './activity.ts';
 export const second = (config: Parameters<typeof createReasoningActivity>[0], brain: Parameters<typeof createBrainTurns>[0]) =>
   createReasoningActivity({ ...config, brain: createBrainTurns(brain) });
 ` }],
+    ['a wrapper call inside the reasoning Activity module', { [REASONING_MODULE]: (files.get(REASONING_MODULE) ?? '')
+      + '\nexport const again = (config: Config) => createReasoningActivity({ ...config, brain: NO_BRAIN });\n' }],
     ['a shadowed createBrainTurns in another scope', { [rootPath]: original
       .replace("import { createBrainTurns } from '../brain/activity.ts';\n", '')
       .replace('export function createProductionBrain(', `function createBrainTurns(_config: unknown) { return ${handGate}; }\nexport function createProductionBrain(`) }],
@@ -270,6 +273,11 @@ void test('A3S10-F-01 the audit deadline reaches the transaction: a late write r
     const bound = db.state.statements.findIndex(statement => statement.includes("set_config('lock_timeout'")
       && statement.includes("set_config('statement_timeout'"));
     assert.ok(bound >= 0 && bound < insert, 'lock_timeout and statement_timeout are set before the INSERT');
+  });
+  await t.test('a broker that resolves without running the write has not recorded anything', async () => {
+    const skipping: Pick<ConnectionBroker, 'run'> = { run: () => Promise.resolve(undefined as never) };
+    await assert.rejects(audited(skipping).record(recordBinding, { kind: 'none' }, new AbortController().signal),
+      /brain_record_not_committed/);
   });
   await t.test('once the callback returned, the COMMIT result decides, not the timer', async () => {
     const db = transactionalBroker(0, 150);

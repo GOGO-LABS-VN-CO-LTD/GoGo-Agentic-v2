@@ -71,7 +71,8 @@ export class PostgresBrainAudit {
       };
       stop.addEventListener('abort', abandon, { once: true });
       if (stop.aborted) abandon();
-      write.then(resolve, reject).finally(() => {
+      // A broker that resolves without running the callback to its end has not committed this row.
+      write.then(() => committing ? resolve() : reject(new Error('brain_record_not_committed')), reject).finally(() => {
         clearTimeout(timer);
         stop.removeEventListener('abort', abandon);
       }).catch(() => undefined);

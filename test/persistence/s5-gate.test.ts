@@ -44,6 +44,8 @@ const UNWIRED = ['agent.use', 'connector.read', 'cli.read', 'repository.read', '
 const GATE_CALLS = ['ingressRequest(', 'adminRequest(', '.authorize(', 'authorizeIn(', 'checkIn('] as const;
 // Gate call sites in src/ at the pinned base, per file and pattern. Re-pinning requires the class (a) case in the same change.
 const PINNED_GATE_CALLS: Readonly<Record<string, Readonly<Partial<Record<typeof GATE_CALLS[number], number>>>>> = {
+  // G4 S6a-1: evidence.read (class (a)); allow and deny executed in test/integration/s6a1-brain.ts.
+  'brain/authority.ts': { 'ingressRequest(': 1, '.authorize(': 1 },
   'brain/call.ts': { '.authorize(': 1 },
   'context/collection.ts': { 'ingressRequest(': 1, 'authorizeIn(': 1 },
   'execution/index.ts': { '.authorize(': 1 },

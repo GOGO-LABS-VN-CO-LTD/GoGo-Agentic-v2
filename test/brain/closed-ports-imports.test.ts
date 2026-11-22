@@ -96,6 +96,56 @@ void test('the pin rejects every reviewed static-import blind spot', () => {
   assert.deepEqual(accepted, []);
 });
 
+void test('C1P-F-06 checks the original relative path and the NodeNext target', () => {
+  const helper = 'src/brain/helper.ts';
+  const index = `${ADAPTERS}index.ts`;
+  const importer = 'src/reasoning/root.ts';
+  const files = new Map([[helper, 'export {};'], [index, 'export {};']]);
+  for (const [from, specifier, target] of [
+    [importer, '../../../src/brain/helper.js', helper],
+    [brainAdapterPath, '../../../../src/brain/helper.ts', helper],
+    [importer, '../brain/adapters', index],
+  ] as const) {
+    const fixture = new Map([...files, [from, `import '${specifier}';`]]);
+    assert.deepEqual(brainModuleReferences(fixture)[0]?.modules, [{ specifier, target }]);
+    assert.deepEqual(brainBoundaryViolations(fixture), [
+      `${from}:1: provider SDK, MCP or unapproved module boundary`,
+    ], `${from} imports ${specifier}`);
+  }
+  assert.deepEqual(brainBoundaryViolations(new Map([...files, [importer, "import '../brain/helper.js';"]])), []);
+});
+
+void test('C1P-F-07 follows ambient CommonJS require in a .cts file and respects local shadowing', () => {
+  const from = 'src/reasoning/load.cts';
+  const target = '../brain/closed-ports.js';
+  const files = new Map([[CLOSED_PORTS, 'export {};'], [from, [
+    'declare function require(id: string): unknown;',
+    `require('${target}');`,
+    'const load = require;',
+    `load('${target}');`,
+    `function local(require: (id: string) => void) { require('${target}'); }`,
+  ].join('\n')]]);
+  assert.deepEqual(pinViolations(files), [2, 4].map(line => `${from}:${line}: imports ${CLOSED_PORTS}`));
+  files.set(from, `declare const require: (id: string) => unknown; require('${target}');`);
+  assert.deepEqual(pinViolations(files), [`${from}:1: imports ${CLOSED_PORTS}`]);
+});
+
+void test('C1P-F-08 reports an unresolved import when a for-of array can change', () => {
+  const from = 'src/reasoning/loop.ts';
+  for (const mutation of [
+    "targets.push('../brain/closed-ports.ts');",
+    "const alias = targets; alias[0] = '../brain/closed-ports.ts';",
+  ]) {
+    const files = new Map([[from, [
+      "const targets = ['./safe.ts'];",
+      mutation,
+      'for (const target of targets) { const name = target; void import(name); }',
+    ].join('\n')]]);
+    assert.deepEqual(pinViolations(files), [`${from}:3: module specifier cannot be resolved statically`], mutation);
+    assert.deepEqual(brainBoundaryViolations(files), [`${from}:3: provider SDK, MCP or unapproved module boundary`]);
+  }
+});
+
 void test('the pin fails on each forbidden reference and agrees with check-brain-boundary on adapter imports', () => {
   const base = new Map([[CLOSED_PORTS, 'export const c = 1;\n'], [`${ADAPTERS}cognee.ts`, 'export const a = 1;\n']]);
   const forbidden: [string, string, string][] = [

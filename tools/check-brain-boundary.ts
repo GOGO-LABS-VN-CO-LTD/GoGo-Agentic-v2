@@ -21,9 +21,9 @@ const chunks = /\bv2\s*\.\s*chunks\b|\b(?:from|join|into|update|table|copy|trunc
 const searchSql = /(?:@@|<=>|<->|<#>|<\+>|<~>|<%>)|\b(?:tsvector|tsquery|\w+_tsquery|to_tsvector|ts_rank(?:_cd)?|setweight|cosine_distance|l2_distance|inner_product|similarity|word_similarity|hnsw|ivfflat)\b/i;
 const searchCode = /^(?:cosineSimilarity|dotProduct|euclideanDistance|bm25|vectorSearch|lexicalSearch|embeddingSearch)$/i;
 
-function alternatives(checker: ts.TypeChecker, expression: ts.Expression, depth = 0): string[] | undefined {
+function alternatives(checker: ts.TypeChecker, expression: ts.Expression, context: 'value' | 'module' = 'value', depth = 0): string[] | undefined {
   if (depth > 20) return;
-  const next = (item: ts.Expression) => alternatives(checker, item, depth + 1);
+  const next = (item: ts.Expression) => alternatives(checker, item, context, depth + 1);
   function combine(left: string[] | undefined, right: string[] | undefined) {
     if (!left || !right || left.length * right.length > 32) return;
     return left.flatMap(a => right.map(b => a + b));
@@ -53,7 +53,8 @@ function alternatives(checker: ts.TypeChecker, expression: ts.Expression, depth 
         && ts.isVariableDeclarationList(declaration.parent) && (declaration.parent.flags & ts.NodeFlags.Const)) {
       return next(declaration.initializer);
     }
-    if (declaration && ts.isVariableDeclaration(declaration) && ts.isVariableDeclarationList(declaration.parent)
+    // A named array's initializer cannot prove its contents at a later module load.
+    if (context !== 'module' && declaration && ts.isVariableDeclaration(declaration) && ts.isVariableDeclarationList(declaration.parent)
         && declaration.parent.flags & ts.NodeFlags.Const && ts.isForOfStatement(declaration.parent.parent)) {
       const loop = declaration.parent.parent;
       const list = checker.getSymbolAtLocation(loop.expression)?.valueDeclaration;
@@ -143,11 +144,20 @@ function boundaries(checker: ts.TypeChecker, expression: ts.Expression, seen: Re
   return [];
 }
 
+function declaresAmbientContext(node: ts.Node): boolean {
+  if (ts.isSourceFile(node)) return node.isDeclarationFile;
+  return ts.canHaveModifiers(node) && !!ts.getModifiers(node)?.some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword);
+}
+
 function symbolBoundaries(checker: ts.TypeChecker, candidate: ts.Symbol | undefined, seen: ReadonlySet<ts.Symbol>): Boundary[] {
   const symbol = resolvedSymbol(checker, candidate);
   if (!symbol || seen.has(symbol)) return [];
   const next = new Set([...seen, symbol]);
   const declaration = symbol.valueDeclaration;
+  if (symbol.name === 'require' && declaration && (ts.isVariableDeclaration(declaration) || ts.isFunctionDeclaration(declaration))
+      && ts.findAncestor(declaration, declaresAmbientContext)) {
+    return ['loader'];
+  }
   if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer && immutable(declaration)) {
     return boundaries(checker, declaration.initializer, next);
   }
@@ -199,8 +209,8 @@ function sqlViolation(value: string, adapter: boolean): string | undefined {
 
 function moduleAllowed(path: string, specifier: string, adapter: boolean, resolved?: string) {
   if (specifier.startsWith('.')) {
-    const target = resolved ?? normalize(join(dirname(path), specifier));
-    return target.startsWith('src/') && (adapter || !target.startsWith('src/brain/adapters/'));
+    const allowed = (target: string) => target.startsWith('src/') && (adapter || !target.startsWith('src/brain/adapters/'));
+    return allowed(normalize(join(dirname(path), specifier))) && (resolved === undefined || allowed(resolved));
   }
   return adapter || applicationPackages.has(specifier) || (specifier === 'node:net' && localSockets.has(path))
     || (specifier === 'node:module' && path === 'src/persistence/postgres.ts');
@@ -264,6 +274,11 @@ function resolvedModuleTarget(analysis: BrainAnalysis, from: string, specifier: 
   return resolved ? normalize(resolved.replace(/^\//, '')) : normalize(join(dirname(from), specifier));
 }
 
+function moduleTargets(analysis: BrainAnalysis, from: string, expression: ts.Expression | undefined) {
+  const names = expression && alternatives(analysis.checker, expression, 'module');
+  return names?.map(specifier => ({ specifier, target: resolvedModuleTarget(analysis, from, specifier) }));
+}
+
 function moduleReferences(analysis: BrainAnalysis): BrainModuleReference[] {
   const references: BrainModuleReference[] = [];
   for (const [path, source] of analysis.sources) {
@@ -271,14 +286,10 @@ function moduleReferences(analysis: BrainAnalysis): BrainModuleReference[] {
       const reference = moduleExpression(analysis.checker, node);
       if (reference) {
         const { line } = source.getLineAndCharacterOfPosition(node.getStart(source));
-        const names = reference.expression && alternatives(analysis.checker, reference.expression);
         references.push({
           from: path,
           line: line + 1,
-          modules: names?.map(specifier => ({
-            specifier,
-            target: resolvedModuleTarget(analysis, path, specifier),
-          })),
+          modules: moduleTargets(analysis, path, reference.expression),
         });
       }
       ts.forEachChild(node, visit);
@@ -309,11 +320,8 @@ export function brainBoundaryViolations(files: ReadonlyMap<string, string>): str
       failures.push(`${path}:${line + 1}: ${message}`);
     };
     function checkModule(node: ts.Node, specifier: ts.Expression | undefined) {
-      const names = specifier && alternatives(checker, specifier);
-      if (!names?.length || names.some(name => {
-        const target = resolvedModuleTarget(analysis, path, name);
-        return !moduleAllowed(path, name, adapter, target);
-      })) {
+      const modules = moduleTargets(analysis, path, specifier);
+      if (!modules?.length || modules.some(({ specifier, target }) => !moduleAllowed(path, specifier, adapter, target))) {
         report(node, 'provider SDK, MCP or unapproved module boundary');
       }
     }

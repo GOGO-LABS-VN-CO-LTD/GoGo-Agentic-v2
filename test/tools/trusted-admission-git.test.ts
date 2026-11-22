@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { hash, policyPath } from '../../tools/trusted-admission/contract.ts';
+import { hash, policyPath, policySchema, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import { requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
+import { fixtures } from '../../tools/trusted-admission/e2e-fixtures.ts';
 import { inspect, parseTree, verifiedChanges } from '../../tools/trusted-admission/inspect.ts';
 
 const root = resolve(import.meta.dirname, '../..');
 const policyBytes = readFileSync(join(root, policyPath));
+const protectedPolicy = policySchema.parse(JSON.parse(policyBytes.toString()));
 const baseline = process.env.TA_FIXTURE_BASELINE === '1';
 const fixtureGitEnv = {
   ...process.env, GIT_AUTHOR_DATE: '2026-11-21T00:00:00Z', GIT_COMMITTER_DATE: '2026-11-21T00:00:00Z',
@@ -41,6 +43,43 @@ function newRepo(t: TestContext) {
   write(policyPath, policyBytes);
   return { dir, git, text, write, snapshot, reset };
 }
+
+void test('S4 fixtures bind exact paths, rename scope and policy-change state in both CI lanes', t => {
+  const { dir, write, snapshot, reset } = newRepo(t);
+  for (const fixture of Object.values(fixtures)) {
+    if (fixture.change === 'policy-edit') continue;
+    const paths = fixture.change === 'rename' ? fixture.paths.slice(1) : fixture.paths;
+    for (const path of paths) write(path, path.endsWith('.md') ? '# Fixture\n' : 'export {};\n');
+  }
+  const base = snapshot('Common base');
+  for (const [name, fixture] of Object.entries(fixtures)) {
+    reset(base);
+    if (fixture.change === 'rename') {
+      const [destination, source] = fixture.paths;
+      assert.ok(destination && source);
+      mkdirSync(dirname(join(dir, destination)), { recursive: true });
+      renameSync(join(dir, source), join(dir, destination));
+    } else if (fixture.change === 'policy-edit') {
+      write(policyPath, Buffer.concat([policyBytes, Buffer.from('\n')]));
+    } else {
+      for (const path of fixture.paths) {
+        write(path, path.endsWith('.md') ? '# Updated fixture\n' : 'export {};\n// S4 fixture\n');
+      }
+    }
+    const head = snapshot(name, base);
+    const { evaluation, policy, changedPaths } = inspect(dir, 'develop', base, head, base);
+    assert.deepEqual(changedPaths, fixture.paths);
+    assert.equal(evaluation.scope, fixture.scope);
+    assert.equal(evaluation.policyChanged, fixture.policyChanged);
+    assert.deepEqual(selectRoster(policy, evaluation.scope), selectRoster(protectedPolicy, fixture.scope));
+    const legacy = spawnSync(process.execPath, [join(root, 'tools/ci-scope.ts'), base, head], {
+      cwd: dir, env: { ...process.env, GITHUB_OUTPUT: '' }, encoding: 'utf8',
+    });
+    assert.equal(legacy.status, 0, legacy.stderr);
+    assert.equal(legacy.stdout, `v2=${fixture.scope !== 'none'}\nintegration=${fixture.scope === 'full'}\n`);
+    t.diagnostic(`${name}: fixture=${hash(JSON.stringify(fixture))} base=${base} head=${head} scope=${evaluation.scope}`);
+  }
+});
 
 void test('C3 protected diff finds runtime and policy paths after the first 300', t => {
   const { dir, write, snapshot } = newRepo(t);
@@ -284,4 +323,27 @@ void test('S2 DoD 4 rejects the candidate roster and a substituted protected pol
   assert.throws(() => requireUnchangedPolicy(changed.evaluation), /policy changed/);
   const substituted = inspect(dir, 'develop', base, base, candidate);
   assert.throws(() => requireUnchangedPolicy(substituted.evaluation), /differs from protected develop/);
+});
+
+void test('S4 docs-only scope: only root Markdown other than README, docs/adr and dev skip the roster', t => {
+  // Live E2E on PR #106 (2026-11-22): docs/README.md is tier v2 and so needs the guest image pin.
+  const cases = [
+    ['CONTRIBUTING.md', 'none'], ['docs/adr/0002-workspace-and-ci.md', 'none'], ['dev/notes/plan.md', 'none'],
+    ['README.md', 'v2'], ['docs/README.md', 'v2'], ['docs/trusted-admission-s4.md', 'v2'],
+  ] as const;
+  const { dir, write, snapshot, reset } = newRepo(t);
+  for (const [path] of cases) write(path, '# Fixture\n');
+  const base = snapshot('Common base');
+  for (const [path, scope] of cases) {
+    reset(base);
+    write(path, '# Updated fixture\n');
+    const head = snapshot(path, base);
+    const { evaluation, policy } = inspect(dir, 'develop', base, head, base);
+    assert.equal(evaluation.scope, scope, path);
+    assert.equal(selectRoster(policy, evaluation.scope).length, scope === 'none' ? 0 : 1, path);
+    const legacy = spawnSync(process.execPath, [join(root, 'tools/ci-scope.ts'), base, head], {
+      cwd: dir, env: { ...process.env, GITHUB_OUTPUT: '' }, encoding: 'utf8',
+    });
+    assert.equal(legacy.stdout, `v2=${scope !== 'none'}\nintegration=false\n`, path);
+  }
 });

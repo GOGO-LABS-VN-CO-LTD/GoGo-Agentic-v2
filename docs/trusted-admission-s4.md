@@ -1,0 +1,104 @@
+# Trusted admission S4 · Rehearsal trên GitHub Actions
+
+**Refs #82.** Bản triển khai cục bộ dựa trên `87ef996` (S3 #97, producer binding theo event #105). Harness thu evidence ở chế độ shadow. Hai required checks `v2` và `integration` tiếp tục là gate hiện hành cho đến quyết định O-3 của Owner. Các finding CI-62-01 và CI-71-01 vẫn **OPEN**.
+
+## Chạy harness
+
+Workflow **Trusted admission S4 shadow evidence** được dispatch từ protected `develop` sau khi bản đã review có trên nhánh đó. Workflow đọc Git, Actions và Checks bằng job token read-only, dùng đúng `github.workflow_sha` và ghi artifact `admission-e2e-<attempt>/manifest.json`. Giữ artifact, run URL và log trong hồ sơ nghiệm thu trước khi hết retention. `app_ready=false` là mặc định. Khi yêu cầu scenario `app` ở trạng thái đó, manifest và job summary ghi **NOT RUN**. Harness chạy không cần signing environment. App write chỉ đi qua publisher đang có.
+
+### Fixture PR
+
+Tạo mỗi fixture từ một protected base riêng và ghi commit base, SHA head, merge base, `git diff --binary <merge-base> <head>` và SHA-256 của patch. Giữ nguyên head khi so baseline và control mới. Dùng PR cùng repository với các thay đổi vô hại dưới đây. Fixture catalog trong [e2e-fixtures.ts](../tools/trusted-admission/e2e-fixtures.ts) là oracle cho path và scope. Roster của từng scope được harness đọc từ `tools/trusted-admission/policy.json` của revision protected (`selectRoster`), catalog không giữ danh sách shard.
+
+| Fixture | Thay đổi trên file có sẵn | Legacy CI dự kiến | Trusted executor dự kiến |
+| --- | --- | --- | --- |
+| `adr` | Sửa một đoạn văn thuần UTF-8 trong `docs/adr/0002-workspace-and-ci.md` | `v2` skipped, shard matrix skipped, `integration` success do scope | `none`, 3 coordinator jobs, 0 proof |
+| `readme` | Sửa một đoạn văn trong `README.md` ở gốc repo | `v2` success, shard matrix skipped, `integration` success do scope | `v2`, đúng 1 proof cho `v2`; cần guest image đã pin |
+| `mixed` | Sửa đoạn ADR trên và thêm một comment thường trong `src/contracts/admission.ts` | `v2` và mọi shard chạy | `full`, một proof ID phân biệt cho mỗi gate của roster protected |
+| `runtime-rename` | Đổi `src/contracts/admission.ts` thành `docs/trusted-admission-runtime-fixture.md` trên fixture PR dùng riêng cho phép đo | Cả path xóa runtime và path thêm Markdown tạo scope `full` | Chỉ chạy `scope`; exact hai path, `policyChanged=false`, roster `full` |
+| `policy-edit` | Chỉ đổi whitespace hợp lệ trong `tools/trusted-admission/policy.json` | `v2` và mọi shard chạy; policy digest đổi | `full`, `policyChanged=true`; không có approval thì App check phải deny |
+
+Roster ở `87ef996` (policy version 2) gồm `v2` và 6 shard là PostgreSQL, Temporal lifecycle, Temporal workflow, Temporal Brain, launcher và G5 stop, tức 7 gate. Con số này chỉ để đọc: harness lấy roster từ `policy.json` protected, nên thêm hay bớt shard trong policy đổi luôn kỳ vọng của `receipt` và `aggregate-only`. Rev 2 mô tả 4 shard ban đầu. Case M1 chỉ chạy một shard vẫn thiếu các shard còn lại của policy hiện tại. Giữ policy thực tế trong evidence.
+
+**Scope `none` hẹp hơn "mọi file Markdown".** Chỉ ba nhóm sau bỏ qua roster: file `*.md` ở gốc repo trừ `README.md`, mọi `*.md` dưới `docs/adr/`, và mọi `*.md` dưới `dev/`. `README.md` ở gốc, `docs/README.md` và các file Markdown khác dưới `docs/` là scope `v2`, nên executor chạy gate `v2` trong guest và cần guest image đã pin (đo trên PR #106, 2026-11-22). Khi chọn file cho fixture `adr` hoặc cho một PR "chỉ đổi doc", dùng đúng một trong ba nhóm trên và xác nhận bằng scenario `scope`. Các ca ADR thêm/xóa, mode executable, symlink và blob không hợp lệ có regression Git riêng.
+
+1. Mở PR vào `develop` để kích hoạt legacy `CI` và controller. Giữ `develop` ổn định qua toàn bộ chain. Với PR đã mở, dùng một event `reopened` hoặc `edited` hợp lệ để lấy request mới và kiểm exact head. Lưu run/attempt của controller, executor, observe, publisher và legacy CI. Rerun riêng executor không tạo proof mới.
+2. Chạy `scope` cho cả năm fixture. Kiểm exact path, expected `policyChanged`, scope và protected roster. Đây là phép kiểm được cả khi guest image pin còn `null`.
+3. Chạy `receipt` với run ID của executor. Nó gọi lại `verifyExecution` trên GitHub, đọc manifest theo đúng producer/attempt, kiểm Jobs API, từng host gate, roster và chính SHA của fixture. Chỉ `adr` (scope `none`) chạy được trước khi pin guest image. `readme` (scope `v2`) và `mixed` cần guest image đã được duyệt và pin theo policy.
+4. Chạy `aggregate-only` cho `mixed` với ba run trên cùng PR/SHA: legacy `CI` xanh, protected executor đúng producer nhưng có ít nhất một host gate fail, và protected executor control mới đủ mọi gate của roster protected. Harness đối chiếu PR, target, base, từng legacy gate và chỉ PASS khi verifier từ chối hai nguồn không đủ nhưng chấp nhận control đủ roster. Run âm (`incomplete_run`) phải thỏa cả hai điều: (a) ít nhất một gate của nó thành công và record của gate đó trỏ về đúng request của controller cho PR/SHA/base của fixture; (b) lỗi thuộc lớp `Missing successful host gate` hoặc `Executor gate artifact binding mismatch`. Một executor fail mà không gate nào chạy xong (ví dụ guest image chưa pin) chỉ cho `Executor is not successful`, không chứng minh được nó chạy cho PR nào, nên harness từ chối dùng làm bằng chứng. Vì vậy ca này cần guest image đã pin và một fixture làm đúng một shard fail.
+5. Chạy `timeout`. Job canary vô hại có `timeout-minutes: 1`, thời gian chờ 180 giây và completion marker riêng. PASS tự động cần job `timed_out`, bước chờ bị ngắt và marker không thành công. Nếu API chỉ báo `cancelled`, manifest ghi **NEEDS LOG**. Kiểm job log của GitHub có xác nhận job chạm timeout trước khi tính ca này PASS. Workflow có thể đỏ do canary. Phép này xác nhận timeout trên hosted runner. Recovery của publisher sau khi bị kill cần nghiệm thu riêng có journal thật.
+6. Với `master`, dùng `Trusted admission request` ở ref `develop`, truyền `pull_request` và `candidate_sha` của PR mở vào `master`. Controller lấy protected master tip từ GitHub, so target policy digest với protected develop, rồi chuyển request cho executor. Chạy lại các phép đọc với `branch=master`. Từ chối nếu PR retarget, head/base thay đổi hoặc policy hai nhánh lệch. Local tracking ref `origin/master` tại thời điểm triển khai là `08828ed` và chỉ có README cùng gitignore. Cần Owner/SA xác nhận đường bootstrap policy tương đương trước khi kỳ vọng positive master. PR trigger thường dùng cho `develop`, đường `master` của S4 là dispatch.
+
+```bash
+# Điền PR và exact head của fixture. Lấy ID executor và legacy CI từ Actions.
+gh workflow run trusted-admission-e2e.yml --ref develop \
+  -f scenario=scope -f fixture=adr -f branch=develop -f pull_request="$pr" -f candidate_sha="$head"
+gh workflow run trusted-admission-e2e.yml --ref develop \
+  -f scenario=receipt -f fixture=adr -f branch=develop -f pull_request="$pr" -f candidate_sha="$head" -f evidence_run="$executor"
+gh workflow run trusted-admission-e2e.yml --ref develop \
+  -f scenario=aggregate-only -f fixture=mixed -f branch=develop -f pull_request="$pr" -f candidate_sha="$head" \
+  -f evidence_run="$legacy" -f incomplete_run="$incomplete" -f control_run="$control"
+gh workflow run trusted-admission-e2e.yml --ref develop -f scenario=timeout
+gh run download "$run" --name "admission-e2e-$attempt" --dir "$evidence_dir"
+```
+
+### Sau S3 checkpoint
+
+Dùng fixture và nhánh thử Owner đã duyệt. Giữ một bản chụp cho mỗi mốc và ghi exact PR, head, base, App ID, check ID, generation và UTC. Khi kiểm trên nhánh thử, đối chiếu SHA mà GitHub thực sự dùng trong merge box. Nếu dùng một PR thử khác trên cùng head để quan sát branch rule, giữ cả hai PR ID, hai base SHA và test merge SHA trong evidence.
+
+- `scenario=app`, `app_ready=true`, `app_expected=success` xác minh nguồn App được pin trong policy, exact subject, proof IDs từ executor thật, approval còn hiệu lực khi cần và canonical read-back. Dùng `app_expected=failure` khi admission phải deny. Truyền `prior_run` của snapshot success khi thử revoke hoặc expiry trên cùng SHA để xác nhận PATCH đổi conclusion trên cùng ID. Snapshot giữ ledger và ops journal.
+- Với fixture `policy-edit`, truyền thêm `fixture=policy-edit` và `app_expected=failure`. Harness yêu cầu exact path, scope `full`, `policyChanged=true`, evaluation/executor được giữ trong decision, và reason đúng `policy change: no Owner approval`.
+- Khi có cặp check cùng tên từ App trên nhánh thử, dùng `app_expected=newest-failed` để kiểm trạng thái cũ success, trạng thái mới failure, thứ tự ID và API `filter=latest`. Owner ghi thêm source App đã pin, kết quả branch rule và trạng thái ref sau phép kiểm. Sau reconcile, dùng `prior_run` của snapshot có duplicate để kiểm bản cũ được đổi tên và `external_id=retired`. Positive control dùng một canonical success duy nhất. Checks API read-back và branch protection là hai phép đo riêng.
+- Để kiểm creation order của journal, chụp `operations` bằng `scenario=app` sau từng dispatch đã hoàn tất trên cùng SHA. Đối chiếu với run ID và UTC của dispatch từ Actions. Mỗi ID mới ở snapshot sau phải lớn hơn mọi ID đã thấy trong snapshot trước. Kiểm đủ intent, snapshot và done theo từng op ID và lặp qua hai writer được queue. Đây là phép kiểm thứ tự tạo độc lập với `filter=latest`.
+- Khi SA đã duyệt rehearsal timeout của publisher, giữ run/attempt/job ID thực bị timeout, intent check ID đã tạo trước khi dừng, lease deadline, read-back của canonical, lần kế tiếp và `done.reconciled` khớp đúng op ID. So UTC của từng mốc và chứng minh hạ trạng thái trước khi writer kế tiếp có thể nâng. Canary không mang App xác minh hành vi timeout của GitHub độc lập với mốc này.
+- Với A2/A3, giữ branch rule và App pin đang có hiệu lực trên nhánh thử. Ghi lại revoke, expiry, invalidator offline/trễ, completion đến muộn hoặc lặp, policy đổi ở cùng SHA, và lần merge gửi trước nhưng GitHub xử lý sau deadline. Ghi timestamp tại GitHub, check IDs, merge request/result và branch ref trước/sau. Đo riêng UI, API và auto-merge/merge queue nếu những đường này được bật. Bằng chứng phải xác định được đường bị khóa hoặc chặn ở thời điểm cập nhật ref. Nếu chưa có điểm kiểm authorization ở thời điểm đó, ghi **BLOCKED** và giữ O-3 đóng.
+
+```bash
+gh workflow run trusted-admission-e2e.yml --ref develop \
+  -f scenario=app -f branch=develop -f pull_request="$pr" -f candidate_sha="$head" \
+  -f app_ready=true -f app_expected=failure -f prior_run="$success_snapshot"
+```
+
+## DoD và evidence cần thu
+
+| DoD | FAIL-before | PASS-after cần có | Trạng thái giao S4 |
+| --- | --- | --- | --- |
+| 5 · C1 / docs skip | Baseline runtime thiếu proof riêng từng job dù aggregate xanh. Git fixtures cũng kiểm ADR và README đã phân scope đúng ở legacy. | `scope` + `receipt` trên 3 PR, đối chiếu legacy jobs. Full có mọi job ID và gate, ADR có coordinator và 0 proof, README có v2. PR đổi policy thiếu approval bị deny. | Local Git fixtures. GitHub **NOT RUN**. |
+| 5 · C2/C3 | Baseline thiếu ranh giới guest, hoặc source path list bị cắt trước runtime/policy. | Rehearsal isolation có guest thật, trusted reader xác nhận độc lập. Controller Git object kiểm đầy đủ raw diff, cả đổi tên, blob thiếu, >3.000 path và stacked base. | C3 unit/local Git. Hosted và guest **NOT RUN**. |
+| 5 · C4, M1/M2 · aggregate alone insufficient | Replay aggregate cũ nhận một shard. Replay lookup cũ chấp nhận metadata không đủ ràng buộc. | `aggregate-only` qua verifier thật. Thêm evidence của executor thực thiếu job/gate hoặc bị ngắt, rồi positive trên request mới với đủ roster. Trên nhánh thử, context của nguồn khác không thỏa rule pin App. | Replay và verifier unit. Hosted/App **NOT RUN**. |
+| 6 · C5 · dual contexts, source pin, master | Baseline thiếu context App nếu legacy bị retire trước flip, hoặc branch rule không pin nguồn. | Trên từng target, lấy hai legacy contexts và đúng một canonical context từ App trên cùng head. So `filter=latest` với IDs, read-back PATCH, blocked/mergeable thực tế và diễn tập rollback. | Master dispatch và read-back có code. Hosted / O-3 **NOT RUN**. |
+| 6 · A1 · binding | Approval cho SHA/scope/policy/identity khác vẫn được dùng. | Owner approval thật đúng SHA, target, proposed digest, epoch, scope, review ref và TTL. Các negative giữ chính head quan sát và ghi lý do deny. | Unit coverage. App **NOT RUN**. |
+| 6 · A2/A3 · merge-time | Baseline giữ check xanh sau deadline hoặc dùng completion đến muộn. | Thu evidence như phần rehearsal, gồm invalidator offline/trễ, overlap với deadline, đường auto-merge, timeout recovery, cùng SHA không merge được khi authorization mất. | Unit cho publisher/revoke/sweep. Hosted/App **NOT RUN**. Merge-time enforcement **BLOCKED** chờ SA và bằng chứng tại GitHub. |
+
+Mỗi cặp lưu fixture digest, baseline/implementation SHA, target tip, exact head, policy/roster digest, PR, run/attempt/job/check/artifact IDs và expected/actual. Dùng kết quả unit cho regression logic. Đóng finding cần review, CI chính SHA, negative E2E và positive control.
+
+## Checklist Owner · O-1, O-2, O-3, O-4, O-7
+
+1. Đối chiếu repository ID, App **`gogo-admission` (5861007)** và installation chỉ ở repo này, Checks write và Metadata read. Xác nhận agent identity riêng, không admin. Snapshot protection/rulesets hiệu lực của cả hai target, gồm source ID của legacy checks, strict/up-to-date, enforce admins, bypass rỗng, chặn direct/force push và PR bắt buộc.
+2. Pin numeric GitHub user ID do Owner xác nhận vào `ownerIds` trong `tools/trusted-admission/approval-policy.json` qua protected review. Ghi `approverEpoch`; đổi danh sách Owner có chủ đích thì nâng epoch. Tách App ID (nguồn check) khỏi Owner user ID (actor ký approval).
+3. Kiểm environment `trusted-admission` chỉ cho branch `develop`, gồm cả rule phân loại branch/tag. Canary vô hại: positive từ publisher đã review, negative từ PR branch, tag cùng tên và đường workflow ngoài publisher. Lưu job/deployment IDs, rules, repo visibility/plan và kết quả. Nhánh `develop` một mình không giới hạn theo workflow. Nếu một đường ngoài publisher nhận canary, dừng.
+4. Sau khi canary được xác nhận, Owner tự tạo và lưu private key của App trực tiếp trong environment `trusted-admission` với tên `ADMISSION_APP_PRIVATE_KEY`. Đặt environment variable `ADMISSION_APP_ID=5861007`. Xác nhận environment, actor và checkout trên publisher chính thức.
+5. **S3 checkpoint.** Owner dispatch `approve` lần đầu từ protected `develop` cho PR thử có policy change, nêu target, exact SHA, scope, proposed digest, review ref và TTL hợp lệ. TTL phải dài hơn invalidation margin hiện tại là 120 phút để có positive. Ghi approval/check IDs, snapshot success trên đúng source và hiệu lực branch rule thử bằng read-back của publisher và GitHub UI/API. Dispatch `revoke` cho cùng target/SHA/approval ID, xác minh tombstone và cùng canonical ID chuyển failure. Ghi deny trên nhánh thử rồi xác nhận checkpoint để mở các bước `app`.
+6. **Trước flip.** Hoàn tất ma trận và SA sign-off, gồm A2/A3, SLA recovery và master policy parity. Backfill mọi PR mở theo exact head cho từng target. Dùng `v2` + `integration` từ GitHub Actions và canonical context của App trên từng head. Xác nhận riêng required context theo test merge SHA nếu GitHub chọn commit đó. Trên nhánh thử có protection tương đương, chạy ca sai nguồn, newer failure, revoked/expired và positive.
+7. **O-3, Owner thực hiện từng nhánh.** Trong effective branch rule hoặc ruleset của `develop`, cập nhật required-check list: thay cặp legacy bằng `trusted-admission/develop`, chọn nguồn **`gogo-admission`**, xác nhận numeric App ID **5861007**. Giữ các requirement khác, enforce admins, strict mode hiện hành và zero bypass. Đọc lại API/UI và lưu before/after. Chứng minh PR âm bị chặn, PR dương hợp lệ mergeable và consumer đúng đường. Sau khi `develop` đạt các phép kiểm, lặp riêng cho `master` với `trusted-admission/master` và cùng App ID.
+   `master` không có workflow riêng và một `push` chạy YAML của chính ref được push, nên không workflow nào trên `develop` nghe được push vào `master`. Publisher trên protected `develop` nghe `pull_request_target` loại `closed` của PR vào `master` (GitHub lấy YAML và checkout từ default branch); job chỉ chạy khi PR đã merge. Nó đọc tip `master` từ GitHub rồi sweep mọi PR đang mở vào `master`: canonical check có `baseSha` khác tip bị hạ với lý do `protected target tip moved`, và PR đó phải dispatch lại controller. Tip `master` đổi bằng đường khác (push trực tiếp) được lịch chạy hằng ngày quét lại, trễ tối đa 24 giờ; chấp nhận được khi `master` chỉ nhận PR và enforce admins sau O-3. Cần đo trên GitHub một lần sau khi merge một PR vào `master`: job `publish` của event `closed` phải thực sự chạy (không `skipped`) và qua được rule branch của environment `trusted-admission`. Nếu GitHub báo ref của event là `master`, điều kiện cấp job bỏ qua job trong im lặng và chỉ còn lịch hằng ngày. Sweep cũng yêu cầu `master` là nhánh protected; nếu không, mọi lượt sweep (kể cả sau push `develop`) dừng với lỗi.
+8. Giữ cả producer legacy và App trong giai đoạn shadow và sau flip để có đường rollback. Nếu cần rollback, chứng minh lại legacy contexts trên head mới của cả hai target khi App vẫn required, rồi Owner khôi phục `v2` và `integration` với source cũ đã snapshot, đọc lại và kiểm lại branch rule. S4b mới retire legacy qua PR riêng. Nếu thiếu evidence hoặc không thể merge bản khôi phục an toàn, giữ gate đóng và sửa producer theo đường review bình thường.
+
+Owner có thể dùng các lệnh chỉ đọc này trước và sau mỗi lần đổi. Chạy một lượt cho mỗi `branch` và exact `head`. Nếu có ruleset, lưu thêm ruleset chi tiết cùng bypass list từ UI/API có quyền Owner.
+
+```bash
+repo=GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2
+gh api "repos/$repo/branches/$branch/protection"
+gh api "repos/$repo/rules/branches/$branch"
+gh api --paginate "repos/$repo/commits/$head/check-runs?filter=all&per_page=100" \
+  --jq '.check_runs[] | {id, name, head_sha, conclusion, external_id, app_id: .app.id}'
+```
+
+## Câu hỏi còn mở cho SA
+
+- GitHub bảo đảm authorization được kiểm tại thời điểm cập nhật ref bằng cơ chế nào nếu thao tác merge đang bay qua deadline? Merge API công bố precondition cho head SHA. Cần chứng minh thêm deadline và epoch tại boundary của GitHub, bao gồm UI, API, auto-merge và merge queue, và quyết định Owner nếu provision identity merge riêng. [GitHub pull request merge API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
+- Hosted rehearsal nào gắn được một publisher bị kill với đúng durable intent mà không mở đường fault injection trên production? Mốc 13 phút là lúc intent đủ điều kiện recovery. Owner cần chốt SLA thực, cadence invalidator và ngân sách hosted minutes, gồm queue wait và full roster.
+- Đường bootstrap policy parity cho `master` là gì? Trigger khi master tip di chuyển đã có (PR merge vào `master` và lịch hằng ngày, xem checklist mục 7); cadence 24 giờ của lịch cần Owner xác nhận. Điều kiện production gồm invalidation trên mọi đường và parity đã kiểm chứng.
+- Nếu nhiều PR dùng cùng SHA/target, consumer nào chứng minh đồng thời mọi binding còn hợp lệ? Nếu GitHub sort/order hoặc cập nhật check hoàn tất khác giả định của S3 thì chọn chiến lược journal/canonical nào?
+
+Tham chiếu [Issue #82](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/issues/82), [S3 #97](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/pull/97), [GitHub required status checks](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks) và [Checks API](https://docs.github.com/en/rest/checks/runs).

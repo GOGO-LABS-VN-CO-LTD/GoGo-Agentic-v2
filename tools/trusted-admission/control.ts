@@ -3,10 +3,10 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFile
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import { hash, observationSchema, requestManifestSchema, requireProtectedPolicy, resultManifestSchema,
-  rosterDigest, schemaVersion, selectRoster, sha } from './contract.ts';
+import { controllerEvent, hash, observationSchema, requestManifestSchema, requireProtectedPolicy, resultManifestSchema,
+  rosterDigest, schemaVersion, selectRoster, sha, target } from './contract.ts';
 export { requireProtectedPolicy, requireUnchangedPolicy } from './contract.ts';
-import type { Context, Evidence, RequestManifest, ResultManifest } from './contract.ts';
+import type { Context, Evaluation, Evidence, RequestManifest, ResultManifest } from './contract.ts';
 import { fetchObjects, GitHub, git, numericId, repositoryContext, runSchema } from './github.ts';
 import type { Job, Run } from './github.ts';
 import { inspect } from './inspect.ts';
@@ -34,11 +34,11 @@ export function observedProducer(run: Run, expected: Workflow, repositoryId: num
 
 function requireProducer(run: Run, expected: Pick<Workflow, 'id' | 'path' | 'revision'>, repositoryId: number, event: string) {
   const allowedPaths = [expected.path, `${expected.path}@develop`, `${expected.path}@${develop}`];
-  // A workflow_run run reports the develop tip it ran from. A pull_request_target run reports the PR
-  // head as head_sha while GitHub takes its YAML from the default branch, so its caller binds head_sha
-  // to the authenticated request's candidate instead (loadRequest).
-  const revisionBound = event === 'workflow_run' ?
-    run.head_sha === expected.revision && run.head_branch === 'develop' : event === 'pull_request_target';
+  // A workflow_run or workflow_dispatch run reports the develop tip it ran from. A pull_request_target
+  // run reports the PR head as head_sha while GitHub takes its YAML from the default branch, so its
+  // caller binds head_sha to the authenticated request's candidate instead (requestOf).
+  const onDevelop = run.head_sha === expected.revision && run.head_branch === 'develop';
+  const revisionBound = event === 'workflow_run' || event === 'workflow_dispatch' ? onDevelop : event === 'pull_request_target';
   if (run.workflow_id !== expected.id || !allowedPaths.includes(run.path) || !revisionBound ||
       run.repository.id !== repositoryId || run.head_repository.id !== repositoryId || run.event !== event) {
     throw new Error('Workflow producer identity does not match protected develop');
@@ -93,34 +93,50 @@ async function workflow(gh: GitHub, file: string, revision: string): Promise<Wor
 
 export async function currentDevelop(gh: Pick<GitHub, 'context' | 'json'>) {
   z.object({ id: z.literal(gh.context.id), default_branch: z.literal('develop') }).parse(await gh.json(''));
+  return currentTarget(gh, 'develop');
+}
+
+export async function currentTarget(gh: Pick<GitHub, 'json'>, branch: Evaluation['target']) {
   const ref = z.object({ protected: z.literal(true), commit: z.object({ sha }) });
-  return ref.parse(await gh.json('branches/develop')).commit.sha;
+  return ref.parse(await gh.json(`branches/${target.parse(branch)}`)).commit.sha;
 }
 
 export async function requireCurrentDevelop(gh: GitHub, revision: string) {
   if (await currentDevelop(gh) !== revision) throw new Error('Protected develop tip moved');
 }
 
-export async function currentPR(gh: GitHub, pr: number) {
+export async function currentPR(gh: Pick<GitHub, 'context' | 'json'>, pr: number, branch: Evaluation['target'] = 'develop') {
   return z.object({
     number: z.literal(pr), state: z.literal('open'),
-    base: z.object({ ref: z.literal('develop'), repo: z.object({ id: z.literal(gh.context.id) }) }),
+    base: z.object({ ref: z.literal(branch), repo: z.object({ id: z.literal(gh.context.id) }) }),
     head: z.object({ sha }),
   }).parse(await gh.json(`pulls/${pr}`)).head.sha;
 }
 
-export async function evaluation(gh: GitHub, pr: number, candidate: string, revision: string) {
+export async function requireCurrentBinding(gh: GitHub, binding: RequestManifest['binding']) {
+  await requireCurrentDevelop(gh, binding.policySha);
+  if (await currentPR(gh, binding.pullRequest, binding.target) !== binding.candidateSha ||
+      await currentTarget(gh, binding.target) !== binding.baseSha) {
+    throw new Error('PR head or target tip changed');
+  }
+}
+
+export async function evaluation(gh: GitHub, pr: number, candidate: string, revision: string,
+  branch: Evaluation['target'] = 'develop') {
   await requireCurrentDevelop(gh, revision);
-  if (await currentPR(gh, pr) !== candidate) throw new Error('PR head changed');
+  const base = branch === 'develop' ? revision : await currentTarget(gh, branch);
+  if (await currentPR(gh, pr, branch) !== candidate) throw new Error('PR head changed');
   const directory = mkdtempSync(join(tmpdir(), 'admission-git-'));
   try {
-    fetchObjects(directory, pr);
-    for (const [ref, expected] of [['develop', revision], ['candidate', candidate]]) {
+    fetchObjects(directory, pr, false, branch);
+    const refs = [['target', base], ['candidate', candidate]];
+    if (branch === 'master') refs.push(['control', revision]);
+    for (const [ref, expected] of refs) {
       if (git(directory, ['rev-parse', `refs/admission/${ref}`]).toString().trim() !== expected) {
         throw new Error('Fetched Git refs moved during evaluation');
       }
     }
-    const inspected = inspect(directory, 'develop', revision, candidate, revision);
+    const inspected = inspect(directory, branch, base, candidate, revision);
     requireProtectedPolicy(inspected.evaluation);
     return inspected;
   } finally {
@@ -139,32 +155,43 @@ function output(name: string, value: unknown) {
 
 async function prepare(gh: GitHub, directory: string) {
   const revision = runtime(controllerFile);
+  const branch = process.env.GITHUB_EVENT_NAME === 'workflow_dispatch' ? 'master' : 'develop';
+  if (process.env.GITHUB_EVENT_NAME !== controllerEvent(branch)) throw new Error('Unsupported controller event');
   const event = z.object({ repository: z.object({ id: z.literal(gh.context.id) }),
-    pull_request: z.object({ number: numericId, head: z.object({ sha }),
-      // The payload's base.sha is develop when the PR was last synced, not now. The base is the
-      // current protected tip (evaluation checks it); inspect derives the merge base itself.
-      base: z.object({ ref: z.literal('develop') }) }) }).parse(trigger());
-  const pr = event.pull_request;
-  const { evaluation: inspected, policy } = await evaluation(gh, pr.number, pr.head.sha, revision);
+    pull_request: z.unknown().optional(), inputs: z.unknown().optional() }).parse(trigger());
+  const pr = branch === 'master'
+    ? z.object({ pull_request: z.string().regex(/^[1-9]\d{0,9}$/).transform(Number), candidate_sha: sha })
+      .transform(input => ({ number: input.pull_request, head: { sha: input.candidate_sha } })).parse(event.inputs)
+    // The payload's base.sha is develop when the PR was last synced, not now. The base is the
+    // current protected tip (evaluation checks it); inspect derives the merge base itself.
+    : z.object({ number: numericId, head: z.object({ sha }),
+      base: z.object({ ref: z.literal('develop') }) }).parse(event.pull_request);
+  const { evaluation: inspected, policy } = await evaluation(gh, pr.number, pr.head.sha, revision, branch);
+  const binding = { ...inspected, repositoryId: gh.context.id, pullRequest: pr.number };
+  await requireCurrentBinding(gh, binding);
   manifest(directory, requestManifestSchema.parse({
-    schemaVersion, binding: { ...inspected, repositoryId: gh.context.id, pullRequest: pr.number },
+    schemaVersion, binding,
     roster: selectRoster(policy, inspected.scope), controller: ownAttempt(), nonce: randomBytes(32).toString('hex'),
   }));
 }
 
 async function loadRequest(gh: GitHub, revision: string, run: Run) {
-  const observed = observedProducer(run, await workflow(gh, controllerFile, revision), gh.context.id, 'pull_request_target');
-  return { observed, ...await requestOf(gh, revision, run) };
+  const branch = subjectTarget(run.event);
+  if (!branch) throw new Error('Unexpected controller producer event');
+  const observed = observedProducer(run, await workflow(gh, controllerFile, revision), gh.context.id, controllerEvent(branch));
+  return { observed, ...await requestOf(gh, revision, run, branch) };
 }
 
-// The caller has authenticated `run` as the protected controller producer.
-async function requestOf(gh: GitHub, revision: string, run: Run) {
+// The caller has authenticated `run` as the protected controller producer for `branch`.
+async function requestOf(gh: GitHub, revision: string, run: Run, branch: Evaluation['target']) {
   if (run.status !== 'completed' || run.conclusion !== 'success') throw new Error('Controller is not successful');
   const payload = await gh.artifact(run, `admission-request-${run.run_attempt}`);
   const request = requestManifestSchema.parse(JSON.parse(payload.text));
-  if (request.binding.repositoryId !== gh.context.id || request.binding.target !== 'develop' ||
-      request.binding.policySha !== revision || request.binding.baseSha !== revision ||
-      run.head_sha !== request.binding.candidateSha ||
+  // A develop request is a pull_request_target run: its head is the candidate and its base the
+  // policy revision. A master request is a dispatch from the develop tip (requireProducer).
+  if (request.binding.repositoryId !== gh.context.id || request.binding.target !== branch ||
+      request.binding.policySha !== revision ||
+      (branch === 'develop' && (request.binding.baseSha !== revision || run.head_sha !== request.binding.candidateSha)) ||
       request.controller.runId !== run.id || request.controller.attempt !== run.run_attempt ||
       request.binding.rosterDigest !== rosterDigest(request.roster)) throw new Error('Foreign or invalid controller request');
   requireProtectedPolicy(request.binding);
@@ -178,7 +205,7 @@ async function plan(gh: GitHub) {
   const latest = await gh.run(parent.id);
   if (latest.run_attempt !== parent.run_attempt) throw new Error('Controller attempt changed');
   const { request, payload } = await loadRequest(gh, revision, latest);
-  if (await currentPR(gh, request.binding.pullRequest) !== request.binding.candidateSha) throw new Error('PR head changed');
+  await requireCurrentBinding(gh, request.binding);
   output('matrix', { slot: slotsFor(request) });
   output('request', request);
   output('artifact', payload.artifact);
@@ -212,18 +239,22 @@ function checksApi(gh: GitHub) {
   return `${gh.context.api}/repos/${gh.context.repository}`;
 }
 
-async function readGateRecords(gh: GitHub, run: Run, request: RequestManifest,
+async function readGateRecord(gh: GitHub, run: Run, request: RequestManifest,
+  requestArtifact: Evidence['request']['artifact'], slot: string,
+) {
+  const proof = await gh.artifact(run, `admission-job-${run.run_attempt}-${slot}`);
+  const record = jobRecordSchema.parse(JSON.parse(proof.text));
+  if (record.slot !== slot || record.executor.runId !== run.id || record.executor.attempt !== run.run_attempt ||
+      record.nonce !== request.nonce || JSON.stringify(record.requestArtifact) !== JSON.stringify(requestArtifact)) {
+    throw new Error('Executor gate artifact binding mismatch');
+  }
+  return record;
+}
+
+function readGateRecords(gh: GitHub, run: Run, request: RequestManifest,
   requestArtifact: Evidence['request']['artifact'],
 ) {
-  return Promise.all(slotsFor(request).map(async slot => {
-    const proof = await gh.artifact(run, `admission-job-${run.run_attempt}-${slot}`);
-    const record = jobRecordSchema.parse(JSON.parse(proof.text));
-    if (record.slot !== slot || record.executor.runId !== run.id || record.executor.attempt !== run.run_attempt ||
-        record.nonce !== request.nonce || JSON.stringify(record.requestArtifact) !== JSON.stringify(requestArtifact)) {
-      throw new Error('Executor gate artifact binding mismatch');
-    }
-    return record;
-  }));
+  return Promise.all(slotsFor(request).map(slot => readGateRecord(gh, run, request, requestArtifact, slot)));
 }
 
 function gateJob(job: Job | undefined): Job {
@@ -316,7 +347,7 @@ export async function verifyExecution(gh: GitHub, revision: string, executorRunI
   const receipt = resultManifestSchema.parse(JSON.parse(result.text));
   const parent = await gh.run(receipt.controllerArtifact.runId);
   const { observed: controller, request, payload } = await loadRequest(gh, revision, parent);
-  const inspected = await evaluation(gh, request.binding.pullRequest, request.binding.candidateSha, revision);
+  const inspected = await evaluation(gh, request.binding.pullRequest, request.binding.candidateSha, revision, request.binding.target);
   const api = checksApi(gh);
   const allJobs = await gh.jobs(run);
   const records = await readGateRecords(gh, run, request, payload.artifact);
@@ -345,9 +376,8 @@ export async function verifyExecution(gh: GitHub, revision: string, executorRunI
   };
   const verified = verifyReceipt(context, { controller, executor, request: payload, result, jobPages: jobs });
   if ((await gh.run(run.id)).run_attempt !== event.run_attempt ||
-      (await gh.run(parent.id)).run_attempt !== request.controller.attempt ||
-      await currentPR(gh, request.binding.pullRequest) !== request.binding.candidateSha) throw new Error('Admission inputs moved');
-  await requireCurrentDevelop(gh, revision);
+      (await gh.run(parent.id)).run_attempt !== request.controller.attempt) throw new Error('Admission inputs moved');
+  await requireCurrentBinding(gh, verified.binding);
   return verified;
 }
 
@@ -369,9 +399,59 @@ export async function executionSubject(gh: GitHub, revision: string, executorRun
   }
 }
 
+const suiteJobs = (jobs: Job[], slot: string) => jobs.filter(job => job.name === `Admission / ${slot}`);
+const suiteSlot = /^Admission \/ ([a-z0-9][a-z0-9-]{0,63})$/;
+
+/**
+ * The request a protected executor attempt ran, whatever the attempt's conclusion. A failed gate
+ * uploads no record and skips `collect`, so there is no receipt to name the subject. A gate that
+ * did succeed left a record; the request it points at is authenticated as the protected
+ * controller's and the record must bind this attempt to exactly that request.
+ */
+export async function executedRequest(gh: GitHub, revision: string, executorRunId: number) {
+  const run = await gh.run(executorRunId);
+  if (run.run_attempt !== 1) throw new Error('Executor requires a fresh controller request');
+  observedProducer(run, await workflow(gh, executorFile, revision), gh.context.id, 'workflow_run');
+  if (run.status !== 'completed') throw new Error('Executor is still running');
+  const jobs = await gh.jobs(run);
+  for (const job of jobs) {
+    const slot = suiteSlot.exec(job.name ?? '')?.[1];
+    const step = job.steps.filter(entry => entry.number === gateStep);
+    if (!slot || suiteJobs(jobs, slot).length !== 1 || step.length !== 1 || step[0]?.conclusion !== 'success') continue;
+    const pointer = jobRecordSchema.parse(JSON.parse((await gh.artifact(run, `admission-job-${run.run_attempt}-${slot}`)).text));
+    const { request, payload } = await loadRequest(gh, revision, await gh.run(pointer.requestArtifact.runId));
+    await readGateRecord(gh, run, request, payload.artifact, slot);
+    return { run, jobs, request, requestArtifact: payload.artifact };
+  }
+  throw new Error('No executor gate record binds this attempt to a controller request');
+}
+
+/**
+ * Every gate of the request must have a successful host gate step and a record bound to the
+ * request and to its own job. Throws `Missing successful host gate` or `Executor gate artifact
+ * binding mismatch` for the first slot that has no such proof.
+ */
+export async function requireGates(gh: GitHub, executed: Awaited<ReturnType<typeof executedRequest>>) {
+  const { run, jobs, request, requestArtifact } = executed;
+  for (const slot of slotsFor(request)) {
+    const named = suiteJobs(jobs, slot);
+    const job = gateJob(named.length === 1 ? named[0] : undefined);
+    const record = await readGateRecord(gh, run, request, requestArtifact, slot);
+    if (job.check_run_url !== `${checksApi(gh)}/check-runs/${record.checkRunId}`) {
+      throw new Error('Executor gate artifact binding mismatch');
+    }
+    verifyGateRecord(record, request);
+  }
+}
+
 // GitHub evaluates the protected controller's run-name from the immutable PR event before
 // its first job. A cancelled executor or an unavailable artifact cannot erase this binding.
 export const completedControllerSchema = runSchema.extend({ display_title: z.string() });
+function subjectTarget(event: string): Evaluation['target'] | null {
+  if (event === 'pull_request_target') return 'develop';
+  if (event === 'workflow_dispatch') return 'master';
+  return null;
+}
 
 /**
  * A controller run whose subject no retry can repair. `stale`: the PR moved on, closed or left
@@ -389,14 +469,18 @@ export class SubjectDenied extends Error {
 }
 function subjectFromControllerEvent(run: z.infer<typeof completedControllerSchema>, repositoryId: number) {
   const path = `.github/workflows/${controllerFile}`;
-  if (run.repository.id !== repositoryId || run.head_repository.id !== repositoryId ||
-      run.event !== 'pull_request_target' || run.status !== 'completed' || run.conclusion !== 'success' ||
+  const branch = subjectTarget(run.event);
+  if (!branch || run.repository.id !== repositoryId || run.head_repository.id !== repositoryId ||
+      (branch === 'master' && run.head_branch !== 'develop') ||
+      run.status !== 'completed' || run.conclusion !== 'success' ||
       ![path, `${path}@develop`, `${path}@${develop}`].includes(run.path)) throw new SubjectDenied('Unexpected controller producer', false);
+  // Dispatch titles contain operator input. A master subject comes from the authenticated manifest only.
+  if (branch === 'master') return null;
   const match = /^admission-request\/([1-9]\d{0,9})\/([0-9a-f]{40})$/.exec(run.display_title);
   if (!match) return null;
   // A pull_request_target run's head_sha is the PR head the run-name names.
   if (match[2] !== run.head_sha) throw new SubjectDenied('Controller run-name differs from its run head', false);
-  return { candidateSha: sha.parse(match[2]), pullRequest: numericId.parse(Number(match[1])),
+  return { target: branch, candidateSha: sha.parse(match[2]), pullRequest: numericId.parse(Number(match[1])),
     request: { runId: run.id, attempt: run.run_attempt } };
 }
 
@@ -418,10 +502,11 @@ export async function controllerSubject(gh: GitHub, revision: string, run: z.inf
   z.object({ status: z.enum(['identical', 'ahead']) }).parse(await gh.json(`compare/${policySha}...${revision}`));
   // Identity only: GitHub ran the default branch's controller YAML. The manifest's policy SHA,
   // checked to be on protected develop above, is what requestOf binds the request to.
+  const branch = target.parse(subjectTarget(run.event));
   const { id, path } = await registeredWorkflow(gh, controllerFile);
-  requireProducer(run, { id, path, revision: policySha }, gh.context.id, 'pull_request_target');
-  const { request } = await requestOf(gh, policySha, run);
-  return { candidateSha: request.binding.candidateSha, pullRequest: request.binding.pullRequest,
+  requireProducer(run, { id, path, revision: policySha }, gh.context.id, controllerEvent(branch));
+  const { request } = await requestOf(gh, policySha, run, branch);
+  return { target: request.binding.target, candidateSha: request.binding.candidateSha, pullRequest: request.binding.pullRequest,
     request: { runId: request.controller.runId, attempt: request.controller.attempt } };
 }
 

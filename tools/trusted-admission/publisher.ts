@@ -1,10 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
-import { hash, scopeSchema, sha } from './contract.ts';
+import { hash, scopeSchema, sha, target } from './contract.ts';
 import type { Evaluation } from './contract.ts';
 import { installationToken, RestChecks } from './app.ts';
 import * as control from './control.ts';
-import { GitHub } from './github.ts';
+import { GitHub, runSchema } from './github.ts';
 import { policyDigestAt } from './inspect.ts';
 import type { ChecksApi, CheckWrite } from './app.ts';
 import {
@@ -376,7 +376,7 @@ export async function reconcile(ctx: Ctx, verify: (executor: Attempt) => Promise
  * margin), revocation, epoch or protected policy no longer holds. It cannot enforce anything
  * at merge time by itself (design §3); that is the S4 merge-consumer question.
  */
-export async function sweep(ctx: Ctx, activePolicyDigest: string): Promise<'kept' | 'lowered' | 'absent'> {
+export async function sweep(ctx: Ctx, activePolicyDigest: string, currentBase?: string): Promise<'kept' | 'lowered' | 'absent'> {
   let result: 'kept' | 'lowered' | 'absent' = 'absent';
   await withLock(ctx, 'sweep', null, async () => {
     const canonical = await canonicalChecks(ctx);
@@ -388,6 +388,10 @@ export async function sweep(ctx: Ctx, activePolicyDigest: string): Promise<'kept
     result = 'kept';
     const [{ run, decision }] = canonical as [Canonical & { decision: Decision }];
     if (!decision.admit && run.conclusion === 'failure') return null;
+    if (currentBase && decision.evaluation?.baseSha !== currentBase) {
+      result = 'lowered';
+      return lower(ctx, 'protected target tip moved');
+    }
     let entries: Entry[] | null = null;
     try {
       entries = await ledger(ctx);
@@ -415,6 +419,22 @@ export async function appChecks(env: NodeJS.ProcessEnv, key: string, policy: App
 
 const publisherFile = 'trusted-admission-publish.yml';
 const controllerPath = '.github/workflows/trusted-admission-controller.yml';
+const executorPath = '.github/workflows/trusted-admission-executor.yml';
+
+/**
+ * Targets whose open PRs an invalidation event re-judges, or null for any other event.
+ * A push runs the pushed ref's own YAML, so no develop workflow hears a master push. A PR merged
+ * into master is heard instead (pull_request_target closed runs the default branch's YAML), and a
+ * daily schedule covers a tip that moved any other way. The payload only routes: the sweep reads
+ * the master tip from GitHub.
+ */
+export function sweepTargets(eventName: string | undefined, event: unknown, repositoryId: number): Subject['target'][] | null {
+  if (eventName === 'push' || eventName === 'schedule') return ['develop', 'master'];
+  if (eventName !== 'pull_request_target') return null;
+  const closed = z.object({ action: z.literal('closed'), repository: z.object({ id: z.literal(repositoryId) }),
+    pull_request: z.object({ merged: z.boolean(), base: z.object({ ref: z.literal('master') }) }) }).parse(event);
+  return closed.pull_request.merged ? ['master'] : [];
+}
 
 /**
  * Executor completion. Only a verification failure turns into a denial for the subject the
@@ -424,7 +444,7 @@ const controllerPath = '.github/workflows/trusted-admission-controller.yml';
  */
 export async function onExecutorCompletion(
   verify: () => Promise<Receipt>, subjectOf: () => Promise<Subject | null>,
-  settle: (candidateSha: string, receipt: Receipt | null, denial?: string) => Promise<void>,
+  settle: (candidateSha: string, receipt: Receipt | null, denial: string | undefined, branch: Subject['target']) => Promise<void>,
 ): Promise<'settled' | 'denied' | 'nothing'> {
   let receipt: Receipt;
   try {
@@ -432,10 +452,10 @@ export async function onExecutorCompletion(
   } catch {
     const subject = await subjectOf();
     if (!subject) return 'nothing';
-    await settle(subject.candidateSha, null, 'receipt verification failed');
+    await settle(subject.candidateSha, null, 'receipt verification failed', subject.target);
     return 'denied';
   }
-  await settle(receipt.binding.candidateSha, receipt);
+  await settle(receipt.binding.candidateSha, receipt, undefined, receipt.binding.target);
   return 'settled';
 }
 
@@ -503,15 +523,17 @@ export async function main(appKey: string) {
   const jobDeadline = await retryRead(() => publisherDeadline(gh, runId, attempt), sleep);
   const checks = await appChecks(process.env, appKey, policy, gh.context.repository, gh.context.id);
   const shadow = !appKey;
+  if (shadow) report('App writes NOT RUN:', { reason: 'App key not provisioned' });
   const event = control.trigger();
-  const ctxFor = (candidateSha: string, pullRequest: number | null): Ctx => ({
+  const ctxFor = (candidateSha: string, branch: Subject['target'], pullRequest: number | null, baseSha?: string): Ctx => ({
     checks, policy, now: () => new Date(), sleep, jobDeadline,
-    subject: { repositoryId: gh.context.id, target: 'develop', candidateSha: sha.parse(candidateSha) },
+    subject: { repositoryId: gh.context.id, target: branch, candidateSha: sha.parse(candidateSha) },
     fresh: async () => {
       // The checkout (and so the approval policy and epoch) is the protected tip only while
       // develop has not moved; the PR must still point at this exact SHA.
       await control.requireCurrentDevelop(gh, revision);
-      if (pullRequest === null || await control.currentPR(gh, pullRequest) !== candidateSha) {
+      if (!baseSha || pullRequest === null || await control.currentPR(gh, pullRequest, branch) !== candidateSha ||
+          await control.currentTarget(gh, branch) !== baseSha) {
         throw new Error('PR binding moved');
       }
     },
@@ -526,20 +548,21 @@ export async function main(appKey: string) {
         held => publish(ctx, held, receipt, denial)));
     }
   };
-  const sweepAll = async () => {
-    // Event-driven on every develop push; the invalidator always judges against the current tip.
+  const sweepAll = async (branch: Subject['target']) => {
+    // Develop pushes, merges into master and the daily schedule; always judged against the current tips.
     if (!await shouldSweep(gh, revision, sleep)) {
       report('develop moved; the run for the newer tip sweeps:', { revision });
       return;
     }
     const active = policyDigestAt(process.cwd(), revision);
+    const base = branch === 'develop' ? revision : await control.currentTarget(gh, branch);
     for (let page = 1; page <= 10; page++) {
       const pulls = z.array(z.object({ number: z.number().int().positive(), head: z.object({ sha }) }))
-        .parse(await gh.json(`pulls?state=open&base=develop&per_page=100&page=${page}`));
+        .parse(await gh.json(`pulls?state=open&base=${branch}&per_page=100&page=${page}`));
       for (const pull of pulls) {
-        const ctx = ctxFor(pull.head.sha, pull.number);
-        if (shadow) report('shadow sweep:', { candidateSha: pull.head.sha });
-        else report('sweep:', { candidateSha: pull.head.sha, result: await sweep(ctx, active) });
+        const ctx = ctxFor(pull.head.sha, branch, pull.number);
+        if (shadow) report('shadow sweep:', ctx.subject);
+        else report('sweep:', { ...ctx.subject, result: await sweep(ctx, active, base) });
       }
       if (pulls.length < 100) return;
     }
@@ -547,9 +570,18 @@ export async function main(appKey: string) {
   };
 
   const eventName = process.env.GITHUB_EVENT_NAME;
+  const targets = sweepTargets(eventName, event, gh.context.id);
+  if (targets) {
+    if (targets.length === 0) report('pull request closed without a merge; no target tip moved:', { event: eventName });
+    for (const branch of targets) await sweepAll(branch);
+    return;
+  }
   if (eventName === 'workflow_run') {
-    const run = z.object({ action: z.literal('completed'), workflow_run: z.object({
-      id: z.number(), run_attempt: z.number(), path: z.string() }) }).parse(event).workflow_run;
+    const run = z.object({ action: z.literal('completed'), workflow_run: runSchema }).parse(event).workflow_run;
+    if (run.path !== executorPath && !run.path.startsWith(`${executorPath}@`) &&
+        run.path !== controllerPath && !run.path.startsWith(`${controllerPath}@`)) {
+      throw new Error('Unsupported workflow_run producer');
+    }
     if (run.path === controllerPath || run.path.startsWith(`${controllerPath}@`)) {
       const completed = z.object({ workflow_run: control.completedControllerSchema }).parse(event).workflow_run;
       if (completed.conclusion !== 'success') return;
@@ -564,56 +596,52 @@ export async function main(appKey: string) {
         if (error.stale) return;
         throw error;
       }
-      const ctx = ctxFor(pending.candidateSha, pending.pullRequest);
+      const ctx = ctxFor(pending.candidateSha, pending.target, pending.pullRequest);
       if (shadow) report('shadow pending mark:', pending);
       else report('pending:', await markPending(ctx, pending.request, pending.pullRequest));
       return;
     }
-    let pr: number | null = null;
     const outcome = await onExecutorCompletion(
-      async () => {
-        const receipt = await control.verifyExecution(gh, revision, run.id, run.run_attempt);
-        pr = receipt.binding.pullRequest;
-        return receipt;
-      },
+      () => control.verifyExecution(gh, revision, run.id, run.run_attempt),
       () => control.executionSubject(gh, revision, run.id),
-      (candidateSha, receipt, denial) => settle(ctxFor(candidateSha, pr), receipt, denial),
+      (candidateSha, receipt, denial, branch) => settle(
+        ctxFor(candidateSha, branch, receipt?.binding.pullRequest ?? null, receipt?.binding.baseSha), receipt, denial),
     );
     if (outcome === 'nothing') report('nothing to publish:', { executorRunId: run.id });
-  } else if (eventName === 'push') {
-    await sweepAll();
   } else if (eventName === 'workflow_dispatch') {
     const inputs = z.object({ inputs: z.record(z.string(), z.string()) }).parse(event).inputs;
-    const { operation, ...rest } = inputs;
+    const { operation, target: targetInput, ...rest } = inputs;
+    const branch = target.parse(targetInput || 'develop');
     const fields = Object.fromEntries(Object.entries(rest).filter(([, value]) => value !== ''));
     if (operation === 'sweep') {
-      await sweepAll();
+      await sweepAll(branch);
       return;
     }
     if (shadow) throw new Error('App key is not provisioned; the approval ledger cannot be written');
     const approverId = ownerDispatch(dispatchFromEnv(event), policy);
     const reverify = (pullRequest: number, ctx: Ctx) => async (executor: Attempt) => {
       const receipt = await control.verifyExecution(gh, revision, executor.runId, executor.attempt);
-      if (receipt.binding.pullRequest !== pullRequest || receipt.binding.candidateSha !== ctx.subject.candidateSha) {
-        throw new Error('Receipt belongs to another PR or SHA');
+      if (receipt.binding.pullRequest !== pullRequest || receipt.binding.candidateSha !== ctx.subject.candidateSha ||
+          receipt.binding.target !== branch) {
+        throw new Error('Receipt belongs to another PR, SHA or target');
       }
       return receipt;
     };
     if (operation === 'approve') {
       const parsed = approveInputSchema.parse(fields);
       const pullRequest = Number(parsed.pull_request);
-      const ctx = ctxFor(parsed.candidate_sha, pullRequest);
-      const { evaluation } = await control.evaluation(gh, pullRequest, parsed.candidate_sha, revision);
+      const { evaluation } = await control.evaluation(gh, pullRequest, parsed.candidate_sha, revision, branch);
+      const ctx = ctxFor(parsed.candidate_sha, branch, pullRequest, evaluation.baseSha);
       report('approval decision:', await approve(ctx, evaluation, parsed, approverId, dispatchFromEnv(event),
         reverify(pullRequest, ctx)));
     } else if (operation === 'revoke') {
       const parsed = revokeInputSchema.parse(fields);
-      await revoke(ctxFor(parsed.candidate_sha, null), parsed.approval_id, approverId);
+      await revoke(ctxFor(parsed.candidate_sha, branch, null), parsed.approval_id, approverId);
       report('approval revoked:', { approvalId: parsed.approval_id });
     } else if (operation === 'reconcile') {
       const parsed = reconcileInputSchema.parse(fields);
       const pullRequest = Number(parsed.pull_request);
-      const ctx = ctxFor(parsed.candidate_sha, pullRequest);
+      const ctx = ctxFor(parsed.candidate_sha, branch, pullRequest, await control.currentTarget(gh, branch));
       report('reconciled:', await reconcile(ctx, reverify(pullRequest, ctx)));
     } else {
       throw new Error('Unknown publisher operation');

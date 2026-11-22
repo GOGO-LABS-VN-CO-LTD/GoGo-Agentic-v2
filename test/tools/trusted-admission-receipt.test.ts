@@ -184,7 +184,7 @@ void test('C4 denies wrong repo, ID, ref, path, blob or latest attempt before co
 void test('C4 binds the current PR target/base, candidate, policy, roster and both artifacts', () => {
   const changes: ((f: Fixture) => void)[] = [
     f => { f.context.binding.pullRequest++; },
-    f => { f.context.binding.target = 'master'; },
+    f => { f.context.binding.target = 'master'; f.evidence.controller.event = 'workflow_dispatch'; },
     f => { f.context.binding.baseSha = sha('f'); },
     f => { f.context.binding.candidateSha = sha('f'); },
     f => { f.context.binding.policyDigest = digest('f'); },
@@ -391,4 +391,18 @@ void test('S2 keeps S1 receipts without a declared minimum valid and rejects a c
   observation.minimum = 2;
   f.repackResult();
   assert.throws(() => verifyReceipt(f.context, f.evidence), /Suite observation/);
+});
+
+void test('S4 master requires dispatch by the protected controller, with the master base bound in the receipt', () => {
+  const f = fixture('none');
+  f.context.binding.target = f.request.binding.target = 'master';
+  f.repackRequest();
+  f.evidence.controller.event = 'workflow_dispatch';
+  assert.deepEqual(verifyReceipt(f.context, f.evidence).binding, f.request.binding);
+
+  f.evidence.controller.event = 'pull_request_target';
+  assert.throws(() => verifyReceipt(f.context, f.evidence), /workflow_dispatch producer/);
+  f.evidence.controller.event = 'workflow_dispatch';
+  f.context.binding.baseSha = sha('b');
+  assert.throws(() => verifyReceipt(f.context, f.evidence), /does not match/);
 });

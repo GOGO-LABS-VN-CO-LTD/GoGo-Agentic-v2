@@ -4,9 +4,17 @@ on:
   workflow_run:
     workflows: [Trusted admission request, Trusted admission executor]
     types: [completed]
-  # Event-driven invalidation: every develop push re-judges open PRs against the new tip.
+  # Event-driven invalidation: every develop push re-judges open PRs against the new tips.
   push:
     branches: [develop]
+  # A push runs the pushed ref's YAML, so nothing on develop hears a master push. A PR merged into
+  # master is heard here: pull_request_target takes this file and the checkout from develop.
+  pull_request_target:
+    types: [closed]
+    branches: [master]
+  # Fallback for a master tip that moved any other way: at most 24 hours stale.
+  schedule:
+    - cron: '17 19 * * *'
   workflow_dispatch:
     inputs:
       operation:
@@ -14,6 +22,11 @@ on:
         type: choice
         options: [sweep, approve, revoke, reconcile]
         required: true
+      target:
+        description: Protected PR target
+        type: choice
+        options: [develop, master]
+        default: develop
       pull_request:
         description: PR number (approve, reconcile)
         type: string
@@ -49,7 +62,13 @@ permissions:
   pull-requests: read
 jobs:
   publish:
-    if: github.ref == 'refs/heads/develop'
+    # No job (and no environment deployment) for an unmerged close or a foreign workflow_run.
+    if: >-
+      github.ref == 'refs/heads/develop' &&
+      (github.event_name != 'pull_request_target' || github.event.pull_request.merged == true) &&
+      (github.event_name != 'workflow_run' ||
+      startsWith(github.event.workflow_run.path, '.github/workflows/trusted-admission-controller.yml') ||
+      startsWith(github.event.workflow_run.path, '.github/workflows/trusted-admission-executor.yml'))
     runs-on: ubuntu-24.04
     # GitHub grants one writer across controller, executor, dispatch and sweep events.
     concurrency:

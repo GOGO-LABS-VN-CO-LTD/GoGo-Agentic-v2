@@ -15,10 +15,12 @@ import {
   approvalPolicySchema, canonicalName, checkApproval, decide, decisionSchema, hour, ledgerName,
 } from '../../tools/trusted-admission/ledger.ts';
 import type { Approval, ApprovalPolicy, CheckRun, Decision, Receipt, Subject } from '../../tools/trusted-admission/ledger.ts';
+import { checkRunSchema } from '../../tools/trusted-admission/ledger.ts';
 import {
   append, appChecks, approvalFor, approve, ledger, loadApprovalPolicy, lower, ownerDispatch, publish, publisherDeadline, revocationFor, revoke, shouldSweep, sweep,
 } from '../../tools/trusted-admission/publisher.ts';
 import type { Ctx, Dispatch } from '../../tools/trusted-admission/publisher.ts';
+import * as publisher from '../../tools/trusted-admission/publisher.ts';
 import { markPending, onExecutorCompletion, reconcile, withLock } from '../../tools/trusted-admission/publisher.ts';
 import { history, intentSchema, jobTimeoutMinutes, leaseMs, opsName, readOps, requireLease } from '../../tools/trusted-admission/queue.ts';
 
@@ -445,15 +447,20 @@ void test('S3 only the publisher workflow can reach the App key, from a protecte
   }
   const text = readFileSync(new URL('trusted-admission-publish.yml', directory), 'utf8');
   const triggers = text.split('\npermissions:\n')[0] ?? '';
-  // No schedule (Owner decides cadence, Q6); invalidation is event-driven on develop pushes.
-  assert.deepEqual(triggers.match(/^  [a-z_]+:/gm), ['  workflow_run:', '  push:', '  workflow_dispatch:']);
+  // Invalidation is event-driven on protected branch movement; the daily schedule is the master fallback.
+  assert.deepEqual(triggers.match(/^  [a-z_]+:/gm),
+    ['  workflow_run:', '  push:', '  pull_request_target:', '  schedule:', '  workflow_dispatch:']);
   assert.match(triggers, /\n  push:\n    branches: \[develop\]\n/);
-  assert.match(triggers, /workflows: \[Trusted admission request, Trusted admission executor\]/);
+  assert.match(triggers, /\n  pull_request_target:\n    types: \[closed\]\n    branches: \[master\]\n/);
+  assert.match(triggers, /workflows: \[Trusted admission request, Trusted admission executor\]\n/);
+  // The job that holds the App key never names a field of the closed PR beyond its merged flag.
+  assert.deepEqual(text.match(/github\.event\.pull_request\.[a-z_.]+/g), ['github.event.pull_request.merged']);
+  assert.doesNotMatch(text, /github\.head_ref|refs\/pull/);
   assert.doesNotMatch(triggers, /tags:|branches-ignore|paths/);
   assert.match(text, /\npermissions:\n  contents: read\n  actions: read\n  checks: read\n  pull-requests: read\njobs:/);
   assert.doesNotMatch(text, /:\s+write\b|actions\/cache|\bcache:/);
   assert.deepEqual(text.match(/^ +ref:.*$/gm), ['          ref: ${{ github.workflow_sha }}']);
-  assert.match(text, /if: github\.ref == 'refs\/heads\/develop'/);
+  assert.match(text, /\n    if: >-\n      github\.ref == 'refs\/heads\/develop' &&\n/);
   assert.equal((text.match(/environment: trusted-admission/g) ?? []).length, 1);
   for (const action of [...text.matchAll(/^\s+- uses: (\S+)$/gm)].map(match => match[1])) {
     assert.match(action ?? '', /^actions\/(?:checkout|setup-node)@[0-9a-f]{40}$/);
@@ -795,7 +802,7 @@ void test('F04 remainder: a successful protected run binds pending even if every
   const { gh } = controllerGh({ pull: { number: 7, head: candidate } });
   const run = controllerRun(candidate, { id: 801, run_attempt: 2 });
   const wf = readFileSync(new URL('../../.github/workflows/trusted-admission-controller.yml', import.meta.url), 'utf8');
-  assert.match(wf, /^run-name: admission-request\/\$\{\{ github.event.pull_request.number \}\}\/\$\{\{ github.event.pull_request.head.sha \}\}$/m);
+  assert.match(wf, /^run-name: admission-request\/\$\{\{ github.event.pull_request.number \|\| inputs.pull_request \}\}\/\$\{\{ github.event.pull_request.head.sha \|\| inputs.candidate_sha \}\}$/m);
   const { ctx, checks } = setup();
   await pub(ctx, receipt(false));
   const pending = await controllerSubject(gh, policySha, run);
@@ -805,6 +812,23 @@ void test('F04 remainder: a successful protected run binds pending even if every
   assert.deepEqual(decisionOf(checks.canonical()[0]).request, { runId: 801, attempt: 2 });
   await assert.rejects(controllerSubject(gh, policySha, { ...run, display_title: 'legacy title' }), /offline/);
   await assert.rejects(controllerSubject(gh, policySha, { ...run, event: 'pull_request' }), /producer/);
+  const master = { ...run, event: 'workflow_dispatch', head_branch: 'develop' };
+  await assert.rejects(controllerSubject(gh, policySha, master), /offline/);
+  await assert.rejects(controllerSubject(gh, policySha, { ...master, head_branch: 'master' }), /producer/);
+});
+
+void test('S4 a moved target tip lowers the same check even when the policy digest is unchanged', async () => {
+  const { ctx, checks } = setup();
+  const verified = receipt(false);
+  await pub(ctx, verified);
+  const original = checks.canonical()[0];
+  assert.ok(original);
+  assert.equal(original.conclusion, 'success');
+  assert.equal(await sweep(ctx, verified.binding.policyDigest, 'f'.repeat(40)), 'lowered');
+  const lowered = checks.canonical()[0];
+  assert.equal(lowered?.id, original.id);
+  assert.equal(lowered?.conclusion, 'failure');
+  assert.equal(decisionOf(lowered).reason, 'protected target tip moved');
 });
 
 void test('TA-NEW-01 controllerSubject never reads the controller at the candidate-controlled ref', async () => {
@@ -815,7 +839,7 @@ void test('TA-NEW-01 controllerSubject never reads the controller at the candida
     controllerGh({ pull: { number: 103, head }, candidateRef: head, manifest, repositoryId: realController.repository.id });
   const titled = gh();
   assert.deepEqual(await controllerSubject(titled.gh, revision, realController),
-    { candidateSha: head, pullRequest: 103, request: { runId: 45012305782, attempt: 1 } });
+    { target: 'develop', candidateSha: head, pullRequest: 103, request: { runId: 45012305782, attempt: 1 } });
   assert.deepEqual(titled.calls, ['pulls/103']);
   // Without a run-name, the manifest's own policy SHA is the only ref read.
   const untitled = { ...realController, display_title: 'Trusted admission controller' };
@@ -823,7 +847,7 @@ void test('TA-NEW-01 controllerSubject never reads the controller at the candida
     policySha: revision, baseSha: revision, repositoryId: realController.repository.id }) };
   const legacy = gh(manifest);
   assert.deepEqual(await controllerSubject(legacy.gh, revision, untitled),
-    { candidateSha: head, pullRequest: 103, request: { runId: 45012305782, attempt: 1 } });
+    { target: 'develop', candidateSha: head, pullRequest: 103, request: { runId: 45012305782, attempt: 1 } });
   assert.ok(!legacy.calls.some(path => path.includes(`ref=${head}`)), legacy.calls.join(' '));
   // PRA-F-02: the controller file is not read at all; GitHub runs the default branch's YAML.
   assert.ok(!legacy.calls.some(path => path.startsWith('contents/')), legacy.calls.join(' '));
@@ -866,8 +890,9 @@ void test('TA-NEW-01 controllerSubject denies foreign, moved or unbound controll
 // holding the single develop writer until the job deadline; a transient read error is still retried.
 // The fake setTimeout logs every retry pause (>= 1 s), fires it at once, and aborts with exit 97 after
 // five, so a retried permanent deny fails fast instead of looping until the deadline.
+type SweepCase = { eventName: string; event: unknown; seed: unknown[]; master: string; open: Record<string, unknown[]> };
 function publisherRun(t: import('node:test').TestContext, pulls: Array<{ status: number; body?: unknown }>,
-  run: Record<string, unknown> = {}) {
+  run: Record<string, unknown> = {}, sweepCase?: SweepCase) {
   const dir = mkdtempSync(join(tmpdir(), 'admission-publisher-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const repo = join(dir, 'repo');
@@ -888,11 +913,13 @@ function publisherRun(t: import('node:test').TestContext, pulls: Array<{ status:
   const calls = join(dir, 'calls.log');
   const preload = join(dir, 'fake-api.mjs');
   writeFileSync(preload, String.raw`
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, writeFileSync } from 'node:fs';
+const master = ${JSON.stringify(sweepCase?.master ?? null)}, open = ${JSON.stringify(sweepCase?.open ?? {})};
 const log = line => appendFileSync(${JSON.stringify(calls)}, line + '\n');
 const api = 'https://api.github.com', repoPath = '/repos/${repository}', repoApi = api + repoPath, repositoryId = ${repositoryId}, appId = ${appId};
 const pulls = ${JSON.stringify(pulls)}; let pullReads = 0;
-const runs = []; let next = 5000;
+const runs = ${JSON.stringify(sweepCase?.seed ?? [])}; let next = 5000;
+process.on('exit', () => writeFileSync(${JSON.stringify(join(dir, 'runs.json'))}, JSON.stringify(runs)));
 const json = (body, status = 200) => Response.json(body ?? { message: 'fake' }, { status });
 const stored = run => structuredClone(run);
 const realSetTimeout = globalThis.setTimeout; let pauses = 0;
@@ -911,6 +938,8 @@ globalThis.fetch = async (input, init = {}) => {
     permissions: { checks: 'write' }, repositories: [{ id: repositoryId }] });
   if (method === 'GET' && path === repoApi) return json({ id: repositoryId, default_branch: 'develop' });
   if (method === 'GET' && path === repoApi + '/branches/develop') return json({ protected: true, commit: { sha: '${revision}' } });
+  if (method === 'GET' && master && path === repoApi + '/branches/master') return json({ protected: true, commit: { sha: master } });
+  if (method === 'GET' && path === repoApi + '/pulls') { log('LIST pulls base=' + url.searchParams.get('base')); return json(open[url.searchParams.get('base')] ?? []); }
   if (method === 'GET' && path === repoApi + '/pulls/103') { const r = pulls[Math.min(pullReads++, pulls.length - 1)]; return json(r.body, r.status); }
   const listed = /^\/commits\/([0-9a-f]{40})\/check-runs$/.exec(url.pathname.slice(repoPath.length));
   if (method === 'GET' && listed) {
@@ -935,20 +964,21 @@ globalThis.fetch = async (input, init = {}) => {
 };
 `);
   const eventFile = join(dir, 'event.json');
-  writeFileSync(eventFile, JSON.stringify({ action: 'completed', workflow_run: { ...realController, ...run } }));
+  writeFileSync(eventFile, JSON.stringify(sweepCase?.event ?? { action: 'completed', workflow_run: { ...realController, ...run } }));
   const result = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), '--import', preload,
     new URL('../../tools/trusted-admission/publish.ts', import.meta.url).pathname], {
     cwd: repo, encoding: 'utf8', timeout: 60_000, env: {
       ...env, GH_TOKEN: 'offline-fixture', GITHUB_REPOSITORY: repository, GITHUB_REPOSITORY_ID: String(repositoryId),
       GITHUB_API_URL: 'https://api.github.com', GITHUB_WORKFLOW_SHA: revision, GITHUB_REF: 'refs/heads/develop',
       GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/trusted-admission-publish.yml@refs/heads/develop`,
-      GITHUB_EVENT_NAME: 'workflow_run', GITHUB_EVENT_PATH: eventFile, GITHUB_RUN_ID: '900', GITHUB_RUN_ATTEMPT: '1',
+      GITHUB_EVENT_NAME: sweepCase?.eventName ?? 'workflow_run', GITHUB_EVENT_PATH: eventFile, GITHUB_RUN_ID: '900', GITHUB_RUN_ATTEMPT: '1',
       ADMISSION_APP_PRIVATE_KEY: key, ADMISSION_APP_ID: String(appId),
     },
   });
   const log = existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n') : [];
+  const finalRuns = join(dir, 'runs.json');
   return {
-    result, log,
+    result, log, runs: (existsSync(finalRuns) ? JSON.parse(readFileSync(finalRuns, 'utf8')) : []) as CheckRun[],
     pauses: log.filter(line => line.startsWith('PAUSE ')).length,
     pullReads: log.filter(line => line === `GET https://api.github.com/repos/${repository}/pulls/103`).length,
     checkWrites: log.filter(line => /^(POST|PATCH) https:\/\/api\.github\.com\/repos\/[^/]+\/[^/]+\/check-runs/.test(line)).length,
@@ -1212,4 +1242,77 @@ void test('F09 acknowledged POST: cleanup reads the accepted ID even while LIST 
   checks.failReadBack = 1;
   await assert.rejects(pub(ctx, receipt(false)), /read-back timed out/);
   assert.deepEqual(checks.canonical().map(run => run.conclusion), ['failure']);
+});
+
+// TAS4-F-02: master has no workflow of its own, so its tip is watched from protected develop: a PR
+// merged into master (pull_request_target closed) and a daily schedule both sweep the open master PRs.
+void test('TAS4-F-02 only a develop push, the schedule or a PR merged into master selects sweep targets', () => {
+  const closed = (merged: boolean, patch: Record<string, unknown> = {}) => ({ action: 'closed', repository: { id: 819 },
+    pull_request: { merged, base: { ref: 'master' }, head: { sha: candidate } }, ...patch });
+  assert.deepEqual(publisher.sweepTargets('pull_request_target', closed(true), 819), ['master']);
+  assert.deepEqual(publisher.sweepTargets('pull_request_target', closed(false), 819), []);
+  assert.deepEqual(publisher.sweepTargets('schedule', { schedule: '17 19 * * *' }, 819), ['develop', 'master']);
+  assert.deepEqual(publisher.sweepTargets('push', {}, 819), ['develop', 'master']);
+  assert.equal(publisher.sweepTargets('workflow_run', {}, 819), null);
+  assert.equal(publisher.sweepTargets('workflow_dispatch', {}, 819), null);
+  assert.throws(() => publisher.sweepTargets('pull_request_target', closed(true, { action: 'opened' }), 819));
+  assert.throws(() => publisher.sweepTargets('pull_request_target', closed(true, { repository: { id: 1 } }), 819));
+  assert.throws(() => publisher.sweepTargets('pull_request_target',
+    { ...closed(true), pull_request: { merged: true, base: { ref: 'develop' } } }, 819));
+  assert.throws(() => publisher.sweepTargets('pull_request_target',
+    { ...closed(true), pull_request: { merged: 'true', base: { ref: 'master' } } }, 819));
+});
+
+void test('TAS4-F-02 the publisher CLI lowers a master success after a merged PR or the schedule, not after an unmerged close', async t => {
+  // A real canonical success for an open master PR, admitted when master was at `admittedBase`.
+  const admittedBase = 'b'.repeat(40);
+  const movedTip = 'f'.repeat(40);
+  const name = canonicalName('master');
+  const { ctx, checks } = setup();
+  const repositoryId = realController.repository.id;
+  const masterCtx: Ctx = { ...ctx, subject: { repositoryId, target: 'master', candidateSha: candidate } };
+  const verified = receipt(false, { target: 'master', baseSha: admittedBase });
+  await pub(masterCtx, { ...verified, binding: { ...verified.binding, repositoryId } });
+  const seed: CheckRun[] = checks.runs.map(run => checkRunSchema.parse(run));
+  const admitted = seed.filter(run => run.name === name);
+  assert.equal(admitted.length, 1);
+  assert.equal(admitted[0]?.conclusion, 'success');
+  const open = { master: [{ number: 7, head: { sha: candidate } }], develop: [] };
+  const closed = (merged: boolean) => ({ action: 'closed', repository: { id: repositoryId },
+    pull_request: { number: 9, merged, base: { ref: 'master' }, head: { sha: 'e'.repeat(40) } } });
+  const canonical = (runs: CheckRun[]) => runs.filter(run => run.name === name && run.external_id === 'canonical');
+  const sweeps = (log: string[]) => log.filter(line => line.startsWith('LIST pulls '));
+
+  const merged = publisherRun(t, [], {}, { eventName: 'pull_request_target', event: closed(true), seed, master: movedTip, open });
+  const why = `${merged.log.join(' | ')} | ${merged.result.stderr}`;
+  assert.equal(merged.result.status, 0, why);
+  assert.deepEqual(sweeps(merged.log), ['LIST pulls base=master'], why);
+  assert.equal(canonical(merged.runs).length, 1, why);
+  assert.equal(canonical(merged.runs)[0]?.id, admitted[0]?.id, why);
+  assert.equal(canonical(merged.runs)[0]?.conclusion, 'failure', why);
+  assert.equal(decisionOf(canonical(merged.runs)[0]).reason, 'protected target tip moved', why);
+
+  // The tip did not move: the same merged event keeps the admitted success.
+  const same = publisherRun(t, [], {}, { eventName: 'pull_request_target', event: closed(true), seed, master: admittedBase, open });
+  assert.equal(same.result.status, 0, `${same.log.join(' | ')} | ${same.result.stderr}`);
+  assert.notEqual(decisionOf(canonical(same.runs)[0]).reason, 'protected target tip moved');
+
+  const unmerged = publisherRun(t, [], {}, { eventName: 'pull_request_target', event: closed(false), seed, master: movedTip, open });
+  assert.equal(unmerged.result.status, 0, `${unmerged.log.join(' | ')} | ${unmerged.result.stderr}`);
+  assert.deepEqual(sweeps(unmerged.log), []);
+  assert.equal(unmerged.checkWrites, 0);
+  assert.deepEqual(canonical(unmerged.runs), admitted);
+  assert.match(unmerged.result.stdout, /^pull request closed without a merge; no target tip moved:/m);
+
+  const scheduled = publisherRun(t, [], {}, { eventName: 'schedule', event: { schedule: '17 19 * * *' }, seed, master: movedTip, open });
+  assert.equal(scheduled.result.status, 0, `${scheduled.log.join(' | ')} | ${scheduled.result.stderr}`);
+  assert.deepEqual(sweeps(scheduled.log), ['LIST pulls base=develop', 'LIST pulls base=master']);
+  assert.equal(canonical(scheduled.runs)[0]?.conclusion, 'failure');
+  assert.equal(decisionOf(canonical(scheduled.runs)[0]).reason, 'protected target tip moved');
+
+  // A CI completion no longer reaches the writer: the job-level filter drops it, and the CLI refuses it.
+  const ci = publisherRun(t, [], { path: '.github/workflows/ci.yml', event: 'push', head_branch: 'master' });
+  assert.equal(ci.result.status, 1);
+  assert.equal(ci.checkWrites, 0);
+  assert.match(ci.result.stderr, /Unsupported workflow_run producer/);
 });

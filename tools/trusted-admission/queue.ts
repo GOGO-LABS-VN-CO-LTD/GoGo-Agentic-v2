@@ -61,7 +61,7 @@ function sameSubject(a: Subject, b: Subject) {
 }
 
 /** Read the ops log of the pinned App, in creation order. Anything malformed or mis-bound throws. */
-export async function readOps(ctx: QueueCtx): Promise<Op[]> {
+export async function readOps(ctx: Pick<QueueCtx, 'checks' | 'policy' | 'subject'>): Promise<Op[]> {
   const name = opsName(ctx.subject.target);
   const runs = (await ctx.checks.list(ctx.subject.candidateSha, name))
     .filter(run => run.app?.id === ctx.policy.appId && run.name === name).sort((a, b) => a.id - b.id);

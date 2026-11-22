@@ -1,0 +1,86 @@
+name: Trusted admission S4 shadow evidence
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: Evidence to collect from GitHub
+        type: choice
+        options: [scope, receipt, aggregate-only, timeout, app]
+        required: true
+      fixture:
+        description: Expected PR diff for scope, receipt, aggregate-only or app
+        type: choice
+        options: [adr, readme, mixed, runtime-rename, policy-edit]
+      pull_request:
+        description: Open fixture PR number
+        type: string
+      candidate_sha:
+        description: Exact fixture PR head SHA
+        type: string
+      branch:
+        description: Fixture PR target
+        type: choice
+        options: [develop, master]
+      evidence_run:
+        description: Executor run ID for receipt, or legacy CI run ID for aggregate-only
+        type: string
+      incomplete_run:
+        description: Protected executor run of the same PR and SHA with a failed host gate for aggregate-only
+        type: string
+      control_run:
+        description: Protected executor run with every gate of the protected roster for aggregate-only
+        type: string
+      app_ready:
+        description: Owner has completed the canary and S3 checkpoint
+        type: boolean
+        default: false
+      app_expected:
+        description: Expected canonical App state
+        type: choice
+        options: [success, failure, newest-failed]
+      prior_run:
+        description: Prior S4 App snapshot run ID for an in-place update or retirement
+        type: string
+
+permissions: {}
+jobs:
+  timeout-canary:
+    name: S4 timeout canary
+    if: github.ref == 'refs/heads/develop' && inputs.scenario == 'timeout'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - name: Wait longer than the job timeout
+        run: sleep 180
+      - name: Completion marker
+        run: echo completed
+  observe:
+    if: always() && github.ref == 'refs/heads/develop'
+    needs: timeout-canary
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.22.2
+      - name: Read protected workflow and check evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node tools/trusted-admission/e2e.ts "$RUNNER_TEMP/admission-e2e"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: admission-e2e-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/admission-e2e/manifest.json
+          if-no-files-found: error
+          retention-days: 7

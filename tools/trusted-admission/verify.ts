@@ -1,4 +1,4 @@
-import { contextSchema, evidenceSchema, hash, requestManifestSchema, resultManifestSchema,
+import { contextSchema, controllerEvent, evidenceSchema, hash, requestManifestSchema, resultManifestSchema,
   rosterDigest, selectRoster } from './contract.ts';
 import type { Context, Evidence, ResultManifest } from './contract.ts';
 
@@ -74,7 +74,7 @@ export function verifyReceipt(trustedContext: unknown, collectedEvidence: unknow
       context.controller.workflow.path === context.executor.workflow.path) {
     throw new Error('Controller and executor must be distinct producers');
   }
-  verifyRun(context.controller, evidence.controller, binding.repositoryId, 'pull_request_target');
+  verifyRun(context.controller, evidence.controller, binding.repositoryId, controllerEvent(binding.target));
   verifyRun(context.executor, evidence.executor, binding.repositoryId, 'workflow_run');
 
   const request = requestManifestSchema.parse(artifactContent(evidence.request, context.controller));

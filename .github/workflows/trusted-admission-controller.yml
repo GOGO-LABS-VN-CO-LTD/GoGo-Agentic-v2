@@ -1,9 +1,20 @@
 name: Trusted admission request
-run-name: admission-request/${{ github.event.pull_request.number }}/${{ github.event.pull_request.head.sha }}
+run-name: admission-request/${{ github.event.pull_request.number || inputs.pull_request }}/${{ github.event.pull_request.head.sha || inputs.candidate_sha }}
 on:
   pull_request_target:
     branches: [develop]
     types: [opened, reopened, synchronize, edited]
+  # The master rehearsal uses the protected develop controller, even if master has no workflow.
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: Open PR targeting master
+        required: true
+        type: string
+      candidate_sha:
+        description: Exact current head of the master PR
+        required: true
+        type: string
 permissions:
   contents: read
   pull-requests: read

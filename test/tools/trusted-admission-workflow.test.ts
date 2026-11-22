@@ -7,7 +7,10 @@ import { test } from 'node:test';
 import { bindJobs, executionSubject, gateStep, observedProducer, verifierJobs } from '../../tools/trusted-admission/control.ts';
 import { hash, policyPath, policySchema, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
 import type { RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
+import { legacyGateEvidence, requireCurrentDecisionRequest, requireLegacyPullRequest } from '../../tools/trusted-admission/e2e.ts';
 import { guestResult, requireGuestImage } from '../../tools/trusted-admission/gate.ts';
+import * as e2e from '../../tools/trusted-admission/e2e.ts';
+import { fixtures } from '../../tools/trusted-admission/e2e-fixtures.ts';
 import type { GitHub, Job, Run } from '../../tools/trusted-admission/github.ts';
 
 const workflowText = (file: string) => readFileSync(
@@ -218,6 +221,7 @@ void test('TA-NEW-01b prepare admits a PR whose payload base.sha predates the pr
       ...env, PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`, GH_TOKEN: 'offline-fixture',
       GITHUB_REPOSITORY: repository, GITHUB_REPOSITORY_ID: String(repositoryId), GITHUB_API_URL: 'https://api.github.com',
       GITHUB_WORKFLOW_SHA: revision, GITHUB_REF: 'refs/heads/develop', GITHUB_EVENT_PATH: eventFile,
+      GITHUB_EVENT_NAME: 'pull_request_target',
       GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/trusted-admission-controller.yml@refs/heads/develop`,
       GITHUB_RUN_ID: String(realController.id), GITHUB_RUN_ATTEMPT: '1',
     },
@@ -299,7 +303,7 @@ void test('S2 controller and observer have only trusted checkout and fixed entry
   for (const [text, command] of [[controller, 'prepare'], [observer, 'observe']] as const) {
     assert.deepEqual(text.match(/^ +ref:.*$/gm), ['          ref: ${{ github.workflow_sha }}']);
     // Only this top-level display field may reference the candidate. Checkout and steps stay protected.
-    const workflow = text.replace(/^run-name: admission-request\/\$\{\{ github.event.pull_request.number \}\}\/\$\{\{ github.event.pull_request.head.sha \}\}\n/m, '');
+    const workflow = text.replace(/^run-name: admission-request\/[^\n]*\n/m, '');
     assert.doesNotMatch(workflow, /pull_request\.head|refs\/pull|head_sha|persist-credentials: true|:\s+write\b/);
     assert.deepEqual(text.match(/^        run: \|\n(?:^ {10}.+\n)+/gm), [
       '        run: |\n          npm ci --ignore-scripts --no-audit --no-fund\n' +
@@ -307,6 +311,75 @@ void test('S2 controller and observer have only trusted checkout and fixed entry
     ]);
     assert.equal([...text.matchAll(/^\s+run:/gm)].length, 1);
   }
+});
+
+void test('S4 evidence workflow uses a read-only job token and a bounded, isolated timeout canary', () => {
+  const workflow = workflowText('e2e');
+  assert.match(workflow, /\n  workflow_dispatch:/);
+  assert.match(workflow, /timeout-canary:\n    name: S4 timeout canary[\s\S]*?timeout-minutes: 1\n/);
+  assert.match(workflow, /name: Completion marker/);
+  assert.match(workflow, /node tools\/trusted-admission\/e2e\.ts/);
+  assert.match(workflow, /app_ready:[\s\S]*?default: false/);
+  assert.match(workflow, /incomplete_run:[\s\S]*?control_run:/);
+  // The roster size lives in the protected policy.json only.
+  assert.doesNotMatch(workflow, /\b(?:five|six|[0-9]+)[ -]shards?\b/i);
+  assert.match(workflow, /options: \[adr, readme, mixed, runtime-rename, policy-edit\]/);
+  assert.doesNotMatch(workflow, /secrets\.|environment:|:\s+write\b|pull_request\.head/);
+  assert.deepEqual(workflow.match(/^ +ref:.*$/gm), ['          ref: ${{ github.workflow_sha }}']);
+});
+
+void test('S4 aggregate evidence binds PR, target, base and every expected legacy gate', () => {
+  const binding: RequestManifest['binding'] = {
+    repositoryId: 819, pullRequest: 82, target: 'master', baseSha: 'c'.repeat(40), mergeBaseSha: 'd'.repeat(40),
+    candidateSha: 'e'.repeat(40), policySha: sha, policyVersion: 1, policyDigest: hash('policy'),
+    targetDigest: hash('policy'), proposedDigest: hash('policy'), policyChanged: false, scope: 'full',
+    rosterDigest: hash('roster'),
+  };
+  const legacy = { ...run, event: 'pull_request', head_sha: binding.candidateSha, pull_requests: [{
+    number: binding.pullRequest, head: { ref: 'fixture', sha: binding.candidateSha },
+    base: { ref: binding.target, sha: binding.baseSha },
+  }] };
+  assert.doesNotThrow(() => requireLegacyPullRequest(legacy, binding));
+  assert.throws(() => requireLegacyPullRequest({ ...legacy, pull_requests: [{ ...legacy.pull_requests[0]!,
+    base: { ref: 'develop', sha: binding.baseSha } }] }, binding));
+
+  const slots = policy.roster.map(gate => gate.slot);
+  const jobs = slots.map((name, index) => ({ ...job(200 + index, 300 + index), name }));
+  assert.equal(legacyGateEvidence(jobs, slots, slots).length, slots.length);
+  assert.throws(() => legacyGateEvidence(jobs.slice(1), slots, slots), /v2/);
+  assert.throws(() => legacyGateEvidence(jobs, ['v2'], slots), /integration-postgres/);
+  assert.throws(() => legacyGateEvidence(jobs, ['not-a-gate'], slots), /protected roster/);
+});
+
+void test('S4 success rejects a journal request newer than the canonical decision request', () => {
+  assert.doesNotThrow(() => requireCurrentDecisionRequest({ runId: 8, attempt: 1 },
+    { request: { runId: 8, attempt: 1 } }));
+  assert.throws(() => requireCurrentDecisionRequest({ runId: 9, attempt: 1 },
+    { request: { runId: 8, attempt: 1 } }), /older admission request/);
+});
+
+void test('S4 App evidence reports NOT RUN before the canary and S3 checkpoint', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'admission-e2e-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const event = join(dir, 'event.json');
+  const summary = join(dir, 'summary.md');
+  const output = join(dir, 'result');
+  writeFileSync(event, JSON.stringify({ inputs: { scenario: 'app', app_ready: 'false' } }));
+  const revision = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const run = spawnSync(process.execPath, ['tools/trusted-admission/e2e.ts', output], {
+    encoding: 'utf8', timeout: 5_000,
+    env: {
+      PATH: process.env.PATH, GH_TOKEN: 'unit-only', GITHUB_API_URL: 'https://api.github.com',
+      GITHUB_REPOSITORY: 'example/fixture', GITHUB_REPOSITORY_ID: '1',
+      GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_EVENT_PATH: event, GITHUB_STEP_SUMMARY: summary,
+      GITHUB_WORKFLOW_REF: 'example/fixture/.github/workflows/trusted-admission-e2e.yml@refs/heads/develop',
+      GITHUB_REF: 'refs/heads/develop', GITHUB_WORKFLOW_SHA: revision, GITHUB_RUN_ID: '1', GITHUB_RUN_ATTEMPT: '1',
+    },
+  });
+  assert.ifError(run.error);
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(readFileSync(join(output, 'manifest.json'), 'utf8'), /"status": "NOT RUN"/);
+  assert.match(readFileSync(summary, 'utf8'), /S4 app: NOT RUN/);
 });
 
 void test('S2 requires a complete guest image pin before enabling suites', () => {
@@ -363,4 +436,205 @@ void test('GOGO-82 T2 executor enables KVM in its own step before the host gate 
     'fi',
   ]);
   assert.match(step, /^ {10}ADMISSION_SLOT: \$\{\{ matrix\.slot \}\}$/m);
+});
+
+void test('TAS4-F-01 the E2E roster is the protected policy.json roster: every shard is required, none is listed twice', t => {
+  const file = new URL('../../tools/trusted-admission/policy.json', import.meta.url);
+  const all = (JSON.parse(readFileSync(file, 'utf8')) as { roster: { slot: string }[] }).roster.map(gate => gate.slot);
+  const jobs = all.map((name, index) => ({ ...job(200 + index, 300 + index), name }));
+  // A legacy run that lacks any one gate of the protected roster is not full evidence.
+  for (const missing of all) {
+    assert.throws(() => e2e.legacyGateEvidence(jobs.filter(entry => entry.name !== missing), all, all), new RegExp(missing));
+  }
+  assert.deepEqual(e2e.expectedSlots(policy, fixtures.mixed), all);
+  assert.deepEqual(e2e.expectedSlots(policy, fixtures['policy-edit']), all);
+  assert.deepEqual(e2e.expectedSlots(policy, fixtures.readme), all.slice(0, 1));
+  assert.deepEqual(e2e.expectedSlots(policy, fixtures.adr), []);
+  // The expectation follows the protected file: a policy without its last shard expects one gate less.
+  const dir = mkdtempSync(join(tmpdir(), 'admission-roster-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const trimmed = join(dir, 'policy.json');
+  writeFileSync(trimmed, JSON.stringify({ ...policy, roster: policy.roster.slice(0, -1) }));
+  assert.deepEqual(e2e.expectedSlots(e2e.protectedPolicy(trimmed), fixtures.mixed), all.slice(0, -1));
+  assert.deepEqual(e2e.expectedSlots(e2e.protectedPolicy(file.pathname), fixtures.mixed), all);
+  assert.equal(Object.values(fixtures).some(fixture => 'slots' in fixture), false);
+});
+
+void test('TAS4-F-03 the proof-negative executor is bound to the fixture PR and SHA and must lack a gate proof', async () => {
+  const revision = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const repositoryId = realController.repository.id;
+  const executorRun: Run = { ...realExecutor, head_sha: revision, conclusion: 'failure' };
+  const digest = hash('policy');
+  const manifestFor = (scope: 'none' | 'full'): RequestManifest => {
+    const roster = scope === 'full' ? policy.roster : [];
+    return { schemaVersion, roster, controller: { runId: realController.id, attempt: realController.run_attempt }, nonce: hash('nonce'),
+      binding: { target: 'develop', repositoryId, pullRequest: 103, scope, rosterDigest: rosterDigest(roster),
+        baseSha: revision, mergeBaseSha: 'f'.repeat(40), candidateSha: realController.head_sha, policySha: revision, policyVersion: 1,
+        policyDigest: digest, targetDigest: digest, proposedDigest: digest, policyChanged: false } };
+  };
+  type Suite = { slot: string; ok: boolean; record?: Record<string, unknown> | null };
+  const suite = (index: number, { slot, ok }: Suite): Job => ({
+    id: 500 + index, run_id: executorRun.id, run_attempt: 1, head_sha: revision, name: `Admission / ${slot}`,
+    check_run_url: `${api}/check-runs/${700 + index}`, status: 'completed', conclusion: ok ? 'success' : 'failure',
+    steps: [{ number: gateStep, status: 'completed', conclusion: ok ? 'success' : 'failure' }],
+  });
+  const negative = (manifest: RequestManifest, suites: Suite[], fixtureBinding = manifest.binding, executor: Partial<Run> = {}) => {
+    const requestText = JSON.stringify(manifest);
+    const controllerArtifact = { runId: realController.id, attempt: 1, artifactId: 9, contentDigest: hash(requestText) };
+    const records = new Map<string, string>(suites.flatMap((entry, index) => !entry.ok || entry.record === null ? [] : [[
+      `admission-job-1-${entry.slot}`, JSON.stringify({ executor: { runId: executorRun.id, attempt: 1 }, requestArtifact: controllerArtifact,
+        nonce: manifest.nonce, checkRunId: 700 + index, slot: entry.slot, measuredSha: null, observation: null, ...entry.record }),
+    ] as const]));
+    const registered: Record<string, number> = {
+      'actions/workflows/trusted-admission-controller.yml': realController.workflow_id,
+      'actions/workflows/trusted-admission-executor.yml': realExecutor.workflow_id,
+    };
+    const gh = Object.assign(Object.create(null) as GitHub, {
+      context: { id: repositoryId, api: 'https://api.github.com', repository: 'example/repository' },
+      json: (path: string) => registered[path] ?
+        Promise.resolve({ id: registered[path], path: path.replace('actions/workflows/', '.github/workflows/'), state: 'active' }) :
+        Promise.reject(new Error(`unexpected metadata read ${path}`)),
+      run: (id: number) => Promise.resolve(id === executorRun.id ? { ...executorRun, ...executor } :
+        id === realController.id ? realController : Promise.reject(new Error('unknown run'))),
+      jobs: () => Promise.resolve([{ ...suite(90, { slot: 'x', ok: true }), name: 'plan' }, ...suites.map((entry, index) => suite(index, entry))]),
+      artifact: (run: Run, name: string) => {
+        const text = run.id === realController.id && name === 'admission-request-1' ? requestText :
+          run.id === executorRun.id ? records.get(name) : undefined;
+        return text === undefined ? Promise.reject(new Error('Missing, ambiguous or foreign run artifact')) :
+          Promise.resolve({ artifact: run.id === realController.id ? controllerArtifact :
+            { runId: run.id, attempt: 1, artifactId: 8, contentDigest: hash(text) }, text });
+      },
+    });
+    return e2e.proofNegative(gh, revision, executorRun.id, fixtureBinding);
+  };
+  const full = manifestFor('full');
+  const slots = policy.roster.map(gate => gate.slot);
+  const allBut = (failed: string): Suite[] => slots.map(slot => ({ slot, ok: slot !== failed }));
+
+  // One host gate failed: it uploaded no record and `collect` never wrote a receipt.
+  const missing = await negative(full, allBut(slots[0]!));
+  assert.equal(missing.fault, 'Missing successful host gate');
+  assert.deepEqual([missing.pullRequest, missing.candidateSha, missing.conclusion], [103, realController.head_sha, 'failure']);
+  assert.deepEqual(missing.request, full.controller);
+  // A green gate whose record belongs to another job of the attempt.
+  const foreign = await negative(full, slots.map(slot => ({ slot, ok: true, record: slot === slots[0] ? { checkRunId: 799 } : {} })).reverse());
+  assert.equal(foreign.fault, 'Executor gate artifact binding mismatch');
+
+  // The same failed executor is no evidence for another PR, head or base.
+  for (const patch of [{ pullRequest: 104 }, { candidateSha: 'c'.repeat(40) }, { baseSha: 'd'.repeat(40) }]) {
+    await assert.rejects(negative(full, allBut(slots[0]!), { ...full.binding, ...patch }), /another PR, SHA, base or policy/);
+  }
+  // "Executor is not successful" alone proves nothing: no gate ran, so no record names the request.
+  await assert.rejects(negative(full, slots.map(slot => ({ slot, ok: false }))), /No executor gate record binds this attempt/);
+  await assert.rejects(negative(full, []), /No executor gate record binds this attempt/);
+  // A record that names another request cannot stand in for the subject.
+  await assert.rejects(negative(full, allBut(slots[0]!).map(entry => ({ ...entry, record: { nonce: hash('other') } }))),
+    /Executor gate artifact binding mismatch/);
+  // Another fault of a green gate (here a record that measured no PR head) is not the missing-gate class.
+  await assert.rejects(negative(full, slots.map(slot => ({ slot, ok: true }))), /must lack a host gate or a bound gate record/);
+  // An attempt whose gates are all proven is a positive, whatever its conclusion says.
+  const none = manifestFor('none');
+  await assert.rejects(negative(none, [{ slot: 'none', ok: true }]), /not a negative/);
+  // Not the protected executor at the protected revision.
+  await assert.rejects(negative(full, allBut(slots[0]!), full.binding, { head_branch: 'feature/x' }), /producer identity/);
+  await assert.rejects(negative(full, allBut(slots[0]!), full.binding, { run_attempt: 2 }), /fresh controller request/);
+});
+
+// Evaluates a job-level `if` the way GitHub does for the grammar used here: context paths (a missing
+// one is null), string and boolean literals, == and !=, &&, ||, parentheses and startsWith (case-insensitive).
+function jobCondition(text: string, jobName: string) {
+  const folded = new RegExp(`\\n  ${jobName}:\\n(?:    #.*\\n)*    if: >-\\n((?:      .+\\n)+)`).exec(text)?.[1];
+  const expression = folded ?? new RegExp(`\\n  ${jobName}:\\n(?:    #.*\\n)*    if: (.+)\\n`).exec(text)?.[1] ?? '';
+  const tokens = expression.match(/'[^']*'|==|!=|&&|\|\||[(),]|[A-Za-z_][\w.]*/g) ?? [];
+  assert.equal(tokens.join(''), expression.replace(/\s+/g, ''), 'Unsupported token in the job condition');
+  assert.notEqual(tokens.length, 0);
+  return (github: Record<string, unknown>) => {
+    let at = 0;
+    const take = (expected?: string) => {
+      const token = tokens[at++];
+      assert.ok(token !== undefined && (expected === undefined || token === expected), `Unexpected token ${token}`);
+      return token;
+    };
+    const value = (): unknown => {
+      const token = take();
+      if (token === '(') {
+        const inner = any();
+        take(')');
+        return inner;
+      }
+      if (token.startsWith("'")) return token.slice(1, -1);
+      if (token === 'true' || token === 'false') return token === 'true';
+      if (token === 'startsWith') {
+        take('(');
+        const subject = any();
+        take(',');
+        const prefix = any();
+        take(')');
+        return typeof subject === 'string' && typeof prefix === 'string' && subject.toLowerCase().startsWith(prefix.toLowerCase());
+      }
+      assert.match(token, /^github\./);
+      return token.split('.').slice(1).reduce<unknown>((entry, key) => (entry as Record<string, unknown> | null)?.[key] ?? null, github);
+    };
+    const comparison = (): unknown => {
+      const left = value();
+      if (tokens[at] !== '==' && tokens[at] !== '!=') return left;
+      const equal = take() === '==';
+      return (left === value()) === equal;
+    };
+    const all = (): unknown => {
+      let result = comparison();
+      while (tokens[at] === '&&') {
+        take();
+        const right = comparison();
+        result = Boolean(result) && Boolean(right);
+      }
+      return result;
+    };
+    const any = (): unknown => {
+      let result = all();
+      while (tokens[at] === '||') {
+        take();
+        const right = all();
+        result = Boolean(result) || Boolean(right);
+      }
+      return result;
+    };
+    const result = any();
+    assert.equal(at, tokens.length);
+    return Boolean(result);
+  };
+}
+
+void test('TAS4-F-04 the publisher job starts only for its own producers, a merged master PR, push, schedule and dispatch', () => {
+  const starts = jobCondition(workflowText('publish'), 'publish');
+  const develop = 'refs/heads/develop';
+  const completed = (path: string) => ({ ref: develop, event_name: 'workflow_run', event: { workflow_run: { path } } });
+  const closed = (merged: unknown) => ({ ref: develop, event_name: 'pull_request_target', event: { pull_request: { merged } } });
+  const flows = '.github/workflows';
+  assert.equal(starts(completed(`${flows}/trusted-admission-controller.yml`)), true);
+  assert.equal(starts(completed(`${flows}/trusted-admission-executor.yml@refs/heads/develop`)), true);
+  for (const foreign of [`${flows}/ci.yml`, `${flows}/trusted-admission-observe.yml`, `${flows}/trusted-admission-e2e.yml`,
+    `x/${flows}/trusted-admission-executor.yml`, '']) {
+    assert.equal(starts(completed(foreign)), false, foreign);
+  }
+  assert.equal(starts({ ref: develop, event_name: 'workflow_run', event: {} }), false);
+  assert.equal(starts(closed(true)), true);
+  assert.equal(starts(closed(false)), false);
+  assert.equal(starts({ ref: develop, event_name: 'pull_request_target', event: {} }), false);
+  for (const event_name of ['push', 'schedule', 'workflow_dispatch']) {
+    assert.equal(starts({ ref: develop, event_name, event: {} }), true, event_name);
+    assert.equal(starts({ ref: 'refs/heads/master', event_name, event: {} }), false, event_name);
+  }
+  assert.equal(starts({ ...closed(true), ref: 'refs/heads/master' }), false);
+});
+
+void test('S4 a master request is a dispatch of the protected controller from the develop tip', () => {
+  const controller = { ...source, path: '.github/workflows/trusted-admission-controller.yml' };
+  const dispatch: Run = { ...run, path: controller.path, event: 'workflow_dispatch' };
+  assert.equal(observedProducer(dispatch, controller, 819, 'workflow_dispatch').event, 'workflow_dispatch');
+  for (const foreign of [{ head_branch: 'master' }, { head_branch: null }, { head_sha: 'e'.repeat(40) }, { event: 'pull_request_target' }]) {
+    assert.throws(() => observedProducer({ ...dispatch, ...foreign }, controller, 819, 'workflow_dispatch'), /producer identity/);
+  }
+  // No other event may claim a develop-tip binding by default.
+  assert.throws(() => observedProducer({ ...dispatch, event: 'push' }, controller, 819, 'push'), /producer identity/);
 });

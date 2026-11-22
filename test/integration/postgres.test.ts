@@ -1,3 +1,4 @@
+import type { PgContainer } from './pg-fixture.ts';
 import { LegacyContextCollectorFixture as ContextCollector, LegacyCommandsFixture as Commands, LegacyOwnerReviewFixture as OwnerReview, LegacyBrainQueriesFixture as BrainQueries, LegacyReasoningStoreFixture as ReasoningStore } from '../fixtures/legacy-ingress.ts';
 import { BrainQueries as PolicyBrainQueries } from '../../src/persistence/brain.ts';
 import { Commands as PolicyCommands } from '../../src/persistence/commands.ts';
@@ -12,7 +13,6 @@ import { fork } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -69,7 +69,7 @@ import { gogo, organization, personal, productB, planAuthority, planningMetadata
   effectAuthority } from '../contracts/fixtures.ts';
 import { testOutboxClaims } from './e02-claims.test.ts';
 import type { DispatchWorkerInput } from './fixtures/dispatch-worker.ts';
-import { assertPolicyDenial, resolveFixtureIdentity, seedFixtureIdentity, fixtureBroker, fixtureEffectsPolicy, storeEffectGrant, bootstrap, fixtureDeployment, fixturePolicyDigest, seedDeployment, CONTAINER_QUOTA, fixtureDispatchCheck, PGVECTOR_IMAGE, provision, storeGrant } from './pg-fixture.ts';
+import { assertPolicyDenial, resolveFixtureIdentity, seedFixtureIdentity, fixtureBroker, fixtureEffectsPolicy, storeEffectGrant, bootstrap, fixtureDeployment, fixturePolicyDigest, seedDeployment, startPostgres, fixtureDispatchCheck, provision, storeGrant } from './pg-fixture.ts';
 import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
 import { address, RecordingTelegram, replaySession } from '../fixtures/telegram-review.ts';
 
@@ -105,16 +105,6 @@ function pauseCallback<T>(run: (pause: () => Promise<void>) => Promise<T>) {
   return { pending, result, resume: resume.open };
 }
 
-interface PgContainer {
-  withDatabase(name: string): PgContainer;
-  withResourcesQuota(quota: { cpu: number; memory: number }): PgContainer;
-  start(): Promise<{ getConnectionUri(): string; stop(): Promise<unknown> }>;
-}
-
-function startPostgres(builder: PgContainer) {
-  return builder.withDatabase('test').withResourcesQuota(CONTAINER_QUOTA).start();
-}
-
 void test('PostgreSQL container builder receives 1 vCPU and 1 GiB', async () => {
   const quotas: { cpu: number; memory: number }[] = [];
   const builder: PgContainer = {
@@ -125,11 +115,6 @@ void test('PostgreSQL container builder receives 1 vCPU and 1 GiB', async () => 
   await startPostgres(builder);
   assert.deepEqual(quotas, [{ cpu: 1, memory: 1 }]);
 });
-
-function driver(value: unknown): value is { PostgreSqlContainer: new (image: string) => PgContainer } {
-  return typeof value === 'object' && value !== null && 'PostgreSqlContainer' in value
-    && typeof value.PostgreSqlContainer === 'function';
-}
 
 const principals = {
   company: { scope: organization, role: 'admin', actorId: 'company-admin', principalId: 'company-admin' },
@@ -324,9 +309,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   skip: optedIn ? false : 'Set V2_PG_IT=1 or run npm run test:it on the DEV Docker host',
   timeout: 420_000,
 }, async t => {
-  const packageExports: unknown = createRequire(import.meta.url)('@testcontainers/postgresql');
-  if (!driver(packageExports)) throw new Error('Testcontainers PostgreSQL driver unavailable');
-  const container = await startPostgres(new packageExports.PostgreSqlContainer(PGVECTOR_IMAGE));
+  const container = await startPostgres();
   const active = new Set<ConnectionPool>();
   async function close(pool: ConnectionPool) {
     await pool.end();

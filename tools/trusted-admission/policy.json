@@ -46,6 +46,14 @@
       "title": "G5 supervised stop",
       "minimum": 5,
       "requiredCase": "VerifiedStopUnder20ContendedRuns"
+    },
+    {
+      "slot": "integration-g5-workspace",
+      "kind": "tap",
+      "script": "test:g5-workspace:it",
+      "title": "G5 workspace ownership",
+      "minimum": 5,
+      "requiredCase": "FixRoundResumesSameSessionAndTree"
     }
   ]
 }

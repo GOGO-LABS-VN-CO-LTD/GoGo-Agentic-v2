@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import { genesis } from '../../src/persistence/journal.ts';
@@ -19,6 +20,27 @@ export function fixtureDispatchCheck(state: Snapshot): CheckWorkflowDispatch {
 export const PGVECTOR_IMAGE = 'pgvector/pgvector:0.8.1-pg17@sha256:3e8b3adfd27b5707128f60956f62a793c3c9326ea8cfaf0eab7adccb5d700b21';
 // Testcontainers takes memory in GiB.
 export const CONTAINER_QUOTA = { cpu: 1, memory: 1 } as const;
+
+export interface PgContainer {
+  withDatabase(name: string): PgContainer;
+  withResourcesQuota(quota: { cpu: number; memory: number }): PgContainer;
+  start(): Promise<{ getConnectionUri(): string; stop(): Promise<unknown> }>;
+}
+
+export function startPostgres(builder: PgContainer = postgresBuilder()) {
+  return builder.withDatabase('test').withResourcesQuota(CONTAINER_QUOTA).start();
+}
+
+function driver(value: unknown): value is { PostgreSqlContainer: new (image: string) => PgContainer } {
+  return typeof value === 'object' && value !== null && 'PostgreSqlContainer' in value
+    && typeof value.PostgreSqlContainer === 'function';
+}
+
+function postgresBuilder(): PgContainer {
+  const exports: unknown = createRequire(import.meta.url)('@testcontainers/postgresql');
+  if (!driver(exports)) throw new Error('Testcontainers PostgreSQL driver unavailable');
+  return new exports.PostgreSqlContainer(PGVECTOR_IMAGE);
+}
 
 const inspect = (pool: ConnectionPool, work: (sql: Sql) => Promise<unknown>) => withConnection(pool, work);
 

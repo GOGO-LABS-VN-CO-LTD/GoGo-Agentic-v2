@@ -918,6 +918,60 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await assert.rejects(broker.run(contexts.worker, control, sql => sql.query(write)), { code: '42501' });
     }
     await assert.rejects(new PostgresBrainAudit(broker, contexts.b).record(binding('foreign'), none, signal), { code: '42501' });
+
+    // A3S10-F-04: the body kind must equal the outcome; a missing or JSON-null kind is not an unreadable audit row.
+    for (const [label, body] of [['missing kind', {}], ['JSON null kind', { kind: null }]] as const) {
+      await assert.rejects(broker.run(contexts.worker, control, sql => sql.query(`INSERT INTO v2.brain_turn_records
+        (scope_id,goal_id,workflow_id,run_id,activity_id,attempt,participant_id,delivery_attempt_id,outcome,body)
+        VALUES ($1,$2,'goal-s10-f04','run-s10','f04',1,'builder:investigator','attempt-s10','none',$3)`,
+      [scopeKey(path.scope), path.goalId, body])), { code: '23514' }, label);
+    }
+
+    // A3S10-F-01: an INSERT blocked on a lock past the audit deadline must not commit once the lock is released.
+    const late = binding('late');
+    const keys = [scopeKey(path.scope), path.goalId, late.temporal.workflowId, late.temporal.runId, 'late', 1, late.participantId];
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let locked!: () => void;
+    const holding = new Promise<void>(resolve => { locked = resolve; });
+    const holder = broker.run(contexts.worker, control, async sql => {
+      await sql.query(`INSERT INTO v2.brain_turn_records
+        (scope_id,goal_id,workflow_id,run_id,activity_id,attempt,participant_id,delivery_attempt_id,outcome,body)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,'attempt-s10','none','{"kind":"none"}')`, keys);
+      locked();
+      await held;
+      throw new Error('holder_rollback');
+    });
+    const auditPool = pool('test', 'app', 1, 's10-late');
+    try {
+      await holding;
+      const runs: Promise<unknown>[] = [];
+      const auditBroker = fixtureBroker(auditPool, journal);
+      const tracked: Pick<ConnectionBroker, 'run'> = { run: (context, request, work) => {
+        const run = auditBroker.run(context, request, work);
+        runs.push(run.catch(() => undefined));
+        return run;
+      } };
+      const started = Date.now();
+      await assert.rejects(new PostgresBrainAudit(tracked, contexts.worker, 300).record(late, none, signal));
+      assert.ok(Date.now() - started < 2_000, 'the audit gives up at its deadline');
+      await delay(300);
+      release();
+      await assert.rejects(holder, /holder_rollback/);
+      // Wait for the audit transaction itself to finish (COMMIT or ROLLBACK), then read from a fresh pool.
+      await Promise.race([Promise.all(runs), delay(10_000).then(() => assert.fail('audit transaction did not settle'))]);
+      const fresh = pool('test', 'app', 1, 's10-late-readback');
+      try {
+        const rows = await new PostgresBrainAudit(fixtureBroker(fresh, journal), contexts.worker).read(path, late.participantId);
+        assert.deepEqual(rows.filter(row => row.activityId === 'late'), [], 'no late record after the turn saw unavailable');
+      } finally {
+        await close(fresh);
+      }
+    } finally {
+      release();
+      await holder.catch(() => undefined);
+      await close(auditPool);
+    }
   });
 
   // These ingress cases commit their own audit/outbox rows. Keep them outside the legacy restore baseline.

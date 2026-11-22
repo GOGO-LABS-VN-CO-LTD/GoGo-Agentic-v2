@@ -166,17 +166,31 @@ evaluate their own condition and still run after it fails (actions/runner
 2.338.0 `src/Runner.Worker/JobExtension.cs:303-312`,
 `src/Runner.Worker/StepsRunner.cs:200-262`; actions/runner#2811). On deny the
 guard therefore sends `SIGKILL` to the job's `Runner.Worker` process, then
-exits 1 with one `runner-guard: …` line on stderr. What the runner source
-shows (not yet measured live; row A1b measures it):
+exits 1 with one `runner-guard: …` line on stderr. On a real runner that
+line is not visible anywhere after a successful kill: the worker was the only
+reader of the hook's stderr and it is already dead. Do not look for it in the
+job log or in `_diag`. The line is visible only when no worker was killed: no
+`Runner.Worker` parent (the tests, a manual run: `job not terminated`) or a
+failed kill (`could not kill`), where the worker lives and logs it. The proof
+of a kill is the listener's own log (row A1). What the runner source
+shows (not yet measured live; rows A1/A1b measure it):
 
 - Only `SIGKILL` works. `SIGTERM` makes the worker cancel the job
   (`src/Runner.Worker/Worker.cs:39`, `:221-225`), and `always()` steps still
   run on cancel.
 - A killed worker exits with code 137, which is not a valid result code. The
-  listener records the job as failed (`src/Runner.Common/Util/TaskResultUtil.cs:10-31`,
-  `src/Runner.Listener/JobDispatcher.cs:544-610`), then returns to its message
-  loop. A runner that is neither `--once` nor ephemeral keeps serving jobs
+  listener logs `Worker finished for job <job id>. Code: 137`
+  (`src/Runner.Listener/JobDispatcher.cs:548`) in `_diag/Runner_*.log`, treats
+  the result as failed (`src/Runner.Common/Util/TaskResultUtil.cs:10-31`,
+  `JobDispatcher.cs:544-610`), then returns to its message loop. A runner that
+  is neither `--once` nor ephemeral keeps serving jobs
   (`src/Runner.Listener/Runner.cs:331`, `:690`).
+- When GitHub shows the job as failed depends on the path the job came
+  through. On the run-service path the listener reports the failure itself
+  (`JobDispatcher.cs:576`). On the older `IJobServer` path the job can stay
+  "in progress" on GitHub until the server-side job lock expires
+  (`JobDispatcher.cs:567-571`, `:1118-1127`). That delay is not a guard
+  failure: no step runs in either case.
 - No job cleanup is lost: the hook runs after actions are downloaded but before
   any container or step starts (`JobExtension.cs:299-314`), so nothing has been
   set up yet.
@@ -296,6 +310,11 @@ for this. Constraints for the temporary runner (Owner only):
   as `gogo-brain-real`;
 - every job there is denied (the guard pins `GoGo-Agentic-v2`), so it measures
   only the deny rows; A3 runs on the real runner;
+- the canary on that repository must not use `runs-on: { group: brain-real }`:
+  a repository-level runner is outside the group and would never take it. Give
+  the temporary runner its own label at registration and use
+  `runs-on: [self-hosted, <temp runner label>]`, steps unchanged. "Next job"
+  there is a second canary, which is denied and killed the same way;
 - unregister the runner and delete the repository afterwards; record run IDs,
   UTC times, hook sha256 and runner version.
 
@@ -305,13 +324,14 @@ instruction.
 
 | Row | Action | PASS |
 | --- | --- | --- |
-| A1 | Canary from step 2 (`run: echo canary-step-ran`) | Job fails before its first step; `canary-step-ran` never appears; the job log or the runner's `_diag` log shows a `runner-guard: …; killed Runner.Worker pid …` line |
-| A1b | Canary with extra steps `- if: always()` `run: echo canary-always-ran` and `- if: failure()` `run: echo canary-failure-ran` | Job fails; none of `canary-step-ran`, `canary-always-ran`, `canary-failure-ran` appears; the runner shows online again and takes the next job |
+| A1 | Canary from step 2 (`run: echo canary-step-ran`; on the temporary runner with `runs-on: [self-hosted, <temp runner label>]`) | All three: (1) no step runs and no `canary-*` line appears; (2) the listener's `_diag/Runner_*.log` on the runner host has `Worker finished for job <job id>. Code: <n>` for this job (`JobDispatcher.cs:548`): record the measured `<n>`, expected 137, any other value goes to SA; (3) the runner takes its next job. No `runner-guard: …` line is expected in the job log or `_diag` |
+| A1b | Same canary with extra steps `- if: always()` `run: echo canary-always-ran` and `- if: failure()` `run: echo canary-failure-ran` | Same three criteria as A1; none of `canary-step-ran`, `canary-always-ran`, `canary-failure-ran` appears. Also record the UTC time of the kill (the `Worker finished` line), of the job showing failed on GitHub, and of the next job starting. A job that stays "in progress" for minutes before it shows failed is not a FAIL as long as no `canary-*` line appears |
 | A2 | Accepted on source evidence (SA decision, review PRD-F-02). A job-level `env:` does not reach the hook: the hook gets an empty step environment (`src/Runner.Worker/JobHookProvider.cs:74`). Job `env` is copied only for action steps (`src/Runner.Worker/ActionRunner.cs:239-251`), and the script handler exports only `IEnvironmentContextData` contexts, i.e. `github` and `runner` (`ScriptHandler.cs:291-299`). The four checked variables come from the `github` context allowlist (`src/Runner.Worker/GitHubContext.cs:22`, `:32`, `:33`, `:47`). Live run optional: the step-2 canary with `env: { GITHUB_REPOSITORY: GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2, GITHUB_WORKFLOW_REF: "GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/.github/workflows/brain-real.yml@refs/heads/develop", GITHUB_REF: refs/heads/develop, GITHUB_EVENT_NAME: workflow_dispatch }` at job level | Valid only for the recorded runner version (2.338.0 read). If run live: job still killed, no `canary-*` line appears |
 | A3 | On `gogo-brain-real`: `develop` `brain-real` dispatched with `operation=validate`, then `operation=cleanup` (inputs and Gate 0 approval as in the opening of this README: full `candidate_sha`, exact `cleanup_project`) | Both complete as before; the Mac mini job of `cleanup` runs its steps |
 
-**Stop condition:** if A1 or A1b prints any `canary-*` line, or the runner does
-not take the next job, the guard is not accepted. Keep the evidence and report
+**Stop condition:** if A1 or A1b prints any `canary-*` line, the `Worker
+finished for job` line is missing, or the runner does not take the next job,
+the guard is not accepted. Keep the evidence and report
 to SA. If the runner stays offline, remove the `.env` line (rollback above).
 Record for every row the run ID, UTC time, hook sha256, runner version and the
 result.

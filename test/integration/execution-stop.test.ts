@@ -288,11 +288,20 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     mark('heartbeat', since);
   });
 
-  await t.test('DeployFilenameUsageAndRedaction', async () => {
+  await t.test('DeployFilenameUsageAndRedaction', async st => {
     const since = Date.now();
-    const subject = lifecycle();
+    // Record each Docker exchange of this run so a failure shows what the supervisor reported.
+    const exchanges: string[] = [];
+    const recording: DockerClient = async (argv, options) => {
+      const result = await docker(argv, options);
+      exchanges.push(JSON.stringify({ argv: argv.slice(0, 2).concat(argv.slice(-2)), code: result.code, interrupted: result.interrupted,
+        output: result.output.slice(0, 400), stderr: (result.stderr ?? '').slice(0, 400) }));
+      return result;
+    };
+    const subject = lifecycle(recording);
     const outcome = await subject.start(fixtureAdmission(executionRequest({ attemptId: 'attempt-deploy' })),
       { tenant: gogoTenant, argv: workload('print', 'deploy/reasoning/redeploy-notes.txt') });
+    if (outcome.kind !== 'running') st.diagnostic(`deploy run exchanges ${exchanges.join(' | ')}`);
     assert.ok(outcome.kind === 'running', JSON.stringify(outcome));
     const finished = await subject.finish(outcome.process);
     await assertVerified(finished.result, outcome.process.identity, ['none']);

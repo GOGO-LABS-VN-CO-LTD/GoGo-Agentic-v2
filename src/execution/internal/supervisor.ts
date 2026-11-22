@@ -79,12 +79,13 @@ function run(args: string[]) {
   child.once('exit', (code, signal) => {
     exited = true;
     writeState('exit.json', { code, signal });
-    // Keep the container until the host has read the start identity, then exit. Exit of this
+    // Keep the container until the host has read the start identity or the readiness failure
+    // (bounded by the acknowledgement timeout), then exit. Exit of this
     // process ends the init's only child, and the kernel kills every remaining process in the
     // container PID namespace, including descendants that left the group.
     const deadline = Date.now() + ackTimeout;
     const finish = () => {
-      if (!existsSync(ACK_FILE) && existsSync(`${STATE_DIR}/identity.json`) && Date.now() < deadline) {
+      if (!existsSync(ACK_FILE) && Date.now() < deadline) {
         setTimeout(finish, 20);
         return;
       }
@@ -127,8 +128,9 @@ if (import.meta.url === `file://${process.argv[1] ?? ''}`) {
   else if (mode === 'signal') signalGroup(rest);
   else if (mode === 'state') {
     const identity = readJson('identity.json');
-    if (rest[0] === '--ack' && identity !== null) writeFileSync(ACK_FILE, '', { mode: 0o600 });
-    process.stdout.write(JSON.stringify({ identity, readiness: readJson('readiness.json'), workloadReady: existsSync(READY_FILE),
+    const readiness = readJson('readiness.json');
+    if (rest[0] === '--ack' && (identity !== null || readiness !== null)) writeFileSync(ACK_FILE, '', { mode: 0o600 });
+    process.stdout.write(JSON.stringify({ identity, readiness, workloadReady: existsSync(READY_FILE),
       heartbeat: readJson('heartbeat.json'), exit: readJson('exit.json') }));
   } else if (mode === 'inventory') process.stdout.write(JSON.stringify(processes()));
   else process.exit(SUPERVISOR_EXIT.usage);

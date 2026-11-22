@@ -221,9 +221,11 @@ export class ProcessLifecycle {
     await hooks.afterCreate?.();
     // Cancellation inside the create/start window reconciles the created container.
     if (!admission.active()) return { kind: 'ended', result: await this.#removeUnstarted(record, containerId) };
-    const exited = this.docker(['start', '--attach', containerId], { timeout: limits.runMs });
+    // The attach client outlives the run deadline; supervise() enforces the deadline itself. A
+    // client that exits (or is killed) is not proof of anything, so only a completed attach counts.
+    const exited = this.docker(['start', '--attach', containerId], { timeout: limits.runMs + limits.graceMs + 2 * limits.verifyMs });
     let settled = false;
-    void exited.finally(() => { settled = true; }).catch(() => {});
+    void exited.then(result => { settled = !result.interrupted; }, () => {});
     const deadline = Date.now() + limits.startMs;
     let state: SupervisorState | null = null;
     while (Date.now() < deadline) {
@@ -340,7 +342,7 @@ export class ProcessLifecycle {
   // Heartbeat and run deadline supervision. Lost heartbeat, deadline or cancellation stops the run.
   async supervise(running: RunningProcess, cancel: AbortSignal): Promise<Finished | { result: StopResult; trigger: 'cancel' | 'deadline' | 'heartbeat' }> {
     let settled = false;
-    void running.exited.finally(() => { settled = true; }).catch(() => {});
+    void running.exited.then(result => { settled = !result.interrupted; }, () => {});
     const deadline = Date.parse(running.identity.startedAt) + this.#limits.runMs;
     let last = 0;
     let stale = 0;

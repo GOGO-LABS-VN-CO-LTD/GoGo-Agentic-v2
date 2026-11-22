@@ -55,7 +55,7 @@ function fixture(scope: Context['binding']['scope'] = 'full', policy = policySch
       executed: true, exitCode: 0, gateConclusion: 'success',
       observation: gate.kind === 'check' ? { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true } :
         {
-          kind: 'tap', script: gate.script, title: gate.title, suiteCount: 1, suitePassed: true,
+          kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount: 1, suitePassed: true,
           tests: gate.minimum + 2, directPassed: gate.minimum, failed: 0, skipped: 0, todo: 0,
           ...(gate.requiredCase ? { requiredCase: gate.requiredCase } : {}),
         },
@@ -369,4 +369,25 @@ void test('verify CLI emits receipt evidence and rejects malformed manifests wit
   assert.equal(rejected.status, 1);
   assert.equal(rejected.stdout, '');
   assert.match(rejected.stderr, /schemaVersion/);
+});
+
+void test('S2 DoD 3 rejects a validly bound envelope with a suite measured on another SHA', () => {
+  const f = fixture();
+  const brain = f.result.proofs.find(proof => proof.slot === 'integration-temporal-brain');
+  assert.ok(brain);
+  brain.measuredSha = sha('e');
+  f.repackResult();
+  assert.throws(() => verifyReceipt(f.context, f.evidence), /binding mismatch for integration-temporal-brain/);
+});
+
+void test('S2 keeps S1 receipts without a declared minimum valid and rejects a conflicting declared minimum', () => {
+  const f = fixture();
+  const observation = f.result.proofs.find(proof => proof.slot === 'integration-temporal-brain')?.observation;
+  assert.ok(observation?.kind === 'tap');
+  delete observation.minimum;
+  f.repackResult();
+  assert.equal(verifyReceipt(f.context, f.evidence).verifiedJobs.length, f.context.policy.roster.length);
+  observation.minimum = 2;
+  f.repackResult();
+  assert.throws(() => verifyReceipt(f.context, f.evidence), /Suite observation/);
 });

@@ -60,6 +60,7 @@ export async function verifyCandidate(collector: ContextCollector, context: Tena
       if (!memory) return { kind: 'ok', value: CitedHitSchema.parse({ ...citation, authority: 'evidence_only', claimEligible: source.use === 'factual_evidence' }) };
 
       readSignal.throwIfAborted();
+      if (!sql) return { kind: 'unavailable' };
       const resolved = await readMemoryVersion(sql, source.evidence.scope, source.evidence.brain, memory);
       readSignal.throwIfAborted();
       if (!resolved) return { kind: 'denied' };

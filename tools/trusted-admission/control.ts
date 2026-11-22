@@ -1,0 +1,368 @@
+import { randomBytes } from 'node:crypto';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { z } from 'zod';
+import { hash, observationSchema, requestManifestSchema, resultManifestSchema,
+  rosterDigest, schemaVersion, selectRoster, sha } from './contract.ts';
+import type { Context, Evaluation, Evidence, RequestManifest, ResultManifest } from './contract.ts';
+import { fetchObjects, GitHub, git, numericId, repositoryContext, runSchema } from './github.ts';
+import type { Job, Run } from './github.ts';
+import { inspect } from './inspect.ts';
+import { requireObservation, verifyReceipt } from './verify.ts';
+
+const controllerFile = 'trusted-admission-controller.yml';
+const executorFile = 'trusted-admission-executor.yml';
+const observerFile = 'trusted-admission-observe.yml';
+const develop = 'refs/heads/develop';
+export const gateStep = 4; // Set up job, trusted checkout, Node setup, host gate.
+const attempt = z.strictObject({ runId: numericId, attempt: numericId });
+const artifact = attempt.extend({ artifactId: numericId, contentDigest: z.string().regex(/^[0-9a-f]{64}$/) });
+const jobRecordSchema = z.strictObject({
+  executor: attempt, requestArtifact: artifact, nonce: z.string().regex(/^[0-9a-f]{64}$/),
+  checkRunId: numericId, slot: z.string(), measuredSha: sha.nullable(), observation: observationSchema.nullable(),
+});
+export type JobRecord = z.infer<typeof jobRecordSchema>;
+type Workflow = Context['controller']['workflow'];
+
+export function requireUnchangedPolicy(evaluation: Evaluation): void {
+  if (evaluation.policyChanged || evaluation.targetDigest !== evaluation.policyDigest ||
+      evaluation.proposedDigest !== evaluation.policyDigest) {
+    throw new Error('Admission policy changed or differs from protected develop');
+  }
+}
+
+export function observedProducer(run: Run, expected: Workflow, repositoryId: number, event: string): Evidence['controller'] {
+  const allowedPaths = [expected.path, `${expected.path}@develop`, `${expected.path}@${develop}`];
+  if (run.workflow_id !== expected.id || !allowedPaths.includes(run.path) || run.head_sha !== expected.revision ||
+      run.repository.id !== repositoryId || run.head_repository.id !== repositoryId || run.event !== event) {
+    throw new Error('Workflow producer identity does not match protected develop');
+  }
+  return { runId: run.id, attempt: run.run_attempt, repositoryId, event,
+    status: run.status, conclusion: run.conclusion, workflow: expected };
+}
+
+function runtime(file: string) {
+  const revision = sha.parse(process.env.GITHUB_WORKFLOW_SHA);
+  const { repository } = repositoryContext();
+  const path = `.github/workflows/${file}`;
+  if (process.env.GITHUB_WORKFLOW_REF !== `${repository}/${path}@${develop}` ||
+      process.env.GITHUB_REF !== develop ||
+      git(process.cwd(), ['rev-parse', 'HEAD']).toString().trim() !== revision) {
+    throw new Error('Control code must run from the actual develop workflow revision');
+  }
+  return revision;
+}
+
+function ownAttempt() {
+  return attempt.parse({ runId: Number(process.env.GITHUB_RUN_ID), attempt: Number(process.env.GITHUB_RUN_ATTEMPT) });
+}
+
+function ownCheckRun() {
+  return numericId.parse(Number(process.env.ADMISSION_CHECK_RUN_ID));
+}
+
+function trigger() {
+  return JSON.parse(readFileSync(z.string().min(1).parse(process.env.GITHUB_EVENT_PATH), 'utf8')) as unknown;
+}
+
+function runFromEvent() {
+  const event = z.object({ action: z.literal('completed'), workflow_run: runSchema }).parse(trigger());
+  if (event.workflow_run.status !== 'completed' || event.workflow_run.conclusion !== 'success') {
+    throw new Error('Expected a successful workflow_run completion');
+  }
+  return event.workflow_run;
+}
+
+async function workflow(gh: GitHub, file: string, revision: string): Promise<Workflow> {
+  const path = `.github/workflows/${file}`;
+  const registered = z.object({ id: numericId, path: z.literal(path), state: z.literal('active') })
+    .parse(await gh.json(`actions/workflows/${file}`));
+  const entry = git(process.cwd(), ['ls-tree', revision, '--', path]).toString();
+  const blob = /^100644 blob ([0-9a-f]{40})\t/.exec(entry)?.[1];
+  return { id: registered.id, path, ref: develop, revision, blob: sha.parse(blob) };
+}
+
+async function requireCurrentDevelop(gh: GitHub, revision: string) {
+  z.object({ id: z.literal(gh.context.id), default_branch: z.literal('develop') }).parse(await gh.json(''));
+  const ref = z.object({ protected: z.literal(true), commit: z.object({ sha: z.literal(revision) }) });
+  ref.parse(await gh.json('branches/develop'));
+}
+
+async function currentPR(gh: GitHub, pr: number) {
+  return z.object({
+    number: z.literal(pr), state: z.literal('open'),
+    base: z.object({ ref: z.literal('develop'), repo: z.object({ id: z.literal(gh.context.id) }) }),
+    head: z.object({ sha }),
+  }).parse(await gh.json(`pulls/${pr}`)).head.sha;
+}
+
+async function evaluation(gh: GitHub, pr: number, candidate: string, revision: string) {
+  await requireCurrentDevelop(gh, revision);
+  if (await currentPR(gh, pr) !== candidate) throw new Error('PR head changed');
+  const directory = mkdtempSync(join(tmpdir(), 'admission-git-'));
+  try {
+    fetchObjects(directory, pr);
+    for (const [ref, expected] of [['develop', revision], ['candidate', candidate]]) {
+      if (git(directory, ['rev-parse', `refs/admission/${ref}`]).toString().trim() !== expected) {
+        throw new Error('Fetched Git refs moved during evaluation');
+      }
+    }
+    const inspected = inspect(directory, 'develop', revision, candidate, revision);
+    requireUnchangedPolicy(inspected.evaluation);
+    return inspected;
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+function manifest(directory: string, output: unknown) {
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(join(directory, 'manifest.json'), JSON.stringify(output), { flag: 'wx' });
+}
+
+function output(name: string, value: unknown) {
+  appendFileSync(z.string().min(1).parse(process.env.GITHUB_OUTPUT), `${name}=${JSON.stringify(value)}\n`);
+}
+
+async function prepare(gh: GitHub, directory: string) {
+  const revision = runtime(controllerFile);
+  const event = z.object({ repository: z.object({ id: z.literal(gh.context.id) }),
+    pull_request: z.object({ number: numericId, head: z.object({ sha }),
+      base: z.object({ ref: z.literal('develop'), sha: z.literal(revision) }) }) }).parse(trigger());
+  const pr = event.pull_request;
+  const { evaluation: inspected, policy } = await evaluation(gh, pr.number, pr.head.sha, revision);
+  manifest(directory, requestManifestSchema.parse({
+    schemaVersion, binding: { ...inspected, repositoryId: gh.context.id, pullRequest: pr.number },
+    roster: selectRoster(policy, inspected.scope), controller: ownAttempt(), nonce: randomBytes(32).toString('hex'),
+  }));
+}
+
+async function loadRequest(gh: GitHub, revision: string, run: Run) {
+  const expected = await workflow(gh, controllerFile, revision);
+  const observed = observedProducer(run, expected, gh.context.id, 'pull_request_target');
+  if (observed.status !== 'completed' || observed.conclusion !== 'success') throw new Error('Controller is not successful');
+  const payload = await gh.artifact(run, `admission-request-${run.run_attempt}`);
+  const request = requestManifestSchema.parse(JSON.parse(payload.text));
+  if (request.binding.repositoryId !== gh.context.id || request.binding.target !== 'develop' ||
+      request.binding.policySha !== revision || request.binding.baseSha !== revision ||
+      request.controller.runId !== run.id || request.controller.attempt !== run.run_attempt ||
+      request.binding.rosterDigest !== rosterDigest(request.roster)) throw new Error('Foreign or invalid controller request');
+  requireUnchangedPolicy(request.binding);
+  return { observed, request, payload };
+}
+
+async function plan(gh: GitHub) {
+  const revision = runtime(executorFile);
+  await requireCurrentDevelop(gh, revision);
+  const parent = runFromEvent();
+  const latest = await gh.run(parent.id);
+  if (latest.run_attempt !== parent.run_attempt) throw new Error('Controller attempt changed');
+  const { request, payload } = await loadRequest(gh, revision, latest);
+  if (await currentPR(gh, request.binding.pullRequest) !== request.binding.candidateSha) throw new Error('PR head changed');
+  output('matrix', { slot: slotsFor(request) });
+  output('request', request);
+  output('artifact', payload.artifact);
+  output('coordinator', ownCheckRun());
+}
+
+function slotsFor(request: RequestManifest) {
+  return request.roster.length === 0 ? ['none'] : request.roster.map(entry => entry.slot);
+}
+
+export function bindJobs(ghApi: string, run: Run, jobs: Job[], checkIds: number[]) {
+  const unique = new Set(checkIds);
+  if (unique.size !== checkIds.length || new Set(jobs.map(job => job.id)).size !== jobs.length ||
+      new Set(jobs.map(job => job.check_run_url)).size !== jobs.length) {
+    throw new Error('Duplicate executor jobs or check-run assignments');
+  }
+  const byUrl = new Map(jobs.map(job => [job.check_run_url, job]));
+  const result = new Map<number, Job>();
+  for (const id of unique) {
+    const job = byUrl.get(`${ghApi}/check-runs/${id}`);
+    if (!job || job.run_id !== run.id || (job.run_attempt !== undefined && job.run_attempt !== run.run_attempt) ||
+        job.head_sha !== run.head_sha || job.status !== 'completed' || job.conclusion !== 'success') {
+      throw new Error('Missing, foreign, or unsuccessful executor job');
+    }
+    result.set(id, job);
+  }
+  return result;
+}
+
+function checksApi(gh: GitHub) {
+  return `${gh.context.api}/repos/${gh.context.repository}`;
+}
+
+async function readGateRecords(gh: GitHub, run: Run, request: RequestManifest,
+  requestArtifact: Evidence['request']['artifact'],
+) {
+  return Promise.all(slotsFor(request).map(async slot => {
+    const proof = await gh.artifact(run, `admission-job-${run.run_attempt}-${slot}`);
+    const record = jobRecordSchema.parse(JSON.parse(proof.text));
+    if (record.slot !== slot || record.executor.runId !== run.id || record.executor.attempt !== run.run_attempt ||
+        record.nonce !== request.nonce || JSON.stringify(record.requestArtifact) !== JSON.stringify(requestArtifact)) {
+      throw new Error('Executor gate artifact binding mismatch');
+    }
+    return record;
+  }));
+}
+
+function gateJob(job: Job | undefined): Job {
+  const steps = job?.steps.filter(step => step.number === gateStep);
+  if (!job || steps?.length !== 1 || steps[0]?.status !== 'completed' || steps[0].conclusion !== 'success') {
+    throw new Error('Missing successful host gate');
+  }
+  return job;
+}
+
+function verifyGateRecord(record: JobRecord, request: RequestManifest) {
+  if (record.slot === 'none') {
+    if (record.measuredSha !== null || record.observation !== null) throw new Error('Unexpected docs-only execution');
+    return null;
+  }
+  if (record.measuredSha !== request.binding.candidateSha) throw new Error('Gate measured a different PR head');
+  const gate = request.roster.find(entry => entry.slot === record.slot);
+  const observation = observationSchema.parse(record.observation);
+  if (!gate || (gate.kind === 'tap' && (observation.kind !== 'tap' || observation.minimum !== gate.minimum))) {
+    throw new Error('Gate record differs from the protected roster');
+  }
+  requireObservation(observation, gate);
+  return { measuredSha: record.measuredSha, observation };
+}
+
+async function collect(gh: GitHub, directory: string) {
+  const revision = runtime(executorFile);
+  const execution = ownAttempt();
+  const parent = runFromEvent();
+  const { request, payload } = await loadRequest(gh, revision, await gh.run(parent.id));
+  if (request.controller.attempt !== parent.run_attempt) throw new Error('Controller attempt changed');
+  const run = await gh.run(execution.runId);
+  observedProducer(run, await workflow(gh, executorFile, revision), gh.context.id, 'workflow_run');
+  if (run.run_attempt !== 1 || execution.attempt !== 1) throw new Error('Executor requires a fresh controller request');
+
+  const records = await readGateRecords(gh, run, request, payload.artifact);
+  const coordinator = numericId.parse(Number(process.env.ADMISSION_PLAN_CHECK_RUN_ID));
+  const jobs = bindJobs(checksApi(gh), run, await gh.jobs(run), [coordinator, ...records.map(record => record.checkRunId)]);
+  const coordinatorCheckRunIds = [coordinator, ownCheckRun()];
+  const policy = z.object({ gateVersion: numericId }).parse(
+    JSON.parse(readFileSync('tools/trusted-admission/policy.json', 'utf8')));
+  const proofs: ResultManifest['proofs'] = [];
+  for (const record of records) {
+    const job = gateJob(jobs.get(record.checkRunId));
+    const measured = verifyGateRecord(record, request);
+    if (!measured) {
+      coordinatorCheckRunIds.push(record.checkRunId);
+      continue;
+    }
+    proofs.push({
+      ...execution, slot: record.slot, jobId: job.id, gateStep, gateVersion: policy.gateVersion,
+      inputDigest: payload.artifact.contentDigest, ...measured,
+      executed: true, exitCode: 0, gateConclusion: 'success',
+    });
+  }
+  manifest(directory, resultManifestSchema.parse({
+    schemaVersion, controllerArtifact: payload.artifact, nonce: request.nonce,
+    executor: execution, coordinatorCheckRunIds, proofs,
+  }));
+}
+
+export function verifierJobs(ghApi: string, run: Run, jobs: Job[], result: ResultManifest, request: RequestManifest) {
+  const coordinators = result.coordinatorCheckRunIds;
+  if (!coordinators || coordinators.length !== (request.binding.scope === 'none' ? 3 : 2) ||
+      jobs.length !== coordinators.length + request.roster.length) throw new Error('Unexpected executor job set');
+  const excluded = new Set([...bindJobs(ghApi, run, jobs, coordinators).values()].map(job => job.id));
+  const execution = result.executor;
+  const eligible = jobs.filter(job => !excluded.has(job.id)).map(job => {
+    if (job.run_id !== execution.runId || (job.run_attempt !== undefined && job.run_attempt !== execution.attempt) ||
+        job.head_sha !== run.head_sha) throw new Error('Foreign job in executor attempt');
+    return { ...execution, id: job.id, status: job.status, conclusion: job.conclusion, steps: job.steps };
+  });
+  return Array.from({ length: Math.max(1, Math.ceil(eligible.length / 100)) }, (_, index) => ({
+    ...execution, page: index + 1, totalCount: eligible.length, jobs: eligible.slice(index * 100, (index + 1) * 100),
+  }));
+}
+
+async function observe(gh: GitHub, directory: string) {
+  const revision = runtime(observerFile);
+  const event = runFromEvent();
+  const run = await gh.run(event.id);
+  if (run.run_attempt !== 1 || event.run_attempt !== 1) throw new Error('Executor requires a fresh controller request');
+  const executorWorkflow = await workflow(gh, executorFile, revision);
+  const executor = observedProducer(run, executorWorkflow, gh.context.id, 'workflow_run');
+  if (executor.status !== 'completed' || executor.conclusion !== 'success') throw new Error('Executor is not successful');
+  const result = await gh.artifact(run, `admission-result-${run.run_attempt}`);
+  const receipt = resultManifestSchema.parse(JSON.parse(result.text));
+  const parent = await gh.run(receipt.controllerArtifact.runId);
+  const { observed: controller, request, payload } = await loadRequest(gh, revision, parent);
+  const inspected = await evaluation(gh, request.binding.pullRequest, request.binding.candidateSha, revision);
+  const api = checksApi(gh);
+  const allJobs = await gh.jobs(run);
+  const records = await readGateRecords(gh, run, request, payload.artifact);
+  const assignments = bindJobs(api, run, allJobs, records.map(record => record.checkRunId));
+  const slots: Context['slots'] = {};
+  for (const record of records) {
+    const job = gateJob(assignments.get(record.checkRunId));
+    const measured = verifyGateRecord(record, request);
+    if (!measured) {
+      if (receipt.coordinatorCheckRunIds?.[2] !== record.checkRunId) throw new Error('Missing docs-only coordinator');
+      continue;
+    }
+    const proof = receipt.proofs.find(entry => entry.slot === record.slot);
+    if (JSON.stringify(proof?.observation) !== JSON.stringify(measured.observation)) {
+      throw new Error('Receipt observation differs from the host gate record');
+    }
+    slots[record.slot] = { jobId: job.id, gateStep };
+  }
+  const jobs = verifierJobs(api, run, allJobs, receipt, request);
+  const context: Context = {
+    binding: { ...inspected.evaluation, repositoryId: gh.context.id, pullRequest: request.binding.pullRequest },
+    policy: inspected.policy,
+    controller: { ...request.controller, workflow: controller.workflow },
+    executor: { runId: event.id, attempt: event.run_attempt, workflow: executorWorkflow },
+    slots,
+  };
+  const verified = verifyReceipt(context, { controller, executor, request: payload, result, jobPages: jobs });
+  if ((await gh.run(run.id)).run_attempt !== event.run_attempt ||
+      (await gh.run(parent.id)).run_attempt !== request.controller.attempt ||
+      await currentPR(gh, request.binding.pullRequest) !== request.binding.candidateSha) throw new Error('Admission inputs moved');
+  await requireCurrentDevelop(gh, revision);
+  manifest(directory, verified);
+}
+
+export function gateInput() {
+  const revision = runtime(executorFile);
+  const request = requestManifestSchema.parse(JSON.parse(process.env.ADMISSION_REQUEST ?? ''));
+  const source = artifact.parse(JSON.parse(process.env.ADMISSION_REQUEST_ARTIFACT ?? ''));
+  const slot = z.enum(slotsFor(request)).parse(process.env.ADMISSION_SLOT);
+  if (request.binding.policySha !== revision || hash(JSON.stringify(request)) !== source.contentDigest ||
+      request.controller.runId !== source.runId || request.controller.attempt !== source.attempt) {
+    throw new Error('Unbound gate input');
+  }
+  requireUnchangedPolicy(request.binding);
+  return { request, slot, record: {
+    executor: ownAttempt(), requestArtifact: source, nonce: request.nonce, checkRunId: ownCheckRun(), slot,
+  } };
+}
+
+export function writeGateRecord(directory: string, record: JobRecord) {
+  manifest(directory, jobRecordSchema.parse(record));
+}
+
+if (import.meta.main) {
+  try {
+    const [command, destination] = process.argv.slice(2);
+    const gh = new GitHub();
+    if (command === 'plan') await plan(gh);
+    else {
+      const directory = resolve(z.string().min(1).parse(destination));
+      if (command === 'prepare') await prepare(gh, directory);
+      else if (command === 'collect') await collect(gh, directory);
+      else if (command === 'observe') await observe(gh, directory);
+      else throw new Error('Unknown trusted admission command');
+    }
+  } catch (error) {
+    const message = error instanceof Error && !('stderr' in error) ? error.message : 'Trusted host command failed';
+    console.error('Admission error:', message.replace(/[\r\n]/g, ' ').slice(0, 512));
+    process.exitCode = 1;
+  }
+}

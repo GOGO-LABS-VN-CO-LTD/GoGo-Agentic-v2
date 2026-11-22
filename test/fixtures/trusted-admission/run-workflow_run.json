@@ -1,0 +1,17 @@
+{
+  "conclusion": "failure",
+  "event": "workflow_run",
+  "head_branch": "develop",
+  "head_repository": {
+    "id": 1464166578
+  },
+  "head_sha": "63f35b8f9a202c320e60d8975ee6b1fd8adc37ee",
+  "id": 45012343154,
+  "path": ".github/workflows/trusted-admission-executor.yml",
+  "repository": {
+    "id": 1464166578
+  },
+  "run_attempt": 1,
+  "status": "completed",
+  "workflow_id": 426480473
+}

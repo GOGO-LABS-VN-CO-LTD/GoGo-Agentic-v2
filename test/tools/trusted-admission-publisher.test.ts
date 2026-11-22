@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { appJwt, installationToken, RestChecks } from '../../tools/trusted-admission/app.ts';
 import type { ChecksApi, CheckWrite } from '../../tools/trusted-admission/app.ts';
-import { hash } from '../../tools/trusted-admission/contract.ts';
+import { hash, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
+import type { RequestManifest } from '../../tools/trusted-admission/contract.ts';
 import { controllerSubject, requireProtectedPolicy, requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
 import type { Evaluation } from '../../tools/trusted-admission/contract.ts';
 import {
@@ -729,15 +730,70 @@ void test('F03 remainder: a duplicate success still verifies the protected tip a
   assert.equal(checks.canonical()[0]?.conclusion, 'failure');
 });
 
-void test('F04 remainder: a successful protected run binds pending even if every artifact read fails', async () => {
+// Real pull_request_target controller run 45012305782 (PR #103): head_sha is the PR head, never the
+// policy SHA. controllerRun() retargets it to a test candidate and refuses a policy-SHA head.
+const realController = JSON.parse(readFileSync(
+  new URL('../fixtures/trusted-admission/run-pull_request_target.json', import.meta.url), 'utf8',
+)) as Parameters<typeof controllerSubject>[2];
+const controllerPath = '.github/workflows/trusted-admission-controller.yml';
+function controllerRun(head: string, overrides: Partial<Parameters<typeof controllerSubject>[2]> = {}) {
+  assert.notEqual(head, policySha, 'a pull_request_target controller run carries the PR head, not the policy SHA');
+  return { ...realController, head_sha: head, display_title: `admission-request/7/${head}`,
+    repository: { id: subject.repositoryId }, head_repository: { id: subject.repositoryId }, ...overrides };
+}
+type ControllerGh = { calls: string[]; gh: import('../../tools/trusted-admission/github.ts').GitHub };
+function controllerGh(options: {
+  pull?: { number: number; state?: string; head: string }; compare?: string; workflowId?: number;
+  manifest?: RequestManifest | undefined; candidateRef?: string; repositoryId?: number;
+} = {}): ControllerGh {
+  const calls: string[] = [];
+  const pull = options.pull;
+  const repositoryId = options.repositoryId ?? subject.repositoryId;
   const gh = Object.assign(Object.create(null) as import('../../tools/trusted-admission/github.ts').GitHub, {
-    context: { id: subject.repositoryId }, json: () => Promise.reject(new Error('metadata offline')),
-    artifact: () => Promise.reject(new Error('artifact offline')),
+    context: { id: repositoryId },
+    json: (path: string) => {
+      calls.push(path);
+      if (pull && path === `pulls/${pull.number}`) {
+        return Promise.resolve({ number: pull.number, state: pull.state ?? 'open',
+          base: { ref: 'develop', repo: { id: repositoryId } }, head: { sha: pull.head } });
+      }
+      if (path.startsWith('contents/')) {
+        // A read at a ref the candidate controls is the TA-NEW-01 defect.
+        if (options.candidateRef && path.endsWith(`?ref=${options.candidateRef}`)) {
+          return Promise.reject(new Error('read the controller at a candidate-controlled ref'));
+        }
+        return Promise.resolve({ sha: 'b'.repeat(40) });
+      }
+      if (path.startsWith('compare/')) return Promise.resolve({ status: options.compare ?? 'ahead' });
+      if (path === 'actions/workflows/trusted-admission-controller.yml') {
+        return Promise.resolve({ id: options.workflowId ?? realController.workflow_id, path: controllerPath, state: 'active' });
+      }
+      return Promise.reject(new Error('metadata offline'));
+    },
+    artifact: (run: { id: number; run_attempt: number }, name: string) => {
+      const text = JSON.stringify(options.manifest);
+      return options.manifest && name === `admission-request-${run.run_attempt}` ?
+        Promise.resolve({ artifact: { runId: run.id, attempt: run.run_attempt, artifactId: 9, contentDigest: hash(text) }, text }) :
+        Promise.reject(new Error('artifact offline'));
+    },
   });
-  const run = { id: 801, run_attempt: 2, status: 'completed', conclusion: 'success', event: 'pull_request_target',
-    path: '.github/workflows/trusted-admission-controller.yml', workflow_id: 3, head_sha: policySha,
-    repository: { id: subject.repositoryId }, head_repository: { id: subject.repositoryId },
-    display_title: `admission-request/7/${candidate}` };
+  return { calls, gh };
+}
+function controllerManifest(run: { id: number; run_attempt: number }, binding: Partial<RequestManifest['binding']> = {}): RequestManifest {
+  const digest = hash('policy');
+  return {
+    schemaVersion, roster: [], controller: { runId: run.id, attempt: run.run_attempt }, nonce: hash('nonce'),
+    binding: {
+      target: 'develop', repositoryId: subject.repositoryId, pullRequest: 7, scope: 'none', rosterDigest: rosterDigest([]),
+      baseSha: policySha, mergeBaseSha: 'f'.repeat(40), candidateSha: candidate, policySha, policyVersion: 1,
+      policyDigest: digest, targetDigest: digest, proposedDigest: digest, policyChanged: false, ...binding,
+    },
+  };
+}
+
+void test('F04 remainder: a successful protected run binds pending even if every artifact read fails', async () => {
+  const { gh } = controllerGh({ pull: { number: 7, head: candidate } });
+  const run = controllerRun(candidate, { id: 801, run_attempt: 2 });
   const wf = readFileSync(new URL('../../.github/workflows/trusted-admission-controller.yml', import.meta.url), 'utf8');
   assert.match(wf, /^run-name: admission-request\/\$\{\{ github.event.pull_request.number \}\}\/\$\{\{ github.event.pull_request.head.sha \}\}$/m);
   const { ctx, checks } = setup();
@@ -749,6 +805,51 @@ void test('F04 remainder: a successful protected run binds pending even if every
   assert.deepEqual(decisionOf(checks.canonical()[0]).request, { runId: 801, attempt: 2 });
   await assert.rejects(controllerSubject(gh, policySha, { ...run, display_title: 'legacy title' }), /offline/);
   await assert.rejects(controllerSubject(gh, policySha, { ...run, event: 'pull_request' }), /producer/);
+});
+
+void test('TA-NEW-01 controllerSubject never reads the controller at the candidate-controlled ref', async () => {
+  // The real run verbatim: develop 63f35b8 ran it for PR #103 at head 94d9916.
+  const revision = '63f35b8f9a202c320e60d8975ee6b1fd8adc37ee';
+  const head = realController.head_sha;
+  const gh = (manifest?: RequestManifest) =>
+    controllerGh({ pull: { number: 103, head }, candidateRef: head, manifest, repositoryId: realController.repository.id });
+  const titled = gh();
+  assert.deepEqual(await controllerSubject(titled.gh, revision, realController),
+    { candidateSha: head, pullRequest: 103, request: { runId: 45012305782, attempt: 1 } });
+  assert.deepEqual(titled.calls, ['pulls/103']);
+  // Without a run-name, the manifest's own policy SHA is the only ref read.
+  const untitled = { ...realController, display_title: 'Trusted admission controller' };
+  const manifest: RequestManifest = { ...controllerManifest(untitled, { candidateSha: head, pullRequest: 103,
+    policySha: revision, baseSha: revision, repositoryId: realController.repository.id }) };
+  const legacy = gh(manifest);
+  assert.deepEqual(await controllerSubject(legacy.gh, revision, untitled),
+    { candidateSha: head, pullRequest: 103, request: { runId: 45012305782, attempt: 1 } });
+  assert.ok(!legacy.calls.some(path => path.includes(`ref=${head}`)), legacy.calls.join(' '));
+  assert.ok(legacy.calls.includes(`contents/${controllerPath}?ref=${revision}`), legacy.calls.join(' '));
+});
+
+void test('TA-NEW-01 controllerSubject denies foreign, moved or unbound controller runs', async () => {
+  const pull = { number: 7, head: candidate };
+  // Every case is denied before the fix too; TA_FIXTURE_BASELINE=1 checks only that it is denied.
+  const baseline = process.env.TA_FIXTURE_BASELINE === '1';
+  const deny = async (name: string, run: Parameters<typeof controllerSubject>[2], options: Parameters<typeof controllerGh>[0], error: RegExp) => {
+    await assert.rejects(controllerSubject(controllerGh({ candidateRef: candidate, ...options }).gh, policySha, run),
+      baseline ? /./ : error, name);
+  };
+  await deny('run-name SHA differs from the run head', controllerRun(candidate, { display_title: `admission-request/7/${'e'.repeat(40)}` }),
+    { pull }, /run-name differs from its run head/);
+  await deny('PR closed', controllerRun(candidate), { pull: { ...pull, state: 'closed' } }, /"open"/);
+  await deny('PR head moved', controllerRun(candidate), { pull: { ...pull, head: 'e'.repeat(40) } }, /PR head changed/);
+  await deny('push run of the same file', controllerRun(candidate, { event: 'push' }), { pull }, /producer/);
+  await deny('unsuccessful controller', controllerRun(candidate, { conclusion: 'failure' }), { pull }, /producer/);
+  await deny('fork head repository', controllerRun(candidate, { head_repository: { id: 1 } }), { pull }, /producer/);
+  const untitled = controllerRun(candidate, { display_title: 'Trusted admission controller' });
+  await deny('manifest candidate differs from the run head', untitled,
+    { manifest: controllerManifest(untitled, { candidateSha: 'e'.repeat(40) }) }, /Foreign or invalid controller request/);
+  await deny('manifest policy SHA is not on protected develop', untitled,
+    { manifest: controllerManifest(untitled), compare: 'diverged' }, /identical/);
+  await deny('another workflow id', untitled,
+    { manifest: controllerManifest(untitled), workflowId: realController.workflow_id + 1 }, /producer identity/);
 });
 
 void test('F05 remainder: invalidateBy reached inside freshness forbids both POST and PATCH success', async () => {

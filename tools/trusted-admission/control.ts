@@ -28,7 +28,12 @@ type Workflow = Context['controller']['workflow'];
 
 export function observedProducer(run: Run, expected: Workflow, repositoryId: number, event: string): Evidence['controller'] {
   const allowedPaths = [expected.path, `${expected.path}@develop`, `${expected.path}@${develop}`];
-  if (run.workflow_id !== expected.id || !allowedPaths.includes(run.path) || run.head_sha !== expected.revision ||
+  // A workflow_run run reports the develop tip it ran from. A pull_request_target run reports the PR
+  // head as head_sha while GitHub takes its YAML from the default branch, so its caller binds head_sha
+  // to the authenticated request's candidate instead (loadRequest).
+  const revisionBound = event === 'workflow_run' ?
+    run.head_sha === expected.revision && run.head_branch === 'develop' : event === 'pull_request_target';
+  if (run.workflow_id !== expected.id || !allowedPaths.includes(run.path) || !revisionBound ||
       run.repository.id !== repositoryId || run.head_repository.id !== repositoryId || run.event !== event) {
     throw new Error('Workflow producer identity does not match protected develop');
   }
@@ -68,13 +73,18 @@ export function runFromEvent() {
   return event.workflow_run;
 }
 
-async function workflow(gh: GitHub, file: string, revision: string): Promise<Workflow> {
+async function registeredWorkflow(gh: Pick<GitHub, 'json'>, file: string) {
   const path = `.github/workflows/${file}`;
   const registered = z.object({ id: numericId, path: z.literal(path), state: z.literal('active') })
     .parse(await gh.json(`actions/workflows/${file}`));
+  return { id: registered.id, path };
+}
+
+async function workflow(gh: GitHub, file: string, revision: string): Promise<Workflow> {
+  const { id, path } = await registeredWorkflow(gh, file);
   const entry = git(process.cwd(), ['ls-tree', revision, '--', path]).toString();
   const blob = /^100644 blob ([0-9a-f]{40})\t/.exec(entry)?.[1];
-  return { id: registered.id, path, ref: develop, revision, blob: sha.parse(blob) };
+  return { id, path, ref: develop, revision, blob: sha.parse(blob) };
 }
 
 export async function currentDevelop(gh: Pick<GitHub, 'context' | 'json'>) {
@@ -127,7 +137,9 @@ async function prepare(gh: GitHub, directory: string) {
   const revision = runtime(controllerFile);
   const event = z.object({ repository: z.object({ id: z.literal(gh.context.id) }),
     pull_request: z.object({ number: numericId, head: z.object({ sha }),
-      base: z.object({ ref: z.literal('develop'), sha: z.literal(revision) }) }) }).parse(trigger());
+      // The payload's base.sha is develop when the PR was last synced, not now. The base is the
+      // current protected tip (evaluation checks it); inspect derives the merge base itself.
+      base: z.object({ ref: z.literal('develop') }) }) }).parse(trigger());
   const pr = event.pull_request;
   const { evaluation: inspected, policy } = await evaluation(gh, pr.number, pr.head.sha, revision);
   manifest(directory, requestManifestSchema.parse({
@@ -144,6 +156,7 @@ async function loadRequest(gh: GitHub, revision: string, run: Run, producer?: Wo
   const request = requestManifestSchema.parse(JSON.parse(payload.text));
   if (request.binding.repositoryId !== gh.context.id || request.binding.target !== 'develop' ||
       request.binding.policySha !== revision || request.binding.baseSha !== revision ||
+      run.head_sha !== request.binding.candidateSha ||
       request.controller.runId !== run.id || request.controller.attempt !== run.run_attempt ||
       request.binding.rosterDigest !== rosterDigest(request.roster)) throw new Error('Foreign or invalid controller request');
   requireProtectedPolicy(request.binding);
@@ -351,36 +364,33 @@ export async function executionSubject(gh: GitHub, revision: string, executorRun
 // GitHub evaluates the protected controller's run-name from the immutable PR event before
 // its first job. A cancelled executor or an unavailable artifact cannot erase this binding.
 export const completedControllerSchema = runSchema.extend({ display_title: z.string() });
-function subjectFromControllerEvent(run: z.infer<typeof completedControllerSchema>, repositoryId: number, revision: string) {
+function subjectFromControllerEvent(run: z.infer<typeof completedControllerSchema>, repositoryId: number) {
   const path = `.github/workflows/${controllerFile}`;
   if (run.repository.id !== repositoryId || run.head_repository.id !== repositoryId ||
       run.event !== 'pull_request_target' || run.status !== 'completed' || run.conclusion !== 'success' ||
       ![path, `${path}@develop`, `${path}@${develop}`].includes(run.path)) throw new Error('Unexpected controller producer');
-  if (run.head_sha !== revision) return null;
   const match = /^admission-request\/([1-9]\d{0,9})\/([0-9a-f]{40})$/.exec(run.display_title);
   if (!match) return null;
+  // A pull_request_target run's head_sha is the PR head the run-name names.
+  if (match[2] !== run.head_sha) throw new Error('Controller run-name differs from its run head');
   return { candidateSha: sha.parse(match[2]), pullRequest: numericId.parse(Number(match[1])),
     request: { runId: run.id, attempt: run.run_attempt } };
 }
 
-// Older protected runs may lack the run-name. Require their authenticated manifest.
 export async function controllerSubject(gh: GitHub, revision: string, run: z.infer<typeof completedControllerSchema>) {
-  const subject = subjectFromControllerEvent(run, gh.context.id, revision);
-  if (subject) return subject;
-  const expected = await workflow(gh, controllerFile, revision);
-  if (run.head_sha !== revision) {
-    // A queued controller may predate a develop push. Trust the historical title only when
-    // its workflow blob is identical. Otherwise authenticate the exact attempt's artifact.
-    z.object({ status: z.literal('ahead') }).parse(await gh.json(`compare/${run.head_sha}...${revision}`));
-    const file = z.object({ sha }).parse(await gh.json(`contents/${expected.path}?ref=${run.head_sha}`));
-    if (file.sha === expected.blob) {
-      const historical = subjectFromControllerEvent(run, gh.context.id, run.head_sha);
-      if (historical) return historical;
-    }
-    expected.blob = file.sha;
-    expected.revision = run.head_sha;
+  const subject = subjectFromControllerEvent(run, gh.context.id);
+  if (subject) {
+    if (await currentPR(gh, subject.pullRequest) !== subject.candidateSha) throw new Error('PR head changed');
+    return subject;
   }
-  const { request } = await loadRequest(gh, run.head_sha, run, expected);
+  // Older protected runs may lack the run-name. Authenticate the exact attempt's manifest against
+  // the controller revision it declares, and never read anything at a ref the candidate controls.
+  const declared = requestManifestSchema.parse(JSON.parse((await gh.artifact(run, `admission-request-${run.run_attempt}`)).text));
+  const policySha = declared.binding.policySha;
+  z.object({ status: z.enum(['identical', 'ahead']) }).parse(await gh.json(`compare/${policySha}...${revision}`));
+  const { id, path } = await registeredWorkflow(gh, controllerFile);
+  const file = z.object({ sha }).parse(await gh.json(`contents/${path}?ref=${policySha}`));
+  const { request } = await loadRequest(gh, policySha, run, { id, path, ref: develop, revision: policySha, blob: file.sha });
   return { candidateSha: request.binding.candidateSha, pullRequest: request.binding.pullRequest,
     request: { runId: request.controller.runId, attempt: request.controller.attempt } };
 }

@@ -1,0 +1,18 @@
+{
+  "conclusion": "success",
+  "display_title": "admission-request/103/94d9916b392d38c7660c9256bcfc25a96d4eae45",
+  "event": "pull_request_target",
+  "head_branch": "feature/GOGO-19-worktree-lease",
+  "head_repository": {
+    "id": 1464166578
+  },
+  "head_sha": "94d9916b392d38c7660c9256bcfc25a96d4eae45",
+  "id": 45012305782,
+  "path": ".github/workflows/trusted-admission-controller.yml",
+  "repository": {
+    "id": 1464166578
+  },
+  "run_attempt": 1,
+  "status": "completed",
+  "workflow_id": 426480472
+}

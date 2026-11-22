@@ -1,0 +1,190 @@
+name: Guest KVM probe
+# GOGO-82 PR 1: measures whether the GitHub-hosted ubuntu-24.04 runner (the executor's label) can boot
+# the admission guest with KVM. Dispatch only, develop only, no secrets, no checkout, no candidate code.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: guest-kvm-probe
+  cancel-in-progress: false
+jobs:
+  refuse:
+    if: github.ref != 'refs/heads/develop'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Refuse non-develop ref
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          echo "::error::Guest KVM probe runs only on refs/heads/develop, refused for $REF"
+          printf '## Guest KVM probe\n\nREFUSED: ref `%s` is not `refs/heads/develop`. Nothing was measured.\n' "$REF" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+  probe:
+    if: github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      IMAGE_URL: https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64.img
+      IMAGE_SHA256: 04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+      BOOT_TIMEOUT_SECONDS: '420'
+    steps:
+      - name: Probe KVM, memory, disk and stock image boot
+        id: probe
+        shell: bash
+        run: |
+          # GitHub runs bash with -e; the probe must record every failure instead of aborting mid-way.
+          set +e
+          set -uo pipefail
+          out="$RUNNER_TEMP/kvm-probe"
+          work=/var/tmp/kvm-probe
+          mkdir -p "$out"
+          sudo mkdir -p "$work" && sudo chown "$(id -u):$(id -g)" "$work"
+          S="$out/summary.json"
+          echo '{"schemaVersion":1}' > "$S"
+          put() { local t; t=$(mktemp); jq --arg k "$1" --argjson v "${2:-null}" '.[$k] = $v' "$S" > "$t" && mv "$t" "$S"; }
+          puts() { put "$1" "$(jq -Rn --arg v "$2" '$v')"; }
+          kvm_line() { if [[ -e /dev/kvm ]]; then ls -l /dev/kvm; else echo absent; fi; }
+
+          echo '::group::Runner'
+          puts runnerImageOS "${ImageOS:-unknown}"
+          puts runnerImageVersion "${ImageVersion:-unknown}"
+          puts kernel "$(uname -r)"
+          puts os "$(. /etc/os-release && echo "$PRETTY_NAME")"
+          puts cpuModel "$(lscpu | sed -n 's/^Model name: *//p' | head -1)"
+          put cpuVirtFlags "$(grep -cE '\b(vmx|svm)\b' /proc/cpuinfo || true)"
+          put nproc "$(nproc)"
+          free -m | tee "$out/free-before.txt"
+          df -h / /var/tmp /mnt | tee "$out/df-before.txt"
+          put memTotalMiB "$(free -m | awk '/^Mem:/ {print $2}')"
+          put memAvailableMiBBefore "$(free -m | awk '/^Mem:/ {print $7}')"
+          put varTmpAvailMiBBefore "$(df -BM --output=avail /var/tmp | tail -1 | tr -dc 0-9)"
+          mnt=$(df -BM --output=avail /mnt 2>/dev/null | tail -1 | tr -dc 0-9)
+          put mntAvailMiB "${mnt:-null}"
+          echo '::endgroup::'
+
+          echo '::group::/dev/kvm'
+          puts devKvmBefore "$(kvm_line)"
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle --timeout=10 || true
+          puts devKvmAfter "$(kvm_line)"
+          if test -w /dev/kvm; then put kvmWritable true; else put kvmWritable false; fi
+          jq '{devKvmBefore, devKvmAfter, kvmWritable}' "$S"
+          echo '::endgroup::'
+
+          echo '::group::QEMU install'
+          sudo apt-get update -q > "$out/apt.log" 2>&1
+          if sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils >> "$out/apt.log" 2>&1; then
+            puts qemuSystemVersion "$(qemu-system-x86_64 --version | head -1)"
+            puts qemuImgVersion "$(qemu-img --version | head -1)"
+            puts qemuPackages "$(dpkg-query -W -f='${Package}=${Version} ' qemu-system-x86 qemu-utils)"
+          else
+            puts error qemu-install-failed
+          fi
+          echo '::endgroup::'
+
+          echo '::group::Stock image'
+          img="$work/stock.img"
+          if [[ "$(jq -r '.error // empty' "$S")" == "" ]]; then
+            if curl --fail --silent --show-error --proto =https --location --retry 3 --max-time 600 -o "$img" "$IMAGE_URL"; then
+              actual="$(sha256sum "$img" | cut -d' ' -f1)"
+              puts imageSha256 "$actual"
+              put imageBytes "$(stat -c %s "$img")"
+              if [[ "$actual" != "$IMAGE_SHA256" ]]; then
+                echo "::error::sha256 mismatch: expected $IMAGE_SHA256, got $actual"
+                puts error sha256-mismatch
+              fi
+            else
+              puts error image-download-failed
+            fi
+          fi
+          echo '::endgroup::'
+
+          echo '::group::Boot'
+          boot=not-run
+          if [[ "$(jq -r '.error // empty' "$S")" == "" ]]; then
+            serial="$out/serial.log"
+            samples="$out/samples.tsv"
+            printf 't_s\tvmrss_kib\tvmhwm_kib\tmem_available_mib\tvar_tmp_avail_mib\n' > "$samples"
+            TMPDIR="$work" qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m 6G -smp 2 -nic none -snapshot -nographic \
+              -drive "file=$img,if=virtio,format=qcow2" -no-reboot < /dev/null > "$serial" 2> "$out/qemu-stderr.log" &
+            pid=$!
+            start=$SECONDS; kernel_s=null; login_s=null; hwm=0; min_mem=999999; min_disk=999999; qemu_exit=null
+            while (( SECONDS - start < BOOT_TIMEOUT_SECONDS )); do
+              if ! kill -0 "$pid" 2>/dev/null; then wait "$pid" && qemu_exit=0 || qemu_exit=$?; break; fi
+              t=$(( SECONDS - start ))
+              rss=$(awk '/^VmRSS:/ {print $2}' "/proc/$pid/status" 2>/dev/null || echo 0)
+              h=$(awk '/^VmHWM:/ {print $2}' "/proc/$pid/status" 2>/dev/null || echo 0)
+              mem=$(awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo)
+              disk=$(df -BM --output=avail /var/tmp | tail -1 | tr -dc 0-9)
+              printf '%s\t%s\t%s\t%s\t%s\n' "$t" "${rss:-0}" "${h:-0}" "$mem" "$disk" >> "$samples"
+              (( ${h:-0} > hwm )) && hwm=${h:-0}
+              (( mem < min_mem )) && min_mem=$mem
+              (( disk < min_disk )) && min_disk=$disk
+              [[ $kernel_s == null ]] && grep -aq 'Linux version' "$serial" && kernel_s=$t
+              if grep -aqE '[a-z0-9-]+ login:' "$serial"; then login_s=$t; break; fi
+              sleep 2
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+              kill -TERM "$pid"; for _ in 1 2 3 4 5; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+              kill -KILL "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
+            fi
+            if [[ $login_s != null ]]; then boot=login
+            elif [[ $kernel_s != null ]]; then boot=kernel-only
+            # QEMU with accel=kvm exits at once when KVM cannot initialise; alive but silent is a serial problem.
+            elif [[ $qemu_exit == null ]]; then boot=no-output
+            else boot=failed; fi
+            put kernelBootSeconds "$kernel_s"
+            put loginPromptSeconds "$login_s"
+            put qemuExitBeforeLogin "$qemu_exit"
+            put qemuPeakRssMiB "$(( hwm / 1024 ))"
+            (( min_mem < 999999 )) && put minMemAvailableMiBDuringBoot "$min_mem"
+            (( min_disk < 999999 )) && put minVarTmpAvailMiBDuringBoot "$min_disk"
+            puts qemuStderrTail "$(tail -c 2000 "$out/qemu-stderr.log")"
+            truncate -s '<1M' "$serial"
+          fi
+          puts boot "$boot"
+          free -m > "$out/free-after.txt"
+          df -h / /var/tmp /mnt > "$out/df-after.txt"
+          rm -rf "$work"
+          echo '::endgroup::'
+
+          # KVM is usable only when /dev/kvm is writable and QEMU with accel=kvm reached kernel boot.
+          # undetermined = /dev/kvm writable but the boot never ran (install, download or sha256 error)
+          # or QEMU stayed up without any serial output until the timeout.
+          if [[ "$(jq -r .kvmWritable "$S")" != true ]]; then kvm=unusable
+          elif [[ $boot == login || $boot == kernel-only ]]; then kvm=usable
+          elif [[ $boot == not-run || $boot == no-output ]]; then kvm=undetermined
+          else kvm=unusable; fi
+          puts kvm "$kvm"
+          if [[ $kvm == usable && $boot == login ]]; then puts result pass; else puts result fail; fi
+          cat "$S"
+      - name: Write summary
+        if: always()
+        shell: bash
+        run: |
+          S="$RUNNER_TEMP/kvm-probe/summary.json"
+          if [[ ! -s "$S" ]]; then
+            printf '## Guest KVM probe\n\nKVM=undetermined: the probe step produced no summary.\n' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          {
+            echo '## Guest KVM probe'
+            echo
+            jq -r '"**KVM=\(.kvm // "undetermined")** · boot=\(.boot // "not-run") · result=\(.result // "fail")" + (if .error then " · error=\(.error)" else "" end)' "$S"
+            echo
+            echo '```json'
+            jq . "$S"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          jq -e '.result == "pass"' "$S" > /dev/null || { echo "::error::$(jq -r '"KVM=\(.kvm // "undetermined") boot=\(.boot // "not-run") error=\(.error // "none")"' "$S")"; exit 1; }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: guest-kvm-probe-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kvm-probe/
+          if-no-files-found: error
+          retention-days: 14

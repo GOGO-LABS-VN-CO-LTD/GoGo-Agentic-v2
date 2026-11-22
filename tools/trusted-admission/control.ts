@@ -239,18 +239,22 @@ function checksApi(gh: GitHub) {
   return `${gh.context.api}/repos/${gh.context.repository}`;
 }
 
-async function readGateRecords(gh: GitHub, run: Run, request: RequestManifest,
+async function readGateRecord(gh: GitHub, run: Run, request: RequestManifest,
+  requestArtifact: Evidence['request']['artifact'], slot: string,
+) {
+  const proof = await gh.artifact(run, `admission-job-${run.run_attempt}-${slot}`);
+  const record = jobRecordSchema.parse(JSON.parse(proof.text));
+  if (record.slot !== slot || record.executor.runId !== run.id || record.executor.attempt !== run.run_attempt ||
+      record.nonce !== request.nonce || JSON.stringify(record.requestArtifact) !== JSON.stringify(requestArtifact)) {
+    throw new Error('Executor gate artifact binding mismatch');
+  }
+  return record;
+}
+
+function readGateRecords(gh: GitHub, run: Run, request: RequestManifest,
   requestArtifact: Evidence['request']['artifact'],
 ) {
-  return Promise.all(slotsFor(request).map(async slot => {
-    const proof = await gh.artifact(run, `admission-job-${run.run_attempt}-${slot}`);
-    const record = jobRecordSchema.parse(JSON.parse(proof.text));
-    if (record.slot !== slot || record.executor.runId !== run.id || record.executor.attempt !== run.run_attempt ||
-        record.nonce !== request.nonce || JSON.stringify(record.requestArtifact) !== JSON.stringify(requestArtifact)) {
-      throw new Error('Executor gate artifact binding mismatch');
-    }
-    return record;
-  }));
+  return Promise.all(slotsFor(request).map(slot => readGateRecord(gh, run, request, requestArtifact, slot)));
 }
 
 function gateJob(job: Job | undefined): Job {
@@ -392,6 +396,51 @@ export async function executionSubject(gh: GitHub, revision: string, executorRun
       candidateSha: request.binding.candidateSha };
   } catch {
     return null;
+  }
+}
+
+const suiteJobs = (jobs: Job[], slot: string) => jobs.filter(job => job.name === `Admission / ${slot}`);
+const suiteSlot = /^Admission \/ ([a-z0-9][a-z0-9-]{0,63})$/;
+
+/**
+ * The request a protected executor attempt ran, whatever the attempt's conclusion. A failed gate
+ * uploads no record and skips `collect`, so there is no receipt to name the subject. A gate that
+ * did succeed left a record; the request it points at is authenticated as the protected
+ * controller's and the record must bind this attempt to exactly that request.
+ */
+export async function executedRequest(gh: GitHub, revision: string, executorRunId: number) {
+  const run = await gh.run(executorRunId);
+  if (run.run_attempt !== 1) throw new Error('Executor requires a fresh controller request');
+  observedProducer(run, await workflow(gh, executorFile, revision), gh.context.id, 'workflow_run');
+  if (run.status !== 'completed') throw new Error('Executor is still running');
+  const jobs = await gh.jobs(run);
+  for (const job of jobs) {
+    const slot = suiteSlot.exec(job.name ?? '')?.[1];
+    const step = job.steps.filter(entry => entry.number === gateStep);
+    if (!slot || suiteJobs(jobs, slot).length !== 1 || step.length !== 1 || step[0]?.conclusion !== 'success') continue;
+    const pointer = jobRecordSchema.parse(JSON.parse((await gh.artifact(run, `admission-job-${run.run_attempt}-${slot}`)).text));
+    const { request, payload } = await loadRequest(gh, revision, await gh.run(pointer.requestArtifact.runId));
+    await readGateRecord(gh, run, request, payload.artifact, slot);
+    return { run, jobs, request, requestArtifact: payload.artifact };
+  }
+  throw new Error('No executor gate record binds this attempt to a controller request');
+}
+
+/**
+ * Every gate of the request must have a successful host gate step and a record bound to the
+ * request and to its own job. Throws `Missing successful host gate` or `Executor gate artifact
+ * binding mismatch` for the first slot that has no such proof.
+ */
+export async function requireGates(gh: GitHub, executed: Awaited<ReturnType<typeof executedRequest>>) {
+  const { run, jobs, request, requestArtifact } = executed;
+  for (const slot of slotsFor(request)) {
+    const named = suiteJobs(jobs, slot);
+    const job = gateJob(named.length === 1 ? named[0] : undefined);
+    const record = await readGateRecord(gh, run, request, requestArtifact, slot);
+    if (job.check_run_url !== `${checksApi(gh)}/check-runs/${record.checkRunId}`) {
+      throw new Error('Executor gate artifact binding mismatch');
+    }
+    verifyGateRecord(record, request);
   }
 }
 

@@ -25,10 +25,10 @@ on:
         description: Executor run ID for receipt, or legacy CI run ID for aggregate-only
         type: string
       incomplete_run:
-        description: Protected executor run missing a gate or proof for aggregate-only
+        description: Protected executor run of the same PR and SHA with a failed host gate for aggregate-only
         type: string
       control_run:
-        description: Protected executor run with v2 and all five shards for aggregate-only
+        description: Protected executor run with every gate of the protected roster for aggregate-only
         type: string
       app_ready:
         description: Owner has completed the canary and S3 checkpoint

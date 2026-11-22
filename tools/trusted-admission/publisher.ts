@@ -5,7 +5,6 @@ import type { Evaluation } from './contract.ts';
 import { installationToken, RestChecks } from './app.ts';
 import * as control from './control.ts';
 import { GitHub, runSchema } from './github.ts';
-import type { Run } from './github.ts';
 import { policyDigestAt } from './inspect.ts';
 import type { ChecksApi, CheckWrite } from './app.ts';
 import {
@@ -420,13 +419,21 @@ export async function appChecks(env: NodeJS.ProcessEnv, key: string, policy: App
 
 const publisherFile = 'trusted-admission-publish.yml';
 const controllerPath = '.github/workflows/trusted-admission-controller.yml';
-const ciPath = '.github/workflows/ci.yml';
+const executorPath = '.github/workflows/trusted-admission-executor.yml';
 
-/** CI completion on a protected master push wakes the publisher running from protected develop. */
-export function masterTipCompletion(run: Run, repositoryId: number): boolean {
-  return run.repository.id === repositoryId && run.head_repository.id === repositoryId &&
-    (run.path === ciPath || run.path.startsWith(`${ciPath}@`)) && run.event === 'push' &&
-    run.head_branch === 'master' && run.status === 'completed';
+/**
+ * Targets whose open PRs an invalidation event re-judges, or null for any other event.
+ * A push runs the pushed ref's own YAML, so no develop workflow hears a master push. A PR merged
+ * into master is heard instead (pull_request_target closed runs the default branch's YAML), and a
+ * daily schedule covers a tip that moved any other way. The payload only routes: the sweep reads
+ * the master tip from GitHub.
+ */
+export function sweepTargets(eventName: string | undefined, event: unknown, repositoryId: number): Subject['target'][] | null {
+  if (eventName === 'push' || eventName === 'schedule') return ['develop', 'master'];
+  if (eventName !== 'pull_request_target') return null;
+  const closed = z.object({ action: z.literal('closed'), repository: z.object({ id: z.literal(repositoryId) }),
+    pull_request: z.object({ merged: z.boolean(), base: z.object({ ref: z.literal('master') }) }) }).parse(event);
+  return closed.pull_request.merged ? ['master'] : [];
 }
 
 /**
@@ -542,7 +549,7 @@ export async function main(appKey: string) {
     }
   };
   const sweepAll = async (branch: Subject['target']) => {
-    // Event-driven on every develop push; the invalidator always judges against the current tip.
+    // Develop pushes, merges into master and the daily schedule; always judged against the current tips.
     if (!await shouldSweep(gh, revision, sleep)) {
       report('develop moved; the run for the newer tip sweeps:', { revision });
       return;
@@ -563,16 +570,17 @@ export async function main(appKey: string) {
   };
 
   const eventName = process.env.GITHUB_EVENT_NAME;
+  const targets = sweepTargets(eventName, event, gh.context.id);
+  if (targets) {
+    if (targets.length === 0) report('pull request closed without a merge; no target tip moved:', { event: eventName });
+    for (const branch of targets) await sweepAll(branch);
+    return;
+  }
   if (eventName === 'workflow_run') {
     const run = z.object({ action: z.literal('completed'), workflow_run: runSchema }).parse(event).workflow_run;
-    if (masterTipCompletion(run, gh.context.id)) {
-      const current = await control.currentTarget(gh, 'master');
-      if (run.head_sha !== current) {
-        report('master moved; the run for the newer tip sweeps:', { observed: run.head_sha, current });
-        return;
-      }
-      await sweepAll('master');
-      return;
+    if (run.path !== executorPath && !run.path.startsWith(`${executorPath}@`) &&
+        run.path !== controllerPath && !run.path.startsWith(`${controllerPath}@`)) {
+      throw new Error('Unsupported workflow_run producer');
     }
     if (run.path === controllerPath || run.path.startsWith(`${controllerPath}@`)) {
       const completed = z.object({ workflow_run: control.completedControllerSchema }).parse(event).workflow_run;
@@ -600,9 +608,6 @@ export async function main(appKey: string) {
         ctxFor(candidateSha, branch, receipt?.binding.pullRequest ?? null, receipt?.binding.baseSha), receipt, denial),
     );
     if (outcome === 'nothing') report('nothing to publish:', { executorRunId: run.id });
-  } else if (eventName === 'push') {
-    await sweepAll('develop');
-    await sweepAll('master');
   } else if (eventName === 'workflow_dispatch') {
     const inputs = z.object({ inputs: z.record(z.string(), z.string()) }).parse(event).inputs;
     const { operation, target: targetInput, ...rest } = inputs;

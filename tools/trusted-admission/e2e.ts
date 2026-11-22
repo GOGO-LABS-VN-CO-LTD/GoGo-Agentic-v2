@@ -3,8 +3,9 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path';
 import { z } from 'zod';
 import { RestChecks } from './app.ts';
-import { hash, selectRoster, sha, target } from './contract.ts';
-import { currentPR, evaluation, requireCurrentBinding, runtime, trigger, verifyExecution } from './control.ts';
+import { hash, policyPath, policySchema, selectRoster, sha, target } from './contract.ts';
+import { currentPR, evaluation, executedRequest, requireCurrentBinding, requireGates, runtime, trigger,
+  verifyExecution } from './control.ts';
 import { fixtureName, fixtures } from './e2e-fixtures.ts';
 import { GitHub, numericId } from './github.ts';
 import type { Job, Run } from './github.ts';
@@ -12,7 +13,7 @@ import { approvalPolicyPath, approvalPolicySchema, authenticCheck, canonicalName
   ledgerName, newerRequest, readLedger, stillValid } from './ledger.ts';
 import type { Attempt, Decision } from './ledger.ts';
 import { history, opsName, readOps } from './queue.ts';
-import type { Evaluation, RequestManifest } from './contract.ts';
+import type { Evaluation, Policy, RequestManifest } from './contract.ts';
 
 const workflowFile = 'trusted-admission-e2e.yml';
 const runId = z.string().regex(/^[1-9]\d{0,15}$/).transform(Number).pipe(numericId);
@@ -49,13 +50,23 @@ async function timeoutEvidence(gh: GitHub) {
 }
 
 type Fixture = typeof fixtures[keyof typeof fixtures];
-type Inspected = { evaluation: Evaluation; policy: Parameters<typeof selectRoster>[0]; changedPaths: string[] };
+type Inspected = { evaluation: Evaluation; policy: Policy; changedPaths: string[] };
 
-function requireFixture(inspected: Inspected, fixture: Fixture) {
+/** policy.json of the protected checkout this harness runs from (runtime() pinned HEAD to it). */
+export function protectedPolicy(file = policyPath): Policy {
+  return policySchema.parse(JSON.parse(readFileSync(file, 'utf8')));
+}
+
+/** Gates a fixture must run: the protected roster of its scope, never a list kept in this harness. */
+export function expectedSlots(policy: Policy, fixture: Pick<Fixture, 'scope'>) {
+  return selectRoster(policy, fixture.scope).map(gate => gate.slot);
+}
+
+function requireFixture(inspected: Inspected, fixture: Fixture, policy: Policy) {
   assert.deepEqual(inspected.changedPaths.toSorted(), [...fixture.paths].sort());
   assert.equal(inspected.evaluation.scope, fixture.scope);
   assert.equal(inspected.evaluation.policyChanged, fixture.policyChanged);
-  assert.deepEqual(selectRoster(inspected.policy, fixture.scope).map(gate => gate.slot), fixture.slots);
+  assert.deepEqual(inspected.policy, policy, 'Git inspection read another policy than the protected checkout');
 }
 
 export function requireCurrentDecisionRequest(latestRequest: Attempt | null, decision: Pick<Decision, 'request'>) {
@@ -71,9 +82,10 @@ export function requireLegacyPullRequest(run: Run, binding: RequestManifest['bin
   })]).parse(run.pull_requests);
 }
 
-export function legacyGateEvidence(jobs: Job[], expectedSlots: readonly string[]) {
+export function legacyGateEvidence(jobs: Job[], expectedSlots: readonly string[], roster: readonly string[]) {
   const expected = new Set(expectedSlots);
-  return fixtures.mixed.slots.map(slot => {
+  assert.ok(expectedSlots.every(slot => roster.includes(slot)), 'Expected gate is not in the protected roster');
+  return roster.map(slot => {
     const matching = jobs.filter(job => job.name === slot);
     const successful = matching.filter(job => job.status === 'completed' && job.conclusion === 'success');
     assert.equal(successful.length, expected.has(slot) ? 1 : 0,
@@ -82,7 +94,7 @@ export function legacyGateEvidence(jobs: Job[], expectedSlots: readonly string[]
   });
 }
 
-async function legacyAggregate(gh: GitHub, id: number, binding: RequestManifest['binding'], fixture: Fixture) {
+async function legacyAggregate(gh: GitHub, id: number, binding: RequestManifest['binding'], policy: Policy, fixture: Fixture) {
   const registered = z.object({ id: numericId, path: z.literal('.github/workflows/ci.yml') })
     .parse(await gh.json('actions/workflows/ci.yml'));
   const run = await gh.run(id);
@@ -94,7 +106,7 @@ async function legacyAggregate(gh: GitHub, id: number, binding: RequestManifest[
   assert.equal(run.status, 'completed');
   requireLegacyPullRequest(run, binding);
   const jobs = await gh.jobs(run);
-  const gates = legacyGateEvidence(jobs, fixture.slots);
+  const gates = legacyGateEvidence(jobs, expectedSlots(policy, fixture), expectedSlots(policy, { scope: 'full' }));
   const aggregates = jobs.filter(job => job.name === 'integration');
   assert.equal(aggregates.length, 1);
   const aggregate = aggregates[0]!;
@@ -118,6 +130,29 @@ async function protectedExecutor(gh: GitHub, id: number, revision: string) {
   assert.equal(run.status, 'completed');
   assert.equal(run.run_attempt, 1, 'The proof-negative executor must be a fresh request, not a rerun');
   return run;
+}
+
+const gateFault = /^(?:Missing successful host gate|Executor gate artifact binding mismatch)$/;
+
+/**
+ * Proof-negative: a protected executor attempt that ran exactly this fixture's request and still
+ * lacks a gate proof. Any other failure (unsuccessful run, missing receipt, another PR or SHA,
+ * an attempt whose gates are all proven) is not this evidence.
+ */
+export async function proofNegative(gh: GitHub, revision: string, executorRunId: number, binding: RequestManifest['binding']) {
+  const executed = await executedRequest(gh, revision, executorRunId);
+  assert.deepEqual(executed.request.binding, binding, 'The incomplete executor ran another PR, SHA, base or policy');
+  let fault: unknown;
+  try {
+    await requireGates(gh, executed);
+  } catch (error) {
+    fault = error;
+  }
+  assert.ok(fault instanceof Error, 'Every gate of this executor is proven; it is not a negative');
+  assert.match(fault.message, gateFault, 'The executor must lack a host gate or a bound gate record');
+  return { runId: executed.run.id, attempt: executed.run.run_attempt, conclusion: executed.run.conclusion,
+    request: executed.request.controller, pullRequest: executed.request.binding.pullRequest,
+    candidateSha: executed.request.binding.candidateSha, fault: fault.message };
 }
 
 const previousAppSnapshot = z.object({
@@ -172,7 +207,7 @@ async function appEvidence(gh: GitHub, revision: string, inputs: z.infer<typeof 
   const fixture = inputs.fixture ? fixtures[fixtureName.parse(inputs.fixture)] : null;
   const inspected = fixture ? await evaluation(gh, pr, candidateSha, revision, branch) : null;
   if (fixture && inspected) {
-    requireFixture(inspected, fixture);
+    requireFixture(inspected, fixture, protectedPolicy());
     if (fixture.appExpected) assert.equal(expected, fixture.appExpected);
   }
   if (expected === 'success') {
@@ -273,8 +308,10 @@ async function main() {
   const candidate = sha.parse(inputs.candidate_sha);
   const inspected = await evaluation(gh, pr, candidate, revision, branch);
   const binding = { ...inspected.evaluation, repositoryId: gh.context.id, pullRequest: pr };
-  requireFixture(inspected, fixture);
-  const evaluated = { fixture: name, fixtureDigest: hash(JSON.stringify(fixture)), ...inspected };
+  const policy = protectedPolicy();
+  requireFixture(inspected, fixture, policy);
+  const slots = expectedSlots(policy, fixture);
+  const evaluated = { fixture: name, fixtureDigest: hash(JSON.stringify(fixture)), expectedSlots: slots, ...inspected };
   if (scenario === 'scope') {
     await requireCurrentBinding(gh, binding);
     return write('PASS', evaluated);
@@ -282,34 +319,28 @@ async function main() {
 
   const id = runId.parse(inputs.evidence_run);
   if (scenario === 'aggregate-only') {
-    assert.equal(name, 'mixed', 'aggregate-only requires the full v2 plus five-shard fixture');
-    const baseline = await legacyAggregate(gh, id, binding, fixture);
+    assert.equal(name, 'mixed', 'aggregate-only requires the full-roster fixture');
+    assert.deepEqual(slots, policy.roster.map(gate => gate.slot));
+    const baseline = await legacyAggregate(gh, id, binding, policy, fixture);
     await assert.rejects(verifyExecution(gh, revision, id, baseline.attempt), /Workflow producer identity/);
     const incompleteId = runId.parse(inputs.incomplete_run);
-    const incomplete = await protectedExecutor(gh, incompleteId, revision);
-    await assert.rejects(verifyExecution(gh, revision, incomplete.id, incomplete.run_attempt), error => {
-      assert.ok(error instanceof Error);
-      assert.doesNotMatch(error.message, /producer identity/, 'The negative run must be the protected executor');
-      assert.match(error.message, /executor|artifact|proof|gate|job|receipt/i,
-        'The protected executor must fail because its proof is incomplete');
-      return true;
-    });
+    const negative = await proofNegative(gh, revision, incompleteId, binding);
+    await assert.rejects(verifyExecution(gh, revision, negative.runId, negative.attempt));
     const controlId = runId.parse(inputs.control_run);
     assert.notEqual(incompleteId, controlId);
     const controlRun = await protectedExecutor(gh, controlId, revision);
     const control = await verifyExecution(gh, revision, controlRun.id, controlRun.run_attempt);
     assert.deepEqual(control.binding, binding);
-    assert.deepEqual(control.verifiedJobs.map(job => job.slot), fixture.slots);
+    assert.deepEqual(control.verifiedJobs.map(job => job.slot), slots);
     await requireCurrentBinding(gh, binding);
-    return write('PASS', { ...evaluated, baseline,
-      negative: { runId: incomplete.id, attempt: incomplete.run_attempt, conclusion: incomplete.conclusion }, control,
-      failBefore: 'legacy integration aggregate and a protected executor missing proof were insufficient',
-      passAfter: 'protected verifier accepted only the full v2 plus five-shard receipt' });
+    return write('PASS', { ...evaluated, roster: slots, baseline, negative, control,
+      failBefore: 'legacy integration aggregate and a protected executor missing a gate proof were insufficient',
+      passAfter: 'protected verifier accepted only the receipt with every gate of the protected roster' });
   }
 
   const receipt = await verifyExecution(gh, revision, id, 1);
   assert.deepEqual(receipt.binding, binding);
-  assert.deepEqual(receipt.verifiedJobs.map(job => job.slot), fixture.slots);
+  assert.deepEqual(receipt.verifiedJobs.map(job => job.slot), slots);
   return write('PASS', { ...evaluated, receipt });
 }
 

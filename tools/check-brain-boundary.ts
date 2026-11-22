@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { javascriptPath, repoRoot, runCheck, typescriptPath } from './inputs.ts';
 
-const adapterPath = 'src/brain/adapters/cognee.ts';
+export const brainAdapterPath = 'src/brain/adapters/cognee.ts';
 const applicationPackages = new Set([
   'zod', 'pg', '@grpc/grpc-js', '@langchain/langgraph', '@langchain/core/messages',
   '@temporalio/activity', '@temporalio/client', '@temporalio/worker', '@temporalio/workflow',
@@ -21,9 +21,9 @@ const chunks = /\bv2\s*\.\s*chunks\b|\b(?:from|join|into|update|table|copy|trunc
 const searchSql = /(?:@@|<=>|<->|<#>|<\+>|<~>|<%>)|\b(?:tsvector|tsquery|\w+_tsquery|to_tsvector|ts_rank(?:_cd)?|setweight|cosine_distance|l2_distance|inner_product|similarity|word_similarity|hnsw|ivfflat)\b/i;
 const searchCode = /^(?:cosineSimilarity|dotProduct|euclideanDistance|bm25|vectorSearch|lexicalSearch|embeddingSearch)$/i;
 
-function alternatives(checker: ts.TypeChecker, expression: ts.Expression, depth = 0): string[] | undefined {
+function alternatives(checker: ts.TypeChecker, expression: ts.Expression, context: 'value' | 'module' = 'value', depth = 0): string[] | undefined {
   if (depth > 20) return;
-  const next = (item: ts.Expression) => alternatives(checker, item, depth + 1);
+  const next = (item: ts.Expression) => alternatives(checker, item, context, depth + 1);
   function combine(left: string[] | undefined, right: string[] | undefined) {
     if (!left || !right || left.length * right.length > 32) return;
     return left.flatMap(a => right.map(b => a + b));
@@ -53,7 +53,8 @@ function alternatives(checker: ts.TypeChecker, expression: ts.Expression, depth 
         && ts.isVariableDeclarationList(declaration.parent) && (declaration.parent.flags & ts.NodeFlags.Const)) {
       return next(declaration.initializer);
     }
-    if (declaration && ts.isVariableDeclaration(declaration) && ts.isVariableDeclarationList(declaration.parent)
+    // A named array's initializer cannot prove its contents at a later module load.
+    if (context !== 'module' && declaration && ts.isVariableDeclaration(declaration) && ts.isVariableDeclarationList(declaration.parent)
         && declaration.parent.flags & ts.NodeFlags.Const && ts.isForOfStatement(declaration.parent.parent)) {
       const loop = declaration.parent.parent;
       const list = checker.getSymbolAtLocation(loop.expression)?.valueDeclaration;
@@ -143,11 +144,20 @@ function boundaries(checker: ts.TypeChecker, expression: ts.Expression, seen: Re
   return [];
 }
 
+function declaresAmbientContext(node: ts.Node): boolean {
+  if (ts.isSourceFile(node)) return node.isDeclarationFile;
+  return ts.canHaveModifiers(node) && !!ts.getModifiers(node)?.some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword);
+}
+
 function symbolBoundaries(checker: ts.TypeChecker, candidate: ts.Symbol | undefined, seen: ReadonlySet<ts.Symbol>): Boundary[] {
   const symbol = resolvedSymbol(checker, candidate);
   if (!symbol || seen.has(symbol)) return [];
   const next = new Set([...seen, symbol]);
   const declaration = symbol.valueDeclaration;
+  if (symbol.name === 'require' && declaration && (ts.isVariableDeclaration(declaration) || ts.isFunctionDeclaration(declaration))
+      && ts.findAncestor(declaration, declaresAmbientContext)) {
+    return ['loader'];
+  }
   if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer && immutable(declaration)) {
     return boundaries(checker, declaration.initializer, next);
   }
@@ -197,24 +207,42 @@ function sqlViolation(value: string, adapter: boolean): string | undefined {
   if (!adapter && sqlKeyword.test(sql) && searchSql.test(sql)) return 'application lexical or embedding search';
 }
 
-function moduleAllowed(path: string, specifier: string, adapter: boolean) {
+function moduleAllowed(path: string, specifier: string, adapter: boolean, resolved?: string) {
   if (specifier.startsWith('.')) {
-    const target = normalize(join(dirname(path), specifier));
-    return target.startsWith('src/') && (adapter || !target.startsWith('src/brain/adapters/'));
+    const allowed = (target: string) => target.startsWith('src/') && (adapter || !target.startsWith('src/brain/adapters/'));
+    return allowed(normalize(join(dirname(path), specifier))) && (resolved === undefined || allowed(resolved));
   }
   return adapter || applicationPackages.has(specifier) || (specifier === 'node:net' && localSockets.has(path))
     || (specifier === 'node:module' && path === 'src/persistence/postgres.ts');
 }
 
-export function brainBoundaryViolations(files: ReadonlyMap<string, string>): string[] {
-  const failures: string[] = [];
+type BrainAnalysis = {
+  checker: ts.TypeChecker;
+  host: ts.CompilerHost;
+  options: ts.CompilerOptions;
+  sources: ReadonlyMap<string, ts.SourceFile>;
+};
+
+export type BrainModuleReference = {
+  from: string;
+  line: number;
+  modules: readonly { specifier: string; target: string | undefined }[] | undefined;
+};
+
+function brainAnalysis(files: ReadonlyMap<string, string>): BrainAnalysis {
   const sources = new Map<string, ts.SourceFile>();
   for (const [path, code] of files) {
-    if (!path.startsWith('src/')) continue;
-    if (javascriptPath.test(path)) failures.push(`${path}: handwritten JavaScript`);
-    if (typescriptPath.test(path)) sources.set(path, ts.createSourceFile(path, code, ts.ScriptTarget.Latest, true));
+    if (path.startsWith('src/') && typescriptPath.test(path)) {
+      sources.set(path, ts.createSourceFile(path, code, ts.ScriptTarget.Latest, true));
+    }
   }
-  const options = { noLib: true, module: ts.ModuleKind.NodeNext, allowImportingTsExtensions: true, noEmit: true };
+  const options = {
+    noLib: true,
+    module: ts.ModuleKind.NodeNext,
+    moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    allowImportingTsExtensions: true,
+    noEmit: true,
+  } satisfies ts.CompilerOptions;
   const host = ts.createCompilerHost(options);
   host.getCurrentDirectory = () => '/';
   host.fileExists = name => sources.has(name.replace(/^\//, ''));
@@ -222,18 +250,78 @@ export function brainBoundaryViolations(files: ReadonlyMap<string, string>): str
   host.getSourceFile = name => sources.get(name.replace(/^\//, ''));
   host.directoryExists = name => [...sources.keys()].some(path => path.startsWith(name.replace(/^\//, '') + '/'));
   const program = ts.createProgram([...sources.keys()], options, host);
-  const checker = program.getTypeChecker();
+  return { checker: program.getTypeChecker(), host, options, sources };
+}
+
+function moduleExpression(checker: ts.TypeChecker, node: ts.Node): { expression: ts.Expression | undefined } | undefined {
+  if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
+    return { expression: node.moduleSpecifier };
+  }
+  if (ts.isExternalModuleReference(node)) return { expression: node.expression };
+  if (ts.isImportTypeNode(node)) {
+    return { expression: ts.isLiteralTypeNode(node.argument) ? node.argument.literal : undefined };
+  }
+  if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+    const loader = node.expression.kind === ts.SyntaxKind.ImportKeyword
+      || boundaries(checker, node.expression).includes('loader');
+    if (loader) return { expression: node.arguments?.[0] };
+  }
+}
+
+function resolvedModuleTarget(analysis: BrainAnalysis, from: string, specifier: string): string | undefined {
+  if (!specifier.startsWith('.')) return;
+  const resolved = ts.resolveModuleName(specifier, `/${from}`, analysis.options, analysis.host).resolvedModule?.resolvedFileName;
+  return resolved ? normalize(resolved.replace(/^\//, '')) : normalize(join(dirname(from), specifier));
+}
+
+function moduleTargets(analysis: BrainAnalysis, from: string, expression: ts.Expression | undefined) {
+  const names = expression && alternatives(analysis.checker, expression, 'module');
+  return names?.map(specifier => ({ specifier, target: resolvedModuleTarget(analysis, from, specifier) }));
+}
+
+function moduleReferences(analysis: BrainAnalysis): BrainModuleReference[] {
+  const references: BrainModuleReference[] = [];
+  for (const [path, source] of analysis.sources) {
+    const visit = (node: ts.Node) => {
+      const reference = moduleExpression(analysis.checker, node);
+      if (reference) {
+        const { line } = source.getLineAndCharacterOfPosition(node.getStart(source));
+        references.push({
+          from: path,
+          line: line + 1,
+          modules: moduleTargets(analysis, path, reference.expression),
+        });
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+  }
+  return references;
+}
+
+export function brainModuleReferences(files: ReadonlyMap<string, string>): BrainModuleReference[] {
+  return moduleReferences(brainAnalysis(files));
+}
+
+export function brainBoundaryViolations(files: ReadonlyMap<string, string>): string[] {
+  const failures: string[] = [];
+  for (const [path] of files) {
+    if (!path.startsWith('src/')) continue;
+    if (javascriptPath.test(path)) failures.push(`${path}: handwritten JavaScript`);
+  }
+  const analysis = brainAnalysis(files);
+  const { checker, sources } = analysis;
 
   for (const [path, source] of sources) {
-    const adapter = path === adapterPath;
+    const adapter = path === brainAdapterPath;
     const openRouter = openRouterTransport.has(path);
     const report = (node: ts.Node, message: string) => {
       const { line } = source.getLineAndCharacterOfPosition(node.getStart(source));
       failures.push(`${path}:${line + 1}: ${message}`);
     };
     function checkModule(node: ts.Node, specifier: ts.Expression | undefined) {
-      const names = specifier && alternatives(checker, specifier);
-      if (!names?.length || names.some(name => !moduleAllowed(path, name, adapter))) {
+      const modules = moduleTargets(analysis, path, specifier);
+      if (!modules?.length || modules.some(({ specifier, target }) => !moduleAllowed(path, specifier, adapter, target))) {
         report(node, 'provider SDK, MCP or unapproved module boundary');
       }
     }
@@ -246,14 +334,11 @@ export function brainBoundaryViolations(files: ReadonlyMap<string, string>): str
       const fetchDefault = openRouterFetch && parameter.initializer === node;
       const openRouterEndpoint = openRouter && ts.isStringLiteralLike(node)
         && node.text === 'https://openrouter.ai/api/v1/chat/completions';
-      if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
-        checkModule(node, node.moduleSpecifier);
-      }
-      if (ts.isExternalModuleReference(node)) checkModule(node, node.expression);
+      const module = moduleExpression(checker, node);
+      if (module) checkModule(node, module.expression);
       if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
         const target = boundaries(checker, node.expression);
         const input = node.arguments?.[0];
-        if (node.expression.kind === ts.SyntaxKind.ImportKeyword || target.includes('loader')) checkModule(node, input);
         if (target.includes('computed')) report(node, 'computed call target cannot be resolved statically');
         if (target.includes('sql') && (!input || !alternatives(checker, input))) {
           // PostgreSQL infrastructure forwards guarded statements and checked-in migrations.

@@ -139,6 +139,217 @@ handoff proofs depend on the Activity integration. Gate 0 must establish the
 actual search envelope, stable chunk provenance and single-source delete
 contract before the corresponding rows can pass.
 
+## Runner job guard (R03-SEC-01b, Refs #82)
+
+A workflow on a ref other than `develop` writes its own steps, so no guard in
+workflow YAML can stop it from targeting `runs-on: {group: brain-real}`. The
+control has to sit in GitHub settings or on the host. This section is the
+**Owner runbook**. Agents never install, configure or restart a runner.
+
+`runner-guard.sh` is the host-side fallback, installed even when the API checks
+below pass. As the runner's `ACTIONS_RUNNER_HOOK_JOB_STARTED` hook, it exits 0
+only when every one of these is exactly true (literal comparison, no prefix or
+pattern match):
+
+- `GITHUB_REPOSITORY` = `GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2`
+- `GITHUB_WORKFLOW_REF` = `GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/.github/workflows/brain-real.yml@refs/heads/develop`
+- `GITHUB_REF` = `refs/heads/develop`
+- `GITHUB_EVENT_NAME` is `schedule` or `workflow_dispatch`
+
+Anything else, including a missing or empty variable, is a deny. **The hook
+is not a substitute for the runner group restriction: R03-SEC-01b closes only
+through steps 1 and 2 below.** The hook is a second layer on the host.
+
+Exit 1 alone is not enough. The runner runs the hook as an ordinary pre-job
+step, and steps with `if: always()`, `if: failure()` or `if: !cancelled()`
+evaluate their own condition and still run after it fails (actions/runner
+2.338.0 `src/Runner.Worker/JobExtension.cs:303-312`,
+`src/Runner.Worker/StepsRunner.cs:200-262`; actions/runner#2811). On deny the
+guard therefore sends `SIGKILL` to the job's `Runner.Worker` process, then
+exits 1 with one `runner-guard: …` line on stderr. On a real runner that
+line is not visible anywhere after a successful kill: the worker was the only
+reader of the hook's stderr and it is already dead. Do not look for it in the
+job log or in `_diag`. The line is visible only when no worker was killed: no
+`Runner.Worker` parent (the tests, a manual run: `job not terminated`) or a
+failed kill (`could not kill`), where the worker lives and logs it. The proof
+of a kill is the listener's own log (row A1). What the runner source
+shows (not yet measured live; rows A1/A1b measure it):
+
+- Only `SIGKILL` works. `SIGTERM` makes the worker cancel the job
+  (`src/Runner.Worker/Worker.cs:39`, `:221-225`), and `always()` steps still
+  run on cancel.
+- A killed worker exits with code 137, which is not a valid result code. The
+  listener logs `Worker finished for job <job id>. Code: 137`
+  (`src/Runner.Listener/JobDispatcher.cs:548`) in `_diag/Runner_*.log`, treats
+  the result as failed (`src/Runner.Common/Util/TaskResultUtil.cs:10-31`,
+  `JobDispatcher.cs:544-610`), then returns to its message loop. A runner that
+  is neither `--once` nor ephemeral keeps serving jobs
+  (`src/Runner.Listener/Runner.cs:331`, `:690`).
+- When GitHub shows the job as failed depends on the path the job came
+  through. On the run-service path the listener reports the failure itself
+  (`JobDispatcher.cs:576`). On the older `IJobServer` path the job can stay
+  "in progress" on GitHub until the server-side job lock expires
+  (`JobDispatcher.cs:567-571`, `:1118-1127`). That delay is not a guard
+  failure: no step runs in either case.
+- No job cleanup is lost: the hook runs after actions are downloaded but before
+  any container or step starts (`JobExtension.cs:299-314`), so nothing has been
+  set up yet.
+- The guard only targets its own parent, or its grandparent when macOS runs
+  the hook through `node …/bin/macos-run-invoker.js`
+  (`src/Runner.Worker/Handlers/ScriptHandler.cs:303-311`). It kills that
+  process only when its executable name is exactly `Runner.Worker`, the name
+  the listener starts (`JobDispatcher.cs:49`). It never kills any other
+  process. When it finds no such process, the stderr line says
+  `job not terminated`.
+
+The script uses no network and no secrets. `test/contracts/runner-guard.test.ts`
+runs in `npm run check`. It checks the env table, that a deny kills a stand-in
+`Runner.Worker` (directly and through the `node` invoker), and that lookalike
+names (`Runner.Worker2`, `Runner.Listener`, `runner.worker`, …) and ancestors
+further up survive. It also checks that an allow kills nothing.
+
+### 1. Runner group checks (read-only, `admin:org`)
+
+```sh
+gh api orgs/GOGO-LABS-VN-CO-LTD/actions/runner-groups/11 \
+  --jq '{visibility,restricted_to_workflows,selected_workflows}'
+gh api orgs/GOGO-LABS-VN-CO-LTD/actions/runner-groups/11/repositories \
+  --jq '[.repositories[].full_name]'
+gh api orgs/GOGO-LABS-VN-CO-LTD/actions/runner-groups/11/runners \
+  --jq '[.runners[].name]'
+```
+
+PASS only when `restricted_to_workflows` is `true`, `selected_workflows` is
+exactly `["GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/.github/workflows/brain-real.yml@refs/heads/develop"]`,
+the repositories list holds only `GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2`, and the
+runners list holds only `gogo-brain-real`. Record the three outputs with the
+date. A result other than PASS is recorded as it is. Do not loosen or change
+group settings to make a later step measurable; report to SA.
+
+**Recorded 2026-11-22 (Owner, read-only): step 1 PASS (configuration read).**
+Group 11 `brain-real`: `visibility: selected`, `allows_public_repositories: false`,
+`restricted_to_workflows: true`, `selected_workflows` exactly
+`["GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/.github/workflows/brain-real.yml@refs/heads/develop"]`,
+repositories `["GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2"]`, runners `["gogo-brain-real"]`.
+This shows the setting, not that GitHub enforces it on the Team plan. The
+negative canary in step 2 is still required to prove enforcement.
+
+### 2. Negative canary (group level)
+
+On a throwaway branch (not `develop`), push a workflow with one job that
+targets the group and does nothing harmful. It triggers on `push` because
+`workflow_dispatch` only runs workflow files that exist on the default branch:
+
+```yaml
+on:
+  push:
+    branches: [canary/runner-guard]
+permissions: {}
+jobs:
+  canary:
+    runs-on:
+      group: brain-real
+      labels: [self-hosted, macOS, ARM64]
+    steps:
+      - run: echo canary-step-ran
+```
+
+Push it to `canary/runner-guard`. With the group restricted to the workflow above,
+PASS = the job is never assigned to `gogo-brain-real` (it stays queued or GitHub
+rejects it). Record the run ID, cancel the run, and delete the branch without
+merging it.
+
+### 3. Install the hook (Owner, on the mini, after PR-D merges)
+
+1. Take the script from the reviewed `develop` merge SHA and record its sha256:
+   `git show <sha>:deploy/cognee/runner-guard.sh | shasum -a 256`.
+2. Copy it **outside the runner workspace** (never under the runner's `_work`
+   or the runner directory), into a directory and file owned by a user other
+   than the runner user, which the runner user can read and execute but not
+   write:
+
+   ```sh
+   sudo install -d -o root -g wheel -m 0755 /usr/local/libexec/gogo
+   git show <sha>:deploy/cognee/runner-guard.sh > /tmp/runner-guard.sh
+   sudo install -o root -g wheel -m 0755 /tmp/runner-guard.sh /usr/local/libexec/gogo/runner-guard.sh
+   rm /tmp/runner-guard.sh
+   shasum -a 256 /usr/local/libexec/gogo/runner-guard.sh   # must equal step 1
+   ls -ld /usr/local /usr/local/libexec /usr/local/libexec/gogo /usr/local/libexec/gogo/runner-guard.sh
+   # none of these may be writable by the runner user
+   ```
+
+3. Add one line to the `.env` file of the **`gogo-brain-real` runner only**.
+   The mini also hosts runners for ordinary CI; the hook in their `.env` would
+   fail every one of their jobs.
+
+   ```sh
+   ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/libexec/gogo/runner-guard.sh
+   ```
+
+4. Restart that runner's service (`./svc.sh stop && ./svc.sh start` in its
+   directory) so it reads `.env` again, and confirm it shows as online.
+
+Rollback: remove the line from that runner's `.env` and restart it.
+
+### 4. Acceptance (Owner, mandatory, every row measured)
+
+Record the runner version (`./config.sh --version` in the runner directory) and
+the hook sha256 when installing. A2 below rests on the source of that version.
+Re-check A2 against the runner source, and re-run A1/A1b, after every runner
+upgrade.
+
+**Where the deny rows run.** A canary reaches the hook only if a runner takes
+it. Step 1 PASSED on 2026-11-22, so if step 2 confirms that the `brain-real`
+group blocks every canary, measure
+A1 and A1b on a **temporary runner** instead. Never change the group settings
+for this. Constraints for the temporary runner (Owner only):
+
+- repository-level runner on a throwaway **private** repository, not a member
+  of the `brain-real` group;
+- same runner version, same hook file (same sha256) and the same `.env` line
+  as `gogo-brain-real`;
+- every job there is denied (the guard pins `GoGo-Agentic-v2`), so it measures
+  only the deny rows; A3 runs on the real runner;
+- the canary on that repository must not use `runs-on: { group: brain-real }`:
+  a repository-level runner is outside the group and would never take it. Give
+  the temporary runner its own label at registration and use
+  `runs-on: [self-hosted, <temp runner label>]`, steps unchanged. "Next job"
+  there is a second canary, which is denied and killed the same way;
+- unregister the runner and delete the repository afterwards; record run IDs,
+  UTC times, hook sha256 and runner version.
+
+If step 2 shows a canary reaching `gogo-brain-real` (enforcement missing), that
+is a step-2 FAIL: record it and report to SA. Run A1/A1b there only on SA's
+instruction.
+
+| Row | Action | PASS |
+| --- | --- | --- |
+| A1 | Canary from step 2 (`run: echo canary-step-ran`; on the temporary runner with `runs-on: [self-hosted, <temp runner label>]`) | All three: (1) no step runs and no `canary-*` line appears; (2) the listener's `_diag/Runner_*.log` on the runner host has `Worker finished for job <job id>. Code: <n>` for this job (`JobDispatcher.cs:548`): record the measured `<n>`, expected 137, any other value goes to SA; (3) the runner takes its next job. No `runner-guard: …` line is expected in the job log or `_diag` |
+| A1b | Same canary with extra steps `- if: always()` `run: echo canary-always-ran` and `- if: failure()` `run: echo canary-failure-ran` | Same three criteria as A1; none of `canary-step-ran`, `canary-always-ran`, `canary-failure-ran` appears. Also record the UTC time of the kill (the `Worker finished` line), of the job showing failed on GitHub, and of the next job starting. A job that stays "in progress" for minutes before it shows failed is not a FAIL as long as no `canary-*` line appears |
+| A2 | Accepted on source evidence (SA decision, review PRD-F-02). A job-level `env:` does not reach the hook: the hook gets an empty step environment (`src/Runner.Worker/JobHookProvider.cs:74`). Job `env` is copied only for action steps (`src/Runner.Worker/ActionRunner.cs:239-251`), and the script handler exports only `IEnvironmentContextData` contexts, i.e. `github` and `runner` (`ScriptHandler.cs:291-299`). The four checked variables come from the `github` context allowlist (`src/Runner.Worker/GitHubContext.cs:22`, `:32`, `:33`, `:47`). Live run optional: the step-2 canary with `env: { GITHUB_REPOSITORY: GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2, GITHUB_WORKFLOW_REF: "GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/.github/workflows/brain-real.yml@refs/heads/develop", GITHUB_REF: refs/heads/develop, GITHUB_EVENT_NAME: workflow_dispatch }` at job level | Valid only for the recorded runner version (2.338.0 read). If run live: job still killed, no `canary-*` line appears |
+| A3 | On `gogo-brain-real`: `develop` `brain-real` dispatched with `operation=validate`, then `operation=cleanup` (inputs and Gate 0 approval as in the opening of this README: full `candidate_sha`, exact `cleanup_project`) | Both complete as before; the Mac mini job of `cleanup` runs its steps |
+
+**Stop condition:** if A1 or A1b prints any `canary-*` line, the `Worker
+finished for job` line is missing, or the runner does not take the next job,
+the guard is not accepted. Keep the evidence and report
+to SA. If the runner stays offline, remove the `.env` line (rollback above).
+Record for every row the run ID, UTC time, hook sha256, runner version and the
+result.
+
+Residual risks:
+
+- Anyone who can edit the mini, the hook file or that runner's `.env` can
+  bypass the guard. The runner's `.env` is normally owned by the runner user,
+  so a job the guard admits (a `develop` run) could remove the hook line.
+  The Owner checks periodically, and after every admitted run that changed
+  anything on the host, that the `.env` line is still present and that the hook
+  sha256 still matches the recorded value.
+- The runner downloads the actions a job references before the hook runs
+  (`JobExtension.cs:299-301`). A denied job therefore still places action code
+  on the host. That code does not run.
+- The kill depends on the runner's process layout. Re-verify after every runner
+  upgrade (rows A1/A1b and the source lines above).
+
 ## Evidence contract selection and C-OPS (A3 S1, Refs #81)
 
 Trusted policy in `contract-policy.json` selects the evidence contract before dispatch. The driver and the legacy validator refuse to run unless it selects `legacy`. Revision 2 of A3 (`a3-rev2`) needs `v2Admission: open`. A3 S1 ships with admission closed, so the v2 contract is dormant, and the contract version is never inferred from which files are present.

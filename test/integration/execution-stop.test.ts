@@ -13,7 +13,7 @@ import { canonicalDigest } from '../../src/contracts/digests.ts';
 import type { ExecutionProvider, ProcessIdentity, StopResult } from '../../src/contracts/execution.ts';
 import { submitExecution } from '../../src/execution/index.ts';
 import { ExecutionInventory } from '../../src/execution/internal/inventory.ts';
-import { ProcessLifecycle, SLOT_LABEL } from '../../src/execution/internal/process-lifecycle.ts';
+import { ProcessLifecycle, redactOutput, SLOT_LABEL } from '../../src/execution/internal/process-lifecycle.ts';
 import type { Limits, RunningProcess } from '../../src/execution/internal/process-lifecycle.ts';
 import { dockerClient } from '../../src/launcher/docker.ts';
 import type { DockerClient } from '../../src/launcher/docker.ts';
@@ -297,7 +297,7 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     const recording: DockerClient = async (argv, options) => {
       const result = await docker(argv, options);
       exchanges.push(JSON.stringify({ argv: argv.slice(0, 2).concat(argv.slice(-2)), code: result.code, interrupted: result.interrupted,
-        output: result.output.slice(0, 400), stderr: (result.stderr ?? '').slice(0, 400) }));
+        output: redactOutput(result.output.slice(0, 400)), stderr: redactOutput((result.stderr ?? '').slice(0, 400)) }));
       return result;
     };
     const subject = lifecycle(recording);

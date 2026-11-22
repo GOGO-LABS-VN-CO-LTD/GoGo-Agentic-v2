@@ -229,10 +229,13 @@ export class ProcessLifecycle {
     const deadline = Date.now() + limits.startMs;
     let state: SupervisorState | null = null;
     while (Date.now() < deadline) {
-      state = await this.state(containerId, true);
+      state = await this.state(containerId);
       if (state?.identity || state?.readiness || settled) break;
       await delay(POLL_MS);
     }
+    // Acknowledge only after a successful read. The supervisor of a run that already ended exits
+    // on the acknowledgement and takes this exec with it, so its result is not used.
+    if (state?.identity || state?.readiness) await this.state(containerId, true);
     if (!state?.identity) {
       await this.docker(['kill', '--signal', 'KILL', containerId], { timeout: limits.verifyMs });
       return { kind: 'ended', result: await this.#quarantine(record, 'readiness_timeout', containerId, null) };

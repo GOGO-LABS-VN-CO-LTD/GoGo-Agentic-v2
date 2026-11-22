@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { randomBytes, randomUUID } from 'node:crypto';
+import {
+  chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ExecutionInventory } from '../../src/execution/internal/inventory.ts';
 import { InventoryStopAuthority, SavedWorkStore } from '../../src/execution/internal/saved-work.ts';
+import { ProviderSlots } from '../../src/launcher/slots.ts';
+import type { MutationGuard, WorkspaceMutationFence } from '../../src/execution/internal/saved-work.ts';
 import { stopEvidence } from '../../src/contracts/execution.ts';
 import type { StopResult } from '../../src/contracts/execution.ts';
 import {
@@ -61,20 +65,50 @@ function stopped(bound: WorkspaceBinding, attemptId: string): Extract<StopResult
     killed: false, observation, evidence: stopEvidence(observation), recordedAt: new Date().toISOString() };
 }
 
+// Mirrors the slot claim: the issue order is minted once per slot nonce and survives every later write.
+let issued = 0;
 function recordStopped(inventory: ExecutionInventory, bound: WorkspaceBinding,
-  receipt: Extract<StopResult, { outcome: 'verified_stopped' }>): void {
+  receipt: Extract<StopResult, { outcome: 'verified_stopped' }>, updatedAt = new Date().toISOString()): void {
   inventory.write({ version: 1, slotNonce: receipt.identity.slotNonce, phase: 'stopped', path: bound.path, provider: 'codex',
     tenant: 'a'.repeat(64), request: receipt.identity.invocationId, attemptId: receipt.identity.attemptId,
     invocationId: receipt.identity.invocationId, sessionId: bound.sessionId, hostId: receipt.identity.hostId,
     bootId: receipt.identity.bootId, daemonId: receipt.identity.daemonId,
     containerName: `g5-${receipt.identity.slotNonce}`, containerId: receipt.identity.containerId,
-    identity: receipt.identity, stop: receipt, updatedAt: new Date().toISOString(),
+    identity: receipt.identity, stop: receipt, updatedAt,
     exitObserved: { containerId: receipt.identity.containerId, exitCode: 0,
       signals: { requestedSignal: 'TERM', signalDelivery: 'confirmed', killed: false } },
-    startDispatched: true, procView: 'b'.repeat(64) });
+    startDispatched: true, procView: 'b'.repeat(64),
+    issue: inventory.read(receipt.identity.slotNonce)?.issue ?? ++issued });
 }
 
-const allowMutation = { withMutation: <T>(_binding: WorkspaceBinding, work: () => Promise<T> | T) => Promise.resolve(work()) };
+const held: MutationGuard = { assertHeld: () => Promise.resolve() };
+const allowMutation: WorkspaceMutationFence = { withMutation: (_binding, work) => Promise.resolve(work(held)) };
+
+function workspace(prefix: string) {
+  const temporary = mkdtempSync(join(tmpdir(), prefix));
+  const repo = repository(temporary, 'repo');
+  const allocation = join(temporary, 'tenant', 'trees');
+  mkdirSync(dirname(allocation), { recursive: true });
+  const manifest = entry(gogo, repo, join(temporary, 'tenant'), allocation, 'credential');
+  const registry = new TrustedWorkspaceRegistry([manifest]);
+  const inventory = new ExecutionInventory(join(temporary, 'inventory'));
+  const authority = new InventoryStopAuthority(inventory);
+  const artifacts = join(temporary, 'tenant', 'artifacts');
+  const tree = (runId: string, goalId: string, epoch: number) => {
+    const bound = binding(manifest, gogo, runId, goalId, epoch);
+    return { bound, root: createLinkedWorktree(repo, manifest, bound) };
+  };
+  const stop = (bound: WorkspaceBinding, attemptId: string) => {
+    const receipt = stopped(bound, attemptId);
+    recordStopped(inventory, bound, receipt);
+    return receipt;
+  };
+  const leftovers = () => [...readdirSync(allocation).filter(name => name.startsWith('.restore-') || name.startsWith('.backup-')),
+    ...readdirSync(artifacts).filter(name => !name.endsWith('.json') || name.endsWith('.restore.json'))
+      .filter(name => !name.endsWith('.pack'))];
+  return { temporary, repo, manifest, registry, inventory, authority, artifacts, tree, stop, leftovers,
+    remove: () => rmSync(temporary, { recursive: true, force: true }) };
+}
 
 void test('G5 workspace: physical trees are run-bound and caller scope fences every path', () => {
   const temporary = mkdtempSync(join(tmpdir(), 'g5-worktree-unit-'));
@@ -188,6 +222,187 @@ void test('G5 workspace: saved work is run-namespaced, object-complete and crash
     rmSync(objectPath, { force: true });
     await restarted.restore(source, target, 'nested/id', allowMutation);
     assert.equal(git(targetRoot, 'show', ':staged.txt'), 'staged version', 'staged bytes survive loss of the source object');
+  } finally { rmSync(temporary, { recursive: true, force: true }); }
+});
+
+void test('G5 workspace: removal needs the full binding and committed work stays inside the allowlist', () => {
+  const fixture = workspace('g5-saved-scope-unit-');
+  try {
+    const { bound, root } = fixture.tree('source-run', 'goal-1', 1);
+    const store = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority);
+    writeFileSync(join(root, 'staged.txt'), 'dirty\n');
+    store.capture(bound, 'kept', fixture.stop(bound, 'attempt-1'));
+    // G5S2-F-05: the same run with another session or lease epoch does not own the artifact.
+    assert.throws(() => store.remove({ ...bound, sessionId: 'other-session' }, 'kept'), /saved_work_binding_mismatch/);
+    assert.throws(() => store.remove({ ...bound, leaseEpoch: 9 }, 'kept'), /saved_work_binding_mismatch/);
+    assert.equal(store.read(bound, 'kept').artifactId, 'kept', 'a foreign binding removes nothing');
+    store.remove(bound, 'kept');
+    assert.throws(() => store.read(bound, 'kept'), /ENOENT/);
+    assert.deepEqual(readdirSync(fixture.artifacts), [], 'removal leaves no manifest or pack behind');
+
+    // G5S2-F-09: a commit made after base is restored by checkout, so its paths obey the allowlist too.
+    git(root, 'checkout', '-q', '--', 'staged.txt');
+    writeFileSync(join(root, 'README.md'), 'committed outside the allowlist\n');
+    git(root, 'add', 'README.md');
+    writeFileSync(join(root, 'README.md'), 'clean outside allowlist\n');
+    assert.throws(() => store.capture(bound, 'staged-only', fixture.stop(bound, 'attempt-staged')), /workspace_path_denied/);
+    git(root, 'restore', '--worktree', 'README.md');
+    git(root, 'commit', '-qam', 'outside');
+    assert.throws(() => store.capture(bound, 'outside', fixture.stop(bound, 'attempt-2')), /workspace_path_denied/);
+    git(root, 'revert', '--no-edit', 'HEAD');
+    assert.throws(() => store.capture(bound, 'reverted', fixture.stop(bound, 'attempt-3')), /workspace_path_denied/,
+      'the pack still contains a reverted out-of-scope commit');
+    assert.deepEqual(readdirSync(fixture.artifacts), [], 'a denied capture stores nothing');
+  } finally { fixture.remove(); }
+});
+
+void test('G5 workspace: restore publishes HEAD after a source commit and carries packs and blobs over 1 MiB', async () => {
+  const fixture = workspace('g5-saved-head-unit-');
+  try {
+    const source = fixture.tree('source-run', 'goal-1', 1);
+    const target = fixture.tree('target-run', 'goal-2', 2);
+    const large = fixture.tree('large-run', 'goal-3', 3);
+    const store = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority);
+    // G5S2-F-17 / F-07: the writer committed inside the allowlist before it was stopped, then kept editing.
+    writeFileSync(join(source.root, 'mode.txt'), 'committed after base\n');
+    git(source.root, 'commit', '-qam', 'work');
+    writeFileSync(join(source.root, 'staged.txt'), 'dirty after commit\n');
+    const head = git(source.root, 'rev-parse', 'HEAD');
+    assert.notEqual(head, source.bound.baseOid);
+    const expected = git(source.root, 'status', '--porcelain=v1');
+    store.capture(source.bound, 'committed', fixture.stop(source.bound, 'attempt-1'));
+    const interrupted = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority, phase => {
+      if (phase === 'tree_published') throw new Error('crash_after_move');
+    });
+    await assert.rejects(interrupted.restore(source.bound, target.bound, 'committed', allowMutation), /crash_after_move/);
+    assert.equal(git(target.root, 'rev-parse', 'HEAD'), head, 'published tree already has its own HEAD before retry');
+    assert.equal(git(target.root, 'show', ':mode.txt'), 'committed after base');
+    await store.restore(source.bound, target.bound, 'committed', allowMutation);
+    assert.equal(git(target.root, 'rev-parse', 'HEAD'), head, 'the detached HEAD of the target is published');
+    assert.equal(git(target.root, 'status', '--porcelain=v1'), expected);
+    assert.equal(readFileSync(join(target.root, 'mode.txt'), 'utf8'), 'committed after base\n');
+    assert.equal(readFileSync(join(target.root, 'staged.txt'), 'utf8'), 'dirty after commit\n');
+    await store.restore(source.bound, target.bound, 'committed', allowMutation);
+    assert.equal(git(target.root, 'status', '--porcelain=v1'), expected, 'a repeated restore is idempotent');
+
+    // G5S2-F-19: neither the object pack nor a staged blob may be limited by a child-process buffer.
+    const committed = randomBytes(2 * 1024 * 1024);
+    const staged = randomBytes(1024 * 1024 + 4096);
+    writeFileSync(join(large.root, 'untracked.bin'), committed);
+    git(large.root, 'add', 'untracked.bin');
+    git(large.root, 'commit', '-qm', 'large');
+    writeFileSync(join(large.root, 'escape.txt'), staged);
+    git(large.root, 'add', 'escape.txt');
+    const saved = store.capture(large.bound, 'large', fixture.stop(large.bound, 'attempt-large'));
+    assert.ok(saved.objectPackSize > 1024 * 1024, 'the pack is larger than the default exec buffer');
+    const receiver = fixture.tree('receiver-run', 'goal-4', 4);
+    const largeHead = git(large.root, 'rev-parse', 'HEAD');
+    const missing = [largeHead, git(large.root, 'rev-parse', 'HEAD:untracked.bin'), git(large.root, 'rev-parse', ':escape.txt')];
+    git(large.root, 'reset', '--hard', large.bound.baseOid);
+    for (const object of missing) {
+      rmSync(join(fixture.repo, '.git', 'objects', object.slice(0, 2), object.slice(2)));
+      assert.notEqual(spawnSync('git', ['cat-file', '-e', object], { cwd: receiver.root }).status, 0);
+    }
+    await store.restore(large.bound, receiver.bound, 'large', allowMutation);
+    assert.deepEqual(readFileSync(join(receiver.root, 'untracked.bin')), committed);
+    assert.deepEqual(execFileSync('git', ['show', ':escape.txt'], { cwd: receiver.root, maxBuffer: 8 * 1024 * 1024 }), staged);
+    assert.equal(git(receiver.root, 'rev-parse', 'HEAD'), largeHead);
+  } finally { fixture.remove(); }
+});
+
+void test('G5 workspace: publish re-takes the fence and survives a crash during checkpoint cleanup', async () => {
+  const fixture = workspace('g5-saved-fence-unit-');
+  try {
+    const source = fixture.tree('source-run', 'goal-1', 1);
+    const target = fixture.tree('target-run', 'goal-2', 2);
+    writeFileSync(join(source.root, 'staged.txt'), 'saved bytes\n');
+    git(source.root, 'add', 'staged.txt');
+    const expected = git(source.root, 'status', '--porcelain=v1');
+    const receipt = fixture.stop(source.bound, 'attempt-1');
+    const markers = () => readdirSync(fixture.artifacts).filter(name => name.endsWith('.restore.json'));
+    // G5S2-F-15 / F-01: the lease lapses after staging was built. Nothing may reach the target.
+    {
+      let lost = false;
+      const guard: MutationGuard = { assertHeld: () => lost ? Promise.reject(new Error('lease_expired')) : Promise.resolve() };
+      const fence: WorkspaceMutationFence = { withMutation: (_binding, work) => Promise.resolve(work(guard)) };
+      const store = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority,
+        undefined, () => { lost = true; return Promise.resolve(); });
+      store.capture(source.bound, 'fenced', receipt);
+      const beforeBytes = readFileSync(join(target.root, 'staged.txt'));
+      const beforeIndex = readFileSync(trustedIndexPath(target.root));
+      await assert.rejects(store.restore(source.bound, target.bound, 'fenced', fence), /lease_expired/);
+      assert.deepEqual(readFileSync(join(target.root, 'staged.txt')), beforeBytes, 'target bytes are the original');
+      assert.deepEqual(readFileSync(trustedIndexPath(target.root)), beforeIndex, 'target index is the original');
+      assert.equal(git(target.root, 'status', '--porcelain=v1'), '');
+      assert.deepEqual(fixture.leftovers(), [], 'staging leaves no backup or marker');
+    }
+
+    // G5S2-F-18 / F-07: the process dies while cleaning up after a verified publish.
+    const recording = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority, phase => {
+      if (phase === 'backup_removed') throw new Error('cleanup_interrupted');
+    });
+    await assert.rejects(recording.restore(source.bound, target.bound, 'fenced', allowMutation), /cleanup_interrupted/);
+    assert.equal(git(target.root, 'status', '--porcelain=v1'), expected);
+    assert.equal(markers().length, 1, 'the durable completion record survives cleanup interruption');
+    const restarted = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority);
+    await restarted.restore(source.bound, target.bound, 'fenced', allowMutation);
+    assert.equal(git(target.root, 'status', '--porcelain=v1'), expected);
+    assert.equal(git(target.root, 'show', ':staged.txt'), 'saved bytes');
+    assert.deepEqual(fixture.leftovers(), [], 'the retry finishes cleanup');
+  } finally { fixture.remove(); }
+});
+
+void test('G5 workspace: the attempt issued last is current and an artifact is bound to its receipt', async () => {
+  const fixture = workspace('g5-saved-attempt-unit-');
+  try {
+    const source = fixture.tree('source-run', 'goal-1', 1);
+    const target = fixture.tree('target-run', 'goal-2', 2);
+    const store = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority);
+    writeFileSync(join(source.root, 'staged.txt'), 'attempt a\n');
+    const a = fixture.stop(source.bound, 'attempt-a');
+    const saved = store.capture(source.bound, 'work', a);
+    assert.equal(saved.stop.outcome === 'verified_stopped' && saved.stop.identity.slotNonce, a.identity.slotNonce);
+    store.assertEvidence(source.bound, saved.evidenceRef, a);
+    // G5S2-F-16: B is issued, then the lifecycle rewrites A's record when it marks the released slot.
+    const b = fixture.stop(source.bound, 'attempt-b');
+    recordStopped(fixture.inventory, source.bound, a, new Date(Date.now() + 60_000).toISOString());
+    assert.throws(() => fixture.authority.assertCurrent(source.bound, a), /foreign_stop_receipt/, 'late receipt A');
+    fixture.authority.assertCurrent(source.bound, b);
+    assert.throws(() => store.capture(source.bound, 'late', a), /foreign_stop_receipt/);
+    assert.throws(() => store.assertEvidence(source.bound, saved.evidenceRef, b), /foreign_saved_work_evidence/,
+      'receipt B does not vouch for the artifact captured under receipt A');
+    await assert.rejects(store.restore(source.bound, target.bound, 'work', allowMutation), /foreign_stop_receipt/,
+      'an artifact of a superseded attempt is not restored');
+    const current = store.capture(source.bound, 'work', b);
+    assert.notEqual(current.artifactDigest, saved.artifactDigest, 'the receipt is part of the artifact identity');
+    store.assertEvidence(source.bound, current.evidenceRef, b);
+    await store.restore(source.bound, target.bound, 'work', allowMutation);
+    assert.equal(readFileSync(join(target.root, 'staged.txt'), 'utf8'), 'attempt a\n');
+
+    // A record that carries no issue order cannot name the current attempt: fail closed.
+    const legacy = stopped(source.bound, 'attempt-legacy');
+    const unordered = fixture.inventory.read(b.identity.slotNonce)!;
+    assert.throws(() => fixture.inventory.write({ ...unordered, issue: unordered.issue! + 100 }), /attempt_issue_immutable/);
+    delete unordered.issue;
+    fixture.inventory.write({ ...unordered, slotNonce: legacy.identity.slotNonce, attemptId: 'attempt-legacy',
+      containerName: `g5-${legacy.identity.slotNonce}`, identity: legacy.identity, stop: legacy });
+    assert.throws(() => fixture.authority.assertCurrent(source.bound, b), /attempt_order_unavailable/);
+  } finally { fixture.remove(); }
+});
+
+void test('G5 workspace: the slot claim mints an immutable issue order for each attempt', () => {
+  const temporary = mkdtempSync(join(tmpdir(), 'g5-issue-unit-'));
+  try {
+    const slots = new ProviderSlots(join(temporary, 'slots.sqlite'));
+    const tenant = 'a'.repeat(64);
+    const issues: number[] = [];
+    for (const [index, provider] of (['codex', 'claude'] as const).entries()) {
+      assert.ok(slots.claim(provider, tenant, `request-${index}`, randomUUID(),
+        { scopeId: 'scope', attemptId: `attempt-${index}`, writeIntent: issue => { issues.push(issue); } }));
+    }
+    slots.close();
+    assert.equal(issues.length, 2);
+    assert.ok(Number.isSafeInteger(issues[0]) && issues[0]! >= 1 && issues[1]! > issues[0]!, 'issue order strictly increases');
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 });
 

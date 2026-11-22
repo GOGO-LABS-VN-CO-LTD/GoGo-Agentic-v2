@@ -75,7 +75,7 @@ export class ProviderSlots {
   }
 
   claim(provider: Provider, tenantInput: string, requestInput: string, nonceInput: string,
-    execution?: { scopeId: string; attemptId: string; writeIntent: () => void }): Turn | null {
+    execution?: { scopeId: string; attemptId: string; writeIntent: (issue: number) => void }): Turn | null {
     const tenant = digest.parse(tenantInput);
     const request = id.parse(requestInput);
     const nonce = z.uuid().parse(nonceInput);
@@ -95,7 +95,8 @@ export class ProviderSlots {
         if (!consumed.changes) throw new Error('execution_attempt_consumed');
         // Publish the pre-dispatch inventory before committing the holder and consumption together.
         // A crash can leave a pre-dispatch file alone, never a committed holder without its file.
-        execution.writeIntent();
+        // Rows are never deleted, so the rowid minted in this serialized transaction is the issue order.
+        execution.writeIntent(Number(consumed.lastInsertRowid));
       }
       return { provider, tenant, request, nonce };
     });

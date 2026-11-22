@@ -16,6 +16,8 @@ export const InventoryRecordSchema = z.strictObject({
     signals: z.strictObject({ requestedSignal: RequestedSignalSchema, signalDelivery: SignalDeliverySchema, killed: z.boolean() }).optional(),
   }).nullable(),
   startDispatched: z.boolean(), procView: digest.optional(),
+  // Issue order of the attempt on this host, minted once inside the slot claim. Later writes copy it unchanged.
+  issue: z.int().min(1).optional(),
 }).refine(record => record.phase !== 'released' || record.stop?.outcome === 'verified_stopped'
   || record.stop?.outcome === 'never_started', 'release_requires_stop_proof');
 export type InventoryRecord = z.infer<typeof InventoryRecordSchema>;
@@ -51,6 +53,8 @@ export class ExecutionInventory {
 
   write(input: InventoryRecord): InventoryRecord {
     const record = InventoryRecordSchema.parse(input);
+    const prior = this.read(record.slotNonce);
+    if (prior && prior.issue !== record.issue) throw new Error('attempt_issue_immutable');
     const temporary = join(this.directory, `.${record.slotNonce}.${randomUUID()}.tmp`);
     const descriptor = openSync(temporary, 'wx', 0o600);
     try {

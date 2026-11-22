@@ -221,9 +221,9 @@ export class ProcessLifecycle {
     };
     const turn = this.slots.claim(request.provider, spec.tenant, request.invocationId, nonce, {
       scopeId: scopeKey(request.path.scope), attemptId: request.attemptId,
-      writeIntent: () => {
+      writeIntent: issue => {
         this.inventory.assertLegacyAttemptAvailable(request.path, request.attemptId);
-        this.inventory.write(record);
+        record = this.inventory.write({ ...record, issue });
       },
     });
     if (!turn) return { kind: 'busy' };

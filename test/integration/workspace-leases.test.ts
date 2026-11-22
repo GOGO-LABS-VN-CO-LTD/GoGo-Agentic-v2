@@ -1,8 +1,8 @@
 // G5 #19 slice 2: full-migration PostgreSQL lease/RLS gate plus real linked-worktree recovery.
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -21,14 +21,15 @@ import {
 import type { WorkspaceBinding, WorkspaceManifestEntry } from '../../src/execution/internal/worktrees.ts';
 import { genesis } from '../../src/persistence/journal.ts';
 import {
-  ConnectionBroker, migrate, postgresPool, scopeKey, scopeParts, transaction, withConnection,
+  ConnectionBroker, postgresPool, scopeKey, scopeParts, transaction, withConnection,
 } from '../../src/persistence/postgres.ts';
-import type { ConnectionPool } from '../../src/persistence/postgres.ts';
+import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { submitExecution } from '../../src/execution/index.ts';
 import { executionRequest, operations } from '../execution/fixtures.ts';
 import { authenticate, gogo, organization, productB, worker, workspace } from '../contracts/fixtures.ts';
 import {
-  fixtureDeployment, fixturePolicyDigest, resolveFixtureIdentity, seedFixtureIdentity,
+  startPostgres, bootstrap, fixtureDeployment, provision as provisionAs, resolveFixtureIdentity,
+  seedFixtureIdentity,
 } from './pg-fixture.ts';
 
 const optedIn = process.env.V2_G5_WORKSPACE_IT === '1';
@@ -106,6 +107,8 @@ function unconfirmedStop(bound: WorkspaceBinding, attemptId: string, slotNonce =
     recordedAt: new Date().toISOString() };
 }
 
+// Mirrors the slot claim: the issue order is minted once per slot nonce and survives every later write.
+let issued = 0;
 function recordInventory(inventory: ExecutionInventory, bound: WorkspaceBinding, receipt: StopResult,
   updatedAt: string): void {
   const identity = receipt.outcome === 'verified_stopped' ? receipt.identity : null;
@@ -119,7 +122,7 @@ function recordInventory(inventory: ExecutionInventory, bound: WorkspaceBinding,
     containerId: identity?.containerId ?? null, identity, stop: receipt, updatedAt,
     exitObserved: identity ? { containerId: identity.containerId, exitCode: 0,
       signals: { requestedSignal: 'TERM', signalDelivery: 'confirmed', killed: false } } : null,
-    startDispatched: true, procView: 'b'.repeat(64) });
+    startDispatched: true, procView: 'b'.repeat(64), issue: inventory.read(slotNonce)?.issue ?? ++issued });
 }
 
 async function provision(pool: ConnectionPool, bound: WorkspaceBinding): Promise<void> {
@@ -160,43 +163,18 @@ async function untilExpired(pool: ConnectionPool, leaseId: string): Promise<void
   }
 }
 
-async function database(root: string): Promise<{ pool: ConnectionPool; stop(): Promise<void> }> {
-  const data = join(root, 'pg-data');
-  const socket = join(root, 'pg-socket');
-  const log = join(root, 'postgres.log');
-  mkdirSync(socket, { recursive: true, mode: 0o700 });
-  const discoveredInitdb = realpathSync(run('which', ['initdb']));
-  const postgres = process.env.V2_G5_POSTGRES_BIN
-    ? realpathSync(process.env.V2_G5_POSTGRES_BIN) : join(dirname(discoveredInitdb), 'postgres');
-  if (!existsSync(postgres)) throw new Error(`BLOCKED: local PostgreSQL server binary unavailable (${postgres})`);
-  const initdb = join(dirname(postgres), 'initdb');
-  const pgCtl = join(dirname(postgres), 'pg_ctl');
-  run(initdb, ['--auth=trust', '--username=postgres', '--no-locale', '--encoding=UTF8', '--pgdata', data]);
-  run(pgCtl, ['-D', data, '-l', log, '-o', `-F -k ${socket} -h ''`, '-w', 'start']);
-  const url = `postgresql://postgres@localhost/postgres?host=${encodeURIComponent(socket)}`;
-  const pool = postgresPool(url, 4);
+// Same pinned pgvector container, quota and role bootstrap as the integration-postgres shard.
+async function database(): Promise<{ pool: ConnectionPool; stop(): Promise<void> }> {
+  const container = await startPostgres();
+  const pool = postgresPool(container.getConnectionUri(), 4);
+  const stop = async () => {
+    try { await pool.end(); } finally { await container.stop(); }
+  };
   try {
-    await withConnection(pool, sql => sql.query(`
-      CREATE ROLE v2_owner NOLOGIN NOSUPERUSER NOBYPASSRLS;
-      CREATE ROLE v2_policy NOLOGIN NOSUPERUSER NOBYPASSRLS;
-      CREATE ROLE v2_provision NOLOGIN NOSUPERUSER NOBYPASSRLS;
-      CREATE ROLE v2_runtime_admin NOLOGIN NOSUPERUSER NOBYPASSRLS;
-      CREATE ROLE v2_recovery NOLOGIN NOSUPERUSER NOBYPASSRLS;
-      CREATE ROLE v2_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
-      GRANT v2_policy,v2_recovery TO v2_owner;
-      GRANT CREATE ON DATABASE postgres TO v2_owner;
-      GRANT CREATE ON SCHEMA public TO v2_owner;
-      CREATE EXTENSION vector WITH SCHEMA public;
-    `));
-    await migrate(pool);
-    return { pool, stop: async () => {
-      await pool.end();
-      const result = spawnSync(pgCtl, ['-D', data, '-m', 'fast', '-w', 'stop'], { encoding: 'utf8' });
-      assert.equal(result.status, 0, result.stderr);
-    } };
+    await bootstrap(pool);
+    return { pool, stop };
   } catch (error) {
-    await pool.end().catch(() => undefined);
-    spawnSync(pgCtl, ['-D', data, '-m', 'fast', '-w', 'stop']);
+    await stop().catch(() => undefined);
     throw error;
   }
 }
@@ -212,20 +190,15 @@ async function seedAuthority(pool: ConnectionPool) {
     [scopeKey(gogo), worker.principalId, worker.actorId]);
     await sql.query('UPDATE v2.recovery_gate SET is_open=true, watermark=$1, head=$2', [genesis.sequence, genesis.hash]);
   });
-  await withConnection(pool, client => transaction(client, async sql => {
-    await sql.query('SET LOCAL ROLE v2_provision');
-    await sql.query('INSERT INTO v2.deployment(environment_id,policy_digest) VALUES ($1,$2)',
-      [fixtureDeployment.environmentId, fixturePolicyDigest]);
-    await seedFixtureIdentity(sql, seedContext);
-  }));
+  await provisionAs(pool, sql => seedFixtureIdentity(sql, seedContext));
   return resolveFixtureIdentity(pool, seedContext);
 }
 
-void test('G5 workspace ownership', { skip: optedIn ? false : 'Set V2_G5_WORKSPACE_IT=1', timeout: 180_000 }, async t => {
+void test('G5 workspace ownership', { skip: optedIn ? false : 'Set V2_G5_WORKSPACE_IT=1', timeout: 420_000 }, async t => {
   const temporary = mkdtempSync(join(tmpdir(), 'g5-workspace-'));
   let db: Awaited<ReturnType<typeof database>> | undefined;
   try {
-    db = await database(temporary);
+    db = await database();
     const context = await seedAuthority(db.pool);
     const repository = initializeRepository(temporary, 'origin');
     const tenantRoot = join(temporary, 'tenants', 'gogo');
@@ -238,9 +211,31 @@ void test('G5 workspace ownership', { skip: optedIn ? false : 'Set V2_G5_WORKSPA
     const store = new SavedWorkStore(join(tenantRoot, 'artifacts'), gogo, registry, stopAuthority);
     const broker = new ConnectionBroker(db.pool, { head: () => Promise.resolve(genesis) }, true, fixtureDeployment);
     const leases = new WorkspaceLeaseCoordinator(broker, context, stopAuthority, store);
+    const grant = (source: WorkspaceBinding, target: WorkspaceBinding, artifactId: string) =>
+      new WorkspaceLeaseCoordinator(broker, context, stopAuthority, store,
+        [{ source, target, evidence: store.read(source, artifactId).evidenceRef }]);
     let replacement: WorkspaceBinding | undefined;
     let replacementRoot: string | undefined;
     let winner: WorkspaceBinding | undefined;
+    let expired: WorkspaceBinding | undefined;
+    let next: WorkspaceBinding | undefined;
+    let short: WorkspaceBinding | undefined;
+    let later: WorkspaceBinding | undefined;
+    const release = async (bound: WorkspaceBinding, artifactId: string, content: string) => {
+      writeFileSync(join(registry.bindingFor(gogo, bound).worktreeRoot, 'staged.txt'), content);
+      const stopped = verifiedStop(bound, `${bound.path.executionRunId}-stop`);
+      recordInventory(inventory, bound, stopped, new Date().toISOString());
+      const saved = store.capture(bound, artifactId, stopped);
+      assert.equal(await leases.recordStop(bound, stopped, saved.evidenceRef), 'released');
+    };
+    const successor = async (previous: WorkspaceBinding, runId: string, goalId: string, expiresAt?: string) => {
+      const bound = binding(gogoEntry, path(gogo, runId, goalId), `lease-${runId}`, previous.leaseEpoch + 1);
+      const root = createLinkedWorktree(repository, gogoEntry, bound);
+      await seedGraph(db!.pool, bound);
+      await provision(db!.pool, bound);
+      assert.deepEqual(await leases.claim(claimFixture(bound, expiresAt)), { kind: 'claimed', epoch: bound.leaseEpoch });
+      return { bound, root };
+    };
 
     await t.test('WriterContentionAliasAndCrossGoal', async () => {
       assert.deepEqual(inspectRepository(repository, 'main'), inspectRepository('file://' + repository, 'refs/heads/main'));
@@ -286,33 +281,59 @@ void test('G5 workspace ownership', { skip: optedIn ? false : 'Set V2_G5_WORKSPA
       assert.equal(replacement.sessionId, execution.sessionId);
     });
 
+    await t.test('MutationCallbackHoldsBothPostgresLocks', async () => {
+      assert.ok(replacement);
+      let active: Sql | undefined;
+      const observed: Pick<ConnectionBroker, 'run'> = {
+        run: (caller, request, work) => broker.run(caller, request, async sql => {
+          active = sql;
+          try { return await work(sql); } finally { active = undefined; }
+        }),
+      };
+      const coordinator = new WorkspaceLeaseCoordinator(observed, context, stopAuthority, store);
+      await coordinator.withMutation(replacement, async guard => {
+        await guard.assertHeld();
+        assert.ok(active, 'publication must be inside the same open transaction');
+        const { rows } = await active.query(`SELECT current_user AS role, count(*)::int AS held FROM pg_locks
+          WHERE pid=pg_backend_pid() AND locktype='advisory' AND mode='ExclusiveLock' AND granted`);
+        assert.deepEqual(rows, [{ role: 'v2_app', held: 2 }]);
+      });
+    });
+
     await t.test('RetryBlockedWhilePriorProcessUnconfirmedAndExpired', async () => {
       assert.ok(replacement);
-      const release = verifiedStop(replacement, 'replacement-stop');
-      recordInventory(inventory, replacement, release, '2026-01-01T00:00:01.000Z');
+      const replacementStop = verifiedStop(replacement, 'replacement-stop');
+      recordInventory(inventory, replacement, replacementStop, '2026-01-01T00:00:01.000Z');
       writeFileSync(join(registry.bindingFor(gogo, replacement).worktreeRoot, 'staged.txt'), 'replacement saved\n');
-      const releasedWork = store.capture(replacement, 'replacement-dirty', release);
-      assert.equal(await leases.recordStop(replacement, release, releasedWork.evidenceRef), 'released');
+      const releasedWork = store.capture(replacement, 'replacement-dirty', replacementStop);
+      assert.equal(await leases.recordStop(replacement, replacementStop, releasedWork.evidenceRef), 'released');
 
-      const expiring = binding(gogoEntry, path(gogo, 'run-expiring', 'goal-4'), 'lease-expiring', replacement.leaseEpoch + 1);
+      const expiring = expired = binding(gogoEntry, path(gogo, 'run-expiring', 'goal-4'), 'lease-expiring', replacement.leaseEpoch + 1);
       const expiringRoot = createLinkedWorktree(repository, gogoEntry, expiring);
       await seedGraph(db!.pool, expiring);
       await provision(db!.pool, expiring);
       assert.equal((await leases.claim(claimFixture(expiring, new Date(Date.now() + 1_000).toISOString()))).kind, 'claimed');
+      const otherSession = { ...expiring, sessionId: 'unbound-session' };
+      const foreign = unconfirmedStop(otherSession, 'unbound-attempt');
+      recordInventory(inventory, otherSession, foreign, '2026-01-01T00:00:01.000Z');
+      await assert.rejects(leases.recordStop(otherSession, foreign), /lease_session_mismatch/);
       const old = unconfirmedStop(expiring, 'old-attempt');
       const current = unconfirmedStop(expiring, 'current-attempt');
+      // The earlier attempt is rewritten last, as the lifecycle does when it marks a released slot.
       recordInventory(inventory, expiring, old, '2026-01-01T00:00:02.000Z');
       recordInventory(inventory, expiring, current, '2026-01-01T00:00:03.000Z');
-      await assert.rejects(leases.recordStop(expiring, old), /foreign_stop_receipt/);
+      recordInventory(inventory, expiring, old, '2026-01-01T00:00:09.000Z');
+      await assert.rejects(leases.recordStop(expiring, old), /foreign_stop_receipt/,
+        'the attempt issued last is current, whatever was updated last');
       await untilExpired(db!.pool, expiring.leaseId);
       await assert.rejects(leases.requireMutation(expiring), /lease_expired/);
-      const next = binding(gogoEntry, path(gogo, 'run-next', 'goal-5'), 'lease-next', expiring.leaseEpoch + 1);
-      const nextRoot = createLinkedWorktree(repository, gogoEntry, next);
-      await seedGraph(db!.pool, next);
-      await provision(db!.pool, next);
-      assert.equal((await leases.claim(claimFixture(next))).kind, 'busy', 'TTL never releases a live writer');
+      const following = next = binding(gogoEntry, path(gogo, 'run-next', 'goal-5'), 'lease-next', expiring.leaseEpoch + 1);
+      const nextRoot = createLinkedWorktree(repository, gogoEntry, following);
+      await seedGraph(db!.pool, following);
+      await provision(db!.pool, following);
+      assert.equal((await leases.claim(claimFixture(following))).kind, 'busy', 'TTL never releases a live writer');
       assert.equal(await leases.recordStop(expiring, current), 'blocked');
-      assert.equal((await leases.claim(claimFixture(next))).kind, 'busy');
+      assert.equal((await leases.claim(claimFixture(following))).kind, 'busy');
 
       writeFileSync(join(expiringRoot, 'staged.txt'), 'captured after ttl\n');
       git(expiringRoot, 'add', 'staged.txt');
@@ -321,20 +342,116 @@ void test('G5 workspace ownership', { skip: optedIn ? false : 'Set V2_G5_WORKSPA
       const saved = store.capture(expiring, 'expired-dirty', stopped);
       await assert.rejects(leases.recordStop(expiring, stopped, releasedWork.evidenceRef), /saved_work_binding_mismatch/,
         'saved work from another run cannot release this lease');
-      assert.equal(await leases.recordStop(expiring, stopped, saved.evidenceRef), 'released');
+      // A transport retry issues a new attempt. Neither the late receipt nor the earlier artifact may release.
+      const retry = verifiedStop(expiring, 'retry-attempt');
+      recordInventory(inventory, expiring, retry, '2026-01-01T00:00:05.000Z');
+      await assert.rejects(leases.recordStop(expiring, stopped, saved.evidenceRef), /foreign_stop_receipt/);
+      await assert.rejects(leases.recordStop(expiring, retry, saved.evidenceRef), /foreign_saved_work_evidence/,
+        'an artifact captured under another receipt of the same run cannot release');
+      assert.equal((await leases.claim(claimFixture(following))).kind, 'busy');
+      const retried = store.capture(expiring, 'expired-dirty', retry);
+      assert.equal(await leases.recordStop(expiring, retry, retried.evidenceRef), 'released');
       assert.equal(await leases.recordStop(expiring, current), 'released', 'released is terminal for late stop_unconfirmed');
-      assert.deepEqual(await leases.claim(claimFixture(next)), { kind: 'claimed', epoch: next.leaseEpoch });
-      await store.restore(expiring, next, 'expired-dirty', leases);
+      assert.deepEqual(await leases.claim(claimFixture(following)), { kind: 'claimed', epoch: following.leaseEpoch });
+      await assert.rejects(store.restore(expiring, following, 'expired-dirty', leases), /saved_work_handoff_denied/);
+      const authorized = grant(expiring, following, 'expired-dirty');
+      store.capture(expiring, 'ungranted-copy', retry);
+      await assert.rejects(store.restore(expiring, following, 'ungranted-copy', authorized), /saved_work_handoff_denied/);
+      await store.restore(expiring, following, 'expired-dirty', authorized);
       assert.equal(readFileSync(join(nextRoot, 'staged.txt'), 'utf8'), 'captured after ttl\n');
       assert.equal(git(nextRoot, 'show', ':staged.txt'), 'captured after ttl');
     });
 
+    await t.test('PublishRetakesFenceAfterStaging', async () => {
+      assert.ok(next);
+      await release(next, 'next-dirty', 'next saved\n');
+      const claimed = await successor(next, 'run-short', 'goal-6', new Date(Date.now() + 6_000).toISOString());
+      short = claimed.bound;
+      let staged = false;
+      const slow = new SavedWorkStore(join(tenantRoot, 'artifacts'), gogo, registry, stopAuthority, undefined, async () => {
+        staged = true;
+        const locks = await withConnection(db!.pool, sql => sql.query(
+          "SELECT count(*)::int AS held FROM pg_locks WHERE locktype='advisory' AND granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database())"));
+        assert.equal(locks.rows[0]?.held, 0, 'staging must not pin the publish transaction');
+        await untilExpired(db!.pool, claimed.bound.leaseId);
+      });
+      const beforeBytes = readFileSync(join(claimed.root, 'staged.txt'));
+      const beforeIndex = readFileSync(trustedIndexPath(claimed.root));
+      await assert.rejects(slow.restore(next, short, 'next-dirty', grant(next, short, 'next-dirty')), /lease_expired/);
+      assert.equal(staged, true, 'the lease lapsed after staging was built, not before');
+      assert.deepEqual(readFileSync(join(claimed.root, 'staged.txt')), beforeBytes, 'TTL lapse during staging publishes nothing');
+      assert.deepEqual(readFileSync(trustedIndexPath(claimed.root)), beforeIndex);
+      assert.equal(git(claimed.root, 'status', '--porcelain=v1'), '');
+    });
+
+    await t.test('HandoffOnlyFromImmediatePredecessor', async () => {
+      assert.ok(expired && next && short);
+      await release(short, 'short-dirty', 'short saved\n');
+      const claimed = await successor(short, 'run-later', 'goal-7');
+      later = claimed.bound;
+      const beforeIndex = readFileSync(trustedIndexPath(claimed.root));
+      for (const [source, artifact] of [[expired, 'expired-dirty'], [next, 'next-dirty']] as const) {
+        await assert.rejects(store.restore(source, later, artifact, grant(source, later, artifact)), /saved_work_handoff_denied/,
+          'an earlier Goal on the same tenant and ref is not the handoff source');
+      }
+      assert.equal(readFileSync(join(claimed.root, 'staged.txt'), 'utf8'), 'base staged\n');
+      assert.deepEqual(readFileSync(trustedIndexPath(claimed.root)), beforeIndex);
+      await store.restore(short, later, 'short-dirty', grant(short, later, 'short-dirty'));
+      assert.equal(readFileSync(join(claimed.root, 'staged.txt'), 'utf8'), 'short saved\n');
+    });
+
     await t.test('FullMigrationRegistryAndReleaseFenceArePresent', async () => {
+      assert.ok(later);
       const row = (await withConnection(db!.pool, sql => sql.query(`SELECT
         (SELECT count(*)::int FROM public.v2_migration_history) AS applied,
         (SELECT count(*)::int FROM pg_trigger WHERE tgname='fence_released_lease_attempts' AND NOT tgisinternal) AS fence`))).rows[0];
       assert.ok(Number(row?.applied) >= 29, 'the complete registered migration history is applied');
       assert.equal(row?.fence, 1, '0005 release fence is installed');
+      // The fence must act: releasing the lease writes `unknown` for its delivery attempt without a receipt.
+      const { path: runPath } = later;
+      const key = [scopeKey(runPath.scope), runPath.goalId, runPath.planId, runPath.taskId, runPath.executionRunId];
+      const receipts = () => withConnection(db!.pool, async sql => (await sql.query(`SELECT attempt_id, sequence::int AS sequence, status
+        FROM v2.effect_receipts WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)`, key)).rows);
+      await withConnection(db!.pool, async sql => {
+        await sql.query(`INSERT INTO v2.usage_reservations(scope_id,goal_id,plan_id,task_id,run_id,invocation_id,account_id,body)
+          VALUES ($1,$2,$3,$4,$5,'fence-invocation','fence-account',$6)`, [...key,
+          { scope: runPath.scope, invocationId: 'fence-invocation', billingAccountId: 'fence-account' }]);
+        await sql.query('INSERT INTO v2.action_intents VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [...key, 'fence-action', 'fence-invocation',
+          { path: runPath, logicalActionId: 'fence-action', state: 'recorded' }]);
+        await sql.query(`INSERT INTO v2.delivery_attempts
+          (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,invocation_id,body,lease_id,lease_epoch)
+          VALUES ($1,$2,$3,$4,$5,'fence-action','fence-attempt',1,'fence-invocation',$6,$7,$8)`,
+        [...key, { deliveryAttemptId: 'fence-attempt' }, later!.leaseId, later!.leaseEpoch]);
+      });
+      assert.deepEqual(await receipts(), [], 'a held lease leaves the attempt without a receipt');
+      await release(later, 'later-dirty', 'later saved\n');
+      assert.deepEqual(await receipts(), [{ attempt_id: 'fence-attempt', sequence: 1, status: 'unknown' }],
+        'release fences the attempt of exactly this lease and epoch');
+    });
+
+    await t.test('RegrantDuringStagingFencesOldPublisher', async () => {
+      assert.ok(later);
+      const previous = await successor(later, 'run-staging', 'goal-8');
+      const authorized = grant(later, previous.bound, 'later-dirty');
+      const beforeIndex = readFileSync(trustedIndexPath(previous.root));
+      let replacementTree: string | undefined;
+      const interrupted = new SavedWorkStore(join(tenantRoot, 'artifacts'), gogo, registry, stopAuthority, undefined,
+        async () => {
+          const stopped = verifiedStop(previous.bound, 'staging-stop');
+          recordInventory(inventory, previous.bound, stopped, new Date().toISOString());
+          const evidence = store.capture(previous.bound, 'before-publish', stopped);
+          assert.equal(await leases.recordStop(previous.bound, stopped, evidence.evidenceRef), 'released');
+          const current = await successor(previous.bound, 'run-new-holder', 'goal-9');
+          replacementTree = current.root;
+          writeFileSync(join(current.root, 'staged.txt'), 'new holder bytes\n');
+          git(current.root, 'add', 'staged.txt');
+        });
+      await assert.rejects(interrupted.restore(later, previous.bound, 'later-dirty', authorized), /lease_not_held/);
+      assert.ok(replacementTree);
+      assert.equal(readFileSync(join(previous.root, 'staged.txt'), 'utf8'), 'base staged\n');
+      assert.deepEqual(readFileSync(trustedIndexPath(previous.root)), beforeIndex);
+      assert.equal(readFileSync(join(replacementTree, 'staged.txt'), 'utf8'), 'new holder bytes\n');
+      assert.equal(git(replacementTree, 'show', ':staged.txt'), 'new holder bytes');
     });
 
     await t.test('TenantRootsRemainPrivate', () => {

@@ -9,7 +9,7 @@ import type { TenantContext } from '../../contracts/identity.ts';
 import { scopeKey } from '../../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../../persistence/postgres.ts';
 import { canonicalDigest } from '../../contracts/digests.ts';
-import type { StopReceiptAuthority, WorkspaceMutationFence } from './saved-work.ts';
+import type { MutationGuard, StopReceiptAuthority, WorkspaceHandoff, WorkspaceMutationFence } from './saved-work.ts';
 import { WorkspaceBindingSchema } from './worktrees.ts';
 import type { WorkspaceBinding } from './worktrees.ts';
 
@@ -17,7 +17,7 @@ export type LeaseClaim = { binding: WorkspaceBinding; execution: AgentExecution;
 export type LeaseClaimResult = { kind: 'claimed'; epoch: number } | { kind: 'busy'; holder: string; epoch: number };
 
 export interface SavedWorkEvidenceAuthority {
-  assertEvidence(binding: WorkspaceBinding, evidence: EvidenceRef): void;
+  assertEvidence(binding: WorkspaceBinding, evidence: EvidenceRef, receipt: StopResult): void;
 }
 
 function fields(binding: WorkspaceBinding): [string, string, string, string, string] {
@@ -39,8 +39,14 @@ function receiptPath(receipt: StopResult) {
 }
 
 export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
+  readonly #handoffs: ReadonlySet<string>;
+
   constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly context: TenantContext,
-    private readonly stops: StopReceiptAuthority, private readonly savedWork: SavedWorkEvidenceAuthority) {}
+    private readonly stops: StopReceiptAuthority, private readonly savedWork: SavedWorkEvidenceAuthority,
+    trustedHandoffs: readonly WorkspaceHandoff[] = []) {
+    // Supplied by trusted composition, independently of restore requests. Snapshot exact grants at construction.
+    this.#handoffs = new Set(trustedHandoffs.map(grant => canonicalDigest(grant)));
+  }
 
   #run<T>(binding: WorkspaceBinding, work: (sql: Sql) => Promise<T>): Promise<T> {
     if (canonicalDigest(binding.path.scope) !== canonicalDigest(this.context.principal.scope)) {
@@ -110,15 +116,21 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
     if (row.rows[0]?.state !== 'held') throw new Error('lease_not_held');
     if (row.rows[0]?.expired === true) throw new Error('lease_expired');
     const lease = leaseBody(row.rows[0]);
-    if (lease.path.executionRunId !== binding.path.executionRunId) throw new Error('lease_run_mismatch');
+    await this.#assertExecution(sql, binding, lease);
+    return lease;
+  }
+
+  async #assertExecution(sql: Sql, binding: WorkspaceBinding, lease: Lease): Promise<void> {
+    if (canonicalDigest(lease.path) !== canonicalDigest(binding.path)) throw new Error('lease_run_mismatch');
     const execution = await sql.query(`SELECT body FROM v2.executions
       WHERE scope_id=$1 AND goal_id=$2 AND plan_id=$3 AND task_id=$4 AND run_id=$5`, fields(binding));
     if (execution.rowCount !== 1) throw new Error('lease_execution_missing');
     const run = AgentExecutionSchema.parse(execution.rows[0]?.body);
-    if (run.sessionId !== binding.sessionId || run.isolation.leaseId !== binding.leaseId || run.leaseEpoch !== binding.leaseEpoch) {
+    if (run.sessionId !== binding.sessionId || run.isolation.leaseId !== binding.leaseId || run.leaseEpoch !== binding.leaseEpoch
+        || run.isolation.queueId !== binding.queueId || run.isolation.repositoryId !== binding.repositoryId
+        || run.isolation.worktreeId !== binding.worktreeId || run.isolation.credentialId !== binding.credentialRef) {
       throw new Error('lease_session_mismatch');
     }
-    return lease;
   }
 
   requireMutation(bindingInput: WorkspaceBinding): Promise<Lease> {
@@ -126,11 +138,35 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
     return this.#run(binding, sql => this.#requireMutation(sql, binding));
   }
 
-  withMutation<T>(bindingInput: WorkspaceBinding, work: () => Promise<T> | T): Promise<T> {
+  // A grant is usable only on the released source lease immediately preceding the current holder.
+  async #requireHandoff(sql: Sql, source: WorkspaceBinding, target: WorkspaceBinding): Promise<void> {
+    const scope = scopeKey(target.path.scope);
+    if (scopeKey(source.path.scope) !== scope || source.worktreeId !== target.worktreeId) throw new Error('saved_work_handoff_denied');
+    const previous = await sql.query(`SELECT body, state, lease_id, epoch::text AS epoch FROM v2.leases
+      WHERE scope_id=$1 AND worktree_id=$2 AND epoch < $3 ORDER BY epoch DESC LIMIT 1`,
+    [scope, target.worktreeId, target.leaseEpoch]);
+    const row = previous.rows[0];
+    if (!row || row.state !== 'released' || row.lease_id !== source.leaseId || Number(row.epoch) !== source.leaseEpoch
+        || canonicalDigest(leaseBody(row).path) !== canonicalDigest(source.path)) throw new Error('saved_work_handoff_denied');
+    const execution = await sql.query(`SELECT body FROM v2.executions
+      WHERE scope_id=$1 AND goal_id=$2 AND plan_id=$3 AND task_id=$4 AND run_id=$5`, fields(source));
+    const run = execution.rowCount === 1 ? AgentExecutionSchema.parse(execution.rows[0]?.body) : undefined;
+    if (run?.sessionId !== source.sessionId || run.isolation.leaseId !== source.leaseId || run.leaseEpoch !== source.leaseEpoch) {
+      throw new Error('saved_work_handoff_denied');
+    }
+  }
+
+  // The transaction, its advisory locks and the shared row lock stay open while `work` runs, so no claim or
+  // release can interleave. `guard.assertHeld()` re-reads state and database-clock expiry on that transaction.
+  withMutation<T>(bindingInput: WorkspaceBinding, work: (guard: MutationGuard) => Promise<T> | T,
+    handoff?: WorkspaceHandoff): Promise<T> {
     const binding = WorkspaceBindingSchema.parse(bindingInput);
+    if (handoff && (canonicalDigest(handoff.target) !== canonicalDigest(binding)
+        || !this.#handoffs.has(canonicalDigest(handoff)))) return Promise.reject(new Error('saved_work_handoff_denied'));
     return this.#run(binding, async sql => {
       await this.#requireMutation(sql, binding);
-      return work();
+      if (handoff) await this.#requireHandoff(sql, handoff.source, binding);
+      return work({ assertHeld: async () => { await this.#requireMutation(sql, binding); } });
     });
   }
 
@@ -152,10 +188,13 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
       [scopeKey(binding.path.scope), binding.leaseId, binding.worktreeId, binding.leaseEpoch]);
       if (row.rowCount !== 1) throw new Error('stale_lease_epoch');
       const lease = leaseBody(row.rows[0]!);
-      if (lease.path.executionRunId !== binding.path.executionRunId) throw new Error('lease_run_mismatch');
+      await this.#assertExecution(sql, binding, lease);
       if (row.rows[0]?.state === 'released') return 'released';
       this.stops.assertCurrent(binding, receipt);
-      if (savedWork) this.savedWork.assertEvidence(binding, EvidenceRefSchema.parse(savedWork));
+      if (savedWork) {
+        this.savedWork.assertEvidence(binding, EvidenceRefSchema.parse(savedWork), receipt);
+        this.stops.assertCurrent(binding, receipt);
+      }
       const state = receipt.outcome === 'stop_unconfirmed' ? 'stop_unconfirmed' : 'released';
       const next = LeaseSchema.parse({ ...lease, state });
       await sql.query(`UPDATE v2.leases SET state=$5, body=$6

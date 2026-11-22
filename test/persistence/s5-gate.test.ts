@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
-import { commandOperation } from '../../src/contracts/policy.ts';
+import ts from 'typescript';
+import { OPERATION_REGISTRY, commandOperation } from '../../src/contracts/policy.ts';
 import { CommandSchema } from '../../src/persistence/commands.ts';
 
 const root = join(import.meta.dirname, '..', '..');
@@ -76,13 +77,63 @@ void test('I-GATE-1 class (b): no source outside the registry names an unwired o
   assert.deepEqual(named, [], `move ${named.join('; ')} to class (a)`);
 });
 
-// The registry itself (src/contracts/policy.ts) defines the telegram rows from a template; a type-level template (`Extract<OperationId,
-// ...>`) builds no ID. Outside the registry the only runtime template is the telegram dispatch (statement at review-ingress.ts:372-373).
-void test('I-GATE-1 class (b): operation IDs are built from a template only at the telegram dispatch', () => {
-  const built = sources.filter(path => relative('src', path) !== join('contracts', 'policy.ts'))
-    .flatMap(path => read(path).split('\n').map((line, index) => ({ path, line, index })))
-    .filter(({ line }) => /`[a-z_]+\.[a-z_.-]*\$\{/.test(line) && !line.includes('Extract<OperationId'))
-    .map(({ path, index }) => `${relative('src', path)}:${index + 1}`);
-  assert.deepEqual(built, ['planning/review-ingress.ts:372'],
-    'a new template-built operation ID could name an unwired operation: move it to class (a)');
+// G4S5-F-13: an operation ID can be built at run time without any fixed prefix (`${family}.read`), so the guard reads every
+// runtime template literal and string concatenation in src/ (a type-level template is a different node and builds no ID) and
+// keeps those whose static parts fit a registry operation ID. The registry file defines the telegram rows and is excluded.
+// Pinned, reviewed list: the telegram dispatch is the only one passed as an operation (statement at review-ingress.ts:372-373);
+// the other three build a review callback token and a container name, never an operation.
+const BUILT_IDS = [
+  'launcher/docker.ts: `${z.string().regex(/^[a-z][a-z0-9-]{2,40}$/).parse(this.config.egressPrefix)}-${provider}`',
+  'persistence/commands.ts: `${ticket.reviewId}.${command.token}`',
+  'planning/review-ingress.ts: `${ticket.reviewId}.${button.token}`',
+  'planning/review-ingress.ts:372: `telegram.command.${update.command.slice(1)}`',
+];
+const TELEGRAM_DISPATCH = '`telegram.command.${update.command.slice(1)}`';
+const REGISTERED = OPERATION_REGISTRY.map(row => row.operationId);
+const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// null = a part only known at run time.
+const fits = (parts: readonly (string | null)[], operation: string) =>
+  new RegExp(`^${parts.map(part => part === null ? '[^]*' : literal(part)).join('')}$`).test(operation);
+const isPlus = (node: ts.Node): node is ts.BinaryExpression =>
+  ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken;
+const concatenated = (node: ts.Expression): (string | null)[] => isPlus(node) ? [...concatenated(node.left), ...concatenated(node.right)]
+  : ts.isParenthesizedExpression(node) ? concatenated(node.expression) : ts.isStringLiteralLike(node) ? [node.text] : [null];
+function builtOperationIds(path: string, text: string) {
+  const file = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+  const found: { expression: string; line: number; unwired: string[] }[] = [];
+  const visit = (node: ts.Node) => {
+    const parts = ts.isTemplateExpression(node)
+      ? [node.head.text, ...node.templateSpans.flatMap(span => [null, span.literal.text])]
+      : isPlus(node) && !isPlus(node.parent) && concatenated(node).some(part => part !== null) ? concatenated(node) : undefined;
+    if (parts && REGISTERED.some(operation => fits(parts, operation))) {
+      found.push({ expression: node.getText(file).replace(/\s+/g, ' '), line: file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1,
+        unwired: UNWIRED.filter(operation => fits(parts, operation)) });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return found;
+}
+
+void test('I-GATE-1 class (b): no run-time expression outside the pinned list can build an operation ID', () => {
+  const built = sources.filter(path => relative('src', path) !== join('contracts', 'policy.ts')).flatMap(path =>
+    builtOperationIds(path, read(path)).map(({ expression, line, unwired }) => ({ unwired,
+      site: `${relative('src', path)}${expression === TELEGRAM_DISPATCH ? `:${line}` : ''}: ${expression}` })));
+  const added = built.filter(({ site }) => !BUILT_IDS.includes(site));
+  assert.deepEqual(added, [], `a new expression can build an operation ID${added.some(({ unwired }) => unwired.length)
+    ? ` (unwired: ${[...new Set(added.flatMap(({ unwired }) => unwired))].join(', ')}): move it to class (a)` : ''}`);
+  assert.deepEqual(built.map(({ site }) => site).sort(), BUILT_IDS, 'the pinned list of ID-building expressions changed');
+  // The only pinned expression used as an operation cannot build an unwired one.
+  assert.deepEqual(built.filter(({ site }) => site.includes(TELEGRAM_DISPATCH)).flatMap(({ unwired }) => unwired), []);
+});
+
+// The guard itself: a dynamic prefix, a dynamic suffix and a concatenation are all read as able to build an unwired operation.
+void test('I-GATE-1 class (b): the guard reads templates and concatenations without a fixed prefix', () => {
+  const unwired = (source: string) => builtOperationIds('probe.ts', source).flatMap(found => found.unwired);
+  assert.deepEqual(unwired('const family = "cli"; export const operation = `${family}.read`;'), ['connector.read', 'cli.read', 'repository.read']);
+  assert.deepEqual(unwired('const verb = "send"; export const operation = `handoff.${verb}`;'),
+    ['handoff.send', 'handoff.accept', 'handoff.reassign', 'handoff.complete']);
+  assert.deepEqual(unwired('const family = "cli"; export const operation = family + ".read";'), ['connector.read', 'cli.read', 'repository.read']);
+  assert.deepEqual(unwired('const name = "x"; export const operation = `telegram.command.${name}`;'), []);
+  assert.deepEqual(builtOperationIds('probe.ts', 'export type Operation = `${"cli" | "connector"}.read`; export const text = `failed: ${1}`;'), []);
 });

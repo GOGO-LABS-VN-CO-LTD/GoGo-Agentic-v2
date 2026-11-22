@@ -626,8 +626,8 @@ async function catalogTables(admin: ConnectionPool): Promise<Table[]> {
   });
 }
 
+// G4S5-F-11: the commit is the one checked out. GITHUB_SHA is not read: on a pull request it names the merge ref.
 function candidateSha() {
-  if (process.env.GITHUB_SHA) return process.env.GITHUB_SHA;
   try {
     const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
     const dirty = execFileSync('git', ['status', '--porcelain', '--', 'src', 'test', 'migrations'], { encoding: 'utf8' }).trim();
@@ -702,8 +702,13 @@ async function matrixCase(f: Fixture, t: TestContext) {
     }
   }
   // G-7 artifact: the observed matrix bound to the candidate commit, in the test output and, on request, in a file.
-  const artifact = JSON.stringify({ commit: candidateSha(), counts, matrix });
-  t.diagnostic(`I-MTX-1 matrix commit=${candidateSha()} sha256=${sha256(artifact)} cells=${NAMES.length * tables.length * OPS.length}`);
+  const commit = candidateSha();
+  // CI checks out CANDIDATE_SHA: a matrix naming any other commit is refused.
+  if (process.env.CANDIDATE_SHA && commit.replace(/\+dirty$/, '') !== process.env.CANDIDATE_SHA) {
+    mismatches.push(`I-MTX-1 matrix commit ${commit} is not CANDIDATE_SHA ${process.env.CANDIDATE_SHA}`);
+  }
+  const artifact = JSON.stringify({ commit, counts, matrix });
+  t.diagnostic(`I-MTX-1 matrix commit=${commit} sha256=${sha256(artifact)} cells=${NAMES.length * tables.length * OPS.length}`);
   t.diagnostic(`I-MTX-1 matrix ${artifact}`);
   if (process.env.V2_S5_MATRIX_OUT) await writeFile(process.env.V2_S5_MATRIX_OUT, artifact);
   return mismatches;
@@ -733,10 +738,22 @@ async function withReceipts<T>(f: Fixture, work: () => Promise<T>) {
   return { ...result, rows };
 }
 
-// Inbox rows without the allow receipt that authorized them: a business write that skipped the gate (T-10).
+// Inbox rows without the allow receipt that authorized them: a business write that skipped the gate (T-10). And, for
+// PolicyAdmin (G4S5-F-12), policy-mutation allow receipts that do not name the row they authorized: the grant written by
+// grant.delegate / grant.issue_root, the pending or journalled denial of grant.revoke. identity.bind has no link column; its
+// case pins the request digest and reads the binding. Fixture grants and denials are seeded without receipts, so the
+// opposite direction (a mutation with no receipt) is asserted per call by mutated().
 async function unlinkedCommands(admin: ConnectionPool) {
   return (await withConnection(admin, sql => sql.query(`SELECT i.scope_id,i.command_id FROM v2.inbox i WHERE NOT EXISTS (
     SELECT 1 FROM v2.policy_decisions d WHERE d.scope_id=i.scope_id AND d.command_id=i.command_id AND d.outcome='allow')
+    UNION ALL
+    SELECT d.scope_id,d.command_id FROM v2.policy_decisions d WHERE d.outcome='allow' AND d.binding_kind='policy_mutation' AND CASE
+      WHEN d.operation IN ('grant.delegate','grant.issue_root') THEN NOT EXISTS (SELECT 1 FROM v2.grants g
+        WHERE (g.scope_id,g.grant_id,g.revision,g.revoke_epoch) = (d.scope_id,d.grant_id,d.grant_revision,d.grant_epoch))
+      WHEN d.operation='grant.revoke' THEN NOT EXISTS (SELECT 1 FROM v2.denials n
+        WHERE (n.scope_id,n.command_id,n.kind,n.target_id) = (d.scope_id,d.command_id,'revoke_grant',d.grant_id))
+        AND NOT EXISTS (SELECT 1 FROM v2.recovery_gate r WHERE r.pending->>'commandId' = d.command_id)
+      ELSE d.operation <> 'identity.bind' END
     ORDER BY 1,2`))).rows;
 }
 
@@ -1058,14 +1075,10 @@ async function denied(f: Fixture, work: () => Promise<unknown>, expected: Receip
   const signals = f.signals.length;
   const result = await withReceipts(f, work);
   assert.ok(result.error && refusal(result.error), String(result.error));
-  assert.deepEqual(matching(result.rows, expected), expected);
+  assert.deepEqual(result.rows, expected);
   assert.deepEqual(changedTables(before, await writeSet(f.db.admin, ['policy_decisions'])), []);
   assert.equal(f.signals.length, signals);
   deniedRows.push(result.rows);
-}
-// A policy-mutation receipt is keyed to a digest of the request: '*' in an expected command_id accepts any non-null ID.
-function matching(rows: Receipt[], expected: Receipt[]) {
-  return rows.map((row, index) => expected[index]?.command_id === '*' && row.command_id ? { ...row, command_id: '*' } : row);
 }
 // The receipts of every refused call in the running case: an entry deny must contain a deny for its own operation.
 const deniedRows: Receipt[][] = [];
@@ -1074,7 +1087,7 @@ async function allowed<T>(f: Fixture, work: () => Promise<T>, expected: Receipt[
   const result = await withReceipts(f, work);
   assert.equal(result.error, undefined, String(result.error));
   const rows = typeof expected === 'function' ? await expected(result.value as T) : expected;
-  assert.deepEqual(matching(result.rows, rows), rows);
+  assert.deepEqual(result.rows, rows);
   assert.deepEqual(await unlinkedCommands(f.db.admin), []);
   return result.value as T;
 }
@@ -1548,6 +1561,27 @@ const adminPair = async (w: GateWorld) => ({ owner: await w.member('s5-w-b-owner
 const brainGrant = (label: string, grantor: TenantContext, grantee: TenantContext, delegationAllowed = false) =>
   ({ ...directGrant(label, grantor, grantee, { version: 1, capabilityId: label, action: 'read', purpose: 'verify', exportAllowed: false,
     resource: { scope: productB, kind: 'brain', resourceId: brainId } }), delegationAllowed });
+// G4S5-F-12: a policy-mutation receipt is keyed to a digest of the request, computed here from the input of the call
+// (src/persistence/policy.ts commandBinding; grant.revoke has its own formula in PolicyAdmin.revoke).
+const mutationId = (context: TenantContext, operation: OperationId, resource: Resource, correlationId: string, target: unknown) =>
+  canonicalDigest({ scope: resource.scope, requester: context.principal.subject, operation, correlationId, target });
+const revocationId = (context: TenantContext, grant: GrantRef, resource: Resource, correlationId: string) =>
+  canonicalDigest({ scope: resource.scope, grant, requester: context.principal.subject, correlationId });
+// An allowed PolicyAdmin call: exactly one allow receipt under the expected digest, naming the expected grant, and the row
+// the mutation wrote is there (`written` counts it). A mutation that committed without that receipt fails here.
+async function mutated(f: Fixture, work: () => Promise<unknown>, operation: OperationId, principal: string, commandId: string,
+  grant: GrantRef | undefined, written: string, parameters: unknown[]) {
+  const count = async () => Number((await withConnection(f.db.admin, sql => sql.query(written, parameters))).rows[0]?.n);
+  assert.equal(await count(), 0, 'the mutation row exists before the call');
+  await allowed(f, work, [byB(operation, 'allow', 'allow', principal, commandId)]);
+  assert.equal(await count(), 1, `${operation} wrote no row`);
+  const { rows } = await withConnection(f.db.admin, sql => sql.query(`SELECT operation,binding_kind,grant_id,grant_revision::int AS revision,
+    grant_epoch::int AS epoch FROM v2.policy_decisions WHERE scope_id=$1 AND command_id=$2`, [scopeKey(productB), commandId]));
+  assert.deepEqual(rows, [{ operation, binding_kind: 'policy_mutation', grant_id: grant?.grantId ?? null, revision: grant?.revision ?? null,
+    epoch: grant?.revokeEpoch ?? null }]);
+}
+const GRANT_ROW = 'SELECT count(*)::int AS n FROM v2.grants WHERE (scope_id,grant_id,revision,revoke_epoch) = ($1,$2,$3,$4)';
+const grantRow = (grant: Grant) => [scopeKey(productB), grant.grantId, grant.revision, grant.revokeEpoch];
 const byB = (operation: string, outcome: 'allow' | 'deny', code: string, principal: string, commandId: string | null = null) =>
   receiptOf(operation, outcome, code, productB, principal, commandId);
 // A neutral replan over an approved plan: unrelated base movement recorded by the worker, then applied by the worker.
@@ -1978,7 +2012,8 @@ export const GATE_CASES: Readonly<Record<OperationId, GateCase>> = {
       const parent = brainGrant('s5-w-parent', owner, employee, true);
       await provision(f.db.admin, sql => storeGrant(sql, parent, owner));
       const child = { ...brainGrant('s5-w-child', employee, owner), capability: parent.capability, kind: 'delegated' as const, parent: refOf(parent) };
-      await allowed(f, () => f.admin.delegate(employee, child, 's5-w-child'), [byB('grant.delegate', 'allow', 'allow', 's5-w-b-employee', '*')]);
+      await mutated(f, () => f.admin.delegate(employee, child, 's5-w-child'), 'grant.delegate', 's5-w-b-employee',
+        mutationId(employee, 'grant.delegate', child.capability.resource, 's5-w-child', child), refOf(child), GRANT_ROW, grantRow(child));
     },
     deny: async f => {
       // A non-owner delegates from a delegable parent it does not hold (the scope Owner holds it).
@@ -1995,8 +2030,10 @@ export const GATE_CASES: Readonly<Record<OperationId, GateCase>> = {
       const { owner } = await adminPair(await world(f));
       const target = brainGrant('s5-w-revocable', owner, owner);
       await provision(f.db.admin, sql => storeGrant(sql, target, owner));
-      await allowed(f, () => f.admin.revoke(owner, { grant: refOf(target), resource: target.capability.resource }, 's5-w-revoke'),
-        [byB('grant.revoke', 'allow', 'allow', 's5-w-b-owner', '*')]);
+      const commandId = revocationId(owner, refOf(target), target.capability.resource, 's5-w-revoke');
+      await mutated(f, () => f.admin.revoke(owner, { grant: refOf(target), resource: target.capability.resource }, 's5-w-revoke'),
+        'grant.revoke', 's5-w-b-owner', commandId, refOf(target), `SELECT count(*)::int AS n FROM v2.denials
+          WHERE (scope_id,command_id,kind,target_id) = ($1,$2,'revoke_grant',$3)`, [scopeKey(productB), commandId, target.grantId]);
     },
     deny: async f => {
       const { owner, employee } = await adminPair(await world(f));
@@ -2008,8 +2045,9 @@ export const GATE_CASES: Readonly<Record<OperationId, GateCase>> = {
   'grant.issue_root': { class: 'entry',
     allow: async f => {
       const { owner } = await adminPair(await world(f));
-      await allowed(f, () => f.admin.issueRootGrant(owner, brainGrant('s5-w-root', owner, owner), 's5-w-root'),
-        [byB('grant.issue_root', 'allow', 'allow', 's5-w-b-owner', '*')]);
+      const root = brainGrant('s5-w-root', owner, owner);
+      await mutated(f, () => f.admin.issueRootGrant(owner, root, 's5-w-root'), 'grant.issue_root', 's5-w-b-owner',
+        mutationId(owner, 'grant.issue_root', root.capability.resource, 's5-w-root', root), refOf(root), GRANT_ROW, grantRow(root));
     },
     deny: async f => {
       const { employee } = await adminPair(await world(f));
@@ -2023,7 +2061,10 @@ export const GATE_CASES: Readonly<Record<OperationId, GateCase>> = {
         VALUES ($1,'s5-w-b-bound','s5-w-b-bound','employee',$2,$3,ARRAY['read'])`, [scopeKey(productB), epoch, PURPOSES]).then(() => undefined));
       const identity = { version: 1 as const, channel: 'cli' as const, scope: productB, externalDigest: sha256('s5-w-b-bound'),
         actorId: 's5-w-b-bound', principalId: 's5-w-b-bound', epoch, active: true, namedBy: null };
-      await allowed(f, () => f.admin.bindIdentity(owner, identity, 's5-w-bind'), [byB('identity.bind', 'allow', 'allow', 's5-w-b-owner', '*')]);
+      await mutated(f, () => f.admin.bindIdentity(owner, identity, 's5-w-bind'), 'identity.bind', 's5-w-b-owner',
+        mutationId(owner, 'identity.bind', { scope: productB, kind: 'product', resourceId: productB.productId }, 's5-w-bind', identity), undefined,
+        `SELECT count(*)::int AS n FROM v2.identity_bindings WHERE (channel,external_digest,scope_id,principal_id,actor_id,epoch,active)
+          = ('cli',$1,$2,'s5-w-b-bound','s5-w-b-bound',$3,true) AND named_by IS NULL`, [identity.externalDigest, scopeKey(productB), epoch]);
     },
     deny: async f => {
       const { employee } = await adminPair(await world(f));

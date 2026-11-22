@@ -13,12 +13,15 @@ import { canonicalDigest } from '../../src/contracts/digests.ts';
 import type { ExecutionProvider, ProcessIdentity, StopResult } from '../../src/contracts/execution.ts';
 import { submitExecution } from '../../src/execution/index.ts';
 import { ExecutionInventory } from '../../src/execution/internal/inventory.ts';
-import { ProcessLifecycle, redactOutput, SLOT_LABEL } from '../../src/execution/internal/process-lifecycle.ts';
+import { hostProcessProbe, ProcessLifecycle, redactOutput, SLOT_LABEL } from '../../src/execution/internal/process-lifecycle.ts';
 import type { Limits, RunningProcess } from '../../src/execution/internal/process-lifecycle.ts';
 import { dockerClient } from '../../src/launcher/docker.ts';
 import type { DockerClient } from '../../src/launcher/docker.ts';
 import { NODE_BASE } from '../../src/launcher/pins.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
+import { postgresPool, withConnection } from '../../src/persistence/postgres.ts';
+import { PostgreSqlContainer } from '@testcontainers/postgresql';
+import { bootstrap, CONTAINER_QUOTA, PGVECTOR_IMAGE } from './pg-fixture.ts';
 import { executionRequest, fixtureAdmission, gogoTenant, operations, productBTenant } from '../execution/fixtures.ts';
 
 const limits: Limits = { startMs: 20_000, graceMs: 1_500, verifyMs: 15_000, heartbeatMs: 250, runMs: 600_000 };
@@ -99,10 +102,14 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     await awaitReady(subject, outcome.process);
     return outcome.process;
   };
-  const assertVerified = async (result: StopResult, identity: ProcessIdentity, signals: readonly string[]) => {
+  // expect.killed: whether the containment kill was needed; expect.requested: the first signal.
+  const assertVerified = async (result: StopResult, identity: ProcessIdentity,
+    expect: { requested: readonly string[]; killed: boolean }) => {
     assert.equal(result.outcome, 'verified_stopped', JSON.stringify(result));
     if (result.outcome !== 'verified_stopped') return;
-    assert.ok(signals.includes(result.signal), `signal ${result.signal} not in ${signals.join(',')}`);
+    assert.ok(expect.requested.includes(result.requestedSignal), `requested ${result.requestedSignal} not in ${expect.requested.join(',')}`);
+    assert.equal(result.killed, expect.killed, JSON.stringify(result));
+    assert.equal(result.observation.hostProcesses, 0, 'mechanism host inventory empty before release');
     assert.equal(hostResidue(identity.containerId), 0, 'descendants alive after verified stop');
     assert.equal(await run(['container', 'ls', '-aq', '--no-trunc', '--filter', `id=${identity.containerId}`]), '');
     assert.equal(inventory.read(identity.slotNonce)?.phase, 'released');
@@ -115,7 +122,7 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     const modes = ['graceful', 'ignore-term', 'escape', 'escape-ignore'] as const;
     // 'none': the signal exec lost its result because the run ended the container under it; the
     // stop is still proven by exit and removal readback, and KILL never happened.
-    const expected = { 'graceful': ['TERM', 'INT', 'none'], 'ignore-term': ['KILL'], 'escape': ['TERM', 'INT', 'none'], 'escape-ignore': ['KILL'] } as const;
+    const killed = { 'graceful': false, 'ignore-term': true, 'escape': false, 'escape-ignore': true } as const;
     const results: StopResult[] = [];
     for (let iteration = 0; iteration < 20; iteration++) {
       const mode = modes[iteration % modes.length] ?? 'graceful';
@@ -131,8 +138,10 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
       assert.equal((await labelled()).length, 1, 'at most one real container per provider');
       await awaitReady(winner.subject, process);
       assert.ok(hostResidue(process.identity.containerId) > 0, 'oracle sees the running workload');
-      const result = await winner.subject.stop(process, iteration % 5 === 0 ? 'INT' : 'TERM');
-      await assertVerified(result, process.identity, expected[mode]);
+      assert.ok((hostProcessProbe(process.identity.containerId) ?? 0) > 0, 'positive control: the mechanism probe sees it too');
+      const first = iteration % 5 === 0 ? 'INT' : 'TERM';
+      const result = await winner.subject.stop(process, first);
+      await assertVerified(result, process.identity, { requested: [first], killed: killed[mode] });
       results.push(result);
     }
     const queue = openSlots();
@@ -157,7 +166,7 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     assert.equal(client.interrupted, true);
     assert.equal(await run(['inspect', '--format', '{{.State.Running}}', containerId]), 'true');
     assert.ok(hostResidue(containerId) >= 3);
-    await assertVerified(await subject.stop(process), process.identity, ['KILL']);
+    await assertVerified(await subject.stop(process), process.identity, { requested: ['TERM'], killed: true });
     mark('negativeControl', since);
   });
 
@@ -173,8 +182,14 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
       const marker = await docker(['exec', process.identity.containerId, 'test', '-e', '/run/g5/workload-signal'], { timeout: 15_000 });
       assert.equal(marker.code, 1, 'workload must not have received a signal');
     };
-    // Same PID, different start time: what a reused PID looks like.
-    const reused = await codex.stopIdentity({ ...a.identity, processStart: String(BigInt(a.identity.processStart) + 1n) });
+    // Same PID, different start time: what a reused PID looks like. The in-container signaller
+    // refuses it (exit 3) without signalling, and the mechanism refuses it before any exec.
+    const wrongStart = String(BigInt(a.identity.processStart) + 1n);
+    const refused = await docker(['exec', a.identity.containerId, ...supervisorExec, 'signal', 'TERM', String(a.identity.pgid), wrongStart],
+      { timeout: 15_000 });
+    assert.equal(refused.code, 3, 'signaller refuses a reused PID');
+    await notSignalled(a);
+    const reused = await codex.stopIdentity({ ...a.identity, processStart: wrongStart });
     assert.ok(reused.outcome === 'stop_unconfirmed' && reused.reason === 'identity_mismatch', JSON.stringify(reused));
     await notSignalled(a);
     assert.equal(codexSlots.read('codex')?.state, 'quarantined');
@@ -186,8 +201,8 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     await notSignalled(b);
     await notSignalled(a);
     // Exact identity: verified stop, then release of the quarantined slot.
-    await assertVerified(await codex.stop(a), a.identity, ['TERM', 'none']);
-    await assertVerified(await claude.stop(b), b.identity, ['TERM', 'none']);
+    await assertVerified(await codex.stop(a), a.identity, { requested: ['TERM'], killed: false });
+    await assertVerified(await claude.stop(b), b.identity, { requested: ['TERM'], killed: false });
     assert.equal(codexSlots.read('codex'), null);
     mark('foreignIdentity', since);
   });
@@ -243,7 +258,7 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     slots.release(maintenance);
     const process = await startRunning(subject, 'graceful', { attemptId: 'attempt-maintenance-2' });
     assert.equal(slots.claim('codex', thirdTenant, 'maintenance-2', randomUUID()), null, 'maintenance waits for the run');
-    await assertVerified(await subject.stop(process), process.identity, ['TERM', 'none']);
+    await assertVerified(await subject.stop(process), process.identity, { requested: ['TERM'], killed: false });
     slots.withdrawQueued('codex', thirdTenant, 'maintenance-2');
     mark('maintenance', since);
   });
@@ -273,20 +288,20 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     await run(['exec', stalled.identity.containerId, 'kill', '-STOP', String(supervisorPid)]);
     const heartbeat = await subject.supervise(stalled, new AbortController().signal);
     assert.ok('trigger' in heartbeat && heartbeat.trigger === 'heartbeat', JSON.stringify(heartbeat));
-    await assertVerified(heartbeat.result, stalled.identity, ['TERM', 'KILL']);
+    await assertVerified(heartbeat.result, stalled.identity, { requested: ['TERM'], killed: true });
 
     const short = lifecycle(docker, openSlots(), { limits: { ...limits, runMs: 1_000 } });
     const overdue = await startRunning(short, 'ignore-term');
     const deadline = await short.supervise(overdue, new AbortController().signal);
     assert.ok('trigger' in deadline && deadline.trigger === 'deadline');
-    await assertVerified(deadline.result, overdue.identity, ['KILL']);
+    await assertVerified(deadline.result, overdue.identity, { requested: ['TERM'], killed: true });
 
     const cancel = new AbortController();
     const cancelled = await startRunning(subject, 'graceful');
     cancel.abort();
     const stopped = await subject.supervise(cancelled, cancel.signal);
     assert.ok('trigger' in stopped && stopped.trigger === 'cancel');
-    await assertVerified(stopped.result, cancelled.identity, ['TERM', 'none']);
+    await assertVerified(stopped.result, cancelled.identity, { requested: ['TERM'], killed: false });
     mark('heartbeat', since);
   });
 
@@ -306,7 +321,7 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     if (outcome.kind !== 'running') st.diagnostic(`deploy run exchanges ${exchanges.join(' | ')}`);
     assert.ok(outcome.kind === 'running', JSON.stringify(outcome));
     const finished = await subject.finish(outcome.process);
-    await assertVerified(finished.result, outcome.process.identity, ['none']);
+    await assertVerified(finished.result, outcome.process.identity, { requested: ['none'], killed: false });
     assert.ok(finished.result.outcome === 'verified_stopped' && finished.result.observation.exitCode === 0,
       'a legal filename containing deploy is an ordinary argument');
     assert.deepEqual(finished.usage && finished.usage.status, 'reported');
@@ -315,11 +330,65 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
     mark('deployUsage', since);
   });
 
+  await t.test('WorkloadGatedUntilIdentityDurableAndPrivateSession', async () => {
+    const since = Date.now();
+    let gate: { gated: boolean; workloadReady: boolean; durable: boolean } | null = null;
+    const inspecting: DockerClient = async (argv, options) => {
+      if (argv[0] === 'exec' && argv.includes('release')) {
+        const id = argv[1] ?? '';
+        const state = await lifecycle().state(id);
+        const durable = inventory.list().some(record => record.containerId === id && record.identity?.containerId === id);
+        gate = { gated: state?.gated === true, workloadReady: state?.workloadReady === true, durable };
+      }
+      return docker(argv, options);
+    };
+    const subject = lifecycle(inspecting);
+    for (const attempt of ['attempt-session-1', 'attempt-session-2']) {
+      gate = null;
+      const outcome = await subject.start(fixtureAdmission(executionRequest({ attemptId: attempt, sessionId: `session-${attempt}` })),
+        { tenant: gogoTenant, argv: workload('session') });
+      assert.ok(outcome.kind === 'running', JSON.stringify(outcome));
+      assert.deepEqual(gate, { gated: true, workloadReady: false, durable: true },
+        'the workload had not run when the identity became durable and the gate opened');
+      assert.equal(outcome.process.identity.sessionId, `session-${attempt}`);
+      const finished = await subject.finish(outcome.process);
+      await assertVerified(finished.result, outcome.process.identity, { requested: ['none'], killed: false });
+      assert.ok(finished.result.outcome === 'verified_stopped' && finished.result.observation.exitCode === 0,
+        'the session store from the earlier run is not visible');
+    }
+    mark('gateSession', since);
+  });
+
   await t.test('PublicEntryZeroSideEffectsWithDetectionControl', async () => {
     const since = Date.now();
     const slots = openSlots();
     const providers: ExecutionProvider[] = ['codex', 'claude'];
+    // Lease, binding and execution rows on a migrated V2 database. No writer exists in this slice;
+    // the detection control for these rows belongs to the #19 slice.
+    const pg = await new PostgreSqlContainer(PGVECTOR_IMAGE).withDatabase('test').withResourcesQuota(CONTAINER_QUOTA).start();
+    const admin = postgresPool(pg.getConnectionUri(), 2);
+    try {
+      await bootstrap(admin);
+    } catch (error) {
+      await admin.end();
+      await pg.stop();
+      throw error;
+    }
+    const rows = () => withConnection(admin, async sql => {
+      const counted = await sql.query(`SELECT (SELECT count(*) FROM v2.leases)::int AS leases,
+        (SELECT count(*) FROM v2.execution_bindings)::int AS bindings, (SELECT count(*) FROM v2.executions)::int AS executions`);
+      return counted.rows[0] as { leases: number; bindings: number; executions: number };
+    });
+    const writableBinds = async () => {
+      const ids = (await run(['container', 'ls', '-aq', '--no-trunc'])).split('\n').filter(Boolean);
+      if (!ids.length) return 0;
+      const mounts = JSON.parse(await run(['container', 'inspect', '--format', '{{json .Mounts}}', ...ids]).then(text =>
+        `[${text.split('\n').filter(Boolean).join(',')}]`)) as { Type: string; RW: boolean }[][];
+      return mounts.flat().filter(mount => mount.Type === 'bind' && mount.RW).length;
+    };
     const measure = async () => ({
+      ...(await rows()),
+      writableBinds: await writableBinds(),
       containers: (await labelled()).length,
       volumes: (await run(['volume', 'ls', '-q'])).split('\n').filter(Boolean).length,
       inventoryRecords: inventory.list().length,
@@ -334,13 +403,20 @@ void test('G5 supervised stop', { timeout: 1_080_000 }, async t => {
       }
     }
     assert.deepEqual(await measure(), before, 'the public entry has zero side effects under the production composition');
+    assert.deepEqual([before.leases, before.bindings, before.executions], [0, 0, 0]);
+    // Detection control for writable bind mounts: a real RW bind is counted by the same measurement.
+    const probeMount = await run(['create', '--mount', `type=bind,src=${artifactRoot},dst=/probe`, image, 'run', '--', 'true']);
+    assert.equal((await measure()).writableBinds, before.writableBinds + 1);
+    await run(['container', 'rm', '--force', probeMount]);
     // Detection control: the same measurement sees the real mechanism's spawn, inventory and lock.
     const process = await startRunning(lifecycle(docker, slots), 'graceful', { attemptId: 'attempt-detection' });
     const during = await measure();
     assert.equal(during.containers, before.containers + 1);
     assert.equal(during.inventoryRecords, before.inventoryRecords + 1);
     assert.equal(during.slotHolders, before.slotHolders + 1);
-    await assertVerified(await lifecycle(docker, slots).stop(process), process.identity, ['TERM', 'none']);
+    await assertVerified(await lifecycle(docker, slots).stop(process), process.identity, { requested: ['TERM'], killed: false });
+    await admin.end();
+    await pg.stop();
     mark('publicEntry', since);
   });
 

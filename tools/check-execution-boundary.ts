@@ -1,23 +1,31 @@
+import { builtinModules } from 'node:module';
 import { readdirSync, readFileSync } from 'node:fs';
-import { dirname, join, normalize } from 'node:path';
+import { dirname, isAbsolute, join, normalize, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { repoRoot, runCheck, typescriptPath } from './inputs.ts';
 
-// G5 phase 1 (#18/#19): the execution mechanism stays behind the policy port until V2-014 is
-// accepted. No production module outside src/execution/internal may reach it, directly or through
-// a barrel, re-export, dynamic import or require, and production never loads a test entry.
+// G5 phase 1 (#18/#19): the execution mechanism stays behind the policy port until the approved
+// adapter is wired. No production module may reach src/execution/internal or a test entry through
+// any local module (src/, tools/ or elsewhere), directly or through a barrel, re-export, dynamic
+// import, require, an aliased loader or a bare specifier that resolves to a local file. A loader
+// the guard cannot resolve statically fails the check.
 export const internalRoot = 'src/execution/internal/';
 // Integration with 014 names the single approved adapter here; review must see that change.
 export const approvedInternalImporters: ReadonlySet<string> = new Set<string>();
 
 const isProduction = (path: string) => path.startsWith('src/') && !path.startsWith(internalRoot);
 const forbidden = (path: string) => path.startsWith(internalRoot) || path.startsWith('test/');
+const builtins = new Set(builtinModules);
 
+// external = a builtin or an installed package; local = a repository path; null = unknown.
+export type BareResolution = { kind: 'external' } | { kind: 'local'; path: string } | null;
+export type BareResolver = (specifier: string, from: string) => BareResolution;
 type Edge = { target: string | null; specifier: string; line: number };
 
-function moduleEdges(path: string, source: ts.SourceFile, resolve: (specifier: string) => string | null | undefined): Edge[] {
+function moduleEdges(source: ts.SourceFile, resolve: (specifier: string) => string | null | undefined): Edge[] {
   const edges: Edge[] = [];
+  const line = (node: ts.Node) => source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
   // A specifier is static when it is a string literal or a module-level const bound to one.
   const constants = new Map<string, string>();
   for (const statement of source.statements) {
@@ -42,15 +50,37 @@ function moduleEdges(path: string, source: ts.SourceFile, resolve: (specifier: s
   count(source);
   for (const name of constants.keys()) if (declared.get(name) !== 1) constants.delete(name);
   const add = (node: ts.Node, specifier: ts.Expression | undefined) => {
-    const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
     const text = specifier && (ts.isStringLiteralLike(specifier) ? specifier.text
       : ts.isIdentifier(specifier) ? constants.get(specifier.text) : undefined);
     if (text === undefined) {
-      edges.push({ target: null, specifier: specifier ? specifier.getText(source) : '<missing>', line });
+      edges.push({ target: null, specifier: specifier ? specifier.getText(source) : '<missing>', line: line(node) });
       return;
     }
     const target = resolve(text);
-    if (target !== undefined) edges.push({ target, specifier: text, line });
+    if (target !== undefined) edges.push({ target, specifier: text, line: line(node) });
+  };
+  const unresolved = (node: ts.Node, label: string) => edges.push({ target: null, specifier: label, line: line(node) });
+  // `const load = createRequire(import.meta.url)` makes `load` a loader whose calls are checked.
+  const factories = new Set<string>();
+  for (const statement of source.statements) {
+    if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)) continue;
+    for (const declaration of statement.declarationList.declarations) {
+      const initializer = declaration.initializer;
+      if (ts.isIdentifier(declaration.name) && initializer && ts.isCallExpression(initializer)
+          && ts.isIdentifier(initializer.expression) && initializer.expression.text === 'createRequire'
+          && declared.get(declaration.name.text) === 1) factories.add(declaration.name.text);
+    }
+  }
+  const isFactory = (node: ts.Node) => ts.isIdentifier(node) && node.text === 'createRequire';
+  const isLoaderName = (node: ts.Node) => (ts.isIdentifier(node) && (node.text === 'require' || factories.has(node.text)))
+    || (ts.isPropertyAccessExpression(node) && node.name.text === 'require')
+    || (ts.isPropertyAccessExpression(node) && node.name.text === 'resolve' && ts.isMetaProperty(node.expression));
+  const callee = (node: ts.Node) => ts.isCallExpression(node.parent) && node.parent.expression === node;
+  const declarationName = (node: ts.Node) => {
+    const parent = node.parent;
+    return ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent) || ts.isImportClause(parent)
+      || (ts.isPropertyAccessExpression(parent) && parent.name === node)
+      || (('name' in parent) && (parent as { name?: ts.Node }).name === node);
   };
   const visit = (node: ts.Node) => {
     if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) add(node, node.moduleSpecifier);
@@ -59,13 +89,23 @@ function moduleEdges(path: string, source: ts.SourceFile, resolve: (specifier: s
     } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
       add(node, node.argument.literal);
     } else if (ts.isCallExpression(node)) {
-      const callee = node.expression;
-      const loader = callee.kind === ts.SyntaxKind.ImportKeyword
-        || (ts.isIdentifier(callee) && callee.text === 'require')
-        || (ts.isPropertyAccessExpression(callee) && ['require', 'resolve'].includes(callee.name.text)
-          && (callee.name.text === 'require' || ts.isMetaProperty(callee.expression)))
-        || (ts.isCallExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === 'createRequire');
-      if (loader) add(node, node.arguments[0]);
+      const target = node.expression;
+      if (target.kind === ts.SyntaxKind.ImportKeyword || isLoaderName(target)
+          || (ts.isCallExpression(target) && isFactory(target.expression))) {
+        add(node, node.arguments[0]);
+      }
+      // Code built at run time can load anything.
+      if (ts.isIdentifier(target) && (target.text === 'eval' || target.text === 'Function')) unresolved(node, `${target.text}()`);
+    } else if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Function') {
+      unresolved(node, 'new Function()');
+    }
+    // A loader passed around as a value (alias, argument, property) escapes static checking.
+    if (isLoaderName(node) && !callee(node) && !declarationName(node)) unresolved(node, `${node.getText(source)} used as a value`);
+    // The factory may only be called, and its result only bound to a checked const.
+    if (isFactory(node) && !declarationName(node) && !(callee(node) && (callee(node.parent)
+        || (ts.isVariableDeclaration(node.parent.parent) && ts.isIdentifier(node.parent.parent.name)
+          && factories.has(node.parent.parent.name.text))))) {
+      unresolved(node, 'createRequire result escapes static checking');
     }
     ts.forEachChild(node, visit);
   };
@@ -73,8 +113,12 @@ function moduleEdges(path: string, source: ts.SourceFile, resolve: (specifier: s
   return edges;
 }
 
+function memoryBareResolver(): BareResolver {
+  return specifier => specifier.startsWith('node:') || builtins.has(specifier) ? { kind: 'external' } : null;
+}
+
 export function executionBoundaryViolations(files: ReadonlyMap<string, string>,
-  approved: ReadonlySet<string> = approvedInternalImporters): string[] {
+  approved: ReadonlySet<string> = approvedInternalImporters, resolveBare: BareResolver = memoryBareResolver()): string[] {
   const options: ts.CompilerOptions = {
     module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext, allowImportingTsExtensions: true, noEmit: true,
   };
@@ -90,48 +134,68 @@ export function executionBoundaryViolations(files: ReadonlyMap<string, string>,
     const source = ts.createSourceFile(path, code, ts.ScriptTarget.Latest, true);
     // undefined = a package or builtin, null = cannot be resolved statically.
     const resolve = (specifier: string): string | null | undefined => {
-      if (specifier.startsWith('.') || specifier.startsWith('/') || specifier.startsWith('#') || specifier.startsWith('file:')) {
-        if (!specifier.startsWith('.')) return null;
+      if (specifier.startsWith('.')) {
         const direct = normalize(join(dirname(path), specifier));
         if (files.has(direct)) return direct;
         const resolved = ts.resolveModuleName(specifier, '/' + path, options, host).resolvedModule?.resolvedFileName;
         return resolved ? resolved.replace(/^\//, '') : null;
       }
-      return undefined;
+      if (specifier.startsWith('/') || specifier.startsWith('file:')) return null;
+      const bare = resolveBare(specifier, path);
+      return bare === null ? null : bare.kind === 'external' ? undefined : bare.path;
     };
-    graph.set(path, moduleEdges(path, source, resolve));
+    graph.set(path, moduleEdges(source, resolve));
   }
 
-  const failures: string[] = [];
-  for (const [path, edges] of graph) {
+  const failures = new Set<string>();
+  for (const [path] of graph) {
     if (!isProduction(path)) continue;
-    for (const edge of edges) {
-      if (edge.target === null) failures.push(`${path}:${edge.line}: module loader cannot be resolved statically (${edge.specifier})`);
-    }
-    // Follow production-only edges so a barrel or re-export chain is reported at every entry it exposes.
+    // Follow every local module reachable from this production entry, including tools/ or any other
+    // local directory, so a barrel or bridge chain is reported at every entry it exposes.
     const seen = new Set<string>([path]);
     const queue: { file: string; chain: string[] }[] = [{ file: path, chain: [path] }];
     while (queue.length) {
       const { file, chain } = queue.shift() ?? { file: '', chain: [] };
       for (const edge of graph.get(file) ?? []) {
-        if (!edge.target) continue;
+        if (!edge.target) {
+          failures.add(`${file}:${edge.line}: module loader cannot be resolved statically (${edge.specifier})`);
+          continue;
+        }
         if (forbidden(edge.target) && !(approved.has(file) && edge.target.startsWith(internalRoot))) {
-          failures.push(`${path}: reaches ${edge.target} via ${[...chain, edge.target].join(' -> ')}`);
-        } else if (isProduction(edge.target) && !seen.has(edge.target)) {
+          failures.add(`${path}: reaches ${edge.target} via ${[...chain, edge.target].join(' -> ')}`);
+        } else if (!forbidden(edge.target) && !seen.has(edge.target)) {
           seen.add(edge.target);
-          queue.push({ file: edge.target, chain: [...chain, edge.target] });
+          if (!graph.has(edge.target)) failures.add(`${file}:${edge.line}: local module is not inspectable (${edge.target})`);
+          else queue.push({ file: edge.target, chain: [...chain, edge.target] });
         }
       }
     }
   }
-  return failures;
+  return [...failures];
+}
+
+// Resolve bare specifiers with the repository's own tsconfig: a package in node_modules is
+// external, a local file is an edge, anything else is unknown.
+export function repositoryBareResolver(root: string): BareResolver {
+  const parsed = ts.getParsedCommandLineOfConfigFile(join(root, 'tsconfig.json'), {}, {
+    ...ts.sys, onUnRecoverableConfigFileDiagnostic: diagnostic => { throw new Error(ts.flattenDiagnosticMessageText(diagnostic.messageText, ' ')); },
+  });
+  if (!parsed) throw new Error('Cannot read tsconfig.json');
+  return (specifier, from) => {
+    if (specifier.startsWith('node:') || builtins.has(specifier)) return { kind: 'external' };
+    const resolved = ts.resolveModuleName(specifier, join(root, from), parsed.options, ts.sys).resolvedModule;
+    if (!resolved) return null;
+    const local = relative(root, resolved.resolvedFileName);
+    if (resolved.isExternalLibraryImport || local.split(sep).includes('node_modules')) return { kind: 'external' };
+    return isAbsolute(local) || local.startsWith('..') ? null : { kind: 'local', path: local.split(sep).join('/') };
+  };
 }
 
 function sourceFiles(root: string, dir: string): [string, string][] {
   return readdirSync(join(root, dir), { withFileTypes: true }).flatMap(entry => {
     const path = join(dir, entry.name);
     if (entry.isSymbolicLink()) throw new Error(`Cannot inspect symlink: ${path}`);
-    if (entry.isDirectory()) return entry.name === 'node_modules' ? [] : sourceFiles(root, path);
+    if (entry.isDirectory()) return entry.name === 'node_modules' || entry.name === 'dist' ? [] : sourceFiles(root, path);
     return typescriptPath.test(path) ? [[path, readFileSync(join(root, path), 'utf8')]] : [];
   });
 }
@@ -139,7 +203,12 @@ function sourceFiles(root: string, dir: string): [string, string][] {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   runCheck(() => {
     const root = repoRoot();
-    const failures = executionBoundaryViolations(new Map(['src', 'test', 'tools'].flatMap(dir => sourceFiles(root, dir))));
+    const local = readdirSync(root, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && !entry.name.startsWith('.') && !['node_modules', 'dist'].includes(entry.name))
+      .map(entry => entry.name);
+    const files = new Map([...local.flatMap(dir => sourceFiles(root, dir)),
+      ...readdirSync(root).filter(name => typescriptPath.test(name)).map(name => [name, readFileSync(join(root, name), 'utf8')] as [string, string])]);
+    const failures = executionBoundaryViolations(files, approvedInternalImporters, repositoryBareResolver(root));
     if (failures.length) throw new Error(failures.join('\n'));
   });
 }

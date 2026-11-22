@@ -31,10 +31,13 @@ export const ProcessIdentitySchema = z.strictObject({
 });
 export type ProcessIdentity = z.infer<typeof ProcessIdentitySchema>;
 
-export const StopSignalSchema = z.enum(['none', 'INT', 'TERM', 'KILL']);
+// What the stop protocol asked for and what it could confirm are recorded separately.
+export const RequestedSignalSchema = z.enum(['none', 'INT', 'TERM']);
+export const SignalDeliverySchema = z.enum(['not_requested', 'confirmed', 'group_gone', 'unconfirmed']);
 export const StopUnconfirmedReasonSchema = z.enum([
-  'create_unknown', 'identity_mismatch', 'daemon_mismatch', 'daemon_unavailable', 'signal_unconfirmed',
-  'exit_unconfirmed', 'removal_unconfirmed', 'readiness_timeout',
+  'create_unknown', 'start_unknown', 'identity_mismatch', 'daemon_mismatch', 'daemon_unavailable', 'signal_unconfirmed',
+  'exit_unconfirmed', 'removal_unconfirmed', 'readiness_timeout', 'release_failed', 'descendants_remaining',
+  'descendants_unobservable',
 ]);
 export type StopUnconfirmedReason = z.infer<typeof StopUnconfirmedReasonSchema>;
 export const ContainerStateSchema = z.enum(['absent', 'created', 'running', 'exited', 'unknown']);
@@ -44,10 +47,12 @@ export const ProcessInventorySchema = z.strictObject({
 });
 export type ProcessInventory = z.infer<typeof ProcessInventorySchema>;
 
-// Evidence binds the observation to one attempt and slot nonce.
+// Evidence binds the observation to one attempt and slot nonce. hostProcesses is the host-side
+// count of processes in the container's cgroup after removal (null: not observed).
 export const StopObservationSchema = z.strictObject({
   attemptId: id, slotNonce: z.uuid(), daemonId: daemonIdSchema, containerId: containerIdSchema.nullable(),
   exited: z.boolean(), removed: z.boolean(), everStarted: z.boolean(), exitCode: z.int().min(0).max(255).nullable(),
+  hostProcesses: z.int().nonnegative().nullable(),
 });
 export type StopObservation = z.infer<typeof StopObservationSchema>;
 
@@ -61,8 +66,9 @@ const neverStarted = z.strictObject({
   observation: StopObservationSchema, evidence: EvidenceRefSchema, recordedAt: timestamp,
 });
 const verifiedStopped = z.strictObject({
-  version, outcome: z.literal('verified_stopped'), identity: ProcessIdentitySchema, signal: StopSignalSchema,
-  observation: StopObservationSchema, evidence: EvidenceRefSchema, recordedAt: timestamp,
+  version, outcome: z.literal('verified_stopped'), identity: ProcessIdentitySchema, requestedSignal: RequestedSignalSchema,
+  signalDelivery: SignalDeliverySchema, killed: z.boolean(), observation: StopObservationSchema, evidence: EvidenceRefSchema,
+  recordedAt: timestamp,
 });
 const stopUnconfirmed = z.strictObject({
   version, outcome: z.literal('stop_unconfirmed'), path: RunPathSchema, attemptId: id, slotNonce: z.uuid(),
@@ -84,8 +90,10 @@ export const StopResultSchema = z.discriminatedUnion('outcome', [neverStarted, v
     && sameEvidence(result.evidence, observation)
     && (result.outcome === 'never_started'
       ? !observation.everStarted
-      : observation.exited && observation.containerId === result.identity.containerId
-        && observation.daemonId === result.identity.daemonId);
+      : observation.exited && observation.everStarted && observation.hostProcesses === 0
+        && observation.exitCode !== null && observation.containerId === result.identity.containerId
+        && observation.daemonId === result.identity.daemonId
+        && (result.requestedSignal === 'none') === (result.signalDelivery === 'not_requested'));
   if (!proven) context.addIssue({ code: 'custom', message: 'stop_evidence_not_bound_to_attempt' });
 });
 export type StopResult = z.infer<typeof StopResultSchema>;

@@ -16,9 +16,9 @@ const identity: ProcessIdentity = {
 };
 const observation: StopObservation = {
   attemptId: identity.attemptId, slotNonce: identity.slotNonce, daemonId: identity.daemonId, containerId: identity.containerId,
-  exited: true, removed: true, everStarted: true, exitCode: 0,
+  exited: true, removed: true, everStarted: true, exitCode: 0, hostProcesses: 0,
 };
-const verified = { version: 1, outcome: 'verified_stopped', identity, signal: 'TERM', observation,
+const verified = { version: 1, outcome: 'verified_stopped', identity, requestedSignal: 'TERM', signalDelivery: 'confirmed', killed: false, observation,
   evidence: stopEvidence(observation), recordedAt: '2026-11-22T00:00:01.000Z' } as const;
 
 void test('G5 ExecutionRequest and ProcessIdentity are strict and bind run, attempt, lease and session', () => {
@@ -42,7 +42,15 @@ void test('G5 StopResult: proof outcomes need evidence bound to the same attempt
   assert.equal(StopResultSchema.safeParse({ ...verified, observation: unremoved, evidence: stopEvidence(unremoved) }).success, false);
   const otherContainer = { ...observation, containerId: 'f'.repeat(64) };
   assert.equal(StopResultSchema.safeParse({ ...verified, observation: otherContainer, evidence: stopEvidence(otherContainer) }).success, false);
-  const unstarted = { ...observation, containerId: null, exited: false, everStarted: false, exitCode: null };
+  const remaining = { ...observation, hostProcesses: 1 };
+  assert.equal(StopResultSchema.safeParse({ ...verified, observation: remaining, evidence: stopEvidence(remaining) }).success, false,
+    'a verified stop needs an empty host process inventory');
+  const unobserved = { ...observation, hostProcesses: null };
+  assert.equal(StopResultSchema.safeParse({ ...verified, observation: unobserved, evidence: stopEvidence(unobserved) }).success, false);
+  assert.equal(StopResultSchema.safeParse({ ...verified, signalDelivery: 'not_requested' }).success, false,
+    'a requested signal is never recorded as not requested');
+  assert.equal(StopResultSchema.safeParse({ ...verified, requestedSignal: 'none', signalDelivery: 'not_requested' }).success, true);
+  const unstarted = { ...observation, containerId: null, exited: false, everStarted: false, exitCode: null, hostProcesses: null };
   const never = { version: 1, outcome: 'never_started', path: run, attemptId: identity.attemptId, slotNonce: identity.slotNonce,
     observation: unstarted, evidence: stopEvidence(unstarted), recordedAt: verified.recordedAt };
   assert.ok(StopResultSchema.safeParse(never).success);

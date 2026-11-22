@@ -49,4 +49,10 @@ if (mode === 'graceful') {
   writeFileSync(ready, 'ready');
   process.stdout.write(readFileSync('/opt/g5-fixture/codex-sample.jsonl', 'utf8'));
   process.stderr.write(`opened ${file} Authorization: Bearer sk-fixture-${'x'.repeat(24)}\n`);
+} else if (mode === 'session') {
+  // Each run gets a private writable session store: a marker from an earlier run must not exist.
+  const marker = '/tmp/g5-session';
+  if (existsSync(marker)) process.exit(3);
+  writeFileSync(marker, 'private');
+  writeFileSync(ready, 'ready');
 } else process.exit(2);

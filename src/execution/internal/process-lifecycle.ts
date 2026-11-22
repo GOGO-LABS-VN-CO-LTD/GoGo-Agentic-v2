@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
+import { canonicalDigest } from '../../contracts/digests.ts';
 import {
   containerIdSchema, imageIdSchema, ProcessIdentitySchema, processStartSchema, stopEvidence, StopResultSchema,
 } from '../../contracts/execution.ts';
@@ -20,6 +22,7 @@ export const SLOT_LABEL = 'gogo.v2.g5.slot';
 export const ATTEMPT_LABEL = 'gogo.v2.g5.attempt';
 const supervisor = ['node', '--disable-warning=ExperimentalWarning', '--experimental-strip-types', SUPERVISOR_ENTRY];
 const POLL_MS = 100;
+const STALE_POLLS = 3;
 
 // Every deadline comes from bounded configuration.
 export const LIMIT_BOUNDS = {
@@ -35,13 +38,29 @@ export function boundedLimits(limits: Limits): Limits {
   return { ...limits };
 }
 
-export type LifecycleConfig = { image: string; hostId: string; bootId: string; daemonId: string; limits: Limits };
+// Host-side descendant inventory, independent of the daemon: processes whose cgroup names the
+// container. null means the host process table cannot be observed (then nothing is released).
+export type ProcessProbe = (containerId: string) => number | null;
+export const hostProcessProbe: ProcessProbe = containerId => {
+  if (!existsSync('/proc/self/cgroup')) return null;
+  let count = 0;
+  for (const entry of readdirSync('/proc')) {
+    if (!/^[0-9]+$/.test(entry)) continue;
+    try { if (readFileSync(`/proc/${entry}/cgroup`, 'utf8').includes(containerIdSchema.parse(containerId))) count++; }
+    catch { /* The process exited while being read. */ }
+  }
+  return count;
+};
+
+export type LifecycleConfig = {
+  image: string; hostId: string; bootId: string; daemonId: string; limits: Limits; processProbe?: ProcessProbe;
+};
 export type StartSpec = { tenant: string; argv: readonly string[] };
 type Attach = Awaited<ReturnType<DockerClient>>;
 export type RunningProcess = { readonly identity: ProcessIdentity; readonly turn: Turn; readonly exited: Promise<Attach> };
 export type StartOutcome = { kind: 'busy' } | { kind: 'running'; process: RunningProcess } | { kind: 'ended'; result: StopResult };
-export type Finished = { result: StopResult; output: string; stderr: string; usage: Usage | null };
-export type Usage = { status: 'reported'; raw: unknown } | { status: 'pending'; reason: string };
+export type Usage = { status: 'reported'; raw: unknown } | { status: 'pending'; reason: 'unavailable' | 'not_reported' | 'lost_response' | 'pending_reconciliation' };
+export type Finished = { result: StopResult; output: string; stderr: string; usage: Usage };
 
 const inspectSchema = z.array(z.object({
   Id: containerIdSchema, Image: imageIdSchema, Name: z.string(),
@@ -54,9 +73,9 @@ const supervisorState = z.object({
   identity: z.object({
     pid: z.int().positive(), pgid: z.int().positive(), processStart: processStartSchema, bootId: z.uuid(),
   }).nullable(),
-  readiness: z.object({ ready: z.literal(false) }).nullable(),
+  gated: z.boolean(),
+  supervisor: z.object({ pid: z.int().positive(), state: z.string().regex(/^[A-Za-z]$/) }).nullable(),
   workloadReady: z.boolean(),
-  heartbeat: z.object({ sequence: z.int().positive() }).nullable(),
 });
 export type SupervisorState = z.infer<typeof supervisorState>;
 const procList = z.array(z.object({ pid: z.int().positive(), ppid: z.int().nonnegative(), pgid: z.int().nonnegative(), start: processStartSchema }));
@@ -74,6 +93,7 @@ export function redactOutput(text: string): string {
 // Reuse the CLI receipt parser: Claude final result and Codex completed-turn usage, or a pending
 // reason that 029 settles later.
 export function usageFromOutput(provider: ExecutionProvider, output: string, invocationId: string): Usage {
+  if (!output) return { status: 'pending', reason: 'not_reported' };
   const { receipt } = readCli(provider === 'codex' ? 'investigator' : 'challenger', output, invocationId);
   return receipt.raw.source === 'unavailable' ? { status: 'pending', reason: receipt.raw.reason } : { status: 'reported', raw: receipt.raw };
 }
@@ -84,10 +104,12 @@ function now() {
 
 export class ProcessLifecycle {
   readonly #limits: Limits;
+  readonly #probe: ProcessProbe;
 
   constructor(private readonly docker: DockerClient, private readonly slots: ProviderSlots,
     private readonly inventory: ExecutionInventory, private readonly config: LifecycleConfig) {
     this.#limits = boundedLimits(config.limits);
+    this.#probe = config.processProbe ?? hostProcessProbe;
     imageIdSchema.parse(config.image);
   }
 
@@ -109,9 +131,9 @@ export class ProcessLifecycle {
     return result.output.split('\n').map(line => line.trim()).filter(Boolean);
   }
 
-  async state(containerId: string, ack = false): Promise<SupervisorState | null> {
-    const result = await this.docker(['exec', containerId, ...supervisor, 'state', ...(ack ? ['--ack'] : [])],
-      { timeout: this.#limits.verifyMs });
+  // Kernel-derived supervisor view from a fresh exec. The workload cannot write any of it.
+  async state(containerId: string): Promise<SupervisorState | null> {
+    const result = await this.docker(['exec', containerId, ...supervisor, 'state'], { timeout: this.#limits.verifyMs });
     if (result.code !== 0 || result.interrupted) return null;
     try { return supervisorState.parse(JSON.parse(result.output)); } catch { return null; }
   }
@@ -147,7 +169,8 @@ export class ProcessLifecycle {
     return result;
   }
 
-  #neverStarted(record: InventoryRecord, observation: StopObservation): StopResult {
+  #neverStarted(record: InventoryRecord, containerId: string | null): StopResult {
+    const observation = this.#observation(record, { containerId, exited: false, removed: true, everStarted: false, exitCode: null, hostProcesses: null });
     return this.#release(record, { version: 1, outcome: 'never_started', path: record.path, attemptId: record.attemptId,
       slotNonce: record.slotNonce, observation, evidence: stopEvidence(observation), recordedAt: now() });
   }
@@ -188,31 +211,35 @@ export class ProcessLifecycle {
     const nonce = randomUUID();
     const turn = this.slots.claim(request.provider, spec.tenant, request.invocationId, nonce);
     if (!turn) return { kind: 'busy' };
+    // A start intent is consumed exactly once per attempt. A retry needs a new attempt.
+    if (!this.inventory.consumeAttempt(request.attemptId, nonce)) {
+      this.slots.release(turn);
+      throw new Error('execution_attempt_consumed');
+    }
     const name = `g5-${nonce}`;
     // Intent precedes create, keyed by the slot nonce.
     let record = this.inventory.write({
       version: 1, slotNonce: nonce, phase: 'intent', path: request.path, provider: request.provider, tenant: turn.tenant,
       request: turn.request, attemptId: request.attemptId, invocationId: request.invocationId, sessionId: request.sessionId,
       hostId: this.config.hostId, bootId: this.config.bootId, daemonId: this.config.daemonId, containerName: name,
-      containerId: null, identity: null, stop: null, updatedAt: now(),
+      containerId: null, identity: null, stop: null, updatedAt: now(), exitObserved: null, startDispatched: false,
     });
-    const absent = (everStarted = false) => this.#observation(record, {
-      containerId: record.containerId, exited: false, removed: true, everStarted, exitCode: null,
-    });
-    if (await this.#daemon() !== this.config.daemonId) return { kind: 'ended', result: this.#neverStarted(record, absent()) };
+    if (await this.#daemon() !== this.config.daemonId) return { kind: 'ended', result: this.#neverStarted(record, null) };
+    // Admission is checked again immediately before each dispatch.
+    if (!admission.active()) return { kind: 'ended', result: this.#neverStarted(record, null) };
     const limits = this.#limits;
     const created = await this.docker(['create', '--init', '--name', name, '--label', `${SLOT_LABEL}=${nonce}`,
       '--label', `${ATTEMPT_LABEL}=${request.attemptId}`, ...controls, '--memory=512m', '--network=none',
       '--tmpfs', `/run/g5:rw,nosuid,nodev,noexec,uid=${SUPERVISOR_UID},gid=${SUPERVISOR_UID},mode=0700,size=1m`,
       '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=16m', this.config.image,
-      'run', '--ack-timeout-ms', String(limits.startMs), '--heartbeat-ms', String(limits.heartbeatMs), '--', ...argv],
+      'run', '--gate-timeout-ms', String(limits.startMs), '--', ...argv],
     { timeout: limits.verifyMs });
     let containerId = created.code === 0 && !created.interrupted ? containerIdSchema.safeParse(created.output.trim()).data ?? null : null;
     if (!containerId) {
       // Only a daemon create rejection plus an empty lookup rules out a late create.
       const found = await this.#listed(`label=${SLOT_LABEL}=${nonce}`);
       if (found?.length === 0 && created.code === 125 && !created.interrupted && !created.timedOut) {
-        return { kind: 'ended', result: this.#neverStarted(record, absent()) };
+        return { kind: 'ended', result: this.#neverStarted(record, null) };
       }
       containerId = found?.length === 1 ? containerIdSchema.safeParse(found[0]).data ?? null : null;
       if (!containerId) return { kind: 'ended', result: await this.#quarantine(record, 'create_unknown', null, null) };
@@ -221,6 +248,8 @@ export class ProcessLifecycle {
     await hooks.afterCreate?.();
     // Cancellation inside the create/start window reconciles the created container.
     if (!admission.active()) return { kind: 'ended', result: await this.#removeUnstarted(record, containerId) };
+    // Durable before dispatch: a restart that finds this phase never assumes the run did not start.
+    record = this.#write(record, { phase: 'start_dispatched', startDispatched: true });
     // The attach client outlives the run deadline; supervise() enforces the deadline itself. A
     // client that exits (or is killed) is not proof of anything, so only a completed attach counts.
     const exited = this.docker(['start', '--attach', containerId], { timeout: limits.runMs + limits.graceMs + 2 * limits.verifyMs });
@@ -228,15 +257,12 @@ export class ProcessLifecycle {
     void exited.then(result => { settled = !result.interrupted; }, () => {});
     const deadline = Date.now() + limits.startMs;
     let state: SupervisorState | null = null;
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && !settled) {
       state = await this.state(containerId);
-      if (state?.identity || state?.readiness || settled) break;
+      if (state?.identity && state.gated) break;
       await delay(POLL_MS);
     }
-    // Acknowledge only after a successful read. The supervisor of a run that already ended exits
-    // on the acknowledgement and takes this exec with it, so its result is not used.
-    if (state?.identity || state?.readiness) await this.state(containerId, true);
-    if (!state?.identity) {
+    if (!state?.identity || !state.gated) {
       await this.docker(['kill', '--signal', 'KILL', containerId], { timeout: limits.verifyMs });
       return { kind: 'ended', result: await this.#quarantine(record, 'readiness_timeout', containerId, null) };
     }
@@ -252,73 +278,98 @@ export class ProcessLifecycle {
       await this.docker(['kill', '--signal', 'KILL', containerId], { timeout: limits.verifyMs });
       return { kind: 'ended', result: await this.#quarantine(record, 'identity_mismatch', containerId, candidate ?? null) };
     }
+    // The identity is durable before the gate opens; the workload has not run a single instruction.
     record = this.#write(record, { phase: 'running', identity: candidate });
+    const released = await this.docker(['exec', containerId, ...supervisor, 'release', String(candidate.pgid), candidate.processStart],
+      { timeout: limits.verifyMs });
+    if (released.code !== 0 || released.interrupted) {
+      return { kind: 'ended', result: await this.#terminate(record, candidate, 'TERM') };
+    }
     return { kind: 'running', process: { identity: candidate, turn, exited } };
   }
 
   async #removeUnstarted(record: InventoryRecord, containerId: string): Promise<StopResult> {
     const observed = await this.#inspect(containerId);
-    if (observed === 'unknown' || (observed !== 'absent' && (observed.State.StartedAt !== neverStartedAt
-        || observed.Config.Labels?.[SLOT_LABEL] !== record.slotNonce))) {
-      return this.#quarantine(record, 'identity_mismatch', containerId, null);
+    if (observed === 'unknown') return this.#quarantine(record, 'daemon_unavailable', containerId, null);
+    if (observed === 'absent') {
+      // Absent is never_started only when start was durably never dispatched.
+      return !record.startDispatched ? this.#neverStarted(record, containerId)
+        : this.#quarantine(record, 'start_unknown', containerId, null);
     }
-    const removed = observed === 'absent' ? { code: 0, interrupted: false } : await this.docker(['container', 'rm', '--force', containerId],
-      { timeout: this.#limits.verifyMs });
+    if (observed.Config.Labels?.[SLOT_LABEL] !== record.slotNonce) return this.#quarantine(record, 'identity_mismatch', containerId, null);
+    // Started without a recorded identity stays quarantined (Revision 2, Q1).
+    if (observed.State.StartedAt !== neverStartedAt) return this.#quarantine(record, 'start_unknown', containerId, null);
+    const removed = await this.docker(['container', 'rm', '--force', containerId], { timeout: this.#limits.verifyMs });
     const listed = await this.#listed(`id=${containerId}`);
     if (removed.code !== 0 || removed.interrupted || listed?.length !== 0) return this.#quarantine(record, 'removal_unconfirmed', containerId, null);
-    return this.#neverStarted(record, this.#observation(record, { containerId, exited: false, removed: true, everStarted: false, exitCode: null }));
+    return this.#neverStarted(record, containerId);
   }
 
-  // Stop protocol: verify daemon and containment identity, signal the matched group, escalate to a
-  // containment kill after the grace period, then require exit and removal readback.
-  async #terminate(record: InventoryRecord, identity: ProcessIdentity, first: 'INT' | 'TERM' | null): Promise<StopResult> {
+  // Stop protocol: the caller's identity must equal the durable record; verify daemon and
+  // containment identity, signal the matched group, escalate to a containment kill after the grace
+  // period, require exit readback of the same container, removal readback and an empty host
+  // process inventory before the receipt and release.
+  async #terminate(record: InventoryRecord, identity: ProcessIdentity, first: 'INT' | 'TERM'): Promise<StopResult> {
     const limits = this.#limits;
+    if (!record.identity || canonicalDigest(record.identity) !== canonicalDigest(identity)) {
+      return this.#quarantine(record, 'identity_mismatch', identity.containerId, identity);
+    }
     const daemon = await this.#daemon();
     if (daemon === null) return this.#quarantine(record, 'daemon_unavailable', identity.containerId, identity);
-    if (daemon !== identity.daemonId || daemon !== record.daemonId) return this.#quarantine(record, 'daemon_mismatch', identity.containerId, identity);
+    if (daemon !== identity.daemonId || daemon !== record.daemonId || daemon !== this.config.daemonId) {
+      return this.#quarantine(record, 'daemon_mismatch', identity.containerId, identity);
+    }
     const id = identity.containerId;
     let observed = await this.#inspect(id);
     if (observed === 'unknown') return this.#quarantine(record, 'daemon_unavailable', id, identity);
-    let signal: 'none' | 'INT' | 'TERM' | 'KILL' = 'none';
-    let exitCode: number | null = null;
-    if (observed !== 'absent') {
+    let requestedSignal: 'none' | 'INT' | 'TERM' = 'none';
+    let signalDelivery: 'not_requested' | 'confirmed' | 'group_gone' | 'unconfirmed' = 'not_requested';
+    let killed = false;
+    if (observed === 'absent') {
+      // Absence proves nothing unless this record already holds exit readback of the same container.
+      if (record.exitObserved?.containerId !== id) return this.#quarantine(record, 'exit_unconfirmed', id, identity);
+    } else {
       if (observed.Id !== id || observed.Image !== identity.imageId || observed.Config.Labels?.[SLOT_LABEL] !== identity.slotNonce
-          || observed.Config.Labels[ATTEMPT_LABEL] !== identity.attemptId) {
+          || observed.Config.Labels[ATTEMPT_LABEL] !== identity.attemptId
+          || new Date(observed.State.StartedAt).toISOString() !== identity.startedAt) {
         return this.#quarantine(record, 'identity_mismatch', id, identity);
       }
-      if (observed.State.Running && first) {
+      if (observed.State.Running) {
+        requestedSignal = first;
         const sent = await this.docker(['exec', id, ...supervisor, 'signal', first, String(identity.pgid), identity.processStart],
           { timeout: limits.verifyMs });
         // Never signal a reused PID or a foreign group. 4 = the group is already gone.
         if (sent.code === 3 && !sent.interrupted) return this.#quarantine(record, 'identity_mismatch', id, identity);
-        const clear = !sent.interrupted && (sent.code === 0 || sent.code === 4);
-        if (clear && sent.code === 0) signal = first;
+        signalDelivery = sent.interrupted ? 'unconfirmed' : sent.code === 0 ? 'confirmed' : sent.code === 4 ? 'group_gone' : 'unconfirmed';
         observed = await this.#waitExit(id, limits.graceMs);
         // An exec can lose its result when the signalled run ends the container under it. Only
-        // daemon readback of an exited container clears that; otherwise quarantine, never escalate.
-        if (!clear && (observed === 'unknown' || (observed !== 'absent' && observed.State.Running))) {
+        // exit readback clears that; a running or unreadable container stays quarantined.
+        if (signalDelivery === 'unconfirmed' && (observed === 'unknown' || observed === 'absent' || observed.State.Running)) {
           return this.#quarantine(record, 'signal_unconfirmed', id, identity);
         }
-      }
-      if (observed !== 'absent' && (observed === 'unknown' || observed.State.Running)) {
-        await this.docker(['kill', '--signal', 'KILL', id], { timeout: limits.verifyMs });
-        signal = 'KILL';
-        observed = await this.#waitExit(id, limits.verifyMs);
-        if (observed === 'unknown' || (observed !== 'absent' && observed.State.Running)) {
-          return this.#quarantine(record, 'exit_unconfirmed', id, identity);
+        if (observed !== 'absent' && observed !== 'unknown' && observed.State.Running) {
+          await this.docker(['kill', '--signal', 'KILL', id], { timeout: limits.verifyMs });
+          killed = true;
+          observed = await this.#waitExit(id, limits.verifyMs);
         }
       }
-      if (observed !== 'absent') {
-        exitCode = observed.State.ExitCode >= 0 && observed.State.ExitCode <= 255 ? observed.State.ExitCode : null;
-        const removed = await this.docker(['container', 'rm', '--force', id], { timeout: limits.verifyMs });
-        if (removed.code !== 0 || removed.interrupted) return this.#quarantine(record, 'removal_unconfirmed', id, identity);
+      if (observed === 'absent' || observed === 'unknown' || observed.State.Running || observed.Id !== id) {
+        return this.#quarantine(record, 'exit_unconfirmed', id, identity);
       }
+      const exitCode = observed.State.ExitCode >= 0 && observed.State.ExitCode <= 255 ? observed.State.ExitCode : 255;
+      record = this.#write(record, { phase: 'exited', exitObserved: { containerId: id, exitCode } });
+      const removed = await this.docker(['container', 'rm', '--force', id], { timeout: limits.verifyMs });
+      if (removed.code !== 0 || removed.interrupted) return this.#quarantine(record, 'removal_unconfirmed', id, identity);
     }
     const listed = await this.#listed(`id=${id}`);
     if (listed?.length !== 0) return this.#quarantine(record, 'removal_unconfirmed', id, identity);
-    const observation = this.#observation(record, { containerId: id, exited: true, removed: true, everStarted: true, exitCode });
-    return this.#release(record, { version: 1, outcome: 'verified_stopped', identity, signal, observation,
-      evidence: stopEvidence(observation), recordedAt: now() });
+    const hostProcesses = this.#probe(id);
+    if (hostProcesses === null) return this.#quarantine(record, 'descendants_unobservable', id, identity);
+    if (hostProcesses > 0) return this.#quarantine(record, 'descendants_remaining', id, identity);
+    const observation = this.#observation(record, { containerId: id, exited: true, removed: true, everStarted: true,
+      exitCode: record.exitObserved?.exitCode ?? null, hostProcesses });
+    return this.#release(record, { version: 1, outcome: 'verified_stopped', identity, requestedSignal, signalDelivery, killed,
+      observation, evidence: stopEvidence(observation), recordedAt: now() });
   }
 
   #record(identity: ProcessIdentity): InventoryRecord {
@@ -331,54 +382,57 @@ export class ProcessLifecycle {
     return this.#terminate(this.#record(running.identity), running.identity, first);
   }
 
-  // Operator or fault-injection path: stop with an explicit identity, never trusted beyond what
-  // the daemon and the in-container start-time check confirm.
+  // Operator or fault-injection path: an identity is acted on only when it equals the durable
+  // record for its slot nonce.
   stopIdentity(identity: ProcessIdentity, first: 'INT' | 'TERM' = 'TERM'): Promise<StopResult> {
     return this.#terminate(this.#record(identity), identity, first);
   }
 
-  // Natural completion: the attach client exiting is not proof, so the same readback applies.
+  // Natural completion: the attach client exiting is not proof, so the full stop protocol applies.
   async finish(running: RunningProcess): Promise<Finished> {
     const attach = await running.exited;
-    const result = await this.#terminate(this.#record(running.identity), running.identity, null);
+    const result = await this.#terminate(this.#record(running.identity), running.identity, 'TERM');
     const output = attach.interrupted ? '' : attach.output;
     return { result, output: redactOutput(output), stderr: redactOutput(attach.interrupted ? '' : attach.stderr ?? ''),
-      usage: output ? usageFromOutput(running.identity.provider, output, running.identity.invocationId) : null };
+      usage: attach.interrupted ? { status: 'pending', reason: 'lost_response' }
+        : usageFromOutput(running.identity.provider, output, running.identity.invocationId) };
   }
 
-  // Heartbeat and run deadline supervision. Lost heartbeat, deadline or cancellation stops the run.
+  // Liveness and run deadline supervision. A supervisor the kernel reports stopped or missing for
+  // several polls, the deadline or cancellation stops the run.
   async supervise(running: RunningProcess, cancel: AbortSignal): Promise<Finished | { result: StopResult; trigger: 'cancel' | 'deadline' | 'heartbeat' }> {
     let settled = false;
     void running.exited.then(result => { settled = !result.interrupted; }, () => {});
     const deadline = Date.parse(running.identity.startedAt) + this.#limits.runMs;
-    let last = 0;
     let stale = 0;
     for (;;) {
       if (settled) return this.finish(running);
       if (cancel.aborted) return { result: await this.stop(running), trigger: 'cancel' };
       if (Date.now() > deadline) return { result: await this.stop(running), trigger: 'deadline' };
       const state = await this.state(running.identity.containerId);
-      const sequence = state?.heartbeat?.sequence ?? last;
-      stale = sequence > last ? 0 : stale + 1;
-      last = Math.max(last, sequence);
-      if (stale >= 3 && !settled) return { result: await this.stop(running), trigger: 'heartbeat' };
+      const alive = state?.supervisor && !['T', 't', 'Z', 'X'].includes(state.supervisor.state);
+      stale = alive ? 0 : stale + 1;
+      if (stale >= STALE_POLLS && !settled) return { result: await this.stop(running), trigger: 'heartbeat' };
       await delay(this.#limits.heartbeatMs);
     }
   }
 
-  // Restart: only an exact host/boot/daemon match is reconciled here, and only stop proof releases.
+  // Restart: only an exact host/boot/daemon match, confirmed against the live daemon, is
+  // reconciled here, and only stop proof releases. A running record gets the full stop protocol.
   async reconcile(): Promise<{ slotNonce: string; outcome: StopResult['outcome'] | 'skipped' }[]> {
     const outcomes: { slotNonce: string; outcome: StopResult['outcome'] | 'skipped' }[] = [];
+    const live = await this.#daemon();
     for (const stored of this.inventory.list()) {
       if (stored.phase === 'released') continue;
       let record = stored;
-      if (record.hostId !== this.config.hostId || record.bootId !== this.config.bootId || record.daemonId !== this.config.daemonId) {
+      if (record.hostId !== this.config.hostId || record.bootId !== this.config.bootId || record.daemonId !== this.config.daemonId
+          || live !== this.config.daemonId) {
         outcomes.push({ slotNonce: record.slotNonce, outcome: 'skipped' });
         continue;
       }
       let result: StopResult;
       if (record.stop && record.stop.outcome !== 'stop_unconfirmed') result = this.#release(record, record.stop);
-      else if (record.identity) result = await this.#terminate(record, record.identity, null);
+      else if (record.identity) result = await this.#terminate(record, record.identity, 'TERM');
       else {
         let containerId = record.containerId;
         if (!containerId) {

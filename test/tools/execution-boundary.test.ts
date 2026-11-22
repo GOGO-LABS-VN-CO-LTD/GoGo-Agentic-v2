@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { executionBoundaryViolations } from '../../tools/check-execution-boundary.ts';
+import { executionBoundaryViolations, repositoryBareResolver } from '../../tools/check-execution-boundary.ts';
+import type { BareResolver } from '../../tools/check-execution-boundary.ts';
 
 const base: Record<string, string> = {
   'src/execution/internal/process-lifecycle.ts': "import { helper } from './helper.ts';\nexport const lifecycle = helper;\n",
@@ -12,7 +13,11 @@ const base: Record<string, string> = {
   'test/integration/execution-stop.test.ts': "import { lifecycle } from '../../src/execution/internal/process-lifecycle.ts';\nexport const t = lifecycle;\n",
   'test/integration/fixtures/allow.ts': 'export const allow = {};\n',
 };
-const check = (extra: Record<string, string>) => executionBoundaryViolations(new Map(Object.entries({ ...base, ...extra })));
+// Fixture packages: zod is installed; gogo-internal is a local alias onto the mechanism.
+const bare: BareResolver = specifier => specifier === 'zod' || specifier.startsWith('node:') ? { kind: 'external' }
+  : specifier === 'gogo-internal' ? { kind: 'local', path: 'src/execution/internal/process-lifecycle.ts' } : null;
+const check = (extra: Record<string, string>) =>
+  executionBoundaryViolations(new Map(Object.entries({ ...base, ...extra })), new Set(), bare);
 
 void test('G5 guard positive control: suites and internal modules may use the mechanism; production may use the deny façade', () => {
   assert.deepEqual(check({}), []);
@@ -47,6 +52,26 @@ void test('G5 guard negative controls: every forbidden production edge fails the
     ['unresolvable relative module', { 'src/temporal/worker.ts': "import { x } from '../execution/missing.ts';\nexport { x };\n" },
       /cannot be resolved statically/],
     ['subpath alias', { 'src/temporal/worker.ts': "import { x } from '#execution/internal';\nexport { x };\n" }, /cannot be resolved statically/],
+    ['bare alias resolving to a local file', { 'src/temporal/worker.ts': "import { lifecycle } from 'gogo-internal';\nexport { lifecycle };\n" },
+      /reaches src\/execution\/internal\/process-lifecycle\.ts/],
+    ['unknown bare package', { 'src/temporal/worker.ts': "import { x } from 'not-installed';\nexport { x };\n" }, /cannot be resolved statically/],
+    ['aliased require', { 'src/temporal/worker.ts': `declare const require: (name: string) => unknown;\nconst load = require;\nexport const l = load(${internal});\n` },
+      /require used as a value/],
+    ['require passed as an argument', { 'src/temporal/worker.ts': 'declare const require: (name: string) => unknown;\nexport const use = (f: unknown) => f;\nexport const l = use(require);\n' },
+      /require used as a value/],
+    ['createRequire alias called with the mechanism', { 'src/temporal/worker.ts':
+      `import { createRequire } from 'node:module';\nconst load = createRequire(import.meta.url);\nexport const l = load(${internal});\n` },
+      /reaches src\/execution\/internal/],
+    ['createRequire result escaping', { 'src/temporal/worker.ts':
+      "import { createRequire } from 'node:module';\nexport const use = (f: unknown) => f;\nexport const l = use(createRequire(import.meta.url));\n" },
+      /createRequire result escapes/],
+    ['eval', { 'src/temporal/worker.ts': "export const l = eval('import(\"../execution/internal/process-lifecycle.ts\")');\n" }, /eval\(\)/],
+    ['Function constructor', { 'src/temporal/worker.ts': "export const l = new Function('return 1');\n" }, /new Function\(\)/],
+    ['bridge through tools/', { 'src/temporal/worker.ts': "import { bridge } from '../../tools/bridge.ts';\nexport { bridge };\n",
+      'tools/bridge.ts': "export { lifecycle as bridge } from '../src/execution/internal/process-lifecycle.ts';\n" },
+      /worker\.ts: reaches src\/execution\/internal\/process-lifecycle\.ts via src\/temporal\/worker\.ts -> tools\/bridge\.ts/],
+    ['computed loader inside a reached tools module', { 'src/temporal/worker.ts': "import { load } from '../../tools/bridge.ts';\nexport { load };\n",
+      'tools/bridge.ts': 'export const load = (name: string) => import(name);\n' }, /tools\/bridge\.ts:1: module loader cannot be resolved/],
   ];
   for (const [label, files, expected] of cases) {
     await t.test(label, () => {
@@ -56,14 +81,21 @@ void test('G5 guard negative controls: every forbidden production edge fails the
   }
 });
 
+void test('G5 guard resolves bare specifiers with the repository tsconfig', () => {
+  const resolve = repositoryBareResolver(process.cwd());
+  assert.deepEqual(resolve('zod', 'src/contracts/execution.ts'), { kind: 'external' });
+  assert.deepEqual(resolve('node:fs', 'src/contracts/execution.ts'), { kind: 'external' });
+  assert.equal(resolve('package-that-is-not-installed', 'src/contracts/execution.ts'), null);
+});
+
 void test('G5 guard allowlist names a single approved adapter and nothing else', () => {
   const files = new Map(Object.entries({ ...base,
     'src/execution/adapter.ts': "import { lifecycle } from './internal/process-lifecycle.ts';\nexport { lifecycle };\n" }));
-  assert.equal(executionBoundaryViolations(files).length, 1);
-  assert.deepEqual(executionBoundaryViolations(files, new Set(['src/execution/adapter.ts'])), []);
+  assert.equal(executionBoundaryViolations(files, new Set(), bare).length, 1);
+  assert.deepEqual(executionBoundaryViolations(files, new Set(['src/execution/adapter.ts']), bare), []);
   // The allowlist covers internal edges only. A test entry stays forbidden.
   files.set('src/execution/adapter.ts', "import { allow } from '../../test/integration/fixtures/allow.ts';\nexport { allow };\n");
-  assert.equal(executionBoundaryViolations(files, new Set(['src/execution/adapter.ts'])).length, 1);
+  assert.equal(executionBoundaryViolations(files, new Set(['src/execution/adapter.ts']), bare).length, 1);
 });
 
 void test('npm run check runs the G5 execution boundary guard on the repository', () => {

@@ -10,33 +10,41 @@ import type { DockerClient } from '../../src/launcher/docker.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { ExecutionInventory } from '../../src/execution/internal/inventory.ts';
 import { boundedLimits, ProcessLifecycle, redactOutput, SLOT_LABEL } from '../../src/execution/internal/process-lifecycle.ts';
+import { codexSample } from '../reasoning/codex-sample.ts';
 import { executionRequest, fixtureAdmission, gogoTenant, productBTenant } from './fixtures.ts';
 
 type Result = Awaited<ReturnType<DockerClient>>;
-type Container = { id: string; labels: Record<string, string>; running: boolean; startedAt: string; exitCode: number; done?: (r: Result) => void };
+type Container = { id: string; labels: Record<string, string>; running: boolean; startedAt: string; exitCode: number; gated: boolean; output?: Result; done?: (r: Result) => void };
 const image = `sha256:${'a'.repeat(64)}`;
 const bootId = '0d4f7a9e-1111-4c2b-9a3e-5f6a7b8c9d0e';
 const limits = { startMs: 1_000, graceMs: 100, verifyMs: 1_000, heartbeatMs: 100, runMs: 60_000 };
 const ok = (output = ''): Result => ({ code: 0, output, interrupted: false, stderr: '' });
 
-function daemon(faults: { create?: 'interrupted' | 'reject'; signal?: number; signalExits?: boolean; rmLost?: boolean; rmAckLost?: boolean; ignoreTerm?: boolean } = {}) {
+type Faults = {
+  create?: 'interrupted' | 'reject'; signal?: number; signalExits?: boolean; rmLost?: boolean; rmAckLost?: boolean;
+  ignoreTerm?: boolean; daemonId?: string; onInfo?: () => void; supervisorState?: string; release?: number; onRelease?: () => void;
+};
+function daemon(faults: Faults = {}) {
   const containers = new Map<string, Container>();
   const calls: string[][] = [];
   const stop = (c: Container, code: number) => {
     c.running = false;
     c.exitCode = code;
-    c.done?.(ok('{"type":"fixture"}'));
+    c.done?.(c.output ?? ok('{"type":"fixture"}'));
   };
   const client: DockerClient = (argv) => {
     calls.push([...argv]);
     const [command, ...rest] = argv;
-    if (command === 'info') return Promise.resolve(ok('daemon-1\n'));
+    if (command === 'info') {
+      faults.onInfo?.();
+      return Promise.resolve(ok(`${faults.daemonId ?? 'daemon-1'}\n`));
+    }
     if (command === 'create') {
       if (faults.create === 'interrupted') return Promise.resolve({ code: null, output: '', interrupted: true });
       if (faults.create === 'reject') return Promise.resolve({ code: 125, output: '', interrupted: false, stderr: 'rejected' });
       const labels = Object.fromEntries(rest.flatMap((value, i) => rest[i - 1] === '--label' ? [value.split('=') as [string, string]] : []));
       const id = randomUUID().replaceAll('-', '').padEnd(64, '0');
-      containers.set(id, { id, labels, running: false, startedAt: '0001-01-01T00:00:00Z', exitCode: 0 });
+      containers.set(id, { id, labels, running: false, startedAt: '0001-01-01T00:00:00Z', exitCode: 0, gated: true });
       return Promise.resolve(ok(id + '\n'));
     }
     if (command === 'container' && rest[0] === 'ls') {
@@ -53,12 +61,18 @@ function daemon(faults: { create?: 'interrupted' | 'reject'; signal?: number; si
     if (!c) return Promise.resolve({ code: 1, output: '', interrupted: false, stderr: 'missing' });
     if (command === 'start') {
       c.running = true;
-      c.startedAt = new Date().toISOString();
+      c.startedAt = new Date(Math.floor(Date.now() / 1000) * 1000).toISOString();
       return new Promise(resolve => { c.done = resolve; });
     }
     if (command === 'exec' && argv.includes('state')) {
-      return Promise.resolve(ok(JSON.stringify({ identity: { pid: 7, pgid: 7, processStart: '123', bootId },
-        readiness: null, workloadReady: true, heartbeat: { sequence: calls.length }, exit: null })));
+      return Promise.resolve(ok(JSON.stringify({ identity: { pid: 7, pgid: 7, processStart: '123', bootId, supervisorPid: 6 },
+        gated: c.gated, supervisor: { pid: 6, state: faults.supervisorState ?? 'S' }, workloadReady: !c.gated })));
+    }
+    if (command === 'exec' && argv.includes('release')) {
+      faults.onRelease?.();
+      const code = faults.release ?? 0;
+      if (code === 0) c.gated = false;
+      return Promise.resolve({ code, output: '', interrupted: false });
     }
     if (command === 'exec' && argv.includes('signal')) {
       const code = faults.signal ?? 0;
@@ -82,14 +96,16 @@ function daemon(faults: { create?: 'interrupted' | 'reject'; signal?: number; si
   return { client, calls, containers };
 }
 
-function harness(t: { after(fn: () => void): void }, faults?: Parameters<typeof daemon>[0]) {
+function harness(t: { after(fn: () => void): void }, faults?: Faults, probe: (id: string) => number | null = () => 0) {
   const dir = mkdtempSync(join(tmpdir(), 'g5-unit-'));
   const slots = new ProviderSlots(join(dir, 'slots.sqlite'));
   const inventory = new ExecutionInventory(join(dir, 'inventory'));
   const fake = daemon(faults);
   t.after(() => { slots.close(); rmSync(dir, { recursive: true, force: true }); });
-  const config = { image, hostId: 'unit-host', bootId, daemonId: 'daemon-1', limits };
-  return { dir, slots, inventory, fake, config, lifecycle: new ProcessLifecycle(fake.client, slots, inventory, config) };
+  const probes: string[] = [];
+  const config = { image, hostId: 'unit-host', bootId, daemonId: 'daemon-1', limits,
+    processProbe: (id: string) => { probes.push(id); return probe(id); } };
+  return { dir, slots, inventory, fake, config, probes, lifecycle: new ProcessLifecycle(fake.client, slots, inventory, config) };
 }
 const spec = { tenant: gogoTenant, argv: ['node', '/opt/g5-fixture/g5-workload.ts', 'graceful'] };
 
@@ -165,7 +181,8 @@ void test('G5 unit: a lost signal result is cleared only by readback of an exite
   const outcome = await h.lifecycle.start(fixtureAdmission(executionRequest()), spec);
   assert.ok(outcome.kind === 'running');
   const result = await h.lifecycle.stop(outcome.process);
-  assert.ok(result.outcome === 'verified_stopped' && result.signal === 'none', JSON.stringify(result));
+  assert.ok(result.outcome === 'verified_stopped' && result.requestedSignal === 'TERM' && result.signalDelivery === 'unconfirmed'
+    && !result.killed, JSON.stringify(result));
   assert.ok(!h.fake.calls.some(call => call[0] === 'kill'));
   assert.equal(h.slots.read('codex'), null);
 });
@@ -175,7 +192,8 @@ void test('G5 unit: TERM-ignoring workload escalates to KILL, then exit and remo
   const outcome = await h.lifecycle.start(fixtureAdmission(executionRequest()), spec);
   assert.ok(outcome.kind === 'running');
   const result = await h.lifecycle.stop(outcome.process);
-  assert.ok(result.outcome === 'verified_stopped' && result.signal === 'KILL' && result.observation.exitCode === 137);
+  assert.ok(result.outcome === 'verified_stopped' && result.requestedSignal === 'TERM' && result.signalDelivery === 'confirmed'
+    && result.killed && result.observation.exitCode === 137 && result.observation.hostProcesses === 0);
   assert.equal(h.slots.read('codex'), null);
   const [record] = h.inventory.list();
   assert.equal(record?.phase, 'released');
@@ -245,4 +263,144 @@ void test('G5 unit: stored output drops bearer phrases and provider tokens', () 
   assert.equal(redactOutput(line), 'opened deploy/reasoning/redeploy-notes.txt Authorization: [redacted]');
   assert.equal(redactOutput(`key sk-ant-${'a'.repeat(20)} token ghp_${'b'.repeat(24)} AKIA${'C'.repeat(16)}`),
     'key [redacted] token [redacted] [redacted]');
+});
+
+const running = async (h: ReturnType<typeof harness>, request = executionRequest()) => {
+  const outcome = await h.lifecycle.start(fixtureAdmission(request), spec);
+  assert.equal(outcome.kind, 'running', JSON.stringify(outcome));
+  if (outcome.kind !== 'running') throw new Error('unreachable');
+  return outcome.process;
+};
+
+void test('G5S1-F-01 an identity that differs from the durable record is never acted on and never releases', async t => {
+  const h = harness(t);
+  const process = await running(h);
+  const other = randomUUID().replaceAll('-', '').padEnd(64, '1');
+  const result = await h.lifecycle.stopIdentity({ ...process.identity, containerId: other });
+  assert.ok(result.outcome === 'stop_unconfirmed' && result.reason === 'identity_mismatch', JSON.stringify(result));
+  assert.ok(!h.fake.calls.some(call => call.includes('signal') || call[0] === 'kill' || call[1] === 'rm'));
+  assert.equal(h.slots.read('codex')?.state, 'quarantined');
+  assert.equal(h.fake.containers.get(process.identity.containerId)?.running, true, 'the real container keeps running');
+});
+
+void test('G5S1-F-01 an absent container without durable exit readback stays quarantined', async t => {
+  const h = harness(t);
+  const process = await running(h);
+  h.fake.containers.delete(process.identity.containerId);
+  const result = await h.lifecycle.stop(process);
+  assert.ok(result.outcome === 'stop_unconfirmed' && result.reason === 'exit_unconfirmed', JSON.stringify(result));
+  assert.equal(h.slots.read('codex')?.state, 'quarantined');
+});
+
+void test('G5S1-F-02 start_dispatched without identity is never turned into never_started; reconcile checks the live daemon', async t => {
+  const h = harness(t);
+  const process = await running(h);
+  const record = h.inventory.read(process.identity.slotNonce);
+  assert.ok(record?.startDispatched);
+  // Crash after `docker start`, before the identity was written; the container is gone.
+  h.inventory.write({ ...record, phase: 'start_dispatched', identity: null });
+  h.fake.containers.delete(process.identity.containerId);
+  const elsewhere = new ProcessLifecycle(daemon({ daemonId: 'another-daemon' }).client, h.slots, h.inventory, h.config);
+  assert.deepEqual((await elsewhere.reconcile()).map(entry => entry.outcome), ['skipped'], 'socket now points at another daemon');
+  const [outcome] = await h.lifecycle.reconcile();
+  assert.equal(outcome?.outcome, 'stop_unconfirmed');
+  const stop = h.inventory.read(process.identity.slotNonce)?.stop;
+  assert.ok(stop?.outcome === 'stop_unconfirmed' && stop.reason === 'start_unknown');
+  assert.equal(h.slots.read('codex')?.state, 'quarantined');
+});
+
+void test('G5S1-F-03 restart reconcile and finish use TERM and grace before any KILL', async t => {
+  const h = harness(t, { ignoreTerm: true });
+  await running(h);
+  const restarted = new ProcessLifecycle(h.fake.client, h.slots, h.inventory, h.config);
+  assert.deepEqual((await restarted.reconcile()).map(entry => entry.outcome), ['verified_stopped']);
+  const signal = h.fake.calls.findIndex(call => call.includes('signal') && call.includes('TERM'));
+  const kill = h.fake.calls.findIndex(call => call[0] === 'kill');
+  assert.ok(signal >= 0 && kill > signal, 'TERM precedes the containment kill');
+  const g = harness(t);
+  const second = await running(g);
+  const container = g.fake.containers.get(second.identity.containerId);
+  assert.ok(container);
+  // The attach client returns while the daemon still reports the container running.
+  container.done?.(ok('{}'));
+  const finished = await g.lifecycle.finish(second);
+  assert.ok(finished.result.outcome === 'verified_stopped' && finished.result.requestedSignal === 'TERM' && !finished.result.killed);
+});
+
+void test('G5S1-F-06 an attempt starts at most once, and revocation during the daemon check prevents create', async t => {
+  const h = harness(t);
+  const first = await running(h);
+  await h.lifecycle.stop(first);
+  await assert.rejects(h.lifecycle.start(fixtureAdmission(executionRequest()), spec), /execution_attempt_consumed/);
+  assert.equal(h.fake.calls.filter(call => call[0] === 'create').length, 1);
+  assert.equal(h.slots.read('codex'), null, 'the refused start releases its claim');
+  const admission = fixtureAdmission(executionRequest({ attemptId: 'attempt-revoked' }));
+  const r = harness(t, { onInfo: () => admission.revoke() });
+  const outcome = await r.lifecycle.start(admission, spec);
+  assert.ok(outcome.kind === 'ended' && outcome.result.outcome === 'never_started');
+  assert.ok(!r.fake.calls.some(call => call[0] === 'create'));
+});
+
+void test('G5S1-F-07 the workload stays gated until the identity is durable; the gate opens only once', async t => {
+  const durableAtRelease: boolean[] = [];
+  const faults: Faults = {};
+  const h = harness(t, faults);
+  faults.onRelease = () => durableAtRelease.push(h.inventory.list().some(record => record.identity !== null));
+  const process = await running(h);
+  assert.deepEqual(durableAtRelease, [true], 'identity durable before the gate opens');
+  const order = h.fake.calls.map(call => call.includes('release') ? 'release' : call.includes('state') ? 'state' : call[0]);
+  assert.ok(order.indexOf('release') > order.lastIndexOf('state'));
+  assert.equal(h.inventory.read(process.identity.slotNonce)?.identity?.processStart, '123');
+  const failing = harness(t, { release: 5 });
+  const outcome = await failing.lifecycle.start(fixtureAdmission(executionRequest()), spec);
+  assert.ok(outcome.kind === 'ended' && outcome.result.outcome === 'verified_stopped', 'a failed release ends the run by the stop protocol');
+});
+
+void test('G5S1-F-08 the host process inventory gates every release', async t => {
+  const unobservable = harness(t, {}, () => null);
+  const a = await running(unobservable);
+  const r1 = await unobservable.lifecycle.stop(a);
+  assert.ok(r1.outcome === 'stop_unconfirmed' && r1.reason === 'descendants_unobservable');
+  assert.equal(unobservable.slots.read('codex')?.state, 'quarantined');
+  const remaining = harness(t, {}, () => 2);
+  const b = await running(remaining);
+  const r2 = await remaining.lifecycle.stop(b);
+  assert.ok(r2.outcome === 'stop_unconfirmed' && r2.reason === 'descendants_remaining');
+  const clean = harness(t);
+  const c = await running(clean);
+  const r3 = await clean.lifecycle.stop(c);
+  assert.ok(r3.outcome === 'verified_stopped' && r3.observation.hostProcesses === 0);
+  assert.deepEqual(clean.probes, [c.identity.containerId], 'probed after removal, before release');
+});
+
+void test('G5S1-F-09 usage is reported for Codex and Claude, and pending with a reason otherwise', async t => {
+  const claudeResult = JSON.stringify({ type: 'result', is_error: false, result: '{}', session_id: 'session-1',
+    modelUsage: { 'claude-fable-5-2': {} }, usage: { input_tokens: 10, output_tokens: 2 } });
+  for (const [provider, output] of [['codex', codexSample], ['claude', claudeResult]] as const) {
+    const h = harness(t);
+    const process = await running(h, executionRequest({ provider }));
+    const container = h.fake.containers.get(process.identity.containerId);
+    assert.ok(container);
+    // Natural exit: the workload ends, then finish() runs the stop protocol on the exited container.
+    container.running = false;
+    container.done?.(ok(output));
+    const finished = await h.lifecycle.finish(process);
+    assert.ok(finished.result.outcome === 'verified_stopped' && finished.result.requestedSignal === 'none', provider);
+    assert.equal(finished.usage.status, 'reported', provider);
+  }
+  const empty = harness(t);
+  const e = await running(empty);
+  const ec = empty.fake.containers.get(e.identity.containerId);
+  assert.ok(ec);
+  ec.output = ok('');
+  ec.running = false;
+  ec.done?.(ec.output);
+  assert.deepEqual((await empty.lifecycle.finish(e)).usage, { status: 'pending', reason: 'not_reported' });
+  const lost = harness(t);
+  const l = await running(lost);
+  const lc = lost.fake.containers.get(l.identity.containerId);
+  assert.ok(lc);
+  lc.running = false;
+  lc.done?.({ code: null, output: '', interrupted: true });
+  assert.deepEqual((await lost.lifecycle.finish(l)).usage, { status: 'pending', reason: 'lost_response' });
 });

@@ -26,16 +26,15 @@ function artifactContent(payload: Evidence['request'], expected: AttemptId): unk
   return JSON.parse(payload.text);
 }
 
-function verifyObservation(proof: Proof, gate: Gate): void {
-  const { observation } = proof;
-  if (gate.kind !== observation.kind || gate.script !== observation.script ||
-      !proof.executed || proof.exitCode !== 0 || proof.gateConclusion !== 'success') {
-    throw new Error(`Gate did not execute successfully for ${gate.slot}`);
+export function requireObservation(observation: Proof['observation'], gate: Gate): void {
+  if (gate.kind !== observation.kind || gate.script !== observation.script) {
+    throw new Error(`Observation differs from policy for ${gate.slot}`);
   }
   if (observation.kind === 'check') {
     if (!observation.checkPassed || !observation.buildPassed) throw new Error('V2 must pass check and build');
   } else if (gate.kind === 'tap' &&
-      (observation.title !== gate.title || observation.suiteCount !== 1 || !observation.suitePassed ||
+      (observation.title !== gate.title || (observation.minimum !== undefined && observation.minimum !== gate.minimum) ||
+       observation.suiteCount !== 1 || !observation.suitePassed ||
        observation.directPassed < gate.minimum || observation.tests < observation.directPassed ||
        observation.failed !== 0 || observation.skipped !== 0 || observation.todo !== 0 ||
        observation.requiredCase !== gate.requiredCase)) {
@@ -115,7 +114,10 @@ export function verifyReceipt(trustedContext: unknown, collectedEvidence: unknow
         steps.length !== 1 || steps[0]?.status !== 'completed' || steps[0].conclusion !== 'success') {
       throw new Error(`Mandatory gate step did not succeed for ${gate.slot}`);
     }
-    verifyObservation(proof, gate);
+    if (!proof.executed || proof.exitCode !== 0 || proof.gateConclusion !== 'success') {
+      throw new Error(`Gate did not execute successfully for ${gate.slot}`);
+    }
+    requireObservation(proof.observation, gate);
     jobs.delete(proof.jobId);
     return { slot: gate.slot, jobId: proof.jobId, gateStep: proof.gateStep };
   });

@@ -6,6 +6,7 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { hash, policyPath } from '../../tools/trusted-admission/contract.ts';
+import { requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
 import { inspect, parseTree, verifiedChanges } from '../../tools/trusted-admission/inspect.ts';
 
 const root = resolve(import.meta.dirname, '../..');
@@ -208,6 +209,26 @@ void test('policy digest covers mode, action pins and roster data from the prote
   assert.notEqual(active.evaluation.rosterDigest, shadow.evaluation.rosterDigest);
 });
 
+for (const pin of ['TEMPORAL_SERVER_IMAGE', 'TEMPORAL_SCHEMA_IMAGE']) {
+  void test(`TA2-F-02 binds ${pin} to the protected policy digest`, t => {
+    const { dir, write, snapshot } = newRepo(t);
+    const path = 'src/temporal/topology.ts';
+    const content = readFileSync(join(root, path), 'utf8');
+    const changed = content.replace(new RegExp(`(${pin} = '[^']+@sha256:)[a-f0-9]{64}`),
+      (_, prefix: string) => prefix + '0'.repeat(64));
+    assert.notEqual(changed, content);
+    write(path, content);
+    const base = snapshot('Protected Temporal pins');
+    write(path, changed);
+    const candidate = snapshot('Changed one Temporal pin', base);
+    const { evaluation, policyPaths } = inspect(dir, 'develop', base, candidate, base);
+    assert.notEqual(evaluation.proposedDigest, evaluation.policyDigest);
+    assert.deepEqual(policyPaths, [path]);
+    assert.equal(evaluation.policyChanged, true);
+    assert.throws(() => requireUnchangedPolicy(evaluation), /policy changed/);
+  });
+}
+
 // The Brain shard uses the scripted provider through the Activity fixture.
 for (const path of ['test/brain/activity-fixture.ts', 'test/brain/reasoning-harness.ts', 'test/brain/scripted.ts']) {
   void test(`TA1-F-02 binds the Brain shard oracle ${path} to the policy digest`, t => {
@@ -238,4 +259,29 @@ void test('inspect CLI emits JSON for a local Git repository and exits nonzero o
   const invalid = spawnSync(process.execPath, [...args, 'develop'], { cwd: root, encoding: 'utf8' });
   assert.equal(invalid.status, 1);
   assert.equal(invalid.stdout, '');
+});
+
+void test('S2 DoD 1 rejects forged scope=false in candidate workflow YAML', t => {
+  const { dir, write, snapshot } = newRepo(t);
+  const base = snapshot('Base');
+  write('.github/workflows/ci.yml', 'jobs:\n  scope:\n    outputs:\n      v2: "false"\n      integration: "false"\n');
+  write('src/runtime.ts', 'export const runtime = true;\n');
+  const candidate = snapshot('Candidate workflow claims to skip all suites', base);
+  const inspected = inspect(dir, 'develop', base, candidate, base);
+  assert.equal(inspected.evaluation.scope, 'full');
+  assert.equal(inspected.policy.roster.length, 6);
+  assert.throws(() => requireUnchangedPolicy(inspected.evaluation), /policy changed/);
+});
+
+void test('S2 DoD 4 rejects the candidate roster and a substituted protected policy', t => {
+  const { dir, write, snapshot } = newRepo(t);
+  const base = snapshot('Base');
+  const inactive = inspect(dir, 'develop', base, base, base);
+  write(policyPath, JSON.stringify({ ...inactive.policy, roster: inactive.policy.roster.slice(0, 2) }));
+  const candidate = snapshot('Candidate removes four shards', base);
+  const changed = inspect(dir, 'develop', base, candidate, base);
+  assert.equal(changed.policy.roster.length, 6);
+  assert.throws(() => requireUnchangedPolicy(changed.evaluation), /policy changed/);
+  const substituted = inspect(dir, 'develop', base, base, candidate);
+  assert.throws(() => requireUnchangedPolicy(substituted.evaluation), /differs from protected develop/);
 });

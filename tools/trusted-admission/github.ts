@@ -119,7 +119,7 @@ export class GitHub {
       const archive = join(scratch, 'artifact.zip');
       writeFileSync(archive, bytes);
       const unzip = (args: string[]) => execFileSync('unzip', args, {
-        maxBuffer: manifestLimit, timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'],
+        maxBuffer: manifestLimit, timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: process.env.PATH },
       });
       if (unzip(['-Z1', archive]).toString() !== 'manifest.json\n') throw new Error('Unexpected artifact entry');
       const text = new TextDecoder('utf-8', { fatal: true }).decode(unzip(['-p', archive, 'manifest.json']));

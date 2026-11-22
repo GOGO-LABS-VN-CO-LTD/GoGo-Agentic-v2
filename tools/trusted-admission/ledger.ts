@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { digest, evaluationSchema, scopeSchema, sha, target } from './contract.ts';
+import { digest, evaluationSchema, policyUnchanged, scopeSchema, sha, target } from './contract.ts';
 import type { Evaluation } from './contract.ts';
 
 /**
@@ -216,7 +216,7 @@ export function decide(
   const admitted = {
     ...base, admit: true, evaluation, executor, proofJobIds: receipt.verifiedJobs.map(job => job.jobId),
   };
-  if (!evaluation.policyChanged && evaluation.proposedDigest === evaluation.policyDigest) {
+  if (policyUnchanged(evaluation)) {
     return { ...admitted, reason: 'verified receipt, policy unchanged', approval: null, invalidateBy: null };
   }
   const verdict = currentApproval(entries, evaluation, policy, subject, 'ci-policy', now);

@@ -3,8 +3,6 @@ on:
   workflow_run:
     workflows: [Trusted admission executor]
     types: [completed]
-  schedule:
-    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
     inputs:
       operation:
@@ -67,4 +65,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ADMISSION_APP_ID: ${{ vars.ADMISSION_APP_ID }}
           ADMISSION_APP_PRIVATE_KEY: ${{ secrets.ADMISSION_APP_PRIVATE_KEY }}
-        run: node tools/trusted-admission/publisher.ts
+        run: node tools/trusted-admission/publish.ts

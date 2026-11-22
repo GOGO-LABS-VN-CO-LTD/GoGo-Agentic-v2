@@ -3,9 +3,10 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFile
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import { hash, observationSchema, requestManifestSchema, resultManifestSchema,
+import { hash, observationSchema, requestManifestSchema, requireProtectedPolicy, resultManifestSchema,
   rosterDigest, schemaVersion, selectRoster, sha } from './contract.ts';
-import type { Context, Evaluation, Evidence, RequestManifest, ResultManifest } from './contract.ts';
+export { requireProtectedPolicy, requireUnchangedPolicy } from './contract.ts';
+import type { Context, Evidence, RequestManifest, ResultManifest } from './contract.ts';
 import { fetchObjects, GitHub, git, numericId, repositoryContext, runSchema } from './github.ts';
 import type { Job, Run } from './github.ts';
 import { inspect } from './inspect.ts';
@@ -24,24 +25,6 @@ const jobRecordSchema = z.strictObject({
 });
 export type JobRecord = z.infer<typeof jobRecordSchema>;
 type Workflow = Context['controller']['workflow'];
-
-/** Hard reject: the target tip must carry exactly the protected policy that runs the chain. */
-export function requireProtectedPolicy(evaluation: Pick<Evaluation, 'targetDigest' | 'policyDigest'>): void {
-  if (evaluation.targetDigest !== evaluation.policyDigest) {
-    throw new Error('Admission policy differs from protected develop');
-  }
-}
-
-/**
- * A candidate that proposes a policy change still runs the protected roster. Only the S3
- * publisher may admit it, and only with an Owner approval bound to the exact proposed digest.
- */
-export function requireUnchangedPolicy(evaluation: Evaluation): void {
-  requireProtectedPolicy(evaluation);
-  if (evaluation.policyChanged || evaluation.proposedDigest !== evaluation.policyDigest) {
-    throw new Error('Admission policy changed; an Owner approval of the proposed digest is required');
-  }
-}
 
 export function observedProducer(run: Run, expected: Workflow, repositoryId: number, event: string): Evidence['controller'] {
   const allowedPaths = [expected.path, `${expected.path}@develop`, `${expected.path}@${develop}`];

@@ -250,10 +250,9 @@ export async function sweep(ctx: Ctx, activePolicyDigest: string): Promise<'kept
   return 'lowered';
 }
 
-export async function appChecks(env: NodeJS.ProcessEnv, policy: ApprovalPolicy, repository: string,
+export async function appChecks(env: NodeJS.ProcessEnv, key: string, policy: ApprovalPolicy, repository: string,
   repositoryId: number, fetcher: typeof fetch = fetch, now = new Date()): Promise<RestChecks> {
   const readToken = z.string().min(1).parse(env.GH_TOKEN);
-  const key = env.ADMISSION_APP_PRIVATE_KEY ?? '';
   if (!key) return new RestChecks(fetcher, repository, policy.appId, readToken, null);
   // The environment variable must agree with the protected pin; the pin is what reads trust.
   if (Number(env.ADMISSION_APP_ID) !== policy.appId) throw new Error('ADMISSION_APP_ID differs from the pinned App');
@@ -262,6 +261,27 @@ export async function appChecks(env: NodeJS.ProcessEnv, policy: ApprovalPolicy, 
 }
 
 const publisherFile = 'trusted-admission-publish.yml';
+
+/**
+ * Executor completion. Only a verification failure turns into a denial for the subject the
+ * protected controller named; a publish failure (read-back, ambiguity, moved state) propagates.
+ */
+export async function onExecutorCompletion(
+  verify: () => Promise<Receipt>, subjectOf: () => Promise<Subject | null>,
+  settle: (candidateSha: string, receipt: Receipt | null, denial?: string) => Promise<void>,
+): Promise<'settled' | 'denied' | 'nothing'> {
+  let receipt: Receipt;
+  try {
+    receipt = await verify();
+  } catch {
+    const subject = await subjectOf();
+    if (!subject) return 'nothing';
+    await settle(subject.candidateSha, null, 'receipt verification failed');
+    return 'denied';
+  }
+  await settle(receipt.binding.candidateSha, receipt);
+  return 'settled';
+}
 
 function dispatchFromEnv(event: unknown): Dispatch {
   const env = process.env;
@@ -277,12 +297,13 @@ function report(label: string, value: unknown) {
   console.log(`${label} ${JSON.stringify(value)}`);
 }
 
-async function main() {
+/** CLI body. The entry point removed the App key from process.env before any module loaded. */
+export async function main(appKey: string) {
   const gh = new GitHub();
   const revision = control.runtime(publisherFile);
   const policy = loadApprovalPolicy();
-  const checks = await appChecks(process.env, policy, gh.context.repository, gh.context.id);
-  const shadow = !process.env.ADMISSION_APP_PRIVATE_KEY;
+  const checks = await appChecks(process.env, appKey, policy, gh.context.repository, gh.context.id);
+  const shadow = !appKey;
   const event = control.trigger();
   const ctxFor = (candidateSha: string): Ctx => ({
     checks, policy, now: () => new Date(),
@@ -312,16 +333,13 @@ async function main() {
   if (eventName === 'workflow_run') {
     const run = z.object({ action: z.literal('completed'), workflow_run: z.object({ id: z.number(), run_attempt: z.number() }) })
       .parse(event).workflow_run;
-    try {
-      const receipt = await control.verifyExecution(gh, revision, run.id, run.run_attempt);
-      await settle(ctxFor(receipt.binding.candidateSha), receipt);
-    } catch (error) {
-      const subject = await control.executionSubject(gh, revision, run.id);
-      if (!subject) throw error;
-      await settle(ctxFor(subject.candidateSha), null, 'receipt verification failed');
-    }
-  } else if (eventName === 'schedule') {
-    await sweepAll();
+    const outcome = await onExecutorCompletion(
+      () => control.verifyExecution(gh, revision, run.id, run.run_attempt),
+      () => control.executionSubject(gh, revision, run.id),
+      (candidateSha, receipt, denial) => settle(ctxFor(candidateSha), receipt, denial),
+    );
+    // No authenticated subject (e.g. executor failed before writing its receipt): nothing to publish.
+    if (outcome === 'nothing') report('nothing to publish:', { executorRunId: run.id });
   } else if (eventName === 'workflow_dispatch') {
     const inputs = z.object({ inputs: z.record(z.string(), z.string()) }).parse(event).inputs;
     const { operation, ...rest } = inputs;
@@ -352,15 +370,5 @@ async function main() {
     }
   } else {
     throw new Error('Unsupported publisher trigger');
-  }
-}
-
-if (import.meta.main) {
-  try {
-    await main();
-  } catch (error) {
-    const message = error instanceof Error && !('stderr' in error) ? error.message : 'Trusted publisher failed';
-    console.error('Admission publisher error:', message.replace(/[\r\n]/g, ' ').slice(0, 512));
-    process.exitCode = 1;
   }
 }

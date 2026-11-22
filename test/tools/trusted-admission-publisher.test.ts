@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, verify } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { appJwt, installationToken, RestChecks } from '../../tools/trusted-admission/app.ts';
 import type { ChecksApi, CheckWrite } from '../../tools/trusted-admission/app.ts';
@@ -15,6 +18,7 @@ import {
   append, appChecks, approvalFor, ledger, loadApprovalPolicy, lower, ownerDispatch, publish, revocationFor, revoke, sweep,
 } from '../../tools/trusted-admission/publisher.ts';
 import type { Ctx, Dispatch } from '../../tools/trusted-admission/publisher.ts';
+import { onExecutorCompletion } from '../../tools/trusted-admission/publisher.ts';
 
 // Offline unit tests. Every assumption about GitHub behaviour here (PATCH of a completed check,
 // app.id on read-back, filter=all listing, token scoping, dispatch actor fields) is a fake and
@@ -284,6 +288,11 @@ void test('S3 expiry and policy invalidator lowers before the deadline and keeps
   await publish(ctx, receipt());
   clock.now = at(21.9);
   assert.equal(await sweep(ctx, d('active')), 'kept');
+  assert.equal(await sweep({ ...ctx, policy: { ...policy, version: 2 } }, d('active')), 'lowered',
+    'producer and consumer must use the same approval policy version');
+  assert.equal(decisionOf(checks.canonical()[0]).reason, 'approval policy version changed');
+  await publish(ctx, receipt());
+  assert.equal(checks.canonical()[0]?.conclusion, 'success');
   assert.equal(await sweep(ctx, d('new protected policy')), 'lowered');
   const fresh = setup();
   await append(fresh.ctx, approval());
@@ -296,6 +305,9 @@ void test('S3 expiry and policy invalidator lowers before the deadline and keeps
   await publish(plain.ctx, receipt(false));
   plain.clock.now = at(1000);
   assert.equal(await sweep(plain.ctx, d('active')), 'kept', 'unchanged policy has no deadline');
+  assert.equal(await sweep({ ...plain.ctx, policy: { ...policy, version: 2 } }, d('active')), 'lowered',
+    'a decision produced under another approval policy version is not consumed');
+  assert.equal(decisionOf(plain.checks.canonical()[0]).reason, 'approval policy version changed');
   assert.equal(checks.canonical().length, 1);
 });
 
@@ -386,7 +398,7 @@ void test('S3 REST listing pins app_id and filter=all, fails closed on short pag
   const readOnly = new RestChecks(page(0, 0), 'example/repository', appId, 'read', null);
   await assert.rejects(readOnly.create(candidate, { name: 'x', external_id: 'x', conclusion: 'failure', title: 'x',
     summary: 'x' }), /not provisioned/);
-  await assert.rejects(appChecks({ GH_TOKEN: 'read', ADMISSION_APP_PRIVATE_KEY: 'pem', ADMISSION_APP_ID: '1' }, policy,
+  await assert.rejects(appChecks({ GH_TOKEN: 'read', ADMISSION_APP_ID: '1' }, 'pem', policy,
     'example/repository', 819), /differs from the pinned App/);
 });
 
@@ -400,7 +412,8 @@ void test('S3 only the publisher workflow can reach the App key, from a protecte
   }
   const text = readFileSync(new URL('trusted-admission-publish.yml', directory), 'utf8');
   const triggers = text.split('\npermissions:\n')[0] ?? '';
-  assert.deepEqual(triggers.match(/^  [a-z_]+:/gm), ['  workflow_run:', '  schedule:', '  workflow_dispatch:']);
+  // No schedule until the App key exists (shadow cron would only burn hosted minutes).
+  assert.deepEqual(triggers.match(/^  [a-z_]+:/gm), ['  workflow_run:', '  workflow_dispatch:']);
   assert.match(text, /\npermissions:\n  contents: read\n  actions: read\n  checks: read\n  pull-requests: read\njobs:/);
   assert.doesNotMatch(text, /:\s+write\b|actions\/cache|\bcache:/);
   assert.deepEqual(text.match(/^ +ref:.*$/gm), ['          ref: ${{ github.workflow_sha }}']);
@@ -416,6 +429,59 @@ void test('S3 only the publisher workflow can reach the App key, from a protecte
   const keyed = steps.filter(step => step.includes('ADMISSION_APP_PRIVATE_KEY'));
   assert.equal(keyed.length, 1);
   assert.equal(keyed[0], steps.at(-1));
-  assert.match(keyed[0] ?? '', /run: node tools\/trusted-admission\/publisher\.ts\n$/);
+  assert.match(keyed[0] ?? '', /run: node tools\/trusted-admission\/publish\.ts\n$/);
   assert.doesNotMatch(text.split('\n').filter(line => /^\s+run:/.test(line)).join('\n'), /\$\{\{/);
+});
+
+void test('S3 executor completion: only verification failures become denials, publish failures propagate', async () => {
+  const settled: [string, Receipt | null, string | undefined][] = [];
+  const settle = (sha: string, r: Receipt | null, denial?: string) => {
+    settled.push([sha, r, denial]);
+    return Promise.resolve();
+  };
+  const fail = () => Promise.reject(new Error('unverifiable'));
+  assert.equal(await onExecutorCompletion(fail, () => Promise.resolve(null), settle), 'nothing');
+  assert.deepEqual(settled, []);
+  assert.equal(await onExecutorCompletion(fail, () => Promise.resolve(subject), settle), 'denied');
+  assert.deepEqual(settled, [[candidate, null, 'receipt verification failed']]);
+  assert.equal(await onExecutorCompletion(() => Promise.resolve(receipt()), () => Promise.resolve(null), settle), 'settled');
+  let subjectRead = false;
+  await assert.rejects(onExecutorCompletion(() => Promise.resolve(receipt()), () => {
+    subjectRead = true;
+    return Promise.resolve(subject);
+  }, () => Promise.reject(new Error('Canonical check read-back does not match the write'))), /read-back/);
+  assert.equal(subjectRead, false, 'a publish failure is not re-labelled as a verification failure');
+});
+
+void test('S3 the App key never reaches Git or unzip child processes of the publisher', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'admission-env-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dump = join(dir, 'env.txt');
+  // A fake git records its environment and prints an empty tree.
+  writeFileSync(join(dir, 'git'), `#!/bin/sh\nenv >> '${dump}'\n`);
+  chmodSync(join(dir, 'git'), 0o755);
+  const root = new URL('../../', import.meta.url).pathname;
+  const script = (takeFirst: boolean) => [
+    `const entry = await import(${JSON.stringify(join(root, 'tools/trusted-admission/publish.ts'))});`,
+    takeFirst ? 'const key = entry.takeAppKey();' : '',
+    `const { policyDigestAt } = await import(${JSON.stringify(join(root, 'tools/trusted-admission/inspect.ts'))});`,
+    `policyDigestAt(${JSON.stringify(dir)}, '${'a'.repeat(40)}');`,
+    takeFirst ? "if (key !== 'throwaway-sentinel' || process.env.ADMISSION_APP_PRIVATE_KEY) process.exit(3);" : '',
+  ].join('\n');
+  const runWith = (takeFirst: boolean) => {
+    writeFileSync(dump, '');
+    const result = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script(takeFirst)], {
+      cwd: root, encoding: 'utf8',
+      env: { PATH: `${dir}:${process.env.PATH ?? ''}`, ADMISSION_APP_PRIVATE_KEY: 'throwaway-sentinel' },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return readFileSync(dump, 'utf8');
+  };
+  // Positive control: loading inspect.ts before taking the key leaks it into the Git child.
+  assert.match(runWith(false), /throwaway-sentinel/);
+  const scrubbed = runWith(true);
+  assert.match(scrubbed, /PATH=/);
+  assert.doesNotMatch(scrubbed, /throwaway-sentinel|ADMISSION_APP_PRIVATE_KEY/);
+  const github = readFileSync(new URL('../../tools/trusted-admission/github.ts', import.meta.url), 'utf8');
+  assert.match(github, /execFileSync\('unzip', args, \{[^}]*env: \{ PATH: process\.env\.PATH \}/);
 });

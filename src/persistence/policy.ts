@@ -65,9 +65,12 @@ type PolicyChecks = {
   commandReplay?: { requestHash: string };
 };
 
+// A transaction-local domain proof can report a known refusal without treating I/O or SQL failures as denials.
+export class PolicyProofDenied extends Error {}
+
 export class PolicyGate {
   // Only decisions this gate rechecked in SQL and recorded in the work transaction can be minted, once each.
-  readonly #recorded = new WeakSet<Readonly<PolicyDecision>>();
+  readonly #recorded = new WeakMap<Readonly<PolicyDecision>, Sql>();
   readonly #issuer = createOperationAuthorizer(decision => Promise.resolve(this.#recorded.delete(decision)));
   readonly requireAuthorizedOperation: ReturnType<typeof createOperationAuthorizer>['requireAuthorizedOperation'] =
     this.#issuer.requireAuthorizedOperation;
@@ -83,7 +86,7 @@ export class PolicyGate {
     const action = operations.get(parsed?.operation ?? '')?.privilege === 'export' ? 'export' : 'read';
     return this.principals.transactions.run(context, { purpose, action }, async sql => {
       const decision = await this.authorizeIn(sql, context, request, binding, checks);
-      return this.#issuer.authorizeDecision(request.operation, decision, Number.MAX_SAFE_INTEGER, token => {
+      return this.withAuthorizedIn(sql, request.operation, decision, token => {
         const operation = work(sql, token, decision);
         return sql.failure ? Promise.race([sql.failure, operation]) : operation;
       });
@@ -92,16 +95,34 @@ export class PolicyGate {
 
   async authorizeIn(sql: Sql, context: TenantContext, input: unknown, binding: ReceiptBinding,
     checks: PolicyChecks = {}): Promise<Readonly<PolicyDecision>> {
+    return this.#evaluateIn(sql, context, input, binding, checks, true);
+  }
+
+  // Check authority before a claim or after off-transaction I/O, without recording an allow or issuing a token.
+  async checkIn(sql: Sql, context: TenantContext, input: unknown,
+    binding: ReceiptBinding | { kind: 'explain' }, checks: PolicyChecks = {}): Promise<void> {
+    await this.#evaluateIn(sql, context, input, binding, checks, false);
+  }
+
+  async withAuthorizedIn<Op extends OperationId, T>(sql: Sql, operation: Op, decision: Readonly<PolicyDecision>,
+    work: (token: AuthorizedOperation<Op>) => Promise<T>): Promise<T> {
+    requireTransaction(sql);
+    if (this.#recorded.get(decision) !== sql) return deny('operation_not_authorized');
+    return this.#issuer.authorizeDecision(operation, decision, Number.MAX_SAFE_INTEGER, work);
+  }
+
+  async #evaluateIn(sql: Sql, context: TenantContext, input: unknown, binding: ReceiptBinding | { kind: 'explain' }, checks: PolicyChecks,
+    record: boolean): Promise<Readonly<PolicyDecision>> {
     requireTransaction(sql);
     try {
-      return await this.#authorizeIn(sql, context, input, binding, checks);
+      return await this.#authorizeIn(sql, context, input, binding, checks, record);
     } catch (error) {
       return rollbackWith(sql, error);
     }
   }
 
-  async #authorizeIn(sql: Sql, context: TenantContext, input: unknown, binding: ReceiptBinding,
-    checks: PolicyChecks): Promise<Readonly<PolicyDecision>> {
+  async #authorizeIn(sql: Sql, context: TenantContext, input: unknown, binding: ReceiptBinding | { kind: 'explain' },
+    checks: PolicyChecks, record: boolean): Promise<Readonly<PolicyDecision>> {
     requireContext(context, context.principal.scope, context.scopeEpoch);
     const request = PolicyRequestSchema.safeParse(input).data;
     const row = operations.get(operationName.safeParse(input).data?.operation ?? '');
@@ -144,6 +165,11 @@ export class PolicyGate {
         'workflow_order_required', 'stale_handoff_recipient'].includes(decision.code))) {
         const { approvalGrants, approval, goalOwner, workflowOrder, handoffWait } = await checks.load(sql, request, {
           now: authority.now, epoch: { ...authority.epoch },
+        }).catch((error: unknown) => {
+          if (error instanceof PolicyProofDenied && id.safeParse(error.message).success) {
+            return reject(refusal(decision, error.message));
+          }
+          throw error;
         });
         if (approvalGrants) {
           if (approvalGrants.now !== authority.now || approvalGrants.denyWatermark !== head.sequence
@@ -159,12 +185,14 @@ export class PolicyGate {
       }
     }
     if (decision.outcome !== 'allow') return reject(decision);
-    if (!request || !row || !decision.binding || ['explain', 'policy_mutation'].includes(decision.binding.kind)) {
+    if (!request || !row || !decision.binding || decision.binding.kind === 'policy_mutation'
+        || (record && decision.binding.kind === 'explain')) {
       return reject(refusal(decision, 'policy_binding_required'));
     }
     if (checks.recheck && await checks.recheck(sql, structuredClone(decision)) !== true) {
       return reject(refusal(decision, 'policy_sql_recheck_denied'));
     }
+    if (!record) return Object.freeze(decision);
 
     if (checks.commandReplay) {
       if (decision.binding.kind !== 'command') return reject(refusal(decision, 'policy_binding_required'));
@@ -191,7 +219,7 @@ export class PolicyGate {
       });
     }
     const recorded = Object.freeze(decision);
-    this.#recorded.add(recorded);
+    this.#recorded.set(recorded, sql);
     return recorded;
   }
 }

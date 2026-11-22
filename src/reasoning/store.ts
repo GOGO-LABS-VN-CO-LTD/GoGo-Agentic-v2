@@ -246,7 +246,7 @@ export class ReasoningStore {
         ...(head.workflow_phase === 'executing' && { task: { title: task.title, dod: task.dod } }),
         ...(question !== undefined && { question }),
       };
-      return { kind: 'ready' as const, turn, ownerTask };
+      return { kind: 'ready' as const, turn, ownerTask, prePlan: head.workflow_phase === 'reasoning' };
     });
   }
 

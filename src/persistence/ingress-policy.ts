@@ -24,7 +24,7 @@ export function goalResource(path: GoalPath): Resource {
 }
 
 export async function ingressRequest<Op extends OperationId | 'unregistered-command'>(
-  policy: IngressPolicy, context: TenantContext, operation: Op, resource: Resource, purpose: string,
+  policy: Pick<IngressPolicy, 'grant'>, context: TenantContext, operation: Op, resource: Resource, purpose: string,
   fields: Pick<PolicyRequest, 'expectedRevision' | 'approval'> & { correlationId?: string } = {}, exactGrant?: GrantRef,
 ): Promise<PolicyRequest & { operation: Op }> {
   const request = { version: 1 as const, operation, resource, purpose, ...fields,

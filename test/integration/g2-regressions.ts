@@ -164,9 +164,9 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     assert.equal(await fixture.store.reserve(fixture.path, fixture.sequence, fixture.window, request, nonce, digest, replacement), true);
     const effects = new Effects(broker, async (...args) => ({ ...await fixture.resolve(...args),
       reasoning: await fixture.store.authorizeStart(fixture.path, fixture.sequence, fixture.window, request, digest, nonce, args[4], turn),
-    }), () => Promise.resolve({ effectiveConfigDigest: 'a'.repeat(64), grantSnapshotDigest: 'a'.repeat(64), budgetPolicyDigest: 'a'.repeat(64) }));
+    }), () => Promise.resolve({ effectiveConfigDigest: 'a'.repeat(64), grantSnapshotDigest: 'a'.repeat(64), budgetPolicyDigest: 'a'.repeat(64) }), fixture.effectPolicy);
     const invoke = t.mock.fn(() => assert.fail('disposed claim invoked the replacement'));
-    await assert.rejects(effects.dispatch(fixture.workerContext, request.intent, request.attempt, request.args, invoke), /stale_reasoning_claim/);
+    await assert.rejects(effects.dispatch(fixture.workerContext, request.intent, request.attempt, request.args, invoke, { prePlan: fixture.prePlan }), /stale_reasoning_claim/);
     assert.equal(invoke.mock.callCount(), 0);
     const claim = await withConnection(admin, sql => sql.query(`SELECT status,claim_generation::integer AS generation
       FROM v2.reasoning_segments WHERE scope_id=$1 AND goal_id=$2`, fixture.keys));
@@ -193,9 +193,9 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
           Promise.resolve(allowsWorkflowDispatch(snapshot, ...args)));
         const effects = new Effects(broker, async (...args) => ({ ...await fixture.resolve(...args),
           reasoning: await fixture.store.authorizeStart(fixture.path, fixture.sequence, fixture.window, request, digest, nonce, args[4], turn),
-        }), fixture.resolvePlanDigests, check);
+        }), fixture.resolvePlanDigests, fixture.effectPolicy, check);
         const invoke = t.mock.fn(() => assert.fail('stale proof invoked the provider'));
-        await assert.rejects(effects.dispatch(fixture.workerContext, request.intent, request.attempt, request.args, invoke), /workflow_recovery_required/);
+        await assert.rejects(effects.dispatch(fixture.workerContext, request.intent, request.attempt, request.args, invoke, { prePlan: fixture.prePlan }), /workflow_recovery_required/);
         assert.equal(check.mock.callCount(), 1);
         assert.deepEqual(check.mock.calls[0]?.arguments, [anchor.ref, 'approved_reasoning', turn]);
         assert.equal(invoke.mock.callCount(), 0);
@@ -443,14 +443,14 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
       });
       const effects = new Effects(broker, async (...args) => ({ ...await fixture.resolve(...args),
         reasoning: await fixture.store.authorizeStart(fixture.path, fixture.sequence, fixture.window, request, proof, nonce, args[4], turn),
-      }), () => Promise.resolve({ effectiveConfigDigest: proof, grantSnapshotDigest: proof, budgetPolicyDigest: proof }), check);
+      }), () => Promise.resolve({ effectiveConfigDigest: proof, grantSnapshotDigest: proof, budgetPolicyDigest: proof }), fixture.effectPolicy, check);
       const invoke = t.mock.fn(async () => {
         assert.equal((await fixture.dbState(request.attempt.deliveryAttemptId)).start, true);
         entered.open();
         return { kind: 'response_lost' as const };
       });
       if (holdFirst) {
-        const dispatch = () => effects.dispatch(fixture.workerContext, request.intent, request.attempt, request.args, invoke);
+        const dispatch = () => effects.dispatch(fixture.workerContext, request.intent, request.attempt, request.args, invoke, { prePlan: fixture.prePlan });
         const racing = await withConnection(admin, client => transaction(client, async sql => {
           await sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR UPDATE', fixture.keys);
           const holding = fixture.order.holdRecovery(anchor.ref, incident);
@@ -465,7 +465,7 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
         assert.equal(invoke.mock.callCount(), 0);
         assert.equal((await fixture.dbState(request.attempt.deliveryAttemptId)).start, undefined);
       } else {
-        const dispatched = effects.dispatch(fixture.workerContext, request.intent, request.attempt, request.args, invoke);
+        const dispatched = effects.dispatch(fixture.workerContext, request.intent, request.attempt, request.args, invoke, { prePlan: fixture.prePlan });
         try {
           await Promise.race([checked.pending, dispatched.then(() => assert.fail('start bypassed live check'))]);
           const holding = fixture.order.holdRecovery(anchor.ref, incident);
@@ -880,7 +880,7 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
         : sql.query("UPDATE v2.documents SET expires_at=clock_timestamp()-interval '1 second' WHERE scope_id=$1 AND brain_id=$2",
           [fixture.keys[0], brain]));
       await assert.rejects(fixture.store.readObserved(fixture.path, turn));
-      const effects = new Effects(broker, fixture.resolve, () => Promise.reject(new Error('unexpected authorization')));
+      const effects = new Effects(broker, fixture.resolve, () => Promise.reject(new Error('unexpected authorization')), fixture.effectPolicy);
       assert.equal(await reconcileReasoning(effects, fixture.store, fixture.path, turn, () => Promise.resolve(evidence)), 'confirmed');
       await withConnection(admin, async sql => {
         const receipt = await sql.query("SELECT evidence_digest FROM v2.effect_receipts WHERE scope_id=$1 AND attempt_id=$2 AND status='confirmed'",

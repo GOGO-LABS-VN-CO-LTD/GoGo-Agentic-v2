@@ -232,7 +232,7 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     } }, attempt: { deliveryAttemptId: token.attemptId } } as TurnRequest;
     const notices: string[] = [];
     const store = {
-      load: () => Promise.resolve({ kind: 'ready' as const, turn: request, ownerTask: { objective: 'Read snapshot' } }),
+      load: () => Promise.resolve({ kind: 'ready' as const, turn: request, ownerTask: { objective: 'Read snapshot' }, prePlan: true }),
       evidence: <T>(_path: unknown, _args: unknown, _stage: unknown, signal: AbortSignal,
         consume: (items: readonly Collected[], signal: AbortSignal) => T | Promise<T>) => Promise.resolve(consume([item], signal)),
       reserve: fail,
@@ -246,6 +246,7 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     let permitReleased = false;
     try {
       const reasoning = await createReasoningActivity({
+      effectPolicy: { grant: fail, gate: { authorizeIn: fail, checkIn: fail, withAuthorizedIn: fail, requireAuthorizedOperation: fail } },
       brain: NO_BRAIN,
         store: store as unknown as ReasoningStore, slots, launcher, root: snapshots, window: 'fixture',
         broker: new ConnectionBroker({ connect: fail, end: fail }, { head: fail }),

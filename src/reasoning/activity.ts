@@ -10,8 +10,8 @@ import type { LaunchFailure } from '../contracts/cli.ts';
 import { canonicalDigest } from '../contracts/digests.ts';
 import { deny, sameScope } from '../contracts/scope.ts';
 import type { EvidenceRef, GoalPath, Subject } from '../contracts/scope.ts';
-import { Effects } from '../persistence/effects.ts';
-import type { ResolveEffect } from '../persistence/effects.ts';
+import { Effects, requireEffectsPolicy } from '../persistence/effects.ts';
+import type { EffectsPolicy, ResolveEffect } from '../persistence/effects.ts';
 import type { ResolvePlanDigests } from '../persistence/commands.ts';
 import { withTimeout } from '../persistence/postgres.ts';
 import type { ConnectionBroker } from '../persistence/postgres.ts';
@@ -43,6 +43,7 @@ const Notice = z.enum(['provider_busy','v1_reserved','budget_exhausted','provide
 type Notice = z.infer<typeof Notice>;
 type Config = {
   store: ReasoningStore; broker: ConnectionBroker; resolveEffect: ResolveEffect; resolvePlanDigests: ResolvePlanDigests; slots: ProviderSlots; launcher: DockerLauncher; root: string; window: string;
+  effectPolicy: EffectsPolicy;
   apiTurn?: ApiTurn;
   // Trusted Brain composition (createBrainTurns), or NO_BRAIN as an explicit opt-out.
   // Every turn re-proves its frozen Brain refs under its own participant before
@@ -101,6 +102,7 @@ export function authorizeReasoningEvidence(store: ReasoningStore, resolve: Resol
 export async function createReasoningActivity(config: Config): Promise<RunReasoning> {
   // The Brain gate is required: a composition passes createBrainTurns or the explicit NO_BRAIN opt-out.
   if (typeof config.brain !== 'function' && config.brain !== NO_BRAIN) throw new Error('brain_gate_required');
+  requireEffectsPolicy(config.effectPolicy);
   const segment = await loadGraph();
   const { store, slots, launcher } = config;
 
@@ -127,7 +129,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
     await store.notice(path, expectedRevision, turn.attempt.deliveryAttemptId, provider, 'provider_busy');
     return false;
   };
-  const perform = async (input: Parameters<RunReasoning>[0], turn: TurnRequest, ownerTask: OwnerTask,
+  const perform = async (input: Parameters<RunReasoning>[0], turn: TurnRequest, ownerTask: OwnerTask, prePlan: boolean,
     critique?: CritiqueRequest, defer?: (notice: Notice) => void) => {
     const { path, expectedRevision: sequence, signal, turn: claim } = input;
     const { args, attempt, invocation, intent } = turn;
@@ -272,7 +274,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
       }
 
       const effects = new Effects(config.broker, authorizeReasoningEvidence(store, config.resolveEffect, turn, config.window, manifestDigest, slot.nonce, signal, candidateRef, claim),
-        config.resolvePlanDigests, input.checkWorkflowDispatch);
+        config.resolvePlanDigests, config.effectPolicy, input.checkWorkflowDispatch);
       let observation: Observation | undefined;
       let apiResult: Awaited<ReturnType<ApiTurn>> | undefined;
       let critiqueUsage: Observation['receipt'] | undefined;
@@ -358,7 +360,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
           if (!hasTerminalReceipt(parsed.receipt)) return { kind: 'response_lost' };
           const receipt = { evidenceId: attemptId, revision: attempt.sequence, digest: canonicalDigest(observation) };
           return { kind: 'single_match', receipt };
-        }, { invokeTimeoutMs: LAUNCH_MS }) === 'confirmed';
+        }, { invokeTimeoutMs: LAUNCH_MS, prePlan }) === 'confirmed';
       } catch (error) {
         const start = await store.attemptStart(turn);
         if (!didStart() && start !== 'started') {
@@ -432,10 +434,10 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
     });
     if (!loaded) return 'queued';
     if (loaded.kind === 'reconciliation_required') return loaded.kind;
-    const { turn, ownerTask } = loaded;
+    const { turn, ownerTask, prePlan } = loaded;
     const requestDigest = turn.args.critiqueRequestDigest;
     if (!requestDigest) {
-      const result = await perform(input, turn, ownerTask);
+      const result = await perform(input, turn, ownerTask, prePlan);
       if (typeof result !== 'string' && result.kind === 'confirmed') return deny('unexpected_critique_readback');
       return result;
     }
@@ -448,7 +450,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
         const existing = await store.confirmedCritique(path, turn, signal);
         if (existing) return existing;
         let reason: Notice | undefined;
-        const result = await perform(input, turn, ownerTask, request, notice => { reason = notice; });
+        const result = await perform(input, turn, ownerTask, prePlan, request, notice => { reason = notice; });
         if (typeof result !== 'string' && (result.kind === 'confirmed' || result.kind === 'invalid_input')) return result;
         if (reason === 'provider_busy' || reason === 'provider_unavailable' || reason === 'v1_reserved'
             || reason === 'budget_exhausted' || reason === 'provider_quarantined') return { kind: 'unavailable', reason };

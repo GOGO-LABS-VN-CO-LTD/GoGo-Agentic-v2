@@ -223,7 +223,8 @@ const MembershipSchema = z.strictObject({
 });
 const ApprovalAuthoritySchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('plan'), live: PlanAuthoritySchema, approval: ApprovalSchema }),
-  z.strictObject({ kind: z.literal('effect'), effect: EffectAuthoritySchema, arguments: z.json() }),
+  z.strictObject({ kind: z.literal('effect'), effect: EffectAuthoritySchema, arguments: z.json(),
+    verifiedBaseRevision: z.string().optional() }),
 ]);
 
 export const PolicyAuthoritySchema = z.strictObject({
@@ -274,7 +275,11 @@ function ownerApproval(context: TenantContext, request: PolicyRequest,
         || !sameResource(request.resource, intent.approvedAction.capability.resource)) {
       return deny('current_owner_approval_required');
     }
-    requireEffect(context, intent, evidence.arguments, { ...effect, grants: authority.grants }, prePlan);
+    if (effect.grants.now !== authority.now || effect.grants.denyWatermark !== authority.grants.denyWatermark
+        || effect.grants.replayedDenyWatermark !== authority.grants.replayedDenyWatermark) {
+      return deny('grant_authority_unavailable');
+    }
+    requireEffect(context, intent, evidence.arguments, effect, prePlan, evidence.verifiedBaseRevision);
     return;
   }
 

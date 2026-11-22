@@ -10,7 +10,8 @@ import type { ActionIntent, DeliveryAttempt } from '../contracts/domain.ts';
 import { canonicalDigest, canonicalize } from '../contracts/digests.ts';
 import { ToolManifestSchema } from '../contracts/expansion.ts';
 import type { ToolManifest } from '../contracts/expansion.ts';
-import { deny, EvidenceRefSchema, ExecutionIsolationSchema, sameRun } from '../contracts/scope.ts';
+import { deny, DomainDenial, EvidenceRefSchema, ExecutionIsolationSchema, sameRun } from '../contracts/scope.ts';
+import type { PolicyBinding } from '../contracts/policy.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { requireContext } from '../contracts/identity.ts';
 import { RemoteObservationSchema, transitionAction } from '../contracts/transitions.ts';
@@ -20,12 +21,15 @@ import { transactionIO, withTimeout } from './postgres.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
 import { assertControlGrant, databaseTime, goalKey, loadPlan, lockGoal, reasoningTrigger, resolvePlanBindings } from './commands.ts';
 import type { PlanState, ResolvePlanDigests } from './commands.ts';
+import { ingressRequest } from './ingress-policy.ts';
+import type { IngressPolicy } from './ingress-policy.ts';
+import { PolicyProofDenied } from './policy.ts';
+import type { PolicyGate } from './policy.ts';
 import type { DispatchPhase, GoalRef, Turn } from '../temporal/workflows/protocol.ts';
 
 type Observation = Exclude<z.infer<typeof RemoteObservationSchema>, { kind: 'dispatch' }>;
 type DispatchObservation = Extract<Observation, { kind: 'single_match' | 'response_lost' }>;
 export type EffectFenceToken = Readonly<{ leaseId: string; leaseEpoch: number; attemptId: string }>;
-const dispatchRequest = { purpose: 'dispatch', action: 'read' } as const;
 const invokeTimeoutSchema = z.int().positive().max(2_147_483_647);
 const attemptKey = (attempt: DeliveryAttempt) => [...goalKey(attempt.path), attempt.path.planId, attempt.path.taskId,
   attempt.path.executionRunId, attempt.logicalActionId, attempt.deliveryAttemptId];
@@ -38,41 +42,91 @@ export type EffectReadout = {
   sql: Sql; head: Awaited<ReturnType<typeof lockGoal>>; attempt: DeliveryAttempt;
   invocation: UsageInvocation; manifest: ToolManifest | null;
 };
+type EffectState = { head: EffectReadout['head']; plan: PlanState; prePlan: boolean };
 // The resolver runs inside each #43 authority check with the Goal and denial gate locked.
 export type ResolveEffect = (context: TenantContext, intent: ActionIntent, args: unknown, state: PlanState,
   readout: EffectReadout) => Promise<EffectFacts>;
 export type CheckWorkflowDispatch = (ref: GoalRef, phase?: DispatchPhase, turn?: Turn) => Promise<boolean>;
+export type EffectsPolicy = Pick<IngressPolicy, 'grant'> & {
+  gate: Pick<PolicyGate, 'authorizeIn' | 'checkIn' | 'withAuthorizedIn' | 'requireAuthorizedOperation'>;
+};
+
+export function requireEffectsPolicy(policy: EffectsPolicy): void {
+  if (!policy?.gate || typeof policy.grant !== 'function' || typeof policy.gate.authorizeIn !== 'function'
+      || typeof policy.gate.checkIn !== 'function' || typeof policy.gate.withAuthorizedIn !== 'function'
+      || typeof policy.gate.requireAuthorizedOperation !== 'function') return deny('effect_policy_required');
+}
+
+function reconcileBinding(attempt: DeliveryAttempt, row: Record<string, unknown>):
+  Extract<PolicyBinding, { kind: 'attempt' | 'legacy_attempt' }> {
+  const attemptId = attempt.deliveryAttemptId;
+  if (row.lease_id === null && row.lease_epoch === null) return { kind: 'legacy_attempt', attemptId };
+  if (typeof row.lease_id !== 'string' || row.lease_epoch === null) return deny('effect_reconciliation_required');
+  return { kind: 'attempt', attemptId, leaseId: row.lease_id, leaseEpoch: Number(row.lease_epoch) };
+}
 
 export class Effects {
   constructor(private readonly broker: ConnectionBroker, private readonly resolve: ResolveEffect,
-    private readonly resolvePlanDigests: ResolvePlanDigests, private readonly checkWorkflowDispatch?: CheckWorkflowDispatch) {}
+    private readonly resolvePlanDigests: ResolvePlanDigests, private readonly policy: EffectsPolicy,
+    private readonly checkWorkflowDispatch?: CheckWorkflowDispatch) {
+    requireEffectsPolicy(policy);
+  }
 
   async dispatch(context: TenantContext, requested: ActionIntent, attemptInput: DeliveryAttempt, args: unknown,
     invoke: (attempt: DeliveryAttempt, token: EffectFenceToken, signal: AbortSignal) => Promise<DispatchObservation>,
-    options: { invokeTimeoutMs?: number } = {}): Promise<'confirmed' | 'unknown'> {
+    options: { invokeTimeoutMs?: number; prePlan?: boolean } = {}): Promise<'confirmed' | 'unknown'> {
     const intent = ActionIntentSchema.parse(requested);
     const attempt = DeliveryAttemptSchema.parse(attemptInput);
     requireContext(context, attempt.path.scope, context.scopeEpoch);
     if (!sameRun(attempt.path, intent.path) || attempt.logicalActionId !== intent.logicalActionId) return deny('attempt_binding_mismatch');
-    const boundArgs: unknown = JSON.parse(canonicalize(1, args));
+    const boundArgs = z.json().parse(JSON.parse(canonicalize(1, args)));
     const invokeTimeoutMs = invokeTimeoutSchema.parse(options.invokeTimeoutMs ?? 30_000);
     const keys = attemptKey(attempt);
-    const claim = await this.broker.run(context, dispatchRequest, async sql => {
-      const state = await this.#state(sql, context, intent);
-      const latest = await this.#latest(sql, attempt);
-      const expected = latest ? Number(latest.sequence) + 1 : 1;
-      if (expected !== attempt.sequence || (latest && latest.status !== 'absent')) return deny('effect_reconciliation_required');
-      const authorized = await this.#authorize(sql, context, intent, attempt, boundArgs, state, latest);
+    const capability = intent.approvedAction.capability;
+    const prePlan = options.prePlan === true;
+    const operation = prePlan ? 'effect.preplan_read' : 'effect.dispatch';
+    const purpose = capability.purpose === 'verify' ? 'verify' : prePlan ? 'reason' : 'execution';
+    const brokerRequest = { purpose, action: 'read' } as const;
+    const gate: EffectsPolicy['gate'] = this.policy.gate;
+    const { scope, goalId, planId, taskId } = intent.path;
+    const buildRequest = () => ingressRequest(this.policy, context, operation, capability.resource, purpose, {
+      correlationId: attempt.deliveryAttemptId, expectedRevision: intent.expectedRevision,
+      approval: { path: { scope, goalId, planId }, taskId, planDigest: intent.planDigest },
+    }, capability.purpose === purpose && capability.action === (operation === 'effect.dispatch' ? 'dispatch' : 'read')
+      ? intent.approvedAction.grant : undefined);
+    const proof = async (sql: Sql, state: EffectState, prior: Record<string, unknown> | undefined, now: string) => {
+      // The route only selects the registry operation. The locked Goal decides which mode is valid.
+      if (state.prePlan !== prePlan) return deny('current_owner_approval_required');
+      const authorized = await this.#authorize(sql, context, intent, attempt, boundArgs, state, prior, now);
+      return { ...authorized, head: state.head };
+    };
+    const approval = (authorized: Awaited<ReturnType<typeof proof>>) => ({ approval: {
+      kind: 'effect' as const, effect: authorized.authority, arguments: boundArgs,
+      ...(authorized.verifiedBaseRevision && { verifiedBaseRevision: authorized.verifiedBaseRevision }),
+    } });
+    const claim = await this.broker.run(context, brokerRequest, async sql => {
+      let prior: Record<string, unknown> | undefined;
+      let authorized: Awaited<ReturnType<typeof proof>> | undefined;
+      const request = await buildRequest();
+      await gate.checkIn(sql, context, request, { kind: 'explain' }, { load: async (_sql, _request, snapshot) => {
+        const state = await this.#state(sql, context, intent);
+        prior = await this.#latest(sql, attempt);
+        const expected = prior ? Number(prior.sequence) + 1 : 1;
+        if (expected !== attempt.sequence || (prior && prior.status !== 'absent')) return deny('effect_reconciliation_required');
+        authorized = await proof(sql, state, prior, snapshot.now);
+        return approval(authorized);
+      } });
+      if (!authorized) return deny('operation_not_authorized');
       const token: EffectFenceToken = Object.freeze({ ...authorized.lease, attemptId: attempt.deliveryAttemptId });
       await sql.query(`INSERT INTO v2.delivery_attempts
         (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,invocation_id,body,lease_id,lease_epoch)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
       [...keys, attempt.sequence, authorized.invocation, attempt, token.leaseId, token.leaseEpoch]);
-      return { prior: latest, invocation: authorized.invocation, reasoning: authorized.reasoning, token };
+      return { prior, invocation: authorized.invocation, reasoning: authorized.reasoning, token };
     });
 
     // Preserve the live authority recheck after the attempt commits.
-    await this.broker.run(context, dispatchRequest, async sql => {
+    await this.broker.run(context, brokerRequest, async sql => {
       const state = await this.#state(sql, context, intent);
       const authorized = await this.#authorize(sql, context, intent, attempt, boundArgs, state, claim.prior);
       this.#requireClaim(authorized, claim);
@@ -80,27 +134,34 @@ export class Effects {
     });
 
     const input = structuredClone(attempt);
-    const launchBy = await this.broker.run(context, dispatchRequest, async sql => {
-      const state = await this.#state(sql, context, intent);
-      if (!claim.reasoning && (state.plan.revision !== intent.expectedRevision || state.plan.scopeEpoch !== intent.scopeEpoch)) {
-        return deny('stale_plan_binding');
-      }
-      const authorized = await this.#authorize(sql, context, intent, attempt, boundArgs, state, claim.prior);
-      this.#requireClaim(authorized, claim);
-      await this.#requirePending(sql, attempt, claim.token, false);
-      const { workflow_phase, workflow_lineage, workflow_key } = state.head;
-      if (workflow_key || workflow_lineage || workflow_phase) {
-        const check = this.checkWorkflowDispatch;
-        const phase = authorized.reasoning?.prePlan ? 'reasoning' : 'executing';
-        const dispatchPhase = authorized.reasoning && phase === 'executing' ? 'approved_reasoning' : phase;
-        if (workflow_phase !== phase || !workflow_lineage || !workflow_key || !check
-            || !await transactionIO(() => check({ goal: workflow_key, lineage: workflow_lineage }, dispatchPhase, authorized.reasoning?.turn))) {
-          return deny('workflow_recovery_required');
-        }
-      }
-      const expiresAt = authorized.expiresAt && !authorized.reasoning
-        ? new Date(authorized.expiresAt.getTime() - invokeTimeoutMs) : authorized.expiresAt;
-      return this.#start(sql, attempt, claim.token, invokeTimeoutMs, expiresAt);
+    const launchBy = await this.broker.run(context, brokerRequest, async sql => {
+      const request = await buildRequest();
+      let start: { expiresAt: Date | null; head: EffectReadout['head']; reasoning: EffectFacts['reasoning'] } | undefined;
+      const decision = await gate.authorizeIn(sql, context, request, { kind: 'attempt', ...claim.token }, {
+        load: async (_sql, _request, snapshot) => {
+          try {
+            const state = await this.#state(sql, context, intent);
+            const authorized = await proof(sql, state, claim.prior, snapshot.now);
+            this.#requireClaim(authorized, claim);
+            await this.#requirePending(sql, attempt, claim.token, false);
+            start = { expiresAt: authorized.expiresAt && !authorized.reasoning
+              ? new Date(authorized.expiresAt.getTime() - invokeTimeoutMs) : authorized.expiresAt,
+            head: authorized.head, reasoning: authorized.reasoning };
+            return approval(authorized);
+          } catch (error) {
+            if (error instanceof DomainDenial) throw new PolicyProofDenied(error.message);
+            throw error;
+          }
+        },
+      });
+      if (!start || !decision.epoch) return deny('operation_not_authorized');
+      const { expiresAt, head, reasoning } = start;
+      const epoch = decision.epoch;
+      return gate.withAuthorizedIn(sql, operation, decision, async token => {
+        gate.requireAuthorizedOperation(token, operation, capability.resource, epoch);
+        await this.#requireWorkflowDispatch(head, reasoning);
+        return this.#start(sql, attempt, claim.token, invokeTimeoutMs, expiresAt);
+      });
     });
     let observation: DispatchObservation = { kind: 'response_lost' };
     try {
@@ -113,7 +174,7 @@ export class Effects {
       // A failed call leaves the remote outcome unverified.
     }
 
-    return this.broker.run(context, dispatchRequest, async sql => {
+    return this.broker.run(context, brokerRequest, async sql => {
       const head = await lockGoal(sql, attempt.path);
       if (head.scope_epoch !== intent.scopeEpoch
           || (claim.reasoning?.prePlan ? !await reasoningTrigger(sql, attempt.path, intent.expectedRevision, head)
@@ -129,21 +190,43 @@ export class Effects {
     readback: (attempt: DeliveryAttempt) => Promise<Observation>): Promise<string> {
     const attempt = DeliveryAttemptSchema.parse(attemptInput);
     requireContext(context, attempt.path.scope, context.scopeEpoch);
-    const pending = await this.broker.run(context, dispatchRequest, async sql => {
+    const reconcileRequest = { purpose: 'execution', action: 'read' } as const;
+    const pending = await this.broker.run(context, reconcileRequest, async sql => {
       await lockGoal(sql, attempt.path);
-      return this.#reconcilable(sql, attempt);
+      const latest = await this.#reconcilable(sql, attempt);
+      const binding = reconcileBinding(attempt, latest);
+      const request = await ingressRequest(this.policy, context, 'effect.reconcile',
+        { kind: 'task', scope: attempt.path.scope, resourceId: attempt.path.taskId }, reconcileRequest.purpose);
+      await this.policy.gate.authorizeIn(sql, context, request, binding);
+      return { binding, request };
     });
     const observation = RemoteObservationSchema.parse(await readback(structuredClone(attempt)));
     if (observation.kind === 'dispatch' || observation.kind === 'response_lost') return deny('readback_unavailable');
-    return this.broker.run(context, dispatchRequest, async sql => {
+    return this.broker.run(context, reconcileRequest, async sql => {
+      await this.policy.gate.checkIn(sql, context, pending.request, pending.binding);
       await lockGoal(sql, attempt.path);
-      if (typeof pending.lease_id === 'string') await this.#lockLease(sql, attempt, pending.lease_id);
+      if (pending.binding.kind === 'attempt') await this.#lockLease(sql, attempt, pending.binding.leaseId);
       const latest = await this.#reconcilable(sql, attempt);
+      if (canonicalDigest(reconcileBinding(attempt, latest)) !== canonicalDigest(pending.binding)) {
+        return deny('effect_reconciliation_required');
+      }
       if (latest.status === null) await this.#receipt(sql, attempt, 'dispatched', { kind: 'response_lost' }, 1);
       if (latest.status === 'quarantined' && observation.kind === 'ambiguous') return 'quarantined';
       return this.#receipt(sql, attempt, latest.status === 'quarantined' ? 'quarantined' : 'unknown', observation,
         latest.receipt_sequence ? Number(latest.receipt_sequence) + 1 : 2);
     });
+  }
+
+  async #requireWorkflowDispatch(head: EffectReadout['head'], reasoning: EffectFacts['reasoning']) {
+    const { workflow_phase, workflow_lineage, workflow_key } = head;
+    if (!workflow_phase && !workflow_lineage && !workflow_key) return;
+    const check = this.checkWorkflowDispatch;
+    const phase = reasoning?.prePlan ? 'reasoning' : 'executing';
+    const dispatchPhase = reasoning && phase === 'executing' ? 'approved_reasoning' : phase;
+    if (workflow_phase !== phase || !workflow_lineage || !workflow_key || !check
+        || !await transactionIO(() => check({ goal: workflow_key, lineage: workflow_lineage }, dispatchPhase, reasoning?.turn))) {
+      return deny('workflow_recovery_required');
+    }
   }
 
   #requireClaim(authorized: { invocation: string; reasoning?: EffectFacts['reasoning']; lease: Pick<EffectFenceToken, 'leaseId' | 'leaseEpoch'> },
@@ -228,7 +311,8 @@ export class Effects {
   }
 
   async #authorize(sql: Sql, context: TenantContext, intent: ActionIntent, attempt: DeliveryAttempt,
-    args: unknown, state: { head: EffectReadout['head']; plan: PlanState; prePlan: boolean }, prior: Record<string, unknown> | undefined) {
+    args: unknown, state: EffectState, prior: Record<string, unknown> | undefined,
+    policyTime?: string) {
     const keys = attemptKey(attempt).slice(0, 6);
     if ((await sql.query(`SELECT 1 FROM v2.task_fences WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)`,
       keys.slice(0, 4))).rowCount) return deny('superseded_task_fenced');
@@ -304,7 +388,7 @@ export class Effects {
     if (leaseExpiry <= Date.parse(now)) return deny('stale_lease_or_execution');
     const authority = EffectAuthoritySchema.parse({
       ...facts, version: 1, currentRisk: RiskSchema.parse(facts.currentRisk),
-      grants: { ...facts.grants, now }, live, approval, taskApproval, recordedIntent: checkedIntent, execution, lease, isolation,
+      grants: { ...facts.grants, now: policyTime ?? now }, live, approval, taskApproval, recordedIntent: checkedIntent, execution, lease, isolation,
       registeredTool, admissionOpen: state.head.admission_open, budgetReserved: true,
     });
     const refresh = state.prePlan ? undefined : await verifiedBase(sql, intent.path, intent.path.taskId);
@@ -319,7 +403,8 @@ export class Effects {
     }
     const lockedLease = await this.#lockLease(sql, attempt, lease.leaseId);
     if (!await this.#leaseCurrent(sql, lockedLease, lease.epoch)) return deny('stale_lease_or_execution');
-    return { invocation: invocation.invocationId, reasoning, expiresAt: reasoning?.expiresAt ?? apiWindowExpiry, lease: { leaseId: lease.leaseId, leaseEpoch: lease.epoch } };
+    return { invocation: invocation.invocationId, reasoning, expiresAt: reasoning?.expiresAt ?? apiWindowExpiry,
+      lease: { leaseId: lease.leaseId, leaseEpoch: lease.epoch }, authority, verifiedBaseRevision: refresh };
   }
 
   #receipt(sql: Sql, attempt: DeliveryAttempt, current: 'dispatched', observation: DispatchObservation,

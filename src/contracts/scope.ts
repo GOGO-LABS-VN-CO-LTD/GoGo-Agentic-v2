@@ -7,7 +7,8 @@ export const revision = z.int().nonnegative();
 export const timestamp = z.iso.datetime();
 export const expiresAfter = (start: string, end: string) => Date.parse(start) < Date.parse(end);
 export const text = z.string().min(1).max(4096);
-export const deny = (code: string): never => { throw new Error(code); };
+export class DomainDenial extends Error {}
+export const deny = (code: string): never => { throw new DomainDenial(code); };
 
 export const OrganizationSchema = z.strictObject({ version, kind: z.literal('organization'), organizationId: id });
 export const PersonalDomainSchema = z.strictObject({ version, kind: z.literal('personal_domain'), personalDomainId: id });

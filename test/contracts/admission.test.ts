@@ -123,6 +123,29 @@ await test('A3 current Owner decision binds effect, scope, grant, manifest, argu
   assert.throws(() => requireEffect(context, forgedIntent, args, { ...state, recordedIntent: forgedIntent }), /outside_approved_plan/);
 });
 
+await test('I-DEP-1 the recorded intent subject still has to equal the caller', () => {
+  const live = planAuthority();
+  const approval = recordOwnerDecision(authenticate('owner'), callback(live), decisionAuthority(live));
+  const effect = effectAuthority(live, approval);
+  const intent = { ...effect.recordedIntent, subject: owner };
+  assert.throws(() => requireEffect(authenticate('worker'), intent, args,
+    { ...effect, recordedIntent: intent, lease: { ...effect.lease, holder: owner } }), /intent_binding_mismatch/);
+});
+
+await test('I-SUB-1/R-REPO-1 a live effect proof binds manifest hash, repository and arguments independently', () => {
+  const live = planAuthority();
+  const approval = recordOwnerDecision(authenticate('owner'), callback(live), decisionAuthority(live));
+  const effect = effectAuthority(live, approval);
+  const caller = authenticate('worker');
+  const intent = effect.recordedIntent;
+  const isolation = { ...effect.isolation, repositoryId: 'another-repository-in-scope' };
+  assert.throws(() => requireEffect(caller, intent, args, { ...effect, isolation, execution: { ...effect.execution, isolation } }),
+    /outside_approved_plan/, 'repository');
+  assert.throws(() => requireEffect(caller, intent, { ...args, path: 'outside/a.ts' }, effect), /outside_approved_plan/, 'arguments');
+  assert.throws(() => requireEffect(caller, intent, args, { ...effect, registeredTool: { ...tool, secretRef: '/fixture/substituted' } }),
+    /tool_manifest_mismatch/, 'manifest');
+});
+
 await test('F-04 approval grants cannot alias Goals or PlanVersions', () => {
   const context = authenticate('owner');
   const live = planAuthority();

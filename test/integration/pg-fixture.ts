@@ -1,14 +1,14 @@
-import { sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import { genesis } from '../../src/persistence/journal.ts';
-import { PrincipalBroker } from '../../src/persistence/policy.ts';
+import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
-import type { Grant } from '../../src/contracts/expansion.ts';
+import type { Grant, Resource } from '../../src/contracts/expansion.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import { ConnectionBroker, migrate, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, DenialAuthority, Sql } from '../../src/persistence/postgres.ts';
 import { allowsWorkflowDispatch } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
-import type { CheckWorkflowDispatch } from '../../src/persistence/effects.ts';
+import type { CheckWorkflowDispatch, EffectsPolicy } from '../../src/persistence/effects.ts';
 
 // The DB-only suite drives the ordered workflow snapshot through poll/commit.
 export function fixtureDispatchCheck(state: Snapshot): CheckWorkflowDispatch {
@@ -30,6 +30,30 @@ export function fixtureBroker(pool: ConnectionPool, denials: DenialAuthority, as
 }
 
 const fixtureJournal = { head: () => Promise.resolve(genesis) };
+
+type EffectOperation = 'effect.dispatch' | 'effect.preplan_read' | 'effect.reconcile';
+
+const effectGrantRef = (context: TenantContext, operation: EffectOperation, resource: Resource, purpose: string) => ({
+  grantId: 'effect-' + canonicalDigest({ subject: context.principal.subject, operation, resource, purpose }), revision: 1, revokeEpoch: 0,
+});
+
+export function fixtureEffectsPolicy(pool: ConnectionPool, journal: DenialAuthority = fixtureJournal): EffectsPolicy {
+  const principals = new PrincipalBroker(pool, journal, fixtureDeployment,
+    () => Promise.reject(new Error('fixture context already verified')));
+  return { gate: new PolicyGate(principals), grant: (context, { operation, resource, purpose }) => Promise.resolve(
+    operation === 'effect.dispatch' || operation === 'effect.preplan_read' || operation === 'effect.reconcile'
+      ? effectGrantRef(context, operation, resource, purpose) : undefined) };
+}
+
+export function storeEffectGrant(sql: Sql, issuer: TenantContext, caller: TenantContext,
+  operation: EffectOperation, resource: Resource, purpose: string) {
+  const ref = effectGrantRef(caller, operation, resource, purpose);
+  return storeGrant(sql, { version: 1, kind: 'direct', ...ref, policyVersion: 'policy-1',
+    grantor: issuer.principal.subject, grantee: caller.principal.subject, granteeScope: caller.principal.scope,
+    capability: { version: 1, capabilityId: ref.grantId, action: operation === 'effect.dispatch' ? 'dispatch' : 'read',
+      purpose, resource, exportAllowed: false }, issuedAt: '2020-01-01T00:00:00Z', expiresAt: '2999-01-01T00:00:00Z',
+    delegationAllowed: false }, issuer, true);
+}
 
 export async function seedFixtureIdentity(sql: Sql, context: TenantContext) {
   const { subject, role, scope } = context.principal;
@@ -83,16 +107,17 @@ export async function provision(admin: ConnectionPool, work: (sql: Sql) => Promi
   }));
 }
 
-export async function storeGrant(sql: Sql, grant: Extract<Grant, { kind: 'direct' }>, grantor: TenantContext) {
+export async function storeGrant(sql: Sql, grant: Extract<Grant, { kind: 'direct' }>, grantor: TenantContext, idempotent = false) {
   const { capability, grantee, granteeScope } = grant;
   const scope = scopeKey(capability.resource.scope);
-  await sql.query('INSERT INTO v2.grant_epochs VALUES ($1,$2,$3,$4,$5)',
+  const onConflict = idempotent ? ' ON CONFLICT DO NOTHING' : '';
+  await sql.query(`INSERT INTO v2.grant_epochs VALUES ($1,$2,$3,$4,$5)${onConflict}`,
     [scope, grant.grantId, grant.revision, grant.revokeEpoch, grant.policyVersion]);
   await sql.query(`INSERT INTO v2.grants
     (scope_id,grant_id,revision,revoke_epoch,policy_version,grantor_scope,grantor_actor,grantor_principal,
       grantee_scope,grantee_actor,grantee_principal,capability_id,resource_kind,resource_id,action,purpose,export_allowed,
       delegation_allowed,issued_at,expires_at,body)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)${onConflict}`,
   [scope, grant.grantId, grant.revision, grant.revokeEpoch, grant.policyVersion, scopeKey(grantor.principal.scope),
     grant.grantor.actorId, grant.grantor.principalId, scopeKey(granteeScope), grantee.actorId, grantee.principalId,
     capability.capabilityId, capability.resource.kind, capability.resource.resourceId, capability.action, capability.purpose,

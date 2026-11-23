@@ -11,7 +11,9 @@ import type { GuestHost, GuestImage, GuestInput } from '../gate.ts';
 type Gate = Policy['roster'][number];
 type RunGuest = (image: GuestImage, input: GuestInput, host?: GuestHost) => { status: string; tap: string };
 
-export interface SlotResult { slot: string; script: string; passed: boolean; seconds: number; error?: string; tap?: string }
+export interface SlotResult {
+  slot: string; script: string; passed: boolean; seconds: number; error?: string; status?: string; tap?: string;
+}
 
 export function localImageHost(qcow2: string, base: GuestHost = systemHost): GuestHost {
   return {
@@ -34,6 +36,12 @@ function safeMessage(error: unknown) {
   return message.replace(/[\r\n]/g, ' ').slice(0, 512);
 }
 
+// A failed slot keeps the supervisor's status line (e.g. `admission-v1 <head> fail:<step>:<code>`) as a diagnostic.
+// Only an allowlist of characters survives, so serial bytes can never become markup, escapes or extra log lines.
+export function safeStatus(status: string) {
+  return status.trimEnd().replace(/[^A-Za-z0-9 :._-]/g, '?').slice(0, 512);
+}
+
 export function acceptImage(
   { image, input, roster, host, run = runGuest, now = () => Date.now() }:
   { image: GuestImage; input: Omit<GuestInput, 'script'>; roster: Gate[]; host: GuestHost; run?: RunGuest; now?: () => number },
@@ -41,14 +49,17 @@ export function acceptImage(
   return roster.map(gate => {
     const started = now();
     let tap: string | undefined;
+    let status: string | undefined;
     try {
       const result = run(image, { ...input, script: gate.script }, host);
       tap = result.tap;
+      status = result.status;
       guestResult(input.head, gate, result.status, result.tap);
       return { slot: gate.slot, script: gate.script, passed: true, seconds: Math.round((now() - started) / 1000), tap };
     } catch (error) {
       return { slot: gate.slot, script: gate.script, passed: false, seconds: Math.round((now() - started) / 1000),
-        error: safeMessage(error), ...(tap === undefined ? {} : { tap }) };
+        error: safeMessage(error), ...(status === undefined ? {} : { status: safeStatus(status) }),
+        ...(tap === undefined ? {} : { tap }) };
     }
   });
 }
@@ -77,7 +88,7 @@ if (import.meta.main) {
     const summary = { head: input.head, imageSha256, passed: results.every(result => result.passed),
       slots: results.map(result => ({ ...result, tap: undefined })) };
     writeFileSync(join(resolve(out), 'acceptance.json'), `${JSON.stringify(summary, null, 2)}\n`);
-    for (const result of summary.slots) console.log(`${result.passed ? 'PASS' : 'FAIL'} ${result.slot} ${result.seconds}s${result.error ? ` ${result.error}` : ''}`);
+    for (const result of summary.slots) console.log(`${result.passed ? 'PASS' : 'FAIL'} ${result.slot} ${result.seconds}s${result.error ? ` ${result.error}` : ''}${result.status === undefined ? '' : ` [status: ${result.status}]`}`);
     if (!summary.passed) throw new Error('At least one roster slot failed on the built image');
   } catch (error) {
     console.error('Guest image self-acceptance failed:', safeMessage(error));

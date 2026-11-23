@@ -5,6 +5,7 @@ import { tmpdir, userInfo } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import { guestResult } from '../../tools/trusted-admission/gate.ts';
 
 const inheritedPath = process.env.PATH ?? '/usr/bin:/bin';
 const gate = new URL('../../tools/trusted-admission/gate.ts', import.meta.url);
@@ -60,13 +61,19 @@ function guestFixture(t: TestContext) {
   // Only the guest's OS bindings are replaced.
   const osBindings = [
     'id() { if [[ "$*" = "-u admission" ]]; then echo 1000; else echo 0; fi; }',
-    'runuser() { shift 3; "$@"; }',
     'chown() { :; }',
   ].join('\n');
+  // The image ships runuser only as /usr/sbin/runuser (util-linux; rootfs SBOM of run 45140023012), and
+  // sbin is not on the guest PATH. Model that layout: a runuser stand-in outside every PATH entry.
+  mkdirSync(join(dir, 'sbin'));
+  writeFileSync(join(dir, 'sbin', 'runuser'), '#!/bin/bash\n[[ $1 = -u && $2 = admission && $3 = -- ]] || exit 64\nshift 3\nexec "$@"\n',
+    { mode: 0o755 });
   const script = readFileSync(guest, 'utf8')
+    .replace('set -euo pipefail', `set -euo pipefail\n${osBindings}`)
     .replace('seed=/run/admission', 'seed=$1')
     .replace('/var/tmp/admission.XXXXXXXX', '"$seed"/work.XXXXXXXX')
-    .replace("trap 'systemctl poweroff --no-block' EXIT", osBindings)
+    .replace('systemctl poweroff --no-block', ':')
+    .replaceAll('/usr/sbin/runuser', '"$seed/sbin/runuser"')
     .replaceAll('/dev/ttyS1', '"$seed/status"')
     .replaceAll('/dev/ttyS2', '"$seed/tap"')
     .replaceAll('/usr/local/bin:/usr/bin:/bin', '"$PATH"')
@@ -74,8 +81,10 @@ function guestFixture(t: TestContext) {
     .replace('v22.22.2', process.version)
     .replace('10.9.7', npmVersion);
   writeFileSync(join(dir, 'guest.sh'), script);
+  // Host sbin entries stay off the guest PATH so a host runuser (Linux CI) cannot hide a bare `runuser`.
+  const guestPath = inheritedPath.split(delimiter).filter(entry => !/(^|\/)sbin\/?$/.test(entry)).join(delimiter);
   const run = () => spawnSync('bash', [join(dir, 'guest.sh'), dir], {
-    env: { ...process.env, PATH: `${join(dir, 'bin')}${delimiter}${inheritedPath}` }, encoding: 'utf8',
+    env: { ...process.env, PATH: `${join(dir, 'bin')}${delimiter}${guestPath}` }, encoding: 'utf8',
   });
   const work = () => join(dir, readdirSync(dir).find(name => name.startsWith('work.')) ?? '');
   const status = () => readFileSync(join(dir, 'status'), 'utf8');
@@ -129,8 +138,46 @@ void test('TA2-F-01 refuses a receipt when the installed checkout no longer matc
   const result = fixture.run();
   assert.notEqual(result.status, 0);
   assert.equal(readFileSync(join(fixture.work(), 'input.txt'), 'utf8'), 'changed after checkout\n');
-  assert.equal(fixture.status(), '');
+  assert.equal(fixture.status(), `admission-v1 ${fixture.sha} fail:verify:1\n`);
+  assert.throws(() => guestResult(fixture.sha, checkGate, fixture.status(), ''), /did not confirm/);
   assert.equal(existsSync(join(fixture.work(), 'gate-started')), false);
+});
+
+const checkGate = { slot: 'v2', kind: 'check', script: 'check' } as const;
+
+void test('GOGO-82 a supervisor step that cannot start reports its name and exit code, never success', t => {
+  const fixture = guestFixture(t);
+  // Run 45140023012: the image has no runuser on the guest PATH, so the port check could not run.
+  rmSync(join(fixture.dir, 'sbin', 'runuser'));
+  const result = fixture.run();
+  assert.match(result.stderr, /sbin\/runuser: No such file or directory/);
+  // bash 5 (the guest) exits 127 here; macOS bash 3.2 exits 1. The line carries whichever code the shell had.
+  assert.notEqual(result.status, 0);
+  assert.equal(fixture.status(), `admission-v1 unknown fail:port:${result.status}\n`);
+  assert.throws(() => guestResult(fixture.sha, checkGate, fixture.status(), ''), /did not confirm/);
+});
+
+void test('GOGO-82 a failing gate command appends a failure line and never the success receipt', t => {
+  const fixture = guestFixture(t);
+  installCommand(fixture.dir, 'npm', [
+    `#!${process.execPath}`,
+    `if (process.argv[2] === '-v') console.log(${JSON.stringify(fixture.npmVersion)});`,
+    "else if (process.argv[2] === 'ci') require('node:fs').mkdirSync('node_modules', { recursive: true });",
+    "else { console.log('gate output stays on the TAP port'); process.exit(3); }",
+  ].join('\n'));
+  const result = fixture.run();
+  assert.equal(result.status, 3, result.stderr);
+  assert.equal(fixture.status(), `admission-v1 ${fixture.sha} fail:gate:3\n`);
+  assert.equal(readFileSync(join(fixture.dir, 'tap'), 'utf8'), 'gate output stays on the TAP port\n');
+  assert.throws(() => guestResult(fixture.sha, checkGate, fixture.status(), ''), /did not confirm/);
+});
+
+void test('GOGO-82 an unvalidated seed head never reaches the status port', t => {
+  const fixture = guestFixture(t);
+  writeFileSync(join(fixture.dir, 'head'), 'not-a-sha 0\n');
+  const result = fixture.run();
+  assert.equal(fixture.status(), 'admission-v1 unknown fail:seed:1\n', result.stderr);
+  assert.equal(result.status, 1, result.stderr);
 });
 
 void test('TA2-F-04 stops the guest before an oversized serial producer reaches completion', t => {

@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
 import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
-import { acceptImage, localImageHost } from '../../tools/trusted-admission/guest-image/accept.ts';
+import { acceptImage, localImageHost, safeStatus } from '../../tools/trusted-admission/guest-image/accept.ts';
 import {
   guestImageFindings, lockFindings, prepare, readLock, readRepoPins, registryFindings, sha256,
 } from '../../tools/trusted-admission/guest-image/lock.ts';
@@ -221,6 +221,24 @@ void test('GOGO-82 self-acceptance runs every roster slot through guestResult an
     ['integration-g5-stop', 'Suite observation did not satisfy the policy for integration-g5-stop'],
   ]);
   assert.equal(results.filter(result => result.passed).length, roster.length - failed.length);
+});
+
+void test('GOGO-82 self-acceptance records an allowlisted status only on a failed slot', () => {
+  const [check, tapGate] = roster;
+  assert.ok(check && tapGate);
+  const statuses = new Map([
+    [check.script, `admission-v1 ${head} 0\n`],
+    [tapGate.script, `admission-v1 ${head} fail:install:1\r\n\u001b[31m<b>"x"</b>${'z'.repeat(600)}`],
+  ]);
+  const results = acceptImage({ image, input: { head, pack: Buffer.from('pack') }, roster: [check, tapGate], host: neverHost,
+    now: () => 0, run: (_image, input) => ({ status: statuses.get(input.script) ?? '', tap: '' }) });
+  assert.deepEqual(results.map(result => [result.passed, result.status?.slice(0, 82)]), [
+    [true, undefined],
+    [false, `admission-v1 ${head} fail:install:1????31m?b??x??`],
+  ]);
+  assert.match(results[1]?.status ?? '', /^[A-Za-z0-9 :._?-]{512}$/);
+  assert.equal(results[1]?.error, 'Guest supervisor did not confirm successful execution at the requested SHA');
+  assert.equal(safeStatus('admission-v1 unknown fail:port:127\n'), 'admission-v1 unknown fail:port:127');
 });
 
 void test('GOGO-82 self-acceptance never replays subprocess output in a slot error', () => {

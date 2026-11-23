@@ -339,10 +339,11 @@ export function revocationFor(approvalId: string, subject: Subject, revokerId: n
 /** Serialize tombstone lookup, append and confirmed lowering with every other writer. */
 export async function revoke(ctx: Ctx, approvalId: string, revokerId: number,
   kind: z.infer<typeof approvalKind> = 'ci-policy'): Promise<void> {
+  const current = await ledger(ctx);
+  const approved = current.find((entry): entry is Approval => entry.type === 'approval' && entry.approvalId === approvalId);
+  if (!approved) throw new Error('Approval ID was not found in the ledger');
+  if (approved.kind !== kind) throw new Error('Approval kind does not match the ledger entry');
   if (kind === 'brain-real') {
-    const current = await ledger(ctx);
-    const approved = current.find((entry): entry is Approval => entry.type === 'approval' && entry.approvalId === approvalId);
-    if (approved?.kind !== 'brain-real') throw new Error('Approval ID is not a brain-real approval');
     if (!current.some(entry => entry.type === 'revoke' && entry.approvalId === approvalId)) {
       await append(ctx, revocationFor(approvalId, ctx.subject, revokerId, ctx.now()));
     }

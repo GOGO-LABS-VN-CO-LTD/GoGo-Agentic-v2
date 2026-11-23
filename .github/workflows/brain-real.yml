@@ -76,12 +76,24 @@ jobs:
             printf 'cleanup_project=%s\n' "$CLEANUP_PROJECT" >> "$GITHUB_OUTPUT"
           fi
           printf 'operation=%s\nsha=%s\nattempt=%s\n' "$operation" "$candidate" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
+      - name: Stage fail-closed authorization receipt
+        id: authorization-fallback
+        if: steps.candidate.outputs.operation == 'real'
+        env:
+          CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          [[ "$REPOSITORY_ID" =~ ^[1-9][0-9]*$ ]]
+          checked_at=$(date -u +'%Y-%m-%dT%H:%M:%S.000Z')
+          umask 077
+          mkdir -p brain-authorization
+          printf '%s' "{\"schemaVersion\":1,\"authorization\":\"denied\",\"reason\":\"preflight unavailable\",\"repositoryId\":$REPOSITORY_ID,\"target\":\"develop\",\"candidateSha\":\"$CANDIDATE_SHA\",\"pullRequest\":null,\"evaluation\":null,\"approval\":null,\"harness\":null,\"checkedAt\":\"$checked_at\"}" > brain-authorization/manifest.json
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ github.sha }}
           path: control
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ steps.candidate.outputs.sha }}
           path: candidate
@@ -105,7 +117,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BRAIN_REAL_CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
-        run: node tools/trusted-admission/brain-preflight.ts ../candidate ../brain-authorization
+        run: |
+          set +e
+          node tools/trusted-admission/brain-preflight.ts ../candidate ../brain-authorization-live
+          status=$?
+          set -e
+          if [[ -f ../brain-authorization-live/manifest.json ]]; then
+            mv -f ../brain-authorization-live/manifest.json ../brain-authorization/manifest.json
+          fi
+          exit "$status"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always() && steps.candidate.outputs.operation == 'real'
         with:
@@ -177,13 +197,13 @@ jobs:
       labels: [self-hosted, macOS, ARM64]
     timeout-minutes: ${{ fromJSON(needs.preflight.outputs.job_minutes || '3') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         id: control
         with:
           ref: ${{ github.sha }}
           path: control
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         if: needs.preflight.outputs.operation == 'real'
         with:
           ref: ${{ needs.preflight.outputs.sha }}
@@ -281,7 +301,7 @@ jobs:
               print(f"export={publish}", file=output)
           if os.environ["SUITE_OUTCOME"] == "success" and staged.keys() != set(names):
               raise SystemExit("::error::Real suite succeeded without the required evidence.")
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always() && steps.collect.outputs.export != ''
         with:
           name: brain-real-${{ needs.preflight.outputs.sha }}-${{ github.run_attempt }}

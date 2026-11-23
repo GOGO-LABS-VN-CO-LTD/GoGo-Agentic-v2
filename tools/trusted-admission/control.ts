@@ -148,7 +148,10 @@ export async function evaluation(gh: GitHub, pr: number, candidate: string, revi
 export async function targetEvaluation(gh: GitHub, candidate: string, revision: string,
   branch: Evaluation['target'] = 'develop') {
   await requireCurrentDevelop(gh, revision);
-  const base = await currentTarget(gh, branch);
+  if (branch === 'develop' && candidate !== revision) {
+    throw new Error('Develop candidate, fetched ref and control revision must match');
+  }
+  const base = branch === 'develop' ? revision : await currentTarget(gh, branch);
   if (candidate !== base) throw new Error('A candidate without an open PR must be the protected target tip');
   const directory = mkdtempSync(join(tmpdir(), 'admission-target-git-'));
   try {

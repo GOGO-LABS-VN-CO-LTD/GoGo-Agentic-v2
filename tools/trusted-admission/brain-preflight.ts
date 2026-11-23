@@ -62,7 +62,8 @@ export function authorizeBrain(
   candidateHarness: Omit<Harness, 'source' | 'qualificationEligible'>,
   developHarness: Omit<Harness, 'source' | 'qualificationEligible'>, now: Date,
 ): Pick<AuthorizationReceipt, 'authorization' | 'reason' | 'approval' | 'harness'> {
-  const source = candidateHarness.tree === developHarness.tree ? 'develop' : 'candidate-approved';
+  const source = candidateHarness.tree === developHarness.tree && evaluation.proposedDigest === evaluation.policyDigest
+    ? 'develop' : 'candidate-approved';
   const harness = harnessSchema.parse({ ...candidateHarness, source, qualificationEligible: source === 'develop' });
   const verdict = currentApproval(entries, evaluation, policy, subject, 'brain-real', now);
   if (!verdict.valid) return { authorization: 'denied', reason: verdict.reason, approval: null, harness };
@@ -78,7 +79,7 @@ export function authorizeBrain(
   };
 }
 
-async function candidateEvaluation(gh: GitHub, candidate: string, revision: string) {
+export async function candidateEvaluation(gh: GitHub, candidate: string, revision: string) {
   const tip = await control.currentDevelop(gh);
   if (candidate === tip) return { ...(await control.targetEvaluation(gh, candidate, revision)), pullRequest: null };
   const associated = z.array(z.object({
@@ -91,6 +92,52 @@ async function candidateEvaluation(gh: GitHub, candidate: string, revision: stri
   const pull = pulls[0];
   if (!pull) throw new Error('Open develop PR disappeared');
   return { ...(await control.evaluation(gh, pull.number, candidate, revision)), pullRequest: pull.number };
+}
+
+type Inspection = { evaluation: Evaluation; pullRequest: number | null };
+type ProtectedHarness = Omit<Harness, 'source' | 'qualificationEligible'>;
+
+export type BrainPreflightDependencies = {
+  inspect: () => Promise<Inspection>;
+  entries: (inspection: Inspection) => Promise<Entry[]>;
+  candidateHarness: () => ProtectedHarness;
+  developHarness: () => ProtectedHarness;
+  now?: () => Date;
+};
+
+/** Build one receipt at the decision boundary; callers persist it before propagating an unavailable preflight. */
+export async function preflightReceipt(
+  repositoryId: number, candidate: string, policy: ApprovalPolicy, subject: Subject,
+  dependencies: BrainPreflightDependencies,
+): Promise<{ receipt: AuthorizationReceipt; error: Error | null }> {
+  let inspected: Inspection | null = null;
+  const now = dependencies.now ?? (() => new Date());
+  try {
+    inspected = await dependencies.inspect();
+    const entries = await dependencies.entries(inspected);
+    const candidateHarness = dependencies.candidateHarness();
+    const developHarness = dependencies.developHarness();
+    const checkedAt = now();
+    return {
+      receipt: authorizationReceiptSchema.parse({
+        schemaVersion: 1, repositoryId, target: 'develop', candidateSha: candidate,
+        pullRequest: inspected.pullRequest, evaluation: inspected.evaluation, checkedAt: checkedAt.toISOString(),
+        ...authorizeBrain(inspected.evaluation, entries, policy, subject, candidateHarness, developHarness, checkedAt),
+      }),
+      error: null,
+    };
+  } catch (error) {
+    const failure = error instanceof Error ? error : new Error('Unknown brain preflight failure');
+    return {
+      receipt: authorizationReceiptSchema.parse({
+        schemaVersion: 1, repositoryId, target: 'develop', candidateSha: candidate,
+        pullRequest: inspected?.pullRequest ?? null, evaluation: inspected?.evaluation ?? null,
+        authorization: 'denied', reason: 'preflight unavailable', approval: null, harness: null,
+        checkedAt: now().toISOString(),
+      }),
+      error: failure,
+    };
+  }
 }
 
 function writeReceipt(directory: string, receipt: AuthorizationReceipt) {
@@ -116,31 +163,16 @@ export async function main(candidateDirectory: string, receiptDirectory: string)
   const gh = new GitHub();
   const policy = approvalPolicySchema.parse(JSON.parse(readFileSync(approvalPolicyPath, 'utf8')));
   const subject: Subject = { repositoryId: gh.context.id, target: 'develop', candidateSha: candidate };
-  const checkedAt = new Date();
-  let base: Omit<AuthorizationReceipt, 'authorization' | 'reason' | 'approval' | 'harness'> = {
-    schemaVersion: 1, repositoryId: gh.context.id, target: 'develop', candidateSha: candidate,
-    pullRequest: null, evaluation: null, checkedAt: checkedAt.toISOString(),
-  };
-  let receipt: AuthorizationReceipt;
-  try {
-    const inspected = await candidateEvaluation(gh, candidate, revision);
-    base = { ...base, pullRequest: inspected.pullRequest, evaluation: inspected.evaluation };
-    const checks = new RestChecks(fetch, gh.context.repository, policy.appId,
-      z.string().min(1).parse(process.env.GH_TOKEN), null);
-    const entries = readLedger(await checks.list(candidate, ledgerName('develop')), policy, subject, checks.repoApi);
-    const candidateHarness = harnessAt(resolve(candidateDirectory), candidate);
-    const developHarness = harnessAt(process.cwd(), revision);
-    receipt = authorizationReceiptSchema.parse({
-      ...base, ...authorizeBrain(inspected.evaluation, entries, policy, subject, candidateHarness, developHarness, checkedAt),
-    });
-  } catch (error) {
-    const denied = authorizationReceiptSchema.parse({
-      ...base, authorization: 'denied', reason: 'preflight unavailable', approval: null, harness: null,
-    });
-    writeReceipt(resolve(receiptDirectory), denied);
-    throw error;
-  }
-  writeReceipt(resolve(receiptDirectory), receipt);
+  const checks = new RestChecks(fetch, gh.context.repository, policy.appId,
+    z.string().min(1).parse(process.env.GH_TOKEN), null);
+  const result = await preflightReceipt(gh.context.id, candidate, policy, subject, {
+    inspect: () => candidateEvaluation(gh, candidate, revision),
+    entries: async () => readLedger(await checks.list(candidate, ledgerName('develop')), policy, subject, checks.repoApi),
+    candidateHarness: () => harnessAt(resolve(candidateDirectory), candidate),
+    developHarness: () => harnessAt(process.cwd(), revision),
+  });
+  writeReceipt(resolve(receiptDirectory), result.receipt);
+  if (result.error) throw result.error;
 }
 
 if (import.meta.main) {

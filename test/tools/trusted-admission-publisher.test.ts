@@ -410,6 +410,9 @@ void test('R03-SEC-01 brain-real approve and revoke write only the ledger, never
   assert.equal(entries[0]?.type === 'approval' && entries[0].kind, 'brain-real');
   assert.equal(checks.canonicalWrites, 0);
   const approvalId = entries[0]?.type === 'approval' ? entries[0].approvalId : '';
+  await assert.rejects(revoke(ctx, approvalId, owner), /Approval kind does not match the ledger entry/);
+  assert.equal((await ledger(ctx)).filter(entry => entry.type === 'revoke').length, 0);
+  assert.equal(checks.canonicalWrites, 0);
   await revoke(ctx, approvalId, owner, 'brain-real');
   assert.equal((await ledger(ctx)).filter(entry => entry.type === 'revoke').length, 1);
   assert.equal(checks.canonicalWrites, 0);
@@ -743,19 +746,26 @@ void test('TA3 Q2 Owner reconcile retires duplicates, leaves one canonical check
   assert.equal((await pub(ctx, receipt(false))).admit, true, 'no longer ambiguous');
 });
 
-void test('F02 remainder: revoke and sweep hold their own intent before inspecting or changing state', async () => {
+void test('F02 remainder: revoke validates kind before its lock; later revoke and sweep work holds intent', async () => {
   for (const operation of ['revoke', 'sweep'] as const) {
     const { ctx, checks } = setup();
     await pub(ctx, receipt(false));
+    if (operation === 'revoke') await append(ctx, approval());
+    let revokePreflightReads = 0;
     checks.beforeList = name => {
       if (name !== canonicalName('develop') && name !== ledgerName('develop')) return;
       const ops = checks.runs.filter(r => r.name === opsName('develop'));
       const intents = ops.filter(r => r.output.title === 'intent').map(r => intentSchema.parse(JSON.parse(r.output.summary ?? '')));
       const intent = intents.find(op => op.operation === operation);
+      if (operation === 'revoke' && name === ledgerName('develop') && revokePreflightReads++ === 0) {
+        assert.equal(intent, undefined, 'kind validation must precede withLock and its recovery path');
+        return;
+      }
       assert.ok(intent && !ops.some(r => r.external_id === `done:${intent.opId}`), operation);
     };
     if (operation === 'revoke') await revoke(ctx, approval().approvalId, owner);
     else assert.equal(await sweep(ctx, d('new')), 'lowered');
+    if (operation === 'revoke') assert.ok(revokePreflightReads >= 2);
     assert.equal(checks.canonical()[0]?.conclusion, 'failure');
   }
 });

@@ -5,12 +5,23 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 
 const workflow = readFileSync(new URL('../../.github/workflows/brain-real.yml', import.meta.url), 'utf8');
 const deploy = new URL('../../deploy/cognee/', import.meta.url);
 const driver = readFileSync(new URL('run-real.sh', deploy), 'utf8');
 const script = (name: string) => fileURLToPath(new URL(name, deploy));
 const root = process.getuid?.() === 0;
+
+function evaluateWorkflowExpression(expression: string, context: object): boolean {
+  return Boolean(runInNewContext(expression, context, { timeout: 100 }));
+}
+
+function foldedExpression(block: string, indent: number): string {
+  const lines = block.match(new RegExp(`^ {${indent}}if: >-\\r?\\n((?: {${indent + 2}}.*\\r?\\n)+)`, 'm'))?.[1];
+  assert.ok(lines, 'folded if expression missing');
+  return lines.replace(new RegExp(`^ {${indent + 2}}`, 'gm'), '').trim().replace(/\r?\n/g, ' ');
+}
 
 /** A `docker` on PATH that records its argv and fails `compose` when asked. */
 function stubDocker(dir: string) {
@@ -344,6 +355,60 @@ void test('A3S1-F-07 the hosted preflight selects the contract from trusted cont
     assert.equal(result.output, '');
     assert.match(result.summary, /BLOCKED: trusted policy does not select a runnable evidence contract/);
   }
+});
+
+void test('F-05 evaluates the exact Mac job if expression for real/denied/legacy and real/granted/contract-other', () => {
+  const job = workflow.split(/^  brain-real:\s*$/m)[1] ?? '';
+  const expression = foldedExpression(job, 4);
+  const evaluate = (operation: string, authorization: string, contract: string) => evaluateWorkflowExpression(expression, {
+    github: { ref: 'refs/heads/develop', ref_protected: true, run_attempt: '1' },
+    needs: { preflight: { outputs: { attempt: '1', operation, authorization, contract } } },
+  });
+  assert.equal(evaluate('real', 'denied', 'legacy'), false, 'real/denied/legacy');
+  assert.equal(evaluate('real', 'granted', 'contract-other'), false, 'real/granted/contract-other');
+  assert.equal(evaluate('real', 'granted', 'legacy'), true, 'real/granted/legacy');
+  assert.equal(evaluate('cleanup', '', ''), true, 'cleanup remains admitted');
+});
+
+void test('F-05 evaluates the exact Compose if expression instead of matching independent clauses', () => {
+  const preflight = workflow.split(/^  brain-real:\s*$/m)[0] ?? '';
+  const compose = preflight.match(/^      - name: Validate control Compose project\r?\n((?: {8,}.*\r?\n)+)/m)?.[1];
+  assert.ok(compose, 'Compose validation step missing');
+  const expression = foldedExpression(compose, 8);
+  const evaluate = (operation: string, authorization: string) => evaluateWorkflowExpression(expression, {
+    steps: { candidate: { outputs: { operation } }, authorization: { outputs: { authorization } } },
+  });
+  assert.equal(evaluate('real', 'denied'), false, 'real/denied');
+  assert.equal(evaluate('real', 'granted'), true, 'real/granted');
+  assert.equal(evaluate('validate', ''), true, 'validate');
+});
+
+void test('S-01 every third-party action in brain-real is pinned to a full commit SHA', () => {
+  const unpinned = [...workflow.matchAll(/^\s*- uses:\s*([^\s]+)$/gm)]
+    .map(match => match[1]).filter(use => !/@[0-9a-f]{40}$/.test(use ?? ''));
+  assert.deepEqual(unpinned, []);
+});
+
+void test('F-04 pre-main failures retain a schema-valid denied authorization receipt', t => {
+  const preflight = workflow.split(/^  brain-real:\s*$/m)[0] ?? '';
+  const fallback = preflight.match(/^      - name: Stage fail-closed authorization receipt\r?\n((?: {8,}.*\r?\n)+)/m)?.[1];
+  assert.ok(fallback, 'authorization fallback step missing');
+  assert.ok(preflight.indexOf('id: authorization-fallback') < preflight.indexOf('uses: actions/checkout@'),
+    'fallback must precede every checkout and other fallible preflight step');
+  const script = fallback.split(/^        run: \|\r?$/m)[1]?.replace(/^ {10}/gm, '');
+  assert.ok(script, 'authorization fallback script missing');
+  const cwd = mkdtempSync(join(tmpdir(), 'brain-authorization-fallback-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const result = spawnSync('bash', ['-euo', 'pipefail', '-c', script], {
+    cwd, encoding: 'utf8', env: { ...process.env, CANDIDATE_SHA: 'c'.repeat(40), REPOSITORY_ID: '819' },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const receipt = JSON.parse(readFileSync(join(cwd, 'brain-authorization/manifest.json'), 'utf8')) as Record<string, unknown>;
+  assert.deepEqual({ authorization: receipt.authorization, reason: receipt.reason, repositoryId: receipt.repositoryId,
+    candidateSha: receipt.candidateSha, pullRequest: receipt.pullRequest, evaluation: receipt.evaluation },
+  { authorization: 'denied', reason: 'preflight unavailable', repositoryId: 819,
+    candidateSha: 'c'.repeat(40), pullRequest: null, evaluation: null });
+  assert.match(String(receipt.checkedAt), /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.000Z$/);
 });
 
 void test('R03-SEC-01 real execution requires an exact App-ledger authorization receipt', () => {

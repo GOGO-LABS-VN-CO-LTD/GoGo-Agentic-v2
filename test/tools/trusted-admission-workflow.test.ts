@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -134,11 +134,17 @@ function gitFixture(t: TestContext) {
 // A case whose control code reads Git from process.cwd() runs in its own child test process with the fixture as
 // cwd, so no test changes the cwd of this process. The child re-runs exactly that case, unchanged.
 const fixtureCase = 'V2_TA_GIT_FIXTURE_CASE';
+function inOwnGitFixture() {
+  const cwd = realpathSync(process.cwd());
+  return basename(cwd) === 'repo' && basename(dirname(cwd)).startsWith('admission-git-fixture-')
+    && dirname(dirname(cwd)) === realpathSync(tmpdir());
+}
 const tsxLoader = import.meta.resolve('tsx');
 function inGitFixture(name: string, body: () => Promise<void>) {
   if (process.env[fixtureCase] !== undefined) {
-    // The flag only selects a case inside its Git fixture; set anywhere else it would silently drop every case.
-    if (realpathSync(process.cwd()) === realpathSync(fileURLToPath(new URL('../..', import.meta.url)))) {
+    // The flag only selects a case inside its own Git fixture (gitFixture: <tmpdir>/admission-git-fixture-*/repo).
+    // Anywhere else, the checkout root or any subdirectory included, every case fails instead of being dropped.
+    if (!inOwnGitFixture()) {
       void test(name, () => assert.fail(`${fixtureCase} is set outside a Git fixture; the case would not run`));
     } else if (process.env[fixtureCase] === name) void test(name, body);
     return;

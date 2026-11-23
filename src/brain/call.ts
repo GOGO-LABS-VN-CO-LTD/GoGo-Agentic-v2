@@ -8,7 +8,7 @@ import { CapabilitySchema, GrantRefSchema } from '../contracts/expansion.ts';
 import { OperationSchema } from './port.ts';
 
 export const MemoryKey = z.strictObject({ memoryId: id, revision });
-const Source = z.strictObject({
+export const RegisteredSourceSchema = z.strictObject({
   locatorDigest: digest, evidence: ScopedEvidence, provenanceDigest: digest,
   use: z.enum(['factual_evidence', 'citation_only']),
   // Current canonical head supplied by trusted policy, including revisions hidden by RLS.
@@ -21,12 +21,12 @@ const Request = z.strictObject({
 });
 const Execution = z.strictObject({ path: GoalPathSchema, participantId: id, taskId: id.optional(), runId: id.optional() });
 const Admission = z.strictObject({
-  generation: revision, grantEpoch: revision, sources: z.array(Source).max(256),
+  generation: revision, grantEpoch: revision, sources: z.array(RegisteredSourceSchema).max(256),
   grant: GrantRefSchema, capability: CapabilitySchema,
 });
 
 export type BrainCallRequest = z.infer<typeof Request>;
-export type RegisteredSource = z.infer<typeof Source>;
+export type RegisteredSource = z.infer<typeof RegisteredSourceSchema>;
 export interface ActivityBrainAuthority {
   // Resolve from the current authenticated Activity on every check, even on replay or retry.
   resolve(signal: AbortSignal): Promise<{ context: TenantContext; execution: unknown } | undefined>;

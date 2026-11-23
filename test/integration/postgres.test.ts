@@ -234,6 +234,7 @@ async function seed(admin: ConnectionPool) {
       const purposes = ['command', 'jobs', 'dispatch', 'knowledge', 'access-control'];
       if (p === principals.admission) permissions.push('dispatch');
       if (p === principals.gogo) purposes.push(planningEvidencePurpose, 'planning', 'owner-review', 'verify', 'execution', 'reason');
+      if (p === principals.personal || p === principals.b) purposes.push('reason');
       if (p === principals.admission) purposes.push('planning', 'execution');
       await sql.query(`INSERT INTO v2.memberships
         (scope_id,principal_id,actor_id,role,epoch,purposes,privileges) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
@@ -994,7 +995,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await t.test('G4 PR-D D1 Brain provider registry', suite =>
     brainProviderRegistryCases(suite, {
       admin, app, mutation: runtimeAdmin, broker, journal,
-      owner: contexts.gogo, companyOwner: contexts.company, wrongActor: contexts.b, personalOwner: contexts.personal,
+      owner: contexts.gogo, companyOwner: contexts.company, wrongActor: contexts.admission,
+      foreignActor: contexts.b, personalOwner: contexts.personal,
     }));
 
   // Build exactly the normal history that the historical deployment had on disk.

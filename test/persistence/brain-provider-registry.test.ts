@@ -27,8 +27,8 @@ function requireD1Contract(sql: string): void {
     'registration FK must carry the complete route scope and dataset');
   assert.match(sql, /CREATE UNIQUE INDEX one_active_brain_route_generation\s+ON v2\.brain_route_generations \(environment_id, caller_scope_id, brain_scope_id, brain_id\)\s+WHERE status = 'active';/,
     'one active generation per route is mandatory');
-  assert.match(sql, /CONSTRAINT brain_route_dataset_owner UNIQUE \(provider_instance, dataset_id\)/,
-    'dataset UUID ownership must never be reassigned');
+  assert.match(sql, /CONSTRAINT brain_route_dataset_owner UNIQUE \(dataset_id\)/,
+    'dataset UUID ownership must never be reassigned through a provider-instance alias');
   assert.match(sql, /CREATE UNIQUE INDEX one_active_brain_principal_credential/,
     'one active credential mapping is mandatory');
   assert.match(sql, /CREATE FUNCTION v2\.stage_brain_route_generation\(/);
@@ -36,6 +36,11 @@ function requireD1Contract(sql: string): void {
   assert.match(sql, /CREATE FUNCTION v2\.revoke_brain_route_generation\(/);
   assert.match(sql, /CREATE FUNCTION v2\.advance_brain_credential_epoch\(/);
   assert.match(sql, /CREATE FUNCTION v2\.revoke_brain_principal_credential\(/);
+  assert.match(sql, /CREATE FUNCTION v2\.ack_brain_principal_credential_revocation\(/);
+  assert.match(sql, /CREATE FUNCTION v2\.issue_brain_ticket\(/);
+  assert.match(sql, /CREATE FUNCTION v2\.consume_brain_ticket\(/);
+  assert.doesNotMatch(sql, /GRANT EXECUTE ON FUNCTION v2\.(?:stage|register|activate|revoke|advance)_brain[^;]+TO v2_runtime_admin;/,
+    'broad runtime administration must not be a registry mutation entry role');
   assert.doesNotMatch(sql, /\b(jwt|password|signing_key|bearer|refresh_token)\b\s+(?:text|bytea|jsonb)/i,
     'migration must not persist native secrets');
 }
@@ -50,8 +55,7 @@ void test('D1 P0/P1 structural mutants are rejected by the offline contract orac
   const sql = await readFile(migrationUrl, 'utf8');
   requireD1Contract(sql);
   const mutants = [
-    sql.replace('CONSTRAINT brain_source_registration_route_fk FOREIGN KEY',
-      'CONSTRAINT brain_source_registration_route_fk_removed CHECK'),
+    sql.replace(/  CONSTRAINT brain_source_registration_route_fk FOREIGN KEY\n    \(environment_id, caller_scope_id, brain_scope_id, brain_id, generation, dataset_id\)\n    REFERENCES v2\.brain_route_generations\n      \(environment_id, caller_scope_id, brain_scope_id, brain_id, generation, dataset_id\),\n/, ''),
     sql.replace('ALTER TABLE v2.brain_route_generations FORCE ROW LEVEL SECURITY;', ''),
     sql.replace('CREATE UNIQUE INDEX one_active_brain_route_generation',
       'CREATE INDEX one_active_brain_route_generation'),

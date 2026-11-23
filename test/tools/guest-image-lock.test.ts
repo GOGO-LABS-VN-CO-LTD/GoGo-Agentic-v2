@@ -223,6 +223,45 @@ void test('GOGO-82 self-acceptance runs every roster slot through guestResult an
   assert.equal(results.filter(result => result.passed).length, roster.length - failed.length);
 });
 
+void test('GOGO-82 self-acceptance records the supervisor failure line only when the whole status matches it', () => {
+  const [check, tapGate] = roster;
+  assert.ok(check && tapGate);
+  const other = 'c'.repeat(40);
+  const successReceipt = `admission-v1 ${head} 0`;
+  const cases: [string, string][] = [
+    [`${successReceipt}\n`, successReceipt],
+    [`${successReceipt}\r\n`, successReceipt],
+    [`admission-v1 ${other} 0\n`, 'unrecognized supervisor status'],
+    [`admission-v1 ${head} fail:install:1\n`, `admission-v1 ${head} fail:install:1`],
+    [`admission-v1 ${head} fail:gate:3\r\n`, `admission-v1 ${head} fail:gate:3`],
+    ['admission-v1 unknown fail:port:127\n', 'admission-v1 unknown fail:port:127'],
+    ['', 'no supervisor status'],
+    [`admission-v1 ${head} fail:install:1\ninternal text 42\n`, 'unrecognized supervisor status'],
+    [`admission-v1 ${head} fail:install:1\r\n\u001b[31m<b>"x"</b>`, 'unrecognized supervisor status'],
+    [`admission-v1 ${head} 0\nadmission-v1 ${head} fail:report:1\n`, 'unrecognized supervisor status'],
+    [`admission-v1 ${other} fail:install:1\n`, 'unrecognized supervisor status'],
+    [`admission-v1 ${head} fail:secretstep:1\n`, 'unrecognized supervisor status'],
+    [`admission-v1 ${head} fail:install:0\n`, 'unrecognized supervisor status'],
+    [`admission-v1 ${head} fail:install:256\n`, 'unrecognized supervisor status'],
+    [`admission-v1 ${head} fail:install:1`, 'unrecognized supervisor status'],
+  ];
+  for (const [status, expected] of cases) {
+    const [passed, failed] = acceptImage({ image, input: { head, pack: Buffer.from('pack') }, roster: [check, tapGate],
+      host: neverHost, now: () => 0,
+      run: (_image, input) => ({ status: input.script === check.script ? `admission-v1 ${head} 0\n` : status, tap: '' }) });
+    assert.deepEqual([passed?.passed, passed?.status], [true, undefined]);
+    assert.deepEqual([failed?.passed, failed?.status], [false, expected], JSON.stringify(status));
+    if (expected === successReceipt) {
+      assert.ok(failed?.error, 'Empty TAP must report its missing numeric summary');
+      assert.deepEqual(JSON.parse(failed.error), [{
+        expected: 'number', code: 'invalid_type', path: [], message: 'Invalid input: expected number, received undefined',
+      }]);
+    } else {
+      assert.equal(failed?.error, 'Guest supervisor did not confirm successful execution at the requested SHA', JSON.stringify(status));
+    }
+  }
+});
+
 void test('GOGO-82 self-acceptance never replays subprocess output in a slot error', () => {
   const [gate] = roster;
   assert.ok(gate);

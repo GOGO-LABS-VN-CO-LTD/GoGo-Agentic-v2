@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "status": "dormant",
+  "images": {
+    "temporal": "temporalio/server:1.32.2@sha256:7bf69188a6232fea14869b9cef3d94aa82a1601d99517f7e86c71f22da4e0670",
+    "temporalAdmin": "temporalio/admin-tools:1.32.2@sha256:4a95866efba29d7e17ab012df5232795e8b0ad0f7d5f9d1ec4df321f7792a754",
+    "registry": "pgvector/pgvector:0.8.1-pg17@sha256:3e8b3adfd27b5707128f60956f62a793c3c9326ea8cfaf0eab7adccb5d700b21",
+    "cognee": "cognee/cognee:1.6.10@sha256:b000b272e7216d55e8e961b1badf8961d9f978d5d84b20e69a7757bac21d6906",
+    "suite": "node:22.22.2-bookworm-slim@sha256:fafa2e47e02abfbc93b0a071b6c409da8568f5cfed66aef54fb7e11c3fb0d921"
+  },
+  "suite": {
+    "image": "node:22.22.2-bookworm-slim@sha256:fafa2e47e02abfbc93b0a071b6c409da8568f5cfed66aef54fb7e11c3fb0d921",
+    "platform": "linux/arm64",
+    "node": "v22.22.2",
+    "bundle": {
+      "sha256": null,
+      "lockSha256": null,
+      "coreBridge": "1.25.0"
+    }
+  },
+  "caps": {
+    "cognee": {"cpus": 2, "memMiB": 6144},
+    "registry": {"cpus": 0.5, "memMiB": 512},
+    "temporal": {"cpus": 0.5, "memMiB": 512, "gomemlimitMiB": 400},
+    "suite": {"cpus": 0.75, "memMiB": 896},
+    "recorder": {"cpus": 0.25, "memMiB": 128},
+    "adminJob": {"cpus": 0.5, "memMiB": 256},
+    "total": {"cpus": 4, "memMiB": 8192}
+  }
+}

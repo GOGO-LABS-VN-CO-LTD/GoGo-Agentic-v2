@@ -1,0 +1,118 @@
+{
+  "name": "gogo-brain",
+  "x-a3": "A3 S5 dormant overlay for compose.yml (design §3.1, §6.1; Owner D-1/D-2). Not referenced by run-real.sh or brain-real.yml. Checked by a3_topology.py. JSON is valid Compose YAML.",
+  "services": {
+    "registry": {
+      "image": "pgvector/pgvector:0.8.1-pg17@sha256:3e8b3adfd27b5707128f60956f62a793c3c9326ea8cfaf0eab7adccb5d700b21",
+      "pull_policy": "never",
+      "restart": "no",
+      "environment": {
+        "POSTGRES_DB": "postgres",
+        "POSTGRES_USER": "registry_bootstrap",
+        "POSTGRES_PASSWORD": "${A3_BOOTSTRAP_PASSWORD:-}"
+      },
+      "volumes": ["registry:/var/lib/postgresql/data"],
+      "networks": ["brain-net"],
+      "cpus": 0.5,
+      "mem_limit": "512m",
+      "memswap_limit": "512m",
+      "cap_drop": ["ALL"],
+      "cap_add": ["CHOWN", "SETUID", "SETGID", "FOWNER", "DAC_OVERRIDE"],
+      "security_opt": ["no-new-privileges:true"],
+      "healthcheck": {
+        "test": ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "registry_bootstrap", "-d", "postgres"],
+        "interval": "2s",
+        "timeout": "2s",
+        "retries": 30
+      }
+    },
+    "temporal": {
+      "image": "temporalio/server:1.32.2@sha256:7bf69188a6232fea14869b9cef3d94aa82a1601d99517f7e86c71f22da4e0670",
+      "pull_policy": "never",
+      "restart": "no",
+      "entrypoint": ["temporal-server", "--root", "/etc/temporal", "--env", "a3", "start"],
+      "environment": {
+        "GOMEMLIMIT": "400MiB",
+        "GOMAXPROCS": "1"
+      },
+      "volumes": [
+        {"type": "bind", "source": "${A3_TEMPORAL_CONFIG:?}", "target": "/etc/temporal/config/a3.yaml", "read_only": true},
+        {"type": "bind", "source": "${A3_TEMPORAL_DYNAMIC_CONFIG:?}", "target": "/etc/temporal/config/a3-dynamic.yaml", "read_only": true}
+      ],
+      "networks": ["brain-net"],
+      "cpus": 0.5,
+      "mem_limit": "512m",
+      "memswap_limit": "512m",
+      "cap_drop": ["ALL"],
+      "security_opt": ["no-new-privileges:true"]
+    },
+    "suite": {
+      "image": "node:22.22.2-bookworm-slim@sha256:fafa2e47e02abfbc93b0a071b6c409da8568f5cfed66aef54fb7e11c3fb0d921",
+      "pull_policy": "never",
+      "restart": "no",
+      "user": "${A3_SUITE_USER:?}",
+      "working_dir": "/suite",
+      "read_only": true,
+      "command": ["sleep", "infinity"],
+      "environment": {
+        "HOME": "/tmp",
+        "TEMPORAL_ADDRESS": "temporal:7233",
+        "TEMPORAL_NAMESPACE": "${A3_NAMESPACE:?}"
+      },
+      "volumes": [
+        {"type": "bind", "source": "${A3_SUITE_SOURCE:?}", "target": "/suite", "read_only": true},
+        {"type": "bind", "source": "${A3_BUNDLE_ROOT:?}", "target": "/suite/node_modules", "read_only": true}
+      ],
+      "tmpfs": ["/work:rw,nosuid,nodev,size=64m,nr_inodes=4096,mode=1777", "/tmp:rw,nosuid,nodev,size=128m,nr_inodes=4096,mode=1777"],
+      "networks": ["brain-net"],
+      "cpus": 0.75,
+      "mem_limit": "896m",
+      "memswap_limit": "896m",
+      "pids_limit": 256,
+      "oom_score_adj": 1000,
+      "cap_drop": ["ALL"],
+      "security_opt": ["no-new-privileges:true"]
+    },
+    "temporal-setup": {
+      "image": "temporalio/admin-tools:1.32.2@sha256:4a95866efba29d7e17ab012df5232795e8b0ad0f7d5f9d1ec4df321f7792a754",
+      "pull_policy": "never",
+      "restart": "no",
+      "profiles": ["admin"],
+      "read_only": true,
+      "tmpfs": ["/tmp:rw,nosuid,nodev,size=64m"],
+      "entrypoint": ["sh", "-ec", "case \"$$1\" in schema) for pair in temporal_persistence:temporal temporal_visibility:visibility; do db=$${pair%%:*}; dir=$${pair##*:}; temporal-sql-tool --plugin postgres12 --ep registry -p 5432 -u temporal_service --db \"$$db\" setup-schema -v 0.0; temporal-sql-tool --plugin postgres12 --ep registry -p 5432 -u temporal_service --db \"$$db\" update-schema -d \"/etc/temporal/schema/postgresql/v12/$$dir/versioned\"; done ;; namespace) temporal operator namespace create --address temporal:7233 --namespace \"$$A3_NAMESPACE\" --retention 24h; temporal operator namespace describe --address temporal:7233 --namespace \"$$A3_NAMESPACE\" ;; *) exit 64 ;; esac", "temporal-setup"],
+      "environment": {
+        "HOME": "/tmp",
+        "SQL_PASSWORD": "${A3_TEMPORAL_PASSWORD:-}",
+        "A3_NAMESPACE": "${A3_NAMESPACE:?}"
+      },
+      "networks": ["brain-net"],
+      "cpus": 0.5,
+      "mem_limit": "256m",
+      "memswap_limit": "256m",
+      "cap_drop": ["ALL"],
+      "security_opt": ["no-new-privileges:true"]
+    },
+    "temporal-export": {
+      "image": "temporalio/admin-tools:1.32.2@sha256:4a95866efba29d7e17ab012df5232795e8b0ad0f7d5f9d1ec4df321f7792a754",
+      "pull_policy": "never",
+      "restart": "no",
+      "profiles": ["admin"],
+      "read_only": true,
+      "tmpfs": ["/tmp:rw,nosuid,nodev,size=64m"],
+      "entrypoint": ["sh", "-c", "echo 'BLOCKED: paged history export producer is not merged (A3 S6)' >&2; exit 64"],
+      "networks": ["brain-net"],
+      "cpus": 0.5,
+      "mem_limit": "256m",
+      "memswap_limit": "256m",
+      "cap_drop": ["ALL"],
+      "security_opt": ["no-new-privileges:true"]
+    }
+  },
+  "networks": {
+    "brain-net": {"internal": true}
+  },
+  "volumes": {
+    "registry": {}
+  }
+}

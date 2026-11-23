@@ -240,8 +240,34 @@ PROBE = {"version": 1, "runId": RUN, "candidateSha": SHA, "fixtures": [1, 2], "e
          "br18": {"probes": [], "delete": {}, "facts": {}, "entityFate": {}, "verdict": {}}}
 ROW = {"verdict": "pass", "code": None, "activityIds": ["5"], "participants": ["builder:investigator"],
        "auditDigest": "c" * 64, "readbackDigest": "d" * 64}
-TEMPORAL = {"version": 1, "runId": RUN, "candidateSha": SHA, "rows": {"BR-27": ROW}, "historyDigests": ["e" * 64],
-            "scanCoverage": "all-ten-files", "verdict": "pass"}
+SCAN = {"workflows": 5, "histories": 5, "events": 30, "pages": 10, "payloads": 30, "findings": 0, "artifactsScanned": 10,
+        "artifactFindings": 0}
+TEMPORAL_ROWS = ("BR-02", "BR-07", "BR-10", "BR-20", "BR-27", "BR-28")
+WORKFLOW_ROWS = contract["temporal"].WORKFLOW_ROWS
+WORKFLOWS = {row: {"workflows": [{"subcase": "main", "workflowId": row, "taskQueue": "q",
+                                   "activities": [{"type": "reason", "participant": "builder", "attempt": 1}]}]}
+             for row in WORKFLOW_ROWS}
+LOCK = {"version": 1, "runId": RUN, "candidateSha": SHA, "namespace": RUN, "lockedAtNs": 1,
+        "rows": {**WORKFLOWS, "BR-10": {**WORKFLOWS["BR-10"], "expectedDigest": "b" * 64},
+                 "BR-02": {**WORKFLOWS["BR-02"], "deadlineNs": 200},
+                 "BR-20": {"scanOnly": True, "scans": list(WORKFLOW_ROWS)}}}
+STARTS = [{"workflowId": row, "runId": "run-" + row, "taskQueue": "q", "sentAtNs": 10, "ackAtNs": 20,
+           "source": "server-start-ack"} for row in WORKFLOW_ROWS]
+DIGESTS = [{"row": row, "workflowId": row, "runId": "run-" + row, "historyDigest": contract["temporal"]._digest([row])}
+           for row in WORKFLOW_ROWS]
+CONTROL_SCAN = {**SCAN, "manifestDigest": contract["temporal"]._digest(LOCK), "historyDigests": DIGESTS}
+TEMPORAL = {"version": 1, "runId": RUN, "candidateSha": SHA, "namespace": RUN, "manifestDigest": CONTROL_SCAN["manifestDigest"],
+            "rows": {**dict.fromkeys(TEMPORAL_ROWS, ROW),
+                     "BR-20": {**ROW, "verdict": "blocked", "code": "br20_temporal_api_limits_unproven"}},
+            "historyDigests": DIGESTS, "scan": SCAN, "scanCoverage": "all-ten-files", "verdict": "blocked"}
+
+
+def validate_receipt(value):
+    contract["validate_temporal"](value, RUN, SHA, LOCK, STARTS, CONTROL_SCAN)
+
+
+def with_row(row, **change):
+    return {**TEMPORAL["rows"], row: {**ROW, **change}}
 
 
 class Manifest(unittest.TestCase):
@@ -257,7 +283,28 @@ class Manifest(unittest.TestCase):
     def test_confirmation_f06_control_file_version_is_an_integer(self):
         for version in (True, 1.0):
             with self.subTest(version=version), self.assertRaises(Refused):
-                contract["validate_temporal"]({**TEMPORAL, "version": version}, RUN, SHA)
+                validate_receipt({**TEMPORAL, "version": version})
+
+    def test_f10_receipt_matches_control_scan_and_every_locked_row_workflow_and_ack(self):
+        with self.assertRaises(Refused) as caught:
+            contract["validate_temporal"](TEMPORAL, RUN, SHA)
+        self.assertEqual(caught.exception.code, "temporal_control_evidence_missing")
+        for change in ({"row": "BR-10"}, {"workflowId": "BR-10"}, {"runId": "run-other"},
+                       {"historyDigest": DIGESTS[1]["historyDigest"]}, {"historyDigest": "a" * 64}):
+            with self.subTest(change), self.assertRaises(Refused) as caught:
+                validate_receipt({**TEMPORAL, "historyDigests": [{**DIGESTS[0], **change}, *DIGESTS[1:]]})
+            self.assertEqual(caught.exception.code, "temporal_history")
+        extra = {**WORKFLOWS["BR-07"]["workflows"][0], "workflowId": "aux"}
+        lock = {**LOCK, "rows": {**LOCK["rows"], "BR-07": {"workflows": [*WORKFLOWS["BR-07"]["workflows"], extra]}}}
+        starts = [*STARTS, {**STARTS[0], "workflowId": "aux", "runId": "run-aux"}]
+        digest = contract["temporal"]._digest(lock)
+        with self.assertRaises(Refused) as caught:
+            contract["validate_temporal"]({**TEMPORAL, "manifestDigest": digest}, RUN, SHA, lock, starts,
+                                          {**CONTROL_SCAN, "manifestDigest": digest})
+        self.assertEqual(caught.exception.code, "temporal_scan")
+        with self.assertRaises(Refused) as caught:
+            validate_receipt({**TEMPORAL, "rows": dict.fromkeys(TEMPORAL_ROWS, ROW), "verdict": "pass"})
+        self.assertEqual(caught.exception.code, "br20_temporal_api_limits_unproven")
 
     def test_exactly_ten_names(self):
         names = list(contract["TEN_FILES"])
@@ -287,22 +334,41 @@ class Manifest(unittest.TestCase):
                 contract["validate_partition_probe"](value, RUN, SHA)
 
     def test_a3s1_f06_temporal_is_closed_field_by_field_and_the_verdict_follows_the_rows(self):
-        contract["validate_temporal"](TEMPORAL, RUN, SHA)
-        contract["validate_temporal"]({**TEMPORAL, "rows": {"BR-27": {**ROW, "verdict": "blocked", "code": "x"}},
-                                       "verdict": "blocked"}, RUN, SHA)
+        validate_receipt(TEMPORAL)
+        validate_receipt({**TEMPORAL, "rows": with_row("BR-27", verdict="blocked", code="x"), "verdict": "blocked"})
         for name, value in (
             ("pass with no rows", {**TEMPORAL, "rows": {}}),
             ("pass with no history", {**TEMPORAL, "historyDigests": []}),
             ("history not a digest", {**TEMPORAL, "historyDigests": ["nope"]}),
             ("partial coverage", {**TEMPORAL, "scanCoverage": "partial"}),
             ("other sha", {**TEMPORAL, "candidateSha": "b" * 40}),
-            ("row extra field", {**TEMPORAL, "rows": {"BR-27": {**ROW, "raw": "x"}}}),
-            ("row without participants", {**TEMPORAL, "rows": {"BR-27": {**ROW, "participants": []}}}),
-            ("row digest", {**TEMPORAL, "rows": {"BR-27": {**ROW, "auditDigest": "x"}}}),
-            ("pass over a failed row", {**TEMPORAL, "rows": {"BR-27": {**ROW, "verdict": "fail", "code": "x"}}}),
+            ("row extra field", {**TEMPORAL, "rows": with_row("BR-27", raw="x")}),
+            ("row without participants", {**TEMPORAL, "rows": with_row("BR-27", participants=[])}),
+            ("row digest", {**TEMPORAL, "rows": with_row("BR-27", auditDigest="x")}),
+            ("pass over a failed row", {**TEMPORAL, "rows": with_row("BR-27", verdict="fail", code="x")}),
+            # A3 S5: namespace, manifest and scan counters are part of the closed record.
+            ("other namespace", {**TEMPORAL, "namespace": OTHER}),
+            ("manifest missing", {key: value for key, value in TEMPORAL.items() if key != "manifestDigest"}),
+            ("manifest not a digest", {**TEMPORAL, "manifestDigest": "x"}),
+            ("scan missing", {key: value for key, value in TEMPORAL.items() if key != "scan"}),
+            ("scan extra counter", {**TEMPORAL, "scan": {**SCAN, "raw": 1}}),
+            ("history count short of the manifest", {**TEMPORAL, "scan": {**SCAN, "workflows": 6}}),
+            ("an extra history does not cover a missing row", {**TEMPORAL, "scan": {**SCAN, "workflows": 6, "histories": 6},
+                                                               "historyDigests": ["e" * 64] * 5}),
+            ("nine artifacts scanned", {**TEMPORAL, "scan": {**SCAN, "artifactsScanned": 9}}),
+            ("row outside the temporal rows", {**TEMPORAL, "rows": {**TEMPORAL["rows"], "BR-09": ROW}}),
+            ("finding beside a passing run", {**TEMPORAL, "scan": {**SCAN, "findings": 1}}),
+            # review-119 F-10: every temporal row is present; the scan covers the five workflow rows.
+            ("only BR-27 present", {**TEMPORAL, "rows": {"BR-27": ROW}}),
+            ("BR-20 absent", {**TEMPORAL, "rows": {row: ROW for row in TEMPORAL_ROWS if row != "BR-20"}}),
+            ("one workflow for five rows", {**TEMPORAL, "scan": {**SCAN, "workflows": 1, "histories": 1},
+                                            "historyDigests": ["e" * 64]}),
+            ("artifact finding beside a blocked BR-20", {**TEMPORAL, "scan": {**SCAN, "artifactFindings": 1},
+                                                         "rows": with_row("BR-20", verdict="blocked", code="x"),
+                                                         "verdict": "blocked"}),
         ):
             with self.subTest(name), self.assertRaises(Refused):
-                contract["validate_temporal"](value, RUN, SHA)
+                validate_receipt(value)
 
 
 def container(project, running=True, oom=False, cid="a1" * 32):

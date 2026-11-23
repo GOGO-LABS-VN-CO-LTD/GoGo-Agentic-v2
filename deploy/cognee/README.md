@@ -399,6 +399,68 @@ Trusted policy in `contract-policy.json` selects the evidence contract before di
   - `partition-probe.json` carries the `br18` section, which `validate_section` recomputes.
 - **Tests.** `a3s2_test.py` runs offline in `npm run check`, with one test for each refusal and verdict code. No assertion prints a token.
 
+### A3 S5 control (dormant, Refs #81)
+
+Nothing on the legacy path uses these files: `run-real.sh` and `brain-real.yml` do not reference them, policy stays `legacy`/`closed`, and `validate_v2` still refuses (`contract_v2_validator_not_merged`) until S8/S11 merge. No row records PASS before S11 on the real lane.
+
+- **Topology** (`a3-compose.json`, `a3-pins.json`, `a3_topology.py`; design §3.1, §6.1, Owner D-1/D-2).
+  - `a3-compose.json` is a JSON (valid Compose YAML) overlay for `compose.yml`: registry, Temporal 1.32.2, the glibc Node 22.22.2 suite, and two `admin`-profile jobs (`temporal-setup` for schema then namespace, `temporal-export` which exits 64 until the paged export producer lands in S6).
+  - Temporal and admin-tools refs must equal `src/temporal/topology.ts` byte for byte. Every image is digest-pinned with `pull_policy: never`. No ports, only the internal network, all capabilities dropped, no-new-privileges, swap equal to memory, `GOMEMLIMIT=400MiB` under the 512 MiB cap.
+  - Caps follow D-2: Cognee 2/6144, registry 0.5/512, Temporal 0.5/512, suite 0.75/896 and the TA S7 recorder reservation 0.25/128 total exactly 4 CPU / 8192 MiB. Admin jobs are 0.5/256 and fit inside the suite slot they borrow.
+  - The suite gets neither the bootstrap nor the Temporal credential. Credentials travel by environment, never argv: the schema job reads `SQL_PASSWORD`. S0 used `--pw`, and the pinned tool reading `SQL_PASSWORD` is still unobserved. The server config and dynamic config are bound as two read-only files, as in S0.
+  - The suite and Cognee share `brain-net` here. Design §7.1 needs the TA S7 recorder as the only path between them, so G0 must not measure this overlay as the final topology.
+  - `docker compose config` has not parsed the overlay (no Docker in this step).
+  - The suite image digest is the platform manifest S0 measured (`node:22.22.2-bookworm-slim@sha256:fafa2e47…d921`, glibc 2.36, linux/arm64). G0 re-pins and signs it.
+- **Registry bootstrap** (`registry_bootstrap.py`, design §3.1).
+  - Control creates the NOLOGIN group roles the migrations and `src/persistence` expect (`v2_owner`, `v2_policy`, `v2_provision`, `v2_runtime_admin`, `v2_recovery`, `v2_app`, as in `test/integration/pg-fixture.ts`). It also creates `temporal_service` and the three suite logins, each in exactly the groups it assumes with `SET LOCAL ROLE`: `v2_app_fixture` (v2_app), `v2_runtime_admin_fixture` (v2_app, v2_runtime_admin) and `v2_recovery_fixture` (v2_recovery).
+  - All roles are `NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`. The `registry` database is owned by bootstrap and both Temporal databases by `temporal_service`. PUBLIC is revoked, and `vector` is created in `public`. Migrations run as bootstrap with `SET ROLE v2_owner`, and control seeds with `SET ROLE v2_provision`.
+  - Per-run hex passwords reach psql only as `\set` variables on stdin, and the Temporal server only in its config file under control's scratch.
+  - `verify_isolation` reads control's catalog facts and live probes:
+    - Each suite login must be refused CONNECT to both Temporal databases, and DDL, CREATE ROLE, CREATE DATABASE, `SET ROLE v2_owner` and `SET ROLE temporal_service`.
+    - Following every membership chain, no suite login reaches bootstrap, `temporal_service`, `v2_owner`, `v2_policy` or `v2_provision`. Its direct memberships equal its allowlist.
+    - Only bootstrap and `temporal_service` own databases, PUBLIC holds no CONNECT on the Temporal databases, and `temporal_service` connects to both.
+    - An allowed probe is FAIL. A missing or errored probe is BLOCKED, so BR-20 stays BLOCKED (`br20_history_independence_unproven`).
+  - None of this has run against a real PostgreSQL yet.
+- **Offline bundle** (`bundle_verify.py`, design §6.1).
+  - The pin record must carry the bundle and lockfile SHA-256. Both are `null` today, so verification refuses (`bundle_pin_missing`) until G0 measures them.
+  - Bytes are verified before the tar is opened.
+  - The image facts control read (`ldd`, `node`, platform) must name glibc, v22.22.2 and linux/arm64.
+  - Tar members stay under `node_modules/` with no devices. A hard link may point only to a regular file already in the archive (esbuild hard-links its binary at install time). Symlinks are allowed only under `.bin/`, with in-bundle targets.
+  - A tar of this repository's own `node_modules` (macOS install, 415 packages, `COPYFILE_DISABLE=1`) passed against the real lockfile. That shows the lockfile rules on real data, not the linux/arm64 bundle.
+  - Packages must match the lockfile in both directions, with optional packages allowed to be absent.
+  - The aarch64-gnu core bridge must be an ELF64 AArch64 shared object (`ET_DYN`) that needs `libc.so.6` and nothing musl, at the pinned version.
+- **BR-20 manifest and scan** (`temporal_scan.py`, design §3.4).
+  - Manifest:
+    - The manifest is closed and locked before any start. BR-02/07/10/27/28 each own at least one workflow, and BR-20 scans exactly those rows.
+    - runIds come only from server start acks. Control records lock, then start sent, then ack, in that order. An ack after the lock alone is not enough.
+    - Each workflow declares its expected Activities by type, participant and attempt. Control indexes durable participant readback by acknowledged run ID and Activity ID. Each server schedule must have a Started event for that schedule and the same attempt as the readback. The complete multiset of (Activity type, participant, attempt) must match the lock.
+  - Reconciliation:
+    - Visibility and every history are paged with a token chain and reconciled both ways. Each run must close, and its terminal event must match visibility.
+    - Missing, extra or duplicate runs are invalid, as are a changed runId, an unlinked child or continue-as-new, or a page gap. An extra history never covers a missing row.
+  - Payloads and leak scan:
+    - Every Payload is decoded by its metadata encoding (`json/plain`, `json/protobuf`, `binary/plain`, `binary/null`), including nested payloads and failure details. Any other encoding, or an external payload, is invalid.
+    - Fields that carry a Payload in proto JSON are known: each element of `payloads`, each value of `fields`/`indexedFields`, and the individual Payloads at `encodedAttributes`, `userMetadata.summary` and `userMetadata.details`. A value there without `metadata.encoding` is invalid, never walked as plain JSON.
+    - Every string, and any strict-base64 string inside it, is scanned for the run's secrets, canaries and JWT-shaped values.
+    - Each history digest names its owning row, workflow ID and acknowledged run ID. Counts and finding kinds are redacted. Payload bytes stay in control scratch.
+  - The history shape is the proto JSON `historyToJSON` emits (`@temporalio/common` 1.25.0), and `test/contracts/brain-real-control.test.ts` feeds it through the scanner.
+  - `scan_artifacts` refuses any name list other than exactly the ten files, then scans them before publish. Coverage counts the files actually read.
+  - `temporal.json` now carries `namespace`, `manifestDigest` and the closed scan counters. A finding beside a non-failing BR-20 is refused. Every temporal row (BR-02/07/10/20/27/28) must be present, a row not yet run as `blocked`, and control validates every (row, workflow ID, run ID, history digest) against the pre-start manifest, start acknowledgements and independent server scan. Repeated, substituted or missing histories invalidate the receipt.
+- **Row validators** (`a3s5_rows.py`).
+  - BR-02, BR-07, BR-10, BR-20 and BR-27 apply the design's verdict logic to a closed observation schema.
+  - Control re-verifies the sealed C-OPS journal itself with `verify_journal`. A plan problem naming the row is FAIL, for example a dropped `stop`. A problem elsewhere is BLOCKED.
+  - Every fault window comes from the journal's own operation times: BR-02 `stop`/`start`, BR-10 `grant-fence` and `reader-fault`/`reader-restore`. The observation carries no free-standing outage numbers.
+  - For BR-02/10/27, control supplies the independently retained pre-start manifest digest and raw server histories indexed by the acknowledged run ID. A pickup must follow its workflow's start send on the control clock. Measured failures take precedence over missing proof.
+  - BR-02 and the BR-10 critic use one history for both reasoning Activities. The failure and completion must refer to the exact schedule and Started event. The inspect and reconcile IDs identify completions of `inspectTurn` and `recordRecovery` in that run. The subsequent reasoning Activity must complete for the same logical turn. A park requires an authorized redrive and zero new reasoning Activities before it.
+  - For a server retry, control must capture the first attempt's pending describe at the fault stage and join the Worker, turn and delivery to the recorder/audit. Attempt 2 must appear on the same Activity with a retryable previous failure in Started. Missing joins are BLOCKED. A proven retry stays BLOCKED with `oracle_change_required_server_retry` pending Owner disposition.
+  - BR-02 compares the durable Goal continuation for the recovery attempt with the scenario deadline locked by control, both on the control clock. Within each Activity Execution, server schedule and close timestamps are compared with its recorded Schedule-To-Close timeout and effective policy. S11 requires the production policy. The three confirmed ordering gaps stay BLOCKED when the old Worker stops too late, fault pickup falls outside the outage, or recovery pickup precedes provider readiness.
+  - BR-07 and BR-10 compare material by ref, revision, span and digest. For BR-10 the lock binds the entire expected role map, dataset, snapshot, granted passage and frozen refs. In each fault/fence window the granted control role must search and reach both model input and citation readback before release. The critic fault joins pickup, counted search, protected read and durable notice to the same invocation. The read and notice must both fall between the effective fault and restore operations.
+  - BR-20 attributes an allowed forbidden RPC to the suite only with the suite identity. An otherwise clean row stays BLOCKED with `br20_temporal_api_limits_unproven` pending the Owner's enforcement decision and real Worker-path evidence. A measured privilege or leak remains FAIL.
+  - BR-27 joins each of the seven authorization decisions to its durable audit, manifest, acknowledged run, server schedule, Started, and participant/attempt readback. The seven distinct invocations retain their D-4 order.
+  - These control inputs are synthetic in S5 tests. S6 must supply the live recorder, pending describe and audit readback. S11 owns real acceptance.
+  - A pass outside `real` is reported BLOCKED `not_real_environment`.
+- **C-OPS.** `SCHEDULE` declares the two BR-10 operations (`grant-fence`, then `reader-fault`/`reader-restore`). Like BR-02 `stop`/`start`, they stay refused (`operation_dormant`).
+- **Tests.** `a3s5_test.py` runs offline in `npm run check`. Mutation runs are logged in `dev/handoffs/agentic-v2/a3-s5-mutants.log` in the workspace.
+
 ## Gate 0 · Refs #9
 
 ### Cửa sổ đo do Owner duyệt

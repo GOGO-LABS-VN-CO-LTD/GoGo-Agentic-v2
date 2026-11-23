@@ -137,10 +137,10 @@ void test('GOGO-82 build VM keeps disk backend and virtio device properties sepa
   assert.match(source('provision.sh'), /^out=\/dev\/disk\/by-id\/virtio-gogo-out$/m);
 });
 
-void test('GOGO-82 build VM reports timeout separately from other QEMU failures', () => {
+void test('GOGO-82 build VM reports timeout separately from other invocation failures', () => {
   const builder = source('build.sh');
   assert.match(builder, /if \(\( qemu_exit == 124 \)\); then\n\s+fail "build VM timed out after \$\{vm_timeout\}s \(exit 124\)"/);
-  assert.match(builder, /elif \(\( qemu_exit != 0 \)\); then\n\s+fail "QEMU exited with \$qemu_exit"/);
+  assert.match(builder, /elif \(\( qemu_exit != 0 \)\); then\n\s+fail "build VM invocation failed \(exit \$qemu_exit\)"/);
   assert.doesNotMatch(builder, /124 = timeout/);
 });
 

@@ -195,7 +195,7 @@ cp "$work/serial.log" "$evidence/build-serial.log"
 if (( qemu_exit == 124 )); then
   fail "build VM timed out after ${vm_timeout}s (exit 124)"
 elif (( qemu_exit != 0 )); then
-  fail "QEMU exited with $qemu_exit"
+  fail "build VM invocation failed (exit $qemu_exit)"
 fi
 tar -xf "$work/out.raw" -C "$work/vmout" --no-same-owner --no-same-permissions
 for file in status provision.log versions.txt images-verified.txt; do

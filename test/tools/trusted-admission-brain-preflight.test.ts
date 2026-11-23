@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { resolve } from 'node:path';
-import { test, type TestContext } from 'node:test';
+import { dirname, resolve } from 'node:path';
+import { after, test, type TestContext } from 'node:test';
 import {
   authorizationReceiptSchema, authorizeBrain, harnessAt, preflightReceipt,
 } from '../../tools/trusted-admission/brain-preflight.ts';
@@ -119,8 +119,32 @@ void test('F-01 checkedAt is captured once at the decision after asynchronous pr
 const root = resolve(import.meta.dirname, '../..');
 const cli = 'tools/trusted-admission/brain-preflight.ts';
 const preload = new URL('../fixtures/trusted-admission/brain-preflight-cli.ts', import.meta.url);
-const revision = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
-const gitDirectory = execFileSync('git', ['rev-parse', '--absolute-git-dir'], { cwd: root, encoding: 'utf8' }).trim();
+// The CLI and harnessAt read committed harness trees with the control-plane git(), whose env is stripped. Run them
+// on a Git fixture created and owned by the UID running the test, never on the checkout under test, which the
+// admission guest keeps root-owned so that Git rightly refuses it (GOGO-82, run 45258700352; same pattern as the
+// gitFixture of trusted-admission-workflow.test.ts). The fixture commits the tracked protected harness files.
+const fixtureRoot = mkdtempSync(resolve(tmpdir(), 'admission-git-fixture-'));
+after(() => rmSync(fixtureRoot, { recursive: true, force: true }));
+const fixtureRepo = resolve(fixtureRoot, 'repo');
+function harnessFixture() {
+  const env = { ...process.env, GIT_AUTHOR_DATE: '2026-11-22T00:00:00Z', GIT_COMMITTER_DATE: '2026-11-22T00:00:00Z' };
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: fixtureRepo, env, encoding: 'utf8' }).trim();
+  mkdirSync(fixtureRepo);
+  git('init', '--quiet', '--initial-branch=develop');
+  git('config', 'user.name', 'Admission fixture');
+  git('config', 'user.email', 'fixture@example.invalid');
+  const tracked = execFileSync('git', ['ls-files', '-z', '--', 'test/brain-real', 'deploy/cognee'], { cwd: root, encoding: 'utf8' });
+  for (const path of tracked.split('\0').filter(Boolean)) {
+    mkdirSync(dirname(resolve(fixtureRepo, path)), { recursive: true });
+    copyFileSync(resolve(root, path), resolve(fixtureRepo, path));
+    chmodSync(resolve(fixtureRepo, path), statSync(resolve(root, path)).mode & 0o777);
+  }
+  git('add', '--all');
+  git('commit', '--quiet', '-m', 'protected harness');
+  return git('rev-parse', 'HEAD');
+}
+const revision = harnessFixture();
+const gitDirectory = resolve(fixtureRepo, '.git');
 const tipEvaluation: Evaluation = { ...evaluation, candidateSha: revision, baseSha: revision,
   mergeBaseSha: revision, policySha: revision, proposedDigest: evaluation.policyDigest, policyChanged: false };
 
@@ -131,7 +155,7 @@ function cliFixture(t: TestContext, inspected: Evaluation, entry?: Approval) {
   mkdirSync(resolve(control, 'tools/trusted-admission'), { recursive: true });
   symlinkSync(gitDirectory, resolve(control, '.git'));
   symlinkSync(resolve(root, cli), resolve(control, cli));
-  symlinkSync(root, resolve(directory, 'candidate'));
+  symlinkSync(fixtureRepo, resolve(directory, 'candidate'));
   writeFileSync(resolve(control, approvalPolicyPath), JSON.stringify(policy));
   const runs: CheckRun[] = entry ? [{
     id: 1, name: ledgerName('develop'), head_sha: inspected.candidateSha, app: { id: policy.appId },
@@ -237,7 +261,7 @@ void test('F-03 develop no-PR approval binds candidate, fetched ref and control 
 });
 
 void test('R03-SEC-01 committed harness identity binds both trees and exact matrix bytes', () => {
-  const observed = harnessAt(root, revision);
+  const observed = harnessAt(fixtureRepo, revision);
   const expected = createHash('sha256').update(readFileSync(resolve(root, 'test/brain-real/matrix.test.ts'))).digest('hex');
   assert.equal(observed.digest, expected);
   assert.match(observed.tree, /^[0-9a-f]{40}:[0-9a-f]{40}$/);

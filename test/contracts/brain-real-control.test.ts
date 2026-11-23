@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
+import { parse } from 'yaml';
 
 const workflow = readFileSync(new URL('../../.github/workflows/brain-real.yml', import.meta.url), 'utf8');
 const deploy = new URL('../../deploy/cognee/', import.meta.url);
@@ -384,9 +385,12 @@ void test('F-05 evaluates the exact Compose if expression instead of matching in
 });
 
 void test('S-01 every third-party action in brain-real is pinned to a full commit SHA', () => {
-  const unpinned = [...workflow.matchAll(/^\s*- uses:\s*([^\s]+)$/gm)]
-    .map(match => match[1]).filter(use => !/@[0-9a-f]{40}$/.test(use ?? ''));
-  assert.deepEqual(unpinned, []);
+  const { jobs } = parse(workflow) as { jobs: Record<string, { steps: { uses?: string }[] }> };
+  for (const [name, job] of Object.entries(jobs)) {
+    for (const step of job.steps) {
+      if ('uses' in step) assert.match(step.uses, /@[0-9a-f]{40}$/, name + ': ' + step.uses);
+    }
+  }
 });
 
 void test('F-04 pre-main failures retain a schema-valid denied authorization receipt', t => {

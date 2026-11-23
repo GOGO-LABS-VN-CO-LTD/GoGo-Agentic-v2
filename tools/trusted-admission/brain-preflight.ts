@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { z } from 'zod';
 import { RestChecks } from './app.ts';
@@ -142,7 +142,14 @@ export async function preflightReceipt(
 
 function writeReceipt(directory: string, receipt: AuthorizationReceipt) {
   mkdirSync(directory, { recursive: true });
-  writeFileSync(resolve(directory, 'manifest.json'), JSON.stringify(authorizationReceiptSchema.parse(receipt)), { flag: 'wx' });
+  const staging = mkdtempSync(resolve(directory, '.receipt-'));
+  try {
+    const staged = resolve(staging, 'manifest.json');
+    writeFileSync(staged, JSON.stringify(authorizationReceiptSchema.parse(receipt)), { flag: 'wx' });
+    renameSync(staged, resolve(directory, 'manifest.json'));
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
   const output = z.string().min(1).parse(process.env.GITHUB_OUTPUT);
   const values = {
     authorization: receipt.authorization,

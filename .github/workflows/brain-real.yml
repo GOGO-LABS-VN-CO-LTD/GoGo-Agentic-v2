@@ -117,15 +117,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BRAIN_REAL_CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
-        run: |
-          set +e
-          node tools/trusted-admission/brain-preflight.ts ../candidate ../brain-authorization-live
-          status=$?
-          set -e
-          if [[ -f ../brain-authorization-live/manifest.json ]]; then
-            mv -f ../brain-authorization-live/manifest.json ../brain-authorization/manifest.json
-          fi
-          exit "$status"
+        run: node tools/trusted-admission/brain-preflight.ts ../candidate ../brain-authorization
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always() && steps.candidate.outputs.operation == 'real'
         with:

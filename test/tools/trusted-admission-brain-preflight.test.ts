@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import {
-  authorizeBrain, candidateEvaluation, harnessAt, preflightReceipt,
+  authorizationReceiptSchema, authorizeBrain, harnessAt, preflightReceipt,
 } from '../../tools/trusted-admission/brain-preflight.ts';
 import { hash } from '../../tools/trusted-admission/contract.ts';
 import { targetEvaluation } from '../../tools/trusted-admission/control.ts';
 import type { Evaluation } from '../../tools/trusted-admission/contract.ts';
+import { parse } from 'yaml';
 import type { GitHub } from '../../tools/trusted-admission/github.ts';
-import type { Approval, ApprovalPolicy, Entry, Subject } from '../../tools/trusted-admission/ledger.ts';
+import { approvalExternalId, approvalPolicyPath, ledgerName } from '../../tools/trusted-admission/ledger.ts';
+import type { Approval, ApprovalPolicy, CheckRun, Entry, Subject } from '../../tools/trusted-admission/ledger.ts';
 
 const candidate = 'c'.repeat(40);
 const policySha = 'a'.repeat(40);
@@ -91,66 +94,127 @@ void test('R03-SEC-01 changed harness needs a proposed digest distinct from prot
 });
 
 void test('F-01 checkedAt is captured once at the decision after asynchronous preflight work', async () => {
-  const decision = new Date('2026-11-23T00:00:00.000Z');
+  const decision = new Date(approval().expiresAt);
+  let clock = new Date(decision.getTime() - 1);
+  let harnessReads = 0;
+  let clockReads = 0;
+  const readHarness = () => {
+    if (++harnessReads === 2) clock = decision;
+    return harness('a');
+  };
   const result = await preflightReceipt(subject.repositoryId, candidate, policy, subject, {
     inspect: () => Promise.resolve({ evaluation, pullRequest: 117 }),
     entries: () => Promise.resolve([approval()]),
-    candidateHarness: () => harness('a'),
-    developHarness: () => harness('a'),
-    now: () => decision,
+    candidateHarness: readHarness,
+    developHarness: readHarness,
+    now: () => { clockReads++; return clock; },
   });
   assert.equal(result.error, null);
-  assert.equal(result.receipt.checkedAt, decision.toISOString());
+  assert.equal(clockReads, 1);
   assert.deepEqual({ authorization: result.receipt.authorization, reason: result.receipt.reason },
     { authorization: 'denied', reason: 'approval expired' });
+  assert.equal(result.receipt.checkedAt, decision.toISOString());
 });
 
-void test('S-04 candidate is not tip and has no open PR writes preflight unavailable', async () => {
-  const gh = {
-    context: { id: subject.repositoryId },
-    json: (path: string) => {
-      if (path === '') return Promise.resolve({ id: subject.repositoryId, default_branch: 'develop' });
-      if (path === 'branches/develop') return Promise.resolve({ protected: true, commit: { sha: policySha } });
-      if (path === `commits/${candidate}/pulls?per_page=100`) return Promise.resolve([]);
-      return Promise.reject(new Error(`Unexpected GitHub path: ${path}`));
-    },
-  } as unknown as GitHub;
-  const inspect = () => candidateEvaluation(gh, candidate, policySha);
-  await assert.rejects(inspect(), /develop tip or the head of exactly one open develop PR/);
-  const result = await preflightReceipt(subject.repositoryId, candidate, policy, subject, {
-    inspect,
-    entries: () => Promise.resolve([]), candidateHarness: () => harness('a'), developHarness: () => harness('a'),
-    now: () => t0,
+const root = resolve(import.meta.dirname, '../..');
+const cli = 'tools/trusted-admission/brain-preflight.ts';
+const preload = new URL('../fixtures/trusted-admission/brain-preflight-cli.ts', import.meta.url);
+const revision = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+const gitDirectory = execFileSync('git', ['rev-parse', '--absolute-git-dir'], { cwd: root, encoding: 'utf8' }).trim();
+const tipEvaluation: Evaluation = { ...evaluation, candidateSha: revision, baseSha: revision,
+  mergeBaseSha: revision, policySha: revision, proposedDigest: evaluation.policyDigest, policyChanged: false };
+
+function cliFixture(t: TestContext, inspected: Evaluation, entry?: Approval) {
+  const directory = mkdtempSync(resolve(tmpdir(), 'brain-preflight-cli-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const control = resolve(directory, 'control');
+  mkdirSync(resolve(control, 'tools/trusted-admission'), { recursive: true });
+  symlinkSync(gitDirectory, resolve(control, '.git'));
+  symlinkSync(resolve(root, cli), resolve(control, cli));
+  symlinkSync(root, resolve(directory, 'candidate'));
+  writeFileSync(resolve(control, approvalPolicyPath), JSON.stringify(policy));
+  const runs: CheckRun[] = entry ? [{
+    id: 1, name: ledgerName('develop'), head_sha: inspected.candidateSha, app: { id: policy.appId },
+    url: 'https://api.github.com/repos/example/repository/check-runs/1', status: 'completed', conclusion: 'success',
+    external_id: approvalExternalId(entry.approvalId), output: { title: null, summary: JSON.stringify(entry) },
+  }] : [];
+  const output = resolve(directory, 'output');
+  const env = {
+    ...process.env, NODE_OPTIONS: '--import=' + preload.href,
+    GITHUB_REF: 'refs/heads/develop', GITHUB_WORKFLOW_SHA: revision,
+    GITHUB_WORKFLOW_REF: 'example/repository/.github/workflows/brain-real.yml@refs/heads/develop',
+    GITHUB_REPOSITORY: 'example/repository', GITHUB_REPOSITORY_ID: String(subject.repositoryId),
+    GITHUB_API_URL: 'https://api.github.com',
+    GITHUB_EVENT_NAME: inspected.candidateSha === revision ? 'schedule' : 'workflow_dispatch',
+    GH_TOKEN: 'offline', GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: resolve(directory, 'summary'),
+    BRAIN_REAL_CANDIDATE_SHA: inspected.candidateSha,
+    BRAIN_TEST_INPUT: JSON.stringify({ evaluation: inspected, runs, now: t0.getTime() }),
+  };
+  return { directory, control, env, output };
+}
+
+const tipApproval = approval({ candidateSha: revision, reviewedSha: revision, policySha: revision,
+  proposedDigest: tipEvaluation.proposedDigest });
+const deniedCases = [
+  { name: 'no open PR', inspected: { ...tipEvaluation, candidateSha: candidate }, entry: undefined,
+    exitCode: 1, reason: 'preflight unavailable' },
+  { name: 'cron without approval', inspected: tipEvaluation, entry: undefined,
+    exitCode: 0, reason: 'no Owner approval' },
+  { name: 'wrong kind', inspected: tipEvaluation, entry: { ...tipApproval, kind: 'ci-policy' },
+    exitCode: 0, reason: 'no Owner approval' },
+  { name: 'wrong proposed digest', inspected: tipEvaluation, entry: { ...tipApproval, proposedDigest: hash('different proposal') },
+    exitCode: 0, reason: 'proposed policy differs' },
+] as const;
+
+for (const { name, inspected, entry, exitCode, reason } of deniedCases) {
+  void test('S-04 CLI writes a denied manifest and returns the expected exit status for ' + name, t => {
+    const { directory, control, env, output } = cliFixture(t, inspected, entry);
+    const args = ['--experimental-test-module-mocks', cli, '../candidate', directory];
+    const result = spawnSync(process.execPath, args, { cwd: control, env, encoding: 'utf8' });
+    assert.equal(result.status, exitCode, result.stderr);
+    if (exitCode === 1) assert.match(result.stderr, /develop tip or the head of exactly one open develop PR/);
+    const receipt = authorizationReceiptSchema.parse(JSON.parse(readFileSync(resolve(directory, 'manifest.json'), 'utf8')));
+    assert.equal(receipt.authorization, 'denied');
+    assert.equal(receipt.reason, reason);
+    assert.equal(receipt.candidateSha, inspected.candidateSha);
+    assert.equal(receipt.repositoryId, subject.repositoryId);
+    assert.equal(receipt.pullRequest, null);
+    assert.equal(receipt.approval, null);
+    assert.deepEqual(receipt.evaluation, exitCode === 1 ? null : inspected);
+    assert.match(readFileSync(output, 'utf8'), /^authorization=denied$/m);
   });
-  assert.match(String(result.error), /develop tip or the head of exactly one open develop PR/);
-  assert.deepEqual({ authorization: result.receipt.authorization, reason: result.receipt.reason,
-    pullRequest: result.receipt.pullRequest, evaluation: result.receipt.evaluation },
-  { authorization: 'denied', reason: 'preflight unavailable', pullRequest: null, evaluation: null });
-});
+}
 
-void test('S-04 cron without approval writes a denial receipt and remains an available decision', async () => {
-  const result = await preflightReceipt(subject.repositoryId, candidate, policy, subject, {
-    inspect: () => Promise.resolve({ evaluation, pullRequest: null }),
-    entries: () => Promise.resolve([]), candidateHarness: () => harness('a'), developHarness: () => harness('a'),
-    now: () => t0,
+void test('P2 a partial live write preserves the staged workflow denial byte for byte', t => {
+  const { directory, control, env, output } = cliFixture(t, { ...tipEvaluation, candidateSha: candidate });
+  const workflow = parse(readFileSync(resolve(root, '.github/workflows/brain-real.yml'), 'utf8')) as {
+    jobs: { preflight: { steps: { id?: string; run?: string }[] } };
+  };
+  const step = (id: string) => {
+    const script = workflow.jobs.preflight.steps.find(step => step.id === id)?.run;
+    assert.ok(script, id);
+    return script;
+  };
+  const run = (id: string, cwd: string, fault = false) => spawnSync('bash', ['-eu', '-o', 'pipefail', '-c', step(id)], {
+    cwd, encoding: 'utf8', env: { ...env, CANDIDATE_SHA: candidate, REPOSITORY_ID: '819', BRAIN_TEST_PARTIAL_WRITE: fault ? '1' : '0' },
   });
-  assert.equal(result.error, null);
-  assert.deepEqual({ authorization: result.receipt.authorization, reason: result.receipt.reason },
-    { authorization: 'denied', reason: 'no Owner approval' });
-});
+  const staged = run('authorization-fallback', directory);
+  assert.equal(staged.status, 0, staged.stderr);
+  const manifest = resolve(directory, 'brain-authorization/manifest.json');
+  const before = readFileSync(manifest, 'utf8');
+  assert.equal(authorizationReceiptSchema.parse(JSON.parse(before)).authorization, 'denied');
+  const live = run('authorization', control, true);
+  assert.equal(live.status, 1, live.stderr);
+  assert.match(live.stderr, /injected ENOSPC after 16 receipt bytes/);
+  assert.equal(readFileSync(manifest, 'utf8'), before);
 
-void test('S-04 ci-policy approval does not authorize brain-real', () => {
-  const result = authorizeBrain(evaluation, [approval({ kind: 'ci-policy' })], policy, subject,
-    harness('a'), harness('a'), t0);
-  assert.deepEqual({ authorization: result.authorization, reason: result.reason },
-    { authorization: 'denied', reason: 'no Owner approval' });
-});
-
-void test('S-04 proposed digest mismatch is denied', () => {
-  const moved = { ...evaluation, proposedDigest: hash('different proposal') };
-  const result = authorizeBrain(moved, [approval()], policy, subject, harness('a'), harness('a'), t0);
-  assert.deepEqual({ authorization: result.authorization, reason: result.reason },
-    { authorization: 'denied', reason: 'proposed policy differs' });
+  const retry = run('authorization', control);
+  assert.equal(retry.status, 1, retry.stderr);
+  assert.match(retry.stderr, /develop tip or the head of exactly one open develop PR/);
+  const published = authorizationReceiptSchema.parse(JSON.parse(readFileSync(manifest, 'utf8')));
+  assert.equal(published.checkedAt, t0.toISOString(), 'the complete live denial replaced the fallback');
+  assert.equal(published.reason, 'preflight unavailable');
+  assert.match(readFileSync(output, 'utf8'), /^authorization=denied$/m);
 });
 
 void test('F-03 develop no-PR approval binds candidate, fetched ref and control revision to one SHA', async () => {
@@ -173,8 +237,6 @@ void test('F-03 develop no-PR approval binds candidate, fetched ref and control 
 });
 
 void test('R03-SEC-01 committed harness identity binds both trees and exact matrix bytes', () => {
-  const root = resolve(import.meta.dirname, '../..');
-  const revision = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
   const observed = harnessAt(root, revision);
   const expected = createHash('sha256').update(readFileSync(resolve(root, 'test/brain-real/matrix.test.ts'))).digest('hex');
   assert.equal(observed.digest, expected);

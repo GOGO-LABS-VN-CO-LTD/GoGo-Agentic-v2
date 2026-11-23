@@ -288,6 +288,36 @@ for (const path of ['test/brain/activity-fixture.ts', 'test/brain/reasoning-harn
   });
 }
 
+// GOGO-82 T4: the image pin and everything that defines the image are policy, so any change needs Owner approval.
+for (const path of [
+  'tools/trusted-admission/guest-image.json',
+  'tools/trusted-admission/guest-image/inputs.lock.json',
+  'tools/trusted-admission/guest-image/build.sh',
+  'tools/trusted-admission/guest-image/provision.sh',
+  'tools/trusted-admission/guest-image/admission-supervisor.service',
+  'tools/trusted-admission/guest-image/99-admission-ttyS1.rules',
+  'tools/trusted-admission/guest-image/delegate.conf',
+  'tools/trusted-admission/guest-image/lock.ts',
+  '.github/workflows/guest-image-build.yml',
+]) {
+  void test(`GOGO-82 T4 binds ${path} to the policy digest`, t => {
+    const { dir, write, snapshot } = newRepo(t);
+    const content = readFileSync(join(root, path), 'utf8');
+    write(path, content);
+    const base = snapshot('Protected guest image');
+    write(path, path.endsWith('guest-image.json')
+      ? `${JSON.stringify({ url: 'https://images.example.test/admission-guest-20261122-0123456789ab.qcow2', sha256: 'c'.repeat(64) })}\n`
+      : `${content}\n`);
+    const candidate = snapshot('Changed guest image input', base);
+    const { evaluation, changedPaths, policyPaths } = inspect(dir, 'develop', base, candidate, base);
+    assert.deepEqual(changedPaths, [path]);
+    assert.deepEqual(policyPaths, [path]);
+    assert.equal(evaluation.policyChanged, true);
+    assert.notEqual(evaluation.proposedDigest, evaluation.policyDigest);
+    assert.throws(() => requireUnchangedPolicy(evaluation), /policy changed/);
+  });
+}
+
 void test('inspect CLI emits JSON for a local Git repository and exits nonzero on invalid input', t => {
   const { dir, snapshot } = newRepo(t);
   const base = snapshot('Protected base');

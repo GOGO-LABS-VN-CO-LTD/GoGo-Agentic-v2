@@ -125,7 +125,7 @@ export const downloadMaxTime = 300;
 // The process limit stays above curl's own limit so curl reports the timeout and exits first.
 export const downloadTimeout = (downloadMaxTime + 30) * 1000;
 
-const systemHost: GuestHost = {
+export const systemHost: GuestHost = {
   run: (tool, args, { cwd, timeout }) => execFileSync(tool, args, {
     cwd, env: { PATH: process.env.PATH, HOME: cwd }, timeout, stdio: ['ignore', 'pipe', 'pipe'],
   }),

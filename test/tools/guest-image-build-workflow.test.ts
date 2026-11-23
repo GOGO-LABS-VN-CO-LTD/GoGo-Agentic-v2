@@ -1,0 +1,397 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join, resolve } from 'node:path';
+import { test } from 'node:test';
+import type { TestContext } from 'node:test';
+import { createHash } from 'node:crypto';
+
+// GOGO-82 PR 3: the guest image build is a protected develop job; it never checks out or runs candidate code,
+// and the publish credentials reach exactly one step.
+const root = resolve(import.meta.dirname, '../..');
+const text = readFileSync(join(root, '.github/workflows/guest-image-build.yml'), 'utf8');
+const dir = join(root, 'tools/trusted-admission/guest-image');
+const source = (name: string) => readFileSync(join(dir, name), 'utf8');
+const scripts = ['build.sh', 'provision.sh', 'extra-lock.sh', 'publish.sh'];
+const jobs = text.split('\njobs:\n')[1] ?? '';
+const build = jobs.split('\n  build:\n')[1] ?? '';
+// Step blocks of the build job, keyed by name (or action for unnamed `uses:` steps).
+const steps = new Map(build.split(/\n(?= {6}- )/).slice(1).map(block => [
+  /^ {6}- (?:name: (.+)|uses: (\S+))/.exec(block)?.slice(1).find(Boolean) ?? '', block,
+]));
+const step = (name: string) => {
+  const block = steps.get(name);
+  assert.ok(block, `missing step ${name}`);
+  return block;
+};
+const upload = 'Upload qcow2 to the public bucket';
+
+void test('GOGO-82 guest image build is dispatch-only with one optional extra_lock_sha input', () => {
+  const triggers = text.split('\npermissions:\n')[0]?.split('\non:\n')[1] ?? '';
+  assert.deepEqual(triggers.match(/^ {2}[a-z_]+:/gm), ['  workflow_dispatch:']);
+  assert.deepEqual(triggers.match(/^ {6}[a-z_]+:$/gm), ['      extra_lock_sha:']);
+  assert.match(triggers, /\n {8}required: false\n {8}default: ''\n {8}type: string\n?$/);
+  assert.doesNotMatch(text, /^\s*(?:push|pull_request|pull_request_target|schedule|workflow_run|workflow_call|repository_dispatch):/m);
+});
+
+void test('GOGO-82 guest image build refuses every ref except develop', () => {
+  assert.deepEqual(jobs.match(/^ {2}[a-z-]+:$/gm), ['  refuse:', '  build:']);
+  assert.deepEqual(jobs.match(/^ {4}if: .*$/gm), [
+    "    if: github.ref != 'refs/heads/develop'",
+    "    if: github.ref == 'refs/heads/develop'",
+  ]);
+  assert.match(jobs.split('\n  build:\n')[0] ?? '', /\n {10}exit 1$/);
+});
+
+void test('GOGO-82 guest image build holds contents: read only', () => {
+  assert.match(text, /\npermissions:\n {2}contents: read\nconcurrency:/);
+  assert.equal((text.match(/permissions:/g) ?? []).length, 1);
+  assert.doesNotMatch(text, /:\s+write\b|secrets: inherit|actions\/cache|\bcache:/);
+});
+
+void test('GOGO-82 guest image build checks out only the protected workflow commit, never candidate code', () => {
+  assert.deepEqual(text.match(/^ +ref:.*$/gm), ['          ref: ${{ github.workflow_sha }}']);
+  assert.equal((text.match(/actions\/checkout@/g) ?? []).length, 1);
+  assert.match(step('actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683'), /\n {10}persist-credentials: false$/);
+  assert.doesNotMatch(text, /pull_request\.|refs\/pull|head_sha|head_ref|persist-credentials: true|git checkout|git worktree/);
+  for (const action of [...text.matchAll(/^\s+- uses: (\S+)$/gm)].map(match => match[1])) {
+    assert.match(action ?? '', /^actions\/(?:checkout|setup-node|upload-artifact)@[0-9a-f]{40}$/);
+  }
+  // The extra commit reaches only the blob reader, through env, and is never a ref or a checkout.
+  assert.deepEqual([...text.matchAll(/^.*inputs\.extra_lock_sha.*$/gm)].map(match => match[0].trim()), [
+    "if: inputs.extra_lock_sha != ''",
+    'EXTRA_LOCK_SHA: ${{ inputs.extra_lock_sha }}',
+  ]);
+  assert.match(step('Read extra lockfile blobs'), /run: bash tools\/trusted-admission\/guest-image\/extra-lock\.sh "\$EXTRA_LOCK_SHA" /);
+  const reader = source('extra-lock.sh');
+  assert.match(reader, /git init --quiet --bare /);
+  assert.match(reader, /fetch --quiet --no-tags --depth=1 /);
+  assert.deepEqual([...reader.matchAll(/git -C "\$git_dir" (\S+)/g)].map(match => match[1]), ['-c', 'cat-file', 'cat-file', 'show']);
+  assert.doesNotMatch(reader.split('\n').filter(line => !line.startsWith('#')).join('\n'), /checkout|worktree|npm |node |bash "\$/);
+});
+
+void test('GOGO-82 guest image build binds the publish environment to the build job and secrets to the upload step', () => {
+  assert.deepEqual(text.match(/^ +environment:.*$/gm), ['    environment: guest-image-publish']);
+  assert.match(build, /^ {4}environment: guest-image-publish$/m);
+  const block = step(upload);
+  assert.deepEqual([...text.matchAll(/\$\{\{ secrets\.([A-Z0-9_]+) \}\}/g)].map(match => match[1]),
+    ['R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_BUCKET', 'GUEST_IMAGE_BASE_URL']);
+  assert.equal((text.match(/secrets\./g) ?? []).length, 5);
+  assert.equal((block.match(/secrets\./g) ?? []).length, 5);
+  assert.match(block, /\n {8}run: bash tools\/trusted-admission\/guest-image\/publish\.sh "\$RUNNER_TEMP\/guest-image"$/);
+  // The only token use is the read-only blob fetch of the optional extra lockfile.
+  assert.equal((text.match(/github\.token/g) ?? []).length, 1);
+  assert.match(step('Read extra lockfile blobs'), /GH_TOKEN: \$\{\{ github\.token \}\}/);
+  // Expressions reach scripts only through env, never interpolated into a run line.
+  assert.doesNotMatch(text.split('\n').filter(line => /^\s+run:/.test(line)).join('\n'), /\$\{\{/);
+  assert.doesNotMatch(text.split(/\n {8}run: \|\n/).slice(1).map(body => body.split(/\n {6}-/)[0]).join('\n'), /\$\{\{/);
+});
+
+void test('GOGO-82 the qcow2 is uploaded only after self-acceptance and is never an Actions artifact', () => {
+  const order = [...steps.keys()];
+  const index = (name: string) => order.indexOf(name);
+  assert.ok(index('Enable KVM') < index('Build the guest image'));
+  assert.ok(index('Build the guest image') < index('Self-acceptance on develop HEAD'));
+  assert.ok(index('Self-acceptance on develop HEAD') < index(upload));
+  assert.doesNotMatch(step(upload), /if:/);
+  assert.doesNotMatch(step('Self-acceptance on develop HEAD'), /continue-on-error|if:/);
+  assert.match(step('Self-acceptance on develop HEAD'), /node tools\/trusted-admission\/guest-image\/accept\.ts "\$RUNNER_TEMP\/guest-image\/guest\.qcow2" "\$sha" \\\n {12}"\$GITHUB_WORKSPACE" "\$EXPECTED_HEAD"/);
+  const artifact = step('actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02');
+  assert.match(artifact, /\n {10}path: \$\{\{ runner\.temp \}\}\/guest-image\/evidence\/\n/);
+  assert.doesNotMatch(source('build.sh'), /\$evidence\/[^"]*\.qcow2/);
+  assert.match(source('build.sh'), /qemu-img convert -c -O qcow2 "\$work\/work\.qcow2" "\$out\/guest\.qcow2"/);
+});
+
+void test('GOGO-82 guest image build fits the job timeout with the guest boot cap of every roster slot', () => {
+  const gate = readFileSync(join(root, 'tools/trusted-admission/gate.ts'), 'utf8');
+  const slotMinutes = Number((/timeout: (\d+) \* 60_000/.exec(gate) ?? [])[1]);
+  const hostMinutes = Number((/export const hostTimeout = (\d+)_000;/.exec(gate) ?? [])[1]) / 60;
+  const roster = (JSON.parse(readFileSync(join(root, 'tools/trusted-admission/policy.json'), 'utf8')) as { roster: unknown[] }).roster;
+  const timeout = Number((/\n {4}timeout-minutes: (\d+)\n {4}env:/.exec(build) ?? [])[1]);
+  const vm = Number((/\n {6}BUILD_VM_TIMEOUT_MINUTES: '(\d+)'\n/.exec(build) ?? [])[1]);
+  for (const value of [slotMinutes, hostMinutes, timeout, vm]) assert.ok(value > 0);
+  // Setup 5, inputs 15, image SBOMs 15, convert 10, grype 10, upload 15; per slot: guest cap + 3 host tool calls.
+  const budget = 5 + 15 + 15 + vm + 10 + 10 + roster.length * (slotMinutes + hostMinutes) + 15;
+  assert.ok(budget <= timeout, `budget ${budget}, timeout ${timeout}`);
+  assert.ok(timeout <= 360, 'GitHub-hosted jobs stop at 6 hours');
+  assert.match(source('build.sh'), /vm_timeout=\$\(\( \$\{BUILD_VM_TIMEOUT_MINUTES:-50\} \* 60 \)\)/);
+  assert.match(source('build.sh'), /timeout --kill-after=30 "\$vm_timeout" qemu-system-x86_64 /);
+});
+
+void test('GOGO-82 guest image scripts parse and pass shellcheck', t => {
+  for (const name of scripts) {
+    const result = spawnSync('bash', ['-n', join(dir, name)], { encoding: 'utf8' });
+    assert.equal(result.status, 0, `${name}: ${result.stderr}`);
+    assert.match(source(name), /^#!\/usr\/bin\/env bash\n(?:#.*\n)*set -euo pipefail\n/);
+  }
+  const probe = spawnSync('shellcheck', ['--version'], { encoding: 'utf8' });
+  if (probe.error) {
+    t.diagnostic('shellcheck is not installed on this host');
+    return;
+  }
+  const result = spawnSync('shellcheck', ['-x', ...scripts.map(name => join(dir, name))], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stdout);
+});
+
+void test('GOGO-82 build verifies every input by sha256 and pinned signer before use', () => {
+  const builder = source('build.sh');
+  assert.match(builder, /awk -v want="\$want" '\$2 == "VALIDSIG" && \(\$3 == want \|\| \$NF == want\)/);
+  assert.match(builder, /grep -c '\^\\\[GNUPG:\\\] VALIDSIG '/);
+  for (const line of [
+    'verify_sig "$keyring" "$dl/SHA256SUMS.gpg" "$dl/SHA256SUMS" "$(lock .ubuntu.signerFingerprint)"',
+    'verify_sig "$dl/node-pubring.kbx" "$dl/SHASUMS256.txt.sig" "$dl/SHASUMS256.txt" "${node_signers[@]}"',
+    'verify_sig "$dl/docker.gpg" "$dl/docker-InRelease" \'\' "$(lock .docker.keyFingerprint)"',
+  ]) assert.ok(builder.includes(`\n${line}\n`), line);
+  // Every download is hashed against the lock or the signed index, or is a signature checked by gpgv.
+  const fetched = [...builder.matchAll(/^\s*fetch .* "(\$[^"]+)"(?: \d+)?$/gm)].map(match => match[1]);
+  assert.equal(fetched.length, 12);
+  for (const file of fetched) {
+    assert.ok(file && (builder.includes(`check_sha "${file}"`) || new RegExp(`verify_sig "[^"]+" "${file.replace(/[$/.]/g, '\\$&')}"`).test(builder)),
+      `unverified download ${file}`);
+  }
+  assert.match(builder, /check_sha "\$keyring" "\$\(lock \.ubuntu\.keyring\.sha256\)"/);
+  // GIB-F-06: the Packages hash comes from gpgv's verified output, never from the raw InRelease bytes.
+  assert.match(builder, /args\+=\(--output "\$sig\.verified" "\$sig"\)/);
+  assert.match(builder, /inside && \$3 == path \{ print \$1 \}' "\$dl\/docker-InRelease\.verified"\)/);
+  assert.equal((builder.match(/"\$dl\/docker-InRelease"/g) ?? []).length, 2);
+  // GIB-F-04: the extra lockfile's commit is evidence.
+  assert.match(source('extra-lock.sh'), /printf '%s\\n' "\$sha" > "\$dest\/commit"/);
+  assert.match(builder, /extra_lock_sha=\$\(cat "\$extra\/commit"\)\n  \[\[ \$extra_lock_sha =~ \^\[0-9a-f\]\{40\}\$ \]\] \|\| fail/);
+  assert.match(builder, /extraLockSha: \(if \$extraLockSha == "" then null else \$extraLockSha end\)/);
+  assert.match(builder, /jq -er '\.images\[\] \| "\\\(\.ref\) \\\(\.amd64\)"' "\$lockfile" > "\$payload\/images\.txt"/);
+  assert.match(builder, /for file in status provision\.log versions\.txt images-verified\.txt; do/);
+  assert.match(builder, /node "\$here\/lock\.ts" prepare "\$repo" "\$lockfile" /);
+  // The build VM gets the docker .debs on the payload disk and never talks to download.docker.com.
+  assert.doesNotMatch(source('provision.sh'), /download\.docker\.com|curl |wget /);
+  assert.match(builder, /-nic user,model=virtio-net-pci/);
+  assert.match(builder, /jq -e '\.format == "qcow2" and \(\."backing-filename" \| not\) and \(\."format-specific"\.data\."data-file" \| not\)'/);
+  assert.match(builder, /\(\( bytes <= max_bytes \)\)/);
+  assert.match(builder, /^max_bytes=4294967296$/m);
+});
+
+void test('GOGO-82 provisioning follows design step 2: admission uid 1000, rootless docker, offline caches, wiped ids', () => {
+  const p = source('provision.sh');
+  for (const pattern of [
+    /if getent passwd "\$uid" >\/dev\/null \|\| getent passwd ubuntu >\/dev\/null; then .*exit 1; fi/,
+    /useradd --uid "\$uid" --user-group --create-home --shell \/bin\/bash "\$user"/,
+    /test "\$\(id -nG "\$user"\)" = "\$user"/,
+    /loginctl enable-linger "\$user"/,
+    /install -D -m 0644 "\$payload\/delegate\.conf" \/etc\/systemd\/system\/user@\.service\.d\/delegate\.conf/,
+    /as_user dockerd-rootless-setuptool\.sh install/,
+    /\[\[ \$info == 2\\\|systemd\\\|\*rootless\* \]\]/,
+    /for controller in cpu cpuset io memory pids; do/,
+    /systemctl disable --now docker\.service docker\.socket containerd\.service/,
+    /as_user docker pull --quiet --platform linux\/amd64 "\$ref"/,
+    /grep -Fx "\$repo@\$\{ref##\*@\}" >\/dev\/null/,
+    /while read -r ref amd64; do/,
+    /echo "\$ref linux\/amd64 \$amd64" >> "\$stage\/images-verified\.txt"/,
+    /done < "\$payload\/images\.txt"/,
+    // GIB-F-03: npm may write only its cache in the admission home.
+    /find "\/home\/\$user" -mindepth 1 -path "\/home\/\$user\/\.npm" -prune -o -print/,
+    /home_paths > \/run\/home-before\.txt\nfor dir in "\$payload"\/npm\/\*\/; do/,
+    /done\nhome_paths > \/run\/home-after\.txt\nif ! diff \/run\/home-before\.txt \/run\/home-after\.txt; then .*exit 1; fi/,
+    /as_user npm ci --ignore-scripts --no-audit --no-fund --registry="\$registry"/,
+    /as_user npm ci --offline --ignore-scripts --no-audit --no-fund/,
+    /rm -rf "\$work\/node_modules"/,
+    /"\$\{apt\[@\]\}" purge --auto-remove "\$\{APT_REMOVE\[@\]\}"/,
+    /\(cd "\$payload\/debs" && sha256sum --strict -c debs\.sha256\)/,
+    /install -m 0644 "\$payload\/admission-supervisor\.service" \/etc\/systemd\/system\/admission-supervisor\.service/,
+    /install -m 0644 "\$payload\/99-admission-ttyS1\.rules" \/etc\/udev\/rules\.d\/99-admission-ttyS1\.rules/,
+    /systemctl enable admission-supervisor\.service/,
+    /touch \/etc\/cloud\/cloud-init\.disabled/,
+    /truncate -s 0 \/etc\/machine-id/,
+    /rm -f \/var\/lib\/dbus\/machine-id \/var\/lib\/systemd\/random-seed \/etc\/ssh\/ssh_host_\*/,
+    /rm -rf \/var\/lib\/apt\/lists\/\*/,
+    /-o "spdx-json=\$stage\/rootfs\.spdx\.json"/,
+    /echo ok > "\$stage\/status"\n$/,
+  ]) assert.match(p, pattern);
+  assert.doesNotMatch(p, /usermod -aG|adduser .* (?:sudo|dialout|tty|docker)|NOPASSWD|docker load/);
+  assert.doesNotMatch(p, /^\s*find "\/home\/\$user".*\.local\/share\/docker/m);
+  const lock = JSON.parse(source('inputs.lock.json')) as { apt: { remove: string[] } };
+  assert.deepEqual(lock.apt.remove, ['openssh-server', 'snapd']);
+  assert.match(source('build.sh'), /^users: \[\]$/m);
+});
+
+// Run the provisioning loop with real descriptor bytes, tar and evidence files. Only the Docker transport is substituted.
+void test('GIB-F-08 image evidence requires the manifest descriptor from the pinned linux/amd64 index', async t => {
+  const work = mkdtempSync(join(tmpdir(), 'guest-image-index-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const blobs = join(work, 'blobs/sha256');
+  mkdirSync(blobs, { recursive: true });
+  const digest = (bytes: string) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+  const blob = (mediaType: string, bytes: string) => {
+    const id = digest(bytes);
+    writeFileSync(join(blobs, id.slice(7)), bytes);
+    return { mediaType, digest: id, size: Buffer.byteLength(bytes) };
+  };
+  const config = blob('application/vnd.oci.image.config.v1+json', '{"architecture":"amd64","os":"linux"}');
+  const layer = blob('application/vnd.oci.image.layer.v1.tar', 'fixture layer');
+  const mediaType = 'application/vnd.oci.image.manifest.v1+json';
+  const manifest = blob(mediaType, JSON.stringify({ schemaVersion: 2, mediaType, config, layers: [layer] }));
+  const dockerType = 'application/vnd.docker.distribution.manifest.v2+json';
+  const dockerManifest = blob(dockerType, JSON.stringify({ schemaVersion: 2, mediaType: dockerType,
+    config: { ...config, mediaType: 'application/vnd.docker.container.image.v1+json' },
+    layers: [{ ...layer, mediaType: 'application/vnd.docker.image.rootfs.diff.tar' }] }));
+  const amd64 = { ...manifest, platform: { architecture: 'amd64', os: 'linux' } };
+  const arm64 = { ...amd64, digest: digest('other manifest'), platform: { architecture: 'arm64', os: 'linux' } };
+  const index = { schemaVersion: 2, mediaType: 'application/vnd.oci.image.index.v1+json', manifests: [arm64, amd64] };
+  const loop = /^while read -r ref amd64; do\n[\s\S]*?^done < "\$payload\/images\.txt"$/m.exec(source('provision.sh'))?.[0];
+  assert.ok(loop);
+  const transport = `
+    set -euo pipefail
+    payload=$PWD
+    stage=$PWD
+    as_user() {
+      case "$1 $2" in
+        'docker pull') [[ \${!#} == "$PINNED_REF" ]] ;;
+        'docker image') [[ $3 == inspect && \${!#} == "$PINNED_REF" ]] && echo "fixture@\${PINNED_REF##*@}" ;;
+        'docker buildx') [[ $3 == imagetools && $4 == inspect && $5 == --raw && $6 == "$PINNED_REF" ]] && cat index.json ;;
+        'docker save') [[ "$*" == "docker save --platform linux/amd64 $PINNED_REF" ]] && tar -cf - blobs index.json ;;
+        *) return 2 ;;
+      esac
+    }
+  `;
+  const cases = [
+    { name: 'OCI amd64 manifest', index, pin: manifest.digest, pass: true },
+    { name: 'Docker manifest list', index: { ...index, mediaType: 'application/vnd.docker.distribution.manifest.list.v2+json',
+      manifests: [{ ...dockerManifest, platform: amd64.platform }] }, pin: dockerManifest.digest, pass: true },
+    { name: 'OCI index without optional mediaType', index: { schemaVersion: 2, manifests: [amd64] }, pin: manifest.digest, pass: true },
+    { name: 'unexpected index media type', index: { ...index, mediaType: config.mediaType }, pin: manifest.digest, pass: false },
+    { name: 'same-image config blob', index, pin: config.digest, pass: false },
+    { name: 'same-image layer blob', index, pin: layer.digest, pass: false },
+    { name: 'other architecture', index, pin: arm64.digest, pass: false },
+    { name: 'other OS', index: { ...index, manifests: [{ ...amd64, platform: { os: 'windows', architecture: 'amd64' } }] },
+      pin: manifest.digest, pass: false },
+    { name: 'config descriptor marked linux/amd64', index: { ...index, manifests: [{ ...config, platform: amd64.platform }] },
+      pin: config.digest, pass: false },
+    { name: 'ambiguous platform', index: { ...index, manifests: [amd64, { ...amd64, digest: arm64.digest }] }, pin: manifest.digest, pass: false },
+    { name: 'different index bytes', index, pin: manifest.digest, pass: false, tamper: true },
+  ];
+  for (const sample of cases) {
+    await t.test(sample.name, () => {
+      const raw = JSON.stringify(sample.index);
+      const ref = `fixture:latest@${digest(raw)}`;
+      writeFileSync(join(work, 'images.txt'), `${ref} ${sample.pin}\n`);
+      writeFileSync(join(work, 'index.json'), sample.tamper ? raw + '\n' : raw);
+      const evidence = join(work, 'images-verified.txt');
+      rmSync(evidence, { force: true });
+      const result = spawnSync('bash', ['-c', transport + loop], {
+        cwd: work, encoding: 'utf8', env: { PATH: process.env.PATH, PINNED_REF: ref },
+      });
+      assert.equal(result.status, sample.pass ? 0 : 1, `${result.stdout}\n${result.stderr}`);
+      if (sample.pass) assert.equal(readFileSync(evidence, 'utf8'), `${ref} linux/amd64 ${sample.pin}\n`);
+      else assert.equal(existsSync(evidence), false);
+    });
+  }
+});
+
+void test('GOGO-82 the supervisor, serial rule and delegation match the admission guest contract', () => {
+  const unit = source('admission-supervisor.service');
+  assert.match(unit, /^After=user@1000\.service /m);
+  assert.match(unit, /^ExecStartPre=.*\[\[ -S \/run\/user\/1000\/docker\.sock \]\]/m);
+  assert.match(unit, /^ExecStartPre=\/bin\/mount -t iso9660 -o ro,nosuid,nodev,noexec LABEL=ADMISSION \/run\/admission$/m);
+  assert.match(unit, /^ExecStart=\/bin\/bash \/run\/admission\/guest\.sh$/m);
+  assert.match(unit, /^StandardOutput=null$/m);
+  assert.match(unit, /^FailureAction=poweroff$/m);
+  assert.match(unit, /^WantedBy=multi-user\.target$/m);
+  // gate.ts attaches the seed with this volume label.
+  assert.match(readFileSync(join(root, 'tools/trusted-admission/gate.ts'), 'utf8'), /'-V', 'ADMISSION'/);
+  assert.equal(source('99-admission-ttyS1.rules').split('\n').filter(line => line && !line.startsWith('#')).join('\n'),
+    'KERNEL=="ttyS1", OWNER="root", GROUP="root", MODE="0600"');
+  assert.match(source('delegate.conf'), /^\[Service\]\nDelegate=cpu cpuset io memory pids\n$/m);
+});
+
+// publish.sh driven with fake aws/curl on PATH: no network, no credentials.
+function publishRun(t: TestContext, env: Record<string, string>, aws: (sha: string) => string[]) {
+  const work = mkdtempSync(join(tmpdir(), 'guest-image-publish-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const bin = join(work, 'bin');
+  const out = join(work, 'out');
+  mkdirSync(bin);
+  mkdirSync(join(out, 'evidence'), { recursive: true });
+  const image = 'self-accepted image';
+  const sha = createHash('sha256').update(image).digest('hex');
+  const key = `admission-guest-20261122-${sha.slice(0, 12)}.qcow2`;
+  writeFileSync(join(out, 'guest.qcow2'), image);
+  writeFileSync(join(out, 'evidence', 'build.json'), JSON.stringify({ key, sha256: sha }));
+  const log = join(work, 'aws.log');
+  const tool = (name: string, lines: string[]) => writeFileSync(join(bin, name),
+    [`#!${process.execPath}`, "const fs = require('node:fs');", 'const args = process.argv.slice(2);', ...lines].join('\n'), { mode: 0o755 });
+  tool('aws', [`fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');`, ...aws(sha)]);
+  // CI's check container has no jq: publish.sh must not need it.
+  tool('jq', ['process.exit(127);']);
+  tool('curl', [
+    "if (args.includes('--location')) process.exit(9);",
+    "fs.writeFileSync(args[args.indexOf('--dump-header') + 1], 'HTTP/2 200\\r\\ncontent-type: application/octet-stream\\r\\n\\r\\n');",
+    "if (args[args.indexOf('--output') + 1] !== '-') process.exit(8);",
+    `process.stdout.write(${JSON.stringify(image)});`,
+  ]);
+  const result = spawnSync('bash', [join(dir, 'publish.sh'), out], {
+    encoding: 'utf8',
+    env: { PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`, RUNNER_TEMP: work, GITHUB_STEP_SUMMARY: join(work, 'summary.md'), ...env },
+  });
+  const calls = (() => { try { return readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as string[]); } catch { return []; } })();
+  const publish = (() => { try { return JSON.parse(readFileSync(join(out, 'evidence', 'publish.json'), 'utf8')) as Record<string, unknown>; } catch { return undefined; } })();
+  return { result, calls, publish, key, sha, summary: (() => { try { return readFileSync(join(work, 'summary.md'), 'utf8'); } catch { return ''; } })() };
+}
+const secrets = {
+  R2_ACCOUNT_ID: 'account', R2_ACCESS_KEY_ID: 'id', R2_SECRET_ACCESS_KEY: 'secret', R2_BUCKET: 'bucket',
+  GUEST_IMAGE_BASE_URL: 'https://images.example.test/guest',
+};
+
+void test('GOGO-82 without the publish secrets the upload is skipped, the run says so and does not fail', t => {
+  const run = publishRun(t, { R2_BUCKET: 'bucket' }, () => ['process.exit(1);']);
+  assert.equal(run.result.status, 0, run.result.stderr);
+  assert.match(run.result.stdout, /::notice title=qcow2 NOT uploaded::guest-image-publish secrets absent \(R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY GUEST_IMAGE_BASE_URL\)/);
+  assert.match(run.summary, /\*\*qcow2 NOT uploaded\*\*/);
+  assert.deepEqual(run.calls, []);
+  assert.deepEqual(run.publish, { uploaded: false, reason: 'secrets absent',
+    missing: ['R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'GUEST_IMAGE_BASE_URL'], key: run.key, sha256: run.sha });
+});
+
+void test('GOGO-82 a new immutable key is written once with If-None-Match and checked at the public URL', t => {
+  const run = publishRun(t, secrets, () => [
+    "if (args.includes('head-object')) { process.stderr.write('An error occurred (404) when calling the HeadObject operation: Not Found'); process.exit(254); }",
+    "process.stdout.write('{}');",
+  ]);
+  assert.equal(run.result.status, 0, `${run.result.stderr}\n${run.result.stdout}`);
+  assert.deepEqual(run.calls.map(args => args[4]), ['head-object', 'put-object']);
+  const put = run.calls[1] ?? [];
+  assert.deepEqual(put.slice(0, 4), ['s3api', '--endpoint-url', 'https://account.r2.cloudflarestorage.com', '--no-cli-pager']);
+  for (const pair of [['--key', run.key], ['--bucket', 'bucket'], ['--if-none-match', '*'], ['--metadata', `sha256=${run.sha}`]]) {
+    assert.equal(put[put.indexOf(pair[0] ?? '') + 1], pair[1]);
+  }
+  assert.deepEqual(run.publish, { uploaded: true, object: 'new', key: run.key, sha256: run.sha,
+    publicCheck: { http: 200, redirect: false, sha256Match: true } });
+});
+
+void test('GOGO-82 an existing key is never overwritten', async t => {
+  await t.test('same image already published', t => {
+    const run = publishRun(t, secrets, sha => [`process.stdout.write(JSON.stringify({ Metadata: { sha256: '${sha}' } }));`]);
+    assert.equal(run.result.status, 0, run.result.stdout);
+    assert.deepEqual(run.calls.map(args => args[4]), ['head-object']);
+    assert.equal(run.publish?.object, 'existing');
+  });
+  await t.test('different content under the same key', t => {
+    const run = publishRun(t, secrets, () => [`process.stdout.write(JSON.stringify({ Metadata: { sha256: '${'0'.repeat(64)}' } }));`]);
+    assert.equal(run.result.status, 1);
+    assert.match(run.result.stdout, /already exists with different content; refusing to overwrite/);
+    assert.deepEqual(run.calls.map(args => args[4]), ['head-object']);
+  });
+  await t.test('HEAD fails for another reason', t => {
+    const run = publishRun(t, secrets, () => ["process.stderr.write('An error occurred (403) when calling the HeadObject operation: Forbidden'); process.exit(254);"]);
+    assert.equal(run.result.status, 1);
+    assert.deepEqual(run.calls.map(args => args[4]), ['head-object']);
+  });
+});
+
+void test('GOGO-82 the extra lockfile reader refuses anything but a full commit SHA before touching the network', () => {
+  for (const sha of ['', 'develop', 'a'.repeat(39), 'A'.repeat(40), `${'a'.repeat(40)} --upload-pack=x`]) {
+    const result = spawnSync('bash', [join(dir, 'extra-lock.sh'), sha, tmpdir()], {
+      encoding: 'utf8', env: { PATH: process.env.PATH ?? '', GH_TOKEN: 'token', GITHUB_REPOSITORY: 'example/repository' },
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stdout, /extra_lock_sha must be a full 40-character lowercase commit SHA/);
+  }
+});

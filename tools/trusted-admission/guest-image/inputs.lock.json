@@ -1,0 +1,128 @@
+{
+  "schemaVersion": 1,
+  "ubuntu": {
+    "release": "noble/release-20261017",
+    "url": "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64.img",
+    "sha256": "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94",
+    "bytes": 621284352,
+    "sha256sumsUrl": "https://cloud-images.ubuntu.com/releases/noble/release-20261017/SHA256SUMS",
+    "sha256sumsSha256": "0449a33b78dddb301a3ce2b80398984bc3e1f7880e27b86a31e58bdcbd3d3816",
+    "signatureUrl": "https://cloud-images.ubuntu.com/releases/noble/release-20261017/SHA256SUMS.gpg",
+    "signerFingerprint": "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81",
+    "keyring": {
+      "path": "/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg",
+      "package": "ubuntu-keyring 2023.11.28.1",
+      "sha256": "c2d40d925557dbe9a0745c12ca0dc98bed593ce9a6652f1b2faa1ff0858dbf2f"
+    }
+  },
+  "node": {
+    "version": "v22.22.2",
+    "npm": "10.9.7",
+    "url": "https://nodejs.org/dist/v22.22.2/node-v22.22.2-linux-x64.tar.xz",
+    "sha256": "88fd1ce767091fd8d4a99fdb2356e98c819f93f3b1f8663853a2dee9b438068a",
+    "shasumsUrl": "https://nodejs.org/dist/v22.22.2/SHASUMS256.txt",
+    "shasumsSha256": "62a55cf160c9005f0e0f0067f30b74ba8081320117c6fee6ce2938604e669d10",
+    "signatureUrl": "https://nodejs.org/dist/v22.22.2/SHASUMS256.txt.sig",
+    "signerFingerprints": ["890C08DB8579162FEE0DF9DB8BEAB4DFCF555EF4"],
+    "releaseKeys": {
+      "repository": "https://github.com/nodejs/release-keys",
+      "commit": "481637f813e912c4aa3622d7964ab426c97b8e8d",
+      "url": "https://raw.githubusercontent.com/nodejs/release-keys/481637f813e912c4aa3622d7964ab426c97b8e8d/gpg-only-active-keys/pubring.kbx",
+      "sha256": "140f2ad5260fd62773b6243ce8e1d3009645d558f121b8262c55e383dc285932"
+    }
+  },
+  "apt": {
+    "snapshot": "20261120T000000Z",
+    "uri": "https://snapshot.ubuntu.com/ubuntu/20261120T000000Z",
+    "suites": ["noble", "noble-updates", "noble-security"],
+    "components": ["main", "universe"],
+    "packages": ["uidmap", "slirp4netns", "dbus-user-session", "git", "xz-utils"],
+    "remove": ["openssh-server", "snapd"]
+  },
+  "docker": {
+    "branch": "docker-ce",
+    "repository": "https://download.docker.com/linux/ubuntu",
+    "suite": "noble",
+    "component": "stable",
+    "keyUrl": "https://download.docker.com/linux/ubuntu/gpg",
+    "keySha256": "1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570",
+    "keyFingerprint": "9DC858229FC7DD38854AE2D88D81803C0EBFCD88",
+    "debs": [
+      {
+        "package": "containerd.io",
+        "version": "2.4.2-4~ubuntu.24.04~noble",
+        "filename": "dists/noble/pool/stable/amd64/containerd.io_2.4.2-4~ubuntu.24.04~noble_amd64.deb",
+        "sha256": "15cc3d6c64422ed278f60cb3c9a5df760a3de38055affc335c6ee40c12411b75"
+      },
+      {
+        "package": "docker-ce-cli",
+        "version": "5:29.10.0-1~ubuntu.24.04~noble",
+        "filename": "dists/noble/pool/stable/amd64/docker-ce-cli_29.10.0-1~ubuntu.24.04~noble_amd64.deb",
+        "sha256": "a9d3801c3efd3c78786948e8dd1c023796c9145aca8c882818664e79402578f1"
+      },
+      {
+        "package": "docker-ce",
+        "version": "5:29.10.0-1~ubuntu.24.04~noble",
+        "filename": "dists/noble/pool/stable/amd64/docker-ce_29.10.0-1~ubuntu.24.04~noble_amd64.deb",
+        "sha256": "85abe031338e48e9cb157238732b2c40aeb4f1741d399f64042abcca2950c951"
+      },
+      {
+        "package": "docker-buildx-plugin",
+        "version": "0.39.1-1~ubuntu.24.04~noble",
+        "filename": "dists/noble/pool/stable/amd64/docker-buildx-plugin_0.39.1-1~ubuntu.24.04~noble_amd64.deb",
+        "sha256": "a9ecd4ab59dbd52f395d07712a840bc7d145c5f8bec4880d5531e0443aeceba5"
+      },
+      {
+        "package": "docker-ce-rootless-extras",
+        "version": "5:29.10.0-1~ubuntu.24.04~noble",
+        "filename": "dists/noble/pool/stable/amd64/docker-ce-rootless-extras_29.10.0-1~ubuntu.24.04~noble_amd64.deb",
+        "sha256": "855cf6f8e74a34b7c0b9477997f5e3ce0967fb8c33725b0c964f1f293307188f"
+      }
+    ]
+  },
+  "images": [
+    {
+      "ref": "node:22.22.2-alpine@sha256:8ea2348b068a9544dae7317b4f3aafcdc032df1647bb7d768a05a5cad1a7683f",
+      "source": "src/launcher/pins.ts NODE_BASE",
+      "amd64": "sha256:cb15fca92530d7ac113467696cf1001208dac49c3c64355fd1348c11a88ddf8f"
+    },
+    {
+      "ref": "pgvector/pgvector:0.8.1-pg17@sha256:3e8b3adfd27b5707128f60956f62a793c3c9326ea8cfaf0eab7adccb5d700b21",
+      "source": "test/integration/pg-fixture.ts PGVECTOR_IMAGE",
+      "amd64": "sha256:99a149d3c84cfb0f32d8da7d72737e4643468787220af2223418730f8e9e9cdc"
+    },
+    {
+      "ref": "temporalio/server:1.32.2@sha256:7bf69188a6232fea14869b9cef3d94aa82a1601d99517f7e86c71f22da4e0670",
+      "source": "src/temporal/topology.ts TEMPORAL_SERVER_IMAGE",
+      "amd64": "sha256:3e11544607762c3187c12a63e289e03beddf46c21ebb52b47ccb77db179d6313"
+    },
+    {
+      "ref": "temporalio/admin-tools:1.32.2@sha256:4a95866efba29d7e17ab012df5232795e8b0ad0f7d5f9d1ec4df321f7792a754",
+      "source": "src/temporal/topology.ts TEMPORAL_SCHEMA_IMAGE",
+      "amd64": "sha256:d6655e288364110b61204fbae5f103232b2c5c78e647a27bc11603d274145809"
+    }
+  ],
+  "npmRegistry": "https://registry.npmjs.org/",
+  "npmLocks": ["f164774033614c8b29c7e85fbf84f4da6a50a407866f03c5f92d2e238263a246"],
+  "tools": {
+    "syft": {
+      "version": "1.57.2",
+      "url": "https://github.com/anchore/syft/releases/download/v1.57.2/syft_1.57.2_linux_amd64.tar.gz",
+      "sha256": "ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b"
+    },
+    "grype": {
+      "version": "0.122.1",
+      "url": "https://github.com/anchore/grype/releases/download/v0.122.1/grype_0.122.1_linux_amd64.tar.gz",
+      "sha256": "f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538"
+    }
+  },
+  "notes": {
+    "recordedAt": "2026-11-22, read-only over HTTPS from a macOS host without gpg",
+    "sha256": "Every sha256 above was computed locally over the downloaded bytes or read from the upstream checksum file and cross-checked: Ubuntu image line in SHA256SUMS, Node tarball line in SHASUMS256.txt, syft/grype tarballs downloaded and hashed, docker .debs and Ubuntu keyring package downloaded and hashed, release-keys pubring.kbx downloaded and hashed (git blob bae91a9c at the pinned commit).",
+    "signatures": "NOT verified locally (no gpg on the recording host). Issuer fingerprint read from the signature packets only: SHA256SUMS.gpg issuer D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81; SHASUMS256.txt.sig issuer 890C08DB8579162FEE0DF9DB8BEAB4DFCF555EF4 (listed in release-keys keys.list at the pinned commit). Docker key primary fingerprint computed from the key packet = 9DC858229FC7DD38854AE2D88D81803C0EBFCD88; ubuntu-cloudimage-keyring.gpg primary keys include D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81. build.sh verifies every signature with gpgv and requires the VALIDSIG fingerprint to equal these values.",
+    "dockerBranch": "docker-ce chosen. The noble docker.io 29.1.3-0ubuntu3~24.04.2 .deb at the apt snapshot (sha256 bd5c22d42d4ce3021958b7a8d627701597f61a1a9867ba83fe3c841f04991e3a) ships no dockerd-rootless.sh or dockerd-rootless-setuptool.sh (data.tar listed). docker-ce-rootless-extras ships both plus /usr/bin/rootlesskit and Conflicts/Replaces Ubuntu rootlesskit, so rootlesskit and docker-buildx come from the docker-ce branch. The snapshot apparmor 4.0.1really4.0.1-0ubuntu0.24.04.9 ships /etc/apparmor.d/rootlesskit for /usr/bin/rootlesskit (userns allowed). The .debs are fetched and verified on the runner and reach the build VM on the payload disk, so the VM never contacts download.docker.com.",
+    "aptSnapshot": "snapshot.ubuntu.com 20261120T000000Z served noble, noble-updates (Date 19 Nov 2026 21:39:27 UTC) and noble-security InRelease with HTTP 200 on 2026-11-22.",
+    "tools": "syft v1.57.2 (2026-11-16) and grype v0.122.1 (2026-11-18) were the latest non-prerelease tags on 2026-11-22.",
+    "images": "Index digests equal the repo constants; amd64 manifest digests copied from guest-image-pin-packet-20261122.md (registry read 2026-11-22T12:54:49Z), not re-read here."
+  }
+}

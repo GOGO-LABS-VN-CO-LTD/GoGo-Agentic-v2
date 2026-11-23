@@ -6,6 +6,7 @@ import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { guestResult } from '../../tools/trusted-admission/gate.ts';
+import { git } from '../../tools/trusted-admission/github.ts';
 
 const inheritedPath = process.env.PATH ?? '/usr/bin:/bin';
 const gate = new URL('../../tools/trusted-admission/gate.ts', import.meta.url);
@@ -124,6 +125,16 @@ void test('TA2-F-01 admission cannot edit the source DAG and can overwrite its d
   const directory = mkdtempSync(join(work, 'dist', 'dag-fixture-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   overwriteCopiedDag(work, join(directory, 'docs'));
+});
+
+void test('GOGO-82 production Git still refuses the root-owned checkout in the admission guest', {
+  skip: userInfo().username !== 'admission' && 'requires the admission guest account',
+}, () => {
+  // Test cases use their own Git fixtures (trusted-admission-workflow.test.ts); the control-plane git() keeps its
+  // stripped env, so the supervisor-owned checkout stays untrusted for the candidate user.
+  assert.equal(statSync(process.cwd()).uid, 0);
+  assert.throws(() => git(process.cwd(), ['rev-parse', 'HEAD']),
+    (error: unknown) => /detected dubious ownership/.test(String((error as { stderr?: unknown }).stderr)));
 });
 
 void test('TA2-F-01 refuses a receipt when the installed checkout no longer matches the commit', t => {

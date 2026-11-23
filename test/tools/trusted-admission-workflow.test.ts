@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { test } from 'node:test';
+import type { TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { bindJobs, executionSubject, gateStep, observedProducer, verifierJobs } from '../../tools/trusted-admission/control.ts';
 import { hash, policyPath, policySchema, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
 import type { RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
@@ -106,9 +108,61 @@ void test('TA-NEW-01 authenticates the real pull_request_target controller by wo
     /producer identity/);
 });
 
-void test('TA-NEW-01 executionSubject binds a real controller request by candidate SHA and policy revision', async () => {
-  // workflow() reads the protected blob with `git ls-tree <revision>` in cwd. Use this checkout's HEAD
-  // (present on shallow CI checkouts too) in place of the fixture's develop SHA; every other field is real.
+// Control code reads the protected workflow blobs with Git in its cwd (control.ts runtime()/workflow(), through
+// github.ts git() and its stripped env). These cases therefore run in a Git fixture created and owned by the UID
+// running the test, holding the protected workflow files at its HEAD: never in the checkout under test, which the
+// admission guest keeps root-owned so that Git rightly refuses it (GOGO-82, run 45222692660).
+const workflowDirectory = fileURLToPath(new URL('../../.github/workflows/', import.meta.url));
+function gitFixture(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'admission-git-fixture-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const repo = join(dir, 'repo');
+  mkdirSync(join(repo, '.github/workflows'), { recursive: true });
+  const env = { ...process.env, GIT_AUTHOR_DATE: '2026-11-22T00:00:00Z', GIT_COMMITTER_DATE: '2026-11-22T00:00:00Z' };
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
+  git('init', '--quiet', '--initial-branch=develop');
+  git('config', 'user.name', 'Admission fixture');
+  git('config', 'user.email', 'fixture@example.invalid');
+  for (const file of readdirSync(workflowDirectory).filter(name => name.startsWith('trusted-admission-'))) {
+    copyFileSync(join(workflowDirectory, file), join(repo, '.github/workflows', file));
+  }
+  git('add', '--all');
+  git('commit', '--quiet', '-m', 'protected workflows');
+  return { repo, revision: git('rev-parse', 'HEAD') };
+}
+
+// A case whose control code reads Git from process.cwd() runs in its own child test process with the fixture as
+// cwd, so no test changes the cwd of this process. The child re-runs exactly that case, unchanged.
+const fixtureCase = 'V2_TA_GIT_FIXTURE_CASE';
+const tsxLoader = import.meta.resolve('tsx');
+function inGitFixture(name: string, body: () => Promise<void>) {
+  if (process.env[fixtureCase] !== undefined) {
+    // The flag only selects a case inside its Git fixture; set anywhere else it would silently drop every case.
+    if (realpathSync(process.cwd()) === realpathSync(fileURLToPath(new URL('../..', import.meta.url)))) {
+      void test(name, () => assert.fail(`${fixtureCase} is set outside a Git fixture; the case would not run`));
+    } else if (process.env[fixtureCase] === name) void test(name, body);
+    return;
+  }
+  void test(name, t => {
+    const { repo } = gitFixture(t);
+    const pattern = `^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`;
+    // NODE_TEST_CONTEXT would make the child report to this runner instead of printing its own TAP.
+    const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== 'NODE_TEST_CONTEXT'));
+    const child = spawnSync(process.execPath, ['--import', tsxLoader, '--test', '--test-reporter=tap',
+      `--test-name-pattern=${pattern}`, fileURLToPath(import.meta.url)], {
+      cwd: repo, env: { ...inherited, [fixtureCase]: name }, encoding: 'utf8', timeout: 120_000,
+    });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, `${child.stdout}\n${child.stderr}`);
+    assert.match(child.stdout, new RegExp(`^ok 1 - ${pattern.slice(1, -1)}$`, 'm'));
+    assert.match(child.stdout, /^# pass 1$/m);
+    assert.match(child.stdout, /^# fail 0$/m);
+  });
+}
+
+inGitFixture('TA-NEW-01 executionSubject binds a real controller request by candidate SHA and policy revision', async () => {
+  // workflow() reads the protected blob with `git ls-tree <revision>` in cwd: the Git fixture (inGitFixture).
+  // Its HEAD stands in for the fixture's develop SHA; every other field is real.
   const revision = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
   const repositoryId = realController.repository.id;
   const executorRun: Run = { ...realExecutor, head_sha: revision };
@@ -365,9 +419,10 @@ void test('S4 App evidence reports NOT RUN before the canary and S3 checkpoint',
   const summary = join(dir, 'summary.md');
   const output = join(dir, 'result');
   writeFileSync(event, JSON.stringify({ inputs: { scenario: 'app', app_ready: 'false' } }));
-  const revision = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-  const run = spawnSync(process.execPath, ['tools/trusted-admission/e2e.ts', output], {
-    encoding: 'utf8', timeout: 5_000,
+  // runtime() pins HEAD of its cwd to GITHUB_WORKFLOW_SHA: run e2e.ts from source with the Git fixture as cwd.
+  const { repo, revision } = gitFixture(t);
+  const run = spawnSync(process.execPath, [fileURLToPath(new URL('../../tools/trusted-admission/e2e.ts', import.meta.url)), output], {
+    cwd: repo, encoding: 'utf8', timeout: 5_000,
     env: {
       PATH: process.env.PATH, GH_TOKEN: 'unit-only', GITHUB_API_URL: 'https://api.github.com',
       GITHUB_REPOSITORY: 'example/fixture', GITHUB_REPOSITORY_ID: '1',
@@ -460,7 +515,7 @@ void test('TAS4-F-01 the E2E roster is the protected policy.json roster: every s
   assert.equal(Object.values(fixtures).some(fixture => 'slots' in fixture), false);
 });
 
-void test('TAS4-F-03 the proof-negative executor is bound to the fixture PR and SHA and must lack a gate proof', async () => {
+inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR and SHA and must lack a gate proof', async () => {
   const revision = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
   const repositoryId = realController.repository.id;
   const executorRun: Run = { ...realExecutor, head_sha: revision, conclusion: 'failure' };

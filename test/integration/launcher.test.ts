@@ -3,7 +3,7 @@ import { fixtureBroker } from './pg-fixture.ts';
 import { codexSample } from '../reasoning/codex-sample.ts';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -22,12 +22,23 @@ import { openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fi
 import { environmentId, fields, namespace } from './temporal-fixture.ts';
 import { withTopology } from './temporal-topology.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
-import { dockerClient, DockerLauncher, egressArguments } from '../../src/launcher/docker.ts';
+import { controls, dockerClient, DockerLauncher, egressArguments } from '../../src/launcher/docker.ts';
 import type { DockerClient } from '../../src/launcher/docker.ts';
 import { NODE_BASE } from '../../src/launcher/pins.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { loadGraph } from '../../src/reasoning/graph.ts';
 import { gogo, productB } from '../contracts/fixtures.ts';
+
+// Run inside the agent container on failure: identities, id maps, owner:group/mode and access bits only (no contents).
+const identityProbe = [
+  "const fs = require('node:fs'); const read = p => { try { return fs.readFileSync(p, 'utf8').trim(); } catch (e) { return e.code; } };",
+  "const can = (p, m) => { try { fs.accessSync(p, m); return true; } catch (e) { return e.code; } };",
+  "const out = { euid: process.geteuid(), egid: process.getegid(), uid_map: read('/proc/self/uid_map'), gid_map: read('/proc/self/gid_map') };",
+  "for (const p of ['/provider-auth', '/repo', '/repo/proof.txt', '/scratch', '/run/egress']) { try { const s = fs.statSync(p);",
+  "  out[p] = { owner: s.uid + ':' + s.gid, mode: (s.mode & 0o7777).toString(8), read: can(p, fs.constants.R_OK), write: can(p, fs.constants.W_OK) };",
+  "} catch (e) { out[p] = e.code; } }",
+  'console.log(JSON.stringify(out));',
+].join(' ');
 
 void test('LangGraph and Docker launcher isolation, fairness and quarantine', { timeout: 540_000 }, async t => {
   const graph = await loadGraph();
@@ -87,6 +98,30 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
   const daemonId = await run(['info', '--format', '{{.ID}}']);
   const conf = { image, egressImage, operatorHome: host, daemonId, egressPrefix: prefix };
   const launcher = new DockerLauncher(docker, conf);
+  // GOGO-82 diagnostic for a failed agent turn (guest daemon is rootless, CI is rootful). It names identities,
+  // id maps and owner:group/mode only, never file contents, and the credential is the fixture above. The container
+  // view reuses the launcher's user (from stat of the auth file), mounts and scratch tmpfs on the same stub image.
+  const launchContext = async (agentTree: string) => {
+    try {
+      const auth = join(host, '.codex/auth.json');
+      const fileStat = await stat(auth);
+      const owner = `${fileStat.uid}:${fileStat.gid}`;
+      const view = await docker(['run', '--rm', ...controls, '--memory=512m', '--network=none', '--user', owner,
+        '--tmpfs', `/scratch:rw,nosuid,nodev,noexec,uid=${fileStat.uid},gid=${fileStat.gid},mode=0700,size=1m`,
+        '--mount', `type=bind,src=${agentTree},dst=/repo,readonly`, '--mount', `type=bind,src=${auth},dst=/provider-auth,readonly`,
+        '--mount', `type=volume,src=${sidecar},dst=/run/egress,readonly,volume-nocopy`,
+        '--entrypoint', 'node', image, '-e', identityProbe]);
+      const security = await docker(['info', '--format', '{{json .SecurityOptions}}']);
+      return JSON.stringify({ hostEuid: process.geteuid?.(), hostEgid: process.getegid?.(),
+        hostAuth: `${owner} ${(fileStat.mode & 0o7777).toString(8)}`, daemon: security.output.trim(),
+        container: { code: view.code, output: view.output.trim(), stderr: (view.stderr ?? '').slice(-500) } });
+    } catch (error) {
+      // The context must never replace the failure it explains.
+      return `context unavailable: ${error instanceof Error ? error.message : String(error)}`.slice(0, 500);
+    }
+  };
+  const agentFailure = async (result: { code: number; stderr: string }, agentTree: string) =>
+    `agent exit ${result.code}: ${result.stderr.slice(-2000)}\ncontext: ${await launchContext(agentTree)}`;
   await t.test('G2-02 combined Temporal to #43 to Docker launcher with stub credentials', async t => {
     const snapshots = join(host, 'snapshots');
     await mkdir(snapshots);
@@ -97,6 +132,8 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
         const bindings = await seedReasoningScope(topology.admin, gogo);
         const fixture = await reasoningFixture(topology.admin, broker, bindings, 'g2-composed');
         await openWindow(topology.admin, gogo, fixture.window);
+        // GOGO-82: the composed turn's own agent result, for the diagnostic if the Goal pauses.
+        let composedRun: { code: number | null; stderr: string; tree: string | undefined } | undefined;
         const dockerWithFenceCheck: DockerClient = async (args, options) => {
           if (args[0] === 'run' && !args.includes('--entrypoint')) {
             const name = args[args.indexOf('--name') + 1] ?? assert.fail('container name missing');
@@ -104,7 +141,12 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
             const label = args.find(value => value.startsWith('gogo.v2.attempt=')) ?? assert.fail('attempt label missing');
             assert.deepEqual(await fixture.dbState(label.slice('gogo.v2.attempt='.length)), { start: true, statuses: [] });
           }
-          return docker(args, options);
+          const result = await docker(args, options);
+          if (args[0] === 'run' && !args.includes('--entrypoint')) {
+            const repo = args.find(value => value.startsWith('type=bind,') && value.includes(',dst=/repo,'));
+            composedRun = { code: result.code, stderr: result.stderr ?? '', tree: /,src=([^,]+),/.exec(repo ?? '')?.[1] };
+          }
+          return result;
         };
         const notices: string[] = [];
         let receiverAvailable = false;
@@ -141,7 +183,11 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
                 continue;
               }
               assert.equal(state.fence, false);
-              assert.notEqual(state.phase, 'paused');
+              if (state.phase === 'paused') {
+                assert.fail(`Goal paused: ${JSON.stringify(state).slice(0, 2000)}\ncomposed agent: ${composedRun
+                  ? `exit ${composedRun.code}: ${composedRun.stderr.slice(-2000)}\ncontext: ${composedRun.tree
+                    ? await launchContext(composedRun.tree) : 'no /repo bind'}` : 'no agent run recorded'}`);
+              }
               if (state.phase === 'waiting_input' && state.wait?.kind === 'handoff') {
                 assert.ok(state.cursor.sequence > usageEvent.sequence);
                 break;
@@ -222,7 +268,9 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
   const token = { leaseId: 'fixture-lease', leaseEpoch: 1, attemptId: 'fixture-attempt' };
   const launch = await launcher.prepare(first, 'investigator', tree, 'gogo');
   active.add('v2-node-' + first.nonce);
-  assert.equal((await launch.start(token, t.signal)).output, codexSample);
+  const started = await launch.start(token, t.signal);
+  // Name the agent's own failure (exit code, stderr, identity context) instead of only an empty-output diff.
+  assert.equal(started.output, codexSample, started.output === codexSample ? undefined : await agentFailure(started, tree));
   assert.equal(await launch.cleanup(), true);
   assert.equal(await run(['ps', '-aq', '--filter', `label=gogo.v2.turn=${first.nonce}`]), '');
   slots.release(first);
@@ -231,7 +279,9 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
   assert.ok(second);
   const isolated = await launcher.prepare(second, 'investigator', otherTree, 'product-b');
   active.add('v2-node-' + second.nonce);
-  assert.equal((await isolated.start(token, t.signal)).output, codexSample);
+  const isolatedRun = await isolated.start(token, t.signal);
+  assert.equal(isolatedRun.output, codexSample,
+    isolatedRun.output === codexSample ? undefined : await agentFailure(isolatedRun, otherTree));
   slots.release(second);
 
   const third = slots.claim('codex', a, 'gogo-2', randomUUID());

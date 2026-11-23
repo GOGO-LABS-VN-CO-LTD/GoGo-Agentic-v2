@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { integrationShards } from '../../tools/ci-shards.ts';
@@ -14,7 +15,7 @@ void test('CI builds its integration matrix from the shard registry', async t =>
   assert.ok(workflow.includes('CI_INTEGRATION_SHARD: ${{ matrix.name }}'));
   assert.match(workflow, /fail-fast: false/);
 
-  const directory = await mkdtemp(join(import.meta.dirname, '.integration-gate-'));
+  const directory = await mkdtemp(join(tmpdir(), 'integration-gate-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const output = join(directory, 'github-output');
   const script = join(import.meta.dirname, '../../tools/ci-shards.ts');
@@ -34,7 +35,7 @@ void test('E-07 CI requires a successful named PostgreSQL suite with every datab
   assert.match(postgres ?? '', /if: matrix\.kind == 'postgres' && steps.receipt.outputs.reused != 'true'/);
   const gate = postgres?.split('        run: |\n')[1];
   assert.ok(gate, 'expected integration-postgres gate step');
-  const directory = await mkdtemp(join(import.meta.dirname, '.integration-gate-'));
+  const directory = await mkdtemp(join(tmpdir(), 'integration-gate-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
 
   const suite = 'PostgreSQL + pgvector persistence and restore';
@@ -75,7 +76,7 @@ void test('CI requires every direct case in each named Temporal suite', async t 
   assert.ok(step.includes('TEMPORAL_MINIMUM: ${{ matrix.minimum }}'));
   const gate = step?.split('        run: |\n')[1];
   assert.ok(gate, 'expected Temporal gate step');
-  const directory = await mkdtemp(join(import.meta.dirname, '.integration-gate-'));
+  const directory = await mkdtemp(join(tmpdir(), 'integration-gate-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   await writeFile(join(directory, 'npm'), '#!/bin/sh\ntest "$1" = run && test "$2" = "$EXPECTED_SCRIPT" && cat tap.log\n', { mode: 0o700 });
 
@@ -123,7 +124,7 @@ void test('G5 CI gate requires every named suite, minimum and required case', as
   assert.ok(step.includes('set -o pipefail'));
   const gate = step.split('        run: |\n')[1];
   assert.ok(gate);
-  const directory = await mkdtemp(join(import.meta.dirname, '.integration-gate-'));
+  const directory = await mkdtemp(join(tmpdir(), 'integration-gate-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   // A missing suite file makes the npm script itself fail; pipefail must turn that red.
   await writeFile(join(directory, 'npm'), '#!/bin/sh\ntest "$1" = run && test "$2" = "$EXPECTED_SCRIPT" && cat tap.log && exit "${NPM_EXIT:-0}"\n', { mode: 0o700 });

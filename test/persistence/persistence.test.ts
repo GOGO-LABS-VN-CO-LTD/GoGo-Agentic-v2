@@ -3,6 +3,7 @@ import { fixtureBroker, fixtureDeployment, fixturePolicyDigest } from '../integr
 import { LegacyCommandsFixture as Commands, LegacyBrainQueriesFixture as BrainQueries } from '../fixtures/legacy-ingress.ts';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import pg from 'pg';
@@ -235,7 +236,7 @@ void test('BrokerFailsClosedOnWatermarkMismatchMissingAuthorityAndAbortedWork', 
 });
 
 void test('JournalIdempotencyIntegrityAndInterruptedWitness', async t => {
-  const directory = await mkdtemp(join(import.meta.dirname, '.journal-test-'));
+  const directory = await mkdtemp(join(tmpdir(), 'journal-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const custody = join(directory, 'witness');
   await mkdir(custody);
@@ -285,7 +286,7 @@ void test('ArtifactEnvelopeBindsKeyScopeBrainAndEvidence', async () => {
 });
 
 void test('F-03 retrying a pending denial cannot reopen an unreconciled restore', async t => {
-  const directory = await mkdtemp(join(import.meta.dirname, '.journal-test-'));
+  const directory = await mkdtemp(join(tmpdir(), 'journal-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const journal = new FileDenialJournal(directory, join(directory, 'witness'), Buffer.alloc(32, 9));
   await journal.initialize();

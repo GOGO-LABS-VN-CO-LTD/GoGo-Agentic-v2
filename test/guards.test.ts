@@ -808,3 +808,17 @@ void describe('register command', () => {
     requireFailure('check-registers', directory, 'V1 parity source coverage: missing [.github/workflows/ci.yml]');
   });
 });
+
+void describe('admission guest read-only checkout', () => {
+  // In the admission guest the checkout is root-owned and not writable by the test user (guest.sh); only dist/ and
+  // the OS temporary directory are. A test that makes its scratch directory inside the source tree passes on a
+  // hosted runner and fails there with EACCES (GOGO-82 self-acceptance, run 45222692660: v2, integration-postgres).
+  // Scope: only the direct call form below in tracked .ts files under test/, tools/, src/. An alias of mkdtemp or a
+  // source-tree path held in an intermediate variable is not detected.
+  void it('no tracked .ts file calls mkdtemp[Sync](join|resolve(import.meta.dirname | process.cwd(), ...)) directly', () => {
+    const inTree = /mkdtemp(?:Sync)?\(\s*(?:join|resolve)\(\s*(?:import\.meta\.dirname|process\.cwd\(\))/;
+    const offenders = git(root, 'ls-files', '-z', '--', 'test', 'tools', 'src').split('\0')
+      .filter(path => path.endsWith('.ts') && inTree.test(readFileSync(join(root, path), 'utf8')));
+    assert.deepEqual(offenders, []);
+  });
+});

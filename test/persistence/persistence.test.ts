@@ -31,8 +31,9 @@ void test('G3 migrations follow the launcher and Goal recovery migrations', asyn
 });
 
 void test('V2-014 preserves the S2 recovery cut when registering S3', async () => {
-  assert.deepEqual(migrations.slice(-6), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
-    '0030_notice_openrouter.sql', '0031_brain_turn_records.sql', '0032_brain_snapshots.sql']);
+  assert.deepEqual(migrations.slice(-7), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
+    '0030_notice_openrouter.sql', '0031_brain_turn_records.sql', '0032_brain_snapshots.sql',
+    '0033_brain_provider_bindings.sql']);
   assert.deepEqual(recovery014Migrations, [...migrations.slice(0, migrations.indexOf('0026_policy.sql') + 1), '0027_policy_recovery.sql']);
   const recovery = await readFile(new URL('../../migrations/0027_policy_recovery.sql', import.meta.url), 'utf8');
   assert.equal(recovery.trim().split(';').filter(Boolean).length, 1);

@@ -121,7 +121,10 @@ export async function bootstrap(admin: ConnectionPool) {
     CREATE ROLE v2_runtime_admin NOLOGIN NOSUPERUSER NOBYPASSRLS;
     CREATE ROLE v2_recovery NOLOGIN NOSUPERUSER NOBYPASSRLS;
     CREATE ROLE v2_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
-    GRANT v2_policy,v2_recovery TO v2_owner;
+    CREATE ROLE v2_registry_controller NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_credential_provisioner NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_registry_audit NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    GRANT v2_policy,v2_recovery,v2_registry_controller,v2_credential_provisioner,v2_registry_audit TO v2_owner;
     CREATE ROLE v2_app_fixture LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE v2_app PASSWORD 'v2-app-fixture';
     CREATE ROLE v2_runtime_admin_fixture LOGIN NOSUPERUSER NOBYPASSRLS
       IN ROLE v2_app,v2_runtime_admin PASSWORD 'v2-runtime_admin-fixture';

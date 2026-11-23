@@ -53,6 +53,7 @@ import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
 import { s5PolicyCases } from './s5-policy.ts';
 import { brainSnapshotCases } from './brain-snapshots.ts';
 import { s6a1BrainCases } from './s6a1-brain.ts';
+import { brainProviderRegistryCases } from './brain-provider-registry.ts';
 import { Effects, reconcileTaskResource } from '../../src/persistence/effects.ts';
 import { critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
 import { critiqueEntryKey, critiqueEvidenceReader, PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
@@ -232,7 +233,7 @@ async function seed(admin: ConnectionPool) {
         ? ['read','export','goal_read','command','jobs','dispatch','finance'] : ['read','export','goal_read','command','jobs'];
       const purposes = ['command', 'jobs', 'dispatch', 'knowledge', 'access-control'];
       if (p === principals.admission) permissions.push('dispatch');
-      if (p === principals.gogo) purposes.push(planningEvidencePurpose, 'planning', 'owner-review', 'verify', 'execution');
+      if (p === principals.gogo) purposes.push(planningEvidencePurpose, 'planning', 'owner-review', 'verify', 'execution', 'reason');
       if (p === principals.admission) purposes.push('planning', 'execution');
       await sql.query(`INSERT INTO v2.memberships
         (scope_id,principal_id,actor_id,role,epoch,purposes,privileges) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
@@ -354,7 +355,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   const admin = pool();
   let app = pool('test', 'app', 2);
   let recoveryPool = pool('test', 'recovery');
-  const runtimeAdmin = pool('test', 'runtime_admin');
+  const runtimeAdmin = pool('test', 'runtime_admin', 2);
   await bootstrap(admin);
   await seed(admin);
   const recovery = () => new Recovery(recoveryPool, journal);
@@ -990,6 +991,12 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await t.test('G4 S6a-2 Brain evidence origins and frozen partitions', suite =>
     brainSnapshotCases(suite, { broker, admin, worker: contexts.worker, foreign: contexts.b, path }));
 
+  await t.test('G4 PR-D D1 Brain provider registry', suite =>
+    brainProviderRegistryCases(suite, {
+      admin, app, mutation: runtimeAdmin, broker, journal,
+      owner: contexts.gogo, companyOwner: contexts.company, wrongActor: contexts.b, personalOwner: contexts.personal,
+    }));
+
   // Build exactly the normal history that the historical deployment had on disk.
   async function applyHistoricalMigrations(db: ConnectionPool, through: typeof migrations[number]) {
     await withConnection(db, client => transaction(client, async sql => {
@@ -1007,6 +1014,82 @@ void test('PostgreSQL + pgvector persistence and restore', {
       }
     }));
   }
+
+  async function brainRegistrySchemaDigest(db: ConnectionPool) {
+    const relations = ['brain_route_generations', 'brain_source_registrations',
+      'brain_principal_credentials', 'brain_provider_events'];
+    const functions = ['brain_registry_safe_json', 'brain_registry_writer_authorized', 'brain_registry_reason_grant',
+      'brain_registry_scope_authorized', 'brain_route_generation_visible', 'brain_source_registration_visible',
+      'brain_registry_replayed', 'brain_registration_set_ready', 'stage_brain_route_generation',
+      'register_brain_source', 'activate_brain_route_generation', 'revoke_brain_route_generation',
+      'advance_brain_credential_epoch', 'revoke_brain_principal_credential'];
+    return withConnection(db, async sql => canonicalDigest({
+      columns: (await sql.query(`SELECT c.relname,a.attnum,a.attname,format_type(a.atttypid,a.atttypmod) AS type,
+          a.attnotnull,pg_get_expr(d.adbin,d.adrelid) AS default_value
+        FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+        LEFT JOIN pg_attrdef d ON (d.adrelid,d.adnum)=(a.attrelid,a.attnum)
+        WHERE n.nspname='v2' AND c.relname=ANY($1) ORDER BY c.relname,a.attnum`, [relations])).rows,
+      constraints: (await sql.query(`SELECT c.relname,k.conname,k.contype,pg_get_constraintdef(k.oid,true) AS definition
+        FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='v2' AND c.relname=ANY($1) ORDER BY c.relname,k.conname`, [relations])).rows,
+      indexes: (await sql.query(`SELECT tablename,indexname,indexdef FROM pg_indexes
+        WHERE schemaname='v2' AND tablename=ANY($1) ORDER BY tablename,indexname`, [relations])).rows,
+      policies: (await sql.query(`SELECT tablename,policyname,roles,cmd,qual,with_check FROM pg_policies
+        WHERE schemaname='v2' AND tablename=ANY($1) ORDER BY tablename,policyname`, [relations])).rows,
+      privileges: (await sql.query(`SELECT table_name,grantee,privilege_type FROM information_schema.role_table_grants
+        WHERE table_schema='v2' AND table_name=ANY($1) ORDER BY table_name,grantee,privilege_type`, [relations])).rows,
+      functions: (await sql.query(`SELECT p.proname,pg_get_function_identity_arguments(p.oid) AS arguments,
+          pg_get_userbyid(p.proowner) AS owner,p.prosecdef,pg_get_functiondef(p.oid) AS definition
+        FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+        WHERE n.nspname='v2' AND p.proname=ANY($1) ORDER BY p.proname,arguments`, [functions])).rows,
+    }));
+  }
+
+  await t.test('D1 fresh/0032 upgrade share one schema digest; failed migration, concurrent retry and restart preserve history', async () => {
+    const name = 'v2_d1_upgrade';
+    await inspect(host, sql => sql.query('CREATE DATABASE v2_d1_upgrade'));
+    const db = pool(name, undefined, 2);
+    try {
+      await inspect(db, sql => sql.query(`GRANT CREATE ON DATABASE v2_d1_upgrade TO v2_owner;
+        GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+      await applyHistoricalMigrations(db, '0032_brain_snapshots.sql');
+      await seedDeployment(db);
+      await seed(db);
+      const before = await withConnection(db, sql => sql.query(
+        'SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal'));
+      assert.equal(before.rows.at(-1)?.name, '0032_brain_snapshots.sql');
+      assert.equal((await withConnection(db, sql => sql.query('SELECT count(*)::integer AS count FROM v2.brains'))).rows[0]?.count, 4);
+      await assert.rejects(migrate(db, undefined, 'recovery/014'), /recovery_014_unapproved_prefix/);
+      assert.deepEqual((await withConnection(db, sql => sql.query(
+        'SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal'))).rows, before.rows);
+
+      const migration = await readFile(new URL('../../migrations/0033_brain_provider_bindings.sql', import.meta.url), 'utf8');
+      await assert.rejects(withConnection(db, client => transaction(client, async sql => {
+        await sql.query('SET LOCAL ROLE v2_owner');
+        await sql.query(migration);
+        await sql.query('SELECT 1/0');
+      })), { code: '22012' });
+      assert.equal((await withConnection(db, sql => sql.query(
+        "SELECT to_regclass('v2.brain_route_generations') AS relation"))).rows[0]?.relation, null);
+      assert.deepEqual((await withConnection(db, sql => sql.query(
+        'SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal'))).rows, before.rows);
+
+      await Promise.all([migrate(db), migrate(db)]);
+      await migrate(db);
+      const after = await withConnection(db, sql => sql.query(
+        'SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal'));
+      assert.equal(after.rows.length, migrations.length);
+      assert.deepEqual(after.rows.at(-1), {
+        ordinal: migrations.length, name: '0033_brain_provider_bindings.sql', digest: sha256(migration),
+      });
+      assert.equal((await withConnection(db, sql => sql.query('SELECT count(*)::integer AS count FROM v2.brains'))).rows[0]?.count, 4);
+      assert.equal(await brainRegistrySchemaDigest(db), await brainRegistrySchemaDigest(admin));
+    } finally {
+      await close(db);
+      await inspect(host, sql => sql.query('DROP DATABASE v2_d1_upgrade'));
+    }
+  });
 
   // These ingress cases commit their own audit/outbox rows. Keep them outside the legacy restore baseline.
   await t.test('S4a PostgreSQL ingress', async suite => {

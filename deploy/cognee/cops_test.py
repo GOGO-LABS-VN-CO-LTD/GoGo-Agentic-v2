@@ -240,8 +240,11 @@ PROBE = {"version": 1, "runId": RUN, "candidateSha": SHA, "fixtures": [1, 2], "e
          "br18": {"probes": [], "delete": {}, "facts": {}, "entityFate": {}, "verdict": {}}}
 ROW = {"verdict": "pass", "code": None, "activityIds": ["5"], "participants": ["builder:investigator"],
        "auditDigest": "c" * 64, "readbackDigest": "d" * 64}
-TEMPORAL = {"version": 1, "runId": RUN, "candidateSha": SHA, "rows": {"BR-27": ROW}, "historyDigests": ["e" * 64],
-            "scanCoverage": "all-ten-files", "verdict": "pass"}
+SCAN = {"workflows": 1, "histories": 1, "events": 9, "pages": 2, "payloads": 3, "findings": 0, "artifactsScanned": 10,
+        "artifactFindings": 0}
+TEMPORAL = {"version": 1, "runId": RUN, "candidateSha": SHA, "namespace": RUN, "manifestDigest": "f" * 64,
+            "rows": {"BR-27": ROW}, "historyDigests": ["e" * 64], "scan": SCAN, "scanCoverage": "all-ten-files",
+            "verdict": "pass"}
 
 
 class Manifest(unittest.TestCase):
@@ -300,6 +303,21 @@ class Manifest(unittest.TestCase):
             ("row without participants", {**TEMPORAL, "rows": {"BR-27": {**ROW, "participants": []}}}),
             ("row digest", {**TEMPORAL, "rows": {"BR-27": {**ROW, "auditDigest": "x"}}}),
             ("pass over a failed row", {**TEMPORAL, "rows": {"BR-27": {**ROW, "verdict": "fail", "code": "x"}}}),
+            # A3 S5: namespace, manifest and scan counters are part of the closed record.
+            ("other namespace", {**TEMPORAL, "namespace": OTHER}),
+            ("manifest missing", {key: value for key, value in TEMPORAL.items() if key != "manifestDigest"}),
+            ("manifest not a digest", {**TEMPORAL, "manifestDigest": "x"}),
+            ("scan missing", {key: value for key, value in TEMPORAL.items() if key != "scan"}),
+            ("scan extra counter", {**TEMPORAL, "scan": {**SCAN, "raw": 1}}),
+            ("history count short of the manifest", {**TEMPORAL, "scan": {**SCAN, "workflows": 2}}),
+            ("an extra history does not cover a missing row", {**TEMPORAL, "scan": {**SCAN, "workflows": 2, "histories": 2},
+                                                               "historyDigests": ["e" * 64]}),
+            ("nine artifacts scanned", {**TEMPORAL, "scan": {**SCAN, "artifactsScanned": 9}}),
+            ("row outside the temporal rows", {**TEMPORAL, "rows": {"BR-09": ROW}}),
+            ("finding beside a passing run", {**TEMPORAL, "scan": {**SCAN, "findings": 1}}),
+            ("artifact finding beside a blocked BR-20", {**TEMPORAL, "scan": {**SCAN, "artifactFindings": 1},
+                                                         "rows": {"BR-20": {**ROW, "verdict": "blocked", "code": "x"}},
+                                                         "verdict": "blocked"}),
         ):
             with self.subTest(name), self.assertRaises(Refused):
                 contract["validate_temporal"](value, RUN, SHA)

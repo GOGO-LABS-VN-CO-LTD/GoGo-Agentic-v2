@@ -399,6 +399,61 @@ Trusted policy in `contract-policy.json` selects the evidence contract before di
   - `partition-probe.json` carries the `br18` section, which `validate_section` recomputes.
 - **Tests.** `a3s2_test.py` runs offline in `npm run check`, with one test for each refusal and verdict code. No assertion prints a token.
 
+### A3 S5 control (dormant, Refs #81)
+
+Nothing on the legacy path uses these files: `run-real.sh` and `brain-real.yml` do not reference them, policy stays `legacy`/`closed`, and `validate_v2` still refuses (`contract_v2_validator_not_merged`) until S8/S11 merge. No row records PASS before S11 on the real lane.
+
+- **Topology** (`a3-compose.json`, `a3-pins.json`, `a3_topology.py`; design §3.1, §6.1, Owner D-1/D-2).
+  - `a3-compose.json` is a JSON (valid Compose YAML) overlay for `compose.yml`: registry, Temporal 1.32.2, the glibc Node 22.22.2 suite, and two `admin`-profile jobs (`temporal-setup` for schema then namespace, `temporal-export` which exits 64 until the paged export producer lands in S6).
+  - Temporal and admin-tools refs must equal `src/temporal/topology.ts` byte for byte. Every image is digest-pinned with `pull_policy: never`. No ports, only the internal network, all capabilities dropped, no-new-privileges, swap equal to memory, `GOMEMLIMIT=400MiB` under the 512 MiB cap.
+  - Caps follow D-2: Cognee 2/6144, registry 0.5/512, Temporal 0.5/512, suite 0.75/896 and the TA S7 recorder reservation 0.25/128 total exactly 4 CPU / 8192 MiB. Admin jobs are 0.5/256 and fit inside the suite slot they borrow.
+  - The suite gets neither the bootstrap nor the Temporal credential. Credentials travel by environment, never argv: the schema job reads `SQL_PASSWORD`. S0 used `--pw`, and the pinned tool reading `SQL_PASSWORD` is still unobserved. The server config and dynamic config are bound as two read-only files, as in S0.
+  - The suite and Cognee share `brain-net` here. Design §7.1 needs the TA S7 recorder as the only path between them, so G0 must not measure this overlay as the final topology.
+  - `docker compose config` has not parsed the overlay (no Docker in this step).
+  - The suite image digest is the platform manifest S0 measured (`node:22.22.2-bookworm-slim@sha256:fafa2e47…d921`, glibc 2.36, linux/arm64). G0 re-pins and signs it.
+- **Registry bootstrap** (`registry_bootstrap.py`, design §3.1).
+  - Control creates the NOLOGIN group roles the migrations and `src/persistence` expect (`v2_owner`, `v2_policy`, `v2_provision`, `v2_runtime_admin`, `v2_recovery`, `v2_app`, as in `test/integration/pg-fixture.ts`). It also creates `temporal_service` and the three suite logins, each in exactly the groups it assumes with `SET LOCAL ROLE`: `v2_app_fixture` (v2_app), `v2_runtime_admin_fixture` (v2_app, v2_runtime_admin) and `v2_recovery_fixture` (v2_recovery).
+  - All roles are `NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`. The `registry` database is owned by bootstrap and both Temporal databases by `temporal_service`. PUBLIC is revoked, and `vector` is created in `public`. Migrations run as bootstrap with `SET ROLE v2_owner`, and control seeds with `SET ROLE v2_provision`.
+  - Per-run hex passwords reach psql only as `\set` variables on stdin, and the Temporal server only in its config file under control's scratch.
+  - `verify_isolation` reads control's catalog facts and live probes:
+    - Each suite login must be refused CONNECT to both Temporal databases, and DDL, CREATE ROLE, CREATE DATABASE, `SET ROLE v2_owner` and `SET ROLE temporal_service`.
+    - Following every membership chain, no suite login reaches bootstrap, `temporal_service`, `v2_owner`, `v2_policy` or `v2_provision`. Its direct memberships equal its allowlist.
+    - Only bootstrap and `temporal_service` own databases, PUBLIC holds no CONNECT on the Temporal databases, and `temporal_service` connects to both.
+    - An allowed probe is FAIL. A missing or errored probe is BLOCKED, so BR-20 stays BLOCKED (`br20_history_independence_unproven`).
+  - None of this has run against a real PostgreSQL yet.
+- **Offline bundle** (`bundle_verify.py`, design §6.1).
+  - The pin record must carry the bundle and lockfile SHA-256. Both are `null` today, so verification refuses (`bundle_pin_missing`) until G0 measures them.
+  - Bytes are verified before the tar is opened.
+  - The image facts control read (`ldd`, `node`, platform) must name glibc, v22.22.2 and linux/arm64.
+  - Tar members stay under `node_modules/` with no devices. A hard link may point only to a regular file already in the archive (esbuild hard-links its binary at install time). Symlinks are allowed only under `.bin/`, with in-bundle targets.
+  - A tar of this repository's own `node_modules` (macOS install, 415 packages, `COPYFILE_DISABLE=1`) passed against the real lockfile. That shows the lockfile rules on real data, not the linux/arm64 bundle.
+  - Packages must match the lockfile in both directions, with optional packages allowed to be absent.
+  - The aarch64-gnu core bridge must be an ELF64 AArch64 object that needs `libc.so.6` and nothing musl, at the pinned version.
+- **BR-20 manifest and scan** (`temporal_scan.py`, design §3.4).
+  - Manifest:
+    - The manifest is closed and locked before any start. BR-02/07/10/27/28 each own at least one workflow, and BR-20 scans exactly those rows.
+    - runIds come only from server start acks recorded after the lock.
+  - Reconciliation:
+    - Visibility and every history are paged with a token chain and reconciled both ways. Each run must close, and its terminal event must match visibility.
+    - Missing, extra or duplicate runs are invalid, as are a changed runId, an unlinked child or continue-as-new, or a page gap. An extra history never covers a missing row.
+  - Payloads and leak scan:
+    - Every Payload is decoded by its metadata encoding (`json/plain`, `json/protobuf`, `binary/plain`, `binary/null`), including nested payloads and failure details. Any other encoding, or an external payload, is invalid.
+    - Every string, and any strict-base64 string inside it, is scanned for the run's secrets, canaries and JWT-shaped values.
+    - Output holds counts, kinds and digests only.
+  - The history shape is the proto JSON `historyToJSON` emits (`@temporalio/common` 1.25.0), and `test/contracts/brain-real-control.test.ts` feeds it through the scanner.
+  - `scan_artifacts` scans the ten staged files before publish.
+  - `temporal.json` now carries `namespace`, `manifestDigest` and the closed scan counters. A finding beside a non-failing BR-20 is refused.
+- **Row validators** (`a3s5_rows.py`).
+  - BR-02, BR-07, BR-10, BR-20 and BR-27 apply the design's verdict logic to a closed observation schema.
+  - Control re-verifies the sealed C-OPS journal itself with `verify_journal`. A plan problem naming the row is FAIL, for example a dropped `stop`. A problem elsewhere is BLOCKED.
+  - `history_facts` derives the failed-attempt facts from server history. The extractors for the recorder, describe and audit parts arrive with S6. Until then, observations are assembled by hand in tests only.
+  - Ordering uses the time the Worker picked up the task (`pickedUpAtNs`), never the schedule time. A sequence the design prescribes but the run does not show (old Worker stopped before pick-up, recovery after provider start, fault inside the outage) is BLOCKED, not FAIL.
+  - BR-02/BR-10 encode annex D-5/r4: inspect/reconcile, then a new reasoning Activity with a different `activityId` runs the same turn on the same workflowId/runId. A park needs a named, authorized redrive and zero Activities before it. The server-retry branch (same `activityId`) is BLOCKED `oracle_change_required_server_retry`.
+  - BR-27 checks the seven D-4 steps in order, with distinct Activity IDs.
+  - A pass outside `real` is reported BLOCKED `not_real_environment`.
+- **C-OPS.** `SCHEDULE` declares the two BR-10 operations (`grant-fence`, then `reader-fault`/`reader-restore`). Like BR-02 `stop`/`start`, they stay refused (`operation_dormant`).
+- **Tests.** `a3s5_test.py` runs offline in `npm run check`. Mutation runs are logged in `dev/handoffs/agentic-v2/a3-s5-mutants.log` in the workspace.
+
 ## Gate 0 · Refs #9
 
 ### Cửa sổ đo do Owner duyệt

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -299,6 +300,57 @@ void test('A3 S2 side-door contract, BR-16 twin fixture, protected cleanup and B
   // The contract pins the served OpenAPI digest S0 measured; v2 stays dormant.
   const contract = JSON.parse(readFileSync(new URL('side-door-contract.json', deploy), 'utf8')) as { openApi: { sha256: string } };
   assert.equal(contract.openApi.sha256, '03806e124e1c1b7ebde3546155f9fa0beb29217879324006555c29188fdfdc01');
+});
+
+void test('A3 S5 dormant topology, registry bootstrap, bundle verifier, history scan and row validators pass offline', () => {
+  const suite = fileURLToPath(new URL('a3s5_test.py', deploy));
+  const result = spawnSync('python3', ['-IB', suite], { encoding: 'utf8' });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  // Dormant: nothing on the legacy path starts the A3 overlay.
+  assert.doesNotMatch(driver, /a3-compose|a3_topology|temporal_scan|bundle_verify|registry_bootstrap|a3s5_rows/);
+  assert.doesNotMatch(workflow, /a3-compose|a3_topology|temporal_scan|bundle_verify|registry_bootstrap|a3s5_rows/);
+});
+
+void test('A3 S5 the history scanner decodes the proto JSON that @temporalio/common historyToJSON emits', async t => {
+  const { historyToJSON } = await import('@temporalio/common/proto-utils');
+  const bytes = (text: string) => new TextEncoder().encode(text);
+  const json = (value: unknown) => ({ metadata: { encoding: bytes('json/plain') }, data: bytes(JSON.stringify(value)) });
+  const canary = `CANARY-${randomBytes(8).toString('hex')}`;
+  // Plain numbers stand in for the int64 `Long` fields; protobufjs `fromObject` converts them.
+  type History = Parameters<typeof historyToJSON>[0];
+  const history = historyToJSON({ events: [
+    { eventId: 1, eventType: 1, workflowExecutionStartedEventAttributes: {
+      workflowType: { name: 'goal' }, taskQueue: { name: 'q', kind: 1 }, input: { payloads: [json({ goal: 'g' })] },
+      header: { fields: { h: json('x') } }, memo: { fields: { m: { metadata: { encoding: bytes('binary/null') } } } } } },
+    { eventId: 2, eventType: 10, activityTaskScheduledEventAttributes: { activityId: '5', activityType: { name: 'reason' } } },
+    { eventId: 3, eventType: 11, activityTaskStartedEventAttributes: { scheduledEventId: 2, attempt: 1, identity: 'w' } },
+    { eventId: 4, eventType: 13, activityTaskFailedEventAttributes: { scheduledEventId: 2, startedEventId: 3, failure: {
+      message: 'm', applicationFailureInfo: { type: 'GOAL_REASONING_RECONCILIATION_REQUIRED', nonRetryable: true,
+        details: { payloads: [json('d')] } } } } },
+    { eventId: 5, eventType: 26, workflowExecutionSignaledEventAttributes: { signalName: 'redrive', input: { payloads: [json({ note: canary })] } } },
+    { eventId: 6, eventType: 2, workflowExecutionCompletedEventAttributes: { result: { payloads: [json(true)] } } },
+  ] } as unknown as History);
+  const dir = mkdtempSync(join(tmpdir(), 'a3s5-history-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'history.json');
+  writeFileSync(file, history);
+  const probe = [
+    'import json, runpy, sys',
+    's = runpy.run_path(sys.argv[1]); h = json.load(open(sys.argv[2]))',
+    "scan = s['_Scan']({'canary': [sys.argv[3]]})",
+    'kinds = []',
+    "for e in h['events']:",
+    "    kind = s['_event_type'](e); s['_attributes'](e, kind); kinds.append(kind); scan.walk(e, 'other')",
+    "print(json.dumps({'payloads': scan.payloads, 'findings': sorted(scan.findings), 'kinds': kinds}))",
+  ].join('\n');
+  const result = spawnSync('python3', ['-IB', '-c', probe, script('temporal_scan.py'), file, canary], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(!result.stdout.includes(canary), 'scanner output carries no canary');
+  const out = JSON.parse(result.stdout) as { payloads: number; findings: string[]; kinds: string[] };
+  assert.equal(out.payloads, 6);
+  assert.deepEqual(out.findings, ['canary@signal']);
+  assert.equal(out.kinds[4], 'EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED');
 });
 
 void test('A3 S1 the driver selects the legacy contract before any Docker call, and v2 ships dormant', () => {

@@ -24,6 +24,11 @@ PROTOCOL_VERSION = 1
 SCHEDULE = {
     "BR-02": (("stop", 1), ("start", 1)),
     "BR-09": (("pause", 1), ("unpause", 1)),
+    # A3 S5 (design §3.3): control's two BR-10 operations. `grant-fence` holds the builder turn after
+    # selection and one counted search, revokes the grant, records both revisions and the ack, then
+    # releases. `reader-fault`/`reader-restore` hold and lift a fault on the critic's protected reader.
+    # Schema-only: dormant until the S6 candidate and the real lane exist.
+    "BR-10": (("grant-fence", 1), ("reader-fault", 1), ("reader-restore", 1)),
     "BR-16": (("jwt-fixture", 1),),
     "BR-18": (("probe", 2),),
     "BR-24": (("resource-mark", 1),),

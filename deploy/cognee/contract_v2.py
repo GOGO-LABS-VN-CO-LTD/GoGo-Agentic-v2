@@ -89,12 +89,26 @@ def validate_partition_probe(value, run_id, candidate_sha):
 
 
 TEMPORAL_ROW = {"verdict", "code", "activityIds", "participants", "auditDigest", "readbackDigest"}
+# A3 S5 (design §3.4): the rows temporal.json may carry, and the redacted scan counters.
+TEMPORAL_ROWS = ("BR-02", "BR-07", "BR-10", "BR-20", "BR-27", "BR-28")
+TEMPORAL_SCAN = {"workflows", "histories", "events", "pages", "payloads", "findings", "artifactsScanned", "artifactFindings"}
 
 
 def validate_temporal(value, run_id, candidate_sha):
-    _bound(value, run_id, candidate_sha, {"version", "runId", "candidateSha", "rows", "historyDigests", "scanCoverage", "verdict"})
+    _bound(value, run_id, candidate_sha, {"version", "runId", "candidateSha", "namespace", "manifestDigest", "rows",
+                                          "historyDigests", "scan", "scanCoverage", "verdict"})
+    if value["namespace"] != run_id:
+        raise Refused("temporal_namespace")  # one namespace per run (design §3.4)
+    if type(value["manifestDigest"]) is not str or not DIGEST.fullmatch(value["manifestDigest"]):
+        raise Refused("temporal_manifest")
+    scan = value["scan"]
+    if type(scan) is not dict or set(scan) != TEMPORAL_SCAN or not all(type(scan[key]) is int and scan[key] >= 0 for key in scan):
+        raise Refused("temporal_scan")
+    if scan["histories"] != scan["workflows"] or scan["histories"] != len(value["historyDigests"]) \
+            or scan["artifactsScanned"] != len(TEN_FILES):
+        raise Refused("temporal_scan")  # one history per manifest workflow, all ten files scanned
     rows = value["rows"]
-    if type(rows) is not dict or not rows or not all(type(row) is str and re.fullmatch(r"BR-\d{2}", row) for row in rows):
+    if type(rows) is not dict or not rows or not all(row in TEMPORAL_ROWS for row in rows):
         raise Refused("temporal_rows")
     for entry in rows.values():
         _verdict(entry, TEMPORAL_ROW)
@@ -109,6 +123,9 @@ def validate_temporal(value, run_id, candidate_sha):
         raise Refused("temporal_history")
     if value["scanCoverage"] != "all-ten-files" or value["verdict"] not in VERDICTS:
         raise Refused("temporal_verdict")
+    # A finding anywhere fails BR-20; a receipt cannot carry findings beside a non-failing BR-20.
+    if (scan["findings"] or scan["artifactFindings"]) and rows.get("BR-20", {}).get("verdict") != "fail":
+        raise Refused("temporal_scan_finding_hidden")
     # The run verdict follows the rows: pass only when every row passed, otherwise the worst row.
     verdicts = {entry["verdict"] for entry in rows.values()}
     expected = "fail" if "fail" in verdicts else "blocked" if "blocked" in verdicts else "pass"

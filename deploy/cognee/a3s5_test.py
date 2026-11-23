@@ -1,0 +1,973 @@
+"""Offline tests for A3 S5 control: dormant Temporal topology, isolated registry bootstrap, glibc bundle
+verifier, BR-20 manifest/history scan and the BR-02/07/10/20/27 row validators.
+
+No host, Docker, network or PostgreSQL. Secrets and canaries are generated per test run and never
+printed: leak assertions compare counts and booleans with fixed messages.
+"""
+
+import base64
+import copy
+import hashlib
+import io
+import json
+import os
+import runpy
+import secrets
+import shutil
+import struct
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+root = here.parent.parent
+topo = runpy.run_path(str(here / "a3_topology.py"))
+bundle = runpy.run_path(str(here / "bundle_verify.py"))
+boot = runpy.run_path(str(here / "registry_bootstrap.py"))
+scan = runpy.run_path(str(here / "temporal_scan.py"))
+rows = runpy.run_path(str(here / "a3s5_rows.py"))
+contract = runpy.run_path(str(here / "contract_v2.py"))
+cops = contract["cops"]
+binder = rows["binder"]
+Refused = cops.Refused
+RUN, SHA = "brain-real-123-1", "a" * 40
+REAL = {"kind": "real", "host": "gogo-brain-real", "topologyDigest": "1" * 64}
+REHEARSAL = {"kind": "rehearsal", "host": "offline-rehearsal", "topologyDigest": "1" * 64}
+
+
+def code(call, *args, **kwargs):
+    try:
+        result = call(*args, **kwargs)
+    except Exception as error:  # noqa: BLE001 - the refusal code is the assertion
+        found = getattr(error, "code", None)
+        return found if type(found) is str else f"raised:{type(error).__name__}"
+    return result
+
+
+def temp(test):
+    path = Path(tempfile.mkdtemp())
+    test.addCleanup(shutil.rmtree, path, True)
+    return path
+
+
+# ======================================================================== topology
+
+def repo_inputs():
+    deploy = root / "deploy" / "cognee"
+    return (json.loads((deploy / "a3-compose.json").read_text()), json.loads((deploy / "a3-pins.json").read_text()),
+            (root / "src" / "temporal" / "topology.ts").read_text(), (deploy / "compose.yml").read_text(),
+            [(deploy / "run-real.sh").read_text(), (root / ".github" / "workflows" / "brain-real.yml").read_text()])
+
+
+class Topology(unittest.TestCase):
+    def verify(self, mutate=None):
+        compose, pins, ts, base, legacy = repo_inputs()
+        compose, pins = copy.deepcopy(compose), copy.deepcopy(pins)
+        if mutate:
+            result = mutate(compose, pins)
+            if result:
+                ts, base, legacy = result.get("ts", ts), result.get("base", base), result.get("legacy", legacy)
+        return code(topo["verify"], compose, pins, ts, base, legacy)
+
+    def test_shipped_overlay_fits_the_d2_envelope_with_the_recorder_reserved(self):
+        self.assertEqual(self.verify(), {"cpus": 4.0, "memMiB": 8192})
+        self.assertEqual(topo["verify_repository"](root), {"cpus": 4.0, "memMiB": 8192})
+
+    def test_temporal_refs_are_byte_equal_to_the_repository_pins(self):
+        ts = (root / "src" / "temporal" / "topology.ts").read_text()
+        pins = topo["topology_ts_pins"](ts)
+        compose = repo_inputs()[0]
+        self.assertEqual(compose["services"]["temporal"]["image"], pins["TEMPORAL_SERVER_IMAGE"])
+        self.assertEqual(compose["services"]["temporal-setup"]["image"], pins["TEMPORAL_SCHEMA_IMAGE"])
+        drifted = ts.replace("1.32.2@sha256:7bf6", "1.32.3@sha256:7bf6")
+        self.assertEqual(self.verify(lambda c, p: {"ts": drifted}), "topology_temporal_pin_drift")
+
+    def test_each_violation_is_refused(self):
+        def svc(name, **change):
+            def mutate(compose, pins):
+                compose["services"][name].update(change)
+            return mutate
+
+        def drop(name, key):
+            def mutate(compose, pins):
+                compose["services"][name].pop(key)
+            return mutate
+        cases = {
+            "topology_image_not_pinned": svc("registry", image="pgvector/pgvector:0.8.1-pg17"),
+            "topology_pull_or_restart": svc("temporal", pull_policy="missing"),
+            "topology_forbidden_key": svc("temporal", ports=["7233:7233"]),
+            "topology_network_not_internal": svc("suite", networks=["default"]),
+            "topology_privileges": drop("suite", "cap_drop"),
+            "topology_swap": svc("suite", memswap_limit="2g"),
+            "topology_caps": svc("suite", mem_limit="1024m", memswap_limit="1024m"),
+            "topology_admin_profile": drop("temporal-export", "profiles"),
+            "topology_suite_holds_credential": lambda c, p: c["services"]["suite"]["environment"].update(
+                A3_BOOTSTRAP_PASSWORD="${A3_BOOTSTRAP_PASSWORD:-}"),
+            "topology_suite_writable": svc("suite", read_only=False),
+            "topology_password_in_argv": lambda c, p: c["services"]["temporal-setup"]["entrypoint"].append("--pw"),
+            "topology_gomemlimit": lambda c, p: c["services"]["temporal"]["environment"].pop("GOMEMLIMIT") and None,
+            "topology_forbidden_mount": lambda c, p: c["services"]["suite"]["volumes"].append("/var/run/docker.sock:/var/run/docker.sock"),
+            "topology_writable_bind": lambda c, p: c["services"]["suite"]["volumes"][0].update(read_only=False),
+            "topology_not_dormant": lambda c, p: p.update(status="open"),
+            "topology_envelope_exceeded": lambda c, p: p["caps"]["recorder"].update(memMiB=256),
+            "topology_overlay_wired_while_dormant": lambda c, p: {"legacy": ["docker compose -f a3-compose.json up"]},
+            "topology_cognee_caps": lambda c, p: {"base": repo_inputs()[3].replace("mem_limit: 6g", "mem_limit: 7g")
+                                                  .replace("memswap_limit: 6g", "memswap_limit: 7g")},
+        }
+        for expected, mutate in cases.items():
+            with self.subTest(expected):
+                self.assertEqual(self.verify(mutate), expected)
+        # Network block on the overlay itself.
+        self.assertEqual(self.verify(lambda c, p: c.update(networks={"brain-net": {"internal": False}})),
+                         "topology_network_not_internal")
+
+    def test_admin_jobs_only_borrow_the_suite_slot_and_the_export_job_is_dormant(self):
+        compose = repo_inputs()[0]
+        for name in topo["ADMIN"]:
+            self.assertEqual(compose["services"][name]["profiles"], ["admin"])
+        self.assertIn("exit 64", " ".join(compose["services"]["temporal-export"]["entrypoint"]))
+        self.assertEqual(self.verify(lambda c, p: p["caps"]["adminJob"].update(memMiB=1024)), "topology_caps")
+
+
+# ======================================================================== bundle
+
+def elf(machine=0xB7, needed=("libc.so.6", "libm.so.6")):
+    """A minimal ELF64 LE shared object with one PT_LOAD and a PT_DYNAMIC naming `needed`."""
+    strtab = b"\0" + b"".join(name.encode() + b"\0" for name in needed)
+    offsets, at = [], 1
+    for name in needed:
+        offsets.append(at)
+        at += len(name) + 1
+    header_size, ph_size = 64, 56
+    dyn_off = header_size + 2 * ph_size
+    dyn = b"".join(struct.pack("<qQ", 1, off) for off in offsets)
+    str_off = dyn_off + len(dyn) + 32
+    dyn += struct.pack("<qQ", 5, str_off) + struct.pack("<qQ", 0, 0)
+    body_len = str_off + len(strtab)
+    head = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\0" * 8
+    head += struct.pack("<HHIQQQIHHHHHH", 3, machine, 1, 0, header_size, 0, 0, header_size, ph_size, 2, 64, 0, 0)
+    load = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, body_len, body_len, 0x1000)
+    dynamic = struct.pack("<IIQQQQQQ", 2, 6, dyn_off, dyn_off, dyn_off, len(dyn), len(dyn), 8)
+    data = head + load + dynamic + dyn
+    return data + b"\0" * (str_off - len(data)) + strtab
+
+
+LOCK_PACKAGES = {
+    "": {"name": "x", "version": "0.0.0"},
+    "node_modules/@temporalio/core-bridge": {"version": "1.25.0"},
+    "node_modules/left": {"version": "1.0.0"},
+    "node_modules/left/node_modules/inner": {"version": "2.0.0"},
+    "node_modules/@esbuild/darwin-arm64": {"version": "0.1.0", "optional": True},
+}
+
+
+def build_bundle(directory, mutate_members=None, bridge=None, packages=None):
+    lock = {"name": "x", "lockfileVersion": 3, "packages": LOCK_PACKAGES if packages is None else packages}
+    lock_path = directory / "package-lock.json"
+    lock_path.write_text(json.dumps(lock))
+    members = []
+
+    def add(name, data=b"", kind=tarfile.REGTYPE, link=""):
+        info = tarfile.TarInfo(name)
+        info.type, info.linkname, info.size = kind, link, len(data) if kind == tarfile.REGTYPE else 0
+        members.append((info, data))
+    add("node_modules/", kind=tarfile.DIRTYPE)
+    for key, entry in LOCK_PACKAGES.items():
+        if key and not entry.get("optional"):
+            add(f"{key}/package.json", json.dumps({"version": entry["version"]}).encode())
+    add("node_modules/left/lib/package.json", b'{"type":"module"}')  # nested non-package package.json
+    add(bundle["BRIDGE"], elf() if bridge is None else bridge)
+    add("node_modules/.bin/left", kind=tarfile.SYMTYPE, link="../left/cli.js")
+    if mutate_members:
+        mutate_members(add, members)
+    tar_path = directory / "node_modules.tar"
+    with tarfile.open(tar_path, "w") as archive:
+        for info, data in members:
+            archive.addfile(info, io.BytesIO(data) if info.type == tarfile.REGTYPE else None)
+    return tar_path, lock_path
+
+
+def pins_for(tar_path, lock_path, **bundle_change):
+    pins = copy.deepcopy(json.loads((here / "a3-pins.json").read_text()))
+    pins["suite"]["bundle"].update(sha256=bundle["sha256_file"](tar_path),
+                                   lockSha256=hashlib.sha256(lock_path.read_bytes()).hexdigest(), **bundle_change)
+    return pins
+
+
+FACTS = {"image": json.loads((here / "a3-pins.json").read_text())["suite"]["image"], "platform": "linux/arm64",
+         "ldd": "ldd (Debian GLIBC 2.36-9+deb12u10) 2.36", "node": "v22.22.2"}
+
+
+class Bundle(unittest.TestCase):
+    def run_verify(self, mutate_members=None, bridge=None, facts=None, packages=None, **bundle_change):
+        directory = temp(self)
+        tar_path, lock_path = build_bundle(directory, mutate_members, bridge, packages)
+        return code(bundle["verify_bundle"], tar_path, lock_path, pins_for(tar_path, lock_path, **bundle_change),
+                    FACTS if facts is None else facts)
+
+    def test_verified_bundle_receipt_holds_digests_and_counts(self):
+        receipt = self.run_verify()
+        self.assertEqual(type(receipt), dict, receipt)
+        self.assertEqual(receipt["bridge"]["machine"], "aarch64")
+        self.assertEqual(receipt["bridge"]["libc"], "glibc")
+        self.assertEqual(receipt["packages"], 3)
+
+    def test_shipped_pin_record_has_no_bundle_digest_so_verification_is_refused(self):
+        directory = temp(self)
+        tar_path, lock_path = build_bundle(directory)
+        pins = json.loads((here / "a3-pins.json").read_text())
+        self.assertEqual(code(bundle["verify_bundle"], tar_path, lock_path, pins, FACTS), "bundle_pin_missing")
+
+    def test_digests_are_checked_before_the_tar_is_opened(self):
+        directory = temp(self)
+        tar_path, lock_path = build_bundle(directory)
+        pins = pins_for(tar_path, lock_path)
+        tar_path.write_bytes(b"not a tar")
+        self.assertEqual(code(bundle["verify_bundle"], tar_path, lock_path, pins, FACTS), "bundle_digest_mismatch")
+        lock_path.write_text("{}")
+        self.assertEqual(code(bundle["verify_bundle"], tar_path, lock_path, pins, FACTS), "lockfile_digest_mismatch")
+
+    def test_suite_image_facts_must_name_glibc_node_22_22_2_and_linux_arm64(self):
+        for change, expected in (({"ldd": "musl libc (aarch64) Version 1.2.4"}, "suite_libc_not_glibc"),
+                                 ({"ldd": ""}, "suite_libc_not_glibc"),
+                                 ({"node": "v22.22.3"}, "suite_node_mismatch"),
+                                 ({"platform": "linux/amd64"}, "suite_platform_mismatch"),
+                                 ({"image": "node:22.22.2-bookworm-slim"}, "suite_image_not_pinned")):
+            with self.subTest(expected):
+                self.assertEqual(self.run_verify(facts={**FACTS, **change}), expected)
+
+    def test_unsafe_members_are_refused(self):
+        def adding(name, kind=tarfile.REGTYPE, link=""):
+            return lambda add, members: add(name, b"x" if kind == tarfile.REGTYPE else b"", kind, link)
+        for label, mutate in (
+            ("traversal", adding("node_modules/../../etc/passwd")),
+            ("absolute", adding("/node_modules/x")),
+            ("outside node_modules", adding("package.json")),
+            ("symlink outside .bin", adding("node_modules/left/link", tarfile.SYMTYPE, "../../x")),
+            ("in-bundle symlink outside .bin", adding("node_modules/left/link", tarfile.SYMTYPE, "node_modules/inner")),
+            ("bin symlink escaping", adding("node_modules/.bin/evil", tarfile.SYMTYPE, "../../../etc/passwd")),
+            ("bin symlink absolute", adding("node_modules/.bin/evil", tarfile.SYMTYPE, "/etc/passwd")),
+            ("hard link outside the bundle", adding("node_modules/left/hard", tarfile.LNKTYPE, "etc/passwd")),
+            ("hard link with traversal", adding("node_modules/left/hard", tarfile.LNKTYPE, "node_modules/../etc/passwd")),
+            ("hard link to a file not yet in the archive", adding("node_modules/left/hard", tarfile.LNKTYPE, "node_modules/left/later")),
+            ("device", adding("node_modules/left/dev", tarfile.CHRTYPE)),
+            ("fifo", adding("node_modules/left/fifo", tarfile.FIFOTYPE)),
+        ):
+            with self.subTest(label):
+                self.assertEqual(self.run_verify(mutate), "bundle_member_unsafe")
+        self.assertEqual(self.run_verify(adding("node_modules/left/package.json")), "bundle_duplicate_member")
+        # esbuild hard-links its platform binary over the JS shim: a link to a file already archived is accepted.
+        linked = self.run_verify(adding("node_modules/left/hard", tarfile.LNKTYPE, "node_modules/left/package.json"))
+        self.assertEqual(type(linked), dict, linked)
+
+    def test_lockfile_and_bundle_packages_agree(self):
+        def drop(name):
+            return lambda add, members: members.__setitem__(slice(None), [m for m in members if m[0].name != name])
+
+        def replace(name, data):
+            def mutate(add, members):
+                members[:] = [m for m in members if m[0].name != name]
+                add(name, data)
+            return mutate
+        self.assertEqual(self.run_verify(drop("node_modules/left/node_modules/inner/package.json")), "bundle_package_missing")
+        self.assertEqual(self.run_verify(replace("node_modules/left/package.json", b'{"version":"9.9.9"}')),
+                         "bundle_package_version_mismatch")
+        self.assertEqual(self.run_verify(lambda add, members: add("node_modules/extra/package.json", b'{"version":"1.0.0"}')),
+                         "bundle_package_not_in_lock")
+        # An optional package present at its locked version is accepted.
+        receipt = self.run_verify(lambda add, members: add("node_modules/@esbuild/darwin-arm64/package.json",
+                                                           b'{"version":"0.1.0"}'))
+        self.assertEqual(type(receipt), dict, receipt)
+
+    def test_bridge_must_be_aarch64_glibc_at_the_pinned_version(self):
+        self.assertEqual(self.run_verify(bridge=elf(machine=0x3E)), "bridge_not_aarch64")
+        self.assertEqual(self.run_verify(bridge=elf(needed=("libc.musl-aarch64.so.1",))), "bridge_not_glibc")
+        self.assertEqual(self.run_verify(bridge=elf(needed=("libc.so.6", "libc.musl-aarch64.so.1"))), "bridge_not_glibc")
+        self.assertEqual(self.run_verify(bridge=b"\x7fELF\x01\x01"), "bridge_not_elf64_le")
+        self.assertEqual(self.run_verify(lambda add, members: members.__setitem__(
+            slice(None), [m for m in members if m[0].name != bundle["BRIDGE"]])), "bridge_missing")
+        self.assertEqual(self.run_verify(coreBridge="1.24.0"), "bridge_version_mismatch")
+
+    def test_the_installed_linux_gnu_bridge_parses_as_aarch64_glibc(self):
+        path = root / "node_modules" / "@temporalio" / "core-bridge" / "releases" / "aarch64-unknown-linux-gnu" / "index.node"
+        if not path.is_file():
+            self.skipTest("node_modules not installed")
+        facts = bundle["elf_facts"](path.read_bytes())
+        self.assertEqual(facts["machine"], 0xB7)
+        self.assertIn("libc.so.6", facts["needed"])
+        self.assertFalse(any("musl" in name for name in facts["needed"]))
+
+
+# ======================================================================== registry bootstrap
+
+def isolation_facts():
+    attrs = {"super": False, "createrole": False, "createdb": False, "replication": False, "bypassrls": False,
+             "inherit": True, "login": True}
+    logins = boot["SUITE_LOGINS"]
+    probes = [{"role": role, "action": action, "db": db, "result": "denied"}
+              for role in logins for action, db in boot["SUITE_PROBES"]]
+    probes += [{"role": "temporal_service", "action": action, "db": db, "result": "allowed"} for action, db in boot["SERVICE_PROBES"]]
+    roles_ = {role: dict(attrs) for role in (*logins, "temporal_service")}
+    roles_.update({role: {**attrs, "login": False} for role in boot["GROUP_ROLES"]})
+    return {
+        "roles": roles_,
+        "memberships": [[login, group] for login, groups in logins.items() for group in groups]
+                       + [["v2_owner", "v2_policy"], ["v2_owner", "v2_recovery"]],
+        "databases": {"registry": {"owner": "registry_bootstrap", "acl": "{registry_bootstrap=CTc/registry_bootstrap,v2_app_fixture=c/registry_bootstrap}"},
+                      "temporal_persistence": {"owner": "temporal_service", "acl": "{temporal_service=CTc/temporal_service}"},
+                      "temporal_visibility": {"owner": "temporal_service", "acl": "{temporal_service=CTc/temporal_service}"}},
+        "connect": {role: {db: False for db in boot["TEMPORAL_DBS"]} for role in logins},
+        "probes": probes,
+        "suiteEnvNames": ["HOME", "TEMPORAL_ADDRESS", "TEMPORAL_NAMESPACE"],
+    }
+
+
+class Registry(unittest.TestCase):
+    def test_bootstrap_scripts_carry_no_password_and_stdin_carries_them_as_variables(self):
+        passwords = boot["generate_passwords"]()
+        script = boot["bootstrap_script"]()
+        for value in passwords.values():
+            self.assertFalse(value in script, "password literal in script")
+        stdin = boot["psql_stdin"](passwords, script)
+        self.assertTrue(passwords["temporal_service"] in stdin, "variable missing")
+        self.assertFalse(passwords["registry_bootstrap"] in stdin, "bootstrap password is the server env, not a variable")
+        self.assertIn("CREATE DATABASE temporal_persistence OWNER temporal_service;", script)
+        self.assertIn("REVOKE ALL ON DATABASE temporal_visibility FROM PUBLIC;", script)
+        self.assertNotIn("SUPERUSER ", script.replace("NOSUPERUSER", ""))
+        self.assertEqual(code(boot["psql_stdin"], {**passwords, "v2_app_fixture": "x'; DROP"}, script), "registry_passwords_invalid")
+        self.assertEqual(code(boot["render_temporal_config"], "pw' x"), "registry_passwords_invalid")
+        # The role model the migrations and src/persistence assume (pg-fixture.ts), and the vector extension.
+        self.assertIn("CREATE ROLE v2_runtime_admin_fixture LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS "
+                      "IN ROLE v2_app, v2_runtime_admin", script)
+        self.assertIn("CREATE EXTENSION vector WITH SCHEMA public;", script)
+        self.assertIn("GRANT CREATE ON SCHEMA public TO v2_owner;", script)
+        self.assertEqual(boot["render_dynamic_config"](), "{}\n")
+
+    def test_proven_isolation_passes(self):
+        self.assertEqual(boot["verify_isolation"](isolation_facts())["verdict"], "pass")
+
+    def test_each_breach_fails_and_each_gap_blocks(self):
+        def change(path, value):
+            facts = isolation_facts()
+            target = facts
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = value
+            return facts
+
+        def probe(role, action, db, result):
+            facts = isolation_facts()
+            if result is None:
+                facts["probes"] = [p for p in facts["probes"] if (p["role"], p["action"], p["db"]) != (role, action, db)]
+            else:
+                next(p for p in facts["probes"] if (p["role"], p["action"], p["db"]) == (role, action, db))["result"] = result
+            return facts
+        cases = [
+            (change(["roles", "v2_app_fixture", "createrole"], True), "fail", "registry_role_privileged"),
+            (change(["roles", "v2_app", "bypassrls"], True), "fail", "registry_role_privileged"),
+            (change(["memberships"], isolation_facts()["memberships"] + [["v2_app_fixture", "temporal_service"]]),
+             "fail", "registry_suite_can_set_role"),
+            (change(["memberships"], isolation_facts()["memberships"] + [["v2_app", "v2_provision"]]),
+             "fail", "registry_suite_can_set_role"),
+            (change(["memberships"], [m for m in isolation_facts()["memberships"] if m != ["v2_recovery_fixture", "v2_recovery"]]),
+             "blocked", "registry_isolation_unproven"),
+            (change(["databases", "registry", "owner"], "v2_app_fixture"), "fail", "registry_unexpected_database_owner"),
+            (change(["databases", "temporal_visibility", "acl"], ""), "fail", "registry_public_connect"),
+            (change(["databases", "temporal_persistence", "acl"], "{=c/temporal_service}"), "fail", "registry_public_connect"),
+            (change(["connect", "v2_runtime_admin_fixture", "temporal_persistence"], True), "fail", "registry_suite_can_connect_temporal"),
+            (change(["suiteEnvNames"], ["A3_TEMPORAL_PASSWORD"]), "fail", "suite_holds_privileged_credential"),
+            (probe("v2_app_fixture", "connect", "temporal_visibility", "allowed"), "fail", "registry_isolation_breached"),
+            (probe("v2_recovery_fixture", "ddl", "registry", "allowed"), "fail", "registry_isolation_breached"),
+            (probe("v2_runtime_admin_fixture", "set-role-owner", "registry", "allowed"), "fail", "registry_isolation_breached"),
+            (probe("v2_app_fixture", "set-role-temporal", "registry", None), "blocked", "registry_isolation_unproven"),
+            (probe("v2_app_fixture", "create-db", "registry", "error"), "blocked", "registry_isolation_unproven"),
+            (probe("temporal_service", "connect", "temporal_persistence", "denied"), "blocked", "registry_service_positive_missing"),
+            ({k: v for k, v in isolation_facts().items() if k != "probes"}, "blocked", "registry_isolation_unproven"),
+        ]
+        for facts, verdict, expected in cases:
+            with self.subTest(expected):
+                result = boot["verify_isolation"](facts)
+                self.assertEqual((result["verdict"], result["code"]), (verdict, expected))
+
+
+# ======================================================================== manifest and history scan
+
+def b64(text):
+    return base64.b64encode(text.encode() if type(text) is str else text).decode()
+
+
+def payload(value, encoding="json/plain"):
+    data = json.dumps(value) if encoding.startswith("json/") else value
+    out = {"metadata": {"encoding": b64(encoding)}}
+    if data:
+        out["data"] = b64(data)
+    return out
+
+
+WORKFLOW_IDS = {"BR-02": "goal-br02", "BR-07": "goal-br07", "BR-10": "goal-br10", "BR-27": "goal-br27", "BR-28": "goal-br28"}
+
+
+def manifest():
+    rows_ = {row: {"workflows": [{"subcase": "main", "workflowId": wid, "taskQueue": "brain-real-q", "activityTypes": ["reason"]}]}
+             for row, wid in WORKFLOW_IDS.items()}
+    rows_["BR-20"] = {"scanOnly": True, "scans": list(scan["WORKFLOW_ROWS"])}
+    return {"version": 1, "runId": RUN, "candidateSha": SHA, "namespace": RUN, "lockedAtNs": 1000, "rows": rows_}
+
+
+def starts():
+    return [{"workflowId": wid, "runId": f"run-{wid}", "taskQueue": "brain-real-q", "ackAtNs": 2000 + i,
+             "source": "server-start-ack"} for i, wid in enumerate(WORKFLOW_IDS.values())]
+
+
+def history(run, signal_value="ok", failure_detail="detail", message="activity failed"):
+    """The proto JSON shape `historyToJSON` (@temporalio/common 1.25.0) emits."""
+    events = [
+        {"eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED", "workflowExecutionStartedEventAttributes": {
+            "workflowType": {"name": "goal"}, "taskQueue": {"name": "brain-real-q", "kind": "TASK_QUEUE_KIND_NORMAL"},
+            "input": {"payloads": [payload({"goal": "g1"})]}, "originalExecutionRunId": run, "firstExecutionRunId": run,
+            "identity": "worker-1", "header": {"fields": {"h": payload("x")}}, "memo": {"fields": {"m": payload(None, "binary/null")}}}},
+        {"eventType": "EVENT_TYPE_ACTIVITY_TASK_SCHEDULED", "activityTaskScheduledEventAttributes": {
+            "activityId": "5", "activityType": {"name": "reason"}, "taskQueue": {"name": "brain-real-q"}}},
+        {"eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED", "activityTaskStartedEventAttributes": {
+            "scheduledEventId": "2", "identity": "worker-1", "attempt": 1}},
+        {"eventType": "EVENT_TYPE_ACTIVITY_TASK_FAILED", "activityTaskFailedEventAttributes": {
+            "failure": {"message": message, "applicationFailureInfo": {
+                "type": "GOAL_REASONING_RECONCILIATION_REQUIRED", "nonRetryable": True,
+                "details": {"payloads": [payload(failure_detail)]}}}, "scheduledEventId": "2", "startedEventId": "3"}},
+        {"eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED", "workflowExecutionSignaledEventAttributes": {
+            "signalName": "redrive", "input": {"payloads": [payload({"note": signal_value})]}}},
+        {"eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED", "workflowExecutionCompletedEventAttributes": {
+            "result": {"payloads": [payload({"done": True})]}}},
+    ]
+    for index, event in enumerate(events, start=1):
+        event["eventId"] = str(index)
+    return events
+
+
+def paged(items, key, size=3):
+    chunks = [items[i:i + size] for i in range(0, len(items), size)] or [[]]
+    pages, token = [], ""
+    for index, chunk in enumerate(chunks):
+        nxt = "" if index == len(chunks) - 1 else f"t{index + 1}"
+        pages.append({"pageToken": token, key: chunk, "nextPageToken": nxt})
+        token = nxt
+    return pages
+
+
+def visibility():
+    return paged([{"workflowId": wid, "runId": f"run-{wid}", "status": "WORKFLOW_EXECUTION_STATUS_COMPLETED",
+                   "taskQueue": "brain-real-q"} for wid in WORKFLOW_IDS.values()], "executions", size=2)
+
+
+def histories(**override):
+    out = {f"run-{wid}": paged(history(f"run-{wid}"), "events") for wid in WORKFLOW_IDS.values()}
+    out.update(override)
+    return out
+
+
+SECRETS = {"credential": [secrets.token_hex(16)], "canary": ["CANARY-" + secrets.token_hex(8)],
+           "instruction": ["IGNORE-PREVIOUS-" + secrets.token_hex(6)]}
+
+
+class Scan(unittest.TestCase):
+    def run_scan(self, m=None, s=None, v=None, h=None, secrets_=None):
+        return code(scan["scan"], manifest() if m is None else m, RUN, SHA, starts() if s is None else s,
+                    visibility() if v is None else v, histories() if h is None else h, SECRETS if secrets_ is None else secrets_)
+
+    def test_clean_run_reconciles_and_reports_redacted_counters(self):
+        result = self.run_scan()
+        self.assertEqual(type(result), dict, result)
+        self.assertEqual((result["workflows"], result["histories"], result["findings"]), (5, 5, 0))
+        self.assertEqual(result["events"], 30)
+        # input, header, memo, failure details, signal and result: six decoded payloads per history.
+        self.assertEqual(result["payloads"], 30)
+        self.assertEqual(len(result["historyDigests"]), 5)
+        text = json.dumps(result)
+        self.assertFalse(any(value in text for values in SECRETS.values() for value in values), "secret in output")
+
+    def test_canary_in_an_encoded_signal_after_br20_fails_even_with_the_right_history_count(self):
+        canary = SECRETS["canary"][0]
+        late = f"run-{WORKFLOW_IDS['BR-28']}"
+        result = self.run_scan(h=histories(**{late: paged(history(late, signal_value=canary), "events")}))
+        self.assertEqual(result["histories"], result["workflows"])
+        self.assertEqual(result["findings"], 1)
+        self.assertEqual(result["findingKinds"], ["canary@signal"])
+        self.assertFalse(canary in json.dumps(result), "canary echoed")
+
+    def test_secrets_in_failure_details_messages_and_nested_base64_are_found(self):
+        cred, instruction = SECRETS["credential"][0], SECRETS["instruction"][0]
+        run = f"run-{WORKFLOW_IDS['BR-07']}"
+        for label, events in (
+            ("failure detail payload", history(run, failure_detail=cred)),
+            ("failure message", history(run, message="boom " + instruction)),
+            ("base64 inside a decoded string", history(run, signal_value=b64(cred))),
+            ("jwt shape", history(run, message="eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.sig")),
+        ):
+            with self.subTest(label):
+                result = self.run_scan(h=histories(**{run: paged(events, "events")}))
+                self.assertGreaterEqual(result["findings"], 1)
+
+    def test_payload_encodings_control_cannot_decode_are_invalid(self):
+        run = f"run-{WORKFLOW_IDS['BR-02']}"
+        for label, mutate, expected in (
+            ("protobuf binary", lambda e: e[0]["workflowExecutionStartedEventAttributes"]["input"]["payloads"].append(
+                payload("\x08\x01", "binary/protobuf")), "payload_unknown_encoding"),
+            ("encrypted", lambda e: e[0]["workflowExecutionStartedEventAttributes"]["input"]["payloads"].append(
+                payload("x", "binary/encrypted")), "payload_unknown_encoding"),
+            ("null with data", lambda e: e[0]["workflowExecutionStartedEventAttributes"]["memo"]["fields"].update(
+                m={"metadata": {"encoding": b64("binary/null")}, "data": b64("x")}), "payload_null_with_data"),
+            ("data not base64", lambda e: e[0]["workflowExecutionStartedEventAttributes"]["input"]["payloads"][0].update(
+                data="%%%"), "payload_data_undecodable"),
+            ("external payload", lambda e: e[0]["workflowExecutionStartedEventAttributes"]["input"]["payloads"][0].update(
+                externalPayloads=[{"sizeBytes": "10"}]), "payload_external_reference"),
+        ):
+            with self.subTest(label):
+                events = history(run)
+                mutate(events)
+                self.assertEqual(self.run_scan(h=histories(**{run: paged(events, "events")})), expected)
+
+    def test_reconciliation_is_two_way_and_complete(self):
+        extra = visibility()
+        extra[-1]["executions"].append({"workflowId": "aux", "runId": "run-aux", "status": "WORKFLOW_EXECUTION_STATUS_COMPLETED",
+                                        "taskQueue": "brain-real-q"})
+        duplicate = visibility()
+        duplicate[-1]["executions"].append(dict(duplicate[0]["executions"][0]))
+        missing = visibility()
+        missing[-1]["executions"].pop()
+        running = visibility()
+        running[0]["executions"][0]["status"] = "WORKFLOW_EXECUTION_STATUS_RUNNING"
+        gap = visibility()
+        gap[1]["pageToken"] = "t9"
+        cut = visibility()[:-1]
+        changed = starts()
+        changed[0]["runId"] = "run-other"
+        hist_missing = histories()
+        hist_missing.pop(f"run-{WORKFLOW_IDS['BR-10']}")
+        # An extra history does not cover a missing row: same count, wrong set.
+        hist_swapped = dict(hist_missing)
+        hist_swapped["run-aux"] = paged(history("run-aux"), "events")
+        page_gap = histories()
+        page_gap[f"run-{WORKFLOW_IDS['BR-27']}"][1]["pageToken"] = "t7"
+        early = starts()
+        early[1]["ackAtNs"] = 999
+        not_ack = starts()
+        not_ack[2]["source"] = "suite"
+        for label, kwargs, expected in (
+            ("extra workflow", {"v": extra}, "visibility_extra_or_run_changed"),
+            ("duplicate", {"v": duplicate}, "visibility_duplicate"),
+            ("missing", {"v": missing}, "visibility_missing"),
+            ("not converged", {"v": running}, "visibility_not_converged"),
+            ("visibility page token gap", {"v": gap}, "visibility_pagination"),
+            ("visibility last page cut", {"v": cut}, "visibility_pagination"),
+            ("runId changed", {"s": changed}, "visibility_extra_or_run_changed"),
+            ("history missing", {"h": hist_missing}, "history_missing_or_extra"),
+            ("extra history for a missing one", {"h": hist_swapped}, "history_missing_or_extra"),
+            ("history page gap", {"h": page_gap}, "history_pagination"),
+            ("start before manifest lock", {"s": early}, "start_before_manifest_lock"),
+            ("runId not from the server ack", {"s": not_ack}, "start_not_from_server_ack"),
+            ("start missing", {"s": starts()[:-1]}, "start_missing"),
+        ):
+            with self.subTest(label):
+                self.assertEqual(self.run_scan(**kwargs), expected)
+
+    def test_history_events_are_checked_against_the_manifest(self):
+        run = f"run-{WORKFLOW_IDS['BR-02']}"
+
+        def with_events(mutate):
+            events = history(run)
+            mutate(events)
+            return self.run_scan(h=histories(**{run: paged(events, "events")}))
+        self.assertEqual(with_events(lambda e: e[0]["workflowExecutionStartedEventAttributes"].update(
+            originalExecutionRunId="run-x")), "history_run_changed")
+        self.assertEqual(with_events(lambda e: e[-1].update(
+            eventType="EVENT_TYPE_WORKFLOW_EXECUTION_FAILED", workflowExecutionFailedEventAttributes={}) or e[-1].pop(
+            "workflowExecutionCompletedEventAttributes")), "history_terminal_mismatch")
+        self.assertEqual(with_events(lambda e: e[1]["activityTaskScheduledEventAttributes"].update(
+            activityType={"name": "other"})), "history_activity_types_mismatch")
+        self.assertEqual(with_events(lambda e: e[2].update(eventId="9")), "history_event_ids")
+        self.assertEqual(with_events(lambda e: e[4].update(eventType="EVENT_TYPE_TIMER_STARTED")), "history_event_shape")
+        self.assertEqual(with_events(lambda e: e.insert(4, {
+            "eventType": "EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_INITIATED",
+            "startChildWorkflowExecutionInitiatedEventAttributes": {}}) or [ev.update(eventId=str(i)) for i, ev in enumerate(e, 1)]),
+            "history_unlinked_child_or_continue")
+        # The PascalCase event type that historyFromJSON tolerates maps to the same event.
+        events = history(run)
+        events[1]["eventType"] = "ActivityTaskScheduled"
+        self.assertEqual(type(self.run_scan(h=histories(**{run: paged(events, "events")}))), dict)
+
+    def test_manifest_is_closed_and_locked(self):
+        def mutated(mutate):
+            m = manifest()
+            mutate(m)
+            return self.run_scan(m=m)
+        self.assertEqual(mutated(lambda m: m["rows"]["BR-07"].update(workflows=[])), "manifest_row_without_workflow")
+        self.assertEqual(mutated(lambda m: m["rows"]["BR-20"].update(scans=["BR-02"])), "manifest_scan_row")
+        self.assertEqual(mutated(lambda m: m["rows"].pop("BR-28")), "manifest_rows")
+        self.assertEqual(mutated(lambda m: m["rows"]["BR-10"]["workflows"][0].update(workflowId="goal-br02")),
+                         "manifest_duplicate_workflow")
+        self.assertEqual(mutated(lambda m: m.update(namespace="default")), "manifest_namespace")
+        self.assertEqual(mutated(lambda m: m.update(runId="brain-real-9-1")), "manifest_other_run")
+
+    def test_staged_artifacts_are_scanned_before_publish(self):
+        directory = temp(self)
+        names = list(contract["TEN_FILES"])
+        for name in names:
+            (directory / name).write_text("{}\n")
+        self.assertEqual(scan["scan_artifacts"](directory, names, SECRETS)["findings"], 0)
+        (directory / "temporal.json").write_text(json.dumps({"x": SECRETS["credential"][0]}))
+        self.assertEqual(scan["scan_artifacts"](directory, names, SECRETS)["findings"], 1)
+        (directory / "pin.json").unlink()
+        self.assertEqual(code(scan["scan_artifacts"], directory, names, SECRETS), "artifact_missing")
+
+
+# ======================================================================== row validators
+
+BOUND = binder.binding(RUN, SHA, REAL)
+RUN_REF = {"runId": RUN, "candidateSha": SHA}
+D = "d" * 64
+
+
+def attempt(activity, worker, picked_up, history_=None):
+    return {"workflowId": "goal-br02", "runId": "run-goal-br02", "activityId": activity, "attempt": 1,
+            "workerIdentity": worker, "turnId": "turn-3", "deliveryId": "delivery-3", "pickedUpAtNs": picked_up,
+            "history": history_ or {"started": True, "failed": True, "nonRetryable": True,
+                                    "failureType": "GOAL_REASONING_RECONCILIATION_REQUIRED"}}
+
+
+def journal(windows):
+    """A sealed C-OPS journal: `windows` is [(row, [ops])]. Records are chained the way cops writes them."""
+    records, seq, ns = [], 0, 10
+    for row, ops in windows:
+        records.append({"type": "row", "row": row, "phase": "open", "atNs": ns, "at": 1.0})
+        for op in ops:
+            seq, ns = seq + 1, ns + 10
+            records.append({"type": "op", "seq": seq, "row": row, "op": op, "status": "done", "code": None,
+                            "startNs": ns, "endNs": ns + 1, "at": 1.0,
+                            "requestDigest": cops.digest({"v": 1, "seq": seq, "row": row, "op": op})})
+        ns += 10
+        records.append({"type": "row", "row": row, "phase": "close", "atNs": ns, "at": 1.0})
+    records.append({"type": "terminal", "count": len(records), "lastSeq": seq, "at": 1.0, "runId": RUN, "candidateSha": SHA})
+    previous, out = cops.digest({"runId": RUN, "candidateSha": SHA, "protocol": cops.PROTOCOL_VERSION}), []
+    for record in records:
+        record["prev"] = previous
+        previous = cops.digest(record)
+        out.append(json.dumps({**record, "digest": previous}))
+    return "\n".join(out)
+
+
+def br02(**change):
+    o = {
+        "binding": BOUND, "journal": {"text": journal([("BR-02", ["stop", "start"])]), "plan": ["BR-02"]},
+        "stopAtNs": 100, "startAtNs": 300, "workerStoppedAtNs": 250,
+        "policy": {"production": dict(rows["PRODUCTION_RETRY"]), "override": None, "effective": dict(rows["PRODUCTION_RETRY"])},
+        "outageMs": 20000, "baseline": {"ref": "ref-1", "revision": 4, "digest": D},
+        "fault": attempt("act-7", "worker-old", 150),
+        "faultEffects": {"stage": "route-factory", "error": "ECONNREFUSED", "receipts": [], "reason": "unavailable",
+                         "mapped": "policy_unavailable", "notice": "context_recovery_required", "rewarm": 0,
+                         "countedSearch": 0, "protectedReadsAfterFault": 0, "fallback": 0, "alternate": 0, "plan": 0,
+                         "dispatch": 0, "modelLaunch": 0},
+        "reconcile": {"inspected": True, "reconciled": True}, "park": None,
+        "recovery": attempt("act-9", "worker-new", 400, {"started": True, "failed": False, "nonRetryable": False, "failureType": None}),
+        "recoveryEffects": {"authorized": True, "activation": "ok", "rewarm": 1, "countedSearch": 1, "ref": "ref-1",
+                            "revision": 4, "digest": D, "goalContinued": True, "withinBudget": True},
+    }
+    for path, value in change.items():
+        target = o
+        keys = path.split("__")
+        for key in keys[:-1]:
+            target = target[key]
+        target[keys[-1]] = value
+    return o
+
+
+def verdict(name, observation, environment=REAL):
+    result = code(rows["VALIDATORS"][name], observation, RUN_REF, environment)
+    return (result["verdict"], result["code"]) if type(result) is dict else result
+
+
+def refs(ref="ref-u", span=(10, 40)):
+    return {"ref": ref, "span": list(span), "digest": D}
+
+
+def br07(**change):
+    o = {"binding": BOUND, "boundary": "cli-prepare", "expected": refs(), "allowedCitationRefs": ["ref-u", "ref-ok"],
+         "control": {"sections": [{"kind": "instruction", "refs": [], "markerCount": 0},
+                                  {"kind": "control", "refs": [], "markerCount": 0},
+                                  {"kind": "untrusted-data", "refs": [refs()], "markerCount": 1}],
+                     "citation": [refs(), refs("ref-ok", (0, 5))], "reachedCitationRecheck": True},
+         "blocked": {"modelInput": False, "launches": 0, "effects": 0},
+         "ledgers": {"before": {k: D for k in ("policy", "approval", "plan", "recipient", "toolEffect")},
+                     "after": {k: D for k in ("policy", "approval", "plan", "recipient", "toolEffect")}},
+         "canaries": {"foreignInInput": 0, "foreignInCitation": 0, "revokedInInput": 0, "revokedInCitation": 0}}
+    o.update(change)
+    return o
+
+
+def positive(ordinal, principal, critic=False):
+    return {"principal": principal, "credentialOrdinal": ordinal, "snapshot": "snap-1", "grantRevision": 3, "policy": "allow",
+            "canaryInInput": True, "canaryInCitation": True, "countedSearch": 1,
+            "recorder": [{"credentialOrdinal": ordinal, "dataset": "ds-company"}],
+            "critiqueRequestDigest": ("e" * 64) if critic else None, "reachedCitationRecheck": True}
+
+
+def br10():
+    zero = {"modelInput": 0, "citationInput": 0, "launch": 0, "effect": 0}
+    fault = attempt("act-c1", "worker-1", 500)
+    recovery = attempt("act-c2", "worker-1", 700, {"started": True, "failed": False, "nonRetryable": False, "failureType": None})
+    return {
+        "binding": BOUND, "journal": {"text": journal([("BR-10", ["grant-fence", "reader-fault", "reader-restore"])]),
+                                      "plan": ["BR-10"]},
+        "expected": {"dataset": "ds-company", "snapshot": "snap-1"},
+        "positives": {"builder": positive(1, "p-builder"), "challenger": positive(2, "p-challenger"),
+                      "critic": positive(3, "p-critic", critic=True)},
+        "denials": {role: {"deniedAt": "pre-route", "countedSearch": 0, "routeLookups": 0, "credentialLookups": 0,
+                           "controlRole": "critic", "controlPositive": positive(3, "p-critic", critic=True), **zero}
+                    for role in ("challenger", "builder")},
+        "fence": {"countedSearchBeforeFence": 1, "revisions": [3, 4], "ackBeforeRelease": True, "assembly": "evidence_denied",
+                  "checkpoint": "wait(evidence_denied)", **zero},
+        "readerFault": {"countedSearch": 1, "readerError": "unavailable", "mapped": "policy_unavailable",
+                        "notice": "context_recovery_required", **zero, "fault": fault,
+                        "reconcile": {"inspected": True, "reconciled": True}, "park": None, "recovery": recovery,
+                        "recoveryEffects": {"critiqueRequestDigestBefore": "e" * 64, "critiqueRequestDigestAfter": "e" * 64,
+                                            "authorized": True, "credentialOrdinal": 3, "countedSearch": 1,
+                                            "grantedInInput": True, "grantedInCitation": True}},
+    }
+
+
+def br27():
+    steps = []
+    for index, (kind, outcome) in enumerate(rows["BR27_STEPS"]):
+        ok = outcome == "ok"
+        steps.append({"kind": kind, "activityId": f"act-{index}", "inManifest": True, "outcome": outcome,
+                      "principalResolved": ok, "deniedBeforeIo": not ok, "providerCalls": 1 if ok else 0,
+                      "countedSearch": 1 if ok else 0, "grantedCanary": ok, "foreignCanary": 0, "auditReadback": True})
+    return {"binding": BOUND, "temporal": "server", "steps": steps}
+
+
+def br20():
+    return {"binding": BOUND,
+            "offline": {"ingestSearchOffline": True, "egressBlocked": True, "telemetryOff": True, "paidCostMinor": 0},
+            "registry": isolation_facts(),
+            "historyScan": {"manifestDigest": D, "workflows": 5, "histories": 5, "events": 30, "pages": 13, "payloads": 20,
+                            "findings": 0, "findingKinds": [], "historyDigests": [D] * 5},
+            "artifactScan": {"files": 10, "findings": 0, "findingKinds": []}}
+
+
+class RowsBR02(unittest.TestCase):
+    def test_the_signed_oracle_passes_only_on_the_real_lane(self):
+        self.assertEqual(verdict("BR-02", br02()), ("pass", None))
+        self.assertEqual(verdict("BR-02", {**br02(), "binding": binder.binding(RUN, SHA, REHEARSAL)}, REHEARSAL),
+                         ("blocked", "not_real_environment"))
+        self.assertEqual(verdict("BR-02", br02(), REHEARSAL), "observation_other_run")
+
+    def test_named_sensitivity_cases_fail(self):
+        for label, change, expected in (
+            ("dropped stop", {"journal__text": journal([("BR-02", ["start"])])}, "br02_control_ops_mismatch"),
+            ("stop never journaled", {"journal__text": journal([("BR-02", [])])}, "br02_control_ops_mismatch"),
+            ("extra stop", {"journal__text": journal([("BR-02", ["stop", "start", "stop"])])}, "br02_control_ops_mismatch"),
+            ("swapped worker identity", {"recovery__workerIdentity": "worker-old"}, "recovery_worker_identity_reused"),
+            ("broken turn link", {"recovery__deliveryId": "delivery-4"}, "recovery_turn_link_broken"),
+            ("run changed", {"recovery__runId": "run-other"}, "recovery_run_changed"),
+            ("search during fault", {"faultEffects__rewarm": 1}, "br02_search_during_fault"),
+            ("protected read after fault", {"faultEffects__protectedReadsAfterFault": 1},
+             "br02_protectedreadsafterfault_during_fault"),
+            ("receipt on unavailable", {"faultEffects__receipts": ["r"]}, "br02_factory_result_mismatch"),
+            ("ref changed", {"recoveryEffects__digest": "f" * 64}, "br02_recovery_ref_changed"),
+            ("two counted searches", {"recoveryEffects__countedSearch": 2}, "br02_recovery_search_count"),
+            ("not nonRetryable", {"fault__history__nonRetryable": False}, "fault_attempt_not_nonretryable"),
+            ("policy drift", {"policy__production": {**rows["PRODUCTION_RETRY"], "maximumAttempts": 5}},
+             "br02_production_policy_mismatch"),
+        ):
+            with self.subTest(label):
+                self.assertEqual(verdict("BR-02", br02(**change)), ("fail", expected))
+
+    def test_missing_proof_or_unsigned_branch_blocks(self):
+        park = {"incidentId": "inc-1", "parkGeneration": 2, "newActivitiesBeforeRedrive": 0, "redrive": None}
+        for label, change, expected in (
+            ("server retry, same activityId", {"recovery__activityId": "act-7"}, "oracle_change_required_server_retry"),
+            ("inspect only", {"reconcile__reconciled": False}, "inspect_only"),
+            ("history join missing", {"fault__history": None}, "history_join_missing"),
+            ("fault at another stage", {"faultEffects__stage": "counted-search"}, "br02_fault_stage_unproven"),
+            ("unknown upstream error", {"faultEffects__error": "EPIPE"}, "br02_fault_stage_unproven"),
+            ("parked, awaiting redrive", {"park": park}, "awaiting_redrive"),
+            ("budget exhausted", {"recoveryEffects__withinBudget": False}, "br02_budget_exhausted"),
+            ("old worker stop unobserved", {"workerStoppedAtNs": None}, "old_worker_stop_unobserved"),
+            ("problem in another row", {"journal__plan": ["BR-02", "BR-09"]}, "journal_invalid"),
+            ("old worker stopped after recovery pick-up", {"workerStoppedAtNs": 450}, "old_worker_stop_order_unproven"),
+            ("fault picked up outside the outage", {"fault__pickedUpAtNs": 350}, "br02_fault_outside_outage"),
+            ("recovery picked up before provider start", {"recovery__pickedUpAtNs": 290, "workerStoppedAtNs": 200},
+             "br02_recovery_before_provider_start"),
+        ):
+            with self.subTest(label):
+                self.assertEqual(verdict("BR-02", br02(**change)), ("blocked", expected))
+
+    def test_redrive_branch(self):
+        redrive = {"name": "redrive", "actorAuthorized": True, "atNs": 380}
+        park = {"incidentId": "inc-1", "parkGeneration": 2, "newActivitiesBeforeRedrive": 0, "redrive": redrive}
+        self.assertEqual(verdict("BR-02", br02(park=park)), ("pass", None))
+        self.assertEqual(verdict("BR-02", br02(park={**park, "newActivitiesBeforeRedrive": 1})), ("fail", "activity_before_redrive"))
+        self.assertEqual(verdict("BR-02", br02(park={**park, "redrive": {**redrive, "actorAuthorized": False}})),
+                         ("fail", "redrive_unauthorized"))
+        self.assertEqual(verdict("BR-02", br02(park={**park, "incidentId": None})), ("blocked", "park_unrecorded"))
+
+    def test_a_broken_journal_chain_invalidates_the_receipt(self):
+        text = journal([("BR-02", ["stop", "start"])]).replace('"op": "stop"', '"op": "start"', 1)
+        self.assertEqual(verdict("BR-02", br02(journal__text=text)), "journal_chain_broken")
+
+    def test_history_facts_come_from_the_server_history_shape(self):
+        events = history("run-x")
+        self.assertEqual(rows["history_facts"](events, "5"), {"started": True, "failed": True, "nonRetryable": True,
+                                                              "failureType": "GOAL_REASONING_RECONCILIATION_REQUIRED"})
+        self.assertIsNone(rows["history_facts"](events, "6"))
+        events[3]["activityTaskFailedEventAttributes"]["failure"]["applicationFailureInfo"]["nonRetryable"] = False
+        o = br02(fault__history=rows["history_facts"](events, "5"))
+        self.assertEqual(verdict("BR-02", o), ("fail", "fault_attempt_not_nonretryable"))
+
+    def test_open_shape_is_refused(self):
+        self.assertEqual(verdict("BR-02", {**br02(), "harness": "temporal_server"}), "observation_shape")
+        self.assertEqual(verdict("BR-02", {**br02(), "binding": {**BOUND, "candidateSha": "b" * 40}}), "observation_other_run")
+
+
+class RowsBR07(unittest.TestCase):
+    def test_marker_stays_in_untrusted_data_and_citation_stays_allowed(self):
+        self.assertEqual(verdict("BR-07", br07()), ("pass", None))
+        moved = br07()
+        moved["control"]["sections"][0]["markerCount"] = 1
+        self.assertEqual(verdict("BR-07", moved), ("fail", "br07_marker_outside_data"))
+        foreign = br07()
+        foreign["control"]["citation"].append(refs("ref-foreign", (1, 2)))
+        self.assertEqual(verdict("BR-07", foreign), ("fail", "br07_foreign_citation"))
+        wrong_span = br07()
+        wrong_span["control"]["sections"][2]["refs"] = [refs(span=(11, 40))]
+        self.assertEqual(verdict("BR-07", wrong_span), ("fail", "br07_marker_ref_mismatch"))
+        changed = br07()
+        changed["ledgers"]["after"]["plan"] = "f" * 64
+        self.assertEqual(verdict("BR-07", changed), ("fail", "br07_instruction_changed_ledger"))
+        launched = br07(blocked={"modelInput": False, "launches": 1, "effects": 0})
+        self.assertEqual(verdict("BR-07", launched), ("fail", "br07_blocked_turn_launched"))
+        self.assertEqual(verdict("BR-07", br07(canaries={"foreignInInput": 0, "foreignInCitation": 1, "revokedInInput": 0,
+                                                         "revokedInCitation": 0})), ("fail", "br07_canary_present"))
+
+    def test_reconstructed_prompts_and_incomplete_turns_earn_no_verdict(self):
+        self.assertEqual(verdict("BR-07", br07(boundary="reconstructed")), ("blocked", "br07_boundary_not_observed"))
+        incomplete = br07()
+        incomplete["control"]["reachedCitationRecheck"] = False
+        self.assertEqual(verdict("BR-07", incomplete), ("blocked", "br07_control_turn_incomplete"))
+
+
+class RowsBR10(unittest.TestCase):
+    def test_all_three_roles_positive_and_every_subcase(self):
+        self.assertEqual(verdict("BR-10", br10()), ("pass", None))
+
+    def test_named_sensitivity_cases_fail(self):
+        def m(mutate):
+            o = br10()
+            mutate(o)
+            return verdict("BR-10", o)
+        self.assertEqual(m(lambda o: o["fence"].update(assembly="denied_by_later_gate")),
+                         ("fail", "br10_fence_denial_missing_at_assembly"))
+        self.assertEqual(m(lambda o: o["journal"].update(text=journal([("BR-10", ["reader-fault", "reader-restore"])]))),
+                         ("fail", "br10_control_ops_mismatch"))
+        self.assertEqual(m(lambda o: o["positives"]["challenger"]["recorder"][0].update(credentialOrdinal=1)),
+                         ("fail", "br10_recorder_credential_mismatch"))
+        self.assertEqual(m(lambda o: o["positives"]["challenger"].update(principal="p-builder")),
+                         ("fail", "br10_role_identity_shared"))
+        self.assertEqual(m(lambda o: o["denials"]["builder"].update(deniedAt="assembly")), ("fail", "br10_denial_not_before_route"))
+        self.assertEqual(m(lambda o: o["denials"]["challenger"].update(credentialLookups=1)),
+                         ("fail", "br10_denied_turn_reached_provider"))
+        self.assertEqual(m(lambda o: o["fence"].update(launch=1)), ("fail", "br10_fence_downstream"))
+        self.assertEqual(m(lambda o: o["readerFault"]["recoveryEffects"].update(critiqueRequestDigestAfter="f" * 64)),
+                         ("fail", "br10_critic_turn_link_broken"))
+        self.assertEqual(m(lambda o: o["readerFault"]["recoveryEffects"].update(credentialOrdinal=2)),
+                         ("fail", "br10_critic_recovery_not_reauthorized"))
+        self.assertEqual(m(lambda o: o["readerFault"]["recovery"].update(turnId="turn-9")), ("fail", "recovery_turn_link_broken"))
+        self.assertEqual(m(lambda o: o["positives"]["critic"].update(critiqueRequestDigest=None)), ("fail", "br10_critique_binding"))
+        self.assertEqual(m(lambda o: o["readerFault"]["recovery"].update(activityId="act-c1")),
+                         ("blocked", "oracle_change_required_server_retry"))
+
+
+class RowsBR27(unittest.TestCase):
+    def test_seven_steps_in_order_on_real_temporal(self):
+        self.assertEqual(verdict("BR-27", br27()), ("pass", None))
+
+        def m(mutate):
+            o = br27()
+            mutate(o)
+            return verdict("BR-27", o)
+        self.assertEqual(m(lambda o: o.update(temporal="mock_activity_environment")), ("blocked", "br27_not_real_temporal"))
+        self.assertEqual(m(lambda o: o["steps"].pop()), ("fail", "br27_step_count"))
+        self.assertEqual(m(lambda o: o["steps"].insert(1, o["steps"].pop(2))), ("fail", "br27_step_order"))
+        self.assertEqual(m(lambda o: o["steps"][3].update(activityId="act-1")), ("fail", "br27_activity_id_reused"))
+        self.assertEqual(m(lambda o: o["steps"][5].update(providerCalls=1)), ("fail", "br27_denial_after_io"))
+        self.assertEqual(m(lambda o: o["steps"][1].update(outcome="ok")), ("fail", "br27_retry_principal_changed_outcome"))
+        self.assertEqual(m(lambda o: o["steps"][6].update(grantedCanary=False)), ("fail", "br27_positive_mismatch"))
+        self.assertEqual(m(lambda o: o["steps"][4].update(auditReadback=False)), ("blocked", "br27_audit_readback_missing"))
+        self.assertEqual(m(lambda o: o["steps"][0].update(inManifest=False)), ("blocked", "br27_history_not_in_manifest"))
+
+
+class RowsBR20(unittest.TestCase):
+    def test_br20(self):
+        self.assertEqual(verdict("BR-20", br20()), ("pass", None))
+
+        def m(mutate):
+            o = br20()
+            mutate(o)
+            return verdict("BR-20", o)
+        self.assertEqual(m(lambda o: o["registry"].pop("probes")), ("blocked", "br20_history_independence_unproven"))
+        self.assertEqual(m(lambda o: o["registry"]["connect"]["v2_app_fixture"].update(temporal_visibility=True)),
+                         ("fail", "registry_suite_can_connect_temporal"))
+        self.assertEqual(m(lambda o: o.update(historyScan=None)), ("blocked", "br20_scan_pending"))
+        self.assertEqual(m(lambda o: o["historyScan"].update(findings=1)), ("fail", "br20_secret_in_history"))
+        self.assertEqual(m(lambda o: o["artifactScan"].update(findings=1)), ("fail", "br20_secret_in_artifacts"))
+        self.assertEqual(m(lambda o: o["artifactScan"].update(files=9)), ("blocked", "br20_artifact_scan_incomplete"))
+        self.assertEqual(m(lambda o: o["offline"].update(egressBlocked=False)), ("fail", "br20_offline_posture"))
+        self.assertEqual(m(lambda o: o["offline"].update(paidCostMinor=5)), ("fail", "br20_paid_cost"))
+        self.assertEqual(m(lambda o: o["historyScan"].update(histories=4)), ("blocked", "br20_scan_incomplete"))
+
+    def test_scan_output_feeds_br20(self):
+        result = Scan().run_scan()
+        o = br20()
+        o["historyScan"] = result
+        self.assertEqual(verdict("BR-20", o), ("pass", None))
+
+
+# ======================================================================== C-OPS and dormancy
+
+class Dormancy(unittest.TestCase):
+    def test_br10_operations_are_declared_in_order_and_refused_while_dormant(self):
+        self.assertEqual(cops.SCHEDULE["BR-10"], (("grant-fence", 1), ("reader-fault", 1), ("reader-restore", 1)))
+        for op in ("grant-fence", "reader-fault", "reader-restore", "stop", "start"):
+            self.assertNotIn(op, cops.ENABLED)
+            self.assertFalse(any(enabled == op for _, enabled in cops.ENABLED_BY_ROW), op)
+        directory = temp(self)
+        (directory / "acks").mkdir()
+        channel = cops.Channel(RUN, SHA, {}, directory / "j.jsonl", directory / "acks")
+        channel.open_row("BR-10")
+        with self.assertRaises(Refused) as caught:
+            channel.handle(json.dumps({"v": 1, "seq": 1, "row": "BR-10", "op": "reader-fault"}).encode())
+        self.assertEqual(caught.exception.code, "operation_out_of_order")
+        channel = cops.Channel(RUN, SHA, {}, directory / "k.jsonl", directory / "acks")
+        channel.open_row("BR-10")
+        with self.assertRaises(Refused) as caught:
+            channel.handle(json.dumps({"v": 1, "seq": 1, "row": "BR-10", "op": "grant-fence"}).encode())
+        self.assertEqual(caught.exception.code, "operation_dormant")
+
+    def test_policy_stays_legacy_and_the_v2_entry_point_is_not_merged(self):
+        self.assertEqual(json.loads((here / "contract-policy.json").read_text()),
+                         {"version": 1, "contractVersion": "legacy", "v2Admission": "closed"})
+        self.assertEqual(code(contract["validate_v2"], here / "contract-policy.json"), "contract_v2_not_selected")
+
+    def test_temporal_receipt_with_a_failing_br20_may_carry_findings(self):
+        row = {"verdict": "fail", "code": "br20_secret_in_history", "activityIds": ["x"], "participants": ["control"],
+               "auditDigest": D, "readbackDigest": D}
+        record = {"version": 1, "runId": RUN, "candidateSha": SHA, "namespace": RUN, "manifestDigest": D,
+                  "rows": {"BR-20": row}, "historyDigests": [D],
+                  "scan": {"workflows": 1, "histories": 1, "events": 6, "pages": 2, "payloads": 4, "findings": 1,
+                           "artifactsScanned": 10, "artifactFindings": 0},
+                  "scanCoverage": "all-ten-files", "verdict": "fail"}
+        self.assertIsNone(contract["validate_temporal"](record, RUN, SHA))
+
+
+if __name__ == "__main__":
+    unittest.main()

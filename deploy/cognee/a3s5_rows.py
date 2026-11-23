@@ -23,9 +23,11 @@ Structural problems in the observation (unknown key, wrong type) raise `Refused`
 
 Three BR-02 ordering branches are BLOCKED rather than FAIL (old Worker stopped after the recovery
 pick-up, recovery picked up before the provider start, fault picked up outside the journaled outage):
-the design prescribes the sequence but does not name a FAIL. Astra must confirm that disposition.
+the SA disposition for all three is BLOCKED.
 """
 
+import calendar
+import datetime
 import importlib.util
 import json
 import re
@@ -142,101 +144,168 @@ def _journal(journal, row, run):
 
 
 def _row_runs(observation, row, run):
-    """The (workflowId, runId) pairs control locked for this row and acknowledged from the server."""
-    tscan.validate_manifest(observation["manifest"], run["runId"], run["candidateSha"])
+    """Index the owned, acknowledged workflow runs by their control-clock start send."""
+    digest = tscan.validate_manifest(observation["manifest"], run["runId"], run["candidateSha"])
+    if digest != run.get("manifestDigest"):
+        raise Refused("manifest_lock_mismatch")
     runs = tscan.validate_starts(observation["manifest"], observation["starts"])
-    return {(workflow["workflowId"], runs[workflow["workflowId"]]) for workflow in observation["manifest"]["rows"][row]["workflows"]}
+    owned = {w["workflowId"] for w in observation["manifest"]["rows"][row]["workflows"]}
+    return {(st["workflowId"], runs[st["workflowId"]]): st["sentAtNs"] for st in observation["starts"] if st["workflowId"] in owned}
 
 
 # ------------------------------------------------------------------ history facts
 
-def history_facts(events, activity_id):
-    """Facts for one Activity from server history (proto JSON as `historyToJSON` emits it):
-    ActivityTaskScheduled by activityId, then Started and the close event by scheduledEventId. Started
-    carries the attempt and the Worker identity that took the task."""
-    def of(event, name):
-        return event.get(name, {}) if type(event.get(name)) is dict else {}
-    scheduled = [event for event in events if event.get("eventType") == "EVENT_TYPE_ACTIVITY_TASK_SCHEDULED"
-                 and of(event, "activityTaskScheduledEventAttributes").get("activityId") == activity_id]
-    if len(scheduled) != 1:
+def _run_events(run, run_id):
+    events = run.get("serverHistories", {}).get(run_id, [])
+    if type(events) is not list:
+        raise Refused("history_event_shape")
+    if events:
+        for index, event in enumerate(events, 1):
+            if type(event) is not dict or event.get("eventId") != str(index):
+                raise Refused("history_event_ids")
+        kind = tscan._event_type(events[0])
+        attrs = tscan._attributes(events[0], kind)
+        if kind != "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED" or any(
+                attrs.get(key, run_id) != run_id for key in ("originalExecutionRunId", "firstExecutionRunId")):
+            raise Refused("history_run_changed")
+    return events
+
+
+def _server_time(value):
+    """Nanoseconds on the server clock, from the protobuf UTC Timestamp JSON."""
+    if value is None:
         return None
-    scheduled_id = scheduled[0]["eventId"]
-    started = close = None
-    closes = {"EVENT_TYPE_ACTIVITY_TASK_COMPLETED": "completed", "EVENT_TYPE_ACTIVITY_TASK_FAILED": "failed",
-              "EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT": "timed_out", "EVENT_TYPE_ACTIVITY_TASK_CANCELED": "canceled"}
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z", str(value))
+    if not match:
+        raise Refused("history_time")
+    try:
+        utc = datetime.datetime.fromisoformat(match[1])
+    except ValueError:
+        raise Refused("history_time") from None
+    return calendar.timegm(utc.timetuple()) * 10**9 + int((match[2] or "").ljust(9, "0"))
+
+
+def _duration(value):
+    if value is None:
+        return None
+    match = re.fullmatch(r"(\d+)(?:\.(\d{1,9}))?s", str(value))
+    if not match:
+        raise Refused("history_time")
+    return int(match[1]) * 10**9 + int((match[2] or "").ljust(9, "0"))
+
+
+def history_facts(events, activity_id):
+    """Resolve a single execution through its schedule, Started and that exact Started's close."""
+    scheduled = started = close = None
+    closes = {"ACTIVITY_TASK_COMPLETED": "completed", "ACTIVITY_TASK_FAILED": "failed",
+              "ACTIVITY_TASK_TIMED_OUT": "timed_out", "ACTIVITY_TASK_CANCELED": "canceled"}
     for event in events:
-        kind = event.get("eventType")
-        attributes = next((value for key, value in event.items() if key.endswith("EventAttributes")), {})
-        if attributes.get("scheduledEventId") != scheduled_id:
-            continue
-        if kind == "EVENT_TYPE_ACTIVITY_TASK_STARTED":
-            started = (event, attributes)
-        elif kind in closes:
-            close = (event, attributes, closes[kind])
+        kind = tscan._event_type(event)
+        attrs = tscan._attributes(event, kind)
+        name = kind.removeprefix("EVENT_TYPE_")
+        if name == "ACTIVITY_TASK_SCHEDULED" and attrs.get("activityId") == activity_id:
+            if scheduled:
+                raise Refused("history_activity_ambiguous")
+            scheduled = (event, attrs)
+        elif scheduled and attrs.get("scheduledEventId") == scheduled[0]["eventId"]:
+            if name == "ACTIVITY_TASK_STARTED":
+                if started or close:
+                    raise Refused("history_activity_ambiguous")
+                started = (event, attrs)
+            elif name in closes:
+                if close or not started or attrs.get("startedEventId") != started[0]["eventId"]:
+                    return None
+                close = (event, attrs, closes[name])
+    if not scheduled:
+        return None
     info = close[1].get("failure", {}).get("applicationFailureInfo", {}) if close else {}
-    return {"scheduledEventId": int(scheduled_id),
+    previous = started[1].get("lastFailure", {}).get("applicationFailureInfo") if started else None
+    previous_retryable = None
+    if type(previous) is dict and type(previous.get("nonRetryable", False)) is bool:
+        previous_retryable = not previous.get("nonRetryable", False)
+    return {"scheduledEventId": int(scheduled[0]["eventId"]), "activityType": scheduled[1].get("activityType", {}).get("name"),
             "startedEventId": int(started[0]["eventId"]) if started else None,
-            "closedEventId": int(close[0]["eventId"]) if close else None,
-            "closeType": close[2] if close else None,
-            "attempt": started[1].get("attempt") if started else None,
-            "identity": started[1].get("identity") if started else None,
-            "nonRetryable": info.get("nonRetryable") is True,
-            "failureType": info.get("type")}
+            "closedEventId": int(close[0]["eventId"]) if close else None, "closeType": close[2] if close else None,
+            "attempt": started[1].get("attempt") if started else None, "identity": started[1].get("identity") if started else None,
+            "nonRetryable": info.get("nonRetryable") is True, "failureType": info.get("type"),
+            "previousRetryable": previous_retryable,
+            "scheduledNs": _server_time(scheduled[0].get("eventTime")),
+            "closedNs": _server_time(close[0].get("eventTime")) if close else None,
+            "timeoutNs": _duration(scheduled[1].get("scheduleToCloseTimeout"))}
 
 
-HISTORY_KEYS = {"scheduledEventId", "startedEventId", "closedEventId", "closeType", "attempt", "identity",
-                "nonRetryable", "failureType"}
-# `pickedUpAtNs`: when the named Worker identity received the Activity task, on control's monotonic
-# clock (the journal's clock), from the recorder, the server describe or the durable audit. Never the
-# history: the server writes ActivityTaskStarted only when a retried Activity closes (annex step 4).
-ATTEMPT_KEYS = {"workflowId", "runId", "activityId", "attempt", "workerIdentity", "turnId", "deliveryId",
-                "pickedUpAtNs", "history"}
+ATTEMPT_KEYS = {"workflowId", "runId", "activityId", "attempt", "workerIdentity", "turnId", "deliveryId", "pickedUpAtNs"}
 
 
 def _attempt(entry, row_runs):
     _shape(entry, ATTEMPT_KEYS)
     for key in ("workflowId", "runId", "activityId", "workerIdentity", "turnId", "deliveryId"):
         _ident(entry[key])
-    _int(entry["attempt"])
-    _int(entry["pickedUpAtNs"])
-    if entry["history"] is not None:
-        _shape(entry["history"], HISTORY_KEYS)
-    if (entry["workflowId"], entry["runId"]) not in row_runs:
-        _fail("attempt_outside_row_manifest")  # F-02: an Activity of another row's workflow
-    history = entry["history"]
-    if history is not None and history["startedEventId"] is not None \
-            and (history["attempt"] != entry["attempt"] or history["identity"] != entry["workerIdentity"]):
-        _fail("history_attempt_mismatch")
-    return entry
+    if _int(entry["attempt"]) < 1:
+        raise Refused("observation_shape")
+    pair = (entry["workflowId"], entry["runId"])
+    if pair not in row_runs:
+        _fail("attempt_outside_row_manifest")
+    if _int(entry["pickedUpAtNs"]) <= row_runs[pair]:
+        _fail("attempt_before_workflow_start")
 
 
-def _recovery_join(fault, reconcile, park, recovery, worker_stopped_at_ns, same_worker_allowed, row_runs, gaps):
-    """Annex D-5/r4: same workflowId/runId of the row; the failed attempt has ActivityTaskStarted and
-    ActivityTaskFailed nonRetryable; history shows inspect then reconcile after that failure and before
-    a new reasoning Activity (other activityId) that runs the same logical turn; an optional park needs a
-    named, authorized redrive with zero new reasoning Activities before it."""
+def _completed_activity(events, after_id, close_id, name):
+    if not 0 < close_id <= len(events):
+        return False
+    close = events[close_id - 1]
+    if tscan._event_type(close) != "EVENT_TYPE_ACTIVITY_TASK_COMPLETED":
+        return False
+    schedule = close["activityTaskCompletedEventAttributes"].get("scheduledEventId")
+    if type(schedule) is not str or not schedule.isdecimal() or not after_id < int(schedule) < close_id:
+        return False
+    attrs = events[int(schedule) - 1].get("activityTaskScheduledEventAttributes", {})
+    facts = history_facts(events, attrs.get("activityId"))
+    return facts and facts["closedEventId"] == close_id and facts["activityType"] == name
+
+
+def _server_retry(fault, recovery, history, pending, stage, window, gaps):
+    keys = ("workflowId", "runId", "activityId", "attempt", "workerIdentity", "turnId", "deliveryId")
+    if history and history["previousRetryable"] is False:
+        _fail("recovery_activity_reused")
+    if history and history["previousRetryable"] is True and history["startedEventId"] is not None and pending is not None:
+        _shape(pending, {*keys, "observedAtNs", "stage", "state"})
+        _int(pending["attempt"])
+        at = _int(pending["observedAtNs"])
+        if all(pending[k] == fault[k] for k in keys) and pending["stage"] == stage and pending["state"] == "STARTED" \
+                and fault["pickedUpAtNs"] <= at < recovery["pickedUpAtNs"] and _within(at, *window):
+            return True
+    gaps.add("history_join_missing")
+    return False
+
+
+def _recovery_join(fault, reconcile, park, recovery, worker_stopped_at_ns, same_worker_allowed, row_runs, gaps,
+                   events, pending, stage, window):
     _attempt(fault, row_runs)
     _attempt(recovery, row_runs)
     _shape(reconcile, {"inspectEventId", "reconcileEventId"})
     if (fault["workflowId"], fault["runId"]) != (recovery["workflowId"], recovery["runId"]):
         _fail("recovery_run_changed")
     same_turn = (recovery["turnId"], recovery["deliveryId"]) == (fault["turnId"], fault["deliveryId"])
-    fh, rh = fault["history"], recovery["history"]
-    if recovery["activityId"] == fault["activityId"]:
-        # F-13: only a server-proven retryable failure, attempt + 1, same turn, same scheduled event is the
-        # unsigned server-retry branch the annex sends back to the Owner. Anything else is a measured error.
-        if recovery["attempt"] != fault["attempt"] + 1 or not same_turn:
-            _fail("recovery_activity_reused")
-        if fh is None or rh is None:
-            gaps.add("history_join_missing")
-        elif fh["nonRetryable"] is False and fh["closeType"] == "failed" and rh["scheduledEventId"] == fh["scheduledEventId"]:
-            gaps.add("oracle_change_required_server_retry")
-        else:
-            _fail("recovery_activity_reused")
-        return
-    if not same_turn:
+    fh, rh = (history_facts(events, entry["activityId"]) for entry in (fault, recovery))
+    retry = recovery["activityId"] == fault["activityId"]
+    if retry and (fault["attempt"] != 1 or recovery["attempt"] != 2 or not same_turn
+                  or (fh and fh["attempt"] == fault["attempt"] and fh["nonRetryable"])):
+        _fail("recovery_activity_reused")
+    if not same_worker_allowed and fault["workerIdentity"] == recovery["workerIdentity"]:
+        _fail("recovery_worker_identity_reused")
+    for entry, facts in ((recovery, rh), (fault, None if retry else fh)):
+        if facts and facts["startedEventId"] is not None:
+            if type(facts["attempt"]) is not int or facts["attempt"] != entry["attempt"] or facts["identity"] != entry["workerIdentity"]:
+                _fail("history_attempt_mismatch")
+            if facts["activityType"] not in ("reason", "runRecoveryTurn"):
+                _fail("history_activity_type_mismatch")
+    retry_proven = False
+    if retry:
+        retry_proven = _server_retry(fault, recovery, rh, pending, stage, window, gaps)
+    elif not same_turn:
         _fail("recovery_turn_link_broken")
-    if fh is None or rh is None:
+    elif not fh or not rh:
         gaps.add("history_join_missing")
     else:
         if fh["startedEventId"] is None or fh["closeType"] != "failed":
@@ -248,17 +317,23 @@ def _recovery_join(fault, reconcile, park, recovery, worker_stopped_at_ns, same_
             gaps.add("reconcile_missing")
         elif reconcile_id is None:
             gaps.add("inspect_only")
-        elif fh["closedEventId"] is None or not fh["closedEventId"] < _int(inspect) < _int(reconcile_id) < rh["scheduledEventId"]:
-            _fail("recovery_order_violated")
-        if rh["startedEventId"] is None:
+        elif fh["closedEventId"] is None:
             gaps.add("history_join_missing")
+        elif not fh["closedEventId"] < _int(inspect) < _int(reconcile_id) < rh["scheduledEventId"]:
+            _fail("recovery_order_violated")
+        elif not _completed_activity(events, fh["closedEventId"], inspect, "inspectTurn") or not _completed_activity(
+                events, inspect, reconcile_id, "recordRecovery"):
+            _fail("recovery_event_type_mismatch")
+    if rh and not retry:
+        if rh["closeType"] is None:
+            gaps.add("history_join_missing")
+        elif rh["closeType"] != "completed":
+            _fail("recovery_activity_not_completed")
     if not same_worker_allowed:
-        if recovery["workerIdentity"] == fault["workerIdentity"]:
-            _fail("recovery_worker_identity_reused")
         if worker_stopped_at_ns is None:
             gaps.add("old_worker_stop_unobserved")
         elif _int(worker_stopped_at_ns) >= recovery["pickedUpAtNs"]:
-            gaps.add("old_worker_stop_order_unproven")  # §3.2 step 5 sequence not shown (Astra to confirm)
+            gaps.add("old_worker_stop_order_unproven")
     if park is not None:
         _shape(park, {"incidentId", "parkGeneration", "newActivitiesBeforeRedrive", "redrive"})
         if _int(park["newActivitiesBeforeRedrive"]) != 0:
@@ -273,6 +348,7 @@ def _recovery_join(fault, reconcile, park, recovery, worker_stopped_at_ns, same_
             gaps.add("park_unrecorded")
         if park["redrive"] is None:
             gaps.add("awaiting_redrive")
+    return fh, rh, retry_proven
 
 
 def _within(at, after, before):
@@ -282,7 +358,7 @@ def _within(at, after, before):
 # ------------------------------------------------------------------ BR-02
 
 BR02_KEYS = {"binding", "manifest", "starts", "journal", "workerStoppedAtNs", "policy", "baseline", "fault",
-             "faultEffects", "reconcile", "park", "recovery", "recoveryEffects"}
+             "faultEffects", "pendingDescribe", "reconcile", "park", "recovery", "recoveryEffects"}
 
 
 def validate_br02(observation, run, environment):
@@ -305,8 +381,6 @@ def validate_br02(observation, run, environment):
                                              "countedSearch", "protectedReadsAfterFault", "fallback", "alternate",
                                              "plan", "dispatch", "modelLaunch"})
         fault, recovery = o["fault"], o["recovery"]
-        _attempt(fault, row_runs)
-        _attempt(recovery, row_runs)
         if effects["receipts"] != [] or effects["reason"] != "unavailable":
             _fail("br02_factory_result_mismatch")
         if effects["mapped"] != "policy_unavailable" or effects["notice"] != "context_recovery_required":
@@ -316,7 +390,10 @@ def validate_br02(observation, run, environment):
         for key in ("protectedReadsAfterFault", "fallback", "alternate", "plan", "dispatch", "modelLaunch"):
             if _int(effects[key]):
                 _fail(f"br02_{key.lower()}_during_fault")
-        _recovery_join(fault, o["reconcile"], o["park"], recovery, o["workerStoppedAtNs"], False, row_runs, gaps)
+        stop, start = ops["stop"], ops["start"]
+        fh, rh, retry = _recovery_join(fault, o["reconcile"], o["park"], recovery, o["workerStoppedAtNs"], False,
+                                       row_runs, gaps, _run_events(run, fault["runId"]), o["pendingDescribe"],
+                                       "route-factory", (stop[1], start[0]))
         done = _shape(o["recoveryEffects"], {"authorized", "activation", "rewarm", "countedSearch", "ref", "revision",
                                              "digest", "goalContinued"})
         if done["authorized"] is not True or done["activation"] != "ok":
@@ -328,16 +405,31 @@ def validate_br02(observation, run, environment):
         if done["goalContinued"] is not True:
             _fail("br02_goal_not_continued")
         # F-01: the outage is the journaled stop/start, on the journal's own clock.
-        stop, start = ops["stop"], ops["start"]
         if not _within(fault["pickedUpAtNs"], stop[1], start[0]):
-            gaps.add("br02_fault_outside_outage")  # Astra to confirm BLOCKED
+            gaps.add("br02_fault_outside_outage")
         if recovery["pickedUpAtNs"] <= start[1]:
-            gaps.add("br02_recovery_before_provider_start")  # Astra to confirm BLOCKED
+            gaps.add("br02_recovery_before_provider_start")
         if effects["stage"] != "route-factory" or effects["error"] not in FACTORY_ERRORS:
             gaps.add("br02_fault_stage_unproven")  # S0: another stage keeps BLOCKED and goes back to D-5
-        # F-03: the budget is computed from the joined pick-up times against the effective policy.
-        if (recovery["pickedUpAtNs"] - fault["pickedUpAtNs"]) > policy["effective"]["scheduleToCloseMs"] * 1_000_000:
-            gaps.add("br02_budget_exhausted")
+        continuation = run.get("goalContinuation")
+        keys = ("workflowId", "runId", "activityId", "attempt", "turnId", "deliveryId")
+        if continuation is None:
+            gaps.add("br02_budget_unproven")
+        else:
+            _shape(continuation, {*keys, "atNs"})
+            if any(continuation[k] != recovery[k] for k in keys) or continuation["atNs"] is None:
+                gaps.add("br02_budget_unproven")
+            elif not recovery["pickedUpAtNs"] <= _int(continuation["atNs"]) <= o["manifest"]["rows"]["BR-02"]["deadlineNs"]:
+                gaps.add("br02_budget_exhausted")
+        for facts in (fh, rh):
+            if not facts or any(facts[k] is None for k in ("scheduledNs", "closedNs", "timeoutNs")):
+                gaps.add("br02_budget_unproven")
+            elif facts["timeoutNs"] != policy["effective"]["scheduleToCloseMs"] * 1_000_000:
+                gaps.add("br02_effective_timeout_unproven")
+            elif not 0 <= facts["closedNs"] - facts["scheduledNs"] <= facts["timeoutNs"]:
+                gaps.add("br02_budget_exhausted")
+        if retry:
+            gaps.add("oracle_change_required_server_retry")
         gaps.close()
 
     return _finish(run, o["binding"], environment, check)
@@ -424,7 +516,7 @@ def validate_br07(observation, run, environment):
 
 ROLES = ("builder", "challenger", "critic")
 POSITIVE_KEYS = {"principal", "credentialOrdinal", "snapshot", "grantRevision", "policy", "inputRefs", "citationRefs",
-                 "foreignOrRevoked", "countedSearch", "searchAtNs", "recorder", "critiqueRequestDigest",
+                 "foreignOrRevoked", "countedSearch", "searchAtNs", "inputAtNs", "citationAtNs", "recorder", "critiqueRequestDigest",
                  "reachedCitationRecheck"}
 ZERO = ("modelInput", "citationInput", "launch", "effect")
 
@@ -442,6 +534,9 @@ def _positive(role, entry, expected, gaps):
     if _int(entry["countedSearch"]) != 1:
         _fail("br10_positive_search_count")
     _int(entry["searchAtNs"])
+    for key in ("inputAtNs", "citationAtNs"):
+        if entry[key] is not None:
+            _int(entry[key])
     recorder = entry["recorder"]
     if type(recorder) is not list or len(recorder) != 1:
         _fail("br10_recorder_count")
@@ -474,7 +569,7 @@ def _control(entry, excluded, expected, gaps):
     if entry["controlRole"] not in ROLES or entry["controlRole"] == excluded:
         raise Refused("observation_shape")
     _positive(entry["controlRole"], entry["controlPositive"], expected, gaps)
-    return entry["controlPositive"]["searchAtNs"]
+    return entry["controlPositive"]
 
 
 def validate_br10(observation, run, environment):
@@ -496,6 +591,8 @@ def validate_br10(observation, run, environment):
             raise Refused("observation_shape")
         if len({roles[role]["principal"] for role in ROLES}) != 3 or len({roles[role]["credentialOrdinal"] for role in ROLES}) != 3:
             _fail("br10_role_identity_shared")
+        if tscan._digest(o["expected"]) != o["manifest"]["rows"]["BR-10"]["expectedDigest"]:
+            _fail("br10_expected_lock_mismatch")
         positives = _shape(o["positives"], ROLES)
         for role in ROLES:
             _positive(role, positives[role], expected, gaps)
@@ -524,7 +621,8 @@ def validate_br10(observation, run, environment):
         _zero(fence, "br10_fence_downstream")
         fence_control_at = _control(fence, "builder", expected, gaps)
         fault = _shape(o["readerFault"], {"countedSearch", "readerError", "mapped", "notice", *ZERO, "fault", "reconcile",
-                                          "park", "recovery", "recoveryEffects", "controlRole", "controlPositive"})
+                                          "park", "recovery", "recoveryEffects", "controlRole", "controlPositive",
+                                          "readback", "pendingDescribe"})
         if _int(fault["countedSearch"]) != 1:
             _fail("br10_reader_fault_search_count")
         if fault["readerError"] != "unavailable" or fault["mapped"] != "policy_unavailable" \
@@ -532,7 +630,10 @@ def validate_br10(observation, run, environment):
             _fail("br10_reader_fault_mapping")
         _zero(fault, "br10_reader_fault_downstream")
         reader_control_at = _control(fault, "critic", expected, gaps)
-        _recovery_join(fault["fault"], fault["reconcile"], fault["park"], fault["recovery"], None, True, row_runs, gaps)
+        rf, rr = ops["reader-fault"], ops["reader-restore"]
+        _, _, retry = _recovery_join(fault["fault"], fault["reconcile"], fault["park"], fault["recovery"], None, True,
+                                     row_runs, gaps, _run_events(run, fault["fault"]["runId"]), fault["pendingDescribe"],
+                                     "protected-reader", (rf[1], rr[0]))
         effects = _shape(fault["recoveryEffects"], {"critiqueRequestDigestBefore", "critiqueRequestDigestAfter",
                                                     "authorized", "credentialOrdinal", "countedSearch",
                                                     "inputRefs", "citationRefs"})
@@ -551,17 +652,34 @@ def validate_br10(observation, run, environment):
         # F-01/F-05: windows come from the journal. The fence holds the builder after its counted search
         # and releases it before assembly; the control role searches inside the fence. The critic fault
         # and the control role sit between reader-fault and reader-restore; recovery comes after restore.
-        fence_op, rf, rr = ops["grant-fence"], ops["reader-fault"], ops["reader-restore"]
+        fence_op = ops["grant-fence"]
         if not (fence["searchAtNs"] < fence_op[0] and fence["assemblyAtNs"] > fence_op[1]):
             gaps.add("br10_fence_window_unproven")
-        if not _within(fence_control_at, fence_op[0], fence_op[1]):
-            gaps.add("br10_control_outside_fence_window")
-        if not _within(fault["fault"]["pickedUpAtNs"], rf[1], rr[0]):
-            gaps.add("br10_reader_fault_outside_window")
-        if not _within(reader_control_at, rf[1], rr[0]):
-            gaps.add("br10_control_outside_reader_window")
+        for positive, lower, upper, code in (
+                (fence_control_at, *fence_op, "br10_control_outside_fence_window"),
+                (reader_control_at, rf[1], rr[0], "br10_control_outside_reader_window")):
+            times = [positive[k] for k in ("searchAtNs", "inputAtNs", "citationAtNs")]
+            if None in times or not lower < _int(times[0]) <= _int(times[1]) <= _int(times[2]) < upper:
+                gaps.add(code)
+        readback = _shape(fault["readback"], {"countedSearch", "protectedRead", "notice"})
+        times = []
+        keys = ("workflowId", "runId", "activityId", "attempt")
+        for name in ("countedSearch", "protectedRead", "notice"):
+            record = readback[name]
+            if record is not None:
+                _shape(record, {*keys, "atNs"})
+                if record["atNs"] is not None and all(record[k] == fault["fault"][k] for k in keys):
+                    times.append(_int(record["atNs"]))
+        if len(times) != 3:
+            gaps.add("br10_reader_join_missing")
+        else:
+            search, read, notice = times
+            if not (fault["fault"]["pickedUpAtNs"] <= search < rf[0] and rf[1] < read <= notice < rr[0]):
+                gaps.add("br10_reader_fault_outside_window")
         if fault["recovery"]["pickedUpAtNs"] <= rr[1]:
             gaps.add("br10_recovery_before_reader_restore")
+        if retry:
+            gaps.add("oracle_change_required_server_retry")
         gaps.close()
 
     return _finish(run, o["binding"], environment, check)
@@ -575,7 +693,7 @@ BR27_STEPS = (("first-run", "allow", None), ("retry-principal-changed", "deny", 
               ("reviewer-granted", "allow", None), ("scheduled-after-revoke", "deny", "revoked"),
               ("restore", "allow", None))
 STEP_KEYS = {"kind", "workflowId", "runId", "activityId", "principal", "policyRevision", "decision", "reason",
-             "deniedBeforeIo", "providerCalls", "countedSearch", "grantedCanary", "foreignCanary", "audit"}
+             "participant", "attempt", "deniedBeforeIo", "providerCalls", "countedSearch", "grantedCanary", "foreignCanary", "audit"}
 
 
 def validate_br27(observation, run, environment):
@@ -600,13 +718,15 @@ def validate_br27(observation, run, environment):
                 _fail("br27_activity_outside_manifest")
             if step["principal"] is not None:
                 _int(step["principal"])
+            _ident(step["participant"])
+            _int(step["attempt"])
             _int(step["policyRevision"])
             if (step["decision"], step["reason"]) != (decision, reason):
                 _fail(f"br27_{kind.replace('-', '_')}_decision")
             if step["audit"] is None:
                 gaps.add("br27_audit_readback_missing")
-            elif _shape(step["audit"], {"activityId", "principal", "policyRevision", "decision", "reason"}) != {
-                    key: step[key] for key in ("activityId", "principal", "policyRevision", "decision", "reason")}:
+            elif _shape(step["audit"], {"activityId", "attempt", "participant", "principal", "policyRevision", "decision", "reason"}) != {
+                    key: step[key] for key in ("activityId", "attempt", "participant", "principal", "policyRevision", "decision", "reason")}:
                 _fail("br27_audit_mismatch")
             if _int(step["foreignCanary"]):
                 _fail("br27_foreign_canary")
@@ -630,6 +750,25 @@ def validate_br27(observation, run, environment):
         # Grant, revoke and restore each move the live policy revision forward.
         if not handoff["policyRevision"] < granted["policyRevision"] < revoked["policyRevision"] < restored["policyRevision"]:
             _fail("br27_policy_revision_not_current")
+        workflows = tscan.manifest_workflows(o["manifest"])
+        for wid, run_id in row_runs:
+            events = _run_events(run, run_id)
+            if not events:
+                gaps.add("br27_history_join_missing")
+                continue
+            inventory = tscan.activity_inventory(events, workflows[wid], run.get("participants", {}).get(run_id))
+            previous = 0
+            for step in steps:
+                if step["workflowId"] != wid:
+                    continue
+                facts = history_facts(events, step["activityId"])
+                if step["activityId"] not in inventory or not facts or facts["startedEventId"] is None:
+                    _fail("br27_activity_not_in_history")
+                if inventory[step["activityId"]][1:] != (step["participant"], step["attempt"]):
+                    _fail("br27_invocation_mismatch")
+                if facts["startedEventId"] <= previous:
+                    _fail("br27_step_order")
+                previous = facts["startedEventId"]
         if o["temporal"] != "server":
             gaps.add("br27_not_real_temporal")  # the mock Activity baseline is not acceptance (D-4)
         gaps.close()
@@ -663,7 +802,7 @@ def validate_br20(observation, run, environment):
                 if probe["action"] in results or probe["result"] not in ("denied", "allowed", "error"):
                     raise Refused("observation_shape")
                 results[probe["action"]] = probe["result"]
-            if any(results.get(action) == "allowed" for action in SUITE_API_DENIALS):
+            if api["identity"] == "suite" and any(results.get(action) == "allowed" for action in SUITE_API_DENIALS):
                 _fail("br20_suite_temporal_api_privileged")
         if api is None or api["identity"] != "suite" or any(results.get(action) != "denied" for action in SUITE_API_DENIALS):
             gaps.add("br20_temporal_api_limits_unproven")
@@ -690,6 +829,8 @@ def validate_br20(observation, run, environment):
             gaps.add("br20_artifact_scan_pending")
         elif _int(artifacts["files"]) != 10:
             gaps.add("br20_artifact_scan_incomplete")
+        # S5 has no approved enforcement mechanism or positive Worker-path proof.
+        gaps.add("br20_temporal_api_limits_unproven")
         gaps.close()
 
     return _finish(run, o["binding"], environment, check)

@@ -22,6 +22,7 @@ def _load(name):
 cops = _load("cops")
 sampler = _load("sampler")
 br18 = _load("br18")
+temporal = _load("temporal_scan")
 Refused = cops.Refused
 
 LEGACY_FILES = ("tap.log", "stats.jsonl", "cognee-redacted.log", "auth-posture.txt", "pin.json", "rebuild-time.json")
@@ -94,17 +95,39 @@ TEMPORAL_ROWS = ("BR-02", "BR-07", "BR-10", "BR-20", "BR-27", "BR-28")
 TEMPORAL_SCAN = {"workflows", "histories", "events", "pages", "payloads", "findings", "artifactsScanned", "artifactFindings"}
 
 
-def validate_temporal(value, run_id, candidate_sha):
+def _history_coverage(records, workflows, runs):
+    if type(records) is not list or len(records) != len(runs):
+        raise Refused("temporal_history")
+    by_workflow = {}
+    for record in records:
+        if type(record) is not dict or set(record) != {"row", "workflowId", "runId", "historyDigest"}:
+            raise Refused("temporal_history")
+        wid, digest = record["workflowId"], record["historyDigest"]
+        if type(wid) is not str or wid not in workflows or wid in by_workflow or record["row"] != workflows[wid]["row"] \
+                or record["runId"] != runs[wid] or type(digest) is not str or not DIGEST.fullmatch(digest):
+            raise Refused("temporal_history")
+        by_workflow[wid] = digest
+    if len(set(by_workflow.values())) != len(runs):
+        raise Refused("temporal_history")
+    return by_workflow
+
+
+def validate_temporal(value, run_id, candidate_sha, manifest=None, starts=None, control_scan=None):
+    """Compare the staged receipt with control inputs retained independently of that receipt."""
     _bound(value, run_id, candidate_sha, {"version", "runId", "candidateSha", "namespace", "manifestDigest", "rows",
                                           "historyDigests", "scan", "scanCoverage", "verdict"})
     if value["namespace"] != run_id:
         raise Refused("temporal_namespace")  # one namespace per run (design §3.4)
-    if type(value["manifestDigest"]) is not str or not DIGEST.fullmatch(value["manifestDigest"]):
+    if manifest is None or starts is None or control_scan is None:
+        raise Refused("temporal_control_evidence_missing")
+    locked = temporal.validate_manifest(manifest, run_id, candidate_sha)
+    runs = temporal.validate_starts(manifest, starts)
+    if locked != value["manifestDigest"] or control_scan["manifestDigest"] != locked:
         raise Refused("temporal_manifest")
     scan = value["scan"]
     if type(scan) is not dict or set(scan) != TEMPORAL_SCAN or not all(type(scan[key]) is int and scan[key] >= 0 for key in scan):
         raise Refused("temporal_scan")
-    if scan["histories"] != scan["workflows"] or scan["histories"] != len(value["historyDigests"]) \
+    if scan["histories"] != scan["workflows"] or scan["histories"] != len(runs) \
             or scan["artifactsScanned"] != len(TEN_FILES):
         raise Refused("temporal_scan")  # one history per manifest workflow, all ten files scanned
     rows = value["rows"]
@@ -123,13 +146,18 @@ def validate_temporal(value, run_id, candidate_sha):
             if type(entry[key]) is not str or not DIGEST.fullmatch(entry[key]):
                 raise Refused("temporal_row_digest")
     history = value["historyDigests"]
-    if type(history) is not list or not history or not all(type(item) is str and DIGEST.fullmatch(item) for item in history):
+    workflows = temporal.manifest_workflows(manifest)
+    if _history_coverage(history, workflows, runs) != _history_coverage(control_scan["historyDigests"], workflows, runs):
         raise Refused("temporal_history")
+    if any(scan[key] != control_scan[key] for key in ("workflows", "histories", "events", "pages", "payloads", "findings")):
+        raise Refused("temporal_scan")
     if value["scanCoverage"] != "all-ten-files" or value["verdict"] not in VERDICTS:
         raise Refused("temporal_verdict")
     # A finding anywhere fails BR-20; a receipt cannot carry findings beside a non-failing BR-20.
     if (scan["findings"] or scan["artifactFindings"]) and rows.get("BR-20", {}).get("verdict") != "fail":
         raise Refused("temporal_scan_finding_hidden")
+    if rows["BR-20"]["verdict"] == "pass":
+        raise Refused("br20_temporal_api_limits_unproven")
     # The run verdict follows the rows: pass only when every row passed, otherwise the worst row.
     verdicts = {entry["verdict"] for entry in rows.values()}
     expected = "fail" if "fail" in verdicts else "blocked" if "blocked" in verdicts else "pass"

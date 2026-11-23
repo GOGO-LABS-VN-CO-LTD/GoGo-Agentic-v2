@@ -323,7 +323,7 @@ void test('A3 S5 the history scanner decodes the proto JSON that @temporalio/com
     { eventId: 1, eventType: 1, workflowExecutionStartedEventAttributes: {
       workflowType: { name: 'goal' }, taskQueue: { name: 'q', kind: 1 }, input: { payloads: [json({ goal: 'g' })] },
       header: { fields: { h: json('x') } }, memo: { fields: { m: { metadata: { encoding: bytes('binary/null') } } } } } },
-    { eventId: 2, eventType: 10, activityTaskScheduledEventAttributes: { activityId: '5', activityType: { name: 'reason' } } },
+    { eventId: 2, eventType: 10, userMetadata: { summary: json('summary'), details: json('details') }, activityTaskScheduledEventAttributes: { activityId: '5', activityType: { name: 'reason' } } },
     { eventId: 3, eventType: 11, activityTaskStartedEventAttributes: { scheduledEventId: 2, attempt: 1, identity: 'w' } },
     { eventId: 4, eventType: 13, activityTaskFailedEventAttributes: { scheduledEventId: 2, startedEventId: 3, failure: {
       message: 'm', applicationFailureInfo: { type: 'GOAL_REASONING_RECONCILIATION_REQUIRED', nonRetryable: true,
@@ -348,9 +348,17 @@ void test('A3 S5 the history scanner decodes the proto JSON that @temporalio/com
   assert.equal(result.status, 0, result.stderr);
   assert.ok(!result.stdout.includes(canary), 'scanner output carries no canary');
   const out = JSON.parse(result.stdout) as { payloads: number; findings: string[]; kinds: string[] };
-  assert.equal(out.payloads, 6);
+  assert.equal(out.payloads, 8);
   assert.deepEqual(out.findings, ['canary@signal']);
   assert.equal(out.kinds[4], 'EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED');
+  for (const field of ['summary', 'details']) {
+    writeFileSync(file, historyToJSON({ events: [{ eventId: 1, eventType: 10,
+      activityTaskScheduledEventAttributes: { activityId: '5' }, userMetadata: { [field]: { data: bytes('opaque') } },
+    }] } as unknown as History));
+    const invalid = spawnSync('python3', ['-IB', '-c', probe, script('temporal_scan.py'), file, canary], { encoding: 'utf8' });
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.stderr, /payload_without_encoding/);
+  }
 });
 
 void test('A3 S1 the driver selects the legacy contract before any Docker call, and v2 ships dormant', () => {

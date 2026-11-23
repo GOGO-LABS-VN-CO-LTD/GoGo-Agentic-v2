@@ -227,8 +227,10 @@ void test('GOGO-82 self-acceptance records the supervisor failure line only when
   const [check, tapGate] = roster;
   assert.ok(check && tapGate);
   const other = 'c'.repeat(40);
-  const cases: [string, string | undefined][] = [
-    [`admission-v1 ${head} 0\n`, `admission-v1 ${head} 0`],
+  const successReceipt = `admission-v1 ${head} 0`;
+  const cases: [string, string][] = [
+    [`${successReceipt}\n`, successReceipt],
+    [`${successReceipt}\r\n`, successReceipt],
     [`admission-v1 ${other} 0\n`, 'unrecognized supervisor status'],
     [`admission-v1 ${head} fail:install:1\n`, `admission-v1 ${head} fail:install:1`],
     [`admission-v1 ${head} fail:gate:3\r\n`, `admission-v1 ${head} fail:gate:3`],
@@ -249,8 +251,14 @@ void test('GOGO-82 self-acceptance records the supervisor failure line only when
       run: (_image, input) => ({ status: input.script === check.script ? `admission-v1 ${head} 0\n` : status, tap: '' }) });
     assert.deepEqual([passed?.passed, passed?.status], [true, undefined]);
     assert.deepEqual([failed?.passed, failed?.status], [false, expected], JSON.stringify(status));
-    // A success receipt with an empty TAP fails on the TAP, not on the receipt.
-    (status === `admission-v1 ${head} 0\n` ? assert.doesNotMatch : assert.match)(failed?.error ?? '', /did not confirm/);
+    if (expected === successReceipt) {
+      assert.ok(failed?.error, 'Empty TAP must report its missing numeric summary');
+      assert.deepEqual(JSON.parse(failed.error), [{
+        expected: 'number', code: 'invalid_type', path: [], message: 'Invalid input: expected number, received undefined',
+      }]);
+    } else {
+      assert.equal(failed?.error, 'Guest supervisor did not confirm successful execution at the requested SHA', JSON.stringify(status));
+    }
   }
 });
 

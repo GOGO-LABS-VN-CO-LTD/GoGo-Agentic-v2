@@ -461,6 +461,34 @@ Nothing on the legacy path uses these files: `run-real.sh` and `brain-real.yml` 
 - **C-OPS.** `SCHEDULE` declares the two BR-10 operations (`grant-fence`, then `reader-fault`/`reader-restore`). Like BR-02 `stop`/`start`, they stay refused (`operation_dormant`).
 - **Tests.** `a3s5_test.py` runs offline in `npm run check`. Mutation runs are logged in `dev/handoffs/agentic-v2/a3-s5-mutants.log` in the workspace.
 
+### A3 S3/S4 candidate cases (dormant, Refs #81)
+
+`test/brain-real/a3-candidate.ts` owns the candidate orchestration for BR-24/16/18/15/26. Every
+successful candidate path still returns a fixed `requires_s11_*` BLOCKED code; only the protected
+S11 validator may turn the independently recorded control evidence into a BR PASS.
+
+- BR-24 writes the argument-free `resource-mark` request through C-OPS and remains pending until the
+  final `resources.json` covers the whole exact run/SHA window. A mark is never a resource verdict.
+- BR-16 consumes the control-created live/expired twins from protected scratch, grants the disposable
+  principal on one real dataset, compares list, both search modes and one dataset side door, then
+  reads with the still-live token before and immediately after revoke. The candidate never signs or
+  edits a token. Both token files are consumed, the grant is removed in cleanup, and S11 still needs
+  the sealed journal plus verified-empty scratch receipt.
+- BR-18 seeds the approved three-document manifest into separate A/B datasets, brackets the A delete
+  with two C-OPS store probes, reads graph plus both search modes with each owner, checks the control
+  document and direct A-to-B denial, then deletes both disposable datasets.
+- BR-15 runs real GoGo Product/Product B positives plus Product B-to-GoGo Product denials; BR-26 runs
+  real Personal/Company positives plus Company-to-Personal denials. Both use both search modes. While
+  `side-door-contract.json` is partial they correctly remain BLOCKED. Once
+  control supplies a complete served contract, it also mounts a bound per-row fixture plan under
+  `/fixtures/<run>/<row>/side-door.json`. The candidate checks exact operation coverage and request
+  order, performs the real owner-before/foreign/owner-after calls (plus destructive positive/impact),
+  and runs the plan's cleanup/readbacks. Missing, stale or mismatched plans fail closed.
+
+The candidate writes C-OPS requests only to `/work/ops/<seq>.json` and reads filtered acknowledgements
+from `/acks/ops/<seq>.json`; `/acks/a3-rev2` is the control-owned availability marker. Legacy policy
+remains selected and v2 admission remains closed in this revision.
+
 ## Gate 0 · Refs #9
 
 ### Cửa sổ đo do Owner duyệt

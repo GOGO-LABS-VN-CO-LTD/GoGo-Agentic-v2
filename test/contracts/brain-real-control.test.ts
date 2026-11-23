@@ -91,6 +91,8 @@ void test('brain-real preflight rejects missing or symlinked suite files at the 
 
   writeFileSync(join(suite, 'matrix.test.ts'), 'throw new Error("Preflight must not execute this file");');
   writeFileSync(join(suite, 'provider.ts'), '');
+  writeFileSync(join(suite, 'a3-candidate.ts'), '');
+  writeFileSync(join(suite, 'a3-live.ts'), '');
   symlinkSync('provider.ts', join(suite, 'registry.ts'));
   git('add', '--', 'test/brain-real');
   const symlinked = run();

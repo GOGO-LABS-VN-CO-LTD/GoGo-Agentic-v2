@@ -107,6 +107,7 @@ export class Provider {
         return response.json() as Promise<unknown>;
       },
       async discard() { await response.body?.cancel(); },
+      async text() { return response.text(); },
       async contains(markers: readonly string[]) {
         const body = await response.text();
         return markers.some(marker => body.includes(marker));
@@ -256,6 +257,21 @@ export class Provider {
     const receipt = deleteReceipt.safeParse(await response.json()).data;
     if (!receipt || receipt.status !== 'success' || receipt.dataId !== ids[0] || receipt.datasetId !== dataset.id
       || receipt.dataRemaining !== false) throw new Error('source_delete_unconfirmed');
+    return true;
+  }
+
+  async deleteDataset(dataset: Dataset) {
+    const response = await this.request('/datasets/' + dataset.id, 'DELETE', dataset.owner, undefined, this.ingestMs);
+    if (response.status !== 200) {
+      await response.discard();
+      return false;
+    }
+    await response.discard();
+    const list = z.array(z.object({ id: z.uuid() })).safeParse(
+      await (await this.request('/datasets', 'GET', dataset.owner)).json(),
+    );
+    if (!list.success || list.data.some(entry => entry.id === dataset.id)) return false;
+    this.known.delete(dataset.id);
     return true;
   }
 

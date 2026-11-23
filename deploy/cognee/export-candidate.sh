@@ -16,7 +16,7 @@ archive=$(mktemp "${dest%/}.archive.XXXXXXXX")
 trap 'rm -f -- "$archive"' EXIT
 git -C "$candidate" archive --format=tar "$sha" > "$archive"
 tar -xf "$archive" -C "$dest"
-for path in test/brain-real/{matrix.test,provider,registry}.ts; do
+for path in test/brain-real/{matrix.test,provider,registry,a3-candidate,a3-live}.ts; do
   if ! listing=$(LC_ALL=C tar -tvf "$archive" -- "$path" 2>/dev/null) ||
      [[ "$listing" != -* || -L "$dest/test" || -L "$dest/test/brain-real" || -L "$dest/$path" || ! -f "$dest/$path" ]]; then
     printf 'BLOCKED: Candidate is missing a regular suite file (%s).\n' "$path" >&2

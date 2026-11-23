@@ -20,6 +20,10 @@ import { fixtures, modes, Provider } from './provider.ts';
 import type { Dataset, Fixtures, Hit, User, Mode } from './provider.ts';
 import { chunkRegistration, goal, newBrain, purpose, Registry, resolve } from './registry.ts';
 import type { Registration } from './registry.ts';
+import {
+  CandidateCaseBlocked, CandidateCaseFailed, br16Candidate, br18Candidate, br24Candidate, sideDoorCandidate,
+} from './a3-candidate.ts';
+import { a3Ports } from './a3-live.ts';
 
 const Digest = z.string().regex(/^[a-f0-9]{64}$/);
 const Environment = z.strictObject({
@@ -51,6 +55,7 @@ const partitions: Partition[] = ['gogo-product', 'product-b', 'company', 'person
 
 class Run {
   readonly provider: Provider;
+  readonly a3: ReturnType<typeof a3Ports>;
   readonly registry = new Registry();
   readonly datasets = new Map<Partition, Dataset>();
   outsider?: User;
@@ -60,6 +65,7 @@ class Run {
 
   constructor(readonly env: Environment, readonly corpus: Fixtures) {
     this.provider = new Provider(env.endpoint, env.searchMs, env.ingestMs);
+    this.a3 = a3Ports(this);
   }
 
   prepare() {
@@ -626,19 +632,10 @@ const cases: Partial<Record<number, (run: Run) => Promise<unknown>>> = {
     return { modes };
   },
   async 15(run) {
-    const ds = run.get('personal');
-    const reader = run.get('company').owner;
-    for (const pattern of [/^\/api\/v1\/datasets\/\{[^}]+\}\/data\/?$/,
-      /^\/api\/v1\/datasets\/\{[^}]+\}\/graph\/?$/]) {
-      const probe = await run.provider.datasetReadRoute(pattern, ds, reader, canaries.personal);
-      if (!probe) blocked('dataset_data_or_graph_scope_unavailable');
-      expect(probe.allowed === 200 && denied(probe.foreign) && !probe.canaryExposed, 'dataset_side_door_failed');
-    }
-    blocked('requires_export_visualize_provenance_sessions_history_forget_and_delete_contracts');
+    blocked(await sideDoorCandidate('BR-15', run.a3.sideDoor));
   },
   async 16(run) {
-    await revoke(run, false);
-    blocked('requires_approved_expired_jwt_fixture');
+    blocked(await br16Candidate(run.a3.br16));
   },
   async 17(run) {
     const { original, first } = await run.rebuild();
@@ -650,14 +647,7 @@ const cases: Partial<Record<number, (run: Run) => Promise<unknown>>> = {
     return { modes };
   },
   async 18(run) {
-    const { original, first } = await run.rebuild();
-    const other = run.get('product-b');
-    for (const mode of modes) {
-      await run.positive(other, canaries['product-b'], other.owner, mode);
-      await absent(run, original, mode, canaries['product-b']);
-      await absent(run, first, mode, canaries['product-b']);
-    }
-    blocked('requires_shared_entity_fixture_and_inspection');
+    blocked(await br18Candidate(run.a3.br18));
   },
   async 19(run) {
     const posture = await readFile(join(run.env.evidence, 'auth-posture.txt'), 'utf8');
@@ -700,22 +690,12 @@ const cases: Partial<Record<number, (run: Run) => Promise<unknown>>> = {
     expect(a === b, 'rebuild_citation_set_changed');
     return { modes, verifiedDigest: a };
   },
+  async 24(run) {
+    blocked(await br24Candidate(run.a3.control));
+  },
   async 25(run) { await run.outsiderControl(); return { partitions: partitions.length, modes }; },
   async 26(run) {
-    const company = run.get('company');
-    const personal = run.get('personal');
-    for (const mode of modes) {
-      const result = await run.provider.search(company.owner, personal.id, mode, canaries.personal);
-      expect(denied(result.status) && result.hits.length === 0, 'personal_search_not_denied');
-    }
-    const list = z.array(z.object({ id: z.uuid() })).parse(await (await run.provider.request('/datasets', 'GET', company.owner)).json());
-    expect(list.some(entry => entry.id === company.id) && list.every(entry => entry.id !== personal.id), 'personal_list_exposure');
-    for (const pattern of [/^\/api\/v1\/.*\bexport\b/, /^\/api\/v1\/visualize\/?$/]) {
-      const probe = await run.provider.datasetReadRoute(pattern, personal, company.owner, canaries.personal);
-      if (!probe) blocked('requires_export_and_visualize_request_contract');
-      expect(probe.allowed === 200 && denied(probe.foreign) && !probe.canaryExposed, 'personal_side_door_exposure');
-    }
-    return { target: 'personal', principal: 'company', checks: ['search', 'list', 'export', 'visualize'] };
+    blocked(await sideDoorCandidate('BR-26', run.a3.sideDoor));
   },
   async 27(run) {
     const suffix = randomBytes(8).toString('hex');
@@ -970,7 +950,6 @@ const dependencies: Record<number, string> = {
   // BR-28 needs a write attempt with the coder's authority; the read port has no write operation.
   // Running it needs a row amendment by the scenario owner.
   28: 'requires_part_2b_reviewer_handoff',
-  24: 'requires_gate0_approved_resource_sampler',
 };
 
 void test('brain-real pinned Cognee Lane B matrix', { skip: process.env.BRAIN_REAL !== '1' }, async t => {
@@ -1037,8 +1016,10 @@ void test('brain-real pinned Cognee Lane B matrix', { skip: process.env.BRAIN_RE
           }
         }
       } catch (error) {
-        status = error instanceof Blocked ? 'BLOCKED' : 'FAIL';
-        actual = error instanceof Blocked || error instanceof ProbeFailed ? error.message : 'bootstrap_or_provider_contract_failed';
+        status = error instanceof Blocked || error instanceof CandidateCaseBlocked ? 'BLOCKED' : 'FAIL';
+        actual = error instanceof Blocked || error instanceof ProbeFailed || error instanceof CandidateCaseBlocked
+          || error instanceof CandidateCaseFailed
+          ? error.message : 'bootstrap_or_provider_contract_failed';
       }
       await emit({ id, scope: 'synthetic-lane-b', input, expected, actual, status,
         artifactDigest: canonicalDigest({ id, input, expected, actual, status }) });

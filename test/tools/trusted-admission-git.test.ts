@@ -248,6 +248,21 @@ void test('policy digest covers mode, action pins and roster data from the prote
   assert.notEqual(active.evaluation.rosterDigest, shadow.evaluation.rosterDigest);
 });
 
+void test('R03-SEC-01 proposed digest covers both brain-real harness trees', t => {
+  const { write, snapshot, reset, dir } = newRepo(t);
+  write('test/brain-real/matrix.test.ts', 'export {};\n');
+  write('deploy/cognee/run-real.sh', 'exit 0\n');
+  const base = snapshot('Protected brain harness');
+  for (const path of ['test/brain-real/matrix.test.ts', 'deploy/cognee/run-real.sh']) {
+    reset(base);
+    write(path, `${readFileSync(join(dir, path), 'utf8')}# changed\n`);
+    const candidate = snapshot(`Changed ${path}`, base);
+    const result = inspect(dir, 'develop', base, candidate, base);
+    assert.deepEqual(result.policyPaths, [path]);
+    assert.notEqual(result.evaluation.proposedDigest, result.evaluation.policyDigest);
+  }
+});
+
 for (const pin of ['TEMPORAL_SERVER_IMAGE', 'TEMPORAL_SCHEMA_IMAGE']) {
   void test(`TA2-F-02 binds ${pin} to the protected policy digest`, t => {
     const { dir, write, snapshot } = newRepo(t);

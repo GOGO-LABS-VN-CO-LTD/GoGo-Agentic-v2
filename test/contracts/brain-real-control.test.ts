@@ -5,12 +5,24 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import { parse } from 'yaml';
 
 const workflow = readFileSync(new URL('../../.github/workflows/brain-real.yml', import.meta.url), 'utf8');
 const deploy = new URL('../../deploy/cognee/', import.meta.url);
 const driver = readFileSync(new URL('run-real.sh', deploy), 'utf8');
 const script = (name: string) => fileURLToPath(new URL(name, deploy));
 const root = process.getuid?.() === 0;
+
+function evaluateWorkflowExpression(expression: string, context: object): boolean {
+  return Boolean(runInNewContext(expression, context, { timeout: 100 }));
+}
+
+function foldedExpression(block: string, indent: number): string {
+  const lines = block.match(new RegExp(`^ {${indent}}if: >-\\r?\\n((?: {${indent + 2}}.*\\r?\\n)+)`, 'm'))?.[1];
+  assert.ok(lines, 'folded if expression missing');
+  return lines.replace(new RegExp(`^ {${indent + 2}}`, 'gm'), '').trim().replace(/\r?\n/g, ' ');
+}
 
 /** A `docker` on PATH that records its argv and fails `compose` when asked. */
 function stubDocker(dir: string) {
@@ -51,7 +63,7 @@ void test('brain-real uses the workflow SHA checkout to execute the host driver'
 void test('brain-real preflight rejects missing or symlinked suite files at the candidate ref', t => {
   const step = workflow.match(/^        id: candidate-suite\r?\n((?: {8,}.*\r?\n)+)/m)?.[1];
   assert.ok(step);
-  assert.match(step, /^        if: steps\.candidate\.outputs\.operation == 'real'\r?$/m);
+  assert.match(step, /^        if: steps\.candidate\.outputs\.operation == 'real' && steps\.authorization\.outputs\.authorization == 'granted'\r?$/m);
   const script = step.split(/^        run: \|\r?$/m)[1];
   assert.ok(script);
 
@@ -305,12 +317,13 @@ void test('A3S1-F-07 the hosted preflight selects the contract from trusted cont
   const preflight = workflow.split(/^  brain-real:\s*$/m)[0] ?? '';
   const step = preflight.match(/^        id: contract\r?\n((?: {8,}.*\r?\n)+)/m)?.[1];
   assert.ok(step, 'contract selection step missing');
-  assert.match(step, /^        if: steps\.candidate\.outputs\.operation == 'real'\r?$/m);
+  assert.match(step, /^        if: steps\.candidate\.outputs\.operation == 'real' && steps\.authorization\.outputs\.authorization == 'granted'\r?$/m);
   assert.match(preflight, /^      contract: \$\{\{ steps\.contract\.outputs\.contract \}\}\r?$/m);
   // Selection happens before the budget allocation that admits the self-hosted job.
   assert.ok(preflight.indexOf('id: contract') < preflight.indexOf('id: budget'));
   const job = workflow.split(/^  brain-real:\s*$/m)[1] ?? '';
-  assert.match(job, /needs\.preflight\.outputs\.operation == 'real' && needs\.preflight\.outputs\.contract == 'legacy'/);
+  assert.match(job, /needs\.preflight\.outputs\.operation == 'real' && needs\.preflight\.outputs\.authorization == 'granted'/);
+  assert.match(job, /needs\.preflight\.outputs\.contract == 'legacy'/);
   assert.doesNotMatch(job, /needs\.preflight\.outputs\.operation == 'real' \|\|/);
   const script = step.split(/^        run: \|\r?$/m)[1];
   assert.ok(script);
@@ -343,4 +356,83 @@ void test('A3S1-F-07 the hosted preflight selects the contract from trusted cont
     assert.equal(result.output, '');
     assert.match(result.summary, /BLOCKED: trusted policy does not select a runnable evidence contract/);
   }
+});
+
+void test('F-05 evaluates the exact Mac job if expression for real/denied/legacy and real/granted/contract-other', () => {
+  const job = workflow.split(/^  brain-real:\s*$/m)[1] ?? '';
+  const expression = foldedExpression(job, 4);
+  const evaluate = (operation: string, authorization: string, contract: string) => evaluateWorkflowExpression(expression, {
+    github: { ref: 'refs/heads/develop', ref_protected: true, run_attempt: '1' },
+    needs: { preflight: { outputs: { attempt: '1', operation, authorization, contract } } },
+  });
+  assert.equal(evaluate('real', 'denied', 'legacy'), false, 'real/denied/legacy');
+  assert.equal(evaluate('real', 'granted', 'contract-other'), false, 'real/granted/contract-other');
+  assert.equal(evaluate('real', 'granted', 'legacy'), true, 'real/granted/legacy');
+  assert.equal(evaluate('cleanup', '', ''), true, 'cleanup remains admitted');
+});
+
+void test('F-05 evaluates the exact Compose if expression instead of matching independent clauses', () => {
+  const preflight = workflow.split(/^  brain-real:\s*$/m)[0] ?? '';
+  const compose = preflight.match(/^      - name: Validate control Compose project\r?\n((?: {8,}.*\r?\n)+)/m)?.[1];
+  assert.ok(compose, 'Compose validation step missing');
+  const expression = foldedExpression(compose, 8);
+  const evaluate = (operation: string, authorization: string) => evaluateWorkflowExpression(expression, {
+    steps: { candidate: { outputs: { operation } }, authorization: { outputs: { authorization } } },
+  });
+  assert.equal(evaluate('real', 'denied'), false, 'real/denied');
+  assert.equal(evaluate('real', 'granted'), true, 'real/granted');
+  assert.equal(evaluate('validate', ''), true, 'validate');
+});
+
+void test('S-01 every third-party action in brain-real is pinned to a full commit SHA', () => {
+  const { jobs } = parse(workflow) as { jobs: Record<string, { steps: { uses?: string }[] }> };
+  for (const [name, job] of Object.entries(jobs)) {
+    for (const step of job.steps) {
+      if ('uses' in step) assert.match(step.uses, /@[0-9a-f]{40}$/, name + ': ' + step.uses);
+    }
+  }
+});
+
+void test('F-04 pre-main failures retain a schema-valid denied authorization receipt', t => {
+  const preflight = workflow.split(/^  brain-real:\s*$/m)[0] ?? '';
+  const fallback = preflight.match(/^      - name: Stage fail-closed authorization receipt\r?\n((?: {8,}.*\r?\n)+)/m)?.[1];
+  assert.ok(fallback, 'authorization fallback step missing');
+  assert.ok(preflight.indexOf('id: authorization-fallback') < preflight.indexOf('uses: actions/checkout@'),
+    'fallback must precede every checkout and other fallible preflight step');
+  const script = fallback.split(/^        run: \|\r?$/m)[1]?.replace(/^ {10}/gm, '');
+  assert.ok(script, 'authorization fallback script missing');
+  const cwd = mkdtempSync(join(tmpdir(), 'brain-authorization-fallback-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const result = spawnSync('bash', ['-euo', 'pipefail', '-c', script], {
+    cwd, encoding: 'utf8', env: { ...process.env, CANDIDATE_SHA: 'c'.repeat(40), REPOSITORY_ID: '819' },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const receipt = JSON.parse(readFileSync(join(cwd, 'brain-authorization/manifest.json'), 'utf8')) as Record<string, unknown>;
+  assert.deepEqual({ authorization: receipt.authorization, reason: receipt.reason, repositoryId: receipt.repositoryId,
+    candidateSha: receipt.candidateSha, pullRequest: receipt.pullRequest, evaluation: receipt.evaluation },
+  { authorization: 'denied', reason: 'preflight unavailable', repositoryId: 819,
+    candidateSha: 'c'.repeat(40), pullRequest: null, evaluation: null });
+  assert.match(String(receipt.checkedAt), /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.000Z$/);
+});
+
+void test('R03-SEC-01 real execution requires an exact App-ledger authorization receipt', () => {
+  const preflight = workflow.split(/^  brain-real:\s*$/m)[0] ?? '';
+  const job = workflow.split(/^  brain-real:\s*$/m)[1] ?? '';
+  assert.match(preflight, /^      authorization: \$\{\{ steps\.authorization\.outputs\.authorization \}\}\r?$/m);
+  assert.match(preflight, /^      harness_digest: \$\{\{ steps\.authorization\.outputs\.harness_digest \}\}\r?$/m);
+  assert.match(preflight, /^      checks: read\r?$/m);
+  assert.match(preflight, /^      pull-requests: read\r?$/m);
+  assert.match(preflight, /name: brain-authorization-\$\{\{ github\.run_attempt \}\}/);
+  assert.match(preflight, /uses: actions\/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02/);
+  const compose = preflight.match(/^      - name: Validate control Compose project\r?\n((?: {8,}.*\r?\n)+)/m)?.[1];
+  assert.ok(compose, 'Compose validation step missing');
+  assert.match(compose, /steps\.candidate\.outputs\.operation != 'real'/);
+  assert.match(compose, /steps\.authorization\.outputs\.authorization == 'granted'/);
+  assert.match(job, /needs\.preflight\.outputs\.authorization == 'granted'/);
+  assert.match(job, /^          BRAIN_REAL_HARNESS_DIGEST: \$\{\{ needs\.preflight\.outputs\.harness_digest \}\}\r?$/m);
+  assert.doesNotMatch(job, /operation == 'real' && needs\.preflight\.outputs\.contract == 'legacy'\) \|\|/);
+  const recheck = driver.indexOf("fail 'candidate harness differs from hosted authorization'");
+  const firstInventory = driver.indexOf('for kind in container network volume; do');
+  assert.ok(recheck > 0 && recheck < firstInventory, 'host recheck must precede the first Docker inventory');
+  assert.match(driver, /BRAIN_REAL_HARNESS_DIGEST/);
 });

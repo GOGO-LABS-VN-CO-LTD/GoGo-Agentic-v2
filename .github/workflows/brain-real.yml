@@ -28,12 +28,13 @@ concurrency:
 
 jobs:
   preflight:
-    if: github.event_name == 'workflow_dispatch' || vars.BRAIN_REAL_GATE0 == 'approved'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: read
+      checks: read
       contents: read
+      pull-requests: read
     outputs:
       operation: ${{ steps.candidate.outputs.operation }}
       sha: ${{ steps.candidate.outputs.sha }}
@@ -42,6 +43,12 @@ jobs:
       driver_minutes: ${{ steps.budget.outputs.driver_minutes }}
       cleanup_project: ${{ steps.candidate.outputs.cleanup_project }}
       contract: ${{ steps.contract.outputs.contract }}
+      authorization: ${{ steps.authorization.outputs.authorization }}
+      approval_id: ${{ steps.authorization.outputs.approval_id }}
+      expires_at: ${{ steps.authorization.outputs.expires_at }}
+      harness_tree: ${{ steps.authorization.outputs.harness_tree }}
+      harness_digest: ${{ steps.authorization.outputs.harness_digest }}
+      harness_source: ${{ steps.authorization.outputs.harness_source }}
     steps:
       - name: Select immutable candidate and verify the control ref
         id: candidate
@@ -69,12 +76,24 @@ jobs:
             printf 'cleanup_project=%s\n' "$CLEANUP_PROJECT" >> "$GITHUB_OUTPUT"
           fi
           printf 'operation=%s\nsha=%s\nattempt=%s\n' "$operation" "$candidate" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
+      - name: Stage fail-closed authorization receipt
+        id: authorization-fallback
+        if: steps.candidate.outputs.operation == 'real'
+        env:
+          CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          [[ "$REPOSITORY_ID" =~ ^[1-9][0-9]*$ ]]
+          checked_at=$(date -u +'%Y-%m-%dT%H:%M:%S.000Z')
+          umask 077
+          mkdir -p brain-authorization
+          printf '%s' "{\"schemaVersion\":1,\"authorization\":\"denied\",\"reason\":\"preflight unavailable\",\"repositoryId\":$REPOSITORY_ID,\"target\":\"develop\",\"candidateSha\":\"$CANDIDATE_SHA\",\"pullRequest\":null,\"evaluation\":null,\"approval\":null,\"harness\":null,\"checkedAt\":\"$checked_at\"}" > brain-authorization/manifest.json
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ github.sha }}
           path: control
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ steps.candidate.outputs.sha }}
           path: candidate
@@ -83,9 +102,32 @@ jobs:
         env:
           CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
         run: test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE_SHA"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        if: steps.candidate.outputs.operation == 'real'
+        with:
+          node-version: 22.22.2
+      - name: Install protected preflight dependencies
+        if: steps.candidate.outputs.operation == 'real'
+        working-directory: control
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Authorize exact brain-real candidate
+        id: authorization
+        if: steps.candidate.outputs.operation == 'real'
+        working-directory: control
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRAIN_REAL_CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
+        run: node tools/trusted-admission/brain-preflight.ts ../candidate ../brain-authorization
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && steps.candidate.outputs.operation == 'real'
+        with:
+          name: brain-authorization-${{ github.run_attempt }}
+          path: brain-authorization/manifest.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Require the suite in the candidate commit
         id: candidate-suite
-        if: steps.candidate.outputs.operation == 'real'
+        if: steps.candidate.outputs.operation == 'real' && steps.authorization.outputs.authorization == 'granted'
         env:
           CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
         run: |
@@ -96,12 +138,15 @@ jobs:
             exit 1
           fi
       - name: Validate control Compose project
+        if: >-
+          steps.candidate.outputs.operation != 'real' ||
+          steps.authorization.outputs.authorization == 'granted'
         run: |
           docker compose --env-file /dev/null -f control/deploy/cognee/compose.yml \
             -f control/deploy/cognee/brain-real.dependencies.yml config --quiet
       - name: Select the evidence contract from trusted control policy
         id: contract
-        if: steps.candidate.outputs.operation == 'real'
+        if: steps.candidate.outputs.operation == 'real' && steps.authorization.outputs.authorization == 'granted'
         run: |
           # Trusted policy on the control checkout selects the contract before any Mac mini dispatch.
           # A dormant or unknown contract stops here; the driver checks again before its first Docker call.
@@ -112,7 +157,9 @@ jobs:
           fi
           printf 'contract=%s\n' "$contract" >> "$GITHUB_OUTPUT"
       - name: Require Gate 0 approval and an available driver
-        if: steps.candidate.outputs.operation != 'validate'
+        if: >-
+          steps.candidate.outputs.operation == 'cleanup' ||
+          (steps.candidate.outputs.operation == 'real' && steps.authorization.outputs.authorization == 'granted')
         env:
           GATE0: ${{ vars.BRAIN_REAL_GATE0 }}
         run: |
@@ -122,7 +169,9 @@ jobs:
           fi
       - name: Allocate remaining Mac mini time for the ICT day
         id: budget
-        if: steps.candidate.outputs.operation != 'validate'
+        if: >-
+          steps.candidate.outputs.operation == 'cleanup' ||
+          (steps.candidate.outputs.operation == 'real' && steps.authorization.outputs.authorization == 'granted')
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 control/deploy/cognee/daily-budget.py
@@ -132,20 +181,21 @@ jobs:
     if: >-
       github.ref == 'refs/heads/develop' && github.ref_protected &&
       needs.preflight.outputs.attempt == github.run_attempt &&
-      ((needs.preflight.outputs.operation == 'real' && needs.preflight.outputs.contract == 'legacy') ||
+      ((needs.preflight.outputs.operation == 'real' && needs.preflight.outputs.authorization == 'granted' &&
+        needs.preflight.outputs.contract == 'legacy') ||
         needs.preflight.outputs.operation == 'cleanup')
     runs-on:
       group: brain-real
       labels: [self-hosted, macOS, ARM64]
     timeout-minutes: ${{ fromJSON(needs.preflight.outputs.job_minutes || '3') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         id: control
         with:
           ref: ${{ github.sha }}
           path: control
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         if: needs.preflight.outputs.operation == 'real'
         with:
           ref: ${{ needs.preflight.outputs.sha }}
@@ -163,7 +213,11 @@ jobs:
         timeout-minutes: ${{ fromJSON(needs.preflight.outputs.driver_minutes || '1') }}
         env:
           BRAIN_REAL_CANDIDATE_SHA: ${{ needs.preflight.outputs.sha }}
+          BRAIN_REAL_APPROVAL_ID: ${{ needs.preflight.outputs.approval_id }}
           BRAIN_REAL_GATE0: ${{ vars.BRAIN_REAL_GATE0 }}
+          BRAIN_REAL_HARNESS_DIGEST: ${{ needs.preflight.outputs.harness_digest }}
+          BRAIN_REAL_HARNESS_SOURCE: ${{ needs.preflight.outputs.harness_source }}
+          BRAIN_REAL_HARNESS_TREE: ${{ needs.preflight.outputs.harness_tree }}
           BRAIN_REAL_DRIVER_MINUTES: ${{ needs.preflight.outputs.driver_minutes }}
           BRAIN_REAL_OPENAPI_SHA256: ${{ vars.BRAIN_REAL_OPENAPI_SHA256 }}
           BRAIN_REAL_NODE_IMAGE: ${{ vars.BRAIN_REAL_NODE_IMAGE }}
@@ -239,7 +293,7 @@ jobs:
               print(f"export={publish}", file=output)
           if os.environ["SUITE_OUTCOME"] == "success" and staged.keys() != set(names):
               raise SystemExit("::error::Real suite succeeded without the required evidence.")
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always() && steps.collect.outputs.export != ''
         with:
           name: brain-real-${{ needs.preflight.outputs.sha }}-${{ github.run_attempt }}

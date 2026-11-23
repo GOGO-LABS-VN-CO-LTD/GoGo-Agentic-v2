@@ -22,13 +22,18 @@ on:
         type: choice
         options: [sweep, approve, revoke, reconcile]
         required: true
+      kind:
+        description: Approval ledger kind
+        type: choice
+        options: [ci-policy, brain-real]
+        default: ci-policy
       target:
         description: Protected PR target
         type: choice
         options: [develop, master]
         default: develop
       pull_request:
-        description: PR number (approve, reconcile)
+        description: PR number (approve/reconcile; optional for brain-real at develop tip)
         type: string
         required: false
       candidate_sha:

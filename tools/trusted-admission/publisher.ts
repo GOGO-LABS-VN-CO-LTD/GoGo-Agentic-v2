@@ -8,7 +8,7 @@ import { GitHub, runSchema } from './github.ts';
 import { policyDigestAt } from './inspect.ts';
 import type { ChecksApi, CheckWrite } from './app.ts';
 import {
-  approvalExternalId, approvalPolicyPath, approvalPolicySchema, approvalSchema, authenticCheck, canonicalName,
+  approvalExternalId, approvalKind, approvalPolicyPath, approvalPolicySchema, approvalSchema, authenticCheck, canonicalName,
   decide, decisionSchema, entrySchema, hour, ledgerName, ledgerSchemaVersion, projection, readLedger,
   latestApproval, newerRequest, revocationExternalId, revocationSchema, stillValid,
 } from './ledger.ts';
@@ -250,14 +250,17 @@ export async function append(ctx: Ctx, entry: Entry): Promise<CheckRun> {
 
 /** Inputs an Owner states in a dispatch; each must match what protected code computes. */
 export const approveInputSchema = z.strictObject({
-  pull_request: z.string().regex(/^[1-9]\d{0,9}$/),
+  kind: approvalKind.default('ci-policy'),
+  pull_request: z.string().regex(/^[1-9]\d{0,9}$/).optional(),
   candidate_sha: sha,
   scope: scopeSchema,
   proposed_digest: z.string().regex(/^[0-9a-f]{64}$/),
   review_ref: z.string(),
   ttl_hours: z.string().regex(/^[1-9]\d{0,2}$/),
 });
-export const revokeInputSchema = z.strictObject({ candidate_sha: sha, approval_id: z.string().regex(/^[0-9a-f]{32}$/) });
+export const revokeInputSchema = z.strictObject({
+  kind: approvalKind.default('ci-policy'), candidate_sha: sha, approval_id: z.string().regex(/^[0-9a-f]{32}$/),
+});
 export const reconcileInputSchema = z.strictObject({ pull_request: z.string().regex(/^[1-9]\d{0,9}$/), candidate_sha: sha });
 
 export type Dispatch = { runId: number; runAttempt: number; eventName: string; actorId: number; actor: string;
@@ -275,9 +278,10 @@ export function ownerDispatch(dispatch: Dispatch, policy: ApprovalPolicy): numbe
 }
 
 export function approvalFor(
-  evaluation: Evaluation, inputs: z.infer<typeof approveInputSchema>, policy: ApprovalPolicy, subject: Subject,
+  evaluation: Evaluation, inputs: z.input<typeof approveInputSchema>, policy: ApprovalPolicy, subject: Subject,
   approverId: number, dispatch: Dispatch, now: Date, supersedes: string | null,
 ): Approval {
+  const kind = inputs.kind ?? 'ci-policy';
   if (inputs.candidate_sha !== evaluation.candidateSha || inputs.candidate_sha !== subject.candidateSha) {
     throw new Error('Approval SHA differs from the current PR head');
   }
@@ -291,7 +295,7 @@ export function approvalFor(
     // Derived from the dispatch run so a retry of the same run appends the same entry.
     approvalId: hash(`${subject.repositoryId}:${dispatch.runId}`).slice(0, 32),
     repositoryId: subject.repositoryId, target: subject.target, candidateSha: subject.candidateSha,
-    kind: 'ci-policy', scope: evaluation.scope, policySha: evaluation.policySha, policyVersion: evaluation.policyVersion,
+    kind, scope: evaluation.scope, policySha: evaluation.policySha, policyVersion: evaluation.policyVersion,
     policyDigest: evaluation.policyDigest, proposedDigest: evaluation.proposedDigest,
     approvalPolicyVersion: policy.version, approverEpoch: policy.approverEpoch, approverId,
     reviewRef: inputs.review_ref, reviewedSha: inputs.candidate_sha,
@@ -299,11 +303,11 @@ export function approvalFor(
   });
 }
 
-export function approve(ctx: Ctx, evaluation: Evaluation, parsed: z.infer<typeof approveInputSchema>,
-  approverId: number, dispatch: Dispatch, verify: (executor: Attempt) => Promise<Receipt>) {
-  return withLock(ctx, 'approve', null, async held => {
-    const entries = await ledger(ctx);
-    const previous = latestApproval(entries, 'ci-policy')?.approvalId ?? null;
+export function approve(ctx: Ctx, evaluation: Evaluation, input: z.input<typeof approveInputSchema>,
+  approverId: number, dispatch: Dispatch, verify?: (executor: Attempt) => Promise<Receipt>) {
+  const parsed = approveInputSchema.parse(input);
+  const record = async (entries: Entry[]) => {
+    const previous = latestApproval(entries, parsed.kind)?.approvalId ?? null;
     const proposed = approvalFor(evaluation, parsed, ctx.policy, ctx.subject, approverId, dispatch, ctx.now(), previous);
     const existing = entries.find((e): e is Approval => e.type === 'approval' && e.approvalId === proposed.approvalId);
     // A replay keeps the original issuance and chain link. append verifies the complete content.
@@ -311,8 +315,17 @@ export function approve(ctx: Ctx, evaluation: Evaluation, parsed: z.infer<typeof
       dispatch, new Date(existing.issuedAt), existing.supersedes) : proposed;
     await append(ctx, approval);
     report('approval recorded:', { approvalId: approval.approvalId, expiresAt: approval.expiresAt });
+  };
+  // GitHub serializes every publisher dispatch in one workflow concurrency group. Brain approval
+  // deliberately bypasses the canonical writer queue so neither success nor recovery can mutate
+  // the branch-protection check.
+  if (parsed.kind === 'brain-real') return ledger(ctx).then(async entries => { await record(entries); return null; });
+  return withLock(ctx, 'approve', null, async held => {
+    const entries = await ledger(ctx);
+    await record(entries);
     const executor = held.history.latestExecutor;
     if (!executor) return null;
+    if (!verify) throw new Error('CI policy approval requires receipt verification');
     return publish(ctx, held, await verify(executor));
   });
 }
@@ -324,7 +337,18 @@ export function revocationFor(approvalId: string, subject: Subject, revokerId: n
 }
 
 /** Serialize tombstone lookup, append and confirmed lowering with every other writer. */
-export async function revoke(ctx: Ctx, approvalId: string, revokerId: number): Promise<void> {
+export async function revoke(ctx: Ctx, approvalId: string, revokerId: number,
+  kind: z.infer<typeof approvalKind> = 'ci-policy'): Promise<void> {
+  const current = await ledger(ctx);
+  const approved = current.find((entry): entry is Approval => entry.type === 'approval' && entry.approvalId === approvalId);
+  if (!approved) throw new Error('Approval ID was not found in the ledger');
+  if (approved.kind !== kind) throw new Error('Approval kind does not match the ledger entry');
+  if (kind === 'brain-real') {
+    if (!current.some(entry => entry.type === 'revoke' && entry.approvalId === approvalId)) {
+      await append(ctx, revocationFor(approvalId, ctx.subject, revokerId, ctx.now()));
+    }
+    return;
+  }
   await withLock(ctx, 'revoke', null, async () => {
     const entries = await ledger(ctx);
     if (!entries.some(entry => entry.type === 'revoke' && entry.approvalId === approvalId)) {
@@ -610,7 +634,7 @@ export async function main(appKey: string) {
     if (outcome === 'nothing') report('nothing to publish:', { executorRunId: run.id });
   } else if (eventName === 'workflow_dispatch') {
     const inputs = z.object({ inputs: z.record(z.string(), z.string()) }).parse(event).inputs;
-    const { operation, target: targetInput, ...rest } = inputs;
+    const { operation, target: targetInput, kind: kindInput, ...rest } = inputs;
     const branch = target.parse(targetInput || 'develop');
     const fields = Object.fromEntries(Object.entries(rest).filter(([, value]) => value !== ''));
     if (operation === 'sweep') {
@@ -628,15 +652,19 @@ export async function main(appKey: string) {
       return receipt;
     };
     if (operation === 'approve') {
-      const parsed = approveInputSchema.parse(fields);
-      const pullRequest = Number(parsed.pull_request);
-      const { evaluation } = await control.evaluation(gh, pullRequest, parsed.candidate_sha, revision, branch);
+      const parsed = approveInputSchema.parse({ ...fields, kind: kindInput || 'ci-policy' });
+      if (parsed.kind === 'ci-policy' && !parsed.pull_request) throw new Error('CI policy approval requires an open PR');
+      if (parsed.kind === 'brain-real' && branch !== 'develop') throw new Error('Brain-real approval targets develop only');
+      const pullRequest = parsed.pull_request ? Number(parsed.pull_request) : null;
+      const { evaluation } = pullRequest === null
+        ? await control.targetEvaluation(gh, parsed.candidate_sha, revision, branch)
+        : await control.evaluation(gh, pullRequest, parsed.candidate_sha, revision, branch);
       const ctx = ctxFor(parsed.candidate_sha, branch, pullRequest, evaluation.baseSha);
       report('approval decision:', await approve(ctx, evaluation, parsed, approverId, dispatchFromEnv(event),
-        reverify(pullRequest, ctx)));
+        pullRequest === null ? undefined : reverify(pullRequest, ctx)));
     } else if (operation === 'revoke') {
-      const parsed = revokeInputSchema.parse(fields);
-      await revoke(ctxFor(parsed.candidate_sha, branch, null), parsed.approval_id, approverId);
+      const parsed = revokeInputSchema.parse({ ...fields, kind: kindInput || 'ci-policy' });
+      await revoke(ctxFor(parsed.candidate_sha, branch, null), parsed.approval_id, approverId, parsed.kind);
       report('approval revoked:', { approvalId: parsed.approval_id });
     } else if (operation === 'reconcile') {
       const parsed = reconcileInputSchema.parse(fields);

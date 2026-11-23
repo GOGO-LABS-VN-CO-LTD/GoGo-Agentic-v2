@@ -5,7 +5,7 @@ import { createBrainAuthority } from '../../src/brain/authority.ts';
 import type { BrainRegistrations } from '../../src/brain/authority.ts';
 import type { BrainCallRequest } from '../../src/brain/call.ts';
 import { createBrainExecutions, createWorkerCredentialIssuer, workerExternalId } from '../../src/brain/executions.ts';
-import type { BrainParticipant, WorkerCredential } from '../../src/brain/executions.ts';
+import type { BrainAssignmentLookup, WorkerCredential } from '../../src/brain/executions.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
@@ -105,12 +105,16 @@ const binding = (overrides: Partial<ExecutionBinding> = {}): ExecutionBinding =>
   ...overrides,
 });
 const critique = 'c'.repeat(64);
+const criticBinding = (requestDigest = critique) => binding({
+  role: 'challenger', participantId: `critic:${requestDigest}`, critiqueRequestDigest: requestDigest,
+});
 
 function executionWorld() {
   const credentials = createWorkerCredentialIssuer();
   const state = {
     assigned: new Map<string, Subject>([['builder:investigator', worker], [`critic:${critique}`, reviewer]]),
-    order: true, resolves: 0, assignments: [] as BrainParticipant[], identities: [] as unknown[], credentials: [] as WorkerCredential[],
+    authors: new Map<string, Subject>([[critique, worker]]),
+    order: true, resolves: 0, assignments: [] as BrainAssignmentLookup[], identities: [] as unknown[], credentials: [] as WorkerCredential[],
     resolve: (subject: Subject): Promise<TenantContext> => Promise.resolve(workerContext(subject)),
   };
   const principals = {
@@ -126,8 +130,10 @@ function executionWorld() {
   };
   const executions = createBrainExecutions({
     principals, credentials,
-    assignments: (_path, participant) => {
+    assignments: (goal, participant) => {
       state.assignments.push(participant);
+      assert.deepEqual(goal, path);
+      if (participant.kind === 'plan-author') return Promise.resolve(state.authors.get(participant.requestDigest));
       const key = participant.kind === 'critic' ? `critic:${participant.requestDigest}` : `builder:${participant.role}`;
       return Promise.resolve(state.assigned.get(key));
     },
@@ -139,11 +145,11 @@ function executionWorld() {
 void test('S6a-1 executions: builder and critic resolve separately through a branded worker credential', async () => {
   const { executions, state } = executionWorld();
   const builder = await executions.resolve(binding(), signal);
-  const critic = await executions.resolve(binding({ participantId: `critic:${critique}`, critiqueRequestDigest: critique }), signal);
-  assert.deepEqual(state.assignments, [{ kind: 'builder', role: 'investigator' }, { kind: 'critic', requestDigest: critique },
-    { kind: 'builder', role: 'investigator' }]);
-  assert.deepEqual(builder?.context.principal.subject, worker);
+  const critic = await executions.resolve(criticBinding(), signal);
   assert.deepEqual(critic?.context.principal.subject, reviewer);
+  assert.deepEqual(state.assignments, [{ kind: 'builder', role: 'investigator' }, { kind: 'critic', requestDigest: critique },
+    { kind: 'plan-author', requestDigest: critique }]);
+  assert.deepEqual(builder?.context.principal.subject, worker);
   assert.deepEqual(builder?.execution, { path, participantId: 'builder:investigator' });
   assert.deepEqual(state.identities.map(item => (item as { channel: string; externalId: string }).channel), ['worker', 'worker']);
   assert.deepEqual(state.identities.map(item => (item as { externalId: string }).externalId),
@@ -187,9 +193,22 @@ void test('S6a-1 executions: wrong workflow, participant, order, subject or chan
 
 void test('S6a-1 executions: critic cannot share the builder principal', async () => {
   const world = executionWorld();
+  world.state.assigned.set('builder:challenger', reviewer);
   world.state.assigned.set(`critic:${critique}`, worker);
-  assert.equal(await world.executions.resolve(
-    binding({ participantId: `critic:${critique}`, critiqueRequestDigest: critique }), signal), undefined);
+  assert.equal(await world.executions.resolve(criticBinding(), signal), undefined);
+  assert.equal(world.state.resolves, 0);
+});
+
+void test('S6a-1 executions: a different critique on the same Goal needs its own plan author', async () => {
+  const { executions, state } = executionWorld();
+  const other = 'd'.repeat(64);
+  state.assigned.set(`critic:${other}`, reviewer);
+  state.assigned.set('builder:challenger', worker);
+  assert.equal(await executions.resolve(criticBinding(other), signal), undefined);
+  state.authors.set(other, { ...reviewer, actorId: 'another-actor' });
+  assert.equal(await executions.resolve(criticBinding(other), signal), undefined);
+  assert.equal(state.resolves, 0);
+  assert.deepEqual((await executions.resolve(criticBinding(), signal))?.context.principal.subject, reviewer);
 });
 
 void test('S6a-1 worker credential: only module-minted credentials verify and none serializes', async () => {

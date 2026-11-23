@@ -17,6 +17,7 @@ import { sha256 } from '../../src/contracts/digests.ts';
 import type { Grant, GrantRef } from '../../src/contracts/expansion.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
+import { sameGoal } from '../../src/contracts/scope.ts';
 import type { GoalPath, Scope, Subject } from '../../src/contracts/scope.ts';
 import { workflowKey } from '../../src/persistence/commands.ts';
 import { FileDenialJournal, Recovery } from '../../src/persistence/journal.ts';
@@ -119,9 +120,12 @@ async function setup(db: S6a1Database) {
     for (const grant of Object.values(grants)) await storeGrant(sql, grant, contexts.owner);
   });
   await running(db.admin, true);
-  const assigned = new Map<string, Subject>([['builder:investigator', subjectOf('builder')], [`critic:${critique}`, subjectOf('critic')]]);
-  const assignments: BrainAssignments = (_path, participant) => Promise.resolve(assigned.get(
-    participant.kind === 'critic' ? `critic:${participant.requestDigest}` : `builder:${participant.role}`));
+  const assigned = new Map<string, Subject>([['builder:investigator', subjectOf('builder')],
+    [`critic:${critique}`, subjectOf('critic')], [`plan-author:${critique}`, subjectOf('builder')]]);
+  const assignments: BrainAssignments = (goal, lookup) => {
+    const key = lookup.kind === 'builder' ? `builder:${lookup.role}` : `${lookup.kind}:${lookup.requestDigest}`;
+    return Promise.resolve(sameGoal(goal, path) ? assigned.get(key) : undefined);
+  };
   const executions = createBrainExecutions({ principals, credentials, assignments,
     order: reasoningSegmentOrder(fixtureBroker(db.app, journal, true), contexts.service) });
   const spy = { registrations: 0, allowed: 0, refusal: undefined as Error | undefined };
@@ -162,7 +166,7 @@ const temporal = { workflowId: opaqueWorkflowId(workflowKey(env, path)), runId: 
   activityId: '1', attempt: 1 };
 const builderBinding: ExecutionBinding = { temporal, path, participantId: 'builder:investigator', role: 'investigator',
   critiqueRequestDigest: null, deliveryAttemptId: 'delivery-1' };
-const criticBinding: ExecutionBinding = { ...builderBinding, participantId: `critic:${critique}`, critiqueRequestDigest: critique };
+const criticBinding: ExecutionBinding = { ...builderBinding, role: 'challenger', participantId: `critic:${critique}`, critiqueRequestDigest: critique };
 const request = (correlationId: string): BrainCallRequest => ({ brain, brainScope: gogo, operation: 'retrieve', purpose: 'reason',
   deadline: Date.now() + 120_000, correlationId, budget: { requests: 1 } });
 
@@ -178,9 +182,11 @@ export async function s6a1BrainCases(t: TestContext, db: S6a1Database) {
       assert.deepEqual(critic?.context.principal.subject, subjectOf('critic'));
       assert.notDeepEqual(builder?.context.principal.subject, critic?.context.principal.subject);
       assert.deepEqual(builder?.execution, { path, participantId: 'builder:investigator' });
+      f.assigned.set('builder:challenger', subjectOf('critic'));
       f.assigned.set(`critic:${critique}`, subjectOf('builder'));
       assert.equal(await f.executions.resolve(criticBinding, signal), undefined, 'critic cannot share the builder principal');
       f.assigned.set(`critic:${critique}`, subjectOf('critic'));
+      f.assigned.delete('builder:challenger');
       // Session ID records the Temporal identity: a retry attempt is a different session of the same principal.
       const retry = await f.executions.resolve({ ...builderBinding, temporal: { ...temporal, attempt: 2 } }, signal);
       assert.deepEqual(retry?.context.principal.subject, subjectOf('builder'));
@@ -313,8 +319,7 @@ async function runTurn(f: Fixture, who: 'allow' | 'ungranted' | 'critic', label 
     refs: [{ scope: gogo, brain, ref: { evidenceId: 's6a1-artifact', revision: 1, digest: sha256('s6a1') } }] }];
   let correlationId = '';
   const subject = who === 'ungranted' ? subjectOf('ungranted') : who === 'critic' ? subjectOf('critic') : subjectOf('builder');
-  const critic = who === 'critic';
-  const participantId = critic ? `critic:${critique}` : 'builder:investigator';
+  const { participantId, role, critiqueRequestDigest } = who === 'critic' ? criticBinding : builderBinding;
   const previous = f.assigned.get(participantId);
   f.assigned.set(participantId, subject);
   try {
@@ -336,7 +341,7 @@ async function runTurn(f: Fixture, who: 'allow' | 'ungranted' | 'critic', label 
     });
     const outcome: BrainTurnOutcome = BrainTurnOutcomeSchema.parse(await new MockActivityEnvironment({
       workflowExecution: { workflowId: temporal.workflowId, runId: temporal.runId }, activityId: label, attempt: 1,
-    }).run(turns, { path, role: 'investigator', critiqueRequestDigest: critic ? critique : null, deliveryAttemptId: label,
+    }).run(turns, { path, role, critiqueRequestDigest, deliveryAttemptId: label,
       evidence: snapshot[0]!.refs }, new AbortController().signal));
     return { outcome, correlationId, ...counts };
   } finally {

@@ -12,8 +12,10 @@ import { refused } from './authority.ts';
 
 // The participant a reasoning invocation runs as: the builder of a role, or the critic of one critique request.
 export type BrainParticipant = Readonly<{ kind: 'builder'; role: string } | { kind: 'critic'; requestDigest: string }>;
-// Trusted deployment port: the agent principal assigned to a participant of a Goal. It is not the handoff recipient.
-export type BrainAssignments = (path: GoalPath, participant: BrainParticipant, signal: AbortSignal) => Promise<Subject | undefined>;
+// A plan-author lookup identifies the original builder of the plan reviewed by this request in this Goal.
+// The deployment supplies that binding from trusted assignments, including when role assignments later change.
+export type BrainAssignmentLookup = BrainParticipant | Readonly<{ kind: 'plan-author'; requestDigest: string }>;
+export type BrainAssignments = (path: GoalPath, lookup: BrainAssignmentLookup, signal: AbortSignal) => Promise<Subject | undefined>;
 // Workflow order proof for the execution: true only while the Goal has a running reasoning segment.
 export type BrainExecutionOrder = (path: GoalPath, signal: AbortSignal) => Promise<boolean>;
 
@@ -88,7 +90,7 @@ export function createBrainExecutions(config: {
         if (!subject || !await order(path, signal)) return;
         signal.throwIfAborted();
         if (participant.kind === 'critic') {
-          const builder = await assignments(path, { kind: 'builder', role: binding.role }, signal);
+          const builder = await assignments(path, { kind: 'plan-author', requestDigest: participant.requestDigest }, signal);
           signal.throwIfAborted();
           if (!builder || builder.principalId === subject.principalId) return;
         }

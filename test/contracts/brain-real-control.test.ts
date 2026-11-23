@@ -104,6 +104,7 @@ void test('brain-real preflight rejects missing or symlinked suite files at the 
   const complete = run();
   assert.ifError(complete.error);
   assert.equal(complete.status, 0, complete.stderr);
+  assert.equal(existsSync(join(suite, 'a3-candidate.ts')), false, 'legacy candidate must not require v2-only files');
 
   // F-12: the tree has the file, but the archive the driver runs from does not.
   writeFileSync(join(candidate, '.gitattributes'), 'test/brain-real/provider.ts export-ignore\n');
@@ -127,6 +128,31 @@ void test('brain-real preflight rejects missing or symlinked suite files at the 
     rmSync(path);
     renameSync(target, path);
   }
+});
+
+void test('F-13 candidate export requires A3 files only when trusted control selects a3-rev2', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'brain-real-versioned-export-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const control = join(cwd, 'control');
+  const candidate = join(cwd, 'candidate');
+  const suite = join(candidate, 'test/brain-real');
+  mkdirSync(join(control, 'deploy/cognee'), { recursive: true });
+  mkdirSync(suite, { recursive: true });
+  for (const name of ['export-candidate.sh', 'cops.py']) {
+    writeFileSync(join(control, 'deploy/cognee', name), readFileSync(new URL(name, deploy)));
+  }
+  writeFileSync(join(control, 'deploy/cognee/contract-policy.json'),
+    JSON.stringify({ version: 1, contractVersion: 'a3-rev2', v2Admission: 'open' }));
+  for (const name of ['matrix.test.ts', 'provider.ts', 'registry.ts']) writeFileSync(join(suite, name), '');
+  const git = (...args: string[]) => execFileSync('git', ['-C', candidate, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q', '--template=');
+  git('add', '--', 'test/brain-real');
+  const destination = join(cwd, 'export');
+  mkdirSync(destination);
+  const result = spawnSync('bash', [join(control, 'deploy/cognee/export-candidate.sh'), candidate, git('write-tree'), destination],
+    { encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /a3-candidate\.ts/);
 });
 
 void test('brain-real driver and preflight share one candidate export', () => {

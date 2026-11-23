@@ -16,7 +16,16 @@ archive=$(mktemp "${dest%/}.archive.XXXXXXXX")
 trap 'rm -f -- "$archive"' EXIT
 git -C "$candidate" archive --format=tar "$sha" > "$archive"
 tar -xf "$archive" -C "$dest"
-for path in test/brain-real/{matrix.test,provider,registry}.ts; do
+control=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+contract=$(python3 -IB "$control/cops.py" select "$control/contract-policy.json") || {
+  printf '%s\n' 'BLOCKED: Trusted control contract selection failed.' >&2
+  exit 1
+}
+required=(test/brain-real/{matrix.test,provider,registry}.ts)
+if [[ "$contract" == a3-rev2 ]]; then
+  required+=(test/brain-real/{a3-candidate,a3-live}.ts)
+fi
+for path in "${required[@]}"; do
   if ! listing=$(LC_ALL=C tar -tvf "$archive" -- "$path" 2>/dev/null) ||
      [[ "$listing" != -* || -L "$dest/test" || -L "$dest/test/brain-real" || -L "$dest/$path" || ! -f "$dest/$path" ]]; then
     printf 'BLOCKED: Candidate is missing a regular suite file (%s).\n' "$path" >&2

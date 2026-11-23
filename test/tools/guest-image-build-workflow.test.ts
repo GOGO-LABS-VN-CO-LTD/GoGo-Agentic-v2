@@ -119,6 +119,31 @@ void test('GOGO-82 guest image build fits the job timeout with the guest boot ca
   assert.match(source('build.sh'), /timeout --kill-after=30 "\$vm_timeout" qemu-system-x86_64 /);
 });
 
+void test('GOGO-82 build VM keeps disk backend and virtio device properties separate', () => {
+  const builder = source('build.sh');
+  assert.deepEqual([...builder.matchAll(/^\s+-drive "([^"]+)" \\/gm)].map(match => match[1]), [
+    'file=$work/work.qcow2,if=none,id=gogo-root,format=qcow2,discard=unmap,detect-zeroes=unmap',
+    'file=$work/cidata.iso,if=none,id=gogo-cidata,format=raw,readonly=on',
+    'file=$work/payload.iso,if=none,id=gogo-payload,format=raw,readonly=on',
+    'file=$work/out.raw,if=none,id=gogo-out,format=raw',
+  ]);
+  assert.deepEqual([...builder.matchAll(/^\s+-device ([^ ]+) \\/gm)].map(match => match[1]), [
+    'virtio-blk-pci,drive=gogo-root',
+    'virtio-blk-pci,drive=gogo-cidata',
+    'virtio-blk-pci,drive=gogo-payload',
+    'virtio-blk-pci,drive=gogo-out,serial=gogo-out',
+  ]);
+  assert.doesNotMatch(builder, /-drive "[^"\n]*serial=/);
+  assert.match(source('provision.sh'), /^out=\/dev\/disk\/by-id\/virtio-gogo-out$/m);
+});
+
+void test('GOGO-82 build VM reports timeout separately from other invocation failures', () => {
+  const builder = source('build.sh');
+  assert.match(builder, /if \(\( qemu_exit == 124 \)\); then\n\s+fail "build VM timed out after \$\{vm_timeout\}s \(exit 124\)"/);
+  assert.match(builder, /elif \(\( qemu_exit != 0 \)\); then\n\s+fail "build VM invocation failed \(exit \$qemu_exit\)"/);
+  assert.doesNotMatch(builder, /124 = timeout/);
+});
+
 void test('GOGO-82 guest image scripts parse and pass shellcheck', t => {
   for (const name of scripts) {
     const result = spawnSync('bash', ['-n', join(dir, name)], { encoding: 'utf8' });

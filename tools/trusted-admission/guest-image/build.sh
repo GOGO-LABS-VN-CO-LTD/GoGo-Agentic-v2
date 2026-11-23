@@ -179,16 +179,24 @@ truncate -s 512M "$work/out.raw"
 set +e
 timeout --kill-after=30 "$vm_timeout" qemu-system-x86_64 -nodefaults -no-user-config -machine q35,accel=kvm -cpu host \
   -m 6G -smp 2 -display none -monitor none -no-reboot -nic user,model=virtio-net-pci \
-  -drive "file=$work/work.qcow2,if=virtio,format=qcow2,discard=unmap,detect-zeroes=unmap" \
-  -drive "file=$work/cidata.iso,if=virtio,format=raw,readonly=on" \
-  -drive "file=$work/payload.iso,if=virtio,format=raw,readonly=on" \
-  -drive "file=$work/out.raw,if=virtio,format=raw,serial=gogo-out" \
+  -drive "file=$work/work.qcow2,if=none,id=gogo-root,format=qcow2,discard=unmap,detect-zeroes=unmap" \
+  -device virtio-blk-pci,drive=gogo-root \
+  -drive "file=$work/cidata.iso,if=none,id=gogo-cidata,format=raw,readonly=on" \
+  -device virtio-blk-pci,drive=gogo-cidata \
+  -drive "file=$work/payload.iso,if=none,id=gogo-payload,format=raw,readonly=on" \
+  -device virtio-blk-pci,drive=gogo-payload \
+  -drive "file=$work/out.raw,if=none,id=gogo-out,format=raw" \
+  -device virtio-blk-pci,drive=gogo-out,serial=gogo-out \
   -serial "file:$work/serial.log" < /dev/null
 qemu_exit=$?
 set -e
 truncate -s '<16M' "$work/serial.log"
 cp "$work/serial.log" "$evidence/build-serial.log"
-[[ $qemu_exit -eq 0 ]] || fail "build VM exited with $qemu_exit (124 = timeout after ${vm_timeout}s)"
+if (( qemu_exit == 124 )); then
+  fail "build VM timed out after ${vm_timeout}s (exit 124)"
+elif (( qemu_exit != 0 )); then
+  fail "build VM invocation failed (exit $qemu_exit)"
+fi
 tar -xf "$work/out.raw" -C "$work/vmout" --no-same-owner --no-same-permissions
 for file in status provision.log versions.txt images-verified.txt; do
   if [[ -f $work/vmout/$file && ! -L $work/vmout/$file ]]; then cp "$work/vmout/$file" "$evidence/"; fi

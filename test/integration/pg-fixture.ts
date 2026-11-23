@@ -121,10 +121,16 @@ export async function bootstrap(admin: ConnectionPool) {
     CREATE ROLE v2_runtime_admin NOLOGIN NOSUPERUSER NOBYPASSRLS;
     CREATE ROLE v2_recovery NOLOGIN NOSUPERUSER NOBYPASSRLS;
     CREATE ROLE v2_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
-    GRANT v2_policy,v2_recovery TO v2_owner;
+    CREATE ROLE v2_registry_controller NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_credential_provisioner NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_registry_audit NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_registry_route_writer NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_registry_credential_writer NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    GRANT v2_policy,v2_recovery,v2_registry_controller,v2_credential_provisioner,v2_registry_audit TO v2_owner;
     CREATE ROLE v2_app_fixture LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE v2_app PASSWORD 'v2-app-fixture';
     CREATE ROLE v2_runtime_admin_fixture LOGIN NOSUPERUSER NOBYPASSRLS
-      IN ROLE v2_app,v2_runtime_admin PASSWORD 'v2-runtime_admin-fixture';
+      IN ROLE v2_app,v2_runtime_admin,v2_registry_route_writer,v2_registry_credential_writer
+      PASSWORD 'v2-runtime_admin-fixture';
     CREATE ROLE v2_recovery_fixture LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE v2_recovery PASSWORD 'v2-recovery-fixture';
     GRANT CREATE ON DATABASE test TO v2_owner;
     GRANT CREATE ON SCHEMA public TO v2_owner;

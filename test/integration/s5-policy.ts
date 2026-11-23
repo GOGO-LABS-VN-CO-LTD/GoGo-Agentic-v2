@@ -431,6 +431,8 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   artifact_documents: acl, artifacts: acl, audit: rule(rows(['goal_read', 'command']), command),
   benchmark_records: rule(rows(['command']), command), brain_turn_records: rule(rows(['command', 'goal_read']), command),
   brain_turn_snapshots: rule(rows(['command', 'goal_read']), command),
+  brain_principal_credentials: rule(rows([])), brain_provider_events: rule(rows([])),
+  brain_route_generations: rule(rows([])), brain_source_registrations: rule(rows([])),
   brains: rule(rows(['read'])), checkpoints: rule(goalReaders, command), chunks: acl,
   delivery_attempts: rule(workers, insert(['dispatch']), update(['dispatch'], [])),
   denials: rule(none), deployment: rule(none), document_acl: rule(none), documents: acl,

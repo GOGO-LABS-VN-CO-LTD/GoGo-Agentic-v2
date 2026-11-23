@@ -111,9 +111,9 @@ void test('GOGO-82 guest image build fits the job timeout with the guest boot ca
   const timeout = Number((/\n {4}timeout-minutes: (\d+)\n {4}env:/.exec(build) ?? [])[1]);
   const vm = Number((/\n {6}BUILD_VM_TIMEOUT_MINUTES: '(\d+)'\n/.exec(build) ?? [])[1]);
   for (const value of [slotMinutes, hostMinutes, timeout, vm]) assert.ok(value > 0);
-  assert.equal(roster.length, 7);
   // Setup 5, inputs 15, image SBOMs 15, convert 10, grype 10, upload 15; per slot: guest cap + 3 host tool calls.
-  assert.ok(5 + 15 + 15 + vm + 10 + 10 + roster.length * (slotMinutes + hostMinutes) + 15 <= timeout, `timeout ${timeout}`);
+  const budget = 5 + 15 + 15 + vm + 10 + 10 + roster.length * (slotMinutes + hostMinutes) + 15;
+  assert.ok(budget <= timeout, `budget ${budget}, timeout ${timeout}`);
   assert.ok(timeout <= 360, 'GitHub-hosted jobs stop at 6 hours');
   assert.match(source('build.sh'), /vm_timeout=\$\(\( \$\{BUILD_VM_TIMEOUT_MINUTES:-50\} \* 60 \)\)/);
   assert.match(source('build.sh'), /timeout --kill-after=30 "\$vm_timeout" qemu-system-x86_64 /);

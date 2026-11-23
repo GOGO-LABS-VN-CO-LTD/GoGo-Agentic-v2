@@ -1,6 +1,6 @@
 name: Guest image build
 # GOGO-82 PR 3: builds the trusted-admission guest qcow2 from tools/trusted-admission/guest-image/inputs.lock.json,
-# proves it with all 7 roster slots on develop HEAD (offline guest), then uploads it to the public bucket.
+# proves it with every protected policy.json roster slot on develop HEAD (offline guest), then uploads it to the public bucket.
 # Dispatch only, develop only, protected checkout only: no candidate code is checked out or run.
 on:
   workflow_dispatch:
@@ -35,8 +35,8 @@ jobs:
     # so the environment sits here and its secrets are referenced only by the upload step's env.
     environment: guest-image-publish
     # Budget: setup + apt 5, inputs 15, image SBOMs 15, build VM 50, convert 10, grype 10,
-    # 7 slots x (20 min guest cap + 3 min host tools) = 161, upload + public check 15: 281 of 285 min.
-    timeout-minutes: 285
+    # protected policy.json roster x (20 min guest cap + 3 min host tools), upload + public check 15: 304 of 310 min.
+    timeout-minutes: 310
     env:
       BUILD_VM_TIMEOUT_MINUTES: '50'
       WORK_DIR: /var/tmp/guest-image

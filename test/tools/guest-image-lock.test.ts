@@ -214,13 +214,13 @@ void test('GOGO-82 self-acceptance runs every roster slot through guestResult an
       const count = gate.slot === 'integration-g5-stop' ? gate.minimum - 1 : gate.minimum;
       return { status: `admission-v1 ${head} 0\n`, tap: tapFor(gate.title, count, gate.requiredCase) };
     } });
-  assert.equal(roster.length, 7);
   assert.deepEqual(seen, roster.map(entry => entry.script));
-  assert.deepEqual(results.filter(result => !result.passed).map(result => [result.slot, result.error]), [
+  const failed = results.filter(result => !result.passed).map(result => [result.slot, result.error]);
+  assert.deepEqual(failed, [
     ['integration-temporal-brain', 'Guest supervisor did not confirm successful execution at the requested SHA'],
     ['integration-g5-stop', 'Suite observation did not satisfy the policy for integration-g5-stop'],
   ]);
-  assert.equal(results.filter(result => result.passed).length, 5);
+  assert.equal(results.filter(result => result.passed).length, roster.length - failed.length);
 });
 
 void test('GOGO-82 self-acceptance never replays subprocess output in a slot error', () => {

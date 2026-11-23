@@ -156,3 +156,13 @@ export function fetchObjects(directory: string, pr: number, shallow = false, tar
     ...(target === 'master' ? ['+refs/heads/develop:refs/admission/control'] : []),
     `+refs/pull/${numericId.parse(pr)}/head:refs/admission/candidate`], { authenticate: true });
 }
+
+/** Fetch only protected branch objects for a candidate that is already the protected tip. */
+export function fetchTargetObjects(directory: string, target: Evaluation['target'] = 'develop') {
+  const { repository } = repositoryContext();
+  git(directory, ['init', '--bare', '--template=']);
+  git(directory, ['-c', 'fetch.fsckObjects=true', '-c', 'http.followRedirects=false', 'fetch', '--no-tags',
+    '--no-recurse-submodules', '--no-write-fetch-head', `https://github.com/${repository}.git`,
+    `+refs/heads/${target}:refs/admission/target`,
+    ...(target === 'master' ? ['+refs/heads/develop:refs/admission/control'] : [])], { authenticate: true });
+}

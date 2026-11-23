@@ -469,11 +469,15 @@ def corroborate(row, details, events, paused, search_ms):
     raise ValueError("invalid evidence")
 
 
-def input_digests(control_root, candidate_harness):
+def input_digests(control_root, candidate_harness, authorized_harness=None):
     manifest = (control_root / "test/fixtures/brain-synthetic/manifest.json").read_bytes()
     harness = candidate_harness.read_bytes()
+    harness_digest = hashlib.sha256(harness).hexdigest()
+    if authorized_harness is not None:
+        digest(authorized_harness)
+        require(harness_digest == authorized_harness)
     return {"fixtureManifestDigest": hashlib.sha256(manifest).hexdigest(),
-            "harnessDigest": hashlib.sha256(harness).hexdigest()}, len(decode(manifest)["documents"])
+            "harnessDigest": harness_digest}, len(decode(manifest)["documents"])
 
 
 def validate(directory, evidence, run, candidate, image, openapi, budget, successful, inputs, observations, paused, search_ms):
@@ -603,7 +607,8 @@ if __name__ == "__main__":
         directory_fd = os.open(runtime_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             validate(directory_fd, Path(destination), run_id, sha, image_digest, openapi_digest,
-                     int(rebuild_budget), int(result) == 0, input_digests(Path(__file__).resolve().parents[2], Path(harness)),
+                     int(rebuild_budget), int(result) == 0, input_digests(Path(__file__).resolve().parents[2], Path(harness),
+                                                                         os.environ["BRAIN_REAL_HARNESS_DIGEST"]),
                      observe(sys.stdin), all((Path(acks) / name).is_file() for name in ("paused", "resumed")),
                      int(os.environ["BRAIN_REAL_SEARCH_MS"]))
         finally:

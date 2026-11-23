@@ -7,6 +7,11 @@ fail() { printf '%s\n' "BLOCKED: $1" >&2; exit 1; }
 [[ ${BRAIN_REAL_GATE0:-} == approved ]] || fail 'Gate 0 approval required'
 [[ ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[0-9]+$ ]] || fail 'missing workflow run identity'
 [[ ${BRAIN_REAL_CANDIDATE_SHA:-} =~ ^[a-f0-9]{40}$ ]] || fail 'invalid candidate SHA'
+[[ ${BRAIN_REAL_APPROVAL_ID:-} =~ ^[a-f0-9]{32}$ ]] || fail 'invalid brain approval ID'
+[[ ${BRAIN_REAL_HARNESS_DIGEST:-} =~ ^[a-f0-9]{64}$ ]] || fail 'invalid approved harness digest'
+[[ ${BRAIN_REAL_HARNESS_TREE:-} =~ ^[a-f0-9]{40}:[a-f0-9]{40}$ ]] || fail 'invalid approved harness tree'
+[[ ${BRAIN_REAL_HARNESS_SOURCE:-} == develop || ${BRAIN_REAL_HARNESS_SOURCE:-} == candidate-approved ]] ||
+  fail 'invalid approved harness source'
 control=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 # Trusted policy selects the evidence contract before dispatch (A3 rev2 §2). Only legacy runs here;
 # the A3 revision 2 contract stays dormant until policy opens v2 admission.
@@ -95,6 +100,9 @@ trap 'exit 124' HUP INT TERM
 mkdir "$scratch/source" "$scratch/runtime" "$scratch/acks"
 bash "$control/export-candidate.sh" "$candidate" "$BRAIN_REAL_CANDIDATE_SHA" "$scratch/source" ||
   fail 'candidate archive is missing the brain-real suite'
+candidate_harness_digest=$(shasum -a 256 "$scratch/source/test/brain-real/matrix.test.ts")
+[[ "${candidate_harness_digest%% *}" == "$BRAIN_REAL_HARNESS_DIGEST" ]] ||
+  fail 'candidate harness differs from hosted authorization'
 mkdir "$scratch/source/node_modules"
 chmod 755 "$scratch/source"
 
@@ -156,8 +164,12 @@ fi
 generated=$(docker logs "$container" 2>&1 | LC_ALL=C grep -Fc 'FASTAPI_USERS_JWT_SECRET is not set' || true)
 [[ "$generated" == 0 ]] || fail 'Cognee generated a per-process auth secret'
 printf 'startup auth posture matched; raw fields removed\n' > "$evidence/cognee-redacted.log"
-printf '{"runId":"%s","candidateSha":"%s","image":"%s","node":"%s","openApiDigest":"%s","lockDigest":"%s"}\n' \
-  "$project" "$BRAIN_REAL_CANDIDATE_SHA" "$image" "$BRAIN_REAL_NODE_IMAGE" "$BRAIN_REAL_OPENAPI_SHA256" "${lock%% *}" > "$evidence/pin.json"
+qualification_eligible=false
+[[ "$BRAIN_REAL_HARNESS_SOURCE" == develop ]] && qualification_eligible=true
+printf '{"runId":"%s","candidateSha":"%s","approvalId":"%s","harnessTree":"%s","harnessDigest":"%s","harnessSource":"%s","qualificationEligible":%s,"image":"%s","node":"%s","openApiDigest":"%s","lockDigest":"%s"}\n' \
+  "$project" "$BRAIN_REAL_CANDIDATE_SHA" "$BRAIN_REAL_APPROVAL_ID" "$BRAIN_REAL_HARNESS_TREE" \
+  "$BRAIN_REAL_HARNESS_DIGEST" "$BRAIN_REAL_HARNESS_SOURCE" "$qualification_eligible" "$image" \
+  "$BRAIN_REAL_NODE_IMAGE" "$BRAIN_REAL_OPENAPI_SHA256" "${lock%% *}" > "$evidence/pin.json"
 
 sample() {
   local stats disk oom

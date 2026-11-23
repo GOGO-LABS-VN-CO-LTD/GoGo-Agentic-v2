@@ -304,6 +304,7 @@ class Receipts(unittest.TestCase):
         self.openapi = "c" * 64
         harness = Path(self.temp.name, "matrix.test.ts")
         harness.write_bytes(b"// synthetic harness for receipt validation\n")
+        self.harness = harness
         self.inputs = validator["input_digests"](Path(__file__).resolve().parents[2], harness)
         pins, size = self.inputs
         self.observations = {**observations("bootstrap", requests(None, BOOTSTRAP_TRACE)),
@@ -567,6 +568,12 @@ class Receipts(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.verify()
                 self.entries = original
+
+    def test_hosted_authorization_digest_must_match_candidate_harness(self):
+        expected = self.inputs[0]["harnessDigest"]
+        self.assertEqual(validator["input_digests"](Path(__file__).resolve().parents[2], self.harness, expected), self.inputs)
+        with self.assertRaises(ValueError):
+            validator["input_digests"](Path(__file__).resolve().parents[2], self.harness, "0" * 64)
 
     def test_pass_requires_matching_control_observations(self):
         self.write_receipts()

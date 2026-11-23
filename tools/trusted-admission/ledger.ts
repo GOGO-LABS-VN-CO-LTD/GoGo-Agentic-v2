@@ -160,8 +160,12 @@ export function checkApproval(
   if (approval.reviewedSha !== approval.candidateSha) return deny('review SHA differs');
   if (approval.kind !== kind) return deny('wrong approval kind');
   if (approval.scope !== evaluation.scope) return deny('wrong scope');
-  if (approval.policySha !== evaluation.policySha || approval.policyVersion !== evaluation.policyVersion ||
-      approval.policyDigest !== evaluation.policyDigest) return deny('active policy changed');
+  // A brain-real approval remains bound to the policy content, but not to the controller commit:
+  // an unrelated develop push may move policySha without changing the reviewed policy digest.
+  if ((kind === 'ci-policy' && approval.policySha !== evaluation.policySha) ||
+      approval.policyVersion !== evaluation.policyVersion || approval.policyDigest !== evaluation.policyDigest) {
+    return deny('active policy changed');
+  }
   if (approval.proposedDigest !== evaluation.proposedDigest) return deny('proposed policy differs');
   if (approval.approvalPolicyVersion !== policy.version) return deny('approval policy version changed');
   if (approval.approverEpoch !== policy.approverEpoch) return deny('approver epoch changed');

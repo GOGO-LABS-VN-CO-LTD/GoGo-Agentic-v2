@@ -17,7 +17,7 @@ import {
 import type { Approval, ApprovalPolicy, CheckRun, Decision, Receipt, Subject } from '../../tools/trusted-admission/ledger.ts';
 import { checkRunSchema } from '../../tools/trusted-admission/ledger.ts';
 import {
-  append, appChecks, approvalFor, approve, ledger, loadApprovalPolicy, lower, ownerDispatch, publish, publisherDeadline, revocationFor, revoke, shouldSweep, sweep,
+  append, appChecks, approvalFor, approve, approveInputSchema, ledger, loadApprovalPolicy, lower, ownerDispatch, publish, publisherDeadline, revocationFor, revoke, shouldSweep, sweep,
 } from '../../tools/trusted-admission/publisher.ts';
 import type { Ctx, Dispatch } from '../../tools/trusted-admission/publisher.ts';
 import * as publisher from '../../tools/trusted-admission/publisher.ts';
@@ -193,6 +193,19 @@ void test('S3 A1 accepts only an approval bound to exact SHA, scope, policy, ide
   const revoked = [...entries, revocationFor('f'.repeat(32), subject, owner, t0)];
   assert.deepEqual(checkApproval(approval(), revoked, evaluation(true), policy, subject, 'ci-policy', t0),
     { valid: false, reason: 'approval revoked' });
+});
+
+void test('R03-SEC-01 brain-real approval survives a control SHA move when policy content is unchanged', () => {
+  const brain = approval({ kind: 'brain-real' });
+  const moved = { ...evaluation(true), policySha: 'b'.repeat(40) };
+  assert.deepEqual(checkApproval(brain, [brain], moved, policy, subject, 'brain-real', t0), {
+    valid: true,
+    approval: brain,
+  });
+  assert.deepEqual(checkApproval(brain, [brain], moved, policy, subject, 'ci-policy', t0), {
+    valid: false,
+    reason: 'wrong approval kind',
+  });
 });
 
 void test('S3 policy-changed receipt is denied without a valid Owner approval; unchanged policy needs none', () => {
@@ -383,6 +396,24 @@ void test('S3 only an Owner in a first-attempt dispatch writes the ledger; appro
     dispatch(), t0, null), /digest/);
   assert.throws(() => approvalFor(evaluation(true), { ...inputs, ttl_hours: '169' }, policy, subject, owner,
     dispatch(), t0, null), /TTL/);
+});
+
+void test('R03-SEC-01 brain-real approve and revoke write only the ledger, never the canonical check', async () => {
+  const { checks, ctx } = setup();
+  const parsed = approveInputSchema.parse({
+    kind: 'brain-real', pull_request: '7', candidate_sha: candidate, scope: 'full', proposed_digest: d('proposed'),
+    review_ref: 'https://github.com/example/repository/issues/82', ttl_hours: '24',
+  });
+  assert.equal(await approve(ctx, evaluation(true), parsed, owner, dispatch()), null);
+  const entries = await ledger(ctx);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0]?.type === 'approval' && entries[0].kind, 'brain-real');
+  assert.equal(checks.canonicalWrites, 0);
+  const approvalId = entries[0]?.type === 'approval' ? entries[0].approvalId : '';
+  await revoke(ctx, approvalId, owner, 'brain-real');
+  assert.equal((await ledger(ctx)).filter(entry => entry.type === 'revoke').length, 1);
+  assert.equal(checks.canonicalWrites, 0);
+  assert.ok(checks.runs.every(run => run.name === ledgerName('develop')));
 });
 
 void test('S3 App JWT is RS256 from a throwaway key and the installation token is scoped to checks:write', async () => {

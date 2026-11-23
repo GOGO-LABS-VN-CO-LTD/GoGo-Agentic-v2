@@ -7,7 +7,7 @@ import { controllerEvent, hash, observationSchema, requestManifestSchema, requir
   rosterDigest, schemaVersion, selectRoster, sha, target } from './contract.ts';
 export { requireProtectedPolicy, requireUnchangedPolicy } from './contract.ts';
 import type { Context, Evaluation, Evidence, RequestManifest, ResultManifest } from './contract.ts';
-import { fetchObjects, GitHub, git, numericId, repositoryContext, runSchema } from './github.ts';
+import { fetchObjects, fetchTargetObjects, GitHub, git, numericId, repositoryContext, runSchema } from './github.ts';
 import type { Job, Run } from './github.ts';
 import { inspect } from './inspect.ts';
 import { requireObservation, verifyReceipt } from './verify.ts';
@@ -137,6 +137,28 @@ export async function evaluation(gh: GitHub, pr: number, candidate: string, revi
       }
     }
     const inspected = inspect(directory, branch, base, candidate, revision);
+    requireProtectedPolicy(inspected.evaluation);
+    return inspected;
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+/** Evaluate a candidate only when it is the current protected target tip (cron/no-PR approval). */
+export async function targetEvaluation(gh: GitHub, candidate: string, revision: string,
+  branch: Evaluation['target'] = 'develop') {
+  await requireCurrentDevelop(gh, revision);
+  const base = await currentTarget(gh, branch);
+  if (candidate !== base) throw new Error('A candidate without an open PR must be the protected target tip');
+  const directory = mkdtempSync(join(tmpdir(), 'admission-target-git-'));
+  try {
+    fetchTargetObjects(directory, branch);
+    const control = branch === 'develop' ? base : revision;
+    if (git(directory, ['rev-parse', 'refs/admission/target']).toString().trim() !== base ||
+        (branch === 'master' && git(directory, ['rev-parse', 'refs/admission/control']).toString().trim() !== revision)) {
+      throw new Error('Fetched protected target moved during evaluation');
+    }
+    const inspected = inspect(directory, branch, base, candidate, control);
     requireProtectedPolicy(inspected.evaluation);
     return inspected;
   } finally {

@@ -51,7 +51,7 @@ void test('brain-real uses the workflow SHA checkout to execute the host driver'
 void test('brain-real preflight rejects missing or symlinked suite files at the candidate ref', t => {
   const step = workflow.match(/^        id: candidate-suite\r?\n((?: {8,}.*\r?\n)+)/m)?.[1];
   assert.ok(step);
-  assert.match(step, /^        if: steps\.candidate\.outputs\.operation == 'real'\r?$/m);
+  assert.match(step, /^        if: steps\.candidate\.outputs\.operation == 'real' && steps\.authorization\.outputs\.authorization == 'granted'\r?$/m);
   const script = step.split(/^        run: \|\r?$/m)[1];
   assert.ok(script);
 
@@ -305,12 +305,13 @@ void test('A3S1-F-07 the hosted preflight selects the contract from trusted cont
   const preflight = workflow.split(/^  brain-real:\s*$/m)[0] ?? '';
   const step = preflight.match(/^        id: contract\r?\n((?: {8,}.*\r?\n)+)/m)?.[1];
   assert.ok(step, 'contract selection step missing');
-  assert.match(step, /^        if: steps\.candidate\.outputs\.operation == 'real'\r?$/m);
+  assert.match(step, /^        if: steps\.candidate\.outputs\.operation == 'real' && steps\.authorization\.outputs\.authorization == 'granted'\r?$/m);
   assert.match(preflight, /^      contract: \$\{\{ steps\.contract\.outputs\.contract \}\}\r?$/m);
   // Selection happens before the budget allocation that admits the self-hosted job.
   assert.ok(preflight.indexOf('id: contract') < preflight.indexOf('id: budget'));
   const job = workflow.split(/^  brain-real:\s*$/m)[1] ?? '';
-  assert.match(job, /needs\.preflight\.outputs\.operation == 'real' && needs\.preflight\.outputs\.contract == 'legacy'/);
+  assert.match(job, /needs\.preflight\.outputs\.operation == 'real' && needs\.preflight\.outputs\.authorization == 'granted'/);
+  assert.match(job, /needs\.preflight\.outputs\.contract == 'legacy'/);
   assert.doesNotMatch(job, /needs\.preflight\.outputs\.operation == 'real' \|\|/);
   const script = step.split(/^        run: \|\r?$/m)[1];
   assert.ok(script);
@@ -343,4 +344,26 @@ void test('A3S1-F-07 the hosted preflight selects the contract from trusted cont
     assert.equal(result.output, '');
     assert.match(result.summary, /BLOCKED: trusted policy does not select a runnable evidence contract/);
   }
+});
+
+void test('R03-SEC-01 real execution requires an exact App-ledger authorization receipt', () => {
+  const preflight = workflow.split(/^  brain-real:\s*$/m)[0] ?? '';
+  const job = workflow.split(/^  brain-real:\s*$/m)[1] ?? '';
+  assert.match(preflight, /^      authorization: \$\{\{ steps\.authorization\.outputs\.authorization \}\}\r?$/m);
+  assert.match(preflight, /^      harness_digest: \$\{\{ steps\.authorization\.outputs\.harness_digest \}\}\r?$/m);
+  assert.match(preflight, /^      checks: read\r?$/m);
+  assert.match(preflight, /^      pull-requests: read\r?$/m);
+  assert.match(preflight, /name: brain-authorization-\$\{\{ github\.run_attempt \}\}/);
+  assert.match(preflight, /uses: actions\/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02/);
+  const compose = preflight.match(/^      - name: Validate control Compose project\r?\n((?: {8,}.*\r?\n)+)/m)?.[1];
+  assert.ok(compose, 'Compose validation step missing');
+  assert.match(compose, /steps\.candidate\.outputs\.operation != 'real'/);
+  assert.match(compose, /steps\.authorization\.outputs\.authorization == 'granted'/);
+  assert.match(job, /needs\.preflight\.outputs\.authorization == 'granted'/);
+  assert.match(job, /^          BRAIN_REAL_HARNESS_DIGEST: \$\{\{ needs\.preflight\.outputs\.harness_digest \}\}\r?$/m);
+  assert.doesNotMatch(job, /operation == 'real' && needs\.preflight\.outputs\.contract == 'legacy'\) \|\|/);
+  const recheck = driver.indexOf("fail 'candidate harness differs from hosted authorization'");
+  const firstInventory = driver.indexOf('for kind in container network volume; do');
+  assert.ok(recheck > 0 && recheck < firstInventory, 'host recheck must precede the first Docker inventory');
+  assert.match(driver, /BRAIN_REAL_HARNESS_DIGEST/);
 });

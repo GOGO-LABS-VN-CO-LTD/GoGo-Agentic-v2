@@ -13,6 +13,7 @@ import { fork } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -325,7 +326,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       throw new AggregateError(failures.map((result): unknown => result.reason), 'PostgreSQL pool teardown failed');
     }
   });
-  const temporary = await mkdtemp(join(import.meta.dirname, '.v2-pg-it-'));
+  const temporary = await mkdtemp(join(tmpdir(), 'v2-pg-it-'));
   t.after(() => rm(temporary, { recursive: true, force: true }));
   const ledgerDir = join(temporary, 'journal');
   const witnessDir = join(temporary, 'witness');

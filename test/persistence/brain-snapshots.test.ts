@@ -36,10 +36,10 @@ void test('S6a-2 store: only direct with the same digest is not Brain-derived; u
   const seen = { statements: [] as string[], params: [] as unknown[][] };
   const store = new PostgresBrainSnapshots(broker([originRow(direct, 'direct'), originRow(retrieval, 'brain_retrieval'),
     originRow(mismatch, 'direct', sha256('other'))], [], seen), context);
-  assert.equal(store.derived(direct), true, 'before resolve nothing is known');
-  assert.deepEqual(await store.resolve(path, [direct, retrieval, mismatch, unknown], new AbortController().signal), []);
-  assert.deepEqual([direct, retrieval, mismatch, unknown].map(item => store.derived(item)), [false, true, true, true]);
-  assert.equal(store.derived(ref('d')), true, 'an equal copy was never resolved');
+  const resolution = await store.resolve(path, [direct, retrieval, mismatch, unknown], new AbortController().signal);
+  assert.deepEqual(resolution, []);
+  assert.deepEqual([direct, retrieval, mismatch, unknown].map(item => store.derived(item, resolution)), [false, true, true, true]);
+  assert.equal(store.derived(ref('d'), resolution), true, 'an equal copy was never resolved');
   // One read, bound to the exact Goal and to the turn's refs.
   assert.equal(seen.statements.length, 1, 'origins and partitions share one PostgreSQL statement snapshot');
   assert.deepEqual(seen.params[0]!.slice(0, 2), [scopeKey(gogo), path.goalId]);
@@ -141,7 +141,20 @@ void test('S6a-2 same ref object reused by overlapping Goals stays fail-closed',
     } }),
   };
   const store = new PostgresBrainSnapshots(value, context);
-  await store.resolve({ scope: gogo, goalId: 'goal-missing' }, [shared], new AbortController().signal);
-  await store.resolve({ scope: gogo, goalId: 'goal-direct' }, [shared], new AbortController().signal);
-  assert.equal(store.derived(shared), true, 'reuse cannot downgrade the missing-origin Goal to direct');
+  const missing = await store.resolve({ scope: gogo, goalId: 'goal-missing' }, [shared], new AbortController().signal);
+  const found = await store.resolve({ scope: gogo, goalId: 'goal-direct' }, [shared], new AbortController().signal);
+  assert.equal(store.derived(shared, found), false);
+  assert.equal(store.derived(shared, missing), true, 'reuse cannot downgrade the missing-origin Goal to direct');
+});
+
+void test('S6a-2 same Goal retry reclassifies a shared ref without changing the first resolution', async () => {
+  const shared = ref('retry');
+  const rows: Record<string, unknown>[] = [];
+  const store = new PostgresBrainSnapshots(broker(rows, []), context);
+  const signal = new AbortController().signal;
+  const first = await store.resolve(path, [shared], signal);
+  rows.push(originRow(shared, 'direct'));
+  const retry = await store.resolve(path, [shared], signal);
+  assert.equal(store.derived(shared, retry), false, 'retry sees the matching direct row');
+  assert.equal(store.derived(shared, first), true, 'earlier resolution still sees a missing origin');
 });

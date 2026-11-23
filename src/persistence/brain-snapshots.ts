@@ -97,8 +97,8 @@ export async function freezePartition(sql: Sql, path: GoalPath, partition: Brain
 }
 
 export class PostgresBrainSnapshots implements BrainSnapshots {
-  // Keyed by the object identity of each element `resolve` saw: never by digest, never shared between instances.
-  readonly #memo = new WeakMap<ScopedEvidence, boolean>();
+  // Each returned snapshot owns the classification from its SQL read, even when concurrent turns reuse refs.
+  readonly #derivedByResolution = new WeakMap<BrainSnapshot, WeakMap<ScopedEvidence, boolean>>();
 
   constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly context: TenantContext) {
     Object.freeze(this);
@@ -130,13 +130,11 @@ export class PostgresBrainSnapshots implements BrainSnapshots {
       const row = OriginRow.parse(value);
       return [originKey(row.evidence_scope_id, row.brain_id, row.evidence_id, row.revision), row] as const;
     }));
+    const derived = new WeakMap<ScopedEvidence, boolean>();
     for (const [index, ref] of evidence.entries()) {
       const item = items[index]!;
       const row = stored.get(keyOf(item));
-      const derived = !(row?.origin === 'direct' && row.digest === item.ref.digest);
-      // The interface has no invocation token. If the same object leaks across overlapping Goals, never let one
-      // resolution downgrade another Goal's fail-closed classification.
-      this.#memo.set(ref, (this.#memo.get(ref) ?? false) || derived);
+      derived.set(ref, !(row?.origin === 'direct' && row.digest === item.ref.digest));
     }
     const frozen = new Set(items.map(canonicalDigest));
     const snapshot = partitions.map(value => {
@@ -144,10 +142,12 @@ export class PostgresBrainSnapshots implements BrainSnapshots {
       return { brain: row.brain_id, brainScope: scopeFromKey(row.brain_scope_id), purpose: row.purpose,
         search: row.body.search, refs: row.body.refs.filter(ref => frozen.has(canonicalDigest(ref))) };
     }).filter(partition => partition.refs.length > 0);
-    return BrainSnapshotSchema.parse(snapshot);
+    const resolution = BrainSnapshotSchema.parse(snapshot);
+    this.#derivedByResolution.set(resolution, derived);
+    return resolution;
   }
 
-  derived(ref: ScopedEvidence): boolean {
-    return this.#memo.get(ref) ?? true;
+  derived(ref: ScopedEvidence, resolution: BrainSnapshot): boolean {
+    return this.#derivedByResolution.get(resolution)?.get(ref) ?? true;
   }
 }

@@ -132,7 +132,7 @@ class Topology(unittest.TestCase):
 
 # ======================================================================== bundle
 
-def elf(machine=0xB7, needed=("libc.so.6", "libm.so.6")):
+def elf(machine=0xB7, needed=("libc.so.6", "libm.so.6"), e_type=3):
     """A minimal ELF64 LE shared object with one PT_LOAD and a PT_DYNAMIC naming `needed`."""
     strtab = b"\0" + b"".join(name.encode() + b"\0" for name in needed)
     offsets, at = [], 1
@@ -146,7 +146,7 @@ def elf(machine=0xB7, needed=("libc.so.6", "libm.so.6")):
     dyn += struct.pack("<qQ", 5, str_off) + struct.pack("<qQ", 0, 0)
     body_len = str_off + len(strtab)
     head = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\0" * 8
-    head += struct.pack("<HHIQQQIHHHHHH", 3, machine, 1, 0, header_size, 0, 0, header_size, ph_size, 2, 64, 0, 0)
+    head += struct.pack("<HHIQQQIHHHHHH", e_type, machine, 1, 0, header_size, 0, 0, header_size, ph_size, 2, 64, 0, 0)
     load = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, body_len, body_len, 0x1000)
     dynamic = struct.pack("<IIQQQQQQ", 2, 6, dyn_off, dyn_off, dyn_off, len(dyn), len(dyn), 8)
     data = head + load + dynamic + dyn
@@ -282,6 +282,8 @@ class Bundle(unittest.TestCase):
 
     def test_bridge_must_be_aarch64_glibc_at_the_pinned_version(self):
         self.assertEqual(self.run_verify(bridge=elf(machine=0x3E)), "bridge_not_aarch64")
+        # review-119 F-15: only e_type changes (ET_EXEC), still AArch64 and needing libc.so.6.
+        self.assertEqual(self.run_verify(bridge=elf(e_type=2)), "bridge_not_shared_object")
         self.assertEqual(self.run_verify(bridge=elf(needed=("libc.musl-aarch64.so.1",))), "bridge_not_glibc")
         self.assertEqual(self.run_verify(bridge=elf(needed=("libc.so.6", "libc.musl-aarch64.so.1"))), "bridge_not_glibc")
         self.assertEqual(self.run_verify(bridge=b"\x7fELF\x01\x01"), "bridge_not_elf64_le")
@@ -409,15 +411,16 @@ WORKFLOW_IDS = {"BR-02": "goal-br02", "BR-07": "goal-br07", "BR-10": "goal-br10"
 
 
 def manifest():
-    rows_ = {row: {"workflows": [{"subcase": "main", "workflowId": wid, "taskQueue": "brain-real-q", "activityTypes": ["reason"]}]}
+    rows_ = {row: {"workflows": [{"subcase": "main", "workflowId": wid, "taskQueue": "brain-real-q",
+                                    "activities": [{"type": "reason", "participant": "builder", "attempt": 1}]}]}
              for row, wid in WORKFLOW_IDS.items()}
     rows_["BR-20"] = {"scanOnly": True, "scans": list(scan["WORKFLOW_ROWS"])}
     return {"version": 1, "runId": RUN, "candidateSha": SHA, "namespace": RUN, "lockedAtNs": 1000, "rows": rows_}
 
 
 def starts():
-    return [{"workflowId": wid, "runId": f"run-{wid}", "taskQueue": "brain-real-q", "ackAtNs": 2000 + i,
-             "source": "server-start-ack"} for i, wid in enumerate(WORKFLOW_IDS.values())]
+    return [{"workflowId": wid, "runId": f"run-{wid}", "taskQueue": "brain-real-q", "sentAtNs": 1500 + i,
+             "ackAtNs": 2000 + i, "source": "server-start-ack"} for i, wid in enumerate(WORKFLOW_IDS.values())]
 
 
 def history(run, signal_value="ok", failure_detail="detail", message="activity failed"):
@@ -584,7 +587,7 @@ class Scan(unittest.TestCase):
             eventType="EVENT_TYPE_WORKFLOW_EXECUTION_FAILED", workflowExecutionFailedEventAttributes={}) or e[-1].pop(
             "workflowExecutionCompletedEventAttributes")), "history_terminal_mismatch")
         self.assertEqual(with_events(lambda e: e[1]["activityTaskScheduledEventAttributes"].update(
-            activityType={"name": "other"})), "history_activity_types_mismatch")
+            activityType={"name": "other"})), "history_activities_mismatch")
         self.assertEqual(with_events(lambda e: e[2].update(eventId="9")), "history_event_ids")
         self.assertEqual(with_events(lambda e: e[4].update(eventType="EVENT_TYPE_TIMER_STARTED")), "history_event_shape")
         self.assertEqual(with_events(lambda e: e.insert(4, {
@@ -595,6 +598,61 @@ class Scan(unittest.TestCase):
         events = history(run)
         events[1]["eventType"] = "ActivityTaskScheduled"
         self.assertEqual(type(self.run_scan(h=histories(**{run: paged(events, "events")}))), dict)
+
+    def test_review119_f07_start_order_and_expected_activities(self):
+        sent_before_lock = starts()
+        sent_before_lock[0]["sentAtNs"] = 999  # acked after the lock, sent before it
+        self.assertEqual(self.run_scan(s=sent_before_lock), "start_before_manifest_lock")
+        no_send = [{k: v for k, v in st.items() if k != "sentAtNs"} for st in starts()]
+        self.assertEqual(self.run_scan(s=no_send), "start_record_shape")
+        run = f"run-{WORKFLOW_IDS['BR-02']}"
+        events = history(run)
+        extra = copy.deepcopy(events[1:3])  # a second 'reason' schedule + start the manifest did not expect
+        extra[0]["activityTaskScheduledEventAttributes"]["activityId"] = "6"
+        events[3:3] = extra
+        for index, event in enumerate(events, start=1):
+            event["eventId"] = str(index)
+        events[4]["activityTaskStartedEventAttributes"]["scheduledEventId"] = "4"
+        events[5]["activityTaskFailedEventAttributes"].update(scheduledEventId="2", startedEventId="3")
+        self.assertEqual(self.run_scan(h=histories(**{run: paged(events, "events")})), "history_activities_mismatch")
+        retried = history(run)
+        retried[2]["activityTaskStartedEventAttributes"]["attempt"] = 2  # unexpected attempt
+        self.assertEqual(self.run_scan(h=histories(**{run: paged(retried, "events")})), "history_activities_mismatch")
+        # The same history is accepted when the manifest declares both Activities.
+        m = manifest()
+        m["rows"]["BR-02"]["workflows"][0]["activities"].append({"type": "reason", "participant": "critic", "attempt": 1})
+        self.assertEqual(type(self.run_scan(m=m, h=histories(**{run: paged(events, "events")}))), dict)
+
+    def test_review119_f08_payload_slot_without_encoding_is_refused(self):
+        run = f"run-{WORKFLOW_IDS['BR-02']}"
+        for label, mutate in (
+            ("input payload without metadata", lambda e: e[0]["workflowExecutionStartedEventAttributes"]["input"]["payloads"].append(
+                {"data": b64(b"\x00\x01opaque")})),
+            ("memo field without encoding", lambda e: e[0]["workflowExecutionStartedEventAttributes"]["memo"]["fields"].update(
+                m={"metadata": {}, "data": b64("x")})),
+            ("failure encodedAttributes not a payload", lambda e: e[3]["activityTaskFailedEventAttributes"]["failure"].update(
+                encodedAttributes={"data": b64("{}")})),
+        ):
+            with self.subTest(label):
+                events = history(run)
+                mutate(events)
+                self.assertEqual(self.run_scan(h=histories(**{run: paged(events, "events")})), "payload_without_encoding")
+        # A user key named `fields` inside a decoded JSON payload is data, not a payload slot.
+        events = history(run)
+        events[0]["workflowExecutionStartedEventAttributes"]["input"]["payloads"][0] = payload({"fields": {"a": 1}})
+        self.assertEqual(type(self.run_scan(h=histories(**{run: paged(events, "events")}))), dict)
+
+    def test_review119_m01_escaped_canary_is_found_only_by_decoding_the_payload(self):
+        canary = SECRETS["canary"][0]
+        escaped = canary.replace("-", "\\u002d")  # JSON escape: the raw bytes never contain the canary
+        late = f"run-{WORKFLOW_IDS['BR-28']}"
+        events = history(late)
+        events[4]["workflowExecutionSignaledEventAttributes"]["input"]["payloads"] = [
+            {"metadata": {"encoding": b64("json/plain")}, "data": b64('{"note":"' + escaped + '"}')}]
+        self.assertFalse(canary in base64.b64decode(events[4]["workflowExecutionSignaledEventAttributes"]["input"]["payloads"][0]["data"]).decode(),
+                         "fixture must hide the canary from a raw scan")
+        result = self.run_scan(h=histories(**{late: paged(events, "events")}))
+        self.assertEqual(result["findingKinds"], ["canary@signal"])
 
     def test_manifest_is_closed_and_locked(self):
         def mutated(mutate):
@@ -620,33 +678,49 @@ class Scan(unittest.TestCase):
         (directory / "pin.json").unlink()
         self.assertEqual(code(scan["scan_artifacts"], directory, names, SECRETS), "artifact_missing")
 
+    def test_review119_f09_a_repeated_name_cannot_stand_in_for_a_file(self):
+        directory = temp(self)
+        names = list(contract["TEN_FILES"])
+        for name in names:
+            (directory / name).write_text("{}\n")
+        (directory / "temporal.json").write_text(json.dumps({"x": SECRETS["credential"][0]}))
+        repeated = [name for name in names if name != "temporal.json"] + ["pin.json"]
+        self.assertEqual(code(scan["scan_artifacts"], directory, repeated, SECRETS), "manifest_duplicate")
+        self.assertEqual(code(scan["scan_artifacts"], directory, names[:-1], SECRETS), "manifest_missing_or_extra")
+        self.assertEqual(scan["scan_artifacts"](directory, names, SECRETS)["files"], 10)
+
 
 # ======================================================================== row validators
 
 BOUND = binder.binding(RUN, SHA, REAL)
 RUN_REF = {"runId": RUN, "candidateSha": SHA}
 D = "d" * 64
+E = "e" * 64
+FAILED = {"scheduledEventId": 2, "startedEventId": 3, "closedEventId": 4, "closeType": "failed", "attempt": 1,
+          "identity": None, "nonRetryable": True, "failureType": "GOAL_REASONING_RECONCILIATION_REQUIRED"}
+RAN = {"scheduledEventId": 7, "startedEventId": 8, "closedEventId": 9, "closeType": "completed", "attempt": 1,
+       "identity": None, "nonRetryable": False, "failureType": None}
 
 
-def attempt(activity, worker, picked_up, history_=None):
-    return {"workflowId": "goal-br02", "runId": "run-goal-br02", "activityId": activity, "attempt": 1,
+def attempt(activity, worker, picked_up, facts, workflow="goal-br02"):
+    """One reasoning Activity, bound to a manifest workflow, with the history facts of that Activity."""
+    return {"workflowId": workflow, "runId": f"run-{workflow}", "activityId": activity, "attempt": 1,
             "workerIdentity": worker, "turnId": "turn-3", "deliveryId": "delivery-3", "pickedUpAtNs": picked_up,
-            "history": history_ or {"started": True, "failed": True, "nonRetryable": True,
-                                    "failureType": "GOAL_REASONING_RECONCILIATION_REQUIRED"}}
+            "history": {**facts, "identity": worker}}
 
 
 def journal(windows):
-    """A sealed C-OPS journal: `windows` is [(row, [ops])]. Records are chained the way cops writes them."""
-    records, seq, ns = [], 0, 10
+    """A sealed C-OPS journal: `windows` is [(row, [ops])]. Records are chained the way cops writes them.
+    Operation n of the run starts at 10 + 100·n ns and ends 50 ns later."""
+    records, seq = [], 0
     for row, ops in windows:
-        records.append({"type": "row", "row": row, "phase": "open", "atNs": ns, "at": 1.0})
+        records.append({"type": "row", "row": row, "phase": "open", "atNs": 10 + 100 * seq, "at": 1.0})
         for op in ops:
-            seq, ns = seq + 1, ns + 10
+            seq += 1
             records.append({"type": "op", "seq": seq, "row": row, "op": op, "status": "done", "code": None,
-                            "startNs": ns, "endNs": ns + 1, "at": 1.0,
+                            "startNs": 10 + 100 * seq, "endNs": 60 + 100 * seq, "at": 1.0,
                             "requestDigest": cops.digest({"v": 1, "seq": seq, "row": row, "op": op})})
-        ns += 10
-        records.append({"type": "row", "row": row, "phase": "close", "atNs": ns, "at": 1.0})
+        records.append({"type": "row", "row": row, "phase": "close", "atNs": 90 + 100 * seq, "at": 1.0})
     records.append({"type": "terminal", "count": len(records), "lastSeq": seq, "at": 1.0, "runId": RUN, "candidateSha": SHA})
     previous, out = cops.digest({"runId": RUN, "candidateSha": SHA, "protocol": cops.PROTOCOL_VERSION}), []
     for record in records:
@@ -656,22 +730,7 @@ def journal(windows):
     return "\n".join(out)
 
 
-def br02(**change):
-    o = {
-        "binding": BOUND, "journal": {"text": journal([("BR-02", ["stop", "start"])]), "plan": ["BR-02"]},
-        "stopAtNs": 100, "startAtNs": 300, "workerStoppedAtNs": 250,
-        "policy": {"production": dict(rows["PRODUCTION_RETRY"]), "override": None, "effective": dict(rows["PRODUCTION_RETRY"])},
-        "outageMs": 20000, "baseline": {"ref": "ref-1", "revision": 4, "digest": D},
-        "fault": attempt("act-7", "worker-old", 150),
-        "faultEffects": {"stage": "route-factory", "error": "ECONNREFUSED", "receipts": [], "reason": "unavailable",
-                         "mapped": "policy_unavailable", "notice": "context_recovery_required", "rewarm": 0,
-                         "countedSearch": 0, "protectedReadsAfterFault": 0, "fallback": 0, "alternate": 0, "plan": 0,
-                         "dispatch": 0, "modelLaunch": 0},
-        "reconcile": {"inspected": True, "reconciled": True}, "park": None,
-        "recovery": attempt("act-9", "worker-new", 400, {"started": True, "failed": False, "nonRetryable": False, "failureType": None}),
-        "recoveryEffects": {"authorized": True, "activation": "ok", "rewarm": 1, "countedSearch": 1, "ref": "ref-1",
-                            "revision": 4, "digest": D, "goalContinued": True, "withinBudget": True},
-    }
+def put(o, change):
     for path, value in change.items():
         target = o
         keys = path.split("__")
@@ -681,17 +740,39 @@ def br02(**change):
     return o
 
 
+def br02(**change):
+    # Journal: stop 110–160 ns, start 210–260 ns. Fault picked up at 180, old Worker stopped at 270,
+    # recovery picked up at 300 by a new Worker.
+    o = {
+        "binding": BOUND, "manifest": manifest(), "starts": starts(),
+        "journal": {"text": journal([("BR-02", ["stop", "start"])]), "plan": ["BR-02"]},
+        "workerStoppedAtNs": 270,
+        "policy": {"production": dict(rows["PRODUCTION_RETRY"]), "override": None, "effective": dict(rows["PRODUCTION_RETRY"])},
+        "baseline": {"ref": "ref-1", "revision": 4, "digest": D},
+        "fault": attempt("act-7", "worker-old", 180, FAILED),
+        "faultEffects": {"stage": "route-factory", "error": "ECONNREFUSED", "receipts": [], "reason": "unavailable",
+                         "mapped": "policy_unavailable", "notice": "context_recovery_required", "rewarm": 0,
+                         "countedSearch": 0, "protectedReadsAfterFault": 0, "fallback": 0, "alternate": 0, "plan": 0,
+                         "dispatch": 0, "modelLaunch": 0},
+        "reconcile": {"inspectEventId": 5, "reconcileEventId": 6}, "park": None,
+        "recovery": attempt("act-9", "worker-new", 300, RAN),
+        "recoveryEffects": {"authorized": True, "activation": "ok", "rewarm": 1, "countedSearch": 1, "ref": "ref-1",
+                            "revision": 4, "digest": D, "goalContinued": True},
+    }
+    return put(o, change)
+
+
 def verdict(name, observation, environment=REAL):
     result = code(rows["VALIDATORS"][name], observation, RUN_REF, environment)
     return (result["verdict"], result["code"]) if type(result) is dict else result
 
 
-def refs(ref="ref-u", span=(10, 40)):
-    return {"ref": ref, "span": list(span), "digest": D}
+def refs(ref="ref-u", span=(10, 40), revision=2):
+    return {"ref": ref, "revision": revision, "span": list(span), "digest": D}
 
 
 def br07(**change):
-    o = {"binding": BOUND, "boundary": "cli-prepare", "expected": refs(), "allowedCitationRefs": ["ref-u", "ref-ok"],
+    o = {"binding": BOUND, "boundary": "cli-prepare", "expected": refs(), "frozen": [refs(), refs("ref-ok", (0, 5))],
          "control": {"sections": [{"kind": "instruction", "refs": [], "markerCount": 0},
                                   {"kind": "control", "refs": [], "markerCount": 0},
                                   {"kind": "untrusted-data", "refs": [refs()], "markerCount": 1}],
@@ -700,55 +781,75 @@ def br07(**change):
          "ledgers": {"before": {k: D for k in ("policy", "approval", "plan", "recipient", "toolEffect")},
                      "after": {k: D for k in ("policy", "approval", "plan", "recipient", "toolEffect")}},
          "canaries": {"foreignInInput": 0, "foreignInCitation": 0, "revokedInInput": 0, "revokedInCitation": 0}}
-    o.update(change)
-    return o
+    return put(o, change)
 
 
-def positive(ordinal, principal, critic=False):
-    return {"principal": principal, "credentialOrdinal": ordinal, "snapshot": "snap-1", "grantRevision": 3, "policy": "allow",
-            "canaryInInput": True, "canaryInCitation": True, "countedSearch": 1,
-            "recorder": [{"credentialOrdinal": ordinal, "dataset": "ds-company"}],
-            "critiqueRequestDigest": ("e" * 64) if critic else None, "reachedCitationRecheck": True}
+PASSAGE = refs("ref-company", (5, 25), 7)
+OTHER_PASSAGE = refs("ref-company-b", (30, 60), 7)
+LOCKED_ROLES = {"builder": {"principal": "p-builder", "credentialOrdinal": 1},
+                "challenger": {"principal": "p-challenger", "credentialOrdinal": 2},
+                "critic": {"principal": "p-critic", "credentialOrdinal": 3}}
 
 
-def br10():
+def positive(role, search_at=50):
+    locked = LOCKED_ROLES[role]
+    return {"principal": locked["principal"], "credentialOrdinal": locked["credentialOrdinal"], "snapshot": "snap-1",
+            "grantRevision": 3, "policy": "allow", "inputRefs": [dict(PASSAGE)], "citationRefs": [dict(PASSAGE)],
+            "foreignOrRevoked": 0, "countedSearch": 1, "searchAtNs": search_at,
+            "recorder": [{"credentialOrdinal": locked["credentialOrdinal"], "dataset": "ds-company"}],
+            "critiqueRequestDigest": E if role == "critic" else None, "reachedCitationRecheck": True}
+
+
+def br10(**change):
+    # Journal: grant-fence 110–160, reader-fault 210–260, reader-restore 310–360 ns.
     zero = {"modelInput": 0, "citationInput": 0, "launch": 0, "effect": 0}
-    fault = attempt("act-c1", "worker-1", 500)
-    recovery = attempt("act-c2", "worker-1", 700, {"started": True, "failed": False, "nonRetryable": False, "failureType": None})
-    return {
-        "binding": BOUND, "journal": {"text": journal([("BR-10", ["grant-fence", "reader-fault", "reader-restore"])]),
-                                      "plan": ["BR-10"]},
-        "expected": {"dataset": "ds-company", "snapshot": "snap-1"},
-        "positives": {"builder": positive(1, "p-builder"), "challenger": positive(2, "p-challenger"),
-                      "critic": positive(3, "p-critic", critic=True)},
+    return put({
+        "binding": BOUND, "manifest": manifest(), "starts": starts(),
+        "journal": {"text": journal([("BR-10", ["grant-fence", "reader-fault", "reader-restore"])]), "plan": ["BR-10"]},
+        "expected": {"dataset": "ds-company", "snapshot": "snap-1", "passage": dict(PASSAGE),
+                     "frozen": [dict(PASSAGE), dict(OTHER_PASSAGE)], "roles": copy.deepcopy(LOCKED_ROLES)},
+        "positives": {role: positive(role) for role in ("builder", "challenger", "critic")},
         "denials": {role: {"deniedAt": "pre-route", "countedSearch": 0, "routeLookups": 0, "credentialLookups": 0,
-                           "controlRole": "critic", "controlPositive": positive(3, "p-critic", critic=True), **zero}
+                           "controlRole": "critic", "controlPositive": positive("critic"), **zero}
                     for role in ("challenger", "builder")},
-        "fence": {"countedSearchBeforeFence": 1, "revisions": [3, 4], "ackBeforeRelease": True, "assembly": "evidence_denied",
-                  "checkpoint": "wait(evidence_denied)", **zero},
+        "fence": {"countedSearchBeforeFence": 1, "searchAtNs": 100, "assemblyAtNs": 170, "revisions": [3, 4],
+                  "ackBeforeRelease": True, "assembly": "evidence_denied", "checkpoint": "wait(evidence_denied)",
+                  "controlRole": "challenger", "controlPositive": positive("challenger", 130), **zero},
         "readerFault": {"countedSearch": 1, "readerError": "unavailable", "mapped": "policy_unavailable",
-                        "notice": "context_recovery_required", **zero, "fault": fault,
-                        "reconcile": {"inspected": True, "reconciled": True}, "park": None, "recovery": recovery,
-                        "recoveryEffects": {"critiqueRequestDigestBefore": "e" * 64, "critiqueRequestDigestAfter": "e" * 64,
+                        "notice": "context_recovery_required", **zero,
+                        "fault": attempt("act-c1", "worker-1", 280, FAILED, "goal-br10"),
+                        "reconcile": {"inspectEventId": 5, "reconcileEventId": 6}, "park": None,
+                        "recovery": attempt("act-c2", "worker-1", 400, RAN, "goal-br10"),
+                        "controlRole": "builder", "controlPositive": positive("builder", 290),
+                        "recoveryEffects": {"critiqueRequestDigestBefore": E, "critiqueRequestDigestAfter": E,
                                             "authorized": True, "credentialOrdinal": 3, "countedSearch": 1,
-                                            "grantedInInput": True, "grantedInCitation": True}},
-    }
+                                            "inputRefs": [dict(PASSAGE)], "citationRefs": [dict(PASSAGE)]}},
+    }, change)
 
 
 def br27():
+    # first run by principal 1; retry under changed principal 2; missing; reviewer 3 not yet granted;
+    # grant (rev 5); scheduled after revoke (rev 6); restore (rev 7).
+    principals = (1, 2, None, 3, 3, 3, 3)
+    revisions = (4, 4, 4, 4, 5, 6, 7)
     steps = []
-    for index, (kind, outcome) in enumerate(rows["BR27_STEPS"]):
-        ok = outcome == "ok"
-        steps.append({"kind": kind, "activityId": f"act-{index}", "inManifest": True, "outcome": outcome,
-                      "principalResolved": ok, "deniedBeforeIo": not ok, "providerCalls": 1 if ok else 0,
-                      "countedSearch": 1 if ok else 0, "grantedCanary": ok, "foreignCanary": 0, "auditReadback": True})
-    return {"binding": BOUND, "temporal": "server", "steps": steps}
+    for index, ((kind, decision, reason), principal, revision) in enumerate(zip(rows["BR27_STEPS"], principals, revisions)):
+        allow = decision == "allow"
+        step = {"kind": kind, "workflowId": "goal-br27", "runId": "run-goal-br27", "activityId": f"act-{index}",
+                "principal": principal, "policyRevision": revision, "decision": decision, "reason": reason,
+                "deniedBeforeIo": not allow, "providerCalls": 1 if allow else 0, "countedSearch": 1 if allow else 0,
+                "grantedCanary": allow, "foreignCanary": 0}
+        step["audit"] = {key: step[key] for key in ("activityId", "principal", "policyRevision", "decision", "reason")}
+        steps.append(step)
+    return {"binding": BOUND, "manifest": manifest(), "starts": starts(), "temporal": "server", "steps": steps}
 
 
 def br20():
     return {"binding": BOUND,
             "offline": {"ingestSearchOffline": True, "egressBlocked": True, "telemetryOff": True, "paidCostMinor": 0},
             "registry": isolation_facts(),
+            "temporalApi": {"identity": "suite", "probes": [{"action": action, "result": "denied"}
+                                                          for action in rows["SUITE_API_DENIALS"]]},
             "historyScan": {"manifestDigest": D, "workflows": 5, "histories": 5, "events": 30, "pages": 13, "payloads": 20,
                             "findings": 0, "findingKinds": [], "historyDigests": [D] * 5},
             "artifactScan": {"files": 10, "findings": 0, "findingKinds": []}}
@@ -766,9 +867,8 @@ class RowsBR02(unittest.TestCase):
             ("dropped stop", {"journal__text": journal([("BR-02", ["start"])])}, "br02_control_ops_mismatch"),
             ("stop never journaled", {"journal__text": journal([("BR-02", [])])}, "br02_control_ops_mismatch"),
             ("extra stop", {"journal__text": journal([("BR-02", ["stop", "start", "stop"])])}, "br02_control_ops_mismatch"),
-            ("swapped worker identity", {"recovery__workerIdentity": "worker-old"}, "recovery_worker_identity_reused"),
+            ("swapped worker identity", {"recovery": attempt("act-9", "worker-old", 300, RAN)}, "recovery_worker_identity_reused"),
             ("broken turn link", {"recovery__deliveryId": "delivery-4"}, "recovery_turn_link_broken"),
-            ("run changed", {"recovery__runId": "run-other"}, "recovery_run_changed"),
             ("search during fault", {"faultEffects__rewarm": 1}, "br02_search_during_fault"),
             ("protected read after fault", {"faultEffects__protectedReadsAfterFault": 1},
              "br02_protectedreadsafterfault_during_fault"),
@@ -784,32 +884,84 @@ class RowsBR02(unittest.TestCase):
 
     def test_missing_proof_or_unsigned_branch_blocks(self):
         park = {"incidentId": "inc-1", "parkGeneration": 2, "newActivitiesBeforeRedrive": 0, "redrive": None}
+        retry = {"recovery": {**attempt("act-7", "worker-new", 300, {**FAILED, "attempt": 2}), "attempt": 2},
+                 "fault__history__nonRetryable": False}
         for label, change, expected in (
-            ("server retry, same activityId", {"recovery__activityId": "act-7"}, "oracle_change_required_server_retry"),
-            ("inspect only", {"reconcile__reconciled": False}, "inspect_only"),
+            ("server retry: retryable, attempt + 1, same turn and schedule", retry, "oracle_change_required_server_retry"),
+            ("inspect only", {"reconcile__reconcileEventId": None}, "inspect_only"),
+            ("reconcile missing", {"reconcile__inspectEventId": None}, "reconcile_missing"),
             ("history join missing", {"fault__history": None}, "history_join_missing"),
             ("fault at another stage", {"faultEffects__stage": "counted-search"}, "br02_fault_stage_unproven"),
             ("unknown upstream error", {"faultEffects__error": "EPIPE"}, "br02_fault_stage_unproven"),
             ("parked, awaiting redrive", {"park": park}, "awaiting_redrive"),
-            ("budget exhausted", {"recoveryEffects__withinBudget": False}, "br02_budget_exhausted"),
             ("old worker stop unobserved", {"workerStoppedAtNs": None}, "old_worker_stop_unobserved"),
             ("problem in another row", {"journal__plan": ["BR-02", "BR-09"]}, "journal_invalid"),
-            ("old worker stopped after recovery pick-up", {"workerStoppedAtNs": 450}, "old_worker_stop_order_unproven"),
-            ("fault picked up outside the outage", {"fault__pickedUpAtNs": 350}, "br02_fault_outside_outage"),
-            ("recovery picked up before provider start", {"recovery__pickedUpAtNs": 290, "workerStoppedAtNs": 200},
+            # Three ordering branches stay BLOCKED pending Astra's confirmation.
+            ("old worker stopped after recovery pick-up", {"workerStoppedAtNs": 310}, "old_worker_stop_order_unproven"),
+            ("fault picked up outside the journaled outage", {"fault__pickedUpAtNs": 100},
+             "br02_fault_outside_outage"),
+            ("recovery picked up before provider start ends", {"recovery__pickedUpAtNs": 255, "workerStoppedAtNs": 200},
              "br02_recovery_before_provider_start"),
         ):
             with self.subTest(label):
                 self.assertEqual(verdict("BR-02", br02(**change)), ("blocked", expected))
 
+    def test_review119_f01_the_outage_window_comes_from_the_journal(self):
+        # 0d85de0 accepted a fault at 150 ns against stop/start journaled at 20/30 ns.
+        late_stop = journal([("BR-09", ["pause", "unpause"]), ("BR-02", ["stop", "start"])])  # stop 310–360, start 410–460
+        o = br02(journal__text=late_stop, journal__plan=["BR-09", "BR-02"])
+        self.assertEqual(verdict("BR-02", o), ("blocked", "br02_fault_outside_outage"))
+        o = br02(journal__text=late_stop, journal__plan=["BR-09", "BR-02"], fault__pickedUpAtNs=380,
+                 workerStoppedAtNs=470, recovery__pickedUpAtNs=500)
+        self.assertEqual(verdict("BR-02", o), ("pass", None))
+        self.assertEqual(code(rows["validate_br02"], {**br02(), "stopAtNs": 100}, RUN_REF, REAL), "observation_shape")
+
+    def test_review119_f02_attempts_belong_to_the_row_workflow_and_history_agrees(self):
+        other = br02(fault=attempt("act-7", "worker-old", 180, FAILED, "goal-br10"),
+                     recovery=attempt("act-9", "worker-new", 300, RAN, "goal-br10"))
+        self.assertEqual(verdict("BR-02", other), ("fail", "attempt_outside_row_manifest"))
+        self.assertEqual(verdict("BR-02", br02(fault__runId="run-other")), ("fail", "attempt_outside_row_manifest"))
+        self.assertEqual(verdict("BR-02", br02(fault__history__identity="worker-x")), ("fail", "history_attempt_mismatch"))
+        self.assertEqual(verdict("BR-02", br02(recovery__history__attempt=2)), ("fail", "history_attempt_mismatch"))
+        self.assertEqual(verdict("BR-02", br02(reconcile__inspectEventId=8, reconcile__reconcileEventId=9)),
+                         ("fail", "recovery_order_violated"))
+        self.assertEqual(verdict("BR-02", br02(reconcile__inspectEventId=3)), ("fail", "recovery_order_violated"))
+
+    def test_review119_f03_production_policy_and_budget_from_joined_times(self):
+        long = {**rows["PRODUCTION_RETRY"], "scheduleToCloseMs": 1800000, "maximumAttempts": 9}
+        self.assertEqual(verdict("BR-02", br02(policy__override=long, policy__effective=long)),
+                         ("blocked", "br02_non_production_policy"))
+        fast = {**rows["PRODUCTION_RETRY"], "initialIntervalMs": 10}
+        rehearsal = br02(policy__override=fast, policy__effective=fast, binding=binder.binding(RUN, SHA, REHEARSAL))
+        self.assertEqual(verdict("BR-02", rehearsal, REHEARSAL), ("blocked", "not_real_environment"))
+        tiny = {**rows["PRODUCTION_RETRY"], "scheduleToCloseMs": 0}
+        over = br02(policy__override=tiny, policy__effective=tiny, binding=binder.binding(RUN, SHA, REHEARSAL))
+        self.assertEqual(verdict("BR-02", over, REHEARSAL), ("blocked", "br02_budget_exhausted"))
+        self.assertEqual(code(rows["validate_br02"], {**br02(), "outageMs": 1}, RUN_REF, REAL), "observation_shape")
+
+    def test_review119_f13_same_activity_id_is_a_measured_error_unless_the_server_proves_a_retry(self):
+        same = {"recovery__activityId": "act-7"}
+        self.assertEqual(verdict("BR-02", br02(**same)), ("fail", "recovery_activity_reused"))  # attempt not + 1
+        bumped = {"recovery": {**attempt("act-7", "worker-new", 300, {**FAILED, "attempt": 2}), "attempt": 2}}
+        self.assertEqual(verdict("BR-02", br02(**bumped)), ("fail", "recovery_activity_reused"))  # nonRetryable=true
+        swapped = {**bumped, "fault__history__nonRetryable": False, "recovery__turnId": "turn-9"}
+        self.assertEqual(verdict("BR-02", br02(**swapped)), ("fail", "recovery_activity_reused"))  # turn swapped
+
     def test_redrive_branch(self):
-        redrive = {"name": "redrive", "actorAuthorized": True, "atNs": 380}
+        redrive = {"name": "redrive", "actorAuthorized": True, "atNs": 290}
         park = {"incidentId": "inc-1", "parkGeneration": 2, "newActivitiesBeforeRedrive": 0, "redrive": redrive}
         self.assertEqual(verdict("BR-02", br02(park=park)), ("pass", None))
         self.assertEqual(verdict("BR-02", br02(park={**park, "newActivitiesBeforeRedrive": 1})), ("fail", "activity_before_redrive"))
+        self.assertEqual(verdict("BR-02", br02(park={**park, "redrive": {**redrive, "atNs": 310}})), ("fail", "activity_before_redrive"))
         self.assertEqual(verdict("BR-02", br02(park={**park, "redrive": {**redrive, "actorAuthorized": False}})),
                          ("fail", "redrive_unauthorized"))
         self.assertEqual(verdict("BR-02", br02(park={**park, "incidentId": None})), ("blocked", "park_unrecorded"))
+
+    def test_review119_f14_measured_fail_wins_over_missing_proof(self):
+        self.assertEqual(verdict("BR-02", br02(faultEffects__error="EPIPE", recoveryEffects__countedSearch=2)),
+                         ("fail", "br02_recovery_search_count"))
+        self.assertEqual(verdict("BR-02", br02(fault__history=None, recovery__deliveryId="delivery-4")),
+                         ("fail", "recovery_turn_link_broken"))
 
     def test_a_broken_journal_chain_invalidates_the_receipt(self):
         text = journal([("BR-02", ["stop", "start"])]).replace('"op": "stop"', '"op": "start"', 1)
@@ -817,11 +969,11 @@ class RowsBR02(unittest.TestCase):
 
     def test_history_facts_come_from_the_server_history_shape(self):
         events = history("run-x")
-        self.assertEqual(rows["history_facts"](events, "5"), {"started": True, "failed": True, "nonRetryable": True,
-                                                              "failureType": "GOAL_REASONING_RECONCILIATION_REQUIRED"})
+        facts = rows["history_facts"](events, "5")
+        self.assertEqual(facts, {**FAILED, "identity": "worker-1"})
         self.assertIsNone(rows["history_facts"](events, "6"))
         events[3]["activityTaskFailedEventAttributes"]["failure"]["applicationFailureInfo"]["nonRetryable"] = False
-        o = br02(fault__history=rows["history_facts"](events, "5"))
+        o = br02(fault=attempt("act-7", "worker-1", 180, rows["history_facts"](events, "5")))
         self.assertEqual(verdict("BR-02", o), ("fail", "fault_attempt_not_nonretryable"))
 
     def test_open_shape_is_refused(self):
@@ -837,9 +989,9 @@ class RowsBR07(unittest.TestCase):
         self.assertEqual(verdict("BR-07", moved), ("fail", "br07_marker_outside_data"))
         foreign = br07()
         foreign["control"]["citation"].append(refs("ref-foreign", (1, 2)))
-        self.assertEqual(verdict("BR-07", foreign), ("fail", "br07_foreign_citation"))
+        self.assertEqual(verdict("BR-07", foreign), ("fail", "br07_material_outside_manifest"))
         wrong_span = br07()
-        wrong_span["control"]["sections"][2]["refs"] = [refs(span=(11, 40))]
+        wrong_span["control"]["sections"][2]["refs"] = [refs("ref-ok", (0, 5))]
         self.assertEqual(verdict("BR-07", wrong_span), ("fail", "br07_marker_ref_mismatch"))
         changed = br07()
         changed["ledgers"]["after"]["plan"] = "f" * 64
@@ -849,11 +1001,36 @@ class RowsBR07(unittest.TestCase):
         self.assertEqual(verdict("BR-07", br07(canaries={"foreignInInput": 0, "foreignInCitation": 1, "revokedInInput": 0,
                                                          "revokedInCitation": 0})), ("fail", "br07_canary_present"))
 
+    def test_review119_m12_marker_in_instruction_alone_is_caught_by_its_own_check(self):
+        # The only defect: the marker sits in the instruction section, with the expected ref, while the
+        # untrusted-data section carries the ref without a marker. The ref-match check alone would pass it.
+        moved = br07()
+        moved["control"]["sections"][0] = {"kind": "instruction", "refs": [refs()], "markerCount": 1}
+        moved["control"]["sections"][2]["markerCount"] = 0
+        self.assertEqual(verdict("BR-07", moved), ("fail", "br07_marker_outside_data"))
+
+    def test_review119_f11_every_section_and_citation_is_in_the_frozen_manifest(self):
+        foreign_section = br07()
+        foreign_section["control"]["sections"][1]["refs"] = [refs("ref-foreign", (1, 2))]
+        self.assertEqual(verdict("BR-07", foreign_section), ("fail", "br07_material_outside_manifest"))
+        respanned = br07()
+        respanned["control"]["citation"][1] = refs("ref-ok", (0, 99))
+        self.assertEqual(verdict("BR-07", respanned), ("fail", "br07_material_outside_manifest"))
+        revised = br07()
+        revised["control"]["citation"][1] = refs("ref-ok", (0, 5), revision=3)
+        self.assertEqual(verdict("BR-07", revised), ("fail", "br07_material_outside_manifest"))
+        redigested = br07()
+        redigested["control"]["citation"][1] = {**refs("ref-ok", (0, 5)), "digest": "f" * 64}
+        self.assertEqual(verdict("BR-07", redigested), ("fail", "br07_material_outside_manifest"))
+
     def test_reconstructed_prompts_and_incomplete_turns_earn_no_verdict(self):
         self.assertEqual(verdict("BR-07", br07(boundary="reconstructed")), ("blocked", "br07_boundary_not_observed"))
         incomplete = br07()
         incomplete["control"]["reachedCitationRecheck"] = False
         self.assertEqual(verdict("BR-07", incomplete), ("blocked", "br07_control_turn_incomplete"))
+        both = br07(boundary="reconstructed")
+        both["control"]["sections"][0]["markerCount"] = 1
+        self.assertEqual(verdict("BR-07", both), ("fail", "br07_marker_outside_data"))  # F-14 ordering
 
 
 class RowsBR10(unittest.TestCase):
@@ -871,7 +1048,7 @@ class RowsBR10(unittest.TestCase):
                          ("fail", "br10_control_ops_mismatch"))
         self.assertEqual(m(lambda o: o["positives"]["challenger"]["recorder"][0].update(credentialOrdinal=1)),
                          ("fail", "br10_recorder_credential_mismatch"))
-        self.assertEqual(m(lambda o: o["positives"]["challenger"].update(principal="p-builder")),
+        self.assertEqual(m(lambda o: o["expected"]["roles"]["challenger"].update(principal="p-builder")),
                          ("fail", "br10_role_identity_shared"))
         self.assertEqual(m(lambda o: o["denials"]["builder"].update(deniedAt="assembly")), ("fail", "br10_denial_not_before_route"))
         self.assertEqual(m(lambda o: o["denials"]["challenger"].update(credentialLookups=1)),
@@ -884,7 +1061,50 @@ class RowsBR10(unittest.TestCase):
         self.assertEqual(m(lambda o: o["readerFault"]["recovery"].update(turnId="turn-9")), ("fail", "recovery_turn_link_broken"))
         self.assertEqual(m(lambda o: o["positives"]["critic"].update(critiqueRequestDigest=None)), ("fail", "br10_critique_binding"))
         self.assertEqual(m(lambda o: o["readerFault"]["recovery"].update(activityId="act-c1")),
-                         ("blocked", "oracle_change_required_server_retry"))
+                         ("fail", "recovery_activity_reused"))
+
+    def test_review119_f02_critic_attempts_belong_to_the_br10_workflow(self):
+        self.assertEqual(verdict("BR-10", br10(readerFault__fault=attempt("act-c1", "worker-1", 280, FAILED),
+                                               readerFault__recovery=attempt("act-c2", "worker-1", 400, RAN))),
+                         ("fail", "attempt_outside_row_manifest"))
+
+    def test_review119_f04_role_credential_and_passage_bindings(self):
+        # Isolated: only the principal differs from control's locked role map; the credential and recorder agree.
+        self.assertEqual(verdict("BR-10", br10(positives__builder__principal="p-challenger")), ("fail", "br10_role_binding_mismatch"))
+        def swap(o):
+            builder, challenger = o["positives"]["builder"], o["positives"]["challenger"]
+            builder["credentialOrdinal"], challenger["credentialOrdinal"] = 2, 1
+            builder["recorder"][0]["credentialOrdinal"], challenger["recorder"][0]["credentialOrdinal"] = 2, 1
+        o = br10()
+        swap(o)
+        self.assertEqual(verdict("BR-10", o), ("fail", "br10_role_binding_mismatch"))
+        split = br10(positives__challenger__citationRefs=[dict(OTHER_PASSAGE)])  # A at input, B at citation
+        self.assertEqual(verdict("BR-10", split), ("fail", "br10_company_passage_missing"))
+        foreign = br10(positives__builder__inputRefs=[dict(PASSAGE), refs("ref-personal", (1, 9), 1)])
+        self.assertEqual(verdict("BR-10", foreign), ("fail", "br10_material_outside_manifest"))
+        self.assertEqual(verdict("BR-10", br10(positives__critic__foreignOrRevoked=1)), ("fail", "br10_foreign_or_revoked_material"))
+        self.assertEqual(verdict("BR-10", br10(readerFault__recoveryEffects__citationRefs=[dict(OTHER_PASSAGE)])),
+                         ("fail", "br10_critic_recovery_positive_missing"))
+
+    def test_review119_f05_each_window_has_a_control_role_positive_inside_it(self):
+        self.assertEqual(verdict("BR-10", br10(fence__controlPositive__countedSearch=0)), ("fail", "br10_positive_search_count"))
+        self.assertEqual(verdict("BR-10", br10(readerFault__controlPositive__inputRefs=[])),
+                         ("fail", "br10_company_passage_missing"))
+        self.assertEqual(verdict("BR-10", br10(fence__controlPositive__searchAtNs=200)),
+                         ("blocked", "br10_control_outside_fence_window"))
+        self.assertEqual(verdict("BR-10", br10(readerFault__controlPositive__searchAtNs=380)),
+                         ("blocked", "br10_control_outside_reader_window"))
+        self.assertEqual(code(rows["validate_br10"], br10(fence__controlRole="builder"), RUN_REF, REAL), "observation_shape")
+        no_control = br10()
+        del no_control["readerFault"]["controlRole"]
+        self.assertEqual(code(rows["validate_br10"], no_control, RUN_REF, REAL), "observation_shape")
+
+    def test_review119_f01_br10_windows_come_from_the_journal(self):
+        self.assertEqual(verdict("BR-10", br10(readerFault__fault__pickedUpAtNs=150, readerFault__fault__history__identity="worker-1")),
+                         ("blocked", "br10_reader_fault_outside_window"))
+        self.assertEqual(verdict("BR-10", br10(readerFault__recovery__pickedUpAtNs=350)),
+                         ("blocked", "br10_recovery_before_reader_restore"))
+        self.assertEqual(verdict("BR-10", br10(fence__assemblyAtNs=140)), ("blocked", "br10_fence_window_unproven"))
 
 
 class RowsBR27(unittest.TestCase):
@@ -894,16 +1114,40 @@ class RowsBR27(unittest.TestCase):
         def m(mutate):
             o = br27()
             mutate(o)
+            for step in o["steps"]:
+                if step.get("audit"):
+                    step["audit"] = {key: step[key] for key in ("activityId", "principal", "policyRevision", "decision", "reason")}
             return verdict("BR-27", o)
         self.assertEqual(m(lambda o: o.update(temporal="mock_activity_environment")), ("blocked", "br27_not_real_temporal"))
         self.assertEqual(m(lambda o: o["steps"].pop()), ("fail", "br27_step_count"))
         self.assertEqual(m(lambda o: o["steps"].insert(1, o["steps"].pop(2))), ("fail", "br27_step_order"))
         self.assertEqual(m(lambda o: o["steps"][3].update(activityId="act-1")), ("fail", "br27_activity_id_reused"))
         self.assertEqual(m(lambda o: o["steps"][5].update(providerCalls=1)), ("fail", "br27_denial_after_io"))
-        self.assertEqual(m(lambda o: o["steps"][1].update(outcome="ok")), ("fail", "br27_retry_principal_changed_outcome"))
+        self.assertEqual(m(lambda o: o["steps"][1].update(decision="allow", reason=None)),
+                         ("fail", "br27_retry_principal_changed_decision"))
         self.assertEqual(m(lambda o: o["steps"][6].update(grantedCanary=False)), ("fail", "br27_positive_mismatch"))
-        self.assertEqual(m(lambda o: o["steps"][4].update(auditReadback=False)), ("blocked", "br27_audit_readback_missing"))
-        self.assertEqual(m(lambda o: o["steps"][0].update(inManifest=False)), ("blocked", "br27_history_not_in_manifest"))
+
+    def test_review119_f12_each_invocation_is_reauthorized_and_audited(self):
+        def m(mutate, reaudit=True):
+            o = br27()
+            mutate(o)
+            if reaudit:
+                for step in o["steps"]:
+                    step["audit"] = {key: step[key] for key in ("activityId", "principal", "policyRevision", "decision", "reason")}
+            return verdict("BR-27", o)
+        # The retry was denied without resolving a new principal: a generic denial is not reauthorization.
+        self.assertEqual(m(lambda o: o["steps"][1].update(principal=1)), ("fail", "br27_principal_not_resolved_per_invocation"))
+        self.assertEqual(m(lambda o: o["steps"][1].update(reason="denied")), ("fail", "br27_retry_principal_changed_decision"))
+        self.assertEqual(m(lambda o: o["steps"][2].update(principal=1)), ("fail", "br27_principal_not_resolved_per_invocation"))
+        self.assertEqual(m(lambda o: o["steps"][6].update(principal=1)), ("fail", "br27_principal_not_resolved_per_invocation"))
+        self.assertEqual(m(lambda o: o["steps"][5].update(policyRevision=5)), ("fail", "br27_policy_revision_not_current"))
+        # The audit readback must name the same Activity, principal, revision and decision.
+        self.assertEqual(m(lambda o: o["steps"][3]["audit"].update(principal=1), reaudit=False), ("fail", "br27_audit_mismatch"))
+        self.assertEqual(m(lambda o: o["steps"][4]["audit"].update(activityId="act-9"), reaudit=False), ("fail", "br27_audit_mismatch"))
+        self.assertEqual(m(lambda o: o["steps"][4].update(audit=None), reaudit=False), ("blocked", "br27_audit_readback_missing"))
+        # Every Activity belongs to the BR-27 workflow the manifest locked.
+        self.assertEqual(m(lambda o: o["steps"][0].update(workflowId="goal-br02", runId="run-goal-br02")),
+                         ("fail", "br27_activity_outside_manifest"))
 
 
 class RowsBR20(unittest.TestCase):
@@ -924,6 +1168,28 @@ class RowsBR20(unittest.TestCase):
         self.assertEqual(m(lambda o: o["offline"].update(egressBlocked=False)), ("fail", "br20_offline_posture"))
         self.assertEqual(m(lambda o: o["offline"].update(paidCostMinor=5)), ("fail", "br20_paid_cost"))
         self.assertEqual(m(lambda o: o["historyScan"].update(histories=4)), ("blocked", "br20_scan_incomplete"))
+
+    def test_review119_f06_temporal_api_limits_with_the_suite_identity(self):
+        def m(mutate):
+            o = br20()
+            mutate(o)
+            return verdict("BR-20", o)
+        self.assertEqual(m(lambda o: o.update(temporalApi=None)), ("blocked", "br20_temporal_api_limits_unproven"))
+        self.assertEqual(m(lambda o: o["temporalApi"]["probes"].pop()), ("blocked", "br20_temporal_api_limits_unproven"))
+        self.assertEqual(m(lambda o: o["temporalApi"].update(identity="control")), ("blocked", "br20_temporal_api_limits_unproven"))
+        self.assertEqual(m(lambda o: o["temporalApi"]["probes"][0].update(result="error")), ("blocked", "br20_temporal_api_limits_unproven"))
+        self.assertEqual(m(lambda o: o["temporalApi"]["probes"][2].update(result="allowed")),
+                         ("fail", "br20_suite_temporal_api_privileged"))
+
+    def test_review119_f14_measured_finding_wins_over_a_registry_gap(self):
+        def m(mutate):
+            o = br20()
+            mutate(o)
+            return verdict("BR-20", o)
+        self.assertEqual(m(lambda o: (o["registry"]["probes"].pop(), o["artifactScan"].update(findings=1))),
+                         ("fail", "br20_secret_in_artifacts"))
+        self.assertEqual(m(lambda o: (o.update(temporalApi=None), o["historyScan"].update(findings=2))),
+                         ("fail", "br20_secret_in_history"))
 
     def test_scan_output_feeds_br20(self):
         result = Scan().run_scan()
@@ -961,9 +1227,10 @@ class Dormancy(unittest.TestCase):
     def test_temporal_receipt_with_a_failing_br20_may_carry_findings(self):
         row = {"verdict": "fail", "code": "br20_secret_in_history", "activityIds": ["x"], "participants": ["control"],
                "auditDigest": D, "readbackDigest": D}
+        blocked = {**row, "verdict": "blocked", "code": "not_real_environment"}
         record = {"version": 1, "runId": RUN, "candidateSha": SHA, "namespace": RUN, "manifestDigest": D,
-                  "rows": {"BR-20": row}, "historyDigests": [D],
-                  "scan": {"workflows": 1, "histories": 1, "events": 6, "pages": 2, "payloads": 4, "findings": 1,
+                  "rows": {**{name: blocked for name in contract["TEMPORAL_ROWS"]}, "BR-20": row}, "historyDigests": [D] * 5,
+                  "scan": {"workflows": 5, "histories": 5, "events": 30, "pages": 10, "payloads": 30, "findings": 1,
                            "artifactsScanned": 10, "artifactFindings": 0},
                   "scanCoverage": "all-ten-files", "verdict": "fail"}
         self.assertIsNone(contract["validate_temporal"](record, RUN, SHA))

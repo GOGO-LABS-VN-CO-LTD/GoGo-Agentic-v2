@@ -108,8 +108,12 @@ def validate_temporal(value, run_id, candidate_sha):
             or scan["artifactsScanned"] != len(TEN_FILES):
         raise Refused("temporal_scan")  # one history per manifest workflow, all ten files scanned
     rows = value["rows"]
-    if type(rows) is not dict or not rows or not all(row in TEMPORAL_ROWS for row in rows):
+    # F-10: every temporal row is present (a row not yet run is `blocked`, never absent), and the scan
+    # covers at least one history per workflow row the manifest must hold (BR-02/07/10/27/28).
+    if type(rows) is not dict or set(rows) != set(TEMPORAL_ROWS):
         raise Refused("temporal_rows")
+    if scan["workflows"] < len(TEMPORAL_ROWS) - 1:
+        raise Refused("temporal_scan")
     for entry in rows.values():
         _verdict(entry, TEMPORAL_ROW)
         for key in ("activityIds", "participants"):

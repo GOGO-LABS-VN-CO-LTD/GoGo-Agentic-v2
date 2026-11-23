@@ -428,28 +428,38 @@ Nothing on the legacy path uses these files: `run-real.sh` and `brain-real.yml` 
   - Tar members stay under `node_modules/` with no devices. A hard link may point only to a regular file already in the archive (esbuild hard-links its binary at install time). Symlinks are allowed only under `.bin/`, with in-bundle targets.
   - A tar of this repository's own `node_modules` (macOS install, 415 packages, `COPYFILE_DISABLE=1`) passed against the real lockfile. That shows the lockfile rules on real data, not the linux/arm64 bundle.
   - Packages must match the lockfile in both directions, with optional packages allowed to be absent.
-  - The aarch64-gnu core bridge must be an ELF64 AArch64 object that needs `libc.so.6` and nothing musl, at the pinned version.
+  - The aarch64-gnu core bridge must be an ELF64 AArch64 shared object (`ET_DYN`) that needs `libc.so.6` and nothing musl, at the pinned version.
 - **BR-20 manifest and scan** (`temporal_scan.py`, design §3.4).
   - Manifest:
     - The manifest is closed and locked before any start. BR-02/07/10/27/28 each own at least one workflow, and BR-20 scans exactly those rows.
-    - runIds come only from server start acks recorded after the lock.
+    - runIds come only from server start acks. Control records lock, then start sent, then ack, in that order. An ack after the lock alone is not enough.
+    - Each workflow declares its expected Activities by type, participant and attempt. The (type, attempt) multiset the server ran must equal the manifest's. The participant is joined from the durable audit by the row validators.
   - Reconciliation:
     - Visibility and every history are paged with a token chain and reconciled both ways. Each run must close, and its terminal event must match visibility.
     - Missing, extra or duplicate runs are invalid, as are a changed runId, an unlinked child or continue-as-new, or a page gap. An extra history never covers a missing row.
   - Payloads and leak scan:
     - Every Payload is decoded by its metadata encoding (`json/plain`, `json/protobuf`, `binary/plain`, `binary/null`), including nested payloads and failure details. Any other encoding, or an external payload, is invalid.
+    - Fields that carry a Payload in proto JSON are known: each element of `payloads`, each value of `fields`/`indexedFields`, and `encodedAttributes`. A value there without `metadata.encoding` is invalid, never walked as plain JSON.
     - Every string, and any strict-base64 string inside it, is scanned for the run's secrets, canaries and JWT-shaped values.
     - Output holds counts, kinds and digests only.
   - The history shape is the proto JSON `historyToJSON` emits (`@temporalio/common` 1.25.0), and `test/contracts/brain-real-control.test.ts` feeds it through the scanner.
-  - `scan_artifacts` scans the ten staged files before publish.
-  - `temporal.json` now carries `namespace`, `manifestDigest` and the closed scan counters. A finding beside a non-failing BR-20 is refused.
+  - `scan_artifacts` refuses any name list other than exactly the ten files, then scans them before publish. Coverage counts the files actually read.
+  - `temporal.json` now carries `namespace`, `manifestDigest` and the closed scan counters. A finding beside a non-failing BR-20 is refused. Every temporal row (BR-02/07/10/20/27/28) must be present, a row not yet run as `blocked`, and the scan must cover at least the five workflow rows.
 - **Row validators** (`a3s5_rows.py`).
   - BR-02, BR-07, BR-10, BR-20 and BR-27 apply the design's verdict logic to a closed observation schema.
   - Control re-verifies the sealed C-OPS journal itself with `verify_journal`. A plan problem naming the row is FAIL, for example a dropped `stop`. A problem elsewhere is BLOCKED.
+  - Every fault window comes from the journal's own operation times: BR-02 `stop`/`start`, BR-10 `grant-fence` and `reader-fault`/`reader-restore`. The observation carries no free-standing outage numbers.
+  - Every Activity is bound to a workflow/run of its own row through the locked manifest and the server start acks. Its history facts (attempt, Worker identity, started and close events) must agree with the attempt record. Inspect, then reconcile, must sit between the failed attempt's close and the new Activity's schedule.
+  - Measured FAILs are reported before missing proof.
   - `history_facts` derives the failed-attempt facts from server history. The extractors for the recorder, describe and audit parts arrive with S6. Until then, observations are assembled by hand in tests only.
   - Ordering uses the time the Worker picked up the task (`pickedUpAtNs`), never the schedule time. A sequence the design prescribes but the run does not show (old Worker stopped before pick-up, recovery after provider start, fault inside the outage) is BLOCKED, not FAIL.
   - BR-02/BR-10 encode annex D-5/r4: inspect/reconcile, then a new reasoning Activity with a different `activityId` runs the same turn on the same workflowId/runId. A park needs a named, authorized redrive and zero Activities before it. The server-retry branch (same `activityId`) is BLOCKED `oracle_change_required_server_retry`.
-  - BR-27 checks the seven D-4 steps in order, with distinct Activity IDs.
+  - BR-02 on the real lane needs the production retry policy, with no override. The budget is computed from the joined pick-up times against the effective schedule-to-close.
+  - A shared `activityId` is the unsigned server-retry branch (BLOCKED) only when the server shows a retryable failure, attempt + 1, the same turn and the same scheduled event. Anything else is FAIL `recovery_activity_reused`.
+  - BR-07 and BR-10 compare every piece of material, at every section and citation, with the frozen manifest by ref, revision, span and digest.
+  - BR-10 checks each role's principal and credential against control's locked role map, and needs the same granted passage at input and citation. The fence and the reader fault each need a positive from a role that still holds its grant, inside the journaled window.
+  - BR-20 also needs the suite identity's Temporal API limits: namespace and history administration, reset/delete and undeclared workflow starts must all be refused. An open Temporal server without an authorizer keeps BR-20 BLOCKED.
+  - BR-27 checks the seven D-4 steps in order, with distinct Activity IDs in the BR-27 workflow. Each step carries the decision and reason the authorization layer must give, with a principal resolved per invocation, policy revisions moving forward at grant, revoke and restore, and an audit readback naming the same Activity, principal, revision and decision.
   - A pass outside `real` is reported BLOCKED `not_real_environment`.
 - **C-OPS.** `SCHEDULE` declares the two BR-10 operations (`grant-fence`, then `reader-fault`/`reader-restore`). Like BR-02 `stop`/`start`, they stay refused (`operation_dormant`).
 - **Tests.** `a3s5_test.py` runs offline in `npm run check`. Mutation runs are logged in `dev/handoffs/agentic-v2/a3-s5-mutants.log` in the workspace.

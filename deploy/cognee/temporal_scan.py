@@ -80,14 +80,19 @@ def validate_manifest(manifest, run_id, candidate_sha):
         if type(entry) is not dict or set(entry) != {"workflows"} or type(entry["workflows"]) is not list or not entry["workflows"]:
             raise Refused("manifest_row_without_workflow")
         for workflow in entry["workflows"]:
-            if type(workflow) is not dict or set(workflow) != {"subcase", "workflowId", "taskQueue", "activityTypes"}:
+            if type(workflow) is not dict or set(workflow) != {"subcase", "workflowId", "taskQueue", "activities"}:
                 raise Refused("manifest_workflow_shape")
             if not all(type(workflow[key]) is str and IDENT.fullmatch(workflow[key]) for key in ("subcase", "workflowId", "taskQueue")):
                 raise Refused("manifest_workflow_shape")
-            types = workflow["activityTypes"]
-            if type(types) is not list or not types or len(set(types)) != len(types) \
-                    or not all(type(item) is str and IDENT.fullmatch(item) for item in types):
+            # F-07: every expected Activity by type, participant and attempt (design §3.4), not a type set.
+            activities = workflow["activities"]
+            if type(activities) is not list or not activities:
                 raise Refused("manifest_workflow_shape")
+            for activity in activities:
+                if type(activity) is not dict or set(activity) != {"type", "participant", "attempt"} \
+                        or not all(type(activity[key]) is str and IDENT.fullmatch(activity[key]) for key in ("type", "participant")) \
+                        or type(activity["attempt"]) is not int or activity["attempt"] < 1:
+                    raise Refused("manifest_workflow_shape")
             if workflow["workflowId"] in seen:
                 raise Refused("manifest_duplicate_workflow")
             seen.add(workflow["workflowId"])
@@ -100,14 +105,15 @@ def manifest_workflows(manifest):
 
 
 def validate_starts(manifest, starts):
-    """Each runId comes from the server's start acknowledgement, recorded after the manifest lock.
+    """Each runId comes from the server's start acknowledgement. Control records the order lock → send
+    start → receive ack (F-07): an ack after the lock does not prove the start was sent after it.
     Exactly one start per manifest workflow, no start for anything else."""
     workflows = manifest_workflows(manifest)
     if type(starts) is not list:
         raise Refused("start_record_shape")
     runs = {}
     for start in starts:
-        if type(start) is not dict or set(start) != {"workflowId", "runId", "taskQueue", "ackAtNs", "source"}:
+        if type(start) is not dict or set(start) != {"workflowId", "runId", "taskQueue", "sentAtNs", "ackAtNs", "source"}:
             raise Refused("start_record_shape")
         if start["source"] != "server-start-ack":
             raise Refused("start_not_from_server_ack")
@@ -117,7 +123,8 @@ def validate_starts(manifest, starts):
             raise Refused("start_duplicate")
         if type(start["runId"]) is not str or not IDENT.fullmatch(start["runId"]):
             raise Refused("start_record_shape")
-        if type(start["ackAtNs"]) is not int or start["ackAtNs"] <= manifest["lockedAtNs"]:
+        if type(start["sentAtNs"]) is not int or type(start["ackAtNs"]) is not int \
+                or not manifest["lockedAtNs"] < start["sentAtNs"] < start["ackAtNs"]:
             raise Refused("start_before_manifest_lock")
         if start["taskQueue"] != workflows[start["workflowId"]]["taskQueue"]:
             raise Refused("start_task_queue_mismatch")
@@ -245,19 +252,33 @@ class _Scan:
             raise Refused("payload_json_invalid") from None
         self.walk(nested, where, depth + 1)  # every key and string of the decoded value, once
 
-    def walk(self, value, where, depth=0):
+    def walk(self, value, where, depth=0, proto=False, slot=False):
+        """`proto`: walking Temporal proto JSON, where the fields that carry a Payload are known (F-08):
+        each element of `payloads`, each value of `fields`/`indexedFields`, and `encodedAttributes`. A
+        value in such a slot without `metadata.encoding` is refused, never walked as plain JSON."""
         if depth > MAX_DEPTH:
             raise Refused("history_too_deep")
+        if slot and not (type(value) is dict and type(value.get("metadata")) is dict and "encoding" in value["metadata"]):
+            raise Refused("payload_without_encoding")
         if type(value) is dict:
             if "metadata" in value and type(value.get("metadata")) is dict and "encoding" in value["metadata"]:
                 self.payload(value, where, depth)
                 return
             for key, item in value.items():
                 self.text(key, where)
-                self.walk(item, _where(key, where), depth + 1)
+                inner = _where(key, where)
+                if proto and key == "payloads" and type(item) is list:
+                    for element in item:
+                        self.walk(element, inner, depth + 2, proto, True)
+                elif proto and key in ("fields", "indexedFields") and type(item) is dict:
+                    for name, element in item.items():
+                        self.text(name, inner)
+                        self.walk(element, inner, depth + 2, proto, True)
+                else:
+                    self.walk(item, inner, depth + 1, proto, proto and key == "encodedAttributes")
         elif type(value) is list:
             for item in value:
-                self.walk(item, where, depth + 1)
+                self.walk(item, where, depth + 1, proto)
         elif type(value) is str:
             self.text(value, where)
         elif value is not None and type(value) not in (int, float, bool):
@@ -275,6 +296,13 @@ def _where(key, current):
         if name.lower() in lowered:
             return name
     return current
+
+
+def _contract():
+    spec = importlib.util.spec_from_file_location("contract_v2", Path(__file__).resolve().parent / "contract_v2.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 # ------------------------------------------------------------------ the scan
@@ -308,12 +336,14 @@ def scan(manifest, run_id, candidate_sha, starts, visibility_pages, histories, s
     scanner = _Scan(secrets)
     digests, events_total, pages_total = {}, 0, len(visibility_pages)
     for run, pages in histories.items():
-        workflow = workflows[by_run[run]]
+        workflow = workflows.get(by_run.get(run))
+        if workflow is None:
+            raise Refused("history_missing_or_extra")
         events = _pages(pages, "events", "history_pagination")
         pages_total += len(pages)
         if not events:
             raise Refused("history_empty")
-        scheduled = set()
+        scheduled, attempts = {}, {}
         for index, event in enumerate(events, start=1):
             if type(event) is not dict or event.get("eventId") != str(index):
                 raise Refused("history_event_ids")
@@ -329,13 +359,20 @@ def scan(manifest, run_id, candidate_sha, starts, visibility_pages, histories, s
             if kind in UNLINKED:
                 raise Refused("history_unlinked_child_or_continue")
             if kind == "EVENT_TYPE_ACTIVITY_TASK_SCHEDULED":
-                scheduled.add(attributes.get("activityType", {}).get("name"))
-            scanner.walk(event, "other")
+                scheduled[str(index)] = attributes.get("activityType", {}).get("name")
+            if kind == "EVENT_TYPE_ACTIVITY_TASK_STARTED":
+                attempts[attributes.get("scheduledEventId")] = attributes.get("attempt")
+            scanner.walk(event, "other", proto=True)
         terminal = _event_type(events[-1])
-        if terminal != CLOSED_STATUS[statuses[(by_run[run], run)]]:
+        if terminal != CLOSED_STATUS.get(statuses.get((by_run.get(run), run))):
             raise Refused("history_terminal_mismatch")
-        if scheduled != set(workflow["activityTypes"]):
-            raise Refused("history_activity_types_mismatch")
+        # F-07: the multiset of (type, attempt) the server ran equals the manifest's; a second schedule of
+        # the same type, or an unexpected attempt, no longer hides inside a type set. The participant of
+        # each Activity is joined by the row validators from the durable audit.
+        seen = sorted((name, attempts.get(event_id)) for event_id, name in scheduled.items())
+        wanted = sorted((activity["type"], activity["attempt"]) for activity in workflow["activities"])
+        if seen != wanted:
+            raise Refused("history_activities_mismatch")
         digests[run] = _digest(events)
         events_total += len(events)
     findings = sum(scanner.findings.values())
@@ -353,11 +390,15 @@ def scan(manifest, run_id, candidate_sha, starts, visibility_pages, histories, s
 
 
 def scan_artifacts(directory, names, secrets):
-    """Scan the staged artifact set (including the scanner's own redacted output) before publish."""
+    """Scan the staged artifact set (including the scanner's own redacted output) before publish. The
+    names must be exactly the ten-file set (F-09); coverage is the set of files actually read."""
+    _contract().validate_manifest(names)
     scanner = _Scan(secrets)
+    scanned = set()
     for name in names:
         path = Path(directory) / name
         if path.is_symlink() or not path.is_file():
             raise Refused("artifact_missing")
         scanner.text(path.read_bytes().decode("utf-8", errors="replace"), "artifact")
-    return {"files": len(names), "findings": sum(scanner.findings.values()), "findingKinds": sorted(scanner.findings)}
+        scanned.add(name)
+    return {"files": len(scanned), "findings": sum(scanner.findings.values()), "findingKinds": sorted(scanner.findings)}

@@ -34,6 +34,7 @@ DIGEST = re.compile(r"[a-f0-9]{64}")
 BRIDGE = "node_modules/@temporalio/core-bridge/releases/aarch64-unknown-linux-gnu/index.node"
 PACKAGE_DIR = re.compile(r"node_modules/(?:@[^/]+/)?[^/@][^/]*(?:/node_modules/(?:@[^/]+/)?[^/@][^/]*)*")
 EM_AARCH64 = 0xB7
+ET_DYN = 3
 PT_LOAD, PT_DYNAMIC = 1, 2
 DT_NULL, DT_NEEDED, DT_STRTAB = 0, 1, 5
 
@@ -183,6 +184,8 @@ def verify_bundle(tar_path, lock_path, pins, image_facts):
     if bridge is None:
         raise Refused("bridge_missing")
     facts = elf_facts(bridge)
+    if facts["type"] != ET_DYN:
+        raise Refused("bridge_not_shared_object")  # F-15: an ELF executable is not a native module
     if facts["machine"] != EM_AARCH64:
         raise Refused("bridge_not_aarch64")
     if "libc.so.6" not in facts["needed"] or any("musl" in name for name in facts["needed"]):

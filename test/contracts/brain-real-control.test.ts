@@ -341,7 +341,7 @@ void test('A3 S5 the history scanner decodes the proto JSON that @temporalio/com
     "scan = s['_Scan']({'canary': [sys.argv[3]]})",
     'kinds = []',
     "for e in h['events']:",
-    "    kind = s['_event_type'](e); s['_attributes'](e, kind); kinds.append(kind); scan.walk(e, 'other')",
+    "    kind = s['_event_type'](e); s['_attributes'](e, kind); kinds.append(kind); scan.walk(e, 'other', proto=True)",
     "print(json.dumps({'payloads': scan.payloads, 'findings': sorted(scan.findings), 'kinds': kinds}))",
   ].join('\n');
   const result = spawnSync('python3', ['-IB', '-c', probe, script('temporal_scan.py'), file, canary], { encoding: 'utf8' });

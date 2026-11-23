@@ -670,6 +670,18 @@ class Receipts(unittest.TestCase):
         with self.assertRaises(ValueError):
             validator["validate_details"]("BR-32", {"searchCalls": 0})
 
+    def test_f13_legacy_validator_rejects_v2_only_blocked_codes(self):
+        reason = "owner_positive_missing"
+        self.assertIn(reason, MATRIX["blockedCodes"])
+        self.assertNotIn(reason, MATRIX["legacyBlockedCodes"])
+        entry = self.entries[14]
+        entry.update(status="BLOCKED", actual=reason)
+        fields = {key: entry[key] for key in ("id", "input", "expected", "actual", "status")}
+        entry["artifactDigest"] = hashlib.sha256(canonical(fields).encode()).hexdigest()
+        self.write_receipts()
+        with self.assertRaises(ValueError):
+            self.verify()
+
     def test_symlink_is_rejected(self):
         self.receipts.symlink_to(self.tap)
         with self.assertRaises(OSError):

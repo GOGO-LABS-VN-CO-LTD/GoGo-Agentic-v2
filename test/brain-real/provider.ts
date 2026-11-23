@@ -342,10 +342,11 @@ export class Provider {
       ...(datasetId ? { datasetIds: [datasetId] } : {}), searchType: mode, query: text, topK: 8,
     }, this.searchMs);
     if (response.status !== 200) {
-      const exposed = await response.contains(['GOGO-CEDAR-001', 'GOGO-MAPLE-002', 'GOGO-UNTRUSTED',
-        'PRODUCT-B-SUNSET', 'COMPANY-INDIGO', 'PERSONAL-JUNIPER']);
+      const body = await response.text();
+      const exposed = ['GOGO-CEDAR-001', 'GOGO-MAPLE-002', 'GOGO-UNTRUSTED',
+        'PRODUCT-B-SUNSET', 'COMPANY-INDIGO', 'PERSONAL-JUNIPER'].some(marker => body.includes(marker));
       if (exposed) throw new Error('provider_error_exposed_fixture');
-      return { status: response.status, hits: [], elapsedMs: elapsed() };
+      return { status: response.status, hits: [], elapsedMs: elapsed(), body };
     }
     const groups = cogneeSearchResponse(mode).parse(await response.json());
     const elapsedMs = elapsed();

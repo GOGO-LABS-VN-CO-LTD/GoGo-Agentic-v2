@@ -30,6 +30,7 @@ const Environment = z.strictObject({
   runId: z.string().regex(/^brain-real-[0-9]+-[0-9]+$/),
   candidate: z.string().regex(/^[a-f0-9]{40}$/), endpoint: z.url(),
   evidence: z.string().min(1), openApiDigest: Digest, image: Digest,
+  contract: z.enum(['legacy', 'a3-rev2']),
   searchMs: z.coerce.number().int().min(20).max(5000),
   ingestMs: z.coerce.number().int().min(1).max(600_000),
   rebuildMs: z.coerce.number().int().min(1).max(600_000),
@@ -632,9 +633,24 @@ const cases: Partial<Record<number, (run: Run) => Promise<unknown>>> = {
     return { modes };
   },
   async 15(run) {
+    if (run.env.contract === 'legacy') {
+      const ds = run.get('personal');
+      const reader = run.get('company').owner;
+      for (const pattern of [/^\/api\/v1\/datasets\/\{[^}]+\}\/data\/?$/,
+        /^\/api\/v1\/datasets\/\{[^}]+\}\/graph\/?$/]) {
+        const probe = await run.provider.datasetReadRoute(pattern, ds, reader, canaries.personal);
+        if (!probe) blocked('dataset_data_or_graph_scope_unavailable');
+        expect(probe.allowed === 200 && denied(probe.foreign) && !probe.canaryExposed, 'dataset_side_door_failed');
+      }
+      blocked('requires_export_visualize_provenance_sessions_history_forget_and_delete_contracts');
+    }
     blocked(await sideDoorCandidate('BR-15', run.a3.sideDoor));
   },
   async 16(run) {
+    if (run.env.contract === 'legacy') {
+      await revoke(run, false);
+      blocked('requires_approved_expired_jwt_fixture');
+    }
     blocked(await br16Candidate(run.a3.br16));
   },
   async 17(run) {
@@ -647,6 +663,16 @@ const cases: Partial<Record<number, (run: Run) => Promise<unknown>>> = {
     return { modes };
   },
   async 18(run) {
+    if (run.env.contract === 'legacy') {
+      const { original, first } = await run.rebuild();
+      const other = run.get('product-b');
+      for (const mode of modes) {
+        await run.positive(other, canaries['product-b'], other.owner, mode);
+        await absent(run, original, mode, canaries['product-b']);
+        await absent(run, first, mode, canaries['product-b']);
+      }
+      blocked('requires_shared_entity_fixture_and_inspection');
+    }
     blocked(await br18Candidate(run.a3.br18));
   },
   async 19(run) {
@@ -691,10 +717,29 @@ const cases: Partial<Record<number, (run: Run) => Promise<unknown>>> = {
     return { modes, verifiedDigest: a };
   },
   async 24(run) {
+    if (run.env.contract === 'legacy') blocked('requires_gate0_approved_resource_sampler');
     blocked(await br24Candidate(run.a3.control));
   },
   async 25(run) { await run.outsiderControl(); return { partitions: partitions.length, modes }; },
   async 26(run) {
+    if (run.env.contract === 'legacy') {
+      const company = run.get('company');
+      const personal = run.get('personal');
+      for (const mode of modes) {
+        const result = await run.provider.search(company.owner, personal.id, mode, canaries.personal);
+        expect(denied(result.status) && result.hits.length === 0, 'personal_search_not_denied');
+      }
+      const list = z.array(z.object({ id: z.uuid() })).parse(
+        await (await run.provider.request('/datasets', 'GET', company.owner)).json());
+      expect(list.some(entry => entry.id === company.id) && list.every(entry => entry.id !== personal.id),
+        'personal_list_exposure');
+      for (const pattern of [/^\/api\/v1\/.*\bexport\b/, /^\/api\/v1\/visualize\/?$/]) {
+        const probe = await run.provider.datasetReadRoute(pattern, personal, company.owner, canaries.personal);
+        if (!probe) blocked('requires_export_and_visualize_request_contract');
+        expect(probe.allowed === 200 && denied(probe.foreign) && !probe.canaryExposed, 'personal_side_door_exposure');
+      }
+      return { target: 'personal', principal: 'company', checks: ['search', 'list', 'export', 'visualize'] };
+    }
     blocked(await sideDoorCandidate('BR-26', run.a3.sideDoor));
   },
   async 27(run) {
@@ -956,6 +1001,7 @@ void test('brain-real pinned Cognee Lane B matrix', { skip: process.env.BRAIN_RE
   const env = Environment.parse({
     runId: process.env.BRAIN_REAL_RUN_ID, candidate: process.env.BRAIN_REAL_CANDIDATE_SHA,
     endpoint: process.env.BRAIN_REAL_ENDPOINT, evidence: process.env.BRAIN_REAL_EVIDENCE_DIR,
+    contract: process.env.BRAIN_REAL_CONTRACT,
     openApiDigest: process.env.BRAIN_REAL_OPENAPI_SHA256, image: process.env.BRAIN_REAL_IMAGE_SHA256,
     searchMs: process.env.BRAIN_REAL_SEARCH_MS, ingestMs: process.env.BRAIN_REAL_INGEST_MS, rebuildMs: process.env.BRAIN_REAL_REBUILD_MS,
   });

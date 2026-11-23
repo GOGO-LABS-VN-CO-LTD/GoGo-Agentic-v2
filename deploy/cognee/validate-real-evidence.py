@@ -545,7 +545,9 @@ def validate(directory, evidence, run, candidate, image, openapi, budget, succes
             if row == "BR-11":
                 require(actual["elapsedMs"] <= budget)
         else:
-            codes = {"BLOCKED": MATRIX["blockedCodes"], "FAIL": MATRIX["failureCodes"]}
+            # This module validates only the legacy six-file contract. Candidate v2 codes are not
+            # accepted merely because the shared matrix also describes the dormant v2 lane.
+            codes = {"BLOCKED": MATRIX["legacyBlockedCodes"], "FAIL": MATRIX["legacyFailureCodes"]}
             require(not successful and status in codes and actual in codes[status])
         require(tap_status[row] == ("ok" if status in {"PASS", "LANE_C"} else "not ok"))
         record = {key: entry[key] for key in ("id", "input", "expected", "actual", "status")}

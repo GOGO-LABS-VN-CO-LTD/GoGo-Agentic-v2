@@ -51,6 +51,7 @@ import { policyPool, policyServiceCases } from './policy-services.ts';
 import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
 import { s5PolicyCases } from './s5-policy.ts';
 import { brainSnapshotCases } from './brain-snapshots.ts';
+import { s6a1BrainCases } from './s6a1-brain.ts';
 import { Effects, reconcileTaskResource } from '../../src/persistence/effects.ts';
 import { critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
 import { critiqueEntryKey, critiqueEvidenceReader, PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
@@ -1060,6 +1061,23 @@ void test('PostgreSQL + pgvector persistence and restore', {
     } finally {
       await Promise.all(Object.values(db).map(close));
       await inspect(host, sql => sql.query('DROP DATABASE v2_s5_policy'));
+    }
+  });
+
+  // V2-014 S6a-1 runs on its own database and denial journal: its revocation must not move the main suite's journal head.
+  await t.test('V2-014 S6a-1 Brain execution resolver and authority', async suite => {
+    await inspect(host, sql => sql.query('CREATE DATABASE v2_s6a1_brain'));
+    const name = 'v2_s6a1_brain';
+    const db = { admin: pool(name), app: pool(name, 'app', 2), recovery: pool(name, 'recovery'), runtimeAdmin: pool(name, 'runtime_admin') };
+    try {
+      await inspect(db.admin, sql => sql.query(`GRANT CREATE ON DATABASE v2_s6a1_brain TO v2_owner;
+        GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+      await migrate(db.admin);
+      await seedDeployment(db.admin);
+      await s6a1BrainCases(suite, db);
+    } finally {
+      await Promise.all(Object.values(db).map(close));
+      await inspect(host, sql => sql.query('DROP DATABASE v2_s6a1_brain'));
     }
   });
 

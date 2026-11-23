@@ -127,6 +127,27 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
     assert.fail(`query did not block: ${queryFragment}`);
   }
 
+  // Holds the route key R in another registry role's transaction and proves `probe` waits for it.
+  async function holdRouteLock<T>(role: 'v2_registry_route_writer' | 'v2_registry_credential_writer',
+    probe: () => Promise<T>, queryFragment: string) {
+    const holder = await db.mutation.connect();
+    try {
+      await holder.query('BEGIN');
+      await holder.query(`SET LOCAL ROLE ${role}`);
+      await bindTenantSettings(holder, db.owner, accessControl, await db.journal.head(), deployment);
+      await holder.query(`SELECT pg_advisory_xact_lock(hashtextextended(concat_ws('|',$1::text,$2::text,$3::text,$4::text),0))`,
+        [environmentId, callerScopeId, companyScopeId, brainId]);
+      const pending = probe();
+      pending.catch(() => undefined);
+      await waitForLock(queryFragment);
+      await holder.query('COMMIT');
+      return await pending;
+    } finally {
+      await holder.query('ROLLBACK').catch(() => undefined);
+      holder.release();
+    }
+  }
+
   const registryGrant = reasonGrant(db.companyOwner, db.owner);
   await provision(db.admin, async sql => {
     await storeGrant(sql, registryGrant, db.companyOwner);
@@ -185,6 +206,21 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
     invalidManifestRoute.manifest = { ...invalidManifestRoute.manifest, adapterVersion: '' };
     invalidManifestRoute.manifestDigest = canonicalDigest(invalidManifestRoute.manifest);
     await assert.rejects(stage(db.owner, invalidManifestRoute, 1, command('invalid-manifest')), { code: '23514' });
+    await assert.rejects(stage(db.owner, route(3, '10000000-0000-4000-8000-000000000006'), 1, command('generation-skip')),
+      { code: '40001', message: 'brain_registry_generation_conflict' });
+    const staleAttestation = route(2, '10000000-0000-4000-8000-000000000007');
+    const staleAt = new Date(Date.now() - 30 * 60_000).toISOString();
+    staleAttestation.attestedAt = staleAt;
+    staleAttestation.probeAttestation = { ...staleAttestation.probeAttestation, attestedAt: staleAt };
+    await assert.rejects(stage(db.owner, staleAttestation, 1, command('stale-attestation')),
+      { code: '23514', constraint: 'brain_route_attestation_window' });
+    // Column CHECK on attestation_expires_at (0033:137) is auto-named brain_route_generations_check1.
+    const longAttestation = route(2, '10000000-0000-4000-8000-000000000008');
+    const longExpiry = new Date(Date.parse(longAttestation.attestedAt) + 61 * 60_000).toISOString();
+    longAttestation.attestationExpiresAt = longExpiry;
+    longAttestation.probeAttestation = { ...longAttestation.probeAttestation, expiresAt: longExpiry };
+    await assert.rejects(stage(db.owner, longAttestation, 1, command('long-attestation')),
+      { code: '23514', constraint: 'brain_route_generations_check1' });
     const registered = registration(1, dataset1);
     const registerReceipt = command('register-1');
     assert.deepEqual((await register(registered, registerReceipt)).rows,
@@ -198,13 +234,37 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
   });
 
   await t.test('D1 ACL heads can narrow in place and stale registration pins fail closed', async () => {
-    await provision(db.admin, sql => sql.query(`UPDATE v2.sources SET acl_revision=2,
-      body=jsonb_set(body,'{aclRevision}','2'::jsonb) WHERE (scope_id,brain_id,source_id)=($1,$2,'source')`,
-    [companyScopeId, brainId]).then(() => undefined));
-    await assert.rejects(activate(1, 0, command('activate-stale-source-acl')), /brain_registry_activation_conflict/);
-    await provision(db.admin, sql => sql.query(`UPDATE v2.sources SET acl_revision=1,
-      body=jsonb_set(body,'{aclRevision}','1'::jsonb) WHERE (scope_id,brain_id,source_id)=($1,$2,'source')`,
-    [companyScopeId, brainId]).then(() => undefined));
+    // ACL revisions are monotonic (0002 trigger), so each narrowed head lives in one transaction that rolls back.
+    // 'coherent' republishes the same grantees at revision 2 and moves the document's source pin, so the
+    // registration's own pin (revision 1) is the only stale value.
+    const head = await db.journal.head();
+    for (const narrowing of ['source-only', 'coherent'] as const) {
+      await assert.rejects(withConnection(db.admin, client => transaction(client, async sql => {
+        const narrowed = await sql.query(`UPDATE v2.sources SET acl_revision=2,
+          body=jsonb_set(body,'{aclRevision}','2'::jsonb) WHERE (scope_id,brain_id,source_id)=($1,$2,'source')`,
+        [companyScopeId, brainId]);
+        assert.equal(narrowed.rowCount, 1, 'ACL head narrows in place despite the pinned registration');
+        if (narrowing === 'coherent') {
+          const document = await sql.query(`UPDATE v2.documents SET source_acl_revision=2,
+            body=jsonb_set(body,'{source,aclRevision}','2'::jsonb) WHERE (scope_id,brain_id,document_id)=($1,$2,'document')`,
+          [companyScopeId, brainId]);
+          assert.equal(document.rowCount, 1);
+          const grantees = await sql.query(`INSERT INTO v2.source_acl
+              (scope_id,brain_id,source_id,grantee_scope,principal_id,actor_id,acl_revision,export_allowed)
+            SELECT scope_id,brain_id,source_id,grantee_scope,principal_id,actor_id,2,export_allowed FROM v2.source_acl
+            WHERE (scope_id,brain_id,source_id,acl_revision)=($1,$2,'source',1)`, [companyScopeId, brainId]);
+          assert.ok(grantees.rowCount! > 0);
+        }
+        await sql.query('SET LOCAL ROLE v2_registry_route_writer');
+        await bindTenantSettings(sql, db.owner, accessControl, head, deployment);
+        await assert.rejects(sql.query('SELECT v2.activate_brain_route_generation($1,$2,$3) AS generation',
+          [binding(1), 0, command(`activate-stale-source-acl-${narrowing}`)]), /brain_registry_activation_conflict/);
+        throw new Error('d1_narrowed_acl_rolled_back');
+      })), /d1_narrowed_acl_rolled_back/);
+    }
+    const restored = await inspect(`SELECT acl_revision FROM v2.sources
+      WHERE (scope_id,brain_id,source_id)=($1,$2,'source')`, [companyScopeId, brainId]);
+    assert.deepEqual(restored.rows, [{ acl_revision: '1' }]);
   });
 
   await t.test('D1 full-scope FK mutant and one-active-generation mutant have behavioral red oracles', async () => {
@@ -366,12 +426,15 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
   });
 
   await t.test('D1 publish and staged revoke race on one state; the serialized loser reports the state conflict', async () => {
+    await assert.rejects(holdRouteLock('v2_registry_credential_writer',
+      () => activate(2, 99, command('activate-lock-probe')), 'activate_brain_route_generation'),
+    { code: '40001', message: 'brain_registry_activation_conflict' });
     const publisher = await db.mutation.connect();
     try {
       await publisher.query('BEGIN');
       await publisher.query('SET LOCAL ROLE v2_registry_route_writer');
       await bindTenantSettings(publisher, db.owner, accessControl, await db.journal.head(), deployment);
-      await publisher.query(`SELECT pg_advisory_xact_lock(hashtextextended(concat_ws('|',$1,$2,$3,$4),0))`,
+      await publisher.query(`SELECT pg_advisory_xact_lock(hashtextextended(concat_ws('|',$1::text,$2::text,$3::text,$4::text),0))`,
         [environmentId, callerScopeId, companyScopeId, brainId]);
       const losing = mutate(db.owner, 'v2_registry_route_writer', sql => sql.query(
         "SELECT v2.revoke_brain_route_generation($1,'staged',$2)",
@@ -407,12 +470,16 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       grantEpoch: registryGrant.revokeEpoch, cogneeUserId: '20000000-0000-4000-8000-000000000200',
       credentialRef: 'credref:gogo-route-2', effectiveAt: early,
     };
+    await assert.rejects(holdRouteLock('v2_registry_route_writer', () => mutate(db.owner, 'v2_registry_credential_writer',
+      sql => sql.query('SELECT v2.advance_brain_credential_epoch($1,$2,$3,$4)',
+        [binding(2), 7, credential, command('credential-lock-probe')])), 'advance_brain_credential_epoch'),
+    { code: '40001', message: 'brain_credential_epoch_conflict' });
     const provisioner = await db.mutation.connect();
     try {
       await provisioner.query('BEGIN');
       await provisioner.query('SET LOCAL ROLE v2_registry_credential_writer');
       await bindTenantSettings(provisioner, db.owner, accessControl, await db.journal.head(), deployment);
-      await provisioner.query(`SELECT pg_advisory_xact_lock(hashtextextended(concat_ws('|',$1,$2,$3,$4),0))`,
+      await provisioner.query(`SELECT pg_advisory_xact_lock(hashtextextended(concat_ws('|',$1::text,$2::text,$3::text,$4::text),0))`,
         [environmentId, callerScopeId, companyScopeId, brainId]);
       const revoking = revokeRoute(2, command('revoke-active-2', { reason: 'operator_revoke' }));
       await waitForLock('revoke_brain_route_generation');

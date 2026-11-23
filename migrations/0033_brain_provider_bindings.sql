@@ -406,6 +406,10 @@ GRANT SELECT, INSERT ON v2.brain_provider_events TO v2_registry_controller;
 GRANT SELECT ON v2.brain_route_generations TO v2_credential_provisioner;
 GRANT SELECT, INSERT, UPDATE ON v2.brain_principal_credentials TO v2_credential_provisioner;
 GRANT SELECT, INSERT ON v2.brain_provider_events TO v2_credential_provisioner;
+-- consume_brain_ticket (definer) proves the turn record exists; read-only, 0031 stays append-only.
+CREATE POLICY brain_turn_record_credential_lookup ON v2.brain_turn_records FOR SELECT TO v2_credential_provisioner
+  USING (true);
+GRANT SELECT ON v2.brain_turn_records TO v2_credential_provisioner;
 GRANT SELECT ON v2.brain_route_generations, v2.brain_source_registrations,
   v2.brain_principal_credentials, v2.brain_provider_events TO v2_policy;
 
@@ -572,7 +576,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp A
                         document_access.grantee_scope,document_access.principal_id,document_access.actor_id,
                         document_access.acl_revision) =
                       (contributor.scope_id,contributor.brain_id,contributor.document_id,caller_scope,
-                        target_principal,target_actor,contributor.acl_revision)))))
+                        target_principal,target_actor,contributor.acl_revision))))))
   )
 $$;
 ALTER FUNCTION v2.brain_registry_target_cohort_authorized(text,text,text,text,bigint,text,text,text,bigint,bigint)
@@ -900,6 +904,20 @@ ALTER FUNCTION v2.activate_brain_route_generation(jsonb,bigint,jsonb) OWNER TO v
 REVOKE ALL ON FUNCTION v2.activate_brain_route_generation(jsonb,bigint,jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.activate_brain_route_generation(jsonb,bigint,jsonb) TO v2_registry_route_writer;
 
+-- Credentials stay owned by v2_credential_provisioner: route revoke reaches them only through this narrow
+-- definer, executable by the route controller alone, which can only move active mappings to revocation_pending.
+CREATE FUNCTION v2.brain_route_close_credentials(
+  target_environment text, caller_scope text, target_brain_scope text, target_brain text, target_generation bigint
+) RETURNS void
+LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
+  UPDATE v2.brain_principal_credentials SET status='revocation_pending',revoked_at=clock_timestamp()
+  WHERE (environment_id,caller_scope_id,brain_scope_id,brain_id,generation,status) =
+    (target_environment,caller_scope,target_brain_scope,target_brain,target_generation,'active')
+$$;
+ALTER FUNCTION v2.brain_route_close_credentials(text,text,text,text,bigint) OWNER TO v2_credential_provisioner;
+REVOKE ALL ON FUNCTION v2.brain_route_close_credentials(text,text,text,text,bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.brain_route_close_credentials(text,text,text,text,bigint) TO v2_registry_controller;
+
 CREATE FUNCTION v2.revoke_brain_route_generation(binding jsonb, expected_status text, command jsonb)
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 DECLARE env text := binding->>'environmentId'; caller text := binding->>'callerScopeId';
@@ -922,9 +940,7 @@ BEGIN
   WHERE (environment_id,caller_scope_id,brain_scope_id,brain_id,generation,status) =
     (env,caller,brain_scope,brain,gen,expected_status);
   IF NOT FOUND THEN RAISE EXCEPTION 'brain_registry_revoke_conflict' USING ERRCODE = '40001'; END IF;
-  UPDATE v2.brain_principal_credentials SET status='revocation_pending',revoked_at=clock_timestamp()
-  WHERE (environment_id,caller_scope_id,brain_scope_id,brain_id,generation,status) =
-    (env,caller,brain_scope,brain,gen,'active');
+  PERFORM v2.brain_route_close_credentials(env,caller,brain_scope,brain,gen);
   INSERT INTO v2.brain_provider_events
     (event_id,idempotency_key,command_digest,event_type,environment_id,caller_scope_id,brain_scope_id,brain_id,
       generation,principal_id,actor_id,reason,correlation_id)
@@ -1185,8 +1201,10 @@ BEGIN
   IF v2.brain_registry_replayed(command_id,command_digest,'ticket_consumed',env,caller,brain_scope,brain,gen,epoch) THEN
     RETURN ticket_key;
   END IF;
+  -- Events are append-only (no UPDATE grant), so no row lock: the R|principal advisory lock above serializes
+  -- consumers and one_brain_ticket_consume rejects a second consume.
   SELECT * INTO issued FROM v2.brain_provider_events candidate
-    WHERE candidate.event_type='ticket_issued' AND candidate.ticket_digest=ticket_key FOR UPDATE;
+    WHERE candidate.event_type='ticket_issued' AND candidate.ticket_digest=ticket_key;
   IF NOT FOUND OR (issued.environment_id,issued.caller_scope_id,issued.brain_scope_id,issued.brain_id,issued.generation,
       issued.credential_epoch,issued.principal_id,issued.actor_id,issued.grant_id,issued.grant_revision,issued.grant_epoch,
       issued.policy_decision_id,issued.turn_goal_id,issued.turn_workflow_id,issued.turn_run_id,issued.turn_activity_id,

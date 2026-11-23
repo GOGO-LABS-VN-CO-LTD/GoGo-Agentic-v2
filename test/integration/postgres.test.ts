@@ -50,6 +50,7 @@ import { PolicyAdmin, PolicyDenied, PolicyGate, PrincipalBroker } from '../../sr
 import { policyPool, policyServiceCases } from './policy-services.ts';
 import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
 import { s5PolicyCases } from './s5-policy.ts';
+import { brainSnapshotCases } from './brain-snapshots.ts';
 import { Effects, reconcileTaskResource } from '../../src/persistence/effects.ts';
 import { critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
 import { critiqueEntryKey, critiqueEvidenceReader, PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
@@ -983,6 +984,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await close(auditPool);
     }
   });
+
+  await t.test('G4 S6a-2 Brain evidence origins and frozen partitions', suite =>
+    brainSnapshotCases(suite, { broker, admin, worker: contexts.worker, foreign: contexts.b, path }));
 
   // Build exactly the normal history that the historical deployment had on disk.
   async function applyHistoricalMigrations(db: ConnectionPool, through: typeof migrations[number]) {

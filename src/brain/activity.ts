@@ -54,9 +54,9 @@ export interface BrainExecutionResolver {
 export interface BrainSnapshots {
   // Obligation: return a partition for every Brain-derived ref in `evidence`. A turn whose
   // Brain-derived refs are not all covered is refused, never treated as having no Brain evidence.
-  resolve(path: GoalPath, evidence: readonly ScopedEvidence[], signal: AbortSignal): Promise<unknown>;
-  // Trusted classification of the turn's frozen refs: true when the ref came from Brain retrieval.
-  derived(ref: ScopedEvidence): boolean;
+  resolve(path: GoalPath, evidence: readonly ScopedEvidence[], signal: AbortSignal): Promise<BrainSnapshot>;
+  // Pass the exact snapshot returned by this turn's resolve so overlapping reads can classify the same ref independently.
+  derived(ref: ScopedEvidence, resolution: BrainSnapshot): boolean;
 }
 // The audit sink for each invocation's receipts and snapshot digest (ADR 0004: a receipt per call).
 // It runs before the outcome is used; a failed record fails the turn closed.
@@ -102,7 +102,8 @@ export function createBrainTurns(config: {
     const participantId = participantOf(turn);
     const binding: ExecutionBinding = Object.freeze({ temporal, path: turn.path, participantId, role: turn.role,
       critiqueRequestDigest: turn.critiqueRequestDigest, deliveryAttemptId: turn.deliveryAttemptId });
-    const snapshot = BrainSnapshotSchema.parse(await config.snapshots.resolve(turn.path, turn.evidence, signal));
+    const resolution = await config.snapshots.resolve(turn.path, turn.evidence, signal);
+    const snapshot = BrainSnapshotSchema.parse(resolution);
     signal.throwIfAborted();
     const snapshotDigest = canonicalDigest(snapshot.map(({ brain, brainScope, purpose, search, refs }) => ({
       brain, brainScope, purpose, search: canonicalDigest(search), refs: refs.map(canonicalDigest).sort(),
@@ -121,7 +122,7 @@ export function createBrainTurns(config: {
       }
       return result;
     };
-    const derived = turn.evidence.filter(ref => config.snapshots.derived(ref));
+    const derived = turn.evidence.filter(ref => config.snapshots.derived(ref, resolution));
     if (!snapshot.length && !derived.length) return settle({ kind: 'none' });
     const frozen = new Set(turn.evidence.map(canonicalDigest));
     const partitions = new Set(snapshot.map(item => canonicalDigest([item.brainScope, item.brain])));

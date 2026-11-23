@@ -30,7 +30,7 @@ const Environment = z.strictObject({
   runId: z.string().regex(/^brain-real-[0-9]+-[0-9]+$/),
   candidate: z.string().regex(/^[a-f0-9]{40}$/), endpoint: z.url(),
   evidence: z.string().min(1), openApiDigest: Digest, image: Digest,
-  contract: z.enum(['legacy', 'a3-rev2']),
+  contract: z.enum(['legacy', 'a3-rev2']).default('legacy'),
   searchMs: z.coerce.number().int().min(20).max(5000),
   ingestMs: z.coerce.number().int().min(1).max(600_000),
   rebuildMs: z.coerce.number().int().min(1).max(600_000),
@@ -1031,6 +1031,7 @@ void test('brain-real pinned Cognee Lane B matrix', { skip: process.env.BRAIN_RE
       const input = { fixtureManifestDigest: corpus.digest, scenario: expected };
       let actual: unknown;
       let status = 'PASS';
+      let cleanupVerified: boolean | undefined;
       try {
         if (row === 21 || row === 22) {
           status = 'LANE_C';
@@ -1062,13 +1063,16 @@ void test('brain-real pinned Cognee Lane B matrix', { skip: process.env.BRAIN_RE
           }
         }
       } catch (error) {
+        if (env.contract === 'a3-rev2' && (error instanceof CandidateCaseBlocked || error instanceof CandidateCaseFailed)) {
+          cleanupVerified = error.cleanupVerified;
+        }
         status = error instanceof Blocked || error instanceof CandidateCaseBlocked ? 'BLOCKED' : 'FAIL';
         actual = error instanceof Blocked || error instanceof ProbeFailed || error instanceof CandidateCaseBlocked
           || error instanceof CandidateCaseFailed
           ? error.message : 'bootstrap_or_provider_contract_failed';
       }
-      await emit({ id, scope: 'synthetic-lane-b', input, expected, actual, status,
-        artifactDigest: canonicalDigest({ id, input, expected, actual, status }) });
+      const record = { id, input, expected, actual, status, ...(cleanupVerified === undefined ? {} : { cleanupVerified }) };
+      await emit({ ...record, scope: 'synthetic-lane-b', artifactDigest: canonicalDigest(record) });
       if (status === 'BLOCKED' || status === 'FAIL') throw new Error(id + ' ' + status + ' ' + String(actual));
     });
   }

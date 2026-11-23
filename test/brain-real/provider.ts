@@ -215,7 +215,7 @@ export class Provider {
     await (await this.request('/permissions/datasets/' + reader.id + '?permission_name=read', method, dataset.owner, [dataset.id])).json();
   }
 
-  async deleteSource(dataset: Dataset, filename: string, uploaded: unknown) {
+  async sourceDataId(dataset: Dataset, filename: string, uploaded: unknown) {
     const dataId = (value: unknown) => z.uuid().safeParse(at(value, 'id') ?? at(value, 'data_id')).data;
     const entries = (value: unknown): unknown[] => {
       if (Array.isArray(value)) return value as unknown[];
@@ -230,17 +230,25 @@ export class Provider {
       const base = name.split('/').at(-1);
       return base === filename || (typeof extension === 'string' && extension.length > 0
         && base + '.' + extension.replace(/^\./, '') === filename);
-    }).map(dataId).filter(id => id !== undefined);
+    }).map(dataId);
     let ids = named(uploaded);
-    if (!ids.length) {
+    if (ids.length < 2 && !ids[0]) {
       const catalog = await this.request('/datasets/' + dataset.id + '/data', 'GET', dataset.owner);
       if (catalog.status !== 200) {
         await catalog.discard();
-        return false;
+        return undefined;
       }
       ids = named(await catalog.json());
     }
-    if (ids.length !== 1) return false;
+    return ids.length === 1 ? ids[0] : undefined;
+  }
+
+  async deleteSource(dataset: Dataset, filename: string, uploaded: unknown) {
+    const id = await this.sourceDataId(dataset, filename, uploaded);
+    return id ? this.deleteSourceById(dataset, id) : false;
+  }
+
+  async deleteSourceById(dataset: Dataset, id: string) {
     // Pinned route (Cognee 1.6.10 OpenAPI): DELETE /api/v1/delete?data_id=&dataset_id= with both
     // required query parameters and a DeleteDataReceiptDTO body; no JSON request body.
     const route = at(at(at(this.spec, 'paths'), '/api/v1/delete'), 'delete');
@@ -248,14 +256,14 @@ export class Provider {
     const query = (name: string) => Array.isArray(parameters) && (parameters as unknown[]).some(parameter =>
       at(parameter, 'name') === name && at(parameter, 'in') === 'query' && at(parameter, 'required') === true);
     if (!query('data_id') || !query('dataset_id')) return false;
-    const response = await this.request('/delete?' + new URLSearchParams({ data_id: ids[0]!, dataset_id: dataset.id }).toString(),
+    const response = await this.request('/delete?' + new URLSearchParams({ data_id: id, dataset_id: dataset.id }).toString(),
       'DELETE', dataset.owner, undefined, this.ingestMs);
     if (response.status !== 200) {
       await response.discard();
       throw new Error('source_delete_failed');
     }
     const receipt = deleteReceipt.safeParse(await response.json()).data;
-    if (!receipt || receipt.status !== 'success' || receipt.dataId !== ids[0] || receipt.datasetId !== dataset.id
+    if (!receipt || receipt.status !== 'success' || receipt.dataId !== id || receipt.datasetId !== dataset.id
       || receipt.dataRemaining !== false) throw new Error('source_delete_unconfirmed');
     return true;
   }

@@ -2,10 +2,10 @@ import { access, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
-import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, canonicalize, sha256 } from '../../src/contracts/digests.ts';
 import type { Dataset, Fixtures, Mode, Provider, User } from './provider.ts';
 import {
-  CandidateCaseFailed,
+  assertRevoked, CandidateCaseBlocked, CandidateCaseFailed,
 } from './a3-candidate.ts';
 import type {
   Br16Port, Br16Surface, Br18Port, Br18Readback, Br18SearchFact, Br18View, CandidateControl,
@@ -154,30 +154,18 @@ export class LiveBr16 implements Br16Port {
   async revoke() {
     if (!this.reader || !this.granted) throw new CandidateCaseFailed('br16_grant_missing');
     await this.run.provider.permission(this.target(), this.reader, 'DELETE');
-    const observation = await this.readRevoked();
-    if (observation.tokenExpiresAt <= observation.observedAt + observation.clockSkewMs) {
-      throw new CandidateCaseFailed('br16_revocation_token');
-    }
-    if (![401, 403].includes(observation.status) || observation.markerFound || observation.hits !== 0) {
-      throw new CandidateCaseFailed('br16_revoked_token_reads');
-    }
-    this.granted = false;
-  }
-
-  async readRevoked() {
     if (!this.tokenExpiresAt) throw new CandidateCaseFailed('br16_fixture_missing');
     const observation = await this.observe('search:CHUNKS', this.tokens().live);
-    return { ...observation, observedAt: Date.now(), tokenExpiresAt: this.tokenExpiresAt, clockSkewMs: BR16_CLOCK_SKEW_MS };
+    const revoked = { ...observation, observedAt: Date.now(), tokenExpiresAt: this.tokenExpiresAt, clockSkewMs: BR16_CLOCK_SKEW_MS };
+    assertRevoked(revoked);
+    this.granted = false;
+    return revoked;
   }
 
   async cleanup() {
     if (this.granted && this.reader) {
       try {
-        await this.run.provider.permission(this.target(), this.reader, 'DELETE');
-        const observation = await this.readRevoked();
-        if (observation.tokenExpiresAt <= observation.observedAt + observation.clockSkewMs
-          || ![401, 403].includes(observation.status) || observation.markerFound || observation.hits !== 0) return false;
-        this.granted = false;
+        await this.revoke();
       } catch {
         return false;
       }
@@ -203,8 +191,6 @@ export class LiveBr18 implements Br18Port {
   private manifest?: Br18Manifest;
   private a?: Dataset;
   private b?: Dataset;
-  private docs?: Fixtures['docs'];
-  private uploadedA?: unknown;
   private readonly refs = new Map<number, string>();
 
   constructor(private readonly run: A3Run, private readonly control: CandidateControl) {}
@@ -214,19 +200,29 @@ export class LiveBr18 implements Br18Port {
     this.manifest = Br18Manifest.parse(JSON.parse(await readFile('deploy/cognee/br18-manifest.json', 'utf8')));
     this.a = await this.run.provider.dataset(this.run.get('personal').owner);
     this.b = await this.run.provider.dataset(this.run.get('company').owner);
-    this.docs = this.manifest.documents.map(document => {
-      const content = Buffer.from(document.text);
-      return { sourceId: `br18-${document.ordinal}`, partition: document.dataset === 1 ? 'personal' : 'company', revision: 1,
-        path: `br18-${document.ordinal}.txt`, sha256: sha256(content), supersededBy: null, content };
-    });
-    this.uploadedA = await this.run.provider.ingest(this.a, this.docs.filter(doc => doc.partition === 'personal'));
-    await this.run.provider.ingest(this.b, this.docs.filter(doc => doc.partition === 'company'));
+    this.refs.clear();
+    for (const [dataset, ordinal] of [[this.a, 1], [this.b, 2]] as const) {
+      const documents = this.manifest.documents.filter(document => document.dataset === ordinal);
+      const docs: Fixtures['docs'] = documents.map(document => {
+        const content = Buffer.from(document.text);
+        return { sourceId: `br18-${document.ordinal}`, partition: ordinal === 1 ? 'personal' : 'company', revision: 1,
+          path: `br18-${document.ordinal}.txt`, sha256: sha256(content), supersededBy: null, content };
+      });
+      const uploaded = await this.run.provider.ingest(dataset, docs);
+      for (const document of documents) {
+        const ref = await this.run.provider.sourceDataId(dataset, `br18-${document.ordinal}.txt`, uploaded);
+        if (!ref || [...this.refs.values()].includes(ref)) throw new CandidateCaseBlocked('br18_baseline_missing');
+        this.refs.set(document.ordinal, ref);
+      }
+    }
   }
 
   probe() { return this.control.operation('BR-18', 'probe'); }
 
   private parts() {
-    if (!this.manifest || !this.a || !this.b || !this.docs) throw new CandidateCaseFailed('br18_fixture_missing');
+    if (!this.manifest || !this.a || !this.b || this.refs.size !== this.manifest.documents.length) {
+      throw new CandidateCaseFailed('br18_fixture_missing');
+    }
     const byRole = (dataset: number, role: 'shared' | 'control') => {
       const doc = this.manifest?.documents.find(entry => entry.dataset === dataset && entry.role === role);
       if (!doc) throw new CandidateCaseFailed('br18_fixture_missing');
@@ -241,38 +237,29 @@ export class LiveBr18 implements Br18Port {
     return { status: response.status, body: await response.text() };
   }
 
-  private async found(dataset: Dataset, user: User, document: Br18Manifest['documents'][number], capture = false):
+  private async found(dataset: Dataset, user: User, document: Br18Manifest['documents'][number]):
   Promise<readonly [Br18SearchFact, Br18SearchFact]> {
-    const values: { status: number; hits: { documentId: string; text: string }[] }[] = [];
-    for (const mode of ['CHUNKS', 'CHUNKS_LEXICAL'] as const) {
-      const result = await this.run.provider.search(user, dataset.id, mode, document.marker);
-      values.push({ status: result.status, hits: result.hits });
-    }
-    if (capture) {
-      const candidates = values.map(value => new Set(value.hits
-        .filter(hit => hit.text.includes(document.marker)).map(hit => hit.documentId)));
-      const common = [...(candidates[0] ?? [])].filter(ref => candidates[1]?.has(ref));
-      if (common.length === 1) this.refs.set(document.ordinal, common[0]!);
-    }
     const ref = this.refs.get(document.ordinal);
-    const fact = (value: typeof values[number] | undefined): Br18SearchFact => ({ status: value?.status ?? 500,
-      refFound: ref !== undefined && (value?.hits.some(hit => hit.documentId === ref) ?? false),
-      markerFound: value?.hits.some(hit => hit.text.includes(document.marker)) ?? false });
-    return [fact(values[0]), fact(values[1])];
+    const search = async (mode: Mode): Promise<Br18SearchFact> => {
+      const { status, hits } = await this.run.provider.search(user, dataset.id, mode, document.marker);
+      return { status, refFound: ref !== undefined && hits.some(hit => hit.documentId === ref),
+        markerFound: hits.some(hit => hit.text.includes(document.marker)) };
+    };
+    return [await search('CHUNKS'), await search('CHUNKS_LEXICAL')];
   }
 
   private graphFacts(graph: { status: number; body: string }) {
-    const empty = { ok: false, names: new Set<string>(), pairs: new Set<string>(), entityHasEdge: false };
+    const empty = { ok: false, content: '', names: new Set<string>(), pairs: new Set<string>(), entityHasEdge: false };
     if (graph.status !== 200) return empty;
     try {
-      const body = z.strictObject({
+      const body = z.looseObject({
         nodes: z.array(z.object({ id: z.string(), name: z.string() }).passthrough()),
         edges: z.array(z.object({ source: z.string(), target: z.string() }).passthrough()),
       }).parse(JSON.parse(graph.body));
       const namesById = new Map(body.nodes.map(node => [node.id, node.name]));
       const pairs = new Set(body.edges.map(edge => `${namesById.get(edge.source) ?? ''}\u0000${namesById.get(edge.target) ?? ''}`));
       const entity = this.parts().manifest.entity;
-      return { ok: true, names: new Set(namesById.values()), pairs,
+      return { ok: true, content: JSON.stringify(body), names: new Set(namesById.values()), pairs,
         entityHasEdge: [...pairs].some(pair => pair.split('\u0000').includes(entity)) };
     } catch {
       return empty;
@@ -283,9 +270,8 @@ export class LiveBr18 implements Br18Port {
     return graph.pairs.has(`${document.edgeSource}\u0000${document.edgeTarget}`);
   }
 
-  private view(graph: { status: number; body: string }, shared: Br18Manifest['documents'][number],
+  private view(facts: ReturnType<LiveBr18['graphFacts']>, shared: Br18Manifest['documents'][number],
     sharedSearch: readonly [Br18SearchFact, Br18SearchFact], additions: Partial<Br18View> = {}): Br18View {
-    const facts = this.graphFacts(graph);
     return { graphOk: facts.ok, searchOk: sharedSearch.every(value => value.status === 200),
       entity: facts.names.has(this.parts().manifest.entity),
       sharedEdge: this.edge(facts, shared), sharedSearch,
@@ -299,39 +285,42 @@ export class LiveBr18 implements Br18Port {
   async read(phase: 'before' | 'after'): Promise<Br18Readback> {
     const { manifest, a, b, aShared, bShared, control } = this.parts();
     const [aGraph, bGraph] = await Promise.all([this.graph(a), this.graph(b)]);
+    const aFacts = this.graphFacts(aGraph);
+    const bFacts = this.graphFacts(bGraph);
     const direct = await this.graph(b, a.owner);
     if (phase === 'before') {
-      const aSearch = await this.found(a, a.owner, aShared, true);
-      const controlSearch = await this.found(a, a.owner, control, true);
-      const bSearch = await this.found(b, b.owner, bShared, true);
-      const aFacts = this.graphFacts(aGraph);
-      return { a: this.view(aGraph, aShared, aSearch, {
+      const aSearch = await this.found(a, a.owner, aShared);
+      const controlSearch = await this.found(a, a.owner, control);
+      const bSearch = await this.found(b, b.owner, bShared);
+      return { a: this.view(aFacts, aShared, aSearch, {
         searchOk: [...aSearch, ...controlSearch].every(value => value.status === 200),
         controlEdge: this.edge(aFacts, control), controlSearch,
       }),
-        b: this.view(bGraph, bShared, bSearch),
+        b: this.view(bFacts, bShared, bSearch),
         aReadsB: { status: direct.status, markerFound: direct.body.includes(bShared.marker) } };
     }
     const bInA = await this.found(a, a.owner, bShared);
     const deletedInA = await this.found(a, a.owner, aShared);
     const controlInA = await this.found(a, a.owner, control);
     const bInB = await this.found(b, b.owner, bShared);
-    const aFacts = this.graphFacts(aGraph);
     const exposed = (values: readonly [Br18SearchFact, Br18SearchFact]) =>
       values.some(value => value.refFound || value.markerFound);
-    return { a: this.view(aGraph, aShared, deletedInA, {
+    return { a: this.view(aFacts, aShared, deletedInA, {
       searchOk: [...bInA, ...deletedInA, ...controlInA].every(value => value.status === 200),
-      bMarker: aFacts.names.has(bShared.edgeTarget) || exposed(bInA), bEdge: this.edge(aFacts, bShared),
-      deletedMarker: aFacts.names.has(aShared.edgeTarget) || exposed(deletedInA), deletedEdge: this.edge(aFacts, aShared),
+      bMarker: aFacts.content.includes(bShared.marker) || aFacts.names.has(bShared.edgeTarget) || exposed(bInA),
+      bEdge: this.edge(aFacts, bShared),
+      deletedMarker: aFacts.content.includes(aShared.marker) || aFacts.names.has(aShared.edgeTarget) || exposed(deletedInA),
+      deletedEdge: this.edge(aFacts, aShared),
       controlEdge: this.edge(aFacts, control),
       controlSearch: controlInA,
-    }), b: this.view(bGraph, bShared, bInB),
+    }), b: this.view(bFacts, bShared, bInB),
     aReadsB: { status: direct.status, markerFound: direct.body.includes(manifest.entity) || direct.body.includes(bShared.marker) } };
   }
 
   async deleteA() {
     const { a, aShared } = this.parts();
-    if (!await this.run.provider.deleteSource(a, `br18-${aShared.ordinal}.txt`, this.uploadedA)) {
+    const ref = this.refs.get(aShared.ordinal);
+    if (!ref || !await this.run.provider.deleteSourceById(a, ref)) {
       throw new CandidateCaseFailed('br18_delete_unconfirmed');
     }
   }
@@ -397,7 +386,10 @@ export class LiveSideDoor implements SideDoorPort {
     const plan = SideDoorPlan.parse(JSON.parse(await readFile(path, 'utf8').catch(() => {
       throw new CandidateCaseFailed('side_door_fixture_plan_missing');
     })));
-    if (plan.row !== row || plan.contractDigest !== canonicalDigest(this.current)) {
+    // Python control hashes sorted, compact JSON with ensure_ascii=True (including DEL and surrogate pairs).
+    const asciiContract = canonicalize(1, this.current).replace(/[\u007f-\uffff]/g,
+      unit => '\\u' + unit.charCodeAt(0).toString(16).padStart(4, '0'));
+    if (plan.row !== row || plan.contractDigest !== sha256(asciiContract)) {
       throw new CandidateCaseFailed('side_door_fixture_plan_binding');
     }
     const operations = this.current.operations.filter(operation => operation.rows.includes(row));
@@ -453,6 +445,11 @@ export class LiveSideDoor implements SideDoorPort {
       : ['owner', 'foreign', 'owner'];
     if (cell.requests.some((request, index) => request.principal !== principals[index])) {
       throw new CandidateCaseFailed('side_door_fixture_plan_request');
+    }
+    if (callerScopedMutation) {
+      const selectors = cell.requests.filter(request => request.principal === 'foreign')
+        .map(({ marker, objectId, foreignMarker }) => canonicalDigest({ marker, objectId, foreignMarker }));
+      if (new Set(selectors).size !== 1) throw new CandidateCaseFailed('side_door_fixture_plan_request');
     }
     const calls = operation.class === 'destructive' ? ['foreign', 'owner-operation']
       : callerScopedMutation ? ['foreign-operation'] : phases;

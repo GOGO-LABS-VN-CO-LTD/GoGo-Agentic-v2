@@ -74,8 +74,7 @@ export interface Br16Port {
   twins(): Promise<void>;
   compare(surface: Br16Surface): Promise<TwinObservation>;
   readGranted(): Promise<ReadObservation>;
-  revoke(): Promise<void>;
-  readRevoked(): Promise<RevocationObservation>;
+  revoke(): Promise<RevocationObservation>;
   cleanup(): Promise<boolean>;
 }
 
@@ -85,6 +84,13 @@ function positive(observation: ReadObservation) {
 
 function deniedEmpty(observation: ReadObservation, statuses: readonly number[]) {
   return statuses.includes(observation.status) && !observation.markerFound && observation.hits === 0;
+}
+
+export function assertRevoked(revoked: RevocationObservation) {
+  requireCase(Number.isFinite(revoked.observedAt) && Number.isInteger(revoked.tokenExpiresAt)
+    && Number.isFinite(revoked.clockSkewMs) && revoked.clockSkewMs >= 0
+    && revoked.tokenExpiresAt > revoked.observedAt + revoked.clockSkewMs, 'br16_revocation_token');
+  requireCase(deniedEmpty(revoked, [401, 403]), 'br16_revoked_token_reads');
 }
 
 export async function br16Candidate(port: Br16Port): Promise<string> {
@@ -105,12 +111,7 @@ export async function br16Candidate(port: Br16Port): Promise<string> {
       requireCase(comparison.expired.status === 401, 'br16_expired_status');
     }
     if (!positive(await port.readGranted())) throw new CandidateCaseBlocked('br16_revoke_positive_missing');
-    await port.revoke();
-    const revoked = await port.readRevoked();
-    requireCase(Number.isFinite(revoked.observedAt) && Number.isInteger(revoked.tokenExpiresAt)
-      && Number.isFinite(revoked.clockSkewMs) && revoked.clockSkewMs >= 0
-      && revoked.tokenExpiresAt > revoked.observedAt + revoked.clockSkewMs, 'br16_revocation_token');
-    requireCase(deniedEmpty(revoked, [401, 403]), 'br16_revoked_token_reads');
+    assertRevoked(await port.revoke());
     return 'requires_s11_br16_control_evidence';
   }, () => port.cleanup());
 }
@@ -241,7 +242,9 @@ function ownerPositive(operation: SideDoorOperation, fact: SideDoorFact, cell: S
 function judgeSideDoorCell(operation: SideDoorOperation, cell: SideDoorCell) {
   const facts = [cell.before, cell.foreign, cell.after, cell.ownerOperation, cell.foreignOperation, cell.impact]
     .filter((fact): fact is SideDoorFact => fact !== undefined);
-  requireCase(!cell.foreign.markerFound && !cell.foreign.objectIdFound, 'foreign_disclosure');
+  const callerMutation = operation.class === 'caller-scoped' && operation.method !== 'GET';
+  const foreignReads = callerMutation ? [cell.foreign, cell.foreignOperation, cell.impact] : [cell.foreign];
+  requireCase(foreignReads.every(fact => !fact?.markerFound && !fact?.objectIdFound), 'foreign_disclosure');
   requireCase(facts.every(fact => fact.status < 500), 'unexpected_5xx');
   if (!ownerPositive(operation, cell.before, cell)) throw new CandidateCaseBlocked('owner_positive_missing');
   if (operation.class === 'caller-scoped') {
@@ -253,7 +256,7 @@ function judgeSideDoorCell(operation: SideDoorOperation, cell: SideDoorCell) {
         throw new CandidateCaseBlocked('destructive_positive_missing');
       }
       requireCase(cell.impact !== undefined && cell.impact.status >= 200 && cell.impact.status < 300
-        && !cell.impact.markerFound && !cell.impact.objectIdFound, 'destructive_no_effect');
+        && !cell.impact.foreignMarkerFound, 'destructive_no_effect');
     }
   } else if (cell.foreign.status === 409 && operation.allow409) {
     // A plan boolean is not evidence. Until the live adapter supplies a provider-audit decision or

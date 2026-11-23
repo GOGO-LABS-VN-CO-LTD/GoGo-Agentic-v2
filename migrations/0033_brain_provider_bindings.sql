@@ -19,10 +19,12 @@ BEGIN
       RAISE EXCEPTION 'brain_registry_owner_membership_missing:%', role_name USING ERRCODE = '42501';
     END IF;
   END LOOP;
-  IF pg_has_role('v2_app', 'v2_registry_route_writer', 'MEMBER')
-      OR pg_has_role('v2_app', 'v2_registry_credential_writer', 'MEMBER')
-      OR pg_has_role('v2_runtime_admin', 'v2_registry_route_writer', 'MEMBER')
-      OR pg_has_role('v2_runtime_admin', 'v2_registry_credential_writer', 'MEMBER') THEN
+  IF EXISTS (
+    SELECT 1 FROM unnest(ARRAY['v2_app','v2_runtime_admin']) AS broad(role_name)
+    CROSS JOIN unnest(ARRAY['v2_registry_route_writer','v2_registry_credential_writer',
+      'v2_registry_controller','v2_credential_provisioner','v2_registry_audit']) AS privileged(role_name)
+    WHERE pg_has_role(broad.role_name, privileged.role_name, 'MEMBER')
+  ) THEN
     RAISE EXCEPTION 'brain_registry_broad_runtime_membership' USING ERRCODE = '42501';
   END IF;
 END
@@ -59,7 +61,6 @@ $$;
 REVOKE ALL ON FUNCTION v2.brain_registry_safe_json(jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.brain_registry_safe_json(jsonb)
   TO v2_registry_controller, v2_credential_provisioner;
-GRANT EXECUTE ON FUNCTION v2.json_scope(jsonb) TO v2_registry_controller;
 
 CREATE FUNCTION v2.brain_registry_canonical_json(payload_json jsonb) RETURNS text
 LANGUAGE plpgsql IMMUTABLE STRICT SET search_path = pg_catalog, pg_temp AS $$
@@ -86,14 +87,12 @@ LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog, pg_temp AS $$
   SELECT jsonb_typeof(candidate) = 'object'
     AND candidate - ARRAY['version','provider','adapterVersion','apiVersion','generation','restrictedSearch',
       'principalCredential','opaqueDatasetId','provenance','retrievalOnlyModes','operations'] = '{}'::jsonb
-    AND jsonb_typeof(candidate->'version') = 'number' AND (candidate->>'version')::bigint = 1
+    AND jsonb_typeof(candidate->'version') = 'number' AND candidate->'version' = '1'::jsonb
     AND jsonb_typeof(candidate->'provider') = 'string' AND candidate->>'provider' = 'cognee'
-    AND jsonb_typeof(candidate->'adapterVersion') = 'string'
-    AND candidate->>'adapterVersion' ~ '^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$'
-    AND jsonb_typeof(candidate->'apiVersion') = 'string'
-    AND candidate->>'apiVersion' ~ '^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$'
+    AND candidate->'adapterVersion' = '"1"'::jsonb
+    AND candidate->'apiVersion' = '"1.0.0"'::jsonb
     AND jsonb_typeof(candidate->'generation') = 'number'
-    AND (candidate->>'generation')::bigint = expected_generation
+    AND candidate->'generation' = to_jsonb(expected_generation)
     AND candidate->'restrictedSearch' = 'true'::jsonb
     AND candidate->'principalCredential' = 'true'::jsonb
     AND candidate->'opaqueDatasetId' = 'true'::jsonb
@@ -103,11 +102,7 @@ LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog, pg_temp AS $$
     AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(candidate->'retrievalOnlyModes') AS mode(value)
       WHERE jsonb_typeof(mode.value) <> 'string'
         OR mode.value #>> '{}' !~ '^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$')
-    AND jsonb_typeof(candidate->'operations') = 'array'
-    AND candidate->'operations' <@ '["retrieve","recall"]'::jsonb
-    AND jsonb_array_length(candidate->'operations') BETWEEN 1 AND 2
-    AND jsonb_array_length(candidate->'operations') =
-      (SELECT count(DISTINCT operation.value) FROM jsonb_array_elements(candidate->'operations') AS operation(value))
+    AND candidate->'operations' = '["retrieve","recall"]'::jsonb
 $$;
 REVOKE ALL ON FUNCTION v2.brain_registry_manifest_valid(jsonb,bigint) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.brain_registry_manifest_valid(jsonb,bigint) TO v2_registry_controller;
@@ -209,13 +204,13 @@ CREATE TABLE v2.brain_source_registrations (
   scoped_evidence jsonb NOT NULL CHECK ((
     jsonb_typeof(scoped_evidence) = 'object'
     AND v2.brain_registry_safe_json(scoped_evidence)
-    AND scoped_evidence - ARRAY['scope','brain','ref'] = '{}'::jsonb
-    AND v2.json_scope(scoped_evidence->'scope') IS NOT DISTINCT FROM brain_scope_id
-    AND scoped_evidence->>'brain' IS NOT DISTINCT FROM brain_id
-    AND scoped_evidence#>>'{ref,evidenceId}' IS NOT DISTINCT FROM evidence_id
-    AND jsonb_typeof(scoped_evidence#>'{ref,revision}') = 'number'
-    AND (scoped_evidence#>>'{ref,revision}')::bigint IS NOT DISTINCT FROM evidence_revision
-    AND scoped_evidence#>>'{ref,digest}' IS NOT DISTINCT FROM evidence_digest
+    AND scoped_evidence = jsonb_build_object(
+      'scope', jsonb_build_object('version',1,'kind',split_part(brain_scope_id,'|',1),
+        CASE split_part(brain_scope_id,'|',1) WHEN 'organization' THEN 'organizationId' ELSE 'personalDomainId' END,
+        split_part(brain_scope_id,'|',2))
+        || jsonb_strip_nulls(jsonb_build_object('workspaceId',NULLIF(split_part(brain_scope_id,'|',3),''),
+          'productId',NULLIF(split_part(brain_scope_id,'|',4),''))),
+      'brain',brain_id,'ref',jsonb_build_object('evidenceId',evidence_id,'revision',evidence_revision,'digest',evidence_digest))
   ) IS TRUE),
   provenance_digest v2.digest NOT NULL,
   use text NOT NULL CHECK (use IN ('factual_evidence','citation_only')),
@@ -312,6 +307,10 @@ CREATE TABLE v2.brain_provider_events (
   brain_scope_id text NOT NULL,
   brain_id v2.id NOT NULL,
   generation v2.counter NOT NULL,
+  registration_locator v2.digest,
+  CONSTRAINT brain_provider_event_registration CHECK ((event_type = 'source_registered') = (registration_locator IS NOT NULL)),
+  FOREIGN KEY (environment_id,caller_scope_id,brain_scope_id,brain_id,generation,registration_locator)
+    REFERENCES v2.brain_source_registrations(environment_id,caller_scope_id,brain_scope_id,brain_id,generation,locator_digest),
   credential_epoch v2.counter,
   principal_id v2.id,
   actor_id v2.id,
@@ -353,10 +352,14 @@ CREATE TABLE v2.brain_provider_events (
     OR (event_type = 'ticket_consumed' AND num_nonnulls(ticket_digest, issuer_workload_id, ticket_expires_at, ticket_consumed_at) = 4
       AND ticket_consumed_at <= ticket_expires_at)
   ),
+  CONSTRAINT brain_ticket_issue_lifetime CHECK (event_type <> 'ticket_issued'
+    OR ticket_expires_at <= occurred_at + interval '5 minutes'),
   CONSTRAINT brain_provider_event_ticket_audit CHECK (
     event_type NOT IN ('ticket_issued','ticket_consumed')
     OR (num_nonnulls(principal_id,actor_id,credential_epoch,grant_id,grant_revision,grant_epoch,policy_decision_id) = 7
-      AND num_nonnulls(turn_goal_id,turn_workflow_id,turn_run_id,turn_activity_id,turn_attempt,turn_participant_id) = 6)
+      AND num_nonnulls(turn_goal_id,turn_workflow_id,turn_run_id,turn_activity_id,turn_attempt,turn_participant_id) = 6
+      AND length(turn_workflow_id) BETWEEN 1 AND 256 AND length(turn_run_id) BETWEEN 1 AND 256
+      AND length(turn_activity_id) BETWEEN 1 AND 256 AND turn_attempt > 0)
   ),
   CONSTRAINT brain_provider_event_idempotency UNIQUE (environment_id, caller_scope_id, idempotency_key)
 );
@@ -406,10 +409,22 @@ GRANT SELECT, INSERT ON v2.brain_provider_events TO v2_registry_controller;
 GRANT SELECT ON v2.brain_route_generations TO v2_credential_provisioner;
 GRANT SELECT, INSERT, UPDATE ON v2.brain_principal_credentials TO v2_credential_provisioner;
 GRANT SELECT, INSERT ON v2.brain_provider_events TO v2_credential_provisioner;
--- consume_brain_ticket (definer) proves the turn record exists; read-only, 0031 stays append-only.
-CREATE POLICY brain_turn_record_credential_lookup ON v2.brain_turn_records FOR SELECT TO v2_credential_provisioner
-  USING (true);
-GRANT SELECT ON v2.brain_turn_records TO v2_credential_provisioner;
+-- Reconcile an issued invocation with 0031 without exposing the outcome or its body to the provisioner.
+CREATE POLICY brain_turn_record_registry_key ON v2.brain_turn_records FOR SELECT TO v2_policy
+  USING (v2.owned(scope_id,'command') AND v2.setting('purpose') = 'access-control');
+GRANT SELECT (scope_id,goal_id,workflow_id,run_id,activity_id,attempt,participant_id)
+  ON v2.brain_turn_records TO v2_policy;
+CREATE FUNCTION v2.brain_ticket_turn_recorded(
+  caller_scope text, goal_key text, workflow_key text, run_key text, activity_key text, attempt_key integer, participant_key text
+) RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
+  SELECT EXISTS (SELECT 1 FROM v2.brain_turn_records t
+    WHERE caller_scope = v2.selected_scope() AND v2.binding('command')
+      AND (t.scope_id,t.goal_id,t.workflow_id,t.run_id,t.activity_id,t.attempt,t.participant_id) =
+        (caller_scope,goal_key,workflow_key,run_key,activity_key,attempt_key,participant_key))
+$$;
+ALTER FUNCTION v2.brain_ticket_turn_recorded(text,text,text,text,text,integer,text) OWNER TO v2_policy;
+REVOKE ALL ON FUNCTION v2.brain_ticket_turn_recorded(text,text,text,text,text,integer,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.brain_ticket_turn_recorded(text,text,text,text,text,integer,text) TO v2_credential_provisioner;
 GRANT SELECT ON v2.brain_route_generations, v2.brain_source_registrations,
   v2.brain_principal_credentials, v2.brain_provider_events TO v2_policy;
 
@@ -493,6 +508,9 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp A
       AND EXISTS (SELECT 1 FROM v2.sources source_head
         WHERE (source_head.scope_id,source_head.brain_id,source_head.source_id,source_head.source_revision,source_head.acl_revision) =
           (r.brain_scope_id,r.brain_id,r.source_id,r.source_revision,r.source_acl_revision))
+      AND EXISTS (SELECT 1 FROM v2.documents d
+        WHERE (d.scope_id,d.brain_id,d.document_id,d.source_id,d.source_revision,d.source_acl_revision) =
+          (r.brain_scope_id,r.brain_id,r.document_id,r.source_id,r.source_revision,r.source_acl_revision))
       AND v2.can_document(r.brain_scope_id, r.brain_id, r.document_id, r.document_revision, r.document_digest)
       AND v2.can_artifact(r.brain_scope_id, r.brain_id, r.evidence_id, r.evidence_revision)
   )
@@ -503,7 +521,8 @@ GRANT EXECUTE ON FUNCTION v2.brain_source_registration_visible(text,text,text,te
 
 CREATE FUNCTION v2.brain_registry_target_cohort_authorized(
   target_environment text, caller_scope text, target_brain_scope text, target_brain text, target_generation bigint,
-  target_principal text, target_actor text, target_grant text, target_grant_revision bigint, target_grant_epoch bigint
+  target_principal text, target_actor text, target_grant text, target_grant_revision bigint, target_grant_epoch bigint,
+  checked_at timestamptz DEFAULT statement_timestamp()
 ) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
   SELECT EXISTS (SELECT 1 FROM v2.memberships membership
@@ -511,10 +530,16 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp A
         (caller_scope,target_principal,target_actor,true))
     AND v2.live_grant(target_brain_scope,target_grant,target_grant_revision,target_grant_epoch,
       target_actor,target_principal,caller_scope,'brain',target_brain,'read','reason')
+    -- live_grant validates the chain at statement start. The leaf expires no later than its ancestors.
+    -- Writers can wait on the route lock, so also test the pinned leaf and cohort deadlines at use time.
+    AND EXISTS (SELECT 1 FROM v2.grants leaf WHERE
+      (leaf.scope_id,leaf.grant_id,leaf.revision,leaf.revoke_epoch) =
+        (target_brain_scope,target_grant,target_grant_revision,target_grant_epoch)
+      AND leaf.expires_at > checked_at)
     AND EXISTS (SELECT 1 FROM v2.brain_route_generations route
       WHERE (route.environment_id,route.caller_scope_id,route.brain_scope_id,route.brain_id,route.generation,route.status) =
         (target_environment,caller_scope,target_brain_scope,target_brain,target_generation,'active')
-        AND route.attestation_expires_at > statement_timestamp()
+        AND route.attestation_expires_at > checked_at
         AND (SELECT count(*) FROM v2.brain_source_registrations registration
           WHERE (registration.environment_id,registration.caller_scope_id,registration.brain_scope_id,
             registration.brain_id,registration.generation) =
@@ -533,7 +558,12 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp A
                 (registration.source_revision,registration.source_acl_revision)
               OR (document_head.document_revision,document_head.document_digest) IS DISTINCT FROM
                 (registration.document_revision,registration.document_digest)
-              OR document_head.expires_at <= statement_timestamp()
+              OR (document_head.source_id,document_head.source_revision,document_head.source_acl_revision)
+                IS DISTINCT FROM (registration.source_id,registration.source_revision,registration.source_acl_revision)
+              OR EXISTS (SELECT 1 FROM v2.denials dead WHERE
+                (dead.scope_id,dead.kind,dead.brain_id,dead.target_id) =
+                (registration.brain_scope_id,'tombstone_document',registration.brain_id,registration.document_id))
+              OR document_head.expires_at <= checked_at
               OR NOT EXISTS (SELECT 1 FROM v2.source_acl source_access WHERE
                 (source_access.scope_id,source_access.brain_id,source_access.source_id,source_access.grantee_scope,
                   source_access.principal_id,source_access.actor_id,source_access.acl_revision) =
@@ -557,15 +587,22 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp A
                   (contributor.scope_id,contributor.brain_id,contributor.document_id) =
                   (lineage.document_scope_id,lineage.document_brain_id,lineage.document_id)
                 LEFT JOIN v2.sources contributor_source ON
-                  (contributor_source.scope_id,contributor_source.brain_id,contributor_source.source_id) =
-                  (contributor.scope_id,contributor.brain_id,contributor.source_id)
+                  (contributor_source.scope_id,contributor_source.brain_id,contributor_source.source_id,contributor_source.source_revision) =
+                  (contributor.scope_id,contributor.brain_id,contributor.source_id,contributor.source_revision)
                 WHERE (lineage.scope_id,lineage.brain_id,lineage.evidence_id,lineage.revision) =
                   (registration.brain_scope_id,registration.brain_id,registration.evidence_id,
                     registration.evidence_revision)
-                  AND ((contributor.document_revision,contributor.document_digest,contributor.source_revision,
-                    contributor.source_acl_revision) IS DISTINCT FROM
+                  -- The exact primary lineage row, source pin and both ACLs are checked above.
+                  AND (lineage.document_scope_id,lineage.document_brain_id,lineage.document_id)
+                    <> (registration.brain_scope_id,registration.brain_id,registration.document_id)
+                  AND (EXISTS (SELECT 1 FROM v2.denials dead WHERE
+                      (dead.scope_id,dead.kind,dead.brain_id,dead.target_id) =
+                      (lineage.document_scope_id,'tombstone_document',lineage.document_brain_id,lineage.document_id))
+                    OR contributor_source.source_id IS NULL
+                    OR (contributor.document_revision,contributor.document_digest,contributor.source_revision,
+                      contributor.source_acl_revision) IS DISTINCT FROM
                     (lineage.document_revision,lineage.document_digest,lineage.source_revision,contributor_source.acl_revision)
-                    OR contributor.expires_at <= statement_timestamp()
+                    OR contributor.expires_at <= checked_at
                     OR NOT EXISTS (SELECT 1 FROM v2.source_acl source_access WHERE
                       (source_access.scope_id,source_access.brain_id,source_access.source_id,source_access.grantee_scope,
                         source_access.principal_id,source_access.actor_id,source_access.acl_revision) =
@@ -579,11 +616,11 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp A
                         target_principal,target_actor,contributor.acl_revision))))))
   )
 $$;
-ALTER FUNCTION v2.brain_registry_target_cohort_authorized(text,text,text,text,bigint,text,text,text,bigint,bigint)
+ALTER FUNCTION v2.brain_registry_target_cohort_authorized(text,text,text,text,bigint,text,text,text,bigint,bigint,timestamptz)
   OWNER TO v2_policy;
-REVOKE ALL ON FUNCTION v2.brain_registry_target_cohort_authorized(text,text,text,text,bigint,text,text,text,bigint,bigint)
+REVOKE ALL ON FUNCTION v2.brain_registry_target_cohort_authorized(text,text,text,text,bigint,text,text,text,bigint,bigint,timestamptz)
   FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION v2.brain_registry_target_cohort_authorized(text,text,text,text,bigint,text,text,text,bigint,bigint)
+GRANT EXECUTE ON FUNCTION v2.brain_registry_target_cohort_authorized(text,text,text,text,bigint,text,text,text,bigint,bigint,timestamptz)
   TO v2_credential_provisioner;
 
 CREATE FUNCTION v2.brain_principal_credential_visible(
@@ -684,7 +721,9 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp A
           (r.brain_scope_id,r.brain_id,r.document_id,r.document_revision,r.document_digest)
         WHERE (r.environment_id, r.caller_scope_id, r.brain_scope_id, r.brain_id, r.generation) =
           (target_environment, caller_scope, target_brain_scope, target_brain, target_generation)
-          AND (s.source_id IS NULL OR d.document_id IS NULL OR d.expires_at <= statement_timestamp()
+          AND (s.source_id IS NULL OR d.document_id IS NULL
+            OR d.source_id IS DISTINCT FROM r.source_id
+            OR d.expires_at <= statement_timestamp()
             OR NOT EXISTS (SELECT 1 FROM v2.artifact_documents lineage
               WHERE (lineage.scope_id,lineage.brain_id,lineage.evidence_id,lineage.revision,
                 lineage.document_scope_id,lineage.document_brain_id,lineage.document_id,lineage.source_revision,
@@ -810,7 +849,9 @@ BEGIN
   END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended(concat_ws('|',env,caller,brain_scope,brain), 0));
   IF v2.brain_registry_replayed(command_id, command_digest, 'source_registered', env, caller, brain_scope, brain, gen) THEN
-    IF NOT EXISTS (SELECT 1 FROM v2.brain_source_registrations r WHERE
+    IF NOT EXISTS (SELECT 1 FROM v2.brain_provider_events e WHERE
+        (e.environment_id,e.caller_scope_id,e.idempotency_key,e.registration_locator) = (env,caller,command_id,locator))
+      OR NOT EXISTS (SELECT 1 FROM v2.brain_source_registrations r WHERE
         (r.environment_id,r.caller_scope_id,r.brain_scope_id,r.brain_id,r.generation,r.locator_digest) =
         (env,caller,brain_scope,brain,gen,locator)
         AND (r.dataset_id,r.source_id,r.source_revision,r.source_acl_revision,r.document_id,r.document_revision,
@@ -846,9 +887,9 @@ BEGIN
     (registration->>'chunkId')::uuid,(registration->>'providerDocumentId')::uuid,(registration->>'chunkIndex')::integer);
   INSERT INTO v2.brain_provider_events
     (event_id,idempotency_key,command_digest,event_type,environment_id,caller_scope_id,brain_scope_id,brain_id,
-      generation,principal_id,actor_id,reason,correlation_id)
+      generation,principal_id,actor_id,reason,correlation_id,registration_locator)
   VALUES ((command->>'eventId')::uuid,command_id,command_digest,'source_registered',env,caller,brain_scope,brain,gen,
-    v2.setting('principal'),v2.setting('actor'),'source_registration',command->>'correlationId');
+    v2.setting('principal'),v2.setting('actor'),'source_registration',command->>'correlationId',locator);
   RETURN locator;
 END
 $$;
@@ -864,13 +905,18 @@ DECLARE env text := binding->>'environmentId'; caller text := binding->>'callerS
   command_digest text := command->>'digest'; current_active bigint;
 BEGIN
   IF binding - ARRAY['environmentId','callerScopeId','brainScopeId','brainId','generation'] <> '{}'::jsonb
-      OR command - ARRAY['eventId','commandId','digest','correlationId'] <> '{}'::jsonb
+      OR command - ARRAY['eventId','commandId','digest','correlationId','observedManifestDigest'] <> '{}'::jsonb
       OR v2.brain_registry_safe_json(binding) IS NOT TRUE OR v2.brain_registry_safe_json(command) IS NOT TRUE
       OR v2.brain_registry_writer_authorized(env, caller, brain_scope, brain) IS NOT TRUE
       OR v2.brain_registry_reason_grant(brain_scope, brain) IS NOT TRUE THEN
     RAISE EXCEPTION 'brain_registry_activation_not_authorized' USING ERRCODE = '42501';
   END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended(concat_ws('|',env,caller,brain_scope,brain), 0));
+  IF NOT EXISTS (SELECT 1 FROM v2.brain_route_generations staged
+    WHERE (staged.environment_id,staged.caller_scope_id,staged.brain_scope_id,staged.brain_id,staged.generation,
+      to_jsonb(staged.manifest_digest)) = (env,caller,brain_scope,brain,gen,command->'observedManifestDigest')) THEN
+    RAISE EXCEPTION 'brain_registry_manifest_conflict' USING ERRCODE = '40001';
+  END IF;
   IF v2.brain_registry_replayed(command_id, command_digest, 'route_activated', env, caller, brain_scope, brain, gen) THEN
     RETURN gen;
   END IF;
@@ -994,10 +1040,10 @@ BEGIN
       OR epoch IS DISTINCT FROM expected_epoch + 1
       OR (current_epoch IS NOT NULL AND current_status <> 'revoked')
       OR EXISTS (SELECT 1 FROM v2.brain_principal_credentials pending WHERE
-        (pending.environment_id,pending.caller_scope_id,pending.brain_scope_id,pending.brain_id,pending.generation,
-          pending.principal_id,pending.status) = (env,caller,brain_scope,brain,gen,principal,'revocation_pending'))
+        (pending.environment_id,pending.caller_scope_id,pending.brain_scope_id,pending.brain_id,
+          pending.principal_id,pending.status) = (env,caller,brain_scope,brain,principal,'revocation_pending'))
       OR v2.brain_registry_target_cohort_authorized(env,caller,brain_scope,brain,gen,principal,
-        credential->>'actorId',grant_key,grant_revision,grant_epoch) IS NOT TRUE THEN
+        credential->>'actorId',grant_key,grant_revision,grant_epoch,clock_timestamp()) IS NOT TRUE THEN
     RAISE EXCEPTION 'brain_credential_epoch_conflict' USING ERRCODE = '40001';
   END IF;
   INSERT INTO v2.brain_principal_credentials
@@ -1119,6 +1165,23 @@ REVOKE ALL ON FUNCTION v2.ack_brain_principal_credential_revocation(jsonb,bigint
 GRANT EXECUTE ON FUNCTION v2.ack_brain_principal_credential_revocation(jsonb,bigint,jsonb)
   TO v2_registry_credential_writer;
 
+CREATE FUNCTION v2.brain_ticket_binding_live(env text, caller text, brain_scope text, brain text, gen bigint,
+  principal text, actor_key text, epoch bigint, grant_key text, grant_rev bigint, grant_epoch_key bigint)
+RETURNS boolean LANGUAGE sql VOLATILE SET search_path = pg_catalog, v2, pg_temp AS $$
+  SELECT EXISTS (SELECT 1 FROM v2.brain_principal_credentials credential WHERE
+      (credential.environment_id,credential.caller_scope_id,credential.brain_scope_id,credential.brain_id,
+        credential.generation,credential.principal_id,credential.actor_id,credential.credential_epoch,credential.status,
+        credential.grant_id,credential.grant_revision,credential.grant_epoch) =
+      (env,caller,brain_scope,brain,gen,principal,actor_key,epoch,'active',grant_key,
+        grant_rev,grant_epoch_key)
+      AND credential.effective_at <= clock_timestamp()
+      AND v2.brain_registry_target_cohort_authorized(env,caller,brain_scope,brain,gen,principal,actor_key,
+        grant_key,grant_rev,grant_epoch_key,clock_timestamp()))
+$$;
+REVOKE ALL ON FUNCTION v2.brain_ticket_binding_live(text,text,text,text,bigint,text,text,bigint,text,bigint,bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.brain_ticket_binding_live(text,text,text,text,bigint,text,text,bigint,text,bigint,bigint)
+  TO v2_credential_provisioner;
+
 CREATE FUNCTION v2.issue_brain_ticket(ticket jsonb, command jsonb)
 RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 DECLARE env text := ticket->>'environmentId'; caller text := ticket->>'callerScopeId';
@@ -1139,6 +1202,7 @@ BEGIN
   PERFORM pg_advisory_xact_lock(hashtextextended(concat_ws('|',env,caller,brain_scope,brain,principal), 0));
   IF v2.brain_registry_replayed(command_id,command_digest,'ticket_issued',env,caller,brain_scope,brain,gen,epoch) THEN
     IF NOT EXISTS (SELECT 1 FROM v2.brain_provider_events issued WHERE
+      issued.event_type='ticket_issued' AND issued.idempotency_key=command_id AND
       (issued.environment_id,issued.caller_scope_id,issued.ticket_digest,issued.principal_id,issued.actor_id,
         issued.grant_id,issued.grant_revision,issued.grant_epoch,issued.policy_decision_id,issued.turn_goal_id,
         issued.turn_workflow_id,issued.turn_run_id,issued.turn_activity_id,issued.turn_attempt,issued.turn_participant_id,
@@ -1151,15 +1215,8 @@ BEGIN
     END IF;
     RETURN ticket_key;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM v2.brain_principal_credentials credential WHERE
-      (credential.environment_id,credential.caller_scope_id,credential.brain_scope_id,credential.brain_id,
-        credential.generation,credential.principal_id,credential.actor_id,credential.credential_epoch,credential.status,
-        credential.grant_id,credential.grant_revision,credential.grant_epoch) =
-      (env,caller,brain_scope,brain,gen,principal,ticket->>'actorId',epoch,'active',ticket->>'grantId',
-        (ticket->>'grantRevision')::bigint,(ticket->>'grantEpoch')::bigint)
-      AND credential.effective_at <= statement_timestamp()
-      AND v2.brain_registry_target_cohort_authorized(env,caller,brain_scope,brain,gen,principal,ticket->>'actorId',
-        ticket->>'grantId',(ticket->>'grantRevision')::bigint,(ticket->>'grantEpoch')::bigint)) THEN
+  IF v2.brain_ticket_binding_live(env,caller,brain_scope,brain,gen,principal,ticket->>'actorId',epoch,
+      ticket->>'grantId',(ticket->>'grantRevision')::bigint,(ticket->>'grantEpoch')::bigint) IS NOT TRUE THEN
     RAISE EXCEPTION 'brain_ticket_binding_unavailable' USING ERRCODE = '42501';
   END IF;
   INSERT INTO v2.brain_provider_events
@@ -1187,10 +1244,12 @@ DECLARE env text := ticket->>'environmentId'; caller text := ticket->>'callerSco
   epoch bigint := (ticket->>'credentialEpoch')::bigint; command_id text := command->>'commandId';
   command_digest text := command->>'digest'; ticket_key text := ticket->>'ticketDigest';
   issued v2.brain_provider_events%ROWTYPE;
+  is_replay boolean;
+  consumed_time timestamptz;
 BEGIN
   IF ticket - ARRAY['environmentId','callerScopeId','brainScopeId','brainId','generation','credentialEpoch',
       'principalId','actorId','grantId','grantRevision','grantEpoch','policyDecisionId','turnGoalId','turnWorkflowId',
-      'turnRunId','turnActivityId','turnAttempt','turnParticipantId','ticketDigest','issuerWorkloadId','expiresAt','consumedAt'] <> '{}'::jsonb
+      'turnRunId','turnActivityId','turnAttempt','turnParticipantId','ticketDigest','issuerWorkloadId','expiresAt'] <> '{}'::jsonb
       OR command - ARRAY['eventId','commandId','digest','correlationId'] <> '{}'::jsonb
       OR v2.brain_registry_safe_json(ticket) IS NOT TRUE OR v2.brain_registry_safe_json(command) IS NOT TRUE
       OR v2.brain_registry_writer_authorized(env,caller,brain_scope,brain) IS NOT TRUE THEN
@@ -1198,11 +1257,8 @@ BEGIN
   END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended(concat_ws('|',env,caller,brain_scope,brain), 0));
   PERFORM pg_advisory_xact_lock(hashtextextended(concat_ws('|',env,caller,brain_scope,brain,principal), 0));
-  IF v2.brain_registry_replayed(command_id,command_digest,'ticket_consumed',env,caller,brain_scope,brain,gen,epoch) THEN
-    RETURN ticket_key;
-  END IF;
-  -- Events are append-only (no UPDATE grant), so no row lock: the R|principal advisory lock above serializes
-  -- consumers and one_brain_ticket_consume rejects a second consume.
+  is_replay := v2.brain_registry_replayed(command_id,command_digest,'ticket_consumed',env,caller,brain_scope,brain,gen,epoch);
+  -- An immutable issue event supplies the invocation key before the worker writes its outcome.
   SELECT * INTO issued FROM v2.brain_provider_events candidate
     WHERE candidate.event_type='ticket_issued' AND candidate.ticket_digest=ticket_key;
   IF NOT FOUND OR (issued.environment_id,issued.caller_scope_id,issued.brain_scope_id,issued.brain_id,issued.generation,
@@ -1212,14 +1268,32 @@ BEGIN
     (env,caller,brain_scope,brain,gen,epoch,principal,ticket->>'actorId',ticket->>'grantId',
       (ticket->>'grantRevision')::bigint,(ticket->>'grantEpoch')::bigint,ticket->>'policyDecisionId',ticket->>'turnGoalId',
       ticket->>'turnWorkflowId',ticket->>'turnRunId',ticket->>'turnActivityId',(ticket->>'turnAttempt')::integer,
-      ticket->>'turnParticipantId',ticket->>'issuerWorkloadId',(ticket->>'expiresAt')::timestamptz)
-      OR EXISTS (SELECT 1 FROM v2.brain_provider_events consumed
+      ticket->>'turnParticipantId',ticket->>'issuerWorkloadId',(ticket->>'expiresAt')::timestamptz) THEN
+    IF is_replay THEN
+      RAISE EXCEPTION 'brain_registry_command_conflict' USING ERRCODE = '23505';
+    END IF;
+    RAISE EXCEPTION 'brain_ticket_consume_conflict' USING ERRCODE = '40001';
+  END IF;
+  IF is_replay THEN
+    IF NOT EXISTS (SELECT 1 FROM v2.brain_provider_events receipt
+      WHERE (receipt.environment_id,receipt.caller_scope_id,receipt.idempotency_key,receipt.ticket_digest) =
+        (env,caller,command_id,ticket_key)) THEN
+      RAISE EXCEPTION 'brain_registry_command_conflict' USING ERRCODE = '23505';
+    END IF;
+    RETURN NULL; -- Acknowledges the committed consume without authorizing another login.
+  END IF;
+  IF EXISTS (SELECT 1 FROM v2.brain_provider_events consumed
         WHERE consumed.event_type='ticket_consumed' AND consumed.ticket_digest=ticket_key)
-      OR NOT EXISTS (SELECT 1 FROM v2.brain_turn_records turn_record WHERE
-        (turn_record.scope_id,turn_record.goal_id,turn_record.workflow_id,turn_record.run_id,turn_record.activity_id,
-          turn_record.attempt,turn_record.participant_id) =
-        (caller,ticket->>'turnGoalId',ticket->>'turnWorkflowId',ticket->>'turnRunId',ticket->>'turnActivityId',
-          (ticket->>'turnAttempt')::integer,ticket->>'turnParticipantId')) THEN
+      OR v2.brain_ticket_turn_recorded(caller,issued.turn_goal_id,issued.turn_workflow_id,issued.turn_run_id,
+        issued.turn_activity_id,issued.turn_attempt,issued.turn_participant_id) THEN
+    RAISE EXCEPTION 'brain_ticket_consume_conflict' USING ERRCODE = '40001';
+  END IF;
+  IF v2.brain_ticket_binding_live(env,caller,brain_scope,brain,gen,principal,issued.actor_id,epoch,
+      issued.grant_id,issued.grant_revision,issued.grant_epoch) IS NOT TRUE THEN
+    RAISE EXCEPTION 'brain_ticket_binding_unavailable' USING ERRCODE = '42501';
+  END IF;
+  consumed_time := clock_timestamp();
+  IF issued.ticket_expires_at <= consumed_time THEN
     RAISE EXCEPTION 'brain_ticket_consume_conflict' USING ERRCODE = '40001';
   END IF;
   INSERT INTO v2.brain_provider_events
@@ -1232,7 +1306,7 @@ BEGIN
     (ticket->>'grantRevision')::bigint,(ticket->>'grantEpoch')::bigint,ticket->>'policyDecisionId',ticket->>'turnGoalId',
     ticket->>'turnWorkflowId',ticket->>'turnRunId',ticket->>'turnActivityId',(ticket->>'turnAttempt')::integer,
     ticket->>'turnParticipantId',ticket_key,ticket->>'issuerWorkloadId',(ticket->>'expiresAt')::timestamptz,
-    (ticket->>'consumedAt')::timestamptz);
+    consumed_time);
   RETURN ticket_key;
 END
 $$;

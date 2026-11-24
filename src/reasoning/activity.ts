@@ -64,6 +64,16 @@ type Config = {
   notify(event: { path: GoalPath; provider: ReasoningProvider; code: Notice; attempt: string; eventId: string; failure?: LaunchFailure | null }): Promise<void>;
 };
 
+const startupReconciliations = new WeakMap<DockerLauncher, ReturnType<DockerLauncher['reconcile']>>();
+
+function reconcileStartup(launcher: DockerLauncher) {
+  const pending = startupReconciliations.get(launcher);
+  if (pending) return pending;
+  const started = launcher.reconcile();
+  startupReconciliations.set(launcher, started);
+  return started;
+}
+
 // Pass this adapter to Effects for the dedicated read-only tool. #43 invokes
 // it again in its start transaction, after asynchronous launch preparation.
 export function authorizeReasoningEvidence(store: ReasoningStore, resolve: ResolveEffect, turn: TurnRequest,
@@ -108,7 +118,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
 
   // Reconcile daemon-owned credential objects before accepting new admission.
   // Release only the exact durable slot bound into the inventory receipt.
-  for (const recovery of await launcher.reconcile()) {
+  for (const recovery of await reconcileStartup(launcher)) {
     const holder = slots.read(recovery.provider);
     if (!holder || holder.nonce !== recovery.slotNonce || holder.tenant !== recovery.tenant
         || holder.request !== recovery.request) continue;

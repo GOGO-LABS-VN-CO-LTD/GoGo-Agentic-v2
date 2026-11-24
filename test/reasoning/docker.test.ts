@@ -749,6 +749,40 @@ void test('released credential receipt never reopens an already quarantined prov
   assert.equal(slots.read('codex')?.state, 'quarantined');
 });
 
+void test('startup reconciliation runs once per shared launcher and cannot release a live slot', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'v2-reconcile-once-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const slots = new ProviderSlots(join(root, 'slots.sqlite'));
+  t.after(() => slots.close());
+  let reconcileCalls = 0;
+  let recoveries: Awaited<ReturnType<DockerLauncher['reconcile']>> = [];
+  const launcher = { reconcile: () => {
+    reconcileCalls++;
+    return Promise.resolve(recoveries);
+  } } as DockerLauncher;
+  const fail = () => assert.fail('activity construction performed unrelated work');
+  const config = {
+    effectPolicy: { grant: fail, gate: { authorizeIn: fail, checkIn: fail, withAuthorizedIn: fail,
+      requireAuthorizedOperation: fail } },
+    brain: NO_BRAIN, store: {} as ReasoningStore, slots, launcher,
+    root, window: 'fixture', broker: new ConnectionBroker({ connect: fail, end: fail }, { head: fail }),
+    resolveEffect: fail, resolvePlanDigests: fail, recipient: fail,
+    requirements: () => Promise.resolve({ acceptance: [], contracts: [] }),
+    v1Permit: () => Promise.resolve(fail), notify: fail,
+  } satisfies Parameters<typeof createReasoningActivity>[0];
+
+  await createReasoningActivity(config);
+  const active = slots.claim('codex', canonicalDigest(gogo), 'live-request', randomUUID());
+  assert.ok(active);
+  recoveries = [{ provider: active.provider, slotNonce: active.nonce,
+    tenant: active.tenant, request: active.request, released: true }];
+  await createReasoningActivity(config);
+
+  assert.equal(reconcileCalls, 1, 'one launcher instance has one startup recovery boundary');
+  assert.deepEqual(slots.read('codex'), { tenant: active.tenant, request: active.request,
+    nonce: active.nonce, state: 'held' });
+});
+
 void test('Docker attach keeps stdout and diagnostic stderr separate under the shared output cap', async () => {
   const client = dockerClient(process.execPath, 'unix:///unused');
   const result = await client(['-e', "process.stdout.write('reply'); process.stderr.write('401 Unauthorized'); process.exitCode = 1"]);

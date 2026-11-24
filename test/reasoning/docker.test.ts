@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { availableParallelism, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { Worker } from 'node:worker_threads';
 import { cliArgs } from '../../src/reasoning/routes.ts';
 import { PRE_TURN_AUTH_EXIT } from '../../src/launcher/pins.ts';
 import { dockerClient, dockerInspectAbsentOutput, dockerObjectAbsent, DockerLauncher, LauncherError,
@@ -988,15 +989,23 @@ void test('credential inventory fences live workers, stale writers and malformed
   t.after(() => rm(root, { recursive: true, force: true }));
   const locked = join(root, 'locked');
   const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e',
-    "import { CredentialInventory } from './src/launcher/credential-inventory.ts'; new CredentialInventory(process.argv[1]); process.stdout.write('ready\\n'); setInterval(() => {}, 1000);",
+    "import { CredentialInventory } from './src/launcher/credential-inventory.ts'; globalThis.inventory = new CredentialInventory(process.argv[1]); process.stdout.write('ready\\n'); setInterval(() => {}, 1000);",
     locked], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'inherit'] });
+  const exit = once(child, 'exit');
+  t.after(async () => { child.kill('SIGKILL'); await exit; });
   await once(child.stdout, 'data');
+  const metadataPath = join(locked, '.owner.json');
+  const metadata = await readFile(metadataPath);
+  const started = performance.now();
   assert.throws(() => new CredentialInventory(locked), /credential_state_locked/);
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed >= 240 && elapsed < 2000, `live owner contention took ${elapsed.toFixed(1)} ms`);
+  assert.deepEqual(await readFile(metadataPath), metadata, 'contender must preserve live owner metadata');
   child.kill('SIGKILL');
-  await once(child, 'exit');
-  assert.doesNotThrow(() => new CredentialInventory(locked), 'dead owner lock must be reclaimable');
-
+  await exit;
+  const owner = new CredentialInventory(locked);
   assert.throws(() => new CredentialInventory(locked), /credential_state_locked/, 'second owner in same process');
+  assert.deepEqual(owner.records(), [], 'replacement owner remains live');
   const unsafe = join(root, 'unsafe');
   await mkdir(unsafe, { mode: 0o755 });
   assert.throws(() => new CredentialInventory(unsafe), /unsafe_credential_state_directory/);
@@ -1140,9 +1149,17 @@ void test('first requester cannot enroll itself into a fresh provider binding', 
   assert.ok(!(await readdir(join(root, 'state'))).includes('codex.tenant.json'));
 });
 
-void test('two workers racing after owner death acquire exactly one credential state lock', async t => {
-  const state = await realpath(await mkdtemp(join(tmpdir(), 'v2-owner-race-')));
-  t.after(() => rm(state, { recursive: true, force: true }));
+void test('two workers racing after owner death acquire exactly one credential state lock', { timeout: 180_000 }, async t => {
+  const stress = process.env.V2_LAUNCHER_RACE_STRESS === '1';
+  const rounds = stress ? 100 : 1;
+  const load: Worker[] = [];
+  t.after(() => Promise.all(load.map(worker => worker.terminate())));
+  if (stress) {
+    for (let cpu = 0; cpu < availableParallelism(); cpu++) {
+      load.push(new Worker('for (;;) Math.random()', { eval: true }));
+    }
+    await Promise.all(load.map(worker => once(worker, 'online')));
+  }
   const script = `
     import { CredentialInventory } from './src/launcher/credential-inventory.ts';
     process.on('message', () => {
@@ -1153,21 +1170,49 @@ void test('two workers racing after owner death acquire exactly one credential s
     });
     process.send('ready');
   `;
-  const worker = () => spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script, state],
-    { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
-  const first = worker();
-  const contenders = [worker(), worker()];
-  t.after(() => { for (const child of [first, ...contenders]) child.kill(); });
-  await Promise.all([first, ...contenders].map(child => once(child, 'message')));
-  const acquire = async (child: typeof first) => {
-    const reply = once(child, 'message');
-    child.send('acquire');
-    return (await reply)[0] as string;
-  };
-  assert.equal(await acquire(first), 'owned');
-  const exit = once(first, 'exit');
-  first.kill('SIGKILL');
-  await exit;
-  assert.deepEqual((await Promise.all(contenders.map(acquire))).sort(), ['credential_state_locked', 'owned']);
-  assert.throws(() => new CredentialInventory(state), /credential_state_locked/);
+  const failures: Record<string, number> = {};
+  for (let round = 0; round < rounds; round++) {
+    const state = await realpath(await mkdtemp(join(tmpdir(), 'v2-owner-race-')));
+    const worker = () => {
+      const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script, state],
+        { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+      const exit = once(child, 'exit');
+      const message = () => Promise.race([
+        once(child, 'message', { signal: t.signal }),
+        exit.then(([code, signal]) => { throw new Error(`race worker exited: ${code} ${signal}`); }),
+      ]);
+      return { child, exit, message, ready: message() };
+    };
+    const first = worker();
+    const contenders = [worker(), worker()];
+    const workers = [first, ...contenders];
+    const acquire = async (candidate: typeof first) => {
+      const reply = candidate.message();
+      candidate.child.send('acquire');
+      return (await reply)[0] as string;
+    };
+    try {
+      assert.deepEqual((await Promise.all(workers.map(candidate => candidate.ready))).map(([message]: unknown[]) => message),
+        ['ready', 'ready', 'ready']);
+      assert.equal(await acquire(first), 'owned');
+      first.child.kill('SIGKILL');
+      assert.deepEqual(await first.exit, [null, 'SIGKILL']);
+      const results = (await Promise.all(contenders.map(acquire))).sort();
+      try {
+        assert.deepEqual(results, ['credential_state_locked', 'owned']);
+        assert.throws(() => new CredentialInventory(state), /^Error: credential_state_locked$/);
+      } catch (error) {
+        const failure = `${results.join(', ')}: ${error instanceof Error ? error.message : String(error)}`;
+        failures[failure] = (failures[failure] ?? 0) + 1;
+      }
+    } finally {
+      for (const { child } of workers) child.kill('SIGKILL');
+      await Promise.all(workers.map(worker => worker.exit));
+      await rm(state, { recursive: true, force: true });
+    }
+  }
+  const failedRounds = Object.values(failures).reduce((total, count) => total + count, 0);
+  const summary = `${failedRounds}/${rounds} failed rounds with ${load.length} CPU workers`;
+  t.diagnostic(summary);
+  assert.equal(failedRounds, 0, `${summary}\n${JSON.stringify(failures, null, 2)}`);
 });

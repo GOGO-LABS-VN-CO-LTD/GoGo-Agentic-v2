@@ -635,19 +635,28 @@ ALTER FUNCTION v2.replay_brain_registry_denial(bigint,text,jsonb) OWNER TO v2_re
 REVOKE ALL ON FUNCTION v2.replay_brain_registry_denial(bigint,text,jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.replay_brain_registry_denial(bigint,text,jsonb) TO v2_recovery;
 
--- Projection rows are permanent tuple tombstones. They permit only the denied terminal states.
-CREATE FUNCTION v2.guard_brain_registry_tombstone() RETURNS trigger
+-- Projection rows are permanent tuple tombstones. Each trigger is bound to one
+-- concrete row type so PostgreSQL never resolves fields from the other table.
+CREATE FUNCTION v2.guard_brain_route_tombstone() RETURNS trigger
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 BEGIN
-  IF TG_TABLE_NAME='brain_route_generations' AND NEW.status<>'revoked'
+  IF NEW.status<>'revoked'
       AND EXISTS (SELECT 1 FROM v2.brain_registry_denials denied WHERE
         denied.kind='revoke_brain_route_generation'
         AND (denied.environment_id,denied.caller_scope_id,denied.brain_scope_id,denied.brain_id,denied.generation)=
           (NEW.environment_id,NEW.caller_scope_id,NEW.brain_scope_id,NEW.brain_id,NEW.generation)) THEN
     RAISE EXCEPTION 'brain_registry_generation_tombstoned' USING ERRCODE='42501';
   END IF;
-  IF TG_TABLE_NAME='brain_principal_credentials'
-      AND EXISTS (SELECT 1 FROM v2.brain_registry_denials denied WHERE
+  RETURN NEW;
+END
+$$;
+ALTER FUNCTION v2.guard_brain_route_tombstone() OWNER TO v2_recovery;
+REVOKE ALL ON FUNCTION v2.guard_brain_route_tombstone() FROM PUBLIC;
+
+CREATE FUNCTION v2.guard_brain_credential_tombstone() RETURNS trigger
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM v2.brain_registry_denials denied WHERE
         denied.kind='revoke_brain_principal_credential'
         AND (denied.environment_id,denied.caller_scope_id,denied.brain_scope_id,denied.brain_id,denied.generation,
           denied.principal_id)=(NEW.environment_id,NEW.caller_scope_id,NEW.brain_scope_id,NEW.brain_id,
@@ -659,12 +668,12 @@ BEGIN
   RETURN NEW;
 END
 $$;
-ALTER FUNCTION v2.guard_brain_registry_tombstone() OWNER TO v2_recovery;
-REVOKE ALL ON FUNCTION v2.guard_brain_registry_tombstone() FROM PUBLIC;
+ALTER FUNCTION v2.guard_brain_credential_tombstone() OWNER TO v2_recovery;
+REVOKE ALL ON FUNCTION v2.guard_brain_credential_tombstone() FROM PUBLIC;
 CREATE TRIGGER guard_brain_route_tombstone BEFORE INSERT OR UPDATE ON v2.brain_route_generations
-  FOR EACH ROW EXECUTE FUNCTION v2.guard_brain_registry_tombstone();
+  FOR EACH ROW EXECUTE FUNCTION v2.guard_brain_route_tombstone();
 CREATE TRIGGER guard_brain_credential_tombstone BEFORE INSERT OR UPDATE ON v2.brain_principal_credentials
-  FOR EACH ROW EXECUTE FUNCTION v2.guard_brain_registry_tombstone();
+  FOR EACH ROW EXECUTE FUNCTION v2.guard_brain_credential_tombstone();
 
 ALTER TABLE v2.brain_provider_events ADD COLUMN registry_incarnation v2.counter;
 ALTER TABLE v2.brain_provider_events ADD CONSTRAINT brain_ticket_registry_incarnation CHECK (
@@ -742,7 +751,7 @@ REVOKE EXECUTE ON FUNCTION v2.revoke_brain_route_generation(jsonb,text,jsonb)
 REVOKE EXECUTE ON FUNCTION v2.revoke_brain_principal_credential(jsonb,bigint,jsonb)
   FROM PUBLIC,v2_registry_route_writer,v2_registry_credential_writer,v2_runtime_admin,v2_app,v2_policy,v2_provision,v2_recovery;
 
--- Applying 0034 is itself a recovery boundary. Normal serving remains fenced until Recovery.restore proves the witness.
-UPDATE v2.recovery_gate SET is_open=false, restore_required=true WHERE singleton;
+-- Normal migration does not claim that a restore happened. The recovery/033
+-- migrator establishes restore_required only after it verifies the pinned ledger.
 
 REVOKE CREATE ON SCHEMA v2 FROM v2_policy,v2_recovery,v2_registry_controller,v2_credential_provisioner;

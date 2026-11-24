@@ -222,11 +222,15 @@ export class FileDenialJournal implements DenialJournal {
 
 const gateRow = z.object({
   watermark: z.coerce.number().int().nonnegative(), head: digest, is_open: z.boolean(), pending: DenialSchema.nullable(),
-  restore_required: z.boolean(), registry_incarnation: z.coerce.number().int().positive().optional(),
+  restore_required: z.boolean(), registry_incarnation: z.coerce.number().int().positive().nullish()
+    .transform(value => value ?? undefined),
 });
 async function gate(sql: Sql) {
+  // to_jsonb keeps this runtime compatible with the pinned recovery/014 schema,
+  // which predates registry_incarnation.
   const result = await sql.query(`SELECT watermark, head, is_open, pending, restore_required,
-    registry_incarnation FROM v2.recovery_gate WHERE singleton FOR UPDATE`);
+    (to_jsonb(gate)->>'registry_incarnation')::bigint AS registry_incarnation
+    FROM v2.recovery_gate gate WHERE singleton FOR UPDATE`);
   return gateRow.parse(result.rows[0]);
 }
 
@@ -305,11 +309,15 @@ export class Recovery {
       if (current.is_open || current.watermark !== expected.sequence || current.head !== expected.hash
         || independent.sequence !== expected.sequence || independent.hash !== expected.hash) return deny('recovery_watermark_mismatch');
       if (reconciled) {
-        const completed = await sql.query(`SELECT v2.complete_registry_restore($1,$2,$3) AS completed
-          /* is_open=true, pending=NULL, restore_required=false */`, [
-          expected.sequence, expected.hash, current.registry_incarnation,
-        ]);
-        if (completed.rows.length > 0 && completed.rows[0]?.completed !== true) return deny('recovery_watermark_mismatch');
+        if (current.registry_incarnation === undefined) {
+          await sql.query('UPDATE v2.recovery_gate SET is_open=true, pending=NULL, restore_required=false WHERE singleton');
+        } else {
+          const completed = await sql.query(`SELECT v2.complete_registry_restore($1,$2,$3) AS completed
+            /* is_open=true, pending=NULL, restore_required=false */`, [
+            expected.sequence, expected.hash, current.registry_incarnation,
+          ]);
+          if (completed.rows.length > 0 && completed.rows[0]?.completed !== true) return deny('recovery_watermark_mismatch');
+        }
       } else {
         await sql.query('UPDATE v2.recovery_gate SET is_open=true, pending=NULL WHERE singleton');
       }
@@ -358,7 +366,11 @@ export class Recovery {
     await this.#exclusive(async client => {
       const current = await transaction(client, async sql => {
         const state = await gate(sql);
-        await sql.query('SELECT v2.begin_registry_restore() /* restore_required=true */');
+        if (state.registry_incarnation === undefined) {
+          await sql.query('UPDATE v2.recovery_gate SET is_open=false, restore_required=true WHERE singleton');
+        } else {
+          await sql.query('SELECT v2.begin_registry_restore() /* restore_required=true */');
+        }
         await sql.query('SELECT v2.close_restored_goal_admission()');
         return state;
       });

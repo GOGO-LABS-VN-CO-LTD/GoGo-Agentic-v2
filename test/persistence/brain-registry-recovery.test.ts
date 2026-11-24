@@ -81,6 +81,19 @@ void describe('A-06 v1 journal and signed ledger stay byte-stable', () => {
     assert.equal(migrations.length, candidateBuild ? 32 : 31);
     assert.equal((migrations as readonly string[]).includes('0027_policy_recovery.sql'), false);
   });
+
+  void it('0034 keeps normal migration distinct from restore and binds each trigger to one row type', async () => {
+    const sql = await readFile(new URL('../../migrations/0034_brain_registry_recovery.sql', import.meta.url), 'utf8');
+    assert.doesNotMatch(sql,
+      /^UPDATE v2\.recovery_gate SET is_open=false, restore_required=true WHERE singleton;$/m,
+      'normal migration must not assert a restore boundary');
+    assert.match(sql, /CREATE FUNCTION v2\.guard_brain_route_tombstone\(\) RETURNS trigger/);
+    assert.match(sql, /CREATE FUNCTION v2\.guard_brain_credential_tombstone\(\) RETURNS trigger/);
+    assert.doesNotMatch(sql, /TG_TABLE_NAME|guard_brain_registry_tombstone/,
+      'one polymorphic trigger must not resolve fields from two table row types');
+    assert.match(sql, /guard_brain_route_tombstone[\s\S]*?NEW\.generation[\s\S]*?RETURN NEW;/);
+    assert.match(sql, /guard_brain_credential_tombstone[\s\S]*?NEW\.principal_id[\s\S]*?RETURN NEW;/);
+  });
 });
 
 // The candidate's journal helpers (Sol, journal.ts): `registryDenial(input)` derives the command ID from the registry

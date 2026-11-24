@@ -327,7 +327,7 @@ const recovery033Manifest: ReadonlyMap<string, string> = new Map([
   ['0031_brain_turn_records.sql', 'a9def928f1fbb3f7f89988b5b95daa4dd1141e7417a0f87a9eb642772f1537e2'],
   ['0032_brain_snapshots.sql', 'ddbd982357fff957572e1500fdf3ded38725953ea398f7e8cc505fa9d983e422'],
   ['0033_brain_provider_bindings.sql', '518ec3e762a9db00b59cb7a88b8ca3f8721dcf6279307b6f0319daa32d6d8277'],
-  ['0034_brain_registry_recovery.sql', '1db6ebf690c3a80fd4ba5a67d9e64b5fab318d0d6f2089b6756f23bcd0498cb1'],
+  ['0034_brain_registry_recovery.sql', '778ccdad9de0d069ee14d4fe3a8f3207688fccfa4588d4c3ef1e7cfa3b09aa66'],
 ]);
 
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys,
@@ -369,10 +369,6 @@ export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMig
           && (previous.ordinal !== index + 1 || previous.name !== name || previous.digest !== pinned));
       })) return deny('recovery_033_manifest_mismatch');
       names = recovery033Migrations;
-      // A fully migrated restored DB must be fenced before any denial replay or runtime observation.
-      if (history.rows.length === migrations.length) {
-        await sql.query('UPDATE v2.recovery_gate SET is_open=false WHERE singleton');
-      }
     }
     if (history.rows.length > names.length) return deny('unknown_migration_history');
     for (const [index, name] of names.entries()) {
@@ -391,6 +387,13 @@ export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMig
         }
         await sql.query('INSERT INTO public.v2_migration_history VALUES ($1, $2, $3)', [index + 1, name, script.digest]);
       }
+    }
+    // Only the recovery build asserts a restore boundary. This runs after 0034
+    // exists for both approved inputs (0033 and 0034) and satisfies the gate CHECK atomically.
+    // It also takes a new registry incarnation, so every ticket issued in the snapshot is stale (design §2, §3.2);
+    // a plain flag update would let Recovery.restore keep the snapshot incarnation.
+    if (release === 'recovery/033') {
+      await sql.query('SELECT v2.begin_registry_restore()');
     }
   }));
 }

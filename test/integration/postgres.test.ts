@@ -993,12 +993,38 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await t.test('G4 S6a-2 Brain evidence origins and frozen partitions', suite =>
     brainSnapshotCases(suite, { broker, admin, worker: contexts.worker, foreign: contexts.b, path }));
 
-  await t.test('G4 PR-D D1 Brain provider registry', suite =>
-    brainProviderRegistryCases(suite, {
-      admin, app, mutation: runtimeAdmin, broker, journal,
-      owner: contexts.gogo, companyOwner: contexts.company, wrongActor: contexts.admission,
-      foreignActor: contexts.b, personalOwner: contexts.personal,
-    }));
+  // A-06 journals every registry revoke (Recovery.apply), so D1 runs on its own database and denial journal:
+  // those entries must not move the main suite's journal head.
+  await t.test('G4 PR-D D1 Brain provider registry', async suite => {
+    const name = 'v2_d1_registry';
+    await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
+    const d1 = { admin: pool(name), app: pool(name, 'app', 2), mutation: pool(name, 'runtime_admin', 2),
+      recovery: pool(name, 'recovery') };
+    try {
+      const directory = join(temporary, 'd1-journal');
+      await mkdir(join(directory, 'ledger'), { recursive: true, mode: 0o700 });
+      await mkdir(join(directory, 'witness'), { mode: 0o700 });
+      const d1Journal = new FileDenialJournal(join(directory, 'ledger'), join(directory, 'witness', 'head.json'), randomBytes(32));
+      await d1Journal.initialize();
+      await inspect(d1.admin, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
+        GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+      await migrate(d1.admin);
+      await seedDeployment(d1.admin);
+      await seed(d1.admin);
+      await new Recovery(d1.recovery, d1Journal).restore(() => Promise.resolve());
+      const bound = (context: TenantContext) => issueFixtureContext(context, d1.admin, d1Journal);
+      await brainProviderRegistryCases(suite, {
+        admin: d1.admin, app: d1.app, mutation: d1.mutation, recovery: d1.recovery,
+        broker: fixtureBroker(d1.app, d1Journal), journal: d1Journal,
+        owner: await bound(contexts.gogo), companyOwner: await bound(contexts.company),
+        wrongActor: await bound(contexts.admission), foreignActor: await bound(contexts.b),
+        personalOwner: await bound(contexts.personal),
+      });
+    } finally {
+      await Promise.all(Object.values(d1).map(close));
+      await inspect(host, sql => sql.query(`DROP DATABASE ${name} WITH (FORCE)`));
+    }
+  });
 
   // Build exactly the normal history that the historical deployment had on disk.
   async function applyHistoricalMigrations(db: ConnectionPool, through: typeof migrations[number]) {
@@ -1083,8 +1109,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const after = await withConnection(db, sql => sql.query(
         'SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal'));
       assert.equal(after.rows.length, migrations.length);
+      const registryRecovery = await readFile(new URL('../../migrations/0034_brain_registry_recovery.sql', import.meta.url), 'utf8');
       assert.deepEqual(after.rows.at(-1), {
-        ordinal: migrations.length, name: '0033_brain_provider_bindings.sql', digest: sha256(migration),
+        ordinal: migrations.length, name: '0034_brain_registry_recovery.sql', digest: sha256(registryRecovery),
       });
       assert.equal((await withConnection(db, sql => sql.query('SELECT count(*)::integer AS count FROM v2.brains'))).rows[0]?.count, 4);
       assert.equal(await brainRegistrySchemaDigest(db), await brainRegistrySchemaDigest(admin));
@@ -1170,7 +1197,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
   // A-06 runs on its own databases and denial journals: snapshot copies must not move the main suite's journal head.
   await t.test('A-06 Brain registry revoke survives restore', suite => brainRegistryRecoveryCases(suite,
-    { host, pool, close, seed, owner: contexts.gogo, companyOwner: contexts.company, peer: contexts.admission }));
+    { host, pool, close, seed, applyHistoricalMigrations, owner: contexts.gogo, companyOwner: contexts.company,
+      peer: contexts.admission }));
 
   await t.test('F-04 SQL approval grants are bound to the full Goal, plan and task path', async () => {
     const taskId = plan.tasks[0]!.path.taskId;

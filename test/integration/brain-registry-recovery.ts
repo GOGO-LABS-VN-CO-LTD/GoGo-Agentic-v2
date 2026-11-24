@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
@@ -10,6 +10,7 @@ import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import { FileDenialJournal, Recovery } from '../../src/persistence/journal.ts';
+import type { DenialJournal } from '../../src/persistence/journal.ts';
 import { PolicyDenied, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { bindTenantSettings, migrate, migrations, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
@@ -30,6 +31,8 @@ export type BrainRegistryRecoveryDb = {
   pool(db: string, user?: 'app' | 'runtime_admin' | 'recovery', max?: number): ConnectionPool;
   close(pool: ConnectionPool): Promise<void>;
   seed(admin: ConnectionPool): Promise<void>;
+  // Builds exactly the historical normal ledger through `through` (postgres.test.ts helper).
+  applyHistoricalMigrations(db: ConnectionPool, through: typeof migrations[number]): Promise<void>;
   // Unresolved authenticated contexts; this suite binds them in its own database.
   owner: TenantContext;
   companyOwner: TenantContext;
@@ -204,12 +207,14 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
     return connect(name);
   }
   let journals = 0;
+  const journalDirectories = new Map<Journal, string>();
   async function journal(): Promise<Journal> {
     const directory = join(temporary, `journal-${++journals}`);
     await mkdir(join(directory, 'ledger'), { recursive: true, mode: 0o700 });
     await mkdir(join(directory, 'witness'), { mode: 0o700 });
     const file = new FileDenialJournal(join(directory, 'ledger'), join(directory, 'witness', 'head.json'), randomBytes(32));
     await file.initialize();
+    journalDirectories.set(file, directory);
     return file;
   }
   const admin = (conn: Conn, query: string, parameters: unknown[] = []) =>
@@ -410,7 +415,7 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
 
   // ---- Revoke writers: base = 0033 SQL entry points (no journal); candidate = journal-backed writer. ----
   const AdminClass = candidateBuild ? await candidateAdminClass() : undefined;
-  const registryAdmin = (Class: RegistryAdminClass, conn: Conn, authority: Journal) => new Class(
+  const registryAdmin = (Class: RegistryAdminClass, conn: Conn, authority: DenialJournal) => new Class(
     new PrincipalBroker(conn.app, authority, fixtureDeployment, () => Promise.reject(new Error('fixture context already verified'))),
     new Recovery(conn.recovery, authority));
   async function revokeRoute(conn: Conn, authority: Journal) {
@@ -541,5 +546,246 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
       restoredState: afterRevoke },
     'A-06: principal A stays revoked (marker e+1, pending native revoke, one event); B works with a new ticket; '
       + 'B snapshot ticket dies with the incarnation');
+  });
+
+  // ---- Candidate-only: crash points, barrier, witness custody, double recovery and the recovery ledger. ----
+  const candidateOnly = { skip: candidateBuild ? false : `base 4854514 has no ${A06_MIGRATION}; journal crash/ledger cases are NOT RUN at base` };
+  const routeInput = (key: string) => ({ ...binding, scope: gogo, expectedStatus: 'active' as const, idempotencyKey: key,
+    eventId: uuid(), correlationId: key, reason: 'grant_revoked' });
+  // Route read plus a fresh issue: the minimum that shows whether runtime paths are open.
+  async function probe(conn: Conn, authority: Journal, label: string) {
+    const notes: string[] = [];
+    const result = {
+      route: await read(conn, authority, owner, routeQuery, notes, 'route read'),
+      issueFresh: await attempt(() => issue(conn, authority, ticketFor(owner, `${label}-fresh`)), notes, 'issue'),
+    };
+    t.diagnostic(`A-06 ${conn.name} ${label}: ${JSON.stringify(result)}${notes.length ? ' | ' + notes.join('; ') : ''}`);
+    return result;
+  }
+  const fenced = { route: 'none', issueFresh: 'denied' };
+  const usable = { route: [{ generation: '1', status: 'active' }], issueFresh: 'ok' };
+  async function gateRow(conn: Conn) {
+    return (await admin(conn, `SELECT is_open, restore_required, watermark::int AS watermark,
+      registry_incarnation::int AS incarnation, pending->>'kind' AS pending FROM v2.recovery_gate WHERE singleton`)).rows[0];
+  }
+  async function routeEvents(conn: Conn) {
+    return (await admin(conn, `SELECT count(*)::int AS count FROM v2.brain_provider_events WHERE event_type='route_revoked'`)).rows[0]?.count;
+  }
+
+  await t.test('A-06 crash after pending / after journal+witness: retry finishes once, gate stays fenced meanwhile', candidateOnly, async () => {
+    await releaseStale();
+    const Class = AdminClass ?? assert.fail('candidate writer required');
+    for (const point of ['before-journal', 'after-witness'] as const) {
+      const authority = await journal();
+      const conn = await copy(`v2_a06_crash_${point.replace('-', '_')}`, snapshot);
+      const input = routeInput(`a06-crash-${point}`);
+      const crashing: DenialJournal = { head: () => authority.head(), read: () => authority.read(),
+        append: async (denial, expected) => {
+          if (point === 'after-witness') await authority.append(denial, expected);
+          throw new Error(`a06_crash_${point}`);
+        } };
+      await assert.rejects(registryAdmin(Class, conn, crashing).revokeRoute(owner, input), new RegExp(`a06_crash_${point}`));
+      const incarnation = (await gateRow(conn))?.incarnation;
+      assert.deepEqual(await gateRow(conn), { is_open: false, restore_required: false, watermark: 0, incarnation,
+        pending: 'revoke_brain_route_generation' }, `${point}: pending stays closed`);
+      assert.deepEqual(await probe(conn, authority, `${point}-pending`), fenced);
+      assert.equal((await authority.head()).sequence, point === 'after-witness' ? 1 : 0);
+      await registryAdmin(Class, conn, authority).revokeRoute(owner, input);
+      await registryAdmin(Class, conn, authority).revokeRoute(owner, input);
+      assert.equal((await authority.head()).sequence, 1, `${point}: exactly one journal entry`);
+      assert.equal(await routeEvents(conn), 1, `${point}: exactly one audit event`);
+      assert.deepEqual(await gateRow(conn), { is_open: true, restore_required: false, watermark: 1, incarnation, pending: null },
+        `${point}: a live revoke does not change the incarnation`);
+      assert.deepEqual((await registryState(conn)).routes, [{ generation: '1', status: 'revoked' }]);
+      await disconnect(conn);
+    }
+  });
+
+  await t.test('A-06 barrier: a revoke waits for an in-flight issue at the gate, then the issued ticket is dead', candidateOnly, async () => {
+    await releaseStale();
+    const Class = AdminClass ?? assert.fail('candidate writer required');
+    const authority = await journal();
+    const conn = await copy('v2_a06_barrier', snapshot);
+    const ticket = ticketFor(owner, 'barrier-ticket');
+    const holder = await conn.mutation.connect();
+    let revoking: Promise<unknown> | undefined;
+    try {
+      await holder.query('BEGIN');
+      const head = await authority.head();
+      assert.deepEqual((await holder.query('SELECT v2.lock_open_gate($1,$2) AS ready', [String(head.sequence), head.hash])).rows,
+        [{ ready: true }]);
+      await holder.query('SET LOCAL ROLE v2_registry_credential_writer');
+      await bindTenantSettings(holder, owner, accessControl, head, deployment);
+      await holder.query('SELECT v2.issue_brain_ticket($1,$2)', [ticket, issueCommand('barrier-issue')]);
+      revoking = registryAdmin(Class, conn, authority).revokeRoute(owner, routeInput('a06-barrier'));
+      revoking.catch(() => undefined);
+      for (let attempt = 0; ; attempt++) {
+        const waiting = await admin(conn, `SELECT 1 FROM pg_stat_activity WHERE datname=$1 AND wait_event_type='Lock'
+          AND query LIKE '%recovery_gate gate WHERE singleton FOR UPDATE%'`, [conn.name]);
+        if (waiting.rowCount) break;
+        if (attempt > 300) assert.fail('revoke did not wait at the gate');
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.equal((await authority.head()).sequence, 0, 'nothing journaled while the issue holds the gate');
+      await holder.query('COMMIT');
+    } finally {
+      await holder.query('ROLLBACK').catch(() => undefined);
+      holder.release();
+    }
+    await revoking;
+    assert.deepEqual(await attempt(() => consume(conn, authority, ticket, 'barrier'), [], 'consume'), 'denied');
+    assert.deepEqual((await registryState(conn)).credentials.map(row => row.status), ['revocation_pending', 'revocation_pending']);
+    await disconnect(conn);
+  });
+
+  await t.test('A-06 restore: equal heads before reconcile, failed callback, crash after projection, lost witness, second recovery', candidateOnly, async () => {
+    await releaseStale();
+    const Class = AdminClass ?? assert.fail('candidate writer required');
+    // Equal heads but unreconciled: the recovery build alone fences everything, even with nothing to replay.
+    const empty = await journal();
+    const quiet = await copy('v2_a06_equal_heads', snapshot);
+    assert.deepEqual(await probe(quiet, empty, 'equal-heads-before-build'), usable);
+    await migrateRelease(quiet.admin, undefined, 'recovery/033');
+    assert.deepEqual(await probe(quiet, empty, 'equal-heads-unreconciled'), fenced);
+    await assert.rejects(new Recovery(quiet.recovery, empty).restore(() => Promise.reject(new Error('a06_callback_failed'))),
+      /a06_callback_failed/);
+    assert.deepEqual(await probe(quiet, empty, 'callback-failed'), fenced);
+    assert.equal((await gateRow(quiet))?.is_open, false);
+    await new Recovery(quiet.recovery, empty).restore(() => Promise.resolve());
+    assert.deepEqual(await probe(quiet, empty, 'equal-heads-reconciled'), usable);
+    await disconnect(quiet);
+
+    // A journaled route revoke, then a restored copy whose replay is interrupted after the projection commit.
+    const authority = await journal();
+    const live = await copy('v2_a06_restore_live', snapshot);
+    await registryAdmin(Class, live, authority).revokeRoute(owner, routeInput('a06-restore-crash'));
+    const liveState = await registryState(live);
+    await disconnect(live);
+    const restored = await copy('v2_a06_restore_crash', snapshot);
+    await migrateRelease(restored.admin, undefined, 'recovery/033');
+    const incarnation = (await gateRow(restored))?.incarnation;
+    await assert.rejects(new Recovery(restored.recovery, authority).restore(() => assert.fail('reconciled after crash'), sequence => {
+      assert.equal(sequence, 1);
+      throw new Error('a06_crash_after_projection');
+    }), /a06_crash_after_projection/);
+    assert.deepEqual(await probe(restored, authority, 'after-projection-crash'), fenced);
+    // Lost witness: the journal cannot prove its head, so restore fails and the target stays fenced.
+    const witness = join(journalDirectories.get(authority) ?? assert.fail('journal directory'), 'witness', 'head.json');
+    await rename(witness, witness + '.away');
+    try {
+      await assert.rejects(new Recovery(restored.recovery, authority).restore(() => assert.fail('reconciled without witness')), /ENOENT/);
+    } finally {
+      await rename(witness + '.away', witness);
+    }
+    // A witness signed with another key is rejected the same way.
+    const forged = new FileDenialJournal(join(journalDirectories.get(authority)!, 'ledger'), witness, randomBytes(32));
+    await assert.rejects(new Recovery(restored.recovery, forged).restore(() => assert.fail('reconciled with forged witness')),
+      /journal_integrity_error/);
+    assert.deepEqual(await probe(restored, authority, 'witness-rejected'), fenced);
+    await new Recovery(restored.recovery, authority).restore(() => Promise.resolve());
+    assert.deepEqual(await registryState(restored), liveState, 'resumed replay matches the primary exactly once');
+    assert.deepEqual(await probe(restored, authority, 'resumed'), fenced);
+    // A second recovery on the same target is safe: same state, one event, a newer incarnation.
+    await migrateRelease(restored.admin, undefined, 'recovery/033');
+    await new Recovery(restored.recovery, authority).restore(() => Promise.resolve());
+    assert.deepEqual(await registryState(restored), liveState);
+    assert.equal(await routeEvents(restored), 1);
+    assert.ok(Number((await gateRow(restored))?.incarnation) > Number(incarnation), 'second recovery takes a new incarnation');
+    await disconnect(restored);
+  });
+
+  await t.test('A-06 requester and target stay distinct: the owner revokes the peer credential across restore', candidateOnly, async () => {
+    await releaseStale();
+    const Class = AdminClass ?? assert.fail('candidate writer required');
+    const authority = await journal();
+    const live = await copy('v2_a06_peer_live', snapshot);
+    await registryAdmin(Class, live, authority).revokeCredential(owner, { ...binding, scope: gogo,
+      principalId: peerSubject.principalId, actorId: peerSubject.actorId, expectedEpoch: 0,
+      grant: { grantId: peerGrant.grantId, revision: peerGrant.revision, revokeEpoch: peerGrant.revokeEpoch },
+      idempotencyKey: 'a06-peer-revoke', eventId: uuid(), correlationId: 'a06-peer-revoke', reason: 'grant_revoked' });
+    const liveState = await registryState(live);
+    const expectedCredentials = [
+      { principal_id: peerSubject.principalId, credential_epoch: '0', status: 'revocation_pending' },
+      { principal_id: peerSubject.principalId, credential_epoch: '1', status: 'revoked' },
+      { principal_id: owner.principal.subject.principalId, credential_epoch: '0', status: 'active' }];
+    assert.deepEqual(liveState.credentials, expectedCredentials);
+    assert.deepEqual(liveState.revokeEvents.map(row => row.principal_id), [peerSubject.principalId]);
+    await disconnect(live);
+    const restored = await copy('v2_a06_peer_restore', snapshot);
+    await restore(restored, authority, 'peer');
+    assert.deepEqual(await registryState(restored), liveState, 'replay revokes the target principal, never the requester');
+    assert.deepEqual(await probe(restored, authority, 'owner-after-peer-revoke'), usable);
+    await disconnect(restored);
+  });
+
+  await t.test('A-06 a journal head that moves during reconcile keeps the target fenced', candidateOnly, async () => {
+    await releaseStale();
+    const Class = AdminClass ?? assert.fail('candidate writer required');
+    const authority = await journal();
+    const live = await copy('v2_a06_moving_live', snapshot);
+    await registryAdmin(Class, live, authority).revokeRoute(owner, routeInput('a06-moving'));
+    await disconnect(live);
+    const restored = await copy('v2_a06_moving_restore', snapshot);
+    await migrateRelease(restored.admin, undefined, 'recovery/033');
+    // Another custody writer appends after replay but before reopen; the independent head read must refuse to open.
+    await assert.rejects(new Recovery(restored.recovery, authority).restore(async head => {
+      assert.equal(head.sequence, 1);
+      await authority.append({ kind: 'revoke_grant', scope: organization, targetId: 'a06-unrelated-grant', commandId: 'a06-late-entry' });
+    }), /recovery_watermark_mismatch/);
+    assert.deepEqual(await gateRow(restored).then(row => [row?.is_open, row?.restore_required]), [false, true]);
+    assert.deepEqual(await probe(restored, authority, 'moved-head'), fenced);
+    await new Recovery(restored.recovery, authority).restore(head => Promise.resolve(assert.equal(head.sequence, 2)));
+    assert.deepEqual(await gateRow(restored).then(row => [row?.is_open, row?.watermark]), [true, 2]);
+    await disconnect(restored);
+  });
+
+  await t.test('A-06 recovery/033 ledger on real PostgreSQL: 0033 upgrade, rerun, concurrent run, 0032 and fresh 0034', candidateOnly, async () => {
+    await releaseStale();
+    const history = (pool: ConnectionPool) => withConnection(pool, async sql =>
+      (await sql.query('SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal')).rows);
+    async function ledgerDb(name: string, through: typeof migrations[number] | 'fresh') {
+      await host(`CREATE DATABASE ${name}`);
+      created.push(name);
+      const pool = db.pool(name);
+      open.push(pool);
+      await withConnection(pool, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
+        GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+      if (through === 'fresh') await migrate(pool);
+      else await db.applyHistoricalMigrations(pool, through);
+      return pool;
+    }
+    const gate = async (pool: ConnectionPool) => (await withConnection(pool, sql => sql.query(
+      'SELECT is_open, restore_required FROM v2.recovery_gate WHERE singleton'))).rows[0];
+    const fenceAfterBuild = { is_open: false, restore_required: true };
+    // A 0033 deployment: the build appends exactly 0034 and fences the target in the same transaction.
+    const upgraded = await ledgerDb('v2_a06_ledger_0033', '0033_brain_provider_bindings.sql');
+    assert.equal((await history(upgraded)).length, 31);
+    await migrateRelease(upgraded, undefined, 'recovery/033');
+    const after = await history(upgraded);
+    assert.deepEqual([after.length, after.at(-1)?.name], [32, A06_MIGRATION]);
+    assert.deepEqual(await gate(upgraded), fenceAfterBuild);
+    await migrateRelease(upgraded, undefined, 'recovery/033');
+    assert.deepEqual(await history(upgraded), after, 'rerun is a no-op on the ledger');
+    // Two concurrent builds on another 0033 target serialize to one appended row.
+    const raced = await ledgerDb('v2_a06_ledger_race', '0033_brain_provider_bindings.sql');
+    const settled = await Promise.allSettled([migrateRelease(raced, undefined, 'recovery/033'),
+      migrateRelease(raced, undefined, 'recovery/033')]);
+    assert.ok(settled.some(result => result.status === 'fulfilled'), JSON.stringify(settled));
+    assert.deepEqual(await history(raced), after);
+    assert.deepEqual(await gate(raced), fenceAfterBuild);
+    // 0032 is outside the manifest: refused before any write.
+    const old = await ledgerDb('v2_a06_ledger_0032', '0032_brain_snapshots.sql');
+    const before = await history(old);
+    await assert.rejects(migrateRelease(old, undefined, 'recovery/033'), /recovery_033_unapproved_prefix/);
+    assert.deepEqual(await history(old), before);
+    // A fresh normal build through 0034 is accepted by the recovery build too and fenced.
+    const fresh = await ledgerDb('v2_a06_ledger_fresh', 'fresh');
+    await migrateRelease(fresh, undefined, 'recovery/033');
+    assert.deepEqual(await history(fresh), after);
+    assert.deepEqual(await gate(fresh), fenceAfterBuild);
+    for (const pool of [upgraded, raced, old, fresh]) {
+      open.splice(open.indexOf(pool), 1);
+      await db.close(pool);
+    }
   });
 }

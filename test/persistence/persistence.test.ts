@@ -104,7 +104,8 @@ void test('A-06 recovery/033 accepts only the pinned 0033/0034 ledgers before wr
         if (statement.startsWith('INSERT INTO public.v2_migration_history')) {
           const [ordinal, name, digest] = parameters as [number, string, string];
           history.push({ ordinal, name, digest });
-        } else if (!/^(BEGIN|COMMIT|ROLLBACK|SET LOCAL ROLE|SELECT |CREATE TABLE IF NOT EXISTS)/.test(statement)) {
+        } else if (statement.startsWith('SELECT v2.begin_registry_restore()')
+          || !/^(BEGIN|COMMIT|ROLLBACK|SET LOCAL ROLE|SELECT |CREATE TABLE IF NOT EXISTS)/.test(statement)) {
           writes.push(statement);
         }
         return Promise.resolve({ rows: [], rowCount: null });
@@ -114,9 +115,10 @@ void test('A-06 recovery/033 accepts only the pinned 0033/0034 ledgers before wr
       await migrate(pool, undefined, 'recovery/033');
       assert.equal(history.length, migrations.length);
       assert.equal(history.at(-1)?.name, '0034_brain_registry_recovery.sql');
-      assert.equal(writes.length, 1);
-      assert.match(writes[0]!, initial.length === migrations.length ? /^UPDATE v2\.recovery_gate/
-        : /^-- A-06:/);
+      assert.equal(writes.length, initial.length === migrations.length ? 1 : 2);
+      if (initial.length !== migrations.length) assert.match(writes[0]!, /^-- A-06:/);
+      // The restore boundary also takes a new registry incarnation (stale snapshot tickets).
+      assert.match(writes.at(-1)!, /^SELECT v2\.begin_registry_restore\(\)$/);
     } else {
       await assert.rejects(migrate(pool, undefined, 'recovery/033'),
         label === '0027' ? /unknown_migration_history/ :
@@ -377,6 +379,9 @@ void test('F-03 retrying a pending denial cannot reopen an unreconciled restore'
   const denials: Record<string, unknown>[] = [];
   const connection: Connection = {
     query(sql, parameters = []) {
+      if (sql.includes('begin_registry_restore') || sql.includes('complete_registry_restore')) {
+        return Promise.reject(new Error('0034_function_called_on_recovery_014_schema'));
+      }
       if (sql.startsWith('SELECT watermark')) return Promise.resolve({ rows: [{ ...state }], rowCount: 1 });
       if (sql.startsWith('SELECT sequence')) return Promise.resolve({ rows: denials, rowCount: denials.length });
       if (sql.startsWith('INSERT INTO v2.denials')) {

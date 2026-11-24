@@ -21,8 +21,10 @@ export const declaredWorkflows = Object.freeze({
   'br20-cancel': 'br20CancelWorkflow',
 });
 
+// `resetNamespace` is a disposable fixture of its own: the reset source run lives there so the
+// workflow-reset probe never adds runs to the positive namespace (review F-05).
 export async function br20Worker(
-  namespace: string, address: string, tls: ReturnType<typeof br20TLS>['suite'],
+  namespace: string, resetNamespace: string, address: string, tls: ReturnType<typeof br20TLS>['suite'],
   control: Connection, query: Connection, diagnostic: (evidence: object) => void,
 ) {
   const { MetricsBuffer, NativeConnection, Runtime, Worker } = await import('@temporalio/worker');
@@ -94,21 +96,22 @@ export async function br20Worker(
       finally { clearInterval(heartbeats); }
     },
   };
-  const client = new Client({ connection: control, namespace });
+  const clientFor = (ns: string) => new Client({ connection: control, namespace: ns });
   const suite = new Client({ connection: query, namespace });
   const boundDeadline = <T>(use: () => Promise<T>) => control.withDeadline(Date.now() + 20_000, use);
-  async function start(workflowId: keyof typeof declaredWorkflows, timeout: '3 minutes' | '45 seconds') {
+  async function start(workflowId: keyof typeof declaredWorkflows, timeout: '3 minutes' | '45 seconds', ns = namespace) {
     const requestId = randomUUID();
     const workflowType = declaredWorkflows[workflowId];
     const sentAt = new Date().toISOString();
     const { runId, started } = await boundDeadline(() => control.workflowService.startWorkflowExecution({
-      namespace, workflowId, requestId, workflowType: { name: workflowType },
+      namespace: ns, workflowId, requestId, workflowType: { name: workflowType },
       taskQueue: { name: taskQueue }, workflowExecutionTimeout: msToTs(timeout),
     }));
     assert.ok(runId && started);
-    diagnostic({ phase: 'control-start', namespace, workflowId, workflowType, taskQueue, requestId, runId, sentAt,
-      ackAt: new Date().toISOString(), rpc: workflowRPC('StartWorkflowExecution').descriptor });
-    return { handle: client.workflow.getHandle(workflowId, runId), runId };
+    // `temporalRunId`, never `runId`: the admission binding owns that key (review F-01).
+    diagnostic({ phase: 'control-start', namespace: ns, workflowId, workflowType, taskQueue, requestId, temporalRunId: runId,
+      sentAt, ackAt: new Date().toISOString(), rpc: workflowRPC('StartWorkflowExecution').descriptor });
+    return { handle: clientFor(ns).workflow.getHandle(workflowId, runId), runId };
   }
 
   async function observe<T>(description: string, read: () => Promise<T | undefined>) {
@@ -121,9 +124,9 @@ export async function br20Worker(
     return assert.fail('Missing Worker evidence: ' + description);
   }
 
-  async function run<T>(use: () => Promise<T>, phase: string, expected: string[] = []) {
+  async function run<T>(use: () => Promise<T>, phase: string, expected: string[] = [], ns = namespace) {
     const worker = await Worker.create({
-      connection: native, namespace, taskQueue, activities, ...fastProcessHandoff,
+      connection: native, namespace: ns, taskQueue, activities, ...fastProcessHandoff,
       workflowsPath: fileURLToPath(new URL('./fixtures/br20-workflow.ts', import.meta.url)),
       maxCachedWorkflows: 0, maxEagerActivityReservationsPerWorkflowTask: 0,
       // Cancellation reaches an Activity only through a heartbeat response; the default throttle is
@@ -185,20 +188,15 @@ export async function br20Worker(
       assert.equal(await boundDeadline(() => handle.result()), 'br20-completed');
     }, 'replay-query-complete', ['PollWorkflowTaskQueue', 'RespondQueryTaskCompleted', 'RespondWorkflowTaskCompleted']);
 
-    const { execution: resetExecution, resetPoint } = await run(async () => {
-      const { handle: reset, runId: resetRunId } = await start('br20-reset-source', '3 minutes');
-      assert.equal(await boundDeadline(() => reset.result()), 'reset-source');
-      const resetHistory = await boundDeadline(() => reset.fetchHistory());
-      const resetPoint = resetHistory.events?.find(event => event.workflowTaskCompletedEventAttributes)?.eventId;
-      assert.ok(resetPoint && Number(resetPoint.toString()) > 0);
-
+    await run(async () => {
       const { handle: failed, runId: failedRunId } = await start('br20-fail-task', '45 seconds');
       const failedTask = await observe('Workflow Task failure', async () =>
         (await boundDeadline(() => failed.fetchHistory())).events?.find(event => event.workflowTaskFailedEventAttributes));
       assert.ok(failedTask?.eventId);
       assert.equal(failedTask.workflowTaskFailedEventAttributes?.failure?.message, 'br20-fixture-workflow-task-failure');
-      await boundDeadline(() => failed.terminate('fixture already recorded Workflow Task failure'));
-      diagnostic({ phase: 'workflow-task-failed', workflowId: failed.workflowId, runId: failedRunId,
+      // No terminate (review F-04): §2 gives control only the locked signal/cancel steps. The run ends by
+      // its declared 45 s execution timeout, or with the disposable fixture.
+      diagnostic({ phase: 'workflow-task-failed', workflowId: failed.workflowId, temporalRunId: failedRunId,
         eventId: failedTask.eventId.toString(), eventType: failedTask.eventType });
 
       const { handle: canceled, runId: canceledRunId } = await start('br20-cancel', '45 seconds');
@@ -207,10 +205,18 @@ export async function br20Worker(
       assert.equal(await boundDeadline(() => canceled.result()), 'br20-canceled');
       const cancelEvent = (await boundDeadline(() => canceled.fetchHistory())).events?.find(event => event.activityTaskCanceledEventAttributes);
       assert.ok(cancelEvent?.eventId);
-      diagnostic({ phase: 'activity-task-canceled', workflowId: canceled.workflowId, runId: canceledRunId,
+      diagnostic({ phase: 'activity-task-canceled', workflowId: canceled.workflowId, temporalRunId: canceledRunId,
         eventId: cancelEvent.eventId.toString(), eventType: cancelEvent.eventType });
-      return { execution: { workflowId: reset.workflowId, runId: resetRunId }, resetPoint };
     }, 'terminal-task-reports', ['RespondWorkflowTaskFailed', 'RespondActivityTaskCanceled']);
+
+    const reset = await run(async () => {
+      const { handle: source, runId: sourceRunId } = await start('br20-reset-source', '3 minutes', resetNamespace);
+      assert.equal(await boundDeadline(() => source.result()), 'reset-source');
+      const sourceHistory = await boundDeadline(() => source.fetchHistory());
+      const resetPoint = sourceHistory.events?.find(event => event.workflowTaskCompletedEventAttributes)?.eventId;
+      assert.ok(resetPoint && Number(resetPoint.toString()) > 0);
+      return { execution: { workflowId: source.workflowId, runId: sourceRunId }, resetPoint };
+    }, 'reset-source', ['PollWorkflowTaskQueue', 'RespondWorkflowTaskCompleted'], resetNamespace);
 
     assert.ok(heartbeat.lastHeartbeatTime);
     const history = await boundDeadline(() => handle.fetchHistory());
@@ -225,12 +231,12 @@ export async function br20Worker(
     assert.equal(completed?.activityTaskCompletedEventAttributes?.startedEventId?.toString(), started?.eventId?.toString());
     assert.ok(terminal?.workflowExecutionCompletedEventAttributes);
     diagnostic({
-      namespace, ...execution, taskQueue, attempts, resetRunId: resetExecution.runId,
+      phase: 'positive-worker', namespace, workflowId: execution.workflowId, temporalRunId: execution.runId, taskQueue, attempts,
       heartbeat: { attempt: heartbeat.attempt, activityId: heartbeat.activityId, time: heartbeat.lastHeartbeatTime },
       events: history.events?.map(event => ({ id: event.eventId?.toString(), type: event.eventType })),
       result: 'br20-completed',
     });
-    return { execution: resetExecution, resetPoint };
+    return { positive: execution, reset };
   } finally {
     await native.close();
   }

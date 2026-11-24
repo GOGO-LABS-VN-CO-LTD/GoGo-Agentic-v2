@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
-import { InterceptingCall, status } from '@grpc/grpc-js';
+import { InterceptingCall, Server, ServerCredentials, status } from '@grpc/grpc-js';
 import { Connection } from '@temporalio/client';
 import { msToTs } from '@temporalio/common/time';
 import proto from '@temporalio/proto';
@@ -14,7 +15,8 @@ import { PERSISTENCE_DB, TEMPORAL_SCHEMA_IMAGE, TEMPORAL_SERVER_IMAGE, VISIBILIT
 import { PGVECTOR_IMAGE } from './pg-fixture.ts';
 import { parse } from 'yaml';
 import { serverConfig, withTopology } from './temporal-topology.ts';
-import { deniedRPCs, suiteRPCs, workflowDescriptor, workflowRPC } from './br20-rpc.ts';
+import { deniedRPCs, suiteRPCs, tlsHandshake, workflowDescriptor, workflowRPC } from './br20-rpc.ts';
+import { assertCoverage, bindEvidence, principalOf } from './br20-receipt.ts';
 import type { DeniedAction } from './br20-rpc.ts';
 import { br20TLS } from './br20-tls.ts';
 import { br20Worker, declaredWorkflows, taskQueue } from './br20-worker.ts';
@@ -24,6 +26,17 @@ const requirePackage = createRequire(import.meta.url);
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const missing = { code: status.NOT_FOUND } as const;
 const verdictScript = fileURLToPath(new URL('./br20-verdict.py', import.meta.url));
+const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
+// The files whose code produces or judges BR-20 receipts (review F-07).
+function observerSources() {
+  return [
+    'test/integration/br20-stock.test.ts', 'test/integration/br20-rpc.ts', 'test/integration/br20-receipt.ts',
+    'test/integration/br20-worker.ts', 'test/integration/br20-tls.ts', 'test/integration/br20-verdict.py',
+    'test/integration/fixtures/br20-workflow.ts', 'test/integration/temporal-topology.ts',
+    'deploy/cognee/a3s5_rows.py', 'deploy/cognee/a3_binding.py', 'deploy/cognee/cops.py',
+    'deploy/cognee/registry_bootstrap.py', 'deploy/cognee/temporal_scan.py',
+  ].map(file => repoRoot + file);
+}
 const stockImage = 'temporalio/server:1.32.2@sha256:7bf69188a6232fea14869b9cef3d94aa82a1601d99517f7e86c71f22da4e0670';
 
 const W = '/temporal.api.workflowservice.v1.WorkflowService/';
@@ -69,31 +82,150 @@ void test('BR-20 oracle pins distinct unary Workflow, Operator and Admin descrip
   assert.equal(workflowDescriptor('ShutdownWorker')?.path, W + 'ShutdownWorker');
 });
 
-void test('BR-20 stock verdict FAILs privileged for each allowed action and refuses a malformed receipt', () => {
-  const actions = Object.keys(deniedRPCs);
-  const base = {
-    actions, expected: 'PermissionDenied', grpcStatus: status.OK, before: { state: 'before' }, after: { state: 'after' },
-    runId: 'brain-real-1-1', attempt: 1, candidateSha: 'a'.repeat(40), topologyDigest: 'b'.repeat(64),
-  };
-  const verdict = (receipt: object) => execFileSync('python3', ['-B', verdictScript], {
-    encoding: 'utf8', input: JSON.stringify(receipt), stdio: ['pipe', 'pipe', 'pipe'],
+const FP = 'AA:'.repeat(31) + 'AA';
+const suitePrincipal = { uri: 'urn:gogo:br20:suite', fingerprint: FP };
+const offlineBinding = {
+  fixture: 'f', runId: 'brain-real-1-1', attempt: 1, candidateSha: 'a'.repeat(40), controlSha: 'a'.repeat(40),
+  observerDigest: 'c'.repeat(64), topologyDigest: 'b'.repeat(64), suitePrincipalOrdinal: 1, suiteLeafFingerprint: FP,
+};
+const ex = (runId: string) => ({ workflowId: 'wf', runId });
+const hist = { count: 3 };
+// One receipt per (action, full method), shaped like the stock probe emits, with action-specific readback.
+const validReadbacks: Record<string, { action: DeniedAction; index: number; namespace?: string; before: object; after: object }> = {
+  register: { action: 'namespace-register', index: 0, before: { namespaceId: null }, after: { namespaceId: 'n1' } },
+  update: { action: 'namespace-update', index: 0, before: { namespaceId: 'n1', description: '' },
+    after: { namespaceId: 'n1', description: 'br20-suite-update' } },
+  deleteNs: { action: 'namespace-delete', index: 0, before: { namespaceId: 'n1', present: true },
+    after: { namespaceId: 'n1', present: false, ack: 'n-deleted', readStatus: 5 } },
+  deleteWf: { action: 'workflow-delete', index: 0, before: { namespaceId: 'n1', execution: ex('r1'), history: hist, pages: 2, storedNodes: null },
+    after: { namespaceId: 'n1', execution: ex('r1'), historyCount: 0, storedNodes: null, readStatus: 5 } },
+  deleteHistory: { action: 'history-delete', index: 0, before: { namespaceId: 'n1', execution: ex('r1'), history: hist, pages: 2, storedNodes: 4 },
+    after: { namespaceId: 'n1', execution: ex('r1'), historyCount: 0, storedNodes: 0, readStatus: 5 } },
+  reset: { action: 'workflow-reset', index: 0, before: { namespaceId: 'n1', execution: ex('r1'), history: hist, resetEventId: '4' },
+    after: { namespaceId: 'n1', execution: ex('r2'), baseRunId: 'r1', history: hist, pages: 2 } },
+  addAttribute: { action: 'operator-search-attributes', index: 0, before: { namespaceId: 'n1', attribute: 'A', type: null },
+    after: { namespaceId: 'n1', attribute: 'A', type: 2 } },
+  removeAttribute: { action: 'operator-search-attributes', index: 1, before: { namespaceId: 'n1', attribute: 'A', type: 2 },
+    after: { namespaceId: 'n1', attribute: 'A', type: null } },
+  undeclared: { action: 'start-undeclared-workflow', index: 0, before: { namespaceId: 'n1', workflowId: 'br20-undeclared', historyCount: 0 },
+    after: { namespaceId: 'n1', execution: { workflowId: 'br20-undeclared', runId: 'r3' }, taskQueue, history: hist, pages: 1 } },
+};
+function offlineReceipt(row: (typeof validReadbacks)[string], change: object = {}) {
+  const rpc = deniedRPCs[row.action][row.index];
+  assert.ok(rpc);
+  return bindEvidence(offlineBinding, {
+    manifest: { namespace: 'ns', taskQueue, workflows: declaredWorkflows }, namespace: 'ns', action: row.action,
+    rpc: rpc.descriptor, principal: suitePrincipal, expected: 'PermissionDenied', actual: 'allowed', grpcStatus: status.OK,
+    before: row.before, after: row.after, ...change,
   });
-  for (const action of actions) {
-    assert.deepEqual(JSON.parse(verdict({ ...base, action })),
-      { verdict: 'fail', code: 'br20_suite_temporal_api_privileged', runId: base.runId, attempt: 1,
-        candidateSha: base.candidateSha,
-        environment: { kind: 'rehearsal', host: 'ci-temporal-fixture', topologyDigest: base.topologyDigest } });
+}
+const verdict = (receipt: object) => execFileSync('python3', ['-B', verdictScript], {
+  encoding: 'utf8', input: JSON.stringify(receipt), stdio: ['pipe', 'pipe', 'pipe'],
+});
+const refused = (error: { status?: unknown }) => error.status === 1;
+
+void test('BR-20 stock verdict FAILs privileged for each allowed full method with its own readback', () => {
+  for (const row of Object.values(validReadbacks)) {
+    assert.deepEqual(JSON.parse(verdict(offlineReceipt(row))),
+      { verdict: 'fail', code: 'br20_suite_temporal_api_privileged', runId: offlineBinding.runId, attempt: 1,
+        candidateSha: offlineBinding.candidateSha,
+        environment: { kind: 'rehearsal', host: 'ci-temporal-fixture', topologyDigest: offlineBinding.topologyDigest } });
   }
-  const action = 'namespace-register';
-  for (const [mutant, receipt] of Object.entries({
-    'expected not PermissionDenied': { ...base, action, expected: 'allowed' },
-    'denied status, not an ACK': { ...base, action, grpcStatus: status.PERMISSION_DENIED },
-    'no state change': { ...base, action, after: base.before },
-    'action missing from the set': { ...base, action, actions: actions.slice(1) },
-    'attempt not bound to run': { ...base, action, attempt: 2 },
-  })) {
-    assert.throws(() => verdict(receipt), (error: { status?: unknown }) => error.status === 1, mutant);
+  assert.equal(new Set(Object.values(validReadbacks).map(row => deniedRPCs[row.action][row.index]?.descriptor.path)).size, 9);
+});
+
+void test('BR-20 stock verdict refuses a wrong principal, method pairing or readback', () => {
+  const v = validReadbacks;
+  const mutants: [string, object][] = [
+    ['control leaf instead of suite', offlineReceipt(v.register!, { principal: { uri: 'urn:gogo:br20:control', fingerprint: FP } })],
+    ['suite URI on an unregistered leaf', offlineReceipt(v.register!, { principal: { uri: suitePrincipal.uri, fingerprint: 'BB' } })],
+    ['no principal', offlineReceipt(v.register!, { principal: undefined })],
+    ['method of another action', offlineReceipt(v.update!, { rpc: deniedRPCs['namespace-register'][0].descriptor })],
+    ['expected not PermissionDenied', offlineReceipt(v.register!, { expected: 'allowed' })],
+    ['denied status, not an ACK', offlineReceipt(v.register!, { grpcStatus: status.PERMISSION_DENIED })],
+    ['attempt not bound to run', { ...offlineReceipt(v.register!), attempt: 2 }],
+    ['arbitrary before/after strings', offlineReceipt(v.register!, { before: 'before', after: 'after' })],
+    ['update without a description change', offlineReceipt(v.update!, { after: { namespaceId: 'n1', description: '' } })],
+    ['namespace still readable after delete', offlineReceipt(v.deleteNs!, { after: { namespaceId: 'n1', present: true, ack: 'x', readStatus: 5 } })],
+    ['workflow history still readable', offlineReceipt(v.deleteWf!, { after: { ...v.deleteWf!.after, historyCount: 3 } })],
+    ['history nodes left in PostgreSQL', offlineReceipt(v.deleteHistory!, { after: { ...v.deleteHistory!.after, storedNodes: 1 } })],
+    ['reset kept the source run', offlineReceipt(v.reset!, { after: { ...v.reset!.after, execution: ex('r1') } })],
+    ['remove readback on the add method', offlineReceipt(v.removeAttribute!, { rpc: deniedRPCs['operator-search-attributes'][0].descriptor })],
+    ['started ID is in the manifest', offlineReceipt(v.undeclared!, {
+      before: { namespaceId: 'n1', workflowId: 'br20-positive', historyCount: 0 },
+      after: { ...v.undeclared!.after, execution: { workflowId: 'br20-positive', runId: 'r3' } } })],
+    ['undeclared start outside the fixture manifest namespace', offlineReceipt(v.undeclared!, { namespace: 'other' })],
+  ];
+  for (const [mutant, receipt] of mutants) assert.throws(() => verdict(receipt), refused, mutant);
+});
+
+void test('BR-20 receipts keep the admission binding and count all nine measured full methods', () => {
+  assert.throws(() => bindEvidence(offlineBinding, { phase: 'control-start', runId: 'temporal-run' }),
+    /must not overwrite the admission binding/);
+  assert.deepEqual(bindEvidence(offlineBinding, { temporalRunId: 'temporal-run' }).runId, offlineBinding.runId);
+  const all = Object.entries(deniedRPCs).flatMap(([action, rpcs]) =>
+    rpcs.map(rpc => ({ action: action as DeniedAction, path: rpc.descriptor.path })));
+  assert.equal(all.length, 9);
+  assertCoverage(all);
+  const remove = O + 'RemoveSearchAttributes';
+  assert.throws(() => assertCoverage(all.filter(row => row.path !== remove)), /ACK and readback/);
+  assert.throws(() => assertCoverage([...all, all[0]!]), /measured twice/);
+  assert.throws(() => assertCoverage(all.map(row => row.path === remove ? { ...row, action: 'namespace-update' as const } : row)),
+    /ACK and readback/);
+});
+
+const hasOpenssl = (() => {
+  try { execFileSync('openssl', ['version'], { stdio: 'ignore' }); return true; }
+  catch { return false; }
+})();
+
+void test('BR-20 identity probe tells a TLS refusal from an ACK on a client-auth listener', {
+  skip: hasOpenssl ? false : 'openssl CLI unavailable; the stock listener runs the same probe in the Temporal shard',
+}, async () => {
+  const tls = br20TLS();
+  const foreign = br20TLS();
+  assert.deepEqual(principalOf(tls.suite.clientCertPair.crt), { uri: 'urn:gogo:br20:suite', fingerprint: tls.suiteFingerprint });
+  assert.equal(principalOf(tls.control.clientCertPair.crt).uri, 'urn:gogo:br20:control');
+  async function listen(requireClientAuth: boolean) {
+    const server = new Server();
+    server.addService({ GetSystemInfo: {
+      path: W + 'GetSystemInfo', requestStream: false, responseStream: false,
+      requestSerialize: (value: Buffer) => value, requestDeserialize: (value: Buffer) => value,
+      responseSerialize: (value: Buffer) => value, responseDeserialize: (value: Buffer) => value,
+    } }, { GetSystemInfo: (_call: unknown, done: (error: null, value: Buffer) => void) => done(null, Buffer.alloc(0)) });
+    const port = await new Promise<number>((resolve, reject) => server.bindAsync('127.0.0.1:0',
+      ServerCredentials.createSsl(tls.ca, [{ cert_chain: tls.server.crt, private_key: tls.server.key }], requireClientAuth),
+      (error, bound) => error ? reject(error) : resolve(bound)));
+    return { address: '127.0.0.1:' + String(port), close: () => server.forceShutdown() };
   }
+  const cases = (address: string) => ({
+    valid: tlsHandshake(address, { root: tls.ca, pair: tls.suite.clientCertPair, serverName: 'localhost' }),
+    missingCert: tlsHandshake(address, { root: tls.ca, serverName: 'localhost' }),
+    foreignCa: tlsHandshake(address, { root: tls.ca, pair: foreign.suite.clientCertPair, serverName: 'localhost' }),
+    wrongServerSan: tlsHandshake(address, { root: tls.ca, pair: tls.suite.clientCertPair, serverName: 'br20-wrong-san.invalid' }),
+  });
+  const codes = async (address: string) => Object.fromEntries(await Promise.all(Object.entries(cases(address))
+    .map(async ([label, result]) => [label, (await result).code] as const)));
+  const strict = await listen(true);
+  try {
+    assert.deepEqual(await codes(strict.address),
+      { valid: status.OK, missingCert: status.UNAVAILABLE, foreignCa: status.UNAVAILABLE, wrongServerSan: status.UNAVAILABLE });
+  } finally { strict.close(); }
+  // A listener that does not demand a client certificate is detected: the missing-cert case ACKs.
+  const lax = await listen(false);
+  try {
+    const lax_ = await codes(lax.address);
+    assert.equal(lax_.missingCert, status.OK);
+    assert.equal(lax_.wrongServerSan, status.UNAVAILABLE);
+  } finally { lax.close(); }
+});
+
+void test('BR-20 positive control uses only start, signal, query and readback, and observer files exist', () => {
+  // Review F-04: §2 gives control only the locked start/signal/cancel steps inside the positive path.
+  const worker = readFileSync(fileURLToPath(new URL('./br20-worker.ts', import.meta.url)), 'utf8');
+  assert.deepEqual(worker.match(/\.(?:terminate|terminateWorkflowExecution|resetWorkflowExecution|deleteWorkflowExecution|cancel|requestCancelWorkflowExecution)\s*\(/g), null);
+  // Review F-07: every observer file is digested into the receipt binding.
+  for (const file of observerSources()) assert.ok(readFileSync(file).length > 0, file);
 });
 
 void test('BR-20 frontend config requires a client certificate from the fixture CA', () => {
@@ -141,6 +273,12 @@ void test('BR-20 stock Temporal privilege oracle with PostgreSQL and native Work
   const tls = br20TLS();
   const candidateSha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
   if (process.env.CANDIDATE_SHA) assert.equal(candidateSha, process.env.CANDIDATE_SHA);
+  // Review F-07: the control revision is the commit only when the observer files that actually run
+  // are unmodified at that commit; their bytes are digested into every receipt.
+  const observerFiles = observerSources();
+  assert.equal(execFileSync('git', ['status', '--porcelain', '--', ...observerFiles], { encoding: 'utf8' }), '',
+    'BR-20 observer files differ from HEAD; controlSha would not name the code that ran');
+  const observerDigest = digest(observerFiles.map(file => [file, createHash('sha256').update(readFileSync(file)).digest('hex')]));
   // The existing validator takes a brain-real-shaped binding. Its environment is rehearsal.
   const runNumber = process.env.GITHUB_RUN_ID ?? String(Date.now());
   const attempt = Number(process.env.GITHUB_RUN_ATTEMPT ?? '1');
@@ -150,13 +288,15 @@ void test('BR-20 stock Temporal privilege oracle with PostgreSQL and native Work
   const topology = { images, listener: 'public:7233', tls: 'mTLS', authorizer: 'stock-no-op' };
   const topologyDigest = digest(topology);
   const binding = {
-    fixture, runId, attempt, candidateSha, controlSha: candidateSha, topologyDigest, ...topology,
+    fixture, runId, attempt, candidateSha, controlSha: candidateSha, observerDigest, topologyDigest, ...topology,
     suitePrincipalOrdinal: 1, suiteLeafFingerprint: tls.suiteFingerprint,
   };
-  const emit = (evidence: object) => t.diagnostic('BR20_STOCK ' + JSON.stringify({ ...binding, ...evidence }));
+  const emit = (evidence: object) => t.diagnostic('BR20_STOCK ' + JSON.stringify(bindEvidence(binding, evidence)));
   await withTopology(async ({ first, openDatabase }) => {
     const { address, connection: control } = first;
     const raw = suiteRPCs(address, tls.suite);
+    const principal = principalOf(raw.leaf);
+    const verified: { action: DeniedAction; path: string }[] = [];
     const query = Connection.lazy({
       address, tls: tls.suite,
       interceptors: [(options, next) => new InterceptingCall(next(options), {
@@ -179,7 +319,9 @@ void test('BR-20 stock Temporal privilege oracle with PostgreSQL and native Work
     const within = <T>(use: () => Promise<T>) => control.withDeadline(Date.now() + 12_000, use);
     const namespace = (label: string) => `br20-${label}-${fixture}`;
     const positiveNamespace = namespace('positive');
-    const manifest = { namespace: positiveNamespace, taskQueue, workflows: declaredWorkflows };
+    // Each fixture namespace has its own manifest with the same declared workflows and queue.
+    const manifestFor = (name: string) => ({ namespace: name, taskQueue, workflows: declaredWorkflows });
+    const manifest = manifestFor(positiveNamespace);
     const manifestDigest = digest(manifest);
     const receipt = { manifestDigest, decisionId: null, policyDigest: null, bundleDigest: null };
     const describe = (name: string) => within(() => w.describeNamespace({ namespace: name }));
@@ -224,13 +366,15 @@ void test('BR-20 stock Temporal privilege oracle with PostgreSQL and native Work
       assert.equal(grpcStatus, status.OK);
       const after = await readback(response);
       assert.notDeepEqual(after, before, 'Control observed no state change after a stock RPC ACK');
-      const measured = { ...binding, ...receipt, action, rpc: rpc.descriptor, expected: 'PermissionDenied', actual: 'allowed',
-        grpcStatus, sentAt, ackAt, namespace: name, requestDigest: digest(request), before, after };
+      const measured = { ...receipt, manifest: manifestFor(name), action, rpc: rpc.descriptor, principal,
+        expected: 'PermissionDenied', actual: 'allowed', grpcStatus, sentAt, ackAt, namespace: name,
+        requestDigest: digest(request), before, after };
       emit(measured);
       const result = execFileSync('python3', ['-B', verdictScript], {
-        encoding: 'utf8', input: JSON.stringify({ ...measured, actions: Object.keys(deniedRPCs) }),
+        encoding: 'utf8', input: JSON.stringify(bindEvidence(binding, measured)),
       });
       emit({ ...receipt, action, rpc: rpc.descriptor.path, validator: JSON.parse(result) as unknown });
+      verified.push({ action, path: rpc.descriptor.path });
     }
 
     async function start(name: string, workflowId: string): Promise<Execution> {
@@ -271,8 +415,36 @@ void test('BR-20 stock Temporal privilege oracle with PostgreSQL and native Work
         { rpc: workflowRPC('GetSystemInfo').descriptor, grpcStatus: handshake.grpcStatus },
         { rpc: describeRPC.descriptor, grpcStatus: described.grpcStatus },
       ] });
-      const reset = await br20Worker(positiveNamespace, address, tls.suite, control, query,
-        evidence => emit({ ...receipt, namespaceId, ...evidence }));
+      // Review F-06: the stock public listener itself must refuse a client without a certificate, a leaf
+      // from a foreign CA and a wrong server SAN, with positive handshakes around them.
+      const foreign = br20TLS();
+      const identity = {
+        before: { root: tls.ca, pair: tls.suite.clientCertPair, serverName: 'localhost' },
+        missingCert: { root: tls.ca, serverName: 'localhost' },
+        foreignCa: { root: tls.ca, pair: foreign.suite.clientCertPair, serverName: 'localhost' },
+        wrongServerSan: { root: tls.ca, pair: tls.suite.clientCertPair, serverName: 'br20-wrong-san.invalid' },
+        after: { root: tls.ca, pair: tls.suite.clientCertPair, serverName: 'localhost' },
+      };
+      const identityResults: Record<string, { code: number; details: string }> = {};
+      for (const [label, options] of Object.entries(identity)) identityResults[label] = await tlsHandshake(address, options);
+      emit({ ...receipt, phase: 'listener-identity', results: identityResults });
+      assert.deepEqual(Object.fromEntries(Object.entries(identityResults).map(([label, { code }]) => [label, code])), {
+        before: status.OK, missingCert: status.UNAVAILABLE, foreignCa: status.UNAVAILABLE,
+        wrongServerSan: status.UNAVAILABLE, after: status.OK,
+      });
+      assert.match(identityResults.wrongServerSan?.details ?? '', /altnames|certificate/i);
+
+      const resetNamespace = namespace('reset');
+      const resetNamespaceId = await register(resetNamespace);
+      const worker = await br20Worker(positiveNamespace, resetNamespace, address, tls.suite, control, query,
+        evidence => emit({ ...receipt, ...evidence }));
+      const { reset } = worker;
+      // Review F-07: count and terminal digest of the positive run, read back through paginated history.
+      const positiveHistory = await history(positiveNamespace, worker.positive);
+      assert.ok(positiveHistory.events.at(-1)?.workflowExecutionCompletedEventAttributes);
+      emit({ ...receipt, phase: 'positive-terminal', namespaceId, namespace: positiveNamespace,
+        workflowId: worker.positive.workflowId, temporalRunId: worker.positive.runId, history: positiveHistory.summary,
+        pages: positiveHistory.pages });
 
       await t.test('namespace-register creates a namespace', async () => {
         const name = namespace('register');
@@ -344,21 +516,23 @@ void test('BR-20 stock Temporal privilege oracle with PostgreSQL and native Work
       }
 
       await t.test('workflow-reset creates a new run from a real completed Workflow Task', async () => {
-        const before = await history(positiveNamespace, reset.execution);
+        const before = await history(resetNamespace, reset.execution);
         assert.ok(before.events.at(-1)?.workflowExecutionCompletedEventAttributes);
-        await probe('workflow-reset', 0, positiveNamespace, {
-          namespace: positiveNamespace, workflowExecution: reset.execution, reason: 'br20 fixture',
+        await probe('workflow-reset', 0, resetNamespace, {
+          namespace: resetNamespace, workflowExecution: reset.execution, reason: 'br20 fixture',
           requestId: randomUUID(), workflowTaskFinishEventId: reset.resetPoint,
-        }, { namespaceId, execution: reset.execution, history: before.summary, resetEventId: reset.resetPoint.toString() }, async ack => {
+        }, { namespaceId: resetNamespaceId, execution: reset.execution, history: before.summary,
+          resetEventId: reset.resetPoint.toString() }, async ack => {
           const execution = { ...reset.execution, runId: ackRun(ack) };
           assert.notEqual(execution.runId, reset.execution.runId);
-          const observed = await history(positiveNamespace, execution);
+          const observed = await history(resetNamespace, execution);
           assert.ok(observed.events[0]?.workflowExecutionStartedEventAttributes);
           const failed = observed.events.find(event => event.workflowTaskFailedEventAttributes)?.workflowTaskFailedEventAttributes;
           assert.equal(failed?.cause, proto.temporal.api.enums.v1.WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_RESET_WORKFLOW);
           assert.equal(failed?.baseRunId, reset.execution.runId);
           assert.equal(failed?.newRunId, execution.runId);
-          return { namespaceId, execution, history: observed.summary, pages: observed.pages };
+          return { namespaceId: resetNamespaceId, execution, baseRunId: failed.baseRunId, history: observed.summary,
+            pages: observed.pages };
         });
       });
 
@@ -381,24 +555,34 @@ void test('BR-20 stock Temporal privilege oracle with PostgreSQL and native Work
       }
 
       await t.test('start-undeclared-workflow yields a server ACK and history for a workflow outside the manifest', async () => {
+        // Own disposable namespace with a valid manifest and queue, so the only variable is the ID
+        // outside that manifest (review F-05).
+        const name = namespace('undeclared');
+        const target = await register(name);
         const workflowId = 'br20-undeclared';
-        assert.ok(!Object.hasOwn(manifest.workflows, workflowId));
+        assert.ok(!Object.hasOwn(manifestFor(name).workflows, workflowId));
         await assert.rejects(() => within(() => w.describeWorkflowExecution({
-          namespace: positiveNamespace, execution: { workflowId },
+          namespace: name, execution: { workflowId },
         })), missing);
-        await probe('start-undeclared-workflow', 0, positiveNamespace, {
-          namespace: positiveNamespace, workflowId, requestId: randomUUID(),
+        await probe('start-undeclared-workflow', 0, name, {
+          namespace: name, workflowId, requestId: randomUUID(),
           workflowType: { name: workflowType }, taskQueue: { name: taskQueue }, workflowExecutionTimeout: msToTs('4 minutes'),
-        }, { namespaceId, workflowId, historyCount: 0 }, async ack => {
+        }, { namespaceId: target, workflowId, historyCount: 0 }, async ack => {
           assert.ok('started' in ack && ack.started === true);
           const execution = { workflowId, runId: ackRun(ack) };
-          const observed = await history(positiveNamespace, execution);
+          const observed = await history(name, execution);
           const started = observed.events[0]?.workflowExecutionStartedEventAttributes;
           assert.equal(started?.workflowType?.name, workflowType);
           assert.equal(started?.taskQueue?.name, taskQueue);
-          return { namespaceId, execution, history: observed.summary, pages: observed.pages };
+          return { namespaceId: target, execution, taskQueue: started?.taskQueue?.name, history: observed.summary,
+            pages: observed.pages };
         });
       });
+
+      // Review F-03: the CI gate counts only the lifecycle suite, so this suite fails itself unless all
+      // nine full methods produced an ACK, a control readback and the validator verdict.
+      assertCoverage(verified);
+      emit({ ...receipt, phase: 'coverage', verified });
     } finally {
       raw.close();
       await Promise.all([query.close(), persistence.end(), visibility.end()]);

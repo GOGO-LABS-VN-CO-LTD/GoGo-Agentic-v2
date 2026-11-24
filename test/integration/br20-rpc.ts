@@ -87,6 +87,8 @@ export function suiteRPCs(address: string, tls: TLSConfig) {
     'grpc.enable_retries': 0,
   });
   return {
+    // The exact leaf bytes this client presents; receipts derive the principal from it.
+    leaf: Buffer.from(tls.clientCertPair.crt),
     close: () => client.close(),
     call: (rpc: Rpc, input: object) => new Promise<{ response: object; grpcStatus: number }>((resolve, reject) => {
       let response: object | undefined;
@@ -103,4 +105,20 @@ export function suiteRPCs(address: string, tls: TLSConfig) {
       });
     }),
   };
+}
+
+// One GetSystemInfo over a fresh channel. Returns the final status instead of throwing, so identity
+// probes can tell a TLS refusal (UNAVAILABLE) from an ACK. Retries and waitForReady stay off.
+export function tlsHandshake(address: string, options: { root: Buffer; pair?: { crt: Buffer; key: Buffer }; serverName: string }) {
+  const rpc = workflowRPC('GetSystemInfo');
+  const creds = options.pair ? credentials.createSsl(options.root, options.pair.key, options.pair.crt)
+    : credentials.createSsl(options.root);
+  const client = new Client(address, creds, {
+    'grpc.ssl_target_name_override': options.serverName, 'grpc.enable_retries': 0,
+  });
+  return new Promise<{ code: number; details: string }>(resolve => {
+    client.makeUnaryRequest(rpc.descriptor.path, rpc.encode, rpc.decode, {}, new Metadata(),
+      { deadline: Date.now() + 15_000 }, () => undefined)
+      .on('status', result => { client.close(); resolve({ code: result.code, details: result.details }); });
+  });
 }

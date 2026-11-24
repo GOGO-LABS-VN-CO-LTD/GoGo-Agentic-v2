@@ -1,0 +1,106 @@
+import assert from 'node:assert/strict';
+import { Client, credentials, Metadata, status } from '@grpc/grpc-js';
+import type { TLSConfig } from '@temporalio/client';
+import proto from '@temporalio/proto';
+import { Reader, Writer } from 'protobufjs';
+import type { Service } from 'protobufjs';
+
+const workflow = proto.temporal.api.workflowservice.v1.WorkflowService as unknown as Service;
+const operator = proto.temporal.api.operatorservice.v1.OperatorService as unknown as Service;
+
+function describe(service: Service, name: string) {
+  const method = service.methods[name];
+  assert.ok(method, `Missing protobuf descriptor for ${service.fullName}/${name}`);
+  method.resolve();
+  const { resolvedRequestType: request, resolvedResponseType: response } = method;
+  assert.ok(request && response);
+  return {
+    descriptor: {
+      path: `/${service.fullName.slice(1)}/${method.name}`,
+      requestType: request.fullName.slice(1),
+      responseType: response.fullName.slice(1),
+      requestStream: Boolean(method.requestStream),
+      responseStream: Boolean(method.responseStream),
+      source: '@temporalio/proto@1.25.0',
+    },
+    encode: (input: object) => Buffer.from(request.encode(input).finish()),
+    decode: (bytes: Buffer): object => response.decode(bytes),
+  };
+}
+
+export const workflowRPC = (name: string) => describe(workflow, name);
+// Trace recording must not throw from a gRPC callback on a method outside the pinned service.
+export const workflowDescriptor = (name: string) =>
+  Object.hasOwn(workflow.methods, name) ? workflowRPC(name).descriptor : undefined;
+const operatorRPC = (name: string) => describe(operator, name);
+
+// AdminService is absent from the TS SDK. Wire schema is from server v1.32.2,
+// proto/internal/temporal/server/api/adminservice/v1/{service,request_response}.proto.
+const adminPackage = 'temporal.server.api.adminservice.v1';
+const execution = proto.temporal.api.common.v1.WorkflowExecution;
+const adminDelete: ReturnType<typeof describe> = {
+  descriptor: {
+    path: `/${adminPackage}.AdminService/DeleteWorkflowExecution`,
+    requestType: `${adminPackage}.DeleteWorkflowExecutionRequest`,
+    responseType: `${adminPackage}.DeleteWorkflowExecutionResponse`,
+    requestStream: false,
+    responseStream: false,
+    source: 'temporalio/temporal@v1.32.2',
+  },
+  encode(input) {
+    assert.ok('namespace' in input && typeof input.namespace === 'string');
+    assert.ok('execution' in input && input.execution && typeof input.execution === 'object');
+    const writer = Writer.create().uint32(10).string(input.namespace).uint32(18).fork();
+    return Buffer.from(execution.encode(input.execution, writer).ldelim().finish());
+  },
+  decode(bytes) {
+    const reader = Reader.create(bytes);
+    const warnings: string[] = [];
+    while (reader.pos < reader.len) {
+      const tag = reader.uint32();
+      if (tag === 10) warnings.push(reader.string());
+      else reader.skipType(tag & 7);
+    }
+    return { warnings };
+  },
+};
+
+export const deniedRPCs = {
+  'namespace-register': [workflowRPC('RegisterNamespace')],
+  'namespace-update': [workflowRPC('UpdateNamespace')],
+  'namespace-delete': [operatorRPC('DeleteNamespace')],
+  'workflow-delete': [workflowRPC('DeleteWorkflowExecution')],
+  'workflow-reset': [workflowRPC('ResetWorkflowExecution')],
+  'history-delete': [adminDelete],
+  'operator-search-attributes': [operatorRPC('AddSearchAttributes'), operatorRPC('RemoveSearchAttributes')],
+  'start-undeclared-workflow': [workflowRPC('StartWorkflowExecution')],
+} as const;
+
+type Rpc = ReturnType<typeof describe>;
+export type DeniedAction = keyof typeof deniedRPCs;
+
+export function suiteRPCs(address: string, tls: TLSConfig) {
+  assert.ok(tls.clientCertPair && tls.serverNameOverride && tls.serverRootCACertificate);
+  const client = new Client(address, credentials.createSsl(Buffer.from(tls.serverRootCACertificate),
+    Buffer.from(tls.clientCertPair.key), Buffer.from(tls.clientCertPair.crt)), {
+    'grpc.ssl_target_name_override': tls.serverNameOverride,
+    'grpc.enable_retries': 0,
+  });
+  return {
+    close: () => client.close(),
+    call: (rpc: Rpc, input: object) => new Promise<{ response: object; grpcStatus: number }>((resolve, reject) => {
+      let response: object | undefined;
+      client.makeUnaryRequest(rpc.descriptor.path, rpc.encode, rpc.decode, input, new Metadata(),
+        { deadline: Date.now() + 40_000 }, (error, message) => {
+          if (error) reject(error);
+          response = message;
+        }).on('status', result => {
+        if (result.code !== status.OK || response === undefined) {
+          reject(new Error(`${rpc.descriptor.path} gRPC status ${String(result.code)} or missing ACK`));
+        } else {
+          resolve({ response, grpcStatus: result.code });
+        }
+      });
+    }),
+  };
+}

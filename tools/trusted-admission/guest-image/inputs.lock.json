@@ -122,7 +122,7 @@
     }
   ],
   "npmRegistry": "https://registry.npmjs.org/",
-  "npmLocks": ["f164774033614c8b29c7e85fbf84f4da6a50a407866f03c5f92d2e238263a246"],
+  "npmLocks": ["5899f698b7673dd5d02afd98419f6c5d9bd9944d0e1ea3e1c39d0a651cec53d8"],
   "tools": {
     "syft": {
       "version": "1.57.2",

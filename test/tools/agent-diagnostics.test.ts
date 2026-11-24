@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { DockerClient } from '../../src/launcher/docker.ts';
-import { agentErrorFields, recordAgentRun } from '../integration/agent-diagnostics.ts';
+import { agentErrorFields, recordAgentRun, recordLauncherDiagnostics, safeDockerStderr } from '../integration/agent-diagnostics.ts';
 
 const secret = '{"token":"real-credential-value"}';
 
@@ -59,4 +59,28 @@ void test('GOGO-82 a composed agent failure never creates a secondary credential
   await clean.client(agentArgs, undefined);
   await clean.client(['start', '--attach', '--interactive', agentId], undefined);
   assert.deepEqual(clean.last(), { agent: JSON.stringify({ exit: 0 }), context: 'agent exit 0' });
+});
+
+void test('launcher Docker diagnostics redact stdin, bind sources, secrets and canaries', async () => {
+  const canary = 'PROMPT-canary:::9911';
+  const docker: DockerClient = (_args, options) => Promise.resolve({
+    code: 125,
+    output: '',
+    interrupted: true,
+    timedOut: true,
+    stderr: `docker failed ${canary} Bearer abc.def/ghi actual: '${secret}'\nunsafe \u0000 glyph`,
+    inputObservedByFixture: options?.input,
+  } as Awaited<ReturnType<DockerClient>>);
+  const recorder = recordLauncherDiagnostics(docker);
+  await recorder.client(['create', '--mount', 'type=bind,src=/private/snapshot,dst=/repo,readonly',
+    '--name', 'v2-node-fixture', canary], { input: secret });
+  const report = recorder.report([]);
+  assert.match(report, /type=bind,src=\[path\],dst=\/repo,readonly/);
+  assert.match(report, /"exit":125,"interrupted":true,"timedOut":true/);
+  assert.equal(report.includes('/private/snapshot'), false);
+  assert.equal(report.includes(secret), false);
+  assert.equal(report.includes(canary), false);
+  assert.equal(report.includes('abc.def/ghi'), false);
+  assert.ok(report.length < 1200, 'diagnostic stays bounded for one command');
+  assert.equal(safeDockerStderr('plain daemon failure').length > 0, true);
 });

@@ -1,4 +1,6 @@
+import { LauncherError } from '../../src/launcher/docker.ts';
 import type { DockerClient } from '../../src/launcher/docker.ts';
+import type { CredentialInventoryRecord } from '../../src/launcher/credential-inventory.ts';
 
 // GOGO-82: what a failed agent turn may put into TAP. The stub agent's stderr can carry file contents (an
 // AssertionError echoes `actual`, e.g. what /provider-auth held), so raw stderr is never reported. Only the
@@ -8,6 +10,88 @@ const agentPaths = new Set(['/run/turn-login/provider-auth', '/run/turn-login/pr
   '/scratch', '/scratch/session-state', '/scratch/term-ready', '/run/egress', '/var/run/docker.sock', '/tmp']);
 
 export interface AgentErrorFields { exit: number | null; code?: string; errno?: number; syscall?: string; path?: string }
+
+const secretPatterns = [
+  /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi,
+  /\bsk-(?:ant-)?[A-Za-z0-9_-]{8,}/g,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}/g,
+  /\b[A-Za-z0-9_.:-]*canary[A-Za-z0-9_.:=+/-]*\b/gi,
+];
+
+function scrubSecrets(value: string) {
+  return secretPatterns.reduce((safe, pattern) => safe.replace(pattern, '[redacted]'), value)
+    .replace(/^\s*(?:actual|expected):.*$/gim, '[redacted]')
+    .replace(/(['"`])[^\n'"`]{1,240}\1/g, '[redacted]')
+    .replace(/[^A-Za-z0-9 .,:;_/@%+=?()[\]{}'"^$*|<>!\-\n]/g, '?');
+}
+
+export function safeDockerStderr(stderr: string) {
+  return scrubSecrets(stderr).slice(0, 400);
+}
+
+function safeMount(value: string) {
+  return value.split(',').map(field => {
+    const [key, ...rest] = field.split('=');
+    const content = rest.join('=');
+    if ((key === 'src' || key === 'source') && content.startsWith('/')) return `${key}=[path]`;
+    return scrubSecrets(field).slice(0, 200);
+  }).join(',');
+}
+
+function safeDockerArg(value: string, previous?: string) {
+  if (previous === '--mount') return safeMount(value);
+  if (previous === '--env' || previous === '-e' || previous === '--env-file') return '[redacted]';
+  if (value.startsWith('/') && !/^\/(?:bin\/true|opt\/agent\/container-entry\.ts|repo|run\/egress|run\/turn-login|scratch|tmp)(?:\/|$)/.test(value)) {
+    return '[path]';
+  }
+  if (/^[{"].*[}"]$/.test(value) || value.length > 240) return '[redacted]';
+  return scrubSecrets(value).slice(0, 240);
+}
+
+type DockerCommandDiagnostic = {
+  argv: string[];
+  exit: number | null;
+  interrupted: boolean;
+  timedOut: boolean;
+  stderr: string;
+};
+
+type LauncherDiagnostic = { stage: string; reason: string };
+
+// Test-only recorder. It never records Docker stdin: helper stdin is the credential source and agent stdin is the prompt.
+export function recordLauncherDiagnostics(docker: DockerClient) {
+  const commands: DockerCommandDiagnostic[] = [];
+  const launcher: LauncherDiagnostic[] = [];
+  const client: DockerClient = async (args, options) => {
+    const argv = args.map((value, index) => safeDockerArg(value, args[index - 1]));
+    try {
+      const result = await docker(args, options);
+      commands.push({ argv, exit: result.code, interrupted: result.interrupted,
+        timedOut: result.timedOut === true, stderr: safeDockerStderr(result.stderr ?? '') });
+      return result;
+    } catch (error) {
+      commands.push({ argv, exit: null, interrupted: options?.signal?.aborted === true,
+        timedOut: false, stderr: safeDockerStderr(error instanceof Error ? error.message : String(error)) });
+      throw error;
+    }
+  };
+  const error = (stage: string, value: unknown) => {
+    const reason = value instanceof LauncherError
+      ? `${safeDockerStderr(value.message)}:${value.failure.class}:${value.failure.exitCode ?? 'null'}:${value.failure.stderrTail}`
+      : value instanceof Error ? `${value.name}:${safeDockerStderr(value.message)}` : safeDockerStderr(String(value));
+    launcher.push({ stage, reason });
+  };
+  const event = (stage: string, reason: string) => launcher.push({ stage, reason: safeDockerStderr(reason) });
+  const report = (records: readonly CredentialInventoryRecord[]) => JSON.stringify({
+    inventory: records.map(record => ({ slotNonce: record.slotNonce, phase: record.phase,
+      dispatched: record.dispatched, verifiedRemoval: record.verifiedRemoval })),
+    launcher,
+    docker: commands,
+  });
+  return { client, error, event, report };
+}
 
 export function agentErrorFields(exit: number | null, stderr: string): AgentErrorFields {
   const code = /^\s*code: '([A-Z][A-Z0-9_]{1,40})',?$/m.exec(stderr)?.[1];

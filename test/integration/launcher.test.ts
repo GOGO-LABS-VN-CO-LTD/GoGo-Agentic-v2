@@ -28,7 +28,64 @@ import { NODE_BASE } from '../../src/launcher/pins.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { loadGraph } from '../../src/reasoning/graph.ts';
 import { gogo, productB } from '../contracts/fixtures.ts';
-import { agentErrorFields, recordAgentRun } from './agent-diagnostics.ts';
+import { agentErrorFields, recordAgentRun, recordLauncherDiagnostics, safeDockerStderr } from './agent-diagnostics.ts';
+
+type LauncherConfig = ConstructorParameters<typeof DockerLauncher>[1];
+type LauncherDiagnostics = ReturnType<typeof recordLauncherDiagnostics>;
+
+// Preserve the production launcher exactly while making swallowed prepare/start/cleanup failures visible in TAP.
+class DiagnosticDockerLauncher extends DockerLauncher {
+  constructor(docker: DockerClient, config: LauncherConfig, private readonly diagnostics: LauncherDiagnostics) {
+    super(docker, config);
+  }
+
+  #failure(stage: string, error: unknown): never {
+    this.diagnostics.error(stage, error);
+    if (error instanceof Error) {
+      error.message = `${safeDockerStderr(error.message)}\nlauncher diagnostic: ${this.diagnostics.report(this.inventory.records())}`;
+    }
+    throw error;
+  }
+
+  override async reconcile() {
+    try {
+      const outcomes = await super.reconcile();
+      for (const outcome of outcomes) {
+        if (!outcome.released) this.diagnostics.event('reconcile', `quarantined:${outcome.slotNonce}`);
+      }
+      return outcomes;
+    } catch (error) {
+      return this.#failure('reconcile', error);
+    }
+  }
+
+  override async prepare(...args: Parameters<DockerLauncher['prepare']>) {
+    let prepared: Awaited<ReturnType<DockerLauncher['prepare']>>;
+    try { prepared = await super.prepare(...args); }
+    catch (error) { return this.#failure('prepare', error); }
+    return {
+      didStart: () => prepared.didStart(),
+      start: async (...startArgs: Parameters<typeof prepared.start>) => {
+        try {
+          const result = await prepared.start(...startArgs);
+          if (result.output === '') this.diagnostics.event('start', `empty_output:exit=${result.code}`);
+          return result;
+        } catch (error) {
+          return this.#failure('start', error);
+        }
+      },
+      cleanup: async () => {
+        try {
+          const clean = await prepared.cleanup();
+          if (!clean) this.diagnostics.event('cleanup', 'returned_false:quarantined');
+          return clean;
+        } catch (error) {
+          return this.#failure('cleanup', error);
+        }
+      },
+    };
+  }
+}
 
 void test('LangGraph and Docker launcher isolation, fairness and quarantine', { timeout: 540_000 }, async t => {
   const graph = await loadGraph();
@@ -41,6 +98,7 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
   assert.equal(outcome.kind, 'wait');
 
   const docker = dockerClient(process.env.V2_DOCKER ?? '/usr/bin/docker', process.env.V2_DOCKER_HOST ?? 'unix:///var/run/docker.sock');
+  const diagnostics = recordLauncherDiagnostics(docker);
   const run = async (args: string[], timeout?: number) => {
     const result = await docker(args, timeout === undefined ? undefined : { timeout });
     assert.equal(result.code, 0, `Docker command failed: ${args.slice(0, 3).join(' ')}`);
@@ -93,9 +151,10 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
       [a]: { codex: { operatorHome: host } },
       [b]: { codex: { operatorHome: host } },
     } };
-  const launcher = new DockerLauncher(docker, conf);
+  const launcher = new DiagnosticDockerLauncher(diagnostics.client, conf, diagnostics);
   const agentFailure = (result: { code: number; stderr: string }) =>
-    `agent: ${JSON.stringify(agentErrorFields(result.code, result.stderr))}; credential-safe diagnostic only`;
+    `agent: ${JSON.stringify(agentErrorFields(result.code, result.stderr))}; credential-safe diagnostic only\n` +
+    `launcher diagnostic: ${diagnostics.report(launcher.inventory.records())}`;
   await t.test('G2-02 combined Temporal to #43 to Docker launcher with stub credentials', async t => {
     const snapshots = join(host, 'snapshots');
     await mkdir(snapshots);
@@ -108,7 +167,7 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
         await openWindow(topology.admin, gogo, fixture.window);
         // GOGO-82: the composed turn's own agent result, for the diagnostic if the Goal pauses (recordAgentRun takes
         // the context as soon as the agent run fails, while its snapshot still exists).
-        const composed = recordAgentRun(docker);
+        const composed = recordAgentRun(diagnostics.client);
         const dockerWithFenceCheck: DockerClient = async (args, options) => {
           if (args[0] === 'create' && !args.includes('credential-write')) {
             const name = args[args.indexOf('--name') + 1] ?? assert.fail('container name missing');
@@ -120,7 +179,8 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
         };
         const notices: string[] = [];
         let receiverAvailable = false;
-        const reason = await fixture.runtime(new DockerLauncher(dockerWithFenceCheck, conf), slots, snapshots, {
+        const composedLauncher = new DiagnosticDockerLauncher(dockerWithFenceCheck, conf, diagnostics);
+        const reason = await fixture.runtime(composedLauncher, slots, snapshots, {
           notify(event) {
             notices.push(event.eventId);
             return receiverAvailable ? Promise.resolve() : Promise.reject(new Error('lost send'));
@@ -156,7 +216,8 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
               if (state.phase === 'paused') {
                 const composedRun = composed.last();
                 assert.fail(`Goal paused: ${JSON.stringify(state).slice(0, 2000)}\ncomposed agent: ${composedRun
-                  ? `${composedRun.agent}\ncontext: ${composedRun.context}` : 'no agent run recorded'}`);
+                  ? `${composedRun.agent}\ncontext: ${composedRun.context}` : 'no agent run recorded'}\n` +
+                  `launcher diagnostic: ${diagnostics.report(composedLauncher.inventory.records())}`);
               }
               if (state.phase === 'waiting_input' && state.wait?.kind === 'handoff') {
                 assert.ok(state.cursor.sequence > usageEvent.sequence);
@@ -256,12 +317,13 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
   assert.ok(third);
   let stalledAgentId: string | undefined;
   const stalledClient: DockerClient = async (args, options) => {
-    const result = await docker(args, args[0] === 'start' && args.at(-1) === stalledAgentId
+    const result = await diagnostics.client(args, args[0] === 'start' && args.at(-1) === stalledAgentId
       ? { ...options, input: '__fixture_hold__' } : options);
     if (args[0] === 'create' && !args.includes('credential-write') && result.code === 0) stalledAgentId = result.output.trim();
     return result;
   };
-  const stalled = await new DockerLauncher(stalledClient, conf).prepare(third, 'investigator', tree, '');
+  const stalledLauncher = new DiagnosticDockerLauncher(stalledClient, conf, diagnostics);
+  const stalled = await stalledLauncher.prepare(third, 'investigator', tree, '');
   const cancel = new AbortController();
   const name = 'v2-node-' + third.nonce;
   active.add(name);

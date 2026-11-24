@@ -20,6 +20,8 @@ GRANT USAGE, CREATE ON SCHEMA v2 TO v2_brain_receipt_definer;
 GRANT EXECUTE ON FUNCTION v2.setting(text), v2.selected_scope(), v2.binding(text),
   v2.record_policy_allow(jsonb,text,text,jsonb,jsonb), v2.brain_registry_canonical_json(jsonb)
   TO v2_brain_receipt_definer;
+GRANT EXECUTE ON FUNCTION v2.live_grant(text,text,bigint,bigint,text,text,text,text,text,text,text,text,text,text,text,text)
+  TO v2_brain_receipt_definer;
 
 CREATE TYPE v2.brain_read_invocation AS (
   environment_id v2.id, caller_scope_id text, goal_id v2.id,
@@ -154,6 +156,11 @@ BEGIN
   ) IS NOT TRUE THEN
     RAISE EXCEPTION 'policy_allow_not_authorized' USING ERRCODE = '42501';
   END IF;
+  IF v2.live_grant(i.brain_scope_id, grant_ref->>'grantId', (grant_ref->>'revision')::bigint,
+    (grant_ref->>'revokeEpoch')::bigint, v2.setting('actor'), v2.setting('principal'), i.caller_scope_id,
+    'brain', i.brain_id, 'read', 'reason') IS NOT TRUE THEN
+    RAISE EXCEPTION 'policy_allow_not_authorized' USING ERRCODE = '42501';
+  END IF;
   PERFORM v2.record_policy_allow(receipt, 'evidence.read', 'read', '{"kind":"read"}'::jsonb, grant_ref);
   INSERT INTO v2.brain_read_receipt_bindings (decision_id, invocation_digest_v1)
     VALUES (receipt->>'decisionId', invocation_digest);
@@ -252,7 +259,6 @@ CREATE TABLE v2.brain_read_tickets (
   endpoint_id v2.id NOT NULL,
   dataset_id uuid NOT NULL,
   manifest_digest v2.digest NOT NULL,
-  request_origin text NOT NULL,
   query_digest v2.digest NOT NULL,
   search_mode text NOT NULL CHECK (search_mode IN ('CHUNKS','CHUNKS_LEXICAL')),
   top_k integer NOT NULL CHECK (top_k BETWEEN 1 AND 64),
@@ -321,7 +327,9 @@ BEGIN
     END IF;
   END LOOP;
   IF EXISTS (
-    SELECT 1 FROM unnest(ARRAY['v2_app','v2_runtime_admin','v2_brain_broker','v2_brain_ingress']) entry(role_name)
+    SELECT 1 FROM unnest(ARRAY['v2_app','v2_runtime_admin','v2_policy','v2_provision','v2_recovery',
+      'v2_registry_controller','v2_credential_provisioner','v2_registry_audit',
+      'v2_registry_route_writer','v2_registry_credential_writer','v2_brain_broker','v2_brain_ingress']) entry(role_name)
     CROSS JOIN unnest(ARRAY['v2_brain_receipt_definer','v2_brain_issuance_definer']) privileged(role_name)
     WHERE pg_has_role(entry.role_name,privileged.role_name,'MEMBER')
   ) THEN
@@ -435,7 +443,7 @@ GRANT SELECT (environment_id,caller_scope_id,brain_scope_id,brain_id,principal_i
 CREATE TYPE v2.brain_read_head AS (watermark v2.counter, head_hash v2.digest, inventory_digest v2.digest);
 CREATE TYPE v2.brain_read_expectation AS (
   registry_incarnation v2.counter, generation v2.counter, credential_epoch v2.counter, dataset_id uuid, manifest_digest v2.digest,
-  endpoint_id v2.id, request_origin text, query_digest v2.digest, search_mode text, top_k integer,
+  endpoint_id v2.id, query_digest v2.digest, search_mode text, top_k integer,
   head v2.brain_read_head
 );
 CREATE TYPE v2.brain_forward_request AS (
@@ -486,6 +494,7 @@ $$;
 ALTER FUNCTION v2.brain_issuance_grant_expiry(text,text,bigint,bigint) OWNER TO v2_policy;
 REVOKE ALL ON FUNCTION v2.brain_issuance_grant_expiry(text,text,bigint,bigint) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.brain_issuance_grant_expiry(text,text,bigint,bigint) TO v2_brain_issuance_definer;
+REVOKE CREATE ON SCHEMA v2 FROM v2_policy;
 
 -- Returns the reference only inside the definer boundary. The consume winner is its only external reader.
 CREATE FUNCTION v2.brain_issuance_live(t v2.brain_read_tickets, checked_at timestamptz) RETURNS v2.id
@@ -692,7 +701,6 @@ BEGIN
   t.endpoint_id := mapping.endpoint_id;
   t.dataset_id := expected_binding.dataset_id;
   t.manifest_digest := expected_binding.manifest_digest;
-  t.request_origin := expected_binding.request_origin;
   t.query_digest := expected_binding.query_digest;
   t.search_mode := expected_binding.search_mode;
   t.top_k := expected_binding.top_k;
@@ -711,6 +719,7 @@ REVOKE ALL ON FUNCTION v2.issue_brain_read_ticket(v2.digest,v2.brain_read_invoca
 GRANT EXECUTE ON FUNCTION v2.issue_brain_read_ticket(v2.digest,v2.brain_read_invocation,v2.brain_read_expectation,v2.digest,timestamptz)
   TO v2_app;
 
+-- BR001 reports expiry only after the phase's caller and binding checks. No material is returned.
 CREATE FUNCTION v2.consume_brain_read_ticket(ticket_digest v2.digest, peer_workload v2.id, invocation_digest v2.digest,
   proof v2.brain_read_head)
 RETURNS TABLE (consume_id uuid, credential_ref v2.id, cognee_user_id uuid, provider_instance v2.id,
@@ -733,6 +742,9 @@ BEGIN
   IF NOT FOUND OR (t.registry_incarnation = incarnation AND t.inventory_digest = proof.inventory_digest
       AND t.environment_id = environment AND t.workload_id = peer_workload
       AND t.invocation_digest_v1 = invocation_digest) IS NOT TRUE THEN RETURN; END IF;
+  IF t.expires_at <= clock_timestamp() THEN
+    RAISE EXCEPTION 'brain_read_expired' USING ERRCODE = 'BR001';
+  END IF;
   reference := v2.brain_issuance_live(t,clock_timestamp());
   IF reference IS NULL THEN RETURN; END IF;
   INSERT INTO v2.brain_ticket_consumptions AS c (ticket_id,consumed_at)
@@ -767,9 +779,12 @@ BEGIN
     WHERE c.consume_id = commit_brain_jwt_issue.consume_id;
   checked_at := clock_timestamp();
   IF NOT FOUND OR (t.registry_incarnation = incarnation AND t.inventory_digest = proof.inventory_digest
-      AND t.environment_id = environment AND observed_subject = t.cognee_user_id AND jwt_exp > checked_at
-      AND jwt_exp <= checked_at + interval '60 seconds') IS NOT TRUE
-      OR v2.brain_issuance_live(t,checked_at) IS NULL THEN RETURN NULL; END IF;
+      AND t.environment_id = environment AND observed_subject = t.cognee_user_id
+      AND jwt_exp IS NOT NULL AND jwt_exp <= checked_at + interval '60 seconds') IS NOT TRUE THEN RETURN NULL; END IF;
+  IF least(t.expires_at,jwt_exp) <= checked_at THEN
+    RAISE EXCEPTION 'brain_read_expired' USING ERRCODE = 'BR001';
+  END IF;
+  IF v2.brain_issuance_live(t,checked_at) IS NULL THEN RETURN NULL; END IF;
   INSERT INTO v2.brain_jwt_issuances AS j
     (consume_id,handle_digest,jwt_fingerprint,verified_subject,jwt_exp,issued_at,expires_at)
   VALUES (commit_brain_jwt_issue.consume_id,commit_brain_jwt_issue.handle_digest,commit_brain_jwt_issue.jwt_fingerprint,
@@ -784,18 +799,18 @@ REVOKE ALL ON FUNCTION v2.commit_brain_jwt_issue(uuid,uuid,v2.digest,timestamptz
 GRANT EXECUTE ON FUNCTION v2.commit_brain_jwt_issue(uuid,uuid,v2.digest,timestamptz,v2.digest,v2.brain_read_head) TO v2_brain_broker;
 
 CREATE FUNCTION v2.brain_forward_request_matches(t v2.brain_read_tickets,j v2.brain_jwt_issuances,
-  req v2.brain_forward_request, checked_at timestamptz) RETURNS boolean
+  req v2.brain_forward_request) RETURNS boolean
 LANGUAGE sql VOLATILE SET search_path = pg_catalog, v2, pg_temp AS $$
-  SELECT ((req.invocation_digest,req.correlation_id,req.jwt_fingerprint,req.origin,req.dataset_id,
+  SELECT ((req.invocation_digest,req.correlation_id,req.jwt_fingerprint,req.dataset_id,
       req.query_digest,req.search_mode,req.top_k,req.deadline) =
-    (t.invocation_digest_v1,t.correlation_id,j.jwt_fingerprint,t.request_origin,t.dataset_id,
+    (t.invocation_digest_v1,t.correlation_id,j.jwt_fingerprint,t.dataset_id,
       t.query_digest,t.search_mode,t.top_k,t.call_deadline)
-    AND req.method = 'POST' AND req.path = '/api/v1/search' AND j.expires_at > checked_at
-    AND j.verified_subject = t.cognee_user_id AND v2.brain_issuance_live(t,checked_at) IS NOT NULL) IS TRUE
+    AND req.origin IS NOT NULL AND req.method = 'POST' AND req.path = '/api/v1/search'
+    AND j.verified_subject = t.cognee_user_id) IS TRUE
 $$;
-ALTER FUNCTION v2.brain_forward_request_matches(v2.brain_read_tickets,v2.brain_jwt_issuances,v2.brain_forward_request,timestamptz)
+ALTER FUNCTION v2.brain_forward_request_matches(v2.brain_read_tickets,v2.brain_jwt_issuances,v2.brain_forward_request)
   OWNER TO v2_brain_issuance_definer;
-REVOKE ALL ON FUNCTION v2.brain_forward_request_matches(v2.brain_read_tickets,v2.brain_jwt_issuances,v2.brain_forward_request,timestamptz)
+REVOKE ALL ON FUNCTION v2.brain_forward_request_matches(v2.brain_read_tickets,v2.brain_jwt_issuances,v2.brain_forward_request)
   FROM PUBLIC;
 
 -- The head is independently refreshed at dispatch and is not part of the HTTP request binding.
@@ -808,7 +823,8 @@ ALTER FUNCTION v2.brain_forward_request_digest(v2.brain_forward_request) OWNER T
 REVOKE ALL ON FUNCTION v2.brain_forward_request_digest(v2.brain_forward_request) FROM PUBLIC;
 
 CREATE FUNCTION v2.claim_brain_forward(handle_digest v2.digest, peer_workload v2.id, request_binding v2.brain_forward_request,
-  dispatch_nonce_digest v2.digest, dispatch_xid xid8) RETURNS uuid
+  dispatch_nonce_digest v2.digest, dispatch_xid xid8)
+RETURNS TABLE (claim_id uuid, provider_instance v2.id, endpoint_id v2.id)
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 DECLARE
   t v2.brain_read_tickets%ROWTYPE;
@@ -817,27 +833,33 @@ DECLARE
   environment v2.id := v2.brain_issuance_service_environment('v2_brain_ingress');
   key uuid;
 BEGIN
-  IF environment IS NULL THEN RETURN NULL; END IF;
+  IF environment IS NULL THEN RETURN; END IF;
   incarnation := v2.brain_issuance_lock_gate(request_binding.head);
-  IF incarnation IS NULL THEN RETURN NULL; END IF;
+  IF incarnation IS NULL THEN RETURN; END IF;
   SELECT x.* INTO t FROM v2.brain_read_tickets x JOIN v2.brain_ticket_consumptions c USING (ticket_id)
     JOIN v2.brain_jwt_issuances y USING (consume_id) WHERE y.handle_digest = claim_brain_forward.handle_digest;
-  IF NOT FOUND THEN RETURN NULL; END IF;
+  IF NOT FOUND THEN RETURN; END IF;
   PERFORM v2.brain_issuance_lock_keys(v2.brain_ticket_invocation(t),t.principal_id);
   SELECT x.* INTO t FROM v2.brain_read_tickets x JOIN v2.brain_ticket_consumptions c USING (ticket_id)
     JOIN v2.brain_jwt_issuances y USING (consume_id) WHERE y.handle_digest = claim_brain_forward.handle_digest;
   IF NOT FOUND OR (t.registry_incarnation = incarnation AND t.inventory_digest = (request_binding.head).inventory_digest
       AND t.environment_id = environment AND t.workload_id = peer_workload
-      AND dispatch_xid <> pg_current_xact_id() AND pg_xact_status(dispatch_xid) = 'in progress') IS NOT TRUE THEN RETURN NULL; END IF;
+      AND dispatch_xid <> pg_current_xact_id() AND pg_xact_status(dispatch_xid) = 'in progress') IS NOT TRUE THEN RETURN; END IF;
   SELECT y.* INTO j FROM v2.brain_jwt_issuances y WHERE y.handle_digest = claim_brain_forward.handle_digest;
-  IF v2.brain_forward_request_matches(t,j,request_binding,clock_timestamp()) IS NOT TRUE THEN RETURN NULL; END IF;
+  IF v2.brain_forward_request_matches(t,j,request_binding) IS NOT TRUE THEN RETURN; END IF;
+  IF least(j.expires_at,request_binding.deadline) <= clock_timestamp() THEN
+    RAISE EXCEPTION 'brain_read_expired' USING ERRCODE = 'BR001';
+  END IF;
+  IF v2.brain_issuance_live(t,clock_timestamp()) IS NULL THEN RETURN; END IF;
   INSERT INTO v2.brain_forward_claims AS f
     (issuance_id,dispatch_nonce_digest,dispatch_xid,request_id,method,request_path,request_binding_digest,claimed_at)
   VALUES (j.issuance_id,claim_brain_forward.dispatch_nonce_digest,claim_brain_forward.dispatch_xid,
     request_binding.request_id,request_binding.method,
     request_binding.path,v2.brain_forward_request_digest(request_binding),clock_timestamp())
   ON CONFLICT DO NOTHING RETURNING f.claim_id INTO key;
-  RETURN key;
+  IF key IS NOT NULL THEN
+    RETURN QUERY SELECT key,t.provider_instance,t.endpoint_id;
+  END IF;
 END
 $$;
 ALTER FUNCTION v2.claim_brain_forward(v2.digest,v2.id,v2.brain_forward_request,v2.digest,xid8)
@@ -846,7 +868,7 @@ REVOKE ALL ON FUNCTION v2.claim_brain_forward(v2.digest,v2.id,v2.brain_forward_r
 GRANT EXECUTE ON FUNCTION v2.claim_brain_forward(v2.digest,v2.id,v2.brain_forward_request,v2.digest,xid8) TO v2_brain_ingress;
 
 CREATE FUNCTION v2.lock_brain_forward(claim_id uuid, dispatch_nonce_digest v2.digest,
-  request_binding v2.brain_forward_request) RETURNS boolean
+  request_binding v2.brain_forward_request) RETURNS timestamptz
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 DECLARE
   t v2.brain_read_tickets%ROWTYPE;
@@ -855,22 +877,27 @@ DECLARE
   incarnation bigint;
   environment v2.id := v2.brain_issuance_service_environment('v2_brain_ingress');
 BEGIN
-  IF environment IS NULL THEN RETURN false; END IF;
+  IF environment IS NULL THEN RETURN NULL; END IF;
   incarnation := v2.brain_issuance_lock_gate(request_binding.head);
-  IF incarnation IS NULL THEN RETURN false; END IF;
+  IF incarnation IS NULL THEN RETURN NULL; END IF;
   SELECT x.* INTO t FROM v2.brain_read_tickets x JOIN v2.brain_ticket_consumptions c USING (ticket_id)
     JOIN v2.brain_jwt_issuances y USING (consume_id) JOIN v2.brain_forward_claims claim USING (issuance_id)
   WHERE claim.claim_id = lock_brain_forward.claim_id;
-  IF NOT FOUND THEN RETURN false; END IF;
+  IF NOT FOUND THEN RETURN NULL; END IF;
   PERFORM v2.brain_issuance_lock_keys(v2.brain_ticket_invocation(t),t.principal_id);
   SELECT claim.* INTO f FROM v2.brain_forward_claims claim WHERE claim.claim_id = lock_brain_forward.claim_id;
   SELECT y.* INTO j FROM v2.brain_jwt_issuances y WHERE y.issuance_id = f.issuance_id;
   SELECT x.* INTO t FROM v2.brain_read_tickets x JOIN v2.brain_ticket_consumptions c USING (ticket_id)
     WHERE c.consume_id = j.consume_id;
-  RETURN (t.registry_incarnation = incarnation AND t.inventory_digest = (request_binding.head).inventory_digest
+  IF (t.registry_incarnation = incarnation AND t.inventory_digest = (request_binding.head).inventory_digest
     AND t.environment_id = environment AND f.dispatch_nonce_digest = lock_brain_forward.dispatch_nonce_digest
     AND f.dispatch_xid = pg_current_xact_id() AND f.request_binding_digest = v2.brain_forward_request_digest(request_binding)
-    AND v2.brain_forward_request_matches(t,j,request_binding,clock_timestamp())) IS TRUE;
+    AND v2.brain_forward_request_matches(t,j,request_binding)) IS NOT TRUE THEN RETURN NULL; END IF;
+  IF least(j.expires_at,request_binding.deadline) <= clock_timestamp() THEN
+    RAISE EXCEPTION 'brain_read_expired' USING ERRCODE = 'BR001';
+  END IF;
+  IF v2.brain_issuance_live(t,clock_timestamp()) IS NULL THEN RETURN NULL; END IF;
+  RETURN least(j.expires_at,request_binding.deadline);
 END
 $$;
 ALTER FUNCTION v2.lock_brain_forward(uuid,v2.digest,v2.brain_forward_request) OWNER TO v2_brain_issuance_definer;

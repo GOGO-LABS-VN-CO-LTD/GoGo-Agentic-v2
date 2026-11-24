@@ -50,7 +50,7 @@ export type ResolvedBrainExecution = {
   proof?: Readonly<Omit<BrainInvocation, 'brainScopeId' | 'brainId'>>;
 };
 type AdmissionResult = { admission: unknown; grants: unknown; ticket?: BrainReadTicket };
-export type CredentialSearch = Readonly<{ origin: string; mode: string; queryDigest: string; topK: number; deadline: number }>;
+export type CredentialSearch = Readonly<{ mode: string; queryDigest: string; topK: number; deadline: number }>;
 type CredentialAdmission = Readonly<{
   invocation: BrainInvocation;
   search: CredentialSearch;

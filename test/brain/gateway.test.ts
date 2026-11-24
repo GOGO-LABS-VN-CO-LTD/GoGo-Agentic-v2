@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { createActivityBrainCalls } from '../../src/brain/gateway.ts';
+import { BrainIssuanceFailure } from '../../src/brain/issuance-outcome.ts';
 import type { AuthorizedBrainCall, BrainCallRequest, RegisteredSource } from '../../src/brain/call.ts';
 import type { Binding, Candidate, CredentialProvider } from '../../src/brain/adapter.ts';
 import { brainEvidence } from '../../src/brain/context.ts';
@@ -485,4 +486,19 @@ void test('recall requires the protected canonical revision, verification, fresh
   assert.equal((await recall()).kind, 'stale');
   const retrieval = f.gateway(new ScriptedAdapter(manifest, () => success([f.candidate])));
   assert.equal((await retrieval.retrieve(await f.mint(), query, signal)).kind, 'unverified');
+});
+
+void test('F-08 gateway receipts keep issuance and dispatch refusal non-retryable', async () => {
+  for (const kind of ['denied', 'timeout', 'unavailable'] as const) {
+    for (const stage of ['credential', 'dispatch'] as const) {
+      const f = fixture();
+      const refusal = () => { throw new BrainIssuanceFailure(kind); };
+      const adapter = new ScriptedAdapter(manifest, stage === 'dispatch' ? refusal : () => success([]));
+      const gateway = f.gateway(adapter, undefined, stage === 'credential' ? refusal : undefined);
+      const result = await gateway.retrieve(await f.mint(), query, signal);
+      assert.equal(result.kind, kind);
+      assert.equal(result.receipt.retry, kind === 'unavailable' ? 'bounded' : 'never');
+      assert.equal(adapter.calls.length, stage === 'credential' ? 0 : 1);
+    }
+  }
 });

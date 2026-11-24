@@ -357,7 +357,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   const admin = pool();
   let app = pool('test', 'app', 2);
   let recoveryPool = pool('test', 'recovery');
-  const runtimeAdmin = pool('test', 'runtime_admin', 2);
+  let runtimeAdmin = pool('test', 'runtime_admin', 2);
   await bootstrap(admin);
   await seed(admin);
   const recovery = () => new Recovery(recoveryPool, journal);
@@ -1000,8 +1000,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
     await close(app);
     await close(recoveryPool);
+    await close(runtimeAdmin);
     const d1 = { admin: pool(name), app: pool(name, 'app', 2), route: pool(name, 'route_writer', 2), credential: pool(name, 'credential_writer', 2),
-      recovery: pool(name, 'recovery'), brainBroker: pool(name, 'brain_broker', 2), brainIngress: pool(name, 'brain_ingress', 2) };
+      recovery: pool(name, 'recovery'), mutation: pool(name, 'runtime_admin'), brainBroker: pool(name, 'brain_broker', 2), brainIngress: pool(name, 'brain_ingress', 2), brainClaim: pool(name, 'brain_ingress') };
     try {
       const directory = join(temporary, 'd1-journal');
       await mkdir(join(directory, 'ledger'), { recursive: true, mode: 0o700 });
@@ -1016,8 +1017,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await new Recovery(d1.recovery, d1Journal).restore(() => Promise.resolve());
       const bound = (context: TenantContext) => issueFixtureContext(context, d1.admin, d1Journal);
       await brainProviderRegistryCases(suite, {
-        admin: d1.admin, app: d1.app, mutation: runtimeAdmin, route: d1.route, credential: d1.credential, recovery: d1.recovery,
-        brainBroker: d1.brainBroker, brainIngress: d1.brainIngress,
+        admin: d1.admin, app: d1.app, mutation: d1.mutation, route: d1.route, credential: d1.credential, recovery: d1.recovery,
+        brainBroker: d1.brainBroker, brainIngress: d1.brainIngress, brainClaim: d1.brainClaim,
         broker: fixtureBroker(d1.app, d1Journal), journal: d1Journal,
         owner: await bound(contexts.gogo), companyOwner: await bound(contexts.company),
         wrongActor: await bound(contexts.admission), foreignActor: await bound(contexts.b),
@@ -1028,6 +1029,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await inspect(host, sql => sql.query(`DROP DATABASE ${name} WITH (FORCE)`));
       app = pool('test', 'app', 2);
       recoveryPool = pool('test', 'recovery');
+      runtimeAdmin = pool('test', 'runtime_admin', 2);
       broker = fixtureBroker(app, journal);
     }
   });

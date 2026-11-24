@@ -10,6 +10,7 @@ import {
 } from './port.ts';
 import type { BrainReadPort, CapabilityManifest, CitedHit, CitedMemory, EvidenceQuery, Failure, Operation, Result, Usage } from './port.ts';
 import { bindPrivateForward } from './issuance.ts';
+import { BrainIssuanceFailure } from './issuance-outcome.ts';
 import { verifyCandidate } from './verification.ts';
 
 type Data = CapabilityManifest | (CitedHit | CitedMemory)[];
@@ -154,7 +155,7 @@ class BrainGateway implements BrainReadPort {
 
       for (let attempt = 0; attempt < limits.attempts; attempt++) {
         const search = initial.registry && {
-          origin: new URL(binding.endpoint).origin, mode: query.mode, queryDigest: sha256(query.text),
+          mode: query.mode, queryDigest: sha256(query.text),
           topK: query.limit, deadline,
         };
         const live = await bound.reauthorize(signal, search);
@@ -190,8 +191,9 @@ class BrainGateway implements BrainReadPort {
         } });
         try {
           bytes = await adapter.search(request, signal);
-        } catch {
+        } catch (error) {
           checkTime();
+          if (error instanceof BrainIssuanceFailure && !retryable(error.kind)) return { kind: error.kind };
           if (attempt + 1 < limits.attempts && bound.hasRequest()) continue;
           return { kind: 'unavailable' };
         } finally {
@@ -260,8 +262,8 @@ class BrainGateway implements BrainReadPort {
       const result = await Promise.race([run(), interrupted]);
       checkTime();
       return finish(result);
-    } catch {
-      return finish({ kind: signal.aborted ? abortKind() : 'unavailable' });
+    } catch (error) {
+      return finish({ kind: signal.aborted ? abortKind() : error instanceof BrainIssuanceFailure ? error.kind : 'unavailable' });
     } finally {
       clearTimeout(timer);
       if (onAbort) signal.removeEventListener('abort', onAbort);

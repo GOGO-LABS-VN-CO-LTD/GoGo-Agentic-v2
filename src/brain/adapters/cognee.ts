@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { canonicalDigest, sha256 } from '../../contracts/digests.ts';
 import { digest, id, revision } from '../../contracts/scope.ts';
 import { takePrivateForward } from '../issuance.ts';
+import { BrainIssuanceFailure } from '../issuance-outcome.ts';
 import { BindingSchema, CandidateSchema, CredentialSchema, RecallReplySchema, RetrieveReplySchema } from '../adapter.ts';
 import type { BrainAdapter } from '../adapter.ts';
 import { MemoryKey } from '../call.ts';
@@ -324,6 +325,7 @@ function buildSearch(config: z.infer<typeof Config>, manifest: CapabilityManifes
     } catch (error) {
       if (caller.aborted) return fail('cancelled');
       if (signal.aborted) return fail('timeout');
+      if (error instanceof BrainIssuanceFailure) return fail(error.kind);
       if (error instanceof ResponseLimit || error instanceof SyntaxError) {
         return fail('invalid');
       }

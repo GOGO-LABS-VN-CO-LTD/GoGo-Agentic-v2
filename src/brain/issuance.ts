@@ -7,6 +7,7 @@ import type { JournalHead, Sql } from '../persistence/postgres.ts';
 import type { CredentialSearch, RegistrySnapshotSchema } from './call.ts';
 import { brainInvocationDigest, brainInvocationRow } from './invocation.ts';
 import type { BrainInvocation } from './invocation.ts';
+import { BrainIssuanceFailure } from './issuance-outcome.ts';
 
 const ticketBrand: unique symbol = Symbol('BrainReadTicket');
 export type BrainReadTicket = Readonly<{ [ticketBrand]: true; toJSON(): never }>;
@@ -35,7 +36,7 @@ export async function issueBrainReadTicket(sql: Sql, decisionId: string, invocat
         registry_incarnation: registry.registryIncarnation, generation: registry.manifest.generation,
         credential_epoch: registry.credentialEpoch,
         dataset_id: registry.datasetId, manifest_digest: registry.manifestDigest, endpoint_id: registry.endpointId,
-        request_origin: search.origin, query_digest: search.queryDigest, search_mode: search.mode, top_k: search.topK,
+        query_digest: search.queryDigest, search_mode: search.mode, top_k: search.topK,
         head: issuanceHead(bound.head, inventoryDigest),
       }, sha256(raw), new Date(search.deadline),
     ]);
@@ -66,7 +67,7 @@ export async function presentBrainReadTicket<T>(ticket: BrainReadTicket | undefi
   present: (raw: Uint8Array, invocationDigest: string) => Promise<T>): Promise<T> {
   signal.throwIfAborted();
   const bound = ticket && tickets.get(ticket);
-  if (!ticket || !bound || bound.principalId !== principalId || bound.signal !== signal) throw new Error('brain_ticket_invalid');
+  if (!ticket || !bound || bound.principalId !== principalId || bound.signal !== signal) throw new BrainIssuanceFailure('denied');
   tickets.delete(ticket);
   try {
     return await present(bound.raw, bound.invocationDigest);

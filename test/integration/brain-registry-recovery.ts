@@ -1578,6 +1578,15 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
       db.owner.principal.subject.principalId, db.owner.principal.role, environmentId, fixturePolicyDigest, sha256('d2-legacy-target')]));
     const source = await readFile(new URL('../../migrations/0035_brain_credential_issuance.sql', import.meta.url), 'utf8');
     await assert.rejects(withConnection(target, client => transaction(client, async sql => {
+      // Registry audit is granted transitively to v2_owner. It must never inherit a D2 definer itself.
+      await sql.query('CREATE ROLE d2_membership_bridge NOLOGIN');
+      await sql.query('GRANT v2_brain_receipt_definer TO d2_membership_bridge');
+      await sql.query('GRANT d2_membership_bridge TO v2_registry_audit');
+      await sql.query('SET LOCAL ROLE v2_owner');
+      await sql.query(source);
+    })), { code: '42501', message: 'brain_issuance_runtime_membership' });
+    assert.deepEqual(await history(), upgraded);
+    await assert.rejects(withConnection(target, client => transaction(client, async sql => {
       await sql.query('SET LOCAL ROLE v2_owner');
       await sql.query(source);
       await sql.query('SELECT 1/0');

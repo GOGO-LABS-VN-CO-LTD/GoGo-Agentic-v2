@@ -333,7 +333,7 @@ const recovery033Manifest: ReadonlyMap<string, string> = new Map([
 
 const recovery035Manifest: ReadonlyMap<string, string> = new Map([
   ...recovery033Manifest,
-  ['0035_brain_credential_issuance.sql', 'e004e26d3474940f10553af4ff55ba2c8efdc3aba811b01e9c5894a6e2dc5909'],
+  ['0035_brain_credential_issuance.sql', 'd53206eafbf2108bbf51295ad504875a7116e69a057a3ca5ad2ee15ff5e1bf6b'],
 ]);
 
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys,

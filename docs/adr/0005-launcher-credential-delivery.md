@@ -75,9 +75,15 @@ Close launcher admission, drain turns whose verified-stop receipts are complete,
 
 ## Required review and Owner signature
 
-The Fable confirmation on `51e5b46151cd23ab4563dcdb891d64f8e539e036` requested changes. The rootful hosted pass belongs to that committed base. Promotion of a new digest requires the corresponding qualification evidence. Fable independently reviews the exact head for source-FD races, helper privilege and image binding, cross-slot mounts, secret residue and inspection exposure, late creates, restart reconciliation, and release ordering.
+Review and evidence for the code this ADR describes, which is identical to head `f5e5be12336748a531c0971b6e550626adebbb6b` (the commit that signs this digest changes this ADR file only):
 
-After that review, the Owner signs the digest and explicitly accepts:
+- Hosted rootful CI (real Docker daemon) is green 11/11 on `f5e5be12336748a531c0971b6e550626adebbb6b`, CI run `45337144457`, including `integration-launcher`, `integration-postgres` and `integration-temporal-lifecycle`.
+- Fable security re-read of `f5e5be1` (after the Astra SA fix and the test expectation correction) returned `clean`: no P0, P1 or P2. S-12, S-13 and S-14 are fixed. The three new P3 findings are S-15 (an agent that was created but fails its first inspect is quarantined, so its credential copy stays on the daemon until an operator removes it), S-16 (a tenant with no binding briefly holds the provider slot on each attempt before `prepare` rejects it, with no quarantine and no Docker call) and S-17 (this section; fixed by this text).
+- Not yet qualified on this head: the Linux guest rootless lane (the lane of the original `EACCES` failure) and Docker Desktop. Promotion of this change to those lanes requires the corresponding evidence listed above; this signature does not substitute for it.
+
+Fable reviews the exact head, and re-reviews on any later change, for source-FD races, helper privilege and image binding, cross-slot mounts, secret residue and inspection exposure, late creates, restart reconciliation, and release ordering.
+
+After that review, the Owner signs the digest of this file and explicitly accepts:
 
 1. the operator and selected Docker daemon as the remaining trusted domain;
 2. namespace-root use only inside the pinned helper with sole `CHOWN` capability, never for the agent;
@@ -87,10 +93,11 @@ After that review, the Owner signs the digest and explicitly accepts:
 6. any bounded window for real Codex/Claude login verification; and
 7. rollback by closing admission and draining/quarantining before restoring a qualified compatible pair; and
 8. the exact tenant/provider-to-login map, including intentional sharing, and which trusted principals may modify every credential path component pending FD-relative traversal;
-9. same-host, same-PID-namespace local locking, stable Docker endpoint, drained protocol migration, review of legacy bindings and receipts, and the lease-check-to-RPC interval.
+9. same-host, same-PID-namespace local locking, stable Docker endpoint, drained protocol migration, review of legacy bindings and receipts, and the lease-check-to-RPC interval; and
+10. the two bounded residuals S-15 and S-16 above: a quarantined agent that failed its first inspect keeps its credential copy on the daemon until an operator reconciles it, and an unmapped tenant briefly holds the provider slot on each attempt before being rejected.
 
 ## Dispositions
 
 | Decision record | Architect | Security | Owner |
 | --- | --- | --- | --- |
-| ADR 0005, launcher credential delivery | Proposed by Astra design | Pending Fable exact-head review | Pending digest-bound signature |
+| ADR 0005, launcher credential delivery | Proposed by Astra design | Fable re-read of `f5e5be1`: `clean` (P3 only) | Pending digest-bound signature |

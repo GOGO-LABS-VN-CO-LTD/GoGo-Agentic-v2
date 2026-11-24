@@ -5,6 +5,7 @@ comes from the leaf the raw client presented, the full method must belong to the
 the control readback must show the state change specific to that action. Anything else exits non-zero.
 """
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -71,7 +72,8 @@ def readback(receipt):
     if action == "operator-search-attributes":
         adding = path.endswith("/AddSearchAttributes")
         return same_namespace(before, after) and text(before.get("attribute")) and after.get("attribute") == before["attribute"] \
-            and before.get("type") == (None if adding else KEYWORD) and after.get("type") == (KEYWORD if adding else None)
+            and "type" in before and "type" in after \
+            and before["type"] == (None if adding else KEYWORD) and after["type"] == (KEYWORD if adding else None)
     if action == "start-undeclared-workflow":
         manifest, run = receipt["manifest"], after.get("execution", {})
         return same_namespace(before, after) and receipt["namespace"] == manifest["namespace"] \
@@ -82,6 +84,11 @@ def readback(receipt):
 
 
 receipt = json.load(sys.stdin)
+manifest = receipt["manifest"]
+assert manifest["namespace"] == receipt["namespace"], "manifest belongs to another fixture"
+# Match the compact UTF-8 JSON bytes hashed by the fixture producer.
+manifest_bytes = json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+assert receipt["manifestDigest"] == hashlib.sha256(manifest_bytes).hexdigest(), "fixture manifest digest mismatch"
 action = receipt["action"]
 assert action in SUITE_API_DENIALS and set(ACTION_METHODS) == set(SUITE_API_DENIALS), action
 assert receipt["rpc"]["path"] in ACTION_METHODS[action], (action, receipt["rpc"]["path"])

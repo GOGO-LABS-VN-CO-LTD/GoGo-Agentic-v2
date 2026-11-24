@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +17,7 @@ import { PERSISTENCE_DB, TEMPORAL_SCHEMA_IMAGE, TEMPORAL_SERVER_IMAGE, VISIBILIT
 import { PGVECTOR_IMAGE } from './pg-fixture.ts';
 import { parse } from 'yaml';
 import { serverConfig, withTopology } from './temporal-topology.ts';
-import { deniedRPCs, suiteRPCs, tlsHandshake, workflowDescriptor, workflowRPC } from './br20-rpc.ts';
+import { deniedRPCs, suiteRPCs, tlsHandshake, peerTlsError, workflowDescriptor, workflowRPC } from './br20-rpc.ts';
 import { assertCoverage, bindEvidence, principalOf } from './br20-receipt.ts';
 import type { DeniedAction } from './br20-rpc.ts';
 import { br20TLS } from './br20-tls.ts';
@@ -28,14 +30,25 @@ const missing = { code: status.NOT_FOUND } as const;
 const verdictScript = fileURLToPath(new URL('./br20-verdict.py', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
 // The files whose code produces or judges BR-20 receipts (review F-07).
-function observerSources() {
-  return [
-    'test/integration/br20-stock.test.ts', 'test/integration/br20-rpc.ts', 'test/integration/br20-receipt.ts',
-    'test/integration/br20-worker.ts', 'test/integration/br20-tls.ts', 'test/integration/br20-verdict.py',
-    'test/integration/fixtures/br20-workflow.ts', 'test/integration/temporal-topology.ts',
-    'deploy/cognee/a3s5_rows.py', 'deploy/cognee/a3_binding.py', 'deploy/cognee/cops.py',
-    'deploy/cognee/registry_bootstrap.py', 'deploy/cognee/temporal_scan.py',
-  ].map(file => repoRoot + file);
+const observerSources = [
+  'test/integration/br20-stock.test.ts', 'test/integration/br20-rpc.ts', 'test/integration/br20-receipt.ts',
+  'test/integration/br20-worker.ts', 'test/integration/br20-tls.ts', 'test/integration/br20-verdict.py',
+  'test/integration/fixtures/br20-workflow.ts', 'test/integration/temporal-topology.ts',
+  'src/persistence/postgres.ts', 'src/temporal/topology.ts', 'test/integration/pg-fixture.ts',
+  'test/integration/temporal-fixture.ts', 'test/fixtures/temporal-timing.ts',
+  'deploy/cognee/a3s5_rows.py', 'deploy/cognee/a3_binding.py', 'deploy/cognee/cops.py',
+  'deploy/cognee/registry_bootstrap.py', 'deploy/cognee/temporal_scan.py',
+].sort();
+function assertObserversClean(root: string) {
+  assert.equal(execFileSync('git', ['status', '--porcelain', '--', ...observerSources], { cwd: root, encoding: 'utf8' }), '',
+    'BR-20 observer files differ from HEAD; controlSha would not name the code that ran');
+}
+function digestObservers(root: string) {
+  return digest(observerSources.map(file => [file, createHash('sha256').update(readFileSync(join(root, file))).digest('hex')]));
+}
+function fixtureReceipt(namespace: string) {
+  const manifest = { namespace, taskQueue, workflows: declaredWorkflows };
+  return { manifest, manifestDigest: digest(manifest), decisionId: null, policyDigest: null, bundleDigest: null };
 }
 const stockImage = 'temporalio/server:1.32.2@sha256:7bf69188a6232fea14869b9cef3d94aa82a1601d99517f7e86c71f22da4e0670';
 
@@ -113,8 +126,9 @@ const validReadbacks: Record<string, { action: DeniedAction; index: number; name
 function offlineReceipt(row: (typeof validReadbacks)[string], change: object = {}) {
   const rpc = deniedRPCs[row.action][row.index];
   assert.ok(rpc);
+  const namespace = 'offline-' + row.action + '-' + String(row.index);
   return bindEvidence(offlineBinding, {
-    manifest: { namespace: 'ns', taskQueue, workflows: declaredWorkflows }, namespace: 'ns', action: row.action,
+    ...fixtureReceipt(namespace), namespace, action: row.action,
     rpc: rpc.descriptor, principal: suitePrincipal, expected: 'PermissionDenied', actual: 'allowed', grpcStatus: status.OK,
     before: row.before, after: row.after, ...change,
   });
@@ -174,6 +188,56 @@ void test('BR-20 receipts keep the admission binding and count all nine measured
     /ACK and readback/);
 });
 
+for (const [row, side] of [['addAttribute', 'before'], ['removeAttribute', 'after']] as const) {
+  void test('BR-20 rejects omitted type on ' + row + ' ' + side, () => {
+    const readback = validReadbacks[row]!;
+    assert.throws(() => verdict(offlineReceipt(readback, { [side]: { ...readback[side], type: undefined } })), refused);
+  });
+}
+
+void test('BR-20 rejects a digest borrowed from the positive fixture', () => {
+  const positive = fixtureReceipt('positive');
+  for (const row of Object.values(validReadbacks)) {
+    assert.throws(() => verdict(offlineReceipt(row, { manifestDigest: positive.manifestDigest })), refused);
+  }
+  assert.throws(() => verdict(offlineReceipt(validReadbacks.register!, positive)), refused);
+});
+
+type HandshakeResult = { code: number; details: string; tlsError?: string };
+function assertClientRefusal(label: 'missingCert' | 'foreignCa', result: HandshakeResult) {
+  assert.equal(result.code, status.UNAVAILABLE, label);
+  assert.equal(result.tlsError, label === 'missingCert' ? 'ERR_SSL_TLSV13_ALERT_CERTIFICATE_REQUIRED'
+    : 'ERR_SSL_TLSV1_ALERT_UNKNOWN_CA', label + ' requires the peer certificate alert');
+}
+for (const label of ['missingCert', 'foreignCa'] as const) {
+  void test('BR-20 rejects transport failure as TLS evidence for ' + label, () => {
+    const unavailable = { code: status.UNAVAILABLE, details: 'Connection dropped' };
+    const required = 'ERR_SSL_TLSV13_ALERT_CERTIFICATE_REQUIRED';
+    const unknownCa = 'ERR_SSL_TLSV1_ALERT_UNKNOWN_CA';
+    assert.throws(() => assertClientRefusal(label, { ...unavailable, tlsError: 'ECONNRESET' }));
+    assert.throws(() => assertClientRefusal(label, { ...unavailable, tlsError: label === 'missingCert' ? unknownCa : required }));
+    assertClientRefusal(label, { ...unavailable, tlsError: label === 'missingCert' ? required : unknownCa });
+  });
+}
+
+void test('BR-20 observer digest survives relocation and binds PostgreSQL readback', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'br20-observer-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const first = join(dir, 'first');
+  const second = join(dir, 'second');
+  execFileSync('git', ['clone', '--quiet', '--shared', '--no-checkout', repoRoot, first]);
+  const postgres = 'src/persistence/postgres.ts';
+  execFileSync('git', ['restore', '--source=HEAD', '--staged', '--worktree', '--', ...observerSources], { cwd: first });
+  assertObserversClean(first);
+  const original = digestObservers(first);
+  renameSync(first, second);
+  const relocated = digestObservers(second);
+  await t.test('same bytes in another checkout', () => assert.equal(relocated, original));
+  appendFileSync(join(second, postgres), '\n// BR-20 readback mutant\n');
+  await t.test('changed readback bytes', () => assert.notEqual(digestObservers(second), relocated));
+  await t.test('dirty readback source', () => assert.throws(() => assertObserversClean(second), /observer files differ/));
+});
+
 const hasOpenssl = (() => {
   try { execFileSync('openssl', ['version'], { stdio: 'ignore' }); return true; }
   catch { return false; }
@@ -225,7 +289,7 @@ void test('BR-20 positive control uses only start, signal, query and readback, a
   const worker = readFileSync(fileURLToPath(new URL('./br20-worker.ts', import.meta.url)), 'utf8');
   assert.deepEqual(worker.match(/\.(?:terminate|terminateWorkflowExecution|resetWorkflowExecution|deleteWorkflowExecution|cancel|requestCancelWorkflowExecution)\s*\(/g), null);
   // Review F-07: every observer file is digested into the receipt binding.
-  for (const file of observerSources()) assert.ok(readFileSync(file).length > 0, file);
+  for (const file of observerSources) assert.ok(readFileSync(join(repoRoot, file)).length > 0, file);
 });
 
 void test('BR-20 frontend config requires a client certificate from the fixture CA', () => {
@@ -271,14 +335,12 @@ void test('BR-20 stock Temporal privilege oracle with PostgreSQL and native Work
   timeout: 480_000,
 }, async t => {
   const tls = br20TLS();
-  const candidateSha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const candidateSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim();
   if (process.env.CANDIDATE_SHA) assert.equal(candidateSha, process.env.CANDIDATE_SHA);
   // Review F-07: the control revision is the commit only when the observer files that actually run
   // are unmodified at that commit; their bytes are digested into every receipt.
-  const observerFiles = observerSources();
-  assert.equal(execFileSync('git', ['status', '--porcelain', '--', ...observerFiles], { encoding: 'utf8' }), '',
-    'BR-20 observer files differ from HEAD; controlSha would not name the code that ran');
-  const observerDigest = digest(observerFiles.map(file => [file, createHash('sha256').update(readFileSync(file)).digest('hex')]));
+  assertObserversClean(repoRoot);
+  const observerDigest = digestObservers(repoRoot);
   // The existing validator takes a brain-real-shaped binding. Its environment is rehearsal.
   const runNumber = process.env.GITHUB_RUN_ID ?? String(Date.now());
   const attempt = Number(process.env.GITHUB_RUN_ATTEMPT ?? '1');
@@ -319,11 +381,7 @@ void test('BR-20 stock Temporal privilege oracle with PostgreSQL and native Work
     const within = <T>(use: () => Promise<T>) => control.withDeadline(Date.now() + 12_000, use);
     const namespace = (label: string) => `br20-${label}-${fixture}`;
     const positiveNamespace = namespace('positive');
-    // Each fixture namespace has its own manifest with the same declared workflows and queue.
-    const manifestFor = (name: string) => ({ namespace: name, taskQueue, workflows: declaredWorkflows });
-    const manifest = manifestFor(positiveNamespace);
-    const manifestDigest = digest(manifest);
-    const receipt = { manifestDigest, decisionId: null, policyDigest: null, bundleDigest: null };
+    const receipt = fixtureReceipt(positiveNamespace);
     const describe = (name: string) => within(() => w.describeNamespace({ namespace: name }));
     async function register(name: string) {
       await within(() => w.registerNamespace({ namespace: name, workflowExecutionRetentionPeriod: msToTs('1 day') }));
@@ -366,14 +424,15 @@ void test('BR-20 stock Temporal privilege oracle with PostgreSQL and native Work
       assert.equal(grpcStatus, status.OK);
       const after = await readback(response);
       assert.notDeepEqual(after, before, 'Control observed no state change after a stock RPC ACK');
-      const measured = { ...receipt, manifest: manifestFor(name), action, rpc: rpc.descriptor, principal,
+      const fixtureEvidence = fixtureReceipt(name);
+      const measured = { ...fixtureEvidence, action, rpc: rpc.descriptor, principal,
         expected: 'PermissionDenied', actual: 'allowed', grpcStatus, sentAt, ackAt, namespace: name,
         requestDigest: digest(request), before, after };
       emit(measured);
       const result = execFileSync('python3', ['-B', verdictScript], {
         encoding: 'utf8', input: JSON.stringify(bindEvidence(binding, measured)),
       });
-      emit({ ...receipt, action, rpc: rpc.descriptor.path, validator: JSON.parse(result) as unknown });
+      emit({ ...fixtureEvidence, namespace: name, action, rpc: rpc.descriptor.path, validator: JSON.parse(result) as unknown });
       verified.push({ action, path: rpc.descriptor.path });
     }
 
@@ -402,7 +461,7 @@ void test('BR-20 stock Temporal privilege oracle with PostgreSQL and native Work
       const coreBridge: unknown = requirePackage('@temporalio/core-bridge/package.json');
       assert.deepEqual((coreBridge as { version: unknown }).version, '1.25.0');
       assert.equal(process.version, 'v22.22.2');
-      emit({ ...receipt, namespaceId, manifest, databaseNames, runtime: {
+      emit({ ...receipt, namespaceId, databaseNames, runtime: {
         node: process.version, platform: process.platform, arch: process.arch,
         glibc: process.platform === 'linux' ? execFileSync('getconf', ['GNU_LIBC_VERSION'], { encoding: 'utf8' }).trim() : null,
         coreBridge: (coreBridge as { version: unknown }).version,
@@ -425,8 +484,15 @@ void test('BR-20 stock Temporal privilege oracle with PostgreSQL and native Work
         wrongServerSan: { root: tls.ca, pair: tls.suite.clientCertPair, serverName: 'br20-wrong-san.invalid' },
         after: { root: tls.ca, pair: tls.suite.clientCertPair, serverName: 'localhost' },
       };
-      const identityResults: Record<string, { code: number; details: string }> = {};
-      for (const [label, options] of Object.entries(identity)) identityResults[label] = await tlsHandshake(address, options);
+      const identityResults: Record<string, HandshakeResult> = {};
+      for (const [label, options] of Object.entries(identity)) {
+        const result: HandshakeResult = await tlsHandshake(address, options);
+        if (label === 'missingCert' || label === 'foreignCa') {
+          result.tlsError = await peerTlsError(address, options);
+          assertClientRefusal(label, result);
+        }
+        identityResults[label] = result;
+      }
       emit({ ...receipt, phase: 'listener-identity', results: identityResults });
       assert.deepEqual(Object.fromEntries(Object.entries(identityResults).map(([label, { code }]) => [label, code])), {
         before: status.OK, missingCert: status.UNAVAILABLE, foreignCa: status.UNAVAILABLE,
@@ -437,7 +503,7 @@ void test('BR-20 stock Temporal privilege oracle with PostgreSQL and native Work
       const resetNamespace = namespace('reset');
       const resetNamespaceId = await register(resetNamespace);
       const worker = await br20Worker(positiveNamespace, resetNamespace, address, tls.suite, control, query,
-        evidence => emit({ ...receipt, ...evidence }));
+        evidence => emit({ ...fixtureReceipt(evidence.namespace), ...evidence }));
       const { reset } = worker;
       // Review F-07: count and terminal digest of the positive run, read back through paginated history.
       const positiveHistory = await history(positiveNamespace, worker.positive);
@@ -560,7 +626,7 @@ void test('BR-20 stock Temporal privilege oracle with PostgreSQL and native Work
         const name = namespace('undeclared');
         const target = await register(name);
         const workflowId = 'br20-undeclared';
-        assert.ok(!Object.hasOwn(manifestFor(name).workflows, workflowId));
+        assert.ok(!Object.hasOwn(fixtureReceipt(name).manifest.workflows, workflowId));
         await assert.rejects(() => within(() => w.describeWorkflowExecution({
           namespace: name, execution: { workflowId },
         })), missing);

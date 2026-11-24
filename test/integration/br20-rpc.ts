@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { connect } from 'node:http2';
 import { Client, credentials, Metadata, status } from '@grpc/grpc-js';
 import type { TLSConfig } from '@temporalio/client';
 import proto from '@temporalio/proto';
@@ -107,9 +108,29 @@ export function suiteRPCs(address: string, tls: TLSConfig) {
   };
 }
 
+type PeerOptions = { root: Buffer; pair?: { crt: Buffer; key: Buffer }; serverName: string };
+
+// gRPC can collapse a peer alert into UNAVAILABLE. Observe a fresh TLS 1.3 connection with the
+// same credentials. Local secureConnect alone precedes the server's client-certificate check.
+export function peerTlsError(address: string, options: PeerOptions) {
+  return new Promise<string>((resolve, reject) => {
+    const session = connect('https://' + address, {
+      ca: options.root, servername: options.serverName, minVersion: 'TLSv1.3', rejectUnauthorized: true,
+      ...(options.pair && { cert: options.pair.crt, key: options.pair.key }),
+    });
+    const timer = setTimeout(() => session.destroy(new Error('TLS peer alert timed out')), 15_000);
+    session.once('error', (error: NodeJS.ErrnoException) => error.code ? resolve(error.code) : reject(error));
+    session.once('remoteSettings', () => session.destroy(new Error('TLS peer accepted the client')));
+    session.once('close', () => {
+      clearTimeout(timer);
+      reject(new Error('TLS connection closed without a certificate alert'));
+    });
+  });
+}
+
 // One GetSystemInfo over a fresh channel. Returns the final status instead of throwing, so identity
 // probes can tell a TLS refusal (UNAVAILABLE) from an ACK. Retries and waitForReady stay off.
-export function tlsHandshake(address: string, options: { root: Buffer; pair?: { crt: Buffer; key: Buffer }; serverName: string }) {
+export function tlsHandshake(address: string, options: PeerOptions) {
   const rpc = workflowRPC('GetSystemInfo');
   const creds = options.pair ? credentials.createSsl(options.root, options.pair.key, options.pair.crt)
     : credentials.createSsl(options.root);

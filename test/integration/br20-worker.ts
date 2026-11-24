@@ -25,7 +25,7 @@ export const declaredWorkflows = Object.freeze({
 // workflow-reset probe never adds runs to the positive namespace (review F-05).
 export async function br20Worker(
   namespace: string, resetNamespace: string, address: string, tls: ReturnType<typeof br20TLS>['suite'],
-  control: Connection, query: Connection, diagnostic: (evidence: object) => void,
+  control: Connection, query: Connection, diagnostic: (evidence: { namespace: string } & Record<string, unknown>) => void,
 ) {
   const { MetricsBuffer, NativeConnection, Runtime, Worker } = await import('@temporalio/worker');
   const metrics = new MetricsBuffer();
@@ -37,7 +37,7 @@ export async function br20Worker(
   // long poll still in flight is a request but not a completion. Success = completions - failures.
   type Calls = { requests: number; completions: number; failures: Record<string, number> };
   const succeeded = ({ completions, failures }: Calls) => completions - Object.values(failures).reduce((a, b) => a + b, 0);
-  async function trace(phase: string, required: string[] = []) {
+  async function trace(phase: string, required: string[] = [], ns = namespace) {
     const operations = new Map<string, Calls>();
     const drain = () => {
       for (const { metric, attributes, value } of metrics.retrieveUpdates()) {
@@ -65,7 +65,7 @@ export async function br20Worker(
       drain();
     }
     diagnostic({
-      phase,
+      phase, namespace: ns,
       operations: [...operations].map(([method, calls]) => {
         // An operation outside the pinned WorkflowService descriptors is recorded, not dropped.
         return { rpc: workflowDescriptor(method) ?? { method, source: 'unpinned' }, ...calls, succeeded: succeeded(calls) };
@@ -133,13 +133,13 @@ export async function br20Worker(
       // 80% of the 15 s heartbeat timeout.
       maxHeartbeatThrottleInterval: '1 second',
     });
-    await trace(phase + '-startup');
+    await trace(phase + '-startup', [], ns);
     let completed = false;
     try {
       const result = await worker.runUntil(async () => {
         try {
           const value = await use();
-          await trace(phase, expected);
+          await trace(phase, expected, ns);
           return value;
         } finally {
           firstAttempt.release();
@@ -149,7 +149,7 @@ export async function br20Worker(
       return result;
     } finally {
       // Core awaits the ShutdownWorker RPC inside Worker shutdown, before runUntil settles.
-      await trace(phase + '-drain', completed ? ['ShutdownWorker'] : []);
+      await trace(phase + '-drain', completed ? ['ShutdownWorker'] : [], ns);
     }
   }
 
@@ -196,7 +196,7 @@ export async function br20Worker(
       assert.equal(failedTask.workflowTaskFailedEventAttributes?.failure?.message, 'br20-fixture-workflow-task-failure');
       // No terminate (review F-04): §2 gives control only the locked signal/cancel steps. The run ends by
       // its declared 45 s execution timeout, or with the disposable fixture.
-      diagnostic({ phase: 'workflow-task-failed', workflowId: failed.workflowId, temporalRunId: failedRunId,
+      diagnostic({ phase: 'workflow-task-failed', namespace, workflowId: failed.workflowId, temporalRunId: failedRunId,
         eventId: failedTask.eventId.toString(), eventType: failedTask.eventType });
 
       const { handle: canceled, runId: canceledRunId } = await start('br20-cancel', '45 seconds');
@@ -205,7 +205,7 @@ export async function br20Worker(
       assert.equal(await boundDeadline(() => canceled.result()), 'br20-canceled');
       const cancelEvent = (await boundDeadline(() => canceled.fetchHistory())).events?.find(event => event.activityTaskCanceledEventAttributes);
       assert.ok(cancelEvent?.eventId);
-      diagnostic({ phase: 'activity-task-canceled', workflowId: canceled.workflowId, temporalRunId: canceledRunId,
+      diagnostic({ phase: 'activity-task-canceled', namespace, workflowId: canceled.workflowId, temporalRunId: canceledRunId,
         eventId: cancelEvent.eventId.toString(), eventType: cancelEvent.eventType });
     }, 'terminal-task-reports', ['RespondWorkflowTaskFailed', 'RespondActivityTaskCanceled']);
 

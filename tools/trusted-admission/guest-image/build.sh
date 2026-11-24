@@ -155,6 +155,7 @@ jq -er '.images[] | "\(.ref) \(.amd64)"' "$lockfile" > "$payload/images.txt"
   done
   printf 'NODE_VERSION=%q\nNPM_VERSION=%q\nNPM_REGISTRY=%q\n' "$(lock .node.version)" "$(lock .node.npm)" "$(lock .npmRegistry)"
   printf 'KERNEL_ABI=%q\nKERNEL_VERSION=%q\n' "$(lock .kernel.abi)" "$(lock .kernel.version)"
+  printf 'KERNEL_IMAGE_SHA256=%q\nKERNEL_MODULES_SHA256=%q\n' "$(lock .kernel.imageSha256)" "$(lock .kernel.modulesSha256)"
   printf 'KERNEL_PURGE=(%s)\n' "$(jq -er '.kernel.purge | map(@sh) | join(" ")' "$lockfile")"
 } > "$payload/lock.env"
 # No default cloud user: uid 1000 is reserved for admission, created by provision.sh.

@@ -33,6 +33,8 @@ export const lockSchema = z.strictObject({
   kernel: z.strictObject({
     abi: z.string().regex(/^\d+\.\d+\.\d+-\d+-generic$/),
     version: z.string().regex(/^\d+\.\d+\.\d+-\d+\.\d+$/),
+    // Snapshot Packages sha256 of the two pinned .debs; provision.sh compares apt-cache show before installing.
+    imageSha256: hex, modulesSha256: hex,
     purge: z.array(z.string().regex(/^linux-[a-z0-9][a-z0-9.+-]*$/)).min(1),
   }),
   docker: z.strictObject({

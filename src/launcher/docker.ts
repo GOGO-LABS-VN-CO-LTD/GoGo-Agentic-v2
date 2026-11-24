@@ -628,8 +628,8 @@ export class DockerLauncher {
   async reconcile(): Promise<CredentialReconciliation[]> {
     const records = this.inventory.records();
     if (!records.length) return [];
-    await this.#daemon();
     const outcomes: CredentialReconciliation[] = [];
+    let daemonVerified = false;
     for (let record of records) {
       const outcome = (released: boolean) => outcomes.push({ provider: record.provider, slotNonce: record.slotNonce,
         tenant: record.tenant, request: record.request, released });
@@ -643,6 +643,15 @@ export class DockerLauncher {
       if (record.phase === 'released') {
         outcome(true);
         continue;
+      }
+      if (!Object.values(record.dispatched).some(Boolean)) {
+        update({ phase: 'released', verifiedRemoval: { agent: true, helper: true, holder: true, volume: true } });
+        outcome(true);
+        continue;
+      }
+      if (!daemonVerified) {
+        await this.#daemon();
+        daemonVerified = true;
       }
       if (record.daemonId !== this.config.daemonId) {
         quarantine();
@@ -965,6 +974,10 @@ export class DockerLauncher {
           return false;
         };
         if (!delivery) return false;
+        if (!Object.values(delivery.dispatched).some(Boolean)) {
+          update({ phase: 'released', verifiedRemoval: { agent: true, helper: true, holder: true, volume: true } });
+          return true;
+        }
         const preserveQuarantine = uncertain && identity !== undefined && !identityVerified;
         if (uncertain && !identity) {
           const found = await this.#findContainer(name);

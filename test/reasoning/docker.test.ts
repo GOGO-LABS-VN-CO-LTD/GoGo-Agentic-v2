@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { cliArgs } from '../../src/reasoning/routes.ts';
+import { PRE_TURN_AUTH_EXIT } from '../../src/launcher/pins.ts';
 import { dockerClient, dockerInspectAbsentOutput, dockerObjectAbsent, DockerLauncher, LauncherError,
   PreStartLauncherError } from '../../src/launcher/docker.ts';
 import type { DockerClient } from '../../src/launcher/docker.ts';
@@ -19,6 +20,7 @@ import type { ReasoningStore, TurnRequest } from '../../src/reasoning/store.ts';
 import type { Collected } from '../../src/context/collection.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import { end, evidence, gogo, planPath, start } from '../contracts/fixtures.ts';
+import { launcherFixture } from '../integration/g2-regressions.ts';
 
 const image = 'sha256:' + 'a'.repeat(64);
 const containerId = 'b'.repeat(64);
@@ -28,6 +30,21 @@ const token = { attemptId: 'attempt-1', leaseId: 'lease-1', leaseEpoch: 5 };
 const mountError = 'docker: Error response from daemon: invalid mount config for type "bind": bind source path does not exist: /host_mnt/fixture/tree';
 const fixtureEntrypoint = ['node', '--disable-warning=ExperimentalWarning', '--experimental-strip-types',
   '/opt/agent/container-entry.ts'];
+
+void test('legacy launcher fixture releases a fully removed credential delivery after provider refusal', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'v2-legacy-launcher-cleanup-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, '.codex'));
+  await writeFile(join(root, '.codex/auth.json'), '{}', { mode: 0o600 });
+  await mkdir(join(root, 'tree'));
+  const nonce = randomUUID();
+  const { launcher } = launcherFixture(root, () => Promise.resolve(PRE_TURN_AUTH_EXIT));
+  const prepared = await launcher.prepare({ provider: 'codex', tenant: canonicalDigest(gogo), request: 'refusal', nonce },
+    'investigator', join(root, 'tree'), JSON.stringify({ evidence: [{ ref: {}, text: 'sample' }] }));
+  assert.equal((await prepared.start(token, t.signal)).code, PRE_TURN_AUTH_EXIT);
+  assert.equal(await prepared.cleanup(), true);
+  assert.equal(launcher.inventory.read(nonce)?.phase, 'released');
+});
 
 void test('Docker absence messages bind the exact object across legacy and daemon-get formats', () => {
   const volume = 'v2-login-00000000-0000-4000-8000-000000000000';
@@ -446,8 +463,8 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
       const prepared = await prepare();
       await assert.rejects(prepared.start(token, t.signal), /credential_volume_state_unknown/);
       assert.equal(calls.some(args => args[0] === 'volume' && args[1] === 'ls'), false);
-      volumeInspectFault = undefined;
       assert.equal(await prepared.cleanup(), true);
+      volumeInspectFault = undefined;
     }
   });
 
@@ -502,7 +519,7 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     volumeExists = true;
     const duplicate = await prepare();
     await assert.rejects(duplicate.start(token, t.signal), /credential_volume_exists/);
-    assert.equal(await duplicate.cleanup(), false);
+    assert.equal(await duplicate.cleanup(), true, 'an undispatched collision must not quarantine the provider slot');
     assert.equal(volumeExists, true, 'pre-existing volume must not be removed');
     volumeExists = false;
 
@@ -855,4 +872,47 @@ void test('DockerLauncher.reconcile releases only after canonical same-daemon ab
     ], `missing inspect output ${JSON.stringify(missingOutput)}`);
     assert.equal(launcher.inventory.read(nonce)?.phase, 'released');
   }
+});
+
+void test('credential reconciliation releases durable no-dispatch proof but quarantines dispatched unknown state', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'v2-reconcile-dispatch-boundary-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const record = (nonce: string, dispatched: boolean) => ({ version: 1 as const, revision: 0, slotNonce: nonce,
+    attemptId: 'attempt', leaseId: 'lease', leaseEpoch: 1, tenant: 'tenant', request: 'request', daemonId: 'daemon',
+    provider: 'codex' as const, source: 'provider_login' as const, sourceBytes: 10, imageId: image,
+    volumeName: `v2-login-${nonce}`, holderName: `v2-login-holder-${nonce}`, helperName: `v2-login-helper-${nonce}`,
+    holderId, helperId, agentId: containerId, agentCommand: ['codex'],
+    dispatched: { volume: dispatched, holder: dispatched, helper: dispatched, agent: dispatched },
+    phase: dispatched ? 'agent_started' as const : 'intent' as const,
+    verifiedRemoval: { agent: false, helper: false, holder: false, volume: false }, updatedAt: new Date().toISOString() });
+
+  let undispatchedDockerCalls = 0;
+  const undispatchedNonce = randomUUID();
+  const undispatched = new DockerLauncher(() => {
+    undispatchedDockerCalls++;
+    return Promise.reject(new Error('Docker must not be consulted for durable no-dispatch proof'));
+  }, { image, egressImage: image, operatorHome: root, daemonId: 'daemon', egressPrefix: 'fixture',
+    credentialState: join(root, 'undispatched') });
+  undispatched.inventory.write(record(undispatchedNonce, false), true);
+  assert.deepEqual(await undispatched.reconcile(), [
+    { provider: 'codex', slotNonce: undispatchedNonce, tenant: 'tenant', request: 'request', released: true },
+  ]);
+  assert.equal(undispatchedDockerCalls, 0);
+  assert.equal(undispatched.inventory.read(undispatchedNonce)?.phase, 'released');
+
+  const dispatchedNonce = randomUUID();
+  const unknown: DockerClient = args => {
+    if (args[0] === 'info') return Promise.resolve({ code: 0, output: 'daemon', interrupted: false });
+    if (args[0] === 'container' && args[1] === 'ls') {
+      return Promise.resolve({ code: 1, output: '', stderr: 'fixture Docker unavailable', interrupted: false });
+    }
+    return Promise.reject(new Error(`unexpected Docker call: ${args.slice(0, 2).join(' ')}`));
+  };
+  const dispatched = new DockerLauncher(unknown, { image, egressImage: image, operatorHome: root, daemonId: 'daemon',
+    egressPrefix: 'fixture', credentialState: join(root, 'dispatched') });
+  dispatched.inventory.write(record(dispatchedNonce, true), true);
+  assert.deepEqual(await dispatched.reconcile(), [
+    { provider: 'codex', slotNonce: dispatchedNonce, tenant: 'tenant', request: 'request', released: false },
+  ]);
+  assert.equal(dispatched.inventory.read(dispatchedNonce)?.phase, 'quarantined');
 });

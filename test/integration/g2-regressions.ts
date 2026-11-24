@@ -51,8 +51,10 @@ export function launcherFixture(home: string, start: (input: string) => Promise<
   const volumes = new Map<string, { labels: Record<string, string>; size: number }>();
   let holderName = '';
   let holderVolume = '';
+  let holderPresent = false;
   let helperName = '';
   let helperVolume = '';
+  let helperPresent = false;
   let agentName = '';
   const labelsOf = (args: readonly string[]) => Object.fromEntries(args.flatMap((value, index) => {
     if (value !== '--label') return [];
@@ -84,12 +86,14 @@ export function launcherFixture(home: string, start: (input: string) => Promise<
     if (args[0] === 'volume' && args[1] === 'rm') volumes.delete(args[2]!);
     if (args[0] === 'run' && args.includes('credential-hold')) {
       holderName = args[args.indexOf('--name') + 1]!;
+      holderPresent = true;
       holderVolume = /src=([^,]+)/.exec(args.find(value => value.includes('dst=/run/turn-login')) ?? '')?.[1]
         ?? assert.fail('holder volume missing');
       output = holderId;
     }
     if (args[0] === 'create' && args.includes('credential-write')) {
       helperName = args[args.indexOf('--name') + 1]!;
+      helperPresent = true;
       helperVolume = /src=([^,]+)/.exec(args.find(value => value.includes('dst=/run/turn-login')) ?? '')?.[1]
         ?? assert.fail('helper volume missing');
       output = helperId;
@@ -147,9 +151,17 @@ export function launcherFixture(home: string, start: (input: string) => Promise<
     if (args[0] === 'container' && args[1] === 'inspect') {
       const reference = args[2]!;
       const proxy = reference === sidecar;
-      const holder = reference === holderId || reference === holderName;
-      const helper = reference === helperId || reference === helperName;
-      const run = runs.get(reference);
+      const holderRef = reference === holderId || reference === holderName;
+      const helperRef = reference === helperId || reference === helperName;
+      const agentRef = reference === dockerId || reference === agentName;
+      if (!proxy && ((holderRef && !holderPresent) || (helperRef && !helperPresent)
+          || (agentRef && !runs.has(dockerId)) || (!holderRef && !helperRef && !agentRef))) {
+        return { code: 1, output: '[]', interrupted: false,
+          stderr: `Error response from daemon: No such container: ${reference}` };
+      }
+      const holder = holderRef && holderPresent;
+      const helper = helperRef && helperPresent;
+      const run = agentRef ? runs.get(dockerId) : undefined;
       const mountedVolume = holder ? holderVolume : helper ? helperVolume : run?.volume;
       const labels = mountedVolume ? volumes.get(mountedVolume)?.labels : run?.labels;
       output = JSON.stringify([{ Id: holder ? holderId : helper ? helperId : dockerId, Image: image,
@@ -178,7 +190,19 @@ export function launcherFixture(home: string, start: (input: string) => Promise<
           ...(!proxy && !holder && !helper && { Tmpfs: { '/scratch': 'rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=256m',
             '/tmp': 'rw,nosuid,nodev,noexec,size=16m' } }) } }]);
     }
-    if (args[0] === 'container' && args[1] === 'ls') output = '';
+    if (args[0] === 'container' && args[1] === 'ls') {
+      const filter = args[args.indexOf('--filter') + 1] ?? '';
+      if (holderPresent && (filter === `id=${holderId}` || filter.includes(holderName))) output = holderId;
+      else if (helperPresent && (filter === `id=${helperId}` || filter.includes(helperName))) output = helperId;
+      else if (runs.has(dockerId) && (filter === `id=${dockerId}` || filter.includes(agentName))) output = dockerId;
+      else output = '';
+    }
+    if (args[0] === 'container' && args[1] === 'rm') {
+      const reference = args.at(-1);
+      if (reference === holderId) holderPresent = false;
+      if (reference === helperId) helperPresent = false;
+      if (reference === dockerId) runs.delete(dockerId);
+    }
     return { code: exit, output, stderr: exit ? '401 Unauthorized' : '', interrupted: false };
   };
   return { launched, launcher: new DockerLauncher(docker, {

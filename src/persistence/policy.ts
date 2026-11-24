@@ -14,7 +14,7 @@ import type {
 } from '../contracts/policy.ts';
 import { deny, id, ProductSchema, ScopeSchema, SubjectSchema } from '../contracts/scope.ts';
 import type { Product, Scope } from '../contracts/scope.ts';
-import { DenialSchema, isRegistryDenial, Recovery, registryDenial, RegistryDenialInputSchema } from './journal.ts';
+import { DenialSchema, genesis, isRegistryDenial, Recovery, registryDenial, RegistryDenialInputSchema } from './journal.ts';
 import type { Denial, DenialJournal, RegistryDenial, RegistryDenialInput } from './journal.ts';
 import { postgresPool, requireTransaction, rollbackWith, scopeKey, tenantBinding, transaction, withConnection } from './postgres.ts';
 import type { ConnectionPool, DeploymentPolicy, JournalHead, Sql } from './postgres.ts';
@@ -382,7 +382,7 @@ const registryRefusals = new Set(['brain_registry_scope_unavailable', 'brain_reg
 
 export class RegistryRecovery {
   constructor(private readonly principals: BoundPrincipals, private readonly recovery: Recovery,
-    private readonly writers: ConnectionPool) {}
+    private readonly routeWriter: ConnectionPool, private readonly credentialWriter: ConnectionPool) {}
 
   async apply(context: TenantContext, input: RegistryRecoveryRequest): Promise<RegistryDenial> {
     requireContext(context, context.principal.scope, context.scopeEpoch);
@@ -394,36 +394,42 @@ export class RegistryRecovery {
         || canonicalDigest(denial.scope) !== canonicalDigest(context.principal.scope)) {
       return deny('brain_registry_scope_unavailable');
     }
-    let head: JournalHead;
-    try {
-      head = await this.principals.head();
-    } catch (error) {
-      // A torn tail is completed only by the same pending command, which already holds its writer receipt.
-      if (error instanceof Error && error.message === 'journal_unwitnessed_tail') {
-        return this.recovery.resume(denial.commandId, denial.commandDigest);
+    const authorize = async (replayOnly = false) => {
+      let head: JournalHead | undefined;
+      try {
+        head = await this.principals.head();
+      } catch (error) {
+        if (!(error instanceof Error && error.message === 'journal_unwitnessed_tail')) throw error;
+        // NULL expected head permits only an already-pending command. The SQL writer still binds identity under the lock.
       }
-      throw error;
-    }
-    let result: z.infer<typeof authorizerResult>;
+      const route = denial.kind === 'revoke_brain_route_generation';
+      try {
+        return await withConnection(route ? this.routeWriter : this.credentialWriter, client => transaction(client, async sql => {
+          await sql.query(route ? 'SET LOCAL ROLE v2_registry_route_writer' : 'SET LOCAL ROLE v2_registry_credential_writer');
+          await this.principals.bind(sql, context, accessControl, head ?? genesis);
+          const { rows } = await sql.query(route ? 'SELECT v2.authorize_brain_route_recovery($1,$2,$3) AS result'
+            : 'SELECT v2.authorize_brain_credential_recovery($1,$2,$3) AS result', [denial, head?.sequence ?? null, head?.hash ?? null]);
+          const result = authorizerResult.parse(rows[0]?.result);
+          const authorized = DenialSchema.parse(result.denial);
+          if (!isRegistryDenial(authorized) || authorized.commandId !== denial.commandId
+              || authorized.commandDigest !== denial.commandDigest) return deny('brain_registry_revoke_not_authorized');
+          if (replayOnly && result.state !== 'replayed') return deny('recovery_required');
+          return { state: result.state, denial: authorized };
+        }));
+      } catch (error) {
+        if (error instanceof Error && registryRefusals.has(error.message)) return deny('brain_registry_revoke_not_authorized');
+        throw error;
+      }
+    };
     try {
-      result = await withConnection(this.writers, client => transaction(client, async sql => {
-        // Literal statements per kind: the brain boundary check requires statically resolvable SQL.
-        const route = denial.kind === 'revoke_brain_route_generation';
-        await sql.query(route ? 'SET LOCAL ROLE v2_registry_route_writer' : 'SET LOCAL ROLE v2_registry_credential_writer');
-        await this.principals.bind(sql, context, accessControl, head);
-        const { rows } = await sql.query(route ? 'SELECT v2.authorize_brain_route_recovery($1,$2,$3) AS result'
-          : 'SELECT v2.authorize_brain_credential_recovery($1,$2,$3) AS result', [denial, head.sequence, head.hash]);
-        return authorizerResult.parse(rows[0]?.result);
-      }));
+      const authorized = await authorize();
+      if (authorized.state === 'pending') await this.recovery.apply(authorized.denial);
+      return authorized.denial;
     } catch (error) {
-      if (error instanceof Error && registryRefusals.has(error.message)) return deny('brain_registry_revoke_not_authorized');
-      throw error;
+      // Another exact caller may have advanced the head since the read, or reopened after authorization.
+      if (!(error instanceof Error && ['registry_writer_required', 'recovery_required'].includes(error.message))) throw error;
+      return (await authorize(true)).denial;
     }
-    const authorized = DenialSchema.parse(result.denial);
-    if (!isRegistryDenial(authorized) || authorized.commandId !== denial.commandId
-        || authorized.commandDigest !== denial.commandDigest) return deny('brain_registry_revoke_not_authorized');
-    if (result.state === 'pending') await this.recovery.apply(authorized);
-    return authorized;
   }
 
   revokeRoute(context: TenantContext,
@@ -437,9 +443,9 @@ export class RegistryRecovery {
   }
 }
 
-// The runtime owns three dedicated logins. Bootstrap provisioning uses a separate entry point.
+// The runtime owns dedicated policy, recovery and registry writer logins. Bootstrap provisioning uses a separate entry point.
 export async function createPolicyPersistence<Credential>(options: {
-  connections: { app: string; runtimeAdmin: string; recovery: string };
+  connections: { app: string; runtimeAdmin: string; recovery: string; routeWriter: string; credentialWriter: string };
   deployment: DeploymentPolicy;
   journal: DenialJournal;
   verify: CredentialVerifier<Credential>;
@@ -458,11 +464,13 @@ export async function createPolicyPersistence<Credential>(options: {
     const app = open(options.connections.app, 2);
     const runtimeAdmin = open(options.connections.runtimeAdmin, 1);
     const recoveryPool = open(options.connections.recovery, 1);
+    const routeWriter = open(options.connections.routeWriter, 1);
+    const credentialWriter = open(options.connections.credentialWriter, 1);
     const principals = new PrincipalBroker(app, options.journal, deployment, options.verify, telegramProduct);
     const recovery = new Recovery(recoveryPool, options.journal);
     return {
       principals, gate: new PolicyGate(principals, options.signal), admin: new PolicyAdmin(principals, runtimeAdmin, recovery, options.signal),
-      registry: new RegistryRecovery(principals, recovery, runtimeAdmin),
+      registry: new RegistryRecovery(principals, recovery, routeWriter, credentialWriter),
       async close() { await Promise.all(pools.map(pool => pool.end())); },
     };
   } catch (error) {

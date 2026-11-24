@@ -338,7 +338,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   const journal = new FileDenialJournal(ledgerDir, join(witnessDir, 'head.json'), randomBytes(32));
   await journal.initialize();
 
-  function databaseUri(db: string, user?: 'app' | 'runtime_admin' | 'recovery', applicationName?: string) {
+  function databaseUri(db: string, user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer', applicationName?: string) {
     const url = new URL(container.getConnectionUri());
     url.pathname = '/' + db;
     if (user) {
@@ -348,7 +348,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     if (applicationName) url.searchParams.set('application_name', applicationName);
     return url.toString();
   }
-  function pool(db = 'test', user?: 'app' | 'runtime_admin' | 'recovery', max = 1, applicationName?: string) {
+  function pool(db = 'test', user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer', max = 1, applicationName?: string) {
     const result = postgresPool(databaseUri(db, user, applicationName), max);
     active.add(result);
     return result;
@@ -998,7 +998,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await t.test('G4 PR-D D1 Brain provider registry', async suite => {
     const name = 'v2_d1_registry';
     await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
-    const d1 = { admin: pool(name), app: pool(name, 'app', 2), mutation: pool(name, 'runtime_admin', 2),
+    const d1 = { admin: pool(name), app: pool(name, 'app', 2), route: pool(name, 'route_writer', 2), credential: pool(name, 'credential_writer', 2),
       recovery: pool(name, 'recovery') };
     try {
       const directory = join(temporary, 'd1-journal');
@@ -1014,7 +1014,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await new Recovery(d1.recovery, d1Journal).restore(() => Promise.resolve());
       const bound = (context: TenantContext) => issueFixtureContext(context, d1.admin, d1Journal);
       await brainProviderRegistryCases(suite, {
-        admin: d1.admin, app: d1.app, mutation: d1.mutation, recovery: d1.recovery,
+        admin: d1.admin, app: d1.app, mutation: runtimeAdmin, route: d1.route, credential: d1.credential, recovery: d1.recovery,
         broker: fixtureBroker(d1.app, d1Journal), journal: d1Journal,
         owner: await bound(contexts.gogo), companyOwner: await bound(contexts.company),
         wrongActor: await bound(contexts.admission), foreignActor: await bound(contexts.b),
@@ -1197,7 +1197,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
   // A-06 runs on its own databases and denial journals: snapshot copies must not move the main suite's journal head.
   await t.test('A-06 Brain registry revoke survives restore', suite => brainRegistryRecoveryCases(suite,
-    { host, pool, close, seed, applyHistoricalMigrations, owner: contexts.gogo, companyOwner: contexts.company,
+    { host, pool, databaseUri, close, seed, applyHistoricalMigrations, owner: contexts.gogo, companyOwner: contexts.company,
       peer: contexts.admission }));
 
   await t.test('F-04 SQL approval grants are bound to the full Goal, plan and task path', async () => {

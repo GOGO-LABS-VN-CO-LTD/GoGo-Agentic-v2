@@ -9,9 +9,9 @@ import { CapabilityManifestSchema } from '../../src/brain/port.ts';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
-import { FileDenialJournal, Recovery, registryDenial, registryRecoveryCommandId } from '../../src/persistence/journal.ts';
-import type { DenialJournal } from '../../src/persistence/journal.ts';
-import { PolicyDenied, PrincipalBroker } from '../../src/persistence/policy.ts';
+import { DenialSchema, FileDenialJournal, Recovery, registryDenial, registryRecoveryCommandId } from '../../src/persistence/journal.ts';
+import type { Denial, DenialJournal } from '../../src/persistence/journal.ts';
+import { createPolicyPersistence, PolicyAdmin, PolicyDenied, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { bindTenantSettings, migrate, migrations, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { gogo, organization } from '../contracts/fixtures.ts';
@@ -28,7 +28,8 @@ import { fixtureBroker, fixtureDeployment, fixturePolicyDigest, provision, resol
 // hard failure, never a skip.
 export type BrainRegistryRecoveryDb = {
   host: ConnectionPool;
-  pool(db: string, user?: 'app' | 'runtime_admin' | 'recovery', max?: number): ConnectionPool;
+  databaseUri(db: string, login: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer'): string;
+  pool(db: string, user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer', max?: number): ConnectionPool;
   close(pool: ConnectionPool): Promise<void>;
   seed(admin: ConnectionPool): Promise<void>;
   // Builds exactly the historical normal ledger through `through` (postgres.test.ts helper).
@@ -48,7 +49,7 @@ export const candidateBuild = (migrations as readonly string[]).includes(A06_MIG
 export const CANDIDATE_CONTRACT = {
   module: '../../src/persistence/policy.ts',
   exportName: 'RegistryRecovery',
-  constructorArgs: '(principals: PrincipalBroker, recovery: Recovery, writers: ConnectionPool /* caller login, entry role per kind */)',
+  constructorArgs: '(principals: PrincipalBroker, recovery: Recovery, routeWriter: ConnectionPool, credentialWriter: ConnectionPool)',
   revokeRoute: 'revokeRoute(context, { scope, environmentId, callerScopeId, brainScopeId, brainId, generation, expectedStatus, idempotencyKey, eventId, correlationId, reason })',
   revokeCredential: 'revokeCredential(context, { scope, environmentId, callerScopeId, brainScopeId, brainId, generation, principalId, actorId, expectedEpoch, grant: { grantId, revision, revokeEpoch }, idempotencyKey, eventId, correlationId, reason })',
   recoveryRelease: 'migrate(pool, undefined, "recovery/033")',
@@ -64,7 +65,7 @@ type RegistryAdmin = {
   revokeRoute(context: TenantContext, input: RouteRevokeInput): Promise<unknown>;
   revokeCredential(context: TenantContext, input: CredentialRevokeInput): Promise<unknown>;
 };
-type RegistryAdminClass = new (principals: PrincipalBroker<unknown>, recovery: Recovery, writers: ConnectionPool) => RegistryAdmin;
+type RegistryAdminClass = new (principals: PrincipalBroker<unknown>, recovery: Recovery, routeWriter: ConnectionPool, credentialWriter: ConnectionPool) => RegistryAdmin;
 
 async function candidateAdminClass(): Promise<RegistryAdminClass> {
   const loaded = await import('../../src/persistence/policy.ts') as unknown as Record<string, unknown>;
@@ -153,7 +154,7 @@ function reasonGrant(issuer: TenantContext, reader: TenantContext, grantId: stri
   };
 }
 
-type Conn = { name: string; admin: ConnectionPool; app: ConnectionPool; mutation: ConnectionPool; recovery: ConnectionPool };
+type Conn = { name: string; admin: ConnectionPool; app: ConnectionPool; route: ConnectionPool; credential: ConnectionPool; recovery: ConnectionPool };
 type Outcome = 'ok' | 'denied';
 type Read = 'none' | Record<string, unknown>[];
 type Journal = FileDenialJournal;
@@ -184,13 +185,13 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
   function connect(name: string): Conn {
     // postgresPool caps the process at 16 connections and the main suite holds some: one connection per role,
     // and every copy is disconnected as soon as its phase ends.
-    const conn = { name, admin: db.pool(name), app: db.pool(name, 'app', 1), mutation: db.pool(name, 'runtime_admin', 2),
+    const conn = { name, admin: db.pool(name), app: db.pool(name, 'app', 1), route: db.pool(name, 'route_writer', 1), credential: db.pool(name, 'credential_writer', 1),
       recovery: db.pool(name, 'recovery') };
-    open.push(conn.admin, conn.app, conn.mutation, conn.recovery);
+    open.push(conn.admin, conn.app, conn.route, conn.credential, conn.recovery);
     return conn;
   }
   async function disconnect(conn: Conn) {
-    for (const pool of [conn.admin, conn.app, conn.mutation, conn.recovery]) {
+    for (const pool of [conn.admin, conn.app, conn.route, conn.credential, conn.recovery]) {
       const index = open.indexOf(pool);
       if (index < 0) continue;
       open.splice(index, 1);
@@ -222,7 +223,7 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
   async function mutate<T>(conn: Conn, authority: DenialJournal, context: TenantContext,
     role: 'v2_registry_route_writer' | 'v2_registry_credential_writer', work: (sql: Sql) => Promise<T>) {
     const head = await authority.head();
-    return withConnection(conn.mutation, client => transaction(client, async sql => {
+    return withConnection(role === 'v2_registry_route_writer' ? conn.route : conn.credential, client => transaction(client, async sql => {
       await sql.query(`SET LOCAL ROLE ${role}`);
       await bindTenantSettings(sql, context, accessControl, head, deployment);
       return work(sql);
@@ -422,7 +423,7 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
   const AdminClass = candidateBuild ? await candidateAdminClass() : undefined;
   const registryAdmin = (Class: RegistryAdminClass, conn: Conn, authority: DenialJournal) => new Class(
     new PrincipalBroker(conn.app, authority, fixtureDeployment, () => Promise.reject(new Error('fixture context already verified'))),
-    new Recovery(conn.recovery, authority), conn.mutation);
+    new Recovery(conn.recovery, authority), conn.route, conn.credential);
   async function revokeRoute(conn: Conn, authority: Journal) {
     if (!AdminClass) {
       await mutate(conn, authority, owner, 'v2_registry_route_writer', sql =>
@@ -616,16 +617,15 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
     const authority = await journal();
     const conn = await copy('v2_a06_barrier', snapshot);
     const ticket = ticketFor(owner, 'barrier-ticket');
-    const holder = await conn.mutation.connect();
+    const holder = await conn.credential.connect();
     let revoking: Promise<unknown> | undefined;
     try {
       await holder.query('BEGIN');
       const head = await authority.head();
-      assert.deepEqual((await holder.query('SELECT v2.lock_open_gate($1,$2) AS ready', [String(head.sequence), head.hash])).rows,
-        [{ ready: true }]);
       await holder.query('SET LOCAL ROLE v2_registry_credential_writer');
       await bindTenantSettings(holder, owner, accessControl, head, deployment);
-      await holder.query('SELECT v2.issue_brain_ticket($1,$2)', [ticket, issueCommand('barrier-issue')]);
+      assert.deepEqual((await holder.query('SELECT v2.issue_brain_ticket($1,$2) AS issued',
+        [ticket, issueCommand('barrier-issue')])).rows, [{ issued: ticket.ticketDigest }]);
       revoking = registryAdmin(Class, conn, authority).revokeRoute(owner, routeInput('a06-barrier'));
       revoking.catch(() => undefined);
       for (let attempt = 0; ; attempt++) {
@@ -1002,6 +1002,11 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
     await activateRoute(restored, authority, gen2, 0, 'f04-activate');
     await assert.rejects(advance(restored, authority, peer, 0, -1, 2), /native_revocation|conflict|tombstoned/,
       'no regrant before the lost mapping is natively revoked');
+    assert.equal((await admin(restored, 'UPDATE v2.brain_registry_native_revocations SET grant_id=$1 WHERE principal_id=$2 AND credential_epoch=2',
+      [ownerGrant.grantId, peerSubject.principalId])).rowCount, 1);
+    await migrateRelease(restored.admin, undefined, 'recovery/033');
+    await assert.rejects(new Recovery(restored.recovery, authority).restore(() => Promise.resolve()), /recovery_registry_effect_mismatch/);
+    assert.equal((await gateRow(restored))?.is_open, false, 'wrong grant on native debt cannot discharge the signed obligation');
     await disconnect(restored);
   });
 
@@ -1074,6 +1079,10 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
     await assert.rejects(registryAdmin(Class, conn, tearing).revokeRoute(owner, input), /a06_crash_before_witness/);
     await assert.rejects(authority.read(), /journal_unwitnessed_tail/);
     assert.deepEqual(await probe(conn, authority, 'tail-torn'), fenced);
+    await admin(conn, 'UPDATE v2.memberships SET active=false WHERE scope_id=$1 AND principal_id=$2', [callerScopeId, owner.principal.subject.principalId]);
+    await assert.rejects(registryAdmin(Class, conn, authority).revokeRoute(owner, input), /brain_registry_revoke_not_authorized/);
+    await assert.rejects(authority.head(), /journal_unwitnessed_tail/);
+    await admin(conn, 'UPDATE v2.memberships SET active=true WHERE scope_id=$1 AND principal_id=$2', [callerScopeId, owner.principal.subject.principalId]);
     // A crashed writer also left its lock file: the retry fails closed until the custodian clears it.
     await writeFile(join(directory, 'ledger', 'writer.lock'), '');
     await assert.rejects(registryAdmin(Class, conn, authority).revokeRoute(owner, input), /EEXIST/);
@@ -1114,14 +1123,341 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
     await disconnect(other);
   });
 
+  await t.test('S-07 the signed route audit survives requester readmission and the next revoke and restore', candidateOnly, async () => {
+    await releaseStale();
+    const Class = AdminClass ?? assert.fail('candidate writer required');
+    const authority = await journal();
+    const live = await copy('v2_a06_s07_live', snapshot);
+    const admit = (conn: Conn) => provision(conn.admin, async sql => {
+      await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
+        VALUES ($1,'s07-member','s07-actor','admin',1,ARRAY['access-control']::v2.id[],ARRAY['command'])`, [callerScopeId]);
+      await sql.query(`INSERT INTO v2.identity_bindings (channel,external_digest,actor_id,scope_id,principal_id,epoch,active,named_by)
+        VALUES ('cli',$1,'s07-actor',$2,'s07-member',1,true,$3)`, [sha256('s07-member'), callerScopeId, owner.principal.subject.principalId]);
+    });
+    await admit(live);
+    const member = await new PrincipalBroker(live.app, authority, fixtureDeployment, () => Promise.resolve({
+      channel: 'cli', externalId: 's07-member', sessionId: 's07-session' })).resolve('s07-member', gogo);
+    await registryAdmin(Class, live, authority).revokeRoute(member, routeInput('s07-revoke'));
+    await disconnect(live);
+    let restored = await copy('v2_a06_s07_restore', snapshot);
+    await restore(restored, authority, 's07-first');
+    assert.deepEqual((await admin(restored, "SELECT actor_id,principal_id FROM v2.brain_provider_events WHERE event_type='route_revoked'")).rows,
+      [{ actor_id: null, principal_id: null }]);
+    await admit(restored);
+    await mutate(restored, authority, owner, 'v2_registry_route_writer', sql => sql.query(
+      'SELECT v2.stage_brain_route_generation($1,1,$2)', [routeBody(2, '30000000-0000-4000-8000-000000000072'), issueCommand('s07-stage')]));
+    restored = await snapshotOf(restored, 'v2_a06_s07_readmitted');
+    await registryAdmin(Class, restored, authority).revokeRoute(owner, { ...routeInput('s07-next'), generation: 2, expectedStatus: 'staged' });
+    await disconnect(restored);
+    restored = await copy('v2_a06_s07_second', 'v2_a06_s07_readmitted');
+    await restore(restored, authority, 's07-second');
+    assert.deepEqual((await registryState(restored)).routes, [{ generation: '1', status: 'revoked' }, { generation: '2', status: 'revoked' }]);
+    assert.equal((await gateRow(restored))?.is_open, true);
+    assert.equal((await authority.head()).sequence, 2);
+    await disconnect(restored);
+  });
+
+  await t.test('S-08 operator restores a torn grant revoke with its receipt after a different correlation retries', candidateOnly, async () => {
+    await releaseStale();
+    const authority = await journal();
+    const conn = await copy('v2_a06_s08', snapshot);
+    const path = join(journalDirectories.get(authority)!, 'witness', 'head.json');
+    const prior = await readFile(path);
+    const torn: DenialJournal = { head: () => authority.head(), read: () => authority.read(), async append(body, expected) {
+      await authority.append(body, expected);
+      await writeFile(path, prior);
+      throw new Error('s08_after_fsync');
+    } };
+    const principals = new PrincipalBroker(conn.app, authority, fixtureDeployment, () => Promise.reject(new Error('verified')));
+    const mutation = db.pool(conn.name, 'runtime_admin', 1);
+    open.push(mutation);
+    const service = new PolicyAdmin(principals, mutation, new Recovery(conn.recovery, torn));
+    const request = { grant: { grantId: ownerGrant.grantId, revision: ownerGrant.revision, revokeEpoch: ownerGrant.revokeEpoch },
+      resource: ownerGrant.capability.resource };
+    await assert.rejects(service.revoke(companyOwner, request, 's08-original'), /s08_after_fsync/);
+    await assert.rejects(service.revoke(companyOwner, request, 's08-new-correlation'), /recovery_required/);
+    await assert.rejects(authority.head(), /journal_unwitnessed_tail/);
+    assert.deepEqual((await admin(conn, 'SELECT v2.has_pending_revocation_receipt() AS authorized')).rows, [{ authorized: true }]);
+    await restore(conn, authority, 's08-operator');
+    assert.deepEqual((await admin(conn, 'SELECT command_id,kind,target_id FROM v2.denials')).rows,
+      [{ command_id: (await authority.read()).entries[0]?.denial.commandId, kind: 'revoke_grant', target_id: ownerGrant.grantId }]);
+    assert.equal((await authority.head()).sequence, 1);
+    assert.equal((await gateRow(conn))?.is_open, true);
+    await disconnect(conn);
+  });
+
+  await t.test('F-02 restore rejects a receipted pending whose next position belongs to another command', candidateOnly, async () => {
+    await releaseStale();
+    const Class = AdminClass ?? assert.fail('candidate writer required');
+    const authority = await journal();
+    const conn = await copy('v2_a06_wrong_slot', snapshot);
+    const stopped: DenialJournal = { head: () => authority.head(), read: () => authority.read(),
+      append: () => Promise.reject(new Error('stop_before_append')) };
+    await assert.rejects(registryAdmin(Class, conn, stopped).revokeRoute(owner, routeInput('sa-slot')), /stop_before_append/);
+    await authority.append({ kind: 'tombstone_document', commandId: 'other-slot', scope: organization, brainId, targetId: 'old' });
+    const before = await custodyBytes(authority);
+    await migrateRelease(conn.admin, undefined, 'recovery/033');
+    await assert.rejects(new Recovery(conn.recovery, authority).restore(() => Promise.resolve()), /recovery_required/);
+    assert.deepEqual(await custodyBytes(authority), before);
+    assert.equal((await gateRow(conn))?.is_open, false);
+    await disconnect(conn);
+  });
+
+  await t.test('S-01 writer and journal canonicalize integral JSON numbers identically', candidateOnly, async () => {
+    await releaseStale();
+    const authority = await journal();
+    const conn = await copy('v2_a06_json_number', snapshot);
+    const input = routeInput('sa-json-number');
+    const denial = registryDenial({ ...input, kind: 'revoke_brain_route_generation', requester: owner.principal.subject });
+    const raw = JSON.stringify(denial).replace('"version":1', '"version":1.0').replace('"generation":1', '"generation":1.00');
+    assert.deepEqual(JSON.parse(raw), denial);
+    await mutate(conn, authority, owner, 'v2_registry_route_writer', sql =>
+      sql.query('SELECT v2.authorize_brain_route_recovery($1,0,$2)', [raw, '0'.repeat(64)]));
+    await restore(conn, authority, 'sa-json-number');
+    assert.equal((await authority.read()).entries[0]?.denial.commandId, denial.commandId);
+    assert.equal((await gateRow(conn))?.is_open, true);
+    await disconnect(conn);
+  });
+
+  await t.test('S-01 writer SQL refuses unreadable signed bodies before receipt and pending', candidateOnly, async () => {
+    await releaseStale();
+    const authority = await journal();
+    const conn = await copy('v2_a06_schema', snapshot);
+    const before = await custodyBytes(authority);
+    const valid = registryDenial({ ...routeInput('sa-schema'), kind: 'revoke_brain_route_generation', requester: owner.principal.subject });
+    const { commandDigest, ...base } = valid;
+    for (const delta of [{ scope: { ...gogo, version: 2 } }, { scope: { ...gogo, extra: 'x' } },
+      { scope: { ...gogo, version: undefined } }, { reason: 123 }, { targetId: 12 }, { unknown: true }]) {
+      const body = JSON.parse(JSON.stringify({ ...base, ...delta })) as Record<string, unknown>;
+      const invalid = { ...body, commandDigest: canonicalDigest(body) };
+      assert.notEqual(commandDigest, invalid.commandDigest);
+      assert.equal(DenialSchema.safeParse(invalid).success, false);
+      await assert.rejects(mutate(conn, authority, owner, 'v2_registry_route_writer', sql =>
+        sql.query('SELECT v2.authorize_brain_route_recovery($1,0,$2)', [invalid, before.head.hash])),
+      /brain_registry_scope_unavailable/);
+      await custodyUntouched(conn, authority, before);
+      assert.deepEqual((await admin(conn, 'SELECT command_id FROM v2.brain_registry_recovery_receipts')).rows, []);
+    }
+    const credential = registryDenial({ ...credentialInput(peer, 'sa-credential-schema'),
+      kind: 'revoke_brain_principal_credential', requester: owner.principal.subject });
+    assert.equal(credential.kind, 'revoke_brain_principal_credential');
+    const { commandDigest: credentialDigest, ...intent } = credential;
+    for (const delta of [{ grant: { ...intent.grant, revision: '1' } }, { grant: { ...intent.grant, role: 'admin' } },
+      { markerEpoch: 0 }, { expectedEpoch: -1, markerEpoch: 0 }, { expectedEpoch: Number.MAX_SAFE_INTEGER, markerEpoch: 2 ** 53 }]) {
+      const body = { ...intent, ...delta };
+      const invalid = { ...body, commandDigest: canonicalDigest(body) };
+      assert.notEqual(invalid.commandDigest, credentialDigest);
+      assert.equal(DenialSchema.safeParse(invalid).success, false);
+      await assert.rejects(mutate(conn, authority, owner, 'v2_registry_credential_writer', sql =>
+        sql.query('SELECT v2.authorize_brain_credential_recovery($1,0,$2)', [invalid, before.head.hash])), /brain_registry_scope_unavailable/);
+      await custodyUntouched(conn, authority, before);
+      assert.deepEqual((await admin(conn, 'SELECT command_id FROM v2.brain_registry_recovery_receipts')).rows, []);
+    }
+    await disconnect(conn);
+  });
+
+  await t.test('F-06 earlier non-registry denial reserves its command across all four journal kinds', candidateOnly, async () => {
+    await releaseStale();
+    const Class = AdminClass ?? assert.fail('candidate writer required');
+    const authority = await journal();
+    const conn = await copy('v2_a06_taken', snapshot);
+    const input = routeInput('sa-global-key');
+    await new Recovery(conn.recovery, authority).apply({ kind: 'tombstone_document', scope: organization, brainId,
+      targetId: 'unrelated', commandId: registryRecoveryCommandId(input) });
+    const before = await custodyBytes(authority);
+    await assert.rejects(registryAdmin(Class, conn, authority).revokeRoute(owner, input), /brain_registry_revoke_not_authorized/);
+    await custodyUntouched(conn, authority, before);
+    await disconnect(conn);
+  });
+
+  await t.test('F-06 later 0033 mutation cannot reuse the root key of a witnessed revoke', candidateOnly, async () => {
+    await releaseStale();
+    const Class = AdminClass ?? assert.fail('candidate writer required');
+    const authority = await journal();
+    const conn = await copy('v2_a06_root', snapshot);
+    await registryAdmin(Class, conn, authority).revokeCredential(owner, credentialInput(peer, 'sa-root'));
+    const before = await custodyBytes(authority);
+    await assert.rejects(mutate(conn, authority, owner, 'v2_registry_route_writer', sql => sql.query(
+      'SELECT v2.stage_brain_route_generation($1,1,$2)', [routeBody(2, '30000000-0000-4000-8000-000000000062'),
+        { ...issueCommand('sa-stage'), commandId: 'sa-root' }])), /brain_registry_command_conflict/);
+    await custodyUntouched(conn, authority, before);
+    await disconnect(conn);
+  });
+
+  await t.test('F-03 production factory dispatches revokes with separate single-role logins', candidateOnly, async () => {
+    await releaseStale();
+    const authority = await journal();
+    const conn = await copy('v2_a06_factory', snapshot);
+    await disconnect(conn);
+    const uri = (role: Parameters<typeof db.databaseUri>[1]) => db.databaseUri(conn.name, role);
+    const connections = { app: uri('app'), runtimeAdmin: uri('runtime_admin'), recovery: uri('recovery'),
+      routeWriter: uri('route_writer'), credentialWriter: uri('credential_writer') };
+    const persistence = await createPolicyPersistence({
+      connections, deployment: fixtureDeployment, journal: authority, verify: () => Promise.resolve({
+        channel: owner.channel, externalId: owner.principal.subject.principalId, sessionId: 'a06-factory' }),
+    });
+    try {
+      const member = await persistence.principals.resolve('a06-owner', gogo);
+      await persistence.registry.revokeCredential(member, credentialInput(peer, 'factory-credential'));
+      await persistence.registry.revokeRoute(member, routeInput('factory-route'));
+      assert.deepEqual((await authority.read()).entries.map(entry => entry.denial.kind),
+        ['revoke_brain_principal_credential', 'revoke_brain_route_generation']);
+    } finally {
+      await persistence.close();
+    }
+    const result = connect(conn.name);
+    assert.equal((await gateRow(result))?.is_open, true);
+    assert.equal(await routeEvents(result), 1);
+    await disconnect(result);
+  });
+
+  await t.test('F-03 writer checks current membership after the gate lock is acquired', candidateOnly, async () => {
+    await releaseStale();
+    const Class = AdminClass ?? assert.fail('candidate writer required');
+    const authority = await journal();
+    const conn = await copy('v2_a06_identity_lock', snapshot);
+    const before = await custodyBytes(authority);
+    const holder = await conn.admin.connect();
+    let rejected: Promise<void> | undefined;
+    try {
+      await holder.query('BEGIN');
+      assert.equal((await holder.query('UPDATE v2.memberships SET active=false WHERE scope_id=$1 AND principal_id=$2',
+        [callerScopeId, owner.principal.subject.principalId])).rowCount, 1);
+      rejected = assert.rejects(registryAdmin(Class, conn, authority).revokeRoute(owner, routeInput('sa-lock')), /brain_registry_revoke_not_authorized/);
+      void rejected.catch(() => undefined);
+      for (let attempt = 0; ; attempt++) {
+        const waiting = await withConnection(db.host, sql => sql.query(`SELECT 1 FROM pg_stat_activity WHERE datname=$1
+          AND wait_event_type='Lock' AND query LIKE '%authorize_brain_route_recovery%'`, [conn.name]));
+        if (waiting.rowCount) break;
+        if (attempt >= 200) assert.fail('authorizer did not reach the membership change barrier');
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      await holder.query('COMMIT');
+    } finally {
+      await holder.query('ROLLBACK').catch(() => undefined);
+      holder.release();
+    }
+    await rejected;
+    await custodyUntouched(conn, authority, before);
+    await disconnect(conn);
+  });
+
+  await t.test('S-10 a stale deployment cannot authorize a new writer pending', candidateOnly, async () => {
+    await releaseStale();
+    const authority = await journal();
+    const conn = await copy('v2_a06_deployment', snapshot);
+    const before = await custodyBytes(authority);
+    const denial = registryDenial({ ...routeInput('sa-deploy'), kind: 'revoke_brain_route_generation', requester: owner.principal.subject });
+    await admin(conn, 'UPDATE v2.deployment SET policy_digest=$1', [sha256('new-deployment')]);
+    await assert.rejects(mutate(conn, authority, owner, 'v2_registry_route_writer', sql => sql.query(
+      'SELECT v2.authorize_brain_route_recovery($1,0,$2)', [denial, before.head.hash])), /brain_registry_scope_unavailable/);
+    await custodyUntouched(conn, authority, before);
+    await disconnect(conn);
+  });
+
+  await t.test('P2 both exact callers complete if a peer reopens the gate between authorize and apply', candidateOnly, async () => {
+    await releaseStale();
+    const Class = AdminClass ?? assert.fail('candidate writer required');
+    const authority = await journal();
+    const conn = await copy('v2_a06_exact', snapshot);
+    const input = routeInput('sa-exact');
+    const other = registryAdmin(Class, conn, authority);
+    class Interleaved extends Recovery {
+      override async apply(denial: Denial) {
+        await other.revokeRoute(owner, input);
+        await super.apply(denial);
+      }
+    }
+    const first = new Class(new PrincipalBroker(conn.app, authority, fixtureDeployment, () => Promise.reject(new Error('verified'))),
+      new Interleaved(conn.recovery, authority), conn.route, conn.credential);
+    assert.deepEqual(await first.revokeRoute(owner, input), await other.revokeRoute(owner, input));
+    assert.equal(await routeEvents(conn), 1);
+    assert.equal((await authority.head()).sequence, 1);
+    await disconnect(conn);
+  });
+
+  await t.test('S-03 credential baseline binds the legacy marker and event to the same grant and command', candidateOnly, async () => {
+    await releaseStale();
+    const Class = AdminClass ?? assert.fail('candidate writer required');
+    const authority = await journal();
+    const conn = await copy('v2_a06_cred_base', snapshot);
+    const legacy = revokeCommand('sa-legacy-credential');
+    await withConnection(conn.admin, client => transaction(client, async sql => {
+      await sql.query('SET LOCAL ROLE v2_credential_provisioner');
+      await bindTenantSettings(sql, owner, accessControl, await authority.head(), deployment);
+      await sql.query('SELECT v2.revoke_brain_principal_credential($1,0,$2)', [{ ...binding, principalId: peerSubject.principalId }, legacy]);
+    }));
+    const input = { ...credentialInput(peer, 'sa-import'), baseline: true as const };
+    const before = await custodyBytes(authority);
+    // A different existing grant satisfies the FK but is not the signed mapping.
+    for (const [table, filter] of [['brain_principal_credentials', "credential_epoch=1 AND status='revoked'"],
+      ['brain_provider_events', "event_type='credential_revoke_requested'"]] as const) {
+      const update = (grantId: string) => admin(conn, `UPDATE v2.${table} SET grant_id=$1 WHERE ${filter} AND principal_id=$2`,
+        [grantId, peerSubject.principalId]);
+      assert.equal((await update(ownerGrant.grantId)).rowCount, 1);
+      await assert.rejects(registryAdmin(Class, conn, authority).revokeCredential(owner, input), /brain_registry_revoke_not_authorized/);
+      await custodyUntouched(conn, authority, before);
+      assert.equal((await update(peerGrant.grantId)).rowCount, 1);
+    }
+    await registryAdmin(Class, conn, authority).revokeCredential(owner, input);
+    await disconnect(conn);
+    const restored = await copy('v2_a06_cred_base_restore', snapshot);
+    await restore(restored, authority, 'sa-credential-import');
+    assert.deepEqual((await registryState(restored)).credentials.filter(row => row.principal_id === peerSubject.principalId),
+      [{ principal_id: peerSubject.principalId, credential_epoch: '0', status: 'revocation_pending' },
+        { principal_id: peerSubject.principalId, credential_epoch: '1', status: 'revoked' }]);
+    assert.deepEqual((await admin(restored, `SELECT principal_id,actor_id,grant_id,grant_revision,grant_epoch,credential_epoch
+      FROM v2.brain_provider_events WHERE event_id=$1 AND event_type='credential_revoke_requested'`, [input.eventId])).rows,
+    [{ principal_id: peerSubject.principalId, actor_id: peerSubject.actorId, grant_id: peerGrant.grantId,
+      grant_revision: '1', grant_epoch: '0', credential_epoch: '1' }]);
+    assert.equal((await gateRow(restored))?.is_open, true);
+    await disconnect(restored);
+  });
+
+  await t.test('F-04 route proof rejects a mismapped closed credential and a revoked row without its native ACK', candidateOnly, async () => {
+    await releaseStale();
+    const Class = AdminClass ?? assert.fail('candidate writer required');
+    const authority = await journal();
+    const conn = await copy('v2_a06_cohort_proof', snapshot);
+    const denial = await registryAdmin(Class, conn, authority).revokeRoute(owner, routeInput('sa-cohort'));
+    const proof = async () => (await admin(conn, 'SELECT v2.brain_registry_denial_effective($1) AS effective', [denial])).rows[0]?.effective;
+    const changeGrant = (id: string) => admin(conn, 'UPDATE v2.brain_principal_credentials SET grant_id=$1 WHERE principal_id=$2 AND credential_epoch=0',
+      [id, peerSubject.principalId]);
+    assert.equal(await proof(), true);
+    assert.equal((await changeGrant(ownerGrant.grantId)).rowCount, 1);
+    assert.equal(await proof(), false);
+    await changeGrant(peerGrant.grantId);
+    assert.equal(await proof(), true);
+    await admin(conn, "UPDATE v2.brain_principal_credentials SET status='revoked',cognee_user_id=NULL,credential_ref=NULL WHERE principal_id=$1",
+      [peerSubject.principalId]);
+    assert.equal(await proof(), false);
+    await disconnect(conn);
+  });
+
   await t.test('F-07 runbook rehearsal: admission withdrawn before restore blocks a normal restart even with equal heads', candidateOnly, async () => {
     await releaseStale();
     const empty = await journal();
     const name = 'v2_a06_admission';
+    const restoreId = uuid();
     await host(`CREATE DATABASE ${name} TEMPLATE ${snapshot}`);
     created.push(name);
     // 1. Isolate the target: runtime logins lose CONNECT (admission lives outside the backup); recovery identity keeps it.
-    await host(`REVOKE CONNECT ON DATABASE ${name} FROM PUBLIC`);
+    const existing = db.pool(name, 'app', 1);
+    open.push(existing);
+    const leased = await existing.connect();
+    try {
+      const pid = Number((await leased.query('SELECT pg_backend_pid() AS pid')).rows[0]?.pid);
+      assert.ok(Number.isSafeInteger(pid));
+      await host(`REVOKE CONNECT ON DATABASE ${name} FROM PUBLIC`);
+      assert.deepEqual((await leased.query('SELECT 1 AS alive')).rows, [{ alive: 1 }]);
+      assert.deepEqual((await host(`SELECT pg_terminate_backend(${pid},5000) AS drained`)).rows, [{ drained: true }]);
+      await assert.rejects(leased.query('SELECT 1'), /terminat|connection|closed/i);
+      assert.deepEqual((await host(`SELECT pid FROM pg_stat_activity WHERE datname='${name}' AND usename='v2_app_fixture'`)).rows, []);
+    } finally {
+      leased.release(true);
+      open.splice(open.indexOf(existing), 1);
+      await db.close(existing);
+    }
     await host(`GRANT CONNECT ON DATABASE ${name} TO v2_recovery_fixture`);
     await host(`GRANT CREATE ON DATABASE ${name} TO v2_owner`);
     const appProbe = db.pool(name, 'app', 1);
@@ -1136,9 +1472,11 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
     await new Recovery(conn.recovery, empty).restore(() => Promise.resolve());
     const gate = await gateRow(conn);
     const ledger = await ledgerDigest(conn);
-    const receipt = { target: name, incarnation: gate?.incarnation, head: await empty.head(), build: ledger.digest };
+    const receipt = { target: name, restoreId, incarnation: gate?.incarnation, head: await empty.head(), build: ledger.digest };
     assert.equal(gate?.is_open, true);
-    assert.deepEqual(receipt.head, { sequence: Number(gate?.watermark), hash: (await empty.head()).hash });
+    const verified = (await admin(conn, 'SELECT head,watermark::int AS sequence, registry_incarnation::int AS incarnation FROM v2.recovery_gate WHERE singleton')).rows[0];
+    assert.deepEqual(receipt, { target: name, restoreId, incarnation: verified?.incarnation,
+      head: { sequence: verified?.sequence, hash: verified?.head }, build: snapshotLedger.digest });
     t.diagnostic(`A-06 admission receipt ${JSON.stringify(receipt)}`);
     // 3. Only after the receipt checks out does the custodian re-grant admission.
     await host(`GRANT CONNECT ON DATABASE ${name} TO PUBLIC`);

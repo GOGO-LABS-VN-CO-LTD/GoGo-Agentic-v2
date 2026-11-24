@@ -83,7 +83,9 @@ CREATE TABLE v2.brain_registry_denials (
   grant_epoch v2.counter,
   baseline boolean NOT NULL DEFAULT false,
   -- 'orphaned': the target was absent from the restored snapshot; the row stays as a permanent tuple tombstone.
-  replay_outcome text NOT NULL DEFAULT 'applied' CHECK (replay_outcome IN ('applied','orphaned')),
+  replay_outcome text NOT NULL DEFAULT 'applied' CHECK (
+    replay_outcome IN ('applied','orphaned') OR
+    (kind='revoke_brain_route_generation' AND replay_outcome='applied_requester_absent')),
   denial jsonb NOT NULL,
   CONSTRAINT brain_registry_denial_command UNIQUE (environment_id, caller_scope_id, idempotency_key),
   -- Every typed column the triggers and proofs use is derived from the signed entry, never edited apart from it.
@@ -195,24 +197,76 @@ GRANT SELECT (command_id,command_digest,kind,target_digest,environment_id,caller
   requester_actor_id,requester_principal_id,denial)
   ON v2.brain_registry_recovery_receipts TO v2_policy;
 
+-- PostgreSQL retains decimal scale in jsonb. JavaScript serializes the schema's safe integers
+-- without it. Normalize only numeric values at the writer's numeric fields, before hashing or projecting.
+CREATE FUNCTION v2.brain_registry_writer_body(body jsonb) RETURNS jsonb
+LANGUAGE plpgsql IMMUTABLE STRICT SET search_path = pg_catalog AS $$
+DECLARE field text; parts text[]; value jsonb;
+BEGIN
+  FOREACH field IN ARRAY ARRAY['scope.version','generation','expectedEpoch','markerEpoch','grant.revision','grant.revokeEpoch'] LOOP
+    parts := string_to_array(field,'.');
+    value := body #> parts;
+    IF jsonb_typeof(value)='number' THEN
+      body := jsonb_set(body,parts,to_jsonb(trim_scale(value::numeric)),false);
+    END IF;
+  END LOOP;
+  RETURN body;
+END
+$$;
+REVOKE ALL ON FUNCTION v2.brain_registry_writer_body(jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.brain_registry_writer_body(jsonb) TO v2_registry_controller, v2_credential_provisioner;
+
+-- JSON primitives shared by the SQL boundary. ->> alone would coerce numbers and booleans to text.
+CREATE FUNCTION v2.brain_registry_json_id(value jsonb) RETURNS boolean
+LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog AS $$
+  SELECT jsonb_typeof(value)='string' AND (value #>> '{}') COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$'
+$$;
+CREATE FUNCTION v2.brain_registry_json_counter(value jsonb) RETURNS boolean
+LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog AS $$
+  SELECT CASE WHEN jsonb_typeof(value)='number' THEN
+    value::numeric BETWEEN 0 AND 9007199254740991 AND trunc(value::numeric)=value::numeric
+    ELSE false END
+$$;
+CREATE FUNCTION v2.brain_registry_json_scope(scope_body jsonb) RETURNS boolean
+LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog, v2 AS $$
+  SELECT jsonb_typeof(scope_body)='object' AND scope_body->'version'='1'::jsonb
+    AND CASE scope_body->>'kind'
+      WHEN 'personal_domain' THEN scope_body - ARRAY['version','kind','personalDomainId']='{}'::jsonb
+        AND v2.brain_registry_json_id(scope_body->'personalDomainId')
+      WHEN 'organization' THEN scope_body - ARRAY['version','kind','organizationId','workspaceId','productId']='{}'::jsonb
+        AND v2.brain_registry_json_id(scope_body->'organizationId')
+        AND (NOT scope_body ? 'workspaceId' OR v2.brain_registry_json_id(scope_body->'workspaceId'))
+        AND (NOT scope_body ? 'productId' OR (scope_body ? 'workspaceId' AND v2.brain_registry_json_id(scope_body->'productId')))
+      ELSE false END
+$$;
+REVOKE ALL ON FUNCTION v2.brain_registry_json_id(jsonb), v2.brain_registry_json_counter(jsonb),
+  v2.brain_registry_json_scope(jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.brain_registry_json_id(jsonb), v2.brain_registry_json_counter(jsonb),
+  v2.brain_registry_json_scope(jsonb) TO v2_recovery, v2_policy, v2_registry_controller, v2_credential_provisioner;
+
 CREATE FUNCTION v2.brain_registry_recovery_denial_valid(candidate jsonb) RETURNS boolean
 LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog, v2, pg_temp AS $$
   SELECT jsonb_typeof(candidate)='object'
     AND candidate->>'kind' IN ('revoke_brain_route_generation','revoke_brain_principal_credential')
     AND candidate->>'commandId' ~ '^[0-9a-f]{64}$'
     AND candidate->>'commandDigest' ~ '^[0-9a-f]{64}$'
-    AND candidate->>'environmentId' ~ '^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$'
-    AND candidate->>'brainId' ~ '^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$'
-    AND candidate->>'idempotencyKey' ~ '^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$'
-    AND candidate->>'correlationId' ~ '^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$'
-    AND candidate->>'reason' ~ '^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$'
-    AND candidate->>'eventId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
-    AND jsonb_typeof(candidate->'scope')='object'
+    AND NOT EXISTS (SELECT 1 FROM unnest(ARRAY['environmentId','brainId','targetId','idempotencyKey','correlationId','reason']) k
+      WHERE v2.brain_registry_json_id(candidate->k) IS NOT TRUE)
+    AND jsonb_typeof(candidate->'commandId')='string' AND jsonb_typeof(candidate->'commandDigest')='string'
+    AND jsonb_typeof(candidate->'eventId')='string'
+    AND (candidate->>'eventId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+      OR candidate->>'eventId' IN ('00000000-0000-0000-0000-000000000000','ffffffff-ffff-ffff-ffff-ffffffffffff'))
+    AND NOT EXISTS (SELECT 1 FROM unnest(ARRAY['callerScopeId','brainScopeId']) k
+      WHERE jsonb_typeof(candidate->k) IS DISTINCT FROM 'string'
+        OR length(regexp_replace((candidate->>k) COLLATE "C", U&'[\+010000-\+10FFFF]', 'xx','g')) NOT BETWEEN 1 AND 1024)
+    AND v2.brain_registry_json_scope(candidate->'scope')
+    AND v2.brain_registry_json_id(candidate#>'{requester,actorId}')
+    AND v2.brain_registry_json_id(candidate#>'{requester,principalId}')
     AND v2.json_scope(candidate->'scope')=candidate->>'callerScopeId'
     AND candidate->'requester'=jsonb_build_object(
       'actorId',candidate#>>'{requester,actorId}','principalId',candidate#>>'{requester,principalId}')
-    AND jsonb_typeof(candidate->'generation')='number'
-    AND (candidate->>'generation')::bigint > 0
+    AND v2.brain_registry_json_counter(candidate->'generation')
+    AND candidate->'generation' > '0'::jsonb
     AND candidate->>'commandId'=encode(sha256(convert_to(v2.brain_registry_canonical_json(jsonb_build_object(
       'namespace','brain_registry_recovery','environmentId',candidate->>'environmentId',
       'callerScopeId',candidate->>'callerScopeId','idempotencyKey',candidate->>'idempotencyKey'
@@ -235,20 +289,25 @@ LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog, v2, pg_temp AS $$
             OR item-ARRAY['principalId','actorId','credentialEpoch','grantId','grantRevision','grantEpoch']<>'{}'::jsonb
             OR num_nonnulls(item->>'principalId',item->>'actorId',item->>'credentialEpoch',item->>'grantId',
               item->>'grantRevision',item->>'grantEpoch')<>6
-            OR jsonb_typeof(item->'credentialEpoch')<>'number' OR jsonb_typeof(item->'grantRevision')<>'number'
-            OR jsonb_typeof(item->'grantEpoch')<>'number'))))
+            OR NOT EXISTS (SELECT 1 WHERE v2.brain_registry_json_id(item->'principalId')
+              AND v2.brain_registry_json_id(item->'actorId') AND v2.brain_registry_json_id(item->'grantId')
+              AND v2.brain_registry_json_counter(item->'credentialEpoch') AND v2.brain_registry_json_counter(item->'grantRevision')
+              AND v2.brain_registry_json_counter(item->'grantEpoch'))))))
       OR
       (candidate->>'kind'='revoke_brain_principal_credential'
         AND candidate-ARRAY['kind','commandId','commandDigest','scope','targetId','environmentId','callerScopeId',
           'brainScopeId','brainId','generation','idempotencyKey','eventId','requester','correlationId','reason',
           'principalId','actorId','expectedEpoch','markerEpoch','grant','baseline']='{}'::jsonb
         AND candidate->>'targetId'=candidate->>'principalId'
-        AND jsonb_typeof(candidate->'expectedEpoch')='number'
-        AND jsonb_typeof(candidate->'markerEpoch')='number'
-        AND (candidate->>'markerEpoch')::bigint=(candidate->>'expectedEpoch')::bigint+1
-        AND candidate->'grant'=jsonb_build_object('grantId',candidate#>>'{grant,grantId}',
-          'revision',(candidate#>>'{grant,revision}')::bigint,
-          'revokeEpoch',(candidate#>>'{grant,revokeEpoch}')::bigint))
+        AND v2.brain_registry_json_id(candidate->'principalId') AND v2.brain_registry_json_id(candidate->'actorId')
+        AND v2.brain_registry_json_counter(candidate->'expectedEpoch') AND v2.brain_registry_json_counter(candidate->'markerEpoch')
+        AND v2.brain_registry_json_id(candidate#>'{grant,grantId}')
+        AND v2.brain_registry_json_counter(candidate#>'{grant,revision}')
+        AND v2.brain_registry_json_counter(candidate#>'{grant,revokeEpoch}')
+        AND CASE WHEN jsonb_typeof(candidate->'expectedEpoch')='number' AND jsonb_typeof(candidate->'markerEpoch')='number'
+          THEN (candidate->'markerEpoch')::numeric=(candidate->'expectedEpoch')::numeric+1 ELSE false END
+        AND jsonb_typeof(candidate->'grant')='object'
+        AND (candidate->'grant')-ARRAY['grantId','revision','revokeEpoch']='{}'::jsonb)
     )
 $$;
 ALTER FUNCTION v2.brain_registry_recovery_denial_valid(jsonb) OWNER TO v2_recovery;
@@ -276,7 +335,9 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp A
     AND caller_scope=v2.selected_scope()
     AND v2.setting('purpose')='access-control'
     AND v2.setting('role') IN ('owner','admin')
-    AND EXISTS (SELECT 1 FROM v2.memberships m WHERE m.scope_id=v2.selected_scope() AND m.active
+    AND EXISTS (SELECT 1 FROM v2.memberships m CROSS JOIN v2.deployment d
+      WHERE d.environment_id=v2.setting('environment') AND d.policy_digest=v2.setting('policy')
+      AND m.scope_id=v2.selected_scope() AND m.active
       AND m.actor_id=v2.setting('actor') AND m.principal_id=v2.setting('principal') AND m.role=v2.setting('role')
       AND m.epoch::text=v2.setting('epoch') AND v2.setting('purpose')=ANY(m.purposes) AND 'command'=ANY(m.privileges))
     AND split_part(caller_scope,'|',4)<>''
@@ -297,7 +358,8 @@ CREATE FUNCTION v2.brain_registry_identity_taken(
   target_event text, target_environment text, caller_scope text, command_key text, root_key text
 ) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
-  SELECT EXISTS (SELECT 1 FROM v2.brain_provider_events e WHERE e.event_id::text=lower(target_event))
+  SELECT EXISTS (SELECT 1 FROM v2.denials d WHERE d.command_id=command_key)
+    OR EXISTS (SELECT 1 FROM v2.brain_provider_events e WHERE e.event_id::text=lower(target_event))
     OR EXISTS (SELECT 1 FROM v2.brain_registry_denials d WHERE lower(d.denial->>'eventId')=lower(target_event))
     OR EXISTS (SELECT 1 FROM v2.brain_provider_events e WHERE (e.environment_id,e.caller_scope_id)=(target_environment,caller_scope)
       AND e.idempotency_key IN (command_key, root_key))
@@ -430,6 +492,39 @@ LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp
 $$;
 ALTER FUNCTION v2.brain_registry_scope_authorized(text,text,text,text) OWNER TO v2_policy;
 
+-- Both proof paths use the ACK of the exact native mapping.
+CREATE FUNCTION v2.brain_registry_credential_closed(held v2.brain_principal_credentials) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog, v2 AS $$
+  SELECT held.status='revocation_pending' OR (held.status='revoked' AND EXISTS (
+    SELECT 1 FROM v2.brain_provider_events ack WHERE
+      (ack.event_type,ack.reason,ack.environment_id,ack.caller_scope_id,ack.brain_scope_id,ack.brain_id,
+       ack.generation,ack.principal_id,ack.actor_id,ack.credential_epoch,ack.grant_id,ack.grant_revision,ack.grant_epoch)=
+      ('reconciled','credential_revocation_ack',held.environment_id,held.caller_scope_id,held.brain_scope_id,held.brain_id,
+       held.generation,held.principal_id,held.actor_id,held.credential_epoch,held.grant_id,held.grant_revision,held.grant_epoch)))
+$$;
+REVOKE ALL ON FUNCTION v2.brain_registry_credential_closed(v2.brain_principal_credentials) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.brain_registry_credential_closed(v2.brain_principal_credentials) TO v2_policy, v2_credential_provisioner;
+
+-- On import the marker must belong to the historical revoke event. On replay a snapshot before
+-- that revoke gets a marker written by the journal command itself.
+CREATE FUNCTION v2.brain_registry_marker_matches(body jsonb, importing boolean) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog, v2 AS $$
+  SELECT EXISTS (SELECT 1 FROM v2.brain_principal_credentials m WHERE
+    (m.environment_id,m.caller_scope_id,m.brain_scope_id,m.brain_id,m.generation,m.principal_id,m.actor_id,
+      m.credential_epoch,m.grant_id,m.grant_revision,m.grant_epoch,m.status)=
+    (body->>'environmentId',body->>'callerScopeId',body->>'brainScopeId',body->>'brainId',(body->>'generation')::bigint,
+      body->>'principalId',body->>'actorId',(body->>'markerEpoch')::bigint,body#>>'{grant,grantId}',
+      (body#>>'{grant,revision}')::bigint,(body#>>'{grant,revokeEpoch}')::bigint,'revoked')
+    AND ((NOT importing AND (m.provision_command_id,m.provision_command_digest)=(body->>'commandId',body->>'commandDigest'))
+      OR (body ? 'baseline' AND EXISTS (SELECT 1 FROM v2.brain_provider_events e WHERE
+        (e.idempotency_key,e.command_digest,e.event_type,e.environment_id,e.caller_scope_id,e.brain_scope_id,
+          e.brain_id,e.generation,e.principal_id,e.actor_id,e.credential_epoch,e.grant_id,e.grant_revision,e.grant_epoch)=
+        (m.provision_command_id,m.provision_command_digest,'credential_revoke_requested',m.environment_id,m.caller_scope_id,
+          m.brain_scope_id,m.brain_id,m.generation,m.principal_id,m.actor_id,m.credential_epoch,m.grant_id,m.grant_revision,m.grant_epoch)))))
+$$;
+REVOKE ALL ON FUNCTION v2.brain_registry_marker_matches(jsonb,boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.brain_registry_marker_matches(jsonb,boolean) TO v2_policy, v2_credential_provisioner;
+
 -- F-03: each authorizer runs on the caller's own login under its kind's entry role (EXECUTE is granted to
 -- that writer role only). It takes the recovery lock and the gate row, checks CAS and every replay key, writes
 -- the receipt and opens the pending in one transaction (design §1). Recovery then appends and replays.
@@ -439,16 +534,20 @@ RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_ca
 DECLARE held v2.recovery_gate%ROWTYPE; route_status text; projected jsonb; final jsonb; computed_target_digest text;
   env text := denial->>'environmentId'; caller text := denial->>'callerScopeId';
   brain_scope text := denial->>'brainScopeId'; brain text := denial->>'brainId';
-  gen bigint := (denial->>'generation')::bigint; is_baseline boolean := denial ? 'baseline';
+  gen bigint; is_baseline boolean := denial ? 'baseline';
 BEGIN
+  denial := v2.brain_registry_writer_body(denial);
   IF denial->>'kind' IS DISTINCT FROM 'revoke_brain_route_generation' OR denial ? 'affectedCredentials'
       OR v2.brain_registry_recovery_denial_valid(denial) IS NOT TRUE
       OR (denial#>>'{requester,actorId}',denial#>>'{requester,principalId}') IS DISTINCT FROM
-         (v2.setting('actor'),v2.setting('principal'))
-      OR v2.brain_registry_writer_identity(env,caller,brain_scope,brain) IS NOT TRUE THEN
+         (v2.setting('actor'),v2.setting('principal')) THEN
     RAISE EXCEPTION 'brain_registry_scope_unavailable' USING ERRCODE='42501';
   END IF;
+  gen := (denial->>'generation')::bigint;
   SELECT * INTO held FROM v2.brain_registry_lock_gate();
+  IF v2.brain_registry_writer_identity(env,caller,brain_scope,brain) IS NOT TRUE THEN
+    RAISE EXCEPTION 'brain_registry_scope_unavailable' USING ERRCODE='42501';
+  END IF;
   IF NOT held.is_open AND NOT held.restore_required AND held.pending->>'commandId' = denial->>'commandId' THEN
     IF held.pending->>'commandDigest' IS DISTINCT FROM denial->>'commandDigest' THEN
       RAISE EXCEPTION 'brain_registry_command_conflict' USING ERRCODE='23505';
@@ -456,7 +555,7 @@ BEGIN
     RETURN jsonb_build_object('state','pending','denial',held.pending);
   END IF;
   IF NOT held.is_open OR held.restore_required OR held.pending IS NOT NULL
-      OR held.watermark <> expected_watermark OR held.head <> expected_head THEN
+      OR held.watermark IS DISTINCT FROM expected_watermark OR held.head IS DISTINCT FROM expected_head THEN
     RAISE EXCEPTION 'recovery_required' USING ERRCODE='40001';
   END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended(concat_ws('|',env,caller,brain_scope,brain),0));
@@ -489,6 +588,9 @@ BEGIN
   END IF;
   final := denial || jsonb_build_object('affectedCredentials',
     v2.brain_route_revocation_cohort(env,caller,brain_scope,brain,gen));
+  IF v2.brain_registry_recovery_denial_valid(final) IS NOT TRUE THEN
+    RAISE EXCEPTION 'brain_registry_scope_unavailable' USING ERRCODE='42501';
+  END IF;
   computed_target_digest := encode(sha256(convert_to(v2.brain_registry_canonical_json(jsonb_build_object(
     'kind',denial->>'kind','environmentId',env,'callerScopeId',caller,'brainScopeId',brain_scope,'brainId',brain,
     'generation',gen,'expectedStatus',denial->>'expectedStatus'
@@ -517,20 +619,25 @@ GRANT EXECUTE ON FUNCTION v2.authorize_brain_route_recovery(jsonb,bigint,text) T
 CREATE FUNCTION v2.authorize_brain_credential_recovery(denial jsonb, expected_watermark bigint, expected_head text)
 RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 #variable_conflict use_variable
-DECLARE held v2.recovery_gate%ROWTYPE; held_status text; projected jsonb; computed_target_digest text;
+DECLARE held v2.recovery_gate%ROWTYPE; held_credential v2.brain_principal_credentials%ROWTYPE; projected jsonb; computed_target_digest text;
   env text := denial->>'environmentId'; caller text := denial->>'callerScopeId';
   brain_scope text := denial->>'brainScopeId'; brain text := denial->>'brainId';
-  gen bigint := (denial->>'generation')::bigint; principal text := denial->>'principalId';
-  expected_epoch bigint := (denial->>'expectedEpoch')::bigint; is_baseline boolean := denial ? 'baseline';
+  gen bigint; principal text := denial->>'principalId';
+  expected_epoch bigint; is_baseline boolean := denial ? 'baseline';
 BEGIN
+  denial := v2.brain_registry_writer_body(denial);
   IF denial->>'kind' IS DISTINCT FROM 'revoke_brain_principal_credential'
       OR v2.brain_registry_recovery_denial_valid(denial) IS NOT TRUE
       OR (denial#>>'{requester,actorId}',denial#>>'{requester,principalId}') IS DISTINCT FROM
-         (v2.setting('actor'),v2.setting('principal'))
-      OR v2.brain_registry_writer_identity(env,caller,brain_scope,brain) IS NOT TRUE THEN
+         (v2.setting('actor'),v2.setting('principal')) THEN
     RAISE EXCEPTION 'brain_registry_scope_unavailable' USING ERRCODE='42501';
   END IF;
+  expected_epoch := (denial->>'expectedEpoch')::bigint;
+  gen := (denial->>'generation')::bigint;
   SELECT * INTO held FROM v2.brain_registry_lock_gate();
+  IF v2.brain_registry_writer_identity(env,caller,brain_scope,brain) IS NOT TRUE THEN
+    RAISE EXCEPTION 'brain_registry_scope_unavailable' USING ERRCODE='42501';
+  END IF;
   IF NOT held.is_open AND NOT held.restore_required AND held.pending->>'commandId' = denial->>'commandId' THEN
     IF held.pending->>'commandDigest' IS DISTINCT FROM denial->>'commandDigest' THEN
       RAISE EXCEPTION 'brain_registry_command_conflict' USING ERRCODE='23505';
@@ -538,7 +645,7 @@ BEGIN
     RETURN jsonb_build_object('state','pending','denial',held.pending);
   END IF;
   IF NOT held.is_open OR held.restore_required OR held.pending IS NOT NULL
-      OR held.watermark <> expected_watermark OR held.head <> expected_head THEN
+      OR held.watermark IS DISTINCT FROM expected_watermark OR held.head IS DISTINCT FROM expected_head THEN
     RAISE EXCEPTION 'recovery_required' USING ERRCODE='40001';
   END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended(concat_ws('|',env,caller,brain_scope,brain),0));
@@ -558,7 +665,7 @@ BEGIN
         (env,caller,brain_scope,brain,gen,principal,expected_epoch)) THEN
     RAISE EXCEPTION 'brain_credential_revoke_conflict' USING ERRCODE='40001';
   END IF;
-  SELECT credential.status INTO held_status FROM v2.brain_principal_credentials credential
+  SELECT credential.* INTO held_credential FROM v2.brain_principal_credentials credential
     WHERE (credential.environment_id,credential.caller_scope_id,credential.brain_scope_id,credential.brain_id,
       credential.generation,credential.principal_id,credential.actor_id,credential.credential_epoch,
       credential.grant_id,credential.grant_revision,credential.grant_epoch)=
@@ -568,17 +675,10 @@ BEGIN
   IF NOT FOUND THEN RAISE EXCEPTION 'brain_credential_revoke_conflict' USING ERRCODE='40001'; END IF;
   IF is_baseline THEN
     -- S-03: the 0033 revoke already wrote marker e+1 and its credential_revoke_requested event.
-    IF held_status NOT IN ('revocation_pending','revoked')
-        OR NOT EXISTS (SELECT 1 FROM v2.brain_principal_credentials marker WHERE
-          (marker.environment_id,marker.caller_scope_id,marker.brain_scope_id,marker.brain_id,marker.generation,
-            marker.principal_id,marker.actor_id,marker.credential_epoch,marker.status)=
-          (env,caller,brain_scope,brain,gen,principal,denial->>'actorId',expected_epoch+1,'revoked'))
-        OR NOT EXISTS (SELECT 1 FROM v2.brain_provider_events e WHERE e.event_type='credential_revoke_requested'
-          AND (e.environment_id,e.caller_scope_id,e.brain_scope_id,e.brain_id,e.generation,e.principal_id,e.credential_epoch)=
-            (env,caller,brain_scope,brain,gen,principal,expected_epoch+1)) THEN
+    IF NOT v2.brain_registry_credential_closed(held_credential) OR NOT v2.brain_registry_marker_matches(denial,true) THEN
       RAISE EXCEPTION 'brain_credential_revoke_conflict' USING ERRCODE='40001';
     END IF;
-  ELSIF held_status<>'active' THEN
+  ELSIF held_credential.status<>'active' THEN
     RAISE EXCEPTION 'brain_credential_revoke_conflict' USING ERRCODE='40001';
   END IF;
   computed_target_digest := encode(sha256(convert_to(v2.brain_registry_canonical_json(jsonb_build_object(
@@ -707,7 +807,8 @@ BEGIN
       brain_scope,brain,gen,CASE WHEN member THEN denial#>>'{requester,principalId}' END,
       CASE WHEN member THEN denial#>>'{requester,actorId}' END,denial->>'reason',denial->>'correlationId')
     ON CONFLICT DO NOTHING;
-    IF NOT v2.brain_registry_route_event_matches(denial) THEN
+    IF NOT member THEN outcome := 'applied_requester_absent'; END IF;
+    IF NOT v2.brain_registry_route_event_matches(denial,outcome) THEN
       RAISE EXCEPTION 'brain_registry_recovery_audit_mismatch' USING ERRCODE='23505';
     END IF;
   END IF;
@@ -770,14 +871,7 @@ BEGIN
     held.provider_instance,held.principal_id,held.actor_id,marker_epoch,held.grant_id,held.grant_revision,
     held.grant_epoch,'revoked',clock_timestamp(),clock_timestamp(),denial->>'commandId',denial->>'commandDigest')
   ON CONFLICT DO NOTHING;
-  IF NOT EXISTS (SELECT 1 FROM v2.brain_principal_credentials marker WHERE
-    (marker.environment_id,marker.caller_scope_id,marker.brain_scope_id,marker.brain_id,marker.generation,
-      marker.principal_id,marker.actor_id,marker.credential_epoch,marker.grant_id,marker.grant_revision,
-      marker.grant_epoch,marker.status)=
-    (held.environment_id,held.caller_scope_id,held.brain_scope_id,held.brain_id,held.generation,held.principal_id,
-      held.actor_id,marker_epoch,held.grant_id,held.grant_revision,held.grant_epoch,'revoked')
-    AND (is_baseline OR (marker.provision_command_id,marker.provision_command_digest)=
-      (denial->>'commandId',denial->>'commandDigest'))) THEN
+  IF NOT v2.brain_registry_marker_matches(denial,false) THEN
     RAISE EXCEPTION 'brain_registry_recovery_marker_mismatch' USING ERRCODE='23505';
   END IF;
   INSERT INTO v2.brain_provider_events
@@ -806,7 +900,7 @@ GRANT EXECUTE ON FUNCTION v2.replay_brain_credential_denial(bigint,text,jsonb) T
 
 -- The route_revoked event of a signed denial, with the requester subject or (requester absent from the
 -- restored snapshot) no subject; the signed projection always carries the requester.
-CREATE FUNCTION v2.brain_registry_route_event_matches(entry_body jsonb) RETURNS boolean
+CREATE FUNCTION v2.brain_registry_route_event_matches(entry_body jsonb, outcome text) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
   SELECT EXISTS (SELECT 1 FROM v2.brain_provider_events event WHERE
     (event.event_id,event.idempotency_key,event.command_digest,event.event_type,event.environment_id,
@@ -814,14 +908,14 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp A
     ((entry_body->>'eventId')::uuid,entry_body->>'commandId',entry_body->>'commandDigest','route_revoked',
       entry_body->>'environmentId',entry_body->>'callerScopeId',entry_body->>'brainScopeId',entry_body->>'brainId',
       (entry_body->>'generation')::bigint,entry_body->>'reason',entry_body->>'correlationId')
-    AND ((event.principal_id,event.actor_id)=(entry_body#>>'{requester,principalId}',entry_body#>>'{requester,actorId}')
-      OR (event.principal_id IS NULL AND event.actor_id IS NULL AND NOT EXISTS (SELECT 1 FROM v2.memberships m
-        WHERE (m.scope_id,m.principal_id,m.actor_id)=
-          (entry_body->>'callerScopeId',entry_body#>>'{requester,principalId}',entry_body#>>'{requester,actorId}')))))
+    AND CASE outcome
+      WHEN 'applied' THEN (event.principal_id,event.actor_id)=(entry_body#>>'{requester,principalId}',entry_body#>>'{requester,actorId}')
+      WHEN 'applied_requester_absent' THEN event.principal_id IS NULL AND event.actor_id IS NULL
+      ELSE false END)
 $$;
-ALTER FUNCTION v2.brain_registry_route_event_matches(jsonb) OWNER TO v2_policy;
-REVOKE ALL ON FUNCTION v2.brain_registry_route_event_matches(jsonb) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION v2.brain_registry_route_event_matches(jsonb) TO v2_registry_controller;
+ALTER FUNCTION v2.brain_registry_route_event_matches(jsonb,text) OWNER TO v2_policy;
+REVOKE ALL ON FUNCTION v2.brain_registry_route_event_matches(jsonb,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.brain_registry_route_event_matches(jsonb,text) TO v2_registry_controller;
 ALTER FUNCTION v2.replay_brain_route_denial(bigint,text,jsonb) OWNER TO v2_registry_controller;
 REVOKE ALL ON FUNCTION v2.replay_brain_route_denial(bigint,text,jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.replay_brain_route_denial(bigint,text,jsonb) TO v2_recovery;
@@ -839,14 +933,18 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp A
         AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(entry_body->'affectedCredentials') item WHERE
           NOT EXISTS (SELECT 1 FROM v2.brain_principal_credentials c WHERE
             (c.environment_id,c.caller_scope_id,c.brain_scope_id,c.brain_id,c.generation,c.principal_id,
-              c.credential_epoch)=(entry_body->>'environmentId',entry_body->>'callerScopeId',entry_body->>'brainScopeId',
+              c.credential_epoch,c.actor_id,c.grant_id,c.grant_revision,c.grant_epoch)=
+            (entry_body->>'environmentId',entry_body->>'callerScopeId',entry_body->>'brainScopeId',
               entry_body->>'brainId',(entry_body->>'generation')::bigint,item->>'principalId',
-              (item->>'credentialEpoch')::bigint) AND c.status<>'active')
+              (item->>'credentialEpoch')::bigint,item->>'actorId',item->>'grantId',
+              (item->>'grantRevision')::bigint,(item->>'grantEpoch')::bigint) AND v2.brain_registry_credential_closed(c))
           AND NOT EXISTS (SELECT 1 FROM v2.brain_registry_native_revocations n WHERE
             (n.environment_id,n.caller_scope_id,n.brain_scope_id,n.brain_id,n.generation,n.principal_id,
-              n.credential_epoch)=(entry_body->>'environmentId',entry_body->>'callerScopeId',entry_body->>'brainScopeId',
+              n.credential_epoch,n.actor_id,n.grant_id,n.grant_revision,n.grant_epoch)=
+            (entry_body->>'environmentId',entry_body->>'callerScopeId',entry_body->>'brainScopeId',
               entry_body->>'brainId',(entry_body->>'generation')::bigint,item->>'principalId',
-              (item->>'credentialEpoch')::bigint)))
+              (item->>'credentialEpoch')::bigint,item->>'actorId',item->>'grantId',
+              (item->>'grantRevision')::bigint,(item->>'grantEpoch')::bigint)))
         AND CASE (SELECT replay_outcome FROM projected)
           WHEN 'orphaned' THEN NOT EXISTS (SELECT 1 FROM v2.brain_route_generations route WHERE
             (route.environment_id,route.caller_scope_id,route.brain_scope_id,route.brain_id,route.generation)=
@@ -861,7 +959,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp A
                 credential.generation,credential.status)=
               (entry_body->>'environmentId',entry_body->>'callerScopeId',entry_body->>'brainScopeId',
                 entry_body->>'brainId',(entry_body->>'generation')::bigint,'active'))
-            AND v2.brain_registry_route_event_matches(entry_body)
+            AND v2.brain_registry_route_event_matches(entry_body,(SELECT replay_outcome FROM projected))
         END
       WHEN 'revoke_brain_principal_credential' THEN
         CASE (SELECT replay_outcome FROM projected)
@@ -874,9 +972,11 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp A
                 (entry_body->>'expectedEpoch')::bigint))
             AND EXISTS (SELECT 1 FROM v2.brain_registry_native_revocations n WHERE
               (n.environment_id,n.caller_scope_id,n.brain_scope_id,n.brain_id,n.generation,n.principal_id,
-                n.credential_epoch)=(entry_body->>'environmentId',entry_body->>'callerScopeId',
-                entry_body->>'brainScopeId',entry_body->>'brainId',(entry_body->>'generation')::bigint,
-                entry_body->>'principalId',(entry_body->>'expectedEpoch')::bigint))
+                n.credential_epoch,n.actor_id,n.grant_id,n.grant_revision,n.grant_epoch)=
+              (entry_body->>'environmentId',entry_body->>'callerScopeId',entry_body->>'brainScopeId',
+                entry_body->>'brainId',(entry_body->>'generation')::bigint,entry_body->>'principalId',
+                (entry_body->>'expectedEpoch')::bigint,entry_body->>'actorId',entry_body#>>'{grant,grantId}',
+                (entry_body#>>'{grant,revision}')::bigint,(entry_body#>>'{grant,revokeEpoch}')::bigint))
           ELSE
         EXISTS (SELECT 1 FROM v2.brain_principal_credentials held WHERE
           (held.environment_id,held.caller_scope_id,held.brain_scope_id,held.brain_id,held.generation,
@@ -885,22 +985,8 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp A
             entry_body->>'brainId',(entry_body->>'generation')::bigint,entry_body->>'principalId',
             entry_body->>'actorId',(entry_body->>'expectedEpoch')::bigint,entry_body#>>'{grant,grantId}',
             (entry_body#>>'{grant,revision}')::bigint,(entry_body#>>'{grant,revokeEpoch}')::bigint)
-          AND (held.status='revocation_pending' OR (held.status='revoked'
-            AND EXISTS (SELECT 1 FROM v2.brain_provider_events ack WHERE
-              (ack.event_type,ack.environment_id,ack.caller_scope_id,ack.brain_scope_id,ack.brain_id,ack.generation,
-                ack.credential_epoch,ack.principal_id,ack.actor_id,ack.reason,ack.grant_id,ack.grant_revision,
-                ack.grant_epoch)=
-              ('reconciled',held.environment_id,held.caller_scope_id,held.brain_scope_id,held.brain_id,
-                held.generation,held.credential_epoch,held.principal_id,held.actor_id,'credential_revocation_ack',
-                held.grant_id,held.grant_revision,held.grant_epoch)))))
-        AND EXISTS (SELECT 1 FROM v2.brain_principal_credentials marker WHERE
-          (marker.environment_id,marker.caller_scope_id,marker.brain_scope_id,marker.brain_id,marker.generation,
-            marker.principal_id,marker.actor_id,marker.credential_epoch,marker.status)=
-          (entry_body->>'environmentId',entry_body->>'callerScopeId',entry_body->>'brainScopeId',
-            entry_body->>'brainId',(entry_body->>'generation')::bigint,entry_body->>'principalId',
-            entry_body->>'actorId',(entry_body->>'markerEpoch')::bigint,'revoked')
-          AND (entry_body ? 'baseline' OR (marker.provision_command_id,marker.provision_command_digest)=
-            (entry_body->>'commandId',entry_body->>'commandDigest')))
+          AND v2.brain_registry_credential_closed(held))
+        AND v2.brain_registry_marker_matches(entry_body,false)
         AND EXISTS (SELECT 1 FROM v2.brain_provider_events event WHERE
           (event.event_id,event.idempotency_key,event.command_digest,event.event_type,event.environment_id,
             event.caller_scope_id,event.brain_scope_id,event.brain_id,event.generation,event.credential_epoch,
@@ -1068,6 +1154,11 @@ CREATE OR REPLACE FUNCTION v2.brain_registry_replayed(
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 DECLARE prior v2.brain_provider_events%ROWTYPE; current_incarnation bigint;
 BEGIN
+  IF EXISTS (SELECT 1 FROM v2.brain_registry_denials p WHERE
+    (p.denial->>'environmentId',p.denial->>'callerScopeId')=(target_environment,caller_scope)
+    AND command_key IN (p.denial->>'idempotencyKey',p.denial->>'commandId')) THEN
+    RAISE EXCEPTION 'brain_registry_command_conflict' USING ERRCODE='23505';
+  END IF;
   SELECT * INTO prior FROM v2.brain_provider_events
     WHERE (environment_id,caller_scope_id,idempotency_key)=(target_environment,caller_scope,command_key);
   IF NOT FOUND THEN RETURN false; END IF;

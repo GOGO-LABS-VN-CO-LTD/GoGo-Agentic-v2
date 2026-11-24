@@ -85,12 +85,13 @@ void test('PrincipalBroker resolves the verified external identity only in the e
   assert.equal(f.calls.some(entry => JSON.stringify(entry.args).includes('operator-account')), false);
 });
 
-void test('I-ROOT-2 the runtime composition root opens exactly three authority pools', async () => {
+void test('I-ROOT-2 the runtime composition root opens separate policy, recovery and registry writer logins', async () => {
   const source = await readFile(new URL('../../src/persistence/policy.ts', import.meta.url), 'utf8');
   const root = source.slice(source.indexOf('export async function createPolicyPersistence'));
   assert.deepEqual([...root.matchAll(/open\(options\.connections\.(\w+),/g)].map(match => match[1]),
-    ['app', 'runtimeAdmin', 'recovery']);
-  assert.equal([...root.matchAll(/\bopen\(/g)].length, 3);
+    ['app', 'runtimeAdmin', 'recovery', 'routeWriter', 'credentialWriter']);
+  assert.equal([...root.matchAll(/\bopen\(/g)].length, 5);
+  assert.match(root, /new RegistryRecovery\(principals, recovery, routeWriter, credentialWriter\)/);
   assert.equal([...root.matchAll(/\bpostgresPool\(/g)].length, 1);
   assert.doesNotMatch(root, /v2_provision/);
 });

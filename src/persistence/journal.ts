@@ -117,7 +117,7 @@ export const genesis: Readonly<JournalHead> = Object.freeze({ sequence: 0, hash:
 
 export interface DenialJournal extends DenialAuthority {
   read(): Promise<{ entries: Entry[]; head: JournalHead }>;
-  append(denial: Denial, expected?: JournalHead): Promise<Entry>;
+  append(denial: Denial, expected?: JournalHead, mode?: 'restore'): Promise<Entry>;
 }
 
 export class FileDenialJournal implements DenialJournal {
@@ -197,7 +197,7 @@ export class FileDenialJournal implements DenialJournal {
 
   async head(): Promise<JournalHead> { return (await this.read()).head; }
 
-  async append(input: Denial, expected?: JournalHead): Promise<Entry> {
+  async append(input: Denial, expected?: JournalHead, mode?: 'restore'): Promise<Entry> {
     const denial = DenialSchema.parse(input);
     const lock = join(this.directory, 'writer.lock');
     const handle = await open(lock, 'wx', 0o600);
@@ -207,10 +207,15 @@ export class FileDenialJournal implements DenialJournal {
       if (previous && canonicalDigest(previous.denial) !== canonicalDigest(denial)) return deny('denial_command_conflict');
       if (expected) {
         const prefix = expected.sequence === 0 ? genesis.hash : entries[expected.sequence - 1]?.hash;
-        if (prefix !== expected.hash || (previous ? previous.sequence !== head.sequence
-          || head.sequence < expected.sequence || head.sequence > expected.sequence + 1 : head.sequence !== expected.sequence)) {
-          return deny('recovery_required');
+        if (prefix !== expected.hash) return deny('recovery_watermark_mismatch');
+        if (!previous && head.sequence !== expected.sequence) return deny('recovery_required');
+        if (previous) {
+          // A snapshot can be taken either before projecting the pending entry or just before reopening.
+          const inSlot = previous.sequence === expected.sequence || previous.sequence === expected.sequence + 1;
+          const witnessedSuffix = mode === 'restore' && head.sequence === witness.sequence;
+          if (!inSlot || (!witnessedSuffix && previous.sequence !== head.sequence)) return deny('recovery_required');
         }
+        if (head.sequence !== witness.sequence && expected.sequence !== witness.sequence) return deny('recovery_required');
       }
       if (head.sequence !== witness.sequence) {
         // The only recoverable unwitnessed tail is this same pending command.
@@ -398,38 +403,13 @@ export class Recovery {
     });
   }
 
-  // Completes this command's own registry pending when the journal cannot serve a head (an unwitnessed tail
-  // from a crash between the log fsync and the witness). The pending already carries its writer receipt.
-  async resume(commandId: string, commandDigest: string): Promise<RegistryDenial> {
-    return this.#exclusive(async client => {
-      const pending = await transaction(client, async sql => {
-        const current = await gate(sql);
-        if (current.is_open || current.restore_required || !current.pending || !isRegistryDenial(current.pending)
-            || current.pending.commandId !== commandId || current.pending.commandDigest !== commandDigest) {
-          return deny('recovery_required');
-        }
-        if ((await sql.query('SELECT v2.has_pending_revocation_receipt() AS authorized')).rows[0]?.authorized !== true) {
-          return deny('recovery_required');
-        }
-        return { denial: current.pending, head: { sequence: current.watermark, hash: current.head } };
-      });
-      await this.journal.append(pending.denial, pending.head);
-      await this.#reopen(client, await this.#replay(client), false);
-      return pending.denial;
-    });
-  }
-
   async restore(reconcile: (head: JournalHead) => Promise<void>, afterEntry?: (sequence: number) => Promise<void>): Promise<void> {
     await this.#exclusive(async client => {
       const current = await transaction(client, async sql => {
         const state = await gate(sql);
         if (state.pending) {
-          // F-02/S-04: nothing reaches custody unless the snapshot's head is a prefix of the journal and a
-          // registry pending carries its exact writer receipt.
-          const { entries } = await transactionIO(() => this.journal.read());
-          const prefix = state.watermark === 0 ? genesis.hash : entries[state.watermark - 1]?.hash;
-          if (prefix !== state.head) return deny('recovery_watermark_mismatch');
-          if (isRegistryDenial(state.pending)
+          // The registry writer and current policy grant writer persist their receipt with the pending.
+          if ((isRegistryDenial(state.pending) || (state.registry_incarnation !== undefined && state.pending.kind === 'revoke_grant'))
               && (await sql.query('SELECT v2.has_pending_revocation_receipt() AS authorized')).rows[0]?.authorized !== true) {
             return deny('recovery_pending_unauthorized');
           }
@@ -442,7 +422,13 @@ export class Recovery {
         await sql.query('SELECT v2.close_restored_goal_admission()');
         return state;
       });
-      if (current.pending) await this.journal.append(current.pending);
+      if (current.pending) {
+        // append verifies the HMAC chain, expected slot and witness under its writer lock.
+        await this.journal.append(current.pending, { sequence: current.watermark, hash: current.head }, 'restore');
+        // Custody now owns the exact entry. An interrupted restore may progress beyond it while replaying a suffix.
+        await transaction(client, sql => sql.query('UPDATE v2.recovery_gate SET pending=NULL WHERE singleton AND restore_required AND pending=$1',
+          [current.pending]));
+      }
       const head = await this.#replay(client, afterEntry);
       await reconcile(head);
       await this.#reopen(client, head, true);

@@ -323,6 +323,24 @@ void test('JournalIdempotencyIntegrityAndInterruptedWitness', async t => {
   await assert.rejects(reopened.head(), /journal_truncated/);
 });
 
+void test('S-08 restore verifies the exact torn slot before changing the witness', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'registry-slot-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const witness = join(directory, 'witness');
+  const journal = new FileDenialJournal(directory, witness, Buffer.alloc(32, 1));
+  await journal.initialize();
+  const before = await readFile(witness);
+  const denial: Denial = { kind: 'revoke_grant', scope: gogo, targetId: 'grant', commandId: 'pending' };
+  const entry = await journal.append(denial);
+  const projected = { sequence: entry.sequence, hash: entry.hash };
+  await writeFile(witness, before);
+  // A DB that already claims the torn entry is not at its witnessed predecessor.
+  await assert.rejects(journal.append(denial, projected), /recovery_required/);
+  assert.deepEqual(await readFile(witness), before);
+  assert.deepEqual(await journal.append(denial, genesis), entry);
+  assert.deepEqual(await journal.head(), projected);
+});
+
 // F-01: a registry pending is opened only by the writer authorizer on the caller's own login (receipt + pending in
 // one transaction). Recovery refuses to open one or to return a durable result for one, callback or not; the
 // retry's reauthorization happens in that authorizer (PG suite: brain-registry-recovery.ts).

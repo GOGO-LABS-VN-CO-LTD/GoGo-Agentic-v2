@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { connect } from 'node:http2';
+import { connect as tlsConnect } from 'node:tls';
 import { Client, credentials, Metadata, status } from '@grpc/grpc-js';
 import type { TLSConfig } from '@temporalio/client';
 import proto from '@temporalio/proto';
@@ -111,20 +111,36 @@ export function suiteRPCs(address: string, tls: TLSConfig) {
 type PeerOptions = { root: Buffer; pair?: { crt: Buffer; key: Buffer }; serverName: string };
 
 // gRPC can collapse a peer alert into UNAVAILABLE. Observe a fresh TLS 1.3 connection with the
-// same credentials. Local secureConnect alone precedes the server's client-certificate check.
-export function peerTlsError(address: string, options: PeerOptions) {
+// same credentials. Local secureConnect alone precedes the server's client-certificate check, so the
+// client sends the HTTP/2 preface and waits for the server's answer: an alert (resolve its code), server
+// bytes (the peer accepted the client), a close without an alert, or the timeout. Every path settles.
+//
+// A raw TLS socket, not http2.connect: once the http2 session has connected, a later TLS alert destroys
+// it without emitting 'error' or 'close', and destroy() is then a no-op, so the promise never settled and
+// the event loop drained (CI run 45443658224, PR #131).
+const h2Preface = Buffer.concat([Buffer.from('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n'), Buffer.from([0, 0, 0, 4, 0, 0, 0, 0, 0])]);
+export function peerTlsError(address: string, options: PeerOptions & { timeoutMs?: number }) {
+  const separator = address.lastIndexOf(':');
   return new Promise<string>((resolve, reject) => {
-    const session = connect('https://' + address, {
-      ca: options.root, servername: options.serverName, minVersion: 'TLSv1.3', rejectUnauthorized: true,
+    let settled = false;
+    const finish = (settle: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      settle();
+    };
+    const socket = tlsConnect({
+      host: address.slice(0, separator), port: Number(address.slice(separator + 1)), servername: options.serverName,
+      ca: options.root, minVersion: 'TLSv1.3', rejectUnauthorized: true, ALPNProtocols: ['h2'],
       ...(options.pair && { cert: options.pair.crt, key: options.pair.key }),
     });
-    const timer = setTimeout(() => session.destroy(new Error('TLS peer alert timed out')), 15_000);
-    session.once('error', (error: NodeJS.ErrnoException) => error.code ? resolve(error.code) : reject(error));
-    session.once('remoteSettings', () => session.destroy(new Error('TLS peer accepted the client')));
-    session.once('close', () => {
-      clearTimeout(timer);
-      reject(new Error('TLS connection closed without a certificate alert'));
-    });
+    const timer = setTimeout(() => finish(() => reject(new Error('TLS peer alert timed out'))), options.timeoutMs ?? 15_000);
+    socket.once('secureConnect', () => socket.write(h2Preface));
+    socket.on('data', () => finish(() => reject(new Error('TLS peer accepted the client'))));
+    socket.once('error', (error: NodeJS.ErrnoException) =>
+      finish(() => error.code ? resolve(error.code) : reject(error)));
+    socket.once('close', () => finish(() => reject(new Error('TLS connection closed without a certificate alert'))));
   });
 }
 
@@ -138,8 +154,15 @@ export function tlsHandshake(address: string, options: PeerOptions) {
     'grpc.ssl_target_name_override': options.serverName, 'grpc.enable_retries': 0,
   });
   return new Promise<{ code: number; details: string }>(resolve => {
+    // The gRPC deadline ends the call; the ref'd ceiling also settles if no status ever arrives.
+    const ceiling = setTimeout(() => done({ code: status.DEADLINE_EXCEEDED, details: 'BR-20 handshake ceiling' }), 20_000);
+    function done(result: { code: number; details: string }) {
+      clearTimeout(ceiling);
+      client.close();
+      resolve(result);
+    }
     client.makeUnaryRequest(rpc.descriptor.path, rpc.encode, rpc.decode, {}, new Metadata(),
       { deadline: Date.now() + 15_000 }, () => undefined)
-      .on('status', result => { client.close(); resolve({ code: result.code, details: result.details }); });
+      .on('status', result => done({ code: result.code, details: result.details }));
   });
 }

@@ -2,6 +2,10 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { createSecureServer } from 'node:http2';
+import type { Http2SecureServer as Server2 } from 'node:http2';
+import { createServer as createNetServer } from 'node:net';
+import type { Server as NetServer, Socket } from 'node:net';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { createHash, randomUUID } from 'node:crypto';
@@ -282,6 +286,38 @@ void test('BR-20 identity probe tells a TLS refusal from an ACK on a client-auth
     assert.equal(lax_.missingCert, status.OK);
     assert.equal(lax_.wrongServerSan, status.UNAVAILABLE);
   } finally { lax.close(); }
+});
+
+void test('BR-20 peer TLS probe settles on every server behaviour within its timeout', {
+  skip: hasOpenssl ? false : 'openssl CLI unavailable; the stock listener runs the same probe in the Temporal shard',
+  timeout: 30_000,
+}, async t => {
+  const tls = br20TLS();
+  const foreign = br20TLS();
+  const listening = async (server: Server2 | NetServer) => {
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => { server.close(); });
+    return '127.0.0.1:' + String((server.address() as { port: number }).port);
+  };
+  const h2 = createSecureServer({ key: tls.server.key, cert: tls.server.crt, ca: tls.ca, requestCert: true, rejectUnauthorized: true });
+  h2.on('session', session => t.after(() => session.destroy()));
+  const strict = await listening(h2);
+  const sockets: Socket[] = [];
+  const reset = createNetServer(socket => socket.destroy());
+  const silent = createNetServer(socket => { sockets.push(socket); });
+  t.after(() => { for (const socket of sockets) socket.destroy(); });
+  const resetAddress = await listening(reset);
+  const silentAddress = await listening(silent);
+  const suite = { root: tls.ca, pair: tls.suite.clientCertPair, serverName: 'localhost' };
+  // The CI hang: the client-certificate alert arrives after the TLS 1.3 handshake has completed locally.
+  assert.equal(await peerTlsError(strict, { root: tls.ca, serverName: 'localhost' }), 'ERR_SSL_TLSV13_ALERT_CERTIFICATE_REQUIRED');
+  await assert.rejects(peerTlsError(strict, suite), /accepted the client/);
+  // Node closes a foreign-CA client without an alert; the probe settles, and the stock row needs the alert code.
+  await assert.rejects(peerTlsError(strict, { ...suite, pair: foreign.suite.clientCertPair }), /closed without a certificate alert/);
+  const transport = await peerTlsError(resetAddress, suite);
+  assert.equal(transport, 'ECONNRESET');
+  assert.throws(() => assertClientRefusal('missingCert', { code: status.UNAVAILABLE, details: '', tlsError: transport }));
+  await assert.rejects(peerTlsError(silentAddress, { ...suite, timeoutMs: 300 }), /timed out/);
 });
 
 void test('BR-20 positive control uses only start, signal, query and readback, and observer files exist', () => {

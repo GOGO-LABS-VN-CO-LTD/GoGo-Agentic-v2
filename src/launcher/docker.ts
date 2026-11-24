@@ -117,6 +117,18 @@ function regexEscape(value: string) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+export function dockerInspectAbsentOutput(output: string) {
+  if (Buffer.byteLength(output) > MAX_OUTPUT_BYTES) return false;
+  const trimmed = output.trim();
+  if (trimmed === '') return true;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return Array.isArray(parsed) && parsed.length === 0;
+  } catch {
+    return false;
+  }
+}
+
 export function dockerObjectAbsent(stderr: string | undefined, kind: 'container' | 'volume', reference: string) {
   const object = kind === 'container' ? '(?:container|object)' : 'volume';
   const name = regexEscape(reference);
@@ -220,7 +232,7 @@ export class DockerLauncher {
     const result = await this.docker(['container', 'inspect', reference], { timeout: DOCKER_INSPECT_MS });
     if (result.code !== 0 || result.interrupted || result.timedOut) {
       if (result.code !== null && result.code !== 0 && !result.interrupted && !result.timedOut
-          && result.output.trim() === '' && dockerObjectAbsent(result.stderr, 'container', reference)
+          && dockerInspectAbsentOutput(result.output) && dockerObjectAbsent(result.stderr, 'container', reference)
           && await this.#containerAbsent(reference)) return null;
       return undefined;
     }
@@ -241,7 +253,8 @@ export class DockerLauncher {
       try { return volumeSchema.parse(JSON.parse(result.output))[0]!; }
       catch { throw failed('credential_volume_state_unknown', result, 'identity_unverified'); }
     }
-    if (result.code !== null && result.code !== 0 && !result.interrupted && !result.timedOut && result.output === ''
+    if (result.code !== null && result.code !== 0 && !result.interrupted && !result.timedOut
+        && dockerInspectAbsentOutput(result.output)
         && dockerObjectAbsent(result.stderr, 'volume', reference)) {
       await this.#daemon();
       const listed = await this.docker(['volume', 'ls', '-q', '--filter', `name=^${reference}$`], { timeout: DOCKER_INSPECT_MS });

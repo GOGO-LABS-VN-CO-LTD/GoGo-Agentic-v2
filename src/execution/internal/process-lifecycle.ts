@@ -9,7 +9,7 @@ import type {
   ExecutionProvider, ProcessIdentity, ProcessInventory, StopObservation, StopResult, StopUnconfirmedReason,
 } from '../../contracts/execution.ts';
 import { scopeKey } from '../../persistence/postgres.ts';
-import { controls, dockerObjectAbsent } from '../../launcher/docker.ts';
+import { controls, dockerInspectAbsentOutput, dockerObjectAbsent } from '../../launcher/docker.ts';
 import type { DockerClient } from '../../launcher/docker.ts';
 import type { ProviderSlots, Turn } from '../../launcher/slots.ts';
 import { readCli } from '../../reasoning/receipt.ts';
@@ -108,7 +108,8 @@ export class ProcessLifecycle {
 
   async #inspect(containerId: string): Promise<Inspected | 'absent' | 'unknown'> {
     const result = await this.docker(['container', 'inspect', containerId], { timeout: this.#limits.verifyMs });
-    if (result.code !== null && result.code !== 0 && !result.interrupted && !result.timedOut && result.output.trim() === ''
+    if (result.code !== null && result.code !== 0 && !result.interrupted && !result.timedOut
+        && dockerInspectAbsentOutput(result.output)
         && dockerObjectAbsent(result.stderr, 'container', containerId)) {
       const daemon = await this.#daemon();
       const listed = daemon === this.config.daemonId ? await this.#listed(`id=${containerId}`) : null;

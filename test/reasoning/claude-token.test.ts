@@ -97,7 +97,7 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
     if (args[0] === 'info') output = 'fixture-daemon';
     if (args[0] === 'image') output = image;
     if (args[0] === 'volume' && args[1] === 'inspect') {
-      if (!volumeCreated) return { code: 1, output: '',
+      if (!volumeCreated) return { code: 1, output: '[]',
         stderr: `Error response from daemon: get ${args[2]}: no such volume`, interrupted: false };
       output = JSON.stringify([{ Name: volumeName, Driver: 'local', Labels: {
         'gogo.v2.turn': turn.nonce, 'gogo.v2.attempt': attempt.attemptId,

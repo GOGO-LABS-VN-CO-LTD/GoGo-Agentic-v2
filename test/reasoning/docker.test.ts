@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { cliArgs } from '../../src/reasoning/routes.ts';
-import { dockerClient, dockerObjectAbsent, DockerLauncher, LauncherError, PreStartLauncherError } from '../../src/launcher/docker.ts';
+import { dockerClient, dockerInspectAbsentOutput, dockerObjectAbsent, DockerLauncher, LauncherError,
+  PreStartLauncherError } from '../../src/launcher/docker.ts';
 import type { DockerClient } from '../../src/launcher/docker.ts';
 import { CredentialInventory } from '../../src/launcher/credential-inventory.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
@@ -35,6 +36,13 @@ void test('Docker absence messages bind the exact object across legacy and daemo
   assert.equal(dockerObjectAbsent(`Error response from daemon: get ${container}: no such object`, 'container', container), true);
   assert.equal(dockerObjectAbsent(`Error response from daemon: get ${volume}-other: no such volume`, 'volume', volume), false);
   assert.equal(dockerObjectAbsent(`prefix get ${container}: no such container suffix`, 'container', container), false);
+});
+
+void test('failed Docker inspect accepts only bounded empty output or an empty JSON array as absence', () => {
+  for (const output of ['', ' \n', '[]', ' [ ]\n']) assert.equal(dockerInspectAbsentOutput(output), true, output);
+  for (const output of ['[{}]', '{"Name":"present"}', 'not-json', 'x'.repeat(1024 * 1024 + 1)]) {
+    assert.equal(dockerInspectAbsentOutput(output), false, output.slice(0, 80));
+  }
 });
 
 void test('fake Docker enforces synchronous spawn boundary, narrow mounts and verified removal', async t => {
@@ -86,7 +94,7 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
         const reference = volumeMissingStyle === 'wrong-name' ? `${args[2]}-other` : args[2];
         const stderr = volumeMissingStyle === 'legacy' ? `Error response from daemon: No such volume: ${reference}`
           : `Error response from daemon: get ${reference}: no such volume`;
-        return { code: 1, output: '', stderr, interrupted: false };
+        return { code: 1, output: '[]', stderr, interrupted: false };
       }
       output = JSON.stringify([{ Name: volumeName, Driver: 'local',
         Labels: { 'gogo.v2.turn': nonce, 'gogo.v2.attempt': token.attemptId },
@@ -660,23 +668,33 @@ void test('credential inventory fences live workers, stale writers and malformed
 void test('DockerLauncher.reconcile releases only after canonical same-daemon absence proofs', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'v2-reconcile-')));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const nonce = randomUUID();
-  const docker: DockerClient = args => {
-    if (args[0] === 'info') return Promise.resolve({ code: 0, output: 'daemon', interrupted: false });
-    if (args[0] === 'container' && args[1] === 'ls') return Promise.resolve({ code: 0, output: '', interrupted: false });
-    if (args[0] === 'volume' && args[1] === 'inspect') return Promise.resolve({ code: 1, output: '',
-      stderr: `Error response from daemon: get ${args[2]}: no such volume`, interrupted: false });
-    if (args[0] === 'volume' && args[1] === 'ls') return Promise.resolve({ code: 0, output: '', interrupted: false });
-    return Promise.reject(new Error(`unexpected Docker call: ${args.slice(0, 2).join(' ')}`));
-  };
-  const launcher = new DockerLauncher(docker, { image, egressImage: image, operatorHome: root, daemonId: 'daemon',
-    egressPrefix: 'fixture', credentialState: join(root, 'state') });
-  launcher.inventory.write({ version: 1, revision: 0, slotNonce: nonce, attemptId: 'attempt', leaseId: 'lease',
-    leaseEpoch: 1, tenant: 'tenant', request: 'request', daemonId: 'daemon', provider: 'codex', source: 'provider_login',
-    sourceBytes: 10, imageId: image, volumeName: `v2-login-${nonce}`, holderName: `v2-login-holder-${nonce}`,
-    helperName: `v2-login-helper-${nonce}`, holderId: null, helperId: null, agentId: null, agentCommand: ['codex'],
-    dispatched: { volume: false, holder: false, helper: false, agent: false }, phase: 'intent',
-    verifiedRemoval: { agent: false, helper: false, holder: false, volume: false }, updatedAt: new Date().toISOString() }, true);
-  assert.deepEqual(await launcher.reconcile(), [{ provider: 'codex', slotNonce: nonce, tenant: 'tenant', request: 'request', released: true }]);
-  assert.equal(launcher.inventory.read(nonce)?.phase, 'released');
+  for (const [index, missingOutput] of ['', '[]'].entries()) {
+    const nonce = randomUUID();
+    const docker: DockerClient = args => {
+      if (args[0] === 'info') return Promise.resolve({ code: 0, output: 'daemon', interrupted: false });
+      if (args[0] === 'container' && args[1] === 'ls') return Promise.resolve({ code: 0, output: '', interrupted: false });
+      if (args[0] === 'container' && args[1] === 'inspect') {
+        const reference = args[2]!;
+        const stderr = reference === containerId ? `Error response from daemon: No such container: ${reference}`
+          : `Error response from daemon: get ${reference}: no such container`;
+        return Promise.resolve({ code: 1, output: missingOutput, stderr, interrupted: false });
+      }
+      if (args[0] === 'volume' && args[1] === 'inspect') return Promise.resolve({ code: 1, output: missingOutput,
+        stderr: `Error response from daemon: get ${args[2]}: no such volume`, interrupted: false });
+      if (args[0] === 'volume' && args[1] === 'ls') return Promise.resolve({ code: 0, output: '', interrupted: false });
+      return Promise.reject(new Error(`unexpected Docker call: ${args.slice(0, 2).join(' ')}`));
+    };
+    const launcher = new DockerLauncher(docker, { image, egressImage: image, operatorHome: root, daemonId: 'daemon',
+      egressPrefix: 'fixture', credentialState: join(root, `state-${index}`) });
+    launcher.inventory.write({ version: 1, revision: 0, slotNonce: nonce, attemptId: 'attempt', leaseId: 'lease',
+      leaseEpoch: 1, tenant: 'tenant', request: 'request', daemonId: 'daemon', provider: 'codex', source: 'provider_login',
+      sourceBytes: 10, imageId: image, volumeName: `v2-login-${nonce}`, holderName: `v2-login-holder-${nonce}`,
+      helperName: `v2-login-helper-${nonce}`, holderId, helperId, agentId: containerId, agentCommand: ['codex'],
+      dispatched: { volume: true, holder: true, helper: true, agent: true }, phase: 'agent_started',
+      verifiedRemoval: { agent: false, helper: false, holder: false, volume: false }, updatedAt: new Date().toISOString() }, true);
+    assert.deepEqual(await launcher.reconcile(), [
+      { provider: 'codex', slotNonce: nonce, tenant: 'tenant', request: 'request', released: true },
+    ], `missing inspect output ${JSON.stringify(missingOutput)}`);
+    assert.equal(launcher.inventory.read(nonce)?.phase, 'released');
+  }
 });

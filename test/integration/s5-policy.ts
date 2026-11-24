@@ -720,9 +720,14 @@ async function matrixCase(f: Fixture, t: TestContext) {
     mismatches.push(`I-MTX-1 matrix commit ${commit} is not CANDIDATE_SHA ${process.env.CANDIDATE_SHA}`);
   }
   const artifact = JSON.stringify({ commit, counts, matrix });
+  const diagnosticChunkChars = 12_000;
+  const diagnosticChunks = Array.from({ length: Math.ceil(artifact.length / diagnosticChunkChars) }, (_, index) =>
+    artifact.slice(index * diagnosticChunkChars, (index + 1) * diagnosticChunkChars));
   t.diagnostic(`I-MTX-1 matrix commit=${commit} sha256=${sha256(artifact)} cells=${NAMES.length * tables.length * OPS.length}`
-    + ` bytes=${Buffer.byteLength(artifact)} emit=start`);
-  t.diagnostic(`I-MTX-1 matrix ${artifact}`);
+    + ` bytes=${Buffer.byteLength(artifact)} chunks=${diagnosticChunks.length} emit=start`);
+  for (const [index, chunk] of diagnosticChunks.entries()) {
+    t.diagnostic(`I-MTX-1 matrix chunk=${index + 1}/${diagnosticChunks.length} ${chunk}`);
+  }
   t.diagnostic('I-MTX-1 matrix emit=complete');
   if (process.env.V2_S5_MATRIX_OUT) await writeFile(process.env.V2_S5_MATRIX_OUT, artifact);
   return mismatches;

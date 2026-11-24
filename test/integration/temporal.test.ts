@@ -1177,7 +1177,24 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
         await handle(f.path).terminate();
         return;
       }
-      await stateAt(handle(f.path), state => state.phase === 'planning' && state.cursor.sequence === 3);
+      try {
+        await stateAt(handle(f.path), state => state.phase === 'planning' && state.cursor.sequence === 3);
+      } catch (error) {
+        const [delivery, policyRows, critiqueRows] = await Promise.allSettled([
+          f.dbState(turn.attempt.deliveryAttemptId),
+          withConnection(admin, sql => sql.query(`SELECT operation FROM v2.policy_decisions
+            WHERE scope_id=$1 AND attempt_id=$2 AND outcome='allow'`,
+          [scopeKey(f.path.scope), turn.attempt.deliveryAttemptId])),
+          ledger.read(f.workerContext, plan),
+        ]);
+        const deliverySummary = delivery.status === 'fulfilled' ? JSON.stringify(delivery.value) : 'unavailable';
+        const policyAllowCount = policyRows.status === 'fulfilled' ? policyRows.value.rows.length : 'unavailable';
+        const verdictCount = critiqueRows.status === 'fulfilled'
+          ? critiqueRows.value.filter(record => record.entry.kind === 'verdict').length : 'unavailable';
+        st.diagnostic(`G3 confirmed timeout delivery=${deliverySummary} policyAllows=${String(policyAllowCount)}`
+          + ` verdicts=${String(verdictCount)} launched=${launched.length}`);
+        throw error;
+      }
       assert.deepEqual(await f.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
       const receipts = await withConnection(admin, sql => sql.query(`SELECT operation,binding_kind,lease_id
         FROM v2.policy_decisions WHERE scope_id=$1 AND attempt_id=$2 AND outcome='allow'`,

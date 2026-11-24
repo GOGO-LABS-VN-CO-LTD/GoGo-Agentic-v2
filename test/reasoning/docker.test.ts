@@ -81,8 +81,14 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
   let helperSecurityOpt = ['no-new-privileges:true'];
   let helperMountRw = true;
   let helperUser = '0:0';
+  let agentBindRw = false;
+  let agentBindMode = '';
   let agentCredentialRw = false;
   let agentExtraMount = false;
+  let agentTmpfsHostMounts: unknown[] | undefined;
+  let agentTmpfsMissingScratch = false;
+  let agentTmpfsScratchDestination = '/scratch';
+  let agentTmpfsExtra = false;
   let helperCreated = false;
   let holderCreated = false;
   let agentCreated = false;
@@ -193,14 +199,13 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
         Mounts: egress ? [{ Type: 'volume', Source: `/volumes/${name}/_data`, Destination: '/run/egress', Name: name,
           Driver: 'local', Mode: 'z', RW: true, Propagation: '' }]
           : holder || helper ? [{ Type: 'volume', Source: `/volumes/${volumeName}/_data`, Destination: '/run/turn-login', Name: volumeName,
-            Driver: 'local', Mode: 'z', RW: helper ? helperMountRw : false, Propagation: '' }]
-          : [{ Type: 'bind', Source: join(root, 'tree'), Destination: '/repo', Mode: 'ro', RW: false, Propagation: 'rprivate' },
+            Driver: 'local', Mode: helper ? '' : 'z', RW: helper ? helperMountRw : false, Propagation: '' }]
+          : [{ Type: 'bind', Source: join(root, 'tree'), Destination: '/repo', Mode: agentBindMode,
+              RW: agentBindRw, Propagation: 'rprivate' },
             { Type: 'volume', Source: '/volumes/fixture-egress-codex/_data', Destination: '/run/egress', Name: 'fixture-egress-codex',
-              Driver: 'local', Mode: 'z', RW: false, Propagation: '' },
+              Driver: 'local', Mode: '', RW: false, Propagation: '' },
             { Type: 'volume', Source: `/volumes/${volumeName}/_data`, Destination: '/run/turn-login', Name: volumeName,
               Driver: 'local', Mode: 'z', RW: agentCredentialRw, Propagation: '' },
-            { Type: 'tmpfs', Source: '', Destination: '/scratch', Mode: '', RW: true, Propagation: '' },
-            { Type: 'tmpfs', Source: '', Destination: '/tmp', Mode: '', RW: true, Propagation: '' },
             ...(agentExtraMount ? [{ Type: 'bind', Source: '/var/run/docker.sock', Destination: '/var/run/docker.sock',
               Mode: '', RW: true, Propagation: 'rprivate' }] : [])],
         State: { Running: egress || holder, ExitCode: helper ? 0 : agentStarted && mode === 'preflight' ? 77
@@ -211,7 +216,13 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
           CapAdd: helper ? helperCaps : null, SecurityOpt: helper ? helperSecurityOpt : ['no-new-privileges:true'],
           Memory: egress || (!holder && !helper) ? 536870912 : 0, NanoCpus: 1_000_000_000, PidsLimit: 64,
           Ulimits: [{ Name: 'nofile', Soft: 256, Hard: 256 }],
-          ...(!egress && !holder && !helper && { Tmpfs: { '/scratch': scratchOptions, '/tmp': tempOptions } }) } }]);
+          ...(!egress && !holder && !helper && (agentTmpfsHostMounts
+            ? { Mounts: agentTmpfsHostMounts }
+            : { Tmpfs: {
+              ...(!agentTmpfsMissingScratch && { [agentTmpfsScratchDestination]: scratchOptions }),
+              '/tmp': tempOptions,
+              ...(agentTmpfsExtra && { '/extra': tempOptions }),
+            } })) } }]);
     }
     return { code, output, interrupted: false };
   };
@@ -267,12 +278,14 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     helperCaps = ['CHOWN'];
     helperCapDrop = ['CAP_ALL'];
     helperSecurityOpt = ['no-new-privileges'];
+    agentBindMode = 'ro';
     scratchOptions = 'size=256m,mode=0700,gid=10001,uid=10001,noexec,nodev,nosuid,rw';
     tempOptions = 'size=16m,noexec,nodev,nosuid,rw';
     const acceptedAliases = await prepare();
     await acceptedAliases.start(token, new AbortController().signal);
     assert.equal(await acceptedAliases.cleanup(), true, 'Docker-equivalent aliases and reordered volume options must pass');
     operatorReset();
+    agentBindMode = '';
     volumeOptions = 'nosuid,nodev,noexec,size=1048576';
     scratchOptions = 'rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=256m';
     tempOptions = 'rw,nosuid,nodev,noexec,size=16m';
@@ -283,6 +296,17 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     await acceptedNormalizedCase.start(token, new AbortController().signal);
     assert.equal(await acceptedNormalizedCase.cleanup(), true, 'normalized capability case and equals NNP must pass');
     operatorReset();
+    agentTmpfsHostMounts = [
+      { Type: 'tmpfs', Target: '/scratch', ReadOnly: false, TmpfsOptions: { SizeBytes: 256 * 1024 * 1024,
+        Mode: 0o700, Options: [['nosuid'], ['nodev'], ['noexec'], ['uid', '10001'], ['gid', '10001']] } },
+      { Type: 'tmpfs', Target: '/tmp', ReadOnly: false, TmpfsOptions: { SizeBytes: 16 * 1024 * 1024,
+        Options: [['nosuid'], ['nodev'], ['noexec']] } },
+    ];
+    const acceptedHostMountTmpfs = await prepare();
+    await acceptedHostMountTmpfs.start(token, new AbortController().signal);
+    assert.equal(await acceptedHostMountTmpfs.cleanup(), true, 'HostConfig.Mounts tmpfs representation must pass exactly');
+    operatorReset();
+    agentTmpfsHostMounts = undefined;
     volumeOptions = 'nosuid,nodev,noexec,size=1048576';
     helperCaps = ['CAP_CHOWN'];
     helperCapDrop = ['ALL'];
@@ -295,6 +319,14 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     operatorReset();
     volumeOptions = 'nosuid,nodev,noexec,size=1048576';
 
+    agentTmpfsMissingScratch = true;
+    const missingAgentTmpfs = await prepare();
+    await assert.rejects(missingAgentTmpfs.start(token, new AbortController().signal),
+      /unverified_container_identity:inspect_mismatch:.*Tmpfs\.observed.*HostConfig\.Tmpfs/);
+    assert.equal(await missingAgentTmpfs.cleanup(), false);
+    operatorReset();
+    agentTmpfsMissingScratch = false;
+
     scratchOptions = 'rw,nosuid,nodev,uid=10001,gid=10001,mode=0700,size=256m';
     const missingAgentTmpfsOption = await prepare();
     await assert.rejects(missingAgentTmpfsOption.start(token, new AbortController().signal),
@@ -302,6 +334,22 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     assert.equal(await missingAgentTmpfsOption.cleanup(), false);
     operatorReset();
     scratchOptions = 'rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=256m';
+
+    agentTmpfsScratchDestination = '/wrong-scratch';
+    const wrongAgentTmpfsDestination = await prepare();
+    await assert.rejects(wrongAgentTmpfsDestination.start(token, new AbortController().signal),
+      /unverified_container_identity:inspect_mismatch:.*Tmpfs\.observed.*map=\[other,\/tmp\]/);
+    assert.equal(await wrongAgentTmpfsDestination.cleanup(), false);
+    operatorReset();
+    agentTmpfsScratchDestination = '/scratch';
+
+    agentTmpfsExtra = true;
+    const extraAgentTmpfs = await prepare();
+    await assert.rejects(extraAgentTmpfs.start(token, new AbortController().signal),
+      /unverified_container_identity:inspect_mismatch:.*HostConfig\.Tmpfs/);
+    assert.equal(await extraAgentTmpfs.cleanup(), false);
+    operatorReset();
+    agentTmpfsExtra = false;
 
     for (const [label, capabilities] of [
       ['extra', ['CAP_CHOWN', 'CAP_DAC_OVERRIDE']], ['missing-chown', ['CAP_DAC_OVERRIDE']], ['empty', []], ['null', null],
@@ -359,6 +407,18 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     operatorReset();
     helperUser = '0:0';
 
+    agentBindRw = true;
+    const writableRepo = await prepare();
+    await assert.rejects(writableRepo.start(token, new AbortController().signal), (error: unknown) => {
+      assert.ok(error instanceof LauncherError);
+      assert.match(error.message, /unverified_container_identity:inspect_mismatch:.*Mounts\.observed.*bind:\/repo:rw.*Mounts\[bind\]\.RW/);
+      assert.equal(error.message.includes(root), false, 'redacted mount diagnostic leaked host source path');
+      return true;
+    });
+    assert.equal(await writableRepo.cleanup(), false);
+    operatorReset();
+    agentBindRw = false;
+
     agentCredentialRw = true;
     const writableMount = await prepare();
     await assert.rejects(writableMount.start(token, new AbortController().signal), /unverified_container_identity/);
@@ -368,7 +428,12 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
 
     agentExtraMount = true;
     const crossSlotMount = await prepare();
-    await assert.rejects(crossSlotMount.start(token, new AbortController().signal), /unverified_container_identity/);
+    await assert.rejects(crossSlotMount.start(token, new AbortController().signal), (error: unknown) => {
+      assert.ok(error instanceof LauncherError);
+      assert.match(error.message, /unverified_container_identity:inspect_mismatch:.*Mounts\.observed.*bind:other:rw/);
+      assert.equal(error.message.includes('/var/run/docker.sock'), false, 'redacted mount diagnostic leaked unexpected path');
+      return true;
+    });
     assert.equal(await crossSlotMount.cleanup(), false);
     operatorReset();
     agentExtraMount = false;

@@ -86,6 +86,11 @@ const DOCKER_CREATE_MS = 15_000;
 const DOCKER_START_MS = 15_000;
 const imageInspectSchema = z.array(z.object({ Id: imageId,
   Config: z.object({ Entrypoint: z.array(z.string()).nullable() }) })).length(1);
+const hostMountSchema = z.object({
+  Type: z.string(), Source: z.string().optional(), Target: z.string(), ReadOnly: z.boolean().optional(),
+  TmpfsOptions: z.object({ SizeBytes: z.int().nonnegative().optional(), Mode: z.int().nonnegative().optional(),
+    Options: z.array(z.array(z.string()).min(1).max(2)).optional() }).nullable().optional(),
+});
 const inspectSchema = z.array(z.object({
   Id: containerId, Image: imageId, Name: z.string(), Config: z.object({ Labels: z.record(z.string(), z.string()).nullable(),
     Cmd: z.array(z.string()).nullable(), Entrypoint: z.array(z.string()).nullable(), User: z.string().optional(),
@@ -95,7 +100,8 @@ const inspectSchema = z.array(z.object({
   State: z.object({ Running: z.boolean(), ExitCode: z.int(), OOMKilled: z.boolean() }),
   HostConfig: z.object({ ReadonlyRootfs: z.boolean(), NetworkMode: z.string(), CapDrop: z.array(z.string()).nullable(),
     CapAdd: z.array(z.string()).nullable(), SecurityOpt: z.array(z.string()).nullable(),
-    Tmpfs: z.record(z.string(), z.string()).optional(), Memory: z.int(), NanoCpus: z.int(), PidsLimit: z.int().nullable(),
+    Tmpfs: z.record(z.string(), z.string()).optional(), Mounts: z.array(hostMountSchema).optional(),
+    Memory: z.int(), NanoCpus: z.int(), PidsLimit: z.int().nullable(),
     Ulimits: z.array(z.object({ Name: z.string(), Soft: z.int(), Hard: z.int() })).nullable() }),
 })).length(1);
 type InspectedContainer = z.infer<typeof inspectSchema>[number];
@@ -182,9 +188,27 @@ function exactResourceControls(observed: InspectedContainer, memory: number, mis
   return target;
 }
 
-type MountExpectation = {
-  type: 'bind' | 'tmpfs' | 'volume'; destination: string; rw: boolean; source?: string; name?: string;
-};
+type MountExpectation = { type: 'bind' | 'volume'; destination: string; rw: boolean; source?: string; name?: string };
+
+function safeMountDestination(destination: string) {
+  return ['/repo', '/run/egress', CREDENTIAL_DIRECTORY, '/scratch', '/tmp'].includes(destination) ? destination : 'other';
+}
+
+function safeMountSummary(mounts: readonly InspectedContainer['Mounts'][number][]) {
+  const entries = mounts.slice(0, 8).map(mount => {
+    const type = ['bind', 'tmpfs', 'volume'].includes(mount.Type) ? mount.Type : 'other';
+    return `${type}:${safeMountDestination(mount.Destination)}:${mount.RW ? 'rw' : 'ro'}`;
+  }).join(',');
+  return `count=${mounts.length},entries=[${entries}${mounts.length > 8 ? ',more' : ''}]`;
+}
+
+function safeModeMatches(modeValue: string | undefined, rw: boolean, allowedExtras: readonly string[]) {
+  const mode = commaOptions(modeValue);
+  if (mode === null) return false;
+  const permission = rw ? 'rw' : 'ro';
+  const opposite = rw ? 'ro' : 'rw';
+  return !mode.includes(opposite) && mode.every(value => value === permission || allowedExtras.includes(value));
+}
 
 function mountMismatches(observed: InspectedContainer['Mounts'][number] | undefined, expected: MountExpectation,
   field: string, mismatches: InspectMismatch[]) {
@@ -193,16 +217,16 @@ function mountMismatches(observed: InspectedContainer['Mounts'][number] | undefi
     return;
   }
   addMismatch(mismatches, observed.Type === expected.type, `${field}.Type`,
-    ['bind', 'tmpfs', 'volume'].includes(observed.Type) ? observed.Type : 'other', expected.type);
+    ['bind', 'volume'].includes(observed.Type) ? observed.Type : 'other', expected.type);
   addMismatch(mismatches, observed.Destination === expected.destination, `${field}.Destination`,
     observed.Destination === expected.destination ? 'exact' : 'different_path', 'exact');
   addMismatch(mismatches, observed.RW === expected.rw, `${field}.RW`, String(observed.RW), String(expected.rw));
   if (expected.type === 'bind') {
     addMismatch(mismatches, observed.Source === expected.source, `${field}.Source`,
       observed.Source === expected.source ? 'exact' : 'different_path', 'exact');
-    addMismatch(mismatches, exactCommaOptions(observed.Mode, expected.rw ? 'rw' : 'ro'), `${field}.Mode`,
+    addMismatch(mismatches, safeModeMatches(observed.Mode, expected.rw, []), `${field}.Mode`,
       `known=${commaOptions(observed.Mode)?.filter(value => value === 'ro' || value === 'rw').join(',') || 'none'}`,
-      expected.rw ? 'rw' : 'ro');
+      expected.rw ? 'empty-or-rw' : 'empty-or-ro');
     addMismatch(mismatches, observed.Propagation === 'rprivate', `${field}.Propagation`,
       observed.Propagation === 'rprivate' ? 'rprivate' : 'other', 'rprivate');
   } else if (expected.type === 'volume') {
@@ -213,15 +237,94 @@ function mountMismatches(observed: InspectedContainer['Mounts'][number] | undefi
     addMismatch(mismatches, sourceMatches, `${field}.Source`, sourceMatches ? 'local_volume_path' : 'different_or_nonlocal_path',
       expected.source ? 'exact_volume_mountpoint' : 'local_volume_path');
     const mode = commaOptions(observed.Mode);
-    const safeMode = mode !== null && mode.length > 0 && mode.every(value => value === 'z' || value === 'ro' || value === 'rw')
-      && (expected.rw ? !mode.includes('ro') : !mode.includes('rw'));
+    const safeMode = safeModeMatches(observed.Mode, expected.rw, ['z']);
     addMismatch(mismatches, safeMode, `${field}.Mode`, `known=${mode?.filter(value => ['z', 'ro', 'rw'].includes(value)).join(',') || 'none'}`,
-      expected.rw ? 'z-or-rw' : 'z-or-ro');
+      expected.rw ? 'empty-z-or-rw' : 'empty-z-or-ro');
     addMismatch(mismatches, observed.Propagation === '', `${field}.Propagation`, observed.Propagation === '' ? 'empty' : 'other', 'empty');
+  }
+}
+
+function canonicalTmpfsOptions(value: string | undefined) {
+  const options = commaOptions(value);
+  if (options === null) return null;
+  const normalized = options.map(option => {
+    const [key, rawValue] = option.split('=', 2);
+    if (rawValue === undefined) return key!;
+    if (key === 'size') {
+      const match = /^(\d+)([kmgt]?)$/.exec(rawValue);
+      if (!match) return null;
+      const scale = ['', 'k', 'm', 'g', 't'].indexOf(match[2]!);
+      const bytes = Number(match[1]) * (1024 ** scale);
+      return Number.isSafeInteger(bytes) ? `size=${bytes}` : null;
+    }
+    if (key === 'mode') {
+      if (!/^[0-7]{3,4}$/.test(rawValue)) return null;
+      return `mode=${Number.parseInt(rawValue, 8)}`;
+    }
+    return `${key}=${rawValue}`;
+  });
+  if (normalized.some(option => option === null)) return null;
+  const result = normalized as string[];
+  return new Set(result).size === result.length ? result.sort() : null;
+}
+
+function hostMountTmpfsOptions(mount: z.infer<typeof hostMountSchema>) {
+  if (mount.Type !== 'tmpfs' || mount.Source && mount.Source !== '' || mount.ReadOnly === undefined || !mount.TmpfsOptions) return null;
+  const raw = [mount.ReadOnly ? 'ro' : 'rw'];
+  for (const option of mount.TmpfsOptions.Options ?? []) {
+    raw.push(option.length === 1 ? option[0]! : `${option[0]}=${option[1]}`);
+  }
+  if (mount.TmpfsOptions.SizeBytes !== undefined) raw.push(`size=${mount.TmpfsOptions.SizeBytes}`);
+  if (mount.TmpfsOptions.Mode !== undefined) raw.push(`mode=${mount.TmpfsOptions.Mode.toString(8).padStart(4, '0')}`);
+  return canonicalTmpfsOptions(raw.join(','));
+}
+
+function tmpfsMismatches(observed: InspectedContainer, expected: Readonly<Record<string, string>> | undefined,
+  mismatches: InspectMismatch[]) {
+  const before = mismatches.length;
+  const map = observed.HostConfig.Tmpfs;
+  const mapEntries = map ? Object.entries(map) : [];
+  const mounts = (observed.HostConfig.Mounts ?? []).filter(mount => mount.Type === 'tmpfs');
+  const expectedEntries = expected ? Object.entries(expected) : [];
+  if (!expected) {
+    addMismatch(mismatches, mapEntries.length === 0, 'HostConfig.Tmpfs', `keys=${mapEntries.length}`, 'keys=0');
+    addMismatch(mismatches, mounts.length === 0, 'HostConfig.Mounts[tmpfs]', `count=${mounts.length}`, 'count=0');
   } else {
-    addMismatch(mismatches, observed.Source === '', `${field}.Source`, observed.Source === '' ? 'empty' : 'non_empty_path', 'empty');
-    addMismatch(mismatches, observed.Mode === '', `${field}.Mode`, observed.Mode === '' ? 'empty' : 'other', 'empty');
-    addMismatch(mismatches, observed.Propagation === '', `${field}.Propagation`, observed.Propagation === '' ? 'empty' : 'other', 'empty');
+    addMismatch(mismatches, mapEntries.length > 0 || mounts.length > 0, 'HostConfig.tmpfs_source',
+      `map=${mapEntries.length},mounts=${mounts.length}`, 'present');
+    if (mapEntries.length > 0) {
+      addMismatch(mismatches, mapEntries.length === expectedEntries.length, 'HostConfig.Tmpfs',
+        `keys=${mapEntries.length}`, `keys=${expectedEntries.length}`);
+      for (const [destination, options] of expectedEntries) {
+        addMismatch(mismatches, exactCommaOptions(map?.[destination], options),
+          `HostConfig.Tmpfs[${destination === '/tmp' ? 'tmp' : 'scratch'}]`,
+          `known=${commaOptions(map?.[destination])?.filter(value => /^(?:rw|ro|nosuid|nodev|noexec|uid=\d+|gid=\d+|mode=\d+|size=\d+[a-z]?)$/.test(value)).join(',') || 'none'}`,
+          `exact_option_set=${commaOptions(options)?.length ?? 0}`);
+      }
+    }
+    if (mounts.length > 0) {
+      addMismatch(mismatches, mounts.length === expectedEntries.length, 'HostConfig.Mounts[tmpfs]',
+        `count=${mounts.length}`, `count=${expectedEntries.length}`);
+      const destinations = new Set(mounts.map(mount => mount.Target));
+      addMismatch(mismatches, destinations.size === mounts.length, 'HostConfig.Mounts[tmpfs].Target',
+        `unique=${destinations.size},count=${mounts.length}`, `unique=${mounts.length}`);
+      for (const [destination, options] of expectedEntries) {
+        const mount = mounts.find(candidate => candidate.Target === destination);
+        const actual = mount && hostMountTmpfsOptions(mount);
+        const wanted = canonicalTmpfsOptions(options);
+        addMismatch(mismatches, actual !== undefined && actual !== null && wanted !== null && exactStrings(actual, wanted),
+          `HostConfig.Mounts[tmpfs:${destination === '/tmp' ? 'tmp' : 'scratch'}]`,
+          mount ? `target=exact,options=${actual?.length ?? 0}` : 'target=missing',
+          `target=exact,options=${wanted?.length ?? 0}`);
+      }
+    }
+  }
+  if (mismatches.length > before) {
+    const mapDestinations = mapEntries.map(([destination]) => safeMountDestination(destination));
+    const mountDestinations = mounts.map(mount => safeMountDestination(mount.Target));
+    mismatches.splice(before, 0, { field: 'Tmpfs.observed',
+      observed: `map=[${mapDestinations.join(',')}],mounts=[${mountDestinations.join(',')}]`,
+      expected: expected ? `destinations=${expectedEntries.length},exact_options=true` : 'none' });
   }
 }
 
@@ -292,6 +395,7 @@ function containerMismatches(observed: InspectedContainer, expected: ContainerEx
   addMismatch(mismatches, exactNoNewPrivileges(observed.HostConfig.SecurityOpt), 'HostConfig.SecurityOpt',
     safeSecuritySummary(observed.HostConfig.SecurityOpt), '[no-new-privileges=true]');
   exactResourceControls(observed, expected.memory, mismatches);
+  const mountMismatchStart = mismatches.length;
   addMismatch(mismatches, observed.Mounts.length === expected.mounts.length, 'Mounts',
     `count=${observed.Mounts.length}`, `count=${expected.mounts.length}`);
   const destinations = new Set(observed.Mounts.map(mount => mount.Destination));
@@ -301,19 +405,11 @@ function containerMismatches(observed: InspectedContainer, expected: ContainerEx
     mountMismatches(observed.Mounts.find(candidate => candidate.Destination === mount.destination), mount,
       `Mounts[${mount.type}]`, mismatches);
   }
-  if (expected.tmpfs) {
-    const observedTmpfs = observed.HostConfig.Tmpfs;
-    addMismatch(mismatches, observedTmpfs !== undefined && Object.keys(observedTmpfs).length === Object.keys(expected.tmpfs).length,
-      'HostConfig.Tmpfs', `keys=${observedTmpfs ? Object.keys(observedTmpfs).length : 0}`, `keys=${Object.keys(expected.tmpfs).length}`);
-    for (const [destination, options] of Object.entries(expected.tmpfs)) {
-      addMismatch(mismatches, exactCommaOptions(observedTmpfs?.[destination], options), `HostConfig.Tmpfs[${destination === '/tmp' ? 'tmp' : 'scratch'}]`,
-        `known=${commaOptions(observedTmpfs?.[destination])?.filter(value => /^(?:rw|nosuid|nodev|noexec|uid=\d+|gid=\d+|mode=\d+|size=\d+[a-z]?)$/.test(value)).join(',') || 'none'}`,
-        `exact_option_set=${commaOptions(options)?.length ?? 0}`);
-    }
-  } else {
-    addMismatch(mismatches, observed.HostConfig.Tmpfs === undefined || Object.keys(observed.HostConfig.Tmpfs).length === 0,
-      'HostConfig.Tmpfs', `keys=${observed.HostConfig.Tmpfs ? Object.keys(observed.HostConfig.Tmpfs).length : 0}`, 'keys=0');
+  if (mismatches.length > mountMismatchStart) {
+    mismatches.splice(mountMismatchStart, 0, { field: 'Mounts.observed', observed: safeMountSummary(observed.Mounts),
+      expected: `count=${expected.mounts.length},exact_identity=true` });
   }
+  tmpfsMismatches(observed, expected.tmpfs, mismatches);
   return mismatches;
 }
 export class LauncherError extends Error {
@@ -698,8 +794,6 @@ export class DockerLauncher {
           { type: 'bind', source: tree, destination: '/repo', rw: false },
           { type: 'volume', name: sidecar, destination: '/run/egress', rw: false },
           { type: 'volume', name: volumeName, destination: CREDENTIAL_DIRECTORY, rw: false },
-          { type: 'tmpfs', destination: '/scratch', rw: true },
-          { type: 'tmpfs', destination: '/tmp', rw: true },
         ], tmpfs: { '/scratch': scratch, '/tmp': temp } });
     const update = (change: Partial<CredentialInventoryRecord>) => {
       if (!delivery) throw new Error('credential_inventory_missing');

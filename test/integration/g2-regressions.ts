@@ -165,13 +165,11 @@ export function launcherFixture(home: string, start: (input: string) => Promise<
           Driver: 'local', Mode: 'z', RW: true, Propagation: '' }]
           : holder || helper ? [{ Type: 'volume', Source: `/volumes/${mountedVolume}/_data`, Destination: '/run/turn-login', Name: mountedVolume,
             Driver: 'local', Mode: 'z', RW: helper, Propagation: '' }]
-          : [{ Type: 'bind', Source: run?.tree, Destination: '/repo', Mode: 'ro', RW: false, Propagation: 'rprivate' },
+          : [{ Type: 'bind', Source: run?.tree, Destination: '/repo', Mode: '', RW: false, Propagation: 'rprivate' },
             { Type: 'volume', Source: `/volumes/${sidecar}/_data`, Destination: '/run/egress', Name: sidecar,
               Driver: 'local', Mode: 'z', RW: false, Propagation: '' },
             { Type: 'volume', Source: `/volumes/${mountedVolume}/_data`, Destination: '/run/turn-login', Name: mountedVolume,
-              Driver: 'local', Mode: 'z', RW: false, Propagation: '' },
-            { Type: 'tmpfs', Source: '', Destination: '/scratch', Mode: '', RW: true, Propagation: '' },
-            { Type: 'tmpfs', Source: '', Destination: '/tmp', Mode: '', RW: true, Propagation: '' }],
+              Driver: 'local', Mode: 'z', RW: false, Propagation: '' }],
         State: { Running: proxy || holder, ExitCode: run?.code ?? 0, OOMKilled: false },
         HostConfig: { ReadonlyRootfs: true, NetworkMode: proxy ? 'bridge' : 'none', CapDrop: ['ALL'],
           CapAdd: helper ? ['CAP_CHOWN'] : null, SecurityOpt: ['no-new-privileges:true'],

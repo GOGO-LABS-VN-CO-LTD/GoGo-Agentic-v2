@@ -129,13 +129,11 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
           Driver: 'local', Mode: 'z', RW: true, Propagation: '' }]
           : holder || helper ? [{ Type: 'volume', Source: `/volumes/${volumeName}/_data`, Destination: '/run/turn-login', Name: volumeName,
             Driver: 'local', Mode: 'z', RW: helper, Propagation: '' }]
-          : [{ Type: 'bind', Source: root, Destination: '/repo', Mode: 'ro', RW: false, Propagation: 'rprivate' },
+          : [{ Type: 'bind', Source: root, Destination: '/repo', Mode: '', RW: false, Propagation: 'rprivate' },
             { Type: 'volume', Source: '/volumes/fixture-claude/_data', Destination: '/run/egress', Name: 'fixture-claude',
               Driver: 'local', Mode: 'z', RW: false, Propagation: '' },
             { Type: 'volume', Source: `/volumes/${volumeName}/_data`, Destination: '/run/turn-login', Name: volumeName,
-              Driver: 'local', Mode: 'z', RW: false, Propagation: '' },
-            { Type: 'tmpfs', Source: '', Destination: '/scratch', Mode: '', RW: true, Propagation: '' },
-            { Type: 'tmpfs', Source: '', Destination: '/tmp', Mode: '', RW: true, Propagation: '' }],
+              Driver: 'local', Mode: 'z', RW: false, Propagation: '' }],
         State: { Running: egress || holder, ExitCode: helper ? 0 : 1, OOMKilled: false },
         HostConfig: { ReadonlyRootfs: true, NetworkMode: egress ? 'bridge' : 'none', CapDrop: ['ALL'],
           CapAdd: helper ? ['CAP_CHOWN'] : null, SecurityOpt: ['no-new-privileges:true'],

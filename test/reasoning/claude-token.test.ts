@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -13,7 +13,7 @@ import { cliArgs } from '../../src/reasoning/routes.ts';
 
 const image = 'sha256:' + 'a'.repeat(64);
 const id = 'b'.repeat(64);
-const attempt = { attemptId: 'attempt', leaseId: 'lease', leaseEpoch: 1 };
+const attempt = { checkLease: () => Promise.resolve(), attemptId: 'attempt', leaseId: 'lease', leaseEpoch: 1 };
 const fixtureEntrypoint = ['node', '--disable-warning=ExperimentalWarning', '--experimental-strip-types',
   '/opt/agent/container-entry.ts'];
 
@@ -34,7 +34,7 @@ void test('Claude token preflight rejects unsafe files before Docker and never f
   const { root, file, turn } = await fixture(t);
   const prepare = (claudeTokenFile: string) => new DockerLauncher(() => assert.fail('unexpected Docker call'), {
     image, egressImage: image, operatorHome: root, daemonId: 'fixture-daemon', egressPrefix: 'fixture', claudeTokenFile,
-    credentialState: join(root, 'credential-state'),
+    credentialState: join(root, randomUUID()), credentialBindings: { tenant: { claude: { operatorHome: root, claudeTokenFile } } },
   }).prepare(turn, 'challenger', root, 'sample');
   const refused = (path: string) => assert.rejects(prepare(path), (error: unknown) => {
     assert.ok(error instanceof LauncherError);
@@ -83,6 +83,9 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
   const { root, file, legacy, fakeToken, turn } = await fixture(t);
   const calls: (readonly string[])[] = [];
   const inspections: string[] = [];
+  const delivered = join(root, 'delivered');
+  const shared = join(root, 'shared-token');
+  await writeFile(shared, 'fixture-' + randomBytes(32).toString('hex'), { mode: 0o600 });
   const command = ['claude', ...cliArgs('challenger')];
   let volumeName = '';
   let volumeCreated = false;
@@ -157,9 +160,12 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
     if (args[0] === 'start' && args.at(-1) === helperId) {
       const input = options?.input;
       assert.ok(input && typeof input !== 'string');
+      const chunks: Buffer[] = [];
       for await (const value of input as AsyncIterable<unknown>) {
         if (!Buffer.isBuffer(value)) return assert.fail('helper input must be bytes');
+        chunks.push(value);
       }
+      await writeFile(delivered, Buffer.concat(chunks), { mode: 0o600 });
     }
     if (args[0] === 'create' && !args.includes('credential-write')) output = id;
     if (args[0] === 'start' && args.at(-1) === id) {
@@ -174,7 +180,7 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
             process.exitCode = 1;
           });
         `;
-        return { ...await runClaudeWithToken(process.execPath, ['-e', childScript], {}, readClaudeToken(file)),
+        return { ...await runClaudeWithToken(process.execPath, ['-e', childScript], {}, readClaudeToken(delivered)),
           interrupted: false };
       }
       return { code: 1, output: '', interrupted: false };
@@ -193,16 +199,21 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
 
   const config = { image, egressImage: image, operatorHome: root, daemonId: 'fixture-daemon', egressPrefix: 'fixture',
     credentialState: join(root, 'credential-state') };
+  const launcher = new DockerLauncher(docker, { ...config, claudeTokenFile: shared, credentialBindings: {
+    A: { claude: { operatorHome: root, claudeTokenFile: file } }, B: { claude: { operatorHome: root } },
+  } });
   for (const useToken of [true, false]) {
     calls.length = 0;
     volumeCreated = false;
     deliveredName = '';
     holderCommand = [];
     helperCommand = [];
-    const launcher = new DockerLauncher(docker, { ...config, credentialState: join(root, `credential-state-${useToken}`),
-      ...(useToken && { claudeTokenFile: file }) });
+    turn.nonce = randomUUID();
+    turn.tenant = useToken ? 'A' : 'B';
     const prepared = await launcher.prepare(turn, 'challenger', root, 'sample');
     const result = await prepared.start(attempt, new AbortController().signal);
+    assert.equal(deliveredName, useToken ? 'provider-token' : 'provider-auth');
+    assert.ok((await readFile(delivered, 'utf8')) === (useToken ? fakeToken + '\n' : '{}'), 'incorrect tenant bytes');
     const commands = calls.filter(args => ['run', 'create', 'start'].includes(args[0] ?? ''));
     for (const args of commands) {
       assert.equal(args.some(arg => arg.includes(file) || arg.includes(legacy)), false);

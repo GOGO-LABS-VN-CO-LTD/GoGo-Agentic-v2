@@ -26,7 +26,7 @@ const image = 'sha256:' + 'a'.repeat(64);
 const containerId = 'b'.repeat(64);
 const holderId = 'c'.repeat(64);
 const helperId = 'd'.repeat(64);
-const token = { attemptId: 'attempt-1', leaseId: 'lease-1', leaseEpoch: 5 };
+const token = { checkLease: () => Promise.resolve(), attemptId: 'attempt-1', leaseId: 'lease-1', leaseEpoch: 5 };
 const mountError = 'docker: Error response from daemon: invalid mount config for type "bind": bind source path does not exist: /host_mnt/fixture/tree';
 const fixtureEntrypoint = ['node', '--disable-warning=ExperimentalWarning', '--experimental-strip-types',
   '/opt/agent/container-entry.ts'];
@@ -126,6 +126,7 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
   let volumeMissingStyle: 'legacy' | 'daemon-get' | 'wrong-name' = 'daemon-get';
   let volumeListOverride: string | undefined;
   let volumeCreateLostAck = false;
+  let inspectAgentThrows = false;
   let helperStartLostAck = false;
   let helperCaps: string[] | null = ['CAP_CHOWN'];
   let helperCapDrop = ['ALL'];
@@ -232,6 +233,7 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     if (args[0] === 'container' && args[1] === 'rm' && args[3] === holderId) holderCreated = false;
     if (args[1] === 'inspect' && args[0] === 'container') {
       const name = args[2];
+      if (name === containerId && inspectAgentThrows) throw new Error('agent_inspect_failed');
       const egress = name === 'fixture-egress-codex';
       const holder = name === holderId;
       const helper = name === helperId || String(name).startsWith('v2-login-helper-');
@@ -279,6 +281,7 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
   };
   let launcherIndex = 0;
   const launcher = () => new DockerLauncher(docker, { image, egressImage: image, operatorHome: root,
+    credentialBindings: { [turn.tenant]: { codex: { operatorHome: root } } },
     daemonId: 'fixture-daemon', egressPrefix: 'fixture-egress', credentialState: join(root, `credential-state-${launcherIndex++}`) });
   const prepare = () => launcher().prepare(turn, 'investigator', join(root, 'tree'), 'sample');
 
@@ -288,7 +291,8 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
   assert.equal(await prevented.cleanup(), true);
   assert.equal(calls.some(args => args[0] === 'create' && !args.includes('credential-write')), false);
 
-  const started = await prepare();
+  const owner = launcher();
+  const started = await owner.prepare(turn, 'investigator', join(root, 'tree'), 'sample');
   const pending = started.start(token, new AbortController().signal);
   const result = await pending;
   const run = calls.findLast(args => args[0] === 'create' && !args.includes('--entrypoint')) ?? assert.fail('missing start');
@@ -312,7 +316,7 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
   assert.ok(sha256(helperInput) === sha256(credentialCanary), 'helper credential digest mismatch');
   assert.equal(JSON.stringify(calls).includes(credentialCanary), false);
   assert.equal(JSON.stringify(started).includes(credentialCanary), false);
-  assert.equal(launcherIndex > 0 && new CredentialInventory(join(root, 'credential-state-1')).read(nonce)?.phase, 'released');
+  assert.equal(owner.inventory.read(nonce)?.phase, 'released');
 
   await t.test('credential delivery mutants fail closed before provider execution', async () => {
     const operatorReset = () => {
@@ -490,6 +494,86 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     agentExtraMount = false;
   });
 
+  await t.test('unacknowledged volume can appear after cleanup and recovery', async () => {
+    const owner = launcher();
+    const prepared = await owner.prepare(turn, 'investigator', join(root, 'tree'), 'sample');
+    volumeCreateLostAck = true;
+    try { await assert.rejects(prepared.start(token, t.signal), /docker_unavailable|credential_volume_create_failed/); }
+    finally { volumeCreateLostAck = false; }
+    volumeExists = false;
+    assert.equal(await prepared.cleanup(), false, 'pending create must retain the slot');
+    assert.equal(owner.inventory.read(nonce)?.phase, 'quarantined');
+    assert.equal(owner.inventory.read(nonce)?.verifiedRemoval.volume, false);
+    assert.equal((await owner.reconcile())[0]?.released, false);
+    volumeExists = true;
+    assert.equal((await owner.reconcile())[0]?.released, true);
+    assert.equal(volumeExists, false);
+  });
+
+  await t.test('unverified agent survives cleanup after inspect throws or mismatches', async t => {
+    for (const fault of ['throw', 'wrong'] as const) await t.test(fault, async () => {
+      calls.length = 0;
+      mode = fault === 'wrong' ? 'wrong' : 'valid';
+      inspectAgentThrows = fault === 'throw';
+      try {
+        const prepared = await prepare();
+        await assert.rejects(prepared.start(token, t.signal), /agent_inspect_failed|unverified_container_identity/);
+        const clean = await prepared.cleanup();
+        assert.equal(calls.some(args => args[1] === 'rm' && args[3] === containerId), false, 'removed unverified agent');
+        assert.equal(clean, false);
+      } finally {
+        inspectAgentThrows = false;
+        mode = 'valid';
+        listedContainer = '';
+        volumeExists = holderCreated = agentCreated = false;
+      }
+    });
+  });
+
+  await t.test('malformed tmpfs assignment fails the stopped agent inspection', async () => {
+    agentTmpfsHostMounts = [
+      { Type: 'tmpfs', Target: '/scratch', ReadOnly: false, TmpfsOptions: { SizeBytes: 268435456, Mode: 0o700,
+        Options: [['nosuid'], ['nodev'], ['noexec'], ['uid', '10001=other'], ['gid', '10001']] } },
+      { Type: 'tmpfs', Target: '/tmp', ReadOnly: false, TmpfsOptions: { SizeBytes: 16777216,
+        Options: [['nosuid'], ['nodev'], ['noexec']] } },
+    ];
+    try {
+      const prepared = await prepare();
+      await assert.rejects(prepared.start(token, t.signal), /unverified_container_identity/);
+      assert.equal(await prepared.cleanup(), false);
+    } finally {
+      agentTmpfsHostMounts = undefined;
+      listedContainer = '';
+      volumeExists = holderCreated = agentCreated = false;
+    }
+  });
+
+  await t.test('recovery skips a live credential delivery before cleanup', async () => {
+    const owner = launcher();
+    const prepared = await owner.prepare(turn, 'investigator', join(root, 'tree'), 'sample');
+    await prepared.start(token, t.signal);
+    assert.deepEqual(await owner.reconcile(), [], 'receipt belongs to an active launch');
+    assert.equal(holderCreated && volumeExists, true);
+    assert.equal(await prepared.cleanup(), true);
+  });
+
+  await t.test('a revoked lease prevents helper credential stdin', async () => {
+    const prepared = await prepare();
+    calls.length = 0;
+    const checkLease = () => {
+      if (helperCreated) throw new Error('stale_lease_or_execution');
+      return Promise.resolve();
+    };
+    try {
+      await assert.rejects(prepared.start({ ...token, checkLease }, t.signal), /stale_lease_or_execution/);
+      assert.equal(calls.some(args => args[0] === 'start' && args.at(-1) === helperId), false);
+      assert.equal(await prepared.cleanup(), true);
+    } finally {
+      listedContainer = '';
+      volumeExists = holderCreated = helperCreated = agentCreated = false;
+    }
+  });
+
   await t.test('volume timeout and malformed output remain unknown without volume-list fallback', async () => {
     for (const fault of ['timeout', 'malformed'] as const) {
       calls.length = 0;
@@ -584,7 +668,8 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
       return result;
     };
     const candidate = new DockerLauncher(falseNnp, { image, egressImage: image, operatorHome: root,
-      daemonId: 'fixture-daemon', egressPrefix: 'fixture-egress', credentialState: join(root, `credential-state-${launcherIndex++}`) });
+      credentialBindings: { [turn.tenant]: { codex: { operatorHome: root } } },
+    daemonId: 'fixture-daemon', egressPrefix: 'fixture-egress', credentialState: join(root, `credential-state-${launcherIndex++}`) });
     const prepared = await candidate.prepare(turn, 'investigator', join(root, 'tree'), 'sample');
     await assert.rejects(prepared.start(token, t.signal), /credential_helper_unverified/);
     assert.ok(sha256(helperInput) === sha256(credentialCanary), 'helper stdin must remain unchanged before rejected start');
@@ -615,6 +700,11 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
       return true;
     });
     assert.equal(await interrupted.cleanup(), cleaned);
+    if (!cleaned) {
+      // Simulate operator repair between independent fault cases.
+      listedContainer = '';
+      agentCreated = volumeExists = holderCreated = false;
+    }
   }
 
   await t.test('R02 waits for both binds with a networkless probe before launching', async () => {
@@ -721,7 +811,7 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
       contentDigest: ref.digest, brainAclRevision: ref.digest, lineage: [] } };
     const request = { args: { role: 'supervisor', snapshot: {
       repositoryId: origin.repositoryId, commit: origin.sourceRevision, files: [{ path: origin.locator, digest: ref.digest }],
-    } }, attempt: { deliveryAttemptId: token.attemptId } } as TurnRequest;
+    } }, invocation: { invocationId: 'fixture' }, attempt: { deliveryAttemptId: token.attemptId } } as TurnRequest;
     const notices: string[] = [];
     const store = {
       load: () => Promise.resolve({ kind: 'ready' as const, turn: request, ownerTask: { objective: 'Read snapshot' }, prePlan: true }),
@@ -737,24 +827,34 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     } satisfies Pick<ReasoningStore, 'load' | 'evidence' | 'reserve' | 'checkpoint' | 'notice' | 'deliverNotice'>;
     let permitReleased = false;
     try {
-      const reasoning = await createReasoningActivity({
-      effectPolicy: { grant: fail, gate: { authorizeIn: fail, checkIn: fail, withAuthorizedIn: fail, requireAuthorizedOperation: fail } },
-      brain: NO_BRAIN,
-        store: store as unknown as ReasoningStore, slots, launcher: launcher(), root: snapshots, window: 'fixture',
-        broker: new ConnectionBroker({ connect: fail, end: fail }, { head: fail }),
-        resolveEffect: fail, resolvePlanDigests: fail, recipient: fail,
-        requirements: () => Promise.resolve({ acceptance: [], contracts: [] }),
-        v1Permit: () => Promise.resolve(() => { permitReleased = true; }), notify: fail,
-      });
-      assert.equal(await reasoning({ path: planPath, commandId: 'probe-failure', expectedRevision: 2,
-        signal: t.signal, progress() {} }), 'queued');
-      assert.equal(slots.read('codex'), null);
-      assert.equal(permitReleased, true);
-      assert.deepEqual(await readdir(snapshots), []);
-      assert.deepEqual(notices, ['provider_unavailable']);
-      const runs = calls.filter(args => args[0] === 'run');
-      assert.equal(runs.length, 10);
-      assert.ok(runs.every(args => args.includes('--entrypoint')));
+      for (const binding of ['probe', 'explicit', 'legacy'] as const) {
+        const auth = binding === 'probe' ? launcher() : new DockerLauncher(docker, {
+          image, egressImage: image, operatorHome: root, daemonId: 'fixture-daemon', egressPrefix: 'fixture-egress',
+          credentialState: join(root, binding), ...(binding === 'explicit' && { credentialBindings: {} }),
+        });
+        if (binding === 'legacy') await writeFile(join(root, binding, 'codex.tenant.json'),
+          JSON.stringify({ version: 1, provider: 'codex', tenant: canonicalDigest(productB) }));
+        notices.length = calls.length = 0;
+        permitReleased = false;
+        const reasoning = await createReasoningActivity({
+          effectPolicy: { grant: fail, gate: { authorizeIn: fail, checkIn: fail, withAuthorizedIn: fail, requireAuthorizedOperation: fail } },
+          brain: NO_BRAIN,
+          store: store as unknown as ReasoningStore, slots, launcher: auth, root: snapshots, window: 'fixture',
+          broker: new ConnectionBroker({ connect: fail, end: fail }, { head: fail }),
+          resolveEffect: fail, resolvePlanDigests: fail, recipient: fail,
+          requirements: () => Promise.resolve({ acceptance: [], contracts: [] }),
+          v1Permit: () => Promise.resolve(() => { permitReleased = true; }), notify: fail,
+        });
+        assert.equal(await reasoning({ path: planPath, commandId: 'probe-failure', expectedRevision: 2,
+          signal: t.signal, progress() {} }), 'queued');
+        assert.equal(slots.read('codex'), null);
+        assert.equal(permitReleased, true);
+        assert.deepEqual(await readdir(snapshots), []);
+        assert.deepEqual(notices, ['provider_unavailable']);
+        const runs = calls.filter(args => args[0] === 'run');
+        assert.equal(runs.length, binding === 'probe' ? 10 : 0);
+        assert.ok(runs.every(args => args.includes('--entrypoint')));
+      }
     } finally {
       slots.close();
     }
@@ -766,21 +866,30 @@ void test('released credential receipt never reopens an already quarantined prov
   t.after(() => rm(root, { recursive: true, force: true }));
   const slots = new ProviderSlots(join(root, 'slots.sqlite'));
   t.after(() => slots.close());
-  const turn = slots.claim('codex', canonicalDigest(gogo), 'request', randomUUID());
-  assert.ok(turn);
-  slots.quarantine(turn);
-  const fail = () => assert.fail('recovery setup performed unrelated work');
-  await createReasoningActivity({
-    effectPolicy: { grant: fail, gate: { authorizeIn: fail, checkIn: fail, withAuthorizedIn: fail, requireAuthorizedOperation: fail } },
-    brain: NO_BRAIN, store: {} as ReasoningStore, slots,
-    launcher: { reconcile: () => Promise.resolve([{ provider: 'codex' as const, slotNonce: turn.nonce,
-      tenant: turn.tenant, request: turn.request, released: true }]) } as DockerLauncher,
-    root, window: 'fixture', broker: new ConnectionBroker({ connect: fail, end: fail }, { head: fail }),
-    resolveEffect: fail, resolvePlanDigests: fail, recipient: fail,
-    requirements: () => Promise.resolve({ acceptance: [], contracts: [] }),
-    v1Permit: () => Promise.resolve(fail), notify: fail,
-  });
-  assert.equal(slots.read('codex')?.state, 'quarantined');
+  for (const race of [false, true]) {
+    const turn = slots.claim('codex', canonicalDigest(gogo), 'request', randomUUID());
+    assert.ok(turn);
+    const originalRead = slots.read.bind(slots);
+    if (race) t.mock.method(slots, 'read', (provider: Parameters<ProviderSlots['read']>[0]) => {
+      const before = originalRead(provider);
+      slots.quarantine(turn);
+      return before;
+    }, { times: 1 });
+    else slots.quarantine(turn);
+    const fail = () => assert.fail('recovery setup performed unrelated work');
+    await createReasoningActivity({
+      effectPolicy: { grant: fail, gate: { authorizeIn: fail, checkIn: fail, withAuthorizedIn: fail, requireAuthorizedOperation: fail } },
+      brain: NO_BRAIN, store: {} as ReasoningStore, slots,
+      launcher: { reconcile: () => Promise.resolve([{ provider: 'codex' as const, slotNonce: turn.nonce,
+        tenant: turn.tenant, request: turn.request, released: true }]) } as DockerLauncher,
+      root, window: 'fixture', broker: new ConnectionBroker({ connect: fail, end: fail }, { head: fail }),
+      resolveEffect: fail, resolvePlanDigests: fail, recipient: fail,
+      requirements: () => Promise.resolve({ acceptance: [], contracts: [] }),
+      v1Permit: () => Promise.resolve(fail), notify: fail,
+    });
+    assert.equal(originalRead('codex')?.state, 'quarantined');
+    slots.release(turn);
+  }
 });
 
 void test('startup reconciliation runs once per shared launcher and cannot release a live slot', async t => {
@@ -832,7 +941,7 @@ void test('R49-05 credential lookup failure is a path-free preflight auth diagno
   t.after(() => rm(root, { recursive: true, force: true }));
   const launcher = new DockerLauncher(() => assert.fail('docker called before preflight'), {
     image, egressImage: image, operatorHome: root, daemonId: 'daemon', egressPrefix: 'fixture',
-    credentialState: join(root, 'credential-state'),
+    credentialState: join(root, 'credential-state'), credentialBindings: { tenant: { codex: { operatorHome: root } } },
   });
   await assert.rejects(launcher.prepare({ provider: 'codex', tenant: 'tenant', request: 'run', nonce: randomUUID() },
     'investigator', root, 'sample'), (error: unknown) => {
@@ -867,6 +976,13 @@ void test('tenant binding rejects credential A/B misdelivery before opening an u
   assert.equal(dockerCalls, 0, 'binding rejection must happen before Docker dispatch');
 });
 
+void test('a partially published legacy PID is an unknown live owner', async t => {
+  const state = await realpath(await mkdtemp(join(tmpdir(), 'v2-partial-owner-')));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  await writeFile(join(state, '.owner.lock'), '');
+  assert.throws(() => new CredentialInventory(state), /credential_state_locked/);
+});
+
 void test('credential inventory fences live workers, stale writers and malformed files', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'v2-credential-inventory-')));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -880,18 +996,19 @@ void test('credential inventory fences live workers, stale writers and malformed
   await once(child, 'exit');
   assert.doesNotThrow(() => new CredentialInventory(locked), 'dead owner lock must be reclaimable');
 
+  assert.throws(() => new CredentialInventory(locked), /credential_state_locked/, 'second owner in same process');
   const unsafe = join(root, 'unsafe');
   await mkdir(unsafe, { mode: 0o755 });
   assert.throws(() => new CredentialInventory(unsafe), /unsafe_credential_state_directory/);
 
   const state = join(root, 'state');
-  const inventory = new CredentialInventory(state);
+  await mkdir(state, { mode: 0o700 });
   const nonce = randomUUID();
   await writeFile(join(state, `${nonce}.json`), '{malformed', { mode: 0o600 });
   await writeFile(join(state, `.${nonce}.${randomUUID()}.tmp`), 'stale', { mode: 0o600 });
   // Re-opening performs startup cleanup; malformed records are quarantined instead of crashing records().
-  const reopened = new CredentialInventory(state);
-  assert.deepEqual(reopened.records(), []);
+  const inventory = new CredentialInventory(state);
+  assert.deepEqual(inventory.records(), []);
   const files = await readdir(state);
   assert.ok(files.includes(`${nonce}.json.quarantined`));
   assert.equal(files.some(name => name.endsWith('.tmp')), false);
@@ -906,6 +1023,9 @@ void test('credential inventory fences live workers, stale writers and malformed
   inventory.write({ ...record, revision: 1, phase: 'volume_create_dispatched', updatedAt: new Date().toISOString() });
   assert.throws(() => inventory.write({ ...record, revision: 1, phase: 'quarantined', updatedAt: new Date().toISOString() }),
     /credential_inventory_fence_lost/);
+  for (const change of [{ leaseId: 'another' }, { leaseEpoch: 2 }]) {
+    assert.throws(() => inventory.write({ ...record, revision: 2, ...change }), /credential_inventory_fence_lost/);
+  }
 });
 
 void test('DockerLauncher.reconcile releases only after canonical same-daemon absence proofs', async t => {
@@ -939,6 +1059,9 @@ void test('DockerLauncher.reconcile releases only after canonical same-daemon ab
       { provider: 'codex', slotNonce: nonce, tenant: 'tenant', request: 'request', released: true },
     ], `missing inspect output ${JSON.stringify(missingOutput)}`);
     assert.equal(launcher.inventory.read(nonce)?.phase, 'released');
+    assert.equal((await launcher.reconcile(() => false))[0]?.released, true);
+    assert.deepEqual(await launcher.reconcile(() => true), []);
+    assert.equal(launcher.inventory.read(nonce), null);
   }
 });
 
@@ -949,7 +1072,7 @@ void test('credential reconciliation releases durable no-dispatch proof but quar
     attemptId: 'attempt', leaseId: 'lease', leaseEpoch: 1, tenant: 'tenant', request: 'request', daemonId: 'daemon',
     provider: 'codex' as const, source: 'provider_login' as const, sourceBytes: 10, imageId: image,
     volumeName: `v2-login-${nonce}`, holderName: `v2-login-holder-${nonce}`, helperName: `v2-login-helper-${nonce}`,
-    holderId, helperId, agentId: containerId, agentCommand: ['codex'],
+    holderId: dispatched ? holderId : null, helperId: dispatched ? helperId : null, agentId: dispatched ? containerId : null, agentCommand: ['codex'],
     dispatched: { volume: dispatched, holder: dispatched, helper: dispatched, agent: dispatched },
     phase: dispatched ? 'agent_started' as const : 'intent' as const,
     verifiedRemoval: { agent: false, helper: false, holder: false, volume: false }, updatedAt: new Date().toISOString() });
@@ -968,6 +1091,26 @@ void test('credential reconciliation releases durable no-dispatch proof but quar
   assert.equal(undispatchedDockerCalls, 0);
   assert.equal(undispatched.inventory.read(undispatchedNonce)?.phase, 'released');
 
+  for (const evidence of [{ agentId: containerId }, { helperId }, { holderId }, { phase: 'agent_started' as const }]) {
+    const nonce = randomUUID();
+    const inconsistent = { ...record(nonce, false), ...evidence };
+    await writeFile(join(root, 'undispatched', nonce + '.json'), JSON.stringify(inconsistent));
+    assert.equal((await undispatched.reconcile()).find(outcome => outcome.slotNonce === nonce)?.released, false,
+      'inconsistent durable proof must quarantine');
+    assert.equal(undispatched.inventory.read(nonce)?.phase, 'quarantined');
+    assert.equal(undispatchedDockerCalls, 0);
+  }
+
+  const legacyNonce = randomUUID();
+  await writeFile(join(root, 'undispatched', legacyNonce + '.json'), JSON.stringify({
+    ...record(legacyNonce, false), phase: 'released',
+    dispatched: { volume: true, holder: false, helper: false, agent: false },
+    verifiedRemoval: { volume: true, holder: true, helper: true, agent: true },
+  }));
+  assert.equal((await undispatched.reconcile()).find(outcome => outcome.slotNonce === legacyNonce)?.released, false,
+    'legacy receipt may have been written during a late create');
+  assert.equal(undispatched.inventory.read(legacyNonce)?.phase, 'quarantined');
+
   const dispatchedNonce = randomUUID();
   const unknown: DockerClient = args => {
     if (args[0] === 'info') return Promise.resolve({ code: 0, output: 'daemon', interrupted: false });
@@ -983,4 +1126,48 @@ void test('credential reconciliation releases durable no-dispatch proof but quar
     { provider: 'codex', slotNonce: dispatchedNonce, tenant: 'tenant', request: 'request', released: false },
   ]);
   assert.equal(dispatched.inventory.read(dispatchedNonce)?.phase, 'quarantined');
+});
+
+void test('first requester cannot enroll itself into a fresh provider binding', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'v2-enroll-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const launcher = new DockerLauncher(() => assert.fail('Docker before authorization'), {
+    image, egressImage: image, operatorHome: root, daemonId: 'daemon', egressPrefix: 'fixture',
+    credentialState: join(root, 'state'),
+  });
+  await assert.rejects(launcher.prepare({ provider: 'codex', tenant: 'first', request: 'run', nonce: randomUUID() },
+    'investigator', root, 'sample'), PreStartLauncherError);
+  assert.ok(!(await readdir(join(root, 'state'))).includes('codex.tenant.json'));
+});
+
+void test('two workers racing after owner death acquire exactly one credential state lock', async t => {
+  const state = await realpath(await mkdtemp(join(tmpdir(), 'v2-owner-race-')));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const script = `
+    import { CredentialInventory } from './src/launcher/credential-inventory.ts';
+    process.on('message', () => {
+      try {
+        globalThis.inventory = new CredentialInventory(process.argv[1]);
+        process.send('owned');
+      } catch (error) { process.send(error.message); }
+    });
+    process.send('ready');
+  `;
+  const worker = () => spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script, state],
+    { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  const first = worker();
+  const contenders = [worker(), worker()];
+  t.after(() => { for (const child of [first, ...contenders]) child.kill(); });
+  await Promise.all([first, ...contenders].map(child => once(child, 'message')));
+  const acquire = async (child: typeof first) => {
+    const reply = once(child, 'message');
+    child.send('acquire');
+    return (await reply)[0] as string;
+  };
+  assert.equal(await acquire(first), 'owned');
+  const exit = once(first, 'exit');
+  first.kill('SIGKILL');
+  await exit;
+  assert.deepEqual((await Promise.all(contenders.map(acquire))).sort(), ['credential_state_locked', 'owned']);
+  assert.throws(() => new CredentialInventory(state), /credential_state_locked/);
 });

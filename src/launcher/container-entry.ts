@@ -31,7 +31,7 @@ const verifyCredential = (name: string) => {
       closeSync(writable);
       throw new Error('credential_mount_is_writable');
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).message === 'credential_mount_is_writable') throw error;
+      if (!['EROFS', 'EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
     }
     return value;
   } finally {

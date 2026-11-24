@@ -248,7 +248,8 @@ function canonicalTmpfsOptions(value: string | undefined) {
   const options = commaOptions(value);
   if (options === null) return null;
   const normalized = options.map(option => {
-    const [key, rawValue] = option.split('=', 2);
+    const [key, rawValue, extra] = option.split('=');
+    if (extra !== undefined) return null;
     if (rawValue === undefined) return key!;
     if (key === 'size') {
       const match = /^(\d+)([kmgt]?)$/.exec(rawValue);
@@ -272,6 +273,7 @@ function hostMountTmpfsOptions(mount: z.infer<typeof hostMountSchema>) {
   if (mount.Type !== 'tmpfs' || mount.Source && mount.Source !== '' || mount.ReadOnly === undefined || !mount.TmpfsOptions) return null;
   const raw = [mount.ReadOnly ? 'ro' : 'rw'];
   for (const option of mount.TmpfsOptions.Options ?? []) {
+    if (option.some(part => !/^[a-z0-9]+$/i.test(part))) return null;
     raw.push(option.length === 1 ? option[0]! : `${option[0]}=${option[1]}`);
   }
   if (mount.TmpfsOptions.SizeBytes !== undefined) raw.push(`size=${mount.TmpfsOptions.SizeBytes}`);
@@ -494,7 +496,7 @@ async function providerLogin(operatorHome: string, provider: Turn['provider'], c
 }
 
 export type PreparedLaunch = {
-  start(token: EffectFenceToken, signal: AbortSignal): Promise<{ code: number; output: string; model: string; stderr: string; preTurnRefusal?: 'auth' }>;
+  start(token: EffectFenceToken & { checkLease: (signal: AbortSignal) => Promise<void> }, signal: AbortSignal): Promise<{ code: number; output: string; model: string; stderr: string; preTurnRefusal?: 'auth' }>;
   cleanup(): Promise<boolean>;
   didStart(): boolean;
 };
@@ -515,6 +517,8 @@ export class DockerLauncher {
   }
 
   readonly inventory: CredentialInventory;
+  readonly #live = new Set<string>();
+  #recovering: Promise<CredentialReconciliation[]> | undefined;
 
   async #daemon(signal?: AbortSignal) {
     const result = await this.docker(['info', '--format', '{{.ID}}'], signal ? { signal } : undefined);
@@ -601,7 +605,7 @@ export class DockerLauncher {
     const mounts = observed?.Mounts ?? [];
     const credentialMount = mounts.filter(candidate => candidate.Name === record.volumeName
       && candidate.Destination === CREDENTIAL_DIRECTORY);
-    const base = observed?.Name === '/' + name && observed.Image === record.imageId
+    const base = observed?.Id === found && observed.Name === '/' + name && observed.Image === record.imageId
       && observed.Config.Labels?.['gogo.v2.turn'] === record.slotNonce
       && observed.Config.Labels?.['gogo.v2.attempt'] === record.attemptId
       && credentialMount.length === 1;
@@ -620,13 +624,30 @@ export class DockerLauncher {
         && isolated && mounts.length === 1 && exactCapabilities(observed.HostConfig.CapAdd, ['CHOWN'])
       : base && observed?.Config.User === `${AGENT_UID}:${AGENT_UID}` && credentialMount[0]?.RW === false
         && (kind === 'agent' || exactStrings(observed.Config.Entrypoint, ['node']))
-        && (kind !== 'agent' || exactStrings(observed.Config.Cmd, record.agentCommand))
+        && (kind === 'agent' ? record.agentIdentityVerified && exactStrings(observed.Config.Cmd, record.agentCommand)
+          : exactStrings(observed.Config.Cmd, ['--disable-warning=ExperimentalWarning', '--experimental-strip-types', entry, 'credential-hold']))
         && isolated && (kind === 'agent' || mounts.length === 1) && noCapabilities(observed.HostConfig.CapAdd);
     return Boolean(owned) && this.#removeContainer(found, name);
   }
 
-  async reconcile(): Promise<CredentialReconciliation[]> {
-    const records = this.inventory.records();
+  // Only a validated removal followed by absence can settle a still-pending create.
+  async #removeVolume(record: CredentialInventoryRecord) {
+    const volume = await this.#volume(record.volumeName);
+    if (!volume) return !record.dispatched.volume || record.dispatched.holder;
+    if (!record.dispatched.volume || volumeMismatches(volume, { name: record.volumeName, turn: record.slotNonce,
+      attempt: record.attemptId }).length) return false;
+    await this.#daemon();
+    const removed = await this.docker(['volume', 'rm', record.volumeName], { timeout: DOCKER_START_MS });
+    return removed.code === 0 && !removed.interrupted && !removed.timedOut && await this.#volume(record.volumeName) === null;
+  }
+
+  reconcile(retired?: (record: CredentialInventoryRecord) => boolean): Promise<CredentialReconciliation[]> {
+    this.#recovering ??= this.#recover(retired).finally(() => { this.#recovering = undefined; });
+    return this.#recovering;
+  }
+
+  async #recover(retired?: (record: CredentialInventoryRecord) => boolean): Promise<CredentialReconciliation[]> {
+    const records = this.inventory.records().filter(record => !this.#live.has(record.slotNonce));
     if (!records.length) return [];
     const outcomes: CredentialReconciliation[] = [];
     let daemonVerified = false;
@@ -640,11 +661,22 @@ export class DockerLauncher {
         if (record.phase !== 'quarantined') update({ phase: 'quarantined' });
         outcome(false);
       };
-      if (record.phase === 'released') {
-        outcome(true);
+      const bits = record.dispatched;
+      const none = !Object.values(bits).some(Boolean);
+      if ((record.agentId && !bits.agent) || (record.helperId && !bits.helper) || (record.holderId && !bits.holder)
+          || (bits.agent && !bits.helper) || (bits.helper && !bits.holder) || (bits.holder && !bits.volume)
+          || (none && record.phase !== 'intent' && record.phase !== 'released')
+          || (none && record.phase === 'intent' && Object.values(record.verifiedRemoval).some(Boolean))
+          || (bits.volume && !bits.holder && record.verifiedRemoval.volume && !record.volumeRemovalWitness)) {
+        quarantine();
         continue;
       }
-      if (!Object.values(record.dispatched).some(Boolean)) {
+      if (record.phase === 'released') {
+        if (retired?.(record)) this.inventory.retireReleased(record);
+        else outcome(true);
+        continue;
+      }
+      if (none) {
         update({ phase: 'released', verifiedRemoval: { agent: true, helper: true, holder: true, volume: true } });
         outcome(true);
         continue;
@@ -673,34 +705,12 @@ export class DockerLauncher {
         continue;
       }
       if (!verified.volume) {
-        const volume = await this.#volume(record.volumeName).catch(() => undefined);
-        if (volume === undefined) {
+        if (!await this.#removeVolume(record).catch(() => false)) {
           quarantine();
           continue;
-        }
-        if (!volume && record.dispatched.volume && !record.dispatched.holder) {
-          quarantine();
-          continue;
-        }
-        if (volume && !record.dispatched.volume) {
-          quarantine();
-          continue;
-        }
-        if (volume) {
-          const owned = volumeMismatches(volume, { name: record.volumeName, turn: record.slotNonce,
-            attempt: record.attemptId }).length === 0;
-          await this.#daemon();
-          const removed = owned && await this.docker(['volume', 'rm', record.volumeName], { timeout: DOCKER_START_MS });
-          await this.#daemon();
-          const absent = removed && removed.code === 0 && !removed.interrupted && !removed.timedOut
-            && await this.#volume(record.volumeName).then(value => value === null, () => false);
-          if (!absent) {
-            quarantine();
-            continue;
-          }
         }
         verified = { ...verified, volume: true };
-        update({ verifiedRemoval: verified });
+        update({ verifiedRemoval: verified, ...(!bits.holder && bits.volume && { volumeRemovalWitness: true }) });
       }
       update({ phase: 'released' });
       outcome(true);
@@ -747,10 +757,10 @@ export class DockerLauncher {
     const sidecar = `${z.string().regex(/^[a-z][a-z0-9-]{2,40}$/).parse(this.config.egressPrefix)}-${provider}`;
     const tree = await exactPath(treeInput);
     const configuredBinding = this.config.credentialBindings?.[turn.tenant]?.[provider];
-    if (this.config.credentialBindings && !configuredBinding) throw failed('credential_tenant_binding_required', undefined, 'auth');
-    if (!this.config.credentialBindings) this.inventory.bindTenant(provider, turn.tenant);
-    const login = await providerLogin(configuredBinding?.operatorHome ?? this.config.operatorHome, provider,
-      configuredBinding?.claudeTokenFile ?? this.config.claudeTokenFile);
+    const binding = this.config.credentialBindings ? configuredBinding
+      : this.inventory.matchesLegacyBinding(provider, turn.tenant) ? this.config : undefined;
+    if (!binding) throw new PreStartLauncherError('credential_tenant_binding_required', launchFailure(null, '', 'auth'));
+    const login = await providerLogin(binding.operatorHome, provider, binding.claudeTokenFile);
     const binds = ['--mount', `type=bind,src=${tree},dst=/repo,readonly`];
     const verify = async () => {
       await this.#daemon(signal);
@@ -783,7 +793,6 @@ export class DockerLauncher {
       ...binds,
       '--mount', `type=volume,src=${sidecar},dst=/run/egress,readonly,volume-nocopy`,
       image, ...command];
-    let invoked = false;
     let started = false;
     let identity: string | undefined;
     let identityVerified = false;
@@ -813,7 +822,12 @@ export class DockerLauncher {
       sourceClosed = true;
       await login.handle.close().catch(() => {});
     };
-    const provision = async (token: EffectFenceToken, signal: AbortSignal) => {
+    const dispatchFence = async (signal: AbortSignal, checkLease: (signal: AbortSignal) => Promise<void>) => {
+      await this.#daemon(signal);
+      await checkLease(signal);
+      signal.throwIfAborted();
+    };
+    const provision = async (token: EffectFenceToken, signal: AbortSignal, checkLease: (signal: AbortSignal) => Promise<void>) => {
       delivery = this.inventory.write({ version: 1, revision: 0, slotNonce: turn.nonce, attemptId: token.attemptId,
         leaseId: token.leaseId, leaseEpoch: token.leaseEpoch, tenant: turn.tenant, request: turn.request,
         daemonId: this.config.daemonId, provider, source: login.source, sourceBytes: login.auth.size, imageId: image,
@@ -822,8 +836,8 @@ export class DockerLauncher {
         verifiedRemoval: { agent: false, helper: false, holder: false, volume: false }, updatedAt: new Date().toISOString() }, true);
       if (await this.#volume(volumeName)) throw failed('credential_volume_exists', undefined, 'identity_unverified');
       const labels = ['--label', `gogo.v2.turn=${turn.nonce}`, '--label', `gogo.v2.attempt=${token.attemptId}`];
+      await dispatchFence(signal, checkLease);
       update({ phase: 'volume_create_dispatched', dispatched: { ...delivery.dispatched, volume: true } });
-      await this.#daemon(signal);
       const created = await this.docker(['volume', 'create', '--driver', 'local', '--opt', 'type=tmpfs', '--opt', 'device=tmpfs',
         '--opt', `o=${CREDENTIAL_VOLUME_OPTIONS}`, ...labels, volumeName], { signal, timeout: DOCKER_CREATE_MS });
       if (successful(created) !== volumeName) throw failed('credential_volume_create_failed', created);
@@ -834,6 +848,7 @@ export class DockerLauncher {
       if (volumeChecks.length) throw failed(mismatchMessage('credential_volume_unverified', volumeChecks), undefined, 'identity_unverified');
       update({ phase: 'volume_created' });
       const runtime = ['node', '--disable-warning=ExperimentalWarning', '--experimental-strip-types', entry];
+      await dispatchFence(signal, checkLease);
       update({ phase: 'holder_create_dispatched', dispatched: { ...delivery.dispatched, holder: true } });
       const holderResult = await this.docker(['run', '--detach', '--name', holderName, ...labels, ...controls,
         '--network=none', '--user', `${AGENT_UID}:${AGENT_UID}`,
@@ -847,8 +862,8 @@ export class DockerLauncher {
         mounts: [{ type: 'volume', name: volumeName, destination: CREDENTIAL_DIRECTORY, rw: false }] });
       if (holderChecks.length) throw failed(mismatchMessage('credential_holder_unverified', holderChecks), undefined, 'identity_unverified');
       update({ holderId, phase: 'holder_started' });
+      await dispatchFence(signal, checkLease);
       update({ phase: 'helper_create_dispatched', dispatched: { ...delivery.dispatched, helper: true } });
-      await this.#daemon(signal);
       const helperCreate = await this.docker(['create', '--interactive', '--name', helperName, ...labels, ...controls,
         '--network=none', '--user', '0:0', '--cap-add=CHOWN',
         '--mount', `type=volume,src=${volumeName},dst=${CREDENTIAL_DIRECTORY},volume-nocopy`,
@@ -866,9 +881,9 @@ export class DockerLauncher {
       if (sourceBefore.dev !== login.auth.dev || sourceBefore.ino !== login.auth.ino || sourceBefore.size !== login.auth.size) {
         throw failed('provider_login_changed', undefined, 'auth');
       }
+      await dispatchFence(signal, checkLease);
       const source = login.handle.createReadStream({ autoClose: false, start: 0, end: login.auth.size - 1 });
       update({ phase: 'helper_start_dispatched' });
-      await this.#daemon(signal);
       const helperResult = await this.docker(['start', '--attach', '--interactive', helperId],
         { input: source, signal, timeout: DOCKER_START_MS });
       const sourceAfter = await login.handle.stat();
@@ -889,135 +904,140 @@ export class DockerLauncher {
       if (!await this.#removeContainer(helperId, helperName)) throw failed('credential_helper_removal_unverified');
       update({ phase: 'helper_removed', verifiedRemoval: { ...delivery.verifiedRemoval, helper: true } });
     };
-    const confirmRemoval = async (id: string) => this.#removeContainer(id, name);
-    return {
-      start: async (token, signal) => {
-        if (invoked) throw new Error('agent_already_started');
+    const confirmRemoval = async (id: string) => {
+      await this.#daemon();
+      const observed = await this.#inspect(id).catch(() => null);
+      if (!delivery || !observed || agentInspectionMismatches(observed, delivery.attemptId, undefined, id).length) return false;
+      return this.#removeContainer(id, name);
+    };
+    const start: PreparedLaunch['start'] = async (token, signal) => {
+      const { checkLease } = token;
+      signal.throwIfAborted();
+      if (this.#recovering) await this.#recovering;
+      signal.throwIfAborted();
+      if (this.#live.has(turn.nonce)) throw new Error('credential_turn_active');
+      this.#live.add(turn.nonce);
+      started = true;
+      try { await provision(token, signal, checkLease); }
+      catch (error) { await closeSource(); throw error; }
+      const args = [...argv.slice(0, 6), '--label', `gogo.v2.attempt=${token.attemptId}`, ...argv.slice(6)];
+      const volumeMount = ['--mount', `type=volume,src=${volumeName},dst=${CREDENTIAL_DIRECTORY},readonly,volume-nocopy`];
+      args.splice(args.indexOf(image), 0, ...volumeMount);
+      const create = async () => {
         signal.throwIfAborted();
-        invoked = true;
-        started = true;
-        try { await provision(token, signal); }
-        catch (error) { await closeSource(); throw error; }
-        const args = [...argv.slice(0, 6), '--label', `gogo.v2.attempt=${token.attemptId}`, ...argv.slice(6)];
-        const volumeMount = ['--mount', `type=volume,src=${volumeName},dst=${CREDENTIAL_DIRECTORY},readonly,volume-nocopy`];
-        args.splice(args.indexOf(image), 0, ...volumeMount);
-        const create = async () => {
-          signal.throwIfAborted();
-          agentAbsenceProven = false;
-          update({ phase: 'agent_create_dispatched', dispatched: { ...delivery!.dispatched, agent: true } });
-          await this.#daemon(signal);
-          return this.docker(args, { signal, timeout: DOCKER_CREATE_MS });
-        };
-        return (async () => {
-          let result = await create();
-          // Only a daemon create rejection plus an empty lookup can rule out a late create.
-          if (mountRejected(result) && await this.#noTurnContainer(name, signal)) {
-            agentAbsenceProven = true;
-            try {
-              await delay(BIND_RETRY_MS, undefined, { signal });
-              signal.throwIfAborted();
-            } catch (error) {
-              throw error;
-            }
-            result = await create();
-            if (mountRejected(result) && await this.#noTurnContainer(name, signal)) {
-              agentAbsenceProven = true;
-              throw new PreStartLauncherError('docker_mount_rejected', launchFailure(result.code, result.stderr, 'cli_error'));
-            }
-          }
-          if (result.interrupted || result.code === null || [125, 126, 127].includes(result.code)) {
-            uncertain = true;
-            throw failed('docker_client_lost', result);
-          }
-          identity = containerId.parse(successful(result));
-          update({ agentId: identity, phase: 'agent_created' });
-          await this.#daemon(signal);
-          let observed = await this.#inspect(identity);
-          const agentChecks = agentInspectionMismatches(observed, token.attemptId, false, identity);
-          if (agentChecks.length) {
-            uncertain = true;
-            throw failed(mismatchMessage('unverified_container_identity', agentChecks), result, 'identity_unverified');
-          }
-          identityVerified = true;
-          update({ phase: 'agent_start_dispatched' });
-          await this.#daemon(signal);
-          result = await this.docker(['start', '--attach', '--interactive', identity], { input: prompt, signal, timeout: LAUNCH_MS });
-          if (result.interrupted || result.code === null || [125, 126, 127].includes(result.code)) {
-            uncertain = true;
-            throw failed('docker_client_lost', result);
-          }
-          await this.#daemon();
-          observed = await this.#inspect(identity);
-          if (observed.State.Running || observed.State.ExitCode !== result.code) {
-            uncertain = true;
-            throw failed('unverified_container_identity', result, 'identity_unverified');
-          }
-          update({ phase: 'agent_started' });
-          clean = await confirmRemoval(identity);
-          if (observed.State.OOMKilled || result.code >= 124) {
-            uncertain = true;
-            throw failed('agent_watchdog_or_removal', result);
-          }
-          if (!clean) throw failed('agent_watchdog_or_removal', result);
-          update({ phase: 'agent_removed', verifiedRemoval: { ...delivery!.verifiedRemoval, agent: true } });
-          return { code: result.code, output: result.output, model: CLI_ROUTES[role].model, stderr: result.stderr ?? '',
-            ...(observed.Config.Labels?.[PRE_TURN_AUTH_LABEL] === 'v1' && result.code === PRE_TURN_AUTH_EXIT
-              && result.output === '' && { preTurnRefusal: 'auth' as const }) };
-        })();
+        agentAbsenceProven = false;
+        await dispatchFence(signal, checkLease);
+        update({ phase: 'agent_create_dispatched', dispatched: { ...delivery!.dispatched, agent: true } });
+        return this.docker(args, { signal, timeout: DOCKER_CREATE_MS });
+      };
+      let result = await create();
+      // Only a daemon create rejection plus an empty lookup can rule out a late create.
+      if (mountRejected(result) && await this.#noTurnContainer(name, signal)) {
+        agentAbsenceProven = true;
+        await delay(BIND_RETRY_MS, undefined, { signal });
+        signal.throwIfAborted();
+        result = await create();
+        if (mountRejected(result) && await this.#noTurnContainer(name, signal)) {
+          agentAbsenceProven = true;
+          throw new PreStartLauncherError('docker_mount_rejected', launchFailure(result.code, result.stderr, 'cli_error'));
+        }
+      }
+      if (result.interrupted || result.code === null || [125, 126, 127].includes(result.code)) {
+        uncertain = true;
+        throw failed('docker_client_lost', result);
+      }
+      identity = containerId.parse(successful(result));
+      update({ agentId: identity, phase: 'agent_created' });
+      await this.#daemon(signal);
+      let observed = await this.#inspect(identity);
+      const agentChecks = agentInspectionMismatches(observed, token.attemptId, false, identity);
+      if (agentChecks.length) {
+        uncertain = true;
+        throw failed(mismatchMessage('unverified_container_identity', agentChecks), result, 'identity_unverified');
+      }
+      identityVerified = true;
+      await dispatchFence(signal, checkLease);
+      update({ phase: 'agent_start_dispatched', agentIdentityVerified: true });
+      result = await this.docker(['start', '--attach', '--interactive', identity], { input: prompt, signal, timeout: LAUNCH_MS });
+      if (result.interrupted || result.code === null || [125, 126, 127].includes(result.code)) {
+        uncertain = true;
+        throw failed('docker_client_lost', result);
+      }
+      await this.#daemon();
+      observed = await this.#inspect(identity);
+      if (observed.State.Running || observed.State.ExitCode !== result.code) {
+        uncertain = true;
+        throw failed('unverified_container_identity', result, 'identity_unverified');
+      }
+      update({ phase: 'agent_started' });
+      clean = await confirmRemoval(identity);
+      if (observed.State.OOMKilled || result.code >= 124) {
+        uncertain = true;
+        throw failed('agent_watchdog_or_removal', result);
+      }
+      if (!clean) throw failed('agent_watchdog_or_removal', result);
+      update({ phase: 'agent_removed', verifiedRemoval: { ...delivery!.verifiedRemoval, agent: true } });
+      return { code: result.code, output: result.output, model: CLI_ROUTES[role].model, stderr: result.stderr ?? '',
+        ...(observed.Config.Labels?.[PRE_TURN_AUTH_LABEL] === 'v1' && result.code === PRE_TURN_AUTH_EXIT
+          && result.output === '' && { preTurnRefusal: 'auth' as const }) };
+    };
+    const cleanup = async () => {
+      await closeSource();
+      if (!started) return true;
+      const quarantine = () => {
+        if (delivery && delivery.phase !== 'released' && delivery.phase !== 'quarantined') update({ phase: 'quarantined' });
+        return false;
+      };
+      if (!delivery) return false;
+      if (!Object.values(delivery.dispatched).some(Boolean)) {
+        update({ phase: 'released', verifiedRemoval: { agent: true, helper: true, holder: true, volume: true } });
+        return true;
+      }
+      if (identity && !identityVerified) return quarantine();
+      if (uncertain && !identity) {
+        const found = await this.#findContainer(name);
+        if (!found) return quarantine();
+        const observed = await this.#inspect(found).catch(() => null);
+        if (!observed || agentInspectionMismatches(observed, delivery.attemptId, undefined, found).length) return quarantine();
+        identity = observed.Id;
+        update({ agentId: identity, agentIdentityVerified: true, phase: 'agent_started' });
+      }
+      if (!clean && identity) clean = await confirmRemoval(identity);
+      if (!clean && identity) return quarantine();
+      if (identity && !delivery.verifiedRemoval.agent) {
+        update({ phase: 'agent_removed', verifiedRemoval: { ...delivery.verifiedRemoval, agent: true } });
+      } else if (!identity && !delivery.verifiedRemoval.agent && (!delivery.dispatched.agent || agentAbsenceProven)) {
+        update({ verifiedRemoval: { ...delivery.verifiedRemoval, agent: true } });
+      } else if (!identity && !delivery.verifiedRemoval.agent) {
+        return quarantine();
+      }
+      for (const kind of ['helper', 'holder'] as const) {
+        if (delivery.verifiedRemoval[kind]) continue;
+        if (!await this.#reconcileContainer(delivery, kind).catch(() => false)) return quarantine();
+        update({ ...(kind === 'holder' ? { phase: 'holder_removed' as const } : {}),
+          verifiedRemoval: { ...delivery.verifiedRemoval, [kind]: true } });
+      }
+      if (!await this.#removeVolume(delivery).catch(() => false)) return quarantine();
+      update({ phase: 'volume_removed', verifiedRemoval: { ...delivery.verifiedRemoval, volume: true },
+        ...(!delivery.dispatched.holder && delivery.dispatched.volume && { volumeRemovalWitness: true }) });
+      update({ phase: 'released' });
+      return true;
+    };
+    let running: ReturnType<PreparedLaunch['start']> | undefined;
+    let stopping: Promise<boolean> | undefined;
+    return {
+      start: (...args) => {
+        if (running || stopping) return Promise.reject(new Error('agent_already_started'));
+        running = start(...args);
+        return running;
       },
       didStart: () => started,
-      cleanup: async () => {
-        await closeSource();
-        if (!started) return true;
-        const quarantine = () => {
-          if (delivery && delivery.phase !== 'released' && delivery.phase !== 'quarantined') update({ phase: 'quarantined' });
-          return false;
-        };
-        if (!delivery) return false;
-        if (!Object.values(delivery.dispatched).some(Boolean)) {
-          update({ phase: 'released', verifiedRemoval: { agent: true, helper: true, holder: true, volume: true } });
-          return true;
-        }
-        const preserveQuarantine = uncertain && identity !== undefined && !identityVerified;
-        if (uncertain && !identity) {
-          const found = await this.#findContainer(name);
-          if (!found) return quarantine();
-          const observed = await this.#inspect(found).catch(() => null);
-          if (!observed || agentInspectionMismatches(observed, delivery.attemptId, undefined, found).length) return quarantine();
-          identity = observed.Id;
-          update({ agentId: identity, phase: 'agent_started' });
-        }
-        if (!clean && identity) clean = await confirmRemoval(identity);
-        if (!clean && identity) return quarantine();
-        if (uncertain && !identity) return false;
-        if (identity && !delivery.verifiedRemoval.agent) {
-          update({ phase: 'agent_removed', verifiedRemoval: { ...delivery.verifiedRemoval, agent: true } });
-        } else if (!identity && !delivery.verifiedRemoval.agent && (!delivery.dispatched.agent || agentAbsenceProven)) {
-          update({ verifiedRemoval: { ...delivery.verifiedRemoval, agent: true } });
-        } else if (!identity && !delivery.verifiedRemoval.agent) {
-          return quarantine();
-        }
-        for (const kind of ['helper', 'holder'] as const) {
-          if (delivery.verifiedRemoval[kind]) continue;
-          if (!await this.#reconcileContainer(delivery, kind).catch(() => false)) return quarantine();
-          update({ ...(kind === 'holder' ? { phase: 'holder_removed' as const } : {}),
-            verifiedRemoval: { ...delivery.verifiedRemoval, [kind]: true } });
-        }
-        const currentVolume = await this.#volume(volumeName);
-        if (currentVolume && !delivery.dispatched.volume) return quarantine();
-        if (currentVolume && volumeMismatches(currentVolume, { name: volumeName, turn: turn.nonce,
-          attempt: delivery.attemptId }).length) return quarantine();
-        if (currentVolume) {
-          await this.#daemon();
-          const removed = await this.docker(['volume', 'rm', volumeName], { timeout: DOCKER_START_MS });
-          if (removed.code !== 0 || removed.interrupted || removed.timedOut) return quarantine();
-          await this.#daemon();
-        }
-        if (await this.#volume(volumeName)) return quarantine();
-        update({ phase: 'volume_removed', verifiedRemoval: { ...delivery.verifiedRemoval, volume: true } });
-        if (preserveQuarantine) return quarantine();
-        update({ phase: 'released' });
-        return true;
+      cleanup: () => {
+        stopping ??= (async () => {
+          await running?.catch(() => {});
+          try { return await cleanup(); } finally { if (started) this.#live.delete(turn.nonce); }
+        })();
+        return stopping;
       },
     };
   }

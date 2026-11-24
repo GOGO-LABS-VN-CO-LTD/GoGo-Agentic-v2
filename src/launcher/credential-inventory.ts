@@ -1,6 +1,8 @@
+import { execFileSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
-  readdirSync, renameSync, rmSync, unlinkSync, writeSync } from 'node:fs';
+  readdirSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 
@@ -33,6 +35,8 @@ export const CredentialInventoryRecordSchema = z.strictObject({
   agentId: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
   agentCommand: z.array(z.string().max(200)).min(1).max(32),
   dispatched: z.strictObject({ volume: z.boolean(), holder: z.boolean(), helper: z.boolean(), agent: z.boolean() }),
+  volumeRemovalWitness: z.literal(true).optional(),
+  agentIdentityVerified: z.literal(true).optional(),
   phase,
   verifiedRemoval: z.strictObject({ agent: z.boolean(), helper: z.boolean(), holder: z.boolean(), volume: z.boolean() }),
   updatedAt: z.iso.datetime(),
@@ -41,53 +45,71 @@ export const CredentialInventoryRecordSchema = z.strictObject({
 
 export type CredentialInventoryRecord = z.infer<typeof CredentialInventoryRecordSchema>;
 
-const processLocks = new Set<string>();
+// The kernel lock is authoritative. These values identify its owner in incident evidence.
+function processIdentity() {
+  if (process.platform === 'linux') {
+    const stat = readFileSync('/proc/self/stat', 'utf8');
+    return { pid: process.pid, bootId: z.uuid().parse(readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()),
+      startTicks: z.string().regex(/^\d+$/).parse(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]) };
+  }
+  let bootId: string | null = null;
+  if (process.platform === 'darwin') {
+    try { bootId = z.uuid().parse(execFileSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim().toLowerCase()); }
+    catch { /* Restricted Desktop hosts may withhold the boot session ID. */ }
+  }
+  return { pid: process.pid, bootId, processStartMs: performance.timeOrigin };
+}
+let ownerIdentity: ReturnType<typeof processIdentity> | undefined;
 const tenantBinding = z.strictObject({ version: z.literal(1), provider: z.enum(['codex', 'claude']), tenant: id });
 
 // Contains identities and lifecycle proof only. Credential bytes and their digest never enter this inventory.
 export class CredentialInventory {
+  readonly #owner: DatabaseSync;
+
   constructor(readonly directory: string) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const directoryStat = lstatSync(directory);
     if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()
         || (processUid !== undefined && directoryStat.uid !== processUid)
         || (directoryStat.mode & 0o7777) !== 0o700) throw new Error('unsafe_credential_state_directory');
-    this.#lockProcess();
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      if (entry.isFile() && /^\.[0-9a-f-]{36}\.[0-9a-f-]{36}\.tmp$/.test(entry.name)) {
-        rmSync(join(directory, entry.name), { force: true });
+    this.#owner = new DatabaseSync(join(directory, '.owner.sqlite'));
+    try {
+      // Keep this connection and transaction for the entire inventory lifetime.
+      // SQLite arbitrates both independent connections here and contenders in other workers.
+      this.#owner.exec('BEGIN EXCLUSIVE');
+      this.#checkLegacyOwner();
+      const metadata = join(directory, '.owner.tmp');
+      const fd = openSync(metadata, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o600);
+      try { writeSync(fd, JSON.stringify(ownerIdentity ??= processIdentity())); fsyncSync(fd); } finally { closeSync(fd); }
+      renameSync(metadata, join(directory, '.owner.json'));
+      this.#syncDirectory();
+      for (const entry of readdirSync(directory, { withFileTypes: true })) {
+        if (entry.isFile() && /^\.[0-9a-f-]{36}\.[0-9a-f-]{36}\.tmp$/.test(entry.name)) {
+          rmSync(join(directory, entry.name));
+        }
       }
+    } catch (error) {
+      this.#owner.close();
+      if ((error as { errcode?: number }).errcode === 5) throw new Error('credential_state_locked');
+      throw error;
     }
   }
 
-  #lockProcess() {
-    if (processLocks.has(this.directory)) return;
+  #checkLegacyOwner() {
     const lock = join(this.directory, '.owner.lock');
-    for (let attempt = 0; attempt < 2; ++attempt) {
-      try {
-        const descriptor = openSync(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-        try { writeSync(descriptor, `${process.pid}\n`); fsyncSync(descriptor); } finally { closeSync(descriptor); }
-        processLocks.add(this.directory);
-        return;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        let owner: number | undefined;
-        try {
-          const value = readFileSync(lock, 'utf8');
-          if (/^[1-9]\d*\n$/.test(value)) owner = Number(value.trim());
-        } catch { /* Unknown owner stays locked. */ }
-        if (owner === process.pid) {
-          processLocks.add(this.directory);
+    let value: string;
+    try { value = readFileSync(lock, 'utf8'); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    if (/^[1-9]\d*\n$/.test(value)) {
+      try { process.kill(Number(value.trim()), 0); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
+          // Migration runs with older binaries drained, under the new exclusive lock.
+          renameSync(lock, join(this.directory, '.owner.legacy'));
           return;
         }
-        let alive = owner !== undefined;
-        if (owner !== undefined) {
-          try { process.kill(owner, 0); } catch (failure) {
-            alive = (failure as NodeJS.ErrnoException).code === 'EPERM';
-          }
-        }
-        if (alive || attempt > 0) throw new Error('credential_state_locked');
-        try { unlinkSync(lock); } catch { throw new Error('credential_state_locked'); }
       }
     }
     throw new Error('credential_state_locked');
@@ -119,7 +141,7 @@ export class CredentialInventory {
       } else {
         const current = this.read(record.slotNonce);
         if (!current || current.attemptId !== record.attemptId || current.leaseId !== record.leaseId
-            || current.leaseEpoch !== record.leaseEpoch || current.phase === 'released'
+            || current.leaseEpoch !== record.leaseEpoch || (current.phase === 'released' && record.phase !== 'quarantined')
             || current.revision + 1 !== record.revision) {
           throw new Error('credential_inventory_fence_lost');
         }
@@ -155,18 +177,17 @@ export class CredentialInventory {
     return records.sort((left, right) => left.updatedAt.localeCompare(right.updatedAt));
   }
 
-  bindTenant(provider: 'codex' | 'claude', tenant: string) {
-    const binding = tenantBinding.parse({ version: 1, provider, tenant });
-    const file = join(this.directory, `${provider}.tenant.json`);
+  matchesLegacyBinding(provider: 'codex' | 'claude', tenant: string) {
     try {
-      const existing = tenantBinding.parse(JSON.parse(readFileSync(file, 'utf8')));
-      if (existing.tenant !== tenant) throw new Error('credential_tenant_binding_required');
-      return;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-    const descriptor = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-    try { writeSync(descriptor, JSON.stringify(binding)); fsyncSync(descriptor); } finally { closeSync(descriptor); }
+      const binding = tenantBinding.parse(JSON.parse(readFileSync(join(this.directory, provider + '.tenant.json'), 'utf8')));
+      return binding.provider === provider && binding.tenant === tenant;
+    } catch { return false; }
+  }
+
+  retireReleased(record: CredentialInventoryRecord) {
+    const current = this.read(record.slotNonce);
+    if (current?.phase !== 'released' || current.revision !== record.revision) throw new Error('credential_inventory_fence_lost');
+    rmSync(this.#file(record.slotNonce));
     this.#syncDirectory();
   }
 }

@@ -66,14 +66,17 @@ export function recordLauncherDiagnostics(docker: DockerClient) {
   const launcher: LauncherDiagnostic[] = [];
   const client: DockerClient = async (args, options) => {
     const argv = args.map((value, index) => safeDockerArg(value, args[index - 1]));
+    const safeError = (code: number | null, stderr: string) => args[0] === 'start' && args.includes('--attach')
+      ? JSON.stringify(agentErrorFields(code, stderr)) : safeDockerStderr(stderr);
     try {
       const result = await docker(args, options);
       commands.push({ argv, exit: result.code, interrupted: result.interrupted,
-        timedOut: result.timedOut === true, stderr: safeDockerStderr(result.stderr ?? '') });
+        timedOut: result.timedOut === true, stderr: safeError(result.code, result.stderr ?? '') });
       return result;
     } catch (error) {
       commands.push({ argv, exit: null, interrupted: options?.signal?.aborted === true,
-        timedOut: false, stderr: safeDockerStderr(error instanceof Error ? error.message : String(error)) });
+        timedOut: false, stderr: safeError(null, error instanceof Error ? error.message : String(error)) });
+      if (args[0] === 'start' && args.includes('--attach')) throw new Error('docker_attach_failed');
       throw error;
     }
   };
@@ -98,8 +101,10 @@ export function agentErrorFields(exit: number | null, stderr: string): AgentErro
   const errno = /^\s*errno: (-?\d{1,4}),?$/m.exec(stderr)?.[1];
   const syscall = /^\s*syscall: '([a-z][a-z0-9_]{1,30})',?$/m.exec(stderr)?.[1];
   const path = /^\s*path: '([^'\n]{1,200})',?$/m.exec(stderr)?.[1];
+  const knownCode = code && ['EACCES', 'EPERM', 'EROFS', 'ENOENT', 'EIO', 'ERR_ASSERTION'].includes(code);
+  const knownSyscall = syscall && ['open', 'read', 'write', 'stat', 'connect'].includes(syscall);
   return {
-    exit, ...(code ? { code } : {}), ...(errno ? { errno: Number(errno) } : {}), ...(syscall ? { syscall } : {}),
+    exit, ...(knownCode ? { code } : {}), ...(errno ? { errno: Number(errno) } : {}), ...(knownSyscall ? { syscall } : {}),
     ...(path === undefined ? {} : { path: agentPaths.has(path) ? path : 'other' }),
   };
 }

@@ -22,7 +22,8 @@ if (input === '__fixture_hold__') {
   assert.equal(await readFile('/repo/proof.txt', 'utf8'), tenant);
   if (tenant === 'product-b') await assert.rejects(readFile('/repo/gogo-only.txt'));
   const authDigest = createHash('sha256').update(await readFile(PROVIDER_AUTH_MOUNT)).digest('hex');
-  assert.ok(authDigest === createHash('sha256').update('{"fixture":true}').digest('hex'), 'provider auth digest mismatch');
+  const expected = tenant === 'product-b' ? '{"fixture":"product-b"}' : '{"fixture":true}';
+  assert.ok(authDigest === createHash('sha256').update(expected).digest('hex'), 'provider auth digest mismatch');
   await assert.rejects(writeFile('/repo/change', 'must fail'));
   await assert.rejects(readFile('/var/run/docker.sock'));
   const output = '/scratch/session-state';

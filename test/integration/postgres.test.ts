@@ -2402,6 +2402,19 @@ void test('PostgreSQL + pgvector persistence and restore', {
     });
   }
 
+  await t.test('launcher dispatch fence rechecks the live lease after the physical start marker', async () => {
+    const fixture = await seedDispatch('launcher-live-lease');
+    let observed = false;
+    await effects.dispatch(contexts.worker, fixture.intent, fixture.attempt, args, async (_attempt, _token, signal, checkLease) => {
+      await checkLease(signal);
+      await releaseLease(fixture);
+      await assert.rejects(checkLease(signal), /stale_lease_or_execution/);
+      observed = true;
+      return lostReply;
+    });
+    assert.equal(observed, true, 'both database-backed lease checks must execute');
+  });
+
   function dispatchPaused(fixture: DispatchFixture, dispatcher = effects,
     observation: typeof lostReply | typeof remoteSuccess = lostReply) {
     return pauseCallback(pause => dispatcher.dispatch(contexts.worker, fixture.intent, fixture.attempt, args, async () => {

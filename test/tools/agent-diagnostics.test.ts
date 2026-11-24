@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { DockerClient } from '../../src/launcher/docker.ts';
 import { agentErrorFields, recordAgentRun, recordLauncherDiagnostics, safeDockerStderr } from '../integration/agent-diagnostics.ts';
 
@@ -83,4 +87,80 @@ void test('launcher Docker diagnostics redact stdin, bind sources, secrets and c
   assert.equal(report.includes('abc.def/ghi'), false);
   assert.ok(report.length < 1200, 'diagnostic stays bounded for one command');
   assert.equal(safeDockerStderr('plain daemon failure').length > 0, true);
+});
+
+void test('failed attach TAP excludes arbitrary unstructured stderr', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'v2-attach-tap-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'diagnostic.mjs');
+  await writeFile(file, `
+    import { test } from 'node:test';
+    import { recordLauncherDiagnostics } from ${JSON.stringify(import.meta.resolve('../integration/agent-diagnostics.ts'))};
+    test('failed attach', async () => {
+      const recorder = recordLauncherDiagnostics(() => Promise.resolve({
+        code: 23, interrupted: false, output: '', stderr: process.env.FIXTURE_STDERR,
+      }));
+      await recorder.client(['start', '--attach', '--interactive', 'a'.repeat(64)]);
+      throw new Error(recorder.report([]));
+    });
+  `);
+  const opaque = 'opaque-fixture-942318';
+  const env: NodeJS.ProcessEnv = { ...process.env, FIXTURE_STDERR: opaque };
+  delete env.NODE_TEST_CONTEXT;
+  const nested = spawnSync(process.execPath, ['--import', 'tsx', '--test', '--test-reporter=tap', file], { env, encoding: 'utf8' });
+  assert.equal(nested.status, 1);
+  assert.match(nested.stdout, /not ok 1 - failed attach/);
+  assert.match(nested.stdout, /"exit":23/);
+  assert.equal((nested.stdout + nested.stderr).includes(opaque), false, 'TAP exposed arbitrary attach stderr');
+});
+
+void test('entrypoint accepts only a DAC or read-only error as denied write proof', () => {
+  for (const code of ['EROFS', 'EACCES', 'EPERM', 'EIO', 'ENOENT']) {
+    const script = `
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      process.geteuid = process.getegid = () => 10001;
+      fs.statfsSync = () => ({ type: 0x01021994 });
+      const open = fs.openSync;
+      fs.openSync = (path, flags, ...rest) => {
+        if (path !== '/run/turn-login/provider-auth') return open(path, flags, ...rest);
+        if (flags & fs.constants.O_WRONLY) throw Object.assign(new Error('probe'), { code: process.argv[1] });
+        return 98765;
+      };
+      fs.fstatSync = () => ({ isFile: () => true, uid: 10001, gid: 10001, mode: 0o600, size: 1 });
+      const close = fs.closeSync;
+      fs.closeSync = fd => { if (fd !== 98765) close(fd); };
+      syncBuiltinESMExports();
+      process.argv.splice(2, Infinity, 'credential-probe', 'provider-auth');
+      await import('./src/launcher/container-entry.ts');
+    `;
+    const probe = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script, code],
+      { encoding: 'utf8' });
+    assert.equal(probe.status, ['EROFS', 'EACCES', 'EPERM'].includes(code) ? 0 : 1, code + probe.stderr);
+  }
+});
+
+void test('credential helper changes ownership on the open FD before accepting delivery', () => {
+  const script = `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    process.geteuid = () => 0;
+    fs.statfsSync = () => ({ type: 0x01021994 });
+    const open = fs.openSync, stat = fs.fstatSync, close = fs.closeSync;
+    const descriptor = 98765;
+    let size = 0, uid = 0, gid = 0;
+    fs.openSync = (path, ...args) => path === '/run/turn-login/provider-auth' ? descriptor : open(path, ...args);
+    fs.fstatSync = fd => fd === descriptor ? { size, uid, gid } : stat(fd);
+    fs.writeSync = (fd, bytes) => { if (fd !== descriptor) throw Error('unexpected write'); size += bytes.length; return bytes.length; };
+    fs.fchownSync = (fd, user, group) => { if (fd !== descriptor) throw Error('unexpected chown'); uid = user; gid = group; };
+    fs.fsyncSync = fd => { if (fd !== descriptor) throw Error('unexpected fsync'); };
+    fs.closeSync = fd => { if (fd !== descriptor) close(fd); };
+    syncBuiltinESMExports();
+    process.argv = [process.execPath, 'container-entry', 'credential-write', 'provider-auth'];
+    await import('./src/launcher/container-entry.ts');
+    if (uid !== 10001 || gid !== 10001 || size !== 3) throw Error('helper ownership mismatch');
+  `;
+  const result = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script],
+    { input: 'abc', encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
 });

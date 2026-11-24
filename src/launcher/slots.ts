@@ -128,6 +128,12 @@ export class ProviderSlots {
     if (result.changes !== 1) throw new Error('stale_provider_turn');
   }
 
+  // Replay is idempotent even when quarantine or a new holder wins after the caller's read.
+  releaseHeld(turn: Turn) {
+    this.#db.prepare("DELETE FROM slots WHERE provider=? AND tenant=? AND request=? AND nonce=? AND state='held'")
+      .run(turn.provider, turn.tenant, turn.request, turn.nonce);
+  }
+
   // Caller must hold the exact turn and verified Docker removal or proven no start.
   release(turn: Turn) {
     const result = this.#db.prepare('DELETE FROM slots WHERE provider=? AND tenant=? AND request=? AND nonce=?')

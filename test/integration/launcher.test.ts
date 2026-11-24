@@ -47,9 +47,9 @@ class DiagnosticDockerLauncher extends DockerLauncher {
     throw error;
   }
 
-  override async reconcile() {
+  override async reconcile(...args: Parameters<DockerLauncher['reconcile']>) {
     try {
-      const outcomes = await super.reconcile();
+      const outcomes = await super.reconcile(...args);
       for (const outcome of outcomes) {
         if (!outcome.released) this.diagnostics.event('reconcile', `quarantined:${outcome.slotNonce}`);
       }
@@ -136,6 +136,9 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
   }
   await mkdir(join(host, '.codex'));
   await writeFile(join(host, '.codex/auth.json'), '{"fixture":true}', { mode: 0o600 });
+  const otherHome = join(host, 'tenant-b');
+  await mkdir(join(otherHome, '.codex'), { recursive: true });
+  await writeFile(join(otherHome, '.codex/auth.json'), '{"fixture":"product-b"}', { mode: 0o600 });
   const tree = join(host, 'tree');
   await mkdir(tree);
   await writeFile(join(tree, 'proof.txt'), 'gogo');
@@ -149,9 +152,10 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
   const conf = { image, egressImage, operatorHome: host, daemonId, egressPrefix: prefix,
     credentialState: join(host, 'credential-state'), credentialBindings: {
       [a]: { codex: { operatorHome: host } },
-      [b]: { codex: { operatorHome: host } },
+      [b]: { codex: { operatorHome: otherHome } },
     } };
-  const launcher = new DiagnosticDockerLauncher(diagnostics.client, conf, diagnostics);
+  let activeClient = diagnostics.client;
+  const launcher = new DiagnosticDockerLauncher((args, options) => activeClient(args, options), conf, diagnostics);
   const agentFailure = (result: { code: number; stderr: string }) =>
     `agent: ${JSON.stringify(agentErrorFields(result.code, result.stderr))}; credential-safe diagnostic only\n` +
     `launcher diagnostic: ${diagnostics.report(launcher.inventory.records())}`;
@@ -179,8 +183,8 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
         };
         const notices: string[] = [];
         let receiverAvailable = false;
-        const composedLauncher = new DiagnosticDockerLauncher(dockerWithFenceCheck, conf, diagnostics);
-        const reason = await fixture.runtime(composedLauncher, slots, snapshots, {
+        activeClient = dockerWithFenceCheck;
+        const reason = await fixture.runtime(launcher, slots, snapshots, {
           notify(event) {
             notices.push(event.eventId);
             return receiverAvailable ? Promise.resolve() : Promise.reject(new Error('lost send'));
@@ -217,7 +221,7 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
                 const composedRun = composed.last();
                 assert.fail(`Goal paused: ${JSON.stringify(state).slice(0, 2000)}\ncomposed agent: ${composedRun
                   ? `${composedRun.agent}\ncontext: ${composedRun.context}` : 'no agent run recorded'}\n` +
-                  `launcher diagnostic: ${diagnostics.report(composedLauncher.inventory.records())}`);
+                  `launcher diagnostic: ${diagnostics.report(launcher.inventory.records())}`);
               }
               if (state.phase === 'waiting_input' && state.wait?.kind === 'handoff') {
                 assert.ok(state.cursor.sequence > usageEvent.sequence);
@@ -287,6 +291,7 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
       } finally { await pool.end(); }
     });
   });
+  activeClient = diagnostics.client;
   const first = slots.claim('codex', a, 'gogo-1', randomUUID());
   assert.ok(first);
   assert.equal(slots.claim('codex', a, 'gogo-2', randomUUID()), null);
@@ -294,7 +299,7 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
   slots.close();
   slots = new ProviderSlots(slotFile);
   assert.equal(slots.read('codex')?.nonce, first.nonce);
-  const token = { leaseId: 'fixture-lease', leaseEpoch: 1, attemptId: 'fixture-attempt' };
+  const token = { checkLease: () => Promise.resolve(), leaseId: 'fixture-lease', leaseEpoch: 1, attemptId: 'fixture-attempt' };
   const launch = await launcher.prepare(first, 'investigator', tree, 'gogo');
   active.add('v2-node-' + first.nonce);
   const started = await launch.start(token, t.signal);
@@ -322,8 +327,8 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
     if (args[0] === 'create' && !args.includes('credential-write') && result.code === 0) stalledAgentId = result.output.trim();
     return result;
   };
-  const stalledLauncher = new DiagnosticDockerLauncher(stalledClient, conf, diagnostics);
-  const stalled = await stalledLauncher.prepare(third, 'investigator', tree, '');
+  activeClient = stalledClient;
+  const stalled = await launcher.prepare(third, 'investigator', tree, '');
   const cancel = new AbortController();
   const name = 'v2-node-' + third.nonce;
   active.add(name);

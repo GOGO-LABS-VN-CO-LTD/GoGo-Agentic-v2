@@ -828,7 +828,8 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     const turn = await fixture.begin();
     await openCaseWindow(t, fixture);
     const notifications: string[] = [];
-    const unavailable = launcherFixture(home, () => Promise.resolve(PRE_TURN_AUTH_EXIT));
+    let exitCode = PRE_TURN_AUTH_EXIT;
+    const unavailable = launcherFixture(home, () => Promise.resolve(exitCode));
     const run = await fixture.runtime(unavailable.launcher, slots, root, { notify(event) {
       assert.equal(event.code, 'provider_unavailable');
       assert.deepEqual(event.failure, { class: 'auth', exitCode: PRE_TURN_AUTH_EXIT, stderrTail: 'authentication rejected' });
@@ -865,8 +866,8 @@ export async function g2DatabaseCases(t: TestContext, admin: ConnectionPool, bro
     assert.deepEqual(actionable.rows, []);
     assert.equal(unavailable.launched.length, 1, 'the settled invocation must not replay');
     const replacement = await fixture.bindTurn(1);
-    const available = launcherFixture(home, () => Promise.resolve(0));
-    assert.equal(await fixture.run(await fixture.runtime(available.launcher, slots, root), { ...fixture.anchor(), trigger, turn: next }), 'complete');
+    exitCode = 0;
+    assert.equal(await fixture.run(await fixture.runtime(unavailable.launcher, slots, root), { ...fixture.anchor(), trigger, turn: next }), 'complete');
     assert.deepEqual(replacement.invocation.requested, turn.invocation.requested);
     assert.deepEqual(await fixture.dbState(replacement.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
   });

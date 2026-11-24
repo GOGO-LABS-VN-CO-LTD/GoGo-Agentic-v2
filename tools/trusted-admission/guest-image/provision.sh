@@ -31,6 +31,37 @@ as_user() {
     DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" DOCKER_HOST="unix:///run/user/$uid/docker.sock" "$@"
 }
 wait_for() { local _; for _ in $(seq 1 "$1"); do if eval "$2"; then return 0; fi; sleep 1; done; echo "timed out: $2"; return 1; }
+installed_names() { dpkg-query -W -f '${db:Status-Abbrev}|${Package}\n' | awk -F'|' '$1 ~ /^ii/ { print $2 }' | LC_ALL=C sort; }
+# BEGIN kernel-checks (GOGO-82 A6: only the locked kernel may remain; tests run this block against a fake root)
+kernel_root=${kernel_root:-}
+kernel_family() {
+  dpkg-query -W -f '${db:Status-Abbrev}|${Package}|${Version}\n' | awk -F'|' '$1 ~ /^ii/ &&
+    $2 ~ /^linux-(image|modules|headers|tools|cloud-tools)(-|$)|^linux-(virtual|generic)$/ { print $2 "=" $3 }' | LC_ALL=C sort
+}
+kernel_check() {
+  local want got f dirs entries
+  want=$(printf 'linux-image-%s=%s\nlinux-modules-%s=%s\n' "$KERNEL_ABI" "$KERNEL_VERSION" "$KERNEL_ABI" "$KERNEL_VERSION" | LC_ALL=C sort)
+  got=$(kernel_family) || return 1
+  if [ "$got" != "$want" ]; then echo "kernel packages are not exactly the pin: $got"; return 1; fi
+  for f in "$kernel_root"/boot/vmlinuz-* "$kernel_root"/boot/initrd.img-* "$kernel_root"/boot/System.map-* "$kernel_root"/boot/config-*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    case "$f" in *-"$KERNEL_ABI") ;; *) echo "boot file of another kernel: ${f##*/}"; return 1 ;; esac
+  done
+  if [ ! -f "$kernel_root/boot/vmlinuz-$KERNEL_ABI" ] || [ ! -f "$kernel_root/boot/initrd.img-$KERNEL_ABI" ]; then
+    echo 'pinned kernel or its initrd is missing in /boot'; return 1
+  fi
+  dirs=$(ls -1 "$kernel_root/lib/modules") || return 1
+  if [ "$dirs" != "$KERNEL_ABI" ]; then echo "module trees: $dirs"; return 1; fi
+  entries=$(grep -o 'vmlinuz-[^ ]*' "$kernel_root/boot/grub/grub.cfg" | LC_ALL=C sort -u) || { echo 'grub.cfg names no kernel'; return 1; }
+  if [ "$entries" != "vmlinuz-$KERNEL_ABI" ]; then echo "grub.cfg kernels: $entries"; return 1; fi
+}
+kernel_removed_check() {
+  local removed want
+  removed=$(LC_ALL=C comm -23 "$1" "$2") || return 1
+  want=$(printf '%s\n' "${KERNEL_PURGE[@]}" | LC_ALL=C sort)
+  if [ "$removed" != "$want" ]; then echo "removed packages differ from kernel.purge: $removed"; return 1; fi
+}
+# END kernel-checks
 # Shell-quoted values written by build.sh from the schema-checked lock (lock.ts).
 # shellcheck source=/dev/null
 source "$payload/lock.env"
@@ -56,6 +87,9 @@ mapfile -t debs < <(find "$payload/debs" -name '*.deb' | sort)
 "${apt[@]}" purge --auto-remove "${APT_REMOVE[@]}"
 # Rootless only: the root daemon installed by docker-ce never runs in the guest.
 systemctl disable --now docker.service docker.socket containerd.service
+
+echo '== kernel (exact pin from the snapshot; the cloud image kernel is purged after the last module-loading step)'
+"${apt[@]}" install "linux-image-$KERNEL_ABI=$KERNEL_VERSION" "linux-modules-$KERNEL_ABI=$KERNEL_VERSION"
 
 echo '== node'
 node_version=${NODE_VERSION:?}
@@ -153,9 +187,19 @@ install -m 0644 "$payload/99-admission-ttyS1.rules" /etc/udev/rules.d/99-admissi
 systemctl daemon-reload
 systemctl enable admission-supervisor.service
 
+echo '== replaced kernel: purge exactly kernel.purge (never --auto-remove), then only the pin can boot'
+installed_names > /run/packages-before.txt
+# linux-check-removal lets the running build kernel go without a prompt because DEBIAN_FRONTEND=noninteractive.
+"${apt[@]}" purge "${KERNEL_PURGE[@]}"
+installed_names > /run/packages-after.txt
+kernel_removed_check /run/packages-before.txt /run/packages-after.txt
+rm -f /run/packages-before.txt /run/packages-after.txt
+kernel_check
+
 echo '== versions'
 {
-  echo "kernel $(uname -r)"
+  echo "kernel $KERNEL_ABI boot (linux-image-$KERNEL_ABI=$(dpkg-query -W -f '${Version}' "linux-image-$KERNEL_ABI"))"
+  echo "build-vm-kernel $(uname -r)"
   echo "node $(/usr/local/bin/node -v) npm $(/usr/local/bin/npm -v)"
   as_user docker version --format 'docker {{.Server.Version}} {{.Client.Version}}'
   dpkg-query -W -f '${Package}=${Version}\n'

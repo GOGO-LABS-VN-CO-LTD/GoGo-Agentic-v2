@@ -154,6 +154,8 @@ jq -er '.images[] | "\(.ref) \(.amd64)"' "$lockfile" > "$payload/images.txt"
     printf 'APT_%s=(%s)\n' "${key^^}" "$(jq -er ".apt.$key | map(@sh) | join(\" \")" "$lockfile")"
   done
   printf 'NODE_VERSION=%q\nNPM_VERSION=%q\nNPM_REGISTRY=%q\n' "$(lock .node.version)" "$(lock .node.npm)" "$(lock .npmRegistry)"
+  printf 'KERNEL_ABI=%q\nKERNEL_VERSION=%q\n' "$(lock .kernel.abi)" "$(lock .kernel.version)"
+  printf 'KERNEL_PURGE=(%s)\n' "$(jq -er '.kernel.purge | map(@sh) | join(" ")' "$lockfile")"
 } > "$payload/lock.env"
 # No default cloud user: uid 1000 is reserved for admission, created by provision.sh.
 cat > "$work/cidata/user-data" <<'EOF'

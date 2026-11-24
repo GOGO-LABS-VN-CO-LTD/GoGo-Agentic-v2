@@ -32,12 +32,29 @@
     }
   },
   "apt": {
-    "snapshot": "20261120T000000Z",
-    "uri": "https://snapshot.ubuntu.com/ubuntu/20261120T000000Z",
+    "snapshot": "20261124T000000Z",
+    "uri": "https://snapshot.ubuntu.com/ubuntu/20261124T000000Z",
     "suites": ["noble", "noble-updates", "noble-security"],
     "components": ["main", "universe"],
     "packages": ["uidmap", "slirp4netns", "dbus-user-session", "git", "xz-utils"],
     "remove": ["openssh-server", "snapd"]
+  },
+  "kernel": {
+    "abi": "6.8.0-151-generic",
+    "version": "6.8.0-151.151",
+    "purge": [
+      "linux-image-6.8.0-147-generic",
+      "linux-modules-6.8.0-147-generic",
+      "linux-headers-6.8.0-147",
+      "linux-headers-6.8.0-147-generic",
+      "linux-tools-6.8.0-147",
+      "linux-tools-6.8.0-147-generic",
+      "linux-tools-common",
+      "linux-virtual",
+      "linux-image-virtual",
+      "linux-headers-virtual",
+      "linux-headers-generic"
+    ]
   },
   "docker": {
     "branch": "docker-ce",
@@ -121,7 +138,8 @@
     "sha256": "Every sha256 above was computed locally over the downloaded bytes or read from the upstream checksum file and cross-checked: Ubuntu image line in SHA256SUMS, Node tarball line in SHASUMS256.txt, syft/grype tarballs downloaded and hashed, docker .debs and Ubuntu keyring package downloaded and hashed, release-keys pubring.kbx downloaded and hashed (git blob bae91a9c at the pinned commit).",
     "signatures": "NOT verified locally (no gpg on the recording host). Issuer fingerprint read from the signature packets only: SHA256SUMS.gpg issuer D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81; SHASUMS256.txt.sig issuer 890C08DB8579162FEE0DF9DB8BEAB4DFCF555EF4 (listed in release-keys keys.list at the pinned commit). Docker key primary fingerprint computed from the key packet = 9DC858229FC7DD38854AE2D88D81803C0EBFCD88; ubuntu-cloudimage-keyring.gpg primary keys include D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81. build.sh verifies every signature with gpgv and requires the VALIDSIG fingerprint to equal these values.",
     "dockerBranch": "docker-ce chosen. The noble docker.io 29.1.3-0ubuntu3~24.04.2 .deb at the apt snapshot (sha256 bd5c22d42d4ce3021958b7a8d627701597f61a1a9867ba83fe3c841f04991e3a) ships no dockerd-rootless.sh or dockerd-rootless-setuptool.sh (data.tar listed). docker-ce-rootless-extras ships both plus /usr/bin/rootlesskit and Conflicts/Replaces Ubuntu rootlesskit, so rootlesskit and docker-buildx come from the docker-ce branch. The snapshot apparmor 4.0.1really4.0.1-0ubuntu0.24.04.9 ships /etc/apparmor.d/rootlesskit for /usr/bin/rootlesskit (userns allowed). The .debs are fetched and verified on the runner and reach the build VM on the payload disk, so the VM never contacts download.docker.com.",
-    "aptSnapshot": "snapshot.ubuntu.com 20261120T000000Z served noble, noble-updates (Date 19 Nov 2026 21:39:27 UTC) and noble-security InRelease with HTTP 200 on 2026-11-22.",
+    "aptSnapshot": "snapshot.ubuntu.com 20261124T000000Z served noble, noble-updates and noble-security Packages indexes with HTTP 200 on 2026-11-24 (read by Opus for GOGO-82 kernel pin). 20261120 -> 20261124 changes no version of an installed package; newer candidates exist only for libssh-4, python3-jwt, python3-oauthlib and tzdata, which provision.sh never names (no apt upgrade).",
+    "kernel": "Cloud image release-20261017 boots 6.8.0-147-generic. Pinned 6.8.0-151-generic / 6.8.0-151.151, the newest kernel in the snapshot (noble-updates at 20261120 and 20261124; not in noble-security): linux-image-6.8.0-151-generic sha256 0100b9df02a44fd4038bf4f0b98e3f8699bfb6c398d8eeac3c607af34f96a2f8, linux-modules-6.8.0-151-generic sha256 b1784b7a049c8b1841bcb464bb2b8d101a0c265bf2263059d815bef1f4aed91a (read from the snapshot Packages index; apt verifies them against the signed InRelease). linux-image depends only on kmod, linux-base (>= 4.5ubuntu1~16.04.1) and the modules package, all already installed (kmod 31+20240202-2ubuntu7.2, linux-base 4.5ubuntu9+24.04.2); linux-modules has no Depends; Recommends (grub, initramfs-tools) are installed and --no-install-recommends adds nothing. 6.8.0-149.149 (noble-security) was never installed, so purge stays the -147 family. purge = every installed package of the -147 kernel family in the run-6 versions.txt, including the -virtual/-generic metas that depend on it; linux-libc-dev and linux-base stay. Removing the running build kernel is non-interactive: linux-check-removal (linux-base 4.5ubuntu9+24.04.2) exits 0 with a warning when DEBIAN_FRONTEND=noninteractive.",
     "tools": "syft v1.57.2 (2026-11-16) and grype v0.122.1 (2026-11-18) were the latest non-prerelease tags on 2026-11-22.",
     "images": "Index digests equal the repo constants; amd64 manifest digests copied from guest-image-pin-packet-20261122.md (registry read 2026-11-22T12:54:49Z), not re-read here."
   }

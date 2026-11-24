@@ -9,7 +9,7 @@ import { policySchema } from '../../tools/trusted-admission/contract.ts';
 import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
 import { acceptImage, localImageHost } from '../../tools/trusted-admission/guest-image/accept.ts';
 import {
-  guestImageFindings, lockFindings, prepare, readLock, readRepoPins, registryFindings, sha256,
+  guestImageFindings, lockFindings, lockSchema, prepare, readLock, readRepoPins, registryFindings, sha256,
 } from '../../tools/trusted-admission/guest-image/lock.ts';
 import type { InputLock } from '../../tools/trusted-admission/guest-image/lock.ts';
 
@@ -97,6 +97,21 @@ void test('GOGO-82 the committed lock carries the signed-off input identities', 
   assert.equal(realLock.node.sha256, '88fd1ce767091fd8d4a99fdb2356e98c819f93f3b1f8663853a2dee9b438068a');
   assert.match(realLock.ubuntu.url, /\/releases\/noble\/release-20261017\//);
   assert.match(realLock.apt.uri, new RegExp(`^https://snapshot\\.ubuntu\\.com/ubuntu/${realLock.apt.snapshot}$`));
+});
+
+void test('GOGO-82 A6 the lock pins the replacement kernel to the snapshot and never purges the pin', () => {
+  assert.equal(realLock.apt.snapshot, '20261124T000000Z');
+  assert.deepEqual([realLock.kernel.abi, realLock.kernel.version], ['6.8.0-151-generic', '6.8.0-151.151']);
+  const raw = JSON.parse(readFileSync(lockPath, 'utf8')) as InputLock;
+  const reject = (lock: InputLock, message: RegExp) => assert.match(
+    lockSchema.safeParse(lock).error?.issues.map(issue => issue.message).join('\n') ?? 'accepted', message);
+  assert.equal(lockSchema.safeParse(raw).success, true);
+  reject({ ...raw, apt: { ...raw.apt, uri: 'https://snapshot.ubuntu.com/ubuntu/20261120T000000Z' } }, /apt\.uri must name apt\.snapshot/);
+  reject({ ...raw, kernel: { ...raw.kernel, version: '6.8.0-149.149' } }, /kernel\.version must belong to kernel\.abi/);
+  for (const name of ['linux-image-6.8.0-151-generic', 'linux-modules-6.8.0-151-generic', 'linux-headers-6.8.0-151']) {
+    reject({ ...raw, kernel: { ...raw.kernel, purge: [...raw.kernel.purge, name] } }, /must not remove the pinned kernel/);
+  }
+  reject({ ...raw, kernel: { ...raw.kernel, purge: [...raw.kernel.purge, raw.kernel.purge[0]!] } }, /duplicates/);
 });
 
 const lockfile = (packages: Record<string, object>, version = 3) => JSON.stringify({ lockfileVersion: version, packages: { '': {}, ...packages } });

@@ -420,3 +420,87 @@ void test('GOGO-82 the extra lockfile reader refuses anything but a full commit 
     assert.match(result.stdout, /extra_lock_sha must be a full 40-character lowercase commit SHA/);
   }
 });
+
+// GOGO-82 A6: the guest boots the locked kernel, never the cloud image kernel it replaced.
+const kernelLock = (JSON.parse(source('inputs.lock.json')) as { kernel: { abi: string; version: string; purge: string[] } }).kernel;
+
+void test('GOGO-82 provisioning installs the exact locked kernel and purges exactly the replaced family last', () => {
+  const p = source('provision.sh');
+  const install = p.indexOf('"${apt[@]}" install "linux-image-$KERNEL_ABI=$KERNEL_VERSION" "linux-modules-$KERNEL_ABI=$KERNEL_VERSION"\n');
+  const purge = p.indexOf('"${apt[@]}" purge "${KERNEL_PURGE[@]}"\n');
+  assert.ok(install > 0 && purge > install, 'pinned install, then purge');
+  assert.doesNotMatch(p, /purge --auto-remove "\$\{KERNEL_PURGE/);
+  // After every step that can load a module (images, buildx, npm), before the docker-backed versions record.
+  for (const earlier of ["echo '== test images", "echo '== npm cache", "echo '== supervisor + serial port'"]) {
+    assert.ok(p.indexOf(earlier) > 0 && p.indexOf(earlier) < purge, earlier);
+  }
+  const after = p.slice(purge);
+  assert.match(after, /^installed_names > \/run\/packages-after\.txt\nkernel_removed_check \/run\/packages-before\.txt \/run\/packages-after\.txt\n/m);
+  const check = after.indexOf('\nkernel_check\n');
+  assert.ok(check > 0 && check < after.indexOf("echo '== versions'"), 'kernel_check runs after the purge, before versions');
+  assert.match(p, /^export DEBIAN_FRONTEND=noninteractive /m);
+  assert.match(after, /echo "kernel \$KERNEL_ABI boot \(linux-image-\$KERNEL_ABI=\$\(dpkg-query -W -f '\$\{Version\}' "linux-image-\$KERNEL_ABI"\)\)"/);
+  assert.match(source('build.sh'), /printf 'KERNEL_ABI=%q\\nKERNEL_VERSION=%q\\n' "\$\(lock \.kernel\.abi\)" "\$\(lock \.kernel\.version\)"/);
+  assert.match(source('build.sh'), /printf 'KERNEL_PURGE=\(%s\)\\n' "\$\(jq -er '\.kernel\.purge \| map\(@sh\) \| join\(" "\)' "\$lockfile"\)"/);
+  assert.deepEqual([kernelLock.abi, kernelLock.version], ['6.8.0-151-generic', '6.8.0-151.151']);
+  assert.ok(kernelLock.purge.includes('linux-image-6.8.0-147-generic') && kernelLock.purge.includes('linux-image-virtual'));
+});
+
+// Run the kernel checks of provision.sh against a fake root with a substituted dpkg-query.
+void test('GOGO-82 kernel checks pass only when the pinned kernel alone can boot', async t => {
+  const block = /^# BEGIN kernel-checks[^\n]*\n([\s\S]*?)^# END kernel-checks$/m.exec(source('provision.sh'))?.[1];
+  assert.ok(block);
+  const { abi, version, purge } = kernelLock;
+  const old = '6.8.0-147-generic';
+  const run = (edit: (root: string) => { packages: string[]; removed?: string[] }) => {
+    const work = mkdtempSync(join(tmpdir(), 'guest-kernel-'));
+    try {
+      const fake = join(work, 'root');
+      for (const path of ['boot/grub', `lib/modules/${abi}`]) mkdirSync(join(fake, path), { recursive: true });
+      for (const name of [`vmlinuz-${abi}`, `initrd.img-${abi}`, `System.map-${abi}`, `config-${abi}`]) writeFileSync(join(fake, 'boot', name), 'x');
+      writeFileSync(join(fake, 'boot/grub/grub.cfg'), `linux /vmlinuz-${abi} root=LABEL=cloudimg-rootfs ro\n` +
+        `linux /vmlinuz-${abi} root=LABEL=cloudimg-rootfs ro recovery nomodeset\n`);
+      const { packages, removed = purge } = edit(fake);
+      writeFileSync(join(work, 'status'), packages.map(entry => `ii |${entry.replace('=', '|')}`).join('\n') + '\n');
+      const before = [...new Set([...removed, 'bash', 'linux-base', 'linux-libc-dev'])].sort();
+      writeFileSync(join(work, 'before'), before.join('\n') + '\n');
+      writeFileSync(join(work, 'after'), ['bash', 'linux-base', 'linux-libc-dev'].join('\n') + '\n');
+      const script = [
+        'set -euo pipefail',
+        `KERNEL_ABI='${abi}'; KERNEL_VERSION='${version}'; KERNEL_PURGE=(${purge.map(name => `'${name}'`).join(' ')})`,
+        `kernel_root='${fake}'`,
+        `dpkg-query() { cat '${join(work, 'status')}'; }`,
+        block,
+        `kernel_removed_check '${join(work, 'before')}' '${join(work, 'after')}' || exit 3`,
+        'kernel_check || exit 4',
+      ].join('\n');
+      return spawnSync('bash', ['-c', script], { encoding: 'utf8' });
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  };
+  const pinned = [`linux-image-${abi}=${version}`, `linux-modules-${abi}=${version}`];
+  const cases: [string, (root: string) => { packages: string[]; removed?: string[] }, number][] = [
+    ['only the pinned kernel', () => ({ packages: [...pinned, 'linux-base=4.5', 'linux-libc-dev=6.8.0-147.147'] }), 0],
+    ['old vmlinuz left in /boot', root => { writeFileSync(join(root, 'boot', `vmlinuz-${old}`), 'x'); return { packages: pinned }; }, 4],
+    ['old initrd left in /boot', root => { writeFileSync(join(root, 'boot', `initrd.img-${old}`), 'x'); return { packages: pinned }; }, 4],
+    ['old grub entry', root => {
+      writeFileSync(join(root, 'boot/grub/grub.cfg'), `linux /vmlinuz-${abi} ro\nlinux /vmlinuz-${old} ro\n`); return { packages: pinned };
+    }, 4],
+    ['grub names no kernel', root => { writeFileSync(join(root, 'boot/grub/grub.cfg'), 'set timeout=0\n'); return { packages: pinned }; }, 4],
+    ['pinned initrd missing', root => { rmSync(join(root, 'boot', `initrd.img-${abi}`)); return { packages: pinned }; }, 4],
+    ['old module tree left', root => { mkdirSync(join(root, 'lib/modules', old)); return { packages: pinned }; }, 4],
+    ['extra kernel-family package', () => ({ packages: [...pinned, 'linux-tools-common=6.8.0-147.147'] }), 4],
+    ['old kernel meta still installed', () => ({ packages: [...pinned, 'linux-image-virtual=6.8.0-147.147'] }), 4],
+    ['wrong pinned version', () => ({ packages: [`linux-image-${abi}=6.8.0-151.152`, `linux-modules-${abi}=${version}`] }), 4],
+    ['modules package missing', () => ({ packages: [pinned[0]!] }), 4],
+    ['apt removed one package less than the lock', () => ({ packages: pinned, removed: purge.slice(1) }), 3],
+    ['apt removed an unlisted package', () => ({ packages: pinned, removed: [...purge, 'ubuntu-server'] }), 3],
+  ];
+  for (const [name, edit, status] of cases) {
+    await t.test(name, () => {
+      const result = run(edit);
+      assert.equal(result.status, status, `${result.stdout}${result.stderr}`);
+    });
+  }
+});

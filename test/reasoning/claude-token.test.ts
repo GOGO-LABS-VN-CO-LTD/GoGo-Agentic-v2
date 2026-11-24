@@ -32,6 +32,7 @@ void test('Claude token preflight rejects unsafe files before Docker and never f
   const { root, file, turn } = await fixture(t);
   const prepare = (claudeTokenFile: string) => new DockerLauncher(() => assert.fail('unexpected Docker call'), {
     image, egressImage: image, operatorHome: root, daemonId: 'fixture-daemon', egressPrefix: 'fixture', claudeTokenFile,
+    credentialState: join(root, 'credential-state'),
   }).prepare(turn, 'challenger', root, 'sample');
   const refused = (path: string) => assert.rejects(prepare(path), (error: unknown) => {
     assert.ok(error instanceof LauncherError);
@@ -81,24 +82,74 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
   const calls: (readonly string[])[] = [];
   const inspections: string[] = [];
   const command = ['claude', ...cliArgs('challenger')];
-  const docker: DockerClient = async args => {
+  let volumeName = '';
+  let volumeCreated = false;
+  let deliveredName = '';
+  let deliveredBytes = 0;
+  let holderCommand: readonly string[] = [];
+  let helperCommand: readonly string[] = [];
+  const holderId = 'c'.repeat(64);
+  const helperId = 'd'.repeat(64);
+  const docker: DockerClient = async (args, options) => {
     calls.push(args);
     let output = '';
     if (args[0] === 'info') output = 'fixture-daemon';
     if (args[0] === 'image') output = image;
+    if (args[0] === 'volume' && args[1] === 'inspect') {
+      if (!volumeCreated) return { code: 1, output: '', interrupted: false };
+      output = JSON.stringify([{ Name: volumeName, Driver: 'local', Labels: {
+        'gogo.v2.turn': turn.nonce, 'gogo.v2.attempt': attempt.attemptId,
+      }, Options: { type: 'tmpfs', device: 'tmpfs', o: 'nosuid,nodev,noexec,size=1048576' } }]);
+    }
+    if (args[0] === 'volume' && args[1] === 'ls') output = volumeCreated ? volumeName : '';
+    if (args[0] === 'volume' && args[1] === 'create') {
+      volumeName = args.at(-1)!;
+      volumeCreated = true;
+      output = volumeName;
+    }
+    if (args[0] === 'volume' && args[1] === 'rm') volumeCreated = false;
     if (args[0] === 'container' && args[1] === 'inspect') {
       const name = args[2];
       const egress = name === 'fixture-claude';
-      output = JSON.stringify([{ Id: id, Image: image, Name: '/' + name,
-        Config: { Cmd: egress ? ['proxy', 'claude'] : command, Env: [],
+      const holder = name === holderId;
+      const helper = name === helperId || String(name).startsWith('v2-login-helper-');
+      const containerName = holder ? `v2-login-holder-${turn.nonce}` : helper ? `v2-login-helper-${turn.nonce}` : name;
+      output = JSON.stringify([{ Id: holder ? holderId : helper ? helperId : id, Image: image, Name: '/' + containerName,
+        Config: { Cmd: egress ? ['proxy', 'claude'] : holder ? holderCommand : helper ? helperCommand : command,
+          Env: [], User: helper ? '0:0' : egress ? undefined : '10001:10001',
           Labels: egress ? { 'gogo.v2.egress': 'claude' }
             : { 'gogo.v2.turn': turn.nonce, 'gogo.v2.attempt': attempt.attemptId } },
-        Mounts: egress ? [{ Type: 'volume', Destination: '/run/egress', Name: name, RW: true }] : [],
-        State: { Running: egress, ExitCode: 1, OOMKilled: false } }]);
+        Mounts: egress ? [{ Type: 'volume', Source: '/volumes/egress', Destination: '/run/egress', Name: name, RW: true }]
+          : holder || helper ? [{ Type: 'volume', Source: '/volumes/login', Destination: '/run/turn-login', Name: volumeName, RW: helper }]
+          : [{ Type: 'bind', Source: root, Destination: '/repo', RW: false },
+            { Type: 'volume', Source: '/volumes/egress', Destination: '/run/egress', Name: 'fixture-claude', RW: false },
+            { Type: 'volume', Source: '/volumes/login', Destination: '/run/turn-login', Name: volumeName, RW: false }],
+        State: { Running: egress || holder, ExitCode: helper ? 0 : 1, OOMKilled: false },
+        HostConfig: { ReadonlyRootfs: true, NetworkMode: egress ? 'bridge' : 'none', CapDrop: ['ALL'],
+          CapAdd: helper ? ['CHOWN'] : null, SecurityOpt: ['no-new-privileges'],
+          ...(!egress && !holder && !helper && { Tmpfs: { '/scratch': 'rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=256m',
+            '/tmp': 'rw,nosuid,nodev,noexec,size=16m' } }) } }]);
       inspections.push(output);
     }
+    if (args[0] === 'run' && args.includes('credential-hold')) {
+      holderCommand = args.slice(args.indexOf(image) + 1);
+      output = holderId;
+    }
+    if (args[0] === 'run' && args.includes('credential-write')) {
+      helperCommand = args.slice(args.indexOf(image) + 1);
+      deliveredName = args.at(-1)!;
+      const input = options?.input;
+      assert.ok(input && typeof input !== 'string');
+      for await (const value of input as AsyncIterable<unknown>) {
+        if (!Buffer.isBuffer(value)) return assert.fail('helper input must be bytes');
+        deliveredBytes += value.length;
+      }
+    }
+    if (args[0] === 'run' && args.includes('credential-probe')) {
+      output = JSON.stringify({ uid: 10001, gid: 10001, mode: 0o600, size: deliveredBytes });
+    }
     if (args[0] === 'run' && !args.includes('--entrypoint')) {
-      if (args.some(arg => arg.endsWith('dst=/provider-token,readonly'))) {
+      if (deliveredName === 'provider-token') {
         const childScript = `
           const token = process.env.CLAUDE_CODE_OAUTH_TOKEN;
           if (!token?.startsWith('fixture-') || process.argv.join(' ').includes(token)) process.exit(2);
@@ -114,22 +165,29 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
       }
       return { code: 1, output: '', interrupted: false };
     }
+    if (args[0] === 'container' && args[1] === 'ls') output = '';
     return { code: 0, output, interrupted: false };
   };
 
-  const config = { image, egressImage: image, operatorHome: root, daemonId: 'fixture-daemon', egressPrefix: 'fixture' };
+  const config = { image, egressImage: image, operatorHome: root, daemonId: 'fixture-daemon', egressPrefix: 'fixture',
+    credentialState: join(root, 'credential-state') };
   for (const useToken of [true, false]) {
     calls.length = 0;
-    const launcher = new DockerLauncher(docker, { ...config, ...(useToken && { claudeTokenFile: file }) });
+    volumeCreated = false;
+    deliveredName = '';
+    deliveredBytes = 0;
+    holderCommand = [];
+    helperCommand = [];
+    const launcher = new DockerLauncher(docker, { ...config, credentialState: join(root, `credential-state-${useToken}`),
+      ...(useToken && { claudeTokenFile: file }) });
     const prepared = await launcher.prepare(turn, 'challenger', root, 'sample');
     const result = await prepared.start(attempt, new AbortController().signal);
     const runs = calls.filter(args => args[0] === 'run');
-    assert.equal(runs.length, 2);
-    const mount = useToken ? `src=${file},dst=/provider-token` : `src=${legacy},dst=/provider-auth`;
+    assert.equal(runs.length, 5);
     for (const args of runs) {
-      assert.ok(args.includes(`type=bind,${mount},readonly`));
-      assert.equal(args.some(arg => arg.includes(useToken ? '/provider-auth' : '/provider-token')), false);
+      assert.equal(args.some(arg => arg.includes(file) || arg.includes(legacy)), false);
       assert.equal(args.some(arg => arg.includes('CLAUDE_CODE_OAUTH_TOKEN')), false);
+      assert.equal(args.some(arg => arg.includes(fakeToken)), false);
     }
     const { receipt } = readCli('challenger', result.output, 'invocation', result);
     assert.ok(!JSON.stringify({ calls, inspections, result, receipt }).includes(fakeToken));

@@ -106,6 +106,17 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
   const segment = await loadGraph();
   const { store, slots, launcher } = config;
 
+  // Reconcile daemon-owned credential objects before accepting new admission.
+  // Release only the exact durable slot bound into the inventory receipt.
+  for (const recovery of await launcher.reconcile()) {
+    const holder = slots.read(recovery.provider);
+    if (!holder || holder.nonce !== recovery.slotNonce || holder.tenant !== recovery.tenant
+        || holder.request !== recovery.request) continue;
+    const turn = { provider: recovery.provider, tenant: holder.tenant, request: holder.request, nonce: holder.nonce };
+    if (recovery.released) slots.release(turn);
+    else if (holder.state !== 'quarantined') slots.quarantine(turn);
+  }
+
   const flush = (path: GoalPath) =>
     // A rejected or lost send leaves the same event available to claim again.
     store.deliverNotice(path, event =>

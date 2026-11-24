@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
-import { stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { constants } from 'node:fs';
+import { lstat, open } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { launchFailure } from '../contracts/cli.ts';
@@ -9,13 +10,15 @@ import { cliArgs, LAUNCH_MS, MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, CLI_ROUTES } fr
 import type { Role } from '../reasoning/routes.ts';
 import type { EffectFenceToken } from '../persistence/effects.ts';
 import { PRE_TURN_AUTH_EXIT, PRE_TURN_AUTH_LABEL } from './pins.ts';
-import { CLAUDE_TOKEN_MOUNT, isClaudeTokenFile } from './claude-token.ts';
+import { CLAUDE_TOKEN_MOUNT, CREDENTIAL_DIRECTORY, PROVIDER_AUTH_MOUNT, isClaudeTokenFile } from './claude-token.ts';
+import { CredentialInventory } from './credential-inventory.ts';
+import type { CredentialInventoryRecord } from './credential-inventory.ts';
 import { exactPath } from './snapshot.ts';
 import type { Turn } from './slots.ts';
 
 type Result = { code: number | null; output: string; interrupted: boolean; stderr?: string; timedOut?: boolean };
 export type DockerClient = (argv: readonly string[], options?: {
-  input?: string; signal?: AbortSignal; timeout?: number;
+  input?: string | NodeJS.ReadableStream; signal?: AbortSignal; timeout?: number;
 }) => Promise<Result>;
 
 export function dockerClient(binary: string, socket: string): DockerClient {
@@ -57,7 +60,8 @@ export function dockerClient(binary: string, socket: string): DockerClient {
         timedOut: timer.aborted || (signal.reason instanceof Error && signal.reason.message === 'effect_invoke_timeout'),
         output: Buffer.concat(chunks).toString('utf8') });
     });
-    child.stdin.end(options.input);
+    if (typeof options.input === 'string' || options.input === undefined) child.stdin.end(options.input);
+    else options.input.pipe(child.stdin);
   });
 }
 
@@ -67,14 +71,25 @@ const configuredImage = z.union([imageId, z.string().regex(/^[\w./:-]+:[\w.-]+@s
 export const controls = ['--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--cpus=1',
   '--pids-limit=64', '--ulimit=nofile=256:256', '--log-driver=none', '--pull=never'];
 const entry = '/opt/agent/container-entry.ts';
+const AGENT_UID = 10001;
+const CREDENTIAL_VOLUME_BYTES = 1024 * 1024;
+const CREDENTIAL_VOLUME_OPTIONS = `nosuid,nodev,noexec,size=${CREDENTIAL_VOLUME_BYTES}`;
 const BIND_PROBE_MS = 6_000;
 const BIND_PROBE_ATTEMPTS = 10;
 const BIND_RETRY_MS = 500;
 const inspectSchema = z.array(z.object({
-  Id: containerId, Image: imageId, Name: z.string(), Config: z.object({ Labels: z.record(z.string(), z.string()).nullable(), Cmd: z.array(z.string()).nullable() }),
-  Mounts: z.array(z.object({ Type: z.string(), Destination: z.string(), Name: z.string().optional(), RW: z.boolean() })),
+  Id: containerId, Image: imageId, Name: z.string(), Config: z.object({ Labels: z.record(z.string(), z.string()).nullable(),
+    Cmd: z.array(z.string()).nullable(), User: z.string().optional(), Env: z.array(z.string()).optional() }),
+  Mounts: z.array(z.object({ Type: z.string(), Source: z.string(), Destination: z.string(), Name: z.string().optional(), RW: z.boolean() })),
   State: z.object({ Running: z.boolean(), ExitCode: z.int(), OOMKilled: z.boolean() }),
+  HostConfig: z.object({ ReadonlyRootfs: z.boolean(), NetworkMode: z.string(), CapDrop: z.array(z.string()).nullable(),
+    CapAdd: z.array(z.string()).nullable(), SecurityOpt: z.array(z.string()).nullable(),
+    Tmpfs: z.record(z.string(), z.string()).optional() }),
 })).length(1);
+type InspectedContainer = z.infer<typeof inspectSchema>[number];
+const volumeSchema = z.array(z.object({ Name: z.string(), Driver: z.string(), Labels: z.record(z.string(), z.string()).nullable(),
+  Options: z.record(z.string(), z.string()).nullable() })).length(1);
+const credentialProbe = z.strictObject({ uid: z.literal(AGENT_UID), gid: z.literal(AGENT_UID), mode: z.literal(0o600), size: z.int().positive() });
 
 export class LauncherError extends Error {
   constructor(message: string, readonly failure: LaunchFailure) { super(message); }
@@ -98,16 +113,39 @@ function successful(result: Result) {
 }
 
 async function providerLogin(operatorHome: string, provider: Turn['provider'], claudeTokenFile?: string) {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  const parents: { path: string; handle: Awaited<ReturnType<typeof open>> }[] = [];
   try {
     const useToken = provider === 'claude' && claudeTokenFile !== undefined;
     const file = await exactPath(useToken ? claudeTokenFile
       : join(await exactPath(operatorHome), provider === 'codex' ? '.codex/auth.json' : '.claude/.credentials.json'));
-    const auth = await stat(file);
-    if (useToken ? isClaudeTokenFile(auth, process.getuid?.())
-      : auth.isFile() && auth.uid !== 0 && !(auth.mode & 0o077) && auth.size > 0) {
-      return { file, auth, destination: useToken ? CLAUDE_TOKEN_MOUNT : '/provider-auth' };
+    const paths: string[] = [];
+    for (let parent = dirname(file); parent !== '/'; parent = dirname(parent)) paths.unshift(parent);
+    for (const path of paths) {
+      const parent = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      if (!(await parent.stat()).isDirectory()) throw new Error('unsafe_provider_parent');
+      parents.push({ path, handle: parent });
+    }
+    const before = await lstat(file);
+    handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const auth = await handle.stat();
+    const after = await lstat(file);
+    const stableParents = (await Promise.all(parents.map(async parent => {
+      const [held, current] = await Promise.all([parent.handle.stat(), lstat(parent.path)]);
+      return held.isDirectory() && current.isDirectory() && held.dev === current.dev && held.ino === current.ino;
+    }))).every(Boolean);
+    const stable = before.isFile() && after.isFile() && before.dev === auth.dev && before.ino === auth.ino
+      && after.dev === auth.dev && after.ino === auth.ino && stableParents;
+    if (stable && (useToken ? isClaudeTokenFile(auth, process.getuid?.())
+      : auth.isFile() && auth.uid !== 0 && !(auth.mode & 0o077) && auth.size > 0)) {
+      await Promise.all(parents.map(parent => parent.handle.close()));
+      return { handle, auth, source: useToken ? 'claude_token' as const : 'provider_login' as const,
+        name: useToken ? 'provider-token' as const : 'provider-auth' as const,
+        destination: useToken ? CLAUDE_TOKEN_MOUNT : PROVIDER_AUTH_MOUNT };
     }
   } catch { /* Discard credential paths and filesystem diagnostics. */ }
+  await Promise.all(parents.map(parent => parent.handle.close().catch(() => {})));
+  await handle?.close().catch(() => {});
   throw failed('unsafe_provider_login', undefined, 'auth');
 }
 
@@ -117,11 +155,19 @@ export type PreparedLaunch = {
   didStart(): boolean;
 };
 
+export type CredentialReconciliation = {
+  provider: Turn['provider']; slotNonce: string; tenant: string; request: string; released: boolean;
+};
+
 export class DockerLauncher {
   constructor(private readonly docker: DockerClient, private readonly config: {
     image: string; egressImage: string; operatorHome: string; daemonId: string;
-    egressPrefix: string; claudeTokenFile?: string;
-  }) {}
+    egressPrefix: string; credentialState: string; claudeTokenFile?: string;
+  }) {
+    this.inventory = new CredentialInventory(config.credentialState);
+  }
+
+  readonly inventory: CredentialInventory;
 
   async #daemon(signal?: AbortSignal) {
     const result = await this.docker(['info', '--format', '{{.ID}}'], signal ? { signal } : undefined);
@@ -136,7 +182,152 @@ export class DockerLauncher {
 
   async #inspect(reference: string) {
     const json = successful(await this.docker(['container', 'inspect', reference]));
-    return inspectSchema.parse(JSON.parse(json))[0];
+    return inspectSchema.parse(JSON.parse(json))[0]!;
+  }
+
+  async #containerAbsent(reference: string) {
+    const result = await this.docker(['container', 'ls', '-aq', '--no-trunc', '--filter', `name=^/?${reference}$`]);
+    return !result.interrupted && !result.timedOut && successful(result) === '';
+  }
+
+  async #findContainer(reference: string) {
+    const result = await this.docker(['container', 'ls', '-aq', '--no-trunc', '--filter', `name=^/?${reference}$`]);
+    if (result.code !== 0 || result.interrupted || result.timedOut) return undefined;
+    const matches = result.output.trim() ? result.output.trim().split('\n') : [];
+    if (!matches.length) return null;
+    return matches.length === 1 ? containerId.safeParse(matches[0]).data : undefined;
+  }
+
+  async #optionalContainer(reference: string) {
+    const result = await this.docker(['container', 'inspect', reference]);
+    if (result.code !== 0 || result.interrupted || result.timedOut) {
+      if (result.code === 1 && !result.interrupted && !result.timedOut
+          && /^Error: No such (?:object|container): /m.test(result.stderr ?? '')) return null;
+      return undefined;
+    }
+    try { return inspectSchema.parse(JSON.parse(result.output))[0]!; } catch { return undefined; }
+  }
+
+  async #removeContainer(id: string, name: string) {
+    await this.#daemon();
+    successful(await this.docker(['container', 'rm', '--force', id]));
+    return this.#containerAbsent(name);
+  }
+
+  async #volume(reference: string) {
+    const result = await this.docker(['volume', 'inspect', reference]);
+    if (result.code === 0 && !result.interrupted && !result.timedOut) {
+      return volumeSchema.parse(JSON.parse(result.output))[0]!;
+    }
+    const listed = await this.docker(['volume', 'ls', '-q']);
+    if (listed.code !== 0 || listed.interrupted || listed.timedOut) {
+      throw failed('credential_volume_state_unknown', listed, 'identity_unverified');
+    }
+    const names = listed.output.trim() ? listed.output.trim().split('\n') : [];
+    if (names.some(name => name === reference)) throw failed('credential_volume_state_unknown', result, 'identity_unverified');
+    return null;
+  }
+
+  async #reconcileContainer(record: CredentialInventoryRecord, kind: 'agent' | 'helper' | 'holder') {
+    const name = kind === 'agent' ? `v2-node-${record.slotNonce}`
+      : kind === 'helper' ? record.helperName : record.holderName;
+    const recordedId = kind === 'agent' ? record.agentId : kind === 'helper' ? record.helperId : record.holderId;
+    const found = await this.#findContainer(name);
+    if (found === undefined) return false;
+    if (found === null) {
+      if (!recordedId) return !record.dispatched[kind];
+      return await this.#optionalContainer(recordedId) === null;
+    }
+    if (recordedId && recordedId !== found) return false;
+    const observed = await this.#inspect(found).catch(() => null);
+    const mounts = observed?.Mounts ?? [];
+    const credentialMount = mounts.filter(candidate => candidate.Name === record.volumeName
+      && candidate.Destination === CREDENTIAL_DIRECTORY);
+    const base = observed?.Name === '/' + name && observed.Image === record.imageId
+      && observed.Config.Labels?.['gogo.v2.turn'] === record.slotNonce
+      && observed.Config.Labels?.['gogo.v2.attempt'] === record.attemptId
+      && credentialMount.length === 1;
+    const isolated = observed?.HostConfig.ReadonlyRootfs && observed.HostConfig.NetworkMode === 'none'
+      && JSON.stringify(observed.HostConfig.CapDrop) === JSON.stringify(['ALL'])
+      && observed.HostConfig.SecurityOpt?.some(option => option.startsWith('no-new-privileges'));
+    const owned = kind === 'helper'
+      ? base && observed?.Config.User === '0:0' && credentialMount[0]?.RW === true
+        && isolated
+        && JSON.stringify(observed.HostConfig.CapAdd) === JSON.stringify(['CHOWN'])
+      : base && observed?.Config.User === `${AGENT_UID}:${AGENT_UID}` && credentialMount[0]?.RW === false
+        && isolated && !observed.HostConfig.CapAdd?.length;
+    return Boolean(owned) && this.#removeContainer(found, name);
+  }
+
+  async reconcile(): Promise<CredentialReconciliation[]> {
+    const records = this.inventory.records();
+    if (!records.length) return [];
+    await this.#daemon();
+    const outcomes: CredentialReconciliation[] = [];
+    for (let record of records) {
+      const outcome = (released: boolean) => outcomes.push({ provider: record.provider, slotNonce: record.slotNonce,
+        tenant: record.tenant, request: record.request, released });
+      const update = (change: Partial<CredentialInventoryRecord>) => {
+        record = this.inventory.write({ ...record, ...change, updatedAt: new Date().toISOString() });
+      };
+      const quarantine = () => {
+        if (record.phase !== 'quarantined') update({ phase: 'quarantined' });
+        outcome(false);
+      };
+      if (record.phase === 'released') {
+        outcome(true);
+        continue;
+      }
+      if (record.daemonId !== this.config.daemonId) {
+        quarantine();
+        continue;
+      }
+      let verified = { ...record.verifiedRemoval };
+      let safe = true;
+      for (const kind of ['agent', 'helper', 'holder'] as const) {
+        if (verified[kind]) continue;
+        if (!await this.#reconcileContainer(record, kind).catch(() => false)) {
+          safe = false;
+          break;
+        }
+        verified = { ...verified, [kind]: true };
+        update({ verifiedRemoval: verified });
+      }
+      if (!safe) {
+        quarantine();
+        continue;
+      }
+      if (!verified.volume) {
+        const volume = await this.#volume(record.volumeName).catch(() => undefined);
+        if (volume === undefined) {
+          quarantine();
+          continue;
+        }
+        if (!volume && record.dispatched.volume && !record.dispatched.holder) {
+          quarantine();
+          continue;
+        }
+        if (volume) {
+          const owned = volume.Name === record.volumeName && volume.Driver === 'local'
+            && volume.Labels?.['gogo.v2.turn'] === record.slotNonce
+            && volume.Labels?.['gogo.v2.attempt'] === record.attemptId
+            && volume.Options?.type === 'tmpfs' && volume.Options.device === 'tmpfs'
+            && volume.Options.o === CREDENTIAL_VOLUME_OPTIONS;
+          const removed = owned && await this.docker(['volume', 'rm', record.volumeName]);
+          const absent = removed && removed.code === 0 && !removed.interrupted && !removed.timedOut
+            && await this.#volume(record.volumeName).then(value => value === null, () => false);
+          if (!absent) {
+            quarantine();
+            continue;
+          }
+        }
+        verified = { ...verified, volume: true };
+        update({ verifiedRemoval: verified });
+      }
+      update({ phase: 'released' });
+      outcome(true);
+    }
+    return outcomes;
   }
 
   async #probeBinds(image: string, binds: readonly string[], parent?: AbortSignal) {
@@ -177,26 +368,48 @@ export class DockerLauncher {
     const name = `v2-node-${z.uuid().parse(turn.nonce)}`;
     const sidecar = `${z.string().regex(/^[a-z][a-z0-9-]{2,40}$/).parse(this.config.egressPrefix)}-${provider}`;
     const tree = await exactPath(treeInput);
-    const { file, auth, destination } = await providerLogin(this.config.operatorHome, provider, this.config.claudeTokenFile);
-    await this.#daemon(signal);
-    const [image, proxyImage, proxy] = await Promise.all([this.#image(this.config.image), this.#image(this.config.egressImage),
-      this.#inspect(sidecar)]);
-    if (proxy?.Image !== proxyImage || !proxy.State.Running || proxy.Config.Labels?.['gogo.v2.egress'] !== provider
-        || proxy.Config.Cmd?.join(' ') !== 'proxy ' + provider || proxy.Mounts.length !== 1
-        || !proxy.Mounts.some(mount => mount.Type === 'volume' && mount.Destination === '/run/egress'
-          && mount.Name === sidecar && mount.RW)) {
-      throw failed('unverified_provider_egress', undefined, 'egress');
-    }
-    successful(await this.docker(['exec', proxy.Id, 'node', '--experimental-strip-types', entry, 'probe'],
-      signal ? { signal } : undefined));
-    const binds = ['--mount', `type=bind,src=${tree},dst=/repo,readonly`,
-      '--mount', `type=bind,src=${file},dst=${destination},readonly`];
-    await this.#probeBinds(image, binds, signal);
-    const scratch = `rw,nosuid,nodev,noexec,uid=${auth.uid},gid=${auth.gid},mode=0700,size=256m`;
+    const login = await providerLogin(this.config.operatorHome, provider, this.config.claudeTokenFile);
+    const binds = ['--mount', `type=bind,src=${tree},dst=/repo,readonly`];
+    const verify = async () => {
+      await this.#daemon(signal);
+      const [image, proxyImage, proxy] = await Promise.all([this.#image(this.config.image), this.#image(this.config.egressImage),
+        this.#inspect(sidecar)]);
+      if (proxy.Image !== proxyImage || !proxy.State.Running || proxy.Config.Labels?.['gogo.v2.egress'] !== provider
+          || proxy.Config.Cmd?.join(' ') !== 'proxy ' + provider || proxy.Mounts.length !== 1
+          || !proxy.Mounts.some(mount => mount.Type === 'volume' && mount.Destination === '/run/egress'
+            && mount.Name === sidecar && mount.RW)) {
+        throw failed('unverified_provider_egress', undefined, 'egress');
+      }
+      successful(await this.docker(['exec', proxy.Id, 'node', '--experimental-strip-types', entry, 'probe'],
+        signal ? { signal } : undefined));
+      await this.#probeBinds(image, binds, signal);
+      return image;
+    };
+    const image = await verify().catch(async error => {
+      await login.handle.close().catch(() => {});
+      throw error;
+    });
+    const scratch = `rw,nosuid,nodev,noexec,uid=${AGENT_UID},gid=${AGENT_UID},mode=0700,size=256m`;
+    const temp = 'rw,nosuid,nodev,noexec,size=16m';
     const command = [provider, ...cliArgs(role)];
+    const agentMountsVerified = (observed: InspectedContainer) => {
+      const required = observed.Mounts.some(mount => mount.Type === 'volume' && mount.Name === volumeName
+        && mount.Destination === CREDENTIAL_DIRECTORY && !mount.RW)
+        && observed.Mounts.some(mount => mount.Type === 'volume' && mount.Name === sidecar
+          && mount.Destination === '/run/egress' && !mount.RW)
+        && observed.Mounts.some(mount => mount.Type === 'bind' && mount.Source === tree
+          && mount.Destination === '/repo' && !mount.RW);
+      const allowed = observed.Mounts.every(mount => mount.Destination === '/repo' || mount.Destination === '/run/egress'
+        || mount.Destination === CREDENTIAL_DIRECTORY
+        || (mount.Type === 'tmpfs' && mount.RW && (mount.Destination === '/scratch' || mount.Destination === '/tmp')));
+      const destinations = new Set(observed.Mounts.map(mount => mount.Destination));
+      const tmpfs = observed.HostConfig.Tmpfs;
+      return required && allowed && destinations.size === observed.Mounts.length && tmpfs?.['/scratch'] === scratch
+        && tmpfs['/tmp'] === temp && Object.keys(tmpfs).length === 2;
+    };
     const argv = ['run', '--interactive', '--name', name, '--label', `gogo.v2.turn=${turn.nonce}`,
-      ...controls, '--memory=512m', '--network=none', '--user', `${auth.uid}:${auth.gid}`, '--workdir=/repo',
-      '--tmpfs', `/scratch:${scratch}`, '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=16m',
+      ...controls, '--memory=512m', '--network=none', '--user', `${AGENT_UID}:${AGENT_UID}`, '--workdir=/repo',
+      '--tmpfs', `/scratch:${scratch}`, '--tmpfs', `/tmp:${temp}`,
       ...binds,
       '--mount', `type=volume,src=${sidecar},dst=/run/egress,readonly,volume-nocopy`,
       image, ...command];
@@ -205,20 +418,110 @@ export class DockerLauncher {
     let identity: string | undefined;
     let clean = false;
     let uncertain = false;
-    const confirmRemoval = async (id: string) => {
-      await this.#daemon();
-      successful(await this.docker(['container', 'rm', '--force', id]));
-      return successful(await this.docker(['container', 'ls', '-aq', '--no-trunc', '--filter', `id=${id}`])) === '';
+    let agentAbsenceProven = false;
+    let sourceClosed = false;
+    let delivery: CredentialInventoryRecord | undefined;
+    const volumeName = `v2-login-${turn.nonce}`;
+    const holderName = `v2-login-holder-${turn.nonce}`;
+    const helperName = `v2-login-helper-${turn.nonce}`;
+    const update = (change: Partial<CredentialInventoryRecord>) => {
+      if (!delivery) throw new Error('credential_inventory_missing');
+      delivery = this.inventory.write({ ...delivery, ...change, updatedAt: new Date().toISOString() });
     };
+    const closeSource = async () => {
+      if (sourceClosed) return;
+      sourceClosed = true;
+      await login.handle.close().catch(() => {});
+    };
+    const provision = async (token: EffectFenceToken, signal: AbortSignal) => {
+      delivery = this.inventory.write({ version: 1, slotNonce: turn.nonce, attemptId: token.attemptId,
+        leaseId: token.leaseId, leaseEpoch: token.leaseEpoch, tenant: turn.tenant, request: turn.request,
+        daemonId: this.config.daemonId, provider, source: login.source, sourceBytes: login.auth.size, imageId: image,
+        volumeName, holderName, helperName, holderId: null, helperId: null, agentId: null, phase: 'intent',
+        dispatched: { volume: false, holder: false, helper: false, agent: false },
+        verifiedRemoval: { agent: false, helper: false, holder: false, volume: false }, updatedAt: new Date().toISOString() }, true);
+      if (await this.#volume(volumeName)) throw failed('credential_volume_exists', undefined, 'identity_unverified');
+      const labels = ['--label', `gogo.v2.turn=${turn.nonce}`, '--label', `gogo.v2.attempt=${token.attemptId}`];
+      update({ phase: 'volume_create_dispatched', dispatched: { ...delivery.dispatched, volume: true } });
+      const created = await this.docker(['volume', 'create', '--driver', 'local', '--opt', 'type=tmpfs', '--opt', 'device=tmpfs',
+        '--opt', `o=${CREDENTIAL_VOLUME_OPTIONS}`, ...labels, volumeName], { signal });
+      if (successful(created) !== volumeName) throw failed('credential_volume_create_failed', created);
+      const volume = await this.#volume(volumeName);
+      if (!volume || volume.Name !== volumeName || volume.Driver !== 'local'
+          || volume.Labels?.['gogo.v2.turn'] !== turn.nonce || volume.Labels?.['gogo.v2.attempt'] !== token.attemptId
+          || volume.Options?.type !== 'tmpfs' || volume.Options.device !== 'tmpfs' || volume.Options.o !== CREDENTIAL_VOLUME_OPTIONS) {
+        throw failed('credential_volume_unverified', undefined, 'identity_unverified');
+      }
+      update({ phase: 'volume_created' });
+      const runtime = ['node', '--disable-warning=ExperimentalWarning', '--experimental-strip-types', entry];
+      update({ phase: 'holder_create_dispatched', dispatched: { ...delivery.dispatched, holder: true } });
+      const holderResult = await this.docker(['run', '--detach', '--name', holderName, ...labels, ...controls,
+        '--network=none', '--user', `${AGENT_UID}:${AGENT_UID}`,
+        '--mount', `type=volume,src=${volumeName},dst=${CREDENTIAL_DIRECTORY},readonly,volume-nocopy`,
+        '--entrypoint', 'node', image, ...runtime.slice(1), 'credential-hold'], { signal });
+      const holderId = containerId.parse(successful(holderResult));
+      const holder = await this.#inspect(holderId);
+      if (holder.Image !== image || holder.Name !== '/' + holderName || !holder.State.Running
+          || holder.Config.Labels?.['gogo.v2.turn'] !== turn.nonce || holder.Config.Labels?.['gogo.v2.attempt'] !== token.attemptId
+          || holder.Config.User !== `${AGENT_UID}:${AGENT_UID}`
+          || JSON.stringify(holder.Config.Cmd) !== JSON.stringify([...runtime.slice(1), 'credential-hold'])
+          || holder.Mounts.length !== 1 || !holder.Mounts.some(mount => mount.Type === 'volume'
+            && mount.Name === volumeName && mount.Destination === CREDENTIAL_DIRECTORY && !mount.RW)
+          || !holder.HostConfig.ReadonlyRootfs || holder.HostConfig.NetworkMode !== 'none'
+          || JSON.stringify(holder.HostConfig.CapDrop) !== JSON.stringify(['ALL']) || holder.HostConfig.CapAdd?.length
+          || !holder.HostConfig.SecurityOpt?.some(option => option.startsWith('no-new-privileges'))) {
+        throw failed('credential_holder_unverified', undefined, 'identity_unverified');
+      }
+      update({ holderId, phase: 'holder_started' });
+      update({ phase: 'helper_create_dispatched', dispatched: { ...delivery.dispatched, helper: true } });
+      const helperResult = await this.docker(['run', '--interactive', '--name', helperName, ...labels, ...controls,
+        '--network=none', '--user', '0:0', '--cap-add=CHOWN',
+        '--mount', `type=volume,src=${volumeName},dst=${CREDENTIAL_DIRECTORY},volume-nocopy`,
+        '--entrypoint', 'node', image, ...runtime.slice(1), 'credential-write', login.name],
+      { input: login.handle.createReadStream({ autoClose: false, start: 0 }), signal });
+      await closeSource();
+      if (helperResult.code !== 0 || helperResult.interrupted || helperResult.output !== '') {
+        throw failed('credential_helper_failed', { ...helperResult, stderr: '' });
+      }
+      const helper = await this.#inspect(helperName);
+      const helperChecks = [helper.Image === image, !helper.State.Running, helper.State.ExitCode === 0,
+        helper.Config.Labels?.['gogo.v2.turn'] === turn.nonce, helper.Config.Labels?.['gogo.v2.attempt'] === token.attemptId,
+        helper.Config.User === '0:0', !helper.Config.Env?.some(value => value.includes('CREDENTIAL')),
+        JSON.stringify(helper.Config.Cmd) === JSON.stringify([...runtime.slice(1), 'credential-write', login.name]),
+        helper.Mounts.length === 1, helper.Mounts.some(mount => mount.Type === 'volume'
+          && mount.Name === volumeName && mount.Destination === CREDENTIAL_DIRECTORY && mount.RW),
+        helper.HostConfig.ReadonlyRootfs, helper.HostConfig.NetworkMode === 'none',
+        JSON.stringify(helper.HostConfig.CapDrop) === JSON.stringify(['ALL']),
+        JSON.stringify(helper.HostConfig.CapAdd) === JSON.stringify(['CHOWN']),
+        helper.HostConfig.SecurityOpt?.some(option => option.startsWith('no-new-privileges'))];
+      if (helperChecks.some(check => !check)) throw failed('credential_helper_unverified', undefined, 'identity_unverified');
+      update({ helperId: helper.Id, phase: 'credential_written' });
+      if (!await this.#removeContainer(helper.Id, helperName)) throw failed('credential_helper_removal_unverified');
+      update({ phase: 'helper_removed', verifiedRemoval: { ...delivery.verifiedRemoval, helper: true } });
+      const probe = await this.docker(['run', '--rm', ...controls, '--network=none', '--user', `${AGENT_UID}:${AGENT_UID}`,
+        '--mount', `type=volume,src=${volumeName},dst=${CREDENTIAL_DIRECTORY},readonly,volume-nocopy`,
+        '--entrypoint', 'node', image, ...runtime.slice(1), 'credential-probe', login.name], { signal });
+      if (probe.code !== 0 || probe.interrupted) throw failed('credential_probe_failed', { ...probe, stderr: '' });
+      const observed = credentialProbe.safeParse(JSON.parse(probe.output));
+      if (!observed.success) throw failed('credential_probe_failed', undefined, 'identity_unverified');
+      if (observed.data.size !== login.auth.size) throw failed('credential_size_mismatch', undefined, 'identity_unverified');
+    };
+    const confirmRemoval = async (id: string) => this.#removeContainer(id, name);
     return {
-      start: (token, signal) => {
+      start: async (token, signal) => {
         if (invoked) throw new Error('agent_already_started');
         signal.throwIfAborted();
         invoked = true;
+        started = true;
+        try { await provision(token, signal); }
+        catch (error) { await closeSource(); throw error; }
         const args = [...argv.slice(0, 6), '--label', `gogo.v2.attempt=${token.attemptId}`, ...argv.slice(6)];
+        const volumeMount = ['--mount', `type=volume,src=${volumeName},dst=${CREDENTIAL_DIRECTORY},readonly,volume-nocopy`];
+        args.splice(args.indexOf(image), 0, ...volumeMount);
         const run = () => {
           signal.throwIfAborted();
-          started = true;
+          agentAbsenceProven = false;
+          update({ phase: 'agent_start_dispatched', dispatched: { ...delivery!.dispatched, agent: true } });
           return this.docker(args, { input: prompt, signal, timeout: LAUNCH_MS });
         };
         const client = run();
@@ -226,16 +529,16 @@ export class DockerLauncher {
           let result = await client;
           // Only a daemon create rejection plus an empty lookup can rule out a late create.
           if (mountRejected(result) && await this.#noTurnContainer(name, signal)) {
+            agentAbsenceProven = true;
             try {
               await delay(BIND_RETRY_MS, undefined, { signal });
               signal.throwIfAborted();
             } catch (error) {
-              started = false;
               throw error;
             }
             result = await run();
             if (mountRejected(result) && await this.#noTurnContainer(name, signal)) {
-              started = false;
+              agentAbsenceProven = true;
               throw new PreStartLauncherError('docker_mount_rejected', launchFailure(result.code, result.stderr, 'cli_error'));
             }
           }
@@ -249,16 +552,24 @@ export class DockerLauncher {
               || observed.Config.Labels?.['gogo.v2.turn'] !== turn.nonce
               || observed.Config.Labels?.['gogo.v2.attempt'] !== token.attemptId
               || JSON.stringify(observed.Config.Cmd) !== JSON.stringify(command)
+              || observed.Config.User !== `${AGENT_UID}:${AGENT_UID}`
+              || !agentMountsVerified(observed)
+              || !observed.HostConfig.ReadonlyRootfs || observed.HostConfig.NetworkMode !== 'none'
+              || JSON.stringify(observed.HostConfig.CapDrop) !== JSON.stringify(['ALL']) || observed.HostConfig.CapAdd?.length
+              || !observed.HostConfig.SecurityOpt?.some(option => option.startsWith('no-new-privileges'))
               || observed.State.Running || observed.State.ExitCode !== result.code) {
+            uncertain = true;
             throw failed('unverified_container_identity', result, 'identity_unverified');
           }
           identity = observed.Id;
+          update({ agentId: identity, phase: 'agent_started' });
           clean = await confirmRemoval(identity);
           if (observed.State.OOMKilled || result.code >= 124) {
             uncertain = true;
             throw failed('agent_watchdog_or_removal', result);
           }
           if (!clean) throw failed('agent_watchdog_or_removal', result);
+          update({ phase: 'agent_removed', verifiedRemoval: { ...delivery!.verifiedRemoval, agent: true } });
           return { code: result.code, output: result.output, model: CLI_ROUTES[role].model, stderr: result.stderr ?? '',
             ...(observed.Config.Labels?.[PRE_TURN_AUTH_LABEL] === 'v1' && result.code === PRE_TURN_AUTH_EXIT
               && result.output === '' && { preTurnRefusal: 'auth' as const }) };
@@ -266,14 +577,59 @@ export class DockerLauncher {
       },
       didStart: () => started,
       cleanup: async () => {
+        await closeSource();
         if (!started) return true;
-        if (uncertain) return false;
-        if (clean) return true;
-        // On lost transport the daemon may finish a delayed create after an empty lookup.
-        // Only an exact verified identity from the completed attach can release this turn.
-        if (!identity) return false;
-        try { return await confirmRemoval(identity); }
-        catch { return false; }
+        const quarantine = () => {
+          if (delivery && delivery.phase !== 'released' && delivery.phase !== 'quarantined') update({ phase: 'quarantined' });
+          return false;
+        };
+        if (!delivery) return false;
+        if (uncertain && !identity) {
+          const found = await this.#findContainer(name);
+          if (!found) return quarantine();
+          const observed = await this.#inspect(found).catch(() => null);
+          if (!observed || observed.Name !== '/' + name || observed.Image !== image
+              || observed.Config.Labels?.['gogo.v2.turn'] !== turn.nonce
+              || observed.Config.Labels?.['gogo.v2.attempt'] !== delivery.attemptId
+              || JSON.stringify(observed.Config.Cmd) !== JSON.stringify(command)
+              || observed.Config.User !== `${AGENT_UID}:${AGENT_UID}`
+              || !agentMountsVerified(observed)
+              || !observed.HostConfig.ReadonlyRootfs || observed.HostConfig.NetworkMode !== 'none'
+              || JSON.stringify(observed.HostConfig.CapDrop) !== JSON.stringify(['ALL'])
+              || observed.HostConfig.CapAdd?.length
+              || !observed.HostConfig.SecurityOpt?.some(option => option.startsWith('no-new-privileges'))) return quarantine();
+          identity = observed.Id;
+          update({ agentId: identity, phase: 'agent_started' });
+        }
+        if (!clean && identity) clean = await confirmRemoval(identity);
+        if (!clean && identity) return quarantine();
+        if (uncertain && !identity) return false;
+        if (identity && !delivery.verifiedRemoval.agent) {
+          update({ phase: 'agent_removed', verifiedRemoval: { ...delivery.verifiedRemoval, agent: true } });
+        } else if (!identity && !delivery.verifiedRemoval.agent && (!delivery.dispatched.agent || agentAbsenceProven)) {
+          update({ verifiedRemoval: { ...delivery.verifiedRemoval, agent: true } });
+        } else if (!identity && !delivery.verifiedRemoval.agent) {
+          return quarantine();
+        }
+        if (!delivery.verifiedRemoval.helper) return quarantine();
+        if (delivery.holderId) {
+          if (!await this.#removeContainer(delivery.holderId, holderName)) return quarantine();
+          update({ phase: 'holder_removed', verifiedRemoval: { ...delivery.verifiedRemoval, holder: true } });
+        }
+        const currentVolume = await this.#volume(volumeName);
+        if (currentVolume && (currentVolume.Driver !== 'local'
+            || currentVolume.Labels?.['gogo.v2.turn'] !== turn.nonce
+            || currentVolume.Labels?.['gogo.v2.attempt'] !== delivery.attemptId
+            || currentVolume.Options?.type !== 'tmpfs' || currentVolume.Options.device !== 'tmpfs'
+            || currentVolume.Options.o !== CREDENTIAL_VOLUME_OPTIONS)) return quarantine();
+        if (currentVolume) {
+          const removed = await this.docker(['volume', 'rm', volumeName]);
+          if (removed.code !== 0 || removed.interrupted || removed.timedOut) return quarantine();
+        }
+        if (await this.#volume(volumeName)) return quarantine();
+        update({ phase: 'volume_removed', verifiedRemoval: { ...delivery.verifiedRemoval, volume: true } });
+        update({ phase: 'released' });
+        return true;
       },
     };
   }

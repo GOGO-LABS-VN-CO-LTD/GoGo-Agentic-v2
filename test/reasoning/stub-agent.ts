@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { text } from 'node:stream/consumers';
 import { createConnection } from 'node:net';
 import { bridge, BRIDGE_PORT } from '../../src/launcher/egress.ts';
+import { PROVIDER_AUTH_MOUNT } from '../../src/launcher/claude-token.ts';
 
 if (process.argv.includes('--hold')) {
   process.on('SIGTERM', () => {});
@@ -19,7 +20,7 @@ if (process.argv.includes('--hold')) {
   const tenant = first && typeof first === 'object' && 'text' in first && typeof first.text === 'string' ? first.text : input;
   assert.equal(await readFile('/repo/proof.txt', 'utf8'), tenant);
   if (tenant === 'product-b') await assert.rejects(readFile('/repo/gogo-only.txt'));
-  assert.equal(await readFile('/provider-auth', 'utf8'), '{"fixture":true}');
+  assert.equal(await readFile(PROVIDER_AUTH_MOUNT, 'utf8'), '{"fixture":true}');
   await assert.rejects(writeFile('/repo/change', 'must fail'));
   await assert.rejects(readFile('/var/run/docker.sock'));
   const output = '/scratch/session-state';

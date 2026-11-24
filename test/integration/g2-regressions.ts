@@ -36,21 +36,72 @@ function latch() {
 
 const image = 'sha256:' + 'a'.repeat(64);
 const dockerId = 'b'.repeat(64);
+const holderId = 'c'.repeat(64);
+const helperId = 'd'.repeat(64);
 const prompt = z.object({ evidence: z.array(z.object({ ref: z.unknown(), text: z.string() })).min(1) });
 
 export function launcherFixture(home: string, start: (input: string) => Promise<number>, { omitReceipt = false, critique = false } = {}) {
   const provider = critique ? 'claude' : 'codex';
   const sidecar = 'fixture-egress-' + provider;
   const launched: string[] = [];
-  const runs = new Map<string, { code: number; command: readonly string[]; labels: Record<string, string> }>();
+  const runs = new Map<string, { code: number; command: readonly string[]; labels: Record<string, string>;
+    volume: string; tree: string }>();
+  const volumes = new Map<string, { labels: Record<string, string>; size: number }>();
+  let holderName = '';
+  let holderVolume = '';
+  let helperVolume = '';
+  const labelsOf = (args: readonly string[]) => Object.fromEntries(args.flatMap((value, index) => {
+    if (value !== '--label') return [];
+    const [key, label] = args[index + 1]!.split('=');
+    return key && label ? [[key, label]] : [];
+  }));
   const docker: DockerClient = async (args, options) => {
     let output = '';
     let exit = 0;
     if (args[0] === 'info') output = 'fixture-daemon';
     if (args[0] === 'image') output = image;
+    if (args[0] === 'volume' && args[1] === 'inspect') {
+      const volume = volumes.get(args[2]!);
+      if (!volume) return { code: 1, output: '', interrupted: false };
+      output = JSON.stringify([{ Name: args[2], Driver: 'local', Labels: volume.labels,
+        Options: { type: 'tmpfs', device: 'tmpfs', o: 'nosuid,nodev,noexec,size=1048576' } }]);
+    }
+    if (args[0] === 'volume' && args[1] === 'ls') output = [...volumes.keys()].join('\n');
+    if (args[0] === 'volume' && args[1] === 'create') {
+      const name = args.at(-1)!;
+      volumes.set(name, { labels: labelsOf(args), size: 0 });
+      output = name;
+    }
+    if (args[0] === 'volume' && args[1] === 'rm') volumes.delete(args[2]!);
+    if (args[0] === 'run' && args.includes('credential-hold')) {
+      holderName = args[args.indexOf('--name') + 1]!;
+      holderVolume = /src=([^,]+)/.exec(args.find(value => value.includes('dst=/run/turn-login')) ?? '')?.[1]
+        ?? assert.fail('holder volume missing');
+      output = holderId;
+    }
+    if (args[0] === 'run' && args.includes('credential-write')) {
+      helperVolume = /src=([^,]+)/.exec(args.find(value => value.includes('dst=/run/turn-login')) ?? '')?.[1]
+        ?? assert.fail('helper volume missing');
+      const input = options?.input;
+      assert.ok(input && typeof input !== 'string');
+      let size = 0;
+      for await (const value of input as AsyncIterable<unknown>) {
+        if (!Buffer.isBuffer(value)) return assert.fail('helper input must be bytes');
+        size += value.length;
+      }
+      volumes.get(helperVolume)!.size = size;
+    }
+    if (args[0] === 'run' && args.includes('credential-probe')) {
+      const volume = /src=([^,]+)/.exec(args.find(value => value.includes('dst=/run/turn-login')) ?? '')?.[1]
+        ?? assert.fail('probe volume missing');
+      output = JSON.stringify({ uid: 10001, gid: 10001, mode: 0o600, size: volumes.get(volume)?.size ?? 0 });
+    }
     if (args[0] === 'run' && !args.includes('--entrypoint')) {
       const name = args[args.indexOf('--name') + 1] ?? assert.fail('container name missing');
-      const input = prompt.parse(JSON.parse(options?.input ?? ''));
+      const inputText = options?.input;
+      assert.equal(typeof inputText, 'string');
+      if (typeof inputText !== 'string') return assert.fail('prompt missing');
+      const input = prompt.parse(JSON.parse(inputText));
       const item = input.evidence[0]!;
       launched.push(item.text);
       const labels: Record<string, string> = {};
@@ -61,15 +112,19 @@ export function launcherFixture(home: string, start: (input: string) => Promise<
         labels[key] = label;
       }
       assert.ok(labels['gogo.v2.attempt']);
+      const volume = /src=([^,]+)/.exec(args.find(value => value.includes('dst=/run/turn-login')) ?? '')?.[1]
+        ?? assert.fail('agent volume missing');
+      const tree = /src=([^,]+)/.exec(args.find(value => value.includes('dst=/repo')) ?? '')?.[1]
+        ?? assert.fail('agent tree missing');
       exit = await start(item.text);
-      runs.set(name, { code: exit, command: args.slice(args.indexOf(image) + 1), labels });
+      runs.set(name, { code: exit, command: args.slice(args.indexOf(image) + 1), labels, volume, tree });
       output = exit ? '' : codexReply({
         kind: 'proposal', citations: [item.ref], summary: 'Stub proposal', claims: [
           { kind: 'verified_fact', statement: item.text, citation: item.ref, quote: item.text },
         ],
       });
       if (critique && !exit) {
-        const review = z.object({ review: z.array(z.object({ discipline: z.string() })) }).parse(JSON.parse(options?.input ?? ''));
+        const review = z.object({ review: z.array(z.object({ discipline: z.string() })) }).parse(JSON.parse(inputText));
         output = JSON.stringify({ type: 'result', result: JSON.stringify({ reviews: review.review.map(({ discipline }) => ({
           discipline, citations: [item.ref], objections: [], verdict: 'clear',
         })) }), is_error: false, session_id: labels['gogo.v2.attempt'], modelUsage: { [ROUTES.challenger.model]: {} },
@@ -80,16 +135,36 @@ export function launcherFixture(home: string, start: (input: string) => Promise<
     if (args[0] === 'container' && args[1] === 'inspect') {
       const name = args[2]!;
       const proxy = name === sidecar;
+      const holder = name === holderId;
+      const helper = name.startsWith('v2-login-helper-');
       const run = runs.get(name);
-      output = JSON.stringify([{ Id: dockerId, Image: image, Name: '/' + name,
-        Config: { Cmd: proxy ? ['proxy',provider] : run?.command, Labels: proxy ? { 'gogo.v2.egress': provider } : { ...run?.labels, [PRE_TURN_AUTH_LABEL]: 'v1' } },
-        Mounts: proxy ? [{ Type: 'volume', Destination: '/run/egress', Name: name, RW: true }] : [],
-        State: { Running: proxy, ExitCode: run?.code ?? 0, OOMKilled: false } }]);
+      const mountedVolume = holder ? holderVolume : helper ? helperVolume : run?.volume;
+      const labels = mountedVolume ? volumes.get(mountedVolume)?.labels : run?.labels;
+      output = JSON.stringify([{ Id: holder ? holderId : helper ? helperId : dockerId, Image: image,
+        Name: '/' + (holder ? holderName : name),
+        Config: { Cmd: proxy ? ['proxy',provider] : holder
+          ? ['--disable-warning=ExperimentalWarning', '--experimental-strip-types', '/opt/agent/container-entry.ts', 'credential-hold']
+          : helper ? ['--disable-warning=ExperimentalWarning', '--experimental-strip-types', '/opt/agent/container-entry.ts',
+            'credential-write', 'provider-auth'] : run?.command,
+          User: helper ? '0:0' : proxy ? undefined : '10001:10001', Env: [],
+          Labels: proxy ? { 'gogo.v2.egress': provider } : { ...labels, ...(!holder && !helper && { [PRE_TURN_AUTH_LABEL]: 'v1' }) } },
+        Mounts: proxy ? [{ Type: 'volume', Source: '/volumes/egress', Destination: '/run/egress', Name: name, RW: true }]
+          : holder || helper ? [{ Type: 'volume', Source: '/volumes/login', Destination: '/run/turn-login', Name: mountedVolume, RW: helper }]
+          : [{ Type: 'bind', Source: run?.tree, Destination: '/repo', RW: false },
+            { Type: 'volume', Source: '/volumes/egress', Destination: '/run/egress', Name: sidecar, RW: false },
+            { Type: 'volume', Source: '/volumes/login', Destination: '/run/turn-login', Name: mountedVolume, RW: false }],
+        State: { Running: proxy || holder, ExitCode: run?.code ?? 0, OOMKilled: false },
+        HostConfig: { ReadonlyRootfs: true, NetworkMode: proxy ? 'bridge' : 'none', CapDrop: ['ALL'],
+          CapAdd: helper ? ['CHOWN'] : null, SecurityOpt: ['no-new-privileges'],
+          ...(!proxy && !holder && !helper && { Tmpfs: { '/scratch': 'rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=256m',
+            '/tmp': 'rw,nosuid,nodev,noexec,size=16m' } }) } }]);
     }
+    if (args[0] === 'container' && args[1] === 'ls') output = '';
     return { code: exit, output, stderr: exit ? '401 Unauthorized' : '', interrupted: false };
   };
   return { launched, launcher: new DockerLauncher(docker, {
     image, egressImage: image, operatorHome: home, daemonId: 'fixture-daemon', egressPrefix: 'fixture-egress',
+    credentialState: join(home, 'credential-state'),
   }) };
 }
 

@@ -148,7 +148,8 @@ void test('an oversized slot-2 critique prompt returns context_prompt_too_large 
   const slots = new ProviderSlots(':memory:');
   t.after(() => slots.close());
   const image = `sha256:${hash}`;
-  const launcher = new DockerLauncher(fail, { image, egressImage: image, operatorHome: root, daemonId: 'fixture', egressPrefix: 'fixture' });
+  const launcher = new DockerLauncher(fail, { image, egressImage: image, operatorHome: root, daemonId: 'fixture',
+    egressPrefix: 'fixture', credentialState: join(root, 'credential-state') });
   const prepare = t.mock.method(launcher, 'prepare', fail);
   const reasoning = await createReasoningActivity({
       effectPolicy: { grant: fail, gate: { authorizeIn: fail, checkIn: fail, withAuthorizedIn: fail, requireAuthorizedOperation: fail } },

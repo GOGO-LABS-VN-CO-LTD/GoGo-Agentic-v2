@@ -35,7 +35,7 @@ const identityProbe = [
   "const fs = require('node:fs'); const read = p => { try { return fs.readFileSync(p, 'utf8').trim(); } catch (e) { return e.code; } };",
   "const can = (p, m) => { try { fs.accessSync(p, m); return true; } catch (e) { return e.code; } };",
   "const out = { euid: process.geteuid(), egid: process.getegid(), uid_map: read('/proc/self/uid_map'), gid_map: read('/proc/self/gid_map') };",
-  "for (const p of ['/provider-auth', '/repo', '/repo/proof.txt', '/scratch', '/run/egress']) { try { const s = fs.statSync(p);",
+  "for (const p of ['/run/turn-login/provider-auth', '/repo', '/repo/proof.txt', '/scratch', '/run/egress']) { try { const s = fs.statSync(p);",
   "  out[p] = { owner: s.uid + ':' + s.gid, mode: (s.mode & 0o7777).toString(8), read: can(p, fs.constants.R_OK), write: can(p, fs.constants.W_OK) };",
   "} catch (e) { out[p] = e.code; } }",
   'console.log(JSON.stringify(out));',
@@ -97,19 +97,21 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
   await mkdir(otherTree);
   await writeFile(join(otherTree, 'proof.txt'), 'product-b');
   const daemonId = await run(['info', '--format', '{{.ID}}']);
-  const conf = { image, egressImage, operatorHome: host, daemonId, egressPrefix: prefix };
+  const conf = { image, egressImage, operatorHome: host, daemonId, egressPrefix: prefix,
+    credentialState: join(host, 'credential-state') };
   const launcher = new DockerLauncher(docker, conf);
   // GOGO-82 diagnostic for a failed agent turn (guest daemon is rootless, CI is rootful). It names identities,
-  // id maps and owner:group/mode only, never file contents, and the credential is the fixture above. The container
-  // view reuses the launcher's user (from stat of the auth file), mounts and scratch tmpfs on the same stub image.
-  const launchContext = async (agentTree: string) => {
+  // id maps and owner:group/mode only, never file contents. The diagnostic reuses the delivery volume and runtime
+  // UID from the failed turn; it never falls back to the host bind that caused GOGO-82.
+  const launchContext = async (agentTree: string, loginVolume: string) => {
     try {
       const auth = join(host, '.codex/auth.json');
       const fileStat = await stat(auth);
       const owner = `${fileStat.uid}:${fileStat.gid}`;
-      const view = await docker(['run', '--rm', ...controls, '--memory=512m', '--network=none', '--user', owner,
-        '--tmpfs', `/scratch:rw,nosuid,nodev,noexec,uid=${fileStat.uid},gid=${fileStat.gid},mode=0700,size=1m`,
-        '--mount', `type=bind,src=${agentTree},dst=/repo,readonly`, '--mount', `type=bind,src=${auth},dst=/provider-auth,readonly`,
+      const view = await docker(['run', '--rm', ...controls, '--memory=512m', '--network=none', '--user', '10001:10001',
+        '--tmpfs', '/scratch:rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=1m',
+        '--mount', `type=bind,src=${agentTree},dst=/repo,readonly`,
+        '--mount', `type=volume,src=${loginVolume},dst=/run/turn-login,readonly,volume-nocopy`,
         '--mount', `type=volume,src=${sidecar},dst=/run/egress,readonly,volume-nocopy`,
         '--entrypoint', 'node', image, '-e', identityProbe], { timeout: 30_000 });
       const security = await docker(['info', '--format', '{{json .SecurityOptions}}'], { timeout: 30_000 });
@@ -122,8 +124,8 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
     }
   };
   // Error fields only (agent-diagnostics.ts): raw agent stderr can echo credential contents and never reaches TAP.
-  const agentFailure = async (result: { code: number; stderr: string }, agentTree: string) =>
-    `agent: ${JSON.stringify(agentErrorFields(result.code, result.stderr))}\ncontext: ${await launchContext(agentTree)}`;
+  const agentFailure = async (result: { code: number; stderr: string }, agentTree: string, loginVolume: string) =>
+    `agent: ${JSON.stringify(agentErrorFields(result.code, result.stderr))}\ncontext: ${await launchContext(agentTree, loginVolume)}`;
   await t.test('G2-02 combined Temporal to #43 to Docker launcher with stub credentials', async t => {
     const snapshots = join(host, 'snapshots');
     await mkdir(snapshots);
@@ -268,7 +270,8 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
   active.add('v2-node-' + first.nonce);
   const started = await launch.start(token, t.signal);
   // Name the agent's own failure (exit code, error fields, identity context) instead of only an empty-output diff.
-  assert.equal(started.output, codexSample, started.output === codexSample ? undefined : await agentFailure(started, tree));
+  assert.equal(started.output, codexSample,
+    started.output === codexSample ? undefined : await agentFailure(started, tree, `v2-login-${first.nonce}`));
   assert.equal(await launch.cleanup(), true);
   assert.equal(await run(['ps', '-aq', '--filter', `label=gogo.v2.turn=${first.nonce}`]), '');
   slots.release(first);
@@ -279,7 +282,8 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
   active.add('v2-node-' + second.nonce);
   const isolatedRun = await isolated.start(token, t.signal);
   assert.equal(isolatedRun.output, codexSample,
-    isolatedRun.output === codexSample ? undefined : await agentFailure(isolatedRun, otherTree));
+    isolatedRun.output === codexSample ? undefined : await agentFailure(isolatedRun, otherTree, `v2-login-${second.nonce}`));
+  assert.equal(await isolated.cleanup(), true);
   slots.release(second);
 
   const third = slots.claim('codex', a, 'gogo-2', randomUUID());
@@ -305,13 +309,8 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
     assert.equal(await run(['inspect', '--format', '{{.State.Running}}', name]), 'true');
   } finally { cancel.abort(); }
   await rejection;
-  assert.equal(await stalled.cleanup(), false);
-  slots.quarantine(third);
-  assert.equal(slots.claim('codex', b, 'b-2', randomUUID()), null);
-  const id = await run(['inspect', '--format', '{{.Id}}', name]);
-  assert.match(id, /^[a-f0-9]{64}$/);
-  await run(['container', 'rm', '--force', id]);
-  assert.equal(await run(['ps', '-aq', '--no-trunc', '--filter', `id=${id}`]), '');
+  assert.equal(await stalled.cleanup(), true, 'abort must reconcile agent, holder and credential volume');
+  assert.equal(launcher.inventory.read(third.nonce)?.phase, 'released');
   slots.release(third);
   assert.ok(slots.claim('codex', b, 'b-2', randomUUID()));
 });

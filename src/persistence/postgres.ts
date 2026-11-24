@@ -289,12 +289,49 @@ const migrationsThroughS2 = ['0001_identity.sql', '0002_brain.sql', '0003_contro
   '0024_critique_attest.sql', '0025_critique_attest_binding.sql', '0026_policy.sql'] as const;
 const migrationsThroughS3 = [...migrationsThroughS2, '0028_policy_facts.sql'] as const;
 export const migrations = [...migrationsThroughS3, '0029_command_policy.sql', '0030_notice_openrouter.sql',
-  '0031_brain_turn_records.sql', '0032_brain_snapshots.sql', '0033_brain_provider_bindings.sql'] as const;
+  '0031_brain_turn_records.sql', '0032_brain_snapshots.sql', '0033_brain_provider_bindings.sql',
+  '0034_brain_registry_recovery.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
+export const recovery033Migrations = migrations;
+const recovery033Manifest: ReadonlyMap<string, string> = new Map([
+  ['0001_identity.sql', 'dc7e3bab2aff931fe0b551054d567230e1eec83fe88a50026559d75b9fbcb9b0'],
+  ['0002_brain.sql', '2a96f2a1ca7b4ecc1e822460801891d1bf7512a702ae0595aa4324475d0f3a40'],
+  ['0003_control.sql', '4b3d14f20bdb22e17a7d2923e9e525ce354dcebbc77422b9ee67f1917486de17'],
+  ['0005_effect_fences.sql', 'fc5c0931d97079870c56d5fdc905748632ef32db66d8ba60ef82fb10eb21d240'],
+  ['0006_effect_start.sql', 'a6f477cfd6a147ca821d337a0dadf54709123027cb28d8de285cff20c11ccddb'],
+  ['0007_workflow.sql', '0244644598c2d5b85e7a3610bddee0b491947c52a313ebf7290a6be2bbbb039d'],
+  ['0008_reasoning.sql', '9fe167388057c683bad269e0b5bb0e4e84630c89a404c4703f808feb85960e1b'],
+  ['0009_context.sql', '8ac1caacd5d98b2ef30f62bb86b203d8894591905b876986a06b66721e3036c5'],
+  ['0010_reasoning_fences.sql', '0b6aedecab4d15796be15106be7dda09c2e7b26d0b93e35c5b5cc7dfe44f14f6'],
+  ['0011_reasoning_recovery.sql', '46cf638186ff6677b5f029459f18ada96117dfeeb8615645c9dc543e0180bcfc'],
+  ['0012_launcher_failure.sql', 'dc2ee5dab7ebc5591e03b289f71ff8b850ecc510156196eded78d58315fbdbf0'],
+  ['0013_workflow_retry.sql', '416f1295851c10aafa3d957e3c91cac1275ecab70f5c006cb295dc7c4f78414d'],
+  ['0014_exhausted_reasoning_claim.sql', 'c4a2f3b6a068cfcbc09b8a1fda259f1fbbb20743ccf6ce5b6cf28847a6e2cf4a'],
+  ['0015_goal_recovery.sql', 'b261390cd220f7cd69557a9969975ef898bafe54ecc22c06c6e09a26d2f40dd5'],
+  ['0016_candidate_bytes.sql', 'f7529a5f0e152542036159a60d2b02476dd98e1a4b21690ce323cca7c5199677'],
+  ['0017_plan_critique.sql', '57ad20f8ba81b40fd924fb4bbbcd547c858fbc01f60f0d865caa988d6550eb29'],
+  ['0018_planning_benchmark.sql', 'c4794f8538bc041e5254a80fe4ce141cd9972fa8a9f8d51f1c407d2906715bb4'],
+  ['0019_owner_review.sql', '0b2b46964ede5b769cbca1aac33c38430e25105d48b3c9152864395502d62d6b'],
+  ['0020_replan.sql', '80d717b7e1813de7da60fa3fc5dd2fe232a7ba339f968503a355326dad85adba'],
+  ['0021_owner_review_repair.sql', '08c2e8074ba10613b5ff67a93dcccf22b0ccd603aeadc750a87aa853263c0563'],
+  ['0022_critique_authority.sql', '278c6a8c33177e27995c956d5804b6cb24e6af89133312758cc8c9cab55f1b91'],
+  ['0023_verified_reviews.sql', 'd56a24c3e2df6c1fcb870dabdc518abd2892798de80feef7862f31db5a2f5fa2'],
+  ['0024_critique_attest.sql', '3e33d504ad95fafc8b0a010f2653ba9c52ef1cfc2d91cdc283957c0e831b85f8'],
+  ['0025_critique_attest_binding.sql', '24509ef0e8e9e47aa15e564f1826235c4b3d6ba3f2142f46895e7c91001372d2'],
+  ['0026_policy.sql', 'f4990f8556fe3cc591d2b142050494367f790c9968e4897c4c8812a577da2004'],
+  ['0028_policy_facts.sql', '932079f57623ebc91ce097f8bfa75f2912091d69e5573b91a0de8b66c5223b95'],
+  ['0029_command_policy.sql', 'd2d34e9abf43246e90b346884552007369c095e99c709db4c7a3e1c1ac815dbe'],
+  ['0030_notice_openrouter.sql', '731eda1345603f64131f5a76d810775dd0a8be50366771acab22127241d7c80f'],
+  ['0031_brain_turn_records.sql', 'a9def928f1fbb3f7f89988b5b95daa4dd1141e7417a0f87a9eb642772f1537e2'],
+  ['0032_brain_snapshots.sql', 'ddbd982357fff957572e1500fdf3ded38725953ea398f7e8cc505fa9d983e422'],
+  ['0033_brain_provider_bindings.sql', '518ec3e762a9db00b59cb7a88b8ca3f8721dcf6279307b6f0319daa32d6d8277'],
+  ['0034_brain_registry_recovery.sql', '1db6ebf690c3a80fd4ba5a67d9e64b5fab318d0d6f2089b6756f23bcd0498cb1'],
+]);
 
-export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys, release?: 'recovery/014'): Promise<void> {
+export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys,
+  release?: 'recovery/014' | 'recovery/033'): Promise<void> {
   // SQL files are a deployment artifact next to src or two directories above the emitted module.
   const directory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';
   const registered = release === 'recovery/014' ? [...migrationsThroughS3, recoveryScript] as const : migrations;
@@ -320,6 +357,22 @@ export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMig
         && history.rows.every((row, i) => row.name === candidate[i]));
       if (!manifest) return deny('recovery_014_unapproved_prefix');
       names = manifest;
+    } else if (release === 'recovery/033') {
+      if (history.rows.length !== migrations.length - 1 && history.rows.length !== migrations.length) {
+        return deny('recovery_033_unapproved_prefix');
+      }
+      if (recovery033Manifest.size !== migrations.length || migrations.some((name, index) => {
+        const pinned = recovery033Manifest.get(name);
+        const packaged = scripts.get(name)?.digest;
+        const previous = history.rows[index];
+        return !pinned || packaged !== pinned || (previous !== undefined
+          && (previous.ordinal !== index + 1 || previous.name !== name || previous.digest !== pinned));
+      })) return deny('recovery_033_manifest_mismatch');
+      names = recovery033Migrations;
+      // A fully migrated restored DB must be fenced before any denial replay or runtime observation.
+      if (history.rows.length === migrations.length) {
+        await sql.query('UPDATE v2.recovery_gate SET is_open=false WHERE singleton');
+      }
     }
     if (history.rows.length > names.length) return deny('unknown_migration_history');
     for (const [index, name] of names.entries()) {

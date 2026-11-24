@@ -54,6 +54,7 @@ import { s5PolicyCases } from './s5-policy.ts';
 import { brainSnapshotCases } from './brain-snapshots.ts';
 import { s6a1BrainCases } from './s6a1-brain.ts';
 import { brainProviderRegistryCases } from './brain-provider-registry.ts';
+import { brainRegistryRecoveryCases } from './brain-registry-recovery.ts';
 import { Effects, reconcileTaskResource } from '../../src/persistence/effects.ts';
 import { critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
 import { critiqueEntryKey, critiqueEvidenceReader, PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
@@ -1166,6 +1167,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await inspect(host, sql => sql.query('DROP DATABASE v2_s6a1_brain'));
     }
   });
+
+  // A-06 runs on its own databases and denial journals: snapshot copies must not move the main suite's journal head.
+  await t.test('A-06 Brain registry revoke survives restore', suite => brainRegistryRecoveryCases(suite,
+    { host, pool, close, seed, owner: contexts.gogo, companyOwner: contexts.company, peer: contexts.admission }));
 
   await t.test('F-04 SQL approval grants are bound to the full Goal, plan and task path', async () => {
     const taskId = plan.tasks[0]!.path.taskId;

@@ -14,8 +14,8 @@ import type {
 } from '../contracts/policy.ts';
 import { deny, id, ProductSchema, ScopeSchema, SubjectSchema } from '../contracts/scope.ts';
 import type { Product, Scope } from '../contracts/scope.ts';
-import { Recovery } from './journal.ts';
-import type { Denial, DenialJournal } from './journal.ts';
+import { Recovery, registryDenial, RegistryDenialInputSchema } from './journal.ts';
+import type { Denial, DenialJournal, RegistryDenial, RegistryDenialInput } from './journal.ts';
 import { postgresPool, requireTransaction, rollbackWith, scopeKey, tenantBinding, transaction, withConnection } from './postgres.ts';
 import type { ConnectionPool, DeploymentPolicy, JournalHead, Sql } from './postgres.ts';
 import { PrincipalBroker, receipt } from './principal-broker.ts';
@@ -366,6 +366,55 @@ export class PolicyAdmin {
   }
 }
 
+export type RegistryRecoveryRequest = Omit<RegistryDenialInput, 'requester'>;
+
+/**
+ * Registry revocations use the same durable pending -> journal -> projection protocol as grant revocation.
+ * The recovery transaction binds the requester before the narrow SQL authorizer verifies the entry role,
+ * target tuple and CAS and records a receipt linked to the exact denial body.
+ */
+export class RegistryRecovery {
+  constructor(private readonly principals: BoundPrincipals, private readonly recovery: Recovery) {}
+
+  async apply(context: TenantContext, input: RegistryRecoveryRequest): Promise<RegistryDenial> {
+    requireContext(context, context.principal.scope, context.scopeEpoch);
+    const denial = registryDenial(RegistryDenialInputSchema.parse({
+      ...input,
+      requester: context.principal.subject,
+    }));
+    if (denial.callerScopeId !== scopeKey(context.principal.scope)
+        || canonicalDigest(denial.scope) !== canonicalDigest(context.principal.scope)) {
+      return deny('brain_registry_scope_unavailable');
+    }
+    await this.recovery.apply(denial, async (sql, head) => {
+      await this.principals.bind(sql, context, accessControl, head);
+      const fn = denial.kind === 'revoke_brain_route_generation'
+        ? 'v2.authorize_brain_route_recovery' : 'v2.authorize_brain_credential_recovery';
+      try {
+        const result = await sql.query(`SELECT ${fn}($1) AS authorized`, [denial]);
+        if (result.rows[0]?.authorized !== true) return deny('brain_registry_revoke_not_authorized');
+      } catch (error) {
+        if (error instanceof Error && ['brain_registry_scope_unavailable', 'brain_registry_revoke_conflict',
+          'brain_credential_revoke_conflict'].includes(error.message)) {
+          return deny('brain_registry_revoke_not_authorized');
+        }
+        throw error;
+      }
+    });
+    return denial;
+  }
+
+  revokeRoute(context: TenantContext,
+    input: Omit<Extract<RegistryDenialInput, { kind: 'revoke_brain_route_generation' }>, 'requester' | 'kind'>) {
+    return this.apply(context, { ...input, kind: 'revoke_brain_route_generation' });
+  }
+
+  revokeCredential(context: TenantContext,
+    input: Omit<Extract<RegistryDenialInput, { kind: 'revoke_brain_principal_credential' }>, 'requester' | 'kind'>) {
+    return this.apply(context, { ...input, kind: 'revoke_brain_principal_credential' });
+  }
+}
+
 // The runtime owns three dedicated logins. Bootstrap provisioning uses a separate entry point.
 export async function createPolicyPersistence<Credential>(options: {
   connections: { app: string; runtimeAdmin: string; recovery: string };
@@ -391,6 +440,7 @@ export async function createPolicyPersistence<Credential>(options: {
     const recovery = new Recovery(recoveryPool, options.journal);
     return {
       principals, gate: new PolicyGate(principals, options.signal), admin: new PolicyAdmin(principals, runtimeAdmin, recovery, options.signal),
+      registry: new RegistryRecovery(principals, recovery),
       async close() { await Promise.all(pools.map(pool => pool.end())); },
     };
   } catch (error) {

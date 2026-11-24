@@ -20,20 +20,17 @@ export function agentErrorFields(exit: number | null, stderr: string): AgentErro
   };
 }
 
-// Wraps the Docker client of a composed turn. When the agent `run` fails, the context is taken before the result
-// returns to the launcher: the reasoning Activity deletes the turn's snapshot (bound at /repo) right after, so a
-// context taken later, when the Goal is seen paused, would find no /repo to bind.
-export function recordAgentRun(docker: DockerClient, context: (tree: string, volume: string) => Promise<string>) {
+// Wraps the Docker client without creating any diagnostic container. A second container mounting a turn credential
+// would be outside the launcher's inventory and could outlive cleanup.
+export function recordAgentRun(docker: DockerClient) {
   let record: { agent: string; context: string } | undefined;
+  let agentId: string | undefined;
   const client: DockerClient = async (args, options) => {
     const result = await docker(args, options);
-    if (args[0] === 'run' && !args.includes('--entrypoint')) {
-      const repo = args.find(value => value.startsWith('type=bind,') && value.includes(',dst=/repo,'));
-      const tree = /,src=([^,]+),/.exec(repo ?? '')?.[1];
-      const login = args.find(value => value.startsWith('type=volume,') && value.includes(',dst=/run/turn-login,'));
-      const volume = /,src=([^,]+),/.exec(',' + (login ?? ''))?.[1];
+    if (args[0] === 'create' && !args.includes('credential-write') && result.code === 0) agentId = result.output.trim();
+    if (args[0] === 'start' && agentId !== undefined && args.at(-1) === agentId) {
       record = { agent: JSON.stringify(agentErrorFields(result.code, result.stderr ?? '')),
-        context: result.code === 0 ? 'agent exit 0' : tree && volume ? await context(tree, volume) : 'missing agent mount' };
+        context: result.code === 0 ? 'agent exit 0' : 'credential-safe diagnostic: no secondary container' };
     }
     return result;
   };

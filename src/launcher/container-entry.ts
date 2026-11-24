@@ -9,12 +9,34 @@ import { createConnection } from 'node:net';
 
 const [mode, ...args] = process.argv.slice(2);
 const TMPFS_MAGIC = 0x01021994;
+const MAX_CREDENTIAL_BYTES = 1024 * 1024;
 const credentialFile = (name: string | undefined) => {
   if (name !== 'provider-auth' && name !== 'provider-token') throw new Error('invalid_credential_name');
   return `${CREDENTIAL_DIRECTORY}/${name}`;
 };
 const requireTmpfs = () => {
   if (Number(statfsSync(CREDENTIAL_DIRECTORY).type) !== TMPFS_MAGIC) throw new Error('credential_not_tmpfs');
+};
+const verifyCredential = (name: string) => {
+  if (process.geteuid?.() !== 10001 || process.getegid?.() !== 10001) throw new Error('credential_probe_wrong_user');
+  requireTmpfs();
+  const file = credentialFile(name);
+  const descriptor = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const value = fstatSync(descriptor);
+    if (!value.isFile() || value.uid !== 10001 || value.gid !== 10001 || (value.mode & 0o7777) !== 0o600
+        || value.size <= 0 || value.size > MAX_CREDENTIAL_BYTES) throw new Error('unsafe_delivered_credential');
+    try {
+      const writable = openSync(file, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW);
+      closeSync(writable);
+      throw new Error('credential_mount_is_writable');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).message === 'credential_mount_is_writable') throw error;
+    }
+    return value;
+  } finally {
+    closeSync(descriptor);
+  }
 };
 
 if (mode === 'credential-hold') {
@@ -25,34 +47,23 @@ if (mode === 'credential-hold') {
   requireTmpfs();
   const fd = openSync(credentialFile(args[0]), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
   try {
-    for await (const chunk of process.stdin) writeSync(fd, chunk as Buffer);
+    let size = 0;
+    for await (const chunk of process.stdin) {
+      size += (chunk as Buffer).length;
+      if (size > MAX_CREDENTIAL_BYTES) throw new Error('credential_too_large');
+      writeSync(fd, chunk as Buffer);
+    }
     if (!fstatSync(fd).size) throw new Error('empty_credential');
     fchownSync(fd, 10001, 10001);
     fsyncSync(fd);
+    const delivered = fstatSync(fd);
+    if (delivered.uid !== 10001 || delivered.gid !== 10001 || delivered.size !== size) throw new Error('credential_write_mismatch');
   } finally {
     closeSync(fd);
   }
 } else if (mode === 'credential-probe') {
-  if (process.geteuid?.() !== 10001 || process.getegid?.() !== 10001) throw new Error('credential_probe_wrong_user');
-  requireTmpfs();
-  const file = credentialFile(args[0]);
-  const descriptor = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const value = fstatSync(descriptor);
-    if (!value.isFile() || value.uid !== 10001 || value.gid !== 10001 || (value.mode & 0o7777) !== 0o600 || value.size <= 0) {
-      throw new Error('unsafe_delivered_credential');
-    }
-    try {
-      const writable = openSync(file, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW);
-      closeSync(writable);
-      throw new Error('credential_mount_is_writable');
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).message === 'credential_mount_is_writable') throw error;
-    }
-    process.stdout.write(JSON.stringify({ uid: value.uid, gid: value.gid, mode: value.mode & 0o7777, size: value.size }));
-  } finally {
-    closeSync(descriptor);
-  }
+  const value = verifyCredential(args[0] ?? '');
+  process.stdout.write(JSON.stringify({ uid: value.uid, gid: value.gid, mode: value.mode & 0o7777, size: value.size }));
 } else if (mode === 'proxy') {
   const [provider] = args;
   if (provider !== 'claude' && provider !== 'codex') throw new Error('invalid_provider');
@@ -69,7 +80,9 @@ if (mode === 'credential-hold') {
   if (binary !== 'codex' && binary !== 'claude') throw new Error('invalid_cli');
   let token: string | undefined;
   try {
-    if (binary === 'claude' && existsSync(CLAUDE_TOKEN_MOUNT)) token = readClaudeToken(CLAUDE_TOKEN_MOUNT);
+    const credential = binary === 'claude' && existsSync(CLAUDE_TOKEN_MOUNT) ? 'provider-token' : 'provider-auth';
+    verifyCredential(credential);
+    if (credential === 'provider-token') token = readClaudeToken(CLAUDE_TOKEN_MOUNT);
     else accessSync(PROVIDER_AUTH_MOUNT, constants.R_OK);
   }
   catch { process.exit(PRE_TURN_AUTH_EXIT); }

@@ -155,7 +155,7 @@ export function launcherFixture(home: string, start: (input: string) => Promise<
             { Type: 'volume', Source: '/volumes/login', Destination: '/run/turn-login', Name: mountedVolume, RW: false }],
         State: { Running: proxy || holder, ExitCode: run?.code ?? 0, OOMKilled: false },
         HostConfig: { ReadonlyRootfs: true, NetworkMode: proxy ? 'bridge' : 'none', CapDrop: ['ALL'],
-          CapAdd: helper ? ['CHOWN'] : null, SecurityOpt: ['no-new-privileges'],
+          CapAdd: helper ? ['CHOWN'] : null, SecurityOpt: ['no-new-privileges:true'],
           ...(!proxy && !holder && !helper && { Tmpfs: { '/scratch': 'rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=256m',
             '/tmp': 'rw,nosuid,nodev,noexec,size=16m' } }) } }]);
     }

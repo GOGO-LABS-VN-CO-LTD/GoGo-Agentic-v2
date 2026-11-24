@@ -85,9 +85,10 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
   let volumeName = '';
   let volumeCreated = false;
   let deliveredName = '';
-  let deliveredBytes = 0;
   let holderCommand: readonly string[] = [];
   let helperCommand: readonly string[] = [];
+  let holderCreated = false;
+  let helperCreated = false;
   const holderId = 'c'.repeat(64);
   const helperId = 'd'.repeat(64);
   const docker: DockerClient = async (args, options) => {
@@ -96,12 +97,12 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
     if (args[0] === 'info') output = 'fixture-daemon';
     if (args[0] === 'image') output = image;
     if (args[0] === 'volume' && args[1] === 'inspect') {
-      if (!volumeCreated) return { code: 1, output: '', interrupted: false };
+      if (!volumeCreated) return { code: 1, output: '',
+        stderr: `Error response from daemon: get ${args[2]}: no such volume`, interrupted: false };
       output = JSON.stringify([{ Name: volumeName, Driver: 'local', Labels: {
         'gogo.v2.turn': turn.nonce, 'gogo.v2.attempt': attempt.attemptId,
       }, Options: { type: 'tmpfs', device: 'tmpfs', o: 'nosuid,nodev,noexec,size=1048576' } }]);
     }
-    if (args[0] === 'volume' && args[1] === 'ls') output = volumeCreated ? volumeName : '';
     if (args[0] === 'volume' && args[1] === 'create') {
       volumeName = args.at(-1)!;
       volumeCreated = true;
@@ -113,7 +114,8 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
       const egress = name === 'fixture-claude';
       const holder = name === holderId;
       const helper = name === helperId || String(name).startsWith('v2-login-helper-');
-      const containerName = holder ? `v2-login-holder-${turn.nonce}` : helper ? `v2-login-helper-${turn.nonce}` : name;
+      const containerName = holder ? `v2-login-holder-${turn.nonce}` : helper ? `v2-login-helper-${turn.nonce}`
+        : name === id ? `v2-node-${turn.nonce}` : name;
       output = JSON.stringify([{ Id: holder ? holderId : helper ? helperId : id, Image: image, Name: '/' + containerName,
         Config: { Cmd: egress ? ['proxy', 'claude'] : holder ? holderCommand : helper ? helperCommand : command,
           Env: [], User: helper ? '0:0' : egress ? undefined : '10001:10001',
@@ -126,29 +128,31 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
             { Type: 'volume', Source: '/volumes/login', Destination: '/run/turn-login', Name: volumeName, RW: false }],
         State: { Running: egress || holder, ExitCode: helper ? 0 : 1, OOMKilled: false },
         HostConfig: { ReadonlyRootfs: true, NetworkMode: egress ? 'bridge' : 'none', CapDrop: ['ALL'],
-          CapAdd: helper ? ['CHOWN'] : null, SecurityOpt: ['no-new-privileges'],
+          CapAdd: helper ? ['CHOWN'] : null, SecurityOpt: ['no-new-privileges:true'],
           ...(!egress && !holder && !helper && { Tmpfs: { '/scratch': 'rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=256m',
             '/tmp': 'rw,nosuid,nodev,noexec,size=16m' } }) } }]);
       inspections.push(output);
     }
     if (args[0] === 'run' && args.includes('credential-hold')) {
+      holderCreated = true;
       holderCommand = args.slice(args.indexOf(image) + 1);
       output = holderId;
     }
-    if (args[0] === 'run' && args.includes('credential-write')) {
+    if (args[0] === 'create' && args.includes('credential-write')) {
+      helperCreated = true;
       helperCommand = args.slice(args.indexOf(image) + 1);
       deliveredName = args.at(-1)!;
+      output = helperId;
+    }
+    if (args[0] === 'start' && args.at(-1) === helperId) {
       const input = options?.input;
       assert.ok(input && typeof input !== 'string');
       for await (const value of input as AsyncIterable<unknown>) {
         if (!Buffer.isBuffer(value)) return assert.fail('helper input must be bytes');
-        deliveredBytes += value.length;
       }
     }
-    if (args[0] === 'run' && args.includes('credential-probe')) {
-      output = JSON.stringify({ uid: 10001, gid: 10001, mode: 0o600, size: deliveredBytes });
-    }
-    if (args[0] === 'run' && !args.includes('--entrypoint')) {
+    if (args[0] === 'create' && !args.includes('credential-write')) output = id;
+    if (args[0] === 'start' && args.at(-1) === id) {
       if (deliveredName === 'provider-token') {
         const childScript = `
           const token = process.env.CLAUDE_CODE_OAUTH_TOKEN;
@@ -165,7 +169,15 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
       }
       return { code: 1, output: '', interrupted: false };
     }
-    if (args[0] === 'container' && args[1] === 'ls') output = '';
+    if (args[0] === 'container' && args[1] === 'ls') {
+      const filter = args.find(value => value.startsWith('name=')) ?? '';
+      output = filter.includes(`v2-login-holder-${turn.nonce}`) && holderCreated ? holderId
+        : filter.includes(`v2-login-helper-${turn.nonce}`) && helperCreated ? helperId : '';
+    }
+    if (args[0] === 'container' && args[1] === 'rm') {
+      if (args[3] === holderId) holderCreated = false;
+      if (args[3] === helperId) helperCreated = false;
+    }
     return { code: 0, output, interrupted: false };
   };
 
@@ -175,16 +187,14 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
     calls.length = 0;
     volumeCreated = false;
     deliveredName = '';
-    deliveredBytes = 0;
     holderCommand = [];
     helperCommand = [];
     const launcher = new DockerLauncher(docker, { ...config, credentialState: join(root, `credential-state-${useToken}`),
       ...(useToken && { claudeTokenFile: file }) });
     const prepared = await launcher.prepare(turn, 'challenger', root, 'sample');
     const result = await prepared.start(attempt, new AbortController().signal);
-    const runs = calls.filter(args => args[0] === 'run');
-    assert.equal(runs.length, 5);
-    for (const args of runs) {
+    const commands = calls.filter(args => ['run', 'create', 'start'].includes(args[0] ?? ''));
+    for (const args of commands) {
       assert.equal(args.some(arg => arg.includes(file) || arg.includes(legacy)), false);
       assert.equal(args.some(arg => arg.includes('CLAUDE_CODE_OAUTH_TOKEN')), false);
       assert.equal(args.some(arg => arg.includes(fakeToken)), false);

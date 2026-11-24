@@ -31,27 +31,32 @@ void test('GOGO-82 a failed agent turn reports the first error fields, never std
   assert.deepEqual(agentErrorFields(null, ''), { exit: null });
 });
 
-void test('GOGO-82 a composed agent failure keeps its context from before the snapshot is removed', async () => {
-  let snapshot = true;
-  const docker: DockerClient = args => Promise.resolve(args[0] === 'run'
+void test('GOGO-82 a composed agent failure never creates a secondary credential-mounting container', async () => {
+  const agentId = 'b'.repeat(64);
+  const calls: (readonly string[])[] = [];
+  const docker: DockerClient = args => {
+    calls.push(args);
+    return Promise.resolve(args[0] === 'start'
     ? { code: 1, output: '', interrupted: false, stderr: `${secret}\n  errno: -13,\n  code: 'EACCES',\n  syscall: 'open',\n  path: '/run/turn-login/provider-auth'` }
-    : { code: 0, output: '', interrupted: false, stderr: '' });
-  const recorder = recordAgentRun(docker, (tree, volume) => Promise.resolve(snapshot ? `bound ${tree} with ${volume}` : 'bind source path does not exist'));
-  const agentArgs = ['run', '--interactive', '--name', 'v2-node-x', '--mount', 'type=bind,src=/snapshots/turn-1,dst=/repo,readonly',
+    : { code: 0, output: args[0] === 'create' ? agentId : '', interrupted: false, stderr: '' });
+  };
+  const recorder = recordAgentRun(docker);
+  const agentArgs = ['create', '--interactive', '--name', 'v2-node-x', '--mount', 'type=bind,src=/snapshots/turn-1,dst=/repo,readonly',
     '--mount', 'type=volume,src=v2-login-fixture,dst=/run/turn-login,readonly,volume-nocopy', 'image'];
   await recorder.client(['image', 'inspect', 'image'], undefined);
   assert.equal(recorder.last(), undefined);
   await recorder.client(agentArgs, undefined);
-  snapshot = false; // the reasoning Activity's finally removes the snapshot once the launcher returns
+  await recorder.client(['start', '--attach', '--interactive', agentId], undefined);
   assert.deepEqual(recorder.last(), {
     agent: JSON.stringify({ exit: 1, code: 'EACCES', errno: -13, syscall: 'open', path: '/run/turn-login/provider-auth' }),
-    context: 'bound /snapshots/turn-1 with v2-login-fixture',
+    context: 'credential-safe diagnostic: no secondary container',
   });
+  assert.equal(calls.filter(args => args[0] === 'create').length, 1);
   // A bind probe (`--entrypoint`) is not the agent run, and a clean agent exit needs no context.
-  const clean = recordAgentRun(() => Promise.resolve({ code: 0, output: 'ok', interrupted: false, stderr: '' }),
-    () => assert.fail('context must not run for a clean agent exit'));
+  const clean = recordAgentRun(args => Promise.resolve({ code: 0, output: args[0] === 'create' ? agentId : 'ok', interrupted: false, stderr: '' }));
   await clean.client(['run', '--entrypoint', '/bin/true', 'image'], undefined);
   assert.equal(clean.last(), undefined);
   await clean.client(agentArgs, undefined);
+  await clean.client(['start', '--attach', '--interactive', agentId], undefined);
   assert.deepEqual(clean.last(), { agent: JSON.stringify({ exit: 0 }), context: 'agent exit 0' });
 });

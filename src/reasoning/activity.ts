@@ -113,7 +113,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
     if (!holder || holder.nonce !== recovery.slotNonce || holder.tenant !== recovery.tenant
         || holder.request !== recovery.request) continue;
     const turn = { provider: recovery.provider, tenant: holder.tenant, request: holder.request, nonce: holder.nonce };
-    if (recovery.released) slots.release(turn);
+    if (recovery.released && holder.state === 'held') slots.release(turn);
     else if (holder.state !== 'quarantined') slots.quarantine(turn);
   }
 

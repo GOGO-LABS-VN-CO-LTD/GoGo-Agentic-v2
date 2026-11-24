@@ -91,6 +91,22 @@ A deny closes the database-wide gate and records a pending command before extern
 3. Issue a restore receipt binding target, restore ID, registry incarnation, journal head (sequence and hash) and build ledger digest. Re-grant admission only after the custodian has checked that receipt. A failure, timeout or restart in between keeps the target closed.
 4. A stale `writer.lock` left by a crashed journal writer blocks the retry with `EEXIST`. Remove it only after independently verifying that the writer is dead. A log entry written without its witness (`journal_unwitnessed_tail`) is completed only by the same pending command.
 
+**0035 · D2 credential issuance.** Provision `v2_brain_receipt_definer`, `v2_brain_issuance_definer`,
+`v2_brain_broker` and `v2_brain_ingress` as `NOLOGIN NOSUPERUSER NOBYPASSRLS` roles without other memberships.
+Give `v2_owner` membership in both definer roles for function ownership assignment. Use separate authenticated
+logins for the reasoning worker, broker and ingress. Map the worker login to its deployment and workload. Map
+each service login to its deployment and entry role. The broker and ingress logins each hold only their own entry role.
+
+The normal ledger has 33 rows. `recovery/033` keeps the 31/32-row cut through 0033/0034.
+`recovery/035` accepts the pinned 32/33-row cut through 0034/0035 and asserts the restore fence before commit.
+For a 0033 snapshot run `recovery/033` first, with admission withdrawn. Keep worker, broker and ingress quiesced
+and discard in-memory tickets, JWTs, handles and nonces at restore. D2 reconciliation requires the first-issuance
+inventory held outside the restore set.
+
+The 0035 inventory projection starts empty. Enabling D2 requires an approved inventory signature and reconciliation
+contract, a deployed authenticated IPC boundary, and verified Cognee and dispatch pins. S-09 continues to govern
+D1 admission.
+
 **S-09 · D1 serving gate.** A-06 retains each orphan generation or epoch permanently. A missing route generation can prevent staging a successor for that registry key. An outstanding native revoke prevents issuing active credentials to that principal on the key, including on later generations. During restore reconciliation, inventory orphan projections and native debt by deployment, caller scope, brain scope, brain, generation, principal and epoch. Keep D1 admission withdrawn until the Owner signs the inventory, custodian, baseline evidence and disposition. Affected keys must remain excluded from serving. If a required key cannot be retired, D1 stays closed until a recovery-only resolution with a durable receipt, journal entry, exact native ACK and a second restore has been demonstrated. Manual edits to tombstones, debt or generation counters invalidate reconciliation.
 
 **0033 baseline (pre-journal revokes).** A database that ran 0033 before this build may hold revokes that never reached the journal, and a snapshot taken before such a revoke would reopen the binding. Before cutover, enumerate every route generation with status `revoked` and every credential epoch with status `revocation_pending` or `revoked` whose marker came from the 0033 entry points. Import each one through the same journal with `baseline: true`: a route with `expectedStatus: 'revoked'`, a credential with its expected epoch. The authorizer accepts a baseline only for a target that is already revoked and has its own 0033 revoke event. If the authoritative source for that history is missing, retire the old bindings instead: revoke every generation and credential of the affected registry keys through the journal and provision new identities after verification. Keep D1 unserved until one of the two is done and evidenced.

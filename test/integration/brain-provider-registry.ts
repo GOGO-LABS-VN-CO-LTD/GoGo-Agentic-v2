@@ -1,24 +1,34 @@
+import { randomBytes } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { createBrainAuthority } from '../../src/brain/authority.ts';
+import { readBrainRegistrations } from '../../src/brain/registrations.ts';
+import { brainInvocationDigest, brainInvocationRow } from '../../src/brain/invocation.ts';
+import { issuanceHead } from '../../src/brain/issuance.ts';
+import { workerExternalId } from '../../src/brain/executions.ts';
+import { policyRequestFields } from '../../src/contracts/policy.ts';
+import { invocationHash, invocationHex, invocationVector } from '../brain/invocation-fixture.ts';
 import { activateCognee } from '../../src/brain/adapters/cognee.ts';
 import type { TestContext } from 'node:test';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
-import { bindTenantSettings, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { bindTenantSettings, migrate, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionBroker, ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { Recovery } from '../../src/persistence/journal.ts';
 import type { DenialJournal } from '../../src/persistence/journal.ts';
-import { PrincipalBroker, RegistryRecovery } from '../../src/persistence/policy.ts';
+import { PolicyGate, PrincipalBroker, RegistryRecovery } from '../../src/persistence/policy.ts';
 import { CapabilityManifestSchema } from '../../src/brain/port.ts';
 import { RegisteredSourceSchema } from '../../src/brain/call.ts';
-import { fixtureDeployment, fixturePolicyDigest, provision, storeGrant } from './pg-fixture.ts';
+import { fixtureBroker, fixtureDeployment, fixturePolicyDigest, provision, storeGrant } from './pg-fixture.ts';
 import { gogo, organization, personal, productB } from '../contracts/fixtures.ts';
 
 export type BrainProviderRegistryDb = {
   admin: ConnectionPool;
   app: ConnectionPool;
   mutation: ConnectionPool;
+  brainBroker: ConnectionPool;
+  brainIngress: ConnectionPool;
   route: ConnectionPool;
   credential: ConnectionPool;
   broker: ConnectionBroker;
@@ -974,5 +984,293 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
     assert.deepEqual(rows.rows, [{ routes: 0, events: 0 }]);
     await assert.rejects(stage(db.owner, { ...route(3, dataset1), providerInstance: 'cognee-alias' }, 2,
       command('dataset-alias')), { code: '23505', constraint: 'brain_route_dataset_owner' });
+  });
+  await t.test('D2 receipt, inventory, live issuance, replay and role boundaries on PostgreSQL', async suite => {
+    const tables = ['brain_read_receipt_bindings', 'brain_first_issuance_inventory', 'brain_read_tickets',
+      'brain_ticket_consumptions', 'brain_jwt_issuances', 'brain_forward_claims'];
+    const endpoints = ['issue_brain_read_ticket', 'consume_brain_read_ticket', 'commit_brain_jwt_issue',
+      'claim_brain_forward', 'lock_brain_forward'];
+    const assertPermissions = async (sql: Sql) => {
+      const { rows } = await sql.query(`SELECT p.proname, p.prosecdef, p.proconfig,
+        pg_get_userbyid(p.proowner) AS owner,
+        EXISTS (SELECT 1 FROM aclexplode(COALESCE(p.proacl, acldefault('f',p.proowner))) a
+          WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE') AS public_execute,
+        has_function_privilege('v2_app',p.oid,'EXECUTE') AS app,
+        has_function_privilege('v2_brain_broker',p.oid,'EXECUTE') AS broker,
+        has_function_privilege('v2_brain_ingress',p.oid,'EXECUTE') AS ingress
+        FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='v2' AND p.proname=ANY($1)`, [endpoints]);
+      assert.equal(rows.length, 5);
+      for (const row of rows) {
+        const phase = endpoints.indexOf(String(row.proname));
+        assert.deepEqual([row.prosecdef, row.proconfig, row.owner, row.public_execute, row.app, row.broker, row.ingress],
+          [true, ['search_path=pg_catalog, v2, pg_temp'], 'v2_brain_issuance_definer', false, phase === 0, phase === 1 || phase === 2, phase >= 3]);
+      }
+    };
+    await withConnection(db.admin, assertPermissions);
+    await isolated(async sql => {
+      await sql.query('GRANT EXECUTE ON FUNCTION v2.lock_brain_forward(uuid,v2.digest,v2.brain_forward_request) TO PUBLIC');
+      await assert.rejects(assertPermissions(sql), assert.AssertionError, 'missing REVOKE PUBLIC must turn the catalog oracle red');
+    });
+    assert.deepEqual((await inspect(`SELECT count(*)::int AS count FROM pg_class c
+      JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='v2' AND c.relname=ANY($1)
+      AND c.relrowsecurity AND c.relforcerowsecurity AND pg_get_userbyid(c.relowner)='v2_owner'`, [tables])).rows, [{ count: 6 }]);
+    for (const [pool, role] of [[db.app, 'v2_app'], [db.brainBroker, 'v2_brain_broker'], [db.brainIngress, 'v2_brain_ingress']] as const) {
+      await withConnection(pool, sql => assert.rejects(sql.query('SELECT ticket_id FROM v2.brain_read_tickets'), { code: '42501' }));
+      await withConnection(pool, sql => assert.rejects(sql.query('SET ROLE v2_brain_issuance_definer'), { code: '42501' }));
+      assert.equal((await inspect("SELECT pg_has_role($1,'v2_brain_issuance_definer','MEMBER') AS inherited", [role])).rows[0]?.inherited, false);
+    }
+
+    const sqlVector = await inspect(`SELECT encode(v2.brain_invocation_bytes_v1(i),'hex') AS bytes,
+      v2.brain_invocation_digest_v1(i) AS digest FROM jsonb_populate_record(NULL::v2.brain_read_invocation,$1) i`,
+    [brainInvocationRow(invocationVector)]);
+    assert.equal(sqlVector.rows[0]?.bytes === invocationHex && sqlVector.rows[0]?.digest === invocationHash, true);
+
+    const route3 = route(3, '10000000-0000-4000-8000-000000000003');
+    await stage(db.owner, route3, 2, command('d2-stage'));
+    await register(registration(3, route3.datasetId), command('d2-register'));
+    await activate(3, 0, command('d2-activate'));
+
+    const subject = { actorId: 'd2-worker', principalId: 'd2-specialist' };
+    const externalId = workerExternalId(environmentId, subject.principalId);
+    const native = '20000000-0000-4000-8000-000000000303';
+    const inventory = sha256('d2-fixture-inventory');
+    await inspect(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
+      VALUES ($1,$2,$3,'specialist',1,ARRAY['reason']::v2.id[],ARRAY['read'])`,
+    [callerScopeId, subject.principalId, subject.actorId]);
+    await inspect(`INSERT INTO v2.identity_bindings (channel,external_digest,actor_id,scope_id,principal_id,epoch,active)
+      VALUES ('worker',$1,$2,$3,$4,1,true)`, [sha256(externalId), subject.actorId, callerScopeId, subject.principalId]);
+    await inspect(`INSERT INTO v2.source_acl VALUES ($1,$2,'source',$3,$4,$5,1,true)`,
+      [companyScopeId, brainId, callerScopeId, subject.principalId, subject.actorId]);
+    await inspect(`INSERT INTO v2.document_acl VALUES ($1,$2,'document',$3,$4,$5,1,true)`,
+      [companyScopeId, brainId, callerScopeId, subject.principalId, subject.actorId]);
+    await inspect(`INSERT INTO v2.brain_read_worker_logins VALUES ('v2_app_fixture',$1,'d2-worker-workload')`, [environmentId]);
+    await inspect(`INSERT INTO v2.brain_read_service_logins VALUES
+      ('v2_brain_broker_fixture',$1,'v2_brain_broker'), ('v2_brain_ingress_fixture',$1,'v2_brain_ingress')`, [environmentId]);
+
+    const temporal = { workflowId: 'd2-workflow', runId: 'd2-run', activityId: 'd2-activity', attempt: 513 };
+    const principals = new PrincipalBroker(db.app, db.journal, fixtureDeployment, (sessionId: string) => Promise.resolve({
+      channel: 'worker' as const, externalId, sessionId,
+    }));
+    const worker = await principals.resolve(canonicalDigest(temporal), gogo);
+    const grant = reasonGrant(db.companyOwner, worker, 'd2-first-issuance');
+    await provision(db.admin, sql => storeGrant(sql, grant, db.companyOwner));
+    const ref = { grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch };
+    const provisioned = command('d2-provision');
+    await mutate(db.owner, 'v2_registry_credential_writer', sql => sql.query(
+      'SELECT v2.advance_brain_credential_epoch($1,-1,$2,$3)', [binding(3), {
+        ...subject, credentialEpoch: 0, grantId: ref.grantId, grantRevision: ref.revision, grantEpoch: ref.revokeEpoch,
+        cogneeUserId: native, credentialRef: 'credref:d2-fixture', effectiveAt: early,
+      }, provisioned]));
+
+    const invocation = { environmentId, callerScopeId, goalId: 'd2-goal', ...temporal, participantId: 'builder:qa',
+      deliveryAttemptId: 'd2-delivery', brainScopeId: companyScopeId, brainId };
+    const resource = { scope: organization, kind: 'brain' as const, resourceId: brainId };
+    const correlationId = canonicalDigest({ temporal, participantId: invocation.participantId, brain: brainId, brainScope: organization });
+    const request = { version: 1 as const, operation: 'evidence.read' as const, resource, purpose: 'reason', correlationId, grant: ref };
+    const deadline = new Date(Date.now() + 120_000);
+    const proof = async () => issuanceHead(await db.journal.head(), inventory);
+    const expectation = async () => ({
+      registry_incarnation: (await inspect('SELECT registry_incarnation FROM v2.recovery_gate WHERE singleton')).rows[0]?.registry_incarnation,
+      generation: 3, credential_epoch: 0, dataset_id: route3.datasetId, manifest_digest: route3.manifestDigest,
+      endpoint_id: route3.endpointId, request_origin: 'https://cognee-fixture.invalid', query_digest: sha256('synthetic query'),
+      search_mode: 'CHUNKS', top_k: 1, head: await proof(),
+    });
+    const counts = async () => (await inspect(`SELECT
+      (SELECT count(*)::int FROM v2.policy_decisions WHERE correlation_id=$1 AND outcome='allow') AS allows,
+      (SELECT count(*)::int FROM v2.brain_read_receipt_bindings b JOIN v2.policy_decisions p USING (decision_id)
+       WHERE p.correlation_id=$1) AS bindings,
+      (SELECT count(*)::int FROM v2.brain_read_tickets) AS tickets`, [correlationId])).rows[0];
+    const engine = fixtureBroker(db.app, db.journal, true);
+    const readVisible = (context: TenantContext, scope = organization) => engine.run(context, reasonRead,
+      sql => readBrainRegistrations(sql, context, scope, brainId, suite.signal));
+    assert.equal((await readVisible(worker)).generation, 3);
+    await assert.rejects(readVisible(db.foreignActor), /brain_registration_route_unavailable/);
+    await assert.rejects(engine.run(worker, reasonRead,
+      sql => readBrainRegistrations(sql, worker, personal, brainId, suite.signal)), /brain_registration_route_unavailable/);
+    assert.equal((await readVisible(worker)).generation, 3);
+
+    const authority = createBrainAuthority({ gate: new PolicyGate(principals), grant: () => Promise.resolve(ref), inventoryDigest: inventory });
+    const lookup = () => authority(worker, { path: { scope: gogo, goalId: invocation.goalId }, participantId: invocation.participantId },
+      { brain: brainId, brainScope: organization, operation: 'retrieve', purpose: 'reason', deadline: deadline.getTime(),
+        correlationId, budget: { requests: 1 } }, suite.signal, {
+        invocation, search: { origin: 'https://cognee-fixture.invalid', queryDigest: sha256('synthetic query'),
+          mode: 'CHUNKS', topK: 1, deadline: deadline.getTime() }, validate: () => true,
+      });
+    await inspect(`INSERT INTO v2.brain_source_registrations
+      (environment_id,caller_scope_id,brain_scope_id,brain_id,generation,dataset_id,locator_digest,source_id,
+       source_revision,source_acl_revision,document_id,document_revision,document_digest,evidence_id,evidence_revision,
+       evidence_digest,scoped_evidence,provenance_digest,use,span_start,span_end,passage_digest,chunk_id,provider_document_id,chunk_index)
+      SELECT r.environment_id,r.caller_scope_id,r.brain_scope_id,r.brain_id,r.generation,r.dataset_id,
+       encode(sha256(convert_to('d2-limit-' || n,'UTF8')),'hex'),r.source_id,r.source_revision,r.source_acl_revision,
+       r.document_id,r.document_revision,r.document_digest,r.evidence_id,r.evidence_revision,r.evidence_digest,
+       r.scoped_evidence,r.provenance_digest,r.use,r.span_start,r.span_end,r.passage_digest,gen_random_uuid(),
+       r.provider_document_id,10000+n
+      FROM v2.brain_source_registrations r CROSS JOIN generate_series(1,256) n WHERE r.generation=3`);
+    try {
+      const beforeOverflow = await counts();
+      await assert.rejects(lookup(), /brain_registrations_unavailable/);
+      assert.deepEqual(await counts(), beforeOverflow, 'source 257 rolls back receipt, binding and ticket');
+    } finally {
+      await inspect('DELETE FROM v2.brain_source_registrations WHERE generation=3 AND chunk_index > 10000');
+    }
+    const beforeEmptyInventory = await counts();
+    assert.equal(await lookup(), undefined, 'a first-issuance proof missing from inventory fails closed');
+    assert.deepEqual(await counts(), beforeEmptyInventory, 'PolicyGate callback rolls back the empty inventory refusal');
+
+    const run = async (label: string, opts: { delivery?: string; generation?: number; ordinary?: boolean; rollback?: boolean; sqlOnly?: boolean; activityId?: string } = {}) => {
+      const raw = randomBytes(32);
+      const ticketDigest = sha256(raw);
+      raw.fill(0);
+      const expected = await expectation();
+      const decisionId = sha256(label);
+      const identity = opts.activityId ? { ...temporal, activityId: opts.activityId } : temporal;
+      const binding = { ...invocation, ...identity };
+      const activeWorker = opts.activityId ? await principals.resolve(canonicalDigest(identity), gogo) : worker;
+      const relevantCorrelation = canonicalDigest({ temporal: identity, participantId: invocation.participantId,
+        brain: brainId, brainScope: organization });
+      const receipt = { decisionId, correlationId: relevantCorrelation,
+        requestDigest: canonicalDigest(policyRequestFields({ ...request, correlationId: relevantCorrelation })),
+        targetDigest: canonicalDigest(resource) };
+      return engine.run(activeWorker, reasonRead, async sql => {
+        if (opts.ordinary) {
+          await sql.query("SELECT v2.record_policy_allow($1,'evidence.read','read','{\"kind\":\"read\"}',$2)",
+            [receipt, { ...ref, scopeId: companyScopeId }]);
+        } else {
+          await sql.query('SELECT v2.record_brain_read_allow($1,$2,jsonb_populate_record(NULL::v2.brain_read_invocation,$3))',
+            [receipt, { ...ref, scopeId: companyScopeId }, brainInvocationRow(binding)]);
+        }
+        if (!opts.sqlOnly) {
+          const facts = await readBrainRegistrations(sql, activeWorker, organization, brainId, suite.signal);
+          assert.equal(facts.generation, 3);
+          assert.equal(facts.sources.length, 1);
+        }
+        const { rows } = await sql.query(`SELECT v2.issue_brain_read_ticket($1,
+          jsonb_populate_record(NULL::v2.brain_read_invocation,$2),
+          jsonb_populate_record(NULL::v2.brain_read_expectation,$3),$4,$5) AS ticket_id`,
+        [decisionId, brainInvocationRow({ ...binding, deliveryAttemptId: opts.delivery ?? invocation.deliveryAttemptId }),
+          { ...expected, generation: opts.generation ?? expected.generation }, ticketDigest, deadline]);
+        if (opts.rollback) throw new Error('forced_credential_rollback');
+        return rows[0]?.ticket_id ? ticketDigest : undefined;
+      });
+    };
+    const baseline = await counts();
+    assert.equal(await run('d2-empty'), undefined, 'active D1 mapping outside inventory is ineligible');
+    assert.deepEqual(await counts(), { allows: Number(baseline?.allows) + 1, bindings: Number(baseline?.bindings) + 1, tickets: 0 });
+
+    // This PG fixture installs one already-verified projection row. Signature/custody is a different boundary.
+    await inspect(`INSERT INTO v2.brain_first_issuance_inventory
+      SELECT $1,c.environment_id,c.caller_scope_id,c.brain_scope_id,c.brain_id,c.generation,c.provider_instance,$2,
+        c.principal_id,c.actor_id,c.credential_epoch,c.grant_id,c.grant_revision,c.grant_epoch,
+        c.provision_command_id,c.provision_command_digest,v2.brain_native_subject_digest_v1(c.cognee_user_id)
+      FROM v2.brain_principal_credentials c WHERE c.principal_id=$3 AND c.generation=3`,
+    [inventory, route3.datasetId, subject.principalId]);
+    assert.equal(await run('d2-wrong-delivery', { delivery: 'other-delivery' }), undefined);
+    assert.equal(await run('d2-wrong-generation', { generation: 2 }), undefined);
+    assert.equal(await run('d2-ordinary-receipt', { ordinary: true }), undefined);
+    const before = await counts();
+    await assert.rejects(run('d2-aborted', { rollback: true }), /forced_credential_rollback/);
+    assert.deepEqual(await counts(), before);
+    const valid = await run('d2-issue');
+    assert.ok(typeof valid === 'string', 'one participant receipt must mint one ticket');
+    assert.deepEqual(await counts(), { allows: Number(before?.allows) + 1, bindings: Number(before?.bindings) + 1, tickets: 1 });
+    assert.equal(await run('d2-mint-replay'), undefined, 'a new receipt does not renew the turn budget');
+
+    const consume = async (workload: string, invocationDigest: string, digest = valid) => {
+      const head = await proof();
+      return withConnection(db.brainBroker, sql => sql.query(
+        'SELECT consume_id FROM v2.consume_brain_read_ticket($1,$2,$3,jsonb_populate_record(NULL::v2.brain_read_head,$4))',
+        [digest, workload, invocationDigest, head]));
+    };
+    const invocationDigest = brainInvocationDigest(invocation);
+    assert.equal((await consume('other-workload', invocationDigest)).rowCount, 0);
+    assert.equal((await consume('d2-worker-workload', brainInvocationDigest({ ...invocation, deliveryAttemptId: 'other' }))).rowCount, 0);
+    await inspect('GRANT v2_app TO v2_brain_broker_fixture');
+    try {
+      assert.equal((await consume('d2-worker-workload', invocationDigest)).rowCount, 0, 'a broker that inherits app must be refused');
+    } finally {
+      await inspect('REVOKE v2_app FROM v2_brain_broker_fixture');
+    }
+    const raced = await Promise.all([consume('d2-worker-workload', invocationDigest), consume('d2-worker-workload', invocationDigest)]);
+    assert.deepEqual(raced.map(result => result.rowCount).sort(), [0, 1]);
+    const consumeId = raced.find(result => result.rowCount === 1)?.rows[0]?.consume_id;
+    assert.equal((await consume('d2-worker-workload', invocationDigest)).rowCount, 0);
+
+    const handle = sha256(randomBytes(32));
+    const fingerprint = sha256(randomBytes(32));
+    const commit = async (observed: string, consumed = consumeId, handleDigest = handle) => {
+      const head = await proof();
+      return withConnection(db.brainBroker, sql => sql.query(`SELECT v2.commit_brain_jwt_issue($1,$2,$3,$4,$5,
+        jsonb_populate_record(NULL::v2.brain_read_head,$6)) IS NOT NULL AS issued`,
+      [consumed, observed, fingerprint, new Date(Date.now() + 40_000), handleDigest, head]));
+    };
+    assert.equal((await commit(uuid())).rows[0]?.issued, false);
+    assert.equal((await commit(native)).rows[0]?.issued, true);
+    assert.equal((await commit(native)).rows[0]?.issued, false);
+
+    const nonce = sha256(randomBytes(32));
+    const requestBinding = { head: await proof(), request_id: 'd2-request', invocation_digest: invocationDigest,
+      correlation_id: correlationId, jwt_fingerprint: fingerprint, origin: 'https://cognee-fixture.invalid',
+      method: 'POST', path: '/api/v1/search', dataset_id: route3.datasetId, query_digest: sha256('synthetic query'),
+      search_mode: 'CHUNKS', top_k: 1, deadline: deadline.toISOString() };
+    const claimSql = 'SELECT v2.claim_brain_forward($1,$2,jsonb_populate_record(NULL::v2.brain_forward_request,$3),$4,$5) AS claim_id';
+    const lockSql = 'SELECT v2.lock_brain_forward($1,$2,jsonb_populate_record(NULL::v2.brain_forward_request,$3)) AS ready';
+    const claim = async (xid: unknown, forward = requestBinding) => withConnection(db.brainIngress, sql =>
+      sql.query(claimSql, [handle, 'd2-worker-workload', forward, nonce, xid]));
+    let claimId: unknown;
+    let exclusiveFence: Promise<unknown> | undefined;
+    await withConnection(db.brainIngress, dispatch => transaction(dispatch, async sql => {
+      const xid = (await sql.query('SELECT pg_current_xact_id()::text AS xid')).rows[0]?.xid;
+      assert.equal((await claim(xid, { ...requestBinding, dataset_id: uuid() })).rows[0]?.claim_id, null);
+      claimId = (await claim(xid)).rows[0]?.claim_id;
+      assert.ok(typeof claimId === 'string');
+      assert.equal((await claim(xid)).rows[0]?.claim_id, null);
+      assert.equal((await sql.query(lockSql, [claimId, nonce, requestBinding])).rows[0]?.ready, true);
+      exclusiveFence = withConnection(db.recovery, fence => fence.query(`SELECT singleton FROM v2.recovery_gate
+        WHERE singleton FOR UPDATE /* d2-revoke-exclusive-fence */`));
+      void exclusiveFence.catch(() => undefined);
+      await waitForLock('d2-revoke-exclusive-fence');
+    }));
+    await exclusiveFence;
+    assert.equal((await withConnection(db.brainIngress, sql => sql.query(lockSql, [claimId, nonce, requestBinding]))).rows[0]?.ready, false);
+    const safeAudit = await engine.run(db.owner, reasonRead,
+      sql => sql.query('SELECT * FROM v2.read_brain_issuance_audit($1,$2)', [companyScopeId, brainId]));
+    assert.deepEqual(safeAudit.rows.map(row => row.phase).sort(), ['forward_claimed','jwt_issued','ticket_consumed','ticket_issued']);
+    assert.deepEqual(Object.keys(safeAudit.rows[0] ?? {}).sort(),
+      ['credential_epoch','event_id','generation','grant_epoch','phase','recorded_at']);
+    const preRestore = await run('d2-before-restore', { activityId: 'before-restore' });
+    assert.ok(preRestore);
+    const preRestoreInvocation = brainInvocationDigest({ ...invocation, activityId: 'before-restore' });
+    await migrate(db.admin, undefined, 'recovery/035');
+    assert.equal((await consume('d2-worker-workload', preRestoreInvocation, preRestore)).rowCount, 0, 'closed restore gate');
+    await new Recovery(db.recovery, db.journal).restore(() => Promise.resolve());
+    assert.equal((await consume('d2-worker-workload', preRestoreInvocation, preRestore)).rowCount, 0, 'old incarnation after reopen');
+    const waiting = await run('d2-unconsumed', { activityId: 'before-revoke' });
+    assert.ok(waiting, 'independent pre-revoke invocation obtains a fresh ticket');
+    const secondTicket = await run('d2-new-claim-ticket', { activityId: 'revoke-race' });
+    assert.ok(secondTicket);
+    const secondIdentity = { ...temporal, activityId: 'revoke-race' };
+    const secondInvocation = brainInvocationDigest({ ...invocation, ...secondIdentity });
+    const secondConsume = (await consume('d2-worker-workload', secondInvocation, secondTicket)).rows[0]?.consume_id;
+    assert.ok(typeof secondConsume === 'string');
+    const secondHandle = sha256(randomBytes(32));
+    assert.equal((await commit(native, secondConsume, secondHandle)).rows[0]?.issued, true, 'equal JWT fingerprints can use distinct handles');
+    const secondBinding = { ...requestBinding, head: await proof(), request_id: 'd2-request-revoke-race',
+      invocation_digest: secondInvocation, correlation_id: canonicalDigest({ temporal: secondIdentity,
+        participantId: invocation.participantId, brain: brainId, brainScope: organization }) };
+    const secondNonce = sha256(randomBytes(32));
+    await withConnection(db.brainIngress, dispatch => transaction(dispatch, async sql => {
+      const xid = (await sql.query('SELECT pg_current_xact_id()::text AS xid')).rows[0]?.xid;
+      const claimId = (await withConnection(db.brainIngress, claimSqlClient => claimSqlClient.query(claimSql,
+        [secondHandle, 'd2-worker-workload', secondBinding, secondNonce, xid]))).rows[0]?.claim_id;
+      assert.ok(typeof claimId === 'string');
+      await revokeRoute(3, command('d2-revoke'));
+      assert.equal((await sql.query(lockSql, [claimId, secondNonce, { ...secondBinding, head: await proof() }])).rows[0]?.ready,
+        false, 'revoke won after committed claim and before the dispatch transaction locked the gate');
+    }));
+    assert.equal(await run('d2-after-revoke', { sqlOnly: true, activityId: 'after-revoke' }), undefined);
+    assert.equal((await withConnection(db.brainBroker, async sql => sql.query(
+      'SELECT consume_id FROM v2.consume_brain_read_ticket($1,$2,$3,jsonb_populate_record(NULL::v2.brain_read_head,$4))',
+      [waiting, 'd2-worker-workload', brainInvocationDigest({ ...invocation, activityId: 'before-revoke' }), await proof()]))).rowCount, 0);
+    assert.equal((await consume('d2-worker-workload', invocationDigest)).rowCount, 0);
   });
 }

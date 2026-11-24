@@ -1,8 +1,6 @@
-import type { TenantContext } from '../contracts/identity.ts';
-import type { Scope } from '../contracts/scope.ts';
 import type { BrainRoutes } from './activity.ts';
 import type { CredentialProvider } from './adapter.ts';
-import type { RegisteredSource } from './call.ts';
+import type { BrainRegistrations } from './authority.ts';
 
 // G4 R3.9 (e), Owner C1 2026-11-22 (OD-5 narrow) with O-1 (third port `registrations`) and O-3 (`notAfter`).
 // While G8 has no real route, the production root may run with these explicit closed ports for the G8-owned inputs:
@@ -12,11 +10,7 @@ import type { RegisteredSource } from './call.ts';
 // does not start. C1 ends at pilot S1 or at the first real G8 route, whichever is first: the G8 PR that binds a real
 // route deletes this module. test/brain/closed-ports.test.ts pins that only the pilot entry imports it.
 
-// Structurally the `BrainRegistrations` port of PR-A (src/brain/authority.ts, G4 S6a-1), kept local so this module does
-// not depend on PR-A's merge. Once PR-A is on develop, the pilot entry passes these ports where `BrainRegistrations`
-// is expected; the type test in closed-ports.test.ts and the entry's own typecheck catch any drift.
-export type ClosedBrainRegistrations = (context: TenantContext, brainScope: Scope, brain: string, signal: AbortSignal) =>
-  Promise<{ generation: number; sources: readonly RegisteredSource[] }>;
+export type ClosedBrainRegistrations = BrainRegistrations;
 
 export type ClosedPorts = Readonly<{
   routes: BrainRoutes;

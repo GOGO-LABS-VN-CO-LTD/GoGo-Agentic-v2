@@ -76,9 +76,9 @@ void describe('A-06 v1 journal and signed ledger stay byte-stable', () => {
     assert.equal(createHash('sha256').update(bytes).digest('hex'), SIGNED_0033);
     const tail = ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql', '0030_notice_openrouter.sql',
       '0031_brain_turn_records.sql', '0032_brain_snapshots.sql', '0033_brain_provider_bindings.sql',
-      ...candidateBuild ? [A06_MIGRATION] : []];
+      ...candidateBuild ? [A06_MIGRATION, '0035_brain_credential_issuance.sql'] : []];
     assert.deepEqual(migrations.slice(-tail.length), tail);
-    assert.equal(migrations.length, candidateBuild ? 32 : 31);
+    assert.equal(migrations.length, candidateBuild ? 33 : 31);
     assert.equal((migrations as readonly string[]).includes('0027_policy_recovery.sql'), false);
   });
 

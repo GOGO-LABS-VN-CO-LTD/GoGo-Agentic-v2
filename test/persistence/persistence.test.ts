@@ -32,9 +32,9 @@ void test('G3 migrations follow the launcher and Goal recovery migrations', asyn
 });
 
 void test('V2-014 preserves the S2 recovery cut when registering S3', async () => {
-  assert.deepEqual(migrations.slice(-8), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
+  assert.deepEqual(migrations.slice(-9), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
     '0030_notice_openrouter.sql', '0031_brain_turn_records.sql', '0032_brain_snapshots.sql',
-    '0033_brain_provider_bindings.sql', '0034_brain_registry_recovery.sql']);
+    '0033_brain_provider_bindings.sql', '0034_brain_registry_recovery.sql', '0035_brain_credential_issuance.sql']);
   assert.deepEqual(recovery014Migrations, [...migrations.slice(0, migrations.indexOf('0026_policy.sql') + 1), '0027_policy_recovery.sql']);
   const recovery = await readFile(new URL('../../migrations/0027_policy_recovery.sql', import.meta.url), 'utf8');
   assert.equal(recovery.trim().split(';').filter(Boolean).length, 1);
@@ -80,12 +80,13 @@ void test('A3S10-F-05 recovery accepts only exact rehearsed prefixes and their c
 });
 
 void test('A-06 recovery/033 accepts only the pinned 0033/0034 ledgers before writing', async t => {
-  assert.deepEqual(recovery033Migrations, migrations);
-  const approved = await Promise.all(migrations.map(async (name, index) => ({ ordinal: index + 1, name,
+  assert.deepEqual(recovery033Migrations, migrations.slice(0, 32));
+  const approved = await Promise.all(recovery033Migrations.map(async (name, index) => ({ ordinal: index + 1, name,
     digest: sha256(await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8')) })));
   const cases = [
     ['0033', approved.slice(0, -1), true],
     ['0034', approved, true],
+    ['0035', [...approved, { ordinal: 33, name: '0035_brain_credential_issuance.sql', digest: '0'.repeat(64) }], false],
     ['0032', approved.slice(0, -2), false],
     ['truncated', approved.slice(0, 12), false],
     ['extra', [...approved, { ordinal: approved.length + 1, name: '9999_extra.sql', digest: '0'.repeat(64) }], false],
@@ -113,16 +114,16 @@ void test('A-06 recovery/033 accepts only the pinned 0033/0034 ledgers before wr
     }) };
     if (accepted) {
       await migrate(pool, undefined, 'recovery/033');
-      assert.equal(history.length, migrations.length);
+      assert.equal(history.length, recovery033Migrations.length);
       assert.equal(history.at(-1)?.name, '0034_brain_registry_recovery.sql');
-      assert.equal(writes.length, initial.length === migrations.length ? 1 : 2);
-      if (initial.length !== migrations.length) assert.match(writes[0]!, /^-- A-06:/);
+      assert.equal(writes.length, initial.length === recovery033Migrations.length ? 1 : 2);
+      if (initial.length !== recovery033Migrations.length) assert.match(writes[0]!, /^-- A-06:/);
       // The restore boundary also takes a new registry incarnation (stale snapshot tickets).
       assert.match(writes.at(-1)!, /^SELECT v2\.begin_registry_restore\(\)$/);
     } else {
       await assert.rejects(migrate(pool, undefined, 'recovery/033'),
         label === '0027' ? /unknown_migration_history/ :
-          label === '0032' || label === 'truncated' || label === 'extra'
+          label === '0035' || label === '0032' || label === 'truncated' || label === 'extra'
             ? /recovery_033_unapproved_prefix/ : /recovery_033_manifest_mismatch/);
       assert.deepEqual(writes, []);
       assert.deepEqual(history, initial);
@@ -500,4 +501,39 @@ void test('a converted incident resolves the original event ID from the legacy o
   const converted = { ...legacy, generation: 1, mode: 'hard', legacyReceipt: true } as const;
   assert.deepEqual(await workflowBlockRecorded(sql, path, converted), event);
   assert.equal(await workflowBlockRecorded(sql, path, { ...converted, reason: 'GOAL_WORKFLOW_CANCELLED' }), null);
+});
+
+void test('D2 recovery/035 checks package and ledger ordinals and locks the gate after migration', async t => {
+  const approved = await Promise.all(migrations.map(async (name, index) => ({
+    ordinal: index + 1, name, digest: sha256(await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8')),
+  })));
+  const cases = [
+    ['0034', approved.slice(0, 32), 1, undefined],
+    ['0035', approved, 0, undefined],
+    ['0033', approved.slice(0, 31), 0, /recovery_035_unapproved_prefix/],
+    ['wrong ordinal', approved.map((row, index) => index === 31 ? { ...row, ordinal: 34 } : row), 0,
+      /recovery_035_manifest_mismatch/],
+    ['wrong digest', approved.map((row, index) => index === 32 ? { ...row, digest: '0'.repeat(64) } : row), 0,
+      /recovery_035_manifest_mismatch/],
+  ] as const;
+  for (const [label, history, applies, refusal] of cases) await t.test(label, async () => {
+    const writes: string[] = [];
+    const pool: ConnectionPool = { end: () => Promise.resolve(), connect: () => Promise.resolve({
+      release() {},
+      query(statement) {
+        if (statement.startsWith('SELECT ordinal')) return Promise.resolve({ rows: history, rowCount: history.length });
+        if (statement.startsWith('SELECT v2.begin_registry_restore()')) writes.push('restore');
+        if (statement.startsWith('INSERT INTO public.v2_migration_history')) writes.push('ledger');
+        if (statement.startsWith('-- G4 PR-D/D2.')) writes.push('0035');
+        return Promise.resolve({ rows: [], rowCount: null });
+      },
+    }) };
+    if (refusal) {
+      await assert.rejects(migrate(pool, undefined, 'recovery/035'), refusal);
+      assert.deepEqual(writes, []);
+    } else {
+      await migrate(pool, undefined, 'recovery/035');
+      assert.deepEqual(writes, applies ? ['0035', 'ledger', 'restore'] : ['restore']);
+    }
+  });
 });

@@ -2,10 +2,10 @@ import { Context } from '@temporalio/activity';
 import { z } from 'zod';
 import { EvidenceFailure, ScopedEvidence } from '../context/collection.ts';
 import type { ContextCollector } from '../context/collection.ts';
-import { canonicalDigest } from '../contracts/digests.ts';
-import type { TenantContext } from '../contracts/identity.ts';
+import { canonicalDigest, sha256 } from '../contracts/digests.ts';
 import { digest, GoalPathSchema, id, sameGoal, sameScope, ScopeSchema } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
+import type { ResolvedBrainExecution } from './call.ts';
 import type { CredentialProvider } from './adapter.ts';
 import type { ActivityBrainAuthority, AuthorizedBrainCall } from './call.ts';
 import { brainEvidence } from './context.ts';
@@ -49,7 +49,7 @@ export type ExecutionBinding = Readonly<{
 export interface BrainExecutionResolver {
   // Read the authenticated execution and the current participant assignment on
   // every call (the gateway asks several times per search). Never cache.
-  resolve(binding: ExecutionBinding, signal: AbortSignal): Promise<{ context: TenantContext; execution: unknown } | undefined>;
+  resolve(binding: ExecutionBinding, signal: AbortSignal): Promise<ResolvedBrainExecution | undefined>;
 }
 export interface BrainSnapshots {
   // Obligation: return a partition for every Brain-derived ref in `evidence`. A turn whose
@@ -61,9 +61,10 @@ export interface BrainSnapshots {
 // The audit sink for each invocation's receipts and snapshot digest (ADR 0004: a receipt per call).
 // It runs before the outcome is used; a failed record fails the turn closed.
 export type BrainRecord = (binding: ExecutionBinding, outcome: BrainTurnOutcome, signal: AbortSignal) => Promise<void>;
-type VerifySearch = ReturnType<typeof createActivityBrainCalls>['verifySearchAuthorization'];
+type ActivityCalls = ReturnType<typeof createActivityBrainCalls>;
 // Routes are activated for one invocation with that invocation's verifier.
-export type BrainRoutes = (verify: VerifySearch, signal: AbortSignal) => Promise<readonly RouteConfig[]>;
+export type BrainRoutes = (mintedCalls: readonly AuthorizedBrainCall[], resolveBound: ActivityCalls['resolveBound'],
+  verify: ActivityCalls['verifySearchAuthorization'], signal: AbortSignal) => Promise<readonly RouteConfig[]>;
 export type BrainTurns = (turn: BrainTurn, signal: AbortSignal) => Promise<BrainTurnOutcome>;
 // The explicit opt-out for a reasoning Activity that runs without any Brain partition. Compared by
 // identity, so data (config, env, a request, a Temporal payload) cannot produce it. Only test
@@ -100,7 +101,9 @@ export function createBrainTurns(config: {
       activityId: info.activityId, attempt: info.attempt,
     }));
     const participantId = participantOf(turn);
-    const binding: ExecutionBinding = Object.freeze({ temporal, path: turn.path, participantId, role: turn.role,
+    const path = GoalPathSchema.parse(turn.path);
+    Object.freeze(path.scope);
+    const binding: ExecutionBinding = Object.freeze({ temporal, path: Object.freeze(path), participantId, role: turn.role,
       critiqueRequestDigest: turn.critiqueRequestDigest, deliveryAttemptId: turn.deliveryAttemptId });
     const resolution = await config.snapshots.resolve(turn.path, turn.evidence, signal);
     const snapshot = BrainSnapshotSchema.parse(resolution);
@@ -144,68 +147,75 @@ export function createBrainTurns(config: {
         throw error;
       }
     };
-    const calls = createActivityBrainCalls({
-      async resolve(signal) {
-        const current = await live(() => config.executions.resolve(binding, signal));
-        // The resolver's answer must be this turn's Goal and participant.
-        const execution = ResolvedExecution.safeParse(current?.execution).data;
-        return current && execution && sameGoal(execution.path, turn.path) && execution.participantId === participantId
-          ? current : undefined;
-      },
-      authorize: (context, execution, request, signal) => live(() => config.policy(context, execution, request, signal)),
-    }, now);
-    // Authorize every partition before any provider I/O, route activation included.
-    const deadline = now() + deadlineMs;
-    const minted: AuthorizedBrainCall[] = [];
-    for (const { brain, brainScope, purpose } of snapshot) {
-      try {
-        minted.push(await calls.mint({ brain, brainScope, operation: 'retrieve', purpose, deadline,
-          correlationId: canonicalDigest({ temporal, participantId, brain, brainScope }),
-          // One gateway-authorized search per partition per invocation.
-          budget: { requests: 1 } }, signal));
-      } catch (error) {
-        signal.throwIfAborted();
-        if (error instanceof Error && denials.has(error.message) && now() < deadline) {
-          return settle({ kind: 'denied', snapshotDigest, receipts: [] });
-        }
-        return settle({ kind: 'context_recovery_required', snapshotDigest,
-          reason: now() >= deadline ? 'timeout' : 'unavailable', receipts: [] });
-      }
-    }
-    let routes: readonly RouteConfig[];
+    const lifetime = new AbortController();
+    const invocationSignal = AbortSignal.any([signal, lifetime.signal]);
     try {
-      routes = await config.routes(calls.verifySearchAuthorization, signal);
-    } catch {
-      // A provider that cannot be activated closes the route explicitly.
-      signal.throwIfAborted();
-      return settle({ kind: 'context_recovery_required', snapshotDigest, reason: 'unavailable', receipts: [] });
-    }
-    const gateway = calls.createGateway(config.collector, config.credentials, routes);
-    const seen: CallReceipt[] = [];
-    const evidence: ScopedEvidence[] = [];
-    for (const [index, partition] of snapshot.entries()) {
-      const call = minted[index];
-      if (!call) return settle({ kind: 'denied', snapshotDigest, receipts: seen });
-      // An expired deadline is a timeout, not a revocation.
-      if (now() >= deadline) return settle({ kind: 'context_recovery_required', snapshotDigest, reason: 'timeout', receipts: seen });
-      const result = await brainEvidence(gateway, call, partition.search, true, signal);
-      seen.push(result.receipt);
-      if (result.kind !== 'ok') {
-        if (result.reason === 'denied' && outage) {
-          return settle({ kind: 'context_recovery_required', snapshotDigest, reason: 'unavailable', receipts: seen });
+      const calls = createActivityBrainCalls({
+        async resolve(signal) {
+          const current = await live(() => config.executions.resolve(binding, signal));
+          // The resolver's answer must be this turn's Goal and participant.
+          const execution = ResolvedExecution.safeParse(current?.execution).data;
+          return current && execution && sameGoal(execution.path, binding.path) && execution.participantId === participantId
+            ? current : undefined;
+        },
+        authorize: (...args) => live(() => config.policy(...args)),
+      }, now);
+      // Authorize every partition before any provider I/O, route activation included.
+      const deadline = now() + deadlineMs;
+      const minted: AuthorizedBrainCall[] = [];
+      for (const { brain, brainScope, purpose, search } of snapshot) {
+        try {
+          minted.push(await calls.mint({ brain, brainScope, operation: 'retrieve', purpose, deadline,
+            correlationId: canonicalDigest({ temporal, participantId, brain, brainScope }),
+            // One gateway-authorized search per partition per invocation.
+            budget: { requests: 1 } }, invocationSignal,
+            { mode: search.mode, queryDigest: sha256(search.text), topK: search.limit }));
+        } catch (error) {
+          signal.throwIfAborted();
+          if (error instanceof Error && denials.has(error.message) && now() < deadline) {
+            return settle({ kind: 'denied', snapshotDigest, receipts: [] });
+          }
+          return settle({ kind: 'context_recovery_required', snapshotDigest,
+            reason: now() >= deadline ? 'timeout' : 'unavailable', receipts: [] });
         }
-        return settle(result.reason === 'denied' ? { kind: 'denied', snapshotDigest, receipts: seen }
-          : { kind: 'context_recovery_required', snapshotDigest, reason: result.reason, receipts: seen });
       }
-      // The frozen refs are the only Brain evidence this turn may use. Other verified hits are dropped.
-      const returned = new Set(result.evidence.map(canonicalDigest));
-      if (partition.refs.some(ref => !returned.has(canonicalDigest(ref)))) {
-        return settle(result.reasons.includes('denied') ? { kind: 'denied', snapshotDigest, receipts: seen }
-          : { kind: 'context_recovery_required', snapshotDigest, reason: 'snapshot_changed', receipts: seen });
+      let routes: readonly RouteConfig[];
+      try {
+        routes = await config.routes(Object.freeze(minted), calls.resolveBound, calls.verifySearchAuthorization, invocationSignal);
+      } catch {
+        // A provider that cannot be activated closes the route explicitly.
+        signal.throwIfAborted();
+        return settle({ kind: 'context_recovery_required', snapshotDigest, reason: 'unavailable', receipts: [] });
       }
-      evidence.push(...partition.refs);
+      const gateway = calls.createGateway(config.collector, config.credentials, routes);
+      const seen: CallReceipt[] = [];
+      const evidence: ScopedEvidence[] = [];
+      for (const [index, partition] of snapshot.entries()) {
+        const call = minted[index];
+        if (!call) return settle({ kind: 'denied', snapshotDigest, receipts: seen });
+        // An expired deadline is a timeout, not a revocation.
+        if (now() >= deadline) return settle({ kind: 'context_recovery_required', snapshotDigest, reason: 'timeout', receipts: seen });
+        const result = await brainEvidence(gateway, call, partition.search, true, invocationSignal);
+        seen.push(result.receipt);
+        if (result.kind !== 'ok') {
+          if (result.reason === 'denied' && outage) {
+            return settle({ kind: 'context_recovery_required', snapshotDigest, reason: 'unavailable', receipts: seen });
+          }
+          return settle(result.reason === 'denied' ? { kind: 'denied', snapshotDigest, receipts: seen }
+            : { kind: 'context_recovery_required', snapshotDigest, reason: result.reason, receipts: seen });
+        }
+        // The frozen refs are the only Brain evidence this turn may use. Other verified hits are dropped.
+        const returned = new Set(result.evidence.map(canonicalDigest));
+        if (partition.refs.some(ref => !returned.has(canonicalDigest(ref)))) {
+          return settle(result.reasons.includes('denied') ? { kind: 'denied', snapshotDigest, receipts: seen }
+            : { kind: 'context_recovery_required', snapshotDigest, reason: 'snapshot_changed', receipts: seen });
+        }
+        evidence.push(...partition.refs);
+      }
+      return settle({ kind: 'ok', snapshotDigest, evidence, receipts: seen });
+    } finally {
+      lifetime.abort();
     }
-    return settle({ kind: 'ok', snapshotDigest, evidence, receipts: seen });
   });
 }
 

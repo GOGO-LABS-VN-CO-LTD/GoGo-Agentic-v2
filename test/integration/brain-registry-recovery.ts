@@ -241,7 +241,8 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
   const seeded = connect(seedName);
   await admin(seeded, `GRANT CREATE ON DATABASE ${seedName} TO v2_owner;
     GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`);
-  await migrate(seeded.admin);
+  if (candidateBuild) await db.applyHistoricalMigrations(seeded.admin, A06_MIGRATION);
+  else await migrate(seeded.admin);
   await seedDeployment(seeded.admin);
   await db.seed(seeded.admin);
   const genesisJournal = await journal();
@@ -1495,7 +1496,7 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
       open.push(pool);
       await withConnection(pool, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
         GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
-      if (through === 'fresh') await migrate(pool);
+      if (through === 'fresh') await db.applyHistoricalMigrations(pool, A06_MIGRATION);
       else await db.applyHistoricalMigrations(pool, through);
       return pool;
     }
@@ -1550,5 +1551,58 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
       open.splice(open.indexOf(pool), 1);
       await db.close(pool);
     }
+  });
+  await t.test('D2 recovery/035 pins the full 0034/0035 history and fences every restore', async () => {
+    await releaseStale();
+    const name = 'v2_d2_ledger';
+    await host(`CREATE DATABASE ${name}`);
+    created.push(name);
+    const target = db.pool(name);
+    open.push(target);
+    await withConnection(target, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
+      GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+    const history = () => withConnection(target, async sql =>
+      (await sql.query('SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal')).rows);
+    await db.applyHistoricalMigrations(target, '0033_brain_provider_bindings.sql');
+    await assert.rejects(migrateRelease(target, undefined, 'recovery/035'), /recovery_035_unapproved_prefix/);
+    await migrateRelease(target, undefined, 'recovery/033');
+    const upgraded = await history();
+    assert.equal(upgraded.length, 32);
+    await db.seed(target);
+    const legacyReceipt = sha256('d2-legacy-receipt');
+    await withConnection(target, sql => sql.query(`INSERT INTO v2.policy_decisions
+      (decision_id,scope_id,actor_id,principal_id,role,session_id,channel,environment_id,operation,outcome,code,
+        policy_digest,request_digest,target_digest,deny_watermark,correlation_id,binding_kind)
+      VALUES ($1,$2,$3,$4,$5,'d2-legacy-session','worker',$6,'evidence.read','allow','allow',$7,$8,$8,0,
+        'd2-legacy-correlation','read')`, [legacyReceipt, callerScopeId, db.owner.principal.subject.actorId,
+      db.owner.principal.subject.principalId, db.owner.principal.role, environmentId, fixturePolicyDigest, sha256('d2-legacy-target')]));
+    const source = await readFile(new URL('../../migrations/0035_brain_credential_issuance.sql', import.meta.url), 'utf8');
+    await assert.rejects(withConnection(target, client => transaction(client, async sql => {
+      await sql.query('SET LOCAL ROLE v2_owner');
+      await sql.query(source);
+      await sql.query('SELECT 1/0');
+    })), { code: '22012' });
+    assert.deepEqual(await history(), upgraded);
+    assert.equal((await withConnection(target, sql => sql.query("SELECT to_regclass('v2.brain_read_tickets') AS relation")))
+      .rows[0]?.relation, null);
+    const approvals = await Promise.allSettled([migrateRelease(target, undefined, 'recovery/035'),
+      migrateRelease(target, undefined, 'recovery/035')]);
+    assert.ok(approvals.every(result => result.status === 'fulfilled'));
+    const after = await history();
+    assert.equal(after.length, 33);
+    assert.equal(after.at(-1)?.name, '0035_brain_credential_issuance.sql');
+    assert.deepEqual(after.slice(0, 32), upgraded);
+    assert.deepEqual((await withConnection(target, sql => sql.query(
+      `SELECT p.brain_read_xid,b.invocation_digest_v1
+       FROM v2.policy_decisions p LEFT JOIN v2.brain_read_receipt_bindings b USING (decision_id)
+       WHERE decision_id=$1`, [legacyReceipt]))).rows, [{ brain_read_xid: null, invocation_digest_v1: null }]);
+    await assert.rejects(migrateRelease(target, undefined, 'recovery/033'), /recovery_033_unapproved_prefix/);
+    await migrateRelease(target, undefined, 'recovery/035');
+    assert.deepEqual(await history(), after);
+    const gate = (await withConnection(target, sql => sql.query(
+      'SELECT is_open,restore_required FROM v2.recovery_gate WHERE singleton'))).rows[0];
+    assert.deepEqual(gate, { is_open: false, restore_required: true });
+    open.splice(open.indexOf(target), 1);
+    await db.close(target);
   });
 }

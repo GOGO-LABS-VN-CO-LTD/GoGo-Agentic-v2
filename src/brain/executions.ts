@@ -1,3 +1,4 @@
+import { scopeKey } from '../persistence/postgres.ts';
 import { canonicalDigest, sha256 } from '../contracts/digests.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { AGENT_ROLES } from '../contracts/policy.ts';
@@ -101,7 +102,11 @@ export function createBrainExecutions(config: {
         if (context.channel !== 'worker' || !agentRoles.has(context.principal.role) || !sameSubject(context.principal.subject, subject)
             || !sameScope(context.principal.scope, path.scope)) return;
         const execution = { path: { scope: path.scope, goalId: path.goalId }, participantId: binding.participantId };
-        return sameGoal(execution.path, path) ? { context, execution } : undefined;
+        return sameGoal(execution.path, path)
+          ? { context, execution, proof: Object.freeze({
+            ...temporal, environmentId: principals.environmentId, callerScopeId: scopeKey(path.scope),
+            goalId: path.goalId, participantId: binding.participantId, deliveryAttemptId: binding.deliveryAttemptId,
+          }) } : undefined;
       } catch (error) {
         signal.throwIfAborted();
         if (refused(error)) return;

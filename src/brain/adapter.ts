@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { digest, id, ProductSchema, ScopeSchema } from '../contracts/scope.ts';
 import type { TenantContext } from '../contracts/identity.ts';
+import type { BrainReadTicket } from './issuance.ts';
 import { MemoryKey } from './call.ts';
 import { CapabilityManifestSchema, FailureSchema, SearchOperationSchema, SpanSchema, UsageSchema } from './port.ts';
 import type { CapabilityManifest, EvidenceQuery } from './port.ts';
@@ -37,7 +38,7 @@ export const CredentialSchema = z.strictObject({
   kind: z.literal('principal'), principalId: id, secret: z.string().min(1).max(16_384).refine(value => value.trim() !== ''),
 });
 export type Credential = z.infer<typeof CredentialSchema>;
-export type CredentialProvider = (context: TenantContext, binding: Binding, signal: AbortSignal) => Promise<unknown>;
+export type CredentialProvider = (context: TenantContext, binding: Binding, signal: AbortSignal, ticket?: BrainReadTicket) => Promise<unknown>;
 export interface BrainAdapter {
   readonly activatedManifest: CapabilityManifest;
   // Activation supplies verified capabilities for this route. Transport must enforce

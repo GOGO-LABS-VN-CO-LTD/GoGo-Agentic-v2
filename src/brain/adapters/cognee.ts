@@ -1,6 +1,8 @@
+import type { BrainRoutes } from '../activity.ts';
 import { z } from 'zod';
-import { sha256 } from '../../contracts/digests.ts';
-import { digest } from '../../contracts/scope.ts';
+import { canonicalDigest, sha256 } from '../../contracts/digests.ts';
+import { digest, id, revision } from '../../contracts/scope.ts';
+import { takePrivateForward } from '../issuance.ts';
 import { BindingSchema, CandidateSchema, CredentialSchema, RecallReplySchema, RetrieveReplySchema } from '../adapter.ts';
 import type { BrainAdapter } from '../adapter.ts';
 import { MemoryKey } from '../call.ts';
@@ -189,8 +191,16 @@ type JsonBody = { value: unknown; body: Buffer };
 type VerifySearch = ReturnType<typeof createActivityBrainCalls>['verifySearchAuthorization'];
 type Search = BrainAdapter['search'];
 
+export type CogneeIngressTransport = Readonly<{
+  openApi(endpoint: URL, signal: AbortSignal): Promise<Response>;
+  search(request: {
+    origin: string; method: 'POST'; path: '/api/v1/search'; deadline: number; correlationId: string;
+    invocationDigest: string; body: { datasetIds: [string]; searchType: string; queryText: string; topK: number };
+  }, handle: Uint8Array, bearer: string, signal: AbortSignal): Promise<Response>;
+}>;
+
 export async function activateCognee(input: unknown, registered: RegisteredChunk, deadline: number,
-  caller: AbortSignal, verifySearchAuthorization: VerifySearch): Promise<Activation> {
+  caller: AbortSignal, verifySearchAuthorization: VerifySearch, ingress?: CogneeIngressTransport): Promise<Activation> {
   const config = Config.safeParse(input).data;
   if (!config) return { kind: 'unsupported' };
   const { attestation, endpoint, datasetId, generation, openApiDigest } = config;
@@ -201,7 +211,8 @@ export async function activateCognee(input: unknown, registered: RegisteredChunk
   if (deadline <= Date.now()) return { kind: 'timeout' };
   const signal = AbortSignal.any([caller, AbortSignal.timeout(Math.max(0, Math.min(120_000, deadline - Date.now())))]);
   try {
-    const response = await fetch(endpointPath(endpoint, '/openapi.json'), { signal, redirect: 'error' });
+    const url = endpointPath(endpoint, '/openapi.json');
+    const response = await (ingress ? ingress.openApi(new URL(url), signal) : fetch(url, { signal, redirect: 'error' }));
     if (!response.ok) {
       void response.body?.cancel().catch(() => undefined);
       return { kind: 'unavailable' };
@@ -221,7 +232,7 @@ export async function activateCognee(input: unknown, registered: RegisteredChunk
         return CapabilityManifestSchema.parse(attestation.expiresAt > Date.now()
           ? manifest : { ...manifest, restrictedSearch: false });
       },
-      search: buildSearch(config, manifest, registered, verifySearchAuthorization),
+      search: buildSearch(config, manifest, registered, verifySearchAuthorization, ingress),
     }) };
   } catch {
     return { kind: caller.aborted ? 'cancelled' : signal.aborted ? 'timeout' : 'unavailable' };
@@ -229,7 +240,8 @@ export async function activateCognee(input: unknown, registered: RegisteredChunk
 }
 
 function buildSearch(config: z.infer<typeof Config>, manifest: CapabilityManifest,
-  registered: RegisteredChunk, verifySearchAuthorization: VerifySearch): Search {
+  registered: RegisteredChunk, verifySearchAuthorization: VerifySearch,
+  ingress?: CogneeIngressTransport): Search {
   return async (request, caller) => {
     const schema = request.operation === 'recall' ? RecallReplySchema : RetrieveReplySchema;
     const encode = (reply: object) => Buffer.from(JSON.stringify(schema.parse({
@@ -252,13 +264,29 @@ function buildSearch(config: z.infer<typeof Config>, manifest: CapabilityManifes
       if (!await verifySearchAuthorization(request, caller, manifest)) return fail('denied');
       signal.throwIfAborted();
       if (Date.now() >= Math.min(request.deadline, config.attestation.expiresAt)) return fail('timeout');
-      const response = await fetch(endpointPath(config.endpoint, '/api/v1/search'), {
-        method: 'POST', redirect: 'error', signal,
-        headers: { authorization: 'Bearer ' + credential.secret, 'content-type': 'application/json' },
-        body: JSON.stringify({
-          datasetIds: [config.datasetId], searchType: mode, query: text, topK: limit,
-        }),
-      });
+      const material = takePrivateForward(request);
+      const bearer = 'Bearer ' + credential.secret;
+      const body = { datasetIds: [config.datasetId] as [string], searchType: mode, query: text, topK: limit };
+      let response: Response;
+      if (material) {
+        try {
+          if (!ingress) return fail('denied');
+          response = await ingress.search({
+            origin: new URL(config.endpoint).origin, method: 'POST', path: '/api/v1/search', deadline: request.deadline,
+            correlationId: material.correlationId, invocationDigest: material.invocationDigest,
+            body: { datasetIds: body.datasetIds, searchType: mode, queryText: text, topK: limit },
+          }, material.handle, bearer, signal);
+        } finally {
+          material.handle.fill(0);
+        }
+      } else {
+        if (ingress) return fail('denied');
+        response = await fetch(endpointPath(config.endpoint, '/api/v1/search'), {
+          method: 'POST', redirect: 'error', signal,
+          headers: { authorization: bearer, 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+      }
       if (!response.ok) {
         void response.body?.cancel().catch(() => undefined);
         return fail(httpFailure(response.status));
@@ -301,5 +329,80 @@ function buildSearch(config: z.infer<typeof Config>, manifest: CapabilityManifes
       }
       return fail('unavailable');
     }
+  };
+}
+
+const endpoint = BindingSchema.shape.endpoint.refine(value => {
+  const url = new URL(value);
+  return (url.protocol === 'http:' || url.protocol === 'https:') && url.pathname === '/';
+});
+const ProbePin = z.strictObject({
+  providerInstance: id, endpointId: id, endpoint, datasetId: z.uuid(), generation: revision,
+  openApiDigest: digest, imageDigest: digest, audience: z.string().min(1),
+  anonymous: z.literal(401), foreign: z.union([z.literal(403), z.literal(404)]),
+  authorized: z.literal(true), marker: id, attestedSubject: z.uuid(),
+  expiresAt: z.int().positive(), limits: BindingSchema.shape.limits.omit({ attempts: true }),
+});
+
+export function createCogneeBrainRoutes(config: {
+  pins: readonly z.input<typeof ProbePin>[];
+  imageDigest: string;
+  audience: string;
+  ingress: CogneeIngressTransport;
+  now?: () => number;
+}): BrainRoutes {
+  const now = config.now ?? Date.now;
+  const image = digest.parse(config.imageDigest);
+  const audience = ProbePin.shape.audience.parse(config.audience);
+  const pins = config.pins.map(pin => ProbePin.parse(pin));
+  return async (calls, resolveBound, verifySearchAuthorization, signal) => {
+    const keys = new Set<string>();
+    const resolved = await Promise.all(calls.map(async call => {
+      const bound = await resolveBound(call, signal);
+      const registry = bound?.registry;
+      if (!bound || !registry) throw new Error('brain_route_unavailable');
+      const { request, execution } = bound;
+      const matches = pins.filter(pin => pin.imageDigest === image && pin.audience === audience
+          && pin.providerInstance === registry.providerInstance && pin.endpointId === registry.endpointId
+          && pin.generation === bound.generation && pin.datasetId === registry.datasetId
+          && pin.openApiDigest === registry.openApiDigest);
+      const pin = matches[0];
+      if (!pin || matches.length !== 1) throw new Error('brain_route_pin_unavailable');
+      const expiresAt = Math.min(pin.expiresAt, registry.attestationExpiresAt);
+      if (expiresAt <= now() || request.deadline <= now()) throw new Error('brain_route_expired');
+      const key = canonicalDigest([execution.path.scope, request.brainScope, request.brain]);
+      if (keys.has(key)) throw new Error('duplicate_brain_binding');
+      keys.add(key);
+      const chunks = new Map(registry.registrations.map(({ key, sourceRevision, source, span }) =>
+        [canonicalDigest(key), Object.freeze({ locatorDigest: source.locatorDigest, sourceRevision, span: Object.freeze({ ...span }) })]));
+      if (chunks.size !== registry.registrations.length) throw new Error('brain_route_registration_duplicate');
+
+      const binding = BindingSchema.parse({ callerScope: execution.path.scope, brainScope: request.brainScope,
+        brain: request.brain, manifest: registry.manifest, dataset: { kind: 'opaque_id', id: registry.datasetId },
+        endpoint: pin.endpoint, limits: { ...pin.limits, attempts: 1 },
+      });
+      const { datasetId, openApiDigest } = registry;
+      const activation = { endpoint: pin.endpoint, datasetId, generation: bound.generation, openApiDigest,
+        modes: registry.manifest.retrievalOnlyModes, attestation: {
+          endpoint: pin.endpoint, datasetId, generation: bound.generation, openApiDigest,
+          anonymous: pin.anonymous, foreign: pin.foreign, authorized: pin.authorized, expiresAt,
+        },
+      };
+      return { binding, chunks, activation, expiresAt, deadline: request.deadline, manifestDigest: registry.manifestDigest,
+        maxResults: registry.maxResults };
+    }));
+
+    signal.throwIfAborted();
+    if (resolved.some(route => Math.min(route.expiresAt, route.deadline) <= now())) throw new Error('brain_route_expired');
+    return Promise.all(resolved.map(async ({ binding, chunks, activation, expiresAt, deadline, manifestDigest, maxResults }) => {
+      signal.addEventListener('abort', () => chunks.clear(), { once: true });
+      const adapter = await activateCognee(activation, key => chunks.get(canonicalDigest(key)),
+        Math.min(deadline, expiresAt), signal, verifySearchAuthorization, config.ingress);
+      signal.throwIfAborted();
+      if (adapter.kind !== 'ok' || canonicalDigest(adapter.adapter.activatedManifest) !== manifestDigest) {
+        throw new Error('brain_route_activation_unavailable');
+      }
+      return { binding, adapter: adapter.adapter, maxResults };
+    }));
   };
 }

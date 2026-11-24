@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { brainInvocationRow } from '../brain/invocation.ts';
+import type { BrainInvocation } from '../brain/invocation.ts';
 import { z } from 'zod';
 import { canonicalDigest, canonicalize } from '../contracts/digests.ts';
 import { GrantRefSchema, GrantSchema, ResourceSchema, sameResource } from '../contracts/expansion.ts';
@@ -63,6 +65,7 @@ type PolicyChecks = {
   recheck?: (sql: Sql, decision: Readonly<PolicyDecision>) => Promise<boolean>;
   // A retry must reauthorize, but an exact committed inbox replay cannot acquire a second linked receipt.
   commandReplay?: { requestHash: string };
+  brainRead?: BrainInvocation;
 };
 
 // A transaction-local domain proof can report a known refusal without treating I/O or SQL failures as denials.
@@ -208,9 +211,19 @@ export class PolicyGate {
     const checkedRequest = row.operationId === 'goal.redrive' || row.operationId === 'replan.record_owner_evidence'
       ? { requestBytes: canonicalize(1, policyRequestFields(request)), targetBytes: canonicalize(1, request.resource) } : undefined;
     try {
-      await sql.query('SELECT v2.record_policy_allow($1,$2,$3,$4,$5)', [
-        { ...receipt(decision, request.correlationId), ...checkedRequest }, row.operationId, row.privilege, decision.binding, grant,
-      ]);
+      if (checks.brainRead) {
+        if (row.operationId !== 'evidence.read' || decision.binding.kind !== 'read' || !grant) {
+          return reject(refusal(decision, 'policy_binding_required'));
+        }
+        await sql.query(`SELECT v2.record_brain_read_allow($1,$2,
+          jsonb_populate_record(NULL::v2.brain_read_invocation,$3))`, [
+          receipt(decision, request.correlationId), grant, brainInvocationRow(checks.brainRead),
+        ]);
+      } else {
+        await sql.query('SELECT v2.record_policy_allow($1,$2,$3,$4,$5)', [
+          { ...receipt(decision, request.correlationId), ...checkedRequest }, row.operationId, row.privilege, decision.binding, grant,
+        ]);
+      }
     } catch (error) {
       if (databaseRefusal(error)) return reject(refusal(decision, 'policy_sql_recheck_denied'));
       return rollbackWith(sql, new Error('policy_receipt_unavailable'), () => {

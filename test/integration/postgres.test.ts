@@ -338,7 +338,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   const journal = new FileDenialJournal(ledgerDir, join(witnessDir, 'head.json'), randomBytes(32));
   await journal.initialize();
 
-  function databaseUri(db: string, user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer', applicationName?: string) {
+  function databaseUri(db: string, user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer' | 'brain_broker' | 'brain_ingress', applicationName?: string) {
     const url = new URL(container.getConnectionUri());
     url.pathname = '/' + db;
     if (user) {
@@ -348,7 +348,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     if (applicationName) url.searchParams.set('application_name', applicationName);
     return url.toString();
   }
-  function pool(db = 'test', user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer', max = 1, applicationName?: string) {
+  function pool(db = 'test', user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer' | 'brain_broker' | 'brain_ingress', max = 1, applicationName?: string) {
     const result = postgresPool(databaseUri(db, user, applicationName), max);
     active.add(result);
     return result;
@@ -998,8 +998,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await t.test('G4 PR-D D1 Brain provider registry', async suite => {
     const name = 'v2_d1_registry';
     await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
+    await close(app);
+    await close(recoveryPool);
     const d1 = { admin: pool(name), app: pool(name, 'app', 2), route: pool(name, 'route_writer', 2), credential: pool(name, 'credential_writer', 2),
-      recovery: pool(name, 'recovery') };
+      recovery: pool(name, 'recovery'), brainBroker: pool(name, 'brain_broker', 2), brainIngress: pool(name, 'brain_ingress', 2) };
     try {
       const directory = join(temporary, 'd1-journal');
       await mkdir(join(directory, 'ledger'), { recursive: true, mode: 0o700 });
@@ -1015,6 +1017,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const bound = (context: TenantContext) => issueFixtureContext(context, d1.admin, d1Journal);
       await brainProviderRegistryCases(suite, {
         admin: d1.admin, app: d1.app, mutation: runtimeAdmin, route: d1.route, credential: d1.credential, recovery: d1.recovery,
+        brainBroker: d1.brainBroker, brainIngress: d1.brainIngress,
         broker: fixtureBroker(d1.app, d1Journal), journal: d1Journal,
         owner: await bound(contexts.gogo), companyOwner: await bound(contexts.company),
         wrongActor: await bound(contexts.admission), foreignActor: await bound(contexts.b),
@@ -1023,6 +1026,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
     } finally {
       await Promise.all(Object.values(d1).map(close));
       await inspect(host, sql => sql.query(`DROP DATABASE ${name} WITH (FORCE)`));
+      app = pool('test', 'app', 2);
+      recoveryPool = pool('test', 'recovery');
+      broker = fixtureBroker(app, journal);
     }
   });
 
@@ -1110,8 +1116,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
         'SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal'));
       assert.equal(after.rows.length, migrations.length);
       const registryRecovery = await readFile(new URL('../../migrations/0034_brain_registry_recovery.sql', import.meta.url), 'utf8');
-      assert.deepEqual(after.rows.at(-1), {
-        ordinal: migrations.length, name: '0034_brain_registry_recovery.sql', digest: sha256(registryRecovery),
+      assert.deepEqual(after.rows[31], {
+        ordinal: 32, name: '0034_brain_registry_recovery.sql', digest: sha256(registryRecovery),
       });
       assert.equal((await withConnection(db, sql => sql.query('SELECT count(*)::integer AS count FROM v2.brains'))).rows[0]?.count, 4);
       assert.equal(await brainRegistrySchemaDigest(db), await brainRegistrySchemaDigest(admin));

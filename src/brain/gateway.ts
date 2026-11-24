@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { canonicalDigest } from '../contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../contracts/digests.ts';
 import type { ContextCollector } from '../context/collection.ts';
 import type { BrainAdapter, Binding, CredentialProvider } from './adapter.ts';
 import { BindingSchema, CredentialSchema, RecallReplySchema, RetrieveReplySchema } from './adapter.ts';
@@ -9,6 +9,7 @@ import {
   BRAIN_PORT_VERSION, CallReceiptSchema, CapabilityManifestSchema, EvidenceQuerySchema,
 } from './port.ts';
 import type { BrainReadPort, CapabilityManifest, CitedHit, CitedMemory, EvidenceQuery, Failure, Operation, Result, Usage } from './port.ts';
+import { bindPrivateForward } from './issuance.ts';
 import { verifyCandidate } from './verification.ts';
 
 type Data = CapabilityManifest | (CitedHit | CitedMemory)[];
@@ -19,7 +20,7 @@ const BindingKeySchema = z.object({
 });
 const routeKey = (scope: unknown, brainScope: unknown, brain: string) => canonicalDigest([scope, brainScope, brain]);
 
-export type RouteConfig = { binding: unknown; adapter: BrainAdapter };
+export type RouteConfig = { binding: unknown; adapter: BrainAdapter; maxResults?: number };
 type Inspect = ReturnType<typeof createCallRegistry>['inspect'];
 
 type SearchRequest = Parameters<BrainAdapter['search']>[0];
@@ -29,7 +30,7 @@ type Authorizations = WeakMap<SearchRequest, {
 
 // Only mint is passed to the Activity. Gateway construction stays with trusted composition.
 export function createActivityBrainCalls(authority: ActivityBrainAuthority, now = Date.now) {
-  const { mint, inspect } = createCallRegistry(authority, now);
+  const { mint, inspect, resolveBound } = createCallRegistry(authority, now);
   const searchAuthorizations: Authorizations = new WeakMap();
   async function verifySearchAuthorization(request: SearchRequest, signal: AbortSignal, manifest: CapabilityManifest) {
     const authorization = searchAuthorizations.get(request);
@@ -38,7 +39,7 @@ export function createActivityBrainCalls(authority: ActivityBrainAuthority, now 
     return authorization.reauthorize();
   }
   return Object.freeze({
-    mint, verifySearchAuthorization,
+    mint, resolveBound, verifySearchAuthorization,
     createGateway: Object.freeze((collector: ContextCollector, credentials: CredentialProvider, routes: readonly RouteConfig[]) => {
       const gateway = new BrainGateway(searchAuthorizations, inspect, collector, credentials, routes, now);
       return Object.freeze(gateway);
@@ -47,7 +48,7 @@ export function createActivityBrainCalls(authority: ActivityBrainAuthority, now 
 }
 
 class BrainGateway implements BrainReadPort {
-  #routes = new Map<string, { binding: Binding; adapter: BrainAdapter; manifestDigest: string; routeDigest: string }>();
+  #routes = new Map<string, { binding: Binding; adapter: BrainAdapter; manifestDigest: string; routeDigest: string; maxResults: number }>();
   #inspect: Inspect;
 
   #searchAuthorizations: Authorizations;
@@ -67,7 +68,7 @@ class BrainGateway implements BrainReadPort {
       seen.add(key);
       const parsed = BindingSchema.safeParse(route.binding);
       if (parsed.success) this.#routes.set(key, {
-        binding: parsed.data, adapter: route.adapter,
+        binding: parsed.data, adapter: route.adapter, maxResults: route.maxResults ?? 64,
         routeDigest: canonicalDigest(parsed.data), manifestDigest: canonicalDigest(parsed.data.manifest),
       });
     }
@@ -136,6 +137,8 @@ class BrainGateway implements BrainReadPort {
       if (operation === 'propose') return { kind: 'unsupported' };
       if (!route) return { kind: 'unavailable' };
       const { adapter, binding, manifestDigest, routeDigest } = route;
+      if (initial.registry && (initial.registry.datasetId !== binding.dataset.id
+          || initial.registry.manifestDigest !== manifestDigest || binding.limits.attempts !== 1)) return { kind: 'denied' };
       const { manifest, limits } = binding;
       const activated = CapabilityManifestSchema.safeParse(adapter.activatedManifest);
       if (!activated.success || canonicalDigest(activated.data) !== manifestDigest) return { kind: 'unsupported' };
@@ -145,15 +148,20 @@ class BrainGateway implements BrainReadPort {
       if (!bound.pinRoute(routeDigest)) return { kind: 'denied' };
       if (operation === 'capabilities') return { kind: 'ok', value: CapabilityManifestSchema.parse(manifest) };
       if (!manifest.operations.some(action => action === operation)) return { kind: 'unsupported' };
-      if (!query || Buffer.byteLength(query.text) > limits.queryBytes) return { kind: 'invalid' };
+      if (!query || query.limit > route.maxResults || Buffer.byteLength(query.text) > limits.queryBytes) return { kind: 'invalid' };
       if (!manifest.retrievalOnlyModes.includes(query.mode)) return { kind: 'unsupported' };
       if (!this.collector.allowsCitationPurpose(bound.request.purpose)) return { kind: 'denied' };
 
       for (let attempt = 0; attempt < limits.attempts; attempt++) {
-        const live = await bound.reauthorize(signal);
+        const search = initial.registry && {
+          origin: new URL(binding.endpoint).origin, mode: query.mode, queryDigest: sha256(query.text),
+          topK: query.limit, deadline,
+        };
+        const live = await bound.reauthorize(signal, search);
         checkTime();
-        if (!live) return { kind: 'denied' };
-        const credential = CredentialSchema.safeParse(await this.credentials(live.context, BindingSchema.parse(binding), signal)).data;
+        if (!live || (search && !live.ticket)) return { kind: 'denied' };
+        const supplied = await this.credentials(live.context, BindingSchema.parse(binding), signal, live.ticket);
+        const credential = CredentialSchema.safeParse(supplied).data;
         checkTime();
         const authorized = await bound.reauthorize(signal);
         checkTime();
@@ -174,6 +182,7 @@ class BrainGateway implements BrainReadPort {
           datasetId: binding.dataset.id, credential: Object.freeze(CredentialSchema.parse(credential)),
           deadline, maxResponseBytes: limits.responseBytes,
         });
+        if (search && !bindPrivateForward(supplied, request, bound.request.correlationId)) return { kind: 'denied' };
         this.#searchAuthorizations.set(request, { signal, manifestDigest, reauthorize: async () => {
           const current = await this.#inspect(call, operation)?.reauthorize(signal);
           checkTime();

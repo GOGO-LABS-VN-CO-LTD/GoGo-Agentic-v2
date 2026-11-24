@@ -7,9 +7,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import pg from 'pg';
-import { migrate, migrations, recovery014Migrations, postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
+import { migrate, migrations, recovery014Migrations, recovery033Migrations, postgresPool, scopeKey,
+  withConnection } from '../../src/persistence/postgres.ts';
 import type { Connection, ConnectionPool } from '../../src/persistence/postgres.ts';
-import { FileDenialJournal, genesis, Recovery } from '../../src/persistence/journal.ts';
+import { FileDenialJournal, genesis, Recovery, registryDenial } from '../../src/persistence/journal.ts';
 import type { Denial } from '../../src/persistence/journal.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { currentOrder, lockGoal, workflowBlockRecorded } from '../../src/persistence/commands.ts';
@@ -31,9 +32,9 @@ void test('G3 migrations follow the launcher and Goal recovery migrations', asyn
 });
 
 void test('V2-014 preserves the S2 recovery cut when registering S3', async () => {
-  assert.deepEqual(migrations.slice(-7), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
+  assert.deepEqual(migrations.slice(-8), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
     '0030_notice_openrouter.sql', '0031_brain_turn_records.sql', '0032_brain_snapshots.sql',
-    '0033_brain_provider_bindings.sql']);
+    '0033_brain_provider_bindings.sql', '0034_brain_registry_recovery.sql']);
   assert.deepEqual(recovery014Migrations, [...migrations.slice(0, migrations.indexOf('0026_policy.sql') + 1), '0027_policy_recovery.sql']);
   const recovery = await readFile(new URL('../../migrations/0027_policy_recovery.sql', import.meta.url), 'utf8');
   assert.equal(recovery.trim().split(';').filter(Boolean).length, 1);
@@ -76,6 +77,57 @@ void test('A3S10-F-05 recovery accepts only exact rehearsed prefixes and their c
       }
     });
   }
+});
+
+void test('A-06 recovery/033 accepts only the pinned 0033/0034 ledgers before writing', async t => {
+  assert.deepEqual(recovery033Migrations, migrations);
+  const approved = await Promise.all(migrations.map(async (name, index) => ({ ordinal: index + 1, name,
+    digest: sha256(await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8')) })));
+  const cases = [
+    ['0033', approved.slice(0, -1), true],
+    ['0034', approved, true],
+    ['0032', approved.slice(0, -2), false],
+    ['truncated', approved.slice(0, 12), false],
+    ['extra', [...approved, { ordinal: approved.length + 1, name: '9999_extra.sql', digest: '0'.repeat(64) }], false],
+    ['reordered', approved.slice(0, -1).map((row, index, rows) => index === rows.length - 2 ? rows.at(-1)! :
+      index === rows.length - 1 ? rows.at(-2)! : row), false],
+    ['bad digest', approved.slice(0, -1).map((row, index) => index === 4 ? { ...row, digest: '0'.repeat(64) } : row), false],
+    ['0027', approved.slice(0, -1).map((row, index) => index === 4 ? { ...row, name: '0027_policy_recovery.sql' } : row), false],
+  ] as const;
+  for (const [label, initial, accepted] of cases) await t.test(label, async () => {
+    const history: { ordinal: number; name: string; digest: string }[] = initial.map(row => ({ ...row }));
+    const writes: string[] = [];
+    const pool: ConnectionPool = { end: () => Promise.resolve(), connect: () => Promise.resolve({
+      release() {},
+      query(statement, parameters = []) {
+        if (statement.startsWith('SELECT ordinal')) return Promise.resolve({ rows: [...history], rowCount: history.length });
+        if (statement.startsWith('INSERT INTO public.v2_migration_history')) {
+          const [ordinal, name, digest] = parameters as [number, string, string];
+          history.push({ ordinal, name, digest });
+        } else if (statement.startsWith('SELECT v2.begin_registry_restore()')
+          || !/^(BEGIN|COMMIT|ROLLBACK|SET LOCAL ROLE|SELECT |CREATE TABLE IF NOT EXISTS)/.test(statement)) {
+          writes.push(statement);
+        }
+        return Promise.resolve({ rows: [], rowCount: null });
+      },
+    }) };
+    if (accepted) {
+      await migrate(pool, undefined, 'recovery/033');
+      assert.equal(history.length, migrations.length);
+      assert.equal(history.at(-1)?.name, '0034_brain_registry_recovery.sql');
+      assert.equal(writes.length, initial.length === migrations.length ? 1 : 2);
+      if (initial.length !== migrations.length) assert.match(writes[0]!, /^-- A-06:/);
+      // The restore boundary also takes a new registry incarnation (stale snapshot tickets).
+      assert.match(writes.at(-1)!, /^SELECT v2\.begin_registry_restore\(\)$/);
+    } else {
+      await assert.rejects(migrate(pool, undefined, 'recovery/033'),
+        label === '0027' ? /unknown_migration_history/ :
+          label === '0032' || label === 'truncated' || label === 'extra'
+            ? /recovery_033_unapproved_prefix/ : /recovery_033_manifest_mismatch/);
+      assert.deepEqual(writes, []);
+      assert.deepEqual(history, initial);
+    }
+  });
 });
 
 void test('0009 keeps the migration role and brackets the policy function ownership transfers', async () => {
@@ -271,6 +323,56 @@ void test('JournalIdempotencyIntegrityAndInterruptedWitness', async t => {
   await assert.rejects(reopened.head(), /journal_truncated/);
 });
 
+void test('S-08 restore verifies the exact torn slot before changing the witness', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'registry-slot-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const witness = join(directory, 'witness');
+  const journal = new FileDenialJournal(directory, witness, Buffer.alloc(32, 1));
+  await journal.initialize();
+  const before = await readFile(witness);
+  const denial: Denial = { kind: 'revoke_grant', scope: gogo, targetId: 'grant', commandId: 'pending' };
+  const entry = await journal.append(denial);
+  const projected = { sequence: entry.sequence, hash: entry.hash };
+  await writeFile(witness, before);
+  // A DB that already claims the torn entry is not at its witnessed predecessor.
+  await assert.rejects(journal.append(denial, projected), /recovery_required/);
+  assert.deepEqual(await readFile(witness), before);
+  assert.deepEqual(await journal.append(denial, genesis), entry);
+  assert.deepEqual(await journal.head(), projected);
+});
+
+// F-01: a registry pending is opened only by the writer authorizer on the caller's own login (receipt + pending in
+// one transaction). Recovery refuses to open one or to return a durable result for one, callback or not; the
+// retry's reauthorization happens in that authorizer (PG suite: brain-registry-recovery.ts).
+void test('A-06 Recovery never opens or short-circuits a registry denial, with or without an authorizer', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'registry-retry-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const journal = new FileDenialJournal(directory, join(directory, 'witness'), Buffer.alloc(32, 6));
+  await journal.initialize();
+  const denial = registryDenial({ kind: 'revoke_brain_route_generation', scope: gogo,
+    environmentId: 'dev-fixture', callerScopeId: scopeKey(gogo), brainScopeId: scopeKey(gogo), brainId: 'brain',
+    generation: 1, expectedStatus: 'active', idempotencyKey: 'registry-retry',
+    eventId: '00000000-0000-4000-8000-000000000006', requester: brokerOwner.principal.subject,
+    correlationId: 'registry-retry', reason: 'grant_revoked' });
+  await journal.append(denial);
+  const head = await journal.head();
+  const connection: Connection = {
+    query(sql) {
+      const rows = sql.startsWith('SELECT watermark')
+        ? [{ watermark: head.sequence, head: head.hash, is_open: true, pending: null,
+          restore_required: false, registry_incarnation: 1 }] : [];
+      return Promise.resolve({ rows, rowCount: rows.length });
+    },
+    release() {},
+  };
+  const recovery = new Recovery({ connect: () => Promise.resolve(connection), end: () => Promise.resolve() }, journal);
+  let calls = 0;
+  await assert.rejects(recovery.apply(denial, () => { calls++; return Promise.resolve(); }), /registry_writer_required/);
+  await assert.rejects(recovery.apply(denial), /registry_writer_required/);
+  assert.equal(calls, 0, 'no caller-supplied callback can stand in for the writer authorizer');
+  assert.deepEqual(await journal.head(), head, 'nothing appended');
+});
+
 void test('ArtifactEnvelopeBindsKeyScopeBrainAndEvidence', async () => {
   const plaintext = Buffer.from('synthetic artifact');
   const reference = { evidenceId: 'fixture-artifact', revision: 1, digest: sha256(plaintext) };
@@ -296,6 +398,9 @@ void test('F-03 retrying a pending denial cannot reopen an unreconciled restore'
   const denials: Record<string, unknown>[] = [];
   const connection: Connection = {
     query(sql, parameters = []) {
+      if (sql.includes('begin_registry_restore') || sql.includes('complete_registry_restore')) {
+        return Promise.reject(new Error('0034_function_called_on_recovery_014_schema'));
+      }
       if (sql.startsWith('SELECT watermark')) return Promise.resolve({ rows: [{ ...state }], rowCount: 1 });
       if (sql.startsWith('SELECT sequence')) return Promise.resolve({ rows: denials, rowCount: denials.length });
       if (sql.startsWith('INSERT INTO v2.denials')) {

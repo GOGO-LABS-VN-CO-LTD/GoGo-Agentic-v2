@@ -14,8 +14,8 @@ import type {
 } from '../contracts/policy.ts';
 import { deny, id, ProductSchema, ScopeSchema, SubjectSchema } from '../contracts/scope.ts';
 import type { Product, Scope } from '../contracts/scope.ts';
-import { Recovery } from './journal.ts';
-import type { Denial, DenialJournal } from './journal.ts';
+import { DenialSchema, genesis, isRegistryDenial, Recovery, registryDenial, RegistryDenialInputSchema } from './journal.ts';
+import type { Denial, DenialJournal, RegistryDenial, RegistryDenialInput } from './journal.ts';
 import { postgresPool, requireTransaction, rollbackWith, scopeKey, tenantBinding, transaction, withConnection } from './postgres.ts';
 import type { ConnectionPool, DeploymentPolicy, JournalHead, Sql } from './postgres.ts';
 import { PrincipalBroker, receipt } from './principal-broker.ts';
@@ -366,9 +366,86 @@ export class PolicyAdmin {
   }
 }
 
-// The runtime owns three dedicated logins. Bootstrap provisioning uses a separate entry point.
+export type RegistryRecoveryRequest = Omit<RegistryDenialInput, 'requester'>;
+
+/**
+ * Registry revocations use the same durable pending -> journal -> projection protocol as grant revocation.
+ * F-03: the authorizer runs on the caller's own login under the kind's entry role (EXECUTE is granted to
+ * v2_registry_route_writer or v2_registry_credential_writer only). In that one transaction it takes the recovery
+ * lock and the gate row, checks CAS and every key the replay will insert (S-01), writes the receipt and opens the
+ * pending. Recovery (the recovery login) then appends to custody and replays; it never opens a registry pending.
+ */
+
+const authorizerResult = z.object({ state: z.enum(['pending', 'replayed']), denial: z.unknown() });
+const registryRefusals = new Set(['brain_registry_scope_unavailable', 'brain_registry_revoke_conflict',
+  'brain_credential_revoke_conflict', 'brain_registry_command_conflict', 'brain_registry_recovery_receipt_conflict']);
+
+export class RegistryRecovery {
+  constructor(private readonly principals: BoundPrincipals, private readonly recovery: Recovery,
+    private readonly routeWriter: ConnectionPool, private readonly credentialWriter: ConnectionPool) {}
+
+  async apply(context: TenantContext, input: RegistryRecoveryRequest): Promise<RegistryDenial> {
+    requireContext(context, context.principal.scope, context.scopeEpoch);
+    const denial = registryDenial(RegistryDenialInputSchema.parse({
+      ...input,
+      requester: context.principal.subject,
+    }));
+    if (denial.callerScopeId !== scopeKey(context.principal.scope)
+        || canonicalDigest(denial.scope) !== canonicalDigest(context.principal.scope)) {
+      return deny('brain_registry_scope_unavailable');
+    }
+    const authorize = async (replayOnly = false) => {
+      let head: JournalHead | undefined;
+      try {
+        head = await this.principals.head();
+      } catch (error) {
+        if (!(error instanceof Error && error.message === 'journal_unwitnessed_tail')) throw error;
+        // NULL expected head permits only an already-pending command. The SQL writer still binds identity under the lock.
+      }
+      const route = denial.kind === 'revoke_brain_route_generation';
+      try {
+        return await withConnection(route ? this.routeWriter : this.credentialWriter, client => transaction(client, async sql => {
+          await sql.query(route ? 'SET LOCAL ROLE v2_registry_route_writer' : 'SET LOCAL ROLE v2_registry_credential_writer');
+          await this.principals.bind(sql, context, accessControl, head ?? genesis);
+          const { rows } = await sql.query(route ? 'SELECT v2.authorize_brain_route_recovery($1,$2,$3) AS result'
+            : 'SELECT v2.authorize_brain_credential_recovery($1,$2,$3) AS result', [denial, head?.sequence ?? null, head?.hash ?? null]);
+          const result = authorizerResult.parse(rows[0]?.result);
+          const authorized = DenialSchema.parse(result.denial);
+          if (!isRegistryDenial(authorized) || authorized.commandId !== denial.commandId
+              || authorized.commandDigest !== denial.commandDigest) return deny('brain_registry_revoke_not_authorized');
+          if (replayOnly && result.state !== 'replayed') return deny('recovery_required');
+          return { state: result.state, denial: authorized };
+        }));
+      } catch (error) {
+        if (error instanceof Error && registryRefusals.has(error.message)) return deny('brain_registry_revoke_not_authorized');
+        throw error;
+      }
+    };
+    try {
+      const authorized = await authorize();
+      if (authorized.state === 'pending') await this.recovery.apply(authorized.denial);
+      return authorized.denial;
+    } catch (error) {
+      // Another exact caller may have advanced the head since the read, or reopened after authorization.
+      if (!(error instanceof Error && ['registry_writer_required', 'recovery_required'].includes(error.message))) throw error;
+      return (await authorize(true)).denial;
+    }
+  }
+
+  revokeRoute(context: TenantContext,
+    input: Omit<Extract<RegistryDenialInput, { kind: 'revoke_brain_route_generation' }>, 'requester' | 'kind'>) {
+    return this.apply(context, { ...input, kind: 'revoke_brain_route_generation' });
+  }
+
+  revokeCredential(context: TenantContext,
+    input: Omit<Extract<RegistryDenialInput, { kind: 'revoke_brain_principal_credential' }>, 'requester' | 'kind'>) {
+    return this.apply(context, { ...input, kind: 'revoke_brain_principal_credential' });
+  }
+}
+
+// The runtime owns dedicated policy, recovery and registry writer logins. Bootstrap provisioning uses a separate entry point.
 export async function createPolicyPersistence<Credential>(options: {
-  connections: { app: string; runtimeAdmin: string; recovery: string };
+  connections: { app: string; runtimeAdmin: string; recovery: string; routeWriter: string; credentialWriter: string };
   deployment: DeploymentPolicy;
   journal: DenialJournal;
   verify: CredentialVerifier<Credential>;
@@ -387,10 +464,13 @@ export async function createPolicyPersistence<Credential>(options: {
     const app = open(options.connections.app, 2);
     const runtimeAdmin = open(options.connections.runtimeAdmin, 1);
     const recoveryPool = open(options.connections.recovery, 1);
+    const routeWriter = open(options.connections.routeWriter, 1);
+    const credentialWriter = open(options.connections.credentialWriter, 1);
     const principals = new PrincipalBroker(app, options.journal, deployment, options.verify, telegramProduct);
     const recovery = new Recovery(recoveryPool, options.journal);
     return {
       principals, gate: new PolicyGate(principals, options.signal), admin: new PolicyAdmin(principals, runtimeAdmin, recovery, options.signal),
+      registry: new RegistryRecovery(principals, recovery, routeWriter, credentialWriter),
       async close() { await Promise.all(pools.map(pool => pool.end())); },
     };
   } catch (error) {

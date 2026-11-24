@@ -46,8 +46,9 @@ function requireD1Contract(sql: string): void {
 }
 
 void test('D1 migration is ordinal 0033 and registered after the signed 0032 history', async () => {
-  assert.equal(migrations.at(-2), '0032_brain_snapshots.sql');
-  assert.equal(migrations.at(-1), '0033_brain_provider_bindings.sql');
+  assert.equal(migrations.at(-3), '0032_brain_snapshots.sql');
+  assert.equal(migrations.at(-2), '0033_brain_provider_bindings.sql');
+  assert.equal(migrations.at(-1), '0034_brain_registry_recovery.sql');
   requireD1Contract(await readFile(migrationUrl, 'utf8'));
 });
 
@@ -63,8 +64,8 @@ void test('D1 P0/P1 structural mutants are rejected by the offline contract orac
   for (const mutant of mutants) assert.throws(() => requireD1Contract(mutant), assert.AssertionError);
 });
 
-void test('D1 exact 0032 history prefix applies 0033 once with the signed byte checksum', async () => {
-  const prefix = migrations.slice(0, -1);
+void test('D1 exact 0032 history prefix still applies signed 0033 once before 0034', async () => {
+  const prefix = migrations.slice(0, -2);
   const history = await Promise.all(prefix.map(async (name, index) => ({
     ordinal: index + 1, name, digest: sha256(await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8')),
   })));
@@ -87,7 +88,7 @@ void test('D1 exact 0032 history prefix applies 0033 once with the signed byte c
   await migrate(pool);
   const source = await readFile(migrationUrl, 'utf8');
   assert.deepEqual(writes, [source]);
-  assert.deepEqual(history.at(-1), {
-    ordinal: migrations.length, name: '0033_brain_provider_bindings.sql', digest: sha256(source),
+  assert.deepEqual(history.at(-2), {
+    ordinal: migrations.length - 1, name: '0033_brain_provider_bindings.sql', digest: sha256(source),
   });
 });

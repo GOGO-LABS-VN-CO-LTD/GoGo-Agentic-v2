@@ -3,16 +3,111 @@ import { open, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { canonicalDigest, canonicalize } from '../contracts/digests.ts';
-import { deny, digest, id, ScopeSchema } from '../contracts/scope.ts';
+import { deny, digest, id, revision, ScopeSchema, SubjectSchema } from '../contracts/scope.ts';
 import { JournalHeadSchema, scopeKey, transaction, transactionIO, withConnection } from './postgres.ts';
 import type { ConnectionPool, DenialAuthority, JournalHead, Sql } from './postgres.ts';
 
 const target = { commandId: id, scope: ScopeSchema, targetId: id };
+const registryTarget = {
+  ...target,
+  commandDigest: digest,
+  environmentId: id,
+  callerScopeId: z.string().min(1).max(1024),
+  brainScopeId: z.string().min(1).max(1024),
+  brainId: id,
+  generation: revision.refine(value => value > 0),
+  idempotencyKey: id,
+  eventId: z.uuid(),
+  requester: SubjectSchema,
+  correlationId: id,
+  reason: id,
+};
+const GrantReferenceSchema = z.strictObject({ grantId: id, revision, revokeEpoch: revision });
+// The credential cohort a route revoke closes, observed by the SQL authorizer under the route lock (F-04).
+const CohortMappingSchema = z.strictObject({ principalId: id, actorId: id, credentialEpoch: revision, grantId: id,
+  grantRevision: revision, grantEpoch: revision });
+const routeStatus = z.enum(['staged', 'active', 'quiesced', 'revoked']);
+// S-03: `baseline` imports a revoke the pre-journal 0033 path already committed; route baselines expect 'revoked'.
+const baselineMatches = (value: { expectedStatus: string; baseline?: true | undefined }) => (value.expectedStatus === 'revoked') === (value.baseline === true);
 export const DenialSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...target, kind: z.literal('revoke_grant') }),
   z.strictObject({ ...target, kind: z.literal('tombstone_document'), brainId: id }),
+  z.strictObject({
+    ...registryTarget,
+    kind: z.literal('revoke_brain_route_generation'),
+    expectedStatus: routeStatus,
+    baseline: z.literal(true).optional(),
+    affectedCredentials: z.array(CohortMappingSchema).optional(),
+  }).refine(baselineMatches, 'invalid_registry_baseline'),
+  z.strictObject({
+    ...registryTarget,
+    kind: z.literal('revoke_brain_principal_credential'),
+    principalId: id,
+    actorId: id,
+    expectedEpoch: revision,
+    markerEpoch: revision,
+    grant: GrantReferenceSchema,
+    baseline: z.literal(true).optional(),
+  }).refine(value => value.markerEpoch === value.expectedEpoch + 1, 'invalid_registry_marker_epoch'),
 ]);
 export type Denial = z.infer<typeof DenialSchema>;
+export type RegistryDenial = Extract<Denial, { kind: `revoke_brain_${string}` }>;
+
+const RegistryRouteInputSchema = z.strictObject({
+  kind: z.literal('revoke_brain_route_generation'),
+  scope: ScopeSchema,
+  environmentId: id,
+  callerScopeId: z.string().min(1).max(1024),
+  brainScopeId: z.string().min(1).max(1024),
+  brainId: id,
+  generation: revision.refine(value => value > 0),
+  expectedStatus: routeStatus,
+  baseline: z.literal(true).optional(),
+  idempotencyKey: id,
+  eventId: z.uuid(),
+  requester: SubjectSchema,
+  correlationId: id,
+  reason: id,
+});
+const RegistryCredentialInputSchema = z.strictObject({
+  kind: z.literal('revoke_brain_principal_credential'),
+  scope: ScopeSchema,
+  environmentId: id,
+  callerScopeId: z.string().min(1).max(1024),
+  brainScopeId: z.string().min(1).max(1024),
+  brainId: id,
+  generation: revision.refine(value => value > 0),
+  principalId: id,
+  actorId: id,
+  expectedEpoch: revision,
+  grant: GrantReferenceSchema,
+  baseline: z.literal(true).optional(),
+  idempotencyKey: id,
+  eventId: z.uuid(),
+  requester: SubjectSchema,
+  correlationId: id,
+  reason: id,
+});
+export const RegistryDenialInputSchema = z.discriminatedUnion('kind', [RegistryRouteInputSchema, RegistryCredentialInputSchema]);
+export type RegistryDenialInput = z.infer<typeof RegistryDenialInputSchema>;
+
+export function registryRecoveryCommandId(input: Pick<RegistryDenialInput, 'environmentId' | 'callerScopeId' | 'idempotencyKey'>) {
+  return canonicalDigest({ namespace: 'brain_registry_recovery', environmentId: input.environmentId,
+    callerScopeId: input.callerScopeId, idempotencyKey: input.idempotencyKey });
+}
+
+export function registryDenial(input: RegistryDenialInput): RegistryDenial {
+  const parsed = RegistryDenialInputSchema.parse(input);
+  if (parsed.kind === 'revoke_brain_route_generation' && !baselineMatches(parsed)) return deny('invalid_registry_baseline');
+  const commandId = registryRecoveryCommandId(parsed);
+  const body = parsed.kind === 'revoke_brain_route_generation'
+    ? { ...parsed, commandId, targetId: parsed.brainId }
+    : { ...parsed, commandId, targetId: parsed.principalId, markerEpoch: parsed.expectedEpoch + 1 };
+  return DenialSchema.parse({ ...body, commandDigest: canonicalDigest(body) }) as RegistryDenial;
+}
+export function isRegistryDenial(denial: Denial): denial is RegistryDenial {
+  return denial.kind === 'revoke_brain_route_generation' || denial.kind === 'revoke_brain_principal_credential';
+}
 const EntrySchema = z.strictObject({
   version: z.literal(1), sequence: z.int().positive(), previous: digest, denial: DenialSchema, hash: digest,
 });
@@ -22,7 +117,7 @@ export const genesis: Readonly<JournalHead> = Object.freeze({ sequence: 0, hash:
 
 export interface DenialJournal extends DenialAuthority {
   read(): Promise<{ entries: Entry[]; head: JournalHead }>;
-  append(denial: Denial, expected?: JournalHead): Promise<Entry>;
+  append(denial: Denial, expected?: JournalHead, mode?: 'restore'): Promise<Entry>;
 }
 
 export class FileDenialJournal implements DenialJournal {
@@ -102,7 +197,7 @@ export class FileDenialJournal implements DenialJournal {
 
   async head(): Promise<JournalHead> { return (await this.read()).head; }
 
-  async append(input: Denial, expected?: JournalHead): Promise<Entry> {
+  async append(input: Denial, expected?: JournalHead, mode?: 'restore'): Promise<Entry> {
     const denial = DenialSchema.parse(input);
     const lock = join(this.directory, 'writer.lock');
     const handle = await open(lock, 'wx', 0o600);
@@ -112,10 +207,15 @@ export class FileDenialJournal implements DenialJournal {
       if (previous && canonicalDigest(previous.denial) !== canonicalDigest(denial)) return deny('denial_command_conflict');
       if (expected) {
         const prefix = expected.sequence === 0 ? genesis.hash : entries[expected.sequence - 1]?.hash;
-        if (prefix !== expected.hash || (previous ? previous.sequence !== head.sequence
-          || head.sequence < expected.sequence || head.sequence > expected.sequence + 1 : head.sequence !== expected.sequence)) {
-          return deny('recovery_required');
+        if (prefix !== expected.hash) return deny('recovery_watermark_mismatch');
+        if (!previous && head.sequence !== expected.sequence) return deny('recovery_required');
+        if (previous) {
+          // A snapshot can be taken either before projecting the pending entry or just before reopening.
+          const inSlot = previous.sequence === expected.sequence || previous.sequence === expected.sequence + 1;
+          const witnessedSuffix = mode === 'restore' && head.sequence === witness.sequence;
+          if (!inSlot || (!witnessedSuffix && previous.sequence !== head.sequence)) return deny('recovery_required');
         }
+        if (head.sequence !== witness.sequence && expected.sequence !== witness.sequence) return deny('recovery_required');
       }
       if (head.sequence !== witness.sequence) {
         // The only recoverable unwitnessed tail is this same pending command.
@@ -142,10 +242,15 @@ export class FileDenialJournal implements DenialJournal {
 
 const gateRow = z.object({
   watermark: z.coerce.number().int().nonnegative(), head: digest, is_open: z.boolean(), pending: DenialSchema.nullable(),
-  restore_required: z.boolean(),
+  restore_required: z.boolean(), registry_incarnation: z.coerce.number().int().positive().nullish()
+    .transform(value => value ?? undefined),
 });
 async function gate(sql: Sql) {
-  const result = await sql.query('SELECT watermark, head, is_open, pending, restore_required FROM v2.recovery_gate WHERE singleton FOR UPDATE');
+  // to_jsonb keeps this runtime compatible with the pinned recovery/014 schema,
+  // which predates registry_incarnation.
+  const result = await sql.query(`SELECT watermark, head, is_open, pending, restore_required,
+    (to_jsonb(gate)->>'registry_incarnation')::bigint AS registry_incarnation
+    FROM v2.recovery_gate gate WHERE singleton FOR UPDATE`);
   return gateRow.parse(result.rows[0]);
 }
 
@@ -177,6 +282,9 @@ export class Recovery {
           row.sequence, d.commandId, scopeKey(d.scope), d.kind,
           d.kind === 'tombstone_document' ? d.brainId : null, d.targetId, row.hash,
         ]);
+        if (d.kind === 'revoke_brain_route_generation' || d.kind === 'revoke_brain_principal_credential') {
+          await sql.query('SELECT v2.replay_brain_registry_denial($1,$2,$3)', [row.sequence, row.hash, d]);
+        }
         await sql.query('UPDATE v2.recovery_gate SET watermark=$1, head=$2 WHERE singleton', [row.sequence, row.hash]);
       });
       await afterEntry?.(row.sequence);
@@ -193,6 +301,43 @@ export class Recovery {
     })) {
       return deny('recovery_denial_proof_mismatch');
     }
+    const registryEntries = entries.filter(entry => entry.denial.kind === 'revoke_brain_route_generation'
+      || entry.denial.kind === 'revoke_brain_principal_credential');
+    if (registryEntries.length > 0) {
+      // F-05: the typed columns the tombstone triggers and proofs key on are compared with the signed entry too.
+      const registryProof = await client.query(`SELECT sequence, entry_hash, denial, command_id, command_digest, kind,
+          environment_id, caller_scope_id, brain_scope_id, brain_id, generation::text AS generation, expected_status,
+          principal_id, actor_id, expected_epoch::text AS expected_epoch, marker_epoch::text AS marker_epoch,
+          event_id::text AS event_id, idempotency_key, grant_id, grant_revision::text AS grant_revision,
+          grant_epoch::text AS grant_epoch, baseline
+        FROM v2.brain_registry_denials ORDER BY sequence`);
+      const text = (value: string | number | boolean | null | undefined) => value === undefined || value === null ? null : String(value);
+      if (registryProof.rows.length !== registryEntries.length || registryProof.rows.some((row, index) => {
+        const entry = registryEntries[index];
+        if (!entry || !isRegistryDenial(entry.denial)) return true;
+        const parsed = DenialSchema.safeParse(row.denial);
+        const d = entry.denial;
+        const credential = d.kind === 'revoke_brain_principal_credential' ? d : undefined;
+        return Number(row.sequence) !== entry.sequence || row.entry_hash !== entry.hash || !parsed.success
+          || canonicalDigest(parsed.data) !== canonicalDigest(d)
+          || row.command_id !== d.commandId || row.command_digest !== d.commandDigest || row.kind !== d.kind
+          || row.environment_id !== d.environmentId || row.caller_scope_id !== d.callerScopeId
+          || row.brain_scope_id !== d.brainScopeId || row.brain_id !== d.brainId || row.generation !== String(d.generation)
+          || text(row.expected_status as string | null) !== text(d.kind === 'revoke_brain_route_generation' ? d.expectedStatus : null)
+          || text(row.principal_id as string | null) !== text(credential?.principalId) || text(row.actor_id as string | null) !== text(credential?.actorId)
+          || text(row.expected_epoch as string | null) !== text(credential?.expectedEpoch)
+          || text(row.marker_epoch as string | null) !== text(credential?.markerEpoch)
+          || String(row.event_id).toLowerCase() !== d.eventId.toLowerCase() || row.idempotency_key !== d.idempotencyKey
+          || text(row.grant_id as string | null) !== text(credential?.grant.grantId)
+          || text(row.grant_revision as string | null) !== text(credential?.grant.revision)
+          || text(row.grant_epoch as string | null) !== text(credential?.grant.revokeEpoch)
+          || row.baseline !== (d.baseline === true);
+      })) return deny('recovery_registry_proof_mismatch');
+      for (const entry of registryEntries) {
+        const effect = await client.query('SELECT v2.brain_registry_denial_effective($1) AS effective', [entry.denial]);
+        if (effect.rows[0]?.effective !== true) return deny('recovery_registry_effect_mismatch');
+      }
+    }
     return head;
   }
 
@@ -203,7 +348,19 @@ export class Recovery {
       if (current.restore_required !== reconciled) return deny('recovery_required');
       if (current.is_open || current.watermark !== expected.sequence || current.head !== expected.hash
         || independent.sequence !== expected.sequence || independent.hash !== expected.hash) return deny('recovery_watermark_mismatch');
-      await sql.query('UPDATE v2.recovery_gate SET is_open=true, pending=NULL, restore_required=false WHERE singleton');
+      if (reconciled) {
+        if (current.registry_incarnation === undefined) {
+          await sql.query('UPDATE v2.recovery_gate SET is_open=true, pending=NULL, restore_required=false WHERE singleton');
+        } else {
+          const completed = await sql.query(`SELECT v2.complete_registry_restore($1,$2,$3) AS completed
+            /* is_open=true, pending=NULL, restore_required=false */`, [
+            expected.sequence, expected.hash, current.registry_incarnation,
+          ]);
+          if (completed.rows.length > 0 && completed.rows[0]?.completed !== true) return deny('recovery_watermark_mismatch');
+        }
+      } else {
+        await sql.query('UPDATE v2.recovery_gate SET is_open=true, pending=NULL WHERE singleton');
+      }
     });
   }
 
@@ -220,6 +377,9 @@ export class Recovery {
           if (current.pending || current.watermark !== head.sequence || current.head !== head.hash) {
             return deny('recovery_required');
           }
+          // F-01: a registry pending is opened only by its writer authorizer (receipt + pending in one transaction
+          // on the caller's login). Recovery never opens one, retried or not.
+          if (isRegistryDenial(denial)) return deny('registry_writer_required');
           const previous = entries.find(entry => entry.denial.commandId === denial.commandId);
           if (previous) {
             if (canonicalDigest(previous.denial) !== canonicalDigest(denial)) return deny('denial_command_conflict');
@@ -229,7 +389,9 @@ export class Recovery {
           await sql.query('UPDATE v2.recovery_gate SET is_open=false, pending=$1 WHERE singleton', [denial]);
         } else {
           if (!current.pending || canonicalDigest(current.pending) !== canonicalDigest(denial)) return deny('recovery_required');
-          if (authorize && (await sql.query('SELECT v2.has_pending_revocation_receipt() AS authorized')).rows[0]?.authorized !== true) {
+          // A registry pending always needs its exact receipt, whether or not the caller passed an authorizer.
+          if ((authorize || isRegistryDenial(denial))
+              && (await sql.query('SELECT v2.has_pending_revocation_receipt() AS authorized')).rows[0]?.authorized !== true) {
             return deny('recovery_required');
           }
         }
@@ -245,11 +407,28 @@ export class Recovery {
     await this.#exclusive(async client => {
       const current = await transaction(client, async sql => {
         const state = await gate(sql);
-        await sql.query('UPDATE v2.recovery_gate SET is_open=false, restore_required=true WHERE singleton');
+        if (state.pending) {
+          // The registry writer and current policy grant writer persist their receipt with the pending.
+          if ((isRegistryDenial(state.pending) || (state.registry_incarnation !== undefined && state.pending.kind === 'revoke_grant'))
+              && (await sql.query('SELECT v2.has_pending_revocation_receipt() AS authorized')).rows[0]?.authorized !== true) {
+            return deny('recovery_pending_unauthorized');
+          }
+        }
+        if (state.registry_incarnation === undefined) {
+          await sql.query('UPDATE v2.recovery_gate SET is_open=false, restore_required=true WHERE singleton');
+        } else {
+          await sql.query('SELECT v2.begin_registry_restore() /* restore_required=true */');
+        }
         await sql.query('SELECT v2.close_restored_goal_admission()');
         return state;
       });
-      if (current.pending) await this.journal.append(current.pending);
+      if (current.pending) {
+        // append verifies the HMAC chain, expected slot and witness under its writer lock.
+        await this.journal.append(current.pending, { sequence: current.watermark, hash: current.head }, 'restore');
+        // Custody now owns the exact entry. An interrupted restore may progress beyond it while replaying a suffix.
+        await transaction(client, sql => sql.query('UPDATE v2.recovery_gate SET pending=NULL WHERE singleton AND restore_required AND pending=$1',
+          [current.pending]));
+      }
       const head = await this.#replay(client, afterEntry);
       await reconcile(head);
       await this.#reopen(client, head, true);

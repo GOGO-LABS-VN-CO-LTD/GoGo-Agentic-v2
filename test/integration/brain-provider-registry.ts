@@ -6,7 +6,10 @@ import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import { bindTenantSettings, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
-import type { ConnectionBroker, ConnectionPool, DenialAuthority, Sql } from '../../src/persistence/postgres.ts';
+import type { ConnectionBroker, ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
+import { Recovery } from '../../src/persistence/journal.ts';
+import type { DenialJournal } from '../../src/persistence/journal.ts';
+import { PrincipalBroker, RegistryRecovery } from '../../src/persistence/policy.ts';
 import { CapabilityManifestSchema } from '../../src/brain/port.ts';
 import { RegisteredSourceSchema } from '../../src/brain/call.ts';
 import { fixtureDeployment, fixturePolicyDigest, provision, storeGrant } from './pg-fixture.ts';
@@ -16,8 +19,12 @@ export type BrainProviderRegistryDb = {
   admin: ConnectionPool;
   app: ConnectionPool;
   mutation: ConnectionPool;
+  route: ConnectionPool;
+  credential: ConnectionPool;
   broker: ConnectionBroker;
-  journal: DenialAuthority;
+  // A-06: registry revokes go through Recovery.apply, so the suite owns its database, journal and recovery login.
+  recovery: ConnectionPool;
+  journal: DenialJournal;
   owner: TenantContext;
   companyOwner: TenantContext;
   wrongActor: TenantContext;
@@ -108,7 +115,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
   async function mutate<T>(context: TenantContext, role: 'v2_registry_route_writer' | 'v2_registry_credential_writer',
     work: (sql: Sql) => Promise<T>) {
     const head = await db.journal.head();
-    return withConnection(db.mutation, client => transaction(client, async sql => {
+    return withConnection(role === 'v2_registry_route_writer' ? db.route : db.credential, client => transaction(client, async sql => {
       await sql.query(`SET LOCAL ROLE ${role}`);
       await bindTenantSettings(sql, context, accessControl, head, deployment);
       return work(sql);
@@ -124,9 +131,18 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
     return mutate(db.owner, 'v2_registry_route_writer', sql => sql.query('SELECT v2.activate_brain_route_generation($1,$2,$3) AS generation',
       [binding(generation), expected, observed]));
   };
-  const revokeRoute = (generation: number, receipt: ReturnType<typeof command>) =>
-    mutate(db.owner, 'v2_registry_route_writer', sql => sql.query("SELECT v2.revoke_brain_route_generation($1,'active',$2)",
-      [binding(generation), receipt]));
+  // A-06: the 0033 revoke entry points are no longer executable by runtime logins; revokes are journaled.
+  const registry = new RegistryRecovery(new PrincipalBroker(db.app, db.journal, fixtureDeployment,
+    () => Promise.reject(new Error('fixture context already verified'))), new Recovery(db.recovery, db.journal), db.route, db.credential);
+  const revocation = (receipt: ReturnType<typeof command> & { reason?: unknown }) => ({
+    scope: db.owner.principal.scope, environmentId, callerScopeId, brainScopeId: companyScopeId, brainId,
+    idempotencyKey: receipt.commandId, eventId: receipt.eventId, correlationId: receipt.correlationId,
+    reason: typeof receipt.reason === 'string' ? receipt.reason : 'operator_revoke' });
+  const revokeRouteDirect = () => mutate(db.owner, 'v2_registry_route_writer', sql =>
+    sql.query("SELECT v2.revoke_brain_route_generation($1,'active',$2)", [binding(1), command('direct-revoke')]));
+  const revokeRoute = (generation: number, receipt: ReturnType<typeof command>,
+    expectedStatus: 'staged' | 'active' = 'active') =>
+    registry.revokeRoute(db.owner, { ...revocation(receipt), generation, expectedStatus });
   const inspect = (query: string, parameters: unknown[] = []) =>
     withConnection(db.admin, sql => sql.query(query, parameters));
   // Roll back successful writes too, so each counterfactual starts from the same live fixture.
@@ -136,8 +152,8 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       try { await work(sql); } finally { await sql.query('ROLLBACK'); }
     });
   }
-  async function asRole(sql: Sql, role: 'v2_app' | 'v2_credential_provisioner' | 'v2_registry_route_writer'
-    | 'v2_registry_credential_writer', context = db.owner) {
+  async function asRole(sql: Sql, role: 'v2_app' | 'v2_credential_provisioner' | 'v2_registry_controller'
+    | 'v2_registry_route_writer' | 'v2_registry_credential_writer', context = db.owner) {
     await sql.query(`SET LOCAL ROLE ${role}`);
     await bindTenantSettings(sql, context, role === 'v2_app' ? reasonRead : accessControl,
       await db.journal.head(), deployment);
@@ -186,7 +202,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
   // Holds the route key R in another registry role's transaction and proves `probe` waits for it.
   async function holdRouteLock<T>(role: 'v2_registry_route_writer' | 'v2_registry_credential_writer',
     probe: () => Promise<T>, queryFragment: string) {
-    const holder = await db.mutation.connect();
+    const holder = await (role === 'v2_registry_route_writer' ? db.route : db.credential).connect();
     try {
       await holder.query('BEGIN');
       await holder.query(`SET LOCAL ROLE ${role}`);
@@ -243,6 +259,22 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
     }
   });
 
+  await t.test('A-06 runtime logins cannot commit a registry revoke outside Recovery.apply', async () => {
+    const appLogin = String((await withConnection(db.app, sql => sql.query('SELECT session_user AS login'))).rows[0]?.login);
+    const mutationLogin = String((await withConnection(db.mutation, sql => sql.query('SELECT session_user AS login'))).rows[0]?.login);
+    const routeLogin = String((await withConnection(db.route, sql => sql.query('SELECT session_user AS login'))).rows[0]?.login);
+    const credentialLogin = String((await withConnection(db.credential, sql => sql.query('SELECT session_user AS login'))).rows[0]?.login);
+    for (const role of ['v2_app', 'v2_runtime_admin', 'v2_registry_route_writer', 'v2_registry_credential_writer',
+      'v2_policy', 'v2_recovery', appLogin, mutationLogin, routeLogin, credentialLogin]) {
+      for (const entry of ['v2.revoke_brain_route_generation(jsonb,text,jsonb)',
+        'v2.revoke_brain_principal_credential(jsonb,bigint,jsonb)']) {
+        assert.equal((await inspect("SELECT has_function_privilege($1::name,$2,'EXECUTE') AS held", [role, entry])).rows[0]?.held,
+          false, `${role} executes ${entry}`);
+      }
+    }
+    await assert.rejects(revokeRouteDirect(), { code: '42501', message: 'permission denied for function revoke_brain_route_generation' });
+  });
+
   await t.test('S-16 rejects inherited broad memberships at migration time', async () => {
     const migration = await readFile(new URL('../../migrations/0033_brain_provider_bindings.sql', import.meta.url), 'utf8');
     const guard = migration.slice(0, migration.indexOf('GRANT USAGE ON SCHEMA'));
@@ -269,12 +301,18 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       String((await withConnection(pool, sql => sql.query('SELECT session_user AS login'))).rows[0]?.login);
     const appLogin = await sessionRole(db.app);
     const mutationLogin = await sessionRole(db.mutation);
-    for (const [login, inherited] of [[appLogin, 'v2_app'], [mutationLogin, 'v2_runtime_admin'],
+    const routeLogin = await sessionRole(db.route);
+    const credentialLogin = await sessionRole(db.credential);
+    for (const [login, forbidden] of [[routeLogin, 'v2_registry_credential_writer'], [credentialLogin, 'v2_registry_route_writer'],
       [mutationLogin, 'v2_registry_route_writer'], [mutationLogin, 'v2_registry_credential_writer']]) {
+      assert.deepEqual((await inspect("SELECT pg_has_role($1::name,$2::name,'MEMBER') AS member", [login, forbidden])).rows, [{ member: false }]);
+    }
+    for (const [login, inherited] of [[appLogin, 'v2_app'], [mutationLogin, 'v2_runtime_admin'],
+      [routeLogin, 'v2_registry_route_writer'], [credentialLogin, 'v2_registry_credential_writer']]) {
       assert.equal((await inspect("SELECT pg_has_role($1::name,$2::name,'MEMBER') AS member", [login, inherited])).rows[0]?.member, true);
     }
     for (const role of ['v2_credential_provisioner', 'v2_registry_controller', 'v2_app', 'v2_runtime_admin',
-      'v2_registry_audit', 'v2_registry_route_writer', 'v2_registry_credential_writer', appLogin, mutationLogin]) {
+      'v2_registry_audit', 'v2_registry_route_writer', 'v2_registry_credential_writer', appLogin, mutationLogin, routeLogin, credentialLogin]) {
       const allowed = ['v2_credential_provisioner', 'v2_registry_controller'].includes(role);
       const privileges = await inspect(`SELECT has_function_privilege($1::name,$2,'EXECUTE') AS held,
         (pg_has_role($1::name,'v2_registry_controller','MEMBER') OR
@@ -535,9 +573,20 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
     const advance = (expected: number, value: ReturnType<typeof credential>, receipt: ReturnType<typeof command>) =>
       mutate(db.owner, 'v2_registry_credential_writer', sql => sql.query('SELECT v2.advance_brain_credential_epoch($1,$2,$3,$4) AS epoch',
         [binding(1), expected, value, receipt]));
-    const revoke = (expected: number, receipt: ReturnType<typeof command>) =>
-      mutate(db.owner, 'v2_registry_credential_writer', sql => sql.query('SELECT v2.revoke_brain_principal_credential($1,$2,$3) AS epoch',
-        [{ ...binding(1), principalId: db.owner.principal.subject.principalId }, expected, receipt]));
+    // Returns the journaled marker epoch (expected + 1), as the 0033 entry point returned it.
+    const revoke = async (expected: number, receipt: ReturnType<typeof command>) => {
+      const denial = await registry.revokeCredential(db.owner, { ...revocation(receipt), generation: 1,
+        principalId: db.owner.principal.subject.principalId, actorId: db.owner.principal.subject.actorId,
+        expectedEpoch: expected, grant: { grantId: registryGrant.grantId, revision: registryGrant.revision,
+          revokeEpoch: registryGrant.revokeEpoch } });
+      assert.equal(denial.kind, 'revoke_brain_principal_credential');
+      const marker = await inspect(`SELECT status FROM v2.brain_principal_credentials
+        WHERE (environment_id,caller_scope_id,brain_scope_id,brain_id,generation,principal_id,credential_epoch)=
+          ($1,$2,$3,$4,1,$5,$6)`, [environmentId, callerScopeId, companyScopeId, brainId,
+        db.owner.principal.subject.principalId, expected + 1]);
+      assert.deepEqual(marker.rows, [{ status: 'revoked' }]);
+      return { rows: [{ epoch: String(denial.kind === 'revoke_brain_principal_credential' ? denial.markerEpoch : NaN) }] };
+    };
     const ack = (pending: number, receipt: ReturnType<typeof command>) =>
       mutate(db.owner, 'v2_registry_credential_writer', sql => sql.query(
         'SELECT v2.ack_brain_principal_credential_revocation($1,$2,$3) AS epoch',
@@ -638,7 +687,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       await issue(other);
       await assert.rejects(issue(other, issueReceipt), replayConflict);
       const winner = command('winning-consume');
-      const holder = await db.mutation.connect();
+      const holder = await db.credential.connect();
       try {
         await holder.query('BEGIN');
         await asRole(holder, 'v2_registry_credential_writer');
@@ -723,8 +772,12 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
     const advanceSql = 'SELECT v2.advance_brain_credential_epoch($1,3,$2,$3) AS epoch';
     const retireMapping = async (sql: Sql) => {
       const key = { ...binding(1), principalId: ticket.principalId };
+      // Rolled-back fixture setup inside one superuser transaction: only the 0033 function owner (NOLOGIN,
+      // never granted to a runtime login) may still run it; the journaled path is covered by the cohort above.
+      await asRole(sql, 'v2_credential_provisioner');
       await sql.query('SELECT v2.revoke_brain_principal_credential($1,2,$2)',
         [key, command('cohort-revoke', { reason: 'grant_revoked' })]);
+      await asRole(sql, 'v2_registry_credential_writer');
       await sql.query('SELECT v2.ack_brain_principal_credential_revocation($1,2,$2)', [key, command('cohort-ack')]);
     };
     for (const change of ['document-tombstone', 'contributor-tombstone', 'source-identity', 'grant-pin'] as const) {
@@ -791,7 +844,8 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       const target = fresh('route-revoked-ticket');
       await asRole(sql, 'v2_registry_credential_writer');
       await sql.query(issueSql, [target, command('before-route-revoke')]);
-      await asRole(sql, 'v2_registry_route_writer');
+      // Rolled-back fixture: the 0033 function owner stands in for the journaled replay inside one transaction.
+      await asRole(sql, 'v2_registry_controller');
       await sql.query("SELECT v2.revoke_brain_route_generation($1,'active',$2)",
         [binding(1), command('local-route-revoke', { reason: 'operator_revoke' })]);
       await asRole(sql, 'v2_registry_credential_writer');
@@ -814,21 +868,25 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
     await assert.rejects(holdRouteLock('v2_registry_credential_writer',
       () => activate(2, 99, command('activate-lock-probe')), 'activate_brain_route_generation'),
     { code: '40001', message: 'brain_registry_activation_conflict' });
-    const publisher = await db.mutation.connect();
+    const publisher = await db.route.connect();
     try {
       await publisher.query('BEGIN');
+      // A-06 lock order (design §1): a registry writer holds the shared gate lock before R, so a journaled revoke
+      // (gate FOR UPDATE, then R) serializes behind it at the gate.
       await publisher.query('SET LOCAL ROLE v2_registry_route_writer');
       await bindTenantSettings(publisher, db.owner, accessControl, await db.journal.head(), deployment);
-      await publisher.query(`SELECT pg_advisory_xact_lock(hashtextextended(concat_ws('|',$1::text,$2::text,$3::text,$4::text),0))`,
-        [environmentId, callerScopeId, companyScopeId, brainId]);
-      const losing = mutate(db.owner, 'v2_registry_route_writer', sql => sql.query(
-        "SELECT v2.revoke_brain_route_generation($1,'staged',$2)",
-        [binding(2), command('revoke-staged-2', { reason: 'operator_revoke' })]));
-      await waitForLock('revoke_brain_route_generation');
+      // An exact stage replay acquires the real writer's shared gate and route lock.
+      assert.deepEqual((await publisher.query('SELECT v2.stage_brain_route_generation($1,0,$2) AS generation',
+        [route1, staged1])).rows, [{ generation: '1' }]);
+      const headBefore = await db.journal.head();
+      const losing = revokeRoute(2, command('revoke-staged-2', { reason: 'operator_revoke' }), 'staged');
+      await waitForLock('recovery');
       assert.deepEqual((await publisher.query('SELECT v2.activate_brain_route_generation($1,1,$2) AS generation',
         [binding(2), await publishReceipt(t, 2, command('activate-2'))])).rows, [{ generation: '2' }]);
       await publisher.query('COMMIT');
-      await assert.rejects(losing, { code: '40001' });
+      // The serialized loser sees `active` instead of `staged` in the authorizer and nothing reaches the journal.
+      await assert.rejects(losing, { message: 'brain_registry_revoke_not_authorized' });
+      assert.deepEqual(await db.journal.head(), headBefore);
     } finally {
       await publisher.query('ROLLBACK').catch(() => undefined);
       publisher.release();
@@ -859,22 +917,23 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       'SELECT v2.advance_brain_credential_epoch($1,-1,$2,$3)',
       [binding(2), credential, command('successor-before-ack')]));
     await assert.rejects(advanceSuccessor(), { code: '40001', message: 'brain_credential_epoch_conflict' });
+    const ackReceipt = command('credential-ack-4');
     await mutate(db.owner, 'v2_registry_credential_writer', sql => sql.query(
       'SELECT v2.ack_brain_principal_credential_revocation($1,4,$2)',
-      [{ ...binding(1), principalId: credential.principalId }, command('credential-ack-4')]));
+      [{ ...binding(1), principalId: credential.principalId }, ackReceipt]));
     await assert.rejects(holdRouteLock('v2_registry_route_writer', () => mutate(db.owner, 'v2_registry_credential_writer',
       sql => sql.query('SELECT v2.advance_brain_credential_epoch($1,$2,$3,$4)',
         [binding(2), 7, credential, command('credential-lock-probe')])), 'advance_brain_credential_epoch'),
     { code: '40001', message: 'brain_credential_epoch_conflict' });
-    const provisioner = await db.mutation.connect();
+    const provisioner = await db.credential.connect();
     try {
       await provisioner.query('BEGIN');
       await provisioner.query('SET LOCAL ROLE v2_registry_credential_writer');
       await bindTenantSettings(provisioner, db.owner, accessControl, await db.journal.head(), deployment);
-      await provisioner.query(`SELECT pg_advisory_xact_lock(hashtextextended(concat_ws('|',$1::text,$2::text,$3::text,$4::text),0))`,
-        [environmentId, callerScopeId, companyScopeId, brainId]);
+      assert.deepEqual((await provisioner.query('SELECT v2.ack_brain_principal_credential_revocation($1,4,$2) AS epoch',
+        [{ ...binding(1), principalId: credential.principalId }, ackReceipt])).rows, [{ epoch: '4' }]);
       const revoking = revokeRoute(2, command('revoke-active-2', { reason: 'operator_revoke' }));
-      await waitForLock('revoke_brain_route_generation');
+      await waitForLock('recovery');
       assert.deepEqual((await provisioner.query('SELECT v2.advance_brain_credential_epoch($1,-1,$2,$3) AS epoch',
         [binding(2), credential, command('credential-route-2')])).rows, [{ epoch: '0' }]);
       await provisioner.query('COMMIT');

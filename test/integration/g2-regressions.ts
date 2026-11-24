@@ -208,6 +208,10 @@ export function launcherFixture(home: string, start: (input: string) => Promise<
   return { launched, launcher: new DockerLauncher(docker, {
     image, egressImage: image, operatorHome: home, daemonId: 'fixture-daemon', egressPrefix: 'fixture-egress',
     credentialState: join(home, 'credential-state'),
+    credentialBindings: {
+      [canonicalDigest(gogo)]: { codex: { operatorHome: home }, claude: { operatorHome: home } },
+      [canonicalDigest(productB)]: { codex: { operatorHome: home }, claude: { operatorHome: home } },
+    },
   }) };
 }
 

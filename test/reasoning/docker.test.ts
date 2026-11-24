@@ -19,7 +19,7 @@ import { createReasoningActivity } from '../../src/reasoning/activity.ts';
 import type { ReasoningStore, TurnRequest } from '../../src/reasoning/store.ts';
 import type { Collected } from '../../src/context/collection.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
-import { end, evidence, gogo, planPath, start } from '../contracts/fixtures.ts';
+import { end, evidence, gogo, planPath, productB, start } from '../contracts/fixtures.ts';
 import { launcherFixture } from '../integration/g2-regressions.ts';
 
 const image = 'sha256:' + 'a'.repeat(64);
@@ -44,6 +44,40 @@ void test('legacy launcher fixture releases a fully removed credential delivery 
   assert.equal((await prepared.start(token, t.signal)).code, PRE_TURN_AUTH_EXIT);
   assert.equal(await prepared.cleanup(), true);
   assert.equal(launcher.inventory.read(nonce)?.phase, 'released');
+});
+
+void test('legacy launcher fixture releases one provider turn before the next tenant starts', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'v2-legacy-launcher-handoff-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, '.codex'));
+  await writeFile(join(root, '.codex/auth.json'), '{}', { mode: 0o600 });
+  await mkdir(join(root, 'tree'));
+  const slots = new ProviderSlots(join(root, 'slots.sqlite'));
+  t.after(() => slots.close());
+  const tenantA = canonicalDigest(gogo);
+  const tenantB = canonicalDigest(productB);
+  const first = slots.claim('codex', tenantA, 'gogo-first', randomUUID());
+  assert.ok(first);
+  assert.equal(slots.enqueue('codex', tenantB, 'product-b'), false);
+  const launched: string[] = [];
+  const { launcher } = launcherFixture(root, text => {
+    launched.push(text);
+    return Promise.resolve(0);
+  });
+  const firstLaunch = await launcher.prepare(first, 'investigator', join(root, 'tree'),
+    JSON.stringify({ evidence: [{ ref: {}, text: 'gogo-first' }] }));
+  assert.equal((await firstLaunch.start(token, t.signal)).code, 0);
+  assert.equal(await firstLaunch.cleanup(), true, 'verified cleanup must release the provider slot');
+  slots.release(first);
+  const second = slots.claim('codex', tenantB, 'product-b', randomUUID());
+  assert.ok(second, 'the queued tenant must receive the provider after verified cleanup');
+  const secondLaunch = await launcher.prepare(second, 'investigator', join(root, 'tree'),
+    JSON.stringify({ evidence: [{ ref: {}, text: 'product-b' }] }));
+  assert.equal((await secondLaunch.start({ ...token, attemptId: 'attempt-2' }, t.signal)).code, 0);
+  assert.equal(await secondLaunch.cleanup(), true);
+  slots.release(second);
+  assert.deepEqual(launched, ['gogo-first', 'product-b']);
+  assert.equal(slots.read('codex'), null);
 });
 
 void test('Docker absence messages bind the exact object across legacy and daemon-get formats', () => {

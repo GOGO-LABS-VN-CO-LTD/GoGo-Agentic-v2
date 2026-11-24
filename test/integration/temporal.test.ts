@@ -83,7 +83,8 @@ function startProcess(t: TestContext, address: string, db: string, buildId: stri
   };
 }
 
-async function eventually<T>(signal: AbortSignal, description: string, read: () => Promise<T | null>): Promise<T> {
+async function eventually<T>(signal: AbortSignal, description: string, read: () => Promise<T | null>,
+  timeoutDiagnostic?: () => string): Promise<T> {
   const deadline = Date.now() + 80_000;
   while (Date.now() < deadline) {
     signal.throwIfAborted();
@@ -91,7 +92,7 @@ async function eventually<T>(signal: AbortSignal, description: string, read: () 
     if (result !== null) return result;
     await delay(100, undefined, { signal });
   }
-  return assert.fail('Timed out waiting for ' + description);
+  return assert.fail('Timed out waiting for ' + description + (timeoutDiagnostic ? `; ${timeoutDiagnostic()}` : ''));
 }
 
 void test('Temporal 1.32.2 and PostgreSQL durable Goal lifecycle', {
@@ -147,12 +148,28 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
   await t.test('S4a R-B-POS-1 CLI credential creates and reads in Product B through Temporal',
     () => productBCliCase(admin, pool, { head: () => Promise.resolve(genesis) }, client));
   const handle = (path: GoalPath) => client.workflow.getHandle(opaqueWorkflowId(workflowKey(environmentId, path)));
-  const stateAt = (handle: WorkflowHandle, match: (state: Snapshot) => boolean, description = 'matching workflow state') =>
-    eventually(t.signal, description, async () => {
+  const stateAt = (handle: WorkflowHandle, match: (state: Snapshot) => boolean, description = 'matching workflow state') => {
+    let last: Snapshot | null = null;
+    let queryFailures = 0;
+    let lastQueryError: string | null = null;
+    return eventually(t.signal, description, async () => {
       const state = await endpoint.connection.withAbortSignal(t.signal, () =>
-        endpoint.connection.withDeadline(Date.now() + 5_000, () => handle.query<Snapshot>(STATE_QUERY))).catch(() => null);
+        endpoint.connection.withDeadline(Date.now() + 5_000, () => handle.query<Snapshot>(STATE_QUERY))).catch((error: unknown) => {
+        queryFailures++;
+        lastQueryError = error instanceof Error ? error.name : typeof error;
+        return null;
+      });
+      last = state;
       return state && match(state) ? state : null;
-    });
+    }, () => `last=${JSON.stringify(last ? {
+      phase: last.phase, cursorSequence: last.cursor.sequence, admission: last.admission, reasoning: last.reasoning,
+      fence: last.fence, waitKind: last.wait?.kind ?? null, pendingKind: last.pending?.control.kind ?? null,
+      reconciliationPending: last.reconciliationPending ?? false, stallPending: last.stallPending ?? false,
+      recoveryKind: last.recovery?.kind ?? null, incidentReason: last.recovery?.incident?.reason ?? null,
+      incidentMode: last.recovery?.incident?.mode ?? null, cleanupPending: Boolean(last.recovery?.cleanup),
+      reasonOperation: last.recovery?.reasonOperation?.kind ?? null,
+    } : null)},queryFailures=${queryFailures},lastQueryError=${lastQueryError ?? 'none'}`);
+  };
   const submit = (path: GoalPath, key: string, revision: number, body: object) =>
     ingress.submit(ownerContext, { ...fields(path, key, revision), ...body });
   const create = (path: GoalPath) => submit(path, 'create', 0, { kind: 'create_goal', goal: goalFor(path) });

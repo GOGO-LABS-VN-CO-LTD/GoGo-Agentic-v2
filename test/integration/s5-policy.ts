@@ -720,8 +720,10 @@ async function matrixCase(f: Fixture, t: TestContext) {
     mismatches.push(`I-MTX-1 matrix commit ${commit} is not CANDIDATE_SHA ${process.env.CANDIDATE_SHA}`);
   }
   const artifact = JSON.stringify({ commit, counts, matrix });
-  t.diagnostic(`I-MTX-1 matrix commit=${commit} sha256=${sha256(artifact)} cells=${NAMES.length * tables.length * OPS.length}`);
+  t.diagnostic(`I-MTX-1 matrix commit=${commit} sha256=${sha256(artifact)} cells=${NAMES.length * tables.length * OPS.length}`
+    + ` bytes=${Buffer.byteLength(artifact)} emit=start`);
   t.diagnostic(`I-MTX-1 matrix ${artifact}`);
+  t.diagnostic('I-MTX-1 matrix emit=complete');
   if (process.env.V2_S5_MATRIX_OUT) await writeFile(process.env.V2_S5_MATRIX_OUT, artifact);
   return mismatches;
 }
@@ -2151,17 +2153,26 @@ export async function s5PolicyCases(t: TestContext, db: S5Database) {
     await t.test('I-MTX-1 synthetic-principal RLS matrix under v2_app', async child => {
       assert.deepEqual(await matrixCase(f, child), []);
     });
+    t.diagnostic('S5 next=I-SW-1');
     await t.test('I-SW-1 one connection carries no tenant setting, order proof or row across a commit', () => switchCase(f));
+    t.diagnostic('S5 next=I-B-1');
     await t.test('I-B-1 Product B gets cross_scope_resource for an existing and an absent GoGo Goal', () => crossTenantPolicyCase(f));
+    t.diagnostic('S5 next=I-B-2');
     await t.test('I-B-2 Product B reads no GoGo row raw or through ContextCollection', child => crossTenantEvidenceCase(f, child.signal));
+    t.diagnostic('S5 next=I-REV-2');
     await t.test('I-REV-2 a revoked grant empties the warm evidence cache path with zero reader calls',
       child => cacheRevocationCase(f, child.signal));
+    t.diagnostic('S5 next=I-ESC-1');
     await t.test('I-ESC-1 signing, consuming and role narrowing leave every v2 table unchanged', () => escalationCase(f));
+    t.diagnostic('S5 next=I-GATE-1-linked');
     await t.test('I-GATE-1 entry points write exactly one linked receipt and workflow_block stays internal', () => gateCase(f));
+    t.diagnostic('S5 next=I-GATE-1-registry');
     await t.test('I-GATE-1 every registry operation runs its GATE_CASES entry, unwired or fail-closed case', async child => {
       assert.deepEqual(await registryGate(f, child.signal), []);
     });
   } finally {
+    t.diagnostic('S5 cleanup=start');
     await f.cleanup();
+    t.diagnostic('S5 cleanup=complete');
   }
 }

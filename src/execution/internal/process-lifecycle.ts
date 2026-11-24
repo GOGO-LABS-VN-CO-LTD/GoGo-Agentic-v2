@@ -9,7 +9,7 @@ import type {
   ExecutionProvider, ProcessIdentity, ProcessInventory, StopObservation, StopResult, StopUnconfirmedReason,
 } from '../../contracts/execution.ts';
 import { scopeKey } from '../../persistence/postgres.ts';
-import { controls } from '../../launcher/docker.ts';
+import { controls, dockerObjectAbsent } from '../../launcher/docker.ts';
 import type { DockerClient } from '../../launcher/docker.ts';
 import type { ProviderSlots, Turn } from '../../launcher/slots.ts';
 import { readCli } from '../../reasoning/receipt.ts';
@@ -108,14 +108,19 @@ export class ProcessLifecycle {
 
   async #inspect(containerId: string): Promise<Inspected | 'absent' | 'unknown'> {
     const result = await this.docker(['container', 'inspect', containerId], { timeout: this.#limits.verifyMs });
-    if (result.code === 1 && !result.interrupted && /No such (?:container|object)/i.test(result.stderr ?? '')) return 'absent';
+    if (result.code !== null && result.code !== 0 && !result.interrupted && !result.timedOut && result.output.trim() === ''
+        && dockerObjectAbsent(result.stderr, 'container', containerId)) {
+      const daemon = await this.#daemon();
+      const listed = daemon === this.config.daemonId ? await this.#listed(`id=${containerId}`) : null;
+      return listed?.length === 0 ? 'absent' : 'unknown';
+    }
     if (result.code !== 0 || result.interrupted) return 'unknown';
     try { return inspectSchema.parse(JSON.parse(result.output))[0] ?? 'unknown'; } catch { return 'unknown'; }
   }
 
   async #listed(filter: string): Promise<string[] | null> {
     const result = await this.docker(['container', 'ls', '-aq', '--no-trunc', '--filter', filter], { timeout: this.#limits.verifyMs });
-    if (result.code !== 0 || result.interrupted) return null;
+    if (result.code !== 0 || result.interrupted || result.timedOut) return null;
     return result.output.split('\n').map(line => line.trim()).filter(Boolean);
   }
 

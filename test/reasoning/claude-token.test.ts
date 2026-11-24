@@ -103,6 +103,7 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
         'gogo.v2.turn': turn.nonce, 'gogo.v2.attempt': attempt.attemptId,
       }, Options: { type: 'tmpfs', device: 'tmpfs', o: 'nosuid,nodev,noexec,size=1048576' } }]);
     }
+    if (args[0] === 'volume' && args[1] === 'ls') output = volumeCreated ? volumeName : '';
     if (args[0] === 'volume' && args[1] === 'create') {
       volumeName = args.at(-1)!;
       volumeCreated = true;

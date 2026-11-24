@@ -1173,8 +1173,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await seedDeployment(db.admin);
       await s5PolicyCases(suite, db);
     } finally {
+      suite.diagnostic('S5 pools=close-start');
       await Promise.all(Object.values(db).map(close));
+      suite.diagnostic('S5 pools=close-complete database=drop-start');
       await inspect(host, sql => sql.query('DROP DATABASE v2_s5_policy'));
+      suite.diagnostic('S5 database=drop-complete');
     }
   });
 

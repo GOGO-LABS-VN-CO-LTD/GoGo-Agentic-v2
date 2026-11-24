@@ -113,6 +113,17 @@ function successful(result: Result) {
   return result.output.trim();
 }
 
+function regexEscape(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function dockerObjectAbsent(stderr: string | undefined, kind: 'container' | 'volume', reference: string) {
+  const object = kind === 'container' ? '(?:container|object)' : 'volume';
+  const name = regexEscape(reference);
+  return new RegExp(`^(?:Error(?: response from daemon)?:\\s*)?(?:No such ${object}:\\s*${name}`
+    + `|get\\s+${name}:\\s*no such ${object})$`, 'i').test((stderr ?? '').trim());
+}
+
 async function providerLogin(operatorHome: string, provider: Turn['provider'], claudeTokenFile?: string) {
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   const parents: { path: string; handle: Awaited<ReturnType<typeof open>> }[] = [];
@@ -191,7 +202,8 @@ export class DockerLauncher {
 
   async #containerAbsent(reference: string) {
     await this.#daemon();
-    const result = await this.docker(['container', 'ls', '-aq', '--no-trunc', '--filter', `name=^/?${reference}$`],
+    const filter = containerId.safeParse(reference).success ? `id=${reference}` : `name=^/?${reference}$`;
+    const result = await this.docker(['container', 'ls', '-aq', '--no-trunc', '--filter', filter],
       { timeout: DOCKER_INSPECT_MS });
     return !result.interrupted && !result.timedOut && successful(result) === '';
   }
@@ -205,10 +217,11 @@ export class DockerLauncher {
   }
 
   async #optionalContainer(reference: string) {
-    const result = await this.docker(['container', 'inspect', reference]);
+    const result = await this.docker(['container', 'inspect', reference], { timeout: DOCKER_INSPECT_MS });
     if (result.code !== 0 || result.interrupted || result.timedOut) {
-      if (result.code === 1 && !result.interrupted && !result.timedOut
-          && /^Error: No such (?:object|container): /m.test(result.stderr ?? '')) return null;
+      if (result.code !== null && result.code !== 0 && !result.interrupted && !result.timedOut
+          && result.output.trim() === '' && dockerObjectAbsent(result.stderr, 'container', reference)
+          && await this.#containerAbsent(reference)) return null;
       return undefined;
     }
     try { return inspectSchema.parse(JSON.parse(result.output))[0]!; } catch { return undefined; }
@@ -228,10 +241,11 @@ export class DockerLauncher {
       try { return volumeSchema.parse(JSON.parse(result.output))[0]!; }
       catch { throw failed('credential_volume_state_unknown', result, 'identity_unverified'); }
     }
-    if (result.code === 1 && !result.interrupted && !result.timedOut && result.output === ''
-        && /^Error response from daemon: get [^\n]+: no such volume\s*$/i.test(result.stderr ?? '')) {
+    if (result.code !== null && result.code !== 0 && !result.interrupted && !result.timedOut && result.output === ''
+        && dockerObjectAbsent(result.stderr, 'volume', reference)) {
       await this.#daemon();
-      return null;
+      const listed = await this.docker(['volume', 'ls', '-q', '--filter', `name=^${reference}$`], { timeout: DOCKER_INSPECT_MS });
+      if (listed.code === 0 && !listed.interrupted && !listed.timedOut && listed.output.trim() === '') return null;
     }
     throw failed('credential_volume_state_unknown', result, 'identity_unverified');
   }

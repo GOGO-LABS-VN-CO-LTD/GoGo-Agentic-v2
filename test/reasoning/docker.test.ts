@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { cliArgs } from '../../src/reasoning/routes.ts';
-import { dockerClient, DockerLauncher, LauncherError, PreStartLauncherError } from '../../src/launcher/docker.ts';
+import { dockerClient, dockerObjectAbsent, DockerLauncher, LauncherError, PreStartLauncherError } from '../../src/launcher/docker.ts';
 import type { DockerClient } from '../../src/launcher/docker.ts';
 import { CredentialInventory } from '../../src/launcher/credential-inventory.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
@@ -25,6 +25,17 @@ const holderId = 'c'.repeat(64);
 const helperId = 'd'.repeat(64);
 const token = { attemptId: 'attempt-1', leaseId: 'lease-1', leaseEpoch: 5 };
 const mountError = 'docker: Error response from daemon: invalid mount config for type "bind": bind source path does not exist: /host_mnt/fixture/tree';
+
+void test('Docker absence messages bind the exact object across legacy and daemon-get formats', () => {
+  const volume = 'v2-login-00000000-0000-4000-8000-000000000000';
+  const container = 'a'.repeat(64);
+  assert.equal(dockerObjectAbsent(`Error response from daemon: No such volume: ${volume}`, 'volume', volume), true);
+  assert.equal(dockerObjectAbsent(`Error response from daemon: get ${volume}: no such volume`, 'volume', volume), true);
+  assert.equal(dockerObjectAbsent(`Error: No such container: ${container}`, 'container', container), true);
+  assert.equal(dockerObjectAbsent(`Error response from daemon: get ${container}: no such object`, 'container', container), true);
+  assert.equal(dockerObjectAbsent(`Error response from daemon: get ${volume}-other: no such volume`, 'volume', volume), false);
+  assert.equal(dockerObjectAbsent(`prefix get ${container}: no such container suffix`, 'container', container), false);
+});
 
 void test('fake Docker enforces synchronous spawn boundary, narrow mounts and verified removal', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'v2-docker-fake-')));
@@ -49,6 +60,8 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
   let helperInput = '';
   let volumeOptions = 'nosuid,nodev,noexec,size=1048576';
   let volumeInspectFault: 'timeout' | 'malformed' | undefined;
+  let volumeMissingStyle: 'legacy' | 'daemon-get' | 'wrong-name' = 'daemon-get';
+  let volumeListOverride: string | undefined;
   let volumeCreateLostAck = false;
   let helperStartLostAck = false;
   let helperCaps = ['CHOWN'];
@@ -69,7 +82,12 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     if (args[0] === 'volume' && args[1] === 'inspect') {
       if (volumeInspectFault === 'timeout') return { code: null, output: '', interrupted: true, timedOut: true };
       if (volumeInspectFault === 'malformed') return { code: 0, output: '{}', interrupted: false };
-      if (!volumeExists) return { code: 1, output: '', stderr: `Error response from daemon: get ${args[2]}: no such volume`, interrupted: false };
+      if (!volumeExists) {
+        const reference = volumeMissingStyle === 'wrong-name' ? `${args[2]}-other` : args[2];
+        const stderr = volumeMissingStyle === 'legacy' ? `Error response from daemon: No such volume: ${reference}`
+          : `Error response from daemon: get ${reference}: no such volume`;
+        return { code: 1, output: '', stderr, interrupted: false };
+      }
       output = JSON.stringify([{ Name: volumeName, Driver: 'local',
         Labels: { 'gogo.v2.turn': nonce, 'gogo.v2.attempt': token.attemptId },
         Options: { type: 'tmpfs', device: 'tmpfs', o: volumeOptions } }]);
@@ -83,6 +101,9 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     if (args[0] === 'volume' && args[1] === 'rm') {
       volumeExists = false;
       output = args[2]!;
+    }
+    if (args[0] === 'volume' && args[1] === 'ls') {
+      output = volumeListOverride ?? (volumeExists ? volumeName : '');
     }
     if (args[0] === 'run') {
       if (args.includes('credential-hold')) { holderCreated = true; output = holderId; }
@@ -262,6 +283,35 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
       volumeInspectFault = undefined;
       assert.equal(await prepared.cleanup(), true);
     }
+  });
+
+  await t.test('volume absence requires the exact Docker error name and an independent empty list', async () => {
+    for (const style of ['legacy', 'daemon-get'] as const) {
+      calls.length = 0;
+      volumeMissingStyle = style;
+      const prepared = await prepare();
+      await prepared.start(token, t.signal);
+      assert.ok(calls.some(args => args[0] === 'volume' && args[1] === 'ls'
+        && args.includes(`name=^v2-login-${nonce}$`)), `${style} absence was not confirmed by exact volume list`);
+      assert.equal(await prepared.cleanup(), true);
+    }
+
+    calls.length = 0;
+    volumeMissingStyle = 'wrong-name';
+    const wrongName = await prepare();
+    await assert.rejects(wrongName.start(token, t.signal), /credential_volume_state_unknown/);
+    assert.equal(calls.some(args => args[0] === 'volume' && args[1] === 'ls'), false,
+      'a mismatched error name must not reach the absence confirmation');
+    volumeMissingStyle = 'daemon-get';
+    assert.equal(await wrongName.cleanup(), true);
+
+    calls.length = 0;
+    volumeListOverride = `v2-login-${nonce}`;
+    const conflictingList = await prepare();
+    await assert.rejects(conflictingList.start(token, t.signal), /credential_volume_state_unknown/);
+    assert.equal(calls.some(args => args[0] === 'volume' && args[1] === 'ls'), true);
+    volumeListOverride = undefined;
+    assert.equal(await conflictingList.cleanup(), true);
   });
 
   await t.test('source replacement after prepare streams the pinned FD, not credential B', async () => {
@@ -616,6 +666,7 @@ void test('DockerLauncher.reconcile releases only after canonical same-daemon ab
     if (args[0] === 'container' && args[1] === 'ls') return Promise.resolve({ code: 0, output: '', interrupted: false });
     if (args[0] === 'volume' && args[1] === 'inspect') return Promise.resolve({ code: 1, output: '',
       stderr: `Error response from daemon: get ${args[2]}: no such volume`, interrupted: false });
+    if (args[0] === 'volume' && args[1] === 'ls') return Promise.resolve({ code: 0, output: '', interrupted: false });
     return Promise.reject(new Error(`unexpected Docker call: ${args.slice(0, 2).join(' ')}`));
   };
   const launcher = new DockerLauncher(docker, { image, egressImage: image, operatorHome: root, daemonId: 'daemon',

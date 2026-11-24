@@ -62,11 +62,16 @@ export function launcherFixture(home: string, start: (input: string) => Promise<
     if (args[0] === 'image') output = image;
     if (args[0] === 'volume' && args[1] === 'inspect') {
       const volume = volumes.get(args[2]!);
-      if (!volume) return { code: 1, output: '', interrupted: false };
+      if (!volume) return { code: 1, output: '', interrupted: false,
+        stderr: `Error response from daemon: get ${args[2]}: no such volume` };
       output = JSON.stringify([{ Name: args[2], Driver: 'local', Labels: volume.labels,
         Options: { type: 'tmpfs', device: 'tmpfs', o: 'nosuid,nodev,noexec,size=1048576' } }]);
     }
-    if (args[0] === 'volume' && args[1] === 'ls') output = [...volumes.keys()].join('\n');
+    if (args[0] === 'volume' && args[1] === 'ls') {
+      const filter = args[args.indexOf('--filter') + 1] ?? '';
+      const expected = /^name=\^(.+)\$$/.exec(filter)?.[1];
+      output = expected && volumes.has(expected) ? expected : '';
+    }
     if (args[0] === 'volume' && args[1] === 'create') {
       const name = args.at(-1)!;
       volumes.set(name, { labels: labelsOf(args), size: 0 });

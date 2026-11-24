@@ -323,7 +323,10 @@ void test('JournalIdempotencyIntegrityAndInterruptedWitness', async t => {
   await assert.rejects(reopened.head(), /journal_truncated/);
 });
 
-void test('A-06 an idempotent registry retry reauthorizes before returning its durable result', async t => {
+// F-01: a registry pending is opened only by the writer authorizer on the caller's own login (receipt + pending in
+// one transaction). Recovery refuses to open one or to return a durable result for one, callback or not; the
+// retry's reauthorization happens in that authorizer (PG suite: brain-registry-recovery.ts).
+void test('A-06 Recovery never opens or short-circuits a registry denial, with or without an authorizer', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'registry-retry-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const journal = new FileDenialJournal(directory, join(directory, 'witness'), Buffer.alloc(32, 6));
@@ -346,12 +349,10 @@ void test('A-06 an idempotent registry retry reauthorizes before returning its d
   };
   const recovery = new Recovery({ connect: () => Promise.resolve(connection), end: () => Promise.resolve() }, journal);
   let calls = 0;
-  await assert.rejects(recovery.apply(denial, () => {
-    calls++;
-    return Promise.reject(new Error('registry_retry_not_authorized'));
-  }), /registry_retry_not_authorized/);
-  await recovery.apply(denial, () => { calls++; return Promise.resolve(); });
-  assert.equal(calls, 2);
+  await assert.rejects(recovery.apply(denial, () => { calls++; return Promise.resolve(); }), /registry_writer_required/);
+  await assert.rejects(recovery.apply(denial), /registry_writer_required/);
+  assert.equal(calls, 0, 'no caller-supplied callback can stand in for the writer authorizer');
+  assert.deepEqual(await journal.head(), head, 'nothing appended');
 });
 
 void test('ArtifactEnvelopeBindsKeyScopeBrainAndEvidence', async () => {

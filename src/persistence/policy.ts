@@ -14,7 +14,7 @@ import type {
 } from '../contracts/policy.ts';
 import { deny, id, ProductSchema, ScopeSchema, SubjectSchema } from '../contracts/scope.ts';
 import type { Product, Scope } from '../contracts/scope.ts';
-import { Recovery, registryDenial, RegistryDenialInputSchema } from './journal.ts';
+import { DenialSchema, isRegistryDenial, Recovery, registryDenial, RegistryDenialInputSchema } from './journal.ts';
 import type { Denial, DenialJournal, RegistryDenial, RegistryDenialInput } from './journal.ts';
 import { postgresPool, requireTransaction, rollbackWith, scopeKey, tenantBinding, transaction, withConnection } from './postgres.ts';
 import type { ConnectionPool, DeploymentPolicy, JournalHead, Sql } from './postgres.ts';
@@ -370,11 +370,19 @@ export type RegistryRecoveryRequest = Omit<RegistryDenialInput, 'requester'>;
 
 /**
  * Registry revocations use the same durable pending -> journal -> projection protocol as grant revocation.
- * The recovery transaction binds the requester before the narrow SQL authorizer verifies the entry role,
- * target tuple and CAS and records a receipt linked to the exact denial body.
+ * F-03: the authorizer runs on the caller's own login under the kind's entry role (EXECUTE is granted to
+ * v2_registry_route_writer or v2_registry_credential_writer only). In that one transaction it takes the recovery
+ * lock and the gate row, checks CAS and every key the replay will insert (S-01), writes the receipt and opens the
+ * pending. Recovery (the recovery login) then appends to custody and replays; it never opens a registry pending.
  */
+
+const authorizerResult = z.object({ state: z.enum(['pending', 'replayed']), denial: z.unknown() });
+const registryRefusals = new Set(['brain_registry_scope_unavailable', 'brain_registry_revoke_conflict',
+  'brain_credential_revoke_conflict', 'brain_registry_command_conflict', 'brain_registry_recovery_receipt_conflict']);
+
 export class RegistryRecovery {
-  constructor(private readonly principals: BoundPrincipals, private readonly recovery: Recovery) {}
+  constructor(private readonly principals: BoundPrincipals, private readonly recovery: Recovery,
+    private readonly writers: ConnectionPool) {}
 
   async apply(context: TenantContext, input: RegistryRecoveryRequest): Promise<RegistryDenial> {
     requireContext(context, context.principal.scope, context.scopeEpoch);
@@ -386,22 +394,36 @@ export class RegistryRecovery {
         || canonicalDigest(denial.scope) !== canonicalDigest(context.principal.scope)) {
       return deny('brain_registry_scope_unavailable');
     }
-    await this.recovery.apply(denial, async (sql, head) => {
-      await this.principals.bind(sql, context, accessControl, head);
-      const fn = denial.kind === 'revoke_brain_route_generation'
-        ? 'v2.authorize_brain_route_recovery' : 'v2.authorize_brain_credential_recovery';
-      try {
-        const result = await sql.query(`SELECT ${fn}($1) AS authorized`, [denial]);
-        if (result.rows[0]?.authorized !== true) return deny('brain_registry_revoke_not_authorized');
-      } catch (error) {
-        if (error instanceof Error && ['brain_registry_scope_unavailable', 'brain_registry_revoke_conflict',
-          'brain_credential_revoke_conflict'].includes(error.message)) {
-          return deny('brain_registry_revoke_not_authorized');
-        }
-        throw error;
+    let head: JournalHead;
+    try {
+      head = await this.principals.head();
+    } catch (error) {
+      // A torn tail is completed only by the same pending command, which already holds its writer receipt.
+      if (error instanceof Error && error.message === 'journal_unwitnessed_tail') {
+        return this.recovery.resume(denial.commandId, denial.commandDigest);
       }
-    });
-    return denial;
+      throw error;
+    }
+    let result: z.infer<typeof authorizerResult>;
+    try {
+      result = await withConnection(this.writers, client => transaction(client, async sql => {
+        // Literal statements per kind: the brain boundary check requires statically resolvable SQL.
+        const route = denial.kind === 'revoke_brain_route_generation';
+        await sql.query(route ? 'SET LOCAL ROLE v2_registry_route_writer' : 'SET LOCAL ROLE v2_registry_credential_writer');
+        await this.principals.bind(sql, context, accessControl, head);
+        const { rows } = await sql.query(route ? 'SELECT v2.authorize_brain_route_recovery($1,$2,$3) AS result'
+          : 'SELECT v2.authorize_brain_credential_recovery($1,$2,$3) AS result', [denial, head.sequence, head.hash]);
+        return authorizerResult.parse(rows[0]?.result);
+      }));
+    } catch (error) {
+      if (error instanceof Error && registryRefusals.has(error.message)) return deny('brain_registry_revoke_not_authorized');
+      throw error;
+    }
+    const authorized = DenialSchema.parse(result.denial);
+    if (!isRegistryDenial(authorized) || authorized.commandId !== denial.commandId
+        || authorized.commandDigest !== denial.commandDigest) return deny('brain_registry_revoke_not_authorized');
+    if (result.state === 'pending') await this.recovery.apply(authorized);
+    return authorized;
   }
 
   revokeRoute(context: TenantContext,
@@ -440,7 +462,7 @@ export async function createPolicyPersistence<Credential>(options: {
     const recovery = new Recovery(recoveryPool, options.journal);
     return {
       principals, gate: new PolicyGate(principals, options.signal), admin: new PolicyAdmin(principals, runtimeAdmin, recovery, options.signal),
-      registry: new RegistryRecovery(principals, recovery),
+      registry: new RegistryRecovery(principals, recovery, runtimeAdmin),
       async close() { await Promise.all(pools.map(pool => pool.end())); },
     };
   } catch (error) {

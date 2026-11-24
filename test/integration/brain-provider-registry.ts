@@ -131,7 +131,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
   };
   // A-06: the 0033 revoke entry points are no longer executable by runtime logins; revokes are journaled.
   const registry = new RegistryRecovery(new PrincipalBroker(db.app, db.journal, fixtureDeployment,
-    () => Promise.reject(new Error('fixture context already verified'))), new Recovery(db.recovery, db.journal));
+    () => Promise.reject(new Error('fixture context already verified'))), new Recovery(db.recovery, db.journal), db.mutation);
   const revocation = (receipt: ReturnType<typeof command> & { reason?: unknown }) => ({
     scope: db.owner.principal.scope, environmentId, callerScopeId, brainScopeId: companyScopeId, brainId,
     idempotencyKey: receipt.commandId, eventId: receipt.eventId, correlationId: receipt.correlationId,
@@ -877,7 +877,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
         [environmentId, callerScopeId, companyScopeId, brainId]);
       const headBefore = await db.journal.head();
       const losing = revokeRoute(2, command('revoke-staged-2', { reason: 'operator_revoke' }), 'staged');
-      await waitForLock('recovery_gate gate WHERE singleton FOR UPDATE');
+      await waitForLock('recovery');
       assert.deepEqual((await publisher.query('SELECT v2.activate_brain_route_generation($1,1,$2) AS generation',
         [binding(2), await publishReceipt(t, 2, command('activate-2'))])).rows, [{ generation: '2' }]);
       await publisher.query('COMMIT');
@@ -930,7 +930,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       await provisioner.query(`SELECT pg_advisory_xact_lock(hashtextextended(concat_ws('|',$1::text,$2::text,$3::text,$4::text),0))`,
         [environmentId, callerScopeId, companyScopeId, brainId]);
       const revoking = revokeRoute(2, command('revoke-active-2', { reason: 'operator_revoke' }));
-      await waitForLock('recovery_gate gate WHERE singleton FOR UPDATE');
+      await waitForLock('recovery');
       assert.deepEqual((await provisioner.query('SELECT v2.advance_brain_credential_epoch($1,-1,$2,$3) AS epoch',
         [binding(2), credential, command('credential-route-2')])).rows, [{ epoch: '0' }]);
       await provisioner.query('COMMIT');

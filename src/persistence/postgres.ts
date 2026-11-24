@@ -327,7 +327,7 @@ const recovery033Manifest: ReadonlyMap<string, string> = new Map([
   ['0031_brain_turn_records.sql', 'a9def928f1fbb3f7f89988b5b95daa4dd1141e7417a0f87a9eb642772f1537e2'],
   ['0032_brain_snapshots.sql', 'ddbd982357fff957572e1500fdf3ded38725953ea398f7e8cc505fa9d983e422'],
   ['0033_brain_provider_bindings.sql', '518ec3e762a9db00b59cb7a88b8ca3f8721dcf6279307b6f0319daa32d6d8277'],
-  ['0034_brain_registry_recovery.sql', '778ccdad9de0d069ee14d4fe3a8f3207688fccfa4588d4c3ef1e7cfa3b09aa66'],
+  ['0034_brain_registry_recovery.sql', '4c81dab59079787c218c28a7153d246b371f83ce85d54d27e3f5b0c6dc1d9bc6'],
 ]);
 
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys,

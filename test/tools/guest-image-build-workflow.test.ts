@@ -428,7 +428,8 @@ const kernelLock = (JSON.parse(source('inputs.lock.json')) as {
 
 void test('GOGO-82 provisioning installs the exact locked kernel and purges exactly the replaced family last', () => {
   const p = source('provision.sh');
-  const install = p.indexOf('"${apt[@]}" install "linux-image-$KERNEL_ABI=$KERNEL_VERSION" "linux-modules-$KERNEL_ABI=$KERNEL_VERSION"\n');
+  const install = p.indexOf('"${apt[@]}" -o "Dir::Cache::archives=$kernel_archives" -o APT::Keep-Downloaded-Packages=true ' +
+    '\\\n  install "linux-image-$KERNEL_ABI=$KERNEL_VERSION" "linux-modules-$KERNEL_ABI=$KERNEL_VERSION"\n');
   const purge = p.indexOf('"${apt[@]}" purge "${KERNEL_PURGE[@]}"\n');
   assert.ok(install > 0 && purge > install, 'pinned install, then purge');
   assert.doesNotMatch(p, /purge --auto-remove "\$\{KERNEL_PURGE/);
@@ -458,8 +459,8 @@ void test('GOGO-82 provisioning installs the exact locked kernel and purges exac
 // Run the kernel checks of provision.sh against a fake root with substituted dpkg-query and apt-cache.
 type KernelFixture = {
   packages?: string[];          // `status|name=version` after the purge (status defaults to installed)
-  installAdded?: string[]; installRemoved?: string[];
-  purgeAdded?: string[]; purgeRemoved?: string[];
+  installAdded?: string[]; installRemoved?: string[]; installBeforeRc?: string[];
+  purgeAdded?: string[]; purgeRemoved?: string[]; purgeBeforeRc?: string[]; purgeAfterRc?: string[];
   imageSha?: string[]; modulesSha?: string[];
 };
 void test('GOGO-82 kernel checks pass only when the pinned kernel alone is installed and can boot', async t => {
@@ -479,30 +480,51 @@ void test('GOGO-82 kernel checks pass only when the pinned kernel alone is insta
       const fixture = { packages: pins.map(name => `${name}=${version}`), installAdded: pins, installRemoved: [], purgeAdded: [],
         purgeRemoved: purge, imageSha: [imageSha256], modulesSha: [modulesSha256], ...edit(fake) };
       const status = fixture.packages.map(entry => entry.includes('|') ? entry : `installed|${entry}`);
+      for (const pkg of fixture.purgeAfterRc ?? []) status.push(`config-files|${pkg}=1`);
       writeFileSync(join(work, 'status3'), status.map(entry => entry.replace('=', '|')).join('\n') + '\n');
       writeFileSync(join(work, 'image-sha'), fixture.imageSha.map(sha => `Package: x\nSHA256: ${sha}\n`).join('\n'));
       writeFileSync(join(work, 'modules-sha'), fixture.modulesSha.map(sha => `Package: x\nSHA256: ${sha}\n`).join('\n'));
       const base = ['bash', 'linux-base', 'linux-libc-dev'];
-      const list = (name: string, names: string[]) => writeFileSync(join(work, name), [...new Set(names)].sort().join('\n') + '\n');
-      list('install-before', [...base, ...purge, ...fixture.installRemoved]);
-      list('install-after', [...base, ...purge, ...fixture.installAdded]);
-      list('purge-before', [...base, ...pins, ...fixture.purgeRemoved]);
-      list('purge-after', [...base, ...pins, ...fixture.purgeAdded]);
+      // Feed dpkg status records through the same installed_names -> comm pipeline as provisioning.
+      const snapshot = (name: string, installed: string[], rc: string[] = []) => {
+        const records = [
+          ...installed.filter(pkg => !rc.includes(pkg)).map(pkg => [pkg, 'install ok installed']),
+          ...rc.map(pkg => [pkg, 'deinstall ok config-files']),
+        ];
+        mkdirSync(join(work, name));
+        writeFileSync(join(work, name, 'status'), records.map(([pkg, state]) =>
+          `Package: ${pkg}\nStatus: ${state}\nArchitecture: amd64\nVersion: 1\nMaintainer: Test <test@example.test>\nDescription: fixture\n`
+        ).join('\n'));
+      };
+      snapshot('install-before', [...base, ...purge, ...fixture.installRemoved], fixture.installBeforeRc);
+      snapshot('install-after', [...base, ...purge, ...fixture.installAdded]);
+      snapshot('purge-before', [...base, ...pins, ...fixture.purgeRemoved], fixture.purgeBeforeRc);
+      snapshot('purge-after', [...base, ...pins, ...fixture.purgeAdded], fixture.purgeAfterRc);
       const script = [
         'set -euo pipefail',
         `KERNEL_ABI='${abi}'; KERNEL_VERSION='${version}'; KERNEL_PURGE=(${purge.map(name => `'${name}'`).join(' ')})`,
         `KERNEL_IMAGE_SHA256='${imageSha256}'; KERNEL_MODULES_SHA256='${modulesSha256}'`,
         `kernel_root='${fake}'`,
-        `dpkg-query() { cat '${join(work, 'status3')}'; }`,
         `apt-cache() { case "$2" in linux-image-*) cat '${join(work, 'image-sha')}' ;; *) cat '${join(work, 'modules-sha')}' ;; esac; }`,
         block,
         `kernel_sha_check "linux-image-$KERNEL_ABI=$KERNEL_VERSION" "$KERNEL_IMAGE_SHA256" || exit 6`,
         `kernel_sha_check "linux-modules-$KERNEL_ABI=$KERNEL_VERSION" "$KERNEL_MODULES_SHA256" || exit 6`,
-        `kernel_delta_check '${join(work, 'install-before')}' '${join(work, 'install-after')}' "$(printf 'linux-image-%s\\nlinux-modules-%s\\n' "$KERNEL_ABI" "$KERNEL_ABI" | LC_ALL=C sort)" '' || exit 5`,
-        `kernel_delta_check '${join(work, 'purge-before')}' '${join(work, 'purge-after')}' '' "$(printf '%s\\n' "\${KERNEL_PURGE[@]}" | LC_ALL=C sort)" || exit 3`,
+        // Use native dpkg-query on Debian/Ubuntu. On macOS project the same two requested fields.
+        'if command -v dpkg-query >/dev/null; then',
+        '  dpkg-query() { command dpkg-query --admindir="$PWD/$db" "$@"; }',
+        'else',
+        '  dpkg-query() {',
+        '    [[ $1 == -W && $2 == -f && $3 == \'${db:Status-Status}|${Package}\\n\' ]] || return 2',
+        '    awk \'/^Package: / {pkg=$2} /^Status: / {print $4 "|" pkg}\' "$db/status"',
+        '  }',
+        'fi',
+        'for db in install-before install-after purge-before purge-after; do installed_names > "$db.names"; done',
+        `kernel_delta_check install-before.names install-after.names "$(printf 'linux-image-%s\\nlinux-modules-%s\\n' "$KERNEL_ABI" "$KERNEL_ABI" | LC_ALL=C sort)" '' || exit 5`,
+        `kernel_delta_check purge-before.names purge-after.names '' "$(printf '%s\\n' "\${KERNEL_PURGE[@]}" | LC_ALL=C sort)" || exit 3`,
+        `dpkg-query() { cat '${join(work, 'status3')}'; }`,
         'kernel_check || exit 4',
       ].join('\n');
-      return spawnSync('bash', ['-c', script], { encoding: 'utf8' });
+      return spawnSync('bash', ['-c', script], { cwd: work, encoding: 'utf8' });
     } finally {
       rmSync(work, { recursive: true, force: true });
     }
@@ -537,12 +559,15 @@ void test('GOGO-82 kernel checks pass only when the pinned kernel alone is insta
     ['apt removed an unlisted package', () => ({ purgeRemoved: [...purge, 'ubuntu-server'] }), 3],
     ['the purge added a package', () => ({ purgeAdded: ['linux-image-generic'] }), 3],
     ['the install pulled an unlocked dependency', () => ({ installAdded: [...pins, 'linux-firmware'] }), 5],
+    ['unlocked dependency changes from rc to ii', () => ({ installBeforeRc: ['linux-firmware'], installAdded: [...pins, 'linux-firmware'] }), 5],
+    ['purging only config-files cannot count as removing an installed package', () => ({ purgeBeforeRc: [purge[0]!] }), 3],
+    ['purge changes a locked kernel from ii to rc and leaves residue', () => ({ purgeAfterRc: [purge[0]!] }), 4],
     ['the install removed a package', () => ({ installRemoved: ['kmod'] }), 5],
     ['the install added only one pin', () => ({ installAdded: [pins[0]!] }), 5],
     ['snapshot image sha256 differs from the lock', () => ({ imageSha: ['e'.repeat(64)] }), 6],
     ['snapshot modules sha256 differs from the lock', () => ({ modulesSha: ['e'.repeat(64)] }), 6],
-    ['snapshot offers two different image builds', () => ({ imageSha: [imageSha256, 'e'.repeat(64)] }), 6],
-    ['same build listed by two pockets', () => ({ imageSha: [imageSha256, imageSha256] }), 0],
+    ['apt-cache emits conflicting image digests', () => ({ imageSha: [imageSha256, 'e'.repeat(64)] }), 6],
+    ['apt-cache repeats the locked digest', () => ({ imageSha: [imageSha256, imageSha256] }), 0],
   ];
   for (const [name, edit, status] of cases) {
     await t.test(name, () => {
@@ -552,9 +577,8 @@ void test('GOGO-82 kernel checks pass only when the pinned kernel alone is insta
   }
 });
 
-// The before/after lists of the delta checks come from installed_names: a held, half-configured, unpacked or
-// config-files package is present, so a purge that leaves any of them behind is a removal mismatch.
-void test('GOGO-82 installed_names lists every package dpkg has not fully removed', t => {
+// Hold is a selection. Only the dpkg installation state counts for the transaction delta.
+void test('GOGO-82 installed_names lists only fully installed packages', t => {
   const block = /^# BEGIN kernel-checks[^\n]*\n([\s\S]*?)^# END kernel-checks$/m.exec(source('provision.sh'))?.[1];
   assert.ok(block);
   const work = mkdtempSync(join(tmpdir(), 'guest-installed-'));
@@ -564,5 +588,58 @@ void test('GOGO-82 installed_names lists every package dpkg has not fully remove
   const result = spawnSync('bash', ['-c', [`dpkg-query() { cat '${join(work, 'status')}'; }`, block, 'installed_names'].join('\n')],
     { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(result.stdout.trim().split('\n'), ['bash', 'broken-tool', 'held-tool', 'old-kernel', 'unpacked-tool']);
+  assert.deepEqual(result.stdout.trim().split('\n'), ['bash', 'held-tool']);
+});
+
+// Run the production install transaction. The single apt-cache record always matches the lock.
+// The apt stand-in writes independent archive bytes only when that transaction installs the pins.
+void test('GOGO-82 provisioning verifies both retained kernel archives after install', async t => {
+  const provision = source('provision.sh');
+  const checks = /^# BEGIN kernel-checks[^\n]*\n([\s\S]*?)^# END kernel-checks$/m.exec(provision)?.[1];
+  assert.ok(checks);
+  const transaction = provision.slice(provision.indexOf("echo '== kernel ("), provision.indexOf("echo '== node'"))
+    .replaceAll('/var/cache/apt/archives', './archives').replaceAll('/run/packages-', './packages-');
+  const digest = (bytes: string) => createHash('sha256').update(bytes).digest('hex');
+  for (const variant of ['valid', 'wrong image', 'wrong modules', 'missing modules']) {
+    await t.test(variant, t => {
+      const work = mkdtempSync(join(tmpdir(), 'guest-kernel-archive-'));
+      t.after(() => rmSync(work, { recursive: true, force: true }));
+      mkdirSync(join(work, 'archives'));
+      const result = spawnSync('bash', ['-c', [
+        'set -euo pipefail',
+        checks,
+        'apt=(fixture_install)',
+        'apt-cache() { case "$2" in linux-image-*) echo "SHA256: $KERNEL_IMAGE_SHA256";; linux-modules-*) echo "SHA256: $KERNEL_MODULES_SHA256";; esac; }',
+        'dpkg-query() { cat status; }',
+        'echo "installed|bash" > status',
+        'fixture_install() {',
+        '  local cache=./archives keep=false',
+        '  while [[ $1 == -o ]]; do',
+        '    case "$2" in Dir::Cache::archives=*) cache=${2#*=};; APT::Keep-Downloaded-Packages=true) keep=true;; esac',
+        '    shift 2',
+        '  done',
+        '  [[ $# == 3 && $1 == install && $2 == "linux-image-$KERNEL_ABI=$KERNEL_VERSION" && $3 == "linux-modules-$KERNEL_ABI=$KERNEL_VERSION" ]]',
+        '  for kind in image modules; do',
+        '    echo "installed|linux-$kind-$KERNEL_ABI" >> status',
+        '    file="$cache/linux-${kind}-${KERNEL_ABI}_${KERNEL_VERSION}_amd64.deb"',
+        '    if [[ $keep == true && "$VARIANT" != "missing $kind" ]]; then',
+        '      if [[ "$VARIANT" == "wrong $kind" ]]; then printf corrupt; else printf "%s" "$kind"; fi > "$file"',
+        '    fi',
+        '  done',
+        '}',
+        transaction,
+      ].join('\n')], {
+        cwd: work, encoding: 'utf8',
+        env: { ...process.env, VARIANT: variant, KERNEL_ABI: kernelLock.abi, KERNEL_VERSION: kernelLock.version,
+          KERNEL_IMAGE_SHA256: digest('image'), KERNEL_MODULES_SHA256: digest('modules') },
+      });
+      const output = result.stdout + result.stderr;
+      if (variant === 'valid') assert.equal(result.status, 0, output);
+      else {
+        assert.equal(result.status, 1, output);
+        const kind = variant === 'wrong image' ? 'image' : 'modules';
+        assert.ok(output.includes(`linux-${kind}-${kernelLock.abi}_${kernelLock.version}_amd64.deb`), output);
+      }
+    });
+  }
 });

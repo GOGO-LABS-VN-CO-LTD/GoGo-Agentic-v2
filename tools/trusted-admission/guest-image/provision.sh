@@ -32,10 +32,9 @@ as_user() {
 }
 wait_for() { local _; for _ in $(seq 1 "$1"); do if eval "$2"; then return 0; fi; sleep 1; done; echo "timed out: $2"; return 1; }
 # BEGIN kernel-checks (GOGO-82 A6: only the locked kernel may remain; tests run this block against a fake root)
-# Package presence is dpkg's own Status-Status: anything but not-installed (held, half-installed, unpacked,
-# config-files...) counts as present, so a held or broken package cannot hide from these checks.
+# Transaction deltas count fully installed packages, including holds. The final kernel inventory also counts residues.
 kernel_root=${kernel_root:-}
-installed_names() { dpkg-query -W -f '${db:Status-Status}|${Package}\n' | awk -F'|' '$1 != "not-installed" { print $2 }' | LC_ALL=C sort; }
+installed_names() { dpkg-query -W -f '${db:Status-Status}|${Package}\n' | awk -F'|' '$1 == "installed" { print $2 }' | LC_ALL=C sort; }
 kernel_family() {
   dpkg-query -W -f '${db:Status-Status}|${Package}|${Version}\n' | awk -F'|' '$1 != "not-installed" &&
     $2 ~ /^linux-(image|modules|headers|tools|cloud-tools)(-|$)|^linux-(virtual|generic)$/ { print $1 "|" $2 "=" $3 }' | LC_ALL=C sort
@@ -104,7 +103,18 @@ echo '== kernel (exact pin from the snapshot; the cloud image kernel is purged a
 kernel_sha_check "linux-image-$KERNEL_ABI=$KERNEL_VERSION" "$KERNEL_IMAGE_SHA256"
 kernel_sha_check "linux-modules-$KERNEL_ABI=$KERNEL_VERSION" "$KERNEL_MODULES_SHA256"
 installed_names > /run/packages-before.txt
-"${apt[@]}" install "linux-image-$KERNEL_ABI=$KERNEL_VERSION" "linux-modules-$KERNEL_ABI=$KERNEL_VERSION"
+kernel_archives=/var/cache/apt/archives/gogo-kernel
+mkdir -m 0755 "$kernel_archives"
+"${apt[@]}" -o "Dir::Cache::archives=$kernel_archives" -o APT::Keep-Downloaded-Packages=true \
+  install "linux-image-$KERNEL_ABI=$KERNEL_VERSION" "linux-modules-$KERNEL_ABI=$KERNEL_VERSION"
+# Hash the archives retained by this install, even when apt-cache showed only one pocket.
+(
+  cd "$kernel_archives"
+  printf '%s  %s\n' \
+    "$KERNEL_IMAGE_SHA256" "linux-image-${KERNEL_ABI}_${KERNEL_VERSION}_amd64.deb" \
+    "$KERNEL_MODULES_SHA256" "linux-modules-${KERNEL_ABI}_${KERNEL_VERSION}_amd64.deb" | sha256sum -c -
+)
+rm -rf "$kernel_archives"
 installed_names > /run/packages-after.txt
 # The install adds exactly the two pinned packages: a new dependency never enters the image unlocked.
 kernel_delta_check /run/packages-before.txt /run/packages-after.txt "$(printf 'linux-image-%s\nlinux-modules-%s\n' "$KERNEL_ABI" "$KERNEL_ABI" | LC_ALL=C sort)" ''

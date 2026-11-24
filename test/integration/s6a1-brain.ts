@@ -1,3 +1,4 @@
+import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
@@ -31,7 +32,7 @@ import { fixtureBroker, fixtureDeployment, provision, resolveFixtureIdentity, se
 // G4 S6a-1 on real PostgreSQL: the Brain execution resolver (PrincipalBroker, channel `worker`, identity.bind rows) and
 // the Brain authority (PolicyGate `evidence.read`, a receipt per authority check, deny before any provider I/O).
 // Runs on its own database and denial journal: the revocation here must not move another suite's journal head.
-export type S6a1Database = { admin: ConnectionPool; app: ConnectionPool; recovery: ConnectionPool; runtimeAdmin: ConnectionPool };
+export type S6a1Database = { admin: ConnectionPool; app: ConnectionPool; recovery: ConnectionPool; inventoryVerifier: ConnectionPool; runtimeAdmin: ConnectionPool };
 
 const epoch = 1;
 const early = '2020-01-01T00:00:00Z';
@@ -80,7 +81,7 @@ async function setup(db: S6a1Database) {
   const journal = new FileDenialJournal(join(directory, 'ledger'), join(directory, 'witness', 'head.json'), randomBytes(32));
   await journal.initialize();
   const recovery = new Recovery(db.recovery, journal);
-  await recovery.restore(() => Promise.resolve());
+  await restoreEmptyFixture(db.recovery, db.inventoryVerifier, journal);
   await provision(db.admin, async sql => {
     for (const scope of [organization, { ...organization, workspaceId: gogo.workspaceId },
       { ...organization, workspaceId: productB.workspaceId }, gogo, productB] as Scope[]) {

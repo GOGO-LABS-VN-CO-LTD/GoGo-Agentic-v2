@@ -80,8 +80,9 @@ type Material = Readonly<{ handle: Uint8Array; invocationDigest: string; correla
 const credentialMaterials = new WeakMap<object, Omit<Material, 'correlationId'>>();
 const forwardMaterials = new WeakMap<object, Material>();
 
-export function createBrainCredentialProvider(present: (ticket: Uint8Array, invocationDigest: string, signal: AbortSignal) =>
+export function createBrainCredentialProvider(present?: (ticket: Uint8Array, invocationDigest: string, signal: AbortSignal) =>
 Promise<{ jwt: string; handle: Uint8Array }>): import('./adapter.ts').CredentialProvider {
+  if (typeof present !== 'function') throw new Error('brain_credential_broker_unavailable');
   return (context, _binding, signal, ticket) => {
     const principalId = context.principal.subject.principalId;
     return presentBrainReadTicket(ticket, principalId, signal, async (raw, invocationDigest) => {

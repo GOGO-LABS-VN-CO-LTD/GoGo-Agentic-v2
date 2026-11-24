@@ -12,6 +12,7 @@ import { migrate, migrations, recovery014Migrations, recovery033Migrations, post
 import type { Connection, ConnectionPool } from '../../src/persistence/postgres.ts';
 import { FileDenialJournal, genesis, Recovery, registryDenial } from '../../src/persistence/journal.ts';
 import type { Denial } from '../../src/persistence/journal.ts';
+import { PolicyAdmin, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { currentOrder, lockGoal, workflowBlockRecorded } from '../../src/persistence/commands.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
@@ -342,6 +343,42 @@ void test('S-08 restore verifies the exact torn slot before changing the witness
   assert.deepEqual(await journal.head(), projected);
 });
 
+void test('I-DLG-3 policy mutation waits for recovery before reading the journal head', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'policy-journal-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const witness = join(directory, 'witness');
+  const journal = new FileDenialJournal(directory, witness, Buffer.alloc(32, 2));
+  await journal.initialize();
+  const previousWitness = await readFile(witness);
+  const denial: Denial = { kind: 'revoke_grant', scope: gogo, targetId: 'grant', commandId: 'revoke-while-waiting' };
+  const entry = await journal.append(denial);
+  await writeFile(witness, previousWitness);
+  await assert.rejects(journal.head(), /journal_unwitnessed_tail/);
+
+  const observedFence = new Error('fixture observed policy mutation fence');
+  const connection: Connection = {
+    async query(statement, parameters) {
+      if (statement === 'SELECT pg_advisory_xact_lock_shared(171, 2)') {
+        // Model the revoker finishing its pending append before releasing the exclusive lock.
+        await journal.append(denial, genesis);
+      }
+      if (statement.startsWith('SELECT v2.policy_mutation_fence')) {
+        assert.deepEqual(parameters, [entry.sequence, entry.hash]);
+        throw observedFence;
+      }
+      return { rows: [], rowCount: null };
+    },
+    release() {},
+  };
+  const pool: ConnectionPool = { connect: () => Promise.resolve(connection), end: () => Promise.resolve() };
+  const principals = new PrincipalBroker(pool, journal, fixtureDeployment, () => assert.fail('unexpected identity resolution'));
+  const admin = new PolicyAdmin(principals, pool, new Recovery(pool, journal));
+  await assert.rejects(admin.bindIdentity(brokerOwner, {
+    version: 1, channel: 'cli', externalDigest: sha256('policy-wait'), ...brokerOwner.principal.subject,
+    scope: brokerOwner.principal.scope, epoch: brokerOwner.scopeEpoch, active: true, namedBy: null,
+  }, 'policy-wait'), error => error === observedFence);
+});
+
 // F-01: a registry pending is opened only by the writer authorizer on the caller's own login (receipt + pending in
 // one transaction). Recovery refuses to open one or to return a durable result for one, callback or not; the
 // retry's reauthorization happens in that authorizer (PG suite: brain-registry-recovery.ts).
@@ -421,10 +458,10 @@ void test('F-03 retrying a pending denial cannot reopen an unreconciled restore'
   };
   const pool: ConnectionPool = { connect: () => Promise.resolve(connection), end: () => Promise.resolve() };
   const recovery = () => new Recovery(pool, journal);
-  await assert.rejects(recovery().restore(() => Promise.reject(new Error('artifact reconciliation failed'))), /artifact reconciliation failed/);
+  await assert.rejects(recovery().restoreLegacy(() => Promise.reject(new Error('artifact reconciliation failed'))), /artifact reconciliation failed/);
   await assert.rejects(recovery().apply(pending), /recovery_required/);
   assert.equal(state.is_open, false);
-  await recovery().restore(head => Promise.resolve(assert.equal(head.sequence, 1)));
+  await recovery().restoreLegacy(head => Promise.resolve(assert.equal(head.sequence, 1)));
   assert.equal(state.is_open, true);
   await recovery().apply(pending);
   assert.equal(denials.length, 1);

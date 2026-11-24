@@ -25,3 +25,33 @@ Lưu SHA base, mutant, fixed và TAP của assertion đỏ cùng positive contro
 | Fable P3 · membership | Trở về danh sách bốn role cũ. Migration chấp nhận audit role thừa kế receipt definer, trong test upgrade từ ledger 0034. |
 
 Offline đã chạy mutate F-02, F-04 và F-08. Mỗi ca có assertion đỏ khi bỏ guard và xanh khi khôi phục.
+
+## r7 · F-01 và D2 dormant
+
+Base r7 là `b33c76f`. Oracle thiếu ingress đỏ trực tiếp trên r6 với
+`Missing expected exception`, xanh trên r7. Tám mutant độc lập dưới đây đã đỏ trong sandbox,
+sau khi khôi phục source cả bảy test D2 offline xanh.
+
+| Mutant offline | Oracle đỏ |
+| --- | --- |
+| Bỏ `node:crypto.verify`, giữ chiều dài chữ ký | Chữ ký giả hoặc key khác qua verifier. |
+| Bỏ `sha256(B) === pin.inventoryDigest` | Artifact rỗng được chấp nhận với pin của inventory có mapping. |
+| Bỏ so sánh toàn bộ row bytes với row trước | Artifact đã ký và pin đúng nhưng đảo thứ tự được chấp nhận. |
+| Bỏ kiểm tra bytes dư cuối artifact | Artifact đã ký, pin đúng, có byte dư được chấp nhận. |
+| Bỏ so sánh challenge callback | Proof cũ tới được SQL reopen. |
+| Bỏ đọc lại và đối chiếu pin khi giữ gate lock | Pin đổi trong callback qua được lớp kiểm Deployment. |
+| Chấp nhận SQL reopen trả zero rows | Restore resolve khi chưa có xác nhận SQL `=== true`. |
+| Bỏ guard dependency broker ở factory | Cấu hình production thiếu broker vẫn dựng credential provider. |
+
+Các mutant PG sau chờ chạy trong CI, mỗi ca giữ positive control:
+
+| Mutant PG | Oracle đỏ |
+| --- | --- |
+| Bỏ encode/hash ở loader, giữ khóa và receipt | Verifier login gửi typed actor sai với digest hợp lệ của bytes khác, projection/receipt xuất hiện. |
+| Bỏ so sánh projection hai chiều hoặc bỏ kiểm tra lại projection khi reopen | Mapping sai cùng count qua loader hoặc row mất sau load vẫn mở gate. |
+| Cho login recovery quyền hoàn tất hàm cũ, phục hồi thân hàm 0034, hoặc bỏ trigger bảo vệ direct update | Login recovery gọi reopen cũ hoặc update mở gate khi thiếu proof. |
+| Bỏ receipt/deployment approval tại `brain_issuance_lock_gate` | Signed inventory với approval NULL mở SQL issue/consume/claim. Ca có material hợp lệ quan sát login hoặc prepare trước khi test từ chối. |
+| Cho restore chép proof vừa chọn vào `brain_issuance_proof_id` | Rotation vừa reconcile cấp ticket trước khi deployment duyệt receipt mới. |
+| Bỏ bù trừ `abort_brain_inventory_restore` | Sau COMMIT thành công nhưng caller mất ACK, gate chung còn mở. D2 vẫn phải bị chặn vì approval trỏ proof cũ. |
+| Gỡ FORCE RLS, mở EXECUTE cho PUBLIC, hoặc cấp UPDATE/DELETE/TRUNCATE cho definer | Catalog oracle, login probes hoặc I-MTX-1 đỏ. |
+| Bỏ UNIQUE/khóa hoặc nhánh trả receipt hiện có | Hai loader độc lập nạp đồng thời hoặc retry trả proof khác, thêm receipt hoặc lỗi. |

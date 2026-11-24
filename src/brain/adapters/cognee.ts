@@ -350,9 +350,13 @@ export function createCogneeBrainRoutes(config: {
   pins: readonly z.input<typeof ProbePin>[];
   imageDigest: string;
   audience: string;
-  ingress: CogneeIngressTransport;
+  ingress?: CogneeIngressTransport;
   now?: () => number;
 }): BrainRoutes {
+  const ingress = config.ingress;
+  if (typeof ingress?.openApi !== 'function' || typeof ingress.search !== 'function') {
+    throw new Error('brain_ingress_unavailable');
+  }
   const now = config.now ?? Date.now;
   const image = digest.parse(config.imageDigest);
   const audience = ProbePin.shape.audience.parse(config.audience);
@@ -399,7 +403,7 @@ export function createCogneeBrainRoutes(config: {
     return Promise.all(resolved.map(async ({ binding, chunks, activation, expiresAt, deadline, manifestDigest, maxResults }) => {
       signal.addEventListener('abort', () => chunks.clear(), { once: true });
       const adapter = await activateCognee(activation, key => chunks.get(canonicalDigest(key)),
-        Math.min(deadline, expiresAt), signal, verifySearchAuthorization, config.ingress);
+        Math.min(deadline, expiresAt), signal, verifySearchAuthorization, ingress);
       signal.throwIfAborted();
       if (adapter.kind !== 'ok' || canonicalDigest(adapter.adapter.activatedManifest) !== manifestDigest) {
         throw new Error('brain_route_activation_unavailable');

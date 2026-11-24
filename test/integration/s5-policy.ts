@@ -1,3 +1,4 @@
+import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -42,7 +43,7 @@ import { fixtureBroker, fixtureDeployment, fixtureDispatchCheck, provision, reso
 
 // V2-014 S5: RLS matrix, B-principal denials, escalation write-sets, settings switch, cache revocation and the gate boundary.
 // The cases run on their own database and their own denial journal, so a revocation here never moves the main suite's head.
-export type S5Database = { admin: ConnectionPool; app: ConnectionPool; single: ConnectionPool; recovery: ConnectionPool;
+export type S5Database = { admin: ConnectionPool; app: ConnectionPool; single: ConnectionPool; recovery: ConnectionPool; inventoryVerifier: ConnectionPool;
   runtimeAdmin: ConnectionPool };
 
 const epoch = 1;
@@ -298,7 +299,7 @@ async function seedS5(db: S5Database) {
   const journal = new FileDenialJournal(join(directory, 'ledger'), join(directory, 'witness', 'head.json'), randomBytes(32));
   await journal.initialize();
   const recovery = new Recovery(db.recovery, journal);
-  await recovery.restore(() => Promise.resolve());
+  await restoreEmptyFixture(db.recovery, db.inventoryVerifier, journal);
   await provision(db.admin, async sql => {
     const scopes: Scope[] = [organization, { ...organization, workspaceId: gogo.workspaceId },
       { ...organization, workspaceId: productB.workspaceId }, gogo, productB, personal];
@@ -432,7 +433,7 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   benchmark_records: rule(rows(['command']), command), brain_turn_records: rule(rows(['command', 'goal_read']), command),
   brain_turn_snapshots: rule(rows(['command', 'goal_read']), command),
   // D2 exposes only gated functions to v2_app. No principal has direct table access, including for audit.
-  brain_first_issuance_inventory: rule(none), brain_forward_claims: rule(none), brain_jwt_issuances: rule(none),
+  brain_first_issuance_inventory: rule(none), brain_inventory_receipts: rule(none), brain_forward_claims: rule(none), brain_jwt_issuances: rule(none),
   brain_read_receipt_bindings: rule(none), brain_read_service_logins: rule(none),
   brain_read_tickets: rule(none), brain_read_worker_logins: rule(none), brain_ticket_consumptions: rule(none),
   brain_registry_denials: rule(none), brain_registry_native_revocations: rule(none),

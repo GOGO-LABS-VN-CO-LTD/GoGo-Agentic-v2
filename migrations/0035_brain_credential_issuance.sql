@@ -191,8 +191,7 @@ REVOKE ALL ON FUNCTION v2.lock_settling_brain_turn() FROM PUBLIC;
 CREATE TRIGGER lock_settling_brain_turn BEFORE INSERT ON v2.brain_turn_records
   FOR EACH ROW EXECUTE FUNCTION v2.lock_settling_brain_turn();
 
--- Empty on both fresh installs and upgrades. Approval of the signed custody format and
--- loader is separate from the runtime entry points. No runtime role has INSERT.
+-- Empty on fresh installs and upgrades. Only the inventory loader may append.
 CREATE TABLE v2.brain_first_issuance_inventory (
   inventory_digest v2.digest NOT NULL,
   environment_id v2.id NOT NULL,
@@ -215,6 +214,299 @@ CREATE TABLE v2.brain_first_issuance_inventory (
 );
 ALTER TABLE v2.brain_first_issuance_inventory ENABLE ROW LEVEL SECURITY;
 ALTER TABLE v2.brain_first_issuance_inventory FORCE ROW LEVEL SECURITY;
+
+DO $$
+DECLARE
+  entry text;
+BEGIN
+  FOREACH entry IN ARRAY ARRAY['v2_brain_issuance_definer','v2_brain_inventory_definer','v2_brain_inventory_verifier',
+    'v2_brain_broker','v2_brain_ingress'] LOOP
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname = entry
+      AND NOT r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolbypassrls
+      AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication)
+      OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname <> entry AND pg_has_role(entry,r.oid,'MEMBER'))
+    THEN
+      RAISE EXCEPTION 'brain_issuance_role_not_hardened' USING ERRCODE = '42501';
+    END IF;
+  END LOOP;
+  IF EXISTS (
+    SELECT 1 FROM unnest(ARRAY['v2_app','v2_runtime_admin','v2_policy','v2_provision','v2_recovery',
+      'v2_registry_controller','v2_credential_provisioner','v2_registry_audit',
+      'v2_registry_route_writer','v2_registry_credential_writer','v2_brain_broker','v2_brain_ingress']) entry(role_name)
+    CROSS JOIN unnest(ARRAY['v2_brain_receipt_definer','v2_brain_issuance_definer',
+      'v2_brain_inventory_definer','v2_brain_inventory_verifier']) privileged(role_name)
+    WHERE pg_has_role(entry.role_name,privileged.role_name,'MEMBER')
+  ) THEN
+    RAISE EXCEPTION 'brain_issuance_runtime_membership' USING ERRCODE = '42501';
+  END IF;
+  IF NOT pg_has_role('v2_owner','v2_brain_issuance_definer','MEMBER')
+    OR NOT pg_has_role('v2_owner','v2_brain_inventory_definer','MEMBER') THEN
+    RAISE EXCEPTION 'brain_issuance_owner_membership_missing' USING ERRCODE = '42501';
+  END IF;
+END
+$$;
+
+-- The verifier login is provisioned separately and may inherit only this entry role.
+GRANT USAGE ON SCHEMA v2 TO v2_brain_inventory_definer, v2_brain_inventory_verifier;
+GRANT CREATE ON SCHEMA v2 TO v2_brain_inventory_definer;
+
+CREATE TABLE v2.brain_inventory_receipts (
+  proof_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  environment_id v2.id NOT NULL,
+  inventory_digest v2.digest NOT NULL,
+  row_count bigint NOT NULL CHECK (row_count BETWEEN 0 AND 4294967295),
+  key_id v2.digest NOT NULL,
+  signature bytea NOT NULL CHECK (octet_length(signature) = 64),
+  verifier_login name NOT NULL,
+  incarnation v2.counter NOT NULL CHECK (incarnation > 0),
+  journal_sequence v2.counter NOT NULL,
+  journal_hash v2.digest NOT NULL,
+  challenge uuid NOT NULL,
+  UNIQUE (challenge,environment_id,inventory_digest,key_id)
+);
+ALTER TABLE v2.brain_inventory_receipts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE v2.brain_inventory_receipts FORCE ROW LEVEL SECURITY;
+CREATE POLICY brain_inventory_receipt_read ON v2.brain_inventory_receipts
+  FOR SELECT TO v2_brain_inventory_definer,v2_owner USING (true);
+CREATE POLICY brain_inventory_receipt_append ON v2.brain_inventory_receipts
+  FOR INSERT TO v2_brain_inventory_definer
+  WITH CHECK (current_user = 'v2_brain_inventory_definer' AND verifier_login = session_user);
+GRANT SELECT,INSERT ON v2.brain_inventory_receipts TO v2_brain_inventory_definer;
+
+CREATE POLICY brain_inventory_loader_read ON v2.brain_first_issuance_inventory
+  FOR SELECT TO v2_brain_inventory_definer,v2_owner USING (true);
+CREATE POLICY brain_inventory_loader_append ON v2.brain_first_issuance_inventory
+  FOR INSERT TO v2_brain_inventory_definer WITH CHECK (current_user = 'v2_brain_inventory_definer');
+GRANT SELECT,INSERT ON v2.brain_first_issuance_inventory TO v2_brain_inventory_definer;
+CREATE POLICY brain_inventory_loader_environment ON v2.deployment
+  FOR SELECT TO v2_brain_inventory_definer,v2_owner USING (true);
+GRANT SELECT (environment_id) ON v2.deployment TO v2_brain_inventory_definer;
+
+ALTER TABLE v2.recovery_gate
+  ADD COLUMN brain_inventory_challenge uuid,
+  ADD COLUMN brain_inventory_proof_id uuid REFERENCES v2.brain_inventory_receipts,
+  -- Only deployment administration can activate an acknowledged receipt. Restore never sets this field.
+  ADD COLUMN brain_issuance_proof_id uuid REFERENCES v2.brain_inventory_receipts;
+GRANT SELECT ON v2.recovery_gate TO v2_brain_inventory_definer;
+
+CREATE FUNCTION v2.lock_brain_inventory_gate() RETURNS boolean
+LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog,v2,pg_temp AS $$
+  SELECT NOT is_open AND restore_required AND pending IS NULL AND brain_inventory_challenge IS NOT NULL
+  FROM v2.recovery_gate WHERE singleton FOR UPDATE
+$$;
+REVOKE ALL ON FUNCTION v2.lock_brain_inventory_gate() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.lock_brain_inventory_gate()
+  TO v2_brain_inventory_verifier,v2_brain_inventory_definer;
+
+CREATE TYPE v2.brain_inventory_row AS (
+  environment_id v2.id, caller_scope_id text, brain_scope_id text, brain_id v2.id, generation v2.counter,
+  provider_instance v2.id, dataset_id uuid, principal_id v2.id, actor_id v2.id, credential_epoch v2.counter,
+  grant_id v2.id, grant_revision v2.counter, grant_epoch v2.counter, provision_command_id v2.id,
+  provision_command_digest v2.digest, native_subject_digest v2.digest
+);
+
+CREATE FUNCTION v2.brain_inventory_text(value text) RETURNS bytea
+LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog,v2,pg_temp AS $$
+  SELECT int4send(octet_length(bytes)) || bytes FROM convert_to(value,'UTF8') AS bytes
+$$;
+REVOKE ALL ON FUNCTION v2.brain_inventory_text(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.brain_inventory_text(text) TO v2_brain_inventory_definer;
+
+CREATE FUNCTION v2.brain_inventory_row_bytes(r v2.brain_inventory_row) RETURNS bytea
+LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog,v2,pg_temp AS $$
+  SELECT v2.brain_inventory_text(r.environment_id) || v2.brain_inventory_text(r.caller_scope_id)
+    || v2.brain_inventory_text(r.brain_scope_id) || v2.brain_inventory_text(r.brain_id) || int8send(r.generation)
+    || v2.brain_inventory_text(r.provider_instance) || uuid_send(r.dataset_id)
+    || v2.brain_inventory_text(r.principal_id) || v2.brain_inventory_text(r.actor_id) || int8send(r.credential_epoch)
+    || v2.brain_inventory_text(r.grant_id) || int8send(r.grant_revision) || int8send(r.grant_epoch)
+    || v2.brain_inventory_text(r.provision_command_id) || decode(r.provision_command_digest,'hex')
+    || decode(r.native_subject_digest,'hex')
+$$;
+REVOKE ALL ON FUNCTION v2.brain_inventory_row_bytes(v2.brain_inventory_row) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.brain_inventory_row_bytes(v2.brain_inventory_row) TO v2_brain_inventory_definer;
+
+CREATE FUNCTION v2.brain_inventory_bytes(environment v2.id, entries v2.brain_inventory_row[]) RETURNS bytea
+LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog,v2,pg_temp AS $$
+  SELECT convert_to('gogo.brain.first-issuance-inventory.v1','UTF8') || decode('00','hex')
+    || v2.brain_inventory_text(environment) || int4send(cardinality(entries))
+    || COALESCE((SELECT string_agg(v2.brain_inventory_row_bytes(entries[position]),''::bytea ORDER BY position)
+      FROM generate_subscripts(entries,1) AS indexes(position)),''::bytea)
+$$;
+REVOKE ALL ON FUNCTION v2.brain_inventory_bytes(v2.id,v2.brain_inventory_row[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.brain_inventory_bytes(v2.id,v2.brain_inventory_row[]) TO v2_brain_inventory_definer;
+
+CREATE FUNCTION v2.load_brain_first_inventory(
+  entries v2.brain_inventory_row[], environment v2.id, pinned_digest v2.digest, expected_count bigint,
+  signing_key v2.digest, detached_signature bytea, expected_incarnation v2.counter,
+  expected_sequence v2.counter, expected_hash v2.digest, expected_challenge uuid
+) RETURNS uuid
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog,v2,pg_temp AS $$
+DECLARE
+  entry v2.brain_inventory_row;
+  current_bytes bytea;
+  previous_bytes bytea;
+  held v2.recovery_gate%ROWTYPE;
+  receipt v2.brain_inventory_receipts%ROWTYPE;
+BEGIN
+  IF current_setting('transaction_isolation') <> 'read committed' OR NOT EXISTS (
+    SELECT 1 FROM pg_roles login WHERE login.rolname = session_user
+      AND login.rolcanlogin AND NOT login.rolsuper AND NOT login.rolbypassrls AND NOT login.rolcreaterole
+      AND NOT login.rolcreatedb AND NOT login.rolreplication
+      AND pg_has_role(login.oid,'v2_brain_inventory_verifier','MEMBER')
+      AND NOT EXISTS (SELECT 1 FROM pg_roles other WHERE other.oid <> login.oid
+        AND other.rolname <> 'v2_brain_inventory_verifier' AND pg_has_role(login.oid,other.oid,'MEMBER'))
+  ) OR v2.lock_brain_inventory_gate() IS NOT TRUE THEN
+    RAISE EXCEPTION 'brain_inventory_verifier_required' USING ERRCODE = '42501';
+  END IF;
+  SELECT * INTO STRICT held FROM v2.recovery_gate WHERE singleton;
+  IF (held.registry_incarnation = expected_incarnation AND held.watermark = expected_sequence
+      AND held.head = expected_hash AND held.brain_inventory_challenge = expected_challenge
+      AND EXISTS (SELECT 1 FROM v2.deployment d WHERE d.environment_id = environment)
+      AND cardinality(entries) = expected_count AND COALESCE(array_ndims(entries),1) = 1
+      AND octet_length(detached_signature) = 64 AND signing_key IS NOT NULL
+      AND encode(sha256(v2.brain_inventory_bytes(environment,entries)),'hex') = pinned_digest) IS NOT TRUE THEN
+    RAISE EXCEPTION 'brain_inventory_proof_mismatch' USING ERRCODE = '23514';
+  END IF;
+  FOREACH entry IN ARRAY entries LOOP
+    current_bytes := v2.brain_inventory_row_bytes(entry);
+    IF current_bytes IS NULL OR entry.environment_id IS DISTINCT FROM environment
+      OR (previous_bytes IS NOT NULL AND current_bytes <= previous_bytes)
+      OR entry.caller_scope_id !~ '^organization[|][A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}[|][A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}[|][A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$'
+      OR entry.brain_scope_id !~ '^organization[|][A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}[|]([|]|[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}[|]([A-Za-z0-9][A-Za-z0-9_.:/-]{0,127})?)$' THEN
+      RAISE EXCEPTION 'brain_inventory_row_invalid' USING ERRCODE = '23514';
+    END IF;
+    previous_bytes := current_bytes;
+  END LOOP;
+
+  IF EXISTS (SELECT 1 FROM v2.brain_inventory_receipts r
+    WHERE (r.environment_id,r.inventory_digest,r.row_count) IS DISTINCT FROM (environment,pinned_digest,expected_count)) THEN
+    RAISE EXCEPTION 'brain_inventory_pin_changed' USING ERRCODE = '23514';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM v2.brain_inventory_receipts) AND NOT EXISTS (SELECT 1 FROM v2.brain_first_issuance_inventory) THEN
+    INSERT INTO v2.brain_first_issuance_inventory SELECT pinned_digest, item.* FROM unnest(entries) AS item;
+  END IF;
+  -- Count preserves multiplicity. EXCEPT both ways compares every typed field, including the pin.
+  IF (SELECT count(*) FROM v2.brain_first_issuance_inventory) <> expected_count OR EXISTS (
+    (SELECT * FROM v2.brain_first_issuance_inventory EXCEPT SELECT pinned_digest, item.* FROM unnest(entries) AS item)
+    UNION ALL
+    (SELECT pinned_digest, item.* FROM unnest(entries) AS item EXCEPT SELECT * FROM v2.brain_first_issuance_inventory)
+  ) THEN
+    RAISE EXCEPTION 'brain_inventory_projection_mismatch' USING ERRCODE = '23514';
+  END IF;
+  SELECT * INTO receipt FROM v2.brain_inventory_receipts r WHERE
+    (r.challenge,r.environment_id,r.inventory_digest,r.key_id) = (expected_challenge,environment,pinned_digest,signing_key);
+  IF FOUND THEN
+    IF (receipt.signature,receipt.verifier_login,receipt.incarnation,receipt.journal_sequence,receipt.journal_hash)
+        IS DISTINCT FROM (detached_signature,session_user,expected_incarnation,expected_sequence,expected_hash) THEN
+      RAISE EXCEPTION 'brain_inventory_receipt_conflict' USING ERRCODE = '23514';
+    END IF;
+    RETURN receipt.proof_id;
+  END IF;
+  INSERT INTO v2.brain_inventory_receipts
+    (environment_id,inventory_digest,row_count,key_id,signature,verifier_login,incarnation,journal_sequence,journal_hash,challenge)
+  VALUES (environment,pinned_digest,expected_count,signing_key,detached_signature,session_user,
+    expected_incarnation,expected_sequence,expected_hash,expected_challenge)
+  RETURNING * INTO receipt;
+  RETURN receipt.proof_id;
+END
+$$;
+ALTER FUNCTION v2.load_brain_first_inventory(v2.brain_inventory_row[],v2.id,v2.digest,bigint,v2.digest,bytea,
+  v2.counter,v2.counter,v2.digest,uuid) OWNER TO v2_brain_inventory_definer;
+REVOKE ALL ON FUNCTION v2.load_brain_first_inventory(v2.brain_inventory_row[],v2.id,v2.digest,bigint,v2.digest,bytea,
+  v2.counter,v2.counter,v2.digest,uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.load_brain_first_inventory(v2.brain_inventory_row[],v2.id,v2.digest,bigint,v2.digest,bytea,
+  v2.counter,v2.counter,v2.digest,uuid) TO v2_brain_inventory_verifier;
+REVOKE CREATE ON SCHEMA v2 FROM v2_brain_inventory_definer;
+
+CREATE OR REPLACE FUNCTION v2.begin_registry_restore() RETURNS bigint
+LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog,v2,pg_temp AS $$
+  UPDATE v2.recovery_gate SET is_open=false,restore_required=true,
+    registry_incarnation=registry_incarnation + CASE WHEN restore_required THEN 0 ELSE 1 END,
+    brain_inventory_challenge=NULL,brain_inventory_proof_id=NULL
+  WHERE singleton RETURNING registry_incarnation
+$$;
+
+CREATE FUNCTION v2.begin_brain_inventory_restore() RETURNS TABLE(incarnation bigint,challenge uuid)
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog,v2,pg_temp AS $$
+BEGIN
+  incarnation := v2.begin_registry_restore();
+  challenge := gen_random_uuid();
+  UPDATE v2.recovery_gate SET brain_inventory_challenge=challenge WHERE singleton;
+  IF FOUND THEN RETURN NEXT; END IF;
+END
+$$;
+REVOKE ALL ON FUNCTION v2.begin_brain_inventory_restore() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.begin_brain_inventory_restore() TO v2_recovery;
+
+CREATE OR REPLACE FUNCTION v2.complete_registry_restore(
+  expected_watermark bigint, expected_head text, expected_incarnation bigint
+) RETURNS boolean
+LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog,v2,pg_temp AS $$ SELECT false $$;
+REVOKE EXECUTE ON FUNCTION v2.complete_registry_restore(bigint,text,bigint) FROM v2_recovery;
+
+CREATE FUNCTION v2.guard_brain_inventory_restore() RETURNS trigger
+LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog,v2,pg_temp AS $$
+BEGIN
+  IF OLD.restore_required AND (NEW.is_open OR NOT NEW.restore_required) THEN
+    IF current_user <> 'v2_owner' THEN
+      RAISE EXCEPTION 'brain_inventory_restore_proof_required' USING ERRCODE = '42501';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM v2.brain_inventory_receipts r
+      WHERE (r.proof_id,r.challenge,r.incarnation,r.journal_sequence,r.journal_hash) =
+        (NEW.brain_inventory_proof_id,OLD.brain_inventory_challenge,NEW.registry_incarnation,NEW.watermark,NEW.head)) THEN
+      RAISE EXCEPTION 'brain_inventory_restore_proof_required' USING ERRCODE = '42501';
+    END IF;
+  END IF;
+  RETURN NEW;
+END
+$$;
+REVOKE ALL ON FUNCTION v2.guard_brain_inventory_restore() FROM PUBLIC;
+CREATE TRIGGER guard_brain_inventory_restore BEFORE UPDATE ON v2.recovery_gate
+  FOR EACH ROW EXECUTE FUNCTION v2.guard_brain_inventory_restore();
+
+CREATE FUNCTION v2.complete_brain_inventory_restore(
+  expected_proof uuid, environment v2.id, pinned_digest v2.digest, signing_key v2.digest,
+  expected_count bigint, expected_incarnation v2.counter, expected_sequence v2.counter,
+  expected_hash v2.digest, expected_challenge uuid
+) RETURNS boolean
+LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog,v2,pg_temp AS $$
+  WITH completed AS (
+    UPDATE v2.recovery_gate g SET is_open=true,restore_required=false,brain_inventory_proof_id=r.proof_id
+    FROM v2.brain_inventory_receipts r
+    WHERE g.singleton AND NOT g.is_open AND g.restore_required AND g.pending IS NULL
+      AND (g.registry_incarnation,g.watermark,g.head,g.brain_inventory_challenge) =
+        (expected_incarnation,expected_sequence,expected_hash,expected_challenge)
+      AND (r.proof_id,r.environment_id,r.inventory_digest,r.key_id,r.row_count,r.incarnation,
+          r.journal_sequence,r.journal_hash,r.challenge) =
+        (expected_proof,environment,pinned_digest,signing_key,expected_count,expected_incarnation,
+          expected_sequence,expected_hash,expected_challenge)
+      AND EXISTS (SELECT 1 FROM v2.deployment d WHERE d.environment_id = environment)
+      AND (SELECT count(*) FROM v2.brain_first_issuance_inventory) = expected_count
+      AND NOT EXISTS (SELECT 1 FROM v2.brain_first_issuance_inventory i
+        WHERE (i.environment_id,i.inventory_digest) IS DISTINCT FROM (environment,pinned_digest))
+      AND encode(sha256(v2.brain_inventory_bytes(environment, ARRAY(
+        SELECT typed.entry FROM v2.brain_first_issuance_inventory i
+        CROSS JOIN LATERAL (SELECT ROW(i.environment_id,i.caller_scope_id,i.brain_scope_id,i.brain_id,i.generation,
+          i.provider_instance,i.dataset_id,i.principal_id,i.actor_id,i.credential_epoch,i.grant_id,i.grant_revision,
+          i.grant_epoch,i.provision_command_id,i.provision_command_digest,i.native_subject_digest)::v2.brain_inventory_row AS entry) typed
+        ORDER BY v2.brain_inventory_row_bytes(typed.entry)
+      ))),'hex') = pinned_digest
+    RETURNING true
+  )
+  SELECT EXISTS (SELECT 1 FROM completed)
+$$;
+REVOKE ALL ON FUNCTION v2.complete_brain_inventory_restore(uuid,v2.id,v2.digest,v2.digest,bigint,v2.counter,v2.counter,v2.digest,uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.complete_brain_inventory_restore(uuid,v2.id,v2.digest,v2.digest,bigint,v2.counter,v2.counter,v2.digest,uuid)
+  TO v2_recovery;
+
+CREATE FUNCTION v2.abort_brain_inventory_restore(expected_proof uuid) RETURNS void
+LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog,v2,pg_temp AS $$
+  UPDATE v2.recovery_gate SET is_open=false,restore_required=true,
+    registry_incarnation=registry_incarnation+1,brain_inventory_proof_id=NULL,brain_inventory_challenge=NULL
+  WHERE singleton AND brain_inventory_proof_id=expected_proof
+$$;
+REVOKE ALL ON FUNCTION v2.abort_brain_inventory_restore(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.abort_brain_inventory_restore(uuid) TO v2_recovery;
 
 CREATE FUNCTION v2.brain_native_subject_digest_v1(subject uuid) RETURNS v2.digest
 LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog, v2, pg_temp AS $$
@@ -313,34 +605,6 @@ CREATE TABLE v2.brain_forward_claims (
 ALTER TABLE v2.brain_forward_claims ENABLE ROW LEVEL SECURITY;
 ALTER TABLE v2.brain_forward_claims FORCE ROW LEVEL SECURITY;
 
-DO $$
-DECLARE
-  entry text;
-BEGIN
-  FOREACH entry IN ARRAY ARRAY['v2_brain_issuance_definer','v2_brain_broker','v2_brain_ingress'] LOOP
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname = entry
-      AND NOT r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolbypassrls
-      AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication)
-      OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname <> entry AND pg_has_role(entry,r.oid,'MEMBER'))
-    THEN
-      RAISE EXCEPTION 'brain_issuance_role_not_hardened' USING ERRCODE = '42501';
-    END IF;
-  END LOOP;
-  IF EXISTS (
-    SELECT 1 FROM unnest(ARRAY['v2_app','v2_runtime_admin','v2_policy','v2_provision','v2_recovery',
-      'v2_registry_controller','v2_credential_provisioner','v2_registry_audit',
-      'v2_registry_route_writer','v2_registry_credential_writer','v2_brain_broker','v2_brain_ingress']) entry(role_name)
-    CROSS JOIN unnest(ARRAY['v2_brain_receipt_definer','v2_brain_issuance_definer']) privileged(role_name)
-    WHERE pg_has_role(entry.role_name,privileged.role_name,'MEMBER')
-  ) THEN
-    RAISE EXCEPTION 'brain_issuance_runtime_membership' USING ERRCODE = '42501';
-  END IF;
-  IF NOT pg_has_role('v2_owner','v2_brain_issuance_definer','MEMBER') THEN
-    RAISE EXCEPTION 'brain_issuance_owner_membership_missing' USING ERRCODE = '42501';
-  END IF;
-END
-$$;
-
 GRANT USAGE, CREATE ON SCHEMA v2 TO v2_brain_issuance_definer;
 GRANT USAGE ON SCHEMA v2 TO v2_brain_broker, v2_brain_ingress;
 GRANT EXECUTE ON FUNCTION v2.setting(text), v2.binding(text), v2.selected_scope(),
@@ -367,7 +631,8 @@ GRANT SELECT (login_name, environment_id, workload_id) ON v2.brain_read_worker_l
 CREATE POLICY brain_read_worker_issuance ON v2.brain_read_worker_logins FOR SELECT TO v2_brain_issuance_definer
   USING (login_name = session_user OR EXISTS (SELECT 1 FROM v2.brain_read_service_logins s
     WHERE s.environment_id = brain_read_worker_logins.environment_id));
-GRANT SELECT (singleton,is_open,pending,restore_required,registry_incarnation,watermark,head)
+GRANT SELECT (singleton,is_open,pending,restore_required,registry_incarnation,watermark,head,
+  brain_inventory_proof_id,brain_issuance_proof_id)
   ON v2.recovery_gate TO v2_brain_issuance_definer;
 
 CREATE FUNCTION v2.brain_issuance_service_environment(expected_role name) RETURNS v2.id
@@ -452,14 +717,23 @@ CREATE TYPE v2.brain_forward_request AS (
   query_digest v2.digest, search_mode text, top_k integer, deadline timestamptz
 );
 
+CREATE POLICY brain_inventory_receipt_serving ON v2.brain_inventory_receipts
+  FOR SELECT TO v2_brain_issuance_definer USING (environment_id = v2.brain_issuance_environment());
+GRANT SELECT (proof_id,environment_id,incarnation,inventory_digest,row_count)
+  ON v2.brain_inventory_receipts TO v2_brain_issuance_definer;
+
 CREATE FUNCTION v2.brain_issuance_lock_gate(proof v2.brain_read_head) RETURNS bigint
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, v2, pg_temp AS $$
 BEGIN
   IF current_setting('transaction_isolation') <> 'read committed'
     OR proof.inventory_digest IS NULL
     OR v2.lock_open_gate(proof.watermark::text,proof.head_hash) IS NOT TRUE THEN RETURN NULL; END IF;
-  RETURN (SELECT registry_incarnation FROM v2.recovery_gate WHERE singleton AND is_open AND pending IS NULL
-    AND NOT restore_required AND watermark = proof.watermark AND head = proof.head_hash);
+  RETURN (SELECT g.registry_incarnation FROM v2.recovery_gate g JOIN v2.brain_inventory_receipts r
+    ON r.proof_id = g.brain_inventory_proof_id AND r.incarnation = g.registry_incarnation
+    JOIN v2.deployment d ON d.environment_id = r.environment_id
+    WHERE g.singleton AND g.is_open AND g.pending IS NULL AND NOT g.restore_required AND g.brain_issuance_proof_id = r.proof_id
+      AND g.watermark = proof.watermark AND g.head = proof.head_hash
+      AND r.inventory_digest = proof.inventory_digest AND r.row_count > 0);
 END
 $$;
 ALTER FUNCTION v2.brain_issuance_lock_gate(v2.brain_read_head) OWNER TO v2_brain_issuance_definer;

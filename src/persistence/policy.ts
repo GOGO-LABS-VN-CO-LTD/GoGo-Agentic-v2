@@ -307,19 +307,15 @@ export class PolicyAdmin {
   async #mutate(context: TenantContext, request: PolicyRequest, target: unknown,
     write: (sql: Sql, head: JournalHead, evidence: ReturnType<typeof receipt>) => Promise<void>) {
     requireContext(context, context.principal.scope, context.scopeEpoch);
-    const initialHead = await this.principals.head();
     const binding = commandBinding(context, request, target);
     await withConnection(this.mutationPool, client => transaction(client, async sql => {
       await sql.query('SET LOCAL ROLE v2_runtime_admin');
-      const lock = async (head: JournalHead) =>
+      // Recovery holds the exclusive form across pending, journal append, replay and reopen.
+      // Take the shared lock before reading custody or locking the gate row.
+      await sql.query('SELECT pg_advisory_xact_lock_shared(171, 2)');
+      const head = await this.principals.head();
+      const ready =
         (await sql.query('SELECT v2.policy_mutation_fence($1,$2) AS ready', [head.sequence, head.hash])).rows[0]?.ready === true;
-      let head = initialHead;
-      let ready = await lock(head);
-      if (!ready) {
-        // A completed revocation may have advanced the journal while this writer waited for the fence.
-        head = await this.principals.head();
-        ready = await lock(head);
-      }
       await this.principals.bind(sql, context, accessControl, head);
       const authority = await this.principals.authority(sql, context, head, operations.get(request.operation));
       const decision = decide(context, request, authority, binding);

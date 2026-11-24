@@ -246,7 +246,7 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
   await seedDeployment(seeded.admin);
   await db.seed(seeded.admin);
   const genesisJournal = await journal();
-  await new Recovery(seeded.recovery, genesisJournal).restore(() => Promise.resolve());
+  await new Recovery(seeded.recovery, genesisJournal).restoreLegacy(() => Promise.resolve());
   const bind = async (context: TenantContext) => {
     await provision(seeded.admin, sql => seedFixtureIdentity(sql, context));
     return resolveFixtureIdentity(seeded.admin, context, genesisJournal);
@@ -457,7 +457,7 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
     } else {
       t.diagnostic(`A-06 ${label}: base has no recovery/033 build; the in-between fence check is NOT RUN at base`);
     }
-    await new Recovery(conn.recovery, authority).restore(() => Promise.resolve());
+    await new Recovery(conn.recovery, authority).restoreLegacy(() => Promise.resolve());
   }
   const revoked = { route: 'none', credential: 'none', issueFresh: 'denied', consumeSnapshotTicket: 'denied' };
 
@@ -657,11 +657,11 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
     assert.deepEqual(await probe(quiet, empty, 'equal-heads-before-build'), usable);
     await migrateRelease(quiet.admin, undefined, 'recovery/033');
     assert.deepEqual(await probe(quiet, empty, 'equal-heads-unreconciled'), fenced);
-    await assert.rejects(new Recovery(quiet.recovery, empty).restore(() => Promise.reject(new Error('a06_callback_failed'))),
+    await assert.rejects(new Recovery(quiet.recovery, empty).restoreLegacy(() => Promise.reject(new Error('a06_callback_failed'))),
       /a06_callback_failed/);
     assert.deepEqual(await probe(quiet, empty, 'callback-failed'), fenced);
     assert.equal((await gateRow(quiet))?.is_open, false);
-    await new Recovery(quiet.recovery, empty).restore(() => Promise.resolve());
+    await new Recovery(quiet.recovery, empty).restoreLegacy(() => Promise.resolve());
     assert.deepEqual(await probe(quiet, empty, 'equal-heads-reconciled'), usable);
     await disconnect(quiet);
 
@@ -674,7 +674,7 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
     const restored = await copy('v2_a06_restore_crash', snapshot);
     await migrateRelease(restored.admin, undefined, 'recovery/033');
     const incarnation = (await gateRow(restored))?.incarnation;
-    await assert.rejects(new Recovery(restored.recovery, authority).restore(() => assert.fail('reconciled after crash'), sequence => {
+    await assert.rejects(new Recovery(restored.recovery, authority).restoreLegacy(() => assert.fail('reconciled after crash'), sequence => {
       assert.equal(sequence, 1);
       throw new Error('a06_crash_after_projection');
     }), /a06_crash_after_projection/);
@@ -683,21 +683,21 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
     const witness = join(journalDirectories.get(authority) ?? assert.fail('journal directory'), 'witness', 'head.json');
     await rename(witness, witness + '.away');
     try {
-      await assert.rejects(new Recovery(restored.recovery, authority).restore(() => assert.fail('reconciled without witness')), /ENOENT/);
+      await assert.rejects(new Recovery(restored.recovery, authority).restoreLegacy(() => assert.fail('reconciled without witness')), /ENOENT/);
     } finally {
       await rename(witness + '.away', witness);
     }
     // A witness signed with another key is rejected the same way.
     const forged = new FileDenialJournal(join(journalDirectories.get(authority)!, 'ledger'), witness, randomBytes(32));
-    await assert.rejects(new Recovery(restored.recovery, forged).restore(() => assert.fail('reconciled with forged witness')),
+    await assert.rejects(new Recovery(restored.recovery, forged).restoreLegacy(() => assert.fail('reconciled with forged witness')),
       /journal_integrity_error/);
     assert.deepEqual(await probe(restored, authority, 'witness-rejected'), fenced);
-    await new Recovery(restored.recovery, authority).restore(() => Promise.resolve());
+    await new Recovery(restored.recovery, authority).restoreLegacy(() => Promise.resolve());
     assert.deepEqual(await registryState(restored), liveState, 'resumed replay matches the primary exactly once');
     assert.deepEqual(await probe(restored, authority, 'resumed'), fenced);
     // A second recovery on the same target is safe: same state, one event, a newer incarnation.
     await migrateRelease(restored.admin, undefined, 'recovery/033');
-    await new Recovery(restored.recovery, authority).restore(() => Promise.resolve());
+    await new Recovery(restored.recovery, authority).restoreLegacy(() => Promise.resolve());
     assert.deepEqual(await registryState(restored), liveState);
     assert.equal(await routeEvents(restored), 1);
     assert.ok(Number((await gateRow(restored))?.incarnation) > Number(incarnation), 'second recovery takes a new incarnation');
@@ -738,13 +738,13 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
     const restored = await copy('v2_a06_moving_restore', snapshot);
     await migrateRelease(restored.admin, undefined, 'recovery/033');
     // Another custody writer appends after replay but before reopen; the independent head read must refuse to open.
-    await assert.rejects(new Recovery(restored.recovery, authority).restore(async head => {
+    await assert.rejects(new Recovery(restored.recovery, authority).restoreLegacy(async head => {
       assert.equal(head.sequence, 1);
       await authority.append({ kind: 'revoke_grant', scope: organization, targetId: 'a06-unrelated-grant', commandId: 'a06-late-entry' });
     }), /recovery_watermark_mismatch/);
     assert.deepEqual(await gateRow(restored).then(row => [row?.is_open, row?.restore_required]), [false, true]);
     assert.deepEqual(await probe(restored, authority, 'moved-head'), fenced);
-    await new Recovery(restored.recovery, authority).restore(head => Promise.resolve(assert.equal(head.sequence, 2)));
+    await new Recovery(restored.recovery, authority).restoreLegacy(head => Promise.resolve(assert.equal(head.sequence, 2)));
     assert.deepEqual(await gateRow(restored).then(row => [row?.is_open, row?.watermark]), [true, 2]);
     await disconnect(restored);
   });
@@ -933,14 +933,14 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
     const denial = registryDenial({ ...routeInput('a06-f02'), kind: 'revoke_brain_route_generation', requester: owner.principal.subject });
     await admin(conn, 'UPDATE v2.recovery_gate SET is_open=false, pending=$1 WHERE singleton', [denial]);
     await migrateRelease(conn.admin, undefined, 'recovery/033');
-    await assert.rejects(new Recovery(conn.recovery, authority).restore(() => Promise.resolve()));
+    await assert.rejects(new Recovery(conn.recovery, authority).restoreLegacy(() => Promise.resolve()));
     const directory = journalDirectories.get(authority)!;
     assert.equal(await readFile(join(directory, 'ledger', 'denials.jsonl'), 'utf8'), before.log, 'no unreceipted append');
     assert.equal(await readFile(join(directory, 'witness', 'head.json'), 'utf8'), before.witness);
     // A pending whose DB head is not a prefix of the journal is refused before any write as well.
     await admin(conn, `UPDATE v2.recovery_gate SET pending=$1, head=$2 WHERE singleton`,
       [{ kind: 'revoke_grant', scope: organization, targetId: 'a06-f02-grant', commandId: 'a06-f02-prefix' }, 'f'.repeat(64)]);
-    await assert.rejects(new Recovery(conn.recovery, authority).restore(() => Promise.resolve()));
+    await assert.rejects(new Recovery(conn.recovery, authority).restoreLegacy(() => Promise.resolve()));
     assert.equal(await readFile(join(directory, 'ledger', 'denials.jsonl'), 'utf8'), before.log, 'no append over a foreign prefix');
     await disconnect(conn);
   });
@@ -1006,7 +1006,7 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
     assert.equal((await admin(restored, 'UPDATE v2.brain_registry_native_revocations SET grant_id=$1 WHERE principal_id=$2 AND credential_epoch=2',
       [ownerGrant.grantId, peerSubject.principalId])).rowCount, 1);
     await migrateRelease(restored.admin, undefined, 'recovery/033');
-    await assert.rejects(new Recovery(restored.recovery, authority).restore(() => Promise.resolve()), /recovery_registry_effect_mismatch/);
+    await assert.rejects(new Recovery(restored.recovery, authority).restoreLegacy(() => Promise.resolve()), /recovery_registry_effect_mismatch/);
     assert.equal((await gateRow(restored))?.is_open, false, 'wrong grant on native debt cannot discharge the signed obligation');
     await disconnect(restored);
   });
@@ -1023,7 +1023,7 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
       .then(() => 'updated', (error: unknown) => (error as { code?: string }).code ?? 'error');
     if (drift === 'updated') {
       await migrateRelease(conn.admin, undefined, 'recovery/033');
-      await assert.rejects(new Recovery(conn.recovery, authority).restore(() => Promise.resolve()), /proof|mismatch/);
+      await assert.rejects(new Recovery(conn.recovery, authority).restoreLegacy(() => Promise.resolve()), /proof|mismatch/);
       assert.equal((await gateRow(conn))?.is_open, false);
     } else {
       assert.equal(drift, '23514', 'the projection refuses typed columns that differ from the signed denial');
@@ -1198,7 +1198,7 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
     await authority.append({ kind: 'tombstone_document', commandId: 'other-slot', scope: organization, brainId, targetId: 'old' });
     const before = await custodyBytes(authority);
     await migrateRelease(conn.admin, undefined, 'recovery/033');
-    await assert.rejects(new Recovery(conn.recovery, authority).restore(() => Promise.resolve()), /recovery_required/);
+    await assert.rejects(new Recovery(conn.recovery, authority).restoreLegacy(() => Promise.resolve()), /recovery_required/);
     assert.deepEqual(await custodyBytes(authority), before);
     assert.equal((await gateRow(conn))?.is_open, false);
     await disconnect(conn);
@@ -1470,7 +1470,7 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
     // 2. Recovery build + restore by the recovery identity, then a receipt bound to target, incarnation, head and build.
     const conn = connect(name);
     await migrateRelease(conn.admin, undefined, 'recovery/033');
-    await new Recovery(conn.recovery, empty).restore(() => Promise.resolve());
+    await new Recovery(conn.recovery, empty).restoreLegacy(() => Promise.resolve());
     const gate = await gateRow(conn);
     const ledger = await ledgerDigest(conn);
     const receipt = { target: name, restoreId, incarnation: gate?.incarnation, head: await empty.head(), build: ledger.digest };

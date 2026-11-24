@@ -92,20 +92,41 @@ A deny closes the database-wide gate and records a pending command before extern
 4. A stale `writer.lock` left by a crashed journal writer blocks the retry with `EEXIST`. Remove it only after independently verifying that the writer is dead. A log entry written without its witness (`journal_unwitnessed_tail`) is completed only by the same pending command.
 
 **0035 · D2 credential issuance.** Provision `v2_brain_receipt_definer`, `v2_brain_issuance_definer`,
-`v2_brain_broker` and `v2_brain_ingress` as `NOLOGIN NOSUPERUSER NOBYPASSRLS` roles without other memberships.
-Give `v2_owner` membership in both definer roles for function ownership assignment. Use separate authenticated
-logins for the reasoning worker, broker and ingress. Map the worker login to its deployment and workload. Map
-each service login to its deployment and entry role. The broker and ingress logins each hold only their own entry role.
+`v2_brain_inventory_definer`, `v2_brain_inventory_verifier`, `v2_brain_broker` and `v2_brain_ingress`
+as `NOLOGIN NOSUPERUSER NOBYPASSRLS` roles without other memberships. Give `v2_owner` membership in
+the three definer roles for function ownership assignment. Provision one separate verifier login that
+inherits only `v2_brain_inventory_verifier`. Keep the login secret mounted in the verifier process only.
 
 The normal ledger has 33 rows. `recovery/033` keeps the 31/32-row cut through 0033/0034.
 `recovery/035` accepts the pinned 32/33-row cut through 0034/0035 and asserts the restore fence before commit.
-For a 0033 snapshot run `recovery/033` first, with admission withdrawn. Keep worker, broker and ingress quiesced
-and discard in-memory tickets, JWTs, handles and nonces at restore. D2 reconciliation requires the first-issuance
-inventory held outside the restore set.
+For a 0033 snapshot run `recovery/033` first, with admission withdrawn. Use `Recovery.restoreLegacy` for
+schemas through 0034. Keep worker, broker and ingress quiesced and discard in-memory tickets, JWTs,
+handles and nonces at restore.
 
-The 0035 inventory projection starts empty. Enabling D2 requires an approved inventory signature and reconciliation
-contract, a deployed authenticated IPC boundary, and verified Cognee and dispatch pins. S-09 continues to govern
-D1 admission.
+The custodian supplies canonical signed bytes v1 and a detached binary Ed25519 signature. Install
+`/etc/gogo/brain/inventory-pin.json` as `root:root 0444` in a `root:root 0755` directory on a read-only
+mount outside PostgreSQL, Temporal and backups. The JSON fields are `environment_id`,
+`inventory_digest` (lowercase SHA-256 of signed bytes), `public_key_spki` (base64 DER), and `key_id`
+(lowercase SHA-256 of SPKI DER). Owner keeps the signing key offline or in an HSM.
+During `Recovery.restore`, finish cohort and native-debt reconciliation, then pass the callback's
+`{ head, incarnation, challenge }` as JSON to the separate verifier process. The verifier returns the
+proof on stdout after its transaction commits.
+
+```sh
+node dist/production/src/persistence/brain-inventory-commission.js \
+  "$verifier_dsn_file" "$inventory_file" "$signature_file" "$challenge_file"
+```
+
+Hold the database gate closed until the witness, deployment pin, projection and receipt match.
+Key rotation is quiesced and signs identical bytes with the replacement key. Deploy the new pin and
+signature together and run reconciliation again. Changing the mapping set needs a new commissioning
+decision. Empty inventory requires its own signature and pin.
+
+D2 ships dormant. The five SQL entry points require deployment approval bound to the acknowledged
+receipt for the current incarnation, plus nonempty signed inventory and the matching deployment digest.
+`brain_issuance_proof_id` defaults to NULL and restore never authorizes a new proof ID for serving.
+Only CI positive controls set it. D2b owns the authenticated broker and ingress, transport and activation.
+S-09 continues to govern D1 admission.
 
 **S-09 · D1 serving gate.** A-06 retains each orphan generation or epoch permanently. A missing route generation can prevent staging a successor for that registry key. An outstanding native revoke prevents issuing active credentials to that principal on the key, including on later generations. During restore reconciliation, inventory orphan projections and native debt by deployment, caller scope, brain scope, brain, generation, principal and epoch. Keep D1 admission withdrawn until the Owner signs the inventory, custodian, baseline evidence and disposition. Affected keys must remain excluded from serving. If a required key cannot be retired, D1 stays closed until a recovery-only resolution with a durable receipt, journal entry, exact native ACK and a second restore has been demonstrated. Manual edits to tombstones, debt or generation counters invalidate reconciliation.
 

@@ -1,10 +1,52 @@
 # D2 PR #130 · Regression và mutant
 
-Base review `0952025d74c1dfa9f7c05aef7890d957f44f7e6d`. Candidate là worktree r5 cộng bản sửa Sol.
-CI chạy `npm run test:it` trên PostgreSQL với login thật, transaction độc lập và journal/witness fixture.
-Chạy từng mutant độc lập từ candidate. Với mutant sửa SQL, cập nhật SHA-256 của 0035 trong
-`recovery035Manifest` **chỉ trong bản mutant** để recovery/035 vào đúng assertion nghiệp vụ.
-Lưu SHA base, mutant, fixed và TAP của assertion đỏ cùng positive control xanh. PG đang chờ CI.
+Base vòng cuối `1658314072a750479a61d3b6244492da86bde683`. Job `integration-postgres`
+chạy `npm run test:it` trên candidate. Mỗi dòng TAP JSON có `mutant_id`, `assertion`,
+`base_sha256`, `mutant_sha256`, `fixed_sha256`, kết quả green/red/green và `candidate_sha` trong CI.
+Ba SHA-256 định danh trạng thái catalog theo `sha256(JSON.stringify({ id, definitions }))`.
+`definitions` lấy từ PG theo thứ tự guard, dùng `null` khi đã gỡ UNIQUE.
+SHA của checkout do CI cung cấp. Bằng chứng chạy PG nhiều backend trên candidate chờ CI.
+
+Fixture chỉ chạy trong DB dùng một lần `v2_d1_registry`. Mỗi mutant dùng một transaction
+và cùng dữ liệu đầu vào cho ba lần chạy. Probe dùng session authorization của login fixture để đi qua
+entry point, RLS và guard thật. SAVEPOINT hoàn tác cả phase write, role và thay đổi dữ liệu.
+Sau lần thử mutant, rollback DDL, đọc lại catalog và chạy lại chính assertion. Transaction ngoài
+luôn rollback. Lỗi SQL, nhầm predicate, mutant còn xanh hoặc fixed còn đỏ đều làm test fail.
+
+| Mutant ID | Hành vi làm assertion đỏ |
+| --- | --- |
+| `tenant`, `actor` | Consume trả mapping cho invocation Product B trên ticket A hoặc identity A đã tắt. |
+| `live-grant` | Tăng đúng revoke epoch của grant. Bỏ kiểm live grant trong cohort cho phép consume ticket cũ. |
+| `generation` | Yêu cầu generation 2 lấy ticket của route 3. |
+| `replay-issue`, `replay-consume`, `replay-jwt`, `replay-claim` | Gỡ riêng UNIQUE budget hoặc FK-parent uniqueness của từng phase. Lần hai nhận ticket, mapping, issuance hoặc claim. Claim dùng nonce và dispatch XID mới. |
+| `dispatch-xid` | Dispatch transaction khác nhận quyền gửi bằng claim và nonce cũ. |
+| `incarnation` | Sau restore và approval mới, bỏ hai so sánh incarnation cho phép consume ticket trước restore. |
+| `credential-revoke` | Sau revoke A giữa login và issue, bỏ guard status, tombstone và native debt cho phép ghi JWT issuance của A. B vẫn có positive control độc lập. |
+| `settled-turn` | Sau settle đã commit, bỏ settled-turn lookup cho phép consume cùng turn. |
+
+## Kết quả local vòng cuối
+
+Smoke riêng trên PGlite PostgreSQL 17.5 WASM, một backend, schema 0035 thật. Mất ACK sau
+commit stage và mất reconnect giữ gate đóng, 0 ticket. Key sai, receipt cũ bị từ chối,
+confirm đúng key chạy hai lần thành công. Mười probe nghiệp vụ dưới đây chạy cùng oracle và
+định nghĩa mutant của fixture, dùng dữ liệu tổng hợp. Mỗi dòng đã đo green/red/green,
+actual `true` so với expected `false` tại assertion ghi ở bảng trên.
+Hai ca `replay-claim`, `dispatch-xid`, race loader và toàn bộ suite native chờ `integration-postgres`.
+
+| Mutant ID | SHA-256 catalog base = fixed | SHA-256 catalog mutant |
+| --- | --- | --- |
+| `tenant` | `cffaaf3ae59c599e1132ede19a3ea43d51103c83f5583d70b538d8827915bde4` | `00ca7479af8242c08662ae4215f455153c78e8cac9dda799145558ab911ea1f2` |
+| `actor` | `1db8a26afdfe97a6526cd8d7ecfc0cf47ef67620a6bc08260977f45c2c569bcb` | `7188ced0f4a915d0a8dcd92da1e7015a94c069a82fa5ed4e57fe83a96078d6f5` |
+| `live-grant` | `97641482d573690c7579c7677bfdadaf347794111436f7fc9f72cb6ec10a53a8` | `0e1311ce35253507c72a36aea899513d965003e32db88ed0d09bc16f5b247913` |
+| `generation` | `33fd7f6f4cc63375d39e710ec27e173988457a8da251389979bc6ab88ab16c02` | `95968bb0d09ae669c461c6497065c6d0754680e0ee946cde06698d88fd78cc72` |
+| `replay-issue` | `1b6e1cd8e9657b820def43f2752c175b6f5e6397550c486c2a5a8454d201eb4f` | `1077dc76329c69be6e216851fc429d57c97b5d3c33edf9ec23acd07de279b222` |
+| `replay-consume` | `4bfa3ef9c09410a4a2dcabc5306c09aaf22ad6d5a89b7605220b0f86ded03a9e` | `04a3f9b4db0b38f75af18d1238f85a6862191c22b5b42be196f4076c11c38d26` |
+| `replay-jwt` | `9df9f98cc06e632926af88f5acb8eb55823330418ebf9cfff57d9e3bdef94672` | `c05e9cedcf587795f8425975fa7e8ed0005125c2c0651a806e93888c368bba16` |
+| `credential-revoke` | `3ba0643d41ae98422c7cd46847597f5050722371fc585ac9f44b8cb286aec8fc` | `3d15d23ac8b9e9531433b260c8b39e4b46f7ef6077a41e39cac21151a9725519` |
+| `settled-turn` | `f06a301a4ea8975b5df254a35d794e7f0b976fd2b455799576caef0987651963` | `b9bab4be7c1ff8c47551d11333ce61fabd184e6515750bbe6c277a13a7804206` |
+| `incarnation` | `dcd2a8ce32b58c7a7c310485627a15c0af301104c7fcafa5e7207971d358e0a4` | `2ea69492a06022fd817fb3adc65a2f34e5dfa121fe44a80c58f0d6bc5fcc39df` |
+
+## Các oracle regression và mutant lịch sử
 
 | Finding / ca | Mutant và oracle phải đỏ |
 | --- | --- |
@@ -52,6 +94,6 @@ Các mutant PG sau chờ chạy trong CI, mỗi ca giữ positive control:
 | Cho login recovery quyền hoàn tất hàm cũ, phục hồi thân hàm 0034, hoặc bỏ trigger bảo vệ direct update | Login recovery gọi reopen cũ hoặc update mở gate khi thiếu proof. |
 | Bỏ receipt/deployment approval tại `brain_issuance_lock_gate` | Signed inventory với approval NULL mở SQL issue/consume/claim. Ca có material hợp lệ quan sát login hoặc prepare trước khi test từ chối. |
 | Cho restore chép proof vừa chọn vào `brain_issuance_proof_id` | Rotation vừa reconcile cấp ticket trước khi deployment duyệt receipt mới. |
-| Bỏ bù trừ `abort_brain_inventory_restore` | Sau COMMIT thành công nhưng caller mất ACK, gate chung còn mở. D2 vẫn phải bị chặn vì approval trỏ proof cũ. |
+| Mở gate ở transaction stage | Fixture commit stage trên PG, làm mất ACK và từ chối checkout tiếp. Đọc lại proof đã stage, gate đóng, 0 ticket. Confirmation với receipt cũ hoặc key sai thất bại. |
 | Gỡ FORCE RLS, mở EXECUTE cho PUBLIC, hoặc cấp UPDATE/DELETE/TRUNCATE cho definer | Catalog oracle, login probes hoặc I-MTX-1 đỏ. |
 | Bỏ UNIQUE/khóa hoặc nhánh trả receipt hiện có | Hai loader độc lập nạp đồng thời hoặc retry trả proof khác, thêm receipt hoặc lỗi. |

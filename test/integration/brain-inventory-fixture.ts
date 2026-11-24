@@ -37,10 +37,12 @@ export async function restoreEmptyFixture(pool: ConnectionPool, verifier: Connec
   reconcile?: (head: JournalHead) => Promise<void>, afterEntry?: (sequence: number) => Promise<void>) {
   const inventory = await signedInventory();
   try {
-    await new Recovery(pool, journal, { testInventoryPinPath: inventory.files.testPinPath }).restore(async request => {
+    const recovery = new Recovery(pool, journal, { testInventoryPinPath: inventory.files.testPinPath });
+    const proof = await recovery.restore(async request => {
       await reconcile?.(request.head);
       return inventory.load(verifier, request);
     }, afterEntry);
+    await recovery.confirmRestore(proof);
   } finally {
     await inventory.close();
   }

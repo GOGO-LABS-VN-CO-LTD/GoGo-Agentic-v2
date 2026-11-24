@@ -285,6 +285,8 @@ GRANT SELECT (environment_id) ON v2.deployment TO v2_brain_inventory_definer;
 ALTER TABLE v2.recovery_gate
   ADD COLUMN brain_inventory_challenge uuid,
   ADD COLUMN brain_inventory_proof_id uuid REFERENCES v2.brain_inventory_receipts,
+  ADD COLUMN brain_inventory_stage_xid xid8,
+  ADD COLUMN brain_inventory_confirmation_digest v2.digest,
   -- Only deployment administration can activate an acknowledged receipt. Restore never sets this field.
   ADD COLUMN brain_issuance_proof_id uuid REFERENCES v2.brain_inventory_receipts;
 GRANT SELECT ON v2.recovery_gate TO v2_brain_inventory_definer;
@@ -422,7 +424,8 @@ CREATE OR REPLACE FUNCTION v2.begin_registry_restore() RETURNS bigint
 LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog,v2,pg_temp AS $$
   UPDATE v2.recovery_gate SET is_open=false,restore_required=true,
     registry_incarnation=registry_incarnation + CASE WHEN restore_required THEN 0 ELSE 1 END,
-    brain_inventory_challenge=NULL,brain_inventory_proof_id=NULL
+    brain_inventory_challenge=NULL,brain_inventory_proof_id=NULL,
+    brain_inventory_stage_xid=NULL,brain_inventory_confirmation_digest=NULL
   WHERE singleton RETURNING registry_incarnation
 $$;
 
@@ -464,16 +467,23 @@ REVOKE ALL ON FUNCTION v2.guard_brain_inventory_restore() FROM PUBLIC;
 CREATE TRIGGER guard_brain_inventory_restore BEFORE UPDATE ON v2.recovery_gate
   FOR EACH ROW EXECUTE FUNCTION v2.guard_brain_inventory_restore();
 
+-- Stage the checked receipt while closed. Only an explicit post-ACK confirmation may open the gate.
 CREATE FUNCTION v2.complete_brain_inventory_restore(
   expected_proof uuid, environment v2.id, pinned_digest v2.digest, signing_key v2.digest,
   expected_count bigint, expected_incarnation v2.counter, expected_sequence v2.counter,
-  expected_hash v2.digest, expected_challenge uuid
+  expected_hash v2.digest, expected_challenge uuid, confirmed boolean, confirmation_key uuid
 ) RETURNS boolean
 LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog,v2,pg_temp AS $$
   WITH completed AS (
-    UPDATE v2.recovery_gate g SET is_open=true,restore_required=false,brain_inventory_proof_id=r.proof_id
+    UPDATE v2.recovery_gate g SET is_open=confirmed,restore_required=NOT confirmed,brain_inventory_proof_id=r.proof_id,
+      brain_inventory_stage_xid=CASE WHEN confirmed THEN g.brain_inventory_stage_xid ELSE pg_current_xact_id() END,
+      brain_inventory_confirmation_digest=encode(sha256(uuid_send(confirmation_key)),'hex')
     FROM v2.brain_inventory_receipts r
-    WHERE g.singleton AND NOT g.is_open AND g.restore_required AND g.pending IS NULL
+    WHERE g.singleton AND g.pending IS NULL AND confirmed IS NOT NULL AND confirmation_key IS NOT NULL
+      AND ((NOT g.is_open AND g.restore_required) OR (confirmed AND g.is_open AND NOT g.restore_required))
+      AND ((NOT confirmed AND g.brain_inventory_proof_id IS NULL)
+        OR (confirmed AND g.brain_inventory_proof_id = expected_proof AND g.brain_inventory_stage_xid <> pg_current_xact_id()
+            AND g.brain_inventory_confirmation_digest = encode(sha256(uuid_send(confirmation_key)),'hex')))
       AND (g.registry_incarnation,g.watermark,g.head,g.brain_inventory_challenge) =
         (expected_incarnation,expected_sequence,expected_hash,expected_challenge)
       AND (r.proof_id,r.environment_id,r.inventory_digest,r.key_id,r.row_count,r.incarnation,
@@ -495,18 +505,9 @@ LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog,v2,pg_temp A
   )
   SELECT EXISTS (SELECT 1 FROM completed)
 $$;
-REVOKE ALL ON FUNCTION v2.complete_brain_inventory_restore(uuid,v2.id,v2.digest,v2.digest,bigint,v2.counter,v2.counter,v2.digest,uuid) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION v2.complete_brain_inventory_restore(uuid,v2.id,v2.digest,v2.digest,bigint,v2.counter,v2.counter,v2.digest,uuid)
+REVOKE ALL ON FUNCTION v2.complete_brain_inventory_restore(uuid,v2.id,v2.digest,v2.digest,bigint,v2.counter,v2.counter,v2.digest,uuid,boolean,uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.complete_brain_inventory_restore(uuid,v2.id,v2.digest,v2.digest,bigint,v2.counter,v2.counter,v2.digest,uuid,boolean,uuid)
   TO v2_recovery;
-
-CREATE FUNCTION v2.abort_brain_inventory_restore(expected_proof uuid) RETURNS void
-LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog,v2,pg_temp AS $$
-  UPDATE v2.recovery_gate SET is_open=false,restore_required=true,
-    registry_incarnation=registry_incarnation+1,brain_inventory_proof_id=NULL,brain_inventory_challenge=NULL
-  WHERE singleton AND brain_inventory_proof_id=expected_proof
-$$;
-REVOKE ALL ON FUNCTION v2.abort_brain_inventory_restore(uuid) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION v2.abort_brain_inventory_restore(uuid) TO v2_recovery;
 
 CREATE FUNCTION v2.brain_native_subject_digest_v1(subject uuid) RETURNS v2.digest
 LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog, v2, pg_temp AS $$

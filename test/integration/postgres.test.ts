@@ -1009,11 +1009,12 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await close(host);
     await close(app);
     await close(recoveryPool);
+    const mutationLogin = await withConnection(runtimeAdmin, async sql => String((await sql.query('SELECT session_user AS login')).rows[0]?.login));
     await close(runtimeAdmin);
     const d1 = { admin: pool(name), app: pool(name, 'app', 2), route: pool(name, 'route_writer', 2), credential: pool(name, 'credential_writer', 2),
-      recovery: pool(name, 'recovery'), mutation: pool(name, 'runtime_admin'), brainBroker: pool(name, 'brain_broker', 2),
+      recovery: pool(name, 'recovery'), brainBroker: pool(name, 'brain_broker', 2),
       brainIngress: pool(name, 'brain_ingress', 2), brainClaim: pool(name, 'brain_ingress'),
-      inventoryVerifier: pool(name, 'brain_inventory_verifier') };
+      inventoryVerifier: pool(name, 'brain_inventory_verifier', 2) };
     try {
       await mkdir(join(directory, 'ledger'), { recursive: true, mode: 0o700 });
       await mkdir(join(directory, 'witness'), { mode: 0o700 });
@@ -1028,7 +1029,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await inspect(d1.admin, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton AND NOT restore_required'));
       const bound = (context: TenantContext) => issueFixtureContext(context, d1.admin, d1Journal);
       await brainProviderRegistryCases(suite, {
-        admin: d1.admin, app: d1.app, mutation: d1.mutation, route: d1.route, credential: d1.credential, recovery: d1.recovery,
+        admin: d1.admin, app: d1.app, mutationLogin, route: d1.route, credential: d1.credential, recovery: d1.recovery,
         brainBroker: d1.brainBroker, brainIngress: d1.brainIngress, brainClaim: d1.brainClaim, inventoryVerifier: d1.inventoryVerifier,
         broker: fixtureBroker(d1.app, d1Journal), journal: d1Journal,
         owner: await bound(contexts.gogo), companyOwner: await bound(contexts.company),

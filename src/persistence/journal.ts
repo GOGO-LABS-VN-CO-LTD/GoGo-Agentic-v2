@@ -9,6 +9,9 @@ import type { ConnectionPool, DenialAuthority, JournalHead, Sql } from './postgr
 import { InventoryChallengeSchema, InventoryProofSchema, readBrainInventoryPin } from './brain-inventory-pin.ts';
 import type { InventoryChallenge, InventoryProof } from './brain-inventory-pin.ts';
 
+const RestoreReceiptSchema = InventoryProofSchema.extend({ confirmationKey: z.uuid() });
+type RestoreReceipt = z.infer<typeof RestoreReceiptSchema>;
+
 const target = { commandId: id, scope: ScopeSchema, targetId: id };
 const registryTarget = {
   ...target,
@@ -345,8 +348,25 @@ export class Recovery {
     return head;
   }
 
-  async #reopen(client: Parameters<typeof transaction>[0], expected: JournalHead, reconciled: boolean,
-    proof?: InventoryProof) {
+  async #inventoryGate(client: Parameters<typeof transaction>[0], proof: RestoreReceipt, confirmed: boolean) {
+    await transaction(client, async sql => {
+      const current = await gate(sql);
+      const head = await transactionIO(() => this.journal.head());
+      if (current.watermark !== head.sequence || current.head !== head.hash
+          || head.sequence !== proof.head.sequence || head.hash !== proof.head.hash) return deny('recovery_watermark_mismatch');
+      const pin = await transactionIO(() => readBrainInventoryPin(this.options?.testInventoryPinPath));
+      if (pin.environmentId !== proof.environmentId || pin.inventoryDigest !== proof.inventoryDigest
+          || pin.keyId !== proof.keyId) return deny('recovery_inventory_pin_changed');
+      const result = await sql.query(`SELECT v2.complete_brain_inventory_restore(
+        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS completed`, [
+        proof.proofId, proof.environmentId, proof.inventoryDigest, proof.keyId, proof.rowCount,
+        proof.incarnation, head.sequence, head.hash, proof.challenge, confirmed, proof.confirmationKey,
+      ]);
+      if (result.rows.length !== 1 || result.rows[0]?.completed !== true) return deny('recovery_inventory_proof_mismatch');
+    });
+  }
+
+  async #reopen(client: Parameters<typeof transaction>[0], expected: JournalHead, reconciled: boolean) {
     await transaction(client, async sql => {
       const current = await gate(sql);
       const independent = await transactionIO(() => this.journal.head());
@@ -354,20 +374,8 @@ export class Recovery {
       if (current.is_open || current.watermark !== expected.sequence || current.head !== expected.hash
         || independent.sequence !== expected.sequence || independent.hash !== expected.hash) return deny('recovery_watermark_mismatch');
       if (reconciled) {
-        if (current.brain_inventory_required) {
-          if (!proof || current.registry_incarnation !== proof.incarnation) return deny('recovery_inventory_proof_required');
-          const pin = await transactionIO(() => readBrainInventoryPin(this.options?.testInventoryPinPath));
-          if (pin.environmentId !== proof.environmentId || pin.inventoryDigest !== proof.inventoryDigest
-              || pin.keyId !== proof.keyId) return deny('recovery_inventory_pin_changed');
-          const completed = await sql.query(`SELECT v2.complete_brain_inventory_restore(
-            $1,$2,$3,$4,$5,$6,$7,$8,$9) AS completed`, [
-            proof.proofId, proof.environmentId, proof.inventoryDigest, proof.keyId, proof.rowCount, proof.incarnation,
-            expected.sequence, expected.hash, proof.challenge,
-          ]);
-          if (completed.rows.length !== 1 || completed.rows[0]?.completed !== true) {
-            return deny('recovery_inventory_proof_mismatch');
-          }
-        } else if (current.registry_incarnation === undefined) {
+        if (current.brain_inventory_required) return deny('recovery_inventory_proof_required');
+        if (current.registry_incarnation === undefined) {
           await sql.query('UPDATE v2.recovery_gate SET is_open=true, pending=NULL, restore_required=false WHERE singleton');
         } else {
           const completed = await sql.query(`SELECT v2.complete_registry_restore($1,$2,$3) AS completed
@@ -422,31 +430,26 @@ export class Recovery {
   }
 
   async restore(reconcile: (request: InventoryChallenge) => Promise<InventoryProof | void>,
-    afterEntry?: (sequence: number) => Promise<void>): Promise<InventoryProof> {
-    let reopening: InventoryProof | undefined;
-    try {
-      return await this.#restore(async (client, head, challenge) => {
-        if (!challenge) return deny('recovery_inventory_schema_required');
-        const request = InventoryChallengeSchema.parse({ ...challenge, head });
-        const pin = await readBrainInventoryPin(this.options?.testInventoryPinPath);
-        const proof = InventoryProofSchema.safeParse(await reconcile(request)).data;
-        if (!proof || proof.challenge !== request.challenge || proof.incarnation !== request.incarnation
-            || proof.head.sequence !== head.sequence || proof.head.hash !== head.hash
-            || proof.environmentId !== pin.environmentId || proof.inventoryDigest !== pin.inventoryDigest
-            || proof.keyId !== pin.keyId) return deny('recovery_inventory_proof_mismatch');
-        reopening = proof;
-        await this.#reopen(client, head, true, proof);
-        return proof;
-      }, afterEntry);
-    } catch (error) {
-      // A lost reopen ACK requires a fresh checkout. Fence only this attempt's proof.
-      if (reopening) {
-        const { proofId } = reopening;
-        await withConnection(this.pool, client => transaction(client, sql =>
-          sql.query('SELECT v2.abort_brain_inventory_restore($1)', [proofId])));
-      }
-      throw error;
-    }
+    afterEntry?: (sequence: number) => Promise<void>): Promise<RestoreReceipt> {
+    return this.#restore(async (client, head, challenge) => {
+      if (!challenge) return deny('recovery_inventory_schema_required');
+      const request = InventoryChallengeSchema.parse({ ...challenge, head });
+      const pin = await readBrainInventoryPin(this.options?.testInventoryPinPath);
+      const proof = InventoryProofSchema.safeParse(await reconcile(request)).data;
+      if (!proof || proof.challenge !== request.challenge || proof.incarnation !== request.incarnation
+          || proof.head.sequence !== head.sequence || proof.head.hash !== head.hash
+          || proof.environmentId !== pin.environmentId || proof.inventoryDigest !== pin.inventoryDigest
+          || proof.keyId !== pin.keyId) return deny('recovery_inventory_proof_mismatch');
+      const receipt = { ...proof, confirmationKey: randomUUID() };
+      await this.#inventoryGate(client, receipt, false);
+      return receipt;
+    }, afterEntry);
+  }
+
+  // Deployment calls this only after receiving restore's committed receipt.
+  async confirmRestore(receipt: RestoreReceipt): Promise<void> {
+    const proof = RestoreReceiptSchema.parse(receipt);
+    await this.#exclusive(client => this.#inventoryGate(client, proof, true));
   }
 
   async restoreLegacy(reconcile: (head: JournalHead) => Promise<void>,

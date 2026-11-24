@@ -135,7 +135,7 @@ void test('D2 restore rejects absent and stale proof, pin changes, and zero-row 
   };
   const pool: ConnectionPool = {
     connect: () => Promise.resolve({
-      query(statement: string) {
+      query(statement: string, params?: unknown[]) {
         let rows: Record<string, unknown>[] = [];
         if (statement.startsWith('SELECT watermark')) {
           rows = [{ watermark: 0, head: head.hash, is_open: opened, pending: null, restore_required: true,
@@ -147,7 +147,7 @@ void test('D2 restore rejects absent and stale proof, pin changes, and zero-row 
         if (statement.includes('v2.complete_brain_inventory_restore')) {
           reopenCalls++;
           rows = result;
-          opened = result.length === 1 && result[0]?.completed === true;
+          opened = params?.[9] === true && result.length === 1 && result[0]?.completed === true;
         }
         return Promise.resolve({ rows, rowCount: rows.length });
       },
@@ -177,6 +177,9 @@ void test('D2 restore rejects absent and stale proof, pin changes, and zero-row 
     assert.equal(opened, false);
   }
   result = [{ completed: true }];
-  assert.equal((await recovery.restore(receipt)).inventoryDigest, inventoryHash);
+  const staged = await recovery.restore(receipt);
+  assert.equal(staged.inventoryDigest, inventoryHash);
+  assert.equal(opened, false);
+  await recovery.confirmRestore(staged);
   assert.equal(opened, true);
 });

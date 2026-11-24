@@ -27,6 +27,16 @@ export const lockSchema = z.strictObject({
     snapshot: z.string().regex(/^\d{8}T\d{6}Z$/), uri: https, suites: z.array(word).min(1),
     components: z.array(word).min(1), packages: z.array(word).min(1), remove: z.array(word),
   }),
+  // The cloud image boots the kernel of its release; the guest boots this pinned kernel instead (A6 CVE gate).
+  // provision.sh installs exactly `linux-image-<abi>=<version>` and `linux-modules-<abi>=<version>` from the snapshot,
+  // purges exactly `purge` (the replaced kernel family) and checks that only the pinned kernel can boot.
+  kernel: z.strictObject({
+    abi: z.string().regex(/^\d+\.\d+\.\d+-\d+-generic$/),
+    version: z.string().regex(/^\d+\.\d+\.\d+-\d+\.\d+$/),
+    // Snapshot Packages sha256 of the two pinned .debs; provision.sh compares apt-cache show before installing.
+    imageSha256: hex, modulesSha256: hex,
+    purge: z.array(z.string().regex(/^linux-[a-z0-9][a-z0-9.+-]*$/)).min(1),
+  }),
   docker: z.strictObject({
     branch: z.literal('docker-ce'), repository: https, suite: word, component: word, keyUrl: https, keySha256: hex,
     keyFingerprint: fingerprint,
@@ -43,6 +53,15 @@ export const lockSchema = z.strictObject({
     grype: z.strictObject({ version: z.string().regex(/^\d+\.\d+\.\d+$/), url: https, sha256: hex }),
   }),
   notes: z.record(z.string(), z.string()),
+}).superRefine((lock, context) => {
+  const issue = (message: string) => context.addIssue({ code: 'custom', message });
+  if (lock.apt.uri !== `https://snapshot.ubuntu.com/ubuntu/${lock.apt.snapshot}`) issue('apt.uri must name apt.snapshot');
+  const abi = lock.kernel.abi.replace(/-generic$/, '');
+  if (!lock.kernel.version.startsWith(`${abi}.`)) issue('kernel.version must belong to kernel.abi');
+  for (const name of lock.kernel.purge) {
+    if (name.includes(lock.kernel.abi) || name.includes(`${abi}.`) || name.endsWith(`-${abi}`)) issue(`kernel.purge must not remove the pinned kernel: ${name}`);
+  }
+  if (new Set(lock.kernel.purge).size !== lock.kernel.purge.length) issue('kernel.purge has duplicates');
 });
 export type InputLock = z.infer<typeof lockSchema>;
 

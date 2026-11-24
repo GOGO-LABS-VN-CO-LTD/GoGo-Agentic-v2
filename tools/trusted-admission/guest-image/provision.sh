@@ -31,6 +31,48 @@ as_user() {
     DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" DOCKER_HOST="unix:///run/user/$uid/docker.sock" "$@"
 }
 wait_for() { local _; for _ in $(seq 1 "$1"); do if eval "$2"; then return 0; fi; sleep 1; done; echo "timed out: $2"; return 1; }
+# BEGIN kernel-checks (GOGO-82 A6: only the locked kernel may remain; tests run this block against a fake root)
+# Transaction deltas count fully installed packages, including holds. The final kernel inventory also counts residues.
+kernel_root=${kernel_root:-}
+installed_names() { dpkg-query -W -f '${db:Status-Status}|${Package}\n' | awk -F'|' '$1 == "installed" { print $2 }' | LC_ALL=C sort; }
+kernel_family() {
+  dpkg-query -W -f '${db:Status-Status}|${Package}|${Version}\n' | awk -F'|' '$1 != "not-installed" &&
+    $2 ~ /^linux-(image|modules|headers|tools|cloud-tools)(-|$)|^linux-(virtual|generic)$/ { print $1 "|" $2 "=" $3 }' | LC_ALL=C sort
+}
+# The package the snapshot offers for <name>=<version> must carry the sha256 recorded in the lock.
+kernel_sha_check() {
+  local shas
+  shas=$(apt-cache show "$1" | awk '$1 == "SHA256:" { print $2 }' | LC_ALL=C sort -u) || return 1
+  if [ "$shas" != "$2" ]; then echo "snapshot sha256 of $1 is not the locked one: $shas"; return 1; fi
+}
+# Added and removed package names between two installed_names lists must be exactly the given (sorted) sets.
+kernel_delta_check() {
+  local added removed
+  added=$(LC_ALL=C comm -13 "$1" "$2") || return 1
+  removed=$(LC_ALL=C comm -23 "$1" "$2") || return 1
+  if [ "$added" != "$3" ]; then echo "packages added: $added (expected: $3)"; return 1; fi
+  if [ "$removed" != "$4" ]; then echo "packages removed: $removed (expected: $4)"; return 1; fi
+}
+kernel_check() {
+  local want got f dirs entries
+  want=$(printf 'installed|linux-image-%s=%s\ninstalled|linux-modules-%s=%s\n' "$KERNEL_ABI" "$KERNEL_VERSION" "$KERNEL_ABI" "$KERNEL_VERSION" | LC_ALL=C sort)
+  got=$(kernel_family) || return 1
+  if [ "$got" != "$want" ]; then echo "kernel packages are not exactly the installed pin: $got"; return 1; fi
+  for f in "$kernel_root"/boot/vmlinuz-* "$kernel_root"/boot/initrd.img-* "$kernel_root"/boot/System.map-* "$kernel_root"/boot/config-*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    case "$f" in *-"$KERNEL_ABI") ;; *) echo "boot file of another kernel: ${f##*/}"; return 1 ;; esac
+  done
+  if [ ! -f "$kernel_root/boot/vmlinuz-$KERNEL_ABI" ] || [ ! -f "$kernel_root/boot/initrd.img-$KERNEL_ABI" ]; then
+    echo 'pinned kernel or its initrd is missing in /boot'; return 1
+  fi
+  dirs=$(ls -1 "$kernel_root/lib/modules") || return 1
+  if [ "$dirs" != "$KERNEL_ABI" ]; then echo "module trees: $dirs"; return 1; fi
+  # Only GRUB `linux` commands count: a comment or title naming the pin proves nothing.
+  entries=$(grep -E '^[[:space:]]*linux(efi)?[[:space:]]+[^[:space:]]*vmlinuz-' "$kernel_root/boot/grub/grub.cfg" | grep -o 'vmlinuz-[^ ]*' | LC_ALL=C sort -u) ||
+    { echo 'grub.cfg boots no kernel'; return 1; }
+  if [ "$entries" != "vmlinuz-$KERNEL_ABI" ]; then echo "grub.cfg kernels: $entries"; return 1; fi
+}
+# END kernel-checks
 # Shell-quoted values written by build.sh from the schema-checked lock (lock.ts).
 # shellcheck source=/dev/null
 source "$payload/lock.env"
@@ -56,6 +98,27 @@ mapfile -t debs < <(find "$payload/debs" -name '*.deb' | sort)
 "${apt[@]}" purge --auto-remove "${APT_REMOVE[@]}"
 # Rootless only: the root daemon installed by docker-ce never runs in the guest.
 systemctl disable --now docker.service docker.socket containerd.service
+
+echo '== kernel (exact pin from the snapshot; the cloud image kernel is purged after the last module-loading step)'
+kernel_sha_check "linux-image-$KERNEL_ABI=$KERNEL_VERSION" "$KERNEL_IMAGE_SHA256"
+kernel_sha_check "linux-modules-$KERNEL_ABI=$KERNEL_VERSION" "$KERNEL_MODULES_SHA256"
+installed_names > /run/packages-before.txt
+kernel_archives=/var/cache/apt/archives/gogo-kernel
+mkdir -m 0755 "$kernel_archives"
+"${apt[@]}" -o "Dir::Cache::archives=$kernel_archives" -o APT::Keep-Downloaded-Packages=true \
+  install "linux-image-$KERNEL_ABI=$KERNEL_VERSION" "linux-modules-$KERNEL_ABI=$KERNEL_VERSION"
+# Hash the archives retained by this install, even when apt-cache showed only one pocket.
+(
+  cd "$kernel_archives"
+  printf '%s  %s\n' \
+    "$KERNEL_IMAGE_SHA256" "linux-image-${KERNEL_ABI}_${KERNEL_VERSION}_amd64.deb" \
+    "$KERNEL_MODULES_SHA256" "linux-modules-${KERNEL_ABI}_${KERNEL_VERSION}_amd64.deb" | sha256sum -c -
+)
+rm -rf "$kernel_archives"
+installed_names > /run/packages-after.txt
+# The install adds exactly the two pinned packages: a new dependency never enters the image unlocked.
+kernel_delta_check /run/packages-before.txt /run/packages-after.txt "$(printf 'linux-image-%s\nlinux-modules-%s\n' "$KERNEL_ABI" "$KERNEL_ABI" | LC_ALL=C sort)" ''
+rm -f /run/packages-before.txt /run/packages-after.txt
 
 echo '== node'
 node_version=${NODE_VERSION:?}
@@ -153,9 +216,21 @@ install -m 0644 "$payload/99-admission-ttyS1.rules" /etc/udev/rules.d/99-admissi
 systemctl daemon-reload
 systemctl enable admission-supervisor.service
 
+echo '== replaced kernel: purge exactly kernel.purge (never --auto-remove), then only the pin can boot'
+installed_names > /run/packages-before.txt
+# linux-check-removal lets the running build kernel go without a prompt because DEBIAN_FRONTEND=noninteractive.
+"${apt[@]}" purge "${KERNEL_PURGE[@]}"
+installed_names > /run/packages-after.txt
+# The purge removes exactly kernel.purge and adds nothing.
+kernel_delta_check /run/packages-before.txt /run/packages-after.txt '' "$(printf '%s\n' "${KERNEL_PURGE[@]}" | LC_ALL=C sort)"
+rm -f /run/packages-before.txt /run/packages-after.txt
+kernel_check
+
 echo '== versions'
 {
-  echo "kernel $(uname -r)"
+  # Installed, not observed booting: the self-acceptance boots this image (same sha256) and must pass every slot.
+  echo "kernel-installed $KERNEL_ABI linux-image-$KERNEL_ABI=$(dpkg-query -W -f '${Version}' "linux-image-$KERNEL_ABI") sha256 $KERNEL_IMAGE_SHA256 linux-modules-$KERNEL_ABI sha256 $KERNEL_MODULES_SHA256"
+  echo "build-vm-kernel $(uname -r)"
   echo "node $(/usr/local/bin/node -v) npm $(/usr/local/bin/npm -v)"
   as_user docker version --format 'docker {{.Server.Version}} {{.Client.Version}}'
   dpkg-query -W -f '${Package}=${Version}\n'

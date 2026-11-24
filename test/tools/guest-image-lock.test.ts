@@ -9,7 +9,7 @@ import { policySchema } from '../../tools/trusted-admission/contract.ts';
 import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
 import { acceptImage, localImageHost } from '../../tools/trusted-admission/guest-image/accept.ts';
 import {
-  guestImageFindings, lockFindings, prepare, readLock, readRepoPins, registryFindings, sha256,
+  guestImageFindings, lockFindings, lockSchema, prepare, readLock, readRepoPins, registryFindings, sha256,
 } from '../../tools/trusted-admission/guest-image/lock.ts';
 import type { InputLock } from '../../tools/trusted-admission/guest-image/lock.ts';
 
@@ -97,6 +97,30 @@ void test('GOGO-82 the committed lock carries the signed-off input identities', 
   assert.equal(realLock.node.sha256, '88fd1ce767091fd8d4a99fdb2356e98c819f93f3b1f8663853a2dee9b438068a');
   assert.match(realLock.ubuntu.url, /\/releases\/noble\/release-20261017\//);
   assert.match(realLock.apt.uri, new RegExp(`^https://snapshot\\.ubuntu\\.com/ubuntu/${realLock.apt.snapshot}$`));
+});
+
+void test('GOGO-82 A6 the lock pins the replacement kernel to the snapshot and never purges the pin', () => {
+  assert.equal(realLock.apt.snapshot, '20261120T000000Z');
+  assert.deepEqual([realLock.kernel.abi, realLock.kernel.version], ['6.8.0-151-generic', '6.8.0-151.151']);
+  assert.deepEqual([realLock.kernel.imageSha256, realLock.kernel.modulesSha256], [
+    '0100b9df02a44fd4038bf4f0b98e3f8699bfb6c398d8eeac3c607af34f96a2f8', 'b1784b7a049c8b1841bcb464bb2b8d101a0c265bf2263059d815bef1f4aed91a']);
+  assert.match(realLock.notes.kernel ?? '', /apt-cache show can expose only one pocket/);
+  assert.match(realLock.notes.kernel ?? '', /SHA256 of both cached \.debs after install/);
+  const raw = JSON.parse(readFileSync(lockPath, 'utf8')) as InputLock;
+  const reject = (lock: InputLock, message: RegExp) => assert.match(
+    lockSchema.safeParse(lock).error?.issues.map(issue => issue.message).join('\n') ?? 'accepted', message);
+  assert.equal(lockSchema.safeParse(raw).success, true);
+  reject({ ...raw, apt: { ...raw.apt, uri: 'https://snapshot.ubuntu.com/ubuntu/20261124T000000Z' } }, /apt\.uri must name apt\.snapshot/);
+  reject({ ...raw, kernel: { ...raw.kernel, version: '6.8.0-149.149' } }, /kernel\.version must belong to kernel\.abi/);
+  for (const name of ['linux-image-6.8.0-151-generic', 'linux-modules-6.8.0-151-generic', 'linux-headers-6.8.0-151']) {
+    reject({ ...raw, kernel: { ...raw.kernel, purge: [...raw.kernel.purge, name] } }, /must not remove the pinned kernel/);
+  }
+  reject({ ...raw, kernel: { ...raw.kernel, purge: [...raw.kernel.purge, raw.kernel.purge[0]!] } }, /duplicates/);
+  for (const field of ['imageSha256', 'modulesSha256'] as const) {
+    assert.equal(lockSchema.safeParse({ ...raw, kernel: { ...raw.kernel, [field]: 'not-a-digest' } }).success, false, field);
+    const rest = Object.fromEntries(Object.entries(raw.kernel).filter(([key]) => key !== field));
+    assert.equal(lockSchema.safeParse({ ...raw, kernel: rest }).success, false, `${field} required`);
+  }
 });
 
 const lockfile = (packages: Record<string, object>, version = 3) => JSON.stringify({ lockfileVersion: version, packages: { '': {}, ...packages } });

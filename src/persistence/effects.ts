@@ -88,7 +88,8 @@ export class Effects {
   }
 
   async dispatch(context: TenantContext, requested: ActionIntent, attemptInput: DeliveryAttempt, args: unknown,
-    invoke: (attempt: DeliveryAttempt, token: EffectFenceToken, signal: AbortSignal) => Promise<DispatchObservation>,
+    invoke: (attempt: DeliveryAttempt, token: EffectFenceToken, signal: AbortSignal,
+      checkLease: (signal: AbortSignal) => Promise<void>) => Promise<DispatchObservation>,
     options: { invokeTimeoutMs?: number; prePlan?: boolean } = {}): Promise<'confirmed' | 'unknown'> {
     const intent = ActionIntentSchema.parse(requested);
     const attempt = DeliveryAttemptSchema.parse(attemptInput);
@@ -182,7 +183,12 @@ export class Effects {
     let observation: DispatchObservation = { kind: 'response_lost' };
     try {
       if (performance.now() <= launchBy) {
-        const result = RemoteObservationSchema.parse(await withTimeout(signal => invoke(input, claim.token, signal),
+        const checkLease = (signal: AbortSignal) => this.broker.run(context, brokerRequest, async sql => {
+          const lease = await this.#lockLease(sql, attempt, claim.token.leaseId);
+          if (!await this.#leaseCurrent(sql, lease, claim.token.leaseEpoch)) return deny('stale_lease_or_execution');
+          await this.#requirePending(sql, attempt, claim.token, true);
+        }, signal);
+        const result = RemoteObservationSchema.parse(await withTimeout(signal => invoke(input, claim.token, signal, checkLease),
           invokeTimeoutMs, 'effect_invoke_timeout'));
         if (result.kind === 'single_match') observation = result;
       }

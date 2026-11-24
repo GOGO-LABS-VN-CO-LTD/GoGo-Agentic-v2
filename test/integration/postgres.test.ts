@@ -1173,8 +1173,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await seedDeployment(db.admin);
       await s5PolicyCases(suite, db);
     } finally {
+      suite.diagnostic('S5 pools=close-start');
       await Promise.all(Object.values(db).map(close));
+      suite.diagnostic('S5 pools=close-complete database=drop-start');
       await inspect(host, sql => sql.query('DROP DATABASE v2_s5_policy'));
+      suite.diagnostic('S5 database=drop-complete');
     }
   });
 
@@ -2398,6 +2401,19 @@ void test('PostgreSQL + pgvector persistence and restore', {
       assert.equal(updated.rowCount, 1, 'release must update the held lease for the dispatch epoch');
     });
   }
+
+  await t.test('launcher dispatch fence rechecks the live lease after the physical start marker', async () => {
+    const fixture = await seedDispatch('launcher-live-lease');
+    let observed = false;
+    await assert.rejects(effects.dispatch(contexts.worker, fixture.intent, fixture.attempt, args, async (_attempt, _token, signal, checkLease) => {
+      await checkLease(signal);
+      await releaseLease(fixture);
+      await assert.rejects(checkLease(signal), /stale_lease_or_execution/);
+      observed = true;
+      return lostReply;
+    }), /effect_reconciliation_required/);
+    assert.equal(observed, true, 'both database-backed lease checks must execute');
+  });
 
   function dispatchPaused(fixture: DispatchFixture, dispatcher = effects,
     observation: typeof lostReply | typeof remoteSuccess = lostReply) {
@@ -4131,7 +4147,26 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.deepEqual(await worker.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
     await worker.project();
     f.planning({ requirements, ownerQuestions: [], readEvidence: critiqueEvidenceReader(worker.collector) });
-    await apply('g3-apply-reviewed-successor', f.orderState.cursor.sequence);
+    try {
+      await apply('g3-apply-reviewed-successor', f.orderState.cursor.sequence);
+    } catch (error) {
+      const { rows: [pending] } = await broker.run(contexts.gogo, control, sql => sql.query(`SELECT
+        (SELECT count(*)::int FROM v2.leases
+          WHERE (scope_id,goal_id)=($1,$2) AND state <> 'released') AS active_leases,
+        (SELECT count(*)::int FROM v2.delivery_attempts a LEFT JOIN LATERAL (
+          SELECT status FROM v2.effect_receipts r
+          WHERE (r.scope_id,r.goal_id,r.plan_id,r.task_id,r.run_id,r.action_id,r.attempt_id) =
+            (a.scope_id,a.goal_id,a.plan_id,a.task_id,a.run_id,a.action_id,a.attempt_id)
+          ORDER BY r.sequence DESC LIMIT 1
+        ) latest ON true WHERE (a.scope_id,a.goal_id)=($1,$2)
+          AND latest.status IS DISTINCT FROM 'confirmed'
+          AND latest.status IS DISTINCT FROM 'absent') AS unresolved_attempts`, [scopeKey(gogo), f.target.goalId]));
+      const activeLeases = typeof pending?.active_leases === 'number' ? pending.active_leases : 'unknown';
+      const unresolvedAttempts = typeof pending?.unresolved_attempts === 'number' ? pending.unresolved_attempts : 'unknown';
+      t.diagnostic(`G3 successor reconciliation activeLeases=${activeLeases}`
+        + ` unresolvedAttempts=${unresolvedAttempts}`);
+      throw error;
+    }
     const replaceRevision = f.orderState.cursor.sequence + 1;
     await orderThrough(broker, f.commands, replaceRevision, f.orderState);
     await assert.rejects(f.commands.execute(contexts.worker, { ...commandFields('rejected-old', replaceRevision), path: f.target,

@@ -56,7 +56,8 @@ function daemon(faults: Faults = {}) {
     const c = containers.get(argv.at(command === 'container' || command === 'kill' ? -1 : command === 'start' ? 2 : 1) ?? '');
     if (command === 'container' && rest[0] === 'inspect') {
       faults.onInspect?.();
-      if (!c) return Promise.resolve({ code: 1, output: '', interrupted: false, stderr: 'Error: No such container' });
+      if (!c) return Promise.resolve({ code: 1, output: '[]', interrupted: false,
+        stderr: `Error: No such container: ${argv.at(-1)}` });
       return Promise.resolve(ok(JSON.stringify([{ Id: c.id, Image: image, Name: '/x', Config: { Labels: c.labels },
         State: { Pid: c.running ? 710 : 0, Running: c.running, ExitCode: c.exitCode, StartedAt: c.startedAt } }])));
     }

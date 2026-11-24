@@ -114,7 +114,8 @@ export async function harness(t: TestContext, role: Role,
   const slots = new ProviderSlots(':memory:');
   t.after(() => slots.close());
   const image = `sha256:${hash}`;
-  const launcher = new DockerLauncher(fail, { image, egressImage: image, operatorHome: root, daemonId: 'fixture', egressPrefix: 'fixture' });
+  const launcher = new DockerLauncher(fail, { image, egressImage: image, operatorHome: root, daemonId: 'fixture',
+    egressPrefix: 'fixture', credentialState: join(root, 'credential-state') });
   t.mock.method(launcher, 'prepare', () => { calls.prepare++; return fail(); });
   type Review = PlanCritic['review'];
   const critic = {

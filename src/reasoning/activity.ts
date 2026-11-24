@@ -64,6 +64,16 @@ type Config = {
   notify(event: { path: GoalPath; provider: ReasoningProvider; code: Notice; attempt: string; eventId: string; failure?: LaunchFailure | null }): Promise<void>;
 };
 
+const startupReconciliations = new WeakMap<DockerLauncher, ReturnType<DockerLauncher['reconcile']>>();
+
+function reconcileStartup(launcher: DockerLauncher, slots: ProviderSlots) {
+  const pending = startupReconciliations.get(launcher);
+  if (pending) return pending;
+  const started = launcher.reconcile(record => slots.read(record.provider)?.nonce !== record.slotNonce);
+  startupReconciliations.set(launcher, started);
+  return started;
+}
+
 // Pass this adapter to Effects for the dedicated read-only tool. #43 invokes
 // it again in its start transaction, after asynchronous launch preparation.
 export function authorizeReasoningEvidence(store: ReasoningStore, resolve: ResolveEffect, turn: TurnRequest,
@@ -105,6 +115,17 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
   requireEffectsPolicy(config.effectPolicy);
   const segment = await loadGraph();
   const { store, slots, launcher } = config;
+
+  // Reconcile daemon-owned credential objects before accepting new admission.
+  // Release only the exact durable slot bound into the inventory receipt.
+  for (const recovery of await reconcileStartup(launcher, slots)) {
+    const holder = slots.read(recovery.provider);
+    if (!holder || holder.nonce !== recovery.slotNonce || holder.tenant !== recovery.tenant
+        || holder.request !== recovery.request) continue;
+    const turn = { provider: recovery.provider, tenant: holder.tenant, request: holder.request, nonce: holder.nonce };
+    if (recovery.released) slots.releaseHeld(turn);
+    else if (holder.state !== 'quarantined') slots.quarantine(turn);
+  }
 
   const flush = (path: GoalPath) =>
     // A rejected or lost send leaves the same event available to claim again.
@@ -281,14 +302,14 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
       let critiqueAnswered = false;
       let confirmed = false;
       try {
-        confirmed = await effects.dispatch(store.context, intent, attempt, args, async (_attempt, fence, deadline) => {
+        confirmed = await effects.dispatch(store.context, intent, attempt, args, async (_attempt, fence, deadline, checkLease) => {
           // The #43 start transaction just rechecked the exact export manifest.
           const execution = AbortSignal.any([deadline, signal]);
           // The effect deadline can win the race against Docker close/inspect.
           deadline.addEventListener('abort', () => { failure ??= launchFailure(null, '', 'timeout'); }, { once: true });
           const invoke = async () => {
             if (launch) {
-              const response = await launch.start(fence, execution);
+              const response = await launch.start({ ...fence, checkLease }, execution);
               return { ...readCli(args.role, response.output, invocation.invocationId, response), code: response.code, stderr: response.stderr };
             }
             if (!apiTurn || (args.role !== 'investigator' && args.role !== 'synthesis')) return deny('invalid_reasoning_api_route');
@@ -417,7 +438,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
             await store.releaseCritiqueLease(path, turn);
           }
           releaseV1?.();
-          slots.release(slot);
+          slots.releaseHeld(slot);
         }
       } catch {
         slots.quarantine(slot);

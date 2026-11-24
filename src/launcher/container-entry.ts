@@ -1,13 +1,70 @@
 import { spawn } from 'node:child_process';
-import { accessSync, constants, existsSync, mkdirSync, symlinkSync } from 'node:fs';
-import { CLAUDE_TOKEN_MOUNT, readClaudeToken, runClaudeWithToken } from './claude-token.ts';
+import { accessSync, closeSync, constants, existsSync, fchownSync, fsyncSync, fstatSync, mkdirSync, openSync,
+  statfsSync, symlinkSync, writeSync } from 'node:fs';
+import { CLAUDE_TOKEN_MOUNT, CREDENTIAL_DIRECTORY, PROVIDER_AUTH_MOUNT, readClaudeToken, runClaudeWithToken } from './claude-token.ts';
 import { PRE_TURN_AUTH_EXIT } from './pins.ts';
 import { once } from 'node:events';
 import { BRIDGE_PORT, bridge, PROXY_SOCKET, serveProxy } from './egress.ts';
 import { createConnection } from 'node:net';
 
 const [mode, ...args] = process.argv.slice(2);
-if (mode === 'proxy') {
+const TMPFS_MAGIC = 0x01021994;
+const MAX_CREDENTIAL_BYTES = 1024 * 1024;
+const credentialFile = (name: string | undefined) => {
+  if (name !== 'provider-auth' && name !== 'provider-token') throw new Error('invalid_credential_name');
+  return `${CREDENTIAL_DIRECTORY}/${name}`;
+};
+const requireTmpfs = () => {
+  if (Number(statfsSync(CREDENTIAL_DIRECTORY).type) !== TMPFS_MAGIC) throw new Error('credential_not_tmpfs');
+};
+const verifyCredential = (name: string) => {
+  if (process.geteuid?.() !== 10001 || process.getegid?.() !== 10001) throw new Error('credential_probe_wrong_user');
+  requireTmpfs();
+  const file = credentialFile(name);
+  const descriptor = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const value = fstatSync(descriptor);
+    if (!value.isFile() || value.uid !== 10001 || value.gid !== 10001 || (value.mode & 0o7777) !== 0o600
+        || value.size <= 0 || value.size > MAX_CREDENTIAL_BYTES) throw new Error('unsafe_delivered_credential');
+    try {
+      const writable = openSync(file, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW);
+      closeSync(writable);
+      throw new Error('credential_mount_is_writable');
+    } catch (error) {
+      if (!['EROFS', 'EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+    }
+    return value;
+  } finally {
+    closeSync(descriptor);
+  }
+};
+
+if (mode === 'credential-hold') {
+  requireTmpfs();
+  setInterval(() => requireTmpfs(), 1000);
+} else if (mode === 'credential-write') {
+  if (process.geteuid?.() !== 0) throw new Error('credential_helper_not_root');
+  requireTmpfs();
+  const fd = openSync(credentialFile(args[0]), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  try {
+    let size = 0;
+    for await (const chunk of process.stdin) {
+      size += (chunk as Buffer).length;
+      if (size > MAX_CREDENTIAL_BYTES) throw new Error('credential_too_large');
+      writeSync(fd, chunk as Buffer);
+    }
+    if (!fstatSync(fd).size) throw new Error('empty_credential');
+    fchownSync(fd, 10001, 10001);
+    fsyncSync(fd);
+    const delivered = fstatSync(fd);
+    if (delivered.uid !== 10001 || delivered.gid !== 10001 || delivered.size !== size) throw new Error('credential_write_mismatch');
+  } finally {
+    closeSync(fd);
+  }
+} else if (mode === 'credential-probe') {
+  const value = verifyCredential(args[0] ?? '');
+  process.stdout.write(JSON.stringify({ uid: value.uid, gid: value.gid, mode: value.mode & 0o7777, size: value.size }));
+} else if (mode === 'proxy') {
   const [provider] = args;
   if (provider !== 'claude' && provider !== 'codex') throw new Error('invalid_provider');
   serveProxy(provider);
@@ -23,8 +80,10 @@ if (mode === 'proxy') {
   if (binary !== 'codex' && binary !== 'claude') throw new Error('invalid_cli');
   let token: string | undefined;
   try {
-    if (binary === 'claude' && existsSync(CLAUDE_TOKEN_MOUNT)) token = readClaudeToken(CLAUDE_TOKEN_MOUNT);
-    else accessSync('/provider-auth', constants.R_OK);
+    const credential = binary === 'claude' && existsSync(CLAUDE_TOKEN_MOUNT) ? 'provider-token' : 'provider-auth';
+    verifyCredential(credential);
+    if (credential === 'provider-token') token = readClaudeToken(CLAUDE_TOKEN_MOUNT);
+    else accessSync(PROVIDER_AUTH_MOUNT, constants.R_OK);
   }
   catch { process.exit(PRE_TURN_AUTH_EXIT); }
   const server = bridge();
@@ -46,7 +105,7 @@ if (mode === 'proxy') {
       process.exit(125);
     }
   }
-  symlinkSync('/provider-auth', binary === 'claude' ? '/scratch/claude/.credentials.json' : '/scratch/codex/auth.json');
+  symlinkSync(PROVIDER_AUTH_MOUNT, binary === 'claude' ? '/scratch/claude/.credentials.json' : '/scratch/codex/auth.json');
   const child = spawn('timeout', ['-s', 'TERM', '-k', '3', '40', binary, ...argv], { stdio: 'inherit', env });
   try {
     const [code] = await once(child, 'exit') as [number | null];

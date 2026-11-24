@@ -6,7 +6,9 @@ import { MAX_OUTPUT_BYTES, PRE_TURN_AUTH_EXIT } from './pins.ts';
 
 const MIN_TOKEN_BYTES = 32;
 const MAX_TOKEN_FILE_BYTES = 4096;
-export const CLAUDE_TOKEN_MOUNT = '/provider-token';
+export const CREDENTIAL_DIRECTORY = '/run/turn-login';
+export const PROVIDER_AUTH_MOUNT = `${CREDENTIAL_DIRECTORY}/provider-auth`;
+export const CLAUDE_TOKEN_MOUNT = `${CREDENTIAL_DIRECTORY}/provider-token`;
 
 export function isClaudeTokenFile(stat: Stats, uid: number | undefined) {
   return stat.isFile() && uid !== 0 && stat.uid === uid && (stat.mode & 0o7777) === 0o600

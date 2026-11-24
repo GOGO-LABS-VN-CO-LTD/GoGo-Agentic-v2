@@ -42,7 +42,7 @@ export function critiqueDispatch(prepare: Prepare, queueAndNotify: CritiqueDispa
       if (prepared.kind !== 'prepared') return prepared;
       const { args, intent, attempt, invocation } = requireCritiqueTurn(request, prepared.turn);
       const status = await prepared.effects.dispatch(context, intent, attempt, args,
-        (attempt, token, deadline) => prepared.invoke(attempt, token, AbortSignal.any([deadline, signal])),
+        (attempt, token, deadline, checkLease) => prepared.invoke(attempt, token, AbortSignal.any([deadline, signal]), checkLease),
         { invokeTimeoutMs: LAUNCH_MS });
       signal.throwIfAborted();
       if (status !== 'confirmed') return { kind: 'unconfirmed' };

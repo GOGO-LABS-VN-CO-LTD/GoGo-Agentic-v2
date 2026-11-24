@@ -39,6 +39,8 @@ const dockerId = 'b'.repeat(64);
 const holderId = 'c'.repeat(64);
 const helperId = 'd'.repeat(64);
 const prompt = z.object({ evidence: z.array(z.object({ ref: z.unknown(), text: z.string() })).min(1) });
+const fixtureEntrypoint = ['node', '--disable-warning=ExperimentalWarning', '--experimental-strip-types',
+  '/opt/agent/container-entry.ts'];
 
 export function launcherFixture(home: string, start: (input: string) => Promise<number>, { omitReceipt = false, critique = false } = {}) {
   const provider = critique ? 'claude' : 'codex';
@@ -49,7 +51,9 @@ export function launcherFixture(home: string, start: (input: string) => Promise<
   const volumes = new Map<string, { labels: Record<string, string>; size: number }>();
   let holderName = '';
   let holderVolume = '';
+  let helperName = '';
   let helperVolume = '';
+  let agentName = '';
   const labelsOf = (args: readonly string[]) => Object.fromEntries(args.flatMap((value, index) => {
     if (value !== '--label') return [];
     const [key, label] = args[index + 1]!.split('=');
@@ -59,12 +63,12 @@ export function launcherFixture(home: string, start: (input: string) => Promise<
     let output = '';
     let exit = 0;
     if (args[0] === 'info') output = 'fixture-daemon';
-    if (args[0] === 'image') output = image;
+    if (args[0] === 'image') output = JSON.stringify([{ Id: image, Config: { Entrypoint: fixtureEntrypoint } }]);
     if (args[0] === 'volume' && args[1] === 'inspect') {
       const volume = volumes.get(args[2]!);
       if (!volume) return { code: 1, output: '[]', interrupted: false,
         stderr: `Error response from daemon: get ${args[2]}: no such volume` };
-      output = JSON.stringify([{ Name: args[2], Driver: 'local', Labels: volume.labels,
+      output = JSON.stringify([{ Name: args[2], Driver: 'local', Mountpoint: `/volumes/${args[2]}/_data`, Labels: volume.labels,
         Options: { type: 'tmpfs', device: 'tmpfs', o: 'nosuid,nodev,noexec,size=1048576' } }]);
     }
     if (args[0] === 'volume' && args[1] === 'ls') {
@@ -84,9 +88,13 @@ export function launcherFixture(home: string, start: (input: string) => Promise<
         ?? assert.fail('holder volume missing');
       output = holderId;
     }
-    if (args[0] === 'run' && args.includes('credential-write')) {
+    if (args[0] === 'create' && args.includes('credential-write')) {
+      helperName = args[args.indexOf('--name') + 1]!;
       helperVolume = /src=([^,]+)/.exec(args.find(value => value.includes('dst=/run/turn-login')) ?? '')?.[1]
         ?? assert.fail('helper volume missing');
+      output = helperId;
+    }
+    if (args[0] === 'start' && args.at(-1) === helperId) {
       const input = options?.input;
       assert.ok(input && typeof input !== 'string');
       let size = 0;
@@ -101,28 +109,27 @@ export function launcherFixture(home: string, start: (input: string) => Promise<
         ?? assert.fail('probe volume missing');
       output = JSON.stringify({ uid: 10001, gid: 10001, mode: 0o600, size: volumes.get(volume)?.size ?? 0 });
     }
-    if (args[0] === 'run' && !args.includes('--entrypoint')) {
-      const name = args[args.indexOf('--name') + 1] ?? assert.fail('container name missing');
+    if (args[0] === 'create' && !args.includes('credential-write')) {
+      agentName = args[args.indexOf('--name') + 1] ?? assert.fail('container name missing');
+      const labels = labelsOf(args);
+      assert.ok(labels['gogo.v2.attempt']);
+      const volume = /src=([^,]+)/.exec(args.find(value => value.includes('dst=/run/turn-login')) ?? '')?.[1]
+        ?? assert.fail('agent volume missing');
+      const tree = /src=([^,]+)/.exec(args.find(value => value.includes('dst=/repo')) ?? '')?.[1]
+        ?? assert.fail('agent tree missing');
+      runs.set(dockerId, { code: 0, command: args.slice(args.indexOf(image) + 1), labels, volume, tree });
+      output = dockerId;
+    }
+    if (args[0] === 'start' && args.at(-1) === dockerId) {
       const inputText = options?.input;
       assert.equal(typeof inputText, 'string');
       if (typeof inputText !== 'string') return assert.fail('prompt missing');
       const input = prompt.parse(JSON.parse(inputText));
       const item = input.evidence[0]!;
       launched.push(item.text);
-      const labels: Record<string, string> = {};
-      for (const [index, value] of args.entries()) {
-        if (value !== '--label') continue;
-        const [key, label] = args[index + 1]!.split('=');
-        assert.ok(key && label);
-        labels[key] = label;
-      }
-      assert.ok(labels['gogo.v2.attempt']);
-      const volume = /src=([^,]+)/.exec(args.find(value => value.includes('dst=/run/turn-login')) ?? '')?.[1]
-        ?? assert.fail('agent volume missing');
-      const tree = /src=([^,]+)/.exec(args.find(value => value.includes('dst=/repo')) ?? '')?.[1]
-        ?? assert.fail('agent tree missing');
       exit = await start(item.text);
-      runs.set(name, { code: exit, command: args.slice(args.indexOf(image) + 1), labels, volume, tree });
+      const run = runs.get(dockerId) ?? assert.fail('agent create missing');
+      runs.set(dockerId, { ...run, code: exit });
       output = exit ? '' : codexReply({
         kind: 'proposal', citations: [item.ref], summary: 'Stub proposal', claims: [
           { kind: 'verified_fact', statement: item.text, citation: item.ref, quote: item.text },
@@ -132,35 +139,44 @@ export function launcherFixture(home: string, start: (input: string) => Promise<
         const review = z.object({ review: z.array(z.object({ discipline: z.string() })) }).parse(JSON.parse(inputText));
         output = JSON.stringify({ type: 'result', result: JSON.stringify({ reviews: review.review.map(({ discipline }) => ({
           discipline, citations: [item.ref], objections: [], verdict: 'clear',
-        })) }), is_error: false, session_id: labels['gogo.v2.attempt'], modelUsage: { [ROUTES.challenger.model]: {} },
+        })) }), is_error: false, session_id: run.labels['gogo.v2.attempt'], modelUsage: { [ROUTES.challenger.model]: {} },
         usage: { input_tokens: 12, output_tokens: 3 } });
       }
       if (omitReceipt) output = '';
     }
     if (args[0] === 'container' && args[1] === 'inspect') {
-      const name = args[2]!;
-      const proxy = name === sidecar;
-      const holder = name === holderId;
-      const helper = name.startsWith('v2-login-helper-');
-      const run = runs.get(name);
+      const reference = args[2]!;
+      const proxy = reference === sidecar;
+      const holder = reference === holderId || reference === holderName;
+      const helper = reference === helperId || reference === helperName;
+      const run = runs.get(reference);
       const mountedVolume = holder ? holderVolume : helper ? helperVolume : run?.volume;
       const labels = mountedVolume ? volumes.get(mountedVolume)?.labels : run?.labels;
       output = JSON.stringify([{ Id: holder ? holderId : helper ? helperId : dockerId, Image: image,
-        Name: '/' + (holder ? holderName : name),
-        Config: { Cmd: proxy ? ['proxy',provider] : holder
+        Name: '/' + (holder ? holderName : helper ? helperName : proxy ? sidecar : agentName),
+        Config: { Entrypoint: holder || helper ? ['node'] : fixtureEntrypoint,
+          Cmd: proxy ? ['proxy',provider] : holder
           ? ['--disable-warning=ExperimentalWarning', '--experimental-strip-types', '/opt/agent/container-entry.ts', 'credential-hold']
           : helper ? ['--disable-warning=ExperimentalWarning', '--experimental-strip-types', '/opt/agent/container-entry.ts',
             'credential-write', 'provider-auth'] : run?.command,
           User: helper ? '0:0' : proxy ? undefined : '10001:10001', Env: [],
           Labels: proxy ? { 'gogo.v2.egress': provider } : { ...labels, ...(!holder && !helper && { [PRE_TURN_AUTH_LABEL]: 'v1' }) } },
-        Mounts: proxy ? [{ Type: 'volume', Source: '/volumes/egress', Destination: '/run/egress', Name: name, RW: true }]
-          : holder || helper ? [{ Type: 'volume', Source: '/volumes/login', Destination: '/run/turn-login', Name: mountedVolume, RW: helper }]
-          : [{ Type: 'bind', Source: run?.tree, Destination: '/repo', RW: false },
-            { Type: 'volume', Source: '/volumes/egress', Destination: '/run/egress', Name: sidecar, RW: false },
-            { Type: 'volume', Source: '/volumes/login', Destination: '/run/turn-login', Name: mountedVolume, RW: false }],
+        Mounts: proxy ? [{ Type: 'volume', Source: `/volumes/${sidecar}/_data`, Destination: '/run/egress', Name: sidecar,
+          Driver: 'local', Mode: 'z', RW: true, Propagation: '' }]
+          : holder || helper ? [{ Type: 'volume', Source: `/volumes/${mountedVolume}/_data`, Destination: '/run/turn-login', Name: mountedVolume,
+            Driver: 'local', Mode: 'z', RW: helper, Propagation: '' }]
+          : [{ Type: 'bind', Source: run?.tree, Destination: '/repo', Mode: 'ro', RW: false, Propagation: 'rprivate' },
+            { Type: 'volume', Source: `/volumes/${sidecar}/_data`, Destination: '/run/egress', Name: sidecar,
+              Driver: 'local', Mode: 'z', RW: false, Propagation: '' },
+            { Type: 'volume', Source: `/volumes/${mountedVolume}/_data`, Destination: '/run/turn-login', Name: mountedVolume,
+              Driver: 'local', Mode: 'z', RW: false, Propagation: '' },
+            { Type: 'tmpfs', Source: '', Destination: '/scratch', Mode: '', RW: true, Propagation: '' },
+            { Type: 'tmpfs', Source: '', Destination: '/tmp', Mode: '', RW: true, Propagation: '' }],
         State: { Running: proxy || holder, ExitCode: run?.code ?? 0, OOMKilled: false },
         HostConfig: { ReadonlyRootfs: true, NetworkMode: proxy ? 'bridge' : 'none', CapDrop: ['ALL'],
-          CapAdd: helper ? ['CHOWN'] : null, SecurityOpt: ['no-new-privileges:true'],
+          CapAdd: helper ? ['CAP_CHOWN'] : null, SecurityOpt: ['no-new-privileges:true'],
+          Memory: proxy || (!holder && !helper) ? 536870912 : 0, NanoCpus: 1_000_000_000, PidsLimit: 64,
+          Ulimits: [{ Name: 'nofile', Soft: 256, Hard: 256 }],
           ...(!proxy && !holder && !helper && { Tmpfs: { '/scratch': 'rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=256m',
             '/tmp': 'rw,nosuid,nodev,noexec,size=16m' } }) } }]);
     }

@@ -14,6 +14,8 @@ import { cliArgs } from '../../src/reasoning/routes.ts';
 const image = 'sha256:' + 'a'.repeat(64);
 const id = 'b'.repeat(64);
 const attempt = { attemptId: 'attempt', leaseId: 'lease', leaseEpoch: 1 };
+const fixtureEntrypoint = ['node', '--disable-warning=ExperimentalWarning', '--experimental-strip-types',
+  '/opt/agent/container-entry.ts'];
 
 async function fixture(t: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'v2-claude-token-')));
@@ -95,11 +97,11 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
     calls.push(args);
     let output = '';
     if (args[0] === 'info') output = 'fixture-daemon';
-    if (args[0] === 'image') output = image;
+    if (args[0] === 'image') output = JSON.stringify([{ Id: image, Config: { Entrypoint: fixtureEntrypoint } }]);
     if (args[0] === 'volume' && args[1] === 'inspect') {
       if (!volumeCreated) return { code: 1, output: '[]',
         stderr: `Error response from daemon: get ${args[2]}: no such volume`, interrupted: false };
-      output = JSON.stringify([{ Name: volumeName, Driver: 'local', Labels: {
+      output = JSON.stringify([{ Name: volumeName, Driver: 'local', Mountpoint: `/volumes/${volumeName}/_data`, Labels: {
         'gogo.v2.turn': turn.nonce, 'gogo.v2.attempt': attempt.attemptId,
       }, Options: { type: 'tmpfs', device: 'tmpfs', o: 'nosuid,nodev,noexec,size=1048576' } }]);
     }
@@ -118,18 +120,27 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
       const containerName = holder ? `v2-login-holder-${turn.nonce}` : helper ? `v2-login-helper-${turn.nonce}`
         : name === id ? `v2-node-${turn.nonce}` : name;
       output = JSON.stringify([{ Id: holder ? holderId : helper ? helperId : id, Image: image, Name: '/' + containerName,
-        Config: { Cmd: egress ? ['proxy', 'claude'] : holder ? holderCommand : helper ? helperCommand : command,
+        Config: { Entrypoint: holder || helper ? ['node'] : fixtureEntrypoint,
+          Cmd: egress ? ['proxy', 'claude'] : holder ? holderCommand : helper ? helperCommand : command,
           Env: [], User: helper ? '0:0' : egress ? undefined : '10001:10001',
           Labels: egress ? { 'gogo.v2.egress': 'claude' }
             : { 'gogo.v2.turn': turn.nonce, 'gogo.v2.attempt': attempt.attemptId } },
-        Mounts: egress ? [{ Type: 'volume', Source: '/volumes/egress', Destination: '/run/egress', Name: name, RW: true }]
-          : holder || helper ? [{ Type: 'volume', Source: '/volumes/login', Destination: '/run/turn-login', Name: volumeName, RW: helper }]
-          : [{ Type: 'bind', Source: root, Destination: '/repo', RW: false },
-            { Type: 'volume', Source: '/volumes/egress', Destination: '/run/egress', Name: 'fixture-claude', RW: false },
-            { Type: 'volume', Source: '/volumes/login', Destination: '/run/turn-login', Name: volumeName, RW: false }],
+        Mounts: egress ? [{ Type: 'volume', Source: `/volumes/${name}/_data`, Destination: '/run/egress', Name: name,
+          Driver: 'local', Mode: 'z', RW: true, Propagation: '' }]
+          : holder || helper ? [{ Type: 'volume', Source: `/volumes/${volumeName}/_data`, Destination: '/run/turn-login', Name: volumeName,
+            Driver: 'local', Mode: 'z', RW: helper, Propagation: '' }]
+          : [{ Type: 'bind', Source: root, Destination: '/repo', Mode: 'ro', RW: false, Propagation: 'rprivate' },
+            { Type: 'volume', Source: '/volumes/fixture-claude/_data', Destination: '/run/egress', Name: 'fixture-claude',
+              Driver: 'local', Mode: 'z', RW: false, Propagation: '' },
+            { Type: 'volume', Source: `/volumes/${volumeName}/_data`, Destination: '/run/turn-login', Name: volumeName,
+              Driver: 'local', Mode: 'z', RW: false, Propagation: '' },
+            { Type: 'tmpfs', Source: '', Destination: '/scratch', Mode: '', RW: true, Propagation: '' },
+            { Type: 'tmpfs', Source: '', Destination: '/tmp', Mode: '', RW: true, Propagation: '' }],
         State: { Running: egress || holder, ExitCode: helper ? 0 : 1, OOMKilled: false },
         HostConfig: { ReadonlyRootfs: true, NetworkMode: egress ? 'bridge' : 'none', CapDrop: ['ALL'],
-          CapAdd: helper ? ['CHOWN'] : null, SecurityOpt: ['no-new-privileges:true'],
+          CapAdd: helper ? ['CAP_CHOWN'] : null, SecurityOpt: ['no-new-privileges:true'],
+          Memory: egress || (!holder && !helper) ? 536870912 : 0, NanoCpus: 1_000_000_000, PidsLimit: 64,
+          Ulimits: [{ Name: 'nofile', Soft: 256, Hard: 256 }],
           ...(!egress && !holder && !helper && { Tmpfs: { '/scratch': 'rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=256m',
             '/tmp': 'rw,nosuid,nodev,noexec,size=16m' } }) } }]);
       inspections.push(output);

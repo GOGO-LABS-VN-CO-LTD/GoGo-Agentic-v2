@@ -26,6 +26,8 @@ const holderId = 'c'.repeat(64);
 const helperId = 'd'.repeat(64);
 const token = { attemptId: 'attempt-1', leaseId: 'lease-1', leaseEpoch: 5 };
 const mountError = 'docker: Error response from daemon: invalid mount config for type "bind": bind source path does not exist: /host_mnt/fixture/tree';
+const fixtureEntrypoint = ['node', '--disable-warning=ExperimentalWarning', '--experimental-strip-types',
+  '/opt/agent/container-entry.ts'];
 
 void test('Docker absence messages bind the exact object across legacy and daemon-get formats', () => {
   const volume = 'v2-login-00000000-0000-4000-8000-000000000000';
@@ -67,13 +69,18 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
   let volumeName = '';
   let helperInput = '';
   let volumeOptions = 'nosuid,nodev,noexec,size=1048576';
+  let scratchOptions = 'rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=256m';
+  let tempOptions = 'rw,nosuid,nodev,noexec,size=16m';
   let volumeInspectFault: 'timeout' | 'malformed' | undefined;
   let volumeMissingStyle: 'legacy' | 'daemon-get' | 'wrong-name' = 'daemon-get';
   let volumeListOverride: string | undefined;
   let volumeCreateLostAck = false;
   let helperStartLostAck = false;
-  let helperCaps = ['CHOWN'];
-  let helperNnp = true;
+  let helperCaps: string[] | null = ['CAP_CHOWN'];
+  let helperCapDrop = ['ALL'];
+  let helperSecurityOpt = ['no-new-privileges:true'];
+  let helperMountRw = true;
+  let helperUser = '0:0';
   let agentCredentialRw = false;
   let agentExtraMount = false;
   let helperCreated = false;
@@ -86,7 +93,7 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     let output = '';
     let code = 0;
     if (args[0] === 'info') output = 'fixture-daemon';
-    if (args[0] === 'image') output = image;
+    if (args[0] === 'image') output = JSON.stringify([{ Id: image, Config: { Entrypoint: fixtureEntrypoint } }]);
     if (args[0] === 'volume' && args[1] === 'inspect') {
       if (volumeInspectFault === 'timeout') return { code: null, output: '', interrupted: true, timedOut: true };
       if (volumeInspectFault === 'malformed') return { code: 0, output: '{}', interrupted: false };
@@ -96,7 +103,7 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
           : `Error response from daemon: get ${reference}: no such volume`;
         return { code: 1, output: '[]', stderr, interrupted: false };
       }
-      output = JSON.stringify([{ Name: volumeName, Driver: 'local',
+      output = JSON.stringify([{ Name: volumeName, Driver: 'local', Mountpoint: `/volumes/${volumeName}/_data`,
         Labels: { 'gogo.v2.turn': nonce, 'gogo.v2.attempt': token.attemptId },
         Options: { type: 'tmpfs', device: 'tmpfs', o: volumeOptions } }]);
     }
@@ -174,27 +181,37 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
       const actualName = holder ? `v2-login-holder-${nonce}` : helper ? `v2-login-helper-${nonce}`
         : name === containerId ? `v2-node-${nonce}` : name;
       output = JSON.stringify([{ Id: holder ? holderId : helper ? helperId : containerId, Image: image, Name: '/' + actualName,
-        Config: { Cmd: egress ? ['proxy', 'codex'] : holder
+        Config: { Entrypoint: holder || helper ? ['node'] : fixtureEntrypoint,
+          Cmd: egress ? ['proxy', 'codex'] : holder
           ? ['--disable-warning=ExperimentalWarning', '--experimental-strip-types', '/opt/agent/container-entry.ts', 'credential-hold']
           : helper ? ['--disable-warning=ExperimentalWarning', '--experimental-strip-types', '/opt/agent/container-entry.ts',
             'credential-write', 'provider-auth']
           : ['codex', ...cliArgs(mode === 'wrong_model' ? 'supervisor' : 'investigator')],
-          User: helper ? '0:0' : egress ? undefined : '10001:10001', Env: [],
+          User: helper ? helperUser : egress ? undefined : '10001:10001', Env: [],
           Labels: egress ? { 'gogo.v2.egress': 'codex' } : mode === 'wrong' && !holder && !helper ? {}
             : { ...labels, ...(authLabel && { 'gogo.v2.pre-turn-auth': 'v1' }) } },
-        Mounts: egress ? [{ Type: 'volume', Source: '/volumes/egress', Destination: '/run/egress', Name: name, RW: true }]
-          : holder || helper ? [{ Type: 'volume', Source: '/volumes/login', Destination: '/run/turn-login', Name: volumeName, RW: helper }]
-          : [{ Type: 'bind', Source: join(root, 'tree'), Destination: '/repo', RW: false },
-            { Type: 'volume', Source: '/volumes/egress', Destination: '/run/egress', Name: 'fixture-egress-codex', RW: false },
-            { Type: 'volume', Source: '/volumes/login', Destination: '/run/turn-login', Name: volumeName, RW: agentCredentialRw },
-            ...(agentExtraMount ? [{ Type: 'bind', Source: '/var/run/docker.sock', Destination: '/var/run/docker.sock', RW: true }] : [])],
+        Mounts: egress ? [{ Type: 'volume', Source: `/volumes/${name}/_data`, Destination: '/run/egress', Name: name,
+          Driver: 'local', Mode: 'z', RW: true, Propagation: '' }]
+          : holder || helper ? [{ Type: 'volume', Source: `/volumes/${volumeName}/_data`, Destination: '/run/turn-login', Name: volumeName,
+            Driver: 'local', Mode: 'z', RW: helper ? helperMountRw : false, Propagation: '' }]
+          : [{ Type: 'bind', Source: join(root, 'tree'), Destination: '/repo', Mode: 'ro', RW: false, Propagation: 'rprivate' },
+            { Type: 'volume', Source: '/volumes/fixture-egress-codex/_data', Destination: '/run/egress', Name: 'fixture-egress-codex',
+              Driver: 'local', Mode: 'z', RW: false, Propagation: '' },
+            { Type: 'volume', Source: `/volumes/${volumeName}/_data`, Destination: '/run/turn-login', Name: volumeName,
+              Driver: 'local', Mode: 'z', RW: agentCredentialRw, Propagation: '' },
+            { Type: 'tmpfs', Source: '', Destination: '/scratch', Mode: '', RW: true, Propagation: '' },
+            { Type: 'tmpfs', Source: '', Destination: '/tmp', Mode: '', RW: true, Propagation: '' },
+            ...(agentExtraMount ? [{ Type: 'bind', Source: '/var/run/docker.sock', Destination: '/var/run/docker.sock',
+              Mode: '', RW: true, Propagation: 'rprivate' }] : [])],
         State: { Running: egress || holder, ExitCode: helper ? 0 : agentStarted && mode === 'preflight' ? 77
           : agentStarted && mode === 'watchdog' ? 124 : agentStarted && mode === 'resistant' ? 137 : 0,
           OOMKilled: false },
-        HostConfig: { ReadonlyRootfs: true, NetworkMode: egress ? 'bridge' : 'none', CapDrop: ['ALL'],
-          CapAdd: helper ? helperCaps : null, SecurityOpt: helper && !helperNnp ? [] : ['no-new-privileges:true'],
-          ...(!egress && !holder && !helper && { Tmpfs: { '/scratch': 'rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=256m',
-            '/tmp': 'rw,nosuid,nodev,noexec,size=16m' } }) } }]);
+        HostConfig: { ReadonlyRootfs: true, NetworkMode: egress ? 'bridge' : 'none',
+          CapDrop: helper ? helperCapDrop : ['ALL'],
+          CapAdd: helper ? helperCaps : null, SecurityOpt: helper ? helperSecurityOpt : ['no-new-privileges:true'],
+          Memory: egress || (!holder && !helper) ? 536870912 : 0, NanoCpus: 1_000_000_000, PidsLimit: 64,
+          Ulimits: [{ Name: 'nofile', Soft: 256, Hard: 256 }],
+          ...(!egress && !holder && !helper && { Tmpfs: { '/scratch': scratchOptions, '/tmp': tempOptions } }) } }]);
     }
     return { code, output, interrupted: false };
   };
@@ -245,6 +262,32 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
       listedContainer = '';
     };
     mode = 'valid';
+
+    volumeOptions = 'size=1048576,noexec,nosuid,nodev';
+    helperCaps = ['CHOWN'];
+    helperCapDrop = ['CAP_ALL'];
+    helperSecurityOpt = ['no-new-privileges'];
+    scratchOptions = 'size=256m,mode=0700,gid=10001,uid=10001,noexec,nodev,nosuid,rw';
+    tempOptions = 'size=16m,noexec,nodev,nosuid,rw';
+    const acceptedAliases = await prepare();
+    await acceptedAliases.start(token, new AbortController().signal);
+    assert.equal(await acceptedAliases.cleanup(), true, 'Docker-equivalent aliases and reordered volume options must pass');
+    operatorReset();
+    volumeOptions = 'nosuid,nodev,noexec,size=1048576';
+    scratchOptions = 'rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=256m';
+    tempOptions = 'rw,nosuid,nodev,noexec,size=16m';
+    helperCaps = ['cap_chown'];
+    helperCapDrop = ['all'];
+    helperSecurityOpt = ['no-new-privileges=true'];
+    const acceptedNormalizedCase = await prepare();
+    await acceptedNormalizedCase.start(token, new AbortController().signal);
+    assert.equal(await acceptedNormalizedCase.cleanup(), true, 'normalized capability case and equals NNP must pass');
+    operatorReset();
+    volumeOptions = 'nosuid,nodev,noexec,size=1048576';
+    helperCaps = ['CAP_CHOWN'];
+    helperCapDrop = ['ALL'];
+    helperSecurityOpt = ['no-new-privileges:true'];
+
     volumeOptions = 'nodev,noexec,size=1048576';
     const wrongTmpfs = await prepare();
     await assert.rejects(wrongTmpfs.start(token, new AbortController().signal), /credential_volume_unverified/);
@@ -252,19 +295,69 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     operatorReset();
     volumeOptions = 'nosuid,nodev,noexec,size=1048576';
 
-    helperCaps = ['CHOWN', 'DAC_OVERRIDE'];
-    const extraCapability = await prepare();
-    await assert.rejects(extraCapability.start(token, new AbortController().signal), /credential_helper_unverified/);
-    assert.equal(await extraCapability.cleanup(), false);
+    scratchOptions = 'rw,nosuid,nodev,uid=10001,gid=10001,mode=0700,size=256m';
+    const missingAgentTmpfsOption = await prepare();
+    await assert.rejects(missingAgentTmpfsOption.start(token, new AbortController().signal),
+      /unverified_container_identity:inspect_mismatch:.*HostConfig\.Tmpfs/);
+    assert.equal(await missingAgentTmpfsOption.cleanup(), false);
     operatorReset();
-    helperCaps = ['CHOWN'];
+    scratchOptions = 'rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=256m';
 
-    helperNnp = false;
+    for (const [label, capabilities] of [
+      ['extra', ['CAP_CHOWN', 'CAP_DAC_OVERRIDE']], ['missing-chown', ['CAP_DAC_OVERRIDE']], ['empty', []], ['null', null],
+    ] as const) {
+      helperCaps = capabilities === null ? null : [...capabilities];
+      const mutant = await prepare();
+      await assert.rejects(mutant.start(token, new AbortController().signal), (error: unknown) => {
+        assert.ok(error instanceof LauncherError);
+        assert.match(error.message, /credential_helper_unverified:inspect_mismatch:.*HostConfig\.CapAdd/);
+        assert.equal(error.message.includes(credentialCanary), false, `${label} diagnostic leaked credential`);
+        assert.equal(error.message.includes(root), false, `${label} diagnostic leaked path`);
+        return true;
+      });
+      assert.equal(await mutant.cleanup(), false, `${label} cap mutant must quarantine`);
+      operatorReset();
+    }
+    helperCaps = ['CAP_CHOWN'];
+
+    helperCapDrop = ['ALL', 'CAP_NET_RAW'];
+    const extraCapDrop = await prepare();
+    await assert.rejects(extraCapDrop.start(token, new AbortController().signal),
+      /credential_helper_unverified:inspect_mismatch:.*HostConfig\.CapDrop/);
+    assert.equal(await extraCapDrop.cleanup(), false);
+    operatorReset();
+    helperCapDrop = ['ALL'];
+
+    helperSecurityOpt = [];
     const missingNnp = await prepare();
     await assert.rejects(missingNnp.start(token, new AbortController().signal), /credential_helper_unverified/);
     assert.equal(await missingNnp.cleanup(), false);
     operatorReset();
-    helperNnp = true;
+    helperSecurityOpt = ['no-new-privileges:true'];
+
+    helperSecurityOpt = ['no-new-privileges:true', 'seccomp=unconfined'];
+    const extraSecurityOpt = await prepare();
+    await assert.rejects(extraSecurityOpt.start(token, new AbortController().signal),
+      /credential_helper_unverified:inspect_mismatch:.*HostConfig\.SecurityOpt/);
+    assert.equal(await extraSecurityOpt.cleanup(), false);
+    operatorReset();
+    helperSecurityOpt = ['no-new-privileges:true'];
+
+    helperMountRw = false;
+    const helperReadonly = await prepare();
+    await assert.rejects(helperReadonly.start(token, new AbortController().signal),
+      /credential_helper_unverified:inspect_mismatch:.*Mounts\[volume\]\.RW/);
+    assert.equal(await helperReadonly.cleanup(), false);
+    operatorReset();
+    helperMountRw = true;
+
+    helperUser = '0';
+    const wrongHelperUser = await prepare();
+    await assert.rejects(wrongHelperUser.start(token, new AbortController().signal),
+      /credential_helper_unverified:inspect_mismatch:.*Config\.User/);
+    assert.equal(await wrongHelperUser.cleanup(), false);
+    operatorReset();
+    helperUser = '0:0';
 
     agentCredentialRw = true;
     const writableMount = await prepare();
@@ -362,7 +455,7 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
   });
 
   await t.test('no-new-privileges=false is rejected before credential stdin', async () => {
-    helperNnp = false;
+    helperSecurityOpt = ['no-new-privileges:false'];
     calls.length = 0;
     const original = docker;
     const falseNnp: DockerClient = async (args, options) => {
@@ -379,7 +472,7 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     const prepared = await candidate.prepare(turn, 'investigator', join(root, 'tree'), 'sample');
     await assert.rejects(prepared.start(token, t.signal), /credential_helper_unverified/);
     assert.ok(sha256(helperInput) === sha256(credentialCanary), 'helper stdin must remain unchanged before rejected start');
-    helperNnp = true;
+    helperSecurityOpt = ['no-new-privileges:true'];
     volumeExists = false;
     holderCreated = false;
     helperCreated = false;

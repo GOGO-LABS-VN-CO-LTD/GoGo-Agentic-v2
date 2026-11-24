@@ -72,6 +72,10 @@ export const controls = ['--read-only', '--cap-drop=ALL', '--security-opt=no-new
   '--pids-limit=64', '--ulimit=nofile=256:256', '--log-driver=none', '--pull=never'];
 const entry = '/opt/agent/container-entry.ts';
 const AGENT_UID = 10001;
+const CPU_NANOS = 1_000_000_000;
+const PIDS_LIMIT = 64;
+const NOFILE_LIMIT = 256;
+const AGENT_MEMORY_BYTES = 512 * 1024 * 1024;
 const CREDENTIAL_VOLUME_BYTES = 1024 * 1024;
 const CREDENTIAL_VOLUME_OPTIONS = `nosuid,nodev,noexec,size=${CREDENTIAL_VOLUME_BYTES}`;
 const BIND_PROBE_MS = 6_000;
@@ -80,18 +84,238 @@ const BIND_RETRY_MS = 500;
 const DOCKER_INSPECT_MS = 5_000;
 const DOCKER_CREATE_MS = 15_000;
 const DOCKER_START_MS = 15_000;
+const imageInspectSchema = z.array(z.object({ Id: imageId,
+  Config: z.object({ Entrypoint: z.array(z.string()).nullable() }) })).length(1);
 const inspectSchema = z.array(z.object({
   Id: containerId, Image: imageId, Name: z.string(), Config: z.object({ Labels: z.record(z.string(), z.string()).nullable(),
-    Cmd: z.array(z.string()).nullable(), User: z.string().optional(), Env: z.array(z.string()).optional() }),
-  Mounts: z.array(z.object({ Type: z.string(), Source: z.string(), Destination: z.string(), Name: z.string().optional(), RW: z.boolean() })),
+    Cmd: z.array(z.string()).nullable(), Entrypoint: z.array(z.string()).nullable(), User: z.string().optional(),
+    Env: z.array(z.string()).optional() }),
+  Mounts: z.array(z.object({ Type: z.string(), Source: z.string(), Destination: z.string(), Name: z.string().optional(),
+    Driver: z.string().optional(), Mode: z.string().optional(), RW: z.boolean(), Propagation: z.string().optional() })),
   State: z.object({ Running: z.boolean(), ExitCode: z.int(), OOMKilled: z.boolean() }),
   HostConfig: z.object({ ReadonlyRootfs: z.boolean(), NetworkMode: z.string(), CapDrop: z.array(z.string()).nullable(),
     CapAdd: z.array(z.string()).nullable(), SecurityOpt: z.array(z.string()).nullable(),
-    Tmpfs: z.record(z.string(), z.string()).optional() }),
+    Tmpfs: z.record(z.string(), z.string()).optional(), Memory: z.int(), NanoCpus: z.int(), PidsLimit: z.int().nullable(),
+    Ulimits: z.array(z.object({ Name: z.string(), Soft: z.int(), Hard: z.int() })).nullable() }),
 })).length(1);
 type InspectedContainer = z.infer<typeof inspectSchema>[number];
 const volumeSchema = z.array(z.object({ Name: z.string(), Driver: z.string(), Labels: z.record(z.string(), z.string()).nullable(),
-  Options: z.record(z.string(), z.string()).nullable() })).length(1);
+  Mountpoint: z.string(), Options: z.record(z.string(), z.string()).nullable() })).length(1);
+type InspectedVolume = z.infer<typeof volumeSchema>[number];
+
+type InspectMismatch = { field: string; observed: string; expected: string };
+
+function exactStrings(observed: readonly string[] | null, expected: readonly string[]) {
+  return observed !== null && observed.length === expected.length && observed.every((value, index) => value === expected[index]);
+}
+
+function normalizedCapability(value: string) {
+  const upper = value.toUpperCase();
+  return upper === 'ALL' || upper === 'CAP_ALL' ? 'ALL' : upper.replace(/^CAP_/, '');
+}
+
+function exactCapabilities(observed: readonly string[] | null, expected: readonly string[]) {
+  return observed !== null && observed.length === expected.length
+    && observed.every((value, index) => normalizedCapability(value) === normalizedCapability(expected[index]!));
+}
+
+function noCapabilities(observed: readonly string[] | null) {
+  return observed === null || observed.length === 0;
+}
+
+function exactNoNewPrivileges(observed: readonly string[] | null) {
+  return observed?.length === 1 && /^no-new-privileges(?:(?::|=)true)?$/i.test(observed[0]!);
+}
+
+function commaOptions(value: string | undefined) {
+  if (value === undefined || value === '') return [];
+  const options = value.split(',').map(option => option.trim().toLowerCase());
+  return options.every(Boolean) && new Set(options).size === options.length ? options.sort() : null;
+}
+
+function exactCommaOptions(observed: string | undefined, expected: string) {
+  const actual = commaOptions(observed);
+  const wanted = commaOptions(expected);
+  return actual !== null && wanted !== null && exactStrings(actual, wanted);
+}
+
+function safeCapabilitySummary(observed: readonly string[] | null) {
+  if (observed === null) return 'null';
+  return '[' + observed.map(value => /^(?:CAP_)?[A-Z0-9_]{1,40}$/i.test(value) ? value.toUpperCase() : 'other').join(',') + ']';
+}
+
+function safeSecuritySummary(observed: readonly string[] | null) {
+  if (observed === null) return 'null';
+  return '[' + observed.map(value => /^no-new-privileges(?:(?::|=)(?:true|false))?$/i.test(value)
+    ? value.toLowerCase() : 'other').join(',') + ']';
+}
+
+function addMismatch(mismatches: InspectMismatch[], matches: boolean, field: string, observed: string, expected: string) {
+  if (!matches) mismatches.push({ field, observed, expected });
+}
+
+function mismatchMessage(message: string, mismatches: readonly InspectMismatch[]) {
+  const detail = mismatches.slice(0, 16).map(({ field, observed, expected }) =>
+    `${field} observed=${observed} expected=${expected}`).join('|');
+  return `${message}:inspect_mismatch:${detail || 'unknown'}`;
+}
+
+function schemaMismatchMessage(message: string, error: unknown) {
+  const fields = error instanceof z.ZodError
+    ? error.issues.slice(0, 16).map(issue => `${issue.path.join('.') || 'root'}:${issue.code}`).join('|')
+    : 'unknown';
+  return `${message}:inspect_schema_mismatch:${fields}`;
+}
+
+function exactResourceControls(observed: InspectedContainer, memory: number, mismatches?: InspectMismatch[]) {
+  const target = mismatches ?? [];
+  addMismatch(target, observed.HostConfig.Memory === memory, 'HostConfig.Memory', String(observed.HostConfig.Memory), String(memory));
+  addMismatch(target, observed.HostConfig.NanoCpus === CPU_NANOS, 'HostConfig.NanoCpus',
+    String(observed.HostConfig.NanoCpus), String(CPU_NANOS));
+  addMismatch(target, observed.HostConfig.PidsLimit === PIDS_LIMIT, 'HostConfig.PidsLimit',
+    String(observed.HostConfig.PidsLimit), String(PIDS_LIMIT));
+  const ulimits = observed.HostConfig.Ulimits;
+  const exactUlimit = ulimits?.length === 1 && ulimits[0]?.Name === 'nofile'
+    && ulimits[0].Soft === NOFILE_LIMIT && ulimits[0].Hard === NOFILE_LIMIT;
+  addMismatch(target, exactUlimit === true, 'HostConfig.Ulimits', `array(length=${ulimits?.length ?? 0},nofile256=${exactUlimit === true})`,
+    'array(length=1,nofile256=true)');
+  return target;
+}
+
+type MountExpectation = {
+  type: 'bind' | 'tmpfs' | 'volume'; destination: string; rw: boolean; source?: string; name?: string;
+};
+
+function mountMismatches(observed: InspectedContainer['Mounts'][number] | undefined, expected: MountExpectation,
+  field: string, mismatches: InspectMismatch[]) {
+  if (!observed) {
+    mismatches.push({ field, observed: 'missing', expected: `${expected.type}:${expected.rw ? 'rw' : 'ro'}` });
+    return;
+  }
+  addMismatch(mismatches, observed.Type === expected.type, `${field}.Type`,
+    ['bind', 'tmpfs', 'volume'].includes(observed.Type) ? observed.Type : 'other', expected.type);
+  addMismatch(mismatches, observed.Destination === expected.destination, `${field}.Destination`,
+    observed.Destination === expected.destination ? 'exact' : 'different_path', 'exact');
+  addMismatch(mismatches, observed.RW === expected.rw, `${field}.RW`, String(observed.RW), String(expected.rw));
+  if (expected.type === 'bind') {
+    addMismatch(mismatches, observed.Source === expected.source, `${field}.Source`,
+      observed.Source === expected.source ? 'exact' : 'different_path', 'exact');
+    addMismatch(mismatches, exactCommaOptions(observed.Mode, expected.rw ? 'rw' : 'ro'), `${field}.Mode`,
+      `known=${commaOptions(observed.Mode)?.filter(value => value === 'ro' || value === 'rw').join(',') || 'none'}`,
+      expected.rw ? 'rw' : 'ro');
+    addMismatch(mismatches, observed.Propagation === 'rprivate', `${field}.Propagation`,
+      observed.Propagation === 'rprivate' ? 'rprivate' : 'other', 'rprivate');
+  } else if (expected.type === 'volume') {
+    addMismatch(mismatches, observed.Name === expected.name, `${field}.Name`, observed.Name === expected.name ? 'exact' : 'different', 'exact');
+    addMismatch(mismatches, observed.Driver === 'local', `${field}.Driver`, observed.Driver === 'local' ? 'local' : 'other', 'local');
+    const sourceMatches = expected.source ? observed.Source === expected.source
+      : observed.Source.startsWith('/') && observed.Source.endsWith(`/${expected.name}/_data`);
+    addMismatch(mismatches, sourceMatches, `${field}.Source`, sourceMatches ? 'local_volume_path' : 'different_or_nonlocal_path',
+      expected.source ? 'exact_volume_mountpoint' : 'local_volume_path');
+    const mode = commaOptions(observed.Mode);
+    const safeMode = mode !== null && mode.length > 0 && mode.every(value => value === 'z' || value === 'ro' || value === 'rw')
+      && (expected.rw ? !mode.includes('ro') : !mode.includes('rw'));
+    addMismatch(mismatches, safeMode, `${field}.Mode`, `known=${mode?.filter(value => ['z', 'ro', 'rw'].includes(value)).join(',') || 'none'}`,
+      expected.rw ? 'z-or-rw' : 'z-or-ro');
+    addMismatch(mismatches, observed.Propagation === '', `${field}.Propagation`, observed.Propagation === '' ? 'empty' : 'other', 'empty');
+  } else {
+    addMismatch(mismatches, observed.Source === '', `${field}.Source`, observed.Source === '' ? 'empty' : 'non_empty_path', 'empty');
+    addMismatch(mismatches, observed.Mode === '', `${field}.Mode`, observed.Mode === '' ? 'empty' : 'other', 'empty');
+    addMismatch(mismatches, observed.Propagation === '', `${field}.Propagation`, observed.Propagation === '' ? 'empty' : 'other', 'empty');
+  }
+}
+
+function exactLabels(labels: Readonly<Record<string, string>> | null, expected: Readonly<Record<string, string>>) {
+  return labels !== null && Object.keys(labels).length === Object.keys(expected).length
+    && Object.entries(expected).every(([key, value]) => labels[key] === value);
+}
+
+function volumeMismatches(volume: InspectedVolume, expected: { name: string; turn: string; attempt: string }) {
+  const mismatches: InspectMismatch[] = [];
+  addMismatch(mismatches, volume.Name === expected.name, 'Volume.Name', volume.Name === expected.name ? 'exact' : 'different', 'exact');
+  addMismatch(mismatches, volume.Driver === 'local', 'Volume.Driver', volume.Driver === 'local' ? 'local' : 'other', 'local');
+  const mountpointMatches = volume.Mountpoint.startsWith('/') && volume.Mountpoint.endsWith(`/${expected.name}/_data`);
+  addMismatch(mismatches, mountpointMatches, 'Volume.Mountpoint',
+    mountpointMatches ? 'local_volume_path' : 'different_or_nonlocal_path', 'local_volume_path');
+  addMismatch(mismatches, exactLabels(volume.Labels, { 'gogo.v2.turn': expected.turn, 'gogo.v2.attempt': expected.attempt }),
+    'Volume.Labels', `keys=${volume.Labels ? Object.keys(volume.Labels).length : 0},binding=checked`, 'keys=2,binding=exact');
+  const options = volume.Options;
+  addMismatch(mismatches, options !== null && Object.keys(options).length === 3, 'Volume.Options',
+    `keys=${options ? Object.keys(options).length : 0}`, 'keys=3');
+  addMismatch(mismatches, options?.type === 'tmpfs', 'Volume.Options.type', options?.type === 'tmpfs' ? 'tmpfs' : 'other', 'tmpfs');
+  addMismatch(mismatches, options?.device === 'tmpfs', 'Volume.Options.device', options?.device === 'tmpfs' ? 'tmpfs' : 'other', 'tmpfs');
+  addMismatch(mismatches, exactCommaOptions(options?.o, CREDENTIAL_VOLUME_OPTIONS), 'Volume.Options.o',
+    `known=${commaOptions(options?.o)?.filter(value => ['nosuid', 'nodev', 'noexec', `size=${CREDENTIAL_VOLUME_BYTES}`].includes(value)).join(',') || 'none'}`,
+    `nodev,noexec,nosuid,size=${CREDENTIAL_VOLUME_BYTES}`);
+  return mismatches;
+}
+
+function requiredLabelsMatch(labels: Readonly<Record<string, string>> | null, expected: Readonly<Record<string, string>>) {
+  return labels !== null && Object.entries(expected).every(([key, value]) => labels[key] === value);
+}
+
+type ContainerExpectation = {
+  id?: string; image: string; name: string; labels: Readonly<Record<string, string>>; user?: string;
+  entrypoint: readonly string[]; command: readonly string[]; running?: boolean; networkMode?: string;
+  capAdd?: readonly string[]; memory: number; mounts: readonly MountExpectation[]; tmpfs?: Readonly<Record<string, string>>;
+};
+
+function containerMismatches(observed: InspectedContainer, expected: ContainerExpectation) {
+  const mismatches: InspectMismatch[] = [];
+  if (expected.id) addMismatch(mismatches, observed.Id === expected.id, 'Id', observed.Id === expected.id ? 'exact' : 'different', 'exact');
+  addMismatch(mismatches, observed.Image === expected.image, 'Image', observed.Image === expected.image ? 'exact' : 'different', 'exact');
+  addMismatch(mismatches, observed.Name === '/' + expected.name, 'Name', observed.Name === '/' + expected.name ? 'exact' : 'different', 'exact');
+  addMismatch(mismatches, requiredLabelsMatch(observed.Config.Labels, expected.labels), 'Config.Labels',
+    `keys=${observed.Config.Labels ? Object.keys(observed.Config.Labels).length : 0},binding=checked`, 'required_binding=exact');
+  if (expected.user !== undefined) {
+    addMismatch(mismatches, observed.Config.User === expected.user, 'Config.User',
+      /^\d+(?::\d+)?$/.test(observed.Config.User ?? '') ? observed.Config.User! : 'other', expected.user);
+  }
+  addMismatch(mismatches, exactStrings(observed.Config.Entrypoint, expected.entrypoint), 'Config.Entrypoint',
+    `array(length=${observed.Config.Entrypoint?.length ?? 0},exact=false)`, `array(length=${expected.entrypoint.length},exact=true)`);
+  addMismatch(mismatches, exactStrings(observed.Config.Cmd, expected.command), 'Config.Cmd',
+    `array(length=${observed.Config.Cmd?.length ?? 0},exact=false)`, `array(length=${expected.command.length},exact=true)`);
+  if (expected.running !== undefined) {
+    addMismatch(mismatches, observed.State.Running === expected.running, 'State.Running', String(observed.State.Running), String(expected.running));
+  }
+  addMismatch(mismatches, observed.HostConfig.ReadonlyRootfs, 'HostConfig.ReadonlyRootfs',
+    String(observed.HostConfig.ReadonlyRootfs), 'true');
+  if (expected.networkMode !== undefined) {
+    addMismatch(mismatches, observed.HostConfig.NetworkMode === expected.networkMode, 'HostConfig.NetworkMode',
+      observed.HostConfig.NetworkMode === 'none' ? 'none' : 'other', expected.networkMode);
+  }
+  addMismatch(mismatches, exactCapabilities(observed.HostConfig.CapDrop, ['ALL']), 'HostConfig.CapDrop',
+    safeCapabilitySummary(observed.HostConfig.CapDrop), '[ALL]');
+  addMismatch(mismatches, expected.capAdd ? exactCapabilities(observed.HostConfig.CapAdd, expected.capAdd)
+    : noCapabilities(observed.HostConfig.CapAdd), 'HostConfig.CapAdd', safeCapabilitySummary(observed.HostConfig.CapAdd),
+    expected.capAdd ? safeCapabilitySummary([...expected.capAdd]) : 'null-or-empty');
+  addMismatch(mismatches, exactNoNewPrivileges(observed.HostConfig.SecurityOpt), 'HostConfig.SecurityOpt',
+    safeSecuritySummary(observed.HostConfig.SecurityOpt), '[no-new-privileges=true]');
+  exactResourceControls(observed, expected.memory, mismatches);
+  addMismatch(mismatches, observed.Mounts.length === expected.mounts.length, 'Mounts',
+    `count=${observed.Mounts.length}`, `count=${expected.mounts.length}`);
+  const destinations = new Set(observed.Mounts.map(mount => mount.Destination));
+  addMismatch(mismatches, destinations.size === observed.Mounts.length, 'Mounts.Destination',
+    `unique=${destinations.size},count=${observed.Mounts.length}`, `unique=${observed.Mounts.length}`);
+  for (const mount of expected.mounts) {
+    mountMismatches(observed.Mounts.find(candidate => candidate.Destination === mount.destination), mount,
+      `Mounts[${mount.type}]`, mismatches);
+  }
+  if (expected.tmpfs) {
+    const observedTmpfs = observed.HostConfig.Tmpfs;
+    addMismatch(mismatches, observedTmpfs !== undefined && Object.keys(observedTmpfs).length === Object.keys(expected.tmpfs).length,
+      'HostConfig.Tmpfs', `keys=${observedTmpfs ? Object.keys(observedTmpfs).length : 0}`, `keys=${Object.keys(expected.tmpfs).length}`);
+    for (const [destination, options] of Object.entries(expected.tmpfs)) {
+      addMismatch(mismatches, exactCommaOptions(observedTmpfs?.[destination], options), `HostConfig.Tmpfs[${destination === '/tmp' ? 'tmp' : 'scratch'}]`,
+        `known=${commaOptions(observedTmpfs?.[destination])?.filter(value => /^(?:rw|nosuid|nodev|noexec|uid=\d+|gid=\d+|mode=\d+|size=\d+[a-z]?)$/.test(value)).join(',') || 'none'}`,
+        `exact_option_set=${commaOptions(options)?.length ?? 0}`);
+    }
+  } else {
+    addMismatch(mismatches, observed.HostConfig.Tmpfs === undefined || Object.keys(observed.HostConfig.Tmpfs).length === 0,
+      'HostConfig.Tmpfs', `keys=${observed.HostConfig.Tmpfs ? Object.keys(observed.HostConfig.Tmpfs).length : 0}`, 'keys=0');
+  }
+  return mismatches;
+}
 export class LauncherError extends Error {
   constructor(message: string, readonly failure: LaunchFailure) { super(message); }
 }
@@ -204,12 +428,15 @@ export class DockerLauncher {
   }
 
   async #image(ref: string) {
-    return imageId.parse(successful(await this.docker(['image', 'inspect', '--format', '{{.Id}}', configuredImage.parse(ref)])));
+    const json = successful(await this.docker(['image', 'inspect', configuredImage.parse(ref)]));
+    try { return imageInspectSchema.parse(JSON.parse(json))[0]!; }
+    catch (error) { throw failed(schemaMismatchMessage('image_state_unverified', error), undefined, 'identity_unverified'); }
   }
 
   async #inspect(reference: string) {
     const json = successful(await this.docker(['container', 'inspect', reference], { timeout: DOCKER_INSPECT_MS }));
-    return inspectSchema.parse(JSON.parse(json))[0]!;
+    try { return inspectSchema.parse(JSON.parse(json))[0]!; }
+    catch (error) { throw failed(schemaMismatchMessage('container_state_unverified', error), undefined, 'identity_unverified'); }
   }
 
   async #containerAbsent(reference: string) {
@@ -251,7 +478,7 @@ export class DockerLauncher {
     const result = await this.docker(['volume', 'inspect', reference], { timeout: DOCKER_INSPECT_MS });
     if (result.code === 0 && !result.interrupted && !result.timedOut) {
       try { return volumeSchema.parse(JSON.parse(result.output))[0]!; }
-      catch { throw failed('credential_volume_state_unknown', result, 'identity_unverified'); }
+      catch (error) { throw failed(schemaMismatchMessage('credential_volume_state_unknown', error), result, 'identity_unverified'); }
     }
     if (result.code !== null && result.code !== 0 && !result.interrupted && !result.timedOut
         && dockerInspectAbsentOutput(result.output)
@@ -282,18 +509,23 @@ export class DockerLauncher {
       && observed.Config.Labels?.['gogo.v2.turn'] === record.slotNonce
       && observed.Config.Labels?.['gogo.v2.attempt'] === record.attemptId
       && credentialMount.length === 1;
+    const credentialMountMismatches: InspectMismatch[] = [];
+    mountMismatches(credentialMount[0], { type: 'volume', name: record.volumeName, destination: CREDENTIAL_DIRECTORY,
+      rw: kind === 'helper' }, 'Mounts[credential]', credentialMountMismatches);
     const isolated = observed?.HostConfig.ReadonlyRootfs && observed.HostConfig.NetworkMode === 'none'
-      && JSON.stringify(observed.HostConfig.CapDrop) === JSON.stringify(['ALL'])
-      && observed.HostConfig.SecurityOpt?.includes('no-new-privileges:true');
+      && exactCapabilities(observed.HostConfig.CapDrop, ['ALL']) && exactNoNewPrivileges(observed.HostConfig.SecurityOpt)
+      && exactResourceControls(observed, kind === 'agent' ? AGENT_MEMORY_BYTES : 0).length === 0
+      && credentialMountMismatches.length === 0;
     const owned = kind === 'helper'
       ? base && observed?.Config.User === '0:0' && credentialMount[0]?.RW === true
-        && JSON.stringify(observed.Config.Cmd) === JSON.stringify(['--disable-warning=ExperimentalWarning',
+        && exactStrings(observed.Config.Entrypoint, ['node'])
+        && exactStrings(observed.Config.Cmd, ['--disable-warning=ExperimentalWarning',
           '--experimental-strip-types', entry, 'credential-write', record.source === 'claude_token' ? 'provider-token' : 'provider-auth'])
-        && isolated
-        && JSON.stringify(observed.HostConfig.CapAdd) === JSON.stringify(['CHOWN'])
+        && isolated && mounts.length === 1 && exactCapabilities(observed.HostConfig.CapAdd, ['CHOWN'])
       : base && observed?.Config.User === `${AGENT_UID}:${AGENT_UID}` && credentialMount[0]?.RW === false
-        && (kind !== 'agent' || JSON.stringify(observed.Config.Cmd) === JSON.stringify(record.agentCommand))
-        && isolated && !observed.HostConfig.CapAdd?.length;
+        && (kind === 'agent' || exactStrings(observed.Config.Entrypoint, ['node']))
+        && (kind !== 'agent' || exactStrings(observed.Config.Cmd, record.agentCommand))
+        && isolated && (kind === 'agent' || mounts.length === 1) && noCapabilities(observed.HostConfig.CapAdd);
     return Boolean(owned) && this.#removeContainer(found, name);
   }
 
@@ -350,11 +582,8 @@ export class DockerLauncher {
           continue;
         }
         if (volume) {
-          const owned = volume.Name === record.volumeName && volume.Driver === 'local'
-            && volume.Labels?.['gogo.v2.turn'] === record.slotNonce
-            && volume.Labels?.['gogo.v2.attempt'] === record.attemptId
-            && volume.Options?.type === 'tmpfs' && volume.Options.device === 'tmpfs'
-            && volume.Options.o === CREDENTIAL_VOLUME_OPTIONS;
+          const owned = volumeMismatches(volume, { name: record.volumeName, turn: record.slotNonce,
+            attempt: record.attemptId }).length === 0;
           await this.#daemon();
           const removed = owned && await this.docker(['volume', 'rm', record.volumeName], { timeout: DOCKER_START_MS });
           await this.#daemon();
@@ -420,41 +649,29 @@ export class DockerLauncher {
     const binds = ['--mount', `type=bind,src=${tree},dst=/repo,readonly`];
     const verify = async () => {
       await this.#daemon(signal);
-      const [image, proxyImage, proxy] = await Promise.all([this.#image(this.config.image), this.#image(this.config.egressImage),
+      const [agentImage, proxyImage, proxy] = await Promise.all([this.#image(this.config.image), this.#image(this.config.egressImage),
         this.#inspect(sidecar)]);
-      if (proxy.Image !== proxyImage || !proxy.State.Running || proxy.Config.Labels?.['gogo.v2.egress'] !== provider
-          || proxy.Config.Cmd?.join(' ') !== 'proxy ' + provider || proxy.Mounts.length !== 1
-          || !proxy.Mounts.some(mount => mount.Type === 'volume' && mount.Destination === '/run/egress'
-            && mount.Name === sidecar && mount.RW)) {
-        throw failed('unverified_provider_egress', undefined, 'egress');
+      if (!agentImage.Config.Entrypoint || !proxyImage.Config.Entrypoint) {
+        throw failed('unverified_image_entrypoint', undefined, 'identity_unverified');
       }
+      const proxyMismatches = containerMismatches(proxy, { image: proxyImage.Id, name: sidecar,
+        labels: { 'gogo.v2.egress': provider }, entrypoint: proxyImage.Config.Entrypoint, command: ['proxy', provider],
+        running: true, memory: AGENT_MEMORY_BYTES,
+        mounts: [{ type: 'volume', name: sidecar, destination: '/run/egress', rw: true }] });
+      if (proxyMismatches.length) throw failed(mismatchMessage('unverified_provider_egress', proxyMismatches), undefined, 'egress');
       successful(await this.docker(['exec', proxy.Id, 'node', '--experimental-strip-types', entry, 'probe'],
         signal ? { signal } : undefined));
-      await this.#probeBinds(image, binds, signal);
-      return image;
+      await this.#probeBinds(agentImage.Id, binds, signal);
+      return { image: agentImage.Id, entrypoint: agentImage.Config.Entrypoint };
     };
-    const image = await verify().catch(async error => {
+    const verified = await verify().catch(async error => {
       await login.handle.close().catch(() => {});
       throw error;
     });
+    const { image, entrypoint: agentEntrypoint } = verified;
     const scratch = `rw,nosuid,nodev,noexec,uid=${AGENT_UID},gid=${AGENT_UID},mode=0700,size=256m`;
     const temp = 'rw,nosuid,nodev,noexec,size=16m';
     const command = [provider, ...cliArgs(role)];
-    const agentMountsVerified = (observed: InspectedContainer) => {
-      const required = observed.Mounts.some(mount => mount.Type === 'volume' && mount.Name === volumeName
-        && mount.Destination === CREDENTIAL_DIRECTORY && !mount.RW)
-        && observed.Mounts.some(mount => mount.Type === 'volume' && mount.Name === sidecar
-          && mount.Destination === '/run/egress' && !mount.RW)
-        && observed.Mounts.some(mount => mount.Type === 'bind' && mount.Source === tree
-          && mount.Destination === '/repo' && !mount.RW);
-      const allowed = observed.Mounts.every(mount => mount.Destination === '/repo' || mount.Destination === '/run/egress'
-        || mount.Destination === CREDENTIAL_DIRECTORY
-        || (mount.Type === 'tmpfs' && mount.RW && (mount.Destination === '/scratch' || mount.Destination === '/tmp')));
-      const destinations = new Set(observed.Mounts.map(mount => mount.Destination));
-      const tmpfs = observed.HostConfig.Tmpfs;
-      return required && allowed && destinations.size === observed.Mounts.length && tmpfs?.['/scratch'] === scratch
-        && tmpfs['/tmp'] === temp && Object.keys(tmpfs).length === 2;
-    };
     const argv = ['create', '--interactive', '--name', name, '--label', `gogo.v2.turn=${turn.nonce}`,
       ...controls, '--memory=512m', '--network=none', '--user', `${AGENT_UID}:${AGENT_UID}`, '--workdir=/repo',
       '--tmpfs', `/scratch:${scratch}`, '--tmpfs', `/tmp:${temp}`,
@@ -473,6 +690,17 @@ export class DockerLauncher {
     const volumeName = `v2-login-${turn.nonce}`;
     const holderName = `v2-login-holder-${turn.nonce}`;
     const helperName = `v2-login-helper-${turn.nonce}`;
+    const agentInspectionMismatches = (observed: InspectedContainer, attemptId: string, running?: boolean, id?: string) =>
+      containerMismatches(observed, { ...(id ? { id } : {}), image, name,
+        labels: { 'gogo.v2.turn': turn.nonce, 'gogo.v2.attempt': attemptId }, user: `${AGENT_UID}:${AGENT_UID}`,
+        entrypoint: agentEntrypoint, command, ...(running === undefined ? {} : { running }), networkMode: 'none',
+        memory: AGENT_MEMORY_BYTES, mounts: [
+          { type: 'bind', source: tree, destination: '/repo', rw: false },
+          { type: 'volume', name: sidecar, destination: '/run/egress', rw: false },
+          { type: 'volume', name: volumeName, destination: CREDENTIAL_DIRECTORY, rw: false },
+          { type: 'tmpfs', destination: '/scratch', rw: true },
+          { type: 'tmpfs', destination: '/tmp', rw: true },
+        ], tmpfs: { '/scratch': scratch, '/tmp': temp } });
     const update = (change: Partial<CredentialInventoryRecord>) => {
       if (!delivery) throw new Error('credential_inventory_missing');
       delivery = this.inventory.write({ ...delivery, ...change, revision: delivery.revision + 1, updatedAt: new Date().toISOString() });
@@ -497,11 +725,10 @@ export class DockerLauncher {
         '--opt', `o=${CREDENTIAL_VOLUME_OPTIONS}`, ...labels, volumeName], { signal, timeout: DOCKER_CREATE_MS });
       if (successful(created) !== volumeName) throw failed('credential_volume_create_failed', created);
       const volume = await this.#volume(volumeName);
-      if (!volume || volume.Name !== volumeName || volume.Driver !== 'local'
-          || volume.Labels?.['gogo.v2.turn'] !== turn.nonce || volume.Labels?.['gogo.v2.attempt'] !== token.attemptId
-          || volume.Options?.type !== 'tmpfs' || volume.Options.device !== 'tmpfs' || volume.Options.o !== CREDENTIAL_VOLUME_OPTIONS) {
-        throw failed('credential_volume_unverified', undefined, 'identity_unverified');
-      }
+      if (!volume) throw failed('credential_volume_unverified:inspect_mismatch:Volume observed=missing expected=present',
+        undefined, 'identity_unverified');
+      const volumeChecks = volumeMismatches(volume, { name: volumeName, turn: turn.nonce, attempt: token.attemptId });
+      if (volumeChecks.length) throw failed(mismatchMessage('credential_volume_unverified', volumeChecks), undefined, 'identity_unverified');
       update({ phase: 'volume_created' });
       const runtime = ['node', '--disable-warning=ExperimentalWarning', '--experimental-strip-types', entry];
       update({ phase: 'holder_create_dispatched', dispatched: { ...delivery.dispatched, holder: true } });
@@ -511,17 +738,11 @@ export class DockerLauncher {
         '--entrypoint', 'node', image, ...runtime.slice(1), 'credential-hold'], { signal, timeout: DOCKER_START_MS });
       const holderId = containerId.parse(successful(holderResult));
       const holder = await this.#inspect(holderId);
-      if (holder.Image !== image || holder.Name !== '/' + holderName || !holder.State.Running
-          || holder.Config.Labels?.['gogo.v2.turn'] !== turn.nonce || holder.Config.Labels?.['gogo.v2.attempt'] !== token.attemptId
-          || holder.Config.User !== `${AGENT_UID}:${AGENT_UID}`
-          || JSON.stringify(holder.Config.Cmd) !== JSON.stringify([...runtime.slice(1), 'credential-hold'])
-          || holder.Mounts.length !== 1 || !holder.Mounts.some(mount => mount.Type === 'volume'
-            && mount.Name === volumeName && mount.Destination === CREDENTIAL_DIRECTORY && !mount.RW)
-          || !holder.HostConfig.ReadonlyRootfs || holder.HostConfig.NetworkMode !== 'none'
-          || JSON.stringify(holder.HostConfig.CapDrop) !== JSON.stringify(['ALL']) || holder.HostConfig.CapAdd?.length
-          || !holder.HostConfig.SecurityOpt?.includes('no-new-privileges:true')) {
-        throw failed('credential_holder_unverified', undefined, 'identity_unverified');
-      }
+      const holderChecks = containerMismatches(holder, { id: holderId, image, name: holderName,
+        labels: { 'gogo.v2.turn': turn.nonce, 'gogo.v2.attempt': token.attemptId }, user: `${AGENT_UID}:${AGENT_UID}`,
+        entrypoint: ['node'], command: [...runtime.slice(1), 'credential-hold'], running: true, networkMode: 'none', memory: 0,
+        mounts: [{ type: 'volume', name: volumeName, destination: CREDENTIAL_DIRECTORY, rw: false }] });
+      if (holderChecks.length) throw failed(mismatchMessage('credential_holder_unverified', holderChecks), undefined, 'identity_unverified');
       update({ holderId, phase: 'holder_started' });
       update({ phase: 'helper_create_dispatched', dispatched: { ...delivery.dispatched, helper: true } });
       await this.#daemon(signal);
@@ -533,17 +754,11 @@ export class DockerLauncher {
       const helperId = containerId.parse(successful(helperCreate));
       update({ helperId, phase: 'helper_created' });
       const helper = await this.#inspect(helperId);
-      const helperChecks = [helper.Image === image, !helper.State.Running,
-        helper.Config.Labels?.['gogo.v2.turn'] === turn.nonce, helper.Config.Labels?.['gogo.v2.attempt'] === token.attemptId,
-        helper.Config.User === '0:0',
-        JSON.stringify(helper.Config.Cmd) === JSON.stringify([...runtime.slice(1), 'credential-write', login.name]),
-        helper.Mounts.length === 1, helper.Mounts.some(mount => mount.Type === 'volume'
-          && mount.Name === volumeName && mount.Destination === CREDENTIAL_DIRECTORY && mount.RW),
-        helper.HostConfig.ReadonlyRootfs, helper.HostConfig.NetworkMode === 'none',
-        JSON.stringify(helper.HostConfig.CapDrop) === JSON.stringify(['ALL']),
-        JSON.stringify(helper.HostConfig.CapAdd) === JSON.stringify(['CHOWN']),
-        helper.HostConfig.SecurityOpt?.includes('no-new-privileges:true')];
-      if (helperChecks.some(check => !check)) throw failed('credential_helper_unverified', undefined, 'identity_unverified');
+      const helperChecks = containerMismatches(helper, { id: helperId, image, name: helperName,
+        labels: { 'gogo.v2.turn': turn.nonce, 'gogo.v2.attempt': token.attemptId }, user: '0:0', entrypoint: ['node'],
+        command: [...runtime.slice(1), 'credential-write', login.name], running: false, networkMode: 'none', capAdd: ['CHOWN'], memory: 0,
+        mounts: [{ type: 'volume', name: volumeName, destination: CREDENTIAL_DIRECTORY, rw: true }] });
+      if (helperChecks.length) throw failed(mismatchMessage('credential_helper_unverified', helperChecks), undefined, 'identity_unverified');
       const sourceBefore = await login.handle.stat();
       if (sourceBefore.dev !== login.auth.dev || sourceBefore.ino !== login.auth.ino || sourceBefore.size !== login.auth.size) {
         throw failed('provider_login_changed', undefined, 'auth');
@@ -562,7 +777,10 @@ export class DockerLauncher {
       }
       const completedHelper = await this.#inspect(helperId);
       if (completedHelper.State.Running || completedHelper.State.ExitCode !== 0) {
-        throw failed('credential_helper_unverified', undefined, 'identity_unverified');
+        const completion: InspectMismatch[] = [];
+        addMismatch(completion, !completedHelper.State.Running, 'State.Running', String(completedHelper.State.Running), 'false');
+        addMismatch(completion, completedHelper.State.ExitCode === 0, 'State.ExitCode', String(completedHelper.State.ExitCode), '0');
+        throw failed(mismatchMessage('credential_helper_unverified', completion), undefined, 'identity_unverified');
       }
       update({ phase: 'credential_written' });
       if (!await this.#removeContainer(helperId, helperName)) throw failed('credential_helper_removal_unverified');
@@ -612,18 +830,10 @@ export class DockerLauncher {
           update({ agentId: identity, phase: 'agent_created' });
           await this.#daemon(signal);
           let observed = await this.#inspect(identity);
-          if (!observed || observed.Name !== '/' + name || observed.Image !== image
-              || observed.Config.Labels?.['gogo.v2.turn'] !== turn.nonce
-              || observed.Config.Labels?.['gogo.v2.attempt'] !== token.attemptId
-              || JSON.stringify(observed.Config.Cmd) !== JSON.stringify(command)
-              || observed.Config.User !== `${AGENT_UID}:${AGENT_UID}`
-              || !agentMountsVerified(observed)
-              || !observed.HostConfig.ReadonlyRootfs || observed.HostConfig.NetworkMode !== 'none'
-              || JSON.stringify(observed.HostConfig.CapDrop) !== JSON.stringify(['ALL']) || observed.HostConfig.CapAdd?.length
-              || !observed.HostConfig.SecurityOpt?.includes('no-new-privileges:true')
-              || observed.State.Running) {
+          const agentChecks = agentInspectionMismatches(observed, token.attemptId, false, identity);
+          if (agentChecks.length) {
             uncertain = true;
-            throw failed('unverified_container_identity', result, 'identity_unverified');
+            throw failed(mismatchMessage('unverified_container_identity', agentChecks), result, 'identity_unverified');
           }
           identityVerified = true;
           update({ phase: 'agent_start_dispatched' });
@@ -666,16 +876,7 @@ export class DockerLauncher {
           const found = await this.#findContainer(name);
           if (!found) return quarantine();
           const observed = await this.#inspect(found).catch(() => null);
-          if (!observed || observed.Name !== '/' + name || observed.Image !== image
-              || observed.Config.Labels?.['gogo.v2.turn'] !== turn.nonce
-              || observed.Config.Labels?.['gogo.v2.attempt'] !== delivery.attemptId
-              || JSON.stringify(observed.Config.Cmd) !== JSON.stringify(command)
-              || observed.Config.User !== `${AGENT_UID}:${AGENT_UID}`
-              || !agentMountsVerified(observed)
-              || !observed.HostConfig.ReadonlyRootfs || observed.HostConfig.NetworkMode !== 'none'
-              || JSON.stringify(observed.HostConfig.CapDrop) !== JSON.stringify(['ALL'])
-              || observed.HostConfig.CapAdd?.length
-              || !observed.HostConfig.SecurityOpt?.includes('no-new-privileges:true')) return quarantine();
+          if (!observed || agentInspectionMismatches(observed, delivery.attemptId, undefined, found).length) return quarantine();
           identity = observed.Id;
           update({ agentId: identity, phase: 'agent_started' });
         }
@@ -697,11 +898,8 @@ export class DockerLauncher {
         }
         const currentVolume = await this.#volume(volumeName);
         if (currentVolume && !delivery.dispatched.volume) return quarantine();
-        if (currentVolume && (currentVolume.Driver !== 'local'
-            || currentVolume.Labels?.['gogo.v2.turn'] !== turn.nonce
-            || currentVolume.Labels?.['gogo.v2.attempt'] !== delivery.attemptId
-            || currentVolume.Options?.type !== 'tmpfs' || currentVolume.Options.device !== 'tmpfs'
-            || currentVolume.Options.o !== CREDENTIAL_VOLUME_OPTIONS)) return quarantine();
+        if (currentVolume && volumeMismatches(currentVolume, { name: volumeName, turn: turn.nonce,
+          attempt: delivery.attemptId }).length) return quarantine();
         if (currentVolume) {
           await this.#daemon();
           const removed = await this.docker(['volume', 'rm', volumeName], { timeout: DOCKER_START_MS });

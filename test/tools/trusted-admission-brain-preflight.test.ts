@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, resolve } from 'node:path';
+import { dirname, relative, resolve, sep } from 'node:path';
 import { after, test, type TestContext } from 'node:test';
 import {
   authorizationReceiptSchema, authorizeBrain, harnessAt, preflightReceipt,
@@ -125,25 +125,38 @@ const preload = new URL('../fixtures/trusted-admission/brain-preflight-cli.ts', 
 // gitFixture of trusted-admission-workflow.test.ts). The fixture commits the tracked protected harness files.
 const fixtureRoot = mkdtempSync(resolve(tmpdir(), 'admission-git-fixture-'));
 after(() => rmSync(fixtureRoot, { recursive: true, force: true }));
-const fixtureRepo = resolve(fixtureRoot, 'repo');
-function harnessFixture() {
-  const env = { ...process.env, GIT_AUTHOR_DATE: '2026-11-22T00:00:00Z', GIT_COMMITTER_DATE: '2026-11-22T00:00:00Z' };
-  const git = (...args: string[]) => execFileSync('git', args, { cwd: fixtureRepo, env, encoding: 'utf8' }).trim();
-  mkdirSync(fixtureRepo);
+const fixtureEnv = { ...process.env, GIT_AUTHOR_DATE: '2026-11-22T00:00:00Z', GIT_COMMITTER_DATE: '2026-11-22T00:00:00Z' };
+/** Commits `files` (path -> bytes, mode) in a new repository under the fixture root and returns its path and HEAD. */
+function commitFixture(name: string, files: Map<string, { bytes: Buffer; mode: number }>) {
+  const repo = resolve(fixtureRoot, name);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env: fixtureEnv, encoding: 'utf8' }).trim();
+  mkdirSync(repo);
   git('init', '--quiet', '--initial-branch=develop');
   git('config', 'user.name', 'Admission fixture');
   git('config', 'user.email', 'fixture@example.invalid');
-  const tracked = execFileSync('git', ['ls-files', '-z', '--', 'test/brain-real', 'deploy/cognee'], { cwd: root, encoding: 'utf8' });
-  for (const path of tracked.split('\0').filter(Boolean)) {
-    mkdirSync(dirname(resolve(fixtureRepo, path)), { recursive: true });
-    copyFileSync(resolve(root, path), resolve(fixtureRepo, path));
-    chmodSync(resolve(fixtureRepo, path), statSync(resolve(root, path)).mode & 0o777);
+  for (const [path, { bytes, mode }] of files) {
+    mkdirSync(dirname(resolve(repo, path)), { recursive: true });
+    writeFileSync(resolve(repo, path), bytes, { mode });
+    chmodSync(resolve(repo, path), mode);
   }
   git('add', '--all');
   git('commit', '--quiet', '-m', 'protected harness');
-  return git('rev-parse', 'HEAD');
+  return { repo, head: git('rev-parse', 'HEAD') };
 }
-const revision = harnessFixture();
+// Protected harness files read from the filesystem (no Git call on the checkout, which the guest keeps root-owned).
+function harnessFiles() {
+  const files = new Map<string, { bytes: Buffer; mode: number }>();
+  for (const top of ['test/brain-real', 'deploy/cognee']) {
+    for (const entry of readdirSync(resolve(root, top), { recursive: true, withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const absolute = resolve(entry.parentPath, entry.name);
+      files.set(relative(root, absolute).split(sep).join('/'), { bytes: readFileSync(absolute), mode: statSync(absolute).mode & 0o777 });
+    }
+  }
+  return files;
+}
+const { repo: fixtureRepo, head: fixtureHead } = commitFixture('repo', harnessFiles());
+const revision = fixtureHead;
 const gitDirectory = resolve(fixtureRepo, '.git');
 const tipEvaluation: Evaluation = { ...evaluation, candidateSha: revision, baseSha: revision,
   mergeBaseSha: revision, policySha: revision, proposedDigest: evaluation.policyDigest, policyChanged: false };
@@ -261,8 +274,15 @@ void test('F-03 develop no-PR approval binds candidate, fetched ref and control 
 });
 
 void test('R03-SEC-01 committed harness identity binds both trees and exact matrix bytes', () => {
-  const observed = harnessAt(fixtureRepo, revision);
-  const expected = createHash('sha256').update(readFileSync(resolve(root, 'test/brain-real/matrix.test.ts'))).digest('hex');
+  // Known committed bytes, then a different working tree: the identity must come from the commit, never the checkout.
+  const committed = Buffer.from('// GOGO-82 committed matrix fixture\n');
+  const { repo, head } = commitFixture('r03', new Map([
+    ['test/brain-real/matrix.test.ts', { bytes: committed, mode: 0o644 }],
+    ['deploy/cognee/README.md', { bytes: Buffer.from('cognee fixture\n'), mode: 0o644 }],
+  ]));
+  writeFileSync(resolve(repo, 'test/brain-real/matrix.test.ts'), '// changed after the commit\n');
+  const observed = harnessAt(repo, head);
+  const expected = createHash('sha256').update(committed).digest('hex');
   assert.equal(observed.digest, expected);
   assert.match(observed.tree, /^[0-9a-f]{40}:[0-9a-f]{40}$/);
 });

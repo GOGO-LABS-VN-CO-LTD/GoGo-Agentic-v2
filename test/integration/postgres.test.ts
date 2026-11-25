@@ -317,13 +317,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
   timeout: 420_000,
 }, async t => {
   const container = await startPostgres();
-  const active = new Set<ConnectionPool>();
+  const active = new Map<ConnectionPool, { label: string; max: number }>();
   async function close(pool: ConnectionPool) {
     await pool.end();
     active.delete(pool);
   }
   t.after(async () => {
-    const results = await Promise.allSettled(Array.from(active, close));
+    const results = await Promise.allSettled(Array.from(active.keys(), close));
     await container.stop();
     const failures = results.filter(result => result.status === 'rejected');
     if (failures.length) {
@@ -350,9 +350,18 @@ void test('PostgreSQL + pgvector persistence and restore', {
     return url.toString();
   }
   function pool(db = 'test', user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer' | 'brain_broker' | 'brain_ingress' | 'brain_inventory_verifier', max = 1, applicationName?: string) {
-    const result = postgresPool(databaseUri(db, user, applicationName), max);
-    active.add(result);
-    return result;
+    const label = `${db}/${user ?? 'admin'}${applicationName ? `/${applicationName}` : ''}`;
+    try {
+      const result = postgresPool(databaseUri(db, user, applicationName), max);
+      active.set(result, { label, max });
+      return result;
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== 'invalid_pool_cap') throw error;
+      const reservations = [...active.values()];
+      const total = reservations.reduce((sum, pool) => sum + pool.max, 0);
+      const details = reservations.map(pool => `${pool.label}=${pool.max}`).join(', ');
+      throw new Error(`invalid_pool_cap: ${label} requested ${max}; tracked total ${total} + ${max} = ${total + max} (${details})`, { cause: error });
+    }
   }
   let host = pool('postgres');
   const admin = pool();
@@ -421,7 +430,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     }
   });
 
-  await t.test('CatalogForcedRLS and MissingContextPoolReuse', async () => {
+  await t.test('CatalogForcedRLS and MissingContextPoolReuse', async reuse => {
     await inspect(admin, async sql => {
       const result = await sql.query(`SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
         WHERE n.nspname='v2' AND relkind='r' AND relname <> 'recovery_gate'
@@ -429,6 +438,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       assert.deepEqual(result.rows, []);
     });
     const single = pool('test', 'app');
+    reuse.after(() => close(single));
     const one = fixtureBroker(single, journal);
     const pid = await one.run(contexts.personal, read, async sql => {
       assert.equal((await sql.query('SELECT * FROM v2.documents')).rowCount, 1);
@@ -448,7 +458,6 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const stale = await retiredContext('expired', false);
     assert.equal((await one.run(stale, read, sql => sql.query('SELECT * FROM v2.documents'))).rowCount, 0);
     await assert.rejects(one.run({ ...contexts.gogo }, read, async () => {}), /invalid_or_stale_scope/);
-    await close(single);
   });
 
   await t.test('Reasoning windows are visible only in the bound tenant', async t => {
@@ -1005,17 +1014,14 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const name = 'v2_d1_registry';
     const directory = join(temporary, 'd1-journal');
     await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
-    // The D1/D2 pools and main admin use all 16 reservations. Reopen the host after closing D1/D2.
-    await close(host);
-    await close(app);
-    await close(recoveryPool);
     const mutationLogin = await withConnection(runtimeAdmin, async sql => String((await sql.query('SELECT session_user AS login')).rows[0]?.login));
-    await close(runtimeAdmin);
-    const d1 = { admin: pool(name, undefined, 2), app: pool(name, 'app', 2), route: pool(name, 'route_writer', 2), credential: pool(name, 'credential_writer', 2),
-      recovery: pool(name, 'recovery'), brainBroker: pool(name, 'brain_broker', 2),
-      brainIngress: pool(name, 'brain_ingress', 2), brainClaim: pool(name, 'brain_ingress'),
-      inventoryVerifier: pool(name, 'brain_inventory_verifier', 2) };
+    // Keep main admin. The D1/D2 base reserves 14 more slots and uses the last slot by phase.
+    await Promise.all([host, app, recoveryPool, runtimeAdmin].map(close));
+    const mainPools = new Set(active.keys());
     try {
+      const d1 = { admin: pool(name), app: pool(name, 'app', 2), route: pool(name, 'route_writer', 2),
+        credential: pool(name, 'credential_writer', 2), recovery: pool(name, 'recovery'), brainBroker: pool(name, 'brain_broker', 2),
+        brainIngress: pool(name, 'brain_ingress', 2), inventoryVerifier: pool(name, 'brain_inventory_verifier', 2) };
       await mkdir(join(directory, 'ledger'), { recursive: true, mode: 0o700 });
       await mkdir(join(directory, 'witness'), { mode: 0o700 });
       const d1Journal = new FileDenialJournal(join(directory, 'ledger'), join(directory, 'witness', 'head.json'), randomBytes(32));
@@ -1032,21 +1038,27 @@ void test('PostgreSQL + pgvector persistence and restore', {
       if (brainBrokerUrl.hostname === 'localhost') brainBrokerUrl.hostname = '127.0.0.1';
       await brainProviderRegistryCases(suite, {
         admin: d1.admin, app: d1.app, mutationLogin, route: d1.route, credential: d1.credential, recovery: d1.recovery,
-        brainBroker: d1.brainBroker, brainBrokerUri: brainBrokerUrl.toString(), brainIngress: d1.brainIngress, brainClaim: d1.brainClaim, inventoryVerifier: d1.inventoryVerifier,
+        brainBroker: d1.brainBroker, brainBrokerUri: brainBrokerUrl.toString(), brainIngress: d1.brainIngress, inventoryVerifier: d1.inventoryVerifier,
+        openLockObserver(race) {
+          const observer = pool(name, undefined, 1, 'f01-lock-observer');
+          race.after(() => close(observer));
+          return observer;
+        },
+        openBrainClaim: () => pool(name, 'brain_ingress', 1, 'd2-claim'),
         broker: fixtureBroker(d1.app, d1Journal), journal: d1Journal,
         owner: await bound(contexts.gogo), companyOwner: await bound(contexts.company),
         wrongActor: await bound(contexts.admission), foreignActor: await bound(contexts.b),
         personalOwner: await bound(contexts.personal),
       });
     } finally {
-      await Promise.all(Object.values(d1).map(close));
-      await rm(directory, { recursive: true, force: true });
+      await Promise.all([...active.keys()].filter(pool => !mainPools.has(pool)).map(close));
       host = pool('postgres');
-      await inspect(host, sql => sql.query(`DROP DATABASE ${name} WITH (FORCE)`));
       app = pool('test', 'app', 2);
       recoveryPool = pool('test', 'recovery');
       runtimeAdmin = pool('test', 'runtime_admin', 2);
       broker = fixtureBroker(app, journal);
+      await inspect(host, sql => sql.query(`DROP DATABASE ${name} WITH (FORCE)`));
+      await rm(directory, { recursive: true, force: true });
     }
   });
 
@@ -5148,7 +5160,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   });
   // The restore case closes the copy's pool and drops that database. Run G2
   // against the original with enough connections for nested evidence readout.
-  await Promise.all([...active].map(close));
+  await Promise.all([...active.keys()].map(close));
   await g2DatabaseCases(t, pool(), fixtureBroker(pool('test', 'app', 4), journal), journal);
 
   await t.test('V2-010 G3 reserves calls and OpenRouter ceilings together before dispatch', async t => {

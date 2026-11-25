@@ -41,7 +41,8 @@ export type BrainProviderRegistryDb = {
   brainBroker: ConnectionPool;
   brainBrokerUri: string;
   brainIngress: ConnectionPool;
-  brainClaim: ConnectionPool;
+  openLockObserver(test: TestContext): ConnectionPool;
+  openBrainClaim(): ConnectionPool;
   inventoryVerifier: ConnectionPool;
   route: ConnectionPool;
   credential: ConnectionPool;
@@ -213,11 +214,11 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       transport.mock.restore();
     }
   }
-  async function waitForLock(queryFragment: string, blocker: number | null = null) {
+  async function waitForLock(queryFragment: string, blocker: number | null = null, observer = db.admin) {
     for (let attempt = 0; attempt < 200; attempt++) {
-      const waiting = await inspect(`SELECT 1 FROM pg_stat_activity
+      const waiting = await withConnection(observer, sql => sql.query(`SELECT 1 FROM pg_stat_activity
         WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%' || $1 || '%'
-          AND ($2::int IS NULL OR $2=ANY(pg_blocking_pids(pid)))`, [queryFragment, blocker]);
+          AND ($2::int IS NULL OR $2=ANY(pg_blocking_pids(pid)))`, [queryFragment, blocker]));
       if (waiting.rowCount) return;
       await new Promise(resolve => setTimeout(resolve, 10));
     }
@@ -1559,7 +1560,9 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       return { ...phase, consumed };
     };
 
-    await suite.test('F-01 consume and Control serialize on the worker roster row', async () => {
+    await suite.test('F-01 consume and Control serialize on the worker roster row', async race => {
+      // Observe another login's blocked query while the admin pool has its sole client checked out.
+      const observer = db.openLockObserver(race);
       const rebind = `UPDATE v2.brain_read_worker_logins SET environment_id=$1
         WHERE login_name='v2_app_fixture' /* f01-roster-rebind */`;
       try {
@@ -1572,7 +1575,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
             assert.equal((await holder.query(rebind, ['other-env'])).rowCount, 1);
             pending = consume('d2-worker-workload', stale.hash, stale.ticket);
             void pending.catch(() => undefined);
-            await waitForLock('consume_brain_read_ticket_v2', Number(rows[0]?.pid));
+            await waitForLock('consume_brain_read_ticket_v2', Number(rows[0]?.pid), observer);
             await holder.query('COMMIT');
             assert.equal((await pending).rowCount, 0, 'consume rechecks the tuple after Control commits');
           } finally {
@@ -1592,7 +1595,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
             assert.equal(result.rowCount, 1);
             pending = inspect(rebind, ['other-env']);
             void pending.catch(() => undefined);
-            await waitForLock('f01-roster-rebind', Number(rows[0]?.pid));
+            await waitForLock('f01-roster-rebind', Number(rows[0]?.pid), observer);
           }));
           assert.equal((await pending)?.rowCount, 1, 'Control can rebind after consume commits');
         } finally {
@@ -1808,6 +1811,8 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       });
     });
 
+    // The IPC subtest has released workerB. Reserve the same slot for ingress claims now.
+    const brainClaim = db.openBrainClaim();
     const payload = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
     const nativeJwt = (nativeId: string, expiresAt = Math.floor(Date.now() / 1_000) + 45) => [
       payload({ alg: 'HS256' }), payload({ sub: nativeId, aud: 'd2-fixture', exp: expiresAt }), 'fixture',
@@ -1833,7 +1838,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
         return Promise.resolve(nativeJwt(native));
       });
       const forward = createBrainIngress({
-        dispatchPool: db.brainIngress, claimPool: db.brainClaim, denials: db.journal,
+        dispatchPool: db.brainIngress, claimPool: brainClaim, denials: db.journal,
         inventoryDigest: inventory, endpoints: [endpointPin], authenticate: () => Promise.resolve('d2-worker-workload'),
         prepare: () => {
           sends++;
@@ -1872,7 +1877,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       const broker = brokerFor(db.brainBroker, () => Promise.resolve(nativeJwt(native)));
       const material = await broker(null, raw, phase.hash, suite.signal);
       const forward = createBrainIngress({
-        dispatchPool: db.brainIngress, claimPool: db.brainClaim, denials: db.journal, inventoryDigest: inventory,
+        dispatchPool: db.brainIngress, claimPool: brainClaim, denials: db.journal, inventoryDigest: inventory,
         endpoints: [endpointPin, { ...endpointPin, endpointId: 'other-endpoint', origin: otherOrigin }],
         authenticate: () => Promise.resolve('d2-worker-workload'),
         prepare: () => assert.fail('zero prepares and zero sends for mismatched pin or replay'),
@@ -1899,7 +1904,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
         let sends = 0;
         let passedDeadline: number | undefined;
         const forward = createBrainIngress({
-          dispatchPool: db.brainIngress, claimPool: db.brainClaim, denials: db.journal, inventoryDigest: inventory,
+          dispatchPool: db.brainIngress, claimPool: brainClaim, denials: db.journal, inventoryDigest: inventory,
           endpoints: [endpointPin], authenticate: () => Promise.resolve('d2-worker-workload'), now: () => now,
           prepare: () => Promise.resolve({ close() {}, async handoff(_bearer, _body, signal, deadline) {
             passedDeadline = deadline;
@@ -1946,7 +1951,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       };
       let sends = 0;
       const forward = createBrainIngress({
-        dispatchPool, claimPool: db.brainClaim, denials: db.journal, inventoryDigest: inventory,
+        dispatchPool, claimPool: brainClaim, denials: db.journal, inventoryDigest: inventory,
         endpoints: [endpointPin], authenticate: () => Promise.resolve('d2-worker-workload'),
         prepare: () => Promise.resolve({ close() {}, handoff: () => {
           sends++;
@@ -2002,7 +2007,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
         let sends = 0;
         const forward = (loseAck: boolean) => createBrainIngress({
           dispatchPool: loseAck && ack === 'dispatch' ? loseCommitAck(db.brainIngress) : db.brainIngress,
-          claimPool: loseAck && ack === 'claim' ? loseCommitAck(db.brainClaim) : db.brainClaim,
+          claimPool: loseAck && ack === 'claim' ? loseCommitAck(brainClaim) : brainClaim,
           denials: db.journal, inventoryDigest: inventory, endpoints: [endpointPin],
           authenticate: () => Promise.resolve('d2-worker-workload'),
           prepare: () => Promise.resolve({ close() {}, handoff: () => {
@@ -2029,7 +2034,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       await withConnection(db.brainIngress, dispatch => transaction(dispatch, async sql => {
         const xid = (await sql.query('SELECT pg_current_xact_id()::text AS xid')).rows[0]?.xid;
         const openClaim = (phase: typeof jwt, nonce: string, head: Awaited<ReturnType<typeof proof>>) =>
-          withConnection(db.brainClaim, client => client.query(claimSql,
+          withConnection(brainClaim, client => client.query(claimSql,
             [phase.handle, 'd2-worker-workload', { ...phase.binding, head }, nonce, xid]));
         const claimId = (await openClaim(claimed, restoreNonce, await proof())).rows[0]?.claim_id;
         assert.ok(typeof claimId === 'string');

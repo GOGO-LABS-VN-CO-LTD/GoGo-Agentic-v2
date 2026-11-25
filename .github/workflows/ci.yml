@@ -8,7 +8,9 @@ permissions:
   contents: read
 jobs:
   scope:
-    runs-on: ubuntu-latest
+    # Issue #132 (Owner 2026-11-25): PR YAML and tools/ci-shards.ts come from the candidate tree, so
+    # never the Mac mini (Owner 2026-11-22, below). Blacksmith: a fresh Ubuntu VM per job.
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 5
     outputs:
       v2: ${{ steps.classify.outputs.v2 }}
@@ -253,7 +255,8 @@ jobs:
     # Keep the established check context, including PRs scoped out of all shards.
     if: ${{ always() }}
     needs: [scope, integration-suite]
-    runs-on: ubuntu-latest
+    # Issue #132: on pull_request this YAML is the candidate's own, so no self-hosted runner.
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 2
     steps:
       - name: Verify integration result

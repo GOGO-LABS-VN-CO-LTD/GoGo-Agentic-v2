@@ -1,5 +1,5 @@
 name: Guest KVM probe
-# GOGO-82 PR 1: measures whether the GitHub-hosted ubuntu-24.04 runner (the executor's label) can boot
+# GOGO-82 PR 1: measures whether the executor's runner label (Blacksmith since #132) can boot
 # the admission guest with KVM. Dispatch only, develop only, no secrets, no checkout, no candidate code.
 on:
   workflow_dispatch:
@@ -11,7 +11,7 @@ concurrency:
 jobs:
   refuse:
     if: github.ref != 'refs/heads/develop'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 2
     steps:
       - name: Refuse non-develop ref
@@ -23,7 +23,7 @@ jobs:
           exit 1
   probe:
     if: github.ref == 'refs/heads/develop'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     # Worst case: setup + apt <= 5 min, download 2 x 300 s + retry delay <= 11 min, stock boot 420 s +
     # stop 6 s, preallocated boot 180 s + stop 6 s, summary + upload <= 1 min: about 27 of 30 min.
     timeout-minutes: 30

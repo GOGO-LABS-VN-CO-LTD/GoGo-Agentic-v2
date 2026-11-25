@@ -34,7 +34,9 @@ export const integrationShards = [
     script: 'test:temporal-workflow:it',
     title: 'Workflow behavior on the pinned Temporal server',
     minimum: 15,
-    runner: 'pool',
+    // CI #135 on the pool: "workflow owns the wait deadline" compares the host clock with the Temporal
+    // server inside the Colima VM, and VM clock drift made the timer look early. Stays on Linux.
+    runner: 'blacksmith',
   },
   {
     // R03 2b (F-04): Brain reauthorization through the reasoning Activity on the pinned server.

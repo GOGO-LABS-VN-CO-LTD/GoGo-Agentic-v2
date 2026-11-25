@@ -8,13 +8,14 @@ import { BrainIssuanceFailure } from '../../src/brain/issuance-outcome.ts';
 import { createBrainAuthority } from '../../src/brain/authority.ts';
 import { readBrainRegistrations } from '../../src/brain/registrations.ts';
 import { brainInvocationDigest, brainInvocationRow } from '../../src/brain/invocation.ts';
-import { issuanceHead } from '../../src/brain/issuance.ts';
+import { issuanceHead, issueBrainReadTicket, presentBrainReadTicket } from '../../src/brain/issuance.ts';
 import { workerExternalId } from '../../src/brain/executions.ts';
 import { policyRequestFields } from '../../src/contracts/policy.ts';
 import { invocationHash, invocationHex, invocationVector } from '../brain/invocation-fixture.ts';
 import { activateCognee } from '../../src/brain/adapters/cognee.ts';
 import { inventoryHex, inventoryHash, inventoryVector } from '../brain/inventory-vector.ts';
 import { functionGuard, provePgMutant, uniqueGuard } from './d2-pg-mutants.ts';
+import { brokerRpcCases } from './broker-ipc-fixture.ts';
 import { signedInventory } from './brain-inventory-fixture.ts';
 import type { InventoryChallenge, InventoryProof } from '../../src/persistence/brain-inventory-pin.ts';
 import { encodeBrainInventory } from '../../src/persistence/brain-inventory-verifier.ts';
@@ -38,6 +39,7 @@ export type BrainProviderRegistryDb = {
   app: ConnectionPool;
   mutationLogin: string;
   brainBroker: ConnectionPool;
+  brainBrokerUri: string;
   brainIngress: ConnectionPool;
   brainClaim: ConnectionPool;
   inventoryVerifier: ConnectionPool;
@@ -1659,6 +1661,64 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       correlationId: phase.binding.correlation_id, invocationDigest: phase.hash,
       body: { datasetIds: [route3.datasetId], searchType: 'CHUNKS', queryText: 'synthetic query', topK: 1 },
     });
+    await suite.test('D2b-1 process, mTLS Unix socket, PostgreSQL and native HTTPS', { timeout: 90_000 }, async ipc => {
+      await inspect(`CREATE ROLE v2_d2b_other_fixture LOGIN NOINHERIT;
+        GRANT v2_app TO v2_d2b_other_fixture`);
+      await inspect("INSERT INTO v2.brain_read_worker_logins VALUES ('v2_d2b_other_fixture',$1,'other-workload')", [environmentId]);
+      const roster = (await inspect(`SELECT environment_id AS environment, login_name AS "workerLogin", workload_id AS "workloadId"
+        FROM v2.brain_read_worker_logins ORDER BY login_name`)).rows.map(row => ({
+        environment: String(row.environment), workerLogin: String(row.workerLogin), workloadId: String(row.workloadId),
+      }));
+      const ipcDeadline = new Date(Date.now() + 100_000);
+      const activityId = 'd2b-ipc-positive';
+      const committedInvocation = { ...invocation, activityId };
+      await brokerRpcCases(ipc, {
+        environment: environmentId, workerLogin: 'v2_app_fixture', roster,
+        subject: native, providerInstance: route3.providerInstance, endpointId: route3.endpointId, inventoryDigest: inventory,
+        head: await db.journal.head(), postgresUri: db.brainBrokerUri,
+        ticket: async (label, raw, expires) => (await acquire('d2b-ipc-' + label, { raw, expires: expires ?? ipcDeadline })).hash,
+        presentPositive: async (phase, client, signal) => {
+          const identity = { ...temporal, activityId };
+          const ipcWorker = await principals.resolve(canonicalDigest(identity), gogo);
+          const receipt = receiptFor('d2b-ipc-positive', committedInvocation, ref);
+          const ticket = await engine.run(ipcWorker, reasonRead, async sql => {
+            await writeReceipt(sql, receipt, ref, committedInvocation);
+            const facts = await readBrainRegistrations(sql, ipcWorker, organization, brainId, signal);
+            assert.ok(facts.registry);
+            return issueBrainReadTicket(sql, receipt.decisionId, committedInvocation, {
+              queryDigest: sha256('synthetic query'), mode: 'CHUNKS', topK: 1, deadline: ipcDeadline.getTime(),
+            }, facts.registry, inventory, signal);
+          });
+          return presentBrainReadTicket(ticket, subject.principalId, signal, (raw, hash) => {
+            phase.raw.set(raw);
+            phase.hash = hash;
+            return client(raw, hash, signal);
+          });
+        },
+        claimTwice: async (phase, material) => {
+          const binding = { ...requestBinding, head: await proof(), request_id: uuid(), invocation_digest: phase.hash,
+            correlation_id: receiptFor(activityId, committedInvocation, ref).correlationId,
+            jwt_fingerprint: sha256(material.jwt), deadline: ipcDeadline.toISOString() };
+          await withConnection(db.brainIngress, client => transaction(client, async sql => {
+            const xid = (await sql.query('SELECT pg_current_xact_id()::text AS xid')).rows[0]?.xid;
+            const once = await claim(xid, binding, sha256(randomBytes(32)), sha256(material.handle));
+            assert.equal(once.rowCount, 1);
+          }));
+          await withConnection(db.brainIngress, client => transaction(client, async sql => {
+            const xid = (await sql.query('SELECT pg_current_xact_id()::text AS xid')).rows[0]?.xid;
+            const replay = await claim(xid, { ...binding, request_id: uuid() }, sha256(randomBytes(32)), sha256(material.handle));
+            assert.equal(replay.rowCount, 0, 'fresh dispatch transaction and nonce cannot reclaim handle');
+          }));
+        },
+        issueCounts: async phase => {
+          const { rows } = await inspect(`SELECT count(c.consume_id)::int AS consumed, count(j.issuance_id)::int AS issued
+            FROM v2.brain_read_tickets t JOIN v2.brain_ticket_consumptions c USING (ticket_id)
+            LEFT JOIN v2.brain_jwt_issuances j USING (consume_id) WHERE t.ticket_digest=$1`, [sha256(phase.raw)]);
+          return { consumed: Number(rows[0]?.consumed), issued: Number(rows[0]?.issued) };
+        },
+      });
+    });
+
     const payload = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
     const nativeJwt = (nativeId: string, expiresAt = Math.floor(Date.now() / 1_000) + 45) => [
       payload({ alg: 'HS256' }), payload({ sub: nativeId, aud: 'd2-fixture', exp: expiresAt }), 'fixture',

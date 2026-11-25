@@ -109,3 +109,37 @@ void test('F-08 broker filters denial, expiry and outage without reopening a con
   await assert.rejects(failed(null, handle, digest, signal), { message: 'brain_read_unavailable' });
   assert.equal(logins, 1);
 });
+
+void test('broker withholds all material until the issuance COMMIT ACK', async () => {
+  const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const jwt = [encode({ alg: 'HS256' }), encode({ sub: subject, aud: 'fixture',
+    exp: Math.floor(Date.now() / 1000) + 30 }), 'signature'].join('.');
+  let consume = 0;
+  let issue = 0;
+  let commits = 0;
+  let calls = 0;
+  const broker = createBrainCredentialBroker({
+    denials, inventoryDigest: digest, authenticate: workload,
+    pool: pool(sql => {
+      if (sql.includes('consume_brain_read_ticket')) {
+        if (++consume > 1) return result();
+        return result({ consume_id: claim, credential_ref: 'fixture-ref', cognee_user_id: subject, dataset_id: dataset,
+          provider_instance: 'provider', endpoint_id: 'endpoint-a', deadline: new Date(Date.now() + 10_000) });
+      }
+      if (sql.includes('commit_brain_jwt_issue')) {
+        issue++;
+        return result({ issuance_id: claim });
+      }
+      if (sql === 'COMMIT' && ++commits === 2) return Promise.reject(new Error('fixture_commit_ack_lost'));
+      return result();
+    }),
+    endpoints: [{ providerInstance: 'provider', endpointId: 'endpoint-a', audience: 'fixture',
+      login: () => { calls++; return Promise.resolve(jwt); },
+      self: () => Promise.resolve({ id: subject, is_active: true, is_superuser: false }) }],
+  });
+  const signal = AbortSignal.timeout(1_000);
+  for (const message of ['brain_read_unavailable', 'brain_read_denied']) {
+    await assert.rejects(broker(null, handle, digest, signal), { message });
+  }
+  assert.deepEqual([consume, issue, commits, calls], [2, 1, 2, 1]);
+});

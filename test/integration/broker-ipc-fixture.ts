@@ -1,0 +1,397 @@
+import assert from 'node:assert/strict';
+import { execFileSync, fork } from 'node:child_process';
+import { createHmac, randomBytes, X509Certificate } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer as httpsServer } from 'node:https';
+import { join } from 'node:path';
+import { connect, createServer as tlsServer } from 'node:tls';
+import type { TestContext } from 'node:test';
+import { untilAborted } from '../../src/persistence/postgres.ts';
+import { createBrainBrokerClient } from '../../src/brain/broker-ipc-client.ts';
+import { frame, frameBody } from '../../src/brain/broker-ipc-wire.ts';
+import type { BrokerFixtureConfig } from './broker-ipc-child.ts';
+
+const brokerUri = 'urn:gogo:broker';
+const workerUri = 'urn:gogo:worker';
+const wrongEnvironmentUri = 'urn:gogo:other-environment';
+const wrongWorkloadUri = 'urn:gogo:other-workload';
+const wrongSan = 'urn:gogo:unprovisioned';
+
+export function brokerFixtureCertificates(directory: string) {
+  const openssl = (...args: string[]) => execFileSync('openssl', args, { cwd: directory, stdio: 'ignore' });
+  const createCA = (name: string) => {
+    openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '1',
+      '-subj', '/CN=' + name, '-addext', 'basicConstraints=critical,CA:TRUE',
+      '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-keyout', name + '.key', '-out', name + '.crt');
+    const ca = readFileSync(join(directory, name + '.crt'));
+    return { ca, caFingerprint: new X509Certificate(ca).fingerprint256.replaceAll(':', '').toLowerCase() };
+  };
+  function issue(name: string, san: string, use: string, issuer = 'ca') {
+    openssl('req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
+      '-subj', '/CN=' + name, '-keyout', name + '.key', '-out', name + '.csr');
+    writeFileSync(join(directory, name + '.ext'), 'basicConstraints=critical,CA:FALSE\nsubjectAltName=' + san
+      + (use ? '\nextendedKeyUsage=' + use : '') + '\n', { mode: 0o600 });
+    openssl('x509', '-req', '-in', name + '.csr', '-CA', issuer + '.crt', '-CAkey', issuer + '.key',
+      '-CAcreateserial', '-days', '1', '-extfile', name + '.ext', '-out', name + '.crt');
+    return { cert: readFileSync(join(directory, name + '.crt')), key: readFileSync(join(directory, name + '.key')) };
+  }
+  const trust = createCA('ca');
+  const otherTrust = createCA('other-ca');
+  const worker = (name: string, uri: string, issuer?: string) => issue(name, 'URI:' + uri, 'clientAuth', issuer);
+  return {
+    trust, otherTrust, broker: issue('broker', 'URI:' + brokerUri, 'serverAuth'),
+    wrongBroker: issue('wrong-broker', 'URI:urn:gogo:ingress', 'serverAuth'),
+    noServerUsage: issue('no-server-usage', 'URI:' + brokerUri, ''),
+    wrongBrokerCa: issue('foreign-broker', 'URI:' + brokerUri, 'serverAuth', 'other-ca'),
+    upstream: issue('provider', 'IP:127.0.0.1', 'serverAuth'),
+    worker: worker('worker', workerUri), wrongCa: worker('foreign-worker', workerUri, 'other-ca'),
+    wrongSan: worker('unknown-worker', wrongSan), multiSan: worker('multiple', workerUri + ',URI:' + wrongSan),
+    noClientUsage: issue('no-client-usage', 'URI:' + workerUri, ''),
+    wrongEnvironment: worker('other-environment', wrongEnvironmentUri), wrongWorkload: worker('other-workload', wrongWorkloadUri),
+  };
+}
+
+type Mode = 'ok' | 'alg' | 'sub' | 'aud' | 'multi-aud' | 'expired' | 'long-lived' | 'admin' | 'inactive' | 'self-id'
+  | 'login-redirect' | 'self-redirect' | 'large' | 'stall';
+type Phase = { raw: Buffer; hash: string };
+type Fixture = {
+  environment: string;
+  workerLogin: string;
+  subject: string;
+  providerInstance: string;
+  endpointId: string;
+  inventoryDigest: string;
+  head: BrokerFixtureConfig['head'];
+  postgresUri: string;
+  roster: BrokerFixtureConfig['pin']['provisionedLogins'];
+  presentPositive(phase: Phase, client: ReturnType<typeof createBrainBrokerClient>, signal: AbortSignal):
+    Promise<{ jwt: string; handle: Buffer }>;
+  ticket(label: string, raw: Buffer, expires?: Date): Promise<string>;
+  claimTwice(phase: Phase, material: { jwt: string; handle: Buffer }): Promise<void>;
+  issueCounts(phase: Phase): Promise<{ consumed: number; issued: number }>;
+};
+
+export async function brokerRpcCases(t: TestContext, fixture: Fixture) {
+  // Keep the real UDS path below the sockaddr_un limit on Linux and macOS.
+  const dir = mkdtempSync('/tmp/v2-broker-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'rpc.sock');
+  const certs = brokerFixtureCertificates(dir);
+  const secretPath = join(dir, 'credential.json');
+  const username = 'fixture+broker@example.invalid';
+  const password = randomBytes(24).toString('base64url') + ' &+=';
+  writeFileSync(secretPath, JSON.stringify({ username, password }), { mode: 0o400 });
+  const signingKey = randomBytes(32);
+  t.after(() => signingKey.fill(0));
+  let requests: string[] = [];
+  let formsValid = true;
+  let bearerValid = true;
+  let mode: Mode = 'ok';
+  let token = '';
+  let receivedStall: (() => void) | undefined;
+  let closedStall: (() => void) | undefined;
+  const native = httpsServer(certs.upstream, (req, res) => {
+    const route = req.url;
+    if (req.method === 'POST' && route === '/api/v1/auth/login') {
+      requests.push('login');
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks);
+        try {
+          const form = new URLSearchParams(body.toString('utf8'));
+          formsValid &&= req.headers['content-type'] === 'application/x-www-form-urlencoded'
+            && [...form.keys()].join(',') === 'username,password'
+            && form.get('username') === username && form.get('password') === password;
+        } finally {
+          body.fill(0);
+          for (const chunk of chunks) chunk.fill(0);
+        }
+        if (mode === 'login-redirect') {
+          res.writeHead(302, { Location: '/redirect-target' }).end();
+          return;
+        }
+        if (mode === 'stall') {
+          res.on('close', () => closedStall?.());
+          receivedStall?.();
+          res.writeHead(200).write('{');
+          return;
+        }
+        if (mode === 'large') {
+          res.end(' '.repeat(32 * 1024 + 1));
+          return;
+        }
+        const encode = (item: unknown) => Buffer.from(JSON.stringify(item)).toString('base64url');
+        const seconds = Math.floor(Date.now() / 1000);
+        const input = encode({ alg: mode === 'alg' ? 'HS512' : 'HS256' }) + '.' + encode({
+          sub: mode === 'sub' ? '4d654d78-4265-4dc9-8d86-95ae02b271c0' : fixture.subject,
+          aud: mode === 'aud' ? 'other' : mode === 'multi-aud' ? ['d2b-fixture', 'other'] : ['d2b-fixture'],
+          exp: seconds + (mode === 'expired' ? -1 : mode === 'long-lived' ? 120 : 40),
+        });
+        token = input + '.' + createHmac('sha256', signingKey).update(input).digest('base64url');
+        res.end(JSON.stringify({ access_token: token }));
+      });
+    } else if (req.method === 'GET' && route === '/api/v1/users/me') {
+      requests.push('self');
+      bearerValid &&= req.headers.authorization === 'Bearer ' + token;
+      if (mode === 'self-redirect') {
+        res.writeHead(307, { Location: '/redirect-target' }).end();
+        return;
+      }
+      res.end(JSON.stringify({ id: mode === 'self-id' ? '4d654d78-4265-4dc9-8d86-95ae02b271c0' : fixture.subject,
+        is_active: mode !== 'inactive', is_superuser: mode === 'admin' }));
+    } else {
+      requests.push('unexpected');
+      res.writeHead(400).end();
+    }
+  });
+  native.listen(0, '127.0.0.1');
+  await once(native, 'listening');
+  t.after(async () => {
+    token = '';
+    native.closeAllConnections();
+    await new Promise<void>(resolve => native.close(() => resolve()));
+  });
+  const address = native.address();
+  assert.ok(address && typeof address !== 'string');
+  const login = { environment: fixture.environment, workerLogin: fixture.workerLogin, workloadId: 'd2-worker-workload' };
+  const otherWorkload = { ...login, workerLogin: 'v2_d2b_other_fixture', workloadId: 'other-workload' };
+  const pin: BrokerFixtureConfig['pin'] = {
+    ...certs.trust, ...certs.broker, path, environment: fixture.environment, provisionedLogins: fixture.roster,
+    workers: [
+      { ...login, uri: workerUri, caFingerprint: certs.trust.caFingerprint },
+      { ...login, uri: wrongEnvironmentUri, environment: 'other-env', caFingerprint: certs.trust.caFingerprint },
+      { ...otherWorkload, uri: wrongWorkloadUri, caFingerprint: certs.trust.caFingerprint },
+    ],
+  };
+  const endpoint: BrokerFixtureConfig['endpoint'] = {
+    ...certs.trust, origin: 'https://127.0.0.1:' + address.port, serverIdentity: '127.0.0.1',
+    providerInstance: fixture.providerInstance, endpointId: fixture.endpointId, audience: 'd2b-fixture',
+    imageDigest: '1'.repeat(64), servedOpenApi: { paths: { '/api/v1/users/me': { get: {} } } },
+    credentialMounts: new Map([['credref:d2-fixture', secretPath]]),
+  };
+  const signal = () => AbortSignal.timeout(8_000);
+  const issue = (certificate = certs.worker) => createBrainBrokerClient({ ...certs.trust, ...certificate, brokerUri, path });
+  let sqlCalls: string[] = [];
+  async function broker<T>(run: () => Promise<T>, overrides: Partial<BrokerFixtureConfig> = {}) {
+    const child = fork(new URL('./broker-ipc-child.ts', import.meta.url), [], {
+      serialization: 'advanced', execArgv: ['--import', 'tsx'], stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      env: { ...process.env, NODE_OPTIONS: '--use-env-proxy', NODE_TLS_REJECT_UNAUTHORIZED: '1',
+        HTTPS_PROXY: 'http://127.0.0.1:1', https_proxy: 'http://127.0.0.1:1', NO_PROXY: '', no_proxy: '' },
+    });
+    let outputBytes = 0;
+    for (const stream of [child.stdout, child.stderr]) stream?.on('data', (chunk: Buffer) => {
+      outputBytes += chunk.length;
+      chunk.fill(0);
+    });
+    child.on('message', message => {
+      if (message === 'consume' || message === 'issue') sqlCalls.push(message);
+    });
+    const exited = new Promise<number | null>(resolve => child.once('close', code => resolve(code)));
+    try {
+      const ready = once(child, 'message', { signal: signal() });
+      child.send({ pin, endpoint, inventoryDigest: fixture.inventoryDigest, head: fixture.head,
+        postgresUri: fixture.postgresUri, ...overrides } satisfies BrokerFixtureConfig);
+      assert.equal((await ready)[0] === 'ready', true, 'broker process must start');
+      assert.equal(statSync(path).mode & 0o777, 0o660);
+      return await run();
+    } finally {
+      if (child.connected) child.disconnect();
+      const code = await untilAborted(exited, signal()).catch((error: unknown) => { child.kill('SIGKILL'); throw error; });
+      assert.equal(outputBytes, 0, 'broker produced no stdout or stderr');
+      assert.equal(code, 0, 'broker process exit');
+    }
+  }
+  const ticket = async (label: string, expires?: Date): Promise<Phase> => {
+    const raw = randomBytes(32);
+    try {
+      return { raw, hash: await fixture.ticket(label, raw, expires) };
+    } catch (error) {
+      raw.fill(0);
+      throw error;
+    }
+  };
+  async function rejectIssue(label: string, client = issue()) {
+    const { raw, hash } = await ticket(label);
+    try {
+      await assert.rejects(client(raw, hash, signal()), { name: 'Error', message: /^brain_read_(denied|unavailable|timeout)$/ });
+    } finally {
+      raw.fill(0);
+    }
+  }
+
+  await t.test('authenticated broker issues once and replay yields zero new material', () => broker(async () => {
+    const phase = { raw: Buffer.alloc(32), hash: '' };
+    let handle: Buffer | undefined;
+    try {
+      const material = await fixture.presentPositive(phase, issue(), signal());
+      handle = material.handle;
+      assert.equal(material.jwt === token, true, 'exact native JWT');
+      assert.equal(material.handle.byteLength, 32);
+      assert.deepEqual(requests, ['login', 'self']);
+      assert.equal(formsValid && bearerValid, true);
+      assert.deepEqual(await fixture.issueCounts(phase), { consumed: 1, issued: 1 });
+      await fixture.claimTwice(phase, material);
+      await assert.rejects(issue()(phase.raw, phase.hash, signal()), { message: 'brain_read_denied' });
+      assert.deepEqual(requests, ['login', 'self']);
+    } finally {
+      phase.raw.fill(0);
+      handle?.fill(0);
+      token = '';
+    }
+  }));
+
+  await t.test('wrong CA, SAN, EKU, environment and workload yield zero login', () => broker(async () => {
+    requests = [];
+    sqlCalls = [];
+    for (const [label, certificate] of [
+      ['ca', certs.wrongCa], ['san', certs.wrongSan], ['multiple', certs.multiSan], ['client-eku', certs.noClientUsage],
+      ['environment', certs.wrongEnvironment],
+    ] as const) await rejectIssue(label, issue(certificate));
+    assert.deepEqual(sqlCalls, []);
+    await rejectIssue('workload', issue(certs.wrongWorkload));
+    assert.deepEqual(requests, []);
+  }));
+
+  await t.test('worker verifies broker CA, serverAuth and URI SAN before sending ticket bytes', async () => {
+    for (const identity of [certs.wrongBroker, certs.noServerUsage, certs.wrongBrokerCa]) {
+      let receivedBytes = 0;
+      const probe = tlsServer({ ...identity, ca: certs.trust.ca, requestCert: true, rejectUnauthorized: true,
+        minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3' }, peer => {
+        peer.on('error', () => peer.destroy());
+        peer.on('data', (chunk: Buffer) => { receivedBytes += chunk.length; chunk.fill(0); peer.destroy(); });
+      });
+      probe.listen(path);
+      await once(probe, 'listening');
+      try {
+        await rejectIssue('server-identity');
+      } finally {
+        await new Promise<void>(resolve => probe.close(() => resolve()));
+      }
+      assert.equal(receivedBytes, 0);
+    }
+  });
+
+  await t.test('framing rejects wrong version, extra fields, oversized and batched requests', () => broker(async () => {
+    requests = [];
+    sqlCalls = [];
+    const badVersion = frame(64);
+    badVersion[0] = 2;
+    const oversized = frame(64);
+    oversized.writeUInt32BE(0xffffffff, 1);
+    for (const invalid of [badVersion, frame(65), oversized, Buffer.concat([frame(64), frame(64)])]) {
+      const socket = connect({ ...certs.worker, ca: certs.trust.ca, path, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3',
+        checkServerIdentity: () => undefined });
+      socket.on('error', () => socket.destroy());
+      await once(socket, 'secureConnect', { signal: signal() });
+      const closed = new Promise<void>(resolve => socket.once('close', () => resolve()));
+      socket.write(invalid);
+      await untilAborted(closed, signal());
+    }
+    assert.deepEqual(sqlCalls, []);
+    assert.deepEqual(requests, []);
+  }));
+
+  await t.test('JWT and self verifier reject invalid identity, expiry and elevated or inactive users', () => broker(async () => {
+    sqlCalls = [];
+    for (const invalid of ['alg', 'aud', 'multi-aud', 'sub', 'expired', 'long-lived', 'admin', 'inactive', 'self-id'] as const) {
+      requests = [];
+      mode = invalid;
+      await rejectIssue(invalid);
+      assert.deepEqual(requests, ['admin', 'inactive', 'self-id'].includes(invalid) ? ['login', 'self'] : ['login']);
+    }
+    assert.equal(sqlCalls.includes('issue'), false);
+  }));
+
+  await t.test('native auth rejects redirects and oversized bodies', () => broker(async () => {
+    for (const invalid of ['login-redirect', 'self-redirect', 'large'] as const) {
+      requests = [];
+      mode = invalid;
+      await rejectIssue(invalid);
+      assert.deepEqual(requests, invalid === 'self-redirect' ? ['login', 'self'] : ['login']);
+    }
+  }));
+
+  await t.test('unavailable pins or secret mount yield zero login', async () => {
+    requests = [];
+    mode = 'ok';
+    for (const [label, unavailable] of [
+      ['audience', { ...endpoint, audience: null }], ['image', { ...endpoint, imageDigest: null }],
+      ['self-route', { ...endpoint, servedOpenApi: {} }], ['secret', { ...endpoint, credentialMounts: new Map() }],
+      ['native-ca', { ...endpoint, ...certs.otherTrust }],
+    ] as const) await broker(() => rejectIssue(label), { endpoint: unavailable });
+    native.setSecureContext(certs.wrongBroker);
+    try {
+      await broker(() => rejectIssue('native-server-identity'));
+    } finally {
+      native.setSecureContext(certs.upstream);
+    }
+    assert.deepEqual(requests, []);
+  });
+
+  await t.test('disconnect cancels in-flight native response before self and issuance', () => broker(async () => {
+    mode = 'stall';
+    requests = [];
+    sqlCalls = [];
+    const phase = await ticket('disconnect');
+    const socket = connect({ ...certs.worker, ca: certs.trust.ca, path, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3',
+      checkServerIdentity: () => undefined });
+    socket.on('error', () => socket.destroy());
+    const reached = new Promise<void>(resolve => { receivedStall = resolve; });
+    const closed = new Promise<void>(resolve => { closedStall = resolve; });
+    const request = frame(64);
+    try {
+      await once(socket, 'secureConnect', { signal: signal() });
+      const body = frameBody(request);
+      body.set(phase.raw);
+      body.write(phase.hash, 32, 32, 'hex');
+      socket.write(request);
+      await untilAborted(reached, signal());
+      socket.destroy();
+      await untilAborted(closed, signal());
+      assert.deepEqual(requests, ['login']);
+      assert.equal(sqlCalls.includes('issue'), false);
+    } finally {
+      socket.destroy();
+      phase.raw.fill(0);
+      request.fill(0);
+    }
+  }));
+
+  await t.test('native response body obeys the shorter HTTP and ticket deadlines', () => broker(async () => {
+    mode = 'stall';
+    for (const [label, budget] of [['http-timeout', undefined], ['ticket-timeout', 2_000]] as const) {
+      requests = [];
+      const phase = await ticket(label, budget ? new Date(Date.now() + budget) : undefined);
+      const closed = new Promise<void>(resolve => { closedStall = resolve; });
+      try {
+        await assert.rejects(issue()(phase.raw, phase.hash, signal()), { message: 'brain_read_timeout' });
+        await untilAborted(closed, signal());
+        assert.deepEqual(requests, ['login']);
+        assert.deepEqual(await fixture.issueCounts(phase), { consumed: 1, issued: 0 });
+      } finally {
+        phase.raw.fill(0);
+      }
+    }
+  }));
+
+  await t.test('lost consume or issuance COMMIT ACK returns zero material, replay cannot log in', async () => {
+    mode = 'ok';
+    for (const loseAck of [1, 2]) {
+      requests = [];
+      const phase = await ticket('ack-' + loseAck);
+      try {
+        await broker(async () => {
+          await assert.rejects(issue()(phase.raw, phase.hash, signal()), { message: 'brain_read_unavailable' });
+          await assert.rejects(issue()(phase.raw, phase.hash, signal()), { message: 'brain_read_denied' });
+        }, { loseAck });
+        assert.deepEqual(requests, loseAck === 1 ? [] : ['login', 'self']);
+        assert.deepEqual(await fixture.issueCounts(phase), { consumed: 1, issued: loseAck - 1 });
+      } finally {
+        phase.raw.fill(0);
+        token = '';
+      }
+    }
+  });
+}

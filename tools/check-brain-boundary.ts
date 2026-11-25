@@ -12,6 +12,14 @@ const applicationPackages = new Set([
   'node:path', 'node:sqlite', 'node:timers/promises', 'node:url',
 ]);
 const localSockets = new Set(['src/launcher/container-entry.ts', 'src/launcher/egress.ts']);
+const brokerNativeAuth = 'src/brain/broker-native-auth.ts';
+const brokerListener = 'src/brain/broker-ipc-server.ts';
+const brokerModules = new Map<string, ReadonlySet<string>>([
+  ['src/brain/broker-ipc-wire.ts', new Set(['node:tls'])],
+  ['src/brain/broker-ipc-client.ts', new Set(['node:tls'])],
+  [brokerListener, new Set(['node:tls', 'node:net'])],
+  [brokerNativeAuth, new Set(['node:https', 'node:net'])],
+]);
 const openRouterTransport = new Set(['src/reasoning/api-turn.ts']);
 const ambientObject = /^(?:globalThis|global|window|self|navigator)$/;
 const rawTransport = /^(?:fetch|XMLHttpRequest|WebSocket|EventSource|sendBeacon)$/;
@@ -209,10 +217,12 @@ function sqlViolation(value: string, adapter: boolean): string | undefined {
 
 function moduleAllowed(path: string, specifier: string, adapter: boolean, resolved?: string) {
   if (specifier.startsWith('.')) {
-    const allowed = (target: string) => target.startsWith('src/') && (adapter || !target.startsWith('src/brain/adapters/'));
+    const allowed = (target: string) => target.startsWith('src/')
+      && (adapter || !target.startsWith('src/brain/adapters/'))
+      && (!/^src\/brain\/broker-native-auth(?:\.[cm]?[jt]s)?$/.test(target) || path === brokerListener);
     return allowed(normalize(join(dirname(path), specifier))) && (resolved === undefined || allowed(resolved));
   }
-  return adapter || applicationPackages.has(specifier) || (specifier === 'node:net' && localSockets.has(path))
+  return adapter || brokerModules.get(path)?.has(specifier) || applicationPackages.has(specifier) || (specifier === 'node:net' && localSockets.has(path))
     || (specifier === 'node:module' && path === 'src/persistence/postgres.ts');
 }
 

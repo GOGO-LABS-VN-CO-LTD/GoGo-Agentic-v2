@@ -1028,9 +1028,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
       // Fresh, non-restored DB. D1 needs its ordinary gate before D2 mappings can be provisioned.
       await inspect(d1.admin, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton AND NOT restore_required'));
       const bound = (context: TenantContext) => issueFixtureContext(context, d1.admin, d1Journal);
+      const brainBrokerUrl = new URL(databaseUri(name, 'brain_broker'));
+      if (brainBrokerUrl.hostname === 'localhost') brainBrokerUrl.hostname = '127.0.0.1';
       await brainProviderRegistryCases(suite, {
         admin: d1.admin, app: d1.app, mutationLogin, route: d1.route, credential: d1.credential, recovery: d1.recovery,
-        brainBroker: d1.brainBroker, brainIngress: d1.brainIngress, brainClaim: d1.brainClaim, inventoryVerifier: d1.inventoryVerifier,
+        brainBroker: d1.brainBroker, brainBrokerUri: brainBrokerUrl.toString(), brainIngress: d1.brainIngress, brainClaim: d1.brainClaim, inventoryVerifier: d1.inventoryVerifier,
         broker: fixtureBroker(d1.app, d1Journal), journal: d1Journal,
         owner: await bound(contexts.gogo), companyOwner: await bound(contexts.company),
         wrongActor: await bound(contexts.admission), foreignActor: await bound(contexts.b),

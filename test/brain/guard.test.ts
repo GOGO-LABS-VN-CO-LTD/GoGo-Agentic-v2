@@ -157,3 +157,16 @@ void test('Brain boundary checks calls through destructured parameters', () => {
   const safe = "const run = ([{ query: exec }] = clients) => exec('SELECT id FROM v2.documents')";
   assert.deepEqual(brainBoundaryViolations(new Map([['src/application.ts', safe]])), []);
 });
+
+void test('native broker HTTPS is private to the listener boundary', () => {
+  const files = new Map([
+    ['src/brain/broker-native-auth.ts', "import { request } from 'node:https'; export { request };"],
+    ['src/brain/broker-ipc-server.ts', "import './broker-native-auth.js';"],
+    ['src/brain/broker-ipc-client.ts', "import './broker-native-auth.js';"],
+    ['src/reasoning/worker.ts', "import { request } from 'node:https';"],
+  ]);
+  assert.deepEqual(brainBoundaryViolations(files), [
+    'src/brain/broker-ipc-client.ts:1: provider SDK, MCP or unapproved module boundary',
+    'src/reasoning/worker.ts:1: provider SDK, MCP or unapproved module boundary',
+  ]);
+});

@@ -38,7 +38,8 @@ const brainRealRunner = { group: 'brain-real', labels: ['self-hosted', 'macOS', 
 const ciPoolJobs = ['scope', 'v2', 'integration-suite'] as const;
 const ciCandidateJobs = new Set<string>([...ciPoolJobs, 'integration-suite-linux']);
 const ciCandidateRef = '${{ github.event.pull_request.head.sha || github.sha }}';
-const ciProtectedRef = 'refs/heads/develop';
+const ciProtectedRef = "${{ (github.base_ref == 'develop' || github.base_ref == 'master') && github.event.pull_request.base.sha || " +
+  "(github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master') && github.sha || 'refs/heads/develop' }}";
 
 const expected: Record<string, Record<string, unknown>> = {
   'brain-real.yml': { preflight: blacksmith, 'brain-real': brainRealRunner },
@@ -385,7 +386,7 @@ void test('#132 ci.yml pool jobs check Docker before using it and the Linux job 
   assert.deepEqual(linux.permissions, pool.permissions);
   assert.deepEqual(linux.env, pool.env);
   assert.equal(linux['timeout-minutes'], pool['timeout-minutes']);
-  assert.deepEqual(jobs.integration?.needs, ['scope', 'integration-suite', 'integration-suite-linux']);
+  assert.deepEqual(jobs.integration?.needs, ['scope', 'receipts', 'integration-suite', 'integration-suite-linux']);
   assert.equal(jobs.integration?.if, '${{ always() }}');
 });
 
@@ -412,9 +413,13 @@ void test('#135 candidate jobs consume only the result of protected receipt look
     assert.equal(consumption?.run, 'printf \'reused=%s\\n\' "$REUSED" >> "$GITHUB_OUTPUT"');
     assert.doesNotMatch(JSON.stringify(job), /find-ci-receipt/);
   }
-  const mutant = structuredClone(lookup);
-  (checkoutSteps(mutant)[0]?.with as Record<string, unknown>).ref = ciCandidateRef;
-  assert.throws(() => assertProtectedCheckout(mutant), { code: 'ERR_ASSERTION' });
+  for (const job of [lookup, workflow.jobs.integration as Job]) {
+    for (const ref of [ciCandidateRef, 'refs/heads/develop']) {
+      const mutant = structuredClone(job);
+      (checkoutSteps(mutant)[0]?.with as Record<string, unknown>).ref = ref;
+      assert.throws(() => assertProtectedCheckout(mutant), { code: 'ERR_ASSERTION' });
+    }
+  }
 });
 
 void test('#135 Node and npm cache stay inside each runner job temp directory', t => {

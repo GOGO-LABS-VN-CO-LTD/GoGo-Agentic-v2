@@ -89,6 +89,8 @@ jobs:
         if: steps.classify.outputs.integration != 'false'
         run: node tools/ci-shards.ts
 
+  # On pull_request the PR supplies this workflow YAML, including receipt wiring.
+  # CI checks are candidate-controlled. Trusted admission uses pull_request_target from the protected base.
   receipts:
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.v2 != 'false' || needs.scope.outputs.integration != 'false') }}
@@ -102,7 +104,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: &protected_checkout_inputs
-          ref: refs/heads/develop
+          # Pin known base branches to the event revision. Other refs have no protected event SHA.
+          ref: >-
+            ${{ (github.base_ref == 'develop' || github.base_ref == 'master') && github.event.pull_request.base.sha ||
+            (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master') && github.sha ||
+            'refs/heads/develop' }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -559,7 +565,7 @@ jobs:
   integration:
     # Keep the established check context, including PRs scoped out of all shards.
     if: ${{ always() }}
-    needs: [scope, integration-suite, integration-suite-linux]
+    needs: [scope, receipts, integration-suite, integration-suite-linux]
     # The Actions API token stays on an ephemeral runner with the protected roster.
     runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 2
@@ -587,15 +593,30 @@ jobs:
         if: needs.integration-suite.result == 'success' && needs.integration-suite-linux.result == 'success'
         shell: bash
         env:
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          POOL_MATRIX: ${{ needs.scope.outputs.integration_matrix_pool }}
+          LINUX_MATRIX: ${{ needs.scope.outputs.integration_matrix_linux }}
+          REUSED: ${{ needs.receipts.outputs.reused || '{}' }}
           GH_TOKEN: ${{ github.token }}
         run: |
           node --input-type=module <<'NODE'
           import { integrationShards } from './tools/ci-shards.ts';
 
-          const { GITHUB_API_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GH_TOKEN } = process.env;
+          const { GITHUB_API_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GH_TOKEN, CANDIDATE_SHA } = process.env;
           const run = `${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}`;
+          if (!/^[a-f0-9]{40}$/.test(CANDIDATE_SHA)) throw new Error('Invalid candidate SHA');
+          const expected = new Map(integrationShards.map(({ name, gate }) => [name, gate]));
+          for (const matrix of [process.env.POOL_MATRIX, process.env.LINUX_MATRIX]) {
+            for (const { name, gate } of JSON.parse(matrix).include) {
+              if (!expected.has(name)) {
+                if (typeof gate !== 'string' || !gate.trim()) throw new Error(`Missing gate for shard: ${name}`);
+                expected.set(name, gate);
+              }
+            }
+          }
+          // This run's protected lookup binds each true entry to the shard and CANDIDATE_SHA.
+          const reused = JSON.parse(process.env.REUSED);
           const latest = new Map();
-          let scopeVerified = false;
           // A partial rerun retains successful jobs. Stop at the scope job that produced this matrix
           // so a full rerun can never fill a missing slot from an older matrix.
           for (let attempt = Number(GITHUB_RUN_ATTEMPT); attempt >= 1; attempt--) {
@@ -608,23 +629,26 @@ jobs:
             const { jobs, total_count } = await response.json();
             if (!Array.isArray(jobs) || jobs.length !== total_count) throw new Error('Incomplete integration jobs response');
             const seen = new Set();
-            for (const { name, status, conclusion } of jobs) {
-              if (name !== 'scope' && !name.startsWith('integration-')) continue;
+            for (const job of jobs) {
+              const { name } = job;
+              if (name !== 'scope' && !expected.has(name) && !name.startsWith('integration-')) continue;
               if (seen.has(name)) throw new Error(`Duplicate integration job: ${name}`);
               seen.add(name);
-              if (!latest.has(name)) latest.set(name, status === 'completed' && conclusion === 'success');
+              if (!latest.has(name)) latest.set(name, job);
             }
-            if (seen.has('scope')) {
-              scopeVerified = latest.get('scope');
-              latest.delete('scope');
-              break;
+            if (seen.has('scope')) break;
+          }
+          const passed = job => job?.status === 'completed' && job.conclusion === 'success';
+          if (!passed(latest.get('scope'))) throw new Error('Missing successful integration scope job');
+          latest.delete('scope');
+          for (const [name, job] of latest) {
+            if (!expected.has(name)) throw new Error(`Unexpected integration shard: ${name}`);
+            if (!passed(job)) throw new Error(`Integration shard did not pass: ${name}`);
+            const gate = `${expected.get(name)} (${CANDIDATE_SHA})`;
+            if (!job.steps?.some(step => step.name === gate && passed(step)) && reused[name] !== true) {
+              throw new Error(`Missing successful gate for ${name}: ${gate}`);
             }
+            expected.delete(name);
           }
-          if (!scopeVerified) throw new Error('Missing successful integration scope job');
-          const expected = new Set(integrationShards.map(({ name }) => name));
-          for (const [name, passed] of latest) {
-            if (!expected.delete(name)) throw new Error(`Unexpected integration shard: ${name}`);
-            if (!passed) throw new Error(`Integration shard did not pass: ${name}`);
-          }
-          if (expected.size) throw new Error(`Missing integration shards: ${[...expected].join(', ')}`);
+          if (expected.size) throw new Error(`Missing integration shards: ${[...expected.keys()].join(', ')}`);
           NODE

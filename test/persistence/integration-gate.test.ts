@@ -35,7 +35,7 @@ void test('CI builds its integration matrix from the shard registry', async t =>
     `integration_matrix_pool=${JSON.stringify({ include: pool })}\nintegration_matrix_linux=${JSON.stringify({ include: linux })}\n`);
 });
 
-type WorkflowStep = { name?: string; id?: string; uses?: string; if?: string; run?: string; 'continue-on-error'?: boolean };
+type WorkflowStep = { name?: string; id?: string; uses?: string; if?: string; env?: Record<string, string>; run?: string; 'continue-on-error'?: boolean };
 
 function jobSteps(workflow: string, job: string): WorkflowStep[] {
   const yaml = parse(workflow) as { jobs: Record<string, { steps: WorkflowStep[] }> };
@@ -290,18 +290,36 @@ void test('#135 integration rejects a missing named shard even when both runner 
     if (!jobs) throw new Error(url);
     return Response.json({ jobs, total_count: jobs.length });
   };`);
+  assert.deepEqual(roster.env, {
+    CANDIDATE_SHA: '${{ github.event.pull_request.head.sha || github.sha }}',
+    POOL_MATRIX: '${{ needs.scope.outputs.integration_matrix_pool }}',
+    LINUX_MATRIX: '${{ needs.scope.outputs.integration_matrix_linux }}',
+    REUSED: "${{ needs.receipts.outputs.reused || '{}' }}",
+    GH_TOKEN: '${{ github.token }}',
+  });
+  const sha = 'a'.repeat(40);
   const passed = (name: string) => ({ name, status: 'completed', conclusion: 'success' });
-  const scope = passed('scope');
-  const brain = passed('integration-temporal-brain');
-  const complete = integrationShards.map(({ name }) => passed(name));
-  const missing = complete.filter(({ name }) => name !== brain.name);
+  const scope = { ...passed('scope'), steps: [] };
+  const shardJob = ({ name, gate }: { name: string; gate: string }) => ({
+    ...passed(name), steps: [passed(`${gate} (${sha})`)],
+  });
+  const complete = integrationShards.map(shardJob);
+  const brain = complete.find(job => job.name === 'integration-temporal-brain') ?? assert.fail('missing Brain shard');
+  const missing = complete.filter(job => job !== brain);
   assert.equal(complete.length - missing.length, 1);
-  const run = (script: string, ...attempts: (typeof complete)[]) => {
+  const { pool, linux } = integrationMatrices();
+  const run = (script: string, attempts: (typeof complete)[], options: {
+    reused?: Record<string, boolean>;
+    pool?: { include: readonly { name: string }[] };
+    linux?: { include: readonly { name: string }[] };
+  } = {}) => {
     const result = spawnSync('bash', ['-ec', script], {
       encoding: 'utf8', env: {
         ...process.env, POOL_RESULT: 'success', LINUX_RESULT: 'success', SKIPPED_BY_SCOPE: 'false',
         GITHUB_API_URL: 'https://ci.invalid', GITHUB_REPOSITORY: 'test/repo', GITHUB_RUN_ID: '42',
-        GITHUB_RUN_ATTEMPT: String(attempts.length),
+        GITHUB_RUN_ATTEMPT: String(attempts.length), CANDIDATE_SHA: sha,
+        POOL_MATRIX: JSON.stringify(options.pool ?? pool), LINUX_MATRIX: JSON.stringify(options.linux ?? linux),
+        REUSED: JSON.stringify(options.reused ?? {}),
         NODE_OPTIONS: `--import=${pathToFileURL(mock).href}`,
         FIXTURE: JSON.stringify(attempts),
       },
@@ -309,20 +327,53 @@ void test('#135 integration rejects a missing named shard even when both runner 
     assert.ifError(result.error);
     return result;
   };
-  assert.equal(run(resultGate, missing).status, 0, 'the previous aggregate only checked both matrix conclusions');
   const fullGate = resultGate + '\n' + roster.run;
-  const firstRun = [scope, passed('v2'), ...complete];
-  const passedRun = run(fullGate, firstRun);
-  assert.equal(passedRun.status, 0, passedRun.stderr);
-  const incomplete = run(fullGate, [scope, ...missing]);
-  assert.equal(incomplete.status, 1);
-  assert.match(incomplete.stderr, /Missing integration shards: integration-temporal-brain/);
-  const replaced = run(fullGate, [scope, ...missing, passed('integration-surplus')]);
-  assert.equal(replaced.status, 1);
-  assert.match(replaced.stderr, /Unexpected integration shard: integration-surplus/);
-  const partialRerun = run(fullGate, [scope, ...missing, { ...brain, conclusion: 'failure' }], [brain]);
-  assert.equal(partialRerun.status, 0, partialRerun.stderr);
-  const fullRerun = run(fullGate, firstRun, [scope, ...missing]);
-  assert.equal(fullRerun.status, 1);
-  assert.match(fullRerun.stderr, /Missing integration shards: integration-temporal-brain/);
+  const firstRun = [scope, { ...passed('v2'), steps: [] }, ...complete];
+  const pass = (result: SpawnSyncReturns<string>) => assert.equal(result.status, 0, result.stderr);
+  const fail = (result: SpawnSyncReturns<string>, reason: RegExp) => {
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, reason);
+  };
+
+  pass(run(resultGate, [[scope, ...missing]])); // Mutant: only the matrix conclusions count.
+  pass(run(fullGate, [firstRun]));
+  fail(run(fullGate, [[scope, ...missing]]), /Missing integration shards: integration-temporal-brain/);
+  const surplus = { name: 'integration-surplus', gate: 'New integration gate' };
+  fail(run(fullGate, [[scope, ...missing, shardJob(surplus)]]), /Unexpected integration shard: integration-surplus/);
+  pass(run(fullGate, [[scope, ...missing, { ...brain, conclusion: 'failure' }], [brain]]));
+  fail(run(fullGate, [firstRun, [scope, ...missing]]), /Missing integration shards: integration-temporal-brain/);
+
+  await t.test('F-06 requires the exact completed gate or a receipt for that shard', () => {
+    const gate = brain.steps[0] ?? assert.fail('missing Brain gate');
+    const withSteps = (...steps: typeof brain.steps) => [[scope, ...missing, { ...brain, steps }]];
+    const skipped = withSteps({ ...gate, conclusion: 'skipped' });
+    const noGate = /Missing successful gate for integration-temporal-brain/;
+    fail(run(fullGate, skipped), noGate);
+    fail(run(fullGate, withSteps()), noGate);
+    fail(run(fullGate, withSteps({ ...gate, name: gate.name.replace(sha, 'b'.repeat(40)) })), noGate);
+    fail(run(fullGate, withSteps({ ...gate, status: 'in_progress' })), noGate);
+    fail(run(fullGate, withSteps(passed(`Other gate (${sha})`))), noGate);
+    fail(run(fullGate, skipped, { reused: { 'integration-postgres': true } }), noGate);
+    const receipt = { reused: { [brain.name]: true } };
+    pass(run(fullGate, skipped, receipt));
+    fail(run(fullGate, [[scope, ...missing, { ...brain, conclusion: 'failure' }]], receipt), /shard did not pass/);
+    fail(run(fullGate, [firstRun, [{ ...brain, steps: [] }]]), noGate);
+    const jobOnly = fullGate.replace('step.name === gate && passed(step)', 'passed(job)');
+    pass(run(jobOnly, skipped)); // Mutant accepts the green job with a skipped gate.
+  });
+
+  await t.test('F-07 requires every base shard and verifies each additional matrix gate', () => {
+    const added = { linux: { include: [...linux.include, surplus] } };
+    const ninth = shardJob(surplus);
+    pass(run(fullGate, [[...firstRun, ninth]], added));
+    fail(run(fullGate, [[...firstRun, { ...ninth, steps: brain.steps }]], added), /Missing successful gate for integration-surplus/);
+    fail(run(fullGate, [firstRun], added), /Missing integration shards: integration-surplus/);
+    const removed = { ...added, pool: { include: pool.include.filter(({ name }) => name !== brain.name) } };
+    const replaced = [[scope, ...missing, ninth]];
+    fail(run(fullGate, replaced, removed), /Missing integration shards: integration-temporal-brain/);
+    const candidateOnly = fullGate.replace('new Map(integrationShards.map(({ name, gate }) => [name, gate]))', 'new Map()');
+    pass(run(candidateOnly, replaced, removed)); // Mutant lets the ninth shard replace a base shard.
+    const renamed = { pool: { include: [...removed.pool.include, { name: brain.name, gate: surplus.gate }] } };
+    fail(run(fullGate, [[scope, ...missing, { ...brain, steps: ninth.steps }]], renamed), /Missing successful gate for integration-temporal-brain/);
+  });
 });

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, linkSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import fs, { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { digest, policySchema, sha } from '../contract.ts';
 import type { Policy } from '../contract.ts';
 import { guestResult, runGuest, systemHost } from '../gate.ts';
@@ -17,13 +17,14 @@ export interface SlotResult {
 
 export function localImageHost(qcow2: string, base: GuestHost = systemHost): GuestHost {
   return {
+    slotParent: dirname(qcow2),
     run(tool, args, options) {
       if (tool !== 'curl') return base.run(tool, args, options);
       const output = args[args.indexOf('--output') + 1];
       if (output !== 'guest.qcow2' || args.at(-2) !== '--url') throw new Error('Unexpected guest download shape');
       const target = join(options.cwd, output);
       // A hard link keeps one copy on the runner's small disk; runGuest removes only its own name.
-      try { linkSync(qcow2, target); } catch { copyFileSync(qcow2, target); }
+      fs.linkSync(qcow2, target);
       return Buffer.alloc(0);
     },
     boot: directory => base.boot(directory),

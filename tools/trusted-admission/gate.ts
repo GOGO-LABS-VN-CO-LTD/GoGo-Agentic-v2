@@ -117,6 +117,7 @@ export function captureGuestTap(directory: string): string {
 export type GuestImage = ReturnType<typeof requireGuestImage>;
 export interface GuestInput { head: string; pack: Buffer; script: string }
 export interface GuestHost {
+  slotParent?: string;
   run(tool: string, args: string[], options: { cwd: string; timeout: number }): Buffer;
   boot(directory: string): string;
   /** Clock for the shared host deadline; tests inject one. Defaults to Date.now. */
@@ -139,7 +140,7 @@ export const systemHost: GuestHost = {
 
 // Shared by per-PR admission and the image smoke: download, verify and boot one pinned image.
 export function runGuest(image: GuestImage, input: GuestInput, host: GuestHost = systemHost) {
-  const directory = mkdtempSync(join(tmpdir(), 'admission-guest-'));
+  const directory = mkdtempSync(join(host.slotParent ?? tmpdir(), 'admission-guest-'));
   const now = () => host.now?.() ?? Date.now();
   let hostLeft = hostTimeout;
   const runHost = (tool: string, args: string[]) => {

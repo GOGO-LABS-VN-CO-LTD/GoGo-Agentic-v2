@@ -30,7 +30,8 @@ export function forkBrokerFixtureChild() {
 export function brokerFixtureCertificates(directory: string) {
   const openssl = (...args: string[]) => execFileSync('openssl', args, { cwd: directory, stdio: 'ignore' });
   const createCA = (name: string) => {
-    openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '1',
+    // LibreSSL (macOS pool) signs with SHA-1 by default; Node refuses it (ca md too weak).
+    openssl('req', '-x509', '-sha256', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '1',
       '-subj', '/CN=' + name, '-addext', 'basicConstraints=critical,CA:TRUE',
       '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-keyout', name + '.key', '-out', name + '.crt');
     const ca = readFileSync(join(directory, name + '.crt'));
@@ -41,7 +42,7 @@ export function brokerFixtureCertificates(directory: string) {
       '-subj', '/CN=' + name, '-keyout', name + '.key', '-out', name + '.csr');
     writeFileSync(join(directory, name + '.ext'), 'basicConstraints=critical,CA:FALSE\nsubjectAltName=' + san
       + (use ? '\nextendedKeyUsage=' + use : '') + '\n', { mode: 0o600 });
-    openssl('x509', '-req', '-in', name + '.csr', '-CA', issuer + '.crt', '-CAkey', issuer + '.key',
+    openssl('x509', '-req', '-sha256', '-in', name + '.csr', '-CA', issuer + '.crt', '-CAkey', issuer + '.key',
       '-CAcreateserial', '-days', '1', '-extfile', name + '.ext', '-out', name + '.crt');
     return { cert: readFileSync(join(directory, name + '.crt')), key: readFileSync(join(directory, name + '.key')) };
   }

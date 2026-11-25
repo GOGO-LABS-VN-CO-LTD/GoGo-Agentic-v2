@@ -12,12 +12,12 @@ export function br20TLS() {
     openssl('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=' + name,
       '-keyout', name + '.key', '-out', name + '.csr');
     writeFileSync(join(dir, name + '.ext'), 'basicConstraints=critical,CA:FALSE\n' + extensions);
-    openssl('x509', '-req', '-in', name + '.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key',
+    openssl('x509', '-req', '-sha256', '-in', name + '.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key',
       '-CAcreateserial', '-days', '1', '-extfile', name + '.ext', '-out', name + '.crt');
     return load(name);
   }
   try {
-    openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=BR-20 fixture CA',
+    openssl('req', '-x509', '-sha256', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=BR-20 fixture CA',
       '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign,cRLSign',
       '-keyout', 'ca.key', '-out', 'ca.crt');
     const ca = readFileSync(join(dir, 'ca.crt'));

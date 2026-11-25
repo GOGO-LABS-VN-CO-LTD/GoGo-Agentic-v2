@@ -353,7 +353,7 @@ void test('S2 DoD 1 rejects forged scope=false in candidate workflow YAML', t =>
   const candidate = snapshot('Candidate workflow claims to skip all suites', base);
   const inspected = inspect(dir, 'develop', base, candidate, base);
   assert.equal(inspected.evaluation.scope, 'full');
-  assert.equal(inspected.policy.roster.length, 8);
+  assert.equal(inspected.policy.roster.length, 9);
   assert.throws(() => requireUnchangedPolicy(inspected.evaluation), /policy changed/);
 });
 
@@ -362,9 +362,9 @@ void test('S2 DoD 4 rejects the candidate roster and a substituted protected pol
   const base = snapshot('Base');
   const inactive = inspect(dir, 'develop', base, base, base);
   write(policyPath, JSON.stringify({ ...inactive.policy, roster: inactive.policy.roster.slice(0, 2) }));
-  const candidate = snapshot('Candidate removes six shards', base);
+  const candidate = snapshot('Candidate removes seven shards', base);
   const changed = inspect(dir, 'develop', base, candidate, base);
-  assert.equal(changed.policy.roster.length, 8);
+  assert.equal(changed.policy.roster.length, 9);
   assert.throws(() => requireUnchangedPolicy(changed.evaluation), /policy changed/);
   const substituted = inspect(dir, 'develop', base, base, candidate);
   assert.throws(() => requireUnchangedPolicy(substituted.evaluation), /differs from protected develop/);

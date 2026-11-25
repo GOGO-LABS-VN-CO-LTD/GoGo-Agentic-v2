@@ -32,6 +32,13 @@
       "minimum": 1
     },
     {
+      "slot": "integration-temporal-br20",
+      "kind": "tap",
+      "script": "test:temporal-br20:it",
+      "title": "BR-20 stock Temporal privilege oracle with PostgreSQL and native Worker",
+      "minimum": 9
+    },
+    {
       "slot": "integration-launcher",
       "kind": "tap",
       "script": "test:launcher:it",

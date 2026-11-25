@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
+import { runGuest } from '../../tools/trusted-admission/gate.ts';
 import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
 import { acceptImage, localImageHost } from '../../tools/trusted-admission/guest-image/accept.ts';
 import {
@@ -312,4 +313,25 @@ void test('GOGO-82 self-acceptance answers only the download with a hard link to
   assert.deepEqual(delegated, ['sha256sum']);
   assert.throws(() => host.run('curl', ['--output', 'other.qcow2', '--url', image.url], { cwd: work, timeout: 1 }), /download shape/);
   assert.equal(existsSync(join(work, 'other.qcow2')), false);
+});
+
+void test('GOGO-82 self-acceptance creates the slot beside the image and surfaces EXDEV', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'guest-image-exdev-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const qcow2 = join(dir, 'built.qcow2');
+  writeFileSync(qcow2, 'built image');
+  t.mock.method(fs, 'linkSync', () => {
+    throw Object.assign(new Error('EXDEV: cross-device link not permitted'), { code: 'EXDEV' });
+  });
+  const host = localImageHost(qcow2, {
+    run(tool, _args, { cwd }) {
+      assert.equal(tool, 'xorriso');
+      assert.equal(dirname(cwd), dir);
+      return Buffer.alloc(0);
+    },
+    boot: () => assert.fail('EXDEV must stop the slot before boot'),
+  });
+  assert.throws(() => runGuest(image, { head, pack: Buffer.alloc(0), script: 'test:fixture' }, host),
+    { code: 'EXDEV', message: /cross-device link/ });
+  assert.deepEqual(fs.readdirSync(dir), ['built.qcow2']);
 });

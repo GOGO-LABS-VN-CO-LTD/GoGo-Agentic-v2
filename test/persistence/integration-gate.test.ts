@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { integrationMatrices, integrationShards } from '../../tools/ci-shards.ts';
+import { deniedRPCs } from '../integration/br20-rpc.ts';
 
 void test('CI builds its integration matrix from the shard registry', async t => {
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
@@ -37,7 +38,7 @@ void test('#132 shard runner: Linux-only shards stay on Blacksmith and a missing
   const { pool, linux } = integrationMatrices();
   assert.deepEqual([...pool.include, ...linux.include].map(({ name }) => name).sort(), integrationShards.map(({ name }) => name).sort());
   assert.deepEqual(pool.include.map(({ name }) => name), ['integration-postgres', 'integration-temporal-lifecycle',
-    'integration-temporal-workflow', 'integration-temporal-brain', 'integration-g5-workspace']);
+    'integration-temporal-workflow', 'integration-temporal-brain', 'integration-temporal-br20', 'integration-g5-workspace']);
   // g5-stop reads host /proc; the launcher is not shown to run through a Mac VM.
   assert.deepEqual(linux.include.map(({ name }) => name), ['integration-launcher', 'integration-g5-stop']);
   for (const shard of integrationShards) assert.ok(shard.runner === 'pool' || shard.runner === 'blacksmith', shard.name);
@@ -104,7 +105,18 @@ void test('CI requires every direct case in each named Temporal suite', async t 
 
   const temporalShards = integrationShards.filter(shard => shard.kind === 'temporal');
   assert.deepEqual(temporalShards.map(shard => shard.name).sort(),
-    ['integration-temporal-brain', 'integration-temporal-lifecycle', 'integration-temporal-workflow']);
+    ['integration-temporal-br20', 'integration-temporal-brain', 'integration-temporal-lifecycle', 'integration-temporal-workflow']);
+  // BR-20: one direct probe subtest per design §2 full method; the suite asserts that coverage itself,
+  // so the shard minimum is exactly that count and only the BR-20 file runs in that shard.
+  const br20 = temporalShards.find(shard => shard.name === 'integration-temporal-br20');
+  assert.equal(br20?.minimum, Object.values(deniedRPCs).flat().length);
+  assert.equal(br20.title, 'BR-20 stock Temporal privilege oracle with PostgreSQL and native Worker');
+  const scripts = (JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8')) as
+    { scripts: Record<string, string> }).scripts;
+  assert.match(scripts[br20.script] ?? '', /^V2_TEMPORAL_IT=1 .* test\/integration\/br20-stock\.test\.ts$/);
+  for (const shard of temporalShards.filter(entry => entry !== br20)) {
+    assert.doesNotMatch(scripts[shard.script] ?? '', /br20-stock/, shard.name + ' must not rerun BR-20');
+  }
   for (const { name, script, title, minimum } of temporalShards) {
     const report = (count: number, outcome = `ok 2 - ${title}`) =>
       `ok 1 - container builder\n# Subtest: ${title}\n        ok 1 - nested case\n` +

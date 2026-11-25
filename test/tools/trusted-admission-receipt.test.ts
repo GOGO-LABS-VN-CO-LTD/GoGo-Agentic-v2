@@ -338,9 +338,10 @@ void test('TA1-F-01 full runs require v2 plus all shards, with reduced rosters f
   const { verifiedJobs } = verifyReceipt(f.context, f.evidence);
   assert.deepEqual(verifiedJobs.map(({ slot }) => slot), [
     'v2', 'integration-postgres', 'integration-temporal-lifecycle', 'integration-temporal-workflow',
-    'integration-temporal-brain', 'integration-launcher', 'integration-g5-stop', 'integration-g5-workspace',
+    'integration-temporal-brain', 'integration-temporal-br20', 'integration-launcher', 'integration-g5-stop',
+    'integration-g5-workspace',
   ]);
-  assert.equal(new Set(verifiedJobs.map(({ jobId }) => jobId)).size, 8);
+  assert.equal(new Set(verifiedJobs.map(({ jobId }) => jobId)).size, 9);
   for (const [scope, expected] of [['v2', ['v2']], ['none', []]] as const) {
     const reduced = fixture(scope);
     assert.deepEqual(verifyReceipt(reduced.context, reduced.evidence).verifiedJobs.map(({ slot }) => slot), expected);

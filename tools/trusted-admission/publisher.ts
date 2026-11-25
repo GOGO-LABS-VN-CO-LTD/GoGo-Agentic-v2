@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { hash, scopeSchema, sha, target } from './contract.ts';
 import type { Evaluation } from './contract.ts';
-import { installationToken, RestChecks } from './app.ts';
+import { RetryableChecksError, installationToken, RestChecks } from './app.ts';
 import * as control from './control.ts';
 import { GitHub, runSchema } from './github.ts';
 import { policyDigestAt } from './inspect.ts';
@@ -33,10 +33,12 @@ export type Ctx = {
   sleep: (ms: number) => Promise<void>; jobDeadline: number;
   // TA3-F-03: throws if protected develop, its policy or the PR binding moved since verification.
   fresh: () => Promise<void>;
+  isLatest: (request: Attempt) => Promise<boolean>;
 };
 type Canonical = { run: CheckRun; decision: Decision | null };
 const canonicalExternalId = 'canonical';
 const retiredExternalId = 'retired';
+const draftPending = 'PR is a draft; waiting for ready_for_review';
 
 export function loadApprovalPolicy(file = approvalPolicyPath): ApprovalPolicy {
   return approvalPolicySchema.parse(JSON.parse(readFileSync(file, 'utf8')));
@@ -87,10 +89,12 @@ export async function ledger(ctx: Ctx): Promise<Entry[]> {
 }
 
 function canonicalBody(ctx: Ctx, decision: Decision): CheckWrite {
+  const waitingForReview = decision.reason === draftPending;
   return {
     name: canonicalName(ctx.subject.target), external_id: canonicalExternalId,
-    conclusion: decision.admit ? 'success' : 'failure',
-    title: decision.admit ? 'Admitted' : 'Denied', summary: JSON.stringify(decisionSchema.parse(decision)),
+    conclusion: decision.admit ? 'success' : waitingForReview ? null : 'failure',
+    title: decision.admit ? 'Admitted' : waitingForReview ? 'Waiting for ready for review' : 'Denied',
+    summary: JSON.stringify(decisionSchema.parse(decision)),
   };
 }
 
@@ -107,12 +111,18 @@ async function write(ctx: Ctx, existing: CheckRun | undefined, decision: Decisio
     : ctx.checks.create(ctx.subject.candidateSha, body)).catch((cause: unknown) => {
     throw new UnknownWrite('Canonical write outcome unknown', { cause });
   });
-  if (raise) raise.held.canonicalId = written.id;
+  if (raise) {
+    if ((existing && written.id !== existing.id) || written.url !== `${ctx.checks.repoApi}/check-runs/${written.id}` ||
+        !authenticCheck(written, ctx.policy.appId, ctx.subject, body.name, ctx.checks.repoApi) ||
+        written.external_id !== canonicalExternalId) throw new UnknownWrite('Mis-bound canonical write acknowledgement');
+    raise.held.acknowledged = { id: written.id, decision };
+  }
   const back = await ctx.checks.get(written.id);
   const parsed = decisionSchema.safeParse(safeJson(back.output.summary));
   if (back.id !== written.id || (existing && back.id !== existing.id) ||
       !authenticCheck(back, ctx.policy.appId, ctx.subject, body.name, ctx.checks.repoApi) ||
-      back.external_id !== canonicalExternalId || back.status !== 'completed' || back.conclusion !== body.conclusion ||
+      back.external_id !== canonicalExternalId || back.status !== (body.conclusion === null ? 'queued' : 'completed') ||
+      back.conclusion !== body.conclusion ||
       !parsed.success || parsed.data.generation !== decision.generation || projection(parsed.data) !== projection(decision)) {
     throw new Error('Canonical check read-back does not match the write');
   }
@@ -120,7 +130,7 @@ async function write(ctx: Ctx, existing: CheckRun | undefined, decision: Decisio
   return back;
 }
 
-/** Lower every canonical check of the subject to failure (fail closed); create one if none exists. */
+/** Lower every canonical check to a blocking result; create one if none exists. */
 export async function lower(ctx: Ctx, reason: string, meta: Pick<DecideOptions, 'request' | 'pullRequest'> = {},
   acknowledgedId?: number,
 ): Promise<Decision> {
@@ -137,13 +147,15 @@ export async function lower(ctx: Ctx, reason: string, meta: Pick<DecideOptions, 
     await write(ctx, undefined, last);
     return last;
   }
+  const status = reason === draftPending ? 'queued' : 'completed';
+  const conclusion = reason === draftPending ? null : 'failure';
   for (const { run, decision } of canonical) {
     const pendingUnchanged = !meta.request || newerRequest(decision?.request, meta.request) ||
       JSON.stringify(decision?.request) === JSON.stringify(meta.request);
-    if (run.conclusion === 'failure' && decision && !decision.admit && pendingUnchanged) {
+    if (run.status === status && run.conclusion === conclusion && decision && !decision.admit && pendingUnchanged) {
       const back = await ctx.checks.get(run.id);
       if (back.id !== run.id || !authenticCheck(back, ctx.policy.appId, ctx.subject, run.name, ctx.checks.repoApi) ||
-          back.status !== 'completed' || back.conclusion !== 'failure' || back.external_id !== canonicalExternalId ||
+          back.status !== status || back.conclusion !== conclusion || back.external_id !== canonicalExternalId ||
           back.output.summary !== run.output.summary) throw new Error('Lowered check read-back failed');
       await recordDecision(ctx, back, decision);
       last = decision;
@@ -160,33 +172,49 @@ export async function lower(ctx: Ctx, reason: string, meta: Pick<DecideOptions, 
  * Recompute the canonical decision from the full ledger and a freshly verified receipt. Must
  * run as the queue holder (`held`); `withLock` below is the normal entry.
  */
-export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, denial?: string): Promise<Decision> {
+export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, denial?: string,
+  meta: Pick<DecideOptions, 'request' | 'pullRequest'> = {}): Promise<Decision | null> {
   const canonical = await canonicalChecks(ctx);
   if (canonical.length > 1 || canonical.some(entry => !entry.decision)) {
     await lower(ctx, 'ambiguous canonical check; reconcile required');
     throw new Error('Ambiguous canonical check; lowered and reconcile required');
   }
-  let entries: Entry[];
-  try {
-    entries = await ledger(ctx);
-  } catch (error) {
-    await lower(ctx, 'unreadable approval ledger');
-    throw error;
-  }
-  const desired = decide(receipt, entries, ctx.policy, ctx.subject, ctx.now(), {
-    ...(denial === undefined ? {} : { denial }), latestRequest: held.history.latestRequest,
-  });
   const current = canonical[0];
+  const incoming = receipt?.controllerArtifact ?? meta.request;
+  if (current?.decision && newerRequest(current.decision.request, incoming)) {
+    return current.decision;
+  }
+  // An executor from before conversion may still complete. Keep the wait until a newer request.
+  if (current?.run.status === 'queued' && current.run.conclusion === null && current.decision?.reason === draftPending &&
+      !newerRequest(incoming, current.decision.request)) return current.decision;
+  if (current?.decision?.admit && current.run.conclusion === 'success') {
+    held.acknowledged = { id: current.run.id, decision: current.decision };
+  }
+  const entries = await ledger(ctx);
+  const desired = decide(receipt, entries, ctx.policy, ctx.subject, ctx.now(), {
+    ...meta, ...(denial === undefined ? {} : { denial }), latestRequest: held.history.latestRequest,
+  });
   const unchanged = current?.decision && projection(current.decision) === projection(desired) &&
     current.run.conclusion === (desired.admit ? 'success' : 'failure') ? current : null;
   const decision = unchanged?.decision ?? { ...desired, generation: (current?.decision?.generation ?? 0) + 1 };
   if (!decision.admit || !decision.evaluation) {
+    if (incoming && !await ctx.isLatest(incoming)) {
+      delete held.acknowledged;
+      return current?.decision ?? null;
+    }
     if (!unchanged) await write(ctx, current?.run, decision);
+    delete held.acknowledged;
     return decision;
   }
 
-  const ready = async () => {
+  const request = decision.request;
+  if (!request) throw new Error('Admission decision is missing its controller request');
+  const fresh = async () => {
     await ctx.fresh();
+    if (!await ctx.isLatest(request)) throw new Error('Newer or ambiguous controller request');
+  };
+  const ready = async () => {
+    await fresh();
     const now = ctx.now();
     requireLease(held, now);
     if (decision.invalidateBy && now.getTime() >= Date.parse(decision.invalidateBy)) {
@@ -194,12 +222,11 @@ export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, den
     }
   };
   if (unchanged) {
-    held.canonicalId = unchanged.run.id;
     await ready();
   }
   const written = unchanged ? unchanged.run : await write(ctx, current?.run, decision, { held, ready });
   const confirmed = await (async () => {
-    await ctx.fresh();
+    await fresh();
     const after = await canonicalChecks(ctx);
     const latest = await ledger(ctx);
     const ops = history(await readOps(ctx));
@@ -211,18 +238,48 @@ export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, den
     if (newerRequest(ops.latestRequest, decision.request)) return 'superseded by a newer admission request';
     return check.valid ? null : check.reason;
   })().catch((error: unknown) => error instanceof Error ? error.message : 'unreadable state');
-  if (confirmed) {
-    await lower(ctx, `admission moved during publish: ${confirmed}`, {}, written.id);
-    throw new Error('Admission moved during publish; lowered');
+  if (confirmed !== null) {
+    held.confirmationFailure = `Admission moved during publish: ${confirmed}`.replace(/[\r\n]/g, ' ').slice(0, 200);
+    throw new Error(held.confirmationFailure);
   }
   return decision;
+}
+
+/** PATCH the authenticated ID first. An exhausted job token cannot prevent the App from correcting its own success. */
+async function recoverCanonical(ctx: Ctx, reason: string, held: Held): Promise<Decision> {
+  const ack = held.acknowledged;
+  if (!ack) return lower(ctx, reason);
+  const previous = ack.decision;
+  const denied = { ...decide(null, [], ctx.policy, ctx.subject, ctx.now(), {
+    denial: reason, request: previous.request, pullRequest: previous.pullRequest,
+  }), generation: previous.generation + 1 };
+  const body = canonicalBody(ctx, denied);
+  let back: CheckRun;
+  for (let delay = 1000; ; delay = Math.min(delay * 2, 30_000)) {
+    try {
+      back = await ctx.checks.update(ack.id, body);
+      break;
+    } catch (error) {
+      if (!(error instanceof RetryableChecksError)) throw error;
+      const now = ctx.now().getTime();
+      const retryAt = Math.max(now + delay, error.retryAt);
+      if (retryAt >= ctx.jobDeadline) throw error;
+      await ctx.sleep(retryAt - now);
+    }
+  }
+  if (back.id !== ack.id || !authenticCheck(back, ctx.policy.appId, ctx.subject, body.name, ctx.checks.repoApi) ||
+      back.external_id !== canonicalExternalId || back.status !== 'completed' || back.conclusion !== 'failure' ||
+      back.output.summary !== body.summary) throw new Error('Corrective PATCH acknowledgement does not match');
+  await recordDecision(ctx, back, previous);
+  // Also cover any duplicate visible at confirmation. A failed audit leaves the intent open.
+  return lower(ctx, reason, {}, ack.id);
 }
 
 /** Run one writer operation for the subject inside the durable queue. */
 export function withLock(
   ctx: Ctx, operation: Operation, request: Attempt | null, body: (held: Held) => Promise<Decision | null>,
 ): Promise<Decision | null> {
-  return withSubjectLock(ctx, operation, request, (reason, held) => lower(ctx, reason, {}, held.canonicalId), body);
+  return withSubjectLock(ctx, operation, request, (reason, held) => recoverCanonical(ctx, reason, held), body);
 }
 
 /** Append one ledger entry. A retry first reads back by external ID; nothing is created twice. */
@@ -411,7 +468,8 @@ export async function sweep(ctx: Ctx, activePolicyDigest: string, currentBase?: 
     }
     result = 'kept';
     const [{ run, decision }] = canonical as [Canonical & { decision: Decision }];
-    if (!decision.admit && run.conclusion === 'failure') return null;
+    const waitingForReview = run.status === 'queued' && run.conclusion === null && decision.reason === draftPending;
+    if (!decision.admit && (run.conclusion === 'failure' || waitingForReview)) return null;
     if (currentBase && decision.evaluation?.baseSha !== currentBase) {
       result = 'lowered';
       return lower(ctx, 'protected target tip moved');
@@ -460,6 +518,13 @@ export function sweepTargets(eventName: string | undefined, event: unknown, repo
   return closed.pull_request.merged ? ['master'] : [];
 }
 
+type ExecutionSubject = Subject & { request: Attempt; pullRequest: number };
+
+export function settleExecution(ctx: Ctx, subject: ExecutionSubject, receipt: Receipt | null, denial?: string) {
+  const meta = { request: subject.request, pullRequest: subject.pullRequest };
+  return withLock(ctx, 'publish', subject.request, held => publish(ctx, held, receipt, denial, meta));
+}
+
 /**
  * Executor completion. Only a verification failure turns into a denial for the subject the
  * protected controller named; a publish failure (read-back, ambiguity, moved state) propagates.
@@ -467,8 +532,8 @@ export function sweepTargets(eventName: string | undefined, event: unknown, repo
  * written at controller completion already holds the subject denied (TA3-F-04).
  */
 export async function onExecutorCompletion(
-  verify: () => Promise<Receipt>, subjectOf: () => Promise<Subject | null>,
-  settle: (candidateSha: string, receipt: Receipt | null, denial: string | undefined, branch: Subject['target']) => Promise<void>,
+  verify: () => Promise<Receipt>, subjectOf: () => Promise<ExecutionSubject | null>,
+  settle: (subject: ExecutionSubject, receipt: Receipt | null, denial?: string) => Promise<void>,
 ): Promise<'settled' | 'denied' | 'nothing'> {
   let receipt: Receipt;
   try {
@@ -476,18 +541,20 @@ export async function onExecutorCompletion(
   } catch {
     const subject = await subjectOf();
     if (!subject) return 'nothing';
-    await settle(subject.candidateSha, null, 'receipt verification failed', subject.target);
+    await settle(subject, null, 'receipt verification failed');
     return 'denied';
   }
-  await settle(receipt.binding.candidateSha, receipt, undefined, receipt.binding.target);
+  // Real artifacts carry a digest and artifact ID. Only the attempt belongs in the strict ops schema.
+  const { runId, attempt } = receipt.controllerArtifact;
+  await settle({ ...receipt.binding, request: { runId, attempt } }, receipt);
   return 'settled';
 }
 
 /** TA3-F-04: a new protected controller request lowers the subject until that request finishes. */
-export function markPending(ctx: Ctx, request: Attempt, pullRequest: number): Promise<Decision | null> {
+export function markPending(ctx: Ctx, request: Attempt, pullRequest: number, draft = false): Promise<Decision | null> {
   return withLock(ctx, 'pending', request, held => {
     if (newerRequest(held.history.latestRequest, request) || held.history.latestExecutor) return Promise.resolve(null);
-    return lower(ctx, 'admission request pending', { request, pullRequest });
+    return lower(ctx, draft ? draftPending : 'admission request pending', { request, pullRequest });
   });
 }
 
@@ -552,24 +619,27 @@ export async function main(appKey: string) {
   const ctxFor = (candidateSha: string, branch: Subject['target'], pullRequest: number | null, baseSha?: string): Ctx => ({
     checks, policy, now: () => new Date(), sleep, jobDeadline,
     subject: { repositoryId: gh.context.id, target: branch, candidateSha: sha.parse(candidateSha) },
+    isLatest: request => branch === 'develop' && pullRequest !== null
+      ? control.isLatestController(gh, pullRequest, candidateSha, request) : Promise.resolve(true),
     fresh: async () => {
       // The checkout (and so the approval policy and epoch) is the protected tip only while
       // develop has not moved; the PR must still point at this exact SHA.
       await control.requireCurrentDevelop(gh, revision);
-      if (!baseSha || pullRequest === null || await control.currentPR(gh, pullRequest, branch) !== candidateSha ||
+      if (!baseSha || pullRequest === null || await control.currentPR(gh, pullRequest, branch, true) !== candidateSha ||
           await control.currentTarget(gh, branch) !== baseSha) {
         throw new Error('PR binding moved');
       }
     },
   });
-  const settle = async (ctx: Ctx, receipt: Receipt | null, denial?: string) => {
+  const settle = async (subject: ExecutionSubject, receipt: Receipt | null, denial?: string) => {
+    const ctx = ctxFor(subject.candidateSha, subject.target, subject.pullRequest, receipt?.binding.baseSha);
+    const meta = { request: subject.request, pullRequest: subject.pullRequest };
     if (shadow) {
       const ops = history(await readOps(ctx));
       report('shadow decision (App key not provisioned, nothing published):', decide(receipt, await ledger(ctx), policy,
-        ctx.subject, ctx.now(), { ...(denial === undefined ? {} : { denial }), latestRequest: ops.latestRequest }));
+        ctx.subject, ctx.now(), { ...meta, ...(denial === undefined ? {} : { denial }), latestRequest: ops.latestRequest }));
     } else {
-      report('published decision:', await withLock(ctx, 'publish', receipt?.controllerArtifact ?? null,
-        held => publish(ctx, held, receipt, denial)));
+      report('published decision:', await settleExecution(ctx, subject, receipt, denial));
     }
   };
   const sweepAll = async (branch: Subject['target']) => {
@@ -608,7 +678,8 @@ export async function main(appKey: string) {
     }
     if (run.path === controllerPath || run.path.startsWith(`${controllerPath}@`)) {
       const completed = z.object({ workflow_run: control.completedControllerSchema }).parse(event).workflow_run;
-      if (completed.conclusion !== 'success') return;
+      if (completed.conclusion !== 'success' &&
+          !(completed.conclusion === 'skipped' && completed.display_title.startsWith('admission-draft/'))) return;
       let pending;
       try {
         pending = await retryRead(() => control.controllerSubject(gh, revision, completed), sleep, jobDeadline);
@@ -622,14 +693,13 @@ export async function main(appKey: string) {
       }
       const ctx = ctxFor(pending.candidateSha, pending.target, pending.pullRequest);
       if (shadow) report('shadow pending mark:', pending);
-      else report('pending:', await markPending(ctx, pending.request, pending.pullRequest));
+      else report('pending:', await markPending(ctx, pending.request, pending.pullRequest, pending.draft));
       return;
     }
     const outcome = await onExecutorCompletion(
       () => control.verifyExecution(gh, revision, run.id, run.run_attempt),
-      () => control.executionSubject(gh, revision, run.id),
-      (candidateSha, receipt, denial, branch) => settle(
-        ctxFor(candidateSha, branch, receipt?.binding.pullRequest ?? null, receipt?.binding.baseSha), receipt, denial),
+      () => control.executionSubject(gh, revision, run.id, run.run_attempt),
+      settle,
     );
     if (outcome === 'nothing') report('nothing to publish:', { executorRunId: run.id });
   } else if (eventName === 'workflow_dispatch') {

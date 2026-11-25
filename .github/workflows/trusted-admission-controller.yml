@@ -1,9 +1,12 @@
 name: Trusted admission request
-run-name: admission-request/${{ github.event.pull_request.number || inputs.pull_request }}/${{ github.event.pull_request.head.sha || inputs.candidate_sha }}
+# A skipped job can report success. Route skipped events by title, never as executor requests.
+run-name: >-
+  ${{ github.event_name == 'pull_request_target' && github.event.action == 'edited' && !github.event.changes.base && 'admission-ignored' ||
+  github.event_name == 'pull_request_target' && github.event.pull_request.draft && 'admission-draft' || 'admission-request' }}/${{ github.event.pull_request.number || inputs.pull_request }}/${{ github.event.pull_request.head.sha || inputs.candidate_sha }}
 on:
   pull_request_target:
     branches: [develop]
-    types: [opened, reopened, synchronize, edited]
+    types: [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft]
   # The master rehearsal uses the protected develop controller, even if master has no workflow.
   workflow_dispatch:
     inputs:
@@ -20,7 +23,11 @@ permissions:
   pull-requests: read
 jobs:
   request:
-    if: github.ref == 'refs/heads/develop'
+    if: >-
+      github.ref == 'refs/heads/develop' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request_target' && github.event.pull_request.draft == false &&
+      (github.event.action != 'edited' || github.event.changes.base)))
     # Issue #132 (Owner 2026-11-25): develop YAML, develop checkout, no candidate code, no App key.
     runs-on:
       group: gogo-pool

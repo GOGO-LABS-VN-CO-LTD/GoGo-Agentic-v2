@@ -227,13 +227,17 @@ const expectedConditions: Record<string, string> = {
     "needs.preflight.outputs.attempt == github.run_attempt && ((needs.preflight.outputs.operation == 'real' && " +
     "needs.preflight.outputs.authorization == 'granted' && needs.preflight.outputs.contract == 'legacy') || " +
     "needs.preflight.outputs.operation == 'cleanup')",
-  'trusted-admission-controller.yml#request': "github.ref == 'refs/heads/develop'",
+  'trusted-admission-controller.yml#request': "github.ref == 'refs/heads/develop' && " +
+    "(github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request_target' && " +
+    "github.event.pull_request.draft == false && (github.event.action != 'edited' || github.event.changes.base)))",
   'trusted-admission-e2e.yml#timeout-canary': "github.ref == 'refs/heads/develop' && inputs.scenario == 'timeout'",
   'trusted-admission-e2e.yml#observe': "always() && github.ref == 'refs/heads/develop'",
   'trusted-admission-executor.yml#plan': "github.event.workflow_run.conclusion == 'success' && " +
-    "github.ref == 'refs/heads/develop' && github.run_attempt == '1'",
+    "github.ref == 'refs/heads/develop' && github.run_attempt == '1' && " +
+    "startsWith(github.event.workflow_run.display_title, 'admission-request/')",
   'trusted-admission-executor.yml#collect': '',
-  'trusted-admission-observe.yml#verify': "github.event.workflow_run.conclusion == 'success' && github.ref == 'refs/heads/develop'",
+  'trusted-admission-observe.yml#verify': "github.event.workflow_run.conclusion == 'success' && " +
+    "github.ref == 'refs/heads/develop' && github.event.workflow_run.display_title != 'Trusted admission executor skipped'",
 };
 
 void test('#132 F-03 every self-hosted job keeps its exact condition', () => {

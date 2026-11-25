@@ -9,7 +9,7 @@ import { appJwt, installationToken, RestChecks } from '../../tools/trusted-admis
 import type { ChecksApi, CheckWrite } from '../../tools/trusted-admission/app.ts';
 import { hash, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
 import type { RequestManifest } from '../../tools/trusted-admission/contract.ts';
-import { controllerSubject, requireProtectedPolicy, requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
+import { controllerSubject, isLatestController, requireProtectedPolicy, requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
 import type { Evaluation } from '../../tools/trusted-admission/contract.ts';
 import {
   approvalPolicySchema, canonicalName, checkApproval, decide, decisionSchema, hour, ledgerName,
@@ -67,12 +67,13 @@ class FakeChecks implements ChecksApi {
   failReadBack = 0;
   beforeList: ((name: string) => void) | undefined;
   canonicalWrites = 0;
-  writeLog: string[] = [];
+  writeLog: CheckWrite['conclusion'][] = [];
   private next = 1000;
 
   insert(sha: string, body: CheckWrite, app = appId): CheckRun {
     const run = {
-      id: this.next++, name: body.name, head_sha: sha, headSha: sha, external_id: body.external_id, status: 'completed',
+      id: this.next++, name: body.name, head_sha: sha, headSha: sha, external_id: body.external_id,
+      status: body.conclusion === null ? 'queued' : 'completed',
       conclusion: body.conclusion, url: `${repoApi}/check-runs/${this.next}`, app: { id: app },
       output: { title: body.title, summary: body.summary },
     };
@@ -122,6 +123,7 @@ class FakeChecks implements ChecksApi {
     const run = this.runs.find(entry => entry.id === id);
     if (!run) return Promise.reject(new Error('404'));
     Object.assign(run, { name: body.name, external_id: body.external_id, conclusion: body.conclusion,
+      status: body.conclusion === null ? 'queued' : 'completed',
       output: { title: body.title, summary: body.summary } });
     this.afterWrite?.(run);
     return Promise.resolve(structuredClone(run));
@@ -142,6 +144,7 @@ function setup(now = t0, overrides: Partial<ApprovalPolicy> = {}) {
       clock.now = new Date(clock.now.getTime() + ms);
       return Promise.resolve();
     },
+    isLatest: () => Promise.resolve(true),
     fresh: () => moved.value ? Promise.reject(new Error('develop moved')) : Promise.resolve(),
   };
   return { checks, clock, ctx, moved };
@@ -512,20 +515,22 @@ void test('S3 only the publisher workflow can reach the App key, from a protecte
 
 void test('S3 executor completion: only verification failures become denials, publish failures propagate', async () => {
   const settled: [string, Receipt | null, string | undefined][] = [];
-  const settle = (sha: string, r: Receipt | null, denial?: string) => {
-    settled.push([sha, r, denial]);
+  const bound = { ...subject, pullRequest: 7, request: receipt().controllerArtifact };
+  const settle = (binding: typeof bound, r: Receipt | null, denial?: string) => {
+    assert.deepEqual(binding.request, bound.request);
+    settled.push([binding.candidateSha, r, denial]);
     return Promise.resolve();
   };
   const fail = () => Promise.reject(new Error('unverifiable'));
   assert.equal(await onExecutorCompletion(fail, () => Promise.resolve(null), settle), 'nothing');
   assert.deepEqual(settled, []);
-  assert.equal(await onExecutorCompletion(fail, () => Promise.resolve(subject), settle), 'denied');
+  assert.equal(await onExecutorCompletion(fail, () => Promise.resolve(bound), settle), 'denied');
   assert.deepEqual(settled, [[candidate, null, 'receipt verification failed']]);
   assert.equal(await onExecutorCompletion(() => Promise.resolve(receipt()), () => Promise.resolve(null), settle), 'settled');
   let subjectRead = false;
   await assert.rejects(onExecutorCompletion(() => Promise.resolve(receipt()), () => {
     subjectRead = true;
-    return Promise.resolve(subject);
+    return Promise.resolve(bound);
   }, () => Promise.reject(new Error('Canonical check read-back does not match the write'))), /read-back/);
   assert.equal(subjectRead, false, 'a publish failure is not re-labelled as a verification failure');
 });
@@ -662,7 +667,8 @@ void test('TA3-F-04 a new controller request holds the SHA pending; only that re
     () => Promise.reject(new Error('must not settle'))), 'nothing');
   assert.equal(checks.canonical()[0]?.conclusion, 'failure');
   const stale = await pub(ctx, receipt(false));
-  assert.equal(stale.reason, 'superseded by a newer admission request');
+  assert.equal(stale.reason, 'admission request pending');
+  assert.deepEqual(stale.request, { runId: 801, attempt: 1 });
   const current = await pub(ctx, { ...receipt(false), controllerArtifact: { runId: 801, attempt: 1 } });
   assert.equal(current.admit, true);
   assert.deepEqual(current.request, { runId: 801, attempt: 1 });
@@ -842,8 +848,6 @@ function controllerManifest(run: { id: number; run_attempt: number }, binding: P
 void test('F04 remainder: a successful protected run binds pending even if every artifact read fails', async () => {
   const { gh } = controllerGh({ pull: { number: 7, head: candidate } });
   const run = controllerRun(candidate, { id: 801, run_attempt: 2 });
-  const wf = readFileSync(new URL('../../.github/workflows/trusted-admission-controller.yml', import.meta.url), 'utf8');
-  assert.match(wf, /^run-name: admission-request\/\$\{\{ github.event.pull_request.number \|\| inputs.pull_request \}\}\/\$\{\{ github.event.pull_request.head.sha \|\| inputs.candidate_sha \}\}$/m);
   const { ctx, checks } = setup();
   await pub(ctx, receipt(false));
   const pending = await controllerSubject(gh, policySha, run);
@@ -991,14 +995,14 @@ globalThis.fetch = async (input, init = {}) => {
   if (method === 'POST' && path === repoApi + '/check-runs') {
     const id = next++;
     const r = { id, name: body.name, head_sha: body.head_sha, external_id: body.external_id, status: body.status,
-      conclusion: body.conclusion, url: repoApi + '/check-runs/' + id, app: { id: appId }, output: body.output };
+      conclusion: body.conclusion ?? null, url: repoApi + '/check-runs/' + id, app: { id: appId }, output: body.output };
     runs.push(r); log('WROTE ' + r.name + ' ' + r.conclusion + ' ' + r.output.title); return json(stored(r), 201);
   }
   const one = /^\/check-runs\/([0-9]+)$/.exec(url.pathname.slice(repoPath.length));
   const found = one && runs.find(r => r.id === Number(one[1]));
   if (method === 'GET' && found) return json(stored(found));
   if (method === 'PATCH' && found) {
-    Object.assign(found, { name: body.name, external_id: body.external_id, status: body.status, conclusion: body.conclusion, output: body.output });
+    Object.assign(found, { name: body.name, external_id: body.external_id, status: body.status, conclusion: body.conclusion ?? null, output: body.output });
     log('WROTE ' + found.name + ' ' + found.conclusion + ' ' + found.output.title); return json(stored(found));
   }
   throw new Error('offline ' + method + ' ' + path);
@@ -1073,6 +1077,293 @@ void test('PRA-F-01 a transient GitHub read error (502, 429) is retried and then
     assert.deepEqual(canonicalWrites, [`WROTE ${canonicalName('develop')} failure Denied`], why);
     assert.match(result.stdout, new RegExp(`^pending: .*"request":\\{"runId":${realController.id},"attempt":1\\}`, 'm'), why);
   }
+});
+
+void test('#137 a skipped draft controller creates a queued canonical check on the exact head', t => {
+  const result = publisherRun(t, [{ status: 200, body: pullBody({ draft: true }) }], {
+    conclusion: 'skipped', display_title: `admission-draft/103/${realController.head_sha}`,
+  });
+  assert.equal(result.result.status, 0, result.result.stderr);
+  const check = result.runs.find(run => run.name === canonicalName('develop'));
+  assert.deepEqual([check?.head_sha, check?.status, check?.conclusion], [realController.head_sha, 'queued', null]);
+  assert.equal(decisionOf(check).reason, 'PR is a draft; waiting for ready_for_review');
+});
+
+void test('#137 converting to draft lowers prior success and fences old receipts until a fresh ready request', async () => {
+  const { ctx, checks } = setup();
+  const old = receipt(false);
+  const draftRequest = { runId: old.controllerArtifact.runId + 1, attempt: 1 };
+  const readyRequest = { runId: draftRequest.runId + 1, attempt: 1 };
+  await pub(ctx, old);
+  const id = checks.canonical()[0]?.id;
+  await markPending(ctx, draftRequest, 7, true);
+  assert.deepEqual(checks.canonical().map(check => [check.id, check.status, check.conclusion]), [[id, 'queued', null]]);
+  await pub(ctx, old);
+  assert.equal(await sweep(ctx, old.binding.policyDigest, old.binding.baseSha), 'kept');
+  assert.equal(checks.canonical()[0]?.status, 'queued');
+  await markPending(ctx, readyRequest, 7);
+  await pub(ctx, { ...old, controllerArtifact: readyRequest });
+  await markPending(ctx, draftRequest, 7, true);
+  assert.deepEqual(checks.canonical().map(check => [check.id, check.status, check.conclusion]), [[id, 'completed', 'success']]);
+});
+
+function readyCycleFixture() {
+  const { ctx, checks } = setup();
+  const old = receipt(false);
+  const draftRequest = { runId: 801, attempt: 1 };
+  const current = { ...old, controllerArtifact: { runId: 802, attempt: 1 }, executorArtifact: { runId: 902, attempt: 1 } };
+  const run = (id: number, kind: string) => ({ id, run_attempt: 1, head_sha: candidate, event: 'pull_request_target',
+    display_title: `admission-${kind}/7/${candidate}`, created_at: '2026-11-21T23:58:00Z' });
+  const transitions = [run(801, 'draft'), run(802, 'request')];
+  const state = { events: [] as typeof transitions };
+  ctx.isLatest = request => isLatestController({ json: path => {
+    assert.equal(path, `actions/workflows/trusted-admission-controller.yml/runs?event=pull_request_target&head_sha=${candidate}&per_page=100&page=1`);
+    const runs = [run(800, 'request'), ...state.events];
+    return Promise.resolve({ total_count: runs.length, workflow_runs: runs });
+  } }, 7, candidate, request);
+  return { ctx, checks, old, draftRequest, current, state, transitions };
+}
+
+void test('#138 F-01 old receipt before both pending markers cannot raise success', async () => {
+  const { ctx, checks, old, draftRequest, current, state, transitions } = readyCycleFixture();
+  state.events = transitions;
+  await assert.rejects(pub(ctx, old), /Newer or ambiguous controller request/);
+  assert.deepEqual(checks.writeLog, ['failure']);
+  await markPending(ctx, draftRequest, 7, true);
+  await markPending(ctx, current.controllerArtifact, 7);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+  assert.deepEqual(decisionOf(checks.canonical()[0]).request, current.controllerArtifact);
+});
+
+void test('#138 F-05 at identical timestamps a newer unknown run blocks A until a higher ready run supersedes it', async () => {
+  const { ctx, checks, old, current, state, transitions } = readyCycleFixture();
+  state.events = [{ ...transitions[0]!, display_title: 'legacy controller' }];
+  await assert.rejects(pub(ctx, old), /Newer or ambiguous controller request/);
+  assert.deepEqual(checks.writeLog, ['failure']);
+  state.events.push(transitions[1]!);
+  assert.equal((await pub(ctx, current)).admit, true);
+  assert.deepEqual(checks.writeLog, ['failure', 'success']);
+  assert.deepEqual(decisionOf(checks.canonical()[0]).request, current.controllerArtifact);
+});
+
+void test('#138 F-01 ready cycle change during publish lowers the written success', async () => {
+  const { ctx, checks, old, state, transitions } = readyCycleFixture();
+  checks.afterWrite = run => {
+    if (run.name === canonicalName('develop') && run.conclusion === 'success') state.events = transitions;
+  };
+  await assert.rejects(pub(ctx, old), /moved during publish/);
+  assert.deepEqual(checks.writeLog, ['success', 'failure']);
+  assert.match(decisionOf(checks.canonical()[0]).reason, /Newer or ambiguous controller request/);
+});
+
+void test('#138 F-04 current receipt before ready marker raises queued check and keeps success after marker', async () => {
+  const { ctx, checks, draftRequest, current, state, transitions } = readyCycleFixture();
+  state.events = transitions;
+  await markPending(ctx, draftRequest, 7, true);
+  assert.equal(checks.canonical()[0]?.status, 'queued');
+  assert.equal((await pub(ctx, current)).admit, true);
+  const admitted = structuredClone(checks.canonical());
+  assert.deepEqual(admitted.map(run => [run.status, run.conclusion]), [['completed', 'success']]);
+  await markPending(ctx, current.controllerArtifact, 7);
+  assert.deepEqual(checks.canonical(), admitted);
+  assert.deepEqual(checks.writeLog, [null, 'success']);
+});
+
+void test('#138 F-02 late old receipt preserves the newer canonical success', async () => {
+  const { ctx, checks, old, current, state, transitions } = readyCycleFixture();
+  state.events = transitions;
+  await pub(ctx, current);
+  const admitted = structuredClone(checks.canonical());
+  assert.equal((await pub(ctx, old)).admit, true);
+  assert.deepEqual(checks.canonical(), admitted);
+  assert.deepEqual(checks.writeLog, ['success']);
+});
+
+void test('#138 F-06 newest request ignores PR history, handles paginated workflow runs and the search cap', async () => {
+  const { old, current } = readyCycleFixture();
+  const make = (id: number) => ({ id, run_attempt: 1, head_sha: candidate, event: 'pull_request_target',
+    display_title: `admission-ignored/7/${candidate}` });
+  for (const length of [101, 1000, 1001]) {
+    const runs = Array.from({ length }, (_, i) => make(1000 + i));
+    runs[0] = { ...make(800), display_title: `admission-request/7/${candidate}` };
+    runs[1] = { ...make(810), display_title: `admission-request/8/${candidate}` };
+    runs[length - 1] = { ...make(802), display_title: `admission-request/7/${candidate}` };
+    const query = { json: (path: string) => {
+      const [route, search] = path.split('?');
+      assert.equal(route, 'actions/workflows/trusted-admission-controller.yml/runs');
+      const params = new URLSearchParams(search);
+      const filtered = params.has('head_sha');
+      const page = Number(params.get('page'));
+      if (length >= 1000 && page > 1) assert.equal(filtered, false, 'filtered searches stop at the cap');
+      const start = 100 * (page - 1);
+      return Promise.resolve({ total_count: length, workflow_runs: runs.slice(start, start + 100) });
+    } };
+    assert.equal(await isLatestController(query, 7, candidate, old.controllerArtifact), false);
+    assert.equal(await isLatestController(query, 7, candidate, current.controllerArtifact), true);
+    await assert.rejects(isLatestController(query, 7, candidate, { runId: 9999, attempt: 1 }), /missing/);
+  }
+});
+
+void test('#138 F-05 run order fences a later attempt and fails closed on incomplete or duplicate pages', async () => {
+  const request = receipt(false).controllerArtifact;
+  const run = { id: request.runId, run_attempt: 2, event: 'pull_request_target', head_sha: candidate,
+    display_title: `admission-request/7/${candidate}` };
+  const page = (runs: typeof run[], total = runs.length) => ({ json: () => Promise.resolve({ total_count: total, workflow_runs: runs }) });
+  assert.equal(await isLatestController(page([run]), 7, candidate, request), false);
+  const retry = { ...request, attempt: 2 };
+  assert.equal(await isLatestController(page([run]), 7, candidate, retry), true);
+  await assert.rejects(isLatestController(page([run], 2), 7, candidate, retry), /Incomplete/);
+  await assert.rejects(isLatestController(page([run, run]), 7, candidate, retry), /Duplicate/);
+});
+
+void test('#138 F-08 verification denial retains request identity and preserves newer success byte for byte', async () => {
+  const { ctx, checks, old, current } = readyCycleFixture();
+  const verified = { ...current, controllerArtifact: { ...current.controllerArtifact, artifactId: 42, contentDigest: d('b') } };
+  const binding = (r: Receipt) => ({ ...subject, pullRequest: 7, request: r.controllerArtifact });
+  const settle: Parameters<typeof onExecutorCompletion>[2] = async (bound, r, reason) => {
+    await publisher.settleExecution(ctx, bound, r, reason);
+  };
+  ctx.isLatest = () => Promise.resolve(true);
+  await onExecutorCompletion(() => Promise.resolve(verified), () => Promise.resolve(null), settle);
+  const green = structuredClone(checks.canonical());
+  assert.equal(green[0]?.conclusion, 'success');
+  const fail = () => Promise.reject(new Error('temporary verification failure'));
+  await onExecutorCompletion(fail, () => Promise.resolve(binding(old)), settle);
+  assert.deepEqual(checks.canonical(), green);
+  assert.deepEqual(checks.writeLog, ['success']);
+  const newer = { ...subject, pullRequest: 7, request: { runId: 803, attempt: 1 } };
+  await onExecutorCompletion(fail, () => Promise.resolve(newer), settle);
+  const denied = decisionOf(checks.canonical()[0]);
+  assert.equal(denied.reason, 'receipt verification failed');
+  assert.deepEqual([denied.request, denied.pullRequest], [newer.request, 7]);
+  assert.deepEqual(history(await readOps(ctx)).latestRequest, newer.request);
+  await pub(ctx, current);
+  assert.deepEqual(checks.writeLog, ['success', 'failure']);
+});
+
+void test('#138 F-02 canonical request fences a stale receipt and denial when the ops list lags', async () => {
+  const { ctx, checks, old, current, state, transitions } = readyCycleFixture();
+  state.events = transitions;
+  await pub(ctx, current);
+  const green = structuredClone(checks.canonical());
+  const hidden = new Set(checks.runs.filter(run => run.name === opsName('develop')).map(run => run.id));
+  const list = checks.list.bind(checks);
+  checks.list = async (sha, name) => (await list(sha, name)).filter(run => !hidden.has(run.id));
+  ctx.isLatest = () => Promise.reject(new Error('canonical already proves this delivery is stale'));
+  const bound = { ...subject, request: old.controllerArtifact, pullRequest: 7 };
+  for (const r of [old, null]) {
+    await publisher.settleExecution(ctx, bound, r, r ? undefined : 'receipt verification failed');
+    assert.deepEqual(checks.canonical(), green);
+  }
+  assert.deepEqual(checks.writeLog, ['success']);
+});
+
+void test('#138 F-08 a stale verification denial cannot write before either pending marker', async () => {
+  const { ctx, checks, old, current, transitions, state } = readyCycleFixture();
+  state.events = transitions;
+  const bound = { ...subject, pullRequest: 7, request: old.controllerArtifact };
+  assert.equal(await publisher.settleExecution(ctx, bound, null, 'receipt verification failed'), null);
+  assert.deepEqual(checks.writeLog, []);
+  assert.equal((await pub(ctx, current)).admit, true);
+});
+
+void test('#138 F-08 a recorded newer intent fences stale denial before canonical reads or recovery', async () => {
+  const { ctx, checks, old, current } = readyCycleFixture();
+  await pub(ctx, old);
+  const green = structuredClone(checks.canonical());
+  const opId = 'a'.repeat(32);
+  checks.insert(candidate, { name: opsName('develop'), external_id: `intent:${opId}`, title: 'intent', conclusion: 'neutral',
+    summary: JSON.stringify({ ...subject, schemaVersion: 1, type: 'intent', operation: 'pending', opId,
+      request: current.controllerArtifact, leaseUntil: ctx.now().toISOString() }) });
+  checks.beforeList = name => { assert.notEqual(name, canonicalName('develop'), 'stale delivery touched canonical'); };
+  await publisher.settleExecution(ctx, { ...subject, request: old.controllerArtifact, pullRequest: 7 }, null, 'verification failed');
+  assert.deepEqual(checks.canonical(), green);
+  assert.ok(!(await readOps(ctx)).some(({ op }) => op.type === 'done' && op.reconciled.includes(opId)));
+});
+
+void test('#138 F-07 App PATCH lowers the acknowledged ID while every read fails, honoring both rate limit headers', async t => {
+  for (const existing of [false, true]) {
+    const { ctx, checks, clock } = setup();
+    const time = t.mock.method(Date, 'now', () => clock.now.getTime());
+    const r = receipt(false);
+    if (existing) await markPending(ctx, r.controllerArtifact, 7);
+    const waits: number[] = [];
+    ctx.jobDeadline = clock.now.getTime() + 120_000;
+    ctx.sleep = ms => { waits.push(ms); clock.now = new Date(clock.now.getTime() + ms); return Promise.resolve(); };
+    const update = checks.update.bind(checks);
+    let ackId = 0;
+    let attempts = 0;
+    const api = new RestChecks(async (url, init) => {
+      assert.equal(url, `${repoApi}/check-runs/${ackId}`);
+      assert.equal(init?.method, 'PATCH');
+      assert.equal(new Headers(init.headers).get('authorization'), 'Bearer app-write');
+      if (++attempts === 1) return new Response(null, { status: 429, headers: {
+        'retry-after': '2', 'x-ratelimit-remaining': '90', 'x-ratelimit-reset': String(Date.now() / 1000 + 3600),
+      } });
+      if (attempts === 2) return new Response(null, { status: 403, headers: {
+        'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(Date.now() / 1000 + 7),
+      } });
+      if (attempts === 3) throw new TypeError('connection reset');
+      if (attempts === 4) return new Response(null, { status: 503 });
+      assert.ok(typeof init.body === 'string');
+      const body = JSON.parse(init.body) as {
+        name: string; external_id: string; conclusion: 'failure'; output: { title: string; summary: string };
+      };
+      return Response.json(await update(ackId, { ...body, title: body.output.title, summary: body.output.summary }));
+    }, 'example/repository', appId, 'job-read', 'app-write');
+    checks.afterWrite = run => {
+      if (run.conclusion !== 'success') return;
+      ackId = run.id;
+      const offline = () => Promise.reject(new Error('job read quota exhausted'));
+      checks.list = offline;
+      checks.get = offline;
+      checks.update = api.update.bind(api);
+    };
+    await assert.rejects(pub(ctx, r), /job read quota exhausted/);
+    assert.deepEqual(waits, [2000, 7000, 4000, 8000]);
+    assert.deepEqual(checks.canonical().map(run => [run.id, run.conclusion]), [[ackId, 'failure']]);
+    assert.deepEqual(decisionOf(checks.canonical()[0]).request, r.controllerArtifact);
+    time.mock.restore();
+  }
+});
+
+void test('#138 F-07 malformed confirmation still fits the denial schema and lowers existing success', async () => {
+  const { ctx, checks } = setup();
+  const r = receipt(false);
+  await pub(ctx, r);
+  let reads = 0;
+  ctx.fresh = () => ++reads === 2 ? Promise.reject(new Error('bad payload '.repeat(100))) : Promise.resolve();
+  await assert.rejects(pub(ctx, r), /Admission moved during publish/);
+  assert.deepEqual(checks.writeLog, ['success', 'failure']);
+  assert.deepEqual(decisionOf(checks.canonical()[0]).request, r.controllerArtifact);
+});
+
+void test('#138 F-07 a mis-bound write acknowledgement cannot redirect the corrective PATCH', async () => {
+  const { ctx, checks } = setup();
+  const foreign = checks.insert('e'.repeat(40), { name: canonicalName('develop'), external_id: 'canonical',
+    title: 'foreign', conclusion: 'success', summary: '{}' });
+  const create = checks.create.bind(checks);
+  checks.create = async (head, body) => {
+    const own = await create(head, body);
+    return body.conclusion === 'success' ? foreign : own;
+  };
+  await assert.rejects(pub(ctx, receipt(false)), /Mis-bound canonical write acknowledgement/);
+  const stored = await checks.get(foreign.id);
+  assert.deepEqual(stored, foreign);
+  assert.equal(checks.runs.find(run => run.head_sha === candidate && run.name === canonicalName('develop'))?.conclusion, 'failure');
+});
+
+void test('#138 F-07 loss of final journal acknowledgement also lowers confirmed success', async () => {
+  const { ctx, checks } = setup();
+  const create = checks.create.bind(checks);
+  checks.create = async (head, body) => {
+    const run = await create(head, body);
+    if (body.title === 'done') throw new Error('done response lost');
+    return run;
+  };
+  await assert.rejects(pub(ctx, receipt(false)), /done response lost/);
+  assert.deepEqual(checks.writeLog, ['success', 'failure']);
+  assert.equal((await readOps(ctx)).filter(({ op }) => op.type === 'done').length, 1);
 });
 
 void test('F05 remainder: invalidateBy reached inside freshness forbids both POST and PATCH success', async () => {

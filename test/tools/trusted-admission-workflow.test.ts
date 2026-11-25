@@ -6,6 +6,7 @@ import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { parse } from 'yaml';
 import { bindJobs, executionSubject, gateJob, hostGateLayouts, hostGateStep, observedProducer, verifierJobs } from '../../tools/trusted-admission/control.ts';
 import type { verifyExecution } from '../../tools/trusted-admission/control.ts';
 import { hash, policyPath, policySchema, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
@@ -195,11 +196,12 @@ inGitFixture('TA-NEW-01 executionSubject binds a real controller request by cand
       policyDigest: digest, targetDigest: digest, proposedDigest: digest, policyChanged: false, ...binding,
     },
   });
-  const subject = (runs: { executor?: Partial<Run>; controller?: Partial<Run> }, manifest: RequestManifest) => {
+  const subject = (runs: { executor?: Partial<Run>; controller?: Partial<Run> }, manifest: RequestManifest,
+    patch: Partial<ResultManifest> = {}, eventAttempt = 1) => {
     const requestText = JSON.stringify(manifest);
     const result: ResultManifest = {
       schemaVersion, nonce: manifest.nonce, executor: { runId: executorRun.id, attempt: 1 }, proofs: [], coordinatorCheckRunIds: [1, 2, 3],
-      controllerArtifact: { runId: realController.id, attempt: 1, artifactId: 9, contentDigest: hash(requestText) },
+      controllerArtifact: { runId: realController.id, attempt: 1, artifactId: 9, contentDigest: hash(requestText) }, ...patch,
     };
     const registered: Record<string, number> = {
       'actions/workflows/trusted-admission-controller.yml': realController.workflow_id,
@@ -216,11 +218,18 @@ inGitFixture('TA-NEW-01 executionSubject binds a real controller request by cand
         run.id === executorRun.id && name === 'admission-result-1' ?
           { artifact: { runId: run.id, attempt: 1, artifactId: 8, contentDigest: hash(JSON.stringify(result)) }, text: JSON.stringify(result) } :
           run.id === realController.id && name === 'admission-request-1' ?
-            { artifact: result.controllerArtifact, text: requestText } : Promise.reject(new Error('unknown artifact'))),
+            { artifact: { runId: realController.id, attempt: 1, artifactId: 9, contentDigest: hash(requestText) }, text: requestText } : Promise.reject(new Error('unknown artifact'))),
     });
-    return executionSubject(gh, revision, executorRun.id);
+    return executionSubject(gh, revision, executorRun.id, eventAttempt);
   };
-  assert.deepEqual(await subject({}, request()), { repositoryId, target: 'develop', candidateSha: realController.head_sha });
+  assert.deepEqual(await subject({}, request()), { repositoryId, target: 'develop', candidateSha: realController.head_sha,
+    request: request().controller, pullRequest: 103 });
+  assert.equal(await subject({}, request(), {}, 2), null, 'executor event must match the recovered attempt');
+  for (const patch of [
+    { executor: { runId: executorRun.id + 1, attempt: 1 } }, { executor: { runId: executorRun.id, attempt: 2 } },
+    { nonce: hash('another nonce') },
+    { controllerArtifact: { ...request().controller, artifactId: 12, contentDigest: hash(JSON.stringify(request())) } },
+  ]) assert.equal(await subject({}, request(), patch), null, 'unbound result cannot name the denial request');
   for (const [name, runs, manifest] of [
     ['controller head_sha differs from the request candidate', {}, request({ candidateSha: 'c'.repeat(40) })],
     ['request policy SHA is not the protected revision', {}, request({ policySha: 'd'.repeat(40) })],
@@ -228,6 +237,7 @@ inGitFixture('TA-NEW-01 executionSubject binds a real controller request by cand
     ['controller push run of the same file', { controller: { event: 'push' } }, request()],
     ['controller with another workflow id', { controller: { workflow_id: 1 } }, request()],
     ['unsuccessful controller', { controller: { conclusion: 'failure' } }, request()],
+    ['a later executor attempt cannot supply the subject for an older event', { executor: { run_attempt: 2 } }, request()],
     ['executor head_sha is not the revision', { executor: { head_sha: realController.head_sha } }, request()],
     ['executor head_branch is not develop', { executor: { head_branch: 'feature/x' } }, request()],
   ] as const) {
@@ -274,7 +284,7 @@ function preparedPullRequest(t: TestContext, changedFile: 'NOTES.md' | 'README.m
   const responses: Record<string, unknown> = {
     [api]: { id: repositoryId, default_branch: 'develop' },
     [`${api}/branches/develop`]: { protected: true, commit: { sha: revision } },
-    [`${api}/pulls/103`]: { number: 103, state: 'open', base: { ref: 'develop', repo: { id: repositoryId } }, head: { sha: candidate } },
+    [`${api}/pulls/103`]: { number: 103, state: 'open', draft: false, base: { ref: 'develop', repo: { id: repositoryId } }, head: { sha: candidate } },
   };
   const eventFile = join(dir, 'event.json');
   const artifacts: Record<string, { artifact: ResultManifest['controllerArtifact']; text: string }> = {};
@@ -311,9 +321,10 @@ GitHub.prototype.artifact = async (run, name) => {
     assert.ifError(result.error);
     return { ...result, manifestFile: join(out, 'manifest.json') };
   }
-  const result = control('prepare', { action: 'synchronize', repository: { id: repositoryId }, pull_request: {
+  const prepareEvent = { action: 'synchronize', repository: { id: repositoryId }, pull_request: {
     number: 103, head: { sha: candidate, ref: 'feature/GOGO-19-worktree-lease' }, base: { ref: 'develop', sha: staleBase },
-  } }, realController.id);
+  } };
+  const result = control('prepare', prepareEvent, realController.id);
   assert.equal(result.status, 0, result.stderr);
   const requestText = readFileSync(result.manifestFile, 'utf8');
   const manifest = JSON.parse(requestText) as RequestManifest;
@@ -322,7 +333,7 @@ GitHub.prototype.artifact = async (run, name) => {
     artifacts[[run.id, run.run_attempt, name].join('/')] = { artifact, text };
     return artifact;
   }
-  return { staleBase, revision, candidate, repositoryId, manifest, requestText, responses, addArtifact, control };
+  return { staleBase, revision, candidate, repositoryId, manifest, requestText, responses, addArtifact, control, prepareEvent };
 }
 
 void test('TA-NEW-01b prepare admits a PR whose payload base.sha predates the protected develop tip', t => {
@@ -334,6 +345,20 @@ void test('TA-NEW-01b prepare admits a PR whose payload base.sha predates the pr
     policyChanged: false, scope: 'none', rosterDigest: rosterDigest([]), repositoryId, pullRequest: 103,
   });
   assert.deepEqual(manifest.controller, { runId: realController.id, attempt: 1 });
+});
+
+void test('#137 prepare binds ready_for_review to the current head and rejects a PR converted back to draft', t => {
+  const { candidate, repositoryId, revision, responses, control, prepareEvent } = preparedPullRequest(t, 'NOTES.md');
+  const event = { ...prepareEvent, action: 'ready_for_review', pull_request: { ...prepareEvent.pull_request, draft: false } };
+  const ready = control('prepare', event, realController.id + 1);
+  assert.equal(ready.status, 0, ready.stderr);
+  assert.equal((JSON.parse(readFileSync(ready.manifestFile, 'utf8')) as RequestManifest).binding.candidateSha, candidate);
+  responses[`${api}/pulls/103`] = { number: 103, state: 'open', draft: true,
+    base: { ref: 'develop', repo: { id: repositoryId }, sha: revision }, head: { sha: candidate } };
+  const reverted = control('prepare', event, realController.id + 2);
+  assert.equal(reverted.status, 1, reverted.stderr);
+  assert.match(reverted.stderr, /draft/);
+  assert.throws(() => readFileSync(reverted.manifestFile), /ENOENT/);
 });
 
 void test('#132 F-05 collect and verifyExecution bind the Blacksmith host gate to step 6', t => {
@@ -445,7 +470,7 @@ void test('S2 controller and observer have only trusted checkout and fixed entry
   for (const [text, command] of [[controller, 'prepare'], [observer, 'observe']] as const) {
     assert.deepEqual(text.match(/^ +ref:.*$/gm), ['          ref: ${{ github.workflow_sha }}']);
     // Only this top-level display field may reference the candidate. Checkout and steps stay protected.
-    const workflow = text.replace(/^run-name: admission-request\/[^\n]*\n/m, '');
+    const workflow = text.replace(/^run-name: >-\n(?:^ {2}\S.*\n)+/m, '');
     assert.doesNotMatch(workflow, /pull_request\.head|refs\/pull|head_sha|persist-credentials: true|:\s+write\b/);
     assert.deepEqual(text.match(/^        run: \|\n(?:^ {10}.+\n)+/gm), [
       '        run: |\n          npm ci --ignore-scripts --no-audit --no-fund\n' +
@@ -782,15 +807,13 @@ void test('#132 S-01 a gate proof binds only the one suite job named for its slo
   assert.throws(() => gateJob(jobs, { ...jobs[1]!, steps: suiteSteps(blacksmithSuite, 'failure') }, 'v2'), /^Error: Missing successful host gate$/);
 });
 
-// Evaluates a job-level `if` the way GitHub does for the grammar used here: context paths (a missing
-// one is null), string and boolean literals, == and !=, &&, ||, parentheses and startsWith (case-insensitive).
-function jobCondition(text: string, jobName: string) {
-  const folded = new RegExp(`\\n  ${jobName}:\\n(?:    #.*\\n)*    if: >-\\n((?:      .+\\n)+)`).exec(text)?.[1];
-  const expression = folded ?? new RegExp(`\\n  ${jobName}:\\n(?:    #.*\\n)*    if: (.+)\\n`).exec(text)?.[1] ?? '';
-  const tokens = expression.match(/'[^']*'|==|!=|&&|\|\||[(),]|[A-Za-z_][\w.]*/g) ?? [];
-  assert.equal(tokens.join(''), expression.replace(/\s+/g, ''), 'Unsupported token in the job condition');
+// Evaluates the expression subset used by the admission workflows, with null for a missing path.
+function workflowExpression(expression: string) {
+  const tokens = expression.match(/'[^']*'|==|!=|&&|\|\||[!(),]|[A-Za-z_][\w.]*/g) ?? [];
+  assert.equal(tokens.join(''), expression.replace(/'[^']*'|\s+/g, match => match.startsWith("'") ? match : ''),
+    'Unsupported token in the workflow expression');
   assert.notEqual(tokens.length, 0);
-  return (github: Record<string, unknown>) => {
+  return (context: Record<string, unknown>) => {
     let at = 0;
     const take = (expected?: string) => {
       const token = tokens[at++];
@@ -799,6 +822,7 @@ function jobCondition(text: string, jobName: string) {
     };
     const value = (): unknown => {
       const token = take();
+      if (token === '!') return !value();
       if (token === '(') {
         const inner = any();
         take(')');
@@ -814,8 +838,8 @@ function jobCondition(text: string, jobName: string) {
         take(')');
         return typeof subject === 'string' && typeof prefix === 'string' && subject.toLowerCase().startsWith(prefix.toLowerCase());
       }
-      assert.match(token, /^github\./);
-      return token.split('.').slice(1).reduce<unknown>((entry, key) => (entry as Record<string, unknown> | null)?.[key] ?? null, github);
+      assert.match(token, /^(github|inputs)\./);
+      return token.split('.').reduce<unknown>((entry, key) => (entry as Record<string, unknown> | null)?.[key] ?? null, context);
     };
     const comparison = (): unknown => {
       const left = value();
@@ -828,7 +852,7 @@ function jobCondition(text: string, jobName: string) {
       while (tokens[at] === '&&') {
         take();
         const right = comparison();
-        result = Boolean(result) && Boolean(right);
+        result = result && right;
       }
       return result;
     };
@@ -837,15 +861,119 @@ function jobCondition(text: string, jobName: string) {
       while (tokens[at] === '||') {
         take();
         const right = all();
-        result = Boolean(result) || Boolean(right);
+        result = result || right;
       }
       return result;
     };
     const result = any();
     assert.equal(at, tokens.length);
-    return Boolean(result);
+    return result;
   };
 }
+
+type AdmissionWorkflow = { on: Record<string, { branches?: string[]; types?: string[]; inputs?: unknown }>;
+  'run-name'?: string; jobs: Record<string, { if: string }> };
+
+function jobCondition(text: string, jobName: string) {
+  const { jobs } = parse(text) as AdmissionWorkflow;
+  const evaluate = workflowExpression(jobs[jobName]!.if);
+  return (github: Record<string, unknown>) => Boolean(evaluate({ github }));
+}
+
+function runName(text: string, github: Record<string, unknown>, inputs: Record<string, unknown> = {}) {
+  const { 'run-name': name } = parse(text) as AdmissionWorkflow;
+  assert.ok(name);
+  return name.replace(/\$\{\{ (.*?) \}\}/g, (_, expression: string) => String(workflowExpression(expression)({ github, inputs })));
+}
+
+void test('#137 only ready develop PRs and protected dispatch can start admission', () => {
+  const controller = workflowText('controller');
+  const assertTriggers = (text: string) => assert.deepEqual((parse(text) as AdmissionWorkflow).on, {
+    pull_request_target: { branches: ['develop'], types: ['opened', 'reopened', 'synchronize', 'edited', 'ready_for_review', 'converted_to_draft'] },
+    workflow_dispatch: { inputs: {
+      pull_request: { description: 'Open PR targeting master', required: true, type: 'string' },
+      candidate_sha: { description: 'Exact current head of the master PR', required: true, type: 'string' },
+    } },
+  });
+  assertTriggers(controller);
+  for (const event of ['synchronize', 'ready_for_review']) {
+    const mutant = controller.replace(`${event}, `, '');
+    assert.notEqual(mutant, controller);
+    assert.throws(() => assertTriggers(mutant), { code: 'ERR_ASSERTION' });
+  }
+  const develop = 'refs/heads/develop';
+  const pull = (action: string, draft: boolean, changes?: object) => ({
+    ref: develop, event_name: 'pull_request_target', event: { action, changes, pull_request: { draft, number: 103, head: { sha } } },
+  });
+  const dispatch = { ref: develop, event_name: 'workflow_dispatch', event: {} };
+  const assertRequestGate = (text: string) => {
+    const starts = jobCondition(text, 'request');
+    for (const action of ['opened', 'reopened', 'synchronize', 'ready_for_review']) assert.equal(starts(pull(action, false)), true, action);
+    for (const action of ['opened', 'reopened', 'synchronize', 'converted_to_draft']) assert.equal(starts(pull(action, true)), false, action);
+    const baseChanged = { base: { ref: { from: 'master' } } };
+    assert.equal(starts(pull('edited', false, baseChanged)), true, 'base changed');
+    assert.equal(starts(pull('edited', true, baseChanged)), false, 'draft retargeted');
+    assert.equal(starts(pull('edited', false, { title: {}, body: {} })), false, 'metadata edited');
+    assert.equal(starts(dispatch), true, 'dispatch');
+    assert.equal(starts({ ...dispatch, ref: 'refs/heads/master' }), false, 'dispatch from master');
+  };
+  assertRequestGate(controller);
+  for (const [condition, replacement, killedBy] of [
+    ["github.ref == 'refs/heads/develop'", 'true', /dispatch from master/],
+    ["github.event_name == 'workflow_dispatch'", 'false', /dispatch/],
+    ['github.event.pull_request.draft == false', 'true', /opened/],
+    ["github.event.action != 'edited' || github.event.changes.base", 'true', /metadata edited/],
+    ['|| github.event.changes.base', '', /base changed/],
+  ] as const) {
+    const mutant = controller.replace(condition, replacement);
+    assert.notEqual(mutant, controller);
+    assert.throws(() => assertRequestGate(mutant), killedBy);
+  }
+});
+
+void test('#137 completion of a skipped controller cannot start executor, observer or metadata-only publisher work', () => {
+  const controller = workflowText('controller');
+  const executor = workflowText('executor');
+  const observe = jobCondition(workflowText('observe'), 'verify');
+  const publish = jobCondition(workflowText('publish'), 'publish');
+  const ref = 'refs/heads/develop';
+  const pr = (action: string, draft: boolean, changes?: object) => ({ event_name: 'pull_request_target',
+    event: { action, changes, pull_request: { draft, number: 103, head: { sha } } },
+  });
+  const completed = (producer: string, display_title: string, conclusion = 'success') => ({
+    ref, run_attempt: '1', event_name: 'workflow_run',
+    event: { workflow_run: { path: `.github/workflows/trusted-admission-${producer}.yml`, conclusion, display_title } },
+  });
+  const assertRouting = (executorText: string) => {
+    const plan = jobCondition(executorText, 'plan');
+    for (const [context, prefix, startsPlan, marksPending] of [
+      [pr('ready_for_review', false), 'admission-request', true, true],
+      [pr('synchronize', false), 'admission-request', true, true],
+      [pr('synchronize', true), 'admission-draft', false, true],
+      [pr('converted_to_draft', true), 'admission-draft', false, true],
+      [pr('edited', false, { base: {} }), 'admission-request', true, true],
+      [pr('edited', true, { base: {} }), 'admission-draft', false, true],
+      [pr('edited', false, { title: {} }), 'admission-ignored', false, false],
+      [pr('edited', true, { body: {} }), 'admission-ignored', false, false],
+    ] as const) {
+      const name = runName(controller, context);
+      assert.equal(name, `${prefix}/103/${sha}`);
+      const parent = completed('controller', name);
+      assert.equal(plan(parent), startsPlan, name);
+      assert.equal(publish(parent), marksPending, name);
+      const child = completed('executor', runName(executorText, parent));
+      assert.equal(observe(child), startsPlan, name);
+      assert.equal(publish(child), startsPlan, name);
+    }
+    const dispatch = runName(controller, { event_name: 'workflow_dispatch', event: {} }, { pull_request: '7', candidate_sha: sha });
+    assert.equal(dispatch, `admission-request/7/${sha}`);
+    assert.equal(plan(completed('controller', dispatch)), true);
+  };
+  assertRouting(executor);
+  const mutant = executor.replace(/&&\s+startsWith\(github\.event\.workflow_run\.display_title, 'admission-request\/'\)/, '');
+  assert.notEqual(mutant, executor);
+  assert.throws(() => assertRouting(mutant), /admission-draft/);
+});
 
 void test('TAS4-F-04 the publisher job starts only for its own producers, a merged master PR, push, schedule and dispatch', () => {
   const starts = jobCondition(workflowText('publish'), 'publish');

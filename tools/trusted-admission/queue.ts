@@ -121,7 +121,7 @@ export async function recordDecision(ctx: QueueCtx, run: CheckRun, decision: Dec
   await appendOp(ctx, { schemaVersion: ledgerSchemaVersion, type: 'snapshot', opId, ...ctx.subject, decision });
 }
 
-export type Held = { opId: string; leaseUntil: number; history: History; canonicalId?: number };
+export type Held = { opId: string; leaseUntil: number; history: History; confirmationFailure?: string; acknowledged?: { id: number; decision: Decision } };
 
 /**
  * Run `body` as the single writer for the subject. `lowerAll` is the fail-closed action used to
@@ -153,6 +153,12 @@ export async function withSubjectLock(
       entry.op.type === 'intent' && entry.run.id < own.id && !finished.has(entry.op.opId));
     const now = ctx.now().getTime();
     const visible = ops.some(({ run, op }) => run.id === own.id && op.type === 'intent' && op.opId === ownId);
+    // A delayed delivery has no authority over a newer request, including queue-error cleanup.
+    const recorded = history(ops);
+    if ((operation === 'pending' || operation === 'publish') && request && newerRequest(recorded.latestRequest, request)) {
+      await appendOp(ctx, { ...base, type: 'done', outcome: 'written', reconciled: [], decision: null });
+      return recorded.decisions.findLast(d => !newerRequest(recorded.latestRequest, d.request)) ?? null;
+    }
     if (visible && ahead.every(({ op }) => Date.parse(op.leaseUntil) <= now)) {
       unknown = ahead.map(({ op }) => op.opId);
       break;
@@ -181,12 +187,17 @@ export async function withSubjectLock(
     }
     if (!renew) decision = await body(held);
   } catch (error) {
-    const lowered = await lowerAll('publisher failed; lowered', held).catch(() => null);
-    if (lowered && !(error instanceof UnknownWrite)) await finish('failed', lowered);
+    const lowered = await lowerAll(held.confirmationFailure ?? 'publisher failed; lowered', held);
+    if (!(error instanceof UnknownWrite)) await finish('failed', lowered);
     throw error;
   }
   // A lost read-back of done must never append a second done for the same intent.
-  await finish('written', decision);
+  try {
+    await finish('written', decision);
+  } catch (error) {
+    if (held.acknowledged) await lowerAll('publisher completion could not be confirmed', held);
+    throw error;
+  }
   if (renew) return withSubjectLock(ctx, operation, request, lowerAll, body);
   return decision;
 }

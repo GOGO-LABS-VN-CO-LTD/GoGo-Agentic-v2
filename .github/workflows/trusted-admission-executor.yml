@@ -1,4 +1,5 @@
 name: Trusted admission executor
+run-name: ${{ startsWith(github.event.workflow_run.display_title, 'admission-request/') && 'Trusted admission executor' || 'Trusted admission executor skipped' }}
 on:
   workflow_run:
     workflows: [Trusted admission request]
@@ -7,7 +8,9 @@ permissions:
   contents: read
 jobs:
   plan:
-    if: github.event.workflow_run.conclusion == 'success' && github.ref == 'refs/heads/develop' && github.run_attempt == '1'
+    if: >-
+      github.event.workflow_run.conclusion == 'success' && github.ref == 'refs/heads/develop' && github.run_attempt == '1' &&
+      startsWith(github.event.workflow_run.display_title, 'admission-request/')
     # Issue #132 (Owner 2026-11-25): develop YAML and checkout only, no candidate code, no App key.
     runs-on:
       group: gogo-pool

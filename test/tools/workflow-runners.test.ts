@@ -397,3 +397,23 @@ void test('#132 the Docker check fails clearly without a daemon and exports the 
   assert.match(preset.exported, /^DOCKER_HOST=unix:\/\/\/tmp\/d\.sock\n/);
   assert.notEqual(run({ RUNNER_OS: 'macOS', DAEMON: 'up', DOCKER_HOST: 'tcp://1.2.3.4:2375' }).status, 0);
 });
+
+void test('#135 pool jobs never install globally into the shared runner tool cache', () => {
+  // Two pool runners on one machine share ~/.runner-tool-cache; a global `npm install -g` raced between jobs
+  // (CI #135, npm ENOTEMPTY). A pool job may install a CLI only into its own --prefix.
+  const workflows = loadWorkflows();
+  let checked = 0;
+  for (const [file, workflow] of workflows) {
+    for (const [name, job] of Object.entries(workflow.jobs ?? {})) {
+      if (!selfHosted((job as { 'runs-on'?: unknown })['runs-on'])) continue;
+      for (const step of (job as { steps?: { run?: string }[] }).steps ?? []) {
+        for (const line of (step.run ?? '').split('\n')) {
+          if (!/\bnpm\s+(?:install|i)\b/.test(line) || !/(?:^|\s)(?:-g|--global)\b/.test(line)) continue;
+          checked++;
+          assert.match(line, /--prefix\s+"\$RUNNER_TEMP\//, `${file}#${name}: global npm install outside a job prefix: ${line.trim()}`);
+        }
+      }
+    }
+  }
+  assert.ok(checked >= 1, 'the pool integration job installs npm into a job prefix');
+});

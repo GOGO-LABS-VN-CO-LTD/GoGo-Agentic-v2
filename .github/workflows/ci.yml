@@ -207,7 +207,11 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           test "$(node -v)" = v22.22.2
-          npm install -g npm@10.9.7 >/dev/null
+          # Pool runners on one machine share the tool cache: a global npm install raced between two
+          # jobs (CI #135, npm ENOTEMPTY). Install npm into this job's own prefix and put it first on PATH.
+          npm install --global --prefix "$RUNNER_TEMP/npm-cli" npm@10.9.7 >/dev/null
+          echo "$RUNNER_TEMP/npm-cli/bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/npm-cli/bin:$PATH"
           test "$(npm -v)" = 10.9.7
           npm ci --no-audit --no-fund
       - name: PostgreSQL integration (${{ env.CANDIDATE_SHA }})
@@ -380,7 +384,11 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           test "$(node -v)" = v22.22.2
-          npm install -g npm@10.9.7 >/dev/null
+          # Pool runners on one machine share the tool cache: a global npm install raced between two
+          # jobs (CI #135, npm ENOTEMPTY). Install npm into this job's own prefix and put it first on PATH.
+          npm install --global --prefix "$RUNNER_TEMP/npm-cli" npm@10.9.7 >/dev/null
+          echo "$RUNNER_TEMP/npm-cli/bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/npm-cli/bin:$PATH"
           test "$(npm -v)" = 10.9.7
           npm ci --no-audit --no-fund
       - name: PostgreSQL integration (${{ env.CANDIDATE_SHA }})

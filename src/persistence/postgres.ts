@@ -288,13 +288,14 @@ const migrationsThroughS2 = ['0001_identity.sql', '0002_brain.sql', '0003_contro
   '0020_replan.sql', '0021_owner_review_repair.sql', '0022_critique_authority.sql', '0023_verified_reviews.sql',
   '0024_critique_attest.sql', '0025_critique_attest_binding.sql', '0026_policy.sql'] as const;
 const migrationsThroughS3 = [...migrationsThroughS2, '0028_policy_facts.sql'] as const;
-export const migrations = [...migrationsThroughS3, '0029_command_policy.sql', '0030_notice_openrouter.sql',
+export const recovery033Migrations = [...migrationsThroughS3, '0029_command_policy.sql', '0030_notice_openrouter.sql',
   '0031_brain_turn_records.sql', '0032_brain_snapshots.sql', '0033_brain_provider_bindings.sql',
   '0034_brain_registry_recovery.sql'] as const;
+export const recovery035Migrations = [...recovery033Migrations, '0035_brain_credential_issuance.sql'] as const;
+export const migrations = [...recovery035Migrations] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
-export const recovery033Migrations = migrations;
 const recovery033Manifest: ReadonlyMap<string, string> = new Map([
   ['0001_identity.sql', 'dc7e3bab2aff931fe0b551054d567230e1eec83fe88a50026559d75b9fbcb9b0'],
   ['0002_brain.sql', '2a96f2a1ca7b4ecc1e822460801891d1bf7512a702ae0595aa4324475d0f3a40'],
@@ -330,11 +331,18 @@ const recovery033Manifest: ReadonlyMap<string, string> = new Map([
   ['0034_brain_registry_recovery.sql', '015b7e78bbeab47bde1b3c0d6ea9a54514b1be122d480a8fd113210941e9316a'],
 ]);
 
+const recovery035Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery033Manifest,
+  ['0035_brain_credential_issuance.sql', '0d0105e2a71f85e70cd1262ca0ca2898bc86dae05d796f0957534a3548b8026e'],
+]);
+
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys,
-  release?: 'recovery/014' | 'recovery/033'): Promise<void> {
+  release?: 'recovery/014' | 'recovery/033' | 'recovery/035'): Promise<void> {
   // SQL files are a deployment artifact next to src or two directories above the emitted module.
   const directory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';
-  const registered = release === 'recovery/014' ? [...migrationsThroughS3, recoveryScript] as const : migrations;
+  const registered = release === 'recovery/014' ? [...migrationsThroughS3, recoveryScript] as const
+    : release === 'recovery/033' ? recovery033Migrations
+      : release === 'recovery/035' ? recovery035Migrations : migrations;
   const scripts = new Map(await Promise.all(registered.map(async name => {
     const sql = await readFile(new URL(directory + name, import.meta.url), 'utf8');
     return [name, { sql, digest: sha256(sql) }] as const;
@@ -357,18 +365,21 @@ export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMig
         && history.rows.every((row, i) => row.name === candidate[i]));
       if (!manifest) return deny('recovery_014_unapproved_prefix');
       names = manifest;
-    } else if (release === 'recovery/033') {
-      if (history.rows.length !== migrations.length - 1 && history.rows.length !== migrations.length) {
-        return deny('recovery_033_unapproved_prefix');
+    } else if (release === 'recovery/033' || release === 'recovery/035') {
+      const legacy = release === 'recovery/033';
+      const manifest = legacy ? recovery033Manifest : recovery035Manifest;
+      names = legacy ? recovery033Migrations : recovery035Migrations;
+      const failure = legacy ? 'recovery_033' : 'recovery_035';
+      if (history.rows.length !== names.length - 1 && history.rows.length !== names.length) {
+        return deny(failure + '_unapproved_prefix');
       }
-      if (recovery033Manifest.size !== migrations.length || migrations.some((name, index) => {
-        const pinned = recovery033Manifest.get(name);
+      if (manifest.size !== names.length || names.some((name, index) => {
+        const pinned = manifest.get(name);
         const packaged = scripts.get(name)?.digest;
         const previous = history.rows[index];
         return !pinned || packaged !== pinned || (previous !== undefined
           && (previous.ordinal !== index + 1 || previous.name !== name || previous.digest !== pinned));
-      })) return deny('recovery_033_manifest_mismatch');
-      names = recovery033Migrations;
+      })) return deny(failure + '_manifest_mismatch');
     }
     if (history.rows.length > names.length) return deny('unknown_migration_history');
     for (const [index, name] of names.entries()) {
@@ -392,7 +403,7 @@ export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMig
     // exists for both approved inputs (0033 and 0034) and satisfies the gate CHECK atomically.
     // It also takes a new registry incarnation, so every ticket issued in the snapshot is stale (design §2, §3.2);
     // a plain flag update would let Recovery.restore keep the snapshot incarnation.
-    if (release === 'recovery/033') {
+    if (release === 'recovery/033' || release === 'recovery/035') {
       await sql.query('SELECT v2.begin_registry_restore()');
     }
   }));

@@ -48,6 +48,7 @@ import { ArtifactEncryption, readArtifact } from '../../src/persistence/brain.ts
 import { FileDenialJournal, Recovery } from '../../src/persistence/journal.ts';
 import type { Denial } from '../../src/persistence/journal.ts';
 import { PolicyAdmin, PolicyDenied, PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
+import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
 import { policyPool, policyServiceCases } from './policy-services.ts';
 import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
 import { s5PolicyCases } from './s5-policy.ts';
@@ -338,7 +339,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   const journal = new FileDenialJournal(ledgerDir, join(witnessDir, 'head.json'), randomBytes(32));
   await journal.initialize();
 
-  function databaseUri(db: string, user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer', applicationName?: string) {
+  function databaseUri(db: string, user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer' | 'brain_broker' | 'brain_ingress' | 'brain_inventory_verifier', applicationName?: string) {
     const url = new URL(container.getConnectionUri());
     url.pathname = '/' + db;
     if (user) {
@@ -348,21 +349,27 @@ void test('PostgreSQL + pgvector persistence and restore', {
     if (applicationName) url.searchParams.set('application_name', applicationName);
     return url.toString();
   }
-  function pool(db = 'test', user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer', max = 1, applicationName?: string) {
+  function pool(db = 'test', user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer' | 'brain_broker' | 'brain_ingress' | 'brain_inventory_verifier', max = 1, applicationName?: string) {
     const result = postgresPool(databaseUri(db, user, applicationName), max);
     active.add(result);
     return result;
   }
-  const host = pool('postgres');
+  let host = pool('postgres');
   const admin = pool();
   let app = pool('test', 'app', 2);
   let recoveryPool = pool('test', 'recovery');
-  const runtimeAdmin = pool('test', 'runtime_admin', 2);
+  let runtimeAdmin = pool('test', 'runtime_admin', 2);
   await bootstrap(admin);
   await seed(admin);
   const recovery = () => new Recovery(recoveryPool, journal);
   let broker = fixtureBroker(app, journal);
-  await recovery().restore(head => Promise.resolve(assert.equal(head.sequence, 0)));
+  const restoreMain = async (db: string, reconcile?: (head: Awaited<ReturnType<typeof journal.head>>) => Promise<void>,
+    afterEntry?: (sequence: number) => Promise<void>) => {
+    const verifier = pool(db, 'brain_inventory_verifier');
+    try { await restoreEmptyFixture(recoveryPool, verifier, journal, reconcile, afterEntry); }
+    finally { await close(verifier); }
+  };
+  await restoreMain('test', head => Promise.resolve(assert.equal(head.sequence, 0)));
 
   async function issueFixtureContext(context: TenantContext, db = admin, authority = journal) {
     await provision(db, sql => seedFixtureIdentity(sql, context));
@@ -993,15 +1000,22 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await t.test('G4 S6a-2 Brain evidence origins and frozen partitions', suite =>
     brainSnapshotCases(suite, { broker, admin, worker: contexts.worker, foreign: contexts.b, path }));
 
-  // A-06 journals every registry revoke (Recovery.apply), so D1 runs on its own database and denial journal:
-  // those entries must not move the main suite's journal head.
+  // D1 and D2 share registry setup and use a database and denial journal dedicated to this suite.
   await t.test('G4 PR-D D1 Brain provider registry', async suite => {
     const name = 'v2_d1_registry';
+    const directory = join(temporary, 'd1-journal');
     await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
+    // The D1/D2 pools and main admin use all 16 reservations. Reopen the host after closing D1/D2.
+    await close(host);
+    await close(app);
+    await close(recoveryPool);
+    const mutationLogin = await withConnection(runtimeAdmin, async sql => String((await sql.query('SELECT session_user AS login')).rows[0]?.login));
+    await close(runtimeAdmin);
     const d1 = { admin: pool(name), app: pool(name, 'app', 2), route: pool(name, 'route_writer', 2), credential: pool(name, 'credential_writer', 2),
-      recovery: pool(name, 'recovery') };
+      recovery: pool(name, 'recovery'), brainBroker: pool(name, 'brain_broker', 2),
+      brainIngress: pool(name, 'brain_ingress', 2), brainClaim: pool(name, 'brain_ingress'),
+      inventoryVerifier: pool(name, 'brain_inventory_verifier', 2) };
     try {
-      const directory = join(temporary, 'd1-journal');
       await mkdir(join(directory, 'ledger'), { recursive: true, mode: 0o700 });
       await mkdir(join(directory, 'witness'), { mode: 0o700 });
       const d1Journal = new FileDenialJournal(join(directory, 'ledger'), join(directory, 'witness', 'head.json'), randomBytes(32));
@@ -1011,10 +1025,12 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await migrate(d1.admin);
       await seedDeployment(d1.admin);
       await seed(d1.admin);
-      await new Recovery(d1.recovery, d1Journal).restore(() => Promise.resolve());
+      // Fresh, non-restored DB. D1 needs its ordinary gate before D2 mappings can be provisioned.
+      await inspect(d1.admin, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton AND NOT restore_required'));
       const bound = (context: TenantContext) => issueFixtureContext(context, d1.admin, d1Journal);
       await brainProviderRegistryCases(suite, {
-        admin: d1.admin, app: d1.app, mutation: runtimeAdmin, route: d1.route, credential: d1.credential, recovery: d1.recovery,
+        admin: d1.admin, app: d1.app, mutationLogin, route: d1.route, credential: d1.credential, recovery: d1.recovery,
+        brainBroker: d1.brainBroker, brainIngress: d1.brainIngress, brainClaim: d1.brainClaim, inventoryVerifier: d1.inventoryVerifier,
         broker: fixtureBroker(d1.app, d1Journal), journal: d1Journal,
         owner: await bound(contexts.gogo), companyOwner: await bound(contexts.company),
         wrongActor: await bound(contexts.admission), foreignActor: await bound(contexts.b),
@@ -1022,7 +1038,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
       });
     } finally {
       await Promise.all(Object.values(d1).map(close));
+      await rm(directory, { recursive: true, force: true });
+      host = pool('postgres');
       await inspect(host, sql => sql.query(`DROP DATABASE ${name} WITH (FORCE)`));
+      app = pool('test', 'app', 2);
+      recoveryPool = pool('test', 'recovery');
+      runtimeAdmin = pool('test', 'runtime_admin', 2);
+      broker = fixtureBroker(app, journal);
     }
   });
 
@@ -1110,8 +1132,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
         'SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal'));
       assert.equal(after.rows.length, migrations.length);
       const registryRecovery = await readFile(new URL('../../migrations/0034_brain_registry_recovery.sql', import.meta.url), 'utf8');
-      assert.deepEqual(after.rows.at(-1), {
-        ordinal: migrations.length, name: '0034_brain_registry_recovery.sql', digest: sha256(registryRecovery),
+      assert.deepEqual(after.rows[31], {
+        ordinal: 32, name: '0034_brain_registry_recovery.sql', digest: sha256(registryRecovery),
       });
       assert.equal((await withConnection(db, sql => sql.query('SELECT count(*)::integer AS count FROM v2.brains'))).rows[0]?.count, 4);
       assert.equal(await brainRegistrySchemaDigest(db), await brainRegistrySchemaDigest(admin));
@@ -1144,7 +1166,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await migrate(admin);
       await seedDeployment(admin);
       await seed(admin);
-      await new Recovery(recover, journal).restore(() => Promise.resolve());
+      const verifier = pool('v2_s4a_ingress', 'brain_inventory_verifier');
+      try { await restoreEmptyFixture(recover, verifier, journal); }
+      finally { await close(verifier); }
       const db = { admin, app, runtimeAdmin, broker: fixtureBroker(app, journal) };
       await suite.test('S4a R-B-POS-1 Product B commits and replays only its own goal with one linked allow',
         () => productBCliCase(admin, app, journal));
@@ -1165,7 +1189,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const name = 'v2_s5_policy';
     await inspect(host, sql => sql.query('CREATE DATABASE v2_s5_policy'));
     const db = { admin: pool(name), app: pool(name, 'app', 2), single: pool(name, 'app', 1), recovery: pool(name, 'recovery'),
-      runtimeAdmin: pool(name, 'runtime_admin') };
+      runtimeAdmin: pool(name, 'runtime_admin'), inventoryVerifier: pool(name, 'brain_inventory_verifier') };
     try {
       await inspect(db.admin, sql => sql.query(`GRANT CREATE ON DATABASE v2_s5_policy TO v2_owner;
         GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
@@ -1185,7 +1209,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await t.test('V2-014 S6a-1 Brain execution resolver and authority', async suite => {
     await inspect(host, sql => sql.query('CREATE DATABASE v2_s6a1_brain'));
     const name = 'v2_s6a1_brain';
-    const db = { admin: pool(name), app: pool(name, 'app', 2), recovery: pool(name, 'recovery'), runtimeAdmin: pool(name, 'runtime_admin') };
+    const db = { admin: pool(name), app: pool(name, 'app', 2), recovery: pool(name, 'recovery'), runtimeAdmin: pool(name, 'runtime_admin'), inventoryVerifier: pool(name, 'brain_inventory_verifier') };
     try {
       await inspect(db.admin, sql => sql.query(`GRANT CREATE ON DATABASE v2_s6a1_brain TO v2_owner;
         GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
@@ -1374,7 +1398,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await t.test('V2-014 S3 policy services', async t2 => {
     const name = 'v2_policy_services';
     await inspect(host, sql => sql.query('CREATE DATABASE v2_policy_services'));
-    const [db, application, mutation, recover] = [pool(name), pool(name, 'app'), pool(name, 'runtime_admin'), pool(name, 'recovery')];
+    const [db, application, mutation, recover, inventoryVerifier] = [
+      pool(name), pool(name, 'app'), pool(name, 'runtime_admin'), pool(name, 'recovery'), pool(name, 'brain_inventory_verifier')];
     try {
       const ledger = join(temporary, 'policy-services');
       const entries = join(ledger, 'entries');
@@ -1387,7 +1412,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await seedDeployment(db);
       await seed(db);
       await policyServiceCases(t2, {
-        db, app: application, mutation, recoveryPool: recover, journal, personalOwner: contexts.personal,
+        db, app: application, mutation, recoveryPool: recover, inventoryVerifier, journal, personalOwner: contexts.personal,
         async seedGoal() {
           const path = { scope: gogo, goalId: 's3-receipt-goal' };
           const label = 's3-seed-goal';
@@ -1397,7 +1422,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
         },
       });
     } finally {
-      await Promise.all([close(recover), close(mutation), close(application), close(db)]);
+      await Promise.all([close(recover), close(mutation), close(application), close(db), close(inventoryVerifier)]);
       await inspect(host, sql => sql.query('DROP DATABASE v2_policy_services'));
     }
   });
@@ -1419,7 +1444,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
         GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
       await applyHistoricalMigrations(db, '0025_critique_attest_binding.sql');
       await seed(db);
-      await policyRecovery.restore(() => Promise.resolve());
+      await policyRecovery.restoreLegacy(() => Promise.resolve());
       const reader = fixtureBroker(application, denialJournal);
       const upgradePath = { ...path, goalId: 'pre-policy-existing' };
       const upgradeGoal = { ...goal, path: upgradePath };
@@ -1696,7 +1721,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
             const begun = latch();
             let delegatePid: unknown;
             const observed = policyPool(mutation, async (sql, statement, params) => {
-              if (statement.includes('v2.policy_mutation_fence')) {
+              if (statement.includes('pg_advisory_xact_lock_shared')) {
                 delegatePid = (await sql.query('SELECT pg_backend_pid() AS pid')).rows[0]?.pid;
                 begun.open();
               }
@@ -1709,7 +1734,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
             await expectBlocked(delegatePid, changerPid);
           } finally {
             change.resume();
-            await Promise.all([change.result, denied]);
+            const settled = await Promise.allSettled([change.result, denied]);
+            for (const result of settled) {
+              if (result.status === 'rejected') throw result.reason;
+            }
           }
           await assertDenied(label);
         }
@@ -4868,14 +4896,14 @@ void test('PostgreSQL + pgvector persistence and restore', {
     broker = fixtureBroker(app, journal);
     const copy = new BrainQueries(broker);
     await assert.rejects(copy.documents(contexts.gogo, 'knowledge', gogo, 'brain'), /denial_authority_unavailable/);
-    await assert.rejects(recovery().restore(() => assert.fail('interrupted restore reconciled'), n => {
+    await assert.rejects(restoreMain('v2_copy', () => assert.fail('interrupted restore reconciled'), n => {
       assert.equal(n, 1);
       throw new Error('interrupt replay');
     }), /interrupt replay/);
     await assert.rejects(copy.documents(contexts.gogo, 'knowledge', gogo, 'brain'), /denial_authority_unavailable/);
-    await assert.rejects(recovery().restore(() => Promise.reject(new Error('missing retained key'))), /missing retained key/);
+    await assert.rejects(restoreMain('v2_copy', () => Promise.reject(new Error('missing retained key'))), /missing retained key/);
     await assert.rejects(copy.documents(contexts.gogo, 'knowledge', gogo, 'brain'), /denial_authority_unavailable/);
-    await recovery().restore(async head => {
+    await restoreMain('v2_copy', async head => {
       assert.equal(head.sequence, 3);
       await inspect(copyAdmin, async sql => {
         const state = await sql.query(`SELECT (SELECT count(*) FROM v2.denials) AS denials,

@@ -310,7 +310,7 @@ class Run {
         const selected = context.principal.subject.principalId === reviewer.principalId ? options.alternate : options.user ?? ds.owner;
         return Promise.resolve(selected && { kind: 'principal', principalId: context.principal.subject.principalId, secret: selected.token });
       },
-      routes: async verify => {
+      routes: async (_minted, _resolveBound, verify) => {
         state.routes++;
         const target = await this.gatewayTarget({ verifySearchAuthorization: verify }, ds, options);
         const adapter: BrainAdapter = { get activatedManifest() { return target.adapter.activatedManifest; },

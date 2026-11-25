@@ -1637,6 +1637,16 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
         functionGuard('consume_brain_read_ticket_v2', [['AND t.invocation_digest_v1 = invocation_digest', '']]),
         sql => mutantConsume(sql, phase.ticket, brainInvocationDigest({ ...invocation,
           activityId: 'mutant-unspent', callerScopeId: productBScopeId })));
+      // F-01 FAIL-before on real PostgreSQL: a peer pinned to another login (a stale pin after the
+      // workload moved) presents this workload's valid ticket. Only the 0036 login predicate refuses it.
+      await check('peer-login', 'stale peer login receives zero mappings',
+        functionGuard('consume_brain_read_ticket_v2', [['AND t.worker_login::text COLLATE "C" = peer_worker_login COLLATE "C"', '']]),
+        async sql => {
+          await sql.query(brokerLogin);
+          const result = await sql.query(`SELECT consume_id FROM v2.consume_brain_read_ticket_v2($1,'d2-worker-workload',
+            'v2_stale_pin_fixture',$2,jsonb_populate_record(NULL::v2.brain_read_head,$3))`, [phase.ticket, phase.hash, await proof()]);
+          return result.rowCount === 1;
+        });
       await check('actor', 'inactive actor receives zero mappings',
         functionGuard('brain_issuance_live', [['AND b.active AND', 'AND']]), async sql => {
           assert.equal((await sql.query("UPDATE v2.identity_bindings SET active=false WHERE channel='worker' AND external_digest=$1",

@@ -136,6 +136,21 @@ transaction ID prevents later minting. The TypeScript issuance path rolls the tr
 Only CI positive controls set the deployment approval. D2b owns the authenticated broker and ingress, transport and activation.
 S-09 continues to govern D1 admission.
 
+D2b-1 (migration 0036) binds consume to the mTLS peer: the broker passes the pinned `{workerLogin, workloadId}`
+to `consume_brain_read_ticket_v2`, which compares the ticket's login under `lock_brain_worker_binding` (`FOR SHARE`
+on the roster row); the broker can no longer execute the 0035 consume. The D2b-1 fixture proves mTLS, framing
+and the SQL boundary only. Its CA builder and worker client share one UID, so it does not prove broker key custody.
+Owner decision 2026-11-25: that proof moves to D4 on the deployed topology — the worker UID is refused when it opens
+the broker key, and the key sits on a broker-only tmpfs owned by the broker UID with mode `0400`.
+
+Open for D2b-2/D4 (P3, Fable review of #136): `commit_brain_jwt_issue` (0035) does not lock the roster row, so a
+rebind between the consume and issue commits is caught only by the unlocked `EXISTS` in `brain_issuance_live`;
+`O_NOFOLLOW` covers only the last path component and checks no UID, so a symlinked secret mount (Kubernetes style)
+reads as unavailable; the 64-connection cap counts sockets before the handshake, so a process in the socket's group
+can hold every slot for 5 s each; the integration fixture configures the proxy on `https.globalAgent` instead of
+`--use-env-proxy`, while production uses `agent: false`; the unbound 0035 consume still exists with EXECUTE revoked
+from the broker — drop it in a later migration.
+
 **0036 · Broker peer binding.** Stop accepting requests and drain the old broker before migrating.
 Migration 0036 revokes broker access to the previous consume function in the same transaction that
 grants access to `consume_brain_read_ticket_v2`. Start the updated broker before reopening requests.

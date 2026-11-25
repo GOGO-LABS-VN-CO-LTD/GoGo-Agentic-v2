@@ -104,3 +104,36 @@ void test('GOGO-82 T5 runGuest refuses a qcow2 that is not self-contained before
     });
   }
 });
+
+void test('GOGO-82 review F-02 host commands of one slot share one decreasing deadline', () => {
+  let clock = 0;
+  const timeouts: [string, number][] = [];
+  const pinned = image('shared deadline');
+  const host: GuestHost = {
+    run: (tool, _args, { timeout }) => {
+      timeouts.push([tool, timeout]);
+      if (tool === 'curl') { clock += 200_000; return Buffer.alloc(0); }
+      clock += 50_000;
+      if (tool === 'sha256sum') return Buffer.from(pinned.sha256 + '  guest.qcow2\n');
+      if (tool === 'qemu-img') return Buffer.from('{"format":"qcow2"}');
+      return Buffer.alloc(0);
+    },
+    boot: () => { throw new Error('stop before boot'); },
+    now: () => clock,
+  };
+  // chmod needs the downloaded file; stopping at boot is enough to read every host timeout.
+  assert.throws(() => runGuest(pinned, input, { ...host, run: (tool, args, options) => {
+    if (tool === 'curl') writeFileSync(join(options.cwd, 'guest.qcow2'), 'x');
+    return host.run(tool, args, options);
+  } }), /stop before boot/);
+  // The download keeps its own limit and does not draw on the 180 s host deadline.
+  assert.deepEqual(timeouts.map(([tool, timeout]) => tool === 'curl' ? [tool, 'own'] : [tool, timeout]),
+    [['xorriso', 180_000], ['curl', 'own'], ['sha256sum', 130_000], ['qemu-img', 80_000]]);
+  const slow: GuestHost = { ...host, run: (tool, args, options) => {
+    if (tool === 'curl') writeFileSync(join(options.cwd, 'guest.qcow2'), 'x');
+    clock += tool === 'curl' ? 0 : 100_000;
+    return tool === 'sha256sum' ? Buffer.from(pinned.sha256 + '  guest.qcow2\n') : Buffer.alloc(0);
+  } };
+  timeouts.length = 0;
+  assert.throws(() => runGuest(pinned, input, slow), /host deadline exceeded/);
+});

@@ -119,8 +119,12 @@ export interface GuestInput { head: string; pack: Buffer; script: string }
 export interface GuestHost {
   run(tool: string, args: string[], options: { cwd: string; timeout: number }): Buffer;
   boot(directory: string): string;
+  /** Clock for the shared host deadline; tests inject one. Defaults to Date.now. */
+  now?(): number;
 }
 
+// ONE deadline shared by every non-download host command of a slot (xorriso, sha256sum, qemu-img): each
+// command gets only the time the slot has left, so the host part of a slot never exceeds this (review F-02).
 export const hostTimeout = 180_000;
 export const downloadMaxTime = 300;
 // The process limit stays above curl's own limit so curl reports the timeout and exits first.
@@ -136,7 +140,14 @@ export const systemHost: GuestHost = {
 // Shared by per-PR admission and the image smoke: download, verify and boot one pinned image.
 export function runGuest(image: GuestImage, input: GuestInput, host: GuestHost = systemHost) {
   const directory = mkdtempSync(join(tmpdir(), 'admission-guest-'));
-  const runHost = (tool: string, args: string[], timeout = hostTimeout) => host.run(tool, args, { cwd: directory, timeout });
+  const now = () => host.now?.() ?? Date.now();
+  let hostLeft = hostTimeout;
+  const runHost = (tool: string, args: string[]) => {
+    if (hostLeft <= 0) throw new Error('Admission guest host deadline exceeded');
+    const started = now();
+    try { return host.run(tool, args, { cwd: directory, timeout: hostLeft }); }
+    finally { hostLeft -= Math.max(0, now() - started); }
+  };
   try {
     const seed = join(directory, 'seed');
     mkdirSync(seed);
@@ -146,8 +157,9 @@ export function runGuest(image: GuestImage, input: GuestInput, host: GuestHost =
     copyFileSync(new URL('./guest.sh', import.meta.url), join(seed, 'guest.sh'));
     // Only the seed is attached. No host filesystem, command files, socket, credentials or NIC.
     runHost('xorriso', ['-as', 'mkisofs', '-quiet', '-r', '-J', '-V', 'ADMISSION', '-o', 'seed.iso', seed]);
-    runHost('curl', ['--fail', '--silent', '--show-error', '--proto', '=https', '--max-filesize', '4294967296',
-      '--max-time', String(downloadMaxTime), '--output', 'guest.qcow2', '--url', image.url], downloadTimeout);
+    // The download keeps its own limit and does not draw on the shared host deadline.
+    host.run('curl', ['--fail', '--silent', '--show-error', '--proto', '=https', '--max-filesize', '4294967296',
+      '--max-time', String(downloadMaxTime), '--output', 'guest.qcow2', '--url', image.url], { cwd: directory, timeout: downloadTimeout });
     if (runHost('sha256sum', ['guest.qcow2']).toString().split(/\s/, 1)[0] !== image.sha256) {
       throw new Error('Admission guest image digest mismatch');
     }

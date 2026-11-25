@@ -27,6 +27,8 @@ export function localImageHost(qcow2: string, base: GuestHost = systemHost): Gue
       return Buffer.alloc(0);
     },
     boot: directory => base.boot(directory),
+    // Self-acceptance runs on the same shared host deadline as admission.
+    now: () => base.now?.() ?? Date.now(),
   };
 }
 

@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createSecureServer } from 'node:http2';
 import type { Http2SecureServer as Server2 } from 'node:http2';
 import { createServer as createNetServer } from 'node:net';
 import type { Server as NetServer, Socket } from 'node:net';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -224,19 +224,43 @@ for (const label of ['missingCert', 'foreignCa'] as const) {
   });
 }
 
+// Review F-01 (#131 delta): the admission guest runs this file as user `admission` with safe.directory only
+// for its root-owned checkout, so the fixture never reads Git metadata of the source tree. It copies the
+// observer bytes into a temporary directory owned by the test user and builds a fresh repository there.
+const isolatedGit = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+function observerFixture(sourceRoot: string, target: string) {
+  for (const file of observerSources) {
+    mkdirSync(dirname(join(target, file)), { recursive: true });
+    copyFileSync(join(sourceRoot, file), join(target, file));
+  }
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: target, env: isolatedGit, stdio: 'pipe' });
+  git('init', '--quiet', '--template=');
+  git('add', '--', ...observerSources);
+  git('-c', 'user.name=br20', '-c', 'user.email=br20@fixture.invalid', '-c', 'commit.gpgsign=false',
+    'commit', '--quiet', '--no-verify', '-m', 'BR-20 observer fixture');
+}
+
 void test('BR-20 observer digest survives relocation and binds PostgreSQL readback', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'br20-observer-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // A source without any Git metadata: the fixture must not depend on the checkout's repository or its owner.
+  const plain = join(dir, 'plain');
+  for (const file of observerSources) {
+    mkdirSync(dirname(join(plain, file)), { recursive: true });
+    copyFileSync(join(repoRoot, file), join(plain, file));
+  }
+  assert.equal(existsSync(join(plain, '.git')), false);
   const first = join(dir, 'first');
   const second = join(dir, 'second');
-  execFileSync('git', ['clone', '--quiet', '--shared', '--no-checkout', repoRoot, first]);
+  observerFixture(plain, first);
   const postgres = 'src/persistence/postgres.ts';
-  execFileSync('git', ['restore', '--source=HEAD', '--staged', '--worktree', '--', ...observerSources], { cwd: first });
   assertObserversClean(first);
   const original = digestObservers(first);
+  await t.test('same bytes as the running observer files', () => assert.equal(original, digestObservers(repoRoot)));
   renameSync(first, second);
   const relocated = digestObservers(second);
   await t.test('same bytes in another checkout', () => assert.equal(relocated, original));
+  assertObserversClean(second);
   appendFileSync(join(second, postgres), '\n// BR-20 readback mutant\n');
   await t.test('changed readback bytes', () => assert.notEqual(digestObservers(second), relocated));
   await t.test('dirty readback source', () => assert.throws(() => assertObserversClean(second), /observer files differ/));

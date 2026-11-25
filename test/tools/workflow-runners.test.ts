@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
 
 // Issue #132 (Owner 2026-11-25): GitHub-hosted runners are blocked by billing; jobs move to the Mac mini
 // pool where they may, otherwise to Sengi or Blacksmith. Three rules hold whatever the assignment:
-// (a) candidate code never runs on a self-hosted host (Owner 2026-11-22, ci.yml `v2`);
+// (a) candidate code never runs on a self-hosted host (Owner 2026-11-22, ci.yml `v2`), EXCEPT the named
+//     ci.yml pool jobs below (`ciPoolJobs`, Owner 2026-11-25 "Làm đi", TEMPORARY until GitHub billing
+//     recovers, revert before the supervised pilot);
 // (b) the App key (`ADMISSION_APP_PRIVATE_KEY`, environment `trusted-admission`) never reaches one;
 // (c) the admission guest needs Linux KVM.
 // On pull_request (and any push or dispatch from a branch) the workflow YAML is itself candidate input,
@@ -25,9 +30,17 @@ const sengi = 'sengi-basic-2-ubuntu-2404';
 // Owner design (R03-SEC-01b): the brain-real job checks out an authorized candidate on its own guarded group.
 const brainRealRunner = { group: 'brain-real', labels: ['self-hosted', 'macOS', 'ARM64'] };
 
+// Owner 2026-11-25 ("Làm đi", dev/policy/decisions-log.md, issue #132): TEMPORARY, during V2 development and
+// until GitHub billing recovers, these ci.yml jobs run PR candidate code on `gogo-pool` to cut Blacksmith
+// billing. Revert before the supervised pilot. The exception lifts only the candidate rules (branch-controlled
+// YAML, develop guard, candidate reference, candidate checkout ref); the App key, secrets and environment
+// rules still apply, and only on this exact runner. Shards that need Linux stay in `integration-suite-linux`.
+const ciPoolJobs = ['scope', 'v2', 'integration-suite', 'integration'] as const;
+const ciCandidateRef = '${{ github.event.pull_request.head.sha || github.sha }}';
+
 const expected: Record<string, Record<string, unknown>> = {
   'brain-real.yml': { preflight: blacksmith, 'brain-real': brainRealRunner },
-  'ci.yml': { scope: blacksmith, v2: blacksmith, 'integration-suite': blacksmith, integration: blacksmith },
+  'ci.yml': { scope: macMini, v2: macMini, 'integration-suite': macMini, 'integration-suite-linux': blacksmith, integration: macMini },
   // Unchanged by #132 (KVM + R2 secret): still on the blocked hosted label until the Owner decides.
   'guest-image-build.yml': { refuse: 'ubuntu-24.04', build: 'ubuntu-24.04' },
   'guest-kvm-probe.yml': { refuse: blacksmith, probe: blacksmith },
@@ -131,17 +144,21 @@ function violations(workflows: Map<string, Workflow>): string[] {
       if (!selfHosted(runsOn)) continue;
       // Named exception, exact runner only: candidate references are allowed; every other rule still applies.
       const brainReal = file === 'brain-real.yml' && name === 'brain-real' && JSON.stringify(runsOn) === JSON.stringify(brainRealRunner);
+      // Named exception (Owner 2026-11-25, TEMPORARY): see `ciPoolJobs`. Secrets/environment/App key still checked.
+      const ciPool = file === 'ci.yml' && (ciPoolJobs as readonly string[]).includes(name)
+        && JSON.stringify(runsOn) === JSON.stringify(macMini);
       const foreign = on.filter(trigger => !allowedTriggers.has(trigger));
-      if (foreign.length) found.push(`${where}: self-hosted in a workflow whose YAML a branch controls (${foreign.join(', ')})`);
-      if ((on.includes('workflow_dispatch') || on.includes('pull_request_target')) && !guarded(workflow.jobs, name)) {
+      if (!ciPool && foreign.length) found.push(`${where}: self-hosted in a workflow whose YAML a branch controls (${foreign.join(', ')})`);
+      if (!ciPool && (on.includes('workflow_dispatch') || on.includes('pull_request_target')) && !guarded(workflow.jobs, name)) {
         found.push(`${where}: self-hosted job without a develop guard`);
       }
       if (/secrets\.|"environment"/.test(text)) found.push(`${where}: self-hosted job reads secrets or an environment`);
-      if (!brainReal && candidateExpression.test(text)) found.push(`${where}: self-hosted job references candidate code`);
+      if (!brainReal && !ciPool && candidateExpression.test(text)) found.push(`${where}: self-hosted job references candidate code`);
       for (const step of steps(job)) {
         if (typeof step.uses !== 'string' || !step.uses.startsWith('actions/checkout@')) continue;
         const ref = (step.with as { ref?: unknown } | undefined)?.ref;
-        if (typeof ref !== 'string' || !(brainReal ? brainRealRefs : trustedRefs).has(ref)) {
+        const allowed = brainReal ? brainRealRefs : ciPool ? new Set([ciCandidateRef]) : trustedRefs;
+        if (typeof ref !== 'string' || !allowed.has(ref)) {
           found.push(`${where}: self-hosted checkout of ${typeof ref === 'string' ? ref : JSON.stringify(ref ?? 'the default ref')}`);
         }
       }
@@ -161,6 +178,11 @@ void test('#132 every job runs on its decided runner', () => {
 
 // The exact condition of every self-hosted job that has one (whitespace folded), so a widened guard is a diff here.
 const expectedConditions: Record<string, string> = {
+  // ci.yml pool jobs (Owner 2026-11-25, TEMPORARY): no develop guard by design; listed so a change is a diff here.
+  'ci.yml#scope': '',
+  'ci.yml#v2': "${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.v2 != 'false') }}",
+  'ci.yml#integration-suite': "${{ !cancelled() && needs.scope.outputs.integration_matrix_pool != '' }}",
+  'ci.yml#integration': '${{ always() }}',
   'brain-real.yml#brain-real': "github.ref == 'refs/heads/develop' && github.ref_protected && " +
     "needs.preflight.outputs.attempt == github.run_attempt && ((needs.preflight.outputs.operation == 'real' && " +
     "needs.preflight.outputs.authorization == 'granted' && needs.preflight.outputs.contract == 'legacy') || " +
@@ -207,10 +229,37 @@ void test('#132 the invariant catches each forbidden placement', () => {
     change(workflows.get(file) as Workflow);
     return violations(workflows);
   };
-  const scope = mutate('ci.yml', workflow => { (workflow.jobs.scope as Job)['runs-on'] = macMini; });
-  assert.ok(scope.some(line => line.startsWith('ci.yml#scope: self-hosted in a workflow whose YAML a branch controls')), scope.join('\n'));
+  // The ci.yml pool exception (Owner 2026-11-25) is exact: job name, runner and checkout ref; it never lifts
+  // the App key, secrets or environment rules.
+  const linux = mutate('ci.yml', workflow => { (workflow.jobs['integration-suite-linux'] as Job)['runs-on'] = macMini; });
+  assert.ok(linux.some(line => line.startsWith('ci.yml#integration-suite-linux: self-hosted in a workflow whose YAML a branch controls')), linux.join('\n'));
+  assert.ok(linux.includes('ci.yml#integration-suite-linux: self-hosted job references candidate code'), linux.join('\n'));
   const v2 = mutate('ci.yml', workflow => { (workflow.jobs.v2 as Job)['runs-on'] = ['self-hosted', 'macOS']; });
   assert.ok(v2.some(line => line.startsWith('ci.yml#v2: self-hosted job references candidate code')), v2.join('\n'));
+  const brainGroup = mutate('ci.yml', workflow => { (workflow.jobs.scope as Job)['runs-on'] = brainRealRunner; });
+  assert.ok(brainGroup.some(line => line.startsWith('ci.yml#scope: self-hosted in a workflow whose YAML a branch controls')), brainGroup.join('\n'));
+  const added = mutate('ci.yml', workflow => { workflow.jobs.extra = { 'runs-on': macMini, steps: [{ run: 'true' }] }; });
+  assert.deepEqual(added, ['ci.yml#extra: self-hosted in a workflow whose YAML a branch controls (pull_request, push)',
+    'ci.yml#extra: self-hosted job without a develop guard']);
+  const poolSecret = mutate('ci.yml', workflow => { (workflow.jobs.v2 as Job).env = { K: '${{ secrets.K }}' }; });
+  assert.deepEqual(poolSecret, ['ci.yml#v2: self-hosted job reads secrets or an environment']);
+  const poolEnvironment = mutate('ci.yml', workflow => { (workflow.jobs['integration-suite'] as Job).environment = 'trusted-admission'; });
+  assert.deepEqual(poolEnvironment, ['ci.yml#integration-suite: App key job must run on an ephemeral Sengi/Blacksmith VM',
+    'ci.yml#integration-suite: self-hosted job reads secrets or an environment']);
+  const poolKey = mutate('ci.yml', workflow => { (workflow.jobs.scope as Job).env = { ADMISSION_APP_PRIVATE_KEY: 'x' }; });
+  assert.deepEqual(poolKey, ['ci.yml#scope: App key job must run on an ephemeral Sengi/Blacksmith VM']);
+  const poolCheckout = mutate('ci.yml', workflow => {
+    const step = steps(workflow.jobs.v2 as Job).find(entry => String(entry.uses).startsWith('actions/checkout@'));
+    (step?.with as Record<string, unknown>).ref = '${{ github.head_ref }}';
+  });
+  assert.deepEqual(poolCheckout, ['ci.yml#v2: self-hosted checkout of ${{ github.head_ref }}']);
+  // The same jobs in any other PR-triggered workflow file get no exception.
+  const copied = loadWorkflows();
+  copied.set('ci-copy.yml', structuredClone(copied.get('ci.yml') as Workflow));
+  const copy = violations(copied).filter(line => line.startsWith('ci-copy.yml#'));
+  for (const name of ciPoolJobs) {
+    assert.ok(copy.some(line => line.startsWith(`ci-copy.yml#${name}: self-hosted in a workflow whose YAML a branch controls`)), copy.join('\n'));
+  }
   const publish = mutate('trusted-admission-publish.yml', workflow => { (workflow.jobs.publish as Job)['runs-on'] = macMini; });
   assert.ok(publish.includes('trusted-admission-publish.yml#publish: App key job must run on an ephemeral Sengi/Blacksmith VM'));
   assert.ok(publish.includes('trusted-admission-publish.yml#publish: self-hosted job reads secrets or an environment'));
@@ -272,4 +321,79 @@ void test('#132 self-hosted detection covers group, label list and inline label 
   assert.ok(!selfHosted(blacksmith));
   assert.ok(!selfHosted(sengi));
   assert.ok(!selfHosted('ubuntu-24.04'));
+});
+
+void test('#132 ci.yml pool jobs check Docker before using it and the Linux job mirrors the pool steps', () => {
+  const jobs = loadWorkflows().get('ci.yml')?.jobs ?? assert.fail('ci.yml missing');
+  const names = (job: Job) => steps(job).map(step => String(step.name ?? step.uses));
+  for (const name of ['v2', 'integration-suite']) {
+    const list = names(jobs[name] as Job);
+    const check = list.indexOf('Check Docker on the runner');
+    assert.equal(check, 1, `${name}: Docker check right after checkout`);
+    const firstDocker = steps(jobs[name] as Job).findIndex(step => /\bdocker run\b|npm run|npm ci|find-ci-receipt/.test((typeof step.run === 'string' ? step.run : '')) && step.name !== 'Check Docker on the runner');
+    assert.ok(firstDocker > check, `${name}: Docker check precedes the first Docker use`);
+  }
+  const check = steps(jobs.v2 as Job).find(step => step.name === 'Check Docker on the runner');
+  assert.match(String(check?.run), /docker info/);
+  assert.match(String(check?.run), /exit 1/);
+  // The macOS-only env exports leave Blacksmith unchanged.
+  assert.match(String(check?.run), /if \[\[ "\$RUNNER_OS" == macOS \]\]; then[\s\S]*GITHUB_ENV[\s\S]*fi/);
+  assert.deepEqual(names(jobs.v2 as Job).slice(0, 4),
+    ['actions/checkout@v4', 'Check Docker on the runner', 'Check Docker workspace binds', 'Look up successful V2 verification for this SHA']);
+  const pool = jobs['integration-suite'] as Job;
+  const linux = jobs['integration-suite-linux'] as Job;
+  assert.deepEqual(linux.steps, pool.steps);
+  assert.deepEqual(linux.permissions, pool.permissions);
+  assert.deepEqual(linux.env, pool.env);
+  assert.equal(linux['timeout-minutes'], pool['timeout-minutes']);
+  assert.deepEqual(jobs.integration?.needs, ['scope', 'integration-suite', 'integration-suite-linux']);
+});
+
+void test('#132 ci.yml cancels a superseded PR run but never a push or dispatch run', () => {
+  const workflow = loadWorkflows().get('ci.yml') as Workflow & { concurrency?: Record<string, unknown> };
+  assert.deepEqual(workflow.concurrency, {
+    group: "ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}",
+    'cancel-in-progress': "${{ github.event_name == 'pull_request' }}",
+  });
+});
+
+void test('#132 the Docker check fails clearly without a daemon and exports the endpoint only on macOS', t => {
+  const jobs = loadWorkflows().get('ci.yml')?.jobs ?? assert.fail('ci.yml missing');
+  const script = String(steps(jobs['integration-suite'] as Job).find(step => step.name === 'Check Docker on the runner')?.run);
+  const directory = mkdtempSync(join(tmpdir(), 'docker-check-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  // A fake CLI: DAEMON=down fails version/info; context inspect prints the Colima socket.
+  writeFileSync(join(directory, 'docker'), '#!/bin/sh\ncase "$1" in\n' +
+    '  version|info) test "$DAEMON" = up && echo "$1 ok" ;;\n' +
+    '  context) case "$2" in show) echo colima ;; ls) echo colima ;; *) echo unix:///Users/runner/.colima/default/docker.sock ;; esac ;;\n' +
+    'esac\n', { mode: 0o700 });
+  // PATH holds only the fake CLI (or nothing), so a real host Docker never leaks in; the script needs builtins only.
+  const empty = mkdtempSync(join(tmpdir(), 'docker-check-empty-'));
+  t.after(() => rmSync(empty, { recursive: true, force: true }));
+  const run = (env: Record<string, string>, withDocker = true) => {
+    const githubEnv = join(empty, `env-${Math.random()}`);
+    writeFileSync(githubEnv, '');
+    const result = spawnSync('/bin/bash', ['-ec', script], { encoding: 'utf8', env: {
+      PATH: withDocker ? directory : join(empty, 'none'), GITHUB_ENV: githubEnv,
+      RUNNER_NAME: 'r', RUNNER_ARCH: 'ARM64', ...env } });
+    assert.ifError(result.error);
+    return { status: result.status, out: result.stdout, exported: readFileSync(githubEnv, 'utf8') };
+  };
+  const missing = run({ RUNNER_OS: 'macOS', DAEMON: 'up' }, false);
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.out, /::error::Docker CLI not found/);
+  const down = run({ RUNNER_OS: 'macOS', DAEMON: 'down' });
+  assert.notEqual(down.status, 0);
+  assert.match(down.out, /::error::Docker daemon unreachable/);
+  assert.equal(down.exported, '');
+  const linux = run({ RUNNER_OS: 'Linux', DAEMON: 'up' });
+  assert.equal(linux.status, 0, linux.out);
+  assert.equal(linux.exported, '');
+  const mac = run({ RUNNER_OS: 'macOS', DAEMON: 'up' });
+  assert.equal(mac.status, 0, mac.out);
+  assert.equal(mac.exported, 'DOCKER_HOST=unix:///Users/runner/.colima/default/docker.sock\n' +
+    'TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock\nTESTCONTAINERS_HOST_OVERRIDE=127.0.0.1\n');
+  const preset = run({ RUNNER_OS: 'macOS', DAEMON: 'up', DOCKER_HOST: 'unix:///tmp/d.sock' });
+  assert.match(preset.exported, /^DOCKER_HOST=unix:\/\/\/tmp\/d\.sock\n/);
+  assert.notEqual(run({ RUNNER_OS: 'macOS', DAEMON: 'up', DOCKER_HOST: 'tcp://1.2.3.4:2375' }).status, 0);
 });

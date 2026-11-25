@@ -2,11 +2,21 @@ import { appendFileSync } from 'node:fs';
 
 const temporalGate = 'Temporal integration';
 
+/**
+ * Where a shard runs (issue #132, Owner 2026-11-25 TEMPORARY until GitHub billing recovers; revert before the
+ * supervised pilot). `pool` = the self-hosted macOS ARM64 `gogo-pool` job `integration-suite`; anything else,
+ * including a missing field, = the Blacksmith Linux job `integration-suite-linux`. A new shard therefore lands
+ * on Blacksmith unless someone shows it runs on macOS and names `pool` here.
+ */
+export type ShardRunner = 'pool' | 'blacksmith';
+
 export const integrationShards = [
   {
     name: 'integration-postgres',
     kind: 'postgres',
     gate: 'Reject a skipped or empty integration run',
+    // Testcontainers over the Docker socket only; pinned image index has linux/arm64.
+    runner: 'pool',
   },
   {
     name: 'integration-temporal-lifecycle',
@@ -15,6 +25,7 @@ export const integrationShards = [
     script: 'test:temporal-lifecycle:it',
     title: 'Temporal 1.32.2 and PostgreSQL durable Goal lifecycle',
     minimum: 23,
+    runner: 'pool',
   },
   {
     name: 'integration-temporal-workflow',
@@ -23,6 +34,7 @@ export const integrationShards = [
     script: 'test:temporal-workflow:it',
     title: 'Workflow behavior on the pinned Temporal server',
     minimum: 15,
+    runner: 'pool',
   },
   {
     // R03 2b (F-04): Brain reauthorization through the reasoning Activity on the pinned server.
@@ -32,11 +44,14 @@ export const integrationShards = [
     script: 'test:temporal-brain:it',
     title: 'F-04 Brain reauthorization through Temporal on the pinned server',
     minimum: 1,
+    runner: 'pool',
   },
   {
     name: 'integration-launcher',
     kind: 'launcher',
     gate: 'Supervised read-only launcher integration',
+    // Not measured on macOS: /usr/bin/docker default, host tmpdir bind read by uid 10001 through the Mac VM.
+    runner: 'blacksmith',
   },
   {
     // G5 #18 slice 1 (design Rev 2, Owner-go 2026-11-22): supervised stop on real Docker.
@@ -47,6 +62,8 @@ export const integrationShards = [
     title: 'G5 supervised stop',
     minimum: 5,
     requiredCase: 'VerifiedStopUnder20ContendedRuns',
+    // Linux only: the descendant oracle reads host /proc (test/integration/execution-stop.test.ts:41-49, 93).
+    runner: 'blacksmith',
   },
   {
     // G5 #19 slice 2: full-migration PostgreSQL lease fencing and linked-worktree recovery.
@@ -57,12 +74,24 @@ export const integrationShards = [
     title: 'G5 workspace ownership',
     minimum: 5,
     requiredCase: 'FixRoundResumesSameSessionAndTree',
+    // PostgreSQL container + host git; the darwin worktree/swap path is covered by test/execution/workspaces.test.ts.
+    runner: 'pool',
   },
 ] as const;
 
+/** The two static-runner matrices; `runs-on` stays static (test/tools/workflow-runners.test.ts). */
+export function integrationMatrices(shards: readonly { name: string; runner?: ShardRunner }[] = integrationShards) {
+  const pool = shards.filter(shard => shard.runner === 'pool');
+  const linux = shards.filter(shard => shard.runner !== 'pool');
+  // GitHub rejects an empty matrix; fail in scope with a reason instead of an opaque job error.
+  if (!pool.length || !linux.length) throw new Error('Each integration runner needs at least one shard');
+  return { pool: { include: pool }, linux: { include: linux } };
+}
+
 if (import.meta.main) {
-  const matrix = JSON.stringify({ include: integrationShards });
+  const { pool, linux } = integrationMatrices();
+  const output = `integration_matrix_pool=${JSON.stringify(pool)}\nintegration_matrix_linux=${JSON.stringify(linux)}\n`;
   const { GITHUB_OUTPUT } = process.env;
-  if (GITHUB_OUTPUT) appendFileSync(GITHUB_OUTPUT, `integration_matrix=${matrix}\n`);
-  else console.log(matrix);
+  if (GITHUB_OUTPUT) appendFileSync(GITHUB_OUTPUT, output);
+  else process.stdout.write(output);
 }

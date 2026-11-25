@@ -4,13 +4,15 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { integrationShards } from '../../tools/ci-shards.ts';
+import { integrationMatrices, integrationShards } from '../../tools/ci-shards.ts';
 
 void test('CI builds its integration matrix from the shard registry', async t => {
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
   assert.ok(workflow.includes('run: node tools/ci-shards.ts'));
-  assert.ok(workflow.includes('integration_matrix: ${{ steps.matrix.outputs.integration_matrix }}'));
-  assert.ok(workflow.includes('matrix: ${{ fromJSON(needs.scope.outputs.integration_matrix) }}'));
+  for (const side of ['pool', 'linux']) {
+    assert.ok(workflow.includes(`integration_matrix_${side}: \${{ steps.matrix.outputs.integration_matrix_${side} }}`), side);
+    assert.ok(workflow.includes(`matrix: \${{ fromJSON(needs.scope.outputs.integration_matrix_${side}) }}`), side);
+  }
   assert.ok(workflow.includes('name: ${{ matrix.name }}'));
   assert.ok(workflow.includes('CI_INTEGRATION_SHARD: ${{ matrix.name }}'));
   assert.match(workflow, /fail-fast: false/);
@@ -24,12 +26,30 @@ void test('CI builds its integration matrix from the shard registry', async t =>
   });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(await readFile(output, 'utf8'), `integration_matrix=${JSON.stringify({ include: integrationShards })}\n`);
+  const pool = integrationShards.filter(shard => shard.runner === 'pool');
+  const linux = integrationShards.filter(shard => shard.runner !== 'pool');
+  assert.equal(await readFile(output, 'utf8'),
+    `integration_matrix_pool=${JSON.stringify({ include: pool })}\nintegration_matrix_linux=${JSON.stringify({ include: linux })}\n`);
+});
+
+void test('#132 shard runner: Linux-only shards stay on Blacksmith and a missing runner defaults there', () => {
+  // Owner 2026-11-25 (TEMPORARY pool placement): every shard lands on exactly one side, none twice.
+  const { pool, linux } = integrationMatrices();
+  assert.deepEqual([...pool.include, ...linux.include].map(({ name }) => name).sort(), integrationShards.map(({ name }) => name).sort());
+  assert.deepEqual(pool.include.map(({ name }) => name), ['integration-postgres', 'integration-temporal-lifecycle',
+    'integration-temporal-workflow', 'integration-temporal-brain', 'integration-g5-workspace']);
+  // g5-stop reads host /proc; the launcher is not shown to run through a Mac VM.
+  assert.deepEqual(linux.include.map(({ name }) => name), ['integration-launcher', 'integration-g5-stop']);
+  for (const shard of integrationShards) assert.ok(shard.runner === 'pool' || shard.runner === 'blacksmith', shard.name);
+  const unmarked = integrationMatrices([{ name: 'a', runner: 'pool' }, { name: 'new-shard' }, { name: 'typo', runner: 'Pool' as 'pool' }]);
+  assert.deepEqual(unmarked.linux.include.map(({ name }) => name), ['new-shard', 'typo']);
+  assert.throws(() => integrationMatrices([{ name: 'only-linux' }]), /at least one shard/);
+  assert.throws(() => integrationMatrices([{ name: 'only-pool', runner: 'pool' }]), /at least one shard/);
 });
 
 void test('E-07 CI requires a successful named PostgreSQL suite with every database case', async t => {
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  const matrix = workflow.split('\n  integration-suite:\n')[1]?.split('\n  integration:\n')[0];
+  const matrix = workflow.split('\n  integration-suite:\n')[1]?.split('\n  integration-suite-linux:\n')[0];
   const step = '      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})\n        id: postgres-gate\n';
   const postgres = matrix?.split(step)[1]?.split('\n      - name:')[0];
   assert.match(postgres ?? '', /if: matrix\.kind == 'postgres' && steps.receipt.outputs.reused != 'true'/);
@@ -64,9 +84,11 @@ void test('E-07 CI requires a successful named PostgreSQL suite with every datab
 
 void test('CI requires every direct case in each named Temporal suite', async t => {
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  const matrix = workflow.split('\n  integration-suite:\n')[1]?.split('\n  integration:\n')[0];
+  const matrix = workflow.split('\n  integration-suite:\n')[1]?.split('\n  integration-suite-linux:\n')[0];
   assert.ok(matrix);
-  assert.ok(matrix.includes('runs-on: blacksmith-4vcpu-ubuntu-2604'));
+  assert.ok(matrix.includes('group: gogo-pool'));
+  // The Linux twin keeps Blacksmith; its steps equal these (test/tools/workflow-runners.test.ts).
+  assert.ok(workflow.split('\n  integration-suite-linux:\n')[1]?.split('\n  integration:\n')[0]?.includes('runs-on: blacksmith-4vcpu-ubuntu-2604'));
   const heading = '      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})\n        id: temporal-gate\n';
   const step = matrix.split(heading)[1]?.split('\n      - name:')[0];
   assert.ok(step, 'expected Temporal gate step');
@@ -115,7 +137,7 @@ void test('CI requires every direct case in each named Temporal suite', async t 
 
 void test('G5 CI gate requires every named suite, minimum and required case', async t => {
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  const matrix = workflow.split('\n  integration-suite:\n')[1]?.split('\n  integration:\n')[0];
+  const matrix = workflow.split('\n  integration-suite:\n')[1]?.split('\n  integration-suite-linux:\n')[0];
   const heading = '      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})\n        id: g5-gate\n';
   const step = matrix?.split(heading)[1]?.split('\n      - name:')[0];
   assert.ok(step, 'expected G5 gate step');
@@ -161,5 +183,31 @@ void test('G5 CI gate requires every named suite, minimum and required case', as
         assert.equal(result.status === 0, passes, result.stdout + result.stderr);
       });
     }
+  }
+});
+
+void test('#132 the integration aggregate needs both runner jobs', async () => {
+  const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const job: string = workflow.split('\n  integration:\n')[1] ?? '';
+  const gate: string = job.split('        run: |\n')[1] ?? '';
+  assert.ok(gate, 'expected Verify integration result step');
+  assert.ok(job.includes('POOL_RESULT: ${{ needs.integration-suite.result }}'));
+  assert.ok(job.includes('LINUX_RESULT: ${{ needs.integration-suite-linux.result }}'));
+  const cases = [
+    { pool: 'success', linux: 'success', scoped: 'false', passes: true },
+    { pool: 'skipped', linux: 'skipped', scoped: 'true', passes: true },
+    { pool: 'success', linux: 'failure', scoped: 'false', passes: false },
+    { pool: 'failure', linux: 'success', scoped: 'false', passes: false },
+    { pool: 'success', linux: 'skipped', scoped: 'false', passes: false },
+    { pool: 'skipped', linux: 'success', scoped: 'false', passes: false },
+    { pool: 'cancelled', linux: 'success', scoped: 'true', passes: false },
+    { pool: 'skipped', linux: 'skipped', scoped: 'false', passes: false },
+  ];
+  for (const { pool, linux, scoped, passes } of cases) {
+    const result = spawnSync('bash', ['-ec', gate], {
+      encoding: 'utf8', env: { ...process.env, POOL_RESULT: pool, LINUX_RESULT: linux, SKIPPED_BY_SCOPE: scoped },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status === 0, passes, `${pool}/${linux}/${scoped}`);
   }
 });

@@ -6,7 +6,7 @@ import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { bindJobs, executionSubject, gateStep, observedProducer, verifierJobs } from '../../tools/trusted-admission/control.ts';
+import { bindJobs, executionSubject, gateJob, hostGateLayouts, hostGateStep, observedProducer, verifierJobs } from '../../tools/trusted-admission/control.ts';
 import { hash, policyPath, policySchema, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
 import type { RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
 import { legacyGateEvidence, requireCurrentDecisionRequest, requireLegacyPullRequest } from '../../tools/trusted-admission/e2e.ts';
@@ -32,9 +32,22 @@ const run: Run = {
   event: 'workflow_run', repository: { id: 819 }, head_repository: { id: 819 },
   status: 'completed', conclusion: 'success',
 };
+// Step names exactly as the Jobs API reported them for executor suite jobs: GitHub-hosted run 45442344929
+// (gate #5) and, with "Set up runner" inserted at #2, Blacksmith (#132, scope job 139058254219; gate #6).
+const checkoutName = 'Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683';
+const nodeName = 'Run actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020';
+const hostedSuite = ['Set up job', checkoutName, nodeName, 'Enable KVM for the admission guest', 'Admission host gate'];
+const blacksmithSuite = ['Set up job', 'Set up runner', ...hostedSuite.slice(1)];
+const suiteSteps = (names: string[], gate: 'success' | 'failure' = 'success') => [
+  ...names.map((name, index) => ({ name, number: index + 1, status: 'completed',
+    conclusion: index === names.length - 1 ? gate : 'success' })),
+  { name: 'Run actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02', number: names.length + 1,
+    status: 'completed', conclusion: gate === 'success' ? 'success' : 'skipped' },
+  { name: 'Complete job', number: names.length + 6, status: 'completed', conclusion: 'success' },
+];
 const job = (id: number, checkId: number): Job => ({
   id, run_id: run.id, run_attempt: run.run_attempt, head_sha: run.head_sha, check_run_url: `${api}/check-runs/${checkId}`,
-  status: 'completed', conclusion: 'success', steps: [{ number: gateStep, status: 'completed', conclusion: 'success' }],
+  status: 'completed', conclusion: 'success', steps: suiteSteps(hostedSuite),
 });
 
 void test('S2 DoD 2 authenticates the protected executor and rejects green legacy v2/integration producers', () => {
@@ -481,8 +494,13 @@ void test('GOGO-82 T2 executor enables KVM in its own step before the host gate 
   const host = steps.findIndex(step => step.startsWith('name: Admission host gate\n'));
   assert.ok(kvm >= 0 && host >= 0);
   assert.equal(kvm, host - 1);
-  // GitHub numbers "Set up job" as step 1, so the gate's ordinal is its index plus two.
-  assert.equal(host + 2, gateStep);
+  // The layouts the verifier accepts are exactly these steps, in this order (plus a runner's own setup step).
+  const names = steps.slice(0, host + 1).map(entry => {
+    const uses = /^uses: (\S+)\n/.exec(entry)?.[1];
+    return uses ? `Run ${uses}` : /^name: (.+)\n/.exec(entry)?.[1];
+  });
+  assert.deepEqual(hostGateLayouts.map(layout => layout.filter(name => !/^Set up (?:job|runner)$/.test(name))), [names, names]);
+  assert.deepEqual(names, hostedSuite.slice(1));
   const step = steps[kvm] ?? '';
   // A step-level condition could change how the runner numbers steps; the guard lives in the script.
   assert.doesNotMatch(step, /^ {8}if:/m);
@@ -534,10 +552,11 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
         policyDigest: digest, targetDigest: digest, proposedDigest: digest, policyChanged: false } };
   };
   type Suite = { slot: string; ok: boolean; record?: Record<string, unknown> | null };
+  let layout = hostedSuite;
   const suite = (index: number, { slot, ok }: Suite): Job => ({
     id: 500 + index, run_id: executorRun.id, run_attempt: 1, head_sha: revision, name: `Admission / ${slot}`,
     check_run_url: `${api}/check-runs/${700 + index}`, status: 'completed', conclusion: ok ? 'success' : 'failure',
-    steps: [{ number: gateStep, status: 'completed', conclusion: ok ? 'success' : 'failure' }],
+    steps: suiteSteps(layout, ok ? 'success' : 'failure'),
   });
   const negative = (manifest: RequestManifest, suites: Suite[], fixtureBinding = manifest.binding, executor: Partial<Run> = {}) => {
     const requestText = JSON.stringify(manifest);
@@ -599,6 +618,99 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
   // Not the protected executor at the protected revision.
   await assert.rejects(negative(full, allBut(slots[0]!), full.binding, { head_branch: 'feature/x' }), /producer identity/);
   await assert.rejects(negative(full, allBut(slots[0]!), full.binding, { run_attempt: 2 }), /fresh controller request/);
+
+  // #132 F-01: on Blacksmith the gate is step 6 and step 5 is the (green) KVM step. A failed gate is still
+  // the missing-gate class, and a fully green attempt is still recognised by its real gate steps.
+  layout = blacksmithSuite;
+  assert.equal((await negative(full, allBut(slots[0]!))).fault, 'Missing successful host gate');
+  await assert.rejects(negative(full, slots.map(slot => ({ slot, ok: true }))), /must lack a host gate or a bound gate record/);
+  // S-01: a record whose artifact names one slot but whose check run is another slot's job is foreign.
+  const swapped = await negative(full, slots.map((slot, index) => ({ slot, ok: true,
+    record: index < 2 ? { checkRunId: 700 + (1 - index) } : {} })));
+  assert.equal(swapped.fault, 'Executor gate artifact binding mismatch');
+});
+
+void test('#132 F-01 the host gate is found by name inside an exact GitHub-hosted or Blacksmith layout', () => {
+  assert.equal(hostGateStep({ steps: suiteSteps(hostedSuite) }), 5);
+  assert.equal(hostGateStep({ steps: suiteSteps(blacksmithSuite) }), 6);
+  const deny = (steps: Job['steps'], why: string) => assert.throws(() => hostGateStep({ steps }), /^Error: Missing successful host gate$/, why);
+  deny(suiteSteps(hostedSuite, 'failure'), 'failed gate');
+  deny(suiteSteps(blacksmithSuite, 'failure'), 'failed gate on Blacksmith');
+  deny(suiteSteps(hostedSuite).map(step => ({ ...step, name: step.name === 'Admission host gate' ? 'Admission host gate ' : step.name })), 'renamed gate');
+  deny(suiteSteps(hostedSuite).map(step => ({ number: step.number, status: step.status, conclusion: step.conclusion })), 'no step names');
+  deny(suiteSteps(['Set up job', 'Set up runner', 'Set up runner', ...hostedSuite.slice(1)]), 'extra step before the gate');
+  deny(suiteSteps(['Set up job', 'Run sneaky', ...hostedSuite.slice(1)]), 'foreign step before the gate');
+  deny(suiteSteps([hostedSuite[0]!, nodeName, checkoutName, ...hostedSuite.slice(3)]), 'reordered setup');
+  deny(suiteSteps(hostedSuite.filter(name => !name.startsWith('Enable KVM'))), 'KVM step missing');
+  deny(suiteSteps(hostedSuite).map(step => step.number === 2 ? { ...step, name: checkoutName.replace(/@\w+$/, '@v4') } : step), 'unpinned checkout');
+  deny(suiteSteps(hostedSuite).map(step => step.number === 4 ? { ...step, conclusion: 'skipped' } : step), 'skipped KVM step');
+  deny(suiteSteps(hostedSuite).map(step => step.number === 5 ? { ...step, number: 8 } : step), 'gate after a gap');
+  deny([...suiteSteps(hostedSuite), { name: 'Admission host gate', number: 9, status: 'completed', conclusion: 'success' }], 'two gates');
+  deny([...suiteSteps(hostedSuite), { name: 'Late', number: 3, status: 'completed', conclusion: 'success' }], 'duplicate step number');
+});
+
+void test('#132 F-04 a prior App snapshot is read only from a run of protected develop the revision contains', async () => {
+  const revision = 'a'.repeat(40);
+  const prior: Run = { id: 77, run_attempt: 2, workflow_id: 55, path: '.github/workflows/trusted-admission-e2e.yml',
+    head_sha: 'b'.repeat(40), head_branch: 'develop', event: 'workflow_dispatch', repository: { id: 819 },
+    head_repository: { id: 819 }, status: 'completed', conclusion: 'success' };
+  const read = async (patch: Partial<Run>, compare = 'ahead') => {
+    const downloads: string[] = [];
+    const compared: string[] = [];
+    const gh = {
+      context: { id: 819, api: 'https://api.github.com', repository: 'example/repository' },
+      json: (path: string) => {
+        if (path === 'actions/workflows/trusted-admission-e2e.yml') return Promise.resolve({ id: 55, path: prior.path });
+        if (path.startsWith('compare/')) {
+          compared.push(path);
+          return Promise.resolve({ status: compare });
+        }
+        return Promise.reject(new Error(`unexpected read ${path}`));
+      },
+      run: (id: number) => Promise.resolve({ ...prior, id, ...patch }),
+      artifact: (run: Run, name: string) => {
+        downloads.push(`${run.id}/${name}`);
+        return Promise.resolve({ artifact: { runId: run.id, attempt: run.run_attempt, artifactId: 1, contentDigest: hash('x') }, text: '{}' });
+      },
+    } as unknown as GitHub;
+    try {
+      await e2e.priorAppSnapshot(gh, revision, 77);
+      return { ok: true, downloads, compared };
+    } catch {
+      return { ok: false, downloads, compared };
+    }
+  };
+  assert.deepEqual(await read({}), { ok: true, downloads: ['77/admission-e2e-2'], compared: [`compare/${'b'.repeat(40)}...${revision}`] });
+  assert.equal((await read({}, 'identical')).ok, true);
+  assert.equal((await read({ path: `${prior.path}@refs/heads/develop` })).ok, true);
+  for (const [why, patch, compare] of [
+    ['head not on protected develop', {}, 'diverged'],
+    ['head newer than the protected revision', {}, 'behind'],
+    ['workflow from another branch', { path: `${prior.path}@refs/heads/feature/x` }, 'ahead'],
+    ['another branch', { head_branch: 'feature/x' }, 'ahead'],
+    ['another workflow', { workflow_id: 56 }, 'ahead'],
+    ['fork head', { head_repository: { id: 1 } }, 'ahead'],
+    ['not a dispatch', { event: 'push' }, 'ahead'],
+    ['failed run', { conclusion: 'failure' }, 'ahead'],
+  ] as const) {
+    const result = await read(patch, compare);
+    assert.deepEqual([result.ok, result.downloads], [false, []], why);
+  }
+});
+
+void test('#132 S-01 a gate proof binds only the one suite job named for its slot', () => {
+  const suite = (id: number, slot: string): Job => ({ ...job(id, 900 + id), name: `Admission / ${slot}`, steps: suiteSteps(blacksmithSuite) });
+  const jobs = [{ ...job(1, 901), name: 'plan' }, suite(2, 'v2'), suite(3, 'integration-postgres')];
+  assert.deepEqual(gateJob(jobs, jobs[1], 'v2'), { job: jobs[1], gateStep: 6 });
+  const mismatch = /^Error: Executor gate artifact binding mismatch$/;
+  // The artifact names v2 but its check run is the postgres job (or the coordinator).
+  assert.throws(() => gateJob(jobs, jobs[2], 'v2'), mismatch);
+  assert.throws(() => gateJob(jobs, jobs[0], 'v2'), mismatch);
+  // The slot's job was renamed, or a second job carries the slot's name.
+  assert.throws(() => gateJob([jobs[0]!, { ...jobs[1]!, name: 'Admission / v2x' }], { ...jobs[1]!, name: 'Admission / v2x' }, 'v2'), mismatch);
+  assert.throws(() => gateJob([...jobs, suite(4, 'v2')], jobs[1], 'v2'), mismatch);
+  assert.throws(() => gateJob(jobs, undefined, 'v2'), /^Error: Missing successful host gate$/);
+  assert.throws(() => gateJob(jobs, { ...jobs[1]!, steps: suiteSteps(blacksmithSuite, 'failure') }, 'v2'), /^Error: Missing successful host gate$/);
 });
 
 // Evaluates a job-level `if` the way GitHub does for the grammar used here: context paths (a missing

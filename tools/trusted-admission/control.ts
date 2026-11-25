@@ -16,7 +16,33 @@ const controllerFile = 'trusted-admission-controller.yml';
 const executorFile = 'trusted-admission-executor.yml';
 const observerFile = 'trusted-admission-observe.yml';
 const develop = 'refs/heads/develop';
-export const gateStep = 5; // Set up job, trusted checkout, Node setup, KVM setup, host gate.
+// Step names the Jobs API reports for the executor `suite` job, up to and including the host gate.
+// GitHub numbers steps from 1 ("Set up job"); Blacksmith inserts "Set up runner" as #2 (#132, Astra
+// F-01 on run 45571278825), so the gate is #5 on a GitHub-hosted runner and #6 on Blacksmith. The gate
+// is located by name, but only inside one of these exact layouts: no other step may precede it.
+export const hostGateName = 'Admission host gate';
+export const suiteCheckoutStep = 'Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683';
+export const suiteNodeStep = 'Run actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020';
+export const suiteKvmStep = 'Enable KVM for the admission guest';
+export const hostGateLayouts: readonly (readonly string[])[] = [
+  ['Set up job', suiteCheckoutStep, suiteNodeStep, suiteKvmStep, hostGateName],
+  ['Set up job', 'Set up runner', suiteCheckoutStep, suiteNodeStep, suiteKvmStep, hostGateName],
+];
+
+/** Number of the successful host gate step of one suite job; throws `Missing successful host gate`. */
+export function hostGateStep(job: Pick<Job, 'steps'>): number {
+  const numbers = job.steps.map(step => step.number);
+  const gates = job.steps.filter(step => step.name === hostGateName);
+  const gate = gates.length === 1 ? gates[0] : undefined;
+  const prefix = gate ? job.steps.filter(step => step.number <= gate.number).sort((a, b) => a.number - b.number) : [];
+  const layout = hostGateLayouts.find(names => names.length === prefix.length &&
+    names.every((name, index) => prefix[index]?.name === name && prefix[index]?.number === index + 1));
+  if (!gate || new Set(numbers).size !== numbers.length || !layout ||
+      prefix.some(step => step.status !== 'completed' || step.conclusion !== 'success')) {
+    throw new Error('Missing successful host gate');
+  }
+  return gate.number;
+}
 const attempt = z.strictObject({ runId: numericId, attempt: numericId });
 const artifact = attempt.extend({ artifactId: numericId, contentDigest: z.string().regex(/^[0-9a-f]{64}$/) });
 const jobRecordSchema = z.strictObject({
@@ -282,12 +308,14 @@ function readGateRecords(gh: GitHub, run: Run, request: RequestManifest,
   return Promise.all(slotsFor(request).map(slot => readGateRecord(gh, run, request, requestArtifact, slot)));
 }
 
-function gateJob(job: Job | undefined): Job {
-  const steps = job?.steps.filter(step => step.number === gateStep);
-  if (!job || steps?.length !== 1 || steps[0]?.status !== 'completed' || steps[0].conclusion !== 'success') {
-    throw new Error('Missing successful host gate');
+/** The one suite job named for this slot, its successful host gate, and nothing else of the attempt. */
+export function gateJob(jobs: Job[], job: Job | undefined, slot: string): { job: Job; gateStep: number } {
+  if (!job) throw new Error('Missing successful host gate');
+  const named = suiteJobs(jobs, slot);
+  if (job.name !== `Admission / ${slot}` || named.length !== 1 || named[0]?.id !== job.id) {
+    throw new Error('Executor gate artifact binding mismatch');
   }
-  return job;
+  return { job, gateStep: hostGateStep(job) };
 }
 
 function verifyGateRecord(record: JobRecord, request: RequestManifest) {
@@ -317,13 +345,14 @@ async function collect(gh: GitHub, directory: string) {
 
   const records = await readGateRecords(gh, run, request, payload.artifact);
   const coordinator = numericId.parse(Number(process.env.ADMISSION_PLAN_CHECK_RUN_ID));
-  const jobs = bindJobs(checksApi(gh), run, await gh.jobs(run), [coordinator, ...records.map(record => record.checkRunId)]);
+  const attemptJobs = await gh.jobs(run);
+  const jobs = bindJobs(checksApi(gh), run, attemptJobs, [coordinator, ...records.map(record => record.checkRunId)]);
   const coordinatorCheckRunIds = [coordinator, ownCheckRun()];
   const policy = z.object({ gateVersion: numericId }).parse(
     JSON.parse(readFileSync('tools/trusted-admission/policy.json', 'utf8')));
   const proofs: ResultManifest['proofs'] = [];
   for (const record of records) {
-    const job = gateJob(jobs.get(record.checkRunId));
+    const { job, gateStep } = gateJob(attemptJobs, jobs.get(record.checkRunId), record.slot);
     const measured = verifyGateRecord(record, request);
     if (!measured) {
       coordinatorCheckRunIds.push(record.checkRunId);
@@ -350,7 +379,8 @@ export function verifierJobs(ghApi: string, run: Run, jobs: Job[], result: Resul
   const eligible = jobs.filter(job => !excluded.has(job.id)).map(job => {
     if (job.run_id !== execution.runId || (job.run_attempt !== undefined && job.run_attempt !== execution.attempt) ||
         job.head_sha !== run.head_sha) throw new Error('Foreign job in executor attempt');
-    return { ...execution, id: job.id, status: job.status, conclusion: job.conclusion, steps: job.steps };
+    return { ...execution, id: job.id, status: job.status, conclusion: job.conclusion,
+      steps: job.steps.map(({ number, status, conclusion }) => ({ number, status, conclusion })) };
   });
   return Array.from({ length: Math.max(1, Math.ceil(eligible.length / 100)) }, (_, index) => ({
     ...execution, page: index + 1, totalCount: eligible.length, jobs: eligible.slice(index * 100, (index + 1) * 100),
@@ -379,7 +409,7 @@ export async function verifyExecution(gh: GitHub, revision: string, executorRunI
   const assignments = bindJobs(api, run, allJobs, records.map(record => record.checkRunId));
   const slots: Context['slots'] = {};
   for (const record of records) {
-    const job = gateJob(assignments.get(record.checkRunId));
+    const { job, gateStep } = gateJob(allJobs, assignments.get(record.checkRunId), record.slot);
     const measured = verifyGateRecord(record, request);
     if (!measured) {
       if (receipt.coordinatorCheckRunIds?.[2] !== record.checkRunId) throw new Error('Missing docs-only coordinator');
@@ -441,8 +471,12 @@ export async function executedRequest(gh: GitHub, revision: string, executorRunI
   const jobs = await gh.jobs(run);
   for (const job of jobs) {
     const slot = suiteSlot.exec(job.name ?? '')?.[1];
-    const step = job.steps.filter(entry => entry.number === gateStep);
-    if (!slot || suiteJobs(jobs, slot).length !== 1 || step.length !== 1 || step[0]?.conclusion !== 'success') continue;
+    if (!slot || suiteJobs(jobs, slot).length !== 1) continue;
+    try {
+      hostGateStep(job);
+    } catch {
+      continue;
+    }
     const pointer = jobRecordSchema.parse(JSON.parse((await gh.artifact(run, `admission-job-${run.run_attempt}-${slot}`)).text));
     const { request, payload } = await loadRequest(gh, revision, await gh.run(pointer.requestArtifact.runId));
     await readGateRecord(gh, run, request, payload.artifact, slot);
@@ -460,7 +494,7 @@ export async function requireGates(gh: GitHub, executed: Awaited<ReturnType<type
   const { run, jobs, request, requestArtifact } = executed;
   for (const slot of slotsFor(request)) {
     const named = suiteJobs(jobs, slot);
-    const job = gateJob(named.length === 1 ? named[0] : undefined);
+    const { job } = gateJob(jobs, named.length === 1 ? named[0] : undefined, slot);
     const record = await readGateRecord(gh, run, request, requestArtifact, slot);
     if (job.check_run_url !== `${checksApi(gh)}/check-runs/${record.checkRunId}`) {
       throw new Error('Executor gate artifact binding mismatch');

@@ -1,19 +1,23 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { integrationShards } from '../../tools/ci-shards.ts';
+import { pathToFileURL } from 'node:url';
+import { parse } from 'yaml';
+import { integrationMatrices, integrationShards } from '../../tools/ci-shards.ts';
 import { deniedRPCs } from '../integration/br20-rpc.ts';
 
 void test('CI builds its integration matrix from the shard registry', async t => {
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
   assert.ok(workflow.includes('run: node tools/ci-shards.ts'));
-  assert.ok(workflow.includes('integration_matrix: ${{ steps.matrix.outputs.integration_matrix }}'));
-  assert.ok(workflow.includes('matrix: ${{ fromJSON(needs.scope.outputs.integration_matrix) }}'));
+  for (const side of ['pool', 'linux']) {
+    assert.ok(workflow.includes(`integration_matrix_${side}: \${{ steps.matrix.outputs.integration_matrix_${side} }}`), side);
+    assert.ok(workflow.includes(`matrix: \${{ fromJSON(needs.scope.outputs.integration_matrix_${side}) }}`), side);
+  }
   assert.ok(workflow.includes('name: ${{ matrix.name }}'));
-  assert.ok(workflow.includes('CI_INTEGRATION_SHARD: ${{ matrix.name }}'));
+  assert.ok(workflow.includes("fromJSON(needs.receipts.outputs.reused || '{}')[matrix.name]"));
   assert.match(workflow, /fail-fast: false/);
 
   const directory = await mkdtemp(join(tmpdir(), 'integration-gate-'));
@@ -25,12 +29,75 @@ void test('CI builds its integration matrix from the shard registry', async t =>
   });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(await readFile(output, 'utf8'), `integration_matrix=${JSON.stringify({ include: integrationShards })}\n`);
+  const pool = integrationShards.filter(shard => shard.runner === 'pool');
+  const linux = integrationShards.filter(shard => shard.runner !== 'pool');
+  assert.equal(await readFile(output, 'utf8'),
+    `integration_matrix_pool=${JSON.stringify({ include: pool })}\nintegration_matrix_linux=${JSON.stringify({ include: linux })}\n`);
+});
+
+type WorkflowStep = { name?: string; id?: string; uses?: string; if?: string; env?: Record<string, string>; run?: string; 'continue-on-error'?: boolean };
+
+function jobSteps(workflow: string, job: string): WorkflowStep[] {
+  const yaml = parse(workflow) as { jobs: Record<string, { steps: WorkflowStep[] }> };
+  return yaml.jobs[job]?.steps ?? assert.fail(`missing ${job} job`);
+}
+
+void test('#135 scope refuses to publish a matrix from a stale checkout', async t => {
+  const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const scope = jobSteps(workflow, 'scope');
+  const [checkout, headCheck] = scope;
+  assert.match(checkout?.uses ?? '', /^actions\/checkout@/);
+  assert.equal(checkout?.['continue-on-error'] ?? false, false);
+  assert.equal(headCheck?.if, undefined);
+  assert.ok(headCheck?.run, 'scope must verify HEAD immediately after checkout');
+  const matrix = scope.find(step => step.id === 'matrix')?.run;
+  assert.ok(matrix);
+  const directory = await mkdtemp(join(tmpdir(), 'scope-checkout-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const head = spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' });
+  assert.ifError(head.error);
+  assert.equal(head.status, 0, head.stderr);
+  const stale = '0'.repeat(40);
+  const run = async (headGuard: string, candidate: string) => {
+    const output = join(directory, 'github-output');
+    await writeFile(output, '');
+    const result = spawnSync('bash', ['-ec', headGuard + '\n' + matrix], {
+      encoding: 'utf8', env: { ...process.env, CANDIDATE_SHA: candidate, GITHUB_OUTPUT: output },
+    });
+    assert.ifError(result.error);
+    return { result, output: await readFile(output, 'utf8') };
+  };
+  const valid = await run(headCheck.run, head.stdout.trim());
+  assert.equal(valid.result.status, 0, valid.result.stderr);
+  assert.match(valid.output, /^integration_matrix_pool=.+\nintegration_matrix_linux=.+\n$/);
+  const invalid = await run(headCheck.run, stale);
+  assert.equal(invalid.result.status, 1);
+  assert.match(invalid.result.stdout, /Scope checkout does not match candidate SHA/);
+  assert.equal(invalid.output, '');
+  const mutant = await run(':', stale);
+  assert.equal(mutant.result.status, 0, mutant.result.stderr);
+  assert.equal(mutant.output, valid.output);
+});
+
+void test('#132 shard runner: Linux-only shards stay on Blacksmith and a missing runner defaults there', () => {
+  // Owner 2026-11-25 (TEMPORARY pool placement): every shard lands on exactly one side, none twice.
+  const { pool, linux } = integrationMatrices();
+  assert.deepEqual([...pool.include, ...linux.include].map(({ name }) => name).sort(), integrationShards.map(({ name }) => name).sort());
+  assert.deepEqual(pool.include.map(({ name }) => name), ['integration-postgres', 'integration-temporal-lifecycle',
+    'integration-temporal-brain', 'integration-temporal-br20', 'integration-g5-workspace']);
+  // g5-stop reads host /proc; the launcher is not shown to run through a Mac VM; temporal-workflow
+  // compares the host clock with a timer in the Colima VM.
+  assert.deepEqual(linux.include.map(({ name }) => name), ['integration-temporal-workflow', 'integration-launcher', 'integration-g5-stop']);
+  for (const shard of integrationShards) assert.ok(shard.runner === 'pool' || shard.runner === 'blacksmith', shard.name);
+  const unmarked = integrationMatrices([{ name: 'a', runner: 'pool' }, { name: 'new-shard' }, { name: 'typo', runner: 'Pool' as 'pool' }]);
+  assert.deepEqual(unmarked.linux.include.map(({ name }) => name), ['new-shard', 'typo']);
+  assert.throws(() => integrationMatrices([{ name: 'only-linux' }]), /at least one shard/);
+  assert.throws(() => integrationMatrices([{ name: 'only-pool', runner: 'pool' }]), /at least one shard/);
 });
 
 void test('E-07 CI requires a successful named PostgreSQL suite with every database case', async t => {
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  const matrix = workflow.split('\n  integration-suite:\n')[1]?.split('\n  integration:\n')[0];
+  const matrix = workflow.split('\n  integration-suite:\n')[1]?.split('\n  integration-suite-linux:\n')[0];
   const step = '      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})\n        id: postgres-gate\n';
   const postgres = matrix?.split(step)[1]?.split('\n      - name:')[0];
   assert.match(postgres ?? '', /if: matrix\.kind == 'postgres' && steps.receipt.outputs.reused != 'true'/);
@@ -65,9 +132,11 @@ void test('E-07 CI requires a successful named PostgreSQL suite with every datab
 
 void test('CI requires every direct case in each named Temporal suite', async t => {
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  const matrix = workflow.split('\n  integration-suite:\n')[1]?.split('\n  integration:\n')[0];
+  const matrix = workflow.split('\n  integration-suite:\n')[1]?.split('\n  integration-suite-linux:\n')[0];
   assert.ok(matrix);
-  assert.ok(matrix.includes('runs-on: blacksmith-4vcpu-ubuntu-2604'));
+  assert.ok(matrix.includes('group: gogo-pool'));
+  // The Linux twin keeps Blacksmith; its steps equal these (test/tools/workflow-runners.test.ts).
+  assert.ok(workflow.split('\n  integration-suite-linux:\n')[1]?.split('\n  integration:\n')[0]?.includes('runs-on: blacksmith-4vcpu-ubuntu-2604'));
   const heading = '      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})\n        id: temporal-gate\n';
   const step = matrix.split(heading)[1]?.split('\n      - name:')[0];
   assert.ok(step, 'expected Temporal gate step');
@@ -127,7 +196,7 @@ void test('CI requires every direct case in each named Temporal suite', async t 
 
 void test('G5 CI gate requires every named suite, minimum and required case', async t => {
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  const matrix = workflow.split('\n  integration-suite:\n')[1]?.split('\n  integration:\n')[0];
+  const matrix = workflow.split('\n  integration-suite:\n')[1]?.split('\n  integration-suite-linux:\n')[0];
   const heading = '      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})\n        id: g5-gate\n';
   const step = matrix?.split(heading)[1]?.split('\n      - name:')[0];
   assert.ok(step, 'expected G5 gate step');
@@ -174,4 +243,137 @@ void test('G5 CI gate requires every named suite, minimum and required case', as
       });
     }
   }
+});
+
+void test('#132 the integration aggregate needs both runner jobs', async () => {
+  const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const job: string = workflow.split('\n  integration:\n')[1] ?? '';
+  const gate = jobSteps(workflow, 'integration').find(step => step.name === 'Verify integration result')?.run;
+  assert.ok(gate, 'expected Verify integration result step');
+  assert.ok(job.includes('POOL_RESULT: ${{ needs.integration-suite.result }}'));
+  assert.ok(job.includes('LINUX_RESULT: ${{ needs.integration-suite-linux.result }}'));
+  const cases = [
+    { pool: 'success', linux: 'success', scoped: 'false', passes: true },
+    { pool: 'skipped', linux: 'skipped', scoped: 'true', passes: true },
+    { pool: 'success', linux: 'failure', scoped: 'false', passes: false },
+    { pool: 'failure', linux: 'success', scoped: 'false', passes: false },
+    { pool: 'success', linux: 'skipped', scoped: 'false', passes: false },
+    { pool: 'skipped', linux: 'success', scoped: 'false', passes: false },
+    { pool: 'cancelled', linux: 'success', scoped: 'true', passes: false },
+    { pool: 'success', linux: 'skipped', scoped: 'true', passes: false },
+    { pool: 'skipped', linux: 'skipped', scoped: 'false', passes: false },
+  ];
+  for (const { pool, linux, scoped, passes } of cases) {
+    const result: SpawnSyncReturns<string> = spawnSync('bash', ['-ec', gate], {
+      encoding: 'utf8', env: { ...process.env, POOL_RESULT: pool, LINUX_RESULT: linux, SKIPPED_BY_SCOPE: scoped },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status === 0, passes, `${pool}/${linux}/${scoped}`);
+  }
+});
+
+void test('#135 integration rejects a missing named shard even when both runner matrices succeed', async t => {
+  const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const steps = jobSteps(workflow, 'integration');
+  const resultGate = steps.find(step => step.name === 'Verify integration result')?.run;
+  const roster = steps.find(step => step.name === 'Verify the full integration shard roster');
+  assert.ok(resultGate);
+  assert.ok(roster?.run);
+  assert.equal(roster.if, "needs.integration-suite.result == 'success' && needs.integration-suite-linux.result == 'success'");
+
+  const directory = await mkdtemp(join(tmpdir(), 'integration-roster-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const mock = join(directory, 'fetch.mjs');
+  await writeFile(mock, `globalThis.fetch = async url => {
+    const match = /^https:\\/\\/ci\\.invalid\\/repos\\/test\\/repo\\/actions\\/runs\\/42\\/attempts\\/(\\d+)\\/jobs\\?per_page=100$/.exec(url);
+    const jobs = match && JSON.parse(process.env.FIXTURE)[Number(match[1]) - 1];
+    if (!jobs) throw new Error(url);
+    return Response.json({ jobs, total_count: jobs.length });
+  };`);
+  assert.deepEqual(roster.env, {
+    CANDIDATE_SHA: '${{ github.event.pull_request.head.sha || github.sha }}',
+    POOL_MATRIX: '${{ needs.scope.outputs.integration_matrix_pool }}',
+    LINUX_MATRIX: '${{ needs.scope.outputs.integration_matrix_linux }}',
+    REUSED: "${{ needs.receipts.outputs.reused || '{}' }}",
+    GH_TOKEN: '${{ github.token }}',
+  });
+  const sha = 'a'.repeat(40);
+  const passed = (name: string) => ({ name, status: 'completed', conclusion: 'success' });
+  const scope = { ...passed('scope'), steps: [] };
+  const shardJob = ({ name, gate }: { name: string; gate: string }) => ({
+    ...passed(name), steps: [passed(`${gate} (${sha})`)],
+  });
+  const complete = integrationShards.map(shardJob);
+  const brain = complete.find(job => job.name === 'integration-temporal-brain') ?? assert.fail('missing Brain shard');
+  const missing = complete.filter(job => job !== brain);
+  assert.equal(complete.length - missing.length, 1);
+  const { pool, linux } = integrationMatrices();
+  const run = (script: string, attempts: (typeof complete)[], options: {
+    reused?: Record<string, boolean>;
+    pool?: { include: readonly { name: string }[] };
+    linux?: { include: readonly { name: string }[] };
+  } = {}) => {
+    const result = spawnSync('bash', ['-ec', script], {
+      encoding: 'utf8', env: {
+        ...process.env, POOL_RESULT: 'success', LINUX_RESULT: 'success', SKIPPED_BY_SCOPE: 'false',
+        GITHUB_API_URL: 'https://ci.invalid', GITHUB_REPOSITORY: 'test/repo', GITHUB_RUN_ID: '42',
+        GITHUB_RUN_ATTEMPT: String(attempts.length), CANDIDATE_SHA: sha,
+        POOL_MATRIX: JSON.stringify(options.pool ?? pool), LINUX_MATRIX: JSON.stringify(options.linux ?? linux),
+        REUSED: JSON.stringify(options.reused ?? {}),
+        NODE_OPTIONS: `--import=${pathToFileURL(mock).href}`,
+        FIXTURE: JSON.stringify(attempts),
+      },
+    });
+    assert.ifError(result.error);
+    return result;
+  };
+  const fullGate = resultGate + '\n' + roster.run;
+  const firstRun = [scope, { ...passed('v2'), steps: [] }, ...complete];
+  const pass = (result: SpawnSyncReturns<string>) => assert.equal(result.status, 0, result.stderr);
+  const fail = (result: SpawnSyncReturns<string>, reason: RegExp) => {
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, reason);
+  };
+
+  pass(run(resultGate, [[scope, ...missing]])); // Mutant: only the matrix conclusions count.
+  pass(run(fullGate, [firstRun]));
+  fail(run(fullGate, [[scope, ...missing]]), /Missing integration shards: integration-temporal-brain/);
+  const surplus = { name: 'integration-surplus', gate: 'New integration gate' };
+  fail(run(fullGate, [[scope, ...missing, shardJob(surplus)]]), /Unexpected integration shard: integration-surplus/);
+  pass(run(fullGate, [[scope, ...missing, { ...brain, conclusion: 'failure' }], [brain]]));
+  fail(run(fullGate, [firstRun, [scope, ...missing]]), /Missing integration shards: integration-temporal-brain/);
+
+  await t.test('F-06 requires the exact completed gate or a receipt for that shard', () => {
+    const gate = brain.steps[0] ?? assert.fail('missing Brain gate');
+    const withSteps = (...steps: typeof brain.steps) => [[scope, ...missing, { ...brain, steps }]];
+    const skipped = withSteps({ ...gate, conclusion: 'skipped' });
+    const noGate = /Missing successful gate for integration-temporal-brain/;
+    fail(run(fullGate, skipped), noGate);
+    fail(run(fullGate, withSteps()), noGate);
+    fail(run(fullGate, withSteps({ ...gate, name: gate.name.replace(sha, 'b'.repeat(40)) })), noGate);
+    fail(run(fullGate, withSteps({ ...gate, status: 'in_progress' })), noGate);
+    fail(run(fullGate, withSteps(passed(`Other gate (${sha})`))), noGate);
+    fail(run(fullGate, skipped, { reused: { 'integration-postgres': true } }), noGate);
+    const receipt = { reused: { [brain.name]: true } };
+    pass(run(fullGate, skipped, receipt));
+    fail(run(fullGate, [[scope, ...missing, { ...brain, conclusion: 'failure' }]], receipt), /shard did not pass/);
+    fail(run(fullGate, [firstRun, [{ ...brain, steps: [] }]]), noGate);
+    const jobOnly = fullGate.replace('step.name === gate && passed(step)', 'passed(job)');
+    pass(run(jobOnly, skipped)); // Mutant accepts the green job with a skipped gate.
+  });
+
+  await t.test('F-07 requires every base shard and verifies each additional matrix gate', () => {
+    const added = { linux: { include: [...linux.include, surplus] } };
+    const ninth = shardJob(surplus);
+    pass(run(fullGate, [[...firstRun, ninth]], added));
+    fail(run(fullGate, [[...firstRun, { ...ninth, steps: brain.steps }]], added), /Missing successful gate for integration-surplus/);
+    fail(run(fullGate, [firstRun], added), /Missing integration shards: integration-surplus/);
+    const removed = { ...added, pool: { include: pool.include.filter(({ name }) => name !== brain.name) } };
+    const replaced = [[scope, ...missing, ninth]];
+    fail(run(fullGate, replaced, removed), /Missing integration shards: integration-temporal-brain/);
+    const candidateOnly = fullGate.replace('new Map(integrationShards.map(({ name, gate }) => [name, gate]))', 'new Map()');
+    pass(run(candidateOnly, replaced, removed)); // Mutant lets the ninth shard replace a base shard.
+    const renamed = { pool: { include: [...removed.pool.include, { name: brain.name, gate: surplus.gate }] } };
+    fail(run(fullGate, [[scope, ...missing, { ...brain, steps: ninth.steps }]], renamed), /Missing successful gate for integration-temporal-brain/);
+  });
 });

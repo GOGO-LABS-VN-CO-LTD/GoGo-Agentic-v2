@@ -184,6 +184,19 @@ void test('#132 F-03 every self-hosted job keeps its exact condition', () => {
   assert.deepEqual(actual, expectedConditions);
 });
 
+void test('#132 F-03 brain-real keeps control and candidate checkouts in their own paths', () => {
+  const job = loadWorkflows().get('brain-real.yml')?.jobs['brain-real'];
+  assert.ok(job);
+  const checkouts = steps(job).filter(step => String(step.uses).startsWith('actions/checkout@'));
+  assert.deepEqual(checkouts.map(step => {
+    const inputs = step.with as Record<string, unknown> | undefined;
+    return { ref: inputs?.ref, path: inputs?.path, if: step.if };
+  }), [
+    { ref: '${{ github.sha }}', path: 'control', if: undefined },
+    { ref: '${{ needs.preflight.outputs.sha }}', path: 'candidate', if: "needs.preflight.outputs.operation == 'real'" },
+  ]);
+});
+
 void test('#132 no self-hosted job runs candidate code or sees the App key', () => {
   assert.deepEqual(violations(loadWorkflows()), []);
 });

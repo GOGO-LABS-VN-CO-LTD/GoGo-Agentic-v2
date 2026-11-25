@@ -111,6 +111,8 @@ void test('GOGO-82 guest image build fits the job timeout with the guest boot ca
   const timeout = Number((/\n {4}timeout-minutes: (\d+)\n {4}env:/.exec(build) ?? [])[1]);
   const vm = Number((/\n {6}BUILD_VM_TIMEOUT_MINUTES: '(\d+)'\n/.exec(build) ?? [])[1]);
   for (const value of [slotMinutes, hostMinutes, timeout, vm]) assert.ok(value > 0);
+  // Owner 2026-11-25: per-slot guest cap 18 minutes so nine slots fit the unchanged 310-minute job.
+  assert.equal(slotMinutes, 18);
   // Setup 5, inputs 15, image SBOMs 15, convert 10, grype 10, upload 15; per slot: guest cap + 3 host tool calls.
   const budget = 5 + 15 + 15 + vm + 10 + 10 + roster.length * (slotMinutes + hostMinutes) + 15;
   assert.ok(budget <= timeout, `budget ${budget}, timeout ${timeout}`);

@@ -103,7 +103,8 @@ export function captureGuestTap(directory: string): string {
     '-drive', 'file=guest.qcow2,if=virtio,format=qcow2', '-cdrom', 'seed.iso',
     '-serial', 'null', '-serial', 'file:status', '-serial', 'stdio',
   ], {
-    cwd: directory, env: { PATH: process.env.PATH, HOME: directory }, timeout: 20 * 60_000,
+    // 18-minute guest cap per slot (Owner 2026-11-25): nine roster slots fit the 310-minute guest-image build.
+    cwd: directory, env: { PATH: process.env.PATH, HOME: directory }, timeout: 18 * 60_000,
     stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: maxTap, killSignal: 'SIGKILL',
   });
   if (result.error && 'code' in result.error && result.error.code === 'ENOBUFS') {

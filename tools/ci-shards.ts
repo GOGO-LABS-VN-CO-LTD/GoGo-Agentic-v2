@@ -34,6 +34,16 @@ export const integrationShards = [
     minimum: 1,
   },
   {
+    // BR-20 PR1 (Owner ci-policy 2026-11-25): stock Temporal privilege oracle. Minimum = the nine
+    // direct probe subtests, one per design §2 full method, so a dropped probe turns the gate red.
+    name: 'integration-temporal-br20',
+    kind: 'temporal',
+    gate: temporalGate,
+    script: 'test:temporal-br20:it',
+    title: 'BR-20 stock Temporal privilege oracle with PostgreSQL and native Worker',
+    minimum: 9,
+  },
+  {
     name: 'integration-launcher',
     kind: 'launcher',
     gate: 'Supervised read-only launcher integration',

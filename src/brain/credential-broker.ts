@@ -21,8 +21,10 @@ function jwtClaims(jwt: string, audience: string, now: number) {
   }
   const [header, payload] = jwt.split('.');
   const decode = (part: string) => {
-    try { return JSON.parse(Buffer.from(part, 'base64url').toString('utf8')) as unknown; }
+    const bytes = Buffer.from(part, 'base64url');
+    try { return JSON.parse(bytes.toString('utf8')) as unknown; }
     catch { throw new BrainIssuanceFailure('denied'); }
+    finally { bytes.fill(0); }
   };
   const claims = jwtPayload.safeParse(decode(payload!)).data;
   if (!claims || !jwtHeader.safeParse(decode(header!)).success) throw new BrainIssuanceFailure('denied');
@@ -37,13 +39,15 @@ function jwtClaims(jwt: string, audience: string, now: number) {
 
 type NativeEndpoint = Readonly<{
   providerInstance: string; endpointId: string; audience: string;
-  login(credentialRef: string, signal: AbortSignal): Promise<string>;
-  self(jwt: string, signal: AbortSignal): Promise<unknown>;
+  login(credentialRef: string, signal: AbortSignal, expiresAt: number): Promise<string>;
+  self(jwt: string, signal: AbortSignal, expiresAt: number): Promise<unknown>;
 }>;
+
+export type BrainWorkerBinding = Readonly<{ workerLogin: string; workloadId: string }>;
 
 export function createBrainCredentialBroker<Peer>(config: {
   pool: ConnectionPool; denials: DenialAuthority; inventoryDigest: string;
-  authenticate(peer: Peer, signal: AbortSignal): Promise<string | undefined>;
+  authenticate(peer: Peer, signal: AbortSignal): Promise<BrainWorkerBinding | undefined>;
   endpoints: readonly NativeEndpoint[];
   now?: () => number;
 }) {
@@ -59,13 +63,15 @@ export function createBrainCredentialBroker<Peer>(config: {
       const ticketDigest = sha256(raw);
       const invocation = digest.safeParse(invocationDigest).data;
       if (!invocation) throw new BrainIssuanceFailure('denied');
-      const workload = id.safeParse(await config.authenticate(peer, signal)).data;
-      if (!workload) throw new BrainIssuanceFailure('denied');
+      const binding = await config.authenticate(peer, signal);
+      const workload = id.safeParse(binding?.workloadId).data;
+      if (!binding || !workload) throw new BrainIssuanceFailure('denied');
+      const { workerLogin } = binding;
       const consumed = await withConnection(config.pool, client => transaction(client, async sql => {
         await sql.query('SET LOCAL ROLE v2_brain_broker');
         const head = issuanceHead(JournalHeadSchema.parse(await transactionIO(() => config.denials.head())), inventory);
-        const { rows } = await sql.query(`SELECT * FROM v2.consume_brain_read_ticket($1,$2,$3,
-          jsonb_populate_record(NULL::v2.brain_read_head,$4))`, [ticketDigest, workload, invocation, head]);
+        const { rows } = await sql.query(`SELECT * FROM v2.consume_brain_read_ticket_v2($1,$2,$3,$4,
+          jsonb_populate_record(NULL::v2.brain_read_head,$5))`, [ticketDigest, workload, workerLogin, invocation, head]);
         if (rows.length === 0) throw new BrainIssuanceFailure('denied');
         return z.tuple([projection]).parse(rows)[0];
       }), signal);
@@ -74,20 +80,22 @@ export function createBrainCredentialBroker<Peer>(config: {
         && pin.endpointId === consumed.endpoint_id && pin.audience.length > 0);
       const endpoint = matches[0];
       if (matches.length !== 1 || !endpoint) throw new BrainIssuanceFailure('denied');
-      const remaining = consumed.deadline.getTime() - now();
+      const expiresAt = consumed.deadline.getTime();
+      const remaining = expiresAt - now();
       if (remaining <= 0) throw new BrainIssuanceFailure('timeout');
       deadlineSignal = AbortSignal.timeout(Math.min(remaining, 300_000));
       const call = AbortSignal.any([signal, deadlineSignal]);
       call.throwIfAborted();
-      const jwt = await endpoint.login(consumed.credential_ref, call);
+      const jwt = await endpoint.login(consumed.credential_ref, call, expiresAt);
       const claims = jwtClaims(jwt, endpoint.audience, now());
       if (claims.subject !== consumed.cognee_user_id) throw new BrainIssuanceFailure('denied');
-      const jwtLifetime = claims.expiresAt - now();
+      const verifiedUntil = Math.min(claims.expiresAt, expiresAt);
+      const jwtLifetime = verifiedUntil - now();
       if (jwtLifetime <= 0) throw new BrainIssuanceFailure('timeout');
       const jwtDeadline = AbortSignal.timeout(jwtLifetime);
       const issueSignal = AbortSignal.any([call, jwtDeadline]);
       deadlineSignal = AbortSignal.any([deadlineSignal, jwtDeadline]);
-      const observed = subject.safeParse(await endpoint.self(jwt, issueSignal)).data;
+      const observed = subject.safeParse(await endpoint.self(jwt, issueSignal, verifiedUntil)).data;
       issueSignal.throwIfAborted();
       if (observed?.id !== claims.subject) throw new BrainIssuanceFailure('denied');
       handle = randomBytes(32);
@@ -104,7 +112,7 @@ export function createBrainCredentialBroker<Peer>(config: {
         issueSignal.throwIfAborted();
       }), issueSignal);
       issueSignal.throwIfAborted();
-      if (Math.min(claims.expiresAt, consumed.deadline.getTime()) <= now()) throw new BrainIssuanceFailure('timeout');
+      if (verifiedUntil <= now()) throw new BrainIssuanceFailure('timeout');
       const result = { jwt, handle };
       handle = undefined;
       return result;

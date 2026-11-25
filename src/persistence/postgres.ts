@@ -161,7 +161,18 @@ export async function untilAborted<T>(operation: Promise<T>, signal: AbortSignal
 
 export async function withConnection<T>(pool: ConnectionPool, work: (client: Connection) => Promise<T>,
   signal?: AbortSignal): Promise<T> {
-  const client = await pool.connect();
+  signal?.throwIfAborted();
+  const checkout = pool.connect();
+  let client: Connection;
+  try {
+    client = await (signal ? untilAborted(checkout, signal) : checkout);
+  } catch (error) {
+    if (signal?.aborted) {
+      // A queued checkout cannot be cancelled in pg. Return any late idle client.
+      void checkout.then(late => late.release()).catch(() => undefined);
+    }
+    throw error;
+  }
   // If checkout itself outlasted the request, the idle client is still healthy.
   if (signal?.aborted) {
     client.release();
@@ -292,7 +303,7 @@ export const recovery033Migrations = [...migrationsThroughS3, '0029_command_poli
   '0031_brain_turn_records.sql', '0032_brain_snapshots.sql', '0033_brain_provider_bindings.sql',
   '0034_brain_registry_recovery.sql'] as const;
 export const recovery035Migrations = [...recovery033Migrations, '0035_brain_credential_issuance.sql'] as const;
-export const migrations = [...recovery035Migrations] as const;
+export const migrations = [...recovery035Migrations, '0036_brain_consume_peer_binding.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -336,13 +347,22 @@ const recovery035Manifest: ReadonlyMap<string, string> = new Map([
   ['0035_brain_credential_issuance.sql', '0d0105e2a71f85e70cd1262ca0ca2898bc86dae05d796f0957534a3548b8026e'],
 ]);
 
+const registryRecoveryCuts = {
+  'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
+  'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
+  'recovery/036': { names: migrations, manifest: new Map([
+    ...recovery035Manifest,
+    ['0036_brain_consume_peer_binding.sql', '00ad5dbbadcf14d5af0268f1951c33487e1329a33a00a5c9a88a7b7ee79637c9'],
+  ]), failure: 'recovery_036' },
+} as const;
+
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys,
-  release?: 'recovery/014' | 'recovery/033' | 'recovery/035'): Promise<void> {
+  release?: 'recovery/014' | keyof typeof registryRecoveryCuts): Promise<void> {
   // SQL files are a deployment artifact next to src or two directories above the emitted module.
   const directory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';
+  const registryCut = release && release !== 'recovery/014' ? registryRecoveryCuts[release] : undefined;
   const registered = release === 'recovery/014' ? [...migrationsThroughS3, recoveryScript] as const
-    : release === 'recovery/033' ? recovery033Migrations
-      : release === 'recovery/035' ? recovery035Migrations : migrations;
+    : registryCut?.names ?? migrations;
   const scripts = new Map(await Promise.all(registered.map(async name => {
     const sql = await readFile(new URL(directory + name, import.meta.url), 'utf8');
     return [name, { sql, digest: sha256(sql) }] as const;
@@ -365,11 +385,9 @@ export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMig
         && history.rows.every((row, i) => row.name === candidate[i]));
       if (!manifest) return deny('recovery_014_unapproved_prefix');
       names = manifest;
-    } else if (release === 'recovery/033' || release === 'recovery/035') {
-      const legacy = release === 'recovery/033';
-      const manifest = legacy ? recovery033Manifest : recovery035Manifest;
-      names = legacy ? recovery033Migrations : recovery035Migrations;
-      const failure = legacy ? 'recovery_033' : 'recovery_035';
+    } else if (registryCut) {
+      const { manifest, failure } = registryCut;
+      names = registryCut.names;
       if (history.rows.length !== names.length - 1 && history.rows.length !== names.length) {
         return deny(failure + '_unapproved_prefix');
       }
@@ -399,11 +417,10 @@ export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMig
         await sql.query('INSERT INTO public.v2_migration_history VALUES ($1, $2, $3)', [index + 1, name, script.digest]);
       }
     }
-    // Only the recovery build asserts a restore boundary. This runs after 0034
-    // exists for both approved inputs (0033 and 0034) and satisfies the gate CHECK atomically.
+    // Each registry recovery cut asserts the restore boundary atomically with its ledger.
     // It also takes a new registry incarnation, so every ticket issued in the snapshot is stale (design §2, §3.2);
     // a plain flag update would let Recovery.restore keep the snapshot incarnation.
-    if (release === 'recovery/033' || release === 'recovery/035') {
+    if (registryCut) {
       await sql.query('SELECT v2.begin_registry_restore()');
     }
   }));

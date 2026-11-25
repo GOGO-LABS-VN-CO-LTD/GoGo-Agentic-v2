@@ -97,8 +97,10 @@ as `NOLOGIN NOSUPERUSER NOBYPASSRLS` roles without other memberships. Give `v2_o
 the three definer roles for function ownership assignment. Provision one separate verifier login that
 inherits only `v2_brain_inventory_verifier`. Keep the login secret mounted in the verifier process only.
 
-The normal ledger has 33 rows. `recovery/033` keeps the 31/32-row cut through 0033/0034.
-`recovery/035` accepts the pinned 32/33-row cut through 0034/0035 and asserts the restore fence before commit.
+The normal ledger has 34 rows. `recovery/033` keeps the 31/32-row cut through 0033/0034.
+`recovery/035` accepts the pinned 32/33-row cut through 0034/0035. `recovery/036` accepts the pinned
+33/34-row cut through 0035/0036. Each cut asserts the restore fence before commit. For a 32-row
+snapshot targeting 0036, run `recovery/035` and then `recovery/036` with admission closed throughout.
 For a 0033 snapshot run `recovery/033` first, with admission withdrawn. Use `Recovery.restoreLegacy` for
 schemas through 0034. Keep worker, broker and ingress quiesced and discard in-memory tickets, JWTs,
 handles and nonces at restore.
@@ -117,7 +119,7 @@ node dist/production/src/persistence/brain-inventory-commission.js \
   "$verifier_dsn_file" "$inventory_file" "$signature_file" "$challenge_file"
 ```
 
-On 0035, `Recovery.restore` commits a checked receipt with the common gate closed. After receiving its
+From 0035 onward, `Recovery.restore` commits a checked receipt with the common gate closed. After receiving its
 successful return, retain the returned receipt and its confirmation key. Call `Recovery.confirmRestore(receipt)` to recheck the witness, deployment pin,
 projection and current challenge and open the common gate. If restore loses its ACK, restart restore
 with a fresh challenge. If confirmation loses its ACK, retry confirmation with the acknowledged receipt.
@@ -133,6 +135,27 @@ Retain both rows for policy audit. Count issuance only from `brain_read_tickets`
 transaction ID prevents later minting. The TypeScript issuance path rolls the transaction back on denial.
 Only CI positive controls set the deployment approval. D2b owns the authenticated broker and ingress, transport and activation.
 S-09 continues to govern D1 admission.
+
+D2b-1 (migration 0036) binds consume to the mTLS peer: the broker passes the pinned `{workerLogin, workloadId}`
+to `consume_brain_read_ticket_v2`, which compares the ticket's login under `lock_brain_worker_binding` (`FOR SHARE`
+on the roster row); the broker can no longer execute the 0035 consume. The D2b-1 fixture proves mTLS, framing
+and the SQL boundary only. Its CA builder and worker client share one UID, so it does not prove broker key custody.
+Owner decision 2026-11-25: that proof moves to D4 on the deployed topology — the worker UID is refused when it opens
+the broker key, and the key sits on a broker-only tmpfs owned by the broker UID with mode `0400`.
+
+Open for D2b-2/D4 (P3, Fable review of #136): `commit_brain_jwt_issue` (0035) does not lock the roster row, so a
+rebind between the consume and issue commits is caught only by the unlocked `EXISTS` in `brain_issuance_live`;
+`O_NOFOLLOW` covers only the last path component and checks no UID, so a symlinked secret mount (Kubernetes style)
+reads as unavailable; the 64-connection cap counts sockets before the handshake, so a process in the socket's group
+can hold every slot for 5 s each; the integration fixture configures the proxy on `https.globalAgent` instead of
+`--use-env-proxy`, while production uses `agent: false`; the unbound 0035 consume still exists with EXECUTE revoked
+from the broker — drop it in a later migration.
+
+**0036 · Broker peer binding.** Stop accepting requests and drain the old broker before migrating.
+Migration 0036 revokes broker access to the previous consume function in the same transaction that
+grants access to `consume_brain_read_ticket_v2`. Start the updated broker before reopening requests.
+It passes the pinned mTLS worker login and workload to PostgreSQL. Consumption requires an exact login
+match and locks the matching roster row through commit. Broker login I/O starts after the consume COMMIT ACK.
 
 For audit readback with authorized access to the three tables, look up the policy decision by ID. A NULL
 `ticket_id` records the absence of issuance for that decision.

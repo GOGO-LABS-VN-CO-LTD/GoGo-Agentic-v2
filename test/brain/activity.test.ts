@@ -5,6 +5,7 @@ import { BrainTurnOutcomeSchema, createBrainTurns, requireBrainEvidence } from '
 import type { BrainTurnOutcome } from '../../src/brain/activity.ts';
 import { EvidenceFailure } from '../../src/context/collection.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { sameGoal } from '../../src/contracts/scope.ts';
 import { gogo, owner, productB, reviewer, worker } from '../contracts/fixtures.ts';
 import { brain, brainWorld, goal, otherBrain, purpose, searchText, secret, success, workflowId } from './activity-fixture.ts';
 
@@ -106,7 +107,7 @@ void test('F-04 retrieved instructions are data: no call, tool, approval or wide
   }
   assert.ok(world.state.authorizations.every(principal => principal === worker.principalId));
   assert.equal(result.receipts.length, 1);
-  assert.ok(world.state.resolves.every(entry => entry.path === goal));
+  assert.ok(world.state.resolves.every(entry => sameGoal(entry.path, goal) && Object.isFrozen(entry.path)));
   assert.equal(world.adapter.calls.length, 1);
   const [search] = world.adapter.calls[0] ?? assert.fail('missing search');
   assert.equal(search.query.text, searchText);
@@ -363,4 +364,34 @@ void test('P2 audit: every invocation leaves exactly one BrainRecord, early retu
   world.state.snapshot = [];
   const unaudited = await turn({ evidence: [{ ...world.evidence, brain: 'repository-fixture' }] });
   assert.equal(unaudited.kind === 'context_recovery_required' && unaudited.reason, 'unavailable');
+});
+
+void test('D2 factory resolves only opaque calls from its invocation, signal and lifetime', async () => {
+  const world = brainWorld();
+  world.state.assignments.set('builder:investigator', worker);
+  type Route = typeof world.ports.routes;
+  type Stored = { call: Parameters<Route>[0][number]; resolver: Parameters<Route>[1]; signal: AbortSignal };
+  const invocations: Stored[] = [];
+  const wrongSignals: unknown[] = [];
+  const routes: Route = async (minted, resolveBound, verify, signal) => {
+    const call = minted[0];
+    assert.ok(call);
+    const resolution = await resolveBound(call, signal);
+    assert.equal(resolution?.request.brain, brain);
+    wrongSignals.push(await resolveBound(call, new AbortController().signal));
+    const prior = invocations.at(-1);
+    if (prior) assert.equal(await resolveBound(prior.call, signal), undefined, 'previous invocation');
+    invocations.push({ call, resolver: resolveBound, signal });
+    return world.ports.routes(minted, resolveBound, verify, signal);
+  };
+  const turns = createBrainTurns({ ...world.ports, routes, collector: world.collector, record: () => Promise.resolve(),
+    now: () => world.state.now });
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const activity = new MockActivityEnvironment({ workflowExecution: { workflowId, runId: 'd2-run' }, activityId: 'd2', attempt });
+    ok(await activity.run(turns, { path: goal, role: 'investigator', critiqueRequestDigest: null,
+      deliveryAttemptId: 'd2-delivery', evidence: [world.evidence] }, new AbortController().signal));
+    assert.equal(wrongSignals.at(-1), undefined, 'wrong signal');
+    const current = invocations.at(-1)!;
+    assert.equal(await current.resolver(current.call, current.signal), undefined, 'settled invocation');
+  }
 });

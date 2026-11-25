@@ -1,3 +1,4 @@
+import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
@@ -65,19 +66,20 @@ type Fixture = {
   app: ConnectionPool;
   mutation: ConnectionPool;
   recoveryPool: ConnectionPool;
+  inventoryVerifier: ConnectionPool;
   journal: DenialJournal;
   personalOwner: TenantContext;
   seedGoal(): Promise<void>;
 };
 
 export async function policyServiceCases(t: TestContext, f: Fixture) {
-  const { db, app, mutation, recoveryPool, journal } = f;
+  const { db, app, mutation, recoveryPool, inventoryVerifier, journal } = f;
   const verify = (credential: string) => Promise.resolve({ channel: 'cli' as const, externalId: credential, sessionId: credential });
   const principals = new PrincipalBroker(app, journal, fixtureDeployment, verify);
   const gate = new PolicyGate(principals);
   const recovery = new Recovery(recoveryPool, journal);
   const admin = new PolicyAdmin(principals, mutation, recovery);
-  await recovery.restore(() => Promise.resolve());
+  await restoreEmptyFixture(recoveryPool, inventoryVerifier, journal);
 
   async function member(label: string, scope: Scope = gogo, role: TenantContext['principal']['role'] = 'owner',
     privileges = ['command', 'goal_read', 'read'], bind = true) {

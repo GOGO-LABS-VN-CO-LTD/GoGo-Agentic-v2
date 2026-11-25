@@ -43,6 +43,8 @@ const epochFacts = { version: 1, scopeEpoch: epoch, denyWatermark: 4, denyHead: 
 function authorityWorld(outcome: 'allow' | 'deny' | 'outage' | 'unavailable' = 'allow') {
   const events: string[] = [];
   const requests: unknown[] = [];
+  let transactionSql: Sql | undefined;
+  let receivedSql: Sql | undefined;
   const gate: Pick<PolicyGate, 'authorize'> = {
     authorize(_context, request, binding, work) {
       events.push('gate');
@@ -51,22 +53,25 @@ function authorityWorld(outcome: 'allow' | 'deny' | 'outage' | 'unavailable' = '
       if (outcome === 'outage') return Promise.reject(new Error('connection reset'));
       if (outcome === 'unavailable') return deny('denial_authority_unavailable');
       const sql: Sql = { query: () => Promise.resolve({ rows: [{ body: issued }], rowCount: 1 }) };
+      transactionSql = sql;
       const decision = { epoch: epochFacts, decidedAt: '2026-11-22T00:00:00.000Z' };
       return work(sql, undefined as never, decision as never);
     },
   };
   let refusal: Error | undefined;
-  const registrations: BrainRegistrations = () => {
+  const registrations: BrainRegistrations = sql => {
+    receivedSql = sql;
     events.push('registrations');
     return refusal ? Promise.reject(refusal) : Promise.resolve({ generation: 7, sources: [] });
   };
   const authorize = createBrainAuthority({ gate, grant: () => Promise.resolve(ref), registrations });
-  return { authorize, events, requests, refuse: (error: Error) => { refusal = error; } };
+  return { authorize, events, requests, sameTransaction: () => receivedSql === transactionSql, refuse: (error: Error) => { refusal = error; } };
 }
 
 void test('S6a-1 authority asks PolicyGate for evidence.read on the Brain, then reads registrations', async () => {
   const world = authorityWorld();
   const reply = await world.authorize(workerContext(worker), { path, participantId: 'builder:investigator' }, call, signal);
+  assert.equal(world.sameTransaction(), true, 'registrations must use the PolicyGate transaction');
   assert.deepEqual(world.events, ['gate', 'registrations']);
   assert.deepEqual(world.requests, [{ binding: { kind: 'read' }, request: { version: 1, operation: 'evidence.read', purpose: 'reason',
     resource: { scope: gogo, kind: 'brain', resourceId: brain }, correlationId: call.correlationId, grant: ref } }]);

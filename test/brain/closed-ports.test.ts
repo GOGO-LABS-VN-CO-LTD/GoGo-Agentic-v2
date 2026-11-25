@@ -24,7 +24,9 @@ const context = createTrustedAdapter(() => ({
   version: 1, channel: 'worker', selectedPrincipal: { version: 1, subject: worker, scope: gogo, role: 'service' },
   authenticatedActorId: worker.actorId, boundScope: gogo, scopeEpoch: epoch, sessionId: 'closed-ports',
 }))(undefined);
-const verify: Parameters<BrainRoutes>[0] = () => Promise.resolve(false);
+const verify: Parameters<BrainRoutes>[2] = () => Promise.resolve(false);
+const resolveBound: Parameters<BrainRoutes>[1] = () => Promise.resolve(undefined);
+const sql = { query: () => assert.fail('closed registrations must not query PostgreSQL') };
 const binding = {} as Parameters<CredentialProvider>[1];
 
 function clock(at: number) {
@@ -33,9 +35,9 @@ function clock(at: number) {
 }
 
 async function assertAllExpired(ports: ReturnType<typeof providerNotBound>, label: string) {
-  await assert.rejects(ports.routes(verify, signal), expired, `${label}: routes`);
+  await assert.rejects(ports.routes([], resolveBound, verify, signal), expired, `${label}: routes`);
   await assert.rejects(ports.credentials(context, binding, signal), expired, `${label}: credentials`);
-  await assert.rejects(ports.registrations(context, gogo, 'brain-1', signal), expired, `${label}: registrations`);
+  await assert.rejects(ports.registrations(sql, context, gogo, 'brain-1', signal), expired, `${label}: registrations`);
 }
 
 void test('closed ports fit the production root and the PR-A registrations port by type', () => {
@@ -53,11 +55,11 @@ void test('closed ports fit the production root and the PR-A registrations port 
 void test('inside the window: routes resolve no route; credentials and registrations refuse as not bound', async () => {
   const time = clock(inside);
   const ports = providerNotBound({ id: 'C1-OD5', notAfter }, time);
-  const routes = await ports.routes(verify, signal);
+  const routes = await ports.routes([], resolveBound, verify, signal);
   assert.deepEqual(routes, []);
   assert.ok(Object.isFrozen(routes));
   await assert.rejects(ports.credentials(context, binding, signal), notBound);
-  await assert.rejects(ports.registrations(context, gogo, 'brain-1', signal), notBound);
+  await assert.rejects(ports.registrations(sql, context, gogo, 'brain-1', signal), notBound);
   // The clock is read at construction and on each of the three calls.
   assert.equal(time.state.reads, 4);
 });
@@ -65,7 +67,7 @@ void test('inside the window: routes resolve no route; credentials and registrat
 void test('notAfter is an inclusive UTC calendar date: open on its last millisecond, closed at the next day', async () => {
   const time = clock(lastMs);
   const ports = providerNotBound({ id: 'C1-OD5', notAfter }, time);
-  assert.deepEqual(await ports.routes(verify, signal), []);
+  assert.deepEqual(await ports.routes([], resolveBound, verify, signal), []);
   await assert.rejects(ports.credentials(context, binding, signal), notBound);
   assert.throws(() => providerNotBound({ id: 'C1-OD5', notAfter }, { now: () => end }), expired);
 });
@@ -97,14 +99,14 @@ void test('missing, unparsable or past notAfter refuses construction, so the wor
 void test('every call re-checks the window: after expiry all three ports fail with the window error', async () => {
   const time = clock(inside);
   const ports = providerNotBound({ id: 'C1-OD5', notAfter }, time);
-  assert.deepEqual(await ports.routes(verify, signal), []);
+  assert.deepEqual(await ports.routes([], resolveBound, verify, signal), []);
   time.state.at = end;
   await assertAllExpired(ports, 'at the end');
   time.state.at = end + 30 * 86_400_000;
   await assertAllExpired(ports, 'a month later');
   // The check compares against the configured end only; it keeps no latch of its own.
   time.state.at = lastMs;
-  assert.deepEqual(await ports.routes(verify, signal), []);
+  assert.deepEqual(await ports.routes([], resolveBound, verify, signal), []);
 });
 
 void test('an unknown closed-ports identifier is refused', () => {
@@ -130,7 +132,7 @@ void test('closed routes at the gateway: unavailable receipt, 0 attempts, 0 cred
     }),
     async authorize(current: TenantContext, _execution, request, abort) {
       counts.authorize++;
-      const facts = await registrationsDouble(current, request.brainScope, request.brain, abort);
+      const facts = await registrationsDouble(sql, current, request.brainScope, request.brain, abort);
       const capability: Capability = { version: 1, capabilityId: 'brain-read', action: 'read', purpose: request.purpose,
         resource: { scope: request.brainScope, kind: 'brain', resourceId: request.brain }, exportAllowed: false };
       const issued: Grant = { version: 1, kind: 'direct', ...grant, grantee: current.principal.subject,
@@ -147,7 +149,7 @@ void test('closed routes at the gateway: unavailable receipt, 0 attempts, 0 cred
     counts.credentials++;
     return ports.credentials(...args);
   };
-  const routes = await ports.routes(calls.verifySearchAuthorization, signal);
+  const routes = await ports.routes([], calls.resolveBound, calls.verifySearchAuthorization, signal);
   // The gateway reaches no collector method before the route lookup fails.
   const gateway = calls.createGateway({} as unknown as ContextCollector, credentials, routes);
   const call = await calls.mint({

@@ -6,6 +6,11 @@ import { canonicalDigest, canonicalize } from '../contracts/digests.ts';
 import { deny, digest, id, revision, ScopeSchema, SubjectSchema } from '../contracts/scope.ts';
 import { JournalHeadSchema, scopeKey, transaction, transactionIO, withConnection } from './postgres.ts';
 import type { ConnectionPool, DenialAuthority, JournalHead, Sql } from './postgres.ts';
+import { InventoryChallengeSchema, InventoryProofSchema, readBrainInventoryPin } from './brain-inventory-pin.ts';
+import type { InventoryChallenge, InventoryProof } from './brain-inventory-pin.ts';
+
+const RestoreReceiptSchema = InventoryProofSchema.extend({ confirmationKey: z.uuid() });
+type RestoreReceipt = z.infer<typeof RestoreReceiptSchema>;
 
 const target = { commandId: id, scope: ScopeSchema, targetId: id };
 const registryTarget = {
@@ -242,20 +247,22 @@ export class FileDenialJournal implements DenialJournal {
 
 const gateRow = z.object({
   watermark: z.coerce.number().int().nonnegative(), head: digest, is_open: z.boolean(), pending: DenialSchema.nullable(),
-  restore_required: z.boolean(), registry_incarnation: z.coerce.number().int().positive().nullish()
+  restore_required: z.boolean(), brain_inventory_required: z.boolean().default(false), registry_incarnation: z.coerce.number().int().positive().nullish()
     .transform(value => value ?? undefined),
 });
 async function gate(sql: Sql) {
   // to_jsonb keeps this runtime compatible with the pinned recovery/014 schema,
   // which predates registry_incarnation.
   const result = await sql.query(`SELECT watermark, head, is_open, pending, restore_required,
-    (to_jsonb(gate)->>'registry_incarnation')::bigint AS registry_incarnation
+    (to_jsonb(gate)->>'registry_incarnation')::bigint AS registry_incarnation,
+    to_jsonb(gate) ? 'brain_inventory_challenge' AS brain_inventory_required
     FROM v2.recovery_gate gate WHERE singleton FOR UPDATE`);
   return gateRow.parse(result.rows[0]);
 }
 
 export class Recovery {
-  constructor(private readonly pool: ConnectionPool, private readonly journal: DenialJournal) {}
+  constructor(private readonly pool: ConnectionPool, private readonly journal: DenialJournal,
+    private readonly options?: { testInventoryPinPath: string }) {}
 
   async #exclusive<T>(work: (client: Parameters<typeof transaction>[0]) => Promise<T>): Promise<T> {
     return withConnection(this.pool, async client => {
@@ -341,6 +348,24 @@ export class Recovery {
     return head;
   }
 
+  async #inventoryGate(client: Parameters<typeof transaction>[0], proof: RestoreReceipt, confirmed: boolean) {
+    await transaction(client, async sql => {
+      const current = await gate(sql);
+      const head = await transactionIO(() => this.journal.head());
+      if (current.watermark !== head.sequence || current.head !== head.hash
+          || head.sequence !== proof.head.sequence || head.hash !== proof.head.hash) return deny('recovery_watermark_mismatch');
+      const pin = await transactionIO(() => readBrainInventoryPin(this.options?.testInventoryPinPath));
+      if (pin.environmentId !== proof.environmentId || pin.inventoryDigest !== proof.inventoryDigest
+          || pin.keyId !== proof.keyId) return deny('recovery_inventory_pin_changed');
+      const result = await sql.query(`SELECT v2.complete_brain_inventory_restore(
+        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS completed`, [
+        proof.proofId, proof.environmentId, proof.inventoryDigest, proof.keyId, proof.rowCount,
+        proof.incarnation, head.sequence, head.hash, proof.challenge, confirmed, proof.confirmationKey,
+      ]);
+      if (result.rows.length !== 1 || result.rows[0]?.completed !== true) return deny('recovery_inventory_proof_mismatch');
+    });
+  }
+
   async #reopen(client: Parameters<typeof transaction>[0], expected: JournalHead, reconciled: boolean) {
     await transaction(client, async sql => {
       const current = await gate(sql);
@@ -349,6 +374,7 @@ export class Recovery {
       if (current.is_open || current.watermark !== expected.sequence || current.head !== expected.hash
         || independent.sequence !== expected.sequence || independent.hash !== expected.hash) return deny('recovery_watermark_mismatch');
       if (reconciled) {
+        if (current.brain_inventory_required) return deny('recovery_inventory_proof_required');
         if (current.registry_incarnation === undefined) {
           await sql.query('UPDATE v2.recovery_gate SET is_open=true, pending=NULL, restore_required=false WHERE singleton');
         } else {
@@ -356,7 +382,7 @@ export class Recovery {
             /* is_open=true, pending=NULL, restore_required=false */`, [
             expected.sequence, expected.hash, current.registry_incarnation,
           ]);
-          if (completed.rows.length > 0 && completed.rows[0]?.completed !== true) return deny('recovery_watermark_mismatch');
+          if (completed.rows.length !== 1 || completed.rows[0]?.completed !== true) return deny('recovery_watermark_mismatch');
         }
       } else {
         await sql.query('UPDATE v2.recovery_gate SET is_open=true, pending=NULL WHERE singleton');
@@ -403,9 +429,43 @@ export class Recovery {
     });
   }
 
-  async restore(reconcile: (head: JournalHead) => Promise<void>, afterEntry?: (sequence: number) => Promise<void>): Promise<void> {
-    await this.#exclusive(async client => {
-      const current = await transaction(client, async sql => {
+  async restore(reconcile: (request: InventoryChallenge) => Promise<InventoryProof | void>,
+    afterEntry?: (sequence: number) => Promise<void>): Promise<RestoreReceipt> {
+    return this.#restore(async (client, head, challenge) => {
+      if (!challenge) return deny('recovery_inventory_schema_required');
+      const request = InventoryChallengeSchema.parse({ ...challenge, head });
+      const pin = await readBrainInventoryPin(this.options?.testInventoryPinPath);
+      const proof = InventoryProofSchema.safeParse(await reconcile(request)).data;
+      if (!proof || proof.challenge !== request.challenge || proof.incarnation !== request.incarnation
+          || proof.head.sequence !== head.sequence || proof.head.hash !== head.hash
+          || proof.environmentId !== pin.environmentId || proof.inventoryDigest !== pin.inventoryDigest
+          || proof.keyId !== pin.keyId) return deny('recovery_inventory_proof_mismatch');
+      const receipt = { ...proof, confirmationKey: randomUUID() };
+      await this.#inventoryGate(client, receipt, false);
+      return receipt;
+    }, afterEntry);
+  }
+
+  // Deployment calls this only after receiving restore's committed receipt.
+  async confirmRestore(receipt: RestoreReceipt): Promise<void> {
+    const proof = RestoreReceiptSchema.parse(receipt);
+    await this.#exclusive(client => this.#inventoryGate(client, proof, true));
+  }
+
+  async restoreLegacy(reconcile: (head: JournalHead) => Promise<void>,
+    afterEntry?: (sequence: number) => Promise<void>): Promise<void> {
+    await this.#restore(async (client, head, challenge) => {
+      if (challenge) return deny('recovery_inventory_proof_required');
+      await reconcile(head);
+      await this.#reopen(client, head, true);
+    }, afterEntry);
+  }
+
+  async #restore<T>(reopen: (client: Parameters<typeof transaction>[0], head: JournalHead,
+    challenge: Omit<InventoryChallenge, 'head'> | undefined) => Promise<T>,
+    afterEntry?: (sequence: number) => Promise<void>): Promise<T> {
+    return this.#exclusive(async client => {
+      const { current, challenge } = await transaction(client, async sql => {
         const state = await gate(sql);
         if (state.pending) {
           // The registry writer and current policy grant writer persist their receipt with the pending.
@@ -414,13 +474,17 @@ export class Recovery {
             return deny('recovery_pending_unauthorized');
           }
         }
-        if (state.registry_incarnation === undefined) {
+        let challenge: Omit<InventoryChallenge, 'head'> | undefined;
+        if (state.brain_inventory_required) {
+          const { rows } = await sql.query('SELECT * FROM v2.begin_brain_inventory_restore()');
+          challenge = z.tuple([z.object({ incarnation: z.coerce.number().int().positive(), challenge: z.uuid() })]).parse(rows)[0];
+        } else if (state.registry_incarnation === undefined) {
           await sql.query('UPDATE v2.recovery_gate SET is_open=false, restore_required=true WHERE singleton');
         } else {
           await sql.query('SELECT v2.begin_registry_restore() /* restore_required=true */');
         }
         await sql.query('SELECT v2.close_restored_goal_admission()');
-        return state;
+        return { current: state, challenge };
       });
       if (current.pending) {
         // append verifies the HMAC chain, expected slot and witness under its writer lock.
@@ -430,8 +494,7 @@ export class Recovery {
           [current.pending]));
       }
       const head = await this.#replay(client, afterEntry);
-      await reconcile(head);
-      await this.#reopen(client, head, true);
+      return reopen(client, head, challenge);
     });
   }
 }

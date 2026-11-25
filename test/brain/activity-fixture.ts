@@ -172,7 +172,7 @@ export function brainWorld(text = 'Committed revision proof.') {
       derived: ref => ref.brain === brain || ref.brain === otherBrain,
     },
     credentials,
-    routes(verify) {
+    routes(_minted, _resolveBound, verify) {
       state.routes++;
       state.verifiers.add(verify);
       state.onRoutes();

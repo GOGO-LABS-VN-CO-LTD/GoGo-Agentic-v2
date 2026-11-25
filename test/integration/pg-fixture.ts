@@ -126,6 +126,13 @@ export async function bootstrap(admin: ConnectionPool) {
     CREATE ROLE v2_registry_audit NOLOGIN NOSUPERUSER NOBYPASSRLS;
     CREATE ROLE v2_registry_route_writer NOLOGIN NOSUPERUSER NOBYPASSRLS;
     CREATE ROLE v2_registry_credential_writer NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_brain_receipt_definer NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_brain_issuance_definer NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_brain_inventory_definer NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_brain_inventory_verifier NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_brain_broker NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_brain_ingress NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    GRANT v2_brain_receipt_definer,v2_brain_issuance_definer,v2_brain_inventory_definer TO v2_owner;
     GRANT v2_policy,v2_recovery,v2_registry_controller,v2_credential_provisioner,v2_registry_audit TO v2_owner;
     CREATE ROLE v2_app_fixture LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE v2_app PASSWORD 'v2-app-fixture';
     CREATE ROLE v2_runtime_admin_fixture LOGIN NOSUPERUSER NOBYPASSRLS
@@ -136,6 +143,12 @@ export async function bootstrap(admin: ConnectionPool) {
     CREATE ROLE v2_credential_writer_fixture LOGIN NOSUPERUSER NOBYPASSRLS
       IN ROLE v2_registry_credential_writer PASSWORD 'v2-credential_writer-fixture';
     CREATE ROLE v2_recovery_fixture LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE v2_recovery PASSWORD 'v2-recovery-fixture';
+    CREATE ROLE v2_brain_inventory_verifier_fixture LOGIN NOSUPERUSER NOBYPASSRLS
+      IN ROLE v2_brain_inventory_verifier PASSWORD 'v2-brain_inventory_verifier-fixture';
+    CREATE ROLE v2_brain_broker_fixture LOGIN NOSUPERUSER NOBYPASSRLS
+      IN ROLE v2_brain_broker PASSWORD 'v2-brain_broker-fixture';
+    CREATE ROLE v2_brain_ingress_fixture LOGIN NOSUPERUSER NOBYPASSRLS
+      IN ROLE v2_brain_ingress PASSWORD 'v2-brain_ingress-fixture';
     GRANT CREATE ON DATABASE test TO v2_owner;
     GRANT CREATE ON SCHEMA public TO v2_owner;
     CREATE EXTENSION vector WITH SCHEMA public;

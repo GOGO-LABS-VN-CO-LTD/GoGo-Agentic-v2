@@ -9,7 +9,7 @@ import { appJwt, installationToken, RestChecks } from '../../tools/trusted-admis
 import type { ChecksApi, CheckWrite } from '../../tools/trusted-admission/app.ts';
 import { hash, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
 import type { RequestManifest } from '../../tools/trusted-admission/contract.ts';
-import { controllerSubject, requireProtectedPolicy, requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
+import { controllerSubject, requireCurrentReadyCycle, requireProtectedPolicy, requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
 import type { Evaluation } from '../../tools/trusted-admission/contract.ts';
 import {
   approvalPolicySchema, canonicalName, checkApproval, decide, decisionSchema, hour, ledgerName,
@@ -664,7 +664,8 @@ void test('TA3-F-04 a new controller request holds the SHA pending; only that re
     () => Promise.reject(new Error('must not settle'))), 'nothing');
   assert.equal(checks.canonical()[0]?.conclusion, 'failure');
   const stale = await pub(ctx, receipt(false));
-  assert.equal(stale.reason, 'superseded by a newer admission request');
+  assert.equal(stale.reason, 'admission request pending');
+  assert.deepEqual(stale.request, { runId: 801, attempt: 1 });
   const current = await pub(ctx, { ...receipt(false), controllerArtifact: { runId: 801, attempt: 1 } });
   assert.equal(current.admit, true);
   assert.deepEqual(current.request, { runId: 801, attempt: 1 });
@@ -1101,6 +1102,79 @@ void test('#137 converting to draft lowers prior success and fences old receipts
   await pub(ctx, { ...old, controllerArtifact: readyRequest });
   await markPending(ctx, draftRequest, 7, true);
   assert.deepEqual(checks.canonical().map(check => [check.id, check.status, check.conclusion]), [[id, 'completed', 'success']]);
+});
+
+function readyCycleFixture() {
+  const { ctx, checks } = setup();
+  const old = receipt(false);
+  const draftRequest = { runId: 801, attempt: 1 };
+  const current = { ...old, controllerArtifact: { runId: 802, attempt: 1 }, executorArtifact: { runId: 902, attempt: 1 } };
+  const draftAt = '2026-11-21T23:57:00Z';
+  const readyAt = '2026-11-21T23:58:00Z';
+  const transitions = [{ event: 'convert_to_draft', created_at: draftAt }, { event: 'ready_for_review', created_at: readyAt }];
+  const state = { events: [] as typeof transitions };
+  ctx.fresh = request => requireCurrentReadyCycle({ json: path => {
+    if (path === 'issues/7/timeline?per_page=100&page=1') {
+      return Promise.resolve(Array.from({ length: 100 }, () => ({ event: 'commented' })));
+    }
+    if (path === 'issues/7/timeline?per_page=100&page=2') return Promise.resolve(state.events);
+    if (path === 'actions/runs/800') return Promise.resolve({ id: 800, run_attempt: 1, created_at: '2026-11-21T23:56:00Z' });
+    if (path === 'actions/runs/802') return Promise.resolve({ id: 802, run_attempt: 1, created_at: readyAt });
+    return Promise.reject(new Error(`Unexpected GitHub read: ${path}`));
+  } }, 7, request);
+  return { ctx, checks, old, draftRequest, current, state, transitions };
+}
+
+void test('#138 F-01 old receipt before both pending markers cannot raise success', async () => {
+  const { ctx, checks, old, draftRequest, current, state, transitions } = readyCycleFixture();
+  state.events = transitions;
+  await assert.rejects(pub(ctx, old), /older or ambiguous PR ready cycle/);
+  assert.deepEqual(checks.writeLog, ['failure']);
+  await markPending(ctx, draftRequest, 7, true);
+  await markPending(ctx, current.controllerArtifact, 7);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+  assert.deepEqual(decisionOf(checks.canonical()[0]).request, current.controllerArtifact);
+});
+
+void test('#138 F-01 a draft at the controller timestamp is ambiguous', async () => {
+  const { ctx, checks, current, state, transitions } = readyCycleFixture();
+  const ready = transitions[1]!;
+  state.events = [{ event: 'convert_to_draft', created_at: ready.created_at }, ready];
+  await assert.rejects(pub(ctx, current), /older or ambiguous PR ready cycle/);
+  assert.deepEqual(checks.writeLog, ['failure']);
+});
+
+void test('#138 F-01 ready cycle change during publish lowers the written success', async () => {
+  const { ctx, checks, old, state, transitions } = readyCycleFixture();
+  checks.afterWrite = run => {
+    if (run.name === canonicalName('develop') && run.conclusion === 'success') state.events = transitions;
+  };
+  await assert.rejects(pub(ctx, old), /moved during publish/);
+  assert.deepEqual(checks.writeLog, ['success', 'failure']);
+  assert.match(decisionOf(checks.canonical()[0]).reason, /older or ambiguous PR ready cycle/);
+});
+
+void test('#138 F-04 current receipt before ready marker raises queued check and keeps success after marker', async () => {
+  const { ctx, checks, draftRequest, current, state, transitions } = readyCycleFixture();
+  state.events = transitions;
+  await markPending(ctx, draftRequest, 7, true);
+  assert.equal(checks.canonical()[0]?.status, 'queued');
+  assert.equal((await pub(ctx, current)).admit, true);
+  const admitted = structuredClone(checks.canonical());
+  assert.deepEqual(admitted.map(run => [run.status, run.conclusion]), [['completed', 'success']]);
+  await markPending(ctx, current.controllerArtifact, 7);
+  assert.deepEqual(checks.canonical(), admitted);
+  assert.deepEqual(checks.writeLog, [null, 'success']);
+});
+
+void test('#138 F-02 late old receipt preserves the newer canonical success', async () => {
+  const { ctx, checks, old, current, state, transitions } = readyCycleFixture();
+  state.events = transitions;
+  await pub(ctx, current);
+  const admitted = structuredClone(checks.canonical());
+  assert.equal((await pub(ctx, old)).admit, true);
+  assert.deepEqual(checks.canonical(), admitted);
+  assert.deepEqual(checks.writeLog, ['success']);
 });
 
 void test('F05 remainder: invalidateBy reached inside freshness forbids both POST and PATCH success', async () => {

@@ -142,6 +142,29 @@ export async function currentPR(gh: Pick<GitHub, 'context' | 'json'>, pr: number
   return pull.head.sha;
 }
 
+/** A ready PR on the same SHA can belong to a different admission cycle. */
+export async function requireCurrentReadyCycle(gh: Pick<GitHub, 'json'>, pr: number, request: RequestManifest['controller']) {
+  const run = z.object({ id: z.literal(request.runId), run_attempt: z.literal(request.attempt), created_at: z.iso.datetime() })
+    .parse(await gh.json(`actions/runs/${request.runId}`));
+  const created = Date.parse(run.created_at);
+  const timeline = z.array(z.object({ event: z.string() }).passthrough()).max(100);
+  const transition = z.object({ created_at: z.iso.datetime() });
+  for (let page = 1; page <= 10; page++) {
+    const events = timeline.parse(await gh.json(`issues/${pr}/timeline?per_page=100&page=${page}`));
+    for (const event of events) {
+      if (event.event !== 'ready_for_review' && event.event !== 'convert_to_draft') continue;
+      const occurred = Date.parse(transition.parse(event).created_at);
+      // Ready can trigger its controller in the same second. A draft at that same
+      // timestamp makes ordering ambiguous, so that request cannot prove freshness.
+      if (occurred > created || (occurred === created && event.event === 'convert_to_draft')) {
+        throw new Error('Controller request is from an older or ambiguous PR ready cycle');
+      }
+    }
+    if (events.length < 100) return;
+  }
+  throw new Error('Cannot establish PR ready cycle from incomplete timeline');
+}
+
 export async function requireCurrentBinding(gh: GitHub, binding: RequestManifest['binding']) {
   await requireCurrentDevelop(gh, binding.policySha);
   if (await currentPR(gh, binding.pullRequest, binding.target, true) !== binding.candidateSha ||

@@ -32,7 +32,7 @@ export type Ctx = {
   checks: ChecksApi; policy: ApprovalPolicy; subject: Subject; now: () => Date;
   sleep: (ms: number) => Promise<void>; jobDeadline: number;
   // TA3-F-03: throws if protected develop, its policy or the PR binding moved since verification.
-  fresh: () => Promise<void>;
+  fresh: (request: Attempt) => Promise<void>;
 };
 type Canonical = { run: CheckRun; decision: Decision | null };
 const canonicalExternalId = 'canonical';
@@ -173,6 +173,9 @@ export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, den
     throw new Error('Ambiguous canonical check; lowered and reconcile required');
   }
   const current = canonical[0];
+  if (receipt && current?.decision && newerRequest(current.decision.request, receipt.controllerArtifact)) {
+    return current.decision;
+  }
   // An executor from before conversion may still complete. Keep the wait until a newer request.
   if (current?.run.status === 'queued' && current.run.conclusion === null && current.decision?.reason === draftPending &&
       !newerRequest(receipt?.controllerArtifact, current.decision.request)) return current.decision;
@@ -194,8 +197,10 @@ export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, den
     return decision;
   }
 
+  const request = decision.request;
+  if (!request) throw new Error('Admission decision is missing its controller request');
   const ready = async () => {
-    await ctx.fresh();
+    await ctx.fresh(request);
     const now = ctx.now();
     requireLease(held, now);
     if (decision.invalidateBy && now.getTime() >= Date.parse(decision.invalidateBy)) {
@@ -208,7 +213,7 @@ export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, den
   }
   const written = unchanged ? unchanged.run : await write(ctx, current?.run, decision, { held, ready });
   const confirmed = await (async () => {
-    await ctx.fresh();
+    await ctx.fresh(request);
     const after = await canonicalChecks(ctx);
     const latest = await ledger(ctx);
     const ops = history(await readOps(ctx));
@@ -562,7 +567,7 @@ export async function main(appKey: string) {
   const ctxFor = (candidateSha: string, branch: Subject['target'], pullRequest: number | null, baseSha?: string): Ctx => ({
     checks, policy, now: () => new Date(), sleep, jobDeadline,
     subject: { repositoryId: gh.context.id, target: branch, candidateSha: sha.parse(candidateSha) },
-    fresh: async () => {
+    fresh: async request => {
       // The checkout (and so the approval policy and epoch) is the protected tip only while
       // develop has not moved; the PR must still point at this exact SHA.
       await control.requireCurrentDevelop(gh, revision);
@@ -570,6 +575,7 @@ export async function main(appKey: string) {
           await control.currentTarget(gh, branch) !== baseSha) {
         throw new Error('PR binding moved');
       }
+      if (branch === 'develop') await control.requireCurrentReadyCycle(gh, pullRequest, request);
     },
   });
   const settle = async (ctx: Ctx, receipt: Receipt | null, denial?: string) => {

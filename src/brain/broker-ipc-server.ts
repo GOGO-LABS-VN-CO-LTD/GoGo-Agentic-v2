@@ -6,6 +6,7 @@ import type { TLSSocket } from 'node:tls';
 import { digest, id } from '../contracts/scope.ts';
 import type { ConnectionPool, DenialAuthority } from '../persistence/postgres.ts';
 import { createBrainCredentialBroker } from './credential-broker.ts';
+import type { BrainWorkerBinding } from './credential-broker.ts';
 import { createBrainNativeAuthEndpoint } from './broker-native-auth.ts';
 import type { BrainNativeAuthPin } from './broker-native-auth.ts';
 import { frame, frameBody, pinnedPeerUri, pinnedCa, readFrame, requestBytes, socketCall, statusCodes,
@@ -13,7 +14,7 @@ import { frame, frameBody, pinnedPeerUri, pinnedCa, readFrame, requestBytes, soc
 import type { CaPin, TlsCredentials } from './broker-ipc-wire.ts';
 import { BrainIssuanceFailure, filterIssuanceFailure } from './issuance-outcome.ts';
 
-type WorkerLogin = Readonly<{ environment: string; workerLogin: string; workloadId: string }>;
+type WorkerLogin = BrainWorkerBinding & Readonly<{ environment: string }>;
 type WorkerPin = WorkerLogin & Readonly<{ caFingerprint: string; uri: string }>;
 
 // Load from trusted, read-only deployment configuration before starting the listener.
@@ -37,7 +38,7 @@ export async function listenBrainCredentialBroker(config: {
   const { environment, caFingerprint } = pin;
   const ca = pinnedCa(pin);
   const path = unixPath(pin.path);
-  const workers = new Map<string, string>();
+  const workers = new Map<string, BrainWorkerBinding>();
   for (const worker of pin.workers) {
     if (worker.environment !== environment || worker.caFingerprint !== caFingerprint) continue;
     const matches = pin.provisionedLogins.filter(row => row.workerLogin === worker.workerLogin || row.workloadId === worker.workloadId);
@@ -47,7 +48,7 @@ export async function listenBrainCredentialBroker(config: {
         || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,62}$/.test(worker.workerLogin) || workers.has(worker.uri)) {
       throw new BrainIssuanceFailure('denied');
     }
-    workers.set(worker.uri, worker.workloadId);
+    workers.set(worker.uri, Object.freeze({ workerLogin: worker.workerLogin, workloadId: worker.workloadId }));
   }
   const endpointKeys = new Set<string>();
   const endpoints = config.endpoints.flatMap(endpoint => {
@@ -57,9 +58,9 @@ export async function listenBrainCredentialBroker(config: {
     const ready = createBrainNativeAuthEndpoint(endpoint);
     return ready ? [ready] : [];
   });
-  const issue = createBrainCredentialBroker<string>({
+  const issue = createBrainCredentialBroker<BrainWorkerBinding>({
     pool: config.pool, denials: config.denials, inventoryDigest: digest.parse(config.inventoryDigest),
-    authenticate: workload => Promise.resolve(workload), endpoints,
+    authenticate: peer => Promise.resolve(peer), endpoints,
   });
 
   let ready = false;
@@ -73,29 +74,32 @@ export async function listenBrainCredentialBroker(config: {
       return;
     }
     const uri = pinnedPeerUri(socket, 'client');
-    const workload = uri && workers.get(uri);
-    if (!workload) {
+    const peer = uri && workers.get(uri);
+    if (!peer) {
       socket.destroy();
       return;
     }
     const call = socketCall(socket);
-    void serve(socket, workload, call).catch(() => socket.destroy());
+    void serve(socket, peer, call).catch(() => socket.destroy());
   });
 
+  server.maxConnections = 64;
   server.on('connection', (socket: Socket) => {
     connections.add(socket);
     socket.once('close', () => connections.delete(socket));
   });
 
-  async function serve(socket: TLSSocket, workload: string, call: ReturnType<typeof socketCall>) {
+  async function serve(socket: TLSSocket, peer: BrainWorkerBinding, call: ReturnType<typeof socketCall>) {
     const { signal } = call;
-    const request = await readFrame(socket, call, requestBytes, requestBytes);
+    const frameTimer = setTimeout(call.stop, 5_000);
+    frameTimer.unref();
+    const request = await readFrame(socket, call, requestBytes, requestBytes).finally(() => clearTimeout(frameTimer));
     let response: Buffer;
     let handle: Uint8Array | undefined;
     try {
       signal.throwIfAborted();
       if (endpoints.length === 0) throw new BrainIssuanceFailure('denied');
-      const result = await issue(workload, request.subarray(0, 32), request.toString('hex', 32), signal);
+      const result = await issue(peer, request.subarray(0, 32), request.toString('hex', 32), signal);
       handle = result.handle;
       signal.throwIfAborted();
       response = frame(1 + handle.length + Buffer.byteLength(result.jwt));
@@ -120,9 +124,9 @@ export async function listenBrainCredentialBroker(config: {
     await once(server, 'listening');
     await chmod(path, 0o660);
     ready = true;
-  } catch {
+  } catch (error) {
     if (server.listening) server.close();
-    throw new BrainIssuanceFailure('unavailable');
+    throw new BrainIssuanceFailure('unavailable', { cause: error });
   }
 
   return {

@@ -5,7 +5,7 @@ import { createBrainCredentialBroker } from '../../src/brain/credential-broker.t
 import { createBrainIngress } from '../../src/brain/ingress.ts';
 import type { PreparedBrainForward } from '../../src/brain/ingress.ts';
 import { sha256 } from '../../src/contracts/digests.ts';
-import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
+import type { Connection, ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 
 const handle = Buffer.alloc(32, 1);
 const dataset = '40970bfd-337f-45e5-9844-5df537179e54';
@@ -15,12 +15,18 @@ const originA = 'https://a.example.invalid';
 const originB = 'https://b.example.invalid';
 const digest = sha256('synthetic');
 const denials = { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) };
-const workload = () => Promise.resolve('workload');
+const workerBinding = () => Promise.resolve({ workerLogin: 'worker_login', workloadId: 'workload' });
 
 function pool(query: Sql['query']): ConnectionPool {
   return { connect: () => Promise.resolve({ query, release() {} }), end: () => Promise.resolve() };
 }
 const result = (...rows: Record<string, unknown>[]) => Promise.resolve({ rows, rowCount: rows.length });
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
 
 function ingressFixture(prepare: (origin: string) => Promise<PreparedBrainForward>, expiresAt: Date) {
   let claimed = false;
@@ -37,7 +43,7 @@ function ingressFixture(prepare: (origin: string) => Promise<PreparedBrainForwar
       { providerInstance: 'provider', endpointId: 'endpoint-a', origin: originA },
       { providerInstance: 'provider', endpointId: 'endpoint-b', origin: originB },
     ],
-    authenticate: workload, prepare,
+    authenticate: () => Promise.resolve('workload'), prepare,
   });
   const request = { method: 'POST', path: '/api/v1/search', origin: originA, deadline: Date.now() + 10_000,
     invocationDigest: digest, correlationId: 'correlation',
@@ -92,12 +98,12 @@ void test('F-08 broker filters denial, expiry and outage without reopening a con
   let logins = 0;
   const login = () => { logins++; return Promise.resolve(expired); };
   const makeBroker = (brokerPool: ConnectionPool) => createBrainCredentialBroker({
-    pool: brokerPool, denials, inventoryDigest: digest, authenticate: workload,
+    pool: brokerPool, denials, inventoryDigest: digest, authenticate: workerBinding,
     endpoints: [{ providerInstance: 'provider', endpointId: 'endpoint-a', audience: 'fixture', login,
       self: () => assert.fail('no native self-read after expiry') }],
   });
   const broker = makeBroker(pool(sql => {
-    if (!sql.includes('consume_brain_read_ticket') || consumed) return result();
+    if (!sql.includes('consume_brain_read_ticket_v2') || consumed) return result();
     consumed = true;
     return result({ consume_id: claim, credential_ref: 'credref:test', cognee_user_id: subject, dataset_id: dataset,
       provider_instance: 'provider', endpoint_id: 'endpoint-a', deadline: new Date(Date.now() + 10_000) });
@@ -114,15 +120,16 @@ void test('broker withholds all material until the issuance COMMIT ACK', async (
   const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
   const jwt = [encode({ alg: 'HS256' }), encode({ sub: subject, aud: 'fixture',
     exp: Math.floor(Date.now() / 1000) + 30 }), 'signature'].join('.');
-  let consume = 0;
+  const consumeCalls: (unknown[] | undefined)[] = [];
   let issue = 0;
   let commits = 0;
   let calls = 0;
   const broker = createBrainCredentialBroker({
-    denials, inventoryDigest: digest, authenticate: workload,
-    pool: pool(sql => {
-      if (sql.includes('consume_brain_read_ticket')) {
-        if (++consume > 1) return result();
+    denials, inventoryDigest: digest, authenticate: workerBinding,
+    pool: pool((sql, params) => {
+      if (sql.includes('consume_brain_read_ticket_v2')) {
+        consumeCalls.push(params);
+        if (consumeCalls.length > 1) return result();
         return result({ consume_id: claim, credential_ref: 'fixture-ref', cognee_user_id: subject, dataset_id: dataset,
           provider_instance: 'provider', endpoint_id: 'endpoint-a', deadline: new Date(Date.now() + 10_000) });
       }
@@ -141,5 +148,71 @@ void test('broker withholds all material until the issuance COMMIT ACK', async (
   for (const message of ['brain_read_unavailable', 'brain_read_denied']) {
     await assert.rejects(broker(null, handle, digest, signal), { message });
   }
-  assert.deepEqual([consume, issue, commits, calls], [2, 1, 2, 1]);
+  const expected = [sha256(handle), 'workload', 'worker_login', digest, {
+    watermark: 0, head_hash: '0'.repeat(64), inventory_digest: digest,
+  }];
+  assert.deepEqual(consumeCalls, [expected, expected], 'consume carries the authenticated worker binding and current proof');
+  assert.deepEqual([issue, commits, calls], [1, 2, 1]);
+});
+
+void test('broker aborts either queued checkout and returns a late connection without querying it', async t => {
+  for (const pausedPhase of ['consume', 'issue'] as const) await t.test(pausedPhase, { timeout: 3_000 }, async () => {
+    const controller = new AbortController();
+    const queued = deferred<void>();
+    const late = deferred<Connection>();
+    const released = deferred<boolean | undefined>();
+    const deadline = new Date(Date.now() + 10_000);
+    const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
+    const jwt = [encode({ alg: 'HS256' }), encode({ sub: subject, aud: 'fixture',
+      exp: Math.floor(Date.now() / 1000) + 30 }), 'signature'].join('.');
+    const consumePool = pool(sql => sql.includes('consume_brain_read_ticket_v2')
+      ? result({ consume_id: claim, credential_ref: 'fixture-ref', cognee_user_id: subject, dataset_id: dataset,
+        provider_instance: 'provider', endpoint_id: 'endpoint-a', deadline }) : result());
+    let checkedOut = false;
+    let logins = 0;
+    let selfReads = 0;
+    let lateQueries = 0;
+    const broker = createBrainCredentialBroker({
+      denials, inventoryDigest: digest, authenticate: workerBinding,
+      pool: {
+        connect() {
+          if (pausedPhase === 'issue' && !checkedOut) {
+            checkedOut = true;
+            return consumePool.connect();
+          }
+          queued.resolve();
+          return late.promise;
+        },
+        end: () => Promise.resolve(),
+      },
+      endpoints: [{
+        providerInstance: 'provider', endpointId: 'endpoint-a', audience: 'fixture',
+        login: () => { logins++; return Promise.resolve(jwt); },
+        self: () => { selfReads++; return Promise.resolve({ id: subject, is_active: true, is_superuser: false }); },
+      }],
+    });
+    const pending = broker(null, handle, digest, controller.signal);
+    const rejected = assert.rejects(pending, { message: 'brain_read_unavailable' });
+    try {
+      await queued.promise;
+      controller.abort();
+      const watchdog = new AbortController();
+      try {
+        await Promise.race([rejected, setTimeout(500, undefined, { signal: watchdog.signal }).then(() => {
+          assert.fail('broker must reject while checkout is still queued');
+        })]);
+      } finally {
+        watchdog.abort();
+      }
+    } finally {
+      late.resolve({
+        query: () => { lateQueries++; return result(); },
+        release: destroy => released.resolve(destroy),
+      });
+      await rejected;
+    }
+    assert.equal(await released.promise, undefined, 'late idle client is released healthy');
+    assert.equal(lateQueries, 0);
+    assert.deepEqual([logins, selfReads], pausedPhase === 'issue' ? [1, 1] : [0, 0]);
+  });
 });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { X509Certificate } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { PassThrough } from 'node:stream';
@@ -81,6 +81,18 @@ void test('peer and native pins fail closed before request or SQL', async t => {
   const endpoint = createBrainNativeAuthEndpoint(pin);
   assert.ok(endpoint);
   await assert.rejects(endpoint.login('wrong-ref', t.signal, Date.now() + 1000), { message: 'brain_read_denied' });
+
+  const credentialFile = join(directory, 'credential.json');
+  writeFileSync(credentialFile, '{}', { mode: 0o644 });
+  chmodSync(credentialFile, 0o644);
+  const loginFrom = (path: string) => createBrainNativeAuthEndpoint({
+    ...pin, credentialMounts: new Map([['fixture-ref', path]]),
+  })!.login('fixture-ref', t.signal, Date.now() + 1000);
+  await assert.rejects(loginFrom(credentialFile), { message: 'brain_read_denied' });
+  chmodSync(credentialFile, 0o400);
+  const link = join(directory, 'credential-link');
+  symlinkSync(credentialFile, link);
+  await assert.rejects(loginFrom(link), { code: 'ELOOP' });
 
   await assert.rejects(listenBrainCredentialBroker({
     pin: {

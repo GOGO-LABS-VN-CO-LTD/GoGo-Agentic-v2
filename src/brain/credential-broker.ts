@@ -43,9 +43,11 @@ type NativeEndpoint = Readonly<{
   self(jwt: string, signal: AbortSignal, expiresAt: number): Promise<unknown>;
 }>;
 
+export type BrainWorkerBinding = Readonly<{ workerLogin: string; workloadId: string }>;
+
 export function createBrainCredentialBroker<Peer>(config: {
   pool: ConnectionPool; denials: DenialAuthority; inventoryDigest: string;
-  authenticate(peer: Peer, signal: AbortSignal): Promise<string | undefined>;
+  authenticate(peer: Peer, signal: AbortSignal): Promise<BrainWorkerBinding | undefined>;
   endpoints: readonly NativeEndpoint[];
   now?: () => number;
 }) {
@@ -61,13 +63,15 @@ export function createBrainCredentialBroker<Peer>(config: {
       const ticketDigest = sha256(raw);
       const invocation = digest.safeParse(invocationDigest).data;
       if (!invocation) throw new BrainIssuanceFailure('denied');
-      const workload = id.safeParse(await config.authenticate(peer, signal)).data;
-      if (!workload) throw new BrainIssuanceFailure('denied');
+      const binding = await config.authenticate(peer, signal);
+      const workload = id.safeParse(binding?.workloadId).data;
+      if (!binding || !workload) throw new BrainIssuanceFailure('denied');
+      const { workerLogin } = binding;
       const consumed = await withConnection(config.pool, client => transaction(client, async sql => {
         await sql.query('SET LOCAL ROLE v2_brain_broker');
         const head = issuanceHead(JournalHeadSchema.parse(await transactionIO(() => config.denials.head())), inventory);
-        const { rows } = await sql.query(`SELECT * FROM v2.consume_brain_read_ticket($1,$2,$3,
-          jsonb_populate_record(NULL::v2.brain_read_head,$4))`, [ticketDigest, workload, invocation, head]);
+        const { rows } = await sql.query(`SELECT * FROM v2.consume_brain_read_ticket_v2($1,$2,$3,$4,
+          jsonb_populate_record(NULL::v2.brain_read_head,$5))`, [ticketDigest, workload, workerLogin, invocation, head]);
         if (rows.length === 0) throw new BrainIssuanceFailure('denied');
         return z.tuple([projection]).parse(rows)[0];
       }), signal);

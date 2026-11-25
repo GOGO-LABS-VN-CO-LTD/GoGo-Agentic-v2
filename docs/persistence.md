@@ -97,8 +97,10 @@ as `NOLOGIN NOSUPERUSER NOBYPASSRLS` roles without other memberships. Give `v2_o
 the three definer roles for function ownership assignment. Provision one separate verifier login that
 inherits only `v2_brain_inventory_verifier`. Keep the login secret mounted in the verifier process only.
 
-The normal ledger has 33 rows. `recovery/033` keeps the 31/32-row cut through 0033/0034.
-`recovery/035` accepts the pinned 32/33-row cut through 0034/0035 and asserts the restore fence before commit.
+The normal ledger has 34 rows. `recovery/033` keeps the 31/32-row cut through 0033/0034.
+`recovery/035` accepts the pinned 32/33-row cut through 0034/0035. `recovery/036` accepts the pinned
+33/34-row cut through 0035/0036. Each cut asserts the restore fence before commit. For a 32-row
+snapshot targeting 0036, run `recovery/035` and then `recovery/036` with admission closed throughout.
 For a 0033 snapshot run `recovery/033` first, with admission withdrawn. Use `Recovery.restoreLegacy` for
 schemas through 0034. Keep worker, broker and ingress quiesced and discard in-memory tickets, JWTs,
 handles and nonces at restore.
@@ -117,7 +119,7 @@ node dist/production/src/persistence/brain-inventory-commission.js \
   "$verifier_dsn_file" "$inventory_file" "$signature_file" "$challenge_file"
 ```
 
-On 0035, `Recovery.restore` commits a checked receipt with the common gate closed. After receiving its
+From 0035 onward, `Recovery.restore` commits a checked receipt with the common gate closed. After receiving its
 successful return, retain the returned receipt and its confirmation key. Call `Recovery.confirmRestore(receipt)` to recheck the witness, deployment pin,
 projection and current challenge and open the common gate. If restore loses its ACK, restart restore
 with a fresh challenge. If confirmation loses its ACK, retry confirmation with the acknowledged receipt.
@@ -133,6 +135,12 @@ Retain both rows for policy audit. Count issuance only from `brain_read_tickets`
 transaction ID prevents later minting. The TypeScript issuance path rolls the transaction back on denial.
 Only CI positive controls set the deployment approval. D2b owns the authenticated broker and ingress, transport and activation.
 S-09 continues to govern D1 admission.
+
+**0036 · Broker peer binding.** Stop accepting requests and drain the old broker before migrating.
+Migration 0036 revokes broker access to the previous consume function in the same transaction that
+grants access to `consume_brain_read_ticket_v2`. Start the updated broker before reopening requests.
+It passes the pinned mTLS worker login and workload to PostgreSQL. Consumption requires an exact login
+match and locks the matching roster row through commit. Broker login I/O starts after the consume COMMIT ACK.
 
 For audit readback with authorized access to the three tables, look up the policy decision by ID. A NULL
 `ticket_id` records the absence of issuance for that decision.

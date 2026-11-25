@@ -1011,7 +1011,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await close(recoveryPool);
     const mutationLogin = await withConnection(runtimeAdmin, async sql => String((await sql.query('SELECT session_user AS login')).rows[0]?.login));
     await close(runtimeAdmin);
-    const d1 = { admin: pool(name), app: pool(name, 'app', 2), route: pool(name, 'route_writer', 2), credential: pool(name, 'credential_writer', 2),
+    const d1 = { admin: pool(name, undefined, 2), app: pool(name, 'app', 2), route: pool(name, 'route_writer', 2), credential: pool(name, 'credential_writer', 2),
       recovery: pool(name, 'recovery'), brainBroker: pool(name, 'brain_broker', 2),
       brainIngress: pool(name, 'brain_ingress', 2), brainClaim: pool(name, 'brain_ingress'),
       inventoryVerifier: pool(name, 'brain_inventory_verifier', 2) };

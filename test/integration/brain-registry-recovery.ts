@@ -1552,7 +1552,7 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
       await db.close(pool);
     }
   });
-  await t.test('D2 recovery/035 pins the full 0034/0035 history and fences every restore', async () => {
+  await t.test('D2 recovery/035 and /036 pin their histories and keep admission fenced', async () => {
     await releaseStale();
     const name = 'v2_d2_ledger';
     await host(`CREATE DATABASE ${name}`);
@@ -1568,6 +1568,8 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
     await migrateRelease(target, undefined, 'recovery/033');
     const upgraded = await history();
     assert.equal(upgraded.length, 32);
+    await assert.rejects(migrateRelease(target, undefined, 'recovery/036'), /recovery_036_unapproved_prefix/);
+    assert.deepEqual(await history(), upgraded);
     await db.seed(target);
     const legacyReceipt = sha256('d2-legacy-receipt');
     await withConnection(target, sql => sql.query(`INSERT INTO v2.policy_decisions
@@ -1608,9 +1610,25 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
     await assert.rejects(migrateRelease(target, undefined, 'recovery/033'), /recovery_033_unapproved_prefix/);
     await migrateRelease(target, undefined, 'recovery/035');
     assert.deepEqual(await history(), after);
-    const gate = (await withConnection(target, sql => sql.query(
-      'SELECT is_open,restore_required FROM v2.recovery_gate WHERE singleton'))).rows[0];
-    assert.deepEqual(gate, { is_open: false, restore_required: true });
+    const assertFenced = async () => assert.deepEqual((await withConnection(target, sql => sql.query(
+      'SELECT is_open,restore_required FROM v2.recovery_gate WHERE singleton'))).rows,
+    [{ is_open: false, restore_required: true }]);
+    await assertFenced();
+    await migrateRelease(target, undefined, 'recovery/036');
+    await assertFenced();
+    const final = await history();
+    const peerBinding = '0036_brain_consume_peer_binding.sql';
+    const bytes = await readFile(new URL(`../../migrations/${peerBinding}`, import.meta.url));
+    assert.deepEqual(final, [...after, { ordinal: 34, name: peerBinding, digest: sha256(bytes) }]);
+    await migrateRelease(target, undefined, 'recovery/036');
+    await assertFenced();
+    assert.deepEqual(await history(), final);
+    await assert.rejects(migrateRelease(target, undefined, 'recovery/035'), /recovery_035_unapproved_prefix/);
+    assert.deepEqual((await withConnection(target, sql => sql.query(`SELECT
+      has_function_privilege('v2_brain_broker_fixture','v2.consume_brain_read_ticket(v2.digest,v2.id,v2.digest,v2.brain_read_head)','EXECUTE') AS old,
+      has_function_privilege('v2_brain_broker_fixture','v2.consume_brain_read_ticket_v2(v2.digest,v2.id,text,v2.digest,v2.brain_read_head)','EXECUTE') AS current,
+      has_function_privilege('v2_brain_broker_fixture','v2.lock_brain_worker_binding(name,v2.id,v2.id)','EXECUTE') AS roster_lock`))).rows,
+    [{ old: false, current: true, roster_lock: false }]);
     open.splice(open.indexOf(target), 1);
     await db.close(target);
   });

@@ -31,10 +31,11 @@ export type BrainNativeAuthPin = CaPin & Readonly<{
 
 async function readCredentials(path: string, signal: AbortSignal) {
   signal.throwIfAborted();
-  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   const bytes = Buffer.alloc(maxBytes + 1);
   try {
-    if (!(await file.stat()).isFile()) throw new BrainIssuanceFailure('denied');
+    const stat = await file.stat();
+    if (!stat.isFile() || (stat.mode & 0o077) !== 0) throw new BrainIssuanceFailure('denied');
     let size = 0;
     while (size < bytes.length) {
       signal.throwIfAborted();

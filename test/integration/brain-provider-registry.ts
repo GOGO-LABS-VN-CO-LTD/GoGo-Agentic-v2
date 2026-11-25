@@ -24,7 +24,7 @@ import type { TestContext } from 'node:test';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
-import { bindTenantSettings, migrate, scopeKey, transaction, untilAborted, withConnection } from '../../src/persistence/postgres.ts';
+import { bindTenantSettings, migrate, postgresPool, scopeKey, transaction, untilAborted, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionBroker, ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { Recovery } from '../../src/persistence/journal.ts';
 import type { DenialJournal } from '../../src/persistence/journal.ts';
@@ -1004,8 +1004,15 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
     const tables = ['brain_read_receipt_bindings', 'brain_first_issuance_inventory', 'brain_read_tickets',
       'brain_ticket_consumptions', 'brain_jwt_issuances', 'brain_forward_claims',
       'brain_read_worker_logins', 'brain_read_service_logins', 'brain_inventory_receipts'];
-    const endpoints = ['issue_brain_read_ticket', 'consume_brain_read_ticket', 'commit_brain_jwt_issue',
-      'claim_brain_forward', 'lock_brain_forward'];
+    const endpoints = [
+      ['issue_brain_read_ticket', 'v2_brain_issuance_definer', true, false, false],
+      ['consume_brain_read_ticket', 'v2_brain_issuance_definer', false, false, false],
+      ['consume_brain_read_ticket_v2', 'v2_brain_issuance_definer', false, true, false],
+      ['commit_brain_jwt_issue', 'v2_brain_issuance_definer', false, true, false],
+      ['claim_brain_forward', 'v2_brain_issuance_definer', false, false, true],
+      ['lock_brain_forward', 'v2_brain_issuance_definer', false, false, true],
+      ['lock_brain_worker_binding', 'v2_owner', false, false, false],
+    ] as const;
     const assertPermissions = async (sql: Sql) => {
       const { rows } = await sql.query(`SELECT p.proname, p.prosecdef, p.proconfig,
         pg_get_userbyid(p.proowner) AS owner,
@@ -1014,15 +1021,29 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
         has_function_privilege('v2_app',p.oid,'EXECUTE') AS app,
         has_function_privilege('v2_brain_broker',p.oid,'EXECUTE') AS broker,
         has_function_privilege('v2_brain_ingress',p.oid,'EXECUTE') AS ingress
-        FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='v2' AND p.proname=ANY($1)`, [endpoints]);
-      assert.equal(rows.length, 5);
-      for (const row of rows) {
-        const phase = endpoints.indexOf(String(row.proname));
+        FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='v2' AND p.proname=ANY($1)`,
+      [endpoints.map(([name]) => name)]);
+      assert.equal(rows.length, endpoints.length);
+      for (const [name, owner, app, broker, ingress] of endpoints) {
+        const row = rows.find(row => row.proname === name);
+        assert.ok(row, name);
         assert.deepEqual([row.prosecdef, row.proconfig, row.owner, row.public_execute, row.app, row.broker, row.ingress],
-          [true, ['search_path=pg_catalog, v2, pg_temp'], 'v2_brain_issuance_definer', false, phase === 0, phase === 1 || phase === 2, phase >= 3]);
+          [true, ['search_path=pg_catalog, v2, pg_temp'], owner, false, app, broker, ingress], name);
       }
     };
     await withConnection(db.admin, assertPermissions);
+    await withConnection(db.brainBroker, async sql => {
+      const { rows } = await sql.query(`SELECT session_user AS login,
+        has_function_privilege(session_user,'v2.consume_brain_read_ticket(v2.digest,v2.id,v2.digest,v2.brain_read_head)','EXECUTE') AS old,
+        has_function_privilege(session_user,'v2.consume_brain_read_ticket_v2(v2.digest,v2.id,text,v2.digest,v2.brain_read_head)','EXECUTE') AS current,
+        has_function_privilege(session_user,'v2.lock_brain_worker_binding(name,v2.id,v2.id)','EXECUTE') AS roster_lock`);
+      assert.deepEqual(rows, [{ login: 'v2_brain_broker_fixture', old: false, current: true, roster_lock: false }]);
+      await assert.rejects(sql.query('SELECT * FROM v2.consume_brain_read_ticket(NULL,NULL,NULL,NULL)'), { code: '42501' });
+      await assert.rejects(sql.query('SELECT v2.lock_brain_worker_binding(NULL,NULL,NULL)'), { code: '42501' });
+      await assert.rejects(sql.query('SELECT login_name FROM v2.brain_read_worker_logins'), { code: '42501' });
+    });
+    assert.equal((await inspect(`SELECT has_function_privilege('v2_brain_issuance_definer',
+      'v2.lock_brain_worker_binding(name,v2.id,v2.id)','EXECUTE') AS allowed`)).rows[0]?.allowed, true);
     const assertNoSchemaCreate = async (sql: Sql) => {
       // v2_owner owns the schema. Include every provisioned v2 runtime, definer, and fixture login.
       const { rows } = await sql.query(`SELECT rolname, has_schema_privilege(oid,'v2','CREATE') AS can_create
@@ -1285,8 +1306,8 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
     const assertDormantSql = async () => {
       const head = await proof();
       assert.equal((await withConnection(db.brainBroker, sql => sql.query(
-        'SELECT * FROM v2.consume_brain_read_ticket($1,$2,$3,jsonb_populate_record(NULL::v2.brain_read_head,$4))',
-        [sha256('d2-missing-ticket'), 'd2-worker-workload', brainInvocationDigest(invocation), head]))).rowCount, 0);
+        'SELECT * FROM v2.consume_brain_read_ticket_v2($1,$2,$3,$4,jsonb_populate_record(NULL::v2.brain_read_head,$5))',
+        [sha256('d2-missing-ticket'), 'd2-worker-workload', 'v2_app_fixture', brainInvocationDigest(invocation), head]))).rowCount, 0);
       assert.equal((await withConnection(db.brainIngress, sql => sql.query(`SELECT * FROM v2.claim_brain_forward(
         $1,$2,jsonb_populate_record(NULL::v2.brain_forward_request,$3),$4,pg_current_xact_id())`,
       [sha256('d2-missing-handle'), 'd2-worker-workload', { head }, sha256('d2-missing-nonce')]))).rowCount, 0);
@@ -1445,14 +1466,16 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
     assert.deepEqual(await counts(), { allows: Number(before?.allows) + 1, bindings: Number(before?.bindings) + 1, tickets: 1 });
     assert.equal(await run('d2-mint-replay'), undefined, 'a new receipt does not renew the turn budget');
 
-    const consume = async (workload: string, invocationDigest: string, digest = valid) => {
+    const consume = async (workload: string, invocationDigest: string, digest = valid, login: string | null = 'v2_app_fixture') => {
       const head = await proof();
       return withConnection(db.brainBroker, sql => sql.query(
-        'SELECT consume_id FROM v2.consume_brain_read_ticket($1,$2,$3,jsonb_populate_record(NULL::v2.brain_read_head,$4))',
-        [digest, workload, invocationDigest, head]));
+        'SELECT consume_id FROM v2.consume_brain_read_ticket_v2($1,$2,$3,$4,jsonb_populate_record(NULL::v2.brain_read_head,$5))',
+        [digest, workload, login, invocationDigest, head]));
     };
     const invocationDigest = brainInvocationDigest(invocation);
     assert.equal((await consume('other-workload', invocationDigest)).rowCount, 0);
+    assert.equal((await consume('d2-worker-workload', invocationDigest, valid, null)).rowCount, 0);
+    assert.equal((await consume('d2-worker-workload', invocationDigest, valid, 'V2_APP_FIXTURE')).rowCount, 0);
     assert.equal((await consume('d2-worker-workload', brainInvocationDigest({ ...invocation, callerScopeId: productBScopeId }))).rowCount, 0);
     await inspect('UPDATE v2.identity_bindings SET active=false WHERE channel=$1 AND external_digest=$2',
       ['worker', sha256(readerA.externalId)]);
@@ -1535,6 +1558,51 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       assert.ok(typeof consumed === 'string');
       return { ...phase, consumed };
     };
+
+    await suite.test('F-01 consume and Control serialize on the worker roster row', async () => {
+      const rebind = `UPDATE v2.brain_read_worker_logins SET environment_id=$1
+        WHERE login_name='v2_app_fixture' /* f01-roster-rebind */`;
+      try {
+        const stale = await acquire('f01-rebind-first', { expires: new Date(Date.now() + 30_000) });
+        await withConnection(db.admin, async holder => {
+          let pending: ReturnType<typeof consume> | undefined;
+          try {
+            await holder.query('BEGIN');
+            const { rows } = await holder.query('SELECT pg_backend_pid() AS pid');
+            assert.equal((await holder.query(rebind, ['other-env'])).rowCount, 1);
+            pending = consume('d2-worker-workload', stale.hash, stale.ticket);
+            void pending.catch(() => undefined);
+            await waitForLock('consume_brain_read_ticket_v2', Number(rows[0]?.pid));
+            await holder.query('COMMIT');
+            assert.equal((await pending).rowCount, 0, 'consume rechecks the tuple after Control commits');
+          } finally {
+            await holder.query('ROLLBACK').catch(() => undefined);
+            await pending?.catch(() => undefined);
+          }
+        });
+        assert.equal((await inspect(rebind, [environmentId])).rowCount, 1);
+        const live = await acquire('f01-consume-first', { expires: new Date(Date.now() + 30_000) });
+        const head = await proof();
+        let pending: ReturnType<typeof inspect> | undefined;
+        try {
+          await withConnection(db.brainBroker, holder => transaction(holder, async sql => {
+            const { rows } = await sql.query('SELECT pg_backend_pid() AS pid');
+            const result = await sql.query(`SELECT consume_id FROM v2.consume_brain_read_ticket_v2($1,'d2-worker-workload',
+              'v2_app_fixture',$2,jsonb_populate_record(NULL::v2.brain_read_head,$3))`, [live.ticket, live.hash, head]);
+            assert.equal(result.rowCount, 1);
+            pending = inspect(rebind, ['other-env']);
+            void pending.catch(() => undefined);
+            await waitForLock('f01-roster-rebind', Number(rows[0]?.pid));
+          }));
+          assert.equal((await pending)?.rowCount, 1, 'Control can rebind after consume commits');
+        } finally {
+          await pending?.catch(() => undefined);
+        }
+      } finally {
+        assert.equal((await inspect(rebind, [environmentId])).rowCount, 1);
+      }
+    });
+
     const mintIssued = async (activityId: string, reader?: typeof readerA) => {
       const phase = await mintConsumed(activityId, reader);
       const handle = sha256(randomBytes(32));
@@ -1546,7 +1614,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
     const ingressLogin = 'SET LOCAL SESSION AUTHORIZATION v2_brain_ingress_fixture';
     const mutantConsume = async (sql: Sql, ticket: string, digest: string) => {
       await sql.query(brokerLogin);
-      const result = await sql.query(`SELECT consume_id FROM v2.consume_brain_read_ticket($1,'d2-worker-workload',$2,
+      const result = await sql.query(`SELECT consume_id FROM v2.consume_brain_read_ticket_v2($1,'d2-worker-workload','v2_app_fixture',$2,
         jsonb_populate_record(NULL::v2.brain_read_head,$3))`, [ticket, digest, await proof()]);
       return result.rowCount === 1;
     };
@@ -1563,7 +1631,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       const check = (id: string, assertion: string, guard: ReturnType<typeof functionGuard>, probe: (sql: Sql) => Promise<boolean>) =>
         provePgMutant(mt, db.admin, id, assertion, [guard], probe);
       await check('tenant', 'foreign caller scope receives zero mappings',
-        functionGuard('consume_brain_read_ticket', [['AND t.invocation_digest_v1 = invocation_digest', '']]),
+        functionGuard('consume_brain_read_ticket_v2', [['AND t.invocation_digest_v1 = invocation_digest', '']]),
         sql => mutantConsume(sql, phase.ticket, brainInvocationDigest({ ...invocation,
           activityId: 'mutant-unspent', callerScopeId: productBScopeId })));
       await check('actor', 'inactive actor receives zero mappings',
@@ -1639,7 +1707,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
           invocation.attempt, invocation.participantId, invocation.deliveryAttemptId]);
         pending = consume('d2-worker-workload', phase.hash, phase.ticket);
         void pending.catch(() => undefined);
-        await waitForLock('consume_brain_read_ticket');
+        await waitForLock('consume_brain_read_ticket_v2');
         await holder.query('COMMIT');
         assert.equal((await pending).rowCount, 0, 'the settled-turn guard is rechecked after acquiring the lock');
       } finally {
@@ -1662,8 +1730,13 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       body: { datasetIds: [route3.datasetId], searchType: 'CHUNKS', queryText: 'synthetic query', topK: 1 },
     });
     await suite.test('D2b-1 process, mTLS Unix socket, PostgreSQL and native HTTPS', { timeout: 90_000 }, async ipc => {
-      await inspect(`CREATE ROLE v2_d2b_other_fixture LOGIN NOINHERIT;
-        GRANT v2_app TO v2_d2b_other_fixture`);
+      const password = randomBytes(24).toString('hex');
+      await inspect(`CREATE ROLE v2_d2b_other_fixture LOGIN NOINHERIT IN ROLE v2_app PASSWORD '${password}'`);
+      const workerUri = new URL(db.brainBrokerUri);
+      workerUri.username = 'v2_d2b_other_fixture';
+      workerUri.password = password;
+      const workerB = postgresPool(workerUri.toString(), 1);
+      ipc.after(() => workerB.end());
       await inspect("INSERT INTO v2.brain_read_worker_logins VALUES ('v2_d2b_other_fixture',$1,'other-workload')", [environmentId]);
       const roster = (await inspect(`SELECT environment_id AS environment, login_name AS "workerLogin", workload_id AS "workloadId"
         FROM v2.brain_read_worker_logins ORDER BY login_name`)).rows.map(row => ({
@@ -1677,6 +1750,22 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
         subject: native, providerInstance: route3.providerInstance, endpointId: route3.endpointId, inventoryDigest: inventory,
         head: await db.journal.head(), postgresUri: db.brainBrokerUri,
         ticket: async (label, raw, expires) => (await acquire('d2b-ipc-' + label, { raw, expires: expires ?? ipcDeadline })).hash,
+        rebindTicket: async raw => {
+          await withConnection(db.admin, client => transaction(client, async sql => {
+            assert.equal((await sql.query("DELETE FROM v2.brain_read_worker_logins WHERE login_name='v2_app_fixture'")).rowCount, 1);
+            assert.equal((await sql.query(`UPDATE v2.brain_read_worker_logins SET workload_id='d2-worker-workload'
+              WHERE login_name='v2_d2b_other_fixture'`)).rowCount, 1);
+          }));
+          const phase = await acquire('f01-worker-reassignment', { raw, pool: workerB, expires: new Date(Date.now() + 45_000) });
+          const { rows } = await inspect('SELECT worker_login::text FROM v2.brain_read_tickets WHERE ticket_digest=$1', [phase.ticket]);
+          assert.deepEqual(rows, [{ worker_login: 'v2_d2b_other_fixture' }]);
+          return phase.hash;
+        },
+        restoreRoster: () => withConnection(db.admin, client => transaction(client, async sql => {
+          await sql.query("UPDATE v2.brain_read_worker_logins SET workload_id='other-workload' WHERE login_name='v2_d2b_other_fixture'");
+          await sql.query(`INSERT INTO v2.brain_read_worker_logins VALUES ('v2_app_fixture',$1,'d2-worker-workload')
+            ON CONFLICT (login_name) DO NOTHING`, [environmentId]);
+        })),
         presentPositive: async (phase, client, signal) => {
           const identity = { ...temporal, activityId };
           const ipcWorker = await principals.resolve(canonicalDigest(identity), gogo);
@@ -1725,7 +1814,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
     ].join('.');
     const brokerFor = (pool: ConnectionPool, login: () => Promise<string>, nativeId = native, afterLogin?: () => Promise<void>) =>
       createBrainCredentialBroker({
-        pool, denials: db.journal, inventoryDigest: inventory, authenticate: () => Promise.resolve('d2-worker-workload'),
+        pool, denials: db.journal, inventoryDigest: inventory, authenticate: () => Promise.resolve({ workerLogin: 'v2_app_fixture', workloadId: 'd2-worker-workload' }),
         endpoints: [{ ...endpointPin, audience: 'd2-fixture', login, async self() {
           await afterLogin?.();
           return { id: nativeId, is_superuser: false, is_active: true };
@@ -1944,7 +2033,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
             [phase.handle, 'd2-worker-workload', { ...phase.binding, head }, nonce, xid]));
         const claimId = (await openClaim(claimed, restoreNonce, await proof())).rows[0]?.claim_id;
         assert.ok(typeof claimId === 'string');
-        await migrate(db.admin, undefined, 'recovery/035');
+        await migrate(db.admin, undefined, 'recovery/036');
         assert.equal((await consume('d2-worker-workload', issued.hash, issued.ticket)).rowCount, 0, 'closed restore gate');
         const replayed = { kind: 'revoke_grant' as const, scope: organization,
           targetId: 'd2-unrelated-restore-grant', commandId: 'd2-restore-journal-suffix' };
@@ -2010,7 +2099,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
         assert.equal((await inspect('SELECT target_id FROM v2.denials WHERE target_id=$1', [replayed.targetId])).rowCount, 1);
         const head = await proof();
         await provePgMutant(suite, db.admin, 'incarnation', 'previous incarnation receives zero mappings', [
-          functionGuard('consume_brain_read_ticket', [['t.registry_incarnation = incarnation AND', '']]),
+          functionGuard('consume_brain_read_ticket_v2', [['t.registry_incarnation = incarnation AND', '']]),
           functionGuard('brain_issuance_live', [['AND g.registry_incarnation = t.registry_incarnation', '']]),
         ], probe => mutantConsume(probe, issued.ticket, issued.hash));
         assert.equal((await consume('d2-worker-workload', issued.hash, issued.ticket)).rowCount, 0, 'old issued ticket');
@@ -2099,8 +2188,8 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
     }));
     assert.equal(await run('d2-after-revoke', { sqlOnly: true, activityId: 'after-revoke', reader: readerB }), undefined);
     assert.equal((await withConnection(db.brainBroker, async sql => sql.query(
-      'SELECT consume_id FROM v2.consume_brain_read_ticket($1,$2,$3,jsonb_populate_record(NULL::v2.brain_read_head,$4))',
-      [waiting, 'd2-worker-workload', brainInvocationDigest({ ...invocation, activityId: 'before-revoke' }), await proof()]))).rowCount, 0);
+      'SELECT consume_id FROM v2.consume_brain_read_ticket_v2($1,$2,$3,$4,jsonb_populate_record(NULL::v2.brain_read_head,$5))',
+      [waiting, 'd2-worker-workload', 'v2_app_fixture', brainInvocationDigest({ ...invocation, activityId: 'before-revoke' }), await proof()]))).rowCount, 0);
     assert.equal((await consume('d2-worker-workload', invocationDigest)).rowCount, 0);
   });
 }

@@ -47,7 +47,10 @@ jobs:
   timeout-canary:
     name: S4 timeout canary
     if: github.ref == 'refs/heads/develop' && inputs.scenario == 'timeout'
-    runs-on: ubuntu-24.04
+    # Issue #132 (Owner 2026-11-25): no checkout, no secrets; develop dispatch only.
+    runs-on:
+      group: gogo-pool
+      labels: [self-hosted, macOS, ARM64, gogo-shared]
     timeout-minutes: 1
     steps:
       - name: Wait longer than the job timeout
@@ -57,7 +60,10 @@ jobs:
   observe:
     if: always() && github.ref == 'refs/heads/develop'
     needs: timeout-canary
-    runs-on: ubuntu-24.04
+    # Issue #132: develop YAML and checkout only, no candidate code, no App key.
+    runs-on:
+      group: gogo-pool
+      labels: [self-hosted, macOS, ARM64, gogo-shared]
     timeout-minutes: 8
     permissions:
       actions: read

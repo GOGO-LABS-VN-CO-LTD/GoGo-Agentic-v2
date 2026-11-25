@@ -74,7 +74,9 @@ jobs:
       (github.event_name != 'workflow_run' ||
       startsWith(github.event.workflow_run.path, '.github/workflows/trusted-admission-controller.yml') ||
       startsWith(github.event.workflow_run.path, '.github/workflows/trusted-admission-executor.yml'))
-    runs-on: ubuntu-24.04
+    # Issue #132: holds the App key, so never a shared self-hosted host. Sengi, not Blacksmith: the vendor
+    # that runs candidate code (CI, admission guest) is not the one that sees the App key.
+    runs-on: sengi-basic-2-ubuntu-2404
     # GitHub grants one writer across controller, executor, dispatch and sweep events.
     concurrency:
       group: trusted-admission-develop-writer

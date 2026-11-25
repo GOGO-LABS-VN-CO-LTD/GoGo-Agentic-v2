@@ -10,7 +10,10 @@ permissions:
 jobs:
   verify:
     if: github.event.workflow_run.conclusion == 'success' && github.ref == 'refs/heads/develop'
-    runs-on: ubuntu-24.04
+    # Issue #132 (Owner 2026-11-25): develop YAML and checkout only, no candidate code, no App key.
+    runs-on:
+      group: gogo-pool
+      labels: [self-hosted, macOS, ARM64, gogo-shared]
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683

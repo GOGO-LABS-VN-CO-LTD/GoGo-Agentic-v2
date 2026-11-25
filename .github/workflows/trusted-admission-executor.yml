@@ -8,7 +8,10 @@ permissions:
 jobs:
   plan:
     if: github.event.workflow_run.conclusion == 'success' && github.ref == 'refs/heads/develop' && github.run_attempt == '1'
-    runs-on: ubuntu-24.04
+    # Issue #132 (Owner 2026-11-25): develop YAML and checkout only, no candidate code, no App key.
+    runs-on:
+      group: gogo-pool
+      labels: [self-hosted, macOS, ARM64, gogo-shared]
     timeout-minutes: 8
     # Private artifact and PR metadata reads are confined to this control job.
     permissions:
@@ -39,7 +42,9 @@ jobs:
   suite:
     needs: plan
     name: Admission / ${{ matrix.slot }}
-    runs-on: ubuntu-24.04
+    # Issue #132: the guest runs candidate code and needs /dev/kvm on Linux, so never the Mac mini.
+    # KVM on this label is NOT yet measured: dispatch guest-kvm-probe.yml on develop before relying on it.
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 36
     strategy:
       fail-fast: false
@@ -86,7 +91,10 @@ jobs:
           retention-days: 3
   collect:
     needs: [plan, suite]
-    runs-on: ubuntu-24.04
+    # Issue #132: control job, develop checkout only; the publisher re-derives the receipt independently.
+    runs-on:
+      group: gogo-pool
+      labels: [self-hosted, macOS, ARM64, gogo-shared]
     timeout-minutes: 8
     permissions:
       contents: read

@@ -2,8 +2,8 @@
 type IssuanceFailure = 'denied' | 'timeout' | 'unavailable';
 
 export class BrainIssuanceFailure extends Error {
-  constructor(readonly kind: IssuanceFailure) {
-    super(`brain_read_${kind}`);
+  constructor(readonly kind: IssuanceFailure, options?: ErrorOptions) {
+    super(`brain_read_${kind}`, options);
   }
 }
 

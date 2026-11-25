@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -22,7 +22,7 @@ import { parse } from 'yaml';
 // (and the brain-real host hook), not here.
 
 type Job = Record<string, unknown> & { 'runs-on'?: unknown; if?: unknown; needs?: unknown; steps?: unknown };
-type Workflow = { on: unknown; jobs: Record<string, Job> };
+type Workflow = { on: unknown; env?: unknown; permissions?: unknown; jobs: Record<string, Job> };
 
 const macMini = { group: 'gogo-pool', labels: ['self-hosted', 'macOS', 'ARM64', 'gogo-shared'] };
 const blacksmith = 'blacksmith-4vcpu-ubuntu-2604';
@@ -35,12 +35,14 @@ const brainRealRunner = { group: 'brain-real', labels: ['self-hosted', 'macOS', 
 // billing. Revert before the supervised pilot. The exception lifts only the candidate rules (branch-controlled
 // YAML, develop guard, candidate reference, candidate checkout ref); the App key, secrets and environment
 // rules still apply, and only on this exact runner. Shards that need Linux stay in `integration-suite-linux`.
-const ciPoolJobs = ['scope', 'v2', 'integration-suite', 'integration'] as const;
+const ciPoolJobs = ['scope', 'v2', 'integration-suite'] as const;
+const ciCandidateJobs = new Set<string>([...ciPoolJobs, 'integration-suite-linux']);
 const ciCandidateRef = '${{ github.event.pull_request.head.sha || github.sha }}';
+const ciProtectedRef = 'refs/heads/develop';
 
 const expected: Record<string, Record<string, unknown>> = {
   'brain-real.yml': { preflight: blacksmith, 'brain-real': brainRealRunner },
-  'ci.yml': { scope: macMini, v2: macMini, 'integration-suite': macMini, 'integration-suite-linux': blacksmith, integration: macMini },
+  'ci.yml': { scope: macMini, receipts: blacksmith, v2: macMini, 'integration-suite': macMini, 'integration-suite-linux': blacksmith, integration: blacksmith },
   // Unchanged by #132 (KVM + R2 secret): still on the blocked hosted label until the Owner decides.
   'guest-image-build.yml': { refuse: 'ubuntu-24.04', build: 'ubuntu-24.04' },
   'guest-kvm-probe.yml': { refuse: blacksmith, probe: blacksmith },
@@ -126,11 +128,49 @@ function steps(job: Job): Record<string, unknown>[] {
   return Array.isArray(job.steps) ? job.steps as Record<string, unknown>[] : [];
 }
 
+function checkoutSteps(job: Job): Record<string, unknown>[] {
+  return steps(job).filter(step => String(step.uses).startsWith('actions/checkout@'));
+}
+
+const secretReference = /\bsecrets\s*(?:\.|\[)/i;
+const tokenReference = /\bgithub\s*(?:\.\s*token|\[\s*['"]token['"]\s*\])|\b(?:GH_TOKEN|GITHUB_TOKEN)\b/i;
+
+function ciCredentialViolations(workflow: Workflow): string[] {
+  const found: string[] = [];
+  const contentsRead = { contents: 'read' };
+  const env = JSON.stringify(workflow.env ?? {});
+  if (secretReference.test(env) || tokenReference.test(env) || env.includes('ADMISSION_APP_PRIVATE_KEY')) {
+    found.push('ci.yml: workflow env references credentials');
+  }
+  if (JSON.stringify(workflow.permissions) !== JSON.stringify(contentsRead)) {
+    found.push('ci.yml: workflow permissions must be contents: read');
+  }
+  for (const [name, job] of Object.entries(workflow.jobs)) {
+    const where = `ci.yml#${name}`;
+    for (const step of checkoutSteps(job)) {
+      if ((step.with as Record<string, unknown> | undefined)?.['persist-credentials'] !== false) {
+        found.push(`${where}: checkout must disable persist-credentials`);
+      }
+    }
+    if (!ciCandidateJobs.has(name)) continue;
+    if (JSON.stringify(job.permissions ?? workflow.permissions) !== JSON.stringify(contentsRead)) {
+      found.push(`${where}: candidate permissions must be contents: read`);
+    }
+    const jobText = JSON.stringify(job);
+    if (tokenReference.test(jobText) ||
+        (!selfHosted(job['runs-on']) && (secretReference.test(jobText) || job.environment !== undefined))) {
+      found.push(`${where}: candidate job references credentials`);
+    }
+  }
+  return found;
+}
+
 /** Every violation of rules (a) and (b) in the given workflows; empty means clean. */
 function violations(workflows: Map<string, Workflow>): string[] {
   const found: string[] = [];
   const allowedTriggers = new Set(['pull_request_target', 'workflow_run', 'schedule', 'workflow_dispatch']);
   for (const [file, workflow] of workflows) {
+    if (file === 'ci.yml') found.push(...ciCredentialViolations(workflow));
     const on = triggers(workflow);
     for (const [name, job] of Object.entries(workflow.jobs)) {
       const where = `${file}#${name}`;
@@ -152,7 +192,7 @@ function violations(workflows: Map<string, Workflow>): string[] {
       if (!ciPool && (on.includes('workflow_dispatch') || on.includes('pull_request_target')) && !guarded(workflow.jobs, name)) {
         found.push(`${where}: self-hosted job without a develop guard`);
       }
-      if (/secrets\.|"environment"/.test(text)) found.push(`${where}: self-hosted job reads secrets or an environment`);
+      if (secretReference.test(text) || /"environment"/.test(text)) found.push(`${where}: self-hosted job reads secrets or an environment`);
       if (!brainReal && !ciPool && candidateExpression.test(text)) found.push(`${where}: self-hosted job references candidate code`);
       for (const step of steps(job)) {
         if (typeof step.uses !== 'string' || !step.uses.startsWith('actions/checkout@')) continue;
@@ -181,8 +221,7 @@ const expectedConditions: Record<string, string> = {
   // ci.yml pool jobs (Owner 2026-11-25, TEMPORARY): no develop guard by design; listed so a change is a diff here.
   'ci.yml#scope': '',
   'ci.yml#v2': "${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.v2 != 'false') }}",
-  'ci.yml#integration-suite': "${{ !cancelled() && needs.scope.outputs.integration_matrix_pool != '' }}",
-  'ci.yml#integration': '${{ always() }}',
+  'ci.yml#integration-suite': "${{ !cancelled() && needs.scope.result == 'success' && needs.scope.outputs.integration_matrix_pool != '' }}",
   'brain-real.yml#brain-real': "github.ref == 'refs/heads/develop' && github.ref_protected && " +
     "needs.preflight.outputs.attempt == github.run_attempt && ((needs.preflight.outputs.operation == 'real' && " +
     "needs.preflight.outputs.authorization == 'granted' && needs.preflight.outputs.contract == 'legacy') || " +
@@ -339,7 +378,7 @@ void test('#132 ci.yml pool jobs check Docker before using it and the Linux job 
   // The macOS-only env exports leave Blacksmith unchanged.
   assert.match(String(check?.run), /if \[\[ "\$RUNNER_OS" == macOS \]\]; then[\s\S]*GITHUB_ENV[\s\S]*fi/);
   assert.deepEqual(names(jobs.v2 as Job).slice(0, 4),
-    ['actions/checkout@v4', 'Check Docker on the runner', 'Check Docker workspace binds', 'Look up successful V2 verification for this SHA']);
+    ['actions/checkout@v4', 'Check Docker on the runner', 'Check Docker workspace binds', 'Read protected receipt result']);
   const pool = jobs['integration-suite'] as Job;
   const linux = jobs['integration-suite-linux'] as Job;
   assert.deepEqual(linux.steps, pool.steps);
@@ -347,6 +386,110 @@ void test('#132 ci.yml pool jobs check Docker before using it and the Linux job 
   assert.deepEqual(linux.env, pool.env);
   assert.equal(linux['timeout-minutes'], pool['timeout-minutes']);
   assert.deepEqual(jobs.integration?.needs, ['scope', 'integration-suite', 'integration-suite-linux']);
+  assert.equal(jobs.integration?.if, '${{ always() }}');
+});
+
+void test('#135 candidate jobs consume only the result of protected receipt lookup', () => {
+  const workflow = loadWorkflows().get('ci.yml') ?? assert.fail('ci.yml missing');
+  const assertProtectedCheckout = (job: Job) => {
+    assert.equal(job['runs-on'], blacksmith);
+    assert.deepEqual(job.permissions, { actions: 'read', contents: 'read' });
+    assert.deepEqual(checkoutSteps(job).map(step => step.with), [{ ref: ciProtectedRef, 'persist-credentials': false }]);
+    assert.equal(steps(job).filter(step => tokenReference.test(JSON.stringify(step))).length, 1);
+  };
+  const lookup = workflow.jobs.receipts ?? assert.fail('protected receipt job missing');
+  assertProtectedCheckout(lookup);
+  assertProtectedCheckout(workflow.jobs.integration as Job);
+  const lookupStep = steps(lookup).find(step => step.id === 'lookup');
+  assert.match(String(lookupStep?.run), /import \{ findCiReceipt \} from '\.\/tools\/find-ci-receipt\.ts'/);
+  assert.deepEqual(lookup.outputs, { reused: '${{ steps.lookup.outputs.reused }}' });
+  for (const name of ['v2', 'integration-suite', 'integration-suite-linux']) {
+    const job = workflow.jobs[name] as Job;
+    assert.deepEqual(job.needs, ['scope', 'receipts']);
+    const consumption = steps(job).find(step => step.id === 'receipt');
+    const slot = name === 'v2' ? '.v2' : '[matrix.name]';
+    assert.deepEqual(consumption?.env, { REUSED: `\${{ fromJSON(needs.receipts.outputs.reused || '{}')${slot} || 'false' }}` });
+    assert.equal(consumption?.run, 'printf \'reused=%s\\n\' "$REUSED" >> "$GITHUB_OUTPUT"');
+    assert.doesNotMatch(JSON.stringify(job), /find-ci-receipt/);
+  }
+  const mutant = structuredClone(lookup);
+  (checkoutSteps(mutant)[0]?.with as Record<string, unknown>).ref = ciCandidateRef;
+  assert.throws(() => assertProtectedCheckout(mutant), { code: 'ERR_ASSERTION' });
+});
+
+void test('#135 Node and npm cache stay inside each runner job temp directory', t => {
+  const jobs = loadWorkflows().get('ci.yml')?.jobs ?? assert.fail('ci.yml missing');
+  const scopeSetup = steps(jobs.scope as Job).find(step => step.name === 'Set up job-local Node');
+  assert.equal(typeof scopeSetup?.run, 'string', 'scope must use job-local Node setup');
+  const script = String(scopeSetup?.run);
+  for (const name of ciCandidateJobs) {
+    const jobSteps = steps(jobs[name] as Job);
+    assert.ok(jobSteps.every(step => !String(step.uses).startsWith('actions/setup-node@')), name);
+    if (name.startsWith('integration-suite')) {
+      const setup = jobSteps.findIndex(step => step.run === script);
+      const install = jobSteps.findIndex(step => step.name === 'Install integration dependencies');
+      assert.ok(setup >= 0 && install > setup, name);
+    }
+  }
+
+  const directory = mkdtempSync(join(tmpdir(), 'node-cache-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const tools = join(directory, 'bin');
+  const sharedCache = join(directory, 'shared-cache');
+  mkdirSync(tools);
+  mkdirSync(sharedCache);
+  // Replace network and unpack commands. The actual shell still creates the directories and exports the paths.
+  for (const tool of ['curl', 'shasum', 'tar']) writeFileSync(join(tools, tool), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const assertIsolated = (setup: string, runnerOS: string, runnerArch: string) => {
+    const temp = mkdtempSync(join(directory, 'runner-temp-'));
+    const githubPath = join(temp, 'github-path');
+    const githubEnv = join(temp, 'github-env');
+    const result = spawnSync('bash', ['-eo', 'pipefail', '-c', setup], {
+      encoding: 'utf8',
+      env: { PATH: `${tools}:${process.env.PATH}`, RUNNER_TEMP: temp, RUNNER_TOOL_CACHE: sharedCache,
+        RUNNER_OS: runnerOS, RUNNER_ARCH: runnerArch, GITHUB_PATH: githubPath, GITHUB_ENV: githubEnv },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    const nodeDir = readdirSync(temp).find(entry => entry.startsWith('node.'));
+    assert.ok(nodeDir, 'Node directory must be job-local');
+    assert.equal(readFileSync(githubPath, 'utf8'), `${join(temp, nodeDir, 'bin')}\n`);
+    assert.equal(readFileSync(githubEnv, 'utf8'), `npm_config_cache=${join(temp, nodeDir, 'npm-cache')}\n`);
+    assert.deepEqual(readdirSync(sharedCache), []);
+  };
+  assertIsolated(script, 'macOS', 'ARM64');
+  assertIsolated(script, 'Linux', 'X64');
+  assert.throws(() => assertIsolated(script.replace('node_dir=$(mktemp -d "$RUNNER_TEMP/node.XXXXXX")',
+    'node_dir="$RUNNER_TOOL_CACHE"'), 'macOS', 'ARM64'), /Node directory must be job-local/);
+  assert.throws(() => assertIsolated(script.replace('"$node_dir" >> "$GITHUB_ENV"',
+    '"$RUNNER_TOOL_CACHE" >> "$GITHUB_ENV"'), 'macOS', 'ARM64'), /npm_config_cache/);
+});
+
+void test('#135 candidate credentials guard rejects inherited env, widened permissions and persisted checkout tokens', () => {
+  const workflow = loadWorkflows().get('ci.yml') ?? assert.fail('ci.yml missing');
+  assert.deepEqual(ciCredentialViolations(workflow), []);
+  const mutants: [string, (copy: Workflow) => void][] = [
+    ['ci.yml: workflow env references credentials', copy => { copy.env = { K: '${{ secrets.K }}' }; }],
+    ['ci.yml: workflow env references credentials', copy => { copy.env = { K: '${{ github.token }}' }; }],
+    ['ci.yml: workflow permissions must be contents: read', copy => {
+      copy.permissions = { contents: 'read', 'id-token': 'write' };
+    }],
+    ['ci.yml#v2: candidate job references credentials', copy => { (copy.jobs.v2 as Job).env = { GH_TOKEN: '${{ github.token }}' }; }],
+    ['ci.yml#v2: candidate permissions must be contents: read', copy => {
+      (copy.jobs.v2 as Job).permissions = { contents: 'read', 'id-token': 'write' };
+    }],
+    ['ci.yml#integration-suite-linux: candidate permissions must be contents: read', copy => {
+      (copy.jobs['integration-suite-linux'] as Job).permissions = { contents: 'read', actions: 'read' };
+    }],
+    ['ci.yml#v2: checkout must disable persist-credentials', copy => {
+      delete (checkoutSteps(copy.jobs.v2 as Job)[0]?.with as Record<string, unknown>)['persist-credentials'];
+    }],
+  ];
+  for (const [expectedViolation, edit] of mutants) {
+    const copy = structuredClone(workflow);
+    edit(copy);
+    assert.ok(violations(new Map([['ci.yml', copy]])).includes(expectedViolation), expectedViolation);
+  }
 });
 
 void test('#132 ci.yml cancels a superseded PR run but never a push or dispatch run', () => {

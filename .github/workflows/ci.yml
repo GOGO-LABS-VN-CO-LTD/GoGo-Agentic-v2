@@ -8,7 +8,7 @@ permissions:
   contents: read
 # Issue #132 (Owner 2026-11-25): a new push to a PR cancels that PR's older run, so the shared pool and
 # Blacksmith do not verify a superseded head. Push and dispatch runs get their own group (run id) and are
-# never cancelled or dropped; the job-level SHA groups below still serialize receipt lookup.
+# never cancelled or dropped; the job-level SHA groups below still serialize verification.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -26,6 +26,8 @@ jobs:
       group: gogo-pool
       labels: [self-hosted, macOS, ARM64, gogo-shared]
     timeout-minutes: 5
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     outputs:
       v2: ${{ steps.classify.outputs.v2 }}
       integration: ${{ steps.classify.outputs.integration }}
@@ -33,30 +35,50 @@ jobs:
       integration_matrix_linux: ${{ steps.matrix.outputs.integration_matrix_linux }}
     steps:
       - uses: actions/checkout@v4
-        id: checkout
-        continue-on-error: true
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
           persist-credentials: false
-      - uses: actions/setup-node@v4
-        id: node
-        if: steps.checkout.outcome == 'success'
-        continue-on-error: true
-        with:
-          node-version: 22.22.2
+      - name: Verify scope candidate SHA
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA" ||
+            { echo '::error::Scope checkout does not match candidate SHA'; exit 1; }
+      - name: Set up job-local Node
+        shell: bash
+        run: &isolated_node |
+          # The pool's runner instances share a tool cache. Keep the pinned Node distribution
+          # under this runner's job temp directory and leave the shared tool cache untouched.
+          # SHA-256 from https://nodejs.org/en/blog/release/v22.22.2
+          case "$RUNNER_OS/$RUNNER_ARCH" in
+            macOS/ARM64)
+              platform=darwin-arm64
+              sha256=db4b275b83736df67533529a18cc55de2549a8329ace6c7bcc68f8d22d3c9000
+              ;;
+            Linux/X64)
+              platform=linux-x64
+              sha256=978978a635eef872fa68beae09f0aad0bbbae6757e444da80b570964a97e62a3
+              ;;
+            *) echo "::error::Unsupported Node platform $RUNNER_OS/$RUNNER_ARCH"; exit 1 ;;
+          esac
+          version=22.22.2
+          archive="node-v$version-$platform.tar.gz"
+          node_dir=$(mktemp -d "$RUNNER_TEMP/node.XXXXXX")
+          cd "$node_dir"
+          curl -fsS --retry 2 --max-time 60 -O "https://nodejs.org/dist/v$version/$archive"
+          printf '%s  %s\n' "$sha256" "$archive" | shasum -a 256 -c -
+          tar --strip-components=1 -xzf "$archive"
+          printf '%s/bin\n' "$node_dir" >> "$GITHUB_PATH"
+          printf 'npm_config_cache=%s/npm-cache\n' "$node_dir" >> "$GITHUB_ENV"
       - name: Classify PR paths
         id: classify
         if: github.event_name == 'pull_request'
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          CHECKOUT_RESULT: ${{ steps.checkout.outcome }}
-          NODE_RESULT: ${{ steps.node.outcome }}
         run: |
           # Use the common ancestor's classifier so a PR cannot skip checks by editing it.
-          if [[ "$CHECKOUT_RESULT" == success && "$NODE_RESULT" == success ]] &&
-            merge_base=$(git merge-base --all -- "$PR_BASE" "$PR_HEAD") &&
+          if merge_base=$(git merge-base --all -- "$PR_BASE" "$PR_HEAD") &&
             git restore --source="$merge_base" --worktree -- tools/ci-scope.ts &&
             node tools/ci-scope.ts "$PR_BASE" "$PR_HEAD"; then
             exit 0
@@ -67,8 +89,59 @@ jobs:
         if: steps.classify.outputs.integration != 'false'
         run: node tools/ci-shards.ts
 
-  v2:
+  receipts:
     needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.v2 != 'false' || needs.scope.outputs.integration != 'false') }}
+    runs-on: blacksmith-4vcpu-ubuntu-2604
+    timeout-minutes: 3
+    permissions: &actions_read
+      actions: read
+      contents: read
+    outputs:
+      reused: ${{ steps.lookup.outputs.reused }}
+    steps:
+      - uses: actions/checkout@v4
+        with: &protected_checkout_inputs
+          ref: refs/heads/develop
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.2
+      - name: Find successful verification for this SHA
+        id: lookup
+        # A lookup outage leaves no reuse output, so candidate jobs run their full gates.
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          CHECK_V2: ${{ needs.scope.result != 'success' || needs.scope.outputs.v2 != 'false' }}
+          CHECK_INTEGRATION: ${{ needs.scope.result == 'success' && needs.scope.outputs.integration != 'false' }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFileSync } from 'node:fs';
+          import { findCiReceipt } from './tools/find-ci-receipt.ts';
+          import { integrationShards } from './tools/ci-shards.ts';
+
+          const { GITHUB_API_URL, GITHUB_REPOSITORY, GH_TOKEN, CANDIDATE_SHA, GITHUB_OUTPUT,
+            CHECK_V2, CHECK_INTEGRATION } = process.env;
+          if (!/^[a-f0-9]{40}$/.test(CANDIDATE_SHA)) throw new Error('Invalid candidate SHA');
+
+          const slots = [
+            ...(CHECK_V2 === 'true' ? ['v2'] : []),
+            ...(CHECK_INTEGRATION === 'true' ? integrationShards.map(({ name }) => name) : []),
+          ];
+          const entries = await Promise.all(slots.map(async name => {
+            const run = await findCiReceipt(GITHUB_API_URL, GITHUB_REPOSITORY, GH_TOKEN, CANDIDATE_SHA,
+              fetch, name === 'v2' ? undefined : name);
+            if (run !== null) console.log(`Reusing ${name} verification for ${CANDIDATE_SHA} from CI run ${run}`);
+            return [name, run !== null];
+          }));
+          appendFileSync(GITHUB_OUTPUT, `reused=${JSON.stringify(Object.fromEntries(entries))}\n`);
+          NODE
+
+  v2:
+    needs: [scope, receipts]
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.v2 != 'false') }}
     # Pool (temporary, see the header; was Blacksmith under Owner 2026-11-22). The check runs inside the
     # node:22.22.2 Linux container (arm64 on the pool), so only Docker and the workspace binds come from
@@ -78,14 +151,11 @@ jobs:
       group: gogo-pool
       labels: [self-hosted, macOS, ARM64, gogo-shared]
     timeout-minutes: 20
-    permissions:
-      actions: read
-      contents: read
     env:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     concurrency:
       group: v2-${{ github.event.pull_request.head.sha || github.sha }}
-      # Serialize verification and receipt lookup across push and PR events.
+      # Serialize verification across push and PR events.
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
@@ -121,14 +191,11 @@ jobs:
             { echo '::error::workspace or RUNNER_TEMP is not shared with the Docker VM'; exit 1; }
           test "$(cat "$probe")" = ok || { echo '::error::RUNNER_TEMP file bind is not writable from Docker'; exit 1; }
           rm -f "$probe"
-      - name: Look up successful V2 verification for this SHA
+      - name: Read protected receipt result
         id: receipt
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          docker run --rm -e GH_TOKEN -e GITHUB_API_URL -e GITHUB_REPOSITORY -e CANDIDATE_SHA \
-            -e GITHUB_OUTPUT=/receipt-output -v "$GITHUB_OUTPUT":/receipt-output \
-            -v "$PWD":/check:ro node:22.22.2 node /check/tools/find-ci-receipt.ts
+          REUSED: ${{ fromJSON(needs.receipts.outputs.reused || '{}').v2 || 'false' }}
+        run: printf 'reused=%s\n' "$REUSED" >> "$GITHUB_OUTPUT"
       - name: Verify and build V2 (${{ env.CANDIDATE_SHA }})
         if: steps.receipt.outputs.reused != 'true'
         run: |
@@ -149,9 +216,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.scope.outputs.integration_matrix_pool) }}
-    needs: scope
-    # A missing matrix skips these jobs and fails the aggregate unless scope opted out.
-    if: ${{ !cancelled() && needs.scope.outputs.integration_matrix_pool != '' }}
+    needs: [scope, receipts]
+    # A failed scope or missing matrix skips these jobs and fails the aggregate unless scope opted out.
+    if: ${{ !cancelled() && needs.scope.result == 'success' && needs.scope.outputs.integration_matrix_pool != '' }}
     # Pool shards (tools/ci-shards.ts runner 'pool'; temporary, see the header). Slowest on Blacksmith:
     # temporal-lifecycle 143-158 s, postgres 91-106 s. Job 20 / gate 19 min (~7x) leaves room for a cold
     # image pull and a shared Mac VM; the Temporal suites' own test timeout (9 min) stays inside the gate.
@@ -159,9 +226,6 @@ jobs:
       group: gogo-pool
       labels: [self-hosted, macOS, ARM64, gogo-shared]
     timeout-minutes: 20
-    permissions:
-      actions: read
-      contents: read
     env:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     concurrency:
@@ -191,24 +255,21 @@ jobs:
             printf 'DOCKER_HOST=%s\nTESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock\nTESTCONTAINERS_HOST_OVERRIDE=127.0.0.1\n' \
               "$host" >> "$GITHUB_ENV"
           fi
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.22.2
-          cache: npm
-      - name: Look up successful integration verification for this SHA
+      - name: Read protected receipt result
         id: receipt
         env:
-          GH_TOKEN: ${{ github.token }}
-          CI_INTEGRATION_SHARD: ${{ matrix.name }}
-        run: |
-          node tools/find-ci-receipt.ts
+          REUSED: ${{ fromJSON(needs.receipts.outputs.reused || '{}')[matrix.name] || 'false' }}
+        run: printf 'reused=%s\n' "$REUSED" >> "$GITHUB_OUTPUT"
+      - name: Set up job-local Node
+        if: steps.receipt.outputs.reused != 'true'
+        shell: bash
+        run: *isolated_node
       - name: Install integration dependencies
         if: steps.receipt.outputs.reused != 'true'
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           test "$(node -v)" = v22.22.2
-          # Pool runners on one machine share the tool cache: a global npm install raced between two
-          # jobs (CI #135, npm ENOTEMPTY). Install npm into this job's own prefix and put it first on PATH.
+          # Keep the pinned npm CLI in this job's prefix (CI #135, npm ENOTEMPTY).
           npm install --global --prefix "$RUNNER_TEMP/npm-cli" npm@10.9.7 >/dev/null
           echo "$RUNNER_TEMP/npm-cli/bin" >> "$GITHUB_PATH"
           export PATH="$RUNNER_TEMP/npm-cli/bin:$PATH"
@@ -329,16 +390,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.scope.outputs.integration_matrix_linux) }}
-    needs: scope
-    if: ${{ !cancelled() && needs.scope.outputs.integration_matrix_linux != '' }}
+    needs: [scope, receipts]
+    if: ${{ !cancelled() && needs.scope.result == 'success' && needs.scope.outputs.integration_matrix_linux != '' }}
     # Linux shards (tools/ci-shards.ts runner absent or 'blacksmith'): host /proc, rootful Docker paths.
     # Steps are identical to integration-suite (test/tools/workflow-runners.test.ts). Owner 2026-11-21:
     # Blacksmith, since Sengi queueing was too slow.
     runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 20
-    permissions:
-      actions: read
-      contents: read
     env:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     concurrency:
@@ -368,24 +426,21 @@ jobs:
             printf 'DOCKER_HOST=%s\nTESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock\nTESTCONTAINERS_HOST_OVERRIDE=127.0.0.1\n' \
               "$host" >> "$GITHUB_ENV"
           fi
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.22.2
-          cache: npm
-      - name: Look up successful integration verification for this SHA
+      - name: Read protected receipt result
         id: receipt
         env:
-          GH_TOKEN: ${{ github.token }}
-          CI_INTEGRATION_SHARD: ${{ matrix.name }}
-        run: |
-          node tools/find-ci-receipt.ts
+          REUSED: ${{ fromJSON(needs.receipts.outputs.reused || '{}')[matrix.name] || 'false' }}
+        run: printf 'reused=%s\n' "$REUSED" >> "$GITHUB_OUTPUT"
+      - name: Set up job-local Node
+        if: steps.receipt.outputs.reused != 'true'
+        shell: bash
+        run: *isolated_node
       - name: Install integration dependencies
         if: steps.receipt.outputs.reused != 'true'
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           test "$(node -v)" = v22.22.2
-          # Pool runners on one machine share the tool cache: a global npm install raced between two
-          # jobs (CI #135, npm ENOTEMPTY). Install npm into this job's own prefix and put it first on PATH.
+          # Keep the pinned npm CLI in this job's prefix (CI #135, npm ENOTEMPTY).
           npm install --global --prefix "$RUNNER_TEMP/npm-cli" npm@10.9.7 >/dev/null
           echo "$RUNNER_TEMP/npm-cli/bin" >> "$GITHUB_PATH"
           export PATH="$RUNNER_TEMP/npm-cli/bin:$PATH"
@@ -505,11 +560,10 @@ jobs:
     # Keep the established check context, including PRs scoped out of all shards.
     if: ${{ always() }}
     needs: [scope, integration-suite, integration-suite-linux]
-    # Pool (temporary, see the header): reads two job results, no checkout. Blacksmith takes 4 s.
-    runs-on:
-      group: gogo-pool
-      labels: [self-hosted, macOS, ARM64, gogo-shared]
+    # The Actions API token stays on an ephemeral runner with the protected roster.
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 2
+    permissions: *actions_read
     steps:
       - name: Verify integration result
         env:
@@ -517,7 +571,60 @@ jobs:
           LINUX_RESULT: ${{ needs.integration-suite-linux.result }}
           SKIPPED_BY_SCOPE: ${{ needs.scope.result == 'success' && needs.scope.outputs.integration == 'false' }}
         run: |
-          for INTEGRATION_RESULT in "$POOL_RESULT" "$LINUX_RESULT"; do
-            [[ "$INTEGRATION_RESULT" == success ||
-               ( "$INTEGRATION_RESULT" == skipped && "$SKIPPED_BY_SCOPE" == true ) ]] || exit 1
-          done
+          if [[ "$SKIPPED_BY_SCOPE" == true && "$POOL_RESULT" == skipped && "$LINUX_RESULT" == skipped ]]; then
+            exit 0
+          fi
+          [[ "$POOL_RESULT" == success && "$LINUX_RESULT" == success ]]
+      - uses: actions/checkout@v4
+        if: needs.integration-suite.result == 'success' && needs.integration-suite-linux.result == 'success'
+        with: *protected_checkout_inputs
+      - uses: actions/setup-node@v4
+        if: needs.integration-suite.result == 'success' && needs.integration-suite-linux.result == 'success'
+        with:
+          node-version: 22.22.2
+      - name: Verify the full integration shard roster
+        # A scope skip succeeds without checking out the roster or calling the API.
+        if: needs.integration-suite.result == 'success' && needs.integration-suite-linux.result == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { integrationShards } from './tools/ci-shards.ts';
+
+          const { GITHUB_API_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GH_TOKEN } = process.env;
+          const run = `${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}`;
+          const latest = new Map();
+          let scopeVerified = false;
+          // A partial rerun retains successful jobs. Stop at the scope job that produced this matrix
+          // so a full rerun can never fill a missing slot from an older matrix.
+          for (let attempt = Number(GITHUB_RUN_ATTEMPT); attempt >= 1; attempt--) {
+            const response = await fetch(`${run}/attempts/${attempt}/jobs?per_page=100`, {
+              headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${GH_TOKEN}` },
+              redirect: 'error',
+              signal: AbortSignal.timeout(15_000),
+            });
+            if (!response.ok) throw new Error(`Cannot read integration jobs (${response.status})`);
+            const { jobs, total_count } = await response.json();
+            if (!Array.isArray(jobs) || jobs.length !== total_count) throw new Error('Incomplete integration jobs response');
+            const seen = new Set();
+            for (const { name, status, conclusion } of jobs) {
+              if (name !== 'scope' && !name.startsWith('integration-')) continue;
+              if (seen.has(name)) throw new Error(`Duplicate integration job: ${name}`);
+              seen.add(name);
+              if (!latest.has(name)) latest.set(name, status === 'completed' && conclusion === 'success');
+            }
+            if (seen.has('scope')) {
+              scopeVerified = latest.get('scope');
+              latest.delete('scope');
+              break;
+            }
+          }
+          if (!scopeVerified) throw new Error('Missing successful integration scope job');
+          const expected = new Set(integrationShards.map(({ name }) => name));
+          for (const [name, passed] of latest) {
+            if (!expected.delete(name)) throw new Error(`Unexpected integration shard: ${name}`);
+            if (!passed) throw new Error(`Integration shard did not pass: ${name}`);
+          }
+          if (expected.size) throw new Error(`Missing integration shards: ${[...expected].join(', ')}`);
+          NODE

@@ -9,6 +9,7 @@ export { requireProtectedPolicy, requireUnchangedPolicy } from './contract.ts';
 import type { Context, Evaluation, Evidence, RequestManifest, ResultManifest } from './contract.ts';
 import { fetchObjects, fetchTargetObjects, GitHub, git, numericId, repositoryContext, runSchema } from './github.ts';
 import type { Job, Run } from './github.ts';
+import { newerRequest } from './ledger.ts';
 import { inspect } from './inspect.ts';
 import { requireObservation, verifyReceipt } from './verify.ts';
 
@@ -142,27 +143,44 @@ export async function currentPR(gh: Pick<GitHub, 'context' | 'json'>, pr: number
   return pull.head.sha;
 }
 
-/** A ready PR on the same SHA can belong to a different admission cycle. */
-export async function requireCurrentReadyCycle(gh: Pick<GitHub, 'json'>, pr: number, request: RequestManifest['controller']) {
-  const run = z.object({ id: z.literal(request.runId), run_attempt: z.literal(request.attempt), created_at: z.iso.datetime() })
-    .parse(await gh.json(`actions/runs/${request.runId}`));
-  const created = Date.parse(run.created_at);
-  const timeline = z.array(z.object({ event: z.string() }).passthrough()).max(100);
-  const transition = z.object({ created_at: z.iso.datetime() });
-  for (let page = 1; page <= 10; page++) {
-    const events = timeline.parse(await gh.json(`issues/${pr}/timeline?per_page=100&page=${page}`));
-    for (const event of events) {
-      if (event.event !== 'ready_for_review' && event.event !== 'convert_to_draft') continue;
-      const occurred = Date.parse(transition.parse(event).created_at);
-      // Ready can trigger its controller in the same second. A draft at that same
-      // timestamp makes ordering ambiguous, so that request cannot prove freshness.
-      if (occurred > created || (occurred === created && event.event === 'convert_to_draft')) {
-        throw new Error('Controller request is from an older or ambiguous PR ready cycle');
+/** Controller runs exist before their publisher markers. Compare source identities, including queued runs. */
+export async function isLatestController(gh: Pick<GitHub, 'json'>, pr: number, head: string,
+  request: RequestManifest['controller']) {
+  const pageSchema = z.object({ total_count: z.number().int().nonnegative(), workflow_runs: z.array(z.object({
+    id: numericId, run_attempt: numericId, head_sha: sha, event: z.string(), display_title: z.string(),
+  })).max(100) });
+  let filter = `event=pull_request_target&head_sha=${head}&`;
+  let total: number | undefined;
+  const seen = new Set<number>();
+  let found = false;
+  for (let page = 1; ; page++) {
+    const path = `actions/workflows/${controllerFile}/runs?${filter}per_page=100&page=${page}`;
+    const result = pageSchema.parse(await gh.json(path));
+    // Filtered Actions searches expose at most 1,000 runs. The unfiltered workflow list has no search cap.
+    if (page === 1 && filter && result.total_count >= 1000) {
+      filter = '';
+      page = 0;
+      continue;
+    }
+    total ??= result.total_count;
+    if (total !== result.total_count || result.workflow_runs.length !== Math.min(100, total - seen.size)) {
+      throw new Error('Incomplete controller run list');
+    }
+    for (const run of result.workflow_runs) {
+      if (seen.has(run.id)) throw new Error('Duplicate controller run in listing');
+      seen.add(run.id);
+      if (run.event !== 'pull_request_target' || run.head_sha !== head) continue;
+      if (run.id === request.runId && run.run_attempt === request.attempt) found = true;
+      if (!newerRequest({ runId: run.id, attempt: run.run_attempt }, request)) continue;
+      const title = /^admission-(request|draft|ignored)\/([1-9]\d{0,9})\/([0-9a-f]{40})$/.exec(run.display_title);
+      if (title?.[3] !== head || (title[1] !== 'ignored' && Number(title[2]) === pr)) {
+        return false;
       }
     }
-    if (events.length < 100) return;
+    if (seen.size === total) break;
   }
-  throw new Error('Cannot establish PR ready cycle from incomplete timeline');
+  if (!found) throw new Error('Controller request missing from workflow runs');
+  return true;
 }
 
 export async function requireCurrentBinding(gh: GitHub, binding: RequestManifest['binding']) {
@@ -467,14 +485,17 @@ export async function verifyExecution(gh: GitHub, revision: string, executorRunI
  * denial that supersedes an older success. Only a request from the authenticated protected
  * controller names the subject; anything unreadable yields null and nothing is published.
  */
-export async function executionSubject(gh: GitHub, revision: string, executorRunId: number) {
+export async function executionSubject(gh: GitHub, revision: string, executorRunId: number, eventAttempt: number) {
   try {
     const run = await gh.run(executorRunId);
+    if (run.id !== executorRunId || run.run_attempt !== eventAttempt) return null;
     observedProducer(run, await workflow(gh, executorFile, revision), gh.context.id, 'workflow_run');
     const result = resultManifestSchema.parse(JSON.parse((await gh.artifact(run, `admission-result-${run.run_attempt}`)).text));
-    const { request } = await loadRequest(gh, revision, await gh.run(result.controllerArtifact.runId));
+    const { request, payload } = await loadRequest(gh, revision, await gh.run(result.controllerArtifact.runId));
+    if (result.executor.runId !== executorRunId || result.executor.attempt !== run.run_attempt ||
+        result.nonce !== request.nonce || JSON.stringify(result.controllerArtifact) !== JSON.stringify(payload.artifact)) return null;
     return { repositoryId: request.binding.repositoryId, target: request.binding.target,
-      candidateSha: request.binding.candidateSha };
+      candidateSha: request.binding.candidateSha, pullRequest: request.binding.pullRequest, request: request.controller };
   } catch {
     return null;
   }

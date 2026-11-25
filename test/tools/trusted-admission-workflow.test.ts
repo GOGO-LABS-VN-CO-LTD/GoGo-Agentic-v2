@@ -196,11 +196,12 @@ inGitFixture('TA-NEW-01 executionSubject binds a real controller request by cand
       policyDigest: digest, targetDigest: digest, proposedDigest: digest, policyChanged: false, ...binding,
     },
   });
-  const subject = (runs: { executor?: Partial<Run>; controller?: Partial<Run> }, manifest: RequestManifest) => {
+  const subject = (runs: { executor?: Partial<Run>; controller?: Partial<Run> }, manifest: RequestManifest,
+    patch: Partial<ResultManifest> = {}, eventAttempt = 1) => {
     const requestText = JSON.stringify(manifest);
     const result: ResultManifest = {
       schemaVersion, nonce: manifest.nonce, executor: { runId: executorRun.id, attempt: 1 }, proofs: [], coordinatorCheckRunIds: [1, 2, 3],
-      controllerArtifact: { runId: realController.id, attempt: 1, artifactId: 9, contentDigest: hash(requestText) },
+      controllerArtifact: { runId: realController.id, attempt: 1, artifactId: 9, contentDigest: hash(requestText) }, ...patch,
     };
     const registered: Record<string, number> = {
       'actions/workflows/trusted-admission-controller.yml': realController.workflow_id,
@@ -217,11 +218,18 @@ inGitFixture('TA-NEW-01 executionSubject binds a real controller request by cand
         run.id === executorRun.id && name === 'admission-result-1' ?
           { artifact: { runId: run.id, attempt: 1, artifactId: 8, contentDigest: hash(JSON.stringify(result)) }, text: JSON.stringify(result) } :
           run.id === realController.id && name === 'admission-request-1' ?
-            { artifact: result.controllerArtifact, text: requestText } : Promise.reject(new Error('unknown artifact'))),
+            { artifact: { runId: realController.id, attempt: 1, artifactId: 9, contentDigest: hash(requestText) }, text: requestText } : Promise.reject(new Error('unknown artifact'))),
     });
-    return executionSubject(gh, revision, executorRun.id);
+    return executionSubject(gh, revision, executorRun.id, eventAttempt);
   };
-  assert.deepEqual(await subject({}, request()), { repositoryId, target: 'develop', candidateSha: realController.head_sha });
+  assert.deepEqual(await subject({}, request()), { repositoryId, target: 'develop', candidateSha: realController.head_sha,
+    request: request().controller, pullRequest: 103 });
+  assert.equal(await subject({}, request(), {}, 2), null, 'executor event must match the recovered attempt');
+  for (const patch of [
+    { executor: { runId: executorRun.id + 1, attempt: 1 } }, { executor: { runId: executorRun.id, attempt: 2 } },
+    { nonce: hash('another nonce') },
+    { controllerArtifact: { ...request().controller, artifactId: 12, contentDigest: hash(JSON.stringify(request())) } },
+  ]) assert.equal(await subject({}, request(), patch), null, 'unbound result cannot name the denial request');
   for (const [name, runs, manifest] of [
     ['controller head_sha differs from the request candidate', {}, request({ candidateSha: 'c'.repeat(40) })],
     ['request policy SHA is not the protected revision', {}, request({ policySha: 'd'.repeat(40) })],
@@ -229,6 +237,7 @@ inGitFixture('TA-NEW-01 executionSubject binds a real controller request by cand
     ['controller push run of the same file', { controller: { event: 'push' } }, request()],
     ['controller with another workflow id', { controller: { workflow_id: 1 } }, request()],
     ['unsuccessful controller', { controller: { conclusion: 'failure' } }, request()],
+    ['a later executor attempt cannot supply the subject for an older event', { executor: { run_attempt: 2 } }, request()],
     ['executor head_sha is not the revision', { executor: { head_sha: realController.head_sha } }, request()],
     ['executor head_branch is not develop', { executor: { head_branch: 'feature/x' } }, request()],
   ] as const) {

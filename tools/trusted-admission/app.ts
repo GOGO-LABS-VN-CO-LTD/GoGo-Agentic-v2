@@ -26,12 +26,32 @@ export function appJwt(appId: number, privateKeyPem: string, now: Date): string 
   return `${unsigned}.${base64url(sign('RSA-SHA256', Buffer.from(unsigned), key))}`;
 }
 
+/** Retry metadata for an idempotent corrective PATCH. Never automatically replay a POST. */
+export class RetryableChecksError extends Error {
+  readonly retryAt: number;
+  constructor(message: string, retryAt: number) {
+    super(message);
+    this.retryAt = retryAt;
+  }
+}
+
 async function call(fetcher: Fetch, url: string, authorization: string, init: { method?: string; body?: unknown } = {}) {
   const response = await fetcher(url, {
     method: init.method ?? 'GET', redirect: 'error', signal: AbortSignal.timeout(30_000),
     headers: { ...headers, authorization, ...(init.body === undefined ? {} : { 'content-type': 'application/json' }) },
     ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
-  });
+  }).catch(() => { throw new RetryableChecksError('GitHub App transport failed', Date.now() + 1000); });
+  const retry = response.headers.get('retry-after');
+  const exhausted = response.headers.get('x-ratelimit-remaining') === '0';
+  const limited = response.status === 429 || (response.status === 403 && (exhausted || retry !== null));
+  if (limited || response.status === 408 || response.status >= 500) {
+    const now = Date.now();
+    const reset = response.headers.get('x-ratelimit-reset');
+    const after = retry !== null && /^\d+$/.test(retry) ? now + Number(retry) * 1000 : 0;
+    const until = exhausted && reset !== null && /^\d+$/.test(reset) ? Number(reset) * 1000 : 0;
+    const retryAt = Math.max(after, until) || now + (limited ? 60_000 : 1000);
+    throw new RetryableChecksError(`GitHub App request failed (${response.status})`, retryAt);
+  }
   if (!response.ok) throw new Error(`GitHub App request failed (${response.status})`);
   return response.json() as Promise<unknown>;
 }

@@ -30,15 +30,16 @@ export function forkBrokerFixtureChild() {
 export function brokerFixtureCertificates(directory: string) {
   const openssl = (...args: string[]) => execFileSync('openssl', args, { cwd: directory, stdio: 'ignore' });
   const createCA = (name: string) => {
-    // LibreSSL (macOS pool) signs with SHA-1 by default; Node refuses it (ca md too weak).
-    openssl('req', '-x509', '-sha256', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '1',
+    // LibreSSL (macOS pool) defaults to SHA-1 signatures and explicit EC parameters; Node refuses both
+    // (`ca md too weak`, `Certificate public key has explicit ECC parameters`).
+    openssl('req', '-x509', '-sha256', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-pkeyopt', 'ec_param_enc:named_curve', '-nodes', '-days', '1',
       '-subj', '/CN=' + name, '-addext', 'basicConstraints=critical,CA:TRUE',
       '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-keyout', name + '.key', '-out', name + '.crt');
     const ca = readFileSync(join(directory, name + '.crt'));
     return { ca, caFingerprint: new X509Certificate(ca).fingerprint256.replaceAll(':', '').toLowerCase() };
   };
   function issue(name: string, san: string, use: string, issuer = 'ca') {
-    openssl('req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
+    openssl('req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-pkeyopt', 'ec_param_enc:named_curve', '-nodes',
       '-subj', '/CN=' + name, '-keyout', name + '.key', '-out', name + '.csr');
     writeFileSync(join(directory, name + '.ext'), 'basicConstraints=critical,CA:FALSE\nsubjectAltName=' + san
       + (use ? '\nextendedKeyUsage=' + use : '') + '\n', { mode: 0o600 });

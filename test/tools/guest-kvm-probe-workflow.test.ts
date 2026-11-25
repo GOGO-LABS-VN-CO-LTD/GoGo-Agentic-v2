@@ -49,8 +49,11 @@ void test('GOGO-82 KVM probe pins the stock image sha256 and fails on mismatch',
 });
 
 void test('GOGO-82 KVM probe measures the executor runner with the guest boot shape', () => {
-  assert.deepEqual(text.match(/runs-on: \S+/g), ['runs-on: ubuntu-24.04', 'runs-on: ubuntu-24.04']);
-  assert.match(executor, /\n  suite:\n(?:.*\n)*? {4}runs-on: ubuntu-24\.04\n/);
+  // Issue #132: both move together; the probe is evidence only for the label the suite runs on.
+  const label = 'blacksmith-4vcpu-ubuntu-2604';
+  assert.deepEqual(text.match(/runs-on: .*/g), [`runs-on: ${label}`, `runs-on: ${label}`]);
+  const suite = executor.split('\n  suite:\n')[1]?.split('\n  collect:\n')[0] ?? '';
+  assert.deepEqual(suite.match(/^ {4}runs-on: .*$/gm), [`    runs-on: ${label}`]);
   assert.match(text, /qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m 6G -smp 2 -nic none -snapshot -nographic/);
   assert.match(text, /KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS\+="static_node=kvm"/);
   assert.match(text, /test -w \/dev\/kvm/);

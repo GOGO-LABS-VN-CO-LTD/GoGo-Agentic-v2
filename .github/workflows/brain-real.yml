@@ -28,7 +28,9 @@ concurrency:
 
 jobs:
   preflight:
-    runs-on: ubuntu-latest
+    # Issue #132: checks out the dispatched candidate SHA and needs docker compose + python3, so not the
+    # shared Mac mini. Blacksmith: a fresh Ubuntu VM per job.
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 5
     permissions:
       actions: read

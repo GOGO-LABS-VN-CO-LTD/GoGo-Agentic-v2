@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { X509Certificate } from 'node:crypto';
+import { once } from 'node:events';
 import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -9,7 +10,27 @@ import { createBrainBrokerClient } from '../../src/brain/broker-ipc-client.ts';
 import { frame, frameBody, pinnedCa, pinnedPeerUri, readFrame, requestBytes } from '../../src/brain/broker-ipc-wire.ts';
 import { createBrainNativeAuthEndpoint } from '../../src/brain/broker-native-auth.ts';
 import { listenBrainCredentialBroker } from '../../src/brain/broker-ipc-server.ts';
-import { brokerFixtureCertificates } from '../integration/broker-ipc-fixture.ts';
+import { brokerFixtureCertificates, forkBrokerFixtureChild } from '../integration/broker-ipc-fixture.ts';
+
+void test('broker fixture child starts silently with the HTTPS proxy probe enabled', { timeout: 8_000 }, async t => {
+  const child = forkBrokerFixtureChild();
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  });
+  let outputBytes = 0;
+  const statuses: unknown[] = [];
+  child.on('message', (status: unknown) => statuses.push(status));
+  for (const stream of [child.stdout, child.stderr]) stream?.on('data', (chunk: Buffer) => {
+    outputBytes += chunk.length;
+    chunk.fill(0);
+  });
+  const closed = once(child, 'close', { signal: t.signal });
+  // An invalid pin reaches the real child startup and pool teardown without opening a socket.
+  child.send({ pin: null, postgresUri: 'postgresql://127.0.0.1:1/test' });
+  assert.deepEqual(await closed, [1, null]);
+  assert.deepEqual(statuses, ['failed:pin']);
+  assert.equal(outputBytes, 0);
+});
 
 void test('worker rejects a missing broker pin without returning material', async () => {
   const issue = createBrainBrokerClient(null);

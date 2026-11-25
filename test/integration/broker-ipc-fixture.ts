@@ -11,12 +11,21 @@ import { untilAborted } from '../../src/persistence/postgres.ts';
 import { createBrainBrokerClient } from '../../src/brain/broker-ipc-client.ts';
 import { frame, frameBody } from '../../src/brain/broker-ipc-wire.ts';
 import type { BrokerFixtureConfig } from './broker-ipc-child.ts';
+import { warningStatus } from './broker-ipc-status.ts';
 
 const brokerUri = 'urn:gogo:broker';
 const workerUri = 'urn:gogo:worker';
 const wrongEnvironmentUri = 'urn:gogo:other-environment';
 const wrongWorkloadUri = 'urn:gogo:other-workload';
 const wrongSan = 'urn:gogo:unprovisioned';
+
+export function forkBrokerFixtureChild() {
+  return fork(new URL('./broker-ipc-child.ts', import.meta.url), [], {
+    serialization: 'advanced', execArgv: ['--import', 'tsx'], stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    env: { ...process.env, NODE_OPTIONS: '', NODE_USE_ENV_PROXY: '0', NODE_TLS_REJECT_UNAUTHORIZED: '1',
+      HTTPS_PROXY: 'http://127.0.0.1:1', https_proxy: 'http://127.0.0.1:1', NO_PROXY: '', no_proxy: '' },
+  });
+}
 
 export function brokerFixtureCertificates(directory: string) {
   const openssl = (...args: string[]) => execFileSync('openssl', args, { cwd: directory, stdio: 'ignore' });
@@ -184,14 +193,11 @@ export async function brokerRpcCases(t: TestContext, fixture: Fixture) {
   const issue = (certificate = certs.worker) => createBrainBrokerClient({ ...certs.trust, ...certificate, brokerUri, path });
   let sqlCalls: string[] = [];
   async function broker<T>(run: () => Promise<T>, overrides: Partial<BrokerFixtureConfig> = {}) {
-    const child = fork(new URL('./broker-ipc-child.ts', import.meta.url), [], {
-      serialization: 'advanced', execArgv: ['--import', 'tsx'], stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-      env: { ...process.env, NODE_OPTIONS: '--use-env-proxy', NODE_TLS_REJECT_UNAUTHORIZED: '1',
-        HTTPS_PROXY: 'http://127.0.0.1:1', https_proxy: 'http://127.0.0.1:1', NO_PROXY: '', no_proxy: '' },
-    });
+    const child = forkBrokerFixtureChild();
     let outputBytes = 0;
     let loaderFailure = '';
     let failure = '';
+    let warning = '';
     let ready = false;
     let failed = false;
     for (const stream of [child.stdout, child.stderr]) stream?.on('data', (chunk: Buffer) => {
@@ -203,18 +209,26 @@ export async function brokerRpcCases(t: TestContext, fixture: Fixture) {
       else if (chunk.includes('ERR_UNKNOWN_FILE_EXTENSION')) loaderFailure = 'ERR_UNKNOWN_FILE_EXTENSION';
       else if (chunk.includes('not allowed in NODE_OPTIONS')) loaderFailure = 'invalid NODE_OPTIONS';
     });
-    child.on('message', (message: unknown) => {
-      if (message === 'consume' || message === 'issue') sqlCalls.push(message);
-      if (typeof message === 'string' && /^failed:(pool|pin|listener|shutdown|socket:E[A-Z]{2,15})$/.test(message)) {
-        failure = message;
-      }
+    const firstMessage = new Promise<unknown>(resolve => {
+      child.on('message', (message: unknown) => {
+        if (typeof message === 'string' && warningStatus.test(message)) {
+          warning ||= message;
+          return;
+        }
+        if (message === 'consume' || message === 'issue') sqlCalls.push(message);
+        if (typeof message === 'string'
+            && /^failed:(pool|pin|listener|shutdown|socket:(EACCES|EADDRINUSE|EINVAL|ENAMETOOLONG|ENOENT|EPERM))$/.test(message)) {
+          failure = message;
+        }
+        resolve(message);
+      });
     });
+    const warningDetail = () => warning ? `, ${warning}` : '';
     const closed = new Promise<number | null>(resolve => child.once('close', code => resolve(code)));
     const spawnFailed = new Promise<never>((_resolve, reject) => {
       child.once('error', () => reject(new Error('broker child process error')));
     });
     try {
-      const firstMessage = new Promise<unknown>(resolve => child.once('message', (message: unknown) => resolve(message)));
       const exitedBeforeReady = closed.then(() => undefined);
       const sent = new Promise<never>((_resolve, reject) => {
         child.send({ pin, endpoint, inventoryDigest: fixture.inventoryDigest, head: fixture.head,
@@ -231,7 +245,7 @@ export async function brokerRpcCases(t: TestContext, fixture: Fixture) {
       if (startup !== 'ready') {
         const status = failure || loaderFailure || 'no startup status';
         const exit = child.exitCode ?? child.signalCode ?? 'pending';
-        throw new Error(`broker child failed before ready (${status}, exit=${exit}, outputBytes=${outputBytes})`);
+        throw new Error(`broker child failed before ready (${status}, exit=${exit}, outputBytes=${outputBytes}${warningDetail()})`);
       }
       ready = true;
       assert.equal(statSync(path).mode & 0o777, 0o660);
@@ -248,9 +262,9 @@ export async function brokerRpcCases(t: TestContext, fixture: Fixture) {
         child.kill('SIGKILL');
         return undefined;
       });
-      const teardown = code === undefined ? 'broker child close timed out during teardown'
-        : `broker child teardown failed (${failure || 'no failure status'}, exit=${code ?? child.signalCode}, outputBytes=${outputBytes})`;
-      if (ready && (code !== 0 || outputBytes !== 0 || failure)) {
+      const teardown = code === undefined ? `broker child close timed out during teardown${warningDetail()}`
+        : `broker child teardown failed (${failure || 'no failure status'}, exit=${code ?? child.signalCode}, outputBytes=${outputBytes}${warningDetail()})`;
+      if (ready && (code !== 0 || outputBytes !== 0 || failure || warning)) {
         if (!failed) throw new Error(teardown);
         t.diagnostic(teardown);
       }

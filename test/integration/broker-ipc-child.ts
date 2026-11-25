@@ -1,9 +1,11 @@
+import https from 'node:https';
 import { listenBrainCredentialBroker } from '../../src/brain/broker-ipc-server.ts';
 import type { BrainBrokerListenerPin } from '../../src/brain/broker-ipc-server.ts';
 import type { BrainNativeAuthPin } from '../../src/brain/broker-native-auth.ts';
 import { postgresPool } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, JournalHead } from '../../src/persistence/postgres.ts';
 import { BrainIssuanceFailure } from '../../src/brain/issuance-outcome.ts';
+import { brokerWarningStatus } from './broker-ipc-status.ts';
 
 export type BrokerFixtureConfig = {
   pin: BrainBrokerListenerPin;
@@ -15,6 +17,12 @@ export type BrokerFixtureConfig = {
 };
 
 const send = (value: string) => { if (process.connected) process.send?.(value); };
+process.on('warning', warning => send(brokerWarningStatus(warning)));
+
+// Exercise proxy bypass in node:https without enabling Undici's startup proxy.
+const proxyOptions = { keepAlive: true, proxyEnv: process.env };
+https.globalAgent = new https.Agent(proxyOptions);
+
 const listenErrors = ['EACCES', 'EADDRINUSE', 'EINVAL', 'ENAMETOOLONG', 'ENOENT', 'EPERM'] as const;
 const failures = ['failed:pool', 'failed:pin', 'failed:listener', 'failed:shutdown',
   ...listenErrors.map(code => 'failed:socket:' + code)];

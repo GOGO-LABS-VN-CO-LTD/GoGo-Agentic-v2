@@ -38,10 +38,9 @@ void test('#132 shard runner: Linux-only shards stay on Blacksmith and a missing
   const { pool, linux } = integrationMatrices();
   assert.deepEqual([...pool.include, ...linux.include].map(({ name }) => name).sort(), integrationShards.map(({ name }) => name).sort());
   assert.deepEqual(pool.include.map(({ name }) => name), ['integration-postgres', 'integration-temporal-lifecycle',
-    'integration-temporal-brain', 'integration-temporal-br20', 'integration-g5-workspace']);
-  // g5-stop reads host /proc; the launcher is not shown to run through a Mac VM; temporal-workflow
-  // compares the host clock with the server in the Colima VM (drift failed it on CI #135).
-  assert.deepEqual(linux.include.map(({ name }) => name), ['integration-temporal-workflow', 'integration-launcher', 'integration-g5-stop']);
+    'integration-temporal-workflow', 'integration-temporal-brain', 'integration-temporal-br20', 'integration-g5-workspace']);
+  // g5-stop reads host /proc; the launcher is not shown to run through a Mac VM.
+  assert.deepEqual(linux.include.map(({ name }) => name), ['integration-launcher', 'integration-g5-stop']);
   for (const shard of integrationShards) assert.ok(shard.runner === 'pool' || shard.runner === 'blacksmith', shard.name);
   const unmarked = integrationMatrices([{ name: 'a', runner: 'pool' }, { name: 'new-shard' }, { name: 'typo', runner: 'Pool' as 'pool' }]);
   assert.deepEqual(unmarked.linux.include.map(({ name }) => name), ['new-shard', 'typo']);

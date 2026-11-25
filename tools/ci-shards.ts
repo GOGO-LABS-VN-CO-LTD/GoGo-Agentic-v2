@@ -34,9 +34,9 @@ export const integrationShards = [
     script: 'test:temporal-workflow:it',
     title: 'Workflow behavior on the pinned Temporal server',
     minimum: 15,
-    // CI #135 on the pool: "workflow owns the wait deadline" compares the host clock with the Temporal
-    // server inside the Colima VM, and VM clock drift made the timer look early. Stays on Linux.
-    runner: 'blacksmith',
+    // CI #135: Colima VM clock stepped backwards under load; the Owner moved both pool VMs to chrony
+    // (slewing, no backward steps) on 2026-11-25, so the shard is back on the pool.
+    runner: 'pool',
   },
   {
     // R03 2b (F-04): Brain reauthorization through the reasoning Activity on the pinned server.

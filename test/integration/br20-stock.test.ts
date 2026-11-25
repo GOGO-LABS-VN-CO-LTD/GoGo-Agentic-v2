@@ -21,7 +21,7 @@ import { PERSISTENCE_DB, TEMPORAL_SCHEMA_IMAGE, TEMPORAL_SERVER_IMAGE, VISIBILIT
 import { PGVECTOR_IMAGE } from './pg-fixture.ts';
 import { parse } from 'yaml';
 import { serverConfig, withTopology } from './temporal-topology.ts';
-import { deniedRPCs, suiteRPCs, tlsHandshake, peerTlsError, workflowDescriptor, workflowRPC } from './br20-rpc.ts';
+import { deniedRPCs, ipv4Loopback, suiteRPCs, tlsHandshake, transportFailure, peerTlsError, workflowDescriptor, workflowRPC } from './br20-rpc.ts';
 import { assertCoverage, bindEvidence, principalOf } from './br20-receipt.ts';
 import type { DeniedAction } from './br20-rpc.ts';
 import { br20TLS } from './br20-tls.ts';
@@ -312,6 +312,39 @@ void test('BR-20 identity probe tells a TLS refusal from an ACK on a client-auth
   } finally { lax.close(); }
 });
 
+void test('BR-20 probes dial the IPv4 loopback listener and refuse transport errors as TLS evidence', async t => {
+  assert.equal(ipv4Loopback('localhost:32771'), '127.0.0.1:32771');
+  assert.equal(ipv4Loopback('127.0.0.1:7233'), '127.0.0.1:7233');
+  for (const other of ['[::1]:7233', '::1:7233', 'temporal:7233', 'localhost:0', 'localhost:x']) {
+    assert.throws(() => ipv4Loopback(other), /loopback listener/, other);
+  }
+  // The CI failure text: gRPC reported the refused ::1 attempt instead of the certificate error.
+  assert.match('No connection established. Last error: Error: connect ECONNREFUSED ::1:32771. Resolution note: ', transportFailure);
+  assert.doesNotMatch("Hostname/IP does not match certificate's altnames: Host: br20-wrong-san.invalid.", transportFailure);
+  if (!hasOpenssl) return t.skip('openssl CLI unavailable');
+  // An IPv4-only TLS listener: the wrong-SAN and missing-certificate probes reach it and fail in TLS.
+  const tls = br20TLS();
+  const server = new Server();
+  server.addService({ GetSystemInfo: {
+    path: W + 'GetSystemInfo', requestStream: false, responseStream: false,
+    requestSerialize: (value: Buffer) => value, requestDeserialize: (value: Buffer) => value,
+    responseSerialize: (value: Buffer) => value, responseDeserialize: (value: Buffer) => value,
+  } }, { GetSystemInfo: (_call: unknown, done: (error: null, value: Buffer) => void) => done(null, Buffer.alloc(0)) });
+  const port = await new Promise<number>((resolve, reject) => server.bindAsync('127.0.0.1:0',
+    ServerCredentials.createSsl(tls.ca, [{ cert_chain: tls.server.crt, private_key: tls.server.key }], true),
+    (error, bound) => error ? reject(error) : resolve(bound)));
+  t.after(() => server.forceShutdown());
+  const address = ipv4Loopback('localhost:' + String(port));
+  const wrongSan = await tlsHandshake(address, { root: tls.ca, pair: tls.suite.clientCertPair, serverName: 'br20-wrong-san.invalid' });
+  assert.equal(wrongSan.code, status.UNAVAILABLE);
+  assert.match(wrongSan.details, /altnames/);
+  assert.doesNotMatch(wrongSan.details, transportFailure);
+  const missingCert = await tlsHandshake(address, { root: tls.ca, serverName: 'localhost' });
+  assert.equal(missingCert.code, status.UNAVAILABLE);
+  assert.doesNotMatch(missingCert.details, transportFailure);
+  assert.equal((await tlsHandshake(address, { root: tls.ca, pair: tls.suite.clientCertPair, serverName: 'localhost' })).code, status.OK);
+});
+
 void test('BR-20 peer TLS probe settles on every server behaviour within its timeout', {
   skip: hasOpenssl ? false : 'openssl CLI unavailable; the stock listener runs the same probe in the Temporal shard',
   timeout: 30_000,
@@ -415,7 +448,9 @@ void test('BR-20 stock Temporal privilege oracle with PostgreSQL and native Work
   };
   const emit = (evidence: object) => t.diagnostic('BR20_STOCK ' + JSON.stringify(bindEvidence(binding, evidence)));
   await withTopology(async ({ first, openDatabase }) => {
-    const { address, connection: control } = first;
+    const { connection: control } = first;
+    // Every suite, Worker and identity probe dials the IPv4 listener the fixture publishes.
+    const address = ipv4Loopback(first.address);
     const raw = suiteRPCs(address, tls.suite);
     const principal = principalOf(raw.leaf);
     const verified: { action: DeniedAction; path: string }[] = [];
@@ -559,6 +594,9 @@ void test('BR-20 stock Temporal privilege oracle with PostgreSQL and native Work
         wrongServerSan: status.UNAVAILABLE, after: status.OK,
       });
       assert.match(identityResults.wrongServerSan?.details ?? '', /altnames|certificate/i);
+      for (const label of ['missingCert', 'foreignCa', 'wrongServerSan'] as const) {
+        assert.doesNotMatch(identityResults[label]?.details ?? '', transportFailure, label + ' never reached the TLS listener');
+      }
 
       const resetNamespace = namespace('reset');
       const resetNamespaceId = await register(resetNamespace);

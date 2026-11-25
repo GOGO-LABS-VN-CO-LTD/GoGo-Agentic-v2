@@ -108,6 +108,22 @@ export function suiteRPCs(address: string, tls: TLSConfig) {
   };
 }
 
+// The loopback Temporal fixture publishes 7233 on 127.0.0.1 only (temporal-topology PortBindings). A probe
+// that dials `localhost` lets gRPC try ::1 as well and report that address's ECONNREFUSED as the last error
+// instead of the TLS refusal (CI run 45574339918). Every BR-20 probe dials the IPv4 listener explicitly; the
+// certificate name stays a separate `serverName`, so a wrong-SAN case never changes the host it reaches.
+export function ipv4Loopback(address: string) {
+  const separator = address.lastIndexOf(':');
+  const host = address.slice(0, separator);
+  const port = Number(address.slice(separator + 1));
+  assert.ok((host === 'localhost' || host === '127.0.0.1') && Number.isInteger(port) && port > 0 && port < 65_536,
+    'BR-20 probes need the loopback listener, got ' + address);
+  return '127.0.0.1:' + String(port);
+}
+
+// A refusal that never reached the listener is not TLS evidence.
+export const transportFailure = /ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EADDRNOTAVAIL|::1/;
+
 type PeerOptions = { root: Buffer; pair?: { crt: Buffer; key: Buffer }; serverName: string };
 
 // gRPC can collapse a peer alert into UNAVAILABLE. Observe a fresh TLS 1.3 connection with the

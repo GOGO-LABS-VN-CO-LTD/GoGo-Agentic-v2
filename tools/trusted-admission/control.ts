@@ -131,17 +131,20 @@ export async function requireCurrentDevelop(gh: GitHub, revision: string) {
   if (await currentDevelop(gh) !== revision) throw new Error('Protected develop tip moved');
 }
 
-export async function currentPR(gh: Pick<GitHub, 'context' | 'json'>, pr: number, branch: Evaluation['target'] = 'develop') {
-  return z.object({
+export async function currentPR(gh: Pick<GitHub, 'context' | 'json'>, pr: number, branch: Evaluation['target'] = 'develop',
+  requireReady = false) {
+  const pull = z.object({
     number: z.literal(pr), state: z.literal('open'),
+    draft: requireReady && branch === 'develop' ? z.literal(false) : z.unknown(),
     base: z.object({ ref: z.literal(branch), repo: z.object({ id: z.literal(gh.context.id) }) }),
     head: z.object({ sha }),
-  }).parse(await gh.json(`pulls/${pr}`)).head.sha;
+  }).parse(await gh.json(`pulls/${pr}`));
+  return pull.head.sha;
 }
 
 export async function requireCurrentBinding(gh: GitHub, binding: RequestManifest['binding']) {
   await requireCurrentDevelop(gh, binding.policySha);
-  if (await currentPR(gh, binding.pullRequest, binding.target) !== binding.candidateSha ||
+  if (await currentPR(gh, binding.pullRequest, binding.target, true) !== binding.candidateSha ||
       await currentTarget(gh, binding.target) !== binding.baseSha) {
     throw new Error('PR head or target tip changed');
   }
@@ -526,24 +529,28 @@ export class SubjectDenied extends Error {
     this.stale = stale;
   }
 }
-function subjectFromControllerEvent(run: z.infer<typeof completedControllerSchema>, repositoryId: number) {
+type ControllerSubject = { target: Evaluation['target']; candidateSha: string; pullRequest: number;
+  request: RequestManifest['controller']; draft?: true };
+
+function subjectFromControllerEvent(run: z.infer<typeof completedControllerSchema>, repositoryId: number): ControllerSubject | null {
   const path = `.github/workflows/${controllerFile}`;
   const branch = subjectTarget(run.event);
+  const match = branch === 'develop' ? /^admission-(request|draft)\/([1-9]\d{0,9})\/([0-9a-f]{40})$/.exec(run.display_title) : null;
+  const draft = match?.[1] === 'draft';
   if (!branch || run.repository.id !== repositoryId || run.head_repository.id !== repositoryId ||
       (branch === 'master' && run.head_branch !== 'develop') ||
-      run.status !== 'completed' || run.conclusion !== 'success' ||
+      run.status !== 'completed' || (run.conclusion !== 'success' && !(draft && run.conclusion === 'skipped')) ||
       ![path, `${path}@develop`, `${path}@${develop}`].includes(run.path)) throw new SubjectDenied('Unexpected controller producer', false);
   // Dispatch titles contain operator input. A master subject comes from the authenticated manifest only.
-  if (branch === 'master') return null;
-  const match = /^admission-request\/([1-9]\d{0,9})\/([0-9a-f]{40})$/.exec(run.display_title);
   if (!match) return null;
   // A pull_request_target run's head_sha is the PR head the run-name names.
-  if (match[2] !== run.head_sha) throw new SubjectDenied('Controller run-name differs from its run head', false);
-  return { target: branch, candidateSha: sha.parse(match[2]), pullRequest: numericId.parse(Number(match[1])),
+  if (match[3] !== run.head_sha) throw new SubjectDenied('Controller run-name differs from its run head', false);
+  return { target: branch, candidateSha: sha.parse(match[3]), pullRequest: numericId.parse(Number(match[2])),
+    ...(draft ? { draft: true } : {}),
     request: { runId: run.id, attempt: run.run_attempt } };
 }
 
-export async function controllerSubject(gh: GitHub, revision: string, run: z.infer<typeof completedControllerSchema>) {
+export async function controllerSubject(gh: GitHub, revision: string, run: z.infer<typeof completedControllerSchema>): Promise<ControllerSubject> {
   const subject = subjectFromControllerEvent(run, gh.context.id);
   if (subject) {
     // A failed or malformed read stays retryable; a well-formed answer ruling the subject out does not.

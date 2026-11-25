@@ -37,6 +37,7 @@ export type Ctx = {
 type Canonical = { run: CheckRun; decision: Decision | null };
 const canonicalExternalId = 'canonical';
 const retiredExternalId = 'retired';
+const draftPending = 'PR is a draft; waiting for ready_for_review';
 
 export function loadApprovalPolicy(file = approvalPolicyPath): ApprovalPolicy {
   return approvalPolicySchema.parse(JSON.parse(readFileSync(file, 'utf8')));
@@ -87,10 +88,12 @@ export async function ledger(ctx: Ctx): Promise<Entry[]> {
 }
 
 function canonicalBody(ctx: Ctx, decision: Decision): CheckWrite {
+  const waitingForReview = decision.reason === draftPending;
   return {
     name: canonicalName(ctx.subject.target), external_id: canonicalExternalId,
-    conclusion: decision.admit ? 'success' : 'failure',
-    title: decision.admit ? 'Admitted' : 'Denied', summary: JSON.stringify(decisionSchema.parse(decision)),
+    conclusion: decision.admit ? 'success' : waitingForReview ? null : 'failure',
+    title: decision.admit ? 'Admitted' : waitingForReview ? 'Waiting for ready for review' : 'Denied',
+    summary: JSON.stringify(decisionSchema.parse(decision)),
   };
 }
 
@@ -112,7 +115,8 @@ async function write(ctx: Ctx, existing: CheckRun | undefined, decision: Decisio
   const parsed = decisionSchema.safeParse(safeJson(back.output.summary));
   if (back.id !== written.id || (existing && back.id !== existing.id) ||
       !authenticCheck(back, ctx.policy.appId, ctx.subject, body.name, ctx.checks.repoApi) ||
-      back.external_id !== canonicalExternalId || back.status !== 'completed' || back.conclusion !== body.conclusion ||
+      back.external_id !== canonicalExternalId || back.status !== (body.conclusion === null ? 'queued' : 'completed') ||
+      back.conclusion !== body.conclusion ||
       !parsed.success || parsed.data.generation !== decision.generation || projection(parsed.data) !== projection(decision)) {
     throw new Error('Canonical check read-back does not match the write');
   }
@@ -120,7 +124,7 @@ async function write(ctx: Ctx, existing: CheckRun | undefined, decision: Decisio
   return back;
 }
 
-/** Lower every canonical check of the subject to failure (fail closed); create one if none exists. */
+/** Lower every canonical check to a blocking result; create one if none exists. */
 export async function lower(ctx: Ctx, reason: string, meta: Pick<DecideOptions, 'request' | 'pullRequest'> = {},
   acknowledgedId?: number,
 ): Promise<Decision> {
@@ -137,13 +141,15 @@ export async function lower(ctx: Ctx, reason: string, meta: Pick<DecideOptions, 
     await write(ctx, undefined, last);
     return last;
   }
+  const status = reason === draftPending ? 'queued' : 'completed';
+  const conclusion = reason === draftPending ? null : 'failure';
   for (const { run, decision } of canonical) {
     const pendingUnchanged = !meta.request || newerRequest(decision?.request, meta.request) ||
       JSON.stringify(decision?.request) === JSON.stringify(meta.request);
-    if (run.conclusion === 'failure' && decision && !decision.admit && pendingUnchanged) {
+    if (run.status === status && run.conclusion === conclusion && decision && !decision.admit && pendingUnchanged) {
       const back = await ctx.checks.get(run.id);
       if (back.id !== run.id || !authenticCheck(back, ctx.policy.appId, ctx.subject, run.name, ctx.checks.repoApi) ||
-          back.status !== 'completed' || back.conclusion !== 'failure' || back.external_id !== canonicalExternalId ||
+          back.status !== status || back.conclusion !== conclusion || back.external_id !== canonicalExternalId ||
           back.output.summary !== run.output.summary) throw new Error('Lowered check read-back failed');
       await recordDecision(ctx, back, decision);
       last = decision;
@@ -166,6 +172,10 @@ export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, den
     await lower(ctx, 'ambiguous canonical check; reconcile required');
     throw new Error('Ambiguous canonical check; lowered and reconcile required');
   }
+  const current = canonical[0];
+  // An executor from before conversion may still complete. Keep the wait until a newer request.
+  if (current?.run.status === 'queued' && current.run.conclusion === null && current.decision?.reason === draftPending &&
+      !newerRequest(receipt?.controllerArtifact, current.decision.request)) return current.decision;
   let entries: Entry[];
   try {
     entries = await ledger(ctx);
@@ -176,7 +186,6 @@ export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, den
   const desired = decide(receipt, entries, ctx.policy, ctx.subject, ctx.now(), {
     ...(denial === undefined ? {} : { denial }), latestRequest: held.history.latestRequest,
   });
-  const current = canonical[0];
   const unchanged = current?.decision && projection(current.decision) === projection(desired) &&
     current.run.conclusion === (desired.admit ? 'success' : 'failure') ? current : null;
   const decision = unchanged?.decision ?? { ...desired, generation: (current?.decision?.generation ?? 0) + 1 };
@@ -411,7 +420,8 @@ export async function sweep(ctx: Ctx, activePolicyDigest: string, currentBase?: 
     }
     result = 'kept';
     const [{ run, decision }] = canonical as [Canonical & { decision: Decision }];
-    if (!decision.admit && run.conclusion === 'failure') return null;
+    const waitingForReview = run.status === 'queued' && run.conclusion === null && decision.reason === draftPending;
+    if (!decision.admit && (run.conclusion === 'failure' || waitingForReview)) return null;
     if (currentBase && decision.evaluation?.baseSha !== currentBase) {
       result = 'lowered';
       return lower(ctx, 'protected target tip moved');
@@ -484,10 +494,10 @@ export async function onExecutorCompletion(
 }
 
 /** TA3-F-04: a new protected controller request lowers the subject until that request finishes. */
-export function markPending(ctx: Ctx, request: Attempt, pullRequest: number): Promise<Decision | null> {
+export function markPending(ctx: Ctx, request: Attempt, pullRequest: number, draft = false): Promise<Decision | null> {
   return withLock(ctx, 'pending', request, held => {
     if (newerRequest(held.history.latestRequest, request) || held.history.latestExecutor) return Promise.resolve(null);
-    return lower(ctx, 'admission request pending', { request, pullRequest });
+    return lower(ctx, draft ? draftPending : 'admission request pending', { request, pullRequest });
   });
 }
 
@@ -556,7 +566,7 @@ export async function main(appKey: string) {
       // The checkout (and so the approval policy and epoch) is the protected tip only while
       // develop has not moved; the PR must still point at this exact SHA.
       await control.requireCurrentDevelop(gh, revision);
-      if (!baseSha || pullRequest === null || await control.currentPR(gh, pullRequest, branch) !== candidateSha ||
+      if (!baseSha || pullRequest === null || await control.currentPR(gh, pullRequest, branch, true) !== candidateSha ||
           await control.currentTarget(gh, branch) !== baseSha) {
         throw new Error('PR binding moved');
       }
@@ -608,7 +618,8 @@ export async function main(appKey: string) {
     }
     if (run.path === controllerPath || run.path.startsWith(`${controllerPath}@`)) {
       const completed = z.object({ workflow_run: control.completedControllerSchema }).parse(event).workflow_run;
-      if (completed.conclusion !== 'success') return;
+      if (completed.conclusion !== 'success' &&
+          !(completed.conclusion === 'skipped' && completed.display_title.startsWith('admission-draft/'))) return;
       let pending;
       try {
         pending = await retryRead(() => control.controllerSubject(gh, revision, completed), sleep, jobDeadline);
@@ -622,7 +633,7 @@ export async function main(appKey: string) {
       }
       const ctx = ctxFor(pending.candidateSha, pending.target, pending.pullRequest);
       if (shadow) report('shadow pending mark:', pending);
-      else report('pending:', await markPending(ctx, pending.request, pending.pullRequest));
+      else report('pending:', await markPending(ctx, pending.request, pending.pullRequest, pending.draft));
       return;
     }
     const outcome = await onExecutorCompletion(

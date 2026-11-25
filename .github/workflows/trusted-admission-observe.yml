@@ -9,7 +9,9 @@ permissions:
   pull-requests: read
 jobs:
   verify:
-    if: github.event.workflow_run.conclusion == 'success' && github.ref == 'refs/heads/develop'
+    if: >-
+      github.event.workflow_run.conclusion == 'success' && github.ref == 'refs/heads/develop' &&
+      github.event.workflow_run.display_title != 'Trusted admission executor skipped'
     # Issue #132 (Owner 2026-11-25): develop YAML and checkout only, no candidate code, no App key.
     runs-on:
       group: gogo-pool

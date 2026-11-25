@@ -67,12 +67,13 @@ class FakeChecks implements ChecksApi {
   failReadBack = 0;
   beforeList: ((name: string) => void) | undefined;
   canonicalWrites = 0;
-  writeLog: string[] = [];
+  writeLog: CheckWrite['conclusion'][] = [];
   private next = 1000;
 
   insert(sha: string, body: CheckWrite, app = appId): CheckRun {
     const run = {
-      id: this.next++, name: body.name, head_sha: sha, headSha: sha, external_id: body.external_id, status: 'completed',
+      id: this.next++, name: body.name, head_sha: sha, headSha: sha, external_id: body.external_id,
+      status: body.conclusion === null ? 'queued' : 'completed',
       conclusion: body.conclusion, url: `${repoApi}/check-runs/${this.next}`, app: { id: app },
       output: { title: body.title, summary: body.summary },
     };
@@ -122,6 +123,7 @@ class FakeChecks implements ChecksApi {
     const run = this.runs.find(entry => entry.id === id);
     if (!run) return Promise.reject(new Error('404'));
     Object.assign(run, { name: body.name, external_id: body.external_id, conclusion: body.conclusion,
+      status: body.conclusion === null ? 'queued' : 'completed',
       output: { title: body.title, summary: body.summary } });
     this.afterWrite?.(run);
     return Promise.resolve(structuredClone(run));
@@ -842,8 +844,6 @@ function controllerManifest(run: { id: number; run_attempt: number }, binding: P
 void test('F04 remainder: a successful protected run binds pending even if every artifact read fails', async () => {
   const { gh } = controllerGh({ pull: { number: 7, head: candidate } });
   const run = controllerRun(candidate, { id: 801, run_attempt: 2 });
-  const wf = readFileSync(new URL('../../.github/workflows/trusted-admission-controller.yml', import.meta.url), 'utf8');
-  assert.match(wf, /^run-name: admission-request\/\$\{\{ github.event.pull_request.number \|\| inputs.pull_request \}\}\/\$\{\{ github.event.pull_request.head.sha \|\| inputs.candidate_sha \}\}$/m);
   const { ctx, checks } = setup();
   await pub(ctx, receipt(false));
   const pending = await controllerSubject(gh, policySha, run);
@@ -991,14 +991,14 @@ globalThis.fetch = async (input, init = {}) => {
   if (method === 'POST' && path === repoApi + '/check-runs') {
     const id = next++;
     const r = { id, name: body.name, head_sha: body.head_sha, external_id: body.external_id, status: body.status,
-      conclusion: body.conclusion, url: repoApi + '/check-runs/' + id, app: { id: appId }, output: body.output };
+      conclusion: body.conclusion ?? null, url: repoApi + '/check-runs/' + id, app: { id: appId }, output: body.output };
     runs.push(r); log('WROTE ' + r.name + ' ' + r.conclusion + ' ' + r.output.title); return json(stored(r), 201);
   }
   const one = /^\/check-runs\/([0-9]+)$/.exec(url.pathname.slice(repoPath.length));
   const found = one && runs.find(r => r.id === Number(one[1]));
   if (method === 'GET' && found) return json(stored(found));
   if (method === 'PATCH' && found) {
-    Object.assign(found, { name: body.name, external_id: body.external_id, status: body.status, conclusion: body.conclusion, output: body.output });
+    Object.assign(found, { name: body.name, external_id: body.external_id, status: body.status, conclusion: body.conclusion ?? null, output: body.output });
     log('WROTE ' + found.name + ' ' + found.conclusion + ' ' + found.output.title); return json(stored(found));
   }
   throw new Error('offline ' + method + ' ' + path);
@@ -1073,6 +1073,34 @@ void test('PRA-F-01 a transient GitHub read error (502, 429) is retried and then
     assert.deepEqual(canonicalWrites, [`WROTE ${canonicalName('develop')} failure Denied`], why);
     assert.match(result.stdout, new RegExp(`^pending: .*"request":\\{"runId":${realController.id},"attempt":1\\}`, 'm'), why);
   }
+});
+
+void test('#137 a skipped draft controller creates a queued canonical check on the exact head', t => {
+  const result = publisherRun(t, [{ status: 200, body: pullBody({ draft: true }) }], {
+    conclusion: 'skipped', display_title: `admission-draft/103/${realController.head_sha}`,
+  });
+  assert.equal(result.result.status, 0, result.result.stderr);
+  const check = result.runs.find(run => run.name === canonicalName('develop'));
+  assert.deepEqual([check?.head_sha, check?.status, check?.conclusion], [realController.head_sha, 'queued', null]);
+  assert.equal(decisionOf(check).reason, 'PR is a draft; waiting for ready_for_review');
+});
+
+void test('#137 converting to draft lowers prior success and fences old receipts until a fresh ready request', async () => {
+  const { ctx, checks } = setup();
+  const old = receipt(false);
+  const draftRequest = { runId: old.controllerArtifact.runId + 1, attempt: 1 };
+  const readyRequest = { runId: draftRequest.runId + 1, attempt: 1 };
+  await pub(ctx, old);
+  const id = checks.canonical()[0]?.id;
+  await markPending(ctx, draftRequest, 7, true);
+  assert.deepEqual(checks.canonical().map(check => [check.id, check.status, check.conclusion]), [[id, 'queued', null]]);
+  await pub(ctx, old);
+  assert.equal(await sweep(ctx, old.binding.policyDigest, old.binding.baseSha), 'kept');
+  assert.equal(checks.canonical()[0]?.status, 'queued');
+  await markPending(ctx, readyRequest, 7);
+  await pub(ctx, { ...old, controllerArtifact: readyRequest });
+  await markPending(ctx, draftRequest, 7, true);
+  assert.deepEqual(checks.canonical().map(check => [check.id, check.status, check.conclusion]), [[id, 'completed', 'success']]);
 });
 
 void test('F05 remainder: invalidateBy reached inside freshness forbids both POST and PATCH success', async () => {

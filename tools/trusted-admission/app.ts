@@ -56,7 +56,7 @@ export async function installationToken(
 export type CheckWrite = {
   name: string;
   external_id: string;
-  conclusion: 'success' | 'failure' | 'neutral';
+  conclusion: 'success' | 'failure' | 'neutral' | null;
   title: string;
   summary: string;
 };
@@ -111,8 +111,9 @@ export class RestChecks implements ChecksApi {
   }
 
   private body(body: CheckWrite) {
-    return { name: body.name, external_id: body.external_id, status: 'completed', conclusion: body.conclusion,
-      completed_at: new Date().toISOString(), output: { title: body.title, summary: body.summary } };
+    return { name: body.name, external_id: body.external_id, output: { title: body.title, summary: body.summary },
+      ...(body.conclusion === null ? { status: 'queued' } :
+        { status: 'completed', conclusion: body.conclusion, completed_at: new Date().toISOString() }) };
   }
 
   private token(): string {

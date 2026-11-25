@@ -72,8 +72,10 @@ jobs:
       github.ref == 'refs/heads/develop' &&
       (github.event_name != 'pull_request_target' || github.event.pull_request.merged == true) &&
       (github.event_name != 'workflow_run' ||
-      startsWith(github.event.workflow_run.path, '.github/workflows/trusted-admission-controller.yml') ||
-      startsWith(github.event.workflow_run.path, '.github/workflows/trusted-admission-executor.yml'))
+      (startsWith(github.event.workflow_run.path, '.github/workflows/trusted-admission-controller.yml') &&
+      !startsWith(github.event.workflow_run.display_title, 'admission-ignored/')) ||
+      (startsWith(github.event.workflow_run.path, '.github/workflows/trusted-admission-executor.yml') &&
+      github.event.workflow_run.display_title != 'Trusted admission executor skipped'))
     # Issue #132: holds the App key, so never a shared self-hosted host. Sengi, not Blacksmith: the vendor
     # that runs candidate code (CI, admission guest) is not the one that sees the App key.
     runs-on: sengi-basic-2-ubuntu-2404

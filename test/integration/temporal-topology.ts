@@ -5,6 +5,7 @@ import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { GenericContainer, getContainerRuntimeClient, Network, Wait } from 'testcontainers';
 import type { WaitStrategy } from 'testcontainers';
 import { Connection } from '@temporalio/client';
+import type { TLSConfig } from '@temporalio/client';
 import { msToTs } from '@temporalio/common/time';
 import { postgresPool, withConnection } from '../../src/persistence/postgres.ts';
 import { PERSISTENCE_DB, TEMPORAL_SCHEMA_IMAGE, TEMPORAL_SERVER_IMAGE, VISIBILITY_DB } from '../../src/temporal/topology.ts';
@@ -73,7 +74,36 @@ function store(i: number) {
         maxIdleConns: 2`;
 }
 
-const config = `log:
+interface FrontendTLS {
+  ca: Buffer;
+  server: { crt: Buffer; key: Buffer };
+  system: { crt: Buffer; key: Buffer };
+  control: TLSConfig;
+}
+
+function tlsConfig(tls: FrontendTLS | undefined) {
+  if (!tls) return '';
+  return `  tls:
+    frontend:
+      server:
+        certData: ${tls.server.crt.toString('base64')}
+        keyData: ${tls.server.key.toString('base64')}
+        requireClientAuth: true
+        clientCaData: [${tls.ca.toString('base64')}]
+      client:
+        serverName: localhost
+        rootCaData: [${tls.ca.toString('base64')}]
+    systemWorker:
+      certData: ${tls.system.crt.toString('base64')}
+      keyData: ${tls.system.key.toString('base64')}
+      client:
+        serverName: localhost
+        rootCaData: [${tls.ca.toString('base64')}]
+`;
+}
+
+export function serverConfig(tls?: FrontendTLS) {
+  return `log:
   level: warn
 persistence:
   defaultStore: primary
@@ -85,7 +115,7 @@ ${store(0)}
     visibility:
 ${store(1)}
 global:
-  membership:
+${tlsConfig(tls)}  membership:
     broadcastAddress: '127.0.0.1'
     maxJoinDuration: 30s
   metrics:
@@ -131,6 +161,7 @@ dynamicConfigClient:
   filepath: /etc/temporal/config/v2-dynamic.yaml
   pollInterval: 30s
 `;
+}
 
 export function buildTopologyPostgres() {
   return new LoopbackPostgres().withDatabase('test').withNetworkAliases(dbHost).withResourcesQuota(CONTAINER_QUOTA);
@@ -142,11 +173,11 @@ export function buildSchemaTools() {
     .withWaitStrategy(withStartupLogTail(Wait.forLogMessage('schema-tool-ready')));
 }
 
-export function buildTemporalServer() {
+export function buildTemporalServer(tls?: FrontendTLS) {
   return new LoopbackTemporal().withResourcesQuota(CONTAINER_QUOTA)
     .withEnvironment({ GOMEMLIMIT: '750MiB', GOMAXPROCS: '1' })
     .withCopyContentToContainer([
-      { target: '/etc/temporal/config/v2.yaml', content: config },
+      { target: '/etc/temporal/config/v2.yaml', content: serverConfig(tls) },
       { target: '/etc/temporal/config/v2-dynamic.yaml', content: '{}\n' },
     ])
     .withEntrypoint(['temporal-server']).withCommand(['--root', '/etc/temporal', '--env', 'v2', 'start'])
@@ -156,10 +187,10 @@ export function buildTemporalServer() {
 type Close = () => Promise<unknown>;
 export type TemporalTopology = Awaited<ReturnType<typeof startTopology>>;
 
-export async function withTopology(use: (topology: TemporalTopology) => Promise<void>) {
+export async function withTopology(use: (topology: TemporalTopology) => Promise<void>, tls?: FrontendTLS) {
   const shutdown: Close[] = [];
   try {
-    await use(await startTopology(shutdown));
+    await use(await startTopology(shutdown, tls));
   } finally {
     const failures: unknown[] = [];
     for (const close of shutdown.reverse()) {
@@ -170,7 +201,7 @@ export async function withTopology(use: (topology: TemporalTopology) => Promise<
   }
 }
 
-async function startTopology(shutdown: Close[]) {
+async function startTopology(shutdown: Close[], tls?: FrontendTLS) {
   const network = await new Network().start();
   shutdown.push(() => network.stop());
   const pg = await buildTopologyPostgres().withNetwork(network).start();
@@ -210,12 +241,12 @@ async function startTopology(shutdown: Close[]) {
 
   let stopServer: Close | undefined;
   async function startServer() {
-    const server = await buildTemporalServer().withNetwork(network).start();
+    const server = await buildTemporalServer(tls).withNetwork(network).start();
     // Testcontainers makes repeated calls to this container's stop idempotent.
     stopServer = () => server.stop();
     shutdown.push(stopServer);
     const address = `${server.getHost()}:${server.getMappedPort(7233)}`;
-    const connection = Connection.lazy({ address, connectTimeout: '20 seconds' });
+    const connection = Connection.lazy({ address, ...(tls && { tls: tls.control }), connectTimeout: '20 seconds' });
     shutdown.push(() => connection.close());
     await connection.ensureConnected();
     return { address, connection };
@@ -226,5 +257,10 @@ async function startTopology(shutdown: Close[]) {
   const app = new URL(pg.getConnectionUri());
   app.username = 'v2_app_fixture';
   app.password = 'v2-app-fixture';
-  return { admin, app: app.toString(), first, stopServer: async () => stopServer?.(), startServer };
+  function openDatabase(database: typeof PERSISTENCE_DB | typeof VISIBILITY_DB) {
+    const url = new URL(pg.getConnectionUri());
+    url.pathname = '/' + database;
+    return postgresPool(url.toString(), 1);
+  }
+  return { admin, app: app.toString(), openDatabase, first, stopServer: async () => stopServer?.(), startServer };
 }

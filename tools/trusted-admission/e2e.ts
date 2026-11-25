@@ -163,6 +163,29 @@ const previousAppSnapshot = z.object({
   }),
 });
 
+/**
+ * The App snapshot an earlier S4 run left, read only after that run is proven to be this harness on
+ * protected develop: same workflow and repository, a develop dispatch, and a head commit that the
+ * running protected revision contains (#132 F-04). Nothing is downloaded before those checks.
+ */
+export async function priorAppSnapshot(gh: Pick<GitHub, 'context' | 'json' | 'run' | 'artifact'>, revision: string, id: number) {
+  const registered = z.object({ id: numericId, path: z.literal(workflowPath) })
+    .parse(await gh.json(`actions/workflows/${workflowFile}`));
+  const run = await gh.run(id);
+  assert.equal(run.workflow_id, registered.id);
+  assert.ok(run.path === workflowPath || run.path === `${workflowPath}@develop` || run.path === `${workflowPath}@refs/heads/develop`,
+    'Prior run is not the protected harness');
+  assert.equal(run.repository.id, gh.context.id);
+  assert.equal(run.head_repository.id, gh.context.id);
+  assert.equal(run.event, 'workflow_dispatch');
+  assert.equal(run.head_branch, 'develop');
+  assert.equal(run.status, 'completed');
+  assert.equal(run.conclusion, 'success');
+  z.object({ status: z.enum(['identical', 'ahead']) })
+    .parse(await gh.json(`compare/${sha.parse(run.head_sha)}...${sha.parse(revision)}`));
+  return gh.artifact(run, `admission-e2e-${run.run_attempt}`);
+}
+
 async function appEvidence(gh: GitHub, revision: string, inputs: z.infer<typeof inputsSchema>) {
   const branch = target.parse(inputs.branch);
   const candidateSha = sha.parse(inputs.candidate_sha);
@@ -235,16 +258,7 @@ async function appEvidence(gh: GitHub, revision: string, inputs: z.infer<typeof 
 
   let transition;
   if (inputs.prior_run) {
-    const registered = z.object({ id: numericId, path: z.literal(workflowPath) })
-      .parse(await gh.json(`actions/workflows/${workflowFile}`));
-    const run = await gh.run(runId.parse(inputs.prior_run));
-    assert.equal(run.workflow_id, registered.id);
-    assert.equal(run.repository.id, gh.context.id);
-    assert.equal(run.head_repository.id, gh.context.id);
-    assert.equal(run.event, 'workflow_dispatch');
-    assert.equal(run.head_branch, 'develop');
-    assert.equal(run.conclusion, 'success');
-    const prior = await gh.artifact(run, `admission-e2e-${run.run_attempt}`);
+    const prior = await priorAppSnapshot(gh, revision, runId.parse(inputs.prior_run));
     const previous = previousAppSnapshot.parse(JSON.parse(prior.text)).result;
     assert.deepEqual(previous.subject, subject);
     const old = previous.checks.find(check => check.id !== latest.id) ?? previous.checks[0];

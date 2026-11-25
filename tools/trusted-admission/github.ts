@@ -17,7 +17,7 @@ export const runSchema = z.object({
   repository: repositoryId, head_repository: repositoryId,
 });
 export const stepSchema = z.object({
-  number: numericId, status: z.string(), conclusion: z.string().nullable(),
+  number: numericId, name: z.string().optional(), status: z.string(), conclusion: z.string().nullable(),
 });
 export const jobSchema = z.object({
   id: numericId, run_id: numericId, run_attempt: numericId.optional(), head_sha: sha,

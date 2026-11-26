@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { createPreparedDispatch } from '../../src/brain/prepared-dispatch.ts';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { createBrainCredentialBroker } from '../../src/brain/credential-broker.ts';
 import { createBrainIngress } from '../../src/brain/ingress.ts';
-import type { PreparedBrainForward } from '../../src/brain/ingress.ts';
+import type { DispatchClockSample, PreparedBrainForward } from '../../src/brain/ingress.ts';
 import { sha256 } from '../../src/contracts/digests.ts';
 import type { Connection, ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 
@@ -28,27 +30,36 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function ingressFixture(prepare: (origin: string) => Promise<PreparedBrainForward>, expiresAt: Date) {
+function ingressFixture(prepare: (origin: string) => Promise<PreparedBrainForward>, expiresAt: Date,
+  dispatchClock = { domain: 'CLOCK_MONOTONIC' as const, nowMs: () => performance.now() }) {
   let claimed = false;
   const claimPool = pool(sql => {
     if (!sql.includes('claim_brain_forward') || claimed) return result();
     claimed = true;
     return result({ claim_id: claim, provider_instance: 'provider', endpoint_id: 'endpoint-a' });
   });
-  const dispatchPool = pool(sql => sql.includes('pg_current_xact_id') ? result({ xid: '20' })
-    : sql.includes('lock_brain_forward') ? result({ expires_at: expiresAt }) : result());
+  const dispatchPool = pool(sql => sql.includes('pg_current_xact_id') ? result({ xid: '20', db: 'fixture', login: 'ingress', role: 'ingress', capacity: 8 })
+    : sql.includes('pg_try_advisory_xact_lock') ? result({ reserved: true })
+    : sql.includes('lock_brain_forward') ? result({ expires_at: expiresAt, remaining_us: String((expiresAt.getTime() - Date.now()) * 1_000) })
+      : sql.startsWith('PREPARE TRANSACTION') ? Promise.resolve({ rows: [], rowCount: null, command: 'PREPARE' }) : result());
+  const dispatch = createPreparedDispatch({
+    pool: dispatchPool, maxInFlight: 1, scope: { deployId: randomUUID(), runId: randomUUID(), instanceId: randomUUID(),
+      database: 'fixture', owner: 'ingress' },
+    journal: { record: () => Promise.resolve(), read: () => Promise.resolve(undefined) },
+    allocateSender: () => Promise.resolve({ senderId: randomUUID(), cgroup: '/fixture' }),
+  });
   const ingress = createBrainIngress({
-    dispatchPool, claimPool, denials, inventoryDigest: digest,
+    dispatch, claimPool, denials, inventoryDigest: digest, dispatchClock,
     endpoints: [
       { providerInstance: 'provider', endpointId: 'endpoint-a', origin: originA },
       { providerInstance: 'provider', endpointId: 'endpoint-b', origin: originB },
     ],
-    authenticate: () => Promise.resolve('workload'), prepare,
+    prepare,
   });
   const request = { method: 'POST', path: '/api/v1/search', origin: originA, deadline: Date.now() + 10_000,
     invocationDigest: digest, correlationId: 'correlation',
     body: { datasetIds: [dataset], searchType: 'CHUNKS', queryText: 'synthetic', topK: 1 } };
-  return (origin = originA) => ingress(null, { ...request, origin }, handle, 'Bearer test.jwt.fixture', new AbortController().signal);
+  return (origin = originA) => ingress({ workerLogin: 'worker_login', workloadId: 'workload' }, { ...request, origin }, handle, 'Bearer test.jwt.fixture', new AbortController().signal);
 }
 
 void test('F-02 checks the pinned endpoint tuple before preparing a transport', async () => {
@@ -64,6 +75,21 @@ void test('F-02 checks the pinned endpoint tuple before preparing a transport', 
   assert.equal(prepared, 0);
   assert.equal((await ingressFixture(prepare, new Date(Date.now() + 5_000))()).status, 204);
   assert.equal(prepared, 1);
+});
+
+void test('D2b-2 records K0 and K1 on the injected guard clock', async () => {
+  const ticks = [123_456, 123_459, 123_460];
+  let sample: DispatchClockSample | undefined;
+  const forward = ingressFixture(() => Promise.resolve({
+    close() {},
+    handoff(_bearer, _body, _signal, _deadline, clock) {
+      sample = clock;
+      return Promise.resolve({ response: Promise.resolve(new Response(null, { status: 204 })) });
+    },
+  }), new Date(Date.now() + 5_000), { domain: 'CLOCK_MONOTONIC', nowMs: () => ticks.shift() ?? assert.fail('unexpected clock sample') });
+  assert.equal((await forward()).status, 204);
+  assert.deepEqual([sample?.domain, sample?.beforeMs, sample?.afterMs], ['CLOCK_MONOTONIC', 123_456, 123_459]);
+  assert.deepEqual(ticks, []);
 });
 
 void test('F-04 send waits past the DB effective deadline and stays at zero', async () => {
@@ -84,7 +110,7 @@ void test('F-04 send waits past the DB effective deadline and stays at zero', as
       return { response: Promise.resolve(new Response(null, { status: 204 })) };
     },
   }), expiresAt);
-  await assert.rejects(forward(), { message: 'brain_read_timeout' });
+  await assert.rejects(forward(), { message: 'brain_read_unavailable' });
   assert.equal(queued, 1, 'SQL permitted dispatch before expiry');
   assert.equal(passedDeadline, expiresAt.getTime());
   await setTimeout(50);

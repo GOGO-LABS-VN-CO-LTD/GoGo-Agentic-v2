@@ -55,6 +55,7 @@ import { s5PolicyCases } from './s5-policy.ts';
 import { brainSnapshotCases } from './brain-snapshots.ts';
 import { s6a1BrainCases } from './s6a1-brain.ts';
 import { brainProviderRegistryCases } from './brain-provider-registry.ts';
+import { ingressOpenApiCases } from './ingress-ipc-fixture.ts';
 import { brainRegistryRecoveryCases } from './brain-registry-recovery.ts';
 import { Effects, reconcileTaskResource } from '../../src/persistence/effects.ts';
 import { critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
@@ -75,7 +76,7 @@ import { gogo, organization, personal, productB, planAuthority, planningMetadata
   effectAuthority } from '../contracts/fixtures.ts';
 import { testOutboxClaims } from './e02-claims.test.ts';
 import type { DispatchWorkerInput } from './fixtures/dispatch-worker.ts';
-import { assertPolicyDenial, resolveFixtureIdentity, seedFixtureIdentity, fixtureBroker, fixtureEffectsPolicy, storeEffectGrant, bootstrap, fixtureDeployment, fixturePolicyDigest, seedDeployment, startPostgres, fixtureDispatchCheck, provision, storeGrant } from './pg-fixture.ts';
+import { assertPolicyDenial, resolveFixtureIdentity, seedFixtureIdentity, fixtureBroker, fixtureEffectsPolicy, storeEffectGrant, bootstrap, fixtureDeployment, fixturePolicyDigest, seedDeployment, startPostgres, PG_PREPARED_CAPACITY, PGVECTOR_IMAGE, fixtureDispatchCheck, provision, storeGrant } from './pg-fixture.ts';
 import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
 import { address, RecordingTelegram, replaySession } from '../fixtures/telegram-review.ts';
 
@@ -316,7 +317,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   skip: optedIn ? false : 'Set V2_PG_IT=1 or run npm run test:it on the DEV Docker host',
   timeout: 420_000,
 }, async t => {
-  const container = await startPostgres();
+  const container = await startPostgres(undefined, true);
   const active = new Map<ConnectionPool, { label: string; max: number }>();
   async function close(pool: ConnectionPool) {
     await pool.end();
@@ -339,8 +340,25 @@ void test('PostgreSQL + pgvector persistence and restore', {
   const journal = new FileDenialJournal(ledgerDir, join(witnessDir, 'head.json'), randomBytes(32));
   await journal.initialize();
 
+  await t.test('D2b-2 ingress mTLS Unix socket and IPv4 OpenAPI', { timeout: 30_000 }, ingressOpenApiCases);
+  const containerUri = new URL(container.getConnectionUri());
+  if (containerUri.hostname === 'localhost') containerUri.hostname = '127.0.0.1';
+  const pg17Gate = postgresPool(containerUri.href, 1);
+  try {
+    await withConnection(pg17Gate, async sql => {
+      const version = Number((await sql.query('SHOW server_version_num')).rows[0]?.server_version_num);
+      const capacity = Number((await sql.query('SHOW max_prepared_transactions')).rows[0]?.max_prepared_transactions);
+      assert.ok(version >= 170000 && version < 180000, 'dispatch fixture requires PostgreSQL 17');
+      assert.equal(capacity, PG_PREPARED_CAPACITY);
+      assert.match(PGVECTOR_IMAGE, /^pgvector\/pgvector:0\.8\.1-pg17@sha256:[0-9a-f]{64}$/);
+      t.diagnostic(`2PC fixture image=${PGVECTOR_IMAGE} postgres=${version} capacity=${capacity}`);
+    });
+  } finally {
+    await pg17Gate.end();
+  }
+
   function databaseUri(db: string, user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer' | 'brain_broker' | 'brain_ingress' | 'brain_inventory_verifier', applicationName?: string) {
-    const url = new URL(container.getConnectionUri());
+    const url = new URL(containerUri);
     url.pathname = '/' + db;
     if (user) {
       url.username = 'v2_' + user + '_fixture';
@@ -1044,7 +1062,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
           race.after(() => close(observer));
           return observer;
         },
-        openBrainClaim: () => pool(name, 'brain_ingress', 1, 'd2-claim'),
+        openBrainClaim(scope) {
+          const claim = pool(name, 'brain_ingress', 1, 'd2-claim');
+          scope.after(() => close(claim));
+          return claim;
+        },
         broker: fixtureBroker(d1.app, d1Journal), journal: d1Journal,
         owner: await bound(contexts.gogo), companyOwner: await bound(contexts.company),
         wrongActor: await bound(contexts.admission), foreignActor: await bound(contexts.b),

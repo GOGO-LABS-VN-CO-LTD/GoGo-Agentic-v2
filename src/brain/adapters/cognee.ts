@@ -1,3 +1,4 @@
+import type { CogneeIngressTransport } from '../ingress.ts';
 import type { BrainRoutes } from '../activity.ts';
 import { z } from 'zod';
 import { canonicalDigest, sha256 } from '../../contracts/digests.ts';
@@ -192,13 +193,7 @@ type JsonBody = { value: unknown; body: Buffer };
 type VerifySearch = ReturnType<typeof createActivityBrainCalls>['verifySearchAuthorization'];
 type Search = BrainAdapter['search'];
 
-export type CogneeIngressTransport = Readonly<{
-  openApi(endpoint: URL, signal: AbortSignal): Promise<Response>;
-  search(request: {
-    origin: string; method: 'POST'; path: '/api/v1/search'; deadline: number; correlationId: string;
-    invocationDigest: string; body: { datasetIds: [string]; searchType: string; queryText: string; topK: number };
-  }, handle: Uint8Array, bearer: string, signal: AbortSignal): Promise<Response>;
-}>;
+export type { CogneeIngressTransport } from '../ingress.ts';
 
 export async function activateCognee(input: unknown, registered: RegisteredChunk, deadline: number,
   caller: AbortSignal, verifySearchAuthorization: VerifySearch, ingress?: CogneeIngressTransport): Promise<Activation> {

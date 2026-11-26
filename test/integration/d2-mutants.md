@@ -97,3 +97,25 @@ Các mutant PG sau chờ chạy trong CI, mỗi ca giữ positive control:
 | Mở gate ở transaction stage | Fixture commit stage trên PG, làm mất ACK và từ chối checkout tiếp. Đọc lại proof đã stage, gate đóng, 0 ticket. Confirmation với receipt cũ hoặc key sai thất bại. |
 | Gỡ FORCE RLS, mở EXECUTE cho PUBLIC, hoặc cấp UPDATE/DELETE/TRUNCATE cho definer | Catalog oracle, login probes hoặc I-MTX-1 đỏ. |
 | Bỏ UNIQUE/khóa hoặc nhánh trả receipt hiện có | Hai loader độc lập nạp đồng thời hoặc retry trả proof khác, thêm receipt hoặc lỗi. |
+
+## D2b-2 pha 1 · #141
+
+Base PR `beaf5ac`. Shard `integration-postgres` chạy fixed `commit`,
+`prepare-ack-lost` và `caller-abort`, rồi chạy bốn mutant TypeScript: ba mutant
+đầu dùng oracle và barrier `prepare-ack-lost`, mutant cuối dùng oracle `caller-abort`
+(S-142-01: caller huỷ khi sender đã arm sau PREPARE ACK; ROLLBACK PREPARED bị trễ
+200 ms để checkout bị thu kịp đóng trước khi lệnh tới PG). Harness nạp bản sao source trong thư mục tạm. Probe 0037 thay
+DDL trong savepoint rồi rollback.
+
+| `mutant_id` | Biến thể | Assertion FAIL-before bắt buộc |
+| --- | --- | --- |
+| `dispatch-plain-transaction` | Thay PREPARE bằng `SELECT 1` dưới cùng barrier, giữ transaction thường. | `gate and advisory revoke remain blocked by PREPARE after backend death` → `false`, cần `true`. |
+| `dispatch-arm-before-ack` | Arm trước khi nhận ACK. | `PREPARE without ACK arms zero senders` → `1`, cần `0`. |
+| `dispatch-missing-sender-fence` | Bỏ kiểm tra sender đã mất quyền ghi. | `live sender keeps the prepared fence` → `resolved`, cần `held`. |
+| `dispatch-resolve-on-caller-signal` | Checkout dùng signal của caller thay vì signal riêng từ PREPARE trở đi. | `caller abort after PREPARE ACK leaves zero prepared transactions` → `1`, cần `0`. |
+| `ingress-peer-login` | Bỏ so sánh `t.worker_login::text` với `peer_worker_login` trong 0037. | `stale ingress login receives zero claims` → mutant tạo claim với peer A sau rebind W. |
+
+TAP JSON của bốn mutant TypeScript chứa `mutant_id`, `assertion`, `candidate_sha`
+(trong CI), `fixed_sha256`, `mutant_sha256`, giá trị thực tế, giá trị kỳ vọng và
+kết quả red/green. Chỉ emit sau khi fixed pass và mutant fail đúng assertion
+nghiệp vụ. Lỗi parse, build, khởi động hay timeout không được tính.

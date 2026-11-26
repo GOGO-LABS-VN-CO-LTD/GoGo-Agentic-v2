@@ -97,10 +97,11 @@ as `NOLOGIN NOSUPERUSER NOBYPASSRLS` roles without other memberships. Give `v2_o
 the three definer roles for function ownership assignment. Provision one separate verifier login that
 inherits only `v2_brain_inventory_verifier`. Keep the login secret mounted in the verifier process only.
 
-The normal ledger has 34 rows. `recovery/033` keeps the 31/32-row cut through 0033/0034.
+The normal ledger has 35 rows. `recovery/033` keeps the 31/32-row cut through 0033/0034.
 `recovery/035` accepts the pinned 32/33-row cut through 0034/0035. `recovery/036` accepts the pinned
-33/34-row cut through 0035/0036. Each cut asserts the restore fence before commit. For a 32-row
-snapshot targeting 0036, run `recovery/035` and then `recovery/036` with admission closed throughout.
+33/34-row cut through 0035/0036. `recovery/037` accepts the pinned 34/35-row cut through 0036/0037.
+Each cut asserts the restore fence before commit. For a 32-row snapshot targeting 0037, run
+`recovery/035`, `recovery/036`, and `recovery/037` in order with admission closed throughout.
 For a 0033 snapshot run `recovery/033` first, with admission withdrawn. Use `Recovery.restoreLegacy` for
 schemas through 0034. Keep worker, broker and ingress quiesced and discard in-memory tickets, JWTs,
 handles and nonces at restore.
@@ -143,19 +144,57 @@ and the SQL boundary only. Its CA builder and worker client share one UID, so it
 Owner decision 2026-11-25: that proof moves to D4 on the deployed topology — the worker UID is refused when it opens
 the broker key, and the key sits on a broker-only tmpfs owned by the broker UID with mode `0400`.
 
-Open for D2b-2/D4 (P3, Fable review of #136): `commit_brain_jwt_issue` (0035) does not lock the roster row, so a
-rebind between the consume and issue commits is caught only by the unlocked `EXISTS` in `brain_issuance_live`;
-`O_NOFOLLOW` covers only the last path component and checks no UID, so a symlinked secret mount (Kubernetes style)
-reads as unavailable; the 64-connection cap counts sockets before the handshake, so a process in the socket's group
-can hold every slot for 5 s each; the integration fixture configures the proxy on `https.globalAgent` instead of
-`--use-env-proxy`, while production uses `agent: false`; the unbound 0035 consume still exists with EXECUTE revoked
-from the broker — drop it in a later migration.
+D4 owns the remaining broker findings from #136. S-02 covers the roster rebind between consume and
+issue commits. S-03 covers key custody and symlink handling. S-04 covers admission capacity before
+the TLS handshake. S-06 requires a new migration to drop the old consume overload (0035) and the old
+`claim_brain_forward` overload left after 0037, after dependency and privilege checks. The transport
+work in #143 owns S-05, the redirect and runtime environment-proxy oracle.
+
+Open from the #142 security review (P3). Any database login can take the dispatch slot advisory
+locks, because they are ordinary advisory locks; the effect is fail-closed (dispatch refuses before
+claim), like the 0035 bigint fence keys, and D4 qualifies it with the deployed login set. Refusing to
+arm currently holds because no production path wires the prepared dispatch or a sender; D2b-3 or #143
+adds an explicit code-level guard before any factory can arm.
 
 **0036 · Broker peer binding.** Stop accepting requests and drain the old broker before migrating.
 Migration 0036 revokes broker access to the previous consume function in the same transaction that
 grants access to `consume_brain_read_ticket_v2`. Start the updated broker before reopening requests.
 It passes the pinned mTLS worker login and workload to PostgreSQL. Consumption requires an exact login
 match and locks the matching roster row through commit. Broker login I/O starts after the consume COMMIT ACK.
+
+**0037 · Ingress peer binding.** Drain old ingress before the upgrade. Migration 0037 grants
+`v2_brain_ingress` access to `claim_brain_forward_v2` and revokes its access to the previous
+claim in the same transaction. The new function compares the ticket login with the pinned mTLS login
+and holds a matching roster row share lock through claim commit. The 0035 and 0036 bytes stay pinned.
+Owner and CODEOWNER sign the exact 0037 bytes, upgrade, and privilege evidence.
+
+**D2b-2 · Prepared dispatch (CI only).** The Testcontainers PostgreSQL 17 suite starts with
+`max_prepared_transactions=8` and verifies the version, capacity, and pinned image reference.
+Claim commits on its own pool before dispatch takes the recovery gate share lock and three
+transaction advisory locks. Dispatch resets the role to its provisioned login before PREPARE.
+The same ingress login resolves from the same database outside a transaction. A full one-shot handoff
+disarms writes and commits the prepared transaction before waiting for the response. An ambiguous
+PREPARE ACK leaves the durable journal entry for recovery and retires the connection, with zero arms.
+A caller abort after a certain PREPARE ACK closes the sender first and resolves on the checkout that
+owns the prepared transaction; that checkout ignores the caller signal from PREPARE onward.
+The production listener denies search by default while the sender and guard are pending.
+
+Configure the same `maxInFlight` on every ingress replica of the application database. Keep it below
+`max_prepared_transactions` and leave headroom for other users of 2PC. Dispatch reserves one
+database-wide transaction advisory slot before it can claim a handle. PREPARE transfers the lock to
+the GID, so ambiguity or backend loss keeps the slot while the prepared transaction exists.
+PostgreSQL releases the slot when that XID ends. Rechecking an absent GID has no effect on later
+reservations. Keep a connection available for recovery when dispatch and claim are busy.
+The supervisor provisions a private durable journal directory and records the GID, database, owner,
+XID, VM incarnation, sender ID, and cgroup before PREPARE.
+Reconcile a prepared GID against the exact journal and PostgreSQL catalog with the original login.
+After irreversible sender fencing, roll back the orphan and re-check the catalog if resolution ACK
+is lost. A live or unverifiable sender, unmatched catalog entry, or foreign GID keeps its locks.
+Escalate held GIDs to the Owner with metadata only. Recovery never reconstructs or replays a search.
+
+DEV requires separate Owner approval for enabling 2PC on the application PG, capacity and restart
+planning, stale-GID monitoring, same-login credential custody, and the verified supervisor fence.
+Keep service admission closed until the serving requirements below are satisfied.
 
 For audit readback with authorized access to the three tables, look up the policy decision by ID. A NULL
 `ticket_id` records the absence of issuance for that decision.

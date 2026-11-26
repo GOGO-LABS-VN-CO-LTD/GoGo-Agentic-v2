@@ -33,10 +33,10 @@ void test('G3 migrations follow the launcher and Goal recovery migrations', asyn
 });
 
 void test('V2-014 preserves the S2 recovery cut when registering S3', async () => {
-  assert.deepEqual(migrations.slice(-10), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
+  assert.deepEqual(migrations.slice(migrations.indexOf('0026_policy.sql')), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
     '0030_notice_openrouter.sql', '0031_brain_turn_records.sql', '0032_brain_snapshots.sql',
     '0033_brain_provider_bindings.sql', '0034_brain_registry_recovery.sql', '0035_brain_credential_issuance.sql',
-    '0036_brain_consume_peer_binding.sql']);
+    '0036_brain_consume_peer_binding.sql', '0037_brain_claim_peer_binding.sql']);
   assert.deepEqual(recovery014Migrations, [...migrations.slice(0, migrations.indexOf('0026_policy.sql') + 1), '0027_policy_recovery.sql']);
   const recovery = await readFile(new URL('../../migrations/0027_policy_recovery.sql', import.meta.url), 'utf8');
   assert.equal(recovery.trim().split(';').filter(Boolean).length, 1);
@@ -545,7 +545,7 @@ void test('D2 recovery cuts check the pinned package and ledger before fencing r
   const ledger = await Promise.all(migrations.map(async (name, index) => ({
     ordinal: index + 1, name, digest: sha256(await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8')),
   })));
-  for (const [cut, length] of [['035', 33], ['036', 34]] as const) {
+  for (const [cut, length] of [['035', 33], ['036', 34], ['037', 35]] as const) {
     const approved = ledger.slice(0, length);
     const mismatch = new RegExp(`recovery_${cut}_manifest_mismatch`);
     const badPrefix = new RegExp(`recovery_${cut}_unapproved_prefix`);
@@ -570,7 +570,7 @@ void test('D2 recovery cuts check the pinned package and ledger before fencing r
             assert.deepEqual(params, [last.ordinal, last.name, last.digest]);
             writes.push('ledger');
           }
-          if (statement.startsWith('-- G4 PR-D/D2.') || statement.startsWith('-- G4 PR-D/D2b-1.')) writes.push('migration');
+          if (statement.startsWith('-- G4 PR-D/D2.') || statement.startsWith('-- G4 PR-D/D2b-1.') || statement.startsWith('-- G4 PR-D/D2b-2.')) writes.push('migration');
           if (statement === 'COMMIT') writes.push('COMMIT');
           return Promise.resolve({ rows: [], rowCount: null });
         },

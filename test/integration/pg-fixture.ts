@@ -21,14 +21,20 @@ export const PGVECTOR_IMAGE = 'pgvector/pgvector:0.8.1-pg17@sha256:3e8b3adfd27b5
 // Testcontainers takes memory in GiB.
 export const CONTAINER_QUOTA = { cpu: 1, memory: 1 } as const;
 
+export const PG_PREPARED_CAPACITY = 8;
+
 export interface PgContainer {
+  withCommand?(command: string[]): PgContainer;
   withDatabase(name: string): PgContainer;
   withResourcesQuota(quota: { cpu: number; memory: number }): PgContainer;
   start(): Promise<{ getConnectionUri(): string; stop(): Promise<unknown> }>;
 }
 
-export function startPostgres(builder: PgContainer = postgresBuilder()) {
-  return builder.withDatabase('test').withResourcesQuota(CONTAINER_QUOTA).start();
+export function startPostgres(builder: PgContainer = postgresBuilder(), prepared = false) {
+  const container = builder.withDatabase('test').withResourcesQuota(CONTAINER_QUOTA);
+  if (!prepared) return container.start();
+  if (!container.withCommand) throw new Error('PostgreSQL fixture cannot configure 2PC');
+  return container.withCommand(['postgres', '-c', 'max_prepared_transactions=' + PG_PREPARED_CAPACITY]).start();
 }
 
 function driver(value: unknown): value is { PostgreSqlContainer: new (image: string) => PgContainer } {

@@ -16,75 +16,83 @@ type Handoff<T> = {
   close(): void;
 };
 
+// Two-int advisory keys have a separate key space from the bigint dispatch fence keys.
+const dispatchSlotNamespace = 0x44326232; // D2b2
+
+async function reserveSlot(sql: Sql, capacity: number, signal: AbortSignal): Promise<void> {
+  // All ingress replicas on this database share the same slots. PREPARE transfers
+  // the transaction lock to the GID. PostgreSQL releases it once when the XID ends,
+  // including resolution on another backend or rollback when PREPARE never took effect.
+  for (let slot = 1; slot <= capacity; slot++) {
+    signal.throwIfAborted();
+    const { rows } = await sql.query('SELECT pg_try_advisory_xact_lock($1::int, $2::int) AS reserved',
+      [dispatchSlotNamespace, slot]);
+    if (rows[0]?.reserved === true) return;
+  }
+  throw new BrainIssuanceFailure('unavailable');
+}
+
 export function createPreparedDispatch(config: {
   pool: ConnectionPool; scope: DispatchScope; journal: DispatchJournal; maxInFlight: number;
   allocateSender(signal: AbortSignal): Promise<DispatchSender>;
 }) {
   const scope = DispatchScope.parse(config.scope);
   const { maxInFlight } = config;
-  if (!Number.isSafeInteger(maxInFlight) || maxInFlight < 1) throw new Error('dispatch_invalid_capacity');
-  let reserved = 0;
+  if (!Number.isInteger(maxInFlight) || maxInFlight < 1 || maxInFlight > 2_147_483_647) {
+    throw new Error('dispatch_invalid_capacity');
+  }
 
   async function run<T>(stage: (sql: Sql, xid: string, sender: DispatchSender,
     signal: AbortSignal) => Promise<Handoff<T>>, signal: AbortSignal): Promise<T> {
-    signal.throwIfAborted();
-    if (reserved >= maxInFlight) throw new BrainIssuanceFailure('unavailable');
-    reserved++;
-    let needsRecovery = false;
-    try {
-      const sender = Object.freeze(DispatchSender.parse(await untilAborted(config.allocateSender(signal), signal)));
-      const gid = dispatchGid(scope, sender.senderId);
-      return await withConnection(config.pool, async sql => {
-        const lost = new AbortController();
-        void sql.failure?.catch(() => lost.abort());
-        const call = AbortSignal.any([signal, lost.signal]);
-        await sql.query('BEGIN ISOLATION LEVEL READ COMMITTED');
-        let ordinaryTransaction = true;
-        try {
-          const { rows: [session] } = await sql.query(`SELECT pg_current_xact_id()::text AS xid,
-            current_database()::text AS db, session_user::text AS login, current_user::text AS role`);
-          if (session?.db !== scope.database || session.login !== scope.owner || session.role !== scope.owner
-            || typeof session.xid !== 'string') throw new BrainIssuanceFailure('unavailable');
+    return withConnection(config.pool, async sql => {
+      const lost = new AbortController();
+      void sql.failure?.catch(() => lost.abort());
+      const call = AbortSignal.any([signal, lost.signal]);
+      await sql.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+      let ordinaryTransaction = true;
+      try {
+        const { rows: [session] } = await sql.query(`SELECT pg_current_xact_id()::text AS xid,
+          current_database()::text AS db, session_user::text AS login, current_user::text AS role,
+          current_setting('max_prepared_transactions')::int AS capacity`);
+        if (session?.db !== scope.database || session.login !== scope.owner || session.role !== scope.owner
+          || typeof session.xid !== 'string' || typeof session.capacity !== 'number'
+          || maxInFlight >= session.capacity) throw new BrainIssuanceFailure('unavailable');
 
-          await sql.query('SET LOCAL ROLE v2_brain_ingress');
+        await reserveSlot(sql, maxInFlight, call);
+        const sender = Object.freeze(DispatchSender.parse(await untilAborted(config.allocateSender(call), call)));
+        const gid = dispatchGid(scope, sender.senderId);
+        await sql.query('SET LOCAL ROLE v2_brain_ingress');
+        call.throwIfAborted();
+        const handoff = await stage(sql, session.xid, sender, call);
+        await sql.query('RESET ROLE');
+        call.throwIfAborted();
+        await config.journal.record({ ...scope, ...sender, gid, xid: session.xid });
+        call.throwIfAborted();
+        // Even an error can mean PG persisted the transaction before the ACK was lost.
+        ordinaryTransaction = false;
+        const ack = await sql.query(preparedStatement('PREPARE TRANSACTION', gid));
+        // pg exposes the first word of the command tag. PG can instead return ROLLBACK.
+        if (ack.command !== 'PREPARE') throw new BrainIssuanceFailure('unavailable');
+        let result: T;
+        try {
           call.throwIfAborted();
-          const handoff = await stage(sql, session.xid, sender, call);
-          await sql.query('RESET ROLE');
-          call.throwIfAborted();
-          await config.journal.record({ ...scope, ...sender, gid, xid: session.xid });
-          call.throwIfAborted();
-          // Even an error can mean PG persisted the transaction before the ACK was lost.
-          ordinaryTransaction = false;
-          needsRecovery = true;
-          const ack = await sql.query(preparedStatement('PREPARE TRANSACTION', gid));
-          // pg exposes the first word of the command tag. PG can instead return ROLLBACK.
-          if (ack.command !== 'PREPARE') throw new BrainIssuanceFailure('unavailable');
-          let result: T;
-          try {
-            call.throwIfAborted();
-            result = await untilAborted(handoff.arm(call), call);
-          } catch (error) {
-            handoff.close();
-            await sql.query(preparedStatement('ROLLBACK PREPARED', gid));
-            needsRecovery = false;
-            throw error;
-          }
-          try {
-            await sql.query(preparedStatement('COMMIT PREPARED', gid));
-          } catch {
-            throw new UnknownDispatchOutcome();
-          }
-          needsRecovery = false;
-          return result;
+          result = await untilAborted(handoff.arm(call), call);
         } catch (error) {
-          if (ordinaryTransaction && !call.aborted) await sql.query('ROLLBACK').catch(() => undefined);
+          handoff.close();
+          await sql.query(preparedStatement('ROLLBACK PREPARED', gid));
           throw error;
         }
-      }, signal);
-    } finally {
-      // Ambiguous entries keep their share of this supervisor's quota until the instance is fenced.
-      if (!needsRecovery) reserved--;
-    }
+        try {
+          await sql.query(preparedStatement('COMMIT PREPARED', gid));
+        } catch {
+          throw new UnknownDispatchOutcome();
+        }
+        return result;
+      } catch (error) {
+        if (ordinaryTransaction && !call.aborted) await sql.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      }
+    }, signal);
   }
   return { run, pool: config.pool };
 }

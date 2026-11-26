@@ -100,14 +100,19 @@ Các mutant PG sau chờ chạy trong CI, mỗi ca giữ positive control:
 
 ## D2b-2 pha 1 · #141
 
-Base `beaf5ac`. Dùng cùng oracle và barrier của bản fixed khi chạy các biến thể sau.
+Base PR `beaf5ac`. Shard `integration-postgres` chạy fixed `commit` và
+`prepare-ack-lost`, rồi chạy ba mutant TypeScript với cùng oracle và barrier
+`prepare-ack-lost`. Harness nạp bản sao source trong thư mục tạm. Probe 0037 thay
+DDL trong savepoint rồi rollback.
 
-| Mutant | FAIL-before mong đợi |
-| --- | --- |
-| Trong ca `prepare-ack-lost`, thay riêng lần gọi PG PREPARE phía dưới adapter giữ ACK bằng `SELECT 1`. Giữ transaction thường và nguyên barrier. | Backend A chết, B đang revoke đi tiếp. Oracle `D2b-2 PG17 prepared fence survives backend kill` đỏ ở lần poll lock sau khi xác nhận A đã chết. |
-| Arm trước PREPARE ACK | Harness giữ ACK sau khi PostgreSQL đã prepare. Bộ đếm arm của ca `prepare-ack-lost` thành 1, assertion đòi 0. |
-| Bỏ fence khi sender còn sống | Recovery rollback khi fake supervisor trả false. Assertion `live sender keeps the prepared fence` đòi `held`, và PG lock biến mất sớm. |
-| Bỏ riêng so sánh `t.worker_login::text` với `peer_worker_login` trong 0037 | `ingress-peer-login` ghi claim từ cert A với JWT/handle B sau rebind W. Cùng mutant DDL chạy trong savepoint rồi rollback. Oracle đòi 0 claim và RPC fixed đòi 0 search. |
+| `mutant_id` | Biến thể | Assertion FAIL-before bắt buộc |
+| --- | --- | --- |
+| `dispatch-plain-transaction` | Thay PREPARE bằng `SELECT 1` dưới cùng barrier, giữ transaction thường. | `gate and advisory revoke remain blocked by PREPARE after backend death` → `false`, cần `true`. |
+| `dispatch-arm-before-ack` | Arm trước khi nhận ACK. | `PREPARE without ACK arms zero senders` → `1`, cần `0`. |
+| `dispatch-missing-sender-fence` | Bỏ kiểm tra sender đã mất quyền ghi. | `live sender keeps the prepared fence` → `resolved`, cần `held`. |
+| `ingress-peer-login` | Bỏ so sánh `t.worker_login::text` với `peer_worker_login` trong 0037. | `stale ingress login receives zero claims` → mutant tạo claim với peer A sau rebind W. |
 
-Chạy bằng shard `integration-postgres` trên PG17 đã pin. Lưu candidate SHA, mutant diff hoặc digest
-và assertion đỏ cùng run/job. Kết quả parse/build/khởi động lỗi không tính FAIL-before.
+TAP JSON của ba mutant TypeScript chứa `mutant_id`, `assertion`, `candidate_sha`
+(trong CI), `fixed_sha256`, `mutant_sha256`, giá trị thực tế, giá trị kỳ vọng và
+kết quả red/green. Chỉ emit sau khi fixed pass và mutant fail đúng assertion
+nghiệp vụ. Lỗi parse, build, khởi động hay timeout không được tính.

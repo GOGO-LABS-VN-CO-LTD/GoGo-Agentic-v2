@@ -30,7 +30,14 @@ export type CogneeIngressTransport = Readonly<{
   }, handle: Uint8Array, bearer: string, signal: AbortSignal): Promise<Response>;
 }>;
 
-export type DispatchClockSample = Readonly<{ beforeMs: number; afterMs: number; remainingMicros: number }>;
+export type DispatchClock = Readonly<{
+  domain: 'CLOCK_MONOTONIC' | 'CLOCK_BOOTTIME';
+  // Milliseconds in the same kernel clock domain and boot as the guard, with no process-local offset.
+  nowMs(): number;
+}>;
+export type DispatchClockSample = Readonly<{
+  domain: DispatchClock['domain']; beforeMs: number; afterMs: number; remainingMicros: number;
+}>;
 
 export type PreparedBrainForward = {
   // Resolve only after the request is handed to a ready transport. The transport must abort any queued write
@@ -46,12 +53,14 @@ export function createBrainIngress(config: {
   dispatch: PreparedDispatch; claimPool: ConnectionPool; denials: DenialAuthority; inventoryDigest: string;
   endpoints: readonly Readonly<{ providerInstance: string; endpointId: string; origin: string }>[];
   prepare(origin: string, path: string, signal: AbortSignal, sender: DispatchSender): Promise<PreparedBrainForward>;
+  dispatchClock: DispatchClock;
   now?: () => number;
 }) {
   if (config.dispatch.pool === config.claimPool) throw new Error('brain_ingress_requires_distinct_pools');
   const inventory = digest.parse(config.inventoryDigest);
   const endpointPins = config.endpoints.map(pin => ({ ...pin }));
   const now = config.now ?? Date.now;
+  const dispatchClock = config.dispatchClock;
   return async (peer: BrainWorkerBinding, input: unknown, handle: Uint8Array, bearer: string, signal: AbortSignal) => {
     const stopped = new AbortController();
     let prepared: PreparedBrainForward | undefined;
@@ -113,20 +122,25 @@ export function createBrainIngress(config: {
         const transport = prepared;
         const head = issuanceHead(JournalHeadSchema.parse(await transactionIO(() => config.denials.head())), inventory);
         call.throwIfAborted();
-        const beforeMs = performance.now();
+        const beforeMs = dispatchClock.nowMs();
         const { rows } = await sql.query(`WITH locked AS MATERIALIZED (
           SELECT v2.lock_brain_forward($1,$2,jsonb_populate_record(NULL::v2.brain_forward_request,$3)) AS expires_at
         ) SELECT expires_at, floor(extract(epoch FROM expires_at - clock_timestamp()) * 1000000)::text AS remaining_us
           FROM locked`, [claim.claim_id, sha256(rawNonce), { ...binding, head }]);
-        const afterMs = performance.now();
+        const afterMs = dispatchClock.nowMs();
         rawNonce.fill(0);
         if (rows[0]?.expires_at === null) throw new BrainIssuanceFailure('denied');
         const expiresAt = Math.min(z.date().parse(rows[0]?.expires_at).getTime(), request.deadline);
         const remainingMicros = Number(z.string().regex(/^-?[0-9]+$/).parse(rows[0]?.remaining_us));
         if (!Number.isSafeInteger(remainingMicros)) throw new BrainIssuanceFailure('unavailable');
-        const clock = { beforeMs, afterMs, remainingMicros };
+        if (!Number.isFinite(beforeMs) || !Number.isFinite(afterMs) || beforeMs < 0 || afterMs < beforeMs) {
+          throw new BrainIssuanceFailure('unavailable');
+        }
+        const clock = { domain: dispatchClock.domain, beforeMs, afterMs, remainingMicros };
         return { close, arm: async (armSignal: AbortSignal) => {
-          const remaining = Math.floor(Math.min(expiresAt - now(), beforeMs + remainingMicros / 1_000 - performance.now()));
+          const armMs = dispatchClock.nowMs();
+          if (!Number.isFinite(armMs) || armMs < afterMs) throw new BrainIssuanceFailure('unavailable');
+          const remaining = Math.floor(Math.min(expiresAt - now(), beforeMs + remainingMicros / 1_000 - armMs));
           if (remaining <= 0) throw new BrainIssuanceFailure('timeout');
           const handoffSignal = AbortSignal.any([armSignal, AbortSignal.timeout(Math.min(remaining, 120_000))]);
           handoffSignal.throwIfAborted();

@@ -170,11 +170,14 @@ disarms writes and commits the prepared transaction before waiting for the respo
 PREPARE ACK leaves the durable journal entry for recovery and retires the connection, with zero arms.
 The production listener denies search by default while the sender and guard are pending.
 
-Reserve part of the database-wide prepared capacity per ingress instance and leave headroom for other
-users of 2PC. Keep a connection available for recovery even when dispatch and claim are busy. An
-unresolved dispatch retains its slot for that ingress instance. The supervisor provisions a private
-durable journal directory and records the GID, database, owner, XID, VM incarnation, sender ID,
-and cgroup before PREPARE. Treat journal files as metadata and retain the GID reservation.
+Configure the same `maxInFlight` on every ingress replica of the application database. Keep it below
+`max_prepared_transactions` and leave headroom for other users of 2PC. Dispatch reserves one
+database-wide transaction advisory slot before it can claim a handle. PREPARE transfers the lock to
+the GID, so ambiguity or backend loss keeps the slot while the prepared transaction exists.
+PostgreSQL releases the slot when that XID ends. Rechecking an absent GID has no effect on later
+reservations. Keep a connection available for recovery when dispatch and claim are busy.
+The supervisor provisions a private durable journal directory and records the GID, database, owner,
+XID, VM incarnation, sender ID, and cgroup before PREPARE.
 Reconcile a prepared GID against the exact journal and PostgreSQL catalog with the original login.
 After irreversible sender fencing, roll back the orphan and re-check the catalog if resolution ACK
 is lost. A live or unverifiable sender, unmatched catalog entry, or foreign GID keeps its locks.

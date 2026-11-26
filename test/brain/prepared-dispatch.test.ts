@@ -26,8 +26,9 @@ void test('PREPARE ACK gates arm and an ambiguous ACK takes the connection out o
     const events: string[] = [];
     const dispatch = createPreparedDispatch({
       pool: pool(statement => {
+        if (statement.includes('pg_try_advisory_xact_lock')) return Promise.resolve(result([{ reserved: true }]));
         if (statement.startsWith('SELECT')) return Promise.resolve(result([{
-          xid: metadata.xid, db: scope.database, login: scope.owner, role: scope.owner,
+          xid: metadata.xid, db: scope.database, login: scope.owner, role: scope.owner, capacity: 8,
         }]));
         events.push(statement.split("'")[0]!.trim());
         if (statement.startsWith('PREPARE TRANSACTION') && ack === 'lost') return Promise.reject(new Error('ack_lost'));
@@ -51,10 +52,103 @@ void test('PREPARE ACK gates arm and an ambiguous ACK takes the connection out o
     } else {
       await assert.rejects(send());
       assert.deepEqual(events, [...prefix, 'destroy']);
-      await assert.rejects(send(), { message: 'brain_read_unavailable' });
-      assert.deepEqual(events, [...prefix, 'destroy'], 'unresolved capacity is held before claim');
     }
   });
+});
+
+void test('D2b-2 managers use the same PostgreSQL slot before staging a claim', async t => {
+  let reserved = false;
+  const checkouts = () => pool(statement => {
+    if (statement.includes('pg_current_xact_id')) return Promise.resolve(result([{
+      xid: metadata.xid, db: scope.database, login: scope.owner, role: scope.owner, capacity: 8,
+    }]));
+    if (statement.includes('pg_try_advisory_xact_lock')) {
+      if (reserved) return Promise.resolve(result([{ reserved: false }]));
+      reserved = true;
+      return Promise.resolve(result([{ reserved: true }]));
+    }
+    return Promise.resolve(result([], statement.startsWith('PREPARE TRANSACTION') ? 'PREPARE' : 'OK'));
+  });
+  const make = () => createPreparedDispatch({ pool: checkouts(), scope, maxInFlight: 1,
+    allocateSender: () => Promise.resolve(sender),
+    journal: { record: () => Promise.resolve(), read: () => Promise.resolve(undefined) },
+  });
+  let started!: () => void;
+  let resume!: () => void;
+  const claimed = new Promise<void>(resolve => { started = resolve; });
+  const paused = new Promise<void>(resolve => { resume = resolve; });
+  const active = make().run(async () => {
+    started();
+    await paused;
+    return { close() {}, arm: () => Promise.resolve() };
+  }, t.signal);
+  await claimed;
+  let excessClaims = 0;
+  try {
+    const excess = await make().run(() => {
+      excessClaims++;
+      return Promise.resolve({ close() {}, arm: () => Promise.resolve() });
+    }, t.signal).catch((error: unknown) => error);
+    assert.equal(excessClaims, 0);
+    assert.match(String(excess), /brain_read_unavailable/);
+  } finally {
+    resume();
+    await active;
+  }
+});
+
+void test('D2b-2 recovery makes an ambiguous GID slot reusable', async t => {
+  let prepared = false;
+  let held = false;
+  let loseAck = true;
+  let rollbacks = 0;
+  const pg = pool(statement => {
+    if (statement.includes('pg_current_xact_id')) return Promise.resolve(result([{
+      xid: metadata.xid, db: scope.database, login: scope.owner, role: scope.owner, capacity: 8,
+    }]));
+    if (statement.includes('pg_try_advisory_xact_lock')) {
+      const reserved = !held;
+      held = true;
+      return Promise.resolve(result([{ reserved }]));
+    }
+    if (statement.includes('pg_prepared_xacts')) return Promise.resolve(result([{
+      db: scope.database, login: scope.owner, role: scope.owner, prepared_db: scope.database,
+      prepared_owner: scope.owner, prepared_xid: prepared ? '20' : null, xid_status: prepared ? 'in progress' : 'aborted',
+    }]));
+    if (statement.startsWith('PREPARE TRANSACTION')) {
+      prepared = true;
+      if (loseAck) {
+        loseAck = false;
+        return Promise.reject(new Error('ack_lost'));
+      }
+      return Promise.resolve(result([], 'PREPARE'));
+    }
+    if (statement.startsWith('ROLLBACK PREPARED')) rollbacks++;
+    if (/^(?:COMMIT|ROLLBACK) PREPARED /.test(statement)) {
+      held = false;
+      prepared = false;
+    }
+    return Promise.resolve(result());
+  });
+  const journal = { record: () => Promise.resolve(), read: () => Promise.resolve(metadata) };
+  const dispatch = createPreparedDispatch({
+    pool: pg, scope, journal, maxInFlight: 1,
+    allocateSender: () => Promise.resolve(loseAck ? sender : { ...sender, senderId: randomUUID() }),
+  });
+  const recover = createDispatchRecovery({ pool: pg, scope, journal, fence: {
+    confirmSenderDead: () => Promise.resolve(true),
+  } });
+  await assert.rejects(dispatch.run(() => Promise.resolve({
+    close() {}, arm: () => assert.fail('uncertain PREPARE cannot arm'),
+  }), t.signal), /ack_lost/);
+  await assert.rejects(dispatch.run(() => assert.fail('unresolved GID holds the slot'), t.signal),
+    { message: 'brain_read_unavailable' });
+  assert.equal(await recover(gid, t.signal), 'resolved');
+  assert.equal(await recover(gid, t.signal), 'absent');
+  assert.equal(rollbacks, 1);
+  assert.equal(await dispatch.run(() => Promise.resolve({ close() {}, arm: () => Promise.resolve('accepted') }),
+    t.signal).catch((error: unknown) => error instanceof Error ? error.message : error), 'accepted',
+  'next dispatch can use the reconciled slot');
 });
 
 void test('recovery matches journal, instance, owner, database and XID only after a sender fence', async t => {

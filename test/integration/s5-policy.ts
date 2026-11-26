@@ -750,15 +750,14 @@ const receiptOf = (operation: string, outcome: 'allow' | 'deny', code: string, s
   commandId: string | null = null, attemptId: string | null = null): Receipt => ({ operation, outcome, code, scope_id: scopeKey(scope),
   principal_id: principal, command_id: commandId, attempt_id: attemptId });
 
-// G4S5-F-07: every receipt the call wrote, in any scope and under any decision ID, compared as a whole, in the order the
-// receipts were recorded (I-GATE-1 pins the ordered set per entry path).
+// G4S5-F-07: compare every committed receipt the call wrote, in insertion order, across all scopes and decision IDs.
+// The S5 fixture sequence tracks the serial entry path even when the database clock ties or moves backwards.
 async function withReceipts<T>(f: Fixture, work: () => Promise<T>) {
   const all = () => withConnection(f.db.admin, async sql => (await sql.query(`SELECT decision_id,operation,outcome,code,scope_id,
-    principal_id,command_id,attempt_id FROM v2.policy_decisions ORDER BY recorded_at, decision_id`)).rows as (Receipt & { decision_id: string })[]);
+    principal_id,command_id,attempt_id FROM v2.policy_decisions ORDER BY s5_receipt_order`)).rows as (Receipt & { decision_id: string })[]);
   const before = new Set((await all()).map(row => row.decision_id));
   const result = await work().then(value => ({ value, error: undefined }), (error: unknown) => ({ value: undefined, error }));
-  const rows = (await all()).filter(row => !before.has(row.decision_id))
-    .map(({ decision_id: decisionId, ...row }) => decisionId ? row : row);
+  const rows = (await all()).flatMap(({ decision_id: decisionId, ...row }) => before.has(decisionId) ? [] : [row]);
   return { ...result, rows };
 }
 
@@ -1109,6 +1108,7 @@ const deniedRows: Receipt[][] = [];
 // An allowed call: exactly the expected ordered receipts, and every committed command is linked to its allow receipt.
 async function allowed<T>(f: Fixture, work: () => Promise<T>, expected: Receipt[] | ((value: T) => Promise<Receipt[]> | Receipt[])) {
   const result = await withReceipts(f, work);
+  if (result.error instanceof PolicyDenied) throw result.error;
   assert.equal(result.error, undefined, String(result.error));
   const rows = typeof expected === 'function' ? await expected(result.value as T) : expected;
   assert.deepEqual(result.rows, rows);
@@ -2150,7 +2150,13 @@ export async function registryGate(f: Fixture, signal: AbortSignal) {
           assert.fail(`no ${operation} deny receipt: ${JSON.stringify(deniedRows)}`);
         }
       } catch (error) {
-        failures.push(`${operation}.${label}: ${error instanceof Error ? error.message.split('\n').slice(0, 12).join(' | ') : String(error)}`);
+        let detail = error instanceof Error ? error.message.split('\n').slice(0, 12).join(' | ') : String(error);
+        if (error instanceof PolicyDenied) {
+          const [row] = await decisions(f.db.admin, 'decision_id=$1', [error.decisionId]);
+          detail += row ? ` (${String(row.operation)}: ${String(row.code)}, decision_id=${error.decisionId})`
+            : ` (no receipt for decision_id=${error.decisionId})`;
+        }
+        failures.push(`${operation}.${label}: ${detail}`);
       }
     }
   }
@@ -2163,6 +2169,9 @@ export async function s5PolicyCases(t: TestContext, db: S5Database) {
     await t.test('I-MTX-1 synthetic-principal RLS matrix under v2_app', async child => {
       assert.deepEqual(await matrixCase(f, child), []);
     });
+    // Instrument only the disposable S5 database, after the production-schema matrix ran.
+    await withConnection(db.admin, sql => sql.query(
+      'ALTER TABLE v2.policy_decisions ADD COLUMN s5_receipt_order bigint GENERATED ALWAYS AS IDENTITY'));
     t.diagnostic('S5 next=I-SW-1');
     await t.test('I-SW-1 one connection carries no tenant setting, order proof or row across a commit', () => switchCase(f));
     t.diagnostic('S5 next=I-B-1');

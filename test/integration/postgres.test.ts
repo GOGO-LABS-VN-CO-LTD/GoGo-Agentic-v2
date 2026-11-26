@@ -1062,7 +1062,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
           race.after(() => close(observer));
           return observer;
         },
-        openBrainClaim: () => pool(name, 'brain_ingress', 1, 'd2-claim'),
+        openBrainClaim(scope) {
+          const claim = pool(name, 'brain_ingress', 1, 'd2-claim');
+          scope.after(() => close(claim));
+          return claim;
+        },
         broker: fixtureBroker(d1.app, d1Journal), journal: d1Journal,
         owner: await bound(contexts.gogo), companyOwner: await bound(contexts.company),
         wrongActor: await bound(contexts.admission), foreignActor: await bound(contexts.b),

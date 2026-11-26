@@ -47,7 +47,7 @@ export type BrainProviderRegistryDb = {
   brainBrokerUri: string;
   brainIngress: ConnectionPool;
   openLockObserver(test: TestContext): ConnectionPool;
-  openBrainClaim(): ConnectionPool;
+  openBrainClaim(scope: TestContext): ConnectionPool;
   inventoryVerifier: ConnectionPool;
   route: ConnectionPool;
   credential: ConnectionPool;
@@ -1749,7 +1749,6 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       correlationId: phase.binding.correlation_id, invocationDigest: phase.hash,
       body: { datasetIds: [route3.datasetId] as [string], searchType: 'CHUNKS', queryText: 'synthetic query', topK: 1 },
     });
-    const brainClaim = db.openBrainClaim();
     const peerA = { workerLogin: 'v2_app_fixture', workloadId: 'd2-worker-workload' };
     const directory = await mkdtemp('/tmp/v2-dispatch-');
     suite.after(() => rm(directory, { recursive: true, force: true }));
@@ -1772,8 +1771,6 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       const workerUri = new URL(db.brainBrokerUri);
       workerUri.username = 'v2_d2b_other_fixture';
       workerUri.password = password;
-      const workerB = postgresPool(workerUri.toString(), 1);
-      ipc.after(() => workerB.end());
       await inspect("INSERT INTO v2.brain_read_worker_logins VALUES ('v2_d2b_other_fixture',$1,'other-workload')", [environmentId]);
       const roster = (await inspect(`SELECT environment_id AS environment, login_name AS "workerLogin", workload_id AS "workloadId"
         FROM v2.brain_read_worker_logins ORDER BY login_name`)).rows.map(row => ({
@@ -1794,7 +1791,14 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
             assert.equal((await sql.query(`UPDATE v2.brain_read_worker_logins SET workload_id='d2-worker-workload'
               WHERE login_name='v2_d2b_other_fixture'`)).rowCount, 1);
           }));
-          const phase = await acquire('f01-worker-reassignment', { raw, pool: workerB, expires: new Date(Date.now() + 45_000) });
+          // Release the last pool slot before claimRebound opens its ingress pool.
+          const workerB = postgresPool(workerUri.toString(), 1);
+          let phase: Awaited<ReturnType<typeof acquire>>;
+          try {
+            phase = await acquire('f01-worker-reassignment', { raw, pool: workerB, expires: new Date(Date.now() + 45_000) });
+          } finally {
+            await workerB.end();
+          }
           reboundPhase = phase;
           const { rows } = await inspect('SELECT worker_login::text FROM v2.brain_read_tickets WHERE ticket_digest=$1', [phase.ticket]);
           assert.deepEqual(rows, [{ worker_login: 'v2_d2b_other_fixture' }]);
@@ -1808,6 +1812,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
         claimRebound: async (_phase, material, pki) => {
           const phase = reboundPhase;
           assert.ok(phase);
+          const brainClaim = db.openBrainClaim(ipc);
           const peerB = { ...peerA, workerLogin: 'v2_d2b_other_fixture' };
           const path = directory + '/ingress.sock';
           let sends = 0;
@@ -1899,6 +1904,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       });
     });
 
+    const brainClaim = db.openBrainClaim(suite);
     const payload = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
     const nativeJwt = (nativeId: string, expiresAt = Math.floor(Date.now() / 1_000) + 45) => [
       payload({ alg: 'HS256' }), payload({ sub: nativeId, aud: 'd2-fixture', exp: expiresAt }), 'fixture',

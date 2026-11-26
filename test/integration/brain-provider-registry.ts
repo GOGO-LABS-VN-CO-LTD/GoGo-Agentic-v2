@@ -2369,7 +2369,12 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       }
 
       for (const outcome of ['commit', 'prepare-ack-lost'] as const) {
-        await pg.test(outcome, caseTest => probe(caseTest, outcome, outcome));
+        let fixedPassed = false;
+        await pg.test(outcome, async caseTest => {
+          await probe(caseTest, outcome, outcome);
+          fixedPassed = true;
+        });
+        assert.ok(fixedPassed, `fixed probe did not complete: ${outcome}`);
       }
       for (const id of Object.keys(dispatchMutants) as DispatchMutantId[]) await pg.test(id, async caseTest => {
         const spec = dispatchMutants[id];

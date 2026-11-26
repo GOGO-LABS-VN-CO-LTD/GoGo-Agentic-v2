@@ -15,8 +15,10 @@ export const integrationShards = [
     name: 'integration-postgres',
     kind: 'postgres',
     gate: 'Reject a skipped or empty integration run',
-    // Testcontainers over the Docker socket only; pinned image index has linux/arm64.
-    runner: 'pool',
+    // Database-time tests (reasoning windows, ticket expiry, receipt order) compare PostgreSQL inside the
+    // Colima VM with the host clock; VM drift failed a different case each run after #142 (#144). Linux
+    // shares one kernel clock. Owner 2026-11-27.
+    runner: 'blacksmith',
   },
   {
     name: 'integration-temporal-lifecycle',

@@ -83,11 +83,13 @@ void test('#132 shard runner: Linux-only shards stay on Blacksmith and a missing
   // Owner 2026-11-25 (TEMPORARY pool placement): every shard lands on exactly one side, none twice.
   const { pool, linux } = integrationMatrices();
   assert.deepEqual([...pool.include, ...linux.include].map(({ name }) => name).sort(), integrationShards.map(({ name }) => name).sort());
-  assert.deepEqual(pool.include.map(({ name }) => name), ['integration-postgres', 'integration-temporal-lifecycle',
+  assert.deepEqual(pool.include.map(({ name }) => name), ['integration-temporal-lifecycle',
     'integration-temporal-brain', 'integration-temporal-br20', 'integration-g5-workspace']);
   // g5-stop reads host /proc; the launcher is not shown to run through a Mac VM; temporal-workflow
-  // compares the host clock with a timer in the Colima VM.
-  assert.deepEqual(linux.include.map(({ name }) => name), ['integration-temporal-workflow', 'integration-launcher', 'integration-g5-stop']);
+  // compares the host clock with a timer in the Colima VM; postgres compares database time in the VM
+  // with the host clock (#144).
+  assert.deepEqual(linux.include.map(({ name }) => name), ['integration-postgres', 'integration-temporal-workflow',
+    'integration-launcher', 'integration-g5-stop']);
   for (const shard of integrationShards) assert.ok(shard.runner === 'pool' || shard.runner === 'blacksmith', shard.name);
   const unmarked = integrationMatrices([{ name: 'a', runner: 'pool' }, { name: 'new-shard' }, { name: 'typo', runner: 'Pool' as 'pool' }]);
   assert.deepEqual(unmarked.linux.include.map(({ name }) => name), ['new-shard', 'typo']);

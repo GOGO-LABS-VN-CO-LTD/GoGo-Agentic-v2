@@ -15,9 +15,9 @@ export const integrationShards = [
     name: 'integration-postgres',
     kind: 'postgres',
     gate: 'Reject a skipped or empty integration run',
-    // Database-time tests (reasoning windows, ticket expiry, receipt order) compare PostgreSQL inside the
-    // Colima VM with the host clock; VM drift failed a different case each run after #142 (#144). Linux
-    // shares one kernel clock. Owner 2026-11-27.
+    // After #142 a different database-time case failed on each pool run (reasoning windows, ticket expiry,
+    // receipt order; #144). Suspected cause, not measured: PostgreSQL time in the Colima VM drifting from
+    // the host clock or stepping back. Linux shares one kernel clock. Owner 2026-11-27.
     runner: 'blacksmith',
   },
   {

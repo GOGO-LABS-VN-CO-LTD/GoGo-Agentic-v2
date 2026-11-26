@@ -56,6 +56,41 @@ void test('PREPARE ACK gates arm and an ambiguous ACK takes the connection out o
   });
 });
 
+void test('caller abort after PREPARE ACK waits for sender close before resolution', async t => {
+  for (const closeFails of [false, true]) await t.test(closeFails ? 'close throws' : 'close succeeds', async () => {
+    const events: string[] = [];
+    const caller = new AbortController();
+    let released = false;
+    let armed!: () => void;
+    const ready = new Promise<void>(resolve => { armed = resolve; });
+    const dispatch = createPreparedDispatch({
+      pool: pool(statement => {
+        if (released) return Promise.reject(new Error('connection_released'));
+        if (statement.includes('pg_current_xact_id')) return Promise.resolve(result([{
+          xid: metadata.xid, db: scope.database, login: scope.owner, role: scope.owner, capacity: 8,
+        }]));
+        if (statement.includes('pg_try_advisory_xact_lock')) return Promise.resolve(result([{ reserved: true }]));
+        if (statement.startsWith('PREPARE TRANSACTION')) return Promise.resolve(result([], 'PREPARE'));
+        if (statement.startsWith('ROLLBACK PREPARED')) events.push('rollback');
+        return Promise.resolve(result());
+      }, () => { released = true; events.push('release'); }),
+      scope, maxInFlight: 1, allocateSender: () => Promise.resolve(sender),
+      journal: { record: () => Promise.resolve(), read: () => Promise.resolve(undefined) },
+    });
+    const active = dispatch.run(() => Promise.resolve({
+      close() {
+        events.push('close');
+        if (closeFails) throw new Error('fixture_close_failed');
+      },
+      arm() { armed(); return new Promise<never>(() => undefined); },
+    }), caller.signal);
+    await ready;
+    caller.abort(new Error('fixture_caller_abort'));
+    await assert.rejects(active);
+    assert.deepEqual(events, closeFails ? ['close', 'release'] : ['close', 'rollback', 'release']);
+  });
+});
+
 void test('D2b-2 managers use the same PostgreSQL slot before staging a claim', async t => {
   let reserved = false;
   const checkouts = () => pool(statement => {

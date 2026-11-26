@@ -2368,10 +2368,68 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
         }
       }
 
-      for (const outcome of ['commit', 'prepare-ack-lost'] as const) {
+      // S-142-01: the caller aborts while the sender is armed after a certain PREPARE ACK. Resolution
+      // must run on the checkout that owns the prepared transaction, not on one the caller signal retired.
+      async function callerAbortProbe(caseTest: TestContext, label: string,
+        variant: { create?: typeof createPreparedDispatch } = {}) {
+        const raw = randomBytes(32);
+        const phase = await acquire('dispatch-abort-' + label, { raw, expires: new Date(Date.now() + 90_000) });
+        const broker = brokerFor(db.brainBroker, () => Promise.resolve(nativeJwt(native)));
+        const material = await broker(null, raw, phase.hash, caseTest.signal);
+        raw.fill(0);
+        const caller = new AbortController();
+        let metadata: DispatchMetadata | undefined;
+        let arrive!: () => void;
+        const armed = new Promise<void>(resolve => { arrive = resolve; });
+        const perturbed: ConnectionPool = {
+          end: () => Promise.resolve(),
+          async connect() {
+            const client = await db.brainIngress.connect();
+            return { ...client, async query(statement, params) {
+              // Give a retired checkout time to be destroyed before resolution reaches the wire.
+              if (statement.startsWith('ROLLBACK PREPARED')) await new Promise(resolve => setTimeout(resolve, 200));
+              return await client.query(statement, params);
+            } };
+          },
+        };
+        const start = createBrainIngress({
+          dispatchClock,
+          dispatch: dispatchFor(perturbed, { ...journal, async record(row) { await journal.record(row); metadata = row; } },
+            variant),
+          claimPool: brainClaim, denials: db.journal, inventoryDigest: inventory, endpoints: [endpointPin],
+          prepare: () => Promise.resolve({
+            close() {},
+            handoff: () => {
+              arrive();
+              return new Promise<never>(() => undefined);
+            },
+          }),
+        });
+        const active = start(peerA, requestForIngress(phase), material.handle, 'Bearer ' + material.jwt,
+          AbortSignal.any([caseTest.signal, caller.signal]));
+        void active.catch(() => undefined);
+        try {
+          await untilAborted(armed, AbortSignal.any([caseTest.signal, AbortSignal.timeout(10_000)]));
+          assert.ok(metadata);
+          caller.abort(new Error('fixture_caller_abort'));
+          await assert.rejects(active);
+          // The request has settled; a resolution that still had to happen would have run by now.
+          await new Promise(resolve => setTimeout(resolve, 500));
+          const left = await inspect('SELECT count(*)::int AS left FROM pg_prepared_xacts WHERE gid=$1', [metadata.gid]);
+          assert.equal(left.rows[0]?.left, 0, dispatchMutants['dispatch-resolve-on-caller-signal'].assertion);
+        } finally {
+          if (metadata) await withConnection(db.brainIngress, sql => sql.query(
+            preparedStatement('ROLLBACK PREPARED', metadata!.gid))).catch(() => undefined);
+          await Promise.allSettled([active]);
+          material.handle.fill(0);
+        }
+      }
+
+      for (const outcome of ['commit', 'prepare-ack-lost', 'caller-abort'] as const) {
         let fixedPassed = false;
         await pg.test(outcome, async caseTest => {
-          await probe(caseTest, outcome, outcome);
+          if (outcome === 'caller-abort') await callerAbortProbe(caseTest, outcome);
+          else await probe(caseTest, outcome, outcome);
           fixedPassed = true;
         });
         assert.ok(fixedPassed, `fixed probe did not complete: ${outcome}`);
@@ -2382,7 +2440,10 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
         const variant = spec.module === 'prepared-dispatch'
           ? { create: (await import(module.url) as typeof import('../../src/brain/prepared-dispatch.ts')).createPreparedDispatch }
           : { recover: (await import(module.url) as typeof import('../../src/brain/dispatch-recovery.ts')).createDispatchRecovery };
-        await assert.rejects(probe(caseTest, 'prepare-ack-lost', id, variant), (error: unknown) =>
+        const run = 'probe' in spec && spec.probe === 'caller-abort'
+          ? callerAbortProbe(caseTest, id, variant)
+          : probe(caseTest, 'prepare-ack-lost', id, variant);
+        await assert.rejects(run, (error: unknown) =>
           error instanceof assert.AssertionError && error.message.split('\n')[0] === spec.assertion
             && error.actual === spec.actual && error.expected === spec.expected);
         caseTest.diagnostic(JSON.stringify({ mutant_id: id, assertion: spec.assertion,

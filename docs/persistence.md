@@ -146,8 +146,15 @@ the broker key, and the key sits on a broker-only tmpfs owned by the broker UID 
 
 D4 owns the remaining broker findings from #136. S-02 covers the roster rebind between consume and
 issue commits. S-03 covers key custody and symlink handling. S-04 covers admission capacity before
-the TLS handshake. S-06 requires a new migration to drop the old consume overload after dependency
-and privilege checks. D2b-2 phase 2 owns S-05, the redirect and runtime environment-proxy oracle.
+the TLS handshake. S-06 requires a new migration to drop the old consume overload (0035) and the old
+`claim_brain_forward` overload left after 0037, after dependency and privilege checks. The transport
+work in #143 owns S-05, the redirect and runtime environment-proxy oracle.
+
+Open from the #142 security review (P3). Any database login can take the dispatch slot advisory
+locks, because they are ordinary advisory locks; the effect is fail-closed (dispatch refuses before
+claim), like the 0035 bigint fence keys, and D4 qualifies it with the deployed login set. Refusing to
+arm currently holds because no production path wires the prepared dispatch or a sender; D2b-3 or #143
+adds an explicit code-level guard before any factory can arm.
 
 **0036 · Broker peer binding.** Stop accepting requests and drain the old broker before migrating.
 Migration 0036 revokes broker access to the previous consume function in the same transaction that
@@ -168,6 +175,8 @@ transaction advisory locks. Dispatch resets the role to its provisioned login be
 The same ingress login resolves from the same database outside a transaction. A full one-shot handoff
 disarms writes and commits the prepared transaction before waiting for the response. An ambiguous
 PREPARE ACK leaves the durable journal entry for recovery and retires the connection, with zero arms.
+A caller abort after a certain PREPARE ACK closes the sender first and resolves on the checkout that
+owns the prepared transaction; that checkout ignores the caller signal from PREPARE onward.
 The production listener denies search by default while the sender and guard are pending.
 
 Configure the same `maxInFlight` on every ingress replica of the application database. Keep it below

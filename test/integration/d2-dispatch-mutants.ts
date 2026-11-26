@@ -11,8 +11,8 @@ export const dispatchMutants = {
     actual: false,
     expected: true,
     replacements: [[
-      "await sql.query(preparedStatement('PREPARE TRANSACTION', gid))",
-      "await sql.query('SELECT 1 /* d2b2-prepare-mutant */')",
+      "sql.query(preparedStatement('PREPARE TRANSACTION', gid))",
+      "sql.query('SELECT 1 /* d2b2-prepare-mutant */')",
     ]],
   },
   'dispatch-arm-before-ack': {
@@ -21,7 +21,7 @@ export const dispatchMutants = {
     actual: 1,
     expected: 0,
     replacements: [
-      ['const ack = await sql.query', 'const earlyHandoff = await untilAborted(handoff.arm(call), call);\n        const ack = await sql.query'],
+      ['const ack = await untilAborted(', 'const earlyHandoff = await untilAborted(handoff.arm(call), call);\n          const ack = await untilAborted('],
       ['result = await untilAborted(handoff.arm(call), call);', 'result = earlyHandoff;'],
     ],
   },
@@ -31,6 +31,14 @@ export const dispatchMutants = {
     actual: 'resolved',
     expected: 'held',
     replacements: [["if (await config.fence.confirmSenderDead(Object.freeze(row)) !== true) return 'held';", '']],
+  },
+  'dispatch-resolve-on-caller-signal': {
+    module: 'prepared-dispatch',
+    probe: 'caller-abort',
+    assertion: 'caller abort after PREPARE ACK leaves zero prepared transactions',
+    actual: 1,
+    expected: 0,
+    replacements: [['}, checkout.signal);', '}, signal);']],
   },
 } as const;
 

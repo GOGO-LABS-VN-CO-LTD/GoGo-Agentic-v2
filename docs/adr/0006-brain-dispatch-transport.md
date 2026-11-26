@@ -1,7 +1,7 @@
 # ADR 0006 · Brain dispatch transport
 
 Status: **Proposed**  
-Scope: GoGo-Agentic-v2 #141, D2b-2. On 2026-11-26 the Owner approved one PR for ingress IPC, the PostgreSQL fence, orphan recovery and the Linux transport spike. F-05 remains open pending exact-build evidence.
+Scope: GoGo-Agentic-v2 #141, D2b-2. On 2026-11-26 the Owner first approved one PR, then, after the transport spike returned F-05 not-proved, split it: #142 ships ingress IPC, the PostgreSQL fence, orphan recovery and 0037 dormant; the Linux transport primitive continues in a separate PR that first measures the verdict-to-accept window on the pinned kernel. The TCP-accept boundary stays. F-05 remains open pending exact-build evidence.
 
 ## Context
 
@@ -39,6 +39,6 @@ Enable 2PC only in the digest-pinned Testcontainers PG17 fixture for CI (`test/i
 
 ## Migration and rollback
 
-Ship 0037 additively with the claim caller in the single D2b-2 PR. Retire the workload-only claim entry point for the ingress role. Keep the native artifacts CI-only and outside the production npm runtime. D2b-3 wires the dormant factories. D4 qualifies deployment topology and image before serving. Serving also requires Owner-approved inventory and proof for the current incarnation (`docs/persistence.md:128`).
+Ship 0037 additively with the claim caller in #142 (D2b-2 phase 1, dormant). Retire the workload-only claim entry point for the ingress role. Keep the native artifacts CI-only and outside the production npm runtime. D2b-3 wires the dormant factories. D4 qualifies deployment topology and image before serving. Serving also requires Owner-approved inventory and proof for the current incarnation (`docs/persistence.md:128`).
 
 On rollback or loss of qualification, the factory refuses to arm. Close admission, disarm senders and reconcile prepared GIDs under the same death and fd proofs before withdrawing the guest artifacts. Retain ambiguous GIDs and the login-bound claim. The dormant outcome is zero tickets, logins and searches.

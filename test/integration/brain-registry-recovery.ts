@@ -1552,7 +1552,7 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
       await db.close(pool);
     }
   });
-  await t.test('D2 recovery/035 and /036 pin their histories and keep admission fenced', async () => {
+  await t.test('D2 recovery/035, /036 and /037 pin their histories and keep admission fenced', async () => {
     await releaseStale();
     const name = 'v2_d2_ledger';
     await host(`CREATE DATABASE ${name}`);
@@ -1629,6 +1629,20 @@ export async function brainRegistryRecoveryCases(t: TestContext, db: BrainRegist
       has_function_privilege('v2_brain_broker_fixture','v2.consume_brain_read_ticket_v2(v2.digest,v2.id,text,v2.digest,v2.brain_read_head)','EXECUTE') AS current,
       has_function_privilege('v2_brain_broker_fixture','v2.lock_brain_worker_binding(name,v2.id,v2.id)','EXECUTE') AS roster_lock`))).rows,
     [{ old: false, current: true, roster_lock: false }]);
+    await migrateRelease(target, undefined, 'recovery/037');
+    await assertFenced();
+    const claimBinding = '0037_brain_claim_peer_binding.sql';
+    const claimBytes = await readFile(new URL(`../../migrations/${claimBinding}`, import.meta.url));
+    const latest = [...final, { ordinal: 35, name: claimBinding, digest: sha256(claimBytes) }];
+    assert.deepEqual(await history(), latest);
+    await migrateRelease(target, undefined, 'recovery/037');
+    await assertFenced();
+    assert.deepEqual(await history(), latest);
+    await assert.rejects(migrateRelease(target, undefined, 'recovery/036'), /recovery_036_unapproved_prefix/);
+    assert.deepEqual((await withConnection(target, sql => sql.query(`SELECT
+      has_function_privilege('v2_brain_ingress_fixture','v2.claim_brain_forward(v2.digest,v2.id,v2.brain_forward_request,v2.digest,xid8)','EXECUTE') AS old,
+      has_function_privilege('v2_brain_ingress_fixture','v2.claim_brain_forward_v2(v2.digest,v2.id,text,v2.brain_forward_request,v2.digest,xid8)','EXECUTE') AS current`))).rows,
+    [{ old: false, current: true }]);
     open.splice(open.indexOf(target), 1);
     await db.close(target);
   });

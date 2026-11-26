@@ -14,7 +14,7 @@ import type { Scope } from '../contracts/scope.ts';
 
 export type Sql = {
   failure?: Promise<never>;
-  query(sql: string, parameters?: unknown[]): Promise<{ rows: Record<string, unknown>[]; rowCount: number | null }>;
+  query(sql: string, parameters?: unknown[]): Promise<{ rows: Record<string, unknown>[]; rowCount: number | null; command?: string | null }>;
 };
 export type Connection = Sql & { release(destroy?: boolean): void };
 export type ConnectionPool = {
@@ -303,7 +303,8 @@ export const recovery033Migrations = [...migrationsThroughS3, '0029_command_poli
   '0031_brain_turn_records.sql', '0032_brain_snapshots.sql', '0033_brain_provider_bindings.sql',
   '0034_brain_registry_recovery.sql'] as const;
 export const recovery035Migrations = [...recovery033Migrations, '0035_brain_credential_issuance.sql'] as const;
-export const migrations = [...recovery035Migrations, '0036_brain_consume_peer_binding.sql'] as const;
+const recovery036Migrations = [...recovery035Migrations, '0036_brain_consume_peer_binding.sql'] as const;
+export const migrations = [...recovery036Migrations, '0037_brain_claim_peer_binding.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -347,13 +348,19 @@ const recovery035Manifest: ReadonlyMap<string, string> = new Map([
   ['0035_brain_credential_issuance.sql', '0d0105e2a71f85e70cd1262ca0ca2898bc86dae05d796f0957534a3548b8026e'],
 ]);
 
+const recovery036Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery035Manifest,
+  ['0036_brain_consume_peer_binding.sql', '00ad5dbbadcf14d5af0268f1951c33487e1329a33a00a5c9a88a7b7ee79637c9'],
+]);
+
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
-  'recovery/036': { names: migrations, manifest: new Map([
-    ...recovery035Manifest,
-    ['0036_brain_consume_peer_binding.sql', '00ad5dbbadcf14d5af0268f1951c33487e1329a33a00a5c9a88a7b7ee79637c9'],
-  ]), failure: 'recovery_036' },
+  'recovery/036': { names: recovery036Migrations, manifest: recovery036Manifest, failure: 'recovery_036' },
+  'recovery/037': { names: migrations, manifest: new Map([
+    ...recovery036Manifest,
+    ['0037_brain_claim_peer_binding.sql', 'c65ca24ad5134ec147135202b12b21511cf8f5c1ff26a6bd0a3153d82913f218'],
+  ]), failure: 'recovery_037' },
 } as const;
 
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys,

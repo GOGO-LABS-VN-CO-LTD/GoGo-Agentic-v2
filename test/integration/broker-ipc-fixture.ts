@@ -81,6 +81,8 @@ type Fixture = {
   ticket(label: string, raw: Buffer, expires?: Date): Promise<string>;
   rebindTicket(raw: Buffer): Promise<string>;
   restoreRoster(): Promise<void>;
+  claimRebound?(phase: Phase, material: { jwt: string; handle: Buffer },
+    pki: ReturnType<typeof brokerFixtureCertificates>): Promise<void>;
   claimTwice(phase: Phase, material: { jwt: string; handle: Buffer }): Promise<void>;
   issueCounts(phase: Phase): Promise<{ consumed: number; issued: number }>;
 };
@@ -331,6 +333,7 @@ export async function brokerRpcCases(t: TestContext, fixture: Fixture) {
         try {
           assert.equal(material.jwt === token, true);
           assert.equal(material.handle.byteLength, 32);
+          await fixture.claimRebound?.(phase, material, certs);
           assert.deepEqual(requests, ['login', 'self']);
           assert.deepEqual(await fixture.issueCounts(phase), { consumed: 1, issued: 1 });
           await assert.rejects(client(phase.raw, phase.hash, signal()), { message: 'brain_read_denied' });

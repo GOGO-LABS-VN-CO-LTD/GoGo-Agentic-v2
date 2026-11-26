@@ -19,6 +19,8 @@ const brokerModules = new Map<string, ReadonlySet<string>>([
   ['src/brain/broker-ipc-client.ts', new Set(['node:tls'])],
   [brokerListener, new Set(['node:tls', 'node:net'])],
   [brokerNativeAuth, new Set(['node:https', 'node:net'])],
+  ['src/brain/ingress-ipc-client.ts', new Set(['node:tls'])],
+  ['src/brain/ingress-ipc-server.ts', new Set(['node:tls', 'node:net', 'node:https'])],
 ]);
 const openRouterTransport = new Set(['src/reasoning/api-turn.ts']);
 const ambientObject = /^(?:globalThis|global|window|self|navigator)$/;
@@ -354,7 +356,14 @@ export function brainBoundaryViolations(files: ReadonlyMap<string, string>): str
           // PostgreSQL infrastructure forwards guarded statements and checked-in migrations.
           const forwarding = path === 'src/persistence/postgres.ts'
             && ['client.query(statement, parameters)', 'sql.query(script.sql)'].includes(node.getText(source));
-          if (!forwarding) report(node, 'SQL statement cannot be resolved statically');
+          // Two-phase PostgreSQL commands require a literal GID. This helper validates both
+          // the fixed command set and the internal UUID namespace before forming the literal.
+          const helper = input && ts.isCallExpression(input) && ts.isIdentifier(input.expression)
+            ? resolvedSymbol(checker, checker.getSymbolAtLocation(input.expression))?.valueDeclaration : undefined;
+          const prepared = helper && ts.isFunctionDeclaration(helper) && helper.name?.text === 'preparedStatement'
+            && helper.getSourceFile() === sources.get('src/brain/dispatch-recovery.ts')
+            && ['src/brain/dispatch-recovery.ts', 'src/brain/prepared-dispatch.ts'].includes(path);
+          if (!forwarding && !prepared) report(node, 'SQL statement cannot be resolved statically');
         }
       }
       if (!adapter && (ts.isIdentifier(node) || ts.isStringLiteralLike(node))

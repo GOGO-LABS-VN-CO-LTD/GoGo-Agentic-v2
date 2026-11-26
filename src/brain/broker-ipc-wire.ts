@@ -64,12 +64,12 @@ export function frameBody(value: Buffer): Buffer {
 }
 
 export function readFrame(socket: { on(event: 'data', listener: (chunk: Buffer) => void): unknown },
-  call: ReturnType<typeof socketCall>, min: number, max: number): Promise<Buffer> {
+  call: ReturnType<typeof socketCall>, min: number, max: number): Promise<Buffer<ArrayBuffer>> {
   const { signal, stop } = call;
   return new Promise((resolve, reject) => {
     const header = Buffer.alloc(headerBytes);
     let headerSize = 0;
-    let body: Buffer | undefined;
+    let body: Buffer<ArrayBuffer> | undefined;
     let bodySize = 0;
     let delivered = false;
     const fail = () => {

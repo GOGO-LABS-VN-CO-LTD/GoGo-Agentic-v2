@@ -97,3 +97,17 @@ Các mutant PG sau chờ chạy trong CI, mỗi ca giữ positive control:
 | Mở gate ở transaction stage | Fixture commit stage trên PG, làm mất ACK và từ chối checkout tiếp. Đọc lại proof đã stage, gate đóng, 0 ticket. Confirmation với receipt cũ hoặc key sai thất bại. |
 | Gỡ FORCE RLS, mở EXECUTE cho PUBLIC, hoặc cấp UPDATE/DELETE/TRUNCATE cho definer | Catalog oracle, login probes hoặc I-MTX-1 đỏ. |
 | Bỏ UNIQUE/khóa hoặc nhánh trả receipt hiện có | Hai loader độc lập nạp đồng thời hoặc retry trả proof khác, thêm receipt hoặc lỗi. |
+
+## D2b-2 pha 1 · #141
+
+Base `beaf5ac`. Dùng cùng oracle và barrier của bản fixed khi chạy các biến thể sau.
+
+| Mutant | FAIL-before mong đợi |
+| --- | --- |
+| Trong ca `prepare-ack-lost`, thay riêng lần gọi PG PREPARE phía dưới adapter giữ ACK bằng `SELECT 1`. Giữ transaction thường và nguyên barrier. | Backend A chết, B đang revoke đi tiếp. Oracle `D2b-2 PG17 prepared fence survives backend kill` đỏ ở lần poll lock sau khi xác nhận A đã chết. |
+| Arm trước PREPARE ACK | Harness giữ ACK sau khi PostgreSQL đã prepare. Bộ đếm arm của ca `prepare-ack-lost` thành 1, assertion đòi 0. |
+| Bỏ fence khi sender còn sống | Recovery rollback khi fake supervisor trả false. Assertion `live sender keeps the prepared fence` đòi `held`, và PG lock biến mất sớm. |
+| Bỏ riêng so sánh `t.worker_login::text` với `peer_worker_login` trong 0037 | `ingress-peer-login` ghi claim từ cert A với JWT/handle B sau rebind W. Cùng mutant DDL chạy trong savepoint rồi rollback. Oracle đòi 0 claim và RPC fixed đòi 0 search. |
+
+Chạy bằng shard `integration-postgres` trên PG17 đã pin. Lưu candidate SHA, mutant diff hoặc digest
+và assertion đỏ cùng run/job. Kết quả parse/build/khởi động lỗi không tính FAIL-before.

@@ -7,9 +7,10 @@ import { workflowQueues } from '../../src/temporal/wire.ts';
 import { gogo } from '../contracts/fixtures.ts';
 import { test } from 'node:test';
 import { ApplicationFailure, Context } from '@temporalio/activity';
+import { historyToJSON } from '@temporalio/common/proto-utils';
 import type { WorkflowHandle } from '@temporalio/client';
 import { restoreCancellation } from '../../src/temporal/activities.ts';
-import { REDRIVE_SIGNAL, WAKE_SIGNAL, STATE_QUERY, WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
+import { REDRIVE_SIGNAL, RETRY_FENCE_SIGNAL, WAKE_SIGNAL, STATE_QUERY, WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
 import type { ControlActivities, Incident, Pending, ReasoningActivities, RecoveryActivities, Snapshot, Step } from '../../src/temporal/workflows/protocol.ts';
 import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -707,6 +708,64 @@ void test('Workflow behavior on the pinned Temporal server', {
         });
       });
     }
+
+    await t.test('export legacy replay fixtures', async st => {
+      for (const name of ['legacy-commit-reply', 'legacy-restore-retry', 'recovery-commit-reply']) {
+        const restore = name === 'legacy-restore-retry';
+        const goal = base.goal;
+        const cursor = { sequence: 4, token: goal };
+        const continuation: Snapshot = { goal, cursor, lineage: '50acd9c5-395e-46d0-b82d-f729ca9356eb',
+          reasoningQueue: name, phase: restore ? 'intake' : 'cancelling', wake: 5, fence: false,
+          wait: null, pausedFrom: null, admission: false, reasoning: false,
+          pending: restore ? null : { kind: 'event', sequence: 5, fingerprint: goal, control: { kind: 'finish_cancel' } } };
+        const secondRestore = fixtureGate();
+        let restoreCalls = 0;
+        const worker = await Worker.create({ ...workerOptions, taskQueue: name,
+          patchActivationCallback: ({ patchId }) => patchId !== 'v2-goal-recovery-driver' || name === 'recovery-commit-reply',
+          activities: {
+            commit: () => Promise.resolve({ kind: 'ok', cursor, legacy: true }),
+            restoreCancellation: () => {
+              if (++restoreCalls === 1) throw ApplicationFailure.nonRetryable('Fixture restore failure', 'GOAL_SCHEMA_MISMATCH');
+              return secondRestore.wait;
+            },
+          },
+        });
+        const signal = AbortSignal.any([st.signal, AbortSignal.timeout(30_000)]);
+        await worker.runUntil(async () => {
+          const run = await client.workflow.start(WORKFLOW_TYPE, { workflowId: name, taskQueue: name,
+            args: [{ goal, reasoningQueue: name, continuation, cancelling: restore }] });
+          try {
+            await first.connection.withAbortSignal(signal, async () => {
+              let history = await run.fetchHistory();
+              if (restore) {
+                // Wait until the Workflow has processed the failed Activity before signaling.
+                while (!history.events?.at(-1)?.workflowTaskCompletedEventAttributes
+                    || !history.events.some(event => event.activityTaskFailedEventAttributes)) {
+                  await delay(50, undefined, { signal });
+                  history = await run.fetchHistory();
+                }
+                await run.signal(RETRY_FENCE_SIGNAL);
+                while (history.events?.filter(event =>
+                  event.activityTaskScheduledEventAttributes?.activityType?.name === 'restoreCancellation').length !== 2) {
+                  await delay(50, undefined, { signal });
+                  history = await run.fetchHistory();
+                }
+              } else {
+                await run.result();
+                history = await run.fetchHistory();
+                assert.ok(history.events?.some(({ activityTaskScheduledEventAttributes: activity }) =>
+                  activity?.activityType?.name === 'commit' && activity.input?.payloads?.length));
+                assert.ok(history.events?.some(event => event.workflowExecutionCompletedEventAttributes));
+              }
+              console.log(`V2_FIXTURE ${name} ${Buffer.from(historyToJSON(history)).toString('base64')}`);
+            });
+          } finally {
+            secondRestore.release();
+            await safeTerminate(run);
+          }
+        });
+      }
+    });
 
     await t.test('Compatible unmarked recovery history replays with the marked bundle', async () => {
       const id = 'legacy-compatible-replay';

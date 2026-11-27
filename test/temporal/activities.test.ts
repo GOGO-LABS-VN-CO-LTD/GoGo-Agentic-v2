@@ -138,3 +138,44 @@ void test('a lost claim reply bypasses activity retries', async t => {
     { trigger: cursor, generation: 1, incidentId: anchor.ref.lineage }),
   { type: 'GOAL_REASONING_RECONCILIATION_REQUIRED', nonRetryable: true });
 });
+
+void test('Goal activities reject malformed wire arguments before DB or provider calls', async t => {
+  const broker = new ConnectionBroker({ connect: () => assert.fail('invalid input reached DB'), end: () => Promise.resolve() },
+    { head: () => assert.fail('invalid input reached denial authority') });
+  const order = new GoalOrder(broker, workerContext, gogo, new Commands(broker));
+  const control = controlActivities(order);
+  const reasoning = reasoningActivities(order, () => assert.fail('invalid input reached provider'));
+  const ref = { goal: 'a'.repeat(64), lineage: '50acd9c5-395e-46d0-b82d-f729ca9356eb' };
+  const cursor = { sequence: 1, token: 'b'.repeat(64) };
+  const anchor = { ref, cursor };
+  const badRef = { ...ref, lineage: 'not-a-uuid' };
+  const badAnchor = { ...anchor, ref: badRef };
+  const badWait = { kind: 'timer', digest: cursor.token, epoch: -1, deadlineMs: 0 } as const;
+  const badTurn = { trigger: cursor, generation: 0, incidentId: ref.lineage };
+  const badIncident = { id: ref.lineage, generation: 0 } as Parameters<typeof control.holdRecovery>[1];
+  const cases = {
+    admit: () => control.admit(badAnchor),
+    recoveryAdmit: () => control.recoveryAdmit(badAnchor),
+    timer: () => control.timer(anchor, badWait),
+    recoveryTimer: () => control.recoveryTimer(anchor, badWait),
+    inspectTurn: () => control.inspectTurn(anchor, badTurn, false),
+    holdRecovery: () => control.holdRecovery(ref, badIncident),
+    recordRecovery: () => control.recordRecovery(ref, badIncident),
+    lookupRecovery: () => control.lookupRecovery(ref, badIncident),
+    commit: () => control.commit({ ref: badRef } as Parameters<typeof control.commit>[0]),
+    stall: () => control.stall(badAnchor),
+    pauseForReconciliation: () => control.pauseForReconciliation(badAnchor),
+    readReasoningClaim: () => control.readReasoningClaim(badAnchor),
+    block: () => control.block(ref, { id: 'not-a-uuid' } as Parameters<typeof control.block>[1]),
+    resumeBlocked: () => control.resumeBlocked(ref, 'not-a-uuid'),
+    cancelWaiter: () => reasoning.cancelWaiter(badAnchor),
+    reason: () => reasoning.reason(badAnchor),
+    runRecoveryTurn: () => reasoning.runRecoveryTurn(anchor, badTurn),
+    cleanupRecovery: () => reasoning.cleanupRecovery(anchor, badTurn),
+  };
+  for (const [name, call] of Object.entries(cases)) {
+    await t.test(name, async () => {
+      await assert.rejects(call, { type: 'GOAL_INVALID_INPUT', nonRetryable: true });
+    });
+  }
+});

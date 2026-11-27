@@ -7,4 +7,4 @@
 
 ## GitHub Actions
 
-**BLOCKED**. GitHub returned no PR workflow runs for the candidate SHA and reported the commit missing. Run ID, job ID and the named TAP PASS from `integration-postgres` are pending. The offline replay and the default `npm run check` suite leave this CI requirement open.
+**BLOCKED**. On 2026-11-28, GitHub returned HTTP 422 for both the candidate `d1f7a5d` and the receipt commit `153bc7e`. The PR workflow run query returned zero runs for each SHA. Run ID, job ID and TAP PASS for `CrossTenantDocumentPolicyDenialAndDirectRLS` from `integration-postgres` remain pending.

@@ -1,7 +1,8 @@
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { DocumentSchema } from '../contracts/expansion.ts';
 import { canonicalize, sha256 } from '../contracts/digests.ts';
+import { PolicyRequestSchema } from '../contracts/policy.ts';
 import { deny, EvidenceRefSchema, id, ScopeSchema } from '../contracts/scope.ts';
 import type { EvidenceRef, Scope } from '../contracts/scope.ts';
 import type { TenantContext } from '../contracts/identity.ts';
@@ -62,11 +63,13 @@ export class BrainQueries {
   constructor(private readonly policy: IngressPolicy) {}
 
   async documents(context: TenantContext, purpose: string, scope: Scope, brainId: string) {
-    const parsedScope = ScopeSchema.parse(scope);
-    const parsedBrainId = id.parse(brainId);
-    const request = await ingressRequest(this.policy, context, 'evidence.read',
-      { scope: parsedScope, kind: 'brain', resourceId: parsedBrainId }, id.parse(purpose));
-    return this.policy.gate.authorize(context, request, { kind: 'read' }, sql => this.#documents(sql, parsedScope, parsedBrainId));
+    const input = { version: 1, operation: 'evidence.read', resource: { scope, kind: 'brain', resourceId: brainId },
+      purpose, correlationId: randomUUID() } as const;
+    const parsed = PolicyRequestSchema.safeParse(input).data;
+    const request = parsed ? await ingressRequest(this.policy, context, input.operation, parsed.resource, parsed.purpose,
+      { correlationId: parsed.correlationId }) : input;
+    return this.policy.gate.authorize(context, request, { kind: 'read' },
+      sql => this.#documents(sql, request.resource.scope, request.resource.resourceId));
   }
 
   // Consent is checked by the trusted API/connector under the same denial gate as readout.

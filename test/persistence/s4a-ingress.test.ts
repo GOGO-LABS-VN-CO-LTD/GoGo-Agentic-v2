@@ -322,7 +322,7 @@ void test('S4a evidence read gate precedes the reader and the export grant expos
   assert.deepEqual(allowed.decisions, [{ outcome: 'allow', operation: 'evidence.export', value: { kind: 'read' } }]);
 });
 
-void test('BrainQueries.documents denies malformed queries before grant lookup or SQL', async t => {
+void test('BrainQueries.documents records malformed query denials before grant lookup or document SQL', async t => {
   for (const [label, purpose, scope] of [
     ['scope', 'reason', { ...gogo, productId: '' }],
     ['purpose', 'invalid purpose', gogo],
@@ -334,7 +334,8 @@ void test('BrainQueries.documents denies malformed queries before grant lookup o
         return undefined;
       } });
       const grant = t.mock.method(f.policy, 'grant');
-      await assert.rejects(new BrainQueries(f.policy).documents(f.context, purpose, scope, 'brain'));
+      await assert.rejects(new BrainQueries(f.policy).documents(f.context, purpose, scope, 'brain'), PolicyDenied);
+      assert.deepEqual(f.decisions, [{ outcome: 'deny', operation: 'evidence.read', value: 'invalid_policy_request' }]);
       assert.deepEqual({ grantCalls: grant.mock.callCount(), documentQueries }, { grantCalls: 0, documentQueries: 0 });
     });
   }

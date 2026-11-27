@@ -46,8 +46,10 @@ const baseline = [...Array.from({ length: 10 }, (_, index) => trial('calibrate',
   trial('sweep', 2, 500)];
 
 void test('#143-a manifest: schema-checked, and a guest run needs Owner approval', () => {
-  assert.equal(proposed.approval.approvedBy, null, 'the committed manifest is a proposal');
-  assert.throws(() => readManifest(file, true), /not Owner-approved/);
+  // The committed manifest, approved or not, never carries a digest that differs from its content.
+  if (proposed.approval.contentSha256 !== null) assert.equal(proposed.approval.contentSha256, manifestContentDigest(proposed));
+  const unapproved = { ...proposed, approval: { ...proposed.approval, approvedBy: null, approvedAt: null, contentSha256: null } };
+  assert.throws(() => readManifest(unapproved, true), /not Owner-approved/);
   const unsigned: Manifest = { ...approved, measurement: proposed.measurement };
   const real: Manifest = { ...unsigned, approval: { ...unsigned.approval, contentSha256: manifestContentDigest(unsigned) } };
   // Approval binds the content: a pin added after approval needs a new approval (S-147-01).

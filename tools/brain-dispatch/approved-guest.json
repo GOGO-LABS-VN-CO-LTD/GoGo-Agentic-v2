@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "purpose": "#143-a natural verdict-to-push window measurement (oracle_kind natural); not D2b-2 qualification",
   "approval": {
-    "approvedBy": null,
-    "approvedAt": null,
-    "contentSha256": null,
+    "approvedBy": "namnh92",
+    "approvedAt": "2026-11-27",
+    "contentSha256": "bd9b4694eab6b6a5ec902d5eaaf50265d5dbac497a28fbf23c544ff2c1a2d7e2",
     "note": "Owner approval is required before any guest run (rulings D1/D2). Approve by setting approvedBy, approvedAt and contentSha256 = `node tools/brain-dispatch-window-evidence.ts digest tools/brain-dispatch/approved-guest.json`; any later content change needs a new approval."
   },
   "image": {

@@ -18,9 +18,9 @@ import { OwnerReview, gogoGoal, telegramReview } from '../../src/planning/review
 import { GoalIngress, scopedGoalCli } from '../../src/temporal/ingress.ts';
 import { callback, evidence, gogo, owner, planAuthority, productB, session } from '../contracts/fixtures.ts';
 import { fixtureDeployment, fixturePolicyDigest } from '../integration/pg-fixture.ts';
+import { parkedIncident, parkedSnapshot } from '../fixtures/parked-snapshot.ts';
 import { address, RecordingTelegram, replaySession } from '../fixtures/telegram-review.ts';
 
-const parkedIncident = { incidentId: 'c497a8bb-91ed-4b36-ae6c-dc0faa0e22c2', parkGeneration: 1 };
 const path = { scope: gogo, goalId: planAuthority().plan.path.goalId };
 const cli = createTrustedAdapter(() => session(owner, gogo, 'owner'))(null);
 const command = { path, commandId: 'command-1', eventId: 'event-1', correlationId: 'correlation-1', expectedRevision: 0 };
@@ -89,8 +89,7 @@ async function harness(context = cli, options: {
   const commands = new Commands(principals.transactions, policy, options.authority, principals.transactions);
   const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
     workflow: { getHandle: () => ({
-      query: () => Promise.resolve(options.temporalQuery ? options.temporalQuery() : { recovery: { kind: 'Parked', action: 'redrive',
-        incident: { id: parkedIncident.incidentId }, parkGeneration: parkedIncident.parkGeneration } }),
+      query: () => Promise.resolve(options.temporalQuery ? options.temporalQuery() : parkedSnapshot(fixtureDeployment.environmentId, path)),
       signal: (name: string) => { signals.push(name); options.temporalSignal?.(); return Promise.resolve(); },
     }) } } as unknown as Client;
   const ingress = new GoalIngress(principals.transactions, commands, client, fixtureDeployment.environmentId, policy);
@@ -183,6 +182,33 @@ void test('G4S4A-F-01 read grants cannot signal redrive; the Goal Owner control 
   assert.deepEqual(operator.decisions.map(({ outcome, operation }) => [outcome, operation]), [['allow', 'goal.redrive']]);
 });
 
+void test('Product B owner redrives the parked goal returned by the PostgreSQL fixtures', async () => {
+  const target = { scope: productB, goalId: 's4a-b-goal' };
+  const b = createTrustedAdapter(() => session(owner, productB, 'owner'))(null);
+  const f = await harness(b, { grant: true, grantAction: 'control',
+    temporalQuery: () => parkedSnapshot(fixtureDeployment.environmentId, target),
+  });
+  await f.ingress.redrive(f.context, target, parkedIncident);
+  assert.deepEqual(f.decisions, [{ outcome: 'allow', operation: 'goal.redrive', value: { kind: 'read' } }]);
+  assert.deepEqual(f.signals, ['goalRedrive']);
+});
+
+void test('inventory 116: redrive rejects malformed snapshots even when the incident binding matches', async t => {
+  const snapshot = parkedSnapshot(fixtureDeployment.environmentId, path);
+  const recovery = snapshot.recovery;
+  assert.ok(recovery?.incident);
+  for (const [name, reply] of [
+    ['missing snapshot fields', { recovery }],
+    ['malformed nested incident', { ...snapshot, recovery: { ...recovery, incident: { ...recovery.incident, hold: 'false' } } }],
+  ] as const) {
+    await t.test(name, async () => {
+      const f = await harness(cli, { grant: true, grantAction: 'control', temporalQuery: () => reply });
+      await f.ingress.redrive(f.context, path, parkedIncident);
+      assert.deepEqual(f.signals, [], 'malformed recovery reply triggered a signal');
+    });
+  }
+});
+
 void test('redrive commits its incident receipt before readback and resumes after a lost signal reply', async () => {
   let failCommit = false;
   let committed = false;
@@ -199,8 +225,7 @@ void test('redrive commits its incident receipt before readback and resumes afte
   }, temporalQuery: () => {
     assert.ok(committed);
     readbacks++;
-    return { recovery: { kind: 'Parked', action: 'redrive', incident: { id: parkedIncident.incidentId },
-      parkGeneration: delivered ? 2 : 1 } };
+    return parkedSnapshot(fixtureDeployment.environmentId, path, delivered ? 2 : 1);
   }, temporalSignal: () => {
     assert.ok(committed);
     delivered = true;

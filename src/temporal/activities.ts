@@ -4,7 +4,7 @@ import { ServiceError, isGrpcServiceError } from '@temporalio/client';
 import { ZodError, z } from 'zod';
 import type { GoalPath } from '../contracts/scope.ts';
 import type { GoalOrder } from './store.ts';
-import { WorkflowBlockSchema } from '../persistence/commands.ts';
+import { incidentSchema, WorkflowBlockSchema } from './workflows/schema.ts';
 import type { CheckWorkflowDispatch } from '../persistence/effects.ts';
 import { PolicyDenied } from '../persistence/policy.ts';
 import { anchorSchema, ensureEnvelope, goalRefSchema, reasoningAnchorSchema, reasoningResultSchema, stepSchema, turnSchema, waitRefSchema } from './wire.ts';
@@ -97,13 +97,6 @@ export function restoreCancellation(): Promise<void> {
     await client.workflow.getHandle(run.workflowId, run.runId).cancel();
   }, 'restoreCancellation');
 }
-
-const incidentSchema = WorkflowBlockSchema.required({ generation: true, mode: true }).extend({
-  operation: z.enum(['poll', 'admit', 'commit', 'timer', 'reason', 'inspect', 'cleanup', 'hold', 'record', 'lookup', 'restoreCancellation']),
-  turn: turnSchema.optional(),
-  hold: z.boolean(),
-  notice: z.string().nullable(),
-});
 
 export function controlActivities(order: GoalOrder): ControlActivities & Omit<RecoveryActivities, 'runRecoveryTurn' | 'cleanupRecovery'> {
   return {

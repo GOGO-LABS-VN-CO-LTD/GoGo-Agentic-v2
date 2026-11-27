@@ -16,6 +16,7 @@ import { guestResult, requireGuestImage } from '../../tools/trusted-admission/ga
 import * as e2e from '../../tools/trusted-admission/e2e.ts';
 import { fixtures } from '../../tools/trusted-admission/e2e-fixtures.ts';
 import type { GitHub, Job, Run } from '../../tools/trusted-admission/github.ts';
+import type { CheckRun } from '../../tools/trusted-admission/ledger.ts';
 
 const workflowText = (file: string) => readFileSync(
   new URL(`../../.github/workflows/trusted-admission-${file}.yml`, import.meta.url), 'utf8',
@@ -516,6 +517,42 @@ void test('S4 aggregate evidence binds PR, target, base and every expected legac
   assert.throws(() => legacyGateEvidence(jobs.slice(1), slots, slots), /v2/);
   assert.throws(() => legacyGateEvidence(jobs, ['v2'], slots), /integration-postgres/);
   assert.throws(() => legacyGateEvidence(jobs, ['not-a-gate'], slots), /protected roster/);
+});
+
+void test('S4 App replay binds revocation to the prior check ID and permits duplicate retirement', async t => {
+  const subject = { repositoryId: 819, target: 'develop', candidateSha: sha } as const;
+  const appId = 5861007;
+  const prior = { id: 100, externalId: 'canonical', conclusion: 'success' };
+  const kept = { id: 101, externalId: 'canonical', conclusion: 'failure' };
+  const failure: CheckRun = {
+    id: kept.id, name: 'trusted-admission/develop', head_sha: subject.candidateSha,
+    external_id: 'canonical', status: 'completed', conclusion: 'failure',
+    url: `${api}/check-runs/${kept.id}`, app: { id: appId }, output: { title: 'Denied', summary: null },
+  };
+  const patched = { ...failure, id: prior.id, url: `${api}/check-runs/${prior.id}` };
+  const retired = { ...patched, name: 'trusted-admission-retired/develop', external_id: 'retired' };
+  const replay = (priorChecks: (typeof prior)[], latest: CheckRun, readBack: CheckRun) =>
+    e2e.appCheckTransition({ subject, checks: priorChecks }, subject, latest, appId, {
+      repoApi: api,
+      get: id => {
+        assert.equal(id, readBack.id);
+        return Promise.resolve(readBack);
+      },
+    });
+
+  await t.test('rejects a replacement ID after a single canonical success', async () => {
+    await assert.rejects(replay([prior], failure, retired), /Expected failure on the prior canonical check ID/);
+  });
+  await t.test('accepts an in-place success-to-failure PATCH', async () => {
+    assert.deepEqual(await replay([prior], patched, patched), {
+      before: prior, after: { id: prior.id, externalId: 'canonical', conclusion: 'failure' },
+    });
+  });
+  await t.test('accepts retirement when both IDs existed in the prior duplicate snapshot', async () => {
+    assert.deepEqual(await replay([prior, kept], failure, retired), {
+      before: prior, after: { id: prior.id, externalId: 'retired', conclusion: 'failure' },
+    });
+  });
 });
 
 void test('S4 success rejects a journal request newer than the canonical decision request', () => {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { ZodError } from 'zod';
 import type { DeliveryAttempt } from '../../src/contracts/domain.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { GrantRefSchema, sameResource } from '../../src/contracts/expansion.ts';
@@ -9,7 +10,7 @@ import { Effects } from '../../src/persistence/effects.ts';
 import { PolicyDenied } from '../../src/persistence/policy.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
-import { authenticate, effectAuthority, now, planAuthority } from '../contracts/fixtures.ts';
+import { authenticate, effectAuthority, evidence, now, planAuthority } from '../contracts/fixtures.ts';
 
 void test('D-40 reconcile derives the receipt kind from the stored lease before readback', async () => {
   const { recordedIntent, lease } = effectAuthority(planAuthority(), null);
@@ -53,7 +54,7 @@ void test('D-40 reconcile derives the receipt kind from the stored lease before 
   }
 });
 
-void test('G4S4B-F-01 a reconcile grant applies to one Goal, Plan and Task', async () => {
+void test('G4S4B-F-01 a reconcile grant applies to one Goal, Plan and Task', async t => {
   const { recordedIntent } = effectAuthority(planAuthority(), null);
   const { scope, goalId, planId, taskId } = recordedIntent.path;
   const resource = { kind: 'task', scope, resourceId: canonicalDigest({ goalId, planId, taskId }) } as const;
@@ -102,6 +103,25 @@ void test('G4S4B-F-01 a reconcile grant applies to one Goal, Plan and Task', asy
     await assert.rejects(effects.reconcile(caller, active, readback), denied);
   }
   assert.equal(callbacks, 1);
+  active = attempt;
+
+  await t.test('GAP 104: malformed attempt stops before any reconciliation transaction or readback', async t => {
+    const run = t.mock.method(broker, 'run');
+    await assert.rejects(effects.reconcile(caller, { ...attempt, sequence: '1' } as unknown as DeliveryAttempt,
+      () => assert.fail('read back an invalid attempt')), ZodError);
+    assert.equal(run.mock.callCount(), 0);
+  });
+
+  await t.test('GAP 104: malformed readback stops before commitReadback', async t => {
+    type Observation = Awaited<ReturnType<Parameters<Effects['reconcile']>[2]>>;
+    const malformed = { kind: 'single_match', receipt: { ...evidence, revision: '1' } };
+    const readback = t.mock.fn(() => Promise.resolve(malformed as unknown as Observation));
+    const commitReadback = t.mock.fn(() => Promise.resolve());
+    await assert.rejects(effects.reconcile(caller, attempt, readback, commitReadback), ZodError);
+    assert.equal(readback.mock.callCount(), 1);
+    assert.equal(commitReadback.mock.callCount(), 0);
+    assert.equal(commits, 2, 'only the authorization transaction committed');
+  });
 });
 
 void test('G4S4B-F-04 reconcile without a grant rejects before any target lookup', async () => {

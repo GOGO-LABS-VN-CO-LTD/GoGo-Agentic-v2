@@ -121,7 +121,8 @@ export async function recordDecision(ctx: QueueCtx, run: CheckRun, decision: Dec
   await appendOp(ctx, { schemaVersion: ledgerSchemaVersion, type: 'snapshot', opId, ...ctx.subject, decision });
 }
 
-export type Held = { opId: string; leaseUntil: number; history: History; confirmationFailure?: string; acknowledged?: { id: number; decision: Decision } };
+export type Held = { opId: string; leaseUntil: number; history: History; confirmationFailure?: string;
+  acknowledged?: { run: CheckRun; decision: Decision } };
 
 /**
  * Run `body` as the single writer for the subject. `lowerAll` is the fail-closed action used to

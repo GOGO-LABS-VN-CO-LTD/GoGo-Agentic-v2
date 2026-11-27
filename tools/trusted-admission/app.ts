@@ -1,4 +1,5 @@
 import { createPrivateKey, sign } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { checkRunSchema } from './ledger.ts';
 import type { CheckRun } from './ledger.ts';
@@ -94,7 +95,7 @@ export interface ChecksApi {
   list(sha: string, name: string): Promise<CheckRun[]>;
   get(checkRunId: number): Promise<CheckRun>;
   create(sha: string, body: CheckWrite): Promise<CheckRun>;
-  update(checkRunId: number, body: CheckWrite): Promise<CheckRun>;
+  update(checkRunId: number, body: CheckWrite, previous?: CheckRun): Promise<CheckRun>;
 }
 
 // Explicit fields, no parameter properties: Node 22 strip-only type stripping rejects them (TA3-F-01).
@@ -104,7 +105,7 @@ export class RestChecks implements ChecksApi {
   private readonly appId: number;
   private readonly readToken: string;
   private readonly writeToken: string | null;
-  private readonly visibilityDeadlines = new Map<number, number>();
+  private readonly visibility = new Map<number, { deadline: number; previous?: CheckRun }>();
 
   constructor(fetcher: Fetch, repository: string, appId: number, readToken: string, writeToken: string | null) {
     this.repoApi = `${api}/repos/${repository}`;
@@ -134,15 +135,22 @@ export class RestChecks implements ChecksApi {
 
   async get(checkRunId: number): Promise<CheckRun> {
     const url = `${this.repoApi}/check-runs/${id.parse(checkRunId)}`;
-    const deadline = this.visibilityDeadlines.get(checkRunId) ?? 0;
+    const visibility = this.visibility.get(checkRunId);
+    const deadline = visibility?.deadline ?? 0;
     for (let delay = 100; ; delay = Math.min(delay * 2, 1000)) {
-      try {
-        return checkRunSchema.parse(await call(this.fetcher, url, `Bearer ${this.readToken}`));
-      } catch (error) {
-        if (!(error instanceof GitHubNotFound) || performance.now() + delay >= deadline) throw error;
+      const result = await call(this.fetcher, url, `Bearer ${this.readToken}`)
+        .then(data => checkRunSchema.parse(data)).catch((error: unknown) => {
+          if (error instanceof GitHubNotFound) return error;
+          throw error;
+        });
+      // Only the exact pre-PATCH version can be explained by read-after-write lag.
+      if (!(result instanceof GitHubNotFound) && !isDeepStrictEqual(result, visibility?.previous)) return result;
+      if (performance.now() + delay < deadline) {
         await sleep(delay);
-        if (performance.now() >= deadline) throw error;
+        if (performance.now() < deadline) continue;
       }
+      if (result instanceof GitHubNotFound) throw result;
+      return result; // Let the caller report its normal read-back mismatch.
     }
   }
 
@@ -157,11 +165,18 @@ export class RestChecks implements ChecksApi {
     return `Bearer ${this.writeToken}`;
   }
 
-  private acknowledge(run: CheckRun, body: CheckWrite, sha?: string, checkRunId?: number): CheckRun {
+  private acknowledge(run: CheckRun, body: CheckWrite, sha: string | undefined, checkRunId?: number,
+    previous?: CheckRun): CheckRun {
     if (run.app?.id === this.appId && run.url === `${this.repoApi}/check-runs/${run.id}` &&
         run.name === body.name && run.external_id === body.external_id &&
         (sha === undefined || run.head_sha === sha) && (checkRunId === undefined || run.id === checkRunId)) {
-      this.visibilityDeadlines.set(run.id, performance.now() + checkVisibilityBudgetMs);
+      const deadline = performance.now() + checkVisibilityBudgetMs;
+      const before = previous && checkRunSchema.parse(previous);
+      const stale = before && before.id === run.id && before.url === run.url && before.app?.id === this.appId &&
+        before.head_sha === run.head_sha && run.status === (body.conclusion === null ? 'queued' : 'completed') &&
+        run.conclusion === body.conclusion && run.output.title === body.title && run.output.summary === body.summary &&
+        !isDeepStrictEqual(before, run);
+      this.visibility.set(run.id, { deadline, ...(stale ? { previous: before } : {}) });
     }
     return run;
   }
@@ -172,9 +187,9 @@ export class RestChecks implements ChecksApi {
     return this.acknowledge(run, body, sha);
   }
 
-  async update(checkRunId: number, body: CheckWrite): Promise<CheckRun> {
+  async update(checkRunId: number, body: CheckWrite, previous?: CheckRun): Promise<CheckRun> {
     const run = checkRunSchema.parse(await call(this.fetcher, `${this.repoApi}/check-runs/${id.parse(checkRunId)}`,
       this.token(), { method: 'PATCH', body: this.body(body) }));
-    return this.acknowledge(run, body, undefined, checkRunId);
+    return this.acknowledge(run, body, undefined, checkRunId, previous);
   }
 }

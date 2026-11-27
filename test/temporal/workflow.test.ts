@@ -1,3 +1,4 @@
+import { base, recordedIncidentSnapshot, stop } from './fixtures/recorded-incident.ts';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { Metadata, status as grpcStatus } from '@grpc/grpc-js';
@@ -401,10 +402,6 @@ void test('Workflow behavior on the pinned Temporal server', {
       if (recovery?.kind !== 'Parked' || !recovery.incident) assert.fail('expected an incident at a parked step');
       return { incidentId: recovery.incident.id, parkGeneration: recovery.parkGeneration };
     };
-    const stop = { kind: 'event', sequence: 2, fingerprint: 'f'.repeat(64), control: { kind: 'stop' } } satisfies Pending;
-    const base: Snapshot = { goal: 'a'.repeat(64), lineage: null, reasoningQueue: '', wake: 0, fence: false,
-      phase: 'intake', wait: null, pausedFrom: null, reasoning: false, admission: false, pending: null,
-      cursor: { sequence: 1, token: 'a'.repeat(64) }, recovery: { kind: 'Active', generation: 0, parkGeneration: 0 } };
     const permissionDenied = () => {
       throw ApplicationFailure.nonRetryable('Goal activity requires operator recovery', 'GOAL_AUTHORITY_REVOKED');
     };
@@ -509,23 +506,18 @@ void test('Workflow behavior on the pinned Temporal server', {
     for (const operation of ['lookup', 'cleanup'] as const) {
       await t.test(`RecordedIncidentStillDiscoverableAfterLookupOrCleanupFailure (${operation})`, async st => {
         const id = `recorded-incident-${operation}`;
-        const turn = { trigger: base.cursor, generation: 1, incidentId: '01d8b2e5-3ab6-4994-864f-f71852905538' };
-        const incident: Incident = { id: turn.incidentId, generation: 2, operation: 'commit', mode: 'hard',
-          reason: 'GOAL_SCHEMA_MISMATCH', hold: true, notice: turn.incidentId, turn };
+        const continuation = recordedIncidentSnapshot(operation, operatorQueue);
         const activities = { ...recoveryReceipts,
           lookupRecovery: operation === 'lookup' ? permissionDenied : recoveryReceipts.lookupRecovery,
           cleanupRecovery: operation === 'cleanup' ? permissionDenied : recoveryReceipts.cleanupRecovery,
         } satisfies Partial<RecoveryActivities>;
         const worker = await Worker.create({ ...workerOptions, taskQueue: operatorQueue, activities });
         await worker.runUntil(async () => {
-          const run = await startWith(id, { ...base, reasoningQueue: operatorQueue, pending: stop,
-            recovery: { kind: 'Active', generation: 2, parkGeneration: 0, incident,
-              ...(operation === 'cleanup' ? { cleanup: { anchor: { ref: { goal: base.goal, lineage: incident.id }, cursor: base.cursor }, turn } } : {}),
-            } }, operatorQueue);
+          const run = await startWith(id, continuation, operatorQueue);
           try {
             const snapshot = await waitFor(run, AbortSignal.any([st.signal, AbortSignal.timeout(12_000)]), parkedFor(operation));
             assert.deepEqual(snapshot.pending, stop);
-            assert.equal(snapshot.recovery?.incident?.notice, incident.notice);
+            assert.equal(snapshot.recovery?.incident?.notice, continuation.recovery.incident.notice);
             assert.equal(snapshot.recovery?.kind === 'Parked' && snapshot.recovery.failure.reason, 'GOAL_AUTHORITY_REVOKED');
             assert.equal(snapshot.recovery?.kind === 'Parked' && snapshot.recovery.action, 'redrive');
             const signal = AbortSignal.any([st.signal, AbortSignal.timeout(12_000)]);
@@ -535,7 +527,7 @@ void test('Workflow behavior on the pinned Temporal server', {
               for await (const entry of listParkedGoalWorkflows(client, operatorEnv, gogo)) {
                 if (entry.workflowId !== run.workflowId || entry.kind !== 'parked') continue;
                 assert.equal(entry.operation, operation);
-                assert.equal(entry.incident?.notice, incident.notice);
+                assert.equal(entry.incident?.notice, continuation.recovery.incident.notice);
                 assert.equal(entry.pendingSequence, stop.sequence);
                 assert.equal(entry.permittedAction, 'redrive');
                 found = true;

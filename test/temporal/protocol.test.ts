@@ -1,3 +1,5 @@
+import { recordedIncidentSnapshot } from './fixtures/recorded-incident.ts';
+import { goalStartSchema } from '../../src/temporal/workflows/schema.ts';
 import assert from 'node:assert/strict';
 import { WorkflowClient } from '@temporalio/client';
 import type { Client } from '@temporalio/client';
@@ -75,6 +77,14 @@ void test('inventory 109: workflow rejects malformed starts and invalid continua
       });
     }
   } finally { Reflect.deleteProperty(globalThis, '__TEMPORAL_ACTIVATOR__'); }
+});
+
+void test('recorded incident cleanup continuation passes workflow start validation', () => {
+  const continuation = recordedIncidentSnapshot('cleanup', 'operator');
+  const { goal, reasoningQueue, recovery } = continuation;
+  goalStartSchema.parse({ goal, reasoningQueue, continuation });
+  assert.deepEqual(recovery.cleanup?.anchor.ref, { goal, lineage: continuation.lineage });
+  assert.notEqual(continuation.lineage, recovery.incident.id);
 });
 
 void test('inventory 114: dispatch query denies an incomplete snapshot and accepts a legacy snapshot', async () => {

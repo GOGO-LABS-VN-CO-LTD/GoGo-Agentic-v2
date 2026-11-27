@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
-import { LifecycleRecordSchema } from '../contracts/lifecycle.ts';
+import { LifecycleRecordSchema, WorkerControlSchema } from '../contracts/lifecycle.ts';
 import type { EvidenceRef, Product } from '../contracts/scope.ts';
 import { digest, id, revision } from '../contracts/scope.ts';
 import type { Event } from '../contracts/domain.ts';
@@ -17,6 +17,11 @@ export const readbackSchema = z.strictObject({ sequence: revision, generation: r
 export const reasoningAnchorSchema = anchorSchema.extend({ trigger: cursorSchema.optional(), turn: turnSchema.optional() }).refine(
   ({ cursor, trigger, turn }) => !turn || (turn.trigger.sequence === (trigger ?? cursor).sequence
     && turn.trigger.token === (trigger ?? cursor).token), 'reasoning_trigger_mismatch');
+export const reasoningResultSchema = z.union([
+  WorkerControlSchema.refine(result => result.kind === 'reasoned'),
+  z.strictObject({ kind: z.literal('invalid_input'), code: z.string() }),
+  z.enum(['queued', 'rejected', 'reconciliation_required']),
+]);
 export const waitRefSchema = z.strictObject({
   kind: z.enum(['question', 'handoff', 'approval', 'timer']), digest, epoch: revision, deadlineMs: revision, recipientDigest: digest.optional(),
 });

@@ -8,6 +8,8 @@ Baseline `master@0072f72` on 2026-11-19, following A1 rev1 and the GOGO-LABS-VN-
 
 The 14 first-parent deltas in `9faf52c..93e33d7` link to the behavior in the [baseline parity inventory](parity/v1-parity-inventory.md). The DoD column specifies the delta regression vector. Of these deltas, 12 are must port and two are already covered (#229 and #237). Coverage describes the implementation mapping. Each vector needs a receipt from its V2 caller on the applicable revision.
 
+For these deltas, use `OPEN — <pending vector>` or `BLOCKED — <blocker>` until there is evidence. Record a passing vector as `` PASS — caller: `<V2 entry point>`, receipt: `<run or artifact reference>`, revision: `<full V2 commit SHA>` ``. The offline check validates the evidence fields and SHA format.
+
 | V1 PR / commit | Observable V1 delta | Classification | Accountable V2 issue | DoD and regression evidence required | Baseline parity ID | V2 caller and vector status |
 | --- | --- | --- | --- | --- | --- | --- |
 | GOGO-LABS-VN-CO-LTD/GoGo-Agentic#162 · `f54c326` | PR update links the worktree to the configured repository, so trusted check containers see real Git metadata. The engine stages only resolved conflict paths, including deletions, and identifies runner/environment failures separately. | must port | #19 | Reproduce BE#914 against a real conflicted index. Check repeated formatter/generator/check passes, resolved deletion and no unrelated staged changes. Collect #20 trusted check and environment classification receipts. `src/goal-pr-update.js:244–280,319–326`, `src/goal-execution.js:21`, `test/144-pr-update.test.js`. |

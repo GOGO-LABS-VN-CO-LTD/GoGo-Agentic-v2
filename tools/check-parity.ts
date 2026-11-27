@@ -158,7 +158,7 @@ function checkDeltas(docs: string, inventory: Parity): void {
 
   const commits: string[] = [];
   for (const line of markdown.split('\n').filter((line) => /^\| (?!V1 PR \/ commit |---)/.test(line))) {
-    const [pr, behavior, classification, owner, evidence, parityLink, caller] = line.trimEnd().slice(2, -2).split(' | ');
+    const [pr, behavior, classification, owner, evidence, parityLink, vectorStatus] = line.trimEnd().slice(2, -2).split(' | ');
     const [issue, revision] = pr?.split(' · `') ?? [];
     const prefix = /^([a-f0-9]{7,40})`/.exec(revision ?? '')?.[1];
     const matches = history.commits.filter((commit) => prefix && commit.sha.startsWith(prefix));
@@ -184,7 +184,15 @@ function checkDeltas(docs: string, inventory: Parity): void {
       if (id !== expectedParity || row.accountable_v2_issue !== owner) {
         throw new Error(`${shortSha}: V1 parity link must match the delta vector and owner (expected ${expectedParity})`);
       }
-      if (!caller?.trim()) throw new Error(`${shortSha}: missing V2 caller or pending vector`);
+      const status = vectorStatus?.trim() ?? '';
+      if (/^PASS\b/.test(status)) {
+        const [, caller, receipt, revision] = /^PASS — caller: `([^`]+)`, receipt: `([^`]+)`, revision: `([^`]+)`$/.exec(status) ?? [];
+        if (!caller?.trim() || !receipt?.trim() || !sha.safeParse(revision).success) {
+          throw new Error(`${shortSha}: PASS requires a V2 caller, receipt and full V2 revision SHA`);
+        }
+      } else if (!/^(?:OPEN|BLOCKED) — \S/.test(status)) {
+        throw new Error(`${shortSha}: expected PASS with evidence or OPEN/BLOCKED with a pending vector`);
+      }
     }
     commits.push(recorded.sha);
   }

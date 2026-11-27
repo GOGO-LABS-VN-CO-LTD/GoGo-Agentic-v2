@@ -30,7 +30,7 @@ jobs:
       (github.event.action != 'edited' || github.event.changes.base)))
     # Issue #132 (Owner 2026-11-25): develop YAML, develop checkout, no candidate code, no App key.
     runs-on:
-      group: gogo-pool
+      group: gogo-admission-control
       labels: [self-hosted, macOS, ARM64, gogo-shared]
     timeout-minutes: 8
     steps:

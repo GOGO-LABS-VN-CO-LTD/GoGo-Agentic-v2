@@ -37,7 +37,7 @@ Run `npm run advise:v1-deltas -- /path/to/GoGo-Agentic` at each group gate and b
 
 ## Runner and evidence
 
-When selected, `v2` checks out the exact event head and runs the root package in the pinned Linux `node:22.22.2` image on Blacksmith (TA-HOST-132). Installation needs registry access in CI. Candidate jobs have `contents: read`. Receipt lookup and aggregate verification use `actions: read` on Blacksmith. The trusted admission `request`, `plan`, `collect`, `verify` and E2E jobs run on the Mac mini `gogo-pool`.
+When selected, `v2` checks out the exact event head and runs the root package in the pinned Linux `node:22.22.2` image on Blacksmith (TA-HOST-132). Installation needs registry access in CI. Candidate jobs have `contents: read`. Receipt lookup and aggregate verification use `actions: read` on Blacksmith. The trusted admission `request`, `plan`, `collect`, `verify` and E2E jobs run on the Mac mini in the dedicated runner group `gogo-admission-control`, restricted by the Owner to this repository and its develop workflows (TA-HOST-132).
 
 Receipt lookup runs before the per-SHA job lock. If two runs miss the same receipt, both can execute the gate in sequence and spend extra runner minutes. Rechecking under that lock would require Actions API access in a candidate job or moving the lock around both lookup and execution. The duplicate gate still has to pass. A reuse hit logs the original run ID. Preserve the verification run and record reuse, cancellation and retry outcomes. Where branch protection is unavailable, verify and record the exact-head job manually.
 

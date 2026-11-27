@@ -14,7 +14,7 @@ jobs:
       github.event.workflow_run.display_title != 'Trusted admission executor skipped'
     # Issue #132 (Owner 2026-11-25): develop YAML and checkout only, no candidate code, no App key.
     runs-on:
-      group: gogo-pool
+      group: gogo-admission-control
       labels: [self-hosted, macOS, ARM64, gogo-shared]
     timeout-minutes: 8
     steps:

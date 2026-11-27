@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { test } from 'node:test';
+import { ZodError } from 'zod';
 import { canonicalDigest, canonicalize, sha256 } from '../../src/contracts/digests.ts';
 import { normalizeCliUsage } from '../../src/contracts/usage.ts';
 import type { UsageSettlement, UsageUnit } from '../../src/contracts/usage.ts';
@@ -187,6 +188,18 @@ void test('B3 both arms are blinded and Owner calibration can be independently c
   const ownerScores = [{ pairId, first: marks(0.5), second: marks(1) }];
   assert.deepEqual(calibrationAgreement(receipt.calibrationJudgeScores, ownerScores),
     { ratings: 16, meanAbsoluteError: 0.25, exactAgreement: 0.5 });
+});
+
+void test('GAP 155: calibration rejects malformed ballots and incompatible pair IDs', () => {
+  const ballot = { pairId: hash, first: marks(1), second: marks(0.5) };
+  const malformed = { ...ballot, first: { ...ballot.first, [dimensions[0]]: '1' } };
+  assert.throws(() => calibrationAgreement([malformed], [ballot]), ZodError);
+  assert.throws(() => calibrationAgreement([ballot], [malformed]), ZodError);
+
+  const other = { ...ballot, pairId: canonicalDigest('other pair') };
+  assert.throws(() => calibrationAgreement([ballot], [other]), /benchmark_calibration_mismatch/);
+  assert.throws(() => calibrationAgreement([ballot, ballot], [ballot, other]), /benchmark_calibration_mismatch/);
+  assert.throws(() => calibrationAgreement([ballot, other], [ballot, ballot]), /benchmark_calibration_mismatch/);
 });
 
 void test('B4 judge participation in either observed arm invalidates the comparison, including a changed served route', async () => {

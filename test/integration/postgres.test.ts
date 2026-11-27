@@ -5191,7 +5191,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
   await t.test('G2 #8 Goal-bound planner evidence through production reasoning', async suite => {
     const database = pool();
+    suite.after(() => close(database));
     const application = pool('test', 'app', 4);
+    suite.after(() => close(application));
     const broker = fixtureBroker(application, journal);
     const bindings = await seedReasoningScope(database, gogo, journal);
     const gate = new PolicyGate(new PrincipalBroker(application, journal, fixtureDeployment,

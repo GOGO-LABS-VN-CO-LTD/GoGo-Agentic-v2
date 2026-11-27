@@ -447,6 +447,12 @@ void test('S3 App JWT is RS256 from a throwaway key and the installation token i
   assert.equal(await installationToken(respond(good), appId, pem, 'example/repository', 819, t0), 'ghs_throwaway');
   assert.deepEqual(calls[1], { url: 'https://api.github.com/app/installations/184311075/access_tokens',
     body: { repository_ids: [819], permissions: { checks: 'write' } } });
+  const missing: string[] = [];
+  await assert.rejects(installationToken(input => {
+    missing.push(input instanceof Request ? input.url : input.toString());
+    return Promise.resolve(new Response(null, { status: 404 }));
+  }, appId, pem, 'example/repository', 819, t0), /GitHub App request failed \(404\)/);
+  assert.deepEqual(missing, [`${repoApi}/installation`]);
   await assert.rejects(installationToken(respond(good, 1), appId, pem, 'example/repository', 819, t0));
   await assert.rejects(installationToken(respond({ ...good, permissions: { checks: 'write', contents: 'write' } }),
     appId, pem, 'example/repository', 819, t0));
@@ -1578,6 +1584,153 @@ void test('F09 acknowledged POST: cleanup reads the accepted ID even while LIST 
   checks.failReadBack = 1;
   await assert.rejects(pub(ctx, receipt(false)), /read-back timed out/);
   assert.deepEqual(checks.canonical().map(run => run.conclusion), ['failure']);
+});
+
+void test('#153 a GET 404 after a POST or PATCH retries only the written ID', async () => {
+  const { checks } = setup();
+  const body: CheckWrite = { name: ledgerName('develop'), external_id: 'entry', conclusion: 'neutral',
+    title: 'entry', summary: '{}' };
+  const run = checks.insert(candidate, body);
+  const requests: string[] = [];
+  let reads = 0;
+  const api = new RestChecks((input, init) => {
+    const url = input instanceof Request ? input.url : input.toString();
+    requests.push(`${init?.method} ${url}`);
+    if (init?.method === 'GET' && (url !== run.url || reads++ % 2 === 0)) {
+      return Promise.resolve(new Response(null, { status: 404 }));
+    }
+    return Promise.resolve(Response.json(run));
+  }, 'example/repository', appId, 'read', 'write');
+  await api.create(candidate, body);
+  await assert.rejects(api.get(run.id + 1), /GitHub App request failed \(404\)/);
+  assert.deepEqual(await api.get(run.id), checkRunSchema.parse(run));
+  await api.update(run.id, body);
+  assert.deepEqual(await api.get(run.id), checkRunSchema.parse(run));
+  assert.deepEqual(requests, [`POST ${repoApi}/check-runs`, `GET ${repoApi}/check-runs/${run.id + 1}`,
+    `GET ${run.url}`, `GET ${run.url}`, `PATCH ${run.url}`, `GET ${run.url}`, `GET ${run.url}`]);
+});
+
+void test('#153 a persistent GET 404 exhausts the short budget without replaying the POST', async t => {
+  const { checks } = setup();
+  const body: CheckWrite = { name: ledgerName('develop'), external_id: 'entry', conclusion: 'neutral',
+    title: 'entry', summary: '{}' };
+  const run = checks.insert(candidate, body);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: t0 });
+  t.mock.method(performance, 'now', () => Date.now() - t0.getTime());
+  let writes = 0;
+  const reads: number[] = [];
+  const api = new RestChecks((_url, init) => {
+    if (init?.method === 'POST') {
+      writes++;
+      return Promise.resolve(Response.json(run));
+    }
+    reads.push(Date.now() - t0.getTime());
+    return Promise.resolve(new Response(null, { status: 404 }));
+  }, 'example/repository', appId, 'read', 'write');
+  await api.create(candidate, body);
+  const rejection = assert.rejects(api.get(run.id), /GitHub App request failed \(404\)/);
+  for (let step = 0; step < 101; step++) {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    t.mock.timers.tick(100);
+  }
+  await rejection;
+  assert.equal(writes, 1);
+  assert.ok(reads.length > 1);
+  assert.ok(reads.every(time => time < 10_000));
+});
+
+void test('#154 F-02 an acknowledged GET near the retry deadline can return a slow 200', async t => {
+  const { checks } = setup();
+  const body: CheckWrite = { name: ledgerName('develop'), external_id: 'entry', conclusion: 'neutral',
+    title: 'entry', summary: '{}' };
+  const run = checks.insert(candidate, body);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: t0 });
+  t.mock.method(performance, 'now', () => Date.now() - t0.getTime());
+  const timeout = t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), ms);
+    return controller.signal;
+  });
+  const api = new RestChecks((_url, init) => {
+    if (init?.method === 'PATCH') return Promise.resolve(Response.json(run));
+    return new Promise<Response>((resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      setTimeout(() => resolve(Response.json(run)), 9_000);
+    });
+  }, 'example/repository', appId, 'read', 'write');
+  await api.update(run.id, body);
+  t.mock.timers.tick(7_800);
+  const read = api.get(run.id);
+  t.mock.timers.tick(9_000);
+  assert.deepEqual(await read, checkRunSchema.parse(run));
+  assert.deepEqual(timeout.mock.calls.map(call => call.arguments[0]), [30_000, 30_000]);
+});
+
+void test('#153 a lagging canonical LIST still confirms the acknowledged success', async () => {
+  const { ctx, checks } = setup();
+  const list = checks.list.bind(checks);
+  checks.list = (sha, name) => name === canonicalName('develop') ? Promise.resolve([]) : list(sha, name);
+  assert.equal((await pub(ctx, receipt(false))).admit, true);
+  assert.deepEqual(checks.canonical().map(run => run.conclusion), ['success']);
+});
+
+void test('#153 cleanup reuses an acknowledged denial when LIST misses it', async () => {
+  const { ctx, checks } = setup();
+  const list = checks.list.bind(checks);
+  checks.list = (sha, name) => name === canonicalName('develop') ? Promise.resolve([]) : list(sha, name);
+  checks.failReadBack = 1;
+  await assert.rejects(markPending(ctx, receipt().controllerArtifact, 7), /read-back timed out/);
+  assert.deepEqual(checks.canonical().map(run => run.conclusion), ['failure']);
+});
+
+void test('#154 F-01 cleanup reuses the patched canonical after read-back exhausts 404 retries', async t => {
+  const { ctx, checks } = setup();
+  const name = canonicalName('develop');
+  const existing = checks.insert(candidate, { name, external_id: 'canonical', conclusion: 'success',
+    title: 'Admitted', summary: '{}' });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: t0 });
+  t.mock.method(performance, 'now', () => Date.now() - t0.getTime());
+  const list = checks.list.bind(checks);
+  const get = checks.get.bind(checks);
+  const update = checks.update.bind(checks);
+  let patched = false;
+  let cleanupListed = false;
+  const failedReads: number[] = [];
+  const cleanupReads: string[] = [];
+  const api = new RestChecks(async (url, init) => {
+    if (init?.method === 'PATCH') {
+      patched = true;
+      return Response.json(await get(existing.id));
+    }
+    if (!cleanupListed) {
+      failedReads.push(performance.now());
+      return new Response(null, { status: 404 });
+    }
+    assert.ok(typeof url === 'string');
+    cleanupReads.push(url);
+    return Response.json(await get(existing.id));
+  }, 'example/repository', appId, 'read', 'write');
+  checks.list = (sha, checkName) => {
+    if (checkName !== name || !patched) return list(sha, checkName);
+    cleanupListed = true;
+    return Promise.resolve([]);
+  };
+  checks.get = id => id === existing.id ? api.get(id) : get(id);
+  checks.update = async (id, body) => {
+    const written = await update(id, body);
+    return id === existing.id ? api.update(id, body) : written;
+  };
+
+  const rejection = assert.rejects(markPending(ctx, receipt().controllerArtifact, 7), /GitHub App request failed \(404\)/);
+  for (let step = 0; step < 101; step++) {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    t.mock.timers.tick(100);
+  }
+  await rejection;
+  assert.ok(cleanupListed);
+  assert.ok(failedReads.length > 1 && (failedReads.at(-1) ?? 0) >= 7_000);
+  assert.deepEqual(checks.canonical().map(run => [run.id, run.conclusion]), [[existing.id, 'failure']]);
+  assert.deepEqual(cleanupReads, [existing.url, existing.url]);
 });
 
 // TAS4-F-02: master has no workflow of its own, so its tip is watched from protected develop: a PR

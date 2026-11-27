@@ -13,6 +13,8 @@ type Fetch = typeof fetch;
 const id = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const api = 'https://api.github.com';
 const headers = { accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' };
+const checkVisibilityBudgetMs = 8_000;
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 const base64url = (value: Buffer | string) => Buffer.from(value).toString('base64url');
 
@@ -35,7 +37,10 @@ export class RetryableChecksError extends Error {
   }
 }
 
-async function call(fetcher: Fetch, url: string, authorization: string, init: { method?: string; body?: unknown } = {}) {
+class GitHubNotFound extends Error {}
+
+async function call(fetcher: Fetch, url: string, authorization: string,
+  init: { method?: string; body?: unknown } = {}) {
   const response = await fetcher(url, {
     method: init.method ?? 'GET', redirect: 'error', signal: AbortSignal.timeout(30_000),
     headers: { ...headers, authorization, ...(init.body === undefined ? {} : { 'content-type': 'application/json' }) },
@@ -52,6 +57,7 @@ async function call(fetcher: Fetch, url: string, authorization: string, init: { 
     const retryAt = Math.max(after, until) || now + (limited ? 60_000 : 1000);
     throw new RetryableChecksError(`GitHub App request failed (${response.status})`, retryAt);
   }
+  if (response.status === 404) throw new GitHubNotFound('GitHub App request failed (404)');
   if (!response.ok) throw new Error(`GitHub App request failed (${response.status})`);
   return response.json() as Promise<unknown>;
 }
@@ -98,6 +104,7 @@ export class RestChecks implements ChecksApi {
   private readonly appId: number;
   private readonly readToken: string;
   private readonly writeToken: string | null;
+  private readonly visibilityDeadlines = new Map<number, number>();
 
   constructor(fetcher: Fetch, repository: string, appId: number, readToken: string, writeToken: string | null) {
     this.repoApi = `${api}/repos/${repository}`;
@@ -126,8 +133,17 @@ export class RestChecks implements ChecksApi {
   }
 
   async get(checkRunId: number): Promise<CheckRun> {
-    return checkRunSchema.parse(await call(this.fetcher, `${this.repoApi}/check-runs/${id.parse(checkRunId)}`,
-      `Bearer ${this.readToken}`));
+    const url = `${this.repoApi}/check-runs/${id.parse(checkRunId)}`;
+    const deadline = this.visibilityDeadlines.get(checkRunId) ?? 0;
+    for (let delay = 100; ; delay = Math.min(delay * 2, 1000)) {
+      try {
+        return checkRunSchema.parse(await call(this.fetcher, url, `Bearer ${this.readToken}`));
+      } catch (error) {
+        if (!(error instanceof GitHubNotFound) || performance.now() + delay >= deadline) throw error;
+        await sleep(delay);
+        if (performance.now() >= deadline) throw error;
+      }
+    }
   }
 
   private body(body: CheckWrite) {
@@ -141,13 +157,24 @@ export class RestChecks implements ChecksApi {
     return `Bearer ${this.writeToken}`;
   }
 
+  private acknowledge(run: CheckRun, body: CheckWrite, sha?: string, checkRunId?: number): CheckRun {
+    if (run.app?.id === this.appId && run.url === `${this.repoApi}/check-runs/${run.id}` &&
+        run.name === body.name && run.external_id === body.external_id &&
+        (sha === undefined || run.head_sha === sha) && (checkRunId === undefined || run.id === checkRunId)) {
+      this.visibilityDeadlines.set(run.id, performance.now() + checkVisibilityBudgetMs);
+    }
+    return run;
+  }
+
   async create(sha: string, body: CheckWrite): Promise<CheckRun> {
-    return checkRunSchema.parse(await call(this.fetcher, `${this.repoApi}/check-runs`, this.token(),
+    const run = checkRunSchema.parse(await call(this.fetcher, `${this.repoApi}/check-runs`, this.token(),
       { method: 'POST', body: { head_sha: sha, ...this.body(body) } }));
+    return this.acknowledge(run, body, sha);
   }
 
   async update(checkRunId: number, body: CheckWrite): Promise<CheckRun> {
-    return checkRunSchema.parse(await call(this.fetcher, `${this.repoApi}/check-runs/${id.parse(checkRunId)}`,
+    const run = checkRunSchema.parse(await call(this.fetcher, `${this.repoApi}/check-runs/${id.parse(checkRunId)}`,
       this.token(), { method: 'PATCH', body: this.body(body) }));
+    return this.acknowledge(run, body, undefined, checkRunId);
   }
 }

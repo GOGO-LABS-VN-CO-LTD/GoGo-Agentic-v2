@@ -39,6 +39,7 @@ type Canonical = { run: CheckRun; decision: Decision | null };
 const canonicalExternalId = 'canonical';
 const retiredExternalId = 'retired';
 const draftPending = 'PR is a draft; waiting for ready_for_review';
+const acknowledgedCanonicalIds = new WeakMap<Ctx, number>();
 
 export function loadApprovalPolicy(file = approvalPolicyPath): ApprovalPolicy {
   return approvalPolicySchema.parse(JSON.parse(readFileSync(file, 'utf8')));
@@ -47,6 +48,11 @@ export function loadApprovalPolicy(file = approvalPolicyPath): ApprovalPolicy {
 async function canonicalChecks(ctx: Ctx, acknowledgedId?: number): Promise<Canonical[]> {
   const name = canonicalName(ctx.subject.target);
   const runs = await ctx.checks.list(ctx.subject.candidateSha, name);
+  // Keep an authenticated write ID available for confirmation and cleanup, even for a denial.
+  const writtenId = acknowledgedCanonicalIds.get(ctx);
+  if (acknowledgedId === undefined && writtenId !== undefined && !runs.some(run => run.id === writtenId)) {
+    acknowledgedId = writtenId;
+  }
   // A just-accepted POST/PATCH may be missing or stale in LIST. Cleanup must cover its actual ID.
   if (acknowledgedId !== undefined) {
     const actual = await ctx.checks.get(acknowledgedId);
@@ -111,12 +117,11 @@ async function write(ctx: Ctx, existing: CheckRun | undefined, decision: Decisio
     : ctx.checks.create(ctx.subject.candidateSha, body)).catch((cause: unknown) => {
     throw new UnknownWrite('Canonical write outcome unknown', { cause });
   });
-  if (raise) {
-    if ((existing && written.id !== existing.id) || written.url !== `${ctx.checks.repoApi}/check-runs/${written.id}` ||
-        !authenticCheck(written, ctx.policy.appId, ctx.subject, body.name, ctx.checks.repoApi) ||
-        written.external_id !== canonicalExternalId) throw new UnknownWrite('Mis-bound canonical write acknowledgement');
-    raise.held.acknowledged = { id: written.id, decision };
-  }
+  if ((existing && written.id !== existing.id) || written.url !== `${ctx.checks.repoApi}/check-runs/${written.id}` ||
+      !authenticCheck(written, ctx.policy.appId, ctx.subject, body.name, ctx.checks.repoApi) ||
+      written.external_id !== canonicalExternalId) throw new UnknownWrite('Mis-bound canonical write acknowledgement');
+  acknowledgedCanonicalIds.set(ctx, written.id);
+  if (raise) raise.held.acknowledged = { id: written.id, decision };
   const back = await ctx.checks.get(written.id);
   const parsed = decisionSchema.safeParse(safeJson(back.output.summary));
   if (back.id !== written.id || (existing && back.id !== existing.id) ||
@@ -439,6 +444,7 @@ export async function reconcile(ctx: Ctx, verify: (executor: Attempt) => Promise
       if (back.id !== run.id || !authenticCheck(back, ctx.policy.appId, ctx.subject, retiredName, ctx.checks.repoApi) ||
           back.status !== 'completed' || back.external_id !== retiredExternalId || back.conclusion !== 'failure' ||
           back.output.summary !== body.summary) throw new Error('Retire read-back failed');
+      if (acknowledgedCanonicalIds.get(ctx) === run.id) acknowledgedCanonicalIds.delete(ctx);
       await recordDecision(ctx, back, decision);
     }
     if (survivor && survivor.external_id !== canonicalExternalId) {

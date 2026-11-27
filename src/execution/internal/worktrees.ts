@@ -10,6 +10,9 @@ import type { Scope } from '../../contracts/scope.ts';
 
 const oid = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
 const fullRef = z.string().regex(/^refs\/(?:heads|tags)\/[A-Za-z0-9][A-Za-z0-9._/-]*$/);
+const unmergedIndexRow = z.string()
+  .regex(/^(?:100644|100755|120000|160000) (?:[0-9a-f]{40}|[0-9a-f]{64}) [123]\t[^\0]+$/u)
+  .transform(row => row.slice(row.indexOf('\t') + 1));
 const absolutePath = z.string().refine(isAbsolute, 'absolute_path_required');
 const relativePath = z.string().min(1).max(512).refine(value => !isAbsolute(value)
   && !value.split(/[\\/]/u).some(part => part === '' || part === '.' || part === '..'), 'safe_relative_path_required');
@@ -189,5 +192,13 @@ export function trustedIndexPath(worktreeRoot: string): string {
 
 export function trustedConflictPaths(worktreeRoot: string): string[] {
   const output = execFileSync('git', ['-C', worktreeRoot, 'ls-files', '-u', '-z'], { encoding: 'utf8' });
-  return [...new Set(output.split('\0').filter(Boolean).map(line => line.split('\t', 2)[1]).filter((path): path is string => !!path))].sort();
+  const rows = output.split('\0');
+  if (rows.pop() !== '') throw new Error('invalid_git_unmerged_index');
+  const paths = new Set<string>();
+  for (const row of rows) {
+    const parsed = unmergedIndexRow.safeParse(row);
+    if (!parsed.success) throw new Error('invalid_git_unmerged_index');
+    paths.add(parsed.data);
+  }
+  return [...paths].sort();
 }

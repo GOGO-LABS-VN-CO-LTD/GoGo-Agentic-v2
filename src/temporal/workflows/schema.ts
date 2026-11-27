@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { GoalStateSchema } from '../../contracts/domain.ts';
 import { digest, revision } from '../../contracts/scope.ts';
 import { blockReasons } from './protocol.ts';
-import type { Incident, Operation, Recovery, Snapshot } from './protocol.ts';
+import type { GoalRef, Incident, Operation, Recovery, Snapshot } from './protocol.ts';
 
 export const cursorSchema = z.strictObject({ sequence: revision, token: digest.nullable() }).refine(
   cursor => (cursor.sequence === 0) === (cursor.token === null), 'invalid_cursor');
@@ -75,7 +75,27 @@ const recoverySchema = z.discriminatedUnion('kind', [
     kind: z.literal('Parked'), operation: operationSchema, failure: failureSchema,
     action: z.enum(['redrive', 'disposition', 'joint_restore']), probeAt: revision.exactOptional(), redriven: z.boolean().exactOptional(),
   }),
-]) satisfies z.ZodType<Recovery>;
+]).refine(recovery => recovery.kind !== 'Parked' || recovery.action !== 'redrive' || recovery.incident !== undefined,
+  { path: ['incident'], message: 'missing_redrive_incident' }) satisfies z.ZodType<Recovery>;
+
+function operationRef(operation: Operation): GoalRef {
+  if ('anchor' in operation) return operation.anchor.ref;
+  if ('step' in operation) return operation.step.ref;
+  return operation.ref;
+}
+
+function recoveryMatchesSnapshot({ goal, lineage, recovery }: Snapshot): boolean {
+  if (!recovery) return true;
+  const operations = [
+    'operation' in recovery ? recovery.operation : undefined,
+    recovery.inspection?.source,
+    recovery.inspection?.retry?.operation,
+    recovery.reasonOperation,
+    recovery.afterRecording?.operation,
+  ];
+  const refs = [recovery.cleanup?.anchor.ref, ...operations.map(operation => operation && operationRef(operation))];
+  return refs.every(ref => !ref || (ref.goal === goal && ref.lineage === lineage));
+}
 
 const reasoningQueueSchema = z.string().min(1);
 // Older runs omit the recovery driver state and newer bookkeeping fields.
@@ -90,7 +110,7 @@ export const snapshotSchema = z.strictObject({
   reasoningRetry: z.strictObject({ failures: revision, retryAt: revision, reason: BlockReasonSchema.exactOptional() }).exactOptional(),
   reconciliationPending: z.boolean().exactOptional(), stallPending: z.boolean().exactOptional(), recovery: recoverySchema.exactOptional(),
   pending: pendingSchema.nullable(), wake: revision,
-}) satisfies z.ZodType<Snapshot>;
+}).refine(recoveryMatchesSnapshot, { path: ['recovery'], message: 'invalid_recovery_goal_ref' }) satisfies z.ZodType<Snapshot>;
 
 export const goalStartSchema = z.object({
   goal: digest, reasoningQueue: reasoningQueueSchema, cancelling: z.boolean().optional(),

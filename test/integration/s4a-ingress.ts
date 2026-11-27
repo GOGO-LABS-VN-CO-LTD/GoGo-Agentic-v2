@@ -14,6 +14,7 @@ import type { ConnectionBroker, ConnectionPool, DenialAuthority } from '../../sr
 import { GoalIngress, scopedGoalCli } from '../../src/temporal/ingress.ts';
 import { REDRIVE_SIGNAL } from '../../src/temporal/workflows/protocol.ts';
 import { gogo, organization, productB } from '../contracts/fixtures.ts';
+import { parkedIncident, parkedSnapshot } from '../fixtures/parked-snapshot.ts';
 import { fixtureDeployment, provision, storeGrant } from './pg-fixture.ts';
 
 export async function assertRawGrantRefused(broker: ConnectionBroker, context: TenantContext,
@@ -84,20 +85,19 @@ export async function productBCliCase(db: ConnectionPool, app: ConnectionPool, j
     await assert.rejects(commands.execute(context, { ...command, path: { ...path, scope: gogo },
       goal: { ...goal, path: { ...path, scope: gogo } } }), PolicyDenied);
     const signals: string[] = [];
-    const incident = { incidentId: 'c497a8bb-91ed-4b36-ae6c-dc0faa0e22c2', parkGeneration: 1 };
     const recorder = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
       workflow: { getHandle: () => ({
         query: async () => {
           const committed = await withConnection(db, sql => sql.query(`SELECT target_digest FROM v2.policy_decisions
-            WHERE operation='goal.redrive' AND outcome='allow' AND correlation_id=$1`, [incident.incidentId + '/1']));
+            WHERE operation='goal.redrive' AND outcome='allow' AND correlation_id=$1`, [parkedIncident.incidentId + '/1']));
           assert.deepEqual(committed.rows, [{ target_digest: canonicalDigest({ kind: 'goal', scope: productB, resourceId: path.goalId }) }]);
-          return { recovery: { kind: 'Parked', action: 'redrive', incident: { id: incident.incidentId }, parkGeneration: 1 } };
+          return parkedSnapshot(fixtureDeployment.environmentId, path);
         },
         signal: (name: string) => { signals.push(name); return Promise.resolve(); },
       }) },
     } as unknown as Client;
     const ingress = new GoalIngress(principals.transactions, commands, recorder, fixtureDeployment.environmentId, policy);
-    const denial = await ingress.redrive(context, path, incident).then(() => assert.fail('unexpected redrive'), (error: unknown) => error);
+    const denial = await ingress.redrive(context, path, parkedIncident).then(() => assert.fail('unexpected redrive'), (error: unknown) => error);
     assert.ok(denial instanceof PolicyDenied);
     assert.deepEqual(signals, []);
     assert.deepEqual((await withConnection(db, sql => sql.query('SELECT operation,outcome,code FROM v2.policy_decisions WHERE decision_id=$1',
@@ -114,7 +114,7 @@ export async function productBCliCase(db: ConnectionPool, app: ConnectionPool, j
         label === 'mismatched-digest' ? sha256(label) : canonicalDigest(resource));
     }
     redriveGrant = 'control';
-    await ingress.redrive(context, path, incident);
+    await ingress.redrive(context, path, parkedIncident);
     assert.deepEqual(signals, [REDRIVE_SIGNAL]);
   }
   await withConnection(db, async sql => {

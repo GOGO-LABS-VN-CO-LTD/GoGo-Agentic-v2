@@ -7,17 +7,59 @@ import { once } from 'node:events';
 import { BRIDGE_PORT, bridge, PROXY_SOCKET, serveProxy } from './egress.ts';
 import { createConnection } from 'node:net';
 
-const [mode, ...args] = process.argv.slice(2);
 const TMPFS_MAGIC = 0x01021994;
 const MAX_CREDENTIAL_BYTES = 1024 * 1024;
-const credentialFile = (name: string | undefined) => {
-  if (name !== 'provider-auth' && name !== 'provider-token') throw new Error('invalid_credential_name');
-  return `${CREDENTIAL_DIRECTORY}/${name}`;
-};
+const FORBIDDEN_STATUS_LINE = Buffer.from('HTTP/1.1 403 Forbidden\r\n');
+type CredentialName = 'provider-auth' | 'provider-token';
+
+function parseEntry([mode, ...args]: string[]) {
+  const [value, ...argv] = args;
+  switch (mode) {
+    case 'credential-hold':
+    case 'probe':
+      if (args.length !== 0) throw new Error('invalid_container_arity');
+      return [mode] as const;
+    case 'credential-write':
+    case 'credential-probe':
+      if (args.length > 1) throw new Error('invalid_container_arity');
+      if (value !== 'provider-auth' && value !== 'provider-token') throw new Error('invalid_credential_name');
+      return [mode, value] as const;
+    case 'proxy':
+      if (args.length > 1) throw new Error('invalid_container_arity');
+      if (value !== 'claude' && value !== 'codex') throw new Error('invalid_provider');
+      return [mode, value] as const;
+    case 'agent':
+      if (value !== 'claude' && value !== 'codex') throw new Error('invalid_cli');
+      return [mode, value, argv] as const;
+    default:
+      throw new Error('invalid_container_entrypoint');
+  }
+}
+
+async function probeProxy() {
+  const client = createConnection(PROXY_SOCKET);
+  try {
+    client.setTimeout(1500, () => client.destroy(new Error('egress_probe_timeout')));
+    client.write('CONNECT forbidden.invalid:443 HTTP/1.1\r\n\r\n');
+    let matched = 0;
+    for await (const chunk of client as AsyncIterable<Buffer>) {
+      // Match only the fixed-length status line, even if headers arrive in the same chunk.
+      const size = Math.min(chunk.length, FORBIDDEN_STATUS_LINE.length - matched);
+      if (!chunk.subarray(0, size).equals(FORBIDDEN_STATUS_LINE.subarray(matched, matched + size))) break;
+      matched += size;
+      if (matched === FORBIDDEN_STATUS_LINE.length) return;
+    }
+    throw new Error('egress_probe_failed');
+  } finally {
+    client.destroy();
+  }
+}
+
+const credentialFile = (name: CredentialName) => `${CREDENTIAL_DIRECTORY}/${name}`;
 const requireTmpfs = () => {
   if (Number(statfsSync(CREDENTIAL_DIRECTORY).type) !== TMPFS_MAGIC) throw new Error('credential_not_tmpfs');
 };
-const verifyCredential = (name: string) => {
+const verifyCredential = (name: CredentialName) => {
   if (process.geteuid?.() !== 10001 || process.getegid?.() !== 10001) throw new Error('credential_probe_wrong_user');
   requireTmpfs();
   const file = credentialFile(name);
@@ -39,13 +81,14 @@ const verifyCredential = (name: string) => {
   }
 };
 
+const [mode, value, argv] = parseEntry(process.argv.slice(2));
 if (mode === 'credential-hold') {
   requireTmpfs();
   setInterval(() => requireTmpfs(), 1000);
 } else if (mode === 'credential-write') {
   if (process.geteuid?.() !== 0) throw new Error('credential_helper_not_root');
   requireTmpfs();
-  const fd = openSync(credentialFile(args[0]), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  const fd = openSync(credentialFile(value), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
   try {
     let size = 0;
     for await (const chunk of process.stdin) {
@@ -62,22 +105,14 @@ if (mode === 'credential-hold') {
     closeSync(fd);
   }
 } else if (mode === 'credential-probe') {
-  const value = verifyCredential(args[0] ?? '');
-  process.stdout.write(JSON.stringify({ uid: value.uid, gid: value.gid, mode: value.mode & 0o7777, size: value.size }));
+  const stat = verifyCredential(value);
+  process.stdout.write(JSON.stringify({ uid: stat.uid, gid: stat.gid, mode: stat.mode & 0o7777, size: stat.size }));
 } else if (mode === 'proxy') {
-  const [provider] = args;
-  if (provider !== 'claude' && provider !== 'codex') throw new Error('invalid_provider');
-  serveProxy(provider);
+  serveProxy(value);
 } else if (mode === 'probe') {
-  const client = createConnection(PROXY_SOCKET);
-  client.setTimeout(1500, () => client.destroy(new Error('egress_probe_timeout')));
-  client.write('CONNECT forbidden.invalid:443 HTTP/1.1\r\n\r\n');
-  const [reply] = await once(client, 'data') as [Buffer];
-  client.destroy();
-  if (!reply.toString('ascii').startsWith('HTTP/1.1 403 Forbidden\r\n')) throw new Error('egress_probe_failed');
+  await probeProxy();
 } else if (mode === 'agent') {
-  const [binary, ...argv] = args;
-  if (binary !== 'codex' && binary !== 'claude') throw new Error('invalid_cli');
+  const binary = value;
   let token: string | undefined;
   try {
     const credential = binary === 'claude' && existsSync(CLAUDE_TOKEN_MOUNT) ? 'provider-token' : 'provider-auth';
@@ -114,4 +149,4 @@ if (mode === 'credential-hold') {
     // Entry exit terminates remaining descendants through the container PID namespace.
     process.exit(process.exitCode ?? 125);
   }
-} else throw new Error('invalid_container_entrypoint');
+}

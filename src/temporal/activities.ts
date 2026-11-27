@@ -2,24 +2,21 @@ import { ApplicationFailure, CancelledFailure, Context, heartbeat } from '@tempo
 import { status as grpcStatus } from '@grpc/grpc-js';
 import { ServiceError, isGrpcServiceError } from '@temporalio/client';
 import { ZodError, z } from 'zod';
-import { WorkerControlSchema } from '../contracts/lifecycle.ts';
-import type { WorkerControl } from '../contracts/lifecycle.ts';
 import type { GoalPath } from '../contracts/scope.ts';
 import type { GoalOrder } from './store.ts';
-import { WorkflowBlockSchema } from '../persistence/commands.ts';
+import { incidentSchema, WorkflowBlockSchema } from './workflows/schema.ts';
 import type { CheckWorkflowDispatch } from '../persistence/effects.ts';
 import { PolicyDenied } from '../persistence/policy.ts';
-import { anchorSchema, ensureEnvelope, goalRefSchema, reasoningAnchorSchema, stepSchema, turnSchema, waitRefSchema } from './wire.ts';
+import { anchorSchema, ensureEnvelope, goalRefSchema, reasoningAnchorSchema, reasoningResultSchema, stepSchema, turnSchema, waitRefSchema } from './wire.ts';
 import { blockReasons, classifyRecoveryFailure, REASONING_RECONCILIATION_REQUIRED } from './workflows/protocol.ts';
 import type { BlockReason, ControlActivities, Operation, ReasoningActivities, RecoveryActivities, Turn } from './workflows/protocol.ts';
 
-type Outcome = Extract<WorkerControl, { kind: 'reasoned' }>;
 type ReasoningInput = {
   path: GoalPath; commandId: string; expectedRevision: number; signal: AbortSignal; progress(): void;
   checkWorkflowDispatch?: CheckWorkflowDispatch;
   turn?: Turn;
 };
-export type RunReasoning = ((input: ReasoningInput) => Promise<Outcome | { kind: 'invalid_input'; code: string } | 'queued' | 'rejected' | 'reconciliation_required'>) & {
+export type RunReasoning = ((input: ReasoningInput) => Promise<z.infer<typeof reasoningResultSchema>>) & {
   relayNotices?: (environmentId: string, signal: AbortSignal) => Promise<void>;
   cancelWaiter?: (commandId: string) => void;
   prepare?: (input: ReasoningInput) => Promise<boolean | 'reconciliation_required'>;
@@ -39,6 +36,7 @@ const invalidInputs = new Set([
 const uncertainReasoning = new Set(['reasoning_effect_reconciliation_required', 'reasoning_cleanup_requires_reconciliation',
   'reasoning_reconciliation_required']);
 const blockIdSchema = z.uuid();
+const sealSchema = z.boolean();
 
 function permanentReason(error: unknown): BlockReason | undefined {
   if (error instanceof PolicyDenied) return 'GOAL_AUTHORITY_REVOKED';
@@ -100,19 +98,13 @@ export function restoreCancellation(): Promise<void> {
   }, 'restoreCancellation');
 }
 
-const incidentSchema = WorkflowBlockSchema.required({ generation: true, mode: true }).extend({
-  operation: z.enum(['poll', 'admit', 'commit', 'timer', 'reason', 'inspect', 'cleanup', 'hold', 'record', 'lookup', 'restoreCancellation']),
-  turn: turnSchema.optional(),
-  hold: z.boolean(),
-  notice: z.string().nullable(),
-});
-
 export function controlActivities(order: GoalOrder): ControlActivities & Omit<RecoveryActivities, 'runRecoveryTurn' | 'cleanupRecovery'> {
   return {
     restoreCancellation,
     recoveryAdmit: input => bounded(() => order.recoveryAdmit(parseInput(anchorSchema, input)), 'admit'),
     recoveryTimer: (input, wait) => bounded(() => order.recoveryTimer(parseInput(anchorSchema, input), parseInput(waitRefSchema, wait)), 'timer'),
-    inspectTurn: (input, turn, seal) => bounded(() => order.inspectTurn(parseInput(anchorSchema, input), parseInput(turnSchema, turn), seal), 'inspect'),
+    inspectTurn: (input, turn, seal) => bounded(() => order.inspectTurn(
+      parseInput(anchorSchema, input), parseInput(turnSchema, turn), parseInput(sealSchema, seal)), 'inspect'),
     holdRecovery: (ref, incident) => bounded(() => order.holdRecovery(parseInput(goalRefSchema, ref), parseInput(incidentSchema, incident)), 'hold'),
     recordRecovery: (ref, incident) => bounded(() => order.recordRecovery(parseInput(goalRefSchema, ref), parseInput(incidentSchema, incident)), 'record'),
     lookupRecovery: (ref, incident) => bounded(() => order.lookupRecovery(parseInput(goalRefSchema, ref), parseInput(incidentSchema, incident)), 'lookup'),
@@ -150,15 +142,14 @@ export function reasoningActivities(order: GoalOrder, run: RunReasoning, checkWo
       return Promise.resolve();
     }),
     reason: async raw => {
-      const result = await reason(raw);
+      const { ref, cursor, trigger, turn } = parseInput(reasoningAnchorSchema, raw);
+      const result = await reason({ ref, cursor, ...(trigger && { trigger }), ...(turn && { turn }) });
       return result === 'deferred' ? 'queued' : result;
     },
   };
-  async function reason(raw: Parameters<ReasoningActivities['reason']>[0]) {
+  async function reason(input: Parameters<ReasoningActivities['reason']>[0]) {
     let possibleClaim = false;
     const outcome = await bounded<Awaited<ReturnType<ReasoningActivities['reason']>> | 'uncertain' | 'deferred'>(async () => {
-      parseInput(reasoningAnchorSchema, raw);
-      const input = raw;
       heartbeat();
       const expectedRevision = (input.trigger ?? input.cursor).sequence;
       const signal = Context.current().cancellationSignal;
@@ -181,7 +172,7 @@ export function reasoningActivities(order: GoalOrder, run: RunReasoning, checkWo
       if (claim.status === 'busy') return 'queued';
       if (claim.status === 'superseded') return input.turn ? 'superseded' : 'queued';
       if (claim.status !== 'ready') return 'uncertain';
-      const response = await run({ ...args, path: claim.path });
+      const response = reasoningResultSchema.parse(await run({ ...args, path: claim.path }));
       if (typeof response === 'object' && response.kind === 'invalid_input') {
         if (await order.defer(input) !== 'queued') return 'uncertain';
         possibleClaim = false;
@@ -200,17 +191,19 @@ export function reasoningActivities(order: GoalOrder, run: RunReasoning, checkWo
         return release;
       }
       signal.throwIfAborted();
-      const result = WorkerControlSchema.parse(response);
-      if (result.kind !== 'reasoned') throw new Error('invalid_reasoning_result');
-      return order.finish(input, claim.path, result);
-    }, raw.turn ? 'reason' : 'poll', () => possibleClaim);
+      return order.finish(input, claim.path, response);
+    }, input.turn ? 'reason' : 'poll', () => possibleClaim);
     if (outcome === 'uncertain') {
       throw ApplicationFailure.nonRetryable('Goal reasoning requires reconciliation', REASONING_RECONCILIATION_REQUIRED);
     }
     return outcome;
   }
   return { ...actions,
-    runRecoveryTurn: (anchor, turn) => reason({ ...anchor, trigger: turn.trigger, turn }),
+    runRecoveryTurn: async (anchor, turn) => {
+      const input = parseInput(anchorSchema, anchor);
+      const proof = parseInput(turnSchema, turn);
+      return reason({ ...input, trigger: proof.trigger, turn: proof });
+    },
     cleanupRecovery: (anchor, turn) => bounded(() => {
       const { ref } = parseInput(anchorSchema, anchor);
       const proof = parseInput(turnSchema, turn);

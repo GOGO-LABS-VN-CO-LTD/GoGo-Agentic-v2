@@ -1,0 +1,121 @@
+import { z } from 'zod';
+import { GoalStateSchema } from '../../contracts/domain.ts';
+import { digest, revision } from '../../contracts/scope.ts';
+import { blockReasons } from './protocol.ts';
+import type { GoalRef, Incident, Operation, Recovery, Snapshot } from './protocol.ts';
+
+export const cursorSchema = z.strictObject({ sequence: revision, token: digest.nullable() }).refine(
+  cursor => (cursor.sequence === 0) === (cursor.token === null), 'invalid_cursor');
+export const goalRefSchema = z.strictObject({ goal: digest, lineage: z.uuid() });
+export const anchorSchema = z.strictObject({ ref: goalRefSchema, cursor: cursorSchema });
+export const turnSchema = z.strictObject({ trigger: cursorSchema, generation: revision.min(1), incidentId: z.uuid() });
+export const readbackSchema = z.strictObject({ sequence: revision, generation: revision.nullable() });
+export const reasoningAnchorSchema = anchorSchema.extend({ trigger: cursorSchema.optional(), turn: turnSchema.optional() }).refine(
+  ({ cursor, trigger, turn }) => !turn || (turn.trigger.sequence === (trigger ?? cursor).sequence
+    && turn.trigger.token === (trigger ?? cursor).token), 'reasoning_trigger_mismatch');
+export const waitRefSchema = z.strictObject({
+  kind: z.enum(['question', 'handoff', 'approval', 'timer']), digest, epoch: revision, deadlineMs: revision, recipientDigest: digest.optional(),
+});
+const simpleKinds = z.enum(['create', 'approve', 'admitted', 'reject', 'other',
+  'start_reasoning', 'start_approved_reasoning', 'stop', 'cancel', 'resume', 'resume_blocked', 'finish_cancel', 'critique', 'verify', 'complete', 'stall']);
+const controlSchema = z.union([
+  z.strictObject({ kind: simpleKinds }),
+  z.strictObject({ kind: z.literal('reasoned'), wait: waitRefSchema.nullable() }),
+  z.strictObject({ kind: z.enum(['plan', 'material_replan']), wait: waitRefSchema.optional() }),
+  z.strictObject({ kind: z.literal('reassign_handoff'), digest, epoch: revision, recipientDigest: digest }),
+  z.strictObject({ kind: z.enum(['answer', 'expire']), digest, epoch: revision }),
+]);
+export const pendingSchema = z.strictObject({ kind: z.literal('event'), sequence: revision, fingerprint: digest, control: controlSchema });
+export const stepSchema = z.strictObject({ ref: goalRefSchema, before: cursorSchema, pending: pendingSchema, phase: GoalStateSchema,
+  wait: waitRefSchema.nullable(), admission: z.boolean() });
+
+export const BlockReasonSchema = z.enum(blockReasons);
+export const WorkflowBlockSchema = z.strictObject({ id: z.uuid(), reason: BlockReasonSchema, generation: revision.optional(),
+  mode: z.enum(['hard', 'readback', 'restore', 'cancellation']).optional(), retained: readbackSchema.optional(),
+  inspectRequired: z.boolean().optional(), legacyReceipt: z.literal(true).optional() });
+
+const operationKinds = ['poll', 'admit', 'commit', 'timer', 'reason', 'cleanup', 'inspect',
+  'hold', 'record', 'lookup', 'restoreCancellation'] as const;
+export const incidentSchema = WorkflowBlockSchema.required({ generation: true, mode: true }).extend({
+  operation: z.enum(operationKinds), turn: turnSchema.optional(), hold: z.boolean(), notice: z.string().nullable(),
+}) satisfies z.ZodType<Incident>;
+
+const reasonOperationSchema = z.strictObject({ kind: z.literal('reason'), anchor: anchorSchema, turn: turnSchema });
+const operationSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.enum(['poll', 'admit']), anchor: anchorSchema }),
+  z.strictObject({ kind: z.literal('commit'), step: stepSchema }),
+  z.strictObject({ kind: z.literal('timer'), anchor: anchorSchema, wait: waitRefSchema }),
+  reasonOperationSchema,
+  z.strictObject({ kind: z.literal('cleanup'), anchor: anchorSchema, turn: turnSchema }),
+  z.strictObject({ kind: z.literal('inspect'), anchor: anchorSchema, turn: turnSchema, seal: z.boolean() }),
+  z.strictObject({ kind: z.enum(['hold', 'record', 'lookup']), ref: goalRefSchema, incident: incidentSchema }),
+  z.strictObject({ kind: z.literal('restoreCancellation'), ref: goalRefSchema }),
+]) satisfies z.ZodType<Operation>;
+const budgetSchema = z.strictObject({ failures: revision, warned: z.boolean(), eligibleAt: revision, probeUsed: z.boolean() });
+const failureSchema = z.strictObject({
+  kind: z.enum(['transient', 'permanent', 'uncertain', 'cancelled']), reason: BlockReasonSchema,
+});
+const progressSchema = z.strictObject({
+  generation: revision, parkGeneration: revision, turn: turnSchema.exactOptional(), incident: incidentSchema.exactOptional(),
+  priorIncident: incidentSchema.exactOptional(), cancelIntent: z.boolean().exactOptional(), through: revision.exactOptional(),
+  readback: turnSchema.exactOptional(), nextTurnAt: revision.exactOptional(), afterNotice: revision.exactOptional(),
+  cleanup: z.strictObject({ anchor: anchorSchema, turn: turnSchema }).exactOptional(),
+  inspection: z.strictObject({
+    source: operationSchema.exactOptional(), reason: BlockReasonSchema, abandoned: z.boolean(),
+    retry: z.strictObject({ operation: operationSchema, budget: budgetSchema }).exactOptional(),
+  }).exactOptional(),
+  reasonBudget: budgetSchema.exactOptional(), reasonOperation: reasonOperationSchema.exactOptional(), fenceProbeUsed: z.boolean().exactOptional(),
+  afterRecording: z.strictObject({ operation: operationSchema, failure: failureSchema }).exactOptional(),
+});
+const recoverySchema = z.discriminatedUnion('kind', [
+  progressSchema.extend({ kind: z.enum(['Active', 'CatchingUp', 'ClosingCancellation']) }),
+  progressSchema.extend({ kind: z.literal('Retrying'), operation: operationSchema, budget: budgetSchema }),
+  progressSchema.extend({ kind: z.enum(['InspectingTurn', 'Recording']), operation: operationSchema }),
+  progressSchema.extend({
+    kind: z.literal('Parked'), operation: operationSchema, failure: failureSchema,
+    action: z.enum(['redrive', 'disposition', 'joint_restore']), probeAt: revision.exactOptional(), redriven: z.boolean().exactOptional(),
+  }),
+]).refine(recovery => recovery.kind !== 'Parked' || recovery.action !== 'redrive' || recovery.incident !== undefined,
+  { path: ['incident'], message: 'missing_redrive_incident' }) satisfies z.ZodType<Recovery>;
+
+function operationRef(operation: Operation): GoalRef {
+  if ('anchor' in operation) return operation.anchor.ref;
+  if ('step' in operation) return operation.step.ref;
+  return operation.ref;
+}
+
+function recoveryMatchesSnapshot({ goal, lineage, recovery }: Snapshot): boolean {
+  if (!recovery) return true;
+  const operations = [
+    'operation' in recovery ? recovery.operation : undefined,
+    recovery.inspection?.source,
+    recovery.inspection?.retry?.operation,
+    recovery.reasonOperation,
+    recovery.afterRecording?.operation,
+  ];
+  const refs = [recovery.cleanup?.anchor.ref, ...operations.map(operation => operation && operationRef(operation))];
+  return refs.every(ref => !ref || (ref.goal === goal && ref.lineage === lineage));
+}
+
+const reasoningQueueSchema = z.string().min(1);
+// Older runs omit the recovery driver state and newer bookkeeping fields.
+export const snapshotSchema = z.strictObject({
+  goal: digest, reasoningQueue: reasoningQueueSchema, lineage: z.uuid().nullable(),
+  cursor: cursorSchema, phase: GoalStateSchema, wait: waitRefSchema.nullable(),
+  admission: z.boolean(), reasoning: z.boolean(), approvedReasoning: z.boolean().exactOptional(),
+  reauthorizeAnswer: z.boolean().exactOptional(), reasoningTrigger: cursorSchema.nullable().exactOptional(),
+  pausedFrom: GoalStateSchema.nullable(), fence: z.boolean(), blocked: WorkflowBlockSchema.nullable().exactOptional(),
+  blockRecorded: z.boolean().exactOptional(), blockRetryAt: revision.nullable().exactOptional(),
+  blockWriteFailure: BlockReasonSchema.exactOptional(), recoveryThrough: revision.exactOptional(),
+  reasoningRetry: z.strictObject({ failures: revision, retryAt: revision, reason: BlockReasonSchema.exactOptional() }).exactOptional(),
+  reconciliationPending: z.boolean().exactOptional(), stallPending: z.boolean().exactOptional(), recovery: recoverySchema.exactOptional(),
+  pending: pendingSchema.nullable(), wake: revision,
+}).refine(recoveryMatchesSnapshot, { path: ['recovery'], message: 'invalid_recovery_goal_ref' }) satisfies z.ZodType<Snapshot>;
+
+export const goalStartSchema = z.object({
+  goal: digest, reasoningQueue: reasoningQueueSchema, cancelling: z.boolean().optional(),
+  // Validate without rewriting the serialized state carried into replay and continue-as-new.
+  continuation: z.custom<Snapshot>(value => snapshotSchema.safeParse(value).success, 'invalid_goal_snapshot').optional(),
+}).refine(({ goal, reasoningQueue, continuation }) =>
+  !continuation || (continuation.goal === goal && continuation.reasoningQueue === reasoningQueue),
+'invalid_goal_continuation_binding');

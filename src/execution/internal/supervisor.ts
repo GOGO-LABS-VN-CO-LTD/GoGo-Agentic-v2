@@ -154,17 +154,23 @@ async function release(args: string[]) {
   }
 }
 
-function signalGroup(args: string[]) {
+function parseSignalArgs(args: readonly string[]) {
   const [name, pgidText, start] = args;
   const pgid = Number(pgidText);
-  if (!name || !(name in signals) || !Number.isSafeInteger(pgid) || pgid < 2 || !start || !/^[0-9]{1,20}$/.test(start)) {
+  if (args.length !== 3 || !name || !Object.hasOwn(signals, name)
+      || !Number.isSafeInteger(pgid) || pgid < 2 || !start || !/^[0-9]{1,20}$/.test(start)) {
     process.exit(SUPERVISOR_EXIT.usage);
   }
+  return { signal: signals[name as SignalName], pgid, start };
+}
+
+function signalGroup(args: string[]) {
+  const { signal, pgid, start } = parseSignalArgs(args);
   const leader = readStat(pgid);
   if (!leader) process.exit(SUPERVISOR_EXIT.groupGone);
   // A reused PID or a foreign process has a different start time or group.
   if (leader.start !== start || leader.pgid !== pgid) process.exit(SUPERVISOR_EXIT.identityMismatch);
-  process.kill(-pgid, signals[name as SignalName]);
+  process.kill(-pgid, signal);
 }
 
 const [mode, ...rest] = process.argv.slice(2);
@@ -172,7 +178,7 @@ if (import.meta.url === `file://${process.argv[1] ?? ''}`) {
   if (mode === 'run') run(rest);
   else if (mode === 'signal') signalGroup(rest);
   else if (mode === 'release') await release(rest);
-  else if (mode === 'state') {
+  else if (mode === 'state' && rest.length === 0) {
     const all = processes();
     const { supervisor, leader } = derive(all);
     process.stdout.write(JSON.stringify({
@@ -182,6 +188,6 @@ if (import.meta.url === `file://${process.argv[1] ?? ''}`) {
       supervisor: supervisor ? { pid: supervisor.pid, state: supervisor.state, heartbeat: supervisor.heartbeat } : null,
       workloadReady: existsSync(READY_FILE),
     }));
-  } else if (mode === 'inventory') process.stdout.write(JSON.stringify(processes()));
+  } else if (mode === 'inventory' && rest.length === 0) process.stdout.write(JSON.stringify(processes()));
   else process.exit(SUPERVISOR_EXIT.usage);
 }

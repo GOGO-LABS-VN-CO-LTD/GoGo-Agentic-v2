@@ -40,9 +40,9 @@ export class RetryableChecksError extends Error {
 class GitHubNotFound extends Error {}
 
 async function call(fetcher: Fetch, url: string, authorization: string,
-  init: { method?: string; body?: unknown; timeoutMs?: number | undefined } = {}) {
+  init: { method?: string; body?: unknown } = {}) {
   const response = await fetcher(url, {
-    method: init.method ?? 'GET', redirect: 'error', signal: AbortSignal.timeout(init.timeoutMs ?? 30_000),
+    method: init.method ?? 'GET', redirect: 'error', signal: AbortSignal.timeout(30_000),
     headers: { ...headers, authorization, ...(init.body === undefined ? {} : { 'content-type': 'application/json' }) },
     ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
   }).catch(() => { throw new RetryableChecksError('GitHub App transport failed', Date.now() + 1000); });
@@ -134,19 +134,14 @@ export class RestChecks implements ChecksApi {
 
   async get(checkRunId: number): Promise<CheckRun> {
     const url = `${this.repoApi}/check-runs/${id.parse(checkRunId)}`;
-    const read = async (timeoutMs?: number) => checkRunSchema.parse(await call(this.fetcher, url,
-      `Bearer ${this.readToken}`, { timeoutMs }));
     const deadline = this.visibilityDeadlines.get(checkRunId) ?? 0;
-    let remaining = Math.ceil(deadline - performance.now());
-    if (remaining <= 0) return read();
     for (let delay = 100; ; delay = Math.min(delay * 2, 1000)) {
       try {
-        return await read(remaining);
+        return checkRunSchema.parse(await call(this.fetcher, url, `Bearer ${this.readToken}`));
       } catch (error) {
         if (!(error instanceof GitHubNotFound) || performance.now() + delay >= deadline) throw error;
         await sleep(delay);
-        remaining = Math.ceil(deadline - performance.now());
-        if (remaining <= 0) throw error;
+        if (performance.now() >= deadline) throw error;
       }
     }
   }

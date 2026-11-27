@@ -1639,6 +1639,33 @@ void test('#153 a persistent GET 404 exhausts the short budget without replaying
   assert.ok(reads.every(time => time < 10_000));
 });
 
+void test('#154 F-02 an acknowledged GET near the retry deadline can return a slow 200', async t => {
+  const { checks } = setup();
+  const body: CheckWrite = { name: ledgerName('develop'), external_id: 'entry', conclusion: 'neutral',
+    title: 'entry', summary: '{}' };
+  const run = checks.insert(candidate, body);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: t0 });
+  t.mock.method(performance, 'now', () => Date.now() - t0.getTime());
+  const timeout = t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), ms);
+    return controller.signal;
+  });
+  const api = new RestChecks((_url, init) => {
+    if (init?.method === 'PATCH') return Promise.resolve(Response.json(run));
+    return new Promise<Response>((resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      setTimeout(() => resolve(Response.json(run)), 9_000);
+    });
+  }, 'example/repository', appId, 'read', 'write');
+  await api.update(run.id, body);
+  t.mock.timers.tick(7_800);
+  const read = api.get(run.id);
+  t.mock.timers.tick(9_000);
+  assert.deepEqual(await read, checkRunSchema.parse(run));
+  assert.deepEqual(timeout.mock.calls.map(call => call.arguments[0]), [30_000, 30_000]);
+});
+
 void test('#153 a lagging canonical LIST still confirms the acknowledged success', async () => {
   const { ctx, checks } = setup();
   const list = checks.list.bind(checks);
@@ -1654,6 +1681,56 @@ void test('#153 cleanup reuses an acknowledged denial when LIST misses it', asyn
   checks.failReadBack = 1;
   await assert.rejects(markPending(ctx, receipt().controllerArtifact, 7), /read-back timed out/);
   assert.deepEqual(checks.canonical().map(run => run.conclusion), ['failure']);
+});
+
+void test('#154 F-01 cleanup reuses the patched canonical after read-back exhausts 404 retries', async t => {
+  const { ctx, checks } = setup();
+  const name = canonicalName('develop');
+  const existing = checks.insert(candidate, { name, external_id: 'canonical', conclusion: 'success',
+    title: 'Admitted', summary: '{}' });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: t0 });
+  t.mock.method(performance, 'now', () => Date.now() - t0.getTime());
+  const list = checks.list.bind(checks);
+  const get = checks.get.bind(checks);
+  const update = checks.update.bind(checks);
+  let patched = false;
+  let cleanupListed = false;
+  const failedReads: number[] = [];
+  const cleanupReads: string[] = [];
+  const api = new RestChecks(async (url, init) => {
+    if (init?.method === 'PATCH') {
+      patched = true;
+      return Response.json(await get(existing.id));
+    }
+    if (!cleanupListed) {
+      failedReads.push(performance.now());
+      return new Response(null, { status: 404 });
+    }
+    assert.ok(typeof url === 'string');
+    cleanupReads.push(url);
+    return Response.json(await get(existing.id));
+  }, 'example/repository', appId, 'read', 'write');
+  checks.list = (sha, checkName) => {
+    if (checkName !== name || !patched) return list(sha, checkName);
+    cleanupListed = true;
+    return Promise.resolve([]);
+  };
+  checks.get = id => id === existing.id ? api.get(id) : get(id);
+  checks.update = async (id, body) => {
+    const written = await update(id, body);
+    return id === existing.id ? api.update(id, body) : written;
+  };
+
+  const rejection = assert.rejects(markPending(ctx, receipt().controllerArtifact, 7), /GitHub App request failed \(404\)/);
+  for (let step = 0; step < 101; step++) {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    t.mock.timers.tick(100);
+  }
+  await rejection;
+  assert.ok(cleanupListed);
+  assert.ok(failedReads.length > 1 && (failedReads.at(-1) ?? 0) >= 7_000);
+  assert.deepEqual(checks.canonical().map(run => [run.id, run.conclusion]), [[existing.id, 'failure']]);
+  assert.deepEqual(cleanupReads, [existing.url, existing.url]);
 });
 
 // TAS4-F-02: master has no workflow of its own, so its tip is watched from protected develop: a PR

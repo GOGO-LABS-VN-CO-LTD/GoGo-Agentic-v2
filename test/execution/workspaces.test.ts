@@ -5,8 +5,10 @@ import {
   chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { test } from 'node:test';
+import type { TestContext } from 'node:test';
+import { ZodError } from 'zod';
 import { ExecutionInventory } from '../../src/execution/internal/inventory.ts';
 import { InventoryStopAuthority, SavedWorkStore } from '../../src/execution/internal/saved-work.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
@@ -21,6 +23,31 @@ import { gogo, productB, run as fixtureRun } from '../contracts/fixtures.ts';
 
 function git(cwd: string, ...argv: string[]): string {
   return execFileSync('git', argv, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+function stubGitStdout(t: TestContext, stdout: { ref?: string; oid?: string; index?: string }): string {
+  const root = mkdtempSync(join(tmpdir(), 'g5-git-stdout-'));
+  const previousPath = process.env.PATH;
+  t.after(() => {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    rmSync(root, { recursive: true, force: true });
+  });
+  writeFileSync(join(root, 'ref'), stdout.ref ?? 'refs/heads/main\n');
+  writeFileSync(join(root, 'oid'), stdout.oid ?? `${'a'.repeat(40)}\n`);
+  writeFileSync(join(root, 'index'), stdout.index ?? '');
+  writeFileSync(join(root, 'git'), `#!/bin/sh
+[ "$1" = '-C' ] || exit 2
+case "$3 $4" in
+  'rev-parse --symbolic-full-name') /bin/cat "$2/ref" ;;
+  'rev-parse --path-format=absolute') echo "$2" ;;
+  'rev-parse '*) /bin/cat "$2/oid" ;;
+  'ls-files -u') [ "$5" = '-z' ] && /bin/cat "$2/index" ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o700 });
+  process.env.PATH = `${root}${delimiter}${previousPath ?? ''}`;
+  return root;
 }
 
 function repository(parent: string, name: string): string {
@@ -404,6 +431,39 @@ void test('G5 workspace: the slot claim mints an immutable issue order for each 
     assert.equal(issues.length, 2);
     assert.ok(Number.isSafeInteger(issues[0]) && issues[0]! >= 1 && issues[1]! > issues[0]!, 'issue order strictly increases');
   } finally { rmSync(temporary, { recursive: true, force: true }); }
+});
+
+void test('G5 workspace: inspectRepository rejects malformed Git ref stdout', t => {
+  const root = stubGitStdout(t, { ref: 'main\n' });
+  assert.throws(() => inspectRepository(root, 'main'), ZodError);
+});
+
+void test('G5 workspace: inspectRepository rejects malformed Git OID stdout', t => {
+  const root = stubGitStdout(t, { oid: 'not-an-oid\n' });
+  assert.throws(() => inspectRepository(root, 'main'), ZodError);
+});
+
+const conflictIndexRow = `100644 ${'a'.repeat(40)} 1\tconflict.txt\0`;
+for (const [name, row] of [
+  ['missing TAB', `100644 ${'a'.repeat(40)} 2 conflict.txt\0`],
+  ['invalid mode', `100600 ${'a'.repeat(40)} 2\tconflict.txt\0`],
+  ['invalid OID', '100644 bad-oid 2\tconflict.txt\0'],
+  ['invalid stage', `100644 ${'a'.repeat(40)} 0\tconflict.txt\0`],
+  ['empty path', `100644 ${'a'.repeat(40)} 2\t\0`],
+  ['missing final NUL', conflictIndexRow.slice(0, -1)],
+  ['empty record', '\0'],
+] as const) {
+  void test(`G5 workspace: trustedConflictPaths rejects an index record with ${name}`, t => {
+    const root = stubGitStdout(t, { index: conflictIndexRow + row });
+    assert.throws(() => trustedConflictPaths(root), /invalid_git_unmerged_index/);
+  });
+}
+
+void test('G5 workspace: trustedConflictPaths preserves tabs and deduplicates stages', t => {
+  const path = 'a\tname\twith\nwhitespace ';
+  const root = stubGitStdout(t, { index: `${conflictIndexRow}100755 ${'b'.repeat(64)} 2\t${path}\0`
+    + `100755 ${'c'.repeat(64)} 3\t${path}\0` });
+  assert.deepEqual(trustedConflictPaths(root), [path, 'conflict.txt']);
 });
 
 void test('G5 workspace: trusted helper reads conflict stages from a linked worktree', () => {

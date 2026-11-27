@@ -62,8 +62,11 @@ export class BrainQueries {
   constructor(private readonly policy: IngressPolicy) {}
 
   async documents(context: TenantContext, purpose: string, scope: Scope, brainId: string) {
-    const request = await ingressRequest(this.policy, context, 'evidence.read', { scope, kind: 'brain', resourceId: id.parse(brainId) }, purpose);
-    return this.policy.gate.authorize(context, request, { kind: 'read' }, sql => this.#documents(sql, scope, brainId));
+    const parsedScope = ScopeSchema.parse(scope);
+    const parsedBrainId = id.parse(brainId);
+    const request = await ingressRequest(this.policy, context, 'evidence.read',
+      { scope: parsedScope, kind: 'brain', resourceId: parsedBrainId }, id.parse(purpose));
+    return this.policy.gate.authorize(context, request, { kind: 'read' }, sql => this.#documents(sql, parsedScope, parsedBrainId));
   }
 
   // Consent is checked by the trusted API/connector under the same denial gate as readout.

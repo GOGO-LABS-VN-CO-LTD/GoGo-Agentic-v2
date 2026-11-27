@@ -322,6 +322,39 @@ void test('S4a evidence read gate precedes the reader and the export grant expos
   assert.deepEqual(allowed.decisions, [{ outcome: 'allow', operation: 'evidence.export', value: { kind: 'read' } }]);
 });
 
+void test('BrainQueries.documents denies malformed queries before grant lookup or SQL', async t => {
+  for (const [label, purpose, scope] of [
+    ['scope', 'reason', { ...gogo, productId: '' }],
+    ['purpose', 'invalid purpose', gogo],
+  ] as const) {
+    await t.test(label, async t => {
+      let documentQueries = 0;
+      const f = await harness(cli, { grant: true, query: statement => {
+        if (statement.includes('FROM v2.documents')) documentQueries++;
+        return undefined;
+      } });
+      const grant = t.mock.method(f.policy, 'grant');
+      await assert.rejects(new BrainQueries(f.policy).documents(f.context, purpose, scope, 'brain'));
+      assert.deepEqual({ grantCalls: grant.mock.callCount(), documentQueries }, { grantCalls: 0, documentQueries: 0 });
+    });
+  }
+});
+
+void test('BrainQueries.documents preserves authorized shared reads', async t => {
+  const brainId = 'shared-brain';
+  const queries: (readonly unknown[])[] = [];
+  const f = await harness(cli, { grant: true, query: (statement, args) => {
+    if (!statement.includes('FROM v2.documents')) return undefined;
+    queries.push(args);
+    return [];
+  } });
+  const grant = t.mock.method(f.policy, 'grant');
+  assert.deepEqual(await new BrainQueries(f.policy).documents(f.context, 'verify', productB, brainId), []);
+  assert.equal(grant.mock.callCount(), 1);
+  assert.deepEqual(grant.mock.calls[0]?.arguments[1].resource, { scope: productB, kind: 'brain', resourceId: brainId });
+  assert.deepEqual(queries, [[scopeKey(productB), brainId]]);
+});
+
 const replayTime = '2026-11-21T00:00:00Z';
 const expiresAt = '2300-01-01T00:00:00Z';
 

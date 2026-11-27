@@ -559,3 +559,28 @@ void test('G4S4A-F-05 verified evidence selects the Owner or worker operation', 
       [[allowed ? 'allow' : 'deny', kind === 'failed_verification' ? 'replan.record_evidence' : 'replan.record_owner_evidence']]);
   }
 });
+
+void test('Goal ingress and command entry points reject malformed payloads before processing', async t => {
+  const f = await harness();
+  const validCommand = { ...command, kind: 'goal_control', control: { kind: 'stop' } };
+  const badCommand = { ...validCommand, kind: 'unknown_command' };
+  const emit = () => assert.fail('invalid CLI arguments produced output');
+  const cases = {
+    submit: () => f.ingress.submit(f.context, badCommand),
+    redrive: () => f.ingress.redrive(f.context, path, { ...parkedIncident, parkGeneration: -1 }),
+    status: () => f.ingress.status(f.context, { ...path, goalId: '' }),
+    cliCreate: () => f.ingress.operatorCli(f.context, ['create', JSON.stringify(badCommand)], emit),
+    cliStatus: () => f.ingress.operatorCli(f.context, ['status', ''], emit),
+    cliRedrive: () => f.ingress.operatorCli(f.context, ['redrive', path.goalId, 'not-a-uuid', '1'], emit),
+    ordered: () => f.commands.ordered(f.context, validCommand, null),
+    prepareReplan: () => f.commands.prepareReplan(f.context, badCommand),
+  };
+  for (const [name, call] of Object.entries(cases)) {
+    await t.test(name, async () => {
+      await assert.rejects(call, { name: 'ZodError' });
+    });
+  }
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.decisions, []);
+  assert.deepEqual(f.signals, []);
+});

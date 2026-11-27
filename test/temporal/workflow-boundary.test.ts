@@ -23,7 +23,8 @@ const wait = { kind: 'approval', digest: base.goal, epoch: 1, deadlineMs: now - 
 const idle = { kind: 'idle' };
 const legacyPatches = ['v2-goal-history-limits', 'v2-reasoning-trigger', 'v2-workflow-retry-budget',
   'v2-bounded-fence-write', 'v2-restore-cancellation-via-activity', 'v2-goal-read-exhausted-claim',
-  'v2-reasoning-waiter-cleanup', 'v2-bounded-claim-recovery'];
+  'v2-reasoning-waiter-cleanup', 'v2-bounded-claim-recovery', 'v2-goal-activity-reply-validation',
+  'v2-goal-retry-fence-block-id'];
 const payload = (value: unknown) => defaultPayloadConverter.toPayload(value);
 type Job = coresdk.workflow_activation.IWorkflowActivationJob;
 type Command = coresdk.workflow_commands.IWorkflowCommand;
@@ -143,6 +144,20 @@ void test('recovery goalWake rejects malformed and stale sequences', async t => 
   await run.signal(WAKE_SIGNAL, 11);
   assert.equal((await run.state()).wake, 11);
 });
+
+for (const legacy of [true, false]) {
+  void test(`${legacy ? 'legacy' : 'recovery'} commit rejects a valid cursor for a different event`, async t => {
+    const run = await start(t, legacy, { pending });
+    await run.reply('commit', { kind: 'ok', cursor: base.cursor });
+    const state = await run.state();
+    assert.equal(state.phase, base.phase);
+    assert.deepEqual(state.cursor, base.cursor);
+    assert.deepEqual(state.pending, pending);
+    assert.equal(state.reasoningTrigger, undefined);
+    assert.deepEqual(run.activityNames(), legacy ? ['block'] : ['holdRecovery']);
+    assert.equal(legacy ? state.blocked?.reason : state.recovery?.incident?.reason, 'GOAL_SCHEMA_MISMATCH');
+  });
+}
 
 void test('legacy workflow rejects malformed Activity replies before advancing', async t => {
   const reasoning = { phase: 'reasoning', reasoning: true, reasoningTrigger: base.cursor } as const;

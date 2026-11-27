@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { readFile } from 'node:fs/promises';
 import { defaultPayloadConverter } from '@temporalio/common';
 import { WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
@@ -49,4 +50,21 @@ void test('offline Temporal replay accepts a legacy continue-as-new snapshot', a
     return { eventId: String(index + 1), eventTime: '2026-11-20T00:00:00Z', eventType: 'EVENT_TYPE_' + eventType, ...attributes };
   });
   await Worker.runReplayHistory({ workflowsPath }, { events }, taskQueue.name);
+});
+
+void test('offline Temporal replay preserves pre-validation Goal commands', async t => {
+  const [{ Worker, bundleWorkflowCode, DefaultLogger }, { workflowsPath }] = await Promise.all([
+    import('@temporalio/worker'), import('../../src/temporal/worker.ts'),
+  ]);
+  const workflowBundle = await bundleWorkflowCode({ workflowsPath, logger: new DefaultLogger('ERROR') });
+  // Minimal histories checked against develop 1cebf91. The unmarked legacy
+  // retry schedules restoreCancellation again after an empty goalRetryFence.
+  // Both drivers accepted the old commit reply, including its extra field and
+  // prior cursor, and completed finish_cancel.
+  for (const name of ['legacy-restore-retry', 'legacy-commit-reply', 'recovery-commit-reply']) {
+    await t.test(name, async () => {
+      const history: unknown = JSON.parse(await readFile(new URL(`./fixtures/${name}.json`, import.meta.url), 'utf8'));
+      await Worker.runReplayHistory({ workflowBundle }, history, name);
+    });
+  }
 });

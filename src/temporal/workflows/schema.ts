@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ApplicationFailure } from '@temporalio/workflow';
+import { ApplicationFailure, patched } from '@temporalio/workflow';
 import { GoalStateSchema } from '../../contracts/domain.ts';
 import { digest, id, revision } from '../../contracts/scope.ts';
 import { blockReasons } from './protocol.ts';
@@ -168,9 +168,20 @@ const replySchemas: { [K in keyof Activities]: z.ZodType<Reply<K>> } = {
   runRecoveryTurn: z.enum(['complete', 'superseded', 'queued', 'deferred']),
 };
 
-export function parseActivityReply<K extends keyof Activities>(activity: K, reply: unknown): Reply<K> {
-  const schema: z.ZodType<Reply<K>> = replySchemas[activity];
-  const parsed = schema.safeParse(reply);
-  if (!parsed.success) throw ApplicationFailure.nonRetryable('Invalid Goal activity reply', 'GOAL_SCHEMA_MISMATCH');
-  return parsed.data;
+function checkedReply<T>(schema: z.ZodType<T>, reply: Promise<T>): Promise<T> {
+  // Preserve the original promise on unmarked replay to keep concurrent activity ordering.
+  if (!patched('v2-goal-activity-reply-validation')) return reply;
+  return reply.then(value => {
+    const parsed = schema.safeParse(value);
+    if (!parsed.success) throw ApplicationFailure.nonRetryable('Invalid Goal activity reply', 'GOAL_SCHEMA_MISMATCH');
+    return parsed.data;
+  });
+}
+
+export function validateActivityReply<K extends Exclude<keyof Activities, 'commit'>>(activity: K, reply: Promise<Reply<K>>): Promise<Reply<K>> {
+  return checkedReply(replySchemas[activity], reply);
+}
+
+export function validateCommitReply(reply: Promise<Reply<'commit'>>, pendingSequence: number): Promise<Reply<'commit'>> {
+  return checkedReply(replySchemas.commit.refine(result => result.kind === 'fenced' || result.cursor.sequence === pendingSequence), reply);
 }

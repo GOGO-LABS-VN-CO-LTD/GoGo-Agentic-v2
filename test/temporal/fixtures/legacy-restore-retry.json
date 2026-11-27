@@ -1,0 +1,276 @@
+{
+  "events": [
+    {
+      "eventId": "1",
+      "eventTime": "2026-11-20T00:00:00Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED",
+      "workflowExecutionStartedEventAttributes": {
+        "workflowType": {
+          "name": "goalWorkflow"
+        },
+        "taskQueue": {
+          "name": "parser-gaps-replay"
+        },
+        "continuedExecutionRunId": "24dea6c4-0c1c-4d1e-8fba-6a59fc784797",
+        "originalExecutionRunId": "7cedc769-ada3-4dbf-b669-405c456a2667",
+        "firstExecutionRunId": "50acd9c5-395e-46d0-b82d-f729ca9356eb",
+        "workflowTaskTimeout": "10s",
+        "input": {
+          "payloads": [
+            {
+              "metadata": {
+                "encoding": "anNvbi9wbGFpbg=="
+              },
+              "data": "eyJnb2FsIjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsInJlYXNvbmluZ1F1ZXVlIjoicGFyc2VyLWdhcHMtcmVwbGF5IiwiY29udGludWF0aW9uIjp7ImdvYWwiOiJhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhIiwibGluZWFnZSI6IjUwYWNkOWM1LTM5NWUtNDZkMC1iODJkLWY3MjljYTkzNTZlYiIsInJlYXNvbmluZ1F1ZXVlIjoicGFyc2VyLWdhcHMtcmVwbGF5IiwicGhhc2UiOiJpbnRha2UiLCJjdXJzb3IiOnsic2VxdWVuY2UiOjQsInRva2VuIjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSJ9LCJ3YWl0IjpudWxsLCJwYXVzZWRGcm9tIjpudWxsLCJhZG1pc3Npb24iOmZhbHNlLCJyZWFzb25pbmciOmZhbHNlLCJmZW5jZSI6ZmFsc2UsIndha2UiOjUsInBlbmRpbmciOm51bGx9LCJjYW5jZWxsaW5nIjp0cnVlfQ=="
+            }
+          ]
+        }
+      }
+    },
+    {
+      "eventId": "2",
+      "eventTime": "2026-11-20T00:00:00Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED",
+      "workflowTaskScheduledEventAttributes": {
+        "taskQueue": {
+          "name": "parser-gaps-replay"
+        },
+        "startToCloseTimeout": "10s"
+      }
+    },
+    {
+      "eventId": "3",
+      "eventTime": "2026-11-20T00:00:00Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+      "workflowTaskStartedEventAttributes": {
+        "scheduledEventId": "2"
+      }
+    },
+    {
+      "eventId": "4",
+      "eventTime": "2026-11-20T00:00:00Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+      "workflowTaskCompletedEventAttributes": {
+        "scheduledEventId": "2",
+        "startedEventId": "3"
+      }
+    },
+    {
+      "eventId": "5",
+      "eventTime": "2026-11-20T00:00:00Z",
+      "eventType": "EVENT_TYPE_MARKER_RECORDED",
+      "markerRecordedEventAttributes": {
+        "markerName": "core_patch",
+        "workflowTaskCompletedEventId": "4",
+        "details": {
+          "patch-data": {
+            "payloads": [
+              {
+                "metadata": {
+                  "encoding": "anNvbi9wbGFpbg=="
+                },
+                "data": "eyJpZCI6InYyLWdvYWwtaGlzdG9yeS1saW1pdHMiLCJkZXByZWNhdGVkIjpmYWxzZX0="
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "eventId": "6",
+      "eventTime": "2026-11-20T00:00:00Z",
+      "eventType": "EVENT_TYPE_MARKER_RECORDED",
+      "markerRecordedEventAttributes": {
+        "markerName": "core_patch",
+        "workflowTaskCompletedEventId": "4",
+        "details": {
+          "patch-data": {
+            "payloads": [
+              {
+                "metadata": {
+                  "encoding": "anNvbi9wbGFpbg=="
+                },
+                "data": "eyJpZCI6InYyLXJlYXNvbmluZy10cmlnZ2VyIiwiZGVwcmVjYXRlZCI6ZmFsc2V9"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "eventId": "7",
+      "eventTime": "2026-11-20T00:00:00Z",
+      "eventType": "EVENT_TYPE_MARKER_RECORDED",
+      "markerRecordedEventAttributes": {
+        "markerName": "core_patch",
+        "workflowTaskCompletedEventId": "4",
+        "details": {
+          "patch-data": {
+            "payloads": [
+              {
+                "metadata": {
+                  "encoding": "anNvbi9wbGFpbg=="
+                },
+                "data": "eyJpZCI6InYyLXdvcmtmbG93LXJldHJ5LWJ1ZGdldCIsImRlcHJlY2F0ZWQiOmZhbHNlfQ=="
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "eventId": "8",
+      "eventTime": "2026-11-20T00:00:00Z",
+      "eventType": "EVENT_TYPE_MARKER_RECORDED",
+      "markerRecordedEventAttributes": {
+        "markerName": "core_patch",
+        "workflowTaskCompletedEventId": "4",
+        "details": {
+          "patch-data": {
+            "payloads": [
+              {
+                "metadata": {
+                  "encoding": "anNvbi9wbGFpbg=="
+                },
+                "data": "eyJpZCI6InYyLXJlc3RvcmUtY2FuY2VsbGF0aW9uLXZpYS1hY3Rpdml0eSIsImRlcHJlY2F0ZWQiOmZhbHNlfQ=="
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "eventId": "9",
+      "eventTime": "2026-11-20T00:00:00Z",
+      "eventType": "EVENT_TYPE_ACTIVITY_TASK_SCHEDULED",
+      "activityTaskScheduledEventAttributes": {
+        "activityId": "1",
+        "activityType": {
+          "name": "restoreCancellation"
+        },
+        "taskQueue": {
+          "name": "parser-gaps-replay"
+        },
+        "workflowTaskCompletedEventId": "4",
+        "startToCloseTimeout": "10s",
+        "scheduleToCloseTimeout": "45s"
+      }
+    },
+    {
+      "eventId": "10",
+      "eventTime": "2026-11-20T00:00:00Z",
+      "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
+      "activityTaskStartedEventAttributes": {
+        "scheduledEventId": "9",
+        "attempt": 1
+      }
+    },
+    {
+      "eventId": "11",
+      "eventTime": "2026-11-20T00:00:00Z",
+      "eventType": "EVENT_TYPE_ACTIVITY_TASK_FAILED",
+      "activityTaskFailedEventAttributes": {
+        "scheduledEventId": "9",
+        "startedEventId": "10",
+        "retryState": "RETRY_STATE_NON_RETRYABLE_FAILURE",
+        "failure": {
+          "message": "Fixture restore failure",
+          "applicationFailureInfo": {
+            "type": "GOAL_SCHEMA_MISMATCH",
+            "nonRetryable": true
+          }
+        }
+      }
+    },
+    {
+      "eventId": "12",
+      "eventTime": "2026-11-20T00:00:00Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED",
+      "workflowTaskScheduledEventAttributes": {
+        "taskQueue": {
+          "name": "parser-gaps-replay"
+        },
+        "startToCloseTimeout": "10s"
+      }
+    },
+    {
+      "eventId": "13",
+      "eventTime": "2026-11-20T00:00:00Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+      "workflowTaskStartedEventAttributes": {
+        "scheduledEventId": "12"
+      }
+    },
+    {
+      "eventId": "14",
+      "eventTime": "2026-11-20T00:00:00Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+      "workflowTaskCompletedEventAttributes": {
+        "scheduledEventId": "12",
+        "startedEventId": "13"
+      }
+    },
+    {
+      "eventId": "15",
+      "eventTime": "2026-11-20T00:00:00Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED",
+      "workflowExecutionSignaledEventAttributes": {
+        "signalName": "goalRetryFence"
+      }
+    },
+    {
+      "eventId": "16",
+      "eventTime": "2026-11-20T00:00:00Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED",
+      "workflowTaskScheduledEventAttributes": {
+        "taskQueue": {
+          "name": "parser-gaps-replay"
+        },
+        "startToCloseTimeout": "10s"
+      }
+    },
+    {
+      "eventId": "17",
+      "eventTime": "2026-11-20T00:00:00Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+      "workflowTaskStartedEventAttributes": {
+        "scheduledEventId": "16"
+      }
+    },
+    {
+      "eventId": "18",
+      "eventTime": "2026-11-20T00:00:00Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+      "workflowTaskCompletedEventAttributes": {
+        "scheduledEventId": "16",
+        "startedEventId": "17"
+      }
+    },
+    {
+      "eventId": "19",
+      "eventTime": "2026-11-20T00:00:00Z",
+      "eventType": "EVENT_TYPE_ACTIVITY_TASK_SCHEDULED",
+      "activityTaskScheduledEventAttributes": {
+        "activityId": "2",
+        "activityType": {
+          "name": "restoreCancellation"
+        },
+        "taskQueue": {
+          "name": "parser-gaps-replay"
+        },
+        "workflowTaskCompletedEventId": "18",
+        "startToCloseTimeout": "10s",
+        "scheduleToCloseTimeout": "45s"
+      }
+    },
+    {
+      "eventId": "20",
+      "eventTime": "2026-11-20T00:00:00Z",
+      "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
+      "activityTaskStartedEventAttributes": {
+        "scheduledEventId": "19",
+        "attempt": 1
+      }
+    }
+  ]
+}

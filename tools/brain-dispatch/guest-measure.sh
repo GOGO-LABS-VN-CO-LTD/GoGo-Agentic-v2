@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # #143-a stage 2: runs once as root after the reboot into the pinned kernel (systemd oneshot).
-# Checks the kernel tuple, cuts every network link, builds the probe on this kernel's BTF, runs the natural
+# Checks the kernel tuple and that no network device exists, builds the probe on this kernel's BTF, runs the natural
 # window measurement and frames the result on ttyS1:  WINDOW-BEGIN, one JSON object per line, WINDOW-END ok|fail.
 set -euo pipefail
 umask 022
@@ -26,14 +26,10 @@ source "$state/lock.env"
 step=release
 [[ "$(uname -r)" == "$KERNEL_ABI" ]]
 
-# The measurement must not depend on, or be reachable over, any network: only loopback stays up.
+# The host boots this stage with `-nic none`: the guest has no network device at all, only loopback.
 step=network
-for link in /sys/class/net/*; do
-  name=${link##*/}
-  [[ "$name" == lo ]] || ip link set dev "$name" down
-done
-up=$(ip -o link show up | awk -F': ' '{print $2}' | grep -vx lo || true)
-[[ -z "$up" ]]
+links=$(ls /sys/class/net)
+[[ "$links" == lo ]]
 
 step=tuple
 build_id=$(python3 - <<'PY'
@@ -56,7 +52,7 @@ btf=$(sha /sys/kernel/btf/vmlinux)
 push_symbols=$(grep -cE ' tcp_bpf_push$' /proc/kallsyms || true)
 clone_symbols=$(grep -cE ' tcp_bpf_push[.]' /proc/kallsyms || true)
 archives=$(python3 -c 'import json,sys; print(json.dumps([dict(zip(("package","version","sha256"),l.split())) for l in sys.stdin if l.strip()]))' < "$state/archives.txt")
-printf '{"kind":"tuple","release":"%s","build_id":"%s","system_map_sha256":"%s","config_sha256":"%s","btf_sha256":"%s","tcp_bpf_push_symbols":%d,"tcp_bpf_push_clones":%d,"clock":"CLOCK_MONOTONIC","network":"loopback-only","archives":%s}\n' \
+printf '{"kind":"tuple","release":"%s","build_id":"%s","system_map_sha256":"%s","config_sha256":"%s","btf_sha256":"%s","tcp_bpf_push_symbols":%d,"tcp_bpf_push_clones":%d,"clock":"CLOCK_MONOTONIC","network":"none","archives":%s}\n' \
   "$(uname -r)" "$build_id" "$system_map" "$config" "$btf" "$push_symbols" "$clone_symbols" "$archives" >&3
 
 step=build

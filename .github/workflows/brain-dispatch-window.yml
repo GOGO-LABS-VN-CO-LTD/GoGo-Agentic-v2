@@ -31,12 +31,21 @@ jobs:
         run: |
           set -euo pipefail
           # No sudo: headers and tools are unpacked from downloaded archives into the job temp directory.
-          deps="$RUNNER_TEMP/deps"; mkdir -p "$deps/archives"
-          (cd "$deps/archives" && apt-get download libbpf-dev libbpf1 bpftool)
+          # The runner image has no apt lists; apt runs on job-local lists and cache, as the runner user.
+          deps="$RUNNER_TEMP/deps"; mkdir -p "$deps/archives" "$deps/lists/partial" "$deps/cache/archives/partial"
+          apt_user=(apt-get -q -o "Dir::State::Lists=$deps/lists" -o "Dir::Cache=$deps/cache" -o Debug::NoLocking=1
+            -o "APT::Sandbox::User=$(id -un)")
+          "${apt_user[@]}" update >/dev/null
+          (cd "$deps/archives" && "${apt_user[@]}" download libbpf-dev)
           for deb in "$deps"/archives/*.deb; do dpkg-deb -x "$deb" "$deps/root"; done
           inc="$deps/root/usr/include"
           gcc -fsyntax-only -Wall -Wextra -Werror -I "$inc" native/brain-dispatch-window/window.c
-          bpftool=$(find "$deps/root" -type f -name bpftool | head -1)
+          bpftool=$(command -v bpftool || true)
+          if [[ -z "$bpftool" ]]; then
+            (cd "$deps/archives" && "${apt_user[@]}" download bpftool)
+            dpkg-deb -x "$deps"/archives/bpftool_*.deb "$deps/root"
+            bpftool=$(find "$deps/root" -type f -name bpftool | head -1)
+          fi
           test -x "$bpftool"
           "$bpftool" btf dump file /sys/kernel/btf/vmlinux format c > "$RUNNER_TEMP/vmlinux.h"
           cp native/brain-dispatch-window/window.bpf.c "$RUNNER_TEMP/"
@@ -58,8 +67,8 @@ jobs:
   measure:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop'
     runs-on: blacksmith-4vcpu-ubuntu-2604
-    # Setup <= 4 min, image download <= 5 min, guest stage 1 (apt + kernel) <= 20 min, stage 2 <= 10 min.
-    timeout-minutes: 45
+    # Setup <= 4 min, image download <= 5 min, boot 1 (apt + kernel) <= 30 min, boot 2 (measure) <= 20 min.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -68,6 +77,9 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22.22.2
+      # Ruling D2: no privileged guest run without an Owner-approved, schema-valid manifest.
+      - name: Require an approved manifest
+        run: node tools/brain-dispatch-window-evidence.ts manifest tools/brain-dispatch/approved-guest.json
       - name: Enable KVM and install QEMU
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -112,20 +124,30 @@ jobs:
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/window"
-          # ttyS0 = guest console, ttyS1 = framed measurement. The guest reboots once and powers off when done.
-          timeout 2400 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m 4G -smp 2 -display none -monitor none \
-            -drive "file=$work/disk.qcow2,if=virtio,format=qcow2" -cdrom "$work/seed.iso" \
-            -nic user,model=virtio-net-pci -serial "file:$work/console.log" -serial "file:$work/window.log" \
-            < /dev/null || echo "::warning::qemu exited with $?"
-          grep -c '"kind":"trial"' "$work/window.log" || true
+          # ttyS0 = guest console, ttyS1 = framed output. Boot 1 is the only one with a network link: it downloads,
+          # checks and installs, then powers off. Boot 2 runs the measurement with no network device (-nic none).
+          boot() {
+            local tag=$1 limit=$2; shift 2
+            timeout "$limit" qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m 4G -smp 2 -display none -monitor none \
+              -drive "file=$work/disk.qcow2,if=virtio,format=qcow2" -cdrom "$work/seed.iso" "$@" \
+              -serial "file:$work/console-$tag.log" -serial "file:$work/$tag.log" < /dev/null || echo "::warning::$tag boot exited with $?"
+          }
+          boot prepare 1800 -nic user,model=virtio-net-pci
+          if grep -qx 'WINDOW-END prepared' "$work/prepare.log"; then
+            boot window 1200 -nic none
+            grep -c '"kind":"trial"' "$work/window.log" || true
+          fi
       - name: Validate and summarize
-        run: node tools/brain-dispatch-window-evidence.ts "$RUNNER_TEMP/window/window.log" tools/brain-dispatch/approved-guest.json "$RUNNER_TEMP/window/summary.json"
+        run: |
+          node tools/brain-dispatch-window-evidence.ts evaluate "$RUNNER_TEMP/window/prepare.log" "$RUNNER_TEMP/window/window.log" \
+            tools/brain-dispatch/approved-guest.json "$RUNNER_TEMP/window/summary.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: brain-dispatch-window-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/window/console.log
+            ${{ runner.temp }}/window/console-*.log
+            ${{ runner.temp }}/window/prepare.log
             ${{ runner.temp }}/window/window.log
             ${{ runner.temp }}/window/summary.json
           if-no-files-found: warn

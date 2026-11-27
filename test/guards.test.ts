@@ -410,7 +410,7 @@ void describe('register command', () => {
     assert.ok(result.output.includes('40 issues, 333 checkboxes, 1253 assertions'), result.output);
     assert.ok(result.output.includes('Epic #1 roll-up passed. 40 task checkboxes.'), result.output);
     assert.ok(result.output.includes('407 paths, 32 open issues, 638 rows'), result.output);
-    assert.ok(result.output.includes('8 commits through 9faf52cbc2ea5dc9e1dcf24a2e141eed88f2b469.'), result.output);
+    assert.ok(result.output.includes('22 commits through 93e33d7e46cfb444adac8e53ec07478545569146.'), result.output);
     assert.equal(result.status, 0);
   });
 

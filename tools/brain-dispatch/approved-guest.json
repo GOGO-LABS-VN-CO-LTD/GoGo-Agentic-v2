@@ -4,7 +4,7 @@
   "approval": {
     "approvedBy": "namnh92",
     "approvedAt": "2026-11-27",
-    "contentSha256": "bd9b4694eab6b6a5ec902d5eaaf50265d5dbac497a28fbf23c544ff2c1a2d7e2",
+    "contentSha256": "f81abe136da25306b4334a2d7f12a2eea5abb12493d4feffd1ed2145e6ada2ad",
     "note": "Owner approval is required before any guest run (rulings D1/D2). Approve by setting approvedBy, approvedAt and contentSha256 = `node tools/brain-dispatch-window-evidence.ts digest tools/brain-dispatch/approved-guest.json`; any later content change needs a new approval."
   },
   "image": {
@@ -25,9 +25,296 @@
   "apt": {
     "snapshot": "20261120T000000Z",
     "uri": "https://snapshot.ubuntu.com/ubuntu/20261120T000000Z",
-    "packages": ["clang", "libbpf-dev", "gcc", "make", "libc6-dev"]
+    "packages": [
+      "clang",
+      "libbpf-dev",
+      "gcc",
+      "make",
+      "libc6-dev"
+    ]
   },
-  "archives": null,
+  "archives": [
+    {
+      "package": "binutils",
+      "version": "2.42-4ubuntu2.10",
+      "sha256": "b3b5a84181a38fd191820b2cdcc1a3eeb1cd6333ad472f2092f96e81047e9c74"
+    },
+    {
+      "package": "binutils-common",
+      "version": "2.42-4ubuntu2.10",
+      "sha256": "d136073f5e2153f3df11c1d08d66727b9466b28ff483f50085f14bbe3464b5ee"
+    },
+    {
+      "package": "binutils-x86-64-linux-gnu",
+      "version": "2.42-4ubuntu2.10",
+      "sha256": "1e510a15f30208d39edcd840e48f26a77bbca7c417805eeccb1e3f7de198ef29"
+    },
+    {
+      "package": "clang",
+      "version": "1:18.0-59~exp2",
+      "sha256": "54de2f039144ab5f3f8324bdec766023cc27c1e22b66998c841e863234764119"
+    },
+    {
+      "package": "clang-18",
+      "version": "1:18.1.3-1ubuntu1",
+      "sha256": "628b16701014ef7ad648380b20ea74b90dd543857f933b3e34d2fc042783de25"
+    },
+    {
+      "package": "cpp",
+      "version": "4:13.2.0-7ubuntu1",
+      "sha256": "b51f8094760f7b41afdcb1fe1b5a57fc64b75a090859918af17450a10f8c7d31"
+    },
+    {
+      "package": "cpp-13",
+      "version": "13.3.0-6ubuntu2~24.04.1",
+      "sha256": "c7535331fbb183c802c3bf4b6b210872dcc12d0421b3212b3c4b940f2c59ed3a"
+    },
+    {
+      "package": "cpp-13-x86-64-linux-gnu",
+      "version": "13.3.0-6ubuntu2~24.04.1",
+      "sha256": "2ca48bf0c2d6465bc39322899715a85d934b4d7442dd5586a7bebbe3ce0f806b"
+    },
+    {
+      "package": "cpp-x86-64-linux-gnu",
+      "version": "4:13.2.0-7ubuntu1",
+      "sha256": "85059b30960de3582e8612740614da3dfe47241d0368a28dea686188cf7648dd"
+    },
+    {
+      "package": "gcc",
+      "version": "4:13.2.0-7ubuntu1",
+      "sha256": "0e0bb8b25153ed1c44ab92bc219eed469fcb5820c5c0bc6454b2fd366a33d3ee"
+    },
+    {
+      "package": "gcc-13",
+      "version": "13.3.0-6ubuntu2~24.04.1",
+      "sha256": "7438ff160b020a74970672189ecae25d0ca650de6d7f543f12a3134192cffbd9"
+    },
+    {
+      "package": "gcc-13-base",
+      "version": "13.3.0-6ubuntu2~24.04.1",
+      "sha256": "e859aca26585bb91113a451f1e66bc0e5283cb08797d679aacc1d936ae6dff8e"
+    },
+    {
+      "package": "gcc-13-x86-64-linux-gnu",
+      "version": "13.3.0-6ubuntu2~24.04.1",
+      "sha256": "a134b0319a82d14581b3a14820d2832af4ec9778ed8b9b4ddaeecfb0555ec325"
+    },
+    {
+      "package": "gcc-x86-64-linux-gnu",
+      "version": "4:13.2.0-7ubuntu1",
+      "sha256": "72e79089a10e381360bfc6f03c5e5d8c2ff177d6dbac2cd7ffb3cc1383f57591"
+    },
+    {
+      "package": "libasan8",
+      "version": "14.2.0-4ubuntu2~24.04.1",
+      "sha256": "8321aac6230fa1da320e76eb6288b7436164624aec449ed3933ea6c4cc86daac"
+    },
+    {
+      "package": "libatomic1",
+      "version": "14.2.0-4ubuntu2~24.04.1",
+      "sha256": "fe49cbbc7be753528380c724a8eef5f1e31dffa9221f692c5069048d81c7449d"
+    },
+    {
+      "package": "libbinutils",
+      "version": "2.42-4ubuntu2.10",
+      "sha256": "064dce00ce94e1fc2d33779cb0071088f4c8aac79e85345f2e78a020f7d14699"
+    },
+    {
+      "package": "libbpf-dev",
+      "version": "1:1.3.0-2build2",
+      "sha256": "c55e2dfed08e25f897798b37956d54ee687a7a13eb9b89b417a4ca9fbabc142f"
+    },
+    {
+      "package": "libc-bin",
+      "version": "2.39-0ubuntu8.12",
+      "sha256": "22f0393621e72ed1b53d228ee332180269182b5445761c7d7b74f5cba75a1dd6"
+    },
+    {
+      "package": "libc-dev-bin",
+      "version": "2.39-0ubuntu8.12",
+      "sha256": "74ac21dab2a0a6524a2cf9de623adf1bb1f7d9b672e6b0f70adec0c40452bae3"
+    },
+    {
+      "package": "libc-devtools",
+      "version": "2.39-0ubuntu8.12",
+      "sha256": "c3a89bb79c39d4294065c7ca030e4b2997fedac22ada61f9e64388d86b29873d"
+    },
+    {
+      "package": "libc6",
+      "version": "2.39-0ubuntu8.12",
+      "sha256": "d821b41fc59cb4978ecd53bc83e5c964ac15d305c8d2ac4c8a35aebe55010fb9"
+    },
+    {
+      "package": "libc6-dev",
+      "version": "2.39-0ubuntu8.12",
+      "sha256": "d81dd6dc9d515762cc93f338efa6219252acf3e2e87b5b89dd7dc517741e6eed"
+    },
+    {
+      "package": "libcc1-0",
+      "version": "14.2.0-4ubuntu2~24.04.1",
+      "sha256": "454456436ca767817a860557263d7cc2489f0a410f03efff4c0bb236d579ec09"
+    },
+    {
+      "package": "libclang-common-18-dev",
+      "version": "1:18.1.3-1ubuntu1",
+      "sha256": "d41631bb752815a8196261d1030c096591c59678c8adfbf2e6a740a691b49e80"
+    },
+    {
+      "package": "libctf-nobfd0",
+      "version": "2.42-4ubuntu2.10",
+      "sha256": "da352eb7fa6c4369d2a6c1e5e680f574eda2e38576563326b18d9e47e61c4078"
+    },
+    {
+      "package": "libctf0",
+      "version": "2.42-4ubuntu2.10",
+      "sha256": "7ec86d697c3668503c85f308a6832f092075b5880ad002f22185264da0bd4645"
+    },
+    {
+      "package": "libelf-dev",
+      "version": "0.190-1.1ubuntu0.1",
+      "sha256": "81affb95c29f7323f2ae24386aaa1f61d311578e3e27c5f78ef7b7d55cd3cf49"
+    },
+    {
+      "package": "libgc1",
+      "version": "1:8.2.6-1build1",
+      "sha256": "67d4d83f1c7f3bc240d44f4d9133e08d0da3e5069e50e6dd15ea998af7bccd06"
+    },
+    {
+      "package": "libgcc-13-dev",
+      "version": "13.3.0-6ubuntu2~24.04.1",
+      "sha256": "cd689db2691edaa10f37329307292796bb599e722e0505c79e14caaa1fe9a93a"
+    },
+    {
+      "package": "libgomp1",
+      "version": "14.2.0-4ubuntu2~24.04.1",
+      "sha256": "e8a95ec58125b4933597f30ff56c2ae10edf90f287262e366d4b6edea3019144"
+    },
+    {
+      "package": "libgprofng0",
+      "version": "2.42-4ubuntu2.10",
+      "sha256": "1b7e3c2fc162e8358ca6e5a3fffdb4d0d632f790630323215841bb36a63c0ab8"
+    },
+    {
+      "package": "libhwasan0",
+      "version": "14.2.0-4ubuntu2~24.04.1",
+      "sha256": "2195318cfe68fe16b601913ef7b33c9a900372f57861643fdc9ae6fef84534cd"
+    },
+    {
+      "package": "libisl23",
+      "version": "0.26-3build1.1",
+      "sha256": "4e040926e50fb961fae9bf95660189d468336a4a17bc321872c434fc8f777e7f"
+    },
+    {
+      "package": "libitm1",
+      "version": "14.2.0-4ubuntu2~24.04.1",
+      "sha256": "1fca498129dd3510294809d77ee754f72a9de281111200e9b7b9a5adf37faa9f"
+    },
+    {
+      "package": "liblsan0",
+      "version": "14.2.0-4ubuntu2~24.04.1",
+      "sha256": "dc0c2a1a053e833ba4d71e1ec2ba4244fe301761ad4a91d6725f927a52d86a14"
+    },
+    {
+      "package": "libmpc3",
+      "version": "1.3.1-1build1.1",
+      "sha256": "cebe6098bb3d66fdacac9dc6fe406a651216d9c00f27c3f9c159d15d96cdf864"
+    },
+    {
+      "package": "libobjc-13-dev",
+      "version": "13.3.0-6ubuntu2~24.04.1",
+      "sha256": "6757dc7e223f69c6c41f9aba133f0b54fe4babc8f38a9e1a51d9b03a9a28e8a6"
+    },
+    {
+      "package": "libobjc4",
+      "version": "14.2.0-4ubuntu2~24.04.1",
+      "sha256": "0c24f15d962c751bcca42450c418c33337b65f5f56c1bf46f69d9bf8d3a31cbe"
+    },
+    {
+      "package": "libquadmath0",
+      "version": "14.2.0-4ubuntu2~24.04.1",
+      "sha256": "dc8f0ca542e09d662f29370c8393c016440dd4bc5c996c5fcc19f632b63ce3b0"
+    },
+    {
+      "package": "libsframe1",
+      "version": "2.42-4ubuntu2.10",
+      "sha256": "72093fb456864db55f1352bfa5e952a94f7abaff64e71dff1fbf001db1984564"
+    },
+    {
+      "package": "libstdc++-13-dev",
+      "version": "13.3.0-6ubuntu2~24.04.1",
+      "sha256": "ee5633e863e19c3381ed97842ce35ed32ede96a3d1ae4e94c051d3036fe21347"
+    },
+    {
+      "package": "libtsan2",
+      "version": "14.2.0-4ubuntu2~24.04.1",
+      "sha256": "8cbcc9b3ae5ef23b449383d47a9035b27596e307d7dce7df9b83d47a7acd1d91"
+    },
+    {
+      "package": "libubsan1",
+      "version": "14.2.0-4ubuntu2~24.04.1",
+      "sha256": "a16dea3abe2dcac99bcfae27e7e5672fde64573c3c170dcb0cd55631238f9814"
+    },
+    {
+      "package": "libzstd-dev",
+      "version": "1.5.5+dfsg2-2build1.1",
+      "sha256": "6c9d2b5677a4677e9ead62f74723bb919113621a8028ed543a4d78952d54d165"
+    },
+    {
+      "package": "linux-image-6.8.0-151-generic",
+      "version": "6.8.0-151.151",
+      "sha256": "0100b9df02a44fd4038bf4f0b98e3f8699bfb6c398d8eeac3c607af34f96a2f8"
+    },
+    {
+      "package": "linux-libc-dev",
+      "version": "6.8.0-151.151",
+      "sha256": "badd744a9dc7e43c53975ac08d88e23dd13223f2334637c25fd9b9e9bb5d236d"
+    },
+    {
+      "package": "linux-modules-6.8.0-151-generic",
+      "version": "6.8.0-151.151",
+      "sha256": "b1784b7a049c8b1841bcb464bb2b8d101a0c265bf2263059d815bef1f4aed91a"
+    },
+    {
+      "package": "linux-tools-6.8.0-151",
+      "version": "6.8.0-151.151",
+      "sha256": "3e0b0ceda24274de02978744fd6641858d3e86b3578a9de5becefa24865cb4a8"
+    },
+    {
+      "package": "linux-tools-6.8.0-151-generic",
+      "version": "6.8.0-151.151",
+      "sha256": "ad5b9c856ab171b57f6c0786c99db18efa4162fa9a85756eafc077073ad12438"
+    },
+    {
+      "package": "linux-tools-common",
+      "version": "6.8.0-151.151",
+      "sha256": "953d51879d4690a59138d9f2ec933bd703c928d75c4448681a7880d323bc7579"
+    },
+    {
+      "package": "llvm-18-linker-tools",
+      "version": "1:18.1.3-1ubuntu1",
+      "sha256": "50f0bcfa784e42f8bf0eac31aeb6a20798fb6174cc31efe021f12ae71af91b23"
+    },
+    {
+      "package": "locales",
+      "version": "2.39-0ubuntu8.12",
+      "sha256": "0047f997c3799818514d1d08fece7cf2614a61e5505678bcf0c9558587a85d1d"
+    },
+    {
+      "package": "make",
+      "version": "4.3-4.1build2",
+      "sha256": "1fe6a815b56c7b6e9ce4086a363f09444bbd0a0d30e230c453d0b78e44b57a99"
+    },
+    {
+      "package": "zlib1g",
+      "version": "1:1.3.dfsg-3.1ubuntu2.3",
+      "sha256": "376249c8de139568221dbb242318cc8cb8f02299e3a62b7432948e1754fbddf9"
+    },
+    {
+      "package": "zlib1g-dev",
+      "version": "1:1.3.dfsg-3.1ubuntu2.3",
+      "sha256": "419902a649e1078f24596cdf31ced9c839519828790f59888056fcdcd58e8a28"
+    }
+  ],
   "measurement": {
     "calibrate": 300,
     "sweep": 4000,

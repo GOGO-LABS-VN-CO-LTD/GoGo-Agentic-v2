@@ -63,6 +63,36 @@ function processIdentity() {
 let ownerIdentity: ReturnType<typeof processIdentity> | undefined;
 const tenantBinding = z.strictObject({ version: z.literal(1), provider: z.enum(['codex', 'claude']), tenant: id });
 
+const ownerLockRetryBudgetMs = 250;
+const maxOwnerLockBackoffMs = 20;
+const ownerLockSleep = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+
+function acquireOwner(path: string): DatabaseSync {
+  const deadline = performance.now() + ownerLockRetryBudgetMs;
+  let backoffMs = 1;
+
+  do {
+    const owner = new DatabaseSync(path, { timeout: 0 });
+    try {
+      owner.exec('BEGIN EXCLUSIVE');
+      // Keep this connection and transaction for the entire inventory lifetime.
+      return owner;
+    } catch (error) {
+      // A failed lock upgrade can still hold a SHARED lock.
+      owner.close();
+      if ((error as { errcode?: number } | null)?.errcode !== 5) throw error;
+    }
+
+    const remainingMs = deadline - performance.now();
+    if (remainingMs <= 0) break;
+    const delayMs = 1 + Math.floor(Math.random() * backoffMs);
+    Atomics.wait(ownerLockSleep, 0, 0, Math.min(delayMs, remainingMs));
+    backoffMs = Math.min(backoffMs * 2, maxOwnerLockBackoffMs);
+  } while (performance.now() < deadline);
+
+  throw new Error('credential_state_locked');
+}
+
 // Contains identities and lifecycle proof only. Credential bytes and their digest never enter this inventory.
 export class CredentialInventory {
   readonly #owner: DatabaseSync;
@@ -73,11 +103,8 @@ export class CredentialInventory {
     if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()
         || (processUid !== undefined && directoryStat.uid !== processUid)
         || (directoryStat.mode & 0o7777) !== 0o700) throw new Error('unsafe_credential_state_directory');
-    this.#owner = new DatabaseSync(join(directory, '.owner.sqlite'));
+    this.#owner = acquireOwner(join(directory, '.owner.sqlite'));
     try {
-      // Keep this connection and transaction for the entire inventory lifetime.
-      // SQLite arbitrates both independent connections here and contenders in other workers.
-      this.#owner.exec('BEGIN EXCLUSIVE');
       this.#checkLegacyOwner();
       const metadata = join(directory, '.owner.tmp');
       const fd = openSync(metadata, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o600);
@@ -91,7 +118,6 @@ export class CredentialInventory {
       }
     } catch (error) {
       this.#owner.close();
-      if ((error as { errcode?: number }).errcode === 5) throw new Error('credential_state_locked');
       throw error;
     }
   }

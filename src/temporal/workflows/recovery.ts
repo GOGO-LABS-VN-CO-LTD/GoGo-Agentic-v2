@@ -3,6 +3,7 @@ import type { QueryDefinition, SignalDefinition } from '@temporalio/workflow';
 import { POLL_MS, RECOVERY_POLL_MS, REDRIVE_SIGNAL, reduce, shouldRollover, terminal } from './protocol.ts';
 import type { Anchor, BlockReason, ControlActivities, Incident, InvocationBudget, Operation, Recovery, RecoveryActivities,
   RecoveryFailure, RecoveryProgress, Snapshot, Turn } from './protocol.ts';
+import { parseActivityReply } from './schema.ts';
 import { nextInvocationFailure, transitionRetry, workflowFailure } from './retry.ts';
 import type { GoalStart } from './goal-driver.ts';
 import { activityDefaults } from './timing.ts';
@@ -178,7 +179,7 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
   const advance = async (operation: Operation) => {
     switch (operation.kind) {
       case 'poll': {
-        const result = await control.poll(operation.anchor);
+        const result = parseActivityReply('poll', await control.poll(operation.anchor));
         const promised = Math.max(current.through ?? 0, current.afterNotice ?? 0);
         if (result.kind === 'fenced' || (result.kind === 'idle' && promised > state.cursor.sequence)) {
           begin(operation, divergence.reason, 'restore');
@@ -189,7 +190,7 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
       }
       case 'commit': {
         const { step } = operation;
-        const result = await control.commit(step);
+        const result = parseActivityReply('commit', await control.commit(step));
         if (result.kind === 'fenced') {
           begin(operation, divergence.reason, 'restore');
           break;
@@ -229,8 +230,8 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
       case 'admit':
       case 'timer': {
         const wake = state.wake;
-        const result = operation.kind === 'admit' ? await control.recoveryAdmit(operation.anchor)
-          : await control.recoveryTimer(operation.anchor, operation.wait);
+        const result = operation.kind === 'admit' ? parseActivityReply('recoveryAdmit', await control.recoveryAdmit(operation.anchor))
+          : parseActivityReply('recoveryTimer', await control.recoveryTimer(operation.anchor, operation.wait));
         if (result.kind === 'integrity_failure') begin(operation, divergence.reason, 'restore');
         if (result.kind === 'disposition_required') {
           if (result.reason) begin(operation, result.reason, 'hard');
@@ -242,7 +243,7 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
         break;
       }
       case 'inspect': {
-        const result = await control.inspectTurn(operation.anchor, operation.turn, operation.seal);
+        const result = parseActivityReply('inspectTurn', await control.inspectTurn(operation.anchor, operation.turn, operation.seal));
         if (current.incident?.inspectRequired) {
           const retained = result.kind === 'readback' ? result.retained
             : { sequence: operation.turn.trigger.sequence, generation: operation.turn.generation };
@@ -289,7 +290,7 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
         break;
       }
       case 'hold': {
-        const result = await control.holdRecovery(operation.ref, operation.incident);
+        const result = parseActivityReply('holdRecovery', await control.holdRecovery(operation.ref, operation.incident));
         if (result === 'conflict' || (result === 'stale' &&
             !(operation.incident.legacyReceipt && operation.incident.mode === 'hard'))) park(operation, divergence, 'joint_restore');
         else if (result === 'stale') {
@@ -304,7 +305,7 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
         break;
       }
       case 'record': {
-        const result = await control.recordRecovery(operation.ref, operation.incident);
+        const result = parseActivityReply('recordRecovery', await control.recordRecovery(operation.ref, operation.incident));
         if (result.kind === 'conflict') park(operation, divergence, 'joint_restore');
         else {
           const incident = { ...operation.incident, notice: result.eventId };
@@ -319,7 +320,7 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
         break;
       }
       case 'lookup': {
-        const sequence = await control.lookupRecovery(operation.ref, operation.incident);
+        const sequence = parseActivityReply('lookupRecovery', await control.lookupRecovery(operation.ref, operation.incident));
         if (sequence === 'conflict') park(operation, divergence, 'joint_restore');
         else if (sequence !== null) {
           current.through = sequence;
@@ -330,11 +331,11 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
         break;
       }
       case 'cleanup':
-        await cleanup.cleanupRecovery(operation.anchor, operation.turn);
+        parseActivityReply('cleanupRecovery', await cleanup.cleanupRecovery(operation.anchor, operation.turn));
         delete current.cleanup;
         break;
       case 'restoreCancellation':
-        await control.restoreCancellation();
+        parseActivityReply('restoreCancellation', await control.restoreCancellation());
         await condition(() => root.consideredCancelled, pollMs);
         if (!root.consideredCancelled) throw new Error('missing_root_cancellation');
         break;
@@ -342,7 +343,8 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
         const started: NonNullable<typeof task> = { scope: new CancellationScope(), operation };
         current.reasonOperation = operation;
         task = started;
-        void started.scope.run(() => reasoning.runRecoveryTurn(operation.anchor, operation.turn))
+        void started.scope.run(async () => parseActivityReply('runRecoveryTurn',
+          await reasoning.runRecoveryTurn(operation.anchor, operation.turn)))
           .then(outcome => { started.outcome = outcome; }, (error: unknown) => {
             started.failure = workflowFailure(error, 'reason', root.consideredCancelled);
           });

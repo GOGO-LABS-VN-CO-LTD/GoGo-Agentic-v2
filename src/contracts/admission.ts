@@ -1,3 +1,4 @@
+// S4 fixture: harmless comment, never merged.
 import { z } from 'zod';
 import {
   ActionIntentSchema, AgentExecutionSchema, ApprovalSchema, CallbackSchema, LeaseSchema, PlanVersionSchema,

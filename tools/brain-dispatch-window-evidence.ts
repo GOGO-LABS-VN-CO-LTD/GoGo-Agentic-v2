@@ -50,21 +50,29 @@ export function manifestContentDigest(manifest: Manifest): string {
   return canonicalDigest(content);
 }
 
-/**
- * Reads and schema-checks the manifest. `requireApproval` is the gate before any privileged guest run (ruling D2):
- * the approval names who approved and binds the exact content, so a later pin change needs a new approval.
- */
-export function readManifest(value: unknown, requireApproval: boolean): Manifest {
+function parseManifest(value: unknown): Manifest {
   const parsed = Manifest.safeParse(value);
   if (!parsed.success) throw new EvidenceError(`manifest: ${parsed.error.issues.map(issue => issue.path.join('.')).join(', ')}`);
-  const { approval } = parsed.data;
-  if (requireApproval && (approval.approvedBy === null || approval.approvedAt === null || approval.contentSha256 === null)) {
-    throw new EvidenceError('manifest is not Owner-approved: no guest run');
-  }
-  if (approval.contentSha256 !== null && approval.contentSha256 !== manifestContentDigest(parsed.data)) {
-    throw new EvidenceError('manifest content changed after approval: approve the new content');
-  }
   return parsed.data;
+}
+
+function approvalError(manifest: Manifest, requireApproval: boolean): string | null {
+  const { approvedBy, approvedAt, contentSha256 } = manifest.approval;
+  if (requireApproval && (!approvedBy || !approvedAt || contentSha256 === null)) {
+    return 'manifest is not Owner-approved: no guest run';
+  }
+  if (contentSha256 !== null && contentSha256 !== manifestContentDigest(manifest)) {
+    return 'manifest content changed after approval: approve the new content';
+  }
+  return null;
+}
+
+/** Privileged guest runs require Owner approval bound to the exact manifest content (ruling D2). */
+export function readManifest(value: unknown, requireApproval: boolean): Manifest {
+  const manifest = parseManifest(value);
+  const error = approvalError(manifest, requireApproval);
+  if (error !== null) throw new EvidenceError(error);
+  return manifest;
 }
 
 const ns = (value: unknown, field: string): bigint => {
@@ -196,7 +204,7 @@ export function evaluate(prepare: string, window: string | null, manifest: Manif
   const sweepStats = phaseStats(byPhase('sweep'));
   if (sweepStats.counts.valid === 0) throw new EvidenceError('no valid sweep sample');
   const candidateReasons = [
-    ...(manifest.approval.approvedBy === null ? ['manifest not approved'] : []),
+    ...(approvalError(manifest, true) !== null ? ['manifest not approved'] : []),
     ...(manifest.kernel.buildId === null ? ['missing build_id pin'] : []),
     ...(manifest.kernel.btfSha256 === null ? ['missing btf_sha256 pin'] : []),
     ...(calibration.counts.invalid || sweepStats.counts.invalid ? ['invalid samples'] : []),
@@ -221,7 +229,7 @@ if (import.meta.main) {
       readManifest(JSON.parse(read(args[0]!)), true);
     } else if (command === 'digest' && args.length === 1) {
       // Prints the content digest the Owner writes into approval.contentSha256 when approving.
-      console.log(manifestContentDigest(readManifest(JSON.parse(read(args[0]!)), false)));
+      console.log(manifestContentDigest(parseManifest(JSON.parse(read(args[0]!)))));
     } else if (command === 'evaluate' && args.length === 4) {
       const [prepare, window, manifestPath, out] = args as [string, string, string, string];
       const context = { ref: process.env.GITHUB_REF ?? '', event: process.env.GITHUB_EVENT_NAME ?? '', sha: process.env.GITHUB_SHA ?? '',

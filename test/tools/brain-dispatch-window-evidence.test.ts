@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { EvidenceError, evaluate, manifestContentDigest, readManifest } from '../../tools/brain-dispatch-window-evidence.ts';
 import type { Manifest } from '../../tools/brain-dispatch-window-evidence.ts';
@@ -7,9 +11,13 @@ import type { Manifest } from '../../tools/brain-dispatch-window-evidence.ts';
 const file = JSON.parse(readFileSync(new URL('../../tools/brain-dispatch/approved-guest.json', import.meta.url), 'utf8')) as unknown;
 const proposed = readManifest(file, false);
 const archives = [{ package: 'clang', version: '1:18.0-59~exp2', sha256: 'a'.repeat(64) }];
-const small: Manifest = { ...proposed, measurement: { calibrate: 2, sweep: 3, seed: '143' } };
-const approved: Manifest = { ...small, kernel: { ...small.kernel, buildId: 'b'.repeat(40), btfSha256: 'c'.repeat(64) },
+const small: Manifest = { ...proposed, measurement: { calibrate: 10, sweep: 3, seed: '143' } };
+const pinned: Manifest = { ...small, kernel: { ...small.kernel, buildId: 'b'.repeat(40), btfSha256: 'c'.repeat(64) },
   approval: { ...small.approval, approvedBy: 'owner', approvedAt: '2026-11-27' }, archives };
+function approve(manifest: Manifest): Manifest {
+  return { ...manifest, approval: { ...manifest.approval, contentSha256: manifestContentDigest(manifest) } };
+}
+const approved = approve(pinned);
 const develop = { ref: 'refs/heads/develop', event: 'workflow_dispatch', sha: 'd'.repeat(40), runId: '123', runAttempt: '1' };
 const SEQ = 4294966800; // + 1024 wraps past 2^32
 
@@ -32,9 +40,9 @@ function trial(phase: 'calibrate' | 'sweep', index: number, delta: number, gap =
 
 const framed = (records: unknown[], end: string) => ['boot noise', 'WINDOW-BEGIN', ...records.map(record => JSON.stringify(record)), `WINDOW-END ${end}`, ''].join('\n');
 const prepared = framed([], 'prepared');
-const measured = (trials: unknown[], t = tuple(), done: unknown = { kind: 'done', calibrate: 2, sweep: 3, seed: '143' }) =>
-  framed([t, { kind: 'calibration', good: 2 }, ...trials, done], 'ok');
-const baseline = [trial('calibrate', 0, 1e9), trial('calibrate', 1, 1e9), trial('sweep', 0, 1200), trial('sweep', 1, 1600),
+const measured = (trials: unknown[], t = tuple(), done: unknown = { kind: 'done', calibrate: 10, sweep: 3, seed: '143' }) =>
+  framed([t, { kind: 'calibration', good: 10 }, ...trials, done], 'ok');
+const baseline = [...Array.from({ length: 10 }, (_, index) => trial('calibrate', index, 1e9)), trial('sweep', 0, 1200), trial('sweep', 1, 1600),
   trial('sweep', 2, 500)];
 
 void test('#143-a manifest: schema-checked, and a guest run needs Owner approval', () => {
@@ -70,16 +78,41 @@ void test('#143-a natural run: evidence only for a clean develop dispatch with a
   if (summary.run_class === 'inventory') assert.fail();
   assert.equal(summary.run_class, 'evidence');
   assert.deepEqual(summary.sweep.counts, { trials: 3, valid: 2, drop: 1, drop_leak: 0, invalid: 0 });
-  assert.deepEqual(summary.calibration.counts, { trials: 2, valid: 2, drop: 0, drop_leak: 0, invalid: 0 });
+  assert.deepEqual(summary.calibration.counts, { trials: 10, valid: 10, drop: 0, drop_leak: 0, invalid: 0 });
   // deadline t0+1200 lies after the clock read (t0+1000) and at/before the push entry (t0+1400).
   assert.equal(summary.sweep.push_entry_at_or_after_deadline, 1);
   assert.equal(summary.sweep.clock_read_to_push_entry_ns?.max, '400');
   for (const context of [{ ...develop, ref: 'refs/heads/feature/x' }, { ...develop, event: 'pull_request' }]) {
     assert.equal(evaluate(prepared, measured(baseline), approved, context).run_class, 'candidate');
   }
-  assert.equal(evaluate(prepared, measured(baseline), { ...approved, approval: { ...approved.approval, approvedBy: null } }, develop).run_class,
-    'candidate');
 });
+
+void test('F-12: digest validates schema and prints the updated inventory digest', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'window-digest-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'manifest.json');
+  const tool = fileURLToPath(new URL('../../tools/brain-dispatch-window-evidence.ts', import.meta.url));
+  const digest = () => spawnSync(process.execPath, ['--import', 'tsx', tool, 'digest', path], { encoding: 'utf8' });
+  const inventory = approve({ ...pinned, archives: null });
+  const updated = { ...inventory, archives };
+  writeFileSync(path, JSON.stringify(updated));
+  const result = digest();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), manifestContentDigest(updated));
+  writeFileSync(path, JSON.stringify({ ...updated, archives: [] }));
+  const invalid = digest();
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /manifest: archives/);
+});
+
+for (const incomplete of [{ approvedBy: null }, { approvedAt: null }, { contentSha256: null }, { contentSha256: 'f'.repeat(64) }]) {
+  void test(`F-13: invalid approval ${JSON.stringify(incomplete)} makes a clean run a candidate`, () => {
+    const manifest = { ...approved, approval: { ...approved.approval, ...incomplete } };
+    const summary = evaluate(prepared, measured(baseline), manifest, develop);
+    assert.equal(summary.run_class, 'candidate');
+    assert.deepEqual(summary.candidate_reasons, ['manifest not approved']);
+  });
+}
 
 void test('#143-a inventory run reports archives and is never a measurement', () => {
   const inventory = framed([{ kind: 'inventory', archives }], 'inventory');
@@ -101,7 +134,7 @@ void test('#143-a rejects a tuple that is not the approved kernel', () => {
 
 for (const pin of ['buildId', 'btfSha256'] as const) {
   void test(`F-10: missing ${pin} keeps the measured tuple in a candidate`, () => {
-    const manifest = { ...approved, kernel: { ...approved.kernel, [pin]: null } };
+    const manifest = approve({ ...approved, kernel: { ...approved.kernel, [pin]: null } });
     const observed = tuple();
     const summary = evaluate(prepared, measured(baseline, observed), manifest, develop);
     assert.equal(summary.run_class, 'candidate');
@@ -128,14 +161,14 @@ void test('#143-a framing: guest failure keeps its stage/step, counts and seed m
   assert.throws(() => evaluate('no frame', null, approved, develop), /WINDOW-BEGIN/);
   assert.throws(() => evaluate(prepared, null, approved, develop), /no stage 2/);
   assert.throws(() => evaluate(prepared, framed([tuple()], 'fail'), approved, develop), /guest reported fail/);
-  assert.throws(() => evaluate(prepared, measured(baseline.slice(0, 4)), approved, develop), /counts/);
-  assert.throws(() => evaluate(prepared, measured(baseline, tuple(), { kind: 'done', calibrate: 2, sweep: 3, seed: '1' }), approved, develop), /seed/);
+  assert.throws(() => evaluate(prepared, measured(baseline.slice(0, -1)), approved, develop), /counts/);
+  assert.throws(() => evaluate(prepared, measured(baseline, tuple(), { kind: 'done', calibrate: 10, sweep: 3, seed: '1' }), approved, develop), /seed/);
   assert.throws(() => evaluate(prepared, framed(['x'], 'ok').replace('"x"', '{not json'), approved, develop), /not JSON/);
 });
 
 void test('#143-a sample validity: seq wrap, empty or partial push, double send, lost event, drop leak', () => {
   const sweep = (overrides: Record<string, unknown>, delta = 1600) =>
-    evaluate(prepared, measured([...baseline.slice(0, 4), trial('sweep', 2, delta, 400, overrides)]), approved, develop);
+    evaluate(prepared, measured([...baseline.slice(0, -1), trial('sweep', 2, delta, 400, overrides)]), approved, develop);
   const counts = (overrides: Record<string, unknown>) => {
     const summary = sweep(overrides);
     return summary.run_class === 'inventory' ? assert.fail() : summary.sweep.counts;
@@ -153,7 +186,7 @@ void test('#143-a sample validity: seq wrap, empty or partial push, double send,
   const leak = sweep({ received_bytes: 10 }, 500);
   assert.equal(leak.run_class === 'inventory' ? -1 : leak.sweep.counts.drop_leak, 1, 'bytes after a DROP verdict are reported');
   // Calibration alone cannot carry a run: no valid sweep sample is invalid evidence (F-05).
-  assert.throws(() => evaluate(prepared, measured([...baseline.slice(0, 2), ...baseline.slice(2).map(entry => ({ ...entry, pushes: 9 }))]),
+  assert.throws(() => evaluate(prepared, measured([...baseline.slice(0, -3), ...baseline.slice(-3).map(entry => ({ ...entry, pushes: 9 }))]),
     approved, develop), /no valid sweep sample/);
   assert.throws(() => sweep({ t_pass: '1.5' }), /decimal ns/);
 });

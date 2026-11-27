@@ -42,6 +42,8 @@ const ciProtectedRef = "${{ (github.base_ref == 'develop' || github.base_ref == 
   "(github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master') && github.sha || 'refs/heads/develop' }}";
 
 const expected: Record<string, Record<string, unknown>> = {
+  // #143-a: KVM guest measurement, dispatch from develop only; pull requests only compile without privileges.
+  'brain-dispatch-window.yml': { compile: blacksmith, refuse: blacksmith, measure: blacksmith },
   'brain-real.yml': { preflight: blacksmith, 'brain-real': brainRealRunner },
   'ci.yml': { scope: macMini, receipts: blacksmith, v2: macMini, 'integration-suite': macMini, 'integration-suite-linux': blacksmith, integration: blacksmith },
   // Unchanged by #132 (KVM + R2 secret): still on the blocked hosted label until the Owner decides.

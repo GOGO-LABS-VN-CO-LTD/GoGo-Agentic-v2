@@ -1,5 +1,6 @@
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { z } from 'zod';
+import { canonicalDigest } from '../src/contracts/digests.ts';
 
 // #143-a: validates the guest's framed ttyS1 output against tools/brain-dispatch/approved-guest.json and reduces it
 // to a summary. oracle_kind is always `natural`: the samples carry no forced barrier, so the F-05 barrier outcome is
@@ -12,7 +13,9 @@ const archive = z.object({ package: z.string().min(1), version: z.string().min(1
 export const Manifest = z.object({
   schemaVersion: z.literal(1),
   purpose: z.string(),
-  approval: z.object({ approvedBy: z.string().min(1).nullable(), approvedAt: z.string().min(1).nullable(), note: z.string() }).strict(),
+  approval: z.object({
+    approvedBy: z.string().min(1).nullable(), approvedAt: z.string().min(1).nullable(), contentSha256: sha256.nullable(), note: z.string(),
+  }).strict(),
   image: z.object({ release: z.string(), url: z.url(), sha256 }).strict(),
   kernel: z.object({
     abi: z.string().min(1), version: z.string().min(1), imageSha256: sha256, modulesSha256: sha256,
@@ -24,7 +27,7 @@ export const Manifest = z.object({
   measurement: z.object({ calibrate: z.int().min(10), sweep: z.int().min(1), seed: z.string().regex(/^\d+$/) }).strict(),
 }).strict();
 export type Manifest = z.infer<typeof Manifest>;
-export type RunContext = { ref: string; event: string; sha: string };
+export type RunContext = { ref: string; event: string; sha: string; runId?: string | undefined; runAttempt?: string | undefined };
 
 type Archive = z.infer<typeof archive>;
 type Tuple = {
@@ -40,12 +43,26 @@ type Trial = {
 
 export class EvidenceError extends Error {}
 
-/** Reads and schema-checks the manifest. `requireApproval` is the gate before any privileged guest run (ruling D2). */
+/** Digest of everything the Owner approves: the manifest without its approval block (S-147-01). */
+export function manifestContentDigest(manifest: Manifest): string {
+  const { approval: _approval, ...content } = manifest;
+  void _approval;
+  return canonicalDigest(content);
+}
+
+/**
+ * Reads and schema-checks the manifest. `requireApproval` is the gate before any privileged guest run (ruling D2):
+ * the approval names who approved and binds the exact content, so a later pin change needs a new approval.
+ */
 export function readManifest(value: unknown, requireApproval: boolean): Manifest {
   const parsed = Manifest.safeParse(value);
   if (!parsed.success) throw new EvidenceError(`manifest: ${parsed.error.issues.map(issue => issue.path.join('.')).join(', ')}`);
-  if (requireApproval && (parsed.data.approval.approvedBy === null || parsed.data.approval.approvedAt === null)) {
+  const { approval } = parsed.data;
+  if (requireApproval && (approval.approvedBy === null || approval.approvedAt === null || approval.contentSha256 === null)) {
     throw new EvidenceError('manifest is not Owner-approved: no guest run');
+  }
+  if (approval.contentSha256 !== null && approval.contentSha256 !== manifestContentDigest(parsed.data)) {
+    throw new EvidenceError('manifest content changed after approval: approve the new content');
   }
   return parsed.data;
 }
@@ -144,10 +161,12 @@ function phaseStats(trials: Trial[]) {
   };
 }
 
-const common = (context: RunContext) => ({
+const common = (context: RunContext, manifest: Manifest) => ({
   schema_version: 1, oracle_kind: 'natural' as const, barrier_outcome: 'not-proved' as const,
   barrier_reason: 'natural samples carry no forced barrier between verdict and accept (Astra D3)',
-  run: { ref: context.ref, event: context.event, sha: context.sha },
+  run: { ref: context.ref, event: context.event, sha: context.sha, run_id: context.runId ?? null,
+    run_attempt: context.runAttempt ?? null },
+  manifest_content_sha256: manifestContentDigest(manifest),
 });
 
 /** prepare = ttyS1 of the networked boot; window = ttyS1 of the network-less boot (absent after inventory). */
@@ -158,7 +177,7 @@ export function evaluate(prepare: string, window: string | null, manifest: Manif
     const inventory = stage1.records.find(record => kindOf(record) === 'inventory') as { archives?: unknown } | undefined;
     const archives = z.array(archive).min(1).safeParse(inventory?.archives);
     if (!archives.success) throw new EvidenceError('inventory record is missing or malformed');
-    return { ...common(context), run_class: 'inventory' as const, archives: sortArchives(archives.data) };
+    return { ...common(context, manifest), run_class: 'inventory' as const, archives: sortArchives(archives.data) };
   }
   if (window === null) throw new EvidenceError('stage 1 prepared but there is no stage 2 output');
   const { records } = frame(window, ['ok']);
@@ -185,7 +204,7 @@ export function evaluate(prepare: string, window: string | null, manifest: Manif
     ...(context.ref === 'refs/heads/develop' && context.event === 'workflow_dispatch' ? [] : ['not a develop dispatch']),
   ];
   return {
-    ...common(context),
+    ...common(context, manifest),
     run_class: candidateReasons.length === 0 ? 'evidence' as const : 'candidate' as const,
     candidate_reasons: candidateReasons,
     tuple: { release: tuple!.release, build_id: tuple!.build_id, system_map_sha256: tuple!.system_map_sha256,
@@ -200,9 +219,13 @@ if (import.meta.main) {
   try {
     if (command === 'manifest' && args.length === 1) {
       readManifest(JSON.parse(read(args[0]!)), true);
+    } else if (command === 'digest' && args.length === 1) {
+      // Prints the content digest the Owner writes into approval.contentSha256 when approving.
+      console.log(manifestContentDigest(readManifest(JSON.parse(read(args[0]!)), false)));
     } else if (command === 'evaluate' && args.length === 4) {
       const [prepare, window, manifestPath, out] = args as [string, string, string, string];
-      const context = { ref: process.env.GITHUB_REF ?? '', event: process.env.GITHUB_EVENT_NAME ?? '', sha: process.env.GITHUB_SHA ?? '' };
+      const context = { ref: process.env.GITHUB_REF ?? '', event: process.env.GITHUB_EVENT_NAME ?? '', sha: process.env.GITHUB_SHA ?? '',
+        runId: process.env.GITHUB_RUN_ID, runAttempt: process.env.GITHUB_RUN_ATTEMPT };
       let stage2: string | null = null;
       try { stage2 = read(window); } catch { stage2 = null; }
       const summary = evaluate(read(prepare), stage2, readManifest(JSON.parse(read(manifestPath)), true), context);
@@ -214,7 +237,7 @@ if (import.meta.main) {
           + `\`\`\`json\n${JSON.stringify(summary, null, 2)}\n\`\`\`\n`);
       }
     } else {
-      console.error('usage: brain-dispatch-window-evidence.ts manifest <approved-guest.json>\n'
+      console.error('usage: brain-dispatch-window-evidence.ts manifest|digest <approved-guest.json>\n'
         + '       brain-dispatch-window-evidence.ts evaluate <prepare.log> <window.log> <approved-guest.json> <summary.json>');
       process.exit(64);
     }

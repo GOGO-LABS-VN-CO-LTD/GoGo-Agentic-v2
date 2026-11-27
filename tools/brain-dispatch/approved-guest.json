@@ -4,7 +4,8 @@
   "approval": {
     "approvedBy": null,
     "approvedAt": null,
-    "note": "Owner approval of this file is required before a measurement run counts as evidence (astra-143-brief, rulings D1/D2)."
+    "contentSha256": null,
+    "note": "Owner approval is required before any guest run (rulings D1/D2). Approve by setting approvedBy, approvedAt and contentSha256 = `node tools/brain-dispatch-window-evidence.ts digest tools/brain-dispatch/approved-guest.json`; any later content change needs a new approval."
   },
   "image": {
     "release": "noble/release-20261017",

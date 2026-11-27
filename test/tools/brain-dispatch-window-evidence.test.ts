@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { EvidenceError, evaluate, readManifest } from '../../tools/brain-dispatch-window-evidence.ts';
+import { EvidenceError, evaluate, manifestContentDigest, readManifest } from '../../tools/brain-dispatch-window-evidence.ts';
 import type { Manifest } from '../../tools/brain-dispatch-window-evidence.ts';
 
 const file = JSON.parse(readFileSync(new URL('../../tools/brain-dispatch/approved-guest.json', import.meta.url), 'utf8')) as unknown;
@@ -10,7 +10,7 @@ const archives = [{ package: 'clang', version: '1:18.0-59~exp2', sha256: 'a'.rep
 const small: Manifest = { ...proposed, measurement: { calibrate: 2, sweep: 3, seed: '143' } };
 const approved: Manifest = { ...small, kernel: { ...small.kernel, buildId: 'b'.repeat(40), btfSha256: 'c'.repeat(64) },
   approval: { ...small.approval, approvedBy: 'owner', approvedAt: '2026-11-27' }, archives };
-const develop = { ref: 'refs/heads/develop', event: 'workflow_dispatch', sha: 'd'.repeat(40) };
+const develop = { ref: 'refs/heads/develop', event: 'workflow_dispatch', sha: 'd'.repeat(40), runId: '123', runAttempt: '1' };
 const SEQ = 4294966800; // + 1024 wraps past 2^32
 
 const tuple = (overrides: Record<string, unknown> = {}) => ({ kind: 'tuple', release: '6.8.0-151-generic', build_id: 'b'.repeat(40),
@@ -40,7 +40,15 @@ const baseline = [trial('calibrate', 0, 1e9), trial('calibrate', 1, 1e9), trial(
 void test('#143-a manifest: schema-checked, and a guest run needs Owner approval', () => {
   assert.equal(proposed.approval.approvedBy, null, 'the committed manifest is a proposal');
   assert.throws(() => readManifest(file, true), /not Owner-approved/);
-  const real: Manifest = { ...approved, measurement: proposed.measurement };
+  const unsigned: Manifest = { ...approved, measurement: proposed.measurement };
+  const real: Manifest = { ...unsigned, approval: { ...unsigned.approval, contentSha256: manifestContentDigest(unsigned) } };
+  // Approval binds the content: a pin added after approval needs a new approval (S-147-01).
+  assert.throws(() => readManifest({ ...unsigned, approval: { ...unsigned.approval, contentSha256: null } }, true), /not Owner-approved/);
+  const repinned = { ...real, kernel: { ...real.kernel, btfSha256: 'e'.repeat(64) } };
+  assert.throws(() => readManifest(repinned, true), /changed after approval/);
+  assert.throws(() => readManifest(repinned, false), /changed after approval/);
+  assert.equal(manifestContentDigest({ ...real, approval: { ...real.approval, approvedBy: 'someone else' } }), manifestContentDigest(real),
+    'the approval block itself is outside the digest');
   assert.doesNotThrow(() => readManifest(real, true));
   // A missing approvedBy key is a schema error, not an approval (F-04).
   const noKey: Record<string, unknown> = { ...real.approval };
@@ -56,6 +64,9 @@ void test('#143-a natural run: evidence only for a clean develop dispatch with a
   const summary = evaluate(prepared, measured(baseline), approved, develop);
   assert.equal(summary.oracle_kind, 'natural');
   assert.equal(summary.barrier_outcome, 'not-proved');
+  // The summary names its run and the exact manifest content (S-147-02).
+  assert.deepEqual([summary.run.run_id, summary.run.run_attempt, summary.manifest_content_sha256],
+    ['123', '1', manifestContentDigest(approved)]);
   if (summary.run_class === 'inventory') assert.fail();
   assert.equal(summary.run_class, 'evidence');
   assert.deepEqual(summary.sweep.counts, { trials: 3, valid: 2, drop: 1, drop_leak: 0, invalid: 0 });

@@ -5228,7 +5228,6 @@ void test('PostgreSQL + pgvector persistence and restore', {
       });
       it.after(f.retireClaim);
       const turn = await f.begin();
-      await f.registerArtifact();
       return { ...f, receipts, turn };
     };
     const unexpected = () => assert.fail('model must not be called');
@@ -5245,9 +5244,6 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const prefix = 'Kết quả kiểm tra. ';
       const source = prefix + quote;
       const f = await fixture(it, 'g2-8-positive', { text: source });
-      await f.registerArtifact();
-      await assert.rejects(provision(database, sql => registerGoalArtifact(sql, f.path, f.input,
-        { ...f.origin, locator: 'different-proof.txt' })), /invalid_evidence_metadata/);
       await openWindow(database, f.scope, f.window, 'g3');
       it.after(() => closeWindow(database, f.scope, f.window));
       const observed = await f.collector.use(f.workerContext, f.path, [f.input], 'assembly',
@@ -5271,6 +5267,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
       assert.equal(await run(it, f, apiTurn), 'complete');
       assert.equal(modelCalls, 1);
       assert.deepEqual(f.receipts, []);
+      await f.registerArtifact();
+      await assert.rejects(provision(database, sql => registerGoalArtifact(sql, f.path, f.input,
+        { ...f.origin, locator: 'different-proof.txt' })), /invalid_evidence_metadata/);
       const ref = await withConnection(database, async sql => EvidenceRefSchema.parse((await sql.query(
         `SELECT workflow_control->'checkpoint' AS ref FROM v2.outbox
           WHERE (scope_id,goal_id)=($1,$2) AND workflow_control->>'kind'='reasoned'`, f.keys)).rows[0]?.ref));

@@ -1,12 +1,13 @@
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
 import { DocumentSchema } from '../contracts/expansion.ts';
-import { digest, GoalPathSchema, revision, sameScope } from '../contracts/scope.ts';
+import type { Document } from '../contracts/expansion.ts';
+import { digest, GoalPathSchema, id, revision, sameScope } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
 import { readArtifact } from '../persistence/brain.ts';
-import type { ArtifactDecryptor } from '../persistence/brain.ts';
-import { scopeKey } from '../persistence/postgres.ts';
-import type { Sql } from '../persistence/postgres.ts';
+import type { ArtifactDecryptor, ArtifactEncryption } from '../persistence/brain.ts';
+import { scopeKey, transaction, withConnection } from '../persistence/postgres.ts';
+import type { ConnectionPool, Sql } from '../persistence/postgres.ts';
 import { ContextCollector, EvidenceFailure, Origin, ScopedEvidence } from './collection.ts';
 import type { EvidenceReader, ReadRequest, ResolveEvidence } from './collection.ts';
 
@@ -77,8 +78,36 @@ function bindingKey(path: GoalPath, item: ScopedEvidence) {
 
 const lineageProjection = 'jsonb_agg(to_jsonb(l) ORDER BY l.document_scope_id,l.document_brain_id,l.document_id)';
 
-// Called by the trusted artifact producer in its v2_provision transaction after persisting the artifact and lineage.
-// Origin comes from the producer's source adapter.
+type GoalArtifact = {
+  path: GoalPath; evidence: ScopedEvidence; origin: Origin; keyId: string; bytes: Uint8Array;
+  documents: readonly { document: Document; revision: number }[];
+};
+
+// The provisioning caller supplies the authorized Goal and its trusted source adapter supplies the origin.
+export async function provisionGoalArtifact(pool: ConnectionPool, encryption: Pick<ArtifactEncryption, 'seal'>, artifact: GoalArtifact) {
+  const path = GoalPathSchema.parse(artifact.path);
+  const evidence = ScopedEvidence.parse(artifact.evidence);
+  const origin = Origin.parse(artifact.origin);
+  const keyId = id.parse(artifact.keyId);
+  if (!sameScope(path.scope, evidence.scope)) throw new EvidenceFailure('evidence_denied');
+  const { scope, brain, ref } = evidence;
+  const key = [scopeKey(scope), brain, ref.evidenceId, ref.revision];
+  const ciphertext = await encryption.seal(keyId, artifact.bytes, { scope, brainId: brain, reference: ref });
+  await withConnection(pool, client => transaction(client, async sql => {
+    await sql.query('SET LOCAL ROLE v2_provision');
+    await sql.query(`INSERT INTO v2.artifacts (scope_id,brain_id,evidence_id,revision,digest,ciphertext,key_id)
+      VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...key, ref.digest, ciphertext, keyId]);
+    for (const { document, revision: documentRevision } of artifact.documents) {
+      await sql.query(`INSERT INTO v2.artifact_documents (scope_id,brain_id,evidence_id,revision,
+        document_scope_id,document_brain_id,document_id,source_revision,document_digest,document_revision)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      [...key, scopeKey(document.scope), document.brainId, document.documentId,
+        document.source.sourceRevision, document.digest, documentRevision]);
+    }
+    await registerGoalArtifact(sql, path, evidence, origin);
+  }));
+}
+
 export async function registerGoalArtifact(sql: Sql, target: GoalPath, evidence: ScopedEvidence, trustedOrigin: Origin) {
   const path = GoalPathSchema.parse(target);
   const item = ScopedEvidence.parse(evidence);

@@ -3,7 +3,7 @@ import { LegacyContextCollectorFixture as ContextCollector, LegacyCommandsFixtur
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { MockActivityEnvironment } from '@temporalio/testing';
-import { ArtifactEvidenceReader, goalArtifactCollector, registerGoalArtifact } from '../../src/context/artifacts.ts';
+import { ArtifactEvidenceReader, goalArtifactCollector, provisionGoalArtifact, registerGoalArtifact } from '../../src/context/artifacts.ts';
 import type { GoalArtifactAccess } from '../../src/context/artifacts.ts';
 import { registeredEvidence } from '../../src/context/collection.ts';
 import type { Origin, ScopedEvidence } from '../../src/context/collection.ts';
@@ -201,9 +201,11 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
       await sql.query('INSERT INTO v2.source_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)', [...k, source.sourceId, actor.principalId, actor.actorId]);
       await sql.query('INSERT INTO v2.document_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)', [...k, doc.documentId, actor.principalId, actor.actorId]);
     }
-    const ciphertext = await encryption.seal(brain.keyId, content, { scope, brainId, reference: ref });
-    await sql.query("INSERT INTO v2.artifacts VALUES ($1,$2,'proof',1,$3,$4,$5)", [...k, ref.digest, ciphertext, brain.keyId]);
-    await sql.query("INSERT INTO v2.artifact_documents VALUES ($1,$2,'proof',1,$1,$2,$3,$4,$5,1)", [...k, doc.documentId, commit, ref.digest]);
+    if (!production) {
+      const ciphertext = await encryption.seal(brain.keyId, content, { scope, brainId, reference: ref });
+      await sql.query("INSERT INTO v2.artifacts VALUES ($1,$2,'proof',1,$3,$4,$5)", [...k, ref.digest, ciphertext, brain.keyId]);
+      await sql.query("INSERT INTO v2.artifact_documents VALUES ($1,$2,'proof',1,$1,$2,$3,$4,$5,1)", [...k, doc.documentId, commit, ref.digest]);
+    }
     await storeGrant(sql, modelGrant, ownerContext);
     await storeGrant(sql, approvalGrant, ownerContext);
     const verification = manifest.capability.purpose === 'verify';
@@ -256,6 +258,11 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
   async function begin() {
     await commands.execute(ownerContext, create);
     await project();
+    if (production) {
+      await provisionGoalArtifact(admin, encryption, {
+        path, evidence: input, origin, keyId: brain.keyId, bytes: content, documents: [{ document: doc, revision: 1 }],
+      });
+    }
     if (approved) {
       await seedPlanCritique(admin, ownerContext, envelope);
       await commands.execute(ownerContext, publish);

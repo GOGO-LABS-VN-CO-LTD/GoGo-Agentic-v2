@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import type { Client } from '@temporalio/client';
-import { ArtifactEvidenceReader } from '../../src/context/artifacts.ts';
+import { ArtifactEvidenceReader, registerGoalArtifact } from '../../src/context/artifacts.ts';
 import { ContextCollector, registeredEvidence } from '../../src/context/collection.ts';
 import type { DenialReceipt, EvidenceBinding } from '../../src/context/collection.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
@@ -394,6 +394,12 @@ async function seedS5(db: S5Database) {
     eventId: commandId, correlationId: commandId, expectedRevision: 0, path, goal: goalFor(contexts[owner], path) });
   await ingress.submit(contexts.gogoOwner, create('gogoOwner', paths.gogo, 's5-gogo-create'));
   await ingress.submit(contexts.bOwner, create('bOwner', paths.b, 's5-b-create'));
+  await provision(db.admin, async sql => {
+    for (const path of Object.values(paths)) {
+      await registerGoalArtifact(sql, path, { scope: path.scope, brain: brainId, ref: artifact },
+        { kind: 'source', locator: 's5-fixture', sourceRevision: 'rev-1' });
+    }
+  });
   await seedTables(db.admin, [{ scope: gogo, goalId: paths.gogo.goalId, owner: principalId('gogoOwner') },
     { scope: productB, goalId: paths.b.goalId, owner: principalId('bOwner') }]);
   return { db, journal, recovery, contexts, principals, policy, commands, ingress, signals, paths, create, companyRead, bReadsGogo,
@@ -446,6 +452,7 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   denials: rule(none), deployment: rule(none), document_acl: rule(none), documents: acl,
   effect_receipts: rule(workers, insert(['dispatch'])), execution_bindings: rule(workers), executions: rule(goalReaders, command),
   findings: rule(goalReaders, command), g3_reservations: rule(workers),
+  goal_evidence_bindings: rule(rows(goalReaders.privileges, { acl: true })),
   goal_evidence_origins: rule(rows(['command', 'goal_read']), command),
   goal_heads: rule(goalReaders, command, update(['command', 'dispatch'])), goals: rule(goalReaders, command),
   grant_epochs: rule(none), grants: rule(none), identity_bindings: rule(none),

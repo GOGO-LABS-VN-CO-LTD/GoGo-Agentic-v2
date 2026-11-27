@@ -1674,7 +1674,8 @@ void test('#153 a lagging canonical LIST still confirms the acknowledged success
   assert.deepEqual(checks.canonical().map(run => run.conclusion), ['success']);
 });
 
-for (const scenario of ['transient', 'persistent', 'overwritten', 'expired', 'recovery lag', 'recovery overwrite'] as const) {
+for (const scenario of ['transient', 'persistent', 'overwritten', 'decidedAt overwrite', 'title overwrite', 'expired',
+  'recovery lag', 'recovery overwrite', 'recovery persistent'] as const) {
   void test(`#153 canonical PATCH read-back: ${scenario}`, async t => {
     const { ctx, checks } = setup();
     await pub(ctx, receipt(false));
@@ -1695,11 +1696,24 @@ for (const scenario of ['transient', 'persistent', 'overwritten', 'expired', 're
         return Response.json(await checks.update(previous.id, { ...body, ...output }));
       }
       reads.push(performance.now());
-      if (scenario === 'overwritten' || scenario === 'recovery overwrite') {
+      if (scenario === 'overwritten' || (scenario === 'recovery overwrite' && patches === 1)) {
         const decision = decisionSchema.parse(JSON.parse(previous.output.summary ?? ''));
-        return Response.json({ ...previous, output: { ...previous.output,
-          summary: JSON.stringify({ ...decision, generation: decision.generation + 2 }) } });
+        const overwrite = { ...previous.output, summary: JSON.stringify({ ...decision, generation: decision.generation + 2 }) };
+        if (scenario === 'recovery overwrite') {
+          return Response.json(await checks.update(previous.id, {
+            name: previous.name, external_id: 'canonical', conclusion: 'success', title: 'Admitted', summary: overwrite.summary,
+          }));
+        }
+        return Response.json({ ...previous, output: overwrite });
       }
+      if (scenario === 'decidedAt overwrite' || scenario === 'title overwrite') {
+        const written = await checks.get(previous.id);
+        const output = scenario === 'decidedAt overwrite'
+          ? { ...written.output, summary: JSON.stringify({ ...decisionOf(written), decidedAt: at(1).toISOString() }) }
+          : { ...written.output, title: 'Overwritten' };
+        return Response.json({ ...written, output });
+      }
+      if (scenario === 'recovery overwrite') return Response.json(await checks.get(previous.id));
       if ((scenario !== 'transient' && scenario !== 'recovery lag') || reads.length === 1) return Response.json(previous);
       return Response.json(await checks.get(previous.id));
     }, 'example/repository', appId, 'read', 'write');
@@ -1713,13 +1727,13 @@ for (const scenario of ['transient', 'persistent', 'overwritten', 'expired', 're
       },
     };
 
-    const recovery = scenario === 'recovery lag' || scenario === 'recovery overwrite';
+    const recovery = scenario === 'recovery lag' || scenario === 'recovery overwrite' || scenario === 'recovery persistent';
     let fresh = 0;
     ctx.fresh = () => ++fresh === 2 ? Promise.reject(new Error('protected tip moved')) : Promise.resolve();
     const result = recovery ? pub(ctx, receipt(false)) : scenario === 'transient'
       ? markPending(ctx, { runId: 801, attempt: 1 }, 7) : lower(ctx, 'admission request pending');
     const expectedError = scenario === 'recovery lag' ? /Admission moved during publish: protected tip moved/
-      : scenario === 'recovery overwrite' ? /Lowered check read-back failed/
+      : recovery ? /Lowered check read-back failed/
       : /Canonical check read-back does not match the write/;
     const verified = scenario === 'transient' ? result.then(decision => assert.equal(decision?.admit, false))
       : assert.rejects(result, expectedError);
@@ -1730,10 +1744,12 @@ for (const scenario of ['transient', 'persistent', 'overwritten', 'expired', 're
       t.mock.timers.tick(100);
     }
     await verified;
-    assert.equal(patches, 1);
+    if (recovery) assert.deepEqual(checks.canonical().map(run => run.conclusion), ['failure']);
+    assert.equal(patches, scenario === 'recovery overwrite' ? 2 : 1);
     if (scenario === 'transient') assert.equal(reads.length, 2);
     else if (scenario === 'recovery lag') assert.equal(reads.length, 3);
-    else if (scenario === 'persistent') {
+    else if (scenario === 'recovery overwrite') assert.equal(reads.length, 2);
+    else if (scenario === 'persistent' || scenario === 'recovery persistent') {
       assert.ok(reads.length > 1 && (reads.at(-1) ?? 0) >= 7_000);
       assert.ok(reads.every(time => time < 8_000));
     } else assert.equal(reads.length, 1);

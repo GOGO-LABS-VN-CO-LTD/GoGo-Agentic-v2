@@ -18,9 +18,9 @@ import { OwnerReview, gogoGoal, telegramReview } from '../../src/planning/review
 import { GoalIngress, scopedGoalCli } from '../../src/temporal/ingress.ts';
 import { callback, evidence, gogo, owner, planAuthority, productB, session } from '../contracts/fixtures.ts';
 import { fixtureDeployment, fixturePolicyDigest } from '../integration/pg-fixture.ts';
+import { parkedIncident, parkedSnapshot } from '../fixtures/parked-snapshot.ts';
 import { address, RecordingTelegram, replaySession } from '../fixtures/telegram-review.ts';
 
-const parkedIncident = { incidentId: 'c497a8bb-91ed-4b36-ae6c-dc0faa0e22c2', parkGeneration: 1 };
 const path = { scope: gogo, goalId: planAuthority().plan.path.goalId };
 const cli = createTrustedAdapter(() => session(owner, gogo, 'owner'))(null);
 const command = { path, commandId: 'command-1', eventId: 'event-1', correlationId: 'correlation-1', expectedRevision: 0 };
@@ -89,8 +89,7 @@ async function harness(context = cli, options: {
   const commands = new Commands(principals.transactions, policy, options.authority, principals.transactions);
   const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
     workflow: { getHandle: () => ({
-      query: () => Promise.resolve(options.temporalQuery ? options.temporalQuery() : { recovery: { kind: 'Parked', action: 'redrive',
-        incident: { id: parkedIncident.incidentId }, parkGeneration: parkedIncident.parkGeneration } }),
+      query: () => Promise.resolve(options.temporalQuery ? options.temporalQuery() : parkedSnapshot(fixtureDeployment.environmentId, path)),
       signal: (name: string) => { signals.push(name); options.temporalSignal?.(); return Promise.resolve(); },
     }) } } as unknown as Client;
   const ingress = new GoalIngress(principals.transactions, commands, client, fixtureDeployment.environmentId, policy);
@@ -183,6 +182,33 @@ void test('G4S4A-F-01 read grants cannot signal redrive; the Goal Owner control 
   assert.deepEqual(operator.decisions.map(({ outcome, operation }) => [outcome, operation]), [['allow', 'goal.redrive']]);
 });
 
+void test('Product B owner redrives the parked goal returned by the PostgreSQL fixtures', async () => {
+  const target = { scope: productB, goalId: 's4a-b-goal' };
+  const b = createTrustedAdapter(() => session(owner, productB, 'owner'))(null);
+  const f = await harness(b, { grant: true, grantAction: 'control',
+    temporalQuery: () => parkedSnapshot(fixtureDeployment.environmentId, target),
+  });
+  await f.ingress.redrive(f.context, target, parkedIncident);
+  assert.deepEqual(f.decisions, [{ outcome: 'allow', operation: 'goal.redrive', value: { kind: 'read' } }]);
+  assert.deepEqual(f.signals, ['goalRedrive']);
+});
+
+void test('inventory 116: redrive rejects malformed snapshots even when the incident binding matches', async t => {
+  const snapshot = parkedSnapshot(fixtureDeployment.environmentId, path);
+  const recovery = snapshot.recovery;
+  assert.ok(recovery?.incident);
+  for (const [name, reply] of [
+    ['missing snapshot fields', { recovery }],
+    ['malformed nested incident', { ...snapshot, recovery: { ...recovery, incident: { ...recovery.incident, hold: 'false' } } }],
+  ] as const) {
+    await t.test(name, async () => {
+      const f = await harness(cli, { grant: true, grantAction: 'control', temporalQuery: () => reply });
+      await f.ingress.redrive(f.context, path, parkedIncident);
+      assert.deepEqual(f.signals, [], 'malformed recovery reply triggered a signal');
+    });
+  }
+});
+
 void test('redrive commits its incident receipt before readback and resumes after a lost signal reply', async () => {
   let failCommit = false;
   let committed = false;
@@ -199,8 +225,7 @@ void test('redrive commits its incident receipt before readback and resumes afte
   }, temporalQuery: () => {
     assert.ok(committed);
     readbacks++;
-    return { recovery: { kind: 'Parked', action: 'redrive', incident: { id: parkedIncident.incidentId },
-      parkGeneration: delivered ? 2 : 1 } };
+    return parkedSnapshot(fixtureDeployment.environmentId, path, delivered ? 2 : 1);
   }, temporalSignal: () => {
     assert.ok(committed);
     delivered = true;
@@ -320,6 +345,40 @@ void test('S4a evidence read gate precedes the reader and the export grant expos
   assert.equal(reads, 1);
   assert.deepEqual(collected, [item.ref]);
   assert.deepEqual(allowed.decisions, [{ outcome: 'allow', operation: 'evidence.export', value: { kind: 'read' } }]);
+});
+
+void test('BrainQueries.documents records malformed query denials before grant lookup or document SQL', async t => {
+  for (const [label, purpose, scope] of [
+    ['scope', 'reason', { ...gogo, productId: '' }],
+    ['purpose', 'invalid purpose', gogo],
+  ] as const) {
+    await t.test(label, async t => {
+      let documentQueries = 0;
+      const f = await harness(cli, { grant: true, query: statement => {
+        if (statement.includes('FROM v2.documents')) documentQueries++;
+        return undefined;
+      } });
+      const grant = t.mock.method(f.policy, 'grant');
+      await assert.rejects(new BrainQueries(f.policy).documents(f.context, purpose, scope, 'brain'), PolicyDenied);
+      assert.deepEqual(f.decisions, [{ outcome: 'deny', operation: 'evidence.read', value: 'invalid_policy_request' }]);
+      assert.deepEqual({ grantCalls: grant.mock.callCount(), documentQueries }, { grantCalls: 0, documentQueries: 0 });
+    });
+  }
+});
+
+void test('BrainQueries.documents preserves authorized shared reads', async t => {
+  const brainId = 'shared-brain';
+  const queries: (readonly unknown[])[] = [];
+  const f = await harness(cli, { grant: true, query: (statement, args) => {
+    if (!statement.includes('FROM v2.documents')) return undefined;
+    queries.push(args);
+    return [];
+  } });
+  const grant = t.mock.method(f.policy, 'grant');
+  assert.deepEqual(await new BrainQueries(f.policy).documents(f.context, 'verify', productB, brainId), []);
+  assert.equal(grant.mock.callCount(), 1);
+  assert.deepEqual(grant.mock.calls[0]?.arguments[1].resource, { scope: productB, kind: 'brain', resourceId: brainId });
+  assert.deepEqual(queries, [[scopeKey(productB), brainId]]);
 });
 
 const replayTime = '2026-11-21T00:00:00Z';
@@ -499,4 +558,29 @@ void test('G4S4A-F-05 verified evidence selects the Owner or worker operation', 
     assert.deepEqual(f.decisions.map(({ outcome, operation }) => [outcome, operation]),
       [[allowed ? 'allow' : 'deny', kind === 'failed_verification' ? 'replan.record_evidence' : 'replan.record_owner_evidence']]);
   }
+});
+
+void test('Goal ingress and command entry points reject malformed payloads before processing', async t => {
+  const f = await harness();
+  const validCommand = { ...command, kind: 'goal_control', control: { kind: 'stop' } };
+  const badCommand = { ...validCommand, kind: 'unknown_command' };
+  const emit = () => assert.fail('invalid CLI arguments produced output');
+  const cases = {
+    submit: () => f.ingress.submit(f.context, badCommand),
+    redrive: () => f.ingress.redrive(f.context, path, { ...parkedIncident, parkGeneration: -1 }),
+    status: () => f.ingress.status(f.context, { ...path, goalId: '' }),
+    cliCreate: () => f.ingress.operatorCli(f.context, ['create', JSON.stringify(badCommand)], emit),
+    cliStatus: () => f.ingress.operatorCli(f.context, ['status', ''], emit),
+    cliRedrive: () => f.ingress.operatorCli(f.context, ['redrive', path.goalId, 'not-a-uuid', '1'], emit),
+    ordered: () => f.commands.ordered(f.context, validCommand, null),
+    prepareReplan: () => f.commands.prepareReplan(f.context, badCommand),
+  };
+  for (const [name, call] of Object.entries(cases)) {
+    await t.test(name, async () => {
+      await assert.rejects(call, { name: 'ZodError' });
+    });
+  }
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.decisions, []);
+  assert.deepEqual(f.signals, []);
 });

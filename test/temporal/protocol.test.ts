@@ -1,8 +1,14 @@
+import { recordedIncidentSnapshot } from './fixtures/recorded-incident.ts';
+import { goalStartSchema } from '../../src/temporal/workflows/schema.ts';
 import assert from 'node:assert/strict';
+import { WorkflowClient } from '@temporalio/client';
+import type { Client } from '@temporalio/client';
+import { defaultPayloadConverter } from '@temporalio/common';
+import { listParkedGoalWorkflows, workflowDispatchCheck } from '../../src/temporal/ingress.ts';
 import { test } from 'node:test';
 import { project, ensureEnvelope, workflowQueues } from '../../src/temporal/wire.ts';
 import { allowsWorkflowDispatch, POLL_MS, RECOVERY_POLL_MS, reduce, shouldRollover } from '../../src/temporal/workflows/protocol.ts';
-import type { Snapshot, WaitRef } from '../../src/temporal/workflows/protocol.ts';
+import type { Recovery, Snapshot, WaitRef } from '../../src/temporal/workflows/protocol.ts';
 import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
 import { activityDefaults } from '../../src/temporal/workflows/timing.ts';
 import { gogo, productB } from '../contracts/fixtures.ts';
@@ -12,6 +18,144 @@ const initial: Snapshot = {
   phase: 'intake', wait: null, admission: false, reasoning: false, pausedFrom: null, fence: false, pending: null, wake: 0,
 };
 const wait: WaitRef = { kind: 'question', digest: 'b'.repeat(64), epoch: 4, deadlineMs: 1_900_000_000_000 };
+
+void test('inventory 109: workflow rejects malformed starts and invalid continuations before SDK commands', async t => {
+  const { goalWorkflow } = await import('../../src/temporal/workflows/goal.ts');
+  const commands: string[] = [];
+  const activator = { info: { runId: '50acd9c5-395e-46d0-b82d-f729ca9356eb' }, patchInternal: (marker: string) => {
+    commands.push(marker);
+    return false;
+  } };
+  Object.defineProperty(globalThis, '__TEMPORAL_ACTIVATOR__', { configurable: true, value: activator });
+  const start = { goal: initial.goal, reasoningQueue: initial.reasoningQueue };
+  const lineage = activator.info.runId;
+  const ref = { goal: start.goal, lineage };
+  const anchor = { ref, cursor: initial.cursor };
+  const otherGoal = { ...anchor, ref: { ...ref, goal: 'b'.repeat(64) } };
+  const otherLineage = { ...anchor, ref: { ...ref, lineage: 'd87530fc-b452-4f5c-8638-1f66990ce659' } };
+  const progress = { generation: 1, parkGeneration: 0 };
+  const budget = { failures: 1, warned: false, eligibleAt: 0, probeUsed: false };
+  const turn = { trigger: initial.cursor, generation: 1, incidentId: lineage };
+  const poll = { kind: 'poll', anchor } as const;
+  const reason = 'GOAL_INVALID_INPUT';
+  const retry = { ...progress, kind: 'Retrying', operation: poll, budget } as const;
+  const withRecovery = (recovery: Recovery, snapshotLineage: string | null = lineage) =>
+    ({ ...start, continuation: { ...initial, lineage: snapshotLineage, recovery } });
+  try {
+    for (const [name, input] of [
+      ['start', { ...start, reasoningQueue: false }],
+      ['snapshot', { ...start, continuation: { ...initial, fence: 'false' } }],
+      ['goal binding', { ...start, continuation: { ...initial, goal: 'b'.repeat(64) } }],
+      ['queue binding', { ...start, continuation: { ...initial, reasoningQueue: 'other-queue' } }],
+      ['operation anchor goal', withRecovery({ ...retry, operation: { ...poll, anchor: otherGoal } })],
+      ['operation anchor lineage', withRecovery({ ...retry, operation: { ...poll, anchor: otherLineage } })],
+      ['operation anchor with null snapshot lineage', withRecovery(retry, null)],
+      ['commit step ref', withRecovery({ ...retry, operation: { kind: 'commit', step: {
+        ref: otherGoal.ref, before: initial.cursor, phase: 'intake', wait: null, admission: false,
+        pending: { kind: 'event', sequence: 1, fingerprint: ref.goal, control: { kind: 'create' } },
+      } } })],
+      ['direct operation ref', withRecovery({ ...retry, operation: { kind: 'restoreCancellation', ref: otherLineage.ref } })],
+      ['cleanup anchor', withRecovery({ ...retry, cleanup: { anchor: otherGoal, turn } })],
+      ['inspection source', withRecovery({ ...retry, inspection: {
+        reason, abandoned: false, source: { ...poll, anchor: otherLineage },
+      } })],
+      ['inspection retry', withRecovery({ ...retry, inspection: {
+        reason, abandoned: false, retry: { operation: { ...poll, anchor: otherGoal }, budget },
+      } })],
+      ['reason operation', withRecovery({ ...retry, reasonOperation: { kind: 'reason', anchor: otherLineage, turn } })],
+      ['after recording operation', withRecovery({ ...retry, afterRecording: {
+        operation: { ...poll, anchor: otherGoal }, failure: { kind: 'permanent', reason },
+      } })],
+    ] as const) {
+      await t.test(name, async () => {
+        commands.length = 0;
+        const error = await goalWorkflow(input).then(
+          () => assert.fail('invalid start accepted'), (failure: unknown) => failure);
+        assert.deepEqual(commands, [], 'invalid start reached workflow SDK commands');
+        assert.equal((error as { type: string }).type, 'GOAL_INVALID_INPUT');
+        assert.equal((error as { nonRetryable: boolean }).nonRetryable, true);
+      });
+    }
+  } finally { Reflect.deleteProperty(globalThis, '__TEMPORAL_ACTIVATOR__'); }
+});
+
+void test('recorded incident cleanup continuation passes workflow start validation', () => {
+  const continuation = recordedIncidentSnapshot('cleanup', 'operator');
+  const { goal, reasoningQueue, recovery } = continuation;
+  goalStartSchema.parse({ goal, reasoningQueue, continuation });
+  assert.deepEqual(recovery.cleanup?.anchor.ref, { goal, lineage: continuation.lineage });
+  assert.notEqual(continuation.lineage, recovery.incident.id);
+});
+
+void test('inventory 114: dispatch query denies an incomplete snapshot and accepts a legacy snapshot', async () => {
+  const ref = { goal: initial.goal, lineage: '50acd9c5-395e-46d0-b82d-f729ca9356eb' };
+  const partial = { ...ref, phase: 'executing' };
+  let reply: unknown = partial;
+  const queries: unknown[] = [];
+  const connection = {
+    withDeadline: (_deadline: number, work: () => Promise<unknown>) => work(),
+    workflowService: { queryWorkflow: (request: unknown) => {
+      queries.push(request);
+      return Promise.resolve({ queryResult: { payloads: [defaultPayloadConverter.toPayload(reply)] } });
+    } },
+  } as unknown as Client['connection'];
+  const check = workflowDispatchCheck({ connection, workflow: new WorkflowClient({ connection }) } as Client);
+  assert.equal(await check(ref), false, 'partial reply permitted dispatch');
+  reply = { ...initial, ...partial };
+  assert.equal(await check(ref), true);
+  assert.equal(queries.length, 2);
+});
+
+void test('inventory 115: parked visibility skips malformed rows before querying', async () => {
+  const workflowId = 'goal-' + initial.goal;
+  const calls: unknown[][] = [];
+  const client = {
+    connection: { withDeadline: (_deadline: number, work: () => Promise<unknown>) => work() },
+    workflow: {
+      list: () => [{ workflowId }, { workflowId, runId: 4 }, { workflowId, runId: 'bad-id' },
+        { workflowId: '', runId: '50acd9c5-395e-46d0-b82d-f729ca9356eb' }],
+      getHandle: (...ids: unknown[]) => {
+        calls.push(ids);
+        return { query: () => Promise.resolve(null) };
+      },
+    },
+  } as unknown as Client;
+  const entries = [];
+  for await (const entry of listParkedGoalWorkflows(client, 'dev', gogo)) entries.push(entry);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(entries, []);
+});
+
+void test('inventory 115: parked query projects only a valid snapshot', async () => {
+  const row = { workflowId: 'goal-' + initial.goal, runId: '50acd9c5-395e-46d0-b82d-f729ca9356eb' };
+  const block = { id: row.runId, reason: 'GOAL_INVALID_INPUT' } as const;
+  const legacy = { ...initial, lineage: row.runId, fence: true, blocked: block };
+  let reply: unknown = { ...legacy, blocked: { id: row.runId } };
+  const client = {
+    connection: { withDeadline: (_deadline: number, work: () => Promise<unknown>) => work() },
+    workflow: { list: () => [row], getHandle: () => ({ query: () => Promise.resolve(reply) }) },
+  } as unknown as Client;
+  const list = async () => {
+    const entries = [];
+    for await (const entry of listParkedGoalWorkflows(client, 'dev', gogo)) entries.push(entry);
+    return entries;
+  };
+  assert.deepEqual(await list(), [{ workflowId: row.workflowId, kind: 'unavailable' }]);
+  reply = legacy;
+  assert.deepEqual(await list(), [{ workflowId: row.workflowId, kind: 'parked', block }]);
+  const ref = { goal: initial.goal, lineage: row.runId };
+  const recovery = { kind: 'Parked', generation: 1, parkGeneration: 1, action: 'redrive',
+    operation: { kind: 'poll', anchor: { ref, cursor: initial.cursor } },
+    failure: { kind: 'permanent', reason: block.reason },
+  } as const;
+  reply = { ...initial, ...ref, recovery };
+  assert.deepEqual(await list(), [{ workflowId: row.workflowId, kind: 'unavailable' }]);
+  const incident = { ...block, generation: 1, mode: 'hard', operation: 'poll', hold: true, notice: null };
+  reply = { ...initial, ...ref, recovery: { ...recovery, incident } };
+  assert.deepEqual(await list(), [{ workflowId: row.workflowId, kind: 'parked', block, incident, stage: 'Parked',
+    operation: 'poll', parkGeneration: 1, pendingSequence: null, lastFailure: recovery.failure, permittedAction: 'redrive',
+    cancellationPending: false, priorIncident: null }]);
+});
 
 void test('production workflow timing and retry budgets retain their original defaults', () => {
   assert.deepEqual(activityDefaults, {

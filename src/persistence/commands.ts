@@ -40,8 +40,8 @@ import { openReplanEscalation, pendingTriggers, recordTrigger, replanBudgetReach
   retainedFindingReferences, verifiedBase, verifiedCompletions } from './replan.ts';
 
 import type { CompletionReadback } from './replan.ts';
-import { readbackSchema } from '../temporal/wire.ts';
-import { blockReasons, REASONING_RECONCILIATION_REQUIRED } from '../temporal/workflows/protocol.ts';
+import { WorkflowBlockSchema } from '../temporal/workflows/schema.ts';
+import { REASONING_RECONCILIATION_REQUIRED } from '../temporal/workflows/protocol.ts';
 import type { WorkflowBlock } from '../temporal/workflows/protocol.ts';
 
 type ReplanAuthority = z.infer<typeof ReplanAuthoritySchema>;
@@ -75,10 +75,7 @@ export const CommandSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...commandFields, kind: z.literal('append_usage'), record: UsageLedgerRecordSchema }),
 ]);
 export type Command = z.infer<typeof CommandSchema>;
-export const BlockReasonSchema = z.enum(blockReasons);
-export const WorkflowBlockSchema = z.strictObject({ id: z.uuid(), reason: BlockReasonSchema, generation: revision.optional(),
-  mode: z.enum(['hard', 'readback', 'restore', 'cancellation']).optional(), retained: readbackSchema.optional(),
-  inspectRequired: z.boolean().optional(), legacyReceipt: z.literal(true).optional() });
+export { BlockReasonSchema, WorkflowBlockSchema } from '../temporal/workflows/schema.ts';
 type InternalCommand = Command | (Pick<Command, keyof typeof commandFields> & { kind: 'workflow_block'; block: WorkflowBlock });
 // The composition root supplies these from the current configuration, grant and budget authorities.
 export type ResolvePlanDigests = (context: TenantContext, path: PlanPath) => Promise<PlanDigests & { review?: PlanReviewAuthority }>;

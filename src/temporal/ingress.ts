@@ -16,7 +16,9 @@ import type { ConnectionBroker } from '../persistence/postgres.ts';
 import { bindGoal } from './store.ts';
 import { ensureEnvelope, opaqueWorkflowId, workflowQueues } from './wire.ts';
 import { allowsWorkflowDispatch, REDRIVE_SIGNAL, STATE_QUERY, WAKE_SIGNAL, WORKFLOW_TYPE } from './workflows/protocol.ts';
-import type { Snapshot } from './workflows/protocol.ts';
+import { snapshotSchema } from './workflows/schema.ts';
+
+const visibilityRunSchema = z.object({ workflowId: z.string().min(1), runId: z.uuid() });
 
 const access = { purpose: 'command', action: 'read' } as const;
 
@@ -25,8 +27,9 @@ export function workflowDispatchCheck(client: Client): CheckWorkflowDispatch {
     queryRejectCondition: 'NOT_OPEN' });
   return async (ref, phase = 'executing', turn) => {
     const state = await client.connection.withDeadline(Date.now() + 2_000, () =>
-      workflows.getHandle(opaqueWorkflowId(ref.goal)).query<Snapshot>(STATE_QUERY)).catch(() => null);
-    return allowsWorkflowDispatch(state, ref, phase, turn);
+      workflows.getHandle(opaqueWorkflowId(ref.goal)).query<unknown>(STATE_QUERY)).catch(() => null);
+    const snapshot = snapshotSchema.safeParse(state);
+    return snapshot.success && allowsWorkflowDispatch(snapshot.data, ref, phase, turn);
   };
 }
 
@@ -35,11 +38,19 @@ export async function* listParkedGoalWorkflows(client: Client, environmentId: st
   const queue = workflowQueues(environmentId, scope).control;
   const query = `WorkflowType = '${WORKFLOW_TYPE}' AND ExecutionStatus = 'Running' AND TaskQueue = '${queue}'`;
   const runs = client.workflow.list({ query, pageSize: 32 });
-  for await (const { workflowId, runId } of runs) {
-    const state = await client.connection.withDeadline(Date.now() + 3_000, () =>
-      client.workflow.getHandle(workflowId, runId).query<Snapshot>(STATE_QUERY)).catch(() => null);
-    if (!state) yield { workflowId, kind: 'unavailable' as const };
-    else if (state.recovery?.incident) {
+  for await (const row of runs) {
+    const run = visibilityRunSchema.safeParse(row);
+    if (!run.success) continue;
+    const { workflowId, runId } = run.data;
+    const reply = await client.connection.withDeadline(Date.now() + 3_000, () =>
+      client.workflow.getHandle(workflowId, runId).query<unknown>(STATE_QUERY)).catch(() => null);
+    const parsed = snapshotSchema.safeParse(reply);
+    if (!parsed.success) {
+      yield { workflowId, kind: 'unavailable' as const };
+      continue;
+    }
+    const state = parsed.data;
+    if (state.recovery?.incident) {
       const recovery = state.recovery;
       const incident = state.recovery.incident;
       const block = { id: incident.id, reason: incident.reason };
@@ -84,7 +95,9 @@ export class GoalIngress {
 
     const handle = this.client.workflow.getHandle(opaqueWorkflowId(workflowKey(this.environmentId, target)));
     await this.client.connection.withDeadline(Date.now() + 3_000, async () => {
-      const { recovery } = await handle.query<Snapshot>(STATE_QUERY);
+      const snapshot = snapshotSchema.safeParse(await handle.query<unknown>(STATE_QUERY));
+      if (!snapshot.success) return;
+      const { recovery } = snapshot.data;
       if (recovery?.kind === 'Parked' && recovery.action === 'redrive' && !recovery.redriven
           && recovery.incident?.id === request.incidentId && recovery.parkGeneration === request.parkGeneration) {
         await handle.signal(REDRIVE_SIGNAL, request);

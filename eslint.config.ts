@@ -4,13 +4,14 @@ import tseslint from 'typescript-eslint';
 
 const typescript = ['**/*.{ts,tsx,mts,cts}'];
 const workflowDirectories = ['src/**/workflows/**/*.{ts,tsx,mts,cts}'];
+const workflowModules = '@temporalio/workflow|\\./[\\w-]+(?:/[\\w-]+)*(?:\\.[\\w-]+)*';
 
 function workflowImports(allowed: string): Linter.RuleEntry<unknown[]> {
   return ['error', {
     patterns: [{
       regex: `^(?!(?:${allowed})$)`,
       allowTypeImports: true,
-      message: 'Workflow value imports must stay inside the workflow directory or use @temporalio/workflow.',
+      message: 'Workflow value imports must use an allowed Workflow module.',
     }],
   }];
 }
@@ -49,7 +50,16 @@ export default defineConfig(
   {
     files: workflowDirectories,
     rules: {
-      '@typescript-eslint/no-restricted-imports': workflowImports('@temporalio/workflow|\\./[\\w-]+(?:/[\\w-]+)*(?:\\.[\\w-]+)*'),
+      '@typescript-eslint/no-restricted-imports': workflowImports(workflowModules),
+    },
+  },
+  {
+    files: ['src/temporal/workflows/schema.ts'],
+    rules: {
+      // The shared Temporal wire schemas use deterministic validation in the Workflow sandbox.
+      '@typescript-eslint/no-restricted-imports': workflowImports(
+        workflowModules + '|zod|\\.\\./\\.\\./contracts/(?:domain|scope)\\.ts',
+      ),
     },
   },
 );

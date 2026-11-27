@@ -8,13 +8,14 @@ import type { Grant, GrantRef, Resource } from '../../src/contracts/expansion.ts
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { PolicyRequest } from '../../src/contracts/policy.ts';
 import { BrainQueries } from '../../src/persistence/brain.ts';
-import { Commands } from '../../src/persistence/commands.ts';
+import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import type { CommandAuthority } from '../../src/persistence/commands.ts';
 import { genesis } from '../../src/persistence/journal.ts';
 import { PolicyDenied, PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { OwnerReview, gogoGoal, telegramReview } from '../../src/planning/review-ingress.ts';
+import type { Incident, Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import { GoalIngress, scopedGoalCli } from '../../src/temporal/ingress.ts';
 import { callback, evidence, gogo, owner, planAuthority, productB, session } from '../contracts/fixtures.ts';
 import { fixtureDeployment, fixturePolicyDigest } from '../integration/pg-fixture.ts';
@@ -27,6 +28,17 @@ const command = { path, commandId: 'command-1', eventId: 'event-1', correlationI
 const roleContext = (role: typeof cli.principal.role, channel: typeof cli.channel = 'cli') => createTrustedAdapter(() => ({
   ...session(owner, gogo, role), channel,
 }))(null);
+
+function parkedSnapshot(parkGeneration = parkedIncident.parkGeneration): Snapshot {
+  const ref = { goal: workflowKey(fixtureDeployment.environmentId, path), lineage: '50acd9c5-395e-46d0-b82d-f729ca9356eb' };
+  const cursor = { sequence: 0, token: null };
+  const operation = { kind: 'poll', anchor: { ref, cursor } } as const;
+  const incident: Incident = { id: parkedIncident.incidentId, generation: 1, mode: 'hard', reason: 'GOAL_INVALID_INPUT',
+    operation: operation.kind, hold: true, notice: null };
+  return { ...ref, reasoningQueue: 'reasoning', cursor, phase: 'intake', wait: null, admission: false, reasoning: false,
+    pausedFrom: null, fence: true, pending: null, wake: 0, recovery: { kind: 'Parked', action: 'redrive', operation, incident,
+      generation: 1, parkGeneration, failure: { kind: 'permanent', reason: incident.reason } } };
+}
 
 async function harness(context = cli, options: {
   grant?: boolean; grantAction?: string; exportAllowed?: boolean; purposes?: readonly string[];
@@ -89,8 +101,7 @@ async function harness(context = cli, options: {
   const commands = new Commands(principals.transactions, policy, options.authority, principals.transactions);
   const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
     workflow: { getHandle: () => ({
-      query: () => Promise.resolve(options.temporalQuery ? options.temporalQuery() : { recovery: { kind: 'Parked', action: 'redrive',
-        incident: { id: parkedIncident.incidentId }, parkGeneration: parkedIncident.parkGeneration } }),
+      query: () => Promise.resolve(options.temporalQuery ? options.temporalQuery() : parkedSnapshot()),
       signal: (name: string) => { signals.push(name); options.temporalSignal?.(); return Promise.resolve(); },
     }) } } as unknown as Client;
   const ingress = new GoalIngress(principals.transactions, commands, client, fixtureDeployment.environmentId, policy);
@@ -183,6 +194,22 @@ void test('G4S4A-F-01 read grants cannot signal redrive; the Goal Owner control 
   assert.deepEqual(operator.decisions.map(({ outcome, operation }) => [outcome, operation]), [['allow', 'goal.redrive']]);
 });
 
+void test('inventory 116: redrive rejects malformed snapshots even when the incident binding matches', async t => {
+  const snapshot = parkedSnapshot();
+  const recovery = snapshot.recovery;
+  assert.ok(recovery?.incident);
+  for (const [name, reply] of [
+    ['missing snapshot fields', { recovery }],
+    ['malformed nested incident', { ...snapshot, recovery: { ...recovery, incident: { ...recovery.incident, hold: 'false' } } }],
+  ] as const) {
+    await t.test(name, async () => {
+      const f = await harness(cli, { grant: true, grantAction: 'control', temporalQuery: () => reply });
+      await f.ingress.redrive(f.context, path, parkedIncident);
+      assert.deepEqual(f.signals, [], 'malformed recovery reply triggered a signal');
+    });
+  }
+});
+
 void test('redrive commits its incident receipt before readback and resumes after a lost signal reply', async () => {
   let failCommit = false;
   let committed = false;
@@ -199,8 +226,7 @@ void test('redrive commits its incident receipt before readback and resumes afte
   }, temporalQuery: () => {
     assert.ok(committed);
     readbacks++;
-    return { recovery: { kind: 'Parked', action: 'redrive', incident: { id: parkedIncident.incidentId },
-      parkGeneration: delivered ? 2 : 1 } };
+    return parkedSnapshot(delivered ? 2 : 1);
   }, temporalSignal: () => {
     assert.ok(committed);
     delivered = true;

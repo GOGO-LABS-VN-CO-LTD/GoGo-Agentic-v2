@@ -412,7 +412,7 @@ void test('Workflow behavior on the pinned Temporal server', {
     const operatorQueue = workflowQueues(operatorEnv, gogo).control;
     const startWith = (workflowId: string, continuation: Snapshot, taskQueue = workflowId) =>
       client.workflow.start(WORKFLOW_TYPE, {
-        workflowId, taskQueue, args: [{ goal: base.goal, reasoningQueue: workflowId, continuation }],
+        workflowId, taskQueue, args: [{ goal: base.goal, reasoningQueue: continuation.reasoningQueue, continuation }],
       });
     const safeTerminate = async (run: Pick<Awaited<ReturnType<typeof startWith>>, 'describe' | 'terminate'>) => {
       if ((await run.describe()).status.name === 'RUNNING') await run.terminate();
@@ -730,7 +730,11 @@ void test('Workflow behavior on the pinned Temporal server', {
         },
       });
       await worker.runUntil(async () => {
-        const run = await client.workflow.start(WORKFLOW_TYPE, { workflowId: id, taskQueue: id, args: [{ goal: base.goal, reasoningQueue: id }] });
+        const continuation: Snapshot = { ...base, reasoningQueue: id, cursor: { sequence: 0, token: null } };
+        delete continuation.recovery;
+        const run = await client.workflow.start(WORKFLOW_TYPE, {
+          workflowId: id, taskQueue: id, args: [{ goal: continuation.goal, reasoningQueue: id, continuation }],
+        });
         await run.result();
         const history = await run.fetchHistory();
         const patches = history.events?.flatMap(event => Object.values(event.markerRecordedEventAttributes?.details ?? {})

@@ -79,7 +79,9 @@ jobs:
           node-version: 22.22.2
       # Ruling D2: no privileged guest run without an Owner-approved, schema-valid manifest.
       - name: Require an approved manifest
-        run: node tools/brain-dispatch-window-evidence.ts manifest tools/brain-dispatch/approved-guest.json
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node tools/brain-dispatch-window-evidence.ts manifest tools/brain-dispatch/approved-guest.json
       - name: Enable KVM and install QEMU
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -133,7 +135,8 @@ jobs:
               -serial "file:$work/console-$tag.log" -serial "file:$work/$tag.log" < /dev/null || echo "::warning::$tag boot exited with $?"
           }
           boot prepare 1800 -nic user,model=virtio-net-pci
-          if grep -qx 'WINDOW-END prepared' "$work/prepare.log"; then
+          # The serial port may emit CRLF; compare markers without the carriage return.
+          if tr -d '\r' < "$work/prepare.log" | grep -qx 'WINDOW-END prepared'; then
             boot window 1200 -nic none
             grep -c '"kind":"trial"' "$work/window.log" || true
           fi

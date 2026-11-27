@@ -90,7 +90,7 @@ function checkTuple(tuple: Tuple | undefined, manifest: Manifest) {
     ['clock', tuple.clock, 'CLOCK_MONOTONIC'],
     ['network', tuple.network, 'none'],
   ];
-  // The kernel debs are pinned by sha256, which fixes the build ID and BTF; a manifest may also pin them directly.
+  // Check each available pin even when the other is pending Owner review.
   if (manifest.kernel.buildId !== null) want.push(['build_id', tuple.build_id, manifest.kernel.buildId]);
   if (manifest.kernel.btfSha256 !== null) want.push(['btf_sha256', tuple.btf_sha256, manifest.kernel.btfSha256]);
   for (const [field, got, expected] of want) {
@@ -176,19 +176,18 @@ export function evaluate(prepare: string, window: string | null, manifest: Manif
   const calibration = phaseStats(byPhase('calibrate'));
   const sweepStats = phaseStats(byPhase('sweep'));
   if (sweepStats.counts.valid === 0) throw new EvidenceError('no valid sweep sample');
-  // Evidence needs an approved manifest, a develop dispatch, and a clean sweep: an invalid sample means the probe
-  // did not observe what it claims, so the run is reported but not counted.
-  const clean = sweepStats.counts.invalid === 0 && calibration.counts.invalid === 0;
-  const evidence = manifest.approval.approvedBy !== null && clean
-    && context.ref === 'refs/heads/develop' && context.event === 'workflow_dispatch';
+  const candidateReasons = [
+    ...(manifest.approval.approvedBy === null ? ['manifest not approved'] : []),
+    ...(manifest.kernel.buildId === null ? ['missing build_id pin'] : []),
+    ...(manifest.kernel.btfSha256 === null ? ['missing btf_sha256 pin'] : []),
+    ...(calibration.counts.invalid || sweepStats.counts.invalid ? ['invalid samples'] : []),
+    ...(calibration.counts.drop_leak || sweepStats.counts.drop_leak ? ['DROP leak'] : []),
+    ...(context.ref === 'refs/heads/develop' && context.event === 'workflow_dispatch' ? [] : ['not a develop dispatch']),
+  ];
   return {
     ...common(context),
-    run_class: evidence ? 'evidence' as const : 'candidate' as const,
-    candidate_reasons: evidence ? [] : [
-      ...(manifest.approval.approvedBy === null ? ['manifest not approved'] : []),
-      ...(clean ? [] : ['invalid samples']),
-      ...(context.ref === 'refs/heads/develop' && context.event === 'workflow_dispatch' ? [] : ['not a develop dispatch']),
-    ],
+    run_class: candidateReasons.length === 0 ? 'evidence' as const : 'candidate' as const,
+    candidate_reasons: candidateReasons,
     tuple: { release: tuple!.release, build_id: tuple!.build_id, system_map_sha256: tuple!.system_map_sha256,
       config_sha256: tuple!.config_sha256, btf_sha256: tuple!.btf_sha256, archives: tuple!.archives.length },
     calibration, sweep: sweepStats,

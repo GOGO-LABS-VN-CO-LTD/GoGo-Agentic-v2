@@ -26,4 +26,5 @@ Runs (all by dispatch from `develop`; the workflow refuses an unapproved manifes
    reports every archive (package, version, sha256). The Owner reviews it and pins it in the manifest.
 2. **Measurement**: boot 1 downloads, checks every archive against the pinned inventory, then installs offline
    and powers off. Boot 2 has no network device and measures. It counts as evidence only from `develop` with an
-   approved manifest and no invalid sample.
+   approved manifest whose build ID and BTF SHA-256 pins match the observed tuple. A candidate records both
+   observed values for Owner review. Both phases must have zero invalid samples and zero DROP leaks for evidence.

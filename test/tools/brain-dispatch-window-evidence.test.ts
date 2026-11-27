@@ -8,7 +8,8 @@ const file = JSON.parse(readFileSync(new URL('../../tools/brain-dispatch/approve
 const proposed = readManifest(file, false);
 const archives = [{ package: 'clang', version: '1:18.0-59~exp2', sha256: 'a'.repeat(64) }];
 const small: Manifest = { ...proposed, measurement: { calibrate: 2, sweep: 3, seed: '143' } };
-const approved: Manifest = { ...small, approval: { ...small.approval, approvedBy: 'owner', approvedAt: '2026-11-27' }, archives };
+const approved: Manifest = { ...small, kernel: { ...small.kernel, buildId: 'b'.repeat(40), btfSha256: 'c'.repeat(64) },
+  approval: { ...small.approval, approvedBy: 'owner', approvedAt: '2026-11-27' }, archives };
 const develop = { ref: 'refs/heads/develop', event: 'workflow_dispatch', sha: 'd'.repeat(40) };
 const SEQ = 4294966800; // + 1024 wraps past 2^32
 
@@ -80,15 +81,35 @@ void test('#143-a inventory run reports archives and is never a measurement', ()
 });
 
 void test('#143-a rejects a tuple that is not the approved kernel', () => {
-  const pinned: Manifest = { ...approved, kernel: { ...approved.kernel, buildId: 'b'.repeat(40), btfSha256: 'c'.repeat(64) } };
   for (const bad of [{ release: '6.8.0-147-generic' }, { system_map_sha256: 'e'.repeat(64) }, { config_sha256: 'e'.repeat(64) },
     { tcp_bpf_push_symbols: 0 }, { tcp_bpf_push_clones: 1 }, { network: 'loopback-only' }, { build_id: 'f'.repeat(40) },
     { btf_sha256: 'f'.repeat(64) }, { archives: [] }]) {
-    assert.throws(() => evaluate(prepared, measured(baseline, tuple(bad)), pinned, develop), EvidenceError, JSON.stringify(bad));
+    assert.throws(() => evaluate(prepared, measured(baseline, tuple(bad)), approved, develop), EvidenceError, JSON.stringify(bad));
   }
-  // Without a direct pin, build ID / BTF are recorded (the kernel debs are pinned by sha256).
-  assert.doesNotThrow(() => evaluate(prepared, measured(baseline, tuple({ build_id: 'f'.repeat(40) })), approved, develop));
 });
+
+for (const pin of ['buildId', 'btfSha256'] as const) {
+  void test(`F-10: missing ${pin} keeps the measured tuple in a candidate`, () => {
+    const manifest = { ...approved, kernel: { ...approved.kernel, [pin]: null } };
+    const observed = tuple();
+    const summary = evaluate(prepared, measured(baseline, observed), manifest, develop);
+    assert.equal(summary.run_class, 'candidate');
+    assert.equal(summary.tuple.build_id, observed.build_id);
+    assert.equal(summary.tuple.btf_sha256, observed.btf_sha256);
+  });
+}
+
+for (const phase of ['calibrate', 'sweep'] as const) {
+  void test(`F-11: a DROP leak in ${phase} keeps the run in candidate`, () => {
+    const trials = baseline.map(sample => sample.phase === phase && sample.index === 0
+      ? trial(phase, 0, 500, 400, { received_bytes: 1 }) : sample);
+    const summary = evaluate(prepared, measured(trials), approved, develop);
+    assert.equal(summary.run_class, 'candidate');
+    const stats = phase === 'calibrate' ? summary.calibration : summary.sweep;
+    assert.equal(stats.counts.drop_leak, 1);
+    assert.equal(stats.counts.invalid, 0);
+  });
+}
 
 void test('#143-a framing: guest failure keeps its stage/step, counts and seed must match', () => {
   const failure = framed([{ kind: 'error', stage: 'prepare', step: 'download', exit: 100 }], 'fail');

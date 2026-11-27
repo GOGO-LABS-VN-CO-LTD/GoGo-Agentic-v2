@@ -4,6 +4,7 @@ import {
 } from '@temporalio/workflow';
 import { POLL_MS, REASONING_RECONCILIATION_REQUIRED, RECOVERY_POLL_MS, reduce, RETRY_FENCE_SIGNAL, shouldRollover, STATE_QUERY, terminal, WAKE_SIGNAL } from './protocol.ts';
 import type { Anchor, BlockReason, ControlActivities, ReasoningActivities, ReasoningAnchor, Snapshot, WorkflowBlock } from './protocol.ts';
+import { goalStartSchema } from './schema.ts';
 import { recoveryDriver } from './recovery.ts';
 import { retryTransition, TransitionBlocked } from './retry.ts';
 import { activityDefaults } from './timing.ts';
@@ -16,7 +17,10 @@ const goalState = defineQuery<Snapshot>(STATE_QUERY);
 export type GoalStart = { goal: string; reasoningQueue: string; continuation?: Snapshot; cancelling?: boolean };
 type ReasoningWork = { scope: CancellationScope; done: boolean; stalled: boolean; failure?: TransitionBlocked; input: ReasoningAnchor };
 
-export async function runGoal(start: GoalStart, testTiming?: WorkflowTestTiming): Promise<void> {
+export async function runGoal(input: unknown, testTiming?: WorkflowTestTiming): Promise<void> {
+  const parsed = goalStartSchema.safeParse(input);
+  if (!parsed.success) throw ApplicationFailure.nonRetryable('Invalid Goal workflow start', 'GOAL_INVALID_INPUT');
+  const start = parsed.data;
   const state: Snapshot = start.continuation ?? {
     goal: start.goal, reasoningQueue: start.reasoningQueue, lineage: null,
     cursor: { sequence: 0, token: null }, phase: 'intake', wait: null, fence: false,

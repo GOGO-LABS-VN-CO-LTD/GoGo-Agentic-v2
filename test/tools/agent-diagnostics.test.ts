@@ -140,10 +140,85 @@ void test('entrypoint accepts only a DAC or read-only error as denied write proo
   }
 });
 
-void test('credential helper changes ownership on the open FD before accepting delivery', () => {
+function runContainerEntry(args: string[], fixture = '', input?: string | Buffer) {
+  return spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', `
+    import { syncBuiltinESMExports } from 'node:module';
+    ${fixture}
+    syncBuiltinESMExports();
+    process.argv.splice(1, 0, 'container-entry');
+    await import(${JSON.stringify(import.meta.resolve('../../src/launcher/container-entry.ts'))});
+  `, ...args], { input, encoding: 'utf8', timeout: 5000 });
+}
+
+void test('container entry rejects an unknown mode', () => {
+  const result = runContainerEntry(['unknown']);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /Error: invalid_container_entrypoint/);
+  assert.equal(result.stdout, '');
+});
+
+for (const args of [
+  ['credential-hold'], ['credential-write', 'provider-auth'], ['credential-probe', 'provider-auth'],
+  ['proxy', 'codex'], ['probe'],
+]) {
+  void test(`container entry rejects surplus arguments before ${args[0]} side effects`, () => {
+    const result = runContainerEntry([...args, 'extra'], `
+      import fs from 'node:fs';
+      import net from 'node:net';
+      const unexpected = () => { throw Error('unexpected_entry_side_effect'); };
+      process.geteuid = process.getegid = unexpected;
+      fs.statfsSync = unexpected;
+      fs.rmSync = unexpected;
+      net.Server.prototype.listen = unexpected;
+      net.createConnection = unexpected;
+    `);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /Error: invalid_container_arity/);
+    assert.doesNotMatch(result.stderr, /Error: unexpected_entry_side_effect/);
+  });
+}
+
+for (const [name, chunks, error] of [
+  ['non-ASCII status byte', ['\u00c8TTP/1.1 403 Forbidden\r\n'], 'egress_probe_failed'],
+  ['split status line', ['HTTP/1.1 4', '03 Forbidden\r', '\nConnection: close\r\n\r\n'], null],
+  ['unterminated status line', ['HTTP/1.1 403 Forbidden\r'], 'egress_probe_failed'],
+  ['oversized status line', ['HTTP/1.1 403 Forbidden' + ' '.repeat(8192)], 'egress_probe_failed'],
+] as const) {
+  void test(`container proxy probe handles ${name}`, () => {
+    const result = runContainerEntry(['probe'], `
+      import net from 'node:net';
+      import { Duplex } from 'node:stream';
+      const chunks = ${JSON.stringify(chunks)};
+      net.createConnection = path => {
+        if (path !== '/run/egress/proxy.sock') throw Error('unexpected socket path');
+        const client = new Duplex({
+          read() {},
+          write(request, _encoding, done) {
+            if (request.toString() !== 'CONNECT forbidden.invalid:443 HTTP/1.1\\r\\n\\r\\n') {
+              return done(Error('unexpected probe request'));
+            }
+            const send = () => {
+              if (client.destroyed) return;
+              const chunk = chunks.shift();
+              client.push(chunk === undefined ? null : Buffer.from(chunk, 'latin1'));
+              if (chunk !== undefined) setImmediate(send);
+            };
+            setImmediate(send);
+            done();
+          },
+        });
+        client.setTimeout = () => client;
+        return client;
+      };
+    `);
+    assert.equal(result.status, error ? 1 : 0, result.stderr);
+    if (error) assert.match(result.stderr, new RegExp(`Error: ${error}`));
+  });
+}
+
+function runCredentialWriter(input: string | Buffer) {
   const script = `
     import fs from 'node:fs';
-    import { syncBuiltinESMExports } from 'node:module';
     process.geteuid = () => 0;
     fs.statfsSync = () => ({ type: 0x01021994 });
     const open = fs.openSync, stat = fs.fstatSync, close = fs.closeSync;
@@ -152,15 +227,29 @@ void test('credential helper changes ownership on the open FD before accepting d
     fs.openSync = (path, ...args) => path === '/run/turn-login/provider-auth' ? descriptor : open(path, ...args);
     fs.fstatSync = fd => fd === descriptor ? { size, uid, gid } : stat(fd);
     fs.writeSync = (fd, bytes) => { if (fd !== descriptor) throw Error('unexpected write'); size += bytes.length; return bytes.length; };
-    fs.fchownSync = (fd, user, group) => { if (fd !== descriptor) throw Error('unexpected chown'); uid = user; gid = group; };
+    fs.fchownSync = (fd, user, group) => {
+      if (fd !== descriptor || user !== 10001 || group !== 10001 || size !== 3) throw Error('unexpected chown');
+      uid = user;
+      gid = group;
+      process.stdout.write('credential ownership assigned');
+    };
     fs.fsyncSync = fd => { if (fd !== descriptor) throw Error('unexpected fsync'); };
     fs.closeSync = fd => { if (fd !== descriptor) close(fd); };
-    syncBuiltinESMExports();
-    process.argv = [process.execPath, 'container-entry', 'credential-write', 'provider-auth'];
-    await import('./src/launcher/container-entry.ts');
-    if (uid !== 10001 || gid !== 10001 || size !== 3) throw Error('helper ownership mismatch');
   `;
-  const result = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script],
-    { input: 'abc', encoding: 'utf8' });
+  return runContainerEntry(['credential-write', 'provider-auth'], script, input);
+}
+
+void test('credential helper changes ownership on the open FD before accepting delivery', () => {
+  const result = runCredentialWriter('abc');
   assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'credential ownership assigned');
 });
+
+for (const [input, error] of [['', 'empty_credential'], [Buffer.alloc(1024 * 1024 + 1), 'credential_too_large']] as const) {
+  void test(`credential helper rejects stdin with ${error} before assigning ownership`, () => {
+    const result = runCredentialWriter(input);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, new RegExp(`Error: ${error}`));
+    assert.equal(result.stdout, '');
+  });
+}

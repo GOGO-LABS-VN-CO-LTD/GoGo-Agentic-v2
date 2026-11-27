@@ -38,6 +38,7 @@ import { GoalOrder } from '../../src/temporal/store.ts';
 import { OPERATION_REGISTRY } from '../../src/contracts/policy.ts';
 import type { OperationId } from '../../src/contracts/policy.ts';
 import { args, gogo, hash, isolation, model, organization, personal, planAuthority, planningMetadata, productB, tool } from '../contracts/fixtures.ts';
+import { parkedIncident, parkedSnapshot } from '../fixtures/parked-snapshot.ts';
 import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import { fixtureBroker, fixtureDeployment, fixtureDispatchCheck, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
 
@@ -1117,7 +1118,7 @@ async function allowed<T>(f: Fixture, work: () => Promise<T>, expected: Receipt[
 }
 
 function operatorIngress(f: Fixture, redrives: string[]) {
-  const parked = { recovery: { kind: 'Parked', action: 'redrive', incident: { id: S5_INCIDENT.incidentId }, parkGeneration: 1 } };
+  const parked = parkedSnapshot(fixtureDeployment.environmentId, f.paths.b);
   const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
     workflow: {
       getHandle: () => ({ query: () => Promise.resolve(parked), signal: (name: string) => { redrives.push(name); return Promise.resolve(); } }),
@@ -1126,7 +1127,6 @@ function operatorIngress(f: Fixture, redrives: string[]) {
     } } as unknown as Client;
   return new GoalIngress(f.principals.transactions, f.commands, client, fixtureDeployment.environmentId, f.policy);
 }
-const S5_INCIDENT = { incidentId: 'c497a8bb-91ed-4b36-ae6c-dc0faa0e22c2', parkGeneration: 1 };
 const exportAs = (f: Fixture, consent: boolean, emitted: string[]) => new BrainQueries(f.policy).export(f.contexts.bOwner, 'verify',
   productB, brainId, () => Promise.resolve(consent), document => { emitted.push(document.documentId); return Promise.resolve(); }, documentId);
 
@@ -1681,13 +1681,13 @@ export const GATE_CASES: Readonly<Record<OperationId, GateCase>> = {
   'goal.redrive': { class: 'entry',
     allow: async f => {
       const redrives: string[] = [];
-      await allowed(f, () => operatorIngress(f, redrives).redrive(f.contexts.bOwner, f.paths.b, S5_INCIDENT),
+      await allowed(f, () => operatorIngress(f, redrives).redrive(f.contexts.bOwner, f.paths.b, parkedIncident),
         [receipt('goal.redrive', 'allow', 'allow', productB, 'bOwner')]);
       assert.deepEqual(redrives, [REDRIVE_SIGNAL]);
     },
     deny: async f => {
       const redrives: string[] = [];
-      await denied(f, () => operatorIngress(f, redrives).redrive(f.contexts.bEmployee, f.paths.b, S5_INCIDENT),
+      await denied(f, () => operatorIngress(f, redrives).redrive(f.contexts.bEmployee, f.paths.b, parkedIncident),
         [receipt('goal.redrive', 'deny', 'channel_not_allowed', productB, 'bEmployee')]);
       assert.deepEqual(redrives, []);
     } },

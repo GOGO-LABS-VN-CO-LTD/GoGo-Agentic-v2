@@ -95,14 +95,27 @@ export async function provisionGoalArtifact(pool: ConnectionPool, encryption: Pi
   const ciphertext = await encryption.seal(keyId, artifact.bytes, { scope, brainId: brain, reference: ref });
   await withConnection(pool, client => transaction(client, async sql => {
     await sql.query('SET LOCAL ROLE v2_provision');
-    await sql.query(`INSERT INTO v2.artifacts (scope_id,brain_id,evidence_id,revision,digest,ciphertext,key_id)
-      VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...key, ref.digest, ciphertext, keyId]);
-    for (const { document, revision: documentRevision } of artifact.documents) {
-      await sql.query(`INSERT INTO v2.artifact_documents (scope_id,brain_id,evidence_id,revision,
-        document_scope_id,document_brain_id,document_id,source_revision,document_digest,document_revision)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-      [...key, scopeKey(document.scope), document.brainId, document.documentId,
-        document.source.sourceRevision, document.digest, documentRevision]);
+    const inserted = await sql.query(`INSERT INTO v2.artifacts (scope_id,brain_id,evidence_id,revision,digest,ciphertext,key_id)
+      VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (scope_id,brain_id,evidence_id,revision) DO NOTHING`,
+    [...key, ref.digest, ciphertext, keyId]);
+    const links = artifact.documents.map(({ document, revision }) => [scopeKey(document.scope), document.brainId,
+      document.documentId, document.source.sourceRevision, document.digest, revision]);
+    if (inserted.rowCount === 1) {
+      for (const link of links) {
+        await sql.query(`INSERT INTO v2.artifact_documents (scope_id,brain_id,evidence_id,revision,
+          document_scope_id,document_brain_id,document_id,source_revision,document_digest,document_revision)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [...key, ...link]);
+      }
+    } else {
+      const stored = await sql.query(`SELECT jsonb_build_array(l.document_scope_id,l.document_brain_id,l.document_id,
+        l.source_revision,l.document_digest,l.document_revision) AS link
+        FROM v2.artifacts a JOIN v2.artifact_documents l USING (scope_id,brain_id,evidence_id,revision)
+        WHERE (a.scope_id,a.brain_id,a.evidence_id,a.revision,a.digest,a.key_id)=($1,$2,$3,$4,$5,$6)`,
+      [...key, ref.digest, keyId]);
+      const remaining = new Set(stored.rows.map(row => JSON.stringify(row.link)));
+      if (!remaining.size || remaining.size !== links.length || !links.every(link => remaining.delete(JSON.stringify(link)))) {
+        throw new EvidenceFailure('invalid_evidence_metadata');
+      }
     }
     await registerGoalArtifact(sql, path, evidence, origin);
   }));

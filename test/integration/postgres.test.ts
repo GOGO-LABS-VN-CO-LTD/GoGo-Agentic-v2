@@ -5267,9 +5267,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
       assert.equal(await run(it, f, apiTurn), 'complete');
       assert.equal(modelCalls, 1);
       assert.deepEqual(f.receipts, []);
-      await f.registerArtifact();
-      await assert.rejects(provision(database, sql => registerGoalArtifact(sql, f.path, f.input,
-        { ...f.origin, locator: 'different-proof.txt' })), /invalid_evidence_metadata/);
+      await f.provisionArtifact();
+      const bytes = Buffer.from('Different artifact bytes.');
+      await assert.rejects(f.provisionArtifact({ bytes,
+        evidence: { ...f.input, ref: { ...f.input.ref, digest: sha256(bytes) } } }), /invalid_evidence_metadata/);
+      await assert.rejects(f.provisionArtifact({ origin: { ...f.origin, locator: 'different-proof.txt' } }), /invalid_evidence_metadata/);
+      await assert.rejects(f.provisionArtifact({ documents: [] }), /invalid_evidence_metadata/);
+      await f.provisionArtifact();
       const ref = await withConnection(database, async sql => EvidenceRefSchema.parse((await sql.query(
         `SELECT workflow_control->'checkpoint' AS ref FROM v2.outbox
           WHERE (scope_id,goal_id)=($1,$2) AND workflow_control->>'kind'='reasoned'`, f.keys)).rows[0]?.ref));

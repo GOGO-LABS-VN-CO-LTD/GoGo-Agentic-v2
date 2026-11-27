@@ -255,14 +255,15 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     return turn;
   }
 
+  const provisionArtifact = (overrides: Partial<Parameters<typeof provisionGoalArtifact>[2]> = {}) =>
+    provisionGoalArtifact(admin, encryption, {
+      path, evidence: input, origin, keyId: brain.keyId, bytes: content, documents: [{ document: doc, revision: 1 }], ...overrides,
+    });
+
   async function begin() {
     await commands.execute(ownerContext, create);
     await project();
-    if (production) {
-      await provisionGoalArtifact(admin, encryption, {
-        path, evidence: input, origin, keyId: brain.keyId, bytes: content, documents: [{ document: doc, revision: 1 }],
-      });
-    }
+    if (production) await provisionArtifact();
     if (approved) {
       await seedPlanCritique(admin, ownerContext, envelope);
       await commands.execute(ownerContext, publish);
@@ -327,7 +328,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
   });
   return { path, scope, keys, ownerContext, workerContext, plan: envelope, sequence, window, input, collector, commands, store, order, snapshot,
     resolvePlanDigests, retireClaim, effectPolicy, prePlan: !approved,
-    create, publish, approve, start, anchor, begin, bindTurn, project, resolve, runtime, productionRuntime, registerArtifact, origin,
+    create, publish, approve, start, anchor, begin, bindTurn, project, resolve, runtime, productionRuntime, registerArtifact, provisionArtifact, origin,
     run, execute, appendPlanningUsage, dbState };
 }
 

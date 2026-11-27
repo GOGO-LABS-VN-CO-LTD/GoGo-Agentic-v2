@@ -304,7 +304,8 @@ export const recovery033Migrations = [...migrationsThroughS3, '0029_command_poli
   '0034_brain_registry_recovery.sql'] as const;
 export const recovery035Migrations = [...recovery033Migrations, '0035_brain_credential_issuance.sql'] as const;
 const recovery036Migrations = [...recovery035Migrations, '0036_brain_consume_peer_binding.sql'] as const;
-export const migrations = [...recovery036Migrations, '0037_brain_claim_peer_binding.sql'] as const;
+const recovery037Migrations = [...recovery036Migrations, '0037_brain_claim_peer_binding.sql'] as const;
+export const migrations = [...recovery037Migrations, '0038_goal_evidence_bindings.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -357,7 +358,7 @@ const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
   'recovery/036': { names: recovery036Migrations, manifest: recovery036Manifest, failure: 'recovery_036' },
-  'recovery/037': { names: migrations, manifest: new Map([
+  'recovery/037': { names: recovery037Migrations, manifest: new Map([
     ...recovery036Manifest,
     ['0037_brain_claim_peer_binding.sql', 'c65ca24ad5134ec147135202b12b21511cf8f5c1ff26a6bd0a3153d82913f218'],
   ]), failure: 'recovery_037' },

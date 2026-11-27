@@ -7,4 +7,4 @@
 
 ## GitHub Actions
 
-**BLOCKED**. On 2026-11-28, GitHub returned HTTP 422 for both the candidate `d1f7a5d` and the receipt commit `153bc7e`. The PR workflow run query returned zero runs for each SHA. Run ID, job ID and TAP PASS for `CrossTenantDocumentPolicyDenialAndDirectRLS` from `integration-postgres` remain pending.
+**PASS** on PR #176 head `3a4b375c245b7330560f616478059d56caa2c9c5` (the SA-fix commit; same code as candidate `d1f7a5d` plus this receipt): CI run [46045500894](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/actions/runs/46045500894), job `integration-postgres` 140663849393 `success`, TAP line 832 `ok 6 - CrossTenantDocumentPolicyDenialAndDirectRLS`. The earlier 422 came from querying before the branch was pushed (the night pipeline pushes once after review).

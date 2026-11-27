@@ -22,6 +22,9 @@ type Job = Record<string, unknown> & { 'runs-on'?: unknown; if?: unknown; needs?
 type Workflow = { on: unknown; env?: unknown; permissions?: unknown; jobs: Record<string, Job> };
 
 const macMini = { group: 'gogo-pool', labels: ['self-hosted', 'macOS', 'ARM64', 'gogo-shared'] };
+// TA-HOST-132 (Owner 2026-11-27): the trusted admission control plane runs only in its own runner group, which the
+// Owner restricts to GoGo-Agentic-v2 and these develop workflows; candidate CI never reaches it.
+const adminControl = { group: 'gogo-admission-control', labels: ['self-hosted', 'macOS', 'ARM64', 'gogo-shared'] };
 const blacksmith = 'blacksmith-4vcpu-ubuntu-2604';
 const sengi = 'sengi-basic-2-ubuntu-2404';
 // Owner design (R03-SEC-01b): the brain-real job checks out an authorized candidate on its own guarded group.
@@ -40,10 +43,10 @@ const expected: Record<string, Record<string, unknown>> = {
   // Unchanged by #132 (KVM + R2 secret): still on the blocked hosted label until the Owner decides.
   'guest-image-build.yml': { refuse: 'ubuntu-24.04', build: 'ubuntu-24.04' },
   'guest-kvm-probe.yml': { refuse: blacksmith, probe: blacksmith },
-  'trusted-admission-controller.yml': { request: macMini },
-  'trusted-admission-e2e.yml': { 'timeout-canary': macMini, observe: macMini },
-  'trusted-admission-executor.yml': { plan: macMini, suite: blacksmith, collect: macMini },
-  'trusted-admission-observe.yml': { verify: macMini },
+  'trusted-admission-controller.yml': { request: adminControl },
+  'trusted-admission-e2e.yml': { 'timeout-canary': adminControl, observe: adminControl },
+  'trusted-admission-executor.yml': { plan: adminControl, suite: blacksmith, collect: adminControl },
+  'trusted-admission-observe.yml': { verify: adminControl },
   'trusted-admission-publish.yml': { publish: sengi },
 };
 

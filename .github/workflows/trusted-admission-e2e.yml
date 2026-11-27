@@ -49,7 +49,7 @@ jobs:
     if: github.ref == 'refs/heads/develop' && inputs.scenario == 'timeout'
     # Issue #132 (Owner 2026-11-25): no checkout, no secrets; develop dispatch only.
     runs-on:
-      group: gogo-pool
+      group: gogo-admission-control
       labels: [self-hosted, macOS, ARM64, gogo-shared]
     timeout-minutes: 1
     steps:
@@ -62,7 +62,7 @@ jobs:
     needs: timeout-canary
     # Issue #132: develop YAML and checkout only, no candidate code, no App key.
     runs-on:
-      group: gogo-pool
+      group: gogo-admission-control
       labels: [self-hosted, macOS, ARM64, gogo-shared]
     timeout-minutes: 8
     permissions:

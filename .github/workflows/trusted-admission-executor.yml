@@ -13,7 +13,7 @@ jobs:
       startsWith(github.event.workflow_run.display_title, 'admission-request/')
     # Issue #132 (Owner 2026-11-25): develop YAML and checkout only, no candidate code, no App key.
     runs-on:
-      group: gogo-pool
+      group: gogo-admission-control
       labels: [self-hosted, macOS, ARM64, gogo-shared]
     timeout-minutes: 8
     # Private artifact and PR metadata reads are confined to this control job.
@@ -96,7 +96,7 @@ jobs:
     needs: [plan, suite]
     # Issue #132: control job, develop checkout only; the publisher re-derives the receipt independently.
     runs-on:
-      group: gogo-pool
+      group: gogo-admission-control
       labels: [self-hosted, macOS, ARM64, gogo-shared]
     timeout-minutes: 8
     permissions:

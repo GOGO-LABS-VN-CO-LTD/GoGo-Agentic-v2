@@ -158,13 +158,17 @@ function decisionOf(run: CheckRun | undefined): Decision {
   return decisionSchema.parse(JSON.parse(run?.output.summary ?? ''));
 }
 
-void test('S3 approval policy pins App 5861007, caps TTL at 7 days and keeps Owner IDs unset until provisioned', () => {
+void test('S3 approval policy pins App 5861007, caps TTL at 7 days and pins exactly the provisioned Owner ID', () => {
   const pinned = loadApprovalPolicy();
   assert.equal(pinned.appId, appId);
   assert.equal(pinned.maxTtlHours, 168);
-  assert.equal(pinned.ownerIds, null);
+  // The Owner's numeric GitHub user ID; a login is never trusted for approvals.
+  assert.deepEqual(pinned.ownerIds, [23242146]);
   assert.throws(() => approvalPolicySchema.parse({ ...pinned, maxTtlHours: 169 }));
-  assert.throws(() => ownerDispatch(dispatch(), pinned), /Owner IDs are not pinned/);
+  // Unset IDs still fail closed, and the pinned policy refuses anyone who is not the pinned Owner.
+  assert.throws(() => ownerDispatch(dispatch(), { ...pinned, ownerIds: null }), /Owner IDs are not pinned/);
+  assert.throws(() => ownerDispatch(dispatch({ actorId: 43, senderId: 43 }), pinned), /Only an Owner/);
+  assert.equal(ownerDispatch(dispatch({ actorId: 23242146, senderId: 23242146 }), pinned), 23242146);
 });
 
 void test('S3 A1 accepts only an approval bound to exact SHA, scope, policy, identity and live window', () => {

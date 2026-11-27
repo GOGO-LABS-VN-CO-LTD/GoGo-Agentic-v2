@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "purpose": "#143-a natural verdict-to-push window measurement (oracle_kind natural); not D2b-2 qualification",
+  "approval": {
+    "approvedBy": null,
+    "approvedAt": null,
+    "note": "Owner approval of this file is required before a measurement run counts as evidence (astra-143-brief, rulings D1/D2)."
+  },
+  "image": {
+    "release": "noble/release-20261017",
+    "url": "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64.img",
+    "sha256": "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94"
+  },
+  "kernel": {
+    "abi": "6.8.0-151-generic",
+    "version": "6.8.0-151.151",
+    "imageSha256": "0100b9df02a44fd4038bf4f0b98e3f8699bfb6c398d8eeac3c607af34f96a2f8",
+    "modulesSha256": "b1784b7a049c8b1841bcb464bb2b8d101a0c265bf2263059d815bef1f4aed91a",
+    "systemMapSha256": "7b739b3017a687a719ae89ad5d43974d97e5d99fedaf0ed85015faa66eb54b50",
+    "configSha256": "2a95703373dff24b38861577b0cd79869e2fd7470ed532dca4ec34b37a7701b4",
+    "buildId": null,
+    "btfSha256": null
+  },
+  "apt": {
+    "snapshot": "20261120T000000Z",
+    "uri": "https://snapshot.ubuntu.com/ubuntu/20261120T000000Z",
+    "packages": ["clang", "libbpf-dev", "gcc", "make", "libc6-dev"]
+  },
+  "archives": null,
+  "measurement": {
+    "calibrate": 300,
+    "sweep": 4000,
+    "seed": "143"
+  }
+}

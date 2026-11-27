@@ -2,14 +2,19 @@ import { LegacyReasoningStoreFixture as ReasoningStore, LegacyContextCollectorFi
 import { z } from 'zod';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import dns from 'node:dns/promises';
+import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Duplex } from 'node:stream';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { providerVerifiedModel } from '../../src/contracts/cli.ts';
-import { allowedAuthority, matchesClientHello } from '../../src/launcher/egress.ts';
+import { allowedAuthority, matchesClientHello, serveProxy } from '../../src/launcher/egress.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { EMPTY_SCRATCH, evaluate, GRAPH_VERSION } from '../../src/reasoning/graph.ts';
 import { hasTerminalReceipt, readCli, settlement } from '../../src/reasoning/receipt.ts';
@@ -241,6 +246,48 @@ void test('egress accepts only exact provider authority and requires matching TL
   assert.equal(allowedAuthority('CONNECT 169.254.169.254:443 HTTP/1.1', 'codex'), null);
   assert.equal(matchesClientHello(Buffer.from('CONNECT chatgpt.com'), 'chatgpt.com'), false);
 });
+
+for (const [name, connect, denied] of [
+  ['malformed CONNECT', 'CONNECT chatgpt.com:443 HTTP/1.2', 'HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'],
+  ['malformed ClientHello', 'CONNECT chatgpt.com:443 HTTP/1.1', 'HTTP/1.1 200 Connection Established\r\n\r\n'],
+] as const) {
+  void test(`egress listener rejects ${name} before upstream lookup`, { timeout: 5000 }, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'v2-egress-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    // Exercise the listener's connection handler over an in-memory duplex transport.
+    const listen = t.mock.method(Server.prototype, 'listen', function (this: Server) { return this; });
+    const lookup = t.mock.method(dns, 'lookup', () => Promise.reject(new Error('unexpected upstream lookup')));
+    syncBuiltinESMExports();
+    const transport = new Duplex({
+      read() {},
+      write(chunk: Buffer, _encoding, done) {
+        this.emit('response', chunk.toString('ascii'));
+        done();
+      },
+    });
+    const client = Object.assign(transport, { setTimeout: () => transport });
+    try {
+      const server = serveProxy('codex', join(dir, 'proxy.sock'));
+      assert.equal(listen.mock.callCount(), 1);
+      const response = once(client, 'response');
+      server.emit('connection', client);
+      client.push(Buffer.from(connect + '\r\n\r\n'));
+      assert.deepEqual(await response, [denied]);
+      if (name === 'malformed ClientHello') {
+        const closed = once(client, 'close');
+        client.push(Buffer.from([22, 3, 1, 0, 4, 2, 0, 0, 0]));
+        await closed;
+      } else {
+        assert.equal(client.writableEnded, true);
+      }
+      assert.equal(lookup.mock.callCount(), 0);
+    } finally {
+      client.destroy();
+      lookup.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+}
 
 void test('G2-15 a stopped waiter cannot rejoin through a delayed poll', () => {
   const slots = new ProviderSlots(':memory:');

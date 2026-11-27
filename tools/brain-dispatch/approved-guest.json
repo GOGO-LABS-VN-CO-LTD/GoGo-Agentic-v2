@@ -4,7 +4,7 @@
   "approval": {
     "approvedBy": "namnh92",
     "approvedAt": "2026-11-27",
-    "contentSha256": "f81abe136da25306b4334a2d7f12a2eea5abb12493d4feffd1ed2145e6ada2ad",
+    "contentSha256": "3b1590f937962340cc515521810e6f6829a6e036ca760e9580821a8ad2c82405",
     "note": "Owner approval is required before any guest run (rulings D1/D2). Approve by setting approvedBy, approvedAt and contentSha256 = `node tools/brain-dispatch-window-evidence.ts digest tools/brain-dispatch/approved-guest.json`; any later content change needs a new approval."
   },
   "image": {
@@ -19,8 +19,8 @@
     "modulesSha256": "b1784b7a049c8b1841bcb464bb2b8d101a0c265bf2263059d815bef1f4aed91a",
     "systemMapSha256": "7b739b3017a687a719ae89ad5d43974d97e5d99fedaf0ed85015faa66eb54b50",
     "configSha256": "2a95703373dff24b38861577b0cd79869e2fd7470ed532dca4ec34b37a7701b4",
-    "buildId": null,
-    "btfSha256": null
+    "buildId": "e2eb7ee063871adf552a8f795fb338f6db29daeb",
+    "btfSha256": "dfa00214f9f6fdabe416376d20467567e69f929db45cfe25bf60b8f71c536c2f"
   },
   "apt": {
     "snapshot": "20261120T000000Z",

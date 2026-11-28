@@ -48,6 +48,7 @@ export type ResolvedBrainExecution = {
   context: TenantContext;
   execution: unknown;
   proof?: Readonly<Omit<BrainInvocation, 'brainScopeId' | 'brainId'>>;
+  recordScopeDenial?(request: BrainCallRequest, signal: AbortSignal): Promise<void>;
 };
 type AdmissionResult = { admission: unknown; grants: unknown; ticket?: BrainReadTicket };
 export type CredentialSearch = Readonly<{ mode: string; queryDigest: string; topK: number; deadline: number }>;
@@ -58,7 +59,7 @@ type CredentialAdmission = Readonly<{
 }>;
 export interface ActivityBrainAuthority {
   // Resolve from the current authenticated Activity on every check, even on replay or retry.
-  resolve(signal: AbortSignal): Promise<ResolvedBrainExecution | undefined>;
+  resolve(signal: AbortSignal, mintRequest?: BrainCallRequest): Promise<ResolvedBrainExecution | undefined>;
   authorize(context: TenantContext, execution: z.infer<typeof Execution>, request: BrainCallRequest,
     signal: AbortSignal, credential?: CredentialAdmission): Promise<AdmissionResult | undefined>;
 }
@@ -74,16 +75,20 @@ export function createCallRegistry(authority: ActivityBrainAuthority, now = Date
   }>();
 
   async function admit(request: BrainCallRequest, signal: AbortSignal,
-    expected?: { fingerprint: string; search: CredentialSearch }) {
+    options: { mint?: true; expected?: { fingerprint: string; search: CredentialSearch } } = {}) {
+    const { mint, expected } = options;
     signal.throwIfAborted();
-    const live = await authority.resolve(signal);
+    const live = await authority.resolve(signal, mint ? request : undefined);
     if (!live) return;
     const execution = Execution.parse(live.execution);
     const { context } = live;
     requireContext(context, execution.path.scope, context.scopeEpoch);
     if (request.brainScope.kind === 'personal_domain'
         || request.brainScope.organizationId !== execution.path.scope.organizationId
-        || ('workspaceId' in request.brainScope && !sameScope(request.brainScope, execution.path.scope))) return;
+        || ('workspaceId' in request.brainScope && !sameScope(request.brainScope, execution.path.scope))) {
+      if (mint) await live.recordScopeDenial?.(request, signal);
+      return;
+    }
     signal.throwIfAborted();
     const invocation = live.proof && { ...live.proof, brainId: request.brain, brainScopeId: scopeKey(request.brainScope) };
     const validate = (current: AdmissionResult) => {
@@ -120,7 +125,7 @@ export function createCallRegistry(authority: ActivityBrainAuthority, now = Date
     mint: Object.freeze(async (input: BrainCallRequest, signal: AbortSignal,
       search?: Pick<CredentialSearch, 'mode' | 'queryDigest' | 'topK'>): Promise<AuthorizedBrainCall> => {
       const request = Request.parse(input);
-      const issued = await admit(request, signal);
+      const issued = await admit(request, signal, { mint: true });
       if (!issued || request.deadline <= now()) throw new Error('brain_call_denied');
       const call: AuthorizedBrainCall = Object.freeze({
         [brand]: true as const,
@@ -149,7 +154,7 @@ export function createCallRegistry(authority: ActivityBrainAuthority, now = Date
           try {
             if (search && (!bound.search || search.mode !== bound.search.mode || search.queryDigest !== bound.search.queryDigest
               || search.topK !== bound.search.topK)) return;
-            const current = await admit(request, signal, search && { fingerprint, search });
+            const current = await admit(request, signal, search && { expected: { fingerprint, search } });
             return current?.fingerprint === fingerprint && request.deadline > now() ? current : undefined;
           } catch {
             signal.throwIfAborted();

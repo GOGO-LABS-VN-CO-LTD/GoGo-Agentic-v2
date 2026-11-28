@@ -1,10 +1,11 @@
+import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
-import { sha256 } from '../contracts/digests.ts';
-import { createTrustedAdapter, TelegramAddressSchema, VerifiedSessionSchema } from '../contracts/identity.ts';
+import { canonicalDigest, sha256 } from '../contracts/digests.ts';
+import { createTrustedAdapter, requireContext, TelegramAddressSchema, VerifiedSessionSchema } from '../contracts/identity.ts';
 import type { TenantContext, VerifiedSession } from '../contracts/identity.ts';
 import { deny, digest, id, PrincipalSchema, revision, ScopeSchema } from '../contracts/scope.ts';
 import type { Product, Scope } from '../contracts/scope.ts';
-import { PolicyAuthoritySchema, rolePolicyDigest, RolePolicySchema } from '../contracts/policy.ts';
+import { PolicyAuthoritySchema, policyRequestFields, rolePolicyDigest, RolePolicySchema } from '../contracts/policy.ts';
 import type { Operation, PolicyAuthority, PolicyDecision } from '../contracts/policy.ts';
 import { bindTenantSettings, ConnectionBroker, JournalHeadSchema, requireTransaction, scopeKey, scopeParts, tenantBinding,
   transaction, transactionIO, withConnection } from './postgres.ts';
@@ -161,15 +162,40 @@ export class PrincipalBroker<Credential> {
   async recordDenial(context: TenantContext, head: JournalHead, decision: PolicyDecision, correlationId: string,
     signal: (code: 'policy_receipt_unavailable', decisionId: string) => void) {
     try {
-      await withConnection(this.pool, client => transaction(client, async sql => {
-        await sql.query('SET LOCAL ROLE v2_app');
-        await this.bind(sql, context, { purpose: 'access-control', action: 'read' }, head);
-        await sql.query('SELECT v2.record_policy_denial($1,$2,$3,$4)', [
-          receipt(decision, correlationId), decision.operation, decision.code, decision.grant,
-        ]);
-      }));
+      await this.#writeDenial(context, head, receipt(decision, correlationId), decision.operation, decision.code, decision.grant);
     } catch {
       signal('policy_receipt_unavailable', decision.decisionId);
     }
+  }
+
+  // A pre-policy refusal is attributed to an authenticated worker in the caller scope.
+  // Use only the deny entry point and wait for its transaction to commit.
+  async recordBrainReadDenial(context: TenantContext, callerScope: Scope,
+    call: { brain: string; brainScope: Scope; correlationId: string },
+    code: 'invalid_principal_binding' | 'cross_scope_resource', signal: AbortSignal): Promise<void> {
+    try {
+      signal.throwIfAborted();
+      requireContext(context, callerScope, context.scopeEpoch);
+      if (context.channel !== 'worker') deny('invalid_principal_binding');
+      const request = { version: 1 as const, operation: 'evidence.read', purpose: 'reason', correlationId: call.correlationId,
+        resource: { scope: call.brainScope, kind: 'brain' as const, resourceId: call.brain } };
+      const head = await this.head();
+      await this.#writeDenial(context, head, {
+        decisionId: randomBytes(32).toString('hex'), requestDigest: canonicalDigest(policyRequestFields(request)),
+        targetDigest: canonicalDigest(request.resource), correlationId: request.correlationId,
+      }, request.operation, code, null, signal);
+    } catch (cause) {
+      signal.throwIfAborted();
+      throw new Error('policy_receipt_unavailable', { cause });
+    }
+  }
+
+  async #writeDenial(context: TenantContext, head: JournalHead, details: ReturnType<typeof receipt>,
+    operation: PolicyDecision['operation'], code: string, grant: PolicyDecision['grant'], signal?: AbortSignal) {
+    await withConnection(this.pool, client => transaction(client, async sql => {
+      await sql.query('SET LOCAL ROLE v2_app');
+      await this.bind(sql, context, { purpose: 'access-control', action: 'read' }, head);
+      await sql.query('SELECT v2.record_policy_denial($1,$2,$3,$4)', [details, operation, code, grant]);
+    }), signal);
   }
 }

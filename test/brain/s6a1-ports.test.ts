@@ -124,6 +124,7 @@ function executionWorld() {
   };
   const principals = {
     environmentId,
+    recordBrainReadDenial: () => Promise.reject(new Error('unexpected denial receipt')),
     async resolve(credential: WorkerCredential) {
       state.resolves++;
       state.credentials.push(credential);
@@ -134,7 +135,7 @@ function executionWorld() {
     },
   };
   const executions = createBrainExecutions({
-    principals, credentials,
+    principals, credentials, workerContext: workerContext(worker),
     assignments: (goal, participant) => {
       state.assignments.push(participant);
       assert.deepEqual(goal, path);

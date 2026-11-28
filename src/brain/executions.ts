@@ -2,7 +2,7 @@ import { scopeKey } from '../persistence/postgres.ts';
 import { canonicalDigest, sha256 } from '../contracts/digests.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { AGENT_ROLES } from '../contracts/policy.ts';
-import { sameGoal, sameScope, sameSubject } from '../contracts/scope.ts';
+import { DomainDenial, sameGoal, sameScope, sameSubject } from '../contracts/scope.ts';
 import type { GoalPath, Subject } from '../contracts/scope.ts';
 import { goalKey, workflowKey } from '../persistence/commands.ts';
 import type { AuthenticatedIdentity, CredentialVerifier, PrincipalBroker } from '../persistence/policy.ts';
@@ -10,6 +10,7 @@ import type { ConnectionBroker } from '../persistence/postgres.ts';
 import { opaqueWorkflowId } from '../temporal/wire.ts';
 import type { BrainExecutionResolver, ExecutionBinding } from './activity.ts';
 import { refused } from './authority.ts';
+import type { BrainCallRequest } from './call.ts';
 
 // The participant a reasoning invocation runs as: the builder of a role, or the critic of one critique request.
 export type BrainParticipant = Readonly<{ kind: 'builder'; role: string } | { kind: 'critic'; requestDigest: string }>;
@@ -73,14 +74,15 @@ export function reasoningSegmentOrder(broker: Pick<ConnectionBroker, 'run'>, con
 // live `worker` identity binding through PrincipalBroker. Nothing comes from Workflow input, history, prompt or Goal
 // creator, and nothing is cached. The Temporal run, activity and attempt are recorded in the session ID, not compared.
 export function createBrainExecutions(config: {
-  principals: Pick<PrincipalBroker<WorkerCredential>, 'resolve' | 'environmentId'>;
+  principals: Pick<PrincipalBroker<WorkerCredential>, 'resolve' | 'environmentId' | 'recordBrainReadDenial'>;
+  workerContext: TenantContext;
   credentials: WorkerCredentialIssuer; assignments: BrainAssignments; order: BrainExecutionOrder;
 }): BrainExecutionResolver {
-  const { principals, assignments, order } = config;
+  const { principals, workerContext, assignments, order } = config;
   const mint = minters.get(config.credentials);
   if (!mint) throw new Error('worker_credential_issuer_invalid');
   return Object.freeze({
-    async resolve(binding: ExecutionBinding, signal: AbortSignal) {
+    async resolve(binding: ExecutionBinding, signal: AbortSignal, mintRequest?: BrainCallRequest) {
       signal.throwIfAborted();
       const { path, temporal } = binding;
       const participant = participantOf(binding);
@@ -97,7 +99,15 @@ export function createBrainExecutions(config: {
         }
         const credential = mint({ channel: 'worker', externalId: workerExternalId(principals.environmentId, subject.principalId),
           sessionId: canonicalDigest(temporal) });
-        const context = await principals.resolve(credential, path.scope);
+        let context: TenantContext;
+        try {
+          context = await principals.resolve(credential, path.scope);
+        } catch (error) {
+          if (mintRequest && error instanceof DomainDenial && error.message === 'invalid_principal_binding') {
+            await principals.recordBrainReadDenial(workerContext, path.scope, mintRequest, 'invalid_principal_binding', signal);
+          }
+          throw error;
+        }
         signal.throwIfAborted();
         if (context.channel !== 'worker' || !agentRoles.has(context.principal.role) || !sameSubject(context.principal.subject, subject)
             || !sameScope(context.principal.scope, path.scope)) return;
@@ -106,7 +116,8 @@ export function createBrainExecutions(config: {
           ? { context, execution, proof: Object.freeze({
             ...temporal, environmentId: principals.environmentId, callerScopeId: scopeKey(path.scope),
             goalId: path.goalId, participantId: binding.participantId, deliveryAttemptId: binding.deliveryAttemptId,
-          }) } : undefined;
+          }), recordScopeDenial: (request: BrainCallRequest, signal: AbortSignal) =>
+            principals.recordBrainReadDenial(context, path.scope, request, 'cross_scope_resource', signal) } : undefined;
       } catch (error) {
         signal.throwIfAborted();
         if (refused(error)) return;

@@ -1,4 +1,5 @@
 import type { PgContainer } from './pg-fixture.ts';
+import { planSourceCases } from './plan-source.ts';
 import { LegacyContextCollectorFixture as ContextCollector, LegacyCommandsFixture as Commands, LegacyOwnerReviewFixture as OwnerReview, LegacyBrainQueriesFixture as BrainQueries, LegacyReasoningStoreFixture as ReasoningStore } from '../fixtures/legacy-ingress.ts';
 import { BrainQueries as PolicyBrainQueries } from '../../src/persistence/brain.ts';
 import { Commands as PolicyCommands } from '../../src/persistence/commands.ts';
@@ -18,13 +19,15 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { requireReplanReconciliation } from '../../src/persistence/replan.ts';
-import { ArtifactEvidenceReader } from '../../src/context/artifacts.ts';
+import { ArtifactEvidenceReader, registerGoalArtifact } from '../../src/context/artifacts.ts';
+import type { GoalArtifactAccess } from '../../src/context/artifacts.ts';
 import { provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
-import type { DenialReceipt, EvidenceBinding } from '../../src/context/collection.ts';
+import type { DenialReceipt, EvidenceBinding, ScopedEvidence } from '../../src/context/collection.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { TenantContext, VerifiedSession } from '../../src/contracts/identity.ts';
-import type { Brain, Document, Grant, MemoryRecord, Source } from '../../src/contracts/expansion.ts';
+import type { Brain, Document, Grant, GrantRef, MemoryRecord, Source } from '../../src/contracts/expansion.ts';
+import { EvidenceRefSchema } from '../../src/contracts/scope.ts';
 import type { GoalPath, Scope } from '../../src/contracts/scope.ts';
 import { ApprovalSchema, DeliveryAttemptSchema } from '../../src/contracts/domain.ts';
 import type { Approval, DeliveryAttempt, Event, Finding, Goal, PlanVersion, ReplanDecision } from '../../src/contracts/domain.ts';
@@ -41,6 +44,8 @@ import type { Command, CommandAuthority } from '../../src/persistence/commands.t
 import { ReviewTicket } from '../../src/planning/owner-review.ts';
 import { judgeInstruction, judgeTransportDigest, openRouterJudge } from '../../tools/benchmark-judge.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
+import { openRouterTurn } from '../../src/reasoning/api-turn.ts';
+import type { BrainPorts } from '../../src/reasoning/root.ts';
 import { dimensions, rubric } from '../../src/planning/benchmark-corpus.ts';
 import type { BlindPair } from '../../src/planning/benchmark.ts';
 import { gogoGoal, telegramReview } from '../../src/planning/review-ingress.ts';
@@ -73,7 +78,7 @@ import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { reduce } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import { gogo, organization, personal, productB, planAuthority, planningMetadata, model, tool, isolation, args,
-  effectAuthority } from '../contracts/fixtures.ts';
+  effectAuthority, grant, worker } from '../contracts/fixtures.ts';
 import { testOutboxClaims } from './e02-claims.test.ts';
 import type { DispatchWorkerInput } from './fixtures/dispatch-worker.ts';
 import { assertPolicyDenial, resolveFixtureIdentity, seedFixtureIdentity, fixtureBroker, fixtureEffectsPolicy, storeEffectGrant, bootstrap, fixtureDeployment, fixturePolicyDigest, seedDeployment, startPostgres, PG_PREPARED_CAPACITY, PGVECTOR_IMAGE, fixtureDispatchCheck, provision, storeGrant } from './pg-fixture.ts';
@@ -398,6 +403,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     finally { await close(verifier); }
   };
   await restoreMain('test', head => Promise.resolve(assert.equal(head.sequence, 0)));
+  await planSourceCases(t, admin, app, journal);
 
   async function issueFixtureContext(context: TenantContext, db = admin, authority = journal) {
     await provision(db, sql => seedFixtureIdentity(sql, context));
@@ -5247,6 +5253,144 @@ void test('PostgreSQL + pgvector persistence and restore', {
   // against the original with enough connections for nested evidence readout.
   await Promise.all([...active.keys()].map(close));
   await g2DatabaseCases(t, pool(), fixtureBroker(pool('test', 'app', 4), journal), journal);
+
+  await t.test('G2 #8 Goal-bound planner evidence through production reasoning', async suite => {
+    const database = pool();
+    suite.after(() => close(database));
+    const application = pool('test', 'app', 4);
+    suite.after(() => close(application));
+    const broker = fixtureBroker(application, journal);
+    const bindings = await seedReasoningScope(database, gogo, journal);
+    const gate = new PolicyGate(new PrincipalBroker(application, journal, fixtureDeployment,
+      () => Promise.reject(new Error('fixture context already verified'))));
+    const refs = new Map<string, GrantRef>();
+    const brainPorts: BrainPorts = {
+      snapshots: { resolve: () => Promise.resolve([]), derived: () => false },
+      executions: { resolve: () => assert.fail('no Brain-derived evidence in this turn') },
+      policy: () => assert.fail('no Brain provider authorization expected'),
+      credentials: () => assert.fail('no Brain credential expected'),
+      routes: () => assert.fail('no Brain provider route expected'),
+    };
+    const fixture = async (it: TestContext, goalId: string, options: { text?: string; evidence?: ScopedEvidence[] } = {}) => {
+      const receipts: DenialReceipt[] = [];
+      const artifactAccess: GoalArtifactAccess = { purposes: { read: 'reason', export: 'verify' },
+        receipt: receipt => receipts.push(receipt), consent: () => Promise.resolve(true),
+        policy: { gate, grant: (context, request) => Promise.resolve(context === bindings.workerContext
+          ? refs.get(canonicalDigest([request.operation, request.resource])) : undefined) } };
+      const f = await reasoningFixture(database, broker, bindings, goalId, {
+        investigator: true, production: { ...options, artifactAccess },
+      });
+      await provision(database, async sql => {
+        for (const action of ['read', 'export'] as const) {
+          const grantId = `${goalId}-artifact-${action}`;
+          const resource = { scope: f.scope, kind: 'brain' as const, resourceId: f.input.brain };
+          const entry = { ...grant(worker, { version: 1, capabilityId: grantId, action,
+            purpose: artifactAccess.purposes[action], exportAllowed: action === 'export', resource }, grantId, f.scope),
+          kind: 'direct' as const, expiresAt: '2999-01-01T00:00:00Z' };
+          await storeGrant(sql, entry, f.ownerContext);
+          refs.set(canonicalDigest([`evidence.${action}`, resource]), {
+            grantId, revision: entry.revision, revokeEpoch: entry.revokeEpoch,
+          });
+        }
+      });
+      it.after(f.retireClaim);
+      const turn = await f.begin();
+      return { ...f, receipts, turn };
+    };
+    const unexpected = () => assert.fail('model must not be called');
+    const run = async (it: TestContext, f: Awaited<ReturnType<typeof fixture>>, apiTurn: ReturnType<typeof openRouterTurn>) => {
+      const { home, root, slots } = await launcherEnvironment(it);
+      const { launcher, launched } = launcherFixture(home, unexpected);
+      const result = await f.run(await f.productionRuntime(launcher, slots, root, brainPorts, apiTurn));
+      assert.deepEqual(launched, []);
+      return result;
+    };
+
+    await suite.test('registered UTF-8 bytes, provenance manifest and verified_fact byte range', async it => {
+      const quote = 'Đội ngũ đã xác minh bằng chứng.';
+      const prefix = 'Kết quả kiểm tra. ';
+      const source = prefix + quote;
+      const f = await fixture(it, 'g2-8-positive', { text: source });
+      await openWindow(database, f.scope, f.window, 'g3');
+      it.after(() => closeWindow(database, f.scope, f.window));
+      const observed = await f.collector.use(f.workerContext, f.path, [f.input], 'assembly',
+        AbortSignal.timeout(4_000), provenanceManifest);
+      let modelCalls = 0;
+      const apiTurn = openRouterTurn('fixture-key', (_url, init) => {
+        modelCalls++;
+        const body = init?.body;
+        assert.ok(typeof body === 'string');
+        const request = JSON.parse(body) as { messages: { content: string }[] };
+        const prompt = JSON.parse(request.messages[0]!.content) as { evidence: { ref: unknown; text: string }[] };
+        assert.equal(prompt.evidence.length, 1);
+        assert.deepEqual(prompt.evidence[0]!.ref, f.input.ref);
+        assert.deepEqual(Buffer.from(prompt.evidence[0]!.text), Buffer.from(source));
+        return Promise.resolve(Response.json({
+          id: 'g2-8-model-reply', model: ROUTES.investigator.model, usage: { cost: 0.00042 },
+          choices: [{ message: { content: JSON.stringify({ kind: 'proposal', summary: 'Đã kiểm tra bằng chứng.',
+            citations: [f.input.ref], claims: [{ kind: 'verified_fact', statement: quote, citation: f.input.ref, quote }] }) } }],
+        }));
+      });
+      assert.equal(await run(it, f, apiTurn), 'complete');
+      assert.equal(modelCalls, 1);
+      assert.deepEqual(f.receipts, []);
+      await f.provisionArtifact();
+      const bytes = Buffer.from('Different artifact bytes.');
+      await assert.rejects(f.provisionArtifact({ bytes,
+        evidence: { ...f.input, ref: { ...f.input.ref, digest: sha256(bytes) } } }), /invalid_evidence_metadata/);
+      await assert.rejects(f.provisionArtifact({ origin: { ...f.origin, locator: 'different-proof.txt' } }), /invalid_evidence_metadata/);
+      await assert.rejects(f.provisionArtifact({ documents: [] }), /invalid_evidence_metadata/);
+      await f.provisionArtifact();
+      const ref = await withConnection(database, async sql => EvidenceRefSchema.parse((await sql.query(
+        `SELECT workflow_control->'checkpoint' AS ref FROM v2.outbox
+          WHERE (scope_id,goal_id)=($1,$2) AND workflow_control->>'kind'='reasoned'`, f.keys)).rows[0]?.ref));
+      const checkpoint = await f.store.readCheckpoint(f.path, ref, AbortSignal.timeout(4_000));
+      assert.deepEqual(checkpoint.manifest, observed);
+      assert.equal(checkpoint.outcome.kind, 'handoff');
+      if (checkpoint.outcome.kind !== 'handoff' || checkpoint.outcome.reply.kind !== 'proposal') assert.fail('expected planner proposal');
+      const { citations, claims } = checkpoint.outcome.reply;
+      assert.deepEqual(citations, [f.input.ref]);
+      const start = Buffer.byteLength(prefix);
+      const end = start + Buffer.byteLength(quote);
+      assert.deepEqual(claims, [{ kind: 'verified_fact', statement: quote, citation: f.input.ref, start, end }]);
+      assert.equal(Buffer.from(source).subarray(start, end).toString('utf8'), quote);
+    });
+
+    for (const reason of ['another Goal in the same scope', 'wrong digest'] as const) {
+      await suite.test(`mixed batch denies all evidence at selection for ${reason}`, async it => {
+        const foreign = await fixture(it, `g2-8-other-${reason === 'wrong digest' ? 'digest' : 'goal'}`);
+        const item = reason === 'wrong digest'
+          ? { ...foreign.input, ref: { ...foreign.input.ref, digest: sha256('Different artifact bytes.') } }
+          : foreign.input;
+        const f = await fixture(it, `g2-8-mixed-${reason === 'wrong digest' ? 'digest' : 'goal'}`, { evidence: [item] });
+        if (reason === 'wrong digest') await foreign.registerArtifact(f.path);
+        let promptBuilds = 0;
+        const stringify = JSON.stringify;
+        it.mock.method(JSON, 'stringify', (...options: Parameters<typeof stringify>) => {
+          const value: unknown = options[0];
+          if (value && typeof value === 'object' && 'ownerTask' in value && 'evidence' in value && 'instruction' in value) promptBuilds++;
+          return stringify(...options);
+        });
+        let modelCalls = 0;
+        assert.equal(await run(it, f, openRouterTurn('fixture-key', () => { modelCalls++; return unexpected(); })), 'complete');
+        assert.deepEqual([promptBuilds, modelCalls], [0, 0]);
+        assert.deepEqual(f.receipts, [{ stage: 'selection', code: 'missing_evidence', attempts: 1, disposition: 'abstain',
+          requestDigest: canonicalDigest({ path: f.path, refs: [f.input, item], subject: f.workerContext.principal.subject }) }]);
+      });
+    }
+
+    await suite.test('v2_app cannot register evidence and the protected production read stays denied', async it => {
+      const foreign = await fixture(it, 'g2-8-writer-source');
+      const f = await fixture(it, 'g2-8-writer-target', { evidence: [foreign.input] });
+      await assert.rejects(broker.run(f.workerContext, { purpose: 'reason', action: 'read' },
+        sql => registerGoalArtifact(sql, f.path, foreign.input, foreign.origin)), {
+        code: '42501', message: /permission denied for table goal_evidence_bindings/,
+      });
+      assert.equal(await run(it, f, openRouterTurn('fixture-key', unexpected)), 'complete');
+      assert.deepEqual(f.receipts, [{ stage: 'selection', code: 'missing_evidence', attempts: 1, disposition: 'abstain',
+        requestDigest: canonicalDigest({ path: f.path, refs: [f.input, foreign.input], subject: f.workerContext.principal.subject }) }]);
+    });
+  });
 
   await t.test('V2-010 G3 reserves calls and OpenRouter ceilings together before dispatch', async t => {
     const database = pool();

@@ -152,6 +152,10 @@ function phaseStats(trials: Trial[]) {
   const gaps = valid.map(trial => ns(trial.t_push_entry, 't_push_entry') - ns(trial.t_pass, 't_pass'))
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const late = valid.filter(trial => ns(trial.t_push_entry, 't_push_entry') >= ns(trial.deadline, 'deadline'));
+  const straddling = valid.filter(trial => {
+    const deadline = ns(trial.deadline, 'deadline');
+    return ns(trial.t_push_entry, 't_push_entry') < deadline && deadline <= ns(trial.t_exit, 't_exit');
+  });
   return {
     counts: {
       trials: trials.length, valid: valid.length,
@@ -164,9 +168,19 @@ function phaseStats(trials: Trial[]) {
       p99: String(quantile(gaps, 0.99)), max: String(gaps[gaps.length - 1]),
     } : null,
     push_entry_at_or_after_deadline: late.length,
+    push_interval_straddles_deadline: straddling.length,
     late_examples: late.slice(0, 5).map(trial => ({ index: trial.index, deadline: trial.deadline, t_pass: trial.t_pass,
       t_push_entry: trial.t_push_entry, t_exit: trial.t_exit })),
   };
+}
+
+function atBoundThreshold(record: unknown): boolean {
+  if (kindOf(record) !== 'f05-threshold-vector') return false;
+  const vector = record as { k_ns: unknown; deadline_ns: unknown; bound_ns: unknown };
+  const k = ns(vector.k_ns, 'k_ns');
+  const deadline = ns(vector.deadline_ns, 'deadline_ns');
+  const bound = ns(vector.bound_ns, 'bound_ns');
+  return bound >= 0n && bound <= deadline && k === deadline - bound;
 }
 
 const common = (context: RunContext, manifest: Manifest) => ({
@@ -203,6 +217,12 @@ export function evaluate(prepare: string, window: string | null, manifest: Manif
   const calibration = phaseStats(byPhase('calibrate'));
   const sweepStats = phaseStats(byPhase('sweep'));
   if (sweepStats.counts.valid === 0) throw new EvidenceError('no valid sweep sample');
+  // This natural verifier has no certificate for B. An optional arithmetic vector only diagnoses strict equality.
+  const f05Diagnostics = ['missing-applicable-bound'];
+  if (records.some(atBoundThreshold)) f05Diagnostics.push('verdict-at-bound-threshold');
+  if (calibration.push_interval_straddles_deadline || sweepStats.push_interval_straddles_deadline) {
+    f05Diagnostics.push('first-accept-before-deadline-unproved');
+  }
   const candidateReasons = [
     ...(approvalError(manifest, true) !== null ? ['manifest not approved'] : []),
     ...(manifest.kernel.buildId === null ? ['missing build_id pin'] : []),
@@ -215,6 +235,7 @@ export function evaluate(prepare: string, window: string | null, manifest: Manif
     ...common(context, manifest),
     run_class: candidateReasons.length === 0 ? 'evidence' as const : 'candidate' as const,
     candidate_reasons: candidateReasons,
+    f05_diagnostics: f05Diagnostics,
     tuple: { release: tuple!.release, build_id: tuple!.build_id, system_map_sha256: tuple!.system_map_sha256,
       config_sha256: tuple!.config_sha256, btf_sha256: tuple!.btf_sha256, archives: tuple!.archives.length },
     calibration, sweep: sweepStats,

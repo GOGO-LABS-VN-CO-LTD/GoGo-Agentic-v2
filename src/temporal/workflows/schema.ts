@@ -1,8 +1,9 @@
 import { z } from 'zod';
+import { ApplicationFailure, patched } from '@temporalio/workflow';
 import { GoalStateSchema } from '../../contracts/domain.ts';
-import { digest, revision } from '../../contracts/scope.ts';
+import { digest, id, revision } from '../../contracts/scope.ts';
 import { blockReasons } from './protocol.ts';
-import type { GoalRef, Incident, Operation, Recovery, Snapshot } from './protocol.ts';
+import type { ControlActivities, GoalRef, Incident, Operation, ReasoningActivities, Recovery, RecoveryActivities, Snapshot } from './protocol.ts';
 
 export const cursorSchema = z.strictObject({ sequence: revision, token: digest.nullable() }).refine(
   cursor => (cursor.sequence === 0) === (cursor.token === null), 'invalid_cursor');
@@ -119,3 +120,68 @@ export const goalStartSchema = z.object({
 }).refine(({ goal, reasoningQueue, continuation }) =>
   !continuation || (continuation.goal === goal && continuation.reasoningQueue === reasoningQueue),
 'invalid_goal_continuation_binding');
+
+type Activities = ControlActivities & ReasoningActivities & RecoveryActivities;
+type Reply<K extends keyof Activities> = Awaited<ReturnType<Activities[K]>>;
+const blockedReply = z.enum(['ok', 'blocked']);
+const fencedReply = z.strictObject({ kind: z.literal('fenced') });
+const voidReply = z.undefined();
+const orderedProgress = z.strictObject({ kind: z.enum(['applied', 'advanced']), sequence: revision });
+const dispositionRequired = z.strictObject({ kind: z.literal('disposition_required') });
+const integrityFailure = z.strictObject({ kind: z.literal('integrity_failure') });
+const replySchemas: { [K in keyof Activities]: z.ZodType<Reply<K>> } = {
+  poll: z.union([pendingSchema, z.strictObject({ kind: z.literal('idle') }), fencedReply]),
+  commit: z.union([z.strictObject({ kind: z.literal('ok'), cursor: cursorSchema }), fencedReply]),
+  admit: blockedReply,
+  timer: blockedReply,
+  stall: voidReply,
+  pauseForReconciliation: blockedReply,
+  readReasoningClaim: z.enum(['running', 'finished', 'unclaimed']),
+  block: z.enum(['recorded', 'fenced']),
+  resumeBlocked: revision.nullable(),
+  restoreCancellation: voidReply,
+  cancelWaiter: voidReply,
+  reason: z.enum(['complete', 'superseded', 'queued']),
+  recoveryAdmit: z.union([
+    orderedProgress,
+    z.strictObject({ kind: z.literal('awaiting_authorization') }),
+    dispositionRequired.extend({
+      reason: z.enum(['GOAL_ADMISSION_RECONCILIATION_REQUIRED', 'GOAL_PLAN_REVIEW_REQUIRED', 'GOAL_AUTHORITY_REVOKED']).exactOptional(),
+    }),
+    integrityFailure,
+  ]),
+  recoveryTimer: z.union([
+    orderedProgress, z.strictObject({ kind: z.literal('not_due'), eligibleAt: revision }), dispositionRequired, integrityFailure,
+  ]),
+  inspectTurn: z.union([
+    z.strictObject({ kind: z.literal('unclaimed') }),
+    z.strictObject({ kind: z.literal('completed'), sequence: revision }),
+    z.strictObject({ kind: z.literal('readback'), retained: readbackSchema.exactOptional() }),
+  ]),
+  holdRecovery: z.enum(['held', 'stale', 'conflict']),
+  recordRecovery: z.union([
+    z.strictObject({ kind: z.literal('recorded'), eventId: id, sequence: revision }),
+    z.strictObject({ kind: z.literal('conflict') }),
+  ]),
+  lookupRecovery: z.union([revision.nullable(), z.literal('conflict')]),
+  cleanupRecovery: voidReply,
+  runRecoveryTurn: z.enum(['complete', 'superseded', 'queued', 'deferred']),
+};
+
+function checkedReply<T>(schema: z.ZodType<T>, reply: Promise<T>): Promise<T> {
+  // Preserve the original promise on unmarked replay to keep concurrent activity ordering.
+  if (!patched('v2-goal-activity-reply-validation')) return reply;
+  return reply.then(value => {
+    const parsed = schema.safeParse(value);
+    if (!parsed.success) throw ApplicationFailure.nonRetryable('Invalid Goal activity reply', 'GOAL_SCHEMA_MISMATCH');
+    return parsed.data;
+  });
+}
+
+export function validateActivityReply<K extends Exclude<keyof Activities, 'commit'>>(activity: K, reply: Promise<Reply<K>>): Promise<Reply<K>> {
+  return checkedReply(replySchemas[activity], reply);
+}
+
+export function validateCommitReply(reply: Promise<Reply<'commit'>>, pendingSequence: number): Promise<Reply<'commit'>> {
+  return checkedReply(replySchemas.commit.refine(result => result.kind === 'fenced' || result.cursor.sequence === pendingSequence), reply);
+}

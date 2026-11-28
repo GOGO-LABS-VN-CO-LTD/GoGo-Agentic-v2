@@ -23,6 +23,7 @@ const ok = (output = ''): Result => ({ code: 0, output, interrupted: false, stde
 type Faults = {
   create?: 'interrupted' | 'reject'; signal?: number; signalExits?: boolean; rmLost?: boolean; rmAckLost?: boolean;
   heartbeat?: () => number; onInspect?: () => void;
+  malformedInspect?: boolean; malformedInventory?: boolean;
   ignoreTerm?: boolean; daemonId?: string; onInfo?: () => void; supervisorState?: string; release?: number; onRelease?: () => void; signalLostAndRemoved?: boolean;
 };
 function daemon(faults: Faults = {}) {
@@ -59,7 +60,8 @@ function daemon(faults: Faults = {}) {
       if (!c) return Promise.resolve({ code: 1, output: '[]', interrupted: false,
         stderr: `Error: No such container: ${argv.at(-1)}` });
       return Promise.resolve(ok(JSON.stringify([{ Id: c.id, Image: image, Name: '/x', Config: { Labels: c.labels },
-        State: { Pid: c.running ? 710 : 0, Running: c.running, ExitCode: c.exitCode, StartedAt: c.startedAt } }])));
+        State: { Pid: faults.malformedInspect ? String(c.running ? 710 : 0) : c.running ? 710 : 0,
+          Running: c.running, ExitCode: c.exitCode, StartedAt: c.startedAt } }])));
     }
     if (!c) return Promise.resolve({ code: 1, output: '', interrupted: false, stderr: 'missing' });
     if (command === 'start') {
@@ -87,7 +89,9 @@ function daemon(faults: Faults = {}) {
       if ((code === 0 || faults.signalExits) && !faults.ignoreTerm) stop(c, 0);
       return Promise.resolve({ code, output: '', interrupted: false });
     }
-    if (command === 'exec' && argv.includes('inventory')) return Promise.resolve(ok('[{"pid":1,"ppid":0,"pgid":1,"start":"1"}]'));
+    if (command === 'exec' && argv.includes('inventory')) {
+      return Promise.resolve(ok(JSON.stringify([{ pid: 1, ppid: faults.malformedInventory ? '0' : 0, pgid: 1, start: '1' }])));
+    }
     if (command === 'kill') {
       stop(c, 137);
       return Promise.resolve(ok());
@@ -170,6 +174,34 @@ void test('G5 unit: a start-time mismatch is never signalled or killed and keeps
   assert.ok(!h.fake.calls.some(call => call[0] === 'kill' || (call[0] === 'container' && call[1] === 'rm')));
   assert.equal(h.slots.read('codex')?.state, 'quarantined');
   assert.equal(h.inventory.list()[0]?.phase, 'quarantined');
+});
+
+void test('GAP 191: malformed daemon inspect keeps container state unknown and quarantines the slot', async t => {
+  const faults: Faults = {};
+  const h = harness(t, faults);
+  const outcome = await h.lifecycle.start(fixtureAdmission(executionRequest()), spec);
+  assert.equal(outcome.kind, 'running');
+  faults.malformedInspect = true;
+  h.fake.calls.length = 0;
+  const result = await h.lifecycle.stop(outcome.process);
+  assert.equal(result.outcome, 'stop_unconfirmed');
+  assert.equal(result.reason, 'daemon_unavailable');
+  assert.deepEqual(result.inventory, { containerId: outcome.process.identity.containerId, containerState: 'unknown', processes: [] });
+  assert.ok(h.fake.calls.some(args => args[0] === 'container' && args[1] === 'inspect'));
+  assert.ok(!h.fake.calls.some(args => ['exec', 'kill'].includes(args[0]!) || args[1] === 'rm'));
+  assert.equal(h.slots.read('codex')?.state, 'quarantined');
+});
+
+void test('GAP 193: malformed supervisor inventory contributes no process identity to quarantine', async t => {
+  const h = harness(t, { signal: 3, malformedInventory: true });
+  const outcome = await h.lifecycle.start(fixtureAdmission(executionRequest()), spec);
+  assert.equal(outcome.kind, 'running');
+  const result = await h.lifecycle.stop(outcome.process);
+  assert.equal(result.outcome, 'stop_unconfirmed');
+  assert.equal(result.inventory.containerState, 'running');
+  assert.ok(h.fake.calls.some(args => args[0] === 'exec' && args.includes('inventory')));
+  assert.deepEqual(result.inventory.processes, []);
+  assert.equal(h.slots.read('codex')?.state, 'quarantined');
 });
 
 void test('G5 unit: an unclear signal result (usage error or lost exec) quarantines instead of escalating', async t => {

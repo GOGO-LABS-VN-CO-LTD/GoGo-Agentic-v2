@@ -1,4 +1,7 @@
+import assert from 'node:assert/strict';
+import { historyFromJSON } from '@temporalio/common/proto-utils';
 import { test } from 'node:test';
+import { readFile } from 'node:fs/promises';
 import { defaultPayloadConverter } from '@temporalio/common';
 import { WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
@@ -49,4 +52,48 @@ void test('offline Temporal replay accepts a legacy continue-as-new snapshot', a
     return { eventId: String(index + 1), eventTime: '2026-11-20T00:00:00Z', eventType: 'EVENT_TYPE_' + eventType, ...attributes };
   });
   await Worker.runReplayHistory({ workflowsPath }, { events }, taskQueue.name);
+});
+
+void test('offline Temporal replay preserves pre-validation Goal commands', async t => {
+  const [{ Worker, bundleWorkflowCode, DefaultLogger }, { workflowsPath }] = await Promise.all([
+    import('@temporalio/worker'), import('../../src/temporal/worker.ts'),
+  ]);
+  const workflowBundle = await bundleWorkflowCode({ workflowsPath, logger: new DefaultLogger('ERROR') });
+  // Old worker 1cebf91, CI run 46040710823, job 140647673233.
+  for (const name of ['legacy-restore-retry', 'legacy-commit-reply', 'recovery-commit-reply']) {
+    await t.test(name, async () => {
+      const history = historyFromJSON(JSON.parse(await readFile(new URL(`./fixtures/${name}.json`, import.meta.url), 'utf8')));
+      const { events } = history;
+      assert.ok(events);
+      const markers = events.flatMap(({ markerRecordedEventAttributes: marker }) => marker?.markerName === 'core_patch'
+        ? [defaultPayloadConverter.fromPayload<{ id: string }>(marker.details!['patch-data']!.payloads![0]!).id] : []);
+      const expectedMarkers = ['v2-goal-history-limits', 'v2-reasoning-trigger', 'v2-workflow-retry-budget'];
+      if (name === 'legacy-restore-retry') {
+        expectedMarkers.push('v2-restore-cancellation-via-activity');
+        const sequence = events.flatMap(event => {
+          if (event.activityTaskScheduledEventAttributes) return [event.activityTaskScheduledEventAttributes.activityType!.name];
+          if (event.activityTaskFailedEventAttributes) return ['failed'];
+          const signal = event.workflowExecutionSignaledEventAttributes;
+          if (!signal) return [];
+          assert.equal(signal.input?.payloads?.length ?? 0, 0);
+          return [signal.signalName];
+        });
+        assert.deepEqual(sequence, ['restoreCancellation', 'failed', 'goalRetryFence', 'restoreCancellation']);
+        assert.equal(events.at(-1)?.activityTaskScheduledEventAttributes?.activityType?.name, 'restoreCancellation');
+      } else {
+        if (name === 'recovery-commit-reply') expectedMarkers.push('v2-goal-recovery-driver');
+        const schedules = events.flatMap(event => event.activityTaskScheduledEventAttributes ?? []);
+        assert.deepEqual(schedules.map(activity => activity.activityType?.name), ['commit']);
+        const step = defaultPayloadConverter.fromPayload<{ before: { sequence: number }, pending: { sequence: number } }>(
+          schedules[0]!.input!.payloads![0]!);
+        assert.equal(step.before.sequence, 4);
+        assert.equal(step.pending.sequence, 5);
+        const reply = events.find(event => event.activityTaskCompletedEventAttributes)?.activityTaskCompletedEventAttributes;
+        assert.deepEqual(defaultPayloadConverter.fromPayload(reply!.result!.payloads![0]!), { kind: 'ok', cursor: step.before, legacy: true });
+        assert.ok(events.at(-1)?.workflowExecutionCompletedEventAttributes);
+      }
+      assert.deepEqual(markers, expectedMarkers);
+      await Worker.runReplayHistory({ workflowBundle }, history, name);
+    });
+  }
 });

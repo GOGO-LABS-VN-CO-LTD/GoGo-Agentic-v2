@@ -4,7 +4,7 @@ import {
 } from '@temporalio/workflow';
 import { POLL_MS, REASONING_RECONCILIATION_REQUIRED, RECOVERY_POLL_MS, reduce, RETRY_FENCE_SIGNAL, shouldRollover, STATE_QUERY, terminal, WAKE_SIGNAL } from './protocol.ts';
 import type { Anchor, BlockReason, ControlActivities, ReasoningActivities, ReasoningAnchor, Snapshot, WorkflowBlock } from './protocol.ts';
-import { goalStartSchema } from './schema.ts';
+import { goalStartSchema, validateActivityReply, validateCommitReply } from './schema.ts';
 import { recoveryDriver } from './recovery.ts';
 import { retryTransition, TransitionBlocked } from './retry.ts';
 import { activityDefaults } from './timing.ts';
@@ -49,7 +49,8 @@ export async function runGoal(input: unknown, testTiming?: WorkflowTestTiming): 
     if (Number.isSafeInteger(sequence) && sequence > state.wake) state.wake = sequence;
   });
   setHandler(goalRetryFence, blockId => {
-    if (state.blocked?.id === blockId) {
+    // Unmarked histories could match an omitted ID before a block existed.
+    if (state.blocked?.id === blockId && (state.blocked || !patched('v2-goal-retry-fence-block-id'))) {
       repairWake++;
       delete state.blockRetryAt;
     }
@@ -87,7 +88,7 @@ export async function runGoal(input: unknown, testTiming?: WorkflowTestTiming): 
       const probe = state.blockRetryAt !== undefined;
       const observedRepair = repairWake;
       try {
-        if (await retryTransition('fence', () => control.block(ref, block), undefined, probe ? 1 : undefined) === 'fenced') {
+        if (await retryTransition('fence', () => validateActivityReply('block', control.block(ref, block)), undefined, probe ? 1 : undefined) === 'fenced') {
           return 'fenced';
         }
         state.blockRecorded = true;
@@ -115,7 +116,7 @@ export async function runGoal(input: unknown, testTiming?: WorkflowTestTiming): 
   const cleanupWaiter = async () => {
     const trigger = state.reasoningTrigger;
     if (trigger && patched('v2-reasoning-waiter-cleanup')) {
-      await retryTransition('cancelWaiter', () => actions.cancelWaiter({ ...anchor(), trigger }));
+      await retryTransition('cancelWaiter', () => validateActivityReply('cancelWaiter', actions.cancelWaiter({ ...anchor(), trigger })));
     }
   };
   const cleanupBlockedWaiter = async () => {
@@ -138,7 +139,7 @@ export async function runGoal(input: unknown, testTiming?: WorkflowTestTiming): 
       while (!root.consideredCancelled) {
         const observedRepair = repairWake;
         try {
-          await retryTransition('restoreCancellation', () => control.restoreCancellation());
+          await retryTransition('restoreCancellation', () => validateActivityReply('restoreCancellation', control.restoreCancellation()));
           return;
         } catch (error) {
           if (!(error instanceof TransitionBlocked)) throw error;
@@ -172,7 +173,7 @@ export async function runGoal(input: unknown, testTiming?: WorkflowTestTiming): 
         const woken = () => state.wake !== observedWake || repairWake !== observedRepair;
         let sequence: number | null;
         try {
-          sequence = await retryTransition('resumeBlocked', () => control.resumeBlocked(ref, block.id));
+          sequence = await retryTransition('resumeBlocked', () => validateActivityReply('resumeBlocked', control.resumeBlocked(ref, block.id)));
         } catch (error) {
           if (!(error instanceof TransitionBlocked)) throw error;
           log.error('Goal resume check failed', { blockId: block.id, reason: error.reason });
@@ -193,7 +194,7 @@ export async function runGoal(input: unknown, testTiming?: WorkflowTestTiming): 
       }
       const observedWake = state.wake;
       if (!state.pending) {
-        const result = await retryTransition('poll', () => control.poll(anchor()));
+        const result = await retryTransition('poll', () => validateActivityReply('poll', control.poll(anchor())));
         if (result.kind === 'fenced') {
           state.fence = true;
           stopWork();
@@ -208,8 +209,8 @@ export async function runGoal(input: unknown, testTiming?: WorkflowTestTiming): 
       if (pending) {
         const kind = pending.control.kind;
         const next = reduce(state, pending.control);
-        const result = await retryTransition('commit', () => control.commit({ ref, before: state.cursor, pending,
-          phase: next.phase, wait: next.wait, admission: next.admission }));
+        const result = await retryTransition('commit', () => validateCommitReply(
+          control.commit({ ref, before: state.cursor, pending, phase: next.phase, wait: next.wait, admission: next.admission }), pending.sequence));
         if (result.kind === 'fenced') {
           state.fence = true;
           stopWork();
@@ -237,7 +238,7 @@ export async function runGoal(input: unknown, testTiming?: WorkflowTestTiming): 
       if (work?.done && work.failure) {
         const { failure, input } = work;
         if (failure.reason !== 'GOAL_RETRY_BUDGET_EXHAUSTED' || !patched('v2-goal-read-exhausted-claim')) throw failure;
-        const claim = await retryTransition('readReasoningClaim', () => control.readReasoningClaim(input));
+        const claim = await retryTransition('readReasoningClaim', () => validateActivityReply('readReasoningClaim', control.readReasoningClaim(input)));
         if (claim === 'unclaimed') {
           delete state.reasoningRetry;
           throw failure;
@@ -248,20 +249,20 @@ export async function runGoal(input: unknown, testTiming?: WorkflowTestTiming): 
         continue;
       }
       if (state.reconciliationPending) {
-        if (await retryTransition('pauseForReconciliation', () => control.pauseForReconciliation(anchor())) === 'blocked') {
+        if (await retryTransition('pauseForReconciliation', () => validateActivityReply('pauseForReconciliation', control.pauseForReconciliation(anchor()))) === 'blocked') {
           await condition(() => state.wake !== observedWake, POLL_MS);
         }
         continue;
       }
       if (state.admission) {
-        if (await retryTransition('admit', () => control.admit(anchor())) === 'ok') continue;
+        if (await retryTransition('admit', () => validateActivityReply('admit', control.admit(anchor()))) === 'ok') continue;
       }
       if (work?.done) {
         state.stallPending = work.stalled && state.reasoning;
         work = undefined;
       }
       if (state.stallPending) {
-        await retryTransition('stall', () => control.stall(anchor()));
+        await retryTransition('stall', () => validateActivityReply('stall', control.stall(anchor())));
         state.stallPending = false;
         continue;
       }
@@ -273,7 +274,7 @@ export async function runGoal(input: unknown, testTiming?: WorkflowTestTiming): 
         work = current;
         void current.scope.run(() => retryTransition('reason', async () => {
           try {
-            return await actions.reason(trigger ? { ...anchor(), trigger } : anchor());
+            return await validateActivityReply('reason', actions.reason(trigger ? { ...anchor(), trigger } : anchor()));
           } catch (error) {
             if (error instanceof ActivityFailure && error.cause instanceof ApplicationFailure
                 && error.cause.type === REASONING_RECONCILIATION_REQUIRED) return 'reconciliation_required';
@@ -294,7 +295,7 @@ export async function runGoal(input: unknown, testTiming?: WorkflowTestTiming): 
       const remaining = state.phase === 'waiting_input' && state.wait ? state.wait.deadlineMs - Date.now() : POLL_MS;
       if (state.wait && state.phase === 'waiting_input' && remaining <= 0) {
         const wait = state.wait;
-        if (await retryTransition('timer', () => control.timer(anchor(), wait)) === 'ok') continue;
+        if (await retryTransition('timer', () => validateActivityReply('timer', control.timer(anchor(), wait))) === 'ok') continue;
         await condition(() => state.wake !== observedWake, 1000);
         continue;
       }

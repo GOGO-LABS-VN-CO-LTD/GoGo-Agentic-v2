@@ -379,6 +379,44 @@ void test('G5 workspace: publish re-takes the fence and survives a crash during 
   } finally { fixture.remove(); }
 });
 
+for (const record of ['manifest', 'publication marker'] as const) {
+  void test(`GAP 199: restore rejects a malformed ${record} before publishing the target`, async () => {
+    const fixture = workspace('g5-saved-malformed-');
+    try {
+      const source = fixture.tree('source-run', 'goal-1', 1);
+      const target = fixture.tree('target-run', 'goal-2', 2);
+      writeFileSync(join(source.root, 'staged.txt'), 'saved bytes\n');
+      git(source.root, 'add', 'staged.txt');
+      const store = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority, phase => {
+        if (phase === 'prepared') throw new Error('publish_interrupted');
+      });
+      store.capture(source.bound, 'saved', fixture.stop(source.bound, 'attempt-1'));
+      const indexBefore = readFileSync(trustedIndexPath(target.root));
+      const bytesBefore = readFileSync(join(target.root, 'staged.txt'));
+      if (record === 'publication marker') {
+        await assert.rejects(store.restore(source.bound, target.bound, 'saved', allowMutation), /publish_interrupted/);
+      }
+      const files = readdirSync(fixture.artifacts).filter(name => name.endsWith('.json')
+        && name.endsWith('.restore.json') === (record === 'publication marker'));
+      assert.equal(files.length, 1);
+      const filename = join(fixture.artifacts, files[0]!);
+      const original = readFileSync(filename, 'utf8');
+      writeFileSync(filename, JSON.stringify({ ...(JSON.parse(original) as Record<string, unknown>), version: 2 }));
+
+      const restarted = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority);
+      await assert.rejects(restarted.restore(source.bound, target.bound, 'saved', allowMutation), ZodError);
+      assert.deepEqual(readFileSync(join(target.root, 'staged.txt')), bytesBefore);
+      assert.deepEqual(readFileSync(trustedIndexPath(target.root)), indexBefore);
+      assert.equal(git(target.root, 'status', '--porcelain=v1'), '');
+
+      writeFileSync(filename, original);
+      await restarted.restore(source.bound, target.bound, 'saved', allowMutation);
+      assert.equal(git(target.root, 'show', ':staged.txt'), 'saved bytes');
+      assert.deepEqual(fixture.leftovers(), []);
+    } finally { fixture.remove(); }
+  });
+}
+
 void test('G5 workspace: the attempt issued last is current and an artifact is bound to its receipt', async () => {
   const fixture = workspace('g5-saved-attempt-unit-');
   try {

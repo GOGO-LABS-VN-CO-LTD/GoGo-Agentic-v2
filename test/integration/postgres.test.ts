@@ -2540,6 +2540,22 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.deepEqual(await receiptStatuses(unresolved.attempt), ['unknown']);
   });
 
+  await t.test('GAP 103: malformed effect adapter receipt leaves the dispatched outcome unknown', async () => {
+    const { intent, attempt } = await seedDispatch('invalid-adapter-receipt');
+    let calls = 0;
+    let startedAtInvoke;
+    const malformed = { ...remoteSuccess, receipt: { ...evidence, revision: '1' } };
+    const result = await effects.dispatch(contexts.worker, intent, attempt, args, async () => {
+      calls++;
+      startedAtInvoke = await started(attempt);
+      return malformed as unknown as typeof remoteSuccess;
+    });
+    assert.equal(calls, 1);
+    assert.equal(startedAtInvoke, true);
+    assert.equal(result, 'unknown');
+    assert.deepEqual(await receiptStatuses(attempt), ['unknown']);
+  });
+
   await t.test('I-SUB-1/R-REPO-1 dispatch refuses substituted manifest, repository and arguments', async () => {
     const repo = await seedDispatch('policy-wrong-repo', plan, 5, admin, broker, undefined, 'other-repo-in-gogo');
     const valid = await seedDispatch('policy-substitution-control');
@@ -4137,6 +4153,51 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.equal([...f.gateway.messages.values()].filter(message => message.kind === 'decision').length, 1);
     await restarted.commands.ordered(contexts.admission, { ...commandFields('v2-011-admit', 4), path: f.target,
       kind: 'admit_plan', approvalId: approval.approvalId }, await orderThrough(broker, restarted.commands, 4, f.orderState));
+  });
+
+  await t.test('GAP 144: terminal receipt with malformed critique records null output and no verdict', async t => {
+    const bindings = await seedReasoningScope(admin, gogo, journal);
+    const f = await reasoningFixture(admin, broker, bindings, 'malformed-critique', { critique: true });
+    t.after(f.retireClaim);
+    const scoped = [f.input];
+    const provenance = await f.collector.use(f.workerContext, f.path, scoped, 'export', t.signal, provenanceManifest);
+    const planPath = { ...f.path, planId: 'malformed-critique-draft' };
+    const plan = { ...f.plan, path: planPath, pinnedModels: [model, challenger], risk: 'low' as const,
+      tasks: f.plan.tasks.map(task => ({ ...task, path: { ...task.path, ...planPath }, risk: 'low' as const })),
+      planning: { ...f.plan.planning, author: { ...f.plan.planning.author, servedModel: model }, provenance } };
+    const candidate = { plan, digest: planDigest(plan), canonicalBytes: planBytes(plan) };
+    const policy = { effectiveConfigDigest: plan.effectiveConfigDigest, ownerEnabledCompact: true,
+      infrastructure: false, securitySensitive: false, skillDigest: plan.skillDigests[0]! };
+    const requirements = { acceptance: [], contracts: [] };
+    const [request] = critiqueRequests(plan, policy, requirements, scoped, canonicalDigest(provenance));
+    const requestDigest = canonicalDigest(request);
+    await f.execute(f.create);
+    await f.project();
+    const turn = await f.bindTurn(0, requestDigest);
+    await openWindow(admin, gogo, f.window, 'g3');
+    t.after(() => closeWindow(admin, gogo, f.window));
+    await f.execute(f.start);
+    await f.project();
+
+    const { home, slots, root } = await launcherEnvironment(t);
+    const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0), { critique: true, malformedCritique: true });
+    const ledger = new PostgresCritiqueLedger(broker, fixtureBroker(admin, journal, true));
+    const critic = new PlanCritic(ledger, f.collector, { run: () => assert.fail('expected runtime dispatch'),
+      queueAndNotify: () => assert.fail('expected runtime notice') }, () => assert.fail('unexpected closure'));
+    const runtime = await f.runtime(launcher, slots, root, { critique: { critic, resolve: (_path, lookup) =>
+      Promise.resolve(lookup === requestDigest ? { candidate, authority: {
+        live: { ...planAuthority(), owner: plan.requestedBy, plan, revision: plan.revision }, policy, requirements,
+        evidence: scoped, readAuthor: () => Promise.resolve(fixtureAuthor(plan)),
+      } } : null) } });
+    assert.equal(await f.run(runtime), 'queued');
+    assert.equal(launched.length, 1);
+    assert.deepEqual(await f.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
+    const observed = await f.store.confirmedCritique(f.path, turn, t.signal);
+    assert.ok(observed);
+    assert.equal(observed.receipt.usage.raw.source, 'claude_result');
+    assert.equal(observed.receipt.usage.completedTurn, true);
+    assert.equal(observed.output, null);
+    assert.equal((await ledger.read(f.workerContext, plan)).filter(record => record.entry.kind === 'verdict').length, 0);
   });
 
   await t.test('G3-02 rejection runs the stubbed successor critic through #43, then fresh approval admits', async t => {

@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import { rolePolicyDigest } from '../../src/contracts/policy.ts';
 import type { PolicyRequest } from '../../src/contracts/policy.ts';
@@ -28,7 +28,7 @@ const grant = {
 };
 
 function fixture(options: { active?: boolean; failAllow?: boolean; failDenial?: boolean; failJournal?: boolean;
-  dbDeployment?: typeof fixtureDeployment | null; deployment?: typeof fixtureDeployment } = {}) {
+  dbDeployment?: typeof fixtureDeployment | null; deployment?: typeof fixtureDeployment; channel?: 'worker' } = {}) {
   const deployment = options.deployment ?? fixtureDeployment;
   const database = options.dbDeployment === undefined ? deployment : options.dbDeployment;
   const calls: { statement: string; args: unknown[] }[] = [];
@@ -66,7 +66,9 @@ function fixture(options: { active?: boolean; failAllow?: boolean; failDenial?: 
   };
   const broker = new PrincipalBroker(pool, {
     head: () => options.failJournal ? Promise.reject(new Error('journal_unavailable')) : Promise.resolve(genesis),
-  }, deployment, (credential: string) => Promise.resolve({ channel: 'cli', externalId: credential, sessionId: 'verified-session' }));
+  }, deployment, (credential: string) => Promise.resolve({
+    channel: options.channel ?? 'cli', externalId: credential, sessionId: 'verified-session',
+  }));
   return { pool, calls, broker, signals, gate: new PolicyGate(broker, code => signals.push(code)) };
 }
 
@@ -83,6 +85,27 @@ void test('PrincipalBroker resolves the verified external identity only in the e
   await assert.rejects(f.broker.resolve('operator-account', productB), /invalid_principal_binding/);
   await assert.rejects(f.broker.resolve('operator-account', undefined as unknown as typeof gogo));
   assert.equal(f.calls.some(entry => JSON.stringify(entry.args).includes('operator-account')), false);
+});
+
+void test('PrincipalBroker binds Brain execution denials to the attempted subject without storing it', async () => {
+  const f = fixture({ channel: 'worker' });
+  const context = await f.broker.resolve('worker-account', gogo);
+  const deniedSubject = { actorId: 'denied-actor', principalId: 'denied-principal' };
+  const signal = new AbortController().signal;
+  const call = { brain: 'test-brain', brainScope: gogo };
+  for (const correlationId of ['denial-one', 'denial-two']) {
+    await f.broker.recordBrainReadDenial(context, gogo, { ...call, correlationId }, 'invalid_principal_binding', signal, deniedSubject);
+    assert.equal(f.calls.at(-1)?.statement, 'COMMIT');
+  }
+  const requestDigest = canonicalDigest({ version: 1, operation: 'evidence.read', purpose: 'reason', callerScope: gogo,
+    resource: { scope: gogo, kind: 'brain', resourceId: call.brain }, grant: null, approval: null, expectedRevision: null, deniedSubject });
+  const receipts = f.calls.filter(entry => entry.statement.includes('v2.record_policy_denial'))
+    .map(entry => entry.args[0]);
+  assert.deepEqual(receipts.map(row => {
+    assert.ok(row && typeof row === 'object' && 'requestDigest' in row && 'correlationId' in row);
+    return [row.correlationId, row.requestDigest];
+  }), [['denial-one', requestDigest], ['denial-two', requestDigest]]);
+  assert.doesNotMatch(JSON.stringify(receipts), /denied-actor|denied-principal/);
 });
 
 void test('I-ROOT-2 the runtime composition root opens separate policy, recovery and registry writer logins', async () => {

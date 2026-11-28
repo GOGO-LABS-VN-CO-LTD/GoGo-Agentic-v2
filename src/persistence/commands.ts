@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { goalArtifactCollector } from '../context/artifacts.ts';
+import type { GoalArtifactAccess } from '../context/artifacts.ts';
 import { LifecycleRecordSchema, OwnerControlSchema, WorkerControlSchema } from '../contracts/lifecycle.ts';
 import type { LifecycleRecord, OwnerControl, WorkerControl } from '../contracts/lifecycle.ts';
 import {
@@ -36,6 +38,8 @@ import { appendUsage } from './usage.ts';
 import { LaunchFailure } from '../contracts/cli.ts';
 import { UsageLedgerRecordSchema } from '../contracts/usage.ts';
 import { analyzeReplan, isMaterial, replacementUsesInvalidatedEvidence, triggerReferences } from '../planning/replan.ts';
+import { assembleSuccessor } from '../planning/successor.ts';
+import type { SuccessorPlanning, SuccessorSource } from '../planning/successor.ts';
 import { openReplanEscalation, pendingTriggers, recordTrigger, replanBudgetReached, replanEscalated, requireReplanReconciliation,
   retainedFindingReferences, verifiedBase, verifiedCompletions } from './replan.ts';
 
@@ -111,6 +115,10 @@ export type CommandAuthority = {
     kind: 'resume' | 'resume_blocked' | 'finish_cancel' | 'complete'
   }>): Promise<boolean>;
   resolveReplan(context: TenantContext, decisionId: string, live: PlanAuthority): Promise<ReplanAuthority>;
+  // The server resolves the successor catalog and author independently of the PM draft.
+  resolveSuccessor?(context: TenantContext, live: PlanAuthority, replacementPlanId: string): Promise<{
+    planning: SuccessorPlanning; decrypt: ArtifactDecryptor; artifactAccess: GoalArtifactAccess;
+  }>;
   // Server-side readback of an existing verifier, Owner input, revocation or source receipt.
   // The command and model output carry only the reference, never the interpreted receipt.
   readReplanEvidence?(context: TenantContext, source: EvidenceRef, plan: PlanVersion): Promise<ReplanEvidence | null>;
@@ -515,17 +523,33 @@ export class Commands {
   }
 
   // Bind the trusted impact report into the bytes before independent critique.
-  async prepareReplan(context: TenantContext, input: unknown) {
+  async prepareReplan(context: TenantContext, input: unknown, source?: SuccessorSource) {
     const command = CommandSchema.parse(input);
     if (command.kind !== 'apply_replan' || command.decision.impact !== 'material') return deny('material_replan_required');
     const decision = command.decision;
     requireContext(context, command.path.scope, context.scopeEpoch);
-    return this.broker.run(context, { purpose: 'command', action: 'read' }, async sql => {
+    const read = { purpose: 'command', action: 'read' } as const;
+    const replan = async (sql: Sql) => {
       const head = await lockGoal(sql, command.path);
       if (head.workflow_fenced) return deny('workflow_recovery_required');
       if (head.revision !== command.expectedRevision) return deny('revision_conflict');
       const { live, triggers, result } = await this.#replanInputs(sql, context, command, head);
-      return this.#materialCandidate(sql, context, command.replacement, live.plan, decision, head, triggers, result.fenceTaskIds);
+      return { head, live, triggers, result };
+    };
+
+    let replacement = command.replacement;
+    if (source) {
+      if (replacement) return deny('ambiguous_replacement_plan');
+      const { live } = await this.broker.run(context, read, replan);
+      const resolve = this.authority?.resolveSuccessor?.bind(this.authority) ?? deny('successor_authority_unavailable');
+      const { planning, artifactAccess, decrypt } = await resolve(context, live, decision.replacementPlanId);
+      const collector = goalArtifactCollector(this.broker, decrypt, artifactAccess);
+      replacement = await assembleSuccessor(context, live, decision.replacementPlanId, planning, source, collector);
+    }
+    // Re-read the locked head and reauthorize the decision after evidence collection.
+    return this.broker.run(context, read, async sql => {
+      const { head, live, triggers, result } = await replan(sql);
+      return this.#materialCandidate(sql, context, replacement, live.plan, decision, head, triggers, result.fenceTaskIds);
     });
   }
 

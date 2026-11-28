@@ -60,7 +60,7 @@ type Registered = { binding: EvidenceBinding; reader: EvidenceReader };
 type AuthorizedEvidence = Registered & { item: ScopedEvidence; access: Access | null; epoch: PolicyEpoch; grant: GrantRef | null };
 type ExportConsent = (context: TenantContext, path: GoalPath, item: ScopedEvidence, signal: AbortSignal) => Promise<boolean>;
 export type ResolveEvidence = (context: TenantContext, path: GoalPath, item: ScopedEvidence,
-  signal: AbortSignal) => Promise<Registered | undefined>;
+  signal: AbortSignal, sql: Sql) => Promise<Registered | undefined>;
 
 type Code = 'evidence_denied' | 'policy_unavailable' | 'github_unavailable' | 'source_changed' | 'stale_evidence'
   | 'wrong_repository' | 'stale_ci' | 'artifact_digest_mismatch' | 'invalid_evidence_metadata' | 'missing_evidence';
@@ -174,7 +174,7 @@ export class ContextCollector {
     const allowedScope = item.scope.kind !== 'personal_domain' && (!('productId' in item.scope) || sameScope(item.scope, path.scope));
     const operation = action === 'read' ? 'evidence.read' : 'evidence.export';
     signal.throwIfAborted();
-    const registered = allowedScope ? await this.resolve(context, path, item, signal) : undefined;
+    const registered = allowedScope ? await this.resolve(context, path, item, signal, sql) : undefined;
     const parsedBinding = Binding.safeParse(registered?.binding);
     const binding = parsedBinding.data;
     const access = binding?.[action];

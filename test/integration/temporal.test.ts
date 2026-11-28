@@ -13,7 +13,7 @@ import { once } from 'node:events';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { decodeTimeoutType, TimeoutType } from '@temporalio/common';
+import { decodeTimeoutType, defaultPayloadConverter, TimeoutType } from '@temporalio/common';
 import type { TestContext } from 'node:test';
 import type { GoalPath } from '../../src/contracts/scope.ts';
 import type { Anchor, Snapshot, Step } from '../../src/temporal/workflows/protocol.ts';
@@ -33,6 +33,8 @@ import {
   approvalPath, dependencies, environmentId, fields, fixtureCallback, fixturePlan, goalFor, markers, namespace, scanHistory,
   pathFor, question, retryScope, seedFixture,
 } from './temporal-fixture.ts';
+import { historyFromJSON, payloadToJSON } from '@temporalio/common/proto-utils';
+import { processedDuplicateWake, replanWorkerCase } from './temporal-replan.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import type { WorkflowNotice } from '../../src/temporal/store.ts';
 import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
@@ -53,6 +55,27 @@ for (const [name, build] of [
     assert.partialDeepStrictEqual(hostConfig, { NanoCpus: 1_000_000_000, Memory: 1_073_741_824 });
   });
 }
+
+void test('duplicate wake waits for the Workflow Task consuming the idle poll', () => {
+  const result = (kind: string) => ({ payloads: [payloadToJSON(defaultPayloadConverter.toPayload({ kind }))] });
+  const { events } = historyFromJSON({ events: [
+    { eventId: '5', workflowExecutionSignaledEventAttributes: { signalName: WAKE_SIGNAL } },
+    { eventId: '8', workflowTaskCompletedEventAttributes: { startedEventId: '7' } },
+    { eventId: '9', activityTaskScheduledEventAttributes: { activityType: { name: 'poll' } } },
+    { eventId: '11', activityTaskCompletedEventAttributes: { scheduledEventId: '2', result: result('idle') } },
+    { eventId: '14', workflowTaskCompletedEventAttributes: { startedEventId: '13' } },
+    { eventId: '15', activityTaskCompletedEventAttributes: { scheduledEventId: '9', result: result('event') } },
+    { eventId: '18', workflowTaskCompletedEventAttributes: { startedEventId: '17' } },
+    { eventId: '19', activityTaskScheduledEventAttributes: { activityType: { name: 'poll' } } },
+    { eventId: '21', activityTaskCompletedEventAttributes: { scheduledEventId: '19', result: result('idle') } },
+    { eventId: '24', workflowTaskCompletedEventAttributes: { startedEventId: '23' } },
+  ] });
+  assert.ok(events);
+  for (let count = 0; count < events.length; count++) {
+    assert.equal(processedDuplicateWake(events.slice(0, count)), false, 'premature history at length ' + count);
+  }
+  assert.equal(processedDuplicateWake(events), true);
+});
 
 function startProcess(t: TestContext, address: string, db: string, buildId: string, mode = 'normal', fastHandoff = false) {
   const child = fork(fileURLToPath(new URL('./temporal-worker.ts', import.meta.url)), fastHandoff ? ['--fast-handoff'] : [], {
@@ -230,6 +253,9 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     assert.equal((await handle(waitPath).describe()).runId, runId);
     await rollback.kill('SIGTERM');
   });
+
+  await t.test('#12/1.02 and #12/1.01 reject A and admit B once after fresh Owner review',
+    st => replanWorkerCase(st, admin, pool, client, endpoint.address, stateAt, eventually));
 
   await t.test('Kill after DB transition commit before the response re-drives exactly the recorded turn', async st => {
     const path = pathFor('commit-response');

@@ -9,6 +9,9 @@ import { planDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { PlanVersion, ReplanDecision } from '../../src/contracts/domain.ts';
 import type { Document, GrantRef } from '../../src/contracts/expansion.ts';
 import type { ReplanEvidence } from '../../src/contracts/replan.ts';
+import type { TenantContext } from '../../src/contracts/identity.ts';
+import { ProductSchema } from '../../src/contracts/scope.ts';
+import type { GoalPath } from '../../src/contracts/scope.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import { Commands, lockGoal } from '../../src/persistence/commands.ts';
 import type { CommandAuthority } from '../../src/persistence/commands.ts';
@@ -47,15 +50,19 @@ export async function planSourceCases(t: TestContext, admin: ConnectionPool, app
       purpose: 'planning', exportAllowed: false, resource: { scope, kind: 'plan', resourceId: parentPath.planId } },
     'prepare-b', scope), kind: 'direct' as const, expiresAt: '2999-01-01T00:00:00Z' };
     const broker = fixtureBroker(app, journal);
-    const gate = new PolicyGate(new PrincipalBroker(app, journal, fixtureDeployment, () => assert.fail('verified context')));
-    const accessGrants = new Map<string, GrantRef>();
-    const artifactAccess: GoalArtifactAccess = {
-      purposes: { read: 'reason', export: 'verify' }, receipt: () => {}, consent: () => Promise.resolve(true),
-      policy: { gate, grant: (_context, request) => Promise.resolve(accessGrants.get(request.operation)) },
-    };
-    const encryptionKey = randomBytes(32);
-    const encryption = new ArtifactEncryption(() => Promise.resolve(encryptionKey));
     const planning = successorPlanning();
+    const createCommands = new LegacyCommandsFixture(broker);
+    for (const path of [target, foreign]) {
+      await createCommands.execute(ownerContext, { ...fields(path, 'create', 0), kind: 'create_goal', goal: goalFor(path) });
+    }
+
+    const otherBytes = Buffer.from('The fallback writer supports plain text only.\n');
+    const { artifactAccess, collector, decrypt, refs: [input, other] } = await provisionPlanSources(admin, app, journal, ownerContext, [
+      { path: target, evidenceId: 'export-source', bytes: sourceBytes },
+      { path: foreign, evidenceId: 'foreign-source', bytes: otherBytes },
+    ]);
+    assert.ok(input && other);
+    await provision(admin, sql => storeGrant(sql, replanGrant, ownerContext));
     const authority: CommandAuthority = {
       resolvePlanDigests: (_context, path) => Promise.resolve({
         effectiveConfigDigest: parent.effectiveConfigDigest, grantSnapshotDigest: parent.grantSnapshotDigest,
@@ -76,52 +83,11 @@ export async function planSourceCases(t: TestContext, admin: ConnectionPool, app
       resolveSuccessor: (_context, live, id) => {
         assert.deepEqual(live.plan.path, parentPath);
         assert.equal(id, decision.replacementPlanId);
-        return Promise.resolve({ planning, artifactAccess, decrypt: encryption.open.bind(encryption) });
+        return Promise.resolve({ planning, artifactAccess, decrypt });
       },
       validateReplanEvidence: () => Promise.resolve(),
     };
     const setup = new LegacyCommandsFixture(broker, authority);
-    for (const path of [target, foreign]) {
-      await setup.execute(ownerContext, { ...fields(path, 'create', 0), kind: 'create_goal', goal: goalFor(path) });
-    }
-    const origin = { kind: 'file', repositoryId: sourceRepository, installationId: sourceInstallation,
-      sourceRevision, locator: 'src/export.ts' } as const;
-    const brain = { version: 1, kind: 'product', scope, brainId: 'plan-source-brain', ownerPrincipalId: owner.principalId, keyId: 'plan-source-key' };
-    const input = { scope, brain: brain.brainId, ref: { evidenceId: 'export-source', revision: 1, digest: sha256(sourceBytes) } };
-    const otherBytes = Buffer.from('The fallback writer supports plain text only.\n');
-    const other = { ...input, ref: { ...input.ref, evidenceId: 'foreign-source', digest: sha256(otherBytes) } };
-    const document = (ref: typeof input.ref): Document => ({
-      version: 1, scope, brainId: brain.brainId, documentId: ref.evidenceId, digest: ref.digest, classification: 'private',
-      source: { version: 1, scope, brainId: brain.brainId, sourceId: ref.evidenceId, sourceRevision,
-        digest: ref.digest, aclRevision: 1, collectorPrincipalId: owner.principalId, observedAt: '2026-01-01T00:00:00Z' },
-      freshUntil: '2999-01-01T00:00:00Z',
-    });
-    await provision(admin, async sql => {
-      const key = [scopeKey(scope), brain.brainId];
-      await storeGrant(sql, replanGrant, ownerContext);
-      await sql.query('INSERT INTO v2.brains (scope_id,brain_id,owner_id,key_id,body) VALUES ($1,$2,$3,$4,$5)',
-        [...key, owner.principalId, brain.keyId, brain]);
-      for (const ref of [input.ref, other.ref]) {
-        const doc = document(ref);
-        await sql.query('INSERT INTO v2.sources VALUES ($1,$2,$3,$4,1,$5)', [...key, doc.source.sourceId, sourceRevision, doc.source]);
-        await sql.query(`INSERT INTO v2.documents
-          (scope_id,brain_id,document_id,source_id,source_revision,source_acl_revision,acl_revision,expires_at,body,document_revision)
-          VALUES ($1,$2,$3,$3,$4,1,1,$5,$6,1)`, [...key, doc.documentId, sourceRevision, doc.freshUntil, doc]);
-        await sql.query('INSERT INTO v2.source_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)', [...key, doc.source.sourceId, owner.principalId, owner.actorId]);
-        await sql.query('INSERT INTO v2.document_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)', [...key, doc.documentId, owner.principalId, owner.actorId]);
-      }
-      for (const action of ['read', 'export'] as const) {
-        const entry = { ...grant(owner, { version: 1, capabilityId: 'plan-source-' + action, action,
-          purpose: artifactAccess.purposes[action], exportAllowed: action === 'export', resource: { scope, kind: 'brain', resourceId: input.brain } },
-        'plan-source-' + action, scope), kind: 'direct' as const, expiresAt: '2999-01-01T00:00:00Z' };
-        await storeGrant(sql, entry, ownerContext);
-        accessGrants.set('evidence.' + action, { grantId: entry.grantId, revision: entry.revision, revokeEpoch: entry.revokeEpoch });
-      }
-    });
-    for (const [path, evidence, content] of [[target, input, sourceBytes], [foreign, other, otherBytes]] as const) {
-      await provisionGoalArtifact(admin, encryption, { path, evidence, bytes: content, origin, keyId: brain.keyId,
-        documents: [{ document: document(evidence.ref), revision: 1 }] });
-    }
     await seedPlanCritique(admin, ownerContext, parent);
     await setup.execute(ownerContext, { ...fields(target, 'publish', 1), kind: 'publish_plan', plan: parent });
     await setup.execute(ownerContext, { ...fields(target, 'trigger', 2), kind: 'record_replan_evidence', source: trigger.source });
@@ -142,7 +108,6 @@ export async function planSourceCases(t: TestContext, admin: ConnectionPool, app
     assert.deepEqual(prepared.planning.author, planning.author);
     assert.equal(prepared.planning.interpretation, successorDraft(input.ref).interpretation);
     assert.deepEqual(prepared.evidence, [input.ref]);
-    const collector = goalArtifactCollector(broker, encryption.open.bind(encryption), artifactAccess);
     const manifest = await collector.use(ownerContext, target, [input], 'citation', new AbortController().signal, provenanceManifest);
     assert.deepEqual(prepared.planning.provenance, manifest);
     assert.deepEqual(prepared.planning.assumptions, [assumption]);
@@ -184,4 +149,68 @@ export async function planSourceCases(t: TestContext, admin: ConnectionPool, app
       assert.deepEqual(await readHead(), head);
     }
   });
+}
+
+export async function provisionPlanSources(admin: ConnectionPool, app: ConnectionPool, journal: DenialAuthority,
+  ownerContext: TenantContext,
+  sources: readonly { path: GoalPath; evidenceId: string; bytes: Buffer }[], workerContext?: TenantContext) {
+  const owner = ownerContext.principal.subject;
+  const scope = ProductSchema.parse(ownerContext.principal.scope);
+  const brain = { version: 1, kind: 'product', scope, brainId: 'fixture', ownerPrincipalId: owner.principalId, keyId: 'plan-source-key' };
+  const origin = { kind: 'file', repositoryId: sourceRepository, installationId: sourceInstallation,
+    sourceRevision, locator: 'src/export.ts' } as const;
+  const bound = sources.map(({ path, evidenceId, bytes }) => {
+    const ref = { evidenceId, revision: 1, digest: sha256(bytes) };
+    const evidence = { scope: path.scope, brain: brain.brainId, ref };
+    const document: Document = {
+      version: 1, scope, brainId: brain.brainId, documentId: ref.evidenceId, digest: ref.digest, classification: 'private',
+      source: { version: 1, scope, brainId: brain.brainId, sourceId: ref.evidenceId, sourceRevision,
+        digest: ref.digest, aclRevision: 1, collectorPrincipalId: owner.principalId, observedAt: '2026-01-01T00:00:00Z' },
+      freshUntil: '2999-01-01T00:00:00Z',
+    };
+    return { path, evidence, bytes, origin, keyId: brain.keyId, document };
+  });
+  const gate = new PolicyGate(new PrincipalBroker(app, journal, fixtureDeployment, () => assert.fail('verified context')));
+  const accessGrants = new Map<string, GrantRef>();
+  const artifactAccess: GoalArtifactAccess = {
+    purposes: { read: 'reason', export: 'verify' }, receipt: () => {}, consent: () => Promise.resolve(true),
+    policy: { gate, grant: (context, request) =>
+      Promise.resolve(accessGrants.get(context.principal.subject.principalId + '/' + request.operation)) },
+  };
+  const readers = workerContext ? [ownerContext, workerContext] : [ownerContext];
+  await provision(admin, async sql => {
+    const key = [scopeKey(scope), brain.brainId];
+    await sql.query('INSERT INTO v2.brains (scope_id,brain_id,owner_id,key_id,body) VALUES ($1,$2,$3,$4,$5)',
+      [...key, owner.principalId, brain.keyId, brain]);
+    for (const { document: doc } of bound) {
+      await sql.query('INSERT INTO v2.sources VALUES ($1,$2,$3,$4,1,$5)', [...key, doc.source.sourceId, sourceRevision, doc.source]);
+      await sql.query(`INSERT INTO v2.documents
+        (scope_id,brain_id,document_id,source_id,source_revision,source_acl_revision,acl_revision,expires_at,body,document_revision)
+        VALUES ($1,$2,$3,$3,$4,1,1,$5,$6,1)`, [...key, doc.documentId, sourceRevision, doc.freshUntil, doc]);
+      for (const { principal: { subject } } of readers) {
+        await sql.query('INSERT INTO v2.source_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)', [...key, doc.source.sourceId, subject.principalId, subject.actorId]);
+        await sql.query('INSERT INTO v2.document_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)', [...key, doc.documentId, subject.principalId, subject.actorId]);
+      }
+    }
+    for (const { principal: { subject } } of readers) {
+      for (const action of ['read', 'export'] as const) {
+        const grantId = 'plan-source-' + subject.principalId + '-' + action;
+        const entry = { ...grant(subject, { version: 1, capabilityId: grantId, action,
+          purpose: artifactAccess.purposes[action], exportAllowed: action === 'export',
+          resource: { scope, kind: 'brain', resourceId: brain.brainId } }, grantId, scope),
+        kind: 'direct' as const, expiresAt: '2999-01-01T00:00:00Z' };
+        await storeGrant(sql, entry, ownerContext);
+        accessGrants.set(subject.principalId + '/evidence.' + action,
+          { grantId: entry.grantId, revision: entry.revision, revokeEpoch: entry.revokeEpoch });
+      }
+    }
+  });
+  const encryptionKey = randomBytes(32);
+  const encryption = new ArtifactEncryption(() => Promise.resolve(encryptionKey));
+  for (const { document, ...artifact } of bound) {
+    await provisionGoalArtifact(admin, encryption, { ...artifact, documents: [{ document, revision: 1 }] });
+  }
+  const decrypt = encryption.open.bind(encryption);
+  return { artifactAccess, collector: goalArtifactCollector(fixtureBroker(app, journal), decrypt, artifactAccess), decrypt,
+    refs: bound.map(({ evidence }) => evidence) };
 }

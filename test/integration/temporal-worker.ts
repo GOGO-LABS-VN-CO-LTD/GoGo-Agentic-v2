@@ -1,6 +1,6 @@
 import { appendFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { integrationDeployment } from './worker-entry.ts';
+import { controlDeployment } from './worker-entry.ts';
 import { Commands } from '../../src/persistence/commands.ts';
 import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { createGoalWorker } from '../../src/temporal/worker.ts';
@@ -47,7 +47,7 @@ async function runFixture(connection: NativeConnection, buildId: string) {
   if (FIXTURE_MODE === 'control-only') {
     const fixtureConfig = process.env.WORKER_ENTRY_CONFIG;
     if (!fixtureConfig) throw new Error('missing control-only configuration');
-    const deployment = integrationDeployment();
+    const deployment = controlDeployment();
     const principals = new PrincipalBroker(pool, deployment.journal, deployment.policy, deployment.verifyWorker);
     const context = await principals.resolve(deployment.workerCredential, deployment.scope);
     const broker = principals.transactions;

@@ -96,18 +96,36 @@ function bindings(config: FixtureConfig) {
     resolveReplan: () => Promise.reject(new Error('worker_entry_replan_unprovisioned')),
     bindAnswer: (_context, path, control) => Promise.resolve(canonicalDigest(decisions[path.goalId]?.answer.ref ?? null) === canonicalDigest(control.answer)),
   };
-  return { grant, commands, decisions };
+  return { grant, commands };
+}
+
+function readConfig(): FixtureConfig {
+  const file = process.env.WORKER_ENTRY_CONFIG;
+  assert.ok(file);
+  return JSON.parse(readFileSync(file, 'utf8')) as FixtureConfig;
+}
+
+export function controlDeployment(config = readConfig()) {
+  const { grant, commands } = bindings(config);
+  return {
+    policy: fixtureDeployment, scope, workerCredential: worker.principalId,
+    journal: journal(config.directory, Buffer.from(config.key, 'hex')),
+    verifyWorker: credential => {
+      assert.equal(credential, worker.principalId);
+      return Promise.resolve({ channel: 'worker', externalId: credential, sessionId: 'worker-entry-service' });
+    },
+    grant, commands,
+  } satisfies Pick<ReasoningWorkerDeployment, 'policy' | 'journal' | 'scope' | 'workerCredential' | 'verifyWorker' | 'grant' | 'commands'>;
 }
 
 // Loaded by the production entry in each child. Only OpenRouter's HTTP transport is substituted.
 export function integrationDeployment(): ReasoningWorkerDeployment {
-  const file = process.env.WORKER_ENTRY_CONFIG;
+  const config = readConfig();
   const identity = process.env.V2_REASONING_IDENTITY;
-  assert.ok(file && identity);
-  const config = JSON.parse(readFileSync(file, 'utf8')) as FixtureConfig;
+  assert.ok(identity);
   const key = Buffer.from(config.key, 'hex');
-  const { directory } = config;
-  const { grant, commands, decisions } = bindings(config);
+  const { directory, cases: decisions } = config;
+  const control = controlDeployment(config);
   const apiTurn = openRouterTurn('fixture-key', (_url, init) => {
     const { info } = Context.current();
     assert.ok(info.workflowExecution);
@@ -139,14 +157,9 @@ export function integrationDeployment(): ReasoningWorkerDeployment {
     }));
   });
   return {
-    policy: fixtureDeployment, journal: journal(directory, key), scope, workerCredential: worker.principalId,
-    verifyWorker: credential => {
-      assert.equal(credential, worker.principalId);
-      return Promise.resolve({ channel: 'worker', externalId: credential, sessionId: 'worker-entry-service' });
-    },
+    ...control,
     assignments: (path, participant) => Promise.resolve(Object.hasOwn(decisions, path.goalId)
       && participant.kind === 'builder' && participant.role === 'investigator' ? worker : undefined),
-    grant, commands,
     reasoning: {
       apiTurn, root: directory, window, keyId,
       encryption: new ArtifactEncryption(() => Promise.resolve(key)),
@@ -167,7 +180,7 @@ export function integrationDeployment(): ReasoningWorkerDeployment {
         assert.ok(fixture);
         return Promise.resolve(fixture.facts);
       },
-      resolvePlanDigests: commands.resolvePlanDigests,
+      resolvePlanDigests: control.commands.resolvePlanDigests,
       requirements: () => Promise.resolve({ acceptance: [], contracts: [] }),
       decision: (path, questionId) => Promise.resolve(questionId === question.questionId ? decisions[path.goalId]?.decision : undefined),
       recipient: () => worker,

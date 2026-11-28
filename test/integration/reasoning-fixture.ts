@@ -97,7 +97,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     startSequence?: number; orderState?: Snapshot; window?: string;
     reconcileAdmission?: CommandAuthority['reconcileAdmission'];
     production?: { artifactAccess: GoalArtifactAccess; text?: string; evidence?: ScopedEvidence[] };
-    workerEntry?: { environmentId: string; encryptionKey: Buffer; keyId: string };
+    workerEntry?: { environmentId: string; encryptionKey: Buffer };
   } = {}) {
   const { scope, ownerContext, workerContext } = bindings;
   const { effectPolicy } = bindings;
@@ -108,7 +108,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
   const content = Buffer.from(production?.text ?? proofText(goalId));
   const ref = { evidenceId: 'proof', revision: 1, digest: sha256(content) };
   const brainId = goalId + '-brain';
-  const brain: Brain = { version: 1, kind: 'product', scope, brainId, ownerPrincipalId: worker.principalId, keyId: workerEntry?.keyId ?? goalId + '-key' };
+  const brain: Brain = { version: 1, kind: 'product', scope, brainId, ownerPrincipalId: worker.principalId, keyId: goalId + '-key' };
   const source: Source = { version: 1, scope, brainId, sourceId: goalId + '-source', sourceRevision: commit, aclRevision: 1,
     collectorPrincipalId: worker.principalId, observedAt: early, digest: ref.digest };
   const doc: Document = { version: 1, scope, brainId, documentId: goalId + '-document', classification: 'private',

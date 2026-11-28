@@ -328,7 +328,7 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
   const fixtures = await Promise.all([positive, negative].map(goalId =>
     reasoningFixture(topology.admin, broker, seeded, goalId, { investigator: true, window,
       production: { artifactAccess, text: source },
-      workerEntry: { environmentId, encryptionKey: key, keyId },
+      workerEntry: { environmentId, encryptionKey: key },
     })));
   const [direct, rejected] = fixtures;
   assert.ok(direct && rejected);

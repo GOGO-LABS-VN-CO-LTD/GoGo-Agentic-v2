@@ -141,9 +141,15 @@ export async function originalOwnerQuestion(sql: Sql, path: GoalPath, control: L
 }
 
 export class ReasoningStore {
-  constructor(private readonly db: ConnectionBroker, readonly context: TenantContext, readonly collector: ContextCollector,
+  readonly #collector: ContextCollector;
+
+  constructor(private readonly db: ConnectionBroker, readonly context: TenantContext, collector: ContextCollector,
     private readonly encryption: ArtifactEncryption, private readonly keyId: string,
-    private readonly commands: Pick<Commands, 'recordReasoningNotice'>) {}
+    private readonly commands: Pick<Commands, 'recordReasoningNotice'>) {
+    this.#collector = collector;
+  }
+
+  get collector() { return this.#collector; }
 
   evidence<T>(path: GoalPath, args: LaunchArguments, stage: 'selection' | 'assembly' | 'export' | 'citation', signal: AbortSignal,
     consume: (evidence: readonly Collected[], signal: AbortSignal) => T | Promise<T>) {

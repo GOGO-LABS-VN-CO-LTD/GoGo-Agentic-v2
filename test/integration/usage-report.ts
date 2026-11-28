@@ -115,6 +115,10 @@ export async function usageReportCases(t: TestContext, admin: ConnectionPool, br
 
   const planning = { kind: 'planning', planningWorkId: 'planning-work-1', goalId: null } as const;
   const task = { ...taskPath, scope: local };
+  const intent = reservation(local, 'intent', { ...planning, planningWorkId: 'intent-work-1' }, 'planner');
+  const alternateModel = { ...model, model: 'sol-fixture' };
+  const secondIssue = { ...intent, invocation: { ...intent.invocation, issueId: '31', requested: alternateModel } };
+  const secondIssueSettlement = settled(secondIssue, codexUsage('intent-turn', { input_tokens: 13, output_tokens: 11 }));
   const plan = reservation(local, 'plan', planning, 'planner', 'claude_cli');
   const planSettlement = settled(plan, { source: 'claude_result', eventId: 'plan-result',
     usage: { input_tokens: 10, cache_read_input_tokens: 3, cache_creation_input_tokens: 2, output_tokens: 4, reasoning_tokens: 2 } });
@@ -140,7 +144,8 @@ export async function usageReportCases(t: TestContext, admin: ConnectionPool, br
     }),
     served: critic, servedSource: 'provider_reported', cost: { kind: 'unknown', reason: 'not_reported' },
   };
-  await append(reader, [plan, planSettlement, { ...plan, kind: 'task_link', recordId: 'plan-task-link', task },
+  await append(reader, [secondIssue, secondIssueSettlement,
+    plan, planSettlement, { ...plan, kind: 'task_link', recordId: 'plan-task-link', task },
     critique, critiqueSettlement, replan, fix, fixSettlement, review, reviewSettlement]);
 
   const foreignFirst = reservation(foreign, 'execute', { ...execution, run: { ...run, scope: foreign } }, 'builder');
@@ -156,21 +161,22 @@ export async function usageReportCases(t: TestContext, admin: ConnectionPool, br
     assert.deepEqual(row('critique').counters.inputTokens, { value: null, reason: 'lost_response' });
     assert.deepEqual(row('fix').counters.outputTokens, { value: null, reason: 'not_reported' });
     assert.deepEqual(row('fix').counters.inputTokens, { value: 0, reason: null });
-    assert.deepEqual(report.totals.counters.inputTokens, coverage(129, 5, 2));
-    assert.deepEqual(report.totals.counters.outputTokens, coverage(33, 4, 3));
-    assert.deepEqual(report.totals.counters.cliMilliseconds, coverage(null, 0, 7));
+    assert.deepEqual(report.totals.counters.inputTokens, coverage(142, 6, 2));
+    assert.deepEqual(report.totals.counters.outputTokens, coverage(44, 5, 3));
+    assert.deepEqual(report.totals.counters.cliMilliseconds, coverage(null, 0, 8));
     assert.deepEqual(row('plan').counters.totalInputTokens, { value: 15, reason: null });
     assert.equal(row('review').counters.totalOutputTokens.value, 8);
     assert.equal(row('plan').outputAccounting, 'unknown');
     assert.equal(row('review').inputAccounting, 'unknown');
     assert.equal(row('plan').counters.totalOutputTokens.value, null, 'unknown output accounting');
     assert.equal(row('review').counters.totalInputTokens.value, null, 'unknown input accounting');
-    assert.deepEqual(report.totals.counters.totalInputTokens, coverage(122, 4, 3));
-    assert.deepEqual(report.totals.counters.totalOutputTokens, coverage(31, 3, 4));
+    assert.deepEqual(report.totals.counters.totalInputTokens, coverage(135, 5, 3));
+    assert.deepEqual(report.totals.counters.totalOutputTokens, coverage(42, 4, 4));
   });
 
   await t.test('#30 grouped subtotals reconcile to scoped invocation IDs and served models', () => {
-    const all = ['critique', 'execute', 'fix', 'plan', 'replan', 'retry', 'review'];
+    const issue30 = ['critique', 'execute', 'fix', 'plan', 'replan', 'retry', 'review'];
+    const all = ['critique', 'execute', 'fix', 'intent', 'plan', 'replan', 'retry', 'review'];
     const ids = (phases: string[]) => phases.map(phase => `usage-${phase}`);
     const group = <Key>(key: Key, phases: string[], known: number | null, reported: number) =>
       ({ key, invocationIds: ids(phases), input: coverage(known, reported, phases.length - reported) });
@@ -179,27 +185,28 @@ export async function usageReportCases(t: TestContext, admin: ConnectionPool, br
     assert.deepEqual(report.totals.invocationIds, ids(all));
     assert.deepEqual(report.rows.map(row => row.invocationId), ids(all));
     assert.deepEqual(inputs(report.byTask), [
-      group(null, ['critique', 'replan'], null, 0), group(task, ['execute', 'fix', 'plan', 'retry', 'review'], 129, 5),
+      group(null, ['critique', 'intent', 'replan'], 13, 1), group(task, ['execute', 'fix', 'plan', 'retry', 'review'], 129, 5),
     ]);
-    assert.deepEqual(inputs(report.byIssue), [group('30', all, 129, 5)]);
-    assert.deepEqual(inputs(report.byGoal), [group(null, ['critique'], null, 0), group(task.goalId, all.slice(1), 129, 5)]);
+    assert.deepEqual(inputs(report.byIssue), [group('30', issue30, 129, 5), group('31', ['intent'], 13, 1)]);
+    assert.deepEqual(inputs(report.byGoal), [group(null, ['critique', 'intent'], 13, 1), group(task.goalId, issue30.slice(1), 129, 5)]);
     assert.deepEqual(inputs(report.byAgentRole), [
       group('critic', ['critique'], null, 0), group('builder', ['execute', 'fix', 'retry'], 107, 3),
-      group('planner', ['plan', 'replan'], 10, 1), group('reviewer', ['review'], 12, 1),
+      group('planner', ['intent', 'plan', 'replan'], 23, 2), group('reviewer', ['review'], 12, 1),
     ]);
     assert.deepEqual(inputs(report.byPhase), [
       group('critique', ['critique'], null, 0), group('execute', ['execute'], 100, 1), group('fix', ['fix'], 0, 1),
-      group('plan', ['plan'], 10, 1), group('replan', ['replan'], null, 0), group('retry', ['retry'], 7, 1),
+      group('intent', ['intent'], 13, 1), group('plan', ['plan'], 10, 1), group('replan', ['replan'], null, 0), group('retry', ['retry'], 7, 1),
       group('review', ['review'], 12, 1),
     ]);
     assert.equal(report.rows.find(row => row.phase === 'critique')?.served, null, 'missing served identity');
     assert.deepEqual(inputs(report.byProvider), [
-      group(null, ['critique', 'replan'], null, 0), group('codex', ['execute', 'fix', 'retry'], 107, 3),
+      group(null, ['critique', 'replan'], null, 0), group('codex', ['execute', 'fix', 'intent', 'retry'], 120, 4),
       group('claude', ['plan', 'review'], 22, 2),
     ]);
     assert.deepEqual(inputs(report.byModel), [
       group(null, ['critique', 'replan'], null, 0),
       group({ provider: model.provider, model: model.model }, ['execute', 'fix', 'retry'], 107, 3),
+      group({ provider: alternateModel.provider, model: alternateModel.model }, ['intent'], 13, 1),
       group({ provider: critic.provider, model: critic.model }, ['plan', 'review'], 22, 2),
     ]);
   });
@@ -210,11 +217,11 @@ export async function usageReportCases(t: TestContext, admin: ConnectionPool, br
     assert.deepEqual(otherReport.rows[0]?.task, { ...task, scope: foreign });
     assert.deepEqual(otherReport.totals.counters.inputTokens, coverage(null, 0, 1));
     assert.deepEqual(otherReport.totals.counters.outputTokens, coverage(200, 1, 0));
-    assert.deepEqual(report.totals.counters.inputTokens, coverage(129, 5, 2));
-    assert.deepEqual(report.totals.counters.outputTokens, coverage(33, 4, 3));
+    assert.deepEqual(report.totals.counters.inputTokens, coverage(142, 6, 2));
+    assert.deepEqual(report.totals.counters.outputTokens, coverage(44, 5, 3));
     const visibleToDispatcher = await broker.run(dispatcher, access, async sql =>
       (await sql.query('SELECT count(*)::int AS count FROM v2.usage_reservations')).rows[0]?.count);
-    assert.equal(visibleToDispatcher, 7);
+    assert.equal(visibleToDispatcher, 8);
     await assert.rejects(readUsageReport(broker, dispatcher), /usage_report_finance_required/);
   });
 }

@@ -1,3 +1,4 @@
+import { brainRlsCase } from './brain-rls.ts';
 import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -2189,6 +2190,8 @@ export async function s5PolicyCases(t: TestContext, db: S5Database) {
     await t.test('I-GATE-1 every registry operation runs its GATE_CASES entry, unwired or fail-closed case', async child => {
       assert.deepEqual(await registryGate(f, child.signal), []);
     });
+    await t.test('four Brain domains isolate documents and revoke Company sharing under v2_app',
+      child => brainRlsCase(child, db, f.journal, f.admin));
   } finally {
     t.diagnostic('S5 cleanup=start');
     await f.cleanup();

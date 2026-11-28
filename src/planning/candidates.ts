@@ -61,6 +61,7 @@ const PlanningAuthority = PlanDigestsSchema.extend({
   path: GoalPathSchema, membershipEpoch: revision, scopeEpoch: revision, revision: revision.positive(),
   runtimeDigestVersion,
   planIds: ids.min(1).max(9), parent: PlanParentSchema.nullable(), approvalCapabilityId: id,
+  requestedBy: SubjectSchema.optional(),
   author: z.strictObject({ subject: SubjectSchema, servedModel: ModelIdentitySchema }),
   pinnedModels: PlanVersionSchema.shape.pinnedModels, skillDigests: PlanVersionSchema.shape.skillDigests,
   riskFloor: RiskSchema, repositories: z.array(Repository).min(1).max(128),
@@ -219,7 +220,7 @@ function buildPlan(context: TenantContext, input: PlanningAuthority, draft: Draf
   };
   return PlanVersionSchema.parse({
     version: 1, canonicalizationVersion: 1, path, revision: input.revision, scopeEpoch: input.scopeEpoch,
-    requestedBy: context.principal.subject, approvalCapabilityId: input.approvalCapabilityId,
+    requestedBy: input.requestedBy ?? context.principal.subject, approvalCapabilityId: input.approvalCapabilityId,
     effectiveConfigDigest: input.effectiveConfigDigest, grantSnapshotDigest: input.grantSnapshotDigest,
     budgetPolicyDigest: input.budgetPolicyDigest, risk: highestRisk(input.riskFloor, draft.risk, ...tasks.map(task => task.risk)),
     pinnedModels: [...input.pinnedModels].sort(byKey(canonicalDigest)), skillDigests: [...input.skillDigests].sort(),
@@ -280,11 +281,12 @@ function artifact(plan: PlanVersion) {
 }
 
 export type PlanCandidate = ReturnType<typeof artifact>;
+export type PlanningCollector = Pick<ContextCollector, 'use'>;
 
 // The reasoning node supplies only its untrusted reply. This step does not
 // invoke a model, publish the plan, set the active pointer or admit effects.
 export async function assembleCandidates(context: TenantContext, authority: PlanningAuthority, raw: unknown,
-  collector: ContextCollector, signal: AbortSignal) {
+  collector: PlanningCollector, signal: AbortSignal) {
   const input = PlanningAuthority.parse(authority);
   requireContext(context, input.path.scope, input.membershipEpoch);
   const parsed = PlannerReply.safeParse(raw);

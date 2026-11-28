@@ -50,8 +50,8 @@ void test('S10 the guard rejects an opt-out, a hand-written gate and an override
       'const brain = NO_BRAIN;')],
     ['hand-written gate', source => source.replace('const brain = createProductionBrain(brainPorts, collector, audit, brainOptions);',
       "const brain = async () => ({ kind: 'none' as const });")],
-    ['brain overridden by a later spread', source => source.replace('createReasoningActivity({ ...reasoning, brain })',
-      'createReasoningActivity({ brain, ...reasoning })')],
+    ['brain overridden by a later spread', source => source.replace('createReasoningActivity({ ...reasoning, store, brain })',
+      'createReasoningActivity({ brain, ...reasoning, store })')],
     ['gate factory that does not return createBrainTurns', source => source.replace('  return createBrainTurns({',
       "  if (ports) return async () => ({ kind: 'none' as const });\n  return createBrainTurns({")],
   ];
@@ -208,6 +208,22 @@ void test('S10 the production root refuses to start without every live Brain por
     assert.throws(() => createProductionBrain(world.ports, world.collector, sink), { message: 'brain_port_required:audit' });
   }
   assert.throws(() => { (audit as { record: unknown }).record = () => Promise.resolve(); }, TypeError);
+});
+
+void test('G2 #8 production rejects a store wired to a different collector before evidence selection', async t => {
+  let foreignReads = 0;
+  await assert.rejects(async () => {
+    const h = await harness(t, 'investigator', { production: { broker: scriptedBroker(
+      () => assert.fail('unexpected SQL')).broker, foreignStoreEvidence: () => {
+      foreignReads++;
+      throw new Error('foreign_store_evidence_reached');
+    } } });
+    await h.invoke();
+  }, (error: unknown) => {
+    assert.equal(foreignReads, 0, `foreign store.evidence calls: ${foreignReads}`);
+    assert.match(String(error), /reasoning_external_store/);
+    return true;
+  });
 });
 
 void test('A3S10-F-03 through createProductionReasoning a failed audit write blocks assembly, reservation and launch', async t => {

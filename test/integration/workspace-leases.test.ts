@@ -313,6 +313,9 @@ void test('G5 workspace ownership', { skip: optedIn ? false : 'Set V2_G5_WORKSPA
       await seedGraph(db!.pool, expiring);
       await provision(db!.pool, expiring);
       assert.equal((await leases.claim(claimFixture(expiring, new Date(Date.now() + 1_000).toISOString()))).kind, 'claimed');
+      const dirtyPath = join(expiringRoot, 'staged.txt');
+      writeFileSync(dirtyPath, 'captured after ttl\n');
+      git(expiringRoot, 'add', 'staged.txt');
       const otherSession = { ...expiring, sessionId: 'unbound-session' };
       const foreign = unconfirmedStop(otherSession, 'unbound-attempt');
       recordInventory(inventory, otherSession, foreign, '2026-01-01T00:00:01.000Z');
@@ -333,10 +336,26 @@ void test('G5 workspace ownership', { skip: optedIn ? false : 'Set V2_G5_WORKSPA
       await provision(db!.pool, following);
       assert.equal((await leases.claim(claimFixture(following))).kind, 'busy', 'TTL never releases a live writer');
       assert.equal(await leases.recordStop(expiring, current), 'blocked');
-      assert.equal((await leases.claim(claimFixture(following))).kind, 'busy');
+      const beforeBytes = readFileSync(dirtyPath);
+      const indexPath = trustedIndexPath(expiringRoot);
+      const beforeIndex = readFileSync(indexPath);
+      const restarted = new WorkspaceLeaseCoordinator(broker, context, stopAuthority, store);
+      assert.deepEqual(await restarted.claim(claimFixture(following)), {
+        kind: 'busy', holder: expiring.path.executionRunId, epoch: expiring.leaseEpoch,
+      });
 
-      writeFileSync(join(expiringRoot, 'staged.txt'), 'captured after ttl\n');
-      git(expiringRoot, 'add', 'staged.txt');
+      const successorKey = [scopeKey(following.path.scope), following.path.goalId, following.path.planId,
+        following.path.taskId, following.path.executionRunId];
+      const { rows } = await withConnection(db!.pool, sql => sql.query(`SELECT
+        (SELECT state FROM v2.leases WHERE scope_id=$1 AND lease_id=$6) AS predecessor_state,
+        (SELECT count(*)::int FROM v2.executions WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5))
+          AS successor_executions,
+        (SELECT count(*)::int FROM v2.leases WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5))
+          AS successor_leases`, [...successorKey, expiring.leaseId]));
+      assert.deepEqual(rows, [{ predecessor_state: 'stop_unconfirmed', successor_executions: 0, successor_leases: 0 }]);
+      assert.deepEqual(readFileSync(dirtyPath), beforeBytes);
+      assert.deepEqual(readFileSync(indexPath), beforeIndex);
+
       const stopped = verifiedStop(expiring, current.attemptId, current.slotNonce);
       recordInventory(inventory, expiring, stopped, '2026-01-01T00:00:04.000Z');
       const saved = store.capture(expiring, 'expired-dirty', stopped);

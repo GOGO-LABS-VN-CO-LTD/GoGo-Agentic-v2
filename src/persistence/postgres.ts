@@ -304,7 +304,9 @@ export const recovery033Migrations = [...migrationsThroughS3, '0029_command_poli
   '0034_brain_registry_recovery.sql'] as const;
 export const recovery035Migrations = [...recovery033Migrations, '0035_brain_credential_issuance.sql'] as const;
 const recovery036Migrations = [...recovery035Migrations, '0036_brain_consume_peer_binding.sql'] as const;
-export const migrations = [...recovery036Migrations, '0037_brain_claim_peer_binding.sql'] as const;
+const recovery037Migrations = [...recovery036Migrations, '0037_brain_claim_peer_binding.sql'] as const;
+const recovery038Migrations = [...recovery037Migrations, '0038_goal_evidence_bindings.sql'] as const;
+export const migrations = recovery038Migrations;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -353,14 +355,22 @@ const recovery036Manifest: ReadonlyMap<string, string> = new Map([
   ['0036_brain_consume_peer_binding.sql', '00ad5dbbadcf14d5af0268f1951c33487e1329a33a00a5c9a88a7b7ee79637c9'],
 ]);
 
+const recovery037Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery036Manifest,
+  ['0037_brain_claim_peer_binding.sql', 'c65ca24ad5134ec147135202b12b21511cf8f5c1ff26a6bd0a3153d82913f218'],
+]);
+
+const recovery038Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery037Manifest,
+  ['0038_goal_evidence_bindings.sql', '6b8271957925888433bf0e5fd31c35d5809487bff0210eff6608fd6ebd905ed7'],
+]);
+
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
   'recovery/036': { names: recovery036Migrations, manifest: recovery036Manifest, failure: 'recovery_036' },
-  'recovery/037': { names: migrations, manifest: new Map([
-    ...recovery036Manifest,
-    ['0037_brain_claim_peer_binding.sql', 'c65ca24ad5134ec147135202b12b21511cf8f5c1ff26a6bd0a3153d82913f218'],
-  ]), failure: 'recovery_037' },
+  'recovery/037': { names: recovery037Migrations, manifest: recovery037Manifest, failure: 'recovery_037' },
+  'recovery/038': { names: recovery038Migrations, manifest: recovery038Manifest, failure: 'recovery_038' },
 } as const;
 
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys,

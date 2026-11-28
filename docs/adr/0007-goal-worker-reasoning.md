@@ -60,7 +60,17 @@ app role và forced RLS thật. Chỉ stub model tại provider boundary để k
    vững, rồi khởi động worker thay thế qua cùng entry.
 2. Đối chiếu Temporal history và dữ liệu đọc lại bằng app role. Cùng Goal tiếp tục từ đúng
    checkpoint, giữ citation và evidence refs, không nhân đôi invocation hoặc settlement.
-3. Chạy lại qua cùng entry với C1 hết hạn hoặc thiếu port bắt buộc. Process phải thoát lỗi
+   Từ Temporal history và trace tại provider boundary, xác định ít nhất một Activity attempt
+   đã gọi model cho Goal direct-only. Sau restart, đọc `v2.brain_turn_records` bằng app role.
+   Với mỗi attempt đã gọi model trước hoặc sau restart, phải có đúng một row khớp `scope_id`,
+   `goal_id`, `workflow_id`, `run_id`, `activity_id`, `attempt`, `participant_id` và
+   `delivery_attempt_id` của Goal đang test, với `outcome = 'none'`.
+3. Gửi Goal khác qua cùng production entry với C1 còn hạn và đủ port. Dùng một Brain-derived ref
+   có provenance `brain_retrieval` đã lưu nhưng thiếu snapshot bao phủ. Đọc audit của đúng Goal
+   và Activity như bước 2, xác nhận `context_recovery_required` với `body.reason = 'invalid'`.
+   Turn phải dừng trước khi gọi model. Counter tại provider boundary phải ghi 0 lần gọi model
+   cho Goal này.
+4. Chạy lại qua cùng entry với C1 hết hạn hoặc thiếu port bắt buộc. Process phải thoát lỗi
    trước poll đầu tiên. Lưu SHA, exit reason và bằng chứng trên reasoning task queue.
 
 | AC · Acceptance criteria · gate core | Receipt còn thiếu |

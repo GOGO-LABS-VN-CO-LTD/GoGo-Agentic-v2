@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Client } from '@temporalio/client';
+import { ZodError } from 'zod';
 import { ContextCollector, EvidenceFailure, registeredEvidence } from '../../src/context/collection.ts';
 import { canonicalDigest, sha256, planBytes, planDigest } from '../../src/contracts/digests.ts';
 import type { Event } from '../../src/contracts/domain.ts';
@@ -140,6 +141,21 @@ void test('S4a R-APR-2 Telegram delivery needs an ingress receipt before the dom
   } }), PolicyDenied);
   assert.deepEqual(f.decisions.map(({ outcome, operation }) => [outcome, operation]), [['deny', 'telegram.command.goal-approve']]);
   assert.deepEqual(f.writes, []);
+});
+
+void test('GAP 101: Commands.execute rejects malformed checkpoint output before opening a transaction', async t => {
+  const f = await harness();
+  const transactions = t.mock.method(f.principals.transactions, 'run');
+  await assert.rejects(f.commands.execute(f.context, {
+    ...command, kind: 'checkpoint', checkpointId: 'checkpoint-1', graphVersion: 'graph-1',
+    inputDigest: evidence.digest, servedIdentity: planAuthority().plan.pinnedModels[0],
+    output: { version: 1, outcome: 'candidate', evidence },
+  }), error => {
+    assert.ok(error instanceof ZodError);
+    assert.deepEqual(error.issues.map(issue => issue.path), [['output', 'evidence']]);
+    return true;
+  });
+  assert.equal(transactions.mock.callCount(), 0);
 });
 
 void test('S4a R-B-POS-1 B CLI status uses the explicit bound scope and a read receipt', async () => {

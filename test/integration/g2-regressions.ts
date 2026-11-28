@@ -42,7 +42,8 @@ const prompt = z.object({ evidence: z.array(z.object({ ref: z.unknown(), text: z
 const fixtureEntrypoint = ['node', '--disable-warning=ExperimentalWarning', '--experimental-strip-types',
   '/opt/agent/container-entry.ts'];
 
-export function launcherFixture(home: string, start: (input: string) => Promise<number>, { omitReceipt = false, critique = false } = {}) {
+export function launcherFixture(home: string, start: (input: string) => Promise<number>,
+  { omitReceipt = false, critique = false, malformedCritique = false } = {}) {
   const provider = critique ? 'claude' : 'codex';
   const sidecar = 'fixture-egress-' + provider;
   const launched: string[] = [];
@@ -141,9 +142,11 @@ export function launcherFixture(home: string, start: (input: string) => Promise<
       });
       if (critique && !exit) {
         const review = z.object({ review: z.array(z.object({ discipline: z.string() })) }).parse(JSON.parse(inputText));
-        output = JSON.stringify({ type: 'result', result: JSON.stringify({ reviews: review.review.map(({ discipline }) => ({
+        const reviews = review.review.map(({ discipline }) => ({
           discipline, citations: [item.ref], objections: [], verdict: 'clear',
-        })) }), is_error: false, session_id: run.labels['gogo.v2.attempt'], modelUsage: { [ROUTES.challenger.model]: {} },
+        }));
+        output = JSON.stringify({ type: 'result', result: JSON.stringify({ reviews: malformedCritique ? reviews[0] : reviews }),
+          is_error: false, session_id: run.labels['gogo.v2.attempt'], modelUsage: { [ROUTES.challenger.model]: {} },
         usage: { input_tokens: 12, output_tokens: 3 } });
       }
       if (omitReceipt) output = '';

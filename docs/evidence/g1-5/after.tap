@@ -1,0 +1,32 @@
+TAP version 13
+# Subtest: PostgreSQL container builder receives 1 vCPU and 1 GiB
+ok 1 - PostgreSQL container builder receives 1 vCPU and 1 GiB
+  ---
+  duration_ms: 1.242333
+  type: 'test'
+  ...
+# {"event":"brain_export","status":"failed","brainId":"tenant-isolation-brain"}
+# Subtest: Offline PostgreSQL + pgvector caller probe
+    # Subtest: CrossTenantDocumentPolicyDenialAndDirectRLS
+    ok 1 - CrossTenantDocumentPolicyDenialAndDirectRLS
+      ---
+      duration_ms: 261.01125
+      type: 'test'
+      ...
+    1..1
+ok 2 - Offline PostgreSQL + pgvector caller probe
+  ---
+  duration_ms: 1601.589458
+  type: 'test'
+  ...
+# 17.5
+# deny receipts: [{"operation":"evidence.export","count":1},{"operation":"evidence.read","count":3}]
+1..2
+# tests 3
+# suites 0
+# pass 3
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 2108.147375

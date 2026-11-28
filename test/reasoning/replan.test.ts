@@ -59,3 +59,26 @@ await test('V2-012 unrelated base movement alone is neutral and changed scope ex
   assert.deepEqual(analyzeReplan(plan, plan, [trigger], []).affected, []);
   assert.deepEqual(analyzeReplan(plan, plan, [{ ...trigger, unrelated: false }], []).affected, ['be', 'cms']);
 });
+
+await test('V2-012 changed fact range invalidates its task even when the trigger names another task', () => {
+  const citation = { evidenceId: 'fact-source', revision: 1, digest: canonicalDigest('two source ranges') };
+  const reader = { ...step('reader'), evidence: [citation] };
+  const { plan } = planAuthority([reader, step('triggered'), step('independent')]);
+  plan.evidence.push(citation);
+  plan.planning = planningMetadata(plan);
+  plan.planning.verifiedFacts = [{ citation, start: 0, end: 3 }];
+  const after = structuredClone(plan);
+  after.planning.verifiedFacts = [{ citation, start: 4, end: 10 }];
+  const proof: ReplanCompletion = {
+    path: { ...reader.path, executionRunId: 'run-reader' }, planDigest: planDigest(plan),
+    inputDigest: taskInputDigest(plan, reader), exactRevision: 'verified-head',
+    checks: reader.dod.map(dod => ({ dodId: dod.dodId, evidence: citation })),
+  };
+  const trigger: ReplanEvidence = { kind: 'failed_verification', path: plan.path, planDigest: proof.planDigest,
+    source: task.evidence[0]!, taskIds: ['triggered'] };
+  const { diff, affected } = analyzeReplan(plan, after, [trigger], []);
+  assert.equal(validCompletion(proof, reader, taskInputDigest(after, reader)), false);
+  assert.deepEqual(diff.changed, ['reader']);
+  assert.deepEqual(diff.bindings, ['evidence']);
+  assert.deepEqual(affected, ['reader', 'triggered']);
+});

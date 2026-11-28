@@ -3,13 +3,15 @@ import { LegacyContextCollectorFixture as ContextCollector, LegacyCommandsFixtur
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { MockActivityEnvironment } from '@temporalio/testing';
-import { ArtifactEvidenceReader } from '../../src/context/artifacts.ts';
+import { ArtifactEvidenceReader, goalArtifactCollector, provisionGoalArtifact, registerGoalArtifact } from '../../src/context/artifacts.ts';
+import type { GoalArtifactAccess } from '../../src/context/artifacts.ts';
 import { registeredEvidence } from '../../src/context/collection.ts';
+import type { Origin, ScopedEvidence } from '../../src/context/collection.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { PlanVersion } from '../../src/contracts/domain.ts';
 import type { Brain, Document, Source, ToolManifest } from '../../src/contracts/expansion.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
-import type { Product } from '../../src/contracts/scope.ts';
+import type { GoalPath, Product } from '../../src/contracts/scope.ts';
 import type { DockerLauncher } from '../../src/launcher/docker.ts';
 import type { ProviderSlots } from '../../src/launcher/slots.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
@@ -20,6 +22,8 @@ import { scopeKey, scopeParts, withConnection } from '../../src/persistence/post
 import type { ConnectionBroker, ConnectionPool } from '../../src/persistence/postgres.ts';
 import { NO_BRAIN } from '../../src/brain/activity.ts';
 import { createReasoningActivity } from '../../src/reasoning/activity.ts';
+import { createProductionReasoning } from '../../src/reasoning/root.ts';
+import type { BrainPorts } from '../../src/reasoning/root.ts';
 import { launcherTool, ROUTES } from '../../src/reasoning/routes.ts';
 import { LaunchArguments, parseTurn } from '../../src/reasoning/store.ts';
 import { reasoningActivities } from '../../src/temporal/activities.ts';
@@ -88,10 +92,11 @@ type FixtureScope = Awaited<ReturnType<typeof seedReasoningScope>>;
 
 export async function reasoningFixture(admin: ConnectionPool, broker: ConnectionBroker, bindings: FixtureScope, goalId: string,
   { approved = false, wrongTool = false, critique = false, investigator = false, envelopeRevision = 2, startSequence, orderState,
-    window = `${goalId}-window`, reconcileAdmission }: {
+    window = `${goalId}-window`, reconcileAdmission, production }: {
     approved?: boolean; wrongTool?: boolean; critique?: boolean; investigator?: boolean; envelopeRevision?: number;
     startSequence?: number; orderState?: Snapshot; window?: string;
     reconcileAdmission?: CommandAuthority['reconcileAdmission'];
+    production?: { artifactAccess: GoalArtifactAccess; text?: string; evidence?: ScopedEvidence[] };
   } = {}) {
   const { scope, ownerContext, workerContext } = bindings;
   const { effectPolicy } = bindings;
@@ -99,7 +104,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
   const keys = [...goalKey(path)];
   const encryptionKey = randomBytes(32);
   const encryption = new ArtifactEncryption(() => Promise.resolve(encryptionKey));
-  const content = Buffer.from(proofText(goalId));
+  const content = Buffer.from(production?.text ?? proofText(goalId));
   const ref = { evidenceId: 'proof', revision: 1, digest: sha256(content) };
   const brainId = goalId + '-brain';
   const brain: Brain = { version: 1, kind: 'product', scope, brainId, ownerPrincipalId: worker.principalId, keyId: goalId + '-key' };
@@ -124,7 +129,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
   const input = { scope, brain: brainId, ref };
   const baseArgs = LaunchArguments.parse({ role, snapshot: {
     repositoryId: repo, commit, files: [{ path: 'proof.txt', digest: ref.digest }],
-  }, input, evidence: [], grantEpoch: epoch, previous: null });
+  }, input, evidence: production?.evidence ?? [], grantEpoch: epoch, previous: null });
   const action = { capability: manifest.capability,
     grant: { grantId: modelGrant.grantId, revision: modelGrant.revision, revokeEpoch: modelGrant.revokeEpoch },
     argumentsDigest: canonicalDigest(baseArgs),
@@ -152,11 +157,13 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     reconcileLifecycle: (_context, _path, control) => Promise.resolve(control.evidence.evidenceId === evidence.evidenceId),
     ...(reconcileAdmission ? { reconcileAdmission } : {}),
   });
-  const collector = new ContextCollector(broker, { read: 'knowledge', export: 'knowledge' }, registeredEvidence([{
-    binding: { path, evidence: input, origin: { kind: 'file', repositoryId: repo,
-      installationId: 'fixture-app', sourceRevision: commit, locator: 'proof.txt' }, adapterId: 'pg-artifact', read: null, export: null },
-    reader: new ArtifactEvidenceReader(encryption.open.bind(encryption)),
-  }]), () => {});
+  const origin: Origin = { kind: 'file', repositoryId: repo,
+    installationId: 'fixture-app', sourceRevision: commit, locator: 'proof.txt' };
+  const collector = production ? goalArtifactCollector(broker, encryption.open.bind(encryption), production.artifactAccess)
+    : new ContextCollector(broker, { read: 'knowledge', export: 'knowledge' }, registeredEvidence([{
+      binding: { path, evidence: input, origin, adapterId: 'pg-artifact', read: null, export: null },
+      reader: new ArtifactEvidenceReader(encryption.open.bind(encryption)),
+    }]), () => {});
   const store = new ReasoningStore(broker, workerContext, collector, encryption, brain.keyId);
   const order = new GoalOrder(broker, workerContext, scope, commands);
   const snapshot: Snapshot = orderState ?? { goal: workflowKey(environmentId, path), reasoningQueue: '', lineage: randomUUID(),
@@ -194,9 +201,11 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
       await sql.query('INSERT INTO v2.source_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)', [...k, source.sourceId, actor.principalId, actor.actorId]);
       await sql.query('INSERT INTO v2.document_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)', [...k, doc.documentId, actor.principalId, actor.actorId]);
     }
-    const ciphertext = await encryption.seal(brain.keyId, content, { scope, brainId, reference: ref });
-    await sql.query("INSERT INTO v2.artifacts VALUES ($1,$2,'proof',1,$3,$4,$5)", [...k, ref.digest, ciphertext, brain.keyId]);
-    await sql.query("INSERT INTO v2.artifact_documents VALUES ($1,$2,'proof',1,$1,$2,$3,$4,$5,1)", [...k, doc.documentId, commit, ref.digest]);
+    if (!production) {
+      const ciphertext = await encryption.seal(brain.keyId, content, { scope, brainId, reference: ref });
+      await sql.query("INSERT INTO v2.artifacts VALUES ($1,$2,'proof',1,$3,$4,$5)", [...k, ref.digest, ciphertext, brain.keyId]);
+      await sql.query("INSERT INTO v2.artifact_documents VALUES ($1,$2,'proof',1,$1,$2,$3,$4,$5,1)", [...k, doc.documentId, commit, ref.digest]);
+    }
     await storeGrant(sql, modelGrant, ownerContext);
     await storeGrant(sql, approvalGrant, ownerContext);
     const verification = manifest.capability.purpose === 'verify';
@@ -246,9 +255,15 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     return turn;
   }
 
+  const provisionArtifact = (overrides: Partial<Parameters<typeof provisionGoalArtifact>[2]> = {}) =>
+    provisionGoalArtifact(admin, encryption, {
+      path, evidence: input, origin, keyId: brain.keyId, bytes: content, documents: [{ document: doc, revision: 1 }], ...overrides,
+    });
+
   async function begin() {
     await commands.execute(ownerContext, create);
     await project();
+    if (production) await provisionArtifact();
     if (approved) {
       await seedPlanCritique(admin, ownerContext, envelope);
       await commands.execute(ownerContext, publish);
@@ -272,6 +287,15 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     createReasoningActivity({ store, broker, launcher, slots, root, window, resolveEffect: resolve, effectPolicy,
       resolvePlanDigests, requirements: () => Promise.resolve({ acceptance: [], contracts: [] }),
       recipient: () => worker, v1Permit: () => Promise.resolve(() => {}), notify: () => Promise.resolve(), brain: NO_BRAIN, ...overrides });
+  const productionRuntime = (launcher: DockerLauncher, slots: ProviderSlots, root: string, brainPorts: BrainPorts,
+    apiTurn: NonNullable<Parameters<typeof createReasoningActivity>[0]['apiTurn']>) => {
+    assert.ok(production);
+    return createProductionReasoning({ broker, context: workerContext, encryption, keyId: brain.keyId, commands,
+      artifactAccess: production.artifactAccess, brainPorts, launcher, slots, root, window, apiTurn,
+      resolveEffect: resolve, effectPolicy, resolvePlanDigests, requirements: () => Promise.resolve({ acceptance: [], contracts: [] }),
+      recipient: () => worker, v1Permit: () => Promise.resolve(() => {}), notify: () => Promise.resolve() });
+  };
+  const registerArtifact = (target: GoalPath = path) => provision(admin, sql => registerGoalArtifact(sql, target, input, origin));
   const execute = (command: Command) => commands.execute(ownerContext, command);
   const appendPlanningUsage = (revision: number) => {
     const instant = new Date().toISOString();
@@ -304,7 +328,8 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
   });
   return { path, scope, keys, ownerContext, workerContext, plan: envelope, sequence, window, input, collector, commands, store, order, snapshot,
     resolvePlanDigests, retireClaim, effectPolicy, prePlan: !approved,
-    create, publish, approve, start, anchor, begin, bindTurn, project, resolve, runtime, run, execute, appendPlanningUsage, dbState };
+    create, publish, approve, start, anchor, begin, bindTurn, project, resolve, runtime, productionRuntime, registerArtifact, provisionArtifact, origin,
+    run, execute, appendPlanningUsage, dbState };
 }
 
 export async function openWindow(admin: ConnectionPool, scope: Product, window: string, lane: 'g2' | 'g3' = 'g2') {

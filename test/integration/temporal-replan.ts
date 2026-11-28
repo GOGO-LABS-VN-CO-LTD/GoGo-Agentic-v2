@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
+import { defaultPayloadConverter } from '@temporalio/common';
 import type { Client, WorkflowHandle } from '@temporalio/client';
 import { provenanceManifest } from '../../src/context/collection.ts';
 import { planDigest } from '../../src/contracts/digests.ts';
@@ -34,6 +35,27 @@ import { fields, goalFor, namespace } from './temporal-fixture.ts';
 type WaitFor = <T>(signal: AbortSignal, description: string, read: () => Promise<T | null>) => Promise<T>;
 
 type StateAt = (run: WorkflowHandle, match: (state: Snapshot) => boolean, description: string) => Promise<Snapshot>;
+
+type HistoryEvents = NonNullable<Awaited<ReturnType<WorkflowHandle['fetchHistory']>>['events']>;
+
+export function processedDuplicateWake(events: HistoryEvents): boolean {
+  const wake = events.findIndex(event => event.workflowExecutionSignaledEventAttributes?.signalName === WAKE_SIGNAL);
+  if (wake < 0) return false;
+  const polls = new Set<number>();
+  let idleEventId = Infinity;
+  for (const event of events.slice(wake + 1)) {
+    if (event.activityTaskScheduledEventAttributes?.activityType?.name === 'poll') polls.add(Number(event.eventId));
+    const completion = event.activityTaskCompletedEventAttributes;
+    if (completion && polls.has(Number(completion.scheduledEventId))) {
+      const payload = completion.result?.payloads?.[0];
+      if (payload && defaultPayloadConverter.fromPayload<{ kind: string }>(payload).kind === 'idle') {
+        idleEventId = Number(event.eventId);
+      }
+    }
+    if (Number(event.workflowTaskCompletedEventAttributes?.startedEventId) > idleEventId) return true;
+  }
+  return false;
+}
 
 export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, app: ConnectionPool, client: Client, address: string,
   stateAt: StateAt, waitFor: WaitFor) {
@@ -286,12 +308,10 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
       const fetchHistory = () => client.connection.withDeadline(Date.now() + 5_000, () => run.fetchHistory());
       const eventCount = (await fetchHistory()).events?.length ?? 0;
       await run.signal(WAKE_SIGNAL, approved.sequence);
-      const replay = await waitFor(t.signal, 'Workflow Task after duplicate approval wake', async () => {
+      const replay = await waitFor(t.signal, 'Workflow Task consuming idle poll after duplicate approval wake', async () => {
         const history = await fetchHistory();
         const events = history.events ?? [];
-        const wake = events.slice(eventCount).find(event => event.workflowExecutionSignaledEventAttributes?.signalName === WAKE_SIGNAL);
-        return wake && events.some(event => event.workflowTaskCompletedEventAttributes
-          && Number(event.workflowTaskCompletedEventAttributes.startedEventId) > Number(wake.eventId)) ? history : null;
+        return processedDuplicateWake(events.slice(eventCount)) ? history : null;
       });
       const extraAdmissions = (replay.events ?? []).slice(eventCount).flatMap(event => {
         const activity = event.activityTaskScheduledEventAttributes?.activityType?.name;

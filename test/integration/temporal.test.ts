@@ -1,3 +1,4 @@
+import { workerEntryCase, workerEntryStartupCase } from './worker-entry.ts';
 import { LegacyGoalIngressFixture as GoalIngress } from '../fixtures/legacy-ingress.ts';
 import { assertPolicyDenial, fixtureBroker } from './pg-fixture.ts';
 import { productBCliCase } from './s4a-ingress.ts';
@@ -95,6 +96,9 @@ async function eventually<T>(signal: AbortSignal, description: string, read: () 
   return assert.fail('Timed out waiting for ' + description + (timeoutDiagnostic ? `; ${timeoutDiagnostic()}` : ''));
 }
 
+void test('production reasoning worker entry rejects expired C1 and missing assignments before connecting',
+  { timeout: 15_000 }, workerEntryStartupCase);
+
 void test('Temporal 1.32.2 and PostgreSQL durable Goal lifecycle', {
   skip: process.env.V2_TEMPORAL_IT !== '1' ? 'Run on the DEV Docker host with V2_TEMPORAL_IT=1' : false,
   timeout: 420_000,
@@ -114,6 +118,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     ({ ...goalWorkerOptions(config), workflowsPath: testWorkflowsPath });
   const { admin, app } = topology;
   const { ownerContext, workerContext } = await seedFixture(admin);
+  await t.test('ADR 0007 production reasoning worker restart and Brain audit', st => workerEntryCase(st, topology, pool));
   const { broker, commands } = dependencies(pool);
   const retryBindings = await seedReasoningScope(admin, retryScope);
   const openCaseWindow = async (st: TestContext, window: string) => {

@@ -1,3 +1,9 @@
+import { appendFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { integrationDeployment } from './worker-entry.ts';
+import { Commands } from '../../src/persistence/commands.ts';
+import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
+import { createGoalWorker } from '../../src/temporal/worker.ts';
 import { resolveFixtureIdentity } from './pg-fixture.ts';
 import { z } from 'zod';
 import { LifecycleRecordSchema } from '../../src/contracts/lifecycle.ts';
@@ -38,6 +44,22 @@ try {
 }
 
 async function runFixture(connection: NativeConnection, buildId: string) {
+  if (FIXTURE_MODE === 'control-only') {
+    const fixtureConfig = process.env.WORKER_ENTRY_CONFIG;
+    if (!fixtureConfig) throw new Error('missing control-only configuration');
+    const deployment = integrationDeployment();
+    const principals = new PrincipalBroker(pool, deployment.journal, deployment.policy, deployment.verifyWorker);
+    const context = await principals.resolve(deployment.workerCredential, deployment.scope);
+    const broker = principals.transactions;
+    const commands = new Commands(broker, { gate: new PolicyGate(principals), grant: deployment.grant }, deployment.commands);
+    const order = new GoalOrder(broker, context, deployment.scope, commands);
+    const control = await createGoalWorker({ connection, namespace, environmentId: principals.environmentId, scope: deployment.scope,
+      buildId, identity: process.env.V2_REASONING_IDENTITY, order,
+      notifyWorkflow: event => appendFile(join(dirname(fixtureConfig), 'workflow-notices.jsonl'), JSON.stringify(event) + '\n'),
+    });
+    await runGoalWorkers([control]);
+    return;
+  }
   const { broker, commands } = dependencies(pool);
   const reasoningOnly = FIXTURE_MODE === 'reasoning-only';
   const scope = reasoningOnly ? retryScope : gogo;

@@ -1,0 +1,518 @@
+import assert from 'node:assert/strict';
+import { fork } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { appendFileSync, readFileSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Context } from '@temporalio/activity';
+import { workerExternalDigest } from '../../src/brain/executions.ts';
+import { Client } from '@temporalio/client';
+import proto from '@temporalio/proto';
+import { z } from 'zod';
+import type { Origin } from '../../src/context/collection.ts';
+import type { DecisionNeed } from '../../src/context/assessment.ts';
+import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
+import type { GrantRef } from '../../src/contracts/expansion.ts';
+import type { TenantContext } from '../../src/contracts/identity.ts';
+import type { PolicyRequest } from '../../src/contracts/policy.ts';
+import { EvidenceRefSchema } from '../../src/contracts/scope.ts';
+import type { GoalPath } from '../../src/contracts/scope.ts';
+import type { ReasoningWorkerDeployment } from '../../src/entry/reasoning-worker-config.ts';
+import { DockerLauncher, dockerClient } from '../../src/launcher/docker.ts';
+import { ProviderSlots } from '../../src/launcher/slots.ts';
+import { PostgresBrainAudit } from '../../src/persistence/brain-audit.ts';
+import { ArtifactEncryption } from '../../src/persistence/brain.ts';
+import { recordOrigin } from '../../src/persistence/brain-snapshots.ts';
+import { Commands, workflowKey } from '../../src/persistence/commands.ts';
+import type { CommandAuthority } from '../../src/persistence/commands.ts';
+import type { ResolveEffect } from '../../src/persistence/effects.ts';
+import { FileDenialJournal } from '../../src/persistence/journal.ts';
+import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
+import { scopeKey } from '../../src/persistence/postgres.ts';
+import type { ConnectionPool } from '../../src/persistence/postgres.ts';
+import { openRouterTurn } from '../../src/reasoning/api-turn.ts';
+import { ROUTES } from '../../src/reasoning/routes.ts';
+import { ReasoningStore } from '../../src/reasoning/store.ts';
+import { goalArtifactCollector } from '../../src/context/artifacts.ts';
+import { GoalIngress } from '../../src/temporal/ingress.ts';
+import { opaqueWorkflowId, workflowQueues } from '../../src/temporal/wire.ts';
+import { gogo, grant, hash, owner, worker } from '../contracts/fixtures.ts';
+import { effectGrantRef, fixtureDeployment, provision, storeGrant } from './pg-fixture.ts';
+import { openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
+import { fields, namespace } from './temporal-fixture.ts';
+import type { TemporalTopology } from './temporal-topology.ts';
+
+const scope = { ...gogo, productId: 'reasoning-worker-entry' };
+const { environmentId } = fixtureDeployment;
+const positive = 'entry-restart';
+const negative = 'entry-missing-snapshot';
+const window = 'worker-entry-window';
+const keyId = 'worker-entry-key';
+const participantId = 'builder:investigator';
+const source = 'The retention period requires an Owner decision.';
+const decisionRegister = '{"decisionIds":[]}';
+const answerText = 'The Owner selected one week.';
+const question = { questionId: 'retention', wording: 'Which retention period should we use?', options: [
+  { optionId: 'week', wording: 'One week' }, { optionId: 'month', wording: 'One month' },
+] };
+const purposes = { read: 'reason', export: 'verify' } as const;
+const access = { purpose: 'command', action: 'read' } as const;
+const entry = fileURLToPath(new URL('../../src/entry/reasoning-worker.ts', import.meta.url));
+const workflowId = (path: GoalPath) => opaqueWorkflowId(workflowKey(environmentId, path));
+const pollType = proto.temporal.api.enums.v1.TaskQueueType;
+const grantKey = (principalId: string, operation: string, resource: PolicyRequest['resource']) =>
+  canonicalDigest({ principalId, operation, resource });
+
+type Cases = Record<string, {
+  decision: DecisionNeed;
+  input: { ref: z.infer<typeof EvidenceRefSchema> };
+  answer: { ref: z.infer<typeof EvidenceRefSchema> };
+  facts: Awaited<ReturnType<ResolveEffect>>;
+  deliveries: Record<string, string>;
+}>;
+
+type FixtureConfig = { directory: string; key: string; grants: Record<string, GrantRef>; cases: Cases };
+
+const traceRow = z.strictObject({
+  scopeId: z.string(), goalId: z.string(), workflowId: z.string(), runId: z.string(),
+  activityId: z.string(), attempt: z.number(), participantId: z.string(), deliveryAttemptId: z.string(), identity: z.string(),
+});
+
+function journal(directory: string, key: Buffer) {
+  return new FileDenialJournal(directory, join(directory, 'witness.json'), key);
+}
+
+function bindings(config: FixtureConfig) {
+  const decisions = config.cases;
+  const grant: ReasoningWorkerDeployment['grant'] = (context, request) =>
+    Promise.resolve(config.grants[grantKey(context.principal.subject.principalId, request.operation, request.resource)]);
+  const commands: CommandAuthority = {
+    resolvePlanDigests: () => Promise.resolve({ effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash }),
+    resolveDecision: () => Promise.reject(new Error('worker_entry_approval_unprovisioned')),
+    resolveReplan: () => Promise.reject(new Error('worker_entry_replan_unprovisioned')),
+    bindAnswer: (_context, path, control) => Promise.resolve(canonicalDigest(decisions[path.goalId]?.answer.ref ?? null) === canonicalDigest(control.answer)),
+  };
+  return { grant, commands, decisions };
+}
+
+// Loaded by the production entry in each child. Only OpenRouter's HTTP transport is substituted.
+export function integrationDeployment(): ReasoningWorkerDeployment {
+  const file = process.env.WORKER_ENTRY_CONFIG;
+  const identity = process.env.V2_REASONING_IDENTITY;
+  assert.ok(file && identity);
+  const config = JSON.parse(readFileSync(file, 'utf8')) as FixtureConfig;
+  const key = Buffer.from(config.key, 'hex');
+  const { directory } = config;
+  const { grant, commands, decisions } = bindings(config);
+  const apiTurn = openRouterTurn('fixture-key', (_url, init) => {
+    const { info } = Context.current();
+    assert.ok(info.workflowExecution);
+    const { workflowId: id, runId } = info.workflowExecution;
+    const goalId = Object.keys(decisions).find(goalId => workflowId({ scope, goalId }) === id);
+    assert.ok(goalId);
+    const fixture = decisions[goalId];
+    const deliveryAttemptId = fixture?.deliveries[identity];
+    // Record even an unexpected call, including a regression on the rejected Goal.
+    appendFileSync(join(directory, 'model.jsonl'), JSON.stringify({
+      scopeId: scopeKey(scope), goalId, workflowId: id, runId, activityId: info.activityId, attempt: info.attempt,
+      participantId, deliveryAttemptId: deliveryAttemptId ?? 'unexpected-provider-call', identity,
+    }) + '\n');
+    assert.ok(fixture && deliveryAttemptId && goalId === positive);
+    assert.equal(typeof init?.body, 'string');
+    const request = z.object({ messages: z.array(z.object({ content: z.string() })).min(1) })
+      .parse(JSON.parse(init?.body as string));
+    const prompt = z.object({ evidence: z.array(z.object({ ref: EvidenceRefSchema, text: z.string() })) })
+      .parse(JSON.parse(request.messages[0]!.content));
+    const ref = fixture.input.ref;
+    assert.deepEqual(prompt.evidence, identity === 'entry-a' ? [{ ref, text: source }]
+      : [{ ref, text: source }, { ref: fixture.answer.ref, text: answerText }]);
+    const reply = identity === 'entry-a' ? { kind: 'question', citations: [ref], question }
+      : { kind: 'proposal', citations: [ref], summary: 'The decision register has been reviewed.',
+        claims: [{ kind: 'verified_fact', statement: source, quote: source, citation: ref }] };
+    return Promise.resolve(Response.json({
+      id: 'model-' + deliveryAttemptId, model: ROUTES.investigator.model, usage: { cost: 0.00042 },
+      choices: [{ message: { content: JSON.stringify(reply) } }],
+    }));
+  });
+  return {
+    policy: fixtureDeployment, journal: journal(directory, key), scope, workerCredential: worker.principalId,
+    verifyWorker: credential => {
+      assert.equal(credential, worker.principalId);
+      return Promise.resolve({ channel: 'worker', externalId: credential, sessionId: 'worker-entry-service' });
+    },
+    assignments: (path, participant) => Promise.resolve(Object.hasOwn(decisions, path.goalId)
+      && participant.kind === 'builder' && participant.role === 'investigator' ? worker : undefined),
+    grant, commands,
+    reasoning: {
+      apiTurn, root: directory, window, keyId,
+      encryption: new ArtifactEncryption(() => Promise.resolve(key)),
+      slots: new ProviderSlots(join(directory, 'slots.sqlite')),
+      launcher: new DockerLauncher(dockerClient('/usr/bin/docker', 'unix://' + join(directory, 'docker.sock')), {
+        image: '', egressImage: '', operatorHome: directory, daemonId: '', egressPrefix: 'worker-entry',
+        credentialState: join(directory, 'credentials'),
+      }),
+      artifactAccess: {
+        purposes, consent: (_context, path) => Promise.resolve(Object.hasOwn(decisions, path.goalId)),
+        receipt: receipt => appendFileSync(join(directory, 'evidence-denials.jsonl'), JSON.stringify(receipt) + '\n'),
+      },
+      effectGrant: (context, { operation, resource, purpose }) => Promise.resolve(
+        operation === 'effect.dispatch' || operation === 'effect.preplan_read' || operation === 'effect.reconcile'
+          ? effectGrantRef(context, operation, resource, purpose) : undefined),
+      resolveEffect: (_context, intent) => {
+        const fixture = decisions[intent.path.goalId];
+        assert.ok(fixture);
+        return Promise.resolve(fixture.facts);
+      },
+      resolvePlanDigests: commands.resolvePlanDigests,
+      requirements: () => Promise.resolve({ acceptance: [], contracts: [] }),
+      decision: (path, questionId) => Promise.resolve(questionId === question.questionId ? decisions[path.goalId]?.decision : undefined),
+      recipient: () => worker,
+      v1Permit: () => Promise.resolve(null),
+      notify: event => {
+        appendFileSync(join(directory, 'notices.jsonl'), JSON.stringify(event) + '\n');
+        return Promise.resolve();
+      },
+    },
+  };
+}
+
+function child(t: TestContext, file: string, env: NodeJS.ProcessEnv) {
+  const process = fork(file, [], { execArgv: ['--import', 'tsx'], env, silent: true });
+  let stderr = '';
+  process.stderr?.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
+  process.stdout?.resume();
+  const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+    process.once('error', reject);
+    process.once('close', (code, signal) => { resolve({ code, signal }); });
+  });
+  function running() {
+    if (process.exitCode !== null || process.signalCode !== null) {
+      assert.fail('Worker exited before expected work. ' + stderr);
+    }
+  }
+  function stop() {
+    if (process.exitCode === null && process.signalCode === null) process.kill('SIGKILL');
+    return closed;
+  }
+  t.after(async () => { await stop(); });
+  return { running, stop, closed, stderr: () => stderr };
+}
+
+async function writePreloads(directory: string) {
+  const normal = join(directory, 'deployment.mjs');
+  const missing = join(directory, 'missing-assignments.mjs');
+  const preload = `import ${JSON.stringify(import.meta.resolve('tsx'))};\n`
+    + `const { integrationDeployment } = await import(${JSON.stringify(import.meta.url)});\n`
+    + `const { configureReasoningWorker } = await import(${JSON.stringify(new URL('../../src/entry/reasoning-worker-config.ts', import.meta.url).href)});\n`;
+  await writeFile(normal, preload + 'configureReasoningWorker(integrationDeployment());\n');
+  await writeFile(missing, preload
+    + 'const { assignments, ...deployment } = integrationDeployment();\nconfigureReasoningWorker(deployment);\n');
+  return { normal, missing };
+}
+
+function nodeOptions(file: string) {
+  return [process.env.NODE_OPTIONS, '--import=' + pathToFileURL(file).href].filter(Boolean).join(' ');
+}
+
+const startupDenials = {
+  'entry-expired': 'closed_ports_window_expired',
+  'entry-missing-port': 'brain_port_required:assignments',
+} as const;
+
+async function startupDenial(t: TestContext, env: NodeJS.ProcessEnv, identity: keyof typeof startupDenials, missing: string) {
+  const worker = child(t, entry, { ...env, V2_REASONING_IDENTITY: identity, ...(identity === 'entry-expired'
+    ? { V2_PILOT_C1_NOT_AFTER: '2026-01-01' } : { NODE_OPTIONS: nodeOptions(missing) }) });
+  assert.deepEqual(await worker.closed, { code: 1, signal: null });
+  assert.ok(worker.stderr().includes('Error: ' + startupDenials[identity]), worker.stderr());
+}
+
+export async function workerEntryStartupCase(t: TestContext) {
+  const directory = await mkdtemp(join(tmpdir(), 'v2-worker-entry-startup-'));
+  t.after(() => rm(directory, { force: true, recursive: true }));
+  const file = join(directory, 'config.json');
+  const config: FixtureConfig = { directory, key: randomBytes(32).toString('hex'), grants: {}, cases: {} };
+  await writeFile(file, JSON.stringify(config), { mode: 0o600 });
+  const { missing } = await writePreloads(directory);
+  const env = { ...process.env, V2_PILOT_C1_NOT_AFTER: '2026-12-31', WORKER_ENTRY_CONFIG: file };
+  await startupDenial(t, env, 'entry-expired', missing);
+  await startupDenial(t, env, 'entry-missing-port', missing);
+}
+
+async function waitFor<T>(t: TestContext, label: string, read: () => Promise<T | null>): Promise<T> {
+  const signal = AbortSignal.any([t.signal, AbortSignal.timeout(45_000)]);
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const value = await read();
+      if (value !== null) return value;
+      await delay(100, undefined, { signal });
+    }
+  } catch (error) {
+    throw new Error(label, { cause: error });
+  }
+}
+
+export async function workerEntryCase(t: TestContext, topology: TemporalTopology, pool: ConnectionPool) {
+  const directory = await mkdtemp(join(tmpdir(), 'v2-worker-entry-'));
+  const files = { config: join(directory, 'config.json'), trace: join(directory, 'model.jsonl'),
+    ...await writePreloads(directory) };
+  const cleanup: Array<ReturnType<typeof child>> = [];
+  t.after(async () => {
+    await Promise.all(cleanup.map(worker => worker.stop()));
+    await rm(directory, { force: true, recursive: true });
+  });
+  const config: FixtureConfig = { directory, key: randomBytes(32).toString('hex'), grants: {}, cases: {} };
+  const key = Buffer.from(config.key, 'hex');
+  const denials = journal(directory, key);
+  await denials.initialize();
+  await writeFile(files.trace, '');
+  const endpoint = topology.first;
+  const client = new Client({ connection: endpoint.connection, namespace });
+  const queues = workflowQueues(environmentId, scope);
+  const env = {
+    ...process.env, V2_PILOT_C1_NOT_AFTER: '2026-12-31',
+    V2_TEMPORAL_ADDRESS: endpoint.address, V2_TEMPORAL_NAMESPACE: namespace,
+    V2_REASONING_APP_DB: topology.app, V2_REASONING_BUILD_ID: 'entry-test', WORKER_ENTRY_CONFIG: files.config,
+  };
+  const pollers = async (name: string, taskQueueType: typeof pollType[keyof typeof pollType]) => {
+    const result = await endpoint.connection.withDeadline(Date.now() + 3_000, () =>
+      endpoint.connection.workflowService.describeTaskQueue({ namespace, taskQueue: { name }, taskQueueType }));
+    return (result.pollers ?? []).map(poller => poller.identity);
+  };
+  const reasonPollers = () => pollers(queues.reasoning, pollType.TASK_QUEUE_TYPE_ACTIVITY);
+
+  const seeded = await seedReasoningScope(topology.admin, scope, denials);
+  await provision(topology.admin, async sql => {
+    await sql.query("UPDATE v2.memberships SET purposes=array_append(purposes,'planning') WHERE scope_id=$1 AND role='owner'",
+      [scopeKey(scope)]);
+    await sql.query(`INSERT INTO v2.identity_bindings (channel,external_digest,actor_id,scope_id,principal_id,epoch,active)
+      VALUES ('worker',$1,$2,$3,$4,$5,true)`, [workerExternalDigest(environmentId, worker.principalId),
+      worker.actorId, scopeKey(scope), worker.principalId, seeded.workerContext.scopeEpoch]);
+  });
+  const principals = new PrincipalBroker(pool, denials, fixtureDeployment, (externalId: string) => Promise.resolve({
+    externalId, channel: externalId === owner.principalId ? 'cli' as const : 'worker' as const,
+    sessionId: 'worker-entry-integration',
+  }));
+  const ownerContext = await principals.resolve(owner.principalId, scope);
+  const workerContext = await principals.resolve(worker.principalId, scope);
+  const broker = principals.transactions;
+  const gate = new PolicyGate(principals);
+  const { grant: lookup, commands: commandAuthority } = bindings(config);
+  const policy = { gate, grant: lookup };
+  const commands = new Commands(broker, policy, commandAuthority);
+  const ingress = new GoalIngress(broker, commands, client, environmentId, policy);
+  const encryption = new ArtifactEncryption(() => Promise.resolve(key));
+  const artifactAccess = { purposes, policy, consent: () => Promise.resolve(true),
+    receipt: (receipt: unknown) => assert.fail('Unexpected evidence denial ' + JSON.stringify(receipt)) };
+  const collector = goalArtifactCollector(broker, encryption.open.bind(encryption), artifactAccess);
+  const store = new ReasoningStore(broker, workerContext, collector, encryption, keyId, commands);
+  const audit = new PostgresBrainAudit(broker, workerContext);
+  const addGrant = async (context: TenantContext, operation: string, action: string, purpose: string, resource: PolicyRequest['resource']) => {
+    const subject = context.principal.subject;
+    const id = grantKey(subject.principalId, operation, resource);
+    const entry = { ...grant(subject, { version: 1, capabilityId: id, action, purpose,
+      exportAllowed: action === 'export', resource }, id, scope), kind: 'direct' as const, revokeEpoch: 0, expiresAt: '2999-01-01T00:00:00Z' };
+    await provision(topology.admin, sql => storeGrant(sql, entry, ownerContext));
+    config.grants[id] = { grantId: entry.grantId, revision: entry.revision, revokeEpoch: entry.revokeEpoch };
+  };
+  const fixtures = await Promise.all([positive, negative].map(goalId =>
+    reasoningFixture(topology.admin, broker, seeded, goalId, { investigator: true, window,
+      production: { artifactAccess, text: source },
+      workerEntry: { environmentId, encryptionKey: key, keyId },
+    })));
+  const [direct, rejected] = fixtures;
+  assert.ok(direct && rejected);
+  type Fixture = typeof direct;
+  const extra = (fixture: Fixture, evidenceId: string, content: string) => ({
+    ...fixture.input, ref: { evidenceId, revision: 1, digest: sha256(content) },
+  });
+  const decisionEvidence = extra(direct, 'decision-register', decisionRegister);
+  const answerEvidence = extra(direct, 'owner-answer', answerText);
+  for (const fixture of fixtures) {
+    const goal = { kind: 'goal' as const, scope, resourceId: fixture.path.goalId };
+    const brain = { kind: 'brain' as const, scope, resourceId: fixture.input.brain };
+    await addGrant(ownerContext, 'goal.create', 'create', 'planning', goal);
+    await addGrant(ownerContext, 'goal.control.owner', 'control', 'execution', goal);
+    await addGrant(workerContext, 'goal.control.worker', 'control', 'execution', goal);
+    await addGrant(workerContext, 'reasoning.notice', 'record', 'reason', goal);
+    await addGrant(workerContext, 'evidence.read', 'read', purposes.read, brain);
+    await addGrant(workerContext, 'evidence.export', 'export', purposes.export, brain);
+    config.cases[fixture.path.goalId] = {
+      decision: { decisionId: question.questionId, recipient: owner, regenerated: question, search: [decisionEvidence] },
+      input: fixture.input, answer: answerEvidence,
+      facts: fixture.effectFacts(0), deliveries: {},
+    };
+  }
+  // These are the fixture's pre-provisioned request IDs. They are independent of the audit table.
+  config.cases[positive]!.deliveries = { 'entry-a': positive + '-0-attempt', 'entry-b': positive + '-continue-attempt' };
+  await writeFile(files.config, JSON.stringify(config), { mode: 0o600 });
+
+  const identities = Object.keys(startupDenials) as Array<keyof typeof startupDenials>;
+  for (const identity of identities) await startupDenial(t, env, identity, files.missing);
+  const deniedPollers = await reasonPollers();
+  for (const identity of identities) assert.ok(!deniedPollers.includes(identity));
+  t.diagnostic(JSON.stringify({ queue: queues.reasoning, deniedPollers, startupErrors: startupDenials }));
+
+  const control = child(t, fileURLToPath(new URL('./temporal-worker.ts', import.meta.url)), {
+    ...env, FIXTURE_MODE: 'control-only', FIXTURE_APP_DB: topology.app, FIXTURE_TEMPORAL: endpoint.address,
+    FIXTURE_BUILD: 'entry-control', V2_REASONING_IDENTITY: 'entry-control',
+  });
+  cleanup.push(control);
+  await waitFor(t, 'control-only poller', async () => {
+    control.running();
+    return (await pollers(queues.control, pollType.TASK_QUEUE_TYPE_WORKFLOW)).includes('entry-control') ? true : null;
+  });
+  assert.ok(!(await reasonPollers()).includes('entry-control'));
+  const start = async (identity: string) => {
+    const worker = child(t, entry, { ...env, V2_REASONING_IDENTITY: identity, NODE_OPTIONS: nodeOptions(files.normal) });
+    cleanup.push(worker);
+    await waitFor(t, identity + ' reasoning poller', async () => {
+      worker.running();
+      control.running();
+      return (await reasonPollers()).includes(identity) ? true : null;
+    });
+    return worker;
+  };
+  const a = await start('entry-a');
+  await openWindow(topology.admin, scope, window, 'g3');
+  const submit = async (command: Parameters<GoalIngress['submit']>[1]) => {
+    const outcome = await ingress.submit(ownerContext, command);
+    assert.equal(outcome.delivery, 'sent');
+    return outcome.event;
+  };
+  async function addDirectArtifact(fixture: Fixture, item: Fixture['input'], origin: Origin, text: string) {
+    await fixture.provisionArtifact({ evidence: item, origin, bytes: Buffer.from(text) });
+    await broker.run(workerContext, access, sql => recordOrigin(sql, fixture.path, item, 'direct'));
+  }
+  async function prepare(fixture: Fixture, origin: 'direct' | 'brain_retrieval') {
+    await submit(fixture.create);
+    await fixture.provisionArtifact();
+    await broker.run(workerContext, access, sql => recordOrigin(sql, fixture.path, fixture.input, origin));
+    if (fixture === direct) await addDirectArtifact(fixture, decisionEvidence, {
+      kind: 'decision', locator: 'decision-register.json', sourceRevision: fixture.origin.sourceRevision,
+    }, decisionRegister);
+    const turn = await fixture.bindTurn();
+    await submit(fixture.start);
+    return turn;
+  }
+  const projectedCheckpoint = (fixture: Fixture, revision: number) => broker.run(workerContext, access, async sql => {
+    const row = (await sql.query(`SELECT o.workflow_control->'checkpoint' AS ref, h.revision, h.workflow_sequence
+      FROM v2.outbox o JOIN v2.goal_heads h USING (scope_id,goal_id)
+      WHERE (scope_id,goal_id)=($1,$2) AND o.workflow_control->>'kind'='reasoned'
+        AND o.workflow_control->'checkpoint'->>'revision'=$3 AND o.sequence=h.workflow_sequence
+        AND h.workflow_phase='waiting_input' AND h.workflow_sequence=h.sequence`, [...fixture.keys, String(revision)])).rows[0];
+    return row ? { ref: EvidenceRefSchema.parse(row.ref), expectedRevision: z.coerce.number().int().parse(row.revision) } : null;
+  });
+  const settlements = (fixture: Fixture) => broker.run(workerContext, access, async sql =>
+    (await sql.query(`SELECT r.invocation_id, l.record_id, l.provider_request_id FROM v2.usage_reservations r
+      LEFT JOIN v2.usage_ledger l ON (r.scope_id,r.invocation_id)=(l.scope_id,l.invocation_id) AND l.kind='settlement'
+      WHERE (r.scope_id,r.goal_id)=($1,$2) ORDER BY r.invocation_id`, fixture.keys)).rows);
+  const trace = () => readFileSync(files.trace, 'utf8').split('\n').filter(Boolean).map(line => traceRow.parse(JSON.parse(line)));
+  const first = await prepare(direct, 'direct');
+  const before = await waitFor(t, 'projected checkpoint before crash', () => {
+    a.running();
+    return projectedCheckpoint(direct, direct.sequence);
+  });
+  const saved = await store.readCheckpoint(direct.path, before.ref, t.signal);
+  assert.equal(saved.outcome.kind, 'question');
+  assert.deepEqual(saved.outcome.reply.citations, [direct.input.ref]);
+  assert.deepEqual(saved.args.input, direct.input);
+  const settledBefore = await settlements(direct);
+  assert.equal(settledBefore.length, 1);
+  assert.equal(settledBefore[0]?.invocation_id, first.invocation.invocationId);
+  assert.deepEqual(await a.stop(), { code: null, signal: 'SIGKILL' });
+  const b = await start('entry-b');
+  const nextRevision = before.expectedRevision + 1;
+  await addDirectArtifact(direct, answerEvidence, {
+    kind: 'input', locator: 'owner-answer', sourceRevision: direct.origin.sourceRevision,
+  }, answerText);
+  const second = await direct.bindTurn(0, undefined, { sequence: nextRevision, previous: before.ref, answer: answerEvidence });
+  await submit({ ...fields(direct.path, 'owner-answer', before.expectedRevision), kind: 'goal_control',
+    control: { kind: 'answer', wait: before.ref, epoch: direct.sequence, answer: answerEvidence.ref } });
+  const after = await waitFor(t, 'continuation checkpoint after restart', () => {
+    b.running();
+    return projectedCheckpoint(direct, nextRevision);
+  });
+  const continued = await store.readCheckpoint(direct.path, after.ref, t.signal);
+  assert.equal(continued.outcome.kind, 'handoff');
+  assert.deepEqual(continued.args.previous, before.ref);
+  assert.deepEqual(continued.outcome.scratch.preceding, before.ref);
+  assert.deepEqual(continued.outcome.reply.citations, saved.outcome.reply.citations);
+  assert.deepEqual(continued.args.input, saved.args.input);
+  assert.deepEqual(continued.args.evidence, [answerEvidence]);
+  assert.deepEqual(await store.readCheckpoint(direct.path, before.ref, t.signal), saved);
+  const settledAfter = await settlements(direct);
+  assert.equal(settledAfter.length, 2);
+  assert.deepEqual(settledAfter.filter(row => row.invocation_id === first.invocation.invocationId), settledBefore);
+  assert.equal(settledAfter.filter(row => row.invocation_id === second.invocation.invocationId).length, 1);
+  for (const row of settledAfter) {
+    assert.equal(typeof row.record_id, 'string');
+    assert.equal(typeof row.provider_request_id, 'string');
+  }
+
+  const run = client.workflow.getHandle(workflowId(direct.path));
+  const { events } = await run.fetchHistory();
+  const auditRows = await audit.read(direct.path, participantId);
+  const attempts = trace().filter(call => call.goalId === positive);
+  assert.deepEqual(attempts.map(call => [call.identity, call.deliveryAttemptId]), [
+    ['entry-a', first.attempt.deliveryAttemptId], ['entry-b', second.attempt.deliveryAttemptId],
+  ]);
+  assert.equal(new Set(attempts.map(call => call.runId)).size, 1);
+  const runId = (await run.describe()).runId;
+  for (const call of attempts) {
+    assert.equal(call.scopeId, scopeKey(scope));
+    assert.equal(call.workflowId, run.workflowId);
+    assert.equal(call.runId, runId);
+    const scheduled = events?.find(event => event.activityTaskScheduledEventAttributes?.activityId === call.activityId);
+    assert.ok(scheduled?.eventId);
+    assert.ok(events?.some(event => {
+      const started = event.activityTaskStartedEventAttributes;
+      return started?.scheduledEventId?.toString() === scheduled.eventId?.toString()
+        && started?.identity === call.identity && started?.attempt === call.attempt;
+    }));
+    const { workflowId, runId: auditRun, activityId, attempt, participantId, deliveryAttemptId } = call;
+    assert.deepEqual(auditRows.filter(row => row.workflowId === workflowId && row.runId === auditRun
+      && row.activityId === activityId && row.attempt === attempt && row.participantId === participantId), [
+      { workflowId, runId: auditRun, activityId, attempt, participantId, deliveryAttemptId, outcome: { kind: 'none' } },
+    ]);
+  }
+
+  const invalid = await prepare(rejected, 'brain_retrieval');
+  const invalidRow = await waitFor(t, 'invalid Brain snapshot audit and recovery notice', async () => {
+    b.running();
+    const noticed = await broker.run(workerContext, access, async sql => (await sql.query(
+      `SELECT 1 FROM v2.reasoning_notices WHERE (scope_id,goal_id,attempt)=($1,$2,$3)
+       AND code='context_recovery_required'`, [...rejected.keys, invalid.attempt.deliveryAttemptId])).rowCount);
+    if (!noticed) return null;
+    const rows = await audit.read(rejected.path, participantId);
+    return rows.find(row => row.deliveryAttemptId === invalid.attempt.deliveryAttemptId) ?? null;
+  });
+  const rejectedRun = client.workflow.getHandle(workflowId(rejected.path));
+  assert.equal(invalidRow.workflowId, rejectedRun.workflowId);
+  assert.equal(invalidRow.runId, (await rejectedRun.describe()).runId);
+  assert.ok(invalidRow.attempt >= 1);
+  assert.equal(invalidRow.outcome.kind, 'context_recovery_required');
+  assert.equal(invalidRow.outcome.reason, 'invalid');
+  assert.ok((await rejectedRun.fetchHistory()).events?.some(event =>
+    event.activityTaskScheduledEventAttributes?.activityId === invalidRow.activityId));
+  assert.equal(trace().filter(call => call.goalId === negative).length, 0);
+  const { role, provenance } = await broker.run(workerContext, access, async sql => {
+    const binding = (await sql.query(`SELECT current_user AS role,
+      row_security_active('v2.brain_turn_records') AND row_security_active('v2.reasoning_content') AS "active"`)).rows[0];
+    assert.deepEqual(binding, { role: 'v2_app', active: true });
+    const partitions = await sql.query('SELECT 1 FROM v2.brain_turn_snapshots WHERE (scope_id,goal_id)=($1,$2)', direct.keys);
+    assert.equal(partitions.rowCount, 0);
+    const provenance = (await sql.query(`SELECT evidence_id,revision,digest,origin FROM v2.goal_evidence_origins
+      WHERE (scope_id,goal_id)=($1,$2) ORDER BY evidence_id`, direct.keys)).rows;
+    return { role: binding.role, provenance };
+  });
+  assert.deepEqual(provenance, [decisionEvidence.ref, answerEvidence.ref, direct.input.ref].map(ref =>
+    ({ evidence_id: ref.evidenceId, revision: String(ref.revision), digest: ref.digest, origin: 'direct' })));
+  t.diagnostic(JSON.stringify({ workflowId: run.workflowId, runId, workerAExit: 'SIGKILL', role, provenance,
+    before: before.ref, after: after.ref, citation: direct.input.ref, settlements: settledAfter, attempts,
+    invalid: { ...invalidRow, goalId: negative, modelCalls: 0 } }));
+}

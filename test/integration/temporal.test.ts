@@ -33,6 +33,7 @@ import {
   approvalPath, dependencies, environmentId, fields, fixtureCallback, fixturePlan, goalFor, markers, namespace, scanHistory,
   pathFor, question, retryScope, seedFixture,
 } from './temporal-fixture.ts';
+import { replanWorkerCase } from './temporal-replan.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import type { WorkflowNotice } from '../../src/temporal/store.ts';
 import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
@@ -230,6 +231,9 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     assert.equal((await handle(waitPath).describe()).runId, runId);
     await rollback.kill('SIGTERM');
   });
+
+  await t.test('#12/1.02 and #12/1.01 reject A and admit B once after fresh Owner review',
+    st => replanWorkerCase(st, admin, pool, client, endpoint.address, stateAt, eventually));
 
   await t.test('Kill after DB transition commit before the response re-drives exactly the recorded turn', async st => {
     const path = pathFor('commit-response');

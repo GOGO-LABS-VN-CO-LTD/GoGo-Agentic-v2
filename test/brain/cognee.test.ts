@@ -90,7 +90,10 @@ void test('Cognee REST request construction and failure mapping at the HTTP boun
   }))(undefined);
   let revoked = false;
   const makeAuthority = (isRevoked: () => boolean) => createActivityBrainCalls({
-    resolve: () => Promise.resolve({ context, execution: { path: { scope: gogo, goalId: 'test' }, participantId: 'builder' } }),
+    resolve: () => Promise.resolve({
+      context, execution: { path: { scope: gogo, goalId: 'test' }, participantId: 'builder' },
+      recordScopeDenial: () => assert.fail('unexpected scope denial'),
+    }),
     authorize: () => {
       const grant = { grantId: 'grant', revision: 1, revokeEpoch: 1 };
       const capability = { version: 1, capabilityId: brain, action: 'read', purpose, exportAllowed: false,

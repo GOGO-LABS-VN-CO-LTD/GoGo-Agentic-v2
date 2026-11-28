@@ -48,7 +48,7 @@ export type ResolvedBrainExecution = {
   context: TenantContext;
   execution: unknown;
   proof?: Readonly<Omit<BrainInvocation, 'brainScopeId' | 'brainId'>>;
-  recordScopeDenial?(request: BrainCallRequest, signal: AbortSignal): Promise<void>;
+  recordScopeDenial(request: BrainCallRequest, signal: AbortSignal): Promise<void>;
 };
 type AdmissionResult = { admission: unknown; grants: unknown; ticket?: BrainReadTicket };
 export type CredentialSearch = Readonly<{ mode: string; queryDigest: string; topK: number; deadline: number }>;
@@ -86,7 +86,10 @@ export function createCallRegistry(authority: ActivityBrainAuthority, now = Date
     if (request.brainScope.kind === 'personal_domain'
         || request.brainScope.organizationId !== execution.path.scope.organizationId
         || ('workspaceId' in request.brainScope && !sameScope(request.brainScope, execution.path.scope))) {
-      if (mint) await live.recordScopeDenial?.(request, signal);
+      if (mint) {
+        if (typeof live.recordScopeDenial !== 'function') throw new Error('policy_receipt_unavailable');
+        await live.recordScopeDenial(request, signal);
+      }
       return;
     }
     signal.throwIfAborted();

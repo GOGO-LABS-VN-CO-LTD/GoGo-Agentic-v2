@@ -168,9 +168,7 @@ class Run {
     const state = { resolve: true, io: 0, reads: 0, generation: 1, clockOffsetMs: 0, revoked: false, subject: worker };
     const now = () => Date.now() + state.clockOffsetMs;
     const calls = createActivityBrainCalls({
-      resolve: async () => state.resolve ? {
-        context: await this.registry.identity(state.subject, 'brain-real'), execution: { path: goal, participantId: 'builder' },
-      } : undefined,
+      resolve: async () => state.resolve ? this.registry.resolveExecution(state.subject, 'brain-real', 'builder') : undefined,
       authorize: (context, _execution, request) => {
         const grant = { grantId: 'brain-real-grant', revision: 1, revokeEpoch: 1 };
         const capability = { version: 1, capabilityId: 'brain-real-read', action: 'read', purpose: request.purpose,
@@ -282,8 +280,7 @@ class Run {
     const turns = createBrainTurns({
       executions: { resolve: async binding => {
         const subject = state.assignments.get(binding.participantId);
-        return subject && { context: await this.registry.identity(subject, 'brain-real-turns'),
-          execution: { path: goal, participantId: binding.participantId } };
+        return subject && this.registry.resolveExecution(subject, 'brain-real-turns', binding.participantId);
       } },
       policy: (context, _execution, request) => {
         const principal = context.principal.subject.principalId;

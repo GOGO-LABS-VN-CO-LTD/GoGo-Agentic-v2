@@ -71,6 +71,8 @@ const PlanMetadataSchema = z.strictObject({
   interpretation: text.trim().min(1), estimate: PlanEstimateSchema, runtimeDigestVersion,
   assumptions: z.array(AssumptionSchema).max(32), ownerQuestions: z.array(QuestionSchema).max(32),
   riskNotes: z.array(text.trim().min(1)).max(32), provenance: EvidenceManifestSchema,
+  verifiedFacts: z.array(z.strictObject({ citation: EvidenceRefSchema, start: revision, end: revision })
+    .refine(({ start, end }) => start < end, 'invalid_fact_range')).min(1).max(32).optional(),
   repositories: z.array(z.strictObject({ repositoryId: id, installationId: id })).min(1).max(128),
   rollback: text.trim().min(1),
   checks: z.array(z.strictObject({
@@ -117,6 +119,7 @@ export const PlanVersionSchema = z.strictObject({
   const coveredRepos = new Set(planning.repositories.map(repo => repo.repositoryId));
   if (manifest.size !== planning.provenance.length || plan.evidence.length !== manifest.size
       || new Set(plan.evidence.map(ref => ref.evidenceId)).size !== manifest.size || !plan.evidence.every(bound)
+      || planning.verifiedFacts?.some(({ citation }) => !bound(citation))
       || coveredRepos.size !== planning.repositories.length || coveredRepos.size !== repos.size
       || [...repos].some(repo => !coveredRepos.has(repo))
       || checks.size !== planning.checks.length || checks.size !== tasks.size

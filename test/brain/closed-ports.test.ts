@@ -129,6 +129,7 @@ void test('closed routes at the gateway: unavailable receipt, 0 attempts, 0 cred
   const calls = createActivityBrainCalls({
     resolve: () => Promise.resolve({
       context, execution: { path: { scope: gogo, goalId: 'goal-1' }, participantId: 'builder', taskId: 'task-1', runId: 'run-1' },
+      recordScopeDenial: () => assert.fail('unexpected scope denial'),
     }),
     async authorize(current: TenantContext, _execution, request, abort) {
       counts.authorize++;

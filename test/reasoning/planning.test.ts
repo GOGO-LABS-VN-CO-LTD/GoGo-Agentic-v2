@@ -6,6 +6,7 @@ import type { DenialReceipt, EvidenceBinding, EvidenceReader, Origin } from '../
 import { recordOwnerDecision, requireEffect } from '../../src/contracts/admission.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { applyReplan } from '../../src/contracts/transitions.ts';
+import { PlanVersionSchema } from '../../src/contracts/domain.ts';
 import type { Finding, ReplanDecision } from '../../src/contracts/domain.ts';
 import type { EvidenceRef } from '../../src/contracts/scope.ts';
 import type { ConnectionBroker } from '../../src/persistence/postgres.ts';
@@ -16,6 +17,7 @@ import { PlanCritic } from '../../src/planning/critique.ts';
 import type { CritiqueDispatch, CritiqueVerification } from '../../src/planning/critique.ts';
 import { critiqueState } from '../../src/planning/critique-ledger.ts';
 import type { CritiqueLedger, CritiqueRecord } from '../../src/planning/critique-ledger.ts';
+import { assembleSuccessor } from '../../src/planning/successor.ts';
 import { critiqueDispatch } from '../../src/reasoning/critique-dispatch.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
 import { challenger, clearCritique, confirmedCritique, fixtureAuthor } from '../fixtures/critique.ts';
@@ -141,6 +143,48 @@ void test('G3-18 verifies wire quotes against authorized multibyte bytes for bot
   await f.assemble({ candidate, alternatives: [alternative] });
   await assert.rejects(f.assemble({ candidate, alternatives: [{ ...alternative,
     draft: { ...candidate, claims: [{ ...fact, statement: 'missing', quote: 'missing' }] } }] }), /unverified_context_fact/);
+});
+
+void test('F-01 binds the exact verified fact byte range to canonical candidate bytes', async () => {
+  const f = await prepared();
+  const assemble = async (quote: string) => (await f.assemble({ ...f.reply,
+    candidate: { ...f.reply.candidate, claims: [
+      { kind: 'verified_fact', statement: quote, quote, citation: f.proof.ref, start: 0, end: 1 },
+    ] },
+  })).candidate;
+  const first = await assemble('Đội ngũ');
+  const second = await assemble('Internal staffing forecast');
+  assert.deepEqual(first.plan.planning.provenance, second.plan.planning.provenance);
+  assert.notEqual(first.digest, second.digest, 'different verified facts in the same artifact must change its plan digest');
+  const bytes = Buffer.from(sensitive);
+  for (const [candidate, quote] of [[first, 'Đội ngũ'], [second, 'Internal staffing forecast']] as const) {
+    const readback = PlanVersionSchema.parse(JSON.parse(candidate.canonicalBytes));
+    const start = bytes.indexOf(quote);
+    assert.deepEqual(readback.planning.verifiedFacts, [{ citation: f.proof.ref, start, end: start + Buffer.byteLength(quote) }]);
+    assert.equal(planDigest(readback), candidate.digest);
+    assert.equal(candidate.canonicalBytes.includes(quote), false);
+  }
+});
+
+void test('F-02 takes the requester from the principal or the live successor parent', async () => {
+  const f = await prepared();
+  const supplied = { ...f.authority, requestedBy: reviewer };
+  const invalidRequester = /unrecognized_keys[\s\S]*requestedBy/;
+  await assert.rejects(f.assemble(f.reply, supplied), invalidRequester);
+  const { candidate } = await f.assemble();
+  assert.deepEqual(candidate.plan.requestedBy, owner);
+
+  const parent = { planId: candidate.plan.path.planId, revision: candidate.plan.revision, digest: candidate.digest };
+  const linked = { ...f.authority, planIds: ['linked-plan', 'slower-plan'], revision: 2, parent };
+  const suppliedLinked = { ...linked, requestedBy: reviewer };
+  await assert.rejects(f.assemble(f.reply, suppliedLinked), invalidRequester);
+  assert.deepEqual((await f.assemble(f.reply, linked)).candidate.plan.requestedBy, owner);
+
+  const live = { ...planAuthority(), plan: candidate.plan, revision: candidate.plan.revision };
+  const successor = await assembleSuccessor(authenticate('worker'), live, 'successor', f.authority,
+    { draft: f.reply.candidate, refs: f.authority.evidence }, f.collector);
+  assert.deepEqual(successor.requestedBy, owner);
+  assert.deepEqual(successor.planning.parent, parent);
 });
 
 void test('P1 V1 DAG parity rejects invalid dependencies, duplicate tasks, and display injection', async () => {

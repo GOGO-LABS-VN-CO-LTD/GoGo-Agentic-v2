@@ -3,16 +3,17 @@ import { ProposedClaims, ContextRequirements, SafeQuestion, acceptanceEvidence, 
 import { EvidenceFailure, ScopedEvidence, commitId, provenanceManifest } from '../context/collection.ts';
 import type { Collected, ContextCollector } from '../context/collection.ts';
 import { PlanDigestsSchema } from '../contracts/admission.ts';
+import type { PlanAuthority } from '../contracts/admission.ts';
 import {
   ApprovedActionSchema, DoDSchema, EvidenceManifestSchema, PlanEstimateSchema, PlanParentSchema, PlanTaskSchema,
   PlanVersionSchema, RiskSchema, runtimeDigestVersion,
 } from '../contracts/domain.ts';
 import type { PlanTask, PlanVersion } from '../contracts/domain.ts';
-import { canonicalDigest, planBytes, sha256 } from '../contracts/digests.ts';
+import { canonicalDigest, planBytes, planDigest, sha256 } from '../contracts/digests.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, EvidenceRefSchema, GoalPathSchema, id, ModelIdentitySchema, revision, SubjectSchema, text } from '../contracts/scope.ts';
-import type { EvidenceRef } from '../contracts/scope.ts';
+import type { EvidenceRef, Subject } from '../contracts/scope.ts';
 
 const unsafeDisplay = {
   control_characters: /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u,
@@ -176,7 +177,7 @@ function contractBindings(draft: Draft, requirements: ContextRequirements, colle
   });
 }
 
-function buildPlan(context: TenantContext, input: PlanningAuthority, draft: Draft, planId: string,
+function buildPlan(requestedBy: Subject, input: PlanningAuthority, draft: Draft, planId: string,
   repositories: ReadonlyMap<string, Repository>, collected: readonly Collected[]): PlanVersion {
   const path = { ...input.path, planId };
   const manifest = sortedManifest(provenanceManifest(collected));
@@ -193,8 +194,11 @@ function buildPlan(context: TenantContext, input: PlanningAuthority, draft: Draf
       || /^(?:tbd|todo|unknown|none|n\/?a)[.!]?$/iu.test(item.validationMethod))) {
     return deny('invalid_planner_output');
   }
-  if (claims.some(claim => claim.kind === 'verified_fact'
-      && !citations.some(ref => canonicalDigest(ref) === canonicalDigest(claim.citation)))) return deny('unverified_planning_evidence');
+  const verifiedFacts = claims.filter(claim => claim.kind === 'verified_fact').map(({ citation, start, end }) =>
+    ({ citation, start, end })).sort(byKey(canonicalDigest));
+  if (verifiedFacts.some(({ citation }) => !citations.some(ref => canonicalDigest(ref) === canonicalDigest(citation)))) {
+    return deny('unverified_planning_evidence');
+  }
   const resolved = draft.tasks.map(task => resolveTask(task,
     repositories.get(task.repositoryId) ?? deny('unauthorized_plan_repository'), path, evidence, acceptanceRefs))
     .sort(byKey(result => result.task.path.taskId));
@@ -214,12 +218,13 @@ function buildPlan(context: TenantContext, input: PlanningAuthority, draft: Draf
     runtimeDigestVersion: input.runtimeDigestVersion,
     assumptions: assumptions.sort(byKey(canonicalDigest)), ownerQuestions,
     riskNotes: [...draft.riskNotes].sort(), provenance, rollback: input.rollback, checks, contracts, alternatives: [],
+    ...(verifiedFacts.length ? { verifiedFacts } : {}),
     repositories: [...new Set(tasks.map(task => task.repositoryId))].sort().map(repositoryId =>
       ({ repositoryId, installationId: repositories.get(repositoryId)!.installationId })),
   };
   return PlanVersionSchema.parse({
     version: 1, canonicalizationVersion: 1, path, revision: input.revision, scopeEpoch: input.scopeEpoch,
-    requestedBy: context.principal.subject, approvalCapabilityId: input.approvalCapabilityId,
+    requestedBy, approvalCapabilityId: input.approvalCapabilityId,
     effectiveConfigDigest: input.effectiveConfigDigest, grantSnapshotDigest: input.grantSnapshotDigest,
     budgetPolicyDigest: input.budgetPolicyDigest, risk: highestRisk(input.riskFloor, draft.risk, ...tasks.map(task => task.risk)),
     pinnedModels: [...input.pinnedModels].sort(byKey(canonicalDigest)), skillDigests: [...input.skillDigests].sort(),
@@ -280,11 +285,36 @@ function artifact(plan: PlanVersion) {
 }
 
 export type PlanCandidate = ReturnType<typeof artifact>;
+export type PlanningCollector = Pick<ContextCollector, 'use'>;
 
 // The reasoning node supplies only its untrusted reply. This step does not
 // invoke a model, publish the plan, set the active pointer or admit effects.
 export async function assembleCandidates(context: TenantContext, authority: PlanningAuthority, raw: unknown,
-  collector: ContextCollector, signal: AbortSignal) {
+  collector: PlanningCollector, signal: AbortSignal) {
+  return assemble(context, authority, raw, collector, signal, context.principal.subject);
+}
+
+export type SuccessorSource = Readonly<{ draft: unknown; refs: readonly ScopedEvidence[]; signal?: AbortSignal }>;
+export type SuccessorPlanning = Omit<PlanningAuthority,
+  'path' | 'membershipEpoch' | 'scopeEpoch' | 'revision' | 'planIds' | 'parent' | 'evidence' | 'exported'>;
+
+export async function assembleSuccessor(context: TenantContext, live: PlanAuthority, replacementPlanId: string,
+  planning: SuccessorPlanning, source: SuccessorSource, collector: PlanningCollector) {
+  const parent = live.plan;
+  const { scope, goalId, planId } = parent.path;
+  const path = { scope, goalId };
+  const signal = source.signal ?? new AbortController().signal;
+  const evidence = [...source.refs];
+  const exported = await collector.use(context, path, evidence, 'export', signal, provenanceManifest);
+  const { candidate } = await assemble(context, {
+    ...planning, path, membershipEpoch: live.membershipEpoch, scopeEpoch: live.scopeEpoch + 1, revision: live.revision + 1,
+    planIds: [replacementPlanId], parent: { planId, revision: parent.revision, digest: planDigest(parent) }, evidence, exported,
+  }, { candidate: source.draft, alternatives: [] }, collector, signal, parent.requestedBy);
+  return candidate.plan;
+}
+
+async function assemble(context: TenantContext, authority: PlanningAuthority, raw: unknown,
+  collector: PlanningCollector, signal: AbortSignal, requestedBy: Subject) {
   const input = PlanningAuthority.parse(authority);
   requireContext(context, input.path.scope, input.membershipEpoch);
   const parsed = PlannerReply.safeParse(raw);
@@ -314,8 +344,8 @@ export async function assembleCandidates(context: TenantContext, authority: Plan
     }
     if (contextUnknowns(collected, input.requirements).length) return deny('unresolved_planning_context');
     const rejected = alternatives.map(({ draft, reason, planId }) =>
-      ({ plan: buildPlan(context, input, draft, planId, repositories, collected), reason }));
-    const primary = buildPlan(context, input, candidate, input.planIds[0]!, repositories, collected);
+      ({ plan: buildPlan(requestedBy, input, draft, planId, repositories, collected), reason }));
+    const primary = buildPlan(requestedBy, input, candidate, input.planIds[0]!, repositories, collected);
     const options = rejected.map(({ plan, reason }) => ({ candidate: artifact(plan), reason }))
       .sort(byKey(item => item.candidate.plan.path.planId));
     primary.planning.alternatives = options.map(({ candidate: option, reason }) => ({

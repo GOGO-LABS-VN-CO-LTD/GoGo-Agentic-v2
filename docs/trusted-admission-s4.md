@@ -54,10 +54,31 @@ Dùng fixture và nhánh thử Owner đã duyệt. Giữ một bản chụp cho 
 - Với A2/A3, giữ branch rule và App pin đang có hiệu lực trên nhánh thử. Ghi lại revoke, expiry, invalidator offline/trễ, completion đến muộn hoặc lặp, policy đổi ở cùng SHA, và lần merge gửi trước nhưng GitHub xử lý sau deadline. Ghi timestamp tại GitHub, check IDs, merge request/result và branch ref trước/sau. Đo riêng UI, API và auto-merge/merge queue nếu những đường này được bật. Bằng chứng phải xác định được đường bị khóa hoặc chặn ở thời điểm cập nhật ref. Nếu chưa có điểm kiểm authorization ở thời điểm đó, ghi **BLOCKED** và giữ O-3 đóng.
 
 ```bash
-gh workflow run trusted-admission-e2e.yml --ref develop \
-  -f scenario=app -f branch=develop -f pull_request="$pr" -f candidate_sha="$head" \
-  -f app_ready=true -f app_expected=failure -f prior_run="$success_snapshot"
+app_snapshot() {
+  gh workflow run trusted-admission-e2e.yml \
+    -R GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2 --ref develop \
+    -f scenario=app -f branch=develop -f pull_request="$pr" \
+    -f candidate_sha="$head" -f app_ready=true "$@"
+}
+
+app_snapshot -f app_expected=success
+# After expiry invalidation, on the same fixture and SHA
+app_snapshot -f app_expected=failure -f prior_run="$success_snapshot"
+# On the approved duplicate-check fixture
+app_snapshot -f app_expected=newest-failed
 ```
+
+### Evidence cho V2-002 · Refs #3
+
+| AC ID | Evidence | Trạng thái |
+| --- | --- | --- |
+| `#3:Acceptance criteria / 2.01` | Vector `V1/.github/workflows/ci.yml/01` đối chiếu event PR và push vào `develop`/`master`, quyền `contents: read` và SHA checkout chính xác trong CI. Legacy aggregate xanh nhưng verifier từ chối protected executor thiếu host gate ở run `45992509396`. [Parity inventory](parity/v1-parity-inventory.md#tracked-repo-operations-and-contracts) · [CI](../.github/workflows/ci.yml) · [Run 45992509396](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/actions/runs/45992509396) | **OPEN DEV**. Phép aggregate-only PASS. Còn thiếu receipt workload Mac tương thích và evidence cho các vector áp dụng còn lại. |
+| `#3:Acceptance criteria / 2.03` | Receipt [#162, head `b9d82de`](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/pull/162). Approval `a88b429c97397e490538a2709fc4f89e` → generation 3 admit/CLEAN → snapshot success [`46027965254`](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/actions/runs/46027965254) → revoke, ledger tombstone `140606694875` → snapshot failure [`46028719696`](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/actions/runs/46028719696) với `prior_run=46027965254`. Cùng canonical ID chuyển failure và PR về BLOCKED. `140606694875` là ID của ledger tombstone. | **PASS revoke #162** theo receipt. **PASS offline** cho regression S4 và `sweep()` tại ngưỡng hạ sớm. **BLOCKED** live expiry và live `newest-failed`. CI trên exact PR head còn chờ. |
+| `#3:Acceptance criteria / 2.04` | Request mới trên cùng SHA gọi `markPending()` để hạ success. Completion cũ giữ trạng thái pending. Chỉ receipt bind request mới được admit. Các test `TA3-F-04` và `TA3-F-08` chứng minh fence và journal giữ request, generation, executor và proof sau khi hạ. [Publisher tests](../test/tools/trusted-admission-publisher.test.ts) | **OPEN DEV**. Replay và journal PASS offline. Còn thiếu chuỗi evidence nối material replan cụ thể với request thay thế, fence và evidence cũ còn truy xuất được. |
+
+Regression S4 chạy qua `appCheckTransition()` mà `appEvidence()` gọi. Trên logic `da76b10`, snapshot trước chỉ có `A` canonical success, snapshot sau có `B > A` canonical failure và read-back của `A` là retired failure. FAIL-before trả `Missing expected rejection.` Sau fix, replay từ chối `B`. Hai positive control đều PASS trước và sau fix (`A` success → `A` failure và snapshot duplicate `[A,B]` → giữ `B`, retire `A`). Test nằm trong [trusted-admission-workflow](../test/tools/trusted-admission-workflow.test.ts). Unit expiry đi qua `sweep()` trong [trusted-admission-publisher](../test/tools/trusted-admission-publisher.test.ts).
+
+**Owner · Live dispatch BLOCKED.** Đặt `pr` và `head` thành PR mở đã duyệt và full SHA cố định. Với expiry, chụp success khi approval của fixture còn hiệu lực và lưu run ID vào `success_snapshot`. Sau invalidator, dùng cùng PR/SHA và đối chiếu reason, deadline, cùng canonical ID, generation của chuyển trạng thái và ledger không có revoke mới. Run `46027965254` chỉ dùng cho #162. Với `newest-failed`, dùng fixture có sẵn hai check cùng App/tên/SHA, ID cũ success và ID cao hơn failure. Lưu kết quả `filter=latest` cho fixture đó.
 
 ## DoD và evidence cần thu
 

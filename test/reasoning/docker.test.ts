@@ -7,6 +7,7 @@ import { availableParallelism, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Worker } from 'node:worker_threads';
+import { ZodError } from 'zod';
 import { cliArgs } from '../../src/reasoning/routes.ts';
 import { PRE_TURN_AUTH_EXIT } from '../../src/launcher/pins.ts';
 import { dockerClient, dockerInspectAbsentOutput, dockerObjectAbsent, DockerLauncher, LauncherError,
@@ -124,6 +125,9 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
   let scratchOptions = 'rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=256m';
   let tempOptions = 'rw,nosuid,nodev,noexec,size=16m';
   let volumeInspectFault: 'timeout' | 'malformed' | undefined;
+  let duplicateImageRows = false;
+  let malformedCreate: 'holder' | 'helper' | 'agent' | undefined;
+  const malformedId = 'truncated-container-id';
   let volumeMissingStyle: 'legacy' | 'daemon-get' | 'wrong-name' = 'daemon-get';
   let volumeListOverride: string | undefined;
   let volumeCreateLostAck = false;
@@ -152,7 +156,10 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     let output = '';
     let code = 0;
     if (args[0] === 'info') output = 'fixture-daemon';
-    if (args[0] === 'image') output = JSON.stringify([{ Id: image, Config: { Entrypoint: fixtureEntrypoint } }]);
+    if (args[0] === 'image') {
+      const observed = { Id: image, Config: { Entrypoint: fixtureEntrypoint } };
+      output = JSON.stringify(duplicateImageRows ? [observed, observed] : [observed]);
+    }
     if (args[0] === 'volume' && args[1] === 'inspect') {
       if (volumeInspectFault === 'timeout') return { code: null, output: '', interrupted: true, timedOut: true };
       if (volumeInspectFault === 'malformed') return { code: 0, output: '{}', interrupted: false };
@@ -180,7 +187,7 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
       output = volumeListOverride ?? (volumeExists ? volumeName : '');
     }
     if (args[0] === 'run') {
-      if (args.includes('credential-hold')) { holderCreated = true; output = holderId; }
+      if (args.includes('credential-hold')) { holderCreated = true; output = malformedCreate === 'holder' ? malformedId : holderId; }
       else if (args.includes('--entrypoint')) {
         assert.equal(options?.input, undefined);
         assert.ok(options?.signal);
@@ -192,12 +199,12 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     }
     if (args[0] === 'create' && args.includes('credential-write')) {
       helperCreated = true;
-      output = helperId;
+      output = malformedCreate === 'helper' ? malformedId : helperId;
     } else if (args[0] === 'create') {
       if (rejectedRuns-- > 0) return { code: 125, output: '', stderr: mountError, interrupted: false };
       agentCreated = true;
       listedContainer = containerId;
-      output = containerId;
+      output = malformedCreate === 'agent' ? malformedId : containerId;
     }
     if (args[0] === 'start' && args.at(-1) === helperId) {
       assert.equal(helperCreated, true);
@@ -530,6 +537,46 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
       }
     });
   });
+
+  await t.test('GAP 184: prepare rejects a multi-row image inspect before any probe or create', async () => {
+    calls.length = 0;
+    duplicateImageRows = true;
+    try {
+      const error = await prepare().then(async prepared => {
+        await prepared.cleanup();
+        return null;
+      }, (error: unknown) => error);
+      assert.ok(calls.some(args => args[0] === 'image' && args[1] === 'inspect'));
+      assert.ok(!calls.some(args => ['exec', 'run', 'create'].includes(args[0]!)));
+      assert.match(String(error), /image_state_unverified/);
+    } finally { duplicateImageRows = false; }
+  });
+
+  for (const stage of ['holder', 'helper', 'agent'] as const) {
+    await t.test(`GAP 188: malformed ${stage} create ID stops before identity use`, async () => {
+      calls.length = 0;
+      const owner = launcher();
+      const prepared = await owner.prepare(turn, 'investigator', join(root, 'tree'), 'sample');
+      malformedCreate = stage;
+      try {
+        await assert.rejects(prepared.start(token, t.signal), error =>
+          error instanceof ZodError && error.issues.some(issue => issue.path.length === 0 && issue.code === 'invalid_format'));
+        assert.equal(calls.some(args => args[0] === 'run' && args.includes('credential-hold')), true);
+        assert.equal(calls.some(args => args[0] === 'create' && args.includes('credential-write')), stage !== 'holder');
+        assert.equal(calls.some(args => args[0] === 'start' && args.at(-1) === helperId), stage === 'agent');
+        assert.equal(calls.some(args => args[0] === 'create' && !args.includes('credential-write')), stage === 'agent');
+        assert.equal(calls.some(args => args[0] === 'start' && args.at(-1) === containerId), false);
+        assert.equal(calls.some(args => args.includes(malformedId)), false);
+        assert.equal(owner.inventory.read(nonce)?.[`${stage}Id`], null);
+      } finally {
+        try { await prepared.cleanup(); } finally {
+          malformedCreate = undefined;
+          listedContainer = '';
+          volumeExists = holderCreated = agentCreated = helperCreated = false;
+        }
+      }
+    });
+  }
 
   await t.test('malformed tmpfs assignment fails the stopped agent inspection', async () => {
     agentTmpfsHostMounts = [

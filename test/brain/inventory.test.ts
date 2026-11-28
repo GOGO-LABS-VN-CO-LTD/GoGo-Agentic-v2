@@ -183,3 +183,32 @@ void test('D2 restore rejects absent and stale proof, pin changes, and zero-row 
   await recovery.confirmRestore(staged);
   assert.equal(opened, true);
 });
+
+void test('commissioning CLI rejects an invalid challenge before reading the database secret', async t => {
+  const { spawnSync } = await import('node:child_process');
+  const dir = await mkdtemp(join(tmpdir(), 'brain-commission-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const request = join(dir, 'request.json');
+  const secret = join(dir, 'postgres-uri');
+  await writeFile(request, JSON.stringify({ head: { sequence: 0, hash: '0'.repeat(64) },
+    incarnation: 1, challenge: 'invalid-uuid' }));
+  const probe = `
+    import fs from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    const original = fs.readFile;
+    fs.readFile = (file, ...options) => {
+      if (file !== process.argv[2]) return original(file, ...options);
+      process.stderr.write('unexpected database secret read\\n');
+      return Promise.reject(new Error('unexpected database secret read'));
+    };
+    syncBuiltinESMExports();
+  `;
+  const cli = join(import.meta.dirname, '../../src/persistence/brain-inventory-commission.ts');
+  const result = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'),
+    '--import', 'data:text/javascript,' + encodeURIComponent(probe),
+    cli, secret, join(dir, 'inventory'), join(dir, 'signature'), request], { encoding: 'utf8', timeout: 5_000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, 'brain_inventory_verifier_failed\n');
+});

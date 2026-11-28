@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -184,6 +184,17 @@ void test('D2b-2 recovery makes an ambiguous GID slot reusable', async t => {
   assert.equal(await dispatch.run(() => Promise.resolve({ close() {}, arm: () => Promise.resolve('accepted') }),
     t.signal).catch((error: unknown) => error instanceof Error ? error.message : error), 'accepted',
   'next dispatch can use the reconciled slot');
+});
+
+void test('dispatch journal distinguishes missing metadata from corrupt on-disk metadata', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'prepared-dispatch-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const journal = fileDispatchJournal(dir);
+  assert.equal(await journal.read(gid), undefined);
+  await journal.record(metadata);
+  assert.deepEqual(await journal.read(gid), metadata);
+  await writeFile(join(dir, gid), JSON.stringify({ ...metadata, xid: Number(metadata.xid) }));
+  await assert.rejects(journal.read(gid), { name: 'ZodError' });
 });
 
 void test('recovery matches journal, instance, owner, database and XID only after a sender fence', async t => {

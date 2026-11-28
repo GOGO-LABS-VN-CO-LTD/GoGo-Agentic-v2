@@ -147,7 +147,10 @@ export function brainWorld(text = 'Committed revision proof.') {
       const subject = state.assignments.get(execution.participantId);
       // The resolver trusts the platform's Activity identity, never the caller.
       if (!state.active || !subject || execution.temporal.workflowId !== state.workflowId) return Promise.resolve(undefined);
-      return Promise.resolve({ context: authenticate(execution.path, subject), execution: state.execution(execution) });
+      return Promise.resolve({
+        context: authenticate(execution.path, subject), execution: state.execution(execution),
+        recordScopeDenial: () => assert.fail('unexpected scope denial'),
+      });
     } },
     policy(context, _execution, request) {
       const principal = context.principal.subject.principalId;

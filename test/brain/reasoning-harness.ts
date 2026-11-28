@@ -6,6 +6,7 @@ import type { TestContext } from 'node:test';
 import { MockActivityEnvironment } from '@temporalio/testing';
 import type { BrainTurnOutcome, BrainTurns } from '../../src/brain/activity.ts';
 import { EvidenceFailure } from '../../src/context/collection.ts';
+import { ContextCollector } from '../../src/context/collection.ts';
 import type { Collected, ScopedEvidence } from '../../src/context/collection.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { DockerLauncher } from '../../src/launcher/docker.ts';
@@ -13,13 +14,14 @@ import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { critiqueRequests } from '../../src/planning/critique.ts';
 import type { PlanCritic } from '../../src/planning/critique.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
+import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import { createReasoningActivity } from '../../src/reasoning/activity.ts';
 import { createProductionReasoning } from '../../src/reasoning/root.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
 import type { Role } from '../../src/reasoning/routes.ts';
-import { parseTurn } from '../../src/reasoning/store.ts';
-import type { Checkpoint, ReasoningStore } from '../../src/reasoning/store.ts';
+import { parseTurn, ReasoningStore } from '../../src/reasoning/store.ts';
+import type { Checkpoint } from '../../src/reasoning/store.ts';
 import { reasoningActivities } from '../../src/temporal/activities.ts';
 import type { GoalOrder } from '../../src/temporal/store.ts';
 import { authenticate, effectAuthority, epoch, gogo, hash, planAuthority, start } from '../contracts/fixtures.ts';
@@ -48,7 +50,8 @@ function turnFor(role: Role, input: ScopedEvidence, critiqueRequestDigest?: stri
 
 // `production` builds the Activity through the src composition root, which writes the durable audit through this
 // broker as `context` (the reasoning worker's own). Outcomes are captured only after their audit transaction commits.
-export type Production = { broker: Pick<ConnectionBroker, 'run'>; context?: TenantContext; auditTimeoutMs?: number };
+export type Production = { broker: Pick<ConnectionBroker, 'run'>; context?: TenantContext; auditTimeoutMs?: number;
+  foreignStoreEvidence?: () => never };
 
 // Wraps the audit broker: an outcome counts as used by the turn only once its BrainRecord transaction committed.
 function committed(broker: Pick<ConnectionBroker, 'run'>, outcomes: BrainTurnOutcome[]): ConnectionBroker {
@@ -85,12 +88,12 @@ export async function harness(t: TestContext, role: Role,
     brainAclRevision: hash, lineage: [], contentDigest: world.evidence.ref.digest } };
   const calls = { stages: [] as string[], reserve: 0, checkpoints: [] as Checkpoint[], notices: [] as string[], noticeProviders: [] as unknown[], apiTurn: 0,
     finish: 0, defer: 0, prepare: 0, effects: 0, planDigests: 0, recipients: 0 };
-  const store = {
-    context: options.production?.context ?? authenticate('worker'),
+  const methods = {
     load: () => Promise.resolve({ kind: 'ready' as const, turn, ownerTask: { objective: 'Read the frozen Brain evidence.' }, prePlan: true }),
     evidence: <T>(_path: unknown, _args: unknown, stage: string, signal: AbortSignal,
       consume: (items: readonly Collected[], signal: AbortSignal) => T | Promise<T>) => {
       calls.stages.push(stage);
+      if (options.production?.foreignStoreEvidence) options.production.foreignStoreEvidence();
       if (stage === 'assembly' && options.stopAtAssembly) return Promise.reject(new EvidenceFailure('stale_evidence'));
       return Promise.resolve(consume([item], signal));
     },
@@ -108,6 +111,9 @@ export async function harness(t: TestContext, role: Role,
     },
     hasPreparation: () => Promise.resolve(true),
   };
+  const context = options.production?.context ?? authenticate('worker');
+  const collector = options.production?.foreignStoreEvidence ? brainWorld(options.text).collector : world.collector;
+  const store = { context, collector, ...methods } as unknown as ReasoningStore;
   const fail = () => assert.fail('unexpected launch, effect or persistence path');
   const root = await realpath(await mkdtemp(join(tmpdir(), 'v2-brain-reasoning-')));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -128,7 +134,7 @@ export async function harness(t: TestContext, role: Role,
   };
   const deps = {
     effectPolicy: { grant: fail, gate: { authorizeIn: fail, checkIn: fail, withAuthorizedIn: fail, requireAuthorizedOperation: fail } },
-    store: store as unknown as ReasoningStore, slots, launcher, root, window: 'fixture',
+    slots, launcher, root, window: 'fixture',
     broker: new ConnectionBroker({ connect: fail, end: fail }, { head: fail }),
     // Effect dispatch, plan approval digests and handoff recipients are the paths a tool call or
     // approval would take. Each is counted and fails the turn if reached.
@@ -144,11 +150,26 @@ export async function harness(t: TestContext, role: Role,
     }) },
   };
   const production = options.production;
-  const run = production
-    ? await createProductionReasoning({ ...deps, broker: committed(production.broker, outcomes), brainPorts: world.ports,
-      collector: world.collector, brainOptions: { now: () => world.state.now },
-      ...(production.auditTimeoutMs === undefined ? {} : { auditTimeoutMs: production.auditTimeoutMs }) })
-    : await createReasoningActivity({ ...deps, brain });
+  const createRun = () => {
+    if (!production) return createReasoningActivity({ ...deps, store, brain });
+    const live = { ...deps, broker: committed(production.broker, outcomes), brainPorts: world.ports,
+      brainOptions: { now: () => world.state.now },
+      ...(production.auditTimeoutMs === undefined ? {} : { auditTimeoutMs: production.auditTimeoutMs }) };
+    if (production.foreignStoreEvidence) {
+      // Exercise the retired API on both revisions with the same caller and input.
+      return createProductionReasoning({ ...live, store, collector: world.collector } as unknown as Parameters<typeof createProductionReasoning>[0]);
+    }
+    for (const name of Object.keys(methods) as (keyof typeof methods)[]) {
+      t.mock.method(ReasoningStore.prototype, name, methods[name]);
+    }
+    t.mock.method(ContextCollector.prototype, 'use', world.collector.use.bind(world.collector));
+    return createProductionReasoning({ ...live, context, encryption: new ArtifactEncryption(fail), keyId: 'fixture-key',
+      commands: { recordReasoningNotice: fail }, artifactAccess: {
+        purposes: { read: 'reason-read', export: 'reason-export' }, receipt: fail,
+        policy: { gate: { authorize: fail, authorizeIn: fail }, grant: fail },
+      } });
+  };
+  const run = await createRun();
   const path = { scope: goal.scope, goalId: goal.goalId };
   const order = {
     candidate: () => Promise.resolve({ status: 'ready', path }),

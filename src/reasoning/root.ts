@@ -2,12 +2,16 @@ import { createBrainTurns } from '../brain/activity.ts';
 import type { BrainExecutionResolver, BrainRoutes, BrainSnapshots, BrainTurns } from '../brain/activity.ts';
 import type { CredentialProvider } from '../brain/adapter.ts';
 import type { ActivityBrainAuthority } from '../brain/call.ts';
+import { goalArtifactCollector } from '../context/artifacts.ts';
+import type { GoalArtifactAccess } from '../context/artifacts.ts';
 import type { ContextCollector } from '../context/collection.ts';
 import { PostgresBrainAudit } from '../persistence/brain-audit.ts';
 import type { RunReasoning } from '../temporal/activities.ts';
 import { createReasoningActivity } from './activity.ts';
+import { ReasoningStore } from './store.ts';
 
 type ReasoningConfig = Parameters<typeof createReasoningActivity>[0];
+type StoreArgs = ConstructorParameters<typeof ReasoningStore>;
 
 // The live Brain inputs of the production composition. Each one is a required port; this root never substitutes a
 // default, a fallback or the explicit opt-out constant. Owning slices (G4 #74 merged PolicyGate and PrincipalBroker;
@@ -51,14 +55,18 @@ export function createProductionBrain(ports: BrainPorts, collector: ContextColle
 }
 
 // The production composition root of the reasoning Activity. Every turn (builder, critique slot, resume, handoff and
-// scheduled turn) passes the live Brain gate; `brain` is set last so no other field can replace it. The root builds
-// the durable audit itself from the reasoning worker's broker and context, so no caller can substitute a sink.
-export function createProductionReasoning(config: Omit<ReasoningConfig, 'brain'> & {
-  brainPorts: BrainPorts; collector: ContextCollector; brainOptions?: Parameters<typeof createProductionBrain>[3];
+// scheduled turn) passes the live Brain gate. The root builds the store and Brain with one protected collector,
+// and builds the durable audit from the reasoning worker's broker and context.
+export function createProductionReasoning(config: Omit<ReasoningConfig, 'brain' | 'store'> & {
+  brainPorts: BrainPorts; brainOptions?: Parameters<typeof createProductionBrain>[3];
+  context: StoreArgs[1]; encryption: StoreArgs[3]; keyId: StoreArgs[4]; commands: StoreArgs[5]; artifactAccess: GoalArtifactAccess;
   auditTimeoutMs?: number;
 }): Promise<RunReasoning> {
-  const { brainPorts, collector, brainOptions, auditTimeoutMs, ...reasoning } = config;
-  const audit = new PostgresBrainAudit(reasoning.broker, reasoning.store.context, auditTimeoutMs);
+  if ('store' in config || 'collector' in config) throw new Error('reasoning_external_store');
+  const { brainPorts, brainOptions, auditTimeoutMs, context, encryption, keyId, commands, artifactAccess, ...reasoning } = config;
+  const collector = goalArtifactCollector(reasoning.broker, encryption.open.bind(encryption), artifactAccess);
+  const store = new ReasoningStore(reasoning.broker, context, collector, encryption, keyId, commands);
+  const audit = new PostgresBrainAudit(reasoning.broker, context, auditTimeoutMs);
   const brain = createProductionBrain(brainPorts, collector, audit, brainOptions);
-  return createReasoningActivity({ ...reasoning, brain });
+  return createReasoningActivity({ ...reasoning, store, brain });
 }

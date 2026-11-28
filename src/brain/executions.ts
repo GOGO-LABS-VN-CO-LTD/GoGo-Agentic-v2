@@ -2,8 +2,8 @@ import { scopeKey } from '../persistence/postgres.ts';
 import { canonicalDigest, sha256 } from '../contracts/digests.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { AGENT_ROLES } from '../contracts/policy.ts';
-import { DomainDenial, sameGoal, sameScope, sameSubject } from '../contracts/scope.ts';
-import type { GoalPath, Subject } from '../contracts/scope.ts';
+import { deny, sameGoal, sameScope, sameSubject } from '../contracts/scope.ts';
+import type { GoalPath, Scope, Subject } from '../contracts/scope.ts';
 import { goalKey, workflowKey } from '../persistence/commands.ts';
 import type { AuthenticatedIdentity, CredentialVerifier, PrincipalBroker } from '../persistence/policy.ts';
 import type { ConnectionBroker } from '../persistence/postgres.ts';
@@ -75,7 +75,7 @@ export function reasoningSegmentOrder(broker: Pick<ConnectionBroker, 'run'>, con
 // creator, and nothing is cached. The Temporal run, activity and attempt are recorded in the session ID, not compared.
 export function createBrainExecutions(config: {
   principals: Pick<PrincipalBroker<WorkerCredential>, 'resolve' | 'environmentId' | 'recordBrainReadDenial'>;
-  workerContext: TenantContext;
+  workerContext: (scope: Scope) => TenantContext | undefined;
   credentials: WorkerCredentialIssuer; assignments: BrainAssignments; order: BrainExecutionOrder;
 }): BrainExecutionResolver {
   const { principals, workerContext, assignments, order } = config;
@@ -85,43 +85,45 @@ export function createBrainExecutions(config: {
     async resolve(binding: ExecutionBinding, signal: AbortSignal, mintRequest?: BrainCallRequest) {
       signal.throwIfAborted();
       const { path, temporal } = binding;
-      const participant = participantOf(binding);
-      if (!participant || temporal.workflowId !== opaqueWorkflowId(workflowKey(principals.environmentId, path))) return;
+      let subject: Subject | undefined;
       try {
-        const subject = await assignments(path, participant, signal);
+        const participant = participantOf(binding);
+        if (!participant || temporal.workflowId !== opaqueWorkflowId(workflowKey(principals.environmentId, path))) {
+          return deny('invalid_principal_binding');
+        }
+        subject = await assignments(path, participant, signal);
         signal.throwIfAborted();
-        if (!subject || !await order(path, signal)) return;
+        if (!subject || !await order(path, signal)) return deny('invalid_principal_binding');
         signal.throwIfAborted();
         if (participant.kind === 'critic') {
           const builder = await assignments(path, { kind: 'plan-author', requestDigest: participant.requestDigest }, signal);
           signal.throwIfAborted();
-          if (!builder || builder.principalId === subject.principalId) return;
+          if (!builder || builder.principalId === subject.principalId) return deny('invalid_principal_binding');
         }
         const credential = mint({ channel: 'worker', externalId: workerExternalId(principals.environmentId, subject.principalId),
           sessionId: canonicalDigest(temporal) });
-        let context: TenantContext;
-        try {
-          context = await principals.resolve(credential, path.scope);
-        } catch (error) {
-          if (mintRequest && error instanceof DomainDenial && error.message === 'invalid_principal_binding') {
-            await principals.recordBrainReadDenial(workerContext, path.scope, mintRequest, 'invalid_principal_binding', signal);
-          }
-          throw error;
-        }
+        const context = await principals.resolve(credential, path.scope);
         signal.throwIfAborted();
         if (context.channel !== 'worker' || !agentRoles.has(context.principal.role) || !sameSubject(context.principal.subject, subject)
-            || !sameScope(context.principal.scope, path.scope)) return;
+            || !sameScope(context.principal.scope, path.scope)) return deny('invalid_principal_binding');
         const execution = { path: { scope: path.scope, goalId: path.goalId }, participantId: binding.participantId };
-        return sameGoal(execution.path, path)
-          ? { context, execution, proof: Object.freeze({
-            ...temporal, environmentId: principals.environmentId, callerScopeId: scopeKey(path.scope),
-            goalId: path.goalId, participantId: binding.participantId, deliveryAttemptId: binding.deliveryAttemptId,
-          }), recordScopeDenial: (request: BrainCallRequest, signal: AbortSignal) =>
-            principals.recordBrainReadDenial(context, path.scope, request, 'cross_scope_resource', signal) } : undefined;
+        if (!sameGoal(execution.path, path)) return deny('invalid_principal_binding');
+        return { context, execution, proof: Object.freeze({
+          ...temporal, environmentId: principals.environmentId, callerScopeId: scopeKey(path.scope),
+          goalId: path.goalId, participantId: binding.participantId, deliveryAttemptId: binding.deliveryAttemptId,
+        }), recordScopeDenial: (request: BrainCallRequest, signal: AbortSignal) =>
+          principals.recordBrainReadDenial(context, path.scope, request, 'cross_scope_resource', signal) };
       } catch (error) {
         signal.throwIfAborted();
-        if (refused(error)) return;
-        throw error;
+        if (!refused(error)) throw error;
+        if (mintRequest) {
+          // Attribute an execution refusal to the trusted worker for this Goal's scope.
+          // A failed receipt write must propagate and must never be retried here.
+          const context = workerContext(path.scope);
+          if (!context) throw new Error('policy_receipt_unavailable');
+          await principals.recordBrainReadDenial(context, path.scope, mintRequest, 'invalid_principal_binding', signal, subject);
+        }
+        return undefined;
       }
     },
   });

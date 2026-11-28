@@ -4,7 +4,7 @@ import { canonicalDigest, sha256 } from '../contracts/digests.ts';
 import { createTrustedAdapter, requireContext, TelegramAddressSchema, VerifiedSessionSchema } from '../contracts/identity.ts';
 import type { TenantContext, VerifiedSession } from '../contracts/identity.ts';
 import { deny, digest, id, PrincipalSchema, revision, ScopeSchema } from '../contracts/scope.ts';
-import type { Product, Scope } from '../contracts/scope.ts';
+import type { Product, Scope, Subject } from '../contracts/scope.ts';
 import { PolicyAuthoritySchema, policyRequestFields, rolePolicyDigest, RolePolicySchema } from '../contracts/policy.ts';
 import type { Operation, PolicyAuthority, PolicyDecision } from '../contracts/policy.ts';
 import { bindTenantSettings, ConnectionBroker, JournalHeadSchema, requireTransaction, scopeKey, scopeParts, tenantBinding,
@@ -172,17 +172,20 @@ export class PrincipalBroker<Credential> {
   // Use only the deny entry point and wait for its transaction to commit.
   async recordBrainReadDenial(context: TenantContext, callerScope: Scope,
     call: { brain: string; brainScope: Scope; correlationId: string },
-    code: 'invalid_principal_binding' | 'cross_scope_resource', signal: AbortSignal): Promise<void> {
+    code: 'invalid_principal_binding' | 'cross_scope_resource', signal: AbortSignal, deniedSubject?: Subject): Promise<void> {
     try {
       signal.throwIfAborted();
       requireContext(context, callerScope, context.scopeEpoch);
       if (context.channel !== 'worker') deny('invalid_principal_binding');
       const request = { version: 1 as const, operation: 'evidence.read', purpose: 'reason', correlationId: call.correlationId,
         resource: { scope: call.brainScope, kind: 'brain' as const, resourceId: call.brain } };
+      const { correlationId, ...fields } = policyRequestFields(request);
+      // A subject-bearing digest can be recomputed without knowing the correlation ID.
+      const requestDigest = canonicalDigest(deniedSubject ? { ...fields, callerScope, deniedSubject } : { ...fields, correlationId });
       const head = await this.head();
       await this.#writeDenial(context, head, {
-        decisionId: randomBytes(32).toString('hex'), requestDigest: canonicalDigest(policyRequestFields(request)),
-        targetDigest: canonicalDigest(request.resource), correlationId: request.correlationId,
+        decisionId: randomBytes(32).toString('hex'), requestDigest,
+        targetDigest: canonicalDigest(request.resource), correlationId,
       }, request.operation, code, null, signal);
     } catch (cause) {
       signal.throwIfAborted();

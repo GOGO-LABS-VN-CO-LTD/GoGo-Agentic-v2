@@ -4,20 +4,21 @@ import type { ExecutionBinding } from '../../src/brain/activity.ts';
 import { createBrainAuthority } from '../../src/brain/authority.ts';
 import type { BrainRegistrations } from '../../src/brain/authority.ts';
 import type { BrainCallRequest } from '../../src/brain/call.ts';
+import { createCallRegistry } from '../../src/brain/call.ts';
 import { createBrainExecutions, createWorkerCredentialIssuer, workerExternalId } from '../../src/brain/executions.ts';
 import type { BrainAssignmentLookup, WorkerCredential } from '../../src/brain/executions.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
-import { createTrustedAdapter } from '../../src/contracts/identity.ts';
+import { createTrustedAdapter, requireContext } from '../../src/contracts/identity.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import { deny, DomainDenial } from '../../src/contracts/scope.ts';
-import type { GoalPath, Subject } from '../../src/contracts/scope.ts';
+import type { GoalPath, Scope, Subject } from '../../src/contracts/scope.ts';
 import { workflowKey } from '../../src/persistence/commands.ts';
 import { PolicyDenied } from '../../src/persistence/policy.ts';
 import type { PolicyGate } from '../../src/persistence/policy.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
-import { epoch, gogo, owner, reviewer, worker } from '../contracts/fixtures.ts';
+import { epoch, gogo, owner, productB, reviewer, worker } from '../contracts/fixtures.ts';
 
 // G4 S6a-1 units: the Brain authority on PolicyGate and the execution resolver, with doubles for the gate and broker.
 // The PostgreSQL behaviour (receipts, identity bindings, revocation) is in test/integration/s6a1-brain.ts.
@@ -26,9 +27,9 @@ const path: GoalPath = { scope: gogo, goalId: 's6a1-goal' };
 const signal = new AbortController().signal;
 const brain = 's6a1-brain';
 const workerContext = (subject: Subject, channel: 'worker' | 'cli' = 'worker',
-  role: TenantContext['principal']['role'] = 'specialist'): TenantContext => createTrustedAdapter(() => ({
-  version: 1, channel, scopeEpoch: epoch, sessionId: 's6a1-session', boundScope: gogo, authenticatedActorId: subject.actorId,
-  selectedPrincipal: { version: 1, scope: gogo, role, subject },
+  role: TenantContext['principal']['role'] = 'specialist', scope: Scope = gogo): TenantContext => createTrustedAdapter(() => ({
+  version: 1, channel, scopeEpoch: epoch, sessionId: 's6a1-session', boundScope: scope, authenticatedActorId: subject.actorId,
+  selectedPrincipal: { version: 1, scope, role, subject },
 }))(null);
 const call: BrainCallRequest = { brain, brainScope: gogo, operation: 'retrieve', purpose: 'reason', deadline: Date.now() + 60_000,
   correlationId: 's6a1-correlation', budget: { requests: 1 } };
@@ -114,17 +115,29 @@ const criticBinding = (requestDigest = critique) => binding({
   role: 'challenger', participantId: `critic:${requestDigest}`, critiqueRequestDigest: requestDigest,
 });
 
-function executionWorld() {
+function executionWorld(goalPath = path) {
   const credentials = createWorkerCredentialIssuer();
   const state = {
     assigned: new Map<string, Subject>([['builder:investigator', worker], [`critic:${critique}`, reviewer]]),
     authors: new Map<string, Subject>([[critique, worker]]),
     order: true, resolves: 0, assignments: [] as BrainAssignmentLookup[], identities: [] as unknown[], credentials: [] as WorkerCredential[],
+    receiptAttempts: 0, writerUnavailable: false, receipts: [] as { scope: Scope; correlationId: string; deniedSubject: Subject | undefined }[],
     resolve: (subject: Subject): Promise<TenantContext> => Promise.resolve(workerContext(subject)),
   };
   const principals = {
     environmentId,
-    recordBrainReadDenial: () => Promise.reject(new Error('unexpected denial receipt')),
+    recordBrainReadDenial(context: TenantContext, scope: Scope, request: BrainCallRequest,
+      _code: string, _signal: AbortSignal, deniedSubject?: Subject) {
+      state.receiptAttempts++;
+      if (state.writerUnavailable) return Promise.reject(new Error('policy_receipt_unavailable'));
+      try {
+        requireContext(context, scope, epoch);
+      } catch (cause) {
+        return Promise.reject(new Error('policy_receipt_unavailable', { cause }));
+      }
+      state.receipts.push({ scope, correlationId: request.correlationId, deniedSubject });
+      return Promise.resolve();
+    },
     async resolve(credential: WorkerCredential) {
       state.resolves++;
       state.credentials.push(credential);
@@ -135,10 +148,10 @@ function executionWorld() {
     },
   };
   const executions = createBrainExecutions({
-    principals, credentials, workerContext: workerContext(worker),
+    principals, credentials, workerContext: scope => workerContext(worker, 'worker', 'service', scope),
     assignments: (goal, participant) => {
       state.assignments.push(participant);
-      assert.deepEqual(goal, path);
+      assert.deepEqual(goal, goalPath);
       if (participant.kind === 'plan-author') return Promise.resolve(state.authors.get(participant.requestDigest));
       const key = participant.kind === 'critic' ? `critic:${participant.requestDigest}` : `builder:${participant.role}`;
       return Promise.resolve(state.assigned.get(key));
@@ -147,6 +160,55 @@ function executionWorld() {
   });
   return { executions, state, credentials };
 }
+
+function mint(world: ReturnType<typeof executionWorld>, execution: ExecutionBinding, request = call) {
+  return createCallRegistry({
+    resolve: (s, mintRequest) => world.executions.resolve(execution, s, mintRequest),
+    authorize: () => assert.fail('execution denial must precede policy authorization'),
+  }).mint(request, signal);
+}
+
+void test('S6a-1 mint: missing Product B binding records one refusal in Product B', async () => {
+  const bPath = { ...path, scope: productB };
+  const world = executionWorld(bPath);
+  world.state.resolve = () => deny('invalid_principal_binding');
+  await assert.rejects(mint(world, binding({ path: bPath, temporal: {
+    ...binding().temporal, workflowId: opaqueWorkflowId(workflowKey(environmentId, bPath)),
+  } }), { ...call, brainScope: productB }), /brain_call_denied/);
+  assert.equal(world.state.receiptAttempts, 1);
+  assert.deepEqual(world.state.receipts, [{ scope: productB, correlationId: call.correlationId, deniedSubject: worker }]);
+});
+
+void test('S6a-1 mint: execution denials record exactly one receipt', async t => {
+  const cases: [string, (world: ReturnType<typeof executionWorld>) => ExecutionBinding, boolean][] = [
+    ['foreign workflow', () => binding({ temporal: { ...binding().temporal, workflowId: opaqueWorkflowId('f'.repeat(64)) } }), false],
+    ['invalid participant', () => binding({ participantId: 'builder:other' }), false],
+    ['unassigned participant', world => { world.state.assigned.delete('builder:investigator'); return binding(); }, false],
+    ['no running segment', world => { world.state.order = false; return binding(); }, true],
+    ['wrong role', world => {
+      world.state.resolve = subject => Promise.resolve(workerContext(subject, 'worker', 'employee'));
+      return binding();
+    }, true],
+    ['wrong subject', world => { world.state.resolve = () => Promise.resolve(workerContext(reviewer)); return binding(); }, true],
+  ];
+  for (const [label, arrange, assigned] of cases) {
+    await t.test(label, async () => {
+      const world = executionWorld();
+      await assert.rejects(mint(world, arrange(world)), /brain_call_denied/);
+      assert.equal(world.state.receiptAttempts, 1);
+      assert.deepEqual(world.state.receipts, [{ scope: gogo, correlationId: call.correlationId, deniedSubject: assigned ? worker : undefined }]);
+    });
+  }
+});
+
+void test('S6a-1 mint: missing binding and receipt writer failure fail closed without a second write', async () => {
+  const world = executionWorld();
+  world.state.resolve = () => deny('invalid_principal_binding');
+  world.state.writerUnavailable = true;
+  await assert.rejects(mint(world, binding()), /policy_receipt_unavailable/);
+  assert.equal(world.state.receiptAttempts, 1);
+  assert.deepEqual(world.state.receipts, []);
+});
 
 void test('S6a-1 executions: builder and critic resolve separately through a branded worker credential', async () => {
   const { executions, state } = executionWorld();

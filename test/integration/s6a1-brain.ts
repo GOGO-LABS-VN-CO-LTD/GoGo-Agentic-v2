@@ -18,7 +18,7 @@ import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { Grant, GrantRef } from '../../src/contracts/expansion.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
-import { sameGoal } from '../../src/contracts/scope.ts';
+import { sameGoal, sameScope } from '../../src/contracts/scope.ts';
 import type { GoalPath, Scope, Subject } from '../../src/contracts/scope.ts';
 import { workflowKey } from '../../src/persistence/commands.ts';
 import { FileDenialJournal, Recovery } from '../../src/persistence/journal.ts';
@@ -40,18 +40,21 @@ const future = '2999-01-01T00:00:00Z';
 const env = fixtureDeployment.environmentId;
 const brain = 's6a1-brain';
 const path: GoalPath = { scope: gogo, goalId: 's6a1-goal' };
+const bPath: GoalPath = { ...path, scope: productB };
 const critique = 'c'.repeat(64);
 type Seat = { scope: Scope; role: 'owner' | 'employee' | 'service' | 'specialist'; privileges: string[]; channel: 'cli' | 'worker' };
 const SEATS = {
   owner: { scope: gogo, role: 'owner', privileges: ['read', 'command', 'goal_read'], channel: 'cli' },
   bOwner: { scope: productB, role: 'owner', privileges: ['read', 'command', 'goal_read'], channel: 'cli' },
   service: { scope: gogo, role: 'service', privileges: ['read', 'command', 'goal_read'], channel: 'worker' },
+  bService: { scope: productB, role: 'service', privileges: ['read', 'command', 'goal_read'], channel: 'worker' },
   builder: { scope: gogo, role: 'specialist', privileges: ['read'], channel: 'worker' },
   critic: { scope: gogo, role: 'specialist', privileges: ['read'], channel: 'worker' },
   ungranted: { scope: gogo, role: 'specialist', privileges: ['read'], channel: 'worker' },
   employee: { scope: gogo, role: 'employee', privileges: ['read'], channel: 'worker' },
   cliOnly: { scope: gogo, role: 'specialist', privileges: ['read'], channel: 'worker' },
   bAgent: { scope: productB, role: 'specialist', privileges: ['read'], channel: 'worker' },
+  bCliOnly: { scope: productB, role: 'specialist', privileges: ['read'], channel: 'worker' },
 } as const satisfies Record<string, Seat>;
 type Name = keyof typeof SEATS;
 const subjectOf = (name: Name): Subject => ({ actorId: 's6a1-' + name, principalId: 's6a1-' + name });
@@ -96,8 +99,8 @@ async function setup(db: S6a1Database) {
     }
   });
   // Owners and the reasoning worker's own service context use the fixture binding; agents are bound below.
-  const contexts = {} as Record<'owner' | 'bOwner' | 'service', TenantContext>;
-  for (const name of ['owner', 'bOwner', 'service'] as const) {
+  const contexts = {} as Record<'owner' | 'bOwner' | 'service' | 'bService', TenantContext>;
+  for (const name of ['owner', 'bOwner', 'service', 'bService'] as const) {
     await provision(db.admin, sql => seedFixtureIdentity(sql, authenticate(name)));
     contexts[name] = await resolveFixtureIdentity(db.admin, authenticate(name), journal);
   }
@@ -112,6 +115,7 @@ async function setup(db: S6a1Database) {
   for (const name of ['builder', 'critic', 'ungranted', 'employee'] as const) await bind(contexts.owner, name);
   await bind(contexts.owner, 'cliOnly', 'cli');
   await bind(contexts.bOwner, 'bAgent');
+  await bind(contexts.bOwner, 'bCliOnly', 'cli');
   const grants = { builder: readGrant('builder', contexts.owner), critic: readGrant('critic', contexts.owner),
     cliOnly: readGrant('cliOnly', contexts.owner), employee: readGrant('employee', contexts.owner) };
   await provision(db.admin, async sql => {
@@ -123,12 +127,17 @@ async function setup(db: S6a1Database) {
   await running(db.admin, true);
   const assigned = new Map<string, Subject>([['builder:investigator', subjectOf('builder')],
     [`critic:${critique}`, subjectOf('critic')], [`plan-author:${critique}`, subjectOf('builder')]]);
+  const bAssigned = new Map<string, Subject>([['builder:investigator', subjectOf('bAgent')]]);
   const assignments: BrainAssignments = (goal, lookup) => {
     const key = lookup.kind === 'builder' ? `builder:${lookup.role}` : `${lookup.kind}:${lookup.requestDigest}`;
-    return Promise.resolve(sameGoal(goal, path) ? assigned.get(key) : undefined);
+    return Promise.resolve(sameGoal(goal, bPath) ? bAssigned.get(key) : sameGoal(goal, path) ? assigned.get(key) : undefined);
   };
-  const executions = createBrainExecutions({ principals, credentials, assignments, workerContext: contexts.service,
-    order: reasoningSegmentOrder(fixtureBroker(db.app, journal, true), contexts.service) });
+  const broker = fixtureBroker(db.app, journal, true);
+  const order = reasoningSegmentOrder(broker, contexts.service);
+  const bOrder = reasoningSegmentOrder(broker, contexts.bService);
+  const executions = createBrainExecutions({ principals, credentials, assignments,
+    workerContext: scope => [contexts.service, contexts.bService].find(context => sameScope(context.principal.scope, scope)),
+    order: (goal, signal) => (sameGoal(goal, bPath) ? bOrder : order)(goal, signal) });
   const spy = { registrations: 0, allowed: 0, refusal: undefined as Error | undefined };
   const registrations: BrainRegistrations = () => {
     spy.registrations++;
@@ -149,16 +158,16 @@ async function setup(db: S6a1Database) {
      WHERE correlation_id=$1 ORDER BY recorded_at`, [correlationId])).rows as {
     outcome: string; code: string; operation: string; binding_kind: string | null; principal_id: string; channel: string;
     scope_id: string; actor_id: string; role: string; request_digest: string; target_digest: string; grant_id: string | null }[]);
-  return { admin, principals, credentials, contexts, executions, policy, spy, assigned, grants, receipts,
+  return { admin, principals, contexts, executions, policy, spy, assigned, bAssigned, grants, receipts,
     cleanup: () => rm(directory, { recursive: true, force: true }) };
 }
 
 // The Goal's reasoning segment. Seeded without its workflow history (foreign keys off for this fixture row only).
-async function running(admin: ConnectionPool, on: boolean) {
+async function running(admin: ConnectionPool, on: boolean, goal = path) {
   await withConnection(admin, client => transaction(client, async sql => {
     await sql.query('SET LOCAL session_replication_role = replica');
     await sql.query(`INSERT INTO v2.reasoning_segments (scope_id,goal_id,sequence,status) VALUES ($1,$2,1,$3)
-      ON CONFLICT (scope_id,goal_id,sequence) DO UPDATE SET status=EXCLUDED.status`, [scopeKey(path.scope), path.goalId,
+      ON CONFLICT (scope_id,goal_id,sequence) DO UPDATE SET status=EXCLUDED.status`, [scopeKey(goal.scope), goal.goalId,
       on ? 'running' : 'complete']);
   }));
 }
@@ -171,20 +180,28 @@ const criticBinding: ExecutionBinding = { ...builderBinding, role: 'challenger',
 const request = (correlationId: string): BrainCallRequest => ({ brain, brainScope: gogo, operation: 'retrieve', purpose: 'reason',
   deadline: Date.now() + 120_000, correlationId, budget: { requests: 1 } });
 
-async function assertDeny(f: Fixture, correlationId: string, who: Name, scope: Scope, code: string) {
+async function assertDeny(f: Fixture, correlationId: string, who: Name, scope: Scope, code: string,
+  details: { deniedSubject?: Subject | undefined; grant?: GrantRef } = {}) {
   const rows = await f.receipts(correlationId);
   assert.equal(rows.length, 1, `${correlationId}: committed receipts`);
   const { actorId, principalId } = subjectOf(who);
-  const target = canonicalDigest({ scope, kind: 'brain', resourceId: brain });
+  const callerScope = SEATS[who].scope;
+  const resource = { scope, kind: 'brain', resourceId: brain };
+  const target = canonicalDigest(resource);
+  const requestDigest = canonicalDigest({ version: 1, operation: 'evidence.read', purpose: 'reason', resource,
+    grant: details.grant ?? null, approval: null, expectedRevision: null,
+    ...(details.deniedSubject ? { callerScope, deniedSubject: details.deniedSubject } : { correlationId }) });
   assert.deepEqual(rows.map(row => [row.outcome, row.code, row.operation, row.scope_id, row.actor_id, row.principal_id,
-    row.role, row.channel, row.target_digest, row.binding_kind, row.grant_id]),
-  [['deny', code, 'evidence.read', scopeKey(gogo), actorId, principalId, SEATS[who].role, 'worker', target, null, null]]);
+    row.role, row.channel, row.request_digest, row.target_digest, row.binding_kind, row.grant_id]),
+  [['deny', code, 'evidence.read', scopeKey(callerScope), actorId, principalId, SEATS[who].role, 'worker',
+    requestDigest, target, null, details.grant?.grantId ?? null]]);
 }
 
 export async function s6a1BrainCases(t: TestContext, db: S6a1Database) {
   const f = await setup(db);
   const signal = new AbortController().signal;
-  const registry = () => createCallRegistry({ resolve: (s, call) => f.executions.resolve(builderBinding, s, call), authorize: f.policy });
+  const registry = (binding = builderBinding) =>
+    createCallRegistry({ resolve: (s, call) => f.executions.resolve(binding, s, call), authorize: f.policy });
   try {
     await t.test('S6a-1 builder and critic resolve to different worker principals, re-resolved on every call', async () => {
       const builder = await f.executions.resolve(builderBinding, signal);
@@ -212,10 +229,34 @@ export async function s6a1BrainCases(t: TestContext, db: S6a1Database) {
       f.spy.registrations = 0;
       try {
         await assert.rejects(registry().mint(request(correlationId), signal), { message: 'brain_call_denied' });
-        await assertDeny(f, correlationId, 'service', gogo, 'invalid_principal_binding');
+        await assertDeny(f, correlationId, 'service', gogo, 'invalid_principal_binding', { deniedSubject: subjectOf('cliOnly') });
         assert.equal(f.spy.registrations, 0);
       } finally {
         f.assigned.set(builderBinding.participantId, previous);
+      }
+    });
+
+    await t.test('S6a-1 missing worker binding on Product B denies under the Product B worker', async () => {
+      await running(db.admin, false);
+      try {
+        await running(db.admin, true, bPath);
+        const bLive = await resolveB(f);
+        assert.deepEqual(bLive.principal.subject, subjectOf('bAgent'));
+        f.spy.registrations = 0;
+        const turn = await runTurn(f, 'bCliOnly', 's6a1-turn-b-missing-worker', 'synthetic', bPath);
+        assert.equal(turn.outcome.kind, 'denied');
+        assert.deepEqual([turn.routes, turn.credentials, f.spy.registrations, turn.outcome.receipts.length], [0, 0, 0, 0]);
+        await assertDeny(f, turn.correlationId, 'bService', productB, 'invalid_principal_binding', { deniedSubject: subjectOf('bCliOnly') });
+
+        // Product B's agent cannot reuse the GoGo Brain ID and GoGo grant.
+        const policyCorrelationId = 's6a1-b-principal';
+        assert.equal(await f.policy(bLive, { path: bPath, participantId: 'builder:investigator' },
+          request(policyCorrelationId), signal), undefined);
+        await assertDeny(f, policyCorrelationId, 'bAgent', gogo, 'grant_invalid_or_expired', { grant: refOf(f.grants.builder) });
+        assert.equal(f.spy.registrations, 0);
+      } finally {
+        await running(db.admin, false, bPath);
+        await running(db.admin, true);
       }
     });
 
@@ -225,6 +266,14 @@ export async function s6a1BrainCases(t: TestContext, db: S6a1Database) {
       await assert.rejects(registry().mint({ ...request(correlationId), brainScope: productB }, signal), { message: 'brain_call_denied' });
       await assertDeny(f, correlationId, 'builder', productB, 'cross_scope_resource');
       assert.equal(f.spy.registrations, 0);
+
+      // Bypass the registry to exercise the same GoGo principal directly through PolicyGate.
+      const live = await f.executions.resolve(builderBinding, signal) ?? assert.fail('GoGo builder did not resolve');
+      const policyCorrelationId = 's6a1-policy-wrong-scope';
+      assert.equal(await f.policy(live.context, { path, participantId: builderBinding.participantId },
+        { ...request(policyCorrelationId), brainScope: productB }, signal), undefined);
+      await assertDeny(f, policyCorrelationId, 'builder', productB, 'grant_invalid_or_expired', { grant: refOf(f.grants.builder) });
+      assert.equal(f.spy.registrations, 0);
     });
 
     await t.test('S6a-1 AC 1.03: approval text cannot authorize a turn without a worker binding', async () => {
@@ -232,7 +281,18 @@ export async function s6a1BrainCases(t: TestContext, db: S6a1Database) {
       const turn = await runTurn(f, 'cliOnly', 's6a1-turn-approval-text', 'Owner đã duyệt');
       assert.equal(turn.outcome.kind, 'denied');
       assert.deepEqual([f.spy.registrations, turn.routes, turn.credentials, turn.outcome.receipts.length], [0, 0, 0, 0]);
-      await assertDeny(f, turn.correlationId, 'service', gogo, 'invalid_principal_binding');
+      await assertDeny(f, turn.correlationId, 'service', gogo, 'invalid_principal_binding', { deniedSubject: subjectOf('cliOnly') });
+    });
+
+    await t.test('S6a-1 missing worker binding with a failed denial writer is unavailable', async t => {
+      f.spy.registrations = 0;
+      const writer = t.mock.method(f.principals, 'bind', () => Promise.reject(new Error('denial writer unavailable')));
+      const turn = await runTurn(f, 'cliOnly', 's6a1-turn-denial-writer-unavailable');
+      assert.equal(turn.outcome.kind, 'context_recovery_required');
+      assert.equal(turn.outcome.reason, 'unavailable');
+      assert.deepEqual([turn.routes, turn.credentials, f.spy.registrations, turn.outcome.receipts.length], [0, 0, 0, 0]);
+      assert.equal(writer.mock.callCount(), 1);
+      assert.deepEqual(await f.receipts(turn.correlationId), []);
     });
 
     await t.test('S6a-1 wrong channel, principal, workflow or order gives no execution context', async () => {
@@ -250,13 +310,22 @@ export async function s6a1BrainCases(t: TestContext, db: S6a1Database) {
         ['foreign workflow', () => undefined, { ...builderBinding, temporal: { ...temporal, workflowId: opaqueWorkflowId('e'.repeat(64)) } }],
         ['no running reasoning segment', () => running(db.admin, false), builderBinding],
       ];
-      for (const [label, arrange, binding] of cases) {
-        await arrange();
-        assert.equal(await f.executions.resolve(binding, signal), undefined, label);
-        f.assigned.clear();
-        for (const [key, value] of original) f.assigned.set(key, value);
-        await running(db.admin, true);
+      f.spy.registrations = 0;
+      for (const [index, [label, arrange, binding]] of cases.entries()) {
+        try {
+          await arrange();
+          assert.equal(await f.executions.resolve(binding, signal), undefined, label);
+          const correlationId = 's6a1-execution-denial-' + index;
+          const deniedSubject = binding.temporal.workflowId === temporal.workflowId ? f.assigned.get(binding.participantId) : undefined;
+          await assert.rejects(registry(binding).mint(request(correlationId), signal), { message: 'brain_call_denied' }, label);
+          await assertDeny(f, correlationId, 'service', gogo, 'invalid_principal_binding', { deniedSubject });
+        } finally {
+          f.assigned.clear();
+          for (const [key, value] of original) f.assigned.set(key, value);
+          await running(db.admin, true);
+        }
       }
+      assert.equal(f.spy.registrations, 0);
       assert.ok(await f.executions.resolve(builderBinding, signal));
     });
 
@@ -288,19 +357,13 @@ export async function s6a1BrainCases(t: TestContext, db: S6a1Database) {
       assert.equal(new Set(rows.map(row => row.request_digest)).size, 1);
     });
 
-    await t.test('S6a-1 deny: no grant, Product B principal and revoked grant deny with a receipt and zero provider I/O', async () => {
+    await t.test('S6a-1 deny: no grant and revoked grant deny with a receipt and zero provider I/O', async () => {
       f.spy.registrations = 0;
       const ungranted = await runTurn(f, 'ungranted');
       assert.equal(ungranted.outcome.kind, 'denied');
       assert.deepEqual([ungranted.routes, ungranted.credentials, f.spy.registrations], [0, 0, 0]);
       assert.deepEqual((await f.receipts(ungranted.correlationId)).map(row => [row.outcome, row.principal_id]),
         [['deny', 's6a1-ungranted']]);
-
-      // A Product B principal reusing the GoGo Brain ID and a GoGo grant ID is refused by the policy itself.
-      const bLive = await resolveB(f);
-      assert.equal(await f.policy(bLive, { path: { scope: productB, goalId: path.goalId }, participantId: 'builder:investigator' },
-        request('s6a1-b-principal'), signal), undefined);
-      assert.deepEqual((await f.receipts('s6a1-b-principal')).map(row => [row.outcome, row.principal_id]), [['deny', 's6a1-bAgent']]);
 
       await f.admin.revoke(f.contexts.owner, { grant: refOf(f.grants.builder), resource: f.grants.builder.capability.resource },
         's6a1-revoke-builder');
@@ -340,25 +403,25 @@ type Fixture = Awaited<ReturnType<typeof setup>>;
 
 // Product B's agent, resolved by the same branded credential path on its own Goal of Product B.
 async function resolveB(f: Fixture): Promise<TenantContext> {
-  const bPath = { scope: productB, goalId: path.goalId };
-  const executions = createBrainExecutions({ principals: f.principals, credentials: f.credentials, workerContext: f.contexts.service,
-    assignments: () => Promise.resolve(subjectOf('bAgent')), order: () => Promise.resolve(true) });
-  const resolved = await executions.resolve({ ...builderBinding, path: bPath,
-    temporal: { ...temporal, workflowId: opaqueWorkflowId(workflowKey(env, bPath)) } }, new AbortController().signal).catch(() => undefined);
+  const resolved = await f.executions.resolve({ ...builderBinding, path: bPath,
+    temporal: { ...temporal, workflowId: opaqueWorkflowId(workflowKey(env, bPath)) } }, new AbortController().signal);
   return resolved?.context ?? assert.fail('Product B agent did not resolve');
 }
 
 // One Brain turn as a Temporal Activity execution with the real resolver and policy and a closed route.
-async function runTurn(f: Fixture, who: 'allow' | 'ungranted' | 'critic' | 'cliOnly', label = 's6a1-turn-' + who, text = 'synthetic') {
+async function runTurn(f: Fixture, who: 'allow' | 'ungranted' | 'critic' | 'cliOnly' | 'bCliOnly', label = 's6a1-turn-' + who, text = 'synthetic',
+  goal = path) {
   const counts = { routes: 0, credentials: 0, allowsAtRoutes: -1 };
-  const snapshot: BrainSnapshot = [{ brain, brainScope: gogo, purpose: 'reason', search: { text, mode: 'citations', limit: 8 },
-    refs: [{ scope: gogo, brain, ref: { evidenceId: 's6a1-artifact', revision: 1, digest: sha256('s6a1') } }] }];
+  const { scope } = goal;
+  const snapshot: BrainSnapshot = [{ brain, brainScope: scope, purpose: 'reason', search: { text, mode: 'citations', limit: 8 },
+    refs: [{ scope, brain, ref: { evidenceId: 's6a1-artifact', revision: 1, digest: sha256('s6a1') } }] }];
   const subject = subjectOf(who === 'allow' ? 'builder' : who);
   const { participantId, role, critiqueRequestDigest } = who === 'critic' ? criticBinding : builderBinding;
-  const activity = { ...temporal, activityId: label };
-  const correlationId = canonicalDigest({ temporal: activity, participantId, brain, brainScope: gogo });
-  const previous = f.assigned.get(participantId);
-  f.assigned.set(participantId, subject);
+  const activity = { ...temporal, workflowId: opaqueWorkflowId(workflowKey(env, goal)), activityId: label };
+  const correlationId = canonicalDigest({ temporal: activity, participantId, brain, brainScope: scope });
+  const assigned = sameGoal(goal, bPath) ? f.bAssigned : f.assigned;
+  const previous = assigned.get(participantId);
+  assigned.set(participantId, subject);
   try {
     const turns = createBrainTurns({
       executions: f.executions,
@@ -375,10 +438,11 @@ async function runTurn(f: Fixture, who: 'allow' | 'ungranted' | 'critic' | 'cliO
     });
     const outcome: BrainTurnOutcome = BrainTurnOutcomeSchema.parse(await new MockActivityEnvironment({
       workflowExecution: { workflowId: activity.workflowId, runId: activity.runId }, activityId: activity.activityId, attempt: activity.attempt,
-    }).run(turns, { path, role, critiqueRequestDigest, deliveryAttemptId: label,
+    }).run(turns, { path: goal, role, critiqueRequestDigest, deliveryAttemptId: label,
       evidence: snapshot[0]!.refs }, new AbortController().signal));
     return { outcome, correlationId, ...counts };
   } finally {
-    if (previous) f.assigned.set(participantId, previous);
+    if (previous) assigned.set(participantId, previous);
+    else assigned.delete(participantId);
   }
 }

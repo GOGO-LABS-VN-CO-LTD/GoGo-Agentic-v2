@@ -27,6 +27,7 @@ async function run() {
   const { assignments, grant, verifyWorker } = deployment;
   if (typeof assignments !== 'function') throw new Error('brain_port_required:assignments');
   if (typeof grant !== 'function') throw new Error('brain_port_required:grant');
+  if (typeof reasoning.slots?.enqueue !== 'function') throw new Error('reasoning_worker_port_required:slots');
   const ports = { verifyWorker, receipt: artifactAccess?.receipt, effectGrant,
     resolveEffect: reasoning.resolveEffect, resolvePlanDigests: reasoning.resolvePlanDigests,
     requirements: reasoning.requirements, recipient: reasoning.recipient, v1Permit: reasoning.v1Permit, notify: reasoning.notify };

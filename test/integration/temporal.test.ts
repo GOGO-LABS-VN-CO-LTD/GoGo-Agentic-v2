@@ -96,7 +96,7 @@ async function eventually<T>(signal: AbortSignal, description: string, read: () 
   return assert.fail('Timed out waiting for ' + description + (timeoutDiagnostic ? `; ${timeoutDiagnostic()}` : ''));
 }
 
-void test('production reasoning worker entry rejects expired C1 and missing assignments before connecting',
+void test('production reasoning worker entry rejects expired C1, missing assignments and missing slots before connecting',
   { timeout: 15_000 }, workerEntryStartupCase);
 
 void test('Temporal 1.32.2 and PostgreSQL durable Goal lifecycle', {

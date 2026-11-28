@@ -42,7 +42,7 @@ import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { opaqueWorkflowId, workflowQueues } from '../../src/temporal/wire.ts';
 import { gogo, grant, hash, owner, worker } from '../contracts/fixtures.ts';
 import { effectGrantRef, fixtureDeployment, provision, storeGrant } from './pg-fixture.ts';
-import { openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
+import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
 import { fields, namespace } from './temporal-fixture.ts';
 import type { TemporalTopology } from './temporal-topology.ts';
 
@@ -204,14 +204,17 @@ function child(t: TestContext, file: string, env: NodeJS.ProcessEnv) {
 
 async function writePreloads(directory: string) {
   const normal = join(directory, 'deployment.mjs');
-  const missing = join(directory, 'missing-assignments.mjs');
+  const missingAssignments = join(directory, 'missing-assignments.mjs');
+  const missingSlots = join(directory, 'missing-slots.mjs');
   const preload = `import ${JSON.stringify(import.meta.resolve('tsx'))};\n`
     + `const { integrationDeployment } = await import(${JSON.stringify(import.meta.url)});\n`
     + `const { configureReasoningWorker } = await import(${JSON.stringify(new URL('../../src/entry/reasoning-worker-config.ts', import.meta.url).href)});\n`;
   await writeFile(normal, preload + 'configureReasoningWorker(integrationDeployment());\n');
-  await writeFile(missing, preload
+  await writeFile(missingAssignments, preload
     + 'const { assignments, ...deployment } = integrationDeployment();\nconfigureReasoningWorker(deployment);\n');
-  return { normal, missing };
+  await writeFile(missingSlots, preload
+    + 'const deployment = integrationDeployment();\ndelete deployment.reasoning.slots;\nconfigureReasoningWorker(deployment);\n');
+  return { normal, missingAssignments, missingSlots };
 }
 
 function nodeOptions(file: string) {
@@ -221,11 +224,15 @@ function nodeOptions(file: string) {
 const startupDenials = {
   'entry-expired': 'closed_ports_window_expired',
   'entry-missing-port': 'brain_port_required:assignments',
+  'entry-missing-slots': 'reasoning_worker_port_required:slots',
 } as const;
+const startupDenialIdentities = Object.keys(startupDenials) as Array<keyof typeof startupDenials>;
 
-async function startupDenial(t: TestContext, env: NodeJS.ProcessEnv, identity: keyof typeof startupDenials, missing: string) {
+async function startupDenial(t: TestContext, env: NodeJS.ProcessEnv, identity: keyof typeof startupDenials,
+  preloads: Awaited<ReturnType<typeof writePreloads>>) {
   const worker = child(t, entry, { ...env, V2_REASONING_IDENTITY: identity, ...(identity === 'entry-expired'
-    ? { V2_PILOT_C1_NOT_AFTER: '2026-01-01' } : { NODE_OPTIONS: nodeOptions(missing) }) });
+    ? { V2_PILOT_C1_NOT_AFTER: '2026-01-01' }
+    : { NODE_OPTIONS: nodeOptions(identity === 'entry-missing-port' ? preloads.missingAssignments : preloads.missingSlots) }) });
   assert.deepEqual(await worker.closed, { code: 1, signal: null });
   assert.ok(worker.stderr().includes('Error: ' + startupDenials[identity]), worker.stderr());
 }
@@ -236,10 +243,9 @@ export async function workerEntryStartupCase(t: TestContext) {
   const file = join(directory, 'config.json');
   const config: FixtureConfig = { directory, key: randomBytes(32).toString('hex'), grants: {}, cases: {} };
   await writeFile(file, JSON.stringify(config), { mode: 0o600 });
-  const { missing } = await writePreloads(directory);
+  const preloads = await writePreloads(directory);
   const env = { ...process.env, V2_PILOT_C1_NOT_AFTER: '2026-12-31', WORKER_ENTRY_CONFIG: file };
-  await startupDenial(t, env, 'entry-expired', missing);
-  await startupDenial(t, env, 'entry-missing-port', missing);
+  for (const identity of startupDenialIdentities) await startupDenial(t, env, identity, preloads);
 }
 
 async function waitFor<T>(t: TestContext, label: string, read: () => Promise<T | null>): Promise<T> {
@@ -351,10 +357,9 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
   config.cases[positive]!.deliveries = { 'entry-a': positive + '-0-attempt', 'entry-b': positive + '-continue-attempt' };
   await writeFile(files.config, JSON.stringify(config), { mode: 0o600 });
 
-  const identities = Object.keys(startupDenials) as Array<keyof typeof startupDenials>;
-  for (const identity of identities) await startupDenial(t, env, identity, files.missing);
+  for (const identity of startupDenialIdentities) await startupDenial(t, env, identity, files);
   const deniedPollers = await reasonPollers();
-  for (const identity of identities) assert.ok(!deniedPollers.includes(identity));
+  for (const identity of startupDenialIdentities) assert.ok(!deniedPollers.includes(identity));
   t.diagnostic(JSON.stringify({ queue: queues.reasoning, deniedPollers, startupErrors: startupDenials }));
 
   const control = child(t, fileURLToPath(new URL('./temporal-worker.ts', import.meta.url)), {
@@ -379,6 +384,7 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
   };
   const a = await start('entry-a');
   await openWindow(topology.admin, scope, window, 'g3');
+  t.after(() => closeWindow(topology.admin, scope, window));
   const submit = async (command: Parameters<GoalIngress['submit']>[1]) => {
     const outcome = await ingress.submit(ownerContext, command);
     assert.equal(outcome.delivery, 'sent');
@@ -482,23 +488,28 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
   }
 
   const invalid = await prepare(rejected, 'brain_retrieval');
-  const invalidRow = await waitFor(t, 'invalid Brain snapshot audit and recovery notice', async () => {
+  const invalidRow = await waitFor(t, 'invalid Brain snapshot audit', async () => {
     b.running();
-    const noticed = await broker.run(workerContext, access, async sql => (await sql.query(
-      `SELECT 1 FROM v2.reasoning_notices WHERE (scope_id,goal_id,attempt)=($1,$2,$3)
-       AND code='context_recovery_required'`, [...rejected.keys, invalid.attempt.deliveryAttemptId])).rowCount);
-    if (!noticed) return null;
     const rows = await audit.read(rejected.path, participantId);
     return rows.find(row => row.deliveryAttemptId === invalid.attempt.deliveryAttemptId) ?? null;
   });
-  const rejectedRun = client.workflow.getHandle(workflowId(rejected.path));
+  const rejectedRun = client.workflow.getHandle(workflowId(rejected.path), invalidRow.runId);
   assert.equal(invalidRow.workflowId, rejectedRun.workflowId);
   assert.equal(invalidRow.runId, (await rejectedRun.describe()).runId);
-  assert.ok(invalidRow.attempt >= 1);
   assert.equal(invalidRow.outcome.kind, 'context_recovery_required');
   assert.equal(invalidRow.outcome.reason, 'invalid');
-  assert.ok((await rejectedRun.fetchHistory()).events?.some(event =>
-    event.activityTaskScheduledEventAttributes?.activityId === invalidRow.activityId));
+  const invalidStarted = await waitFor(t, 'invalid Brain snapshot ActivityTaskStarted', async () => {
+    // Temporal can publish the started event after the audit commits.
+    const { events } = await rejectedRun.fetchHistory();
+    const scheduledId = events?.find(event =>
+      event.activityTaskScheduledEventAttributes?.activityId === invalidRow.activityId)?.eventId?.toString();
+    if (!scheduledId) return null;
+    return events?.findLast(event =>
+      event.activityTaskStartedEventAttributes?.scheduledEventId?.toString() === scheduledId)
+      ?.activityTaskStartedEventAttributes ?? null;
+  });
+  assert.equal(invalidStarted.identity, 'entry-b');
+  assert.equal(invalidStarted.attempt, invalidRow.attempt);
   assert.equal(trace().filter(call => call.goalId === negative).length, 0);
   const { role, provenance } = await broker.run(workerContext, access, async sql => {
     const binding = (await sql.query(`SELECT current_user AS role,

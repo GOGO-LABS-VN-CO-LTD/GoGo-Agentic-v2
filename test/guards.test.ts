@@ -411,6 +411,7 @@ void describe('register command', () => {
     assert.ok(result.output.includes('Epic #1 roll-up passed. 40 task checkboxes.'), result.output);
     assert.ok(result.output.includes('407 paths, 32 open issues, 638 rows'), result.output);
     assert.ok(result.output.includes('22 commits through 93e33d7e46cfb444adac8e53ec07478545569146.'), result.output);
+    assert.ok(result.output.includes('G1 delta parity links passed. 14/14 deltas.'), result.output);
     assert.equal(result.status, 0);
   });
 
@@ -807,6 +808,59 @@ void describe('register command', () => {
     write(directory, path, changed);
     requireFailure('check-registers', directory, 'V1 parity source coverage: missing [.github/workflows/ci.yml]');
   });
+
+  for (const [mutation, link, error] of [
+    ['missing parity link', '', 'missing V1 parity link'],
+    ['unknown parity ID', '`V1/src/goal-review.js/99`', 'unknown V1 parity ID V1/src/goal-review.js/99'],
+    ['parity link to the wrong vector', '`V1/src/goal-review-push.js/01`', 'V1 parity link must match the delta vector and owner'],
+  ] as const) {
+    void it(`rejects a ${mutation} for the CI-fix delta`, () => {
+      const directory = recordsFixture();
+      const path = 'docs/v1-delta-register.md';
+      const original = readFileSync(join(directory, path), 'utf8');
+      const changed = original.replace(/^(\| .*#245 · `93e33d7`.* \| )`V1\/src\/goal-review\.js\/01`(?= \|)/m, `$1${link}`);
+      assert.notEqual(changed, original);
+      write(directory, path, changed);
+      requireFailure('check-registers', directory, `93e33d7: ${error}`);
+    });
+  }
+
+  const caller = 'caller: `src/ci-fix.ts#checkHead`';
+  const receipt = 'receipt: `https://github.com/example/v2/actions/runs/123`';
+  const revision = 'revision: `0123456789abcdef0123456789abcdef01234567`';
+  const checkCiFixStatus = (status: string): string => {
+    const directory = recordsFixture();
+    const path = 'docs/v1-delta-register.md';
+    const original = readFileSync(join(directory, path), 'utf8');
+    const changed = original.replace(/^(\| .*#245 · `93e33d7`.* \| )OPEN — [^|]+ \|$/m, `$1${status} |`);
+    assert.notEqual(changed, original);
+    write(directory, path, changed);
+    return directory;
+  };
+
+  for (const [missing, status] of [
+    ['caller and receipt', 'PASS'],
+    ['caller', `PASS — ${receipt}, ${revision}`],
+    ['receipt', `PASS — ${caller}, ${revision}`],
+    ['full revision', `PASS — ${caller}, ${receipt}, revision: \`0123456\``],
+  ] as const) {
+    void it(`rejects a PASS without ${missing} for the CI-fix delta`, () => {
+      requireFailure('check-registers', checkCiFixStatus(status),
+        '93e33d7: PASS requires a V2 caller, receipt and full V2 revision SHA');
+    });
+  }
+
+  for (const [label, status] of [
+    ['OPEN', 'OPEN — V2 caller pending under #20.'],
+    ['BLOCKED', 'BLOCKED — receipt pending under #20.'],
+    ['PASS', `PASS — ${caller}, ${receipt}, ${revision}`],
+  ] as const) {
+    void it(`accepts a valid ${label} status for the CI-fix delta`, () => {
+      const { status: result, output } = invoke('check-registers', checkCiFixStatus(status));
+      assert.equal(result, 0, output);
+      assert.match(output, /G1 delta parity links passed\. 14\/14 deltas\./);
+    });
+  }
 });
 
 void describe('admission guest read-only checkout', () => {

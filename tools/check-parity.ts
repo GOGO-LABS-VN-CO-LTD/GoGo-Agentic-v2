@@ -124,14 +124,41 @@ export function readDeltaRegister(docs: string) {
   return { markdown, watermark: value };
 }
 
-function checkDeltas(docs: string): void {
+// Bind the G1 slice to the frozen inventory vectors, including deltas with the same owner.
+const g1DeltaStart = '9faf52cbc2ea5dc9e1dcf24a2e141eed88f2b469';
+const g1DeltaTip = '93e33d7e46cfb444adac8e53ec07478545569146';
+const g1ParityByCommit = new Map([
+  ['1d2cbcbc620ba1128a71c761e0e686b720ed91b4', 'V1/src/goal-review-push.js/01'],
+  ['23ebdaa1aa11c7ccd749a28a33b670838f3e0b47', 'V1/src/goal-telegram.js/01'],
+  ['27334c71584c2c8ac6deb72ab4fd15d7410dc28a', 'V1/src/goal-pr-update.js/02'],
+  ['8e75edc1a6ffd82438cc3223d40cea94ebbd4e35', 'V1/#110/01'],
+  ['3b48ef88245066f497bedf0b9741a14e31fbc78b', 'V1/#164/01'],
+  ['ecef0c09140f1dbcce2604d0aa74c6083544a505', 'V1/src/goal-review.js/01'],
+  ['635047753f786e69764870a19f1959b7d2c8fae6', 'V1/#138/01'],
+  ['4e5faf86207a742038603a17c79cd6337d953aa2', 'V1/src/goal-telegram.js/01'],
+  ['6d51e6b36812ed0303edc9406a61fb6e6aa31677', 'V1/src/goal-plan.js/01'],
+  ['82fd8124639853b678d349fc3e8c60c09ad3b194', 'V1/#18/01'],
+  ['d919c04c9f059e8a034a444f654ae5ebc15128e1', 'V1/#131/01'],
+  ['3b57318e027e4c47f96a03ffdaa3c4a89e994d3c', 'V1/src/goal-approval.js/02'],
+  ['57468803f5c5274d8d2438e10680bc292d24b247', 'V1/src/goal-review-artifacts.js/01'],
+  ['93e33d7e46cfb444adac8e53ec07478545569146', 'V1/src/goal-review.js/01'],
+]);
+
+function checkDeltas(docs: string, inventory: Parity): void {
   const { markdown, watermark } = readDeltaRegister(docs);
   const history = readV1History(docs, watermark);
   verifyV1History(history);
 
+  const start = history.commits.findIndex((commit) => commit.sha === g1DeltaStart);
+  const tip = history.commits.findIndex((commit) => commit.sha === g1DeltaTip);
+  if (start === -1 || tip <= start) throw new Error('Missing first-parent V1 history for the G1 delta range');
+  compareSets(history.commits.slice(start + 1, tip + 1).map((commit) => commit.sha),
+    g1ParityByCommit.keys(), 'G1 delta SHA coverage');
+  const parityRows = new Map(inventory.rows.map((row) => [row.id, row]));
+
   const commits: string[] = [];
   for (const line of markdown.split('\n').filter((line) => /^\| (?!V1 PR \/ commit |---)/.test(line))) {
-    const [pr, behavior, classification, owner, evidence] = line.slice(2, -2).split(' | ');
+    const [pr, behavior, classification, owner, evidence, parityLink, vectorStatus] = line.trimEnd().slice(2, -2).split(' | ');
     const [issue, revision] = pr?.split(' · `') ?? [];
     const prefix = /^([a-f0-9]{7,40})`/.exec(revision ?? '')?.[1];
     const matches = history.commits.filter((commit) => prefix && commit.sha.startsWith(prefix));
@@ -147,11 +174,32 @@ function checkDeltas(docs: string): void {
         !/\b\d{4}-\d{2}-\d{2}\b.*(?:https:\/\/|\x60[^\x60]+\x60)/.test(evidence)) {
       throw new Error(`V1 drop requires a dated Owner decision link: ${pr}`);
     }
+    const shortSha = recorded.sha.slice(0, 7);
+    const expectedParity = g1ParityByCommit.get(recorded.sha);
+    if (expectedParity) {
+      const id = /^`([^`]+)`$/.exec(parityLink ?? '')?.[1];
+      if (!id) throw new Error(`${shortSha}: missing V1 parity link`);
+      const row = parityRows.get(id);
+      if (!row) throw new Error(`${shortSha}: unknown V1 parity ID ${id}`);
+      if (id !== expectedParity || row.accountable_v2_issue !== owner) {
+        throw new Error(`${shortSha}: V1 parity link must match the delta vector and owner (expected ${expectedParity})`);
+      }
+      const status = vectorStatus?.trim() ?? '';
+      if (/^PASS\b/.test(status)) {
+        const [, caller, receipt, revision] = /^PASS — caller: `([^`]+)`, receipt: `([^`]+)`, revision: `([^`]+)`$/.exec(status) ?? [];
+        if (!caller?.trim() || !receipt?.trim() || !sha.safeParse(revision).success) {
+          throw new Error(`${shortSha}: PASS requires a V2 caller, receipt and full V2 revision SHA`);
+        }
+      } else if (!/^(?:OPEN|BLOCKED) — \S/.test(status)) {
+        throw new Error(`${shortSha}: expected PASS with evidence or OPEN/BLOCKED with a pending vector`);
+      }
+    }
     commits.push(recorded.sha);
   }
   unique(commits, 'V1 delta commits');
   compareSets(commits, history.commits.map((commit) => commit.sha), 'V1 delta commits');
   console.log(`V1 delta register passed. ${commits.length} commits through ${watermark}.`);
+  console.log(`G1 delta parity links passed. ${g1ParityByCommit.size}/${g1ParityByCommit.size} deltas.`);
 }
 
 export function checkParity(docs: string): void {
@@ -251,6 +299,6 @@ export function checkParity(docs: string): void {
         Object.entries(count).map(([scope, amount]) => `${scope}=${amount}`), `V1 parity count ${key}`);
     }
   }
-  checkDeltas(docs);
+  checkDeltas(docs, inventory);
   console.log(`V1 parity passed. ${tree.size} paths, ${openIssues.length} open issues, ${inventory.rows.length} rows.`);
 }

@@ -57,6 +57,7 @@ import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
 import { policyPool, policyServiceCases } from './policy-services.ts';
 import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
 import { s5PolicyCases } from './s5-policy.ts';
+import { traceReadbackCases } from './trace-readback.ts';
 import { brainSnapshotCases } from './brain-snapshots.ts';
 import { usageReportCases } from './usage-report.ts';
 import { s6a1BrainCases } from './s6a1-brain.ts';
@@ -1226,6 +1227,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await suite.test('S4a R-EXP-1 exact PostgreSQL document export requires a live export grant and consent',
         () => documentExportCase(db));
       await suite.test('CrossTenantDocumentPolicyDenialAndDirectRLS', () => crossTenantDocumentCase(db));
+      await suite.test('Scoped Goal trace readback', child => traceReadbackCases(child, admin, app, journal));
     } finally {
       await Promise.all([admin, app, runtimeAdmin, recover].map(close));
       await inspect(host, sql => sql.query('DROP DATABASE v2_s4a_ingress'));

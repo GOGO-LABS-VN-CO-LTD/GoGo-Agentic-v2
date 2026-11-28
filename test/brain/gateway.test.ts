@@ -108,6 +108,7 @@ function fixture(options: { use?: RegisteredSource['use']; forMemory?: boolean; 
       return Promise.resolve(state.active ? {
         context: authenticate(state.target, state.subject),
         execution: { path: state.target, participantId: state.participantId, taskId: 'task-1', runId: 'run-1' },
+        recordScopeDenial: () => Promise.resolve(),
       } : undefined);
     },
     authorize(context, _execution, request) {
@@ -168,6 +169,24 @@ function fixture(options: { use?: RegisteredSource['use']; forMemory?: boolean; 
   }, signal);
   return { candidate, source, mintCapability: calls.mint, gateway, mint, state };
 }
+
+void test('cross-scope mint fails closed when the execution resolver omits the receipt recorder', async () => {
+  const live = {
+    context: authenticate(path),
+    execution: { path, participantId: 'builder' },
+    recordScopeDenial: () => assert.fail('fixture should omit the receipt recorder'),
+  };
+  Reflect.deleteProperty(live, 'recordScopeDenial');
+  const calls = createActivityBrainCalls({
+    resolve: () => Promise.resolve(live),
+    authorize: () => assert.fail('cross-scope mint reached policy authorization'),
+  }, () => time);
+
+  await assert.rejects(calls.mint({
+    brain, brainScope: productB, operation: 'retrieve', purpose,
+    correlationId: 'correlation-missing-recorder', budget: { requests: 1 }, deadline: time + 10_000,
+  }, signal), { message: 'policy_receipt_unavailable' });
+});
 
 void test('capabilities and reserved propose are local; an unsupported or stale adapter is never called', async () => {
   const f = fixture();

@@ -11,7 +11,7 @@ import { GitHub, numericId } from './github.ts';
 import type { Job, Run } from './github.ts';
 import { approvalPolicyPath, approvalPolicySchema, authenticCheck, canonicalName, checkRunSchema, decisionSchema,
   ledgerName, newerRequest, readLedger, stillValid } from './ledger.ts';
-import type { Attempt, Decision } from './ledger.ts';
+import type { Attempt, CheckRun, Decision, Subject } from './ledger.ts';
 import { history, opsName, readOps } from './queue.ts';
 import type { Evaluation, Policy, RequestManifest } from './contract.ts';
 
@@ -186,6 +186,36 @@ export async function priorAppSnapshot(gh: Pick<GitHub, 'context' | 'json' | 'ru
   return gh.artifact(run, `admission-e2e-${run.run_attempt}`);
 }
 
+export async function appCheckTransition(previous: z.infer<typeof previousAppSnapshot>['result'],
+  subject: Subject, latest: CheckRun, appId: number, checks: Pick<RestChecks, 'get' | 'repoApi'>) {
+  assert.deepEqual(previous.subject, subject);
+  const old = previous.checks.find(check => check.id !== latest.id) ?? previous.checks[0];
+  assert.ok(old);
+  if (previous.checks.length === 1 && latest.conclusion === 'failure') {
+    assert.equal(latest.id, old.id, 'Expected failure on the prior canonical check ID');
+    assert.equal(old.conclusion, 'success');
+    assert.equal(latest.external_id, 'canonical');
+  }
+  let back: CheckRun;
+  if (old.id === latest.id) {
+    assert.equal(old.externalId, 'canonical');
+    back = await checks.get(old.id);
+    assert.deepEqual(back, latest);
+    assert.notEqual(back.conclusion, old.conclusion, 'Expected an in-place conclusion transition');
+  } else {
+    assert.ok(previous.checks.some(check => check.id === latest.id),
+      'Expected both check IDs in the prior duplicate snapshot');
+    assert.ok(latest.id > old.id);
+    back = await checks.get(old.id);
+    assert.equal(back.id, old.id);
+    assert.ok(authenticCheck(back, appId, subject, `trusted-admission-retired/${subject.target}`, checks.repoApi));
+    assert.equal(back.external_id, 'retired');
+    assert.equal(back.conclusion, 'failure');
+    assert.notEqual(back.external_id, old.externalId);
+  }
+  return { before: old, after: { id: back.id, externalId: back.external_id, conclusion: back.conclusion } };
+}
+
 async function appEvidence(gh: GitHub, revision: string, inputs: z.infer<typeof inputsSchema>) {
   const branch = target.parse(inputs.branch);
   const candidateSha = sha.parse(inputs.candidate_sha);
@@ -260,22 +290,7 @@ async function appEvidence(gh: GitHub, revision: string, inputs: z.infer<typeof 
   if (inputs.prior_run) {
     const prior = await priorAppSnapshot(gh, revision, runId.parse(inputs.prior_run));
     const previous = previousAppSnapshot.parse(JSON.parse(prior.text)).result;
-    assert.deepEqual(previous.subject, subject);
-    const old = previous.checks.find(check => check.id !== latest.id) ?? previous.checks[0];
-    assert.ok(old);
-    const back = await checks.get(old.id);
-    if (old.id === latest.id) {
-      assert.equal(old.externalId, 'canonical');
-      assert.deepEqual(back, latest);
-      assert.notEqual(back.conclusion, old.conclusion, 'Expected an in-place conclusion transition');
-    } else {
-      assert.ok(latest.id > old.id);
-      assert.ok(authenticCheck(back, policy.appId, subject, `trusted-admission-retired/${branch}`, checks.repoApi));
-      assert.equal(back.external_id, 'retired');
-      assert.equal(back.conclusion, 'failure');
-      assert.notEqual(back.external_id, old.externalId);
-    }
-    transition = { prior: prior.artifact, before: old, after: { id: back.id, externalId: back.external_id, conclusion: back.conclusion } };
+    transition = { prior: prior.artifact, ...await appCheckTransition(previous, subject, latest, policy.appId, checks) };
   }
 
   const merge = z.object({ mergeable: z.boolean().nullable(), mergeable_state: z.string(), merge_commit_sha: sha.nullable() })

@@ -16,6 +16,8 @@ import { guestResult, requireGuestImage } from '../../tools/trusted-admission/ga
 import * as e2e from '../../tools/trusted-admission/e2e.ts';
 import { fixtures } from '../../tools/trusted-admission/e2e-fixtures.ts';
 import type { GitHub, Job, Run } from '../../tools/trusted-admission/github.ts';
+import { approvalPolicyPath, approvalPolicySchema, ledgerSchemaVersion } from '../../tools/trusted-admission/ledger.ts';
+import type { CheckRun, Decision } from '../../tools/trusted-admission/ledger.ts';
 
 const workflowText = (file: string) => readFileSync(
   new URL(`../../.github/workflows/trusted-admission-${file}.yml`, import.meta.url), 'utf8',
@@ -245,6 +247,25 @@ inGitFixture('TA-NEW-01 executionSubject binds a real controller request by cand
   }
 });
 
+type FakeArtifacts = Record<string, { artifact: ResultManifest['controllerArtifact']; text: string }>;
+function fakeApiPreload(dir: string, responses: Record<string, unknown>, artifacts: FakeArtifacts) {
+  const preload = join(dir, 'fake-api.mjs');
+  writeFileSync(preload, `import { GitHub } from ${JSON.stringify(import.meta.resolve('../../tools/trusted-admission/github.ts'))};
+const responses = ${JSON.stringify(responses)};
+globalThis.fetch = async input => {
+  const url = String(input);
+  if (!(url in responses)) throw new Error('offline ' + url);
+  return Response.json(responses[url]);
+};
+const artifacts = ${JSON.stringify(artifacts)};
+GitHub.prototype.artifact = async (run, name) => {
+  const key = [run.id, run.run_attempt, name].join('/');
+  if (!(key in artifacts)) throw new Error('missing artifact ' + key);
+  return artifacts[key];
+};`);
+  return preload;
+}
+
 function preparedPullRequest(t: TestContext, changedFile: 'NOTES.md' | 'README.md') {
   const { repo } = gitFixture(t);
   const dir = dirname(repo);
@@ -287,24 +308,11 @@ function preparedPullRequest(t: TestContext, changedFile: 'NOTES.md' | 'README.m
     [`${api}/pulls/103`]: { number: 103, state: 'open', draft: false, base: { ref: 'develop', repo: { id: repositoryId } }, head: { sha: candidate } },
   };
   const eventFile = join(dir, 'event.json');
-  const artifacts: Record<string, { artifact: ResultManifest['controllerArtifact']; text: string }> = {};
+  const artifacts: FakeArtifacts = {};
   function control(command: 'prepare' | 'collect' | 'observe', event: unknown, runId: number,
     extraEnv: NodeJS.ProcessEnv = {}) {
     writeFileSync(eventFile, JSON.stringify(event));
-    const preload = join(dir, 'fake-api.mjs');
-    writeFileSync(preload, `import { GitHub } from ${JSON.stringify(import.meta.resolve('../../tools/trusted-admission/github.ts'))};
-const responses = ${JSON.stringify(responses)};
-globalThis.fetch = async input => {
-  const url = String(input);
-  if (!(url in responses)) throw new Error('offline ' + url);
-  return Response.json(responses[url]);
-};
-const artifacts = ${JSON.stringify(artifacts)};
-GitHub.prototype.artifact = async (run, name) => {
-  const key = [run.id, run.run_attempt, name].join('/');
-  if (!(key in artifacts)) throw new Error('missing artifact ' + key);
-  return artifacts[key];
-};`);
+    const preload = fakeApiPreload(dir, responses, artifacts);
     const file = { prepare: 'controller', collect: 'executor', observe: 'observe' }[command];
     const out = mkdtempSync(join(dir, command));
     const result = spawnSync(process.execPath, ['--import', tsxLoader, '--import', preload,
@@ -518,6 +526,46 @@ void test('S4 aggregate evidence binds PR, target, base and every expected legac
   assert.throws(() => legacyGateEvidence(jobs, ['not-a-gate'], slots), /protected roster/);
 });
 
+void test('S4 App replay binds revocation to the prior check ID and permits duplicate retirement', async t => {
+  const subject = { repositoryId: 819, target: 'develop', candidateSha: sha } as const;
+  const appId = 5861007;
+  const prior = { id: 100, externalId: 'canonical', conclusion: 'success' };
+  const kept = { id: 101, externalId: 'canonical', conclusion: 'failure' };
+  const failure: CheckRun = {
+    id: kept.id, name: 'trusted-admission/develop', head_sha: subject.candidateSha,
+    external_id: 'canonical', status: 'completed', conclusion: 'failure',
+    url: `${api}/check-runs/${kept.id}`, app: { id: appId }, output: { title: 'Denied', summary: null },
+  };
+  const patched = { ...failure, id: prior.id, url: `${api}/check-runs/${prior.id}` };
+  const retired = { ...patched, name: 'trusted-admission-retired/develop', external_id: 'retired' };
+  const replay = (priorChecks: (typeof prior)[], latest: CheckRun, readBack: CheckRun) =>
+    e2e.appCheckTransition({ subject, checks: priorChecks }, subject, latest, appId, {
+      repoApi: api,
+      get: id => {
+        assert.equal(id, readBack.id);
+        return Promise.resolve(readBack);
+      },
+    });
+
+  await t.test('rejects a replacement ID after a single canonical success', async () => {
+    await assert.rejects(replay([prior], failure, retired), /Expected failure on the prior canonical check ID/);
+  });
+  await t.test('accepts an in-place success-to-failure PATCH', async () => {
+    assert.deepEqual(await replay([prior], patched, patched), {
+      before: prior, after: { id: prior.id, externalId: 'canonical', conclusion: 'failure' },
+    });
+  });
+  await t.test('accepts retirement when both IDs existed in the prior duplicate snapshot', async () => {
+    assert.deepEqual(await replay([prior, kept], failure, retired), {
+      before: prior, after: { id: prior.id, externalId: 'retired', conclusion: 'failure' },
+    });
+  });
+  await t.test('rejects a new failure ID outside the prior duplicate snapshot even when the older check is retired', async () => {
+    const replacement = { ...failure, id: 102, url: `${api}/check-runs/102` };
+    await assert.rejects(replay([prior, kept], replacement, retired), /Expected both check IDs in the prior duplicate snapshot/);
+  });
+});
+
 void test('S4 success rejects a journal request newer than the canonical decision request', () => {
   assert.doesNotThrow(() => requireCurrentDecisionRequest({ runId: 8, attempt: 1 },
     { request: { runId: 8, attempt: 1 } }));
@@ -525,29 +573,91 @@ void test('S4 success rejects a journal request newer than the canonical decisio
     { request: { runId: 8, attempt: 1 } }), /older admission request/);
 });
 
-void test('S4 App evidence reports NOT RUN before the canary and S3 checkpoint', t => {
-  const dir = mkdtempSync(join(tmpdir(), 'admission-e2e-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+function runAppEvidence(repo: string, revision: string, inputs: Record<string, string>, preload?: string) {
+  const dir = dirname(repo);
   const event = join(dir, 'event.json');
   const summary = join(dir, 'summary.md');
   const output = join(dir, 'result');
-  writeFileSync(event, JSON.stringify({ inputs: { scenario: 'app', app_ready: 'false' } }));
-  // runtime() pins HEAD of its cwd to GITHUB_WORKFLOW_SHA: run e2e.ts from source with the Git fixture as cwd.
-  const { repo, revision } = gitFixture(t);
-  const run = spawnSync(process.execPath, [fileURLToPath(new URL('../../tools/trusted-admission/e2e.ts', import.meta.url)), output], {
+  writeFileSync(event, JSON.stringify({ inputs: { scenario: 'app', ...inputs } }));
+  const repository = 'example/repository';
+  const run = spawnSync(process.execPath, [
+    ...(preload ? ['--import', tsxLoader, '--import', preload] : []),
+    fileURLToPath(new URL('../../tools/trusted-admission/e2e.ts', import.meta.url)), output,
+  ], {
     cwd: repo, encoding: 'utf8', timeout: 5_000,
     env: {
       PATH: process.env.PATH, GH_TOKEN: 'unit-only', GITHUB_API_URL: 'https://api.github.com',
-      GITHUB_REPOSITORY: 'example/fixture', GITHUB_REPOSITORY_ID: '1',
+      GITHUB_REPOSITORY: repository, GITHUB_REPOSITORY_ID: '819',
       GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_EVENT_PATH: event, GITHUB_STEP_SUMMARY: summary,
-      GITHUB_WORKFLOW_REF: 'example/fixture/.github/workflows/trusted-admission-e2e.yml@refs/heads/develop',
+      GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/trusted-admission-e2e.yml@refs/heads/develop`,
       GITHUB_REF: 'refs/heads/develop', GITHUB_WORKFLOW_SHA: revision, GITHUB_RUN_ID: '1', GITHUB_RUN_ATTEMPT: '1',
     },
   });
   assert.ifError(run.error);
   assert.equal(run.status, 0, run.stderr);
-  assert.match(readFileSync(join(output, 'manifest.json'), 'utf8'), /"status": "NOT RUN"/);
-  assert.match(readFileSync(summary, 'utf8'), /S4 app: NOT RUN/);
+  return { manifest: readFileSync(join(output, 'manifest.json'), 'utf8'), summary: readFileSync(summary, 'utf8') };
+}
+
+void test('S4 App evidence reports NOT RUN before the canary and S3 checkpoint', t => {
+  const { repo, revision } = gitFixture(t);
+  const result = runAppEvidence(repo, revision, { app_ready: 'false' });
+  assert.match(result.manifest, /"status": "NOT RUN"/);
+  assert.match(result.summary, /S4 app: NOT RUN/);
+});
+
+void test('S4 App evidence records the check transition from prior_run', t => {
+  const { repo, revision } = gitFixture(t);
+  const policyText = readFileSync(resolve(import.meta.dirname, '../..', approvalPolicyPath), 'utf8');
+  const approvalPolicy = approvalPolicySchema.parse(JSON.parse(policyText));
+  mkdirSync(dirname(join(repo, approvalPolicyPath)), { recursive: true });
+  writeFileSync(join(repo, approvalPolicyPath), policyText);
+
+  const subject = { repositoryId: 819, target: 'develop', candidateSha: sha } as const;
+  const before = { id: 100, externalId: 'canonical', conclusion: 'success' };
+  const decision: Decision = {
+    ...subject, schemaVersion: ledgerSchemaVersion, generation: 1, admit: false, reason: 'fixture denial',
+    approvalPolicyVersion: approvalPolicy.version, pullRequest: 82, request: null, evaluation: null, executor: null,
+    proofJobIds: [], approval: null, invalidateBy: null, decidedAt: '2026-11-22T00:00:00.000Z',
+  };
+  const check: CheckRun = {
+    id: before.id, name: 'trusted-admission/develop', head_sha: sha, external_id: before.externalId,
+    status: 'completed', conclusion: 'failure', url: `${api}/check-runs/${before.id}`,
+    app: { id: approvalPolicy.appId }, output: { title: 'Denied', summary: JSON.stringify(decision) },
+  };
+  const priorRun: Run = {
+    ...run, id: 77, run_attempt: 2, workflow_id: 55, path: '.github/workflows/trusted-admission-e2e.yml',
+    event: 'workflow_dispatch', head_sha: revision,
+  };
+  const text = JSON.stringify({ scenario: 'app', status: 'PASS', result: { subject, checks: [before] } });
+  const artifact = { runId: priorRun.id, attempt: priorRun.run_attempt, artifactId: 1, contentDigest: hash(text) };
+  const listing = (name: string, filter: 'all' | 'latest', checks: CheckRun[]) => {
+    const query = new URLSearchParams({ check_name: name, filter, app_id: String(approvalPolicy.appId), per_page: '100' });
+    if (filter === 'all') query.set('page', '1');
+    return [`${api}/commits/${sha}/check-runs?${query}`, { total_count: checks.length, check_runs: checks }] as const;
+  };
+  const preload = fakeApiPreload(dirname(repo), {
+    [`${api}/pulls/82`]: {
+      number: 82, state: 'open', draft: false, base: { ref: subject.target, repo: { id: subject.repositoryId } }, head: { sha },
+      mergeable: false, mergeable_state: 'blocked', merge_commit_sha: null,
+    },
+    [check.url]: check,
+    ...Object.fromEntries([
+      listing(check.name, 'all', [check]), listing(check.name, 'latest', [check]),
+      listing('trusted-admission-ledger/develop', 'all', []), listing('trusted-admission-ops/develop', 'all', []),
+    ]),
+    [`${api}/actions/workflows/trusted-admission-e2e.yml`]: { id: priorRun.workflow_id, path: priorRun.path },
+    [`${api}/actions/runs/${priorRun.id}`]: priorRun,
+    [`${api}/compare/${revision}...${revision}`]: { status: 'identical' },
+  }, { [`${priorRun.id}/${priorRun.run_attempt}/admission-e2e-${priorRun.run_attempt}`]: { artifact, text } });
+  const { manifest } = runAppEvidence(repo, revision, {
+    app_ready: 'true', app_expected: 'failure', branch: subject.target, pull_request: '82', candidate_sha: sha,
+    prior_run: String(priorRun.id),
+  }, preload);
+  const evidence = JSON.parse(manifest) as { status: string; result: { transition?: unknown } };
+  assert.equal(evidence.status, 'PASS');
+  assert.deepEqual(evidence.result.transition, {
+    prior: artifact, before, after: { id: check.id, externalId: check.external_id, conclusion: check.conclusion },
+  });
 });
 
 void test('S2 requires a complete guest image pin before enabling suites', () => {

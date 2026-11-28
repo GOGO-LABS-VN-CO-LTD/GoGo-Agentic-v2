@@ -5,9 +5,8 @@ import type { ContextCollector } from '../context/collection.ts';
 import { canonicalDigest, sha256 } from '../contracts/digests.ts';
 import { digest, GoalPathSchema, id, sameGoal, sameScope, ScopeSchema } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
-import type { ResolvedBrainExecution } from './call.ts';
 import type { CredentialProvider } from './adapter.ts';
-import type { ActivityBrainAuthority, AuthorizedBrainCall } from './call.ts';
+import type { ActivityBrainAuthority, AuthorizedBrainCall, BrainCallRequest, ResolvedBrainExecution } from './call.ts';
 import { brainEvidence } from './context.ts';
 import { createActivityBrainCalls } from './gateway.ts';
 import type { RouteConfig } from './gateway.ts';
@@ -49,7 +48,7 @@ export type ExecutionBinding = Readonly<{
 export interface BrainExecutionResolver {
   // Read the authenticated execution and the current participant assignment on
   // every call (the gateway asks several times per search). Never cache.
-  resolve(binding: ExecutionBinding, signal: AbortSignal): Promise<ResolvedBrainExecution | undefined>;
+  resolve(binding: ExecutionBinding, signal: AbortSignal, mintRequest?: BrainCallRequest): Promise<ResolvedBrainExecution | undefined>;
 }
 export interface BrainSnapshots {
   // Obligation: return a partition for every Brain-derived ref in `evidence`. A turn whose
@@ -151,8 +150,8 @@ export function createBrainTurns(config: {
     const invocationSignal = AbortSignal.any([signal, lifetime.signal]);
     try {
       const calls = createActivityBrainCalls({
-        async resolve(signal) {
-          const current = await live(() => config.executions.resolve(binding, signal));
+        async resolve(signal, mintRequest) {
+          const current = await live(() => config.executions.resolve(binding, signal, mintRequest));
           // The resolver's answer must be this turn's Goal and participant.
           const execution = ResolvedExecution.safeParse(current?.execution).data;
           return current && execution && sameGoal(execution.path, binding.path) && execution.participantId === participantId
@@ -172,6 +171,9 @@ export function createBrainTurns(config: {
             { mode: search.mode, queryDigest: sha256(search.text), topK: search.limit }));
         } catch (error) {
           signal.throwIfAborted();
+          if (error instanceof Error && error.message === 'policy_receipt_unavailable') {
+            return settle({ kind: 'context_recovery_required', snapshotDigest, reason: 'unavailable', receipts: [] });
+          }
           if (error instanceof Error && denials.has(error.message) && now() < deadline) {
             return settle({ kind: 'denied', snapshotDigest, receipts: [] });
           }

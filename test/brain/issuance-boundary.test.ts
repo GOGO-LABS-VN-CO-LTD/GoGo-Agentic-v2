@@ -62,6 +62,31 @@ function ingressFixture(prepare: (origin: string) => Promise<PreparedBrainForwar
   return (origin = originA) => ingress({ workerLogin: 'worker_login', workloadId: 'workload' }, { ...request, origin }, handle, 'Bearer test.jwt.fixture', new AbortController().signal);
 }
 
+void test('direct ingress denies a malformed search or short handle before dispatch and claim', async t => {
+  const claimPool = { connect: () => assert.fail('invalid search reached claim'), end: () => Promise.resolve() };
+  const ingress = createBrainIngress({
+    inventoryDigest: digest,
+    endpoints: [{ providerInstance: 'provider', endpointId: 'endpoint-a', origin: originA }],
+    dispatch: { pool: { ...claimPool }, run: () => assert.fail('invalid search reached dispatch') },
+    claimPool,
+    denials,
+    dispatchClock: { domain: 'CLOCK_MONOTONIC', nowMs: () => performance.now() },
+    prepare: () => assert.fail('invalid search reached forwarding'),
+  });
+  const peer = { workerLogin: 'worker_login', workloadId: 'workload' };
+  const request = { method: 'POST', path: '/api/v1/search', origin: originA, deadline: Date.now() + 10_000,
+    invocationDigest: digest, correlationId: 'correlation',
+    body: { datasetIds: [dataset], searchType: 'CHUNKS', queryText: 'synthetic', topK: 1 } };
+  const bearer = 'Bearer test.jwt.fixture';
+  await t.test('malformed body', async sub => {
+    await assert.rejects(ingress(peer, { ...request, body: { ...request.body, topK: '1' } }, handle, bearer, sub.signal),
+      { message: 'brain_read_denied' });
+  });
+  await t.test('short handle', async sub => {
+    await assert.rejects(ingress(peer, request, handle.subarray(1), bearer, sub.signal), { message: 'brain_read_denied' });
+  });
+});
+
 void test('F-02 checks the pinned endpoint tuple before preparing a transport', async () => {
   let prepared = 0;
   const prepare = (origin: string) => {

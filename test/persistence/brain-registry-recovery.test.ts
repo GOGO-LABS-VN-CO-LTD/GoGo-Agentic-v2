@@ -4,10 +4,12 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { FileDenialJournal } from '../../src/persistence/journal.ts';
-import type { Denial } from '../../src/persistence/journal.ts';
+import { FileDenialJournal, Recovery } from '../../src/persistence/journal.ts';
+import type { Denial, DenialJournal, RegistryDenialInput } from '../../src/persistence/journal.ts';
 import { migrations, scopeKey } from '../../src/persistence/postgres.ts';
-import { gogo, organization } from '../contracts/fixtures.ts';
+import type { ConnectionPool } from '../../src/persistence/postgres.ts';
+import { fixtureDeployment } from '../integration/pg-fixture.ts';
+import { authenticate, gogo, organization } from '../contracts/fixtures.ts';
 
 // A-06 (Refs #15) offline oracles: v1 journal bytes, the signed 0033 file and the normal manifest tail. The registry
 // kinds are exercised only when the build lists 0034; at base 4854514 those cases are skipped with a named reason.
@@ -115,6 +117,34 @@ const credential = { ...route, kind: 'revoke_brain_principal_credential', expect
   principalId: 'gogo-admission', actorId: 'gogo-admission', expectedEpoch: 0,
   grant: { grantId: 'a06-peer-brain-read', revision: 1, revokeEpoch: 0 } };
 delete (credential as Record<string, unknown>).expectedStatus;
+
+void it('RegistryRecovery.apply rejects sealed denials before any journal or writer access', { skip: baseSkip }, async t => {
+  const { PrincipalBroker, RegistryRecovery } = await import('../../src/persistence/policy.ts');
+  const { registryDenial } = await import('../../src/persistence/journal.ts');
+  const owner = authenticate('owner');
+  const unusedPool = (label: string): ConnectionPool => ({
+    connect: () => assert.fail(label + ' must not connect'),
+    end: () => Promise.resolve(),
+  });
+  const journal: DenialJournal = {
+    head: () => assert.fail('must not read the journal head'),
+    read: () => assert.fail('must not read the journal'),
+    append: () => assert.fail('must not append a denial'),
+  };
+  const principals = new PrincipalBroker(unusedPool('app'), journal, fixtureDeployment,
+    () => assert.fail('must not verify another credential'));
+  const registry = new RegistryRecovery(principals, new Recovery(unusedPool('recovery'), journal),
+    unusedPool('route writer'), unusedPool('credential writer'));
+  const requester = owner.principal.subject;
+  const requests = [
+    { ...route, kind: 'revoke_brain_route_generation', expectedStatus: 'active', requester },
+    { ...credential, kind: 'revoke_brain_principal_credential', requester },
+  ] satisfies RegistryDenialInput[];
+  for (const request of requests) await t.test(request.kind, async () => {
+    const sealed = registryDenial(request);
+    await assert.rejects(registry.apply(owner, sealed), { name: 'ZodError' });
+  });
+});
 
 void describe('A-06 registry kinds share the denial journal (candidate only)', { skip: baseSkip }, () => {
   void it('route and credential revokes chain with v1 kinds in one HMAC sequence and survive a re-read', async () => {

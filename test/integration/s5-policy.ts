@@ -1803,7 +1803,7 @@ export const GATE_CASES: Readonly<Record<OperationId, GateCase>> = {
       await denied(f, () => w.reviews.respond(f.contexts.gogoEmployee, goal.path, card.reviewId, { kind: 'approve' },
         { kind: 'cli', digest: card.confirmationDigest, task: false }), [byEmployee('owner_review.respond', 'role_not_allowed')]);
     } },
-  'plan.answer': { class: 'fail_closed', ref: 'G4S4A-F-04 (review-g4-s4a-confirm.out:3323), commands.ts:631, test/persistence/s4a-ingress.test.ts:459',
+  'plan.answer': { class: 'fail_closed', ref: 'G4S4A-F-04 (review-g4-s4a-confirm.out:3323), commands.ts:631, test/persistence/s4a-ingress.test.ts:534',
     denies: async f => {
       const w = await world(f);
       const goal = await w.spine('plan-answer', 'published');

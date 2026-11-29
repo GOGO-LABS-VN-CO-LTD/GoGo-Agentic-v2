@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
+import { z } from 'zod';
 import { registerSchema } from '../tools/check-ac.ts';
 import { readDeltaRegister } from '../tools/check-parity.ts';
 import { classify } from '../tools/ci-scope.ts';
@@ -420,7 +421,9 @@ void describe('register command', () => {
     assert.equal(result.status, 0, result.output);
     assert.ok(result.output.includes('40 issues, 333 checkboxes, 1253 assertions'), result.output);
 
-    const register = readJson(join(root, 'docs/ac-register.json'), registerSchema);
+    const register = readJson(join(root, 'docs/ac-register.json'), registerSchema.extend({
+      interpretations: z.array(z.object({ scope: z.string(), authority: z.string(), interpretation: z.string() })),
+    }));
     const issue = register.issues.find(entry => entry.issue === '#15');
     assert.equal(issue?.task, 'V2-014');
     assert.ok(issue);
@@ -433,7 +436,8 @@ void describe('register command', () => {
     assert.ok(decision, 'Missing Decision in ADR 0006');
     assert.ok(decision.includes('**Option B.**'), 'ADR 0006 Decision must adopt Option B (receiver acceptance)');
     assert.ok(decision.includes('`T_authority(A) < D`'), 'Receiver acceptance must use the clock at A');
-    const interpretation = decision.split('\n### #15 Brain search interpretation\n')[1]?.split('\n### ')[0];
+    const heading = '### #15 Brain search interpretation';
+    const interpretation = decision.split(`\n${heading}\n`)[1]?.split('\n### ')[0];
     assert.ok(interpretation, 'Missing #15 Brain search interpretation in ADR 0006 Decision');
 
     const scope = [
@@ -441,6 +445,7 @@ void describe('register command', () => {
       ['P0 Multi-tenant authorization — #31 #32 #36 #37 / 1', ['02', '03']],
       ['P0 Multi-tenant authorization — #31 #32 #36 #37 / 2', ['01', '03', '05']],
     ] as const;
+    const expectedIds: string[] = [];
     for (const [locator, numbers] of scope) {
       const box = issue.checkboxes.find(entry => entry.locator === locator);
       assert.ok(box, `Missing #15 checkbox ${locator} in AC JSON`);
@@ -452,9 +457,28 @@ void describe('register command', () => {
         assert.ok(assertion, `Missing ${id} in AC JSON`);
         assert.ok(section.includes(`- **${number} · ${assertion.gate}** ${assertion.assertion}`),
           `Missing or divergent ${id} in AC Markdown`);
-        assert.ok(interpretation.includes(`\`${id}\``), `Missing ${id} in ADR 0006 interpretation`);
+        expectedIds.push(id);
       }
     }
+
+    const bindings = interpretation.split('\n').filter(line => line.startsWith('- ')).join('\n');
+    const boundIds = [...bindings.matchAll(/`(#\d+:[^`]+)`/g)].map(match => match[1]);
+    assert.deepEqual(boundIds.sort(), expectedIds.sort(), 'ADR 0006 interpretation must cover exactly seven #15 assertions');
+
+    const entries = register.interpretations.filter(entry => entry.scope === '#15 Brain search');
+    const [entry] = entries;
+    assert.ok(entry && entries.length === 1, 'AC JSON must have one #15 Brain search interpretation');
+    const ownerDecision = 'https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/issues/143#issuecomment-7249366310';
+    const adrSection = 'adr/0006-brain-dispatch-transport.md#15-brain-search-interpretation';
+    assert.equal(entry.authority, `${ownerDecision}; docs/${adrSection}`, 'AC JSON must cite the Owner decision and ADR 0006');
+    assert.equal(entry.interpretation, `Option B applies only to Brain search.\n\n${bindings}`,
+      'AC JSON #15 interpretation diverges from ADR 0006');
+
+    const markdownInterpretation = issueMarkdown.split(`\n${heading}\n`)[1]?.split('\n### ')[0];
+    assert.ok(markdownInterpretation, 'Missing #15 Brain search interpretation in AC Markdown');
+    assert.equal(markdownInterpretation.trim(),
+      `${entry.interpretation}\n\nAuthority: [Owner decision](${ownerDecision}) and [ADR 0006](${adrSection}).`,
+      'AC Markdown #15 interpretation diverges from AC JSON');
   });
 
   const dagPath = 'docs/inputs/approved-dag.txt';

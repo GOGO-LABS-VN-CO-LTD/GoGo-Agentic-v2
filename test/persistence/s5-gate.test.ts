@@ -53,6 +53,7 @@ const PINNED_GATE_CALLS: Readonly<Record<string, Readonly<Partial<Record<typeof 
   'persistence/commands.ts': { 'ingressRequest(': 1, 'authorizeIn(': 1 },
   'persistence/effects.ts': { 'ingressRequest(': 2, 'authorizeIn(': 2, 'checkIn(': 5 },
   'persistence/policy.ts': { 'adminRequest(': 5, 'authorizeIn(': 4, 'checkIn(': 1 },
+  'persistence/trace-readback.ts': { 'ingressRequest(': 1, '.authorize(': 1 },
   'planning/review-ingress.ts': { 'ingressRequest(': 3, '.authorize(': 2, 'authorizeIn(': 1 },
   'temporal/ingress.ts': { 'ingressRequest(': 3, '.authorize(': 3 },
 };

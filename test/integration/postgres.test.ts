@@ -1,4 +1,5 @@
 import type { PgContainer } from './pg-fixture.ts';
+import { planSourceCases } from './plan-source.ts';
 import { LegacyContextCollectorFixture as ContextCollector, LegacyCommandsFixture as Commands, LegacyOwnerReviewFixture as OwnerReview, LegacyBrainQueriesFixture as BrainQueries, LegacyReasoningStoreFixture as ReasoningStore } from '../fixtures/legacy-ingress.ts';
 import { BrainQueries as PolicyBrainQueries } from '../../src/persistence/brain.ts';
 import { Commands as PolicyCommands } from '../../src/persistence/commands.ts';
@@ -56,7 +57,9 @@ import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
 import { policyPool, policyServiceCases } from './policy-services.ts';
 import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
 import { s5PolicyCases } from './s5-policy.ts';
+import { traceReadbackCases } from './trace-readback.ts';
 import { brainSnapshotCases } from './brain-snapshots.ts';
+import { usageReportCases } from './usage-report.ts';
 import { s6a1BrainCases } from './s6a1-brain.ts';
 import { brainProviderRegistryCases } from './brain-provider-registry.ts';
 import { ingressOpenApiCases } from './ingress-ipc-fixture.ts';
@@ -402,6 +405,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     finally { await close(verifier); }
   };
   await restoreMain('test', head => Promise.resolve(assert.equal(head.sequence, 0)));
+  await planSourceCases(t, admin, app, journal);
 
   async function issueFixtureContext(context: TenantContext, db = admin, authority = journal) {
     await provision(db, sql => seedFixtureIdentity(sql, context));
@@ -410,6 +414,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
   for (const name of Object.keys(contexts) as (keyof typeof contexts)[]) {
     contexts[name] = await issueFixtureContext(contexts[name]);
   }
+
+  await t.test('Scoped invocation ledger usage report', subtest =>
+    usageReportCases(subtest, admin, fixtureBroker(app, journal, true), journal));
 
   const effectPolicy = fixtureEffectsPolicy(admin, journal);
 
@@ -1220,6 +1227,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await suite.test('S4a R-EXP-1 exact PostgreSQL document export requires a live export grant and consent',
         () => documentExportCase(db));
       await suite.test('CrossTenantDocumentPolicyDenialAndDirectRLS', () => crossTenantDocumentCase(db));
+      await suite.test('Scoped Goal trace readback', child => traceReadbackCases(child, admin, app, journal));
     } finally {
       await Promise.all([admin, app, runtimeAdmin, recover].map(close));
       await inspect(host, sql => sql.query('DROP DATABASE v2_s4a_ingress'));

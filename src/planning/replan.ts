@@ -20,7 +20,7 @@ const planBindings = (plan: PlanVersion) => ({
   repositories: plan.planning.repositories,
   contracts: plan.planning.contracts,
   rollback: plan.planning.rollback,
-  evidence: plan.planning.provenance,
+  evidence: { provenance: plan.planning.provenance, verifiedFacts: plan.planning.verifiedFacts ?? [] },
 });
 
 export function taskInputDigest(plan: PlanVersion, task: PlanTask) {
@@ -33,8 +33,10 @@ export function taskInputDigest(plan: PlanVersion, task: PlanTask) {
   ].map(canonicalDigest));
   const provenance = plan.planning.provenance.filter(item => refs.has(canonicalDigest(item.ref)))
     .map(({ ref, provenanceDigest, kind }) => ({ ref, provenanceDigest, kind }));
+  const verifiedFacts = plan.planning.verifiedFacts?.filter(fact => refs.has(canonicalDigest(fact.citation)));
   return canonicalDigest({
     task: { ...task, path: taskId }, checks, contracts, provenance,
+    ...(verifiedFacts?.length ? { verifiedFacts } : {}),
     installation: plan.planning.repositories.find(repo => repo.repositoryId === task.repositoryId) ?? null,
   });
 }

@@ -12,7 +12,7 @@ import type { Sql } from '../../src/persistence/postgres.ts';
 import { authenticate, epoch, gogo, organization, owner, reviewer, worker } from '../contracts/fixtures.ts';
 import { bootstrap, fixtureDeployment, storeGrant } from '../integration/pg-fixture.ts';
 import type { Candidate } from '../../src/brain/adapter.ts';
-import type { RegisteredSource } from '../../src/brain/call.ts';
+import type { RegisteredSource, ResolvedBrainExecution } from '../../src/brain/call.ts';
 import type { Fixtures } from './provider.ts';
 
 export const goal = { scope: gogo, goalId: 'brain-real-goal' };
@@ -59,9 +59,14 @@ export class Registry {
     }));
   }
 
-  async identity(subject: typeof worker, sessionId: string) {
+  async resolveExecution(subject: typeof worker, sessionId: string, participantId: string): Promise<ResolvedBrainExecution> {
     await (this.ready ??= this.prepare());
-    return this.principals.resolve({ externalId: subject.principalId, sessionId }, gogo);
+    const context = await this.principals.resolve({ externalId: subject.principalId, sessionId }, gogo);
+    return {
+      context, execution: { path: goal, participantId },
+      recordScopeDenial: (request, signal) =>
+        this.principals.recordBrainReadDenial(context, gogo, request, 'cross_scope_resource', signal),
+    };
   }
 
   async snapshot() {

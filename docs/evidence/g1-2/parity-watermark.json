@@ -7,7 +7,7 @@
   "a1_baseline": "0072f727f6265d308c0bf15241d637fa787469d3",
   "g1_delta_start": "9faf52cbc2ea5dc9e1dcf24a2e141eed88f2b469",
   "issue_snapshot": {
-    "source": "G1 parity brief, historical GitHub cutoff query summary",
+    "source": "GitHub issue search results in github-issues-at-cutoff.json",
     "query": "https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic/issues?q=is%3Aissue+created%3A%3C%3D2026-11-20T13%3A51%3A33Z",
     "reported_total": 81,
     "reported_closed": 51,

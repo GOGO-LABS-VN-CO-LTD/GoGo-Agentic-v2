@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 
 const clone = process.env.V2_G1_V1_CLONE;
 const packetPath = 'docs/evidence/g1-2/parity-watermark.json';
+const snapshotPath = 'docs/evidence/g1-2/github-issues-at-cutoff.json';
 const watermark = '93e33d7e46cfb444adac8e53ec07478545569146';
 const tree = '2912608e5aa018e928cac4cff8931dcf59887696';
 
@@ -85,6 +86,23 @@ void test('G1 watermark receipt through the group-gate CLI', { skip: !clone && '
     assert.notEqual(index, -1);
     input.issue_snapshot.open_at_cutoff[index] = 243;
   }, /V1 issues open at cutoff.*242.*243/);
+  await t.test('rejects a packet that disagrees with independent GitHub issue membership', () => {
+    cpSync('docs', join(directory, 'docs'), { recursive: true });
+    const path = join(directory, snapshotPath);
+    const snapshot = JSON.parse(readFileSync(path, 'utf8')) as {
+      queries: { open: { issue_numbers: number[] }; closed_by_cutoff: { issue_numbers: number[] } };
+    };
+    // Model a different upstream result with the same issue counts and a complete partition.
+    const { open, closed_by_cutoff: closed } = snapshot.queries;
+    assert.ok(open.issue_numbers.includes(244) && closed.issue_numbers.includes(238));
+    open.issue_numbers = open.issue_numbers.map((number) => number === 244 ? 238 : number);
+    closed.issue_numbers = closed.issue_numbers.map((number) => number === 238 ? 244 : number);
+    writeFileSync(path, JSON.stringify(snapshot));
+    const rejected = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'),
+      resolve('tools/advise-v1-deltas.ts'), root, '--verify-g1', packetPath], { cwd: directory, encoding: 'utf8' });
+    assert.equal(rejected.status, 1);
+    assert.match(rejected.stderr, /V1 issues newly open.*238.*244/);
+  });
   await reject('rejects a #243 receipt attached to #234', (input) => {
     const target = input.vectors.find(({ v1_pr }) => v1_pr === '#234');
     const source = input.vectors.find(({ v1_pr }) => v1_pr === '#243');

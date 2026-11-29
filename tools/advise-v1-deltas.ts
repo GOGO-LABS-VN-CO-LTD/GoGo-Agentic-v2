@@ -8,6 +8,19 @@ import { compareV1HistoryWithGit, readV1Git, readV1History, v1Baseline } from '.
 const g1Start = '9faf52cbc2ea5dc9e1dcf24a2e141eed88f2b469';
 const g1Watermark = '93e33d7e46cfb444adac8e53ec07478545569146';
 const issueNumber = z.int().positive();
+const issueQueryResult = z.strictObject({ query: nonblank, issue_numbers: z.array(issueNumber) });
+const githubIssueSnapshotSchema = z.strictObject({
+  repository: z.literal(v1Repository),
+  cutoff: z.iso.datetime({ precision: 0 }),
+  captured_at: z.iso.datetime({ precision: 0 }),
+  queries: z.strictObject({
+    all: issueQueryResult,
+    open: issueQueryResult,
+    closed_by_cutoff: issueQueryResult,
+    closed_after_cutoff: issueQueryResult,
+    open_updated_after_cutoff: issueQueryResult,
+  }),
+});
 const pathChange = z.strictObject({ status: z.enum(['A', 'D', 'M', 'T']), path: nonblank });
 const vectorStatus = z.enum(['OPEN', 'BLOCKED']);
 const packetSchema = z.strictObject({
@@ -19,9 +32,9 @@ const packetSchema = z.strictObject({
   a1_baseline: z.literal(v1Baseline),
   g1_delta_start: z.literal(g1Start),
   issue_snapshot: z.strictObject({
-    source: z.literal('G1 parity brief, historical GitHub cutoff query summary'),
+    source: z.literal('GitHub issue search results in github-issues-at-cutoff.json'),
     query: z.url(),
-    reported_total: z.literal(81),
+    reported_total: z.int().nonnegative(),
     reported_closed: z.int().nonnegative(),
     reported_open: z.int().nonnegative(),
     open_at_cutoff: z.array(issueNumber),
@@ -72,13 +85,39 @@ function verifyIssues(docs: string, cutoff: string, snapshot: Packet['issue_snap
       source.searchParams.get('q') !== query.searchParams.get('q')) {
     throw new Error('V1 issue source query disagrees with the cutoff');
   }
+  const github = readJson(join(docs, 'evidence/g1-2/github-issues-at-cutoff.json'), githubIssueSnapshotSchema);
+  if (github.cutoff !== cutoff || github.captured_at < cutoff) {
+    throw new Error('GitHub issue snapshot cutoff disagrees with G1 watermark');
+  }
+  const base = `repo:${v1Repository} is:issue created:<=${cutoff}`;
+  const qualifiers = {
+    all: '',
+    open: ' is:open',
+    closed_by_cutoff: ` is:closed closed:<=${cutoff}`,
+    closed_after_cutoff: ` is:closed closed:>${cutoff}`,
+    open_updated_after_cutoff: ` is:open updated:>${cutoff}`,
+  } satisfies Record<keyof typeof github.queries, string>;
+  for (const key of Object.keys(qualifiers) as (keyof typeof qualifiers)[]) {
+    const result = github.queries[key];
+    if (result.query !== base + qualifiers[key]) throw new Error(`Unexpected GitHub issue query: ${key}`);
+    unique(result.issue_numbers, `GitHub issue query ${key}`);
+  }
+  if (github.queries.closed_after_cutoff.issue_numbers.length || github.queries.open_updated_after_cutoff.issue_numbers.length) {
+    throw new Error('GitHub issue snapshot requires timeline reconciliation for changes after the cutoff');
+  }
+  const all = github.queries.all.issue_numbers;
+  const cutoffOpen = github.queries.open.issue_numbers;
+  const cutoffClosed = github.queries.closed_by_cutoff.issue_numbers;
+  const partition = [...cutoffOpen, ...cutoffClosed];
+  unique(partition, 'GitHub open and closed issue partition');
+  compareSets(partition, all, 'GitHub issues at cutoff');
+
   const archived = readFileSync(join(docs, 'inputs/v1-all-issues.txt'), 'utf8');
-  const baselineOpen = [...archived.matchAll(/^(\d+) OPEN /gm)].map((match) => Number(match[1]));
-  // These are the issue ID changes recorded in the G1 brief's cutoff query summary.
-  const closed = [110, 120, 131, 138, 154, 160, 161, 164];
-  const newlyOpen = [222, 227, 240, 241, 242, 244];
-  const stillOpen = baselineOpen.filter((number) => !closed.includes(number));
-  const cutoffOpen = [...stillOpen, ...newlyOpen];
+  const baselineOpen = new Set([...archived.matchAll(/^(\d+) OPEN /gm)].map((match) => Number(match[1])));
+  const closed = cutoffClosed.filter((number) => baselineOpen.has(number));
+  const stillOpen = cutoffOpen.filter((number) => baselineOpen.has(number));
+  const newlyOpen = cutoffOpen.filter((number) => !baselineOpen.has(number));
+  compareSets([...closed, ...stillOpen], baselineOpen, 'A1 open issues in GitHub snapshot');
   const groups = [
     { label: 'V1 issues closed since A1', actual: snapshot.closed_since_a1, expected: closed },
     { label: 'V1 issues newly open', actual: snapshot.newly_open.map(({ v1_issue }) => v1_issue), expected: newlyOpen },
@@ -89,9 +128,9 @@ function verifyIssues(docs: string, cutoff: string, snapshot: Packet['issue_snap
     unique(actual, label);
     compareSets(actual, expected, label);
   }
-  if (snapshot.reported_open !== cutoffOpen.length ||
-      snapshot.reported_closed + snapshot.reported_open !== snapshot.reported_total) {
-    throw new Error('V1 issue counts disagree with the cutoff summary');
+  if (snapshot.reported_open !== cutoffOpen.length || snapshot.reported_closed !== cutoffClosed.length ||
+      snapshot.reported_total !== all.length) {
+    throw new Error('V1 issue counts disagree with the GitHub snapshot');
   }
 }
 

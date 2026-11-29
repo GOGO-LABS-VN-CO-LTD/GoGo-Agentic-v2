@@ -1,0 +1,27 @@
+{
+  "repository": "GOGO-LABS-VN-CO-LTD/GoGo-Agentic",
+  "cutoff": "2026-11-20T13:51:33Z",
+  "captured_at": "2026-11-29T01:30:53Z",
+  "queries": {
+    "all": {
+      "query": "repo:GOGO-LABS-VN-CO-LTD/GoGo-Agentic is:issue created:<=2026-11-20T13:51:33Z",
+      "issue_numbers": [8, 9, 10, 11, 12, 13, 18, 20, 23, 30, 34, 35, 38, 43, 45, 47, 48, 50, 53, 55, 58, 59, 60, 61, 62, 63, 71, 90, 95, 99, 101, 102, 104, 105, 107, 110, 113, 116, 120, 121, 122, 125, 126, 127, 129, 131, 132, 134, 136, 138, 139, 140, 142, 144, 145, 146, 149, 151, 153, 154, 159, 160, 161, 164, 165, 208, 209, 213, 214, 217, 218, 222, 223, 227, 231, 232, 238, 240, 241, 242, 244]
+    },
+    "open": {
+      "query": "repo:GOGO-LABS-VN-CO-LTD/GoGo-Agentic is:issue created:<=2026-11-20T13:51:33Z is:open",
+      "issue_numbers": [9, 11, 12, 13, 18, 35, 48, 61, 62, 63, 71, 90, 102, 105, 107, 116, 125, 127, 136, 139, 144, 145, 146, 153, 222, 227, 240, 241, 242, 244]
+    },
+    "closed_by_cutoff": {
+      "query": "repo:GOGO-LABS-VN-CO-LTD/GoGo-Agentic is:issue created:<=2026-11-20T13:51:33Z is:closed closed:<=2026-11-20T13:51:33Z",
+      "issue_numbers": [8, 10, 20, 23, 30, 34, 38, 43, 45, 47, 50, 53, 55, 58, 59, 60, 95, 99, 101, 104, 110, 113, 120, 121, 122, 126, 129, 131, 132, 134, 138, 140, 142, 149, 151, 154, 159, 160, 161, 164, 165, 208, 209, 213, 214, 217, 218, 223, 231, 232, 238]
+    },
+    "closed_after_cutoff": {
+      "query": "repo:GOGO-LABS-VN-CO-LTD/GoGo-Agentic is:issue created:<=2026-11-20T13:51:33Z is:closed closed:>2026-11-20T13:51:33Z",
+      "issue_numbers": []
+    },
+    "open_updated_after_cutoff": {
+      "query": "repo:GOGO-LABS-VN-CO-LTD/GoGo-Agentic is:issue created:<=2026-11-20T13:51:33Z is:open updated:>2026-11-20T13:51:33Z",
+      "issue_numbers": []
+    }
+  }
+}

@@ -28,7 +28,7 @@ export function verifyClaims(raw: unknown, evidence: readonly Collected[]): z.in
     if (claim.kind !== 'verified_fact') return claim;
     const { kind, statement, citation, quote } = claim;
     const source = sources.get(canonicalDigest(citation));
-    if (!source || statement !== quote) throw new Error('unverified_context_fact');
+    if (!source || statement !== quote || redactSecrets(statement) !== statement) throw new Error('unverified_context_fact');
     const needle = Buffer.from(quote, 'utf8');
     // Encoding replaces lone surrogates. Reject them to preserve exact text equality.
     if (needle.toString('utf8') !== quote) throw new Error('unverified_context_fact');
@@ -90,11 +90,15 @@ export function contextUnknowns(evidence: readonly Collected[], raw: ContextRequ
 
 // V1 goal-planner.validatePlannerQuestion feeds OwnerPromptStore.create.
 const invalidPlannerText = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}<>`]|https?:|@[\w_]+|\/goal-|(?:^|\s)(?:sudo|curl|bash|sh)\s/iu;
-function redactOutbound(value: string) {
+function redactSecrets(value: string) {
   return value.replace(/(?:sk-or-v1-|sk-ant-|github_pat_|ghp_|ghs_|xox[baprs]-)[\w-]+/gi, '[REDACTED]')
     .replace(/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, '[REDACTED]')
     .replace(/\b\d{8,}:\w{20,}\b/g, '[REDACTED]')
-    .replace(/(?:password|secret|token|api[_-]?key)\s*[:=]\s*\S+/gi, '[REDACTED]')
+    .replace(/(?:password|secret|token|api[_-]?key)\s*[:=]\s*\S+/gi, '[REDACTED]');
+}
+
+function redactOutbound(value: string) {
+  return redactSecrets(value)
     .replace(/\b(?:chat[_-]?id|user[_-]?id|owner[_-]?id|acl[_-]?id)\b["']?\s*[:=]\s*["']?[-\w]+/gi, '[REDACTED]')
     .replace(/\b\d{5,}\b/g, '[REDACTED]');
 }

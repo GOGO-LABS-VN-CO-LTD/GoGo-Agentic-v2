@@ -458,13 +458,16 @@ void test('owner cancels pending intake after manifest drift', async () => {
   const bytes = Buffer.from('intake');
   const artifact = { evidence: { scope: gogo, brain: 'brain', ref: { ...evidence, digest: sha256(bytes) } },
     origin: { kind: 'source', locator: 'source', sourceRevision: 'rev' } as const, keyId: 'key', bytes, documents: [] };
-  let broken = true;
+  let appTransactions = 0;
+  let duringSeal: () => Promise<void> = () => Promise.reject(new Error('intake_failed'));
   const intake = { resolve: () => Promise.resolve([artifact]), encryption: { seal: () => {
-    if (broken) throw new Error('intake_failed');
-    return Promise.resolve(bytes);
+    assert.equal(appTransactions, 0, 'artifact provisioning must run outside the app transaction');
+    return duringSeal().then(() => bytes);
   } }, pool: { end: () => Promise.resolve(), connect: () => Promise.resolve({ release() {}, query: (sql: string) =>
     Promise.resolve({ rows: sql.includes('AS lineage') ? [{ lineage: [] }] : [], rowCount: 1 }) }) } };
   const f = await harness(cli, { grant: true, intake, query(sql, args) {
+    if (sql === 'BEGIN') appTransactions++;
+    if (sql === 'COMMIT' || sql === 'ROLLBACK') appTransactions--;
     if (sql.includes('v2.policy_command_replay')) return [{ linked: true }];
     if (sql.includes('FROM v2.inbox')) return saved && args[1] === create.commandId ? [saved] : [];
     if (sql.includes('INSERT INTO v2.inbox') && args[2] === create.commandId) saved = inbox(create, args[7] as Event);
@@ -483,13 +486,16 @@ void test('owner cancels pending intake after manifest drift', async () => {
     return undefined;
   } });
   await assert.rejects(f.commands.execute(f.context, create), /intake_failed/);
-  broken = false;
   artifact.keyId = 'different-key';
   await assert.rejects(f.commands.execute(f.context, create), /incomplete_goal_intake/);
   assert.equal(await f.ingress.wake(f.context, path), 'pending');
-  const cancelled = await f.commands.execute(f.context, { ...command, commandId: 'cancel-intake', eventId: 'cancel-intake',
-    expectedRevision: 1, kind: 'goal_control', control: { kind: 'cancel', reason: evidence, confirmed: true } });
-  assert.equal(cancelled.sequence, 2);
+  artifact.keyId = 'key';
+  duringSeal = async () => {
+    const cancelled = await f.commands.execute(f.context, { ...command, commandId: 'cancel-intake', eventId: 'cancel-intake',
+      expectedRevision: 1, kind: 'goal_control', control: { kind: 'cancel', reason: evidence, confirmed: true } });
+    assert.equal(cancelled.sequence, 2);
+  };
+  await assert.rejects(f.commands.execute(f.context, create), /goal_terminal/);
   assert.equal(pending, null);
   assert.equal(await f.ingress.wake(f.context, path), 'closed');
   assert.deepEqual(f.signals, []);

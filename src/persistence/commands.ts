@@ -646,20 +646,20 @@ export class Commands {
       }
     });
     if (!artifacts.length) return event;
+    for (const artifact of artifacts) {
+      if ('bytes' in artifact) {
+        await provisionGoalArtifact(intake.pool, intake.encryption, { ...artifact, path: command.path });
+      } else {
+        await this.broker.run(context, { purpose: artifact.purpose, action: 'read' },
+          sql => bindExistingGoalArtifact(intake.pool, sql, command.path, artifact.evidence, artifact.origin));
+      }
+    }
+    // A concurrent retry or cancellation can finish while the provisioner writes the bindings.
     await this.broker.run(context, { purpose: operationRegistry.get('goal.create')!.purposes[0]!, action: 'read' }, async sql => {
-      // Serialize provisioning and finalization with another retry or an owner cancellation.
       const head = await lockGoal(sql, command.path, 'metadata');
       if (intakeCancelled(head)) return deny('goal_terminal');
       if (!head.intake_digest) return;
       if (head.intake_digest !== manifest) return deny('incomplete_goal_intake');
-      for (const artifact of artifacts) {
-        if ('bytes' in artifact) {
-          await provisionGoalArtifact(intake.pool, intake.encryption, { ...artifact, path: command.path });
-        } else {
-          await withArtifactPurpose(sql, artifact.purpose,
-            () => bindExistingGoalArtifact(intake.pool, sql, command.path, artifact.evidence, artifact.origin));
-        }
-      }
       const updated = await sql.query('UPDATE v2.goal_heads SET intake_digest=NULL WHERE scope_id=$1 AND goal_id=$2', keys);
       if (updated.rowCount !== 1) return deny('incomplete_goal_intake');
     });

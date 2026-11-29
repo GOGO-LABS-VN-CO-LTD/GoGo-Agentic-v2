@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { bindExistingGoalArtifact, goalArtifactCollector, provisionGoalArtifact } from '../context/artifacts.ts';
+import { bindExistingGoalArtifact, checkCompanyArtifactIntake, goalArtifactCollector, provisionGoalArtifact } from '../context/artifacts.ts';
 import type { ExistingGoalArtifact, GoalArtifact, GoalArtifactAccess } from '../context/artifacts.ts';
 import { LifecycleRecordSchema, OwnerControlSchema, WorkerControlSchema } from '../contracts/lifecycle.ts';
 import type { LifecycleRecord, OwnerControl, WorkerControl } from '../contracts/lifecycle.ts';
@@ -24,7 +24,7 @@ import type { PolicyRequest } from '../contracts/policy.ts';
 import type { EvidenceRef } from '../contracts/scope.ts';
 import { deny, EvidenceRefSchema, GoalPathSchema, id, ModelIdentitySchema, digest, revision, sameGoal, samePlan, sameScope, sameSubject } from '../contracts/scope.ts';
 import type { GoalPath, PlanPath, Product } from '../contracts/scope.ts';
-import { scopeKey, transactionIO } from './postgres.ts';
+import { bindTenantSettings, scopeKey, tenantBinding, transactionIO } from './postgres.ts';
 import type { ConnectionBroker, ConnectionPool, Sql } from './postgres.ts';
 import { goalResource, ingressRequest, operationRegistry } from './ingress-policy.ts';
 import type { IngressPolicy } from './ingress-policy.ts';
@@ -159,6 +159,19 @@ const HeadSchema = z.object({
   workflow_wake_sequence: z.coerce.number().pipe(revision).default(0),
   workflow_wait: ProjectedWait.nullish(),
 });
+
+// Intake cancellation is terminal before Temporal has produced a projection.
+export function intakeCancelled(head: z.infer<typeof HeadSchema>) {
+  return head.workflow_terminal_pending && head.workflow_sequence === 0;
+}
+
+async function withArtifactPurpose(sql: Sql, purpose: string, work: () => Promise<void>) {
+  const bound = tenantBinding(sql) ?? deny('evidence_denied');
+  const { context, request, head, deployment } = bound;
+  await bindTenantSettings(sql, context, { purpose, action: 'read' }, head, deployment);
+  await work();
+  await bindTenantSettings(sql, context, request, head, deployment);
+}
 
 type PreparedCommand = {
   responseTicket?: () => Promise<ReviewTicket>;
@@ -608,32 +621,45 @@ export class Commands {
     const keys = [...goalKey(command.path)];
     const intake = this.intake;
     let artifacts: Awaited<ReturnType<GoalArtifactIntake['resolve']>> = [];
+    let manifest: string | undefined;
     const event = await this.#runCommand(context, command, proof, environmentId, async (sql, replay) => {
-      const pending = replay ? (await lockGoal(sql, command.path, 'metadata')).intake_digest : null;
-      if (replay && !pending) return;
+      const head = replay ? await lockGoal(sql, command.path, 'metadata') : undefined;
+      if (head && intakeCancelled(head)) return deny('goal_terminal');
+      if (head && !head.intake_digest) return;
       artifacts = await transactionIO(() => intake.resolve(context, command.goal));
       // The reference authenticates bytes at seal time. Pin every binding and its lineage across retries.
-      const manifest = canonicalDigest(artifacts.map(artifact => canonicalDigest('bytes' in artifact
+      manifest = canonicalDigest(artifacts.map(artifact => canonicalDigest('bytes' in artifact
         ? { evidence: artifact.evidence, origin: artifact.origin, keyId: artifact.keyId,
           documents: artifact.documents.map(document => canonicalDigest(document)).sort() }
         : artifact)).sort());
-      if (replay && pending !== manifest) return deny('incomplete_goal_intake');
+      if (head && head.intake_digest !== manifest) return deny('incomplete_goal_intake');
       if (!replay && artifacts.length) {
+        for (const artifact of artifacts) {
+          if ('bytes' in artifact) {
+            if (!sameScope(artifact.evidence.scope, command.path.scope)) return deny('evidence_denied');
+          } else {
+            await withArtifactPurpose(sql, artifact.purpose, () => checkCompanyArtifactIntake(sql, command.path, artifact));
+          }
+        }
         const updated = await sql.query('UPDATE v2.goal_heads SET intake_digest=$3 WHERE scope_id=$1 AND goal_id=$2', [...keys, manifest]);
         if (updated.rowCount !== 1) return deny('incomplete_goal_intake');
       }
     });
     if (!artifacts.length) return event;
-    for (const artifact of artifacts) {
-      if ('bytes' in artifact) {
-        await provisionGoalArtifact(intake.pool, intake.encryption, { ...artifact, path: command.path });
-      } else {
-        if (sameScope(artifact.evidence.scope, command.path.scope)) return deny('evidence_denied');
-        await this.broker.run(context, { purpose: artifact.purpose, action: 'read' },
-          sql => bindExistingGoalArtifact(intake.pool, sql, command.path, artifact.evidence, artifact.origin));
-      }
-    }
     await this.broker.run(context, { purpose: operationRegistry.get('goal.create')!.purposes[0]!, action: 'read' }, async sql => {
+      // Serialize provisioning and finalization with another retry or an owner cancellation.
+      const head = await lockGoal(sql, command.path, 'metadata');
+      if (intakeCancelled(head)) return deny('goal_terminal');
+      if (!head.intake_digest) return;
+      if (head.intake_digest !== manifest) return deny('incomplete_goal_intake');
+      for (const artifact of artifacts) {
+        if ('bytes' in artifact) {
+          await provisionGoalArtifact(intake.pool, intake.encryption, { ...artifact, path: command.path });
+        } else {
+          await withArtifactPurpose(sql, artifact.purpose,
+            () => bindExistingGoalArtifact(intake.pool, sql, command.path, artifact.evidence, artifact.origin));
+        }
+      }
       const updated = await sql.query('UPDATE v2.goal_heads SET intake_digest=NULL WHERE scope_id=$1 AND goal_id=$2', keys);
       if (updated.rowCount !== 1) return deny('incomplete_goal_intake');
     });
@@ -851,7 +877,8 @@ export class Commands {
       head = await lockGoal(sql, command.path);
     }
     if (!head) return deny('goal_unavailable');
-    if (head.intake_digest) return deny('incomplete_goal_intake');
+    const cancellingIntake = Boolean(head.intake_digest) && command.kind === 'goal_control' && command.control.kind === 'cancel';
+    if (head.intake_digest && !cancellingIntake) return deny('incomplete_goal_intake');
     if (context.channel === 'gogo_telegram' && command.kind === 'goal_control' && command.control.kind === 'answer') return deny('owner_review_required');
     const resuming = command.kind === 'goal_control' && command.control.kind === 'resume_blocked';
     if (head.workflow_fenced && !resuming && command.kind !== 'workflow_block') return deny('workflow_recovery_required');
@@ -885,13 +912,17 @@ export class Commands {
       workflow_needs_reconciliation=$9,workflow_terminal_pending=$10,workflow_fenced=$11,workflow_block=$12,
       workflow_resume_sequence=$13 WHERE scope_id=$1 AND goal_id=$2 AND revision=$8`, [
       ...keys, head.revision + 1, event.sequence, mutation.scopeEpoch, mutation.planId, mutation.admissionOpen, head.revision,
-      mutation.needsReconciliation ?? head.workflow_needs_reconciliation,
-      head.workflow_terminal_pending || mutation.control?.kind === 'complete' || mutation.control?.kind === 'finish_cancel',
+      !cancellingIntake && (mutation.needsReconciliation ?? head.workflow_needs_reconciliation),
+      cancellingIntake || head.workflow_terminal_pending || mutation.control?.kind === 'complete' || mutation.control?.kind === 'finish_cancel',
       head.workflow_fenced || (command.kind === 'workflow_block' && command.block.mode !== 'readback'),
       command.kind === 'workflow_block' ? command.block : head.workflow_block ?? null,
       command.kind === 'workflow_block' ? null : resuming || (head.recovery_readback && (mutation.control?.kind === 'resume' || mutation.control?.kind === 'finish_cancel')) ? event.sequence : head.workflow_resume_sequence ?? null,
     ]);
     if (updated.rowCount !== 1) return deny('revision_conflict');
+    if (cancellingIntake) {
+      const cleared = await sql.query('UPDATE v2.goal_heads SET intake_digest=NULL WHERE scope_id=$1 AND goal_id=$2', keys);
+      if (cleared.rowCount !== 1) return deny('incomplete_goal_intake');
+    }
     await stageIntake?.(sql, false);
     return event;
   }

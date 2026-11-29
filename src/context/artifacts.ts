@@ -129,6 +129,16 @@ function acceptsArtifactScope(path: GoalPath, item: ScopedEvidence) {
     && item.scope.organizationId === path.scope.organizationId);
 }
 
+export async function checkCompanyArtifactIntake(sql: Sql, path: GoalPath, artifact: ExistingGoalArtifact) {
+  const item = ScopedEvidence.parse(artifact.evidence);
+  if (sameScope(path.scope, item.scope) || !acceptsArtifactScope(path, item)) throw new EvidenceFailure('evidence_denied');
+  // Artifact SELECT enforces can_artifact, including a live grant and ACLs for all linked documents.
+  const result = await sql.query(`SELECT (v2.owned($1,'goal_read') OR v2.owned($1,'command') OR v2.owned($1,'dispatch'))
+    AND EXISTS (SELECT FROM v2.artifacts WHERE (scope_id,brain_id,evidence_id,revision,digest)=($2,$3,$4,$5,$6)) AS allowed`,
+  [scopeKey(path.scope), scopeKey(item.scope), item.brain, item.ref.evidenceId, item.ref.revision, item.ref.digest]);
+  if (result.rows[0]?.allowed !== true) throw new EvidenceFailure('evidence_denied');
+}
+
 export async function registerGoalArtifact(sql: Sql, target: GoalPath, evidence: ScopedEvidence, trustedOrigin: Origin,
   verifiedLineage?: unknown) {
   const path = GoalPathSchema.parse(target);

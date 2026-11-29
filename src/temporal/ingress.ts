@@ -5,7 +5,7 @@ import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import type { GoalPath, Product } from '../contracts/scope.ts';
 import { deny, GoalPathSchema, id, ProductSchema } from '../contracts/scope.ts';
-import { CommandSchema, goalKey, readGoalHead, readGoalOwner, workflowKey } from '../persistence/commands.ts';
+import { CommandSchema, goalKey, intakeCancelled, readGoalHead, readGoalOwner, workflowKey } from '../persistence/commands.ts';
 import type { Commands } from '../persistence/commands.ts';
 import { goalResource, ingressRequest } from '../persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
@@ -135,9 +135,10 @@ export class GoalIngress {
     const request = await ingressRequest(this.policy, context, 'goal.read', goalResource(target), 'planning');
     return this.policy.gate.authorize(context, request, { kind: 'read' }, async sql => {
       const head = await readGoalHead(sql, target, this.environmentId);
+      const cancelled = intakeCancelled(head);
       return {
-        phase: head.workflow_phase ?? 'intake', workflowSequence: head.workflow_sequence,
-        projectionLag: head.sequence - head.workflow_sequence, planId: head.plan_id,
+        phase: cancelled ? 'cancelled' : head.workflow_phase ?? 'intake', workflowSequence: head.workflow_sequence,
+        projectionLag: cancelled ? 0 : head.sequence - head.workflow_sequence, planId: head.plan_id,
         commandRevision: head.revision, admissionOpen: head.admission_open, fenced: head.workflow_fenced,
         blocked: head.workflow_fenced ? head.workflow_block ?? null : null,
       };
@@ -149,6 +150,7 @@ export class GoalIngress {
     const paths = await this.broker.run(context, access, async sql => {
       const rows = (await sql.query(`SELECT h.goal_id FROM v2.goal_heads h JOIN v2.goals g USING (scope_id,goal_id)
         WHERE h.scope_id=$1 AND g.body->>'environmentId'=$2 AND h.intake_digest IS NULL AND h.workflow_wake_sequence < h.sequence
+          AND NOT (h.workflow_terminal_pending AND h.workflow_sequence=0)
         ORDER BY h.workflow_wake_sequence, h.goal_id LIMIT 32`, [scopeKey(scope), this.environmentId])).rows;
       return rows.map(row => ({ scope, goalId: id.parse(row.goal_id) }));
     });
@@ -161,6 +163,7 @@ export class GoalIngress {
 
   async wake(context: TenantContext, path: GoalPath): Promise<'sent' | 'pending' | 'closed'> {
     const bound = await bindGoal(this.broker, context, path, this.environmentId);
+    if (bound === 'closed') return bound;
     if (!bound) return 'pending';
     const { goal, sequence, notified } = bound;
     if (notified >= sequence) return 'sent';

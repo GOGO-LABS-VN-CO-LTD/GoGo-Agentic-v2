@@ -86,7 +86,8 @@ async function harness(context = cli, options: {
   const gate = new PolicyGate(principals);
   const policy = { gate, grant: (_context: typeof cli, request: Readonly<PolicyRequest>): Promise<GrantRef | undefined> => {
     if (options.grant !== true) return Promise.resolve(undefined);
-    const action = options.grantAction ?? (request.operation === 'evidence.export' ? 'export' : 'read');
+    const action = options.grantAction ?? (request.operation === 'goal.create' ? 'create'
+      : request.operation === 'goal.control.owner' ? 'control' : request.operation === 'evidence.export' ? 'export' : 'read');
     grant = direct(request.resource, request.purpose, action, options.exportAllowed === true, context);
     return Promise.resolve({ grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch });
   } };
@@ -446,10 +447,10 @@ void test('Goal artifact collector consumes Company evidence with a matching Bra
   assert.deepEqual(collected.map(value => value.bytes), [bytes]);
 });
 
-void test('failed create intake suppresses relay and direct wake until an exact retry finishes', async () => {
+void test('owner cancels pending intake after manifest drift', async () => {
   let pending: string | null = null;
   let sequence = 0;
-  let notified = 0;
+  let terminalPending = false;
   let saved: Record<string, unknown> | undefined;
   const goal = { version: 1, path, owner, phase: 'intake', objective: 'intake test', workflowSequence: 0, projectionLag: 0,
     createdAt: '2026-01-01T00:00:00Z', environmentId: fixtureDeployment.environmentId };
@@ -463,35 +464,35 @@ void test('failed create intake suppresses relay and direct wake until an exact 
     return Promise.resolve(bytes);
   } }, pool: { end: () => Promise.resolve(), connect: () => Promise.resolve({ release() {}, query: (sql: string) =>
     Promise.resolve({ rows: sql.includes('AS lineage') ? [{ lineage: [] }] : [], rowCount: 1 }) }) } };
-  const f = await harness(cli, { grant: true, grantAction: 'create', intake, query(sql, args) {
+  const f = await harness(cli, { grant: true, intake, query(sql, args) {
     if (sql.includes('v2.policy_command_replay')) return [{ linked: true }];
-    if (sql.includes('FROM v2.inbox')) return saved ? [saved] : [];
-    if (sql.includes('INSERT INTO v2.inbox')) saved = inbox(create, args[7] as Event);
+    if (sql.includes('FROM v2.inbox')) return saved && args[1] === create.commandId ? [saved] : [];
+    if (sql.includes('INSERT INTO v2.inbox') && args[2] === create.commandId) saved = inbox(create, args[7] as Event);
+    if (sql.includes('SELECT owner_id,owner_actor')) return [{ owner_id: owner.principalId, owner_actor: owner.actorId }];
     if (sql.includes('SELECT clock_timestamp')) return [{ now: new Date() }];
-    if (sql.includes('SET revision=$3')) { sequence = Number(args[3]); return [{}]; }
+    if (sql.includes('SET revision=$3')) {
+      sequence = Number(args[3]);
+      terminalPending = args[9] === true;
+      return [{}];
+    }
     if (sql.includes('SET intake_digest=$3')) { pending = String(args[2]); return [{}]; }
     if (sql.includes('SET intake_digest=NULL')) { pending = null; return [{}]; }
     if (sql.includes('SELECT * FROM v2.goal_heads')) return [{ revision: sequence, sequence, scope_epoch: cli.scopeEpoch,
-      plan_id: null, admission_open: false, intake_digest: pending, workflow_wake_sequence: notified }];
-    if (sql.includes('SELECT h.goal_id')) return sequence > notified && !(pending && sql.includes('h.intake_digest IS NULL'))
-      ? [{ goal_id: path.goalId }] : [];
+      plan_id: null, admission_open: false, intake_digest: pending, workflow_terminal_pending: terminalPending }];
     if (sql.includes('AS environment')) return [{ environment: goal.environmentId }];
-    if (sql.includes('SET workflow_wake_sequence')) notified = Number(args[2]);
     return undefined;
   } });
-  await assert.rejects(f.ingress.submit(f.context, create), /intake_failed/);
-  assert.equal(await f.ingress.flush(f.context, gogo), 0);
-  assert.equal(await f.ingress.wake(f.context, path), 'pending');
-  assert.deepEqual(f.signals, []);
+  await assert.rejects(f.commands.execute(f.context, create), /intake_failed/);
   broken = false;
   artifact.keyId = 'different-key';
-  await assert.rejects(f.ingress.submit(f.context, create), /incomplete_goal_intake/);
-  assert.equal(await f.ingress.flush(f.context, gogo), 0);
-  artifact.keyId = 'key';
-  const first = await f.ingress.submit(f.context, create);
-  assert.equal(first.delivery, 'sent');
-  assert.deepEqual(await f.ingress.submit(f.context, create), first);
-  assert.deepEqual(f.signals, ['wake']);
+  await assert.rejects(f.commands.execute(f.context, create), /incomplete_goal_intake/);
+  assert.equal(await f.ingress.wake(f.context, path), 'pending');
+  const cancelled = await f.commands.execute(f.context, { ...command, commandId: 'cancel-intake', eventId: 'cancel-intake',
+    expectedRevision: 1, kind: 'goal_control', control: { kind: 'cancel', reason: evidence, confirmed: true } });
+  assert.equal(cancelled.sequence, 2);
+  assert.equal(pending, null);
+  assert.equal(await f.ingress.wake(f.context, path), 'closed');
+  assert.deepEqual(f.signals, []);
 });
 
 void test('production refuses to start without Goal intake or historical recovery', async t => {

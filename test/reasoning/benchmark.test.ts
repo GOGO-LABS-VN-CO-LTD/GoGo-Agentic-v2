@@ -411,3 +411,31 @@ void test('G3-15 blind assignment cannot be recovered with the public pair ID', 
   assert.ok(comparisons.includes(false), 'public pair ID recovered every assignment');
   assert.equal(privateLeaked, false);
 });
+
+void test('scoreBenchmark rejects a validly signed freeze from rubric v1 before scoring', async () => {
+  const data = fixture();
+  const manifest = {
+    ...data.freeze.manifest,
+    // Digest of the rubric before #180.
+    rubricDigest: '38fa36c960a4e52a3891925db532b7b370553f935cb2e786217ace81beeeadef',
+  };
+  const campaign = {
+    ...data,
+    freeze: { manifest, signatures: {
+      ...data.freeze.signatures,
+      owner: signature({ kind: 'benchmark-freeze', manifest }, owner.privateKey),
+    } },
+    freezeDigest: canonicalDigest(manifest),
+  };
+  const scoring = ports(campaign);
+  let captureCalls = 0;
+  await assert.rejects(scoreBenchmark(campaign, { ...scoring, capture: (...args) => {
+    captureCalls++;
+    return scoring.capture(...args);
+  } }), error => {
+    assert.ok(error instanceof ZodError);
+    assert.deepEqual(error.issues.map(issue => issue.path), [['manifest', 'rubricDigest']]);
+    return true;
+  });
+  assert.equal(captureCalls, 0);
+});

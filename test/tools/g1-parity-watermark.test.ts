@@ -1,0 +1,120 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { test } from 'node:test';
+
+const clone = process.env.V2_G1_V1_CLONE;
+const packetPath = 'docs/evidence/g1-2/parity-watermark.json';
+const snapshotPath = 'docs/evidence/g1-2/github-issues-at-cutoff.json';
+const watermark = '93e33d7e46cfb444adac8e53ec07478545569146';
+const tree = '2912608e5aa018e928cac4cff8931dcf59887696';
+
+type Packet = {
+  inspected_revision: string;
+  v1_watermark: string;
+  v1_tree: string;
+  cutoff: string;
+  tracked_files: number;
+  paths_from_a1: { status: string }[];
+  paths_from_g1_start: { status: string }[];
+  issue_snapshot: { still_open: number[]; closed_since_a1: number[]; open_at_cutoff: number[]; newly_open: unknown[] };
+  vectors: {
+    v1_commit: string; v1_pr: string; parity_id: string; v2_issue: string; register_status: string;
+    receipt: string | null; receipt_revision: string | null;
+  }[];
+};
+
+void test('G1 watermark receipt through the group-gate CLI', { skip: !clone && 'Set V2_G1_V1_CLONE to a real local V1 clone' }, async (t) => {
+  assert.ok(clone);
+  const root = resolve(clone);
+  const directory = mkdtempSync(join(tmpdir(), 'g1-watermark-test-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const run = (...args: string[]) => spawnSync('npm', ['--silent', 'run', 'advise:v1-deltas', '--', root, ...args],
+    { encoding: 'utf8' });
+  const inspect = (path: string) => run('--verify-g1', path);
+  const readPacket = (raw: string): Packet => JSON.parse(raw) as Packet;
+  const original = readFileSync(packetPath, 'utf8');
+
+  const legacy = run();
+  assert.equal(legacy.status, 0, legacy.stderr);
+  assert.match(legacy.stdout, /^(?:No V1 commits beyond the watermark|Register these V1 commits beyond) [a-f0-9]{40} on local origin\/master[.:]/);
+
+  const result = inspect(packetPath);
+  assert.equal(result.status, 0, result.stderr);
+  const packet = readPacket(result.stdout);
+  assert.equal(packet.inspected_revision, '9decafac72907f37dba64525bbdd9d6ee34115cf');
+  assert.equal(packet.v1_watermark, watermark);
+  assert.equal(packet.v1_tree, tree);
+  assert.equal(packet.cutoff, '2026-11-20T13:51:33Z');
+  assert.equal(packet.tracked_files, 415);
+  for (const [paths, modified] of [[packet.paths_from_a1, 62], [packet.paths_from_g1_start, 61]] as const) {
+    assert.equal(paths.length, 8 + modified);
+    assert.equal(paths.filter(({ status }) => status === 'A').length, 8);
+    assert.equal(paths.filter(({ status }) => status === 'M').length, modified);
+  }
+  assert.deepEqual([packet.issue_snapshot.still_open.length, packet.issue_snapshot.closed_since_a1.length,
+    packet.issue_snapshot.newly_open.length], [24, 8, 6]);
+  const range = execFileSync('git', ['--no-replace-objects', '-c', 'protocol.allow=never', '-C', root,
+    'log', '--first-parent', '--format=%H', `9faf52c..${watermark}`], { encoding: 'utf8' }).trim().split('\n');
+  assert.equal(range.length, 14);
+  assert.deepEqual(new Set(packet.vectors.map(({ v1_commit }) => v1_commit)), new Set(range));
+  assert.equal(packet.vectors.filter(({ register_status }) => register_status === 'BLOCKED').length, 3);
+  assert.ok(packet.vectors.every(({ receipt, receipt_revision }) => receipt === null && receipt_revision === null));
+
+  async function reject(name: string, edit: (input: Packet) => void, diagnostic: RegExp) {
+    await t.test(name, () => {
+      const input = readPacket(original);
+      edit(input);
+      const path = join(directory, 'edited.json');
+      writeFileSync(path, JSON.stringify(input));
+      const rejected = inspect(path);
+      assert.equal(rejected.status, 1, rejected.stdout);
+      assert.match(rejected.stderr, diagnostic);
+    });
+  }
+
+  await reject('rejects a mismatched tree SHA', (input) => {
+    input.v1_tree = watermark;
+  }, /watermark tree/);
+  await reject('rejects an omitted path', (input) => {
+    input.paths_from_g1_start.pop();
+  }, /G1 paths from delta start/);
+  await reject('rejects a substituted issue ID with the same count', (input) => {
+    const index = input.issue_snapshot.open_at_cutoff.indexOf(242);
+    assert.notEqual(index, -1);
+    input.issue_snapshot.open_at_cutoff[index] = 243;
+  }, /V1 issues open at cutoff.*242.*243/);
+  await t.test('rejects a packet that disagrees with independent GitHub issue membership', () => {
+    cpSync('docs', join(directory, 'docs'), { recursive: true });
+    const path = join(directory, snapshotPath);
+    const snapshot = JSON.parse(readFileSync(path, 'utf8')) as {
+      queries: { open: { issue_numbers: number[] }; closed_by_cutoff: { issue_numbers: number[] } };
+    };
+    // Model a different upstream result with the same issue counts and a complete partition.
+    const { open, closed_by_cutoff: closed } = snapshot.queries;
+    assert.ok(open.issue_numbers.includes(244) && closed.issue_numbers.includes(238));
+    open.issue_numbers = open.issue_numbers.map((number) => number === 244 ? 238 : number);
+    closed.issue_numbers = closed.issue_numbers.map((number) => number === 238 ? 244 : number);
+    writeFileSync(path, JSON.stringify(snapshot));
+    const rejected = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'),
+      resolve('tools/advise-v1-deltas.ts'), root, '--verify-g1', packetPath], { cwd: directory, encoding: 'utf8' });
+    assert.equal(rejected.status, 1);
+    assert.match(rejected.stderr, /V1 issues newly open.*238.*244/);
+  });
+  await reject('rejects a #243 receipt attached to #234', (input) => {
+    const target = input.vectors.find(({ v1_pr }) => v1_pr === '#234');
+    const source = input.vectors.find(({ v1_pr }) => v1_pr === '#243');
+    assert.ok(target && source);
+    assert.equal(target.v2_issue, source.v2_issue);
+    target.receipt = 'MobileApp#680 review entry replay (unverified)';
+    target.receipt_revision = '9decafac72907f37dba64525bbdd9d6ee34115cf';
+  }, /receipt_revision/);
+  await reject('rejects swapping parity IDs between #243 and #234', (input) => {
+    const target = input.vectors.find(({ v1_pr }) => v1_pr === '#234');
+    const source = input.vectors.find(({ v1_pr }) => v1_pr === '#243');
+    assert.ok(target && source);
+    [target.parity_id, source.parity_id] = [source.parity_id, target.parity_id];
+  }, /G1 vector mapping disagrees with the register for #234/);
+});

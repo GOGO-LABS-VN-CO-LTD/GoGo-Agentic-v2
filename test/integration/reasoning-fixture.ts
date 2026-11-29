@@ -226,7 +226,9 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     const boundTaskPath = { ...boundPlanPath, taskId: taskPath.taskId };
     const boundTasks = envelope.tasks.map(task => ({ ...task, path: boundTaskPath, allowedActions: [boundAction] }));
     const plan = requestDigest || continuation ? { ...envelope, path: boundPlanPath, tasks: boundTasks,
-      ...(continuation && { planning: planningMetadata({ ...envelope, tasks: boundTasks }, workerEntry?.environmentId ?? environmentId, requested) }),
+      // The continuation has its own launch envelope. Plan revisions are unique per Goal.
+      ...(continuation && { revision: turnSequence,
+        planning: planningMetadata({ ...envelope, tasks: boundTasks }, workerEntry?.environmentId ?? environmentId, requested) }),
     } : envelope;
     const name = continuation ? `${goalId}-continue` : `${goalId}-${ordinal}`;
     const run = { ...boundTaskPath, executionRunId: name + '-run' };

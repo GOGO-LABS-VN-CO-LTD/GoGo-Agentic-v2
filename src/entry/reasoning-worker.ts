@@ -2,7 +2,7 @@ import { NativeConnection } from '@temporalio/worker';
 import { createBrainAuthority } from '../brain/authority.ts';
 import { providerNotBound } from '../brain/closed-ports.ts';
 import { createBrainExecutions, createWorkerCredentialIssuer, reasoningSegmentOrder } from '../brain/executions.ts';
-import { id, ProductSchema } from '../contracts/scope.ts';
+import { id, ProductSchema, sameScope } from '../contracts/scope.ts';
 import { PostgresBrainSnapshots } from '../persistence/brain-snapshots.ts';
 import { Commands } from '../persistence/commands.ts';
 import { PolicyGate, PrincipalBroker } from '../persistence/policy.ts';
@@ -55,6 +55,7 @@ async function run() {
       artifactAccess: { ...artifactAccess, policy }, effectPolicy: { gate, grant: effectGrant },
       brainPorts: {
         executions: createBrainExecutions({ principals, credentials, assignments,
+          workerContext: callerScope => sameScope(context.principal.scope, callerScope) ? context : undefined,
           order: reasoningSegmentOrder(broker, context) }),
         policy: createBrainAuthority({ ...policy, registrations: closed.registrations }),
         snapshots: new PostgresBrainSnapshots(broker, context),

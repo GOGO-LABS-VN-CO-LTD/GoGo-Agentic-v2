@@ -24,8 +24,11 @@ const scenarios = [
   { reason: 'incorrect_contract', name: 'stays open when the fixer verifies their own fix', testedSha: fixSha, mismatch: 'verifier' },
   { reason: 'unsafe_rollback', name: 'resolves with an independent PASS receipt for SHA B', testedSha: fixSha },
 ] as const;
-const severities = ['P0', 'P1'] as const;
+const severities = ['P0', 'P1', 'P2', 'P3'] as const;
 const p2Reasons = ['unvalidated_assumption', 'missing_dependency'] as const;
+const fixedScenario = scenarios[3];
+const fixedReason = fixedScenario.reason;
+const replaySeverity = 'P1';
 
 export async function findingClosureCases(t: TestContext, admin: ConnectionPool, app: ConnectionPool, journal: DenialAuthority) {
   const scope = { ...gogo, productId: 'finding-closure' };
@@ -41,21 +44,16 @@ export async function findingClosureCases(t: TestContext, admin: ConnectionPool,
     },
   });
 
-  const cases = severities.flatMap(severity => scenarios.map(scenario => ({
+  const cases = severities.flatMap(severity => (severity === 'P0' || severity === 'P1' ? scenarios : [fixedScenario]).map(scenario => ({
     severity, scenario, receiptId: `${severity}-${scenario.reason}`,
   })));
-  const { collector, refs: [input, currentFix, selfVerifiedFix, ...readbacks] } = await provisionPlanSources(admin, app, journal, ownerContext, [
+  const { collector, addSources, refs: [input, currentFix, workerFix] } = await provisionPlanSources(admin, app, journal, ownerContext, [
     { path: target, evidenceId: 'export-spec', bytes: Buffer.from('Export all rows and preserve column headers.') },
     { path: target, evidenceId: 'current-fix', bytes: Buffer.from(JSON.stringify({ fixSha, fixedBy: owner })) },
-    { path: target, evidenceId: 'current-fix-by-verifier', bytes: Buffer.from(JSON.stringify({ fixSha, fixedBy: verifier })) },
-    ...cases.flatMap(({ severity, scenario, receiptId }) => 'testedSha' in scenario ? [{
-      path: target, evidenceId: receiptId, bytes: Buffer.from(JSON.stringify({
-        severity, assertion: scenario.reason, testedSha: scenario.testedSha, verifiedBy: verifier, result: 'pass',
-      })),
-    }] : []),
+    { path: target, evidenceId: 'current-fix-by-worker', bytes: Buffer.from(JSON.stringify({ fixSha, fixedBy: verifier })) },
   ], workerContext);
-  assert.ok(input && currentFix && selfVerifiedFix);
-  const receiptSources = new Map(readbacks.map(source => [source.ref.evidenceId, source]));
+  assert.ok(input && currentFix && workerFix);
+  const receiptSources = new Map<string, ScopedEvidence>();
   const provenance = await collector.use(workerContext, target, [input], 'export', t.signal, provenanceManifest);
   const sample = planAuthority();
   const tasks = sample.plan.tasks.map(task => ({
@@ -72,6 +70,7 @@ export async function findingClosureCases(t: TestContext, admin: ConnectionPool,
   const approvalGrant = { ...ownerGrant, kind: 'direct' as const, granteeScope: scope, expiresAt: '2999-01-01T00:00:00Z',
     capability: { ...ownerCapability, purpose: 'command', resource: { ...ownerCapability.resource, ...path, resourceId: path.planId } } };
   await provision(admin, sql => storeGrant(sql, approvalGrant, ownerContext));
+  const ownerAuthorization = { authorization: grantRef(approvalGrant.grantId), grants: grantAuthority([approvalGrant]) };
 
   const critic = new PlanCritic(ledger, collector, {
     run: (_context, request) => {
@@ -80,16 +79,26 @@ export async function findingClosureCases(t: TestContext, admin: ConnectionPool,
         ...cases.map(({ severity, scenario }) => ({ severity, reason: scenario.reason })),
         ...p2Reasons.map(reason => ({ severity: 'P2', reason })),
       ].map(objection => ({ ...objection, evidence: [input.ref], affectedTaskIds: [tasks[0]!.path.taskId] }));
-      return Promise.resolve(confirmedCritique(request, { reviews: [{ ...ba!, verdict: 'objected', objections }, ...rest] }));
+      const replay = objections.find(item => item.severity === replaySeverity && item.reason === fixedReason)!;
+      return Promise.resolve(confirmedCritique(request, { reviews: [{ ...ba!, verdict: 'objected', objections },
+        ...rest.map(review => review.discipline === 'qa' ? { ...review, verdict: 'objected', objections: [replay] } : review)] }));
     },
     queueAndNotify: () => assert.fail('confirmed critique should not queue'),
   }, (context, boundDigest, finding) => {
     const binding = { planDigest: boundDigest, findingId: finding.findingId, actor: context.principal.subject };
-    if (finding.severity === 'P2') {
+    if (finding.severity === 'P2' && finding.dod.assertion !== fixedReason) {
       return Promise.resolve({ ...binding, kind: 'owner_debt', decisionId: 'debt-' + finding.dod.assertion,
-        authorization: grantRef(approvalGrant.grantId), grants: grantAuthority([approvalGrant]) });
+        ...ownerAuthorization });
+    }
+    if (finding.severity === 'P2' && context === ownerContext) {
+      return Promise.resolve({ ...binding, kind: 'owner_fix', decisionId: 'fix-' + finding.findingId, ...ownerAuthorization });
     }
     const receipt = receiptSources.get(`${finding.severity}-${finding.dod.assertion}`);
+    if (finding.severity === 'P3') {
+      assert.ok(receipt);
+      return Promise.resolve({ ...binding, kind: 'owner_verified', decisionId: 'verify-' + finding.findingId,
+        result: 'pass', evidence: receipt, ...ownerAuthorization });
+    }
     // The legacy caller accepts a citation digest, even when the citation isn't a verification receipt.
     return Promise.resolve({ ...binding, kind: 'verified', result: 'pass', evidence: receipt ?? input });
   });
@@ -99,37 +108,49 @@ export async function findingClosureCases(t: TestContext, admin: ConnectionPool,
     requirements: { acceptance: [], contracts: [] }, evidence: [input], readAuthor: () => Promise.resolve(fixtureAuthor(plan)),
   }, t.signal);
   assert.equal(reviewed.kind, 'reviewed');
-  const find = (severity: Finding['severity'], assertion: string) => {
-    const finding = reviewed.open.find(item => item.severity === severity && item.dod.assertion === assertion);
+  const find = (severity: Finding['severity'], assertion: string, discipline: Finding['discipline'] = 'ba') => {
+    const finding = reviewed.open.find(item => item.severity === severity && item.dod.assertion === assertion && item.discipline === discipline);
     assert.ok(finding?.dod.evidenceRequired);
     return finding;
   };
 
+  const readbacks = await addSources(cases.flatMap(({ severity, scenario, receiptId }) => {
+    if (!('testedSha' in scenario)) return [];
+    const finding = find(severity, scenario.reason);
+    return [{ path: target, evidenceId: receiptId, bytes: Buffer.from(JSON.stringify({
+      findingId: finding.findingId, dodDigest: canonicalDigest(finding.dod), testedSha: scenario.testedSha,
+      verifiedBy: severity === 'P3' ? owner : verifier, result: 'pass',
+    })) }];
+  }));
+  for (const source of readbacks) receiptSources.set(source.ref.evidenceId, source);
+
   // Fixture adapters provide controlled source observations. Receipt bytes are read back through the scoped collector.
-  const readReceipt = (context: typeof ownerContext, source: ScopedEvidence, signal: AbortSignal) =>
-    collector.use(context, target, [source], 'citation', signal, ([item]) => JSON.parse(Buffer.from(item!.bytes).toString('utf8')) as {
-      severity: Finding['severity']; assertion: string; testedSha: string; verifiedBy: Finding['objector']; result: string;
-    });
+  const issueReadbacks = new Map<string, { findingId: string; decisionId: string; issueId: string; ref: ScopedEvidence['ref'] }>();
   const reader = new FindingClosureReader(readerLedger, {
     readFix: (context, lookup, signal) => {
       const finding = reviewed.open.find(item => item.findingId === lookup.findingId);
       assert.ok(finding);
-      const source = finding.dod.assertion === 'incorrect_contract' ? selfVerifiedFix : currentFix;
+      const source = finding.severity === 'P3' || finding.dod.assertion === 'incorrect_contract' ? workerFix : currentFix;
       return collector.use(context, lookup.path, [source], 'citation', signal,
         ([item]) => JSON.parse(Buffer.from(item!.bytes).toString('utf8')) as unknown);
     },
-    readVerification: async (context, lookup, signal) => {
-      if (!receiptSources.has(lookup.source.ref.evidenceId)) return undefined;
-      const { severity, assertion, ...receipt } = await readReceipt(context, lookup.source, signal);
-      const binding = find(severity, assertion);
-      return { ...receipt, ref: lookup.source.ref, findingId: binding.findingId, dodDigest: canonicalDigest(binding.dod) };
+    readVerification: (context, lookup, signal) => {
+      if (!receiptSources.has(lookup.source.ref.evidenceId)) return Promise.resolve(undefined);
+      return collector.use(context, lookup.path, [lookup.source], 'citation', signal,
+        ([item]) => ({ ...JSON.parse(Buffer.from(item!.bytes).toString('utf8')) as object, ref: item!.ref }));
     },
+    readIssue: (_context, lookup) => Promise.resolve(issueReadbacks.get(lookup.findingId)),
   });
 
   for (const { severity, scenario, receiptId } of cases) {
     await t.test(`#22/1.01–02 ${severity} ${scenario.name}`, async child => {
       const finding = find(severity, scenario.reason);
-      assert.deepEqual(await critic.close(workerContext, live, finding.findingId, child.signal), { kind: 'verified' });
+      if (severity === 'P2') {
+        assert.deepEqual(await critic.close(ownerContext, live, finding.findingId, child.signal), { kind: 'owner_fix' });
+      }
+      const verificationContext = severity === 'P3' ? ownerContext : workerContext;
+      assert.deepEqual(await critic.close(verificationContext, live, finding.findingId, child.signal),
+        { kind: severity === 'P3' ? 'owner_verified' : 'verified' });
       if (scenario.reason === 'insufficient_test_evidence') {
         const records = await readerLedger.read(ownerContext, plan);
         const disposition = records.find(({ entry }) => entry.kind === 'verified' && entry.findingId === finding.findingId);
@@ -140,6 +161,7 @@ export async function findingClosureCases(t: TestContext, admin: ConnectionPool,
       }
       const result = await reader.read(ownerContext, plan, finding.findingId, child.signal);
       assert.ok(result);
+      assert.equal(result.state, scenario.reason === fixedReason ? 'resolved' : 'open');
       assert.equal(result.findingId, finding.findingId);
       assert.equal(result.severity, severity);
       assert.deepEqual(result.dod, finding.dod);
@@ -147,14 +169,24 @@ export async function findingClosureCases(t: TestContext, admin: ConnectionPool,
       assert.equal('fixSha' in result && result.fixSha, fixSha);
       assert.deepEqual(result.missing, 'testedSha' in scenario ? [] : ['verificationReceipt']);
       assert.deepEqual(result.mismatches, 'mismatch' in scenario ? [scenario.mismatch] : []);
-      assert.equal(result.state, scenario.reason === 'unsafe_rollback' ? 'resolved' : 'open');
       if ('testedSha' in scenario) {
         assert.ok('verificationReceipt' in result && result.verificationReceipt);
         assert.deepEqual(result.verificationReceipt, { ref: receiptSources.get(receiptId)?.ref,
-          testedSha: scenario.testedSha, verifiedBy: verifier, result: 'pass' });
+          testedSha: scenario.testedSha, verifiedBy: verificationContext.principal.subject, result: 'pass' });
       }
     });
   }
+
+  await t.test('F-02 rejects a PASS receipt replayed for another finding with the same severity and assertion', async child => {
+    const original = find(replaySeverity, fixedReason);
+    const replay = find(replaySeverity, fixedReason, 'qa');
+    assert.notEqual(replay.findingId, original.findingId);
+    assert.deepEqual(await critic.close(workerContext, live, replay.findingId, child.signal), { kind: 'verified' });
+    const result = await reader.read(ownerContext, plan, replay.findingId, child.signal);
+    assert.equal(result?.state, 'open');
+    assert.deepEqual(result.mismatches, ['findingId', 'dod']);
+    assert.equal('verificationReceipt' in result, false);
+  });
 
   const readDebt = (finding: Finding, signal: AbortSignal) => reader.read(ownerContext, plan, finding.findingId, signal);
   const targetDebt = find('P2', p2Reasons[0]);
@@ -179,5 +211,21 @@ export async function findingClosureCases(t: TestContext, admin: ConnectionPool,
     assert.equal(result?.state, 'debt_pending');
     assert.equal(result.decisionId, 'debt-' + targetDebt.dod.assertion);
     assert.deepEqual(result.missing, ['issueReadback']);
+  });
+  const issue = { findingId: targetDebt.findingId, decisionId: 'debt-' + targetDebt.dod.assertion, issueId: '22', ref: input.ref };
+  for (const field of ['findingId', 'decisionId'] as const) {
+    await t.test(`F-03 P2 debt stays pending when the issue has a different ${field}`, async child => {
+      issueReadbacks.set(targetDebt.findingId, { ...issue, [field]: 'unrelated' });
+      const result = await readDebt(targetDebt, child.signal);
+      assert.equal(result?.state, 'debt_pending');
+      assert.deepEqual(result.missing, []);
+      assert.deepEqual(result.mismatches, ['issueReadback']);
+    });
+  }
+  await t.test('#22/1.03 P2 confirms debt with a matching GitHub issue readback', async child => {
+    issueReadbacks.set(targetDebt.findingId, issue);
+    const result = await readDebt(targetDebt, child.signal);
+    assert.equal(result?.state, 'debt_confirmed');
+    assert.deepEqual(result.issueReadback, issue);
   });
 }

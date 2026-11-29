@@ -151,25 +151,17 @@ export async function planSourceCases(t: TestContext, admin: ConnectionPool, app
   });
 }
 
+type PlanSource = { path: GoalPath; evidenceId: string; bytes: Buffer };
+
 export async function provisionPlanSources(admin: ConnectionPool, app: ConnectionPool, journal: DenialAuthority,
   ownerContext: TenantContext,
-  sources: readonly { path: GoalPath; evidenceId: string; bytes: Buffer }[], workerContext?: TenantContext) {
+  sources: readonly PlanSource[], workerContext?: TenantContext) {
   const owner = ownerContext.principal.subject;
   const scope = ProductSchema.parse(ownerContext.principal.scope);
-  const brain = { version: 1, kind: 'product', scope, brainId: 'fixture', ownerPrincipalId: owner.principalId, keyId: 'plan-source-key' };
+  const brain = { version: 1, kind: 'product', scope, brainId: 'fixture', ownerPrincipalId: owner.principalId,
+    keyId: 'plan-source-key-' + sha256(scopeKey(scope)) };
   const origin = { kind: 'file', repositoryId: sourceRepository, installationId: sourceInstallation,
     sourceRevision, locator: 'src/export.ts' } as const;
-  const bound = sources.map(({ path, evidenceId, bytes }) => {
-    const ref = { evidenceId, revision: 1, digest: sha256(bytes) };
-    const evidence = { scope: path.scope, brain: brain.brainId, ref };
-    const document: Document = {
-      version: 1, scope, brainId: brain.brainId, documentId: ref.evidenceId, digest: ref.digest, classification: 'private',
-      source: { version: 1, scope, brainId: brain.brainId, sourceId: ref.evidenceId, sourceRevision,
-        digest: ref.digest, aclRevision: 1, collectorPrincipalId: owner.principalId, observedAt: '2026-01-01T00:00:00Z' },
-      freshUntil: '2999-01-01T00:00:00Z',
-    };
-    return { path, evidence, bytes, origin, keyId: brain.keyId, document };
-  });
   const gate = new PolicyGate(new PrincipalBroker(app, journal, fixtureDeployment, () => assert.fail('verified context')));
   const accessGrants = new Map<string, GrantRef>();
   const artifactAccess: GoalArtifactAccess = {
@@ -182,16 +174,6 @@ export async function provisionPlanSources(admin: ConnectionPool, app: Connectio
     const key = [scopeKey(scope), brain.brainId];
     await sql.query('INSERT INTO v2.brains (scope_id,brain_id,owner_id,key_id,body) VALUES ($1,$2,$3,$4,$5)',
       [...key, owner.principalId, brain.keyId, brain]);
-    for (const { document: doc } of bound) {
-      await sql.query('INSERT INTO v2.sources VALUES ($1,$2,$3,$4,1,$5)', [...key, doc.source.sourceId, sourceRevision, doc.source]);
-      await sql.query(`INSERT INTO v2.documents
-        (scope_id,brain_id,document_id,source_id,source_revision,source_acl_revision,acl_revision,expires_at,body,document_revision)
-        VALUES ($1,$2,$3,$3,$4,1,1,$5,$6,1)`, [...key, doc.documentId, sourceRevision, doc.freshUntil, doc]);
-      for (const { principal: { subject } } of readers) {
-        await sql.query('INSERT INTO v2.source_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)', [...key, doc.source.sourceId, subject.principalId, subject.actorId]);
-        await sql.query('INSERT INTO v2.document_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)', [...key, doc.documentId, subject.principalId, subject.actorId]);
-      }
-    }
     for (const { principal: { subject } } of readers) {
       for (const action of ['read', 'export'] as const) {
         const grantId = 'plan-source-' + subject.principalId + '-' + action;
@@ -207,10 +189,37 @@ export async function provisionPlanSources(admin: ConnectionPool, app: Connectio
   });
   const encryptionKey = randomBytes(32);
   const encryption = new ArtifactEncryption(() => Promise.resolve(encryptionKey));
-  for (const { document, ...artifact } of bound) {
-    await provisionGoalArtifact(admin, encryption, { ...artifact, documents: [{ document, revision: 1 }] });
-  }
+  const addSources = async (sources: readonly PlanSource[]) => {
+    const bound = sources.map(({ path, evidenceId, bytes }) => {
+      const ref = { evidenceId, revision: 1, digest: sha256(bytes) };
+      const evidence = { scope: path.scope, brain: brain.brainId, ref };
+      const document: Document = {
+        version: 1, scope, brainId: brain.brainId, documentId: ref.evidenceId, digest: ref.digest, classification: 'private',
+        source: { version: 1, scope, brainId: brain.brainId, sourceId: ref.evidenceId, sourceRevision,
+          digest: ref.digest, aclRevision: 1, collectorPrincipalId: owner.principalId, observedAt: '2026-01-01T00:00:00Z' },
+        freshUntil: '2999-01-01T00:00:00Z',
+      };
+      return { path, evidence, bytes, origin, keyId: brain.keyId, document };
+    });
+    await provision(admin, async sql => {
+      const key = [scopeKey(scope), brain.brainId];
+      for (const { document: doc } of bound) {
+        await sql.query('INSERT INTO v2.sources VALUES ($1,$2,$3,$4,1,$5)', [...key, doc.source.sourceId, sourceRevision, doc.source]);
+        await sql.query(`INSERT INTO v2.documents
+          (scope_id,brain_id,document_id,source_id,source_revision,source_acl_revision,acl_revision,expires_at,body,document_revision)
+          VALUES ($1,$2,$3,$3,$4,1,1,$5,$6,1)`, [...key, doc.documentId, sourceRevision, doc.freshUntil, doc]);
+        for (const { principal: { subject } } of readers) {
+          await sql.query('INSERT INTO v2.source_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)', [...key, doc.source.sourceId, subject.principalId, subject.actorId]);
+          await sql.query('INSERT INTO v2.document_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)', [...key, doc.documentId, subject.principalId, subject.actorId]);
+        }
+      }
+    });
+    for (const { document, ...artifact } of bound) {
+      await provisionGoalArtifact(admin, encryption, { ...artifact, documents: [{ document, revision: 1 }] });
+    }
+    return bound.map(({ evidence }) => evidence);
+  };
   const decrypt = encryption.open.bind(encryption);
   return { artifactAccess, collector: goalArtifactCollector(fixtureBroker(app, journal), decrypt, artifactAccess), decrypt,
-    refs: bound.map(({ evidence }) => evidence) };
+    refs: await addSources(sources), addSources };
 }

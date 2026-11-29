@@ -44,13 +44,14 @@ export class FindingClosureReader {
     if (!finding.evidence.length) missing.push('evidence');
     const lookup = { path: plan.path, planDigest: planDigest(plan), findingId };
 
-    if (finding.severity === 'P2') {
-      const decision = records.find(({ entry }) => entry.kind === 'owner_debt' && entry.findingId === findingId)?.entry;
-      if (decision?.kind !== 'owner_debt') {
-        missing.push('ownerDebtDecision');
-        return { ...result, state: 'open' as const };
-      }
-
+    const decision = finding.severity === 'P2'
+      ? records.find(({ entry }) => (entry.kind === 'owner_debt' || entry.kind === 'owner_fix') && entry.findingId === findingId)?.entry
+      : undefined;
+    if (finding.severity === 'P2' && !decision) {
+      missing.push('ownerDebtDecision');
+      return { ...result, state: 'open' as const };
+    }
+    if (decision?.kind === 'owner_debt') {
       const { decisionId } = decision;
       if (records.some(({ entry }) => entry.kind === 'owner_debt' && entry.decisionId === decisionId && entry.findingId !== findingId)) {
         mismatches.push('ownerDebtDecision');
@@ -64,15 +65,15 @@ export class FindingClosureReader {
 
       return { ...result, state: 'debt_pending' as const, decisionId };
     }
-    if (finding.severity === 'P3') return { ...result, state: 'open' as const };
+    const disposition = records.find(({ planDigest, entry }) => planDigest === lookup.planDigest
+      && (entry.kind === 'verified' || entry.kind === 'owner_verified') && entry.findingId === findingId)?.entry;
+    if (finding.severity === 'P3' && !disposition) return { ...result, state: 'open' as const };
 
     const fix = FixReadback.safeParse(await this.sources.readFix?.(context, lookup, signal)).data;
     signal.throwIfAborted();
     if (!fix) missing.push('fixSha', 'fixedBy');
     else if (!fix.fixedBy) missing.push('fixedBy');
 
-    const disposition = records.find(({ planDigest, entry }) => planDigest === lookup.planDigest
-      && (entry.kind === 'verified' || entry.kind === 'owner_verified') && entry.findingId === findingId)?.entry;
     const verificationReceipt = disposition?.kind === 'verified' || disposition?.kind === 'owner_verified'
       ? VerificationReadback.safeParse(await this.sources.readVerification?.(context, { ...lookup, source: disposition.source }, signal)).data
       : undefined;

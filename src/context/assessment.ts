@@ -90,15 +90,26 @@ export function contextUnknowns(evidence: readonly Collected[], raw: ContextRequ
 
 // V1 goal-planner.validatePlannerQuestion feeds OwnerPromptStore.create.
 const invalidPlannerText = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}<>`]|https?:|@[\w_]+|\/goal-|(?:^|\s)(?:sudo|curl|bash|sh)\s/iu;
+const assignedSecret = /(?:password|secret|token|api[_-]?key)\s*[:=]\s*(\S+)/gi;
 const secretPatterns = [
   /(?:sk-or-v1-|sk-ant-|github_pat_|ghp_|ghs_|xox[baprs]-)[\w-]+/gi,
   /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g,
   /\b\d{8,}:\w{20,}\b/g,
-  /(?:password|secret|token|api[_-]?key)\s*[:=]\s*\S+/gi,
+  assignedSecret,
 ];
 
 export function containsSecret(value: string) {
   return secretPatterns.some(pattern => value.search(pattern) !== -1);
+}
+
+export function containsReasoningSecret(fields: readonly string[], evidence: readonly Collected[]) {
+  if (fields.some(containsSecret)) return true;
+  for (const item of evidence) {
+    for (const match of decode(item.bytes).matchAll(assignedSecret)) {
+      if (fields.some(field => field.includes(match[1]!))) return true;
+    }
+  }
+  return false;
 }
 
 function overlapsSecret(bytes: Uint8Array, byteStart: number, quoteLength: number) {

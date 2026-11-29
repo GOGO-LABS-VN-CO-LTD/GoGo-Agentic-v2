@@ -271,8 +271,10 @@ void test('#23/F-01 rejects a verified quote overlapping the source secret bytes
 });
 
 void test('#23/F-02 rejects secret-bearing summary with a benign verified claim', () => {
-  assert.throws(() => evaluate(untrustedGraph, { ...benignProposal, summary: untrustedSecret }),
-    { message: 'secret_in_reasoning_output' });
+  for (const summary of [untrustedSecret, 'Observed ' + untrustedCanary]) {
+    assert.throws(() => evaluate(untrustedGraph, { ...benignProposal, summary }),
+      { message: 'secret_in_reasoning_output' });
+  }
 });
 
 void test('#23/F-02 rejects secrets in assumptions and material unknown text', () => {
@@ -280,9 +282,20 @@ void test('#23/F-02 rejects secrets in assumptions and material unknown text', (
   for (const kind of ['assumption', 'material_unknown']) {
     for (const field of ['statement', 'validationMethod']) {
       assert.throws(() => evaluate(untrustedGraph, { ...benignProposal, claims: [
-        ...benignProposal.claims, { kind, ...benign, [field]: untrustedSecret },
+        ...benignProposal.claims, { kind, ...benign, [field]: untrustedCanary },
       ] }), { message: 'secret_in_reasoning_output' });
     }
+  }
+});
+
+void test('#23/F-02 rejects copied evidence secrets in bound question text', () => {
+  const safe = { questionId: 'format', wording: 'Which export format?', options: [
+    { optionId: 'csv', wording: 'CSV' }, { optionId: 'text', wording: 'Text' },
+  ] };
+  for (const question of [{ ...safe, wording: 'Use ' + untrustedCanary + '?' },
+    { ...safe, options: [safe.options[0]!, { optionId: 'text', wording: untrustedCanary }] }]) {
+    assert.throws(() => evaluate({ ...untrustedGraph, question },
+      { kind: 'question', question, citations: untrustedGraph.allowed }), { message: 'secret_in_reasoning_output' });
   }
 });
 

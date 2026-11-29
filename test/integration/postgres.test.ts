@@ -4990,7 +4990,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     }
 
     const tables = [
-      { table: 'documents', keys: 'brain_id, document_id', filter: 'WHERE brain_id=$1 OR document_id=$2' },
+      { table: 'documents', keys: 'brain_id, document_id' },
       { table: 'goals', keys: 'goal_id' },
       { table: 'plan_versions', keys: 'goal_id, plan_id' },
       { table: 'approvals', keys: 'goal_id, approval_id' },
@@ -4998,7 +4998,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       { table: 'outbox', keys: 'goal_id, sequence' },
     ] as const;
     function expectedKeys(table: typeof tables[number]['table'], scope: string): string[][] {
-      if (table === 'documents') return [[brainId, documentId]];
+      if (table === 'documents') return [['brain', 'document'], [brainId, documentId]];
       if (scope !== copiedState.documents.gogo.scopeKey) return [];
       switch (table) {
         case 'goals': return [[controlKeys.goalId]];
@@ -5011,9 +5011,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
     async function snapshot(sql: Sql) {
       const summaries = [];
       for (const entry of tables) {
-        const filter = 'filter' in entry ? entry.filter : '';
         const { rows } = await sql.query(`SELECT scope_id, jsonb_build_array(${entry.keys}) AS key, to_jsonb(row) AS state
-          FROM v2.${entry.table} AS row ${filter} ORDER BY scope_id, ${entry.keys}`, filter ? [brainId, documentId] : []);
+          FROM v2.${entry.table} AS row ORDER BY scope_id, ${entry.keys}`);
         const fingerprints = rows.map(row => ({ scope: String(row.scope_id), key: (row.key as unknown[]).map(String),
           digest: canonicalDigest(row.state) }));
         const scopes = payloads.map(({ expected }) => expected.scopeKey);
@@ -5086,6 +5085,18 @@ void test('PostgreSQL + pgvector persistence and restore', {
           assert.throws(() => compareSnapshots(before, changedState),
             (error: unknown) => error instanceof assert.AssertionError && error.message.split('\n')[0] === expectedLocation);
           suite.diagnostic('rollback sensitivity caught ' + expectedLocation + ' with unchanged counts');
+
+          const changedDocument = await sql.query(`UPDATE v2.documents
+            SET body=jsonb_set(body,'{digest}',to_jsonb($2::text)), document_revision=document_revision+1
+            WHERE (scope_id,brain_id,document_id)=($1,'brain','document')`, [scope, sha256('changed seed document digest')]);
+          assert.equal(changedDocument.rowCount, 1);
+          const changedDocumentState = await snapshot(sql);
+          assert.deepEqual(changedDocumentState.map(row => row.count), changedState.map(row => row.count));
+          const documentLocation = `documents ${scope} ["brain","document"] digest`;
+          assert.throws(() => compareSnapshots(changedState, changedDocumentState),
+            (error: unknown) => error instanceof assert.AssertionError && error.message.split('\n')[0] === documentLocation,
+            'F-01 rollback snapshot missed a changed brain/document digest');
+          suite.diagnostic('rollback sensitivity caught ' + documentLocation + ' with unchanged counts');
           throw probeRollback;
         })), error => error === probeRollback);
         compareSnapshots(before, await withConnection(reopened, snapshot));
@@ -5164,6 +5175,22 @@ void test('PostgreSQL + pgvector persistence and restore', {
       return { binding, queries };
     }
 
+    type CopiedDocument = typeof copiedState.documents[keyof typeof copiedState.documents];
+    async function assertOwnDocument(queries: PolicyBrainQueries, caller: TenantContext, expected: CopiedDocument, label: string) {
+      const own = await queries.documents(caller, purpose, caller.principal.scope, brainId);
+      assert.deepEqual(own.map(document => ({ scope: scopeKey(document.scope), id: document.documentId,
+        source: document.source.sourceId, sourceRevision: document.source.sourceRevision, digest: document.digest })),
+      [{ scope: expected.scopeKey, id: documentId, source: expected.sourceId,
+        sourceRevision: 'rev-' + expected.revision, digest: expected.sha256 }], label);
+    }
+
+    async function assertDocumentRow(sql: Sql, expected: CopiedDocument, label: string) {
+      const { rows } = await sql.query(`SELECT scope_id, document_id, document_revision::text, document_digest FROM v2.documents
+        WHERE brain_id=$1 AND document_id=$2`, [brainId, documentId]);
+      assert.deepEqual(rows, [{ scope_id: expected.scopeKey, document_id: documentId,
+        document_revision: String(expected.revision), document_digest: expected.sha256 }], label);
+    }
+
     async function checkCopy(candidate: string, before: SnapshotRows) {
       const db = pool(candidate);
       const application = pool(candidate, 'app');
@@ -5192,21 +5219,14 @@ void test('PostgreSQL + pgvector persistence and restore', {
         for (const { name, expected, content } of payloads) {
           assert.equal(scopeKey(caller[name].principal.scope), expected.scopeKey);
           if (name === 'gogo' || name === 'b') {
-            const own = await queries.documents(caller[name], purpose, caller[name].principal.scope, brainId);
-            assert.deepEqual(own.map(document => ({ scope: scopeKey(document.scope), id: document.documentId,
-              source: document.source.sourceId, sourceRevision: document.source.sourceRevision, digest: document.digest })),
-            [{ scope: expected.scopeKey, id: documentId, source: expected.sourceId,
-              sourceRevision: 'rev-' + expected.revision, digest: expected.sha256 }]);
+            await assertOwnDocument(queries, caller[name], expected, `before tombstone ${name} document`);
           }
           await binding.transactions.run(caller[name], { purpose, action: 'read' }, async sql => {
             const role = await sql.query(`SELECT current_user::text AS username, r.rolsuper, r.rolbypassrls, c.relowner = r.oid AS owns_table,
               row_security_active(c.oid) AS rls_active FROM pg_roles r CROSS JOIN pg_class c
               WHERE r.rolname=current_user AND c.oid='v2.documents'::regclass`);
             assert.deepEqual(role.rows, [{ username: 'v2_app', rolsuper: false, rolbypassrls: false, owns_table: false, rls_active: true }]);
-            const { rows } = await sql.query(`SELECT scope_id, document_id, document_revision::text, document_digest FROM v2.documents
-              WHERE brain_id=$1 AND document_id=$2`, [brainId, documentId]);
-            assert.deepEqual(rows, [{ scope_id: expected.scopeKey, document_id: documentId,
-              document_revision: String(expected.revision), document_digest: expected.sha256 }]);
+            await assertDocumentRow(sql, expected, `before tombstone ${name} document row`);
             if (name === 'gogo') {
               const memory = await readMemoryVersion(sql, gogo, brainId, { memoryId, revision: 1 });
               assert.equal(memory?.body.document.digest, expected.sha256);
@@ -5233,6 +5253,12 @@ void test('PostgreSQL + pgvector persistence and restore', {
         const { binding, queries } = policyQueries(application);
         const caller = await resolveFixtureIdentity(db, contexts.gogo, candidateJournal);
         assert.deepEqual(await queries.documents(caller, purpose, gogo, brainId), []);
+        const callerB = await resolveFixtureIdentity(db, contexts.b, candidateJournal);
+        const expectedB = copiedState.documents.b;
+        const labelB = `${stage} Product B document`;
+        await assertOwnDocument(queries, callerB, expectedB, labelB);
+        await binding.transactions.run(callerB, { purpose, action: 'read' }, sql => assertDocumentRow(sql, expectedB, labelB + ' row'));
+        suite.diagnostic(`${labelB} scope=${expectedB.scopeKey} id=${documentId} revision=${expectedB.revision} digest=${expectedB.sha256}`);
         const exported: Document[] = [];
         await queries.export(caller, 'verify', gogo, brainId, () => Promise.resolve(true), document => {
           exported.push(document);

@@ -11,11 +11,13 @@
 
 ## G1 #5 · Synthetic copied state và rollback
 
-- Base `9decafac72907f37dba64525bbdd9d6ee34115cf`. Candidate là snapshot worktree `rs-2199b5c43dd3` của test và fixture. Candidate chưa có head SHA hoặc CI run. Job yêu cầu `integration-postgres`, lệnh `npm run test:it`.
+- Base `9decafac72907f37dba64525bbdd9d6ee34115cf`. Head trước khi sửa finding là `281da7a8e839c8a35ca6845090a60ae5bf4bbd11`. F-01 và F-02 được xác minh trên worktree chưa commit. Gate F-03 còn thiếu run ID, job ID và TAP của `integration-postgres` (`npm run test:it`). Base chưa có case copied state.
 - TAP case `G1 #5 copied GoGo state preserves scope, derivative fences and rollback`. Manifest SHA-256 `144c79d9f52d6cd86c4f5ca178650b15f56fadf7d0ef0e14e9eccf8c2f992b69`. Test xác minh manifest, bốn payload synthetic, Goal, plan, usage và W3 bytes trước khi seed original.
-- Probe offline dùng Node 22.22.2, PostgreSQL 17.5 WASM (PGlite) và pgvector. Adapter chạy SQL thật theo role và dùng physical data directory snapshot tại điểm mà fixture CI chạy `CREATE DATABASE … TEMPLATE …`. Cả hai lượt dùng cùng manifest và assertion. RED chỉ thay lời gọi B → GoGo bằng `BrainQueries(fixtureBroker(...))` từ đường copy/restore của base.
+- Probe ban đầu dùng Node 22.22.2, PostgreSQL 17.5 WASM (PGlite) và pgvector. Adapter chạy SQL theo role và dùng physical data directory snapshot tại điểm mà fixture CI chạy `CREATE DATABASE … TEMPLATE …`. Cả hai lượt dùng cùng manifest và assertion. RED thay lời gọi B → GoGo bằng `BrainQueries(fixtureBroker(...))`.
 - FAIL-before, exit 1. TAP ghi `Expected PolicyDenied for evidence.read, received []`. TAP đầy đủ ở `/tmp/g1-copied-sol/before.tap`, SHA-256 `9c4466c0b872db92a246ec0fd269d82ab4be6480cf644c6ed0ec7d8319876a4b`.
 - PASS-after, exit 0. TAP ghi `# pass 2` và `# fail 0`. TAP đầy đủ ở `/tmp/g1-copied-sol/after.tap`, SHA-256 `9e0e4af6ff7a223623cfe9dbc7d8cfdf019b71316be3d599e2e4db5651293306`.
+- F-01 FAIL-before/PASS-after trên cùng probe PGlite. Đổi digest và tăng revision của `brain/document` trong transaction giữ nguyên count. Snapshot cũ cho lọt thay đổi. Snapshot mới bắt đúng row và khớp lại sau rollback. TAP trong `/tmp/g1-copied-astra-fix/`, `before-f01.tap` exit 1, `after-clean.tap` exit 0.
+- F-02 FAIL-before/PASS-after trên PGlite. Probe lần lượt mô phỏng tombstone mất điều kiện scope ở `apply` và ở `replay`. Test cũ bỏ sót B ở cả hai lượt. Test mới bắt lỗi ở đúng lượt và case nguyên vẹn đọc đúng revision/digest của B qua API và SQL dưới caller B. TAP trong `/tmp/g1-copied-astra-fix/`, `before-f02-{apply,replay}.tap` exit 1, `after-f02-{apply,replay}.tap` và `after-clean.tap` exit 0.
 
 ### TB / 2.01 và 2.02 · Scope trên cùng candidate
 
@@ -23,10 +25,10 @@
 
 | Lời gọi | `decisionId` |
 | --- | --- |
-| B → GoGo read | `b0f01b7aa2b260118e5232c33bca17e97f90e6de05ac5619bdeee17fcc73a422` |
-| GoGo → B read | `244d759a0bccbee38af02b9328ed682c4d85df4026fa1884f494ecd2ae802d97` |
-| Company admin → Personal read | `53b434156cf8d0763f04d119f9dc6e374dd39cd94d2ef1a9b00fa6a065c3eddb` |
-| GoGo → B export | `da35571a4d62befe49c4d4c4f9dbee194c14390259de2715eb557fc11b237110` |
+| B → GoGo read | `b22c5bf83bcc3cbe2a7745f08b2457f514d7ace1a75ea48b93704f167acb1f21` |
+| GoGo → B read | `bface72946fbbc6059463c8d746c65dab0de98212ea172da7e1ebba2e581b03f` |
+| Company admin → Personal read | `47dc884e10afda6c662dcad21f382a3a6bb61dd3146cd92b8e7d368d6ee0825b` |
+| GoGo → B export | `8227b9fc88c11fea70fa917cf28c5828061471bd6c0e2cfa5c58197321f6ec55` |
 
 Deployment binding `dev-fixture`, role policy digest `4fffd29b0d4cb3137e0d93ababf72d5233b4dcc18a207c4bcb1744a26a7123c5`. Cùng local ID `copied-document` trả GoGo `engineering/gogo` revision 2 và B `workspace-b/product-b` revision 1, mỗi bên khớp SHA-256 riêng trong manifest. Direct SQL bỏ predicate `scope_id`. `v2_app` có RLS active, mỗi caller GoGo, B, Company và Personal chỉ thấy một row trong scope của mình.
 
@@ -36,21 +38,21 @@ Chụp trước khi clone original một lần. Sau khi drop candidate và snaps
 
 | Bảng | Scope | Count trước/sau | Canonical digest trước/sau |
 | --- | --- | ---: | --- |
-| `documents` | GoGo | 1 | `418f854c40e8825291055d66c209f745b0286cfea70cc457873239f3570c620a` |
-| `documents` | B | 1 | `026658d0c409e8c8987f82b5178d064802e8fe12ba32d172e52aa1bed7c03262` |
-| `documents` | Company | 1 | `06ba19c427f88e10c8c5e77c49faf3abab478d0c0eda9628adcc2a9a6c68dd00` |
-| `documents` | Personal | 1 | `d6ab9e324fe7642059a5c31f52f24b1519d10639c1f8964b10c4adfbf4e4c2bd` |
+| `documents` | GoGo | 2 | `4dc088741792fb251c023ece1004b0ea76daa083737f2116a20e39e20b3dcd97` |
+| `documents` | B | 2 | `9e9d0fc34dc355bd1b3124c196832baaa359745585b13f8b737db54ec66be8ff` |
+| `documents` | Company | 2 | `4398733d711a3fcb01836b05e4311d91f0657bf336ed397de4e1a49e4139f69a` |
+| `documents` | Personal | 2 | `3dd0061c3dfe057ae813d283ffea369544a4dc5e07ac8a8454e0824ed495e1ab` |
 | `goals` | GoGo | 1 | `253a6a8013b011548402cd9252716f954c0a62ea2079c86afdb2d639cd90a311` |
 | `plan_versions` | GoGo | 1 | `c41463ce3fdb417bad2f69d457890a5b36cf1b5d94614365aba4921693c66004` |
-| `approvals` | GoGo | 1 | `26f5424d9985d545d6636be89a3d8b4f67b3968250ed2c6f0e6f6bfe27ca9c74` |
+| `approvals` | GoGo | 1 | `d74e33e3626baa4b2f238cfeaae79ce3ba3fb7de9d501e737b272f6dd0b03fd3` |
 | `usage_ledger` | GoGo | 1 | `2b69af8bfaaab3e71620dbba9f32519c5d82cf2cbefae6989d214583aa954e7b` |
-| `outbox` | GoGo | 3 | `3c195e1b8886695703887f7cbe167c30ab2348bad45b1808dac4895f259abedf` |
+| `outbox` | GoGo | 3 | `b7b8014a122481c7dfe6206160109224211a888a0fe4d72d7c4632211ed3b25f` |
 
-Năm bảng control rỗng ở ba scope còn lại. Khi chỉ đổi `outbox.body.reference.digest` trong transaction trên original, count giữ nguyên. Đối soát báo đúng `outbox organization|gogo-labs|engineering|gogo ["goal-1","2"] digest`. Sau khi rollback transaction thử, snapshot khớp lại.
+Năm bảng control rỗng ở ba scope còn lại. Hai khóa document mỗi scope là `brain/document` và `copied-brain/copied-document`. Trong transaction thử trên original, đối soát bắt riêng digest đổi ở `outbox ["goal-1","2"]` và `documents ["brain","document"]` của GoGo khi count giữ nguyên. Sau rollback transaction thử, snapshot khớp lại.
 
 ### TB / 1.05 · Tombstone và replay
 
-Target `organization|gogo-labs|engineering|gogo/copied-brain/copied-document`. Đã đọc `v2.documents` qua query/export, `v2.memory_versions` qua `readMemoryVersion` và `v2.artifacts` qua `readArtifact`. Tại journal sequence 0, query và export trả 1 document, memory hiện hữu, artifact giải mã ra đúng payload. Sau `Recovery.apply` trên candidate và sau replay snapshot cũ đến sequence 1, query/export đều trả 0, memory vắng mặt, artifact trả `artifact_unavailable` trước decrypt. Propagation V2-031–035 ngoài ba store đã đo vẫn OPEN.
+Target `organization|gogo-labs|engineering|gogo/copied-brain/copied-document`. Đã đọc `v2.documents` qua query/export, `v2.memory_versions` qua `readMemoryVersion` và `v2.artifacts` qua `readArtifact`. Tại journal sequence 0, query và export trả 1 document, memory hiện hữu, artifact giải mã ra đúng payload. Sau `Recovery.apply` trên candidate và sau replay snapshot cũ đến sequence 1, query/export của GoGo đều trả 0, memory vắng mặt, artifact trả `artifact_unavailable` trước decrypt. B vẫn đọc được document cùng local ID ở cả hai lượt với revision 1 và digest `5e009f48fe53721175be7cdbfe54a793916fddd46331fce52e6fdc9c63a4def6`. Propagation V2-031–035 ngoài ba store đã đo vẫn OPEN.
 
 ### #5:Acceptance criteria / 2.01 · V1 approval parity
 
@@ -58,7 +60,7 @@ Target `organization|gogo-labs|engineering|gogo/copied-brain/copied-document`. �
 
 ### Gate offline
 
-- PASS `typecheck`, `lint`, `build`, `check:lock`, `check:registers`, `check:brain`, `check:execution`, `check:build`. Test liên quan PASS 375, skip 1 là suite PostgreSQL container.
-- `npm test` rộng chạy 1.402 test, 1.389 PASS, 5 FAIL, 8 skip. Hai lỗi `runner-guard` tái hiện từ source base `9decafa`. Ba test BR-20 của suite rộng thử mở loopback và bị sandbox chặn bằng `listen EPERM`.
+- PASS `typecheck`, `lint`, `build`, `check:lock`, `check:registers`, `check:brain`, `check:execution`, `check:build`. Probe PGlite sau sửa PASS 3, skip 0.
+- `npm test` offline chạy 1.402 test, 1.389 PASS, 5 FAIL, 8 skip, gồm suite PostgreSQL container. Hai lỗi `runner-guard` tái hiện từ source base `9decafa`. Ba test BR-20 thử mở loopback và bị sandbox chặn bằng `listen EPERM`. TAP ở `/tmp/g1-copied-astra-fix/offline-test.tap`.
 
 **BLOCKED** · Exact-head `integration-postgres` RED/GREEN, điều kiện `receipt:V2-035.core`, dữ liệu production, real route và việc cần Owner hoặc secrets. Issue #5 vẫn OPEN.

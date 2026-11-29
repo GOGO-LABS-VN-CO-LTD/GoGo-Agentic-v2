@@ -77,7 +77,9 @@ export async function sourceRevocationCases(t: TestContext, admin: ConnectionPoo
       policy: { gate, grant: () => Promise.resolve(grantRef(grantId)) },
     });
     async function allowed() {
+      let callbacks = 0;
       await collector.use(workerContext, path, [evidence], 'citation', signal, async (items, _signal, sql) => {
+        callbacks++;
         assert.ok(sql);
         assert.deepEqual((await sql.query(`SELECT current_user AS role, bool_and(relforcerowsecurity AND row_security_active(oid)) AS rls
           FROM pg_class WHERE oid IN ('v2.artifacts'::regclass,'v2.documents'::regclass,'v2.goal_evidence_bindings'::regclass)`)).rows,
@@ -94,6 +96,7 @@ export async function sourceRevocationCases(t: TestContext, admin: ConnectionPoo
           documentAclRevision: 1, documentDigest: ref.digest,
         }]);
       });
+      assert.equal(callbacks, 1, 'citation callback must receive the expected evidence once');
       assert.deepEqual(receipts, []);
     }
     async function denied() {
@@ -132,32 +135,38 @@ export async function sourceRevocationCases(t: TestContext, admin: ConnectionPoo
   await t.test('#33/3.04 PG citation projection stays denied after one-document tombstone and stale reprovision', async subtest => {
     const f = await fixture('source-tombstone', subtest.signal);
     const { path, evidence: { brain, ref } } = f.input;
+    const key = [scopeId, brain, ref.evidenceId, ref.revision];
+
+    async function rebuildProjection() {
+      // Keep the source, document and denial journal intact while rebuilding the derived projection.
+      await withConnection(admin, client => transaction(client, async sql => {
+        assert.equal((await sql.query(`DELETE FROM v2.goal_evidence_bindings
+          WHERE (artifact_scope_id,brain_id,evidence_id,revision)=($1,$2,$3,$4) AND goal_id=$5`, [...key, path.goalId])).rowCount, 1);
+        assert.equal((await sql.query(`DELETE FROM v2.artifact_documents
+          WHERE (scope_id,brain_id,evidence_id,revision)=($1,$2,$3,$4)`, key)).rowCount, 1);
+        assert.equal((await sql.query(`DELETE FROM v2.artifacts
+          WHERE (scope_id,brain_id,evidence_id,revision)=($1,$2,$3,$4)`, key)).rowCount, 1);
+      }));
+      await f.build();
+      const rebuilt = await withConnection(admin, sql => sql.query(`SELECT b.digest,l.document_id,l.source_revision,l.document_digest
+        FROM v2.goal_evidence_bindings b JOIN v2.artifact_documents l
+          ON (b.artifact_scope_id,b.brain_id,b.evidence_id,b.revision)=(l.scope_id,l.brain_id,l.evidence_id,l.revision)
+        WHERE (b.artifact_scope_id,b.brain_id,b.evidence_id,b.revision,b.goal_id)=($1,$2,$3,$4,$5)`, [...key, path.goalId]));
+      assert.deepEqual(rebuilt.rows, [{ digest: ref.digest, document_id: f.document.documentId,
+        source_revision: f.source.sourceRevision, document_digest: ref.digest }]);
+    }
+
+    // A rebuild without a tombstone must still emit the original citation.
+    await rebuildProjection();
     await f.allowed();
+
     // This source has exactly one document. The authority tombstones that document.
     const denial = { kind: 'tombstone_document', scope, brainId: brain, targetId: f.document.documentId,
       commandId: 'source-revocation-tombstone' } as const;
     await new Recovery(recoveryPool, journal).apply(denial);
     assert.deepEqual((await journal.read()).entries.at(-1)?.denial, denial);
     await f.denied();
-
-    // Empty the derived citation projection so production provisioning must materialize it again.
-    // The source, document and denial journal stay intact. This exercises PG projection rebuild only.
-    const key = [scopeId, brain, ref.evidenceId, ref.revision];
-    await withConnection(admin, client => transaction(client, async sql => {
-      assert.equal((await sql.query(`DELETE FROM v2.goal_evidence_bindings
-        WHERE (artifact_scope_id,brain_id,evidence_id,revision)=($1,$2,$3,$4) AND goal_id=$5`, [...key, path.goalId])).rowCount, 1);
-      assert.equal((await sql.query(`DELETE FROM v2.artifact_documents
-        WHERE (scope_id,brain_id,evidence_id,revision)=($1,$2,$3,$4)`, key)).rowCount, 1);
-      assert.equal((await sql.query(`DELETE FROM v2.artifacts
-        WHERE (scope_id,brain_id,evidence_id,revision)=($1,$2,$3,$4)`, key)).rowCount, 1);
-    }));
-    await f.build();
-    const rebuilt = await withConnection(admin, sql => sql.query(`SELECT b.digest,l.document_id,l.source_revision,l.document_digest
-      FROM v2.goal_evidence_bindings b JOIN v2.artifact_documents l
-        ON (b.artifact_scope_id,b.brain_id,b.evidence_id,b.revision)=(l.scope_id,l.brain_id,l.evidence_id,l.revision)
-      WHERE (b.artifact_scope_id,b.brain_id,b.evidence_id,b.revision,b.goal_id)=($1,$2,$3,$4,$5)`, [...key, path.goalId]));
-    assert.deepEqual(rebuilt.rows, [{ digest: ref.digest, document_id: f.document.documentId,
-      source_revision: f.source.sourceRevision, document_digest: ref.digest }]);
+    await rebuildProjection();
     await f.denied();
   });
 }

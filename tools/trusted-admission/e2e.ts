@@ -10,14 +10,14 @@ import { fixtureName, fixtures } from './e2e-fixtures.ts';
 import { GitHub, numericId } from './github.ts';
 import type { Job, Run } from './github.ts';
 import { approvalPolicyPath, approvalPolicySchema, authenticCheck, canonicalName, checkRunSchema, decisionSchema,
-  ledgerName, newerRequest, readLedger, stillValid } from './ledger.ts';
-import type { Attempt, CheckRun, Decision, Subject } from './ledger.ts';
+  latestApproval, ledgerName, newerRequest, readLedger, stillValid } from './ledger.ts';
+import type { ApprovalPolicy, Attempt, CheckRun, Decision, Entry, Subject } from './ledger.ts';
 import { history, opsName, readOps } from './queue.ts';
 import type { Evaluation, Policy, RequestManifest } from './contract.ts';
 
 const workflowFile = 'trusted-admission-e2e.yml';
 const runId = z.string().regex(/^[1-9]\d{0,15}$/).transform(Number).pipe(numericId);
-const appExpected = z.enum(['success', 'failure', 'newest-failed']);
+const appExpected = z.enum(['success', 'failure', 'expiry', 'newest-failed']);
 const inputsSchema = z.object({
   scenario: z.enum(['scope', 'receipt', 'aggregate-only', 'timeout', 'app']),
   fixture: z.string().optional(), pull_request: z.string().optional(), candidate_sha: z.string().optional(),
@@ -162,6 +162,12 @@ const previousAppSnapshot = z.object({
     checks: z.array(z.object({ id: numericId, externalId: z.string().nullable(), conclusion: z.string().nullable() })),
   }),
 });
+const previousExpirySnapshot = previousAppSnapshot.extend({
+  result: previousAppSnapshot.shape.result.extend({
+    pr: numericId, appId: numericId, latestId: numericId, checkedAt: z.iso.datetime({ precision: 3 }),
+    decision: decisionSchema,
+  }),
+});
 
 /**
  * The App snapshot an earlier S4 run left, read only after that run is proven to be this harness on
@@ -216,11 +222,62 @@ export async function appCheckTransition(previous: z.infer<typeof previousAppSna
   return { before: old, after: { id: back.id, externalId: back.external_id, conclusion: back.conclusion } };
 }
 
+function expiryEvidence(prior: z.infer<typeof previousExpirySnapshot>['result'], pr: number, latest: CheckRun,
+  decision: Decision, ledger: Entry[], policy: ApprovalPolicy, ops: Awaited<ReturnType<typeof readOps>>) {
+  const previous = prior.decision;
+  const { approval, invalidateBy } = previous;
+  assert.equal(prior.pr, pr, 'Expected the same PR in the prior success snapshot');
+  assert.equal(previous.pullRequest, pr);
+  assert.deepEqual({ repositoryId: previous.repositoryId, target: previous.target, candidateSha: previous.candidateSha },
+    prior.subject);
+  assert.equal(decision.pullRequest, pr);
+  assert.equal(prior.appId, policy.appId);
+  assert.equal(prior.latestId, latest.id);
+  assert.deepEqual(prior.checks, [{ id: latest.id, externalId: 'canonical', conclusion: 'success' }]);
+  assert.ok(previous.admit && previous.evaluation && previous.request && previous.executor && approval && invalidateBy,
+    'Expected an admitted decision with an approval and invalidation deadline');
+  assert.ok(Date.parse(previous.decidedAt) <= Date.parse(prior.checkedAt) &&
+    Date.parse(prior.checkedAt) < Date.parse(invalidateBy), 'Expected the success snapshot before invalidateBy');
+  assert.ok(Date.parse(decision.decidedAt) >= Date.parse(invalidateBy), 'Check was lowered before invalidateBy');
+  assert.equal(decision.reason, 'approval deadline reached', 'Expected approval deadline reached');
+  assert.equal(decision.generation, previous.generation + 1);
+  assert.deepEqual(decision.request, previous.request);
+  assert.equal(decision.approvalPolicyVersion, previous.approvalPolicyVersion);
+
+  const approved = latestApproval(ledger, 'ci-policy');
+  assert.equal(approved?.approvalId, approval.approvalId, 'The original approval must be the latest CI approval');
+  assert.equal(approved.expiresAt, approval.expiresAt);
+  assert.equal(approved.approverEpoch, approval.approverEpoch);
+  assert.equal(Date.parse(invalidateBy), Date.parse(approval.expiresAt) - policy.invalidateMarginMinutes * 60_000);
+  const validity = stillValid(previous, ledger, policy, previous.evaluation.policyDigest, new Date(prior.checkedAt));
+  assert.ok(validity.valid, validity.reason);
+
+  // The publisher keys each snapshot by the canonical check ID and its exact decision.
+  const snapshotId = (value: Decision) => {
+    const key = hash(JSON.stringify([latest.id, value])).slice(0, 32);
+    return ops.find(({ op }) => op.type === 'snapshot' && op.opId === key &&
+      JSON.stringify(op.decision) === JSON.stringify(value))?.run.id;
+  };
+  const beforeSnapshotId = snapshotId(previous);
+  const afterSnapshotId = snapshotId(decision);
+  assert.ok(beforeSnapshotId && afterSnapshotId && beforeSnapshotId < afterSnapshotId,
+    'Expected both canonical generations in the journal');
+  const done = ops.find(({ run, op }) => op.type === 'done' && op.outcome === 'written' &&
+    run.id > afterSnapshotId && JSON.stringify(op.decision) === JSON.stringify(decision));
+  assert.ok(done, 'Expected a completed sweep for the lowered decision');
+  const intent = ops.find(({ run, op }) => op.type === 'intent' && op.operation === 'sweep' &&
+    op.opId === done.op.opId && run.id < afterSnapshotId);
+  assert.ok(intent, 'Expected a sweep intent for the lowered decision');
+  return { approvalId: approval.approvalId, invalidateBy, expiresAt: approval.expiresAt,
+    beforeSnapshotId, afterSnapshotId, sweepIntentId: intent.run.id, sweepDoneId: done.run.id };
+}
+
 async function appEvidence(gh: GitHub, revision: string, inputs: z.infer<typeof inputsSchema>) {
   const branch = target.parse(inputs.branch);
   const candidateSha = sha.parse(inputs.candidate_sha);
   const pr = runId.parse(inputs.pull_request);
   const expected = appExpected.parse(inputs.app_expected);
+  if (expected === 'expiry') assert.ok(inputs.prior_run, 'Expiry requires prior_run from a success snapshot');
   assert.equal(await currentPR(gh, pr, branch), candidateSha);
 
   const policy = approvalPolicySchema.parse(JSON.parse(readFileSync(approvalPolicyPath, 'utf8')));
@@ -246,7 +303,7 @@ async function appEvidence(gh: GitHub, revision: string, inputs: z.infer<typeof 
     assert.ok(all.slice(0, -1).some(check => check.conclusion === 'success'), 'Expected an older success on the same SHA');
   } else {
     assert.equal(all.length, 1, 'The publisher must leave a single canonical check');
-    assert.equal(latest.conclusion, expected);
+    assert.equal(latest.conclusion, expected === 'expiry' ? 'failure' : expected);
     assert.equal(latest.external_id, 'canonical');
   }
   const decision = decisionSchema.parse(JSON.parse(latest.output.summary ?? ''));
@@ -287,10 +344,15 @@ async function appEvidence(gh: GitHub, revision: string, inputs: z.infer<typeof 
   }
 
   let transition;
+  let expiry;
   if (inputs.prior_run) {
     const prior = await priorAppSnapshot(gh, revision, runId.parse(inputs.prior_run));
-    const previous = previousAppSnapshot.parse(JSON.parse(prior.text)).result;
+    const snapshot: unknown = JSON.parse(prior.text);
+    const previous = previousAppSnapshot.parse(snapshot).result;
     transition = { prior: prior.artifact, ...await appCheckTransition(previous, subject, latest, policy.appId, checks) };
+    if (expected === 'expiry') {
+      expiry = expiryEvidence(previousExpirySnapshot.parse(snapshot).result, pr, latest, decision, ledger, policy, ops);
+    }
   }
 
   const merge = z.object({ mergeable: z.boolean().nullable(), mergeable_state: z.string(), merge_commit_sha: sha.nullable() })
@@ -298,7 +360,7 @@ async function appEvidence(gh: GitHub, revision: string, inputs: z.infer<typeof 
   assert.equal(await currentPR(gh, pr, branch), candidateSha);
   return { subject, pr, appId: policy.appId, checkedAt: new Date().toISOString(), decision, ledger,
     checks: all.map(check => ({ id: check.id, externalId: check.external_id, conclusion: check.conclusion })),
-    latestId: latest.id, merge, transition, opsContext: opsName(branch),
+    latestId: latest.id, merge, transition, expiry, opsContext: opsName(branch),
     operations: ops.map(({ run, op }) => ({ id: run.id, op })), latestRequest: opHistory.latestRequest };
 }
 

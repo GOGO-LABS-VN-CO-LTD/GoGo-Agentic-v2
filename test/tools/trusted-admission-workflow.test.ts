@@ -20,7 +20,7 @@ import type { GitHub, Job, Run } from '../../tools/trusted-admission/github.ts';
 import { approvalPolicyPath, approvalPolicySchema, canonicalName, decisionSchema, ledgerName,
   ledgerSchemaVersion } from '../../tools/trusted-admission/ledger.ts';
 import type { CheckRun, Decision, Receipt } from '../../tools/trusted-admission/ledger.ts';
-import { approve, markPending, publish, revoke, sweep, withLock } from '../../tools/trusted-admission/publisher.ts';
+import { approve, ledger, markPending, publish, revoke, sweep, withLock } from '../../tools/trusted-admission/publisher.ts';
 import type { Ctx } from '../../tools/trusted-admission/publisher.ts';
 import { history, opsName, readOps } from '../../tools/trusted-admission/queue.ts';
 
@@ -779,6 +779,25 @@ void test('S4 expiry proof rejects a real revoke on the same PR, SHA and canonic
   const { status, result } = verify('failure');
   assert.equal(status, 'PASS');
   assert.equal(result.decision.reason, 'approval revoked');
+  assert.equal(result.transition?.after.id, before.id);
+});
+
+void test('S4 expiry proof rejects a revocation tombstone recorded after the sweep', async t => {
+  const { ctx, owner, active, admitted, deadline, before, verify, moveClock } = await appExpiryFixture(t);
+  const approvalId = admitted.approval!.approvalId;
+  moveClock(deadline);
+  assert.equal(await sweep(ctx, active), 'lowered');
+  const expired = await ctx.checks.get(before.id);
+  assert.equal(verify('expiry').status, 'PASS');
+
+  await revoke(ctx, approvalId, owner);
+  assert.ok((await ledger(ctx)).some(entry => entry.type === 'revoke' && entry.approvalId === approvalId));
+  assert.deepEqual(await ctx.checks.get(before.id), expired);
+  assert.throws(() => verify('expiry'), /approval revoked/);
+
+  const { status, result } = verify('failure');
+  assert.equal(status, 'PASS');
+  assert.equal(result.decision.reason, 'approval deadline reached');
   assert.equal(result.transition?.after.id, before.id);
 });
 

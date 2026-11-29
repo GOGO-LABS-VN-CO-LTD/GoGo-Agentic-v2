@@ -498,7 +498,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await provision(admin, async sql => {
       await sql.query(`INSERT INTO v2.reasoning_windows
         (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros) VALUES
-        ($1,$2,clock_timestamp()-interval '1 minute',clock_timestamp()+interval '10 minutes',1,0)`, key);
+        ($1,$2,statement_timestamp(),statement_timestamp()+interval '10 minutes',1,0)`, key);
     });
     t.after(() => closeWindow(admin, gogo, window));
     const readWindow = (context: TenantContext) => broker.run(context, control, sql =>

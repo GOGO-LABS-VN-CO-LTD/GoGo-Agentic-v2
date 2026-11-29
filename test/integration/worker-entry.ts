@@ -51,8 +51,10 @@ const entryScope = (handoff = false) => ({
   ...gogo, productId: handoff ? 'handoff-bind-worker-entry' : 'reasoning-worker-entry',
 });
 const { environmentId } = fixtureDeployment;
-const positive = 'entry-restart';
-const negative = 'entry-missing-snapshot';
+const entryGoals = (handoff = false) => ({
+  positive: handoff ? 'handoff-entry-restart' : 'entry-restart',
+  negative: handoff ? 'handoff-entry-missing-snapshot' : 'entry-missing-snapshot',
+});
 const window = 'worker-entry-window';
 const keyId = 'worker-entry-key';
 const participantId = 'builder:investigator';
@@ -130,6 +132,7 @@ export function integrationDeployment(): ReasoningWorkerDeployment {
   const { directory, cases: decisions } = config;
   const control = controlDeployment(config);
   const { scope } = control;
+  const { positive } = entryGoals(config.handoff);
   const apiTurn = openRouterTurn('fixture-key', (_url, init) => {
     const { info } = Context.current();
     assert.ok(info.workflowExecution);
@@ -281,6 +284,7 @@ async function waitFor<T>(t: TestContext, label: string, read: () => Promise<T |
 
 export async function workerEntryCase(t: TestContext, topology: TemporalTopology, pool: ConnectionPool, handoff = false) {
   const scope = entryScope(handoff);
+  const { positive, negative } = entryGoals(handoff);
   const directory = await mkdtemp(join(tmpdir(), 'v2-worker-entry-'));
   const files = { config: join(directory, 'config.json'), trace: join(directory, 'model.jsonl'),
     ...await writePreloads(directory) };

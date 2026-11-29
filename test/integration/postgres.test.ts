@@ -1,5 +1,6 @@
 import type { PgContainer } from './pg-fixture.ts';
 import { planSourceCases } from './plan-source.ts';
+import { githubEffectGuardCases } from './github-effect-guard.ts';
 import { LegacyContextCollectorFixture as ContextCollector, LegacyCommandsFixture as Commands, LegacyOwnerReviewFixture as OwnerReview, LegacyBrainQueriesFixture as BrainQueries, LegacyReasoningStoreFixture as ReasoningStore } from '../fixtures/legacy-ingress.ts';
 import { BrainQueries as PolicyBrainQueries } from '../../src/persistence/brain.ts';
 import { Commands as PolicyCommands } from '../../src/persistence/commands.ts';
@@ -1228,6 +1229,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
         () => documentExportCase(db));
       await suite.test('CrossTenantDocumentPolicyDenialAndDirectRLS', () => crossTenantDocumentCase(db));
       await suite.test('Scoped Goal trace readback', child => traceReadbackCases(child, admin, app, journal));
+      await suite.test('GitHub effect reservation guard', child => githubEffectGuardCases(child, admin, app, journal));
     } finally {
       await Promise.all([admin, app, runtimeAdmin, recover].map(close));
       await inspect(host, sql => sql.query('DROP DATABASE v2_s4a_ingress'));

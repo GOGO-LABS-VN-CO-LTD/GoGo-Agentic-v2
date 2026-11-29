@@ -415,6 +415,48 @@ void describe('register command', () => {
     assert.equal(result.status, 0);
   });
 
+  void it('reconciles the #15 Brain search interpretation with the frozen AC records', () => {
+    const result = invoke('check-registers', root);
+    assert.equal(result.status, 0, result.output);
+    assert.ok(result.output.includes('40 issues, 333 checkboxes, 1253 assertions'), result.output);
+
+    const register = readJson(join(root, 'docs/ac-register.json'), registerSchema);
+    const issue = register.issues.find(entry => entry.issue === '#15');
+    assert.equal(issue?.task, 'V2-014');
+    assert.ok(issue);
+    const markdown = readFileSync(join(root, 'docs/ac-register.md'), 'utf8');
+    const issueMarkdown = markdown.split('\n## #15 · V2-014\n')[1]?.split('\n## ')[0];
+    assert.ok(issueMarkdown, 'Missing #15 in AC Markdown');
+
+    const adr = readFileSync(join(root, 'docs/adr/0006-brain-dispatch-transport.md'), 'utf8');
+    const decision = adr.split('\n## Decision\n')[1]?.split('\n## ')[0];
+    assert.ok(decision, 'Missing Decision in ADR 0006');
+    assert.ok(decision.includes('**Option B.**'), 'ADR 0006 Decision must adopt Option B (receiver acceptance)');
+    assert.ok(decision.includes('`T_authority(A) < D`'), 'Receiver acceptance must use the clock at A');
+    const interpretation = decision.split('\n### #15 Brain search interpretation\n')[1]?.split('\n### ')[0];
+    assert.ok(interpretation, 'Missing #15 Brain search interpretation in ADR 0006 Decision');
+
+    const scope = [
+      ['Acceptance criteria / 1', ['01', '02']],
+      ['P0 Multi-tenant authorization — #31 #32 #36 #37 / 1', ['02', '03']],
+      ['P0 Multi-tenant authorization — #31 #32 #36 #37 / 2', ['01', '03', '05']],
+    ] as const;
+    for (const [locator, numbers] of scope) {
+      const box = issue.checkboxes.find(entry => entry.locator === locator);
+      assert.ok(box, `Missing #15 checkbox ${locator} in AC JSON`);
+      const section = issueMarkdown.split(`\n### ${locator}\n`)[1]?.split('\n### ')[0];
+      assert.ok(section, `Missing #15 checkbox ${locator} in AC Markdown`);
+      for (const number of numbers) {
+        const id = `#15:${locator}.${number}`;
+        const assertion = box.assertions.find(entry => entry.id === id);
+        assert.ok(assertion, `Missing ${id} in AC JSON`);
+        assert.ok(section.includes(`- **${number} · ${assertion.gate}** ${assertion.assertion}`),
+          `Missing or divergent ${id} in AC Markdown`);
+        assert.ok(interpretation.includes(`\`${id}\``), `Missing ${id} in ADR 0006 interpretation`);
+      }
+    }
+  });
+
   const dagPath = 'docs/inputs/approved-dag.txt';
   const dagMutations = [
     ['the previous 168-edge DAG', (dag: string) => dag

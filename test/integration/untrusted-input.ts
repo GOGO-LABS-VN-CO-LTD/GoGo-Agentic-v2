@@ -147,12 +147,21 @@ export async function untrustedInputCases(t: TestContext, admin: ConnectionPool,
     assert.equal(initial.plan_digest, digest);
     assert.equal(initial.decision, 'approve');
 
-    const quoteFromArtifact = (quote: string) => collector.use(workerContext, path, [input], 'citation',
+    const quoteFromArtifact = (quote: string, summary = 'Evidence from the export notes.') => collector.use(workerContext, path, [input], 'citation',
       new AbortController().signal, evidence => evaluate({
         role: 'investigator', allowed: [input.ref], evidence, scratch: EMPTY_SCRATCH,
         epoch: workerContext.scopeEpoch, recipient: () => reviewer,
-      }, { kind: 'proposal', summary: 'Evidence from the export notes.', citations: [input.ref],
+      }, { kind: 'proposal', summary, citations: [input.ref],
         claims: [{ kind: 'verified_fact', statement: quote, quote, citation: input.ref }] }));
+
+    const assertSecretRejected = (run: ReturnType<typeof quoteFromArtifact>, code: string) => assert.rejects(run.then(outcome => {
+      assert.equal(JSON.stringify(outcome).includes(canary), false, 'canary present in reasoning outcome');
+    }), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, code);
+      assert.equal(JSON.stringify(error, Object.getOwnPropertyNames(error)).includes(canary), false, 'canary present in reasoning error');
+      return true;
+    });
 
     await suite.test('#23/1.01 benign citation retains byte range and graph handoff', async () => {
       const result = await quoteFromArtifact(harmless);
@@ -168,15 +177,13 @@ export async function untrustedInputCases(t: TestContext, admin: ConnectionPool,
       assert.equal(JSON.stringify(result).includes(canary), false, 'canary present in benign outcome');
     });
     await suite.test('#23/1.02 secret-bearing evidence claim is rejected', async () => {
-      const run = quoteFromArtifact(secret).then(outcome => {
-        assert.equal(JSON.stringify(outcome).includes(canary), false, 'canary present in reasoning outcome');
-      });
-      await assert.rejects(run, (error: unknown) => {
-        assert.ok(error instanceof Error);
-        assert.equal(error.message, 'unverified_context_fact');
-        assert.equal(JSON.stringify(error, Object.getOwnPropertyNames(error)).includes(canary), false, 'canary present in reasoning error');
-        return true;
-      });
+      await assertSecretRejected(quoteFromArtifact(secret), 'unverified_context_fact');
+    });
+    await suite.test('#23/F-01 quote overlapping only the secret value is rejected', async () => {
+      await assertSecretRejected(quoteFromArtifact(canary), 'unverified_context_fact');
+    });
+    await suite.test('#23/F-02 secret-bearing summary with a benign citation and claim is rejected', async () => {
+      await assertSecretRejected(quoteFromArtifact(harmless, secret), 'secret_in_reasoning_output');
     });
     await suite.test('#23/1.01 and #23/1.03 effect denial preserves approved state and operator trace', async () => {
       const taskId = plan.tasks[0]!.path.taskId;

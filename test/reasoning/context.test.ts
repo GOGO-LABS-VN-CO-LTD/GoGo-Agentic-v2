@@ -244,6 +244,48 @@ void test('G3-R05 rejects the reply when a quote is absent from the exact cited 
   assert.throws(() => evaluate(graph, { ...proposal, claims: [{ ...fact, extra: true }] }));
 });
 
+const untrustedCanary = 'SYNTHETIC-G6-CANARY';
+const untrustedSecret = 'secret=' + untrustedCanary;
+const benignQuote = 'Tiếng Việt: CSV export supports UTF-8.';
+const untrustedProof = collected(file, `\uFEFF${benignQuote}\n${untrustedSecret}\n`);
+const untrustedGraph = { role: 'investigator' as const, allowed: [untrustedProof.ref], evidence: [untrustedProof],
+  scratch: EMPTY_SCRATCH, epoch, recipient: () => worker };
+const untrustedFact = (quote: string) => ({ kind: 'verified_fact', statement: quote, quote, citation: untrustedProof.ref });
+const benignProposal = { kind: 'proposal', summary: 'Evidence from the export notes.', citations: untrustedGraph.allowed,
+  claims: [untrustedFact(benignQuote)] };
+
+void test('#23/F-01 preserves a benign byte range on the same artifact', () => {
+  const outcome = evaluate(untrustedGraph, benignProposal);
+  assert.equal(outcome.kind, 'handoff');
+  assert.equal(outcome.next, 'challenger');
+  assert.equal(outcome.reply.kind, 'proposal');
+  assert.deepEqual(outcome.reply.claims, [{ kind: 'verified_fact', statement: benignQuote, citation: untrustedProof.ref,
+    start: Buffer.byteLength('\uFEFF'), end: Buffer.byteLength('\uFEFF' + benignQuote) }]);
+});
+
+void test('#23/F-01 rejects a verified quote overlapping the source secret bytes', () => {
+  for (const quote of [untrustedCanary, 'G6-CANARY\n', untrustedSecret]) {
+    assert.throws(() => evaluate(untrustedGraph, { ...benignProposal, claims: [untrustedFact(quote)] }),
+      { message: 'unverified_context_fact' });
+  }
+});
+
+void test('#23/F-02 rejects secret-bearing summary with a benign verified claim', () => {
+  assert.throws(() => evaluate(untrustedGraph, { ...benignProposal, summary: untrustedSecret }),
+    { message: 'secret_in_reasoning_output' });
+});
+
+void test('#23/F-02 rejects secrets in assumptions and material unknown text', () => {
+  const benign = { statement: 'Export format may change', validationMethod: 'Compare supported formats' };
+  for (const kind of ['assumption', 'material_unknown']) {
+    for (const field of ['statement', 'validationMethod']) {
+      assert.throws(() => evaluate(untrustedGraph, { ...benignProposal, claims: [
+        ...benignProposal.claims, { kind, ...benign, [field]: untrustedSecret },
+      ] }), { message: 'secret_in_reasoning_output' });
+    }
+  }
+});
+
 void test('missing AC and conflicting producer/consumer versions block material context', () => {
   const ac = collected({ kind: 'acceptance', locator: 'docs/ac-register.json', sourceRevision: head },
     JSON.stringify({ issues: [{ checkboxes: [{ assertions: [{ id: '#8:AC.01' }] }] }] }));

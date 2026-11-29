@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
 import type { Question } from '../contracts/domain.ts';
-import { Claims, MaterialUnknown, SafeQuestion, verifyClaims } from '../context/assessment.ts';
+import { Claims, containsSecret, MaterialUnknown, SafeQuestion, verifyClaims } from '../context/assessment.ts';
 import type { Collected } from '../context/collection.ts';
 import { deny, digest, EvidenceRefSchema, id, revision, SubjectSchema } from '../contracts/scope.ts';
 import { Role } from './routes.ts';
@@ -52,6 +52,8 @@ export function evaluate(input: Input, raw: unknown): Outcome {
     if (!input.question || canonicalDigest(input.question) !== canonicalDigest(reply.question)) return deny('unbound_context_question');
     return { kind: 'question', reply, scratch };
   }
+  if (containsSecret(reply.summary) || reply.claims?.some(claim => claim.kind !== 'verified_fact'
+    && (containsSecret(claim.statement) || containsSecret(claim.validationMethod)))) return deny('secret_in_reasoning_output');
   if (input.evidence && !reply.claims) return deny('unclassified_reasoning_output');
   if (reply.claims) {
     const cited = new Set(reply.citations.map(canonicalDigest));

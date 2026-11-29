@@ -1,4 +1,5 @@
 import type { PgContainer } from './pg-fixture.ts';
+import { sourceRevocationCases } from './source-revocation.ts';
 import { planSourceCases } from './plan-source.ts';
 import { LegacyContextCollectorFixture as ContextCollector, LegacyCommandsFixture as Commands, LegacyOwnerReviewFixture as OwnerReview, LegacyBrainQueriesFixture as BrainQueries, LegacyReasoningStoreFixture as ReasoningStore } from '../fixtures/legacy-ingress.ts';
 import { BrainQueries as PolicyBrainQueries } from '../../src/persistence/brain.ts';
@@ -5864,5 +5865,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
         await fixture.retireClaim();
       }
     }
+  });
+
+  await t.test('Source revocation at PG citation replay', async subtest => {
+    const caseAdmin = pool('test');
+    const caseApp = pool('test', 'app');
+    const caseRecovery = pool('test', 'recovery');
+    subtest.after(async () => { await Promise.all([close(caseAdmin), close(caseApp), close(caseRecovery)]); });
+    await sourceRevocationCases(subtest, caseAdmin, caseApp, caseRecovery, journal);
   });
 });

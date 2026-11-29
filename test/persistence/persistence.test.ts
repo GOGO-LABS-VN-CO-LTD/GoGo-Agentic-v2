@@ -583,3 +583,36 @@ void test('D2 recovery cuts check the pinned package and ledger before fencing r
     });
   }
 });
+
+void test('0039 commits the forward ledger before validating and retries interrupted validation', async () => {
+  const history = await Promise.all(migrations.slice(0, -1).map(async (name, index) => ({
+    ordinal: index + 1, name: String(name), digest: sha256(await readFile(new URL(`../../migrations/${name}`, import.meta.url))),
+  })));
+  let committed = false;
+  let validating = 0;
+  let installed = 0;
+  const pool: ConnectionPool = { end: () => Promise.resolve(), connect: () => Promise.resolve({
+    release() {}, query(statement, parameters = []) {
+      if (statement.startsWith('SELECT ordinal')) return Promise.resolve({ rows: [...history], rowCount: history.length });
+      if (statement.includes('ADD CONSTRAINT goal_evidence_binding_scope')) {
+        installed++;
+        assert.match(statement, /ADD CONSTRAINT goal_evidence_binding_scope\s+CHECK[^;]+ NOT VALID;/);
+      }
+      if (statement.startsWith('INSERT INTO public.v2_migration_history')) {
+        const [ordinal, name, digest] = parameters as [number, string, string];
+        history.push({ ordinal, name, digest });
+      }
+      if (statement === 'COMMIT') committed = true;
+      if (statement.includes('VALIDATE CONSTRAINT goal_evidence_binding_scope')) {
+        assert.equal(committed, true);
+        if (++validating === 1) throw new Error('validation_interrupted');
+      }
+      return Promise.resolve({ rows: [], rowCount: 0 });
+    },
+  }) };
+  await assert.rejects(migrate(pool, undefined, 'recovery/039'), /validation_interrupted/);
+  await migrate(pool);
+  assert.equal(validating, 2);
+  assert.equal(installed, 1);
+  assert.equal(history.length, migrations.length);
+});

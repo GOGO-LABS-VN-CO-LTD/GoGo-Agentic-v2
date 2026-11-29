@@ -368,7 +368,7 @@ const recovery038Manifest: ReadonlyMap<string, string> = new Map([
 
 const recovery039Manifest: ReadonlyMap<string, string> = new Map([
   ...recovery038Manifest,
-  ['0039_company_goal_evidence.sql', '68cc4d4c6e94f62fb5f1628c021c52fd7f282483fb5bdd57052ec57052bc5020'],
+  ['0039_company_goal_evidence.sql', 'a56f69d3fed4c9d25b2544d3cd4431b33a35b6f60b1a6bcb790a7cd7500b4790'],
 ]);
 
 const registryRecoveryCuts = {
@@ -448,4 +448,12 @@ export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMig
       await sql.query('SELECT v2.begin_registry_restore()');
     }
   }));
+  if (!release || release === 'recovery/039') {
+    // Release the ALTER TABLE lock before scanning. Retry this phase even when the ledger is already complete.
+    await withConnection(pool, client => transaction(client, async sql => {
+      await sql.query('SET LOCAL ROLE v2_owner');
+      await sql.query('SELECT pg_advisory_xact_lock(171, 1)');
+      await sql.query('ALTER TABLE v2.goal_evidence_bindings VALIDATE CONSTRAINT goal_evidence_binding_scope');
+    }));
+  }
 }

@@ -1,3 +1,4 @@
+import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import type { PgContainer } from './pg-fixture.ts';
 import { planSourceCases } from './plan-source.ts';
 import { goalArtifactCollector } from '../../src/context/artifacts.ts';
@@ -728,7 +729,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const policy = { gate: new PolicyGate(principals), grant: () => Promise.resolve(undefined) };
     let answers = 0;
     let signals = 0;
-    const commands = new PolicyCommands(principals.transactions, policy, { ...authority,
+    const commands = new PolicyCommands(principals.transactions, policy, emptyGoalIntake, { ...authority,
       bindAnswer: () => { answers++; return Promise.resolve(true); },
     });
     const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
@@ -3443,7 +3444,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
         const grant = request.operation === 'replan.record_evidence' ? recordGrant : request.operation === 'replan.apply' ? applyGrant : undefined;
         return Promise.resolve(grant && { grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch });
       },
-    }, {
+    }, emptyGoalIntake, {
       ...authority, validateReplanEvidence: () => Promise.resolve(),
       readReplanEvidence: () => Promise.resolve({ kind: 'failed_verification', path: plan.path,
         planDigest: planDigest(plan), source: evidence, taskIds: [plan.tasks[0]!.path.taskId] }),
@@ -4433,7 +4434,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const commands = new PolicyCommands(principals.transactions, {
         gate: new PolicyGate(principals), grant: () => Promise.resolve({ grantId: recordGrant.grantId,
           revision: recordGrant.revision, revokeEpoch: recordGrant.revokeEpoch }),
-      }, f.policy);
+      }, emptyGoalIntake, f.policy);
       const source = { ...evidence, evidenceId: 's4a-evidence-' + kind, digest: canonicalDigest(kind) };
       f.receipts.set(source.digest, { kind, source, path: f.candidate.path, planDigest: planDigest(f.candidate), taskIds: [] });
       const input = { ...commandFields(source.evidenceId, 2), kind: 'record_replan_evidence', path: f.target, source };
@@ -5347,7 +5348,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     };
     const fixture = async (it: TestContext, goalId: string, options: { text?: string; evidence?: ScopedEvidence[] } = {}) => {
       const receipts: DenialReceipt[] = [];
-      const artifactAccess: GoalArtifactAccess = { purposes: { read: 'reason', export: 'verify' },
+      const artifactAccess: Omit<GoalArtifactAccess, 'recovery'> = { purposes: { read: 'reason', export: 'verify' },
         receipt: receipt => receipts.push(receipt), consent: () => Promise.resolve(true),
         policy: { gate, grant: (context, request) => Promise.resolve(context === bindings.workerContext
           ? refs.get(canonicalDigest([request.operation, request.resource])) : undefined) } };
@@ -5605,7 +5606,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const grant = refs.get(request.operation);
       return Promise.resolve(grant && { grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch });
     } };
-    const commands = new PolicyCommands(principals.transactions, policy, f.policy);
+    const commands = new PolicyCommands(principals.transactions, policy, emptyGoalIntake, f.policy);
     const reviews = new PolicyOwnerReview(principals.transactions, {
       submit: async (context, input) => ({ event: await commands.execute(context, input), delivery: 'sent' }),
     }, policy, f.policy);
@@ -5709,7 +5710,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const advanced = await withConnection(admin, sql => sql.query(`UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch+1
       WHERE (scope_id,grant_id,revoke_epoch)=($1,$2,$3)`, [scopeKey(gogo), revokedGrant.grantId, revokedGrant.revokeEpoch]));
     assert.equal(advanced.rowCount, 1);
-    const revokedCommands = new PolicyCommands(principals.transactions, policy, revoked.policy);
+    const revokedCommands = new PolicyCommands(principals.transactions, policy, emptyGoalIntake, revoked.policy);
     const revokedInput = { ...commandFields('s4a-worker-admit-revoked', signed.event.sequence), correlationId: input.correlationId,
       path: revoked.target, kind: 'admit_plan', approvalId: signed.event.reference.evidenceId };
     const denied = await revokedCommands.ordered(contexts.admission, revokedInput, revokedProof)

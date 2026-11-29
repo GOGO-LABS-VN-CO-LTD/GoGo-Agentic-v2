@@ -1,3 +1,4 @@
+import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Client } from '@temporalio/client';
@@ -17,6 +18,7 @@ import { PolicyDenied, PolicyGate, PrincipalBroker } from '../../src/persistence
 import { scopeKey } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { OwnerReview, gogoGoal, telegramReview } from '../../src/planning/review-ingress.ts';
+import { createProductionReasoning } from '../../src/reasoning/root.ts';
 import { GoalIngress, scopedGoalCli } from '../../src/temporal/ingress.ts';
 import { callback, evidence, gogo, organization, owner, planAuthority, productB, session } from '../contracts/fixtures.ts';
 import { fixtureDeployment, fixturePolicyDigest } from '../integration/pg-fixture.ts';
@@ -33,7 +35,7 @@ const roleContext = (role: typeof cli.principal.role, channel: typeof cli.channe
 async function harness(context = cli, options: {
   grant?: boolean; grantAction?: string; exportAllowed?: boolean; purposes?: readonly string[];
   temporalQuery?: () => unknown; temporalSignal?: () => void;
-  authority?: CommandAuthority; query?: (statement: string, args: readonly unknown[]) => Record<string, unknown>[] | undefined;
+  intake?: typeof emptyGoalIntake; authority?: CommandAuthority; query?: (statement: string, args: readonly unknown[]) => Record<string, unknown>[] | undefined;
 } = {}) {
   const writes: string[] = [];
   const signals: string[] = [];
@@ -88,9 +90,9 @@ async function harness(context = cli, options: {
     grant = direct(request.resource, request.purpose, action, options.exportAllowed === true, context);
     return Promise.resolve({ grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch });
   } };
-  const commands = new Commands(principals.transactions, policy, options.authority, principals.transactions);
+  const commands = new Commands(principals.transactions, policy, options.intake ?? emptyGoalIntake, options.authority, principals.transactions);
   const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
-    workflow: { getHandle: () => ({
+    workflow: { signalWithStart: () => { signals.push('wake'); return Promise.resolve(); }, getHandle: () => ({
       query: () => Promise.resolve(options.temporalQuery ? options.temporalQuery() : parkedSnapshot(fixtureDeployment.environmentId, path)),
       signal: (name: string) => { signals.push(name); options.temporalSignal?.(); return Promise.resolve(); },
     }) } } as unknown as Client;
@@ -438,9 +440,69 @@ void test('Goal artifact collector consumes Company evidence with a matching Bra
   } });
   const collector = goalArtifactCollector(f.principals.transactions, () => Promise.resolve(bytes), {
     purposes: { read: 'reason', export: 'verify' }, receipt: () => {}, policy: f.policy,
+    recovery: { pool: emptyGoalIntake.pool, origin: () => assert.fail() },
   });
   const collected = await collector.use(f.context, path, [item], 'assembly', new AbortController().signal, result => result);
   assert.deepEqual(collected.map(value => value.bytes), [bytes]);
+});
+
+void test('failed create intake suppresses relay and direct wake until an exact retry finishes', async () => {
+  let pending: string | null = null;
+  let sequence = 0;
+  let notified = 0;
+  let saved: Record<string, unknown> | undefined;
+  const goal = { version: 1, path, owner, phase: 'intake', objective: 'intake test', workflowSequence: 0, projectionLag: 0,
+    createdAt: '2026-01-01T00:00:00Z', environmentId: fixtureDeployment.environmentId };
+  const create = { ...command, kind: 'create_goal', goal };
+  const bytes = Buffer.from('intake');
+  const artifact = { evidence: { scope: gogo, brain: 'brain', ref: { ...evidence, digest: sha256(bytes) } },
+    origin: { kind: 'source', locator: 'source', sourceRevision: 'rev' } as const, keyId: 'key', bytes, documents: [] };
+  let broken = true;
+  const intake = { resolve: () => Promise.resolve([artifact]), encryption: { seal: () => {
+    if (broken) throw new Error('intake_failed');
+    return Promise.resolve(bytes);
+  } }, pool: { end: () => Promise.resolve(), connect: () => Promise.resolve({ release() {}, query: (sql: string) =>
+    Promise.resolve({ rows: sql.includes('AS lineage') ? [{ lineage: [] }] : [], rowCount: 1 }) }) } };
+  const f = await harness(cli, { grant: true, grantAction: 'create', intake, query(sql, args) {
+    if (sql.includes('v2.policy_command_replay')) return [{ linked: true }];
+    if (sql.includes('FROM v2.inbox')) return saved ? [saved] : [];
+    if (sql.includes('INSERT INTO v2.inbox')) saved = inbox(create, args[7] as Event);
+    if (sql.includes('SELECT clock_timestamp')) return [{ now: new Date() }];
+    if (sql.includes('SET revision=$3')) { sequence = Number(args[3]); return [{}]; }
+    if (sql.includes('SET intake_digest=$3')) { pending = String(args[2]); return [{}]; }
+    if (sql.includes('SET intake_digest=NULL')) { pending = null; return [{}]; }
+    if (sql.includes('SELECT * FROM v2.goal_heads')) return [{ revision: sequence, sequence, scope_epoch: cli.scopeEpoch,
+      plan_id: null, admission_open: false, intake_digest: pending, workflow_wake_sequence: notified }];
+    if (sql.includes('SELECT h.goal_id')) return sequence > notified && !(pending && sql.includes('h.intake_digest IS NULL'))
+      ? [{ goal_id: path.goalId }] : [];
+    if (sql.includes('AS environment')) return [{ environment: goal.environmentId }];
+    if (sql.includes('SET workflow_wake_sequence')) notified = Number(args[2]);
+    return undefined;
+  } });
+  await assert.rejects(f.ingress.submit(f.context, create), /intake_failed/);
+  assert.equal(await f.ingress.flush(f.context, gogo), 0);
+  assert.equal(await f.ingress.wake(f.context, path), 'pending');
+  assert.deepEqual(f.signals, []);
+  broken = false;
+  artifact.keyId = 'different-key';
+  await assert.rejects(f.ingress.submit(f.context, create), /incomplete_goal_intake/);
+  assert.equal(await f.ingress.flush(f.context, gogo), 0);
+  artifact.keyId = 'key';
+  const first = await f.ingress.submit(f.context, create);
+  assert.equal(first.delivery, 'sent');
+  assert.deepEqual(await f.ingress.submit(f.context, create), first);
+  assert.deepEqual(f.signals, ['wake']);
+});
+
+void test('production refuses to start without Goal intake or historical recovery', async t => {
+  const f = await harness();
+  await t.test('intake', () => {
+    assert.throws(() => new Commands(f.principals.transactions, f.policy, undefined as never), /goal_artifact_intake_required/);
+  });
+  await t.test('recovery', () => {
+    assert.throws(() => createProductionReasoning({ artifactAccess: {}, encryption: { open() {} } } as never),
+      /goal_artifact_recovery_required/);
+  });
 });
 
 void test('approved Goal recovery binds only an artifact matching the verified provenance', async () => {
@@ -454,7 +516,8 @@ void test('approved Goal recovery binds only an artifact matching the verified p
     source: { version: 1, scope: gogo, brainId: item.brain, sourceId: 'old-source', sourceRevision: origin.sourceRevision,
       digest: ref.digest, aclRevision: 1, collectorPrincipalId: 'owner', observedAt: '2026-01-01T00:00:00Z' } };
   const documentRow = { body: document, document_revision: '1', acl_revision: '1', source_digest: ref.digest, expires_at: new Date(future) };
-  const decrypt = () => Promise.resolve(bytes);
+  let duringVerify = () => {};
+  const decrypt = () => { duringVerify(); return Promise.resolve(bytes); };
   const signal = new AbortController().signal;
   const observed = await new ArtifactEvidenceReader(decrypt).observe({ context: cli, signal,
     binding: { path, evidence: item, origin, adapterId: 'goal-artifact', read: null, export: null },
@@ -468,10 +531,22 @@ void test('approved Goal recovery binds only an artifact matching the verified p
   let saved = false;
   let minted = false;
   let matches = false;
+  let locked = false;
+  let approvedRow: Record<string, unknown> = {};
   const pool: ConnectionPool = { end: () => Promise.resolve(), connect: () => Promise.resolve({ release() {},
     query(statement) {
+      if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(statement)) locked = false;
+      if (statement.includes('goal_heads') && statement.includes('FOR UPDATE')) {
+        locked = true;
+        return Promise.resolve({ rows: [{ goal_id: path.goalId }], rowCount: 1 });
+      }
+      if (statement.includes('v2.approvals')) {
+        assert.ok(locked);
+        return Promise.resolve({ rows: [approvedRow], rowCount: 1 });
+      }
       if (statement.includes('INSERT INTO v2.artifacts')) minted = true;
       if (statement.includes('INSERT INTO v2.goal_evidence_bindings')) {
+        assert.ok(locked);
         saved = true;
         return Promise.resolve({ rows: [], rowCount: 1 });
       }
@@ -486,10 +561,11 @@ void test('approved Goal recovery binds only an artifact matching the verified p
     if (statement.includes('SELECT p.body AS plan')) {
       plan.planning.provenance = matches ? manifest : [{ ...manifest[0]!, provenanceDigest: sha256('different provenance') }];
       const digest = planDigest(plan);
-      return [{ plan, digest, approval: { version: 1, canonicalizationVersion: 1, path: plan.path, taskId: null, owner,
+      approvedRow = { plan, digest, approval: { version: 1, canonicalizationVersion: 1, path: plan.path, taskId: null, owner,
         approvalId: 'old-approval', authorization: { grantId: 'old-grant', revision: 1, revokeEpoch: 1 }, decision: 'approve',
         planDigest: digest, effectiveConfigDigest: plan.effectiveConfigDigest, grantSnapshotDigest: plan.grantSnapshotDigest,
-        planRevision: plan.revision, scopeEpoch: plan.scopeEpoch, decidedAt: '2026-06-01T00:00:00Z', commandId: 'old-approve' } }];
+        planRevision: plan.revision, scopeEpoch: plan.scopeEpoch, decidedAt: '2026-06-01T00:00:00Z', commandId: 'old-approve' } };
+      return [approvedRow];
     }
     return undefined;
   } });
@@ -500,6 +576,12 @@ void test('approved Goal recovery binds only an artifact matching the verified p
   await assert.rejects(read(), /missing_evidence/);
   assert.equal(saved, false);
   matches = true;
+  for (const change of [{ digest: sha256('successor') }, { approval: { decision: 'reject' } }]) {
+    duringVerify = () => { approvedRow = { ...approvedRow, ...change }; };
+    await assert.rejects(read(), /source_changed/);
+    assert.equal(saved, false);
+  }
+  duringVerify = () => {};
   assert.deepEqual(await read(), manifest);
   assert.equal(saved, true);
   assert.equal(minted, false);

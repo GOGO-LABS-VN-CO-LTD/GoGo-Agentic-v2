@@ -97,7 +97,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     legacyManifest?: 'verified' | 'mismatch';
     startSequence?: number; orderState?: Snapshot; window?: string;
     reconcileAdmission?: CommandAuthority['reconcileAdmission'];
-    production?: { artifactAccess: GoalArtifactAccess; text?: string; evidence?: ScopedEvidence[] };
+    production?: { artifactAccess: Omit<GoalArtifactAccess, 'recovery'>; text?: string; evidence?: ScopedEvidence[] };
   } = {}) {
   const { scope, ownerContext, workerContext } = bindings;
   const { effectPolicy } = bindings;
@@ -149,6 +149,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     const review = fixtureReview(planPath);
     return Promise.resolve({ ...digests, ...(review && { review }) });
   };
+  const artifactAccess = production && { ...production.artifactAccess, recovery: { pool: admin, origin: () => Promise.resolve(origin) } };
   const commands = new Commands(broker, {
     ...(production && { goalArtifacts: { pool: admin, encryption, resolve: () => Promise.resolve([artifact]) } }),
     resolveDecision: (_context, _id, live) => Promise.resolve({
@@ -163,7 +164,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     reconcileLifecycle: (_context, _path, control) => Promise.resolve(control.evidence.evidenceId === evidence.evidenceId),
     ...(reconcileAdmission ? { reconcileAdmission } : {}),
   });
-  const collector = production ? goalArtifactCollector(broker, decrypt, production.artifactAccess)
+  const collector = artifactAccess ? goalArtifactCollector(broker, decrypt, artifactAccess)
     : new ContextCollector(broker, { read: 'knowledge', export: 'knowledge' }, registeredEvidence([{
       binding: { path, evidence: input, origin, adapterId: 'pg-artifact', read: null, export: null },
       reader: new ArtifactEvidenceReader(decrypt),
@@ -295,9 +296,9 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
       recipient: () => worker, v1Permit: () => Promise.resolve(() => {}), notify: () => Promise.resolve(), brain: NO_BRAIN, ...overrides });
   const productionRuntime = (launcher: DockerLauncher, slots: ProviderSlots, root: string, brainPorts: BrainPorts,
     apiTurn: NonNullable<Parameters<typeof createReasoningActivity>[0]['apiTurn']>) => {
-    assert.ok(production);
+    assert.ok(artifactAccess);
     return createProductionReasoning({ broker, context: workerContext, encryption, keyId: brain.keyId, commands,
-      artifactAccess: production.artifactAccess, brainPorts, launcher, slots, root, window, apiTurn,
+      artifactAccess, brainPorts, launcher, slots, root, window, apiTurn,
       resolveEffect: resolve, effectPolicy, resolvePlanDigests, requirements: () => Promise.resolve({ acceptance: [], contracts: [] }),
       recipient: () => worker, v1Permit: () => Promise.resolve(() => {}), notify: () => Promise.resolve() });
   };

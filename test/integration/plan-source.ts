@@ -1,3 +1,4 @@
+import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import type { TestContext } from 'node:test';
@@ -92,7 +93,7 @@ export async function planSourceCases(t: TestContext, admin: ConnectionPool, app
     await setup.execute(ownerContext, { ...fields(target, 'publish', 1), kind: 'publish_plan', plan: parent });
     await setup.execute(ownerContext, { ...fields(target, 'trigger', 2), kind: 'record_replan_evidence', source: trigger.source });
 
-    const commands = new Commands(broker, artifactAccess.policy, authority);
+    const commands = new Commands(broker, artifactAccess.policy, emptyGoalIntake, authority);
     const command = { ...fields(target, 'prepare', 3), kind: 'apply_replan', decision, replacement: null };
     const readHead = () => broker.run(ownerContext, { purpose: 'command', action: 'read' }, sql => lockGoal(sql, target));
     const head = await readHead();
@@ -173,6 +174,7 @@ export async function provisionPlanSources(admin: ConnectionPool, app: Connectio
   const gate = new PolicyGate(new PrincipalBroker(app, journal, fixtureDeployment, () => assert.fail('verified context')));
   const accessGrants = new Map<string, GrantRef>();
   const artifactAccess: GoalArtifactAccess = {
+    recovery: { pool: admin, origin: () => Promise.resolve(origin) },
     purposes: { read: 'reason', export: 'verify' }, receipt: () => {}, consent: () => Promise.resolve(true),
     policy: { gate, grant: (context, request) =>
       Promise.resolve(accessGrants.get(context.principal.subject.principalId + '/' + request.operation)) },

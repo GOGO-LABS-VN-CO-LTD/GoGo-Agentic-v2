@@ -467,6 +467,7 @@ export async function bindGoal(broker: ConnectionBroker, context: TenantContext,
     if (row?.environment !== environmentId) return deny('workflow_environment_mismatch');
     const goal = workflowKey(environmentId, path);
     if (head.workflow_key && head.workflow_key !== goal) return deny('workflow_identity_mismatch');
+    if (head.intake_digest) return undefined;
     if (!head.workflow_key) await sql.query('UPDATE v2.goal_heads SET workflow_key=$3 WHERE scope_id=$1 AND goal_id=$2', [...goalKey(path), goal]);
     return { goal, sequence: head.sequence, notified: head.workflow_wake_sequence };
   });

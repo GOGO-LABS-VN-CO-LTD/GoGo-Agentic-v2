@@ -1,3 +1,4 @@
+import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { brainRlsCase } from './brain-rls.ts';
 import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
 import assert from 'node:assert/strict';
@@ -386,7 +387,7 @@ async function seedS5(db: S5Database) {
     const grant = owner && goalGrants.get(`${owner}:${action}`);
     return Promise.resolve(grant && request.resource.resourceId === grant.capability.resource.resourceId ? refOf(grant) : undefined);
   } };
-  const commands = new Commands(principals.transactions, policy);
+  const commands = new Commands(principals.transactions, policy, emptyGoalIntake);
   const signals: string[] = [];
   const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
     workflow: { signalWithStart: (name: string) => { signals.push(name); return Promise.resolve(); } } } as unknown as Client;
@@ -961,7 +962,7 @@ async function companyGoalBindingCase(f: Fixture, signal: AbortSignal) {
   const collector = goalArtifactCollector(f.broker, (...args) => {
     decrypts++;
     return encryption.open(...args);
-  }, { policy: { ...f.policy, grant: (_context, request) => Promise.resolve(
+  }, { recovery: { pool: f.db.admin, origin: () => Promise.resolve(origin) }, policy: { ...f.policy, grant: (_context, request) => Promise.resolve(
     canonicalDigest(request.resource) === canonicalDigest(resource) ? refOf(grant) : undefined) }, receipt: () => {},
     purposes: { read: 'reason', export: 'verify' } });
   const read = () => collector.use(context, path, [item], 'citation', signal, entries => entries.map(entry => entry.bytes));
@@ -1272,7 +1273,7 @@ function buildWorld(f: Fixture) {
         authorization: { grant: refOf(replan.grant), capability: replan.grant.capability } };
     },
   };
-  const commands = new Commands(f.principals.transactions, f.policy, authority, fixtureBroker(f.db.runtimeAdmin, f.journal, true));
+  const commands = new Commands(f.principals.transactions, f.policy, emptyGoalIntake, authority, fixtureBroker(f.db.runtimeAdmin, f.journal, true));
   const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
     workflow: { signalWithStart: (name: string) => { f.signals.push(name); return Promise.resolve(); } } } as unknown as Client;
   const ingress = new GoalIngress(f.principals.transactions, commands, client, fixtureDeployment.environmentId, f.policy);

@@ -84,13 +84,13 @@ type InternalCommand = Command | (Pick<Command, keyof typeof commandFields> & { 
 // The composition root supplies these from the current configuration, grant and budget authorities.
 export type ResolvePlanDigests = (context: TenantContext, path: PlanPath) => Promise<PlanDigests & { review?: PlanReviewAuthority }>;
 export type PlanState = Omit<PlanAuthority, keyof PlanDigests>;
+export type GoalArtifactIntake = {
+  pool: ConnectionPool;
+  encryption: Pick<ArtifactEncryption, 'seal'>;
+  resolve(context: TenantContext, goal: Goal): Promise<readonly (Omit<GoalArtifact, 'path'> | ExistingGoalArtifact)[]>;
+};
+type StageIntake = (sql: Sql, replay: boolean) => Promise<void>;
 export type CommandAuthority = {
-  // A trusted intake adapter owns initial artifact bytes and origin metadata. Command input carries neither.
-  goalArtifacts?: {
-    pool: ConnectionPool;
-    encryption: Pick<ArtifactEncryption, 'seal'>;
-    resolve(context: TenantContext, goal: Goal): Promise<readonly (Omit<GoalArtifact, 'path'> | ExistingGoalArtifact)[]>;
-  };
   resolvePlanDigests: ResolvePlanDigests;
   resolveDecision(context: TenantContext, callbackId: string, live: PlanAuthority): Promise<DecisionAuthority>;
   authorizeReviewDecision?(context: TenantContext, callback: Callback, live: PlanAuthority):
@@ -148,6 +148,7 @@ const HeadSchema = z.object({
   workflow_key: digest.nullish(), workflow_lineage: z.uuid().nullish(), workflow_phase: z.string().nullish(),
   workflow_sequence: z.coerce.number().pipe(revision).default(0), workflow_token: digest.nullish(),
   workflow_fenced: z.boolean().default(false),
+  intake_digest: digest.nullish(),
   workflow_block: WorkflowBlockSchema.nullish(),
   recovery_generation: z.coerce.number().pipe(revision).default(0),
   recovery_readback: z.uuid().nullish(),
@@ -359,8 +360,13 @@ async function runConfirmation(sql: Sql, approval: Approval) {
 }
 
 export class Commands {
-  constructor(private readonly broker: ConnectionBroker, private readonly policy: IngressPolicy, private readonly authority?: CommandAuthority,
-    private readonly verifiedAnswerBroker?: ConnectionBroker) {}
+  constructor(private readonly broker: ConnectionBroker, private readonly policy: IngressPolicy,
+    private readonly intake: GoalArtifactIntake, private readonly authority?: CommandAuthority,
+    private readonly verifiedAnswerBroker?: ConnectionBroker) {
+    if (typeof intake?.resolve !== 'function' || typeof intake.pool?.connect !== 'function' || typeof intake.encryption?.seal !== 'function') {
+      throw new Error('goal_artifact_intake_required');
+    }
+  }
 
   #commandBroker(context: TenantContext, command: Command) {
     return command.kind === 'answer_plan_question' && context.channel === 'worker' && this.verifiedAnswerBroker
@@ -590,35 +596,55 @@ export class Commands {
   }
 
   async execute(context: TenantContext, input: unknown, environmentId?: string): Promise<Event> {
-    const command = CommandSchema.parse(input);
-    const event = await this.#runCommand(context, command, undefined, environmentId);
-    const intake = this.authority?.goalArtifacts;
-    if (intake && command.kind === 'create_goal') {
-      // The Goal must be committed before the provisioner can bind its FK. Replays resume incomplete intake.
-      for (const artifact of await intake.resolve(context, command.goal)) {
-        if ('bytes' in artifact) {
-          await provisionGoalArtifact(intake.pool, intake.encryption, { ...artifact, path: command.path });
-        } else {
-          if (sameScope(artifact.evidence.scope, command.path.scope)) return deny('evidence_denied');
-          await this.broker.run(context, { purpose: artifact.purpose, action: 'read' },
-            sql => bindExistingGoalArtifact(intake.pool, sql, command.path, artifact.evidence, artifact.origin));
-        }
-      }
-    }
-    return event;
+    return this.#submit(context, CommandSchema.parse(input), undefined, environmentId);
   }
 
   async ordered(context: TenantContext, input: unknown, claim: unknown): Promise<Event> {
-    const command = CommandSchema.parse(input);
-    const proof = OrderedProofSchema.parse(claim);
-    return this.#runCommand(context, command, proof);
+    return this.#submit(context, CommandSchema.parse(input), OrderedProofSchema.parse(claim));
   }
 
-  #runCommand(context: TenantContext, command: Command, proof?: OrderedProof, environmentId?: string) {
+  async #submit(context: TenantContext, command: Command, proof?: OrderedProof, environmentId?: string): Promise<Event> {
+    if (command.kind !== 'create_goal') return this.#runCommand(context, command, proof, environmentId);
+    const keys = [...goalKey(command.path)];
+    const intake = this.intake;
+    let artifacts: Awaited<ReturnType<GoalArtifactIntake['resolve']>> = [];
+    const event = await this.#runCommand(context, command, proof, environmentId, async (sql, replay) => {
+      const pending = replay ? (await lockGoal(sql, command.path, 'metadata')).intake_digest : null;
+      if (replay && !pending) return;
+      artifacts = await transactionIO(() => intake.resolve(context, command.goal));
+      // The reference authenticates bytes at seal time. Pin every binding and its lineage across retries.
+      const manifest = canonicalDigest(artifacts.map(artifact => canonicalDigest('bytes' in artifact
+        ? { evidence: artifact.evidence, origin: artifact.origin, keyId: artifact.keyId,
+          documents: artifact.documents.map(document => canonicalDigest(document)).sort() }
+        : artifact)).sort());
+      if (replay && pending !== manifest) return deny('incomplete_goal_intake');
+      if (!replay && artifacts.length) {
+        const updated = await sql.query('UPDATE v2.goal_heads SET intake_digest=$3 WHERE scope_id=$1 AND goal_id=$2', [...keys, manifest]);
+        if (updated.rowCount !== 1) return deny('incomplete_goal_intake');
+      }
+    });
+    if (!artifacts.length) return event;
+    for (const artifact of artifacts) {
+      if ('bytes' in artifact) {
+        await provisionGoalArtifact(intake.pool, intake.encryption, { ...artifact, path: command.path });
+      } else {
+        if (sameScope(artifact.evidence.scope, command.path.scope)) return deny('evidence_denied');
+        await this.broker.run(context, { purpose: artifact.purpose, action: 'read' },
+          sql => bindExistingGoalArtifact(intake.pool, sql, command.path, artifact.evidence, artifact.origin));
+      }
+    }
+    await this.broker.run(context, { purpose: operationRegistry.get('goal.create')!.purposes[0]!, action: 'read' }, async sql => {
+      const updated = await sql.query('UPDATE v2.goal_heads SET intake_digest=NULL WHERE scope_id=$1 AND goal_id=$2', keys);
+      if (updated.rowCount !== 1) return deny('incomplete_goal_intake');
+    });
+    return event;
+  }
+
+  #runCommand(context: TenantContext, command: Command, proof?: OrderedProof, environmentId?: string, stageIntake?: StageIntake) {
     const operation = commandOperation(command);
     const purpose = operationRegistry.get(operation ?? '')?.purposes[0] ?? 'access-control';
     return this.#commandBroker(context, command).run(context, { purpose, action: 'read', ...(proof && { order: proof }) },
-      sql => this.#execute(sql, context, command, proof, false, purpose, environmentId));
+      sql => this.#execute(sql, context, command, proof, false, purpose, environmentId, stageIntake));
   }
 
   async #authorizeCommand(sql: Sql, context: TenantContext, command: Command, purpose: string,
@@ -789,7 +815,7 @@ export class Commands {
   }
 
   async #execute(sql: Sql, context: TenantContext, command: InternalCommand, proof?: OrderedProof, finishingReasoning = false,
-    purpose = 'command', environmentId?: string): Promise<Event> {
+    purpose = 'command', environmentId?: string, stageIntake?: StageIntake): Promise<Event> {
     const keys = [...goalKey(command.path)];
     const sameTenant = sameScope(context.principal.scope, command.path.scope);
     const requestHash = canonicalDigest(command);
@@ -816,6 +842,7 @@ export class Commands {
     }
     if (saved) {
       if (!replay) return deny('command_id_conflict');
+      await stageIntake?.(sql, true);
       return replay;
     }
     if (command.kind === 'create_goal') {
@@ -824,6 +851,7 @@ export class Commands {
       head = await lockGoal(sql, command.path);
     }
     if (!head) return deny('goal_unavailable');
+    if (head.intake_digest) return deny('incomplete_goal_intake');
     if (context.channel === 'gogo_telegram' && command.kind === 'goal_control' && command.control.kind === 'answer') return deny('owner_review_required');
     const resuming = command.kind === 'goal_control' && command.control.kind === 'resume_blocked';
     if (head.workflow_fenced && !resuming && command.kind !== 'workflow_block') return deny('workflow_recovery_required');
@@ -864,6 +892,7 @@ export class Commands {
       command.kind === 'workflow_block' ? null : resuming || (head.recovery_readback && (mutation.control?.kind === 'resume' || mutation.control?.kind === 'finish_cancel')) ? event.sequence : head.workflow_resume_sequence ?? null,
     ]);
     if (updated.rowCount !== 1) return deny('revision_conflict');
+    await stageIntake?.(sql, false);
     return event;
   }
 

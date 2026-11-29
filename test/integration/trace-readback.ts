@@ -1,3 +1,4 @@
+import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
 import { sha256 } from '../../src/contracts/digests.ts';
@@ -132,7 +133,7 @@ export async function traceReadbackCases(t: TestContext, admin: ConnectionPool, 
     resolveReplan: () => assert.fail('trace fixture requested replan'),
     reviewExecution: () => Promise.resolve('eligible'),
   };
-  const commands = new Commands(principals.transactions, policy, authority);
+  const commands = new Commands(principals.transactions, policy, emptyGoalIntake, authority);
   function fields(label: string, expectedRevision: number, correlationId: string, path = target) {
     return { path, commandId: label, eventId: label + '-event', expectedRevision, correlationId };
   }

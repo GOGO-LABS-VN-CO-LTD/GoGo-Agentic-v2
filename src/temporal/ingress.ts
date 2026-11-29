@@ -148,7 +148,7 @@ export class GoalIngress {
   async flush(context: TenantContext, scope: Product): Promise<number> {
     const paths = await this.broker.run(context, access, async sql => {
       const rows = (await sql.query(`SELECT h.goal_id FROM v2.goal_heads h JOIN v2.goals g USING (scope_id,goal_id)
-        WHERE h.scope_id=$1 AND g.body->>'environmentId'=$2 AND h.workflow_wake_sequence < h.sequence
+        WHERE h.scope_id=$1 AND g.body->>'environmentId'=$2 AND h.intake_digest IS NULL AND h.workflow_wake_sequence < h.sequence
         ORDER BY h.workflow_wake_sequence, h.goal_id LIMIT 32`, [scopeKey(scope), this.environmentId])).rows;
       return rows.map(row => ({ scope, goalId: id.parse(row.goal_id) }));
     });
@@ -160,7 +160,9 @@ export class GoalIngress {
   }
 
   async wake(context: TenantContext, path: GoalPath): Promise<'sent' | 'pending' | 'closed'> {
-    const { goal, sequence, notified } = await bindGoal(this.broker, context, path, this.environmentId);
+    const bound = await bindGoal(this.broker, context, path, this.environmentId);
+    if (!bound) return 'pending';
+    const { goal, sequence, notified } = bound;
     if (notified >= sequence) return 'sent';
     const queue = workflowQueues(this.environmentId, path.scope);
     const start = ensureEnvelope({ goal, reasoningQueue: queue.reasoning });

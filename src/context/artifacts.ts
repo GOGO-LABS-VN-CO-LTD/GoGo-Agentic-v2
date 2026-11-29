@@ -124,11 +124,17 @@ export async function provisionGoalArtifact(pool: ConnectionPool, encryption: Pi
   }));
 }
 
+function acceptsArtifactScope(path: GoalPath, item: ScopedEvidence) {
+  return sameScope(path.scope, item.scope) || (item.scope.kind === 'organization' && !('workspaceId' in item.scope)
+    && item.scope.organizationId === path.scope.organizationId);
+}
+
 export async function registerGoalArtifact(sql: Sql, target: GoalPath, evidence: ScopedEvidence, trustedOrigin: Origin,
   verifiedLineage?: unknown) {
   const path = GoalPathSchema.parse(target);
   const item = ScopedEvidence.parse(evidence);
   const origin = Origin.parse(trustedOrigin);
+  if (!acceptsArtifactScope(path, item)) throw new EvidenceFailure('evidence_denied');
   const key = bindingKey(path, item);
   const row = (await sql.query(`SELECT ${lineageProjection} AS lineage
     FROM v2.artifacts a JOIN v2.artifact_documents l USING (scope_id,brain_id,evidence_id,revision)
@@ -238,8 +244,7 @@ export function goalArtifactCollector(broker: CollectorArgs[0], decrypt: Artifac
   }
   const reader = new ArtifactEvidenceReader(decrypt);
   const resolve: ResolveEvidence = async (context, path, item, signal, sql) => {
-    if (!sameScope(path.scope, item.scope) && (item.scope.kind !== 'organization' || 'workspaceId' in item.scope
-      || item.scope.organizationId !== path.scope.organizationId)) return undefined;
+    if (!acceptsArtifactScope(path, item)) return undefined;
     signal.throwIfAborted();
     const row = (await sql.query(`SELECT b.origin FROM v2.goal_evidence_bindings b
       WHERE (b.scope_id,b.goal_id,b.artifact_scope_id,b.brain_id,b.evidence_id,b.revision,b.digest)=($1,$2,$3,$4,$5,$6,$7)

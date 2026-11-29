@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "environmentId": "dev-fixture",
+  "rolePolicyId": "role-policy-1",
+  "rolePolicyDigest": "4fffd29b0d4cb3137e0d93ababf72d5233b4dcc18a207c4bcb1744a26a7123c5",
+  "brainId": "copied-brain",
+  "documentId": "copied-document",
+  "memoryId": "copied-memory",
+  "documents": {
+    "gogo": {
+      "scopeKey": "organization|gogo-labs|engineering|gogo",
+      "sourceId": "gogo-decision-v2",
+      "file": "gogo-decision-v2.txt",
+      "revision": 2,
+      "sha256": "1135080e4f698450ccd3f8de631bcefa5c92662055e172fd7850d2a2a4576f91"
+    },
+    "b": {
+      "scopeKey": "organization|gogo-labs|workspace-b|product-b",
+      "sourceId": "product-b",
+      "file": "product-b.txt",
+      "revision": 1,
+      "sha256": "5e009f48fe53721175be7cdbfe54a793916fddd46331fce52e6fdc9c63a4def6"
+    },
+    "company": {
+      "scopeKey": "organization|gogo-labs||",
+      "sourceId": "company",
+      "file": "company.txt",
+      "revision": 1,
+      "sha256": "0b7ced2e1a6c6760689bba4c8159f40d6f968a32a7af0cbce2c14c8a9141eb98"
+    },
+    "personal": {
+      "scopeKey": "personal_domain|owner-private||",
+      "sourceId": "personal",
+      "file": "personal.txt",
+      "revision": 1,
+      "sha256": "f280638f5d83e59e8a5552a79a18e6c636ea0b6796898b7ad4476dd3e6feda61"
+    }
+  },
+  "control": {
+    "goalId": "goal-1",
+    "goalDigest": "24a37884f82aa09b11d71bcd89ee4b3b3296d74d6a3eb4fbd021a8f0d45c385b",
+    "planId": "plan-1",
+    "planDigest": "60a8de4dfb352476cce6ee7cd0d6ddcf8339b8cc447e8e16f14f23bd9430730b",
+    "approvalId": "approval-owner",
+    "usageRecordId": "planning-reservation",
+    "usageDigest": "2e8dc6332655885b110cddaac9e1293478581143e1259ced63837f8681e0257e",
+    "outboxSequence": [1, 2, 3]
+  },
+  "legacyApproval": {
+    "vector": "W3",
+    "source": "test/contracts/legacy-vectors.ts",
+    "sourceSha256": "cbac3d40d01a102f7881bd18f6baa28340d507ddf4dc2d3bbda3caede95fdd81",
+    "planBytesSha256": "53973f434fb6dca7fe689768a53958be825f5bffd05bb5bfe3ef7f4d86461590",
+    "manifestBytesSha256": "eefeb6f04ed2bc47e465c8707ca37583ab9a5019b6344f51e7bb04e9e3af5af9",
+    "approvalDigest": "df0ef7bbd3d400a99e82206a9bfe7bef803406d72444b4694dff89c9775e783f",
+    "actorId": "12345678",
+    "mappedDisposition": "eligible",
+    "mismatchedDisposition": "history_only"
+  }
+}

@@ -99,7 +99,7 @@ export async function planSourceCases(t: TestContext, admin: ConnectionPool, app
     const head = await readHead();
     assert.equal(head.plan_id, parentPath.planId);
     assert.equal(head.admission_open, false);
-    const prepare = (draft = successorDraft(input.ref), refs: ScopedEvidence[] = [input]) =>
+    const prepare = (draft: unknown = successorDraft(input.ref), refs: ScopedEvidence[] = [input]) =>
       commands.prepareReplan(ownerContext, command, { draft, refs });
     const prepared = await prepare();
     assert.deepEqual(prepared.path, { ...target, planId: decision.replacementPlanId });
@@ -140,6 +140,7 @@ export async function planSourceCases(t: TestContext, admin: ConnectionPool, app
     unknown.claims.push(materialUnknown);
     const wrongDigest = { ...input, ref: { ...input.ref, digest: sha256(otherBytes) } };
     for (const [draft, refs, error] of [
+      [{ ...successorDraft(input.ref), tasks: null }, [input], /invalid_planner_output/],
       [cycle, [input], /wrong_task_parent_or_invalid_dag/],
       [missingCheck, [input], /unmeasurable_plan_dod/],
       [unknown, [input], /unresolved_material_plan_input/],

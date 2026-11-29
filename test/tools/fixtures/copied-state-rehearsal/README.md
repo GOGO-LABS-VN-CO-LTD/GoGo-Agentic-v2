@@ -5,7 +5,7 @@ The source is `GoGo-Agentic@0072f727f6265d308c0bf15241d637fa787469d3`, specifica
 - `v1-snapshot.json` SHA-256 `9754e6812be6d73e2f9304ce7f9a9dd9a073b681c15c40a083791d47e40ba3de`
 - `manifest.json` SHA-256 `cee30ce51dbdd46aed6183b73a1ec22c36c6ef56cedd90de1b67ac5d1ee1aea0`
 
-The source mapping binds the recorded actor, revision, repository risk and runtime policy to the fixture tenant and scope. Base64 preserves the exact SQLite plan and manifest text bytes. `copied.json` is a separately authored destination fixture in reverse order. Its current actor, tenant, scope, revision, risk and policy are supplied as destination fields. Only the legacy approval digest is transported as a historical reference. The PostgreSQL suite loads this destination fixture into intake rows and reads admission from `v2.goal_heads` through the app role.
+The source mapping binds the recorded actor, revision, repository risk and runtime policy to the fixture tenant and scope. Base64 preserves the exact SQLite plan and manifest text bytes. `copied.json` is a separately authored destination fixture in reverse order. Its current actor, tenant, scope, revision, risk and policy are supplied as destination fields. Only the legacy approval digest is transported as a historical reference. The PostgreSQL suite inventories `v2.goals` through the app role and uses intake rows to retain duplicate occurrences. It reads revision, risk and policy from the plan selected by `v2.goal_heads` and reads copied approval metadata from a fixture table keyed by that plan. Admission comes from the same Goal head.
 
 ## Reproduce offline
 

@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import type { Client } from '@temporalio/client';
-import { ArtifactEvidenceReader, registerGoalArtifact } from '../../src/context/artifacts.ts';
+import { ArtifactEvidenceReader, bindExistingGoalArtifact, goalArtifactCollector, registerGoalArtifact } from '../../src/context/artifacts.ts';
 import { ContextCollector, registeredEvidence } from '../../src/context/collection.ts';
 import type { DenialReceipt, EvidenceBinding } from '../../src/context/collection.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
@@ -453,6 +453,7 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   denials: rule(none), deployment: rule(none), document_acl: rule(none), documents: acl,
   effect_receipts: rule(workers, insert(['dispatch'])), execution_bindings: rule(workers), executions: rule(goalReaders, command),
   findings: rule(goalReaders, command), g3_reservations: rule(workers),
+  // The command-purpose matrix covers local rows. The Company cell uses a separate live-purpose grant below.
   goal_evidence_bindings: rule(rows(goalReaders.privileges, { acl: true })),
   goal_evidence_origins: rule(rows(['command', 'goal_read']), command),
   goal_heads: rule(goalReaders, command, update(['command', 'dispatch'])), goals: rule(goalReaders, command),
@@ -943,6 +944,44 @@ async function cacheRevocationCase(f: Fixture, signal: AbortSignal) {
   assert.deepEqual(revoked.rows.map(row => ({ operation: row.operation, outcome: row.outcome, scope_id: row.scope_id,
     principal_id: row.principal_id })), [{ operation: 'evidence.read', outcome: 'deny', scope_id: scopeKey(gogo),
     principal_id: principalId('gogoEmployee') }]);
+}
+
+async function companyGoalBindingCase(f: Fixture, signal: AbortSignal) {
+  const context = f.contexts.gogoEmployee;
+  const path = f.paths.gogo;
+  const item = { scope: organization, brain: brainId, ref: artifact };
+  const origin = { kind: 'source', locator: 's5-company', sourceRevision: 'rev-1' } as const;
+  const resource = { scope: organization, kind: 'document', resourceId: documentId } as const;
+  const grant = directGrant('s5-company-goal-document', f.contexts.companyOwner, context, {
+    version: 1, capabilityId: 's5-company-goal-document', action: 'read', purpose: 'reason', exportAllowed: false, resource,
+  });
+  const request = { purpose: 'reason', action: 'read' } as const;
+  const bind = () => f.broker.run(context, request, sql => bindExistingGoalArtifact(f.db.admin, sql, path, item, origin, signal));
+  let decrypts = 0;
+  const collector = goalArtifactCollector(f.broker, (...args) => {
+    decrypts++;
+    return encryption.open(...args);
+  }, { policy: { ...f.policy, grant: (_context, request) => Promise.resolve(
+    canonicalDigest(request.resource) === canonicalDigest(resource) ? refOf(grant) : undefined) }, receipt: () => {},
+    purposes: { read: 'reason', export: 'verify' } });
+  const read = () => collector.use(context, path, [item], 'citation', signal, entries => entries.map(entry => entry.bytes));
+  const visible = (purpose: string, reader = context) => f.broker.run(reader, { ...request, purpose }, async sql =>
+    (await sql.query('SELECT 1 FROM v2.goal_evidence_bindings WHERE (scope_id,goal_id,artifact_scope_id)=($1,$2,$3)',
+      [scopeKey(path.scope), path.goalId, scopeKey(organization)])).rowCount);
+  await assert.rejects(bind(), { code: '42501' });
+  await assert.rejects(read(), /evidence_denied/);
+  assert.equal(decrypts, 0);
+  await provision(f.db.admin, sql => storeGrant(sql, grant, f.contexts.companyOwner));
+  await bind();
+  assert.equal(await visible('reason'), 1);
+  assert.equal(await visible('verify'), 0);
+  assert.equal(await visible('reason', f.contexts.bOwner), 0);
+  assert.deepEqual(await read(), [bytes]);
+  assert.equal(decrypts, 1);
+  await f.recovery.apply({ kind: 'revoke_grant', scope: organization, targetId: grant.grantId, commandId: 's5-revoke-company-goal' });
+  assert.equal(await visible('reason'), 0);
+  await assert.rejects(read(), /evidence_denied/);
+  assert.equal(decrypts, 1);
 }
 
 // I-ESC-1: signing, consuming and role narrowing, each proved as an empty write-set across every v2 table.
@@ -2199,6 +2238,8 @@ export async function s5PolicyCases(t: TestContext, db: S5Database) {
     });
     await t.test('four Brain domains isolate documents and revoke Company sharing under v2_app',
       child => brainRlsCase(child, db, f.journal, f.admin));
+    await t.test('I-MTX-1 Company Goal binding requires the current purpose grant through the real collector',
+      child => companyGoalBindingCase(f, child.signal));
   } finally {
     t.diagnostic('S5 cleanup=start');
     await f.cleanup();

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Client } from '@temporalio/client';
 import { ZodError } from 'zod';
-import { ContextCollector, EvidenceFailure, registeredEvidence } from '../../src/context/collection.ts';
+import { ArtifactEvidenceReader, goalArtifactCollector } from '../../src/context/artifacts.ts';
+import { ContextCollector, EvidenceFailure, provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
 import { canonicalDigest, sha256, planBytes, planDigest } from '../../src/contracts/digests.ts';
 import type { Event } from '../../src/contracts/domain.ts';
 import type { Grant, GrantRef, Resource } from '../../src/contracts/expansion.ts';
@@ -17,7 +18,7 @@ import { scopeKey } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { OwnerReview, gogoGoal, telegramReview } from '../../src/planning/review-ingress.ts';
 import { GoalIngress, scopedGoalCli } from '../../src/temporal/ingress.ts';
-import { callback, evidence, gogo, owner, planAuthority, productB, session } from '../contracts/fixtures.ts';
+import { callback, evidence, gogo, organization, owner, planAuthority, productB, session } from '../contracts/fixtures.ts';
 import { fixtureDeployment, fixturePolicyDigest } from '../integration/pg-fixture.ts';
 import { parkedIncident, parkedSnapshot } from '../fixtures/parked-snapshot.ts';
 import { address, RecordingTelegram, replaySession } from '../fixtures/telegram-review.ts';
@@ -395,6 +396,113 @@ void test('BrainQueries.documents preserves authorized shared reads', async t =>
   assert.equal(grant.mock.callCount(), 1);
   assert.deepEqual(grant.mock.calls[0]?.arguments[1].resource, { scope: productB, kind: 'brain', resourceId: brainId });
   assert.deepEqual(queries, [[scopeKey(productB), brainId]]);
+});
+
+void test('BrainQueries.export rejects malformed input before resolving the grant', async t => {
+  for (const [label, purpose, scope, brain, document] of [
+    ['scope', 'verify', { ...gogo, productId: '' }, 'brain', undefined],
+    ['purpose', 'invalid purpose', gogo, 'brain', undefined],
+    ['brain selector', 'verify', gogo, '', 'document'],
+    ['document selector', 'verify', gogo, 'brain', ''],
+  ] as const) {
+    await t.test(label, async t => {
+      const f = await harness(cli, { grant: true, exportAllowed: true, query: statement => {
+        if (statement.includes('FROM v2.documents')) assert.fail('queried document SQL');
+        return undefined;
+      } });
+      const grant = t.mock.method(f.policy, 'grant');
+      await assert.rejects(new BrainQueries(f.policy).export(f.context, purpose, scope, brain,
+        () => assert.fail('checked consent'), () => assert.fail('emitted'), document), PolicyDenied);
+      assert.equal(grant.mock.callCount(), 0);
+      assert.deepEqual(f.decisions, [{ outcome: 'deny', operation: 'evidence.export', value: 'invalid_policy_request' }]);
+    });
+  }
+});
+
+void test('Goal artifact collector consumes Company evidence with a matching Brain grant', async () => {
+  const scope = { version: 1, kind: 'organization', organizationId: gogo.organizationId } as const;
+  const bytes = Buffer.from('Company evidence');
+  const contentDigest = sha256(bytes);
+  const item = { scope, brain: 'company-brain', ref: { ...evidence, digest: contentDigest } };
+  const origin = { kind: 'source', locator: 'company-fixture', sourceRevision: 'company-revision' };
+  const source = { version: 1, scope, brainId: item.brain, sourceId: 'company-source', sourceRevision: origin.sourceRevision,
+    digest: contentDigest, aclRevision: 1, collectorPrincipalId: 'company-owner', observedAt: '2026-01-01T00:00:00Z' };
+  const f = await harness(cli, { grant: true, query: statement => {
+    if (statement.includes('SELECT b.origin')) return [{ origin }];
+    if (statement.includes('v2.evidence_grant')) return [{ allowed: true }];
+    if (statement.includes('SELECT d.body')) return [{ body: { version: 1, scope, brainId: item.brain,
+      documentId: 'company-doc', digest: contentDigest, classification: 'private', source, freshUntil: '2999-01-01T00:00:00Z' },
+    document_revision: '1', acl_revision: '1', expires_at: new Date('2999-01-01T00:00:00Z'), source_digest: contentDigest }];
+    if (statement.includes('SELECT key_id, ciphertext')) return [{ key_id: 'key', ciphertext: bytes }];
+    return undefined;
+  } });
+  const collector = goalArtifactCollector(f.principals.transactions, () => Promise.resolve(bytes), {
+    purposes: { read: 'reason', export: 'verify' }, receipt: () => {}, policy: f.policy,
+  });
+  const collected = await collector.use(f.context, path, [item], 'assembly', new AbortController().signal, result => result);
+  assert.deepEqual(collected.map(value => value.bytes), [bytes]);
+});
+
+void test('approved Goal recovery binds only an artifact matching the verified provenance', async () => {
+  const bytes = Buffer.from('Previously approved evidence');
+  const ref = { ...evidence, digest: sha256(bytes) };
+  const item = { scope: gogo, brain: 'old-brain', ref };
+  const origin = { kind: 'source', locator: 'old-source', sourceRevision: 'old-rev' } as const;
+  const future = '2999-01-01T00:00:00Z';
+  const document = { version: 1, scope: gogo, brainId: item.brain, documentId: 'old-doc', digest: ref.digest,
+    classification: 'private', freshUntil: future,
+    source: { version: 1, scope: gogo, brainId: item.brain, sourceId: 'old-source', sourceRevision: origin.sourceRevision,
+      digest: ref.digest, aclRevision: 1, collectorPrincipalId: 'owner', observedAt: '2026-01-01T00:00:00Z' } };
+  const documentRow = { body: document, document_revision: '1', acl_revision: '1', source_digest: ref.digest, expires_at: new Date(future) };
+  const decrypt = () => Promise.resolve(bytes);
+  const signal = new AbortController().signal;
+  const observed = await new ArtifactEvidenceReader(decrypt).observe({ context: cli, signal,
+    binding: { path, evidence: item, origin, adapterId: 'goal-artifact', read: null, export: null },
+    sql: { query: () => Promise.resolve({ rows: [documentRow], rowCount: 1 }) },
+  });
+  const manifest = provenanceManifest([{ ref, bytes, provenance: { ...observed, ownershipRoot: organization, brain: item.brain, ref } }]);
+  const plan = planAuthority().plan;
+  plan.evidence = [ref];
+  plan.tasks = plan.tasks.map(task => ({ ...task, evidence: [ref] }));
+  const lineage = [{ document_id: document.documentId }];
+  let saved = false;
+  let minted = false;
+  let matches = false;
+  const pool: ConnectionPool = { end: () => Promise.resolve(), connect: () => Promise.resolve({ release() {},
+    query(statement) {
+      if (statement.includes('INSERT INTO v2.artifacts')) minted = true;
+      if (statement.includes('INSERT INTO v2.goal_evidence_bindings')) {
+        saved = true;
+        return Promise.resolve({ rows: [], rowCount: 1 });
+      }
+      return Promise.resolve({ rows: statement.includes('AS lineage') ? [{ lineage }] : [], rowCount: 0 });
+    },
+  }) };
+  const f = await harness(cli, { grant: true, query(statement) {
+    if (statement.includes('SELECT b.origin')) return saved ? [{ origin }] : [];
+    if (statement.includes('SELECT d.body')) return [documentRow];
+    if (statement.includes('SELECT key_id, ciphertext')) return [{ key_id: 'key', ciphertext: bytes }];
+    if (statement.includes('AS lineage')) return [{ lineage }];
+    if (statement.includes('SELECT p.body AS plan')) {
+      plan.planning.provenance = matches ? manifest : [{ ...manifest[0]!, provenanceDigest: sha256('different provenance') }];
+      const digest = planDigest(plan);
+      return [{ plan, digest, approval: { version: 1, canonicalizationVersion: 1, path: plan.path, taskId: null, owner,
+        approvalId: 'old-approval', authorization: { grantId: 'old-grant', revision: 1, revokeEpoch: 1 }, decision: 'approve',
+        planDigest: digest, effectiveConfigDigest: plan.effectiveConfigDigest, grantSnapshotDigest: plan.grantSnapshotDigest,
+        planRevision: plan.revision, scopeEpoch: plan.scopeEpoch, decidedAt: '2026-06-01T00:00:00Z', commandId: 'old-approve' } }];
+    }
+    return undefined;
+  } });
+  const access = { purposes: { read: 'reason', export: 'verify' }, receipt: () => {}, policy: f.policy,
+    recovery: { pool, origin: () => Promise.resolve(origin) } };
+  const collector = goalArtifactCollector(f.principals.transactions, decrypt, access);
+  const read = () => collector.use(f.context, path, [item], 'citation', signal, provenanceManifest);
+  await assert.rejects(read(), /missing_evidence/);
+  assert.equal(saved, false);
+  matches = true;
+  assert.deepEqual(await read(), manifest);
+  assert.equal(saved, true);
+  assert.equal(minted, false);
 });
 
 const replayTime = '2026-11-21T00:00:00Z';

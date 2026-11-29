@@ -5,7 +5,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { MockActivityEnvironment } from '@temporalio/testing';
 import { ArtifactEvidenceReader, goalArtifactCollector, provisionGoalArtifact, registerGoalArtifact } from '../../src/context/artifacts.ts';
 import type { GoalArtifactAccess } from '../../src/context/artifacts.ts';
-import { registeredEvidence } from '../../src/context/collection.ts';
+import { provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
 import type { Origin, ScopedEvidence } from '../../src/context/collection.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { PlanVersion } from '../../src/contracts/domain.ts';
@@ -91,9 +91,10 @@ export async function seedReasoningScope(admin: ConnectionPool, scope: Product, 
 type FixtureScope = Awaited<ReturnType<typeof seedReasoningScope>>;
 
 export async function reasoningFixture(admin: ConnectionPool, broker: ConnectionBroker, bindings: FixtureScope, goalId: string,
-  { approved = false, wrongTool = false, critique = false, investigator = false, envelopeRevision = 2, startSequence, orderState,
+  { approved = false, wrongTool = false, critique = false, investigator = false, envelopeRevision = 2, startSequence, orderState, legacyManifest,
     window = `${goalId}-window`, reconcileAdmission, production }: {
     approved?: boolean; wrongTool?: boolean; critique?: boolean; investigator?: boolean; envelopeRevision?: number;
+    legacyManifest?: 'verified' | 'mismatch';
     startSequence?: number; orderState?: Snapshot; window?: string;
     reconcileAdmission?: CommandAuthority['reconcileAdmission'];
     production?: { artifactAccess: GoalArtifactAccess; text?: string; evidence?: ScopedEvidence[] };
@@ -127,6 +128,10 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
   }, goalId + '-approve', scope), kind: 'direct' as const, expiresAt: future };
   const grants = { ...grantAuthority([approvalGrant, modelGrant]), denyWatermark: 0, replayedDenyWatermark: 0 };
   const input = { scope, brain: brainId, ref };
+  const origin: Origin = { kind: 'file', repositoryId: repo,
+    installationId: 'fixture-app', sourceRevision: commit, locator: 'proof.txt' };
+  const artifact = { evidence: input, origin, keyId: brain.keyId, bytes: content, documents: [{ document: doc, revision: 1 }] };
+  const decrypt = encryption.open.bind(encryption);
   const baseArgs = LaunchArguments.parse({ role, snapshot: {
     repositoryId: repo, commit, files: [{ path: 'proof.txt', digest: ref.digest }],
   }, input, evidence: production?.evidence ?? [], grantEpoch: epoch, previous: null });
@@ -145,6 +150,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     return Promise.resolve({ ...digests, ...(review && { review }) });
   };
   const commands = new Commands(broker, {
+    ...(production && { goalArtifacts: { pool: admin, encryption, resolve: () => Promise.resolve([artifact]) } }),
     resolveDecision: (_context, _id, live) => Promise.resolve({
       ...decisionAuthority(live, callbackAt(live.revision)), grants, approvalId: goalId + '-decision',
       authorization: { capability: approvalGrant.capability, grant: { grantId: approvalGrant.grantId,
@@ -157,12 +163,10 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     reconcileLifecycle: (_context, _path, control) => Promise.resolve(control.evidence.evidenceId === evidence.evidenceId),
     ...(reconcileAdmission ? { reconcileAdmission } : {}),
   });
-  const origin: Origin = { kind: 'file', repositoryId: repo,
-    installationId: 'fixture-app', sourceRevision: commit, locator: 'proof.txt' };
-  const collector = production ? goalArtifactCollector(broker, encryption.open.bind(encryption), production.artifactAccess)
+  const collector = production ? goalArtifactCollector(broker, decrypt, production.artifactAccess)
     : new ContextCollector(broker, { read: 'knowledge', export: 'knowledge' }, registeredEvidence([{
       binding: { path, evidence: input, origin, adapterId: 'pg-artifact', read: null, export: null },
-      reader: new ArtifactEvidenceReader(encryption.open.bind(encryption)),
+      reader: new ArtifactEvidenceReader(decrypt),
     }]), () => {});
   const store = new ReasoningStore(broker, workerContext, collector, encryption, brain.keyId);
   const order = new GoalOrder(broker, workerContext, scope, commands);
@@ -256,19 +260,21 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
   }
 
   const provisionArtifact = (overrides: Partial<Parameters<typeof provisionGoalArtifact>[2]> = {}) =>
-    provisionGoalArtifact(admin, encryption, {
-      path, evidence: input, origin, keyId: brain.keyId, bytes: content, documents: [{ document: doc, revision: 1 }], ...overrides,
-    });
+    provisionGoalArtifact(admin, encryption, { ...artifact, path, ...overrides });
 
   async function begin() {
     await commands.execute(ownerContext, create);
     await project();
-    if (production) await provisionArtifact();
     if (approved) {
+      if (legacyManifest) {
+        const [entry] = await collector.use(ownerContext, path, [input], 'citation', new AbortController().signal, provenanceManifest);
+        assert.ok(entry);
+        envelope.planning.provenance = [legacyManifest === 'verified' ? entry : { ...entry, provenanceDigest: sha256('wrong origin') }];
+      }
       await seedPlanCritique(admin, ownerContext, envelope);
       await commands.execute(ownerContext, publish);
       await project();
-      await commands.execute(ownerContext, approve);
+      await commands.execute(ownerContext, { ...approve, callback: callbackAt(2) });
       await project();
       assert.equal(await order.admit(anchor()), 'ok');
       await project();
@@ -328,7 +334,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
   });
   return { path, scope, keys, ownerContext, workerContext, plan: envelope, sequence, window, input, collector, commands, store, order, snapshot,
     resolvePlanDigests, retireClaim, effectPolicy, prePlan: !approved,
-    create, publish, approve, start, anchor, begin, bindTurn, project, resolve, runtime, productionRuntime, registerArtifact, provisionArtifact, origin,
+    create, publish, approve, start, anchor, begin, bindTurn, project, resolve, runtime, productionRuntime, registerArtifact, provisionArtifact, origin, decrypt,
     run, execute, appendPlanningUsage, dbState };
 }
 

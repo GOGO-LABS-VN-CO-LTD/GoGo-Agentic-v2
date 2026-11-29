@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { goalArtifactCollector } from '../context/artifacts.ts';
-import type { GoalArtifactAccess } from '../context/artifacts.ts';
+import { bindExistingGoalArtifact, goalArtifactCollector, provisionGoalArtifact } from '../context/artifacts.ts';
+import type { ExistingGoalArtifact, GoalArtifact, GoalArtifactAccess } from '../context/artifacts.ts';
 import { LifecycleRecordSchema, OwnerControlSchema, WorkerControlSchema } from '../contracts/lifecycle.ts';
 import type { LifecycleRecord, OwnerControl, WorkerControl } from '../contracts/lifecycle.ts';
 import {
@@ -25,11 +25,11 @@ import type { EvidenceRef } from '../contracts/scope.ts';
 import { deny, EvidenceRefSchema, GoalPathSchema, id, ModelIdentitySchema, digest, revision, sameGoal, samePlan, sameScope, sameSubject } from '../contracts/scope.ts';
 import type { GoalPath, PlanPath, Product } from '../contracts/scope.ts';
 import { scopeKey, transactionIO } from './postgres.ts';
-import type { ConnectionBroker, Sql } from './postgres.ts';
+import type { ConnectionBroker, ConnectionPool, Sql } from './postgres.ts';
 import { goalResource, ingressRequest, operationRegistry } from './ingress-policy.ts';
 import type { IngressPolicy } from './ingress-policy.ts';
 import { readArtifact } from './brain.ts';
-import type { ArtifactDecryptor } from './brain.ts';
+import type { ArtifactDecryptor, ArtifactEncryption } from './brain.ts';
 import type { PlanReviewAuthority } from '../planning/critique-ledger.ts';
 import { followsCritiqueAncestor, readPlanCritique, requirePlanCritique } from '../planning/critique-ledger.ts';
 import { planQuestion, planQuestionReference, reviewButtons, reviewDeadline, ReviewResponse, ReviewTicket,
@@ -85,6 +85,12 @@ type InternalCommand = Command | (Pick<Command, keyof typeof commandFields> & { 
 export type ResolvePlanDigests = (context: TenantContext, path: PlanPath) => Promise<PlanDigests & { review?: PlanReviewAuthority }>;
 export type PlanState = Omit<PlanAuthority, keyof PlanDigests>;
 export type CommandAuthority = {
+  // A trusted intake adapter owns initial artifact bytes and origin metadata. Command input carries neither.
+  goalArtifacts?: {
+    pool: ConnectionPool;
+    encryption: Pick<ArtifactEncryption, 'seal'>;
+    resolve(context: TenantContext, goal: Goal): Promise<readonly (Omit<GoalArtifact, 'path'> | ExistingGoalArtifact)[]>;
+  };
   resolvePlanDigests: ResolvePlanDigests;
   resolveDecision(context: TenantContext, callbackId: string, live: PlanAuthority): Promise<DecisionAuthority>;
   authorizeReviewDecision?(context: TenantContext, callback: Callback, live: PlanAuthority):
@@ -585,7 +591,21 @@ export class Commands {
 
   async execute(context: TenantContext, input: unknown, environmentId?: string): Promise<Event> {
     const command = CommandSchema.parse(input);
-    return this.#runCommand(context, command, undefined, environmentId);
+    const event = await this.#runCommand(context, command, undefined, environmentId);
+    const intake = this.authority?.goalArtifacts;
+    if (intake && command.kind === 'create_goal') {
+      // The Goal must be committed before the provisioner can bind its FK. Replays resume incomplete intake.
+      for (const artifact of await intake.resolve(context, command.goal)) {
+        if ('bytes' in artifact) {
+          await provisionGoalArtifact(intake.pool, intake.encryption, { ...artifact, path: command.path });
+        } else {
+          if (sameScope(artifact.evidence.scope, command.path.scope)) return deny('evidence_denied');
+          await this.broker.run(context, { purpose: artifact.purpose, action: 'read' },
+            sql => bindExistingGoalArtifact(intake.pool, sql, command.path, artifact.evidence, artifact.origin));
+        }
+      }
+    }
+    return event;
   }
 
   async ordered(context: TenantContext, input: unknown, claim: unknown): Promise<Event> {

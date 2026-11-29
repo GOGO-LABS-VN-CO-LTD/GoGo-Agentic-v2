@@ -27,6 +27,9 @@ Receipt CI và S3 lấy từ hồ sơ G1 và S4 checkpoint đã lưu. Các ngu�
 | #2 AC2.01 · `V1/src/runtime-config.js/01` | Runtime loader → explicit local thắng SSM, từ chối symlink hoặc file sai owner/mode. | **OPEN** · #2, isolated config lane cần runtime receipt. |
 | #2 AC2.01 · `V1/scripts/setup-runtime-ssm.mjs/01` | Operator config lane đối chiếu V1/V2 document, phạm vi thay đổi được phép và rollback về đúng version SSM trước đó. | **OPEN** · #2/Ops. **BLOCKED** chờ namespace, credential và cửa sổ Owner cấp. |
 | #2 AC2.01 · `V1/test/runtime-config.test.js/01` | Trusted config → Owner binding đối chiếu numerical Telegram ID và GitHub identity qua authenticated caller. | **OPEN** · #2/#16, authorized identity lane cần receipt cho mapping và denial. |
+| #2 AC2.01 · `V1/test/runtime-config.test.js/01` · decisions log mặc định | CLI/serve dùng trusted config không khai báo path → decisions log mặc định tắt, caller không tự mở log. | **OPEN** · #2, isolated config lane cần receipt qua caller. |
+| #2 AC2.01 · `V1/test/runtime-config.test.js/01` · decisions log path | CLI/serve chỉ nhận trusted absolute path cho decisions log → chấp nhận path được khai báo trong trusted config, từ chối relative path và path từ nguồn không tin cậy. | **OPEN** · #2, isolated config lane cần receipt cho accept/deny. |
+| #2 AC2.01 · `V1/test/runtime-config.test.js/01` · local config source | CLI/serve validate local config → từ chối config sai schema, báo đúng effective source khi nạp file hợp lệ. | **OPEN** · #2, isolated config lane cần startup transcript. |
 | ADR 0001 parity pack · BE#914 / `V1/#160/01` | PR update qua conflicted Git index → đúng metadata, chỉ staged resolved files kể cả deletion, phân loại infra failure. | **OPEN** · #19/#20, isolated Git và trusted checks lanes. |
 | ADR 0001 parity pack · CMS#272 / `V1/#161/01` | Review/fix → independent no-change re-review, hai no-op thì stop, authorized retry reset và giữ finding history. | **OPEN** · #22, approved review replay trên exact head. |
 | ADR 0001 parity pack · #164 | `ProcessLifecycle.start/stop` → readiness trước signal, 20 lượt tải song song, không sót descendant; uncertain stop giữ quarantine. | **OPEN** · #18/Ops, booked load lane và lifecycle receipt. **BLOCKED** thu Docker/host receipt tại worktree. |
@@ -37,7 +40,7 @@ Receipt CI và S3 lấy từ hồ sơ G1 và S4 checkpoint đã lưu. Các ngu�
 | #2 MP3.02 · SSM binding | V1/V2 CLI, serve và watcher dùng đúng GoGo config/SSM versions và giữ binding qua handback. | **OPEN** · #2/Ops, approved cutover rehearsal. **BLOCKED** chờ SSM access và Owner window. |
 | #2 MP3.02 · Telegram binding | Bot/Owner/topic binding thực → một update hoặc callback được nhận đúng GoGo scope bằng binding cũ. | **OPEN** · #2/#16/Ops. **BLOCKED** chờ bot credential, route và Owner window. |
 | #2 MP3.02 · OpenRouter binding | Worker dùng đúng GoGo route/account và ghi served model/receipt. | **OPEN** · #2/Ops. **BLOCKED** chờ credential và spend window. |
-| #2 MP3.03 · deny poller thứ hai | Start candidate khi poller đã giữ quyền → bị từ chối, bot vẫn nhận mỗi update đúng một lần. | **OPEN** · #2/#28/Ops. **BLOCKED** chờ bot lane được Owner duyệt. |
+| #2 MP3.03 · deny poller thứ hai | Telegram replay: start candidate khi poller đã giữ quyền → candidate bị từ chối, mỗi update replay được xử lý đúng một lần. Trong suốt rehearsal, chỉ V1 poll production. | **OPEN** · #2/#28/Ops, isolated replay lane cần receipt cho denial và update dedupe. |
 | #2 AC1.06 · normal rollback | [ADR normal](../adr/0001-v2-architecture.md#L116) → quiesce V2, chạy lại pinned V1 một mình, `v1_serving_alone_at - both_down_at ≤ 1800 s`. | **OPEN** · #2/#27–28/Ops. **BLOCKED** chờ cửa sổ normal độc lập và real route. |
 | #2 AC1.06 · forced rollback | [ADR forced](../adr/0001-v2-architecture.md#L117) → PostgreSQL/Temporal down, fence ở OS, chạy lại pinned V1 một mình, cùng ngưỡng ≤1.800 giây. | **OPEN** · #2/#27–28/Ops. **BLOCKED** chờ cửa sổ forced độc lập, host access và real route. |
 
@@ -205,7 +208,8 @@ Inventory [AC1 caller coverage](../contracts.md#ac1-caller-coverage-0102) dùng 
 | #5 TB2.01–2.02 · copied GoGo DB | Direct SQL role non-owner trên cùng copy → đúng tập scoped keys/count/digest dưới forced RLS. | **OPEN** · #5/V2-035, isolated PG exact-head lane. |
 | #5 AC2.01 · `V1/src/core.js/05` | Restore copied V1 run index → giữ Task/run state và verification metadata, so counts/digests, reject partial write. | **OPEN** · #5/V2-035, isolated copied-state parity lane. |
 | #5 TB2.02 · workspace mapping | Importer → GoGo workspace/root mapping, đúng Goal/plan/approval/usage/document/outbox và source digest. | **OPEN** · #5/V2-035, authorized copied-state fixture lane. |
-| #5 TB2.03 · rollback original | Bỏ candidate, mở connection mới vào original, so tập khóa/count/canonical digest, receipt sequence và scope trước/sau. PG TAP 105 kiểm approval count và plan digest ở original của fixture. | **OPEN** · #5/V2-035, isolated PG lane. **BLOCKED** thu production rollback chờ Owner window và data custody. |
+| #5 TB2.03 · copied rollback | Trên isolated copy, bỏ candidate, mở connection mới vào original, so tập khóa/count/canonical digest, receipt sequence và scope trước/sau. PG TAP 105 kiểm approval count và plan digest ở original của fixture. | **OPEN** · #5/V2-035, isolated PG lane cần receipt đối soát đầy đủ. |
+| #5 TB2.04 · production migration/rollback · gate `M` | Reviewed production migration và rollback → đối soát scoped counts và hashes giữa baseline, sau migration và sau rollback. | **OPEN** · #5/V2-035/Ops. **BLOCKED** thu production receipt chờ Owner window và data custody. |
 | #5 TB1.05 · downstream propagation | Tombstone/retention → query/export đối từng derived store qua ingest/index/retrieval/cache/artifact; ghi denied target và journal watermark. PG TAP 105 kiểm zero visible chunks/memory versions/artifacts/checkpoints và không emit revoked document trong fixture. | **OPEN** · #5 + V2-031–035, authorized downstream lane. **BLOCKED** phần external stores chờ route/credentials. |
 
 ## Issue 5 operational signals
@@ -234,7 +238,7 @@ Inventory [AC1 caller coverage](../contracts.md#ac1-caller-coverage-0102) dùng 
 
 ## Bàn giao AC register
 
-DEV gắn nguyên ID trong từng mục tới anchor bên dưới, giữ wording và gate `core`. Chỉ nâng trạng thái từng AC khi đủ receipt cho mọi dòng con áp dụng theo revision và lane. G1 giữ **OPEN**.
+DEV gắn nguyên ID trong từng mục tới anchor bên dưới, giữ wording và gate `core`. Chỉ nâng trạng thái từng AC core khi đủ receipt cho mọi dòng con thuộc gate core áp dụng theo revision và lane. TB2.04 theo gate `M`. G1 giữ **OPEN**.
 
 | Issue | `/1.05` | `/3.02` |
 | --- | --- | --- |

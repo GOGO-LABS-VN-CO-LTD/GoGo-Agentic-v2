@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import type { TestContext } from 'node:test';
 import { goalArtifactCollector, provisionGoalArtifact } from '../../src/context/artifacts.ts';
 import type { GoalArtifactAccess } from '../../src/context/artifacts.ts';
@@ -156,7 +156,8 @@ export async function provisionPlanSources(admin: ConnectionPool, app: Connectio
   sources: readonly { path: GoalPath; evidenceId: string; bytes: Buffer }[], workerContext?: TenantContext) {
   const owner = ownerContext.principal.subject;
   const scope = ProductSchema.parse(ownerContext.principal.scope);
-  const brain = { version: 1, kind: 'product', scope, brainId: 'fixture', ownerPrincipalId: owner.principalId, keyId: 'plan-source-key' };
+  const brain = { version: 1, kind: 'product', scope, brainId: 'fixture', ownerPrincipalId: owner.principalId,
+    keyId: `plan-source-${randomUUID()}` };
   const origin = { kind: 'file', repositoryId: sourceRepository, installationId: sourceInstallation,
     sourceRevision, locator: 'src/export.ts' } as const;
   const bound = sources.map(({ path, evidenceId, bytes }) => {

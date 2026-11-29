@@ -57,6 +57,7 @@ import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
 import { policyPool, policyServiceCases } from './policy-services.ts';
 import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
 import { s5PolicyCases } from './s5-policy.ts';
+import { handoffBindPostgresCase } from './handoff-bind.ts';
 import { traceReadbackCases } from './trace-readback.ts';
 import { brainSnapshotCases } from './brain-snapshots.ts';
 import { usageReportCases } from './usage-report.ts';
@@ -406,6 +407,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   };
   await restoreMain('test', head => Promise.resolve(assert.equal(head.sequence, 0)));
   await planSourceCases(t, admin, app, journal);
+  await t.test('#14 binds handoff reassignment through Commands.execute', st => handoffBindPostgresCase(st, admin, app, journal));
 
   async function issueFixtureContext(context: TenantContext, db = admin, authority = journal) {
     await provision(db, sql => seedFixtureIdentity(sql, context));

@@ -43,10 +43,13 @@ import { opaqueWorkflowId, workflowQueues } from '../../src/temporal/wire.ts';
 import { gogo, grant, hash, owner, worker } from '../contracts/fixtures.ts';
 import { effectGrantRef, fixtureDeployment, provision, storeGrant } from './pg-fixture.ts';
 import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
+import { handoffRecipients, recipientA, verifyHandoffRestart } from './handoff-bind.ts';
 import { fields, namespace } from './temporal-fixture.ts';
 import type { TemporalTopology } from './temporal-topology.ts';
 
-const scope = { ...gogo, productId: 'reasoning-worker-entry' };
+const entryScope = (handoff = false) => ({
+  ...gogo, productId: handoff ? 'handoff-bind-worker-entry' : 'reasoning-worker-entry',
+});
 const { environmentId } = fixtureDeployment;
 const positive = 'entry-restart';
 const negative = 'entry-missing-snapshot';
@@ -68,14 +71,14 @@ const grantKey = (principalId: string, operation: string, resource: PolicyReques
   canonicalDigest({ principalId, operation, resource });
 
 type Cases = Record<string, {
-  decision: DecisionNeed;
+  decision?: DecisionNeed;
   input: { ref: z.infer<typeof EvidenceRefSchema> };
   answer: { ref: z.infer<typeof EvidenceRefSchema> };
   facts: Awaited<ReturnType<ResolveEffect>>;
   deliveries: Record<string, string>;
 }>;
 
-type FixtureConfig = { directory: string; key: string; grants: Record<string, GrantRef>; cases: Cases };
+type FixtureConfig = { directory: string; key: string; grants: Record<string, GrantRef>; cases: Cases; handoff?: true };
 
 const traceRow = z.strictObject({
   scopeId: z.string(), goalId: z.string(), workflowId: z.string(), runId: z.string(),
@@ -108,7 +111,7 @@ function readConfig(): FixtureConfig {
 export function controlDeployment(config = readConfig()) {
   const { grant, commands } = bindings(config);
   return {
-    policy: fixtureDeployment, scope, workerCredential: worker.principalId,
+    policy: fixtureDeployment, scope: entryScope(config.handoff), workerCredential: worker.principalId,
     journal: journal(config.directory, Buffer.from(config.key, 'hex')),
     verifyWorker: credential => {
       assert.equal(credential, worker.principalId);
@@ -126,6 +129,7 @@ export function integrationDeployment(): ReasoningWorkerDeployment {
   const key = Buffer.from(config.key, 'hex');
   const { directory, cases: decisions } = config;
   const control = controlDeployment(config);
+  const { scope } = control;
   const apiTurn = openRouterTurn('fixture-key', (_url, init) => {
     const { info } = Context.current();
     assert.ok(info.workflowExecution);
@@ -139,7 +143,7 @@ export function integrationDeployment(): ReasoningWorkerDeployment {
       scopeId: scopeKey(scope), goalId, workflowId: id, runId, activityId: info.activityId, attempt: info.attempt,
       participantId, deliveryAttemptId: deliveryAttemptId ?? 'unexpected-provider-call', identity,
     }) + '\n');
-    assert.ok(fixture && deliveryAttemptId && goalId === positive);
+    assert.ok(fixture && deliveryAttemptId && goalId === positive && (!config.handoff || identity === 'entry-a'));
     assert.equal(typeof init?.body, 'string');
     const request = z.object({ messages: z.array(z.object({ content: z.string() })).min(1) })
       .parse(JSON.parse(init?.body as string));
@@ -148,7 +152,7 @@ export function integrationDeployment(): ReasoningWorkerDeployment {
     const ref = fixture.input.ref;
     assert.deepEqual(prompt.evidence, identity === 'entry-a' ? [{ ref, text: source }]
       : [{ ref, text: source }, { ref: fixture.answer.ref, text: answerText }]);
-    const reply = identity === 'entry-a' ? { kind: 'question', citations: [ref], question }
+    const reply = identity === 'entry-a' && !config.handoff ? { kind: 'question', citations: [ref], question }
       : { kind: 'proposal', citations: [ref], summary: 'The decision register has been reviewed.',
         claims: [{ kind: 'verified_fact', statement: source, quote: source, citation: ref }] };
     return Promise.resolve(Response.json({
@@ -183,7 +187,7 @@ export function integrationDeployment(): ReasoningWorkerDeployment {
       resolvePlanDigests: control.commands.resolvePlanDigests,
       requirements: () => Promise.resolve({ acceptance: [], contracts: [] }),
       decision: (path, questionId) => Promise.resolve(questionId === question.questionId ? decisions[path.goalId]?.decision : undefined),
-      recipient: () => worker,
+      recipient: () => config.handoff ? recipientA : worker,
       v1Permit: () => Promise.resolve(null),
       notify: event => {
         appendFileSync(join(directory, 'notices.jsonl'), JSON.stringify(event) + '\n');
@@ -275,7 +279,8 @@ async function waitFor<T>(t: TestContext, label: string, read: () => Promise<T |
   }
 }
 
-export async function workerEntryCase(t: TestContext, topology: TemporalTopology, pool: ConnectionPool) {
+export async function workerEntryCase(t: TestContext, topology: TemporalTopology, pool: ConnectionPool, handoff = false) {
+  const scope = entryScope(handoff);
   const directory = await mkdtemp(join(tmpdir(), 'v2-worker-entry-'));
   const files = { config: join(directory, 'config.json'), trace: join(directory, 'model.jsonl'),
     ...await writePreloads(directory) };
@@ -284,7 +289,7 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
     await Promise.all(cleanup.map(worker => worker.stop()));
     await rm(directory, { force: true, recursive: true });
   });
-  const config: FixtureConfig = { directory, key: randomBytes(32).toString('hex'), grants: {}, cases: {} };
+  const config: FixtureConfig = { directory, key: randomBytes(32).toString('hex'), grants: {}, cases: {}, ...(handoff && { handoff: true }) };
   const key = Buffer.from(config.key, 'hex');
   const denials = journal(directory, key);
   await denials.initialize();
@@ -313,7 +318,7 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
       worker.actorId, scopeKey(scope), worker.principalId, seeded.workerContext.scopeEpoch]);
   });
   const principals = new PrincipalBroker(pool, denials, fixtureDeployment, (externalId: string) => Promise.resolve({
-    externalId, channel: externalId === owner.principalId ? 'cli' as const : 'worker' as const,
+    externalId, channel: externalId === owner.principalId ? 'cli' : externalId === worker.principalId ? 'worker' : 'api',
     sessionId: 'worker-entry-integration',
   }));
   const ownerContext = await principals.resolve(owner.principalId, scope);
@@ -322,7 +327,11 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
   const gate = new PolicyGate(principals);
   const { grant: lookup, commands: commandAuthority } = bindings(config);
   const policy = { gate, grant: lookup };
-  const commands = new Commands(broker, policy, commandAuthority);
+  let binding: ReturnType<Awaited<ReturnType<typeof handoffRecipients>>['binding']> | undefined;
+  const authority = { ...commandAuthority, resolveHandoffReassignment: (_context: TenantContext, path: GoalPath, checkpoint: unknown) =>
+    Promise.resolve(binding && canonicalDigest(binding.handoff.path.scope) === canonicalDigest(path.scope)
+      && binding.handoff.path.goalId === path.goalId && canonicalDigest(binding.checkpoint) === canonicalDigest(checkpoint) ? binding : undefined) };
+  const commands = new Commands(broker, policy, authority);
   const ingress = new GoalIngress(broker, commands, client, environmentId, policy);
   const encryption = new ArtifactEncryption(() => Promise.resolve(key));
   const artifactAccess = { purposes, policy, consent: () => Promise.resolve(true),
@@ -361,19 +370,23 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
     await addGrant(workerContext, 'evidence.read', 'read', purposes.read, brain);
     await addGrant(workerContext, 'evidence.export', 'export', purposes.export, brain);
     config.cases[fixture.path.goalId] = {
-      decision: { decisionId: question.questionId, recipient: owner, regenerated: question, search: [decisionEvidence] },
+      ...(!handoff && { decision: { decisionId: question.questionId, recipient: owner, regenerated: question, search: [decisionEvidence] } }),
       input: fixture.input, answer: answerEvidence,
       facts: fixture.effectFacts(0), deliveries: {},
     };
   }
   // These are the fixture's pre-provisioned request IDs. They are independent of the audit table.
   config.cases[positive]!.deliveries = { 'entry-a': positive + '-0-attempt', 'entry-b': positive + '-continue-attempt' };
+  const recipients = handoff ? await handoffRecipients(topology.admin, ownerContext, direct.path, direct.plan,
+    id => principals.resolve(id, scope)) : undefined;
   await writeFile(files.config, JSON.stringify(config), { mode: 0o600 });
 
-  for (const identity of startupDenialIdentities) await startupDenial(t, env, identity, files);
-  const deniedPollers = await reasonPollers();
-  for (const identity of startupDenialIdentities) assert.ok(!deniedPollers.includes(identity));
-  t.diagnostic(JSON.stringify({ queue: queues.reasoning, deniedPollers, startupErrors: startupDenials }));
+  if (!handoff) {
+    for (const identity of startupDenialIdentities) await startupDenial(t, env, identity, files);
+    const deniedPollers = await reasonPollers();
+    for (const identity of startupDenialIdentities) assert.ok(!deniedPollers.includes(identity));
+    t.diagnostic(JSON.stringify({ queue: queues.reasoning, deniedPollers, startupErrors: startupDenials }));
+  }
 
   const control = child(t, fileURLToPath(new URL('./temporal-worker.ts', import.meta.url)), {
     ...env, FIXTURE_MODE: 'control-only', FIXTURE_APP_DB: topology.app, FIXTURE_TEMPORAL: endpoint.address,
@@ -411,7 +424,7 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
     await submit(fixture.create);
     await fixture.provisionArtifact();
     await broker.run(workerContext, access, sql => recordOrigin(sql, fixture.path, fixture.input, origin));
-    if (fixture === direct) await addDirectArtifact(fixture, decisionEvidence, {
+    if (fixture === direct && !handoff) await addDirectArtifact(fixture, decisionEvidence, {
       kind: 'decision', locator: 'decision-register.json', sourceRevision: fixture.origin.sourceRevision,
     }, decisionRegister);
     const turn = await fixture.bindTurn();
@@ -437,12 +450,38 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
     return projectedCheckpoint(direct, direct.sequence);
   });
   const saved = await store.readCheckpoint(direct.path, before.ref, t.signal);
-  assert.equal(saved.outcome.kind, 'question');
+  assert.equal(saved.outcome.kind, handoff ? 'handoff' : 'question');
   assert.deepEqual(saved.outcome.reply.citations, [direct.input.ref]);
   assert.deepEqual(saved.args.input, direct.input);
   const settledBefore = await settlements(direct);
   assert.equal(settledBefore.length, 1);
   assert.equal(settledBefore[0]?.invocation_id, first.invocation.invocationId);
+  if (recipients) {
+    const settlement = settledBefore[0];
+    assert.equal(typeof settlement?.record_id, 'string');
+    await addDirectArtifact(direct, answerEvidence, {
+      kind: 'input', locator: 'owner-answer', sourceRevision: direct.origin.sourceRevision,
+    }, answerText);
+    const handle = client.workflow.getHandle(workflowId(direct.path));
+    const [call] = trace();
+    assert.equal(call?.workflowId, handle.workflowId);
+    assert.equal(call.runId, (await handle.describe()).runId);
+    await verifyHandoffRestart(t, {
+      admin: topology.admin, path: direct.path, ingress, owner: ownerContext, recipients, handle,
+      checkpoint: before.ref, citation: direct.input.ref, answer: answerEvidence.ref,
+      settlement: { invocationId: first.invocation.invocationId, recordId: String(settlement?.record_id) },
+      setBinding: current => { binding = current; },
+      restart: async () => {
+        assert.deepEqual(await a.stop(), { code: null, signal: 'SIGKILL' });
+        await start('entry-b');
+        t.diagnostic('entry-a SIGKILL; entry-b reasoning poller active');
+      },
+      eventually: (description, read) => waitFor(t, description, read),
+    });
+    assert.equal(trace().length, 1);
+    await handle.terminate();
+    return;
+  }
   assert.deepEqual(await a.stop(), { code: null, signal: 'SIGKILL' });
   const b = await start('entry-b');
   const nextRevision = before.expectedRevision + 1;

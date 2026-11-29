@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { bindHandoffReassignment } from './handoff-reassignment.ts';
+import type { ResolveHandoffReassignment } from './handoff-reassignment.ts';
 import { goalArtifactCollector } from '../context/artifacts.ts';
 import type { GoalArtifactAccess } from '../context/artifacts.ts';
 import { LifecycleRecordSchema, OwnerControlSchema, WorkerControlSchema } from '../contracts/lifecycle.ts';
@@ -108,8 +110,7 @@ export type CommandAuthority = {
     decrypt: ArtifactDecryptor;
   }>;
   bindAnswer?(context: TenantContext, path: GoalPath, control: Extract<OwnerControl, { kind: 'answer' }>): Promise<boolean>;
-  bindHandoffReassignment?(context: TenantContext, path: GoalPath,
-    control: Extract<OwnerControl, { kind: 'reassign_handoff' }>): Promise<boolean>;
+  resolveHandoffReassignment?: ResolveHandoffReassignment;
   reconcileAdmission?(context: TenantContext, path: GoalPath, live: PlanAuthority): Promise<boolean>;
   reconcileLifecycle?(context: TenantContext, path: GoalPath, control: Extract<OwnerControl, {
     kind: 'resume' | 'resume_blocked' | 'finish_cancel' | 'complete'
@@ -1257,9 +1258,12 @@ export class Commands {
               || wait.epoch !== control.epoch) return deny('stale_goal_wait');
           const now = Date.parse(await databaseTime(sql));
           if (control.kind === 'reassign_handoff') {
-            const reassign = this.authority?.bindHandoffReassignment?.bind(this.authority);
-            if (wait.kind !== 'handoff' || !wait.recipientDigest || now >= wait.deadlineMs || !reassign
-                || !await transactionIO(() => reassign(context, command.path, control))) return deny('invalid_handoff_reassignment');
+            const authority = this.authority;
+            if (wait.kind !== 'handoff' || !wait.recipientDigest || now >= wait.deadlineMs || !authority?.resolveHandoffReassignment
+                || !await bindHandoffReassignment(sql, context, command.path, head, control,
+                  authority.resolveHandoffReassignment.bind(authority), authority.resolvePlanDigests.bind(authority))) {
+              return deny('invalid_handoff_reassignment');
+            }
           }
           if (control.kind === 'answer') {
             if (wait.kind === 'question' && (await currentWait(sql, command.path, head)).source === 'plan') {

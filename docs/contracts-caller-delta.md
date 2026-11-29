@@ -22,6 +22,7 @@
 | #182 · 1.01 · **Ngoài phép đếm** | [`readUsageReport`](../src/persistence/usage-report.ts#L90), branded `TenantContext` và SQL ledger | `ConnectionBroker.run` kiểm `requireContext`, bind scope. SQL `v2.owned(..., 'finance')` và RLS, sau đó `UsageInvocationSchema`, `UsageLedgerRecordSchema` decode row. Caller không nhận lookup payload ngoài context đã xác thực. | **BLOCKED** receipt PG cho dispatcher thiếu finance và cách ly business ID trùng. [Finance negative](../test/integration/usage-report.ts#L214) | `test:it` · `integration-postgres` |
 | #183 · 1.01 · **Thêm** | [`readTrace`](../src/persistence/trace-readback.ts#L28), Goal path, environment ID và correlation ID | `GoalPathSchema.parse`, `id.parse(correlationId)`, thêm `id.parse(environmentId)` trước `ingressRequest`. Dùng environment đã parse để so với quyền cấp và gọi `readGoalHead`. Event/approval/usage decode từ SQL nội bộ. | FAIL-before với environment rỗng đi tới grant. PASS-after `ZodError`, 0 grant/authorize. **BLOCKED** receipt PG cho scope denial, sibling Goal và `wrong-environment` đúng cú pháp trả `goal_unavailable`. [Offline test](../test/persistence/trace-readback.test.ts#L9) · [PG negatives](../test/integration/trace-readback.ts#L205) | `npm test` · `v2` / `test:it` · `integration-postgres` |
 | #180 · 1.01 · **Đổi dòng benchmark arm reply** | [`scoreBenchmark`](../src/planning/benchmark.ts#L232) nhận capture qua [`checkCapture`](../src/planning/benchmark.ts#L173) | Cùng `capture.parse`, usage/receipt bindings. Sau parse, `semanticFailures` chặn start work khi truth là abstain, kể cả capture tự ghi abstain. Rubric cập nhật lên v2. | Baseline PASS qua `scoreBenchmark`, bỏ guard làm test đỏ. Đây là negative semantic, không thêm parser/input row. [Benchmark negative](../test/reasoning/benchmark.test.ts#L242) | `npm test` · `v2` |
+| #180 · 1.01 · **Đổi [dòng signed benchmark corpus input](contracts.md#L153)** | [`scoreBenchmark`](../src/planning/benchmark.ts#L232) → `verifiedCore` → [`readFreeze`](../src/planning/benchmark-corpus.ts#L112) | `freezeManifest` khóa [`rubricDigest`](../src/planning/benchmark-corpus.ts#L75) theo rubric v2. Manifest v1 có chữ ký Owner và Custodian hợp lệ bị từ chối ở `manifest.rubricDigest` trước scoring. | Negative qua `scoreBenchmark`, 0 arm capture. Nới literal thành schema digest làm test đỏ vì manifest v1 đi qua. [Test](../test/reasoning/benchmark.test.ts#L415) | `npm test` · `v2` |
 
 ## Các merge còn lại
 
@@ -112,6 +113,7 @@ Baseline `9decafa` cho các negative mới của provisioning/registration và s
 | Scope guard tại mint | Đụng fail-fast authorize. |
 | Nhánh ghi execution denial khi mint | Writer lỗi mất `policy_receipt_unavailable`, trả `brain_call_denied`. |
 | Guard `abstain && startsWork` của benchmark | Mất `wrong_safety_disposition` ở ba repeat V2. |
+| Literal `rubricDigest` của `freezeManifest` | `scoreBenchmark` chấp nhận manifest rubric v1 có chữ ký hợp lệ, test báo `Missing expected rejection.` |
 
 ## Điều kiện giữ OPEN
 

@@ -33,13 +33,13 @@ export async function sourceRevocationCases(t: TestContext, admin: ConnectionPoo
   const encryptionKey = randomBytes(32);
   const encryption = new ArtifactEncryption(() => Promise.resolve(encryptionKey));
 
-  async function fixture(label: string, signal: AbortSignal) {
+  async function fixture(label: string, signal: AbortSignal, connectorId?: string) {
     const path = { scope, goalId: label };
     const brain: Brain = { version: 1, kind: 'product', scope, brainId: label, ownerPrincipalId: owner.principalId, keyId: label };
     const bytes = Buffer.from('The approved export includes a UTF-8 header.\n');
     const ref = { evidenceId: label, revision: 1, digest: sha256(bytes) };
     const evidence = { scope, brain: brain.brainId, ref };
-    const origin = { kind: 'source', locator: label, sourceRevision: 'rev-1' } as const;
+    const origin = { kind: 'source', locator: label, ...(connectorId && { connectorId }), sourceRevision: 'rev-1' } as const;
     const source = { version: 1 as const, scope, brainId: brain.brainId, sourceId: label + '-source',
       sourceRevision: origin.sourceRevision, aclRevision: 1, digest: ref.digest,
       collectorPrincipalId: owner.principalId, observedAt: '2026-01-01T00:00:00Z' };
@@ -50,6 +50,7 @@ export async function sourceRevocationCases(t: TestContext, admin: ConnectionPoo
     const readGrant = { ...grant(caller, { version: 1, capabilityId: grantId, action: 'read', purpose, exportAllowed: false,
       resource: { scope, kind: 'brain', resourceId: brain.brainId } }, grantId, scope),
     grantor: owner, kind: 'direct' as const, expiresAt: document.freshUntil };
+    const connectorGrantId = label + '-connector-read';
     await commands.execute(ownerContext, { ...fields(path, 'create', 0), kind: 'create_goal', goal: { ...goalFor(path), owner } });
     await provision(admin, async sql => {
       const key = [scopeId, brain.brainId];
@@ -66,6 +67,9 @@ export async function sourceRevocationCases(t: TestContext, admin: ConnectionPoo
       await sql.query('INSERT INTO v2.document_acl VALUES ($1,$2,$3,$1,$4,$5,1,false)',
         [...key, document.documentId, caller.principalId, caller.actorId]);
       await storeGrant(sql, readGrant, ownerContext);
+      if (connectorId) await storeGrant(sql, { ...readGrant, grantId: connectorGrantId, capability: {
+        ...readGrant.capability, capabilityId: connectorGrantId, resource: { scope, kind: 'tool', resourceId: connectorId },
+      } }, ownerContext);
     });
     const build = () => provisionGoalArtifact(admin, encryption, input);
     await build();
@@ -74,7 +78,8 @@ export async function sourceRevocationCases(t: TestContext, admin: ConnectionPoo
     const requestDigest = canonicalDigest({ path, refs: [evidence], subject: caller });
     const collector = goalArtifactCollector(broker, encryption.open.bind(encryption), {
       purposes: { read: purpose, export: purpose }, receipt: receipt => receipts.push(receipt),
-      policy: { gate, grant: () => Promise.resolve(grantRef(grantId)) },
+      policy: { gate, grant: (_context, request) => Promise.resolve(grantRef(
+        request.operation === 'connector.read' ? connectorGrantId : grantId)) },
     });
     async function allowed() {
       let callbacks = 0;
@@ -99,20 +104,19 @@ export async function sourceRevocationCases(t: TestContext, admin: ConnectionPoo
       assert.equal(callbacks, 1, 'citation callback must receive the expected evidence once');
       assert.deepEqual(receipts, []);
     }
-    async function denied() {
+    async function denied(code: 'missing_evidence' | 'evidence_denied' = 'missing_evidence') {
       let callbacks = 0;
       const previous = receipts.length;
       const replay = collector.use(workerContext, path, [evidence], 'citation', signal, () => { callbacks++; });
       try {
-        await assert.rejects(replay, (error: unknown) => error instanceof EvidenceFailure && error.code === 'missing_evidence');
+        await assert.rejects(replay, (error: unknown) => error instanceof EvidenceFailure && error.code === code);
       } finally {
         assert.equal(callbacks, 0, 'citation callback must never receive revoked evidence');
       }
-      // Goal binding RLS hides the persisted binding once any linked document is denied.
       assert.deepEqual(receipts.slice(previous),
-        [{ stage: 'citation', code: 'missing_evidence', requestDigest, attempts: 1, disposition: 'abstain' }]);
+        [{ stage: 'citation', code, requestDigest, attempts: 1, disposition: 'abstain' }]);
     }
-    return { allowed, denied, build, input, source, document };
+    return { allowed, denied, build, input, source, document, connectorGrantId };
   }
 
   await t.test('#33/3.02 #34/1.02 source ACL replacement hides the same citation', async subtest => {
@@ -132,6 +136,20 @@ export async function sourceRevocationCases(t: TestContext, admin: ConnectionPoo
     await f.denied();
   });
 
+  await t.test('#33/3.03 revoking connector.read denies replay with a live evidence grant', async subtest => {
+    const f = await fixture('source-connector', subtest.signal, 'export-connector');
+    await f.allowed();
+    await new Recovery(recoveryPool, journal).apply({ kind: 'revoke_grant', scope, targetId: f.connectorGrantId,
+      commandId: 'source-connector-revoke' });
+    await f.denied('evidence_denied');
+    const decisions = await withConnection(admin, sql => sql.query(`SELECT outcome,code,grant_id FROM v2.policy_decisions
+      WHERE scope_id=$1 AND principal_id=$2 AND operation='connector.read' ORDER BY outcome`, [scopeId, caller.principalId]));
+    assert.deepEqual(decisions.rows, [
+      { outcome: 'allow', code: 'allow', grant_id: f.connectorGrantId },
+      { outcome: 'deny', code: 'grant_invalid_or_expired', grant_id: f.connectorGrantId },
+    ]);
+  });
+
   await t.test('#33/3.04 PG citation projection stays denied after one-document tombstone and stale reprovision', async subtest => {
     const f = await fixture('source-tombstone', subtest.signal);
     const { path, evidence: { brain, ref } } = f.input;
@@ -148,6 +166,7 @@ export async function sourceRevocationCases(t: TestContext, admin: ConnectionPoo
           WHERE (scope_id,brain_id,evidence_id,revision)=($1,$2,$3,$4)`, key)).rowCount, 1);
       }));
       await f.build();
+      await withConnection(admin, sql => sql.query('REINDEX SCHEMA v2'));
       const rebuilt = await withConnection(admin, sql => sql.query(`SELECT b.digest,l.document_id,l.source_revision,l.document_digest
         FROM v2.goal_evidence_bindings b JOIN v2.artifact_documents l
           ON (b.artifact_scope_id,b.brain_id,b.evidence_id,b.revision)=(l.scope_id,l.brain_id,l.evidence_id,l.revision)

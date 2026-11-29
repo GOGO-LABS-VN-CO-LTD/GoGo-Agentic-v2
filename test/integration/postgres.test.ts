@@ -57,6 +57,7 @@ import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
 import { policyPool, policyServiceCases } from './policy-services.ts';
 import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
 import { s5PolicyCases } from './s5-policy.ts';
+import { toolEntitlementCases } from './tool-entitlement.ts';
 import { traceReadbackCases } from './trace-readback.ts';
 import { brainSnapshotCases } from './brain-snapshots.ts';
 import { usageReportCases } from './usage-report.ts';
@@ -4913,6 +4914,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.deepEqual(await f.readRows('owner_review_responses'), []);
     assert.deepEqual(await f.readRows('approvals'), []);
   });
+
+  await t.test('G8 #37 tool entitlement through PostgreSQL dispatch', suite => toolEntitlementCases(suite, {
+    admin, broker, journal, effectPolicy, resolvePlanDigests, owner: contexts.gogo, worker: contexts.worker,
+    admission: contexts.admission, usage: usage.invocation, reviewFixture, orderThrough,
+  }));
 
   // Snapshot the application database before acknowledged denies, using a separate maintenance DB.
   await close(app);

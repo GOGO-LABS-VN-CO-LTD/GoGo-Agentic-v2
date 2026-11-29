@@ -11,7 +11,8 @@
 
 ## G1 #5 · Synthetic copied state và rollback
 
-- Base `9decafac72907f37dba64525bbdd9d6ee34115cf`. Head trước khi sửa finding là `281da7a8e839c8a35ca6845090a60ae5bf4bbd11`. F-01 và F-02 được xác minh trên worktree chưa commit. Gate F-03 còn thiếu run ID, job ID và TAP của `integration-postgres` (`npm run test:it`). Base chưa có case copied state.
+- F-03 **BLOCKED**. Base `9decafac72907f37dba64525bbdd9d6ee34115cf`, HEAD `064d63fd221208f2b29604c8a05df456948ac818`. GitHub trả 422 `No commit found for SHA` khi đọc HEAD. Truy vấn GitHub Actions theo SHA và event `pull_request` trả về 0 run cho cả hai. Còn thiếu run/job và TAP RED/GREEN của `integration-postgres`.
+- Chạy lại offline bằng PGlite với cùng manifest và assertion. Base chưa có case nên probe dùng case từ HEAD với source base và `fixtureBroker` cho lượt B → GoGo. Assertion fail vì nhận `[]` thay vì `PolicyDenied`. Trên HEAD, case qua production broker PASS, gồm cả rollback và kiểm tra B sau apply/replay. TAP cục bộ tại `/tmp/g1-safix.ApGjq6/{before,after}.tap`.
 - TAP case `G1 #5 copied GoGo state preserves scope, derivative fences and rollback`. Manifest SHA-256 `144c79d9f52d6cd86c4f5ca178650b15f56fadf7d0ef0e14e9eccf8c2f992b69`. Test xác minh manifest, bốn payload synthetic, Goal, plan, usage và W3 bytes trước khi seed original.
 - Probe ban đầu dùng Node 22.22.2, PostgreSQL 17.5 WASM (PGlite) và pgvector. Adapter chạy SQL theo role và dùng physical data directory snapshot tại điểm mà fixture CI chạy `CREATE DATABASE … TEMPLATE …`. Cả hai lượt dùng cùng manifest và assertion. RED thay lời gọi B → GoGo bằng `BrainQueries(fixtureBroker(...))`.
 - FAIL-before, exit 1. TAP ghi `Expected PolicyDenied for evidence.read, received []`. TAP đầy đủ ở `/tmp/g1-copied-sol/before.tap`, SHA-256 `9c4466c0b872db92a246ec0fd269d82ab4be6480cf644c6ed0ec7d8319876a4b`.

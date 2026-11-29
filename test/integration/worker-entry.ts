@@ -156,7 +156,7 @@ export function integrationDeployment(): ReasoningWorkerDeployment {
       : { kind: 'proposal', citations: [ref], summary: 'The decision register has been reviewed.',
         claims: [{ kind: 'verified_fact', statement: source, quote: source, citation: ref }] };
     return Promise.resolve(Response.json({
-      id: 'model-' + deliveryAttemptId, model: ROUTES.investigator.model, usage: { cost: 0.00042 },
+      id: `model-${scope.productId}-${deliveryAttemptId}`, model: ROUTES.investigator.model, usage: { cost: 0.00042 },
       choices: [{ message: { content: JSON.stringify(reply) } }],
     }));
   });

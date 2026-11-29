@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import type { TestContext } from 'node:test';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
+import { PlanVersionSchema } from '../../src/contracts/domain.ts';
 import type { Approval, Goal } from '../../src/contracts/domain.ts';
 import type { ToolManifest } from '../../src/contracts/expansion.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
@@ -12,8 +13,8 @@ import type { ConnectionPool, DenialAuthority } from '../../src/persistence/post
 import { scopeKey, scopeParts, withConnection } from '../../src/persistence/postgres.ts';
 import { appendUsage } from '../../src/persistence/usage.ts';
 import {
-  authRevision, effectAuthority, epoch, gogo, grant, grantAuthority, grantRef, isolation, model, organization, owner,
-  ownerCapability, planAuthority, planningMetadata, session, task, tool, worker,
+  authenticate, authRevision, effectAuthority, epoch, gogo, grant, grantAuthority, grantRef, isolation, model, organization, owner,
+  ownerCapability, planAuthority, planningMetadata, productB, session, task, tool, worker,
 } from '../contracts/fixtures.ts';
 import { fixtureReviewFor, seedPlanCritique } from '../fixtures/critique.ts';
 import {
@@ -29,6 +30,9 @@ const installations = {
   gogo: 'github-installation-gogo',
   productB: 'github-installation-product-b',
 };
+const productBPath = { scope: productB, goalId: 'github-effect-guard-product-b', planId: 'plan-1' };
+const productBPlanKey = [scopeKey(productB), productBPath.goalId, productBPath.planId];
+const productBRepositoryId = 'product-b-repo';
 const push = { repositoryId: task.repositoryId, installationId: installations.gogo,
   refspec: `${feature}:${feature}`, expectedSha, force: false };
 const cases = [
@@ -50,21 +54,24 @@ export async function githubEffectGuardCases(t: TestContext, admin: ConnectionPo
   });
   const ownerIdentity = contexts('owner');
   const workerIdentity = contexts('service');
+  const productBOwnerIdentity = authenticate('b');
   const scope = scopeKey(gogo);
+  const environmentId = 'dev-fixture';
   const manifest: ToolManifest = { ...tool, manifestId: 'github-push', destination: 'github', argumentSchemaVersion: 'github-push-v1',
     capability: { ...tool.capability, capabilityId: 'github-push', action: 'push', purpose: 'execution',
       resource: { kind: 'tool', scope: gogo, resourceId: 'github-push' } } };
   const business = directGrant(worker, manifest.capability, 'github-push-business');
 
   await provision(admin, async sql => {
-    for (const product of [organization, { ...organization, workspaceId: gogo.workspaceId }, gogo]) {
+    for (const product of [organization, { ...organization, workspaceId: gogo.workspaceId }, gogo,
+      { ...organization, workspaceId: productB.workspaceId }, productB]) {
       await sql.query('INSERT INTO v2.scopes(root_kind,root_id,workspace,product) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING',
         scopeParts(product));
     }
-    for (const identity of [ownerIdentity, workerIdentity]) {
-      const { subject, role } = identity.principal;
+    for (const identity of [ownerIdentity, workerIdentity, productBOwnerIdentity]) {
+      const { subject, role, scope: memberScope } = identity.principal;
       await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
-        VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, [scope, subject.principalId, subject.actorId, role, epoch,
+        VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, [scopeKey(memberScope), subject.principalId, subject.actorId, role, epoch,
         ['command', 'owner-review', 'execution'], role === 'owner' ? ['command', 'goal_read', 'read', 'finance'] : ['command', 'dispatch', 'read']]);
       await seedFixtureIdentity(sql, identity);
     }
@@ -76,15 +83,45 @@ export async function githubEffectGuardCases(t: TestContext, admin: ConnectionPo
   });
   const ownerContext = await resolveFixtureIdentity(admin, ownerIdentity, journal);
   const workerContext = await resolveFixtureIdentity(admin, workerIdentity, journal);
+  const productBOwnerContext = await resolveFixtureIdentity(admin, productBOwnerIdentity, journal);
   const broker = fixtureBroker(app, journal);
   const policy = fixtureEffectsPolicy(admin, journal);
   const rls = await withConnection(app, sql => sql.query(
     "SELECT current_user AS role, row_security_active('v2.delivery_attempts') AS rls"));
   assert.deepEqual(rls.rows, [{ role: 'v2_app_fixture', rls: true }]);
 
+  const productBOwner = productBOwnerContext.principal.subject;
+  const productBGoal: Goal = { version: 1, path: { scope: productB, goalId: productBPath.goalId }, environmentId,
+    owner: productBOwner, phase: 'intake', workflowSequence: 0, projectionLag: 0,
+    objective: 'Pin the Product B GitHub installation', createdAt: early };
+  const { plan: productBBase } = planAuthority([{ ...task, path: { ...productBPath, taskId: task.path.taskId },
+    repositoryId: productBRepositoryId, allowedActions: [] }]);
+  const productBPlanDraft = { ...productBBase, path: productBPath, requestedBy: productBOwner };
+  const productBPlan = PlanVersionSchema.parse({ ...productBPlanDraft, planning: {
+    ...planningMetadata(productBPlanDraft, environmentId),
+    repositories: [{ repositoryId: productBRepositoryId, installationId: installations.productB }],
+  } });
+  await broker.run(productBOwnerContext, { purpose: 'command', action: 'read' }, async sql => {
+    await sql.query('INSERT INTO v2.goals VALUES ($1,$2,$3,$4,$5)',
+      [scopeKey(productB), productBPath.goalId, productBOwner.principalId, productBOwner.actorId, productBGoal]);
+    await sql.query(`INSERT INTO v2.plan_versions (scope_id,goal_id,plan_id,revision,digest,body,canonical_bytes)
+      VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...productBPlanKey, productBPlan.revision, planDigest(productBPlan), productBPlan, planBytes(productBPlan)]);
+    await sql.query('INSERT INTO v2.plan_tasks VALUES ($1,$2,$3,$4)', [...productBPlanKey, task.path.taskId]);
+  });
+
   for (const [index, [name, change, code]] of cases.entries()) await t.test(name, async subtest => {
     const label = 'github-effect-guard-' + index;
     const boundArgs = { ...push, ...change };
+    if ('installationId' in change) {
+      const { rows: [binding] } = await withConnection(admin, sql => sql.query(
+        `SELECT repository->>'installationId' AS installation_id FROM v2.plan_versions
+        CROSS JOIN LATERAL jsonb_array_elements(body#>'{planning,repositories}') AS repository
+        WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)
+          AND repository->>'installationId'=$4 AND repository->>'repositoryId'=$5`,
+        [...productBPlanKey, change.installationId, productBRepositoryId]));
+      assert.ok(typeof binding?.installation_id === 'string', 'Product B installation must be pinned in its stored plan');
+      boundArgs.installationId = binding.installation_id;
+    }
     const path = { scope: gogo, goalId: label, planId: 'plan-1' };
     const taskPath = { ...path, taskId: task.path.taskId };
     const run = { ...taskPath, executionRunId: 'run-1' };
@@ -96,7 +133,6 @@ export async function githubEffectGuardCases(t: TestContext, admin: ConnectionPo
         destination: manifest.destination, argumentSchemaVersion: manifest.argumentSchemaVersion } };
     const base = planAuthority([{ ...task, path: taskPath, baseRevision: expectedSha,
       allowedActions: [action] }]);
-    const environmentId = 'dev-fixture';
     const plan = { ...base.plan, path, requestedBy: owner, planning: { ...planningMetadata(base.plan, environmentId),
       repositories: [{ repositoryId: task.repositoryId, installationId: installations.gogo }] } };
     const digest = planDigest(plan);

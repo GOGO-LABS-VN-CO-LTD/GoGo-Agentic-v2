@@ -2,9 +2,9 @@ import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import type { PgContainer } from './pg-fixture.ts';
 import { goalEvidenceProofCases } from './goal-evidence-proof.ts';
 import { planSourceCases } from './plan-source.ts';
+import { untrustedInputCases } from './untrusted-input.ts';
 import { findingClosureCases } from './finding-closure.ts';
 import { successorCriticCases } from './successor-critic.ts';
-import { goalArtifactCollector } from '../../src/context/artifacts.ts';
 import { LegacyContextCollectorFixture as ContextCollector, LegacyCommandsFixture as Commands, LegacyOwnerReviewFixture as OwnerReview, LegacyBrainQueriesFixture as BrainQueries, LegacyReasoningStoreFixture as ReasoningStore } from '../fixtures/legacy-ingress.ts';
 import { BrainQueries as PolicyBrainQueries } from '../../src/persistence/brain.ts';
 import { Commands as PolicyCommands } from '../../src/persistence/commands.ts';
@@ -24,7 +24,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { requireReplanReconciliation } from '../../src/persistence/replan.ts';
-import { ArtifactEvidenceReader, registerGoalArtifact } from '../../src/context/artifacts.ts';
+import { ArtifactEvidenceReader, goalArtifactCollector, registerGoalArtifact } from '../../src/context/artifacts.ts';
 import type { GoalArtifactAccess } from '../../src/context/artifacts.ts';
 import { provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
 import type { DenialReceipt, EvidenceBinding, ScopedEvidence } from '../../src/context/collection.ts';
@@ -1312,6 +1312,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await suite.test('Scoped Goal trace readback', child => traceReadbackCases(child, admin, app, journal));
       await suite.test('#14 handoff trace preserves reference and epoch through expiry and resume replay',
         child => handoffTraceCase(child, admin, app, journal));
+      await untrustedInputCases(suite, admin, app, journal);
     } finally {
       await Promise.all([admin, app, runtimeAdmin, recover].map(close));
       await inspect(host, sql => sql.query('DROP DATABASE v2_s4a_ingress'));

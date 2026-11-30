@@ -1,0 +1,19 @@
+import { test } from 'node:test';
+import { postgresPool } from '../../../src/persistence/postgres.ts';
+import { g5EntryCase } from '../g5-entry.ts';
+import type { G5EntryVariant } from '../g5-entry.ts';
+
+export type G5EntryInput = { admin: string; app: string; variant: G5EntryVariant };
+
+process.once('message', ({ admin, app, variant }: G5EntryInput) => {
+  process.disconnect?.();
+  void test(variant, async t => {
+    const database = postgresPool(admin, 1);
+    const runtime = postgresPool(app, 2);
+    try {
+      await g5EntryCase(t, database, runtime, variant);
+    } finally {
+      await Promise.all([database.end(), runtime.end()]);
+    }
+  });
+});

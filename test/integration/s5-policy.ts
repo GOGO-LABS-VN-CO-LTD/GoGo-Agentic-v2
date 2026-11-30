@@ -209,7 +209,7 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     // usage_ledger allows one record per kind and invocation: the probe row is the settlement.
     else if (key === 'usage_ledger.kind' && suffix) row[name] = 'settlement';
     else if (ENUMS[key]) row[name] = ENUMS[key];
-    else if (NULLS.has(key) || (!column.notnull && !['lease_id', 'lease_epoch', 'task_id'].includes(name))) row[name] = null;
+    else if (NULLS.has(key) || (!column.notnull && !['lease_id', 'lease_epoch', 'task_id', 'invocation_id'].includes(name))) row[name] = null;
     else if (name === 'goal_id') row[name] = goalId;
     // The Goal's own create command is the inbox/outbox parent every seeded scope already holds.
     else if (name === 'command_id' || name === 'event_id') row[name] = `${goalId.replace(/-goal$/, '')}-create${suffix}`;

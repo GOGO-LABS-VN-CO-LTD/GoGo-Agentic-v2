@@ -48,7 +48,7 @@ export type LifecycleConfig = {
   workspaceLauncher?: Pick<DockerLauncher, 'stageG5' | 'verifyG5Container' | 'recoverG5Credentials'>;
 };
 export type StartSpec = { tenant: string; argv: readonly string[]; workspace?: {
-  root: string; credentialRef: string; worktreeGitLink: string; assertHeld(): Promise<void>;
+  root: string; credentialRef: string; worktreeGitLink: string; beginLaunch?(): Promise<void>; assertHeld(): Promise<void>;
 } };
 type Attach = Awaited<ReturnType<DockerClient>>;
 export type RunningProcess = { readonly identity: ProcessIdentity; readonly turn: Turn; readonly exited: Promise<Attach> };
@@ -254,6 +254,9 @@ export class ProcessLifecycle {
     if (!turn) {
       if (!workspace) return { kind: 'busy' };
       this.slots.recordUnstarted(this.#turn(record), attempt);
+      return { kind: 'ended', result: await this.#neverStarted(record, null) };
+    }
+    if (workspace?.beginLaunch && !await workspace.beginLaunch().then(() => true, () => false)) {
       return { kind: 'ended', result: await this.#neverStarted(record, null) };
     }
     if (await this.#daemon() !== this.config.daemonId) return { kind: 'ended', result: await this.#neverStarted(record, null) };

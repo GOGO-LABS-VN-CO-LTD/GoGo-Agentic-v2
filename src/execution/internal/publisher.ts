@@ -83,15 +83,53 @@ export class SandboxPublisher {
   async publish(input: {
     write: ExecutionWrite; target: PublishTarget; binding: WorkspaceBinding; attemptId: string;
     leases: WorkspaceLeaseCoordinator; store: SavedWorkStore; assertApproval: (sql: Sql) => Promise<void>;
+    runSql: <T>(work: (sql: Sql) => Promise<T>) => Promise<T>;
     stopped?: { root: string; receipt: StopResult };
   }): Promise<ExecutionSuccess | undefined> {
-    const { write, target, binding, attemptId, leases, store, assertApproval, stopped } = input;
+    const { write, target, binding, attemptId, leases, store, assertApproval, runSql, stopped } = input;
     const key = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
     const ref = 'refs/heads/g5/' + key;
     const base = write.baseRef.slice('refs/heads/'.length);
     const head = ref.slice('refs/heads/'.length);
     const intent = canonicalDigest({ write, target, binding, attemptId });
+    const { path } = binding;
+    const delivery = [scopeKey(path.scope), path.goalId, path.planId, path.taskId, path.executionRunId, key, attemptId];
+    const deliveryKey = '(scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)=($1,$2,$3,$4,$5,$6,$7)';
     const prior = this.#read(key);
+    if (!prior && !stopped) return undefined;
+    if (prior && prior.value.intent !== intent) throw new Error('publish_key_conflict');
+
+    const readAttempt = async (sql: Sql, sha: string) => {
+      const { rows: [row] } = await sql.query(`SELECT body, lease_id, lease_epoch::text FROM v2.delivery_attempts WHERE ${deliveryKey}`, delivery);
+      if (!row) return false;
+      if (row.lease_id !== binding.leaseId || Number(row.lease_epoch) !== binding.leaseEpoch
+          || canonicalDigest(row.body) !== canonicalDigest({ version: 1, kind: 'g5_publish', intent, sha })) {
+        throw new Error('publish_key_conflict');
+      }
+      return true;
+    };
+    const fence = { lockGoal: (sql: Sql) => sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR SHARE',
+      delivery.slice(0, 2)) };
+    const saveReceipt = async (result: ExecutionSuccess, current: z.infer<typeof prepared>, durable: boolean) => {
+      const validated = receipt.parse(result);
+      const digest = canonicalDigest(validated);
+      if (durable) await runSql(async sql => {
+        await sql.query(`INSERT INTO v2.effect_receipts
+          (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,status,evidence_id,evidence_revision,evidence_digest)
+          SELECT $1::text,$2::v2.id,$3::v2.id,$4::v2.id,$5::v2.id,$6::v2.id,$7::v2.id,
+            COALESCE(MAX(sequence),0)+1,'confirmed',$7::v2.id,1,$8::v2.digest
+          FROM v2.effect_receipts WHERE ${deliveryKey}
+          HAVING count(*) FILTER (WHERE status='confirmed')=0
+          ON CONFLICT DO NOTHING`, [...delivery, digest]);
+        const { rows } = await sql.query(`SELECT evidence_digest FROM v2.effect_receipts
+          WHERE ${deliveryKey} AND status='confirmed'`, delivery);
+        if (rows.length !== 1 || rows[0]?.evidence_digest !== digest) throw new Error('publish_readback_conflict');
+      });
+      this.#ledger(db => db.prepare('UPDATE g5_publish SET receipt=? WHERE key=?').run(JSON.stringify(validated), key));
+      const saved = store.read(binding, attemptId);
+      await leases.recordStop(binding, current.stop, saved.evidenceRef);
+      return validated;
+    };
 
     const observe = async (remote: PublishRemote, sha: string) => {
       const actual = await remote.readRef(ref);
@@ -101,33 +139,46 @@ export class SandboxPublisher {
       const pull = pulls[0];
       return { actual, result: pull && { status: 'published' as const, ...pull } };
     };
-    if (prior?.value.intent !== undefined && prior.value.intent !== intent) throw new Error('publish_key_conflict');
-    if (prior?.receipt) {
-      const { result } = await observe(await this.connect(target), prior.value.sha);
-      if (!result || canonicalDigest(result) !== canonicalDigest(prior.receipt)) throw new Error('publish_readback_missing');
-      // Recover a crash between durable confirmation and lease release.
-      const saved = store.read(binding, attemptId);
-      await leases.recordStop(binding, prior.value.stop, saved.evidenceRef);
-      return result;
-    }
-    if (!prior && !stopped) return undefined;
-
-    const completed = await leases.withMutation(binding, async (guard, sql) => {
-      let current = this.#read(key)?.value;
-      if (!current && stopped) {
-        const { receipt, root } = stopped;
-        if (receipt.outcome !== 'verified_stopped' || receipt.identity.attemptId !== attemptId
-            || receipt.observation.exitCode !== 0 || receipt.observation.hostProcesses !== 0) throw new Error('publish_stop_required');
-        const saved = store.read(binding, attemptId);
-        store.assertEvidence(binding, saved.evidenceRef, receipt);
-        current = prepared.parse({ intent, root, stop: receipt, sha: commitSavedFile(root, write, saved, dirname(this.ledgerPath)) });
-        this.#ledger(db => db.prepare('INSERT INTO g5_publish(key,prepared) VALUES (?,?)').run(key, JSON.stringify(current)));
+    const durable = prior ? await runSql(sql => readAttempt(sql, prior.value.sha)) : false;
+    let connected: PublishRemote | undefined;
+    // Read back durable deliveries before the mutation fence. Older callers only have SQLite dispatch evidence.
+    if (prior && (durable || prior.pullDispatched || prior.receipt)) {
+      connected = await this.connect(target);
+      const { result } = await observe(connected, prior.value.sha);
+      if (prior.receipt && (!result || canonicalDigest(result) !== canonicalDigest(prior.receipt))) {
+        throw new Error('publish_readback_missing');
       }
-      if (!current || current.intent !== intent) throw new Error('publish_key_conflict');
+      if (result) return saveReceipt(result, prior.value, durable);
+    }
+
+    const current = prior && durable ? prior.value
+      : await leases.withMutation(binding, async (_guard, sql) => {
+        let current = this.#read(key)?.value;
+        if (!current && stopped) {
+          const { receipt, root } = stopped;
+          if (receipt.outcome !== 'verified_stopped' || receipt.identity.attemptId !== attemptId
+              || receipt.observation.exitCode !== 0 || receipt.observation.hostProcesses !== 0) throw new Error('publish_stop_required');
+          const saved = store.read(binding, attemptId);
+          store.assertEvidence(binding, saved.evidenceRef, receipt);
+          current = prepared.parse({ intent, root, stop: receipt, sha: commitSavedFile(root, write, saved, dirname(this.ledgerPath)) });
+          this.#ledger(db => db.prepare('INSERT INTO g5_publish(key,prepared) VALUES (?,?)').run(key, JSON.stringify(current)));
+        }
+        if (!current || current.intent !== intent) throw new Error('publish_key_conflict');
+        if (await readAttempt(sql, current.sha)) return current;
+        await assertApproval(sql);
+        const body = { version: 1, kind: 'g5_publish', intent, sha: current.sha };
+        await sql.query(`INSERT INTO v2.action_intents(scope_id,goal_id,plan_id,task_id,run_id,action_id,body)
+          VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...delivery.slice(0, 6), { ...body, path, logicalActionId: key, state: 'recorded' }]);
+        await sql.query(`INSERT INTO v2.delivery_attempts
+          (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,body,lease_id,lease_epoch)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,1,$8,$9,$10)`, [...delivery, body, binding.leaseId, binding.leaseEpoch]);
+        return current;
+      }, undefined, fence);
+    const completed = await leases.withMutation(binding, async (guard, sql) => {
       const saved = store.read(binding, attemptId);
       store.assertEvidence(binding, saved.evidenceRef, current.stop);
       const { sha, root } = current;
-      const remote = await this.connect(target);
+      const remote = connected ?? await this.connect(target);
       let observation = await observe(remote, sha);
       const assertBase = async () => {
         if (await remote.readRef(write.baseRef) !== write.baseSha) throw new Error('publish_base_changed');
@@ -153,11 +204,8 @@ export class SandboxPublisher {
         observation = await observe(remote, sha);
       }
       if (!observation.result) throw new Error('publish_pr_unconfirmed');
-      this.#ledger(db => db.prepare('UPDATE g5_publish SET receipt=? WHERE key=?').run(JSON.stringify(receipt.parse(observation.result)), key));
-      return { result: observation.result, stop: current.stop, evidence: saved.evidenceRef };
-    }, undefined, { lockGoal: sql => sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR SHARE',
-      [scopeKey(binding.path.scope), binding.path.goalId]) });
-    await leases.recordStop(binding, completed.stop, completed.evidence);
-    return completed.result;
+      return observation.result;
+    }, undefined, fence);
+    return saveReceipt(completed, current, true);
   }
 }

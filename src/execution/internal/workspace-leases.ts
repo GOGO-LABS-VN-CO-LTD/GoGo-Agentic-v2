@@ -14,7 +14,8 @@ import { WorkspaceBindingSchema } from './worktrees.ts';
 import type { WorkspaceBinding } from './worktrees.ts';
 
 export type LeaseClaim = { binding: WorkspaceBinding; execution: AgentExecution; lease: Lease };
-export type LeaseClaimResult = { kind: 'claimed'; epoch: number } | { kind: 'busy'; holder: string; epoch: number };
+export type LeaseClaimResult = { kind: 'claimed'; epoch: number } | { kind: 'busy'; holder: string; epoch: number }
+  | { kind: 'never_started' };
 
 export interface SavedWorkEvidenceAuthority {
   assertEvidence(binding: WorkspaceBinding, evidence: EvidenceRef, receipt: StopResult): void;
@@ -55,7 +56,7 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
     return this.broker.run(this.context, { purpose, action: 'read' }, work);
   }
 
-  claim(input: LeaseClaim, beforeClaim?: () => void): Promise<LeaseClaimResult> {
+  claim(input: LeaseClaim, beforeClaim?: (sql: Sql) => void | Promise<void>, launchIntent?: string): Promise<LeaseClaimResult> {
     const binding = WorkspaceBindingSchema.parse(input.binding);
     const execution = AgentExecutionSchema.parse(input.execution);
     let lease = LeaseSchema.parse(input.lease);
@@ -86,25 +87,50 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
         credentialId: binding.credentialRef, repositoryId: binding.repositoryId,
         worktreeId: binding.worktreeId, leaseId: binding.leaseId };
       if (canonicalDigest(provisioned) !== canonicalDigest(expected)) throw new Error('workspace_binding_mismatch');
-      const active = await sql.query(`SELECT body FROM v2.leases
+      const active = await sql.query(`SELECT body, launch_intent, launch_started, expires_at <= clock_timestamp() AS expired FROM v2.leases
         WHERE scope_id=$1 AND worktree_id=$2 AND state <> 'released' FOR UPDATE`, [scope, binding.worktreeId]);
       if (active.rowCount) {
-        const holder = leaseBody(active.rows[0]!);
-        return { kind: 'busy', holder: holder.path.executionRunId, epoch: holder.epoch };
+        const row = active.rows[0]!;
+        const holder = leaseBody(row);
+        if (holder.state !== 'held' || row.expired !== true || row.launch_intent === null || row.launch_started !== false) {
+          return { kind: 'busy', holder: holder.path.executionRunId, epoch: holder.epoch };
+        }
+        // A pending intent could not pass beginLaunch under these same locks.
+        await sql.query(`UPDATE v2.leases SET state='released', body=$4
+          WHERE (scope_id,lease_id,epoch)=($1,$2,$3)`, [scope, holder.leaseId, holder.epoch, { ...holder, state: 'released' }]);
       }
       const history = await sql.query('SELECT COALESCE(MAX(epoch),0)::text AS epoch FROM v2.leases WHERE scope_id=$1 AND worktree_id=$2',
         [scope, binding.worktreeId]);
       const previous = Number(history.rows[0]?.epoch ?? 0);
-      if (lease.epoch <= previous) throw new Error('lease_epoch_not_monotonic');
-      beforeClaim?.();
+      if (lease.epoch <= previous) {
+        if (launchIntent !== undefined && (await sql.query(`SELECT 1 FROM v2.leases
+          WHERE (scope_id,goal_id,plan_id,task_id,run_id,lease_id,epoch,launch_intent)=($1,$2,$3,$4,$5,$6,$7,$8)
+            AND state='released' AND NOT launch_started`, [...fields(binding), binding.leaseId, lease.epoch, launchIntent])).rowCount) {
+          await this.#assertExecution(sql, binding, lease);
+          return { kind: 'never_started' };
+        }
+        throw new Error('lease_epoch_not_monotonic');
+      }
+      await beforeClaim?.(sql);
       const key = fields(binding);
       await sql.query(`INSERT INTO v2.executions(scope_id,goal_id,plan_id,task_id,run_id,body)
         VALUES ($1,$2,$3,$4,$5,$6)`, [...key, execution]);
       await sql.query(`INSERT INTO v2.leases
-        (scope_id,goal_id,plan_id,task_id,run_id,worktree_id,lease_id,epoch,scope_epoch,state,expires_at,body)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-      [...key, lease.worktreeId, lease.leaseId, lease.epoch, lease.scopeEpoch, lease.state, lease.expiresAt, lease]);
+        (scope_id,goal_id,plan_id,task_id,run_id,worktree_id,lease_id,epoch,scope_epoch,state,expires_at,body,launch_intent)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+      [...key, lease.worktreeId, lease.leaseId, lease.epoch, lease.scopeEpoch, lease.state, lease.expiresAt, lease, launchIntent ?? null]);
       return { kind: 'claimed', epoch: lease.epoch };
+    }, launchIntent === undefined ? 'command' : 'execution');
+  }
+
+  beginLaunch(bindingInput: WorkspaceBinding, attemptId: string): Promise<void> {
+    const binding = WorkspaceBindingSchema.parse(bindingInput);
+    return this.#run(binding, async sql => {
+      await this.#requireMutation(sql, binding);
+      const result = await sql.query(`UPDATE v2.leases SET launch_started=true
+        WHERE (scope_id,lease_id,epoch,launch_intent)=($1,$2,$3,$4) AND NOT launch_started
+          AND expires_at > clock_timestamp()`, [scopeKey(binding.path.scope), binding.leaseId, binding.leaseEpoch, attemptId]);
+      if (result.rowCount !== 1) throw new Error('launch_intent_unavailable');
     });
   }
 

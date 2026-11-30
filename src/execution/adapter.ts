@@ -197,7 +197,8 @@ export function configureExecution(deployment: ExecutionDeployment): void {
       const assertApproval = () => admission.check!();
       const leases = new WorkspaceLeaseCoordinator(principals.transactions, context, stops, store);
       const publish = { write, target, binding: bound, attemptId: expected.attemptId, leases, store,
-        assertApproval: (sql: Sql) => currentApprovalIn(sql, context) };
+        assertApproval: (sql: Sql) => currentApprovalIn(sql, context),
+        runSql: <T>(work: (sql: Sql) => Promise<T>) => principals.transactions.run(context, { purpose: 'execution', action: 'read' }, work) };
       const existing = await publisher.publish(publish);
       if (existing) return existing;
 
@@ -232,17 +233,20 @@ export function configureExecution(deployment: ExecutionDeployment): void {
             credentialId: bound.credentialRef, repositoryId: bound.repositoryId, worktreeId: bound.worktreeId, leaseId: bound.leaseId } },
         lease: { version: 1, path, leaseId: bound.leaseId, holder: context.principal.subject, worktreeId: bound.worktreeId,
           epoch: bound.leaseEpoch, scopeEpoch: expected.scopeEpoch, state: 'held', acquiredAt: new Date(now).toISOString(),
-          expiresAt: new Date(now + timeoutMs).toISOString() } }, () => {
+          expiresAt: new Date(now + timeoutMs).toISOString() } }, async sql => {
         registry.bindingFor(path.scope, bound);
         gitLink = worktreeGitLink(root);
         assertCleanWorktree(root, write.baseSha);
-      });
+        await currentApprovalIn(sql, context);
+      }, expected.attemptId);
+      if (claim.kind === 'never_started') return { status: 'blocked', reason: 'never_started' };
       if (claim.kind === 'busy') return { status: 'busy', holder: claim.holder, epoch: claim.epoch };
 
       let receipt: StopResult;
       let completed = false;
       const started = await lifecycle.start(admission, { tenant: canonicalDigest(path.scope), argv, workspace: { root,
-        credentialRef: bound.credentialRef, worktreeGitLink: gitLink, assertHeld: async () => { await assertApproval(); await leases.requireMutation(bound); } } });
+        credentialRef: bound.credentialRef, worktreeGitLink: gitLink, beginLaunch: () => leases.beginLaunch(bound, expected.attemptId),
+        assertHeld: async () => { await assertApproval(); await leases.requireMutation(bound); } } });
       if (started.kind === 'busy') return { status: 'blocked', reason: 'provider_busy' };
       if (started.kind === 'ended') receipt = started.result;
       else {

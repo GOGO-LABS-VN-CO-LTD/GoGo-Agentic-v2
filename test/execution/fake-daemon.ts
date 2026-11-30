@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { SLOT_LABEL } from '../../src/execution/internal/process-lifecycle.ts';
+import { ATTEMPT_LABEL, SLOT_LABEL, SUPERVISOR_ENTRY } from '../../src/execution/internal/process-lifecycle.ts';
 import type { DockerClient } from '../../src/launcher/docker.ts';
 
 type Result = Awaited<ReturnType<DockerClient>>;
-type Container = { id: string; labels: Record<string, string>; running: boolean; startedAt: string; exitCode: number; gated: boolean; output?: Result; done?: (r: Result) => void };
+type Container = { createArgs: string[]; id: string; labels: Record<string, string>; running: boolean; startedAt: string; exitCode: number; gated: boolean; output?: Result; done?: (r: Result) => void };
 export const image = `sha256:${'a'.repeat(64)}`;
 export const bootId = '0d4f7a9e-1111-4c2b-9a3e-5f6a7b8c9d0e';
 export const limits = { startMs: 1_000, graceMs: 100, verifyMs: 1_000, heartbeatMs: 100, runMs: 60_000 };
@@ -12,6 +12,7 @@ export const ok = (output = ''): Result => ({ code: 0, output, interrupted: fals
 export type Faults = {
   beforeRemove?: () => Promise<void>; exitAfterRelease?: number; create?: 'interrupted' | 'reject'; signal?: number; signalExits?: boolean; rmLost?: boolean; rmAckLost?: boolean;
   heartbeat?: () => number; onInspect?: () => void;
+  inspectFault?: 'mount' | 'identity';
   malformedInspect?: boolean; malformedInventory?: boolean;
   ignoreTerm?: boolean; daemonId?: string; onInfo?: () => void; supervisorState?: string; release?: number; onRelease?: () => void; signalLostAndRemoved?: boolean;
 };
@@ -35,7 +36,7 @@ export function daemon(faults: Faults = {}) {
       if (faults.create === 'reject') return Promise.resolve({ code: 125, output: '', interrupted: false, stderr: 'rejected' });
       const labels = Object.fromEntries(rest.flatMap((value, i) => rest[i - 1] === '--label' ? [value.split('=') as [string, string]] : []));
       const id = randomUUID().replaceAll('-', '').padEnd(64, '0');
-      containers.set(id, { id, labels, running: false, startedAt: '0001-01-01T00:00:00Z', exitCode: 0, gated: true });
+      containers.set(id, { createArgs: rest, id, labels, running: false, startedAt: '0001-01-01T00:00:00Z', exitCode: 0, gated: true });
       return Promise.resolve(ok(id + '\n'));
     }
     if (command === 'container' && rest[0] === 'ls') {
@@ -48,8 +49,26 @@ export function daemon(faults: Faults = {}) {
       faults.onInspect?.();
       if (!c) return Promise.resolve({ code: 1, output: '[]', interrupted: false,
         stderr: `Error: No such container: ${argv.at(-1)}` });
-      return Promise.resolve(ok(JSON.stringify([{ Id: c.id, Image: image, Name: '/x', Config: { Labels: c.labels },
-        State: { Pid: faults.malformedInspect ? String(c.running ? 710 : 0) : c.running ? 710 : 0,
+      const args = c.createArgs;
+      const bind = args.find(value => value.startsWith('type=bind,src=') && value.endsWith(',dst=/repo'));
+      const source = bind?.slice('type=bind,src='.length, -',dst=/repo'.length);
+      const labels = faults.inspectFault === 'identity' ? { ...c.labels, [ATTEMPT_LABEL]: 'other-attempt' } : c.labels;
+      const tmpfs: Record<string, string> = {};
+      for (const [index, arg] of args.entries()) {
+        const separator = arg.indexOf(':');
+        if (args[index - 1] === '--tmpfs' && separator !== -1) tmpfs[arg.slice(0, separator)] = arg.slice(separator + 1);
+      }
+      return Promise.resolve(ok(JSON.stringify([{ Id: c.id, Image: image, Name: '/' + args[args.indexOf('--name') + 1],
+        Config: { Labels: labels, User: args[args.indexOf('--user') + 1], WorkingDir: '/repo',
+          Entrypoint: ['node', '--disable-warning=ExperimentalWarning', '--experimental-strip-types', SUPERVISOR_ENTRY],
+          Cmd: args.slice(args.indexOf(image) + 1) },
+        Mounts: source ? [{ Type: 'bind', Source: faults.inspectFault === 'mount' && c.running ? '/wrong-worktree' : source,
+          Destination: '/repo', RW: true, Propagation: 'rprivate' }] : [],
+        HostConfig: { ReadonlyRootfs: true, NetworkMode: 'none', CapDrop: ['ALL'], CapAdd: null,
+          SecurityOpt: ['no-new-privileges=true'], Memory: 512 * 1024 * 1024, NanoCpus: 1_000_000_000, PidsLimit: 64,
+          Ulimits: [{ Name: 'nofile', Soft: 256, Hard: 256 }],
+          Tmpfs: tmpfs },
+        State: { OOMKilled: false, Pid: faults.malformedInspect ? String(c.running ? 710 : 0) : c.running ? 710 : 0,
           Running: c.running, ExitCode: c.exitCode, StartedAt: c.startedAt } }])));
     }
     if (!c) return Promise.resolve({ code: 1, output: '', interrupted: false, stderr: 'missing' });

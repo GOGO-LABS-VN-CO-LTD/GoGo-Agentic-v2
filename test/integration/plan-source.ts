@@ -1,9 +1,9 @@
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import type { TestContext } from 'node:test';
 import { goalArtifactCollector, provisionGoalArtifact } from '../../src/context/artifacts.ts';
-import type { GoalArtifactAccess } from '../../src/context/artifacts.ts';
+import type { GoalArtifact, GoalArtifactAccess } from '../../src/context/artifacts.ts';
 import { provenanceManifest } from '../../src/context/collection.ts';
 import type { ScopedEvidence } from '../../src/context/collection.ts';
 import { planDigest, sha256 } from '../../src/contracts/digests.ts';
@@ -156,9 +156,18 @@ export async function planSourceCases(t: TestContext, admin: ConnectionPool, app
 export async function provisionPlanSources(admin: ConnectionPool, app: ConnectionPool, journal: DenialAuthority,
   ownerContext: TenantContext,
   sources: readonly { path: GoalPath; evidenceId: string; bytes: Buffer }[], workerContext?: TenantContext) {
+  const { artifacts, encryption, ...fixture } = await preparePlanSources(admin, app, journal, ownerContext, sources, workerContext);
+  for (const artifact of artifacts) await provisionGoalArtifact(admin, encryption, artifact);
+  return fixture;
+}
+
+export async function preparePlanSources(admin: ConnectionPool, app: ConnectionPool, journal: DenialAuthority,
+  ownerContext: TenantContext,
+  sources: readonly { path: GoalPath; evidenceId: string; bytes: Buffer }[], workerContext?: TenantContext) {
   const owner = ownerContext.principal.subject;
   const scope = ProductSchema.parse(ownerContext.principal.scope);
-  const brain = { version: 1, kind: 'product', scope, brainId: 'fixture', ownerPrincipalId: owner.principalId, keyId: 'plan-source-key' };
+  const brain = { version: 1, kind: 'product', scope, brainId: 'fixture', ownerPrincipalId: owner.principalId,
+    keyId: `plan-source-${randomUUID()}` };
   const origin = { kind: 'file', repositoryId: sourceRepository, installationId: sourceInstallation,
     sourceRevision, locator: 'src/export.ts' } as const;
   const bound = sources.map(({ path, evidenceId, bytes }) => {
@@ -210,10 +219,8 @@ export async function provisionPlanSources(admin: ConnectionPool, app: Connectio
   });
   const encryptionKey = randomBytes(32);
   const encryption = new ArtifactEncryption(() => Promise.resolve(encryptionKey));
-  for (const { document, ...artifact } of bound) {
-    await provisionGoalArtifact(admin, encryption, { ...artifact, documents: [{ document, revision: 1 }] });
-  }
+  const artifacts: GoalArtifact[] = bound.map(({ document, ...artifact }) => ({ ...artifact, documents: [{ document, revision: 1 }] }));
   const decrypt = encryption.open.bind(encryption);
-  return { artifactAccess, collector: goalArtifactCollector(fixtureBroker(app, journal), decrypt, artifactAccess), decrypt,
+  return { artifacts, encryption, artifactAccess, collector: goalArtifactCollector(fixtureBroker(app, journal), decrypt, artifactAccess), decrypt,
     refs: bound.map(({ evidence }) => evidence) };
 }

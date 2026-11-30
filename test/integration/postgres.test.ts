@@ -1,6 +1,7 @@
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import type { PgContainer } from './pg-fixture.ts';
 import { planSourceCases } from './plan-source.ts';
+import { successorCriticCases } from './successor-critic.ts';
 import { goalArtifactCollector } from '../../src/context/artifacts.ts';
 import { LegacyContextCollectorFixture as ContextCollector, LegacyCommandsFixture as Commands, LegacyOwnerReviewFixture as OwnerReview, LegacyBrainQueriesFixture as BrainQueries, LegacyReasoningStoreFixture as ReasoningStore } from '../fixtures/legacy-ingress.ts';
 import { BrainQueries as PolicyBrainQueries } from '../../src/persistence/brain.ts';
@@ -412,6 +413,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   };
   await restoreMain('test', head => Promise.resolve(assert.equal(head.sequence, 0)));
   await planSourceCases(t, admin, app, journal);
+  await successorCriticCases(t, admin, app, journal);
 
   async function issueFixtureContext(context: TenantContext, db = admin, authority = journal) {
     await provision(db, sql => seedFixtureIdentity(sql, context));

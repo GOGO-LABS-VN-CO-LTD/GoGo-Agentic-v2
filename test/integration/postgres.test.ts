@@ -146,6 +146,7 @@ void test('PostgreSQL container builder receives 1 vCPU and 1 GiB', async () => 
 const principals = {
   company: { scope: organization, role: 'admin', actorId: 'company-admin', principalId: 'company-admin' },
   gogo: { scope: gogo, role: 'owner', actorId: 'gogo-member', principalId: 'gogo-member' },
+  peer: { scope: gogo, role: 'owner', actorId: 'gogo-peer', principalId: 'gogo-peer' },
   admission: { scope: gogo, role: 'service', actorId: 'gogo-admission', principalId: 'gogo-admission' },
   b: { scope: productB, role: 'employee', actorId: 'product-b-member', principalId: 'product-b-member' },
   personal: { scope: personal, role: 'owner', actorId: 'personal-owner', principalId: 'personal-owner' },
@@ -5241,6 +5242,21 @@ void test('PostgreSQL + pgvector persistence and restore', {
         { code: '42501' });
         assert.deepEqual(await readImport(candidate, contexts.gogo), []);
       });
+      await suite.test('receipt writer requires the goal owner on a non-worker channel', async () => {
+        const write = (identity: TenantContext) => withImportCaller(candidate, identity, (broker, caller) =>
+          broker.run(caller, control, async sql => {
+            const binding = await sql.query("SELECT v2.owned($1, 'command') AS allowed", [scopeKey(gogo)]);
+            assert.equal(binding.rows[0]?.allowed, true);
+            const result = await sql.query('SELECT v2.write_v1_import_receipt($1,$2,$3,$4,$5,$6) AS disposition',
+              [...goalKey, plan.path.planId, canonicalize(1, importManifest), recordBytes, canonicalLegacyManifest]);
+            return result.rows[0]?.disposition;
+          }));
+        const denial = { code: '42501', message: 'goal_owner_required' };
+        await assert.rejects(write(authenticate('peer')), denial);
+        await assert.rejects(write(contexts.worker), denial);
+        assert.deepEqual(await readImport(candidate, contexts.gogo), []);
+        assert.equal(await write(contexts.gogo), 'eligible');
+      });
       const disposition = await callImport(candidate, v1Journal);
       await checkImport(candidate, before, v1Journal.expected.disposition);
       assert.equal(disposition, v1Journal.expected.disposition);
@@ -5480,6 +5496,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
         await seed(db);
         await restoreCopy(original, originalJournal, 0);
         await provision(db, async sql => {
+          await seedFixtureIdentity(sql, authenticate('peer'));
+          await seedFixtureIdentity(sql, contexts.worker);
           const company = principals.company;
           await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['reason']::v2.id[]
             WHERE (scope_id,actor_id,principal_id)=($1,$2,$3)`, [scopeKey(company.scope), company.actorId, company.principalId]);

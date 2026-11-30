@@ -1,0 +1,268 @@
+import { z } from 'zod';
+import { canonicalDigest, planDigest } from '../contracts/digests.ts';
+import { ApprovalSchema } from '../contracts/domain.ts';
+import { ExecutionRequestSchema, sandboxPublishArguments } from '../contracts/execution.ts';
+import type { ExecutionRequest, StopResult } from '../contracts/execution.ts';
+import { GrantRefSchema } from '../contracts/expansion.ts';
+import type { TenantContext } from '../contracts/identity.ts';
+import { id, sameScope, sameSubject, SubjectSchema } from '../contracts/scope.ts';
+import { loadPlan, readGoalHead } from '../persistence/commands.ts';
+import { PolicyDenied, PolicyGate, PolicyProofDenied, PrincipalBroker } from '../persistence/policy.ts';
+import { scopeKey } from '../persistence/postgres.ts';
+import type { ConnectionPool, DenialAuthority, DeploymentPolicy, Sql } from '../persistence/postgres.ts';
+import { dockerClient, DockerLauncher } from '../launcher/docker.ts';
+import { ProviderSlots } from '../launcher/slots.ts';
+import { g5CodexArgs } from '../reasoning/routes.ts';
+import type { ExecutionOutcome } from './index.ts';
+import { ExecutionInventory } from './internal/inventory.ts';
+import { githubInstallationTokens, sandboxGitHub } from './internal/github-publish.ts';
+import { ProcessLifecycle } from './internal/process-lifecycle.ts';
+import type { LifecycleConfig } from './internal/process-lifecycle.ts';
+import { SandboxPublisher } from './internal/publisher.ts';
+import type { PublishConnection, PublishTarget } from './internal/publisher.ts';
+import { InventoryStopAuthority, SavedWorkStore } from './internal/saved-work.ts';
+import { WorkspaceLeaseCoordinator } from './internal/workspace-leases.ts';
+import { assertCleanWorktree, TrustedWorkspaceRegistry, WorkspaceBindingSchema, worktreeGitLink } from './internal/worktrees.ts';
+import type { WorkspaceManifestEntry } from './internal/worktrees.ts';
+import { denyExecutionPolicy, withAdmission } from './policy.ts';
+import type { Admission, ExecutionPolicyPort } from './policy.ts';
+
+type Binding = Readonly<{ policy: ExecutionPolicyPort; execute: (admission: Admission) => Promise<ExecutionOutcome> }>;
+const denied: Binding = { policy: denyExecutionPolicy, execute: () => Promise.reject(new Error('execution_effect_unreachable')) };
+let binding = denied;
+
+export function executionBinding(): Binding { return binding; }
+
+export type ExecutionDeployment = {
+  pool: ConnectionPool;
+  policy: DeploymentPolicy;
+  journal: DenialAuthority;
+  credentials: { externalId: string; sessionId: string };
+  verify: ConstructorParameters<typeof PrincipalBroker<ExecutionDeployment['credentials']>>[3];
+  subject: z.infer<typeof SubjectSchema>;
+  request: ExecutionRequest;
+  workspace: WorkspaceManifestEntry;
+  queueId: string;
+  agentId: string;
+  agentGrant: z.infer<typeof GrantRefSchema>;
+  approvalGrantPolicyVersion: string;
+  prompt: string;
+  timeoutMs: number;
+  inventoryRoot: string;
+  artifactRoot: string;
+  ledgerPath: string;
+  target: PublishTarget;
+  connect: PublishConnection;
+  createLifecycle(inventory: ExecutionInventory): Pick<ProcessLifecycle, 'start' | 'supervise' | 'reconcileFinished'>;
+};
+
+// The trusted deployment preload calls this with a pinned image, a dedicated daemon and a
+// narrowly installed App. No transport or runtime selector is accepted from submitExecution.
+export function configureSandboxExecution(deployment: Omit<ExecutionDeployment, 'createLifecycle' | 'connect'> & {
+  runtime: Omit<LifecycleConfig, 'workspaceLauncher'>;
+  docker: { binary: string; socket: string };
+  launcher: ConstructorParameters<typeof DockerLauncher>[1];
+  slotPath: string;
+  github: { appId: string; privateKey(): Promise<string> };
+}): void {
+  const { runtime, github, launcher } = deployment;
+  const credential = launcher.g5Credential;
+  if (!credential || credential.tenant !== canonicalDigest(deployment.request.path.scope)
+      || credential.credentialRef !== deployment.workspace.credentialRef || process.getuid?.() !== 502
+      || process.platform === 'darwin' && !runtime.processProbe
+      || launcher.daemonId !== runtime.daemonId || launcher.image !== runtime.image) {
+    throw new Error('execution_runtime_binding_required');
+  }
+  const docker = dockerClient(deployment.docker.binary, deployment.docker.socket);
+  let launcherRuntime: DockerLauncher | undefined;
+  const getLauncher = () => launcherRuntime ??= new DockerLauncher(docker, launcher);
+  configureExecution({ ...deployment, connect: sandboxGitHub(githubInstallationTokens(github.appId, () => github.privateKey())),
+    createLifecycle: inventory => new ProcessLifecycle(docker, new ProviderSlots(deployment.slotPath), inventory, {
+      ...runtime, workspaceLauncher: {
+        stageG5: async (...args) => getLauncher().stageG5(...args),
+        verifyG5Container: async expected => getLauncher().verifyG5Container(expected),
+        recoverG5Credentials: async nonce => getLauncher().recoverG5Credentials(nonce),
+      },
+    }) });
+}
+
+export function configureExecution(deployment: ExecutionDeployment): void {
+  if (binding !== denied) throw new Error('execution_binding_already_configured');
+  const expected = ExecutionRequestSchema.parse(deployment.request);
+  const write = expected.write;
+  const entry = deployment.workspace;
+  if (expected.operation !== 'start' || expected.provider !== 'codex' || expected.role !== 'builder' || !write
+      || write.baseSha !== entry.baseOid || write.baseRef !== entry.canonicalRef || expected.repositoryId !== entry.repositoryId
+      || entry.allowedPaths.length !== 1 || entry.allowedPaths[0] !== write.file
+      || entry.allowedPathsDigest !== canonicalDigest([write.file]) || !sameScope(expected.path.scope, entry.scope)
+      || expected.worktreeId !== entry.worktreeId) throw new Error('execution_deployment_invalid');
+  const target = z.strictObject({ repositoryId: z.int().positive(), installationId: z.int().positive(),
+    owner: z.string().regex(/^[A-Za-z0-9-]+$/u), repo: z.string().regex(/^[A-Za-z0-9_.-]+$/u) }).parse(deployment.target);
+  const credentials = { ...deployment.credentials };
+  const subject = SubjectSchema.parse(deployment.subject);
+  const agentGrant = GrantRefSchema.parse(deployment.agentGrant);
+  const agentId = id.parse(deployment.agentId);
+  const grantPolicyVersion = id.parse(deployment.approvalGrantPolicyVersion);
+  const argv = g5CodexArgs(deployment.prompt);
+  const timeoutMs = z.int().min(1_000).max(3_600_000).parse(deployment.timeoutMs);
+  const principals = new PrincipalBroker(deployment.pool, deployment.journal, deployment.policy, deployment.verify);
+  const gate = new PolicyGate(principals);
+  const registry = new TrustedWorkspaceRegistry([entry]);
+  const bound = WorkspaceBindingSchema.parse({ version: 1, path: expected.path, repositoryId: entry.repositoryId,
+    canonicalRef: entry.canonicalRef, baseOid: entry.baseOid, queueId: deployment.queueId, worktreeId: entry.worktreeId,
+    sessionId: expected.sessionId, credentialRef: entry.credentialRef, leaseId: expected.leaseId, leaseEpoch: expected.leaseEpoch,
+    allowedPathsDigest: entry.allowedPathsDigest });
+  const { path } = expected;
+  const scope = scopeKey(path.scope);
+  const expectedDigest = canonicalDigest(expected);
+  const inventory = new ExecutionInventory(deployment.inventoryRoot);
+  const stops = new InventoryStopAuthority(inventory);
+  const store = new SavedWorkStore(deployment.artifactRoot, path.scope, registry, stops);
+  const lifecycle = deployment.createLifecycle(inventory);
+  const publisher = new SandboxPublisher(deployment.ledgerPath, deployment.connect);
+  const contexts = new WeakMap<Admission, TenantContext>();
+
+  const currentApprovalIn = async (sql: Sql, context: TenantContext, replay = false) => {
+    const request = { version: 1 as const, operation: 'agent.use' as const, purpose: 'execution',
+      resource: { kind: 'agent' as const, resourceId: agentId, scope: path.scope }, grant: agentGrant, correlationId: expected.attemptId };
+    await gate.checkIn(sql, context, request, { kind: 'explain' }, { load: async (_sql, _request, { now }) => {
+      if (replay) return {};
+      const fail = (): never => { throw new PolicyProofDenied('current_owner_approval_required'); };
+      const head = await readGoalHead(sql, { scope: path.scope, goalId: path.goalId }, principals.environmentId);
+      if (head.plan_id !== path.planId || head.scope_epoch !== expected.scopeEpoch || !head.admission_open
+          || head.workflow_fenced || head.recovery_readback || head.workflow_phase && head.workflow_phase !== 'executing') fail();
+      const { plan, owner } = await loadPlan(sql, context, path, head);
+      const task = plan.tasks.find(item => item.path.taskId === path.taskId);
+      if (!task || ['high', 'critical'].some(risk => plan.risk === risk || task.risk === risk)
+          || task.repositoryId !== bound.repositoryId || task.baseRevision !== write.baseSha
+          || canonicalDigest(task.allowedPaths) !== bound.allowedPathsDigest || planDigest(plan) !== expected.planDigest
+          || plan.scopeEpoch !== expected.scopeEpoch
+          || !plan.planning?.repositories.some(repo => repo.repositoryId === bound.repositoryId
+            && repo.installationId === String(target.installationId))
+          || (await sql.query('SELECT 1 FROM v2.task_fences WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)',
+            [scope, path.goalId, path.planId, path.taskId])).rowCount) fail();
+      const publishAction = task?.allowedActions.find(action => action.argumentsDigest === sandboxPublishArguments(write, target.repositoryId)
+        && action.capability.action === 'dispatch' && action.capability.purpose === 'execution'
+        && action.capability.resource.kind === 'repository' && action.capability.resource.resourceId === bound.repositoryId
+        && sameScope(action.capability.resource.scope, path.scope) && !action.capability.exportAllowed);
+      if (!publishAction) return fail();
+      const repositoryGrant = publishAction.grant;
+      const builder = context.principal.subject;
+      const repositoryAllowed = await sql.query(`SELECT v2.control_grant($1,$2,$3,$4,$5,$6,'repository',$7,
+        'dispatch','execution',$8,NULL,NULL,NULL,NULL) AS allowed`, [scope, repositoryGrant.grantId,
+        repositoryGrant.revision, repositoryGrant.revokeEpoch, builder.actorId, builder.principalId, bound.repositoryId,
+        publishAction.capability.capabilityId]);
+      if (repositoryAllowed.rows[0]?.allowed !== true) fail();
+      const approvals = (await sql.query(`SELECT DISTINCT ON (task_id) body FROM v2.approvals
+        WHERE (scope_id,goal_id,plan_id)=($1,$2,$3) AND (task_id IS NULL OR task_id=$4)
+          AND body->>'decision' IN ('approve','reject') ORDER BY task_id, decision_sequence DESC`,
+      [scope, path.goalId, path.planId, path.taskId])).rows.map(row => ApprovalSchema.parse(row.body));
+      const approval = approvals.find(row => row.taskId === null);
+      const taskApproval = approvals.find(row => row.taskId === path.taskId);
+      if (!approval || approval.approvalId !== expected.approvalId || approval.decision !== 'approve'
+          || taskApproval?.decision === 'reject' || !sameSubject(approval.owner, owner)
+          || approval.planDigest !== expected.planDigest || approval.scopeEpoch !== expected.scopeEpoch
+          || approval.effectiveConfigDigest !== plan.effectiveConfigDigest || approval.grantSnapshotDigest !== plan.grantSnapshotDigest
+          || approval.planRevision !== plan.revision || Date.parse(approval.decidedAt) > Date.parse(now)) return fail();
+      const grant = approval.authorization;
+      const live = await sql.query(`SELECT v2.control_grant($1,$2,$3,$4,$5,$6,'approval',$7,'approve','owner-review',$8,$9,$10,$7,NULL)
+        AS allowed`, [scope, grant.grantId, grant.revision, grant.revokeEpoch, owner.actorId, owner.principalId, path.planId,
+        plan.approvalCapabilityId, grantPolicyVersion, path.goalId]);
+      if (live.rows[0]?.allowed !== true) fail();
+      return {};
+    } });
+  };
+  const currentApproval = (context: TenantContext, replay = false) =>
+    principals.transactions.run(context, { purpose: 'execution', action: 'read' }, sql => currentApprovalIn(sql, context, replay));
+
+  binding = Object.freeze({
+    policy: { async authorize(request, effect) {
+      if (canonicalDigest(request) !== expectedDigest) return { admitted: false, reason: 'approval_required' };
+      try {
+        const context = await principals.resolve(credentials, path.scope);
+        if (context.channel !== 'worker' || context.principal.role !== 'service' || context.sessionId !== expected.sessionId
+            || !sameSubject(context.principal.subject, subject)) return { admitted: false, reason: 'approval_required' };
+        await currentApproval(context, publisher.hasAttempt(write, target));
+        return { admitted: true, value: await withAdmission(request, admission => {
+          contexts.set(admission, context);
+          return effect(admission);
+        }, () => currentApproval(context)) };
+      } catch (error) {
+        if (error instanceof PolicyDenied) return { admitted: false, reason: 'approval_required' };
+        throw error;
+      }
+    } },
+    async execute(admission): Promise<ExecutionOutcome> {
+      const context = contexts.get(admission)!;
+      const assertApproval = () => admission.check!();
+      const leases = new WorkspaceLeaseCoordinator(principals.transactions, context, stops, store);
+      const publish = { write, target, binding: bound, attemptId: expected.attemptId, leases, store,
+        assertApproval: (sql: Sql) => currentApprovalIn(sql, context) };
+      const existing = await publisher.publish(publish);
+      if (existing) return existing;
+
+      const root = registry.authorizeFor(path.scope, bound).worktreeRoot;
+      let prior = inventory.list().find(record => record.attemptId === expected.attemptId
+        && record.sessionId === expected.sessionId && canonicalDigest(record.path) === canonicalDigest(path));
+      if (prior?.phase === 'stopped' || prior?.phase === 'exited') {
+        await lifecycle.reconcileFinished(prior.slotNonce);
+        prior = inventory.read(prior.slotNonce) ?? undefined;
+      }
+      if (prior?.stop && prior.phase === 'released') {
+        if (prior.stop.outcome === 'verified_stopped' && prior.worktreeGitLink === worktreeGitLink(root)) {
+          const saved = store.capture(bound, expected.attemptId, prior.stop);
+          if (prior.publishReady) {
+            const recovered = await publisher.publish({ ...publish, stopped: { root, receipt: prior.stop } });
+            if (!recovered) throw new Error('publish_missing');
+            return recovered;
+          }
+          await leases.recordStop(bound, prior.stop, saved.evidenceRef);
+        } else if (prior.stop.outcome === 'never_started') {
+          await leases.recordStop(bound, prior.stop);
+        }
+        return { status: 'blocked', reason: 'execution_attempt_finished' };
+      }
+      let gitLink!: string;
+      const now = Date.now();
+      const claim = await leases.claim({ binding: bound,
+        execution: { version: 1, path, agentId, planDigest: expected.planDigest, scopeEpoch: expected.scopeEpoch,
+          leaseEpoch: bound.leaseEpoch, state: 'running', sessionId: bound.sessionId, invocationId: expected.invocationId,
+          fixRoundId: null, requestedModel: { provider: 'codex', model: argv[argv.indexOf('--model') + 1]!, family: 'gpt' },
+          servedModel: null, isolation: { version: 1, scope: path.scope, queueId: bound.queueId,
+            credentialId: bound.credentialRef, repositoryId: bound.repositoryId, worktreeId: bound.worktreeId, leaseId: bound.leaseId } },
+        lease: { version: 1, path, leaseId: bound.leaseId, holder: context.principal.subject, worktreeId: bound.worktreeId,
+          epoch: bound.leaseEpoch, scopeEpoch: expected.scopeEpoch, state: 'held', acquiredAt: new Date(now).toISOString(),
+          expiresAt: new Date(now + timeoutMs).toISOString() } }, () => {
+        registry.bindingFor(path.scope, bound);
+        gitLink = worktreeGitLink(root);
+        assertCleanWorktree(root, write.baseSha);
+      });
+      if (claim.kind === 'busy') return { status: 'busy', holder: claim.holder, epoch: claim.epoch };
+
+      let receipt: StopResult;
+      let completed = false;
+      const started = await lifecycle.start(admission, { tenant: canonicalDigest(path.scope), argv, workspace: { root,
+        credentialRef: bound.credentialRef, worktreeGitLink: gitLink, assertHeld: async () => { await assertApproval(); await leases.requireMutation(bound); } } });
+      if (started.kind === 'busy') return { status: 'blocked', reason: 'provider_busy' };
+      if (started.kind === 'ended') receipt = started.result;
+      else {
+        const stopped = await lifecycle.supervise(started.process, new AbortController().signal);
+        receipt = stopped.result;
+        completed = !('trigger' in stopped) && receipt.outcome === 'verified_stopped' && receipt.requestedSignal === 'none';
+      }
+      if (receipt.outcome !== 'verified_stopped') {
+        await leases.recordStop(bound, receipt);
+        return { status: 'blocked', reason: receipt.outcome };
+      }
+      if (gitLink !== worktreeGitLink(root)) return { status: 'blocked', reason: 'worktree_identity_changed' };
+      const saved = store.capture(bound, expected.attemptId, receipt);
+      if (!completed || receipt.observation.exitCode !== 0) {
+        await leases.recordStop(bound, receipt, saved.evidenceRef);
+        return { status: 'blocked', reason: 'execution_failed' };
+      }
+      const published = await publisher.publish({ ...publish, stopped: { root, receipt } });
+      if (!published) throw new Error('publish_missing');
+      return published;
+    },
+  } satisfies Binding);
+}

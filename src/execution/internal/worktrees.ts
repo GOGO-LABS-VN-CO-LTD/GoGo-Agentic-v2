@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { canonicalDigest } from '../../contracts/digests.ts';
@@ -183,6 +183,20 @@ export function createLinkedWorktree(repository: string, entry: WorkspaceManifes
   if (!within(tenant, parent) || existsSync(root)) throw new Error('worktree_root_denied');
   git(repository, 'worktree', 'add', '--detach', root, parsed.baseOid);
   return root;
+}
+
+export function worktreeGitLink(root: string): string {
+  const link = join(root, '.git');
+  const stat = lstatSync(link);
+  if (!stat.isFile() || stat.size > 4096) throw new Error('execution_worktree_git_link_invalid');
+  return canonicalDigest({ bytes: readFileSync(link, 'utf8'), device: stat.dev, inode: stat.ino });
+}
+
+export function assertCleanWorktree(root: string, baseOid: string): void {
+  if (git(root, 'rev-parse', 'HEAD') !== baseOid
+      || git(root, '--no-optional-locks', 'status', '--porcelain=v1', '--untracked-files=all') !== '') {
+    throw new Error('execution_worktree_not_at_clean_base');
+  }
 }
 
 export function trustedIndexPath(worktreeRoot: string): string {

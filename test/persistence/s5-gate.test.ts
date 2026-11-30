@@ -39,7 +39,7 @@ void test('I-GATE-1 workflow_block is unreachable from the public command schema
 // G4S5-F-01 class (b), SA disposition (fable-g4s5-f01-dispositions.md, owners per design Revision 3.8): these registry rows
 // have no production caller. test/integration/s5-policy.ts proves each is denied by PolicyGate on PostgreSQL; this guard fails
 // as soon as source could call one, so the row moves to class (a) with an executed allow and deny in the same change.
-const UNWIRED = ['agent.use', 'connector.read', 'cli.read', 'repository.read', 'model.dispatch', 'handoff.send', 'handoff.accept',
+const UNWIRED = ['connector.read', 'cli.read', 'repository.read', 'model.dispatch', 'handoff.send', 'handoff.accept',
   'handoff.reassign', 'handoff.complete', 'objection.close'] as const;
 const GATE_CALLS = ['ingressRequest(', 'adminRequest(', '.authorize(', 'authorizeIn(', 'checkIn('] as const;
 // Gate call sites in src/ at the pinned base, per file and pattern. Re-pinning requires the class (a) case in the same change.
@@ -48,6 +48,7 @@ const PINNED_GATE_CALLS: Readonly<Record<string, Readonly<Partial<Record<typeof 
   'brain/authority.ts': { 'ingressRequest(': 1, '.authorize(': 1 },
   'brain/call.ts': { '.authorize(': 1 },
   'context/collection.ts': { 'ingressRequest(': 1, 'authorizeIn(': 1 },
+  'execution/adapter.ts': { 'checkIn(': 1 },
   'execution/index.ts': { '.authorize(': 1 },
   'persistence/brain.ts': { 'ingressRequest(': 2, '.authorize(': 2 },
   'persistence/commands.ts': { 'ingressRequest(': 1, 'authorizeIn(': 1 },

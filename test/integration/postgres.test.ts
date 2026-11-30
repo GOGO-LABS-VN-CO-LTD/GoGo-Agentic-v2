@@ -61,6 +61,7 @@ import { FileDenialJournal, genesis, Recovery } from '../../src/persistence/jour
 import type { Denial } from '../../src/persistence/journal.ts';
 import { PolicyAdmin, PolicyDenied, PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
+import { g5EntryCase } from './g5-entry.ts';
 import { policyPool, policyServiceCases } from './policy-services.ts';
 import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
 import { s5PolicyCases } from './s5-policy.ts';
@@ -1315,6 +1316,23 @@ void test('PostgreSQL + pgvector persistence and restore', {
     } finally {
       await Promise.all([admin, app, runtimeAdmin, recover].map(close));
       await inspect(host, sql => sql.query('DROP DATABASE v2_s4a_ingress'));
+    }
+  });
+
+  await t.test('G5 start publishes once through the admitted execution caller', async suite => {
+    const name = 'v2_g5_entry';
+    await inspect(host, sql => sql.query('CREATE DATABASE v2_g5_entry'));
+    const database = pool(name);
+    const runtime = pool(name, 'app', 2);
+    try {
+      await inspect(database, sql => sql.query(`GRANT CREATE ON DATABASE v2_g5_entry TO v2_owner;
+        GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+      await migrate(database);
+      await seedDeployment(database);
+      await g5EntryCase(suite, database, runtime);
+    } finally {
+      await Promise.all([close(database), close(runtime)]);
+      await inspect(host, sql => sql.query('DROP DATABASE v2_g5_entry'));
     }
   });
 

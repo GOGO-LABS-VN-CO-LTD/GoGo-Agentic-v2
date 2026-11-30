@@ -1324,7 +1324,6 @@ const exportAs = (f: Fixture, consent: boolean, emitted: string[]) => new BrainQ
 
 // Class (b): the owning slice adds the caller (design Revision 3.8 for the three read rows).
 export const S5_UNWIRED: Readonly<Record<string, { owner: string; kind: 'agent' | 'tool' | 'repository' | 'task' }>> = {
-  'agent.use': { owner: '013 (#14) / 016 (#17), design line 67', kind: 'agent' },
   'connector.read': { owner: '036 (#37) design Rev 3.8', kind: 'tool' },
   'cli.read': { owner: '017 (#18) design Rev 3.8', kind: 'tool' },
   'repository.read': { owner: '018 (#19) design Rev 3.8', kind: 'repository' },
@@ -2218,7 +2217,20 @@ export const GATE_CASES: Readonly<Record<OperationId, GateCase>> = {
       [receipt('scope.read', 'allow', 'allow', productB, 'bOwner')]),
     deny: f => denied(f, () => operatorIngress(f, []).operatorCli(f.contexts.bEmployee, ['list'], () => undefined),
       [receipt('scope.read', 'deny', 'grant_invalid_or_expired', productB, 'bEmployee')]) },
-  'agent.use': unwired('agent.use'), 'connector.read': unwired('connector.read'), 'cli.read': unwired('cli.read'),
+  'agent.use': { class: 'entry',
+    allow: async f => {
+      const w = await world(f);
+      const resource = { scope: gogo, kind: 'agent' as const, resourceId: 's5-g5-codex' };
+      const grant = await w.grant(w.service, 'agent.use', resource, 'execution', 's5-g5-codex-grant');
+      await allowed(f, () => f.policy.gate.authorize(w.service, { version: 1, operation: 'agent.use',
+        resource, purpose: 'execution', grant: refOf(grant), correlationId: 's5-g5-codex-use' },
+      { kind: 'read' }, () => Promise.resolve(true)), [served('agent.use', 'allow', 'allow')]);
+    },
+    deny: f => denied(f, () => f.policy.gate.authorize(f.contexts.service, { version: 1, operation: 'agent.use',
+      resource: { scope: gogo, kind: 'agent', resourceId: 's5-g5-codex' }, purpose: 'execution',
+      correlationId: 's5-g5-codex-ungranted' }, { kind: 'read' }, () => assert.fail('ungranted agent ran')),
+    [served('agent.use', 'deny', 'grant_invalid_or_expired')]) },
+  'connector.read': unwired('connector.read'), 'cli.read': unwired('cli.read'),
   'repository.read': unwired('repository.read'), 'model.dispatch': unwired('model.dispatch'),
   'handoff.send': unwired('handoff.send'), 'handoff.accept': unwired('handoff.accept'), 'handoff.reassign': unwired('handoff.reassign'),
   'handoff.complete': unwired('handoff.complete'), 'objection.close': unwired('objection.close'),
@@ -2329,7 +2341,7 @@ export async function registryGate(f: Fixture, signal: AbortSignal) {
   assert.deepEqual(ofClass('unwired'), Object.keys(S5_UNWIRED).sort());
   assert.deepEqual(ofClass('fail_closed'), ['plan.answer']);
   assert.deepEqual(ofClass('entry'), registry.filter(operation => !(operation in S5_UNWIRED) && operation !== 'plan.answer'));
-  assert.equal(ofClass('entry').length, 41);
+  assert.equal(ofClass('entry').length, 42);
   const failures: string[] = [];
   for (const [operation, entry] of Object.entries(GATE_CASES)) {
     const runs: [string, Run][] = entry.class === 'entry' ? [['allow', entry.allow], ['deny', entry.deny]]

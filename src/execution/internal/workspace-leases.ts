@@ -48,14 +48,14 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
     this.#handoffs = new Set(trustedHandoffs.map(grant => canonicalDigest(grant)));
   }
 
-  #run<T>(binding: WorkspaceBinding, work: (sql: Sql) => Promise<T>): Promise<T> {
+  #run<T>(binding: WorkspaceBinding, work: (sql: Sql) => Promise<T>, purpose = 'command'): Promise<T> {
     if (canonicalDigest(binding.path.scope) !== canonicalDigest(this.context.principal.scope)) {
       throw new Error('workspace_tenant_denied');
     }
-    return this.broker.run(this.context, { purpose: 'command', action: 'read' }, work);
+    return this.broker.run(this.context, { purpose, action: 'read' }, work);
   }
 
-  claim(input: LeaseClaim): Promise<LeaseClaimResult> {
+  claim(input: LeaseClaim, beforeClaim?: () => void): Promise<LeaseClaimResult> {
     const binding = WorkspaceBindingSchema.parse(input.binding);
     const execution = AgentExecutionSchema.parse(input.execution);
     let lease = LeaseSchema.parse(input.lease);
@@ -96,6 +96,7 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
         [scope, binding.worktreeId]);
       const previous = Number(history.rows[0]?.epoch ?? 0);
       if (lease.epoch <= previous) throw new Error('lease_epoch_not_monotonic');
+      beforeClaim?.();
       const key = fields(binding);
       await sql.query(`INSERT INTO v2.executions(scope_id,goal_id,plan_id,task_id,run_id,body)
         VALUES ($1,$2,$3,$4,$5,$6)`, [...key, execution]);
@@ -158,16 +159,17 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
 
   // The transaction, its advisory locks and the shared row lock stay open while `work` runs, so no claim or
   // release can interleave. `guard.assertHeld()` re-reads state and database-clock expiry on that transaction.
-  withMutation<T>(bindingInput: WorkspaceBinding, work: (guard: MutationGuard) => Promise<T> | T,
-    handoff?: WorkspaceHandoff): Promise<T> {
+  withMutation<T>(bindingInput: WorkspaceBinding, work: (guard: MutationGuard, sql: Sql) => Promise<T> | T,
+    handoff?: WorkspaceHandoff, execution?: { lockGoal(sql: Sql): Promise<unknown> }): Promise<T> {
     const binding = WorkspaceBindingSchema.parse(bindingInput);
     if (handoff && (canonicalDigest(handoff.target) !== canonicalDigest(binding)
         || !this.#handoffs.has(canonicalDigest(handoff)))) return Promise.reject(new Error('saved_work_handoff_denied'));
     return this.#run(binding, async sql => {
+      if (execution) await execution.lockGoal(sql);
       await this.#requireMutation(sql, binding);
       if (handoff) await this.#requireHandoff(sql, handoff.source, binding);
-      return work({ assertHeld: async () => { await this.#requireMutation(sql, binding); } });
-    });
+      return work({ assertHeld: async () => { await this.#requireMutation(sql, binding); } }, sql);
+    }, execution ? 'execution' : 'command');
   }
 
   recordStop(bindingInput: WorkspaceBinding, receiptInput: StopResult,

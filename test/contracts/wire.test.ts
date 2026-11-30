@@ -127,11 +127,13 @@ await test('W3 scrubbed V1 approval vectors retain bytes, algorithm, actor and f
     const historical = { version: 1, canonicalizationVersion: 1, runtimeDigestVersion: v.algorithm,
       legacyApprovalDigest: v.approvalDigest, legacyActorId: '12345678', decidedAt: now,
       planBytesBase64: encode(legacyPlanText), manifestBytesBase64: encode(v.manifestText), findingHistory: [evidence] };
+    const tampered = { ...historical, planBytesBase64: encode(legacyPlanText + ' ') };
     assert.deepEqual(verifyImportedApproval(historical), historical);
-    assert.throws(() => verifyImportedApproval({ ...historical, planBytesBase64: encode(legacyPlanText + ' ') }), /legacy_digest_mismatch/);
+    assert.throws(() => verifyImportedApproval(tampered), /legacy_digest_mismatch/);
     const mapped = { version: 1, legacyApprovalDigest: v.approvalDigest, actorDigest: hash,
       tenantDigest: hash, scopeDigest: hash, revisionDigest: hash, riskDigest: hash, policyDigest: hash };
     assert.equal(importDisposition(historical, mapped, mapped), 'eligible');
+    assert.throws(() => importDisposition(tampered, mapped, mapped), /legacy_digest_mismatch/);
     for (const key of ['actorDigest', 'tenantDigest', 'scopeDigest', 'revisionDigest', 'riskDigest', 'policyDigest']) {
       assert.equal(importDisposition(historical, mapped, { ...mapped, [key]: 'b'.repeat(64) }), 'history_only');
     }

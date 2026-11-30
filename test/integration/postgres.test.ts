@@ -29,7 +29,7 @@ import { ArtifactEvidenceReader, goalArtifactCollector, registerGoalArtifact } f
 import type { GoalArtifactAccess } from '../../src/context/artifacts.ts';
 import { provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
 import type { DenialReceipt, EvidenceBinding, ScopedEvidence } from '../../src/context/collection.ts';
-import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, canonicalize, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { TenantContext, VerifiedSession } from '../../src/contracts/identity.ts';
 import type { Brain, Document, Grant, GrantRef, MemoryRecord, Source } from '../../src/contracts/expansion.ts';
@@ -147,6 +147,7 @@ void test('PostgreSQL container builder receives 1 vCPU and 1 GiB', async () => 
 const principals = {
   company: { scope: organization, role: 'admin', actorId: 'company-admin', principalId: 'company-admin' },
   gogo: { scope: gogo, role: 'owner', actorId: 'gogo-member', principalId: 'gogo-member' },
+  peer: { scope: gogo, role: 'owner', actorId: 'gogo-peer', principalId: 'gogo-peer' },
   admission: { scope: gogo, role: 'service', actorId: 'gogo-admission', principalId: 'gogo-admission' },
   b: { scope: productB, role: 'employee', actorId: 'product-b-member', principalId: 'product-b-member' },
   personal: { scope: personal, role: 'owner', actorId: 'personal-owner', principalId: 'personal-owner' },
@@ -5210,6 +5211,54 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await inspect(host, sql => sql.query(`CREATE DATABASE ${candidate} TEMPLATE ${original}`));
       await restoreCopy(candidate, candidateJournal, 0);
       await checkCopy(candidate, before);
+      for (const [label, sourceGoal] of [
+        ['rejects a forged receipt', 'forged-goal'],
+        ['rejects a pre-insert on the real key', v1Journal.mapping.source.goalId],
+      ] as const) {
+        await suite.test(label, async () => {
+          await assert.rejects(withImportCaller(candidate, contexts.gogo, (broker, caller) => broker.run(caller, control,
+            async sql => {
+              await sql.query('INSERT INTO v2.v1_import_history VALUES ($1,$2,$3,$4,$5,$6)',
+                [...goalKey, v1Journal.mapping.target.planId, v1Journal.watermark, sourceGoal,
+                  { disposition: 'eligible', approval: { planBytesBase64: 'Zm9yZ2Vk' } }]);
+              throw new Error('forged receipt inserted');
+            })), { code: '42501' });
+        });
+      }
+      const { journal: archive, ...importManifest } = v1Journal;
+      const recordBytes = [...archive.goals, ...archive.goal_plan_revisions, ...archive.scope_approvals, ...archive.events]
+        .map(row => canonicalize(1, row));
+      const canonicalLegacyManifest = canonicalize(1, JSON.parse(legacyManifestText));
+      await suite.test('definer rejects unpinned manifests and tampered journal bytes', async () => {
+        const write = (manifest: unknown, records: string[], owner = contexts.gogo) =>
+          withImportCaller(candidate, owner, (broker, caller) => broker.run(caller, control,
+            sql => sql.query('SELECT v2.write_v1_import_receipt($1,$2,$3,$4,$5,$6)',
+              [...goalKey, plan.path.planId, canonicalize(1, manifest), records, canonicalLegacyManifest])));
+        await assert.rejects(write({ ...importManifest, watermark: 'b'.repeat(40) }, recordBytes), /v1_import_manifest_mismatch/);
+        const tamperedRecord = canonicalize(1, { ...archive.events.at(-1), at: '2020-01-01T00:03:00.000Z' });
+        await assert.rejects(write(importManifest, [...recordBytes.slice(0, -1), tamperedRecord]),
+          /v1_import_source_set_mismatch/);
+        await assert.rejects(write(importManifest, recordBytes, contexts.b), /goal_owner_required/);
+        await assert.rejects(withImportCaller(candidate, contexts.gogo, (broker, caller) => broker.run(caller, control,
+          sql => sql.query('INSERT INTO v2.v1_import_manifest_pins VALUES ($1,$2,$3)', ['b'.repeat(64), '{}', '{}']))),
+        { code: '42501' });
+        assert.deepEqual(await readImport(candidate, contexts.gogo), []);
+      });
+      await suite.test('receipt writer requires the goal owner on a non-worker channel', async () => {
+        const write = (identity: TenantContext) => withImportCaller(candidate, identity, (broker, caller) =>
+          broker.run(caller, control, async sql => {
+            const binding = await sql.query("SELECT v2.owned($1, 'command') AS allowed", [scopeKey(gogo)]);
+            assert.equal(binding.rows[0]?.allowed, true);
+            const result = await sql.query('SELECT v2.write_v1_import_receipt($1,$2,$3,$4,$5,$6) AS disposition',
+              [...goalKey, plan.path.planId, canonicalize(1, importManifest), recordBytes, canonicalLegacyManifest]);
+            return result.rows[0]?.disposition;
+          }));
+        const denial = { code: '42501', message: 'goal_owner_required' };
+        await assert.rejects(write(authenticate('peer')), denial);
+        await assert.rejects(write(contexts.worker), denial);
+        assert.deepEqual(await readImport(candidate, contexts.gogo), []);
+        assert.equal(await write(contexts.gogo), 'eligible');
+      });
       const disposition = await callImport(candidate, v1Journal);
       await checkImport(candidate, before, v1Journal.expected.disposition);
       assert.equal(disposition, v1Journal.expected.disposition);
@@ -5224,7 +5273,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       ]) {
         await assert.rejects(withImportCaller(candidate, contexts.gogo, (broker, caller) => broker.run(caller, control,
           sql => sql.query(`UPDATE v2.v1_import_history SET receipt=${mutation} WHERE (scope_id,goal_id)=($1,$2)`, goalKey))),
-        /v1_import_receipt_immutable/, mutation);
+        { code: '42501' }, mutation);
       }
       assert.deepEqual(await readImport(candidate, contexts.gogo), imported);
       await checkImportVariants(before);
@@ -5309,7 +5358,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     }
 
     function callImport(name: string, source: typeof v1Journal) {
-      return withImportCaller(name, contexts.gogo, (broker, caller) => importV1Goal(broker, caller, plan.path, source, journalManifestPin));
+      return withImportCaller(name, contexts.gogo, (broker, caller) => importV1Goal(broker, caller, plan.path, source));
     }
 
     function readImport(name: string, owner: TenantContext) {
@@ -5389,11 +5438,42 @@ void test('PostgreSQL + pgvector persistence and restore', {
         const disposition = await callImport(variant, v1Journal);
         await checkImport(variant, before, v1Journal.expected.mismatchedDisposition);
         assert.equal(disposition, v1Journal.expected.mismatchedDisposition);
+        assert.equal(await callImport(variant, v1Journal), 'history_only');
+        const maintenance = pool(variant);
+        try {
+          await assert.rejects(inspect(maintenance, sql => sql.query(`UPDATE v2.v1_import_history
+            SET receipt=jsonb_set(receipt,'{disposition}','"eligible"') WHERE (scope_id,goal_id)=($1,$2)`, goalKey)),
+          /v1_import_receipt_immutable/);
+        } finally {
+          await close(maintenance);
+        }
+        await suite.test('rejects history_only to eligible via SQL', async () => {
+          await assert.rejects(withImportCaller(variant, contexts.gogo, (broker, caller) => broker.run(caller, control,
+            async sql => {
+              const { rowCount } = await sql.query(`UPDATE v2.v1_import_history
+                SET receipt=jsonb_set(receipt,'{disposition}','"eligible"') WHERE (scope_id,goal_id)=($1,$2)`, goalKey);
+              throw new Error(`history_only flipped to eligible, rows=${rowCount}`);
+            })), { code: '42501' });
+        });
+
         await withImportCaller(variant, contexts.gogo, (broker, caller) => broker.run(caller, control, async sql => {
           const head = await sql.query(`SELECT admission_open, scope_epoch::text FROM v2.goal_heads
             WHERE (scope_id,goal_id)=($1,$2)`, goalKey);
           assert.deepEqual(head.rows, [{ admission_open: false, scope_epoch: String(v1Journal.mapping.target.scopeEpoch + 1) }]);
         }));
+      });
+
+      await freshCandidate(async () => {
+        assert.equal(await callImport(variant, v1Journal), 'eligible');
+        const maintenance = pool(variant);
+        try {
+          await inspect(maintenance, sql => sql.query(`UPDATE v2.v1_import_history
+            SET receipt=jsonb_set(receipt,'{disposition}','"history_only"') WHERE (scope_id,goal_id)=($1,$2)`, goalKey));
+        } finally {
+          await close(maintenance);
+        }
+        assert.equal(await callImport(variant, v1Journal), 'history_only');
+        await checkImport(variant, before, 'history_only');
       });
 
       async function freshCandidate(work: () => Promise<void>) {
@@ -5418,6 +5498,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
         await seed(db);
         await restoreCopy(original, originalJournal, 0);
         await provision(db, async sql => {
+          await seedFixtureIdentity(sql, authenticate('peer'));
+          await seedFixtureIdentity(sql, contexts.worker);
           const company = principals.company;
           await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['reason']::v2.id[]
             WHERE (scope_id,actor_id,principal_id)=($1,$2,$3)`, [scopeKey(company.scope), company.actorId, company.principalId]);
@@ -5451,6 +5533,16 @@ void test('PostgreSQL + pgvector persistence and restore', {
         });
         await commands.execute(caller, { ...commandFields('approval', 2), kind: 'record_decision', callback: approval.expected });
         await originalBroker.run(caller, control, sql => appendUsage(sql, usage, path));
+        await inspect(db, async sql => {
+          const { rows: [row] } = await sql.query(`SELECT to_jsonb(g) AS goal_row, g.body AS goal_body
+            FROM v2.goals g WHERE (scope_id,goal_id)=($1,$2)`, goalKey);
+          const goalRowBytes = canonicalize(1, row?.goal_row);
+          const goalBodyBytes = canonicalize(1, row?.goal_body);
+          assert.equal(sha256(goalRowBytes), v1Journal.expected.targetGoalRowDigest);
+          assert.equal(sha256(goalBodyBytes), v1Journal.expected.targetGoalDigest);
+          await sql.query('INSERT INTO v2.v1_import_manifest_pins VALUES ($1,$2,$3)',
+            [journalManifestPin, goalRowBytes, goalBodyBytes]);
+        });
         const before = await withConnection(db, snapshot);
         for (const entry of before) {
           assert.deepEqual(entry.records.map(row => row.key), expectedKeys(entry.table, entry.scope), `${entry.table} ${entry.scope}`);

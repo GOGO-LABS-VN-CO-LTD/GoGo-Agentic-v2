@@ -62,6 +62,7 @@ import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
 import { policyPool, policyServiceCases } from './policy-services.ts';
 import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
 import { s5PolicyCases } from './s5-policy.ts';
+import { handoffBindPostgresCase } from './handoff-bind.ts';
 import { traceReadbackCases } from './trace-readback.ts';
 import { brainSnapshotCases } from './brain-snapshots.ts';
 import { usageReportCases } from './usage-report.ts';
@@ -413,6 +414,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   };
   await restoreMain('test', head => Promise.resolve(assert.equal(head.sequence, 0)));
   await planSourceCases(t, admin, app, journal);
+  await t.test('#14 binds handoff reassignment through Commands.execute', st => handoffBindPostgresCase(st, admin, app, journal));
   await successorCriticCases(t, admin, app, journal);
 
   async function issueFixtureContext(context: TenantContext, db = admin, authority = journal) {
@@ -504,7 +506,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await provision(admin, async sql => {
       await sql.query(`INSERT INTO v2.reasoning_windows
         (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros) VALUES
-        ($1,$2,clock_timestamp()-interval '1 minute',clock_timestamp()+interval '10 minutes',1,0)`, key);
+        ($1,$2,statement_timestamp(),statement_timestamp()+interval '10 minutes',1,0)`, key);
     });
     t.after(() => closeWindow(admin, gogo, window));
     const readWindow = (context: TenantContext) => broker.run(context, control, sql =>

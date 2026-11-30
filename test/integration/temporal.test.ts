@@ -142,6 +142,8 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
   const { admin, app } = topology;
   const { ownerContext, workerContext } = await seedFixture(admin);
   await t.test('ADR 0007 production reasoning worker restart and Brain audit', st => workerEntryCase(st, topology, pool));
+  await t.test('#14 rejects the previous handoff recipient after production worker restart',
+    st => workerEntryCase(st, topology, pool, true));
   const { broker, commands } = dependencies(pool);
   const retryBindings = await seedReasoningScope(admin, retryScope);
   const openCaseWindow = async (st: TestContext, window: string) => {

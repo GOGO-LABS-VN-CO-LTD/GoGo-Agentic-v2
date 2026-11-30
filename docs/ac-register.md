@@ -1148,6 +1148,16 @@ Parent gate counts in `core / M / H / B / S` order are 5 / 1 / 0 / 0 / 0.
 
 Parent gate counts in `core / M / H / B / S` order are 8 / 0 / 0 / 0 / 0.
 
+### #15 Brain search interpretation
+
+Option B applies only to Brain search.
+
+- `#15:Acceptance criteria / 1.01` and `#15:Acceptance criteria / 1.02` require current actor and role binding and authorization for exactly one search at `A`.
+- `#15:P0 Multi-tenant authorization — #31 #32 #36 #37 / 1.02` and `#15:P0 Multi-tenant authorization — #31 #32 #36 #37 / 1.03` require enforcement at the receiver and retrieval boundary, including direct paths to Cognee.
+- `#15:P0 Multi-tenant authorization — #31 #32 #36 #37 / 2.01`, `#15:P0 Multi-tenant authorization — #31 #32 #36 #37 / 2.03` and `#15:P0 Multi-tenant authorization — #31 #32 #36 #37 / 2.05` require denial on missing scope, effective revoke and epoch checks at `A`, and zero accepts and searches for a wrong tenant.
+
+Authority: [Owner decision](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/issues/143#issuecomment-7249366310) and [ADR 0006](adr/0006-brain-dispatch-transport.md#15-brain-search-interpretation).
+
 ### Acceptance criteria / 1
 
 `issues/15.json:9` (decoded body) · closing gate **core**

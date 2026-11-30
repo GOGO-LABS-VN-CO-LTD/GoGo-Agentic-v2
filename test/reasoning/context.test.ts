@@ -4,12 +4,14 @@ import { test } from 'node:test';
 import { realpath, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { ZodError } from 'zod';
 import { makeSnapshot } from '../../src/launcher/snapshot.ts';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
 import { v1PromptVectors } from '../contracts/v1-question-vectors.ts';
 import { authorizeClarification, contextUnknowns, resolveQuestion, SafeQuestion, verifyClaims } from '../../src/context/assessment.ts';
+import { provisionGoalArtifact, registerGoalArtifact } from '../../src/context/artifacts.ts';
 import { EvidenceFailure, provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
 import type { Collected, DenialReceipt, EvidenceBinding, EvidenceReader, Origin, SourceObservation } from '../../src/context/collection.ts';
 import { precedingForPrompt } from '../../src/reasoning/prompt.ts';
@@ -34,6 +36,27 @@ const authenticate = (target: GoalPath, subject = worker) => createTrustedAdapte
 const context = authenticate(path);
 const file: Origin = { kind: 'file', repositoryId: 'github-id-1', installationId: 'installation-1',
   sourceRevision: head, locator: 'README.md' };
+
+void test('Goal artifact provisioning and registration reject invalid bindings before I/O', async t => {
+  const bytes = Buffer.from('Goal evidence');
+  const evidence = { scope: gogo, brain: 'brain', ref: { evidenceId: 'artifact', revision: 1, digest: sha256(bytes) } };
+  const pool = { connect: () => assert.fail('unexpected provisioning connection'), end: () => Promise.resolve() };
+  const encryption = { seal: () => assert.fail('unexpected artifact seal') };
+  const sql = { query: () => assert.fail('unexpected registration query') };
+  const callers = {
+    provisionGoalArtifact: (item: typeof evidence, origin: Origin) =>
+      provisionGoalArtifact(pool, encryption, { path, evidence: item, origin, keyId: 'key', bytes, documents: [] }),
+    registerGoalArtifact: (item: typeof evidence, origin: Origin) => registerGoalArtifact(sql, path, item, origin),
+  };
+  for (const [caller, invoke] of Object.entries(callers)) {
+    await t.test(`${caller} rejects evidence from another product`, async () => {
+      await assert.rejects(invoke({ ...evidence, scope: productB }, file), { code: 'evidence_denied' });
+    });
+    await t.test(`${caller} rejects a branch name in a file origin`, async () => {
+      await assert.rejects(invoke(evidence, { ...file, sourceRevision: 'develop' }), error => error instanceof ZodError);
+    });
+  }
+});
 
 function fixture(origin: Origin = file, bytes = Buffer.from('Revision proof. REF_PRIVATE_CANARY'), target = path) {
   const ref = { evidenceId: 'artifact', revision: 1, digest: sha256(bytes) };

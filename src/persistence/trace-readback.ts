@@ -29,10 +29,11 @@ export async function readTrace(policy: IngressPolicy, context: TenantContext, e
   path: GoalPath, correlationId: string) {
   const target = GoalPathSchema.parse(path);
   const correlation = id.parse(correlationId);
+  const environment = id.parse(environmentId);
   const request = await ingressRequest(policy, context, 'goal.read', goalResource(target), 'planning');
   return policy.gate.authorize(context, request, { kind: 'read' }, async (sql, _token, authorized) => {
-    if (authorized.environmentId !== environmentId) return deny('goal_unavailable');
-    await readGoalHead(sql, target, environmentId);
+    if (authorized.environmentId !== environment) return deny('goal_unavailable');
+    await readGoalHead(sql, target, environment);
     const { rows } = await sql.query(`SELECT a.sequence, a.command_id, a.event_kind, a.reference_digest,
         o.event_id, o.body AS event, d.body AS decision
       FROM v2.audit a

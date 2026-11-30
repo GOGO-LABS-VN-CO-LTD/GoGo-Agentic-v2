@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
 import { planDigest } from '../../src/contracts/digests.ts';
-import type { PlanVersion } from '../../src/contracts/domain.ts';
+import type { Goal, PlanVersion } from '../../src/contracts/domain.ts';
 import { sameResource } from '../../src/contracts/expansion.ts';
 import type { Resource } from '../../src/contracts/expansion.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
@@ -19,7 +19,7 @@ import { callback, gogo, grant, grantAuthority, organization, owner, planAuthori
   reviewer, session, start, worker, workspace } from '../contracts/fixtures.ts';
 import { fixtureReviewFor, seedPlanCritique } from '../fixtures/critique.ts';
 import { assertPolicyDenial, fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
-import { provisionPlanSources } from './plan-source.ts';
+import { preparePlanSources } from './plan-source.ts';
 
 export async function untrustedInputCases(t: TestContext, admin: ConnectionPool, app: ConnectionPool, journal: DenialAuthority) {
   await t.test('Goal-bound untrusted artifact through context, policy and operator readback', async suite => {
@@ -60,6 +60,9 @@ export async function untrustedInputCases(t: TestContext, admin: ConnectionPool,
     const ownerContext = await resolveFixtureIdentity(app, authenticate(0), journal);
     const workerContext = await resolveFixtureIdentity(app, authenticate(1), journal);
     const operatorContext = await resolveFixtureIdentity(app, authenticate(2), journal);
+    const { artifacts, collector, encryption, refs: [input] } = await preparePlanSources(admin, app, journal, ownerContext,
+      [{ path, evidenceId: 'untrusted-document', bytes }], workerContext);
+    assert.ok(input);
 
     const draft = { ...baseline.plan, requestedBy: worker, tasks: baseline.plan.tasks.map(task => ({
       ...task, path: { ...planPath, taskId: task.path.taskId }, allowedActions: [],
@@ -108,7 +111,15 @@ export async function untrustedInputCases(t: TestContext, admin: ConnectionPool,
       resolveReplan: () => assert.fail('unexpected replan'),
       reviewExecution: () => Promise.resolve('eligible'),
     };
-    const commands = new Commands(principals.transactions, policy, authority);
+    const intake = {
+      pool: admin, encryption,
+      resolve: (context: TenantContext, goal: Goal) => {
+        assert.deepEqual(context.principal.subject, owner);
+        assert.deepEqual(goal.path, path);
+        return Promise.resolve(artifacts);
+      },
+    };
+    const commands = new Commands(principals.transactions, policy, intake, authority);
     const fields = (id: string, expectedRevision: number) =>
       ({ path, commandId: id, eventId: id + '-event', expectedRevision, correlationId });
     await commands.execute(ownerContext, { ...fields('untrusted-create-goal', 0), kind: 'create_goal',
@@ -118,9 +129,6 @@ export async function untrustedInputCases(t: TestContext, admin: ConnectionPool,
     await commands.execute(workerContext, { ...fields('untrusted-publish-plan', 1), kind: 'publish_plan', plan });
     const approved = await commands.execute(ownerContext, { ...fields(commandId, 2), kind: 'record_decision',
       callback: decision({ ...baseline, plan, revision: 2 }) });
-    const { collector, refs: [input] } = await provisionPlanSources(admin, app, journal, ownerContext,
-      [{ path, evidenceId: 'untrusted-document', bytes }], workerContext);
-    assert.ok(input);
 
     const snapshot = () => withConnection(admin, async sql => (await sql.query(`
       SELECT h.plan_id, h.revision, h.scope_epoch, h.admission_open, p.digest, m.role, to_jsonb(m) AS membership,

@@ -147,10 +147,30 @@ export async function schedulerFixture(admin: ConnectionPool, app: ConnectionPoo
       return prepare;
     }
 
-    async function complete(taskId: string) {
+    async function verify() {
+      const controlGrant = { ...approveGrant, grantId: goalId + '-control', capability: {
+        ...approveGrant.capability, action: 'control', purpose: 'execution',
+        resource: { scope, kind: 'goal' as const, resourceId: goalId },
+      } };
+      await provision(admin, sql => storeGrant(sql, controlGrant, ownerContext));
+      const principals = new PrincipalBroker(app, journal, fixtureDeployment, () => assert.fail('verified owner fixture'));
+      const commands = new Commands(broker, {
+        gate: new PolicyGate(principals),
+        grant: () => Promise.resolve(grantRef(controlGrant.grantId)),
+      }, emptyGoalIntake);
+      const event = await commands.execute(ownerContext, { ...fields(goalPath, goalId + '-verify', 1),
+        kind: 'goal_control', control: { kind: 'verify' } });
+      const head = await broker.run(workerContext, dispatch, sql => lockGoal(sql, goalPath));
+      assert.equal(head.sequence, event.sequence);
+      assert.equal(head.workflow_sequence, event.sequence - 1);
+      assert.equal(head.workflow_phase, 'executing');
+      assert.equal(head.admission_open, true);
+    }
+
+    async function complete(taskId: string, completion: Pick<AgentExecution, 'planDigest' | 'scopeEpoch'> = planBinding) {
       const execution: AgentExecution = {
-        version: 1, path: { ...path, taskId, executionRunId: 'completion-' + taskId }, agentId: 'agent',
-        planDigest: planBinding.planDigest, scopeEpoch: plan.scopeEpoch, state: 'succeeded', leaseEpoch: 1,
+        version: 1, path: { ...path, taskId, executionRunId: randomUUID() }, agentId: 'agent',
+        planDigest: completion.planDigest, scopeEpoch: completion.scopeEpoch, state: 'succeeded', leaseEpoch: 1,
         sessionId: 'session', isolation: { ...isolation, scope }, invocationId: 'invocation',
         fixRoundId: null, requestedModel: model, servedModel: model,
       };
@@ -159,7 +179,7 @@ export async function schedulerFixture(admin: ConnectionPool, app: ConnectionPoo
       [...key, path.planId, taskId, execution.path.executionRunId, execution]));
     }
 
-    return { planBinding, approve, prepareReplacement, complete };
+    return { planBinding, approve, prepareReplacement, verify, complete };
   }
 
   const claim = (queues: (Awaited<ReturnType<typeof queue>>['planBinding'])[], requestId: string) =>
@@ -265,15 +285,35 @@ export async function schedulerClaimCases(t: TestContext, admin: ConnectionPool,
     assert.equal(await f.claim([queue.planBinding], 'after-replace'), null);
     assert.equal(await f.scheduler.admit(f.workerContext, claim), false, 'admitted the old claim after material replacement');
   });
+  await t.test('F-01 committed verify blocks claim and admission while the projection lags', async () => {
+    const queue = await f.queue('verify-pending', [[], []]);
+    await queue.approve();
+    const existing = await f.claim([queue.planBinding], 'before-verify');
+    assert.ok(existing);
+    assert.equal(await f.scheduler.admit(f.workerContext, existing), true);
+    await queue.verify();
+    assert.deepEqual({
+      admission: await f.scheduler.admit(f.workerContext, existing),
+      replay: (await f.claim([queue.planBinding], existing.requestId))?.path.taskId ?? null,
+      fresh: (await f.claim([queue.planBinding], 'after-verify'))?.path.taskId ?? null,
+    }, { admission: false, replay: null, fresh: null });
+  });
   await t.test('#21/1.02 claimed dependency waits until same-plan success', async () => {
     const queue = await f.queue('dependencies', [[], ['task-0']]);
     await queue.approve();
     const a = await f.claim([queue.planBinding], 'claim-a');
-    assert.equal(a?.path.taskId, 'task-0');
+    assert.ok(a);
+    assert.equal(a.path.taskId, 'task-0');
+    await queue.complete('task-0', { planDigest: canonicalDigest('stale-plan'), scopeEpoch: a.scopeEpoch });
+    await queue.complete('task-0', { planDigest: a.planDigest, scopeEpoch: a.scopeEpoch - 1 });
+    assert.equal(await f.scheduler.admit(f.workerContext, a), true);
     assert.equal(await f.claim([queue.planBinding], 'before-completion'), null);
     await queue.complete('task-0');
     const b = await f.claim([queue.planBinding], 'claim-b');
-    assert.equal(b?.path.taskId, 'task-1');
+    assert.ok(b);
+    assert.equal(b.path.taskId, 'task-1');
+    assert.equal(await f.scheduler.admit(f.workerContext, b), true);
+    assert.equal(await f.scheduler.admit(f.workerContext, a), false, 'F-03 completed task admitted again');
   });
   await t.test('#21/1.03 round robin while both queues retain eligible backlog', async sub => {
     const a = await f.queue('queue-a', [[], [], [], []]);

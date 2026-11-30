@@ -1076,8 +1076,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await d1Journal.initialize();
       await inspect(d1.admin, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
         GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
-      // F-06 restores this fixture using the signed recovery/042 cut.
-      await applyHistoricalMigrations(d1.admin, '0042_v1_import_receipt_guard.sql');
+      await migrate(d1.admin);
       await seedDeployment(d1.admin);
       await seed(d1.admin);
       // Fresh, non-restored DB. D1 needs its ordinary gate before D2 mappings can be provisioned.

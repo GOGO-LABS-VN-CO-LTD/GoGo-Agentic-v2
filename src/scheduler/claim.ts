@@ -29,7 +29,8 @@ async function currentPlan(sql: Sql, context: TenantContext, queue: Queue) {
   const { path } = queue;
   const head = await lockGoal(sql, path);
   if (head.plan_id !== path.planId || head.scope_epoch !== queue.scopeEpoch || !head.admission_open
-      || head.workflow_phase !== 'executing' || head.workflow_fenced || head.workflow_needs_reconciliation
+      || head.sequence !== head.workflow_sequence || head.workflow_phase !== 'executing'
+      || head.workflow_fenced || head.workflow_needs_reconciliation
       || head.workflow_terminal_pending || head.recovery_readback
       || (head.workflow_resume_sequence ?? 0) > head.workflow_sequence) return null;
   const { plan, owner } = await loadPlan(sql, context, path, head);
@@ -42,12 +43,10 @@ async function currentPlan(sql: Sql, context: TenantContext, queue: Queue) {
   return { plan, approvalId: approval.approvalId };
 }
 
-async function nextTask(sql: Sql, plan: PlanVersion, expectedDigest: string) {
-  const keys = [...goalKey(plan.path), plan.path.planId];
-  const claims = await sql.query('SELECT task_id FROM v2.scheduler_claims WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)', keys);
+async function completedTasks(sql: Sql, plan: PlanVersion, expectedDigest: string, taskId?: string) {
   const executions = await sql.query(`SELECT body FROM v2.executions WHERE
-    (scope_id,goal_id,plan_id)=($1,$2,$3) AND body->>'state'='succeeded'`, keys);
-  const claimed = new Set(claims.rows.map(row => row.task_id));
+    (scope_id,goal_id,plan_id)=($1,$2,$3) AND body->>'state'='succeeded'
+    AND ($4::text IS NULL OR task_id=$4)`, [...goalKey(plan.path), plan.path.planId, taskId ?? null]);
   const completed = new Set(plan.planning.replan?.carried.map(item => item.path.taskId));
   for (const row of executions.rows) {
     const run = AgentExecutionSchema.parse(row.body);
@@ -55,6 +54,14 @@ async function nextTask(sql: Sql, plan: PlanVersion, expectedDigest: string) {
       completed.add(run.path.taskId);
     }
   }
+  return completed;
+}
+
+async function nextTask(sql: Sql, plan: PlanVersion, expectedDigest: string) {
+  const claims = await sql.query('SELECT task_id FROM v2.scheduler_claims WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)',
+    [...goalKey(plan.path), plan.path.planId]);
+  const claimed = new Set(claims.rows.map(row => row.task_id));
+  const completed = await completedTasks(sql, plan, expectedDigest);
   return plan.tasks.find(({ path, dependencies }) =>
     !claimed.has(path.taskId) && !completed.has(path.taskId) && dependencies.every(dep => completed.has(dep)));
 }
@@ -125,8 +132,10 @@ export class Scheduler {
       const current = await currentPlan(sql, context, claim);
       if (current?.approvalId !== claim.approvalId) return false;
       const saved = await findClaim(sql, claim.path.scope, claim.requestId);
-      return saved !== null && sameTask(saved.path, claim.path) && saved.planDigest === claim.planDigest
-        && saved.scopeEpoch === claim.scopeEpoch && saved.approvalId === claim.approvalId;
+      if (!saved || !sameTask(saved.path, claim.path) || saved.planDigest !== claim.planDigest
+          || saved.scopeEpoch !== claim.scopeEpoch || saved.approvalId !== claim.approvalId) return false;
+      const completed = await completedTasks(sql, current.plan, claim.planDigest, claim.path.taskId);
+      return !completed.has(claim.path.taskId);
     });
   }
 }

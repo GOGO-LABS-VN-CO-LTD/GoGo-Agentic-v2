@@ -7,12 +7,15 @@ import type { Finding } from '../../src/contracts/domain.ts';
 import { PlanCritic } from '../../src/planning/critique.ts';
 import { critiqueState, PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
 import { FindingClosureReader } from '../../src/planning/finding-closure.ts';
+import { Commands, lockGoal } from '../../src/persistence/commands.ts';
+import { goalResource } from '../../src/persistence/ingress-policy.ts';
+import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
+import { scopeKey } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, DenialAuthority } from '../../src/persistence/postgres.ts';
-import { gogo, grantAuthority, grantRef, model, ownerCapability, ownerGrant, planAuthority, planningMetadata } from '../contracts/fixtures.ts';
+import { gogo, grant, grantAuthority, grantRef, model, ownerCapability, ownerGrant, planAuthority, planningMetadata } from '../contracts/fixtures.ts';
 import { challenger, clearCritique, confirmedCritique, fixtureAuthor } from '../fixtures/critique.ts';
-import { LegacyCommandsFixture } from '../fixtures/legacy-ingress.ts';
 import { fixtureBroker, fixtureDeployment, provision, storeGrant } from './pg-fixture.ts';
-import { provisionPlanSources } from './plan-source.ts';
+import { preparePlanSources } from './plan-source.ts';
 import { seedReasoningScope } from './reasoning-fixture.ts';
 import { fields, goalFor } from './temporal-fixture.ts';
 
@@ -35,24 +38,46 @@ export async function findingClosureCases(t: TestContext, admin: ConnectionPool,
   const { ownerContext, workerContext } = await seedReasoningScope(admin, scope, journal);
   const target = { scope, goalId: 'finding-closure' };
   const path = { ...target, planId: 'reviewed-plan' };
-  const broker = fixtureBroker(app, journal);
+  const principals = new PrincipalBroker(app, journal, fixtureDeployment, () => assert.fail('verified fixture context'));
+  const broker = principals.transactions;
   const owner = ownerContext.principal.subject;
   const verifier = workerContext.principal.subject;
-  await new LegacyCommandsFixture(broker).execute(ownerContext, {
-    ...fields(target, 'create', 0), kind: 'create_goal', goal: {
-      ...goalFor(target), owner, objective: 'Verify the export fixes', environmentId: fixtureDeployment.environmentId,
-    },
-  });
 
   const cases = severities.flatMap(severity => (severity === 'P0' || severity === 'P1' ? scenarios : [fixedScenario]).map(scenario => ({
     severity, scenario, receiptId: `${severity}-${scenario.reason}`,
   })));
-  const { collector, addSources, refs: [input, currentFix, workerFix] } = await provisionPlanSources(admin, app, journal, ownerContext, [
+  const { artifacts, encryption, collector, addSources, refs: [input, currentFix, workerFix] } = await preparePlanSources(admin, app, journal, ownerContext, [
     { path: target, evidenceId: 'export-spec', bytes: Buffer.from('Export all rows and preserve column headers.') },
     { path: target, evidenceId: 'current-fix', bytes: Buffer.from(JSON.stringify({ fixSha, fixedBy: owner })) },
     { path: target, evidenceId: 'current-fix-by-worker', bytes: Buffer.from(JSON.stringify({ fixSha, fixedBy: verifier })) },
   ], workerContext);
   assert.ok(input && currentFix && workerFix);
+  const createGrantId = 'finding-closure-create';
+  const createGrant = { ...grant(owner, {
+    version: 1, capabilityId: createGrantId, action: 'create', purpose: 'planning', resource: goalResource(target), exportAllowed: false,
+  }, createGrantId, scope), kind: 'direct' as const, expiresAt: '2999-01-01T00:00:00Z' };
+  await provision(admin, async sql => {
+    await sql.query("UPDATE v2.memberships SET purposes=purposes || ARRAY['planning']::v2.id[] WHERE scope_id=$1 AND principal_id=$2",
+      [scopeKey(scope), owner.principalId]);
+    await storeGrant(sql, createGrant, ownerContext);
+  });
+  const commands = new Commands(broker, {
+    gate: new PolicyGate(principals),
+    grant: (_context, { operation }) => Promise.resolve(operation === 'goal.create' ? grantRef(createGrantId) : undefined),
+  }, {
+    pool: admin, encryption,
+    resolve: (_context, goal) => {
+      assert.deepEqual(goal.path, target);
+      return Promise.resolve(artifacts);
+    },
+  });
+  await commands.execute(ownerContext, {
+    ...fields(target, 'create', 0), kind: 'create_goal', goal: {
+      ...goalFor(target), owner, objective: 'Verify the export fixes', environmentId: fixtureDeployment.environmentId,
+    },
+  });
+  const head = await broker.run(ownerContext, { purpose: 'command', action: 'read' }, sql => lockGoal(sql, target, 'metadata'));
+  assert.equal(head.intake_digest, null);
   const receiptSources = new Map<string, ScopedEvidence>();
   const provenance = await collector.use(workerContext, target, [input], 'export', t.signal, provenanceManifest);
   const sample = planAuthority();

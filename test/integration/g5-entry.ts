@@ -176,22 +176,24 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const revoke = () => withConnection(admin, sql => sql.query(
     'UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch+1 WHERE scope_id=$1 AND grant_id=$2',
     [scope, ownerGrant.grantId]));
-  let waitingForClaim = false;
+  let revokedAfterAdmission = false;
   const executionPool = {
     end: () => app.end(),
     connect: async () => {
       const client = await app.connect();
+      let checkedOwnerApproval = false;
       const query: typeof client.query = async (statement, params) => {
-        if (variant === 'revoked_at_claim' && !waitingForClaim && statement.includes('pg_advisory_xact_lock')) {
-          waitingForClaim = true;
-          let claimLock: ReturnType<typeof client.query> | undefined;
-          await withConnection(admin, sql => transaction(sql, async locked => {
-            await locked.query(statement, params);
-            claimLock = client.query(statement, params);
-            await locked.query('UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch+1 WHERE scope_id=$1 AND grant_id=$2',
-              [scope, ownerGrant.grantId]);
-          }));
-          return claimLock!;
+        if (variant === 'revoked_at_claim' && !revokedAfterAdmission) {
+          const result = await client.query(statement, params);
+          if (statement.includes('v2.control_grant') && params?.[1] === ownerGrant.grantId) {
+            checkedOwnerApproval = result.rows[0]?.allowed === true;
+          }
+          if (checkedOwnerApproval && statement === 'COMMIT') {
+            // Revoke between admission and claim, after admission releases the shared policy gate.
+            await revoke();
+            revokedAfterAdmission = true;
+          }
+          return result;
         }
         return client.query(leaseExpiredAtWrite
           ? statement.replace('expires_at <= clock_timestamp() AS expired', "expires_at <= 'infinity'::timestamptz AS expired")
@@ -278,6 +280,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   if (variant === 'revoked' || variant === 'revoked_at_claim') {
     if (variant === 'revoked') await revoke();
     assert.deepEqual(await submitExecution(request), { status: 'denied', reason: 'approval_required' });
+    if (variant === 'revoked_at_claim') assert.equal(revokedAfterAdmission, true);
     assert.equal((await withConnection(admin, sql => sql.query('SELECT 1 FROM v2.leases'))).rowCount, 0);
     assert.equal((await withConnection(admin, sql => sql.query('SELECT 1 FROM v2.executions'))).rowCount, 0);
     assert.equal(fake.calls.length, 0);

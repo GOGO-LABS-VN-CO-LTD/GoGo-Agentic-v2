@@ -945,8 +945,10 @@ void test('TA-NEW-01 controllerSubject denies foreign, moved or unbound controll
 // holding the single develop writer until the job deadline; a transient read error is still retried.
 // The fake setTimeout logs every retry pause (>= 1 s), fires it at once, and aborts with exit 97 after
 // five, so a retried permanent deny fails fast instead of looping until the deadline.
-type SweepCase = { eventName: string; event: unknown; seed: unknown[]; master: string; open: Record<string, unknown[]> };
-function publisherRun(t: import('node:test').TestContext, pulls: Array<{ status: number; body?: unknown }>,
+type FixtureResponse = { status: number; body?: unknown };
+type SweepCase = { eventName: string; event: unknown; seed: unknown[]; master: string; open: Record<string, unknown[]>;
+  jobs?: FixtureResponse[] };
+function publisherRun(t: import('node:test').TestContext, pulls: FixtureResponse[],
   run: Record<string, unknown> = {}, sweepCase?: SweepCase) {
   const dir = mkdtempSync(join(tmpdir(), 'admission-publisher-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -973,21 +975,27 @@ const master = ${JSON.stringify(sweepCase?.master ?? null)}, open = ${JSON.strin
 const log = line => appendFileSync(${JSON.stringify(calls)}, line + '\n');
 const api = 'https://api.github.com', repoPath = '/repos/${repository}', repoApi = api + repoPath, repositoryId = ${repositoryId}, appId = ${appId};
 const pulls = ${JSON.stringify(pulls)}; let pullReads = 0;
+const jobs = ${JSON.stringify(sweepCase?.jobs ?? null)}; let jobReads = 0;
 const runs = ${JSON.stringify(sweepCase?.seed ?? [])}; let next = 5000;
 process.on('exit', () => writeFileSync(${JSON.stringify(join(dir, 'runs.json'))}, JSON.stringify(runs)));
 const json = (body, status = 200) => Response.json(body ?? { message: 'fake' }, { status });
 const stored = run => structuredClone(run);
 const realSetTimeout = globalThis.setTimeout; let pauses = 0;
+let now = Date.now();
+if (jobs) Date.now = () => now;
 globalThis.setTimeout = (fn, ms, ...args) => {
-  if (ms >= 1000) { log('PAUSE ' + ms); if (++pauses > 5) { log('ABORT retried past five pauses'); process.exit(97); } ms = 0; }
+  if (ms >= 1000) { log('PAUSE ' + ms); if (++pauses > 5) { log('ABORT retried past five pauses'); process.exit(97); } now += ms; ms = 0; }
   return realSetTimeout(fn, ms, ...args);
 };
 globalThis.fetch = async (input, init = {}) => {
   const url = new URL(String(input)); const method = init.method ?? 'GET'; const path = url.origin + url.pathname;
   log(method + ' ' + path);
   const body = init.body ? JSON.parse(init.body) : undefined;
-  if (method === 'GET' && path === repoApi + '/actions/runs/900/attempts/1/jobs') return json({ total_count: 1, jobs: [{
-    run_id: 900, run_attempt: 1, name: 'publish', status: 'in_progress', started_at: new Date().toISOString() }] });
+  if (method === 'GET' && path === repoApi + '/actions/runs/900/attempts/1/jobs') {
+    if (jobs) { const r = jobs[Math.min(jobReads++, jobs.length - 1)]; return json(r.body, r.status); }
+    return json({ total_count: 1, jobs: [{
+      run_id: 900, run_attempt: 1, name: 'publish', status: 'in_progress', started_at: new Date().toISOString() }] });
+  }
   if (method === 'GET' && path === repoApi + '/installation') return json({ id: 77, app_id: appId });
   if (method === 'POST' && path === api + '/app/installations/77/access_tokens') return json({ token: 'ghs_fixture',
     permissions: { checks: 'write' }, repositories: [{ id: repositoryId }] });
@@ -1042,6 +1050,59 @@ globalThis.fetch = async (input, init = {}) => {
 }
 const pullBody = (patch: Record<string, unknown> = {}) => ({ number: 103, state: 'open',
   base: { ref: 'develop', repo: { id: realController.repository.id } }, head: { sha: realController.head_sha }, ...patch });
+
+const ownJob = (patch: Record<string, unknown> = {}, totalCount = 1): FixtureResponse => ({ status: 200, body: {
+  total_count: totalCount, jobs: [{ run_id: 900, run_attempt: 1, name: 'publish', status: 'queued', started_at: null, ...patch }],
+} });
+const startedJob = () => ownJob({ status: 'in_progress', started_at: new Date().toISOString() });
+const publisherPush = (t: import('node:test').TestContext, jobs: FixtureResponse[]) =>
+  publisherRun(t, [], {}, { eventName: 'push', event: {}, seed: [], master: 'b'.repeat(40), open: {}, jobs });
+const ownJobReads = (log: string[]) => log.filter(line => line === `GET ${repoApi}/actions/runs/900/attempts/1/jobs`).length;
+const pullLists = (log: string[]) => log.filter(line => line.startsWith('LIST pulls '));
+
+void test('#153 publisher push waits for the fourth job read before sweeping both targets', t => {
+  const { result, log } = publisherPush(t, [ownJob(), ownJob(), ownJob(), startedJob()]);
+  const observed = { exit: result.status, jobReads: ownJobReads(log), pullLists: pullLists(log) };
+  t.diagnostic(JSON.stringify(observed));
+  assert.deepEqual(observed, { exit: 0, jobReads: 4, pullLists: ['LIST pulls base=develop', 'LIST pulls base=master'] },
+    result.stderr);
+});
+
+void test('#153 publisher push exits on a job that stays queued before accessing the App', t => {
+  const { result, log, pauses, checkWrites } = publisherPush(t, [ownJob()]);
+  assert.equal(result.status, 1, `${log.join(' | ')} | ${result.stderr}`);
+  assert.deepEqual([ownJobReads(log), pauses], [4, 3]);
+  assert.ok(!log.some(line => line.includes('/installation')));
+  assert.deepEqual(pullLists(log), []);
+  assert.equal(checkWrites, 0);
+});
+
+void test('#153 publisher push fails closed when its job identity or start time is invalid', t => {
+  for (const [field, invalid] of [
+    ['run_id', ownJob({ run_id: 901 })],
+    ['run_attempt', ownJob({ run_attempt: 2 })],
+    ['name', ownJob({ name: 'other-job' })],
+    ['total_count', ownJob({}, 2)],
+    ['started_at', ownJob({ status: 'in_progress' })],
+  ] as const) {
+    const { result, log, pauses, checkWrites } = publisherPush(t, [ownJob(), invalid, startedJob()]);
+    const why = `${field}: ${log.join(' | ')} | ${result.stderr}`;
+    assert.equal(result.status, 1, why);
+    assert.deepEqual([ownJobReads(log), pauses], [2, 1], why);
+    assert.ok(!log.some(line => line.includes('/installation')), why);
+    assert.deepEqual(pullLists(log), [], why);
+    assert.equal(checkWrites, 0, why);
+  }
+});
+
+void test('#153 publisher startup still retries a transient jobs read failure', t => {
+  for (const status of [502, 429]) {
+    const { result, log, pauses } = publisherPush(t, [{ status }, startedJob()]);
+    assert.equal(result.status, 0, `${log.join(' | ')} | ${result.stderr}`);
+    assert.deepEqual([ownJobReads(log), pauses], [2, 1]);
+    assert.deepEqual(pullLists(log), ['LIST pulls base=develop', 'LIST pulls base=master']);
+  }
+});
 
 void test('PRA-F-01 a stale controller subject ends the publisher at once: no retry pause, no pending mark', t => {
   for (const [name, body] of [

@@ -150,7 +150,10 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     const review = fixtureReview(planPath);
     return Promise.resolve({ ...digests, ...(review && { review }) });
   };
-  const artifactAccess = production && { ...production.artifactAccess, recovery: { pool: admin, origin: () => Promise.resolve(origin) } };
+  const origins = new Map<string, Origin>([[canonicalDigest(input), origin]]);
+  const recovery: GoalArtifactAccess['recovery'] = { pool: admin,
+    origin: (_context, _path, evidence) => Promise.resolve(origins.get(canonicalDigest(evidence))) };
+  const artifactAccess = production && { ...production.artifactAccess, recovery };
   const commands = new Commands(broker, {
     ...(production && { goalArtifacts: { pool: admin, encryption, resolve: () => Promise.resolve([artifact]) } }),
     resolveDecision: (_context, _id, live) => Promise.resolve({
@@ -272,8 +275,11 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     return turn;
   }
 
-  const provisionArtifact = (overrides: Partial<Parameters<typeof provisionGoalArtifact>[2]> = {}) =>
-    provisionGoalArtifact(admin, encryption, { ...artifact, path, ...overrides });
+  const provisionArtifact = async (overrides: Partial<Parameters<typeof provisionGoalArtifact>[2]> = {}) => {
+    const item = { ...artifact, path, ...overrides };
+    await provisionGoalArtifact(admin, encryption, item);
+    origins.set(canonicalDigest(item.evidence), item.origin);
+  };
 
   async function begin() {
     await commands.execute(ownerContext, create);

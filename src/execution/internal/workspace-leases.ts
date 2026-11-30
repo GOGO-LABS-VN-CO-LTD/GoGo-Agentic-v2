@@ -89,28 +89,25 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
       if (canonicalDigest(provisioned) !== canonicalDigest(expected)) throw new Error('workspace_binding_mismatch');
       const active = await sql.query(`SELECT body, launch_intent, launch_started, expires_at <= clock_timestamp() AS expired FROM v2.leases
         WHERE scope_id=$1 AND worktree_id=$2 AND state <> 'released' FOR UPDATE`, [scope, binding.worktreeId]);
-      if (active.rowCount) {
-        const row = active.rows[0]!;
-        const holder = leaseBody(row);
-        if (holder.state !== 'held' || row.expired !== true || row.launch_intent === null || row.launch_started !== false) {
-          return { kind: 'busy', holder: holder.path.executionRunId, epoch: holder.epoch };
-        }
+      const row = active.rows[0];
+      const holder = row && leaseBody(row);
+      const releasePending = holder && holder.epoch <= lease.epoch && holder.state === 'held'
+        && row.expired === true && row.launch_intent !== null && row.launch_started === false;
+      if (releasePending) {
         // A pending intent could not pass beginLaunch under these same locks.
         await sql.query(`UPDATE v2.leases SET state='released', body=$4
           WHERE (scope_id,lease_id,epoch)=($1,$2,$3)`, [scope, holder.leaseId, holder.epoch, { ...holder, state: 'released' }]);
       }
+      if (launchIntent !== undefined && (await sql.query(`SELECT 1 FROM v2.leases
+        WHERE (scope_id,goal_id,plan_id,task_id,run_id,lease_id,epoch,launch_intent)=($1,$2,$3,$4,$5,$6,$7,$8)
+          AND state='released' AND NOT launch_started`, [...fields(binding), binding.leaseId, lease.epoch, launchIntent])).rowCount) {
+        await this.#assertExecution(sql, binding, lease);
+        return { kind: 'never_started' };
+      }
+      if (holder && !releasePending) return { kind: 'busy', holder: holder.path.executionRunId, epoch: holder.epoch };
       const history = await sql.query('SELECT COALESCE(MAX(epoch),0)::text AS epoch FROM v2.leases WHERE scope_id=$1 AND worktree_id=$2',
         [scope, binding.worktreeId]);
-      const previous = Number(history.rows[0]?.epoch ?? 0);
-      if (lease.epoch <= previous) {
-        if (launchIntent !== undefined && (await sql.query(`SELECT 1 FROM v2.leases
-          WHERE (scope_id,goal_id,plan_id,task_id,run_id,lease_id,epoch,launch_intent)=($1,$2,$3,$4,$5,$6,$7,$8)
-            AND state='released' AND NOT launch_started`, [...fields(binding), binding.leaseId, lease.epoch, launchIntent])).rowCount) {
-          await this.#assertExecution(sql, binding, lease);
-          return { kind: 'never_started' };
-        }
-        throw new Error('lease_epoch_not_monotonic');
-      }
+      if (lease.epoch <= Number(history.rows[0]?.epoch ?? 0)) throw new Error('lease_epoch_not_monotonic');
       await beforeClaim?.(sql);
       const key = fields(binding);
       await sql.query(`INSERT INTO v2.executions(scope_id,goal_id,plan_id,task_id,run_id,body)

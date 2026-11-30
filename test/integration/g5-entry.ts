@@ -19,6 +19,7 @@ import { InventoryStopAuthority } from '../../src/execution/internal/saved-work.
 import { DockerLauncher } from '../../src/launcher/docker.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { workflowKey } from '../../src/persistence/commands.ts';
+import { requireReplanReconciliation } from '../../src/persistence/replan.ts';
 import { genesis } from '../../src/persistence/journal.ts';
 import { PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
@@ -318,6 +319,8 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       lease: { ...LeaseSchema.parse(previous?.lease), path: successor, leaseId, epoch: request.leaseEpoch + 1,
         state: 'held', expiresAt: new Date(Date.now() + 60_000).toISOString() },
     }), { kind: 'claimed', epoch: request.leaseEpoch + 1 });
+    assert.deepEqual(await submitExecution(request), { status: 'blocked', reason: 'never_started' });
+    assert.deepEqual(fake.calls, []);
     const states = await withConnection(admin, sql => sql.query('SELECT state FROM v2.leases ORDER BY epoch'));
     assert.deepEqual(states.rows, [{ state: 'released' }, { state: 'held' }]);
     return;
@@ -349,6 +352,18 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   }
   if (variant === 'expired_before_push' || variant === 'expired_before_pull') {
     await assert.rejects(first, /lease_expired/);
+    await expire();
+    if (variant === 'expired_before_push') {
+      for (let retry = 0; retry < 2; retry++) {
+        assert.deepEqual(await submitExecution(request), { status: 'blocked', reason: 'execution_attempt_finished' });
+      }
+      await withConnection(admin, sql => requireReplanReconciliation(sql, run));
+    } else {
+      branch = null; // Missing remote state cannot disprove a dispatched push.
+      await assert.rejects(submitExecution(request), /lease_expired/);
+    }
+    const receipts = await withConnection(admin, sql => sql.query('SELECT status FROM v2.effect_receipts'));
+    assert.deepEqual(receipts.rows, variant === 'expired_before_push' ? [{ status: 'absent' }] : []);
     assert.deepEqual({ pushes, creates }, { pushes: variant === 'expired_before_push' ? 0 : 1, creates: 0 });
     return;
   }

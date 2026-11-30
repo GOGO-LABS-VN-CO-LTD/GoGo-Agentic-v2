@@ -85,7 +85,7 @@ export class SandboxPublisher {
     leases: WorkspaceLeaseCoordinator; store: SavedWorkStore; assertApproval: (sql: Sql) => Promise<void>;
     runSql: <T>(work: (sql: Sql) => Promise<T>) => Promise<T>;
     stopped?: { root: string; receipt: StopResult };
-  }): Promise<ExecutionSuccess | undefined> {
+  }): Promise<ExecutionSuccess | { status: 'blocked'; reason: 'execution_attempt_finished' } | undefined> {
     const { write, target, binding, attemptId, leases, store, assertApproval, runSql, stopped } = input;
     const key = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
     const ref = 'refs/heads/g5/' + key;
@@ -110,24 +110,27 @@ export class SandboxPublisher {
     };
     const fence = { lockGoal: (sql: Sql) => sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR SHARE',
       delivery.slice(0, 2)) };
-    const saveReceipt = async (result: ExecutionSuccess, current: z.infer<typeof prepared>, durable: boolean) => {
-      const validated = receipt.parse(result);
-      const digest = canonicalDigest(validated);
-      if (durable) await runSql(async sql => {
-        await sql.query(`INSERT INTO v2.effect_receipts
-          (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,status,evidence_id,evidence_revision,evidence_digest)
-          SELECT $1::text,$2::v2.id,$3::v2.id,$4::v2.id,$5::v2.id,$6::v2.id,$7::v2.id,
-            COALESCE(MAX(sequence),0)+1,'confirmed',$7::v2.id,1,$8::v2.digest
-          FROM v2.effect_receipts WHERE ${deliveryKey}
-          HAVING count(*) FILTER (WHERE status='confirmed')=0
-          ON CONFLICT DO NOTHING`, [...delivery, digest]);
-        const { rows } = await sql.query(`SELECT evidence_digest FROM v2.effect_receipts
-          WHERE ${deliveryKey} AND status='confirmed'`, delivery);
-        if (rows.length !== 1 || rows[0]?.evidence_digest !== digest) throw new Error('publish_readback_conflict');
-      });
-      this.#ledger(db => db.prepare('UPDATE g5_publish SET receipt=? WHERE key=?').run(JSON.stringify(validated), key));
+    const appendReceipt = async (sql: Sql, status: 'confirmed' | 'absent', digest: string) => {
+      await sql.query(`INSERT INTO v2.effect_receipts
+        (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,status,evidence_id,evidence_revision,evidence_digest)
+        SELECT $1::text,$2::v2.id,$3::v2.id,$4::v2.id,$5::v2.id,$6::v2.id,$7::v2.id,
+          COALESCE(MAX(sequence),0)+1,$9::text,$7::v2.id,1,$8::v2.digest
+        FROM v2.effect_receipts WHERE ${deliveryKey}
+        HAVING count(*) FILTER (WHERE status IN ('confirmed','absent'))=0
+        ON CONFLICT DO NOTHING`, [...delivery, digest, status]);
+      const { rows } = await sql.query(`SELECT evidence_digest FROM v2.effect_receipts
+        WHERE ${deliveryKey} AND status=$8`, [...delivery, status]);
+      if (rows.length !== 1 || rows[0]?.evidence_digest !== digest) throw new Error('publish_readback_conflict');
+    };
+    const releaseStopped = async (current: z.infer<typeof prepared>) => {
       const saved = store.read(binding, attemptId);
       await leases.recordStop(binding, current.stop, saved.evidenceRef);
+    };
+    const saveReceipt = async (result: ExecutionSuccess, current: z.infer<typeof prepared>, durable: boolean) => {
+      const validated = receipt.parse(result);
+      if (durable) await runSql(sql => appendReceipt(sql, 'confirmed', canonicalDigest(validated)));
+      this.#ledger(db => db.prepare('UPDATE g5_publish SET receipt=? WHERE key=?').run(JSON.stringify(validated), key));
+      await releaseStopped(current);
       return validated;
     };
 
@@ -144,11 +147,28 @@ export class SandboxPublisher {
     // Read back durable deliveries before the mutation fence. Older callers only have SQLite dispatch evidence.
     if (prior && (durable || prior.pullDispatched || prior.receipt)) {
       connected = await this.connect(target);
-      const { result } = await observe(connected, prior.value.sha);
+      const { actual, result } = await observe(connected, prior.value.sha);
       if (prior.receipt && (!result || canonicalDigest(result) !== canonicalDigest(prior.receipt))) {
         throw new Error('publish_readback_missing');
       }
       if (result) return saveReceipt(result, prior.value, durable);
+      if (durable && actual === null && !prior.pushDispatched && !prior.pullDispatched) {
+        const absent = await runSql(async sql => {
+          // Wait for any in-flight mutation before checking its write-ahead dispatch markers.
+          const fenced = await sql.query(`SELECT 1 FROM v2.leases
+            WHERE (scope_id,lease_id,epoch)=($1,$2,$3) AND (state='released' OR expires_at <= clock_timestamp()) FOR UPDATE`,
+          [delivery[0], binding.leaseId, binding.leaseEpoch]);
+          if (!fenced.rowCount) return false;
+          const latest = this.#read(key);
+          if (!latest || latest.value.intent !== intent || latest.pushDispatched || latest.pullDispatched || latest.receipt) return false;
+          await appendReceipt(sql, 'absent', canonicalDigest({ intent, sha: prior.value.sha, dispatched: false }));
+          return true;
+        });
+        if (absent) {
+          await releaseStopped(prior.value);
+          return { status: 'blocked', reason: 'execution_attempt_finished' };
+        }
+      }
     }
 
     const current = prior && durable ? prior.value

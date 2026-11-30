@@ -1,5 +1,6 @@
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import type { PgContainer } from './pg-fixture.ts';
+import { goalEvidenceProofCases } from './goal-evidence-proof.ts';
 import { planSourceCases } from './plan-source.ts';
 import { findingClosureCases } from './finding-closure.ts';
 import { successorCriticCases } from './successor-critic.ts';
@@ -1266,6 +1267,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
         }
       }
       assert.deepEqual(await artifactState(), before);
+      await child.test('F-02 Goal artifact proof precedence', it => goalEvidenceProofCases(it, db, application, authority, bindings));
     } finally {
       await Promise.all([close(application), close(db)]);
       await inspect(host, sql => sql.query('DROP DATABASE v2_goal_evidence_upgrade'));

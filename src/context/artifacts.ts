@@ -180,21 +180,30 @@ export async function registerGoalArtifact(sql: Sql, target: GoalPath, evidence:
 
 type VerifiedBackfill = { lineage: unknown } & ({ digest: string; approval: unknown } | { recheck: () => Promise<boolean> });
 
-export async function bindExistingGoalArtifact(pool: ConnectionPool, sql: Sql, path: GoalPath,
-  evidence: ScopedEvidence, origin: Origin, signal?: AbortSignal, verified?: VerifiedBackfill) {
+async function withBindingTransaction(pool: ConnectionPool, sql: Sql, path: GoalPath, lockHead: boolean,
+  signal: AbortSignal | undefined, bind: (writer: Sql) => Promise<void>) {
   const bound = tenantBinding(sql);
   if (!bound || !sameScope(bound.context.principal.scope, path.scope)) throw new EvidenceFailure('evidence_denied');
   await withConnection(pool, client => transaction(client, async writer => {
     await writer.query('SET LOCAL ROLE v2_provision');
     await bindTenantSettings(writer, bound.context, bound.request, bound.head, bound.deployment);
-    if (verified) {
-      const key = [scopeKey(path.scope), path.goalId];
-      const lock = await writer.query('SELECT goal_id FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR UPDATE', key);
+    if (lockHead) {
+      const lock = await writer.query('SELECT goal_id FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR UPDATE',
+        [scopeKey(path.scope), path.goalId]);
       if (lock.rowCount !== 1) throw new EvidenceFailure('source_changed');
+    }
+    await bind(writer);
+  }), signal);
+}
+
+export async function bindExistingGoalArtifact(pool: ConnectionPool, sql: Sql, path: GoalPath,
+  evidence: ScopedEvidence, origin: Origin, signal?: AbortSignal, verified?: VerifiedBackfill) {
+  await withBindingTransaction(pool, sql, path, !!verified, signal, async writer => {
+    if (verified) {
       if ('recheck' in verified) {
         if (!await verified.recheck()) throw new EvidenceFailure('source_changed');
       } else {
-        const current = (await writer.query(`SELECT p.digest,a.body AS approval ${approvedHead}`, key)).rows[0];
+        const current = (await writer.query(`SELECT p.digest,a.body AS approval ${approvedHead}`, [scopeKey(path.scope), path.goalId])).rows[0];
         if (!current || current.digest !== verified.digest || canonicalDigest(current.approval) !== canonicalDigest(verified.approval)) {
           throw new EvidenceFailure('source_changed');
         }
@@ -202,7 +211,7 @@ export async function bindExistingGoalArtifact(pool: ConnectionPool, sql: Sql, p
       signal?.throwIfAborted();
     }
     await registerGoalArtifact(writer, path, evidence, origin, verified?.lineage);
-  }), signal);
+  });
 }
 
 type CollectorArgs = ConstructorParameters<typeof ContextCollector>;
@@ -238,8 +247,9 @@ async function approvedArtifactProof(sql: Sql, path: GoalPath, item: ScopedEvide
 
 async function recoverGoalArtifact(recovery: GoalArtifactRecovery, reader: ArtifactEvidenceReader, decrypt: ArtifactDecryptor,
   context: TenantContext, path: GoalPath, item: ScopedEvidence, signal: AbortSignal, sql: Sql, checkpoint?: EvidenceRef) {
-  const checkpointProof = checkpoint && await verifiedCheckpointEvidence(sql, path, checkpoint, item, decrypt);
-  const proof = checkpointProof?.decisionDigest ? checkpointProof : await approvedArtifactProof(sql, path, item) ?? checkpointProof;
+  const proof = checkpoint === undefined
+    ? await approvedArtifactProof(sql, path, item)
+    : await verifiedCheckpointEvidence(sql, path, checkpoint, item, decrypt);
   if (!proof) return undefined;
   const lineage = (await sql.query(`SELECT ${lineageProjection} AS lineage FROM v2.artifact_documents l
     WHERE (l.scope_id,l.brain_id,l.evidence_id,l.revision)=($1,$2,$3,$4)`, bindingKey(path, item).slice(2))).rows[0]?.lineage;
@@ -249,12 +259,14 @@ async function recoverGoalArtifact(recovery: GoalArtifactRecovery, reader: Artif
   if (!origin) return undefined;
   const binding: EvidenceBinding = { path, evidence: item, origin, adapterId: 'goal-artifact', read: null, export: null };
   if ('decisionDigest' in proof && proof.decisionDigest) {
-    const { inputs, start, decisionDigest, recheck } = proof;
+    const { inputs, primaryManifest, decisionDigest, recheck } = proof;
     // The ordinary collection path authorizes and reads every sibling before any legacy binding is written.
-    const bindAfterCollection = async (refs: readonly ScopedEvidence[], manifest: ReturnType<typeof provenanceManifest>) => {
+    const bindAfterCollection = async (writer: Sql, refs: readonly ScopedEvidence[], manifest: ReturnType<typeof provenanceManifest>) => {
       if (canonicalDigest(refs) !== canonicalDigest(inputs)
-          || canonicalDigest(manifest.slice(start)) !== decisionDigest) throw new EvidenceFailure('source_changed');
-      await bindExistingGoalArtifact(recovery.pool, sql, path, item, origin, signal, { lineage, recheck });
+          || canonicalDigest(manifest.slice(0, primaryManifest.length)) !== canonicalDigest(primaryManifest)
+          || canonicalDigest(manifest.slice(primaryManifest.length)) !== decisionDigest
+          || !await recheck()) throw new EvidenceFailure('source_changed');
+      await registerGoalArtifact(writer, path, item, origin, lineage);
     };
     return { binding, reader, bindAfterCollection };
   }
@@ -308,5 +320,6 @@ export function goalArtifactCollector(broker: CollectorArgs[0], decrypt: Artifac
     return ([['source', 'source_id'], ['document', 'document_id']] as const).flatMap(([kind, column]) =>
       [...new Set(rows.map(row => id.parse(row[column])))].map(resourceId => ({ kind, resourceId })));
   };
-  return new ContextCollector(broker, access.purposes, resolve, access.receipt, access.policy, access.consent, Date.now, resolveResources);
+  return new ContextCollector(broker, access.purposes, resolve, access.receipt, access.policy, access.consent, Date.now, resolveResources,
+    (sql, path, signal, bind) => withBindingTransaction(access.recovery.pool, sql, path, true, signal, bind));
 }

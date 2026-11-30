@@ -353,7 +353,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
   });
   return { path, scope, keys, ownerContext, workerContext, plan: envelope, sequence, window, input, collector, commands, store, order, snapshot,
     resolvePlanDigests, retireClaim, effectPolicy, effectFacts, artifact, prePlan: !approved,
-    create, publish, approve, start, anchor, begin, bindTurn, project, resolve, runtime, productionRuntime, registerArtifact, provisionArtifact, origin, decrypt,
+    create, publish, approve, start, anchor, begin, bindTurn, project, resolve, runtime, productionRuntime, registerArtifact, provisionArtifact, origin, decrypt, encryption,
     run, execute, appendPlanningUsage, dbState };
 }
 

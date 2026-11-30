@@ -74,7 +74,7 @@ import { brainProviderRegistryCases } from './brain-provider-registry.ts';
 import { ingressOpenApiCases } from './ingress-ipc-fixture.ts';
 import { brainRegistryRecoveryCases } from './brain-registry-recovery.ts';
 import { Effects, reconcileTaskResource } from '../../src/persistence/effects.ts';
-import { critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
+import { CritiqueReply, critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
 import { critiqueEntryKey, critiqueEvidenceReader, PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
 import type { CritiqueEntry } from '../../src/planning/critique-ledger.ts';
 import { attestCritique } from '../../src/planning/critique-attestation.ts';
@@ -4251,13 +4251,55 @@ void test('PostgreSQL + pgvector persistence and restore', {
       kind: 'admit_plan', approvalId: approval.approvalId }, await orderThrough(broker, restarted.commands, 4, f.orderState));
   });
 
-  await t.test('GAP 144: terminal receipt with malformed critique records null output and no verdict', async t => {
+  await t.test('G1 Codex CLI: malformed JSONL rejects an otherwise valid advisory proposal', async t => {
     const bindings = await seedReasoningScope(admin, gogo, journal);
-    const f = await reasoningFixture(admin, broker, bindings, 'malformed-critique', { critique: true });
+    for (const malformedCodexLine of [true, false]) {
+      await t.test(malformedCodexLine ? 'malformed JSONL' : 'valid transcript control', async t => {
+        const f = await reasoningFixture(admin, broker, bindings, malformedCodexLine ? 'codex-malformed-line' : 'codex-valid-line');
+        t.after(f.retireClaim);
+        const turn = await f.begin();
+        await openWindow(admin, gogo, f.window);
+        t.after(() => closeWindow(admin, gogo, f.window));
+        const { home, slots, root } = await launcherEnvironment(t);
+        const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0), { malformedCodexLine });
+        const runtime = await f.runtime(launcher, slots, root);
+        const result = await f.run(runtime).catch((error: unknown) => error);
+        assert.equal(launched.length, 1);
+        const state = await f.dbState(turn.attempt.deliveryAttemptId);
+        assert.equal(state.start, true);
+        assert.equal(await f.store.attemptStart(turn), 'started');
+        const observed = await f.store.readObserved(f.path, turn);
+        assert.ok(observed);
+        assert.equal(observed.receipt.raw.source, 'codex_turn_completed');
+        if (malformedCodexLine) {
+          assert.equal(observed.receipt.failure?.class, 'identity_unverified');
+          assert.equal(observed.receipt.failure.exitCode, 0);
+          assert.equal(observed.outcome.kind, 'wait');
+          assert.equal(observed.outcome.code, 'provider_unavailable');
+          assert.deepEqual(state.statuses, ['unknown']);
+          assert.ok(result instanceof Error);
+          assert.match(result.message, /Goal activity unavailable/);
+        } else {
+          assert.equal(observed.receipt.servedSource, 'attested_requested');
+          assert.equal(observed.receipt.failure, undefined);
+          assert.equal(observed.outcome.kind, 'handoff');
+          assert.equal(observed.outcome.reply.kind, 'proposal');
+          assert.equal(observed.outcome.reply.summary, 'Stub proposal');
+          assert.deepEqual(state.statuses, ['confirmed']);
+          assert.equal(result, 'complete');
+        }
+      });
+    }
+  });
+
+  async function runCliCritique(t: TestContext, goalId: string,
+    options: { malformedCritique?: boolean; extraClaudeModel?: boolean }) {
+    const bindings = await seedReasoningScope(admin, gogo, journal);
+    const f = await reasoningFixture(admin, broker, bindings, goalId, { critique: true });
     t.after(f.retireClaim);
     const scoped = [f.input];
     const provenance = await f.collector.use(f.workerContext, f.path, scoped, 'export', t.signal, provenanceManifest);
-    const planPath = { ...f.path, planId: 'malformed-critique-draft' };
+    const planPath = { ...f.path, planId: `${goalId}-draft` };
     const plan = { ...f.plan, path: planPath, pinnedModels: [model, challenger], risk: 'low' as const,
       tasks: f.plan.tasks.map(task => ({ ...task, path: { ...task.path, ...planPath }, risk: 'low' as const })),
       planning: { ...f.plan.planning, author: { ...f.plan.planning.author, servedModel: model }, provenance } };
@@ -4276,7 +4318,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await f.project();
 
     const { home, slots, root } = await launcherEnvironment(t);
-    const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0), { critique: true, malformedCritique: true });
+    const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0), { critique: true, ...options });
     const ledger = new PostgresCritiqueLedger(broker, fixtureBroker(admin, journal, true));
     const critic = new PlanCritic(ledger, f.collector, { run: () => assert.fail('expected runtime dispatch'),
       queueAndNotify: () => assert.fail('expected runtime notice') }, () => assert.fail('unexpected closure'));
@@ -4285,15 +4327,46 @@ void test('PostgreSQL + pgvector persistence and restore', {
         live: { ...planAuthority(), owner: plan.requestedBy, plan, revision: plan.revision }, policy, requirements,
         evidence: scoped, readAuthor: () => Promise.resolve(fixtureAuthor(plan)),
       } } : null) } });
-    assert.equal(await f.run(runtime), 'queued');
+    const result = await f.run(runtime);
     assert.equal(launched.length, 1);
     assert.deepEqual(await f.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
     const observed = await f.store.confirmedCritique(f.path, turn, t.signal);
     assert.ok(observed);
     assert.equal(observed.receipt.usage.raw.source, 'claude_result');
     assert.equal(observed.receipt.usage.completedTurn, true);
+    const verdicts = (await ledger.read(f.workerContext, plan)).filter(record => record.entry.kind === 'verdict');
+    return { result, observed, verdicts };
+  }
+
+  await t.test('GAP 144: terminal receipt with malformed critique records null output and no verdict', async t => {
+    const { result, observed, verdicts } = await runCliCritique(t, 'malformed-critique', { malformedCritique: true });
+    assert.equal(result, 'queued');
+    assert.equal(observed.receipt.usage.failure, undefined);
     assert.equal(observed.output, null);
-    assert.equal((await ledger.read(f.workerContext, plan)).filter(record => record.entry.kind === 'verdict').length, 0);
+    assert.equal(verdicts.length, 0);
+  });
+
+  await t.test('G1 Claude CLI: extra modelUsage key rejects an otherwise valid critique', async t => {
+    for (const extraClaudeModel of [true, false]) {
+      await t.test(extraClaudeModel ? 'extra modelUsage key' : 'single modelUsage key control', async t => {
+        const { result, observed, verdicts } = await runCliCritique(t,
+          extraClaudeModel ? 'claude-extra-model' : 'claude-pinned-model', { extraClaudeModel });
+        if (extraClaudeModel) {
+          assert.equal(observed.receipt.usage.failure?.class, 'identity_unverified');
+          assert.equal(observed.receipt.usage.failure.exitCode, 0);
+          assert.equal(observed.output, null);
+          assert.equal(verdicts.length, 0);
+          assert.equal(result, 'queued');
+        } else {
+          assert.equal(observed.receipt.usage.servedSource, 'provider_reported');
+          assert.equal(observed.receipt.usage.served?.model, ROUTES.challenger.model);
+          assert.equal(observed.receipt.usage.failure, undefined);
+          assert.equal(CritiqueReply.parse(observed.output).reviews[0]?.verdict, 'clear');
+          assert.equal(verdicts.length, 1);
+          assert.equal(result, 'complete');
+        }
+      });
+    }
   });
 
   await t.test('G3-02 rejection runs the stubbed successor critic through #43, then fresh approval admits', async t => {

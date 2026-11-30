@@ -43,7 +43,7 @@ const fixtureEntrypoint = ['node', '--disable-warning=ExperimentalWarning', '--e
   '/opt/agent/container-entry.ts'];
 
 export function launcherFixture(home: string, start: (input: string) => Promise<number>,
-  { omitReceipt = false, critique = false, malformedCritique = false } = {}) {
+  { omitReceipt = false, critique = false, malformedCritique = false, malformedCodexLine = false, extraClaudeModel = false } = {}) {
   const provider = critique ? 'claude' : 'codex';
   const sidecar = 'fixture-egress-' + provider;
   const launched: string[] = [];
@@ -140,14 +140,16 @@ export function launcherFixture(home: string, start: (input: string) => Promise<
           { kind: 'verified_fact', statement: item.text, citation: item.ref, quote: item.text },
         ],
       });
+      if (malformedCodexLine && !exit) output += '{"type":\n';
       if (critique && !exit) {
         const review = z.object({ review: z.array(z.object({ discipline: z.string() })) }).parse(JSON.parse(inputText));
         const reviews = review.review.map(({ discipline }) => ({
           discipline, citations: [item.ref], objections: [], verdict: 'clear',
         }));
         output = JSON.stringify({ type: 'result', result: JSON.stringify({ reviews: malformedCritique ? reviews[0] : reviews }),
-          is_error: false, session_id: run.labels['gogo.v2.attempt'], modelUsage: { [ROUTES.challenger.model]: {} },
-        usage: { input_tokens: 12, output_tokens: 3 } });
+          is_error: false, session_id: run.labels['gogo.v2.attempt'],
+          modelUsage: { [ROUTES.challenger.model]: {}, ...(extraClaudeModel ? { 'claude-opus-4-8': {} } : {}) },
+          usage: { input_tokens: 12, output_tokens: 3 } });
       }
       if (omitReceipt) output = '';
     }

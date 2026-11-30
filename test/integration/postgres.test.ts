@@ -1,6 +1,7 @@
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import type { PgContainer } from './pg-fixture.ts';
 import { planSourceCases } from './plan-source.ts';
+import { findingClosureCases } from './finding-closure.ts';
 import { successorCriticCases } from './successor-critic.ts';
 import { goalArtifactCollector } from '../../src/context/artifacts.ts';
 import { LegacyContextCollectorFixture as ContextCollector, LegacyCommandsFixture as Commands, LegacyOwnerReviewFixture as OwnerReview, LegacyBrainQueriesFixture as BrainQueries, LegacyReasoningStoreFixture as ReasoningStore } from '../fixtures/legacy-ingress.ts';
@@ -417,6 +418,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await planSourceCases(t, admin, app, journal);
   await t.test('#14 binds handoff reassignment through Commands.execute', st => handoffBindPostgresCase(st, admin, app, journal));
   await successorCriticCases(t, admin, app, journal);
+  await findingClosureCases(t, admin, app, journal);
 
   async function issueFixtureContext(context: TenantContext, db = admin, authority = journal) {
     await provision(db, sql => seedFixtureIdentity(sql, context));

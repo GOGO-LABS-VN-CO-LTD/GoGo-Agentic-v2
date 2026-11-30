@@ -201,7 +201,7 @@
       "caller_verified": false,
       "register_status": "OPEN",
       "disposition": "BLOCKED",
-      "blocker": "Read back the named base from an authorized GitHub repository in both push paths under #20.",
+      "blocker": "Authorized GitHub readback of the named-base tip in both PR-update and review-fix push paths. Owner Max Nguyen: authorize the V2 #20 lane for V1 #224 or approve an exception scoped to this vector.",
       "receipt": null,
       "receipt_revision": null
     },
@@ -214,7 +214,7 @@
       "caller_verified": false,
       "register_status": "OPEN",
       "disposition": "BLOCKED",
-      "blocker": "Exercise the Telegram/Owner route with restart and one answer in the same round under #16.",
+      "blocker": "Authorized Telegram/Owner route to capture reopen, restart, one answer in the same round, and a topicless Dashboard. Owner Max Nguyen: authorize the V2 #16 lane for V1 #225 or approve an exception scoped to this vector.",
       "receipt": null,
       "receipt_revision": null
     },
@@ -227,7 +227,7 @@
       "caller_verified": false,
       "register_status": "OPEN",
       "disposition": "BLOCKED",
-      "blocker": "Use an authorized AWS session and capture one safe resume under #20.",
+      "blocker": "Authorized AWS session expiry through the PR-update observer and GitHub wrapper, with exactly one resume. Owner Max Nguyen: authorize the V2 #20 lane for V1 #226 or approve an exception scoped to this vector.",
       "receipt": null,
       "receipt_revision": null
     },
@@ -240,7 +240,7 @@
       "caller_verified": false,
       "register_status": "BLOCKED",
       "disposition": "BLOCKED",
-      "blocker": "Authorized live window under #25.",
+      "blocker": "Authorized BE#755 end-to-end run through review, Owner answer, merge and DEV acceptance. Owner Max Nguyen: authorize the V2 #25 lane for V1 #228 or approve an exception scoped to this vector.",
       "receipt": null,
       "receipt_revision": null
     },
@@ -253,9 +253,23 @@
       "caller_verified": true,
       "register_status": "BLOCKED",
       "disposition": "BLOCKED",
-      "blocker": "Linux/Docker receipt on the applicable V2 revision under #18.",
-      "receipt": null,
-      "receipt_revision": null
+      "blocker": "V2 base 0637efec6ac3ce90f67c29a065ba8d05c17006db needs its own Linux/Docker receipt. Process lifecycle, supervisor and reasoning Dockerfile changed since the recorded run. Owner Max Nguyen: authorize the V2 #18 lane for V1 #229 or approve an exception scoped to this vector.",
+      "receipt": {
+        "caller": "ProcessLifecycle.start/stop",
+        "test_file": "test/integration/execution-stop.test.ts",
+        "test_name": "VerifiedStopUnder20ContendedRuns",
+        "run_id": "45046434922",
+        "job_id": "137282028401",
+        "job_url": "https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/actions/runs/45046434922/job/137282028401",
+        "tap": {
+          "262": "ok 1 - VerifiedStopUnder20ContendedRuns",
+          "339": "# g5-stop phases ms {\"setup\":3674,\"contended20\":29290,\"negativeControl\":6176,\"foreignIdentity\":2480,\"restart\":3017,\"maintenance\":684,\"cancelWindow\":72,\"heartbeat\":7217,\"deployUsage\":445,\"gateSession\":984,\"publicEntry\":5769} total 66727",
+          "343": "# pass 13",
+          "344": "# fail 0",
+          "346": "# skipped 0"
+        }
+      },
+      "receipt_revision": "af76f57e5d529234f3240363628fb1ce8c269002"
     },
     {
       "v1_commit": "ecef0c09140f1dbcce2604d0aa74c6083544a505",
@@ -266,7 +280,7 @@
       "caller_verified": false,
       "register_status": "OPEN",
       "disposition": "BLOCKED",
-      "blocker": "GitHub check/push and Owner route for the contract branch under #20.",
+      "blocker": "Authorized GitHub and Owner route to capture CI-fix and rerun across restart, including the branch requiring Owner input. Owner Max Nguyen: authorize the V2 #20 lane for V1 #230 or approve an exception scoped to this vector.",
       "receipt": null,
       "receipt_revision": null
     },
@@ -279,7 +293,7 @@
       "caller_verified": false,
       "register_status": "OPEN",
       "disposition": "OPEN",
-      "blocker": "Replay missing prior finding IDs through all three callers under #22.",
+      "blocker": "DEV #22 needs a receipt for prior-ID omission through independent review, PR-update and review-fix. DEV #22: capture a separate receipt for V1 #234. Production caller evidence pending for independent review, PR-update and review-fix.",
       "receipt": null,
       "receipt_revision": null
     },
@@ -292,7 +306,7 @@
       "caller_verified": false,
       "register_status": "OPEN",
       "disposition": "BLOCKED",
-      "blocker": "Telegram route and same-goal contention receipt through both callers under #16.",
+      "blocker": "Authorized Telegram/Owner route to race Telegram against CLI /goal-new and observe one Goal and one planning charge. Owner Max Nguyen: authorize the V2 #16 lane for V1 #233 or approve an exception scoped to this vector.",
       "receipt": null,
       "receipt_revision": null
     },
@@ -305,7 +319,7 @@
       "caller_verified": false,
       "register_status": "OPEN",
       "disposition": "BLOCKED",
-      "blocker": "Real planner and Owner feedback route under #9.",
+      "blocker": "Authorized live planner retry and Owner feedback through the real /goal-new route. Owner Max Nguyen: authorize the V2 #9 lane for V1 #236 or approve an exception scoped to this vector.",
       "receipt": null,
       "receipt_revision": null
     },
@@ -318,7 +332,7 @@
       "caller_verified": true,
       "register_status": "BLOCKED",
       "disposition": "BLOCKED",
-      "blocker": "Linux/Docker exit-confirmed and quarantine receipts on the applicable revision under #18.",
+      "blocker": "Linux/Docker on the applicable revision must show post-KILL exit and cleanup, and retained quarantine when exit proof is missing. Owner Max Nguyen: authorize the V2 #18 lane for V1 #237 or approve an exception scoped to this vector.",
       "receipt": null,
       "receipt_revision": null
     },
@@ -331,7 +345,7 @@
       "caller_verified": false,
       "register_status": "OPEN",
       "disposition": "OPEN",
-      "blocker": "Offline byte and chunk replay through both V2 caller paths under #23.",
+      "blocker": "DEV #23 needs offline replay through pin/archive and streamed output, covering legacy v1 bytes, chunk splits and verification after deleting the source. DEV #23: capture a separate receipt for V1 #235. Production caller evidence pending for pin/archive and streamed output.",
       "receipt": null,
       "receipt_revision": null
     },
@@ -344,7 +358,7 @@
       "caller_verified": false,
       "register_status": "OPEN",
       "disposition": "OPEN",
-      "blocker": "Offline replay through the wired callers using a real local Git origin under #12.",
+      "blocker": "DEV #12 needs a real local Git origin through approval, preflight, checks and builder. Verify one SHA per run, resolve again on the next run and refuse on fetch failure. DEV #12: capture a separate receipt for V1 #239. Production caller evidence pending for approval, preflight, checks and builder.",
       "receipt": null,
       "receipt_revision": null
     },
@@ -357,7 +371,7 @@
       "caller_verified": false,
       "register_status": "OPEN",
       "disposition": "OPEN",
-      "blocker": "Replay MobileApp#680 through the V2 review entry under #22.",
+      "blocker": "DEV #22 needs MobileApp#680 replay through the V2 review entry using the same finding-header grammar, with its own receipt. DEV #22: capture a separate receipt for V1 #243. Production caller evidence pending for the V2 review entry.",
       "receipt": null,
       "receipt_revision": null
     },
@@ -370,7 +384,7 @@
       "caller_verified": false,
       "register_status": "OPEN",
       "disposition": "BLOCKED",
-      "blocker": "Exact-head GitHub readback for MobileApp#682 under #20.",
+      "blocker": "Authorized GitHub readback of both checks and commit statuses at the exact MobileApp#682 head. Owner Max Nguyen: authorize the V2 #20 lane for V1 #245 or approve an exception scoped to this vector.",
       "receipt": null,
       "receipt_revision": null
     }

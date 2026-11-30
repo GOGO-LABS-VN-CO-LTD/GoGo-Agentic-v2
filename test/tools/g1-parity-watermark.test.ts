@@ -22,7 +22,9 @@ type Packet = {
   issue_snapshot: { still_open: number[]; closed_since_a1: number[]; open_at_cutoff: number[]; newly_open: unknown[] };
   vectors: {
     v1_commit: string; v1_pr: string; parity_id: string; v2_issue: string; register_status: string;
-    receipt: string | null; receipt_revision: string | null;
+    disposition: string; blocker: string;
+    receipt: { caller: string; test_name: string; run_id: string; job_id: string; tap: Record<string, string> } | null;
+    receipt_revision: string | null;
   }[];
 };
 
@@ -61,7 +63,18 @@ void test('G1 watermark receipt through the group-gate CLI', { skip: !clone && '
   assert.equal(range.length, 14);
   assert.deepEqual(new Set(packet.vectors.map(({ v1_commit }) => v1_commit)), new Set(range));
   assert.equal(packet.vectors.filter(({ register_status }) => register_status === 'BLOCKED').length, 3);
-  assert.ok(packet.vectors.every(({ receipt, receipt_revision }) => receipt === null && receipt_revision === null));
+  const receipts = packet.vectors.filter(({ receipt, receipt_revision }) => receipt !== null || receipt_revision !== null);
+  assert.deepEqual(receipts.map(({ v1_pr }) => v1_pr), ['#229']);
+  const historical = receipts[0];
+  assert.ok(historical);
+  assert.equal(historical.receipt_revision, 'af76f57e5d529234f3240363628fb1ce8c269002');
+  assert.equal(historical.receipt?.caller, 'ProcessLifecycle.start/stop');
+  assert.equal(historical.receipt?.test_name, 'VerifiedStopUnder20ContendedRuns');
+  assert.equal(historical.receipt?.run_id, '45046434922');
+  assert.equal(historical.receipt?.job_id, '137282028401');
+  assert.equal(historical.receipt?.tap['262'], 'ok 1 - VerifiedStopUnder20ContendedRuns');
+  assert.equal(historical.disposition, 'BLOCKED');
+  assert.match(historical.blocker, /0637efec6ac3ce90f67c29a065ba8d05c17006db/);
 
   async function reject(name: string, edit: (input: Packet) => void, diagnostic: RegExp) {
     await t.test(name, () => {
@@ -103,14 +116,21 @@ void test('G1 watermark receipt through the group-gate CLI', { skip: !clone && '
     assert.equal(rejected.status, 1);
     assert.match(rejected.stderr, /V1 issues newly open.*238.*244/);
   });
-  await reject('rejects a #243 receipt attached to #234', (input) => {
-    const target = input.vectors.find(({ v1_pr }) => v1_pr === '#234');
-    const source = input.vectors.find(({ v1_pr }) => v1_pr === '#243');
+  await reject('rejects the #229 receipt attached to #237', (input) => {
+    const target = input.vectors.find(({ v1_pr }) => v1_pr === '#237');
+    const source = input.vectors.find(({ v1_pr }) => v1_pr === '#229');
     assert.ok(target && source);
     assert.equal(target.v2_issue, source.v2_issue);
-    target.receipt = 'MobileApp#680 review entry replay (unverified)';
-    target.receipt_revision = '9decafac72907f37dba64525bbdd9d6ee34115cf';
-  }, /receipt_revision/);
+    target.receipt = source.receipt;
+    target.receipt_revision = source.receipt_revision;
+    source.receipt = null;
+    source.receipt_revision = null;
+  }, /G1 receipt binding disagrees with the vector for #237/);
+  await reject('rejects relabeling the #229 receipt as a run at the V2 base', (input) => {
+    const source = input.vectors.find(({ v1_pr }) => v1_pr === '#229');
+    assert.ok(source);
+    source.receipt_revision = '0637efec6ac3ce90f67c29a065ba8d05c17006db';
+  }, /G1 receipt revision disagrees with the recorded run for #229/);
   await reject('rejects swapping parity IDs between #243 and #234', (input) => {
     const target = input.vectors.find(({ v1_pr }) => v1_pr === '#234');
     const source = input.vectors.find(({ v1_pr }) => v1_pr === '#243');

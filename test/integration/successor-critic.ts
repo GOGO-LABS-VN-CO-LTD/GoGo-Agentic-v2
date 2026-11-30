@@ -28,7 +28,7 @@ import { gogo, grant, grantAuthority, ownerGrant, planAuthority, planningMetadat
 import { challenger, clearCritique, confirmedCritique, fixtureAuthor } from '../fixtures/critique.ts';
 import { sourceBytes, successorDraft, successorPlanning } from '../fixtures/plan-source.ts';
 import { assertPolicyDenial, fixtureBroker, fixtureDeployment, provision, storeGrant } from './pg-fixture.ts';
-import { provisionPlanSources } from './plan-source.ts';
+import { preparePlanSources } from './plan-source.ts';
 import { seedReasoningScope } from './reasoning-fixture.ts';
 import { fields, goalFor } from './temporal-fixture.ts';
 
@@ -93,16 +93,17 @@ export async function successorCriticCases(t: TestContext, admin: ConnectionPool
       authorization: { capability: entry.capability, grant: grantRef(entry) },
     });
 
-    const created = await new Commands(broker, policy).execute(ownerContext, {
-      ...fields(path, 'create', 0), kind: 'create_goal', goal: { ...goalFor(path), environmentId },
-    });
-    const sources = await provisionPlanSources(admin, app, journal, ownerContext, [
+    const sources = await preparePlanSources(admin, app, journal, ownerContext, [
       { path, evidenceId: 'export-source', bytes: sourceBytes },
       { path, evidenceId: 'rollback-check', bytes: Buffer.from('The previous CSV writer restores the prior export format.\n') },
     ], workerContext);
+    const intake = { pool: admin, encryption: sources.encryption,
+      resolve: (_context: TenantContext, goal: ReturnType<typeof goalFor>) => {
+        assert.deepEqual(goal.path, path);
+        return Promise.resolve(sources.artifacts);
+      } };
     const [input, proof] = sources.refs;
     assert.ok(input && proof);
-    const provenance = await sources.collector.use(workerContext, path, [input], 'citation', st.signal, provenanceManifest);
     const reviewAuthority = { requirements: planning.requirements, ownerQuestions: [], readEvidence: critiqueEvidenceReader(sources.collector) };
     const authority: CommandAuthority = {
       resolvePlanDigests: () => Promise.resolve({ ...digests, review: reviewAuthority }),
@@ -124,7 +125,7 @@ export async function successorCriticCases(t: TestContext, admin: ConnectionPool
         assert.deepEqual(candidate.planning.provenance, observed);
       },
     };
-    const commands = new Commands(broker, policy, authority);
+    const commands = new Commands(broker, policy, intake, authority);
     const order = new GoalOrder(broker, workerContext, scope, commands);
     const ref = { goal: workflowKey(environmentId, path), lineage: randomUUID() };
     let snapshot: Snapshot = { ...ref, reasoningQueue: '', cursor: { sequence: 0, token: null }, phase: 'intake',
@@ -157,6 +158,13 @@ export async function successorCriticCases(t: TestContext, admin: ConnectionPool
       const { rows } = await sql.query('SELECT body FROM v2.approvals WHERE (scope_id,goal_id)=($1,$2) ORDER BY decision_sequence', keys);
       return rows.map(row => ApprovalSchema.parse(row.body));
     });
+
+    const created = await commands.execute(ownerContext, {
+      ...fields(path, 'create', 0), kind: 'create_goal', goal: { ...goalFor(path), environmentId },
+    });
+    assert.equal((await readHead()).intake_digest, null);
+    await project(created.sequence);
+    const provenance = await sources.collector.use(workerContext, path, [input], 'citation', st.signal, provenanceManifest);
 
     const ledger = new PostgresCritiqueLedger(broker, fixtureBroker(admin, journal, true));
     const review = (plan: PlanVersion, dispatch: CritiqueDispatch['run']) => {

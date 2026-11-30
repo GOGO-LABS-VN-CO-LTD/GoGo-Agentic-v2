@@ -1,3 +1,4 @@
+import { workerEntryCase, workerEntryStartupCase } from './worker-entry.ts';
 import { LegacyGoalIngressFixture as GoalIngress } from '../fixtures/legacy-ingress.ts';
 import { assertPolicyDenial, fixtureBroker } from './pg-fixture.ts';
 import { productBCliCase } from './s4a-ingress.ts';
@@ -118,6 +119,9 @@ async function eventually<T>(signal: AbortSignal, description: string, read: () 
   return assert.fail('Timed out waiting for ' + description + (timeoutDiagnostic ? `; ${timeoutDiagnostic()}` : ''));
 }
 
+void test('production reasoning worker entry rejects expired C1 and missing required adapters before connecting',
+  { timeout: 15_000 }, workerEntryStartupCase);
+
 void test('Temporal 1.32.2 and PostgreSQL durable Goal lifecycle', {
   skip: process.env.V2_TEMPORAL_IT !== '1' ? 'Run on the DEV Docker host with V2_TEMPORAL_IT=1' : false,
   timeout: 420_000,
@@ -137,6 +141,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     ({ ...goalWorkerOptions(config), workflowsPath: testWorkflowsPath });
   const { admin, app } = topology;
   const { ownerContext, workerContext } = await seedFixture(admin);
+  await t.test('ADR 0007 production reasoning worker restart and Brain audit', st => workerEntryCase(st, topology, pool));
   const { broker, commands } = dependencies(pool);
   const retryBindings = await seedReasoningScope(admin, retryScope);
   const openCaseWindow = async (st: TestContext, window: string) => {
@@ -223,6 +228,16 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     for (const path of queued) await stateAt(handle(path), s => s.cursor.sequence === 1);
     const resumed = await stateAt(handle(waitPath), s => s.phase === 'waiting_input');
     st.diagnostic(`Process restart to resumed wait and 3 projected queued Goals: ${Math.round(performance.now() - started)} ms`);
+    await st.test('owner cancellation immediately after the first workflow projection reaches cancelled', async () => {
+      const path = queued[0]!;
+      const cancelled = await control(path, 'early-cancel', 1, { kind: 'cancel', confirmed: true, reason: evidence });
+      await stateAt(handle(path), s => s.phase === 'cancelling' && s.cursor.sequence === cancelled.event.sequence);
+      const finished = await control(path, 'finish', cancelled.event.sequence, { kind: 'finish_cancel', evidence });
+      await handle(path).result();
+      assert.partialDeepStrictEqual(await ingress.status(ownerContext, path), {
+        phase: 'cancelled', workflowSequence: finished.event.sequence, projectionLag: 0,
+      });
+    });
     assert.deepEqual(resumed.wait, initial.wait);
     assert.equal((await handle(waitPath).describe()).runId, runId);
     assert.deepEqual((await create(waitPath)).event, created.event);

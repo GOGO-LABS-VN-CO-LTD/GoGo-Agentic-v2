@@ -165,6 +165,7 @@ export async function harness(t: TestContext, role: Role,
     t.mock.method(ContextCollector.prototype, 'use', world.collector.use.bind(world.collector));
     return createProductionReasoning({ ...live, context, encryption: new ArtifactEncryption(fail), keyId: 'fixture-key',
       commands: { recordReasoningNotice: fail }, artifactAccess: {
+        recovery: { pool: { connect: fail, end: fail }, origin: fail },
         purposes: { read: 'reason-read', export: 'reason-export' }, receipt: fail,
         policy: { gate: { authorize: fail, authorizeIn: fail }, grant: fail },
       } });

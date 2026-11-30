@@ -41,7 +41,7 @@ function fixture() {
       return consume([raw], signal);
     },
   };
-  const assemble = (draft: ReturnType<typeof successorDraft>) =>
+  const assemble = (draft: unknown) =>
     assembleSuccessor(context, live, 'plan-b', successorPlanning(), { draft, refs: [evidence] }, collector);
   return { assemble, live, raw, stages, target, ref };
 }
@@ -58,6 +58,12 @@ void test('plan-source preserves trusted identity, fact provenance and assumptio
   assert.deepEqual(plan.planning.provenance, provenanceManifest([raw]));
   assert.deepEqual(plan.planning.assumptions, [assumption]);
   assert.deepEqual(plan.tasks.map(task => task.commands[0]?.argv), [['npm', 'run', 'typecheck'], ['npm', 'test']]);
+});
+
+void test('plan-source rejects a malformed successor draft before assembly', async () => {
+  const { assemble, ref, stages } = fixture();
+  await assert.rejects(assemble({ ...successorDraft(ref), tasks: null }), { message: 'invalid_planner_output' });
+  assert.deepEqual(stages, ['export']);
 });
 
 void test('plan-source rejects an unsupported fact, material unknown, cyclic DAG or unchecked task', async () => {

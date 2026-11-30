@@ -37,7 +37,7 @@ on:
       app_expected:
         description: Expected canonical App state
         type: choice
-        options: [success, failure, newest-failed]
+        options: [success, failure, expiry, newest-failed]
       prior_run:
         description: Prior S4 App snapshot run ID for an in-place update or retirement
         type: string

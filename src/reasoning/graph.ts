@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
 import type { Question } from '../contracts/domain.ts';
-import { Claims, MaterialUnknown, SafeQuestion, verifyClaims } from '../context/assessment.ts';
+import { Claims, containsReasoningSecret, MaterialUnknown, SafeQuestion, verifyClaims } from '../context/assessment.ts';
 import type { Collected } from '../context/collection.ts';
 import { deny, digest, EvidenceRefSchema, id, revision, SubjectSchema } from '../contracts/scope.ts';
 import { Role } from './routes.ts';
@@ -48,6 +48,11 @@ export function evaluate(input: Input, raw: unknown): Outcome {
   const evidence = new Set(input.allowed.map(canonicalDigest));
   if (!reply.citations.every(ref => evidence.has(canonicalDigest(ref)))) return deny('unverified_reasoning_citation');
   const { role, scratch, epoch } = input;
+  const fields = reply.kind === 'question'
+    ? [reply.question.questionId, reply.question.wording, ...reply.question.options.flatMap(o => [o.optionId, o.wording])]
+    : [reply.summary, ...(reply.claims ?? []).flatMap(claim => claim.kind === 'verified_fact'
+      ? [claim.statement] : [claim.statement, claim.validationMethod])];
+  if (containsReasoningSecret(fields, input.evidence ?? [])) return deny('secret_in_reasoning_output');
   if (reply.kind === 'question') {
     if (!input.question || canonicalDigest(input.question) !== canonicalDigest(reply.question)) return deny('unbound_context_question');
     return { kind: 'question', reply, scratch };

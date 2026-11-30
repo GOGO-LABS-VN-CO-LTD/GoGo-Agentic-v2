@@ -46,7 +46,8 @@ gh run download "$run" --name "admission-e2e-$attempt" --dir "$evidence_dir"
 
 Dùng fixture và nhánh thử Owner đã duyệt. Giữ một bản chụp cho mỗi mốc và ghi exact PR, head, base, App ID, check ID, generation và UTC. Khi kiểm trên nhánh thử, đối chiếu SHA mà GitHub thực sự dùng trong merge box. Nếu dùng một PR thử khác trên cùng head để quan sát branch rule, giữ cả hai PR ID, hai base SHA và test merge SHA trong evidence.
 
-- `scenario=app`, `app_ready=true`, `app_expected=success` xác minh nguồn App được pin trong policy, exact subject, proof IDs từ executor thật, approval còn hiệu lực khi cần và canonical read-back. Dùng `app_expected=failure` khi admission phải deny. Truyền `prior_run` của snapshot success khi thử revoke hoặc expiry trên cùng SHA để xác nhận PATCH đổi conclusion trên cùng ID. Snapshot giữ ledger và ops journal.
+- `scenario=app`, `app_ready=true`, `app_expected=success` xác minh nguồn App được pin trong policy, exact subject, proof IDs từ executor thật, approval còn hiệu lực khi cần và canonical read-back. Khi kiểm revoke cùng SHA, dùng `app_expected=failure` kèm `prior_run` của snapshot success để xác nhận PATCH đổi conclusion trên cùng ID.
+- Khi kiểm expiry cùng SHA, dùng `app_expected=expiry` kèm `prior_run` của snapshot success đã xác thực trên protected `develop`. Harness yêu cầu cùng repo, PR, target, SHA, App và canonical ID. Journal phải giữ cả hai generation liên tiếp và sweep đã hoàn tất với reason `approval deadline reached` tại hoặc sau `invalidateBy`. Ledger phải giữ approval gốc, không có revoke hay approval thay thế. Receipt giữ cả `invalidateBy` và `expiresAt`. Policy hiện hành đặt `invalidateBy` sớm hơn `expiresAt` 120 phút.
 - Với fixture `policy-edit`, truyền thêm `fixture=policy-edit` và `app_expected=failure`. Harness yêu cầu exact path, scope `full`, `policyChanged=true`, evaluation/executor được giữ trong decision, và reason đúng `policy change: no Owner approval`.
 - Khi có cặp check cùng tên từ App trên nhánh thử, dùng `app_expected=newest-failed` để kiểm trạng thái cũ success, trạng thái mới failure, thứ tự ID và API `filter=latest`. Owner ghi thêm source App đã pin, kết quả branch rule và trạng thái ref sau phép kiểm. Sau reconcile, dùng `prior_run` của snapshot có duplicate để kiểm bản cũ được đổi tên và `external_id=retired`. Positive control dùng một canonical success duy nhất. Checks API read-back và branch protection là hai phép đo riêng.
 - Để kiểm creation order của journal, chụp `operations` bằng `scenario=app` sau từng dispatch đã hoàn tất trên cùng SHA. Đối chiếu với run ID và UTC của dispatch từ Actions. Mỗi ID mới ở snapshot sau phải lớn hơn mọi ID đã thấy trong snapshot trước. Kiểm đủ intent, snapshot và done theo từng op ID và lặp qua hai writer được queue. Đây là phép kiểm thứ tự tạo độc lập với `filter=latest`.
@@ -54,17 +55,27 @@ Dùng fixture và nhánh thử Owner đã duyệt. Giữ một bản chụp cho 
 - Với A2/A3, giữ branch rule và App pin đang có hiệu lực trên nhánh thử. Ghi lại revoke, expiry, invalidator offline/trễ, completion đến muộn hoặc lặp, policy đổi ở cùng SHA, và lần merge gửi trước nhưng GitHub xử lý sau deadline. Ghi timestamp tại GitHub, check IDs, merge request/result và branch ref trước/sau. Đo riêng UI, API và auto-merge/merge queue nếu những đường này được bật. Bằng chứng phải xác định được đường bị khóa hoặc chặn ở thời điểm cập nhật ref. Nếu chưa có điểm kiểm authorization ở thời điểm đó, ghi **BLOCKED** và giữ O-3 đóng.
 
 ```bash
+repo=GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2
+publish() {
+  gh workflow run trusted-admission-publish.yml -R "$repo" --ref develop "$@"
+}
+
 app_snapshot() {
-  gh workflow run trusted-admission-e2e.yml \
-    -R GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2 --ref develop \
+  gh workflow run trusted-admission-e2e.yml -R "$repo" --ref develop \
     -f scenario=app -f branch=develop -f pull_request="$pr" \
     -f candidate_sha="$head" -f app_ready=true "$@"
 }
 
+publish -f operation=approve -f target=develop -f kind=ci-policy \
+  -f pull_request="$pr" -f candidate_sha="$head" -f scope=full \
+  -f proposed_digest="$digest" -f review_ref="$review" -f ttl_hours=3
+# Once the canonical check is green, save the successful snapshot run ID as success_snapshot.
 app_snapshot -f app_expected=success
-# After expiry invalidation, on the same fixture and SHA
-app_snapshot -f app_expected=failure -f prior_run="$success_snapshot"
-# On the approved duplicate-check fixture
+# At or after invalidateBy on the same PR and SHA, with no revoke.
+publish -f operation=sweep -f target=develop
+# After sweep completes.
+app_snapshot -f app_expected=expiry -f prior_run="$success_snapshot"
+# Set pr/head to the approved duplicate-check fixture.
 app_snapshot -f app_expected=newest-failed
 ```
 
@@ -72,13 +83,16 @@ app_snapshot -f app_expected=newest-failed
 
 | AC ID | Evidence | Trạng thái |
 | --- | --- | --- |
+| `#3:Acceptance criteria / 1.04` | Cần workload V2 tương thích trên lane Mac được phép, cùng exact SHA, runner/lane, Node/npm, lệnh, exit và job/artifact ID. | **BLOCKED Mac**. |
 | `#3:Acceptance criteria / 2.01` | Vector `V1/.github/workflows/ci.yml/01` đối chiếu event PR và push vào `develop`/`master`, quyền `contents: read` và SHA checkout chính xác trong CI. Legacy aggregate xanh nhưng verifier từ chối protected executor thiếu host gate ở run `45992509396`. [Parity inventory](parity/v1-parity-inventory.md#tracked-repo-operations-and-contracts) · [CI](../.github/workflows/ci.yml) · [Run 45992509396](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/actions/runs/45992509396) | **OPEN DEV**. Phép aggregate-only PASS. Còn thiếu receipt workload Mac tương thích và evidence cho các vector áp dụng còn lại. |
-| `#3:Acceptance criteria / 2.03` | Receipt [#162, head `b9d82de`](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/pull/162). Approval `a88b429c97397e490538a2709fc4f89e` → generation 3 admit/CLEAN → snapshot success [`46027965254`](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/actions/runs/46027965254) → revoke, ledger tombstone `140606694875` → snapshot failure [`46028719696`](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/actions/runs/46028719696) với `prior_run=46027965254`. Cùng canonical ID chuyển failure và PR về BLOCKED. `140606694875` là ID của ledger tombstone. | **PASS revoke #162** theo receipt. **PASS offline** cho regression S4 và `sweep()` tại ngưỡng hạ sớm. **BLOCKED** live expiry và live `newest-failed`. CI trên exact PR head còn chờ. |
+| `#3:Acceptance criteria / 2.03` | Receipt [#162, head `b9d82de`](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/pull/162). Approval `a88b429c97397e490538a2709fc4f89e` → generation 3 admit/CLEAN → snapshot success [`46027965254`](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/actions/runs/46027965254) → revoke, ledger tombstone `140606694875` → snapshot failure [`46028719696`](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/actions/runs/46028719696) với `prior_run=46027965254`. Cùng canonical ID chuyển failure và PR về BLOCKED. `140606694875` là ID của ledger tombstone. | **PASS revoke #162** theo receipt. **PASS harness offline** cho expiry và `newest-failed`. **BLOCKED** live expiry và live `newest-failed`. Job `v2` trên exact PR head còn chờ. |
 | `#3:Acceptance criteria / 2.04` | Request mới trên cùng SHA gọi `markPending()` để hạ success. Completion cũ giữ trạng thái pending. Chỉ receipt bind request mới được admit. Các test `TA3-F-04` và `TA3-F-08` chứng minh fence và journal giữ request, generation, executor và proof sau khi hạ. [Publisher tests](../test/tools/trusted-admission-publisher.test.ts) | **OPEN DEV**. Replay và journal PASS offline. Còn thiếu chuỗi evidence nối material replan cụ thể với request thay thế, fence và evidence cũ còn truy xuất được. |
 
 Regression S4 chạy qua `appCheckTransition()` mà `appEvidence()` gọi. Trên logic `da76b10`, snapshot trước chỉ có `A` canonical success, snapshot sau có `B > A` canonical failure và read-back của `A` là retired failure. FAIL-before trả `Missing expected rejection.` Sau fix, replay từ chối `B`. Hai positive control đều PASS trước và sau fix (`A` success → `A` failure và snapshot duplicate `[A,B]` → giữ `B`, retire `A`). Test nằm trong [trusted-admission-workflow](../test/tools/trusted-admission-workflow.test.ts). Unit expiry đi qua `sweep()` trong [trusted-admission-publisher](../test/tools/trusted-admission-publisher.test.ts).
 
-**Owner · Live dispatch BLOCKED.** Đặt `pr` và `head` thành PR mở đã duyệt và full SHA cố định. Với expiry, chụp success khi approval của fixture còn hiệu lực và lưu run ID vào `success_snapshot`. Sau invalidator, dùng cùng PR/SHA và đối chiếu reason, deadline, cùng canonical ID, generation của chuyển trạng thái và ledger không có revoke mới. Run `46027965254` chỉ dùng cho #162. Với `newest-failed`, dùng fixture có sẵn hai check cùng App/tên/SHA, ID cũ success và ID cao hơn failure. Lưu kết quả `filter=latest` cho fixture đó.
+Trên base `9decafa`, regression qua entry point S4 chạy `failure + prior_run` với kết quả từ `revoke()`. Harness chấp nhận transition, khiến assertion từ chối proof expiry đỏ với `Missing expected exception.` Với `app_expected=expiry`, verifier loại receipt revoke, PR khác cùng SHA và check bị hạ trước `invalidateBy`. Positive giữ success ngay trước ngưỡng rồi gọi `sweep()` tại ngưỡng, đọc lại hai generation và evidence gốc. Regression `newest-failed` qua cùng entry point kiểm `filter=latest` trả ID failure cao hơn, đồng thời từ chối khi API trả ID cũ hoặc thiếu success cũ. [Workflow tests](../test/tools/trusted-admission-workflow.test.ts)
+
+**Owner · Live dispatch BLOCKED.** Sau khi harness vào protected `develop`, đặt `pr` và `head` thành PR fixture mở đã duyệt và full SHA cố định, `digest` thành proposed policy digest và `review` thành URL review của Owner. Chụp success trước `invalidateBy` và lưu run ID vào `success_snapshot`. Giữ nguyên head và target tip trong lần đo. Run `46027965254` chỉ dùng cho #162. Lưu manifest, run/attempt, UTC, App `5861007`, canonical ID, generation, ledger và journal. Với `newest-failed`, ghi thêm `filter=latest`, merge box, branch rule và ref trước/sau để chứng minh GitHub chặn cập nhật ref.
 
 ## DoD và evidence cần thu
 

@@ -6,7 +6,7 @@ import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, GoalPathSchema } from '../contracts/scope.ts';
 import type { GoalPath, Product } from '../contracts/scope.ts';
-import { BlockReasonSchema, Commands, currentOrder, deliverNext, goalKey, lockGoal, reasoningTrigger, recoveryDelivery, recoveryNotice, workflowBlockRecorded, workflowKey } from '../persistence/commands.ts';
+import { BlockReasonSchema, Commands, currentOrder, deliverNext, goalKey, intakeCancelled, lockGoal, reasoningTrigger, recoveryDelivery, recoveryNotice, workflowBlockRecorded, workflowKey } from '../persistence/commands.ts';
 import { scopeKey } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 import { anchorSchema, goalRefSchema, project, reasoningAnchorSchema, stepSchema, waitDigest, waitRefSchema } from './wire.ts';
@@ -64,7 +64,9 @@ export class GoalOrder {
         [scopeKey(this.scope), ref.goal])).rows[0];
       if (!row) return missing();
       const path = GoalPathSchema.parse({ scope: this.scope, goalId: row.goal_id });
-      return work(sql, path, await lockGoal(sql, path, read));
+      const head = await lockGoal(sql, path, read);
+      if (head.intake_digest || intakeCancelled(head)) return missing();
+      return work(sql, path, head);
     });
   }
 
@@ -467,6 +469,8 @@ export async function bindGoal(broker: ConnectionBroker, context: TenantContext,
     if (row?.environment !== environmentId) return deny('workflow_environment_mismatch');
     const goal = workflowKey(environmentId, path);
     if (head.workflow_key && head.workflow_key !== goal) return deny('workflow_identity_mismatch');
+    if (head.intake_digest) return undefined;
+    if (intakeCancelled(head)) return 'closed' as const;
     if (!head.workflow_key) await sql.query('UPDATE v2.goal_heads SET workflow_key=$3 WHERE scope_id=$1 AND goal_id=$2', [...goalKey(path), goal]);
     return { goal, sequence: head.sequence, notified: head.workflow_wake_sequence };
   });

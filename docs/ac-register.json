@@ -6,6 +6,11 @@
   "source_digest_basis": "raw JSON snapshot bytes per issue",
   "interpretations": [
     {
+      "scope": "#15 Brain search",
+      "authority": "https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/issues/143#issuecomment-7249366310; docs/adr/0006-brain-dispatch-transport.md#15-brain-search-interpretation",
+      "interpretation": "Option B applies only to Brain search.\n\n- `#15:Acceptance criteria / 1.01` and `#15:Acceptance criteria / 1.02` require current actor and role binding and authorization for exactly one search at `A`.\n- `#15:P0 Multi-tenant authorization — #31 #32 #36 #37 / 1.02` and `#15:P0 Multi-tenant authorization — #31 #32 #36 #37 / 1.03` require enforcement at the receiver and retrieval boundary, including direct paths to Cognee.\n- `#15:P0 Multi-tenant authorization — #31 #32 #36 #37 / 2.01`, `#15:P0 Multi-tenant authorization — #31 #32 #36 #37 / 2.03` and `#15:P0 Multi-tenant authorization — #31 #32 #36 #37 / 2.05` require denial on missing scope, effective revoke and epoch checks at `A`, and zero accepts and searches for a wrong tenant."
+    },
+    {
       "scope": "#16–#29 universal DoD where present",
       "authority": "dev/policy/decisions-log.md:12,14,16; plan-v2.md:188,422,595",
       "interpretation": "Source text remains exact. Use Owner-approved P2 per finding, verified P0/P1 closure and report-only P3. A historical three-round maximum is superseded."

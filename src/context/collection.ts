@@ -8,7 +8,7 @@ import type { TenantContext } from '../contracts/identity.ts';
 import type { PolicyEpoch } from '../contracts/policy.ts';
 import { digest, EvidenceRefSchema, GoalPathSchema, id, OwnershipRootSchema, revision,
   sameGoal, sameScope, ScopeSchema, timestamp } from '../contracts/scope.ts';
-import type { GoalPath } from '../contracts/scope.ts';
+import type { EvidenceRef, GoalPath } from '../contracts/scope.ts';
 import { ingressRequest } from '../persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import { PolicyDenied } from '../persistence/policy.ts';
@@ -60,7 +60,7 @@ type Registered = { binding: EvidenceBinding; reader: EvidenceReader };
 type AuthorizedEvidence = Registered & { item: ScopedEvidence; access: Access | null; epoch: PolicyEpoch; grant: GrantRef | null };
 type ExportConsent = (context: TenantContext, path: GoalPath, item: ScopedEvidence, signal: AbortSignal) => Promise<boolean>;
 export type ResolveEvidence = (context: TenantContext, path: GoalPath, item: ScopedEvidence,
-  signal: AbortSignal, sql: Sql) => Promise<Registered | undefined>;
+  signal: AbortSignal, sql: Sql, checkpoint?: EvidenceRef) => Promise<Registered | undefined>;
 type ResolveArtifactResources = (context: TenantContext, item: ScopedEvidence, signal: AbortSignal, sql: Sql)
   => Promise<readonly { kind: 'source' | 'document'; resourceId: string }[]>;
 
@@ -115,7 +115,8 @@ export class ContextCollector {
   }
 
   async use<T>(context: TenantContext, target: GoalPath, items: readonly ScopedEvidence[], stage: Stage, caller: AbortSignal,
-    consume: (items: readonly Collected[], signal: AbortSignal, sql?: Sql) => T | Promise<T>): Promise<T> {
+    consume: (items: readonly Collected[], signal: AbortSignal, sql?: Sql) => T | Promise<T>,
+    checkpoint?: EvidenceRef): Promise<T> {
     const path = GoalPathSchema.parse({ scope: target.scope, goalId: target.goalId });
     requireContext(context, path.scope, context.scopeEpoch);
     const refs = z.array(ScopedEvidence).max(64).parse(items);
@@ -137,7 +138,7 @@ export class ContextCollector {
           const signal = AbortSignal.any([deadline, lifetime.signal, caller]);
           signal.throwIfAborted();
           const authorized = [];
-          for (const item of refs) authorized.push(await this.#authorizeEvidence(sql, context, path, item, action, signal));
+          for (const item of refs) authorized.push(await this.#authorizeEvidence(sql, context, path, item, action, signal, checkpoint));
           if ((await sql.query('SELECT v2.binding($1) AS allowed', [action])).rows[0]?.allowed !== true) {
             throw new EvidenceFailure('evidence_denied');
           }
@@ -166,13 +167,18 @@ export class ContextCollector {
     }
   }
 
-  async #checkGrant(sql: Sql, resourceScope: string, access: Access | null) {
-    if (access && (await sql.query('SELECT v2.evidence_grant($1,$2,$3,$4,$5,$6) AS allowed',
+  async #grantAllowed(sql: Sql, resourceScope: string, access: Access) {
+    return (await sql.query('SELECT v2.evidence_grant($1,$2,$3,$4,$5,$6) AS allowed',
       [resourceScope, access.grant.grantId, access.grant.revision, access.grant.revokeEpoch,
-        access.kind, access.resourceId])).rows[0]?.allowed !== true) throw new EvidenceFailure('evidence_denied');
+        access.kind, access.resourceId])).rows[0]?.allowed === true;
   }
 
-  async #authorizeEvidence(sql: Sql, context: TenantContext, path: GoalPath, item: ScopedEvidence, action: 'read' | 'export', signal: AbortSignal) {
+  async #checkGrant(sql: Sql, resourceScope: string, access: Access | null) {
+    if (access && !await this.#grantAllowed(sql, resourceScope, access)) throw new EvidenceFailure('evidence_denied');
+  }
+
+  async #authorizeEvidence(sql: Sql, context: TenantContext, path: GoalPath, item: ScopedEvidence, action: 'read' | 'export',
+    signal: AbortSignal, checkpoint?: EvidenceRef) {
     // Product reasoning has no Personal export route.
     const allowedScope = item.scope.kind !== 'personal_domain' && (!('productId' in item.scope) || sameScope(item.scope, path.scope));
     const operation = action === 'read' ? 'evidence.read' : 'evidence.export';
@@ -186,11 +192,13 @@ export class ContextCollector {
     const lookup = (target: typeof resource, fields: { correlationId?: string } = {}) => ingressRequest(this.policy, context,
       operation, target, this.purposes[action], fields, access?.kind === 'repository' ? undefined : access?.grant);
     let request = await lookup(resource);
-    if (!request.grant && allowedScope && this.resolveArtifactResources && !sameScope(item.scope, path.scope)) {
+    if (allowedScope && this.resolveArtifactResources && !sameScope(item.scope, path.scope)
+        && (!request.grant || !await this.#grantAllowed(sql, scopeKey(item.scope),
+          { grant: request.grant, kind: resource.kind, resourceId: resource.resourceId }))) {
       for (const target of await this.resolveArtifactResources(context, item, signal, sql)) {
         signal.throwIfAborted();
         const candidate = await lookup({ scope: item.scope, ...target }, { correlationId: request.correlationId });
-        if (!candidate.grant) continue;
+        if (!candidate.grant || !await this.#grantAllowed(sql, scopeKey(item.scope), { ...target, grant: candidate.grant })) continue;
         request = candidate;
         break;
       }
@@ -207,7 +215,7 @@ export class ContextCollector {
         access = { grant: request.grant, kind, resourceId };
         await this.#checkGrant(sql, scopeKey(item.scope), access);
       }
-      registered = await this.resolve(context, path, item, signal, sql);
+      registered = await this.resolve(context, path, item, signal, sql, checkpoint);
       binding = Binding.safeParse(registered?.binding).data;
     }
     if (!registered) throw new EvidenceFailure('missing_evidence');

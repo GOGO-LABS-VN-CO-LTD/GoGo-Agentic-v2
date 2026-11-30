@@ -5798,6 +5798,34 @@ void test('PostgreSQL + pgvector persistence and restore', {
       assert.equal(Buffer.from(source).subarray(start, end).toString('utf8'), quote);
     });
 
+    await suite.test('published reasoning checkpoint restores a missing binding for supplemental evidence', async it => {
+      const goalId = 'g2-8-checkpoint-recovery';
+      const text = 'Supplemental reasoning evidence.';
+      const extra = { scope: bindings.scope, brain: goalId + '-brain',
+        ref: { evidenceId: 'supplemental', revision: 1, digest: sha256(text) } };
+      const f = await fixture(it, goalId, { text, evidence: [extra] });
+      await f.provisionArtifact({ evidence: extra });
+      await openWindow(database, f.scope, f.window, 'g3');
+      it.after(() => closeWindow(database, f.scope, f.window));
+      const apiTurn = openRouterTurn('fixture-key', () => Promise.resolve(Response.json({
+        id: 'checkpoint-recovery-reply', model: ROUTES.investigator.model, usage: { cost: 0.00042 },
+        choices: [{ message: { content: JSON.stringify({ kind: 'proposal', summary: text, citations: [extra.ref],
+          claims: [{ kind: 'verified_fact', statement: text, citation: extra.ref, quote: text }] }) } }],
+      })));
+      assert.equal(await run(it, f, apiTurn), 'complete');
+      const ref = await withConnection(database, async sql => EvidenceRefSchema.parse((await sql.query(
+        `SELECT workflow_control->'checkpoint' AS ref FROM v2.outbox
+         WHERE (scope_id,goal_id)=($1,$2) AND workflow_control->>'kind'='reasoned'`, f.keys)).rows[0]?.ref));
+      const key = [...f.keys, scopeKey(extra.scope), extra.brain, extra.ref.evidenceId, extra.ref.revision];
+      const binding = 'FROM v2.goal_evidence_bindings WHERE (scope_id,goal_id,artifact_scope_id,brain_id,evidence_id,revision)=($1,$2,$3,$4,$5,$6)';
+      const read = () => f.store.readCheckpoint(f.path, ref, AbortSignal.timeout(5_000));
+      const original = await read();
+      assert.deepEqual(original.manifest?.map(item => item.ref), [f.input.ref, extra.ref]);
+      assert.equal((await withConnection(database, sql => sql.query(`DELETE ${binding}`, key))).rowCount, 1);
+      assert.deepEqual(await read(), original);
+      assert.equal((await withConnection(database, sql => sql.query(`SELECT 1 ${binding}`, key))).rowCount, 1);
+    });
+
     for (const reason of ['another Goal in the same scope', 'wrong digest'] as const) {
       await suite.test(`mixed batch denies all evidence at selection for ${reason}`, async it => {
         const foreign = await fixture(it, `g2-8-other-${reason === 'wrong digest' ? 'digest' : 'goal'}`);

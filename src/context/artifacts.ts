@@ -5,11 +5,12 @@ import { DocumentSchema } from '../contracts/expansion.ts';
 import type { Document } from '../contracts/expansion.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { digest, GoalPathSchema, id, revision, sameGoal, samePlan, sameScope } from '../contracts/scope.ts';
-import type { GoalPath } from '../contracts/scope.ts';
+import type { EvidenceRef, GoalPath } from '../contracts/scope.ts';
 import { readArtifact } from '../persistence/brain.ts';
 import type { ArtifactDecryptor, ArtifactEncryption } from '../persistence/brain.ts';
 import { bindTenantSettings, scopeKey, tenantBinding, transaction, transactionIO, withConnection } from '../persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../persistence/postgres.ts';
+import { verifiedCheckpointEvidence } from '../reasoning/checkpoint.ts';
 import { ContextCollector, EvidenceFailure, Origin, provenanceManifest, ScopedEvidence } from './collection.ts';
 import type { EvidenceBinding, EvidenceReader, ReadRequest, ResolveEvidence } from './collection.ts';
 
@@ -177,8 +178,10 @@ export async function registerGoalArtifact(sql: Sql, target: GoalPath, evidence:
   }
 }
 
+type VerifiedBackfill = { lineage: unknown } & ({ digest: string; approval: unknown } | { recheck: () => Promise<boolean> });
+
 export async function bindExistingGoalArtifact(pool: ConnectionPool, sql: Sql, path: GoalPath,
-  evidence: ScopedEvidence, origin: Origin, signal?: AbortSignal, verified?: { lineage: unknown; digest: string; approval: unknown }) {
+  evidence: ScopedEvidence, origin: Origin, signal?: AbortSignal, verified?: VerifiedBackfill) {
   const bound = tenantBinding(sql);
   if (!bound || !sameScope(bound.context.principal.scope, path.scope)) throw new EvidenceFailure('evidence_denied');
   await withConnection(pool, client => transaction(client, async writer => {
@@ -187,24 +190,30 @@ export async function bindExistingGoalArtifact(pool: ConnectionPool, sql: Sql, p
     if (verified) {
       const key = [scopeKey(path.scope), path.goalId];
       const lock = await writer.query('SELECT goal_id FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR UPDATE', key);
-      const current = lock.rowCount === 1 && (await writer.query(`SELECT p.digest,a.body AS approval ${approvedHead}`, key)).rows[0];
-      if (!current || current.digest !== verified.digest || canonicalDigest(current.approval) !== canonicalDigest(verified.approval)) {
-        throw new EvidenceFailure('source_changed');
+      if (lock.rowCount !== 1) throw new EvidenceFailure('source_changed');
+      if ('recheck' in verified) {
+        if (!await verified.recheck()) throw new EvidenceFailure('source_changed');
+      } else {
+        const current = (await writer.query(`SELECT p.digest,a.body AS approval ${approvedHead}`, key)).rows[0];
+        if (!current || current.digest !== verified.digest || canonicalDigest(current.approval) !== canonicalDigest(verified.approval)) {
+          throw new EvidenceFailure('source_changed');
+        }
       }
+      signal?.throwIfAborted();
     }
     await registerGoalArtifact(writer, path, evidence, origin, verified?.lineage);
   }), signal);
 }
 
 type CollectorArgs = ConstructorParameters<typeof ContextCollector>;
-type ApprovedArtifactRecovery = Readonly<{
+type GoalArtifactRecovery = Readonly<{
   pool: ConnectionPool;
-  // Origin details are held by the original source adapter. A plan stores only their manifest digest.
+  // Origin details are held by the original source adapter. Manifests store only their digest.
   origin: (context: TenantContext, path: GoalPath, evidence: ScopedEvidence, signal: AbortSignal) => Promise<Origin | undefined>;
 }>;
 export type GoalArtifactAccess = Readonly<{
   purposes: CollectorArgs[1]; receipt: CollectorArgs[3]; policy: CollectorArgs[4]; consent?: CollectorArgs[5];
-  recovery: ApprovedArtifactRecovery;
+  recovery: GoalArtifactRecovery;
 }>;
 
 const approvedHead = `FROM v2.goal_heads h JOIN v2.plan_versions p USING (scope_id,goal_id,plan_id)
@@ -214,8 +223,7 @@ const approvedHead = `FROM v2.goal_heads h JOIN v2.plan_versions p USING (scope_
       ORDER BY decision_sequence DESC LIMIT 1) a ON a.plan_digest=p.digest
     WHERE (h.scope_id,h.goal_id)=($1,$2) AND a.body->>'decision'='approve'`;
 
-async function recoverApprovedArtifact(recovery: ApprovedArtifactRecovery, reader: ArtifactEvidenceReader,
-  context: TenantContext, path: GoalPath, item: ScopedEvidence, signal: AbortSignal, sql: Sql) {
+async function approvedArtifactProof(sql: Sql, path: GoalPath, item: ScopedEvidence) {
   const row = (await sql.query(`SELECT p.body AS plan, p.digest, a.body AS approval ${approvedHead}`, bindingKey(path, item).slice(0, 2))).rows[0];
   const plan = PlanVersionSchema.safeParse(row?.plan).data;
   const approval = ApprovalSchema.safeParse(row?.approval).data;
@@ -224,8 +232,16 @@ async function recoverApprovedArtifact(recovery: ApprovedArtifactRecovery, reade
       || approval.planRevision !== plan.revision || approval.scopeEpoch !== plan.scopeEpoch
       || approval.effectiveConfigDigest !== plan.effectiveConfigDigest || approval.grantSnapshotDigest !== plan.grantSnapshotDigest
       || planDigest(plan) !== approval.planDigest) return undefined;
-  const expected = plan.planning.provenance.find(entry => canonicalDigest(entry.ref) === canonicalDigest(item.ref));
-  if (!expected) return undefined;
+  const entry = plan.planning.provenance.find(entry => canonicalDigest(entry.ref) === canonicalDigest(item.ref));
+  return entry && { entry, digest: approval.planDigest, approval };
+}
+
+async function recoverGoalArtifact(recovery: GoalArtifactRecovery, reader: ArtifactEvidenceReader, decrypt: ArtifactDecryptor,
+  context: TenantContext, path: GoalPath, item: ScopedEvidence, signal: AbortSignal, sql: Sql, checkpoint?: EvidenceRef) {
+  const proof = await approvedArtifactProof(sql, path, item)
+    ?? (checkpoint && await verifiedCheckpointEvidence(sql, path, checkpoint, item, decrypt));
+  if (!proof) return undefined;
+  const { entry: expected, ...authority } = proof;
   const lineage = (await sql.query(`SELECT ${lineageProjection} AS lineage FROM v2.artifact_documents l
     WHERE (l.scope_id,l.brain_id,l.evidence_id,l.revision)=($1,$2,$3,$4)`, bindingKey(path, item).slice(2))).rows[0]?.lineage;
   if (!lineage) return undefined;
@@ -244,7 +260,7 @@ async function recoverApprovedArtifact(recovery: ApprovedArtifactRecovery, reade
     ownershipRoot: { version: 1, kind: 'organization', organizationId: path.scope.organizationId }, brain: item.brain } }]);
   if (canonicalDigest(manifest) !== canonicalDigest(expected)) return undefined;
   signal.throwIfAborted();
-  await bindExistingGoalArtifact(recovery.pool, sql, path, item, origin, signal, { lineage, digest: approval.planDigest, approval });
+  await bindExistingGoalArtifact(recovery.pool, sql, path, item, origin, signal, { lineage, ...authority });
   return { binding, reader };
 }
 
@@ -253,7 +269,7 @@ export function goalArtifactCollector(broker: CollectorArgs[0], decrypt: Artifac
     throw new Error('goal_artifact_recovery_required');
   }
   const reader = new ArtifactEvidenceReader(decrypt);
-  const resolve: ResolveEvidence = async (context, path, item, signal, sql) => {
+  const resolve: ResolveEvidence = async (context, path, item, signal, sql, checkpoint) => {
     if (!acceptsArtifactScope(path, item)) return undefined;
     signal.throwIfAborted();
     const row = (await sql.query(`SELECT b.origin FROM v2.goal_evidence_bindings b
@@ -261,7 +277,7 @@ export function goalArtifactCollector(broker: CollectorArgs[0], decrypt: Artifac
         AND b.lineage = (SELECT ${lineageProjection} FROM v2.artifact_documents l
           WHERE (l.scope_id,l.brain_id,l.evidence_id,l.revision)=(b.artifact_scope_id,b.brain_id,b.evidence_id,b.revision))`,
     [...bindingKey(path, item), item.ref.digest])).rows[0];
-    if (!row) return recoverApprovedArtifact(access.recovery, reader, context, path, item, signal, sql);
+    if (!row) return recoverGoalArtifact(access.recovery, reader, decrypt, context, path, item, signal, sql, checkpoint);
     return { binding: { path, evidence: item, origin: Origin.parse(row.origin),
       adapterId: 'goal-artifact', read: null, export: null }, reader };
   };

@@ -5,12 +5,12 @@ import type { Client } from '@temporalio/client';
 import { ZodError } from 'zod';
 import { ArtifactEvidenceReader, goalArtifactCollector } from '../../src/context/artifacts.ts';
 import { ContextCollector, EvidenceFailure, provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
-import { canonicalDigest, sha256, planBytes, planDigest } from '../../src/contracts/digests.ts';
+import { canonicalDigest, canonicalize, sha256, planBytes, planDigest } from '../../src/contracts/digests.ts';
 import type { Event } from '../../src/contracts/domain.ts';
 import type { Grant, GrantRef, Resource } from '../../src/contracts/expansion.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { PolicyRequest } from '../../src/contracts/policy.ts';
-import { BrainQueries } from '../../src/persistence/brain.ts';
+import { ArtifactEncryption, BrainQueries } from '../../src/persistence/brain.ts';
 import { Commands } from '../../src/persistence/commands.ts';
 import type { CommandAuthority } from '../../src/persistence/commands.ts';
 import { genesis } from '../../src/persistence/journal.ts';
@@ -19,6 +19,8 @@ import { scopeKey } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { OwnerReview, gogoGoal, telegramReview } from '../../src/planning/review-ingress.ts';
 import { createProductionReasoning } from '../../src/reasoning/root.ts';
+import { EMPTY_SCRATCH, GRAPH_VERSION } from '../../src/reasoning/graph.ts';
+import { Checkpoint, checkpointRef, contentBinding, ReasoningStore } from '../../src/reasoning/store.ts';
 import { GoalIngress, scopedGoalCli } from '../../src/temporal/ingress.ts';
 import { callback, evidence, gogo, organization, owner, planAuthority, productB, session } from '../contracts/fixtures.ts';
 import { fixtureDeployment, fixturePolicyDigest } from '../integration/pg-fixture.ts';
@@ -447,6 +449,61 @@ void test('Goal artifact collector consumes Company evidence with a matching Bra
   assert.deepEqual(collected.map(value => value.bytes), [bytes]);
 });
 
+void test('Company evidence skips an expired or revoked Brain grant and still requires a live document grant', async () => {
+  const bytes = Buffer.from('Company document');
+  const ref = { ...evidence, digest: sha256(bytes) };
+  const item = { scope: organization, brain: 'company-brain', ref };
+  const origin = { kind: 'source', locator: 'company-fixture', sourceRevision: 'company-revision' };
+  const future = '2999-01-01T00:00:00Z';
+  const source = { version: 1, scope: organization, brainId: item.brain, sourceId: 'company-source',
+    sourceRevision: origin.sourceRevision, digest: ref.digest, aclRevision: 1,
+    collectorPrincipalId: 'company-owner', observedAt: '2026-01-01T00:00:00Z' };
+  const document = { version: 1, scope: organization, brainId: item.brain, documentId: 'company-doc',
+    digest: ref.digest, classification: 'private', source, freshUntil: future };
+  const brain = { ...direct({ scope: organization, kind: 'brain', resourceId: item.brain }, 'reason', 'read', false, cli),
+    grantId: 'expired-brain', expiresAt: '2026-01-01T00:00:00Z' };
+  const doc = { ...direct({ scope: organization, kind: 'document', resourceId: document.documentId }, 'reason', 'read', false, cli),
+    grantId: 'document-grant' };
+  let decrypts = 0;
+  let activeDocument = true;
+  let revokeOnGate = false;
+  const f = await harness(cli, { query(statement, args) {
+    if (statement.includes('v2.policy_caller_grants')) {
+      if (args[1] === doc.grantId && revokeOnGate) activeDocument = false;
+      if (args[1] === doc.grantId) return activeDocument ? [{ body: doc }] : [];
+      return args[1] === brain.grantId ? [{ body: brain }] : [];
+    }
+    if (statement.includes('v2.evidence_grant')) return [{ allowed: args[1] === doc.grantId && activeDocument }];
+    if (statement.includes('SELECT d.document_id')) return [{ document_id: document.documentId, source_id: source.sourceId }];
+    if (statement.includes('SELECT b.origin')) return [{ origin }];
+    if (statement.includes('SELECT d.body')) return [{ body: document, document_revision: '1', acl_revision: '1',
+      source_digest: ref.digest, expires_at: new Date(future) }];
+    if (statement.includes('SELECT key_id, ciphertext')) return [{ key_id: 'key', ciphertext: bytes }];
+  } });
+  const collector = goalArtifactCollector(f.principals.transactions, () => { decrypts++; return Promise.resolve(bytes); }, {
+    purposes: { read: 'reason', export: 'verify' }, receipt: () => {},
+    policy: { gate: f.gate, grant: (_context, request) => {
+      const grant = request.resource.kind === 'brain' ? brain : request.resource.kind === 'document' ? doc : undefined;
+      return Promise.resolve(grant && { grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch });
+    } },
+    recovery: { pool: emptyGoalIntake.pool, origin: () => assert.fail() },
+  });
+  const read = () => collector.use(f.context, path, [item], 'citation', AbortSignal.timeout(5_000), entries => entries[0]?.bytes);
+  assert.deepEqual(await read(), bytes);
+  brain.expiresAt = future;
+  assert.deepEqual(await read(), bytes, 'a revoked Brain grant also permits the live fallback');
+  brain.expiresAt = '2026-01-01T00:00:00Z';
+  doc.expiresAt = '2026-01-01T00:00:00Z';
+  activeDocument = false;
+  await assert.rejects(read(), /evidence_denied/);
+  doc.expiresAt = future;
+  activeDocument = true;
+  revokeOnGate = true;
+  await assert.rejects(read(), /evidence_denied/);
+  assert.equal(decrypts, 1);
+  assert.deepEqual(f.decisions.map(({ outcome }) => outcome), ['allow', 'allow', 'deny', 'deny']);
+});
+
 void test('owner cancels pending intake after manifest drift', async () => {
   let pending: string | null = null;
   let sequence = 0;
@@ -592,6 +649,109 @@ void test('approved Goal recovery binds only an artifact matching the verified p
   assert.deepEqual(await read(), manifest);
   assert.equal(saved, true);
   assert.equal(minted, false);
+});
+
+void test('readCheckpoint recovers existing evidence found only in its published clarification manifest', async () => {
+  const encryption = new ArtifactEncryption(() => Promise.resolve(Buffer.alloc(32, 5)));
+  const keyId = 'checkpoint-key';
+  const future = '2999-01-01T00:00:00Z';
+  const origin = { kind: 'source', locator: 'checkpoint-source', sourceRevision: 'checkpoint-rev' } as const;
+  const artifacts = await Promise.all(['input', 'supplemental'].map(async name => {
+    const bytes = Buffer.from(name);
+    const ref = { evidenceId: name, revision: 1, digest: sha256(bytes) };
+    const item = { scope: gogo, brain: 'checkpoint-brain', ref };
+    const source = { version: 1, scope: gogo, brainId: item.brain, sourceId: name, sourceRevision: origin.sourceRevision,
+      digest: ref.digest, aclRevision: 1, collectorPrincipalId: 'owner', observedAt: '2026-01-01T00:00:00Z' };
+    const document = { version: 1, scope: gogo, brainId: item.brain, documentId: name, digest: ref.digest,
+      classification: 'private', source, freshUntil: future };
+    const row = { body: document, document_revision: '1', acl_revision: '1', source_digest: ref.digest, expires_at: new Date(future) };
+    const ciphertext = await encryption.seal(keyId, bytes, { scope: gogo, brainId: item.brain, reference: ref });
+    const observed = await new ArtifactEvidenceReader(encryption.open.bind(encryption)).observe({ context: cli,
+      signal: AbortSignal.timeout(5_000), binding: { path, evidence: item, origin, adapterId: 'goal-artifact', read: null, export: null },
+      sql: { query: () => Promise.resolve({ rows: [row], rowCount: 1 }) },
+    });
+    const manifest = provenanceManifest([{ ref, bytes, provenance: { ...observed, ownershipRoot: organization, brain: item.brain, ref } }]);
+    return { item, manifest, ciphertext, row, lineage: [{ document_id: name }] };
+  }));
+  const [input, extra] = [artifacts[0]!, artifacts[1]!];
+  const record = Checkpoint.parse({
+    version: 1, graph: GRAPH_VERSION, path, sequence: 4, invocation: 'legacy-invocation',
+    args: { role: 'investigator', snapshot: { repositoryId: 'repo', commit: 'a'.repeat(40),
+      files: [{ path: 'README.md', digest: evidence.digest }] }, input: input.item, evidence: [], grantEpoch: cli.scopeEpoch, previous: null },
+    outcome: { kind: 'question', scratch: EMPTY_SCRATCH, reply: { kind: 'question', citations: [input.item.ref],
+      question: { questionId: 'legacy-question', wording: 'Which option should we use?', options: [] } } },
+    receipt: null, manifest: input.manifest,
+    clarification: { recipient: owner, search: [extra.item], manifestDigest: canonicalDigest(extra.manifest) },
+  });
+  const ref = checkpointRef(record);
+  const inputs = artifacts.map(entry => entry.item);
+  const manifest = artifacts.flatMap(entry => entry.manifest);
+  const metadata = { invocation: record.invocation, keyId, digest: ref.digest, inputs, manifest };
+  const seal = (checkpointManifest: typeof manifest) => encryption.seal(keyId, Buffer.from(canonicalize(1, record)),
+    contentBinding(path, record.sequence, 'checkpoint', record.invocation, ref.digest, canonicalDigest({ inputs, manifest: checkpointManifest })));
+  const sealed = await seal(manifest);
+  let bound = false;
+  let locked = false;
+  let published = true;
+  let liveExtra = true;
+  let changePublication = false;
+  let checkpointBody = metadata;
+  let checkpointCiphertext = sealed;
+  const pool: ConnectionPool = { end: () => Promise.resolve(), connect: () => Promise.resolve({ release() {},
+    query(statement, args = []) {
+      if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(statement)) locked = false;
+      if (statement.includes('goal_heads') && statement.includes('FOR UPDATE')) locked = true;
+      assert.doesNotMatch(statement, /INSERT INTO v2\.artifacts/);
+      if (statement.includes('INSERT INTO v2.goal_evidence_bindings')) {
+        assert.ok(locked);
+        assert.equal(args[4], extra.item.ref.evidenceId);
+        bound = true;
+      }
+      return Promise.resolve({ rows: statement.includes('AS lineage') ? [{ lineage: extra.lineage }] : [], rowCount: 1 });
+    },
+  }) };
+  const f = await harness(cli, { grant: true, query(statement, args) {
+    const artifact = artifacts.find(entry => entry.item.ref.evidenceId === args[2] || entry.item.ref.evidenceId === args[4]);
+    if (statement.includes('FROM v2.outbox')) return published && canonicalDigest(args[3]) === canonicalDigest(ref) ? [{}] : [];
+    if (statement.includes('FROM v2.reasoning_turns')) return [{ body: checkpointBody }];
+    if (statement.includes('FROM v2.reasoning_content')) return [{ ciphertext: checkpointCiphertext }];
+    if (statement.includes('SELECT b.origin')) return artifact === input || bound ? [{ origin }] : [];
+    if (statement.includes('SELECT p.body AS plan')) return [];
+    if (statement.includes('AS lineage')) return artifact && liveExtra ? [{ lineage: artifact.lineage }] : [];
+    if (statement.includes('SELECT d.body')) return artifact && (artifact === input || liveExtra) ? [artifact.row] : [];
+    if (statement.includes('SELECT key_id, ciphertext')) {
+      if (artifact === extra && changePublication) published = false;
+      return artifact && (artifact === input || liveExtra) ? [{ key_id: keyId, ciphertext: artifact.ciphertext }] : [];
+    }
+  } });
+  const collector = goalArtifactCollector(f.principals.transactions, encryption.open.bind(encryption), {
+    purposes: { read: 'reason', export: 'verify' }, receipt: () => {}, policy: f.policy,
+    recovery: { pool, origin: () => Promise.resolve(origin) },
+  });
+  const store = new ReasoningStore(f.principals.transactions, f.context, collector, encryption, keyId, f.commands);
+  const read = () => store.readCheckpoint(path, ref, AbortSignal.timeout(5_000));
+  assert.deepEqual(await read(), record);
+  assert.equal(bound, true);
+
+  bound = false;
+  checkpointBody = { ...metadata, digest: sha256('other checkpoint') };
+  await assert.rejects(read(), /missing_evidence/);
+  assert.equal(bound, false);
+  checkpointBody = { ...metadata, manifest: [...input.manifest, { ...extra.manifest[0]!, provenanceDigest: sha256('forged') }] };
+  await assert.rejects(read(), /policy_unavailable/);
+  assert.equal(bound, false);
+  checkpointCiphertext = await seal(checkpointBody.manifest);
+  await assert.rejects(read(), /missing_evidence/);
+  assert.equal(bound, false);
+  checkpointCiphertext = sealed;
+  checkpointBody = metadata;
+  liveExtra = false;
+  await assert.rejects(read(), /missing_evidence/);
+  assert.equal(bound, false);
+  liveExtra = true;
+  changePublication = true;
+  await assert.rejects(read(), /source_changed|missing_evidence/);
+  assert.equal(bound, false);
 });
 
 const replayTime = '2026-11-21T00:00:00Z';

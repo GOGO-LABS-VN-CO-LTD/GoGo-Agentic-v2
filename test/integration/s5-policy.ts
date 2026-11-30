@@ -957,6 +957,11 @@ async function companyGoalBindingCase(f: Fixture, signal: AbortSignal) {
   const grant = directGrant('s5-company-goal-document', f.contexts.companyOwner, context, {
     version: 1, capabilityId: 's5-company-goal-document', action: 'read', purpose: 'reason', exportAllowed: false, resource,
   });
+  const brainResource = { scope: organization, kind: 'brain', resourceId: brainId } as const;
+  const expiredBrain = { ...directGrant('s5-company-goal-brain-expired', f.contexts.companyOwner, context, {
+    ...grant.capability, resource: brainResource,
+  }), expiresAt: '2021-01-01T00:00:00Z' };
+  await provision(f.db.admin, sql => storeGrant(sql, expiredBrain, f.contexts.companyOwner));
   const request = { purpose: 'reason', action: 'read' } as const;
   const bind = () => f.broker.run(context, request, sql => bindExistingGoalArtifact(f.db.admin, sql, path, item, origin, signal));
   let decrypts = 0;
@@ -964,7 +969,8 @@ async function companyGoalBindingCase(f: Fixture, signal: AbortSignal) {
     decrypts++;
     return encryption.open(...args);
   }, { recovery: { pool: f.db.admin, origin: () => Promise.resolve(origin) }, policy: { ...f.policy, grant: (_context, request) => Promise.resolve(
-    canonicalDigest(request.resource) === canonicalDigest(resource) ? refOf(grant) : undefined) }, receipt: () => {},
+    canonicalDigest(request.resource) === canonicalDigest(resource) ? refOf(grant)
+      : canonicalDigest(request.resource) === canonicalDigest(brainResource) ? refOf(expiredBrain) : undefined) }, receipt: () => {},
     purposes: { read: 'reason', export: 'verify' } });
   const read = () => collector.use(context, path, [item], 'citation', signal, entries => entries.map(entry => entry.bytes));
   const visible = (purpose: string, reader = context) => f.broker.run(reader, { ...request, purpose }, async sql =>
@@ -980,6 +986,13 @@ async function companyGoalBindingCase(f: Fixture, signal: AbortSignal) {
   assert.equal(await visible('reason', f.contexts.bOwner), 0);
   assert.deepEqual(await read(), [bytes]);
   assert.equal(decrypts, 1);
+  const setExpiry = (expiresAt: string) => withConnection(f.db.admin, sql => sql.query(`UPDATE v2.grants
+    SET expires_at=$3::text::timestamptz, body=jsonb_set(body, '{expiresAt}', to_jsonb($3::text))
+    WHERE (scope_id,grant_id)=($1,$2)`, [scopeKey(organization), grant.grantId, expiresAt]));
+  await setExpiry(expiredBrain.expiresAt);
+  await assert.rejects(read(), /evidence_denied/);
+  assert.equal(decrypts, 1);
+  await setExpiry(grant.expiresAt);
   await f.recovery.apply({ kind: 'revoke_grant', scope: organization, targetId: grant.grantId, commandId: 's5-revoke-company-goal' });
   assert.equal(await visible('reason'), 0);
   await assert.rejects(read(), /evidence_denied/);

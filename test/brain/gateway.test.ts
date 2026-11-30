@@ -354,6 +354,20 @@ void test('empty, unknown locator, mixed hits, missing citation and mismatched b
   assert.equal((await lookup([f.candidate]).retrieve(await f.mint(), query, signal)).kind, 'unverified');
 });
 
+void test('a route without replay opt-in checks provider access again after dataset permission revocation', async () => {
+  const f = fixture({ company: true });
+  let datasetReadable = true;
+  const adapter = new ScriptedAdapter(manifest, () => datasetReadable ? success([f.candidate]) : fail('denied'));
+  const api = f.gateway(adapter);
+  const retrieve = async () => api.retrieve(await f.mint(), query, signal);
+
+  assert.deepEqual(value(await retrieve()).map(hit => hit.evidence.ref), [f.source.evidence.ref]);
+  assert.equal(adapter.calls.length, 1);
+  datasetReadable = false;
+  assert.equal((await retrieve()).kind, 'denied', 'provider-only revocation must block the next identical query');
+  assert.equal(adapter.calls.length, 2);
+});
+
 void test('stale source, changed contributor, and Company evidence with a live scoped grant', async () => {
   const f = fixture({ company: true });
   const adapter = new ScriptedAdapter(manifest, () => success([f.candidate]));

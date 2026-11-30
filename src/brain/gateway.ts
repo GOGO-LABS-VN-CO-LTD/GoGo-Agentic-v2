@@ -23,7 +23,13 @@ const BindingKeySchema = z.object({
 });
 const routeKey = (scope: unknown, brainScope: unknown, brain: string) => canonicalDigest([scope, brainScope, brain]);
 
-export type RouteConfig = { binding: unknown; adapter: BrainAdapter; maxResults?: number; observeRerank?: RerankObserver };
+export type RouteConfig = {
+  binding: unknown;
+  adapter: BrainAdapter;
+  maxResults?: number;
+  observeRerank?: RerankObserver;
+  replayCache?: true;
+};
 type Inspect = ReturnType<typeof createCallRegistry>['inspect'];
 
 type SearchRequest = Parameters<BrainAdapter['search']>[0];
@@ -52,7 +58,7 @@ export function createActivityBrainCalls(authority: ActivityBrainAuthority, now 
 
 class BrainGateway implements BrainReadPort {
   #routes = new Map<string, { binding: Binding; adapter: BrainAdapter; manifestDigest: string; routeDigest: string; maxResults: number;
-    observeRerank: RerankObserver | undefined }>();
+    observeRerank: RerankObserver | undefined; replayCache: boolean }>();
   #inspect: Inspect;
 
   #searchAuthorizations: Authorizations;
@@ -75,6 +81,7 @@ class BrainGateway implements BrainReadPort {
       if (parsed.success) this.#routes.set(key, {
         binding: parsed.data, adapter: route.adapter, maxResults: route.maxResults ?? 64, observeRerank: route.observeRerank,
         routeDigest: canonicalDigest(parsed.data), manifestDigest: canonicalDigest(parsed.data.manifest),
+        replayCache: route.replayCache === true,
       });
     }
   }
@@ -157,8 +164,8 @@ class BrainGateway implements BrainReadPort {
       if (!manifest.retrievalOnlyModes.includes(query.mode)) return { kind: 'unsupported' };
       if (!this.collector.allowsCitationPurpose(bound.request.purpose)) return { kind: 'denied' };
 
-      // Registered live routes must use the ticketed search path and its durable admission.
-      const cacheKey = operation === 'retrieve' && !initial.registry ? canonicalDigest({
+      // Provider routes must recheck dataset permissions through search on every read.
+      const cacheKey = operation === 'retrieve' && route.replayCache && !initial.registry ? canonicalDigest({
         routeDigest, query, path: initial.execution.path, purpose: bound.request.purpose,
         principal: initial.context.principal, scopeEpoch: initial.context.scopeEpoch,
       }) : undefined;

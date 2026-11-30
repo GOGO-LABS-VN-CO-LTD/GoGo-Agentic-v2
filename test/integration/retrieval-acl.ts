@@ -8,6 +8,7 @@ import type { BrainAdapter, Candidate } from '../../src/brain/adapter.ts';
 import { createBrainAuthority } from '../../src/brain/authority.ts';
 import type { RegisteredSource } from '../../src/brain/call.ts';
 import { createActivityBrainCalls } from '../../src/brain/gateway.ts';
+import type { RouteConfig } from '../../src/brain/gateway.ts';
 import { CapabilityManifestSchema } from '../../src/brain/port.ts';
 import { ArtifactEvidenceReader } from '../../src/context/artifacts.ts';
 import { ContextCollector } from '../../src/context/collection.ts';
@@ -204,7 +205,7 @@ export async function retrievalAclCases(t: TestContext, db: Database, journal: F
       candidates: inputs.map(item => item.candidate) }));
   } };
   const rerankInputs: (readonly string[])[] = [];
-  const route = { adapter, observeRerank: (locators: readonly string[]) => { rerankInputs.push(locators); },
+  const route: RouteConfig = { adapter, replayCache: true, observeRerank: locators => { rerankInputs.push(locators); },
     binding: { callerScope: gogo, brainScope: organization, brain, manifest, endpoint: 'https://replay.invalid',
       dataset: { kind: 'opaque_id', id: 'retrieval-acl-dataset' },
       limits: { attempts: 1, deadlineMs: 20_000, queryBytes: 1024, responseBytes: 16_384 } } };

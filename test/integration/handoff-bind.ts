@@ -19,6 +19,7 @@ import { STATE_QUERY } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
 import { gogo, grant } from '../contracts/fixtures.ts';
+import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { launcherEnvironment, launcherFixture } from './g2-regressions.ts';
 import { assertPolicyDenial, fixtureDeployment, provision, storeGrant } from './pg-fixture.ts';
 import { closeWindow, openWindow, proofText, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
@@ -156,7 +157,7 @@ export async function handoffBindPostgresCase(t: TestContext, admin: ConnectionP
     resolveHandoffReassignment: (_context: TenantContext, path: GoalPath, ref: EvidenceRef) => Promise.resolve(
       hasBinding && canonicalDigest(path) === canonicalDigest(f.path) && canonicalDigest(ref) === wait.digest ? binding : undefined),
   };
-  const commands = new Commands(principals.transactions, policy, authority);
+  const commands = new Commands(principals.transactions, policy, emptyGoalIntake, authority);
   await assert.rejects(commands.execute(f.ownerContext, command), { message: 'invalid_handoff_reassignment' });
   assert.deepEqual(await handoffCommandState(admin, f.path), before);
   hasBinding = true;

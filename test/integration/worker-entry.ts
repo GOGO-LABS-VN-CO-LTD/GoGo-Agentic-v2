@@ -19,7 +19,7 @@ import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { GrantRef } from '../../src/contracts/expansion.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { PolicyRequest } from '../../src/contracts/policy.ts';
-import { EvidenceRefSchema } from '../../src/contracts/scope.ts';
+import { EvidenceRefSchema, sameScope } from '../../src/contracts/scope.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
 import type { ReasoningWorkerDeployment } from '../../src/entry/reasoning-worker-config.ts';
 import { DockerLauncher, dockerClient } from '../../src/launcher/docker.ts';
@@ -32,11 +32,12 @@ import type { CommandAuthority } from '../../src/persistence/commands.ts';
 import type { ResolveEffect } from '../../src/persistence/effects.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
-import { scopeKey } from '../../src/persistence/postgres.ts';
+import { postgresPool, scopeKey } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { openRouterTurn } from '../../src/reasoning/api-turn.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
 import { ReasoningStore } from '../../src/reasoning/store.ts';
+import type { GoalArtifact, GoalArtifactAccess } from '../../src/context/artifacts.ts';
 import { goalArtifactCollector } from '../../src/context/artifacts.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { opaqueWorkflowId, workflowQueues } from '../../src/temporal/wire.ts';
@@ -74,7 +75,8 @@ const grantKey = (principalId: string, operation: string, resource: PolicyReques
 
 type Cases = Record<string, {
   decision?: DecisionNeed;
-  input: { ref: z.infer<typeof EvidenceRefSchema> };
+  artifact: Omit<GoalArtifact, 'bytes' | 'path'>;
+  origins: { evidence: GoalArtifact['evidence']; origin: Origin }[];
   answer: { ref: z.infer<typeof EvidenceRefSchema> };
   facts: Awaited<ReturnType<ResolveEffect>>;
   deliveries: Record<string, string>;
@@ -89,6 +91,21 @@ const traceRow = z.strictObject({
 
 function journal(directory: string, key: Buffer) {
   return new FileDenialJournal(directory, join(directory, 'witness.json'), key);
+}
+
+function artifactAdapters(config: FixtureConfig, pool: ConnectionPool) {
+  const scope = entryScope(config.handoff);
+  const encryption = new ArtifactEncryption(() => Promise.resolve(Buffer.from(config.key, 'hex')));
+  const goalArtifacts: ReasoningWorkerDeployment['goalArtifacts'] = { pool, encryption, resolve: (_context, goal) => {
+    const fixture = config.cases[goal.path.goalId];
+    assert.ok(sameScope(goal.path.scope, scope) && fixture);
+    return Promise.resolve([{ ...fixture.artifact, bytes: Buffer.from(source) }]);
+  } };
+  const recovery: GoalArtifactAccess['recovery'] = { pool, origin: (_context, path, evidence) => {
+    const fixture = sameScope(path.scope, scope) ? config.cases[path.goalId] : undefined;
+    return Promise.resolve(fixture?.origins.find(item => canonicalDigest(item.evidence) === canonicalDigest(evidence))?.origin);
+  } };
+  return { goalArtifacts, recovery };
 }
 
 function bindings(config: FixtureConfig) {
@@ -112,6 +129,9 @@ function readConfig(): FixtureConfig {
 
 export function controlDeployment(config = readConfig()) {
   const { grant, commands } = bindings(config);
+  const uri = process.env.FIXTURE_PROVISION_DB;
+  assert.ok(uri);
+  const { goalArtifacts, recovery } = artifactAdapters(config, postgresPool(uri, 1));
   return {
     policy: fixtureDeployment, scope: entryScope(config.handoff), workerCredential: worker.principalId,
     journal: journal(config.directory, Buffer.from(config.key, 'hex')),
@@ -119,8 +139,8 @@ export function controlDeployment(config = readConfig()) {
       assert.equal(credential, worker.principalId);
       return Promise.resolve({ channel: 'worker', externalId: credential, sessionId: 'worker-entry-service' });
     },
-    grant, commands,
-  } satisfies Pick<ReasoningWorkerDeployment, 'policy' | 'journal' | 'scope' | 'workerCredential' | 'verifyWorker' | 'grant' | 'commands'>;
+    grant, commands, goalArtifacts, recovery,
+  } satisfies { recovery: GoalArtifactAccess['recovery'] } & Pick<ReasoningWorkerDeployment, 'policy' | 'journal' | 'scope' | 'workerCredential' | 'verifyWorker' | 'grant' | 'commands' | 'goalArtifacts'>;
 }
 
 // Loaded by the production entry in each child. Only OpenRouter's HTTP transport is substituted.
@@ -152,7 +172,7 @@ export function integrationDeployment(): ReasoningWorkerDeployment {
       .parse(JSON.parse(init?.body as string));
     const prompt = z.object({ evidence: z.array(z.object({ ref: EvidenceRefSchema, text: z.string() })) })
       .parse(JSON.parse(request.messages[0]!.content));
-    const ref = fixture.input.ref;
+    const ref = fixture.artifact.evidence.ref;
     assert.deepEqual(prompt.evidence, identity === 'entry-a' ? [{ ref, text: source }]
       : [{ ref, text: source }, { ref: fixture.answer.ref, text: answerText }]);
     const reply = identity === 'entry-a' && !config.handoff ? { kind: 'question', citations: [ref], question }
@@ -176,7 +196,7 @@ export function integrationDeployment(): ReasoningWorkerDeployment {
         credentialState: join(directory, 'credentials'),
       }),
       artifactAccess: {
-        purposes, consent: (_context, path) => Promise.resolve(Object.hasOwn(decisions, path.goalId)),
+        recovery: control.recovery, purposes, consent: (_context, path) => Promise.resolve(Object.hasOwn(decisions, path.goalId)),
         receipt: receipt => appendFileSync(join(directory, 'evidence-denials.jsonl'), JSON.stringify(receipt) + '\n'),
       },
       effectGrant: (context, { operation, resource, purpose }) => Promise.resolve(
@@ -224,17 +244,21 @@ function child(t: TestContext, file: string, env: NodeJS.ProcessEnv) {
 
 async function writePreloads(directory: string) {
   const normal = join(directory, 'deployment.mjs');
-  const missingAssignments = join(directory, 'missing-assignments.mjs');
-  const missingSlots = join(directory, 'missing-slots.mjs');
+  const incomplete = join(directory, 'incomplete-deployment.mjs');
   const preload = `import ${JSON.stringify(import.meta.resolve('tsx'))};\n`
     + `const { integrationDeployment } = await import(${JSON.stringify(import.meta.url)});\n`
     + `const { configureReasoningWorker } = await import(${JSON.stringify(new URL('../../src/entry/reasoning-worker-config.ts', import.meta.url).href)});\n`;
   await writeFile(normal, preload + 'configureReasoningWorker(integrationDeployment());\n');
-  await writeFile(missingAssignments, preload
-    + 'const { assignments, ...deployment } = integrationDeployment();\nconfigureReasoningWorker(deployment);\n');
-  await writeFile(missingSlots, preload
-    + 'const deployment = integrationDeployment();\ndelete deployment.reasoning.slots;\nconfigureReasoningWorker(deployment);\n');
-  return { normal, missingAssignments, missingSlots };
+  await writeFile(incomplete, preload + `const deployment = integrationDeployment();
+switch (process.env.V2_REASONING_IDENTITY) {
+  case 'entry-missing-port': delete deployment.assignments; break;
+  case 'entry-missing-slots': delete deployment.reasoning.slots; break;
+  case 'entry-missing-intake': delete deployment.goalArtifacts; break;
+  case 'entry-missing-recovery': delete deployment.reasoning.artifactAccess.recovery; break;
+}
+configureReasoningWorker(deployment);
+`);
+  return { normal, incomplete };
 }
 
 function nodeOptions(file: string) {
@@ -244,6 +268,8 @@ function nodeOptions(file: string) {
 const startupDenials = {
   'entry-expired': 'closed_ports_window_expired',
   'entry-missing-port': 'brain_port_required:assignments',
+  'entry-missing-intake': 'goal_artifact_intake_required',
+  'entry-missing-recovery': 'goal_artifact_recovery_required',
   'entry-missing-slots': 'reasoning_worker_port_required:slots',
 } as const;
 const startupDenialIdentities = Object.keys(startupDenials) as Array<keyof typeof startupDenials>;
@@ -252,7 +278,7 @@ async function startupDenial(t: TestContext, env: NodeJS.ProcessEnv, identity: k
   preloads: Awaited<ReturnType<typeof writePreloads>>) {
   const worker = child(t, entry, { ...env, V2_REASONING_IDENTITY: identity, ...(identity === 'entry-expired'
     ? { V2_PILOT_C1_NOT_AFTER: '2026-01-01' }
-    : { NODE_OPTIONS: nodeOptions(identity === 'entry-missing-port' ? preloads.missingAssignments : preloads.missingSlots) }) });
+    : { NODE_OPTIONS: nodeOptions(preloads.incomplete) }) });
   assert.deepEqual(await worker.closed, { code: 1, signal: null });
   assert.ok(worker.stderr().includes('Error: ' + startupDenials[identity]), worker.stderr());
 }
@@ -264,7 +290,7 @@ export async function workerEntryStartupCase(t: TestContext) {
   const config: FixtureConfig = { directory, key: randomBytes(32).toString('hex'), grants: {}, cases: {} };
   await writeFile(file, JSON.stringify(config), { mode: 0o600 });
   const preloads = await writePreloads(directory);
-  const env = { ...process.env, V2_PILOT_C1_NOT_AFTER: '2026-12-31', WORKER_ENTRY_CONFIG: file };
+  const env = { ...process.env, FIXTURE_PROVISION_DB: 'postgresql://localhost:1/startup', V2_PILOT_C1_NOT_AFTER: '2026-12-31', WORKER_ENTRY_CONFIG: file };
   for (const identity of startupDenialIdentities) await startupDenial(t, env, identity, preloads);
 }
 
@@ -304,7 +330,7 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
   const env = {
     ...process.env, V2_PILOT_C1_NOT_AFTER: '2026-12-31',
     V2_TEMPORAL_ADDRESS: endpoint.address, V2_TEMPORAL_NAMESPACE: namespace,
-    V2_REASONING_APP_DB: topology.app, V2_REASONING_BUILD_ID: 'entry-test', WORKER_ENTRY_CONFIG: files.config,
+    FIXTURE_PROVISION_DB: topology.provision, V2_REASONING_APP_DB: topology.app, V2_REASONING_BUILD_ID: 'entry-test', WORKER_ENTRY_CONFIG: files.config,
   };
   const pollers = async (name: string, taskQueueType: typeof pollType[keyof typeof pollType]) => {
     const result = await endpoint.connection.withDeadline(Date.now() + 3_000, () =>
@@ -335,10 +361,11 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
   const authority = { ...commandAuthority, resolveHandoffReassignment: (_context: TenantContext, path: GoalPath, checkpoint: unknown) =>
     Promise.resolve(binding && canonicalDigest(binding.handoff.path.scope) === canonicalDigest(path.scope)
       && binding.handoff.path.goalId === path.goalId && canonicalDigest(binding.checkpoint) === canonicalDigest(checkpoint) ? binding : undefined) };
-  const commands = new Commands(broker, policy, authority);
+  const { goalArtifacts, recovery } = artifactAdapters(config, topology.admin);
+  const commands = new Commands(broker, policy, goalArtifacts, authority);
   const ingress = new GoalIngress(broker, commands, client, environmentId, policy);
   const encryption = new ArtifactEncryption(() => Promise.resolve(key));
-  const artifactAccess = { purposes, policy, consent: () => Promise.resolve(true),
+  const artifactAccess = { purposes, policy, recovery, consent: () => Promise.resolve(true),
     receipt: (receipt: unknown) => assert.fail('Unexpected evidence denial ' + JSON.stringify(receipt)) };
   const collector = goalArtifactCollector(broker, encryption.open.bind(encryption), artifactAccess);
   const store = new ReasoningStore(broker, workerContext, collector, encryption, keyId, commands);
@@ -364,6 +391,8 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
   });
   const decisionEvidence = extra(direct, 'decision-register', decisionRegister);
   const answerEvidence = extra(direct, 'owner-answer', answerText);
+  const decisionOrigin: Origin = { kind: 'decision', locator: 'decision-register.json', sourceRevision: direct.origin.sourceRevision };
+  const answerOrigin: Origin = { kind: 'input', locator: 'owner-answer', sourceRevision: direct.origin.sourceRevision };
   for (const fixture of fixtures) {
     const goal = { kind: 'goal' as const, scope, resourceId: fixture.path.goalId };
     const brain = { kind: 'brain' as const, scope, resourceId: fixture.input.brain };
@@ -375,7 +404,10 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
     await addGrant(workerContext, 'evidence.export', 'export', purposes.export, brain);
     config.cases[fixture.path.goalId] = {
       ...(!handoff && { decision: { decisionId: question.questionId, recipient: owner, regenerated: question, search: [decisionEvidence] } }),
-      input: fixture.input, answer: answerEvidence,
+      artifact: { evidence: fixture.input, origin: fixture.origin, keyId: fixture.artifact.keyId, documents: fixture.artifact.documents },
+      origins: [{ evidence: fixture.input, origin: fixture.origin }, ...(fixture === direct ? [
+        ...(!handoff ? [{ evidence: decisionEvidence, origin: decisionOrigin }] : []), { evidence: answerEvidence, origin: answerOrigin },
+      ] : [])], answer: answerEvidence,
       facts: fixture.effectFacts(0), deliveries: {},
     };
   }
@@ -426,11 +458,8 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
   }
   async function prepare(fixture: Fixture, origin: 'direct' | 'brain_retrieval') {
     await submit(fixture.create);
-    await fixture.provisionArtifact();
     await broker.run(workerContext, access, sql => recordOrigin(sql, fixture.path, fixture.input, origin));
-    if (fixture === direct && !handoff) await addDirectArtifact(fixture, decisionEvidence, {
-      kind: 'decision', locator: 'decision-register.json', sourceRevision: fixture.origin.sourceRevision,
-    }, decisionRegister);
+    if (fixture === direct && !handoff) await addDirectArtifact(fixture, decisionEvidence, decisionOrigin, decisionRegister);
     const turn = await fixture.bindTurn();
     await submit(fixture.start);
     return turn;
@@ -463,9 +492,7 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
   if (recipients) {
     const settlement = settledBefore[0];
     assert.equal(typeof settlement?.record_id, 'string');
-    await addDirectArtifact(direct, answerEvidence, {
-      kind: 'input', locator: 'owner-answer', sourceRevision: direct.origin.sourceRevision,
-    }, answerText);
+    await addDirectArtifact(direct, answerEvidence, answerOrigin, answerText);
     const handle = client.workflow.getHandle(workflowId(direct.path));
     const [call] = trace();
     assert.equal(call?.workflowId, handle.workflowId);
@@ -489,9 +516,7 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
   assert.deepEqual(await a.stop(), { code: null, signal: 'SIGKILL' });
   const b = await start('entry-b');
   const nextRevision = before.expectedRevision + 1;
-  await addDirectArtifact(direct, answerEvidence, {
-    kind: 'input', locator: 'owner-answer', sourceRevision: direct.origin.sourceRevision,
-  }, answerText);
+  await addDirectArtifact(direct, answerEvidence, answerOrigin, answerText);
   const second = await direct.bindTurn(0, undefined, { sequence: nextRevision, previous: before.ref, answer: answerEvidence });
   await submit({ ...fields(direct.path, 'owner-answer', before.expectedRevision), kind: 'goal_control',
     control: { kind: 'answer', wait: before.ref, epoch: direct.sequence, answer: answerEvidence.ref } });

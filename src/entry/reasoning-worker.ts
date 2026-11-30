@@ -34,6 +34,14 @@ async function run() {
   for (const [name, port] of Object.entries(ports)) {
     if (typeof port !== 'function') throw new Error(`reasoning_worker_port_required:${name}`);
   }
+  const intake = deployment.goalArtifacts;
+  if (typeof intake?.resolve !== 'function' || typeof intake.pool?.connect !== 'function' || typeof intake.encryption?.seal !== 'function') {
+    throw new Error('goal_artifact_intake_required');
+  }
+  const recovery = artifactAccess.recovery;
+  if (typeof recovery?.origin !== 'function' || typeof recovery.pool?.connect !== 'function') {
+    throw new Error('goal_artifact_recovery_required');
+  }
   const scope = ProductSchema.parse(deployment.scope);
   const namespace = required('V2_TEMPORAL_NAMESPACE');
   const address = required('V2_TEMPORAL_ADDRESS');
@@ -49,7 +57,7 @@ async function run() {
     const principals = new PrincipalBroker(pool, deployment.journal, deployment.policy, credentials.verify);
     const gate = new PolicyGate(principals);
     const policy = { gate, grant };
-    const commands = new Commands(broker, policy, deployment.commands);
+    const commands = new Commands(broker, policy, intake, deployment.commands);
     const order = new GoalOrder(broker, context, scope, commands);
     const runtime = await createProductionReasoning({ ...reasoning, broker, context, commands,
       artifactAccess: { ...artifactAccess, policy }, effectPolicy: { gate, grant: effectGrant },

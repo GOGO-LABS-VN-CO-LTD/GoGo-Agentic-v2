@@ -1,6 +1,6 @@
 import type { BrainAssignments } from '../brain/executions.ts';
 import type { Product } from '../contracts/scope.ts';
-import type { CommandAuthority } from '../persistence/commands.ts';
+import type { CommandAuthority, GoalArtifactIntake } from '../persistence/commands.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import type { CredentialVerifier } from '../persistence/policy.ts';
 import type { DenialAuthority, DeploymentPolicy } from '../persistence/postgres.ts';
@@ -17,6 +17,7 @@ export type ReasoningWorkerDeployment = {
   verifyWorker: CredentialVerifier<string>;
   assignments: BrainAssignments;
   grant: IngressPolicy['grant'];
+  goalArtifacts: GoalArtifactIntake;
   commands?: CommandAuthority;
   reasoning: Omit<ReasoningConfig, 'broker' | 'context' | 'commands' | 'brainPorts' | 'artifactAccess' | 'effectPolicy'> & {
     artifactAccess: Omit<ReasoningConfig['artifactAccess'], 'policy'>;

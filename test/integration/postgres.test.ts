@@ -64,6 +64,7 @@ import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
 import { s5PolicyCases } from './s5-policy.ts';
 import { handoffBindPostgresCase } from './handoff-bind.ts';
 import { traceReadbackCases } from './trace-readback.ts';
+import { handoffTraceCase } from './handoff-trace.ts';
 import { brainSnapshotCases } from './brain-snapshots.ts';
 import { usageReportCases } from './usage-report.ts';
 import { s6a1BrainCases } from './s6a1-brain.ts';
@@ -1305,6 +1306,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
         () => documentExportCase(db));
       await suite.test('CrossTenantDocumentPolicyDenialAndDirectRLS', () => crossTenantDocumentCase(db));
       await suite.test('Scoped Goal trace readback', child => traceReadbackCases(child, admin, app, journal));
+      await suite.test('#14 handoff trace preserves reference and epoch through expiry and resume replay',
+        child => handoffTraceCase(child, admin, app, journal));
     } finally {
       await Promise.all([admin, app, runtimeAdmin, recover].map(close));
       await inspect(host, sql => sql.query('DROP DATABASE v2_s4a_ingress'));

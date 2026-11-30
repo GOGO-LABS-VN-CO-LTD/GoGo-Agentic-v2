@@ -71,6 +71,7 @@ import { handoffTraceCase } from './handoff-trace.ts';
 import { brainSnapshotCases } from './brain-snapshots.ts';
 import { usageReportCases } from './usage-report.ts';
 import { s6a1BrainCases } from './s6a1-brain.ts';
+import { retrievalAclPostgresSuite } from './retrieval-acl.ts';
 import { brainProviderRegistryCases } from './brain-provider-registry.ts';
 import { ingressOpenApiCases } from './ingress-ipc-fixture.ts';
 import { brainRegistryRecoveryCases } from './brain-registry-recovery.ts';
@@ -1341,6 +1342,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
       suite.diagnostic('S5 database=drop-complete');
     }
   });
+
+  await t.test('#34 retrieve filters ACLs on cold, warm, revoked and switched-principal reads',
+    suite => retrievalAclPostgresSuite(suite, host, pool, close));
 
   // V2-014 S6a-1 runs on its own database and denial journal: its revocation must not move the main suite's journal head.
   await t.test('V2-014 S6a-1 Brain execution resolver and authority', async suite => {

@@ -481,8 +481,8 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   task_fences: rule(goalReaders, command), tool_enablement: rule(workers), tool_manifests: rule(workers),
   usage_ledger: rule(rows(['finance', 'dispatch']), insert(['finance'])),
   usage_reservations: rule(rows(['finance', 'dispatch']), insert(['finance'])),
-  v1_import_history: rule(rows(['goal_read', 'command']), ownerOnly,
-    { kind: 'update', using: ['command'], check: ['command'], goalOwner: true }),
+  v1_import_history: rule(rows(['goal_read', 'command'])),
+  v1_import_manifest_pins: rule(none),
   workflow_steps: rule(workers, command),
 };
 

@@ -17,6 +17,7 @@ import { GoalOrder } from '../../src/temporal/store.ts';
 import { reduce } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import { gogo, organization, workspace } from '../contracts/fixtures.ts';
+import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { fixtureDeployment, provision, storeGrant } from './pg-fixture.ts';
 
 export async function handoffTraceCase(t: TestContext, admin: ConnectionPool, app: ConnectionPool, journal: DenialAuthority) {
@@ -82,7 +83,7 @@ export async function handoffTraceCase(t: TestContext, admin: ConnectionPool, ap
       return Promise.resolve(action && grants.some(([caller, granted]) => caller === context && granted === action)
         ? { grantId: `${context.principal.subject.principalId}-${action}`, revision: 1, revokeEpoch: 0 } : undefined);
     },
-  }, authority);
+  }, emptyGoalIntake, authority);
   const order = new GoalOrder(principals.transactions, worker, gogo, commands);
   const ref = { goal: workflowKey(environmentId, path), lineage: randomUUID() };
   let state: Snapshot = {

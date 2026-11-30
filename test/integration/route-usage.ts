@@ -180,22 +180,28 @@ export async function routeUsageCases(t: TestContext, admin: ConnectionPool, app
     const f = await makeFixture(bindings, 'route-usage-outage', true);
     const request = await beginAdmitted(admin, f);
     const foreignRequest = await beginAdmitted(admin, other);
-    await inWindow(st, f);
     const delivery = f.anchor();
     const calls: string[] = [];
     const foreignCalls: string[] = [];
-    const foreignApi = replay(other, [{ id: 'route-usage-foreign', model: route.model, usage }], foreignCalls);
+    const foreignReceipt = { id: 'route-usage-foreign', model: route.model, usage };
+    const foreignApi = replay(other, [foreignReceipt], foreignCalls);
 
+    // The dispatch windows cannot overlap across workspaces.
+    await inWindow(st, other);
     {
       const slots = new ProviderSlots(slotFile);
       try {
         const foreign = await turn(other, slots, foreignApi);
-        assert.equal((await foreign.order.candidate(other.anchor())).status, 'ready');
         assert.equal(await (await turn(f, slots)).deliver(delivery), 'queued');
+        assert.deepEqual(foreignCalls, []);
+        assert.deepEqual(await f.dbState(request.attempt.deliveryAttemptId), { start: undefined, statuses: [] });
+        assert.deepEqual(await other.dbState(foreignRequest.attempt.deliveryAttemptId), { start: undefined, statuses: [] });
+        assert.equal(await foreign.deliver(other.anchor()), 'complete');
+        assert.deepEqual(foreignCalls, [foreignReceipt.id]);
       } finally { slots.close(); }
     }
-    assert.deepEqual(await f.dbState(request.attempt.deliveryAttemptId), { start: undefined, statuses: [] });
-    assert.deepEqual(await other.dbState(foreignRequest.attempt.deliveryAttemptId), { start: undefined, statuses: [] });
+    await closeWindow(admin, other.scope, other.window);
+    await inWindow(st, f);
 
     const slots = new ProviderSlots(slotFile);
     st.after(() => slots.close());
@@ -220,22 +226,12 @@ export async function routeUsageCases(t: TestContext, admin: ConnectionPool, app
     const db = broker();
     assert.equal((await readUsageReport(db, finance)).rows.some(row => row.goalId === f.path.goalId), false);
 
-    const unapproved = await makeFixture(bindings, 'route-usage-unapproved');
-    const unapprovedRequest = await unapproved.begin();
-    await assert.rejects(unapproved.execute({ ...unapproved.publish, ...fields(unapproved.path, 'review-after-outage', unapproved.sequence) }),
-      /independent_plan_critique_required/);
-    const effects = new Effects(db, unapproved.resolve, unapproved.resolvePlanDigests, unapproved.effectPolicy);
-    await assertPolicyDenial(admin,
-      effects.dispatch(unapproved.workerContext, unapprovedRequest.intent, unapprovedRequest.attempt, unapprovedRequest.args,
-        () => assert.fail('effect dispatched without Owner approval')),
-      'current_owner_approval_required');
-
     const replacement = await f.bindTurn(1);
     assert.equal(await restored.deliver(retry()), 'queued');
     await f.project();
     assert.equal(await restored.deliver(retry()), 'complete');
     assert.deepEqual(calls, [firstReceipt.id, secondReceipt.id]);
-    assert.deepEqual(foreignCalls, []);
+    assert.deepEqual(foreignCalls, [foreignReceipt.id]);
     const report = await readUsageReport(db, finance);
     const task = f.plan.tasks[0]?.path;
     const ids = [request.invocation.invocationId, replacement.invocation.invocationId];
@@ -260,6 +256,32 @@ export async function routeUsageCases(t: TestContext, admin: ConnectionPool, app
     assert.deepEqual(rows[1]?.served, replacement.invocation.requested);
     await assertLedger(db, finance, request, firstReceipt, null);
     await assertLedger(db, finance, replacement, secondReceipt, replacement.invocation.requested);
+  });
+
+  await t.test('#17 missing pinned route preserves critique and Owner approval requirements for the queued goal', async st => {
+    const unapproved = await makeFixture(bindings, 'route-usage-unapproved');
+    const request = await unapproved.begin();
+    await inWindow(st, unapproved);
+    const slots = new ProviderSlots(slotFile);
+    st.after(() => slots.close());
+    assert.equal(await (await turn(unapproved, slots)).deliver(unapproved.anchor()), 'queued');
+
+    const queued = await withConnection(admin, sql => sql.query(`SELECT s.status,n.code,n.provider,n.attempt
+      FROM v2.reasoning_segments s JOIN v2.reasoning_notices n USING (scope_id,goal_id,sequence)
+      WHERE (s.scope_id,s.goal_id,s.sequence)=($1,$2,$3)`, [...unapproved.keys, unapproved.sequence]));
+    assert.deepEqual(queued.rows, [{ status: 'queued', code: 'provider_unavailable', provider: route.provider,
+      attempt: request.attempt.deliveryAttemptId }]);
+
+    await unapproved.project();
+    const revision = unapproved.anchor().cursor.sequence;
+    await assert.rejects(unapproved.execute({ ...unapproved.publish, ...fields(unapproved.path, 'review-after-outage', revision) }),
+      /independent_plan_critique_required/);
+    const effects = new Effects(broker(), unapproved.resolve, unapproved.resolvePlanDigests, unapproved.effectPolicy);
+    await assertPolicyDenial(admin,
+      effects.dispatch(unapproved.workerContext, request.intent, request.attempt, request.args,
+        () => assert.fail('effect dispatched without Owner approval')),
+      'current_owner_approval_required');
+    assert.deepEqual(await unapproved.dbState(request.attempt.deliveryAttemptId), { start: undefined, statuses: [] });
   });
 }
 

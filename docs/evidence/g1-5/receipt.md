@@ -57,7 +57,7 @@ Target `organization|gogo-labs|engineering|gogo/copied-brain/copied-document`. �
 
 ### #5:Acceptance criteria / 2.01 · V1 approval parity
 
-**OPEN – thiếu production import caller.** Manifest pin W3 algorithm 1, hai SHA-256 của approval bytes, V1 approval digest `df0ef7bbd3d400a99e82206a9bfe7bef803406d72444b4694dff89c9775e783f`, actor `12345678`, expected `eligible` khi mapping khớp và `history_only` khi lệch. Contract test W3 offline PASS. Caller của `importDisposition` hiện nằm trong contract test. Fixture snapshot đọc approval V2 đã được persist, còn V1 import và readback parity vẫn OPEN.
+Caller `importV1Goal` kiểm manifest pin độc lập và đối chiếu key, count, digest của journal. Sau khi xác minh W3, caller đối chiếu Goal, plan, head và deployment binding V2 qua tenant broker rồi gọi `importDisposition`. Ghi provenance, approval bytes và event history cùng transaction. Readback offline PASS, còn CI của AC 2.01 OPEN.
 
 ### Gate offline
 
@@ -66,12 +66,11 @@ Target `organization|gogo-labs|engineering|gogo/copied-brain/copied-document`. �
 
 **BLOCKED** · Exact-head `integration-postgres` RED/GREEN, điều kiện `receipt:V2-035.core`, dữ liệu production, real route và việc cần Owner hoặc secrets. Issue #5 vẫn OPEN.
 
-### AC 2.01 · Pinned V1 journal và mốc RED
+### AC 2.01 · Astra F-01–F-03
 
-- Base `0637efec6ac3ce90f67c29a065ba8d05c17006db`. Thay đổi đang ở worktree. SHA commit RED, SHA final HEAD và run/job URL đều chưa có.
-- Watermark V1 `93e33d7e46cfb444adac8e53ec07478545569146`. SHA-256 manifest #193 `144c79d9f52d6cd86c4f5ca178650b15f56fadf7d0ef0e14e9eccf8c2f992b69`. SHA-256 [V1 journal](../../../test/fixtures/g1-5/v1-journal.json) `4e87c6391e6f06113096a6c4f143cdc4db4284e93e5d6f4c160648dccd86cd8a`.
-- Kiểm tra offline PASS. SQLite dùng DDL của `src/goal-journal.js` tại watermark đọc lại 1 Goal, 1 plan revision, 1 W3 approval và 2 event theo thứ tự `1, 2`. Source keys, digest từng record, W3 plan/manifest bytes, combined digest, actor `12345678` và `decidedAt` khớp fixture.
-- TAP case `G1 #5 copied GoGo state preserves scope, derivative fences and rollback`. Entry point `importV1Goal` gọi sau `checkCopy`, qua tenant broker trên candidate #193. Sau khi đóng và mở pool, test so lại snapshot có approval V2 seed rồi đòi source key `legacy-goal`. Assertion RED dự kiến là `V1 source key missing after candidate reopen with seeded V2 approval`.
-- Gate offline PASS `typecheck`, `lint`, `build`, `check:lock`, `check:registers`, `check:brain`, `check:execution`, `check:build`. TAP contract/persistence liên quan PASS 72/72, zero skip. Log tại `/tmp/g1-v1-import-sol/focused.tap`.
-- `npm test` offline có 1.418 PASS, 5 FAIL, 9 SKIP. Chạy lại năm lỗi trên bản archive sạch của HEAD cho cùng kết quả. Hai runner-guard nhận `null` thay cho `SIGKILL`. Ba BR-20 gặp `listen EPERM` trên loopback. TAP tại `/tmp/g1-v1-import-sol/offline.tap` và `/tmp/g1-v1-import-sol/base-unrelated.tap`.
-- **BLOCKED**. Lane dùng PostgreSQL 17 + pgvector qua Docker. Worktree chỉ có PostgreSQL client và phiên này không chạy Docker hoặc mạng. Chưa quan sát RED, GREEN, RLS readback, các biến thể reject/mapping hoặc rollback #193 qua lane PostgreSQL. Persist và đối chiếu binding chờ RED thật. Dữ liệu V1 thật, real route, Owner, secrets, Docker local và M/H vẫn BLOCKED.
+- Baseline `85ba074f33fcb384b4427da847bbe61d8be5ead6`. Bản sửa ở worktree. Watermark V1 `93e33d7e46cfb444adac8e53ec07478545569146`. SHA-256 manifest #193 `144c79d9f52d6cd86c4f5ca178650b15f56fadf7d0ef0e14e9eccf8c2f992b69`. SHA-256 [V1 journal](../../../test/fixtures/g1-5/v1-journal.json) `4e87c6391e6f06113096a6c4f143cdc4db4284e93e5d6f4c160648dccd86cd8a`.
+- F-01 FAIL-before. Thiếu event, trùng `seq` và đổi digest event với key/count giữ nguyên đều cho `Missing expected rejection.` PASS-after. Ba biến thể bị từ chối trước khi ghi. Case đầy đủ cũng bắt approval digest sai và journal bị sửa cùng manifest kê khai.
+- F-02 FAIL-before. Candidate hợp lệ và candidate tăng `scope_epoch` cùng dừng ở `V1 source key missing after candidate reopen with seeded V2 approval`. PASS-after. Pool mới đọc được `legacy-goal`, approval bytes và event `1, 2`. Binding khớp trả `eligible`. Lệch epoch trả `history_only` và giữ history. Product B đọc 0 row. Re-import và snapshot replay giữ receipt. Rollback giữ original, gồm V2 approval seed và 0 V1 receipt.
+- PGlite 0.4.1 (PostgreSQL WASM 17.5 + pgvector) chạy case #193 từ suite hiện có, dùng SQL và role thật trong WASM. Adapter dùng serial pool và snapshot data directory cho `CREATE DATABASE … TEMPLATE …`. Mỗi probe RED exit 1. Case đầy đủ GREEN exit 0, 3 PASS, 0 SKIP. TAP `/tmp/g1-v1-import-astra/{before,after}-{main,epoch,reject-missing,reject-duplicate,reject-digest}.tap`.
+- Gate offline PASS `typecheck`, `lint`, `build` và cả 5 lệnh `check:*`. W3/persistence 72 PASS, 0 SKIP. `npm test` ghi 1.418 PASS, 5 FAIL, 9 SKIP. Cùng 5 lỗi tái hiện trên archive sạch của baseline. Hai runner-guard nhận `null` thay cho `SIGKILL`. Ba BR-20 gặp `listen EPERM`. TAP `/tmp/g1-v1-import-astra/{focused,offline-final,baseline-sandbox}.tap`.
+- F-03 **BLOCKED**. Đã quan sát RED và GREEN offline. CI `integration-postgres` cần run/job của SHA bản sửa và `# skipped 0`. Worktree chưa có SHA bản sửa để chạy CI.

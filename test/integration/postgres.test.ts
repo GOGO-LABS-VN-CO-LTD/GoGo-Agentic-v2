@@ -2,9 +2,9 @@ import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import type { PgContainer } from './pg-fixture.ts';
 import { goalEvidenceProofCases } from './goal-evidence-proof.ts';
 import { planSourceCases } from './plan-source.ts';
+import { untrustedInputCases } from './untrusted-input.ts';
 import { findingClosureCases } from './finding-closure.ts';
 import { successorCriticCases } from './successor-critic.ts';
-import { goalArtifactCollector } from '../../src/context/artifacts.ts';
 import { LegacyContextCollectorFixture as ContextCollector, LegacyCommandsFixture as Commands, LegacyOwnerReviewFixture as OwnerReview, LegacyBrainQueriesFixture as BrainQueries, LegacyReasoningStoreFixture as ReasoningStore } from '../fixtures/legacy-ingress.ts';
 import { BrainQueries as PolicyBrainQueries } from '../../src/persistence/brain.ts';
 import { Commands as PolicyCommands } from '../../src/persistence/commands.ts';
@@ -24,7 +24,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { requireReplanReconciliation } from '../../src/persistence/replan.ts';
-import { ArtifactEvidenceReader, registerGoalArtifact } from '../../src/context/artifacts.ts';
+import { ArtifactEvidenceReader, goalArtifactCollector, registerGoalArtifact } from '../../src/context/artifacts.ts';
 import type { GoalArtifactAccess } from '../../src/context/artifacts.ts';
 import { provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
 import type { DenialReceipt, EvidenceBinding, ScopedEvidence } from '../../src/context/collection.ts';
@@ -43,6 +43,7 @@ import type { UsageInvocation, UsageLedgerRecord } from '../../src/contracts/usa
 import { apiReserveMicros, BenchmarkLedger, reserveG3 } from '../../src/persistence/benchmark.ts';
 import { bindTenantSettings, ConnectionBroker, migrate, migrations, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import { PostgresBrainAudit } from '../../src/persistence/brain-audit.ts';
+import { importV1Goal } from '../../src/persistence/v1-import.ts';
 import type { BrainTurnOutcome } from '../../src/brain/activity.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { deliverNext, loadPlan, lockGoal, workflowKey } from '../../src/persistence/commands.ts';
@@ -76,7 +77,7 @@ import { brainProviderRegistryCases } from './brain-provider-registry.ts';
 import { ingressOpenApiCases } from './ingress-ipc-fixture.ts';
 import { brainRegistryRecoveryCases } from './brain-registry-recovery.ts';
 import { Effects, reconcileTaskResource } from '../../src/persistence/effects.ts';
-import { critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
+import { CritiqueReply, critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
 import { critiqueEntryKey, critiqueEvidenceReader, PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
 import type { CritiqueEntry } from '../../src/planning/critique-ledger.ts';
 import { attestCritique } from '../../src/planning/critique-attestation.ts';
@@ -99,6 +100,7 @@ import { assertPolicyDenial, resolveFixtureIdentity, seedFixtureIdentity, fixtur
 import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
 import { address, RecordingTelegram, replaySession } from '../fixtures/telegram-review.ts';
 import copiedState from '../fixtures/g1-5/copied-state.manifest.json' with { type: 'json' };
+import v1Journal from '../fixtures/g1-5/v1-journal.json' with { type: 'json' };
 
 function latch() {
   let open!: () => void;
@@ -1314,6 +1316,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await suite.test('Scoped Goal trace readback', child => traceReadbackCases(child, admin, app, journal));
       await suite.test('#14 handoff trace preserves reference and epoch through expiry and resume replay',
         child => handoffTraceCase(child, admin, app, journal));
+      await untrustedInputCases(suite, admin, app, journal);
     } finally {
       await Promise.all([admin, app, runtimeAdmin, recover].map(close));
       await inspect(host, sql => sql.query('DROP DATABASE v2_s4a_ingress'));
@@ -4286,13 +4289,55 @@ void test('PostgreSQL + pgvector persistence and restore', {
       kind: 'admit_plan', approvalId: approval.approvalId }, await orderThrough(broker, restarted.commands, 4, f.orderState));
   });
 
-  await t.test('GAP 144: terminal receipt with malformed critique records null output and no verdict', async t => {
+  await t.test('G1 Codex CLI: malformed JSONL rejects an otherwise valid advisory proposal', async t => {
     const bindings = await seedReasoningScope(admin, gogo, journal);
-    const f = await reasoningFixture(admin, broker, bindings, 'malformed-critique', { critique: true });
+    for (const malformedCodexLine of [true, false]) {
+      await t.test(malformedCodexLine ? 'malformed JSONL' : 'valid transcript control', async t => {
+        const f = await reasoningFixture(admin, broker, bindings, malformedCodexLine ? 'codex-malformed-line' : 'codex-valid-line');
+        t.after(f.retireClaim);
+        const turn = await f.begin();
+        await openWindow(admin, gogo, f.window);
+        t.after(() => closeWindow(admin, gogo, f.window));
+        const { home, slots, root } = await launcherEnvironment(t);
+        const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0), { malformedCodexLine });
+        const runtime = await f.runtime(launcher, slots, root);
+        const result = await f.run(runtime).catch((error: unknown) => error);
+        assert.equal(launched.length, 1);
+        const state = await f.dbState(turn.attempt.deliveryAttemptId);
+        assert.equal(state.start, true);
+        assert.equal(await f.store.attemptStart(turn), 'started');
+        const observed = await f.store.readObserved(f.path, turn);
+        assert.ok(observed);
+        assert.equal(observed.receipt.raw.source, 'codex_turn_completed');
+        if (malformedCodexLine) {
+          assert.equal(observed.receipt.failure?.class, 'identity_unverified');
+          assert.equal(observed.receipt.failure.exitCode, 0);
+          assert.equal(observed.outcome.kind, 'wait');
+          assert.equal(observed.outcome.code, 'provider_unavailable');
+          assert.deepEqual(state.statuses, ['unknown']);
+          assert.ok(result instanceof Error);
+          assert.match(result.message, /Goal activity unavailable/);
+        } else {
+          assert.equal(observed.receipt.servedSource, 'attested_requested');
+          assert.equal(observed.receipt.failure, undefined);
+          assert.equal(observed.outcome.kind, 'handoff');
+          assert.equal(observed.outcome.reply.kind, 'proposal');
+          assert.equal(observed.outcome.reply.summary, 'Stub proposal');
+          assert.deepEqual(state.statuses, ['confirmed']);
+          assert.equal(result, 'complete');
+        }
+      });
+    }
+  });
+
+  async function runCliCritique(t: TestContext, goalId: string,
+    options: { malformedCritique?: boolean; extraClaudeModel?: boolean }) {
+    const bindings = await seedReasoningScope(admin, gogo, journal);
+    const f = await reasoningFixture(admin, broker, bindings, goalId, { critique: true });
     t.after(f.retireClaim);
     const scoped = [f.input];
     const provenance = await f.collector.use(f.workerContext, f.path, scoped, 'export', t.signal, provenanceManifest);
-    const planPath = { ...f.path, planId: 'malformed-critique-draft' };
+    const planPath = { ...f.path, planId: `${goalId}-draft` };
     const plan = { ...f.plan, path: planPath, pinnedModels: [model, challenger], risk: 'low' as const,
       tasks: f.plan.tasks.map(task => ({ ...task, path: { ...task.path, ...planPath }, risk: 'low' as const })),
       planning: { ...f.plan.planning, author: { ...f.plan.planning.author, servedModel: model }, provenance } };
@@ -4311,7 +4356,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await f.project();
 
     const { home, slots, root } = await launcherEnvironment(t);
-    const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0), { critique: true, malformedCritique: true });
+    const { launcher, launched } = launcherFixture(home, () => Promise.resolve(0), { critique: true, ...options });
     const ledger = new PostgresCritiqueLedger(broker, fixtureBroker(admin, journal, true));
     const critic = new PlanCritic(ledger, f.collector, { run: () => assert.fail('expected runtime dispatch'),
       queueAndNotify: () => assert.fail('expected runtime notice') }, () => assert.fail('unexpected closure'));
@@ -4320,15 +4365,46 @@ void test('PostgreSQL + pgvector persistence and restore', {
         live: { ...planAuthority(), owner: plan.requestedBy, plan, revision: plan.revision }, policy, requirements,
         evidence: scoped, readAuthor: () => Promise.resolve(fixtureAuthor(plan)),
       } } : null) } });
-    assert.equal(await f.run(runtime), 'queued');
+    const result = await f.run(runtime);
     assert.equal(launched.length, 1);
     assert.deepEqual(await f.dbState(turn.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
     const observed = await f.store.confirmedCritique(f.path, turn, t.signal);
     assert.ok(observed);
     assert.equal(observed.receipt.usage.raw.source, 'claude_result');
     assert.equal(observed.receipt.usage.completedTurn, true);
+    const verdicts = (await ledger.read(f.workerContext, plan)).filter(record => record.entry.kind === 'verdict');
+    return { result, observed, verdicts };
+  }
+
+  await t.test('GAP 144: terminal receipt with malformed critique records null output and no verdict', async t => {
+    const { result, observed, verdicts } = await runCliCritique(t, 'malformed-critique', { malformedCritique: true });
+    assert.equal(result, 'queued');
+    assert.equal(observed.receipt.usage.failure, undefined);
     assert.equal(observed.output, null);
-    assert.equal((await ledger.read(f.workerContext, plan)).filter(record => record.entry.kind === 'verdict').length, 0);
+    assert.equal(verdicts.length, 0);
+  });
+
+  await t.test('G1 Claude CLI: extra modelUsage key rejects an otherwise valid critique', async t => {
+    for (const extraClaudeModel of [true, false]) {
+      await t.test(extraClaudeModel ? 'extra modelUsage key' : 'single modelUsage key control', async t => {
+        const { result, observed, verdicts } = await runCliCritique(t,
+          extraClaudeModel ? 'claude-extra-model' : 'claude-pinned-model', { extraClaudeModel });
+        if (extraClaudeModel) {
+          assert.equal(observed.receipt.usage.failure?.class, 'identity_unverified');
+          assert.equal(observed.receipt.usage.failure.exitCode, 0);
+          assert.equal(observed.output, null);
+          assert.equal(verdicts.length, 0);
+          assert.equal(result, 'queued');
+        } else {
+          assert.equal(observed.receipt.usage.servedSource, 'provider_reported');
+          assert.equal(observed.receipt.usage.served?.model, ROUTES.challenger.model);
+          assert.equal(observed.receipt.usage.failure, undefined);
+          assert.equal(CritiqueReply.parse(observed.output).reviews[0]?.verdict, 'clear');
+          assert.equal(verdicts.length, 1);
+          assert.equal(result, 'complete');
+        }
+      });
+    }
   });
 
   await t.test('G3-02 rejection runs the stubbed successor critic through #43, then fresh approval admits', async t => {
@@ -5040,11 +5116,18 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const manifestBytes = await readFile(new URL('../fixtures/g1-5/copied-state.manifest.json', import.meta.url));
     const manifestDigest = '144c79d9f52d6cd86c4f5ca178650b15f56fadf7d0ef0e14e9eccf8c2f992b69';
     assert.equal(sha256(manifestBytes), manifestDigest);
+    const journalDigest = '4e87c6391e6f06113096a6c4f143cdc4db4284e93e5d6f4c160648dccd86cd8a';
+    const journalManifestPin = '57895e240aa04e07e1db7fe45f37b1bb932b214e5ce6216552eea166eec8c67f';
+    const journalBytes = await readFile(new URL('../fixtures/g1-5/v1-journal.json', import.meta.url));
+    assert.equal(sha256(journalBytes), journalDigest);
+    assert.equal(v1Journal.copiedStateManifestDigest, manifestDigest);
+    suite.diagnostic('V1 journal sha256=' + journalDigest);
     assert.equal(sha256(await readFile(new URL('../../' + legacyApproval.source, import.meta.url))), legacyApproval.sourceSha256);
     const vector = legacyVectors.find(vector => vector.approvalDigest === legacyApproval.approvalDigest);
     assert.ok(vector);
+    const legacyManifestText = vector.manifestText;
     assert.equal(sha256(legacyPlanText), legacyApproval.planBytesSha256);
-    assert.equal(sha256(vector.manifestText), legacyApproval.manifestBytesSha256);
+    assert.equal(sha256(legacyManifestText), legacyApproval.manifestBytesSha256);
     assert.equal(canonicalDigest(goal), controlKeys.goalDigest);
     assert.equal(planDigest(plan), controlKeys.planDigest);
     assert.equal(canonicalDigest(usage), controlKeys.usageDigest);
@@ -5062,6 +5145,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const original = 'v2_g1_original';
     const candidate = 'v2_g1_candidate';
     const replay = 'v2_g1_replay';
+    const variant = 'v2_g1_import_variant';
     const purpose = 'reason';
     const candidateJournal = await copiedJournal(candidate);
     const originalJournal = await copiedJournal(original);
@@ -5159,6 +5243,24 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await inspect(host, sql => sql.query(`CREATE DATABASE ${candidate} TEMPLATE ${original}`));
       await restoreCopy(candidate, candidateJournal, 0);
       await checkCopy(candidate, before);
+      const disposition = await callImport(candidate, v1Journal);
+      await checkImport(candidate, before, v1Journal.expected.disposition);
+      assert.equal(disposition, v1Journal.expected.disposition);
+      assert.equal(await callImport(candidate, v1Journal), disposition);
+      const imported = await checkImport(candidate, before, disposition);
+      for (const mutation of [
+        "jsonb_set(receipt, '{approval,planBytesBase64}', '\"changed\"')",
+        "receipt - 'history'",
+        "receipt - 'disposition'",
+        "jsonb_set(receipt, '{disposition}', 'null')",
+        "jsonb_set(receipt, '{disposition}', '\"unknown\"')",
+      ]) {
+        await assert.rejects(withImportCaller(candidate, contexts.gogo, (broker, caller) => broker.run(caller, control,
+          sql => sql.query(`UPDATE v2.v1_import_history SET receipt=${mutation} WHERE (scope_id,goal_id)=($1,$2)`, goalKey))),
+        /v1_import_receipt_immutable/, mutation);
+      }
+      assert.deepEqual(await readImport(candidate, contexts.gogo), imported);
+      await checkImportVariants(before);
       await inspect(host, sql => sql.query(`CREATE DATABASE ${replay} TEMPLATE ${candidate}`));
 
       const recover = pool(candidate, 'recovery');
@@ -5174,6 +5276,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await checkFence(candidate, head.sequence, 'apply');
       await restoreCopy(replay, candidateJournal, head.sequence);
       await checkFence(replay, head.sequence, 'replay');
+      assert.deepEqual(await readImport(replay, contexts.gogo), imported, 'V1 receipt after snapshot replay');
+      suite.diagnostic('V1 receipt preserved after re-import and snapshot replay');
       await inspect(host, sql => sql.query(`DROP DATABASE ${replay}`));
       await inspect(host, sql => sql.query(`DROP DATABASE ${candidate}`));
 
@@ -5184,6 +5288,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
           compareSnapshots(before, after);
           assert.deepEqual(await originalJournal.read(), { entries: [], head: genesis });
           assert.equal((await sql.query('SELECT * FROM v2.denials')).rowCount, 0);
+          assert.equal((await sql.query('SELECT 1 FROM v2.v1_import_history')).rowCount, 0);
           const summaries = after.map(({ table, scope, count, digest }) => ({ table, scope, count, digest }));
           suite.diagnostic('original before copy and after rollback matched=' + JSON.stringify(summaries));
         });
@@ -5219,8 +5324,119 @@ void test('PostgreSQL + pgvector persistence and restore', {
         await close(reopened);
       }
     } finally {
-      for (const name of [replay, candidate, original]) {
+      for (const name of [variant, replay, candidate, original]) {
         await inspect(host, sql => sql.query(`DROP DATABASE IF EXISTS ${name}`));
+      }
+    }
+
+    async function withImportCaller<T>(name: string, owner: TenantContext,
+      work: (broker: ConnectionBroker, caller: TenantContext) => Promise<T>) {
+      const db = pool(name);
+      const application = pool(name, 'app');
+      try {
+        const { binding } = policyQueries(application);
+        return await work(binding.transactions, await resolveFixtureIdentity(db, owner, candidateJournal));
+      } finally {
+        await Promise.all([close(db), close(application)]);
+      }
+    }
+
+    function callImport(name: string, source: typeof v1Journal) {
+      return withImportCaller(name, contexts.gogo, (broker, caller) => importV1Goal(broker, caller, plan.path, source, journalManifestPin));
+    }
+
+    function readImport(name: string, owner: TenantContext) {
+      return withImportCaller(name, owner, (broker, caller) => broker.run(caller, control, async sql => {
+        const rls = await sql.query("SELECT row_security_active('v2.v1_import_history') AS active");
+        assert.equal(rls.rows[0]?.active, true);
+        return (await sql.query('SELECT * FROM v2.v1_import_history')).rows;
+      }));
+    }
+
+    async function checkImport(name: string, before: SnapshotRows, disposition: string) {
+      const db = pool(name);
+      try {
+        compareSnapshots(before, await withConnection(db, snapshot));
+      } finally {
+        await close(db);
+      }
+      const { expected, mapping, watermark, copiedStateManifestDigest, journal } = v1Journal;
+      const actual = await readImport(name, contexts.gogo);
+      assert.deepEqual(actual.map(row => row.source_goal_id), [mapping.source.goalId],
+        'V1 source key missing after candidate reopen with seeded V2 approval');
+      const { counts, records, historyOrder, targetGoalRowDigest, targetGoalDigest, targetPlanDigest,
+        legacyPlanBytesDigest, legacyManifestBytesDigest, legacyApprovalDigest, legacyActorId, decidedAt } = expected;
+      assert.deepEqual(actual, [{
+        scope_id: mapping.target.scopeId, goal_id: mapping.target.goalId, plan_id: mapping.target.planId,
+        watermark, source_goal_id: mapping.source.goalId,
+        receipt: { counts, records, targetGoalRowDigest, targetGoalDigest, targetPlanDigest, legacyPlanBytesDigest,
+          legacyManifestBytesDigest, legacyApprovalDigest, legacyActorId, decidedAt, copiedStateManifestDigest,
+          source: mapping.source, target: mapping.target, history: journal.events, disposition,
+          approval: { version: 1, canonicalizationVersion: 1, runtimeDigestVersion: 1, legacyApprovalDigest,
+            legacyActorId, decidedAt, findingHistory: [], planBytesBase64: Buffer.from(legacyPlanText).toString('base64'),
+            manifestBytesBase64: Buffer.from(legacyManifestText).toString('base64') } },
+      }]);
+      assert.deepEqual(journal.events.map(event => event.seq), historyOrder);
+      assert.deepEqual(await readImport(name, contexts.b), []);
+      suite.diagnostic(`V1 readback source=${mapping.source.goalId} actor=${expected.legacyActorId} events=${historyOrder.join(',')} disposition=${disposition}`);
+      return actual;
+    }
+
+    async function checkImportVariants(before: SnapshotRows) {
+      const missing = structuredClone(v1Journal);
+      missing.journal.events.pop();
+      const duplicate = structuredClone(v1Journal);
+      duplicate.journal.events[1] = duplicate.journal.events[0]!;
+      const changed = structuredClone(v1Journal);
+      changed.journal.scope_approvals[0]!.approval_digest = sha256('changed legacy approval');
+      const changedEvent = structuredClone(v1Journal);
+      changedEvent.journal.events[1]!.at = '2020-01-01T00:02:00.000Z';
+      for (const [label, source] of [['missing event', missing], ['duplicate event key', duplicate],
+        ['changed approval digest with unchanged count', changed], ['changed event digest with unchanged keys', changedEvent]] as const) {
+        await freshCandidate(async () => {
+          await assert.rejects(callImport(variant, source), /v1_import_source_set_mismatch/);
+          assert.deepEqual(await readImport(variant, contexts.gogo), []);
+          const db = pool(variant);
+          try {
+            compareSnapshots(before, await withConnection(db, snapshot));
+          } finally {
+            await close(db);
+          }
+          suite.diagnostic('V1 import rejected and snapshot preserved: ' + label);
+        });
+      }
+      await freshCandidate(async () => {
+        const forged = structuredClone(v1Journal);
+        forged.journal.events.pop();
+        forged.expected.counts.events--;
+        forged.expected.records.pop();
+        forged.expected.historyOrder.pop();
+        await assert.rejects(callImport(variant, forged), /v1_import_manifest_mismatch/);
+        assert.deepEqual(await readImport(variant, contexts.gogo), []);
+        assert.equal(await callImport(variant, v1Journal), v1Journal.expected.disposition);
+        await withImportCaller(variant, contexts.gogo, (broker, caller) => broker.run(caller, control, async sql => {
+          const updated = await sql.query(`UPDATE v2.goal_heads SET scope_epoch=scope_epoch+1, admission_open=false
+            WHERE (scope_id,goal_id)=($1,$2)`, goalKey);
+          assert.equal(updated.rowCount, 1);
+        }));
+        const disposition = await callImport(variant, v1Journal);
+        await checkImport(variant, before, v1Journal.expected.mismatchedDisposition);
+        assert.equal(disposition, v1Journal.expected.mismatchedDisposition);
+        await withImportCaller(variant, contexts.gogo, (broker, caller) => broker.run(caller, control, async sql => {
+          const head = await sql.query(`SELECT admission_open, scope_epoch::text FROM v2.goal_heads
+            WHERE (scope_id,goal_id)=($1,$2)`, goalKey);
+          assert.deepEqual(head.rows, [{ admission_open: false, scope_epoch: String(v1Journal.mapping.target.scopeEpoch + 1) }]);
+        }));
+      });
+
+      async function freshCandidate(work: () => Promise<void>) {
+        await inspect(host, sql => sql.query(`CREATE DATABASE ${variant} TEMPLATE ${original}`));
+        try {
+          await restoreCopy(variant, candidateJournal, 0);
+          await work();
+        } finally {
+          await inspect(host, sql => sql.query(`DROP DATABASE ${variant}`));
+        }
       }
     }
 

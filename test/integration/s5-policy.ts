@@ -184,10 +184,10 @@ export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_recor
   'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
   'replan_resolutions', 'replan_triggers', 'task_fences', 'tool_enablement', 'tool_manifests', 'usage_ledger',
-  'usage_reservations', 'workflow_steps'] as const;
+  'usage_reservations', 'v1_import_history', 'workflow_steps'] as const;
 const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'reasoning_content.stage': 'observed',
   'reasoning_turns.stage': 'prepared', 'brain_turn_records.outcome': 'ok', 'effect_receipts.status': 'confirmed',
-  'goal_evidence_origins.origin': 'direct',
+  'goal_evidence_origins.origin': 'direct', 'v1_import_history.watermark': '0'.repeat(40),
   'reasoning_segments.status': 'complete', 'leases.state': 'held', 'audit.event_kind': 'action',
   'outbox.delivery_channel': 'events', 'reasoning_notices.provider': 'codex',
   'reasoning_windows.lane': 'g2', 'replan_resolutions.decision': 'repair', 'usage_ledger.kind': 'reservation',
@@ -210,6 +210,7 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     else if (key === 'usage_ledger.kind' && suffix) row[name] = 'settlement';
     else if (ENUMS[key]) row[name] = ENUMS[key];
     else if (NULLS.has(key) || (!column.notnull && !['lease_id', 'lease_epoch', 'task_id', 'invocation_id'].includes(name))) row[name] = null;
+    else if (key === 'v1_import_history.receipt') row[name] = { disposition: 'history_only' };
     else if (name === 'goal_id') row[name] = goalId;
     // The Goal's own create command is the inbox/outbox parent every seeded scope already holds.
     else if (name === 'command_id' || name === 'event_id') row[name] = `${goalId.replace(/-goal$/, '')}-create${suffix}`;
@@ -423,7 +424,7 @@ type Op = 'select' | 'insert' | 'update' | 'delete';
 type Rows = { readonly kind: 'rows'; readonly privileges: readonly Privilege[]; readonly roles?: readonly Role[];
   readonly actor?: true; readonly acl?: true; readonly referenced?: true };
 type Cell = { readonly kind: 'none' } | Rows
-  | { readonly kind: 'update'; readonly using: readonly Privilege[]; readonly check: readonly Privilege[] }
+  | { readonly kind: 'update'; readonly using: readonly Privilege[]; readonly check: readonly Privilege[]; readonly goalOwner?: true }
   | { readonly kind: 'insert'; readonly privileges: readonly Privilege[]; readonly goalOwner?: true };
 type TableRule = Readonly<Record<Op, Cell>>;
 const none: Cell = { kind: 'none' };
@@ -479,7 +480,10 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   replan_triggers: rule(workers, command), scopes: rule(none), source_acl: rule(none), sources: acl,
   task_fences: rule(goalReaders, command), tool_enablement: rule(workers), tool_manifests: rule(workers),
   usage_ledger: rule(rows(['finance', 'dispatch']), insert(['finance'])),
-  usage_reservations: rule(rows(['finance', 'dispatch']), insert(['finance'])), workflow_steps: rule(workers, command),
+  usage_reservations: rule(rows(['finance', 'dispatch']), insert(['finance'])),
+  v1_import_history: rule(rows(['goal_read', 'command']), ownerOnly,
+    { kind: 'update', using: ['command'], check: ['command'], goalOwner: true }),
+  workflow_steps: rule(workers, command),
 };
 
 const OPS: readonly Op[] = ['select', 'insert', 'update', 'delete'];
@@ -607,7 +611,7 @@ function expected(cell: Cell, op: Op, name: Name, table: Table, own: Target, own
     return { code: `own:${mine} foreign:rls${extra}` };
   }
   if (cell.kind === 'update') {
-    if (!holds(cell.using)) return { code: 'ok', own: 0, foreign: 0 };
+    if (!holds(cell.using) || (cell.goalOwner && !GOAL_OWNERS.includes(name))) return { code: 'ok', own: 0, foreign: 0 };
     return holds(cell.check) ? { code: 'ok', own: ownRows, foreign: 0 } : { code: ownRows ? 'rls' : 'ok', ...(ownRows ? {} : { own: 0, foreign: 0 }) };
   }
   const allowed = holds(cell.privileges) && (!cell.roles || cell.roles.includes(seat.role)) && (!cell.acl || onAcl);

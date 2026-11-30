@@ -28,13 +28,13 @@ export function verifyClaims(raw: unknown, evidence: readonly Collected[]): z.in
     if (claim.kind !== 'verified_fact') return claim;
     const { kind, statement, citation, quote } = claim;
     const source = sources.get(canonicalDigest(citation));
-    if (!source || statement !== quote) throw new Error('unverified_context_fact');
+    if (!source || statement !== quote || containsSecret(statement)) throw new Error('unverified_context_fact');
     const needle = Buffer.from(quote, 'utf8');
     // Encoding replaces lone surrogates. Reject them to preserve exact text equality.
     if (needle.toString('utf8') !== quote) throw new Error('unverified_context_fact');
     const { bytes } = source;
     const start = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).indexOf(needle);
-    if (start < 0) throw new Error('unverified_context_fact');
+    if (start < 0 || overlapsSecret(bytes, start, quote.length)) throw new Error('unverified_context_fact');
     return { kind, statement, citation, start, end: start + needle.length };
   });
 }
@@ -90,11 +90,48 @@ export function contextUnknowns(evidence: readonly Collected[], raw: ContextRequ
 
 // V1 goal-planner.validatePlannerQuestion feeds OwnerPromptStore.create.
 const invalidPlannerText = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}<>`]|https?:|@[\w_]+|\/goal-|(?:^|\s)(?:sudo|curl|bash|sh)\s/iu;
+const assignedSecret = /(?:password|secret|token|api[_-]?key)\s*[:=]\s*(\S+)/gi;
+const secretPatterns = [
+  /(?:sk-or-v1-|sk-ant-|github_pat_|ghp_|ghs_|xox[baprs]-)[\w-]+/gi,
+  /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g,
+  /\b\d{8,}:\w{20,}\b/g,
+  assignedSecret,
+];
+
+export function containsSecret(value: string) {
+  return secretPatterns.some(pattern => value.search(pattern) !== -1);
+}
+
+export function containsReasoningSecret(fields: readonly string[], evidence: readonly Collected[]) {
+  if (fields.some(containsSecret)) return true;
+  for (const item of evidence) {
+    for (const match of decode(item.bytes).matchAll(assignedSecret)) {
+      if (fields.some(field => field.includes(match[1]!))) return true;
+    }
+  }
+  return false;
+}
+
+function overlapsSecret(bytes: Uint8Array, byteStart: number, quoteLength: number) {
+  const source = decode(bytes);
+  // Convert the verified UTF-8 byte range to the UTF-16 indices used by RegExp.
+  const start = decode(bytes.subarray(0, byteStart)).length;
+  const end = start + quoteLength;
+  return secretPatterns.some(pattern => {
+    for (const match of source.matchAll(pattern)) {
+      if (match.index >= end) break;
+      if (match.index + match[0].length > start) return true;
+    }
+    return false;
+  });
+}
+
+function redactSecrets(value: string) {
+  return secretPatterns.reduce((redacted, pattern) => redacted.replace(pattern, '[REDACTED]'), value);
+}
+
 function redactOutbound(value: string) {
-  return value.replace(/(?:sk-or-v1-|sk-ant-|github_pat_|ghp_|ghs_|xox[baprs]-)[\w-]+/gi, '[REDACTED]')
-    .replace(/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, '[REDACTED]')
-    .replace(/\b\d{8,}:\w{20,}\b/g, '[REDACTED]')
-    .replace(/(?:password|secret|token|api[_-]?key)\s*[:=]\s*\S+/gi, '[REDACTED]')
+  return redactSecrets(value)
     .replace(/\b(?:chat[_-]?id|user[_-]?id|owner[_-]?id|acl[_-]?id)\b["']?\s*[:=]\s*["']?[-\w]+/gi, '[REDACTED]')
     .replace(/\b\d{5,}\b/g, '[REDACTED]');
 }

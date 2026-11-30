@@ -2,6 +2,7 @@ import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import type { PgContainer } from './pg-fixture.ts';
 import { goalEvidenceProofCases } from './goal-evidence-proof.ts';
 import { planSourceCases } from './plan-source.ts';
+import { findingClosureCases } from './finding-closure.ts';
 import { successorCriticCases } from './successor-critic.ts';
 import { goalArtifactCollector } from '../../src/context/artifacts.ts';
 import { LegacyContextCollectorFixture as ContextCollector, LegacyCommandsFixture as Commands, LegacyOwnerReviewFixture as OwnerReview, LegacyBrainQueriesFixture as BrainQueries, LegacyReasoningStoreFixture as ReasoningStore } from '../fixtures/legacy-ingress.ts';
@@ -65,6 +66,7 @@ import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
 import { s5PolicyCases } from './s5-policy.ts';
 import { handoffBindPostgresCase } from './handoff-bind.ts';
 import { traceReadbackCases } from './trace-readback.ts';
+import { handoffTraceCase } from './handoff-trace.ts';
 import { brainSnapshotCases } from './brain-snapshots.ts';
 import { usageReportCases } from './usage-report.ts';
 import { s6a1BrainCases } from './s6a1-brain.ts';
@@ -417,6 +419,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await planSourceCases(t, admin, app, journal);
   await t.test('#14 binds handoff reassignment through Commands.execute', st => handoffBindPostgresCase(st, admin, app, journal));
   await successorCriticCases(t, admin, app, journal);
+  await findingClosureCases(t, admin, app, journal);
 
   async function issueFixtureContext(context: TenantContext, db = admin, authority = journal) {
     await provision(db, sql => seedFixtureIdentity(sql, context));
@@ -1307,6 +1310,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
         () => documentExportCase(db));
       await suite.test('CrossTenantDocumentPolicyDenialAndDirectRLS', () => crossTenantDocumentCase(db));
       await suite.test('Scoped Goal trace readback', child => traceReadbackCases(child, admin, app, journal));
+      await suite.test('#14 handoff trace preserves reference and epoch through expiry and resume replay',
+        child => handoffTraceCase(child, admin, app, journal));
     } finally {
       await Promise.all([admin, app, runtimeAdmin, recover].map(close));
       await inspect(host, sql => sql.query('DROP DATABASE v2_s4a_ingress'));

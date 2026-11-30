@@ -4211,6 +4211,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
     });
   });
 
+  await (await import('./telegram-replay.ts')).telegramReplayCases(t, { reviewFixture, admin, app, journal,
+    owner: contexts.gogo, admission: contexts.admission,
+    advance: ({ commands, orderState }, sequence) => orderThrough(broker, commands, sequence, orderState),
+  });
+
   await t.test('V2-011 Telegram card relay recovers a lost reply and commits one exact-digest approval', async () => {
     const f = await reviewFixture('v2-011-card');
     assert.equal(await f.reviews.relay(f.telegram, f.target, f.gateway), true); // Publication -> ticket.

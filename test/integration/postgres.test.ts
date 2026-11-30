@@ -1,3 +1,4 @@
+import { schedulerClaimCases } from './scheduler-claim.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import type { PgContainer } from './pg-fixture.ts';
 import { goalEvidenceProofCases } from './goal-evidence-proof.ts';
@@ -418,6 +419,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     finally { await close(verifier); }
   };
   await restoreMain('test', head => Promise.resolve(assert.equal(head.sequence, 0)));
+  await schedulerClaimCases(t, admin, app, journal);
   await planSourceCases(t, admin, app, journal);
   await t.test('#14 binds handoff reassignment through Commands.execute', st => handoffBindPostgresCase(st, admin, app, journal));
   await successorCriticCases(t, admin, app, journal);
@@ -1074,7 +1076,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await d1Journal.initialize();
       await inspect(d1.admin, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
         GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
-      await migrate(d1.admin);
+      // F-06 restores this fixture using the signed recovery/042 cut.
+      await applyHistoricalMigrations(d1.admin, '0042_v1_import_receipt_guard.sql');
       await seedDeployment(d1.admin);
       await seed(d1.admin);
       // Fresh, non-restored DB. D1 needs its ordinary gate before D2 mappings can be provisioned.

@@ -309,7 +309,7 @@ const recovery038Migrations = [...recovery037Migrations, '0038_goal_evidence_bin
 const recovery039Migrations = [...recovery038Migrations, '0039_company_goal_evidence.sql'] as const;
 const recovery042Migrations = [...recovery039Migrations, '0040_v1_import_history.sql', '0041_v1_import_history_write.sql',
   '0042_v1_import_receipt_guard.sql'] as const;
-export const migrations = recovery042Migrations;
+export const migrations = [...recovery042Migrations, '0043_scheduler_claims.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;

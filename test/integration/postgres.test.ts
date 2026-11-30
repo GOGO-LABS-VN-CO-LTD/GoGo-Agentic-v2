@@ -5804,7 +5804,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const extra = { scope: bindings.scope, brain: goalId + '-brain',
         ref: { evidenceId: 'supplemental', revision: 1, digest: sha256(text) } };
       const f = await fixture(it, goalId, { text, evidence: [extra] });
-      await f.provisionArtifact({ evidence: extra });
+      await f.provisionArtifact({ evidence: extra, origin: { kind: 'input', locator: 'supplemental',
+        sourceRevision: f.origin.sourceRevision } });
       await openWindow(database, f.scope, f.window, 'g3');
       it.after(() => closeWindow(database, f.scope, f.window));
       const apiTurn = openRouterTurn('fixture-key', () => Promise.resolve(Response.json({
@@ -5820,6 +5821,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const binding = 'FROM v2.goal_evidence_bindings WHERE (scope_id,goal_id,artifact_scope_id,brain_id,evidence_id,revision)=($1,$2,$3,$4,$5,$6)';
       const read = () => f.store.readCheckpoint(f.path, ref, AbortSignal.timeout(5_000));
       const original = await read();
+      assert.equal(original.outcome.kind, 'handoff');
       assert.deepEqual(original.manifest?.map(item => item.ref), [f.input.ref, extra.ref]);
       assert.equal((await withConnection(database, sql => sql.query(`DELETE ${binding}`, key))).rowCount, 1);
       assert.deepEqual(await read(), original);

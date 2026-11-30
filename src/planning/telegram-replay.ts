@@ -4,7 +4,7 @@ import { TelegramAddressSchema } from '../contracts/identity.ts';
 import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
 import { deny } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
-import { telegramReview } from './review-ingress.ts';
+import { telegramReviewReplay } from './review-ingress.ts';
 import type { OwnerReview } from './review-ingress.ts';
 
 const sender = z.object({ id: z.int().positive(), is_bot: z.boolean() });
@@ -43,7 +43,7 @@ export class TelegramReplay {
     if (text !== null && text !== `/goal-review@${this.source.botUsername} ${this.source.reviewRef}`) {
       return deny('unsupported_telegram_replay_command');
     }
-    return telegramReview(this.reviews, {
+    return telegramReviewReplay(this.reviews, {
       verify: async () => {
         const address = TelegramAddressSchema.parse({ botId: this.source.botId, userId: String(from.id),
           chatId: String(message.chat.id), topicId: String(message.message_thread_id) });

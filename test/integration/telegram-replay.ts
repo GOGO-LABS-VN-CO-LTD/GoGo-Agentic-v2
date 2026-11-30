@@ -98,7 +98,8 @@ export async function telegramReplayCases<Fixture extends ReplayFixture>(parent:
     const read = () => service.broker.run(telegram, { purpose: 'command', action: 'read' }, async sql => {
       const { rows: [role] } = await sql.query(`SELECT pg_has_role(current_user,'v2_app','MEMBER') AS app,
         (SELECT rolbypassrls OR rolsuper FROM pg_roles WHERE rolname=current_user) AS bypass,
-        row_security_active('v2.owner_reviews') AND row_security_active('v2.approvals') AS rls`);
+        row_security_active('v2.owner_reviews') AND row_security_active('v2.approvals')
+          AND row_security_active('v2.policy_decisions') AS rls`);
       assert.deepEqual(role, { app: true, bypass: false, rls: true });
       const tickets = (await sql.query(`SELECT r.body, i.event_id AS receipt_id, a.reference_digest, p.role, p.principal_id
         FROM v2.owner_reviews r JOIN v2.outbox o USING (scope_id,goal_id,sequence)
@@ -223,6 +224,21 @@ export async function telegramReplayCases<Fixture extends ReplayFixture>(parent:
     assert.deepEqual(await service.adapter.dispatch(v1ReviewCommand), { event: opening });
     assert.deepEqual(await service.adapter.dispatch(callback), { event: result.event });
     assert.deepEqual(await read(), admitted);
+    await t.test('a second click with a new update ID records a denial without another approval', async () => {
+      // Denial receipts have no business-row binding.
+      const denials = () => service.broker.run(telegram, { purpose: 'command', action: 'read' }, async sql =>
+        (await sql.query(`SELECT decision_id,principal_id FROM v2.policy_decisions
+          WHERE (scope_id,principal_id)=($1,$2) AND operation='owner_review.respond' AND outcome='deny'
+          ORDER BY decision_id`, [keys[0], owner.principal.subject.principalId])).rows);
+      const before = await denials();
+      const secondClick = { ...callback, update_id: callback.update_id + 1 };
+      const error = await service.adapter.dispatch(secondClick).then(() => assert.fail('unexpected approval'), (error: unknown) => error);
+      const recorded = (await denials()).filter(row => !before.some(prior => prior.decision_id === row.decision_id));
+      assert.equal(recorded.length, 1, 'app role sees one new owner_review.respond denial');
+      assert.ok(error instanceof PolicyDenied);
+      assert.deepEqual(recorded, [{ decision_id: error.decisionId, principal_id: owner.principal.subject.principalId }]);
+      assert.deepEqual(await read(), admitted);
+    });
     t.diagnostic(JSON.stringify({ goal: target.goalId, owner: owner.principal.subject, planDigest: candidateDigest,
       scopeEpoch: candidate.scopeEpoch, reviewId: card.reviewId, commandReceipt: opening.eventId,
       approvalId: approval.approvalId, callbackReceipt: result.event.eventId, counts: admitted.counts }));

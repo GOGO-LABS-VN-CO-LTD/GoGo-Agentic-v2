@@ -83,13 +83,13 @@ void test('I-GATE-1 class (b): no source outside the registry names an unwired o
 // G4S5-F-13: an operation ID can be built at run time without any fixed prefix (`${family}.read`), so the guard reads every
 // runtime template literal and string concatenation in src/ (a type-level template is a different node and builds no ID) and
 // keeps those whose static parts fit a registry operation ID. The registry file defines the telegram rows and is excluded.
-// Pinned, reviewed list: the telegram dispatch is the only one passed as an operation (statement at review-ingress.ts:441-442);
+// Pinned, reviewed list: the telegram dispatch is the only one passed as an operation (statement at review-ingress.ts:445-446);
 // the other three build a review callback token and a container name, never an operation.
 const BUILT_IDS = [
   'launcher/docker.ts: `${z.string().regex(/^[a-z][a-z0-9-]{2,40}$/).parse(this.config.egressPrefix)}-${provider}`',
   'persistence/commands.ts: `${ticket.reviewId}.${command.token}`',
   'planning/review-ingress.ts: `${ticket.reviewId}.${button.token}`',
-  'planning/review-ingress.ts:441: `telegram.command.${update.command.slice(1)}`',
+  'planning/review-ingress.ts:445: `telegram.command.${update.command.slice(1)}`',
 ];
 const TELEGRAM_DISPATCH = '`telegram.command.${update.command.slice(1)}`';
 const REGISTERED = OPERATION_REGISTRY.map(row => row.operationId);

@@ -1,0 +1,12 @@
+{
+  "evidence": "test",
+  "caseId": "gogo-replan-development",
+  "datasetVersion": "gogo-development-v1",
+  "inputDigest": "85ada6ecbb828401893023746941adf930b66548c8b16d0d6030058954fdbe4a",
+  "grantRevision": "grant-development-v1",
+  "arm": "candidate",
+  "buildSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "receipt": { "source": "test-fixture", "ref": "fixture/candidate" },
+  "retrieval": [{ "id": "gogo/approved-rollback" }],
+  "answer": "Run the approved rollback checks, then replan the delivery."
+}

@@ -307,7 +307,8 @@ const recovery036Migrations = [...recovery035Migrations, '0036_brain_consume_pee
 const recovery037Migrations = [...recovery036Migrations, '0037_brain_claim_peer_binding.sql'] as const;
 const recovery038Migrations = [...recovery037Migrations, '0038_goal_evidence_bindings.sql'] as const;
 const recovery039Migrations = [...recovery038Migrations, '0039_company_goal_evidence.sql'] as const;
-export const migrations = [...recovery039Migrations, '0040_g5_execution_recovery.sql'] as const;
+const recovery040Migrations = [...recovery039Migrations, '0040_g5_execution_recovery.sql'] as const;
+export const migrations = recovery040Migrations;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -371,6 +372,11 @@ const recovery039Manifest: ReadonlyMap<string, string> = new Map([
   ['0039_company_goal_evidence.sql', 'a56f69d3fed4c9d25b2544d3cd4431b33a35b6f60b1a6bcb790a7cd7500b4790'],
 ]);
 
+const recovery040Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery039Manifest,
+  ['0040_g5_execution_recovery.sql', '159c6f31fe33d49ef8bfaa0592a615e49a20f707ccf753dc13d176dd95d9290a'],
+]);
+
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -378,6 +384,7 @@ const registryRecoveryCuts = {
   'recovery/037': { names: recovery037Migrations, manifest: recovery037Manifest, failure: 'recovery_037' },
   'recovery/038': { names: recovery038Migrations, manifest: recovery038Manifest, failure: 'recovery_038' },
   'recovery/039': { names: recovery039Migrations, manifest: recovery039Manifest, failure: 'recovery_039' },
+  'recovery/040': { names: recovery040Migrations, manifest: recovery040Manifest, failure: 'recovery_040' },
 } as const;
 
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys,
@@ -448,7 +455,7 @@ export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMig
       await sql.query('SELECT v2.begin_registry_restore()');
     }
   }));
-  if (!release || release === 'recovery/039') {
+  if (!release || release === 'recovery/039' || release === 'recovery/040') {
     // Release the ALTER TABLE lock before scanning. Retry this phase even when the ledger is already complete.
     await withConnection(pool, client => transaction(client, async sql => {
       await sql.query('SET LOCAL ROLE v2_owner');

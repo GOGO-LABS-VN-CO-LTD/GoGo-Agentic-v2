@@ -6,7 +6,8 @@ import type { G5EntryVariant } from '../g5-entry.ts';
 export type G5EntryInput = { admin: string; app: string; variant: G5EntryVariant };
 
 process.once('message', ({ admin, app, variant }: G5EntryInput) => {
-  process.disconnect?.();
+  // Let Node finish draining queued IPC messages before closing the channel.
+  setImmediate(() => process.disconnect?.());
   void test(variant, async t => {
     const database = postgresPool(admin, 1);
     const runtime = postgresPool(app, 2);

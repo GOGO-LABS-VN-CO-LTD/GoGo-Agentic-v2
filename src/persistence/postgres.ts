@@ -307,7 +307,8 @@ const recovery036Migrations = [...recovery035Migrations, '0036_brain_consume_pee
 const recovery037Migrations = [...recovery036Migrations, '0037_brain_claim_peer_binding.sql'] as const;
 const recovery038Migrations = [...recovery037Migrations, '0038_goal_evidence_bindings.sql'] as const;
 const recovery039Migrations = [...recovery038Migrations, '0039_company_goal_evidence.sql'] as const;
-export const migrations = [...recovery039Migrations, '0040_v1_import_history.sql', '0041_v1_import_history_write.sql'] as const;
+export const migrations = [...recovery039Migrations, '0040_v1_import_history.sql', '0041_v1_import_history_write.sql',
+  '0042_v1_import_receipt_guard.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;

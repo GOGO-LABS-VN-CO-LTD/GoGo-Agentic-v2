@@ -5139,6 +5139,18 @@ void test('PostgreSQL + pgvector persistence and restore', {
       assert.equal(disposition, v1Journal.expected.disposition);
       assert.equal(await callImport(candidate, v1Journal), disposition);
       const imported = await checkImport(candidate, before, disposition);
+      for (const mutation of [
+        "jsonb_set(receipt, '{approval,planBytesBase64}', '\"changed\"')",
+        "receipt - 'history'",
+        "receipt - 'disposition'",
+        "jsonb_set(receipt, '{disposition}', 'null')",
+        "jsonb_set(receipt, '{disposition}', '\"unknown\"')",
+      ]) {
+        await assert.rejects(withImportCaller(candidate, contexts.gogo, (broker, caller) => broker.run(caller, control,
+          sql => sql.query(`UPDATE v2.v1_import_history SET receipt=${mutation} WHERE (scope_id,goal_id)=($1,$2)`, goalKey))),
+        /v1_import_receipt_immutable/, mutation);
+      }
+      assert.deepEqual(await readImport(candidate, contexts.gogo), imported);
       await checkImportVariants(before);
       await inspect(host, sql => sql.query(`CREATE DATABASE ${replay} TEMPLATE ${candidate}`));
 

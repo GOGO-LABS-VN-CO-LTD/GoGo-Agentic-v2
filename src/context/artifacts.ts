@@ -238,8 +238,9 @@ async function approvedArtifactProof(sql: Sql, path: GoalPath, item: ScopedEvide
 
 async function recoverGoalArtifact(recovery: GoalArtifactRecovery, reader: ArtifactEvidenceReader, decrypt: ArtifactDecryptor,
   context: TenantContext, path: GoalPath, item: ScopedEvidence, signal: AbortSignal, sql: Sql, checkpoint?: EvidenceRef) {
-  const checkpointProof = checkpoint && await verifiedCheckpointEvidence(sql, path, checkpoint, item, decrypt);
-  const proof = checkpointProof?.decisionDigest ? checkpointProof : await approvedArtifactProof(sql, path, item) ?? checkpointProof;
+  const proof = checkpoint === undefined
+    ? await approvedArtifactProof(sql, path, item)
+    : await verifiedCheckpointEvidence(sql, path, checkpoint, item, decrypt);
   if (!proof) return undefined;
   const lineage = (await sql.query(`SELECT ${lineageProjection} AS lineage FROM v2.artifact_documents l
     WHERE (l.scope_id,l.brain_id,l.evidence_id,l.revision)=($1,$2,$3,$4)`, bindingKey(path, item).slice(2))).rows[0]?.lineage;

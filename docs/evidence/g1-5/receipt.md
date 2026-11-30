@@ -65,3 +65,13 @@ Target `organization|gogo-labs|engineering|gogo/copied-brain/copied-document`. �
 - `npm test` offline chạy 1.402 test, 1.389 PASS, 5 FAIL, 8 skip, gồm suite PostgreSQL container. Hai lỗi `runner-guard` tái hiện từ source base `9decafa`. Ba test BR-20 thử mở loopback và bị sandbox chặn bằng `listen EPERM`. TAP ở `/tmp/g1-copied-astra-fix/offline-test.tap`.
 
 **BLOCKED** · Exact-head `integration-postgres` RED/GREEN, điều kiện `receipt:V2-035.core`, dữ liệu production, real route và việc cần Owner hoặc secrets. Issue #5 vẫn OPEN.
+
+### AC 2.01 · Pinned V1 journal và mốc RED
+
+- Base `0637efec6ac3ce90f67c29a065ba8d05c17006db`. Thay đổi đang ở worktree. SHA commit RED, SHA final HEAD và run/job URL đều chưa có.
+- Watermark V1 `93e33d7e46cfb444adac8e53ec07478545569146`. SHA-256 manifest #193 `144c79d9f52d6cd86c4f5ca178650b15f56fadf7d0ef0e14e9eccf8c2f992b69`. SHA-256 [V1 journal](../../../test/fixtures/g1-5/v1-journal.json) `4e87c6391e6f06113096a6c4f143cdc4db4284e93e5d6f4c160648dccd86cd8a`.
+- Kiểm tra offline PASS. SQLite dùng DDL của `src/goal-journal.js` tại watermark đọc lại 1 Goal, 1 plan revision, 1 W3 approval và 2 event theo thứ tự `1, 2`. Source keys, digest từng record, W3 plan/manifest bytes, combined digest, actor `12345678` và `decidedAt` khớp fixture.
+- TAP case `G1 #5 copied GoGo state preserves scope, derivative fences and rollback`. Entry point `importV1Goal` gọi sau `checkCopy`, qua tenant broker trên candidate #193. Sau khi đóng và mở pool, test so lại snapshot có approval V2 seed rồi đòi source key `legacy-goal`. Assertion RED dự kiến là `V1 source key missing after candidate reopen with seeded V2 approval`.
+- Gate offline PASS `typecheck`, `lint`, `build`, `check:lock`, `check:registers`, `check:brain`, `check:execution`, `check:build`. TAP contract/persistence liên quan PASS 72/72, zero skip. Log tại `/tmp/g1-v1-import-sol/focused.tap`.
+- `npm test` offline có 1.418 PASS, 5 FAIL, 9 SKIP. Chạy lại năm lỗi trên bản archive sạch của HEAD cho cùng kết quả. Hai runner-guard nhận `null` thay cho `SIGKILL`. Ba BR-20 gặp `listen EPERM` trên loopback. TAP tại `/tmp/g1-v1-import-sol/offline.tap` và `/tmp/g1-v1-import-sol/base-unrelated.tap`.
+- **BLOCKED**. Lane dùng PostgreSQL 17 + pgvector qua Docker. Worktree chỉ có PostgreSQL client và phiên này không chạy Docker hoặc mạng. Chưa quan sát RED, GREEN, RLS readback, các biến thể reject/mapping hoặc rollback #193 qua lane PostgreSQL. Persist và đối chiếu binding chờ RED thật. Dữ liệu V1 thật, real route, Owner, secrets, Docker local và M/H vẫn BLOCKED.

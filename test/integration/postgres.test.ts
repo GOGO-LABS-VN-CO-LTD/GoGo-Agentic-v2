@@ -43,6 +43,7 @@ import type { UsageInvocation, UsageLedgerRecord } from '../../src/contracts/usa
 import { apiReserveMicros, BenchmarkLedger, reserveG3 } from '../../src/persistence/benchmark.ts';
 import { bindTenantSettings, ConnectionBroker, migrate, migrations, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import { PostgresBrainAudit } from '../../src/persistence/brain-audit.ts';
+import { importV1Goal } from '../../src/persistence/v1-import.ts';
 import type { BrainTurnOutcome } from '../../src/brain/activity.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { deliverNext, loadPlan, lockGoal, workflowKey } from '../../src/persistence/commands.ts';
@@ -97,6 +98,7 @@ import { assertPolicyDenial, resolveFixtureIdentity, seedFixtureIdentity, fixtur
 import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
 import { address, RecordingTelegram, replaySession } from '../fixtures/telegram-review.ts';
 import copiedState from '../fixtures/g1-5/copied-state.manifest.json' with { type: 'json' };
+import v1Journal from '../fixtures/g1-5/v1-journal.json' with { type: 'json' };
 
 function latch() {
   let open!: () => void;
@@ -5005,6 +5007,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const manifestBytes = await readFile(new URL('../fixtures/g1-5/copied-state.manifest.json', import.meta.url));
     const manifestDigest = '144c79d9f52d6cd86c4f5ca178650b15f56fadf7d0ef0e14e9eccf8c2f992b69';
     assert.equal(sha256(manifestBytes), manifestDigest);
+    const journalDigest = '4e87c6391e6f06113096a6c4f143cdc4db4284e93e5d6f4c160648dccd86cd8a';
+    const journalBytes = await readFile(new URL('../fixtures/g1-5/v1-journal.json', import.meta.url));
+    assert.equal(sha256(journalBytes), journalDigest);
+    assert.equal(v1Journal.copiedStateManifestDigest, manifestDigest);
+    suite.diagnostic('V1 journal sha256=' + journalDigest);
     assert.equal(sha256(await readFile(new URL('../../' + legacyApproval.source, import.meta.url))), legacyApproval.sourceSha256);
     const vector = legacyVectors.find(vector => vector.approvalDigest === legacyApproval.approvalDigest);
     assert.ok(vector);
@@ -5027,6 +5034,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const original = 'v2_g1_original';
     const candidate = 'v2_g1_candidate';
     const replay = 'v2_g1_replay';
+    const variant = 'v2_g1_import_variant';
     const purpose = 'reason';
     const candidateJournal = await copiedJournal(candidate);
     const originalJournal = await copiedJournal(original);
@@ -5124,6 +5132,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await inspect(host, sql => sql.query(`CREATE DATABASE ${candidate} TEMPLATE ${original}`));
       await restoreCopy(candidate, candidateJournal, 0);
       await checkCopy(candidate, before);
+      const disposition = await callImport(candidate, v1Journal);
+      await checkImport(candidate, before, v1Journal.expected.disposition);
+      assert.equal(disposition, v1Journal.expected.disposition);
+      await checkImportVariants(before);
       await inspect(host, sql => sql.query(`CREATE DATABASE ${replay} TEMPLATE ${candidate}`));
 
       const recover = pool(candidate, 'recovery');
@@ -5149,6 +5161,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
           compareSnapshots(before, after);
           assert.deepEqual(await originalJournal.read(), { entries: [], head: genesis });
           assert.equal((await sql.query('SELECT * FROM v2.denials')).rowCount, 0);
+          assert.equal((await sql.query('SELECT 1 FROM v2.v1_import_history')).rowCount, 0);
           const summaries = after.map(({ table, scope, count, digest }) => ({ table, scope, count, digest }));
           suite.diagnostic('original before copy and after rollback matched=' + JSON.stringify(summaries));
         });
@@ -5184,8 +5197,105 @@ void test('PostgreSQL + pgvector persistence and restore', {
         await close(reopened);
       }
     } finally {
-      for (const name of [replay, candidate, original]) {
+      for (const name of [variant, replay, candidate, original]) {
         await inspect(host, sql => sql.query(`DROP DATABASE IF EXISTS ${name}`));
+      }
+    }
+
+    async function withImportCaller<T>(name: string, owner: TenantContext,
+      work: (broker: ConnectionBroker, caller: TenantContext) => Promise<T>) {
+      const db = pool(name);
+      const application = pool(name, 'app');
+      try {
+        const { binding } = policyQueries(application);
+        return await work(binding.transactions, await resolveFixtureIdentity(db, owner, candidateJournal));
+      } finally {
+        await Promise.all([close(db), close(application)]);
+      }
+    }
+
+    function callImport(name: string, source: typeof v1Journal) {
+      return withImportCaller(name, contexts.gogo, (broker, caller) => importV1Goal(broker, caller, plan.path, source));
+    }
+
+    function readImport(name: string, owner: TenantContext) {
+      return withImportCaller(name, owner, (broker, caller) => broker.run(caller, control, async sql => {
+        const rls = await sql.query("SELECT row_security_active('v2.v1_import_history') AS active");
+        assert.equal(rls.rows[0]?.active, true);
+        return (await sql.query('SELECT * FROM v2.v1_import_history')).rows;
+      }));
+    }
+
+    async function checkImport(name: string, before: SnapshotRows, disposition: string) {
+      const db = pool(name);
+      try {
+        compareSnapshots(before, await withConnection(db, snapshot));
+      } finally {
+        await close(db);
+      }
+      const { expected, mapping, watermark, copiedStateManifestDigest, journal } = v1Journal;
+      const actual = await readImport(name, contexts.gogo);
+      assert.deepEqual(actual.map(row => row.source_goal_id), [mapping.source.goalId],
+        'V1 source key missing after candidate reopen with seeded V2 approval');
+      const { counts, records, historyOrder, targetGoalRowDigest, targetGoalDigest, targetPlanDigest,
+        legacyPlanBytesDigest, legacyManifestBytesDigest, legacyApprovalDigest, legacyActorId, decidedAt } = expected;
+      assert.deepEqual(actual, [{
+        scope_id: mapping.target.scopeId, goal_id: mapping.target.goalId, plan_id: mapping.target.planId,
+        watermark, source_goal_id: mapping.source.goalId,
+        receipt: { counts, records, targetGoalRowDigest, targetGoalDigest, targetPlanDigest, legacyPlanBytesDigest,
+          legacyManifestBytesDigest, legacyApprovalDigest, legacyActorId, decidedAt, copiedStateManifestDigest,
+          source: mapping.source, target: mapping.target, history: journal.events, disposition },
+      }]);
+      assert.deepEqual(journal.events.map(event => event.seq), historyOrder);
+      assert.deepEqual(await readImport(name, contexts.b), []);
+      suite.diagnostic(`V1 readback source=${mapping.source.goalId} actor=${expected.legacyActorId} events=${historyOrder.join(',')} disposition=${disposition}`);
+    }
+
+    async function checkImportVariants(before: SnapshotRows) {
+      const missing = structuredClone(v1Journal);
+      missing.journal.events.pop();
+      const duplicate = structuredClone(v1Journal);
+      duplicate.journal.events[1] = duplicate.journal.events[0]!;
+      const changed = structuredClone(v1Journal);
+      changed.journal.scope_approvals[0]!.approval_digest = sha256('changed legacy approval');
+      for (const [label, source] of [['missing event', missing], ['duplicate event key', duplicate],
+        ['changed approval digest with unchanged count', changed]] as const) {
+        await freshCandidate(async () => {
+          await assert.rejects(callImport(variant, source), /v1_import_source_set_mismatch/);
+          assert.deepEqual(await readImport(variant, contexts.gogo), []);
+          const db = pool(variant);
+          try {
+            compareSnapshots(before, await withConnection(db, snapshot));
+          } finally {
+            await close(db);
+          }
+          suite.diagnostic('V1 import rejected and snapshot preserved: ' + label);
+        });
+      }
+      await freshCandidate(async () => {
+        await withImportCaller(variant, contexts.gogo, (broker, caller) => broker.run(caller, control, async sql => {
+          const updated = await sql.query(`UPDATE v2.goal_heads SET scope_epoch=scope_epoch+1, admission_open=false
+            WHERE (scope_id,goal_id)=($1,$2)`, goalKey);
+          assert.equal(updated.rowCount, 1);
+        }));
+        const disposition = await callImport(variant, v1Journal);
+        await checkImport(variant, before, v1Journal.expected.mismatchedDisposition);
+        assert.equal(disposition, v1Journal.expected.mismatchedDisposition);
+        await withImportCaller(variant, contexts.gogo, (broker, caller) => broker.run(caller, control, async sql => {
+          const head = await sql.query(`SELECT admission_open, scope_epoch::text FROM v2.goal_heads
+            WHERE (scope_id,goal_id)=($1,$2)`, goalKey);
+          assert.deepEqual(head.rows, [{ admission_open: false, scope_epoch: String(v1Journal.mapping.target.scopeEpoch + 1) }]);
+        }));
+      });
+
+      async function freshCandidate(work: () => Promise<void>) {
+        await inspect(host, sql => sql.query(`CREATE DATABASE ${variant} TEMPLATE ${original}`));
+        try {
+          await restoreCopy(variant, candidateJournal, 0);
+          await work();
+        } finally {
+          await inspect(host, sql => sql.query(`DROP DATABASE ${variant}`));
+        }
       }
     }
 

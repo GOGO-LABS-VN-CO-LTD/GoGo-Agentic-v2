@@ -10,11 +10,13 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { ZodError } from 'zod';
 import { ExecutionInventory } from '../../src/execution/internal/inventory.ts';
+import { SandboxPublisher } from '../../src/execution/internal/publisher.ts';
 import { InventoryStopAuthority, SavedWorkStore } from '../../src/execution/internal/saved-work.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import type { MutationGuard, WorkspaceMutationFence } from '../../src/execution/internal/saved-work.ts';
 import { stopEvidence } from '../../src/contracts/execution.ts';
 import type { StopResult } from '../../src/contracts/execution.ts';
+import type { Sql } from '../../src/persistence/postgres.ts';
 import {
   TrustedWorkspaceRegistry, createLinkedWorktree, inspectRepository, trustedConflictPaths, trustedIndexPath, workspaceEntry,
 } from '../../src/execution/internal/worktrees.ts';
@@ -453,6 +455,102 @@ void test('G5 workspace: the attempt issued last is current and an artifact is b
       containerName: `g5-${legacy.identity.slotNonce}`, identity: legacy.identity, stop: legacy });
     assert.throws(() => fixture.authority.assertCurrent(source.bound, b), /attempt_order_unavailable/);
   } finally { fixture.remove(); }
+});
+
+void test('G5 denied diff leaves only replayable stop evidence', t => {
+  const fixture = workspace('g5-denied-diff-');
+  t.after(fixture.remove);
+  const { bound, root } = fixture.tree('source-run', 'goal-1', 1);
+  const stop = fixture.stop(bound, 'attempt-denied');
+  writeFileSync(join(root, 'README.md'), 'out-of-grant bytes');
+  const store = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority);
+  const denied = store.captureForExecution(bound, stop.identity.attemptId, stop);
+  assert.ok('status' in denied);
+  assert.deepEqual({ status: denied.status, reason: denied.reason }, { status: 'denied', reason: 'workspace_path_denied' });
+  store.assertEvidence(bound, denied.evidenceRef, stop);
+  assert.throws(() => store.read(bound, stop.identity.attemptId), /ENOENT/);
+  const [filename] = readdirSync(fixture.artifacts);
+  assert.equal(readdirSync(fixture.artifacts).length, 1);
+  assert.doesNotMatch(readFileSync(join(fixture.artifacts, filename!), 'utf8'), /README\.md|out-of-grant bytes/);
+  git(root, 'restore', 'README.md');
+  const restarted = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority);
+  assert.deepEqual(restarted.captureForExecution(bound, stop.identity.attemptId, stop), denied);
+  assert.throws(() => restarted.assertEvidence(bound, denied.evidenceRef, fixture.stop(bound, 'different-attempt')),
+    /foreign_saved_work_evidence/);
+});
+
+void test('G5 prepared-only publish recovers after rollback and expiry', async t => {
+  const fixture = workspace('g5-prepared-only-');
+  t.after(fixture.remove);
+  const { bound, root } = fixture.tree('source-run', 'goal-1', 1);
+  const stop = fixture.stop(bound, 'attempt-prepared');
+  writeFileSync(join(root, 'staged.txt'), 'approved bytes');
+  const store = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority);
+  const saved = store.capture(bound, stop.identity.attemptId, stop);
+  const ledgerPath = join(fixture.temporary, 'publish.sqlite');
+  let expired = false;
+  let released = false;
+  let readbackAvailable = false;
+  let remoteRef: string | null = null;
+  let loseReleaseResponse = true;
+  const readback: string[] = [];
+  const connect = () => Promise.resolve({
+    readRef: () => { readback.push('ref'); return Promise.resolve(remoteRef); },
+    findPulls: () => {
+      readback.push('pull');
+      return readbackAvailable ? Promise.resolve([]) : Promise.reject(new Error('readback_unavailable'));
+    },
+    push: () => assert.fail('unexpected push'),
+    createPull: () => assert.fail('unexpected PR'),
+  });
+  const sql: Sql = { query: statement => {
+    if (statement.includes('FOR UPDATE')) return Promise.resolve({ rowCount: Number(expired || released), rows: [] });
+    if (statement.includes('SELECT body, lease_id')) return Promise.resolve({ rowCount: 0, rows: [] });
+    if (statement.includes('INSERT INTO v2.action_intents')) return Promise.resolve({ rowCount: 1, rows: [] });
+    if (statement.includes('INSERT INTO v2.delivery_attempts')) return Promise.reject(new Error('delivery_transaction_rolled_back'));
+    return assert.fail(statement);
+  } };
+  const input = {
+    binding: bound, store, attemptId: stop.identity.attemptId,
+    write: { key: 'change-1', file: 'staged.txt', baseSha: bound.baseOid, baseRef: bound.canonicalRef },
+    target: { repositoryId: 1, installationId: 1, owner: 'fixture', repo: 'sandbox' },
+    assertApproval: () => Promise.resolve(),
+    runSql: <T>(work: (sql: Sql) => Promise<T>) => work(sql),
+    leases: {
+      withMutation: async <T>(_binding: WorkspaceBinding, work: (guard: MutationGuard, transaction: Sql) => T | Promise<T>) => {
+        if (expired) throw new Error('lease_expired');
+        return work(held, sql);
+      },
+      recordStop: (_binding: WorkspaceBinding, evidence: StopResult, ref?: typeof saved.evidenceRef) => {
+        assert.deepEqual(readback.slice(-2), ['ref', 'pull']);
+        assert.deepEqual(evidence, stop);
+        assert.deepEqual(ref, saved.evidenceRef);
+        released = true;
+        if (loseReleaseResponse) {
+          loseReleaseResponse = false;
+          return Promise.reject(new Error('release_response_lost'));
+        }
+        return Promise.resolve('released' as const);
+      },
+    },
+  };
+  const publisher = new SandboxPublisher(ledgerPath, connect);
+  await assert.rejects(publisher.publish({ ...input, stopped: { root, receipt: stop } }), /delivery_transaction_rolled_back/);
+  assert.equal(publisher.hasAttempt(input.write, input.target), true);
+  expired = true;
+  await assert.rejects(publisher.publish(input), /readback_unavailable/);
+  assert.equal(released, false);
+  readbackAvailable = true;
+  remoteRef = 'e'.repeat(40);
+  await assert.rejects(publisher.publish(input), /publish_readback_conflict/);
+  assert.equal(released, false);
+  remoteRef = null;
+  await assert.rejects(publisher.publish(input), /release_response_lost/);
+  const finished = { status: 'blocked', reason: 'execution_attempt_finished' };
+  assert.deepEqual(await publisher.publish(input), finished);
+  assert.equal(released, true);
+  const restarted = new SandboxPublisher(ledgerPath, () => assert.fail('terminal retry read remote'));
+  assert.deepEqual(await restarted.publish(input), finished);
 });
 
 void test('G5 workspace: the slot claim mints an immutable issue order for each attempt', () => {

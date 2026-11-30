@@ -33,6 +33,10 @@ export const SavedWorkManifestSchema = z.strictObject({
 });
 export type SavedWorkManifest = z.infer<typeof SavedWorkManifestSchema>;
 
+const diffDenialSchema = z.strictObject({ version, status: z.literal('denied'),
+  reason: z.literal('workspace_path_denied'), bindingDigest: digest, stopDigest: digest });
+type DiffDenial = z.infer<typeof diffDenialSchema> & { evidenceRef: EvidenceRef };
+
 // Re-reads the authoritative holder, state and database-clock expiry on the transaction that holds the fence.
 export interface MutationGuard {
   assertHeld(): Promise<void>;
@@ -371,6 +375,38 @@ export class SavedWorkStore {
     return manifest;
   }
 
+  readDiffDenial(binding: WorkspaceBinding, attemptId: string): DiffDenial | undefined {
+    const key = this.#artifactKey(binding, attemptId);
+    const file = this.#contained(`${key}.denied.json`);
+    if (!existsSync(file)) return undefined;
+    this.#entry(binding, false);
+    const denial = diffDenialSchema.parse(JSON.parse(readFileSync(file, 'utf8')));
+    if (denial.bindingDigest !== canonicalDigest(binding)) throw new Error('foreign_saved_work_evidence');
+    return { ...denial, evidenceRef: { evidenceId: `denied-diff:${key}`, revision: 0, digest: canonicalDigest(denial) } };
+  }
+
+  captureForExecution(binding: WorkspaceBinding, attemptId: string, stop: StopResult): SavedWorkManifest | DiffDenial {
+    if (stop.outcome !== 'verified_stopped' || stop.identity.attemptId !== attemptId) {
+      throw new Error('saved_work_foreign_stop_receipt');
+    }
+    const prior = this.readDiffDenial(binding, attemptId);
+    if (prior) {
+      if (prior.stopDigest !== canonicalDigest(stop)) throw new Error('foreign_saved_work_evidence');
+      return prior;
+    }
+    try {
+      return this.capture(binding, attemptId, stop);
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== 'workspace_path_denied') throw error;
+      this.stops.assertCurrent(binding, stop);
+      const denial = diffDenialSchema.parse({ version: 1, status: 'denied', reason: error.message,
+        bindingDigest: canonicalDigest(binding), stopDigest: canonicalDigest(stop) });
+      const key = this.#artifactKey(binding, attemptId);
+      writeAtomic(this.#contained(`${key}.denied.json`), Buffer.from(JSON.stringify(denial), 'utf8'));
+      return this.readDiffDenial(binding, attemptId)!;
+    }
+  }
+
   read(bindingInput: WorkspaceBinding, artifactId: string): SavedWorkManifest {
     const binding = WorkspaceBindingSchema.parse(bindingInput);
     const safeArtifactId = id.parse(artifactId);
@@ -408,8 +444,14 @@ export class SavedWorkStore {
     return manifest;
   }
 
-  // The evidence must name an intact artifact of this binding that was captured under this exact receipt.
+  // Evidence must bind the capture outcome to this exact stop receipt.
   assertEvidence(binding: WorkspaceBinding, savedWork: EvidenceRef, receipt: StopResult): void {
+    if (savedWork.evidenceId.startsWith('denied-diff:')) {
+      const denial = this.readDiffDenial(binding, receiptAttempt(receipt));
+      if (!denial || denial.stopDigest !== canonicalDigest(StopResultSchema.parse(receipt))
+          || canonicalDigest(denial.evidenceRef) !== canonicalDigest(savedWork)) throw new Error('foreign_saved_work_evidence');
+      return;
+    }
     const prefix = 'saved-work:';
     if (!savedWork.evidenceId.startsWith(prefix)) throw new Error('invalid_saved_work_evidence');
     this.#entry(binding, false);

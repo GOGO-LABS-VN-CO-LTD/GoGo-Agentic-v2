@@ -28,6 +28,10 @@ const receipt = z.strictObject({ status: z.literal('published'), number: z.int()
   sha: z.string().regex(/^[a-f0-9]{40}$/u) });
 const prepared = z.strictObject({ intent: z.string(), sha: z.string().regex(/^[a-f0-9]{40}$/u),
   stop: StopResultSchema, root: z.string() });
+const discarded = z.strictObject({ intent: z.string(), status: z.literal('discarded') });
+const preparation = z.union([prepared, discarded]);
+
+const finished = Object.freeze({ status: 'blocked', reason: 'execution_attempt_finished' } as const);
 
 function commitSavedFile(root: string, write: ExecutionWrite, saved: SavedWorkManifest, stagingRoot: string): string {
   const [file] = saved.files;
@@ -71,8 +75,11 @@ export class SandboxPublisher {
     if (!existsSync(this.ledgerPath)) return undefined;
     return this.#ledger(db => {
       const row = db.prepare('SELECT prepared, receipt, push_dispatched, pull_dispatched FROM g5_publish WHERE key=?').get(key);
-      return row && { value: prepared.parse(JSON.parse(String(row.prepared))), pushDispatched: row.push_dispatched === 1,
+      if (!row) return undefined;
+      const value = preparation.parse(JSON.parse(String(row.prepared)));
+      const markers = { pushDispatched: row.push_dispatched === 1,
         pullDispatched: row.pull_dispatched === 1, receipt: row.receipt === null ? undefined : receipt.parse(JSON.parse(String(row.receipt))) };
+      return 'status' in value ? { ...markers, value, discarded: true as const } : { ...markers, value, discarded: false as const };
     });
   }
 
@@ -82,7 +89,7 @@ export class SandboxPublisher {
 
   async publish(input: {
     write: ExecutionWrite; target: PublishTarget; binding: WorkspaceBinding; attemptId: string;
-    leases: WorkspaceLeaseCoordinator; store: SavedWorkStore; assertApproval: (sql: Sql) => Promise<void>;
+    leases: Pick<WorkspaceLeaseCoordinator, 'withMutation' | 'recordStop'>; store: SavedWorkStore; assertApproval: (sql: Sql) => Promise<void>;
     runSql: <T>(work: (sql: Sql) => Promise<T>) => Promise<T>;
     stopped?: { root: string; receipt: StopResult };
   }): Promise<ExecutionSuccess | { status: 'blocked'; reason: 'execution_attempt_finished' } | undefined> {
@@ -98,6 +105,7 @@ export class SandboxPublisher {
     const prior = this.#read(key);
     if (!prior && !stopped) return undefined;
     if (prior && prior.value.intent !== intent) throw new Error('publish_key_conflict');
+    if (prior?.discarded) return finished;
 
     const readAttempt = async (sql: Sql, sha: string) => {
       const { rows: [row] } = await sql.query(`SELECT body, lease_id, lease_epoch::text FROM v2.delivery_attempts WHERE ${deliveryKey}`, delivery);
@@ -142,8 +150,34 @@ export class SandboxPublisher {
       const pull = pulls[0];
       return { actual, result: pull && { status: 'published' as const, ...pull } };
     };
-    const durable = prior ? await runSql(sql => readAttempt(sql, prior.value.sha)) : false;
+    const lockInactiveLease = (sql: Sql) => sql.query(`SELECT 1 FROM v2.leases
+      WHERE (scope_id,lease_id,epoch)=($1,$2,$3) AND (state='released' OR expires_at <= clock_timestamp()) FOR UPDATE`,
+    [delivery[0], binding.leaseId, binding.leaseEpoch]);
+    let durable = prior ? await runSql(sql => readAttempt(sql, prior.value.sha)) : false;
     let connected: PublishRemote | undefined;
+    if (prior && !durable && !prior.pushDispatched && !prior.pullDispatched && !prior.receipt) {
+      const recovery = await runSql(async sql => {
+        if (!(await lockInactiveLease(sql)).rowCount) return;
+        const latest = this.#read(key);
+        if (!latest || latest.value.intent !== intent) throw new Error('publish_key_conflict');
+        if (latest.discarded) return 'finished';
+        // Preparation and dispatch both hold the lease fence. Recheck after any concurrent transaction ends.
+        if (await readAttempt(sql, latest.value.sha)) return 'durable';
+        if (latest.pushDispatched || latest.pullDispatched || latest.receipt) return;
+        const { actual } = await observe(await this.connect(target), latest.value.sha);
+        if (actual !== null) throw new Error('publish_readback_conflict');
+        return 'absent';
+      });
+      if (recovery === 'finished') return finished;
+      if (recovery === 'absent') {
+        // Keep the stop evidence replayable until the release commits. The tombstone carries only the intent.
+        await releaseStopped(prior.value);
+        const value = discarded.parse({ intent, status: 'discarded' });
+        this.#ledger(db => db.prepare('UPDATE g5_publish SET prepared=? WHERE key=?').run(JSON.stringify(value), key));
+        return finished;
+      }
+      durable = recovery === 'durable';
+    }
     // Read back durable deliveries before the mutation fence. Older callers only have SQLite dispatch evidence.
     if (prior && (durable || prior.pullDispatched || prior.receipt)) {
       connected = await this.connect(target);
@@ -155,18 +189,17 @@ export class SandboxPublisher {
       if (durable && actual === null && !prior.pushDispatched && !prior.pullDispatched) {
         const absent = await runSql(async sql => {
           // Wait for any in-flight mutation before checking its write-ahead dispatch markers.
-          const fenced = await sql.query(`SELECT 1 FROM v2.leases
-            WHERE (scope_id,lease_id,epoch)=($1,$2,$3) AND (state='released' OR expires_at <= clock_timestamp()) FOR UPDATE`,
-          [delivery[0], binding.leaseId, binding.leaseEpoch]);
+          const fenced = await lockInactiveLease(sql);
           if (!fenced.rowCount) return false;
           const latest = this.#read(key);
-          if (!latest || latest.value.intent !== intent || latest.pushDispatched || latest.pullDispatched || latest.receipt) return false;
+          if (!latest || latest.discarded || latest.value.intent !== intent || latest.pushDispatched
+              || latest.pullDispatched || latest.receipt) return false;
           await appendReceipt(sql, 'absent', canonicalDigest({ intent, sha: prior.value.sha, dispatched: false }));
           return true;
         });
         if (absent) {
           await releaseStopped(prior.value);
-          return { status: 'blocked', reason: 'execution_attempt_finished' };
+          return finished;
         }
       }
     }
@@ -183,7 +216,7 @@ export class SandboxPublisher {
           current = prepared.parse({ intent, root, stop: receipt, sha: commitSavedFile(root, write, saved, dirname(this.ledgerPath)) });
           this.#ledger(db => db.prepare('INSERT INTO g5_publish(key,prepared) VALUES (?,?)').run(key, JSON.stringify(current)));
         }
-        if (!current || current.intent !== intent) throw new Error('publish_key_conflict');
+        if (!current || 'status' in current || current.intent !== intent) throw new Error('publish_key_conflict');
         if (await readAttempt(sql, current.sha)) return current;
         await assertApproval(sql);
         const body = { version: 1, kind: 'g5_publish', intent, sha: current.sha };

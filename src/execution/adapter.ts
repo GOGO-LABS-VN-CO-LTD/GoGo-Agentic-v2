@@ -182,7 +182,8 @@ export function configureExecution(deployment: ExecutionDeployment): void {
         const context = await principals.resolve(credentials, path.scope);
         if (context.channel !== 'worker' || context.principal.role !== 'service' || context.sessionId !== expected.sessionId
             || !sameSubject(context.principal.subject, subject)) return { admitted: false, reason: 'approval_required' };
-        await currentApproval(context, publisher.hasAttempt(write, target));
+        await currentApproval(context, publisher.hasAttempt(write, target)
+          || store.readDiffDenial(bound, expected.attemptId) !== undefined);
         return { admitted: true, value: await withAdmission(request, admission => {
           contexts.set(admission, context);
           return effect(admission);
@@ -210,8 +211,16 @@ export function configureExecution(deployment: ExecutionDeployment): void {
         prior = inventory.read(prior.slotNonce) ?? undefined;
       }
       if (prior?.stop && prior.phase === 'released') {
-        if (prior.stop.outcome === 'verified_stopped' && prior.worktreeGitLink === worktreeGitLink(root)) {
-          const saved = store.capture(bound, expected.attemptId, prior.stop);
+        if (prior.stop.outcome === 'verified_stopped') {
+          const denial = store.readDiffDenial(bound, expected.attemptId);
+          if (!denial && prior.worktreeGitLink !== worktreeGitLink(root)) {
+            return { status: 'blocked', reason: 'execution_attempt_finished' };
+          }
+          const saved = store.captureForExecution(bound, expected.attemptId, prior.stop);
+          if ('status' in saved) {
+            await leases.recordStop(bound, prior.stop, saved.evidenceRef);
+            return { status: saved.status, reason: saved.reason };
+          }
           if (prior.publishReady) {
             const recovered = await publisher.publish({ ...publish, stopped: { root, receipt: prior.stop } });
             if (!recovered) throw new Error('publish_missing');
@@ -259,7 +268,11 @@ export function configureExecution(deployment: ExecutionDeployment): void {
         return { status: 'blocked', reason: receipt.outcome };
       }
       if (gitLink !== worktreeGitLink(root)) return { status: 'blocked', reason: 'worktree_identity_changed' };
-      const saved = store.capture(bound, expected.attemptId, receipt);
+      const saved = store.captureForExecution(bound, expected.attemptId, receipt);
+      if ('status' in saved) {
+        await leases.recordStop(bound, receipt, saved.evidenceRef);
+        return { status: saved.status, reason: saved.reason };
+      }
       if (!completed || receipt.observation.exitCode !== 0) {
         await leases.recordStop(bound, receipt, saved.evidenceRef);
         return { status: 'blocked', reason: 'execution_failed' };

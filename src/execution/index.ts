@@ -10,6 +10,7 @@ export type { Admission, ExecutionPolicyPort, PolicyDecision } from './policy.ts
 export type ExecutionSuccess = { status: 'published'; number: number; url: string; sha: string };
 export type ExecutionOutcome = ExecutionSuccess
   | { status: 'denied' | 'rejected'; reason: ExecutionDenialReason }
+  | { status: 'denied'; reason: 'workspace_path_denied' }
   | { status: 'busy'; holder: string; epoch: number }
   | { status: 'blocked'; reason: string };
 

@@ -31,7 +31,7 @@ import { fixtureDeployment, provision, seedFixtureIdentity, storeGrant } from '.
 
 export const g5EntryVariants = ['publish', 'revoked', 'unsafe_diff', 'unconfirmed_stop', 'credential_cleanup',
   'provider_busy', 'moved_head', 'interrupted_cleanup', 'revoked_at_claim', 'expired_publish', 'interrupted_claim',
-  'bad_mount', 'bad_identity', 'expired_before_push', 'expired_before_pull', 'interrupted_claim_successor'] as const;
+  'bad_mount', 'bad_identity', 'expired_before_push', 'expired_before_pull', 'interrupted_claim_successor', 'prepared_only'] as const;
 export type G5EntryVariant = typeof g5EntryVariants[number];
 
 export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: ConnectionPool,
@@ -167,6 +167,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const verifier = new DockerLauncher(fake.client, { image, daemonId: 'daemon-1', egressImage: image,
     credentialState: join(root, 'credentials'), operatorHome: root, egressPrefix: 'fixture' });
   let delivered = 0;
+  let connections = 0;
   let pushes = 0;
   let creates = 0;
   let branch: string | null = null;
@@ -182,7 +183,14 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     connect: async () => {
       const client = await app.connect();
       let checkedOwnerApproval = false;
+      let preparedDelivery = false;
       const query: typeof client.query = async (statement, params) => {
+        if (variant === 'prepared_only') {
+          if (preparedDelivery && statement === 'COMMIT') throw new Error('caller_interrupted_before_delivery_commit');
+          const result = await client.query(statement, params);
+          if (statement.includes('INSERT INTO v2.delivery_attempts')) preparedDelivery = true;
+          return result;
+        }
         if (variant === 'revoked_at_claim' && !revokedAfterAdmission) {
           const result = await client.query(statement, params);
           if (statement.includes('v2.control_grant') && params?.[1] === ownerGrant.grantId) {
@@ -226,6 +234,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     },
     connect: connection => {
       assert.deepEqual(connection, target);
+      connections++;
       return Promise.resolve({
         readRef: ref => {
           if (ref === baseRef) {
@@ -371,8 +380,28 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     return;
   }
   if (variant === 'unsafe_diff') {
-    await assert.rejects(first, /workspace_path_denied/);
-    assert.deepEqual({ delivered, pushes, creates }, { delivered: 1, pushes: 0, creates: 0 });
+    const denied = { status: 'denied', reason: 'workspace_path_denied' };
+    assert.deepEqual(await first, denied);
+    execFileSync('git', ['-C', tree, 'restore', 'package.json']);
+    assert.deepEqual(await submitExecution(request), denied);
+    const state = await withConnection(admin, sql => sql.query('SELECT state FROM v2.leases WHERE lease_id=$1', [request.leaseId]));
+    assert.deepEqual(state.rows, [{ state: 'released' }]);
+    await withConnection(admin, sql => requireReplanReconciliation(sql, run));
+    assert.deepEqual({ delivered, connections, pushes, creates }, { delivered: 1, connections: 0, pushes: 0, creates: 0 });
+    return;
+  }
+  if (variant === 'prepared_only') {
+    await assert.rejects(first, /caller_interrupted_before_delivery_commit/);
+    await expire();
+    const finished = { status: 'blocked', reason: 'execution_attempt_finished' };
+    assert.deepEqual(await submitExecution(request), finished);
+    assert.deepEqual(await submitExecution(request), finished);
+    const state = await withConnection(admin, sql => sql.query(`SELECT state,
+      (SELECT count(*)::int FROM v2.delivery_attempts) AS deliveries,
+      (SELECT count(*)::int FROM v2.effect_receipts) AS receipts FROM v2.leases WHERE lease_id=$1`, [request.leaseId]));
+    assert.deepEqual(state.rows, [{ state: 'released', deliveries: 0, receipts: 0 }]);
+    await withConnection(admin, sql => requireReplanReconciliation(sql, run));
+    assert.deepEqual({ delivered, connections, pushes, creates }, { delivered: 1, connections: 1, pushes: 0, creates: 0 });
     return;
   }
   if (variant === 'unconfirmed_stop' || variant === 'credential_cleanup') {

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { canonicalDigest, sha256 } from '../src/contracts/digests.ts';
 import { digest, id } from '../src/contracts/scope.ts';
-import { checkSignature, rubric } from '../src/planning/benchmark-corpus.ts';
+import { checkSignature, hardFailures, rubric, scores } from '../src/planning/benchmark-corpus.ts';
 
 const armNames = ['baseline', 'candidate'] as const;
 type Arm = typeof armNames[number];
@@ -16,6 +16,12 @@ const armPin = z.strictObject({
   receiptRef: id,
   receiptDigest: digest,
 });
+const assessment = z.strictObject({
+  scores,
+  rationale: text,
+  hardFailures: z.array(z.enum(hardFailures)),
+});
+const pairedAssessments = z.strictObject({ baseline: assessment, candidate: assessment });
 const manifestSchema = z.strictObject({
   version: z.literal(1),
   split: z.literal('development'),
@@ -32,6 +38,8 @@ const manifestSchema = z.strictObject({
   forbiddenIds: z.array(id).min(1),
   protectedCanaries: z.array(text).min(1),
   arms: z.strictObject({ baseline: armPin, candidate: armPin }),
+  // Validate assessments separately so malformed scores cannot suppress the leakage audit.
+  assessments: z.unknown().optional(),
   authorization: z.strictObject({
     exportReceiptDigest: digest,
     scrubReviewReceiptDigest: digest,
@@ -149,12 +157,13 @@ function replay(manifest: Manifest, baselinePath?: string, candidatePath?: strin
   if (manifest.rubric.version !== activeRubric.version || manifest.rubric.digest !== activeRubric.digest) {
     reasons.push('rubric_mismatch');
   }
-  const scored = reasons.length === 0;
-  const result = (arm: Arm) => {
-    const audit = arms[arm];
-    return audit.retrieval.status === 'pass' && audit.answer.status === 'pass' && audit.retrieval.allowedHits > 0
-      ? 'pass' : 'fail';
-  };
+  const assessments = pairedAssessments.safeParse(manifest.assessments);
+  if (manifest.assessments === undefined) {
+    reasons.push('missing_rubric_assessments');
+  } else if (!assessments.success || containsCanary(assessments.data, manifest.protectedCanaries)) {
+    reasons.push('invalid_rubric_assessments');
+  }
+  const scored = reasons.length === 0 && assessments.success;
   const report = {
     pairedCases: paired ? 1 : 0,
     scoredPairs: scored ? 1 : 0,
@@ -173,9 +182,9 @@ function replay(manifest: Manifest, baselinePath?: string, candidatePath?: strin
       status: scored ? 'scored' : 'unscored',
       reasons,
       scoringRationale: scored
-        ? 'Each arm must retrieve at least one allowed ID, with no unauthorized IDs or protected canaries in retrieval and no protected canaries in its answer.'
+        ? 'Both arm assessments are bound by the signed manifest to the pinned artifacts and active rubric.'
         : 'Case excluded from the comparison denominator. See case and arm reasons.',
-      comparison: scored ? { baseline: result('baseline'), candidate: result('candidate') } : null,
+      comparison: scored ? assessments.data : null,
       arms,
     }] as const,
   };

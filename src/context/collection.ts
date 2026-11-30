@@ -57,7 +57,7 @@ export interface EvidenceReader {
   read(request: ReadRequest): Promise<Uint8Array>;
 }
 type Registered = { binding: EvidenceBinding; reader: EvidenceReader;
-  bindAfterCollection?: (refs: readonly ScopedEvidence[], manifest: ReturnType<typeof provenanceManifest>) => Promise<void> };
+  bindAfterCollection?: (writer: Sql, refs: readonly ScopedEvidence[], manifest: ReturnType<typeof provenanceManifest>) => Promise<void> };
 type AuthorizedEvidence = Registered & { item: ScopedEvidence; access: Access | null; epoch: PolicyEpoch; grant: GrantRef | null };
 type ExportConsent = (context: TenantContext, path: GoalPath, item: ScopedEvidence, signal: AbortSignal) => Promise<boolean>;
 export type ResolveEvidence = (context: TenantContext, path: GoalPath, item: ScopedEvidence,
@@ -109,7 +109,9 @@ export class ContextCollector {
   constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly purposes: { read: string; export: string },
     private readonly resolve: ResolveEvidence, private readonly receipt: (receipt: DenialReceipt) => void,
     private readonly policy: IngressPolicy, private readonly consent?: ExportConsent, private readonly now = Date.now,
-    private readonly resolveArtifactResources?: ResolveArtifactResources) {}
+    private readonly resolveArtifactResources?: ResolveArtifactResources,
+    private readonly bindingTransaction?: (sql: Sql, path: GoalPath, signal: AbortSignal,
+      bind: (writer: Sql) => Promise<void>) => Promise<void>) {}
 
   allowsCitationPurpose(purpose: string): boolean {
     return this.purposes.read === purpose;
@@ -138,7 +140,7 @@ export class ContextCollector {
           void sql.failure?.catch((error: unknown) => lifetime.abort(error));
           const signal = AbortSignal.any([deadline, lifetime.signal, caller]);
           signal.throwIfAborted();
-          const authorized = [];
+          const authorized: AuthorizedEvidence[] = [];
           for (const item of refs) authorized.push(await this.#authorizeEvidence(sql, context, path, item, action, signal, checkpoint));
           if ((await sql.query('SELECT v2.binding($1) AS allowed', [action])).rows[0]?.allowed !== true) {
             throw new EvidenceFailure('evidence_denied');
@@ -151,12 +153,15 @@ export class ContextCollector {
             throw new EvidenceFailure('stale_evidence');
           }
           const values = collected.map(({ value }) => value);
-          let manifest: ReturnType<typeof provenanceManifest> | undefined;
-          for (const entry of authorized) {
-            if (!entry.bindAfterCollection) continue;
-            manifest ??= provenanceManifest(values);
-            await this.#checkGrant(sql, scopeKey(entry.item.scope), entry.access);
-            await entry.bindAfterCollection(refs, manifest);
+          const pending = authorized.flatMap(entry => entry.bindAfterCollection ? [entry.bindAfterCollection] : []);
+          if (pending.length) {
+            if (!this.bindingTransaction) throw new EvidenceFailure('invalid_evidence_metadata');
+            const manifest = provenanceManifest(values);
+            await this.bindingTransaction(sql, path, signal, async writer => {
+              for (const entry of authorized) await this.#checkGrant(sql, scopeKey(entry.item.scope), entry.access);
+              for (const bind of pending) await bind(writer, refs, manifest);
+              signal.throwIfAborted();
+            });
           }
           signal.throwIfAborted();
           consuming = true;

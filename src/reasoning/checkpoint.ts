@@ -110,8 +110,8 @@ export async function verifiedCheckpointEvidence(sql: Sql, path: GoalPath, refer
     const sealed = await readContentCiphertext(sql, path, ref.revision, 'checkpoint', invocation);
     return sealed?.equals(ciphertext) === true;
   };
-  if (entry) return { entry, recheck };
-  if (decisionDigest && index >= primary.length) return { inputs, start: primary.length, decisionDigest, recheck };
-  return undefined;
+  // A legacy decision covers the full collection, even when this item also has a primary entry.
+  if (decisionDigest) return { inputs, primaryManifest: manifest, decisionDigest, recheck };
+  return entry && { entry, recheck };
 }
 

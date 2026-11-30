@@ -261,15 +261,34 @@ export async function goalEvidenceProofCases(t: TestContext, db: ConnectionPool,
       const { ref, record } = await f.publish({ input: primary, search: [first, second],
         ...(variant === 'wrong digest' && { digest: sha256('Wrong complete search digest') }) });
       await f.legacy(record);
-      await f.remove(first, second);
+      await f.remove(primary, first, second);
       if (variant === 'valid') {
-        await f.expectRead(() => f.resume(ref), record, first, second);
+        await f.expectRead(() => f.resume(ref), record, primary, first, second);
         return;
       }
       if (variant === 'denied sibling') await f.bumpAcl(second, false);
       const operation = variant === 'reordered' ? () => f.read([primary, second, first], ref)
         : variant === 'missing sibling' ? () => f.read([primary, first], ref) : () => f.resume(ref);
-      await f.expectDenied(operation, /(?:source_changed|evidence_denied|missing_evidence)/, first, second);
+      await f.expectDenied(operation, /(?:source_changed|evidence_denied|missing_evidence)/, primary, first, second);
+    });
+  }
+
+  for (const variant of ['valid', 'wrong digest', 'primary drift'] as const) {
+    await t.test(`F-02 legacy 0011 overlapping primary and search with ${variant} proof`, async it => {
+      const f = await fixture(it, 'overlap-' + variant.replaceAll(' ', '-'));
+      const search = variant === 'wrong digest' ? [f.input] : [await f.extra('sibling'), f.input];
+      const { record, ref } = await f.publish({ search, drift: variant === 'primary drift',
+        ...(variant === 'wrong digest' && { digest: sha256('Wrong overlapping search digest') }) });
+      await f.legacy(record);
+      await f.remove(...search);
+      if (variant === 'valid') {
+        await f.expectRead(() => f.resume(ref), record, ...search);
+        const writers = await withConnection(db, sql => sql.query(`SELECT DISTINCT xmin::text FROM v2.goal_evidence_bindings
+          WHERE (scope_id,goal_id)=($1,$2)`, f.keys));
+        assert.equal(writers.rowCount, 1, 'the recovered rows must share one inserting transaction');
+      } else {
+        await f.expectDenied(() => f.resume(ref), /source_changed/, ...search);
+      }
     });
   }
 

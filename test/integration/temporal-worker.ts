@@ -51,7 +51,7 @@ async function runFixture(connection: NativeConnection, buildId: string) {
     const principals = new PrincipalBroker(pool, deployment.journal, deployment.policy, deployment.verifyWorker);
     const context = await principals.resolve(deployment.workerCredential, deployment.scope);
     const broker = principals.transactions;
-    const commands = new Commands(broker, { gate: new PolicyGate(principals), grant: deployment.grant }, deployment.commands);
+    const commands = new Commands(broker, { gate: new PolicyGate(principals), grant: deployment.grant }, deployment.goalArtifacts, deployment.commands);
     const order = new GoalOrder(broker, context, deployment.scope, commands);
     const control = await createGoalWorker({ connection, namespace, environmentId: principals.environmentId, scope: deployment.scope,
       buildId, identity: process.env.V2_REASONING_IDENTITY, order,

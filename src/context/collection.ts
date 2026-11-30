@@ -61,6 +61,8 @@ type AuthorizedEvidence = Registered & { item: ScopedEvidence; access: Access | 
 type ExportConsent = (context: TenantContext, path: GoalPath, item: ScopedEvidence, signal: AbortSignal) => Promise<boolean>;
 export type ResolveEvidence = (context: TenantContext, path: GoalPath, item: ScopedEvidence,
   signal: AbortSignal, sql: Sql) => Promise<Registered | undefined>;
+type ResolveArtifactResources = (context: TenantContext, item: ScopedEvidence, signal: AbortSignal, sql: Sql)
+  => Promise<readonly { kind: 'source' | 'document'; resourceId: string }[]>;
 
 type Code = 'evidence_denied' | 'policy_unavailable' | 'github_unavailable' | 'source_changed' | 'stale_evidence'
   | 'wrong_repository' | 'stale_ci' | 'artifact_digest_mismatch' | 'invalid_evidence_metadata' | 'missing_evidence';
@@ -105,7 +107,8 @@ export class ContextCollector {
 
   constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly purposes: { read: string; export: string },
     private readonly resolve: ResolveEvidence, private readonly receipt: (receipt: DenialReceipt) => void,
-    private readonly policy: IngressPolicy, private readonly consent?: ExportConsent, private readonly now = Date.now) {}
+    private readonly policy: IngressPolicy, private readonly consent?: ExportConsent, private readonly now = Date.now,
+    private readonly resolveArtifactResources?: ResolveArtifactResources) {}
 
   allowsCitationPurpose(purpose: string): boolean {
     return this.purposes.read === purpose;
@@ -174,20 +177,39 @@ export class ContextCollector {
     const allowedScope = item.scope.kind !== 'personal_domain' && (!('productId' in item.scope) || sameScope(item.scope, path.scope));
     const operation = action === 'read' ? 'evidence.read' : 'evidence.export';
     signal.throwIfAborted();
-    const registered = allowedScope ? await this.resolve(context, path, item, signal, sql) : undefined;
-    const parsedBinding = Binding.safeParse(registered?.binding);
-    const binding = parsedBinding.data;
-    const access = binding?.[action];
+    let registered = allowedScope && !this.resolveArtifactResources ? await this.resolve(context, path, item, signal, sql) : undefined;
+    let binding = Binding.safeParse(registered?.binding).data;
+    let access = binding?.[action];
     const resource = access && access.kind !== 'repository'
       ? { scope: item.scope, kind: access.kind, resourceId: access.resourceId }
       : { scope: item.scope, kind: 'brain' as const, resourceId: item.brain };
-    const request = await ingressRequest(this.policy, context, operation, resource, this.purposes[action], {},
-      access?.kind === 'repository' ? undefined : access?.grant);
+    const lookup = (target: typeof resource, fields: { correlationId?: string } = {}) => ingressRequest(this.policy, context,
+      operation, target, this.purposes[action], fields, access?.kind === 'repository' ? undefined : access?.grant);
+    let request = await lookup(resource);
+    if (!request.grant && allowedScope && this.resolveArtifactResources && !sameScope(item.scope, path.scope)) {
+      for (const target of await this.resolveArtifactResources(context, item, signal, sql)) {
+        signal.throwIfAborted();
+        const candidate = await lookup({ scope: item.scope, ...target }, { correlationId: request.correlationId });
+        if (!candidate.grant) continue;
+        request = candidate;
+        break;
+      }
+    }
     const decision = await this.policy.gate.authorizeIn(sql, context, request, { kind: 'read' }, {
       recheck: async () => allowedScope && (action === 'read' || await transactionIO(async () =>
         await this.consent?.(context, path, item, signal) === true)),
     });
     if (!allowedScope) throw new EvidenceFailure('evidence_denied');
+    if (this.resolveArtifactResources) {
+      if (!sameScope(item.scope, path.scope)) {
+        const { kind, resourceId } = request.resource;
+        if (!request.grant || (kind !== 'brain' && kind !== 'source' && kind !== 'document')) throw new EvidenceFailure('evidence_denied');
+        access = { grant: request.grant, kind, resourceId };
+        await this.#checkGrant(sql, scopeKey(item.scope), access);
+      }
+      registered = await this.resolve(context, path, item, signal, sql);
+      binding = Binding.safeParse(registered?.binding).data;
+    }
     if (!registered) throw new EvidenceFailure('missing_evidence');
     if (!binding) throw new EvidenceFailure('invalid_evidence_metadata');
     if (!decision.epoch) throw new EvidenceFailure('policy_unavailable');

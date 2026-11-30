@@ -1,5 +1,7 @@
+import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import type { PgContainer } from './pg-fixture.ts';
 import { planSourceCases } from './plan-source.ts';
+import { goalArtifactCollector } from '../../src/context/artifacts.ts';
 import { LegacyContextCollectorFixture as ContextCollector, LegacyCommandsFixture as Commands, LegacyOwnerReviewFixture as OwnerReview, LegacyBrainQueriesFixture as BrainQueries, LegacyReasoningStoreFixture as ReasoningStore } from '../fixtures/legacy-ingress.ts';
 import { BrainQueries as PolicyBrainQueries } from '../../src/persistence/brain.ts';
 import { Commands as PolicyCommands } from '../../src/persistence/commands.ts';
@@ -731,7 +733,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const policy = { gate: new PolicyGate(principals), grant: () => Promise.resolve(undefined) };
     let answers = 0;
     let signals = 0;
-    const commands = new PolicyCommands(principals.transactions, policy, { ...authority,
+    const commands = new PolicyCommands(principals.transactions, policy, emptyGoalIntake, { ...authority,
       bindAnswer: () => { answers++; return Promise.resolve(true); },
     });
     const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
@@ -1196,6 +1198,73 @@ void test('PostgreSQL + pgvector persistence and restore', {
   });
 
   // These ingress cases commit their own audit/outbox rows. Keep them outside the legacy restore baseline.
+
+  await t.test('0037 → 0039 preserves verified evidence of pre-existing approved Goals', async child => {
+    const name = 'v2_goal_evidence_upgrade';
+    await inspect(host, sql => sql.query('CREATE DATABASE v2_goal_evidence_upgrade'));
+    const db = pool(name);
+    const application = pool(name, 'app', 2);
+    const directory = await mkdtemp(join(tmpdir(), 'v2-evidence-upgrade-'));
+    try {
+      await mkdir(join(directory, 'ledger'), { mode: 0o700 });
+      await mkdir(join(directory, 'witness'), { mode: 0o700 });
+      const authority = new FileDenialJournal(join(directory, 'ledger'), join(directory, 'witness', 'head.json'), randomBytes(32));
+      await authority.initialize();
+      await inspect(db, sql => sql.query(`GRANT CREATE ON DATABASE v2_goal_evidence_upgrade TO v2_owner;
+        GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+      await applyHistoricalMigrations(db, '0037_brain_claim_peer_binding.sql');
+      await seedDeployment(db);
+      const recovery = pool(name, 'recovery');
+      const verifier = pool(name, 'brain_inventory_verifier');
+      try { await restoreEmptyFixture(recovery, verifier, authority); }
+      finally { await Promise.all([close(recovery), close(verifier)]); }
+      const broker = fixtureBroker(application, authority);
+      const scope = { ...gogo, productId: 'goal-evidence-upgrade' };
+      const bindings = await seedReasoningScope(db, scope, authority);
+      const cases = [];
+      for (const legacyManifest of ['verified', 'mismatch'] as const) {
+        const f = await reasoningFixture(db, broker, bindings, `legacy-${legacyManifest}`, { approved: true, legacyManifest });
+        await f.begin();
+        const grantId = `legacy-brain-${legacyManifest}`;
+        const resource = { scope, kind: 'brain' as const, resourceId: f.input.brain };
+        const entry = { ...grant(f.ownerContext.principal.subject, { version: 1, capabilityId: grantId, action: 'read',
+          purpose: 'reason', exportAllowed: false, resource }, grantId, scope),
+        kind: 'direct' as const, expiresAt: '2999-01-01T00:00:00Z' };
+        await provision(db, sql => storeGrant(sql, entry, f.ownerContext));
+        cases.push({ f, entry, legacyManifest });
+      }
+      await applyHistoricalMigrations(db, '0038_goal_evidence_bindings.sql');
+      await migrate(db);
+      const bindingsFor = (goalId: string) => withConnection(db, async sql => (await sql.query(
+        'SELECT 1 FROM v2.goal_evidence_bindings WHERE (scope_id,goal_id)=($1,$2)', [scopeKey(scope), goalId])).rowCount);
+      const artifactState = () => withConnection(db, async sql => (await sql.query(
+        'SELECT evidence_id,brain_id,digest,ciphertext FROM v2.artifacts WHERE scope_id=$1 ORDER BY brain_id,evidence_id', [scopeKey(scope)])).rows);
+      const before = await artifactState();
+      const gate = new PolicyGate(new PrincipalBroker(application, authority, fixtureDeployment, () => assert.fail('verified context')));
+      for (const { f, entry, legacyManifest } of cases) {
+        assert.equal(await bindingsFor(f.path.goalId), 0);
+        const collector = goalArtifactCollector(broker, f.decrypt, {
+          purposes: { read: 'reason', export: 'verify' }, receipt: () => {},
+          policy: { gate, grant: () => Promise.resolve({ grantId: entry.grantId, revision: entry.revision, revokeEpoch: entry.revokeEpoch }) },
+          recovery: { pool: db, origin: () => Promise.resolve(f.origin) },
+        });
+        const read = () => collector.use(f.ownerContext, f.path, [f.input], 'citation', child.signal, provenanceManifest);
+        if (legacyManifest === 'verified') {
+          assert.deepEqual(await read(), f.plan.planning.provenance);
+          assert.equal(await bindingsFor(f.path.goalId), 1);
+          assert.deepEqual(await read(), f.plan.planning.provenance);
+        } else {
+          await assert.rejects(read(), /missing_evidence/);
+          assert.equal(await bindingsFor(f.path.goalId), 0);
+        }
+      }
+      assert.deepEqual(await artifactState(), before);
+    } finally {
+      await Promise.all([close(application), close(db)]);
+      await inspect(host, sql => sql.query('DROP DATABASE v2_goal_evidence_upgrade'));
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
   await t.test('S4a PostgreSQL ingress', async suite => {
     const name = 'v2_s4a_ingress';
     await inspect(host, sql => sql.query('CREATE DATABASE v2_s4a_ingress'));
@@ -3379,7 +3448,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
         const grant = request.operation === 'replan.record_evidence' ? recordGrant : request.operation === 'replan.apply' ? applyGrant : undefined;
         return Promise.resolve(grant && { grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch });
       },
-    }, {
+    }, emptyGoalIntake, {
       ...authority, validateReplanEvidence: () => Promise.resolve(),
       readReplanEvidence: () => Promise.resolve({ kind: 'failed_verification', path: plan.path,
         planDigest: planDigest(plan), source: evidence, taskIds: [plan.tasks[0]!.path.taskId] }),
@@ -4369,7 +4438,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const commands = new PolicyCommands(principals.transactions, {
         gate: new PolicyGate(principals), grant: () => Promise.resolve({ grantId: recordGrant.grantId,
           revision: recordGrant.revision, revokeEpoch: recordGrant.revokeEpoch }),
-      }, f.policy);
+      }, emptyGoalIntake, f.policy);
       const source = { ...evidence, evidenceId: 's4a-evidence-' + kind, digest: canonicalDigest(kind) };
       f.receipts.set(source.digest, { kind, source, path: f.candidate.path, planDigest: planDigest(f.candidate), taskIds: [] });
       const input = { ...commandFields(source.evidenceId, 2), kind: 'record_replan_evidence', path: f.target, source };
@@ -5646,7 +5715,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     };
     const fixture = async (it: TestContext, goalId: string, options: { text?: string; evidence?: ScopedEvidence[] } = {}) => {
       const receipts: DenialReceipt[] = [];
-      const artifactAccess: GoalArtifactAccess = { purposes: { read: 'reason', export: 'verify' },
+      const artifactAccess: Omit<GoalArtifactAccess, 'recovery'> = { purposes: { read: 'reason', export: 'verify' },
         receipt: receipt => receipts.push(receipt), consent: () => Promise.resolve(true),
         policy: { gate, grant: (context, request) => Promise.resolve(context === bindings.workerContext
           ? refs.get(canonicalDigest([request.operation, request.resource])) : undefined) } };
@@ -5904,7 +5973,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const grant = refs.get(request.operation);
       return Promise.resolve(grant && { grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch });
     } };
-    const commands = new PolicyCommands(principals.transactions, policy, f.policy);
+    const commands = new PolicyCommands(principals.transactions, policy, emptyGoalIntake, f.policy);
     const reviews = new PolicyOwnerReview(principals.transactions, {
       submit: async (context, input) => ({ event: await commands.execute(context, input), delivery: 'sent' }),
     }, policy, f.policy);
@@ -6008,7 +6077,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const advanced = await withConnection(admin, sql => sql.query(`UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch+1
       WHERE (scope_id,grant_id,revoke_epoch)=($1,$2,$3)`, [scopeKey(gogo), revokedGrant.grantId, revokedGrant.revokeEpoch]));
     assert.equal(advanced.rowCount, 1);
-    const revokedCommands = new PolicyCommands(principals.transactions, policy, revoked.policy);
+    const revokedCommands = new PolicyCommands(principals.transactions, policy, emptyGoalIntake, revoked.policy);
     const revokedInput = { ...commandFields('s4a-worker-admit-revoked', signed.event.sequence), correlationId: input.correlationId,
       path: revoked.target, kind: 'admit_plan', approvalId: signed.event.reference.evidenceId };
     const denied = await revokedCommands.ordered(contexts.admission, revokedInput, revokedProof)

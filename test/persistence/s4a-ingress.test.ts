@@ -1,8 +1,10 @@
+import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Client } from '@temporalio/client';
 import { ZodError } from 'zod';
-import { ContextCollector, EvidenceFailure, registeredEvidence } from '../../src/context/collection.ts';
+import { ArtifactEvidenceReader, goalArtifactCollector } from '../../src/context/artifacts.ts';
+import { ContextCollector, EvidenceFailure, provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
 import { canonicalDigest, sha256, planBytes, planDigest } from '../../src/contracts/digests.ts';
 import type { Event } from '../../src/contracts/domain.ts';
 import type { Grant, GrantRef, Resource } from '../../src/contracts/expansion.ts';
@@ -16,8 +18,9 @@ import { PolicyDenied, PolicyGate, PrincipalBroker } from '../../src/persistence
 import { scopeKey } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { OwnerReview, gogoGoal, telegramReview } from '../../src/planning/review-ingress.ts';
+import { createProductionReasoning } from '../../src/reasoning/root.ts';
 import { GoalIngress, scopedGoalCli } from '../../src/temporal/ingress.ts';
-import { callback, evidence, gogo, owner, planAuthority, productB, session } from '../contracts/fixtures.ts';
+import { callback, evidence, gogo, organization, owner, planAuthority, productB, session } from '../contracts/fixtures.ts';
 import { fixtureDeployment, fixturePolicyDigest } from '../integration/pg-fixture.ts';
 import { parkedIncident, parkedSnapshot } from '../fixtures/parked-snapshot.ts';
 import { address, RecordingTelegram, replaySession } from '../fixtures/telegram-review.ts';
@@ -32,7 +35,7 @@ const roleContext = (role: typeof cli.principal.role, channel: typeof cli.channe
 async function harness(context = cli, options: {
   grant?: boolean; grantAction?: string; exportAllowed?: boolean; purposes?: readonly string[];
   temporalQuery?: () => unknown; temporalSignal?: () => void;
-  authority?: CommandAuthority; query?: (statement: string, args: readonly unknown[]) => Record<string, unknown>[] | undefined;
+  intake?: typeof emptyGoalIntake; authority?: CommandAuthority; query?: (statement: string, args: readonly unknown[]) => Record<string, unknown>[] | undefined;
 } = {}) {
   const writes: string[] = [];
   const signals: string[] = [];
@@ -83,13 +86,14 @@ async function harness(context = cli, options: {
   const gate = new PolicyGate(principals);
   const policy = { gate, grant: (_context: typeof cli, request: Readonly<PolicyRequest>): Promise<GrantRef | undefined> => {
     if (options.grant !== true) return Promise.resolve(undefined);
-    const action = options.grantAction ?? (request.operation === 'evidence.export' ? 'export' : 'read');
+    const action = options.grantAction ?? (request.operation === 'goal.create' ? 'create'
+      : request.operation === 'goal.control.owner' ? 'control' : request.operation === 'evidence.export' ? 'export' : 'read');
     grant = direct(request.resource, request.purpose, action, options.exportAllowed === true, context);
     return Promise.resolve({ grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch });
   } };
-  const commands = new Commands(principals.transactions, policy, options.authority, principals.transactions);
+  const commands = new Commands(principals.transactions, policy, options.intake ?? emptyGoalIntake, options.authority, principals.transactions);
   const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
-    workflow: { getHandle: () => ({
+    workflow: { signalWithStart: () => { signals.push('wake'); return Promise.resolve(); }, getHandle: () => ({
       query: () => Promise.resolve(options.temporalQuery ? options.temporalQuery() : parkedSnapshot(fixtureDeployment.environmentId, path)),
       signal: (name: string) => { signals.push(name); options.temporalSignal?.(); return Promise.resolve(); },
     }) } } as unknown as Client;
@@ -395,6 +399,199 @@ void test('BrainQueries.documents preserves authorized shared reads', async t =>
   assert.equal(grant.mock.callCount(), 1);
   assert.deepEqual(grant.mock.calls[0]?.arguments[1].resource, { scope: productB, kind: 'brain', resourceId: brainId });
   assert.deepEqual(queries, [[scopeKey(productB), brainId]]);
+});
+
+void test('BrainQueries.export rejects malformed input before resolving the grant', async t => {
+  for (const [label, purpose, scope, brain, document] of [
+    ['scope', 'verify', { ...gogo, productId: '' }, 'brain', undefined],
+    ['purpose', 'invalid purpose', gogo, 'brain', undefined],
+    ['brain selector', 'verify', gogo, '', 'document'],
+    ['document selector', 'verify', gogo, 'brain', ''],
+  ] as const) {
+    await t.test(label, async t => {
+      const f = await harness(cli, { grant: true, exportAllowed: true, query: statement => {
+        if (statement.includes('FROM v2.documents')) assert.fail('queried document SQL');
+        return undefined;
+      } });
+      const grant = t.mock.method(f.policy, 'grant');
+      await assert.rejects(new BrainQueries(f.policy).export(f.context, purpose, scope, brain,
+        () => assert.fail('checked consent'), () => assert.fail('emitted'), document), PolicyDenied);
+      assert.equal(grant.mock.callCount(), 0);
+      assert.deepEqual(f.decisions, [{ outcome: 'deny', operation: 'evidence.export', value: 'invalid_policy_request' }]);
+    });
+  }
+});
+
+void test('Goal artifact collector consumes Company evidence with a matching Brain grant', async () => {
+  const scope = { version: 1, kind: 'organization', organizationId: gogo.organizationId } as const;
+  const bytes = Buffer.from('Company evidence');
+  const contentDigest = sha256(bytes);
+  const item = { scope, brain: 'company-brain', ref: { ...evidence, digest: contentDigest } };
+  const origin = { kind: 'source', locator: 'company-fixture', sourceRevision: 'company-revision' };
+  const source = { version: 1, scope, brainId: item.brain, sourceId: 'company-source', sourceRevision: origin.sourceRevision,
+    digest: contentDigest, aclRevision: 1, collectorPrincipalId: 'company-owner', observedAt: '2026-01-01T00:00:00Z' };
+  const f = await harness(cli, { grant: true, query: statement => {
+    if (statement.includes('SELECT b.origin')) return [{ origin }];
+    if (statement.includes('v2.evidence_grant')) return [{ allowed: true }];
+    if (statement.includes('SELECT d.body')) return [{ body: { version: 1, scope, brainId: item.brain,
+      documentId: 'company-doc', digest: contentDigest, classification: 'private', source, freshUntil: '2999-01-01T00:00:00Z' },
+    document_revision: '1', acl_revision: '1', expires_at: new Date('2999-01-01T00:00:00Z'), source_digest: contentDigest }];
+    if (statement.includes('SELECT key_id, ciphertext')) return [{ key_id: 'key', ciphertext: bytes }];
+    return undefined;
+  } });
+  const collector = goalArtifactCollector(f.principals.transactions, () => Promise.resolve(bytes), {
+    purposes: { read: 'reason', export: 'verify' }, receipt: () => {}, policy: f.policy,
+    recovery: { pool: emptyGoalIntake.pool, origin: () => assert.fail() },
+  });
+  const collected = await collector.use(f.context, path, [item], 'assembly', new AbortController().signal, result => result);
+  assert.deepEqual(collected.map(value => value.bytes), [bytes]);
+});
+
+void test('owner cancels pending intake after manifest drift', async () => {
+  let pending: string | null = null;
+  let sequence = 0;
+  let terminalPending = false;
+  let saved: Record<string, unknown> | undefined;
+  const goal = { version: 1, path, owner, phase: 'intake', objective: 'intake test', workflowSequence: 0, projectionLag: 0,
+    createdAt: '2026-01-01T00:00:00Z', environmentId: fixtureDeployment.environmentId };
+  const create = { ...command, kind: 'create_goal', goal };
+  const bytes = Buffer.from('intake');
+  const artifact = { evidence: { scope: gogo, brain: 'brain', ref: { ...evidence, digest: sha256(bytes) } },
+    origin: { kind: 'source', locator: 'source', sourceRevision: 'rev' } as const, keyId: 'key', bytes, documents: [] };
+  let appTransactions = 0;
+  let duringSeal: () => Promise<void> = () => Promise.reject(new Error('intake_failed'));
+  const intake = { resolve: () => Promise.resolve([artifact]), encryption: { seal: () => {
+    assert.equal(appTransactions, 0, 'artifact provisioning must run outside the app transaction');
+    return duringSeal().then(() => bytes);
+  } }, pool: { end: () => Promise.resolve(), connect: () => Promise.resolve({ release() {}, query: (sql: string) =>
+    Promise.resolve({ rows: sql.includes('AS lineage') ? [{ lineage: [] }] : [], rowCount: 1 }) }) } };
+  const f = await harness(cli, { grant: true, intake, query(sql, args) {
+    if (sql === 'BEGIN') appTransactions++;
+    if (sql === 'COMMIT' || sql === 'ROLLBACK') appTransactions--;
+    if (sql.includes('v2.policy_command_replay')) return [{ linked: true }];
+    if (sql.includes('FROM v2.inbox')) return saved && args[1] === create.commandId ? [saved] : [];
+    if (sql.includes('INSERT INTO v2.inbox') && args[2] === create.commandId) saved = inbox(create, args[7] as Event);
+    if (sql.includes('SELECT owner_id,owner_actor')) return [{ owner_id: owner.principalId, owner_actor: owner.actorId }];
+    if (sql.includes('SELECT clock_timestamp')) return [{ now: new Date() }];
+    if (sql.includes('SET revision=$3')) {
+      sequence = Number(args[3]);
+      terminalPending = args[9] === true;
+      return [{}];
+    }
+    if (sql.includes('SET intake_digest=$3')) { pending = String(args[2]); return [{}]; }
+    if (sql.includes('SET intake_digest=NULL')) { pending = null; return [{}]; }
+    if (sql.includes('SELECT * FROM v2.goal_heads')) return [{ revision: sequence, sequence, scope_epoch: cli.scopeEpoch,
+      plan_id: null, admission_open: false, intake_digest: pending, workflow_terminal_pending: terminalPending }];
+    if (sql.includes('AS environment')) return [{ environment: goal.environmentId }];
+    return undefined;
+  } });
+  await assert.rejects(f.commands.execute(f.context, create), /intake_failed/);
+  artifact.keyId = 'different-key';
+  await assert.rejects(f.commands.execute(f.context, create), /incomplete_goal_intake/);
+  assert.equal(await f.ingress.wake(f.context, path), 'pending');
+  artifact.keyId = 'key';
+  duringSeal = async () => {
+    const cancelled = await f.commands.execute(f.context, { ...command, commandId: 'cancel-intake', eventId: 'cancel-intake',
+      expectedRevision: 1, kind: 'goal_control', control: { kind: 'cancel', reason: evidence, confirmed: true } });
+    assert.equal(cancelled.sequence, 2);
+  };
+  await assert.rejects(f.commands.execute(f.context, create), /goal_terminal/);
+  assert.equal(pending, null);
+  assert.equal(await f.ingress.wake(f.context, path), 'closed');
+  assert.deepEqual(f.signals, []);
+});
+
+void test('production refuses to start without Goal intake or historical recovery', async t => {
+  const f = await harness();
+  await t.test('intake', () => {
+    assert.throws(() => new Commands(f.principals.transactions, f.policy, undefined as never), /goal_artifact_intake_required/);
+  });
+  await t.test('recovery', () => {
+    assert.throws(() => createProductionReasoning({ artifactAccess: {}, encryption: { open() {} } } as never),
+      /goal_artifact_recovery_required/);
+  });
+});
+
+void test('approved Goal recovery binds only an artifact matching the verified provenance', async () => {
+  const bytes = Buffer.from('Previously approved evidence');
+  const ref = { ...evidence, digest: sha256(bytes) };
+  const item = { scope: gogo, brain: 'old-brain', ref };
+  const origin = { kind: 'source', locator: 'old-source', sourceRevision: 'old-rev' } as const;
+  const future = '2999-01-01T00:00:00Z';
+  const document = { version: 1, scope: gogo, brainId: item.brain, documentId: 'old-doc', digest: ref.digest,
+    classification: 'private', freshUntil: future,
+    source: { version: 1, scope: gogo, brainId: item.brain, sourceId: 'old-source', sourceRevision: origin.sourceRevision,
+      digest: ref.digest, aclRevision: 1, collectorPrincipalId: 'owner', observedAt: '2026-01-01T00:00:00Z' } };
+  const documentRow = { body: document, document_revision: '1', acl_revision: '1', source_digest: ref.digest, expires_at: new Date(future) };
+  let duringVerify = () => {};
+  const decrypt = () => { duringVerify(); return Promise.resolve(bytes); };
+  const signal = new AbortController().signal;
+  const observed = await new ArtifactEvidenceReader(decrypt).observe({ context: cli, signal,
+    binding: { path, evidence: item, origin, adapterId: 'goal-artifact', read: null, export: null },
+    sql: { query: () => Promise.resolve({ rows: [documentRow], rowCount: 1 }) },
+  });
+  const manifest = provenanceManifest([{ ref, bytes, provenance: { ...observed, ownershipRoot: organization, brain: item.brain, ref } }]);
+  const plan = planAuthority().plan;
+  plan.evidence = [ref];
+  plan.tasks = plan.tasks.map(task => ({ ...task, evidence: [ref] }));
+  const lineage = [{ document_id: document.documentId }];
+  let saved = false;
+  let minted = false;
+  let matches = false;
+  let locked = false;
+  let approvedRow: Record<string, unknown> = {};
+  const pool: ConnectionPool = { end: () => Promise.resolve(), connect: () => Promise.resolve({ release() {},
+    query(statement) {
+      if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(statement)) locked = false;
+      if (statement.includes('goal_heads') && statement.includes('FOR UPDATE')) {
+        locked = true;
+        return Promise.resolve({ rows: [{ goal_id: path.goalId }], rowCount: 1 });
+      }
+      if (statement.includes('v2.approvals')) {
+        assert.ok(locked);
+        return Promise.resolve({ rows: [approvedRow], rowCount: 1 });
+      }
+      if (statement.includes('INSERT INTO v2.artifacts')) minted = true;
+      if (statement.includes('INSERT INTO v2.goal_evidence_bindings')) {
+        assert.ok(locked);
+        saved = true;
+        return Promise.resolve({ rows: [], rowCount: 1 });
+      }
+      return Promise.resolve({ rows: statement.includes('AS lineage') ? [{ lineage }] : [], rowCount: 0 });
+    },
+  }) };
+  const f = await harness(cli, { grant: true, query(statement) {
+    if (statement.includes('SELECT b.origin')) return saved ? [{ origin }] : [];
+    if (statement.includes('SELECT d.body')) return [documentRow];
+    if (statement.includes('SELECT key_id, ciphertext')) return [{ key_id: 'key', ciphertext: bytes }];
+    if (statement.includes('AS lineage')) return [{ lineage }];
+    if (statement.includes('SELECT p.body AS plan')) {
+      plan.planning.provenance = matches ? manifest : [{ ...manifest[0]!, provenanceDigest: sha256('different provenance') }];
+      const digest = planDigest(plan);
+      approvedRow = { plan, digest, approval: { version: 1, canonicalizationVersion: 1, path: plan.path, taskId: null, owner,
+        approvalId: 'old-approval', authorization: { grantId: 'old-grant', revision: 1, revokeEpoch: 1 }, decision: 'approve',
+        planDigest: digest, effectiveConfigDigest: plan.effectiveConfigDigest, grantSnapshotDigest: plan.grantSnapshotDigest,
+        planRevision: plan.revision, scopeEpoch: plan.scopeEpoch, decidedAt: '2026-06-01T00:00:00Z', commandId: 'old-approve' } };
+      return [approvedRow];
+    }
+    return undefined;
+  } });
+  const access = { purposes: { read: 'reason', export: 'verify' }, receipt: () => {}, policy: f.policy,
+    recovery: { pool, origin: () => Promise.resolve(origin) } };
+  const collector = goalArtifactCollector(f.principals.transactions, decrypt, access);
+  const read = () => collector.use(f.context, path, [item], 'citation', signal, provenanceManifest);
+  await assert.rejects(read(), /missing_evidence/);
+  assert.equal(saved, false);
+  matches = true;
+  for (const change of [{ digest: sha256('successor') }, { approval: { decision: 'reject' } }]) {
+    duringVerify = () => { approvedRow = { ...approvedRow, ...change }; };
+    await assert.rejects(read(), /source_changed/);
+    assert.equal(saved, false);
+  }
+  duringVerify = () => {};
+  assert.deepEqual(await read(), manifest);
+  assert.equal(saved, true);
+  assert.equal(minted, false);
 });
 
 const replayTime = '2026-11-21T00:00:00Z';

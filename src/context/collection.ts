@@ -56,7 +56,8 @@ export interface EvidenceReader {
   observe(request: ReadRequest): Promise<SourceObservation>;
   read(request: ReadRequest): Promise<Uint8Array>;
 }
-type Registered = { binding: EvidenceBinding; reader: EvidenceReader };
+type Registered = { binding: EvidenceBinding; reader: EvidenceReader;
+  bindAfterCollection?: (refs: readonly ScopedEvidence[], manifest: ReturnType<typeof provenanceManifest>) => Promise<void> };
 type AuthorizedEvidence = Registered & { item: ScopedEvidence; access: Access | null; epoch: PolicyEpoch; grant: GrantRef | null };
 type ExportConsent = (context: TenantContext, path: GoalPath, item: ScopedEvidence, signal: AbortSignal) => Promise<boolean>;
 export type ResolveEvidence = (context: TenantContext, path: GoalPath, item: ScopedEvidence,
@@ -149,8 +150,17 @@ export class ContextCollector {
           if (collected.some(({ value }) => Date.parse(value.provenance.freshUntil) <= this.now())) {
             throw new EvidenceFailure('stale_evidence');
           }
+          const values = collected.map(({ value }) => value);
+          let manifest: ReturnType<typeof provenanceManifest> | undefined;
+          for (const entry of authorized) {
+            if (!entry.bindAfterCollection) continue;
+            manifest ??= provenanceManifest(values);
+            await this.#checkGrant(sql, scopeKey(entry.item.scope), entry.access);
+            await entry.bindAfterCollection(refs, manifest);
+          }
+          signal.throwIfAborted();
           consuming = true;
-          return consume(collected.map(({ value }) => value), signal, sql);
+          return consume(values, signal, sql);
         }), readoutMs, 'evidence_readout_timeout');
       } catch (error) {
         caller.throwIfAborted();
@@ -225,7 +235,7 @@ export class ContextCollector {
       throw new EvidenceFailure('evidence_denied');
     }
     if (!access && !sameScope(item.scope, path.scope)) throw new EvidenceFailure('evidence_denied');
-    return { item, binding, access: access ?? null, reader: registered.reader, epoch: decision.epoch, grant: request.grant ?? null };
+    return { ...registered, item, binding, access: access ?? null, epoch: decision.epoch, grant: request.grant ?? null };
   }
 
   async #collect(context: TenantContext, entry: AuthorizedEvidence,

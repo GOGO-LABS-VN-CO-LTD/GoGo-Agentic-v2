@@ -238,10 +238,9 @@ async function approvedArtifactProof(sql: Sql, path: GoalPath, item: ScopedEvide
 
 async function recoverGoalArtifact(recovery: GoalArtifactRecovery, reader: ArtifactEvidenceReader, decrypt: ArtifactDecryptor,
   context: TenantContext, path: GoalPath, item: ScopedEvidence, signal: AbortSignal, sql: Sql, checkpoint?: EvidenceRef) {
-  const proof = await approvedArtifactProof(sql, path, item)
-    ?? (checkpoint && await verifiedCheckpointEvidence(sql, path, checkpoint, item, decrypt));
+  const checkpointProof = checkpoint && await verifiedCheckpointEvidence(sql, path, checkpoint, item, decrypt);
+  const proof = checkpointProof?.decisionDigest ? checkpointProof : await approvedArtifactProof(sql, path, item) ?? checkpointProof;
   if (!proof) return undefined;
-  const { entry: expected, ...authority } = proof;
   const lineage = (await sql.query(`SELECT ${lineageProjection} AS lineage FROM v2.artifact_documents l
     WHERE (l.scope_id,l.brain_id,l.evidence_id,l.revision)=($1,$2,$3,$4)`, bindingKey(path, item).slice(2))).rows[0]?.lineage;
   if (!lineage) return undefined;
@@ -249,6 +248,17 @@ async function recoverGoalArtifact(recovery: GoalArtifactRecovery, reader: Artif
   const origin = Origin.safeParse(candidate).data;
   if (!origin) return undefined;
   const binding: EvidenceBinding = { path, evidence: item, origin, adapterId: 'goal-artifact', read: null, export: null };
+  if ('decisionDigest' in proof && proof.decisionDigest) {
+    const { inputs, start, decisionDigest, recheck } = proof;
+    // The ordinary collection path authorizes and reads every sibling before any legacy binding is written.
+    const bindAfterCollection = async (refs: readonly ScopedEvidence[], manifest: ReturnType<typeof provenanceManifest>) => {
+      if (canonicalDigest(refs) !== canonicalDigest(inputs)
+          || canonicalDigest(manifest.slice(start)) !== decisionDigest) throw new EvidenceFailure('source_changed');
+      await bindExistingGoalArtifact(recovery.pool, sql, path, item, origin, signal, { lineage, recheck });
+    };
+    return { binding, reader, bindAfterCollection };
+  }
+  const { entry: expected, ...authority } = proof;
   const request = { context, binding, sql, signal };
   const before = await reader.observe(request);
   const bytes = await reader.read(request);

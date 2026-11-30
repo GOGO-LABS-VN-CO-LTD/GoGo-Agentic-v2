@@ -81,7 +81,7 @@ export async function verifiedCheckpointEvidence(sql: Sql, path: GoalPath, refer
   const itemDigest = canonicalDigest(item);
   const index = inputs.findIndex(input => canonicalDigest(input) === itemDigest);
   const entry = manifest[index];
-  if (!entry || canonicalDigest(entry.ref) !== canonicalDigest(item.ref)) return undefined;
+  if (index < 0 || (entry ? canonicalDigest(entry.ref) !== canonicalDigest(item.ref) : !decisionDigest)) return undefined;
 
   const ciphertext = await readContentCiphertext(sql, path, ref.revision, 'checkpoint', invocation);
   if (!ciphertext) return undefined;
@@ -103,15 +103,15 @@ export async function verifiedCheckpointEvidence(sql: Sql, path: GoalPath, refer
     return undefined;
   }
 
-  return {
-    entry,
-    recheck: async () => {
-      // The provisioner holds the Goal head lock. Read again through the caller's RLS.
-      const current = await load();
-      if (!current || canonicalDigest(current) !== canonicalDigest(metadata)) return false;
-      const sealed = await readContentCiphertext(sql, path, ref.revision, 'checkpoint', invocation);
-      return sealed?.equals(ciphertext) === true;
-    },
+  const recheck = async () => {
+    // The provisioner holds the Goal head lock. Read again through the caller's RLS.
+    const current = await load();
+    if (!current || canonicalDigest(current) !== canonicalDigest(metadata)) return false;
+    const sealed = await readContentCiphertext(sql, path, ref.revision, 'checkpoint', invocation);
+    return sealed?.equals(ciphertext) === true;
   };
+  if (entry) return { entry, recheck };
+  if (decisionDigest && index >= primary.length) return { inputs, start: primary.length, decisionDigest, recheck };
+  return undefined;
 }
 

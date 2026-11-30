@@ -20,6 +20,8 @@ import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { OwnerReview, gogoGoal, telegramReview } from '../../src/planning/review-ingress.ts';
 import { createProductionReasoning } from '../../src/reasoning/root.ts';
 import { EMPTY_SCRATCH, GRAPH_VERSION } from '../../src/reasoning/graph.ts';
+import { migrateReasoningContent } from '../../src/reasoning/migrate.ts';
+import { ContentMetadata } from '../../src/reasoning/checkpoint.ts';
 import { Checkpoint, checkpointRef, contentBinding, ReasoningStore } from '../../src/reasoning/store.ts';
 import { GoalIngress, scopedGoalCli } from '../../src/temporal/ingress.ts';
 import { callback, evidence, gogo, organization, owner, planAuthority, productB, session } from '../contracts/fixtures.ts';
@@ -656,7 +658,7 @@ void test('readCheckpoint recovers existing evidence found only in its published
   const keyId = 'checkpoint-key';
   const future = '2999-01-01T00:00:00Z';
   const origin = { kind: 'source', locator: 'checkpoint-source', sourceRevision: 'checkpoint-rev' } as const;
-  const artifacts = await Promise.all(['input', 'supplemental'].map(async name => {
+  const artifacts = await Promise.all(['input', 'supplemental', 'sibling'].map(async name => {
     const bytes = Buffer.from(name);
     const ref = { evidenceId: name, revision: 1, digest: sha256(bytes) };
     const item = { scope: gogo, brain: 'checkpoint-brain', ref };
@@ -673,7 +675,7 @@ void test('readCheckpoint recovers existing evidence found only in its published
     const manifest = provenanceManifest([{ ref, bytes, provenance: { ...observed, ownershipRoot: organization, brain: item.brain, ref } }]);
     return { item, manifest, ciphertext, row, lineage: [{ document_id: name }] };
   }));
-  const [input, extra] = [artifacts[0]!, artifacts[1]!];
+  const [input, extra, sibling] = [artifacts[0]!, artifacts[1]!, artifacts[2]!];
   const record = Checkpoint.parse({
     version: 1, graph: GRAPH_VERSION, path, sequence: 4, invocation: 'legacy-invocation',
     args: { role: 'investigator', snapshot: { repositoryId: 'repo', commit: 'a'.repeat(40),
@@ -681,7 +683,8 @@ void test('readCheckpoint recovers existing evidence found only in its published
     outcome: { kind: 'question', scratch: EMPTY_SCRATCH, reply: { kind: 'question', citations: [input.item.ref],
       question: { questionId: 'legacy-question', wording: 'Which option should we use?', options: [] } } },
     receipt: null, manifest: input.manifest,
-    clarification: { recipient: owner, search: [extra.item], manifestDigest: canonicalDigest(extra.manifest) },
+    clarification: { recipient: owner, search: [extra.item, sibling.item],
+      manifestDigest: canonicalDigest([...extra.manifest, ...sibling.manifest]) },
   });
   const ref = checkpointRef(record);
   const inputs = artifacts.map(entry => entry.item);
@@ -690,24 +693,29 @@ void test('readCheckpoint recovers existing evidence found only in its published
   const seal = (checkpointManifest: typeof manifest) => encryption.seal(keyId, Buffer.from(canonicalize(1, record)),
     contentBinding(path, record.sequence, 'checkpoint', record.invocation, ref.digest, canonicalDigest({ inputs, manifest: checkpointManifest })));
   const sealed = await seal(manifest);
-  let bound = false;
+  const bound = new Set<string>();
   let locked = false;
   let published = true;
   let liveExtra = true;
+  let unpublishAtLock = false;
   let changePublication = false;
-  let checkpointBody = metadata;
+  let checkpointBody = ContentMetadata.parse(metadata);
   let checkpointCiphertext = sealed;
   const pool: ConnectionPool = { end: () => Promise.resolve(), connect: () => Promise.resolve({ release() {},
     query(statement, args = []) {
       if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(statement)) locked = false;
-      if (statement.includes('goal_heads') && statement.includes('FOR UPDATE')) locked = true;
+      if (statement.includes('goal_heads') && statement.includes('FOR UPDATE')) {
+        locked = true;
+        if (unpublishAtLock) published = false;
+      }
       assert.doesNotMatch(statement, /INSERT INTO v2\.artifacts/);
       if (statement.includes('INSERT INTO v2.goal_evidence_bindings')) {
         assert.ok(locked);
-        assert.equal(args[4], extra.item.ref.evidenceId);
-        bound = true;
+        assert.notEqual(args[4], input.item.ref.evidenceId);
+        bound.add(String(args[4]));
       }
-      return Promise.resolve({ rows: statement.includes('AS lineage') ? [{ lineage: extra.lineage }] : [], rowCount: 1 });
+      const artifact = artifacts.find(entry => entry.item.ref.evidenceId === args[4]);
+      return Promise.resolve({ rows: statement.includes('AS lineage') && artifact ? [{ lineage: artifact.lineage }] : [], rowCount: 1 });
     },
   }) };
   const f = await harness(cli, { grant: true, query(statement, args) {
@@ -715,7 +723,7 @@ void test('readCheckpoint recovers existing evidence found only in its published
     if (statement.includes('FROM v2.outbox')) return published && canonicalDigest(args[3]) === canonicalDigest(ref) ? [{}] : [];
     if (statement.includes('FROM v2.reasoning_turns')) return [{ body: checkpointBody }];
     if (statement.includes('FROM v2.reasoning_content')) return [{ ciphertext: checkpointCiphertext }];
-    if (statement.includes('SELECT b.origin')) return artifact === input || bound ? [{ origin }] : [];
+    if (statement.includes('SELECT b.origin')) return artifact === input || bound.has(String(args[4])) ? [{ origin }] : [];
     if (statement.includes('SELECT p.body AS plan')) return [];
     if (statement.includes('AS lineage')) return artifact && liveExtra ? [{ lineage: artifact.lineage }] : [];
     if (statement.includes('SELECT d.body')) return artifact && (artifact === input || liveExtra) ? [artifact.row] : [];
@@ -731,27 +739,56 @@ void test('readCheckpoint recovers existing evidence found only in its published
   const store = new ReasoningStore(f.principals.transactions, f.context, collector, encryption, keyId, f.commands);
   const read = () => store.readCheckpoint(path, ref, AbortSignal.timeout(5_000));
   assert.deepEqual(await read(), record);
-  assert.equal(bound, true);
+  assert.deepEqual([...bound], ['supplemental', 'sibling']);
 
-  bound = false;
+  bound.clear();
   checkpointBody = { ...metadata, digest: sha256('other checkpoint') };
   await assert.rejects(read(), /missing_evidence/);
-  assert.equal(bound, false);
-  checkpointBody = { ...metadata, manifest: [...input.manifest, { ...extra.manifest[0]!, provenanceDigest: sha256('forged') }] };
+  assert.equal(bound.size, 0);
+  checkpointBody = { ...metadata, manifest: [...input.manifest, { ...extra.manifest[0]!, provenanceDigest: sha256('forged') }, ...sibling.manifest] };
   await assert.rejects(read(), /policy_unavailable/);
-  assert.equal(bound, false);
+  assert.equal(bound.size, 0);
   checkpointCiphertext = await seal(checkpointBody.manifest);
   await assert.rejects(read(), /missing_evidence/);
-  assert.equal(bound, false);
+  assert.equal(bound.size, 0);
   checkpointCiphertext = sealed;
   checkpointBody = metadata;
   liveExtra = false;
   await assert.rejects(read(), /missing_evidence/);
-  assert.equal(bound, false);
+  assert.equal(bound.size, 0);
   liveExtra = true;
   changePublication = true;
   await assert.rejects(read(), /source_changed|missing_evidence/);
-  assert.equal(bound, false);
+  assert.equal(bound.size, 0);
+  changePublication = false;
+  published = true;
+
+  // Feed the archived checkpoint through the 0011 resealer and read its actual outputs.
+  let fetched = false;
+  await migrateReasoningContent({ query(statement, args = []) {
+    const rows = statement.startsWith('FETCH') && !fetched ? [{ archived: record, path, scope_id: scopeKey(gogo),
+      goal_id: path.goalId, sequence: record.sequence, stage: 'checkpoint' }] : [];
+    if (rows.length) fetched = true;
+    if (statement.startsWith('UPDATE v2.reasoning_turns SET invocation_id=$5,body=$6')) checkpointBody = ContentMetadata.parse(args[5]);
+    if (statement.startsWith('INSERT INTO v2.reasoning_content')) {
+      assert.ok(Buffer.isBuffer(args[5]));
+      checkpointCiphertext = args[5];
+    }
+    return Promise.resolve({ rows, rowCount: rows.length });
+  } }, { encryption, keyId: () => keyId });
+  assert.deepEqual(checkpointBody.manifest, input.manifest);
+  assert.equal(checkpointBody.decisionDigest, record.clarification!.manifestDigest);
+  assert.deepEqual(await read(), record);
+  assert.deepEqual([...bound], ['supplemental', 'sibling']);
+
+  bound.clear();
+  sibling.row.acl_revision = '2';
+  await assert.rejects(read(), /source_changed/);
+  assert.equal(bound.size, 0);
+  sibling.row.acl_revision = '1';
+  unpublishAtLock = true;
+  await assert.rejects(read(), /source_changed|missing_evidence/);
+  assert.equal(bound.size, 0);
 });
 
 const replayTime = '2026-11-21T00:00:00Z';

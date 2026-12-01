@@ -74,6 +74,7 @@ import { traceReadbackCases } from './trace-readback.ts';
 import { handoffTraceCase } from './handoff-trace.ts';
 import { brainSnapshotCases } from './brain-snapshots.ts';
 import { usageReportCases } from './usage-report.ts';
+import { routeUsageCases } from './route-usage.ts';
 import { financeScopeCases } from './finance-scope.ts';
 import { s6a1BrainCases } from './s6a1-brain.ts';
 import { brainProviderRegistryCases } from './brain-provider-registry.ts';
@@ -440,6 +441,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
   await t.test('Scoped invocation ledger usage report', subtest =>
     usageReportCases(subtest, admin, fixtureBroker(app, journal, true), journal));
+  await t.test('Pinned OpenRouter route usage replay', subtest => routeUsageCases(subtest, admin, app, journal));
   await t.test('Scoped finance reports and exports', subtest =>
     financeScopeCases(subtest, admin, fixtureBroker(app, journal, true), journal));
 

@@ -63,7 +63,7 @@ async function findAdmittedTree(repository: string, repositoryId: number, token:
       decision.pullRequest !== pr.number || decision.candidateSha !== candidate || !decision.request || !decision.executor ||
       !evaluation || evaluation.target !== target || evaluation.candidateSha !== candidate ||
       evaluation.baseSha !== before || evaluation.policyDigest !== evaluation.targetDigest ||
-      (evaluation.scope !== 'none' && decision.proofJobIds.length === 0)) return false;
+      evaluation.scope !== 'full' || decision.proofJobIds.length === 0) return false;
 
   const policy = loadApprovalPolicy();
   if (policy.appId !== appId) return false;

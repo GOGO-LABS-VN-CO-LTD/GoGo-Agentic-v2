@@ -260,6 +260,14 @@ function fixture(directory: string) {
   });
   const ledgerRoute = `${checkRoute}:${ledgerName}`;
   const withDecision = (value: typeof decision) => ({ ...check, output: { ...check.output, summary: JSON.stringify(value) } });
+  const admitted = (scope: 'none' | 'v2' | 'full', baseSha = before) => {
+    const scoped = { ...receipt, binding: { ...receipt.binding, scope, baseSha },
+      verifiedJobs: receipt.verifiedJobs.slice(0, scope === 'none' ? 0 : scope === 'v2' ? 1 : undefined) };
+    const scopedDecision = { ...decide(scoped, [], policy, subject, now), generation: 2 };
+    assert.equal(scopedDecision.admit, true);
+    const canonical = withDecision(scopedDecision);
+    return { [checkRoute]: checks([canonical]), [checkByIdRoute]: { body: canonical } };
+  };
   const approvedCheck = withDecision(approved);
   const liveLedger = ledgerCheck(502, `approve:${approval.approvalId}`, approval);
   const revocation = ledgerCheck(503, `revoke:${approval.approvalId}`, {
@@ -312,7 +320,7 @@ function fixture(directory: string) {
     return { result: 'success', outputs, log: result.stdout + result.stderr };
   };
   return { run, before, pushed, candidate, changed, tree, pr, check, decision, checkRoute, checkByIdRoute, checks,
-    approvedCheck, ledgerRoute, liveLedger, revocation, pastDeadline, oldLedger };
+    approvedCheck, ledgerRoute, liveLedger, revocation, pastDeadline, oldLedger, admitted };
 }
 
 void test('push develop with an admitted identical tree does not allocate the legacy matrix', t => {
@@ -330,6 +338,26 @@ void test('push develop with an admitted identical tree does not allocate the le
     [f.checkRoute]: f.checks([f.approvedCheck]), [f.checkByIdRoute]: { body: f.approvedCheck },
     [f.ledgerRoute]: f.checks([f.liveLedger]),
   })), 'skipped', 'policy approval still valid');
+});
+
+void test('push develop runs legacy suites for an admitted tree with scope none or v2', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'ci-partial-admission-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const f = fixture(directory);
+  for (const scope of ['none', 'v2'] as const) {
+    const lookup = f.run(f.admitted(scope));
+    assert.equal(lookup.outputs.skip, 'false', scope);
+    assertSuite(runJobs(push('develop'), lookup), 'success', scope);
+  }
+});
+
+void test('push develop runs legacy suites when a stacked PR was admitted against another base', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'ci-stacked-admission-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const f = fixture(directory);
+  const lookup = f.run(f.admitted('full', f.changed));
+  assert.equal(lookup.outputs.skip, 'false');
+  assertSuite(runJobs(push('develop'), lookup), 'success', 'admission base differs from the replaced tip');
 });
 
 void test('push develop runs legacy suites when the canonical check ID now reports failure', t => {

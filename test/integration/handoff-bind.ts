@@ -30,7 +30,7 @@ const recipientB = { actorId: 'handoff-actor-b', principalId: 'handoff-recipient
 const recipients = [recipientA, recipientB] as const;
 
 export async function handoffRecipients(admin: ConnectionPool, owner: TenantContext, path: GoalPath,
-  plan: PlanVersion, resolve: (id: string) => Promise<TenantContext>) {
+  plan: PlanVersion, resolve: (id: string) => Promise<TenantContext>, grantRecipient = true) {
   const { scope } = path;
   const task = plan.tasks[0] ?? assert.fail('handoff task unavailable');
   const taskResource = { kind: 'task' as const, scope, resourceId: task.path.taskId };
@@ -52,7 +52,9 @@ export async function handoffRecipients(admin: ConnectionPool, owner: TenantCont
       await sql.query(`INSERT INTO v2.identity_bindings (channel,external_digest,actor_id,scope_id,principal_id,epoch,active)
         VALUES ('api',$1,$2,$3,$4,$5,true)`, [sha256(principalId), actorId, scopeKey(scope), principalId, owner.scopeEpoch]);
     }
-    for (const entry of [authorize, receiveA, receiveB, ...answerGrants]) await storeGrant(sql, entry, owner);
+    for (const entry of [authorize, receiveA, ...(grantRecipient ? [receiveB] : []), ...answerGrants]) {
+      await storeGrant(sql, entry, owner);
+    }
   });
   const a = await resolve(recipientA.principalId);
   const b = await resolve(recipientB.principalId);

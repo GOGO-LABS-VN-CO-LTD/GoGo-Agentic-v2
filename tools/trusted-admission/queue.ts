@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
-import { hash, sha, target } from './contract.ts';
+import { digest, hash, sha, target } from './contract.ts';
 import type { ChecksApi } from './app.ts';
 import { authenticCheck, decisionSchema, ledgerSchemaVersion, newerRequest } from './ledger.ts';
 import type { ApprovalPolicy, Attempt, CheckRun, Decision, Subject } from './ledger.ts';
@@ -16,11 +16,18 @@ const instant = z.iso.datetime({ offset: false, precision: 3 });
 const attempt = z.strictObject({ runId: id, attempt: id });
 const subjectFields = { repositoryId: id, target, candidateSha: sha };
 
-export const intentSchema = z.strictObject({
+const writerIntentSchema = z.strictObject({
   schemaVersion: z.literal(ledgerSchemaVersion), type: z.literal('intent'), opId, ...subjectFields,
   operation: z.enum(['pending', 'publish', 'approve', 'revoke', 'reconcile', 'sweep']),
   request: attempt.nullable(), leaseUntil: instant,
 });
+const fixtureProofSchema = z.strictObject({
+  originalId: id, originalDigest: digest, decision: decisionSchema,
+});
+const fixtureIntentSchema = writerIntentSchema.extend({
+  operation: z.literal('duplicate-fixture'), request: z.null(), fixture: fixtureProofSchema,
+});
+export const intentSchema = z.discriminatedUnion('operation', [writerIntentSchema, fixtureIntentSchema]);
 export const doneSchema = z.strictObject({
   schemaVersion: z.literal(ledgerSchemaVersion), type: z.literal('done'), opId, ...subjectFields,
   outcome: z.enum(['written', 'failed']), reconciled: z.array(opId).max(100), decision: decisionSchema.nullable(),
@@ -32,7 +39,8 @@ const snapshotSchema = z.strictObject({
 const opSchema = z.discriminatedUnion('type', [intentSchema, doneSchema, snapshotSchema]);
 export type Intent = z.infer<typeof intentSchema>;
 export type Done = z.infer<typeof doneSchema>;
-export type Operation = Intent['operation'];
+export type Operation = z.infer<typeof writerIntentSchema>['operation'];
+type FixtureProof = z.infer<typeof fixtureProofSchema>;
 
 export const opsName = (name: z.infer<typeof target>) => `trusted-admission-ops/${name}`;
 // Shadow recovery eligibility. The hosted job can wait through a full predecessor lease.
@@ -71,7 +79,9 @@ export async function readOps(ctx: Pick<QueueCtx, 'checks' | 'policy' | 'subject
     const op = opSchema.parse(JSON.parse(run.output.summary ?? ''));
     const external = `${op.type}:${op.opId}`;
     if (!sameSubject(op, ctx.subject) || run.external_id !== external ||
-        (op.type !== 'intent' && op.decision && !sameSubject(op.decision, ctx.subject)) || seen.has(external)) {
+        (op.type !== 'intent' && op.decision && !sameSubject(op.decision, ctx.subject)) ||
+        (op.type === 'intent' && op.operation === 'duplicate-fixture' &&
+          (op.fixture.decision.admit || !sameSubject(op.fixture.decision, ctx.subject))) || seen.has(external)) {
       throw new Error('Ops entry is mis-bound or duplicated');
     }
     seen.add(external);
@@ -124,6 +134,67 @@ export async function recordDecision(ctx: QueueCtx, run: CheckRun, decision: Dec
 export type Held = { opId: string; leaseUntil: number; history: History; confirmationFailure?: string;
   acknowledged?: { run: CheckRun; decision: Decision } };
 
+function finishedOperations(ops: Op[]): Set<string> {
+  const finished = new Set<string>();
+  for (const { op } of ops) {
+    if (op.type === 'done' && (op.outcome === 'written' || op.decision?.admit === false)) {
+      finished.add(op.opId);
+      for (const reconciled of op.reconciled) finished.add(reconciled);
+    }
+  }
+  return finished;
+}
+
+/** The protected job already holds the writer slot. Fixture recovery can only confirm B. */
+export async function journalDuplicateFixture(
+  ctx: QueueCtx, pullRequest: number, prepare: () => Promise<FixtureProof>,
+  confirm: (proof: FixtureProof, requirePostLease?: () => void) => Promise<void>,
+): Promise<'created' | 'recovered' | 'already-written'> {
+  const { repositoryId, target, candidateSha } = ctx.subject;
+  const opId = hash(JSON.stringify(['duplicate-fixture', repositoryId, target, candidateSha])).slice(0, 32);
+  const base = { schemaVersion: ledgerSchemaVersion, opId, ...ctx.subject } as const;
+  const readJournal = () => readOps(ctx).catch(() => { throw new Error('BLOCKED: duplicate fixture journal unreadable'); });
+  const ops = await readJournal();
+  const prior = ops.map(({ op }) => op).find(op => op.type === 'intent' && op.operation === 'duplicate-fixture');
+  const done = ops.find(({ op }) => op.type === 'done' && op.opId === opId)?.op;
+  if (prior && (prior.opId !== opId || prior.fixture.decision.pullRequest !== pullRequest)) {
+    throw new Error('BLOCKED: duplicate fixture intent is mis-bound');
+  }
+  if (done) {
+    if (!prior || done.type !== 'done' || done.outcome !== 'written' || done.decision !== null || done.reconciled.length) {
+      throw new Error('BLOCKED: duplicate fixture completion is mis-bound');
+    }
+    return 'already-written';
+  }
+
+  if (prior) {
+    await confirm(prior.fixture).catch(() => { throw new Error('BLOCKED: duplicate fixture POST outcome unknown'); });
+  } else {
+    const finished = finishedOperations(ops);
+    if (ops.some(({ op }) => op.type === 'intent' && !finished.has(op.opId))) {
+      throw new Error('BLOCKED: unresolved publisher intent');
+    }
+    const fixture = await prepare();
+    const now = ctx.now().getTime();
+    const leaseUntil = Math.min(now + leaseMs, ctx.jobDeadline - confirmationReserveMs);
+    const held = { opId, leaseUntil, history: history(ops) };
+    const requirePostLease = () => requireLease(held, ctx.now());
+    requirePostLease();
+    const intent = await appendOp(ctx, { ...base, type: 'intent', operation: 'duplicate-fixture', request: null,
+      fixture, leaseUntil: new Date(leaseUntil).toISOString() }).catch(() => {
+      throw new Error('BLOCKED: duplicate fixture intent could not be confirmed');
+    });
+    if (!(await readJournal()).some(({ run, op }) => run.id === intent.id && op.type === 'intent' && op.opId === opId)) {
+      throw new Error('BLOCKED: duplicate fixture intent is not visible');
+    }
+    await confirm(fixture, requirePostLease);
+  }
+  await appendOp(ctx, { ...base, type: 'done', outcome: 'written', reconciled: [], decision: null }).catch(() => {
+    throw new Error('BLOCKED: duplicate fixture completion could not be confirmed');
+  });
+  return prior ? 'recovered' : 'created';
+}
+
 /**
  * Run `body` as the single writer for the subject. `lowerAll` is the fail-closed action used to
  * reconcile unknown outcomes and to clean up after a failure; it must not need the lock.
@@ -143,15 +214,11 @@ export async function withSubjectLock(
   let unknown: string[];
   for (;;) {
     ops = await readOps(ctx);
-    const finished = new Set<string>();
-    for (const { op } of ops) {
-      if (op.type === 'done' && (op.outcome === 'written' || op.decision?.admit === false)) {
-        finished.add(op.opId);
-        for (const reconciled of op.reconciled) finished.add(reconciled);
-      }
-    }
+    const finished = finishedOperations(ops);
+    // A fixture can only add a failure. Its unresolved intent never triggers canonical lowering.
     const ahead = ops.filter((entry): entry is { run: CheckRun; op: Intent } =>
-      entry.op.type === 'intent' && entry.run.id < own.id && !finished.has(entry.op.opId));
+      entry.op.type === 'intent' && entry.op.operation !== 'duplicate-fixture' &&
+      entry.run.id < own.id && !finished.has(entry.op.opId));
     const now = ctx.now().getTime();
     const visible = ops.some(({ run, op }) => run.id === own.id && op.type === 'intent' && op.opId === ownId);
     // A delayed delivery has no authority over a newer request, including queue-error cleanup.

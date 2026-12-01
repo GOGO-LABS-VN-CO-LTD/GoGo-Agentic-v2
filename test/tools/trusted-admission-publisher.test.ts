@@ -22,7 +22,7 @@ import {
 import type { Ctx, Dispatch } from '../../tools/trusted-admission/publisher.ts';
 import * as publisher from '../../tools/trusted-admission/publisher.ts';
 import { markPending, onExecutorCompletion, reconcile, withLock } from '../../tools/trusted-admission/publisher.ts';
-import { history, intentSchema, jobTimeoutMinutes, leaseMs, opsName, readOps, requireLease } from '../../tools/trusted-admission/queue.ts';
+import { doneSchema, history, intentSchema, jobTimeoutMinutes, leaseMs, opsName, readOps, requireLease } from '../../tools/trusted-admission/queue.ts';
 
 // Offline unit tests. Every assumption about GitHub behaviour here (PATCH of a completed check,
 // app.id on read-back, filter=all listing, token scoping, dispatch actor fields) is a fake and
@@ -948,8 +948,9 @@ void test('TA-NEW-01 controllerSubject denies foreign, moved or unbound controll
 type FixtureResponse = { status: number; body?: unknown };
 type SweepCase = { eventName: string; event: unknown; seed: unknown[]; master: string; open: Record<string, unknown[]>;
   jobs?: FixtureResponse[]; jobReadyAfterMs?: number };
-function publisherRun(t: import('node:test').TestContext, pulls: FixtureResponse[],
-  run: Record<string, unknown> = {}, sweepCase?: SweepCase) {
+type DispatchCase = { runId: number; actorId: number; loseAck?: boolean; hideFailure?: boolean };
+function publisherRun(t: import('node:test').TestContext, pulls: readonly FixtureResponse[],
+  run: Record<string, unknown> = {}, sweepCase?: SweepCase, dispatch?: DispatchCase) {
   const dir = mkdtempSync(join(tmpdir(), 'admission-publisher-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const repo = join(dir, 'repo');
@@ -967,6 +968,7 @@ function publisherRun(t: import('node:test').TestContext, pulls: FixtureResponse
   const repository = 'example/repository';
   const repositoryId = realController.repository.id;
   const key = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  const runId = dispatch?.runId ?? 900;
   const calls = join(dir, 'calls.log');
   const preload = join(dir, 'fake-api.mjs');
   writeFileSync(preload, String.raw`
@@ -977,7 +979,7 @@ const api = 'https://api.github.com', repoPath = '/repos/${repository}', repoApi
 const pulls = ${JSON.stringify(pulls)}; let pullReads = 0;
 const jobs = ${JSON.stringify(sweepCase?.jobs ?? null)}; let jobReads = 0;
 const jobReadyAfterMs = ${JSON.stringify(sweepCase?.jobReadyAfterMs ?? null)};
-const runs = ${JSON.stringify(sweepCase?.seed ?? [])}; let next = 5000;
+const runs = ${JSON.stringify(sweepCase?.seed ?? [])}; let next = Math.max(4999, ...runs.map(r => r.id)) + 1;
 process.on('exit', () => writeFileSync(${JSON.stringify(join(dir, 'runs.json'))}, JSON.stringify(runs)));
 const json = (body, status = 200) => Response.json(body ?? { message: 'fake' }, { status });
 const stored = run => structuredClone(run);
@@ -992,12 +994,12 @@ globalThis.fetch = async (input, init = {}) => {
   const url = new URL(String(input)); const method = init.method ?? 'GET'; const path = url.origin + url.pathname;
   log(method + ' ' + path);
   const body = init.body ? JSON.parse(init.body) : undefined;
-  if (method === 'GET' && path === repoApi + '/actions/runs/900/attempts/1/jobs') {
+  if (method === 'GET' && path === repoApi + '/actions/runs/${runId}/attempts/1/jobs') {
     if (jobs && (jobReadyAfterMs === null || now - startedAt < jobReadyAfterMs)) {
       const r = jobs[Math.min(jobReads++, jobs.length - 1)]; return json(r.body, r.status);
     }
     return json({ total_count: 1, jobs: [{
-      run_id: 900, run_attempt: 1, name: 'publish', status: 'in_progress', started_at: new Date(startedAt).toISOString() }] });
+      run_id: ${runId}, run_attempt: 1, name: 'publish', status: 'in_progress', started_at: new Date(startedAt).toISOString() }] });
   }
   if (method === 'GET' && path === repoApi + '/installation') return json({ id: 77, app_id: appId });
   if (method === 'POST' && path === api + '/app/installations/77/access_tokens') return json({ token: 'ghs_fixture',
@@ -1009,7 +1011,8 @@ globalThis.fetch = async (input, init = {}) => {
   if (method === 'GET' && path === repoApi + '/pulls/103') { const r = pulls[Math.min(pullReads++, pulls.length - 1)]; return json(r.body, r.status); }
   const listed = /^\/commits\/([0-9a-f]{40})\/check-runs$/.exec(url.pathname.slice(repoPath.length));
   if (method === 'GET' && listed) {
-    const all = runs.filter(r => r.head_sha === listed[1] && r.name === url.searchParams.get('check_name'));
+    const all = runs.filter(r => r.head_sha === listed[1] && r.name === url.searchParams.get('check_name') &&
+      !(${dispatch?.hideFailure ?? false} && r.name === 'trusted-admission/develop' && r.conclusion === 'failure'));
     const page = Number(url.searchParams.get('page')); const size = Number(url.searchParams.get('per_page'));
     return json({ total_count: all.length, check_runs: all.slice((page - 1) * size, page * size).map(stored) });
   }
@@ -1017,7 +1020,9 @@ globalThis.fetch = async (input, init = {}) => {
     const id = next++;
     const r = { id, name: body.name, head_sha: body.head_sha, external_id: body.external_id, status: body.status,
       conclusion: body.conclusion ?? null, url: repoApi + '/check-runs/' + id, app: { id: appId }, output: body.output };
-    runs.push(r); log('WROTE ' + r.name + ' ' + r.conclusion + ' ' + r.output.title); return json(stored(r), 201);
+    runs.push(r); log('WROTE ' + r.name + ' ' + r.conclusion + ' ' + r.output.title);
+    if (${dispatch?.loseAck ?? false} && r.name === 'trusted-admission/develop') throw new Error('ghs_fixture');
+    return json(stored(r), 201);
   }
   const one = /^\/check-runs\/([0-9]+)$/.exec(url.pathname.slice(repoPath.length));
   const found = one && runs.find(r => r.id === Number(one[1]));
@@ -1037,14 +1042,22 @@ globalThis.fetch = async (input, init = {}) => {
       ...env, GH_TOKEN: 'offline-fixture', GITHUB_REPOSITORY: repository, GITHUB_REPOSITORY_ID: String(repositoryId),
       GITHUB_API_URL: 'https://api.github.com', GITHUB_WORKFLOW_SHA: revision, GITHUB_REF: 'refs/heads/develop',
       GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/trusted-admission-publish.yml@refs/heads/develop`,
-      GITHUB_EVENT_NAME: sweepCase?.eventName ?? 'workflow_run', GITHUB_EVENT_PATH: eventFile, GITHUB_RUN_ID: '900', GITHUB_RUN_ATTEMPT: '1',
+      GITHUB_EVENT_NAME: sweepCase?.eventName ?? 'workflow_run', GITHUB_EVENT_PATH: eventFile, GITHUB_RUN_ID: String(runId), GITHUB_RUN_ATTEMPT: '1',
+      GITHUB_ACTOR_ID: String(dispatch?.actorId ?? 0), GITHUB_ACTOR: 'fixture-owner', GITHUB_TRIGGERING_ACTOR: 'fixture-owner',
       ADMISSION_APP_PRIVATE_KEY: key, ADMISSION_APP_ID: String(appId),
     },
   });
   const log = existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n') : [];
   const finalRuns = join(dir, 'runs.json');
+  const serializedRuns = existsSync(finalRuns) ? readFileSync(finalRuns, 'utf8') : '[]';
+  if (dispatch) {
+    const exposed = [result.stdout, result.stderr, serializedRuns].join('\n');
+    for (const secret of ['ghs_fixture', 'offline-fixture', ...key.trim().split('\n')]) {
+      assert.ok(!exposed.includes(secret), 'publisher exposed a fixture credential');
+    }
+  }
   return {
-    result, log, runs: (existsSync(finalRuns) ? JSON.parse(readFileSync(finalRuns, 'utf8')) : []) as CheckRun[],
+    result, log, runs: JSON.parse(serializedRuns) as CheckRun[],
     pauses: log.filter(line => line.startsWith('PAUSE ')).length,
     pullReads: log.filter(line => line === `GET https://api.github.com/repos/${repository}/pulls/103`).length,
     checkWrites: log.filter(line => /^(POST|PATCH) https:\/\/api\.github\.com\/repos\/[^/]+\/[^/]+\/check-runs/.test(line)).length,
@@ -1053,6 +1066,115 @@ globalThis.fetch = async (input, init = {}) => {
 }
 const pullBody = (patch: Record<string, unknown> = {}) => ({ number: 103, state: 'open',
   base: { ref: 'develop', repo: { id: realController.repository.id } }, head: { sha: realController.head_sha }, ...patch });
+
+const fixtureHead = realController.head_sha;
+const fixtureSubject = { ...subject, repositoryId: realController.repository.id, candidateSha: fixtureHead };
+const fixtureA: CheckRun = {
+  id: 4900, name: canonicalName('develop'), head_sha: fixtureHead, external_id: 'canonical',
+  status: 'completed', conclusion: 'success', url: `${repoApi}/check-runs/4900`, app: { id: appId },
+  output: { title: 'Admitted', summary: JSON.stringify({ ...decide({ ...receipt(false), binding: {
+    ...receipt(false).binding, ...fixtureSubject, pullRequest: 103,
+  } }, [], policy, fixtureSubject, t0), generation: 1 }) },
+};
+const fixturePull = (patch: Record<string, unknown> = {}) => ({ status: 200, body: pullBody({
+  title: 'DO NOT MERGE - duplicate check fixture', labels: [{ name: 'trusted-admission-fixture' }],
+  head: { sha: fixtureHead, repo: { id: realController.repository.id } }, ...patch,
+}) });
+function fixtureDispatch(t: import('node:test').TestContext, options: {
+  dispatch?: Partial<DispatchCase>; seed?: CheckRun[]; pulls?: readonly FixtureResponse[]; target?: string; operation?: string;
+} = {}) {
+  const dispatch = { runId: 900, actorId: 23242146, ...options.dispatch };
+  return publisherRun(t, options.pulls ?? [fixturePull()], {}, {
+    eventName: 'workflow_dispatch', seed: options.seed ?? [fixtureA], master: 'b'.repeat(40), open: {},
+    event: { sender: { id: dispatch.actorId }, inputs: { operation: options.operation ?? 'duplicate-fixture',
+      target: options.target ?? 'develop', pull_request: '103', candidate_sha: fixtureHead } },
+  }, dispatch);
+}
+
+void test('#237 duplicate-fixture creates one newer failure and preserves A', t => {
+  const write = fixtureDispatch(t);
+  assert.equal(write.result.status, 0, write.result.stderr);
+  const [a, b] = write.runs.filter(run => run.name === canonicalName('develop'));
+  assert.deepEqual(a, fixtureA);
+  assert.ok(b && b.id > fixtureA.id);
+  assert.deepEqual([b.head_sha, b.external_id, b.status, b.conclusion, b.app?.id],
+    [fixtureHead, 'canonical', 'completed', 'failure', appId]);
+  assert.deepEqual([decisionOf(b).admit, decisionOf(b).pullRequest], [false, 103]);
+  assert.deepEqual(write.canonicalWrites, [`WROTE ${canonicalName('develop')} failure Denied`]);
+  const readFailure = write.log.indexOf(`GET ${repoApi}/check-runs/${b.id}`);
+  assert.ok(readFailure > write.log.indexOf(write.canonicalWrites[0]!));
+  assert.ok(write.log.lastIndexOf(`GET ${repoApi}/check-runs/${fixtureA.id}`) > readFailure);
+  const ops = write.runs.filter(run => run.name === opsName('develop'));
+  assert.deepEqual(ops.map(run => [run.app?.id, run.conclusion, run.output.title]),
+    [[appId, 'neutral', 'intent'], [appId, 'neutral', 'done']]);
+  const intent = intentSchema.parse(JSON.parse(ops[0]!.output.summary!));
+  const done = doneSchema.parse(JSON.parse(ops[1]!.output.summary!));
+  assert.deepEqual([intent.operation, done.opId, done.outcome], ['duplicate-fixture', intent.opId, 'written']);
+  assert.deepEqual(ops.map(run => run.external_id), [`intent:${intent.opId}`, `done:${intent.opId}`]);
+  assert.ok(ops.every(run => run.head_sha === fixtureHead && run.url === `${repoApi}/check-runs/${run.id}`));
+  assert.ok(!write.log.some(line => line.startsWith('PATCH ')));
+
+  const again = fixtureDispatch(t, { seed: write.runs, dispatch: { runId: 901 } });
+  assert.equal(again.result.status, 0, again.result.stderr);
+  assert.equal(again.checkWrites, 0);
+  assert.deepEqual(again.runs, write.runs);
+
+  const reconciled = fixtureDispatch(t, { operation: 'reconcile', seed: again.runs, dispatch: { runId: 902 } });
+  assert.equal(reconciled.result.status, 0, reconciled.result.stderr);
+  const retired = reconciled.runs.find(run => run.id === fixtureA.id);
+  assert.deepEqual([retired?.name, retired?.external_id, retired?.conclusion],
+    ['trusted-admission-retired/develop', 'retired', 'failure']);
+  assert.deepEqual(reconciled.runs.filter(run => run.name === canonicalName('develop')).map(run => run.id), [b.id]);
+
+  const after = fixtureDispatch(t, { seed: reconciled.runs, dispatch: { runId: 903 } });
+  assert.equal(after.result.status, 0, after.result.stderr);
+  assert.equal(after.checkWrites, 0);
+  assert.deepEqual(after.runs, reconciled.runs);
+});
+
+void test('#237 duplicate-fixture denies out-of-scope dispatches before writing', t => {
+  for (const [options, reason] of [
+    [{ pulls: [fixturePull({ labels: [{ name: 'trusted-admission-fixture-extra' }] })] }, /requires the trusted-admission-fixture label/],
+    [{ pulls: [fixturePull({ title: 'do not merge' })] }, /title must contain DO NOT MERGE/],
+    [{ target: 'master' }, /targets develop only/],
+    [{ pulls: [fixturePull({ head: { sha: candidate, repo: { id: realController.repository.id } } })] }, /PR head changed/],
+    [{ dispatch: { actorId: owner } }, /Only an Owner/],
+  ] as const) {
+    const denied = fixtureDispatch(t, options);
+    assert.equal(denied.result.status, 1, denied.result.stderr);
+    assert.match(denied.result.stderr, reason);
+    assert.equal(denied.checkWrites, 0);
+    assert.deepEqual(denied.runs, [fixtureA]);
+  }
+  const moved = fixtureDispatch(t, { pulls: [fixturePull(), fixturePull({ labels: [] })] });
+  assert.equal(moved.result.status, 1, moved.result.stderr);
+  assert.match(moved.result.stderr, /requires the trusted-admission-fixture label/);
+  assert.equal(moved.pullReads, 2);
+  assert.equal(moved.checkWrites, 1);
+  assert.deepEqual(moved.runs.map(run => run.output.title), ['Admitted', 'intent']);
+  assert.deepEqual(moved.runs[0], fixtureA);
+});
+
+void test('#237 duplicate-fixture lost POST acknowledgement never resends B', t => {
+  const lost = fixtureDispatch(t, { dispatch: { loseAck: true } });
+  assert.equal(lost.result.status, 1, lost.result.stderr);
+  assert.match(lost.result.stderr, /BLOCKED.*outcome unknown/);
+  assert.equal(lost.canonicalWrites.length, 1);
+  assert.deepEqual(lost.runs.find(run => run.id === fixtureA.id), fixtureA);
+
+  const hidden = fixtureDispatch(t, { seed: lost.runs, dispatch: { runId: 901, hideFailure: true } });
+  assert.equal(hidden.result.status, 1, hidden.result.stderr);
+  assert.match(hidden.result.stderr, /BLOCKED/);
+  assert.equal(hidden.checkWrites, 0);
+  assert.deepEqual(hidden.runs, lost.runs);
+
+  const recovered = fixtureDispatch(t, { seed: hidden.runs, dispatch: { runId: 902 } });
+  assert.equal(recovered.result.status, 0, recovered.result.stderr);
+  assert.equal(recovered.canonicalWrites.length, 0);
+  assert.equal(recovered.checkWrites, 1);
+  assert.deepEqual(recovered.runs.slice(0, -1), lost.runs);
+  assert.equal(recovered.runs.at(-1)?.output.title, 'done');
+});
 
 const ownJob = (patch: Record<string, unknown> = {}, totalCount = 1): FixtureResponse => ({ status: 200, body: {
   total_count: totalCount, jobs: [{ run_id: 900, run_attempt: 1, name: 'publish', status: 'queued', started_at: null, ...patch }],

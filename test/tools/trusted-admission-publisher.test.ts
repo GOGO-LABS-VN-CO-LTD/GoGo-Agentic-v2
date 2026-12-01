@@ -943,11 +943,11 @@ void test('TA-NEW-01 controllerSubject denies foreign, moved or unbound controll
 // PRA-F-01: the publisher job runs the real CLI (publish.ts -> main) with the App key, against a fake
 // GitHub API that keeps check runs in memory. A permanent deny must end the job at once instead of
 // holding the single develop writer until the job deadline; a transient read error is still retried.
-// The fake setTimeout logs every retry pause (>= 1 s), fires it at once, and aborts with exit 97 after
-// five, so a retried permanent deny fails fast instead of looping until the deadline.
+// The fake setTimeout logs every retry pause (>= 1 s), advances the clock, and limits the number of
+// pauses so an unintended retry loop fails fast.
 type FixtureResponse = { status: number; body?: unknown };
 type SweepCase = { eventName: string; event: unknown; seed: unknown[]; master: string; open: Record<string, unknown[]>;
-  jobs?: FixtureResponse[] };
+  jobs?: FixtureResponse[]; jobReadyAfterMs?: number };
 function publisherRun(t: import('node:test').TestContext, pulls: FixtureResponse[],
   run: Record<string, unknown> = {}, sweepCase?: SweepCase) {
   const dir = mkdtempSync(join(tmpdir(), 'admission-publisher-'));
@@ -976,15 +976,16 @@ const log = line => appendFileSync(${JSON.stringify(calls)}, line + '\n');
 const api = 'https://api.github.com', repoPath = '/repos/${repository}', repoApi = api + repoPath, repositoryId = ${repositoryId}, appId = ${appId};
 const pulls = ${JSON.stringify(pulls)}; let pullReads = 0;
 const jobs = ${JSON.stringify(sweepCase?.jobs ?? null)}; let jobReads = 0;
+const jobReadyAfterMs = ${JSON.stringify(sweepCase?.jobReadyAfterMs ?? null)};
 const runs = ${JSON.stringify(sweepCase?.seed ?? [])}; let next = 5000;
 process.on('exit', () => writeFileSync(${JSON.stringify(join(dir, 'runs.json'))}, JSON.stringify(runs)));
 const json = (body, status = 200) => Response.json(body ?? { message: 'fake' }, { status });
 const stored = run => structuredClone(run);
 const realSetTimeout = globalThis.setTimeout; let pauses = 0;
-let now = Date.now();
+const startedAt = Date.now(); let now = startedAt;
 if (jobs) Date.now = () => now;
 globalThis.setTimeout = (fn, ms, ...args) => {
-  if (ms >= 1000) { log('PAUSE ' + ms); if (++pauses > 5) { log('ABORT retried past five pauses'); process.exit(97); } now += ms; ms = 0; }
+  if (ms >= 1000) { log('PAUSE ' + ms); if (++pauses > (jobs ? 15 : 5)) { log('ABORT too many pauses'); process.exit(97); } now += ms; ms = 0; }
   return realSetTimeout(fn, ms, ...args);
 };
 globalThis.fetch = async (input, init = {}) => {
@@ -992,9 +993,11 @@ globalThis.fetch = async (input, init = {}) => {
   log(method + ' ' + path);
   const body = init.body ? JSON.parse(init.body) : undefined;
   if (method === 'GET' && path === repoApi + '/actions/runs/900/attempts/1/jobs') {
-    if (jobs) { const r = jobs[Math.min(jobReads++, jobs.length - 1)]; return json(r.body, r.status); }
+    if (jobs && (jobReadyAfterMs === null || now - startedAt < jobReadyAfterMs)) {
+      const r = jobs[Math.min(jobReads++, jobs.length - 1)]; return json(r.body, r.status);
+    }
     return json({ total_count: 1, jobs: [{
-      run_id: 900, run_attempt: 1, name: 'publish', status: 'in_progress', started_at: new Date().toISOString() }] });
+      run_id: 900, run_attempt: 1, name: 'publish', status: 'in_progress', started_at: new Date(startedAt).toISOString() }] });
   }
   if (method === 'GET' && path === repoApi + '/installation') return json({ id: 77, app_id: appId });
   if (method === 'POST' && path === api + '/app/installations/77/access_tokens') return json({ token: 'ghs_fixture',
@@ -1055,26 +1058,47 @@ const ownJob = (patch: Record<string, unknown> = {}, totalCount = 1): FixtureRes
   total_count: totalCount, jobs: [{ run_id: 900, run_attempt: 1, name: 'publish', status: 'queued', started_at: null, ...patch }],
 } });
 const startedJob = () => ownJob({ status: 'in_progress', started_at: new Date().toISOString() });
-const publisherPush = (t: import('node:test').TestContext, jobs: FixtureResponse[]) =>
-  publisherRun(t, [], {}, { eventName: 'push', event: {}, seed: [], master: 'b'.repeat(40), open: {}, jobs });
+const publisherPush = (t: import('node:test').TestContext, jobs: FixtureResponse[], jobReadyAfterMs?: number) =>
+  publisherRun(t, [], {}, { eventName: 'push', event: {}, seed: [], master: 'b'.repeat(40), open: {}, jobs,
+    ...(jobReadyAfterMs === undefined ? {} : { jobReadyAfterMs }) });
 const ownJobReads = (log: string[]) => log.filter(line => line === `GET ${repoApi}/actions/runs/900/attempts/1/jobs`).length;
 const pullLists = (log: string[]) => log.filter(line => line.startsWith('LIST pulls '));
+const elapsedPauses = (log: string[]) => log.filter(line => line.startsWith('PAUSE '))
+  .reduce((total, line) => total + Number(line.slice('PAUSE '.length)), 0);
 
-void test('#153 publisher push waits for the fourth job read before sweeping both targets', t => {
-  const { result, log } = publisherPush(t, [ownJob(), ownJob(), ownJob(), startedJob()]);
-  const observed = { exit: result.status, jobReads: ownJobReads(log), pullLists: pullLists(log) };
-  t.diagnostic(JSON.stringify(observed));
-  assert.deepEqual(observed, { exit: 0, jobReads: 4, pullLists: ['LIST pulls base=develop', 'LIST pulls base=master'] },
-    result.stderr);
+void test('#153 publisher push tolerates 23 seconds of job status lag before sweeping both targets', t => {
+  const { result, log } = publisherPush(t, [ownJob()], 23_000);
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(elapsedPauses(log) >= 23_000);
+  assert.deepEqual(pullLists(log), ['LIST pulls base=develop', 'LIST pulls base=master']);
 });
 
 void test('#153 publisher push exits on a job that stays queued before accessing the App', t => {
-  const { result, log, pauses, checkWrites } = publisherPush(t, [ownJob()]);
+  const { result, log, checkWrites } = publisherPush(t, [ownJob()]);
   assert.equal(result.status, 1, `${log.join(' | ')} | ${result.stderr}`);
-  assert.deepEqual([ownJobReads(log), pauses], [4, 3]);
+  assert.match(result.stderr, /status: queued/);
+  assert.ok(elapsedPauses(log) >= 60_000 && elapsedPauses(log) <= 90_000, log.join(' | '));
   assert.ok(!log.some(line => line.includes('/installation')));
   assert.deepEqual(pullLists(log), []);
   assert.equal(checkWrites, 0);
+});
+
+void test('#153 publisher retries pending and waiting jobs before sweeping', t => {
+  const { result, log, pauses } = publisherPush(t, [ownJob({ status: 'pending' }), ownJob({ status: 'waiting' }), startedJob()]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual([ownJobReads(log), pauses], [3, 2]);
+  assert.deepEqual(pullLists(log), ['LIST pulls base=develop', 'LIST pulls base=master']);
+});
+
+void test('#153 publisher reports unsupported known job statuses and redacts unrecognized values', t => {
+  for (const [status, logged] of [['completed', 'completed'], ['requested', 'requested'], ['ghs_fixture', 'unrecognized']]) {
+    const { result, log, pauses, checkWrites } = publisherPush(t, [ownJob({ status }), startedJob()]);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, new RegExp(`status: ${logged}\\b`));
+    assert.doesNotMatch(result.stderr, /ghs_fixture/);
+    assert.deepEqual([ownJobReads(log), pauses, checkWrites], [1, 0, 0]);
+    assert.ok(!log.some(line => line.includes('/installation')));
+  }
 });
 
 void test('#153 publisher push fails closed when its job identity or start time is invalid', t => {
@@ -1088,6 +1112,7 @@ void test('#153 publisher push fails closed when its job identity or start time 
     const { result, log, pauses, checkWrites } = publisherPush(t, [ownJob(), invalid, startedJob()]);
     const why = `${field}: ${log.join(' | ')} | ${result.stderr}`;
     assert.equal(result.status, 1, why);
+    if (field === 'started_at') assert.match(result.stderr, /status: in_progress \(invalid started_at\)/);
     assert.deepEqual([ownJobReads(log), pauses], [2, 1], why);
     assert.ok(!log.some(line => line.includes('/installation')), why);
     assert.deepEqual(pullLists(log), [], why);
@@ -1538,6 +1563,7 @@ void test('F10 remainder: slow freshness consumes lease or real hosted job time 
         return Promise.resolve({ total_count: 1, jobs: [{ run_id: 7, name: 'publish',
           status: 'in_progress', started_at: new Date(started).toISOString() }] });
       } }, 7, 2);
+      assert.equal(ctx.jobDeadline, t0.getTime() + 100_000);
     }
     ctx.fresh = () => {
       clock.now = new Date(t0.getTime() + (job ? 25_000 : leaseMs));

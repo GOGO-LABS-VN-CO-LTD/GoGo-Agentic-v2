@@ -151,6 +151,18 @@ void test('G1 watermark receipt through the group-gate CLI', { skip: !clone && '
     assert.ok(entry);
     entry.v1_pr = '#226';
   }, /V1 issue #241.*crosswalk.*replay for V1 #227/);
+  await reject('rejects swapped replays for V1 #222 and #227 with intact owners and PRs', (input) => {
+    const crosswalk = input.issue_snapshot.newly_open.find(({ v1_issue }) => v1_issue === 241)?.crosswalk;
+    const aws = crosswalk?.find(({ v1_issue }) => v1_issue === 222);
+    const ci = crosswalk?.find(({ v1_issue }) => v1_issue === 227);
+    assert.ok(aws && ci);
+    [aws.replay, ci.replay] = [ci.replay, aws.replay];
+  }, /V1 issue #241.*crosswalk.*replay for V1 #222/);
+  await reject('rejects a repo-qualified self-reference without disposition detail', (input) => {
+    const issue = input.issue_snapshot.newly_open.find(({ v1_issue }) => v1_issue === 244);
+    assert.ok(issue);
+    issue.disposition = 'must port: See GoGo-Agentic#244';
+  }, /V1 issue #244.*disposition/);
   await reject('rejects a disposition that only points back to V1 #244', (input) => {
     const issue = input.issue_snapshot.newly_open.find(({ v1_issue }) => v1_issue === 244);
     assert.ok(issue);

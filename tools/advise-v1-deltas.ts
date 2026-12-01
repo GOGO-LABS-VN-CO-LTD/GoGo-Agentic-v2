@@ -12,9 +12,18 @@ const issueNumber = z.int().positive();
 const pullRequestId = z.string().regex(/^#[1-9]\d*$/);
 // Items explicitly marked open in GoGo-Agentic#241 as of the cutoff.
 const retrospectiveItems = [
-  { v1_issue: 222, v2_issue: '#20', v1_pr: '#226' },
-  { v1_issue: 227, v2_issue: '#20', v1_pr: '#230' },
-  { v1_issue: 240, v2_issue: '#19', v1_pr: null },
+  {
+    v1_issue: 222, v2_issue: '#20', v1_pr: '#226',
+    replay: 'Expire AWS during a local check. Let the check finish and pause AWS-dependent steps. Restore AWS and resume the verified PR-update checkpoint once without Owner intervention or quarantine solely for expiry.',
+  },
+  {
+    v1_issue: 227, v2_issue: '#20', v1_pr: '#230',
+    replay: 'Fail CI on the published Goal head. Verify a reviewed fix for a diff-related failure, one rerun for a flaky job with a green matching base job, and an Owner question for a contract decision or the same failure twice.',
+  },
+  {
+    v1_issue: 240, v2_issue: '#19', v1_pr: null,
+    replay: 'Run trusted preflight under high load with timeout-only failures. Record host load and classify check_load_timeout. Retry when load drops within the configured limit and notify the Owner if exhausted. With a real assertion failure, keep the ordinary check failure path.',
+  },
 ];
 const issueQueryResult = z.strictObject({ query: nonblank, issue_numbers: z.array(issueNumber) });
 const githubIssueSnapshotSchema = z.strictObject({
@@ -211,7 +220,7 @@ function hasDispositionDetail(detail: string): boolean {
   const prose = detail
     .replace(/\[[^\]]*\]\((https?:\/\/[^\s)]+)\)/gi, '$1')
     .replace(issueLink, ' ')
-    .replace(/(?:[\w.-]+\/[\w.-]+)?#\d+\b/g, ' ')
+    .replace(/(?:(?:[\w.-]+\/)?[\w.-]+)?#\d+\b/g, ' ')
     .replace(/[\s\p{P}\p{S}]+/gu, ' ')
     .trim();
   return !/^(?:(?:see|also|refer|to|tracked|in|by|handled|under|v1|v2|issues?|pr|and|or|for|details)\b\s*)*$/i.test(prose);
@@ -232,7 +241,7 @@ function verifyRetrospectiveCrosswalk(snapshot: Packet['issue_snapshot'], vector
     const vector = vectors.find(({ v1_pr }) => v1_pr === item.v1_pr);
     if (!entry || entry.v2_issue !== item.v2_issue || entry.v2_issue !== source?.v2_issue ||
         entry.v1_pr !== item.v1_pr || (item.v1_pr !== null && vector?.v2_issue !== entry.v2_issue) ||
-        !hasDispositionDetail(entry.replay)) {
+        entry.replay !== item.replay) {
       throw new Error(label + ' has an invalid owner or replay for V1 #' + item.v1_issue);
     }
   }

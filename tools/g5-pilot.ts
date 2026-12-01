@@ -11,11 +11,13 @@ import { requireG5AppLogin } from '../src/entry/g5-app-login.ts';
 import { readBrainInventoryPin } from '../src/persistence/brain-inventory-pin.ts';
 import { loadBrainFirstInventory, verifyBrainInventory } from '../src/persistence/brain-inventory-verifier.ts';
 import { FileDenialJournal, genesis, Recovery } from '../src/persistence/journal.ts';
+import { PolicyDenied } from '../src/persistence/policy.ts';
 import { PrincipalBroker, requirePrincipalOrigin } from '../src/persistence/principal-broker.ts';
 import { checkDefaultMigrationHistory, JournalHeadSchema, migrate, postgresPool, scopeKey, scopeParts, transaction,
   withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../src/persistence/postgres.ts';
 import { readTemporal, renderTemporalConfig, temporalSchema } from './g5-pilot-temporal.ts';
+import { pilotDispatchSchema, PilotBlocked, runPilotDispatch } from './g5-pilot-dispatch.ts';
 
 const bindingSchema = z.strictObject({
   subject: SubjectSchema, externalId: z.string().min(1).max(512), epoch: revision,
@@ -38,6 +40,7 @@ const configSchema = z.strictObject({
   custody: z.strictObject({ directory: z.string().min(1), witness: z.string().min(1), keyFile: z.string().min(1) }),
   inventory: z.strictObject({ artifact: z.string().min(1), signature: z.string().min(1) }),
   temporal: temporalSchema,
+  dispatch: pilotDispatchSchema.optional(),
 });
 export type PilotConfig = z.infer<typeof configSchema>;
 const loginNames = {
@@ -69,7 +72,7 @@ export async function readPilotSecret(path: string): Promise<Buffer> {
   } finally { await file.close(); }
 }
 
-async function verifiedIdentity(config: PilotConfig, role: 'owner' | 'worker') {
+export async function verifiedIdentity(config: PilotConfig, role: 'owner' | 'worker') {
   const binding = config.identities[role];
   const key = createPublicKey(await readFile(binding.publicKeyFile));
   const proof = proofSchema.parse(JSON.parse((await readPilotSecret(binding.proofFile)).toString('utf8')));
@@ -217,7 +220,7 @@ export async function recoverPilot(config: PilotConfig, admin: ConnectionPool, r
   return open.head;
 }
 
-export async function readPilotReadiness(config: PilotConfig, app: ConnectionPool, recovery: ConnectionPool) {
+async function readyCustody(config: PilotConfig, app: ConnectionPool, recovery: ConnectionPool) {
   await check('app_login', () => requireG5AppLogin(app));
   const journal = await check('custody', () => journalFor(config));
   const head = await check('signed_witness', async () => {
@@ -230,7 +233,11 @@ export async function readPilotReadiness(config: PilotConfig, app: ConnectionPoo
     requireCheck(state.is_open && !state.pending && !state.restore_required && state.proof && matchesHead(state.head, head),
       'recovery_gate');
   });
-  async function resolve(role: 'owner' | 'worker') {
+  return { journal, head };
+}
+
+export function identityResolver(config: PilotConfig, app: ConnectionPool, journal: FileDenialJournal) {
+  return async (role: 'owner' | 'worker') => check(role + '_principal', async () => {
     const auth = await verifiedIdentity(config, role);
     const broker = new PrincipalBroker(app, journal, config, auth.verify);
     const context = await broker.resolve(auth.proof, config.scope);
@@ -240,9 +247,14 @@ export async function readPilotReadiness(config: PilotConfig, app: ConnectionPoo
       && sameSubject(context.principal.subject, binding.subject) && sameScope(context.principal.scope, config.scope)
       && context.scopeEpoch === binding.epoch, role + '_binding');
     return { broker, context };
-  }
-  const owner = await check('owner_principal', () => resolve('owner'));
-  const worker = await check('worker_principal', () => resolve('worker'));
+  });
+}
+
+export async function readPilotReadiness(config: PilotConfig, app: ConnectionPool, recovery: ConnectionPool) {
+  const { journal, head } = await readyCustody(config, app, recovery);
+  const resolve = identityResolver(config, app, journal);
+  const owner = await resolve('owner');
+  const worker = await resolve('worker');
   const receiptCount = await check('receipt_reader', () => owner.broker.transactions.run(owner.context,
     { purpose, action: 'read' }, async sql => {
       const { rows } = await sql.query(`SELECT v2.owned($1,'goal_read') AS allowed, count(*)::text AS count,
@@ -256,15 +268,18 @@ export async function readPilotReadiness(config: PilotConfig, app: ConnectionPoo
 
 export async function runPilotCli(args: string[], testInventoryPinPath?: string) {
   const [command, configPath] = args;
-  requireCheck(args.length === 2 && configPath && (command === 'commission' || command === 'doctor'), 'usage');
+  const lengths: Readonly<Record<string, number>> = {
+    commission: 2, doctor: 2, prepare: 2, review: 3, approve: 5, 'await-claim': 5,
+  };
+  requireCheck(command && Object.hasOwn(lengths, command) && args.length === lengths[command] && configPath, 'usage');
   const config = await check('config', async () => configSchema.parse(JSON.parse((await readPilotSecret(configPath)).toString())));
   requireCheck(rolePolicyDigest(config.rolePolicy) === config.policyDigest, 'policy_digest');
   requireCheck(config.identities.owner.subject.actorId !== config.identities.worker.subject.actorId
     && config.identities.owner.subject.principalId !== config.identities.worker.subject.principalId
     && config.identities.owner.externalId !== config.identities.worker.externalId, 'distinct_identities');
   const pools: ConnectionPool[] = [];
-  function pool(url: string) {
-    const connection = postgresPool(url, 1, { connectionTimeoutMillis: 4_000 });
+  function pool(url: string, max = 1) {
+    const connection = postgresPool(url, max, { connectionTimeoutMillis: 4_000 });
     pools.push(connection);
     return connection;
   }
@@ -287,6 +302,17 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
       const readiness = await readPilotReadiness(config, app, recovery);
       const temporal = await readTemporal(config.temporal, pool, readPilotSecret, check);
       return { ...readiness, temporal };
+    }
+    if (command !== 'commission') {
+      const { journal } = await readyCustody(config, app, recovery);
+      return await runPilotDispatch(config, {
+        resolve: identityResolver(config, app, journal), journal, recovery,
+        control: () => check('control_dsn', async () => {
+          const url = await dsn('control');
+          requireCheck(url.host === appUrl.host && url.pathname === appUrl.pathname && url.search === appUrl.search, 'database_target');
+          return pool(url.href, 2);
+        }),
+      }, [command, ...args.slice(2)]);
     }
 
     await check('identity_credentials', async () => {
@@ -345,7 +371,11 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
 export async function pilotMain(args: string[], testInventoryPinPath?: string) {
   try { process.stdout.write(JSON.stringify(await runPilotCli(args, testInventoryPinPath)) + '\n'); }
   catch (error) {
-    process.stderr.write((error instanceof PilotFailure ? error.message : 'g5_pilot_failed') + '\n');
+    const dispatch = ['prepare', 'review', 'approve', 'await-claim'].includes(args[0] ?? '');
+    process.stderr.write((error instanceof PilotBlocked ? 'BLOCKED ' + error.message
+      : error instanceof PolicyDenied ? 'denied ' + error.decisionId
+      : error instanceof PilotFailure ? (dispatch && error.message !== 'usage' ? 'BLOCKED ' : '') + error.message
+        : 'g5_pilot_failed') + '\n');
     process.exitCode = 1;
   }
 }

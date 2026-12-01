@@ -1,4 +1,5 @@
 import { temporalSchedulerClaimCase } from './temporal-scheduler-claim.ts';
+import { g5PilotDispatchCase } from './g5-pilot-dispatch.ts';
 import { workerEntryCase, workerEntryStartupCase } from './worker-entry.ts';
 import { LegacyGoalIngressFixture as GoalIngress } from '../fixtures/legacy-ingress.ts';
 import { assertPolicyDenial, fixtureBroker } from './pg-fixture.ts';
@@ -145,6 +146,10 @@ void test('Temporal 1.32.2 and PostgreSQL durable Goal lifecycle', {
   try { await verifyLifecycle(t, topology, pool); }
   finally { await pool.end(); }
 }));
+
+void test('#245 G5 approved pilot task reaches durable dispatchability', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
+}, g5PilotDispatchCase);
 
 async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool: ConnectionPool) {
   const [{ Client }, { NativeConnection, Runtime, Worker }, { listParkedGoalWorkflows, workflowDispatchCheck },

@@ -6,43 +6,64 @@ Chạy trên Mac mini bằng `gogo-exec` (UID 502), từ thư mục gốc của 
 candidate nằm ngoài `~/work`, với Node 22 theo `package.json`. Dừng ở bước có
 **BLOCKED** cho tới khi hạ tầng hoặc quyền tương ứng sẵn sàng.
 
-## 1. Owner cấp hai grant
+## 1. Chuẩn bị một task pilot
 
-Qua deployment có Owner context đã xác thực, gọi
-[`PolicyAdmin.issueRootGrant(context, input, correlationId)`](../src/persistence/policy.ts)
-một lần cho từng grant. `input` theo `GrantSchema`, `kind: "direct"`, gồm ID,
-revision, revoke epoch, policy version, grantor Owner, grantee builder, grantee
-scope, thời gian cấp/hết hạn và `delegationAllowed: false`. Hai capability đều
-dùng `purpose: "execution"`, scope của plan và `exportAllowed: false`.
+Chạy sau khi `commission` và `doctor` thành công. Dùng config pilot 1 mode
+0600, thêm object `dispatch` gồm `runId`, `createdAt`, `grantExpiresAt`,
+`namespace`, `agentId`, `approvalCapabilityId`, `repository`, `tenantRoot`,
+`worktreeRoot`, `credentialRef` và `baseSha`. Giữ các giá trị cố định khi
+retry. Owner đối chiếu checkout sandbox và `refs/heads/main` với GitHub
+repository `1476144936`, installation `187497840`. CLI kiểm SHA trên checkout
+và lấy repository ID nội bộ bằng `workspaceEntry()`.
 
-| Grant | Capability | Output cần ghi |
-| --- | --- | --- |
-| Builder | `action: "use"`, `resource.kind: "agent"`, `resource.resourceId: agentId` | `{grantId,revision,revokeEpoch}` vào manifest |
-| Sandbox repo | `action: "dispatch"`, `resource.kind: "repository"`, `resource.resourceId: workspace.repositoryId` | Capability và grant ref vào `task.allowedActions` |
+Trusted Node preload của deployment đăng ký ports qua
+[`configurePilotDispatch()`](../tools/g5-pilot-dispatch.ts). Cần grant lookup,
+Goal intake, plan inputs và critique đã xác thực, command authority cho
+approval và execution route, cùng notice adapter có ACK bền vững. Adapter
+critique phải dùng lại bằng chứng cho cùng digest khi retry. Dùng Temporal
+namespace đã đăng ký riêng cho pilot vì control queue được phân theo product.
+`prepare` cần proof Owner và worker đã xác thực,
+app/recovery DSN và control DSN. Commission pilot 1 cấp membership
+`g5-readiness`. Deployment phải cấp quyền nghiệp vụ cho Goal create/read,
+plan publish, review open/respond, root grant issuance và ordered admission
+trước lượt chạy. Owner cần sẵn grant riêng `approve/owner-review` cho plan.
+Dùng `pilotPlanPath(config, runId)` để xác định Goal và plan khi cấp quyền.
 
-Ở action của task, đặt `tool: null` và
-`argumentsDigest: sandboxPublishArguments(write, 1476144936)` từ
-[`src/contracts/execution.ts`](../src/contracts/execution.ts). `write` gồm
-`key`, `baseSha`, `baseRef` và `file: "g5-proof.txt"`. ID GitHub số
-`1476144936` dùng cho publisher. `workspace.repositoryId` là digest nội bộ
-của linked repository. Giữ cả hai ID trong evidence.
+```sh
+node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts prepare "$G5_PILOT_CONFIG"
+```
 
-**BLOCKED** nếu host chưa expose API trên với Owner context, hoặc thiếu
-membership/quyền cấp root grant. Repo có API TypeScript, chưa có lệnh host độc
-lập để cấp grant. Lấy grant ref và policy receipt từ deployment đã cấu hình.
+CLI báo `BLOCKED` kèm quyền hoặc adapter thiếu. Khi đủ quyền, CLI cấp hoặc
+dùng lại hai direct grant cho builder qua `PolicyAdmin.issueRootGrant()`.
+`use/agent` gắn agent đã cấu hình. `dispatch/repository` gắn ID nội bộ.
+Một Goal và một PlanVersion chứa đúng một task low-risk cho
+`g5-proof.txt`. Output có task path, scope epoch, plan digest, write key,
+base SHA/ref và grant refs. Giữ `runId` để dùng lại Goal, plan và hai grant.
 
-## 2. Owner duyệt đúng plan
+## 2. Owner duyệt và worker claim
 
-Trong host đã nối [`gogoGoal`](../src/planning/review-ingress.ts), gọi
-`gogoGoal(reviews, ownerContext, ['review', goalId])` để lấy review ID và digest
-được hiển thị. Sau khi kiểm task risk thấp, scope, repo, installation
-`187497840`, base SHA/ref, đúng một path và đúng hai grant, gọi
-`gogoGoal(reviews, ownerContext, ['approve', goalId, reviewId, planDigest])`.
-Giữ approval ID, plan digest, scope epoch và grant policy version của
-authorization Owner. Approval chờ workflow chuyển executing và mở admission.
+Owner chạy `review` với `goalId` từ output `prepare`. Kiểm task, scope,
+installation, hai repository ID, base SHA/ref, `g5-proof.txt` và hai grant refs
+trên card. Owner tự nhập cặp `reviewId` và `planDigest` từ card vào lệnh độc lập.
 
-**BLOCKED** nếu deployment thiếu host review ingress đã xác thực hoặc workflow
-chưa mở admission. Approval đến từ Owner review, lưu trong PostgreSQL.
+```sh
+node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts review "$G5_PILOT_CONFIG" "$GOAL_ID"
+node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts approve "$G5_PILOT_CONFIG" "$GOAL_ID" "$REVIEW_ID" "$PLAN_DIGEST"
+```
+
+Digest cũ bị từ chối. Lưu approval ID từ `event.reference.evidenceId` và
+policy version của approval grant từ deployment. Worker dùng proof worker, cùng run, digest
+và epoch từ card để chạy lệnh sau.
+
+```sh
+node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts await-claim "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH"
+```
+
+Control worker xử lý approval theo thứ tự. CLI đợi có giới hạn tới
+`executing`, `admission_open` và `sequence === workflow_sequence`. Receipt
+gồm `path`, `planDigest`, `scopeEpoch`, `approvalId`, `requestId` và
+`admitted: true`. Retry cùng binding trả cùng receipt khi claim còn hợp lệ.
+Mốc pilot 2 dừng tại dispatchability. Bước 3 bắt đầu lượt pilot 3.
 
 ## 3. Operator xuất manifest và chuẩn bị host
 

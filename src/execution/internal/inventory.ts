@@ -17,6 +17,7 @@ export const InventoryRecordSchema = z.strictObject({
     publishReady: z.literal(true).optional(), signals: z.strictObject({ requestedSignal: RequestedSignalSchema, signalDelivery: SignalDeliverySchema, killed: z.boolean() }).optional(),
   }).nullable(),
   startDispatched: z.boolean(), procView: digest.optional(), worktreeGitLink: digest.optional(), publishReady: z.boolean().optional(),
+  gateProjectionLag: z.literal(true).optional(),
   // Issue order of the attempt on this host, minted once inside the slot claim. Later writes copy it unchanged.
   issue: z.int().min(1).optional(),
 }).refine(record => record.phase !== 'released' || record.stop?.outcome === 'verified_stopped'

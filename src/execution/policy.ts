@@ -2,7 +2,11 @@ import type { ExecutionRequest } from '../contracts/execution.ts';
 
 // An admission is valid only inside the adapter callback that received it.
 export type Admission = Readonly<{ request: ExecutionRequest; active(): boolean; check?(): Promise<void> }>;
-export type PolicyDecision<T> = { admitted: false; reason: 'policy_unavailable' | 'approval_required' }
+export class WorkflowProjectionLag extends Error {
+  constructor() { super('workflow_projection_lag'); }
+}
+
+export type PolicyDecision<T> = { admitted: false; reason: 'policy_unavailable' | 'approval_required' | 'workflow_projection_lag' }
   | { admitted: true; value: T };
 
 export interface ExecutionPolicyPort {

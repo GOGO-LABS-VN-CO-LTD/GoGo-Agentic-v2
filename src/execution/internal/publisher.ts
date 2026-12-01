@@ -11,6 +11,7 @@ import { PolicyDenied } from '../../persistence/policy.ts';
 import { scopeKey } from '../../persistence/postgres.ts';
 import type { Sql } from '../../persistence/postgres.ts';
 import type { ExecutionSuccess } from '../index.ts';
+import { WorkflowProjectionLag } from '../policy.ts';
 import type { SavedWorkManifest, SavedWorkStore, StoppedDenialReason } from './saved-work.ts';
 import type { WorkspaceLeaseCoordinator } from './workspace-leases.ts';
 import { worktreeGitLink } from './worktrees.ts';
@@ -296,6 +297,7 @@ export class SandboxPublisher {
       // A verified stop can close an expired lease even when its mutation fence never opened.
       const replay = existingDenial();
       if (replay) return replay;
+      if (error instanceof WorkflowProjectionLag) return { status: 'blocked', reason: error.message };
       const latest = this.#read(key);
       if (error instanceof PolicyDenied && latest && !latest.discarded && !latest.pushDispatched
           && !latest.pullDispatched && !latest.receipt) return denyPrepared(latest.value, 'approval_required');
@@ -348,6 +350,7 @@ export class SandboxPublisher {
     } catch (error) {
       const replay = existingDenial();
       if (replay) return replay;
+      if (error instanceof WorkflowProjectionLag) return { status: 'blocked', reason: error.message };
       const reason = error instanceof PolicyDenied ? 'approval_required'
         : error instanceof PublishDenied && error.reason === 'publish_base_changed' ? error.reason : undefined;
       const latest = this.#read(key);

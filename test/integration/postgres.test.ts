@@ -6672,4 +6672,12 @@ void test('PostgreSQL + pgvector persistence and restore', {
     subtest.after(async () => { await Promise.all([close(caseAdmin), close(caseApp), close(caseRecovery)]); });
     await sourceRevocationCases(subtest, caseAdmin, caseApp, caseRecovery, journal);
   });
+
+  await t.test('#35 memory-version preserves decision evidence through material replan and denies stale approval', async subtest => {
+    const { memoryVersionCase } = await import('./memory-version.ts');
+    const database = pool();
+    const application = pool('test', 'app');
+    subtest.after(async () => { await Promise.all([close(application), close(database)]); });
+    await memoryVersionCase(subtest, database, application, journal);
+  });
 });

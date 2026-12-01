@@ -195,11 +195,13 @@ export function configureExecution(deployment: ExecutionDeployment): void {
         if (context.channel !== 'worker' || context.principal.role !== 'service' || context.sessionId !== expected.sessionId
             || !sameSubject(context.principal.subject, subject)) return { admitted: false, reason: 'approval_required' };
         const prior = recordedAttempt();
+        const leases = new WorkspaceLeaseCoordinator(principals.transactions, context, stops, store);
         await currentApproval(context, publisher.hasAttempt(write, target)
           || store.readDiffDenial(bound, expected.attemptId) !== undefined
           || prior?.phase === 'stopped' || prior?.phase === 'exited'
           || prior?.stop?.outcome === 'verified_stopped'
-          || (prior?.phase === 'released' && prior.stop?.outcome === 'never_started'));
+          || (prior?.phase === 'released' && prior.stop?.outcome === 'never_started')
+          || await leases.canRecoverUnstarted(bound, expected.attemptId));
         return { admitted: true, value: await withAdmission(request, admission => {
           contexts.set(admission, context);
           return effect(admission);
@@ -257,7 +259,16 @@ export function configureExecution(deployment: ExecutionDeployment): void {
           await assertApproval();
           await leases.beginLaunch(bound, expected.attemptId);
         },
-        assertHeld: async () => { await assertApproval(); await leases.requireMutation(bound); } } });
+        assertHeld: async () => { await assertApproval(); await leases.requireMutation(bound); },
+        withHeld: dispatch => leases.withMutation(bound, async (guard, sql) => {
+          await currentApprovalIn(sql, context);
+          await guard.assertHeld();
+          return dispatch();
+        }, undefined, { lockGoal: async sql => {
+          const goal = await sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR SHARE',
+            [scope, path.goalId]);
+          if (goal.rowCount !== 1) throw new Error('goal_unavailable');
+        } }) } });
       if (started.kind === 'busy') return { status: 'blocked', reason: 'provider_busy' };
       if (started.kind === 'ended') receipt = started.result;
       else {

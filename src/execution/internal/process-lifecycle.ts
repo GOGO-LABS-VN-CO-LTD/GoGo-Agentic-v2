@@ -49,6 +49,7 @@ export type LifecycleConfig = {
 };
 export type StartSpec = { tenant: string; argv: readonly string[]; workspace?: {
   root: string; credentialRef: string; worktreeGitLink: string; beginLaunch?(): Promise<void>; assertHeld(): Promise<void>;
+  withHeld<T>(dispatch: () => Promise<T>): Promise<T>;
 } };
 type Attach = Awaited<ReturnType<DockerClient>>;
 export type RunningProcess = { readonly identity: ProcessIdentity; readonly turn: Turn; readonly exited: Promise<Attach> };
@@ -351,13 +352,17 @@ export class ProcessLifecycle {
     const procView = this.config.processProbe ? null : attestProcView(containerId, observed.State.Pid, candidate.bootId);
     record = this.#advanceHeld(record, { phase: 'running', identity: candidate, ...(procView && { procView }) });
     if (!this.config.processProbe && !procView) return { kind: 'ended', result: await this.#terminate(record, candidate, 'TERM') };
-    if (!admission.active() || (workspace && launcher && (!await launcher.verifyG5Container(expectation(containerId, true)).catch(() => false)
-        || !await workspace.assertHeld().then(() => true, () => false)))) {
+    if (!admission.active() || (launcher && !await launcher.verifyG5Container(expectation(containerId, true)).catch(() => false))) {
       return { kind: 'ended', result: await this.#terminate(record, candidate, 'TERM') };
     }
-    const released = await this.docker(['exec', containerId, ...supervisor, 'release', String(candidate.pgid), candidate.processStart],
-      { timeout: limits.verifyMs });
-    if (released.code !== 0 || released.interrupted) {
+    // Keep the workspace release deadline within the database's idle transaction timeout.
+    const releaseTimeout = workspace ? Math.min(limits.verifyMs, 5_000) : limits.verifyMs;
+    const release = () => admission.active()
+      ? this.docker(['exec', containerId, ...supervisor, 'release', String(candidate.pgid), candidate.processStart],
+        { timeout: releaseTimeout })
+      : Promise.resolve(null);
+    const released = workspace ? await workspace.withHeld(release).catch(() => null) : await release();
+    if (!released || released.code !== 0 || released.interrupted) {
       return { kind: 'ended', result: await this.#terminate(record, candidate, 'TERM') };
     }
     return { kind: 'running', process: { identity: candidate, turn, exited } };

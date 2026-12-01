@@ -32,7 +32,7 @@ import { fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdenti
 import { assertVerifyBlocksScheduler, recordCompletedTask, verifyWithLag } from './scheduler-claim.ts';
 
 const schedulerGateVariants = ['verify_before_lease', 'verify_before_launch', 'verify_before_publish',
-  'dependency_before_lease', 'verify_at_lease_transaction'] as const;
+  'dependency_before_lease', 'verify_at_lease_transaction', 'verify_at_release'] as const;
 
 export const g5EntryVariants = ['publish', 'revoked', 'unsafe_diff', 'unconfirmed_stop', 'credential_cleanup',
   'provider_busy', 'moved_head', 'interrupted_cleanup', 'revoked_at_claim', 'expired_publish', 'interrupted_claim',
@@ -139,7 +139,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     await storeGrant(sql, { ...publishGrant, issuedAt: start, expiresAt: '2999-01-01T00:00:00Z' }, seedOwner);
     assert.ok(agentGrant.kind === 'direct');
     await storeGrant(sql, { ...agentGrant, issuedAt: start, expiresAt: '2999-01-01T00:00:00Z' }, seedOwner);
-    if (schedulerGate && !dependency) {
+    if ((schedulerGate && !dependency) || variant === 'interrupted_claim') {
       assert.ok(controlGrant.kind === 'direct');
       await storeGrant(sql, { ...controlGrant, expiresAt: '2999-01-01T00:00:00Z' }, seedOwner);
     }
@@ -229,6 +229,20 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   let verifiedAtLeaseBoundary = false;
   let verifyCommittedBeforePublish = false;
   let verifyCommittedBeforeLaunch = false;
+  let checkedReleaseApproval = false;
+  let goalLockedAtRecheck: boolean | undefined;
+  let goalLockedAtRelease: boolean | undefined;
+  let releaseRaceVerifyCommitted = false;
+  const goalWriteBlocked = async () => {
+    try {
+      await withConnection(admin, sql => sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR UPDATE NOWAIT',
+        keys.slice(0, 2)));
+      return false;
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === '55P03') return true;
+      throw error;
+    }
+  };
   const executionPool = {
     end: () => app.end(),
     connect: async () => {
@@ -236,6 +250,22 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       let checkedOwnerApproval = false;
       let preparedDelivery = false;
       const query: typeof client.query = async (statement, params) => {
+        if (variant === 'verify_at_release') {
+          if (checkedReleaseApproval && goalLockedAtRecheck === undefined && statement.includes('SELECT body, state, expires_at')) {
+            // Probe the Owner's lock at the boundary between the final approval and lease checks.
+            goalLockedAtRecheck = await goalWriteBlocked();
+            if (!goalLockedAtRecheck) {
+              await commitVerify();
+              releaseRaceVerifyCommitted = true;
+            }
+          }
+          const result = await client.query(statement, params);
+          if (statement.includes('v2.control_grant') && params?.[1] === ownerGrant.grantId
+              && result.rows[0]?.allowed === true && fake.calls.some(call => call[0] === 'exec' && call.includes('state'))) {
+            checkedReleaseApproval = true;
+          }
+          return result;
+        }
         if (variant === 'prepared_only') {
           if (preparedDelivery && statement === 'COMMIT') throw new Error('caller_interrupted_before_delivery_commit');
           const result = await client.query(statement, params);
@@ -275,7 +305,12 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     inventoryRoot, artifactRoot: join(tenantRoot, 'artifacts'),
     ledgerPath: join(tenantRoot, 'publish.sqlite'), target,
     createLifecycle: inventory => {
-      const lifecycle = new ProcessLifecycle(fake.client, slots, inventory, { image, hostId: 'g5-fixture', bootId,
+      const lifecycle = new ProcessLifecycle(async (argv, options) => {
+        if (variant === 'verify_at_release' && argv[0] === 'exec' && argv.includes('release')) {
+          goalLockedAtRelease = await goalWriteBlocked();
+        }
+        return fake.client(argv, options);
+      }, slots, inventory, { image, hostId: 'g5-fixture', bootId,
       daemonId: 'daemon-1', limits, processProbe: () => variant === 'unconfirmed_stop' ? 1 : 0, workspaceLauncher: {
         stageG5: async () => {
           delivered++;
@@ -299,6 +334,10 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
           return lifecycle.start(...args);
         },
         supervise: async (...args) => {
+          if (variant === 'verify_at_release' && !releaseRaceVerifyCommitted) {
+            await commitVerify();
+            releaseRaceVerifyCommitted = true;
+          }
           const stopped = await lifecycle.supervise(...args);
           if (variant === 'verify_before_publish') {
             assert.ok(!('trigger' in stopped));
@@ -390,6 +429,16 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.deepEqual(await taskWrites(), { executions: 1, leases: 1, launch_intents: 1 });
     return;
   }
+  if (variant === 'verify_at_release') {
+    const result = await submitExecution(request);
+    assert.equal(goalLockedAtRecheck, true, 'Owner can write the Goal between the final approval and lease checks');
+    assert.equal(goalLockedAtRelease, true, 'Owner can write the Goal while the workload gate opens');
+    assert.equal(releaseRaceVerifyCommitted, true);
+    assert.equal(fake.calls.filter(call => call[0] === 'exec' && call.includes('release')).length, 1);
+    assert.deepEqual(result, { status: 'blocked', reason: 'approval_required' });
+    assert.deepEqual({ pushes, creates }, { pushes: 0, creates: 0 });
+    return;
+  }
   if (variant === 'verify_before_launch' || variant === 'verify_before_publish') {
     const result = await submitExecution(request);
     if (variant === 'verify_before_launch') {
@@ -433,9 +482,16 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.deepEqual(inventory.list(), []);
     assert.deepEqual(fake.calls, []);
     assert.deepEqual(await submitExecution(request), { status: 'busy', holder: run.executionRunId, epoch: request.leaseEpoch });
+    if (variant === 'interrupted_claim') {
+      await commitVerify();
+      assert.deepEqual(await submitExecution(request), { status: 'denied', reason: 'approval_required' });
+    }
     await expire();
     if (variant === 'interrupted_claim') {
       assert.deepEqual(await submitExecution(request), { status: 'blocked', reason: 'never_started' });
+      const lease = await withConnection(admin, sql => sql.query(
+        'SELECT state,launch_started FROM v2.leases WHERE lease_id=$1', [request.leaseId]));
+      assert.deepEqual(lease.rows, [{ state: 'released', launch_started: false }]);
       assert.deepEqual(await submitExecution(request), { status: 'blocked', reason: 'never_started' });
     }
     assert.deepEqual(fake.calls, []);

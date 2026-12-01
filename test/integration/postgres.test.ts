@@ -67,6 +67,7 @@ import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
 import { policyPool, policyServiceCases } from './policy-services.ts';
 import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
 import { s5PolicyCases } from './s5-policy.ts';
+import { toolEntitlementCases } from './tool-entitlement.ts';
 import { handoffBindPostgresCase } from './handoff-bind.ts';
 import { traceReadbackCases } from './trace-readback.ts';
 import { handoffTraceCase } from './handoff-trace.ts';
@@ -5077,6 +5078,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.deepEqual(await f.readRows('owner_review_responses'), []);
     assert.deepEqual(await f.readRows('approvals'), []);
   });
+
+  await t.test('G8 #37 tool entitlement through PostgreSQL dispatch', suite => toolEntitlementCases(suite, {
+    admin, broker, journal, effectPolicy, owner: contexts.gogo, worker: contexts.worker,
+    admission: contexts.admission, usage: usage.invocation, reviewFixture, orderThrough,
+  }));
 
   await t.test('G1 #5 copied GoGo state preserves scope, derivative fences and rollback', copiedGoGoState);
 

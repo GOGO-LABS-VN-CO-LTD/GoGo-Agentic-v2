@@ -41,11 +41,16 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const slots = new ProviderSlots(join(root, 'slots.sqlite'));
   t.after(() => { slots.close(); rmSync(root, { recursive: true, force: true }); });
   const repository = join(root, 'repo');
-  execFileSync('git', ['clone', '--quiet', '--local', '--no-hardlinks', '--no-checkout', process.cwd(), repository]);
-  execFileSync('git', ['-C', repository, 'branch', 'sandbox-base', 'HEAD']);
+  const file = 'README.md';
+  execFileSync('git', ['init', '--quiet', '-b', 'sandbox-base', '--template=', repository]);
+  execFileSync('git', ['-C', repository, 'config', 'user.name', 'G5 Fixture']);
+  execFileSync('git', ['-C', repository, 'config', 'user.email', 'g5@example.test']);
+  writeFileSync(join(repository, file), 'G5 fixture baseline\n');
+  writeFileSync(join(repository, 'package.json'), '{"name":"g5-entry-fixture","private":true}\n');
+  execFileSync('git', ['-C', repository, 'add', '--', file, 'package.json']);
+  execFileSync('git', ['-C', repository, 'commit', '--quiet', '-m', 'fixture']);
   const tenantRoot = join(root, 'tenant');
   mkdirSync(tenantRoot);
-  const file = 'README.md';
   const workspaceSpec = workspaceEntry({ scope: gogo, repository, ref: 'sandbox-base', tenantRoot,
     worktreeRoot: join(tenantRoot, 'trees'), credentialRef: 'gogo-credential', allowedPaths: [file] });
   const { repositoryId, baseOid: baseSha, canonicalRef: baseRef, worktreeId } = workspaceSpec;

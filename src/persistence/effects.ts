@@ -22,6 +22,7 @@ import { transactionIO, withTimeout } from './postgres.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
 import { assertControlGrant, databaseTime, goalKey, loadPlan, lockGoal, reasoningTrigger, resolvePlanBindings } from './commands.ts';
 import type { PlanState, ResolvePlanDigests } from './commands.ts';
+import { requireGitHubEffect } from './github-effect-guard.ts';
 import { ingressRequest } from './ingress-policy.ts';
 import type { IngressPolicy } from './ingress-policy.ts';
 import { PolicyProofDenied } from './policy.ts';
@@ -31,6 +32,11 @@ import type { DispatchPhase, GoalRef, Turn } from '../temporal/workflows/protoco
 type Observation = Exclude<z.infer<typeof RemoteObservationSchema>, { kind: 'dispatch' }>;
 type DispatchObservation = Extract<Observation, { kind: 'single_match' | 'response_lost' }>;
 export type EffectFenceToken = Readonly<{ leaseId: string; leaseEpoch: number; attemptId: string }>;
+export async function dispatchResponse<T>(invoke: () => Promise<T>): Promise<{ kind: 'received'; value: T } | { kind: 'response_lost' }> {
+  try { return { kind: 'received', value: await invoke() }; }
+  catch { return { kind: 'response_lost' }; }
+}
+
 const invokeTimeoutSchema = z.int().positive().max(2_147_483_647);
 const attemptKey = (attempt: DeliveryAttempt) => [...goalKey(attempt.path), attempt.path.planId, attempt.path.taskId,
   attempt.path.executionRunId, attempt.logicalActionId, attempt.deliveryAttemptId];
@@ -180,21 +186,18 @@ export class Effects {
         return deny('stale_lease_or_execution');
       });
     });
-    let observation: DispatchObservation = { kind: 'response_lost' };
-    try {
-      if (performance.now() <= launchBy) {
-        const checkLease = (signal: AbortSignal) => this.broker.run(context, brokerRequest, async sql => {
-          const lease = await this.#lockLease(sql, attempt, claim.token.leaseId);
-          if (!await this.#leaseCurrent(sql, lease, claim.token.leaseEpoch)) return deny('stale_lease_or_execution');
-          await this.#requirePending(sql, attempt, claim.token, true);
-        }, signal);
-        const result = RemoteObservationSchema.parse(await withTimeout(signal => invoke(input, claim.token, signal, checkLease),
-          invokeTimeoutMs, 'effect_invoke_timeout'));
-        if (result.kind === 'single_match') observation = result;
-      }
-    } catch {
-      // A failed call leaves the remote outcome unverified.
-    }
+    const response = await dispatchResponse(async () => {
+      if (performance.now() > launchBy) return undefined;
+      const checkLease = (signal: AbortSignal) => this.broker.run(context, brokerRequest, async sql => {
+        const lease = await this.#lockLease(sql, attempt, claim.token.leaseId);
+        if (!await this.#leaseCurrent(sql, lease, claim.token.leaseEpoch)) return deny('stale_lease_or_execution');
+        await this.#requirePending(sql, attempt, claim.token, true);
+      }, signal);
+      return RemoteObservationSchema.parse(await withTimeout(signal => invoke(input, claim.token, signal, checkLease),
+        invokeTimeoutMs, 'effect_invoke_timeout'));
+    });
+    const observation: DispatchObservation = response.kind === 'received' && response.value?.kind === 'single_match'
+      ? response.value : { kind: 'response_lost' };
 
     return this.broker.run(context, brokerRequest, async sql => {
       const head = await lockGoal(sql, attempt.path);
@@ -450,6 +453,7 @@ export class Effects {
     }
     const lockedLease = await this.#lockLease(sql, attempt, lease.leaseId);
     if (!await this.#leaseCurrent(sql, lockedLease, lease.epoch)) return deny('stale_lease_or_execution');
+    requireGitHubEffect(context, checkedIntent, live.plan, args, authority.currentRepositoryRevision);
     return { invocation: invocation.invocationId, businessGrant, reasoning, expiresAt: reasoning?.expiresAt ?? apiWindowExpiry,
       lease: { leaseId: lease.leaseId, leaseEpoch: lease.epoch }, authority, verifiedBaseRevision: refresh };
   }

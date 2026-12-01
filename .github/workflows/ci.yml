@@ -1,20 +1,62 @@
 name: CI
 on:
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
   push:
     branches: [master, develop]
   workflow_dispatch:
 permissions:
   contents: read
-# Issue #132 (Owner 2026-11-25): a new push to a PR cancels that PR's older run so Blacksmith
-# does not verify a superseded head. Push and dispatch runs get their own group (run id) and are
-# never cancelled or dropped; the job-level SHA groups below still serialize verification.
+# A PR update (including draft transitions on develop) cancels older CI on that PR.
+# The new PR actions outside develop cannot cancel legacy runs.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: >-
+    ci-${{ github.event_name == 'pull_request' &&
+    (github.base_ref == 'develop' || (github.event.action != 'ready_for_review' && github.event.action != 'converted_to_draft')) &&
+    format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request' &&
+    (github.base_ref == 'develop' || (github.event.action != 'ready_for_review' && github.event.action != 'converted_to_draft')) }}
 # TA-HOST-132 (Owner 2026-11-27): candidate CI runs on ephemeral Blacksmith VMs.
 jobs:
+  admitted-tree:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    runs-on: blacksmith-4vcpu-ubuntu-2604
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    outputs:
+      skip: ${{ steps.lookup.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.2
+      - name: Install the admission schema dependencies
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          npm ci --ignore-scripts --no-audit --no-fund
+      - name: Prove this pushed tree was admitted
+        id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_SHA: ${{ github.event.before }}
+        run: node tools/find-admitted-tree.ts
+
   scope:
+    needs: admitted-tree
+    # Only scope can turn off the legacy lane. A failed proof job still needs a full run.
+    if: >-
+      ${{ !cancelled() &&
+      (github.event_name != 'pull_request' ||
+      ((github.base_ref != 'develop' || github.event.pull_request.draft == true) &&
+      (github.base_ref == 'develop' || (github.event.action != 'ready_for_review' && github.event.action != 'converted_to_draft')))) &&
+      (needs.admitted-tree.result != 'success' || needs.admitted-tree.outputs.skip != 'true') }}
     runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 5
     env:
@@ -60,7 +102,10 @@ jobs:
   # CI checks are candidate-controlled. Trusted admission uses pull_request_target from the protected base.
   receipts:
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.v2 != 'false' || needs.scope.outputs.integration != 'false') }}
+    if: >-
+      ${{ !cancelled() && needs.scope.result != 'skipped' && github.event_name != 'workflow_dispatch' &&
+      (github.event_name != 'push' || github.ref != 'refs/heads/develop') &&
+      (needs.scope.result != 'success' || needs.scope.outputs.v2 != 'false' || needs.scope.outputs.integration != 'false') }}
     runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 3
     permissions: &actions_read
@@ -114,8 +159,14 @@ jobs:
           NODE
 
   v2:
+    # Keep skipped PR lanes from satisfying legacy required check names.
+    name: >-
+      ${{ github.event_name == 'pull_request' &&
+      ((github.base_ref == 'develop' && github.event.pull_request.draft == false) ||
+      (github.base_ref != 'develop' && (github.event.action == 'ready_for_review' || github.event.action == 'converted_to_draft'))) &&
+      'legacy-v2-inactive' || 'v2' }}
     needs: [scope, receipts]
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.v2 != 'false') }}
+    if: ${{ !cancelled() && needs.scope.result != 'skipped' && (needs.scope.result != 'success' || needs.scope.outputs.v2 != 'false') }}
     runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 20
     env:
@@ -305,8 +356,13 @@ jobs:
           ' g5-integration.log
 
   integration:
+    name: >-
+      ${{ github.event_name == 'pull_request' &&
+      ((github.base_ref == 'develop' && github.event.pull_request.draft == false) ||
+      (github.base_ref != 'develop' && (github.event.action == 'ready_for_review' || github.event.action == 'converted_to_draft'))) &&
+      'legacy-integration-inactive' || 'integration' }}
     # Keep the established check context, including PRs scoped out of all shards.
-    if: ${{ always() }}
+    if: ${{ always() && needs.scope.result != 'skipped' }}
     needs: [scope, receipts, integration-suite-linux]
     # The Actions API token stays on an ephemeral runner with the protected roster.
     runs-on: blacksmith-4vcpu-ubuntu-2604

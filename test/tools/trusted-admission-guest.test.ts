@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import type { SpawnSyncReturns } from 'node:child_process';
 import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import { hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
+import type { gateInput } from '../../tools/trusted-admission/control.ts';
 import { guestResult } from '../../tools/trusted-admission/gate.ts';
 import { git } from '../../tools/trusted-admission/github.ts';
 
@@ -178,9 +181,55 @@ void test('GOGO-82 a failing gate command appends a failure line and never the s
   ].join('\n'));
   const result = fixture.run();
   assert.equal(result.status, 3, result.stderr);
-  assert.equal(fixture.status(), `admission-v1 ${fixture.sha} fail:gate:3\n`);
-  assert.equal(readFileSync(join(fixture.dir, 'tap'), 'utf8'), 'gate output stays on the TAP port\n');
-  assert.throws(() => guestResult(fixture.sha, checkGate, fixture.status(), ''), /did not confirm/);
+  const status = fixture.status();
+  const tap = readFileSync(join(fixture.dir, 'tap'), 'utf8');
+  assert.equal(status, `admission-v1 ${fixture.sha} fail:gate:3\n`);
+  assert.equal(tap, 'gate output stays on the TAP port\n');
+
+  const policyText = readFileSync(new URL(`../../${policyPath}`, import.meta.url), 'utf8');
+  const policy = policySchema.parse(JSON.parse(policyText));
+  const roster = selectRoster(policy, 'v2');
+  const policyDigest = hash(policyText);
+  const revision = 'a'.repeat(40);
+  const generic = 'Admission error: Guest supervisor did not confirm successful execution at the requested SHA';
+  const diagnostic = 'Admission error: slot=v2 step=gate exit=3';
+  const cases = [
+    { name: 'matching SHA', head: fixture.sha, status, expected: diagnostic },
+    { name: 'CRLF', head: fixture.sha, status: status.replace('\n', '\r\n'), expected: diagnostic },
+    { name: 'different requested SHA', head: revision, status, expected: generic },
+    { name: 'unknown SHA', head: fixture.sha, status: status.replace(fixture.sha, 'unknown'), expected: generic },
+    { name: 'extra serial line', head: fixture.sha, status: status + tap, expected: generic },
+  ];
+  for (const [index, entry] of cases.entries()) {
+    const request: ReturnType<typeof gateInput>['request'] = {
+      schemaVersion, roster, controller: { runId: 1, attempt: 1 }, nonce: hash('fixture nonce'),
+      binding: {
+        repositoryId: 1, pullRequest: 230, target: 'develop', baseSha: revision, mergeBaseSha: revision,
+        candidateSha: entry.head, policySha: revision, policyVersion: policy.version, policyDigest,
+        targetDigest: policyDigest, proposedDigest: policyDigest, policyChanged: false, scope: 'v2',
+        rosterDigest: rosterDigest(roster),
+      },
+    };
+    const input: ReturnType<typeof gateInput> = {
+      request, slot: 'v2', record: {
+        executor: { runId: 2, attempt: 1 }, requestArtifact: {
+          ...request.controller, artifactId: 1, contentDigest: hash(JSON.stringify(request)),
+        }, nonce: request.nonce, checkRunId: 1, slot: 'v2',
+      },
+    };
+    const destination = join(fixture.dir, `gate-record-${index}`);
+    const executor: SpawnSyncReturns<string> = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), '--input-type=module', '-e', [
+      'import { readFileSync } from "node:fs";',
+      `import { runGate } from ${JSON.stringify(gate.href)};`,
+      'const { input, status, tap } = JSON.parse(readFileSync(0, "utf8"));',
+      'runGate(process.argv[1], () => input, request => ({ head: request.binding.candidateSha, status, tap }));',
+    ].join('\n'), destination], { input: JSON.stringify({ input, status: entry.status, tap }), encoding: 'utf8' });
+    assert.ifError(executor.error);
+    assert.equal(executor.status, 1, entry.name);
+    assert.equal(existsSync(destination), false, entry.name);
+    assert.equal(executor.stdout, '', entry.name);
+    assert.equal(executor.stderr, `${entry.expected}\n`, entry.name);
+  }
 });
 
 void test('GOGO-82 an unvalidated seed head never reaches the status port', t => {

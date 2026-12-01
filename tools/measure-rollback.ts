@@ -5,6 +5,10 @@ import { nonblank, parseJson, runCheck, sha } from './inputs.ts';
 
 const ceilingSeconds = 1_800;
 const observedTime = z.iso.datetime({ precision: 3 });
+const snapshotPair = z.strictObject({
+  before_handover: nonblank,
+  before_v1_restart: nonblank,
+});
 const observationSchema = z.strictObject({
   mode: z.enum(['normal', 'forced']),
   pinned_v1_sha: sha,
@@ -18,6 +22,11 @@ const observationSchema = z.strictObject({
     v2_exclusion: nonblank,
     postgres_stopped: nonblank.optional(),
     temporal_stopped: nonblank.optional(),
+  }),
+  copied_state: z.strictObject({
+    journal: snapshotPair,
+    topic: snapshotPair,
+    offset: snapshotPair,
   }),
 });
 
@@ -34,11 +43,27 @@ runCheck(() => {
   if (observation.mode === 'forced' && (!evidence.postgres_stopped || !evidence.temporal_stopped)) {
     throw new Error('Missing rollback evidence: forced mode requires PostgreSQL and Temporal stop evidence');
   }
+  const observationDir = dirname(path);
   for (const [name, reference] of Object.entries(evidence)) {
     if (reference === undefined) continue;
-    const artifact = statSync(resolve(dirname(path), reference), { throwIfNoEntry: false });
+    const artifact = statSync(resolve(observationDir, reference), { throwIfNoEntry: false });
     if (!artifact?.isFile() || !artifact.size) {
       throw new Error(`Missing rollback evidence: ${name} requires a nonempty local artifact (${reference})`);
+    }
+  }
+  for (const [name, pair] of Object.entries(observation.copied_state)) {
+    const beforePath = resolve(observationDir, pair.before_handover);
+    const restartPath = resolve(observationDir, pair.before_v1_restart);
+    const before = statSync(beforePath, { bigint: true, throwIfNoEntry: false });
+    const restart = statSync(restartPath, { bigint: true, throwIfNoEntry: false });
+    if (!before?.isFile() || !restart?.isFile()) {
+      throw new Error(`Missing rollback evidence: ${name} requires two local snapshot files`);
+    }
+    if (before.dev === restart.dev && before.ino === restart.ino) {
+      throw new Error(`Invalid rollback evidence: ${name} snapshot references point to the same file`);
+    }
+    if (!readFileSync(beforePath).equals(readFileSync(restartPath))) {
+      throw new Error(`Invalid rollback evidence: ${name} snapshot bytes differ`);
     }
   }
 

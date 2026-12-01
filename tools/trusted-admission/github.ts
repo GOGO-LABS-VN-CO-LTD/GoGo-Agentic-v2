@@ -30,6 +30,11 @@ export type Run = z.infer<typeof runSchema>;
 export type Job = z.infer<typeof jobSchema>;
 
 const manifestLimit = 1024 * 1024;
+const retryableTransportCodes = new Set<string>([
+  'EAI_AGAIN', 'ENOTFOUND', 'ECONNABORTED', 'ECONNREFUSED', 'ECONNRESET', 'EPIPE',
+  'EHOSTUNREACH', 'ENETDOWN', 'ENETUNREACH', 'ETIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_SOCKET',
+]);
 const artifactSchema = z.object({
   id: numericId, name: z.string(), expired: z.boolean(), size_in_bytes: numericId,
   digest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
@@ -122,12 +127,14 @@ export class GitHub {
       // Each attempt uses a fresh signed URL and never sends the job token to storage.
       download = await fetch(location, { redirect: 'error', signal: AbortSignal.timeout(30_000) })
         .catch((error: unknown) => {
-          // Node fetch rejects a forbidden redirect or port with a TypeError, like transport failures.
-          if (error instanceof TypeError && error.cause instanceof Error &&
-              ['unexpected redirect', 'bad port'].includes(error.cause.message)) {
-            throw new Error('Artifact download failed');
+          if (error instanceof DOMException && error.name === 'TimeoutError') return undefined;
+          // Node fetch also uses TypeError for policy failures, including proxy authentication.
+          const cause = error instanceof TypeError ? error.cause : undefined;
+          if (cause instanceof Error && 'code' in cause && typeof cause.code === 'string' &&
+              retryableTransportCodes.has(cause.code)) {
+            return undefined;
           }
-          return undefined;
+          throw new Error('Artifact download failed');
         });
       if (download?.ok) break;
       if (download) {

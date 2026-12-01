@@ -22,7 +22,7 @@ const name = `admission-result-${run.run_attempt}`;
 const manifest = JSON.stringify({ controllerArtifact: { runId: 800, attempt: 1 } });
 const digest = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 
-function serveArtifact(t: TestContext, statuses: number[], listedDigest?: string) {
+function serveArtifact(t: TestContext, outcomes: (number | Error)[], listedDigest?: string) {
   const scratch = mkdtempSync(join(tmpdir(), 'admission-artifact-test-'));
   t.after(() => rmSync(scratch, { recursive: true, force: true }));
   const archive = join(scratch, 'artifact.zip');
@@ -62,9 +62,10 @@ function serveArtifact(t: TestContext, statuses: number[], listedDigest?: string
       return Promise.resolve(new Response(null, { status: 302, headers: { location: signedUrl(++redirects) } }));
     }
     assert.equal(request.url, signedUrl(redirects));
-    const status = statuses[downloads++];
-    assert.ok(status, 'Unexpected extra storage GET');
-    return Promise.resolve(new Response(status === 200 ? new Uint8Array(bytes) : null, { status }));
+    const outcome = outcomes[downloads++];
+    assert.ok(outcome, 'Unexpected extra storage GET');
+    if (outcome instanceof Error) return Promise.reject(outcome);
+    return Promise.resolve(new Response(outcome === 200 ? new Uint8Array(bytes) : null, { status: outcome }));
   });
 
   t.after(() => {
@@ -76,7 +77,7 @@ function serveArtifact(t: TestContext, statuses: number[], listedDigest?: string
       ]).flat(),
     ]);
   });
-  return { gh: new GitHub(), downloadCount: () => downloads };
+  return { gh: new GitHub(), redirectCount: () => redirects, downloadCount: () => downloads };
 }
 
 for (const statuses of [[503, 200], [503, 503, 200]]) {
@@ -94,6 +95,26 @@ void test('artifact stops after three storage 503 responses', async t => {
   const { gh, downloadCount } = serveArtifact(t, [503, 503, 503]);
   await assert.rejects(gh.artifact(run, name), { message: 'Artifact download failed' });
   assert.equal(downloadCount(), 3);
+});
+
+void test('artifact stops after one storage GET when fetch rejects on proxy 407', async t => {
+  const proxyError = Object.assign(new Error('Proxy response (407) !== 200 when HTTP Tunneling'), {
+    code: 'UND_ERR_ABORTED',
+  });
+  const failure = new TypeError('fetch failed', { cause: proxyError });
+  const { gh, redirectCount, downloadCount } = serveArtifact(t, [failure, failure, failure]);
+  await assert.rejects(gh.artifact(run, name), { message: 'Artifact download failed' });
+  assert.deepEqual([redirectCount(), downloadCount()], [1, 1]);
+});
+
+void test('artifact retries a storage fetch timeout and socket failure', async t => {
+  const timeout = new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+  const socketError = Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' });
+  const { gh, redirectCount, downloadCount } = serveArtifact(t, [
+    timeout, new TypeError('fetch failed', { cause: socketError }), 200,
+  ]);
+  assert.equal((await gh.artifact(run, name)).text, manifest);
+  assert.deepEqual([redirectCount(), downloadCount()], [3, 3]);
 });
 
 void test('artifact stops after the first download on a ZIP digest mismatch', async t => {

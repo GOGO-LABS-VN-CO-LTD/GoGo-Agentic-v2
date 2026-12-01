@@ -243,7 +243,7 @@ export async function bindTenantSettings(sql: Sql, context: TenantContext, reque
   head: JournalHead, deployment?: DeploymentBinding): Promise<void> {
   const { principal, scopeEpoch, sessionId } = context;
   requireContext(context, principal.scope, scopeEpoch);
-  requirePrincipalOrigin(context, deployment);
+  const { environmentId, policyDigest, externalDigest } = requirePrincipalOrigin(context, deployment);
   const purpose = id.parse(request.purpose);
   const action = z.enum(['read', 'export']).parse(request.action);
   const [kind, root, workspace, product] = scopeParts(principal.scope);
@@ -253,10 +253,11 @@ export async function bindTenantSettings(sql: Sql, context: TenantContext, reque
     set_config('v2.purpose', $7, true), set_config('v2.action', $8, true), set_config('v2.epoch', $9, true),
     set_config('v2.role', $10, true), set_config('v2.watermark', $11, true), set_config('v2.head', $12, true),
     set_config('v2.session', $13, true), set_config('v2.environment', $14, true),
-    set_config('v2.policy', $15, true), set_config('v2.channel', $16, true)`, [
+    set_config('v2.policy', $15, true), set_config('v2.channel', $16, true),
+    set_config('v2.external_digest', $17, true)`, [
     principal.subject.actorId, principal.subject.principalId, kind, root, workspace, product, purpose, action,
     String(scopeEpoch), principal.role, String(head.sequence), head.hash, sessionId,
-    deployment.environmentId, deployment.policyDigest, context.channel,
+    environmentId, policyDigest, context.channel, externalDigest,
   ]);
   if (request.order) {
     const { lineage, sequence, token } = request.order;
@@ -404,7 +405,7 @@ const recovery045Manifest: ReadonlyMap<string, string> = new Map([
 
 const recovery046Manifest: ReadonlyMap<string, string> = new Map([
   ...recovery045Manifest,
-  ['0046_company_finance_totals.sql', 'abb255344ca54c41d856516603b31f6da96bdefe080a369cbe59b87dcf50419a'],
+  ['0046_company_finance_totals.sql', '591c6215cb5ad580fed9d66f84bf81503d03cb42ca456d1a1024e7713c3417c8'],
 ]);
 
 const registryRecoveryCuts = {

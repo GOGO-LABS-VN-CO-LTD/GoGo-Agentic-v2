@@ -260,11 +260,13 @@ void test('BrokerUsesOnlyVerifiedBindingsAndTransactionLocalSettings', async () 
   assert.equal(await broker.run(owner, { purpose: 'review', action: 'export' }, () => Promise.resolve(17)), 17);
   assert.equal(calls[0]?.statement, 'BEGIN');
   assert.deepEqual(calls[1]?.parameters, ['0', genesis.hash]);
-  assert.equal(calls[2]?.statement.match(/set_config\([^)]*, true\)/g)?.length, 16);
+  assert.equal(calls[2]?.statement.match(/set_config\([^)]*, true\)/g)?.length, 17);
+  assert.match(calls[2]?.statement ?? '', /set_config\('v2\.external_digest', \$17, true\)/);
   assert.deepEqual(calls[2]?.parameters.slice(0, 8),
     [owner.principal.subject.actorId, owner.principal.subject.principalId, 'organization',
       gogo.organizationId, gogo.workspaceId, gogo.productId, 'review', 'export']);
-  assert.deepEqual(calls[2]?.parameters.slice(13), [fixtureDeployment.environmentId, fixturePolicyDigest, owner.channel]);
+  assert.deepEqual(calls[2]?.parameters.slice(13),
+    [fixtureDeployment.environmentId, fixturePolicyDigest, owner.channel, sha256('owner')]);
   assert.equal(calls[3]?.statement, 'COMMIT');
   const order = { lineage: '5fc65669-dc09-4abe-9c62-e4f39bf9f599', sequence: 5, token: genesis.hash };
   await broker.run(owner, { purpose: 'command', action: 'read', order }, () => Promise.resolve());

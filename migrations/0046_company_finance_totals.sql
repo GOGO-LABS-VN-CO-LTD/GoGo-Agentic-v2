@@ -26,6 +26,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp A
         WHERE b.scope_id = v2.selected_scope()
           AND b.actor_id = v2.setting('actor') AND b.principal_id = v2.setting('principal')
           AND b.channel = v2.setting('channel') AND b.active AND b.epoch::text = v2.setting('epoch')
+          AND b.external_digest = v2.setting('external_digest')
           AND (v2.setting('role') = 'admin') = (b.named_by IS NOT NULL)
       ) AS allowed
   ), products AS (
@@ -41,6 +42,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp A
       SELECT 1 FROM v2.identity_bindings b
       WHERE (b.scope_id, b.principal_id, b.actor_id) = (m.scope_id, m.principal_id, m.actor_id)
         AND b.channel = v2.setting('channel') AND b.active AND b.epoch = m.epoch
+        AND b.external_digest = v2.setting('external_digest')
         AND (m.role = 'admin') = (b.named_by IS NOT NULL)
     )
   )

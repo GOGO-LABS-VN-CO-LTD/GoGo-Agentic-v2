@@ -147,6 +147,12 @@ async function write(ctx: Ctx, existing: CheckRun | undefined, decision: Decisio
   return back;
 }
 
+function matchesCanonicalReadBack(ctx: Ctx, run: CheckRun, back: CheckRun): boolean {
+  return back.id === run.id && authenticCheck(back, ctx.policy.appId, ctx.subject, run.name, ctx.checks.repoApi) &&
+    back.status === run.status && back.conclusion === run.conclusion && back.external_id === canonicalExternalId &&
+    back.output.summary === run.output.summary;
+}
+
 /** Lower every canonical check to a blocking result; create one if none exists. */
 export async function lower(ctx: Ctx, reason: string, meta: Pick<DecideOptions, 'request' | 'pullRequest'> = {},
   recovery?: Recovery,
@@ -170,9 +176,7 @@ export async function lower(ctx: Ctx, reason: string, meta: Pick<DecideOptions, 
       JSON.stringify(decision?.request) === JSON.stringify(meta.request);
     if (run.status === status && run.conclusion === conclusion && decision && !decision.admit && pendingUnchanged) {
       const back = await ctx.checks.get(run.id);
-      if (back.id !== run.id || !authenticCheck(back, ctx.policy.appId, ctx.subject, run.name, ctx.checks.repoApi) ||
-          back.status !== status || back.conclusion !== conclusion || back.external_id !== canonicalExternalId ||
-          back.output.summary !== run.output.summary) throw new Error('Lowered check read-back failed');
+      if (!matchesCanonicalReadBack(ctx, run, back)) throw new Error('Lowered check read-back failed');
       await recordDecision(ctx, back, decision);
       last = decision;
       continue;
@@ -479,8 +483,17 @@ async function inspectSweep(ctx: Ctx, activePolicyDigest: string, currentBase?: 
   const { canonical } = await canonicalChecks(ctx);
   const [current] = canonical;
   if (!current) return { result: 'absent' };
-  if (canonical.length > 1 || !current.decision) {
-    return { result: 'lowered', reason: 'ambiguous canonical check; reconcile required' };
+  const ambiguous = { result: 'lowered', reason: 'ambiguous canonical check; reconcile required' } as const;
+  if (canonical.length > 1) {
+    if (canonical.some(({ run, decision }) =>
+      run.status !== 'completed' || run.conclusion !== 'failure' || decision?.admit !== false)) return ambiguous;
+    for (const { run } of canonical) {
+      if (!matchesCanonicalReadBack(ctx, run, await ctx.checks.get(run.id))) return ambiguous;
+    }
+    return { result: 'kept' };
+  }
+  if (!current.decision) {
+    return ambiguous;
   }
   const { run, decision } = current;
   const waitingForReview = run.status === 'queued' && run.conclusion === null && decision.reason === draftPending;

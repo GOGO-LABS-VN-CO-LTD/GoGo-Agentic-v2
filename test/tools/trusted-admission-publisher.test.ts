@@ -24,7 +24,7 @@ import {
 import type { Ctx, Dispatch } from '../../tools/trusted-admission/publisher.ts';
 import * as publisher from '../../tools/trusted-admission/publisher.ts';
 import { markPending, onExecutorCompletion, reconcile, withLock } from '../../tools/trusted-admission/publisher.ts';
-import { history, intentSchema, jobTimeoutMinutes, leaseMs, opsName, readOps, requireLease } from '../../tools/trusted-admission/queue.ts';
+import { history, intentSchema, jobTimeoutMinutes, leaseMs, opsName, readOps, requireLease, unresolvedIntents } from '../../tools/trusted-admission/queue.ts';
 
 // Offline unit tests. Every assumption about GitHub behaviour here (PATCH of a completed check,
 // app.id on read-back, filter=all listing, token scoping, dispatch actor fields) is a fake and
@@ -71,6 +71,11 @@ class FakeChecks implements ChecksApi {
   canonicalWrites = 0;
   writeLog: CheckWrite['conclusion'][] = [];
   private next = 1000;
+
+  constructor(seed: CheckRun[] = []) {
+    this.runs = seed.map(run => ({ ...structuredClone(run), headSha: run.head_sha }));
+    this.next = Math.max(this.next, ...seed.map(run => run.id + 1));
+  }
 
   insert(sha: string, body: CheckWrite, app = appId): CheckRun {
     const run = {
@@ -1519,9 +1524,10 @@ void test('F07 remainder: confirmation and sweep both reject a superseded approv
   }
 });
 
-function seedIntent(checks: FakeChecks, leaseUntil: Date, opId = 'd'.repeat(32)) {
-  checks.insert(candidate, { name: opsName('develop'), external_id: `intent:${opId}`, title: 'intent',
-    conclusion: 'neutral', summary: JSON.stringify({ schemaVersion: 1, type: 'intent', opId, ...subject,
+function seedIntent(checks: FakeChecks, leaseUntil: Date, bound = subject) {
+  const opId = 'd'.repeat(32);
+  checks.insert(bound.candidateSha, { name: opsName(bound.target), external_id: `intent:${opId}`, title: 'intent',
+    conclusion: 'neutral', summary: JSON.stringify({ schemaVersion: 1, type: 'intent', opId, ...bound,
       operation: 'publish', request: null, leaseUntil: leaseUntil.toISOString() }) });
   return opId;
 }
@@ -2081,6 +2087,94 @@ void test('#238 scheduled publisher sweeps the same canonical check within the c
   assert.ok(tick.getTime() - deadline.getTime() <= 60 * 60_000, `Next tick for ${cron}: ${tick.toISOString()} exceeds 60 minutes`);
   assert.ok(admitted.approval && tick.getTime() < Date.parse(admitted.approval.expiresAt));
   assert.equal(tick.toISOString(), '2026-11-22T15:07:00.000Z');
+});
+
+void test('#248 scheduled sweep keeps blocked duplicates without writes and recovers an interrupted intent', async t => {
+  const checkout = publisherCheckout(t);
+  const cron = publisherCron();
+  const pinned = loadApprovalPolicy();
+  const { ctx, checks, clock } = setup(t0, pinned);
+  const repositoryId = realController.repository.id;
+  const bound = { ...ctx, subject: { ...ctx.subject, repositoryId } };
+  const digest = policyDigestAt(checkout.repo, checkout.revision);
+  const verified = receipt(false, { policySha: checkout.revision, baseSha: checkout.revision,
+    mergeBaseSha: checkout.revision, policyDigest: digest, targetDigest: digest, proposedDigest: digest });
+  verified.binding.repositoryId = repositoryId;
+  const admitted = await pub(bound, verified);
+  assert.equal(admitted.admit, true);
+  const name = canonicalName('develop');
+  const original = checks.canonical()[0]!;
+  const duplicate = checks.insert(candidate, { name, external_id: 'canonical', conclusion: 'success',
+    title: 'Admitted', summary: JSON.stringify(admitted) });
+  const assertBlocked = (runs: CheckRun[]) => {
+    const canonical = runs.filter(run => run.name === name);
+    assert.deepEqual(canonical.map(run => run.id), [original.id, duplicate.id]);
+    for (const run of canonical) {
+      assert.equal(run.status, 'completed');
+      assert.equal(run.conclusion, 'failure');
+      assert.equal(decisionOf(run).admit, false);
+    }
+  };
+  const run = (seed: CheckRun[], now: Date) => publisherRun(t, [], {}, {
+    eventName: 'schedule', event: { schedule: cron }, checkout, seed, now, master: 'b'.repeat(40),
+    open: { develop: [{ number: verified.binding.pullRequest, head: { sha: candidate } }] },
+  });
+  const journal = (runs: CheckRun[]) => readOps({ ...bound, checks: new FakeChecks(runs) });
+  const journalCounts = (ops: Awaited<ReturnType<typeof readOps>>) => ({
+    intent: ops.filter(({ op }) => op.type === 'intent').length,
+    done: ops.filter(({ op }) => op.type === 'done').length,
+  });
+
+  const firstTick = nextSweepTick(cron, t0);
+  const first = run(checks.runs.map(entry => checkRunSchema.parse(entry)), firstTick);
+  assert.equal(first.result.status, 0, first.result.stderr);
+  assert.match(first.result.stdout, /"result":"lowered"/);
+  assertBlocked(first.runs);
+  const baseline = await journal(first.runs);
+  assert.deepEqual(unresolvedIntents(baseline), []);
+  const counts = journalCounts(baseline);
+  t.diagnostic(`first tick: checks ${original.id}, ${duplicate.id} completed/failure; ${counts.intent} intents, ${counts.done} done, 0 open`);
+
+  let runs = first.runs;
+  let tick = firstTick;
+  for (let repeat = 1; repeat <= 3; repeat++) {
+    tick = nextSweepTick(cron, tick);
+    const repeated = run(runs, tick);
+    assert.equal(repeated.result.status, 0, repeated.result.stderr);
+    assertBlocked(repeated.runs);
+    const ops = await journal(repeated.runs);
+    const current = journalCounts(ops);
+    t.diagnostic(`repeat ${repeat}: Δintent=${current.intent - counts.intent}, Δdone=${current.done - counts.done}, checkWrites=${repeated.checkWrites}`);
+    assert.deepEqual(current, counts, `repeat ${repeat} added journal entries`);
+    assert.equal(repeated.checkWrites, 0);
+    assert.match(repeated.result.stdout, /"result":"kept"/);
+    for (const { url } of [original, duplicate]) assert.ok(repeated.log.includes(`GET ${url}`));
+    runs = repeated.runs;
+  }
+
+  clock.now = tick;
+  const snapshot = new FakeChecks(runs);
+  await reconcile({ ...bound, checks: snapshot }, executor => {
+    assert.deepEqual(executor, verified.executorArtifact);
+    return Promise.resolve(verified);
+  });
+  const retired = await snapshot.get(original.id);
+  assert.equal(retired.name, 'trusted-admission-retired/develop');
+  assert.equal(retired.conclusion, 'failure');
+  assert.deepEqual(snapshot.canonical().map(entry => entry.id), [duplicate.id]);
+  t.diagnostic(`reconcile: retired ${original.id} with failure, canonical ${duplicate.id}`);
+
+  const interrupted = new FakeChecks(first.runs);
+  const opId = seedIntent(interrupted, firstTick, bound.subject);
+  const recovered = run(interrupted.runs, nextSweepTick(cron, firstTick));
+  assert.equal(recovered.result.status, 0, recovered.result.stderr);
+  assertBlocked(recovered.runs);
+  const recoveredOps = await journal(recovered.runs);
+  const done = recoveredOps.map(({ op }) => op).find(op => op.type === 'done' && op.reconciled.includes(opId));
+  assert.ok(done?.type === 'done');
+  assert.deepEqual(done.reconciled, [opId]);
+  assert.deepEqual(unresolvedIntents(recoveredOps), []);
+  t.diagnostic(`recovery: done.reconciled=${opId}, both duplicates still blocking`);
 });
 
 void test('Fable240 F-01 a failed PR leaves later develop and master sweeps running, then the tick fails', async t => {

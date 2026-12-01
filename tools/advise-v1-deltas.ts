@@ -9,6 +9,13 @@ import { compareV1HistoryWithGit, readV1Git, readV1History, v1Baseline } from '.
 const g1Start = '9faf52cbc2ea5dc9e1dcf24a2e141eed88f2b469';
 const g1Watermark = '93e33d7e46cfb444adac8e53ec07478545569146';
 const issueNumber = z.int().positive();
+const pullRequestId = z.string().regex(/^#[1-9]\d*$/);
+// Items explicitly marked open in GoGo-Agentic#241 as of the cutoff.
+const retrospectiveItems = [
+  { v1_issue: 222, v2_issue: '#20', v1_pr: '#226' },
+  { v1_issue: 227, v2_issue: '#20', v1_pr: '#230' },
+  { v1_issue: 240, v2_issue: '#19', v1_pr: null },
+];
 const issueQueryResult = z.strictObject({ query: nonblank, issue_numbers: z.array(issueNumber) });
 const githubIssueSnapshotSchema = z.strictObject({
   repository: z.literal(v1Repository),
@@ -84,13 +91,19 @@ const packetSchema = z.strictObject({
       v1_issue: issueNumber,
       v2_issue: issueId.nullable(),
       disposition: z.string().trim(),
+      crosswalk: z.array(z.strictObject({
+        v1_issue: issueNumber,
+        v2_issue: issueId,
+        v1_pr: pullRequestId.nullable(),
+        replay: nonblank,
+      })).optional(),
     })),
   }),
   paths_from_a1: z.array(pathChange),
   paths_from_g1_start: z.array(pathChange),
   vectors: z.array(z.strictObject({
     v1_commit: sha,
-    v1_pr: z.string().regex(/^#[1-9]\d*$/),
+    v1_pr: pullRequestId,
     parity_id: nonblank,
     v2_issue: issueId,
     caller: nonblank,
@@ -175,7 +188,9 @@ function verifyIssues(docs: string, cutoff: string, snapshot: Packet['issue_snap
   const inheritedSources = new Set(stillOpen.map((number) => `${v1Repository}#${number}`));
   const { rows } = readJson(join(docs, 'parity/v1-parity-inventory.json'), parityIssueRows);
   const inherited = rows.filter((row) => row.source_kind === 'open_v1_issue' && inheritedSources.has(row.source));
-  compareSets(inherited.map(({ source }) => source), inheritedSources, 'Inherited V1 issue mappings');
+  const sources = inherited.map(({ source }) => source);
+  unique(sources, 'Inherited V1 issue mappings');
+  compareSets(sources, inheritedSources, 'Inherited V1 issue mappings');
   for (const { source, accountable_v2_issue } of inherited) {
     verifyV2Issue(docs, source, accountable_v2_issue);
   }
@@ -184,8 +199,41 @@ function verifyIssues(docs: string, cutoff: string, snapshot: Packet['issue_snap
     if (v2_issue === null) throw new Error(`${source} needs an accountable V2 issue`);
     verifyV2Issue(docs, source, v2_issue);
     const detail = /^(?:must port|replacement evidence):\s+(.+)$/i.exec(disposition)?.[1];
-    if (!detail || /^(?:pending|tbd|todo|tba|placeholder|n\/a|none|unknown)\b/i.test(detail)) {
+    if (!detail || !hasDispositionDetail(detail)) {
       throw new Error(`${source} disposition must identify behavior to port or replacement evidence`);
+    }
+  }
+}
+
+function hasDispositionDetail(detail: string): boolean {
+  if (/^(?:pending|tbd|todo|tba|placeholder|n\/a|none|unknown)\b/i.test(detail)) return false;
+  const issueLink = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:issues|pull)\/\d+(?:[?#][^\s)]*)?/gi;
+  const prose = detail
+    .replace(/\[[^\]]*\]\((https?:\/\/[^\s)]+)\)/gi, '$1')
+    .replace(issueLink, ' ')
+    .replace(/(?:[\w.-]+\/[\w.-]+)?#\d+\b/g, ' ')
+    .replace(/[\s\p{P}\p{S}]+/gu, ' ')
+    .trim();
+  return !/^(?:(?:see|also|refer|to|tracked|in|by|handled|under|v1|v2|issues?|pr|and|or|for|details)\b\s*)*$/i.test(prose);
+}
+
+function verifyRetrospectiveCrosswalk(snapshot: Packet['issue_snapshot'], vectors: Packet['vectors']): void {
+  const issue = snapshot.newly_open.find(({ v1_issue }) => v1_issue === 241);
+  const label = 'V1 issue #241 retrospective crosswalk';
+  if (issue?.v2_issue !== '#2' || !issue.crosswalk) {
+    throw new Error(label + ' is required under V2 #2');
+  }
+  const numbers = issue.crosswalk.map(({ v1_issue }) => v1_issue);
+  unique(numbers, label);
+  compareSets(numbers, retrospectiveItems.map(({ v1_issue }) => v1_issue), label);
+  for (const item of retrospectiveItems) {
+    const entry = issue.crosswalk.find(({ v1_issue }) => v1_issue === item.v1_issue);
+    const source = snapshot.newly_open.find(({ v1_issue }) => v1_issue === item.v1_issue);
+    const vector = vectors.find(({ v1_pr }) => v1_pr === item.v1_pr);
+    if (!entry || entry.v2_issue !== item.v2_issue || entry.v2_issue !== source?.v2_issue ||
+        entry.v1_pr !== item.v1_pr || (item.v1_pr !== null && vector?.v2_issue !== entry.v2_issue) ||
+        !hasDispositionDetail(entry.replay)) {
+      throw new Error(label + ' has an invalid owner or replay for V1 #' + item.v1_issue);
     }
   }
 }
@@ -252,6 +300,7 @@ function verifyG1(root: string, docs: string, markdown: string, path: string): v
   verifyPaths(root, g1Start, packet.paths_from_g1_start, 'G1 paths from delta start');
   verifyIssues(docs, packet.cutoff, packet.issue_snapshot);
   verifyVectors(root, markdown, packet.vectors);
+  verifyRetrospectiveCrosswalk(packet.issue_snapshot, packet.vectors);
   console.log(JSON.stringify(packet, null, 2));
 }
 

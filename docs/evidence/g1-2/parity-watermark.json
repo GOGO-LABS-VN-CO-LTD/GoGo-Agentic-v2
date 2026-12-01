@@ -34,7 +34,27 @@
       {
         "v1_issue": 241,
         "v2_issue": "#2",
-        "disposition": "must port: Track the retrospective crosswalk in V2 #2. Route V1 #222 to V2 #20 (V1 PR #226: AWS expiry during local checks and single checkpoint resume), V1 #227 to V2 #20 (V1 PR #230: exact-head CI failure, reviewed fix, single flaky rerun or Owner contract decision), and V1 #240 to V2 #19 (trusted preflight: load timeout versus assertion failure, host-load evidence and bounded retry). Reconcile these entries against the original retrospective before recording the crosswalk as complete."
+        "disposition": "must port: Track the replay obligations for every item marked open in the original retrospective at cutoff (https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic/issues/241). Replay receipts remain due under the accountable V2 issues.",
+        "crosswalk": [
+          {
+            "v1_issue": 222,
+            "v2_issue": "#20",
+            "v1_pr": "#226",
+            "replay": "Expire AWS during a local check. Let the check finish and pause AWS-dependent steps. Restore AWS and resume the verified PR-update checkpoint once without Owner intervention or quarantine solely for expiry."
+          },
+          {
+            "v1_issue": 227,
+            "v2_issue": "#20",
+            "v1_pr": "#230",
+            "replay": "Fail CI on the published Goal head. Verify a reviewed fix for a diff-related failure, one rerun for a flaky job with a green matching base job, and an Owner question for a contract decision or the same failure twice."
+          },
+          {
+            "v1_issue": 240,
+            "v2_issue": "#19",
+            "v1_pr": null,
+            "replay": "Run trusted preflight under high load with timeout-only failures. Record host load and classify check_load_timeout. Retry when load drops within the configured limit and notify the Owner if exhausted. With a real assertion failure, keep the ordinary check failure path."
+          }
+        ]
       },
       {
         "v1_issue": 242,

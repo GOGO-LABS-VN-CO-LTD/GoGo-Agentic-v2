@@ -98,10 +98,11 @@ async function legacyAggregate(gh: GitHub, id: number, binding: RequestManifest[
   const registered = z.object({ id: numericId, path: z.literal('.github/workflows/ci.yml') })
     .parse(await gh.json('actions/workflows/ci.yml'));
   const run = await gh.run(id);
+  assert.equal(run.id, id);
   assert.equal(run.repository.id, gh.context.id);
   assert.equal(run.head_repository.id, gh.context.id);
   assert.equal(run.head_sha, binding.candidateSha);
-  assert.equal(run.workflow_id, registered.id);
+  assert.equal(run.workflow_id, registered.id, 'Legacy CI workflow producer identity mismatch');
   assert.equal(run.event, 'pull_request');
   assert.equal(run.status, 'completed');
   requireLegacyPullRequest(run, binding);
@@ -121,10 +122,11 @@ async function protectedExecutor(gh: GitHub, id: number, revision: string) {
   const registered = z.object({ id: numericId, path: z.literal(path) })
     .parse(await gh.json('actions/workflows/trusted-admission-executor.yml'));
   const run = await gh.run(id);
+  assert.equal(run.id, id);
   assert.equal(run.repository.id, gh.context.id);
   assert.equal(run.head_repository.id, gh.context.id);
   assert.equal(run.head_sha, revision);
-  assert.equal(run.workflow_id, registered.id);
+  assert.equal(run.workflow_id, registered.id, 'Executor workflow producer identity mismatch');
   assert.ok(run.path === path || run.path === `${path}@develop` || run.path === `${path}@refs/heads/develop`);
   assert.equal(run.event, 'workflow_run');
   assert.equal(run.status, 'completed');
@@ -133,6 +135,32 @@ async function protectedExecutor(gh: GitHub, id: number, revision: string) {
 }
 
 const gateFault = /^(?:Missing successful host gate|Executor gate artifact binding mismatch)$/;
+
+async function aggregateEvidence(gh: GitHub, revision: string, binding: RequestManifest['binding'], policy: Policy,
+  inputs: Pick<z.infer<typeof inputsSchema>, 'evidence_run' | 'incomplete_run' | 'control_run'>) {
+  const slots = expectedSlots(policy, { scope: 'full' });
+  assert.equal(binding.scope, 'full');
+  let baseline = null;
+  if (inputs.evidence_run || binding.target !== 'develop') {
+    const id = runId.parse(inputs.evidence_run);
+    baseline = await legacyAggregate(gh, id, binding, policy, fixtures.mixed);
+    await assert.rejects(verifyExecution(gh, revision, id, baseline.attempt), /Workflow producer identity/);
+  }
+  const incompleteId = runId.parse(inputs.incomplete_run);
+  const controlId = runId.parse(inputs.control_run);
+  assert.notEqual(incompleteId, controlId);
+  const negative = await proofNegative(gh, revision, incompleteId, binding);
+  await assert.rejects(verifyExecution(gh, revision, negative.runId, negative.attempt));
+  const controlRun = await protectedExecutor(gh, controlId, revision);
+  const control = await verifyExecution(gh, revision, controlRun.id, controlRun.run_attempt);
+  assert.deepEqual(control.binding, binding);
+  assert.deepEqual(control.verifiedJobs.map(job => job.slot), slots);
+  await requireCurrentBinding(gh, binding);
+  return { roster: slots, baseline, negative, control,
+    failBefore: baseline ? 'legacy integration aggregate and a protected executor missing a gate proof were insufficient' :
+      'a protected executor missing a gate proof was insufficient',
+    passAfter: 'protected verifier accepted only the receipt with every gate of the protected roster' };
+}
 
 /**
  * Proof-negative: a protected executor attempt that ran exactly this fixture's request and still
@@ -408,28 +436,12 @@ async function main() {
     return write('PASS', evaluated);
   }
 
-  const id = runId.parse(inputs.evidence_run);
   if (scenario === 'aggregate-only') {
     assert.equal(name, 'mixed', 'aggregate-only requires the full-roster fixture');
-    assert.deepEqual(slots, policy.roster.map(gate => gate.slot));
-    const baseline = await legacyAggregate(gh, id, binding, policy, fixture);
-    await assert.rejects(verifyExecution(gh, revision, id, baseline.attempt), /Workflow producer identity/);
-    const incompleteId = runId.parse(inputs.incomplete_run);
-    const negative = await proofNegative(gh, revision, incompleteId, binding);
-    await assert.rejects(verifyExecution(gh, revision, negative.runId, negative.attempt));
-    const controlId = runId.parse(inputs.control_run);
-    assert.notEqual(incompleteId, controlId);
-    const controlRun = await protectedExecutor(gh, controlId, revision);
-    const control = await verifyExecution(gh, revision, controlRun.id, controlRun.run_attempt);
-    assert.deepEqual(control.binding, binding);
-    assert.deepEqual(control.verifiedJobs.map(job => job.slot), slots);
-    await requireCurrentBinding(gh, binding);
-    return write('PASS', { ...evaluated, roster: slots, baseline, negative, control,
-      failBefore: 'legacy integration aggregate and a protected executor missing a gate proof were insufficient',
-      passAfter: 'protected verifier accepted only the receipt with every gate of the protected roster' });
+    return write('PASS', { ...evaluated, ...await aggregateEvidence(gh, revision, binding, policy, inputs) });
   }
 
-  const receipt = await verifyExecution(gh, revision, id, 1);
+  const receipt = await verifyExecution(gh, revision, runId.parse(inputs.evidence_run), 1);
   assert.deepEqual(receipt.binding, binding);
   assert.deepEqual(receipt.verifiedJobs.map(job => job.slot), slots);
   return write('PASS', { ...evaluated, receipt });

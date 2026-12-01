@@ -39,7 +39,7 @@ void test('I-GATE-1 workflow_block is unreachable from the public command schema
 // G4S5-F-01 class (b), SA disposition (fable-g4s5-f01-dispositions.md, owners per design Revision 3.8): these registry rows
 // have no production caller. test/integration/s5-policy.ts proves each is denied by PolicyGate on PostgreSQL; this guard fails
 // as soon as source could call one, so the row moves to class (a) with an executed allow and deny in the same change.
-const UNWIRED = ['agent.use', 'connector.read', 'cli.read', 'repository.read', 'model.dispatch', 'handoff.send', 'handoff.accept',
+const UNWIRED = ['cli.read', 'repository.read', 'model.dispatch', 'handoff.send', 'handoff.accept',
   'handoff.reassign', 'handoff.complete', 'objection.close'] as const;
 const GATE_CALLS = ['ingressRequest(', 'adminRequest(', '.authorize(', 'authorizeIn(', 'checkIn('] as const;
 // Gate call sites in src/ at the pinned base, per file and pattern. Re-pinning requires the class (a) case in the same change.
@@ -47,7 +47,8 @@ const PINNED_GATE_CALLS: Readonly<Record<string, Readonly<Partial<Record<typeof 
   // G4 S6a-1: evidence.read (class (a)); allow and deny executed in test/integration/s6a1-brain.ts.
   'brain/authority.ts': { 'ingressRequest(': 1, '.authorize(': 1 },
   'brain/call.ts': { '.authorize(': 1 },
-  'context/collection.ts': { 'ingressRequest(': 1, 'authorizeIn(': 1 },
+  'context/collection.ts': { 'ingressRequest(': 2, 'authorizeIn(': 2 },
+  'execution/adapter.ts': { 'checkIn(': 1 },
   'execution/index.ts': { '.authorize(': 1 },
   'persistence/brain.ts': { 'ingressRequest(': 2, '.authorize(': 2 },
   'persistence/commands.ts': { 'ingressRequest(': 1, 'authorizeIn(': 1 },
@@ -83,13 +84,13 @@ void test('I-GATE-1 class (b): no source outside the registry names an unwired o
 // G4S5-F-13: an operation ID can be built at run time without any fixed prefix (`${family}.read`), so the guard reads every
 // runtime template literal and string concatenation in src/ (a type-level template is a different node and builds no ID) and
 // keeps those whose static parts fit a registry operation ID. The registry file defines the telegram rows and is excluded.
-// Pinned, reviewed list: the telegram dispatch is the only one passed as an operation (statement at review-ingress.ts:372-373);
+// Pinned, reviewed list: the telegram dispatch is the only one passed as an operation (statement at review-ingress.ts:445-446);
 // the other three build a review callback token and a container name, never an operation.
 const BUILT_IDS = [
   'launcher/docker.ts: `${z.string().regex(/^[a-z][a-z0-9-]{2,40}$/).parse(this.config.egressPrefix)}-${provider}`',
   'persistence/commands.ts: `${ticket.reviewId}.${command.token}`',
   'planning/review-ingress.ts: `${ticket.reviewId}.${button.token}`',
-  'planning/review-ingress.ts:372: `telegram.command.${update.command.slice(1)}`',
+  'planning/review-ingress.ts:445: `telegram.command.${update.command.slice(1)}`',
 ];
 const TELEGRAM_DISPATCH = '`telegram.command.${update.command.slice(1)}`';
 const REGISTERED = OPERATION_REGISTRY.map(row => row.operationId);
@@ -133,10 +134,10 @@ void test('I-GATE-1 class (b): no run-time expression outside the pinned list ca
 // The guard itself: a dynamic prefix, a dynamic suffix and a concatenation are all read as able to build an unwired operation.
 void test('I-GATE-1 class (b): the guard reads templates and concatenations without a fixed prefix', () => {
   const unwired = (source: string) => builtOperationIds('probe.ts', source).flatMap(found => found.unwired);
-  assert.deepEqual(unwired('const family = "cli"; export const operation = `${family}.read`;'), ['connector.read', 'cli.read', 'repository.read']);
+  assert.deepEqual(unwired('const family = "cli"; export const operation = `${family}.read`;'), ['cli.read', 'repository.read']);
   assert.deepEqual(unwired('const verb = "send"; export const operation = `handoff.${verb}`;'),
     ['handoff.send', 'handoff.accept', 'handoff.reassign', 'handoff.complete']);
-  assert.deepEqual(unwired('const family = "cli"; export const operation = family + ".read";'), ['connector.read', 'cli.read', 'repository.read']);
+  assert.deepEqual(unwired('const family = "cli"; export const operation = family + ".read";'), ['cli.read', 'repository.read']);
   assert.deepEqual(unwired('const name = "x"; export const operation = `telegram.command.${name}`;'), []);
   assert.deepEqual(builtOperationIds('probe.ts', 'export type Operation = `${"cli" | "connector"}.read`; export const text = `failed: ${1}`;'), []);
 });

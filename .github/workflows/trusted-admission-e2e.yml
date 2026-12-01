@@ -22,7 +22,7 @@ on:
         type: choice
         options: [develop, master]
       evidence_run:
-        description: Executor run ID for receipt, or legacy CI run ID for aggregate-only
+        description: Executor run ID for receipt. For aggregate-only, legacy CI run ID (optional on develop).
         type: string
       incomplete_run:
         description: Protected executor run of the same PR and SHA with a failed host gate for aggregate-only

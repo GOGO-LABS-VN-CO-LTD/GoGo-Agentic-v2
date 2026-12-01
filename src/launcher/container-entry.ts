@@ -28,6 +28,9 @@ function parseEntry([mode, ...args]: string[]) {
       if (args.length > 1) throw new Error('invalid_container_arity');
       if (value !== 'claude' && value !== 'codex') throw new Error('invalid_provider');
       return [mode, value] as const;
+    case 'g5-agent':
+      if (value !== 'codex') throw new Error('invalid_cli');
+      return [mode, value, argv] as const;
     case 'agent':
       if (value !== 'claude' && value !== 'codex') throw new Error('invalid_cli');
       return [mode, value, argv] as const;
@@ -111,7 +114,7 @@ if (mode === 'credential-hold') {
   serveProxy(value);
 } else if (mode === 'probe') {
   await probeProxy();
-} else if (mode === 'agent') {
+} else if (mode === 'agent' || mode === 'g5-agent') {
   const binary = value;
   let token: string | undefined;
   try {
@@ -141,7 +144,8 @@ if (mode === 'credential-hold') {
     }
   }
   symlinkSync(PROVIDER_AUTH_MOUNT, binary === 'claude' ? '/scratch/claude/.credentials.json' : '/scratch/codex/auth.json');
-  const child = spawn('timeout', ['-s', 'TERM', '-k', '3', '40', binary, ...argv], { stdio: 'inherit', env });
+  const child = mode === 'g5-agent' ? spawn(binary, argv, { stdio: 'inherit', env })
+    : spawn('timeout', ['-s', 'TERM', '-k', '3', '40', binary, ...argv], { stdio: 'inherit', env });
   try {
     const [code] = await once(child, 'exit') as [number | null];
     process.exitCode = code === PRE_TURN_AUTH_EXIT ? 1 : code ?? 124;

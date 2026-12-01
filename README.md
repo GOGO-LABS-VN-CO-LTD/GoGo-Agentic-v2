@@ -11,3 +11,24 @@ The [foundation records](docs/README.md) cover the TypeScript workspace, offline
 
 Blacksmith runs candidate CI, including `scope`, `v2`, the eight shards in `tools/ci-shards.ts` and the `integration` aggregate.
 On pull requests, CI uses the changed paths to select checks for the candidate SHA. ADRs, `dev/` and root Markdown other than `README.md` can skip both checks. Other docs and unit-test-only changes run `v2`. Runtime, CI and unclassified changes also run all integration shards. The `integration` check reports success for a scope-approved skip. Pushes to `develop` or `master` and manual dispatches select the full suite. See [ADR 0002](docs/adr/0002-workspace-and-ci.md).
+
+### G5 sandbox execution on the executor host
+
+Run the execution entry as `gogo-exec`. A trusted Node preload registers an
+`ExecutionHostDeployment` through `configureExecutionDeployment` in
+`src/entry/execution-config.ts`. The preload supplies the database, principal
+verifier, approved request, workspace binding and pinned runtime. The request
+JSON supplies only the invocation to match against that binding.
+
+```sh
+export G5_GITHUB_APP_ID=5992876
+export G5_GITHUB_INSTALLATION_ID=187497840
+export G5_GITHUB_REPOSITORY_ID=1476144936
+export G5_GITHUB_PRIVATE_KEY_PATH=/Users/gogo-exec/.config/gogo/sandbox-app.pem
+export G5_DOCKER_SOCKET=unix:///Users/gogo-exec/.colima/g5/docker.sock
+node --import tsx --import /path/to/trusted-g5-deployment.mjs src/entry/execution.ts /path/to/request.json
+```
+
+Keep the PEM at mode `0600` on the host outside the Colima mount. The entry
+keeps its default deny policy until the preload, host settings and key are
+available.

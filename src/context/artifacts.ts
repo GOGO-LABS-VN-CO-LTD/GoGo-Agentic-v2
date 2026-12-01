@@ -271,19 +271,22 @@ async function recoverGoalArtifact(recovery: GoalArtifactRecovery, reader: Artif
     return { binding, reader, bindAfterCollection };
   }
   const { entry: expected, ...authority } = proof;
-  const request = { context, binding, sql, signal };
-  const before = await reader.observe(request);
-  const bytes = await reader.read(request);
-  const after = await reader.observe(request);
-  if (Date.parse(before.collectedAt) > Date.now() || Date.parse(before.freshUntil) <= Date.now()
-      || bytes.byteLength > 128 * 1024 || before.lineage.some(entry => entry.scope.kind === 'personal_domain')
-      || canonicalDigest(before) !== canonicalDigest(after)) return undefined;
-  const [manifest] = provenanceManifest([{ ref: item.ref, bytes, provenance: { ...before, ref: item.ref,
-    ownershipRoot: { version: 1, kind: 'organization', organizationId: path.scope.organizationId }, brain: item.brain } }]);
-  if (canonicalDigest(manifest) !== canonicalDigest(expected)) return undefined;
-  signal.throwIfAborted();
-  await bindExistingGoalArtifact(recovery.pool, sql, path, item, origin, signal, { lineage, ...authority });
-  return { binding, reader };
+  const verifyBeforeCollection = async () => {
+    const request = { context, binding, sql, signal };
+    const before = await reader.observe(request);
+    const bytes = await reader.read(request);
+    const after = await reader.observe(request);
+    if (Date.parse(before.collectedAt) > Date.now() || Date.parse(before.freshUntil) <= Date.now()
+        || bytes.byteLength > 128 * 1024 || before.lineage.some(entry => entry.scope.kind === 'personal_domain')
+        || canonicalDigest(before) !== canonicalDigest(after)) return false;
+    const [manifest] = provenanceManifest([{ ref: item.ref, bytes, provenance: { ...before, ref: item.ref,
+      ownershipRoot: { version: 1, kind: 'organization', organizationId: path.scope.organizationId }, brain: item.brain } }]);
+    if (canonicalDigest(manifest) !== canonicalDigest(expected)) return false;
+    signal.throwIfAborted();
+    await bindExistingGoalArtifact(recovery.pool, sql, path, item, origin, signal, { lineage, ...authority });
+    return true;
+  };
+  return { binding, reader, verifyBeforeCollection };
 }
 
 export function goalArtifactCollector(broker: CollectorArgs[0], decrypt: ArtifactDecryptor, access: GoalArtifactAccess) {

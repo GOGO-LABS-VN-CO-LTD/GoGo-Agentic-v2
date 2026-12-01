@@ -14,10 +14,11 @@ import { WorkspaceBindingSchema } from './worktrees.ts';
 import type { WorkspaceBinding } from './worktrees.ts';
 
 export type LeaseClaim = { binding: WorkspaceBinding; execution: AgentExecution; lease: Lease };
-export type LeaseClaimResult = { kind: 'claimed'; epoch: number } | { kind: 'busy'; holder: string; epoch: number };
+export type LeaseClaimResult = { kind: 'claimed'; epoch: number } | { kind: 'busy'; holder: string; epoch: number }
+  | { kind: 'never_started' };
 
 export interface SavedWorkEvidenceAuthority {
-  assertEvidence(binding: WorkspaceBinding, evidence: EvidenceRef, receipt: StopResult): void;
+  assertEvidence(binding: WorkspaceBinding, evidence: EvidenceRef, receipt: StopResult): void | 'quarantined';
 }
 
 function fields(binding: WorkspaceBinding): [string, string, string, string, string] {
@@ -48,14 +49,14 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
     this.#handoffs = new Set(trustedHandoffs.map(grant => canonicalDigest(grant)));
   }
 
-  #run<T>(binding: WorkspaceBinding, work: (sql: Sql) => Promise<T>): Promise<T> {
+  #run<T>(binding: WorkspaceBinding, work: (sql: Sql) => Promise<T>, purpose = 'command'): Promise<T> {
     if (canonicalDigest(binding.path.scope) !== canonicalDigest(this.context.principal.scope)) {
       throw new Error('workspace_tenant_denied');
     }
-    return this.broker.run(this.context, { purpose: 'command', action: 'read' }, work);
+    return this.broker.run(this.context, { purpose, action: 'read' }, work);
   }
 
-  claim(input: LeaseClaim): Promise<LeaseClaimResult> {
+  claim(input: LeaseClaim, beforeClaim?: (sql: Sql) => void | Promise<void>, launchIntent?: string): Promise<LeaseClaimResult> {
     const binding = WorkspaceBindingSchema.parse(input.binding);
     const execution = AgentExecutionSchema.parse(input.execution);
     let lease = LeaseSchema.parse(input.lease);
@@ -86,24 +87,47 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
         credentialId: binding.credentialRef, repositoryId: binding.repositoryId,
         worktreeId: binding.worktreeId, leaseId: binding.leaseId };
       if (canonicalDigest(provisioned) !== canonicalDigest(expected)) throw new Error('workspace_binding_mismatch');
-      const active = await sql.query(`SELECT body FROM v2.leases
+      const active = await sql.query(`SELECT body, launch_intent, launch_started, expires_at <= clock_timestamp() AS expired FROM v2.leases
         WHERE scope_id=$1 AND worktree_id=$2 AND state <> 'released' FOR UPDATE`, [scope, binding.worktreeId]);
-      if (active.rowCount) {
-        const holder = leaseBody(active.rows[0]!);
-        return { kind: 'busy', holder: holder.path.executionRunId, epoch: holder.epoch };
+      const row = active.rows[0];
+      const holder = row && leaseBody(row);
+      const releasePending = holder && holder.epoch <= lease.epoch && holder.state === 'held'
+        && row.expired === true && row.launch_intent !== null && row.launch_started === false;
+      if (releasePending) {
+        // A pending intent could not pass beginLaunch under these same locks.
+        await sql.query(`UPDATE v2.leases SET state='released', body=$4
+          WHERE (scope_id,lease_id,epoch)=($1,$2,$3)`, [scope, holder.leaseId, holder.epoch, { ...holder, state: 'released' }]);
       }
+      if (launchIntent !== undefined && (await sql.query(`SELECT 1 FROM v2.leases
+        WHERE (scope_id,goal_id,plan_id,task_id,run_id,lease_id,epoch,launch_intent)=($1,$2,$3,$4,$5,$6,$7,$8)
+          AND state='released' AND NOT launch_started`, [...fields(binding), binding.leaseId, lease.epoch, launchIntent])).rowCount) {
+        await this.#assertExecution(sql, binding, lease);
+        return { kind: 'never_started' };
+      }
+      if (holder && !releasePending) return { kind: 'busy', holder: holder.path.executionRunId, epoch: holder.epoch };
       const history = await sql.query('SELECT COALESCE(MAX(epoch),0)::text AS epoch FROM v2.leases WHERE scope_id=$1 AND worktree_id=$2',
         [scope, binding.worktreeId]);
-      const previous = Number(history.rows[0]?.epoch ?? 0);
-      if (lease.epoch <= previous) throw new Error('lease_epoch_not_monotonic');
+      if (lease.epoch <= Number(history.rows[0]?.epoch ?? 0)) throw new Error('lease_epoch_not_monotonic');
+      await beforeClaim?.(sql);
       const key = fields(binding);
       await sql.query(`INSERT INTO v2.executions(scope_id,goal_id,plan_id,task_id,run_id,body)
         VALUES ($1,$2,$3,$4,$5,$6)`, [...key, execution]);
       await sql.query(`INSERT INTO v2.leases
-        (scope_id,goal_id,plan_id,task_id,run_id,worktree_id,lease_id,epoch,scope_epoch,state,expires_at,body)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-      [...key, lease.worktreeId, lease.leaseId, lease.epoch, lease.scopeEpoch, lease.state, lease.expiresAt, lease]);
+        (scope_id,goal_id,plan_id,task_id,run_id,worktree_id,lease_id,epoch,scope_epoch,state,expires_at,body,launch_intent)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+      [...key, lease.worktreeId, lease.leaseId, lease.epoch, lease.scopeEpoch, lease.state, lease.expiresAt, lease, launchIntent ?? null]);
       return { kind: 'claimed', epoch: lease.epoch };
+    }, launchIntent === undefined ? 'command' : 'execution');
+  }
+
+  beginLaunch(bindingInput: WorkspaceBinding, attemptId: string): Promise<void> {
+    const binding = WorkspaceBindingSchema.parse(bindingInput);
+    return this.#run(binding, async sql => {
+      await this.#requireMutation(sql, binding);
+      const result = await sql.query(`UPDATE v2.leases SET launch_started=true
+        WHERE (scope_id,lease_id,epoch,launch_intent)=($1,$2,$3,$4) AND NOT launch_started
+          AND expires_at > clock_timestamp()`, [scopeKey(binding.path.scope), binding.leaseId, binding.leaseEpoch, attemptId]);
+      if (result.rowCount !== 1) throw new Error('launch_intent_unavailable');
     });
   }
 
@@ -158,27 +182,28 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
 
   // The transaction, its advisory locks and the shared row lock stay open while `work` runs, so no claim or
   // release can interleave. `guard.assertHeld()` re-reads state and database-clock expiry on that transaction.
-  withMutation<T>(bindingInput: WorkspaceBinding, work: (guard: MutationGuard) => Promise<T> | T,
-    handoff?: WorkspaceHandoff): Promise<T> {
+  withMutation<T>(bindingInput: WorkspaceBinding, work: (guard: MutationGuard, sql: Sql) => Promise<T> | T,
+    handoff?: WorkspaceHandoff, execution?: { lockGoal(sql: Sql): Promise<unknown> }): Promise<T> {
     const binding = WorkspaceBindingSchema.parse(bindingInput);
     if (handoff && (canonicalDigest(handoff.target) !== canonicalDigest(binding)
         || !this.#handoffs.has(canonicalDigest(handoff)))) return Promise.reject(new Error('saved_work_handoff_denied'));
     return this.#run(binding, async sql => {
+      if (execution) await execution.lockGoal(sql);
       await this.#requireMutation(sql, binding);
       if (handoff) await this.#requireHandoff(sql, handoff.source, binding);
-      return work({ assertHeld: async () => { await this.#requireMutation(sql, binding); } });
-    });
+      return work({ assertHeld: async () => { await this.#requireMutation(sql, binding); } }, sql);
+    }, execution ? 'execution' : 'command');
   }
 
   recordStop(bindingInput: WorkspaceBinding, receiptInput: StopResult,
-    savedWork?: EvidenceRef): Promise<'blocked' | 'released'> {
+    savedWork?: EvidenceRef | (() => EvidenceRef)): Promise<'blocked' | 'released'> {
     const binding = WorkspaceBindingSchema.parse(bindingInput);
     const receipt = StopResultSchema.parse(receiptInput);
     if (canonicalDigest(receiptPath(receipt)) !== canonicalDigest(binding.path)
         || (receipt.outcome === 'verified_stopped' && receipt.identity.sessionId !== binding.sessionId)) {
       throw new Error('foreign_stop_receipt');
     }
-    if (receipt.outcome === 'verified_stopped' && !EvidenceRefSchema.safeParse(savedWork).success) {
+    if (receipt.outcome === 'verified_stopped' && typeof savedWork !== 'function' && !EvidenceRefSchema.safeParse(savedWork).success) {
       throw new Error('saved_work_evidence_required');
     }
     return this.#run(binding, async sql => {
@@ -191,11 +216,14 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
       await this.#assertExecution(sql, binding, lease);
       if (row.rows[0]?.state === 'released') return 'released';
       this.stops.assertCurrent(binding, receipt);
+      let disposition: void | 'quarantined' = undefined;
       if (savedWork) {
-        this.savedWork.assertEvidence(binding, EvidenceRefSchema.parse(savedWork), receipt);
+        const evidence = typeof savedWork === 'function' ? savedWork() : savedWork;
+        disposition = this.savedWork.assertEvidence(binding, EvidenceRefSchema.parse(evidence), receipt);
         this.stops.assertCurrent(binding, receipt);
       }
-      const state = receipt.outcome === 'stop_unconfirmed' ? 'stop_unconfirmed' : 'released';
+      // An identity quarantine keeps the workspace fenced even though the process was verified stopped.
+      const state = receipt.outcome === 'stop_unconfirmed' || disposition === 'quarantined' ? 'stop_unconfirmed' : 'released';
       const next = LeaseSchema.parse({ ...lease, state });
       await sql.query(`UPDATE v2.leases SET state=$5, body=$6
         WHERE scope_id=$1 AND lease_id=$2 AND worktree_id=$3 AND epoch=$4 AND state <> 'released'`,

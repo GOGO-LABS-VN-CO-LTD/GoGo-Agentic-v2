@@ -2,7 +2,7 @@ import { LeaseSchema, AgentExecutionSchema } from '../../contracts/domain.ts';
 import type { AgentExecution, Lease } from '../../contracts/domain.ts';
 import { StopResultSchema } from '../../contracts/execution.ts';
 import type { StopResult } from '../../contracts/execution.ts';
-import { EvidenceRefSchema } from '../../contracts/scope.ts';
+import { deny, EvidenceRefSchema } from '../../contracts/scope.ts';
 import type { EvidenceRef } from '../../contracts/scope.ts';
 import { ExecutionIsolationSchema } from '../../contracts/scope.ts';
 import type { TenantContext } from '../../contracts/identity.ts';
@@ -72,12 +72,18 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
       throw new Error('lease_claim_binding_mismatch');
     }
     return this.#run(binding, async sql => {
+      const scope = scopeKey(binding.path.scope);
+      // Match the publisher's Goal-before-workspace lock order for execution claims.
+      if (launchIntent !== undefined) {
+        const goal = await sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR SHARE',
+          [scope, binding.path.goalId]);
+        if (goal.rowCount !== 1) return deny('goal_unavailable');
+      }
       await lockKeys(sql, binding);
       const clock = await sql.query('SELECT clock_timestamp()::text AS now');
       const acquiredAt = new Date(String(clock.rows[0]?.now)).toISOString();
       if (Date.parse(lease.expiresAt) <= Date.parse(acquiredAt)) throw new Error('lease_deadline_elapsed');
       lease = LeaseSchema.parse({ ...lease, acquiredAt });
-      const scope = scopeKey(binding.path.scope);
       // execution_bindings is provisioner-owned and SELECT-only for v2_app. Advisory locks serialize the logical ref.
       const bound = await sql.query(`SELECT body FROM v2.execution_bindings
         WHERE scope_id=$1 AND worktree_id=$2 AND lease_id=$3`, [scope, binding.worktreeId, binding.leaseId]);

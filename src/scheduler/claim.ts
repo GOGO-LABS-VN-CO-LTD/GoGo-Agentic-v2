@@ -25,14 +25,18 @@ function requireWorker(context: TenantContext) {
   if (context.channel !== 'worker' || context.principal.role !== 'service') return deny('scheduler_worker_required');
 }
 
+export function isDispatchableGoalHead(head: Awaited<ReturnType<typeof lockGoal>>, planId: string, scopeEpoch: number): boolean {
+  return head.plan_id === planId && head.scope_epoch === scopeEpoch && head.admission_open
+    && head.sequence === head.workflow_sequence && head.workflow_phase === 'executing'
+    && !head.workflow_fenced && !head.workflow_needs_reconciliation
+    && !head.workflow_terminal_pending && !head.recovery_readback
+    && (head.workflow_resume_sequence ?? 0) <= head.workflow_sequence;
+}
+
 async function currentPlan(sql: Sql, context: TenantContext, queue: Queue) {
   const { path } = queue;
   const head = await lockGoal(sql, path);
-  if (head.plan_id !== path.planId || head.scope_epoch !== queue.scopeEpoch || !head.admission_open
-      || head.sequence !== head.workflow_sequence || head.workflow_phase !== 'executing'
-      || head.workflow_fenced || head.workflow_needs_reconciliation
-      || head.workflow_terminal_pending || head.recovery_readback
-      || (head.workflow_resume_sequence ?? 0) > head.workflow_sequence) return null;
+  if (!isDispatchableGoalHead(head, path.planId, queue.scopeEpoch)) return null;
   const { plan, owner } = await loadPlan(sql, context, path, head);
   if (!samePlan(plan.path, path) || plan.scopeEpoch !== queue.scopeEpoch || planDigest(plan) !== queue.planDigest) return null;
   const approval = await latestPlanDecision(sql, path);
@@ -43,7 +47,7 @@ async function currentPlan(sql: Sql, context: TenantContext, queue: Queue) {
   return { plan, approvalId: approval.approvalId };
 }
 
-async function completedTasks(sql: Sql, plan: PlanVersion, expectedDigest: string, taskId?: string) {
+export async function completedTasks(sql: Sql, plan: PlanVersion, expectedDigest: string, taskId?: string) {
   const executions = await sql.query(`SELECT body FROM v2.executions WHERE
     (scope_id,goal_id,plan_id)=($1,$2,$3) AND body->>'state'='succeeded'
     AND ($4::text IS NULL OR task_id=$4)`, [...goalKey(plan.path), plan.path.planId, taskId ?? null]);

@@ -527,7 +527,7 @@ const executorPath = '.github/workflows/trusted-admission-executor.yml';
  * Targets whose open PRs an invalidation event re-judges, or null for any other event.
  * A push runs the pushed ref's own YAML, so no develop workflow hears a master push. A PR merged
  * into master is heard instead (pull_request_target closed runs the default branch's YAML), and a
- * daily schedule covers a tip that moved any other way. The payload only routes: the sweep reads
+ * recurring schedule covers a tip that moved any other way. The payload only routes: the sweep reads
  * the master tip from GitHub.
  */
 export function sweepTargets(eventName: string | undefined, event: unknown, repositoryId: number): Subject['target'][] | null {
@@ -647,6 +647,8 @@ const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, m
 export async function main(appKey: string) {
   const gh = new GitHub();
   const revision = control.runtime(publisherFile);
+  const eventName = process.env.GITHUB_EVENT_NAME;
+  if (eventName === 'schedule' && !appKey) throw new Error('Scheduled sweep requires the App key');
   const policy = loadApprovalPolicy();
   const runId = z.coerce.number().int().positive().parse(process.env.GITHUB_RUN_ID);
   const attempt = z.coerce.number().int().positive().parse(process.env.GITHUB_RUN_ATTEMPT);
@@ -687,7 +689,7 @@ export async function main(appKey: string) {
     }
   };
   const sweepAll = async (branch: Subject['target']) => {
-    // Develop pushes, merges into master and the daily schedule; always judged against the current tips.
+    // Develop pushes, merges into master and scheduled sweeps all use the current tips.
     if (!await shouldSweep(gh, revision, sleep)) {
       report('develop moved; the run for the newer tip sweeps:', { revision });
       return;
@@ -707,7 +709,6 @@ export async function main(appKey: string) {
     throw new Error('Too many open pull requests to sweep');
   };
 
-  const eventName = process.env.GITHUB_EVENT_NAME;
   const targets = sweepTargets(eventName, event, gh.context.id);
   if (targets) {
     if (targets.length === 0) report('pull request closed without a merge; no target tip moved:', { event: eventName });

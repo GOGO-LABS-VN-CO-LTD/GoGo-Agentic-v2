@@ -12,9 +12,9 @@ on:
   pull_request_target:
     types: [closed]
     branches: [master]
-  # Fallback for a master tip that moved any other way: at most 24 hours stale.
+  # Sweep expired approvals and catch master tip moves outside PR merges.
   schedule:
-    - cron: '17 19 * * *'
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
     inputs:
       operation:

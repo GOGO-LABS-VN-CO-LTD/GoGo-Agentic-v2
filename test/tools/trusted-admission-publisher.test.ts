@@ -5,12 +5,14 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { parse } from 'yaml';
 import { appJwt, installationToken, RestChecks } from '../../tools/trusted-admission/app.ts';
 import type { ChecksApi, CheckWrite } from '../../tools/trusted-admission/app.ts';
 import { hash, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
 import type { RequestManifest } from '../../tools/trusted-admission/contract.ts';
 import { controllerSubject, isLatestController, requireProtectedPolicy, requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
 import type { Evaluation } from '../../tools/trusted-admission/contract.ts';
+import { policyDigestAt } from '../../tools/trusted-admission/inspect.ts';
 import {
   approvalPolicySchema, canonicalName, checkApproval, decide, decisionSchema, hour, ledgerName,
 } from '../../tools/trusted-admission/ledger.ts';
@@ -947,12 +949,11 @@ void test('TA-NEW-01 controllerSubject denies foreign, moved or unbound controll
 // pauses so an unintended retry loop fails fast.
 type FixtureResponse = { status: number; body?: unknown };
 type SweepCase = { eventName: string; event: unknown; seed: unknown[]; master: string; open: Record<string, unknown[]>;
-  jobs?: FixtureResponse[]; jobReadyAfterMs?: number };
-function publisherRun(t: import('node:test').TestContext, pulls: FixtureResponse[],
-  run: Record<string, unknown> = {}, sweepCase?: SweepCase) {
-  const dir = mkdtempSync(join(tmpdir(), 'admission-publisher-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const repo = join(dir, 'repo');
+  jobs?: FixtureResponse[]; jobReadyAfterMs?: number; checkout?: ReturnType<typeof publisherCheckout>;
+  now?: Date; noAppKey?: boolean; failCanonicalReadBack?: boolean };
+function publisherCheckout(t: import('node:test').TestContext) {
+  const repo = mkdtempSync(join(tmpdir(), 'admission-checkout-'));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
   mkdirSync(join(repo, 'tools/trusted-admission'), { recursive: true });
   const env = { ...process.env, GIT_AUTHOR_DATE: '2026-11-22T00:00:00Z', GIT_COMMITTER_DATE: '2026-11-22T00:00:00Z' };
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
@@ -963,7 +964,13 @@ function publisherRun(t: import('node:test').TestContext, pulls: FixtureResponse
     readFileSync(new URL('../../tools/trusted-admission/approval-policy.json', import.meta.url)));
   git('add', '--all');
   git('commit', '--quiet', '-m', 'develop');
-  const revision = git('rev-parse', 'HEAD');
+  return { repo, revision: git('rev-parse', 'HEAD'), env };
+}
+function publisherRun(t: import('node:test').TestContext, pulls: FixtureResponse[],
+  run: Record<string, unknown> = {}, sweepCase?: SweepCase) {
+  const dir = mkdtempSync(join(tmpdir(), 'admission-publisher-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { repo, revision, env } = sweepCase?.checkout ?? publisherCheckout(t);
   const repository = 'example/repository';
   const repositoryId = realController.repository.id;
   const key = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
@@ -977,13 +984,20 @@ const api = 'https://api.github.com', repoPath = '/repos/${repository}', repoApi
 const pulls = ${JSON.stringify(pulls)}; let pullReads = 0;
 const jobs = ${JSON.stringify(sweepCase?.jobs ?? null)}; let jobReads = 0;
 const jobReadyAfterMs = ${JSON.stringify(sweepCase?.jobReadyAfterMs ?? null)};
-const runs = ${JSON.stringify(sweepCase?.seed ?? [])}; let next = 5000;
+const runs = ${JSON.stringify(sweepCase?.seed ?? [])}; let next = Math.max(4999, ...runs.map(run => run.id)) + 1;
 process.on('exit', () => writeFileSync(${JSON.stringify(join(dir, 'runs.json'))}, JSON.stringify(runs)));
 const json = (body, status = 200) => Response.json(body ?? { message: 'fake' }, { status });
 const stored = run => structuredClone(run);
 const realSetTimeout = globalThis.setTimeout; let pauses = 0;
-const startedAt = Date.now(); let now = startedAt;
+const fixedTime = ${JSON.stringify(sweepCase?.now?.getTime() ?? null)};
+const startedAt = fixedTime ?? Date.now(); let now = startedAt;
 if (jobs) Date.now = () => now;
+if (fixedTime !== null) {
+  globalThis.Date = class extends Date {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return now; }
+  };
+}
 globalThis.setTimeout = (fn, ms, ...args) => {
   if (ms >= 1000) { log('PAUSE ' + ms); if (++pauses > (jobs ? 15 : 5)) { log('ABORT too many pauses'); process.exit(97); } now += ms; ms = 0; }
   return realSetTimeout(fn, ms, ...args);
@@ -1021,7 +1035,12 @@ globalThis.fetch = async (input, init = {}) => {
   }
   const one = /^\/check-runs\/([0-9]+)$/.exec(url.pathname.slice(repoPath.length));
   const found = one && runs.find(r => r.id === Number(one[1]));
-  if (method === 'GET' && found) return json(stored(found));
+  if (method === 'GET' && found) {
+    if (${Boolean(sweepCase?.failCanonicalReadBack)} && found.external_id === 'canonical' && found.conclusion === 'failure') {
+      return json({ message: 'canonical read-back unavailable' }, 503);
+    }
+    return json(stored(found));
+  }
   if (method === 'PATCH' && found) {
     Object.assign(found, { name: body.name, external_id: body.external_id, status: body.status, conclusion: body.conclusion ?? null, output: body.output });
     log('WROTE ' + found.name + ' ' + found.conclusion + ' ' + found.output.title); return json(stored(found));
@@ -1038,7 +1057,7 @@ globalThis.fetch = async (input, init = {}) => {
       GITHUB_API_URL: 'https://api.github.com', GITHUB_WORKFLOW_SHA: revision, GITHUB_REF: 'refs/heads/develop',
       GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/trusted-admission-publish.yml@refs/heads/develop`,
       GITHUB_EVENT_NAME: sweepCase?.eventName ?? 'workflow_run', GITHUB_EVENT_PATH: eventFile, GITHUB_RUN_ID: '900', GITHUB_RUN_ATTEMPT: '1',
-      ADMISSION_APP_PRIVATE_KEY: key, ADMISSION_APP_ID: String(appId),
+      ADMISSION_APP_PRIVATE_KEY: sweepCase?.noAppKey ? '' : key, ADMISSION_APP_ID: String(appId),
     },
   });
   const log = existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n') : [];
@@ -1903,13 +1922,13 @@ void test('#154 F-01 cleanup reuses the patched canonical after read-back exhaus
 });
 
 // TAS4-F-02: master has no workflow of its own, so its tip is watched from protected develop: a PR
-// merged into master (pull_request_target closed) and a daily schedule both sweep the open master PRs.
+// merged into master (pull_request_target closed) and the schedule both sweep the open master PRs.
 void test('TAS4-F-02 only a develop push, the schedule or a PR merged into master selects sweep targets', () => {
   const closed = (merged: boolean, patch: Record<string, unknown> = {}) => ({ action: 'closed', repository: { id: 819 },
     pull_request: { merged, base: { ref: 'master' }, head: { sha: candidate } }, ...patch });
   assert.deepEqual(publisher.sweepTargets('pull_request_target', closed(true), 819), ['master']);
   assert.deepEqual(publisher.sweepTargets('pull_request_target', closed(false), 819), []);
-  assert.deepEqual(publisher.sweepTargets('schedule', { schedule: '17 19 * * *' }, 819), ['develop', 'master']);
+  assert.deepEqual(publisher.sweepTargets('schedule', { schedule: publisherCron() }, 819), ['develop', 'master']);
   assert.deepEqual(publisher.sweepTargets('push', {}, 819), ['develop', 'master']);
   assert.equal(publisher.sweepTargets('workflow_run', {}, 819), null);
   assert.equal(publisher.sweepTargets('workflow_dispatch', {}, 819), null);
@@ -1919,6 +1938,123 @@ void test('TAS4-F-02 only a develop push, the schedule or a PR merged into maste
     { ...closed(true), pull_request: { merged: true, base: { ref: 'develop' } } }, 819));
   assert.throws(() => publisher.sweepTargets('pull_request_target',
     { ...closed(true), pull_request: { merged: 'true', base: { ref: 'master' } } }, 819));
+});
+
+function publisherCron(): string {
+  const workflow = parse(readFileSync(new URL('../../.github/workflows/trusted-admission-publish.yml', import.meta.url), 'utf8')) as
+    { on: { schedule: { cron: string }[] } };
+  assert.equal(workflow.on.schedule.length, 1);
+  return workflow.on.schedule[0]!.cron;
+}
+
+function nextSweepTick(cron: string, after: Date): Date {
+  const [minutes, hours, ...calendar] = cron.split(/\s+/);
+  assert.deepEqual(calendar, ['*', '*', '*']);
+  assert.match(minutes ?? '', /^\d{1,2}(,\d{1,2})*$/);
+  assert.match(hours ?? '', /^(\*|\d{1,2})$/);
+  const minuteList = minutes!.split(',').map(Number);
+  const tick = new Date((Math.floor(after.getTime() / 60_000) + 1) * 60_000);
+  for (let minute = 0; minute < 24 * 60; minute++, tick.setUTCMinutes(tick.getUTCMinutes() + 1)) {
+    if (minuteList.includes(tick.getUTCMinutes()) &&
+        (hours === '*' || Number(hours) === tick.getUTCHours())) return tick;
+  }
+  assert.fail(`No tick found for ${cron}`);
+}
+
+async function scheduledExpiry(t: import('node:test').TestContext) {
+  const cron = publisherCron();
+  const checkout = publisherCheckout(t);
+  const pinned = loadApprovalPolicy();
+  const [approverId] = pinned.ownerIds ?? [];
+  assert.ok(approverId);
+  const digest = policyDigestAt(checkout.repo, checkout.revision);
+  const repositoryId = realController.repository.id;
+  const { ctx, checks } = setup(t0, pinned);
+  const bound = { ...ctx, subject: { ...ctx.subject, repositoryId } };
+  const deadline = new Date('2026-11-22T14:24:07.000Z');
+  const entry = approval({ repositoryId, approverId, policySha: checkout.revision, policyDigest: digest,
+    expiresAt: new Date(deadline.getTime() + pinned.invalidateMarginMinutes * 60_000).toISOString() });
+  await append(bound, entry);
+  const verified = receipt(true, { policySha: checkout.revision, baseSha: checkout.revision, mergeBaseSha: checkout.revision,
+    policyDigest: digest, targetDigest: digest });
+  const admitted = await pub(bound, { ...verified, binding: { ...verified.binding, repositoryId } });
+  const canonical = checks.canonical()[0]!;
+  assert.equal(canonical.conclusion, 'success');
+  assert.equal(admitted.invalidateBy, deadline.toISOString());
+  const seed = checks.runs.map(run => checkRunSchema.parse(run));
+  const run = (now: Date, runs = seed, failure: Pick<SweepCase, 'noAppKey' | 'failCanonicalReadBack'> = {}) =>
+    publisherRun(t, [], {}, { eventName: 'schedule', event: { schedule: cron }, checkout, now, seed: runs,
+      master: 'b'.repeat(40), open: { develop: [{ number: verified.binding.pullRequest, head: { sha: candidate } }] }, ...failure });
+  const journal = async (runs: CheckRun[]) => {
+    const snapshot = new FakeChecks();
+    snapshot.runs = runs.map(run => ({ ...run, headSha: run.head_sha }));
+    return (await readOps({ ...bound, checks: snapshot })).map(({ op }) => op);
+  };
+  return { run, journal, canonical, admitted, cron, deadline, tick: nextSweepTick(cron, deadline) };
+}
+
+void test('#238 scheduled publisher sweeps the same canonical check within the configured 15 minutes', async t => {
+  const { run, journal, canonical, admitted, cron, deadline, tick } = await scheduledExpiry(t);
+  const before = run(new Date(deadline.getTime() - 1));
+  assert.equal(before.result.status, 0, before.result.stderr);
+  assert.equal(before.canonicalWrites.length, 0);
+  assert.deepEqual(before.runs.find(check => check.id === canonical.id), checkRunSchema.parse(canonical));
+
+  const expired = run(tick, before.runs);
+  assert.equal(expired.result.status, 0, expired.result.stderr);
+  const canonicalRuns = expired.runs.filter(check => check.name === canonical.name);
+  assert.equal(canonicalRuns.length, 1);
+  const [lowered] = canonicalRuns;
+  assert.equal(lowered?.id, canonical.id);
+  assert.equal(lowered.head_sha, canonical.head_sha);
+  assert.equal(lowered.conclusion, 'failure');
+  const patch = expired.log.indexOf(`PATCH ${canonical.url}`);
+  assert.ok(patch >= 0 && expired.log.lastIndexOf(`GET ${canonical.url}`) > patch);
+  const decision = decisionOf(lowered);
+  assert.equal(decision.reason, 'approval deadline reached');
+  assert.equal(decision.decidedAt, tick.toISOString());
+  assert.equal(decision.generation, admitted.generation + 1);
+  const ops = await journal(expired.runs);
+  const intent = ops.filter(op => op.type === 'intent' && op.operation === 'sweep').at(-1);
+  assert.ok(intent);
+  const done = ops.find(op => op.type === 'done' && op.opId === intent.opId);
+  assert.ok(done?.type === 'done');
+  assert.equal(done.outcome, 'written');
+  assert.deepEqual(done.decision, decision);
+
+  const repeated = run(nextSweepTick(cron, tick), expired.runs);
+  assert.equal(repeated.result.status, 0, repeated.result.stderr);
+  assert.equal(repeated.canonicalWrites.length, 0);
+  assert.deepEqual(repeated.runs.find(check => check.id === canonical.id), lowered);
+  t.diagnostic(`${deadline.toISOString()} → ${tick.toISOString()}, check ${canonical.id} success → failure, generation ${admitted.generation} → ${decision.generation}, sweep done/written`);
+  assert.ok(tick.getTime() - deadline.getTime() <= 15 * 60_000, `Next tick for ${cron}: ${tick.toISOString()} exceeds 15 minutes`);
+  assert.equal(tick.toISOString(), '2026-11-22T14:37:00.000Z');
+  const lastTick = nextSweepTick(cron, new Date('2026-11-22T23:51:59Z'));
+  assert.equal(lastTick.toISOString(), '2026-11-22T23:52:00.000Z');
+  assert.equal(nextSweepTick(cron, lastTick).toISOString(), '2026-11-23T00:07:00.000Z');
+});
+
+void test('#238 scheduled publisher fails without an App key and writes no receipt', async t => {
+  const { run, journal, canonical, tick } = await scheduledExpiry(t);
+  const { result, runs, checkWrites } = run(tick, undefined, { noAppKey: true });
+  assert.equal(checkWrites, 0);
+  assert.deepEqual(runs.find(check => check.id === canonical.id), checkRunSchema.parse(canonical));
+  assert.ok(!(await journal(runs)).some(op => op.type === 'intent' && op.operation === 'sweep'));
+  t.diagnostic(`missing App key: exit ${result.status}, ${checkWrites} writes`);
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /Scheduled sweep requires the App key/);
+});
+
+void test('#238 scheduled publisher cannot report lowering when canonical read-back fails', async t => {
+  const { run, journal, tick } = await scheduledExpiry(t);
+  const { result, runs } = run(tick, undefined, { failCanonicalReadBack: true });
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /GitHub App request failed \(503\)/);
+  assert.doesNotMatch(result.stdout, /"result":"lowered"/);
+  const ops = await journal(runs);
+  const intent = ops.find(op => op.type === 'intent' && op.operation === 'sweep');
+  assert.ok(intent);
+  assert.ok(!ops.some(op => op.type === 'done' && op.opId === intent.opId && op.outcome === 'written'));
 });
 
 void test('TAS4-F-02 the publisher CLI lowers a master success after a merged PR or the schedule, not after an unmerged close', async t => {
@@ -1962,7 +2098,7 @@ void test('TAS4-F-02 the publisher CLI lowers a master success after a merged PR
   assert.deepEqual(canonical(unmerged.runs), admitted);
   assert.match(unmerged.result.stdout, /^pull request closed without a merge; no target tip moved:/m);
 
-  const scheduled = publisherRun(t, [], {}, { eventName: 'schedule', event: { schedule: '17 19 * * *' }, seed, master: movedTip, open });
+  const scheduled = publisherRun(t, [], {}, { eventName: 'schedule', event: { schedule: publisherCron() }, seed, master: movedTip, open });
   assert.equal(scheduled.result.status, 0, `${scheduled.log.join(' | ')} | ${scheduled.result.stderr}`);
   assert.deepEqual(sweeps(scheduled.log), ['LIST pulls base=develop', 'LIST pulls base=master']);
   assert.equal(canonical(scheduled.runs)[0]?.conclusion, 'failure');

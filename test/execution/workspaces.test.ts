@@ -10,16 +10,21 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { ZodError } from 'zod';
 import { ExecutionInventory } from '../../src/execution/internal/inventory.ts';
+import { SandboxPublisher } from '../../src/execution/internal/publisher.ts';
 import { InventoryStopAuthority, SavedWorkStore } from '../../src/execution/internal/saved-work.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import type { MutationGuard, WorkspaceMutationFence } from '../../src/execution/internal/saved-work.ts';
 import { stopEvidence } from '../../src/contracts/execution.ts';
 import type { StopResult } from '../../src/contracts/execution.ts';
+import { WorkspaceLeaseCoordinator } from '../../src/execution/internal/workspace-leases.ts';
+import type { LeaseClaim } from '../../src/execution/internal/workspace-leases.ts';
+import { PolicyDenied } from '../../src/persistence/policy.ts';
+import type { Sql } from '../../src/persistence/postgres.ts';
 import {
-  TrustedWorkspaceRegistry, createLinkedWorktree, inspectRepository, trustedConflictPaths, trustedIndexPath, workspaceEntry,
+  TrustedWorkspaceRegistry, assertCleanWorktree, createLinkedWorktree, inspectRepository, trustedConflictPaths, trustedIndexPath, workspaceEntry, worktreeGitLink,
 } from '../../src/execution/internal/worktrees.ts';
 import type { WorkspaceBinding, WorkspaceManifestEntry } from '../../src/execution/internal/worktrees.ts';
-import { gogo, productB, run as fixtureRun } from '../contracts/fixtures.ts';
+import { gogo, productB, run as fixtureRun, worker } from '../contracts/fixtures.ts';
 
 function git(cwd: string, ...argv: string[]): string {
   return execFileSync('git', argv, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -455,6 +460,105 @@ void test('G5 workspace: the attempt issued last is current and an artifact is b
   } finally { fixture.remove(); }
 });
 
+void test('G5 denied diff leaves only replayable stop evidence', t => {
+  const fixture = workspace('g5-denied-diff-');
+  t.after(fixture.remove);
+  const { bound, root } = fixture.tree('source-run', 'goal-1', 1);
+  const stop = fixture.stop(bound, 'attempt-denied');
+  writeFileSync(join(root, 'README.md'), 'out-of-grant bytes');
+  const store = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority);
+  const denied = store.captureForExecution(bound, stop.identity.attemptId, stop);
+  assert.ok('status' in denied);
+  assert.deepEqual({ status: denied.status, reason: denied.reason }, { status: 'denied', reason: 'workspace_path_denied' });
+  store.assertEvidence(bound, denied.evidenceRef, stop);
+  assert.throws(() => store.read(bound, stop.identity.attemptId), /ENOENT/);
+  const [filename] = readdirSync(fixture.artifacts);
+  assert.equal(readdirSync(fixture.artifacts).length, 1);
+  assert.doesNotMatch(readFileSync(join(fixture.artifacts, filename!), 'utf8'), /README\.md|out-of-grant bytes/);
+  git(root, 'restore', 'README.md');
+  const restarted = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority);
+  assert.deepEqual(restarted.captureForExecution(bound, stop.identity.attemptId, stop), denied);
+  assert.throws(() => restarted.assertEvidence(bound, denied.evidenceRef, fixture.stop(bound, 'different-attempt')),
+    /foreign_saved_work_evidence/);
+});
+
+void test('G5 prepared-only publish recovers after rollback and expiry', async t => {
+  const fixture = workspace('g5-prepared-only-');
+  t.after(fixture.remove);
+  const { bound, root } = fixture.tree('source-run', 'goal-1', 1);
+  const stop = fixture.stop(bound, 'attempt-prepared');
+  writeFileSync(join(root, 'staged.txt'), 'approved bytes');
+  const store = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority);
+  store.capture(bound, stop.identity.attemptId, stop);
+  const ledgerPath = join(fixture.temporary, 'publish.sqlite');
+  let expired = false;
+  let released = false;
+  let readbackAvailable = false;
+  let remoteRef: string | null = null;
+  let loseReleaseResponse = true;
+  const readback: string[] = [];
+  const connect = () => Promise.resolve({
+    readRef: () => { readback.push('ref'); return Promise.resolve(remoteRef); },
+    findPulls: () => {
+      readback.push('pull');
+      return readbackAvailable ? Promise.resolve([]) : Promise.reject(new Error('readback_unavailable'));
+    },
+    push: () => assert.fail('unexpected push'),
+    createPull: () => assert.fail('unexpected PR'),
+  });
+  const sql: Sql = { query: statement => {
+    if (statement.includes('FOR UPDATE')) return Promise.resolve({ rowCount: Number(expired || released), rows: [] });
+    if (statement.includes('SELECT body, lease_id')) return Promise.resolve({ rowCount: 0, rows: [] });
+    if (statement.includes('INSERT INTO v2.action_intents')) return Promise.resolve({ rowCount: 1, rows: [] });
+    if (statement.includes('INSERT INTO v2.delivery_attempts')) return Promise.reject(new Error('delivery_transaction_rolled_back'));
+    return assert.fail(statement);
+  } };
+  const input = {
+    binding: bound, store, attemptId: stop.identity.attemptId,
+    write: { key: 'change-1', file: 'staged.txt', baseSha: bound.baseOid, baseRef: bound.canonicalRef },
+    target: { repositoryId: 1, installationId: 1, owner: 'fixture', repo: 'sandbox' },
+    assertApproval: () => Promise.resolve(),
+    runSql: <T>(work: (sql: Sql) => Promise<T>) => work(sql),
+    leases: {
+      withMutation: async <T>(_binding: WorkspaceBinding, work: (guard: MutationGuard, transaction: Sql) => T | Promise<T>) => {
+        if (expired) throw new Error('lease_expired');
+        return work(held, sql);
+      },
+      recordStop: (_binding: WorkspaceBinding, evidence: StopResult, ref?: ReturnType<SavedWorkStore['capture']>['evidenceRef'] | (() => ReturnType<SavedWorkStore['capture']>['evidenceRef'])) => {
+        assert.deepEqual(readback.slice(-2), ['ref', 'pull']);
+        assert.deepEqual(evidence, stop);
+        assert.ok(typeof ref === 'function');
+        const denialEvidence = ref();
+        assert.equal(store.readDiffDenial(bound, stop.identity.attemptId)?.reason, 'execution_attempt_finished');
+        store.assertEvidence(bound, denialEvidence, stop);
+        released = true;
+        if (loseReleaseResponse) {
+          loseReleaseResponse = false;
+          return Promise.reject(new Error('release_response_lost'));
+        }
+        return Promise.resolve('released' as const);
+      },
+    },
+  };
+  const publisher = new SandboxPublisher(ledgerPath, connect);
+  await assert.rejects(publisher.publish({ ...input, stopped: { root, receipt: stop } }), /delivery_transaction_rolled_back/);
+  assert.equal(publisher.hasAttempt(input.write, input.target), true);
+  expired = true;
+  await assert.rejects(publisher.publish(input), /readback_unavailable/);
+  assert.equal(released, false);
+  readbackAvailable = true;
+  remoteRef = 'e'.repeat(40);
+  await assert.rejects(publisher.publish(input), /publish_readback_conflict/);
+  assert.equal(released, false);
+  remoteRef = null;
+  await assert.rejects(publisher.publish(input), /release_response_lost/);
+  const finished = { status: 'blocked', reason: 'execution_attempt_finished' };
+  assert.deepEqual(await publisher.publish(input), finished);
+  assert.equal(released, true);
+  const restarted = new SandboxPublisher(ledgerPath, () => assert.fail('terminal retry read remote'));
+  assert.deepEqual(await restarted.publish(input), finished);
+});
+
 void test('G5 workspace: the slot claim mints an immutable issue order for each attempt', () => {
   const temporary = mkdtempSync(join(tmpdir(), 'g5-issue-unit-'));
   try {
@@ -523,4 +627,154 @@ void test('G5 workspace: trusted helper reads conflict stages from a linked work
     assert.deepEqual(trustedConflictPaths(root), ['conflict.txt']);
     assert.ok(trustedIndexPath(root).includes('/worktrees/'));
   } finally { rmSync(temporary, { recursive: true, force: true }); }
+});
+
+for (const [scenario, reason, state] of [
+  ['no_change', 'publish_diff_denied', 'released'],
+  ['symlink_at_grant', 'workspace_symlink_denied', 'released'],
+  ['dir_at_grant', 'saved_work_non_file', 'released'],
+  ['identity_changed', 'worktree_identity_changed', 'stop_unconfirmed'],
+  ['ttl_exceeded', 'lease_expired', 'released'],
+  ['execution_failed', 'execution_failed', 'released'],
+  ['approval_revoked', 'approval_required', 'released'],
+  ['base_changed', 'publish_base_changed', 'released'],
+  ['approval_revoked_after_push', 'approval_required', 'released'],
+] as const) {
+  void test('G5 verified stop: ' + scenario, async t => {
+    const fixture = workspace('g5-denial-');
+    t.after(fixture.remove);
+    const { bound, root } = fixture.tree('source-run', 'goal-1', 1);
+    const stop = fixture.stop(bound, 'attempt-denied');
+    const gitLink = worktreeGitLink(root);
+    const file = join(root, 'staged.txt');
+    const store = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority);
+    if (scenario === 'symlink_at_grant' || scenario === 'dir_at_grant') rmSync(file);
+    if (scenario === 'symlink_at_grant') symlinkSync(join(root, 'README.md'), file);
+    else if (scenario === 'dir_at_grant') {
+      mkdirSync(file);
+      writeFileSync(join(file, 'nested'), 'outside the file grant');
+    } else if (scenario === 'identity_changed') {
+      renameSync(join(root, '.git'), join(root, '.git.moved'));
+    } else if (scenario !== 'no_change') writeFileSync(file, 'approved bytes');
+
+    // Model the SQL lease row and clock while running the real claim, mutation and stop code.
+    const claim = (binding: WorkspaceBinding): LeaseClaim => ({
+      binding,
+      execution: { version: 1, path: binding.path, agentId: 'builder', planDigest: 'a'.repeat(64), scopeEpoch: 1,
+        leaseEpoch: binding.leaseEpoch, state: 'running', sessionId: binding.sessionId, invocationId: 'invocation-1',
+        fixRoundId: null, requestedModel: { provider: 'codex', model: 'fixture', family: 'gpt' }, servedModel: null,
+        isolation: { version: 1, scope: gogo, queueId: binding.queueId, credentialId: binding.credentialRef,
+          repositoryId: binding.repositoryId, worktreeId: binding.worktreeId, leaseId: binding.leaseId } },
+      lease: { version: 1, path: binding.path, leaseId: binding.leaseId, holder: worker, worktreeId: binding.worktreeId,
+        epoch: binding.leaseEpoch, scopeEpoch: 1, state: 'held', acquiredAt: '2026-01-01T00:00:00.000Z',
+        expiresAt: '2026-01-01T00:01:00.000Z' },
+    });
+    const first = claim(bound);
+    const successor = fixture.tree('successor-run', 'goal-2', 2);
+    const next = claim(successor.bound);
+    let lease = first.lease;
+    let delivery: Record<string, unknown> | undefined;
+    let effectReceipt: { status: string; evidence_digest: unknown } | undefined;
+    let expired = scenario === 'ttl_exceeded';
+    const row = (body: Record<string, unknown>) => ({ rowCount: 1, rows: [body] });
+    const sql: Sql = { query: (statement, args) => {
+      if (statement.includes('pg_advisory_xact_lock') || statement.includes('v2.goal_heads')) return Promise.resolve(row({}));
+      if (statement.includes('SELECT clock_timestamp')) return Promise.resolve(row({ now: lease.acquiredAt }));
+      if (statement.includes('FROM v2.execution_bindings')) return Promise.resolve(row({ body: next.execution.isolation }));
+      if (statement.includes('SELECT 1 FROM v2.leases') && statement.includes('FOR UPDATE')) {
+        const inactive = expired || lease.state === 'released';
+        return Promise.resolve({ rowCount: Number(!statement.includes("state='released'") || inactive), rows: [] });
+      }
+      if (statement.includes('FROM v2.leases') && statement.includes("AND state <> 'released'") && lease.state === 'released') {
+        return Promise.resolve({ rowCount: 0, rows: [] });
+      }
+      if (statement.includes('MAX(epoch)')) return Promise.resolve(row({ epoch: lease.epoch }));
+      if (statement.includes('FROM v2.leases')) {
+        return Promise.resolve(row({ body: lease, state: lease.state, launch_started: true, expired }));
+      }
+      if (statement.includes('FROM v2.executions')) return Promise.resolve(row({ body: first.execution }));
+      if (statement.includes('FROM v2.delivery_attempts')) {
+        return Promise.resolve(delivery ? row(delivery) : { rowCount: 0, rows: [] });
+      }
+      if (statement.includes('INSERT INTO v2.action_intents')) return Promise.resolve(row({}));
+      if (statement.includes('INSERT INTO v2.delivery_attempts')) {
+        delivery = { body: args?.[7], lease_id: args?.[8], lease_epoch: args?.[9] };
+        return Promise.resolve(row({}));
+      }
+      if (statement.includes('INSERT INTO v2.effect_receipts')) {
+        effectReceipt ??= { status: String(args?.[8]), evidence_digest: args?.[7] };
+        return Promise.resolve(row({}));
+      }
+      if (statement.includes('SELECT evidence_digest FROM v2.effect_receipts')) {
+        return Promise.resolve(effectReceipt?.status === args?.[7] ? row(effectReceipt!) : { rowCount: 0, rows: [] });
+      }
+      if (statement.includes('UPDATE v2.leases SET state=$5')) {
+        lease = args?.[5] as LeaseClaim['lease'];
+        if (lease.state === 'released' && delivery) effectReceipt ??= { status: 'unknown', evidence_digest: null };
+        expired = false;
+        return Promise.resolve(row({}));
+      }
+      if (statement.includes('INSERT INTO v2.executions') || statement.includes('INSERT INTO v2.leases')) return Promise.resolve(row({}));
+      return assert.fail(statement);
+    } };
+    const runSql = <T>(work: (connection: Sql) => Promise<T>) => work(sql);
+    const leases = new WorkspaceLeaseCoordinator({ run: (_context, _request, work) => runSql(work) },
+      { principal: { scope: gogo } } as ConstructorParameters<typeof WorkspaceLeaseCoordinator>[1], fixture.authority, store);
+    let approvals = 0;
+    const input = {
+      binding: bound, store, attemptId: stop.identity.attemptId, leases,
+      write: { key: 'change-1', file: 'staged.txt', baseSha: bound.baseOid, baseRef: bound.canonicalRef },
+      target: { repositoryId: 1, installationId: 1, owner: 'fixture', repo: 'sandbox' },
+      assertApproval: () => {
+        approvals++;
+        return scenario === 'approval_revoked' || (scenario === 'approval_revoked_after_push' && approvals === 3)
+          ? Promise.reject(new PolicyDenied('fixture-denial')) : Promise.resolve();
+      },
+      runSql, stopped: { root, receipt: stop, gitLink, publishReady: scenario !== 'execution_failed' },
+    };
+    const ledger = join(fixture.temporary, 'publish.sqlite');
+    let branch: string | null = null;
+    let pushes = 0;
+    const connect = () => {
+      assert.ok(scenario === 'base_changed' || scenario === 'approval_revoked_after_push', 'unexpected GitHub access');
+      return Promise.resolve({
+        readRef: (ref: string) => Promise.resolve(ref === bound.canonicalRef
+          ? scenario === 'base_changed' ? 'b'.repeat(40) : bound.baseOid : branch),
+        findPulls: () => Promise.resolve([]),
+        push: (_root: string, _ref: string, _old: null, sha: string) => {
+          pushes++;
+          branch = sha;
+          return Promise.resolve();
+        },
+        createPull: () => assert.fail('unexpected PR'),
+      });
+    };
+    const result = { status: 'blocked', reason };
+    assert.deepEqual(await new SandboxPublisher(ledger, connect).publish(input), result);
+    assert.equal(lease.state, state);
+    const evidence = store.readDiffDenial(bound, input.attemptId);
+    assert.ok(evidence);
+    assert.equal(evidence.disposition, state === 'released' ? undefined : 'quarantined');
+    store.assertEvidence(bound, evidence.evidenceRef, stop);
+    assert.throws(() => store.assertEvidence(bound, evidence.evidenceRef, stopped(bound, input.attemptId)),
+      /foreign_saved_work_evidence/);
+    assert.deepEqual(await new SandboxPublisher(ledger, () => assert.fail('terminal retry read remote')).publish(input), result);
+    assert.equal(pushes, scenario === 'approval_revoked_after_push' ? 1 : 0);
+    assert.equal(effectReceipt?.status, scenario === 'approval_revoked_after_push' ? 'unknown'
+      : scenario === 'base_changed' ? 'absent' : undefined);
+    assert.deepEqual(await leases.claim(next, () => assertCleanWorktree(successor.root, bound.baseOid)),
+      state === 'released' ? { kind: 'claimed', epoch: 2 } : { kind: 'busy', holder: bound.path.executionRunId, epoch: 1 });
+  });
+}
+
+void test('G5 clean base rejects ignored files before admitting a writer', t => {
+  const fixture = workspace('g5-ignored-');
+  t.after(fixture.remove);
+  const { bound, root } = fixture.tree('source-run', 'goal-1', 1);
+  mkdirSync(join(fixture.repo, '.git', 'info'), { recursive: true });
+  writeFileSync(join(fixture.repo, '.git', 'info', 'exclude'), '*.ignored\n');
+  writeFileSync(join(root, 'previous-writer.ignored'), 'leftover');
+  assert.throws(() => assertCleanWorktree(root, bound.baseOid), /execution_worktree_not_at_clean_base/);
+  rmSync(join(root, 'previous-writer.ignored'));
+  assert.doesNotThrow(() => assertCleanWorktree(root, bound.baseOid));
 });

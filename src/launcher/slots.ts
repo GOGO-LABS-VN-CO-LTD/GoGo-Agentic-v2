@@ -6,6 +6,7 @@ import type { ReasoningProvider as Provider } from '../reasoning/routes.ts';
 const holderSchema = z.object({ tenant: digest, request: id, nonce: z.uuid(), state: z.enum(['held', 'quarantined']) });
 type Holder = z.infer<typeof holderSchema>;
 export type Turn = { provider: Provider; tenant: string; request: string; nonce: string };
+type SlotAttempt = { scopeId: string; attemptId: string; writeIntent: (issue: number) => void };
 
 // One protected state file per Docker daemon and pair of shared host logins.
 // A crash leaves a holder in place. Time and process IDs never unlock a slot.
@@ -75,7 +76,7 @@ export class ProviderSlots {
   }
 
   claim(provider: Provider, tenantInput: string, requestInput: string, nonceInput: string,
-    execution?: { scopeId: string; attemptId: string; writeIntent: (issue: number) => void }): Turn | null {
+    execution?: SlotAttempt): Turn | null {
     const tenant = digest.parse(tenantInput);
     const request = id.parse(requestInput);
     const nonce = z.uuid().parse(nonceInput);
@@ -90,15 +91,24 @@ export class ProviderSlots {
       this.#db.prepare('DELETE FROM queue WHERE provider=? AND tenant=? AND request=?').run(provider, tenant, request);
       this.#db.prepare('INSERT OR REPLACE INTO last_served VALUES (?,?)').run(provider, tenant);
       if (execution) {
-        const consumed = this.#db.prepare('INSERT INTO execution_attempts VALUES (?,?) ON CONFLICT DO NOTHING')
-          .run(execution.scopeId, execution.attemptId);
-        if (!consumed.changes) throw new Error('execution_attempt_consumed');
-        // Publish the pre-dispatch inventory before committing the holder and consumption together.
-        // A crash can leave a pre-dispatch file alone, never a committed holder without its file.
-        // Rows are never deleted, so the rowid minted in this serialized transaction is the issue order.
-        execution.writeIntent(Number(consumed.lastInsertRowid));
+        this.#recordAttempt(execution);
       }
       return { provider, tenant, request, nonce };
+    });
+  }
+
+  #recordAttempt(execution: SlotAttempt): void {
+    const consumed = this.#db.prepare('INSERT INTO execution_attempts VALUES (?,?) ON CONFLICT DO NOTHING')
+      .run(execution.scopeId, execution.attemptId);
+    if (!consumed.changes) throw new Error('execution_attempt_consumed');
+    // Rows are never deleted. The serialized rowid is the issue order even without a provider holder.
+    execution.writeIntent(Number(consumed.lastInsertRowid));
+  }
+
+  recordUnstarted(turn: Turn, execution: SlotAttempt): void {
+    this.#transaction(() => {
+      this.#recordAttempt(execution);
+      this.withdrawQueued(turn.provider, turn.tenant, turn.request);
     });
   }
 

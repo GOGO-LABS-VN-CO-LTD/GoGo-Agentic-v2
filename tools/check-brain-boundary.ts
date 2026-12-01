@@ -343,6 +343,10 @@ export function brainBoundaryViolations(files: ReadonlyMap<string, string>): str
       const openRouterFetch = openRouter && ts.isIdentifier(node) && node.text === 'fetch'
         && ts.isParameter(parameter) && ts.isIdentifier(parameter.name) && parameter.name.text === 'fetcher'
         && ts.isFunctionDeclaration(parameter.parent) && parameter.parent.name?.text === 'openRouterTurn';
+      const input = node.parent && ts.isCallExpression(node.parent) && node.parent.expression === node && node.parent.arguments[0];
+      const githubFetch = path === 'src/execution/internal/github-publish.ts' && ts.isIdentifier(node) && node.text === 'fetch'
+        && input && ts.isBinaryExpression(input) && input.operatorToken.kind === ts.SyntaxKind.PlusToken
+        && alternatives(checker, input.left)?.join('') === 'https://api.github.com';
       const fetchDefault = openRouterFetch && parameter.initializer === node;
       const openRouterEndpoint = openRouter && ts.isStringLiteralLike(node)
         && node.text === 'https://openrouter.ai/api/v1/chat/completions';
@@ -367,7 +371,7 @@ export function brainBoundaryViolations(files: ReadonlyMap<string, string>): str
         }
       }
       if (!adapter && (ts.isIdentifier(node) || ts.isStringLiteralLike(node))
-          && ((rawTransport.test(node.text) && !fetchDefault && !(openRouterFetch && fetchType))
+          && ((rawTransport.test(node.text) && !fetchDefault && !githubFetch && !(openRouterFetch && fetchType))
             || searchCode.test(node.text) || (providerLiteral.test(node.text) && !openRouterEndpoint))) {
         report(node, 'direct transport or retrieval implementation outside the Brain adapter');
       }
@@ -375,7 +379,7 @@ export function brainBoundaryViolations(files: ReadonlyMap<string, string>): str
         const values = alternatives(checker, node) ?? [];
         if (isReference(node)) {
           const target = boundaries(checker, node);
-          if (!adapter && target.includes('transport') && !fetchDefault) {
+          if (!adapter && target.includes('transport') && !fetchDefault && !githubFetch) {
             report(node, 'computed or aliased transport outside the Brain adapter');
           }
           if (!adapter && target.includes('globalObject')) {

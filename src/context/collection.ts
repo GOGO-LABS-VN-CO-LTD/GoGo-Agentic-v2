@@ -19,7 +19,7 @@ export const ScopedEvidence = z.strictObject({ scope: ScopeSchema, brain: id, re
 export type ScopedEvidence = z.infer<typeof ScopedEvidence>;
 export const commitId = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 const repository = { repositoryId: id, installationId: id };
-const location = { locator: z.string().min(1).max(512).regex(/^[^\p{Cc}\p{Cf}]+$/u), sourceRevision: id };
+const location = { connectorId: id.optional(), locator: z.string().min(1).max(512).regex(/^[^\p{Cc}\p{Cf}]+$/u), sourceRevision: id };
 const pull = { pullRequest: z.int().positive(), head: commitId, base: commitId };
 export const Origin = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.enum(['source', 'architecture', 'acceptance', 'decision', 'input', 'contract']),
@@ -57,6 +57,7 @@ export interface EvidenceReader {
   read(request: ReadRequest): Promise<Uint8Array>;
 }
 type Registered = { binding: EvidenceBinding; reader: EvidenceReader;
+  verifyBeforeCollection?: () => Promise<boolean>;
   bindAfterCollection?: (writer: Sql, refs: readonly ScopedEvidence[], manifest: ReturnType<typeof provenanceManifest>) => Promise<void> };
 type AuthorizedEvidence = Registered & { item: ScopedEvidence; access: Access | null; epoch: PolicyEpoch; grant: GrantRef | null };
 type ExportConsent = (context: TenantContext, path: GoalPath, item: ScopedEvidence, signal: AbortSignal) => Promise<boolean>;
@@ -240,6 +241,16 @@ export class ContextCollector {
       throw new EvidenceFailure('evidence_denied');
     }
     if (!access && !sameScope(item.scope, path.scope)) throw new EvidenceFailure('evidence_denied');
+    if (binding.origin.connectorId) {
+      // A connector read grant cannot authorize an export transaction.
+      if (action !== 'read') throw new EvidenceFailure('evidence_denied');
+      const connector = await ingressRequest(this.policy, context, 'connector.read',
+        { scope: item.scope, kind: 'tool', resourceId: binding.origin.connectorId }, this.purposes.read);
+      await this.policy.gate.authorizeIn(sql, context, connector, { kind: 'read' });
+    }
+    if (registered.verifyBeforeCollection && !await registered.verifyBeforeCollection()) {
+      throw new EvidenceFailure('missing_evidence');
+    }
     return { ...registered, item, binding, access: access ?? null, epoch: decision.epoch, grant: request.grant ?? null };
   }
 

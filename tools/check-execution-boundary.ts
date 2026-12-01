@@ -12,7 +12,7 @@ import { repoRoot, runCheck, typescriptPath } from './inputs.ts';
 // the guard cannot resolve statically fails the check.
 export const internalRoot = 'src/execution/internal/';
 // Integration with 014 names the single approved adapter here; review must see that change.
-export const approvedInternalImporters: ReadonlySet<string> = new Set<string>();
+export const approvedInternalImporters: ReadonlySet<string> = new Set(['src/execution/adapter.ts']);
 
 const isProduction = (path: string) => path.startsWith('src/') && !path.startsWith(internalRoot);
 const forbidden = (path: string) => path.startsWith(internalRoot) || path.startsWith('test/');

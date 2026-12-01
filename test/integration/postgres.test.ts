@@ -1,7 +1,11 @@
+import { schedulerClaimCases } from './scheduler-claim.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import type { PgContainer } from './pg-fixture.ts';
+import { sourceRevocationCases } from './source-revocation.ts';
 import { goalEvidenceProofCases } from './goal-evidence-proof.ts';
 import { planSourceCases } from './plan-source.ts';
+import { copiedStateRehearsalCases } from './copied-state-rehearsal.ts';
+import { githubEffectGuardCases } from './github-effect-guard.ts';
 import { untrustedInputCases } from './untrusted-input.ts';
 import { findingClosureCases } from './finding-closure.ts';
 import { successorCriticCases } from './successor-critic.ts';
@@ -62,15 +66,21 @@ import { FileDenialJournal, genesis, Recovery } from '../../src/persistence/jour
 import type { Denial } from '../../src/persistence/journal.ts';
 import { PolicyAdmin, PolicyDenied, PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
+import { g5EntryVariants } from './g5-entry.ts';
+import type { G5EntryInput } from './fixtures/g5-entry-worker.ts';
 import { policyPool, policyServiceCases } from './policy-services.ts';
 import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
 import { s5PolicyCases } from './s5-policy.ts';
+import { toolEntitlementCases } from './tool-entitlement.ts';
 import { handoffBindPostgresCase } from './handoff-bind.ts';
 import { traceReadbackCases } from './trace-readback.ts';
 import { handoffTraceCase } from './handoff-trace.ts';
 import { brainSnapshotCases } from './brain-snapshots.ts';
 import { usageReportCases } from './usage-report.ts';
+import { routeUsageCases } from './route-usage.ts';
+import { financeScopeCases } from './finance-scope.ts';
 import { s6a1BrainCases } from './s6a1-brain.ts';
+import { retrievalAclPostgresSuite } from './retrieval-acl.ts';
 import { brainProviderRegistryCases } from './brain-provider-registry.ts';
 import { ingressOpenApiCases } from './ingress-ipc-fixture.ts';
 import { brainRegistryRecoveryCases } from './brain-registry-recovery.ts';
@@ -419,7 +429,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
     finally { await close(verifier); }
   };
   await restoreMain('test', head => Promise.resolve(assert.equal(head.sequence, 0)));
+  await schedulerClaimCases(t, admin, app, journal);
   await planSourceCases(t, admin, app, journal);
+  await copiedStateRehearsalCases(t, admin, app, journal);
   await t.test('#14 binds handoff reassignment through Commands.execute', st => handoffBindPostgresCase(st, admin, app, journal));
   await successorCriticCases(t, admin, app, journal);
   await findingClosureCases(t, admin, app, journal);
@@ -434,6 +446,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
   await t.test('Scoped invocation ledger usage report', subtest =>
     usageReportCases(subtest, admin, fixtureBroker(app, journal, true), journal));
+  await t.test('Pinned OpenRouter route usage replay', subtest => routeUsageCases(subtest, admin, app, journal));
+  await t.test('Scoped finance reports and exports', subtest =>
+    financeScopeCases(subtest, admin, fixtureBroker(app, journal, true), journal));
 
   const effectPolicy = fixtureEffectsPolicy(admin, journal);
 
@@ -1313,12 +1328,46 @@ void test('PostgreSQL + pgvector persistence and restore', {
         () => documentExportCase(db));
       await suite.test('CrossTenantDocumentPolicyDenialAndDirectRLS', () => crossTenantDocumentCase(db));
       await suite.test('Scoped Goal trace readback', child => traceReadbackCases(child, admin, app, journal));
+      await suite.test('GitHub effect reservation guard', child => githubEffectGuardCases(child, admin, app, journal));
       await suite.test('#14 handoff trace preserves reference and epoch through expiry and resume replay',
         child => handoffTraceCase(child, admin, app, journal));
       await untrustedInputCases(suite, admin, app, journal);
     } finally {
       await Promise.all([admin, app, runtimeAdmin, recover].map(close));
       await inspect(host, sql => sql.query('DROP DATABASE v2_s4a_ingress'));
+    }
+  });
+
+  await t.test('G5 start through the admitted execution caller', async suite => {
+    for (const [index, variant] of g5EntryVariants.entries()) {
+      await suite.test(variant, async () => {
+        const name = `v2_g5_entry_${index}`;
+        await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
+        const database = pool(name);
+        try {
+          await inspect(database, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
+            GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+          await migrate(database);
+          await seedDeployment(database);
+          const worker = fork(new URL('./fixtures/g5-entry-worker.ts', import.meta.url), {
+            execArgv: ['--import', 'tsx'], env: { ...process.env, NODE_TEST_CONTEXT: '' },
+            stdio: ['ignore', 'pipe', 'inherit', 'ipc'],
+          });
+          let output = '';
+          worker.stdout?.setEncoding('utf8').on('data', (chunk: string) => { output += chunk; });
+          const exited = once(worker, 'close');
+          try {
+            worker.send({ admin: databaseUri(name), app: databaseUri(name, 'app'), variant } satisfies G5EntryInput);
+            assert.deepEqual(await within(exited, `G5 entry worker stalled: ${variant}`, 30_000), [0, null], output);
+          } finally {
+            worker.kill();
+            await exited;
+          }
+        } finally {
+          await close(database);
+          await inspect(host, sql => sql.query(`DROP DATABASE ${name}`));
+        }
+      });
     }
   });
 
@@ -1342,6 +1391,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
       suite.diagnostic('S5 database=drop-complete');
     }
   });
+
+  await t.test('#34 retrieve filters ACLs on cold, warm, revoked and switched-principal reads',
+    suite => retrievalAclPostgresSuite(suite, host, pool, close));
 
   // V2-014 S6a-1 runs on its own database and denial journal: its revocation must not move the main suite's journal head.
   await t.test('V2-014 S6a-1 Brain execution resolver and authority', async suite => {
@@ -4212,6 +4264,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
     });
   });
 
+  await (await import('./telegram-replay.ts')).telegramReplayCases(t, { reviewFixture, admin, app, journal,
+    owner: contexts.gogo, admission: contexts.admission,
+    advance: ({ commands, orderState }, sequence) => orderThrough(broker, commands, sequence, orderState),
+  });
+
   await t.test('V2-011 Telegram card relay recovers a lost reply and commits one exact-digest approval', async () => {
     const f = await reviewFixture('v2-011-card');
     assert.equal(await f.reviews.relay(f.telegram, f.target, f.gateway), true); // Publication -> ticket.
@@ -5074,6 +5131,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.deepEqual(await f.readRows('owner_review_responses'), []);
     assert.deepEqual(await f.readRows('approvals'), []);
   });
+
+  await t.test('G8 #37 tool entitlement through PostgreSQL dispatch', suite => toolEntitlementCases(suite, {
+    admin, broker, journal, effectPolicy, owner: contexts.gogo, worker: contexts.worker,
+    admission: contexts.admission, usage: usage.invocation, reviewFixture, orderThrough,
+  }));
 
   await t.test('G1 #5 copied GoGo state preserves scope, derivative fences and rollback', copiedGoGoState);
 
@@ -6649,5 +6711,21 @@ void test('PostgreSQL + pgvector persistence and restore', {
         await fixture.retireClaim();
       }
     }
+  });
+
+  await t.test('Source revocation at PG citation replay', async subtest => {
+    const caseAdmin = pool('test');
+    const caseApp = pool('test', 'app');
+    const caseRecovery = pool('test', 'recovery');
+    subtest.after(async () => { await Promise.all([close(caseAdmin), close(caseApp), close(caseRecovery)]); });
+    await sourceRevocationCases(subtest, caseAdmin, caseApp, caseRecovery, journal);
+  });
+
+  await t.test('#35 memory-version preserves decision evidence through material replan and denies stale approval', async subtest => {
+    const { memoryVersionCase } = await import('./memory-version.ts');
+    const database = pool();
+    const application = pool('test', 'app');
+    subtest.after(async () => { await Promise.all([close(application), close(database)]); });
+    await memoryVersionCase(subtest, database, application, journal);
   });
 });

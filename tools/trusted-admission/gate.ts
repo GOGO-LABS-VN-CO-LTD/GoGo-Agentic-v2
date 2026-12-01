@@ -12,6 +12,16 @@ import { requireObservation } from './verify.ts';
 type Gate = Policy['roster'][number];
 type Observation = ResultManifest['proofs'][number]['observation'];
 const maxTap = 8 * 1024 * 1024;
+const supervisorSteps = ['start', 'port', 'seed', 'checkout', 'tree', 'toolchain', 'install', 'verify', 'gate', 'report'];
+
+export function parseGuestFailure(status: string) {
+  const match = /^admission-v1 ([0-9a-f]{40}|unknown) fail:([a-z]+):([1-9][0-9]{0,2})\r?\n$/.exec(status);
+  if (!match) return undefined;
+  const [, head = '', step = '', code = ''] = match;
+  const exit = Number(code);
+  if (!supervisorSteps.includes(step) || exit > 255) return undefined;
+  return { head, step, exit };
+}
 
 export function observeSuite(gate: Gate, tap: string): Observation {
   if (gate.kind === 'check') return { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true };
@@ -190,24 +200,30 @@ function preparePack(request: RequestManifest) {
   }
 }
 
-function executeGuest(request: RequestManifest, gate: Gate) {
+function readGuest(request: RequestManifest, gate: Gate) {
   const pin: unknown = JSON.parse(readFileSync(new URL('./guest-image.json', import.meta.url), 'utf8'));
   // Refuse an unpinned image before any candidate object is fetched.
   const image = requireGuestImage(pin);
   const { head, pack } = preparePack(request);
-  const { status, tap } = runGuest(image, { head, pack, script: gate.script });
+  return { head, ...runGuest(image, { head, pack, script: gate.script }) };
+}
+
+function executeGuest(request: RequestManifest, gate: Gate, read: typeof readGuest) {
+  const { head, status, tap } = read(request, gate);
+  const failure = parseGuestFailure(status);
+  if (failure?.head === head) throw new Error(`slot=${gate.slot} step=${failure.step} exit=${failure.exit}`);
   return { measuredSha: head, observation: guestResult(head, gate, status, tap) };
 }
 
-if (import.meta.main) {
+export function runGate(destinationArg: string | undefined, input = gateInput, read = readGuest) {
   try {
-    const { request, slot, record } = gateInput();
-    const destination = resolve(z.string().min(1).parse(process.argv[2]));
+    const { request, slot, record } = input();
+    const destination = resolve(z.string().min(1).parse(destinationArg));
     if (slot === 'none') writeGateRecord(destination, { ...record, measuredSha: null, observation: null });
     else {
       const gate = request.roster.find(entry => entry.slot === slot);
       if (!gate) throw new Error('Slot is missing from protected roster');
-      writeGateRecord(destination, { ...record, ...executeGuest(request, gate) });
+      writeGateRecord(destination, { ...record, ...executeGuest(request, gate, read) });
     }
   } catch (error) {
     // Never replay untrusted serial output or a subprocess error containing arguments.
@@ -216,3 +232,5 @@ if (import.meta.main) {
     process.exitCode = 1;
   }
 }
+
+if (import.meta.main) runGate(process.argv[2]);

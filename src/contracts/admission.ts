@@ -8,6 +8,7 @@ import { canonicalDigest, planDigest } from './digests.ts';
 import { CapabilitySchema, GrantRefSchema, matchesApprovalResource, ToolManifestSchema } from './expansion.ts';
 import { checkApprovalGrant, GrantAuthoritySchema, requireContext, requireGrant, sameCapability, sameGrant } from './identity.ts';
 import type { TenantContext } from './identity.ts';
+import { requireToolEntitlement } from './tool-entitlement.ts';
 import { deny, digest, EvidenceRefSchema, ExecutionIsolationSchema, id, revision, samePlan, sameRun, sameScope, sameSubject,
   SubjectSchema, timestamp, version } from './scope.ts';
 
@@ -142,6 +143,7 @@ export function requireEffect(context: TenantContext, input: unknown, actualArgu
         || registeredTool.manifestId !== pin.manifestId || registeredTool.manifestVersion !== pin.manifestVersion
         || registeredTool.destination !== pin.destination || registeredTool.argumentSchemaVersion !== pin.argumentSchemaVersion
         || canonicalDigest(registeredTool) !== pin.manifestHash) return deny('tool_manifest_mismatch');
+    requireToolEntitlement(registeredTool, task.repositoryId, actualArguments);
   }
   requireGrant(context, plan.path.scope, live.membershipEpoch, authority.grants, requested.grant, requested.capability);
   return intent;

@@ -592,11 +592,26 @@ function report(label: string, value: unknown) {
   console.log(`${label} ${JSON.stringify(value)}`);
 }
 
+class PublisherJobNotStarted extends Error {}
+class PublisherJobInvalid extends Error {}
+
+// Only known status values may appear in diagnostics.
+const publisherJobStatus = z.enum(['queued', 'pending', 'waiting', 'in_progress', 'completed', 'requested'],
+  { error: 'Publisher job status: unrecognized' });
+
 export async function publisherDeadline(gh: Pick<GitHub, 'json'>, runId: number, attempt: number) {
   const page = z.object({ total_count: z.literal(1), jobs: z.tuple([z.object({ run_id: z.literal(runId),
-    run_attempt: z.literal(attempt).optional(), name: z.literal('publish'), status: z.literal('in_progress'),
-    started_at: z.iso.datetime() })]) }).parse(await gh.json(`actions/runs/${runId}/attempts/${attempt}/jobs`));
-  return Date.parse(page.jobs[0].started_at) + jobTimeoutMinutes * 60_000;
+    run_attempt: z.literal(attempt).optional(), name: z.literal('publish'), status: publisherJobStatus,
+    started_at: z.unknown() })]) }).parse(await gh.json(`actions/runs/${runId}/attempts/${attempt}/jobs`));
+  const [job] = page.jobs;
+  if (job.status === 'queued' || job.status === 'pending' || job.status === 'waiting') {
+    throw new PublisherJobNotStarted(`Publisher job status: ${job.status} (waiting for in_progress)`);
+  }
+  if (job.status !== 'in_progress') {
+    throw new PublisherJobInvalid(`Publisher job status: ${job.status} (expected in_progress)`);
+  }
+  const startedAt = z.iso.datetime({ error: 'Publisher job status: in_progress (invalid started_at)' }).parse(job.started_at);
+  return Date.parse(startedAt) + jobTimeoutMinutes * 60_000;
 }
 
 export async function shouldSweep(gh: Pick<GitHub, 'context' | 'json'>, revision: string, pause: (ms: number) => Promise<void>) {
@@ -608,7 +623,10 @@ export async function shouldSweep(gh: Pick<GitHub, 'context' | 'json'>, revision
   }, pause);
 }
 
-async function retryRead<T>(read: () => Promise<T>, pause: (ms: number) => Promise<void>, deadline?: number): Promise<T> {
+const retryReadReserveMs = 30_000;
+
+async function retryRead<T>(read: () => Promise<T>, pause: (ms: number) => Promise<void>,
+  deadline?: number | ((error: unknown) => number | undefined)): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
       return await read();
@@ -616,7 +634,8 @@ async function retryRead<T>(read: () => Promise<T>, pause: (ms: number) => Promi
       // Permanent: waiting cannot change the answer and would hold the single writer slot.
       if (error instanceof control.SubjectDenied) throw error;
       const delay = Math.min(30_000, 1_000 * (attempt + 1));
-      if (deadline === undefined ? attempt === 2 : Date.now() + delay + 30_000 >= deadline) throw error;
+      const retryDeadline = typeof deadline === 'function' ? deadline(error) : deadline;
+      if (retryDeadline === undefined ? attempt >= 2 : Date.now() + delay + retryReadReserveMs >= retryDeadline) throw error;
       await pause(delay);
     }
   }
@@ -631,7 +650,12 @@ export async function main(appKey: string) {
   const policy = loadApprovalPolicy();
   const runId = z.coerce.number().int().positive().parse(process.env.GITHUB_RUN_ID);
   const attempt = z.coerce.number().int().positive().parse(process.env.GITHUB_RUN_ATTEMPT);
-  const jobDeadline = await retryRead(() => publisherDeadline(gh, runId, attempt), sleep);
+  // Allow up to 85 seconds to start a status poll, plus retryRead's 30-second read reserve.
+  const startupDeadline = Date.now() + 85_000 + retryReadReserveMs;
+  const jobDeadline = await retryRead(() => publisherDeadline(gh, runId, attempt), sleep, error => {
+    if (error instanceof z.ZodError || error instanceof PublisherJobInvalid) throw error;
+    return error instanceof PublisherJobNotStarted ? startupDeadline : undefined;
+  });
   const checks = await appChecks(process.env, appKey, policy, gh.context.repository, gh.context.id);
   const shadow = !appKey;
   if (shadow) report('App writes NOT RUN:', { reason: 'App key not provisioned' });

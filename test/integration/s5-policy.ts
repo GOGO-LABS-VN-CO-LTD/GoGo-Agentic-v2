@@ -183,7 +183,7 @@ export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_recor
   'owner_question_answers', 'owner_replan_requests', 'owner_review_responses', 'owner_reviews', 'owner_run_requirements',
   'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
-  'replan_resolutions', 'replan_triggers', 'task_fences', 'tool_enablement', 'tool_manifests', 'usage_ledger',
+  'replan_resolutions', 'replan_triggers', 'scheduler_claims', 'scheduler_turns', 'task_fences', 'tool_enablement', 'tool_manifests', 'usage_ledger',
   'usage_reservations', 'v1_import_history', 'workflow_steps'] as const;
 const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'reasoning_content.stage': 'observed',
   'reasoning_turns.stage': 'prepared', 'brain_turn_records.outcome': 'ok', 'effect_receipts.status': 'confirmed',
@@ -209,6 +209,8 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     // usage_ledger allows one record per kind and invocation: the probe row is the settlement.
     else if (key === 'usage_ledger.kind' && suffix) row[name] = 'settlement';
     else if (ENUMS[key]) row[name] = ENUMS[key];
+    // The matrix seeds metered effects, which still require an invocation even when G5 rows allow NULL.
+    else if (key === 'action_intents.invocation_id' || key === 'delivery_attempts.invocation_id') row[name] = 's5-invocation_id';
     else if (NULLS.has(key) || (!column.notnull && !['lease_id', 'lease_epoch', 'task_id'].includes(name))) row[name] = null;
     else if (key === 'v1_import_history.receipt') row[name] = { disposition: 'history_only' };
     else if (name === 'goal_id') row[name] = goalId;
@@ -423,9 +425,10 @@ async function seedS5(db: S5Database) {
 type Op = 'select' | 'insert' | 'update' | 'delete';
 type Rows = { readonly kind: 'rows'; readonly privileges: readonly Privilege[]; readonly roles?: readonly Role[];
   readonly actor?: true; readonly acl?: true; readonly referenced?: true };
-type Cell = { readonly kind: 'none' } | Rows
+type Cell = ({ readonly kind: 'none' } | Rows
   | { readonly kind: 'update'; readonly using: readonly Privilege[]; readonly check: readonly Privilege[]; readonly goalOwner?: true }
-  | { readonly kind: 'insert'; readonly privileges: readonly Privilege[]; readonly goalOwner?: true };
+  | { readonly kind: 'insert'; readonly privileges: readonly Privilege[]; readonly goalOwner?: true })
+  & { readonly serviceWorker?: true };
 type TableRule = Readonly<Record<Op, Cell>>;
 const none: Cell = { kind: 'none' };
 const rows = (privileges: readonly Privilege[], extra: Omit<Rows, 'kind' | 'privileges'> = {}): Rows => ({ kind: 'rows', privileges, ...extra });
@@ -438,6 +441,9 @@ const ownerOnly = insert(['command'], true);
 const acl = rule(rows(['read'], { acl: true }));
 const goalReaders = rows(['goal_read', 'command', 'dispatch']);
 const workers = rows(['command', 'dispatch']);
+const schedulerRead = { ...rows(['dispatch']), serviceWorker: true } as const;
+const schedulerInsert = { ...insert(['dispatch']), serviceWorker: true } as const;
+const schedulerUpdate = { ...update(['dispatch']), serviceWorker: true } as const;
 export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   action_intents: rule(workers, command), approvals: rule(goalReaders, ownerOnly),
   artifact_documents: acl, artifacts: acl, audit: rule(rows(['goal_read', 'command']), command),
@@ -477,7 +483,9 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   reasoning_segments: rule(workers, command, update(['command']), rows(['command'], { referenced: true })),
   reasoning_turns: rule(workers, command), reasoning_windows: rule(workers), recovery_gate: rule(none),
   replan_decisions: rule(goalReaders, command), replan_resolutions: rule(rows(['command']), ownerOnly),
-  replan_triggers: rule(workers, command), scopes: rule(none), source_acl: rule(none), sources: acl,
+  replan_triggers: rule(workers, command),
+  scheduler_claims: rule(schedulerRead, schedulerInsert), scheduler_turns: rule(schedulerRead, schedulerInsert, schedulerUpdate),
+  scopes: rule(none), source_acl: rule(none), sources: acl,
   task_fences: rule(goalReaders, command), tool_enablement: rule(workers), tool_manifests: rule(workers),
   usage_ledger: rule(rows(['finance', 'dispatch']), insert(['finance'])),
   usage_reservations: rule(rows(['finance', 'dispatch']), insert(['finance'])),
@@ -597,7 +605,8 @@ const GOAL_OWNERS: readonly Name[] = ['gogoOwner', 'bOwner'];
 function expected(cell: Cell, op: Op, name: Name, table: Table, own: Target, ownRows: number, actorRows: number,
   onAcl: boolean): Observed {
   const seat: Seat = S5_PRINCIPALS[name];
-  const holds = (privileges: readonly Privilege[]) => privileges.some(value => seat.privileges.includes(value));
+  const holds = (privileges: readonly Privilege[]) => privileges.some(value => seat.privileges.includes(value))
+    && (!cell.serviceWorker || (seat.role === 'service' && seat.channel === 'worker'));
   if (cell.kind === 'none') {
     if (op !== 'insert' || !table.scoped) return { code: 'privilege' };
     const extra = ['inbox', 'audit', 'approvals'].includes(table.name) ? ' actor:privilege principal:privilege' : '';
@@ -663,7 +672,8 @@ async function catalogTables(admin: ConnectionPool): Promise<Table[]> {
 function candidateSha() {
   try {
     const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-    const dirty = execFileSync('git', ['status', '--porcelain', '--', 'src', 'test', 'migrations'], { encoding: 'utf8' }).trim();
+    const dirty = execFileSync('git', ['--no-optional-locks', 'status', '--porcelain', '--', 'src', 'test', 'migrations'],
+      { encoding: 'utf8' }).trim();
     return dirty ? `${head}+dirty` : head;
   } catch {
     return 'unknown';
@@ -867,9 +877,9 @@ function countingReader(counts: Counting) {
   };
 }
 
-function collector(f: Fixture, path: GoalPath, entries: { scope: Scope; grant?: GrantRef }[], counts: Counting) {
+function collector(f: Fixture, path: GoalPath, entries: { scope: Scope; grant?: GrantRef }[], counts: Counting, connectorId?: string) {
   const receipts: DenialReceipt[] = [];
-  const origin = { kind: 'source', locator: 's5-fixture', sourceRevision: 'rev-1' } as const;
+  const origin = { kind: 'source', locator: 's5-fixture', ...(connectorId && { connectorId }), sourceRevision: 'rev-1' } as const;
   const reader = countingReader(counts);
   const registered = entries.map(({ scope, grant }) => {
     const binding: EvidenceBinding = { path, evidence: { scope, brain: brainId, ref: artifact }, origin, adapterId: 's5-artifact',
@@ -1327,9 +1337,7 @@ const exportAs = (f: Fixture, consent: boolean, emitted: string[]) => new BrainQ
   productB, brainId, () => Promise.resolve(consent), document => { emitted.push(document.documentId); return Promise.resolve(); }, documentId);
 
 // Class (b): the owning slice adds the caller (design Revision 3.8 for the three read rows).
-export const S5_UNWIRED: Readonly<Record<string, { owner: string; kind: 'agent' | 'tool' | 'repository' | 'task' }>> = {
-  'agent.use': { owner: '013 (#14) / 016 (#17), design line 67', kind: 'agent' },
-  'connector.read': { owner: '036 (#37) design Rev 3.8', kind: 'tool' },
+export const S5_UNWIRED: Readonly<Record<string, { owner: string; kind: 'tool' | 'repository' | 'task' }>> = {
   'cli.read': { owner: '017 (#18) design Rev 3.8', kind: 'tool' },
   'repository.read': { owner: '018 (#19) design Rev 3.8', kind: 'repository' },
   'model.dispatch': { owner: '016 (#17), design lines 343, 525', kind: 'tool' },
@@ -2222,7 +2230,38 @@ export const GATE_CASES: Readonly<Record<OperationId, GateCase>> = {
       [receipt('scope.read', 'allow', 'allow', productB, 'bOwner')]),
     deny: f => denied(f, () => operatorIngress(f, []).operatorCli(f.contexts.bEmployee, ['list'], () => undefined),
       [receipt('scope.read', 'deny', 'grant_invalid_or_expired', productB, 'bEmployee')]) },
-  'agent.use': unwired('agent.use'), 'connector.read': unwired('connector.read'), 'cli.read': unwired('cli.read'),
+  'agent.use': { class: 'entry',
+    allow: async f => {
+      const w = await world(f);
+      const resource = { scope: gogo, kind: 'agent' as const, resourceId: 's5-g5-codex' };
+      const grant = await w.grant(w.service, 'agent.use', resource, 'execution', 's5-g5-codex-grant');
+      await allowed(f, () => f.policy.gate.authorize(w.service, { version: 1, operation: 'agent.use',
+        resource, purpose: 'execution', grant: refOf(grant), correlationId: 's5-g5-codex-use' },
+      { kind: 'read' }, () => Promise.resolve(true)), [served('agent.use', 'allow', 'allow')]);
+    },
+    deny: f => denied(f, () => f.policy.gate.authorize(f.contexts.service, { version: 1, operation: 'agent.use',
+      resource: { scope: gogo, kind: 'agent', resourceId: 's5-g5-codex' }, purpose: 'execution',
+      correlationId: 's5-g5-codex-ungranted' }, { kind: 'read' }, () => assert.fail('ungranted agent ran')),
+    [served('agent.use', 'deny', 'grant_invalid_or_expired')]) },
+  'connector.read': { class: 'entry',
+    allow: async (f, signal) => {
+      const target = { scope: productB, kind: 'tool', resourceId: 's5-connector' } as const;
+      await (await world(f)).grant(f.contexts.bOwner, 'connector.read', target, 'verify', 's5-connector-read', f.contexts.bOwner);
+      const { api } = collector(f, f.paths.b, [{ scope: productB }], { observe: 0, read: 0, resolve: 0 }, target.resourceId);
+      const result = await allowed(f, () => api.use(f.contexts.bOwner, f.paths.b, [{ scope: productB, brain: brainId, ref: artifact }],
+        'citation', signal, items => items.map(item => item.bytes)), [receipt('evidence.read', 'allow', 'allow', productB, 'bOwner'),
+        receipt('connector.read', 'allow', 'allow', productB, 'bOwner')]);
+      assert.deepEqual(result, [bytes]);
+    },
+    deny: async (f, signal) => {
+      const counts = { observe: 0, read: 0, resolve: 0 };
+      const { api } = collector(f, f.paths.b, [{ scope: productB }], counts, 's5-ungranted-connector');
+      await denied(f, () => api.use(f.contexts.bOwner, f.paths.b, [{ scope: productB, brain: brainId, ref: artifact }],
+        'citation', signal, () => assert.fail('connector bytes emitted')), [receipt('connector.read', 'deny', 'grant_invalid_or_expired',
+        productB, 'bOwner')], error => /evidence_denied/.test(String(error)));
+      assert.equal(counts.observe, 0);
+    } },
+  'cli.read': unwired('cli.read'),
   'repository.read': unwired('repository.read'), 'model.dispatch': unwired('model.dispatch'),
   'handoff.send': unwired('handoff.send'), 'handoff.accept': unwired('handoff.accept'), 'handoff.reassign': unwired('handoff.reassign'),
   'handoff.complete': unwired('handoff.complete'), 'objection.close': unwired('objection.close'),
@@ -2333,7 +2372,7 @@ export async function registryGate(f: Fixture, signal: AbortSignal) {
   assert.deepEqual(ofClass('unwired'), Object.keys(S5_UNWIRED).sort());
   assert.deepEqual(ofClass('fail_closed'), ['plan.answer']);
   assert.deepEqual(ofClass('entry'), registry.filter(operation => !(operation in S5_UNWIRED) && operation !== 'plan.answer'));
-  assert.equal(ofClass('entry').length, 41);
+  assert.equal(ofClass('entry').length, 43);
   const failures: string[] = [];
   for (const [operation, entry] of Object.entries(GATE_CASES)) {
     const runs: [string, Run][] = entry.class === 'entry' ? [['allow', entry.allow], ['deny', entry.deny]]

@@ -1,0 +1,56 @@
+import { z } from 'zod';
+import { canonicalDigest } from '../contracts/digests.ts';
+import { TelegramAddressSchema } from '../contracts/identity.ts';
+import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
+import { deny } from '../contracts/scope.ts';
+import type { GoalPath } from '../contracts/scope.ts';
+import { telegramReviewReplay } from './review-ingress.ts';
+import type { OwnerReview } from './review-ingress.ts';
+
+const sender = z.object({ id: z.int().positive(), is_bot: z.boolean() });
+const topic = z.object({
+  chat: z.object({ id: z.int() }), message_thread_id: z.int().positive(), is_topic_message: z.literal(true),
+});
+const updateId = z.int().nonnegative();
+const update = z.union([
+  z.object({ update_id: updateId, callback_query: z.object({
+    from: sender, message: topic, data: z.string().min(1).max(64),
+  }) }).transform(({ update_id, callback_query }) => ({
+    updateId: update_id, from: callback_query.from, message: callback_query.message,
+    callbackData: callback_query.data, text: null,
+  })),
+  z.object({ update_id: updateId, callback_query: z.never().optional(),
+    message: topic.extend({ from: sender, text: z.string().max(4096) }) }).transform(({ update_id, message }) => ({
+    updateId: update_id, from: message.from, message, callbackData: null, text: message.text,
+  })),
+]);
+
+// The replay host binds one recorded source to its receiving bot and Goal resolver.
+export interface TelegramReplaySource {
+  botId: string;
+  botUsername: string;
+  reviewRef: string;
+  resolve(address: TelegramAddress): Promise<{ context: TenantContext; path: GoalPath }>;
+}
+
+export class TelegramReplay {
+  constructor(private readonly reviews: OwnerReview, private readonly source: TelegramReplaySource) {}
+
+  async dispatch(envelope: unknown) {
+    const { from, message, callbackData, text, updateId } = update.parse(envelope);
+    if (from.is_bot) return { ignored: 'bot_origin' } as const;
+
+    if (text !== null && text !== `/goal-review@${this.source.botUsername} ${this.source.reviewRef}`) {
+      return deny('unsupported_telegram_replay_command');
+    }
+    return telegramReviewReplay(this.reviews, {
+      verify: async () => {
+        const address = TelegramAddressSchema.parse({ botId: this.source.botId, userId: String(from.id),
+          chatId: String(message.chat.id), topicId: String(message.message_thread_id) });
+        const { context, path } = await this.source.resolve(address);
+        if (!context.telegram || canonicalDigest(context.telegram) !== canonicalDigest(address)) return deny('review_topic_mismatch');
+        return { context, path, input: callbackData === null ? { command: '/goal-review' } : { callbackData }, updateId };
+      },
+    }, envelope);
+  }
+}

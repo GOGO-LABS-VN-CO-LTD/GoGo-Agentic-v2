@@ -1,7 +1,9 @@
+import { temporalSchedulerClaimCase } from './temporal-scheduler-claim.ts';
 import { workerEntryCase, workerEntryStartupCase } from './worker-entry.ts';
 import { LegacyGoalIngressFixture as GoalIngress } from '../fixtures/legacy-ingress.ts';
 import { assertPolicyDenial, fixtureBroker } from './pg-fixture.ts';
 import { productBCliCase } from './s4a-ingress.ts';
+import { negativeE2eCases } from './negative-e2e.ts';
 import { genesis } from '../../src/persistence/journal.ts';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
 import { provenanceManifest } from '../../src/context/collection.ts';
@@ -141,6 +143,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     ({ ...goalWorkerOptions(config), workflowsPath: testWorkflowsPath });
   const { admin, app } = topology;
   const { ownerContext, workerContext } = await seedFixture(admin);
+  await negativeE2eCases(t, topology, pool, workerContext);
   await t.test('ADR 0007 production reasoning worker restart and Brain audit', st => workerEntryCase(st, topology, pool));
   await t.test('#14 rejects the previous handoff recipient after production worker restart',
     st => workerEntryCase(st, topology, pool, true));
@@ -270,6 +273,9 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     assert.equal((await handle(waitPath).describe()).runId, runId);
     await rollback.kill('SIGTERM');
   });
+
+  await t.test('#21/1.04 Temporal Activity retries one durable scheduler claim',
+    st => temporalSchedulerClaimCase(st, admin, pool, client, endpoint.address));
 
   await t.test('#12/1.02 and #12/1.01 reject A and admit B once after fresh Owner review',
     st => replanWorkerCase(st, admin, pool, client, endpoint.address, stateAt, eventually));

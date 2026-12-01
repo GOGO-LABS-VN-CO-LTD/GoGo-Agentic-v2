@@ -3,7 +3,7 @@ import fs, { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { digest, policySchema, sha } from '../contract.ts';
 import type { Policy } from '../contract.ts';
-import { guestResult, runGuest, systemHost } from '../gate.ts';
+import { guestResult, parseGuestFailure, runGuest, systemHost } from '../gate.ts';
 import type { GuestHost, GuestImage, GuestInput } from '../gate.ts';
 
 // GOGO-82 PR 3 self-acceptance: the freshly built image runs every roster slot on develop HEAD through the
@@ -42,20 +42,17 @@ function safeMessage(error: unknown) {
 // A failed slot keeps the supervisor's line as a diagnostic only when the WHOLE status is exactly the success
 // receipt (the TAP then failed) or `admission-v1 <requested head|unknown> fail:<guest.sh step>:<exit code>`. Anything else is reported as a fixed
 // message, so no other serial text ever reaches acceptance.json, the CI log or the step summary.
-const supervisorSteps = ['start', 'port', 'seed', 'checkout', 'tree', 'toolchain', 'install', 'verify', 'gate', 'report'];
 export const emptyStatus = 'no supervisor status';
 export const unrecognizedStatus = 'unrecognized supervisor status';
 
 function diagnosticStatus(head: string, status: string) {
   if (status === '') return emptyStatus;
   if (status === `admission-v1 ${head} 0\n` || status === `admission-v1 ${head} 0\r\n`) return `admission-v1 ${head} 0`;
-  const match = /^admission-v1 ([0-9a-f]{40}|unknown) fail:([a-z]+):([1-9][0-9]{0,2})\r?\n$/.exec(status);
-  if (!match) return unrecognizedStatus;
-  const [line, reported = '', step = '', code = ''] = match;
-  if ((reported !== head && reported !== 'unknown') || !supervisorSteps.includes(step) || Number(code) > 255) {
+  const failure = parseGuestFailure(status);
+  if (!failure || (failure.head !== head && failure.head !== 'unknown')) {
     return unrecognizedStatus;
   }
-  return line.trimEnd();
+  return `admission-v1 ${failure.head} fail:${failure.step}:${failure.exit}`;
 }
 
 export function acceptImage(

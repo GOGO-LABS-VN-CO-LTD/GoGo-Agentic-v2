@@ -35,3 +35,20 @@ export class RecordingTelegram implements TelegramReviewGateway<RecordedUpdate> 
     return Promise.resolve();
   }
 }
+
+// V1 GoGo-Agentic 48f16057646a048b629d4e393b92b85abc64f6de, test/goal-review.test.js:121-128.
+// Redacted from.id/chat.id and delivery, message, callback, and topic IDs. Bound the command to the replay Goal topic.
+// Redacted reply_markup and opaque V1 callback_data. Use a fresh V2 button for an authorized callback.
+export const v1ReviewRef = 'GoGo-BE#907';
+export const v1ReviewCommand = {
+  update_id: 101,
+  message: { message_id: 101, text: `/goal-review@ProjectBot ${v1ReviewRef}`, from: { id: Number(address.userId), is_bot: false },
+    chat: { id: Number(address.chatId) }, message_thread_id: Number(address.topicId), is_topic_message: true },
+};
+
+export const v1ReviewCallback = {
+  update_id: 102,
+  callback_query: { id: 'cb102', from: { ...v1ReviewCommand.message.from }, data: 'goal:000000000000000000000000',
+    message: { message_id: 102, from: { id: Number(address.botId), is_bot: true }, chat: v1ReviewCommand.message.chat,
+      message_thread_id: v1ReviewCommand.message.message_thread_id, is_topic_message: true } },
+};

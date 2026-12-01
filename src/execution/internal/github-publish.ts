@@ -1,0 +1,93 @@
+import { execFile } from 'node:child_process';
+import { sign } from 'node:crypto';
+import { z } from 'zod';
+import type { PublishConnection, PublishTarget } from './publisher.ts';
+
+const api = 'https://api.github.com';
+const sha = z.string().regex(/^[a-f0-9]{40}$/u);
+const repository = z.object({ id: z.int().positive(), full_name: z.string() });
+const remoteBranch = z.object({ ref: z.string(), sha, repo: repository });
+const pull = z.object({ number: z.int().positive(), html_url: z.url(), head: remoteBranch, base: remoteBranch });
+const tokenResponse = z.object({ token: z.string().min(1), repositories: z.array(repository) });
+
+export interface InstallationTokens {
+  forRepository(target: PublishTarget): Promise<string>;
+}
+
+async function request(path: string, token: string, body?: object) {
+  return fetch(api + path, { redirect: 'error', signal: AbortSignal.timeout(4_000), headers: {
+    Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json',
+    'X-GitHub-Api-Version': '2022-11-28',
+  }, ...(body && { method: 'POST', body: JSON.stringify(body) }) });
+}
+
+async function json(response: Response): Promise<unknown> {
+  if (!response.ok) throw new Error('github_publish_unavailable');
+  return response.json();
+}
+
+function matches(repo: z.infer<typeof repository>, target: PublishTarget) {
+  return repo.id === target.repositoryId && repo.full_name.toLowerCase() === `${target.owner}/${target.repo}`.toLowerCase();
+}
+
+export function githubInstallationTokens(appId: string, privateKey: () => Promise<string>): InstallationTokens {
+  return {
+    async forRepository(target) {
+      const iat = Math.floor(Date.now() / 1000) - 30;
+      const encode = (value: object) => Buffer.from(JSON.stringify(value), 'utf8').toString('base64url');
+      const payload = [encode({ alg: 'RS256', typ: 'JWT' }), encode({ iat, exp: iat + 540, iss: appId })].join('.');
+      const signature = sign('RSA-SHA256', Buffer.from(payload), await privateKey()).toString('base64url');
+      const jwt = [payload, signature].join('.');
+      const token = tokenResponse.parse(await json(await request(`/app/installations/${target.installationId}/access_tokens`, jwt,
+        { repository_ids: [target.repositoryId], permissions: { contents: 'write', pull_requests: 'write' } })));
+      if (token.repositories.length !== 1 || !matches(token.repositories[0]!, target)) throw new Error('github_token_scope_mismatch');
+      return token.token;
+    },
+  };
+}
+
+export function sandboxGitHub(tokens: InstallationTokens): PublishConnection {
+  return async target => {
+    const token = await tokens.forRepository(target);
+    const slug = `${target.owner}/${target.repo}`;
+    const path = '/repos/' + slug;
+    if (!matches(repository.parse(await json(await request(path, token))), target)) {
+      throw new Error('github_repository_mismatch');
+    }
+    return {
+      async readRef(ref) {
+        const name = ref.replace(/^refs\//u, '').split('/').map(encodeURIComponent).join('/');
+        const response = await request(`${path}/git/ref/${name}`, token);
+        if (response.status === 404) return null;
+        const result = z.object({ ref: z.literal(ref), object: z.object({ type: z.literal('commit'), sha }) }).parse(await json(response));
+        return result.object.sha;
+      },
+      async findPulls(head, base) {
+        const query = new URLSearchParams({ head: target.owner + ':' + head, base, state: 'all', per_page: '2' });
+        return z.array(pull).parse(await json(await request(`${path}/pulls?${query}`, token))).map(value => {
+          const url = new URL(value.html_url);
+          if (value.head.ref !== head || value.base.ref !== base || !matches(value.head.repo, target)
+              || !matches(value.base.repo, target) || url.origin !== 'https://github.com'
+              || url.pathname.toLowerCase() !== `/${slug}/pull/${value.number}`.toLowerCase()) throw new Error('github_pr_binding_mismatch');
+          return { number: value.number, url: value.html_url, sha: value.head.sha };
+        });
+      },
+      async push(root, ref, expectedOld, oid) {
+        const auth = Buffer.from('x-access-token:' + token).toString('base64');
+        const args = ['-C', root, 'push', '--no-verify', `--force-with-lease=${ref}:${expectedOld ?? ''}`, '--',
+          `https://github.com/${slug}.git`, `${sha.parse(oid)}:${ref}`];
+        await new Promise<void>((resolve, reject) => {
+          execFile('git', args, { timeout: 8_000, killSignal: 'SIGKILL', env: { PATH: '/usr/bin:/bin',
+            GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0',
+            GIT_CONFIG_COUNT: '3', GIT_CONFIG_KEY_0: `http.https://github.com/${slug}.git.extraHeader`,
+            GIT_CONFIG_VALUE_0: 'Authorization: Basic ' + auth, GIT_CONFIG_KEY_1: 'http.followRedirects',
+            GIT_CONFIG_VALUE_1: 'false', GIT_CONFIG_KEY_2: 'credential.helper', GIT_CONFIG_VALUE_2: '' } },
+          error => { if (error) reject(new Error('github_push_unconfirmed')); else resolve(); });
+        });
+      },
+      async createPull(head, base) {
+        await json(await request(path + '/pulls', token, { head, base, title: 'Implement approved GoGo change' }));
+      },
+    };
+  };
+}

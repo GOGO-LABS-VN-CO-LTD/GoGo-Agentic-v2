@@ -209,6 +209,8 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     // usage_ledger allows one record per kind and invocation: the probe row is the settlement.
     else if (key === 'usage_ledger.kind' && suffix) row[name] = 'settlement';
     else if (ENUMS[key]) row[name] = ENUMS[key];
+    // The matrix seeds metered effects, which still require an invocation even when G5 rows allow NULL.
+    else if (key === 'action_intents.invocation_id' || key === 'delivery_attempts.invocation_id') row[name] = 's5-invocation_id';
     else if (NULLS.has(key) || (!column.notnull && !['lease_id', 'lease_epoch', 'task_id'].includes(name))) row[name] = null;
     else if (key === 'v1_import_history.receipt') row[name] = { disposition: 'history_only' };
     else if (name === 'goal_id') row[name] = goalId;
@@ -663,7 +665,8 @@ async function catalogTables(admin: ConnectionPool): Promise<Table[]> {
 function candidateSha() {
   try {
     const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-    const dirty = execFileSync('git', ['status', '--porcelain', '--', 'src', 'test', 'migrations'], { encoding: 'utf8' }).trim();
+    const dirty = execFileSync('git', ['--no-optional-locks', 'status', '--porcelain', '--', 'src', 'test', 'migrations'],
+      { encoding: 'utf8' }).trim();
     return dirty ? `${head}+dirty` : head;
   } catch {
     return 'unknown';
@@ -1327,8 +1330,7 @@ const exportAs = (f: Fixture, consent: boolean, emitted: string[]) => new BrainQ
   productB, brainId, () => Promise.resolve(consent), document => { emitted.push(document.documentId); return Promise.resolve(); }, documentId);
 
 // Class (b): the owning slice adds the caller (design Revision 3.8 for the three read rows).
-export const S5_UNWIRED: Readonly<Record<string, { owner: string; kind: 'agent' | 'tool' | 'repository' | 'task' }>> = {
-  'agent.use': { owner: '013 (#14) / 016 (#17), design line 67', kind: 'agent' },
+export const S5_UNWIRED: Readonly<Record<string, { owner: string; kind: 'tool' | 'repository' | 'task' }>> = {
   'cli.read': { owner: '017 (#18) design Rev 3.8', kind: 'tool' },
   'repository.read': { owner: '018 (#19) design Rev 3.8', kind: 'repository' },
   'model.dispatch': { owner: '016 (#17), design lines 343, 525', kind: 'tool' },
@@ -2221,6 +2223,19 @@ export const GATE_CASES: Readonly<Record<OperationId, GateCase>> = {
       [receipt('scope.read', 'allow', 'allow', productB, 'bOwner')]),
     deny: f => denied(f, () => operatorIngress(f, []).operatorCli(f.contexts.bEmployee, ['list'], () => undefined),
       [receipt('scope.read', 'deny', 'grant_invalid_or_expired', productB, 'bEmployee')]) },
+  'agent.use': { class: 'entry',
+    allow: async f => {
+      const w = await world(f);
+      const resource = { scope: gogo, kind: 'agent' as const, resourceId: 's5-g5-codex' };
+      const grant = await w.grant(w.service, 'agent.use', resource, 'execution', 's5-g5-codex-grant');
+      await allowed(f, () => f.policy.gate.authorize(w.service, { version: 1, operation: 'agent.use',
+        resource, purpose: 'execution', grant: refOf(grant), correlationId: 's5-g5-codex-use' },
+      { kind: 'read' }, () => Promise.resolve(true)), [served('agent.use', 'allow', 'allow')]);
+    },
+    deny: f => denied(f, () => f.policy.gate.authorize(f.contexts.service, { version: 1, operation: 'agent.use',
+      resource: { scope: gogo, kind: 'agent', resourceId: 's5-g5-codex' }, purpose: 'execution',
+      correlationId: 's5-g5-codex-ungranted' }, { kind: 'read' }, () => assert.fail('ungranted agent ran')),
+    [served('agent.use', 'deny', 'grant_invalid_or_expired')]) },
   'connector.read': { class: 'entry',
     allow: async (f, signal) => {
       const target = { scope: productB, kind: 'tool', resourceId: 's5-connector' } as const;
@@ -2239,7 +2254,7 @@ export const GATE_CASES: Readonly<Record<OperationId, GateCase>> = {
         productB, 'bOwner')], error => /evidence_denied/.test(String(error)));
       assert.equal(counts.observe, 0);
     } },
-  'agent.use': unwired('agent.use'), 'cli.read': unwired('cli.read'),
+  'cli.read': unwired('cli.read'),
   'repository.read': unwired('repository.read'), 'model.dispatch': unwired('model.dispatch'),
   'handoff.send': unwired('handoff.send'), 'handoff.accept': unwired('handoff.accept'), 'handoff.reassign': unwired('handoff.reassign'),
   'handoff.complete': unwired('handoff.complete'), 'objection.close': unwired('objection.close'),
@@ -2350,7 +2365,7 @@ export async function registryGate(f: Fixture, signal: AbortSignal) {
   assert.deepEqual(ofClass('unwired'), Object.keys(S5_UNWIRED).sort());
   assert.deepEqual(ofClass('fail_closed'), ['plan.answer']);
   assert.deepEqual(ofClass('entry'), registry.filter(operation => !(operation in S5_UNWIRED) && operation !== 'plan.answer'));
-  assert.equal(ofClass('entry').length, 42);
+  assert.equal(ofClass('entry').length, 43);
   const failures: string[] = [];
   for (const [operation, entry] of Object.entries(GATE_CASES)) {
     const runs: [string, Run][] = entry.class === 'entry' ? [['allow', entry.allow], ['deny', entry.deny]]

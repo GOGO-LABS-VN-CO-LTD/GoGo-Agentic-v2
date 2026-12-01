@@ -65,6 +65,8 @@ import { FileDenialJournal, genesis, Recovery } from '../../src/persistence/jour
 import type { Denial } from '../../src/persistence/journal.ts';
 import { PolicyAdmin, PolicyDenied, PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
+import { g5EntryVariants } from './g5-entry.ts';
+import type { G5EntryInput } from './fixtures/g5-entry-worker.ts';
 import { policyPool, policyServiceCases } from './policy-services.ts';
 import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
 import { s5PolicyCases } from './s5-policy.ts';
@@ -74,6 +76,7 @@ import { traceReadbackCases } from './trace-readback.ts';
 import { handoffTraceCase } from './handoff-trace.ts';
 import { brainSnapshotCases } from './brain-snapshots.ts';
 import { usageReportCases } from './usage-report.ts';
+import { routeUsageCases } from './route-usage.ts';
 import { financeScopeCases } from './finance-scope.ts';
 import { s6a1BrainCases } from './s6a1-brain.ts';
 import { brainProviderRegistryCases } from './brain-provider-registry.ts';
@@ -440,6 +443,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
   await t.test('Scoped invocation ledger usage report', subtest =>
     usageReportCases(subtest, admin, fixtureBroker(app, journal, true), journal));
+  await t.test('Pinned OpenRouter route usage replay', subtest => routeUsageCases(subtest, admin, app, journal));
   await t.test('Scoped finance reports and exports', subtest =>
     financeScopeCases(subtest, admin, fixtureBroker(app, journal, true), journal));
 
@@ -1328,6 +1332,39 @@ void test('PostgreSQL + pgvector persistence and restore', {
     } finally {
       await Promise.all([admin, app, runtimeAdmin, recover].map(close));
       await inspect(host, sql => sql.query('DROP DATABASE v2_s4a_ingress'));
+    }
+  });
+
+  await t.test('G5 start through the admitted execution caller', async suite => {
+    for (const [index, variant] of g5EntryVariants.entries()) {
+      await suite.test(variant, async () => {
+        const name = `v2_g5_entry_${index}`;
+        await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
+        const database = pool(name);
+        try {
+          await inspect(database, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
+            GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+          await migrate(database);
+          await seedDeployment(database);
+          const worker = fork(new URL('./fixtures/g5-entry-worker.ts', import.meta.url), {
+            execArgv: ['--import', 'tsx'], env: { ...process.env, NODE_TEST_CONTEXT: '' },
+            stdio: ['ignore', 'pipe', 'inherit', 'ipc'],
+          });
+          let output = '';
+          worker.stdout?.setEncoding('utf8').on('data', (chunk: string) => { output += chunk; });
+          const exited = once(worker, 'close');
+          try {
+            worker.send({ admin: databaseUri(name), app: databaseUri(name, 'app'), variant } satisfies G5EntryInput);
+            assert.deepEqual(await within(exited, `G5 entry worker stalled: ${variant}`, 30_000), [0, null], output);
+          } finally {
+            worker.kill();
+            await exited;
+          }
+        } finally {
+          await close(database);
+          await inspect(host, sql => sql.query(`DROP DATABASE ${name}`));
+        }
+      });
     }
   });
 

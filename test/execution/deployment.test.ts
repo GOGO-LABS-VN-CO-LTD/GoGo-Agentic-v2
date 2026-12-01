@@ -88,6 +88,7 @@ config.configureExecutionDeployment(deployment)
     assert.deepEqual(invoke({ ...env, G5_TEST_MISSING: field, G5_TEST_PROBE_UNAVAILABLE: field === 'guest' ? '1' : '' }), unavailable, field);
   }
   assert.deepEqual(invoke({ ...env, G5_TEST_SHARE_HOME: '1' }), unavailable);
+  assert.deepEqual(invoke({ ...env, G5_TEST_SHARE_HOME: 'nfs4' }), unavailable);
   const effects = JSON.parse(readFileSync(env.G5_TEST_EFFECTS, 'utf8')) as { launches: number };
   assert.equal(effects.launches, 0);
   assert.deepEqual(invoke(env), { status: 'denied', reason: 'approval_required' });

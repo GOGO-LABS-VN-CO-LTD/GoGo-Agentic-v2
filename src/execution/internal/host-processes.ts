@@ -73,17 +73,20 @@ view=$(printf '%s\\n' "$boot" "$daemon" "$mount" "$pidns" "$mountns" "$cgroupns"
 view=$(echo "$view" | cut -d " " -f 1)
 case "$mode" in
   ready)
-    # Colima's supported share types must expose exactly one mount at the expected destination.
+    # Accept one work share and known guest-local filesystems. Unknown mount types fail closed.
     awk -v work="$id" '
       {
         for (i = 7; i <= NF && $i != "-"; i++) {}
         if ($5 == work) at_work++
-        if ($(i+1) ~ /^(virtiofs|9p|fuse[.]sshfs)$/) {
+        fs = $(i+1)
+        if (fs ~ /^(virtiofs|9p|fuse[.]sshfs)$/) {
           shares++
           if ($4 == "/" && $5 == work) expected++
-        }
+        } else if (fs !~ /^(ext[234]|xfs|btrfs|vfat|iso9660|squashfs|overlay|rootfs)$/ &&
+                   fs !~ /^(proc|sysfs|devtmpfs|tmpfs|ramfs|devpts|cgroup2?|nsfs|mqueue|hugetlbfs|autofs)$/ &&
+                   fs !~ /^(securityfs|debugfs|tracefs|configfs|pstore|efivarfs|bpf|fusectl|binfmt_misc)$/) bad = 1
       }
-      END { exit !(shares == 1 && expected == 1 && at_work == 1) }
+      END { exit !(!bad && shares == 1 && expected == 1 && at_work == 1) }
     ' /proc/self/mountinfo
     # Mount tags can be opaque. A fresh host marker identifies the source directory.
     test -d "$id/$argument"

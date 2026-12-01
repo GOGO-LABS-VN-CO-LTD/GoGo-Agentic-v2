@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-export function runGuestScan(args: readonly string[], script: string, home: string, remaining = false, shareHome = false): string {
+export function runGuestScan(args: readonly string[], script: string, home: string, remaining = false, shareHome?: string): string {
   const [mode, bootId, daemonId, containerId, argument] = args.slice(9);
   const fixture = mkdtempSync(join(home, 'guest-proc-'));
   try {
@@ -10,9 +10,10 @@ export function runGuestScan(args: readonly string[], script: string, home: stri
     for (const dir of ['self/ns', '1/ns']) {
       for (const ns of ['pid', 'mnt', 'cgroup']) symlinkSync(ns + ':[1]', join(fixture, dir, ns));
     }
-    const sharePath = shareHome ? home : join(home, 'work');
+    const sharePath = shareHome === '1' ? home : join(home, 'work');
+    const extra = shareHome === 'nfs4' ? `3 0 0:3 / ${home} rw - nfs4 host:/home rw\n` : '';
     writeFileSync(join(fixture, 'self/mountinfo'),
-      `1 0 0:1 / /proc rw - proc proc rw\n2 0 0:2 / ${sharePath} rw - virtiofs opaque-tag rw\n`);
+      `1 0 0:1 / /proc rw - proc proc rw\n2 0 0:2 / ${sharePath} rw - virtiofs opaque-tag rw\n${extra}`);
     writeFileSync(join(fixture, 'sys/kernel/random/boot_id'), bootId!);
     writeFileSync(join(fixture, '1/cgroup'), '0::/init.scope\n');
     const pid = mode === 'attest' ? argument : mode === 'count' && remaining ? '711' : undefined;

@@ -199,7 +199,7 @@ childProcess.execFileSync = ((binary: string, args: string[], options: childProc
   }
   assert.ok(typeof options.input === 'string');
   return runGuestScan(args, options.input, root, process.env.G5_TEST_DESCENDANT === '1',
-    process.env.G5_TEST_SHARE_HOME === '1');
+    process.env.G5_TEST_SHARE_HOME);
 }) as typeof childProcess.execFileSync;
 
 const execFile = childProcess.execFile;

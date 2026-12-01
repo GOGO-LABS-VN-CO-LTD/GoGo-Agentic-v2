@@ -13,6 +13,7 @@ import { controls, dockerInspectAbsentOutput, dockerObjectAbsent } from '../../l
 import type { ContainerExpectation, DockerClient, DockerLauncher, G5CredentialStage } from '../../launcher/docker.ts';
 import type { ProviderSlots, Turn } from '../../launcher/slots.ts';
 import { readCli } from '../../reasoning/receipt.ts';
+import { WorkflowProjectionLag } from '../policy.ts';
 import type { Admission } from '../policy.ts';
 import { attestProcView, hostProcessProbe } from './host-processes.ts';
 import type { ExecutionInventory, InventoryRecord } from './inventory.ts';
@@ -361,7 +362,10 @@ export class ProcessLifecycle {
       ? this.docker(['exec', containerId, ...supervisor, 'release', String(candidate.pgid), candidate.processStart],
         { timeout: releaseTimeout })
       : Promise.resolve(null);
-    const released = workspace ? await workspace.withHeld(release).catch(() => null) : await release();
+    const released = workspace ? await workspace.withHeld(release).catch((error: unknown) => {
+      if (error instanceof WorkflowProjectionLag) record = this.#advanceHeld(record, { gateProjectionLag: true });
+      return null;
+    }) : await release();
     if (!released || released.code !== 0 || released.interrupted) {
       return { kind: 'ended', result: await this.#terminate(record, candidate, 'TERM') };
     }

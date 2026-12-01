@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
@@ -18,21 +18,24 @@ import { ExecutionInventory } from '../../src/execution/internal/inventory.ts';
 import { InventoryStopAuthority } from '../../src/execution/internal/saved-work.ts';
 import { DockerLauncher } from '../../src/launcher/docker.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
-import { workflowKey } from '../../src/persistence/commands.ts';
+import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import { requireReplanReconciliation } from '../../src/persistence/replan.ts';
 import { genesis } from '../../src/persistence/journal.ts';
-import { PrincipalBroker } from '../../src/persistence/policy.ts';
+import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { Scheduler } from '../../src/scheduler/claim.ts';
-import { authenticate, gogo, grant, hash, organization, owner, ownerGrant, planAuthority, productB, run, start, task, worker, workspace } from '../contracts/fixtures.ts';
+import { authenticate, gogo, grant, grantRef, hash, model, organization, owner, ownerGrant, planAuthority, productB, run, start, task, worker, workspace } from '../contracts/fixtures.ts';
 import { bootId, daemon, image, limits } from '../execution/fake-daemon.ts';
 import { executionRequest } from '../execution/fixtures.ts';
+import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
 import { assertVerifyBlocksScheduler, recordCompletedTask, verifyWithLag } from './scheduler-claim.ts';
+import { fields } from './temporal-fixture.ts';
 
 const schedulerGateVariants = ['verify_before_lease', 'verify_before_launch', 'verify_before_publish',
-  'dependency_before_lease', 'verify_at_lease_transaction', 'verify_at_release'] as const;
+  'dependency_before_lease', 'verify_at_lease_transaction', 'verify_at_release', 'completed_before_lease',
+  'usage_before_publish', 'usage_before_release'] as const;
 
 export const g5EntryVariants = ['publish', 'revoked', 'unsafe_diff', 'unconfirmed_stop', 'credential_cleanup',
   'provider_busy', 'moved_head', 'interrupted_cleanup', 'revoked_at_claim', 'expired_publish', 'interrupted_claim',
@@ -45,6 +48,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const interruptedClaim = variant === 'interrupted_claim' || variant === 'interrupted_claim_successor';
   const schedulerGate = schedulerGateVariants.some(candidate => candidate === variant);
   const dependency = variant === 'dependency_before_lease';
+  const usageBeforePublish = variant === 'usage_before_publish';
+  const usageBeforeRelease = variant === 'usage_before_release';
+  const usageLag = usageBeforePublish || usageBeforeRelease;
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'g5-entry-fixture-')));
   const slots = new ProviderSlots(join(root, 'slots.sqlite'));
   t.after(() => { slots.close(); rmSync(root, { recursive: true, force: true }); });
@@ -87,6 +93,8 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     resource: { scope: gogo, kind: 'agent', resourceId: 'g5-codex' } }, 'g5-codex-grant');
   const controlGrant = grant(owner, { version: 1, capabilityId: 'g5-goal-control', purpose: 'execution', action: 'control',
     exportAllowed: false, resource: { scope: gogo, kind: 'goal', resourceId: run.goalId } }, 'g5-control-grant');
+  const usageGrant = grant(worker, { version: 1, capabilityId: 'g5-goal-usage', purpose: 'metering', action: 'append',
+    exportAllowed: false, resource: { scope: gogo, kind: 'usage', resourceId: run.goalId } }, 'g5-usage-grant');
   const seedWorker = authenticate('worker');
   const seedOwner = authenticate('owner');
   const scope = scopeKey(gogo);
@@ -106,7 +114,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     for (const [subject, role, purposes] of [[owner, 'owner', ['owner-review', 'command', 'execution']],
       [worker, 'service', ['command', 'dispatch', 'execution']]] as const) {
       await sql.query(`INSERT INTO v2.memberships(scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
-        VALUES ($1,$2,$3,$4,3,$5,ARRAY['command','dispatch'])`, [scope, subject.principalId, subject.actorId, role, purposes]);
+        VALUES ($1,$2,$3,$4,3,$5,$6)`, [scope, subject.principalId, subject.actorId, role,
+        usageLag && role === 'service' ? [...purposes, 'metering'] : purposes,
+        usageLag && role === 'service' ? ['command', 'dispatch', 'finance'] : ['command', 'dispatch']]);
     }
     await sql.query('UPDATE v2.recovery_gate SET is_open=true, watermark=$1, head=$2', [genesis.sequence, genesis.hash]);
     await sql.query('INSERT INTO v2.goals(scope_id,goal_id,owner_id,owner_actor,body) VALUES ($1,$2,$3,$4,$5)',
@@ -143,6 +153,10 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       assert.ok(controlGrant.kind === 'direct');
       await storeGrant(sql, { ...controlGrant, expiresAt: '2999-01-01T00:00:00Z' }, seedOwner);
     }
+    if (usageLag) {
+      assert.ok(usageGrant.kind === 'direct');
+      await storeGrant(sql, { ...usageGrant, expiresAt: '2999-01-01T00:00:00Z' }, seedOwner);
+    }
     await sql.query(`INSERT INTO v2.execution_bindings(scope_id,queue_id,credential_id,repository_id,worktree_id,lease_id,body)
       VALUES ($1,$2,$3,$4,$5,$6,$7)`, [scope, binding.queueId, binding.credentialId, repositoryId, request.worktreeId, request.leaseId, binding]);
   });
@@ -168,6 +182,20 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     await verifyWithLag(principals, ownerContext, context, event.path, controlGrant.grantId);
     await assertVerifyBlocksScheduler(scheduler, context, scheduled);
   };
+  const commitUsage = async () => {
+    const commands = new Commands(principals.transactions, {
+      gate: new PolicyGate(principals), grant: () => Promise.resolve(grantRef(usageGrant.grantId)),
+    }, emptyGoalIntake);
+    const usage = await commands.execute(context, {
+      ...fields(event.path, 'g5-usage', 1), kind: 'append_usage',
+      record: { version: 1, kind: 'reservation', recordId: 'g5-usage', recordedAt: start,
+        invocation: { version: 1, scope: gogo, invocationId: 'g5-usage-invocation', costCenterId: 'fixture',
+          brainId: null, work: { kind: 'planning', goalId: run.goalId, planningWorkId: 'g5-planning' },
+          issueId: '233', agentRole: 'planner', phase: 'plan', traceId: 'g5-usage', correlationId: 'g5-usage',
+          requested: model, route: 'local', billingAccountId: 'fixture-account', reservedAt: start } },
+    });
+    assert.equal(usage.sequence, 2);
+  };
 
   async function taskWrites() {
     const { rows: [counts] } = await withConnection(admin, sql => sql.query(`SELECT
@@ -192,6 +220,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const freeRemove = new Promise<void>(resolve => { resumeRemove = resolve; });
   let removeCalls = 0;
   const inventoryRoot = join(tenantRoot, 'inventory');
+  const artifactRoot = join(tenantRoot, 'artifacts');
   const expire = (at = new Date(Date.now() - 1000).toISOString()) => withConnection(admin,
     sql => sql.query(`UPDATE v2.leases SET expires_at=$2::text::timestamptz,
       body=jsonb_set(jsonb_set(body,'{expiresAt}',to_jsonb($2::text)), '{acquiredAt}', to_jsonb($3::text))
@@ -216,6 +245,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     credentialState: join(root, 'credentials'), operatorHome: root, egressPrefix: 'fixture' });
   let delivered = 0;
   let connections = 0;
+  let policyDenials = 0;
   let pushes = 0;
   let creates = 0;
   let branch: string | null = null;
@@ -250,6 +280,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       let checkedOwnerApproval = false;
       let preparedDelivery = false;
       const query: typeof client.query = async (statement, params) => {
+        if (statement.includes('v2.record_policy_denial')) policyDenials++;
         if (variant === 'verify_at_release') {
           if (checkedReleaseApproval && goalLockedAtRecheck === undefined && statement.includes('SELECT body, state, expires_at')) {
             // Probe the Owner's lock at the boundary between the final approval and lease checks.
@@ -302,7 +333,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     request, workspace: workspaceSpec, queueId: binding.queueId, agentId: 'g5-codex', agentGrant: {
       grantId: agentGrant.grantId, revision: agentGrant.revision, revokeEpoch: agentGrant.revokeEpoch },
     approvalGrantPolicyVersion: ownerGrant.policyVersion, prompt: 'Update the approved README.md', timeoutMs: 60_000,
-    inventoryRoot, artifactRoot: join(tenantRoot, 'artifacts'),
+    inventoryRoot, artifactRoot,
     ledgerPath: join(tenantRoot, 'publish.sqlite'), target,
     createLifecycle: inventory => {
       const lifecycle = new ProcessLifecycle(async (argv, options) => {
@@ -319,7 +350,11 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
           return { args: [], mounts: [], cleanup: () => Promise.resolve(variant !== 'credential_cleanup') };
         },
         recoverG5Credentials: () => Promise.resolve(true),
-        verifyG5Container: verifier.verifyG5Container.bind(verifier),
+        verifyG5Container: async expected => {
+          const verified = await verifier.verifyG5Container(expected);
+          if (verified && expected.running && usageBeforeRelease) await commitUsage();
+          return verified;
+        },
       } });
       return {
         start: async (...args) => {
@@ -337,6 +372,10 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
           if (variant === 'verify_at_release' && !releaseRaceVerifyCommitted) {
             await commitVerify();
             releaseRaceVerifyCommitted = true;
+          }
+          if (usageBeforePublish) {
+            assert.equal(inventory.read(args[0].identity.slotNonce)?.phase, 'running');
+            await commitUsage();
           }
           const stopped = await lifecycle.supervise(...args);
           if (variant === 'verify_before_publish') {
@@ -379,6 +418,10 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
           assert.equal(expectedOld, null);
           assert.equal(branch, null);
           branches(root, sha);
+          if (usageBeforePublish) {
+            assert.equal(execFileSync('git', ['-C', root, 'show', `${sha}:${file}`], { encoding: 'utf8' }),
+              'Approved README change\n');
+          }
           pushes++;
           branch = sha;
           return schedulerGate ? Promise.resolve() : Promise.reject(new Error('push_response_lost'));
@@ -406,6 +449,41 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   }
   assert.equal(delivered, 0);
   assert.equal(fake.calls.length, 0);
+  if (variant === 'completed_before_lease') {
+    await principals.transactions.run(context, { purpose: 'command', action: 'read' }, sql =>
+      recordCompletedTask(sql, writeTask.path, queue));
+    assert.equal((await withConnection(admin, sql => sql.query('SELECT 1 FROM v2.scheduler_claims'))).rowCount, 1);
+    assert.deepEqual(await submitExecution(request), { status: 'denied', reason: 'approval_required' });
+    assert.deepEqual(await taskWrites(), { executions: 1, leases: 0, launch_intents: 0 });
+    assert.deepEqual(fake.calls, []);
+    return;
+  }
+  if (usageLag) {
+    assert.deepEqual(await submitExecution(request), { status: 'blocked', reason: 'workflow_projection_lag' });
+    if (usageBeforePublish) {
+      assert.deepEqual(await submitExecution(request), { status: 'blocked', reason: 'workflow_projection_lag' });
+    }
+    assert.equal(policyDenials, 0);
+    assert.deepEqual({ connections, pushes, creates }, { connections: 0, pushes: 0, creates: 0 });
+    const artifacts = readdirSync(artifactRoot);
+    assert.ok(artifacts.some(name => name.endsWith('.json')));
+    assert.ok(artifacts.every(name => !name.endsWith('.denied.json')));
+    assert.deepEqual((await withConnection(admin, sql => sql.query('SELECT state FROM v2.leases'))).rows,
+      [{ state: usageBeforeRelease ? 'released' : 'held' }]);
+    const head = await withConnection(admin, sql => sql.query(`UPDATE v2.goal_heads
+      SET workflow_sequence=sequence, workflow_token=$3 WHERE (scope_id,goal_id)=($1,$2)
+        AND sequence=2 AND workflow_sequence=1`, [...keys.slice(0, 2), canonicalDigest('g5-usage-projected')]));
+    assert.equal(head.rowCount, 1);
+    if (usageBeforeRelease) {
+      assert.deepEqual(await submitExecution(request), { status: 'blocked', reason: 'execution_attempt_finished' });
+      assert.equal(fake.calls.filter(call => call[0] === 'exec' && call.includes('release')).length, 0);
+      assert.deepEqual({ delivered, pushes, creates }, { delivered: 1, pushes: 0, creates: 0 });
+    } else {
+      assert.equal((await submitExecution(request)).status, 'published');
+      assert.deepEqual({ delivered, pushes, creates }, { delivered: 1, pushes: 1, creates: 1 });
+    }
+    return;
+  }
   if (variant === 'verify_before_lease' || variant === 'verify_at_lease_transaction' || dependency) {
     if (variant === 'verify_before_lease') await commitVerify();
     if (dependency) assert.equal(await claim('g5-before-prerequisite-succeeds'), null);

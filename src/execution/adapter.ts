@@ -25,7 +25,7 @@ import { InventoryStopAuthority, SavedWorkStore } from './internal/saved-work.ts
 import { WorkspaceLeaseCoordinator } from './internal/workspace-leases.ts';
 import { assertCleanWorktree, TrustedWorkspaceRegistry, WorkspaceBindingSchema, worktreeGitLink } from './internal/worktrees.ts';
 import type { WorkspaceManifestEntry } from './internal/worktrees.ts';
-import { denyExecutionPolicy, withAdmission } from './policy.ts';
+import { denyExecutionPolicy, withAdmission, WorkflowProjectionLag } from './policy.ts';
 import type { Admission, ExecutionPolicyPort } from './policy.ts';
 
 type Binding = Readonly<{ policy: ExecutionPolicyPort; execute: (admission: Admission) => Promise<ExecutionOutcome> }>;
@@ -126,11 +126,14 @@ export function configureExecution(deployment: ExecutionDeployment): void {
   const currentApprovalIn = async (sql: Sql, context: TenantContext, mode: 'live' | 'replay' | 'lease' = 'live') => {
     const request = { version: 1 as const, operation: 'agent.use' as const, purpose: 'execution',
       resource: { kind: 'agent' as const, resourceId: agentId, scope: path.scope }, grant: agentGrant, correlationId: expected.attemptId };
+    let projectionLag = false;
     await gate.checkIn(sql, context, request, { kind: 'explain' }, { load: async (_sql, _request, { now }) => {
       if (mode === 'replay') return {};
       const fail = (): never => { throw new PolicyProofDenied('current_owner_approval_required'); };
       const head = await readGoalHead(sql, { scope: path.scope, goalId: path.goalId }, principals.environmentId);
-      if (!isDispatchableGoalHead(head, path.planId, expected.scopeEpoch) || head.intake_digest) fail();
+      const lag = head.sequence - head.workflow_sequence;
+      if (lag < 0 || head.intake_digest || !isDispatchableGoalHead({ ...head, sequence: head.workflow_sequence },
+        path.planId, expected.scopeEpoch)) fail();
       const { plan, owner } = await loadPlan(sql, context, path, head);
       const task = plan.tasks.find(item => item.path.taskId === path.taskId);
       if (!task || ['high', 'critical'].some(risk => plan.risk === risk || task.risk === risk)
@@ -177,8 +180,19 @@ export function configureExecution(deployment: ExecutionDeployment): void {
         [scope, path.goalId, path.planId, path.taskId, planDigest, scopeEpoch, approvalId]);
         if (claim.rowCount !== 1 || (await completedTasks(sql, plan, planDigest, path.taskId)).has(path.taskId)) fail();
       }
+      if (lag > 0) {
+        // An unapplied control such as verify can invalidate the projected phase.
+        // Require a complete range of no-op projection events under the worker's existing RLS.
+        const { rows: [pending] } = await sql.query(`SELECT count(*)::text AS count FROM v2.outbox
+          WHERE (scope_id,goal_id)=($1,$2) AND sequence > $3 AND sequence <= $4
+            AND (workflow_control IS NULL OR workflow_control = '{"kind":"other"}'::jsonb)`,
+        [scope, path.goalId, head.workflow_sequence, head.sequence]);
+        if (Number(pending?.count) !== lag) fail();
+        projectionLag = true;
+      }
       return {};
     } });
+    if (projectionLag) throw new WorkflowProjectionLag();
   };
   const currentApproval = (context: TenantContext, replay = false) =>
     principals.transactions.run(context, { purpose: 'execution', action: 'read' },
@@ -208,12 +222,19 @@ export function configureExecution(deployment: ExecutionDeployment): void {
         }, () => currentApproval(context)) };
       } catch (error) {
         if (error instanceof PolicyDenied) return { admitted: false, reason: 'approval_required' };
+        if (error instanceof WorkflowProjectionLag) return { admitted: false, reason: 'workflow_projection_lag' };
         throw error;
       }
     } },
     async execute(admission): Promise<ExecutionOutcome> {
       const context = contexts.get(admission)!;
-      const assertApproval = () => admission.check!();
+      let launchProjectionLag = false;
+      const assertApproval = async () => {
+        try { await admission.check!(); } catch (error) {
+          launchProjectionLag = error instanceof WorkflowProjectionLag;
+          throw error;
+        }
+      };
       const leases = new WorkspaceLeaseCoordinator(principals.transactions, context, stops, store);
       const publish = { write, target, binding: bound, attemptId: expected.attemptId, leases, store,
         assertApproval: (sql: Sql) => currentApprovalIn(sql, context),
@@ -223,6 +244,16 @@ export function configureExecution(deployment: ExecutionDeployment): void {
       if (prior?.phase === 'stopped' || prior?.phase === 'exited') {
         await lifecycle.reconcileFinished(prior.slotNonce);
         prior = inventory.read(prior.slotNonce) ?? undefined;
+      }
+      // A supervisor stopped before gate release has no result to publish. Replay only closes its lease.
+      const recordGateStop = (receipt: StopResult, link: string | undefined) => leases.recordStop(bound, receipt,
+        receipt.outcome === 'verified_stopped' ? () => {
+          if (link !== worktreeGitLink(root)) throw new Error('worktree_identity_changed');
+          return store.capture(bound, expected.attemptId, receipt).evidenceRef;
+        } : undefined);
+      if (prior?.gateProjectionLag && prior.phase === 'released' && prior.stop) {
+        await recordGateStop(prior.stop, prior.worktreeGitLink);
+        return { status: 'blocked', reason: 'execution_attempt_finished' };
       }
       const existing = await publisher.publish(prior?.phase === 'released' && prior.stop?.outcome === 'verified_stopped'
         ? { ...publish, stopped: { root, receipt: prior.stop, gitLink: prior.worktreeGitLink ?? '', publishReady: prior.publishReady === true } }
@@ -270,8 +301,13 @@ export function configureExecution(deployment: ExecutionDeployment): void {
           if (goal.rowCount !== 1) throw new Error('goal_unavailable');
         } }) } });
       if (started.kind === 'busy') return { status: 'blocked', reason: 'provider_busy' };
-      if (started.kind === 'ended') receipt = started.result;
-      else {
+      if (started.kind === 'ended') {
+        receipt = started.result;
+        if (receipt.outcome !== 'stop_unconfirmed' && (launchProjectionLag || recordedAttempt()?.gateProjectionLag)) {
+          await recordGateStop(receipt, gitLink);
+          return { status: 'blocked', reason: 'workflow_projection_lag' };
+        }
+      } else {
         const stopped = await lifecycle.supervise(started.process, new AbortController().signal);
         receipt = stopped.result;
         completed = !('trigger' in stopped) && receipt.outcome === 'verified_stopped' && receipt.requestedSignal === 'none';

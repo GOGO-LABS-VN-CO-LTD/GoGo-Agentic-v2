@@ -481,8 +481,8 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   task_fences: rule(goalReaders, command), tool_enablement: rule(workers), tool_manifests: rule(workers),
   usage_ledger: rule(rows(['finance', 'dispatch']), insert(['finance'])),
   usage_reservations: rule(rows(['finance', 'dispatch']), insert(['finance'])),
-  v1_import_history: rule(rows(['goal_read', 'command']), ownerOnly,
-    { kind: 'update', using: ['command'], check: ['command'], goalOwner: true }),
+  v1_import_history: rule(rows(['goal_read', 'command'])),
+  v1_import_manifest_pins: rule(none),
   workflow_steps: rule(workers, command),
 };
 
@@ -867,9 +867,9 @@ function countingReader(counts: Counting) {
   };
 }
 
-function collector(f: Fixture, path: GoalPath, entries: { scope: Scope; grant?: GrantRef }[], counts: Counting) {
+function collector(f: Fixture, path: GoalPath, entries: { scope: Scope; grant?: GrantRef }[], counts: Counting, connectorId?: string) {
   const receipts: DenialReceipt[] = [];
-  const origin = { kind: 'source', locator: 's5-fixture', sourceRevision: 'rev-1' } as const;
+  const origin = { kind: 'source', locator: 's5-fixture', ...(connectorId && { connectorId }), sourceRevision: 'rev-1' } as const;
   const reader = countingReader(counts);
   const registered = entries.map(({ scope, grant }) => {
     const binding: EvidenceBinding = { path, evidence: { scope, brain: brainId, ref: artifact }, origin, adapterId: 's5-artifact',
@@ -1329,7 +1329,6 @@ const exportAs = (f: Fixture, consent: boolean, emitted: string[]) => new BrainQ
 // Class (b): the owning slice adds the caller (design Revision 3.8 for the three read rows).
 export const S5_UNWIRED: Readonly<Record<string, { owner: string; kind: 'agent' | 'tool' | 'repository' | 'task' }>> = {
   'agent.use': { owner: '013 (#14) / 016 (#17), design line 67', kind: 'agent' },
-  'connector.read': { owner: '036 (#37) design Rev 3.8', kind: 'tool' },
   'cli.read': { owner: '017 (#18) design Rev 3.8', kind: 'tool' },
   'repository.read': { owner: '018 (#19) design Rev 3.8', kind: 'repository' },
   'model.dispatch': { owner: '016 (#17), design lines 343, 525', kind: 'tool' },
@@ -2222,7 +2221,25 @@ export const GATE_CASES: Readonly<Record<OperationId, GateCase>> = {
       [receipt('scope.read', 'allow', 'allow', productB, 'bOwner')]),
     deny: f => denied(f, () => operatorIngress(f, []).operatorCli(f.contexts.bEmployee, ['list'], () => undefined),
       [receipt('scope.read', 'deny', 'grant_invalid_or_expired', productB, 'bEmployee')]) },
-  'agent.use': unwired('agent.use'), 'connector.read': unwired('connector.read'), 'cli.read': unwired('cli.read'),
+  'connector.read': { class: 'entry',
+    allow: async (f, signal) => {
+      const target = { scope: productB, kind: 'tool', resourceId: 's5-connector' } as const;
+      await (await world(f)).grant(f.contexts.bOwner, 'connector.read', target, 'verify', 's5-connector-read', f.contexts.bOwner);
+      const { api } = collector(f, f.paths.b, [{ scope: productB }], { observe: 0, read: 0, resolve: 0 }, target.resourceId);
+      const result = await allowed(f, () => api.use(f.contexts.bOwner, f.paths.b, [{ scope: productB, brain: brainId, ref: artifact }],
+        'citation', signal, items => items.map(item => item.bytes)), [receipt('evidence.read', 'allow', 'allow', productB, 'bOwner'),
+        receipt('connector.read', 'allow', 'allow', productB, 'bOwner')]);
+      assert.deepEqual(result, [bytes]);
+    },
+    deny: async (f, signal) => {
+      const counts = { observe: 0, read: 0, resolve: 0 };
+      const { api } = collector(f, f.paths.b, [{ scope: productB }], counts, 's5-ungranted-connector');
+      await denied(f, () => api.use(f.contexts.bOwner, f.paths.b, [{ scope: productB, brain: brainId, ref: artifact }],
+        'citation', signal, () => assert.fail('connector bytes emitted')), [receipt('connector.read', 'deny', 'grant_invalid_or_expired',
+        productB, 'bOwner')], error => /evidence_denied/.test(String(error)));
+      assert.equal(counts.observe, 0);
+    } },
+  'agent.use': unwired('agent.use'), 'cli.read': unwired('cli.read'),
   'repository.read': unwired('repository.read'), 'model.dispatch': unwired('model.dispatch'),
   'handoff.send': unwired('handoff.send'), 'handoff.accept': unwired('handoff.accept'), 'handoff.reassign': unwired('handoff.reassign'),
   'handoff.complete': unwired('handoff.complete'), 'objection.close': unwired('objection.close'),
@@ -2333,7 +2350,7 @@ export async function registryGate(f: Fixture, signal: AbortSignal) {
   assert.deepEqual(ofClass('unwired'), Object.keys(S5_UNWIRED).sort());
   assert.deepEqual(ofClass('fail_closed'), ['plan.answer']);
   assert.deepEqual(ofClass('entry'), registry.filter(operation => !(operation in S5_UNWIRED) && operation !== 'plan.answer'));
-  assert.equal(ofClass('entry').length, 41);
+  assert.equal(ofClass('entry').length, 42);
   const failures: string[] = [];
   for (const [operation, entry] of Object.entries(GATE_CASES)) {
     const runs: [string, Run][] = entry.class === 'entry' ? [['allow', entry.allow], ['deny', entry.deny]]

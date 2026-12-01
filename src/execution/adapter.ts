@@ -175,6 +175,9 @@ export function configureExecution(deployment: ExecutionDeployment): void {
   const currentApproval = (context: TenantContext, replay = false) =>
     principals.transactions.run(context, { purpose: 'execution', action: 'read' }, sql => currentApprovalIn(sql, context, replay));
 
+  const recordedAttempt = () => inventory.list().find(record => record.attemptId === expected.attemptId
+    && record.sessionId === expected.sessionId && canonicalDigest(record.path) === canonicalDigest(path));
+
   binding = Object.freeze({
     policy: { async authorize(request, effect) {
       if (canonicalDigest(request) !== expectedDigest) return { admitted: false, reason: 'approval_required' };
@@ -183,7 +186,8 @@ export function configureExecution(deployment: ExecutionDeployment): void {
         if (context.channel !== 'worker' || context.principal.role !== 'service' || context.sessionId !== expected.sessionId
             || !sameSubject(context.principal.subject, subject)) return { admitted: false, reason: 'approval_required' };
         await currentApproval(context, publisher.hasAttempt(write, target)
-          || store.readDiffDenial(bound, expected.attemptId) !== undefined);
+          || store.readDiffDenial(bound, expected.attemptId) !== undefined
+          || recordedAttempt()?.stop?.outcome === 'verified_stopped');
         return { admitted: true, value: await withAdmission(request, admission => {
           contexts.set(admission, context);
           return effect(admission);
@@ -200,36 +204,18 @@ export function configureExecution(deployment: ExecutionDeployment): void {
       const publish = { write, target, binding: bound, attemptId: expected.attemptId, leases, store,
         assertApproval: (sql: Sql) => currentApprovalIn(sql, context),
         runSql: <T>(work: (sql: Sql) => Promise<T>) => principals.transactions.run(context, { purpose: 'execution', action: 'read' }, work) };
-      const existing = await publisher.publish(publish);
-      if (existing) return existing;
-
       const root = registry.authorizeFor(path.scope, bound).worktreeRoot;
-      let prior = inventory.list().find(record => record.attemptId === expected.attemptId
-        && record.sessionId === expected.sessionId && canonicalDigest(record.path) === canonicalDigest(path));
+      let prior = recordedAttempt();
       if (prior?.phase === 'stopped' || prior?.phase === 'exited') {
         await lifecycle.reconcileFinished(prior.slotNonce);
         prior = inventory.read(prior.slotNonce) ?? undefined;
       }
-      if (prior?.stop && prior.phase === 'released') {
-        if (prior.stop.outcome === 'verified_stopped') {
-          const denial = store.readDiffDenial(bound, expected.attemptId);
-          if (!denial && prior.worktreeGitLink !== worktreeGitLink(root)) {
-            return { status: 'blocked', reason: 'execution_attempt_finished' };
-          }
-          const saved = store.captureForExecution(bound, expected.attemptId, prior.stop);
-          if ('status' in saved) {
-            await leases.recordStop(bound, prior.stop, saved.evidenceRef);
-            return { status: saved.status, reason: saved.reason };
-          }
-          if (prior.publishReady) {
-            const recovered = await publisher.publish({ ...publish, stopped: { root, receipt: prior.stop } });
-            if (!recovered) throw new Error('publish_missing');
-            return recovered;
-          }
-          await leases.recordStop(bound, prior.stop, saved.evidenceRef);
-        } else if (prior.stop.outcome === 'never_started') {
-          await leases.recordStop(bound, prior.stop);
-        }
+      const existing = await publisher.publish(prior?.phase === 'released' && prior.stop?.outcome === 'verified_stopped'
+        ? { ...publish, stopped: { root, receipt: prior.stop, gitLink: prior.worktreeGitLink ?? '', publishReady: prior.publishReady === true } }
+        : publish);
+      if (existing) return existing;
+      if (prior?.stop?.outcome === 'never_started' && prior.phase === 'released') {
+        await leases.recordStop(bound, prior.stop);
         return { status: 'blocked', reason: 'execution_attempt_finished' };
       }
       let gitLink!: string;
@@ -267,17 +253,7 @@ export function configureExecution(deployment: ExecutionDeployment): void {
         await leases.recordStop(bound, receipt);
         return { status: 'blocked', reason: receipt.outcome };
       }
-      if (gitLink !== worktreeGitLink(root)) return { status: 'blocked', reason: 'worktree_identity_changed' };
-      const saved = store.captureForExecution(bound, expected.attemptId, receipt);
-      if ('status' in saved) {
-        await leases.recordStop(bound, receipt, saved.evidenceRef);
-        return { status: saved.status, reason: saved.reason };
-      }
-      if (!completed || receipt.observation.exitCode !== 0) {
-        await leases.recordStop(bound, receipt, saved.evidenceRef);
-        return { status: 'blocked', reason: 'execution_failed' };
-      }
-      const published = await publisher.publish({ ...publish, stopped: { root, receipt } });
+      const published = await publisher.publish({ ...publish, stopped: { root, receipt, gitLink, publishReady: completed } });
       if (!published) throw new Error('publish_missing');
       return published;
     },

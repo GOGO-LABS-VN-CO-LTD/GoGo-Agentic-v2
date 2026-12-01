@@ -194,7 +194,7 @@ export function worktreeGitLink(root: string): string {
 
 export function assertCleanWorktree(root: string, baseOid: string): void {
   if (git(root, 'rev-parse', 'HEAD') !== baseOid
-      || git(root, '--no-optional-locks', 'status', '--porcelain=v1', '--untracked-files=all') !== '') {
+      || git(root, '--no-optional-locks', 'status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching') !== '') {
     throw new Error('execution_worktree_not_at_clean_base');
   }
 }

@@ -18,7 +18,7 @@ export type LeaseClaimResult = { kind: 'claimed'; epoch: number } | { kind: 'bus
   | { kind: 'never_started' };
 
 export interface SavedWorkEvidenceAuthority {
-  assertEvidence(binding: WorkspaceBinding, evidence: EvidenceRef, receipt: StopResult): void;
+  assertEvidence(binding: WorkspaceBinding, evidence: EvidenceRef, receipt: StopResult): void | 'quarantined';
 }
 
 function fields(binding: WorkspaceBinding): [string, string, string, string, string] {
@@ -196,14 +196,14 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
   }
 
   recordStop(bindingInput: WorkspaceBinding, receiptInput: StopResult,
-    savedWork?: EvidenceRef): Promise<'blocked' | 'released'> {
+    savedWork?: EvidenceRef | (() => EvidenceRef)): Promise<'blocked' | 'released'> {
     const binding = WorkspaceBindingSchema.parse(bindingInput);
     const receipt = StopResultSchema.parse(receiptInput);
     if (canonicalDigest(receiptPath(receipt)) !== canonicalDigest(binding.path)
         || (receipt.outcome === 'verified_stopped' && receipt.identity.sessionId !== binding.sessionId)) {
       throw new Error('foreign_stop_receipt');
     }
-    if (receipt.outcome === 'verified_stopped' && !EvidenceRefSchema.safeParse(savedWork).success) {
+    if (receipt.outcome === 'verified_stopped' && typeof savedWork !== 'function' && !EvidenceRefSchema.safeParse(savedWork).success) {
       throw new Error('saved_work_evidence_required');
     }
     return this.#run(binding, async sql => {
@@ -216,11 +216,14 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
       await this.#assertExecution(sql, binding, lease);
       if (row.rows[0]?.state === 'released') return 'released';
       this.stops.assertCurrent(binding, receipt);
+      let disposition: void | 'quarantined' = undefined;
       if (savedWork) {
-        this.savedWork.assertEvidence(binding, EvidenceRefSchema.parse(savedWork), receipt);
+        const evidence = typeof savedWork === 'function' ? savedWork() : savedWork;
+        disposition = this.savedWork.assertEvidence(binding, EvidenceRefSchema.parse(evidence), receipt);
         this.stops.assertCurrent(binding, receipt);
       }
-      const state = receipt.outcome === 'stop_unconfirmed' ? 'stop_unconfirmed' : 'released';
+      // An identity quarantine keeps the workspace fenced even though the process was verified stopped.
+      const state = receipt.outcome === 'stop_unconfirmed' || disposition === 'quarantined' ? 'stop_unconfirmed' : 'released';
       const next = LeaseSchema.parse({ ...lease, state });
       await sql.query(`UPDATE v2.leases SET state=$5, body=$6
         WHERE scope_id=$1 AND lease_id=$2 AND worktree_id=$3 AND epoch=$4 AND state <> 'released'`,

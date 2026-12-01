@@ -25,13 +25,13 @@ type Fixture = {
   broker: ConnectionBroker;
   journal: DenialAuthority;
   effectPolicy: EffectsPolicy;
-  resolvePlanDigests: ResolvePlanDigests;
   owner: TenantContext;
   worker: TenantContext;
   admission: TenantContext;
   usage: UsageInvocation;
   reviewFixture(label: string, questions: [], tasks: PlanTask[]): Promise<{
     candidate: PlanVersion; target: GoalPath; cli: TenantContext; orderState: Snapshot; commands: Commands; reviews: OwnerReview;
+    policy: { resolvePlanDigests: ResolvePlanDigests };
   }>;
   orderThrough(broker: ConnectionBroker, commands: Commands, sequence: number, order: Snapshot): Promise<{
     lineage: string; sequence: number; token: string | null;
@@ -69,7 +69,7 @@ export async function toolEntitlementCases(t: TestContext, f: Fixture): Promise<
     const action = { capability, grant: grantRef, argumentsDigest: canonicalDigest(args),
       tool: { manifestId, manifestVersion: manifest.manifestVersion, manifestHash, destination: manifest.destination,
         argumentSchemaVersion: manifest.argumentSchemaVersion } };
-    const { candidate, target, cli, orderState, commands, reviews } = await f.reviewFixture(label, [], [
+    const { candidate, target, cli, orderState, commands, reviews, policy } = await f.reviewFixture(label, [], [
       { ...baseTask, allowedActions: [action] },
     ]);
     const digest = planDigest(candidate);
@@ -81,6 +81,7 @@ export async function toolEntitlementCases(t: TestContext, f: Fixture): Promise<
       eventId: label + '-admit', correlationId: label, expectedRevision: 4, kind: 'admit_plan', approvalId: approval.approvalId },
     await f.orderThrough(broker, commands, 4, orderState));
     await f.orderThrough(broker, commands, admitted.sequence, orderState);
+    assert.equal(orderState.phase, 'executing');
 
     const path = { ...candidate.tasks[0]!.path, executionRunId: label + '-run' };
     const runKey = [scopeId, path.goalId, path.planId, path.taskId, path.executionRunId];
@@ -119,7 +120,7 @@ export async function toolEntitlementCases(t: TestContext, f: Fixture): Promise<
       return { budgetAuthorized: true, currentRisk: 'low', currentRepositoryRevision: baseTask.baseRevision,
         grants: { version: 1, now: grant.issuedAt, policyVersion: grant.policyVersion, denyWatermark: watermark,
           replayedDenyWatermark: watermark, revokedGrantIds: [], grants: rows.map(row => GrantSchema.parse(row.body)) } };
-    }, f.resolvePlanDigests, f.effectPolicy);
+    }, policy.resolvePlanDigests, f.effectPolicy);
     // Leave the workflow verifier disconnected. The real dispatcher must stop before start and invoke.
     const invoke = child.mock.fn(() => Promise.resolve({ kind: 'response_lost' as const }));
     const result = effects.dispatch(caller, intent, attempt, args, invoke);

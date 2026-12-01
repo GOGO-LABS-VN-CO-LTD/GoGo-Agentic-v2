@@ -36,7 +36,9 @@ void test('V2-014 preserves the S2 recovery cut when registering S3', async () =
   assert.deepEqual(migrations.slice(migrations.indexOf('0026_policy.sql')), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
     '0030_notice_openrouter.sql', '0031_brain_turn_records.sql', '0032_brain_snapshots.sql',
     '0033_brain_provider_bindings.sql', '0034_brain_registry_recovery.sql', '0035_brain_credential_issuance.sql',
-    '0036_brain_consume_peer_binding.sql', '0037_brain_claim_peer_binding.sql', '0038_goal_evidence_bindings.sql']);
+    '0036_brain_consume_peer_binding.sql', '0037_brain_claim_peer_binding.sql', '0038_goal_evidence_bindings.sql',
+    '0039_company_goal_evidence.sql', '0040_v1_import_history.sql', '0041_v1_import_history_write.sql',
+    '0042_v1_import_receipt_guard.sql', '0043_v1_import_write_guard.sql']);
   assert.deepEqual(recovery014Migrations, [...migrations.slice(0, migrations.indexOf('0026_policy.sql') + 1), '0027_policy_recovery.sql']);
   const recovery = await readFile(new URL('../../migrations/0027_policy_recovery.sql', import.meta.url), 'utf8');
   assert.equal(recovery.trim().split(';').filter(Boolean).length, 1);
@@ -581,4 +583,38 @@ void test('D2 recovery cuts check the pinned package and ledger before fencing r
       assert.deepEqual(writes, expected);
     });
   }
+});
+
+void test('0039 commits the forward ledger before validating and retries interrupted validation', async () => {
+  const prefix = migrations.slice(0, migrations.indexOf('0039_company_goal_evidence.sql'));
+  const history = await Promise.all(prefix.map(async (name, index) => ({
+    ordinal: index + 1, name: String(name), digest: sha256(await readFile(new URL(`../../migrations/${name}`, import.meta.url))),
+  })));
+  let committed = false;
+  let validating = 0;
+  let installed = 0;
+  const pool: ConnectionPool = { end: () => Promise.resolve(), connect: () => Promise.resolve({
+    release() {}, query(statement, parameters = []) {
+      if (statement.startsWith('SELECT ordinal')) return Promise.resolve({ rows: [...history], rowCount: history.length });
+      if (statement.includes('ADD CONSTRAINT goal_evidence_binding_scope')) {
+        installed++;
+        assert.match(statement, /ADD CONSTRAINT goal_evidence_binding_scope\s+CHECK[^;]+ NOT VALID;/);
+      }
+      if (statement.startsWith('INSERT INTO public.v2_migration_history')) {
+        const [ordinal, name, digest] = parameters as [number, string, string];
+        history.push({ ordinal, name, digest });
+      }
+      if (statement === 'COMMIT') committed = true;
+      if (statement.includes('VALIDATE CONSTRAINT goal_evidence_binding_scope')) {
+        assert.equal(committed, true);
+        if (++validating === 1) throw new Error('validation_interrupted');
+      }
+      return Promise.resolve({ rows: [], rowCount: 0 });
+    },
+  }) };
+  await assert.rejects(migrate(pool, undefined, 'recovery/039'), /validation_interrupted/);
+  await migrate(pool);
+  assert.equal(validating, 2);
+  assert.equal(installed, 1);
+  assert.equal(history.length, migrations.length);
 });

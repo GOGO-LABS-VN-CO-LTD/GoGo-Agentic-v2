@@ -16,7 +16,7 @@ export const workflowsPath = fileURLToPath(new URL(import.meta.url.endsWith('.ts
   import.meta.url));
 
 type WorkerConfig = {
-  connection: NativeConnection; namespace: string; environmentId: string; scope: Product; buildId: string; order: GoalOrder;
+  connection: NativeConnection; namespace: string; environmentId: string; scope: Product; buildId: string; order: GoalOrder; identity?: string | undefined;
 };
 // Resolve after the Owner channel has durably accepted this event ID. A retry
 // may present the same ID after an ACK timeout or a control-worker restart.
@@ -34,6 +34,7 @@ export function goalWorkerOptions(config: WorkerConfig & Partial<ControlWorkerCo
   const common: WorkerOptions = {
     connection: config.connection, namespace: config.namespace, buildId: id.parse(config.buildId),
     taskQueue: reasoning ? queues.reasoning : queues.control,
+    ...(config.identity && { identity: config.identity }),
     shutdownGraceTime: '20 seconds', shutdownForceTime: '30 seconds',
   };
   const notify = config.notifyWorkflow;

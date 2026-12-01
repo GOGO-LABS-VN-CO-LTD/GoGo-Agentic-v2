@@ -15,9 +15,14 @@ import { legacyGateEvidence, requireCurrentDecisionRequest, requireLegacyPullReq
 import { guestResult, requireGuestImage } from '../../tools/trusted-admission/gate.ts';
 import * as e2e from '../../tools/trusted-admission/e2e.ts';
 import { fixtures } from '../../tools/trusted-admission/e2e-fixtures.ts';
+import type { CheckWrite } from '../../tools/trusted-admission/app.ts';
 import type { GitHub, Job, Run } from '../../tools/trusted-admission/github.ts';
-import { approvalPolicyPath, approvalPolicySchema, ledgerSchemaVersion } from '../../tools/trusted-admission/ledger.ts';
-import type { CheckRun, Decision } from '../../tools/trusted-admission/ledger.ts';
+import { approvalPolicyPath, approvalPolicySchema, canonicalName, decisionSchema, ledgerName,
+  ledgerSchemaVersion } from '../../tools/trusted-admission/ledger.ts';
+import type { CheckRun, Decision, Receipt } from '../../tools/trusted-admission/ledger.ts';
+import { approve, ledger, markPending, publish, revoke, sweep, withLock } from '../../tools/trusted-admission/publisher.ts';
+import type { Ctx } from '../../tools/trusted-admission/publisher.ts';
+import { history, opsName, readOps } from '../../tools/trusted-admission/queue.ts';
 
 const workflowText = (file: string) => readFileSync(
   new URL(`../../.github/workflows/trusted-admission-${file}.yml`, import.meta.url), 'utf8',
@@ -574,7 +579,7 @@ void test('S4 success rejects a journal request newer than the canonical decisio
 });
 
 function runAppEvidence(repo: string, revision: string, inputs: Record<string, string>, preload?: string) {
-  const dir = dirname(repo);
+  const dir = mkdtempSync(join(dirname(repo), 'app-run-'));
   const event = join(dir, 'event.json');
   const summary = join(dir, 'summary.md');
   const output = join(dir, 'result');
@@ -658,6 +663,207 @@ void test('S4 App evidence records the check transition from prior_run', t => {
   assert.deepEqual(evidence.result.transition, {
     prior: artifact, before, after: { id: check.id, externalId: check.external_id, conclusion: check.conclusion },
   });
+});
+
+async function appExpiryFixture(t: TestContext) {
+  const { repo, revision } = gitFixture(t);
+  const policyText = readFileSync(resolve(import.meta.dirname, '../..', approvalPolicyPath), 'utf8');
+  const approvalPolicy = approvalPolicySchema.parse(JSON.parse(policyText));
+  mkdirSync(dirname(join(repo, approvalPolicyPath)), { recursive: true });
+  writeFileSync(join(repo, approvalPolicyPath), policyText);
+
+  const subject = { repositoryId: 819, target: 'develop', candidateSha: sha } as const;
+  const appId = approvalPolicy.appId;
+  const pr = 82;
+  const name = canonicalName(subject.target);
+  const runs = new Map<number, CheckRun>();
+  const save = (id: number, headSha: string, body: CheckWrite) => {
+    const check = {
+      id, name: body.name, head_sha: headSha, external_id: body.external_id,
+      status: body.conclusion === null ? 'queued' : 'completed', conclusion: body.conclusion,
+      url: `${api}/check-runs/${id}`, app: { id: appId }, output: { title: body.title, summary: body.summary },
+    };
+    runs.set(id, check);
+    return Promise.resolve(check);
+  };
+  const list = (headSha: string, checkName: string) =>
+    [...runs.values()].filter(check => check.head_sha === headSha && check.name === checkName);
+  let now = new Date('2026-11-22T00:00:00.000Z');
+  const ctx: Ctx = {
+    subject, policy: approvalPolicy, now: () => now, jobDeadline: Infinity,
+    sleep: () => assert.fail('Unexpected wait for the writer slot'),
+    fresh: () => Promise.resolve(), isLatest: () => Promise.resolve(true),
+    checks: {
+      repoApi: api, list: (headSha, checkName) => Promise.resolve(list(headSha, checkName)),
+      get: id => Promise.resolve(runs.get(id)!),
+      create: (headSha, body) => save(100 + runs.size, headSha, body),
+      update: (id, body) => save(id, runs.get(id)!.head_sha, body),
+    },
+  };
+  const active = hash('protected policy');
+  const proposed = hash('proposed policy');
+  const receipt: Receipt = {
+    binding: {
+      ...subject, pullRequest: pr, scope: 'full', baseSha: revision, mergeBaseSha: revision,
+      policySha: revision, policyVersion: 1, policyDigest: active, targetDigest: active, proposedDigest: proposed,
+      policyChanged: true, rosterDigest: rosterDigest(policy.roster),
+    },
+    controllerArtifact: { runId: 800, attempt: 1 }, executorArtifact: { runId: 900, attempt: 1 },
+    verifiedJobs: policy.roster.map((_, index) => ({ jobId: 1000 + index })),
+  };
+  const owner = approvalPolicy.ownerIds![0]!;
+  await approve(ctx, receipt.binding, { candidate_sha: sha, scope: 'full', proposed_digest: proposed,
+    review_ref: 'https://github.com/example/repository/pull/82#pullrequestreview-83', ttl_hours: '3' }, owner,
+  { runId: 700, runAttempt: 1, eventName: 'workflow_dispatch', actorId: owner,
+    senderId: owner, actor: 'owner', triggeringActor: 'owner' });
+  await withLock(ctx, 'publish', receipt.controllerArtifact, held => publish(ctx, held, receipt));
+  const before = list(sha, name)[0]!;
+  assert.ok(before.output.summary);
+  const admitted = decisionSchema.parse(JSON.parse(before.output.summary));
+  assert.equal(before.conclusion, 'success');
+  assert.ok(admitted.approval && admitted.invalidateBy);
+  const priorRun: Run = {
+    ...run, id: 77, run_attempt: 2, workflow_id: 55, path: '.github/workflows/trusted-admission-e2e.yml',
+    event: 'workflow_dispatch', head_sha: revision,
+  };
+  const priorResult = {
+    subject, pr, appId, checkedAt: now.toISOString(), decision: admitted, latestId: before.id,
+    checks: [{ id: before.id, externalId: before.external_id, conclusion: before.conclusion }],
+  };
+  const listing = (checkName: string, filter: 'all' | 'latest', checks: CheckRun[]) => {
+    const query = new URLSearchParams({ check_name: checkName, filter, app_id: String(appId), per_page: '100' });
+    if (filter === 'all') query.set('page', '1');
+    return [`${api}/commits/${sha}/check-runs?${query}`, { total_count: checks.length, check_runs: checks }] as const;
+  };
+  function verify(mode: string, { pullRequest = pr, prior = mode !== 'newest-failed', latest }: {
+    pullRequest?: number; prior?: boolean; latest?: CheckRun;
+  } = {}) {
+    const text = JSON.stringify({ schemaVersion: 1, scenario: 'app', status: 'PASS', repositoryId: subject.repositoryId,
+      revision, runId: priorRun.id, attempt: priorRun.run_attempt, result: priorResult });
+    const artifact = { runId: priorRun.id, attempt: priorRun.run_attempt, artifactId: 1, contentDigest: hash(text) };
+    const canonical = list(sha, name);
+    const preload = fakeApiPreload(dirname(repo), {
+      [`${api}/pulls/${pullRequest}`]: { number: pullRequest, state: 'open', draft: false,
+        base: { ref: subject.target, repo: { id: subject.repositoryId } }, head: { sha },
+        mergeable: false, mergeable_state: 'blocked', merge_commit_sha: null },
+      ...Object.fromEntries([...runs.values()].map(check => [check.url, check])),
+      ...Object.fromEntries([
+        listing(name, 'all', [...canonical].reverse()), listing(name, 'latest', latest ? [latest] : canonical.slice(-1)),
+        listing(ledgerName(subject.target), 'all', list(sha, ledgerName(subject.target))),
+        listing(opsName(subject.target), 'all', list(sha, opsName(subject.target))),
+      ]),
+      [`${api}/actions/workflows/trusted-admission-e2e.yml`]: { id: priorRun.workflow_id, path: priorRun.path },
+      [`${api}/actions/runs/${priorRun.id}`]: priorRun,
+      [`${api}/compare/${revision}...${revision}`]: { status: 'identical' },
+    }, { [`${priorRun.id}/${priorRun.run_attempt}/admission-e2e-${priorRun.run_attempt}`]: { artifact, text } });
+    const { manifest } = runAppEvidence(repo, revision, {
+      app_ready: 'true', app_expected: mode, branch: subject.target, pull_request: String(pullRequest),
+      candidate_sha: sha, ...(prior ? { prior_run: String(priorRun.id) } : {}),
+    }, preload);
+    return JSON.parse(manifest) as { status: string; result: {
+      decision: Decision; checkedAt: string; latestId: number;
+      checks: { id: number; conclusion: string }[];
+      transition?: { before: { id: number }; after: { id: number } };
+      expiry?: { approvalId: string; invalidateBy: string; expiresAt: string; sweepDoneId: number };
+    } };
+  }
+  return { ctx, owner, active, admitted, deadline: Date.parse(admitted.invalidateBy), before, runs, verify,
+    moveClock: (ms: number) => { now = new Date(ms); } };
+}
+
+void test('S4 expiry proof rejects a real revoke on the same PR, SHA and canonical ID', async t => {
+  const { ctx, owner, admitted, deadline, before, verify, moveClock } = await appExpiryFixture(t);
+  moveClock(deadline);
+  await revoke(ctx, admitted.approval!.approvalId, owner);
+  assert.throws(() => verify('expiry'), /Expected approval deadline reached/);
+  const { status, result } = verify('failure');
+  assert.equal(status, 'PASS');
+  assert.equal(result.decision.reason, 'approval revoked');
+  assert.equal(result.transition?.after.id, before.id);
+});
+
+void test('S4 expiry proof rejects a revocation tombstone recorded after the sweep', async t => {
+  const { ctx, owner, active, admitted, deadline, before, verify, moveClock } = await appExpiryFixture(t);
+  const approvalId = admitted.approval!.approvalId;
+  moveClock(deadline);
+  assert.equal(await sweep(ctx, active), 'lowered');
+  const expired = await ctx.checks.get(before.id);
+  assert.equal(verify('expiry').status, 'PASS');
+
+  await revoke(ctx, approvalId, owner);
+  assert.ok((await ledger(ctx)).some(entry => entry.type === 'revoke' && entry.approvalId === approvalId));
+  assert.deepEqual(await ctx.checks.get(before.id), expired);
+  assert.throws(() => verify('expiry'), /approval revoked/);
+
+  const { status, result } = verify('failure');
+  assert.equal(status, 'PASS');
+  assert.equal(result.decision.reason, 'approval deadline reached');
+  assert.equal(result.transition?.after.id, before.id);
+});
+
+void test('S4 expiry proof binds a sweep at invalidateBy to the same PR, approval and canonical check', async t => {
+  const { ctx, active, admitted, deadline, before, verify, moveClock } = await appExpiryFixture(t);
+  const canonical = () => ctx.checks.get(before.id);
+  moveClock(deadline - 1);
+  assert.equal(await sweep(ctx, active), 'kept');
+  assert.deepEqual(await canonical(), before);
+  moveClock(deadline);
+  assert.equal(await sweep(ctx, active), 'lowered');
+  const after = await canonical();
+  const lowered = decisionSchema.parse(JSON.parse(after.output.summary!));
+  assert.equal(after.conclusion, 'failure');
+  assert.equal(lowered.generation, admitted.generation + 1);
+  assert.equal(lowered.decidedAt, admitted.invalidateBy);
+  const ops = await readOps(ctx);
+  const decisions = history(ops).decisions;
+  assert.deepEqual(decisions.find(d => d.generation === admitted.generation), admitted);
+  assert.deepEqual(decisions.find(d => d.generation === lowered.generation), lowered);
+
+  const { status, result } = verify('expiry');
+  assert.equal(status, 'PASS');
+  assert.ok(result.transition);
+  assert.deepEqual([result.transition.before.id, result.transition.after.id], [before.id, before.id]);
+  const { expiry } = result;
+  assert.ok(expiry);
+  assert.equal(expiry.approvalId, admitted.approval!.approvalId);
+  assert.equal(expiry.invalidateBy, admitted.invalidateBy);
+  assert.equal(expiry.expiresAt, admitted.approval!.expiresAt);
+  assert.ok(ops.some(({ run, op }) => run.id === expiry.sweepDoneId && op.type === 'done' && op.outcome === 'written'));
+  assert.throws(() => verify('expiry', { pullRequest: 83 }), /Expected the same PR in the prior success snapshot/);
+  assert.throws(() => verify('expiry', { prior: false }), /Expiry requires prior_run/);
+});
+
+void test('S4 rejects a post-deadline receipt when the journal records lowering before invalidateBy', async t => {
+  const { ctx, active, deadline, verify, moveClock } = await appExpiryFixture(t);
+  moveClock(deadline - 1);
+  const pending = await markPending(ctx, { runId: 801, attempt: 1 }, 82);
+  assert.ok(pending);
+  assert.equal(Date.parse(pending.decidedAt), deadline - 1);
+  assert.deepEqual(history(await readOps(ctx)).decisions.at(-1), pending);
+  moveClock(deadline);
+  assert.equal(await sweep(ctx, active), 'kept');
+  const { result } = verify('failure');
+  assert.ok(Date.parse(result.checkedAt) >= deadline);
+  assert.throws(() => verify('expiry'), /Check was lowered before invalidateBy/);
+});
+
+void test('S4 newest-failed harness offline requires the provider to select the newer failure over an older success', async t => {
+  const { ctx, active, deadline, before, runs, verify, moveClock } = await appExpiryFixture(t);
+  moveClock(deadline);
+  assert.equal(await sweep(ctx, active), 'lowered');
+  const failed = await ctx.checks.get(before.id);
+  const newer = { ...failed, id: Math.max(...runs.keys()) + 1 };
+  newer.url = `${api}/check-runs/${newer.id}`;
+  runs.set(before.id, before);
+  runs.set(newer.id, newer);
+  const { status, result } = verify('newest-failed');
+  assert.equal(status, 'PASS');
+  assert.equal(result.latestId, newer.id);
+  assert.deepEqual(result.checks.map(check => [check.id, check.conclusion]),
+    [[before.id, 'success'], [newer.id, 'failure']]);
+  assert.throws(() => verify('newest-failed', { latest: before }), /Latest read-back must select the highest ID/);
+  runs.delete(before.id);
+  assert.throws(() => verify('newest-failed'), /Expected an older success on the same SHA/);
 });
 
 void test('S2 requires a complete guest image pin before enabling suites', () => {

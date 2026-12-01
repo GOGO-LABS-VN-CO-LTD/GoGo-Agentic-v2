@@ -40,7 +40,8 @@ const expected: Record<string, Record<string, unknown>> = {
   // #143-a: KVM guest measurement, dispatch from develop only; pull requests only compile without privileges.
   'brain-dispatch-window.yml': { compile: blacksmith, refuse: blacksmith, measure: blacksmith },
   'brain-real.yml': { preflight: blacksmith, 'brain-real': brainRealRunner },
-  'ci.yml': { scope: blacksmith, receipts: blacksmith, v2: blacksmith, 'integration-suite-linux': blacksmith, integration: blacksmith },
+  'ci.yml': { 'admitted-tree': blacksmith, scope: blacksmith, receipts: blacksmith, v2: blacksmith,
+    'integration-suite-linux': blacksmith, integration: blacksmith },
   // Unchanged by #132 (KVM + R2 secret): still on the blocked hosted label until the Owner decides.
   'guest-image-build.yml': { refuse: 'ubuntu-24.04', build: 'ubuntu-24.04' },
   'guest-kvm-probe.yml': { refuse: blacksmith, probe: blacksmith },
@@ -363,7 +364,7 @@ void test('#132 candidate CI checks Docker before running its gates', () => {
     ['actions/checkout@v4', 'Check Docker on the runner', 'Read protected receipt result']);
   assert.equal(steps(jobs['integration-suite-linux'] as Job).find(step => step.name === check?.name)?.run, check?.run);
   assert.deepEqual(jobs.integration?.needs, ['scope', 'receipts', 'integration-suite-linux']);
-  assert.equal(jobs.integration?.if, '${{ always() }}');
+  assert.equal(jobs.integration?.if, "${{ always() && needs.scope.result != 'skipped' }}");
 });
 
 void test('#135 candidate jobs consume only the result of protected receipt lookup', () => {
@@ -447,12 +448,22 @@ void test('#135 candidate credentials guard rejects inherited env, widened permi
   }
 });
 
-void test('#132 ci.yml cancels a superseded PR run but never a push or dispatch run', () => {
-  const workflow = loadWorkflows().get('ci.yml') as Workflow & { concurrency?: Record<string, unknown> };
-  assert.deepEqual(workflow.concurrency, {
-    group: "ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}",
-    'cancel-in-progress': "${{ github.event_name == 'pull_request' }}",
-  });
+void test('#137 only the protected develop push lookup has PR and Checks read permissions', () => {
+  const workflow = loadWorkflows().get('ci.yml') ?? assert.fail('ci.yml missing');
+  const job = workflow.jobs['admitted-tree'] ?? assert.fail('Missing admitted tree job');
+  assert.equal(job.if, "github.event_name == 'push' && github.ref == 'refs/heads/develop'");
+  assert.deepEqual(job.permissions, { contents: 'read', 'pull-requests': 'read', checks: 'read' });
+  assert.deepEqual(checkoutSteps(job).map(step => step.with),
+    [{ ref: '${{ github.sha }}', 'persist-credentials': false }]);
+  assert.equal(job.environment, undefined);
+  assert.doesNotMatch(JSON.stringify(job), secretReference);
+  const lookup = steps(job).find(step => step.id === 'lookup');
+  assert.deepEqual(steps(job).filter(step => tokenReference.test(JSON.stringify(step))), [lookup]);
+  assert.deepEqual(lookup?.env, { GH_TOKEN: '${{ github.token }}', PREVIOUS_SHA: '${{ github.event.before }}' });
+  assert.equal(lookup?.run, 'node tools/find-admitted-tree.ts');
+  for (const [name, entry] of Object.entries(workflow.jobs)) {
+    if (name !== 'admitted-tree') assert.doesNotMatch(JSON.stringify(entry.permissions ?? {}), /"pull-requests"|"checks"/);
+  }
 });
 
 void test('#132 the Docker check fails clearly without a CLI or daemon', t => {

@@ -2,6 +2,7 @@ import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import type { PgContainer } from './pg-fixture.ts';
 import { goalEvidenceProofCases } from './goal-evidence-proof.ts';
 import { planSourceCases } from './plan-source.ts';
+import { githubEffectGuardCases } from './github-effect-guard.ts';
 import { untrustedInputCases } from './untrusted-input.ts';
 import { findingClosureCases } from './finding-closure.ts';
 import { successorCriticCases } from './successor-critic.ts';
@@ -1313,6 +1314,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
         () => documentExportCase(db));
       await suite.test('CrossTenantDocumentPolicyDenialAndDirectRLS', () => crossTenantDocumentCase(db));
       await suite.test('Scoped Goal trace readback', child => traceReadbackCases(child, admin, app, journal));
+      await suite.test('GitHub effect reservation guard', child => githubEffectGuardCases(child, admin, app, journal));
       await suite.test('#14 handoff trace preserves reference and epoch through expiry and resume replay',
         child => handoffTraceCase(child, admin, app, journal));
       await untrustedInputCases(suite, admin, app, journal);

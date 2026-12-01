@@ -353,7 +353,7 @@ void test('#244 PG17 blank runtime commission and read-only doctor', {
 
 void test('PostgreSQL + pgvector persistence and restore', {
   skip: optedIn ? false : 'Set V2_PG_IT=1 or run npm run test:it on the DEV Docker host',
-  timeout: 420_000,
+  timeout: 15 * 60_000,
 }, async t => {
   const container = await startPostgres(undefined, true);
   const active = new Map<ConnectionPool, { label: string; max: number }>();

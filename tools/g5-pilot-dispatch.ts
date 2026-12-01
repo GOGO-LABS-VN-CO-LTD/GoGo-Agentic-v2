@@ -5,22 +5,23 @@ import { canonicalDigest, planDigest } from '../src/contracts/digests.ts';
 import { PlanVersionSchema } from '../src/contracts/domain.ts';
 import type { PlanTask, PlanVersion } from '../src/contracts/domain.ts';
 import { sandboxPublishArguments } from '../src/contracts/execution.ts';
-import { GrantRefSchema, matchesApprovalResource } from '../src/contracts/expansion.ts';
+import { GrantRefSchema, GrantSchema, matchesApprovalResource } from '../src/contracts/expansion.ts';
 import type { Grant, Resource } from '../src/contracts/expansion.ts';
 import type { TenantContext } from '../src/contracts/identity.ts';
+import { decide, OperationSchema } from '../src/contracts/policy.ts';
 import type { OperationId } from '../src/contracts/policy.ts';
 import { digest, id, samePlan, sameScope, sameSubject, sameTask, timestamp } from '../src/contracts/scope.ts';
 import type { PlanPath } from '../src/contracts/scope.ts';
 import { workspaceEntry } from '../src/execution/internal/worktrees.ts';
 import { assertControlGrant, Commands, loadPlan, readGoalHead } from '../src/persistence/commands.ts';
 import type { CommandAuthority, GoalArtifactIntake } from '../src/persistence/commands.ts';
-import { goalResource, ingressRequest } from '../src/persistence/ingress-policy.ts';
+import { goalResource, ingressRequest, operationRegistry } from '../src/persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../src/persistence/ingress-policy.ts';
 import { Recovery } from '../src/persistence/journal.ts';
 import type { FileDenialJournal } from '../src/persistence/journal.ts';
 import { PolicyAdmin, PolicyGate } from '../src/persistence/policy.ts';
 import type { PrincipalBroker } from '../src/persistence/principal-broker.ts';
-import { withConnection } from '../src/persistence/postgres.ts';
+import { scopeKey, withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../src/persistence/postgres.ts';
 import { gogoGoal, OwnerReview } from '../src/planning/review-ingress.ts';
 import { isDispatchableGoalHead, Scheduler } from '../src/scheduler/claim.ts';
@@ -91,6 +92,7 @@ type Host = {
 
 const commandRead = { purpose: 'command', action: 'read' } as const;
 const dispatchRead = { purpose: 'dispatch', action: 'read' } as const;
+const executionRead = { purpose: 'execution', action: 'read' } as const;
 const grantRef = (grant: Grant) => GrantRefSchema.parse({
   grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch,
 });
@@ -175,7 +177,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, [verb, g
     capability: { version: 1, capabilityId: 'g5-' + action + '-' + kind, purpose: 'execution', action,
       exportAllowed: false, resource: { kind, scope: config.scope, resourceId } },
   });
-  const builderGrants = [makeGrant('use', 'agent', settings.agentId), makeGrant('dispatch', 'repository', repositoryId)];
+  const repositoryGrant = makeGrant('dispatch', 'repository', repositoryId);
+  const builderGrants = [makeGrant('use', 'agent', settings.agentId), repositoryGrant];
   const actions = builderGrants.map(grant => ({
     capability: grant.capability, grant: grantRef(grant), tool: null,
     argumentsDigest: grant.capability.action === 'dispatch' ? sandboxPublishArguments(write, pilotTarget.repositoryId)
@@ -254,6 +257,14 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, [verb, g
         await check(reviewer, 'owner_review.open', approvalResource, 'owner-review');
         await check(reviewer, 'owner_review.respond', approvalResource, 'owner-review');
         await check(builder, 'plan.publish', { scope: path.scope, kind: 'plan', resourceId: path.planId }, 'planning');
+        const admit = await ingressRequest(policy, builder.context, 'plan.admit', approvalResource, executionRead.purpose);
+        await db.run(builder.context, executionRead, async sql => {
+          const facts = await builder.broker.authority(sql, builder.context, await builder.broker.head(),
+            OperationSchema.parse(operationRegistry.get(admit.operation)));
+          // The registry and role checks must pass. Approval and workflow order are established later.
+          requirePilot(decide(builder.context, admit, facts, { kind: 'explain' }).code === 'current_owner_approval_required',
+            'plan.admit');
+        });
         const grant = await ownerGrant();
         await permitted('approve/owner-review', () => db.run(reviewer.context, commandRead,
           sql => assertControlGrant(sql, grant, approvalTarget)));
@@ -271,6 +282,16 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, [verb, g
             await permitted('grant.issue_root', () => admin.issueRootGrant(reviewer.context, builderGrant, builderGrant.grantId));
             await current();
           }
+          await db.run(builder.context, executionRead, async sql => {
+            const { capability, grantId, revision, revokeEpoch } = builderGrant;
+            const { resource } = capability;
+            const { rows } = await sql.query('SELECT body FROM v2.policy_caller_grants($1,$2,$3,$4,$5,$6,$7)', [
+              scopeKey(resource.scope), grantId, revision, revokeEpoch, resource.kind, resource.resourceId,
+              resource.kind === 'agent' ? 'agent.use' : 'effect.dispatch',
+            ]);
+            const stored = GrantSchema.safeParse(rows[0]?.body);
+            requirePilot(stored.success && canonicalDigest(stored.data) === canonicalDigest(builderGrant), 'builder_grant_mismatch');
+          });
         }
 
         const created = await ingress.submit(reviewer.context, { ...fields('create', 0), kind: 'create_goal',
@@ -336,7 +357,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, [verb, g
       return isDispatchableGoalHead(head, path.planId, queue.scopeEpoch) ? true : null;
     });
     if (!await dispatchable()) await control(() => waitFor(dispatchable, 'ordered_admission_pending'));
-    const scheduler = new Scheduler(db);
+    const scheduler = new Scheduler(db, sql => permitted('dispatch/repository', () => assertControlGrant(sql, repositoryGrant)));
     const requestId = canonicalDigest({ queue, taskPath });
     const claim = await scheduler.claim(context, { queues: [queue] }, requestId);
     requirePilot(claim && sameTask(claim.path, taskPath) && claim.planDigest === exactDigest

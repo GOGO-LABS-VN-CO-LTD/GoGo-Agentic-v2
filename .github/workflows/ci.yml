@@ -159,11 +159,12 @@ jobs:
           NODE
 
   v2:
-    # The new PR actions are subscribed workflow-wide. Give their skipped checks outside develop
-    # separate names so they cannot satisfy a legacy required context on master.
+    # Keep skipped PR lanes from satisfying legacy required check names.
     name: >-
-      ${{ github.event_name == 'pull_request' && github.base_ref != 'develop' &&
-      (github.event.action == 'ready_for_review' || github.event.action == 'converted_to_draft') && 'legacy-v2-inactive' || 'v2' }}
+      ${{ github.event_name == 'pull_request' &&
+      ((github.base_ref == 'develop' && github.event.pull_request.draft == false) ||
+      (github.base_ref != 'develop' && (github.event.action == 'ready_for_review' || github.event.action == 'converted_to_draft'))) &&
+      'legacy-v2-inactive' || 'v2' }}
     needs: [scope, receipts]
     if: ${{ !cancelled() && needs.scope.result != 'skipped' && (needs.scope.result != 'success' || needs.scope.outputs.v2 != 'false') }}
     runs-on: blacksmith-4vcpu-ubuntu-2604
@@ -356,8 +357,9 @@ jobs:
 
   integration:
     name: >-
-      ${{ github.event_name == 'pull_request' && github.base_ref != 'develop' &&
-      (github.event.action == 'ready_for_review' || github.event.action == 'converted_to_draft') &&
+      ${{ github.event_name == 'pull_request' &&
+      ((github.base_ref == 'develop' && github.event.pull_request.draft == false) ||
+      (github.base_ref != 'develop' && (github.event.action == 'ready_for_review' || github.event.action == 'converted_to_draft'))) &&
       'legacy-integration-inactive' || 'integration' }}
     # Keep the established check context, including PRs scoped out of all shards.
     if: ${{ always() && needs.scope.result != 'skipped' }}

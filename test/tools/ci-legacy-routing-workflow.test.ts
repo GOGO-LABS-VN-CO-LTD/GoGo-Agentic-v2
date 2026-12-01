@@ -69,6 +69,15 @@ void test('Ready develop PRs do not allocate legacy suite runners', () => {
   }
 });
 
+void test('Ready develop PRs publish inactive names for skipped legacy checks', () => {
+  for (const action of ['opened', 'reopened', 'synchronize', 'ready_for_review']) {
+    const github = pull(false, action);
+    for (const name of ['v2', 'integration']) {
+      assert.equal(condition(workflow.jobs[name]?.name ?? '', { github }), `legacy-${name}-inactive`, action);
+    }
+  }
+});
+
 void test('draft conversion re-arms full-scope PR CI and master keeps the original actions', t => {
   assert.deepEqual(workflow.on.pull_request?.types,
     ['opened', 'reopened', 'synchronize', 'ready_for_review', 'converted_to_draft']);
@@ -93,6 +102,9 @@ void test('draft conversion re-arms full-scope PR CI and master keeps the origin
   const outcomes = runJobs(pull(true, 'converted_to_draft'), undefined, { result: 'success', outputs: scopeOutputs });
   assertSuite(outcomes, 'success', 'converted_to_draft');
   assert.equal(outcomes.receipts?.result, 'success');
+  for (const name of ['v2', 'integration']) {
+    assert.equal(condition(workflow.jobs[name]?.name ?? '', { github: pull(true, 'converted_to_draft') }), name);
+  }
   for (const action of ['opened', 'reopened', 'synchronize']) {
     assertSuite(runJobs(pull(false, action, 'master')), 'success', `master ${action}`);
     assert.equal(runJobs(pull(true, action, 'master')).receipts?.result, 'success');
@@ -227,7 +239,9 @@ function fixture(directory: string) {
   routes[`/commits/${changed}/pulls`] = { body: [{ ...pr, merge_commit_sha: changed }] };
   const checks = (runs: unknown[], total_count = runs.length): ApiEntry => ({ body: { total_count, check_runs: runs } });
   const checkRoute = `/commits/${candidate}/check-runs`;
+  const checkByIdRoute = `/check-runs/${checkId}`;
   routes[checkRoute] = checks([check]);
+  routes[checkByIdRoute] = { body: check };
 
   const changedPolicy = { ...receipt, binding: { ...receipt.binding, policyChanged: true, proposedDigest: 'b'.repeat(64) } };
   const approval: Approval = {
@@ -297,7 +311,7 @@ function fixture(directory: string) {
     const outputs = readOutputs(output);
     return { result: 'success', outputs, log: result.stdout + result.stderr };
   };
-  return { run, before, pushed, candidate, changed, tree, pr, check, decision, checkRoute, checks,
+  return { run, before, pushed, candidate, changed, tree, pr, check, decision, checkRoute, checkByIdRoute, checks,
     approvedCheck, ledgerRoute, liveLedger, revocation, pastDeadline, oldLedger };
 }
 
@@ -313,8 +327,28 @@ void test('push develop with an admitted identical tree does not allocate the le
     assert.ok(lookup.log.includes(value), value);
   }
   assertSuite(runJobs(push('develop'), f.run({
-    [f.checkRoute]: f.checks([f.approvedCheck]), [f.ledgerRoute]: f.checks([f.liveLedger]),
+    [f.checkRoute]: f.checks([f.approvedCheck]), [f.checkByIdRoute]: { body: f.approvedCheck },
+    [f.ledgerRoute]: f.checks([f.liveLedger]),
   })), 'skipped', 'policy approval still valid');
+});
+
+void test('push develop runs legacy suites when the canonical check ID now reports failure', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'ci-lowered-canonical-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const f = fixture(directory);
+  const lookup = f.run({ [f.checkByIdRoute]: { body: { ...f.check, conclusion: 'failure' } } });
+  assert.equal(lookup.outputs.skip, 'false');
+  assertSuite(runJobs(push('develop'), lookup), 'success', 'canonical check lowered after LIST');
+});
+
+void test('push develop runs legacy suites when the canonical decision changes after LIST', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'ci-changed-canonical-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const f = fixture(directory);
+  const summary = JSON.stringify({ ...f.decision, generation: f.decision.generation + 1 });
+  const lookup = f.run({ [f.checkByIdRoute]: { body: { ...f.check, output: { ...f.check.output, summary } } } });
+  assert.equal(lookup.outputs.skip, 'false');
+  assertSuite(runJobs(push('develop'), lookup), 'success', 'canonical decision changed after LIST');
 });
 
 void test('push develop runs legacy suites whenever tree or admission proof is incomplete', t => {
@@ -336,10 +370,12 @@ void test('push develop runs legacy suites whenever tree or admission proof is i
     ['invalid summary', f.run({ [f.checkRoute]: f.checks([{ ...f.check, output: { ...f.check.output, summary: '{}' } }]) })],
     ['incomplete checks', f.run({ [f.checkRoute]: f.checks([f.check], 2) })],
     ['revoked approval before canonical update', f.run({
-      [f.checkRoute]: f.checks([f.approvedCheck]), [f.ledgerRoute]: f.checks([f.liveLedger, f.revocation]),
+      [f.checkRoute]: f.checks([f.approvedCheck]), [f.checkByIdRoute]: { body: f.approvedCheck },
+      [f.ledgerRoute]: f.checks([f.liveLedger, f.revocation]),
     })],
     ['approval deadline passed before canonical update', f.run({
-      [f.checkRoute]: f.checks([f.pastDeadline]), [f.ledgerRoute]: f.checks([f.oldLedger]),
+      [f.checkRoute]: f.checks([f.pastDeadline]), [f.checkByIdRoute]: { body: f.pastDeadline },
+      [f.ledgerRoute]: f.checks([f.oldLedger]),
     })],
     ['checks forbidden', f.run({ [f.checkRoute]: { status: 403 } })],
     ['API timeout', f.run({ [pulls]: { timeout: true } })],

@@ -70,6 +70,13 @@ async function findAdmittedTree(repository: string, repositoryId: number, token:
   const requiresApproval = !policyUnchanged(evaluation);
   if (requiresApproval !== Boolean(approval) || requiresApproval !== Boolean(invalidateBy)) return false;
   const entries = approval ? readLedger(await checks.list(candidate, ledgerName(target)), policy, subject, checks.repoApi) : [];
+
+  // LIST can lag behind a downgrade of the same canonical check ID.
+  const current = await checks.get(run.id);
+  if (current.id !== run.id || current.url !== run.url || !authenticCheck(current, appId, subject, name, checks.repoApi) ||
+      current.external_id !== run.external_id || current.status !== run.status || current.conclusion !== run.conclusion ||
+      current.output.summary !== run.output.summary) return false;
+
   const now = new Date();
   if (Date.parse(decision.decidedAt) > now.getTime() ||
       (approval && now.getTime() >= Date.parse(approval.expiresAt)) ||

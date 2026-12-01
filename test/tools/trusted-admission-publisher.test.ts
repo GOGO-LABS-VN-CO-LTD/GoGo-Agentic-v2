@@ -948,7 +948,7 @@ void test('TA-NEW-01 controllerSubject denies foreign, moved or unbound controll
 type FixtureResponse = { status: number; body?: unknown };
 type SweepCase = { eventName: string; event: unknown; seed: unknown[]; master: string; open: Record<string, unknown[]>;
   jobs?: FixtureResponse[]; jobReadyAfterMs?: number };
-type DispatchCase = { runId: number; actorId: number; loseAck?: boolean; hideFailure?: boolean };
+type DispatchCase = { runId: number; actorId: number; loseAck?: 'canonical' | 'done'; hideFailure?: boolean; hiddenDoneId?: number };
 function publisherRun(t: import('node:test').TestContext, pulls: readonly FixtureResponse[],
   run: Record<string, unknown> = {}, sweepCase?: SweepCase, dispatch?: DispatchCase) {
   const dir = mkdtempSync(join(tmpdir(), 'admission-publisher-'));
@@ -1012,7 +1012,8 @@ globalThis.fetch = async (input, init = {}) => {
   const listed = /^\/commits\/([0-9a-f]{40})\/check-runs$/.exec(url.pathname.slice(repoPath.length));
   if (method === 'GET' && listed) {
     const all = runs.filter(r => r.head_sha === listed[1] && r.name === url.searchParams.get('check_name') &&
-      !(${dispatch?.hideFailure ?? false} && r.name === 'trusted-admission/develop' && r.conclusion === 'failure'));
+      !(${dispatch?.hideFailure ?? false} && r.name === 'trusted-admission/develop' && r.conclusion === 'failure') &&
+      r.id !== ${dispatch?.hiddenDoneId ?? 'null'});
     const page = Number(url.searchParams.get('page')); const size = Number(url.searchParams.get('per_page'));
     return json({ total_count: all.length, check_runs: all.slice((page - 1) * size, page * size).map(stored) });
   }
@@ -1021,7 +1022,11 @@ globalThis.fetch = async (input, init = {}) => {
     const r = { id, name: body.name, head_sha: body.head_sha, external_id: body.external_id, status: body.status,
       conclusion: body.conclusion ?? null, url: repoApi + '/check-runs/' + id, app: { id: appId }, output: body.output };
     runs.push(r); log('WROTE ' + r.name + ' ' + r.conclusion + ' ' + r.output.title);
-    if (${dispatch?.loseAck ?? false} && r.name === 'trusted-admission/develop') throw new Error('ghs_fixture');
+    const loseAck = ${JSON.stringify(dispatch?.loseAck ?? null)};
+    if ((loseAck === 'canonical' && r.name === 'trusted-admission/develop') ||
+        (loseAck === 'done' && r.name === 'trusted-admission-ops/develop' && r.output.title === 'done')) {
+      throw new Error('ghs_fixture');
+    }
     return json(stored(r), 201);
   }
   const one = /^\/check-runs\/([0-9]+)$/.exec(url.pathname.slice(repoPath.length));
@@ -1156,7 +1161,7 @@ void test('#237 duplicate-fixture denies out-of-scope dispatches before writing'
 });
 
 void test('#237 duplicate-fixture lost POST acknowledgement never resends B', t => {
-  const lost = fixtureDispatch(t, { dispatch: { loseAck: true } });
+  const lost = fixtureDispatch(t, { dispatch: { loseAck: 'canonical' } });
   assert.equal(lost.result.status, 1, lost.result.stderr);
   assert.match(lost.result.stderr, /BLOCKED.*outcome unknown/);
   assert.equal(lost.canonicalWrites.length, 1);
@@ -1174,6 +1179,41 @@ void test('#237 duplicate-fixture lost POST acknowledgement never resends B', t 
   assert.equal(recovered.checkWrites, 1);
   assert.deepEqual(recovered.runs.slice(0, -1), lost.runs);
   assert.equal(recovered.runs.at(-1)?.output.title, 'done');
+});
+
+void test('#237 F-01 lost done POST acknowledgement and LIST lag allow replay and reconcile', t => {
+  const lost = fixtureDispatch(t, { dispatch: { loseAck: 'done' } });
+  assert.equal(lost.result.status, 1, lost.result.stderr);
+  assert.match(lost.result.stderr, /BLOCKED: duplicate fixture completion could not be confirmed/);
+  const done = lost.runs.at(-1)!;
+  assert.equal(done.output.title, 'done');
+  const b = lost.runs.find(run => run.name === canonicalName('develop') && run.conclusion === 'failure');
+  assert.ok(b);
+
+  const replay = fixtureDispatch(t, { seed: lost.runs, dispatch: { runId: 901, hiddenDoneId: done.id } });
+  assert.equal(replay.result.status, 0, replay.result.stderr);
+  assert.equal(replay.checkWrites, 1);
+  assert.deepEqual(replay.runs.slice(0, -1), lost.runs);
+  const replayedDone = replay.runs.at(-1)!;
+  assert.ok(replayedDone.id > done.id);
+  assert.equal(replayedDone.external_id, done.external_id);
+  assert.deepEqual(replayedDone.output, done.output);
+
+  const again = fixtureDispatch(t, { seed: replay.runs, dispatch: { runId: 902 } });
+  assert.equal(again.result.status, 0, again.result.stderr);
+  assert.equal(again.checkWrites, 0);
+
+  const reconciled = fixtureDispatch(t, { operation: 'reconcile', seed: again.runs, dispatch: { runId: 903 } });
+  assert.equal(reconciled.result.status, 0, reconciled.result.stderr);
+  assert.equal(reconciled.runs.find(run => run.id === fixtureA.id)?.name, 'trusted-admission-retired/develop');
+  assert.deepEqual(reconciled.runs.filter(run => run.name === canonicalName('develop')).map(run => run.id), [b.id]);
+
+  const conflict = { ...replayedDone, output: { ...replayedDone.output,
+    summary: JSON.stringify({ ...doneSchema.parse(JSON.parse(replayedDone.output.summary!)), outcome: 'failed' }) } };
+  const blocked = fixtureDispatch(t, { seed: [...lost.runs, conflict], dispatch: { runId: 904 } });
+  assert.equal(blocked.result.status, 1, blocked.result.stderr);
+  assert.match(blocked.result.stderr, /BLOCKED: duplicate fixture journal unreadable/);
+  assert.equal(blocked.checkWrites, 0);
 });
 
 const ownJob = (patch: Record<string, unknown> = {}, totalCount = 1): FixtureResponse => ({ status: 200, body: {

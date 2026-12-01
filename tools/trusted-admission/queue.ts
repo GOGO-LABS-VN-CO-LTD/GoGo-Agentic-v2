@@ -68,25 +68,42 @@ function sameSubject(a: Subject, b: Subject) {
   return a.repositoryId === b.repositoryId && a.target === b.target && a.candidateSha === b.candidateSha;
 }
 
+function fixtureOperationId({ repositoryId, target, candidateSha }: Subject): string {
+  return hash(JSON.stringify(['duplicate-fixture', repositoryId, target, candidateSha])).slice(0, 32);
+}
+
+function isFixtureCompletion(op: z.infer<typeof opSchema>): boolean {
+  return op.type === 'done' && op.outcome === 'written' && op.decision === null && op.reconciled.length === 0;
+}
+
 /** Read the ops log of the pinned App, in creation order. Anything malformed or mis-bound throws. */
 export async function readOps(ctx: Pick<QueueCtx, 'checks' | 'policy' | 'subject'>): Promise<Op[]> {
   const name = opsName(ctx.subject.target);
   const runs = (await ctx.checks.list(ctx.subject.candidateSha, name))
     .filter(run => run.app?.id === ctx.policy.appId && run.name === name).sort((a, b) => a.id - b.id);
-  const seen = new Set<string>();
-  return runs.map(run => {
+  const seen = new Map<string, Op>();
+  const fixtureId = fixtureOperationId(ctx.subject);
+  for (const run of runs) {
     if (!authenticCheck(run, ctx.policy.appId, ctx.subject, name, ctx.checks.repoApi)) throw new Error('Ops check is bound elsewhere');
     const op = opSchema.parse(JSON.parse(run.output.summary ?? ''));
     const external = `${op.type}:${op.opId}`;
     if (!sameSubject(op, ctx.subject) || run.external_id !== external ||
         (op.type !== 'intent' && op.decision && !sameSubject(op.decision, ctx.subject)) ||
         (op.type === 'intent' && op.operation === 'duplicate-fixture' &&
-          (op.fixture.decision.admit || !sameSubject(op.fixture.decision, ctx.subject))) || seen.has(external)) {
+          (op.fixture.decision.admit || !sameSubject(op.fixture.decision, ctx.subject)))) {
       throw new Error('Ops entry is mis-bound or duplicated');
     }
-    seen.add(external);
-    return { run, op };
-  });
+    const previous = seen.get(external);
+    if (previous) {
+      // A lost POST acknowledgement and LIST lag can replay the fixture's fixed completion.
+      const intent = seen.get(`intent:${fixtureId}`)?.op;
+      if (op.opId === fixtureId && intent?.type === 'intent' && intent.operation === 'duplicate-fixture' &&
+          isFixtureCompletion(previous.op) && isFixtureCompletion(op)) continue;
+      throw new Error('Ops entry is mis-bound or duplicated');
+    }
+    seen.set(external, { run, op });
+  }
+  return [...seen.values()];
 }
 
 export function history(ops: Op[]): History {
@@ -150,8 +167,7 @@ export async function journalDuplicateFixture(
   ctx: QueueCtx, pullRequest: number, prepare: () => Promise<FixtureProof>,
   confirm: (proof: FixtureProof, requirePostLease?: () => void) => Promise<void>,
 ): Promise<'created' | 'recovered' | 'already-written'> {
-  const { repositoryId, target, candidateSha } = ctx.subject;
-  const opId = hash(JSON.stringify(['duplicate-fixture', repositoryId, target, candidateSha])).slice(0, 32);
+  const opId = fixtureOperationId(ctx.subject);
   const base = { schemaVersion: ledgerSchemaVersion, opId, ...ctx.subject } as const;
   const readJournal = () => readOps(ctx).catch(() => { throw new Error('BLOCKED: duplicate fixture journal unreadable'); });
   const ops = await readJournal();
@@ -161,7 +177,7 @@ export async function journalDuplicateFixture(
     throw new Error('BLOCKED: duplicate fixture intent is mis-bound');
   }
   if (done) {
-    if (!prior || done.type !== 'done' || done.outcome !== 'written' || done.decision !== null || done.reconciled.length) {
+    if (!prior || !isFixtureCompletion(done)) {
       throw new Error('BLOCKED: duplicate fixture completion is mis-bound');
     }
     return 'already-written';

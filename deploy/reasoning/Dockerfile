@@ -21,6 +21,10 @@ USER 10001:10001
 WORKDIR /repo
 ENTRYPOINT ["/sbin/tini", "--", "node", "--disable-warning=ExperimentalWarning", "--experimental-strip-types", "/opt/agent/container-entry.ts", "agent"]
 
+FROM agent AS g5-agent
+COPY src/execution/internal/supervisor.ts /opt/g5/supervisor.ts
+ENTRYPOINT ["node", "--disable-warning=ExperimentalWarning", "--experimental-strip-types", "/opt/g5/supervisor.ts"]
+
 # G5 / V2-017 stop fixture. A peer stage from the pinned base; it shares no G2 layer content and
 # is never the default target. Run it with docker --init so the supervisor sits under an init.
 FROM ${NODE_BASE} AS g5-stop

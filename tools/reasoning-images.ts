@@ -12,7 +12,7 @@ function run(args: string[], capture = false) {
   if (result.status !== 0) throw new Error('reasoning_image_command_failed');
   return result.stdout?.trim() ?? '';
 }
-const [command] = process.argv.slice(2);
+const [command, profile] = process.argv.slice(2);
 if (command === 'proxy') {
   const image = process.env.V2_REAL_EGRESS_IMAGE;
   if (!image) throw new Error('missing_egress_image_pin');
@@ -22,9 +22,9 @@ if (command === 'proxy') {
 } else if (!command || command === 'verify' || command === 'build') {
   const directory = command === 'build' ? mkdtempSync(join(tmpdir(), 'v2-image-pins-')) : null;
   try {
-    const images = (['egress', 'agent'] as const).map(target => {
+    const targets = profile === 'g5' ? ['egress', 'g5-agent'] : ['egress', 'agent'];    const images = targets.map(target => {
       const tag = `gogo-v2-${target}:v2-006`;
-      const pin = `V2_EXPECTED_${target.toUpperCase()}_DIGEST`;
+      const pin = `V2_EXPECTED_${target.toUpperCase().replaceAll('-', '_')}_DIGEST`;
       let id = process.env[pin];
       if (directory) {
         const iidFile = join(directory, target);

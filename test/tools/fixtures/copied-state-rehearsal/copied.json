@@ -1,0 +1,28 @@
+[
+  {
+    "goalId": "goal-b",
+    "admissionOpen": false,
+    "binding": {
+      "legacyApprovalDigest": "974d8f0d9f347b3e0476430396cbf4f513ec4c4e0e31bf1a97a7c5905538ec78",
+      "actor": "67890",
+      "tenant": "fixture-tenant",
+      "scope": "fixture/rehearsal",
+      "revision": 1,
+      "risk": "low",
+      "policy": "7267e90654248a63be628de71426b11be468a9309bdd6a500e689270caada7e3"
+    }
+  },
+  {
+    "goalId": "goal-a",
+    "admissionOpen": false,
+    "binding": {
+      "legacyApprovalDigest": "592da681c6da3f7c004e908879433f9d4da9e9dc0a46d57df0514e60dcd282f9",
+      "actor": "12345",
+      "tenant": "fixture-tenant",
+      "scope": "fixture/rehearsal",
+      "revision": 1,
+      "risk": "low",
+      "policy": "7267e90654248a63be628de71426b11be468a9309bdd6a500e689270caada7e3"
+    }
+  }
+]

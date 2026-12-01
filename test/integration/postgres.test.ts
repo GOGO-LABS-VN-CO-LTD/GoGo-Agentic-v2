@@ -80,6 +80,7 @@ import { usageReportCases } from './usage-report.ts';
 import { routeUsageCases } from './route-usage.ts';
 import { financeScopeCases } from './finance-scope.ts';
 import { s6a1BrainCases } from './s6a1-brain.ts';
+import { retrievalAclPostgresSuite } from './retrieval-acl.ts';
 import { brainProviderRegistryCases } from './brain-provider-registry.ts';
 import { ingressOpenApiCases } from './ingress-ipc-fixture.ts';
 import { brainRegistryRecoveryCases } from './brain-registry-recovery.ts';
@@ -1390,6 +1391,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
       suite.diagnostic('S5 database=drop-complete');
     }
   });
+
+  await t.test('#34 retrieve filters ACLs on cold, warm, revoked and switched-principal reads',
+    suite => retrievalAclPostgresSuite(suite, host, pool, close));
 
   // V2-014 S6a-1 runs on its own database and denial journal: its revocation must not move the main suite's journal head.
   await t.test('V2-014 S6a-1 Brain execution resolver and authority', async suite => {
@@ -5266,7 +5270,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const before = await seedOriginal();
       await inspect(host, sql => sql.query(`CREATE DATABASE ${candidate} TEMPLATE ${original}`));
       await restoreCopy(candidate, candidateJournal, 0);
-      await checkCopy(candidate, before);
+      const { gogo: callerGoGo, b: callerB } = await checkCopy(candidate, before);
       for (const [label, sourceGoal] of [
         ['rejects a forged receipt', 'forged-goal'],
         ['rejects a pre-insert on the real key', v1Journal.mapping.source.goalId],
@@ -5346,6 +5350,17 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const head = await candidateJournal.head();
       assert.equal(head.sequence, 1);
       await checkFence(candidate, head.sequence, 'apply');
+      const staleApplication = pool(replay, 'app');
+      try {
+        const { binding } = policyQueries(staleApplication);
+        for (const caller of [callerGoGo, callerB]) {
+          await assert.rejects(binding.transactions.run(caller, { purpose, action: 'read' },
+            () => assert.fail('stale snapshot reached chunk SQL')), { message: 'denial_authority_unavailable' });
+          suite.diagnostic(`before replay snapshot sequence=0 journal sequence=${head.sequence} scope=${scopeKey(caller.principal.scope)} gate=denial_authority_unavailable`);
+        }
+      } finally {
+        await close(staleApplication);
+      }
       await restoreCopy(replay, candidateJournal, head.sequence);
       await checkFence(replay, head.sequence, 'replay');
       assert.deepEqual(await readImport(replay, contexts.gogo), imported, 'V1 receipt after snapshot replay');
@@ -5637,6 +5652,25 @@ void test('PostgreSQL + pgvector persistence and restore', {
         document_revision: String(expected.revision), document_digest: expected.sha256 }], label);
     }
 
+    async function assertChunkRows(sql: Sql, expected: CopiedDocument, stage: 'before' | 'apply' | 'replay', sequence: number, visible: boolean) {
+      const role = await sql.query("SELECT current_user::text AS username, row_security_active('v2.chunks') AS active");
+      assert.deepEqual(role.rows, [{ username: 'v2_app', active: true }]);
+      const key = [expected.scopeKey, brainId, documentId];
+      const lexical = await sql.query(`SELECT document_revision,ordinal,content_digest FROM v2.chunks
+        WHERE (scope_id,brain_id,document_id)=($1,$2,$3) AND lexical @@ plainto_tsquery('simple','fixture')
+        ORDER BY ts_rank(lexical,plainto_tsquery('simple','fixture')) DESC`, key);
+      const vector = await sql.query(`SELECT document_revision,ordinal,content_digest FROM v2.chunks
+        WHERE (scope_id,brain_id,document_id)=($1,$2,$3)
+        ORDER BY embedding OPERATOR(public.<->) '[1,0]'::public.vector`, key);
+      const rows = visible ? [{ document_revision: String(expected.revision), ordinal: '0', content_digest: expected.sha256 }] : [];
+      for (const [mode, result] of [['lexical', lexical], ['exact-vector', vector]] as const) {
+        const label = `${stage} sequence=${sequence} scope=${expected.scopeKey} chunks ${mode}`;
+        assert.equal(result.rowCount, rows.length, label);
+        assert.deepEqual(result.rows, rows, label);
+        suite.diagnostic(`${label} rows=${JSON.stringify(result.rows)}`);
+      }
+    }
+
     async function checkCopy(candidate: string, before: SnapshotRows) {
       const db = pool(candidate);
       const application = pool(candidate, 'app');
@@ -5673,6 +5707,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
               WHERE r.rolname=current_user AND c.oid='v2.documents'::regclass`);
             assert.deepEqual(role.rows, [{ username: 'v2_app', rolsuper: false, rolbypassrls: false, owns_table: false, rls_active: true }]);
             await assertDocumentRow(sql, expected, `before tombstone ${name} document row`);
+            if (name === 'gogo' || name === 'b') await assertChunkRows(sql, expected, 'before', 0, true);
             if (name === 'gogo') {
               const memory = await readMemoryVersion(sql, gogo, brainId, { memoryId, revision: 1 });
               assert.equal(memory?.body.document.digest, expected.sha256);
@@ -5687,6 +5722,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
         assert.deepEqual(emitted.map(document => document.digest), [copiedState.documents.gogo.sha256]);
         compareSnapshots(before, await withConnection(db, snapshot));
         suite.diagnostic('before tombstone sequence=0 documents=1 export=1 memory_versions=1 artifacts=1');
+        return caller;
       } finally {
         await Promise.all([close(db), close(application)]);
       }
@@ -5703,7 +5739,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
         const expectedB = copiedState.documents.b;
         const labelB = `${stage} Product B document`;
         await assertOwnDocument(queries, callerB, expectedB, labelB);
-        await binding.transactions.run(callerB, { purpose, action: 'read' }, sql => assertDocumentRow(sql, expectedB, labelB + ' row'));
+        await binding.transactions.run(callerB, { purpose, action: 'read' }, async sql => {
+          await assertDocumentRow(sql, expectedB, labelB + ' row');
+          await assertChunkRows(sql, expectedB, stage, sequence, true);
+        });
         suite.diagnostic(`${labelB} scope=${expectedB.scopeKey} id=${documentId} revision=${expectedB.revision} digest=${expectedB.sha256}`);
         const exported: Document[] = [];
         await queries.export(caller, 'verify', gogo, brainId, () => Promise.resolve(true), document => {
@@ -5712,6 +5751,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
         });
         assert.deepEqual(exported, []);
         await binding.transactions.run(caller, { purpose, action: 'read' }, async sql => {
+          await assertChunkRows(sql, copiedState.documents.gogo, stage, sequence, false);
           assert.equal(await readMemoryVersion(sql, gogo, brainId, { memoryId, revision: 1 }), undefined);
           await assert.rejects(readArtifact(sql, gogo, brainId, { ...evidence, digest: copiedState.documents.gogo.sha256 },
             () => assert.fail('tombstoned artifact reached decrypt')), /artifact_unavailable/);

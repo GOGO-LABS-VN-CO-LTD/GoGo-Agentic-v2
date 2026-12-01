@@ -13,6 +13,7 @@ import { controls, dockerInspectAbsentOutput, dockerObjectAbsent } from '../../l
 import type { ContainerExpectation, DockerClient, DockerLauncher, G5CredentialStage } from '../../launcher/docker.ts';
 import type { ProviderSlots, Turn } from '../../launcher/slots.ts';
 import { readCli } from '../../reasoning/receipt.ts';
+import { WorkflowProjectionLag } from '../policy.ts';
 import type { Admission } from '../policy.ts';
 import { attestProcView, hostProcessProbe } from './host-processes.ts';
 import type { GuestProcessProbe } from './host-processes.ts';
@@ -50,6 +51,7 @@ export type LifecycleConfig = {
 };
 export type StartSpec = { tenant: string; argv: readonly string[]; workspace?: {
   root: string; credentialRef: string; worktreeGitLink: string; beginLaunch?(): Promise<void>; assertHeld(): Promise<void>;
+  withHeld<T>(dispatch: () => Promise<T>): Promise<T>;
 } };
 type Attach = Awaited<ReturnType<DockerClient>>;
 export type RunningProcess = { readonly identity: ProcessIdentity; readonly turn: Turn; readonly exited: Promise<Attach> };
@@ -354,13 +356,20 @@ export class ProcessLifecycle {
       ? probe.attest(containerId, observed.State.Pid) : attestProcView(containerId, observed.State.Pid, candidate.bootId);
     record = this.#advanceHeld(record, { phase: 'running', identity: candidate, ...(procView && { procView }) });
     if (typeof probe !== 'function' && !procView) return { kind: 'ended', result: await this.#terminate(record, candidate, 'TERM') };
-    if (!admission.active() || (workspace && launcher && (!await launcher.verifyG5Container(expectation(containerId, true)).catch(() => false)
-        || !await workspace.assertHeld().then(() => true, () => false)))) {
+    if (!admission.active() || (launcher && !await launcher.verifyG5Container(expectation(containerId, true)).catch(() => false))) {
       return { kind: 'ended', result: await this.#terminate(record, candidate, 'TERM') };
     }
-    const released = await this.docker(['exec', containerId, ...supervisor, 'release', String(candidate.pgid), candidate.processStart],
-      { timeout: limits.verifyMs });
-    if (released.code !== 0 || released.interrupted) {
+    // Keep the workspace release deadline within the database's idle transaction timeout.
+    const releaseTimeout = workspace ? Math.min(limits.verifyMs, 5_000) : limits.verifyMs;
+    const release = () => admission.active()
+      ? this.docker(['exec', containerId, ...supervisor, 'release', String(candidate.pgid), candidate.processStart],
+        { timeout: releaseTimeout })
+      : Promise.resolve(null);
+    const released = workspace ? await workspace.withHeld(release).catch((error: unknown) => {
+      if (error instanceof WorkflowProjectionLag) record = this.#advanceHeld(record, { gateProjectionLag: true });
+      return null;
+    }) : await release();
+    if (!released || released.code !== 0 || released.interrupted) {
       return { kind: 'ended', result: await this.#terminate(record, candidate, 'TERM') };
     }
     return { kind: 'running', process: { identity: candidate, turn, exited } };

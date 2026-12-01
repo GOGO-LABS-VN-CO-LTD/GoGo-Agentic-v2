@@ -18,33 +18,53 @@
     "newly_open": [
       {
         "v1_issue": 222,
-        "v2_issue": null,
-        "disposition": "Pending DEV #2 issue-level ownership disposition."
+        "v2_issue": "#20",
+        "disposition": "must port: Let an active local check finish when AWS credentials expire, pause AWS-dependent operations, then resume the same verified PR-update checkpoint once after reauthentication (V1 PR #226, V1/src/goal-pr-update.js/02)."
       },
       {
         "v1_issue": 227,
-        "v2_issue": null,
-        "disposition": "Pending DEV #2 issue-level ownership disposition."
+        "v2_issue": "#20",
+        "disposition": "must port: On red CI for the exact published head, push a reviewed fix, rerun a flaky job once when the matching base job is green, or ask the Owner when a contract decision is required (V1 PR #230, V1/src/goal-review.js/01)."
       },
       {
         "v1_issue": 240,
-        "v2_issue": null,
-        "disposition": "Pending DEV #2 issue-level ownership disposition."
+        "v2_issue": "#19",
+        "disposition": "must port: Replay trusted preflight under host load and with a failing assertion. Distinguish a timeout under load from an assertion failure, record host load, and enforce a bounded retry policy."
       },
       {
         "v1_issue": 241,
-        "v2_issue": null,
-        "disposition": "Pending DEV #2 issue-level ownership disposition."
+        "v2_issue": "#2",
+        "disposition": "must port: Track the replay obligations for every item marked open in the original retrospective at cutoff (https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic/issues/241). Replay receipts remain due under the accountable V2 issues.",
+        "crosswalk": [
+          {
+            "v1_issue": 222,
+            "v2_issue": "#20",
+            "v1_pr": "#226",
+            "replay": "Expire AWS during a local check. Let the check finish and pause AWS-dependent steps. Restore AWS and resume the verified PR-update checkpoint once without Owner intervention or quarantine solely for expiry."
+          },
+          {
+            "v1_issue": 227,
+            "v2_issue": "#20",
+            "v1_pr": "#230",
+            "replay": "Fail CI on the published Goal head. Verify a reviewed fix for a diff-related failure, one rerun for a flaky job with a green matching base job, and an Owner question for a contract decision or the same failure twice."
+          },
+          {
+            "v1_issue": 240,
+            "v2_issue": "#19",
+            "v1_pr": null,
+            "replay": "Run trusted preflight under high load with timeout-only failures. Record host load and classify check_load_timeout. Retry when load drops within the configured limit and notify the Owner if exhausted. With a real assertion failure, keep the ordinary check failure path."
+          }
+        ]
       },
       {
         "v1_issue": 242,
         "v2_issue": "#22",
-        "disposition": "Replay the review marker grammar through the V2 review entry (V1 PR #243)."
+        "disposition": "must port: Replay the review marker grammar through the V2 review entry (V1 PR #243)."
       },
       {
         "v1_issue": 244,
         "v2_issue": "#20",
-        "disposition": "Collect exact-head review/CI checks and statuses (V1 PR #245)."
+        "disposition": "must port: Collect exact-head review/CI checks and statuses (V1 PR #245)."
       }
     ]
   },

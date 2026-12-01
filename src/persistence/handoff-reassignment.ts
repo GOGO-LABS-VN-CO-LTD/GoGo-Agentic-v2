@@ -70,12 +70,13 @@ export async function bindHandoffReassignment(sql: Sql, context: TenantContext, 
           || intent.planDigest !== planDigest(plan) || intent.scopeEpoch !== live.scopeEpoch
           || !record.wait.recipientDigest || record.wait.epoch > wait.epoch
           || (record.wait.epoch === wait.epoch && record.wait.recipientDigest !== wait.recipientDigest)) return false;
-      // Task grants use a scope-local task ID. A reused ID across Goals has no unique target.
+      // Scope-local task grants must resolve to exactly this Goal and plan, including in plan history.
       const { rows: [authority] } = await sql.query(`SELECT
-        clock_timestamp() < to_timestamp($4::double precision / 1000)
-        AND NOT EXISTS (SELECT 1 FROM v2.plan_tasks WHERE scope_id=$1 AND goal_id<>$2 AND task_id=$3)
-        AND v2.handoff_reassignment_grants($1,$3,$5) AS allowed`,
-      [...keys, intent.path.taskId, wait.deadlineMs, control.recipientDigest]);
+        clock_timestamp() < to_timestamp($5::double precision / 1000)
+        AND (SELECT count(*)=1 AND bool_and((goal_id,plan_id)=($2,$3))
+          FROM v2.plan_tasks WHERE scope_id=$1 AND task_id=$4)
+        AND v2.handoff_reassignment_grants($1,$4,$6) AS allowed`,
+      [...keys, intent.path.planId, intent.path.taskId, wait.deadlineMs, control.recipientDigest]);
       return authority?.allowed === true;
     }
 

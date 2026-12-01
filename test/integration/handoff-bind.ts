@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import type { WorkflowHandle } from '@temporalio/client';
 import type { TestContext } from 'node:test';
 import { z } from 'zod';
-import { canonicalDigest, planDigest, sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { PlanVersion } from '../../src/contracts/domain.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
@@ -93,14 +93,15 @@ export async function handoffCommandState(admin: ConnectionPool, path: GoalPath)
 }
 
 export async function handoffBindPostgresCase(t: TestContext, admin: ConnectionPool, app: ConnectionPool,
-  journal: Parameters<typeof seedReasoningScope>[2]) {
+  journal: Parameters<typeof seedReasoningScope>[2], reuseTaskId = false) {
   assert.ok(journal);
-  const scope: Product = { ...gogo, productId: 'handoff-bind-pg' };
+  const scope: Product = { ...gogo, productId: reuseTaskId ? 'handoff-reused-task-pg' : 'handoff-bind-pg' };
   const seeded = await seedReasoningScope(admin, scope, journal);
   const principals = new PrincipalBroker(app, journal, fixtureDeployment, (context: string) => Promise.resolve({
     channel: 'api' as const, externalId: context, sessionId: context,
   }));
-  const f = await reasoningFixture(admin, principals.transactions, seeded, 'handoff-bind-command', { investigator: true });
+  const goalId = reuseTaskId ? 'handoff-reused-task-command' : 'handoff-bind-command';
+  const f = await reasoningFixture(admin, principals.transactions, seeded, goalId, { investigator: true });
   t.after(f.retireClaim);
   const people = await handoffRecipients(admin, f.ownerContext, f.path, f.plan, id => principals.resolve(id, scope));
   const ownerGrant = (action: string, purpose: string) => ({
@@ -125,7 +126,7 @@ export async function handoffBindPostgresCase(t: TestContext, admin: ConnectionP
   const runtime = await f.runtime(launcher, slots, root, {
     recipient: () => recipientA,
     apiTurn: openRouterTurn('fixture-key', () => Promise.resolve(Response.json({
-      id: 'handoff-bind-model', model: ROUTES.investigator.model, usage: { cost: 0.00042 },
+      id: goalId + '-model', model: ROUTES.investigator.model, usage: { cost: 0.00042 },
       choices: [{ message: { content: JSON.stringify({ kind: 'proposal', citations: [f.input.ref],
         summary: 'Review the recorded evidence.', claims: [{ kind: 'verified_fact', statement: proofText(f.path.goalId),
           quote: proofText(f.path.goalId), citation: f.input.ref }] }) } }],
@@ -141,6 +142,20 @@ export async function handoffBindPostgresCase(t: TestContext, admin: ConnectionP
     FROM v2.outbox WHERE (scope_id,goal_id,sequence)=($1,$2,$3)`, [...f.keys, f.snapshot.cursor.sequence]));
   const checkpoint = outbox?.checkpoint as EvidenceRef;
   assert.equal(canonicalDigest(checkpoint), wait.digest);
+  if (reuseTaskId) {
+    // Model the persisted plan history after a material replan, with the old task grants still live.
+    const oldPath = { ...f.plan.path, planId: 'superseded-plan' };
+    const oldPlan = { ...f.plan, path: oldPath, revision: f.plan.revision - 1,
+      tasks: f.plan.tasks.map(task => ({ ...task, path: { ...task.path, ...oldPath } })) };
+    await withConnection(admin, async sql => {
+      const keys = [...f.keys, oldPath.planId];
+      await sql.query(`INSERT INTO v2.plan_versions (scope_id,goal_id,plan_id,revision,digest,body,canonical_bytes)
+        VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...keys, oldPlan.revision, planDigest(oldPlan), oldPlan, planBytes(oldPlan)]);
+      await sql.query(`INSERT INTO v2.plan_tasks (scope_id,goal_id,plan_id,task_id)
+        SELECT $1,$2,$3,unnest($4::text[])`, [...keys, oldPlan.tasks.map(task => task.path.taskId)]);
+      await sql.query('UPDATE v2.goal_heads SET plan_id=$3 WHERE (scope_id,goal_id)=($1,$2)', [...f.keys, f.plan.path.planId]);
+    });
+  }
   const before = await handoffCommandState(admin, f.path);
   const answer = { evidenceId: 'rollout-review-answer', revision: 1, digest: sha256('Rollout evidence reviewed.') };
   const command = { ...fields(f.path, 'reassign', f.snapshot.cursor.sequence), kind: 'goal_control', control: {
@@ -156,10 +171,18 @@ export async function handoffBindPostgresCase(t: TestContext, admin: ConnectionP
     resolveReplan: () => assert.fail('handoff has no replan'),
     bindAnswer: (_context: TenantContext, path: GoalPath, control: { answer: EvidenceRef }) => Promise.resolve(
       canonicalDigest(path) === canonicalDigest(f.path) && canonicalDigest(control.answer) === canonicalDigest(answer)),
+  };
+  if (reuseTaskId) {
+    const commands = new Commands(principals.transactions, policy, emptyGoalIntake, authority);
+    await assert.rejects(commands.execute(f.ownerContext, command), { message: 'invalid_handoff_reassignment' });
+    assert.deepEqual(await handoffCommandState(admin, f.path), before);
+    return;
+  }
+  const commands = new Commands(principals.transactions, policy, emptyGoalIntake, {
+    ...authority,
     resolveHandoffReassignment: (_context: TenantContext, path: GoalPath, ref: EvidenceRef) => Promise.resolve(
       hasBinding && canonicalDigest(path) === canonicalDigest(f.path) && canonicalDigest(ref) === wait.digest ? binding : undefined),
-  };
-  const commands = new Commands(principals.transactions, policy, emptyGoalIntake, authority);
+  });
   await assert.rejects(commands.execute(f.ownerContext, command), { message: 'invalid_handoff_reassignment' });
   assert.deepEqual(await handoffCommandState(admin, f.path), before);
   hasBinding = true;

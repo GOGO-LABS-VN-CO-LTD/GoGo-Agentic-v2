@@ -110,9 +110,10 @@ REQ="$E/request.json"
 jq -e '.request' "$G5_MANIFEST_PATH" >"$REQ"
 ```
 
-Owner kiểm `guest-mounts.txt` trước khi tiếp tục. PEM và Docker socket chỉ ở
-host. Nếu guest probe thiếu sudo, sai boot/daemon hoặc thiếu tầm nhìn `/proc`,
-entry phải deny hoặc giữ quarantine nếu lỗi xảy ra sau launch.
+Owner kiểm `guest-mounts.txt` trước khi tiếp tục. Entry kiểm mount thực tế và
+dùng thư mục tạm trong `~/work` để xác nhận source trước khi cài binding.
+PEM và Docker socket chỉ ở host. Nếu guest probe thiếu sudo, sai boot/daemon
+hoặc thiếu tầm nhìn `/proc`, entry phải deny hoặc giữ quarantine nếu lỗi xảy ra sau launch.
 
 ## 4. Chạy, replay và lấy receipt
 
@@ -139,8 +140,9 @@ test "$(gh api "repos/$REPO/git/ref/heads/$BR" --jq '.object.sha')" = "$SHA"
 test "$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename')" = g5-proof.txt
 ```
 
-Lọc inventory theo attempt, SQLite theo key và cả hai theo receipt binding.
-Lệnh Node dưới đây lưu SHA prepared, container/image/daemon và stop evidence.
+Lệnh Node dưới đây lọc inventory theo path, session và attempt. Dùng PostgreSQL
+service đã được cấp quyền đọc đúng tenant để đối chiếu delivery row với ledger
+SQLite và stop receipt. Output lưu SHA prepared, container/image/daemon và stop evidence.
 Bắt đầu observer riêng trước khi chạy entry. Mount evidence lấy lúc container còn chạy, bằng `docker --host "$G5_DOCKER_SOCKET"
 inspect --format '{{json .Mounts}}' "$CONTAINER_ID"` từ host observer. Đối chiếu
 cả source/destination, bind RW chỉ đúng worktree. Ghi một writer tranh cùng
@@ -148,24 +150,68 @@ worktree trong lúc lease held và verdict `busy`. Không lưu container env ho�
 toàn bộ Docker inspect.
 
 ```sh
+: "${G5_RECEIPT_PGSERVICE:?authorized PostgreSQL read-only service}"
+export G5_RECEIPT_PGSERVICE
 node --import tsx --input-type=module - "$REQ" >"$E/local-receipt.json" <<'JS'
+import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { canonicalDigest } from './src/contracts/digests.ts';
-const { attemptId, leaseId, leaseEpoch, write } = JSON.parse(readFileSync(process.argv[2], 'utf8'));
-const root = process.env.G5_INVENTORY_ROOT;
-const records = readdirSync(root).filter(name => /^[a-f0-9-]{36}\.json$/u.test(name))
-  .map(name => JSON.parse(readFileSync(join(root, name), 'utf8'))).filter(record => record.attemptId === attemptId);
-if (records.length !== 1) throw new Error('expected one attempt receipt');
-const { containerId, daemonId, bootId, identity, phase, stop } = records[0];
+import { ExecutionRequestSchema, StopResultSchema } from './src/contracts/execution.ts';
+import { sameRun } from './src/contracts/scope.ts';
+import { InventoryRecordSchema } from './src/execution/internal/inventory.ts';
+import { scopeKey } from './src/persistence/postgres.ts';
+const { path, sessionId, invocationId, attemptId, leaseId, leaseEpoch, write } =
+  ExecutionRequestSchema.parse(JSON.parse(readFileSync(process.argv[2], 'utf8')));
+if (!write || !process.env.G5_RECEIPT_PGSERVICE || !process.env.G5_INVENTORY_ROOT || !process.env.G5_LEDGER_PATH) {
+  throw new Error('g5_receipt_configuration_required');
+}
+const inventory = process.env.G5_INVENTORY_ROOT;
+const records = readdirSync(inventory).filter(name => /^[a-f0-9-]{36}\.json$/u.test(name))
+  .map(name => InventoryRecordSchema.parse(JSON.parse(readFileSync(join(inventory, name), 'utf8'))))
+  .filter(record => record.attemptId === attemptId && record.sessionId === sessionId && sameRun(record.path, path));
+if (records.length !== 1) throw new Error('expected one scoped attempt receipt');
+const { containerId, daemonId, bootId, identity, phase, stop, slotNonce, invocationId: inventoryInvocation } = records[0];
 const ledger = new DatabaseSync(process.env.G5_LEDGER_PATH, { readOnly: true });
 const key = canonicalDigest({ repositoryId: Number(process.env.G5_GITHUB_REPOSITORY_ID), key: write.key });
-const row = ledger.prepare('SELECT prepared, receipt FROM g5_publish WHERE key = ?').get(key);
-ledger.close();
-console.log(JSON.stringify({ attemptId, leaseId, leaseEpoch, writeKey: write.key, containerId, daemonId, bootId,
-  imageId: identity?.imageId, phase, stop: stop?.outcome, hostProcesses: stop?.observation?.hostProcesses,
-  preparedSha: row && JSON.parse(row.prepared).sha, published: row?.receipt && JSON.parse(row.receipt) }));
+const row = (() => {
+  try { return ledger.prepare('SELECT prepared, receipt FROM g5_publish WHERE key = ?').get(key); }
+  finally { ledger.close(); }
+})();
+if (!row?.prepared || !row.receipt) throw new Error('published_ledger_receipt_required');
+const prepared = JSON.parse(row.prepared);
+const published = JSON.parse(row.receipt);
+const ledgerStop = StopResultSchema.parse(prepared.stop);
+if (ledgerStop.outcome !== 'verified_stopped' || !stop || !identity
+    || canonicalDigest(stop) !== canonicalDigest(ledgerStop) || canonicalDigest(identity) !== canonicalDigest(ledgerStop.identity)
+    || !sameRun(identity.path, path) || identity.attemptId !== attemptId || identity.sessionId !== sessionId
+    || identity.invocationId !== invocationId || inventoryInvocation !== invocationId || identity.slotNonce !== slotNonce
+    || identity.containerId !== containerId || identity.daemonId !== daemonId || identity.bootId !== bootId) {
+  throw new Error('stop_receipt_mismatch');
+}
+if (published.status !== 'published' || published.sha !== prepared.sha) throw new Error('published_receipt_mismatch');
+const variables = { scope: scopeKey(path.scope), goal: path.goalId, plan: path.planId, task: path.taskId,
+  run: path.executionRunId, action: key, attempt: attemptId };
+const args = Object.entries(variables).flatMap(([name, value]) => ['-v', `${name}=${value}`]);
+const delivery = JSON.parse(execFileSync('psql', ['-XqAt', '-v', 'ON_ERROR_STOP=1', ...args, '-f', '-'], {
+  env: { ...process.env, PGSERVICE: process.env.G5_RECEIPT_PGSERVICE }, encoding: 'utf8', input: `
+BEGIN READ ONLY;
+SELECT json_build_object('leaseId', d.lease_id, 'leaseEpoch', d.lease_epoch::text,
+  'sessionId', e.body->>'sessionId', 'invocationId', e.body->>'invocationId', 'body', d.body)
+FROM v2.delivery_attempts AS d JOIN v2.executions AS e USING (scope_id, goal_id, plan_id, task_id, run_id)
+WHERE (d.scope_id, d.goal_id, d.plan_id, d.task_id, d.run_id, d.action_id, d.attempt_id)
+    = (:'scope', :'goal', :'plan', :'task', :'run', :'action', :'attempt');
+COMMIT;
+`,
+}));
+if (delivery.leaseId !== leaseId || delivery.leaseEpoch !== String(leaseEpoch) || delivery.sessionId !== sessionId
+    || delivery.invocationId !== invocationId || canonicalDigest(delivery.body) !== canonicalDigest({
+      version: 1, kind: 'g5_publish', intent: prepared.intent, sha: prepared.sha,
+    })) throw new Error('delivery_receipt_mismatch');
+console.log(JSON.stringify({ attemptId, leaseId: delivery.leaseId, leaseEpoch: Number(delivery.leaseEpoch), writeKey: write.key,
+  containerId, daemonId, bootId, imageId: identity.imageId, phase, stop: ledgerStop.outcome,
+  hostProcesses: ledgerStop.observation.hostProcesses, preparedSha: prepared.sha, published }));
 JS
 jq -e --arg sha "$SHA" '.stop == "verified_stopped" and .hostProcesses == 0 and .preparedSha == $sha' "$E/local-receipt.json"
 ```

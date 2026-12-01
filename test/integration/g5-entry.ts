@@ -30,7 +30,7 @@ import { bootId, daemon, image, limits } from '../execution/fake-daemon.ts';
 import { executionRequest } from '../execution/fixtures.ts';
 import { fixtureDeployment, provision, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
 
-export const g5EntryVariants = ['host_preload', 'host_preload_unsafe_diff', 'host_preload_probe_lost', 'publish', 'revoked', 'unsafe_diff', 'unconfirmed_stop', 'credential_cleanup',
+export const g5EntryVariants = ['host_preload', 'host_preload_unsafe_diff', 'host_preload_probe_lost', 'host_preload_descendant', 'publish', 'revoked', 'unsafe_diff', 'unconfirmed_stop', 'credential_cleanup',
   'provider_busy', 'moved_head', 'interrupted_cleanup', 'revoked_at_claim', 'expired_publish', 'interrupted_claim',
   'bad_mount', 'bad_identity', 'expired_before_push', 'expired_before_pull', 'interrupted_claim_successor', 'prepared_only'] as const;
 export type G5EntryVariant = typeof g5EntryVariants[number];
@@ -181,6 +181,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       G5_TEST_UNSAFE_DIFF: variant === 'host_preload_unsafe_diff' ? '1' : '',
       G5_TEST_PROBE_UNAVAILABLE: '',
       G5_TEST_PROBE_LOST: variant === 'host_preload_probe_lost' ? '1' : '',
+      G5_TEST_DESCENDANT: variant === 'host_preload_descendant' ? '1' : '',
       G5_MANIFEST_PATH: save('approved.json', JSON.stringify(manifest)),
       G5_POLICY_PATH: save('policy.json', JSON.stringify(fixtureDeployment)),
       G5_PG_CONFIG_PATH: save('pg.json', JSON.stringify({ url: appUri })),
@@ -251,7 +252,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
         G5_DAEMON_ID: 'daemon-other', G5_DOCKER_SOCKET: 'unix:///fixture/docker.sock', G5_CREDENTIAL_REF: 'other',
         G5_CREDENTIAL_TENANT: canonicalDigest(productB),
         G5_PG_CONFIG_PATH: save('bad-pg.json', JSON.stringify({ url: appUri.replace('v2_app_fixture', 'v2_provision') })),
-        G5_GITHUB_PRIVATE_KEY_PATH: save('bad.pem', 'invalid pem'), G5_TEST_PROBE_UNAVAILABLE: '1',
+        G5_GITHUB_PRIVATE_KEY_PATH: save('bad.pem', 'invalid pem'), G5_TEST_PROBE_UNAVAILABLE: '1', G5_TEST_SHARE_HOME: '1',
         G5_POLICY_PATH: save('wrong-policy.json', JSON.stringify({ ...fixtureDeployment, environmentId: 'other-environment' })) })) {
         expectedDenial(invoke({ [name]: value }), 'policy_unavailable');
       }
@@ -272,7 +273,16 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
         : { status: 'blocked', reason: 'stop_unconfirmed' });
       assert.deepEqual([result.status, result.pushes, result.pulls], [1, 0, 0]);
       const leases = await withConnection(admin, sql => sql.query('SELECT state FROM v2.leases'));
-      assert.deepEqual(leases.rows, [{ state: variant === 'host_preload_probe_lost' ? 'stop_unconfirmed' : 'released' }]);
+      assert.deepEqual(leases.rows, [{ state: variant === 'host_preload_unsafe_diff' ? 'released' : 'stop_unconfirmed' }]);
+      if (variant === 'host_preload_descendant') {
+        assert.equal(result.probeCounts, 1);
+        const [record] = new ExecutionInventory(inventoryRoot).list();
+        assert.equal(record?.phase, 'quarantined');
+        assert.ok(record.stop?.outcome === 'stop_unconfirmed' && record.stop.reason === 'descendants_remaining');
+        const providerSlots = new ProviderSlots(env.G5_SLOT_PATH);
+        try { assert.equal(providerSlots.read('codex')?.state, 'quarantined'); }
+        finally { providerSlots.close(); }
+      }
       return;
     }
     assert.deepEqual([result.status, result.pushes, result.pulls, result.probeCounts], [0, 1, 1, 1]);

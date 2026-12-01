@@ -7,6 +7,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { runGuestScan } from './g5-guest.ts';
 const bootId = '0d4f7a9e-1111-4c2b-9a3e-5f6a7b8c9d0e';
 const image = `sha256:${'a'.repeat(64)}`;
 
@@ -191,14 +192,14 @@ childProcess.execFileSync = ((binary: string, args: string[], options: childProc
   if (args[9] === 'count') {
     if (process.env.G5_TEST_PROBE_LOST === '1') throw new Error('fixture guest probe unavailable');
     assert.equal(containers.has(args[12]!), false);
-    assert.equal(args[13], 'c'.repeat(64));
     effects.probeCounts++;
-    return '0\n';
   }
   if (args[9] === 'attest') {
     assert.equal(containers.get(args[12]!)?.State.Pid, Number(args[13]));
   }
-  return 'c'.repeat(64) + '\n';
+  assert.ok(typeof options.input === 'string');
+  return runGuestScan(args, options.input, root, process.env.G5_TEST_DESCENDANT === '1',
+    process.env.G5_TEST_SHARE_HOME === '1');
 }) as typeof childProcess.execFileSync;
 
 const execFile = childProcess.execFile;

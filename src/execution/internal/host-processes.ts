@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 
-import { readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, readlinkSync, rmdirSync, statSync } from 'node:fs';
+import { basename } from 'node:path';
 import { join } from 'node:path';
 import { canonicalDigest } from '../../contracts/digests.ts';
 import { containerIdSchema } from '../../contracts/execution.ts';
@@ -71,7 +72,22 @@ test "$cgroupns" = "$(readlink /proc/1/ns/cgroup)"
 view=$(printf '%s\\n' "$boot" "$daemon" "$mount" "$pidns" "$mountns" "$cgroupns" | sha256sum)
 view=$(echo "$view" | cut -d " " -f 1)
 case "$mode" in
-  ready) printf '%s\\n' "$view" ;;
+  ready)
+    # Colima's supported share types must expose exactly one mount at the expected destination.
+    awk -v work="$id" '
+      {
+        for (i = 7; i <= NF && $i != "-"; i++) {}
+        if ($5 == work) at_work++
+        if ($(i+1) ~ /^(virtiofs|9p|fuse[.]sshfs)$/) {
+          shares++
+          if ($4 == "/" && $5 == work) expected++
+        }
+      }
+      END { exit !(shares == 1 && expected == 1 && at_work == 1) }
+    ' /proc/self/mountinfo
+    # Mount tags can be opaque. A fresh host marker identifies the source directory.
+    test -d "$id/$argument"
+    printf '%s\\n' "$view" ;;
   attest)
     grep -Fq "$id" "/proc/$argument/cgroup"
     printf '%s\\n' "$view" ;;
@@ -108,7 +124,14 @@ export function g5GuestProbe(binary: string, daemonId: string, bootId: string, h
   };
   const validView = (value: string) => /^[a-f0-9]{64}$/u.test(value);
   return {
-    ready: () => validView(probe('ready')),
+    ready() {
+      const work = join(home, 'work');
+      try {
+        const marker = mkdtempSync(join(work, '.g5-mount-'));
+        try { return validView(probe('ready', work, basename(marker))); }
+        finally { rmdirSync(marker); }
+      } catch { return false; }
+    },
     attest(id, pid) {
       if (!containerIdSchema.safeParse(id).success || !Number.isSafeInteger(pid) || pid <= 0) return null;
       const view = probe('attest', id, String(pid));

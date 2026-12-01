@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -45,11 +45,13 @@ void test('G5 production entry composes only a fully configured trusted preload'
   };
   // A different request reaches the live policy but must fail before any authority or runtime calls.
   const config = pathToFileURL(join(process.cwd(), 'src/entry/execution-config.ts')).href;
+  const adapter = pathToFileURL(join(process.cwd(), 'src/execution/adapter.ts')).href;
   writeFileSync(preload, `
 const config = await import(${JSON.stringify(config)})
 const spec = ${JSON.stringify(spec)}
 const unexpected = () => { throw new Error('unexpected execution side effect') }
-const probe = { ready: () => process.env.G5_TEST_MISSING !== 'guest', attest: unexpected, count: unexpected }
+const { g5GuestProbe } = await import(${JSON.stringify(adapter)})
+const probe = g5GuestProbe(${JSON.stringify(join(directory, 'fixture-colima'))}, spec.runtime.daemonId, spec.runtime.bootId, ${JSON.stringify(directory)})
 const deployment = { ...spec, runtime: { ...spec.runtime, processProbe: probe },
   pool: { connect: unexpected }, verify: unexpected, journal: { head: unexpected } }
 if (process.env.G5_TEST_MISSING) delete deployment[process.env.G5_TEST_MISSING]
@@ -83,7 +85,10 @@ config.configureExecutionDeployment(deployment)
   chmodSync(key, 0o600);
   for (const field of ['policy', 'pool', 'journal', 'verify', 'request', 'workspace', 'inventoryRoot',
     'artifactRoot', 'slotPath', 'ledgerPath', 'launcher', 'runtime', 'guest']) {
-    assert.deepEqual(invoke({ ...env, G5_TEST_MISSING: field }), unavailable, field);
+    assert.deepEqual(invoke({ ...env, G5_TEST_MISSING: field, G5_TEST_PROBE_UNAVAILABLE: field === 'guest' ? '1' : '' }), unavailable, field);
   }
+  assert.deepEqual(invoke({ ...env, G5_TEST_SHARE_HOME: '1' }), unavailable);
+  const effects = JSON.parse(readFileSync(env.G5_TEST_EFFECTS, 'utf8')) as { launches: number };
+  assert.equal(effects.launches, 0);
   assert.deepEqual(invoke(env), { status: 'denied', reason: 'approval_required' });
 });

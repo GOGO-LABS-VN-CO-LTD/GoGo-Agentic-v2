@@ -22,6 +22,12 @@ const githubIssueSnapshotSchema = z.strictObject({
     open_updated_after_cutoff: issueQueryResult,
   }),
 });
+const parityIssueRows = z.object({ rows: z.array(z.object({
+  source: nonblank,
+  source_kind: z.enum(['tracked', 'open_v1_issue']),
+  accountable_v2_issue: issueId,
+})) });
+const v2IssueSnapshot = z.object({ number: issueNumber, title: nonblank });
 const pathChange = z.strictObject({ status: z.enum(['A', 'D', 'M', 'T']), path: nonblank });
 const vectorStatus = z.enum(['OPEN', 'BLOCKED']);
 const receiptSchema = z.strictObject({
@@ -77,7 +83,7 @@ const packetSchema = z.strictObject({
     newly_open: z.array(z.strictObject({
       v1_issue: issueNumber,
       v2_issue: issueId.nullable(),
-      disposition: nonblank,
+      disposition: z.string().trim(),
     })),
   }),
   paths_from_a1: z.array(pathChange),
@@ -164,6 +170,34 @@ function verifyIssues(docs: string, cutoff: string, snapshot: Packet['issue_snap
   if (snapshot.reported_open !== cutoffOpen.length || snapshot.reported_closed !== cutoffClosed.length ||
       snapshot.reported_total !== all.length) {
     throw new Error('V1 issue counts disagree with the GitHub snapshot');
+  }
+
+  const inheritedSources = new Set(stillOpen.map((number) => `${v1Repository}#${number}`));
+  const { rows } = readJson(join(docs, 'parity/v1-parity-inventory.json'), parityIssueRows);
+  const inherited = rows.filter((row) => row.source_kind === 'open_v1_issue' && inheritedSources.has(row.source));
+  compareSets(inherited.map(({ source }) => source), inheritedSources, 'Inherited V1 issue mappings');
+  for (const { source, accountable_v2_issue } of inherited) {
+    verifyV2Issue(docs, source, accountable_v2_issue);
+  }
+  for (const { v1_issue, v2_issue, disposition } of snapshot.newly_open) {
+    const source = `V1 issue #${v1_issue}`;
+    if (v2_issue === null) throw new Error(`${source} needs an accountable V2 issue`);
+    verifyV2Issue(docs, source, v2_issue);
+    const detail = /^(?:must port|replacement evidence):\s+(.+)$/i.exec(disposition)?.[1];
+    if (!detail || /^(?:pending|tbd|todo|tba|placeholder|n\/a|none|unknown)\b/i.test(detail)) {
+      throw new Error(`${source} disposition must identify behavior to port or replacement evidence`);
+    }
+  }
+}
+
+function verifyV2Issue(docs: string, source: string, issue: string): void {
+  const number = Number(issue.slice(1));
+  try {
+    const archived = readJson(join(docs, 'inputs/issues', `${number}.json`), v2IssueSnapshot);
+    if (archived.number === number) return;
+    throw new Error(`archived issue number is #${archived.number}`);
+  } catch (error) {
+    throw new Error(`${source} cannot resolve V2 issue ${issue} in the archived issue inputs`, { cause: error });
   }
 }
 

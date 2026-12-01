@@ -19,7 +19,15 @@ type Packet = {
   tracked_files: number;
   paths_from_a1: { status: string }[];
   paths_from_g1_start: { status: string }[];
-  issue_snapshot: { still_open: number[]; closed_since_a1: number[]; open_at_cutoff: number[]; newly_open: unknown[] };
+  issue_snapshot: {
+    reported_total: number;
+    reported_closed: number;
+    reported_open: number;
+    still_open: number[];
+    closed_since_a1: number[];
+    open_at_cutoff: number[];
+    newly_open: { v1_issue: number; v2_issue: string | null; disposition: string }[];
+  };
   vectors: {
     v1_commit: string; v1_pr: string; parity_id: string; v2_issue: string; register_status: string;
     disposition: string; blocker: string;
@@ -58,6 +66,11 @@ void test('G1 watermark receipt through the group-gate CLI', { skip: !clone && '
   }
   assert.deepEqual([packet.issue_snapshot.still_open.length, packet.issue_snapshot.closed_since_a1.length,
     packet.issue_snapshot.newly_open.length], [24, 8, 6]);
+  assert.deepEqual([packet.issue_snapshot.reported_total, packet.issue_snapshot.reported_closed,
+    packet.issue_snapshot.reported_open, packet.issue_snapshot.open_at_cutoff.length], [81, 51, 30, 30]);
+  assert.deepEqual(packet.issue_snapshot.newly_open.map(({ v1_issue, v2_issue }) => [v1_issue, v2_issue]), [
+    [222, '#20'], [227, '#20'], [240, '#19'], [241, '#2'], [242, '#22'], [244, '#20'],
+  ]);
   const range = execFileSync('git', ['--no-replace-objects', '-c', 'protocol.allow=never', '-C', root,
     'log', '--first-parent', '--format=%H', `9faf52c..${watermark}`], { encoding: 'utf8' }).trim().split('\n');
   assert.equal(range.length, 14);
@@ -99,6 +112,17 @@ void test('G1 watermark receipt through the group-gate CLI', { skip: !clone && '
     assert.notEqual(index, -1);
     input.issue_snapshot.open_at_cutoff[index] = 243;
   }, /V1 issues open at cutoff.*242.*243/);
+  await reject('rejects a missing V2 owner for V1 issue #242', (input) => {
+    const issue = input.issue_snapshot.newly_open.find(({ v1_issue }) => v1_issue === 242);
+    assert.ok(issue);
+    issue.v2_issue = null;
+  }, /V1 issue #242.*V2 issue/);
+  await reject('rejects a placeholder disposition for V1 issue #244 with a valid V2 owner', (input) => {
+    const issue = input.issue_snapshot.newly_open.find(({ v1_issue }) => v1_issue === 244);
+    assert.ok(issue);
+    assert.equal(issue.v2_issue, '#20');
+    issue.disposition = 'Pending DEV #2 issue-level ownership disposition.';
+  }, /V1 issue #244.*disposition/);
   await t.test('rejects a packet that disagrees with independent GitHub issue membership', () => {
     cpSync('docs', join(directory, 'docs'), { recursive: true });
     const path = join(directory, snapshotPath);

@@ -49,7 +49,7 @@ const expected: Record<string, Record<string, unknown>> = {
   'trusted-admission-e2e.yml': { 'timeout-canary': adminControl, observe: adminControl },
   'trusted-admission-executor.yml': { plan: adminControl, suite: blacksmith, collect: adminControl },
   'trusted-admission-observe.yml': { verify: adminControl },
-  'trusted-admission-publish.yml': { publish: githubHosted },
+  'trusted-admission-publish.yml': { publish: githubHosted, 'report-sweep-failure': githubHosted },
 };
 
 const directory = new URL('../../.github/workflows/', import.meta.url);

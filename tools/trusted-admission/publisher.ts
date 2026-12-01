@@ -15,7 +15,8 @@ import {
 } from './ledger.ts';
 import type { Approval, ApprovalPolicy, Attempt, CheckRun, Decision, DecideOptions, Entry, Receipt, Revocation, Subject,
 } from './ledger.ts';
-import { history, jobTimeoutMinutes, readOps, recordDecision, requireLease, UnknownWrite, withSubjectLock } from './queue.ts';
+import { history, jobTimeoutMinutes, readOps, recordDecision, requireLease, UnknownWrite, unresolvedIntents,
+  withSubjectLock } from './queue.ts';
 import type { Held, Operation } from './queue.ts';
 
 /**
@@ -472,39 +473,42 @@ export async function reconcile(ctx: Ctx, verify: (executor: Attempt) => Promise
   });
 }
 
-/**
- * Expiry/policy invalidator. Lowers a published success whose approval deadline (minus the
- * margin), revocation, epoch or protected policy no longer holds. It cannot enforce anything
- * at merge time by itself (design §3); that is the S4 merge-consumer question.
- */
-export async function sweep(ctx: Ctx, activePolicyDigest: string, currentBase?: string): Promise<'kept' | 'lowered' | 'absent'> {
-  let result: 'kept' | 'lowered' | 'absent' = 'absent';
+type SweepState = { result: 'kept' | 'absent' } | { result: 'lowered'; reason: string };
+
+async function inspectSweep(ctx: Ctx, activePolicyDigest: string, currentBase?: string): Promise<SweepState> {
+  const { canonical } = await canonicalChecks(ctx);
+  const [current] = canonical;
+  if (!current) return { result: 'absent' };
+  if (canonical.length > 1 || !current.decision) {
+    return { result: 'lowered', reason: 'ambiguous canonical check; reconcile required' };
+  }
+  const { run, decision } = current;
+  const waitingForReview = run.status === 'queued' && run.conclusion === null && decision.reason === draftPending;
+  if (!decision.admit && (run.conclusion === 'failure' || waitingForReview)) return { result: 'kept' };
+  if (currentBase && decision.evaluation?.baseSha !== currentBase) {
+    return { result: 'lowered', reason: 'protected target tip moved' };
+  }
+  const entries = await ledger(ctx).catch(() => null);
+  const check = entries ? stillValid(decision, entries, ctx.policy, activePolicyDigest, ctx.now()) : null;
+  if (check?.valid && run.conclusion === 'success') return { result: 'kept' };
+  return { result: 'lowered', reason: check?.reason ?? 'unreadable approval ledger' };
+}
+
+/** Recheck the canonical decision under the writer lock before lowering it. */
+export async function sweep(ctx: Ctx, activePolicyDigest: string, currentBase?: string): Promise<SweepState['result']> {
+  const inspect = () => inspectSweep(ctx, activePolicyDigest, currentBase);
+  const preview = await inspect().then(state => ({ state }), (error: unknown) => ({ error }));
+  // An interrupted writer still requires fail-closed recovery, even if the canonical looks valid.
+  if ('state' in preview && preview.state.result !== 'lowered' && !unresolvedIntents(await readOps(ctx)).length) {
+    return preview.state.result;
+  }
+  let result: SweepState['result'] = 'absent';
   await withLock(ctx, 'sweep', null, async () => {
-    const { canonical } = await canonicalChecks(ctx);
-    if (canonical.length === 0) return null;
-    if (canonical.length > 1 || canonical.some(entry => !entry.decision)) {
-      result = 'lowered';
-      return lower(ctx, 'ambiguous canonical check; reconcile required');
-    }
-    result = 'kept';
-    const [{ run, decision }] = canonical as [Canonical & { decision: Decision }];
-    const waitingForReview = run.status === 'queued' && run.conclusion === null && decision.reason === draftPending;
-    if (!decision.admit && (run.conclusion === 'failure' || waitingForReview)) return null;
-    if (currentBase && decision.evaluation?.baseSha !== currentBase) {
-      result = 'lowered';
-      return lower(ctx, 'protected target tip moved');
-    }
-    let entries: Entry[] | null = null;
-    try {
-      entries = await ledger(ctx);
-    } catch {
-      entries = null;
-    }
-    const check = entries ? stillValid(decision, entries, ctx.policy, activePolicyDigest, ctx.now()) : null;
-    // A success whose own decision is past its deadline is lowered even when the ledger is fine.
-    if (check?.valid && run.conclusion === 'success') return null;
-    result = 'lowered';
-    return lower(ctx, check?.reason ?? 'unreadable approval ledger');
+    // Preserve writer failure cleanup if the canonical read itself failed.
+    if ('error' in preview) throw preview.error;
+    const state = await inspect();
+    result = state.result;
+    return state.result === 'lowered' ? lower(ctx, state.reason) : null;
   });
   return result;
 }
@@ -527,7 +531,7 @@ const executorPath = '.github/workflows/trusted-admission-executor.yml';
  * Targets whose open PRs an invalidation event re-judges, or null for any other event.
  * A push runs the pushed ref's own YAML, so no develop workflow hears a master push. A PR merged
  * into master is heard instead (pull_request_target closed runs the default branch's YAML), and a
- * daily schedule covers a tip that moved any other way. The payload only routes: the sweep reads
+ * recurring schedule covers a tip that moved any other way. The payload only routes: the sweep reads
  * the master tip from GitHub.
  */
 export function sweepTargets(eventName: string | undefined, event: unknown, repositoryId: number): Subject['target'][] | null {
@@ -647,6 +651,8 @@ const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, m
 export async function main(appKey: string) {
   const gh = new GitHub();
   const revision = control.runtime(publisherFile);
+  const eventName = process.env.GITHUB_EVENT_NAME;
+  if (eventName === 'schedule' && !appKey) throw new Error('Scheduled sweep requires the App key');
   const policy = loadApprovalPolicy();
   const runId = z.coerce.number().int().positive().parse(process.env.GITHUB_RUN_ID);
   const attempt = z.coerce.number().int().positive().parse(process.env.GITHUB_RUN_ATTEMPT);
@@ -686,32 +692,51 @@ export async function main(appKey: string) {
       report('published decision:', await settleExecution(ctx, subject, receipt, denial));
     }
   };
-  const sweepAll = async (branch: Subject['target']) => {
-    // Develop pushes, merges into master and the daily schedule; always judged against the current tips.
-    if (!await shouldSweep(gh, revision, sleep)) {
-      report('develop moved; the run for the newer tip sweeps:', { revision });
-      return;
-    }
-    const active = policyDigestAt(process.cwd(), revision);
-    const base = branch === 'develop' ? revision : await control.currentTarget(gh, branch);
-    for (let page = 1; page <= 10; page++) {
-      const pulls = z.array(z.object({ number: z.number().int().positive(), head: z.object({ sha }) }))
-        .parse(await gh.json(`pulls?state=open&base=${branch}&per_page=100&page=${page}`));
-      for (const pull of pulls) {
-        const ctx = ctxFor(pull.head.sha, branch, pull.number);
-        if (shadow) report('shadow sweep:', ctx.subject);
-        else report('sweep:', { ...ctx.subject, result: await sweep(ctx, active, base) });
+  const sweepBranches = async (branches: Subject['target'][]) => {
+    let failures = 0;
+    const recordFailure = (branch: Subject['target'], error: unknown, pullRequest?: number) => {
+      failures++;
+      const reason = error instanceof Error && !('stderr' in error) ? error.message.slice(0, 512) : 'Trusted sweep failed';
+      console.error('Admission sweep error:', JSON.stringify({ target: branch, pullRequest, reason }));
+    };
+    const sweepBranch = async (branch: Subject['target']) => {
+      // Each target sweep verifies the protected develop tip before reading policy.
+      if (!await shouldSweep(gh, revision, sleep)) {
+        report('develop moved; the run for the newer tip sweeps:', { revision });
+        return;
       }
-      if (pulls.length < 100) return;
+      const active = policyDigestAt(process.cwd(), revision);
+      const base = branch === 'develop' ? revision : await control.currentTarget(gh, branch);
+      for (let page = 1; page <= 10; page++) {
+        const pulls = z.array(z.object({ number: z.number().int().positive(), head: z.object({ sha }) }))
+          .parse(await gh.json(`pulls?state=open&base=${branch}&per_page=100&page=${page}`));
+        for (const pull of pulls) {
+          try {
+            const ctx = ctxFor(pull.head.sha, branch, pull.number);
+            if (shadow) report('shadow sweep:', ctx.subject);
+            else report('sweep:', { ...ctx.subject, result: await sweep(ctx, active, base) });
+          } catch (error) {
+            recordFailure(branch, error, pull.number);
+          }
+        }
+        if (pulls.length < 100) return;
+      }
+      throw new Error('Too many open pull requests to sweep');
+    };
+    for (const branch of branches) {
+      try {
+        await sweepBranch(branch);
+      } catch (error) {
+        recordFailure(branch, error);
+      }
     }
-    throw new Error('Too many open pull requests to sweep');
+    if (failures) throw new Error(`Sweep failed for ${failures} PR or target operation(s)`);
   };
 
-  const eventName = process.env.GITHUB_EVENT_NAME;
   const targets = sweepTargets(eventName, event, gh.context.id);
   if (targets) {
     if (targets.length === 0) report('pull request closed without a merge; no target tip moved:', { event: eventName });
-    for (const branch of targets) await sweepAll(branch);
+    else await sweepBranches(targets);
     return;
   }
   if (eventName === 'workflow_run') {
@@ -752,7 +777,7 @@ export async function main(appKey: string) {
     const branch = target.parse(targetInput || 'develop');
     const fields = Object.fromEntries(Object.entries(rest).filter(([, value]) => value !== ''));
     if (operation === 'sweep') {
-      await sweepAll(branch);
+      await sweepBranches([branch]);
       return;
     }
     if (shadow) throw new Error('App key is not provisioned; the approval ledger cannot be written');

@@ -33,6 +33,16 @@ export const SavedWorkManifestSchema = z.strictObject({
 });
 export type SavedWorkManifest = z.infer<typeof SavedWorkManifestSchema>;
 
+const stoppedDenialReason = z.enum(['workspace_path_denied', 'workspace_symlink_denied', 'saved_work_symlink_denied',
+  'saved_work_non_file', 'saved_work_base_changed', 'saved_work_index_entry_invalid', 'publish_diff_denied',
+  'worktree_identity_changed', 'lease_expired', 'execution_failed', 'approval_required', 'publish_base_changed',
+  'execution_attempt_finished']);
+export type StoppedDenialReason = z.infer<typeof stoppedDenialReason>;
+const diffDenialSchema = z.strictObject({ version, status: z.enum(['denied', 'blocked']),
+  reason: stoppedDenialReason, bindingDigest: digest, stopDigest: digest,
+  disposition: z.literal('quarantined').optional(), publishObservation: z.enum(['no_dispatch', 'branch_present']).optional() });
+type DiffDenial = z.infer<typeof diffDenialSchema> & { evidenceRef: EvidenceRef };
+
 // Re-reads the authoritative holder, state and database-clock expiry on the transaction that holds the fence.
 export interface MutationGuard {
   assertHeld(): Promise<void>;
@@ -371,6 +381,61 @@ export class SavedWorkStore {
     return manifest;
   }
 
+  readDiffDenial(binding: WorkspaceBinding, attemptId: string): DiffDenial | undefined {
+    const key = this.#artifactKey(binding, attemptId);
+    const file = this.#contained(`${key}.denied.json`);
+    if (!existsSync(file)) return undefined;
+    this.#entry(binding, false);
+    const denial = diffDenialSchema.parse(JSON.parse(readFileSync(file, 'utf8')));
+    if (denial.bindingDigest !== canonicalDigest(binding)) throw new Error('foreign_saved_work_evidence');
+    return { ...denial, evidenceRef: { evidenceId: `denied-diff:${key}`, revision: 0, digest: canonicalDigest(denial) } };
+  }
+
+  recordExecutionDenial(binding: WorkspaceBinding, attemptId: string, stop: StopResult, reason: StoppedDenialReason,
+    publishObservation?: DiffDenial['publishObservation']): DiffDenial {
+    if (stop.outcome !== 'verified_stopped' || stop.identity.attemptId !== attemptId) {
+      throw new Error('saved_work_foreign_stop_receipt');
+    }
+    this.stops.assertCurrent(binding, stop);
+    const prior = this.readDiffDenial(binding, attemptId);
+    if (prior) {
+      this.assertEvidence(binding, prior.evidenceRef, stop);
+      if (prior.reason !== reason || (publishObservation !== undefined && prior.publishObservation !== publishObservation)) {
+        throw new Error('execution_denial_conflict');
+      }
+      return prior;
+    }
+    this.#entry(binding, false);
+    const denial = diffDenialSchema.parse({ version: 1, status: reason === 'workspace_path_denied' ? 'denied' : 'blocked', reason,
+      bindingDigest: canonicalDigest(binding), stopDigest: canonicalDigest(stop),
+      ...(reason === 'worktree_identity_changed' && { disposition: 'quarantined' }),
+      ...(publishObservation && { publishObservation }) });
+    const key = this.#artifactKey(binding, attemptId);
+    writeAtomic(this.#contained(`${key}.denied.json`), Buffer.from(JSON.stringify(denial), 'utf8'));
+    return this.readDiffDenial(binding, attemptId)!;
+  }
+
+  captureForExecution(binding: WorkspaceBinding, attemptId: string, stop: StopResult): SavedWorkManifest | DiffDenial {
+    if (stop.outcome !== 'verified_stopped' || stop.identity.attemptId !== attemptId) {
+      throw new Error('saved_work_foreign_stop_receipt');
+    }
+    const prior = this.readDiffDenial(binding, attemptId);
+    if (prior) {
+      this.assertEvidence(binding, prior.evidenceRef, stop);
+      return prior;
+    }
+    try {
+      return this.capture(binding, attemptId, stop);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : '';
+      if (reason !== 'workspace_path_denied' && reason !== 'workspace_symlink_denied' && reason !== 'saved_work_symlink_denied'
+          && reason !== 'saved_work_non_file' && reason !== 'saved_work_base_changed' && reason !== 'saved_work_index_entry_invalid') {
+        throw error;
+      }
+      return this.recordExecutionDenial(binding, attemptId, stop, reason);
+    }
+  }
+
   read(bindingInput: WorkspaceBinding, artifactId: string): SavedWorkManifest {
     const binding = WorkspaceBindingSchema.parse(bindingInput);
     const safeArtifactId = id.parse(artifactId);
@@ -408,8 +473,14 @@ export class SavedWorkStore {
     return manifest;
   }
 
-  // The evidence must name an intact artifact of this binding that was captured under this exact receipt.
-  assertEvidence(binding: WorkspaceBinding, savedWork: EvidenceRef, receipt: StopResult): void {
+  // Evidence must bind the capture outcome to this exact stop receipt.
+  assertEvidence(binding: WorkspaceBinding, savedWork: EvidenceRef, receipt: StopResult): 'quarantined' | undefined {
+    if (savedWork.evidenceId.startsWith('denied-diff:')) {
+      const denial = this.readDiffDenial(binding, receiptAttempt(receipt));
+      if (!denial || denial.stopDigest !== canonicalDigest(StopResultSchema.parse(receipt))
+          || canonicalDigest(denial.evidenceRef) !== canonicalDigest(savedWork)) throw new Error('foreign_saved_work_evidence');
+      return denial.disposition;
+    }
     const prefix = 'saved-work:';
     if (!savedWork.evidenceId.startsWith(prefix)) throw new Error('invalid_saved_work_evidence');
     this.#entry(binding, false);

@@ -99,7 +99,7 @@ function fixture(options: { use?: RegisteredSource['use']; forMemory?: boolean; 
     now: time, active: true, authorize: true, revoked: false, generation: manifest.generation, grantEpoch: 2,
     participantId: 'builder', subject: worker, target: path, resolves: 0, reads: 0,
     registrations: 0, queries: [] as string[], freshUntil: expiry, observedCollector: document.source.collectorPrincipalId,
-    canMemory: true, memory, superseded: false, watermark: '2', grantAllowed: true,
+    canMemory: true, memory, currentRevision: memory.revision, watermark: '2', grantAllowed: true,
   };
   const grant = () => ({ grantId: 'brain-grant', revision: 1, revokeEpoch: state.grantEpoch });
   const calls = createActivityBrainCalls({
@@ -134,7 +134,7 @@ function fixture(options: { use?: RegisteredSource['use']; forMemory?: boolean; 
         if (statement.includes('v2.evidence_grant')) return Promise.resolve({ rows: [{ allowed: state.grantAllowed }], rowCount: 1 });
         if (statement.includes('v2.can_memory')) {
           assert.deepEqual(parameters?.slice(2), ['memory-1', 2]);
-          const rows = state.canMemory ? [{ body: state.memory, watermark: state.watermark, superseded: state.superseded }] : [];
+          const rows = state.canMemory ? [{ body: state.memory, watermark: state.watermark, currentRevision: String(state.currentRevision) }] : [];
           return Promise.resolve({ rows, rowCount: rows.length });
         }
         if (statement.includes('v2.context_source_digest')) return Promise.resolve({ rowCount: 1, rows: [{
@@ -507,9 +507,9 @@ void test('recall requires the protected canonical revision, verification, fresh
   f.state.watermark = '1';
   assert.equal((await recall()).kind, 'denied');
   f.state.watermark = '2';
-  f.state.superseded = true;
+  f.state.currentRevision = f.state.memory.revision + 1;
   assert.equal((await recall()).kind, 'stale');
-  f.state.superseded = false;
+  f.state.currentRevision = f.state.memory.revision;
   f.state.memory.freshUntil = at;
   assert.equal((await recall()).kind, 'stale');
   f.state.memory.freshUntil = expiry;

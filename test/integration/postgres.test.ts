@@ -1,7 +1,11 @@
+import { schedulerClaimCases } from './scheduler-claim.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import type { PgContainer } from './pg-fixture.ts';
+import { sourceRevocationCases } from './source-revocation.ts';
 import { goalEvidenceProofCases } from './goal-evidence-proof.ts';
 import { planSourceCases } from './plan-source.ts';
+import { copiedStateRehearsalCases } from './copied-state-rehearsal.ts';
+import { githubEffectGuardCases } from './github-effect-guard.ts';
 import { untrustedInputCases } from './untrusted-input.ts';
 import { findingClosureCases } from './finding-closure.ts';
 import { successorCriticCases } from './successor-critic.ts';
@@ -28,7 +32,7 @@ import { ArtifactEvidenceReader, goalArtifactCollector, registerGoalArtifact } f
 import type { GoalArtifactAccess } from '../../src/context/artifacts.ts';
 import { provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
 import type { DenialReceipt, EvidenceBinding, ScopedEvidence } from '../../src/context/collection.ts';
-import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, canonicalize, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { TenantContext, VerifiedSession } from '../../src/contracts/identity.ts';
 import type { Brain, Document, Grant, GrantRef, MemoryRecord, Source } from '../../src/contracts/expansion.ts';
@@ -62,14 +66,19 @@ import { FileDenialJournal, genesis, Recovery } from '../../src/persistence/jour
 import type { Denial } from '../../src/persistence/journal.ts';
 import { PolicyAdmin, PolicyDenied, PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
+import { g5EntryVariants } from './g5-entry.ts';
+import type { G5EntryInput } from './fixtures/g5-entry-worker.ts';
 import { policyPool, policyServiceCases } from './policy-services.ts';
 import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
 import { s5PolicyCases } from './s5-policy.ts';
+import { toolEntitlementCases } from './tool-entitlement.ts';
 import { handoffBindPostgresCase } from './handoff-bind.ts';
 import { traceReadbackCases } from './trace-readback.ts';
 import { handoffTraceCase } from './handoff-trace.ts';
 import { brainSnapshotCases } from './brain-snapshots.ts';
 import { usageReportCases } from './usage-report.ts';
+import { routeUsageCases } from './route-usage.ts';
+import { financeScopeCases } from './finance-scope.ts';
 import { s6a1BrainCases } from './s6a1-brain.ts';
 import { retrievalAclPostgresSuite } from './retrieval-acl.ts';
 import { brainProviderRegistryCases } from './brain-provider-registry.ts';
@@ -147,6 +156,7 @@ void test('PostgreSQL container builder receives 1 vCPU and 1 GiB', async () => 
 const principals = {
   company: { scope: organization, role: 'admin', actorId: 'company-admin', principalId: 'company-admin' },
   gogo: { scope: gogo, role: 'owner', actorId: 'gogo-member', principalId: 'gogo-member' },
+  peer: { scope: gogo, role: 'owner', actorId: 'gogo-peer', principalId: 'gogo-peer' },
   admission: { scope: gogo, role: 'service', actorId: 'gogo-admission', principalId: 'gogo-admission' },
   b: { scope: productB, role: 'employee', actorId: 'product-b-member', principalId: 'product-b-member' },
   personal: { scope: personal, role: 'owner', actorId: 'personal-owner', principalId: 'personal-owner' },
@@ -419,7 +429,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
     finally { await close(verifier); }
   };
   await restoreMain('test', head => Promise.resolve(assert.equal(head.sequence, 0)));
+  await schedulerClaimCases(t, admin, app, journal);
   await planSourceCases(t, admin, app, journal);
+  await copiedStateRehearsalCases(t, admin, app, journal);
   await t.test('#14 binds handoff reassignment through Commands.execute', st => handoffBindPostgresCase(st, admin, app, journal));
   await successorCriticCases(t, admin, app, journal);
   await findingClosureCases(t, admin, app, journal);
@@ -434,6 +446,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
   await t.test('Scoped invocation ledger usage report', subtest =>
     usageReportCases(subtest, admin, fixtureBroker(app, journal, true), journal));
+  await t.test('Pinned OpenRouter route usage replay', subtest => routeUsageCases(subtest, admin, app, journal));
+  await t.test('Scoped finance reports and exports', subtest =>
+    financeScopeCases(subtest, admin, fixtureBroker(app, journal, true), journal));
 
   const effectPolicy = fixtureEffectsPolicy(admin, journal);
 
@@ -1313,12 +1328,46 @@ void test('PostgreSQL + pgvector persistence and restore', {
         () => documentExportCase(db));
       await suite.test('CrossTenantDocumentPolicyDenialAndDirectRLS', () => crossTenantDocumentCase(db));
       await suite.test('Scoped Goal trace readback', child => traceReadbackCases(child, admin, app, journal));
+      await suite.test('GitHub effect reservation guard', child => githubEffectGuardCases(child, admin, app, journal));
       await suite.test('#14 handoff trace preserves reference and epoch through expiry and resume replay',
         child => handoffTraceCase(child, admin, app, journal));
       await untrustedInputCases(suite, admin, app, journal);
     } finally {
       await Promise.all([admin, app, runtimeAdmin, recover].map(close));
       await inspect(host, sql => sql.query('DROP DATABASE v2_s4a_ingress'));
+    }
+  });
+
+  await t.test('G5 start through the admitted execution caller', async suite => {
+    for (const [index, variant] of g5EntryVariants.entries()) {
+      await suite.test(variant, async () => {
+        const name = `v2_g5_entry_${index}`;
+        await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
+        const database = pool(name);
+        try {
+          await inspect(database, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
+            GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+          await migrate(database);
+          await seedDeployment(database);
+          const worker = fork(new URL('./fixtures/g5-entry-worker.ts', import.meta.url), {
+            execArgv: ['--import', 'tsx'], env: { ...process.env, NODE_TEST_CONTEXT: '' },
+            stdio: ['ignore', 'pipe', 'inherit', 'ipc'],
+          });
+          let output = '';
+          worker.stdout?.setEncoding('utf8').on('data', (chunk: string) => { output += chunk; });
+          const exited = once(worker, 'close');
+          try {
+            worker.send({ admin: databaseUri(name), app: databaseUri(name, 'app'), variant } satisfies G5EntryInput);
+            assert.deepEqual(await within(exited, `G5 entry worker stalled: ${variant}`, 30_000), [0, null], output);
+          } finally {
+            worker.kill();
+            await exited;
+          }
+        } finally {
+          await close(database);
+          await inspect(host, sql => sql.query(`DROP DATABASE ${name}`));
+        }
+      });
     }
   });
 
@@ -4215,6 +4264,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
     });
   });
 
+  await (await import('./telegram-replay.ts')).telegramReplayCases(t, { reviewFixture, admin, app, journal,
+    owner: contexts.gogo, admission: contexts.admission,
+    advance: ({ commands, orderState }, sequence) => orderThrough(broker, commands, sequence, orderState),
+  });
+
   await t.test('V2-011 Telegram card relay recovers a lost reply and commits one exact-digest approval', async () => {
     const f = await reviewFixture('v2-011-card');
     assert.equal(await f.reviews.relay(f.telegram, f.target, f.gateway), true); // Publication -> ticket.
@@ -5078,6 +5132,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.deepEqual(await f.readRows('approvals'), []);
   });
 
+  await t.test('G8 #37 tool entitlement through PostgreSQL dispatch', suite => toolEntitlementCases(suite, {
+    admin, broker, journal, effectPolicy, owner: contexts.gogo, worker: contexts.worker,
+    admission: contexts.admission, usage: usage.invocation, reviewFixture, orderThrough,
+  }));
+
   await t.test('G1 #5 copied GoGo state preserves scope, derivative fences and rollback', copiedGoGoState);
 
   async function copiedGoGoState(suite: TestContext) {
@@ -5212,6 +5271,54 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await inspect(host, sql => sql.query(`CREATE DATABASE ${candidate} TEMPLATE ${original}`));
       await restoreCopy(candidate, candidateJournal, 0);
       await checkCopy(candidate, before);
+      for (const [label, sourceGoal] of [
+        ['rejects a forged receipt', 'forged-goal'],
+        ['rejects a pre-insert on the real key', v1Journal.mapping.source.goalId],
+      ] as const) {
+        await suite.test(label, async () => {
+          await assert.rejects(withImportCaller(candidate, contexts.gogo, (broker, caller) => broker.run(caller, control,
+            async sql => {
+              await sql.query('INSERT INTO v2.v1_import_history VALUES ($1,$2,$3,$4,$5,$6)',
+                [...goalKey, v1Journal.mapping.target.planId, v1Journal.watermark, sourceGoal,
+                  { disposition: 'eligible', approval: { planBytesBase64: 'Zm9yZ2Vk' } }]);
+              throw new Error('forged receipt inserted');
+            })), { code: '42501' });
+        });
+      }
+      const { journal: archive, ...importManifest } = v1Journal;
+      const recordBytes = [...archive.goals, ...archive.goal_plan_revisions, ...archive.scope_approvals, ...archive.events]
+        .map(row => canonicalize(1, row));
+      const canonicalLegacyManifest = canonicalize(1, JSON.parse(legacyManifestText));
+      await suite.test('definer rejects unpinned manifests and tampered journal bytes', async () => {
+        const write = (manifest: unknown, records: string[], owner = contexts.gogo) =>
+          withImportCaller(candidate, owner, (broker, caller) => broker.run(caller, control,
+            sql => sql.query('SELECT v2.write_v1_import_receipt($1,$2,$3,$4,$5,$6)',
+              [...goalKey, plan.path.planId, canonicalize(1, manifest), records, canonicalLegacyManifest])));
+        await assert.rejects(write({ ...importManifest, watermark: 'b'.repeat(40) }, recordBytes), /v1_import_manifest_mismatch/);
+        const tamperedRecord = canonicalize(1, { ...archive.events.at(-1), at: '2020-01-01T00:03:00.000Z' });
+        await assert.rejects(write(importManifest, [...recordBytes.slice(0, -1), tamperedRecord]),
+          /v1_import_source_set_mismatch/);
+        await assert.rejects(write(importManifest, recordBytes, contexts.b), /goal_owner_required/);
+        await assert.rejects(withImportCaller(candidate, contexts.gogo, (broker, caller) => broker.run(caller, control,
+          sql => sql.query('INSERT INTO v2.v1_import_manifest_pins VALUES ($1,$2,$3)', ['b'.repeat(64), '{}', '{}']))),
+        { code: '42501' });
+        assert.deepEqual(await readImport(candidate, contexts.gogo), []);
+      });
+      await suite.test('receipt writer requires the goal owner on a non-worker channel', async () => {
+        const write = (identity: TenantContext) => withImportCaller(candidate, identity, (broker, caller) =>
+          broker.run(caller, control, async sql => {
+            const binding = await sql.query("SELECT v2.owned($1, 'command') AS allowed", [scopeKey(gogo)]);
+            assert.equal(binding.rows[0]?.allowed, true);
+            const result = await sql.query('SELECT v2.write_v1_import_receipt($1,$2,$3,$4,$5,$6) AS disposition',
+              [...goalKey, plan.path.planId, canonicalize(1, importManifest), recordBytes, canonicalLegacyManifest]);
+            return result.rows[0]?.disposition;
+          }));
+        const denial = { code: '42501', message: 'goal_owner_required' };
+        await assert.rejects(write(authenticate('peer')), denial);
+        await assert.rejects(write(contexts.worker), denial);
+        assert.deepEqual(await readImport(candidate, contexts.gogo), []);
+        assert.equal(await write(contexts.gogo), 'eligible');
+      });
       const disposition = await callImport(candidate, v1Journal);
       await checkImport(candidate, before, v1Journal.expected.disposition);
       assert.equal(disposition, v1Journal.expected.disposition);
@@ -5226,7 +5333,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       ]) {
         await assert.rejects(withImportCaller(candidate, contexts.gogo, (broker, caller) => broker.run(caller, control,
           sql => sql.query(`UPDATE v2.v1_import_history SET receipt=${mutation} WHERE (scope_id,goal_id)=($1,$2)`, goalKey))),
-        /v1_import_receipt_immutable/, mutation);
+        { code: '42501' }, mutation);
       }
       assert.deepEqual(await readImport(candidate, contexts.gogo), imported);
       await checkImportVariants(before);
@@ -5311,7 +5418,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     }
 
     function callImport(name: string, source: typeof v1Journal) {
-      return withImportCaller(name, contexts.gogo, (broker, caller) => importV1Goal(broker, caller, plan.path, source, journalManifestPin));
+      return withImportCaller(name, contexts.gogo, (broker, caller) => importV1Goal(broker, caller, plan.path, source));
     }
 
     function readImport(name: string, owner: TenantContext) {
@@ -5391,11 +5498,42 @@ void test('PostgreSQL + pgvector persistence and restore', {
         const disposition = await callImport(variant, v1Journal);
         await checkImport(variant, before, v1Journal.expected.mismatchedDisposition);
         assert.equal(disposition, v1Journal.expected.mismatchedDisposition);
+        assert.equal(await callImport(variant, v1Journal), 'history_only');
+        const maintenance = pool(variant);
+        try {
+          await assert.rejects(inspect(maintenance, sql => sql.query(`UPDATE v2.v1_import_history
+            SET receipt=jsonb_set(receipt,'{disposition}','"eligible"') WHERE (scope_id,goal_id)=($1,$2)`, goalKey)),
+          /v1_import_receipt_immutable/);
+        } finally {
+          await close(maintenance);
+        }
+        await suite.test('rejects history_only to eligible via SQL', async () => {
+          await assert.rejects(withImportCaller(variant, contexts.gogo, (broker, caller) => broker.run(caller, control,
+            async sql => {
+              const { rowCount } = await sql.query(`UPDATE v2.v1_import_history
+                SET receipt=jsonb_set(receipt,'{disposition}','"eligible"') WHERE (scope_id,goal_id)=($1,$2)`, goalKey);
+              throw new Error(`history_only flipped to eligible, rows=${rowCount}`);
+            })), { code: '42501' });
+        });
+
         await withImportCaller(variant, contexts.gogo, (broker, caller) => broker.run(caller, control, async sql => {
           const head = await sql.query(`SELECT admission_open, scope_epoch::text FROM v2.goal_heads
             WHERE (scope_id,goal_id)=($1,$2)`, goalKey);
           assert.deepEqual(head.rows, [{ admission_open: false, scope_epoch: String(v1Journal.mapping.target.scopeEpoch + 1) }]);
         }));
+      });
+
+      await freshCandidate(async () => {
+        assert.equal(await callImport(variant, v1Journal), 'eligible');
+        const maintenance = pool(variant);
+        try {
+          await inspect(maintenance, sql => sql.query(`UPDATE v2.v1_import_history
+            SET receipt=jsonb_set(receipt,'{disposition}','"history_only"') WHERE (scope_id,goal_id)=($1,$2)`, goalKey));
+        } finally {
+          await close(maintenance);
+        }
+        assert.equal(await callImport(variant, v1Journal), 'history_only');
+        await checkImport(variant, before, 'history_only');
       });
 
       async function freshCandidate(work: () => Promise<void>) {
@@ -5420,6 +5558,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
         await seed(db);
         await restoreCopy(original, originalJournal, 0);
         await provision(db, async sql => {
+          await seedFixtureIdentity(sql, authenticate('peer'));
+          await seedFixtureIdentity(sql, contexts.worker);
           const company = principals.company;
           await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['reason']::v2.id[]
             WHERE (scope_id,actor_id,principal_id)=($1,$2,$3)`, [scopeKey(company.scope), company.actorId, company.principalId]);
@@ -5453,6 +5593,16 @@ void test('PostgreSQL + pgvector persistence and restore', {
         });
         await commands.execute(caller, { ...commandFields('approval', 2), kind: 'record_decision', callback: approval.expected });
         await originalBroker.run(caller, control, sql => appendUsage(sql, usage, path));
+        await inspect(db, async sql => {
+          const { rows: [row] } = await sql.query(`SELECT to_jsonb(g) AS goal_row, g.body AS goal_body
+            FROM v2.goals g WHERE (scope_id,goal_id)=($1,$2)`, goalKey);
+          const goalRowBytes = canonicalize(1, row?.goal_row);
+          const goalBodyBytes = canonicalize(1, row?.goal_body);
+          assert.equal(sha256(goalRowBytes), v1Journal.expected.targetGoalRowDigest);
+          assert.equal(sha256(goalBodyBytes), v1Journal.expected.targetGoalDigest);
+          await sql.query('INSERT INTO v2.v1_import_manifest_pins VALUES ($1,$2,$3)',
+            [journalManifestPin, goalRowBytes, goalBodyBytes]);
+        });
         const before = await withConnection(db, snapshot);
         for (const entry of before) {
           assert.deepEqual(entry.records.map(row => row.key), expectedKeys(entry.table, entry.scope), `${entry.table} ${entry.scope}`);
@@ -6561,5 +6711,21 @@ void test('PostgreSQL + pgvector persistence and restore', {
         await fixture.retireClaim();
       }
     }
+  });
+
+  await t.test('Source revocation at PG citation replay', async subtest => {
+    const caseAdmin = pool('test');
+    const caseApp = pool('test', 'app');
+    const caseRecovery = pool('test', 'recovery');
+    subtest.after(async () => { await Promise.all([close(caseAdmin), close(caseApp), close(caseRecovery)]); });
+    await sourceRevocationCases(subtest, caseAdmin, caseApp, caseRecovery, journal);
+  });
+
+  await t.test('#35 memory-version preserves decision evidence through material replan and denies stale approval', async subtest => {
+    const { memoryVersionCase } = await import('./memory-version.ts');
+    const database = pool();
+    const application = pool('test', 'app');
+    subtest.after(async () => { await Promise.all([close(application), close(database)]); });
+    await memoryVersionCase(subtest, database, application, journal);
   });
 });

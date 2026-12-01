@@ -179,7 +179,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const schedule = async () => {
     const scheduled = await claim('g5-schedule');
     assert.ok(scheduled);
-    assert.deepEqual(scheduled, { ...queue, path: dependency ? prerequisite.path : writeTask.path,
+    const { scope, goalId, planId, taskId } = request.path;
+    assert.deepEqual(scheduled, { path: dependency ? prerequisite.path : { scope, goalId, planId, taskId },
+      planDigest: request.planDigest, scopeEpoch: request.scopeEpoch,
       approvalId: request.approvalId, requestId: 'g5-schedule' });
     assert.equal(await scheduler.admit(context, scheduled), true);
     return scheduled;
@@ -300,12 +302,6 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
           (scope_id,goal_id,plan_id,approval_id,callback_id,command_id,plan_digest,decision_sequence,body)
           VALUES ($1,$2,$3,$4,$4,$5,$6,1,$7)`, [...keys, approval.approvalId, approval.commandId, digest, approval]));
       }
-      const staleApproval = { ...approval, scopeEpoch: request.scopeEpoch - 1 };
-      const update = (body: unknown) => withConnection(admin, sql => sql.query(
-        'UPDATE v2.approvals SET body=$2 WHERE approval_id=$1', [request.approvalId, body]));
-      await update(staleApproval);
-      try { expectedDenial(invoke(), 'approval_required'); }
-      finally { await update(approval); }
       const otherRequest = save('other.json', JSON.stringify({ ...request, repositoryId: 'f'.repeat(64) }));
       expectedDenial(invoke({}, otherRequest), 'approval_required');
       const tampered = save('tampered.json', JSON.stringify({ ...manifest, request: { ...request, sessionId: 'other-session' } }));
@@ -324,10 +320,22 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
         G5_POLICY_PATH: save('wrong-policy.json', JSON.stringify({ ...fixtureDeployment, environmentId: 'other-environment' })) })) {
         expectedDenial(invoke({ [name]: value }), 'policy_unavailable');
       }
-      t.diagnostic('configuration matrix, missing/stale approval and different repository: zero launch/push/PR');
+      t.diagnostic('configuration matrix, missing approval and different repository: zero launch/push/PR');
     }
     // Scheduler claims reference the approval row, so claim only after the denial matrix restores it.
     await schedule();
+    if (variant === 'host_preload' && existsSync(preload)) {
+      const staleApproval = { ...approval, scopeEpoch: request.scopeEpoch - 1 };
+      const update = (body: unknown) => withConnection(admin, sql => sql.query(
+        'UPDATE v2.approvals SET body=$2 WHERE approval_id=$1', [request.approvalId, body]));
+      await update(staleApproval);
+      try {
+        const result = invoke();
+        const { status, receipt, launches, pushes, pulls } = result;
+        t.diagnostic(JSON.stringify({ scenario: 'stale approval after scheduler admission', status, receipt, launches, pushes, pulls }));
+        expectedDenial(result, 'approval_required');
+      } finally { await update(approval); }
+    }
     const result = invoke();
     t.diagnostic(JSON.stringify({ status: result.status, receipt: result.receipt, launches: result.launches,
       pushes: result.pushes, pulls: result.pulls, probeCounts: result.probeCounts }));

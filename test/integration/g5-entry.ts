@@ -286,6 +286,16 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   }
   assert.equal(delivered, 0);
   assert.equal(fake.calls.length, 0);
+  if (variant === 'publish') {
+    const setIntakeDigest = (digest: string | null) => withConnection(admin, sql => sql.query(
+      'UPDATE v2.goal_heads SET intake_digest=$3 WHERE scope_id=$1 AND goal_id=$2', [...keys.slice(0, 2), digest]));
+    await setIntakeDigest(canonicalDigest('g5-pending-intake'));
+    assert.deepEqual(await submitExecution(request), { status: 'denied', reason: 'approval_required' });
+    assert.equal((await withConnection(admin, sql => sql.query('SELECT 1 FROM v2.leases'))).rowCount, 0);
+    assert.equal(delivered, 0);
+    assert.deepEqual(fake.calls, []);
+    await setIntakeDigest(null);
+  }
   if (variant === 'revoked' || variant === 'revoked_at_claim') {
     if (variant === 'revoked') await revoke();
     assert.deepEqual(await submitExecution(request), { status: 'denied', reason: 'approval_required' });

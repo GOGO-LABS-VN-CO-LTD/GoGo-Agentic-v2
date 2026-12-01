@@ -130,7 +130,8 @@ export function configureExecution(deployment: ExecutionDeployment): void {
       const fail = (): never => { throw new PolicyProofDenied('current_owner_approval_required'); };
       const head = await readGoalHead(sql, { scope: path.scope, goalId: path.goalId }, principals.environmentId);
       if (head.plan_id !== path.planId || head.scope_epoch !== expected.scopeEpoch || !head.admission_open
-          || head.workflow_fenced || head.recovery_readback || head.workflow_phase && head.workflow_phase !== 'executing') fail();
+          || head.intake_digest || head.workflow_terminal_pending || head.workflow_fenced || head.recovery_readback
+          || head.workflow_phase && head.workflow_phase !== 'executing') fail();
       const { plan, owner } = await loadPlan(sql, context, path, head);
       const task = plan.tasks.find(item => item.path.taskId === path.taskId);
       if (!task || ['high', 'critical'].some(risk => plan.risk === risk || task.risk === risk)

@@ -69,6 +69,12 @@ const caseSeal = casePacket.pick({ caseId: true, source: true, defect: true, dom
   .extend({ digest });
 const authorizations = z.strictObject({ grantsDigest: digest, exportReceipt: digest, scrubReviewReceipt: digest });
 const route = z.strictObject({ model: ModelIdentitySchema, promptDigest: digest, implementationDigest: digest });
+const approvedCorpusProfile = {
+  minTotalScenarios: 12,
+  minPairedRepeats: 3,
+  minCalibrationCases: 6,
+  minCalibrationRiskTiers: 3,
+} as const;
 export const freezeManifest = z.strictObject({
   version: z.literal(1), frozenAt: timestamp, fixture: z.boolean(),
   arms: z.strictObject({ v2: route, baseline: route.extend({ method: z.enum(['v1', 'retrieval-off', 'lexical-only']) }) }),
@@ -86,9 +92,11 @@ export const freezeManifest = z.strictObject({
     ctx.addIssue({ code: 'custom', message: 'invalid_corpus_custody_or_split' });
   }
   const calibration = manifest.core.filter(item => item.split === 'calibration');
-  if (!manifest.fixture && (manifest.repeats < 3 || manifest.core.length + manifest.holdout.count < 12
+  if (!manifest.fixture && (manifest.repeats < approvedCorpusProfile.minPairedRepeats
+      || manifest.core.length + manifest.holdout.count < approvedCorpusProfile.minTotalScenarios
       || manifest.core.some(entry => entry.source === 'fixture')
-      || calibration.length < 6 || new Set(calibration.map(item => item.risk)).size < 3
+      || calibration.length < approvedCorpusProfile.minCalibrationCases
+      || new Set(calibration.map(item => item.risk)).size < approvedCorpusProfile.minCalibrationRiskTiers
       || (manifest.arms.baseline.method === 'v1'
         ? !goGoSources.every(item => manifest.core.some(entry => entry.source === item))
         : manifest.core.some(entry => entry.source !== 'authorized-extension'))

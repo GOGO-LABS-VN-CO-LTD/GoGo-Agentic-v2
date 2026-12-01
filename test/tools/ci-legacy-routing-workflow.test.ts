@@ -1,0 +1,414 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { parse } from 'yaml';
+import { decide } from '../../tools/trusted-admission/ledger.ts';
+import type { Approval, Receipt } from '../../tools/trusted-admission/ledger.ts';
+
+type Job = { name?: string; if?: string; needs?: string | string[]; outputs?: Record<string, string>; steps?: {
+  id?: string; if?: string; run?: string; with?: Record<string, unknown>;
+}[] };
+type Workflow = { on: { pull_request: { types: string[] } | null; push: { branches: string[] }; workflow_dispatch: null };
+  concurrency: { group: string; 'cancel-in-progress': string }; jobs: Record<string, Job> };
+type Outcome = { result: string; outputs: Record<string, string> };
+
+const root = new URL('../../', import.meta.url);
+const workflow = parse(readFileSync(new URL('.github/workflows/ci.yml', root), 'utf8')) as Workflow;
+const policy = JSON.parse(readFileSync(new URL('tools/trusted-admission/approval-policy.json', root), 'utf8')) as
+  Parameters<typeof decide>[2];
+
+const pull = (draft: boolean, action: string, branch = 'develop') => ({
+  event_name: 'pull_request', base_ref: branch, ref: 'refs/pull/137/merge',
+  event: { action, pull_request: { draft, number: 137 } },
+});
+const push = (branch: string) => ({
+  event_name: 'push', base_ref: '', ref: `refs/heads/${branch}`, event: {},
+});
+const dispatch = { event_name: 'workflow_dispatch', base_ref: '', ref: 'refs/heads/pr-head', event: {} };
+
+function condition(expression: string, context: object): unknown {
+  const source = expression.replace(/^\$\{\{|\}\}$/g, '').trim().replace(/\bneeds\.([\w-]+-[\w-]+)/g, 'needs["$1"]');
+  return runInNewContext(source, {
+    always: () => true, cancelled: () => false,
+    format: (template: string, number: number) => template.replace('{0}', String(number)),
+    ...context,
+  }, { timeout: 100 });
+}
+
+function runJobs(github: object, lookup: Outcome = {
+  result: 'success', outputs: { skip: 'false' },
+}, scope: Outcome = { result: 'success', outputs: { v2: 'true', integration: 'true', integration_matrix: '{"include":[{}]}' } }) {
+  const outcomes: Record<string, Outcome> = {};
+  const run = (name: string): Outcome => {
+    const prior = outcomes[name];
+    if (prior) return prior;
+    const job = workflow.jobs[name] ?? assert.fail(`Missing job ${name}`);
+    const needs = Object.fromEntries([job.needs ?? []].flat().map(parent => [parent, run(parent)]));
+    const ignoresSuccess = /\b(?:always|cancelled)\(\)/.test(job.if ?? '');
+    const starts = (ignoresSuccess || Object.values(needs).every(parent => parent.result === 'success')) &&
+      (job.if === undefined || Boolean(condition(job.if, { github, needs })));
+    return outcomes[name] = !starts ? { result: 'skipped', outputs: {} }
+      : name === 'admitted-tree' ? lookup : name === 'scope' ? scope : { result: 'success', outputs: {} };
+  };
+  for (const name of Object.keys(workflow.jobs)) run(name);
+  return outcomes;
+}
+
+const suite = ['v2', 'integration-suite-linux', 'integration'];
+function assertSuite(outcomes: ReturnType<typeof runJobs>, expected: string, lane: string) {
+  for (const job of suite) assert.equal(outcomes[job]?.result, expected, `${lane}: ${job}`);
+}
+
+void test('Ready develop PRs do not allocate legacy suite runners', () => {
+  for (const action of ['opened', 'reopened', 'synchronize', 'ready_for_review']) {
+    assertSuite(runJobs(pull(false, action)), 'skipped', action);
+  }
+});
+
+void test('Ready develop PRs publish inactive names for skipped legacy checks', () => {
+  for (const action of ['opened', 'reopened', 'synchronize', 'ready_for_review']) {
+    const github = pull(false, action);
+    for (const name of ['v2', 'integration']) {
+      assert.equal(condition(workflow.jobs[name]?.name ?? '', { github }), `legacy-${name}-inactive`, action);
+    }
+  }
+});
+
+void test('draft conversion re-arms full-scope PR CI and master keeps the original actions', t => {
+  assert.deepEqual(workflow.on.pull_request?.types,
+    ['opened', 'reopened', 'synchronize', 'ready_for_review', 'converted_to_draft']);
+  assert.deepEqual(workflow.on.push.branches, ['master', 'develop']);
+  assert.equal(workflow.on.workflow_dispatch, null);
+  const directory = mkdtempSync(join(tmpdir(), 'ci-draft-scope-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const f = fixture(directory);
+  const scopeSteps = workflow.jobs.scope?.steps;
+  const classify = scopeSteps?.find(step => step.id === 'classify');
+  const matrix = scopeSteps?.find(step => step.id === 'matrix');
+  assert.ok(classify?.run && matrix?.run);
+  const output = join(directory, 'scope-output');
+  const env = { ...process.env, GITHUB_OUTPUT: output, PR_BASE: f.before, PR_HEAD: f.candidate };
+  execFileSync('bash', ['-ec', classify.run], { cwd: directory, env });
+  assert.equal(readFileSync(output, 'utf8'), 'v2=true\nintegration=true\n');
+  execFileSync('bash', ['-ec', matrix.run], { cwd: directory, env });
+  const scopeOutputs = readOutputs(output);
+  const roster = JSON.parse(scopeOutputs.integration_matrix ?? '') as { include: { name: string }[] };
+  assert.ok(roster.include.some(shard => shard.name === 'integration-postgres'));
+  assert.ok(roster.include.some(shard => shard.name.startsWith('integration-temporal-')));
+  const outcomes = runJobs(pull(true, 'converted_to_draft'), undefined, { result: 'success', outputs: scopeOutputs });
+  assertSuite(outcomes, 'success', 'converted_to_draft');
+  assert.equal(outcomes.receipts?.result, 'success');
+  for (const name of ['v2', 'integration']) {
+    assert.equal(condition(workflow.jobs[name]?.name ?? '', { github: pull(true, 'converted_to_draft') }), name);
+  }
+  for (const action of ['opened', 'reopened', 'synchronize']) {
+    assertSuite(runJobs(pull(false, action, 'master')), 'success', `master ${action}`);
+    assert.equal(runJobs(pull(true, action, 'master')).receipts?.result, 'success');
+  }
+  for (const action of ['ready_for_review', 'converted_to_draft']) {
+    const github = pull(true, action, 'master');
+    assertSuite(runJobs(github), 'skipped', `master ${action}`);
+    for (const name of ['v2', 'integration']) {
+      assert.equal(condition(workflow.jobs[name]?.name ?? '', { github }), `legacy-${name}-inactive`);
+    }
+  }
+  for (const name of ['v2', 'integration']) {
+    assert.equal(condition(workflow.jobs[name]?.name ?? '', { github: pull(false, 'synchronize', 'master') }), name);
+  }
+  assertSuite(runJobs(push('master')), 'success', 'push master');
+  assert.equal(runJobs(push('master')).receipts?.result, 'success');
+  assert.equal(runJobs(push('master'))['admitted-tree']?.result, 'skipped');
+});
+
+void test('draft and Ready develop events share the PR cancellation group', () => {
+  const context = (event: object) => ({ github: { ...event, run_id: 456 } });
+  const group = (event: object) => workflow.concurrency.group.replace(/\$\{\{([\s\S]*?)\}\}/g,
+    (_, expression: string) => String(condition(expression, context(event))));
+  const cancels = (event: object) => condition(workflow.concurrency['cancel-in-progress'], context(event));
+  for (const event of [pull(true, 'synchronize'), pull(true, 'converted_to_draft'), pull(false, 'ready_for_review'),
+    pull(false, 'synchronize', 'master')]) {
+    assert.equal(group(event), 'ci-pr-137');
+    assert.equal(cancels(event), true);
+  }
+  for (const event of [dispatch, push('develop'), pull(true, 'converted_to_draft', 'master'),
+    pull(false, 'ready_for_review', 'master')]) {
+    assert.equal(group(event), 'ci-456');
+    assert.equal(cancels(event), false);
+  }
+});
+
+void test('dispatch and unproven develop pushes run all legacy suites without reuse', () => {
+  for (const [event, lookup] of [[dispatch, undefined], [push('develop'), undefined],
+    [push('develop'), { result: 'failure', outputs: { skip: 'true' } }]] as const) {
+    const outcomes = runJobs(event, lookup);
+    assertSuite(outcomes, 'success', event.event_name);
+    assert.equal(outcomes.receipts?.result, 'skipped', event.event_name);
+  }
+  for (const name of suite.slice(0, 2)) {
+    assert.equal(workflow.jobs[name]?.steps?.[0]?.with?.ref, '${{ github.event.pull_request.head.sha || github.sha }}');
+  }
+});
+
+void test('legacy scope failure or missing matrix still feeds a failing aggregate', () => {
+  for (const scope of [{ result: 'failure', outputs: {} },
+    { result: 'success', outputs: { v2: 'true', integration: 'true', integration_matrix: '' } }]) {
+    const outcomes = runJobs(push('develop'), undefined, scope);
+    assert.equal(outcomes.v2?.result, 'success');
+    assert.equal(outcomes['integration-suite-linux']?.result, 'skipped');
+    assert.equal(outcomes.integration?.result, 'success', 'integration verifier is scheduled');
+    const verify = workflow.jobs.integration?.steps?.[0]?.run ?? assert.fail('Missing integration verifier');
+    assert.equal(spawnSync('bash', ['-ec', verify], {
+      env: { ...process.env, SHARDS_RESULT: 'skipped', SKIPPED_BY_SCOPE: 'false' },
+    }).status, 1);
+  }
+});
+
+const repository = 'GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2';
+const repositoryId = 820137;
+const repoApi = `https://api.github.com/repos/${repository}`;
+const name = 'trusted-admission/develop';
+const checkId = 501;
+
+function readOutputs(file: string): Record<string, string> {
+  const outputs: Record<string, string> = {};
+  for (const line of readFileSync(file, 'utf8').trim().split('\n').filter(Boolean)) {
+    const separator = line.indexOf('=');
+    assert.ok(separator > 0, line);
+    outputs[line.slice(0, separator)] = line.slice(separator + 1);
+  }
+  return outputs;
+}
+
+function fixture(directory: string) {
+  const git = (...args: string[]) => execFileSync('git', ['-C', directory, '-c', 'core.hooksPath=/dev/null', ...args],
+    { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  const commit = (message: string) => git('-c', 'user.name=CI Fixture', '-c', 'user.email=ci@example.invalid',
+    '-c', 'commit.gpgsign=false', 'commit', '-qm', message);
+  const head = () => git('rev-parse', 'HEAD');
+  const tree = (sha: string) => git('rev-parse', `${sha}^{tree}`);
+  mkdirSync(join(directory, 'src'));
+  mkdirSync(join(directory, 'tools'));
+  for (const tool of ['ci-scope.ts', 'ci-shards.ts']) copyFileSync(new URL(`tools/${tool}`, root), join(directory, 'tools', tool));
+  const source = join(directory, 'src', 'source.ts');
+  writeFileSync(source, 'export const value = 1;\n');
+  git('add', '.');
+  commit('Base');
+  const before = head();
+  writeFileSync(source, 'export const value = 2;\n');
+  git('add', '.');
+  commit('PR head');
+  const candidate = head();
+  git('reset', '--soft', before);
+  commit('Squash merge PR #137');
+  const pushed = head();
+  git('reset', '--soft', before);
+  writeFileSync(source, 'export const value = 3;\n');
+  git('add', '.');
+  commit('Merge PR #137 with target-side changes');
+  const changed = head();
+  assert.notEqual(candidate, pushed);
+  assert.equal(tree(candidate), tree(pushed));
+  assert.notEqual(tree(candidate), tree(changed));
+
+  const now = new Date();
+  const subject = { repositoryId, target: 'develop' as const, candidateSha: candidate };
+  const digest = 'a'.repeat(64);
+  const receipt: Receipt = {
+    binding: { ...subject, pullRequest: 137, baseSha: before, mergeBaseSha: before, policySha: before,
+      policyVersion: 1, policyDigest: digest, targetDigest: digest, proposedDigest: digest, policyChanged: false,
+      scope: 'full', rosterDigest: digest },
+    controllerArtifact: { runId: 140, attempt: 1 },
+    executorArtifact: { runId: 141, attempt: 1 },
+    verifiedJobs: [{ jobId: 820 }, { jobId: 821 }],
+  };
+  const decision = { ...decide(receipt, [], policy, subject, now), generation: 2 };
+  const check = { id: checkId, name, head_sha: candidate, external_id: 'canonical',
+    status: 'completed', conclusion: 'success', url: `${repoApi}/check-runs/${checkId}`, app: { id: 5861007 },
+    output: { title: 'Admitted', summary: JSON.stringify(decision) } };
+  const pr = { number: 137, merged_at: now.toISOString(), merge_commit_sha: pushed,
+    base: { ref: 'develop', repo: { id: repositoryId } }, head: { sha: candidate } };
+  type ApiEntry = { body?: unknown; status?: number; headers?: Record<string, string>; timeout?: boolean };
+  const routes: Record<string, ApiEntry> = Object.fromEntries([candidate, pushed, changed].map(sha =>
+    [`/commits/${sha}`, { body: { sha, commit: { tree: { sha: tree(sha) } } } }]));
+  routes[`/commits/${pushed}/pulls`] = { body: [pr] };
+  routes[`/commits/${changed}/pulls`] = { body: [{ ...pr, merge_commit_sha: changed }] };
+  const checks = (runs: unknown[], total_count = runs.length): ApiEntry => ({ body: { total_count, check_runs: runs } });
+  const checkRoute = `/commits/${candidate}/check-runs`;
+  const checkByIdRoute = `/check-runs/${checkId}`;
+  routes[checkRoute] = checks([check]);
+  routes[checkByIdRoute] = { body: check };
+
+  const changedPolicy = { ...receipt, binding: { ...receipt.binding, policyChanged: true, proposedDigest: 'b'.repeat(64) } };
+  const approval: Approval = {
+    ...subject, schemaVersion: 1, type: 'approval', approvalId: 'a'.repeat(32), kind: 'ci-policy', scope: 'full',
+    policySha: before, policyVersion: 1, policyDigest: digest, proposedDigest: changedPolicy.binding.proposedDigest,
+    approvalPolicyVersion: policy.version, approverEpoch: policy.approverEpoch, approverId: policy.ownerIds![0]!,
+    reviewRef: `https://github.com/${repository}/pull/137`, reviewedSha: candidate, supersedes: null,
+    issuedAt: new Date(now.getTime() - 60_000).toISOString(), expiresAt: new Date(now.getTime() + 21_600_000).toISOString(),
+  };
+  const approved = { ...decide(changedPolicy, [approval], policy, subject, now), generation: 3 };
+  assert.equal(approved.admit, true);
+  const ledgerName = 'trusted-admission-ledger/develop';
+  const ledgerCheck = (id: number, external_id: string, body: unknown) => ({
+    ...check, name: ledgerName, id, external_id, url: `${repoApi}/check-runs/${id}`,
+    output: { title: 'Ledger', summary: JSON.stringify(body) },
+  });
+  const ledgerRoute = `${checkRoute}:${ledgerName}`;
+  const withDecision = (value: typeof decision) => ({ ...check, output: { ...check.output, summary: JSON.stringify(value) } });
+  const admitted = (scope: 'none' | 'v2' | 'full', baseSha = before) => {
+    const scoped = { ...receipt, binding: { ...receipt.binding, scope, baseSha },
+      verifiedJobs: receipt.verifiedJobs.slice(0, scope === 'none' ? 0 : scope === 'v2' ? 1 : undefined) };
+    const scopedDecision = { ...decide(scoped, [], policy, subject, now), generation: 2 };
+    assert.equal(scopedDecision.admit, true);
+    const canonical = withDecision(scopedDecision);
+    return { [checkRoute]: checks([canonical]), [checkByIdRoute]: { body: canonical } };
+  };
+  const approvedCheck = withDecision(approved);
+  const liveLedger = ledgerCheck(502, `approve:${approval.approvalId}`, approval);
+  const revocation = ledgerCheck(503, `revoke:${approval.approvalId}`, {
+    ...subject, schemaVersion: 1, type: 'revoke', approvalId: approval.approvalId,
+    revokerId: approval.approverId, revokedAt: now.toISOString(),
+  });
+  const prior = new Date(now.getTime() - 4 * 3_600_000);
+  const oldApproval = { ...approval, issuedAt: prior.toISOString(), expiresAt: new Date(now.getTime() + 3_600_000).toISOString() };
+  const pastDecision = { ...decide(changedPolicy, [oldApproval], policy, subject, prior), generation: 3 };
+  assert.equal(pastDecision.admit, true);
+  const pastDeadline = withDecision(pastDecision);
+  const oldLedger = ledgerCheck(502, `approve:${oldApproval.approvalId}`, oldApproval);
+
+  const preload = join(directory, 'github-fixture.mjs');
+  writeFileSync(preload, `
+    import { readFileSync } from 'node:fs';
+    const routes = JSON.parse(readFileSync(process.env.S4B_API_FIXTURE, 'utf8'));
+    globalThis.fetch = async (input, init) => {
+      const url = new URL(input);
+      if (!url.href.startsWith('${repoApi}/') || (init?.method ?? 'GET') !== 'GET') throw new Error('Unexpected API request');
+      const path = url.pathname.slice('${new URL(repoApi).pathname}'.length);
+      const checkName = url.searchParams.get('check_name');
+      if (path.endsWith('/check-runs') && url.searchParams.get('filter') !== 'all') throw new Error('Expected filter=all');
+      const route = routes[path + (checkName && checkName !== '${name}' ? ':' + checkName : '')];
+      if (!route) throw new Error('Unexpected API route ' + url.pathname);
+      if (route.timeout) throw new DOMException('Fixture timeout', 'TimeoutError');
+      return Response.json(route.body ?? null, { status: route.status ?? 200, headers: route.headers ?? {} });
+    };
+  `);
+  const payload = join(directory, 'api.json');
+  const output = join(directory, 'output');
+  const run = (overrides: Record<string, ApiEntry> = {}, sha = pushed): Outcome & { log: string } => {
+    const lookup = workflow.jobs['admitted-tree'];
+    if (!lookup) return { result: 'skipped', outputs: {}, log: '' };
+    const step = lookup.steps?.find(step => step.id === 'lookup');
+    assert.equal(lookup.outputs?.skip, '${{ steps.lookup.outputs.skip }}');
+    assert.ok(step?.run);
+    writeFileSync(payload, JSON.stringify({ ...routes, ...overrides }));
+    writeFileSync(output, '');
+    const result = spawnSync('bash', ['-ec', step.run], {
+      cwd: root,
+      env: { ...process.env, NODE_OPTIONS: `--import=${preload}`, S4B_API_FIXTURE: payload,
+        GITHUB_API_URL: 'https://api.github.com', GITHUB_REPOSITORY: repository, GITHUB_REPOSITORY_ID: String(repositoryId),
+        GITHUB_SHA: sha, GITHUB_OUTPUT: output, PREVIOUS_SHA: before, GH_TOKEN: 'offline-fixture' },
+      encoding: 'utf8', timeout: 10_000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    const outputs = readOutputs(output);
+    return { result: 'success', outputs, log: result.stdout + result.stderr };
+  };
+  return { run, before, pushed, candidate, changed, tree, pr, check, decision, checkRoute, checkByIdRoute, checks,
+    approvedCheck, ledgerRoute, liveLedger, revocation, pastDeadline, oldLedger, admitted };
+}
+
+void test('push develop with an admitted identical tree does not allocate the legacy matrix', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'ci-admitted-tree-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const f = fixture(directory);
+  const lookup = f.run();
+  assert.equal(runJobs(push('develop'), lookup)['integration-suite-linux']?.result, 'skipped',
+    'same-tree admitted push: integration-suite-linux');
+  assertSuite(runJobs(push('develop'), lookup), 'skipped', 'same-tree admitted push');
+  for (const value of ['137', String(checkId), f.pushed, f.candidate, f.tree(f.pushed)]) {
+    assert.ok(lookup.log.includes(value), value);
+  }
+  assertSuite(runJobs(push('develop'), f.run({
+    [f.checkRoute]: f.checks([f.approvedCheck]), [f.checkByIdRoute]: { body: f.approvedCheck },
+    [f.ledgerRoute]: f.checks([f.liveLedger]),
+  })), 'skipped', 'policy approval still valid');
+});
+
+void test('push develop runs legacy suites for an admitted tree with scope none or v2', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'ci-partial-admission-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const f = fixture(directory);
+  for (const scope of ['none', 'v2'] as const) {
+    const lookup = f.run(f.admitted(scope));
+    assert.equal(lookup.outputs.skip, 'false', scope);
+    assertSuite(runJobs(push('develop'), lookup), 'success', scope);
+  }
+});
+
+void test('push develop runs legacy suites when a stacked PR was admitted against another base', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'ci-stacked-admission-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const f = fixture(directory);
+  const lookup = f.run(f.admitted('full', f.changed));
+  assert.equal(lookup.outputs.skip, 'false');
+  assertSuite(runJobs(push('develop'), lookup), 'success', 'admission base differs from the replaced tip');
+});
+
+void test('push develop runs legacy suites when the canonical check ID now reports failure', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'ci-lowered-canonical-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const f = fixture(directory);
+  const lookup = f.run({ [f.checkByIdRoute]: { body: { ...f.check, conclusion: 'failure' } } });
+  assert.equal(lookup.outputs.skip, 'false');
+  assertSuite(runJobs(push('develop'), lookup), 'success', 'canonical check lowered after LIST');
+});
+
+void test('push develop runs legacy suites when the canonical decision changes after LIST', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'ci-changed-canonical-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const f = fixture(directory);
+  const summary = JSON.stringify({ ...f.decision, generation: f.decision.generation + 1 });
+  const lookup = f.run({ [f.checkByIdRoute]: { body: { ...f.check, output: { ...f.check.output, summary } } } });
+  assert.equal(lookup.outputs.skip, 'false');
+  assertSuite(runJobs(push('develop'), lookup), 'success', 'canonical decision changed after LIST');
+});
+
+void test('push develop runs legacy suites whenever tree or admission proof is incomplete', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'ci-unproven-tree-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const f = fixture(directory);
+  const pulls = `/commits/${f.pushed}/pulls`;
+  for (const [label, lookup] of [
+    ['direct push', f.run({ [pulls]: { body: [] } })],
+    ['different tree', f.run({}, f.changed)],
+    ['ambiguous PRs', f.run({ [pulls]: { body: [f.pr, { ...f.pr, number: 138 }] } })],
+    ['more PR pages', f.run({ [pulls]: { body: [f.pr], headers: { link: '<https://api.github.com/next>; rel="next"' } } })],
+    ['wrong App', f.run({ [f.checkRoute]: f.checks([{ ...f.check, app: { id: 123 } }]) })],
+    ['newer canonical failure', f.run({ [f.checkRoute]: f.checks([f.check, { ...f.check,
+      id: 509, url: `${repoApi}/check-runs/509`, conclusion: 'failure' }]) })],
+    ['queued canonical', f.run({ [f.checkRoute]: f.checks([{ ...f.check, status: 'queued', conclusion: null }]) })],
+    ['wrong PR in summary', f.run({ [f.checkRoute]: f.checks([{ ...f.check, output: { ...f.check.output,
+      summary: JSON.stringify({ ...f.decision, pullRequest: 138 }) } }]) })],
+    ['invalid summary', f.run({ [f.checkRoute]: f.checks([{ ...f.check, output: { ...f.check.output, summary: '{}' } }]) })],
+    ['incomplete checks', f.run({ [f.checkRoute]: f.checks([f.check], 2) })],
+    ['revoked approval before canonical update', f.run({
+      [f.checkRoute]: f.checks([f.approvedCheck]), [f.checkByIdRoute]: { body: f.approvedCheck },
+      [f.ledgerRoute]: f.checks([f.liveLedger, f.revocation]),
+    })],
+    ['approval deadline passed before canonical update', f.run({
+      [f.checkRoute]: f.checks([f.pastDeadline]), [f.checkByIdRoute]: { body: f.pastDeadline },
+      [f.ledgerRoute]: f.checks([f.oldLedger]),
+    })],
+    ['checks forbidden', f.run({ [f.checkRoute]: { status: 403 } })],
+    ['API timeout', f.run({ [pulls]: { timeout: true } })],
+  ] as const) {
+    assert.equal(lookup.outputs.skip, 'false', label);
+    assertSuite(runJobs(push('develop'), lookup), 'success', label);
+  }
+});

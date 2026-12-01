@@ -8,15 +8,17 @@ import { ZodError } from 'zod';
 import { makeSnapshot } from '../../src/launcher/snapshot.ts';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
+import { decide, PolicyRequestSchema } from '../../src/contracts/policy.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
 import { v1PromptVectors } from '../contracts/v1-question-vectors.ts';
 import { authorizeClarification, contextUnknowns, resolveQuestion, SafeQuestion, verifyClaims } from '../../src/context/assessment.ts';
 import { provisionGoalArtifact, registerGoalArtifact } from '../../src/context/artifacts.ts';
-import { EvidenceFailure, provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
+import { ContextCollector as PolicyContextCollector, EvidenceFailure, provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
 import type { Collected, DenialReceipt, EvidenceBinding, EvidenceReader, Origin, SourceObservation } from '../../src/context/collection.ts';
 import { precedingForPrompt } from '../../src/reasoning/prompt.ts';
 import { Checkpoint, checkpointRef } from '../../src/reasoning/store.ts';
 import { snapshotFiles } from '../../src/launcher/snapshot.ts';
+import { PolicyDenied } from '../../src/persistence/policy.ts';
 import type { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import { EMPTY_SCRATCH, evaluate, Outcome } from '../../src/reasoning/graph.ts';
 import { epoch, gogo, personal, productB, worker } from '../contracts/fixtures.ts';
@@ -84,11 +86,38 @@ function fixture(origin: Origin = file, bytes = Buffer.from('Revision proof. REF
     return new ContextCollector(broker, { read: 'reason-read', export: 'reason-export' }, registeredEvidence(entries),
       receipt => receipts.push(receipt), () => now);
   }
-  return { binding, evidence, observation, reader, receipts, state, collector };
+  return { binding, evidence, observation, reader, receipts, state, collector, broker };
 }
 
 const itemsOnly = (items: readonly Collected[]) => items;
 const failSink = () => assert.fail('unverified evidence reached the sink');
+
+void test('Citation recovery verifies the artifact only after connector authorization', async () => {
+  const f = fixture({ ...file, connectorId: 'recovery-connector' });
+  let connectorAllowed = true;
+  let verifications = 0;
+  const api = new PolicyContextCollector(f.broker, { read: 'verify', export: 'verify' }, () => Promise.resolve({
+    binding: f.binding, reader: f.reader, verifyBeforeCollection: () => { verifications++; return Promise.resolve(true); },
+  }), receipt => f.receipts.push(receipt), {
+    grant: () => Promise.resolve(undefined),
+    gate: {
+      authorize: () => assert.fail('expected a transaction-bound policy check'),
+      authorizeIn: (_sql, caller, input, binding) => {
+        const request = PolicyRequestSchema.parse(input);
+        if (request.operation === 'connector.read' && !connectorAllowed) throw new PolicyDenied('revoked-connector');
+        return Promise.resolve({ ...decide(caller, request, undefined, binding), outcome: 'allow', code: 'allow',
+          epoch: { version: 1, scopeEpoch: epoch, denyWatermark: 0, denyHead: '0'.repeat(64),
+            rolePolicyDigest: '0'.repeat(64), environmentId: 'context-fixture' } });
+      },
+    },
+  }, () => Promise.resolve(true), () => now, () => Promise.resolve([]));
+  assert.equal((await api.use(context, path, [f.evidence], 'citation', signal, itemsOnly)).length, 1);
+  connectorAllowed = false;
+  await assert.rejects(api.use(context, path, [f.evidence], 'citation', signal, failSink), { code: 'evidence_denied' });
+  await assert.rejects(api.use(context, path, [f.evidence], 'export', signal, failSink), { code: 'evidence_denied' });
+  assert.equal(verifications, 1);
+  assert.equal(f.state.reads, 1);
+});
 
 void test('V1 #12 authorized file survives repo transfer only under a registered installation and immutable repo ID', async () => {
   const { binding, evidence, state, collector } = fixture();

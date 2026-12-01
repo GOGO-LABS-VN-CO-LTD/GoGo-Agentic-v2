@@ -12,7 +12,7 @@ process.once('message', ({ admin, app, variant }: G5EntryInput) => {
     const database = postgresPool(admin, 1);
     const runtime = postgresPool(app, 2);
     try {
-      await g5EntryCase(t, database, runtime, variant);
+      await g5EntryCase(t, database, runtime, variant, app);
     } finally {
       await Promise.all([database.end(), runtime.end()]);
     }

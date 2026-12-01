@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process';
+
 import { readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { canonicalDigest } from '../../contracts/digests.ts';
@@ -48,4 +50,75 @@ export function hostProcessProbe(containerId: string, expectedView: string | und
     }
     return count;
   } catch { return null; }
+}
+
+// Executed as root in Colima's g5 guest. The view fingerprint must match the one
+// observed with the container init present. Root avoids silent hidepid omissions.
+const guestScan = `set -eu
+mode=$1 boot=$2 daemon=$3 id=$4 argument=$5
+test "$(id -u)" = 0
+test "$(cat /proc/sys/kernel/random/boot_id)" = "$boot"
+test "$(docker --host unix:///var/run/docker.sock info --format '{{.ID}}')" = "$daemon"
+mount=$(awk '$5 == "/proc" { print } $5 ~ /^\\/proc\\/[0-9]/ { bad=1 } END { if (bad) exit 1 }' /proc/self/mountinfo)
+test "$(printf '%s\\n' "$mount" | wc -l)" -eq 1
+printf '%s\\n' "$mount" | awk '$4 != "/" || $0 !~ / - proc / || $0 ~ /[, ]hidepid=/ { exit 1 }'
+pidns=$(readlink /proc/self/ns/pid)
+mountns=$(readlink /proc/self/ns/mnt)
+cgroupns=$(readlink /proc/self/ns/cgroup)
+test "$pidns" = "$(readlink /proc/1/ns/pid)"
+test "$mountns" = "$(readlink /proc/1/ns/mnt)"
+test "$cgroupns" = "$(readlink /proc/1/ns/cgroup)"
+view=$(printf '%s\\n' "$boot" "$daemon" "$mount" "$pidns" "$mountns" "$cgroupns" | sha256sum)
+view=$(echo "$view" | cut -d " " -f 1)
+case "$mode" in
+  ready) printf '%s\\n' "$view" ;;
+  attest)
+    grep -Fq "$id" "/proc/$argument/cgroup"
+    printf '%s\\n' "$view" ;;
+  count)
+    test "$view" = "$argument"
+    count=0
+    for proc in /proc/[0-9]*; do
+      if contents=$(cat "$proc/cgroup"); then
+        test -n "$contents"
+        case "$contents" in *"$id"*) count=$((count + 1));; esac
+      elif test -d "$proc"; then
+        exit 1
+      fi
+    done
+    printf '%s\\n' "$count" ;;
+  *) exit 1 ;;
+esac
+`;
+
+export type GuestProcessProbe = {
+  ready(): boolean;
+  attest(containerId: string, initPid: number): string | null;
+  count(containerId: string, expectedView: string): number | null;
+};
+
+export function g5GuestProbe(binary: string, daemonId: string, bootId: string, home: string): GuestProcessProbe {
+  const probe = (mode: string, id = '-', argument = '-') => {
+    try {
+      return execFileSync(binary, ['ssh', '--profile', 'g5', '--', 'sudo', '-n', '/bin/sh', '-s', '--',
+        mode, bootId, daemonId, id, argument], { input: guestScan, encoding: 'utf8',
+        env: { HOME: home, PATH: '/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin' },
+        timeout: 8_000, maxBuffer: 32 * 1024, stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+    } catch { return ''; }
+  };
+  const validView = (value: string) => /^[a-f0-9]{64}$/u.test(value);
+  return {
+    ready: () => validView(probe('ready')),
+    attest(id, pid) {
+      if (!containerIdSchema.safeParse(id).success || !Number.isSafeInteger(pid) || pid <= 0) return null;
+      const view = probe('attest', id, String(pid));
+      return validView(view) ? view : null;
+    },
+    count(id, view) {
+      if (!containerIdSchema.safeParse(id).success || !validView(view)) return null;
+      const output = probe('count', id, view);
+      const count = Number(output);
+      return /^\d+$/u.test(output) && Number.isSafeInteger(count) ? count : null;
+    },
+  };
 }

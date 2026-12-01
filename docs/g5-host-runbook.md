@@ -1,0 +1,206 @@
+# G5 host preload · #232
+
+Một request `start/codex/builder` đã duyệt, một linked worktree, một file `g5-proof.txt`.
+Owner giữ custody của approval, worker attestation, Codex login và GitHub App.
+Chạy trên Mac mini bằng `gogo-exec` (UID 502), ở checkout candidate, Node 22 theo
+`package.json`. Dừng ở bước có **BLOCKED** cho tới khi hạ tầng hoặc quyền tương ứng sẵn sàng.
+
+## 1. Owner cấp hai grant
+
+Qua deployment có Owner context đã xác thực, gọi
+[`PolicyAdmin.issueRootGrant(context, input, correlationId)`](../src/persistence/policy.ts)
+một lần cho từng grant. `input` theo `GrantSchema`, `kind: "direct"`, gồm ID,
+revision, revoke epoch, policy version, grantor Owner, grantee builder, grantee
+scope, thời gian cấp/hết hạn và `delegationAllowed: false`. Hai capability đều
+dùng `purpose: "execution"`, scope của plan và `exportAllowed: false`.
+
+| Grant | Capability | Output cần ghi |
+| --- | --- | --- |
+| Builder | `action: "use"`, `resource.kind: "agent"`, `resource.resourceId: agentId` | `{grantId,revision,revokeEpoch}` vào manifest |
+| Sandbox repo | `action: "dispatch"`, `resource.kind: "repository"`, `resource.resourceId: workspace.repositoryId` | Capability và grant ref vào `task.allowedActions` |
+
+Ở action của task, đặt `tool: null` và
+`argumentsDigest: sandboxPublishArguments(write, 1476144936)` từ
+[`src/contracts/execution.ts`](../src/contracts/execution.ts). `write` gồm
+`key`, `baseSha`, `baseRef` và `file: "g5-proof.txt"`. ID GitHub số
+`1476144936` dùng cho publisher. `workspace.repositoryId` là digest nội bộ
+của linked repository. Giữ cả hai ID trong evidence.
+
+**BLOCKED** nếu host chưa expose API trên với Owner context, hoặc thiếu
+membership/quyền cấp root grant. Repo có API TypeScript, chưa có lệnh host độc
+lập để cấp grant. Lấy grant ref và policy receipt từ deployment đã cấu hình.
+
+## 2. Owner duyệt đúng plan
+
+Trong host đã nối [`gogoGoal`](../src/planning/review-ingress.ts), gọi
+`gogoGoal(reviews, ownerContext, ['review', goalId])` để lấy review ID và digest
+được hiển thị. Sau khi kiểm task risk thấp, scope, repo, installation
+`187497840`, base SHA/ref, đúng một path và đúng hai grant, gọi
+`gogoGoal(reviews, ownerContext, ['approve', goalId, reviewId, planDigest])`.
+Giữ approval ID, plan digest, scope epoch và grant policy version của
+authorization Owner. Approval chờ workflow chuyển executing và mở admission.
+
+**BLOCKED** nếu deployment thiếu host review ingress đã xác thực hoặc workflow
+chưa mở admission. Approval đến từ Owner review, lưu trong PostgreSQL.
+
+## 3. Operator xuất manifest và chuẩn bị host
+
+Trusted deployment xuất JSON manifest riêng từ trạng thái đã duyệt. Nó gồm
+`request` theo `ExecutionRequestSchema`, `workspace` theo
+`WorkspaceManifestEntrySchema`, `subject` của builder, `agentId`, `agentGrant`,
+`queueId`, `approvalGrantPolicyVersion`, `prompt` và `timeoutMs`. Gắn worktree,
+session, lease ID/epoch và credential ref với binding đã provision. Dùng
+[`workspaceEntry` và `createLinkedWorktree`](../src/execution/internal/worktrees.ts)
+trong host workspace provisioner để tạo và bind worktree thật. Dùng home
+operator làm `workspace.tenantRoot` chung cho artifacts riêng và worktree
+dưới `~/work`. Bind mount RW chỉ là linked worktree của run. Prompt chỉ yêu
+cầu ghi run ID đã duyệt vào `g5-proof.txt`.
+
+Trusted worker issuer xuất `worker.json` gồm `claims` và `signature`.
+Claims có `channel: "worker"`, `externalId`, `sessionId`, `subject`,
+`requestDigest: canonicalDigest(manifest.request)` và `expiresAt` UTC.
+Issuer ký chuỗi ASCII của `canonicalDigest(claims)` bằng Ed25519 và encode
+signature base64url. Host pin public key PEM của issuer. PrincipalBroker
+resolve external ID trong DB và kiểm subject, role, session, scope và policy.
+**BLOCKED** nếu thiếu issuer đã xác thực worker/session hoặc deployment thiếu
+workspace provisioner và live execution binding.
+
+Chuẩn bị `policy.json` gồm `environmentId` và `rolePolicy` khớp release đã
+provision. `pg.json` gồm `{"url":"postgresql://…"}` của app login chỉ thuộc
+`v2_app`. Denial custody cung cấp journal root, witness và signing key của
+recovery gate đang mở. Dùng file UID 502, mode 0600, dưới home riêng. Tất cả
+state, PEM, worker proof và journal nằm ngoài `~/work`. Ghim image theo Docker
+image ID `sha256:…`. Codex egress sidecar đã khởi động từ image pin, tên
+`${G5_EGRESS_PREFIX}-codex`. Xác nhận source và destination của Colima mount
+chỉ chia sẻ cây `~/work`.
+
+Chạy các lệnh dưới đây trong shell Owner dành cho G5. Điền các biến báo thiếu
+bằng giá trị release, không đưa nội dung secret lên argv.
+
+```sh
+set -eu
+umask 077
+test "$(id -un):$(id -u):$HOME" = 'gogo-exec:502:/Users/gogo-exec'
+unset DOCKER_HOST DOCKER_CONTEXT NODE_OPTIONS
+C="$HOME/.config/gogo"
+S="$HOME/.local/state/gogo/g5"
+mkdir -p -m 700 "$S/inventory" "$S/artifacts" "$S/credentials" "$S/evidence"
+export G5_DOCKER_BINARY="$(command -v docker)" G5_COLIMA_BINARY="$(command -v colima)"
+export G5_DOCKER_SOCKET="unix://$HOME/.colima/g5/docker.sock"
+export G5_GITHUB_APP_ID=5992876 G5_GITHUB_INSTALLATION_ID=187497840 G5_GITHUB_REPOSITORY_ID=1476144936
+export G5_GITHUB_PRIVATE_KEY_PATH="$C/sandbox-app.pem"
+export G5_MANIFEST_PATH="$C/approved.json" G5_POLICY_PATH="$C/policy.json" G5_PG_CONFIG_PATH="$C/pg.json"
+export G5_WORKER_PROOF="$C/worker.json" G5_WORKER_PUBLIC_KEY="$C/worker.pub"
+export G5_INVENTORY_ROOT="$S/inventory" G5_ARTIFACT_ROOT="$S/artifacts" G5_CREDENTIAL_STATE="$S/credentials"
+export G5_LEDGER_PATH="$S/publish.sqlite" G5_SLOT_PATH="$S/slots.sqlite"
+: "${G5_JOURNAL_ROOT:?denial custody journal directory}" "${G5_JOURNAL_WITNESS:?signed head path}" "${G5_JOURNAL_KEY:?journal key path}"
+: "${G5_WORKLOAD_IMAGE:?approved workload image ID}" "${G5_EGRESS_IMAGE:?approved egress image ID}" "${G5_EGRESS_PREFIX:?egress name prefix}"
+: "${G5_HOST_ID:?deployment host ID}" "${G5_CREDENTIAL_REF:?credentialRef}" "${G5_CREDENTIAL_TENANT:?canonicalDigest(scope)}"
+export G5_JOURNAL_ROOT G5_JOURNAL_WITNESS G5_JOURNAL_KEY G5_WORKLOAD_IMAGE G5_EGRESS_IMAGE G5_EGRESS_PREFIX
+export G5_HOST_ID G5_CREDENTIAL_REF G5_CREDENTIAL_TENANT
+test "$(stat -f '%u:%Lp' "$G5_GITHUB_PRIVATE_KEY_PATH")" = 502:600
+test "$(stat -f '%u:%Lp' "$HOME/.codex/auth.json")" = 502:600
+test -S "${G5_DOCKER_SOCKET#unix://}"
+export G5_DAEMON_ID="$("$G5_DOCKER_BINARY" --host "$G5_DOCKER_SOCKET" info --format '{{.ID}}')"
+export G5_BOOT_ID="$("$G5_COLIMA_BINARY" ssh --profile g5 -- sudo -n cat /proc/sys/kernel/random/boot_id)"
+E="$(mktemp -d "$S/evidence/run.XXXXXX")"
+"$G5_COLIMA_BINARY" ssh --profile g5 -- mount >"$E/guest-mounts.txt"
+git rev-parse HEAD >"$E/candidate.sha"
+REQ="$E/request.json"
+jq -e '.request' "$G5_MANIFEST_PATH" >"$REQ"
+```
+
+Owner kiểm `guest-mounts.txt` trước khi tiếp tục. PEM và Docker socket chỉ ở
+host. Nếu guest probe thiếu sudo, sai boot/daemon hoặc thiếu tầm nhìn `/proc`,
+entry phải deny hoặc giữ quarantine nếu lỗi xảy ra sau launch.
+
+## 4. Chạy, replay và lấy receipt
+
+```sh
+run_g5() { node --import tsx --import ./src/entry/g5-host-preload.ts src/entry/execution.ts "$REQ"; }
+run_g5 >"$E/publish.json"
+run_g5 >"$E/replay.json"
+jq -e '.status == "published"' "$E/publish.json"
+test "$(jq -cS . "$E/publish.json")" = "$(jq -cS . "$E/replay.json")"
+PR="$(jq -er '.number' "$E/publish.json")"
+SHA="$(jq -er '.sha' "$E/publish.json")"
+REPO=GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2-sandbox
+gh api "repos/$REPO/pulls/$PR" --jq '{number, url:.html_url, head:.head.ref, sha:.head.sha, base:.base.ref, repoId:.head.repo.id}' >"$E/pr.json"
+BR="$(jq -er '.head' "$E/pr.json")"
+test "$(jq -er '.sha' "$E/pr.json")" = "$SHA"
+test "$(jq -er '.repoId' "$E/pr.json")" = "$G5_GITHUB_REPOSITORY_ID"
+BASE="$(jq -er '.write.baseRef | sub("^refs/heads/"; "")' "$REQ")"
+test "$(jq -er '.base' "$E/pr.json")" = "$BASE"
+gh api --method GET --paginate "repos/$REPO/pulls" -f state=all -f base="$BASE" \
+  -f head="${REPO%%/*}:$BR" --jq '.[].number' >"$E/matching-prs.txt"
+test "$(cat "$E/matching-prs.txt")" = "$PR"
+test "$(gh api "repos/$REPO/commits/$SHA" --jq '[.parents[].sha] | join(",")')" = "$(jq -er '.write.baseSha' "$REQ")"
+test "$(gh api "repos/$REPO/git/ref/heads/$BR" --jq '.object.sha')" = "$SHA"
+test "$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename')" = g5-proof.txt
+```
+
+Lọc inventory theo attempt, SQLite theo key và cả hai theo receipt binding.
+Lệnh Node dưới đây lưu SHA prepared, container/image/daemon và stop evidence.
+Bắt đầu observer riêng trước khi chạy entry. Mount evidence lấy lúc container còn chạy, bằng `docker --host "$G5_DOCKER_SOCKET"
+inspect --format '{{json .Mounts}}' "$CONTAINER_ID"` từ host observer. Đối chiếu
+cả source/destination, bind RW chỉ đúng worktree. Ghi một writer tranh cùng
+worktree trong lúc lease held và verdict `busy`. Không lưu container env hoặc
+toàn bộ Docker inspect.
+
+```sh
+node --import tsx --input-type=module - "$REQ" >"$E/local-receipt.json" <<'JS'
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { canonicalDigest } from './src/contracts/digests.ts';
+const { attemptId, leaseId, leaseEpoch, write } = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+const root = process.env.G5_INVENTORY_ROOT;
+const records = readdirSync(root).filter(name => /^[a-f0-9-]{36}\.json$/u.test(name))
+  .map(name => JSON.parse(readFileSync(join(root, name), 'utf8'))).filter(record => record.attemptId === attemptId);
+if (records.length !== 1) throw new Error('expected one attempt receipt');
+const { containerId, daemonId, bootId, identity, phase, stop } = records[0];
+const ledger = new DatabaseSync(process.env.G5_LEDGER_PATH, { readOnly: true });
+const key = canonicalDigest({ repositoryId: Number(process.env.G5_GITHUB_REPOSITORY_ID), key: write.key });
+const row = ledger.prepare('SELECT prepared, receipt FROM g5_publish WHERE key = ?').get(key);
+ledger.close();
+console.log(JSON.stringify({ attemptId, leaseId, leaseEpoch, writeKey: write.key, containerId, daemonId, bootId,
+  imageId: identity?.imageId, phase, stop: stop?.outcome, hostProcesses: stop?.observation?.hostProcesses,
+  preparedSha: row && JSON.parse(row.prepared).sha, published: row?.receipt && JSON.parse(row.receipt) }));
+JS
+jq -e --arg sha "$SHA" '.stop == "verified_stopped" and .hostProcesses == 0 and .preparedSha == $sha' "$E/local-receipt.json"
+```
+
+## 5. Reconcile lease
+
+Admission retry của chính entry tiếp tục `reconcileFinished` trên record
+`stopped` hoặc `exited` với cùng host/boot/daemon. Sau stop đã xác minh,
+[`WorkspaceLeaseCoordinator.recordStop`](../src/execution/internal/workspace-leases.ts)
+đối chiếu binding và receipt trước release. Operator dùng PostgreSQL service đã cấu hình quyền đọc đúng tenant. Đối chiếu
+`attemptId`, `leaseId` và `leaseEpoch` với receipt.
+
+```sh
+: "${G5_RECEIPT_PGSERVICE:?authorized PostgreSQL read-only service}"
+PGSERVICE="$G5_RECEIPT_PGSERVICE" psql -X -v ON_ERROR_STOP=1 \
+  -v attempt="$(jq -er '.attemptId' "$REQ")" -v lease="$(jq -er '.leaseId' "$REQ")" \
+  -v epoch="$(jq -er '.leaseEpoch' "$REQ")" -v run="$(jq -er '.path.executionRunId' "$REQ")" \
+  >"$E/lease.txt" <<'SQL'
+BEGIN READ ONLY;
+SELECT l.lease_id, l.epoch, l.state, l.launch_intent, l.launch_started,
+       e.run_id, e.body->>'invocationId' AS invocation_id
+FROM v2.leases AS l JOIN v2.executions AS e USING (scope_id, goal_id, plan_id, task_id, run_id)
+WHERE l.launch_intent = :'attempt' AND l.lease_id = :'lease'
+  AND l.epoch = :'epoch' AND e.run_id = :'run';
+COMMIT;
+SQL
+```
+
+Ca publish cần đúng một hàng và `state=released`. Quan sát writer thứ hai
+trước release để chứng minh contention trên host.
+
+Nếu `stop_unconfirmed` hoặc `quarantined`, giữ lease và slot. **BLOCKED**
+nếu chưa có host operator API cho `ProcessLifecycle.reconcile` và
+`recordStop` với receipt lại được xác minh. TTL, reboot và thao tác SQL
+không cấp quyền release. Remote outcome chưa rõ thì đối chiếu ledger, ref
+và PR trước cleanup. Replay sau published dùng cho #20 AC1.02. #20 AC1.04 cần
+ca mất phản hồi riêng. Nghiệm thu #18 AC1.01–.03 và #19 AC1.01–.02 cần Owner
+chạy trên host và lưu evidence stop, contention và quarantine.

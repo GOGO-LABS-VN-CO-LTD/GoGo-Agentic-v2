@@ -260,3 +260,11 @@ export function configureExecution(deployment: ExecutionDeployment): void {
     },
   } satisfies Binding);
 }
+
+export { WorkspaceManifestEntrySchema } from './internal/worktrees.ts';
+export { g5GuestProbe } from './internal/host-processes.ts';
+
+export async function matchesExecutionDaemon(binary: string, socket: string, daemonId: string): Promise<boolean> {
+  const info = await dockerClient(binary, socket)(['info', '--format', '{{.ID}}']);
+  return !info.interrupted && info.code === 0 && info.output.trim() === daemonId;
+}

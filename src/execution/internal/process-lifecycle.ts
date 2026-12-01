@@ -15,6 +15,7 @@ import type { ProviderSlots, Turn } from '../../launcher/slots.ts';
 import { readCli } from '../../reasoning/receipt.ts';
 import type { Admission } from '../policy.ts';
 import { attestProcView, hostProcessProbe } from './host-processes.ts';
+import type { GuestProcessProbe } from './host-processes.ts';
 import type { ExecutionInventory, InventoryRecord } from './inventory.ts';
 
 export const SUPERVISOR_ENTRY = '/opt/g5/supervisor.ts';
@@ -44,7 +45,7 @@ export function boundedLimits(limits: Limits): Limits {
 // container. null means the host process table cannot be observed (then nothing is released).
 export type ProcessProbe = (containerId: string) => number | null;
 export type LifecycleConfig = {
-  image: string; hostId: string; bootId: string; daemonId: string; limits: Limits; processProbe?: ProcessProbe;
+  image: string; hostId: string; bootId: string; daemonId: string; limits: Limits; processProbe?: ProcessProbe | GuestProcessProbe;
   workspaceLauncher?: Pick<DockerLauncher, 'stageG5' | 'verifyG5Container' | 'recoverG5Credentials'>;
 };
 export type StartSpec = { tenant: string; argv: readonly string[]; workspace?: {
@@ -348,9 +349,11 @@ export class ProcessLifecycle {
       return { kind: 'ended', result: await this.#quarantine(record, 'identity_mismatch', containerId, candidate ?? null) };
     }
     // The identity is durable before the gate opens; the workload has not run a single instruction.
-    const procView = this.config.processProbe ? null : attestProcView(containerId, observed.State.Pid, candidate.bootId);
+    const probe = this.config.processProbe;
+    const procView = typeof probe === 'function' ? null : probe
+      ? probe.attest(containerId, observed.State.Pid) : attestProcView(containerId, observed.State.Pid, candidate.bootId);
     record = this.#advanceHeld(record, { phase: 'running', identity: candidate, ...(procView && { procView }) });
-    if (!this.config.processProbe && !procView) return { kind: 'ended', result: await this.#terminate(record, candidate, 'TERM') };
+    if (typeof probe !== 'function' && !procView) return { kind: 'ended', result: await this.#terminate(record, candidate, 'TERM') };
     if (!admission.active() || (workspace && launcher && (!await launcher.verifyG5Container(expectation(containerId, true)).catch(() => false)
         || !await workspace.assertHeld().then(() => true, () => false)))) {
       return { kind: 'ended', result: await this.#terminate(record, candidate, 'TERM') };
@@ -479,7 +482,9 @@ export class ProcessLifecycle {
     }
     const listed = await this.#listed(`id=${id}`);
     if (listed?.length !== 0) return this.#quarantine(record, 'removal_unconfirmed', id, identity);
-    const hostProcesses = this.config.processProbe ? this.config.processProbe(id) : hostProcessProbe(id, record.procView, identity.bootId);
+    const probe = this.config.processProbe;
+    const hostProcesses = typeof probe === 'function' ? probe(id) : probe
+      ? (record.procView ? probe.count(id, record.procView) : null) : hostProcessProbe(id, record.procView, identity.bootId);
     if (hostProcesses === null) return this.#quarantine(record, 'descendants_unobservable', id, identity);
     if (hostProcesses > 0) return this.#quarantine(record, 'descendants_remaining', id, identity);
     const observation = this.#observation(record, { containerId: id, exited: true, removed: true, everStarted: true,

@@ -948,7 +948,8 @@ void test('TA-NEW-01 controllerSubject denies foreign, moved or unbound controll
 type FixtureResponse = { status: number; body?: unknown };
 type SweepCase = { eventName: string; event: unknown; seed: unknown[]; master: string; open: Record<string, unknown[]>;
   jobs?: FixtureResponse[]; jobReadyAfterMs?: number };
-type DispatchCase = { runId: number; actorId: number; loseAck?: 'canonical' | 'done'; hideFailure?: boolean; hiddenDoneId?: number };
+type DispatchCase = { runId: number; actorId: number; appId?: number;
+  loseAck?: 'canonical' | 'done'; hideFailure?: boolean; hiddenDoneId?: number };
 function publisherRun(t: import('node:test').TestContext, pulls: readonly FixtureResponse[],
   run: Record<string, unknown> = {}, sweepCase?: SweepCase, dispatch?: DispatchCase) {
   const dir = mkdtempSync(join(tmpdir(), 'admission-publisher-'));
@@ -960,8 +961,10 @@ function publisherRun(t: import('node:test').TestContext, pulls: readonly Fixtur
   git('init', '--quiet', '--initial-branch=develop');
   git('config', 'user.name', 'Admission fixture');
   git('config', 'user.email', 'fixture@example.invalid');
+  const fixturePolicy = loadApprovalPolicy();
+  const fixtureAppId = dispatch?.appId ?? fixturePolicy.appId;
   writeFileSync(join(repo, 'tools/trusted-admission/approval-policy.json'),
-    readFileSync(new URL('../../tools/trusted-admission/approval-policy.json', import.meta.url)));
+    JSON.stringify({ ...fixturePolicy, appId: fixtureAppId }));
   git('add', '--all');
   git('commit', '--quiet', '-m', 'develop');
   const revision = git('rev-parse', 'HEAD');
@@ -975,7 +978,7 @@ function publisherRun(t: import('node:test').TestContext, pulls: readonly Fixtur
 import { appendFileSync, writeFileSync } from 'node:fs';
 const master = ${JSON.stringify(sweepCase?.master ?? null)}, open = ${JSON.stringify(sweepCase?.open ?? {})};
 const log = line => appendFileSync(${JSON.stringify(calls)}, line + '\n');
-const api = 'https://api.github.com', repoPath = '/repos/${repository}', repoApi = api + repoPath, repositoryId = ${repositoryId}, appId = ${appId};
+const api = 'https://api.github.com', repoPath = '/repos/${repository}', repoApi = api + repoPath, repositoryId = ${repositoryId}, appId = ${fixtureAppId};
 const pulls = ${JSON.stringify(pulls)}; let pullReads = 0;
 const jobs = ${JSON.stringify(sweepCase?.jobs ?? null)}; let jobReads = 0;
 const jobReadyAfterMs = ${JSON.stringify(sweepCase?.jobReadyAfterMs ?? null)};
@@ -1049,7 +1052,7 @@ globalThis.fetch = async (input, init = {}) => {
       GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/trusted-admission-publish.yml@refs/heads/develop`,
       GITHUB_EVENT_NAME: sweepCase?.eventName ?? 'workflow_run', GITHUB_EVENT_PATH: eventFile, GITHUB_RUN_ID: String(runId), GITHUB_RUN_ATTEMPT: '1',
       GITHUB_ACTOR_ID: String(dispatch?.actorId ?? 0), GITHUB_ACTOR: 'fixture-owner', GITHUB_TRIGGERING_ACTOR: 'fixture-owner',
-      ADMISSION_APP_PRIVATE_KEY: key, ADMISSION_APP_ID: String(appId),
+      ADMISSION_APP_PRIVATE_KEY: key, ADMISSION_APP_ID: String(fixtureAppId),
     },
   });
   const log = existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n') : [];
@@ -1159,6 +1162,25 @@ void test('#237 duplicate-fixture denies out-of-scope dispatches before writing'
   assert.deepEqual(moved.runs.map(run => run.output.title), ['Admitted', 'intent']);
   assert.deepEqual(moved.runs[0], fixtureA);
 });
+
+const unexpectedFixtureAppId = appId + 1;
+const missingFixtureSuccess = /Duplicate fixture requires exactly one authenticated canonical success for this PR/;
+for (const [name, seed, reason, dispatch] of [
+  ['no canonical A', [], missingFixtureSuccess],
+  ['canonical A failed', [{ ...fixtureA, conclusion: 'failure' }], missingFixtureSuccess],
+  ['canonical A belongs to another PR', [{ ...fixtureA, output: { ...fixtureA.output,
+    summary: JSON.stringify({ ...decisionOf(fixtureA), pullRequest: 104 }) } }], missingFixtureSuccess],
+  ['unexpected pinned App', [{ ...fixtureA, app: { id: unexpectedFixtureAppId } }],
+    /Duplicate fixture requires App 5861007/, { appId: unexpectedFixtureAppId }],
+] as const satisfies readonly (readonly [string, CheckRun[], RegExp, Partial<DispatchCase>?])[]) {
+  void test(`#241 duplicate-fixture denies ${name} before writing`, t => {
+    const denied = fixtureDispatch(t, { seed, ...(dispatch ? { dispatch } : {}) });
+    assert.equal(denied.result.status, 1, denied.result.stderr);
+    assert.match(denied.result.stderr, reason);
+    assert.equal(denied.checkWrites, 0);
+    assert.deepEqual(denied.runs, seed);
+  });
+}
 
 void test('#237 duplicate-fixture lost POST acknowledgement never resends B', t => {
   const lost = fixtureDispatch(t, { dispatch: { loseAck: 'canonical' } });

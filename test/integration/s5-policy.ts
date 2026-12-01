@@ -183,7 +183,7 @@ export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_recor
   'owner_question_answers', 'owner_replan_requests', 'owner_review_responses', 'owner_reviews', 'owner_run_requirements',
   'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
-  'replan_resolutions', 'replan_triggers', 'task_fences', 'tool_enablement', 'tool_manifests', 'usage_ledger',
+  'replan_resolutions', 'replan_triggers', 'scheduler_claims', 'scheduler_turns', 'task_fences', 'tool_enablement', 'tool_manifests', 'usage_ledger',
   'usage_reservations', 'v1_import_history', 'workflow_steps'] as const;
 const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'reasoning_content.stage': 'observed',
   'reasoning_turns.stage': 'prepared', 'brain_turn_records.outcome': 'ok', 'effect_receipts.status': 'confirmed',
@@ -425,9 +425,10 @@ async function seedS5(db: S5Database) {
 type Op = 'select' | 'insert' | 'update' | 'delete';
 type Rows = { readonly kind: 'rows'; readonly privileges: readonly Privilege[]; readonly roles?: readonly Role[];
   readonly actor?: true; readonly acl?: true; readonly referenced?: true };
-type Cell = { readonly kind: 'none' } | Rows
+type Cell = ({ readonly kind: 'none' } | Rows
   | { readonly kind: 'update'; readonly using: readonly Privilege[]; readonly check: readonly Privilege[]; readonly goalOwner?: true }
-  | { readonly kind: 'insert'; readonly privileges: readonly Privilege[]; readonly goalOwner?: true };
+  | { readonly kind: 'insert'; readonly privileges: readonly Privilege[]; readonly goalOwner?: true })
+  & { readonly serviceWorker?: true };
 type TableRule = Readonly<Record<Op, Cell>>;
 const none: Cell = { kind: 'none' };
 const rows = (privileges: readonly Privilege[], extra: Omit<Rows, 'kind' | 'privileges'> = {}): Rows => ({ kind: 'rows', privileges, ...extra });
@@ -440,6 +441,9 @@ const ownerOnly = insert(['command'], true);
 const acl = rule(rows(['read'], { acl: true }));
 const goalReaders = rows(['goal_read', 'command', 'dispatch']);
 const workers = rows(['command', 'dispatch']);
+const schedulerRead = { ...rows(['dispatch']), serviceWorker: true } as const;
+const schedulerInsert = { ...insert(['dispatch']), serviceWorker: true } as const;
+const schedulerUpdate = { ...update(['dispatch']), serviceWorker: true } as const;
 export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   action_intents: rule(workers, command), approvals: rule(goalReaders, ownerOnly),
   artifact_documents: acl, artifacts: acl, audit: rule(rows(['goal_read', 'command']), command),
@@ -479,7 +483,9 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   reasoning_segments: rule(workers, command, update(['command']), rows(['command'], { referenced: true })),
   reasoning_turns: rule(workers, command), reasoning_windows: rule(workers), recovery_gate: rule(none),
   replan_decisions: rule(goalReaders, command), replan_resolutions: rule(rows(['command']), ownerOnly),
-  replan_triggers: rule(workers, command), scopes: rule(none), source_acl: rule(none), sources: acl,
+  replan_triggers: rule(workers, command),
+  scheduler_claims: rule(schedulerRead, schedulerInsert), scheduler_turns: rule(schedulerRead, schedulerInsert, schedulerUpdate),
+  scopes: rule(none), source_acl: rule(none), sources: acl,
   task_fences: rule(goalReaders, command), tool_enablement: rule(workers), tool_manifests: rule(workers),
   usage_ledger: rule(rows(['finance', 'dispatch']), insert(['finance'])),
   usage_reservations: rule(rows(['finance', 'dispatch']), insert(['finance'])),
@@ -599,7 +605,8 @@ const GOAL_OWNERS: readonly Name[] = ['gogoOwner', 'bOwner'];
 function expected(cell: Cell, op: Op, name: Name, table: Table, own: Target, ownRows: number, actorRows: number,
   onAcl: boolean): Observed {
   const seat: Seat = S5_PRINCIPALS[name];
-  const holds = (privileges: readonly Privilege[]) => privileges.some(value => seat.privileges.includes(value));
+  const holds = (privileges: readonly Privilege[]) => privileges.some(value => seat.privileges.includes(value))
+    && (!cell.serviceWorker || (seat.role === 'service' && seat.channel === 'worker'));
   if (cell.kind === 'none') {
     if (op !== 'insert' || !table.scoped) return { code: 'privilege' };
     const extra = ['inbox', 'audit', 'approvals'].includes(table.name) ? ' actor:privilege principal:privilege' : '';

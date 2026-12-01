@@ -106,6 +106,18 @@ export async function readOps(ctx: Pick<QueueCtx, 'checks' | 'policy' | 'subject
   return [...seen.values()];
 }
 
+export function unresolvedIntents(ops: Op[]) {
+  const finished = new Set<string>();
+  for (const { op } of ops) {
+    if (op.type === 'done' && (op.outcome === 'written' || op.decision?.admit === false)) {
+      finished.add(op.opId);
+      for (const reconciled of op.reconciled) finished.add(reconciled);
+    }
+  }
+  return ops.filter((entry): entry is { run: CheckRun; op: Intent } =>
+    entry.op.type === 'intent' && !finished.has(entry.op.opId));
+}
+
 export function history(ops: Op[]): History {
   // A final decision can also appear in done (including records from the pre-snapshot format).
   const generations = new Map<string, Decision>();
@@ -151,17 +163,6 @@ export async function recordDecision(ctx: QueueCtx, run: CheckRun, decision: Dec
 export type Held = { opId: string; leaseUntil: number; history: History; confirmationFailure?: string;
   acknowledged?: { run: CheckRun; decision: Decision } };
 
-function finishedOperations(ops: Op[]): Set<string> {
-  const finished = new Set<string>();
-  for (const { op } of ops) {
-    if (op.type === 'done' && (op.outcome === 'written' || op.decision?.admit === false)) {
-      finished.add(op.opId);
-      for (const reconciled of op.reconciled) finished.add(reconciled);
-    }
-  }
-  return finished;
-}
-
 /** The protected job already holds the writer slot. Fixture recovery can only confirm B. */
 export async function journalDuplicateFixture(
   ctx: QueueCtx, pullRequest: number, prepare: () => Promise<FixtureProof>,
@@ -186,8 +187,7 @@ export async function journalDuplicateFixture(
   if (prior) {
     await confirm(prior.fixture).catch(() => { throw new Error('BLOCKED: duplicate fixture POST outcome unknown'); });
   } else {
-    const finished = finishedOperations(ops);
-    if (ops.some(({ op }) => op.type === 'intent' && !finished.has(op.opId))) {
+    if (unresolvedIntents(ops).length) {
       throw new Error('BLOCKED: unresolved publisher intent');
     }
     const fixture = await prepare();
@@ -230,11 +230,8 @@ export async function withSubjectLock(
   let unknown: string[];
   for (;;) {
     ops = await readOps(ctx);
-    const finished = finishedOperations(ops);
     // A fixture can only add a failure. Its unresolved intent never triggers canonical lowering.
-    const ahead = ops.filter((entry): entry is { run: CheckRun; op: Intent } =>
-      entry.op.type === 'intent' && entry.op.operation !== 'duplicate-fixture' &&
-      entry.run.id < own.id && !finished.has(entry.op.opId));
+    const ahead = unresolvedIntents(ops).filter(({ run, op }) => run.id < own.id && op.operation !== 'duplicate-fixture');
     const now = ctx.now().getTime();
     const visible = ops.some(({ run, op }) => run.id === own.id && op.type === 'intent' && op.opId === ownId);
     // A delayed delivery has no authority over a newer request, including queue-error cleanup.

@@ -19,5 +19,8 @@ export async function submitExecution(input: unknown): Promise<ExecutionOutcome>
   if (!parsed.success) return { status: 'rejected', reason: 'invalid_request' };
   const { policy, execute } = executionBinding();
   const decision = await policy.authorize(parsed.data, execute);
-  return decision.admitted ? decision.value : { status: 'denied', reason: decision.reason };
+  if (decision.admitted) return decision.value;
+  return decision.reason === 'workflow_projection_lag'
+    ? { status: 'blocked', reason: decision.reason }
+    : { status: 'denied', reason: decision.reason };
 }

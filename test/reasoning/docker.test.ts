@@ -862,7 +862,7 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
     } }, invocation: { invocationId: 'fixture' }, attempt: { deliveryAttemptId: token.attemptId } } as TurnRequest;
     const notices: string[] = [];
     const store = {
-      load: () => Promise.resolve({ kind: 'ready' as const, turn: request, ownerTask: { objective: 'Read snapshot' }, prePlan: true }),
+      load: () => Promise.resolve({ kind: 'ready' as const, turn: request, ownerTask: { objective: 'Read snapshot' }, prePlan: true, skillDigests: [] }),
       evidence: <T>(_path: unknown, _args: unknown, _stage: unknown, signal: AbortSignal,
         consume: (items: readonly Collected[], signal: AbortSignal) => T | Promise<T>) => Promise.resolve(consume([item], signal)),
       reserve: fail,

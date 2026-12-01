@@ -369,12 +369,12 @@ function continuationFixture(t: TestContext, resumed?: 'resume' | 'answer') {
   const invocation = { ...cliInvocation, agentRole: 'supervisor', requested: {
     provider: ROUTES.supervisor.provider, model: ROUTES.supervisor.model, family: ROUTES.supervisor.family,
   } };
-  const turn = parseTurn({ args, invocation, intent: { ...intent, expectedRevision: sequence,
+  const base = planAuthority().plan;
+  const plan = { ...base, pinnedModels: [invocation.requested], tasks: base.tasks.map(task => ({ ...task, baseRevision: commit })) };
+  const turn = parseTurn({ args, invocation, intent: { ...intent, expectedRevision: sequence, planDigest: planDigest(plan),
     approvedAction: { ...intent.approvedAction, argumentsDigest: canonicalDigest(args) } },
     attempt: { version: 1, path: intent.path, logicalActionId: intent.logicalActionId, deliveryAttemptId: 'attempt-1',
       sequence: 1, recordedAt: invocation.reservedAt } });
-  const base = planAuthority().plan;
-  const plan = { ...base, pinnedModels: [invocation.requested], tasks: base.tasks.map(task => ({ ...task, baseRevision: commit })) };
   const goal = { version: 1, path, environmentId: 'dev', owner, phase: 'reasoning', workflowSequence: sequence,
     projectionLag: 0, objective, createdAt: invocation.reservedAt };
   const unexpected = () => assert.fail('unexpected external read');

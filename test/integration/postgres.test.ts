@@ -1358,7 +1358,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
           const exited = once(worker, 'close');
           try {
             worker.send({ admin: databaseUri(name), app: databaseUri(name, 'app'), variant } satisfies G5EntryInput);
-            assert.deepEqual(await within(exited, `G5 entry worker stalled: ${variant}`, 30_000), [0, null], output);
+            assert.deepEqual(await within(exited, `G5 entry worker stalled: ${variant}`, variant.startsWith('host_preload') ? 65_000 : 30_000), [0, null], output);
           } finally {
             worker.kill();
             await exited;

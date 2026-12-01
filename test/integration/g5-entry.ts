@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
@@ -20,7 +21,7 @@ import { DockerLauncher } from '../../src/launcher/docker.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import { requireReplanReconciliation } from '../../src/persistence/replan.ts';
-import { genesis } from '../../src/persistence/journal.ts';
+import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
@@ -37,14 +38,15 @@ const schedulerGateVariants = ['verify_before_lease', 'verify_before_launch', 'v
   'dependency_before_lease', 'verify_at_lease_transaction', 'verify_at_release', 'completed_before_lease',
   'usage_before_publish', 'usage_before_release'] as const;
 
-export const g5EntryVariants = ['publish', 'revoked', 'unsafe_diff', 'unconfirmed_stop', 'credential_cleanup',
+export const g5EntryVariants = ['host_preload', 'host_preload_unsafe_diff', 'host_preload_probe_lost', 'host_preload_descendant', 'publish', 'revoked', 'unsafe_diff', 'unconfirmed_stop', 'credential_cleanup',
   'provider_busy', 'moved_head', 'interrupted_cleanup', 'revoked_at_claim', 'expired_publish', 'interrupted_claim',
   'bad_mount', 'bad_identity', 'expired_before_push', 'expired_before_pull', 'interrupted_claim_successor', 'prepared_only',
   ...schedulerGateVariants] as const;
 export type G5EntryVariant = typeof g5EntryVariants[number];
 
 export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: ConnectionPool,
-  variant: G5EntryVariant = 'publish') {
+  variant: G5EntryVariant = 'publish', appUri?: string) {
+  const subprocess = variant.startsWith('host_preload');
   const interruptedClaim = variant === 'interrupted_claim' || variant === 'interrupted_claim_successor';
   const schedulerGate = schedulerGateVariants.some(candidate => candidate === variant);
   const dependency = variant === 'dependency_before_lease';
@@ -55,7 +57,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const slots = new ProviderSlots(join(root, 'slots.sqlite'));
   t.after(() => { slots.close(); rmSync(root, { recursive: true, force: true }); });
   const repository = join(root, 'repo');
-  const file = 'README.md';
+  const file = subprocess ? 'g5-proof.txt' : 'README.md';
   execFileSync('git', ['init', '--quiet', '-b', 'sandbox-base', '--template=', repository]);
   execFileSync('git', ['-C', repository, 'config', 'user.name', 'G5 Fixture']);
   execFileSync('git', ['-C', repository, 'config', 'user.email', 'g5@example.test']);
@@ -63,13 +65,16 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   writeFileSync(join(repository, 'package.json'), '{"name":"g5-entry-fixture","private":true}\n');
   execFileSync('git', ['-C', repository, 'add', '--', file, 'package.json']);
   execFileSync('git', ['-C', repository, 'commit', '--quiet', '-m', 'fixture']);
-  const tenantRoot = join(root, 'tenant');
-  mkdirSync(tenantRoot);
+  const tenantRoot = subprocess ? root : join(root, 'tenant');
+  const treeParent = subprocess ? join(root, 'work', 'tenant') : tenantRoot;
+  mkdirSync(treeParent, { recursive: true });
   const workspaceSpec = workspaceEntry({ scope: gogo, repository, ref: 'sandbox-base', tenantRoot,
-    worktreeRoot: join(tenantRoot, 'trees'), credentialRef: 'gogo-credential', allowedPaths: [file] });
+    worktreeRoot: join(treeParent, 'trees'), credentialRef: 'gogo-credential', allowedPaths: [file] });
   const { repositoryId, baseOid: baseSha, canonicalRef: baseRef, worktreeId } = workspaceSpec;
   const write = { key: 'update-readme', baseSha, baseRef, file };
-  const target = { repositoryId: 123, installationId: 42, owner: 'gogo-fixture', repo: 'sandbox' };
+  const target = subprocess
+    ? { repositoryId: 1476144936, installationId: 187497840, owner: 'GOGO-LABS-VN-CO-LTD', repo: 'GoGo-Agentic-v2-sandbox' }
+    : { repositoryId: 123, installationId: 42, owner: 'gogo-fixture', repo: 'sandbox' };
   const publishGrant = grant(worker, { version: 1, capabilityId: 'g5-publish', purpose: 'execution', action: 'dispatch',
     exportAllowed: false, resource: { scope: gogo, kind: 'repository', resourceId: repositoryId } }, 'g5-repository-grant');
   const publishAction = { capability: publishGrant.capability, argumentsDigest: sandboxPublishArguments(write, target.repositoryId),
@@ -79,7 +84,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const plan = planAuthority(dependency
     ? [prerequisite, { ...writeTask, dependencies: [prerequisite.path.taskId] }]
     : [writeTask]).plan;
-  plan.planning.repositories[0]!.installationId = '42';
+  plan.planning.repositories[0]!.installationId = String(target.installationId);
   const digest = planDigest(plan);
   const approval = ApprovalSchema.parse({ version: 1, canonicalizationVersion: 1, approvalId: 'approval-1',
     path: plan.path, taskId: null, owner, authorization: { grantId: ownerGrant.grantId, revision: ownerGrant.revision, revokeEpoch: ownerGrant.revokeEpoch },
@@ -171,16 +176,13 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const scheduler = new Scheduler(principals.transactions);
   const queue = { path: plan.path, planDigest: digest, scopeEpoch: plan.scopeEpoch };
   const claim = (requestId: string) => scheduler.claim(context, { queues: [queue] }, requestId);
-  const scheduled = await claim('g5-schedule');
-  assert.ok(scheduled);
-  assert.deepEqual(scheduled, { ...queue, path: dependency ? prerequisite.path : writeTask.path,
-    approvalId: request.approvalId, requestId: 'g5-schedule' });
-  assert.equal(await scheduler.admit(context, scheduled), true);
-
-  const commitVerify = async () => {
-    const ownerContext = await resolveFixtureIdentity(app, seedOwner, journal);
-    await verifyWithLag(principals, ownerContext, context, event.path, controlGrant.grantId);
-    await assertVerifyBlocksScheduler(scheduler, context, scheduled);
+  const schedule = async () => {
+    const scheduled = await claim('g5-schedule');
+    assert.ok(scheduled);
+    assert.deepEqual(scheduled, { ...queue, path: dependency ? prerequisite.path : writeTask.path,
+      approvalId: request.approvalId, requestId: 'g5-schedule' });
+    assert.equal(await scheduler.admit(context, scheduled), true);
+    return scheduled;
   };
   const commitUsage = async () => {
     const commands = new Commands(principals.transactions, {
@@ -210,6 +212,176 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     canonicalRef: baseRef, baseOid: baseSha, queueId: binding.queueId, credentialRef: binding.credentialId,
     worktreeId, sessionId: request.sessionId, leaseId: request.leaseId, leaseEpoch: request.leaseEpoch,
     allowedPathsDigest: workspaceSpec.allowedPathsDigest });
+  if (subprocess) {
+    assert.ok(appUri);
+    const state = join(root, 'private');
+    const save = (name: string, data: string | Buffer) => {
+      const path = join(state, name);
+      writeFileSync(path, data, { mode: 0o600 });
+      return path;
+    };
+    const folder = (path: string) => {
+      mkdirSync(path, { recursive: true, mode: 0o700 });
+      return path;
+    };
+    folder(state);
+    folder(join(root, '.codex'));
+    writeFileSync(join(root, '.codex', 'auth.json'), '{"fixture":"codex-auth"}', { mode: 0o600 });
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const { privateKey: signingKey, publicKey } = generateKeyPairSync('ed25519');
+    const key = save('app.pem', privateKey.export({ format: 'pem', type: 'pkcs8' }));
+    const input = save('request.json', JSON.stringify(request));
+    const effects = join(root, 'effects.json');
+    const manifest = { request, workspace: workspaceSpec, subject: worker,
+      agentId: 'g5-codex', queueId: binding.queueId, agentGrant: { grantId: agentGrant.grantId, revision: agentGrant.revision,
+        revokeEpoch: agentGrant.revokeEpoch }, approvalGrantPolicyVersion: ownerGrant.policyVersion,
+      prompt: 'Write the approved run ID to g5-proof.txt.', timeoutMs: 60_000 };
+    const claims = { channel: 'worker', ...credentials, subject: worker, requestDigest: canonicalDigest(request),
+      expiresAt: new Date(Date.now() + 10 * 60_000).toISOString() };
+    const signature = sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), signingKey).toString('base64url');
+    const journalKey = randomBytes(32);
+    const journalRoot = folder(join(state, 'journal'));
+    const journalWitness = join(folder(join(state, 'witness')), 'head.json');
+    await new FileDenialJournal(journalRoot, journalWitness, journalKey).initialize();
+    const ledgerPath = join(state, 'publish.sqlite');
+    const inventoryRoot = folder(join(state, 'inventory'));
+    const env = { G5_TEST_ROOT: root, G5_TEST_TREE: tree, G5_TEST_EFFECTS: effects, G5_TEST_REQUEST: input,
+      G5_TEST_UNSAFE_DIFF: variant === 'host_preload_unsafe_diff' ? '1' : '',
+      G5_TEST_PROBE_UNAVAILABLE: '',
+      G5_TEST_PROBE_LOST: variant === 'host_preload_probe_lost' ? '1' : '',
+      G5_TEST_DESCENDANT: variant === 'host_preload_descendant' ? '1' : '',
+      G5_MANIFEST_PATH: save('approved.json', JSON.stringify(manifest)),
+      G5_POLICY_PATH: save('policy.json', JSON.stringify(fixtureDeployment)),
+      G5_PG_CONFIG_PATH: save('pg.json', JSON.stringify({ url: appUri })),
+      G5_JOURNAL_ROOT: journalRoot, G5_JOURNAL_WITNESS: journalWitness, G5_JOURNAL_KEY: save('journal.key', journalKey),
+      G5_WORKER_PROOF: save('worker.json', JSON.stringify({ claims, signature })),
+      G5_WORKER_PUBLIC_KEY: save('worker.pub', publicKey.export({ format: 'pem', type: 'spki' })),
+      G5_INVENTORY_ROOT: inventoryRoot, G5_ARTIFACT_ROOT: folder(join(state, 'artifacts')),
+      G5_SLOT_PATH: join(state, 'slots.sqlite'), G5_LEDGER_PATH: ledgerPath,
+      G5_CREDENTIAL_STATE: folder(join(state, 'credentials')), G5_CREDENTIAL_REF: binding.credentialId,
+      G5_CREDENTIAL_TENANT: canonicalDigest(request.path.scope),
+      G5_DOCKER_BINARY: join(root, 'fixture-docker'), G5_COLIMA_BINARY: join(root, 'fixture-colima'),
+      G5_DAEMON_ID: 'daemon-1', G5_BOOT_ID: bootId, G5_HOST_ID: 'g5-fixture', G5_EGRESS_PREFIX: 'g5-fixture',
+      G5_WORKLOAD_IMAGE: image, G5_EGRESS_IMAGE: `sha256:${'b'.repeat(64)}`,
+      G5_GITHUB_PRIVATE_KEY_PATH: key, G5_GITHUB_APP_ID: '5992876', G5_GITHUB_INSTALLATION_ID: '187497840',
+      G5_GITHUB_REPOSITORY_ID: '1476144936', G5_DOCKER_SOCKET: 'unix:///Users/gogo-exec/.colima/g5/docker.sock',
+    };
+    const preload = './src/entry/g5-host-preload.ts';
+    const invoke = (overrides: Record<string, string> = {}, requestPath = input) => {
+      const argv = ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preload-driver.ts',
+        ...(existsSync(preload) ? ['--import', preload] : []), 'src/entry/execution.ts', requestPath];
+      const childEnv = { PATH: process.env.PATH, NODE_OPTIONS: process.env.NODE_OPTIONS, ...env, ...overrides };
+      const secret = /PRIVATE KEY|fixture-installation-token|codex-auth/u;
+      assert.doesNotMatch(JSON.stringify([argv, childEnv]), secret);
+      const child = spawnSync(process.execPath, argv, { encoding: 'utf8', timeout: 25_000, env: childEnv });
+      assert.ifError(child.error);
+      assert.doesNotMatch(child.stdout + child.stderr, secret);
+      const recorded = readFileSync(effects, 'utf8');
+      assert.doesNotMatch(recorded, secret);
+      const { launches, pushes, pulls, sha, probeCounts, workload, workloadMounts } = JSON.parse(recorded) as {
+        launches: number; pushes: number; pulls: number; sha: string; probeCounts: number;
+        workload: string[]; workloadMounts: { Type: string; Source: string; Destination: string; RW: boolean }[];
+      };
+      assert.ok(child.stdout, JSON.stringify({ status: child.status, stderr: child.stderr, recorded }));
+      const receipt = JSON.parse(child.stdout) as { status: string; reason?: string; sha?: string };
+      return { status: child.status, receipt, launches, pushes, pulls, sha, probeCounts, workload, workloadMounts };
+    };
+    const expectedDenial = (result: ReturnType<typeof invoke>, reason: string) => {
+      assert.deepEqual(result.receipt, { status: 'denied', reason });
+      assert.deepEqual([result.status, result.launches, result.pushes, result.pulls], [1, 0, 0, 0]);
+    };
+    if (variant === 'host_preload' && existsSync(preload)) {
+      await withConnection(admin, async sql => {
+        assert.equal((await sql.query('DELETE FROM v2.approvals WHERE approval_id=$1', [request.approvalId])).rowCount, 1);
+      });
+      try { expectedDenial(invoke(), 'approval_required'); }
+      finally {
+        await withConnection(admin, sql => sql.query(`INSERT INTO v2.approvals
+          (scope_id,goal_id,plan_id,approval_id,callback_id,command_id,plan_digest,decision_sequence,body)
+          VALUES ($1,$2,$3,$4,$4,$5,$6,1,$7)`, [...keys, approval.approvalId, approval.commandId, digest, approval]));
+      }
+      const staleApproval = { ...approval, scopeEpoch: request.scopeEpoch - 1 };
+      const update = (body: unknown) => withConnection(admin, sql => sql.query(
+        'UPDATE v2.approvals SET body=$2 WHERE approval_id=$1', [request.approvalId, body]));
+      await update(staleApproval);
+      try { expectedDenial(invoke(), 'approval_required'); }
+      finally { await update(approval); }
+      const otherRequest = save('other.json', JSON.stringify({ ...request, repositoryId: 'f'.repeat(64) }));
+      expectedDenial(invoke({}, otherRequest), 'approval_required');
+      const tampered = save('tampered.json', JSON.stringify({ ...manifest, request: { ...request, sessionId: 'other-session' } }));
+      expectedDenial(invoke({ G5_MANIFEST_PATH: tampered }), 'policy_unavailable');
+      for (const name of Object.keys(env).filter(name => /^G5_(?!TEST_)/u.test(name))) {
+        const result = invoke({ [name]: '' });
+        assert.equal(result.receipt.reason, 'policy_unavailable', name);
+        expectedDenial(result, 'policy_unavailable');
+      }
+      for (const [name, value] of Object.entries({ G5_GITHUB_APP_ID: '5992877', G5_GITHUB_INSTALLATION_ID: '187497841',
+        G5_GITHUB_REPOSITORY_ID: '1476144937', G5_WORKLOAD_IMAGE: 'g5:latest', G5_EGRESS_IMAGE: 'g5-egress:latest',
+        G5_DAEMON_ID: 'daemon-other', G5_DOCKER_SOCKET: 'unix:///fixture/docker.sock', G5_CREDENTIAL_REF: 'other',
+        G5_CREDENTIAL_TENANT: canonicalDigest(productB),
+        G5_PG_CONFIG_PATH: save('bad-pg.json', JSON.stringify({ url: appUri.replace('v2_app_fixture', 'v2_provision') })),
+        G5_GITHUB_PRIVATE_KEY_PATH: save('bad.pem', 'invalid pem'), G5_TEST_PROBE_UNAVAILABLE: '1', G5_TEST_SHARE_HOME: '1',
+        G5_POLICY_PATH: save('wrong-policy.json', JSON.stringify({ ...fixtureDeployment, environmentId: 'other-environment' })) })) {
+        expectedDenial(invoke({ [name]: value }), 'policy_unavailable');
+      }
+      t.diagnostic('configuration matrix, missing/stale approval and different repository: zero launch/push/PR');
+    }
+    // Scheduler claims reference the approval row, so claim only after the denial matrix restores it.
+    await schedule();
+    const result = invoke();
+    t.diagnostic(JSON.stringify({ status: result.status, receipt: result.receipt, launches: result.launches,
+      pushes: result.pushes, pulls: result.pulls, probeCounts: result.probeCounts }));
+    assert.equal(result.launches, 1, 'production execution entry must launch once');
+    assert.ok(result.workload.includes(image));
+    assert.deepEqual(result.workloadMounts.filter(mount => mount.Type === 'bind'),
+      [{ Type: 'bind', Source: tree, Destination: '/repo', RW: true, Propagation: 'rprivate' }]);
+    assert.deepEqual(result.workloadMounts.filter(mount => mount.Type === 'volume').map(mount => mount.Destination),
+      ['/run/egress', '/run/turn-login']);
+    for (const mount of result.workloadMounts) assert.doesNotMatch(mount.Source + mount.Destination, /docker\.sock|app\.pem/u);
+    if (variant !== 'host_preload') {
+      assert.deepEqual(result.receipt, variant === 'host_preload_unsafe_diff' ? { status: 'denied', reason: 'workspace_path_denied' }
+        : { status: 'blocked', reason: 'stop_unconfirmed' });
+      assert.deepEqual([result.status, result.pushes, result.pulls], [1, 0, 0]);
+      const leases = await withConnection(admin, sql => sql.query('SELECT state FROM v2.leases'));
+      assert.deepEqual(leases.rows, [{ state: variant === 'host_preload_unsafe_diff' ? 'released' : 'stop_unconfirmed' }]);
+      if (variant === 'host_preload_descendant') {
+        assert.equal(result.probeCounts, 1);
+        const [record] = new ExecutionInventory(inventoryRoot).list();
+        assert.equal(record?.phase, 'quarantined');
+        assert.ok(record.stop?.outcome === 'stop_unconfirmed' && record.stop.reason === 'descendants_remaining');
+        const providerSlots = new ProviderSlots(env.G5_SLOT_PATH);
+        try { assert.equal(providerSlots.read('codex')?.state, 'quarantined'); }
+        finally { providerSlots.close(); }
+      }
+      return;
+    }
+    assert.deepEqual([result.status, result.pushes, result.pulls, result.probeCounts], [0, 1, 1, 1]);
+    assert.equal(result.receipt.status, 'published');
+    const inventory = new ExecutionInventory(inventoryRoot).list();
+    assert.equal(inventory.length, 1);
+    assert.equal(inventory[0]?.stop?.outcome, 'verified_stopped');
+    assert.equal(inventory[0]?.stop?.observation.hostProcesses, 0);
+    const db = new DatabaseSync(ledgerPath, { readOnly: true });
+    try {
+      const stored = db.prepare('SELECT prepared FROM g5_publish').get();
+      const prepared: unknown = JSON.parse(String(stored?.prepared));
+      assert.ok(prepared && typeof prepared === 'object' && 'sha' in prepared);
+      assert.equal(prepared.sha, result.sha);
+      assert.equal(result.receipt.sha, result.sha);
+    } finally { db.close(); }
+    assert.equal(execFileSync('git', ['-C', tree, 'diff-tree', '--no-commit-id', '-r', '--name-only', result.sha], { encoding: 'utf8' }), file + '\n');
+    const replay = invoke();
+    assert.deepEqual(replay.receipt, result.receipt);
+    assert.deepEqual([replay.status, replay.launches, replay.pushes, replay.pulls], [0, 1, 1, 1]);
+    t.diagnostic('new subprocess replay: same PR/SHA, cumulative launch/push/PR 1/1/1');
+    return;
+  }
+  const scheduled = await schedule();
+  const commitVerify = async () => {
+    const ownerContext = await resolveFixtureIdentity(app, seedOwner, journal);
+    await verifyWithLag(principals, ownerContext, context, event.path, controlGrant.grantId);
+    await assertVerifyBlocksScheduler(scheduler, context, scheduled);
+  };
   let entered!: () => void;
   const stageEntered = new Promise<void>(resolve => { entered = resolve; });
   let resume!: () => void;

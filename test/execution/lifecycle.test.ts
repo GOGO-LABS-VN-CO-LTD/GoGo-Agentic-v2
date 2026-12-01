@@ -1,14 +1,25 @@
 // Unit tests with a scripted Docker client. Real Docker behaviour is proven only by the
 // integration-g5-stop shard (test/integration/execution-stop.test.ts).
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
+import type { AgentExecution, Lease } from '../../src/contracts/domain.ts';
+import type { TenantContext } from '../../src/contracts/identity.ts';
+import { g5GuestProbe } from '../../src/execution/internal/host-processes.ts';
 import { ExecutionInventory } from '../../src/execution/internal/inventory.ts';
 import { boundedLimits, ProcessLifecycle, redactOutput } from '../../src/execution/internal/process-lifecycle.ts';
+import { InventoryStopAuthority } from '../../src/execution/internal/saved-work.ts';
+import { WorkspaceLeaseCoordinator } from '../../src/execution/internal/workspace-leases.ts';
+import type { WorkspaceBinding } from '../../src/execution/internal/worktrees.ts';
+import type { Sql } from '../../src/persistence/postgres.ts';
+import { worker } from '../contracts/fixtures.ts';
+import { runGuestScan } from '../integration/fixtures/g5-guest.ts';
 import { codexSample } from '../reasoning/codex-sample.ts';
 import { executionRequest, fixtureAdmission, gogoTenant, productBTenant } from './fixtures.ts';
 
@@ -27,6 +38,53 @@ function harness(t: { after(fn: () => void): void }, faults?: Parameters<typeof 
   return { dir, slots, inventory, fake, config, probes, lifecycle: new ProcessLifecycle(fake.client, slots, inventory, config) };
 }
 const spec = { tenant: gogoTenant, argv: ['node', '/opt/g5-fixture/g5-workload.ts', 'graceful'] };
+
+void test('G5 guest scan keeps the lease and slot quarantined when a descendant survives removal', async t => {
+  const h = harness(t);
+  const request = executionRequest({ repositoryId: 'a'.repeat(64) });
+  const probe = g5GuestProbe('fixture-colima', h.config.daemonId, bootId, h.dir);
+  const execute = childProcess.execFileSync;
+  const mock = t.mock.method(childProcess, 'execFileSync', (binary: string, args: string[], options: { input: string }) => {
+    if (binary !== 'fixture-colima') return execute(binary, args, options);
+    if (args[9] === 'count') assert.equal(h.fake.containers.size, 0);
+    return runGuestScan(args, options.input, h.dir, true);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  const lifecycle = new ProcessLifecycle(h.fake.client, h.slots, h.inventory, { ...h.config, processProbe: probe });
+  const started = await lifecycle.start(fixtureAdmission(request), spec);
+  assert.ok(started.kind === 'running', JSON.stringify(started));
+  const stop = await lifecycle.stop(started.process);
+  assert.equal(stop.outcome, 'stop_unconfirmed');
+  assert.ok(stop.outcome === 'stop_unconfirmed' && stop.reason === 'descendants_remaining', JSON.stringify(stop));
+  assert.equal(h.inventory.list()[0]?.phase, 'quarantined');
+  assert.equal(h.slots.read('codex')?.state, 'quarantined');
+  assert.equal(h.slots.claim('codex', productBTenant, 'replacement', randomUUID()), null);
+
+  const { path, leaseId, leaseEpoch, worktreeId, repositoryId, sessionId, invocationId, planDigest, scopeEpoch } = request;
+  const binding: WorkspaceBinding = { version: 1, path, leaseId, leaseEpoch, worktreeId, repositoryId, sessionId,
+    queueId: 'g5', credentialRef: 'g5', canonicalRef: 'refs/heads/main', baseOid: 'a'.repeat(40), allowedPathsDigest: 'b'.repeat(64) };
+  const execution: AgentExecution = { version: 1, path, planDigest, scopeEpoch, leaseEpoch, sessionId, invocationId,
+    agentId: 'g5', state: 'running', fixRoundId: null, requestedModel: { provider: 'codex', model: 'sol', family: 'gpt' },
+    servedModel: null, isolation: { version: 1, scope: path.scope, queueId: binding.queueId, credentialId: binding.credentialRef,
+      repositoryId, worktreeId, leaseId } };
+  let lease: Lease = { version: 1, path, leaseId, worktreeId, holder: worker, epoch: leaseEpoch, scopeEpoch, state: 'held',
+    acquiredAt: new Date(0).toISOString(), expiresAt: new Date(120_000).toISOString() };
+  const sql: Sql = { query(statement, params) {
+    if (statement.includes('SELECT pg_advisory')) return Promise.resolve({ rows: [], rowCount: 1 });
+    if (statement.includes('SELECT body, state FROM v2.leases')) return Promise.resolve({ rows: [{ body: lease, state: lease.state }], rowCount: 1 });
+    if (statement.includes('SELECT body FROM v2.executions')) return Promise.resolve({ rows: [{ body: execution }], rowCount: 1 });
+    assert.match(statement, /UPDATE v2\.leases SET state=\$5/);
+    lease = params?.[5] as Lease;
+    assert.equal(params?.[4], lease.state);
+    return Promise.resolve({ rows: [], rowCount: 1 });
+  } };
+  const context = { principal: { scope: path.scope } } as TenantContext;
+  const leases = new WorkspaceLeaseCoordinator({ run: (_context, _operation, work) => work(sql) }, context,
+    new InventoryStopAuthority(h.inventory), { assertEvidence: () => assert.fail('unexpected saved-work evidence') });
+  assert.equal(await leases.recordStop(binding, stop), 'blocked');
+  assert.equal(lease.state, 'stop_unconfirmed');
+});
 
 void test('G5 unit: maintenance holding the provider lock makes a fixture start busy with zero Docker calls', async t => {
   const h = harness(t);

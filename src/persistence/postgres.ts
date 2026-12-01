@@ -29,6 +29,8 @@ let reservedConnections = 0;
 type PoolConfig = {
   connectionString: string;
   max: number;
+  allowExitOnIdle?: boolean;
+  connectionTimeoutMillis?: number;
   statement_timeout: number;
   idle_in_transaction_session_timeout: number;
 };
@@ -46,11 +48,12 @@ function hasPool(value: unknown): value is { Pool: new (config: PoolConfig) => D
 }
 
 // The driver is loaded only in processes that open PostgreSQL connections.
-export function postgresPool(connectionString: string, max: number): ConnectionPool {
+export function postgresPool(connectionString: string, max: number,
+  options?: Pick<PoolConfig, 'allowExitOnIdle' | 'connectionTimeoutMillis'>): ConnectionPool {
   if (!Number.isInteger(max) || max < 1 || reservedConnections + max > applicationPoolCap) return deny('invalid_pool_cap');
   const driver: unknown = requirePackage('pg');
   if (!hasPool(driver)) return deny('invalid_pg_driver');
-  const pool = new driver.Pool({ connectionString, max, statement_timeout: 30_000,
+  const pool = new driver.Pool({ ...options, connectionString, max, statement_timeout: 30_000,
     idle_in_transaction_session_timeout: idleTransactionTimeoutMs });
   // pg removes the failed idle client before emitting this event on the pool.
   pool.on('error', () => process.emitWarning('PostgreSQL idle client disconnected', { code: 'V2_PG_IDLE_CLIENT' }));

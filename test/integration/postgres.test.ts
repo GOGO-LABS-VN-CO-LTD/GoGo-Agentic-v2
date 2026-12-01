@@ -1,5 +1,6 @@
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import type { PgContainer } from './pg-fixture.ts';
+import { sourceRevocationCases } from './source-revocation.ts';
 import { goalEvidenceProofCases } from './goal-evidence-proof.ts';
 import { planSourceCases } from './plan-source.ts';
 import { githubEffectGuardCases } from './github-effect-guard.ts';
@@ -6651,5 +6652,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
         await fixture.retireClaim();
       }
     }
+  });
+
+  await t.test('Source revocation at PG citation replay', async subtest => {
+    const caseAdmin = pool('test');
+    const caseApp = pool('test', 'app');
+    const caseRecovery = pool('test', 'recovery');
+    subtest.after(async () => { await Promise.all([close(caseAdmin), close(caseApp), close(caseRecovery)]); });
+    await sourceRevocationCases(subtest, caseAdmin, caseApp, caseRecovery, journal);
   });
 });

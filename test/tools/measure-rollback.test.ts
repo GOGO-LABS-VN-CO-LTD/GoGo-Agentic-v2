@@ -101,6 +101,16 @@ for (const mode of ['normal', 'forced'] as const) {
       assertEvidenceError(run(input), new RegExp(`${kind} snapshot bytes differ`));
     });
   }
+
+  void test(`${mode}: rejects journal snapshot references reused for a changed offset`, t => {
+    const { dir, run, withCopiedState } = fixture(t, mode);
+    const input = withCopiedState();
+    writeFileSync(join(dir, copiedState.offset.before_v1_restart), snapshotBytes.offset.replace('42', '43'));
+    input.copied_state.offset = { ...input.copied_state.journal };
+    const result = run(input);
+    t.diagnostic(JSON.stringify({ exitCode: result.status, stdout: result.stdout, stderr: result.stderr }));
+    assertEvidenceError(result, /offset snapshot reference reuses a file from another pair/);
+  });
 }
 
 void test('rejects a negative both-down interval even with matching snapshots', t => {

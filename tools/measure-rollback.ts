@@ -51,6 +51,7 @@ runCheck(() => {
       throw new Error(`Missing rollback evidence: ${name} requires a nonempty local artifact (${reference})`);
     }
   }
+  const seenSnapshots = new Set<string>();
   for (const [name, pair] of Object.entries(observation.copied_state)) {
     const beforePath = resolve(observationDir, pair.before_handover);
     const restartPath = resolve(observationDir, pair.before_v1_restart);
@@ -59,9 +60,16 @@ runCheck(() => {
     if (!before?.isFile() || !restart?.isFile()) {
       throw new Error(`Missing rollback evidence: ${name} requires two local snapshot files`);
     }
-    if (before.dev === restart.dev && before.ino === restart.ino) {
+    const beforeIdentity = `${before.dev}:${before.ino}`;
+    const restartIdentity = `${restart.dev}:${restart.ino}`;
+    if (beforeIdentity === restartIdentity) {
       throw new Error(`Invalid rollback evidence: ${name} snapshot references point to the same file`);
     }
+    if (seenSnapshots.has(beforeIdentity) || seenSnapshots.has(restartIdentity)) {
+      throw new Error(`Invalid rollback evidence: ${name} snapshot reference reuses a file from another pair`);
+    }
+    seenSnapshots.add(beforeIdentity);
+    seenSnapshots.add(restartIdentity);
     if (!readFileSync(beforePath).equals(readFileSync(restartPath))) {
       throw new Error(`Invalid rollback evidence: ${name} snapshot bytes differ`);
     }

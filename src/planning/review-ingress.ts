@@ -8,7 +8,7 @@ import type { TenantContext, TelegramAddress } from '../contracts/identity.ts';
 import type { OperationId } from '../contracts/policy.ts';
 import { deny, digest, EvidenceRefSchema, GoalPathSchema, id, ProductSchema, sameScope, sameSubject } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
-import { deliverNext, goalKey, loadPlan, lockGoal, readGoalOwner, reviewRevisionCurrent, reviewSourceCurrent } from '../persistence/commands.ts';
+import { deliverNext, goalKey, intakeCancelled, loadPlan, lockGoal, readGoalOwner, reviewRevisionCurrent, reviewSourceCurrent } from '../persistence/commands.ts';
 import type { Command, CommandAuthority } from '../persistence/commands.ts';
 import { goalResource, ingressRequest } from '../persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
@@ -114,7 +114,7 @@ export class OwnerReview {
     const head = await lockGoal(sql, path);
     const goal = await readGoalOwner(sql, path);
     if (!sameSubject(goal.owner, context.principal.subject)) return deny('goal_owner_required');
-    const phase = head.workflow_phase ?? 'intake';
+    const phase = intakeCancelled(head) ? 'cancelled' : head.workflow_phase ?? 'intake';
     if (!head.plan_id) return { phase, revision: head.revision, scopeEpoch: head.scope_epoch, plan: null };
     const { plan } = await loadPlan(sql, context, path, head);
     const lineage = plan.planning.parent;

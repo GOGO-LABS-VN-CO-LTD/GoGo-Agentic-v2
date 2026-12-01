@@ -10,6 +10,12 @@ V2 plans and decisions pin `canonicalizationVersion: 1`. SHA-256 hashes UTF-8 JS
 
 The V1 importer hashes the original plan bytes and canonical V1 manifest, then verifies their combined approval digest. A V1 manifest with an omitted runtime digest version means algorithm 1. Algorithm 1 uses the supplied source content digest or the full effective runtime digest. Algorithm 2 hashes effective execution config and omits only the six V1 operational topic keys. Fixture vectors use the V1 validated repo ACL/role, Owner ACL, model route and review-only manifest shape with scrubbed IDs, paths and credential references. Supplied raw plan and manifest bytes, actor, algorithm and all historical finding references are retained. Import eligibility requires mapped and independently resolved actor, tenant, scope, revision, risk and policy equivalence. A validated archive remains a historical record. V2-027 must prove eligibility against its trusted mapping and current policy before issuing any active V2 authority. Missing proof requires fresh Owner approval.
 
+### V1 import pin custody
+
+Before importing, a database migration operator provisions `v2.v1_import_manifest_pins` from the independently approved migration inventory. Each row contains the SHA-256 of the canonical V1 import manifest (excluding `journal`) and the canonical V2 Goal row and body bytes from the approved target snapshot. Obtain these values through the reviewed migration inventory and target snapshot process. Computing a pin solely from the archive offered for import defeats the trust check. The importer accepts the archive and target path, and PostgreSQL resolves the pin from the registry. The app role has no registry write privileges.
+
+The receipt writer checks the pinned source and the current Goal, head, plan and deployment policy before setting `eligible`. A receipt can move from `eligible` to `history_only`. Re-imports preserve `history_only` and reject conflicting receipt contents. Migration 0043 preserves existing receipt rows. Audit pre-0043 receipts against independently approved evidence before relying on their disposition.
+
 ## Definition of Done by contract
 
 Tests are named by the prefixes in `test/contracts/*.test.ts`.

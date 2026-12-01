@@ -1,3 +1,4 @@
+import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import assert from 'node:assert/strict';
 import type { Client } from '@temporalio/client';
 import { canonicalDigest, canonicalize, sha256 } from '../../src/contracts/digests.ts';
@@ -64,7 +65,7 @@ export async function productBCliCase(db: ConnectionPool, app: ConnectionPool, j
   let redriveGrant = 'read';
   const policy: IngressPolicy = { gate: new PolicyGate(principals), grant: (_context, request) =>
     Promise.resolve(grants.get(request.operation === 'goal.create' ? 'create' : request.operation === 'goal.redrive' ? redriveGrant : 'read')) };
-  const commands = new Commands(principals.transactions, policy);
+  const commands = new Commands(principals.transactions, policy, emptyGoalIntake);
   const goal: Goal = { version: 1, path, environmentId: fixtureDeployment.environmentId, owner: subject, phase: 'intake',
     workflowSequence: 0, projectionLag: 0, objective: 'Scoped synthetic arrival', createdAt: '2026-01-01T00:00:00Z' };
   const command = { kind: 'create_goal', commandId: 's4a-b-create', eventId: 's4a-b-event', correlationId: 's4a-b-create',

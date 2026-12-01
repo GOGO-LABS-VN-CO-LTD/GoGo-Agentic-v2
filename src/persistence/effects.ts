@@ -22,6 +22,7 @@ import { transactionIO, withTimeout } from './postgres.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
 import { assertControlGrant, databaseTime, goalKey, loadPlan, lockGoal, reasoningTrigger, resolvePlanBindings } from './commands.ts';
 import type { PlanState, ResolvePlanDigests } from './commands.ts';
+import { requireGitHubEffect } from './github-effect-guard.ts';
 import { ingressRequest } from './ingress-policy.ts';
 import type { IngressPolicy } from './ingress-policy.ts';
 import { PolicyProofDenied } from './policy.ts';
@@ -450,6 +451,7 @@ export class Effects {
     }
     const lockedLease = await this.#lockLease(sql, attempt, lease.leaseId);
     if (!await this.#leaseCurrent(sql, lockedLease, lease.epoch)) return deny('stale_lease_or_execution');
+    requireGitHubEffect(context, checkedIntent, live.plan, args, authority.currentRepositoryRevision);
     return { invocation: invocation.invocationId, businessGrant, reasoning, expiresAt: reasoning?.expiresAt ?? apiWindowExpiry,
       lease: { leaseId: lease.leaseId, leaseEpoch: lease.epoch }, authority, verifiedBaseRevision: refresh };
   }

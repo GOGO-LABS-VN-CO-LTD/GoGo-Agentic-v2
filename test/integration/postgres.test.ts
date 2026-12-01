@@ -3,6 +3,7 @@ import type { PgContainer } from './pg-fixture.ts';
 import { sourceRevocationCases } from './source-revocation.ts';
 import { goalEvidenceProofCases } from './goal-evidence-proof.ts';
 import { planSourceCases } from './plan-source.ts';
+import { copiedStateRehearsalCases } from './copied-state-rehearsal.ts';
 import { githubEffectGuardCases } from './github-effect-guard.ts';
 import { untrustedInputCases } from './untrusted-input.ts';
 import { findingClosureCases } from './finding-closure.ts';
@@ -424,6 +425,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   };
   await restoreMain('test', head => Promise.resolve(assert.equal(head.sequence, 0)));
   await planSourceCases(t, admin, app, journal);
+  await copiedStateRehearsalCases(t, admin, app, journal);
   await t.test('#14 binds handoff reassignment through Commands.execute', st => handoffBindPostgresCase(st, admin, app, journal));
   await successorCriticCases(t, admin, app, journal);
   await findingClosureCases(t, admin, app, journal);

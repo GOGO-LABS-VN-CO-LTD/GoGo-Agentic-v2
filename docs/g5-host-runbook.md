@@ -327,11 +327,20 @@ Cài production inventory pin tại `/etc/gogo/brain/inventory-pin.json`, file r
 
 Dùng đúng cặp image `1.32.2` với digest từ release. [Temporal pins](../src/temporal/topology.ts)
 
-Mount hai file `temporal_persistence.password` và `temporal_visibility.password` read-only. Kiểm UID của schema tool đọc được file. Chạy script cùng `temporal-sql-tool` và `psql` trên private network của PostgreSQL.
+Build image chạy schema từ thư mục repo. Đặt `TEMPORAL_SCHEMA_IMAGE` bằng ref đầy đủ kèm digest ở liên kết trên. Image bổ sung PostgreSQL 17 client để script đọc version qua `psql`.
 
 ```sh
-G5_TEMPORAL_DB_HOST=pg G5_TEMPORAL_DB_PORT=5432 \
-  sh deploy/g5/temporal-schema.sh /run/secrets/temporal
+docker build --build-arg TEMPORAL_SCHEMA_IMAGE="$TEMPORAL_SCHEMA_IMAGE" \
+  -f deploy/g5/temporal/schema-tools.Dockerfile -t g5-temporal-schema deploy/g5/temporal
+```
+
+Đặt `TEMPORAL_SECRETS_DIR` bằng đường dẫn tuyệt đối tới thư mục chứa `temporal_persistence.password` và `temporal_visibility.password`. Kiểm UID của schema tool đọc được hai file. Đặt `PG_NETWORK` bằng tên private network có PostgreSQL tại `pg:5432`.
+
+```sh
+docker run --rm --network "$PG_NETWORK" -e G5_TEMPORAL_DB_HOST=pg \
+  -v "$PWD/deploy/g5/temporal-schema.sh:/tmp/temporal-schema.sh:ro" \
+  -v "$TEMPORAL_SECRETS_DIR:/run/secrets/temporal:ro" \
+  g5-temporal-schema sh /tmp/temporal-schema.sh /run/secrets/temporal
 ```
 
 Script in version hiện có của từng database, chạy setup ở version `0.0` cho database trống và update từ cây `versioned` tương ứng. Nếu persistence đã xong mà visibility còn trắng, chạy lại cùng script và hai secret file. Script đọc version từng DB trước khi quyết định bước tiếp theo. Nếu metadata dở dang hoặc version lệch pin, dừng và giữ output cùng PGDATA để đối chiếu.

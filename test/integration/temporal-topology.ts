@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { PassThrough, Readable } from 'node:stream';
 import { text } from 'node:stream/consumers';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
@@ -174,8 +175,8 @@ export function buildTopologyPostgres() {
   return new LoopbackPostgres().withDatabase('test').withNetworkAliases(dbHost).withResourcesQuota(CONTAINER_QUOTA);
 }
 
-export function buildSchemaTools() {
-  return new GenericContainer(TEMPORAL_SCHEMA_IMAGE).withResourcesQuota(CONTAINER_QUOTA)
+export function buildSchemaTools(container = new GenericContainer(TEMPORAL_SCHEMA_IMAGE)) {
+  return container.withResourcesQuota(CONTAINER_QUOTA)
     .withEntrypoint(['/bin/sh', '-c']).withCommand(['echo schema-tool-ready; sleep 120'])
     .withWaitStrategy(withStartupLogTail(Wait.forLogMessage('schema-tool-ready')));
 }
@@ -307,7 +308,10 @@ async function startPilotTopology(t: TestContext, shutdown: Close[]) {
     }
   });
   const script = await readFile(new URL('../../deploy/g5/temporal-schema.sh', import.meta.url), 'utf8');
-  const tools = await buildSchemaTools().withNetwork(network).withEnvironment({ G5_TEMPORAL_DB_HOST: dbHost })
+  const schemaImage = await GenericContainer.fromDockerfile(
+    fileURLToPath(new URL('../../deploy/g5/temporal/', import.meta.url)), 'schema-tools.Dockerfile',
+  ).withBuildArgs({ TEMPORAL_SCHEMA_IMAGE }).build();
+  const tools = await buildSchemaTools(schemaImage).withNetwork(network).withEnvironment({ G5_TEMPORAL_DB_HOST: dbHost })
     .withCopyContentToContainer([
       { target: '/tmp/temporal-schema.sh', content: script },
       ...Object.entries(passwords).map(([database, content]) => ({ target: '/tmp/' + database + '.password', content })),

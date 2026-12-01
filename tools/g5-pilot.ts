@@ -175,6 +175,15 @@ async function custodyPresent(config: PilotConfig) {
   return log;
 }
 
+async function requireCommittedInventoryPin(admin: ConnectionPool, state: Awaited<ReturnType<typeof gateState>>,
+  pin: Awaited<ReturnType<typeof readBrainInventoryPin>>) {
+  const { rows } = await withConnection(admin, sql => sql.query(`SELECT 1 FROM v2.brain_inventory_receipts
+    WHERE proof_id=$1 AND environment_id=$2 AND inventory_digest=$3 AND key_id=$4
+      AND incarnation=$5 AND verifier_login=$6`,
+  [state.proof, pin.environmentId, pin.inventoryDigest, pin.keyId, state.incarnation, loginNames.verifier]));
+  requireCheck(!state.restore_required && rows.length === 1, 'inventory_committed_pin');
+}
+
 export async function recoverPilot(config: PilotConfig, admin: ConnectionPool, recoveryPool: ConnectionPool,
   verifier: ConnectionPool, testInventoryPinPath?: string) {
   const options = testInventoryPinPath === undefined ? undefined : { testInventoryPinPath };
@@ -189,14 +198,11 @@ export async function recoverPilot(config: PilotConfig, admin: ConnectionPool, r
     await journal.initialize();
   }
   const head = await journal.head();
-  requireCheck(!state.pending && matchesHead(state.head, head), 'recovery_head');
+  requireCheck(!state.pending, 'recovery_head');
 
   if (state.is_open) {
-    const { rows } = await withConnection(admin, sql => sql.query(`SELECT 1 FROM v2.brain_inventory_receipts
-      WHERE proof_id=$1 AND environment_id=$2 AND inventory_digest=$3 AND key_id=$4
-        AND incarnation=$5 AND verifier_login=$6`,
-    [state.proof, pin.environmentId, pin.inventoryDigest, pin.keyId, state.incarnation, loginNames.verifier]));
-    requireCheck(!state.restore_required && rows.length === 1, 'inventory_committed_pin');
+    requireCheck(matchesHead(state.head, head), 'recovery_head');
+    await requireCommittedInventoryPin(admin, state, pin);
   } else {
     const recovery = new Recovery(recoveryPool, journal, options);
     const receipt = await recovery.restore(request => loadBrainFirstInventory(verifier, request, {
@@ -287,10 +293,11 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
       await verifiedIdentity(config, 'owner');
       await verifiedIdentity(config, 'worker');
     });
-    await check('inventory_pin', async () => {
+    const pin = await check('inventory_pin', async () => {
       const pin = await readBrainInventoryPin(testInventoryPinPath);
       requireCheck(pin.environmentId === config.environmentId, 'inventory_environment');
       verifyBrainInventory(await readFile(config.inventory.artifact), await readFile(config.inventory.signature), pin);
+      return pin;
     });
     const [adminUrl, migrateUrl, provisionUrl, controlUrl, verifierUrl] =
       await check('commission_dsns', () => Promise.all([
@@ -321,6 +328,10 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
         });
         await check('migration', () => migrate(pool(migrateUrl.href)));
         await check('app_login', () => requireG5AppLogin(app));
+        await check('recovery_commission', async () => {
+          const state = await gateState(recovery);
+          if (state.is_open) await requireCommittedInventoryPin(admin, state, pin);
+        });
         await check('provision', () => provisionPilot(pool(provisionUrl.href), config));
         await check('temporal_config', () => renderTemporalConfig(config.temporal, readPilotSecret));
         const head = await check('recovery_commission', () =>

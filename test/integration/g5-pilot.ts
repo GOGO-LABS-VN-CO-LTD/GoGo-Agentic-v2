@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
-import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
+import { FileDenialJournal, genesis, Recovery } from '../../src/persistence/journal.ts';
 import { PrincipalBroker } from '../../src/persistence/principal-broker.ts';
 import { migrate, postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
@@ -33,18 +33,18 @@ export async function pilotFiles(t: TestContext, adminUrl: string) {
     await writeFile(path, content, { mode: 0o600 });
     return path;
   }
-  const binding = async (role: 'owner' | 'worker') => {
+  const binding = async (role: 'owner' | 'worker', name: string = role) => {
     const channel = role === 'owner' ? 'cli' : 'worker';
-    const subject = { actorId: role + '-actor', principalId: role + '-principal' };
-    const externalId = role + '-external';
+    const subject = { actorId: name + '-actor', principalId: name + '-principal' };
+    const externalId = name + '-external';
     const claims = { channel, externalId, sessionId: role + '-session', subject, scope,
       environmentId: deployment.environmentId, policyDigest: deployment.policyDigest,
       expiresAt: new Date(Date.now() + 15 * 60_000).toISOString() };
     const pair = generateKeyPairSync('ed25519');
     const signature = sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), pair.privateKey).toString('base64url');
     return { subject, externalId, epoch: 1,
-      proofFile: await file(role + '.json', JSON.stringify({ claims, signature })),
-      publicKeyFile: await file(role + '.pub', pair.publicKey.export({ type: 'spki', format: 'pem' })) };
+      proofFile: await file(name + '.json', JSON.stringify({ claims, signature })),
+      publicKeyFile: await file(name + '.pub', pair.publicKey.export({ type: 'spki', format: 'pem' })) };
   };
   const { artifact, signature, testPinPath } = inventory.files;
   const custody = { directory: join(directory, 'custody'), witness: join(directory, 'witness.json'),
@@ -63,12 +63,14 @@ export async function pilotFiles(t: TestContext, adminUrl: string) {
     ...deployment, scope, identities: { owner: await binding('owner'), worker: await binding('worker') },
     database, custody, inventory: { artifact, signature },
   };
-  return { directory, config, file, async run(this: void, command: 'commission' | 'doctor', temporal: PilotConfig['temporal']) {
+  return { directory, config, file, binding, testPinPath, async run(this: void,
+    command: 'commission' | 'doctor', temporal: PilotConfig['temporal'],
+    overrides: Partial<Pick<PilotConfig, 'identities' | 'inventory'>> = {}, pinPath = testPinPath) {
     const configPath = await file(command + '.json', JSON.stringify({
-      ...config, temporal, ...(command === 'doctor' && { database: { app: database.app, recovery: database.recovery } }),
+      ...config, ...overrides, temporal, ...(command === 'doctor' && { database: { app: database.app, recovery: database.recovery } }),
     }));
     const { stdout } = await exec(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
-      testPinPath, command, configPath]);
+      pinPath, command, configPath]);
     return JSON.parse(stdout) as Record<string, unknown>;
   } };
 }
@@ -187,4 +189,66 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
   assert.deepEqual(await run('commission', temporal), first);
   assert.deepEqual(await run('doctor', temporal), doctor);
   t.diagnostic('PASS-after: ledger, signed head, two principals, one visible receipt, one foreign receipt filtered');
+  await pgPilotRegressionCases(t, admin, files, temporal);
+}
+
+export async function pgPilotRegressionCases(t: TestContext, admin: ConnectionPool, files: PilotFiles,
+  temporal: PilotConfig['temporal']) {
+  const { config, run } = files;
+  const inspect = (statement: string, args?: unknown[]) => withConnection(admin, sql => sql.query(statement, args));
+
+  await t.test('F-01 failed commission preserves revoked app and control CONNECT', async () => {
+    const acl = async () => (await inspect(`SELECT
+      has_database_privilege('g5_exec_app', current_database(), 'CONNECT') AS app,
+      has_database_privilege('g5_control', current_database(), 'CONNECT') AS control`)).rows;
+    const { rows } = await inspect("SELECT quote_ident(current_database()) AS name");
+    const database = String(rows[0]?.name);
+    await inspect(`REVOKE CONNECT ON DATABASE ${database} FROM g5_exec_app, g5_control`);
+    try {
+      assert.deepEqual(await acl(), [{ app: false, control: false }]);
+      await assert.rejects(run('commission', {
+        ...temporal, persistence: { ...temporal.persistence, passwordFile: join(files.directory, 'missing.password') },
+      }), /database_logins|temporal_config/u);
+      assert.deepEqual(await acl(), [{ app: false, control: false }]);
+    } finally {
+      await inspect(`GRANT CONNECT ON DATABASE ${database} TO g5_exec_app, g5_control`);
+    }
+  });
+
+  await t.test('F-03 rejected replacement pin leaves new Owner unbound', async () => {
+    const replacement = await signedInventory();
+    try {
+      const owner = await files.binding('owner', 'replacement-owner');
+      const { artifact, signature, testPinPath } = replacement.files;
+      await assert.rejects(run('commission', temporal, {
+        identities: { ...config.identities, owner }, inventory: { artifact, signature },
+      }, testPinPath), /inventory_committed_pin/u);
+      const args = [scopeKey(scope), owner.subject.principalId];
+      assert.equal((await inspect('SELECT 1 FROM v2.identity_bindings WHERE scope_id=$1 AND principal_id=$2', args)).rowCount, 0);
+      assert.equal((await inspect('SELECT 1 FROM v2.memberships WHERE scope_id=$1 AND principal_id=$2', args)).rowCount, 0);
+    } finally { await replacement.close(); }
+  });
+
+  await t.test('F-02 commission replays a signed suffix before reopening a closed gate', async () => {
+    const journal = new FileDenialJournal(config.custody.directory, config.custody.witness, await readFile(config.custody.keyFile));
+    const denial = { kind: 'tombstone_document', commandId: 'restore-suffix', scope,
+      brainId: 'pilot-brain', targetId: 'pilot-document' } as const;
+    const recovery = postgresPool((await readFile(config.database.recovery, 'utf8')).trim(), 1);
+    try {
+      await new Recovery(recovery, journal).apply({ ...denial, commandId: 'restore-prefix', targetId: 'older-document' });
+      await withConnection(recovery, sql => sql.query('SELECT * FROM v2.begin_brain_inventory_restore()'));
+    } finally { await recovery.end(); }
+    const before = await journal.head();
+    assert.ok(before.sequence > genesis.sequence);
+    await journal.append(denial, before);
+    const head = await journal.head();
+    assert.equal(head.sequence, before.sequence + 1);
+    assert.deepEqual((await inspect('SELECT is_open, watermark::text, head FROM v2.recovery_gate WHERE singleton')).rows,
+      [{ is_open: false, watermark: String(before.sequence), head: before.hash }]);
+    assert.deepEqual((await run('commission', temporal)).head, head);
+    assert.deepEqual((await inspect('SELECT is_open, watermark::text, head FROM v2.recovery_gate WHERE singleton')).rows,
+      [{ is_open: true, watermark: String(head.sequence), head: head.hash }]);
+    assert.deepEqual((await inspect('SELECT command_id, entry_hash FROM v2.denials WHERE sequence=$1', [head.sequence])).rows,
+      [{ command_id: denial.commandId, entry_hash: head.hash }]);
+  });
 }

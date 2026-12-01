@@ -88,8 +88,11 @@ BEGIN
 
   EXECUTE format('REVOKE CONNECT, TEMPORARY ON DATABASE %I FROM PUBLIC', current_database());
   EXECUTE format('GRANT CREATE ON DATABASE %I TO v2_owner', current_database());
-  EXECUTE format('GRANT CONNECT ON DATABASE %I TO %s', current_database(),
-    (SELECT string_agg(quote_ident(name), ',') FROM jsonb_object_keys(login_roles) AS name));
+  -- Once migrated, database admission belongs to the restore custodian.
+  IF to_regclass('public.v2_migration_history') IS NULL THEN
+    EXECUTE format('GRANT CONNECT ON DATABASE %I TO %s', current_database(),
+      (SELECT string_agg(quote_ident(name), ',') FROM jsonb_object_keys(login_roles) AS name));
+  END IF;
   REVOKE CREATE ON SCHEMA public FROM PUBLIC;
   GRANT CREATE ON SCHEMA public TO v2_owner;
   CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;

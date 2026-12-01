@@ -332,9 +332,43 @@ export async function g5PilotDispatchCase(t: TestContext) {
         WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)`, keys)).rows, [{ task_id: prepared.taskPath.taskId,
         plan_digest: card.planDigest, scope_epoch: prepared.scopeEpoch, approval_id: approvalId, request_id: requestId }]);
       const sha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-      t.diagnostic(JSON.stringify({ sha, command: 'npm run test:temporal-lifecycle:it', verdict: 'PASS-after',
+      t.diagnostic(JSON.stringify({ sha, command: 'npm run test:temporal-lifecycle:it', verdict: '#245 dispatch passed',
         staleDigest: { previousDigest, rejection }, beforeOrderedAdmission: null,
         beforeClaim: { leaseGateRows: 0, leases: 0, launches: 0 }, receipt: expected }));
+      await t.test('#246 export writes a request and manifest for the durably claimed task', async subtest => {
+        const args = [path.goalId, card.planDigest, String(prepared.scopeEpoch)];
+        const command = ['node', '--import', 'tsx', '--import', './' + preload, 'tools/g5-pilot.ts',
+          'export', '<pilot-config>', ...args].join(' ');
+        subtest.diagnostic(JSON.stringify({ sha, command, claim: expected }));
+        const result = await cli('export', ...args).catch((error: unknown) => {
+          const failure = error as { code?: number | string; stderr?: string };
+          // Log only the known base verdict. stderr may contain fixture configuration.
+          subtest.diagnostic(JSON.stringify({ exit: failure.code,
+            verdict: failure.stderr?.trim() === 'usage' ? 'usage' : 'export_failed' }));
+          assert.fail('export did not produce a request and manifest after the durable claim');
+        });
+        const { requestFile: exportedRequest, manifestFile } = z.object({
+          requestFile: z.string().min(1), manifestFile: z.string().min(1),
+        }).parse(result);
+        const exported = ExecutionRequestSchema.parse(await readJson(exportedRequest));
+        const manifest = z.object({
+          request: ExecutionRequestSchema, workspace: WorkspaceManifestEntrySchema,
+        }).parse(await readJson(manifestFile));
+        assert.deepEqual(manifest.request, exported);
+        assert.deepEqual(exported.path.scope, prepared.taskPath.scope);
+        assert.equal(exported.path.goalId, prepared.taskPath.goalId);
+        assert.equal(exported.path.planId, prepared.taskPath.planId);
+        assert.equal(exported.path.taskId, prepared.taskPath.taskId);
+        assert.equal(exported.planDigest, card.planDigest);
+        assert.equal(exported.scopeEpoch, prepared.scopeEpoch);
+        assert.equal(exported.approvalId, approvalId);
+        assert.equal(exported.repositoryId, prepared.repositoryId);
+        assert.equal(exported.sessionId, service.context.sessionId);
+        assert.deepEqual(exported.write, prepared.write);
+        assert.equal(manifest.workspace.repositoryId, prepared.repositoryId);
+        assert.equal(manifest.workspace.worktreeId, exported.worktreeId);
+        assert.deepEqual(manifest.workspace.allowedPaths, [prepared.write.file]);
+      });
     } finally { await app.end(); }
   });
 }

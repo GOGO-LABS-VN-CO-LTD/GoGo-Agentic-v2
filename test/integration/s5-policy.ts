@@ -2364,7 +2364,7 @@ export async function registryGate(f: Fixture, signal: AbortSignal) {
   assert.deepEqual(ofClass('unwired'), Object.keys(S5_UNWIRED).sort());
   assert.deepEqual(ofClass('fail_closed'), ['plan.answer']);
   assert.deepEqual(ofClass('entry'), registry.filter(operation => !(operation in S5_UNWIRED) && operation !== 'plan.answer'));
-  assert.equal(ofClass('entry').length, 42);
+  assert.equal(ofClass('entry').length, 43);
   const failures: string[] = [];
   for (const [operation, entry] of Object.entries(GATE_CASES)) {
     const runs: [string, Run][] = entry.class === 'entry' ? [['allow', entry.allow], ['deny', entry.deny]]

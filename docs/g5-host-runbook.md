@@ -2,8 +2,9 @@
 
 Một request `start/codex/builder` đã duyệt, một linked worktree, một file `g5-proof.txt`.
 Owner giữ custody của approval, worker attestation, Codex login và GitHub App.
-Chạy trên Mac mini bằng `gogo-exec` (UID 502), ở checkout candidate, Node 22 theo
-`package.json`. Dừng ở bước có **BLOCKED** cho tới khi hạ tầng hoặc quyền tương ứng sẵn sàng.
+Chạy trên Mac mini bằng `gogo-exec` (UID 502), từ thư mục gốc của checkout
+candidate nằm ngoài `~/work`, với Node 22 theo `package.json`. Dừng ở bước có
+**BLOCKED** cho tới khi hạ tầng hoặc quyền tương ứng sẵn sàng.
 
 ## 1. Owner cấp hai grant
 
@@ -58,7 +59,8 @@ cầu ghi run ID đã duyệt vào `g5-proof.txt`.
 
 Trusted worker issuer xuất `worker.json` gồm `claims` và `signature`.
 Claims có `channel: "worker"`, `externalId`, `sessionId`, `subject`,
-`requestDigest: canonicalDigest(manifest.request)` và `expiresAt` UTC.
+`requestDigest: canonicalDigest(manifest.request)` và `expiresAt` UTC. Đặt
+`expiresAt` đủ xa để proof còn hiệu lực suốt lượt chạy và lượt replay.
 Issuer ký chuỗi ASCII của `canonicalDigest(claims)` bằng Ed25519 và encode
 signature base64url. Host pin public key PEM của issuer. PrincipalBroker
 resolve external ID trong DB và kiểm subject, role, session, scope và policy.
@@ -74,13 +76,17 @@ image ID `sha256:…`. Codex egress sidecar đã khởi động từ image pin, 
 `${G5_EGRESS_PREFIX}-codex`. Xác nhận source và destination của Colima mount
 chỉ chia sẻ cây `~/work`.
 
-Chạy các lệnh dưới đây trong shell Owner dành cho G5. Điền các biến báo thiếu
-bằng giá trị release, không đưa nội dung secret lên argv.
+Chạy các lệnh dưới đây trong shell `gogo-exec` dành cho G5. Điền các biến báo
+thiếu bằng giá trị release. Lấy `APPROVED_G5_WORKLOAD_IMAGE` và
+`APPROVED_G5_EGRESS_IMAGE` từ hồ sơ release đã duyệt để đối chiếu với cấu hình
+runtime. Giữ nội dung secret ngoài argv.
 
 ```sh
 set -eu
 umask 077
 test "$(id -un):$(id -u):$HOME" = 'gogo-exec:502:/Users/gogo-exec'
+test "$(pwd -P)" = "$(git rev-parse --show-toplevel)"
+case "$(pwd -P)/" in "$HOME/work/"*) exit 1;; esac
 unset DOCKER_HOST DOCKER_CONTEXT NODE_OPTIONS
 C="$HOME/.config/gogo"
 S="$HOME/.local/state/gogo/g5"
@@ -100,22 +106,46 @@ export G5_JOURNAL_ROOT G5_JOURNAL_WITNESS G5_JOURNAL_KEY G5_WORKLOAD_IMAGE G5_EG
 export G5_HOST_ID G5_CREDENTIAL_REF G5_CREDENTIAL_TENANT
 test "$(stat -f '%u:%Lp' "$G5_GITHUB_PRIVATE_KEY_PATH")" = 502:600
 test "$(stat -f '%u:%Lp' "$HOME/.codex/auth.json")" = 502:600
+test "$G5_WORKLOAD_IMAGE" = "${APPROVED_G5_WORKLOAD_IMAGE:?workload image ID from the approved release}"
+test "$G5_EGRESS_IMAGE" = "${APPROVED_G5_EGRESS_IMAGE:?egress image ID from the approved release}"
 test -S "${G5_DOCKER_SOCKET#unix://}"
 export G5_DAEMON_ID="$("$G5_DOCKER_BINARY" --host "$G5_DOCKER_SOCKET" info --format '{{.ID}}')"
 export G5_BOOT_ID="$("$G5_COLIMA_BINARY" ssh --profile g5 -- sudo -n cat /proc/sys/kernel/random/boot_id)"
 E="$(mktemp -d "$S/evidence/run.XXXXXX")"
-"$G5_COLIMA_BINARY" ssh --profile g5 -- mount >"$E/guest-mounts.txt"
+"$G5_COLIMA_BINARY" ssh --profile g5 -- mount >"$E/guest-mount-summary.txt"
 git rev-parse HEAD >"$E/candidate.sha"
 REQ="$E/request.json"
 jq -e '.request' "$G5_MANIFEST_PATH" >"$REQ"
 ```
 
-Owner kiểm `guest-mounts.txt` trước khi tiếp tục. Entry kiểm mount thực tế và
+Owner kiểm `guest-mount-summary.txt` trước khi tiếp tục. Entry kiểm mount thực tế và
 dùng thư mục tạm trong `~/work` để xác nhận source trước khi cài binding.
 PEM và Docker socket chỉ ở host. Nếu guest probe thiếu sudo, sai boot/daemon
 hoặc thiếu tầm nhìn `/proc`, entry phải deny hoặc giữ quarantine nếu lỗi xảy ra sau launch.
 
 ## 4. Chạy, replay và lấy receipt
+
+Bắt đầu observer trên host trước khi chạy entry. Trong lượt chạy live, Owner
+lấy mountinfo từ guest Colima `g5` với `G5_COLIMA_BINARY` và `E` của lượt chạy.
+Đối chiếu các filesystem type trong `guest-mounts.txt` với allowlist trong
+[`host-processes.ts`](../src/execution/internal/host-processes.ts#L76-L90) và
+ghi lại sai khác trong evidence. Bước thu thập này không chặn lượt chạy.
+Entry vẫn áp dụng kiểm tra mount lúc admission.
+
+```sh
+if ! "$G5_COLIMA_BINARY" ssh --profile g5 -- sudo -n cat /proc/self/mountinfo \
+  >"$E/guest-mounts.txt" 2>"$E/guest-mounts.err"; then
+  printf '%s\n' 'guest mountinfo capture failed' >&2
+fi
+```
+
+Lúc container còn chạy, observer lấy mount evidence bằng
+`docker --host "$G5_DOCKER_SOCKET" inspect --format '{{json .Mounts}}' "$CONTAINER_ID"`.
+Đối chiếu cả source/destination, bind RW chỉ đúng worktree. Ghi một writer
+tranh cùng worktree trong lúc lease held và verdict `busy`. Không lưu container
+env hoặc toàn bộ Docker inspect.
+
+Chạy entry trong shell `gogo-exec` đã chuẩn bị ở bước 3.
 
 ```sh
 run_g5() { node --import tsx --import ./src/entry/g5-host-preload.ts src/entry/execution.ts "$REQ"; }
@@ -123,13 +153,26 @@ run_g5 >"$E/publish.json"
 run_g5 >"$E/replay.json"
 jq -e '.status == "published"' "$E/publish.json"
 test "$(jq -cS . "$E/publish.json")" = "$(jq -cS . "$E/replay.json")"
+SHA="$(jq -er '.sha' "$E/publish.json")"
+```
+
+Chuyển riêng `request.json` và `publish.json` vào thư mục evidence trên máy
+Owner để chạy GitHub readback. Token GitHub dành riêng cho sandbox với quyền
+chỉ đọc là lựa chọn cho một môi trường readback riêng ngoài shell `gogo-exec`.
+Đặt `E` trỏ đến thư mục chứa hai file đã chuyển.
+
+```sh
+set -eu
+umask 077
+: "${E:?readback evidence directory}"
+REQ="$E/request.json"
 PR="$(jq -er '.number' "$E/publish.json")"
 SHA="$(jq -er '.sha' "$E/publish.json")"
 REPO=GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2-sandbox
 gh api "repos/$REPO/pulls/$PR" --jq '{number, url:.html_url, head:.head.ref, sha:.head.sha, base:.base.ref, repoId:.head.repo.id}' >"$E/pr.json"
 BR="$(jq -er '.head' "$E/pr.json")"
 test "$(jq -er '.sha' "$E/pr.json")" = "$SHA"
-test "$(jq -er '.repoId' "$E/pr.json")" = "$G5_GITHUB_REPOSITORY_ID"
+test "$(jq -er '.repoId' "$E/pr.json")" = 1476144936
 BASE="$(jq -er '.write.baseRef | sub("^refs/heads/"; "")' "$REQ")"
 test "$(jq -er '.base' "$E/pr.json")" = "$BASE"
 gh api --method GET --paginate "repos/$REPO/pulls" -f state=all -f base="$BASE" \
@@ -140,14 +183,10 @@ test "$(gh api "repos/$REPO/git/ref/heads/$BR" --jq '.object.sha')" = "$SHA"
 test "$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename')" = g5-proof.txt
 ```
 
-Lệnh Node dưới đây lọc inventory theo path, session và attempt. Dùng PostgreSQL
-service đã được cấp quyền đọc đúng tenant để đối chiếu delivery row với ledger
-SQLite và stop receipt. Output lưu SHA prepared, container/image/daemon và stop evidence.
-Bắt đầu observer riêng trước khi chạy entry. Mount evidence lấy lúc container còn chạy, bằng `docker --host "$G5_DOCKER_SOCKET"
-inspect --format '{{json .Mounts}}' "$CONTAINER_ID"` từ host observer. Đối chiếu
-cả source/destination, bind RW chỉ đúng worktree. Ghi một writer tranh cùng
-worktree trong lúc lease held và verdict `busy`. Không lưu container env hoặc
-toàn bộ Docker inspect.
+Quay lại shell `gogo-exec` để lấy local receipt. Lệnh Node dưới đây lọc
+inventory theo path, session và attempt. Dùng PostgreSQL service đã được cấp
+quyền đọc đúng tenant để đối chiếu delivery row với ledger SQLite và stop
+receipt. Output lưu SHA prepared, container/image/daemon và stop evidence.
 
 ```sh
 : "${G5_RECEIPT_PGSERVICE:?authorized PostgreSQL read-only service}"

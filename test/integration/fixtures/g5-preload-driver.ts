@@ -3,7 +3,7 @@ import childProcess from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -22,10 +22,18 @@ const colima = join(root, 'fixture-colima');
 const egressImage = `sha256:${'b'.repeat(64)}`;
 const egress = 'g5-fixture-codex';
 const supervisor = ['node', '--disable-warning=ExperimentalWarning', '--experimental-strip-types', '/opt/g5/supervisor.ts'];
-const effects = { launches: 0, pushes: 0, pulls: 0, ref: '', sha: '', head: '', probeCounts: 0,
+const effects = { launches: 0, pushes: 0, pulls: 0, postgresConnections: 0, ref: '', sha: '', head: '', probeCounts: 0,
   workload: [] as string[], workloadMounts: [] as object[] };
 if (fs.existsSync(state)) Object.assign(effects, JSON.parse(fs.readFileSync(state, 'utf8')));
 process.on('exit', () => fs.writeFileSync(state, JSON.stringify(effects)));
+
+if (process.env.G5_TEST_OFFLINE_POSTGRES === '1') {
+  const pg = createRequire(import.meta.url)('pg') as typeof import('pg');
+  pg.Pool.prototype.connect = (() => {
+    effects.postgresConnections++;
+    return Promise.reject(new Error('fixture stops at the database boundary'));
+  }) as typeof pg.Pool.prototype.connect;
+}
 
 const operator = { ...os.userInfo(), uid: 502, username: 'gogo-exec', homedir: root };
 Object.defineProperty(os, 'userInfo', { value: () => operator });

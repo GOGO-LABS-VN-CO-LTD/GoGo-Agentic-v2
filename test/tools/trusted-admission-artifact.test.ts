@@ -7,6 +7,8 @@ import type { Run } from '../../tools/trusted-admission/github.ts';
 
 const repoApi = 'https://api.github.com/repos/example/repository';
 const token = 'offline-test-token';
+const storageHostname = 'storage.example.test';
+const signedUrl = (attempt: number) => `https://${storageHostname}/artifact.zip?signature=offline-${attempt}`;
 const repositoryId = 819;
 const artifactId = 700;
 const run: Run = {
@@ -23,7 +25,8 @@ const bytes = Buffer.from(
   'AQAAAABtYW5pZmVzdC5qc29uUEsFBgAAAAABAAEAOwAAAFsAAAAAAA==', 'base64');
 const digest = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 
-function serveArtifact(t: TestContext, outcomes: (number | Error)[], listedDigest?: string) {
+function serveArtifact(t: TestContext, outcomes: (number | Error)[],
+  { listedDigest, listingStatus = 200 }: { listedDigest?: string; listingStatus?: number } = {}) {
   for (const [key, value] of Object.entries({
     GITHUB_API_URL: 'https://api.github.com', GITHUB_REPOSITORY: 'example/repository',
     GITHUB_REPOSITORY_ID: String(repositoryId), GH_TOKEN: token,
@@ -38,7 +41,6 @@ function serveArtifact(t: TestContext, outcomes: (number | Error)[], listedDiges
 
   const listingUrl = `${repoApi}/actions/runs/${run.id}/artifacts?name=${name}&per_page=100`;
   const redirectUrl = `${repoApi}/actions/artifacts/${artifactId}/zip`;
-  const signedUrl = (attempt: number) => `https://storage.example.test/artifact.zip?signature=offline-${attempt}`;
   let redirects = 0;
   let downloads = 0;
   const calls: { url: string; redirect: RequestRedirect; authorization: string | null }[] = [];
@@ -46,6 +48,9 @@ function serveArtifact(t: TestContext, outcomes: (number | Error)[], listedDiges
     const request = new Request(input, init);
     calls.push({ url: request.url, redirect: request.redirect, authorization: request.headers.get('authorization') });
     if (request.url === listingUrl) {
+      if (listingStatus !== 200) {
+        return Promise.resolve(new Response(`${signedUrl(1)} ${token}`, { status: listingStatus }));
+      }
       return Promise.resolve(Response.json({ total_count: 1, artifacts: [{
         id: artifactId, name, expired: false, size_in_bytes: bytes.length,
         digest: `sha256:${listedDigest ?? digest(bytes)}`,
@@ -74,6 +79,17 @@ function serveArtifact(t: TestContext, outcomes: (number | Error)[], listedDiges
   return { gh: new GitHub(), redirectCount: () => redirects, downloadCount: () => downloads };
 }
 
+async function assertSafeError(promise: Promise<unknown>, expected: string) {
+  await assert.rejects(promise, error => {
+    assert.ok(error instanceof Error);
+    for (const secret of [signedUrl(1), storageHostname, token]) {
+      assert.equal(error.message.includes(secret), false);
+    }
+    assert.equal(error.message, expected);
+    return true;
+  });
+}
+
 for (const statuses of [[503, 200], [503, 503, 200]]) {
   void test(`artifact recovers from storage ${statuses.join(' → ')}`, async t => {
     const { gh, downloadCount } = serveArtifact(t, statuses);
@@ -87,17 +103,29 @@ for (const statuses of [[503, 200], [503, 503, 200]]) {
 
 void test('artifact stops after three storage 503 responses', async t => {
   const { gh, downloadCount } = serveArtifact(t, [503, 503, 503]);
-  await assert.rejects(gh.artifact(run, name), { message: 'Artifact download failed' });
+  await assertSafeError(gh.artifact(run, name), 'Artifact download failed (503)');
   assert.equal(downloadCount(), 3);
 });
 
+void test('artifact reports a terminal storage HTTP status without retrying', async t => {
+  const { gh, redirectCount, downloadCount } = serveArtifact(t, [403]);
+  await assertSafeError(gh.artifact(run, name), 'Artifact download failed (403)');
+  assert.deepEqual([redirectCount(), downloadCount()], [1, 1]);
+});
+
+void test('artifact preserves the listing HTTP status without downloading', async t => {
+  const { gh, redirectCount, downloadCount } = serveArtifact(t, [], { listingStatus: 502 });
+  await assertSafeError(gh.artifact(run, name), 'GitHub metadata request failed (502)');
+  assert.deepEqual([redirectCount(), downloadCount()], [0, 0]);
+});
+
 void test('artifact stops after one storage GET when fetch rejects on proxy 407', async t => {
-  const proxyError = Object.assign(new Error('Proxy response (407) !== 200 when HTTP Tunneling'), {
+  const proxyError = Object.assign(new Error(`Proxy response (407) for ${signedUrl(1)} with ${token}`), {
     code: 'UND_ERR_ABORTED',
   });
   const failure = new TypeError('fetch failed', { cause: proxyError });
   const { gh, redirectCount, downloadCount } = serveArtifact(t, [failure, failure, failure]);
-  await assert.rejects(gh.artifact(run, name), { message: 'Artifact download failed' });
+  await assertSafeError(gh.artifact(run, name), 'Artifact download failed (TransportError)');
   assert.deepEqual([redirectCount(), downloadCount()], [1, 1]);
 });
 
@@ -111,8 +139,15 @@ void test('artifact retries a storage fetch timeout and socket failure', async t
   assert.deepEqual([redirectCount(), downloadCount()], [3, 3]);
 });
 
+void test('artifact reports a fixed transport error when the final attempt times out', async t => {
+  const timeout = new DOMException(`Timeout for ${signedUrl(3)} with ${token}`, 'TimeoutError');
+  const { gh, redirectCount, downloadCount } = serveArtifact(t, [503, 503, timeout]);
+  await assertSafeError(gh.artifact(run, name), 'Artifact download failed (TransportError)');
+  assert.deepEqual([redirectCount(), downloadCount()], [3, 3]);
+});
+
 void test('artifact stops after the first download on a ZIP digest mismatch', async t => {
-  const { gh, downloadCount } = serveArtifact(t, [200], digest('different archive'));
+  const { gh, downloadCount } = serveArtifact(t, [200], { listedDigest: digest('different archive') });
   await assert.rejects(gh.artifact(run, name), { message: 'GitHub artifact digest mismatch' });
   assert.equal(downloadCount(), 1);
 });

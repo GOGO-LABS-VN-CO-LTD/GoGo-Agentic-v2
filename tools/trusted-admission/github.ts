@@ -30,6 +30,7 @@ export type Run = z.infer<typeof runSchema>;
 export type Job = z.infer<typeof jobSchema>;
 
 const manifestLimit = 1024 * 1024;
+const artifactTransportError = 'Artifact download failed (TransportError)';
 const retryableTransportCodes = new Set<string>([
   'EAI_AGAIN', 'ENOTFOUND', 'ECONNABORTED', 'ECONNREFUSED', 'ECONNRESET', 'EPIPE',
   'EHOSTUNREACH', 'ENETDOWN', 'ENETUNREACH', 'ETIMEDOUT',
@@ -55,7 +56,7 @@ async function boundedBody(response: Response, limit: number): Promise<Buffer> {
   const chunks: Uint8Array[] = [];
   try {
     for (;;) {
-      const { done, value } = await reader.read().catch(() => { throw new Error('Artifact download failed'); });
+      const { done, value } = await reader.read().catch(() => { throw new Error(artifactTransportError); });
       if (done) break;
       length += value.length;
       if (length > limit) throw new Error('Artifact download is too large');
@@ -65,6 +66,12 @@ async function boundedBody(response: Response, limit: number): Promise<Buffer> {
     await reader.cancel().catch(() => undefined);
   }
   return Buffer.concat(chunks);
+}
+
+class GitHubMetadataHttpError extends Error {
+  constructor(status: number) {
+    super(`GitHub metadata request failed (${status})`);
+  }
 }
 
 export class GitHub {
@@ -81,7 +88,7 @@ export class GitHub {
 
   async json(path: string): Promise<unknown> {
     const response = await this.fetch(path);
-    if (!response.ok) throw new Error(`GitHub metadata request failed (${response.status})`);
+    if (!response.ok) throw new GitHubMetadataHttpError(response.status);
     return response.json();
   }
 
@@ -108,7 +115,10 @@ export class GitHub {
   async artifact(run: Run, name: string): Promise<Evidence['request']> {
     const listing = z.object({ total_count: z.number().int().nonnegative(), artifacts: z.array(artifactSchema) })
       .parse(await this.json(`actions/runs/${run.id}/artifacts?name=${encodeURIComponent(name)}&per_page=100`)
-        .catch(() => { throw new Error('Artifact listing request failed'); }));
+        .catch((error: unknown) => {
+          if (error instanceof GitHubMetadataHttpError) throw error;
+          throw new Error('Artifact listing request failed');
+        }));
     const entry = listing.artifacts[0];
     if (listing.total_count !== 1 || listing.artifacts.length !== 1 || !entry || entry.name !== name ||
         entry.expired || entry.workflow_run.id !== run.id || entry.workflow_run.repository_id !== this.context.id ||
@@ -134,18 +144,20 @@ export class GitHub {
               retryableTransportCodes.has(cause.code)) {
             return undefined;
           }
-          throw new Error('Artifact download failed');
+          throw new Error(artifactTransportError);
         });
       if (download?.ok) break;
       if (download) {
         void download.body?.cancel().catch(() => undefined);
         const { status } = download;
         if (status !== 408 && status !== 429 && (status < 500 || status > 599)) {
-          throw new Error('Artifact download failed');
+          throw new Error(`Artifact download failed (${status})`);
         }
       }
     }
-    if (!download?.ok) throw new Error('Artifact download failed');
+    if (!download?.ok) {
+      throw new Error(download ? `Artifact download failed (${download.status})` : artifactTransportError);
+    }
     const bytes = await boundedBody(download, manifestLimit);
     if (`sha256:${hash(bytes)}` !== entry.digest) throw new Error('GitHub artifact digest mismatch');
     const scratch = mkdtempSync(join(tmpdir(), 'admission-artifact-'));

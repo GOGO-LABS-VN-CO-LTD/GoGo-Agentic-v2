@@ -219,6 +219,7 @@ async function startTopology(shutdown: Close[], tls?: FrontendTLS) {
     });
   }
   await withConnection(admin, async sql => {
+    await sql.query("CREATE ROLE v2_entry_provision LOGIN NOINHERIT IN ROLE v2_provision PASSWORD 'entry-provision'");
     await sql.query('ALTER ROLE v2_app_fixture CONNECTION LIMIT 16');
   });
 
@@ -257,10 +258,13 @@ async function startTopology(shutdown: Close[], tls?: FrontendTLS) {
   const app = new URL(pg.getConnectionUri());
   app.username = 'v2_app_fixture';
   app.password = 'v2-app-fixture';
+  const provision = new URL(app);
+  provision.username = 'v2_entry_provision';
+  provision.password = 'entry-provision';
   function openDatabase(database: typeof PERSISTENCE_DB | typeof VISIBILITY_DB) {
     const url = new URL(pg.getConnectionUri());
     url.pathname = '/' + database;
     return postgresPool(url.toString(), 1);
   }
-  return { admin, app: app.toString(), openDatabase, first, stopServer: async () => stopServer?.(), startServer };
+  return { admin, provision: provision.toString(), app: app.toString(), openDatabase, first, stopServer: async () => stopServer?.(), startServer };
 }

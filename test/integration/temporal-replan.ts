@@ -1,3 +1,4 @@
+import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
 import { defaultPayloadConverter } from '@temporalio/common';
@@ -159,7 +160,7 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
       assert.deepEqual(candidate.planning.provenance, verified);
     },
   };
-  const commands = new Commands(broker, policy, authority);
+  const commands = new Commands(broker, policy, emptyGoalIntake, authority);
   const ingress = new GoalIngress(broker, commands, client, environmentId, policy);
   const reviews = new OwnerReview(broker, ingress, policy);
   const run = client.workflow.getHandle(opaqueWorkflowId(workflowKey(environmentId, path)));

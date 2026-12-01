@@ -8,7 +8,7 @@ import { parse } from 'yaml';
 
 // Issue #132 runner rules:
 // (a) candidate CI stays on ephemeral runners (Owner 2026-11-22, restored 2026-11-27);
-// (b) the App key (`ADMISSION_APP_PRIVATE_KEY`, environment `trusted-admission`) never reaches one;
+// (b) the App key (`ADMISSION_APP_PRIVATE_KEY`, environment `trusted-admission`) may only reach ephemeral GitHub-hosted/Sengi VMs;
 // (c) the admission guest needs Linux KVM.
 // On pull_request (and any push or dispatch from a branch) the workflow YAML is itself candidate input,
 // so a self-hosted job is allowed only in a workflow GitHub reads from develop, and only with a develop
@@ -27,6 +27,7 @@ const macMini = { group: 'gogo-pool', labels: ['self-hosted', 'macOS', 'ARM64', 
 const adminControl = { group: 'gogo-admission-control', labels: ['self-hosted', 'macOS', 'ARM64', 'gogo-shared'] };
 const blacksmith = 'blacksmith-4vcpu-ubuntu-2604';
 const sengi = 'sengi-basic-2-ubuntu-2404';
+const githubHosted = 'ubuntu-24.04';
 // Owner design (R03-SEC-01b): the brain-real job checks out an authorized candidate on its own guarded group.
 const brainRealRunner = { group: 'brain-real', labels: ['self-hosted', 'macOS', 'ARM64'] };
 
@@ -47,7 +48,7 @@ const expected: Record<string, Record<string, unknown>> = {
   'trusted-admission-e2e.yml': { 'timeout-canary': adminControl, observe: adminControl },
   'trusted-admission-executor.yml': { plan: adminControl, suite: blacksmith, collect: adminControl },
   'trusted-admission-observe.yml': { verify: adminControl },
-  'trusted-admission-publish.yml': { publish: sengi },
+  'trusted-admission-publish.yml': { publish: githubHosted },
 };
 
 const directory = new URL('../../.github/workflows/', import.meta.url);
@@ -174,8 +175,8 @@ function violations(workflows: Map<string, Workflow>): string[] {
       const text = JSON.stringify(job);
       if (JSON.stringify(runsOn ?? '').includes('${{')) found.push(`${where}: runs-on must be static`);
       const appKey = text.includes('ADMISSION_APP_PRIVATE_KEY') || JSON.stringify(job.environment ?? '').includes('trusted-admission');
-      if (appKey && (selfHosted(runsOn) || ![blacksmith, sengi].includes(String(runsOn)))) {
-        found.push(`${where}: App key job must run on an ephemeral Sengi/Blacksmith VM`);
+      if (appKey && runsOn !== githubHosted && runsOn !== sengi) {
+        found.push(`${where}: App key job must run on an ephemeral GitHub-hosted/Sengi VM, never Blacksmith or self-hosted`);
       }
       if (!selfHosted(runsOn)) continue;
       // Named exception, exact runner only: candidate references are allowed; every other rule still applies.
@@ -279,10 +280,14 @@ void test('#132 the invariant catches each forbidden placement', () => {
   assert.deepEqual(added, ['ci.yml#extra: self-hosted in a workflow whose YAML a branch controls (pull_request, push)',
     'ci.yml#extra: self-hosted job without a develop guard']);
   const publish = mutate('trusted-admission-publish.yml', workflow => { (workflow.jobs.publish as Job)['runs-on'] = macMini; });
-  assert.ok(publish.includes('trusted-admission-publish.yml#publish: App key job must run on an ephemeral Sengi/Blacksmith VM'));
+  assert.ok(publish.includes('trusted-admission-publish.yml#publish: App key job must run on an ephemeral GitHub-hosted/Sengi VM, never Blacksmith or self-hosted'));
   assert.ok(publish.includes('trusted-admission-publish.yml#publish: self-hosted job reads secrets or an environment'));
-  const hosted = mutate('trusted-admission-publish.yml', workflow => { (workflow.jobs.publish as Job)['runs-on'] = 'ubuntu-24.04'; });
-  assert.deepEqual(hosted, ['trusted-admission-publish.yml#publish: App key job must run on an ephemeral Sengi/Blacksmith VM']);
+  const publishOnBlacksmith = mutate('trusted-admission-publish.yml', workflow => { (workflow.jobs.publish as Job)['runs-on'] = blacksmith; });
+  assert.deepEqual(publishOnBlacksmith, [
+    'trusted-admission-publish.yml#publish: App key job must run on an ephemeral GitHub-hosted/Sengi VM, never Blacksmith or self-hosted',
+  ]);
+  const publishOnSengi = mutate('trusted-admission-publish.yml', workflow => { (workflow.jobs.publish as Job)['runs-on'] = sengi; });
+  assert.deepEqual(publishOnSengi, []);
   const checkout = mutate('trusted-admission-observe.yml', workflow => {
     const step = steps(workflow.jobs.verify as Job).find(entry => String(entry.uses).startsWith('actions/checkout@'));
     (step?.with as Record<string, unknown>).ref = '${{ github.event.workflow_run.head_sha }}';

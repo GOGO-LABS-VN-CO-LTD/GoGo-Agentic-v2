@@ -1,0 +1,11 @@
+{
+  "replays": [
+    {
+      "row": "V1/#90/01",
+      "case": "#12/1.02 and #12/1.01 reject A and admit B once after fresh Owner review",
+      "tested_sha": "9decafac72907f37dba64525bbdd9d6ee34115cf",
+      "run_ref": "https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/actions/runs/46165004483/job/141040608259",
+      "tap": "# Subtest: Temporal 1.32.2 and PostgreSQL durable Goal lifecycle\n    # Subtest: \\#12/1.02 and \\#12/1.01 reject A and admit B once after fresh Owner review\n    ok 3 - \\#12/1.02 and \\#12/1.01 reject A and admit B once after fresh Owner review\nok 5 - Temporal 1.32.2 and PostgreSQL durable Goal lifecycle\n"
+    }
+  ]
+}

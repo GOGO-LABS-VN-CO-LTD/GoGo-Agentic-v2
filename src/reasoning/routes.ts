@@ -53,6 +53,11 @@ export function cliArgs(role: Role): string[] {
     '--tools', '', '--disable-slash-commands'];
 }
 
+export function g5CodexArgs(prompt: string): string[] {
+  if (!prompt.trim() || Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) throw new Error('invalid_g5_prompt');
+  return [...cliArgs('investigator').slice(0, -1).map(arg => arg === 'read-only' ? 'workspace-write' : arg), '--', prompt];
+}
+
 // One registered provider destination per dedicated read-only launcher manifest.
 // #43 also checks the exact registered manifest hash and the live capability grant.
 export function launcherTool(provider: ReasoningProvider) {

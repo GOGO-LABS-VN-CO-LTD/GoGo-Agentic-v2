@@ -92,7 +92,7 @@ const hostMountSchema = z.object({
     Options: z.array(z.array(z.string()).min(1).max(2)).optional() }).nullable().optional(),
 });
 const inspectSchema = z.array(z.object({
-  Id: containerId, Image: imageId, Name: z.string(), Config: z.object({ Labels: z.record(z.string(), z.string()).nullable(),
+  Id: containerId, Image: imageId, Name: z.string(), Config: z.object({ WorkingDir: z.string().optional(), Labels: z.record(z.string(), z.string()).nullable(),
     Cmd: z.array(z.string()).nullable(), Entrypoint: z.array(z.string()).nullable(), User: z.string().optional(),
     Env: z.array(z.string()).optional() }),
   Mounts: z.array(z.object({ Type: z.string(), Source: z.string(), Destination: z.string(), Name: z.string().optional(),
@@ -359,10 +359,10 @@ function requiredLabelsMatch(labels: Readonly<Record<string, string>> | null, ex
   return labels !== null && Object.entries(expected).every(([key, value]) => labels[key] === value);
 }
 
-type ContainerExpectation = {
+export type ContainerExpectation = {
   id?: string; image: string; name: string; labels: Readonly<Record<string, string>>; user?: string;
   entrypoint: readonly string[]; command: readonly string[]; running?: boolean; networkMode?: string;
-  capAdd?: readonly string[]; memory: number; mounts: readonly MountExpectation[]; tmpfs?: Readonly<Record<string, string>>;
+  workdir?: string; capAdd?: readonly string[]; memory: number; mounts: readonly MountExpectation[]; tmpfs?: Readonly<Record<string, string>>;
 };
 
 function containerMismatches(observed: InspectedContainer, expected: ContainerExpectation) {
@@ -375,6 +375,9 @@ function containerMismatches(observed: InspectedContainer, expected: ContainerEx
   if (expected.user !== undefined) {
     addMismatch(mismatches, observed.Config.User === expected.user, 'Config.User',
       /^\d+(?::\d+)?$/.test(observed.Config.User ?? '') ? observed.Config.User! : 'other', expected.user);
+  }
+  if (expected.workdir !== undefined) {
+    addMismatch(mismatches, observed.Config.WorkingDir === expected.workdir, 'Config.WorkingDir', 'inspected', expected.workdir);
   }
   addMismatch(mismatches, exactStrings(observed.Config.Entrypoint, expected.entrypoint), 'Config.Entrypoint',
     `array(length=${observed.Config.Entrypoint?.length ?? 0},exact=false)`, `array(length=${expected.entrypoint.length},exact=true)`);
@@ -501,6 +504,12 @@ export type PreparedLaunch = {
   didStart(): boolean;
 };
 
+export type G5CredentialStage = {
+  args: string[];
+  mounts: ContainerExpectation['mounts'];
+  cleanup(): Promise<boolean>;
+};
+
 export type CredentialReconciliation = {
   provider: Turn['provider']; slotNonce: string; tenant: string; request: string; released: boolean;
 };
@@ -509,6 +518,7 @@ export class DockerLauncher {
   constructor(private readonly docker: DockerClient, private readonly config: {
     image: string; egressImage: string; operatorHome: string; daemonId: string;
     egressPrefix: string; credentialState: string; claudeTokenFile?: string;
+    g5Credential?: Readonly<{ tenant: string; credentialRef: string; operatorHome: string; claudeTokenFile?: never }>;
     credentialBindings?: Readonly<Record<string, Partial<Record<Turn['provider'], {
       operatorHome: string; claudeTokenFile?: string;
     }>>>>;
@@ -646,8 +656,14 @@ export class DockerLauncher {
     return this.#recovering;
   }
 
-  async #recover(retired?: (record: CredentialInventoryRecord) => boolean): Promise<CredentialReconciliation[]> {
-    const records = this.inventory.records().filter(record => !this.#live.has(record.slotNonce));
+  async recoverG5Credentials(nonce: string): Promise<boolean> {
+    if (this.#live.has(nonce)) return false;
+    const recovered = await this.#recover(undefined, nonce);
+    return recovered[0]?.released ?? true;
+  }
+
+  async #recover(retired?: (record: CredentialInventoryRecord) => boolean, nonce?: string): Promise<CredentialReconciliation[]> {
+    const records = this.inventory.records().filter(record => !this.#live.has(record.slotNonce) && (!nonce || record.slotNonce === nonce));
     if (!records.length) return [];
     const outcomes: CredentialReconciliation[] = [];
     let daemonVerified = false;
@@ -749,7 +765,26 @@ export class DockerLauncher {
     }
   }
 
-  async prepare(turn: Turn, role: Role, treeInput: string, prompt: string, signal?: AbortSignal): Promise<PreparedLaunch> {
+  prepare(turn: Turn, role: Role, treeInput: string, prompt: string, signal?: AbortSignal): Promise<PreparedLaunch> {
+    return this.#prepare(turn, role, treeInput, prompt, signal);
+  }
+
+  stageG5(turn: Turn, tree: string, credentialRef: string, token: EffectFenceToken,
+    checkLease: (signal: AbortSignal) => Promise<void>, signal: AbortSignal): Promise<G5CredentialStage> {
+    return this.#prepare(turn, 'investigator', tree, '', signal, { credentialRef, token, checkLease });
+  }
+
+  async verifyG5Container(expected: ContainerExpectation): Promise<boolean> {
+    await this.#daemon();
+    const observed = await this.#inspect(expected.id!);
+    return containerMismatches(observed, expected).length === 0;
+  }
+
+  #prepare(turn: Turn, role: Role, treeInput: string, prompt: string, signal?: AbortSignal): Promise<PreparedLaunch>;
+  #prepare(turn: Turn, role: Role, treeInput: string, prompt: string, signal: AbortSignal,
+    g5: { credentialRef: string; token: EffectFenceToken; checkLease: (signal: AbortSignal) => Promise<void> }): Promise<G5CredentialStage>;
+  async #prepare(turn: Turn, role: Role, treeInput: string, prompt: string, signal?: AbortSignal,
+    g5?: { credentialRef: string; token: EffectFenceToken; checkLease: (signal: AbortSignal) => Promise<void> }): Promise<PreparedLaunch | G5CredentialStage> {
     signal?.throwIfAborted();
     const { provider } = CLI_ROUTES[role];
     if (turn.provider !== provider || Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) throw new Error('invalid_agent_input');
@@ -757,10 +792,16 @@ export class DockerLauncher {
     const sidecar = `${z.string().regex(/^[a-z][a-z0-9-]{2,40}$/).parse(this.config.egressPrefix)}-${provider}`;
     const tree = await exactPath(treeInput);
     const configuredBinding = this.config.credentialBindings?.[turn.tenant]?.[provider];
-    const binding = this.config.credentialBindings ? configuredBinding
+    const g5Binding = this.config.g5Credential;
+    const binding = g5 ? (g5Binding?.tenant === turn.tenant && g5Binding.credentialRef === g5.credentialRef
+      && process.getuid?.() === 502 ? g5Binding : undefined) : this.config.credentialBindings ? configuredBinding
       : this.inventory.matchesLegacyBinding(provider, turn.tenant) ? this.config : undefined;
     if (!binding) throw new PreStartLauncherError('credential_tenant_binding_required', launchFailure(null, '', 'auth'));
     const login = await providerLogin(binding.operatorHome, provider, binding.claudeTokenFile);
+    if (g5 && login.auth.uid !== 502) {
+      await login.handle.close();
+      throw new PreStartLauncherError('credential_owner_required', launchFailure(null, '', 'auth'));
+    }
     const binds = ['--mount', `type=bind,src=${tree},dst=/repo,readonly`];
     const verify = async () => {
       await this.#daemon(signal);
@@ -1023,6 +1064,27 @@ export class DockerLauncher {
       update({ phase: 'released' });
       return true;
     };
+    if (g5) {
+      const deadline = signal!;
+      if (this.#live.has(turn.nonce)) { await closeSource(); throw new Error('credential_turn_active'); }
+      this.#live.add(turn.nonce);
+      started = true;
+      const finish = async () => {
+        try { return await cleanup(); } finally { this.#live.delete(turn.nonce); }
+      };
+      try { await provision(g5.token, deadline, g5.checkLease); }
+      catch (error) {
+        if (!await finish()) throw new Error('credential_cleanup_unconfirmed');
+        throw error;
+      }
+      return {
+        args: ['--mount', `type=volume,src=${sidecar},dst=/run/egress,readonly,volume-nocopy`,
+          '--mount', `type=volume,src=${volumeName},dst=${CREDENTIAL_DIRECTORY},readonly,volume-nocopy`],
+        mounts: [{ type: 'volume', name: sidecar, destination: '/run/egress', rw: false },
+          { type: 'volume', name: volumeName, destination: CREDENTIAL_DIRECTORY, rw: false }],
+        cleanup: finish,
+      };
+    }
     let running: ReturnType<PreparedLaunch['start']> | undefined;
     let stopping: Promise<boolean> | undefined;
     return {

@@ -4,7 +4,9 @@ import type { TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
 import type { AgentExecution, Approval, Goal, PlanVersion, ReplanDecision } from '../../src/contracts/domain.ts';
+import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { ReplanEvidence } from '../../src/contracts/replan.ts';
+import type { GoalPath, TaskPath } from '../../src/contracts/scope.ts';
 import { Commands, goalKey, lockGoal } from '../../src/persistence/commands.ts';
 import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
@@ -21,6 +23,42 @@ const command = { purpose: 'command', action: 'read' } as const;
 const dispatch = { purpose: 'dispatch', action: 'read' } as const;
 const token = canonicalDigest('scheduler-projection');
 const decidedAt = '2026-01-01T00:00:00Z';
+
+export async function verifyWithLag<Credential>(principals: PrincipalBroker<Credential>, ownerContext: TenantContext,
+  workerContext: TenantContext, path: GoalPath, controlGrantId: string) {
+  const commands = new Commands(principals.transactions, {
+    gate: new PolicyGate(principals),
+    grant: () => Promise.resolve(grantRef(controlGrantId)),
+  }, emptyGoalIntake);
+  const event = await commands.execute(ownerContext, { ...fields(path, 'verify', 1),
+    kind: 'goal_control', control: { kind: 'verify' } });
+  const head = await principals.transactions.run(workerContext, dispatch, sql => lockGoal(sql, path));
+  assert.equal(head.sequence, event.sequence);
+  assert.equal(head.workflow_sequence, event.sequence - 1);
+  assert.equal(head.workflow_phase, 'executing');
+  assert.equal(head.admission_open, true);
+}
+
+export async function assertVerifyBlocksScheduler(scheduler: Scheduler, workerContext: TenantContext,
+  claim: NonNullable<Awaited<ReturnType<Scheduler['claim']>>>) {
+  const { scope, goalId, planId } = claim.path;
+  const queues = [{ path: { scope, goalId, planId }, planDigest: claim.planDigest, scopeEpoch: claim.scopeEpoch }];
+  assert.equal(await scheduler.admit(workerContext, claim), false);
+  assert.equal(await scheduler.claim(workerContext, { queues }, claim.requestId), null);
+  assert.equal(await scheduler.claim(workerContext, { queues }, 'after-verify'), null);
+}
+
+export async function recordCompletedTask(sql: Sql, path: TaskPath, completion: Pick<AgentExecution, 'planDigest' | 'scopeEpoch'>) {
+  const execution: AgentExecution = {
+    version: 1, path: { ...path, executionRunId: randomUUID() }, agentId: 'agent',
+    planDigest: completion.planDigest, scopeEpoch: completion.scopeEpoch,
+    state: 'succeeded', leaseEpoch: 1, sessionId: 'session',
+    isolation: { ...isolation, scope: path.scope }, invocationId: 'invocation',
+    fixRoundId: null, requestedModel: model, servedModel: model,
+  };
+  await sql.query(`INSERT INTO v2.executions (scope_id,goal_id,plan_id,task_id,run_id,body)
+    VALUES ($1,$2,$3,$4,$5,$6)`, [...goalKey(path), path.planId, path.taskId, execution.path.executionRunId, execution]);
+}
 
 async function writePlan(sql: Sql, plan: PlanVersion) {
   const key = [...goalKey(plan.path), plan.path.planId];
@@ -154,29 +192,11 @@ export async function schedulerFixture(admin: ConnectionPool, app: ConnectionPoo
       } };
       await provision(admin, sql => storeGrant(sql, controlGrant, ownerContext));
       const principals = new PrincipalBroker(app, journal, fixtureDeployment, () => assert.fail('verified owner fixture'));
-      const commands = new Commands(broker, {
-        gate: new PolicyGate(principals),
-        grant: () => Promise.resolve(grantRef(controlGrant.grantId)),
-      }, emptyGoalIntake);
-      const event = await commands.execute(ownerContext, { ...fields(goalPath, goalId + '-verify', 1),
-        kind: 'goal_control', control: { kind: 'verify' } });
-      const head = await broker.run(workerContext, dispatch, sql => lockGoal(sql, goalPath));
-      assert.equal(head.sequence, event.sequence);
-      assert.equal(head.workflow_sequence, event.sequence - 1);
-      assert.equal(head.workflow_phase, 'executing');
-      assert.equal(head.admission_open, true);
+      await verifyWithLag(principals, ownerContext, workerContext, goalPath, controlGrant.grantId);
     }
 
     async function complete(taskId: string, completion: Pick<AgentExecution, 'planDigest' | 'scopeEpoch'> = planBinding) {
-      const execution: AgentExecution = {
-        version: 1, path: { ...path, taskId, executionRunId: randomUUID() }, agentId: 'agent',
-        planDigest: completion.planDigest, scopeEpoch: completion.scopeEpoch, state: 'succeeded', leaseEpoch: 1,
-        sessionId: 'session', isolation: { ...isolation, scope }, invocationId: 'invocation',
-        fixRoundId: null, requestedModel: model, servedModel: model,
-      };
-      await broker.run(workerContext, command, sql => sql.query(`INSERT INTO v2.executions
-        (scope_id,goal_id,plan_id,task_id,run_id,body) VALUES ($1,$2,$3,$4,$5,$6)`,
-      [...key, path.planId, taskId, execution.path.executionRunId, execution]));
+      await broker.run(workerContext, command, sql => recordCompletedTask(sql, { ...path, taskId }, completion));
     }
 
     return { planBinding, approve, prepareReplacement, verify, complete };
@@ -292,11 +312,7 @@ export async function schedulerClaimCases(t: TestContext, admin: ConnectionPool,
     assert.ok(existing);
     assert.equal(await f.scheduler.admit(f.workerContext, existing), true);
     await queue.verify();
-    assert.deepEqual({
-      admission: await f.scheduler.admit(f.workerContext, existing),
-      replay: (await f.claim([queue.planBinding], existing.requestId))?.path.taskId ?? null,
-      fresh: (await f.claim([queue.planBinding], 'after-verify'))?.path.taskId ?? null,
-    }, { admission: false, replay: null, fresh: null });
+    await assertVerifyBlocksScheduler(f.scheduler, f.workerContext, existing);
   });
   await t.test('#21/1.02 claimed dependency waits until same-plan success', async () => {
     const queue = await f.queue('dependencies', [[], ['task-0']]);

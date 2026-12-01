@@ -79,6 +79,18 @@ export async function readOps(ctx: Pick<QueueCtx, 'checks' | 'policy' | 'subject
   });
 }
 
+export function unresolvedIntents(ops: Op[]) {
+  const finished = new Set<string>();
+  for (const { op } of ops) {
+    if (op.type === 'done' && (op.outcome === 'written' || op.decision?.admit === false)) {
+      finished.add(op.opId);
+      for (const reconciled of op.reconciled) finished.add(reconciled);
+    }
+  }
+  return ops.filter((entry): entry is { run: CheckRun; op: Intent } =>
+    entry.op.type === 'intent' && !finished.has(entry.op.opId));
+}
+
 export function history(ops: Op[]): History {
   // A final decision can also appear in done (including records from the pre-snapshot format).
   const generations = new Map<string, Decision>();
@@ -143,15 +155,7 @@ export async function withSubjectLock(
   let unknown: string[];
   for (;;) {
     ops = await readOps(ctx);
-    const finished = new Set<string>();
-    for (const { op } of ops) {
-      if (op.type === 'done' && (op.outcome === 'written' || op.decision?.admit === false)) {
-        finished.add(op.opId);
-        for (const reconciled of op.reconciled) finished.add(reconciled);
-      }
-    }
-    const ahead = ops.filter((entry): entry is { run: CheckRun; op: Intent } =>
-      entry.op.type === 'intent' && entry.run.id < own.id && !finished.has(entry.op.opId));
+    const ahead = unresolvedIntents(ops).filter(({ run }) => run.id < own.id);
     const now = ctx.now().getTime();
     const visible = ops.some(({ run, op }) => run.id === own.id && op.type === 'intent' && op.opId === ownId);
     // A delayed delivery has no authority over a newer request, including queue-error cleanup.

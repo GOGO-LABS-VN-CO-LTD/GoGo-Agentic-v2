@@ -769,21 +769,22 @@ void test('F02 remainder: revoke validates kind before its lock; later revoke an
     const { ctx, checks } = setup();
     await pub(ctx, receipt(false));
     if (operation === 'revoke') await append(ctx, approval());
-    let revokePreflightReads = 0;
+    const preflightReads: string[] = [];
     checks.beforeList = name => {
       if (name !== canonicalName('develop') && name !== ledgerName('develop')) return;
       const ops = checks.runs.filter(r => r.name === opsName('develop'));
       const intents = ops.filter(r => r.output.title === 'intent').map(r => intentSchema.parse(JSON.parse(r.output.summary ?? '')));
       const intent = intents.find(op => op.operation === operation);
-      if (operation === 'revoke' && name === ledgerName('develop') && revokePreflightReads++ === 0) {
-        assert.equal(intent, undefined, 'kind validation must precede withLock and its recovery path');
+      if (!intent) {
+        preflightReads.push(name);
         return;
       }
       assert.ok(intent && !ops.some(r => r.external_id === `done:${intent.opId}`), operation);
     };
     if (operation === 'revoke') await revoke(ctx, approval().approvalId, owner);
     else assert.equal(await sweep(ctx, d('new')), 'lowered');
-    if (operation === 'revoke') assert.ok(revokePreflightReads >= 2);
+    assert.deepEqual(preflightReads, operation === 'revoke' ? [ledgerName('develop')]
+      : [canonicalName('develop'), ledgerName('develop')]);
     assert.equal(checks.canonical()[0]?.conclusion, 'failure');
   }
 });
@@ -950,7 +951,7 @@ void test('TA-NEW-01 controllerSubject denies foreign, moved or unbound controll
 type FixtureResponse = { status: number; body?: unknown };
 type SweepCase = { eventName: string; event: unknown; seed: unknown[]; master: string; open: Record<string, unknown[]>;
   jobs?: FixtureResponse[]; jobReadyAfterMs?: number; checkout?: ReturnType<typeof publisherCheckout>;
-  now?: Date; noAppKey?: boolean; failCanonicalReadBack?: boolean };
+  now?: Date; noAppKey?: boolean; failCanonicalReadBack?: boolean; overLimitSha?: string };
 function publisherCheckout(t: import('node:test').TestContext) {
   const repo = mkdtempSync(join(tmpdir(), 'admission-checkout-'));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
@@ -1023,7 +1024,11 @@ globalThis.fetch = async (input, init = {}) => {
   if (method === 'GET' && path === repoApi + '/pulls/103') { const r = pulls[Math.min(pullReads++, pulls.length - 1)]; return json(r.body, r.status); }
   const listed = /^\/commits\/([0-9a-f]{40})\/check-runs$/.exec(url.pathname.slice(repoPath.length));
   if (method === 'GET' && listed) {
-    const all = runs.filter(r => r.head_sha === listed[1] && r.name === url.searchParams.get('check_name'));
+    const name = url.searchParams.get('check_name');
+    if (listed[1] === ${JSON.stringify(sweepCase?.overLimitSha ?? null)} && name === 'trusted-admission-ops/develop') {
+      return json({ total_count: 1001, check_runs: [] });
+    }
+    const all = runs.filter(r => r.head_sha === listed[1] && r.name === name);
     const page = Number(url.searchParams.get('page')); const size = Number(url.searchParams.get('per_page'));
     return json({ total_count: all.length, check_runs: all.slice((page - 1) * size, page * size).map(stored) });
   }
@@ -1521,6 +1526,36 @@ function seedIntent(checks: FakeChecks, leaseUntil: Date, opId = 'd'.repeat(32))
   return opId;
 }
 
+void test('Fable240 F-01 repeated absent and kept sweeps write no journal entries', async () => {
+  const { ctx, checks } = setup();
+  const absent = { ...ctx, subject: { ...ctx.subject, candidateSha: 'e'.repeat(40) } };
+  for (const state of ['success', 'failure', 'queued'] as const) {
+    if (state === 'success') await pub(ctx, receipt(false));
+    if (state === 'failure') await sweep(ctx, d('new tip'));
+    if (state === 'queued') await markPending(ctx, { runId: 801, attempt: 1 }, 7, true);
+    const baseline = checks.runs.filter(run => run.name === opsName('develop')).length;
+    assert.equal(checks.canonical()[0]?.status, state === 'queued' ? 'queued' : 'completed');
+    assert.equal(checks.canonical()[0]?.conclusion, state === 'queued' ? null : state);
+    for (let tick = 0; tick < 24; tick++) {
+      assert.equal(await sweep(absent, d('active')), 'absent');
+      assert.equal(await sweep(ctx, d('active')), 'kept');
+    }
+    assert.equal(checks.runs.filter(run => run.name === opsName('develop')).length, baseline, state);
+  }
+});
+
+void test('Fable240 F-01 sweep recovers an unresolved intent even when the canonical success is valid', async () => {
+  const { ctx, checks } = setup();
+  await pub(ctx, receipt(false));
+  const id = checks.canonical()[0]?.id;
+  const interrupted = seedIntent(checks, t0);
+  await sweep(ctx, d('active'));
+  assert.equal(checks.canonical()[0]?.id, id);
+  assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+  assert.match(decisionOf(checks.canonical()[0]).reason, /interrupted/);
+  assert.ok((await readOps(ctx)).some(({ op }) => op.type === 'done' && op.reconciled.includes(interrupted)));
+});
+
 void test('F08 remainder: recovery and production sweep retain every intervening generation', async () => {
   const { ctx, checks } = setup();
   await pub(ctx, receipt(false));
@@ -1961,7 +1996,7 @@ function nextSweepTick(cron: string, after: Date): Date {
   assert.fail(`No tick found for ${cron}`);
 }
 
-void test('#238 scheduled publisher cron leaves at most 15 minutes between consecutive UTC ticks', () => {
+void test('Fable240 F-02 scheduled publisher runs once every 60 minutes UTC', () => {
   const cron = publisherCron();
   const dayStart = Date.UTC(2026, 10, 22);
   const dayEnd = Date.UTC(2026, 10, 23);
@@ -1971,7 +2006,7 @@ void test('#238 scheduled publisher cron leaves at most 15 minutes between conse
   while (tick.getTime() < dayEnd) {
     const next = nextSweepTick(cron, tick);
     const gapMinutes = (next.getTime() - tick.getTime()) / 60_000;
-    assert.ok(gapMinutes <= 15,
+    assert.equal(gapMinutes, 60,
       `Cron ${cron} leaves a ${gapMinutes}-minute gap from ${tick.toISOString()} to ${next.toISOString()}`);
     tick = next;
   }
@@ -2009,7 +2044,7 @@ async function scheduledExpiry(t: import('node:test').TestContext) {
   return { run, journal, canonical, admitted, cron, deadline, tick: nextSweepTick(cron, deadline) };
 }
 
-void test('#238 scheduled publisher sweeps the same canonical check within the configured 15 minutes', async t => {
+void test('#238 scheduled publisher sweeps the same canonical check within the configured 60 minutes', async t => {
   const { run, journal, canonical, admitted, cron, deadline, tick } = await scheduledExpiry(t);
   const before = run(new Date(deadline.getTime() - 1));
   assert.equal(before.result.status, 0, before.result.stderr);
@@ -2043,8 +2078,41 @@ void test('#238 scheduled publisher sweeps the same canonical check within the c
   assert.equal(repeated.canonicalWrites.length, 0);
   assert.deepEqual(repeated.runs.find(check => check.id === canonical.id), lowered);
   t.diagnostic(`${deadline.toISOString()} → ${tick.toISOString()}, check ${canonical.id} success → failure, generation ${admitted.generation} → ${decision.generation}, sweep done/written`);
-  assert.ok(tick.getTime() - deadline.getTime() <= 15 * 60_000, `Next tick for ${cron}: ${tick.toISOString()} exceeds 15 minutes`);
-  assert.equal(tick.toISOString(), '2026-11-22T14:37:00.000Z');
+  assert.ok(tick.getTime() - deadline.getTime() <= 60 * 60_000, `Next tick for ${cron}: ${tick.toISOString()} exceeds 60 minutes`);
+  assert.ok(admitted.approval && tick.getTime() < Date.parse(admitted.approval.expiresAt));
+  assert.equal(tick.toISOString(), '2026-11-22T15:07:00.000Z');
+});
+
+void test('Fable240 F-01 a failed PR leaves later develop and master sweeps running, then the tick fails', async t => {
+  const checkout = publisherCheckout(t);
+  const { ctx, checks } = setup();
+  const repositoryId = realController.repository.id;
+  const digest = policyDigestAt(checkout.repo, checkout.revision);
+  for (const target of ['develop', 'master'] as const) {
+    const bound = { ...ctx, subject: { ...ctx.subject, repositoryId, target } };
+    const { binding, ...rest } = receipt(false, { target, policyDigest: digest, targetDigest: digest, proposedDigest: digest });
+    assert.equal((await pub(bound, { ...rest, binding: { ...binding, repositoryId } })).admit, true);
+  }
+  const seed = checks.runs.map(run => checkRunSchema.parse(run));
+  const overLimitSha = 'e'.repeat(40);
+  const { result, runs } = publisherRun(t, [], {}, {
+    eventName: 'schedule', event: { schedule: publisherCron() }, checkout, seed, overLimitSha,
+    master: 'b'.repeat(40), open: {
+      develop: [{ number: 6, head: { sha: overLimitSha } }, { number: 7, head: { sha: candidate } }],
+      master: [{ number: 8, head: { sha: candidate } }],
+    },
+  });
+  const canonical = seed.filter(run => run.external_id === 'canonical');
+  assert.equal(canonical.length, 2);
+  for (const check of canonical) {
+    const lowered = runs.find(run => run.id === check.id);
+    assert.equal(lowered?.conclusion, 'failure', check.name);
+    assert.equal(decisionOf(lowered).reason, 'protected target tip moved');
+  }
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /"pullRequest":6/);
+  assert.match(result.stderr, /total_count/);
+  assert.match(result.stderr, /Sweep failed for 1 PR or target/);
 });
 
 void test('#238 scheduled publisher fails without an App key and writes no receipt', async t => {

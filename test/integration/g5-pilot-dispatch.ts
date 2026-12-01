@@ -31,7 +31,7 @@ import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
 
 const exec = promisify(execFile);
-const preload = 'test/integration/g5-pilot-dispatch.ts';
+const preload = 'test/integration/g5-pilot-dispatch-preload.ts';
 const runId = 'dispatch-rehearsal';
 const bindings = { effectiveConfigDigest: hash, grantSnapshotDigest: canonicalDigest('g5-grant-authority'),
   budgetPolicyDigest: canonicalDigest('g5-budget-policy') };

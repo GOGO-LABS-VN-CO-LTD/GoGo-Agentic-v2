@@ -3,6 +3,7 @@ import { workerEntryCase, workerEntryStartupCase } from './worker-entry.ts';
 import { LegacyGoalIngressFixture as GoalIngress } from '../fixtures/legacy-ingress.ts';
 import { assertPolicyDenial, fixtureBroker } from './pg-fixture.ts';
 import { productBCliCase } from './s4a-ingress.ts';
+import { negativeE2eCases } from './negative-e2e.ts';
 import { genesis } from '../../src/persistence/journal.ts';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
 import { provenanceManifest } from '../../src/context/collection.ts';
@@ -142,6 +143,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     ({ ...goalWorkerOptions(config), workflowsPath: testWorkflowsPath });
   const { admin, app } = topology;
   const { ownerContext, workerContext } = await seedFixture(admin);
+  await negativeE2eCases(t, topology, pool, workerContext);
   await t.test('ADR 0007 production reasoning worker restart and Brain audit', st => workerEntryCase(st, topology, pool));
   await t.test('#14 rejects the previous handoff recipient after production worker restart',
     st => workerEntryCase(st, topology, pool, true));

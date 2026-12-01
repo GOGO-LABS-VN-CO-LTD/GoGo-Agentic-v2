@@ -1,9 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { GitHub } from '../../tools/trusted-admission/github.ts';
@@ -20,16 +16,14 @@ const run: Run = {
 };
 const name = `admission-result-${run.run_attempt}`;
 const manifest = JSON.stringify({ controllerArtifact: { runId: 800, attempt: 1 } });
+// Stored ZIP with one manifest.json containing the manifest above.
+const bytes = Buffer.from(
+  'UEsDBBQAAAAAAAAAIQDxPrQ7MAAAADAAAAANAAAAbWFuaWZlc3QuanNvbnsiY29udHJvbGxlckFydGlmYWN0Ijp7' +
+  'InJ1bklkIjo4MDAsImF0dGVtcHQiOjF9fVBLAQIUAxQAAAAAAAAAIQDxPrQ7MAAAADAAAAANAAAAAAAAAAAAAACA' +
+  'AQAAAABtYW5pZmVzdC5qc29uUEsFBgAAAAABAAEAOwAAAFsAAAAAAA==', 'base64');
 const digest = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 
 function serveArtifact(t: TestContext, outcomes: (number | Error)[], listedDigest?: string) {
-  const scratch = mkdtempSync(join(tmpdir(), 'admission-artifact-test-'));
-  t.after(() => rmSync(scratch, { recursive: true, force: true }));
-  const archive = join(scratch, 'artifact.zip');
-  writeFileSync(join(scratch, 'manifest.json'), manifest);
-  execFileSync('zip', ['-q', archive, 'manifest.json'], { cwd: scratch });
-  const bytes = readFileSync(archive);
-
   for (const [key, value] of Object.entries({
     GITHUB_API_URL: 'https://api.github.com', GITHUB_REPOSITORY: 'example/repository',
     GITHUB_REPOSITORY_ID: String(repositoryId), GH_TOKEN: token,

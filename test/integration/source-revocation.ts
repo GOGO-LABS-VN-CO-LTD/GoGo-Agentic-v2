@@ -7,13 +7,13 @@ import type { DenialReceipt } from '../../src/context/collection.ts';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { Brain, Document } from '../../src/contracts/expansion.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
+import { Commands } from '../../src/persistence/commands.ts';
 import { Recovery } from '../../src/persistence/journal.ts';
 import type { DenialJournal } from '../../src/persistence/journal.ts';
 import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { gogo, grant, grantRef } from '../contracts/fixtures.ts';
-import { LegacyCommandsFixture } from '../fixtures/legacy-ingress.ts';
 import { fixtureBroker, fixtureDeployment, provision, storeGrant } from './pg-fixture.ts';
 import { seedReasoningScope } from './reasoning-fixture.ts';
 import { fields, goalFor } from './temporal-fixture.ts';
@@ -25,10 +25,11 @@ export async function sourceRevocationCases(t: TestContext, admin: ConnectionPoo
   const { ownerContext, workerContext } = await seedReasoningScope(admin, scope, journal);
   const owner = ownerContext.principal.subject;
   const caller = workerContext.principal.subject;
+  await withConnection(admin, sql => sql.query(`UPDATE v2.memberships SET purposes=array_append(purposes,'planning')
+    WHERE (scope_id,principal_id,actor_id)=($1,$2,$3)`, [scopeId, owner.principalId, owner.actorId]));
   const broker = fixtureBroker(app, journal, true);
   const principals = new PrincipalBroker(app, journal, fixtureDeployment, () => assert.fail('context already verified'));
   const gate = new PolicyGate(principals);
-  const commands = new LegacyCommandsFixture(broker);
   const purpose = 'verify';
   const encryptionKey = randomBytes(32);
   const encryption = new ArtifactEncryption(() => Promise.resolve(encryptionKey));
@@ -51,7 +52,7 @@ export async function sourceRevocationCases(t: TestContext, admin: ConnectionPoo
       resource: { scope, kind: 'brain', resourceId: brain.brainId } }, grantId, scope),
     grantor: owner, kind: 'direct' as const, expiresAt: document.freshUntil };
     const connectorGrantId = label + '-connector-read';
-    await commands.execute(ownerContext, { ...fields(path, 'create', 0), kind: 'create_goal', goal: { ...goalFor(path), owner } });
+    const createGrantId = label + '-goal-create';
     await provision(admin, async sql => {
       const key = [scopeId, brain.brainId];
       await sql.query('INSERT INTO v2.brains (scope_id,brain_id,owner_id,key_id,body) VALUES ($1,$2,$3,$4,$5)',
@@ -67,12 +68,21 @@ export async function sourceRevocationCases(t: TestContext, admin: ConnectionPoo
       await sql.query('INSERT INTO v2.document_acl VALUES ($1,$2,$3,$1,$4,$5,1,false)',
         [...key, document.documentId, caller.principalId, caller.actorId]);
       await storeGrant(sql, readGrant, ownerContext);
+      await storeGrant(sql, { ...readGrant, grantId: createGrantId, grantee: owner, capability: {
+        ...readGrant.capability, capabilityId: createGrantId, action: 'create', purpose: 'planning',
+        resource: { scope, kind: 'goal', resourceId: path.goalId },
+      } }, ownerContext);
       if (connectorId) await storeGrant(sql, { ...readGrant, grantId: connectorGrantId, capability: {
         ...readGrant.capability, capabilityId: connectorGrantId, resource: { scope, kind: 'tool', resourceId: connectorId },
       } }, ownerContext);
     });
+    const commands = new Commands(broker, { gate, grant: (_context, request) => Promise.resolve(
+      request.operation === 'goal.create' ? grantRef(createGrantId) : undefined) }, { pool: admin, encryption,
+      resolve: () => Promise.resolve([input]),
+    });
+    await commands.execute(ownerContext, { ...fields(path, 'create', 0), kind: 'create_goal',
+      goal: { ...goalFor(path), environmentId: fixtureDeployment.environmentId, owner } });
     const build = () => provisionGoalArtifact(admin, encryption, input);
-    await build();
 
     const receipts: DenialReceipt[] = [];
     const requestDigest = canonicalDigest({ path, refs: [evidence], subject: caller });
@@ -80,6 +90,8 @@ export async function sourceRevocationCases(t: TestContext, admin: ConnectionPoo
       purposes: { read: purpose, export: purpose }, receipt: receipt => receipts.push(receipt),
       policy: { gate, grant: (_context, request) => Promise.resolve(grantRef(
         request.operation === 'connector.read' ? connectorGrantId : grantId)) },
+      recovery: { pool: admin, origin: (_context, target, item) => Promise.resolve(
+        canonicalDigest([target, item]) === canonicalDigest([path, evidence]) ? origin : undefined) },
     });
     async function allowed() {
       let callbacks = 0;

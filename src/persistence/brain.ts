@@ -78,9 +78,13 @@ export class BrainQueries {
     emit: (document: z.infer<typeof DocumentSchema>, signal: AbortSignal) => Promise<void>, documentId?: string): Promise<void> {
     const lifetime = new AbortController();
     try {
-      const resource = documentId === undefined ? { scope, kind: 'brain' as const, resourceId: id.parse(brainId) }
-        : { scope, kind: 'document' as const, resourceId: id.parse(documentId) };
-      const request = await ingressRequest(this.policy, context, 'evidence.export', resource, purpose);
+      const input = { version: 1, operation: 'evidence.export', purpose, correlationId: randomUUID(),
+        resource: documentId === undefined || !id.safeParse(brainId).success
+          ? { scope, kind: 'brain' as const, resourceId: brainId }
+          : { scope, kind: 'document' as const, resourceId: documentId } } as const;
+      const parsed = PolicyRequestSchema.safeParse(input).data;
+      const request = parsed ? await ingressRequest(this.policy, context, input.operation, parsed.resource, parsed.purpose,
+        { correlationId: parsed.correlationId }) : input;
       await this.policy.gate.authorize(context, request, { kind: 'read' }, async sql => {
         // Notify a paused sink directly, before the broker finishes propagating the error.
         void sql.failure?.catch((reason: unknown) => lifetime.abort(reason));

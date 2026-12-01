@@ -1,0 +1,125 @@
+{
+  "version": 1,
+  "watermark": "93e33d7e46cfb444adac8e53ec07478545569146",
+  "copiedStateManifestDigest": "144c79d9f52d6cd86c4f5ca178650b15f56fadf7d0ef0e14e9eccf8c2f992b69",
+  "mapping": {
+    "source": {
+      "goalId": "legacy-goal",
+      "planId": "legacy-plan",
+      "revision": 1,
+      "actorId": "12345678"
+    },
+    "target": {
+      "scopeId": "organization|gogo-labs|engineering|gogo",
+      "goalId": "goal-1",
+      "planId": "plan-1",
+      "revision": 2,
+      "scopeEpoch": 3,
+      "owner": {
+        "actorId": "gogo-member",
+        "principalId": "gogo-member"
+      },
+      "environmentId": "dev-fixture",
+      "risk": "low",
+      "policyDigest": "4fffd29b0d4cb3137e0d93ababf72d5233b4dcc18a207c4bcb1744a26a7123c5"
+    }
+  },
+  "expected": {
+    "counts": {
+      "goals": 1,
+      "goal_plan_revisions": 1,
+      "scope_approvals": 1,
+      "events": 2
+    },
+    "records": [
+      {
+        "table": "goals",
+        "key": "legacy-goal",
+        "digest": "9ebfdcf6b4025c51f63756112b7944a948b53135195d3ed64241d12620e647da"
+      },
+      {
+        "table": "goal_plan_revisions",
+        "key": "legacy-goal/1",
+        "digest": "ccc64141dabf06581b032d19cee433a38234b14aa6f5262fdf59b8b7daff6322"
+      },
+      {
+        "table": "scope_approvals",
+        "key": "legacy-goal",
+        "digest": "c41bdaec84bc05b0c52bc6edbb1f006b1931e559de816d8955de6cd44e675a8f"
+      },
+      {
+        "table": "events",
+        "key": "1",
+        "digest": "3148d08dfe181b8d371839848ef4c71d3edd6656f37062e649d44efe3a14130b"
+      },
+      {
+        "table": "events",
+        "key": "2",
+        "digest": "a6f416ec7ca5e8f474ee1c35e841b3b72628cfbc683d88e5eeb61a8fbbe5cc57"
+      }
+    ],
+    "historyOrder": [
+      1,
+      2
+    ],
+    "targetGoalRowDigest": "6b02bd06a193e4b760cdf70e30960ebe3a5a6d3766f943624db3824eea138372",
+    "targetGoalDigest": "24a37884f82aa09b11d71bcd89ee4b3b3296d74d6a3eb4fbd021a8f0d45c385b",
+    "targetPlanDigest": "60a8de4dfb352476cce6ee7cd0d6ddcf8339b8cc447e8e16f14f23bd9430730b",
+    "legacyPlanBytesDigest": "53973f434fb6dca7fe689768a53958be825f5bffd05bb5bfe3ef7f4d86461590",
+    "legacyManifestBytesDigest": "eefeb6f04ed2bc47e465c8707ca37583ab9a5019b6344f51e7bb04e9e3af5af9",
+    "legacyApprovalDigest": "df0ef7bbd3d400a99e82206a9bfe7bef803406d72444b4694dff89c9775e783f",
+    "legacyActorId": "12345678",
+    "decidedAt": "2020-01-01T00:01:00.000Z",
+    "disposition": "eligible",
+    "mismatchedDisposition": "history_only"
+  },
+  "journal": {
+    "goals": [
+      {
+        "id": "legacy-goal",
+        "plan": "{\"id\":\"legacy-plan\",\"goalId\":\"legacy-goal\",\"revision\":1,\"nodes\":[{\"id\":\"review\",\"kind\":\"review\",\"repository\":\"be\",\"review\":{\"baseRef\":\"develop\",\"headSha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}]}",
+        "revision": 1,
+        "created_at": "2020-01-01T00:00:00.000Z"
+      }
+    ],
+    "goal_plan_revisions": [
+      {
+        "goal_id": "legacy-goal",
+        "revision": 1,
+        "plan": "{\"id\":\"legacy-plan\",\"goalId\":\"legacy-goal\",\"revision\":1,\"nodes\":[{\"id\":\"review\",\"kind\":\"review\",\"repository\":\"be\",\"review\":{\"baseRef\":\"develop\",\"headSha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}]}",
+        "nodes": null,
+        "approval": null,
+        "owner": null,
+        "reason": null,
+        "created_at": "2020-01-01T00:00:00.000Z"
+      }
+    ],
+    "scope_approvals": [
+      {
+        "goal_id": "legacy-goal",
+        "approval_digest": "df0ef7bbd3d400a99e82206a9bfe7bef803406d72444b4694dff89c9775e783f",
+        "manifest": "{\"acceptUnconfinedChecks\":false,\"repositories\":{\"be\":{\"github\":\"example-org/example-be\",\"path\":\"/srv/scrubbed/be\",\"baseRef\":\"develop\",\"baseSha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"roleId\":\"backend-engineer\",\"allowedPathsDigest\":\"030d88822e1a43592fbeeb289db3b343eb2b734b5b3143409a6fff87f35aebbc\",\"checksDigest\":\"6ea8bde03abee12f0e0b73a491c007dc36a8e551c6bd4dba086fa3859dad0912\",\"contractArtifactsDigest\":\"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\",\"contractChecksDigest\":\"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\",\"modelPolicyDigest\":\"d79a16083ef6e9b1173930b5b461d9988f1fff2a37a98e51214e88d96fe70f06\",\"reviewer\":{\"provider\":\"claude\",\"model\":null,\"modelSource\":\"cli-default\"},\"risk\":\"low\",\"limits\":{\"maxAgentMs\":1800000,\"maxCheckMs\":120000,\"maxReviewMs\":1800000,\"maxReviewTurns\":60}}},\"runtimeSource\":\"ssm\",\"runtimeContentDigest\":\"057a5420edb3cc9e51f8cdfe207e8b2ee85189ef64e9368de215c08ec5ee5e37\",\"allowedAgents\":[\"codex\"],\"jev\":{\"enabled\":false,\"maxCalls\":10,\"timeoutMs\":12000},\"limits\":{\"maxConcurrency\":1,\"maxAgentMs\":1800000,\"maxCheckMs\":120000,\"maxReviewMs\":1800000,\"maxReviewTurns\":60}}",
+        "owner": "12345678",
+        "at": "2020-01-01T00:01:00.000Z"
+      }
+    ],
+    "events": [
+      {
+        "seq": 1,
+        "goal_id": "legacy-goal",
+        "node_id": null,
+        "event": "GOAL_CREATED",
+        "payload": "{\"planId\":\"legacy-plan\",\"revision\":1}",
+        "at": "2020-01-01T00:00:00.000Z"
+      },
+      {
+        "seq": 2,
+        "goal_id": "legacy-goal",
+        "node_id": null,
+        "event": "GOAL_APPROVED",
+        "payload": "{\"owner\":\"12345678\",\"manifest\":{\"acceptUnconfinedChecks\":false,\"repositories\":{\"be\":{\"github\":\"example-org/example-be\",\"path\":\"/srv/scrubbed/be\",\"baseRef\":\"develop\",\"baseSha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"roleId\":\"backend-engineer\",\"allowedPathsDigest\":\"030d88822e1a43592fbeeb289db3b343eb2b734b5b3143409a6fff87f35aebbc\",\"checksDigest\":\"6ea8bde03abee12f0e0b73a491c007dc36a8e551c6bd4dba086fa3859dad0912\",\"contractArtifactsDigest\":\"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\",\"contractChecksDigest\":\"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\",\"modelPolicyDigest\":\"d79a16083ef6e9b1173930b5b461d9988f1fff2a37a98e51214e88d96fe70f06\",\"reviewer\":{\"provider\":\"claude\",\"model\":null,\"modelSource\":\"cli-default\"},\"risk\":\"low\",\"limits\":{\"maxAgentMs\":1800000,\"maxCheckMs\":120000,\"maxReviewMs\":1800000,\"maxReviewTurns\":60}}},\"runtimeSource\":\"ssm\",\"runtimeContentDigest\":\"057a5420edb3cc9e51f8cdfe207e8b2ee85189ef64e9368de215c08ec5ee5e37\",\"allowedAgents\":[\"codex\"],\"jev\":{\"enabled\":false,\"maxCalls\":10,\"timeoutMs\":12000},\"limits\":{\"maxConcurrency\":1,\"maxAgentMs\":1800000,\"maxCheckMs\":120000,\"maxReviewMs\":1800000,\"maxReviewTurns\":60}},\"manifestDigest\":\"18bf89c494165bf495a148829a26b00a472ebd54e21d204316165c759b0dbefc\",\"planDigest\":\"53973f434fb6dca7fe689768a53958be825f5bffd05bb5bfe3ef7f4d86461590\",\"approvalDigest\":\"df0ef7bbd3d400a99e82206a9bfe7bef803406d72444b4694dff89c9775e783f\"}",
+        "at": "2020-01-01T00:01:00.000Z"
+      }
+    ]
+  }
+}

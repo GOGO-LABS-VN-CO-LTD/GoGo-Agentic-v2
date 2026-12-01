@@ -62,7 +62,7 @@ const fixtureJournal = { head: () => Promise.resolve(genesis) };
 
 type EffectOperation = 'effect.dispatch' | 'effect.preplan_read' | 'effect.reconcile';
 
-const effectGrantRef = (context: TenantContext, operation: EffectOperation, resource: Resource, purpose: string) => ({
+export const effectGrantRef = (context: TenantContext, operation: EffectOperation, resource: Resource, purpose: string) => ({
   grantId: 'effect-' + canonicalDigest({ subject: context.principal.subject, operation, resource, purpose }), revision: 1, revokeEpoch: 0,
 });
 

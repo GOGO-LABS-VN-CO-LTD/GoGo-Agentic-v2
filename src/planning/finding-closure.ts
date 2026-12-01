@@ -1,11 +1,11 @@
 import { z } from 'zod';
 import { canonicalDigest, planDigest } from '../contracts/digests.ts';
-import type { PlanVersion } from '../contracts/domain.ts';
+import type { Finding, PlanVersion } from '../contracts/domain.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { digest, EvidenceRefSchema, id, sameSubject, SubjectSchema } from '../contracts/scope.ts';
 import type { PlanPath } from '../contracts/scope.ts';
 import type { ScopedEvidence } from '../context/collection.ts';
-import type { PostgresCritiqueLedger } from './critique-ledger.ts';
+import type { CritiqueRecord, PostgresCritiqueLedger } from './critique-ledger.ts';
 
 const commitSha = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
 const FixReadback = z.strictObject({ fixSha: commitSha, fixedBy: SubjectSchema.optional() });
@@ -19,7 +19,7 @@ type Lookup = { path: PlanPath; planDigest: string; findingId: string };
 type Readback<T> = (context: TenantContext, lookup: Lookup & T, signal: AbortSignal) => Promise<unknown>;
 
 /** Server-side adapters must enforce the scoped lookup and authenticate the revision, receipt and issue sources. */
-type ClosureSources = {
+export type FindingClosureSources = {
   readFix?: Readback<object>;
   readVerification?: Readback<{ source: ScopedEvidence }>;
   readIssue?: Readback<{ decisionId: string }>;
@@ -28,7 +28,7 @@ type Missing = 'evidence' | 'fixSha' | 'fixedBy' | 'verificationReceipt' | 'owne
 type Mismatch = 'receiptRef' | 'findingId' | 'dod' | 'verifier' | 'testedSha' | 'result' | 'ownerDebtDecision' | 'issueReadback';
 
 export class FindingClosureReader {
-  constructor(private readonly ledger: PostgresCritiqueLedger, private readonly sources: ClosureSources = {}) {}
+  constructor(private readonly ledger: PostgresCritiqueLedger, private readonly sources: FindingClosureSources = {}) {}
 
   async read(context: TenantContext, plan: PlanVersion, findingId: string, signal: AbortSignal) {
     signal.throwIfAborted();
@@ -36,8 +36,13 @@ export class FindingClosureReader {
     signal.throwIfAborted();
     const finding = records.flatMap(({ entry }) => entry.kind === 'verdict' ? entry.critique.findings : [])
       .find(item => item.findingId === findingId);
-    if (!finding) return null;
+    return finding ? FindingClosureReader.readFromRecords(context, plan, finding, records, signal, this.sources) : null;
+  }
 
+  static async readFromRecords(context: TenantContext, plan: PlanVersion, finding: Finding,
+    records: readonly CritiqueRecord[], signal: AbortSignal, sources: FindingClosureSources = {}) {
+    signal.throwIfAborted();
+    const { findingId } = finding;
     const missing: Missing[] = [];
     const mismatches: Mismatch[] = [];
     const result = { findingId, severity: finding.severity, dod: finding.dod, evidence: finding.evidence, missing, mismatches };
@@ -57,7 +62,7 @@ export class FindingClosureReader {
         mismatches.push('ownerDebtDecision');
         return { ...result, state: 'open' as const };
       }
-      const issue = IssueReadback.safeParse(await this.sources.readIssue?.(context, { ...lookup, decisionId }, signal)).data;
+      const issue = IssueReadback.safeParse(await sources.readIssue?.(context, { ...lookup, decisionId }, signal)).data;
       signal.throwIfAborted();
       if (!issue) missing.push('issueReadback');
       else if (issue.findingId !== findingId || issue.decisionId !== decisionId) mismatches.push('issueReadback');
@@ -69,13 +74,13 @@ export class FindingClosureReader {
       && (entry.kind === 'verified' || entry.kind === 'owner_verified') && entry.findingId === findingId)?.entry;
     if (finding.severity === 'P3' && !disposition) return { ...result, state: 'open' as const };
 
-    const fix = FixReadback.safeParse(await this.sources.readFix?.(context, lookup, signal)).data;
+    const fix = FixReadback.safeParse(await sources.readFix?.(context, lookup, signal)).data;
     signal.throwIfAborted();
     if (!fix) missing.push('fixSha', 'fixedBy');
     else if (!fix.fixedBy) missing.push('fixedBy');
 
     const verificationReceipt = disposition?.kind === 'verified' || disposition?.kind === 'owner_verified'
-      ? VerificationReadback.safeParse(await this.sources.readVerification?.(context, { ...lookup, source: disposition.source }, signal)).data
+      ? VerificationReadback.safeParse(await sources.readVerification?.(context, { ...lookup, source: disposition.source }, signal)).data
       : undefined;
     signal.throwIfAborted();
 

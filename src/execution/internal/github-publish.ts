@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { sign } from 'node:crypto';
 import { z } from 'zod';
-import type { PublishConnection, PublishTarget } from './publisher.ts';
+import type { PublishTarget } from './publisher.ts';
 
 const api = 'https://api.github.com';
 const sha = z.string().regex(/^[a-f0-9]{40}$/u);
@@ -46,8 +46,8 @@ export function githubInstallationTokens(appId: string, privateKey: () => Promis
   };
 }
 
-export function sandboxGitHub(tokens: InstallationTokens): PublishConnection {
-  return async target => {
+export function sandboxGitHub(tokens: InstallationTokens) {
+  return async (target: PublishTarget) => {
     const token = await tokens.forRepository(target);
     const slug = `${target.owner}/${target.repo}`;
     const path = '/repos/' + slug;
@@ -55,14 +55,14 @@ export function sandboxGitHub(tokens: InstallationTokens): PublishConnection {
       throw new Error('github_repository_mismatch');
     }
     return {
-      async readRef(ref) {
+      async readRef(ref: string) {
         const name = ref.replace(/^refs\//u, '').split('/').map(encodeURIComponent).join('/');
         const response = await request(`${path}/git/ref/${name}`, token);
         if (response.status === 404) return null;
         const result = z.object({ ref: z.literal(ref), object: z.object({ type: z.literal('commit'), sha }) }).parse(await json(response));
         return result.object.sha;
       },
-      async findPulls(head, base) {
+      async findPulls(head: string, base: string) {
         const query = new URLSearchParams({ head: target.owner + ':' + head, base, state: 'all', per_page: '2' });
         return z.array(pull).parse(await json(await request(`${path}/pulls?${query}`, token))).map(value => {
           const url = new URL(value.html_url);
@@ -72,7 +72,18 @@ export function sandboxGitHub(tokens: InstallationTokens): PublishConnection {
           return { number: value.number, url: value.html_url, sha: value.head.sha };
         });
       },
-      async push(root, ref, expectedOld, oid) {
+      async readCommit(oid: string, file: string) {
+        const commit = z.object({ sha: z.literal(oid), parents: z.array(z.object({ sha })) }).parse(
+          await json(await request(`${path}/git/commits/${sha.parse(oid)}`, token)));
+        const name = file.split('/').map(encodeURIComponent).join('/');
+        const blob = z.object({ type: z.literal('file'), path: z.literal(file), encoding: z.literal('base64'),
+          content: z.string(), size: z.int().nonnegative().max(1024) }).parse(
+          await json(await request(`${path}/contents/${name}?ref=${oid}`, token)));
+        const content = Buffer.from(blob.content, 'base64');
+        if (content.length !== blob.size) throw new Error('github_content_binding_mismatch');
+        return { parents: commit.parents.map(parent => parent.sha), content: content.toString('utf8') };
+      },
+      async push(root: string, ref: string, expectedOld: null, oid: string) {
         const auth = Buffer.from('x-access-token:' + token).toString('base64');
         const args = ['-C', root, 'push', '--no-verify', `--force-with-lease=${ref}:${expectedOld ?? ''}`, '--',
           `https://github.com/${slug}.git`, `${sha.parse(oid)}:${ref}`];
@@ -85,9 +96,19 @@ export function sandboxGitHub(tokens: InstallationTokens): PublishConnection {
           error => { if (error) reject(new Error('github_push_unconfirmed')); else resolve(); });
         });
       },
-      async createPull(head, base) {
+      async createPull(head: string, base: string) {
         await json(await request(path + '/pulls', token, { head, base, title: 'Implement approved GoGo change' }));
       },
     };
+  };
+}
+
+export function sandboxGitHubReadback(tokens: InstallationTokens) {
+  return async (target: PublishTarget, ref: string, file: string, oid: string, base: string) => {
+    const remote = await sandboxGitHub(tokens)(target);
+    const [refSha, pulls, commit] = await Promise.all([
+      remote.readRef(ref), remote.findPulls(ref.slice('refs/heads/'.length), base), remote.readCommit(oid, file),
+    ]);
+    return { refSha, pulls, ...commit };
   };
 }

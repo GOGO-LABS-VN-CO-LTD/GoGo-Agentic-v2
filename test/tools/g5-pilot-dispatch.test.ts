@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -11,6 +12,7 @@ import { sandboxPublishArguments } from '../../src/contracts/execution.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import type { PolicyAuthority } from '../../src/contracts/policy.ts';
+import type { ExecutionIsolation } from '../../src/contracts/scope.ts';
 import { workspaceEntry } from '../../src/execution/internal/worktrees.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { PolicyGate } from '../../src/persistence/policy.ts';
@@ -23,7 +25,7 @@ import { end, epoch, gogo, now, owner, planAuthority, planningMetadata, start, t
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 
-const root = mkdtempSync(join(tmpdir(), 'g5-dispatch-'));
+const root = realpathSync(mkdtempSync(join(tmpdir(), 'g5-dispatch-')));
 after(() => rmSync(root, { recursive: true, force: true }));
 const repository = join(root, 'repo');
 execFileSync('git', ['clone', '--quiet', '--shared', '--no-checkout', '.', repository]);
@@ -77,6 +79,14 @@ const approval = { version: 1, canonicalizationVersion: 1, path, taskId: null, a
   commandId: 'pilot-approve', decidedAt: now, authorization: ref(approvalGrant), owner, decision: 'approve',
   planDigest: planDigest(plan), planRevision: plan.revision, scopeEpoch: epoch,
   effectiveConfigDigest: plan.effectiveConfigDigest, grantSnapshotDigest: plan.grantSnapshotDigest };
+const issuer = generateKeyPairSync('ed25519');
+const workerProofPublicKey = join(root, 'worker.pub');
+writeFileSync(workerProofPublicKey, issuer.publicKey.export({ type: 'spki', format: 'pem' }), { mode: 0o600 });
+const attempt = { queueId: 'pilot-execution', leaseEpoch: 1, workerProofPublicKey,
+  inventoryRoot: join(root, 'inventory'), ledgerPath: join(root, 'publish.sqlite'),
+  hostId: 'pilot-host', bootId: '0d4f7a9e-1111-4c2b-9a3e-5f6a7b8c9d0e', daemonId: 'daemon-1' };
+let isolation: ExecutionIsolation | undefined;
+let signatures = 0;
 
 configurePilotDispatch({
   grant: () => Promise.resolve(undefined), intake: emptyGoalIntake,
@@ -84,6 +94,13 @@ configurePilotDispatch({
     resolvePlanDigests: () => assert.fail('unexpected plan construction') },
   planInputs: () => assert.fail('unexpected plan construction'), attestPlan: () => assert.fail('unexpected plan write'),
   notifyWorkflow: () => assert.fail('unexpected workflow notification'),
+  attempt: {
+    provision: (binding: ExecutionIsolation) => { isolation = binding; return Promise.resolve(); },
+    sign: (claims: unknown) => {
+      signatures++;
+      return Promise.resolve(sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), issuer.privateKey).toString('base64url'));
+    },
+  },
 });
 
 function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty', policy = rolePolicy) {
@@ -91,6 +108,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty', policy = 
   let revokeAfterClaim = false;
   let goals = setup === 'empty' ? 0 : 1;
   let saved: Record<string, unknown> | undefined;
+  let session = workerContext.sessionId;
   const create = new Error('Goal creation reached');
   const sql: Sql = {
     query(statement, parameters) {
@@ -113,6 +131,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty', policy = 
           return [];
         }
         if (statement.includes('FROM v2.scheduler_claims')) return saved ? [saved] : [];
+        if (statement.includes('FROM v2.task_fences')) return [];
+        if (statement.includes('FROM v2.execution_bindings')) return isolation?.leaseId === parameters?.[2] ? [{ body: isolation }] : [];
         if (statement.includes('SELECT last_goal_id')) return [{ last_goal_id: null }];
         if (statement.includes('v2.scheduler_turns') || statement.includes('FROM v2.executions')) return [];
         return assert.fail('Unexpected SQL: ' + statement);
@@ -139,7 +159,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty', policy = 
   const host: Parameters<typeof runPilotDispatch>[1] = {
     recovery: pool, journal, control: () => Promise.resolve(pool),
     resolve(role) {
-      const context = role === 'owner' ? ownerContext : workerContext;
+      const context = role === 'owner' ? ownerContext : session === workerContext.sessionId ? workerContext : { ...workerContext, sessionId: session };
       return Promise.resolve({ context, broker: { transactions, environmentId: config.environmentId, policyDigest: deployment.policyDigest,
         head: () => Promise.resolve(head), join: () => assert.fail('unexpected policy transaction'),
         bind: () => assert.fail('unexpected settings bind'), recordDenial: () => assert.fail('unexpected policy receipt'),
@@ -158,10 +178,86 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty', policy = 
   return {
     prepare: (settings = dispatch) => runPilotDispatch({ ...deployment, dispatch: settings }, host, ['prepare']),
     claim: () => runPilotDispatch(deployment, host, ['await-claim', path.goalId, approval.planDigest, String(epoch)]),
+    attempt: (verb: string, ...args: string[]) => runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host,
+      [verb, path.goalId, approval.planDigest, String(epoch), ...args]),
+    changeSession: () => { session = 'different-worker-session'; },
     revoke: () => { revoked = true; }, revokeOnClaim: () => { revokeAfterClaim = true; },
     goals: () => goals, claimCount: () => Number(Boolean(saved)), create,
   };
 }
+
+void test('F-01 exports only a durable claim and reuses the same request and worktree', async t => {
+  const pilot = fixture(t, 'ordered');
+  await assert.rejects(pilot.attempt('export'), blocked('scheduler_admit'));
+  assert.equal(pilot.claimCount(), 0);
+  const { approvalId } = await pilot.claim() as { approvalId: string };
+  const exported = await pilot.attempt('export') as { manifestFile: string; requestFile: string; worktree: string };
+  assert.deepEqual(await pilot.attempt('export'), exported);
+  const request = JSON.parse(readFileSync(exported.requestFile, 'utf8')) as Record<string, unknown>;
+  assert.partialDeepStrictEqual(request, { approvalId, sessionId: workerContext.sessionId, write, repositoryId });
+  assert.equal(execFileSync('git', ['-C', exported.worktree, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), baseSha);
+  pilot.revoke();
+  await assert.rejects(pilot.attempt('export'), blocked('attempt_live_grants'));
+  assert.equal(pilot.claimCount(), 1);
+});
+
+void test('F-02 attests the exported manifest, reaches the entry broker, and binds the worker session', async t => {
+  const pilot = fixture(t, 'ordered');
+  await pilot.claim();
+  const { manifestFile, requestFile, worktree } = await pilot.attempt('export') as {
+    manifestFile: string; requestFile: string; worktree: string;
+  };
+  const manifest = JSON.parse(readFileSync(manifestFile, 'utf8')) as { subject: typeof worker; request: unknown };
+  assert.deepEqual(manifest.subject, worker);
+  const expiry = new Date(Date.now() + 60_000).toISOString();
+  const before = signatures;
+  const proof = await pilot.attempt('attest', expiry) as { proofFile: string };
+  assert.deepEqual(await pilot.attempt('attest', expiry), proof);
+  assert.partialDeepStrictEqual(JSON.parse(readFileSync(proof.proofFile, 'utf8')), {
+    claims: { channel: 'worker', subject: worker, sessionId: workerContext.sessionId,
+      requestDigest: canonicalDigest(manifest.request), expiresAt: expiry },
+  });
+  const save = (name: string, value: unknown) => {
+    const file = join(root, name);
+    writeFileSync(file, Buffer.isBuffer(value) ? value : JSON.stringify(value), { mode: 0o600 });
+    return file;
+  };
+  const journal = join(root, 'journal');
+  mkdirSync(journal, { mode: 0o700 });
+  const witness = join(root, 'witness');
+  const journalKey = Buffer.alloc(32);
+  await new FileDenialJournal(journal, witness, journalKey).initialize();
+  const effects = join(root, 'effects.json');
+  const host = { G5_TEST_ROOT: root, G5_TEST_TREE: worktree, G5_TEST_EFFECTS: effects, G5_TEST_REQUEST: requestFile,
+    G5_TEST_OFFLINE_POSTGRES: '1', G5_WORKER_PROOF: proof.proofFile, G5_WORKER_PUBLIC_KEY: workerProofPublicKey,
+    G5_POLICY_PATH: save('entry-policy.json', { environmentId: config.environmentId, rolePolicy }),
+    G5_PG_CONFIG_PATH: save('entry-pg.json', { url: 'postgresql://fixture.invalid/g5' }),
+    G5_JOURNAL_ROOT: journal, G5_JOURNAL_WITNESS: witness, G5_JOURNAL_KEY: save('journal.key', journalKey),
+    G5_INVENTORY_ROOT: attempt.inventoryRoot, G5_ARTIFACT_ROOT: join(root, 'artifacts'), G5_SLOT_PATH: join(root, 'slots.sqlite'),
+    G5_LEDGER_PATH: attempt.ledgerPath, G5_CREDENTIAL_STATE: join(root, 'credentials'),
+    G5_CREDENTIAL_REF: dispatch.credentialRef, G5_CREDENTIAL_TENANT: canonicalDigest(config.scope),
+    G5_DOCKER_BINARY: join(root, 'fixture-docker'), G5_COLIMA_BINARY: join(root, 'fixture-colima'),
+    G5_DAEMON_ID: attempt.daemonId, G5_HOST_ID: attempt.hostId, G5_BOOT_ID: attempt.bootId, G5_EGRESS_PREFIX: 'g5-fixture',
+    G5_WORKLOAD_IMAGE: `sha256:${'a'.repeat(64)}`, G5_EGRESS_IMAGE: `sha256:${'b'.repeat(64)}` };
+  const invoke = (file: string) => {
+    rmSync(effects, { force: true });
+    const child = spawnSync(process.execPath, ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preload-driver.ts',
+      '--import', './src/entry/g5-host-preload.ts', 'src/entry/execution.ts', requestFile], {
+      encoding: 'utf8', timeout: 10_000, env: { ...process.env, ...host, G5_MANIFEST_PATH: file },
+    });
+    assert.ifError(child.error);
+    assert.equal(child.status, 1, child.stderr);
+    assert.deepEqual(JSON.parse(child.stdout), { status: 'denied', reason: 'policy_unavailable' });
+    return JSON.parse(readFileSync(effects, 'utf8')) as Record<string, unknown>;
+  };
+  assert.partialDeepStrictEqual(invoke(manifestFile), { postgresConnections: 1, launches: 0, pulls: 0 });
+  assert.partialDeepStrictEqual(invoke(save('missing-subject.json', { ...manifest, subject: undefined })), {
+    postgresConnections: 0, launches: 0, pulls: 0,
+  });
+  pilot.changeSession();
+  await assert.rejects(pilot.attempt('attest', expiry), blocked('attempt_manifest_binding'));
+  assert.equal(signatures, before + 1);
+});
 
 function blocked(reason: string) {
   return (error: unknown) => error instanceof PilotBlocked && error.message === reason;

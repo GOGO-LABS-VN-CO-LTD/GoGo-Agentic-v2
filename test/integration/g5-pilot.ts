@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
@@ -24,7 +24,7 @@ const logins = {
 } as const;
 
 export async function pilotFiles(t: TestContext, adminUrl: string) {
-  const directory = await mkdtemp(join(tmpdir(), 'g5-pilot-'));
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'g5-pilot-')));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const inventory = await signedInventory();
   t.after(inventory.close);

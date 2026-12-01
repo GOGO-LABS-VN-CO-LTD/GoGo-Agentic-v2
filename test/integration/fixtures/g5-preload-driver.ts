@@ -172,7 +172,7 @@ function dockerCall(args: string[], child: FakeChild) {
   if (args.includes('state')) return child.finish(JSON.stringify({ identity: { pid: 7, pgid: 7, processStart: '123', bootId,
     supervisorPid: 6 }, gated: true, supervisor: { pid: 6, heartbeat: 1, state: 'S' }, workloadReady: false }));
   if (args.includes('release')) {
-    fs.writeFileSync(join(tree, 'g5-proof.txt'), 'approved run\n');
+    fs.writeFileSync(join(tree, 'g5-proof.txt'), (process.env.G5_TEST_PROOF_CONTENT ?? 'approved run') + '\n');
     if (process.env.G5_TEST_UNSAFE_DIFF === '1') fs.writeFileSync(join(tree, 'package.json'), '{}\n');
     item.State = { ...item.State, Running: false, Pid: 0 };
     item.attach?.finish('{"type":"fixture"}');
@@ -252,6 +252,17 @@ globalThis.fetch = (input, init) => {
     const sha = ref === remote.baseRef ? remote.baseSha : ref === effects.ref ? effects.sha : undefined;
     return Promise.resolve(sha ? Response.json({ ref, object: { type: 'commit', sha } }) : new Response('', { status: 404 }));
   }
+  if (url.pathname === api + '/git/commits/' + effects.sha) {
+    const parents = execFileSync('git', ['-C', tree, 'show', '--no-patch', '--format=%P', effects.sha], { encoding: 'utf8' })
+      .trim().split(' ').map(sha => ({ sha }));
+    return Promise.resolve(Response.json({ sha: effects.sha, parents }));
+  }
+  if (url.pathname === api + '/contents/g5-proof.txt') {
+    assert.equal(url.searchParams.get('ref'), effects.sha);
+    const content = execFileSync('git', ['-C', tree, 'show', effects.sha + ':g5-proof.txt']);
+    return Promise.resolve(Response.json({ type: 'file', path: 'g5-proof.txt', size: content.length,
+      encoding: 'base64', content: content.toString('base64') }));
+  }
   assert.equal(url.pathname, api + '/pulls');
   if (init?.method === 'POST') {
     assert.equal(typeof init.body, 'string');
@@ -261,6 +272,7 @@ globalThis.fetch = (input, init) => {
     effects.head = head;
     effects.pulls++;
   }
+  if (init?.method !== 'POST') assert.equal(url.searchParams.get('state'), 'all');
   const pull = { number: 7, html_url: `https://github.com/${repo.full_name}/pull/7`,
     head: { ref: effects.head, sha: effects.sha, repo },
     base: { ref: remote.baseRef.slice(11), sha: remote.baseSha, repo } };

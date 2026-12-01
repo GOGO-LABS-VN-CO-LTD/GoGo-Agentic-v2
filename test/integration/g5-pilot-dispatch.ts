@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { createPrivateKey, generateKeyPairSync, sign } from 'node:crypto';
+import { appendFile, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { TestContext } from 'node:test';
@@ -12,10 +13,12 @@ import { canonicalDigest, planDigest } from '../../src/contracts/digests.ts';
 import { ApprovalSchema, PlanVersionSchema } from '../../src/contracts/domain.ts';
 import type { PlanTask } from '../../src/contracts/domain.ts';
 import { ExecutionRequestSchema } from '../../src/contracts/execution.ts';
+import { G5ManifestSchema, G5WorkerProofSchema } from '../../src/entry/g5-attempt-contracts.ts';
 import type { Grant, Resource } from '../../src/contracts/expansion.ts';
 import { GrantSchema } from '../../src/contracts/expansion.ts';
 import { TaskPathSchema, digest, id, revision } from '../../src/contracts/scope.ts';
 import { configureExecution } from '../../src/execution/adapter.ts';
+import { sandboxGitHubReadback } from '../../src/execution/internal/github-publish.ts';
 import { createLinkedWorktree, workspaceEntry, WorkspaceManifestEntrySchema } from '../../src/execution/internal/worktrees.ts';
 import { goalResource } from '../../src/persistence/ingress-policy.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
@@ -26,6 +29,7 @@ import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { configurePilotDispatch, pilotPlanPath, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
 import { evidence, hash, model, planningMetadata } from '../contracts/fixtures.ts';
 import { executionRequest } from '../execution/fixtures.ts';
+import { bootId } from '../execution/fake-daemon.ts';
 import { challenger, fixtureReviewFor, seedPlanCritique } from '../fixtures/critique.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
@@ -40,6 +44,7 @@ type DirectGrant = Extract<Grant, { kind: 'direct' }>;
 const fixtureFiles = z.strictObject({
   configPath: z.string(), callerGrants: z.record(z.string(), direct), approvalFile: z.string(),
   candidateFile: z.string(), preparedFile: z.string(), gateTrace: z.string(), appDsn: z.string(), adminDsn: z.string(),
+  signingKeyFile: z.string(),
 });
 const readJson = async (path: string): Promise<unknown> => JSON.parse(await readFile(path, 'utf8'));
 
@@ -138,6 +143,24 @@ async function setupChild(path: string) {
         assert.equal(await readFile(path, 'utf8'), contents);
       }
     },
+    attempt: {
+      async provision(isolation) {
+        const admin = postgresPool(fixture.adminDsn, 1);
+        try {
+          await provision(admin, async sql => {
+            await sql.query(`INSERT INTO v2.execution_bindings
+              (scope_id,queue_id,credential_id,repository_id,worktree_id,lease_id,body)
+              VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, [scopeKey(isolation.scope), isolation.queueId,
+              isolation.credentialId, isolation.repositoryId, isolation.worktreeId, isolation.leaseId, isolation]);
+          });
+        } finally { await admin.end(); }
+      },
+      async sign(claims) {
+        const key = createPrivateKey(await readFile(fixture.signingKeyFile));
+        return sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), key).toString('base64url');
+      },
+      readRemote: sandboxGitHubReadback({ forRepository: () => Promise.resolve('fixture-installation-token') }),
+    },
   });
 }
 
@@ -158,10 +181,12 @@ export async function g5PilotDispatchCase(t: TestContext) {
       }));
     } finally { await conn.close(); }
 
-    const tenantRoot = join(files.directory, 'fixture-root-state');
+    const hostRoot = await realpath(files.directory);
+    const tenantRoot = hostRoot;
     const repository = join(tenantRoot, 'repository');
-    const worktreeRoot = join(tenantRoot, 'worktrees');
-    for (const dir of [repository, worktreeRoot, join(tenantRoot, 'inventory'), join(tenantRoot, 'artifacts'), join(tenantRoot, 'notices')]) {
+    const worktreeRoot = join(hostRoot, 'work', 'worktrees');
+    for (const dir of [repository, worktreeRoot, join(tenantRoot, 'inventory'), join(tenantRoot, 'artifacts'),
+      join(tenantRoot, 'notices'), join(tenantRoot, 'credentials'), join(hostRoot, '.codex')]) {
       await mkdir(dir, { recursive: true, mode: 0o700 });
     }
     const git = (...args: string[]) => execFileSync('git', ['-C', repository, ...args], {
@@ -172,10 +197,19 @@ export async function g5PilotDispatchCase(t: TestContext) {
     git('init', '--quiet', '--initial-branch=main', '--object-format=sha1');
     const baseSha = git('commit-tree', git('mktree'), '-m', 'Fixture sandbox base');
     git('update-ref', 'refs/heads/main', baseSha);
-    const settings = { runId, createdAt: '2026-01-01T00:00:00Z', grantExpiresAt: '2999-01-01T00:00:00Z',
+    const signing = generateKeyPairSync('ed25519');
+    const workerProofPublicKey = await files.file('attempt-issuer.pub', signing.publicKey.export({ type: 'spki', format: 'pem' }));
+    const signingKeyFile = await files.file('attempt-issuer.key', signing.privateKey.export({ type: 'pkcs8', format: 'pem' }));
+    const attempt = { queueId: 'pilot-execution', leaseEpoch: 1, workerProofPublicKey,
+      hostId: 'g5-fixture', bootId, daemonId: 'daemon-1', inventoryRoot: join(tenantRoot, 'inventory'),
+      ledgerPath: join(tenantRoot, 'publish.sqlite') };
+    const settings = { runId, createdAt: '2026-01-01T00:00:00Z', grantExpiresAt: '2999-01-01T00:00:00Z', attempt,
       namespace, agentId: 'g5-codex', approvalCapabilityId: 'pilot-approval', repository, tenantRoot, worktreeRoot,
       credentialRef: 'pilot-credential', baseSha };
-    const config: PilotConfig = { ...files.config, temporal, dispatch: settings };
+    const config: PilotConfig = { ...files.config, temporal, dispatch: settings, custody: {
+      directory: await realpath(files.config.custody.directory), witness: join(hostRoot, 'witness.json'),
+      keyFile: await realpath(files.config.custody.keyFile),
+    } };
     const configPath = await files.file('g5-dispatch.json', JSON.stringify(config));
     const path = pilotPlanPath(config, runId);
     const key = scopeKey(config.scope);
@@ -206,13 +240,14 @@ export async function g5PilotDispatchCase(t: TestContext) {
     const dsn = async (file: string) => (await readPilotSecret(file)).toString().trim();
     const appDsn = await dsn(config.database.app);
     const fixture = await files.file('ports.json', JSON.stringify({ configPath, callerGrants, approvalFile,
-      candidateFile, preparedFile, gateTrace, appDsn, adminDsn: await dsn(config.database.bootstrap!) }));
+      candidateFile, preparedFile, gateTrace, appDsn, signingKeyFile, adminDsn: await dsn(config.database.bootstrap!) }));
     const env = { ...process.env, G5_TEST_DISPATCH_FIXTURE: fixture };
-    const cli = async (verb: string, ...args: string[]) => {
-      const result = await exec(process.execPath, ['--import', 'tsx', '--import', './' + preload, 'tools/g5-pilot.ts',
-        verb, configPath, ...args], { env, timeout: 110_000 });
+    const invoke = async (extraPreload: string[], extraEnv: NodeJS.ProcessEnv, verb: string, ...args: string[]) => {
+      const result = await exec(process.execPath, ['--import', 'tsx', '--import', './' + preload, ...extraPreload, 'tools/g5-pilot.ts',
+        verb, configPath, ...args], { env: { ...env, ...extraEnv }, timeout: 110_000 });
       return JSON.parse(result.stdout) as unknown;
     };
+    const cli = (verb: string, ...args: string[]) => invoke([], {}, verb, ...args);
     const query = (statement: string, args: unknown[]) => withConnection(admin, sql => sql.query(statement, args));
     const counts = async () => (await query(`SELECT
       (SELECT count(*)::int FROM v2.goals WHERE scope_id=$1) AS goals,
@@ -239,7 +274,7 @@ export async function g5PilotDispatchCase(t: TestContext) {
       });
 
       const prepared = receipt.parse(await cli('prepare'));
-      await files.file('fixture-root-state/prepared.json', JSON.stringify(prepared));
+      await files.file('prepared.json', JSON.stringify(prepared));
       assert.deepEqual(receipt.parse(await cli('prepare')), prepared);
       assert.deepEqual(await counts(), { goals: 1, plans: 1, approvals: 0, claims: 0, builder_grants: 2 });
       assert.deepEqual((await query(`SELECT count(*)::int AS n FROM v2.policy_decisions
@@ -296,7 +331,7 @@ export async function g5PilotDispatchCase(t: TestContext) {
         canonicalRef: spec.canonicalRef, baseOid: spec.baseOid, queueId: isolation.queueId, credentialRef: spec.credentialRef,
         worktreeId: spec.worktreeId, sessionId: request.sessionId, leaseId: request.leaseId, leaseEpoch: request.leaseEpoch,
         allowedPathsDigest: spec.allowedPathsDigest });
-      await files.file('fixture-root-state/workspace.json', JSON.stringify(spec));
+      await files.file('workspace.json', JSON.stringify(spec));
       const requestFile = await files.file('execution-request.json', JSON.stringify(request));
       const awaitClaim = () => cli('await-claim', path.goalId, card.planDigest, String(prepared.scopeEpoch));
       let pending: Promise<unknown> | undefined;
@@ -335,7 +370,7 @@ export async function g5PilotDispatchCase(t: TestContext) {
       t.diagnostic(JSON.stringify({ sha, command: 'npm run test:temporal-lifecycle:it', verdict: '#245 dispatch passed',
         staleDigest: { previousDigest, rejection }, beforeOrderedAdmission: null,
         beforeClaim: { leaseGateRows: 0, leases: 0, launches: 0 }, receipt: expected }));
-      await t.test('#246 export writes a request and manifest for the durably claimed task', async subtest => {
+      await t.test('#246 export, attest, execution entry, replay, receipt and reconciliation', async subtest => {
         const args = [path.goalId, card.planDigest, String(prepared.scopeEpoch)];
         const command = ['node', '--import', 'tsx', '--import', './' + preload, 'tools/g5-pilot.ts',
           'export', '<pilot-config>', ...args].join(' ');
@@ -347,14 +382,14 @@ export async function g5PilotDispatchCase(t: TestContext) {
             verdict: failure.stderr?.trim() === 'usage' ? 'usage' : 'export_failed' }));
           assert.fail('export did not produce a request and manifest after the durable claim');
         });
-        const { requestFile: exportedRequest, manifestFile } = z.object({
-          requestFile: z.string().min(1), manifestFile: z.string().min(1),
+        const { requestFile: exportedRequest, manifestFile, worktree } = z.object({
+          requestFile: z.string().min(1), manifestFile: z.string().min(1), worktree: z.string().min(1),
         }).parse(result);
+        assert.deepEqual(await cli('export', ...args), result);
         const exported = ExecutionRequestSchema.parse(await readJson(exportedRequest));
-        const manifest = z.object({
-          request: ExecutionRequestSchema, workspace: WorkspaceManifestEntrySchema,
-        }).parse(await readJson(manifestFile));
+        const manifest = G5ManifestSchema.parse(await readJson(manifestFile));
         assert.deepEqual(manifest.request, exported);
+        assert.deepEqual(manifest.subject, worker.subject);
         assert.deepEqual(exported.path.scope, prepared.taskPath.scope);
         assert.equal(exported.path.goalId, prepared.taskPath.goalId);
         assert.equal(exported.path.planId, prepared.taskPath.planId);
@@ -368,6 +403,65 @@ export async function g5PilotDispatchCase(t: TestContext) {
         assert.equal(manifest.workspace.repositoryId, prepared.repositoryId);
         assert.equal(manifest.workspace.worktreeId, exported.worktreeId);
         assert.deepEqual(manifest.workspace.allowedPaths, [prepared.write.file]);
+
+        const expiry = new Date(Date.now() + 10 * 60_000).toISOString();
+        const { proofFile } = z.object({ proofFile: z.string() }).parse(await cli('attest', ...args, expiry));
+        assert.deepEqual(await cli('attest', ...args, expiry), { proofFile });
+        const save = async (name: string, content: string | Buffer) => realpath(await files.file(name, content));
+        await save('.codex/auth.json', '{"fixture":"codex-auth"}');
+        const githubKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey;
+        const effects = join(hostRoot, 'effects.json');
+        const hostEnv = { G5_TEST_ROOT: hostRoot, G5_TEST_TREE: worktree, G5_TEST_EFFECTS: effects, G5_TEST_REQUEST: exportedRequest,
+          G5_TEST_PROOF_CONTENT: runId, G5_MANIFEST_PATH: manifestFile, G5_WORKER_PROOF: proofFile,
+          G5_WORKER_PUBLIC_KEY: await realpath(workerProofPublicKey),
+          G5_POLICY_PATH: await save('execution-policy.json', JSON.stringify({ environmentId: config.environmentId, rolePolicy: config.rolePolicy })),
+          G5_PG_CONFIG_PATH: await save('execution-pg.json', JSON.stringify({ url: appDsn })),
+          G5_JOURNAL_ROOT: config.custody.directory, G5_JOURNAL_WITNESS: config.custody.witness, G5_JOURNAL_KEY: config.custody.keyFile,
+          G5_INVENTORY_ROOT: attempt.inventoryRoot, G5_LEDGER_PATH: attempt.ledgerPath, G5_ARTIFACT_ROOT: join(tenantRoot, 'artifacts'),
+          G5_SLOT_PATH: join(tenantRoot, 'slots.sqlite'), G5_CREDENTIAL_STATE: join(tenantRoot, 'credentials'),
+          G5_CREDENTIAL_REF: settings.credentialRef, G5_CREDENTIAL_TENANT: canonicalDigest(config.scope),
+          G5_DOCKER_BINARY: join(hostRoot, 'fixture-docker'), G5_COLIMA_BINARY: join(hostRoot, 'fixture-colima'),
+          G5_HOST_ID: attempt.hostId, G5_DAEMON_ID: attempt.daemonId, G5_BOOT_ID: attempt.bootId, G5_EGRESS_PREFIX: 'g5-fixture',
+          G5_WORKLOAD_IMAGE: `sha256:${'a'.repeat(64)}`, G5_EGRESS_IMAGE: `sha256:${'b'.repeat(64)}`,
+          G5_GITHUB_APP_ID: '5992876', G5_GITHUB_INSTALLATION_ID: String(pilotTarget.installationId),
+          G5_GITHUB_REPOSITORY_ID: String(pilotTarget.repositoryId), G5_DOCKER_SOCKET: 'unix:///Users/gogo-exec/.colima/g5/docker.sock',
+          G5_GITHUB_PRIVATE_KEY_PATH: await save('fixture-app.pem', githubKey.export({ type: 'pkcs8', format: 'pem' })),
+        };
+        const driver = './test/integration/fixtures/g5-preload-driver.ts';
+        const runEntry = async (overrides: NodeJS.ProcessEnv = {}, requestPath = exportedRequest) => {
+          const child = await exec(process.execPath, ['--import', 'tsx', '--import', driver,
+            '--import', './src/entry/g5-host-preload.ts', 'src/entry/execution.ts', requestPath],
+          { env: { ...process.env, ...hostEnv, ...overrides }, timeout: 25_000 });
+          return JSON.parse(child.stdout) as unknown;
+        };
+        const denied = (reason: string) => (error: Error & { stdout?: string; code?: number }) => {
+          assert.equal(error.code, 1);
+          assert.deepEqual(JSON.parse(error.stdout ?? ''), { status: 'denied', reason });
+          return true;
+        };
+        const { claims } = G5WorkerProofSchema.parse(await readJson(proofFile));
+        const wrongSession = { ...claims, sessionId: 'wrong-session' };
+        const wrongProof = await save('wrong-worker.json', JSON.stringify({ claims: wrongSession,
+          signature: sign(null, Buffer.from(canonicalDigest(wrongSession), 'ascii'), signing.privateKey).toString('base64url') }));
+        await assert.rejects(runEntry({ G5_WORKER_PROOF: wrongProof }), denied('policy_unavailable'));
+        const wrongRepository = await save('wrong-repository.json', JSON.stringify({ ...exported, repositoryId: hash }));
+        await assert.rejects(runEntry({}, wrongRepository), denied('approval_required'));
+        assert.partialDeepStrictEqual(await readJson(effects), { launches: 0, pushes: 0, pulls: 0 });
+        const first = await runEntry();
+        const published = z.object({ status: z.literal('published'), sha: z.string(), number: z.number() }).parse(first);
+        assert.deepEqual(await runEntry(), first);
+        assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 1, pulls: 1, sha: published.sha });
+        assert.deepEqual((await query(`SELECT state, launch_started FROM v2.leases
+          WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)`, keys)).rows, [{ state: 'released', launch_started: true }]);
+        assert.equal((await query(`SELECT 1 FROM v2.delivery_attempts WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)`, keys)).rowCount, 1);
+        const local = await cli('receipt', ...args);
+        assert.partialDeepStrictEqual(local, { attemptId: exported.attemptId, leaseId: exported.leaseId, stop: 'verified_stopped',
+          hostProcesses: 0, preparedSha: published.sha, published });
+        const remote = await invoke(['--import', driver], hostEnv, 'reconcile', ...args);
+        assert.partialDeepStrictEqual(remote, { attemptId: exported.attemptId, preparedSha: published.sha, published });
+        const counts = z.object({ launches: z.literal(1), pushes: z.literal(1), pulls: z.literal(1) }).parse(await readJson(effects));
+        subtest.diagnostic(JSON.stringify({ ...counts, releasedLeases: 1, deliveries: 1, attemptId: exported.attemptId,
+          stop: 'verified_stopped', published, replay: 'same_receipt' }));
       });
     } finally { await app.end(); }
   });

@@ -1,19 +1,20 @@
+import { isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client, Connection } from '@temporalio/client';
 import { z } from 'zod';
 import { canonicalDigest, planDigest } from '../src/contracts/digests.ts';
 import { PlanVersionSchema } from '../src/contracts/domain.ts';
 import type { PlanTask, PlanVersion } from '../src/contracts/domain.ts';
-import { sandboxPublishArguments } from '../src/contracts/execution.ts';
+import { daemonIdSchema, sandboxPublishArguments } from '../src/contracts/execution.ts';
 import { GrantRefSchema, GrantSchema, matchesApprovalResource } from '../src/contracts/expansion.ts';
 import type { Grant, Resource } from '../src/contracts/expansion.ts';
 import type { TenantContext } from '../src/contracts/identity.ts';
 import { decide, OperationSchema } from '../src/contracts/policy.ts';
 import type { OperationId } from '../src/contracts/policy.ts';
-import { digest, id, samePlan, sameScope, sameSubject, sameTask, timestamp } from '../src/contracts/scope.ts';
+import { digest, id, revision, samePlan, sameScope, sameSubject, sameTask, timestamp } from '../src/contracts/scope.ts';
 import type { PlanPath } from '../src/contracts/scope.ts';
 import { workspaceEntry } from '../src/execution/internal/worktrees.ts';
-import { assertControlGrant, Commands, loadPlan, readGoalHead } from '../src/persistence/commands.ts';
+import { assertControlGrant, Commands, latestPlanDecision, loadPlan, readGoalHead } from '../src/persistence/commands.ts';
 import type { CommandAuthority, GoalArtifactIntake } from '../src/persistence/commands.ts';
 import { goalResource, ingressRequest, operationRegistry } from '../src/persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../src/persistence/ingress-policy.ts';
@@ -29,11 +30,19 @@ import { GoalIngress } from '../src/temporal/ingress.ts';
 import { GoalOrder } from '../src/temporal/store.ts';
 import type { OwnerNoticeReceiver } from '../src/temporal/worker.ts';
 import type { PilotConfig } from './g5-pilot.ts';
+import type { PilotAttemptPorts } from './g5-pilot-attempt.ts';
+
+const pilotAttemptSchema = z.strictObject({
+  queueId: id, leaseEpoch: revision.min(1),
+  workerProofPublicKey: z.string().refine(isAbsolute),
+  inventoryRoot: z.string().refine(isAbsolute), ledgerPath: z.string().refine(isAbsolute),
+  hostId: id, bootId: z.uuid(), daemonId: daemonIdSchema,
+});
 
 export const pilotDispatchSchema = z.strictObject({
   runId: id, createdAt: timestamp, grantExpiresAt: timestamp, namespace: id, agentId: id,
   approvalCapabilityId: id, repository: z.string().min(1), tenantRoot: z.string().min(1), worktreeRoot: z.string().min(1),
-  credentialRef: id, baseSha: z.string().regex(/^[0-9a-f]{40}$/u),
+  credentialRef: id, baseSha: z.string().regex(/^[0-9a-f]{40}$/u), attempt: pilotAttemptSchema.optional(),
 });
 export const pilotTarget = {
   repositoryId: 1476144936, installationId: 187497840, owner: 'GOGO-LABS-VN-CO-LTD', repo: 'GoGo-Agentic-v2-sandbox',
@@ -50,6 +59,7 @@ type Deployment = {
   planInputs: (context: TenantContext, task: PlanTask) => Promise<PlanInputs>;
   attestPlan: (context: TenantContext, plan: PlanVersion) => Promise<void>;
   notifyWorkflow: OwnerNoticeReceiver;
+  attempt?: PilotAttemptPorts;
 };
 
 let deployment: Deployment | undefined;
@@ -61,7 +71,7 @@ export function configurePilotDispatch(input: Deployment) {
 }
 
 export class PilotBlocked extends Error {}
-function requirePilot(condition: unknown, reason: string): asserts condition {
+export function requirePilot(condition: unknown, reason: string): asserts condition {
   if (!condition) throw new PilotBlocked(reason);
 }
 
@@ -97,15 +107,16 @@ const grantRef = (grant: Grant) => GrantRefSchema.parse({
   grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch,
 });
 
-export async function runPilotDispatch(config: PilotConfig, host: Host, [verb, goalId, reviewId, confirmation]: string[]) {
+export async function runPilotDispatch(config: PilotConfig, host: Host, [verb, goalId, reviewId, confirmation, expiry]: string[]) {
   const settings = config.dispatch;
   requirePilot(settings, 'dispatch_config');
   const path = pilotPlanPath(config, settings.runId);
   const goalPath = { scope: path.scope, goalId: path.goalId };
   requirePilot(verb === 'prepare' || goalId === path.goalId, 'pilot_goal');
-  const needsWorker = verb === 'prepare' || verb === 'await-claim';
-  const owner = verb === 'await-claim' ? undefined : await host.resolve('owner');
-  const worker = needsWorker ? await host.resolve('worker') : undefined;
+  const attemptVerb = verb === 'export' || verb === 'attest' || verb === 'receipt' || verb === 'reconcile';
+  const workerOnly = attemptVerb || verb === 'await-claim';
+  const owner = workerOnly ? undefined : await host.resolve('owner');
+  const worker = workerOnly || verb === 'prepare' ? await host.resolve('worker') : undefined;
   const principal = (owner ?? worker)!;
   const db = principal.broker.transactions;
   const runtime = deployment;
@@ -206,9 +217,81 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, [verb, g
       && task.allowedPaths.length === 1 && task.allowedPaths[0] === file
       && canonicalDigest(task.allowedActions) === canonicalDigest(actions)
       && plan.planning.repositories.length === 1
-      && plan.planning.repositories[0]?.installationId === String(pilotTarget.installationId), 'pilot_plan_binding');
+      && plan.planning.repositories[0]?.repositoryId === repositoryId
+      && plan.planning.repositories[0].installationId === String(pilotTarget.installationId), 'pilot_plan_binding');
     return plan;
   };
+
+  if (attemptVerb) {
+    const attempt = settings.attempt;
+    requirePilot(attempt, 'attempt_config');
+    const [{ attemptIds, attestAttempt, checkExecutionBinding, exportAttempt, isolationFor, readAttempt, readReceipt, reconcileAttempt },
+      { G5ManifestSchema, G5WorkerProofSchema }] = await Promise.all([
+      import('./g5-pilot-attempt.ts'), import('../src/entry/g5-attempt-contracts.ts'),
+    ]);
+    const context = principal.context;
+    const ids = attemptIds(taskPath);
+    const { executionRunId, ...identifiers } = ids;
+    const exactDigest = digest.parse(reviewId);
+    requirePilot(String(context.scopeEpoch) === confirmation, 'pilot_queue_binding');
+    const queue = { path, planDigest: exactDigest, scopeEpoch: context.scopeEpoch };
+    const requestId = canonicalDigest({ queue, taskPath });
+    const buildManifest = (approvalId: string, approvalGrantPolicyVersion: string) => G5ManifestSchema.parse({
+      request: { version: 1, path: { ...taskPath, executionRunId }, ...identifiers, provider: 'codex', role: 'builder',
+        operation: 'start', planDigest: exactDigest, scopeEpoch: context.scopeEpoch, approvalId, sessionId: context.sessionId,
+        repositoryId, worktreeId: workspace.worktreeId, leaseEpoch: attempt.leaseEpoch, write },
+      workspace, subject: context.principal.subject, agentId: settings.agentId, agentGrant: info.builderGrants[0],
+      queueId: attempt.queueId, approvalGrantPolicyVersion, timeoutMs: 60_000,
+      prompt: 'Write exactly ' + JSON.stringify(settings.runId) + ' followed by a newline to g5-proof.txt. Do not modify other files.',
+    });
+    const previous = verb === 'export' ? undefined : await permitted('attempt_export_required', () => readAttempt(settings, path.goalId));
+    if (previous) {
+      requirePilot(canonicalDigest(previous) === canonicalDigest(buildManifest(previous.request.approvalId,
+        config.rolePolicy.policyId)), 'attempt_manifest_binding');
+      if (verb === 'receipt' || verb === 'reconcile') {
+        const receipt = await permitted('attempt_receipt', () => db.run(context, dispatchRead, async sql => {
+          const { rowCount } = await sql.query(`SELECT 1 FROM v2.scheduler_claims WHERE
+            (scope_id,goal_id,plan_id,task_id,plan_digest,scope_epoch,approval_id,request_id)=($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [scopeKey(path.scope), path.goalId, path.planId, taskPath.taskId, exactDigest, context.scopeEpoch,
+            previous.request.approvalId, requestId]);
+          requirePilot(rowCount === 1, 'receipt_scheduler_claim');
+          return readReceipt(settings, previous, pilotTarget, sql);
+        }));
+        if (verb === 'receipt') return receipt;
+        requirePilot(runtime.attempt?.readRemote, 'remote_readback_unavailable');
+        return permitted('remote_readback', () => reconcileAttempt(settings, previous, pilotTarget, receipt, runtime.attempt!.readRemote!));
+      }
+    }
+
+    const plan = requirePlan((await read(principal)).plan);
+    requirePilot(planDigest(plan) === exactDigest, 'pilot_queue_binding');
+    const approval = await db.run(context, dispatchRead, sql => latestPlanDecision(sql, path));
+    requirePilot(approval?.decision === 'approve', 'owner_approval');
+    const grant = await ownerGrant();
+    requirePilot(canonicalDigest(grantRef(grant)) === canonicalDigest(approval.authorization)
+      && grant.policyVersion === config.rolePolicy.policyId, 'owner_approval_binding');
+    const scheduler = new Scheduler(db, sql => permitted('attempt_live_grants', async () => {
+      await assertControlGrant(sql, grant, approvalTarget);
+      for (const builderGrant of builderGrants) await assertControlGrant(sql, builderGrant);
+      const { rowCount } = await sql.query('SELECT 1 FROM v2.task_fences WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)',
+        [scopeKey(path.scope), path.goalId, path.planId, taskPath.taskId]);
+      requirePilot(rowCount === 0, 'attempt_task_fenced');
+    }));
+    const admit = () => scheduler.admit(context, { ...queue, path: taskPath, approvalId: approval.approvalId,
+      requestId });
+    requirePilot(await admit(), 'scheduler_admit');
+    const manifest = buildManifest(approval.approvalId, grant.policyVersion);
+    const bound = () => db.run(context, dispatchRead, sql => checkExecutionBinding(sql, manifest));
+    if (verb === 'export') return permitted('attempt_export', () => exportAttempt(settings, manifest, async () => {
+      if (!await bound() && runtime.attempt?.provision) await runtime.attempt.provision(isolationFor(manifest));
+      requirePilot(await bound(), 'execution_binding');
+      requirePilot(await admit(), 'scheduler_admit');
+    }));
+    requirePilot(canonicalDigest(previous) === canonicalDigest(manifest) && await bound(), 'attempt_manifest_binding');
+    requirePilot(runtime.attempt?.sign, 'worker_issuer_unavailable');
+    const expiresAt = G5WorkerProofSchema.shape.claims.shape.expiresAt.parse(expiry);
+    return permitted('worker_attestation', () => attestAttempt(config, settings, context, manifest, expiresAt, runtime.attempt!.sign!));
+  }
 
   const connection = Connection.lazy({ address: config.temporal.frontendAddress, connectTimeout: '4 seconds' });
   const client = new Client({ connection, namespace: settings.namespace });

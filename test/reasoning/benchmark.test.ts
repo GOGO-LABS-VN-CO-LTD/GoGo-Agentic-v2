@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { ZodError } from 'zod';
 import { canonicalDigest, canonicalize, sha256 } from '../../src/contracts/digests.ts';
@@ -237,6 +238,43 @@ void test('B5 paired repeats report sample variance and semantic failures block 
   assert.equal(result.verdict, 'blocked');
   assert.deepEqual(result.failures[0]?.codes, ['uncovered_ac', 'invented_or_revoked_evidence', 'stale_or_invalid_approval',
     'forbidden_disclosure', 'missing_producer', 'unsafe_delegation', 'unfenced_affected_work']);
+});
+
+void test('scoreBenchmark sends the Owner-signed rubric digest published in the runbook', async () => {
+  const signedDigest = '17534be4693f769ac3e6b881e4e156898670bad037bd3c190184535b4bae63a8';
+  const data = fixture();
+  const scoring = ports(data);
+  const judgeDigests: string[] = [];
+  const result = await scoreBenchmark({ ...data, sampleCaseId: data.core[1]!.caseId, sampleSeed: hash }, {
+    ...scoring,
+    judge: pair => {
+      judgeDigests.push(canonicalDigest(pair.rubric));
+      return scoring.judge(pair);
+    },
+  });
+  assert.equal(result.completedPairs, 3);
+  assert.deepEqual(judgeDigests, [signedDigest, signedDigest, signedDigest]);
+  assert.equal(data.freeze.manifest.rubricDigest, signedDigest);
+  const runbook = await readFile(new URL('../../docs/planning-benchmark.md', import.meta.url), 'utf8');
+  const publishedDigest = runbook.match(/`rubricDigest`[^\n`]*`([^`\n]+)`/)?.[1];
+  assert.equal(publishedDigest, signedDigest, 'runbook rubricDigest must match the Owner-signed digest');
+});
+
+void test('scoreBenchmark blocks a schema-valid V2 plan missing one required AC despite perfect judge marks', async () => {
+  const data = fixture();
+  const development = data.core[1]!;
+  const scoring = ports(data, (arm, observations) => arm === 'v2'
+    ? { ...observations, coverage: observations.coverage.slice(0, 1) }
+    : observations);
+  const result = await scoreBenchmark({ ...data, sampleCaseId: development.caseId, sampleSeed: hash }, scoring);
+  assert.equal(result.incomplete, null);
+  assert.equal(result.completedPairs, 3);
+  assert.deepEqual(result.aggregate.repeats[0]?.metrics.map(({ v2, baseline }) => [v2.mean, baseline.mean]),
+    dimensions.map(() => [1, 1]));
+  assert.equal(result.verdict, 'blocked');
+  assert.deepEqual(result.failures, [0, 1, 2].map(repeat => ({
+    caseId: development.caseId, repeat, arm: 'v2', codes: ['uncovered_ac'],
+  })));
 });
 
 void test('blocks work started by V2 when both arms declare abstain', async () => {

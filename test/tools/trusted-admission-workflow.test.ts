@@ -271,20 +271,25 @@ GitHub.prototype.artifact = async (run, name) => {
   return preload;
 }
 
-function preparedPullRequest(t: TestContext, changedFile: 'NOTES.md' | 'README.md') {
+function preparedPullRequest(t: TestContext, ...changedFiles: string[]) {
   const { repo } = gitFixture(t);
   const dir = dirname(repo);
   const env = { ...process.env, GIT_AUTHOR_DATE: '2026-11-22T00:00:00Z', GIT_COMMITTER_DATE: '2026-11-22T00:00:00Z' };
   mkdirSync(join(repo, 'tools/trusted-admission'), { recursive: true });
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
   writeFileSync(join(repo, policyPath), readFileSync(resolve(import.meta.dirname, '../..', policyPath)));
-  writeFileSync(join(repo, changedFile), '# fixture\n');
+  for (const file of changedFiles) {
+    mkdirSync(dirname(join(repo, file)), { recursive: true });
+    writeFileSync(join(repo, file), file.endsWith('.md') ? '# fixture\n' : '// fixture\n');
+  }
   git('add', '--all');
   git('commit', '--quiet', '-m', 'old develop');
   const staleBase = git('rev-parse', 'HEAD');
   // The PR branched from the old develop and was not rebased (run 45012047265).
   git('checkout', '--quiet', '-b', 'candidate');
-  writeFileSync(join(repo, changedFile), '# fixture\n\nEdited by the PR.\n');
+  for (const file of changedFiles) {
+    writeFileSync(join(repo, file), file.endsWith('.md') ? '# fixture\n\nEdited by the PR.\n' : '// fixture\n// Edited by the PR.\n');
+  }
   git('add', '--all');
   git('commit', '--quiet', '-m', 'docs-only candidate');
   const candidate = git('rev-parse', 'HEAD');
@@ -314,21 +319,23 @@ function preparedPullRequest(t: TestContext, changedFile: 'NOTES.md' | 'README.m
   };
   const eventFile = join(dir, 'event.json');
   const artifacts: FakeArtifacts = {};
-  function control(command: 'prepare' | 'collect' | 'observe', event: unknown, runId: number,
+  function control(command: 'prepare' | 'collect' | 'observe' | 'e2e', event: unknown, runId: number,
     extraEnv: NodeJS.ProcessEnv = {}) {
     writeFileSync(eventFile, JSON.stringify(event));
     const preload = fakeApiPreload(dir, responses, artifacts);
-    const file = { prepare: 'controller', collect: 'executor', observe: 'observe' }[command];
+    const file = { prepare: 'controller', collect: 'executor', observe: 'observe', e2e: 'e2e' }[command];
     const out = mkdtempSync(join(dir, command));
+    const args = command === 'e2e' ? ['e2e.ts', out] : ['control.ts', command, out];
+    args[0] = resolve(import.meta.dirname, '../../tools/trusted-admission', args[0]!);
     const result = spawnSync(process.execPath, ['--import', tsxLoader, '--import', preload,
-      resolve(import.meta.dirname, '../../tools/trusted-admission/control.ts'), command, out], {
+      ...args], {
       cwd: repo, encoding: 'utf8', env: {
         ...env, PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`, GH_TOKEN: 'offline-fixture',
         GITHUB_REPOSITORY: repository, GITHUB_REPOSITORY_ID: String(repositoryId), GITHUB_API_URL: 'https://api.github.com',
         GITHUB_WORKFLOW_SHA: revision, GITHUB_REF: 'refs/heads/develop', GITHUB_EVENT_PATH: eventFile,
-        GITHUB_EVENT_NAME: command === 'prepare' ? 'pull_request_target' : 'workflow_run',
+        GITHUB_EVENT_NAME: command === 'e2e' ? 'workflow_dispatch' : command === 'prepare' ? 'pull_request_target' : 'workflow_run',
         GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/trusted-admission-${file}.yml@refs/heads/develop`,
-        GITHUB_RUN_ID: String(runId), GITHUB_RUN_ATTEMPT: '1', ...extraEnv,
+        GITHUB_RUN_ID: String(runId), GITHUB_RUN_ATTEMPT: '1', GITHUB_STEP_SUMMARY: join(out, 'summary.md'), ...extraEnv,
       },
     });
     assert.ifError(result.error);
@@ -415,6 +422,70 @@ void test('#132 F-05 collect and verifyExecution bind the Blacksmith host gate t
   const denied = observe(JSON.stringify(receipt));
   assert.equal(denied.status, 1, denied.stderr);
   assert.equal(denied.stderr.trim(), 'Admission error: Execution proof binding mismatch for v2');
+});
+
+void test('S4b Ready fixture uses a bound executor receipt without a legacy integration run', t => {
+  const { revision, candidate, manifest, requestText, responses, addArtifact, control } =
+    preparedPullRequest(t, ...fixtures.mixed.paths);
+  const controller = { ...realController, head_sha: candidate };
+  const executor = { ...realExecutor, head_sha: revision, conclusion: 'success' };
+  const incomplete = { ...executor, id: executor.id + 1, conclusion: 'failure' };
+  for (const run of [controller, executor, incomplete]) {
+    responses[`${api}/actions/runs/${run.id}`] = run;
+    responses[`${api}/actions/workflows/${basename(run.path)}`] = { id: run.workflow_id, path: run.path, state: 'active' };
+  }
+  const requestArtifact = addArtifact(controller, 'admission-request-1', 1, requestText);
+  for (const run of [executor, incomplete]) {
+    const jobs: Job[] = manifest.roster.map((gate, index) => {
+      const ok = run === executor || index === 0;
+      const checkRunId = 710 + index;
+      if (ok) {
+        const observation = gate.kind === 'check'
+          ? { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true }
+          : { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount: 1,
+            suitePassed: true, tests: gate.minimum, directPassed: gate.minimum, failed: 0, skipped: 0, todo: 0,
+            requiredCase: gate.requiredCase };
+        addArtifact(run, `admission-job-1-${gate.slot}`, 10 + index, JSON.stringify({
+          executor: { runId: run.id, attempt: 1 }, requestArtifact, nonce: manifest.nonce,
+          slot: gate.slot, checkRunId, measuredSha: candidate, observation,
+        }));
+      }
+      return { ...job(510 + index, checkRunId), name: `Admission / ${gate.slot}`, run_id: run.id, head_sha: revision,
+        conclusion: ok ? 'success' : 'failure', steps: suiteSteps(blacksmithSuite, ok ? 'success' : 'failure') };
+    });
+    jobs.push(...['plan', 'collect'].map((name, index) => ({ ...job(500 + index, 700 + index),
+      name, run_id: run.id, head_sha: revision, conclusion: 'success' })));
+    responses[`${api}/actions/runs/${run.id}/attempts/1/jobs?per_page=100&page=1`] = { total_count: jobs.length, jobs };
+  }
+  const collected = control('collect', { action: 'completed', workflow_run: controller }, executor.id, {
+    ADMISSION_PLAN_CHECK_RUN_ID: '700', ADMISSION_CHECK_RUN_ID: '701',
+  });
+  assert.equal(collected.status, 0, collected.stderr);
+  addArtifact(executor, 'admission-result-1', 30, readFileSync(collected.manifestFile, 'utf8'));
+  const inputs = { scenario: 'aggregate-only', fixture: 'mixed', branch: 'develop', pull_request: '103',
+    candidate_sha: candidate, evidence_run: '', incomplete_run: String(incomplete.id), control_run: String(executor.id) };
+  const rehearse = () => control('e2e', { inputs }, 900);
+  const accepted = rehearse();
+  assert.equal(accepted.status, 0, accepted.stderr);
+  const { status, result } = JSON.parse(readFileSync(accepted.manifestFile, 'utf8')) as {
+    status: string;
+    result: { baseline: unknown; control: { binding: RequestManifest['binding'] }; negative: { fault: string } };
+  };
+  assert.equal(status, 'PASS');
+  assert.equal(result.baseline, null);
+  assert.deepEqual(result.control.binding, manifest.binding);
+  assert.equal(result.negative.fault, 'Missing successful host gate');
+
+  const controllerRoute = `${api}/actions/runs/${controller.id}`;
+  responses[controllerRoute] = { ...controller, head_sha: 'f'.repeat(40) };
+  const wrongHead = rehearse();
+  assert.equal(wrongHead.status, 1, wrongHead.stderr);
+  assert.match(wrongHead.stderr, /Foreign or invalid controller request/);
+  responses[controllerRoute] = controller;
+  responses[`${api}/actions/runs/${executor.id}`] = { ...executor, workflow_id: executor.workflow_id + 1 };
+  const wrongProducer = rehearse();
+  assert.equal(wrongProducer.status, 1, wrongProducer.stderr);
+  assert.match(wrongProducer.stderr, /Executor workflow producer identity mismatch/);
 });
 
 void test('S2 docs-only coordinator jobs yield an empty proof roster and unexpected jobs fail closed', () => {

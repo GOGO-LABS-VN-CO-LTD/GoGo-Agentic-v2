@@ -9,9 +9,9 @@ import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import { DockerLauncher } from '../../src/launcher/docker.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { Effects } from '../../src/persistence/effects.ts';
+import { readFinanceReport } from '../../src/persistence/finance-report.ts';
 import { scopeKey, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, DenialAuthority } from '../../src/persistence/postgres.ts';
-import { readUsageReport } from '../../src/persistence/usage-report.ts';
 import { openRouterEndpoint, openRouterTurn } from '../../src/reasoning/api-turn.ts';
 import type { ApiTurn } from '../../src/reasoning/api-turn.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
@@ -63,7 +63,7 @@ async function financeReader(admin: ConnectionPool, journal: DenialAuthority, sc
   const context = createTrustedAdapter(() => session(subject, scope, 'service'))(null);
   await provision(admin, async sql => {
     await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
-      VALUES ($1,$2,$2,'service',$3,ARRAY['metering'],ARRAY['command','finance'])`,
+      VALUES ($1,$2,$2,'service',$3,ARRAY['metering'],ARRAY['read','finance'])`,
     [scopeKey(scope), subject.principalId, context.scopeEpoch]);
     await seedFixtureIdentity(sql, context);
   });
@@ -157,7 +157,7 @@ export async function routeUsageCases(t: TestContext, admin: ConnectionPool, app
     assert.deepEqual(await db.run(finance, { purpose: 'metering', action: 'read' }, async sql =>
       (await sql.query(`SELECT current_user AS role, row_security_active('v2.usage_ledger') AS rls`)).rows),
     [{ role: 'v2_app', rls: true }]);
-    const { rows } = await readUsageReport(db, finance);
+    const { rows } = await readFinanceReport(db, finance);
     assert.equal(rows.length, 1);
     const row = rows[0] ?? assert.fail('usage report missing invocation');
     assert.equal(row.invocationId, request.invocation.invocationId);
@@ -224,7 +224,7 @@ export async function routeUsageCases(t: TestContext, admin: ConnectionPool, app
       code: 'provider_unavailable', delivery_channel: 'reasoning-notice',
     }]);
     const db = broker();
-    assert.equal((await readUsageReport(db, finance)).rows.some(row => row.goalId === f.path.goalId), false);
+    assert.equal((await readFinanceReport(db, finance)).rows.some(row => row.goalId === f.path.goalId), false);
 
     const replacement = await f.bindTurn(1);
     assert.equal(await restored.deliver(retry()), 'queued');
@@ -232,7 +232,7 @@ export async function routeUsageCases(t: TestContext, admin: ConnectionPool, app
     assert.equal(await restored.deliver(retry()), 'complete');
     assert.deepEqual(calls, [firstReceipt.id, secondReceipt.id]);
     assert.deepEqual(foreignCalls, [foreignReceipt.id]);
-    const report = await readUsageReport(db, finance);
+    const report = await readFinanceReport(db, finance);
     const task = f.plan.tasks[0]?.path;
     const ids = [request.invocation.invocationId, replacement.invocation.invocationId];
     const rows = report.rows.filter(row => row.goalId === f.path.goalId);

@@ -11,6 +11,8 @@ import {
 import type { BrainReadPort, CapabilityManifest, CitedHit, CitedMemory, EvidenceQuery, Failure, Operation, Result, Usage } from './port.ts';
 import { bindPrivateForward } from './issuance.ts';
 import { BrainIssuanceFailure } from './issuance-outcome.ts';
+import { rerankAuthorized, RetrievalCandidateCache } from './retrieval-acl.ts';
+import type { RerankObserver, RetrievalCandidate } from './retrieval-acl.ts';
 import { verifyCandidate } from './verification.ts';
 
 type Data = CapabilityManifest | (CitedHit | CitedMemory)[];
@@ -21,7 +23,13 @@ const BindingKeySchema = z.object({
 });
 const routeKey = (scope: unknown, brainScope: unknown, brain: string) => canonicalDigest([scope, brainScope, brain]);
 
-export type RouteConfig = { binding: unknown; adapter: BrainAdapter; maxResults?: number };
+export type RouteConfig = {
+  binding: unknown;
+  adapter: BrainAdapter;
+  maxResults?: number;
+  observeRerank?: RerankObserver;
+  replayCache?: true;
+};
 type Inspect = ReturnType<typeof createCallRegistry>['inspect'];
 
 type SearchRequest = Parameters<BrainAdapter['search']>[0];
@@ -49,10 +57,12 @@ export function createActivityBrainCalls(authority: ActivityBrainAuthority, now 
 }
 
 class BrainGateway implements BrainReadPort {
-  #routes = new Map<string, { binding: Binding; adapter: BrainAdapter; manifestDigest: string; routeDigest: string; maxResults: number }>();
+  #routes = new Map<string, { binding: Binding; adapter: BrainAdapter; manifestDigest: string; routeDigest: string; maxResults: number;
+    observeRerank: RerankObserver | undefined; replayCache: boolean }>();
   #inspect: Inspect;
 
   #searchAuthorizations: Authorizations;
+  #retrievalCache = new RetrievalCandidateCache();
 
   constructor(authorizations: Authorizations, inspect: Inspect, private readonly collector: ContextCollector,
     private readonly credentials: CredentialProvider, routes: readonly RouteConfig[],
@@ -69,8 +79,9 @@ class BrainGateway implements BrainReadPort {
       seen.add(key);
       const parsed = BindingSchema.safeParse(route.binding);
       if (parsed.success) this.#routes.set(key, {
-        binding: parsed.data, adapter: route.adapter, maxResults: route.maxResults ?? 64,
+        binding: parsed.data, adapter: route.adapter, maxResults: route.maxResults ?? 64, observeRerank: route.observeRerank,
         routeDigest: canonicalDigest(parsed.data), manifestDigest: canonicalDigest(parsed.data.manifest),
+        replayCache: route.replayCache === true,
       });
     }
   }
@@ -153,6 +164,49 @@ class BrainGateway implements BrainReadPort {
       if (!manifest.retrievalOnlyModes.includes(query.mode)) return { kind: 'unsupported' };
       if (!this.collector.allowsCitationPurpose(bound.request.purpose)) return { kind: 'denied' };
 
+      // Provider routes must recheck dataset permissions through search on every read.
+      const cacheKey = operation === 'retrieve' && route.replayCache && !initial.registry ? canonicalDigest({
+        routeDigest, query, path: initial.execution.path, purpose: bound.request.purpose,
+        principal: initial.context.principal, scopeEpoch: initial.context.scopeEpoch,
+      }) : undefined;
+
+      const complete = async (candidates: readonly RetrievalCandidate[]): Promise<Completion> => {
+        const current = await bound.reauthorize(signal);
+        checkTime();
+        if (!current) return { kind: 'denied' };
+        const registered = new Map(current.sources.map(source => [source.locatorDigest, source]));
+        const verified: { locatorDigest: string; value: CitedHit | CitedMemory }[] = [];
+        const reasons: Failure[] = [];
+        for (const candidate of candidates) {
+          checkTime();
+          if ('kind' in candidate) {
+            reasons.push('unverified');
+            continue;
+          }
+          const result = await verifyCandidate(this.collector, current.context, current.execution.path,
+            registered.get(candidate.locatorDigest), candidate, signal, this.now);
+          checkTime();
+          if (result.kind === 'ok') verified.push({ locatorDigest: candidate.locatorDigest, value: result.value });
+          else reasons.push(result.kind);
+        }
+        const final = await bound.reauthorize(signal);
+        checkTime();
+        if (!final) return { kind: 'denied' };
+        for (let index = verified.length - 1; index >= 0; index--) {
+          const hit = verified[index]?.value;
+          if (hit && Date.parse(hit.freshUntil) <= this.now()) {
+            verified.splice(index, 1);
+            reasons.push('stale');
+          }
+        }
+        if (!verified.length && reasons.length) {
+          const outcome = reasons.every(reason => reason === reasons[0]) ? reasons[0] : 'unverified';
+          return { kind: outcome ?? 'unverified' };
+        }
+        const value = operation === 'retrieve' ? rerankAuthorized(verified, route.observeRerank) : verified.map(hit => hit.value);
+        return { kind: 'ok', value, reasons };
+      };
+
       for (let attempt = 0; attempt < limits.attempts; attempt++) {
         const search = initial.registry && {
           mode: query.mode, queryDigest: sha256(query.text),
@@ -173,6 +227,12 @@ class BrainGateway implements BrainReadPort {
         // Keep the credential fingerprint private to the call registry across invocations.
         if (!bound.pinCredential(canonicalDigest(credential))) return { kind: 'denied' };
         if (!bound.spendRequest()) return { kind: 'denied' };
+
+        const cached = cacheKey && this.#retrievalCache.read(cacheKey, this.now());
+        if (cached) {
+          usage = { status: 'known', units: 0 };
+          return complete(cached);
+        }
 
         let bytes: Uint8Array;
         const previousUsage = usage;
@@ -221,39 +281,11 @@ class BrainGateway implements BrainReadPort {
           return { kind: reply.data.kind };
         }
         if (reply.data.candidates.length > query.limit) return { kind: 'invalid' };
-        const current = await bound.reauthorize(signal);
-        checkTime();
-        if (!current) return { kind: 'denied' };
-        const registered = new Map(current.sources.map(source => [source.locatorDigest, source]));
-        const values: (CitedHit | CitedMemory)[] = [];
-        const reasons: Failure[] = [];
-        for (const candidate of reply.data.candidates) {
-          checkTime();
-          if ('kind' in candidate) {
-            reasons.push('unverified');
-            continue;
-          }
-          const result = await verifyCandidate(this.collector, current.context, current.execution.path,
-            registered.get(candidate.locatorDigest), candidate, signal, this.now);
-          checkTime();
-          if (result.kind === 'ok') values.push(result.value);
-          else reasons.push(result.kind);
+        const result = await complete(reply.data.candidates);
+        if (cacheKey && result.kind === 'ok' && reply.data.candidates.length > 0) {
+          this.#retrievalCache.store(cacheKey, reply.data.candidates, this.now());
         }
-        const final = await bound.reauthorize(signal);
-        checkTime();
-        if (!final) return { kind: 'denied' };
-        for (let index = values.length - 1; index >= 0; index--) {
-          const hit = values[index];
-          if (hit && Date.parse(hit.freshUntil) <= this.now()) {
-            values.splice(index, 1);
-            reasons.push('stale');
-          }
-        }
-        if (!values.length && reasons.length) {
-          const outcome = reasons.every(reason => reason === reasons[0]) ? reasons[0] : 'unverified';
-          return { kind: outcome ?? 'unverified' };
-        }
-        return { kind: 'ok', value: values, reasons };
+        return result;
       }
       return { kind: 'unavailable' };
     };

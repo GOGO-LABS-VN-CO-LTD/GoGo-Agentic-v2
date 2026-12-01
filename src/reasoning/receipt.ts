@@ -116,10 +116,13 @@ export function settlement(invocation: UsageInvocation, receipt: CliReceipt = lo
   const raw: RawUsage = receipt.raw;
   const unknown = { status: 'unknown', reason: raw.source === 'unavailable' ? raw.reason : 'not_reported' } as const;
   const unit = (value?: number): UsageUnit => value === undefined ? unknown : { status: 'reported', value };
+  const openRouterChat = raw.source === 'provider' && raw.sourceVersion === 'openrouter-chat-v1';
   const units = raw.source === 'provider' ? {
     inputTokens: unit(raw.usage.input_tokens), outputTokens: unit(raw.usage.output_tokens),
     cacheReadTokens: unit(raw.usage.cache_read_input_tokens), cacheWriteTokens: unit(raw.usage.cache_creation_input_tokens),
-    reasoningTokens: unit(raw.usage.reasoning_tokens), cliMilliseconds: unknown, inputAccounting: 'unknown', outputAccounting: 'unknown',
+    reasoningTokens: unit(raw.usage.reasoning_tokens), cliMilliseconds: unknown,
+    inputAccounting: openRouterChat ? 'includes_cache' : 'unknown',
+    outputAccounting: openRouterChat ? 'includes_reasoning' : 'unknown',
   } : raw.source === 'unavailable' ? {
     inputTokens: unknown, outputTokens: unknown, cacheReadTokens: unknown, cacheWriteTokens: unknown,
     reasoningTokens: unknown, cliMilliseconds: unknown, inputAccounting: 'unknown', outputAccounting: 'unknown',

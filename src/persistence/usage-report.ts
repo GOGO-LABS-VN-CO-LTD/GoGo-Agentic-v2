@@ -1,13 +1,14 @@
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny } from '../contracts/scope.ts';
-import type { TaskPath } from '../contracts/scope.ts';
+import type { Scope, TaskPath } from '../contracts/scope.ts';
 import { UsageInvocationSchema, UsageLedgerRecordSchema, usageSubtotal } from '../contracts/usage.ts';
 import type { UsageInvocation, UsageSettlement, UsageUnit, UsageUnits } from '../contracts/usage.ts';
 import { scopeKey } from './postgres.ts';
-import type { ConnectionBroker } from './postgres.ts';
+import type { ConnectionBroker, Sql } from './postgres.ts';
 
 const request = { purpose: 'metering', action: 'read' } as const;
 const pending = { status: 'unknown', reason: 'pending_reconciliation' } as const;
+const pendingCost = { kind: 'unknown', reason: 'pending_reconciliation' } as const;
 
 function mapCounters<T>(counters: ReturnType<typeof reportCounters>, map: (counter: UsageUnit) => T) {
   return {
@@ -60,10 +61,10 @@ function detail(invocation: UsageInvocation, settlement: UsageSettlement | null,
   } as const;
 }
 
-type Detail = ReturnType<typeof detail>;
+type UsageDetail = ReturnType<typeof detail>;
 
-function summarize(rows: Detail[]) {
-  const subtotal = (key: keyof Detail['counters']) => usageSubtotal(rows.map(row => row.counters[key]));
+export function summarizeUsage(rows: readonly UsageDetail[]) {
+  const subtotal = (key: keyof UsageDetail['counters']) => usageSubtotal(rows.map(row => row.counters[key]));
   return {
     invocationIds: rows.map(row => row.invocationId),
     counters: {
@@ -75,8 +76,9 @@ function summarize(rows: Detail[]) {
   };
 }
 
-function group<Key>(rows: Detail[], groupKey: (row: Detail) => Key) {
-  const groups = new Map<string, { key: Key; rows: Detail[] }>();
+function group<Row extends UsageDetail, Key, Subtotal>(rows: Row[], groupKey: (row: Row) => Key,
+  summarize: (rows: Row[]) => Subtotal) {
+  const groups = new Map<string, { key: Key; rows: Row[] }>();
   for (const row of rows) {
     const key = groupKey(row);
     const identity = JSON.stringify(key);
@@ -87,29 +89,41 @@ function group<Key>(rows: Detail[], groupKey: (row: Detail) => Key) {
   return Array.from(groups.values(), ({ key, rows }) => ({ key, ...summarize(rows) }));
 }
 
-export async function readUsageReport(broker: ConnectionBroker, context: TenantContext) {
-  const details = await broker.run(context, request, async sql => {
-    const { rows } = await sql.query(`SELECT access.allowed, r.body AS invocation, s.body AS settlement, t.body AS task_link
-      FROM (SELECT v2.owned($1, 'finance') AS allowed) access
+async function loadUsageReportDetails<Row>(sql: Sql, scope: Scope, action: 'read' | 'export' | null,
+  project: (row: UsageDetail, settlement: UsageSettlement | null) => Row) {
+  const { rows } = await sql.query(`SELECT access.allowed, r.body AS invocation, s.body AS settlement, t.body AS task_link
+      FROM (SELECT v2.owned($1, 'finance') AND ($2::text IS NULL OR v2.owned($1, $2)) AS allowed) access
       LEFT JOIN v2.usage_reservations r ON access.allowed AND r.scope_id = $1
       LEFT JOIN v2.usage_ledger s ON s.scope_id = r.scope_id AND s.invocation_id = r.invocation_id
         AND s.account_id = r.account_id AND s.kind = 'settlement'
       LEFT JOIN v2.usage_ledger t ON t.scope_id = r.scope_id AND t.invocation_id = r.invocation_id
         AND t.account_id = r.account_id AND t.kind = 'task_link'
-      ORDER BY r.invocation_id`, [scopeKey(context.principal.scope)]);
-    if (rows[0]?.allowed !== true) return deny('usage_report_finance_required');
-    return rows.flatMap(row => {
-      if (row.invocation === null) return [];
-      const invocation = UsageInvocationSchema.parse(row.invocation);
-      const settlement = row.settlement === null ? null : UsageLedgerRecordSchema.parse(row.settlement);
-      const link = row.task_link === null ? null : UsageLedgerRecordSchema.parse(row.task_link);
-      return [detail(invocation, settlement?.kind === 'settlement' ? settlement : null,
-        link?.kind === 'task_link' ? link.task : null)];
-    });
+      ORDER BY r.invocation_id`, [scopeKey(scope), action]);
+  if (rows[0]?.allowed !== true) return deny('usage_report_finance_required');
+  return rows.flatMap(row => {
+    if (row.invocation === null) return [];
+    const invocation = UsageInvocationSchema.parse(row.invocation);
+    const record = row.settlement === null ? null : UsageLedgerRecordSchema.parse(row.settlement);
+    const settlement = record?.kind === 'settlement' ? record : null;
+    const link = row.task_link === null ? null : UsageLedgerRecordSchema.parse(row.task_link);
+    return [project(detail(invocation, settlement, link?.kind === 'task_link' ? link.task : null), settlement)];
   });
+}
 
+export async function loadFinanceReportDetails(sql: Sql, scope: Scope, action: 'read' | 'export') {
+  const { rows } = await sql.query(
+    "SELECT v2.owned($1, 'finance') AND v2.owned($1, $2) AS allowed", [scopeKey(scope), action]);
+  if (rows[0]?.allowed !== true) return deny('usage_report_finance_required');
+  // Recheck the same privileges in the ledger query's snapshot.
+  return loadUsageReportDetails(sql, scope, action, (row, settlement) => ({
+    ...row, cost: settlement?.cost ?? pendingCost,
+  }));
+}
+
+export function formatUsageReport<Row extends UsageDetail, Subtotal>(scope: Scope, details: Row[],
+  summarize: (rows: Row[]) => Subtotal) {
   return {
-    scope: context.principal.scope,
+    scope,
     rows: details.map(row => ({
       ...row,
       counters: mapCounters(row.counters, counter => counter.status === 'reported'
@@ -117,12 +131,19 @@ export async function readUsageReport(broker: ConnectionBroker, context: TenantC
         : { value: null, reason: counter.reason }),
     })),
     totals: summarize(details),
-    byTask: group(details, row => row.task),
-    byIssue: group(details, row => row.issueId),
-    byGoal: group(details, row => row.goalId),
-    byAgentRole: group(details, row => row.agentRole),
-    byProvider: group(details, row => row.served?.provider ?? null),
-    byModel: group(details, row => row.served && { provider: row.served.provider, model: row.served.model }),
-    byPhase: group(details, row => row.phase),
+    byTask: group(details, row => row.task, summarize),
+    byIssue: group(details, row => row.issueId, summarize),
+    byGoal: group(details, row => row.goalId, summarize),
+    byAgentRole: group(details, row => row.agentRole, summarize),
+    byProvider: group(details, row => row.served?.provider ?? null, summarize),
+    byModel: group(details, row => row.served && { provider: row.served.provider, model: row.served.model }, summarize),
+    byPhase: group(details, row => row.phase, summarize),
   };
+}
+
+export async function readUsageReport(broker: ConnectionBroker, context: TenantContext) {
+  const details = await broker.run(context, request, sql =>
+    loadUsageReportDetails(sql, context.principal.scope, null, row => row));
+  const { scope } = context.principal;
+  return formatUsageReport(scope, details, summarizeUsage);
 }

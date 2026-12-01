@@ -5,6 +5,7 @@ import { recordOwnerDecision } from '../../src/contracts/admission.ts';
 import { planDigest } from '../../src/contracts/digests.ts';
 import { reviewButtons, reviewFacts } from '../../src/planning/owner-review.ts';
 import { gogoGoal, telegramReview } from '../../src/planning/review-ingress.ts';
+import type { TelegramReviewGateway } from '../../src/planning/review-ingress.ts';
 import { address, RecordingTelegram, replaySession } from '../fixtures/telegram-review.ts';
 import { authenticate, decisionAuthority, end, epoch, gogo, now, owner, personal, planAuthority, planPath, session } from '../contracts/fixtures.ts';
 import type { Callback } from '../../src/contracts/domain.ts';
@@ -55,6 +56,33 @@ void test('V2-011 replay Gateway routes approve and reject only after verified d
     ['gogo_telegram', owner, path, ticket, { kind }, { kind: 'telegram', token }]));
   assert.throws(() => createTrustedAdapter(() => ({ ...session(owner, personal, 'owner'), channel: 'gogo_telegram',
     telegram: address }), gogo)(null), /invalid_principal_binding/);
+});
+
+void test('Telegram gateway update IDs preserve the status and review command contracts', async t => {
+  const context = replaySession(cli, path)(address);
+  const status = { phase: 'awaiting_approval' as const, revision: 2, scopeEpoch: epoch, plan: null };
+  const card = { reviewId: ticket, taskId: null, confirmationDigest: null, expiresAt: end, status, question: null, buttons: [] };
+  const reviews = {
+    authorizeTelegram: () => Promise.resolve(),
+    open: () => Promise.resolve(card),
+    status: () => Promise.resolve(status),
+    respond: () => assert.fail('unexpected response'),
+    replayTelegram: () => Promise.resolve({
+      event: { version: 1 as const, kind: 'goal_phase' as const, eventId: ticket, commandId: ticket, correlationId: ticket,
+        path, sequence: 2, scopeEpoch: epoch, occurredAt: now, reference: { evidenceId: ticket, revision: 1, digest } },
+      card,
+    }),
+  };
+  const gateway: TelegramReviewGateway<string> = {
+    verify: command => Promise.resolve({ context, path, input: { command }, updateId: 101 }),
+    send: () => assert.fail('unexpected send'),
+  };
+  await t.test('/goal-status returns the status', async () => {
+    assert.deepEqual(await telegramReview(reviews, gateway, '/goal-status'), status);
+  });
+  await t.test('/goal-review returns the card directly', async () => {
+    assert.deepEqual(await telegramReview(reviews, gateway, '/goal-review'), card);
+  });
 });
 
 void test('V2-011 CLI confirmation takes a full digest and node approvals use their separate lane', async () => {

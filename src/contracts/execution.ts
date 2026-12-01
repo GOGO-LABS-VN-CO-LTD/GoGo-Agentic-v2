@@ -3,18 +3,30 @@ import { canonicalDigest } from './digests.ts';
 import { digest, EvidenceRefSchema, id, revision, RunPathSchema, timestamp, version } from './scope.ts';
 import type { EvidenceRef } from './scope.ts';
 
-// G5 / V2-017 contracts. Proposed in the approved phase-1 design (Revision 2). Production composes
-// only the deny binding, so these shapes describe requests that are refused until 014 is accepted.
+// G5 / V2-017 contracts.
 export const ExecutionProviderSchema = z.enum(['codex', 'claude']);
 export type ExecutionProvider = z.infer<typeof ExecutionProviderSchema>;
 export const ExecutionRoleSchema = z.enum(['builder', 'fixer', 'reviewer']);
 export const ExecutionOperationSchema = z.enum(['claim_lease', 'create_worktree', 'restore_artifact', 'grant_mount', 'start']);
 export type ExecutionOperation = z.infer<typeof ExecutionOperationSchema>;
 
+export const ExecutionWriteSchema = z.strictObject({
+  key: id, baseSha: z.string().regex(/^[0-9a-f]{40}$/u),
+  baseRef: z.string().regex(/^refs\/heads\/[A-Za-z0-9][A-Za-z0-9._/-]*$/u),
+  file: z.string().min(1).max(512).regex(/^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/u)
+    .refine(file => !file.split('/').some(part => ['.', '..', '.git'].includes(part.toLowerCase()))),
+});
+export type ExecutionWrite = z.infer<typeof ExecutionWriteSchema>;
+
+export function sandboxPublishArguments(write: ExecutionWrite, repositoryId: number): string {
+  return canonicalDigest({ repositoryId, file: write.file, baseSha: write.baseSha, baseRef: write.baseRef,
+    headPrefix: 'refs/heads/g5/' });
+}
+
 export const ExecutionRequestSchema = z.strictObject({
   version, path: RunPathSchema, planDigest: digest, scopeEpoch: revision, approvalId: id, invocationId: id,
   attemptId: id, reservationId: id, provider: ExecutionProviderSchema, role: ExecutionRoleSchema, sessionId: id,
-  repositoryId: id, worktreeId: id, leaseId: id, leaseEpoch: revision, operation: ExecutionOperationSchema,
+  repositoryId: id, worktreeId: id, leaseId: id, leaseEpoch: revision, operation: ExecutionOperationSchema, write: ExecutionWriteSchema.optional(),
 });
 export type ExecutionRequest = z.infer<typeof ExecutionRequestSchema>;
 
@@ -98,5 +110,5 @@ export const StopResultSchema = z.discriminatedUnion('outcome', [neverStarted, v
 });
 export type StopResult = z.infer<typeof StopResultSchema>;
 
-export const ExecutionDenialReasonSchema = z.enum(['policy_unavailable', 'invalid_request']);
+export const ExecutionDenialReasonSchema = z.enum(['policy_unavailable', 'invalid_request', 'approval_required']);
 export type ExecutionDenialReason = z.infer<typeof ExecutionDenialReasonSchema>;

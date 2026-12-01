@@ -1,3 +1,4 @@
+import { temporalSchedulerClaimCase } from './temporal-scheduler-claim.ts';
 import { workerEntryCase, workerEntryStartupCase } from './worker-entry.ts';
 import { LegacyGoalIngressFixture as GoalIngress } from '../fixtures/legacy-ingress.ts';
 import { assertPolicyDenial, fixtureBroker } from './pg-fixture.ts';
@@ -272,6 +273,9 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     assert.equal((await handle(waitPath).describe()).runId, runId);
     await rollback.kill('SIGTERM');
   });
+
+  await t.test('#21/1.04 Temporal Activity retries one durable scheduler claim',
+    st => temporalSchedulerClaimCase(st, admin, pool, client, endpoint.address));
 
   await t.test('#12/1.02 and #12/1.01 reject A and admit B once after fresh Owner review',
     st => replanWorkerCase(st, admin, pool, client, endpoint.address, stateAt, eventually));

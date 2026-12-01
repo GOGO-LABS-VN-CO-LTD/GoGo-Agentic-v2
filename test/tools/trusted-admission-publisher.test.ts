@@ -1961,6 +1961,22 @@ function nextSweepTick(cron: string, after: Date): Date {
   assert.fail(`No tick found for ${cron}`);
 }
 
+void test('#238 scheduled publisher cron leaves at most 15 minutes between consecutive UTC ticks', () => {
+  const cron = publisherCron();
+  const dayStart = Date.UTC(2026, 10, 22);
+  const dayEnd = Date.UTC(2026, 10, 23);
+  let tick = nextSweepTick(cron, new Date(dayStart - 1));
+
+  // The last tick of the day is compared with the first tick of the next day.
+  while (tick.getTime() < dayEnd) {
+    const next = nextSweepTick(cron, tick);
+    const gapMinutes = (next.getTime() - tick.getTime()) / 60_000;
+    assert.ok(gapMinutes <= 15,
+      `Cron ${cron} leaves a ${gapMinutes}-minute gap from ${tick.toISOString()} to ${next.toISOString()}`);
+    tick = next;
+  }
+});
+
 async function scheduledExpiry(t: import('node:test').TestContext) {
   const cron = publisherCron();
   const checkout = publisherCheckout(t);
@@ -2029,9 +2045,6 @@ void test('#238 scheduled publisher sweeps the same canonical check within the c
   t.diagnostic(`${deadline.toISOString()} → ${tick.toISOString()}, check ${canonical.id} success → failure, generation ${admitted.generation} → ${decision.generation}, sweep done/written`);
   assert.ok(tick.getTime() - deadline.getTime() <= 15 * 60_000, `Next tick for ${cron}: ${tick.toISOString()} exceeds 15 minutes`);
   assert.equal(tick.toISOString(), '2026-11-22T14:37:00.000Z');
-  const lastTick = nextSweepTick(cron, new Date('2026-11-22T23:51:59Z'));
-  assert.equal(lastTick.toISOString(), '2026-11-22T23:52:00.000Z');
-  assert.equal(nextSweepTick(cron, lastTick).toISOString(), '2026-11-23T00:07:00.000Z');
 });
 
 void test('#238 scheduled publisher fails without an App key and writes no receipt', async t => {

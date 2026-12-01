@@ -1,12 +1,12 @@
 import type { Turn } from '../temporal/workflows/protocol.ts';
 import { z } from 'zod';
 import { canonicalDigest, canonicalize, sha256 } from '../contracts/digests.ts';
-import { ActionIntentSchema, DeliveryAttemptSchema, QuestionSchema } from '../contracts/domain.ts';
+import { ActionIntentSchema, DeliveryAttemptSchema } from '../contracts/domain.ts';
 import type { LifecycleRecord } from '../contracts/lifecycle.ts';
 import { LifecycleRecordSchema } from '../contracts/lifecycle.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
-import { deny, digest, EvidenceRefSchema, GoalPathSchema, id, revision, sameGoal, sameRun, SubjectSchema, text } from '../contracts/scope.ts';
+import { deny, digest, EvidenceRefSchema, GoalPathSchema, id, sameGoal, sameRun, SubjectSchema, text } from '../contracts/scope.ts';
 import type { EvidenceRef, GoalPath } from '../contracts/scope.ts';
 import { UsageInvocationSchema } from '../contracts/usage.ts';
 import type { UsageSettlement } from '../contracts/usage.ts';
@@ -22,21 +22,17 @@ import { transactionIO } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 import { apiReserveMicros, reserveG3 } from '../persistence/benchmark.ts';
 import { appendUsage } from '../persistence/usage.ts';
-import { snapshotSpec } from '../launcher/snapshot.ts';
-import { GRAPH_VERSION, Outcome, Scratch } from './graph.ts';
+import { Outcome } from './graph.ts';
+import { Checkpoint, checkpointIsPublished, checkpointRef, contentBinding, ContentMetadata, LaunchArguments,
+  readContentCiphertext, StoredCheckpoint } from './checkpoint.ts';
+import type { ContentStage } from './checkpoint.ts';
 import { LaunchFailure } from '../contracts/cli.ts';
 import { CliReceipt, hasTerminalReceipt } from './receipt.ts';
-import { Role, ROUTES } from './routes.ts';
+import { ROUTES } from './routes.ts';
 import type { ReasoningProvider } from './routes.ts';
 
-export const LaunchArguments = z.strictObject({
-  role: Role, snapshot: snapshotSpec, input: ScopedEvidence, evidence: z.array(ScopedEvidence).max(63),
-  grantEpoch: revision, previous: EvidenceRefSchema.nullable(), critiqueRequestDigest: digest.optional(),
-}).refine(args => new Set([args.input, ...args.evidence].map(item => canonicalDigest(item.ref))).size === args.evidence.length + 1,
-  'ambiguous_reasoning_evidence')
-  .refine(args => args.critiqueRequestDigest === undefined ? args.evidence.length <= 31 : (args.role === 'challenger' && args.previous === null),
-    'invalid_critique_launch_binding');
-export type LaunchArguments = z.infer<typeof LaunchArguments>;
+export { Checkpoint, checkpointRef, contentBinding, ContentMetadata, LaunchArguments, StoredCheckpoint } from './checkpoint.ts';
+
 const TurnRequest = z.strictObject({
   args: LaunchArguments, intent: ActionIntentSchema, attempt: DeliveryAttemptSchema,
   invocation: UsageInvocationSchema,
@@ -54,18 +50,6 @@ const TurnRequest = z.strictObject({
 export const parseTurn = (input: unknown) => TurnRequest.parse(input);
 export type TurnRequest = z.infer<typeof TurnRequest>;
 
-export const Checkpoint = z.strictObject({
-  version: z.literal(1), graph: z.literal(GRAPH_VERSION), path: GoalPathSchema, sequence: revision,
-  args: LaunchArguments, invocation: id, outcome: Outcome, receipt: CliReceipt.nullable(),
-  manifest: Manifest.optional(),
-  clarification: z.strictObject({ recipient: SubjectSchema, search: z.array(ScopedEvidence).min(1).max(32), manifestDigest: digest }).optional(),
-});
-export type Checkpoint = z.infer<typeof Checkpoint>;
-// Existing waits retain their original digest when question display rules change.
-const HistoricalQuestion = z.strictObject({ kind: z.literal('question'), scratch: Scratch,
-  reply: z.strictObject({ kind: z.literal('question'), citations: z.array(EvidenceRefSchema).min(1).max(32), question: QuestionSchema }),
-});
-export const StoredCheckpoint = Checkpoint.extend({ outcome: z.union([Outcome, HistoricalQuestion]) });
 const billedUsdSchema = z.number().nonnegative().optional();
 export const Observation = z.strictObject({ outcome: Outcome, receipt: CliReceipt, billedUsd: billedUsdSchema });
 export type Observation = z.infer<typeof Observation>;
@@ -73,13 +57,7 @@ const CritiqueObservation = z.strictObject({ outcome: z.object({ kind: z.literal
   receipt: CliReceipt, requestDigest: digest });
 type CritiqueObservation = z.infer<typeof CritiqueObservation>;
 const request = { purpose: 'command', action: 'read' } as const;
-type ContentStage = 'observed' | 'checkpoint';
 type Stage = 'prepared' | ContentStage | 'retryable' | 'readback';
-export const ContentMetadata = z.strictObject({
-  invocation: id, keyId: id, digest, inputs: z.array(ScopedEvidence).min(1).max(64),
-  manifest: Manifest, decisionDigest: digest.optional(),
-});
-
 const Readback = z.strictObject({ receipt: CliReceipt, succeeded: z.boolean(), observationDigest: digest, billedUsd: billedUsdSchema });
 const Envelope = z.strictObject({ keyId: id, digest, ciphertext: z.base64() });
 
@@ -103,12 +81,6 @@ export async function writeReadback(sql: Sql, encryption: ArtifactEncryption, ke
   await sql.query(`INSERT INTO v2.reasoning_turns (scope_id,goal_id,sequence,stage,invocation_id,body)
     VALUES ($1,$2,$3,'readback',$4,$5)`, [...goalKey(path), sequence, invocation,
     { keyId, digest, ciphertext: ciphertext.toString('base64') }]);
-}
-
-export function contentBinding(path: GoalPath, sequence: number, stage: ContentStage, invocation: string, digest: string, lineage: string) {
-  return { scope: path.scope, brainId: 'reasoning-content', reference: {
-    evidenceId: canonicalDigest({ scope: path.scope, goalId: path.goalId, stage, invocation, lineage }), revision: sequence, digest,
-  } };
 }
 
 export async function originalOwnerQuestion(sql: Sql, path: GoalPath, control: LifecycleRecord, sequence: number) {
@@ -458,10 +430,7 @@ export class ReasoningStore {
     requireContext(context, path.scope, context.scopeEpoch);
     const sequence = EvidenceRefSchema.parse(ref).revision;
     const metadata = await this.db.run(context, request, async sql => {
-      const source = (await sql.query(`SELECT 1 FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND sequence>$3
-        AND workflow_control->>'kind'='reasoned' AND workflow_control->'checkpoint'=$4::jsonb`,
-      [...goalKey(path), sequence, ref])).rowCount;
-      if (source !== 1) return deny('reasoning_checkpoint_unavailable');
+      if (!await checkpointIsPublished(sql, path, ref)) return deny('reasoning_checkpoint_unavailable');
       return this.#read(sql, path, sequence, 'checkpoint');
     });
     return this.#withContent(context, path, sequence, 'checkpoint', metadata, stage, signal, (content, evidence, lifetime) => {
@@ -470,7 +439,7 @@ export class ReasoningStore {
         return deny('reasoning_checkpoint_unavailable');
       }
       return consume(record, evidence, lifetime);
-    });
+    }, ref);
   }
 
   async attemptStart(turn: TurnRequest) {
@@ -575,7 +544,7 @@ export class ReasoningStore {
 
   async #withContent<T>(context: TenantContext, path: GoalPath, sequence: number, stage: ContentStage,
     metadata: unknown, use: 'citation' | 'export', signal: AbortSignal,
-    consume: (value: unknown, evidence: readonly Collected[], signal: AbortSignal) => T | Promise<T>) {
+    consume: (value: unknown, evidence: readonly Collected[], signal: AbortSignal) => T | Promise<T>, checkpoint?: EvidenceRef) {
     const parsed = ContentMetadata.safeParse(metadata);
     if (!parsed.success) return deny('reasoning_content_unavailable');
     const { inputs, manifest, invocation, keyId, digest, decisionDigest } = parsed.data;
@@ -586,23 +555,16 @@ export class ReasoningStore {
       const primary = decisionDigest ? current.slice(0, manifest.length) : current;
       if (canonicalDigest(primary) !== canonicalDigest(manifest)
           || (decisionDigest && canonicalDigest(current.slice(manifest.length)) !== decisionDigest)) return deny('reasoning_evidence_changed');
-      const row = (await sql.query(`SELECT ciphertext FROM v2.reasoning_content
-        WHERE (scope_id,goal_id,sequence,stage,invocation_id)=($1,$2,$3,$4,$5)`,
-      [...goalKey(path), sequence, stage, invocation])).rows[0];
-      if (!Buffer.isBuffer(row?.ciphertext)) return deny('reasoning_content_unavailable');
-      const bytes = await this.encryption.open(keyId, row.ciphertext, contentBinding(path, sequence, stage, invocation, digest, lineage));
+      const ciphertext = await readContentCiphertext(sql, path, sequence, stage, invocation);
+      if (!ciphertext) return deny('reasoning_content_unavailable');
+      const bytes = await this.encryption.open(keyId, ciphertext, contentBinding(path, sequence, stage, invocation, digest, lineage));
       lifetime.throwIfAborted();
       if (sha256(bytes) !== digest) return deny('reasoning_content_unavailable');
       const value: unknown = JSON.parse(bytes.toString('utf8'));
       return consume(value, evidence, lifetime);
-    });
+    }, checkpoint);
   }
 
-}
-
-export function checkpointRef(record: Checkpoint): EvidenceRef {
-  return { evidenceId: canonicalDigest({ path: record.path, sequence: record.sequence, kind: 'reasoning' }),
-    revision: record.sequence, digest: canonicalDigest(record) };
 }
 
 export function nextScratch(previous: Checkpoint | null, turn: TurnRequest) {

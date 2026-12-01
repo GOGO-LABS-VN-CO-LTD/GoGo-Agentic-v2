@@ -1,3 +1,4 @@
+import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { brainRlsCase } from './brain-rls.ts';
 import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
 import assert from 'node:assert/strict';
@@ -8,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import type { Client } from '@temporalio/client';
-import { ArtifactEvidenceReader, registerGoalArtifact } from '../../src/context/artifacts.ts';
+import { ArtifactEvidenceReader, bindExistingGoalArtifact, goalArtifactCollector, registerGoalArtifact } from '../../src/context/artifacts.ts';
 import { ContextCollector, registeredEvidence } from '../../src/context/collection.ts';
 import type { DenialReceipt, EvidenceBinding } from '../../src/context/collection.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
@@ -29,10 +30,11 @@ import type { EffectsPolicy, ResolveEffect } from '../../src/persistence/effects
 import { appendUsage } from '../../src/persistence/usage.ts';
 import { FileDenialJournal, Recovery } from '../../src/persistence/journal.ts';
 import { PolicyAdmin, PolicyDenied, PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
-import { scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { bindTenantSettings, scopeKey, scopeParts, tenantBinding, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { OwnerReview, telegramReview } from '../../src/planning/review-ingress.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
+import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { reduce, REDRIVE_SIGNAL } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
@@ -182,10 +184,10 @@ export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_recor
   'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
   'replan_resolutions', 'replan_triggers', 'task_fences', 'tool_enablement', 'tool_manifests', 'usage_ledger',
-  'usage_reservations', 'workflow_steps'] as const;
+  'usage_reservations', 'v1_import_history', 'workflow_steps'] as const;
 const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'reasoning_content.stage': 'observed',
   'reasoning_turns.stage': 'prepared', 'brain_turn_records.outcome': 'ok', 'effect_receipts.status': 'confirmed',
-  'goal_evidence_origins.origin': 'direct',
+  'goal_evidence_origins.origin': 'direct', 'v1_import_history.watermark': '0'.repeat(40),
   'reasoning_segments.status': 'complete', 'leases.state': 'held', 'audit.event_kind': 'action',
   'outbox.delivery_channel': 'events', 'reasoning_notices.provider': 'codex',
   'reasoning_windows.lane': 'g2', 'replan_resolutions.decision': 'repair', 'usage_ledger.kind': 'reservation',
@@ -208,6 +210,7 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     else if (key === 'usage_ledger.kind' && suffix) row[name] = 'settlement';
     else if (ENUMS[key]) row[name] = ENUMS[key];
     else if (NULLS.has(key) || (!column.notnull && !['lease_id', 'lease_epoch', 'task_id'].includes(name))) row[name] = null;
+    else if (key === 'v1_import_history.receipt') row[name] = { disposition: 'history_only' };
     else if (name === 'goal_id') row[name] = goalId;
     // The Goal's own create command is the inbox/outbox parent every seeded scope already holds.
     else if (name === 'command_id' || name === 'event_id') row[name] = `${goalId.replace(/-goal$/, '')}-create${suffix}`;
@@ -386,7 +389,7 @@ async function seedS5(db: S5Database) {
     const grant = owner && goalGrants.get(`${owner}:${action}`);
     return Promise.resolve(grant && request.resource.resourceId === grant.capability.resource.resourceId ? refOf(grant) : undefined);
   } };
-  const commands = new Commands(principals.transactions, policy);
+  const commands = new Commands(principals.transactions, policy, emptyGoalIntake);
   const signals: string[] = [];
   const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
     workflow: { signalWithStart: (name: string) => { signals.push(name); return Promise.resolve(); } } } as unknown as Client;
@@ -421,7 +424,7 @@ type Op = 'select' | 'insert' | 'update' | 'delete';
 type Rows = { readonly kind: 'rows'; readonly privileges: readonly Privilege[]; readonly roles?: readonly Role[];
   readonly actor?: true; readonly acl?: true; readonly referenced?: true };
 type Cell = { readonly kind: 'none' } | Rows
-  | { readonly kind: 'update'; readonly using: readonly Privilege[]; readonly check: readonly Privilege[] }
+  | { readonly kind: 'update'; readonly using: readonly Privilege[]; readonly check: readonly Privilege[]; readonly goalOwner?: true }
   | { readonly kind: 'insert'; readonly privileges: readonly Privilege[]; readonly goalOwner?: true };
 type TableRule = Readonly<Record<Op, Cell>>;
 const none: Cell = { kind: 'none' };
@@ -453,6 +456,7 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   denials: rule(none), deployment: rule(none), document_acl: rule(none), documents: acl,
   effect_receipts: rule(workers, insert(['dispatch'])), execution_bindings: rule(workers), executions: rule(goalReaders, command),
   findings: rule(goalReaders, command), g3_reservations: rule(workers),
+  // The command-purpose matrix covers local rows. The Company cell uses a separate live-purpose grant below.
   goal_evidence_bindings: rule(rows(goalReaders.privileges, { acl: true })),
   goal_evidence_origins: rule(rows(['command', 'goal_read']), command),
   goal_heads: rule(goalReaders, command, update(['command', 'dispatch'])), goals: rule(goalReaders, command),
@@ -476,7 +480,10 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   replan_triggers: rule(workers, command), scopes: rule(none), source_acl: rule(none), sources: acl,
   task_fences: rule(goalReaders, command), tool_enablement: rule(workers), tool_manifests: rule(workers),
   usage_ledger: rule(rows(['finance', 'dispatch']), insert(['finance'])),
-  usage_reservations: rule(rows(['finance', 'dispatch']), insert(['finance'])), workflow_steps: rule(workers, command),
+  usage_reservations: rule(rows(['finance', 'dispatch']), insert(['finance'])),
+  v1_import_history: rule(rows(['goal_read', 'command'])),
+  v1_import_manifest_pins: rule(none),
+  workflow_steps: rule(workers, command),
 };
 
 const OPS: readonly Op[] = ['select', 'insert', 'update', 'delete'];
@@ -604,7 +611,7 @@ function expected(cell: Cell, op: Op, name: Name, table: Table, own: Target, own
     return { code: `own:${mine} foreign:rls${extra}` };
   }
   if (cell.kind === 'update') {
-    if (!holds(cell.using)) return { code: 'ok', own: 0, foreign: 0 };
+    if (!holds(cell.using) || (cell.goalOwner && !GOAL_OWNERS.includes(name))) return { code: 'ok', own: 0, foreign: 0 };
     return holds(cell.check) ? { code: 'ok', own: ownRows, foreign: 0 } : { code: ownRows ? 'rls' : 'ok', ...(ownRows ? {} : { own: 0, foreign: 0 }) };
   }
   const allowed = holds(cell.privileges) && (!cell.roles || cell.roles.includes(seat.role)) && (!cell.acl || onAcl);
@@ -860,9 +867,9 @@ function countingReader(counts: Counting) {
   };
 }
 
-function collector(f: Fixture, path: GoalPath, entries: { scope: Scope; grant?: GrantRef }[], counts: Counting) {
+function collector(f: Fixture, path: GoalPath, entries: { scope: Scope; grant?: GrantRef }[], counts: Counting, connectorId?: string) {
   const receipts: DenialReceipt[] = [];
-  const origin = { kind: 'source', locator: 's5-fixture', sourceRevision: 'rev-1' } as const;
+  const origin = { kind: 'source', locator: 's5-fixture', ...(connectorId && { connectorId }), sourceRevision: 'rev-1' } as const;
   const reader = countingReader(counts);
   const registered = entries.map(({ scope, grant }) => {
     const binding: EvidenceBinding = { path, evidence: { scope, brain: brainId, ref: artifact }, origin, adapterId: 's5-artifact',
@@ -943,6 +950,187 @@ async function cacheRevocationCase(f: Fixture, signal: AbortSignal) {
   assert.deepEqual(revoked.rows.map(row => ({ operation: row.operation, outcome: row.outcome, scope_id: row.scope_id,
     principal_id: row.principal_id })), [{ operation: 'evidence.read', outcome: 'deny', scope_id: scopeKey(gogo),
     principal_id: principalId('gogoEmployee') }]);
+}
+
+async function companyGoalBindingCase(f: Fixture, signal: AbortSignal) {
+  const context = f.contexts.gogoEmployee;
+  const path = f.paths.gogo;
+  const item = { scope: organization, brain: brainId, ref: artifact };
+  const origin = { kind: 'source', locator: 's5-company', sourceRevision: 'rev-1' } as const;
+  const resource = { scope: organization, kind: 'document', resourceId: documentId } as const;
+  const grant = directGrant('s5-company-goal-document', f.contexts.companyOwner, context, {
+    version: 1, capabilityId: 's5-company-goal-document', action: 'read', purpose: 'reason', exportAllowed: false, resource,
+  });
+  const brainResource = { scope: organization, kind: 'brain', resourceId: brainId } as const;
+  const expiredBrain = { ...directGrant('s5-company-goal-brain-expired', f.contexts.companyOwner, context, {
+    ...grant.capability, resource: brainResource,
+  }), expiresAt: '2021-01-01T00:00:00Z' };
+  await provision(f.db.admin, sql => storeGrant(sql, expiredBrain, f.contexts.companyOwner));
+  const request = { purpose: 'reason', action: 'read' } as const;
+  const bind = () => f.broker.run(context, request, sql => bindExistingGoalArtifact(f.db.admin, sql, path, item, origin, signal));
+  let decrypts = 0;
+  const collector = goalArtifactCollector(f.broker, (...args) => {
+    decrypts++;
+    return encryption.open(...args);
+  }, { recovery: { pool: f.db.admin, origin: () => Promise.resolve(origin) }, policy: { ...f.policy, grant: (_context, request) => Promise.resolve(
+    canonicalDigest(request.resource) === canonicalDigest(resource) ? refOf(grant)
+      : canonicalDigest(request.resource) === canonicalDigest(brainResource) ? refOf(expiredBrain) : undefined) }, receipt: () => {},
+    purposes: { read: 'reason', export: 'verify' } });
+  const read = () => collector.use(context, path, [item], 'citation', signal, entries => entries.map(entry => entry.bytes));
+  const visible = (purpose: string, reader = context) => f.broker.run(reader, { ...request, purpose }, async sql =>
+    (await sql.query('SELECT 1 FROM v2.goal_evidence_bindings WHERE (scope_id,goal_id,artifact_scope_id)=($1,$2,$3)',
+      [scopeKey(path.scope), path.goalId, scopeKey(organization)])).rowCount);
+  await assert.rejects(bind(), { code: '42501' });
+  await assert.rejects(read(), /evidence_denied/);
+  assert.equal(decrypts, 0);
+  await provision(f.db.admin, sql => storeGrant(sql, grant, f.contexts.companyOwner));
+  await bind();
+  assert.equal(await visible('reason'), 1);
+  assert.equal(await visible('verify'), 0);
+  assert.equal(await visible('reason', f.contexts.bOwner), 0);
+  assert.deepEqual(await read(), [bytes]);
+  assert.equal(decrypts, 1);
+  const setExpiry = (expiresAt: string) => withConnection(f.db.admin, sql => sql.query(`UPDATE v2.grants
+    SET expires_at=$3::text::timestamptz, body=jsonb_set(body, '{expiresAt}', to_jsonb($3::text))
+    WHERE (scope_id,grant_id)=($1,$2)`, [scopeKey(organization), grant.grantId, expiresAt]));
+  await setExpiry(expiredBrain.expiresAt);
+  await assert.rejects(read(), /evidence_denied/);
+  assert.equal(decrypts, 1);
+  await setExpiry(grant.expiresAt);
+  await f.recovery.apply({ kind: 'revoke_grant', scope: organization, targetId: grant.grantId, commandId: 's5-revoke-company-goal' });
+  assert.equal(await visible('reason'), 0);
+  await assert.rejects(read(), /evidence_denied/);
+  assert.equal(decrypts, 1);
+}
+
+async function goalArtifactIntakeCases(f: Fixture, t: TestContext) {
+  const context = f.contexts.gogoOwner;
+  const company = f.contexts.companyOwner;
+  const origin = { kind: 'source', locator: 's5-intake', sourceRevision: 'rev-1' } as const;
+  const purpose = 'reason';
+  const companyArtifact = { evidence: { scope: organization, brain: brainId, ref: artifact }, origin, purpose };
+  const companyResource = { scope: organization, kind: 'document', resourceId: documentId } as const;
+  const companyGrant = directGrant('s5-intake-company-document', company, context, {
+    version: 1, capabilityId: 's5-intake-company-document', action: 'read', purpose, exportAllowed: false, resource: companyResource,
+  });
+  const companyPath = { scope: gogo, goalId: 's5-intake-company' };
+  const retryPath = { scope: gogo, goalId: 's5-intake-retry' };
+  const cancelPath = { scope: gogo, goalId: 's5-intake-cancel' };
+  const local = await withConnection(f.db.admin, async sql => (await sql.query(
+    'SELECT body FROM v2.documents WHERE (scope_id,brain_id,document_id)=($1,$2,$3)',
+    [scopeKey(gogo), brainId, documentId])).rows[0]?.body as Document);
+  await provision(f.db.admin, async sql => {
+    const acl = [scopeKey(organization), brainId, scopeKey(gogo), principalId('gogoOwner')];
+    await sql.query("INSERT INTO v2.source_acl VALUES ($1,$2,'s5-source',$3,$4,$4,1,false)", acl);
+    await sql.query('INSERT INTO v2.document_acl VALUES ($1,$2,$5,$3,$4,$4,1,false)', [...acl, documentId]);
+    for (const path of [companyPath, retryPath, cancelPath]) {
+      for (const [operation, action, purpose] of [['goal.create', 'create', 'planning'], ['goal.read', 'read', 'planning'],
+        ['goal.control.owner', 'control', 'execution']] as const) {
+        const resource = goalResource(path);
+        const grant = directGrant(path.goalId + '-' + action, context, context, {
+          version: 1, capabilityId: 's5-intake-goal', action, purpose, exportAllowed: false, resource,
+        });
+        await storeGrant(sql, grant, context);
+        f.gateGrants.set(gateGrantKey(principalId('gogoOwner'), operation, resource, purpose), refOf(grant));
+      }
+    }
+  });
+  let sealFails = true;
+  let locator: string = origin.locator;
+  const commands = new Commands(f.principals.transactions, f.policy, {
+    pool: f.db.admin,
+    encryption: { seal: (...args) => sealFails ? Promise.reject(new Error('intake_seal_failed')) : encryption.seal(...args) },
+    resolve: (_context, goal) => Promise.resolve(goal.path.goalId === companyPath.goalId ? [companyArtifact] : [{
+      evidence: { scope: gogo, brain: brainId, ref: { ...artifact, evidenceId: goal.path.goalId } },
+      origin: { ...origin, locator }, keyId: 's5-gogo-key', bytes, documents: [{ document: local, revision: 1 }],
+    }]),
+  });
+  const signals: string[] = [];
+  const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
+    workflow: { signalWithStart: (_name: string, options: { workflowId: string }) => {
+      signals.push(options.workflowId);
+      return Promise.resolve();
+    } } } as unknown as Client;
+  const environment = fixtureDeployment.environmentId;
+  const ingress = new GoalIngress(f.principals.transactions, commands, client, environment, f.policy);
+  const create = (path: GoalPath) => f.create('gogoOwner', path, path.goalId + '-create');
+  const wakes = (path: GoalPath) => signals.filter(id => id === opaqueWorkflowId(workflowKey(environment, path))).length;
+  const readHead = (path: GoalPath) => withConnection(f.db.admin, async sql => (await sql.query(
+    'SELECT intake_digest,workflow_terminal_pending,workflow_wake_sequence FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)',
+    [scopeKey(gogo), path.goalId])).rows[0]);
+
+  await t.test('Commands intake checks the Company grant before staging and links with the grant', async () => {
+    const input = create(companyPath);
+    const before = await writeSet(f.db.admin, ['policy_decisions']);
+    await assert.rejects(ingress.submit(context, input), /evidence_denied/);
+    assert.deepEqual(changedTables(before, await writeSet(f.db.admin, ['policy_decisions'])), []);
+    assert.equal(wakes(companyPath), 0);
+    await provision(f.db.admin, sql => storeGrant(sql, companyGrant, company));
+    assert.equal((await ingress.submit(context, input)).delivery, 'sent');
+    assert.equal((await readHead(companyPath))?.intake_digest, null);
+    const binding = await f.broker.run(context, { purpose, action: 'read' }, sql => sql.query(
+      `SELECT digest,origin FROM v2.goal_evidence_bindings
+       WHERE (scope_id,goal_id,artifact_scope_id,brain_id,evidence_id,revision)=($1,$2,$3,$4,$5,$6)`,
+      [scopeKey(gogo), companyPath.goalId, scopeKey(organization), brainId, artifact.evidenceId, artifact.revision]));
+    assert.deepEqual(binding.rows, [{ digest: artifact.digest, origin }]);
+    assert.equal(wakes(companyPath), 1);
+  });
+
+  await t.test('pending intake blocks wake until an exact retry finishes', async () => {
+    const input = create(retryPath);
+    await assert.rejects(ingress.submit(context, input), /intake_seal_failed/);
+    await ingress.flush(context, gogo);
+    assert.equal(await ingress.wake(context, retryPath), 'pending');
+    assert.equal(wakes(retryPath), 0);
+    sealFails = false;
+    const completed = await ingress.submit(context, input);
+    assert.equal(completed.delivery, 'sent');
+    assert.deepEqual(await ingress.submit(context, input), completed);
+    assert.equal(wakes(retryPath), 1);
+  });
+
+  await t.test('manifest drift leaves owner cancellation available and never wakes Temporal', async child => {
+    const input = create(cancelPath);
+    sealFails = true;
+    await assert.rejects(ingress.submit(context, input), /intake_seal_failed/);
+    const pending = await readHead(cancelPath);
+    assert.equal(typeof pending?.intake_digest, 'string');
+
+    await child.test('v2_provision can lock the visible head but RLS rejects its intake_digest update', async () => {
+      await assert.rejects(f.broker.run(context, { purpose: 'command', action: 'read' }, sql => {
+        const bound = tenantBinding(sql) ?? assert.fail('missing tenant binding');
+        return provision(f.db.admin, async writer => {
+          await bindTenantSettings(writer, bound.context, bound.request, bound.head, bound.deployment);
+          const key = [scopeKey(gogo), cancelPath.goalId];
+          const locked = await writer.query('SELECT goal_id FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2) FOR UPDATE', key);
+          assert.equal(locked.rowCount, 1);
+          await writer.query('UPDATE v2.goal_heads SET intake_digest=NULL WHERE (scope_id,goal_id)=($1,$2)', key);
+        });
+      }), { code: '42501', message: /row-level security/ });
+      assert.deepEqual(await readHead(cancelPath), pending);
+    });
+
+    sealFails = false;
+    locator = 's5-intake-changed';
+    await assert.rejects(ingress.submit(context, input), /incomplete_goal_intake/);
+    await ingress.flush(context, gogo);
+    assert.equal(await ingress.wake(context, cancelPath), 'pending');
+    const cancelId = 's5-cancel-pending-intake';
+    const cancelCommand = { path: cancelPath, commandId: cancelId, eventId: cancelId, correlationId: cancelId,
+      expectedRevision: 1, kind: 'goal_control', control: { kind: 'cancel', confirmed: true, reason: artifact } };
+    const cancelled = await ingress.submit(context, cancelCommand);
+    assert.equal(cancelled.delivery, 'closed');
+    assert.deepEqual(await ingress.submit(context, cancelCommand), cancelled);
+    assert.equal((await ingress.status(context, cancelPath)).phase, 'cancelled');
+    assert.deepEqual(await readHead(cancelPath), { intake_digest: null, workflow_terminal_pending: true, workflow_wake_sequence: '0' });
+    assert.equal(await withConnection(f.db.admin, async sql => (await sql.query(
+      'SELECT 1 FROM v2.audit WHERE (scope_id,goal_id,command_id,sequence)=($1,$2,$3,$4)',
+      [scopeKey(gogo), cancelPath.goalId, cancelCommand.commandId, cancelled.event.sequence])).rowCount), 1);
+    await assert.rejects(ingress.submit(context, input), /goal_terminal/);
+    await ingress.flush(context, gogo);
+    assert.equal(await ingress.wake(context, cancelPath), 'closed');
+    assert.equal(wakes(cancelPath), 0);
+  });
 }
 
 // I-ESC-1: signing, consuming and role narrowing, each proved as an empty write-set across every v2 table.
@@ -1141,7 +1329,6 @@ const exportAs = (f: Fixture, consent: boolean, emitted: string[]) => new BrainQ
 // Class (b): the owning slice adds the caller (design Revision 3.8 for the three read rows).
 export const S5_UNWIRED: Readonly<Record<string, { owner: string; kind: 'agent' | 'tool' | 'repository' | 'task' }>> = {
   'agent.use': { owner: '013 (#14) / 016 (#17), design line 67', kind: 'agent' },
-  'connector.read': { owner: '036 (#37) design Rev 3.8', kind: 'tool' },
   'cli.read': { owner: '017 (#18) design Rev 3.8', kind: 'tool' },
   'repository.read': { owner: '018 (#19) design Rev 3.8', kind: 'repository' },
   'model.dispatch': { owner: '016 (#17), design lines 343, 525', kind: 'tool' },
@@ -1233,7 +1420,7 @@ function buildWorld(f: Fixture) {
         authorization: { grant: refOf(replan.grant), capability: replan.grant.capability } };
     },
   };
-  const commands = new Commands(f.principals.transactions, f.policy, authority, fixtureBroker(f.db.runtimeAdmin, f.journal, true));
+  const commands = new Commands(f.principals.transactions, f.policy, emptyGoalIntake, authority, fixtureBroker(f.db.runtimeAdmin, f.journal, true));
   const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
     workflow: { signalWithStart: (name: string) => { f.signals.push(name); return Promise.resolve(); } } } as unknown as Client;
   const ingress = new GoalIngress(f.principals.transactions, commands, client, fixtureDeployment.environmentId, f.policy);
@@ -2034,7 +2221,25 @@ export const GATE_CASES: Readonly<Record<OperationId, GateCase>> = {
       [receipt('scope.read', 'allow', 'allow', productB, 'bOwner')]),
     deny: f => denied(f, () => operatorIngress(f, []).operatorCli(f.contexts.bEmployee, ['list'], () => undefined),
       [receipt('scope.read', 'deny', 'grant_invalid_or_expired', productB, 'bEmployee')]) },
-  'agent.use': unwired('agent.use'), 'connector.read': unwired('connector.read'), 'cli.read': unwired('cli.read'),
+  'connector.read': { class: 'entry',
+    allow: async (f, signal) => {
+      const target = { scope: productB, kind: 'tool', resourceId: 's5-connector' } as const;
+      await (await world(f)).grant(f.contexts.bOwner, 'connector.read', target, 'verify', 's5-connector-read', f.contexts.bOwner);
+      const { api } = collector(f, f.paths.b, [{ scope: productB }], { observe: 0, read: 0, resolve: 0 }, target.resourceId);
+      const result = await allowed(f, () => api.use(f.contexts.bOwner, f.paths.b, [{ scope: productB, brain: brainId, ref: artifact }],
+        'citation', signal, items => items.map(item => item.bytes)), [receipt('evidence.read', 'allow', 'allow', productB, 'bOwner'),
+        receipt('connector.read', 'allow', 'allow', productB, 'bOwner')]);
+      assert.deepEqual(result, [bytes]);
+    },
+    deny: async (f, signal) => {
+      const counts = { observe: 0, read: 0, resolve: 0 };
+      const { api } = collector(f, f.paths.b, [{ scope: productB }], counts, 's5-ungranted-connector');
+      await denied(f, () => api.use(f.contexts.bOwner, f.paths.b, [{ scope: productB, brain: brainId, ref: artifact }],
+        'citation', signal, () => assert.fail('connector bytes emitted')), [receipt('connector.read', 'deny', 'grant_invalid_or_expired',
+        productB, 'bOwner')], error => /evidence_denied/.test(String(error)));
+      assert.equal(counts.observe, 0);
+    } },
+  'agent.use': unwired('agent.use'), 'cli.read': unwired('cli.read'),
   'repository.read': unwired('repository.read'), 'model.dispatch': unwired('model.dispatch'),
   'handoff.send': unwired('handoff.send'), 'handoff.accept': unwired('handoff.accept'), 'handoff.reassign': unwired('handoff.reassign'),
   'handoff.complete': unwired('handoff.complete'), 'objection.close': unwired('objection.close'),
@@ -2145,7 +2350,7 @@ export async function registryGate(f: Fixture, signal: AbortSignal) {
   assert.deepEqual(ofClass('unwired'), Object.keys(S5_UNWIRED).sort());
   assert.deepEqual(ofClass('fail_closed'), ['plan.answer']);
   assert.deepEqual(ofClass('entry'), registry.filter(operation => !(operation in S5_UNWIRED) && operation !== 'plan.answer'));
-  assert.equal(ofClass('entry').length, 41);
+  assert.equal(ofClass('entry').length, 42);
   const failures: string[] = [];
   for (const [operation, entry] of Object.entries(GATE_CASES)) {
     const runs: [string, Run][] = entry.class === 'entry' ? [['allow', entry.allow], ['deny', entry.deny]]
@@ -2199,6 +2404,9 @@ export async function s5PolicyCases(t: TestContext, db: S5Database) {
     });
     await t.test('four Brain domains isolate documents and revoke Company sharing under v2_app',
       child => brainRlsCase(child, db, f.journal, f.admin));
+    await t.test('I-MTX-1 Company Goal binding requires the current purpose grant through the real collector',
+      child => companyGoalBindingCase(f, child.signal));
+    await t.test('Goal artifact intake through Commands and PostgreSQL RLS', child => goalArtifactIntakeCases(f, child));
   } finally {
     t.diagnostic('S5 cleanup=start');
     await f.cleanup();

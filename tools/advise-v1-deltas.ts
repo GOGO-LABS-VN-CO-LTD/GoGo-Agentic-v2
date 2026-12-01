@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { readDeltaRegister } from './check-parity.ts';
 import { compareSets, issueId, nonblank, readJson, runCheck, sha, unique, v1Repository } from './inputs.ts';
@@ -23,6 +24,39 @@ const githubIssueSnapshotSchema = z.strictObject({
 });
 const pathChange = z.strictObject({ status: z.enum(['A', 'D', 'M', 'T']), path: nonblank });
 const vectorStatus = z.enum(['OPEN', 'BLOCKED']);
+const receiptSchema = z.strictObject({
+  caller: nonblank,
+  test_file: nonblank,
+  test_name: nonblank,
+  run_id: z.string().regex(/^[1-9]\d*$/),
+  job_id: z.string().regex(/^[1-9]\d*$/),
+  job_url: z.url(),
+  tap: z.record(z.string().regex(/^[1-9]\d*$/), nonblank),
+});
+
+// Reviewed against the archived R0 job log. Pin the evidence independently of the input packet.
+const contendedStopRun = {
+  v1_commit: '3b48ef88245066f497bedf0b9741a14e31fbc78b',
+  v1_pr: '#229',
+  parity_id: 'V1/#164/01',
+  revision: 'af76f57e5d529234f3240363628fb1ce8c269002',
+  receipt: {
+    caller: 'ProcessLifecycle.start/stop',
+    test_file: 'test/integration/execution-stop.test.ts',
+    test_name: 'VerifiedStopUnder20ContendedRuns',
+    run_id: '45046434922',
+    job_id: '137282028401',
+    job_url: 'https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/actions/runs/45046434922/job/137282028401',
+    tap: {
+      262: 'ok 1 - VerifiedStopUnder20ContendedRuns',
+      339: '# g5-stop phases ms {"setup":3674,"contended20":29290,"negativeControl":6176,"foreignIdentity":2480,"restart":3017,"maintenance":684,"cancelWindow":72,"heartbeat":7217,"deployUsage":445,"gateSession":984,"publicEntry":5769} total 66727',
+      343: '# pass 13',
+      344: '# fail 0',
+      346: '# skipped 0',
+    },
+  },
+};
+
 const packetSchema = z.strictObject({
   inspected_revision: sha,
   v1_watermark: z.literal(g1Watermark),
@@ -58,9 +92,8 @@ const packetSchema = z.strictObject({
     register_status: vectorStatus,
     disposition: vectorStatus,
     blocker: nonblank,
-    // The register has no applicable runtime receipts for this inspected revision.
-    receipt: z.null(),
-    receipt_revision: z.null(),
+    receipt: receiptSchema.nullable(),
+    receipt_revision: sha.nullable(),
   })),
 });
 
@@ -134,6 +167,23 @@ function verifyIssues(docs: string, cutoff: string, snapshot: Packet['issue_snap
   }
 }
 
+function verifyReceipt(vector: Packet['vectors'][number]): void {
+  if (vector.receipt === null && vector.receipt_revision === null) return;
+  const recorded = contendedStopRun;
+  const { caller, test_file, test_name } = recorded.receipt;
+  if (vector.v1_commit !== recorded.v1_commit || vector.v1_pr !== recorded.v1_pr ||
+      vector.parity_id !== recorded.parity_id || !vector.caller_verified ||
+      vector.caller !== `${caller} · ${test_file} · ${test_name}`) {
+    throw new Error(`G1 receipt binding disagrees with the vector for ${vector.v1_pr}`);
+  }
+  if (vector.receipt_revision !== recorded.revision) {
+    throw new Error(`G1 receipt revision disagrees with the recorded run for ${vector.v1_pr}`);
+  }
+  if (!isDeepStrictEqual(vector.receipt, recorded.receipt)) {
+    throw new Error(`G1 receipt evidence disagrees with the recorded run for ${vector.v1_pr}`);
+  }
+}
+
 function verifyVectors(root: string, markdown: string, vectors: Packet['vectors']): void {
   const commits = readV1Git(root, 'rev-list', '--first-parent', `${g1Start}..${g1Watermark}`).trim().split('\n');
   unique(vectors.map(({ v1_commit }) => v1_commit), 'G1 vector commits');
@@ -151,6 +201,7 @@ function verifyVectors(root: string, markdown: string, vectors: Packet['vectors'
         (vector.register_status === 'BLOCKED' && vector.disposition !== 'BLOCKED')) {
       throw new Error(`G1 vector mapping disagrees with the register for ${vector.v1_pr} (${vector.v1_commit})`);
     }
+    verifyReceipt(vector);
   }
 }
 

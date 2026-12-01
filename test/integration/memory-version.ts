@@ -22,7 +22,7 @@ import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import { callback, gogo, grant, grantAuthority, planAuthority, planningMetadata } from '../contracts/fixtures.ts';
 import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import { fixtureDeployment, provision, storeGrant } from './pg-fixture.ts';
-import { provisionPlanSources } from './plan-source.ts';
+import { preparePlanSources } from './plan-source.ts';
 import { seedReasoningScope } from './reasoning-fixture.ts';
 import { fields, goalFor } from './temporal-fixture.ts';
 
@@ -64,6 +64,11 @@ export async function memoryVersionCase(t: TestContext, admin: ConnectionPool, a
     grants: { ...grantAuthority([entry]), denyWatermark: watermark, replayedDenyWatermark: watermark },
     authorization: { capability: entry.capability, grant: refOf(entry) },
   });
+  const { artifacts, encryption, collector, refs: [e1, e2] } = await preparePlanSources(admin, app, journal, owner, [
+    { path, evidenceId: 'export-decision-e1', bytes: Buffer.from('The export will use UTF-8 without a byte order mark.\n') },
+    { path, evidenceId: 'export-decision-e2', bytes: Buffer.from('Excel verification requires a UTF-8 byte order mark.\n') },
+  ]);
+  assert.ok(e1 && e2);
   const principals = new PrincipalBroker(app, journal, fixtureDeployment, () => assert.fail('verified fixture context required'));
   const authority: CommandAuthority = {
     resolvePlanDigests: (_context, planPath) => {
@@ -95,14 +100,9 @@ export async function memoryVersionCase(t: TestContext, admin: ConnectionPool, a
       const entry = grants[operation as keyof typeof grants];
       return Promise.resolve(entry && refOf(entry));
     },
-  }, authority);
+  }, { pool: admin, encryption, resolve: () => Promise.resolve(artifacts) }, authority);
   await commands.execute(owner, { ...commandFields('create', 0), kind: 'create_goal', goal });
 
-  const { collector, refs: [e1, e2] } = await provisionPlanSources(admin, app, journal, owner, [
-    { path, evidenceId: 'export-decision-e1', bytes: Buffer.from('The export will use UTF-8 without a byte order mark.\n') },
-    { path, evidenceId: 'export-decision-e2', bytes: Buffer.from('Excel verification requires a UTF-8 byte order mark.\n') },
-  ]);
-  assert.ok(e1 && e2);
   const append = (pin: ScopedEvidence, revision: number) => provision(admin, async sql => {
     const brainKey = [scopeKey(pin.scope), pin.brain];
     const brain = BrainSchema.parse((await sql.query('SELECT body FROM v2.brains WHERE (scope_id,brain_id)=($1,$2)', brainKey)).rows[0]?.body);

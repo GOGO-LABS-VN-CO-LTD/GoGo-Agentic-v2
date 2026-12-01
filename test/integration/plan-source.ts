@@ -1,8 +1,9 @@
+import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { TestContext } from 'node:test';
 import { goalArtifactCollector, provisionGoalArtifact } from '../../src/context/artifacts.ts';
-import type { GoalArtifactAccess } from '../../src/context/artifacts.ts';
+import type { GoalArtifact, GoalArtifactAccess } from '../../src/context/artifacts.ts';
 import { provenanceManifest } from '../../src/context/collection.ts';
 import type { ScopedEvidence } from '../../src/context/collection.ts';
 import { planDigest, sha256 } from '../../src/contracts/digests.ts';
@@ -17,7 +18,7 @@ import { Commands, lockGoal } from '../../src/persistence/commands.ts';
 import type { CommandAuthority } from '../../src/persistence/commands.ts';
 import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey } from '../../src/persistence/postgres.ts';
-import type { ConnectionPool, DenialAuthority } from '../../src/persistence/postgres.ts';
+import type { ConnectionPool, DenialAuthority, Sql } from '../../src/persistence/postgres.ts';
 import { gogo, grant, grantAuthority, planAuthority } from '../contracts/fixtures.ts';
 import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import { assumption, checkEnvironment, materialUnknown, sourceBytes, sourceInstallation, sourceRepository, sourceRevision, successorDraft, successorPlanning } from '../fixtures/plan-source.ts';
@@ -92,7 +93,7 @@ export async function planSourceCases(t: TestContext, admin: ConnectionPool, app
     await setup.execute(ownerContext, { ...fields(target, 'publish', 1), kind: 'publish_plan', plan: parent });
     await setup.execute(ownerContext, { ...fields(target, 'trigger', 2), kind: 'record_replan_evidence', source: trigger.source });
 
-    const commands = new Commands(broker, artifactAccess.policy, authority);
+    const commands = new Commands(broker, artifactAccess.policy, emptyGoalIntake, authority);
     const command = { ...fields(target, 'prepare', 3), kind: 'apply_replan', decision, replacement: null };
     const readHead = () => broker.run(ownerContext, { purpose: 'command', action: 'read' }, sql => lockGoal(sql, target));
     const head = await readHead();
@@ -152,15 +153,37 @@ export async function planSourceCases(t: TestContext, admin: ConnectionPool, app
   });
 }
 
+type PlanSource = { path: GoalPath; evidenceId: string; bytes: Buffer };
+
 export async function provisionPlanSources(admin: ConnectionPool, app: ConnectionPool, journal: DenialAuthority,
   ownerContext: TenantContext,
-  sources: readonly { path: GoalPath; evidenceId: string; bytes: Buffer }[], workerContext?: TenantContext) {
+  sources: readonly PlanSource[], workerContext?: TenantContext) {
+  const { artifacts, encryption, ...fixture } = await preparePlanSources(admin, app, journal, ownerContext, sources, workerContext);
+  for (const artifact of artifacts) await provisionGoalArtifact(admin, encryption, artifact);
+  return fixture;
+}
+
+export async function preparePlanSources(admin: ConnectionPool, app: ConnectionPool, journal: DenialAuthority,
+  ownerContext: TenantContext,
+  sources: readonly PlanSource[], workerContext?: TenantContext) {
   const owner = ownerContext.principal.subject;
   const scope = ProductSchema.parse(ownerContext.principal.scope);
-  const brain = { version: 1, kind: 'product', scope, brainId: 'fixture', ownerPrincipalId: owner.principalId, keyId: randomUUID() };
+  const brain = { version: 1, kind: 'product', scope, brainId: 'fixture', ownerPrincipalId: owner.principalId,
+    keyId: `plan-source-${randomUUID()}` };
   const origin = { kind: 'file', repositoryId: sourceRepository, installationId: sourceInstallation,
     sourceRevision, locator: 'src/export.ts' } as const;
-  const bound = sources.map(({ path, evidenceId, bytes }) => {
+  const gate = new PolicyGate(new PrincipalBroker(app, journal, fixtureDeployment, () => assert.fail('verified context')));
+  const accessGrants = new Map<string, GrantRef>();
+  const artifactAccess: GoalArtifactAccess = {
+    recovery: { pool: admin, origin: () => Promise.resolve(origin) },
+    purposes: { read: 'reason', export: 'verify' }, receipt: () => {}, consent: () => Promise.resolve(true),
+    policy: { gate, grant: (context, request) =>
+      Promise.resolve(accessGrants.get(context.principal.subject.principalId + '/' + request.operation)) },
+  };
+  const readers = workerContext ? [ownerContext, workerContext] : [ownerContext];
+  const encryptionKey = randomBytes(32);
+  const encryption = new ArtifactEncryption(() => Promise.resolve(encryptionKey));
+  const bindSources = (sources: readonly PlanSource[]) => sources.map(({ path, evidenceId, bytes }) => {
     const ref = { evidenceId, revision: 1, digest: sha256(bytes) };
     const evidence = { scope: path.scope, brain: brain.brainId, ref };
     const document: Document = {
@@ -171,18 +194,8 @@ export async function provisionPlanSources(admin: ConnectionPool, app: Connectio
     };
     return { path, evidence, bytes, origin, keyId: brain.keyId, document };
   });
-  const gate = new PolicyGate(new PrincipalBroker(app, journal, fixtureDeployment, () => assert.fail('verified context')));
-  const accessGrants = new Map<string, GrantRef>();
-  const artifactAccess: GoalArtifactAccess = {
-    purposes: { read: 'reason', export: 'verify' }, receipt: () => {}, consent: () => Promise.resolve(true),
-    policy: { gate, grant: (context, request) =>
-      Promise.resolve(accessGrants.get(context.principal.subject.principalId + '/' + request.operation)) },
-  };
-  const readers = workerContext ? [ownerContext, workerContext] : [ownerContext];
-  await provision(admin, async sql => {
+  const storeDocuments = async (sql: Sql, bound: ReturnType<typeof bindSources>) => {
     const key = [scopeKey(scope), brain.brainId];
-    await sql.query('INSERT INTO v2.brains (scope_id,brain_id,owner_id,key_id,body) VALUES ($1,$2,$3,$4,$5)',
-      [...key, owner.principalId, brain.keyId, brain]);
     for (const { document: doc } of bound) {
       await sql.query('INSERT INTO v2.sources VALUES ($1,$2,$3,$4,1,$5)', [...key, doc.source.sourceId, sourceRevision, doc.source]);
       await sql.query(`INSERT INTO v2.documents
@@ -193,6 +206,17 @@ export async function provisionPlanSources(admin: ConnectionPool, app: Connectio
         await sql.query('INSERT INTO v2.document_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)', [...key, doc.documentId, subject.principalId, subject.actorId]);
       }
     }
+  };
+  const preparedArtifacts = (bound: ReturnType<typeof bindSources>) => {
+    const artifacts: GoalArtifact[] = bound.map(({ document, ...artifact }) => ({ ...artifact, documents: [{ document, revision: 1 }] }));
+    return { artifacts, refs: bound.map(({ evidence }) => evidence) };
+  };
+  const bound = bindSources(sources);
+  await provision(admin, async sql => {
+    const key = [scopeKey(scope), brain.brainId];
+    await sql.query('INSERT INTO v2.brains (scope_id,brain_id,owner_id,key_id,body) VALUES ($1,$2,$3,$4,$5)',
+      [...key, owner.principalId, brain.keyId, brain]);
+    await storeDocuments(sql, bound);
     for (const { principal: { subject } } of readers) {
       for (const action of ['read', 'export'] as const) {
         const grantId = 'plan-source-' + subject.principalId + '-' + action;
@@ -206,12 +230,14 @@ export async function provisionPlanSources(admin: ConnectionPool, app: Connectio
       }
     }
   });
-  const encryptionKey = randomBytes(32);
-  const encryption = new ArtifactEncryption(() => Promise.resolve(encryptionKey));
-  for (const { document, ...artifact } of bound) {
-    await provisionGoalArtifact(admin, encryption, { ...artifact, documents: [{ document, revision: 1 }] });
-  }
+  const addSources = async (additional: readonly PlanSource[]) => {
+    const added = bindSources(additional);
+    await provision(admin, sql => storeDocuments(sql, added));
+    const { artifacts, refs } = preparedArtifacts(added);
+    for (const artifact of artifacts) await provisionGoalArtifact(admin, encryption, artifact);
+    return refs;
+  };
   const decrypt = encryption.open.bind(encryption);
-  return { artifactAccess, collector: goalArtifactCollector(fixtureBroker(app, journal), decrypt, artifactAccess), decrypt,
-    refs: bound.map(({ evidence }) => evidence) };
+  return { ...preparedArtifacts(bound), encryption, artifactAccess, addSources,
+    collector: goalArtifactCollector(fixtureBroker(app, journal), decrypt, artifactAccess), decrypt };
 }

@@ -86,7 +86,7 @@ export class PolicyGate {
   ): Promise<T> {
     const parsed = PolicyRequestSchema.safeParse(request).data;
     const purpose = parsed?.purpose ?? accessControl.purpose;
-    const action = operations.get(parsed?.operation ?? '')?.privilege === 'export' ? 'export' : 'read';
+    const action = operations.get(operationName.safeParse(request).data?.operation ?? '')?.privilege === 'export' ? 'export' : 'read';
     return this.principals.transactions.run(context, { purpose, action }, async sql => {
       const decision = await this.authorizeIn(sql, context, request, binding, checks);
       return this.withAuthorizedIn(sql, request.operation, decision, token => {

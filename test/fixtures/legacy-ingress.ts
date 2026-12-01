@@ -1,3 +1,4 @@
+import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import type { PolicyDecision } from '../../src/contracts/policy.ts';
 import { deny } from '../../src/contracts/scope.ts';
 import { ContextCollector } from '../../src/context/collection.ts';
@@ -38,8 +39,8 @@ function commandPurpose(broker: ConnectionBroker): ConnectionBroker {
 }
 
 export class LegacyCommandsFixture extends Commands {
-  constructor(broker: ConnectionBroker, authority?: ConstructorParameters<typeof Commands>[2], answerBroker?: ConnectionBroker) {
-    super(commandPurpose(broker), legacyPolicy(broker), authority, answerBroker && commandPurpose(answerBroker));
+  constructor(broker: ConnectionBroker, authority?: ConstructorParameters<typeof Commands>[3] & { goalArtifacts?: typeof emptyGoalIntake }, answerBroker?: ConnectionBroker) {
+    super(commandPurpose(broker), legacyPolicy(broker), authority?.goalArtifacts ?? emptyGoalIntake, authority, answerBroker && commandPurpose(answerBroker));
   }
 }
 

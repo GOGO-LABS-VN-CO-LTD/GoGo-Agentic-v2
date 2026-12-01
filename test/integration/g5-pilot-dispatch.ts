@@ -454,6 +454,7 @@ export async function g5PilotDispatchCase(t: TestContext) {
         assert.deepEqual((await query(`SELECT state, launch_started FROM v2.leases
           WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)`, keys)).rows, [{ state: 'released', launch_started: true }]);
         assert.equal((await query(`SELECT 1 FROM v2.delivery_attempts WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)`, keys)).rowCount, 1);
+        git('update-ref', 'refs/heads/main', published.sha, baseSha);
         const local = await cli('receipt', ...args);
         assert.partialDeepStrictEqual(local, { attemptId: exported.attemptId, leaseId: exported.leaseId, stop: 'verified_stopped',
           hostProcesses: 0, preparedSha: published.sha, published });

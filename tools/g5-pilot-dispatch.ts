@@ -113,7 +113,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, [verb, g
   const path = pilotPlanPath(config, settings.runId);
   const goalPath = { scope: path.scope, goalId: path.goalId };
   requirePilot(verb === 'prepare' || goalId === path.goalId, 'pilot_goal');
-  const attemptVerb = verb === 'export' || verb === 'attest' || verb === 'receipt' || verb === 'reconcile';
+  const readback = verb === 'receipt' || verb === 'reconcile';
+  const attemptVerb = verb === 'export' || verb === 'attest' || readback;
   const workerOnly = attemptVerb || verb === 'await-claim';
   const owner = workerOnly ? undefined : await host.resolve('owner');
   const worker = workerOnly || verb === 'prepare' ? await host.resolve('worker') : undefined;
@@ -177,7 +178,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, [verb, g
     scope: config.scope, repository: settings.repository, ref: write.baseRef, tenantRoot: settings.tenantRoot,
     worktreeRoot: settings.worktreeRoot, credentialRef: settings.credentialRef, allowedPaths: [file],
   })));
-  requirePilot(workspace.baseOid === write.baseSha, 'sandbox_base_moved');
+  if (!readback) requirePilot(workspace.baseOid === write.baseSha, 'sandbox_base_moved');
   const repositoryId = workspace.repositoryId;
   const taskPath = { ...path, taskId: 'g5-proof' };
   const makeGrant = (action: string, kind: 'agent' | 'repository', resourceId: string): DirectGrant => ({
@@ -240,7 +241,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, [verb, g
       request: { version: 1, path: { ...taskPath, executionRunId }, ...identifiers, provider: 'codex', role: 'builder',
         operation: 'start', planDigest: exactDigest, scopeEpoch: context.scopeEpoch, approvalId, sessionId: context.sessionId,
         repositoryId, worktreeId: workspace.worktreeId, leaseEpoch: attempt.leaseEpoch, write },
-      workspace, subject: context.principal.subject, agentId: settings.agentId, agentGrant: info.builderGrants[0],
+      workspace: { ...workspace, baseOid: write.baseSha },
+      subject: context.principal.subject, agentId: settings.agentId, agentGrant: info.builderGrants[0],
       queueId: attempt.queueId, approvalGrantPolicyVersion, timeoutMs: 60_000,
       prompt: 'Write exactly ' + JSON.stringify(settings.runId) + ' followed by a newline to g5-proof.txt. Do not modify other files.',
     });
@@ -248,7 +250,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, [verb, g
     if (previous) {
       requirePilot(canonicalDigest(previous) === canonicalDigest(buildManifest(previous.request.approvalId,
         config.rolePolicy.policyId)), 'attempt_manifest_binding');
-      if (verb === 'receipt' || verb === 'reconcile') {
+      if (readback) {
         const receipt = await permitted('attempt_receipt', () => db.run(context, dispatchRead, async sql => {
           const { rowCount } = await sql.query(`SELECT 1 FROM v2.scheduler_claims WHERE
             (scope_id,goal_id,plan_id,task_id,plan_digest,scope_epoch,approval_id,request_id)=($1,$2,$3,$4,$5,$6,$7,$8)`,

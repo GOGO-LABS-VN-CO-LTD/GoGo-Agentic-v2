@@ -201,6 +201,24 @@ void test('F-01 exports only a durable claim and reuses the same request and wor
   assert.equal(pilot.claimCount(), 1);
 });
 
+void test('receipt and reconcile still check stored evidence after main advances', async t => {
+  const pilot = fixture(t, 'ordered');
+  await pilot.claim();
+  await pilot.attempt('export');
+  const git = (...args: string[]) => execFileSync('git', ['-C', repository, '-c', 'user.name=Fixture',
+    '-c', 'user.email=fixture@example.invalid', ...args], { encoding: 'utf8' }).trim();
+  const next = git('commit-tree', baseSha + '^{tree}', '-p', baseSha, '-m', 'Advance fixture main');
+  git('update-ref', write.baseRef, next, baseSha);
+  t.after(() => { git('update-ref', write.baseRef, baseSha, next); });
+  mkdirSync(attempt.inventoryRoot, { recursive: true, mode: 0o700 });
+  for (const verb of ['receipt', 'reconcile']) {
+    await assert.rejects(pilot.attempt(verb), blocked('inventory_stop_receipt'));
+  }
+  for (const verb of ['export', 'attest']) {
+    await assert.rejects(pilot.attempt(verb), blocked('sandbox_base_moved'));
+  }
+});
+
 void test('F-02 attests the exported manifest, reaches the entry broker, and binds the worker session', async t => {
   const pilot = fixture(t, 'ordered');
   await pilot.claim();

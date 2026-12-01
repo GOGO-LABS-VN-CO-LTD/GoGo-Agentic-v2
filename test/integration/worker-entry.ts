@@ -54,10 +54,10 @@ const entryScope = (handoff?: HandoffMode | false) => ({
     : handoff ? 'handoff-' + handoff + '-worker-entry' : 'reasoning-worker-entry',
 });
 const { environmentId } = fixtureDeployment;
-const entryGoals = (handoff?: HandoffMode | false) => ({
-  positive: handoff ? 'handoff-entry-restart' : 'entry-restart',
-  negative: handoff ? 'handoff-entry-missing-snapshot' : 'entry-missing-snapshot',
-});
+const entryGoals = (handoff?: HandoffMode | false) => {
+  const prefix = typeof handoff === 'string' ? 'handoff-' + handoff + '-entry' : handoff ? 'handoff-entry' : 'entry';
+  return { positive: prefix + '-restart', negative: prefix + '-missing-snapshot' };
+};
 const window = 'worker-entry-window';
 const keyId = 'worker-entry-key';
 const participantId = 'builder:investigator';

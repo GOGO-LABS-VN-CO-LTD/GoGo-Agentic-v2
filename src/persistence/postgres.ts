@@ -414,17 +414,37 @@ const registryRecoveryCuts = {
   'recovery/045': { names: recovery045Migrations, manifest: recovery045Manifest, failure: 'recovery_045' },
 } as const;
 
+const migrationDirectory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';
+
+async function readMigration(name: string) {
+  const sql = await readFile(new URL(migrationDirectory + name, import.meta.url), 'utf8');
+  return { sql, digest: sha256(sql) };
+}
+
+export async function checkDefaultMigrationHistory(sql: Sql): Promise<void> {
+  const { rows } = await sql.query(`SELECT c.relkind, r.rolname,
+    to_regnamespace('v2') IS NOT NULL AS has_schema
+    FROM (SELECT to_regclass('public.v2_migration_history') AS ledger) status
+    LEFT JOIN pg_class c ON c.oid=status.ledger LEFT JOIN pg_roles r ON r.oid=c.relowner`);
+  const status = rows[0];
+  if (status?.relkind === null && status.has_schema === false) return;
+  if (status?.relkind !== 'r' || status.rolname !== 'v2_owner' || !status.has_schema) deny('migration_history_mismatch');
+  const history = await sql.query('SELECT ordinal, name, digest FROM public.v2_migration_history ORDER BY ordinal');
+  if (history.rows.length === 0) deny('migration_history_mismatch');
+  await Promise.all(history.rows.map(async (row, index) => {
+    const name = migrations[index];
+    if (name === undefined || row.ordinal !== index + 1 || row.name !== name
+        || row.digest !== (await readMigration(name)).digest) deny('migration_history_mismatch');
+  }));
+}
+
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys,
   release?: 'recovery/014' | keyof typeof registryRecoveryCuts): Promise<void> {
   // SQL files are a deployment artifact next to src or two directories above the emitted module.
-  const directory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';
   const registryCut = release && release !== 'recovery/014' ? registryRecoveryCuts[release] : undefined;
   const registered = release === 'recovery/014' ? [...migrationsThroughS3, recoveryScript] as const
     : registryCut?.names ?? migrations;
-  const scripts = new Map(await Promise.all(registered.map(async name => {
-    const sql = await readFile(new URL(directory + name, import.meta.url), 'utf8');
-    return [name, { sql, digest: sha256(sql) }] as const;
-  })));
+  const scripts = new Map(await Promise.all(registered.map(async name => [name, await readMigration(name)] as const)));
   await withConnection(pool, client => transaction(client, async sql => {
     await sql.query('SET LOCAL ROLE v2_owner');
     await sql.query("SELECT pg_advisory_xact_lock(171, 1)");

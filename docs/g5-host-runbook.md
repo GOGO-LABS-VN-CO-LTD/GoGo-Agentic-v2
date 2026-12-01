@@ -289,3 +289,69 @@ không cấp quyền release. Remote outcome chưa rõ thì đối chiếu ledge
 và PR trước cleanup. Replay sau published dùng cho #20 AC1.02. #20 AC1.04 cần
 ca mất phản hồi riêng. Nghiệm thu #18 AC1.01–.03 và #19 AC1.01–.02 cần Owner
 chạy trên host và lưu evidence stop, contention và quarantine.
+
+## 6. Commission G5 runtime trên Mac mini
+
+Owner duyệt host, profile, release, identity, quyền custody và cửa sổ thực thi. Dùng PostgreSQL 17 dành riêng cho deployment, có extension `vector` và ba database. Database runtime bắt đầu trắng. Hai database `temporal_persistence` và `temporal_visibility` có login cùng tên với database tương ứng. Cấp quyền sở hữu từng database cho login tương ứng và thu hồi `CONNECT`, `TEMPORARY` của `PUBLIC` trên hai database Temporal.
+
+### Cấu hình operator
+
+Dùng checkout release đã duyệt. Đặt config và secret file dưới quyền operator, mode `0600` hoặc `0400`. Dùng đường dẫn tuyệt đối. Đặt denial log, witness và HMAC key ngoài PGDATA, Temporal data và backup set dùng để restore database. Chuẩn bị thư mục custody trống mode `0700`, file key nhị phân ít nhất 32 byte và một đường dẫn witness chưa tồn tại trong thư mục riêng được bảo vệ. Giữ bản sao custody độc lập. Journal và witness do `commission` tạo.
+
+Cấu hình JSON có các trường sau.
+
+| Trường | Giá trị |
+| --- | --- |
+| `environmentId`, `rolePolicy`, `policyDigest`, `scope` | ID deployment, RolePolicy đã duyệt, digest từ `rolePolicyDigest(rolePolicy)` và Product scope đầy đủ. |
+| `identities.owner`, `identities.worker` | Mỗi binding có `subject` gồm `actorId` và `principalId`, `externalId`, `epoch`, `proofFile`, `publicKeyFile`. Dùng hai subject, identity và signing key riêng. |
+| `database` | Từng giá trị trỏ tới một file DSN PostgreSQL một dòng. Cả bộ trỏ vào cùng host, port và database runtime. Xem bảng login dưới đây. |
+| `custody` | `directory`, `witness` và `keyFile`. |
+| `inventory` | `artifact` là inventory bytes canonical và `signature` là Ed25519 detached signature nhị phân. Inventory rỗng cũng phải ký. |
+| `temporal` | `serverDbHost`, `serverDbPort` cho server trên private network, `probeDbHost`, `probeDbPort` cho operator, `frontendAddress` là `127.0.0.1:7233`, `configFile` trỏ tới `production.yaml`. `persistence` và `visibility` mỗi phần có `passwordFile` riêng và `version` lấy từ output của schema script. |
+
+| Key DSN | Login |
+| --- | --- |
+| `bootstrap` | Cluster bootstrap admin, dùng trong cửa sổ commission. |
+| `migrator` | `g5_migrate` |
+| `provision` | `g5_provision` |
+| `control` | `g5_control` |
+| `app` | `g5_exec_app` |
+| `recovery` | `g5_recovery` |
+| `verifier` | `g5_inventory_verifier` |
+
+Mỗi proof file chứa `{ claims, signature }`. Claims gồm `channel` (`cli` cho Owner, `worker` cho service worker), `externalId`, `sessionId`, `subject`, `scope`, `environmentId`, `policyDigest`, `expiresAt` theo ISO UTC. Signer được Owner duyệt ký ASCII của `canonicalDigest(claims)` bằng Ed25519. Mã hóa signature bằng base64url và lưu public key tương ứng dưới dạng PEM SPKI. Operator cài public key từ nguồn đã xác minh.
+
+Cài production inventory pin tại `/etc/gogo/brain/inventory-pin.json`, file root:root `0444` trong thư mục root:root `0755` trên read-only mount. Pin chứa `environment_id`, `inventory_digest`, `public_key_spki` và `key_id`. Áp dụng quy trình custody và ký inventory hiện hành. [Persistence runbook](persistence.md#restore-custody-and-erasure)
+
+### Khởi tạo hai schema Temporal
+
+Dùng đúng cặp image `1.32.2` với digest từ release. [Temporal pins](../src/temporal/topology.ts)
+
+Mount hai file `temporal_persistence.password` và `temporal_visibility.password` read-only. Kiểm UID của schema tool đọc được file. Chạy script cùng `temporal-sql-tool` và `psql` trên private network của PostgreSQL.
+
+```sh
+G5_TEMPORAL_DB_HOST=pg G5_TEMPORAL_DB_PORT=5432 \
+  sh deploy/g5/temporal-schema.sh /run/secrets/temporal
+```
+
+Script in version hiện có của từng database, chạy setup ở version `0.0` cho database trống và update từ cây `versioned` tương ứng. Nếu persistence đã xong mà visibility còn trắng, chạy lại cùng script và hai secret file. Script đọc version từng DB trước khi quyết định bước tiếp theo. Nếu metadata dở dang hoặc version lệch pin, dừng và giữ output cùng PGDATA để đối chiếu.
+
+### Commission và doctor
+
+```sh
+node --import tsx tools/g5-pilot.ts commission "$COMMISSION_CONFIG"
+```
+
+`commission` kiểm role graph và migration history, chạy default migration registry rồi bind deployment và hai identity bằng login provision. Recovery chỉ confirm khi đã nhận committed receipt và đọc lại gate còn đóng ở bước stage. Retry cùng input đọc lại cùng binding, custody và head. Khi log và witness thiếu một phần hoặc pin lệch, giữ cả evidence hiện có và kiểm tra với custodian.
+
+File `production.yaml` chứa credential của hai datastore. Mount file read-only ở `/etc/temporal/config/production.yaml`. Tạo file `production-dynamic.yaml` với nội dung `{}` trong cùng thư mục config. Chạy `temporal-server --root /etc/temporal --env production start` bằng image server đã pin. Frontend nghe trên interface container. Publish duy nhất `127.0.0.1:7233:7233` trên host và để các port membership, history, matching và worker trong private network.
+
+Tạo config doctor riêng chỉ có DSN `app` và `recovery` trong phần `database`, dùng proof còn hạn.
+
+```sh
+node --import tsx tools/g5-pilot.ts doctor "$DOCTOR_CONFIG"
+```
+
+Output thành công chứa deployment, hai subject, signed head, số receipt thấy qua tenant RLS và hai schema version cùng frontend health. Khi exit khác `0`, giữ tên check hỏng và xác minh đúng config, quyền, signed witness hoặc endpoint trước khi retry.
+
+Khi dừng, quiesce worker rồi stop Temporal frontend và PostgreSQL. Giữ PGDATA của cả ba database, rendered config, denial log, witness và HMAC key. Khi resume, dùng cùng release pin, chạy lại schema script và `doctor`. Nghiệm thu host thật thuộc Owner.

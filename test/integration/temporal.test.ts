@@ -41,7 +41,7 @@ import { processedDuplicateWake, replanWorkerCase } from './temporal-replan.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import type { WorkflowNotice } from '../../src/temporal/store.ts';
 import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
-import { buildSchemaTools, buildTemporalServer, buildTopologyPostgres, withTopology } from './temporal-topology.ts';
+import { buildSchemaTools, buildTemporalServer, buildTopologyPostgres, withPilotTopology, withTopology } from './temporal-topology.ts';
 import type { TemporalTopology } from './temporal-topology.ts';
 import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
 import { fastControlRetry, fastPollMs, fastStickyTimeout, fixtureGate, fixtureGateTimeouts, TEST_GOAL_WORKFLOW_TYPE,
@@ -123,6 +123,19 @@ async function eventually<T>(signal: AbortSignal, description: string, read: () 
 
 void test('production reasoning worker entry rejects expired C1 and missing required adapters before connecting',
   { timeout: 15_000 }, workerEntryStartupCase);
+
+void test('#244 Temporal schema resume and frontend readiness', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 180_000,
+}, t => withPilotTopology(t, async ({ files, temporal, stopServer }) => {
+  await files.run('commission', temporal);
+  const ready = await files.run('doctor', temporal);
+  assert.deepEqual(ready.temporal, { frontend: 'serving', versions: {
+    temporal_persistence: temporal.persistence.version, temporal_visibility: temporal.visibility.version,
+  } });
+  await stopServer();
+  await assert.rejects(files.run('doctor', temporal), /temporal_frontend/u);
+  t.diagnostic('PASS-after: both pinned schemas ready; doctor rejects stopped frontend with PostgreSQL healthy');
+}));
 
 void test('Temporal 1.32.2 and PostgreSQL durable Goal lifecycle', {
   skip: process.env.V2_TEMPORAL_IT !== '1' ? 'Run on the DEV Docker host with V2_TEMPORAL_IT=1' : false,

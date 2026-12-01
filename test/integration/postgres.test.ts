@@ -102,6 +102,8 @@ import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import { gogo, organization, personal, productB, planAuthority, planningMetadata, model, tool, isolation, args,
   effectAuthority, grant, worker } from '../contracts/fixtures.ts';
 import { legacyPlanText, legacyVectors } from '../contracts/legacy-vectors.ts';
+import { pgPilotCases } from './g5-pilot.ts';
+import { withPilotTopology } from './temporal-topology.ts';
 import { testOutboxClaims } from './e02-claims.test.ts';
 import type { DispatchWorkerInput } from './fixtures/dispatch-worker.ts';
 import { assertPolicyDenial, resolveFixtureIdentity, seedFixtureIdentity, fixtureBroker, fixtureEffectsPolicy, storeEffectGrant, bootstrap, fixtureDeployment, fixturePolicyDigest, seedDeployment, startPostgres, PG_PREPARED_CAPACITY, PGVECTOR_IMAGE, fixtureDispatchCheck, provision, storeGrant } from './pg-fixture.ts';
@@ -345,6 +347,10 @@ async function orderThrough(broker: ConnectionBroker, commands: Commands, sequen
 }
 
 const optedIn = process.env.V2_PG_IT === '1';
+void test('#244 PG17 blank runtime commission and read-only doctor', {
+  skip: !optedIn, timeout: 180_000,
+}, t => withPilotTopology(t, ctx => pgPilotCases(t, ctx.admin, ctx.files, ctx.temporal)));
+
 void test('PostgreSQL + pgvector persistence and restore', {
   skip: optedIn ? false : 'Set V2_PG_IT=1 or run npm run test:it on the DEV Docker host',
   timeout: 420_000,

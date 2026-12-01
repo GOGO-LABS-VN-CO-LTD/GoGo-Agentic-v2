@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { TestContext } from 'node:test';
 import { PassThrough, Readable } from 'node:stream';
 import { text } from 'node:stream/consumers';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
@@ -12,6 +15,10 @@ import { PERSISTENCE_DB, TEMPORAL_SCHEMA_IMAGE, TEMPORAL_SERVER_IMAGE, VISIBILIT
 import { bootstrap, CONTAINER_QUOTA, PGVECTOR_IMAGE } from './pg-fixture.ts';
 
 import { namespace } from './temporal-fixture.ts';
+import { pilotFiles } from './g5-pilot.ts';
+import { readPilotSecret } from '../../tools/g5-pilot.ts';
+import { renderTemporalConfig } from '../../tools/g5-pilot-temporal.ts';
+import type { PilotConfig } from '../../tools/g5-pilot.ts';
 
 function withStartupLogTail(wait: WaitStrategy): WaitStrategy {
   const waitUntilReady = wait.waitUntilReady.bind(wait);
@@ -173,24 +180,29 @@ export function buildSchemaTools() {
     .withWaitStrategy(withStartupLogTail(Wait.forLogMessage('schema-tool-ready')));
 }
 
-export function buildTemporalServer(tls?: FrontendTLS) {
+export function buildTemporalServer(tls?: FrontendTLS, production?: string) {
+  const environment = production ? 'production' : 'v2';
   return new LoopbackTemporal().withResourcesQuota(CONTAINER_QUOTA)
     .withEnvironment({ GOMEMLIMIT: '750MiB', GOMAXPROCS: '1' })
     .withCopyContentToContainer([
-      { target: '/etc/temporal/config/v2.yaml', content: serverConfig(tls) },
-      { target: '/etc/temporal/config/v2-dynamic.yaml', content: '{}\n' },
+      { target: '/etc/temporal/config/' + environment + '.yaml', content: production ?? serverConfig(tls) },
+      { target: '/etc/temporal/config/' + environment + '-dynamic.yaml', content: '{}\n' },
     ])
-    .withEntrypoint(['temporal-server']).withCommand(['--root', '/etc/temporal', '--env', 'v2', 'start'])
+    .withEntrypoint(['temporal-server']).withCommand(['--root', '/etc/temporal', '--env', environment, 'start'])
     .withWaitStrategy(withStartupLogTail(Wait.forListeningPorts())).withStartupTimeout(120_000);
 }
 
 type Close = () => Promise<unknown>;
 export type TemporalTopology = Awaited<ReturnType<typeof startTopology>>;
 
-export async function withTopology(use: (topology: TemporalTopology) => Promise<void>, tls?: FrontendTLS) {
+export function withTopology(use: (topology: TemporalTopology) => Promise<void>, tls?: FrontendTLS) {
+  return withShutdown(async shutdown => use(await startTopology(shutdown, tls)));
+}
+
+async function withShutdown(use: (shutdown: Close[]) => Promise<void>) {
   const shutdown: Close[] = [];
   try {
-    await use(await startTopology(shutdown, tls));
+    await use(shutdown);
   } finally {
     const failures: unknown[] = [];
     for (const close of shutdown.reverse()) {
@@ -267,4 +279,73 @@ async function startTopology(shutdown: Close[], tls?: FrontendTLS) {
     return postgresPool(url.toString(), 1);
   }
   return { admin, provision: provision.toString(), app: app.toString(), openDatabase, first, stopServer: async () => stopServer?.(), startServer };
+}
+
+type PilotTopology = Awaited<ReturnType<typeof startPilotTopology>>;
+
+export function withPilotTopology(t: TestContext, use: (topology: PilotTopology) => Promise<void>) {
+  return withShutdown(async shutdown => use(await startPilotTopology(t, shutdown)));
+}
+
+async function startPilotTopology(t: TestContext, shutdown: Close[]) {
+  const network = await new Network().start();
+  shutdown.push(() => network.stop());
+  const pg = await buildTopologyPostgres().withNetwork(network).start();
+  shutdown.push(() => pg.stop());
+  const url = pg.getConnectionUri();
+  const admin = postgresPool(url, 1);
+  shutdown.push(() => admin.end());
+
+  const passwords = {
+    [PERSISTENCE_DB]: 'persistence-fixture',
+    [VISIBILITY_DB]: 'visibility-fixture',
+  };
+  await withConnection(admin, async sql => {
+    for (const [database, password] of Object.entries(passwords)) {
+      await sql.query(`CREATE ROLE ${database} LOGIN PASSWORD '${password}'`);
+      await sql.query(`CREATE DATABASE ${database} OWNER ${database}`);
+    }
+  });
+  const script = await readFile(new URL('../../deploy/g5/temporal-schema.sh', import.meta.url), 'utf8');
+  const tools = await buildSchemaTools().withNetwork(network).withEnvironment({ G5_TEMPORAL_DB_HOST: dbHost })
+    .withCopyContentToContainer([
+      { target: '/tmp/temporal-schema.sh', content: script },
+      ...Object.entries(passwords).map(([database, content]) => ({ target: '/tmp/' + database + '.password', content })),
+    ]).start();
+  let schemaOutput: string;
+  try {
+    const persistence = await tools.exec(['/bin/sh', '/tmp/temporal-schema.sh', '/tmp', PERSISTENCE_DB]);
+    assert.equal(persistence.exitCode, 0, persistence.output);
+    const visibilityUrl = new URL(url);
+    visibilityUrl.pathname = '/' + VISIBILITY_DB;
+    const visibility = postgresPool(visibilityUrl.href, 1);
+    try {
+      await assert.rejects(withConnection(visibility, sql =>
+        sql.query('SELECT curr_version FROM public.schema_version')), /relation "public.schema_version" does not exist/u);
+    } finally { await visibility.end(); }
+    t.diagnostic('Temporal FAIL-before resume: visibility has no public.schema_version while persistence is initialized');
+    const resumed = await tools.exec(['/bin/sh', '/tmp/temporal-schema.sh', '/tmp']);
+    assert.equal(resumed.exitCode, 0, resumed.output);
+    assert.match(resumed.output, /temporal_persistence before=\d+\.\d+/u);
+    assert.match(resumed.output, /temporal_visibility before=absent/u);
+    schemaOutput = resumed.output;
+  } finally { await tools.stop(); }
+
+  const files = await pilotFiles(t, url);
+  async function storeConfig(database: keyof typeof passwords) {
+    const version = schemaOutput.match(new RegExp('^' + database + '=(\\d+\\.\\d+)$', 'mu'))?.[1];
+    assert.ok(version);
+    return { version, passwordFile: await files.file(database + '.password', passwords[database]) };
+  }
+  const temporal: PilotConfig['temporal'] = {
+    serverDbHost: dbHost, serverDbPort: 5432, probeDbHost: pg.getHost(), probeDbPort: pg.getMappedPort(5432),
+    frontendAddress: '127.0.0.1:7233', configFile: join(files.directory, 'production.yaml'),
+    persistence: await storeConfig(PERSISTENCE_DB), visibility: await storeConfig(VISIBILITY_DB),
+  };
+  await renderTemporalConfig(temporal, readPilotSecret);
+  const server = await buildTemporalServer(undefined, await readFile(temporal.configFile, 'utf8')).withNetwork(network).start();
+  const stopServer = () => server.stop();
+  shutdown.push(stopServer);
+  temporal.frontendAddress = server.getHost() + ':' + server.getMappedPort(7233);
+  return { admin, files, temporal, stopServer };
 }

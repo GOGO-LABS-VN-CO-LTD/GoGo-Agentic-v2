@@ -73,6 +73,7 @@ import { traceReadbackCases } from './trace-readback.ts';
 import { handoffTraceCase } from './handoff-trace.ts';
 import { brainSnapshotCases } from './brain-snapshots.ts';
 import { usageReportCases } from './usage-report.ts';
+import { financeScopeCases } from './finance-scope.ts';
 import { s6a1BrainCases } from './s6a1-brain.ts';
 import { brainProviderRegistryCases } from './brain-provider-registry.ts';
 import { ingressOpenApiCases } from './ingress-ipc-fixture.ts';
@@ -437,6 +438,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
   await t.test('Scoped invocation ledger usage report', subtest =>
     usageReportCases(subtest, admin, fixtureBroker(app, journal, true), journal));
+  await t.test('Scoped finance reports and exports', subtest =>
+    financeScopeCases(subtest, admin, fixtureBroker(app, journal, true), journal));
 
   const effectPolicy = fixtureEffectsPolicy(admin, journal);
 

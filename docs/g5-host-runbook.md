@@ -103,7 +103,7 @@ Mốc pilot 2 dừng tại dispatchability. Bước 3 bắt đầu lượt pilot
 Khi Owner từ chối hoặc pilot kết thúc, dừng nhận việc mới và thu hồi cả hai
 builder grant. Dùng `repositoryId` nội bộ trong output `prepare` và cùng
 config/run đã cấp grant. Owner cần quyền `grant.revoke` theo policy. Nếu
-pilot đã chạy, áp dụng quy trình stop và kiểm chứng ở bước 5.
+pilot đã chạy, áp dụng quy trình stop và kiểm chứng ở bước 5–6.
 
 ```sh
 node --import tsx tools/g5-pilot.ts revoke "$G5_PILOT_CONFIG" "$GOAL_ID" "$REPOSITORY_ID"
@@ -208,7 +208,24 @@ dùng thư mục tạm trong `~/work` để xác nhận source trước khi cài
 PEM và Docker socket chỉ ở host. Nếu guest probe thiếu sudo, sai boot/daemon
 hoặc thiếu tầm nhìn `/proc`, entry phải deny hoặc giữ quarantine nếu lỗi xảy ra sau launch.
 
-## 4. Chạy, replay và lấy receipt
+## 4. Đối chiếu claim và admission
+
+Chạy `await-claim` ở bước 2 trước khi xuất manifest ở bước 3. CLI dùng worker
+context đã xác thực (`channel: 'worker'`, role `service`) qua
+[scheduler của deployment](../src/scheduler/claim.ts). Gọi
+`Scheduler.claim(context, { queues: [{ path, planDigest, scopeEpoch }] }, requestId)`
+với `path` của plan đã duyệt sau khi Goal vào `executing` và admission mở. CLI
+giữ nguyên `requestId` khi retry cùng lượt claim.
+
+Đối chiếu claim với request đã duyệt trong `$REQ`. Kiểm đủ `path` của task
+(`scope`, `goalId`, `planId`, `taskId`), `planDigest`, `scopeEpoch` và `approvalId`.
+`export` kiểm lại `Scheduler.admit(context, claim)` và chỉ thành công khi trả `true`.
+Lưu bốn giá trị đã đối chiếu và `requestId` vào evidence của lượt chạy (`$E`).
+
+**BLOCKED trước launch** nếu thiếu route scheduler của deployment, claim trả
+`null`, binding không khớp hoặc `admit` trả `false`. Không tạo claim bằng SQL.
+
+## 5. Chạy, replay và lấy receipt
 
 Bắt đầu observer trên host trước khi chạy entry. Trong lượt chạy live, Owner
 lấy mountinfo từ guest Colima `g5` với `G5_COLIMA_BINARY` và `E` của lượt chạy.
@@ -284,7 +301,7 @@ gh api --paginate --slurp "repos/$REPO/pulls/$PR/files" >"$E/pr-files.json"
 jq -e '[.[][] | .filename] == ["g5-proof.txt"] and all(.[][]; .previous_filename == null)' "$E/pr-files.json"
 ```
 
-## 5. Reconcile lease
+## 6. Reconcile lease
 
 Nếu cần recovery, retry chính execution entry với cùng request. Entry
 tiếp tục `reconcileFinished` trên record `stopped` hoặc `exited` với cùng
@@ -300,7 +317,7 @@ và PR trước cleanup. Replay sau published dùng cho #20 AC1.02. #20 AC1.04 c
 ca mất phản hồi riêng. Nghiệm thu #18 AC1.01–.03 và #19 AC1.01–.02 cần Owner
 chạy trên host và lưu evidence stop, contention và quarantine.
 
-## 6. Commission G5 runtime trên Mac mini
+## 7. Commission G5 runtime trên Mac mini
 
 Owner duyệt host, profile, release, identity, quyền custody và cửa sổ thực thi. Dùng PostgreSQL 17 dành riêng cho deployment, có extension `vector` và ba database. Database runtime bắt đầu trắng. Hai database `temporal_persistence` và `temporal_visibility` có login cùng tên với database tương ứng. Cấp quyền sở hữu từng database cho login tương ứng và thu hồi `CONNECT`, `TEMPORARY` của `PUBLIC` trên hai database Temporal.
 
@@ -332,22 +349,22 @@ Cấu hình JSON có các trường sau.
 
 Mỗi proof file chứa `{ claims, signature }`. Claims gồm `channel` (`cli` cho Owner, `worker` cho service worker), `externalId`, `sessionId`, `subject`, `scope`, `environmentId`, `policyDigest`, `expiresAt` theo ISO UTC. Tại thời điểm kiểm tra, proof phải còn hiệu lực và còn tối đa 30 phút. Signer được Owner duyệt ký ASCII của `canonicalDigest(claims)` bằng Ed25519. Mã hóa signature bằng base64url và lưu public key tương ứng dưới dạng PEM SPKI. Operator xác minh nguồn public key trước commission lần đầu.
 
-Commission lưu SHA-256 của DER SPKI Owner vào `v2.g5_owner_key_pin` cùng lúc provision deployment và identity. Retry và doctor đối chiếu digest đã lưu. Khi nâng cấp database pilot đã commission, chạy commission một lần với public key Owner đã xác minh để thiết lập pin. Khi restore, giữ pin trong bản sao database và đối chiếu với key đã xác minh trước khi mở lại pilot.
+Commission lưu DER SPKI Owner và SHA-256 của key vào `v2.g5_owner_key_pin` cùng lúc provision deployment và identity. Với pin chỉ có digest, chạy lại commission với đúng public key đã xác minh để bổ sung DER. Doctor dùng key từ pin nếu config bỏ `publicKeyFile`. Với config cũ, doctor đối chiếu file với digest đã lưu. Các lệnh dispatch lấy key từ pin trong database. Khi restore, giữ pin trong bản sao database và đối chiếu với key đã xác minh trước khi mở lại pilot.
 
 API cho #263 là `verifyG5OwnerApproval(sql, environmentId, key, expected, proof)` trong `src/persistence/g5-owner-key.ts`. Dùng connection có quyền đọc pin và lấy `expected` từ goal, review và plan hiện hành. Owner ký off-host ASCII của `canonicalDigest(claims)`, với claims `{ goalId, reviewId, planDigest, expiresAt }`. Gửi proof `{ claims, signature }` với signature base64url và expiry còn tối đa 5 phút. Helper kiểm pin, hiệu lực, signature và sự khớp của ba ID/digest trước khi caller cho phép approve.
 
 Cài production inventory pin tại `/etc/gogo/brain/inventory-pin.json`, file root:root `0444` trong thư mục root:root `0755` trên read-only mount. Pin chứa `environment_id`, `inventory_digest`, `public_key_spki` và `key_id`. Áp dụng quy trình custody và ký inventory hiện hành. [Persistence runbook](persistence.md#restore-custody-and-erasure)
 
-Trước commission, Owner gửi public key Ed25519 PEM SPKI qua kênh đã xác minh. Operator dùng file này trong commission config. Commission lưu DER SPKI cùng digest trong pin. Với pin chỉ có digest, chạy lại commission với đúng public key để bổ sung DER. Doctor và các lệnh dispatch lấy khóa Owner từ pin trong DB. Dùng checkout và preload đã được Owner duyệt. Giữ Owner proof, DSN và đường chạy command trong môi trường operator tin cậy, tách khỏi môi trường chạy code của builder.
+Trước commission, Owner gửi public key Ed25519 PEM SPKI qua kênh đã xác minh. Dùng checkout và preload đã được Owner duyệt. Giữ Owner proof, DSN và đường chạy command trong môi trường operator tin cậy, tách khỏi môi trường chạy code của builder.
 
 ### Khởi tạo hai schema Temporal
 
 Dùng đúng cặp image `1.32.2` với digest từ release. [Temporal pins](../src/temporal/topology.ts)
 
-Build image chạy schema từ thư mục repo. Đặt `TEMPORAL_SCHEMA_IMAGE` bằng ref đầy đủ kèm digest ở liên kết trên. Image bổ sung PostgreSQL 17 client để script đọc version qua `psql`.
+Build image chạy schema từ thư mục repo. Dockerfile dùng hai image đã preload và pin digest trong [guest lockfile](../tools/trusted-admission/guest-image/inputs.lock.json). PG17 cung cấp `psql`, còn Temporal admin-tools cung cấp `temporal-sql-tool` và cây schema PostgreSQL.
 
 ```sh
-docker build --build-arg TEMPORAL_SCHEMA_IMAGE="$TEMPORAL_SCHEMA_IMAGE" \
+docker build --network=none \
   -f deploy/g5/temporal/schema-tools.Dockerfile -t g5-temporal-schema deploy/g5/temporal
 ```
 

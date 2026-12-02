@@ -92,7 +92,7 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
   assert.deepEqual(first.head, genesis);
   const ledger = () => inspect('SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal');
   const original = await ledger();
-  assert.equal(original.rows.at(-1)?.name, '0048_g5_owner_approval.sql');
+  assert.equal(original.rows.at(-1)?.name, '0051_g5_owner_approval.sql');
   const state = () => inspect(`SELECT is_open,watermark::text,head,registry_incarnation,brain_inventory_proof_id
     FROM v2.recovery_gate WHERE singleton`);
   const gate = await state();
@@ -145,11 +145,17 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
   assert.equal(doctor.environmentId, config.environmentId);
   assert.equal(doctor.policyDigest, config.policyDigest);
   assert.deepEqual(doctor.scope, scope);
+  assert.deepEqual(await run('doctor', temporal, {
+    identities: { ...config.identities, owner: { ...config.identities.owner, publicKeyFile: undefined } },
+  }), doctor);
 
   await t.test('Fable F-02 doctor and commission reject another key for the same Owner', async () => {
     const replacement = await files.binding('owner', 'owner', 'replacement-key');
     const overrides = { identities: { ...config.identities, owner: replacement } };
-    await assert.rejects(run('doctor', temporal, overrides), /owner_credential/u);
+    await assert.rejects(run('doctor', temporal, overrides), /owner_key_pin/u);
+    await assert.rejects(run('doctor', temporal, {
+      identities: { ...config.identities, owner: { ...replacement, publicKeyFile: undefined } },
+    }), /owner_credential/u);
     await assert.rejects(run('commission', temporal, overrides), /owner_key_pin/u);
     assert.deepEqual(await run('doctor', temporal), doctor);
   });

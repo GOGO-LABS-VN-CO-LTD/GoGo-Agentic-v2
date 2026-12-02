@@ -7,7 +7,7 @@ import { controllerEvent, hash, observationSchema, requestManifestSchema, requir
   rosterDigest, schemaVersion, selectRoster, sha, target } from './contract.ts';
 export { requireProtectedPolicy, requireUnchangedPolicy } from './contract.ts';
 import type { Context, Evaluation, Evidence, RequestManifest, ResultManifest } from './contract.ts';
-import { fetchObjects, fetchTargetObjects, GitHub, git, numericId, repositoryContext, runSchema } from './github.ts';
+import { fetchObjects, fetchTargetObjects, GitHub, git, isRetryableGitHubRead, numericId, ReadDeadlineReached, readTimeoutMs, repositoryContext, runSchema } from './github.ts';
 import type { Job, Run } from './github.ts';
 import { newerRequest } from './ledger.ts';
 import { inspect } from './inspect.ts';
@@ -483,22 +483,42 @@ export async function verifyExecution(gh: GitHub, revision: string, executorRunI
 /**
  * Subject of an executor run whose receipt did not verify, so the publisher can publish a
  * denial that supersedes an older success. Only a request from the authenticated protected
- * controller names the subject; anything unreadable yields null and nothing is published.
+ * controller names the subject. Binding failures yield null; transient reads propagate.
  */
-export async function executionSubject(gh: GitHub, revision: string, executorRunId: number, eventAttempt: number) {
+export async function executionSubject(gh: GitHub, revision: string,
+  event: Pick<Run, 'id' | 'run_attempt' | 'display_title'>) {
   try {
-    const run = await gh.run(executorRunId);
-    if (run.id !== executorRunId || run.run_attempt !== eventAttempt) return null;
+    const run = await gh.run(event.id);
+    if (run.id !== event.id || run.run_attempt !== 1 || event.run_attempt !== 1) return null;
     observedProducer(run, await workflow(gh, executorFile, revision), gh.context.id, 'workflow_run');
+    // The protected executor YAML names its triggering controller attempt before any suite runs.
+    // A failed matrix skips collect and may leave no gate artifacts.
+    const parent = run.status === 'completed' && run.conclusion !== 'success'
+      ? /^admission-executor\/([1-9]\d*)\/([1-9]\d*)$/.exec(run.display_title ?? '')
+      : null;
+    if (parent) {
+      // A later metadata read must name the same controller as the completion event.
+      if (run.display_title !== event.display_title) return null;
+      const controller = await gh.run(numericId.parse(Number(parent[1])));
+      if (controller.id !== Number(parent[1]) || controller.run_attempt !== Number(parent[2])) return null;
+      const { request } = await loadRequest(gh, revision, controller);
+      return requestSubject(request);
+    }
     const result = resultManifestSchema.parse(JSON.parse((await gh.artifact(run, `admission-result-${run.run_attempt}`)).text));
     const { request, payload } = await loadRequest(gh, revision, await gh.run(result.controllerArtifact.runId));
-    if (result.executor.runId !== executorRunId || result.executor.attempt !== run.run_attempt ||
+    if (result.executor.runId !== event.id || result.executor.attempt !== run.run_attempt ||
         result.nonce !== request.nonce || JSON.stringify(result.controllerArtifact) !== JSON.stringify(payload.artifact)) return null;
-    return { repositoryId: request.binding.repositoryId, target: request.binding.target,
-      candidateSha: request.binding.candidateSha, pullRequest: request.binding.pullRequest, request: request.controller };
-  } catch {
+    return requestSubject(request);
+  } catch (error) {
+    readTimeoutMs(gh.readDeadline);
+    if (error instanceof ReadDeadlineReached || isRetryableGitHubRead(error)) throw error;
     return null;
   }
+}
+
+function requestSubject(request: RequestManifest) {
+  const { repositoryId, target, candidateSha, pullRequest } = request.binding;
+  return { repositoryId, target, candidateSha, pullRequest, request: request.controller };
 }
 
 const suiteJobs = (jobs: Job[], slot: string) => jobs.filter(job => job.name === `Admission / ${slot}`);

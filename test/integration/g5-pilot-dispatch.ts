@@ -326,6 +326,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false) {
       const queue = { path, planDigest: card.planDigest, scopeEpoch: prepared.scopeEpoch };
       const requestId = canonicalDigest({ queue, taskPath: prepared.taskPath });
       assert.equal(await new Scheduler(service.broker.transactions).claim(service.context, { queues: [queue] }, requestId), null);
+      await app.end();
       assert.deepEqual(await counts(), { goals: 1, plans: 1, approvals: 1, claims: 0, builder_grants: 2 });
 
       const spec = workspaceEntry({ ...settings, scope: config.scope, ref: prepared.write.baseRef, allowedPaths: [prepared.write.file] });
@@ -498,6 +499,10 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false) {
         WHERE scope_id=$1 AND kind='revoke_grant' AND target_id=ANY($2::text[]) ORDER BY target_id`, [key, grantIds])).rows,
       grantIds.map(target_id => ({ kind: 'revoke_grant', target_id })));
       await assert.rejects(awaitClaim(), /BLOCKED dispatch\/repository/u);
+      t.diagnostic(JSON.stringify({ sha: process.env.CANDIDATE_SHA ?? null, baseSha,
+        command: 'npm run test:temporal-lifecycle:it', verdict: 'PASS-after',
+        staleDigest: { previousDigest, rejection }, beforeOrderedAdmission: null,
+        beforeClaim: { leaseGateRows: 0, leases: 0, launches: 0 }, receipt: expected }));
     } finally { await Promise.all([app.end(), observer.end()]); }
   });
 }

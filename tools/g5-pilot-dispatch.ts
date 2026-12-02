@@ -250,8 +250,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host,
       && task.allowedPaths.length === 1 && task.allowedPaths[0] === file
       && canonicalDigest(task.allowedActions) === canonicalDigest(actions)
       && plan.planning.repositories.length === 1
-      && plan.planning.repositories[0]?.repositoryId === repositoryId
-      && plan.planning.repositories[0].installationId === String(pilotTarget.installationId), 'pilot_plan_binding');
+      && plan.planning.repositories[0]?.installationId === String(pilotTarget.installationId)
+      && (!attemptVerb || plan.planning.repositories[0].repositoryId === repositoryId), 'pilot_plan_binding');
     return plan;
   };
 

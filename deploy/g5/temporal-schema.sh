@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# Run with the pinned Temporal admin-tools image and PostgreSQL client.
+# Run with the G5 schema image containing Temporal schema tools and psql.
 host=${G5_TEMPORAL_DB_HOST:?}
 port=${G5_TEMPORAL_DB_PORT:-5432}
 secrets=${1:?usage: temporal-schema.sh SECRET_DIRECTORY [temporal_persistence|temporal_visibility]}

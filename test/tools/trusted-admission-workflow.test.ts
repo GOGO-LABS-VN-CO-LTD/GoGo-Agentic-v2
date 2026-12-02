@@ -7,8 +7,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
-import { bindJobs, executionSubject, gateJob, hostGateLayouts, hostGateStep, observedProducer, verifierJobs } from '../../tools/trusted-admission/control.ts';
-import type { verifyExecution } from '../../tools/trusted-admission/control.ts';
+import { bindJobs, executionSubject, gateJob, hostGateLayouts, hostGateStep, observedProducer, verifierJobs, verifyExecution } from '../../tools/trusted-admission/control.ts';
 import { hash, policyPath, policySchema, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
 import type { RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
 import { legacyGateEvidence, requireCurrentDecisionRequest, requireLegacyPullRequest } from '../../tools/trusted-admission/e2e.ts';
@@ -16,11 +15,12 @@ import { guestResult, requireGuestImage } from '../../tools/trusted-admission/ga
 import * as e2e from '../../tools/trusted-admission/e2e.ts';
 import { fixtures } from '../../tools/trusted-admission/e2e-fixtures.ts';
 import type { CheckWrite } from '../../tools/trusted-admission/app.ts';
-import type { GitHub, Job, Run } from '../../tools/trusted-admission/github.ts';
+import { GitHub } from '../../tools/trusted-admission/github.ts';
+import type { Job, Run } from '../../tools/trusted-admission/github.ts';
 import { approvalPolicyPath, approvalPolicySchema, canonicalName, decisionSchema, ledgerName,
   ledgerSchemaVersion } from '../../tools/trusted-admission/ledger.ts';
 import type { CheckRun, Decision, Receipt } from '../../tools/trusted-admission/ledger.ts';
-import { approve, ledger, markPending, publish, revoke, sweep, withLock } from '../../tools/trusted-admission/publisher.ts';
+import { approve, ledger, markPending, onExecutorCompletion, publish, revoke, settleExecution, sweep, withLock } from '../../tools/trusted-admission/publisher.ts';
 import type { Ctx } from '../../tools/trusted-admission/publisher.ts';
 import { history, opsName, readOps } from '../../tools/trusted-admission/queue.ts';
 
@@ -193,7 +193,8 @@ inGitFixture('TA-NEW-01 executionSubject binds a real controller request by cand
   // Its HEAD stands in for the fixture's develop SHA; every other field is real.
   const revision = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
   const repositoryId = realController.repository.id;
-  const executorRun: Run = { ...realExecutor, head_sha: revision };
+  const executorRun: Run = { ...realExecutor, head_sha: revision, conclusion: 'success',
+    display_title: `admission-executor/${realController.id + 1}/1` };
   const digest = hash('policy');
   const request = (binding: Partial<RequestManifest['binding']> = {}): RequestManifest => ({
     schemaVersion, roster: [], controller: { runId: realController.id, attempt: realController.run_attempt }, nonce: hash('nonce'),
@@ -227,7 +228,7 @@ inGitFixture('TA-NEW-01 executionSubject binds a real controller request by cand
           run.id === realController.id && name === 'admission-request-1' ?
             { artifact: { runId: realController.id, attempt: 1, artifactId: 9, contentDigest: hash(requestText) }, text: requestText } : Promise.reject(new Error('unknown artifact'))),
     });
-    return executionSubject(gh, revision, executorRun.id, eventAttempt);
+    return executionSubject(gh, revision, { ...executorRun, run_attempt: eventAttempt });
   };
   assert.deepEqual(await subject({}, request()), { repositoryId, target: 'develop', candidateSha: realController.head_sha,
     request: request().controller, pullRequest: 103 });
@@ -736,17 +737,8 @@ void test('S4 App evidence records the check transition from prior_run', t => {
   });
 });
 
-async function appExpiryFixture(t: TestContext) {
-  const { repo, revision } = gitFixture(t);
-  const policyText = readFileSync(resolve(import.meta.dirname, '../..', approvalPolicyPath), 'utf8');
-  const approvalPolicy = approvalPolicySchema.parse(JSON.parse(policyText));
-  mkdirSync(dirname(join(repo, approvalPolicyPath)), { recursive: true });
-  writeFileSync(join(repo, approvalPolicyPath), policyText);
-
-  const subject = { repositoryId: 819, target: 'develop', candidateSha: sha } as const;
-  const appId = approvalPolicy.appId;
-  const pr = 82;
-  const name = canonicalName(subject.target);
+function appCheckFixture(subject: Ctx['subject'], policy: Ctx['policy'], now: Ctx['now']) {
+  const appId = policy.appId;
   const runs = new Map<number, CheckRun>();
   const save = (id: number, headSha: string, body: CheckWrite) => {
     const check = {
@@ -759,9 +751,8 @@ async function appExpiryFixture(t: TestContext) {
   };
   const list = (headSha: string, checkName: string) =>
     [...runs.values()].filter(check => check.head_sha === headSha && check.name === checkName);
-  let now = new Date('2026-11-22T00:00:00.000Z');
   const ctx: Ctx = {
-    subject, policy: approvalPolicy, now: () => now, jobDeadline: Infinity,
+    subject, policy, now, jobDeadline: Infinity,
     sleep: () => assert.fail('Unexpected wait for the writer slot'),
     fresh: () => Promise.resolve(), isLatest: () => Promise.resolve(true),
     checks: {
@@ -771,6 +762,22 @@ async function appExpiryFixture(t: TestContext) {
       update: (id, body) => save(id, runs.get(id)!.head_sha, body),
     },
   };
+  return { ctx, runs, list };
+}
+
+async function appExpiryFixture(t: TestContext) {
+  const { repo, revision } = gitFixture(t);
+  const policyText = readFileSync(resolve(import.meta.dirname, '../..', approvalPolicyPath), 'utf8');
+  const approvalPolicy = approvalPolicySchema.parse(JSON.parse(policyText));
+  mkdirSync(dirname(join(repo, approvalPolicyPath)), { recursive: true });
+  writeFileSync(join(repo, approvalPolicyPath), policyText);
+
+  const subject = { repositoryId: 819, target: 'develop', candidateSha: sha } as const;
+  const appId = approvalPolicy.appId;
+  const pr = 82;
+  const name = canonicalName(subject.target);
+  let now = new Date('2026-11-22T00:00:00.000Z');
+  const { ctx, runs, list } = appCheckFixture(subject, approvalPolicy, () => now);
   const active = hash('protected policy');
   const proposed = hash('proposed policy');
   const receipt: Receipt = {
@@ -998,6 +1005,11 @@ void test('GOGO-82 T2 executor enables KVM in its own step before the host gate 
   assert.match(step, /^ {10}ADMISSION_SLOT: \$\{\{ matrix\.slot \}\}$/m);
 });
 
+void test('#281 fail-fast is enabled for the executor suite matrix', () => {
+  const { jobs } = parse(workflowText('executor')) as { jobs: { suite: { strategy: { 'fail-fast': boolean } } } };
+  assert.equal(jobs.suite.strategy['fail-fast'], true);
+});
+
 void test('TAS4-F-01 the E2E roster is the protected policy.json roster: every shard is required, none is listed twice', t => {
   const file = new URL('../../tools/trusted-admission/policy.json', import.meta.url);
   const all = (JSON.parse(readFileSync(file, 'utf8')) as { roster: { slot: string }[] }).roster.map(gate => gate.slot);
@@ -1032,16 +1044,18 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
         baseSha: revision, mergeBaseSha: 'f'.repeat(40), candidateSha: realController.head_sha, policySha: revision, policyVersion: 1,
         policyDigest: digest, targetDigest: digest, proposedDigest: digest, policyChanged: false } };
   };
-  type Suite = { slot: string; ok: boolean; record?: Record<string, unknown> | null };
+  type Suite = { slot: string; ok: boolean; cancelled?: true; record?: Record<string, unknown> | null };
   let layout = hostedSuite;
-  const suite = (index: number, { slot, ok }: Suite): Job => ({
+  const suite = (index: number, { slot, ok, cancelled }: Suite): Job => ({
     id: 500 + index, run_id: executorRun.id, run_attempt: 1, head_sha: revision, name: `Admission / ${slot}`,
-    check_run_url: `${api}/check-runs/${700 + index}`, status: 'completed', conclusion: ok ? 'success' : 'failure',
-    steps: suiteSteps(layout, ok ? 'success' : 'failure'),
+    check_run_url: `${api}/check-runs/${700 + index}`, status: 'completed',
+    conclusion: cancelled ? 'cancelled' : ok ? 'success' : 'failure',
+    steps: cancelled ? [] : suiteSteps(layout, ok ? 'success' : 'failure'),
   });
-  const negative = (manifest: RequestManifest, suites: Suite[], fixtureBinding = manifest.binding, executor: Partial<Run> = {}) => {
+  const github = (manifest: RequestManifest, suites: Suite[], executor: Partial<Run>, controller: Partial<Run> = {}) => {
+    const controllerRun = { ...realController, ...controller };
     const requestText = JSON.stringify(manifest);
-    const controllerArtifact = { runId: realController.id, attempt: 1, artifactId: 9, contentDigest: hash(requestText) };
+    const controllerArtifact = { runId: controllerRun.id, attempt: 1, artifactId: 9, contentDigest: hash(requestText) };
     const records = new Map<string, string>(suites.flatMap((entry, index) => !entry.ok || entry.record === null ? [] : [[
       `admission-job-1-${entry.slot}`, JSON.stringify({ executor: { runId: executorRun.id, attempt: 1 }, requestArtifact: controllerArtifact,
         nonce: manifest.nonce, checkRunId: 700 + index, slot: entry.slot, measuredSha: null, observation: null, ...entry.record }),
@@ -1050,24 +1064,28 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
       'actions/workflows/trusted-admission-controller.yml': realController.workflow_id,
       'actions/workflows/trusted-admission-executor.yml': realExecutor.workflow_id,
     };
-    const gh = Object.assign(Object.create(null) as GitHub, {
+    return Object.assign(Object.create(GitHub.prototype) as GitHub, {
       context: { id: repositoryId, api: 'https://api.github.com', repository: 'example/repository' },
-      json: (path: string) => registered[path] ?
-        Promise.resolve({ id: registered[path], path: path.replace('actions/workflows/', '.github/workflows/'), state: 'active' }) :
-        Promise.reject(new Error(`unexpected metadata read ${path}`)),
-      run: (id: number) => Promise.resolve(id === executorRun.id ? { ...executorRun, ...executor } :
-        id === realController.id ? realController : Promise.reject(new Error('unknown run'))),
+      json: (path: string) => {
+        if (path === `actions/runs/${executorRun.id}`) return Promise.resolve({ ...executorRun, ...executor });
+        if (path === `actions/runs/${controllerRun.id}`) return Promise.resolve(controllerRun);
+        if (registered[path]) {
+          return Promise.resolve({ id: registered[path], path: path.replace('actions/workflows/', '.github/workflows/'), state: 'active' });
+        }
+        return Promise.reject(new Error(`unexpected metadata read ${path}`));
+      },
       jobs: () => Promise.resolve([{ ...suite(90, { slot: 'x', ok: true }), name: 'plan' }, ...suites.map((entry, index) => suite(index, entry))]),
       artifact: (run: Run, name: string) => {
-        const text = run.id === realController.id && name === 'admission-request-1' ? requestText :
+        const text = run.id === controllerRun.id && name === 'admission-request-1' ? requestText :
           run.id === executorRun.id ? records.get(name) : undefined;
         return text === undefined ? Promise.reject(new Error('Missing, ambiguous or foreign run artifact')) :
-          Promise.resolve({ artifact: run.id === realController.id ? controllerArtifact :
+          Promise.resolve({ artifact: run.id === controllerRun.id ? controllerArtifact :
             { runId: run.id, attempt: 1, artifactId: 8, contentDigest: hash(text) }, text });
       },
     });
-    return e2e.proofNegative(gh, revision, executorRun.id, fixtureBinding);
   };
+  const negative = (manifest: RequestManifest, suites: Suite[], fixtureBinding = manifest.binding, executor: Partial<Run> = {}) =>
+    e2e.proofNegative(github(manifest, suites, executor), revision, executorRun.id, fixtureBinding);
   const full = manifestFor('full');
   const slots = policy.roster.map(gate => gate.slot);
   const allBut = (failed: string): Suite[] => slots.map(slot => ({ slot, ok: slot !== failed }));
@@ -1088,6 +1106,53 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
   // "Executor is not successful" alone proves nothing: no gate ran, so no record names the request.
   await assert.rejects(negative(full, slots.map(slot => ({ slot, ok: false }))), /No executor gate record binds this attempt/);
   await assert.rejects(negative(full, []), /No executor gate record binds this attempt/);
+  const display_title = runName(workflowText('executor'), { event: { workflow_run: realController } });
+  assert.equal(display_title, `admission-executor/${realController.id}/1`);
+  const completion = (gh: GitHub, settle: Parameters<typeof onExecutorCompletion>[2], eventAttempt = 1) => onExecutorCompletion(
+    () => verifyExecution(gh, revision, executorRun.id, eventAttempt),
+    () => executionSubject(gh, revision, { ...executorRun, display_title, run_attempt: eventAttempt }),
+    settle,
+  );
+  const failFast = (green: boolean): Suite[] => slots.map((slot, index) => ({
+    slot, ok: index === 1 && green, ...(index >= (green ? 2 : 1) ? { cancelled: true } : {}),
+  }));
+  const approvalPolicy = approvalPolicySchema.parse(JSON.parse(readFileSync(resolve(import.meta.dirname, '../..', approvalPolicyPath), 'utf8')));
+  const subject = { repositoryId, target: 'develop', candidateSha: realController.head_sha } as const;
+  const name = canonicalName(subject.target);
+  for (const [conclusion, green] of [['failure', true], ['failure', false], ['cancelled', false], ['timed_out', false]] as const) {
+    const gh = github(full, failFast(green), { display_title, conclusion });
+    const { ctx, list } = appCheckFixture(subject, approvalPolicy, () => new Date('2026-11-22T00:00:00.000Z'));
+    assert.equal((await markPending(ctx, full.controller, 103))?.reason, 'admission request pending');
+    await assert.rejects(verifyExecution(gh, revision, executorRun.id, 1), /Executor is not successful/);
+    const outcome = await completion(gh, async (bound, receipt, denial) => {
+      assert.deepEqual(bound, { ...subject, pullRequest: 103, request: full.controller });
+      await settleExecution(ctx, bound, receipt, denial);
+    });
+    assert.equal(outcome, 'denied', `${conclusion}, green slot: ${green}`);
+    const [check] = list(subject.candidateSha, name);
+    assert.equal(check?.conclusion, 'failure');
+    assert.ok(check.output.summary);
+    const { request, pullRequest, reason } = decisionSchema.parse(JSON.parse(check.output.summary));
+    assert.deepEqual([request, pullRequest, reason], [full.controller, 103, 'receipt verification failed']);
+  }
+  const unexpectedSettle = () => assert.fail('Unbound executor must not publish');
+  const otherHead = 'c'.repeat(40);
+  const otherController = { id: realController.id + 1, head_sha: otherHead, display_title: `admission-request/104/${otherHead}` };
+  const otherRequest = { ...full, controller: { ...full.controller, runId: otherController.id },
+    binding: { ...full.binding, pullRequest: 104, candidateSha: otherController.head_sha } };
+  const otherTitle = `admission-executor/${otherController.id}/1`;
+  const retitled = github(otherRequest, failFast(false), { display_title: otherTitle }, otherController);
+  assert.deepEqual(await executionSubject(retitled, revision, { ...executorRun, display_title: otherTitle }),
+    { ...subject, candidateSha: otherHead, pullRequest: 104, request: otherRequest.controller });
+  assert.equal(await completion(retitled, unexpectedSettle), 'nothing', 'changed title cannot deny another PR');
+  for (const gh of [
+    github(full, failFast(false), { display_title, head_branch: 'feature/x' }),
+    github(full, failFast(false), { display_title, run_attempt: 2 }),
+    github(full, failFast(false), { display_title: `admission-executor/${realController.id}/2` }),
+    github(full, failFast(false), { display_title }, { workflow_id: 1 }),
+    github(full, failFast(false), { display_title }, { head_sha: 'c'.repeat(40) }),
+  ]) assert.equal(await completion(gh, unexpectedSettle), 'nothing');
+  assert.equal(await completion(github(full, failFast(false), { display_title }), unexpectedSettle, 2), 'nothing');
   // A record that names another request cannot stand in for the subject.
   await assert.rejects(negative(full, allBut(slots[0]!).map(entry => ({ ...entry, record: { nonce: hash('other') } }))),
     /Executor gate artifact binding mismatch/);
@@ -1230,6 +1295,22 @@ function workflowExpression(expression: string) {
         take(')');
         return typeof subject === 'string' && typeof prefix === 'string' && subject.toLowerCase().startsWith(prefix.toLowerCase());
       }
+      if (token === 'format') {
+        take('(');
+        const template = any();
+        assert.ok(typeof template === 'string');
+        const args: unknown[] = [];
+        while (tokens[at] === ',') {
+          take(',');
+          args.push(any());
+        }
+        take(')');
+        return template.replace(/\{(\d+)\}/g, (_, index: string) => {
+          const arg = args[Number(index)];
+          assert.ok(typeof arg === 'string' || typeof arg === 'number');
+          return String(arg);
+        });
+      }
       assert.match(token, /^(github|inputs|needs)\./);
       return token.split('.').reduce<unknown>((entry, key) => (entry as Record<string, unknown> | null)?.[key] ?? null, context);
     };
@@ -1334,7 +1415,7 @@ void test('#137 completion of a skipped controller cannot start executor, observ
   });
   const completed = (producer: string, display_title: string, conclusion = 'success') => ({
     ref, run_attempt: '1', event_name: 'workflow_run',
-    event: { workflow_run: { path: `.github/workflows/trusted-admission-${producer}.yml`, conclusion, display_title } },
+    event: { workflow_run: { path: `.github/workflows/trusted-admission-${producer}.yml`, conclusion, display_title, id: 123, run_attempt: 1 } },
   });
   const assertRouting = (executorText: string) => {
     const plan = jobCondition(executorText, 'plan');
@@ -1354,6 +1435,7 @@ void test('#137 completion of a skipped controller cannot start executor, observ
       assert.equal(plan(parent), startsPlan, name);
       assert.equal(publish(parent), marksPending, name);
       const child = completed('executor', runName(executorText, parent));
+      assert.equal(child.event.workflow_run.display_title, startsPlan ? 'admission-executor/123/1' : 'Trusted admission executor skipped');
       assert.equal(observe(child), startsPlan, name);
       assert.equal(publish(child), startsPlan, name);
     }

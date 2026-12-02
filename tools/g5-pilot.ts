@@ -140,11 +140,11 @@ export async function provisionPilot(pool: ConnectionPool, config: PilotConfig, 
     requireCheck(deployment.rows[0]?.environment_id === config.environmentId
       && deployment.rows[0].policy_digest === config.policyDigest, 'deployment_binding');
     await check('owner_key_pin', async () => {
+      const pin = [config.environmentId, g5OwnerSpkiDigest(ownerKey), ownerKey.export({ format: 'der', type: 'spki' })];
       await sql.query(`INSERT INTO v2.g5_owner_key_pin (environment_id,spki_digest,spki) VALUES ($1,$2,$3)
-        ON CONFLICT (singleton) DO UPDATE SET spki=EXCLUDED.spki
-        WHERE g5_owner_key_pin.spki IS NULL AND g5_owner_key_pin.environment_id=EXCLUDED.environment_id
-          AND g5_owner_key_pin.spki_digest=EXCLUDED.spki_digest`,
-      [config.environmentId, g5OwnerSpkiDigest(ownerKey), ownerKey.export({ format: 'der', type: 'spki' })]);
+        ON CONFLICT DO NOTHING`, pin);
+      await sql.query(`UPDATE v2.g5_owner_key_pin SET spki=$3
+        WHERE singleton AND spki IS NULL AND environment_id=$1 AND spki_digest=$2`, pin);
       await requireG5OwnerKeyPin(sql, config.environmentId, ownerKey);
     });
 
@@ -303,11 +303,15 @@ async function readyCustody(config: PilotConfig, app: ConnectionPool, observer: 
   return { journal, head };
 }
 
-export function identityResolver(config: PilotConfig, app: ConnectionPool, journal: FileDenialJournal, observer: ConnectionPool) {
+export function identityResolver(config: PilotConfig, app: ConnectionPool, journal: FileDenialJournal, observer: ConnectionPool,
+  useDoctorKeyFile = false) {
   return async (role: 'owner' | 'worker') => check(role + '_principal', async () => {
-    const key = role === 'owner' ? await check('owner_key_pin', () =>
+    const verifyDoctorKeyFile = role === 'owner' && useDoctorKeyFile && config.identities.owner.publicKeyFile !== undefined;
+    const key = role === 'owner' && !verifyDoctorKeyFile ? await check('owner_key_pin', () =>
       withConnection(observer, sql => readG5OwnerKey(sql, config.environmentId))) : undefined;
     const auth = await verifiedIdentity(config, role, key);
+    if (verifyDoctorKeyFile) await check('owner_key_pin', () =>
+      withConnection(observer, sql => requireG5OwnerKeyPin(sql, config.environmentId, auth.key)));
     const broker = new PrincipalBroker(app, journal, config, auth.verify);
     const context = await broker.resolve(auth.proof, config.scope);
     const binding = config.identities[role];
@@ -321,7 +325,7 @@ export function identityResolver(config: PilotConfig, app: ConnectionPool, journ
 
 export async function readPilotReadiness(config: PilotConfig, app: ConnectionPool, observer: ConnectionPool) {
   const { journal, head } = await readyCustody(config, app, observer);
-  const resolve = identityResolver(config, app, journal, observer);
+  const resolve = identityResolver(config, app, journal, observer, true);
   const owner = await resolve('owner');
   const worker = await resolve('worker');
   const receiptCount = await check('receipt_reader', () => owner.broker.transactions.run(owner.context,

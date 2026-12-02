@@ -15,8 +15,8 @@ import {
 } from './ledger.ts';
 import type { Approval, ApprovalPolicy, Attempt, CheckRun, Decision, DecideOptions, Entry, Receipt, Revocation, Subject,
 } from './ledger.ts';
-import { history, jobTimeoutMinutes, readOps, recordDecision, requireLease, UnknownWrite, unresolvedIntents,
-  withSubjectLock } from './queue.ts';
+import { history, jobTimeoutMinutes, journalDuplicateFixture, readOps, recordDecision, requireLease, UnknownWrite,
+  unresolvedIntents, withSubjectLock } from './queue.ts';
 import type { Held, Operation } from './queue.ts';
 
 /**
@@ -41,6 +41,7 @@ type Canonical = { run: CheckRun; decision: Decision | null };
 type Recovery = { acknowledged: CheckRun; previous: CheckRun };
 const canonicalExternalId = 'canonical';
 const retiredExternalId = 'retired';
+const duplicateFixtureLabel = 'trusted-admission-fixture';
 const draftPending = 'PR is a draft; waiting for ready_for_review';
 const acknowledgedCanonicalIds = new WeakMap<Ctx, number>();
 
@@ -147,6 +148,12 @@ async function write(ctx: Ctx, existing: CheckRun | undefined, decision: Decisio
   return back;
 }
 
+function matchesCanonicalReadBack(ctx: Ctx, run: CheckRun, back: CheckRun): boolean {
+  return back.id === run.id && authenticCheck(back, ctx.policy.appId, ctx.subject, run.name, ctx.checks.repoApi) &&
+    back.status === run.status && back.conclusion === run.conclusion && back.external_id === canonicalExternalId &&
+    back.output.summary === run.output.summary;
+}
+
 /** Lower every canonical check to a blocking result; create one if none exists. */
 export async function lower(ctx: Ctx, reason: string, meta: Pick<DecideOptions, 'request' | 'pullRequest'> = {},
   recovery?: Recovery,
@@ -170,9 +177,7 @@ export async function lower(ctx: Ctx, reason: string, meta: Pick<DecideOptions, 
       JSON.stringify(decision?.request) === JSON.stringify(meta.request);
     if (run.status === status && run.conclusion === conclusion && decision && !decision.admit && pendingUnchanged) {
       const back = await ctx.checks.get(run.id);
-      if (back.id !== run.id || !authenticCheck(back, ctx.policy.appId, ctx.subject, run.name, ctx.checks.repoApi) ||
-          back.status !== status || back.conclusion !== conclusion || back.external_id !== canonicalExternalId ||
-          back.output.summary !== run.output.summary) throw new Error('Lowered check read-back failed');
+      if (!matchesCanonicalReadBack(ctx, run, back)) throw new Error('Lowered check read-back failed');
       await recordDecision(ctx, back, decision);
       last = decision;
       continue;
@@ -340,6 +345,78 @@ export const revokeInputSchema = z.strictObject({
 });
 export const reconcileInputSchema = z.strictObject({ pull_request: z.string().regex(/^[1-9]\d{0,9}$/), candidate_sha: sha });
 
+async function requireDuplicateFixturePR(gh: GitHub, revision: string, subject: Subject, pullRequest: number) {
+  await control.requireCurrentDevelop(gh, revision);
+  const repository = z.object({ id: z.literal(subject.repositoryId) });
+  const pr = z.object({
+    number: z.literal(pullRequest), state: z.literal('open'), title: z.string(),
+    base: z.object({ ref: z.literal('develop'), repo: repository }), head: z.object({ sha, repo: repository }),
+    labels: z.array(z.object({ name: z.string() })),
+  }).safeParse(await gh.json(`pulls/${pullRequest}`));
+  if (!pr.success) throw new Error('Duplicate fixture requires an open PR into develop in this repository');
+  if (pr.data.head.sha !== subject.candidateSha) throw new Error('Duplicate fixture PR head changed');
+  if (!pr.data.title.includes('DO NOT MERGE')) throw new Error('Duplicate fixture title must contain DO NOT MERGE');
+  if (!pr.data.labels.some(label => label.name === duplicateFixtureLabel)) {
+    throw new Error(`Duplicate fixture requires the ${duplicateFixtureLabel} label`);
+  }
+}
+
+async function duplicateFixture(ctx: Ctx, pullRequest: number, requireBinding: () => Promise<void>) {
+  if (ctx.policy.appId !== 5861007) throw new Error('Duplicate fixture requires App 5861007');
+  await requireBinding();
+  const digestOf = (run: CheckRun) => hash(JSON.stringify(checkRunSchema.parse(run)));
+  const name = canonicalName(ctx.subject.target);
+  const exactUrl = (run: CheckRun) => run.url === `${ctx.checks.repoApi}/check-runs/${run.id}`;
+  const requireOriginal = async (id: number, digest: string) => {
+    const original = await ctx.checks.get(id);
+    if (digestOf(original) !== digest) throw new Error('BLOCKED: duplicate fixture original check changed');
+  };
+  return journalDuplicateFixture(ctx, pullRequest, async () => {
+    const { canonical } = await canonicalChecks(ctx);
+    const a = canonical[0];
+    if (canonical.length !== 1 || !a?.decision?.admit || a.decision.pullRequest !== pullRequest ||
+        a.run.status !== 'completed' || a.run.conclusion !== 'success' || !exactUrl(a.run)) {
+      throw new Error('Duplicate fixture requires exactly one authenticated canonical success for this PR');
+    }
+    const originalDigest = digestOf(a.run);
+    await requireOriginal(a.run.id, originalDigest);
+    const decision = decisionSchema.parse({ ...decide(null, [], ctx.policy, ctx.subject, ctx.now(), {
+      pullRequest, denial: 'Owner duplicate fixture',
+    }), generation: a.decision.generation + 1 });
+    return { originalId: a.run.id, originalDigest, decision };
+  }, async (proof, requirePostLease) => {
+    const { originalId, originalDigest, decision } = proof;
+    const body = canonicalBody(ctx, decision);
+    const matchesFailure = (run: CheckRun, id: number) => run.id === id && run.id > originalId && exactUrl(run) &&
+      authenticCheck(run, ctx.policy.appId, ctx.subject, name, ctx.checks.repoApi) &&
+      run.external_id === body.external_id && run.status === 'completed' && run.conclusion === 'failure' &&
+      run.output.title === body.title && run.output.summary === body.summary;
+    const { canonical } = await canonicalChecks(ctx);
+    await requireOriginal(originalId, originalDigest);
+    const original = canonical.find(({ run }) => run.id === originalId);
+    if (!original || digestOf(original.run) !== originalDigest) {
+      throw new Error('BLOCKED: duplicate fixture original check is not visible');
+    }
+    let failure: CheckRun;
+    if (requirePostLease) {
+      if (canonical.length !== 1) throw new Error('BLOCKED: canonical set changed before duplicate fixture POST');
+      await requireBinding();
+      requirePostLease();
+      failure = await ctx.checks.create(ctx.subject.candidateSha, body).catch(() => {
+        throw new Error('BLOCKED: duplicate fixture POST outcome unknown');
+      });
+    } else {
+      const observed = canonical.find(({ run }) => matchesFailure(run, run.id));
+      if (canonical.length !== 2 || !observed) throw new Error('BLOCKED: duplicate fixture POST outcome unknown');
+      failure = observed.run;
+    }
+    if (!matchesFailure(failure, failure.id) || !matchesFailure(await ctx.checks.get(failure.id), failure.id)) {
+      throw new Error('BLOCKED: duplicate fixture failure read-back does not match');
+    }
+    await requireOriginal(originalId, originalDigest);
+  });
+}
+
 export type Dispatch = { runId: number; runAttempt: number; eventName: string; actorId: number; actor: string;
   triggeringActor: string; senderId: number };
 
@@ -479,8 +556,17 @@ async function inspectSweep(ctx: Ctx, activePolicyDigest: string, currentBase?: 
   const { canonical } = await canonicalChecks(ctx);
   const [current] = canonical;
   if (!current) return { result: 'absent' };
-  if (canonical.length > 1 || !current.decision) {
-    return { result: 'lowered', reason: 'ambiguous canonical check; reconcile required' };
+  const ambiguous = { result: 'lowered', reason: 'ambiguous canonical check; reconcile required' } as const;
+  if (canonical.length > 1) {
+    if (canonical.some(({ run, decision }) =>
+      run.status !== 'completed' || run.conclusion !== 'failure' || decision?.admit !== false)) return ambiguous;
+    for (const { run } of canonical) {
+      if (!matchesCanonicalReadBack(ctx, run, await ctx.checks.get(run.id))) return ambiguous;
+    }
+    return { result: 'kept' };
+  }
+  if (!current.decision) {
+    return ambiguous;
   }
   const { run, decision } = current;
   const waitingForReview = run.status === 'queued' && run.conclusion === null && decision.reason === draftPending;
@@ -499,7 +585,8 @@ export async function sweep(ctx: Ctx, activePolicyDigest: string, currentBase?: 
   const inspect = () => inspectSweep(ctx, activePolicyDigest, currentBase);
   const preview = await inspect().then(state => ({ state }), (error: unknown) => ({ error }));
   // An interrupted writer still requires fail-closed recovery, even if the canonical looks valid.
-  if ('state' in preview && preview.state.result !== 'lowered' && !unresolvedIntents(await readOps(ctx)).length) {
+  if ('state' in preview && preview.state.result !== 'lowered' &&
+      !unresolvedIntents(await readOps(ctx)).some(({ op }) => op.operation !== 'duplicate-fixture')) {
     return preview.state.result;
   }
   let result: SweepState['result'] = 'absent';
@@ -552,8 +639,8 @@ export function settleExecution(ctx: Ctx, subject: ExecutionSubject, receipt: Re
 /**
  * Executor completion. Only a verification failure turns into a denial for the subject the
  * protected controller named; a publish failure (read-back, ambiguity, moved state) propagates.
- * An executor that died before writing its receipt names no subject, but the pending mark
- * written at controller completion already holds the subject denied (TA3-F-04).
+ * A failed matrix can name its subject through the protected controller even without a receipt.
+ * If the subject cannot be authenticated, the controller's pending mark holds it denied (TA3-F-04).
  */
 export async function onExecutorCompletion(
   verify: () => Promise<Receipt>, subjectOf: () => Promise<ExecutionSubject | null>,
@@ -765,9 +852,11 @@ export async function main(appKey: string) {
       else report('pending:', await markPending(ctx, pending.request, pending.pullRequest, pending.draft));
       return;
     }
+    // Leave time for the CLI to report the error before Actions terminates the job.
+    const subjectReads = new GitHub(jobDeadline - 1_000);
     const outcome = await onExecutorCompletion(
       () => control.verifyExecution(gh, revision, run.id, run.run_attempt),
-      () => control.executionSubject(gh, revision, run.id, run.run_attempt),
+      () => retryRead(() => control.executionSubject(subjectReads, revision, run), sleep, jobDeadline),
       settle,
     );
     if (outcome === 'nothing') report('nothing to publish:', { executorRunId: run.id });
@@ -805,6 +894,13 @@ export async function main(appKey: string) {
       const parsed = revokeInputSchema.parse({ ...fields, kind: kindInput || 'ci-policy' });
       await revoke(ctxFor(parsed.candidate_sha, branch, null), parsed.approval_id, approverId, parsed.kind);
       report('approval revoked:', { approvalId: parsed.approval_id });
+    } else if (operation === 'duplicate-fixture') {
+      if (targetInput !== 'develop') throw new Error('Duplicate fixture targets develop only');
+      const parsed = reconcileInputSchema.parse(fields);
+      const pullRequest = Number(parsed.pull_request);
+      const ctx = ctxFor(parsed.candidate_sha, branch, pullRequest);
+      const result = await duplicateFixture(ctx, pullRequest, () => requireDuplicateFixturePR(gh, revision, ctx.subject, pullRequest));
+      report('duplicate fixture:', { ...ctx.subject, pullRequest, result });
     } else if (operation === 'reconcile') {
       const parsed = reconcileInputSchema.parse(fields);
       const pullRequest = Number(parsed.pull_request);

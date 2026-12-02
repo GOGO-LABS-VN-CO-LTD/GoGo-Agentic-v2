@@ -30,9 +30,10 @@ import { ownerContext, workerContext } from '../integration/temporal-fixture.ts'
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'g5-dispatch-')));
 after(() => rmSync(root, { recursive: true, force: true }));
 const repository = join(root, 'repo');
-execFileSync('git', ['clone', '--quiet', '--shared', '--no-checkout', '.', repository]);
+execFileSync('git', ['init', '--quiet', '--initial-branch=main', '--object-format=sha1', repository]);
+execFileSync('git', ['-C', repository, '-c', 'user.name=Pilot fixture', '-c', 'user.email=fixture@example.invalid',
+  'commit', '--quiet', '--allow-empty', '--no-gpg-sign', '-m', 'Fixture sandbox base']);
 const baseSha = execFileSync('git', ['-C', repository, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-execFileSync('git', ['-C', repository, 'update-ref', 'refs/heads/main', baseSha]);
 
 function identity(subject: typeof owner) {
   return { subject, externalId: subject.actorId, epoch, proofFile: 'unused', publicKeyFile: 'unused' };
@@ -121,7 +122,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   let revokeAfterClaim = false;
   let goals = setup === 'empty' ? 0 : 1;
   let saved: Record<string, unknown> | undefined;
-  let session = workerContext.sessionId;
+  let workerSession = workerContext;
   let responses = 0;
   const create = new Error('Goal creation reached');
   const sql: Sql = {
@@ -191,7 +192,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   const host: Parameters<typeof runPilotDispatch>[1] = {
     recovery: () => Promise.resolve(pool), journal, control: () => Promise.resolve(pool),
     resolve(role) {
-      const context = role === 'owner' ? ownerContext : session === workerContext.sessionId ? workerContext : { ...workerContext, sessionId: session };
+      const context = role === 'owner' ? ownerContext : workerSession;
       return Promise.resolve({ context, broker: { transactions, environmentId: config.environmentId, policyDigest: deployment.policyDigest,
         head: () => Promise.resolve(head), join: () => assert.fail('unexpected policy transaction'),
         bind: () => assert.fail('unexpected settings bind'), recordDenial: () => assert.fail('unexpected policy receipt'),
@@ -212,7 +213,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     claim: () => runPilotDispatch(deployment, host, ['await-claim', path.goalId, approval.planDigest, String(epoch)]),
     attempt: (verb: string, ...args: string[]) => runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host,
       [verb, path.goalId, approval.planDigest, String(epoch), ...args]),
-    changeSession: () => { session = 'different-worker-session'; },
+    changeSession: () => { workerSession = { ...workerContext, sessionId: 'different-worker-session' }; },
     review: () => runPilotDispatch(deployment, host, ['review', path.goalId]),
     approve: (claims = decision, signature?: string) => runPilotDispatch(deployment, host,
       ['approve', claims.goalId, claims.reviewId, claims.planDigest, claims.expiresAt, ...(signature === undefined ? [] : [signature])]),

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { after, test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { Connection } from '@temporalio/client';
-import { canonicalDigest, canonicalize, planBytes, planDigest } from '../../src/contracts/digests.ts';
+import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { sandboxPublishArguments } from '../../src/contracts/execution.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
@@ -42,7 +42,7 @@ const rolePolicy = RolePolicySchema.parse({ version: 1, policyId: 'pilot-policy'
 const store = { version: '1.0', passwordFile: 'unused' };
 const config: PilotConfig = {
   environmentId: 'pilot-fixture', scope: gogo, rolePolicy, policyDigest: rolePolicyDigest(rolePolicy),
-  identities: { owner: identity(owner), worker: identity(worker) }, database: { app: 'unused', recovery: 'unused' },
+  identities: { owner: identity(owner), worker: identity(worker) }, database: { app: 'unused', doctor: 'unused', recovery: 'unused' },
   custody: { directory: root, witness: 'unused', keyFile: 'unused' }, inventory: { artifact: 'unused', signature: 'unused' },
   temporal: { frontendAddress: '127.0.0.1:7233', configFile: 'unused', serverDbHost: 'pg', serverDbPort: 5432,
     probeDbHost: '127.0.0.1', probeDbPort: 5432, persistence: store, visibility: store },
@@ -89,7 +89,7 @@ const ticket = { reviewId, owner, sessionId: ownerContext.sessionId, membershipE
   plan: { path, digest: approval.planDigest, confirmationDigest: approval.planDigest, taskId: null,
     manifestDigest: canonicalDigest('manifest'), revision: plan.revision }, buttons: [button] };
 const signed = (claims = decision, key = ownerKey.privateKey) =>
-  sign(null, Buffer.from(canonicalize(1, claims)), key).toString('base64url');
+  sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), key).toString('base64url');
 
 configurePilotDispatch({
   grant: () => Promise.resolve(undefined), intake: emptyGoalIntake,
@@ -99,7 +99,7 @@ configurePilotDispatch({
   notifyWorkflow: () => assert.fail('unexpected workflow notification'),
 });
 
-function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review', policy = rolePolicy) {
+function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review', policy = rolePolicy, pinKey = ownerKey.publicKey) {
   let revoked = false;
   let revokeAfterClaim = false;
   let goals = setup === 'empty' ? 0 : 1;
@@ -109,6 +109,11 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   const sql: Sql = {
     query(statement, parameters) {
       const rows = (): Record<string, unknown>[] => {
+        if (statement.includes('v2.g5_owner_key_pin')) {
+          assert.deepEqual(parameters, [config.environmentId]);
+          const spki = pinKey.export({ format: 'der', type: 'spki' });
+          return [{ spki, spki_digest: sha256(spki) }];
+        }
         if (statement.includes('pg_try_advisory_lock')) return [{ locked: true }];
         if (statement.includes('pg_advisory_unlock')) return [];
         if (statement.includes('v2.control_grant')) return [{ allowed: !revoked || parameters?.[1] !== repo.grantId }];
@@ -164,7 +169,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   t.mock.method(PolicyGate.prototype, 'authorizeIn', () => Promise.resolve());
   const deployment = { ...config, rolePolicy: policy, policyDigest: rolePolicyDigest(policy) };
   const host: Parameters<typeof runPilotDispatch>[1] = {
-    recovery: pool, journal, control: () => Promise.resolve(pool), ownerApprovalKey: () => Promise.resolve(ownerKey.publicKey),
+    recovery: () => Promise.resolve(pool), journal, control: () => Promise.resolve(pool),
     resolve(role) {
       const context = role === 'owner' ? ownerContext : workerContext;
       return Promise.resolve({ context, broker: { transactions, environmentId: config.environmentId, policyDigest: deployment.policyDigest,
@@ -254,11 +259,19 @@ void test('Fable F-01 requires an Owner signature bound to the goal, review, dig
 
 void test('Fable F-01 rejects expired and overlong signed approvals', async t => {
   const pilot = fixture(t, 'review');
-  for (const timestamp of [Date.now() - 1_000, Date.now() + 16 * 60_000]) {
+  for (const timestamp of [Date.now() - 1_000, Date.now() + 6 * 60_000]) {
     const claims = { ...decision, expiresAt: new Date(timestamp).toISOString() };
-    await assert.rejects(pilot.approve(claims, signed(claims)), blocked('owner_approval_expiry'));
+    await assert.rejects(pilot.approve(claims, signed(claims)), blocked('owner_approval_signature'));
   }
   assert.equal(pilot.responses(), 0);
+});
+
+void test('approve reads the commission pin through the control connection', async t => {
+  const replacement = generateKeyPairSync('ed25519');
+  const pilot = fixture(t, 'review', rolePolicy, replacement.publicKey);
+  await assert.rejects(pilot.approve(decision, signed()), blocked('owner_approval_signature'));
+  await pilot.approve(decision, signed(decision, replacement.privateKey));
+  assert.equal(pilot.responses(), 1);
 });
 
 void test('Fable F-01 consumes a signed review only once', async t => {

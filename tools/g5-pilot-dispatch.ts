@@ -1,9 +1,7 @@
-import { verify } from 'node:crypto';
-import type { KeyObject } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client, Connection } from '@temporalio/client';
 import { z } from 'zod';
-import { canonicalDigest, canonicalize, planDigest } from '../src/contracts/digests.ts';
+import { canonicalDigest, planDigest } from '../src/contracts/digests.ts';
 import { PlanVersionSchema } from '../src/contracts/domain.ts';
 import type { PlanTask, PlanVersion } from '../src/contracts/domain.ts';
 import { sandboxPublishArguments } from '../src/contracts/execution.ts';
@@ -17,6 +15,7 @@ import type { PlanPath } from '../src/contracts/scope.ts';
 import { workspaceEntry } from '../src/execution/internal/worktrees.ts';
 import { assertControlGrant, Commands, loadPlan, readGoalHead } from '../src/persistence/commands.ts';
 import type { CommandAuthority, GoalArtifactIntake } from '../src/persistence/commands.ts';
+import { readG5OwnerKey, verifyG5OwnerApproval } from '../src/persistence/g5-owner-key.ts';
 import { goalResource, ingressRequest, operationRegistry } from '../src/persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../src/persistence/ingress-policy.ts';
 import { Recovery } from '../src/persistence/journal.ts';
@@ -33,10 +32,6 @@ import type { OwnerNoticeReceiver } from '../src/temporal/worker.ts';
 import type { PilotConfig } from './g5-pilot.ts';
 
 const maxBuilderGrantLifetimeMs = 24 * 60 * 60_000;
-const maxOwnerApprovalLifetimeMs = 15 * 60_000;
-const ownerApprovalSchema = z.strictObject({ goalId: id, reviewId: z.uuid(), planDigest: digest, expiresAt: timestamp });
-const signatureSchema = z.base64url().length(86);
-
 export const pilotDispatchSchema = z.strictObject({
   runId: id, createdAt: timestamp, grantExpiresAt: timestamp, namespace: id, agentId: id,
   approvalCapabilityId: id, repository: z.string().min(1), tenantRoot: z.string().min(1), worktreeRoot: z.string().min(1),
@@ -96,9 +91,8 @@ type Identity = {
 type Host = {
   resolve(role: 'owner' | 'worker'): Promise<Identity>;
   control(): Promise<ConnectionPool>;
-  recovery: ConnectionPool;
+  recovery(): Promise<ConnectionPool>;
   journal: FileDenialJournal;
-  ownerApprovalKey(): Promise<KeyObject>;
 };
 
 const commandRead = { purpose: 'command', action: 'read' } as const;
@@ -115,17 +109,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host,
   const path = pilotPlanPath(config, settings.runId);
   const goalPath = { scope: path.scope, goalId: path.goalId };
   requirePilot(verb === 'prepare' || goalId === path.goalId, 'pilot_goal');
-  const signedApproval = verb === 'approve' ? await verifyOwnerApproval() : undefined;
-  async function verifyOwnerApproval() {
-    const claims = ownerApprovalSchema.safeParse({ goalId, reviewId, planDigest: confirmation, expiresAt }).data;
-    const encoded = signatureSchema.safeParse(signature).data;
-    requirePilot(claims && encoded, 'owner_approval_signature');
-    const remaining = Date.parse(claims.expiresAt) - Date.now();
-    requirePilot(remaining > 0 && remaining <= maxOwnerApprovalLifetimeMs, 'owner_approval_expiry');
-    const key = await host.ownerApprovalKey();
-    requirePilot(verify(null, Buffer.from(canonicalize(1, claims)), key, Buffer.from(encoded, 'base64url')), 'owner_approval_signature');
-    return claims;
-  }
+  let signedApproval: { reviewId: string; planDigest: string; expiresAt: string } | undefined;
   const needsWorker = verb === 'prepare' || verb === 'await-claim';
   const owner = verb === 'await-claim' ? undefined : await host.resolve('owner');
   const worker = needsWorker ? await host.resolve('worker') : undefined;
@@ -163,7 +147,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host,
       const result = await lock.query('SELECT pg_try_advisory_lock(hashtextextended($1, 245)) AS locked', [path.goalId]);
       requirePilot(result.rows[0]?.locked === true, 'prepare_in_progress');
       try {
-        return await run(new PolicyAdmin(owner!.broker, mutation, new Recovery(host.recovery, host.journal)));
+        return await run(new PolicyAdmin(owner!.broker, mutation, new Recovery(await host.recovery(), host.journal)));
       } finally { await lock.query('SELECT pg_advisory_unlock(hashtextextended($1, 245))', [path.goalId]); }
     });
   }
@@ -379,7 +363,20 @@ export async function runPilotDispatch(config: PilotConfig, host: Host,
     }
     if (verb === 'approve') {
       try {
-        return await gogoGoal(reviews, owner!.context, ['approve', path.goalId, reviewId!, confirmation!]);
+        requirePilot(owner!.context.channel === 'cli', 'cli_owner_approval');
+        const claims = { goalId, reviewId, planDigest: confirmation, expiresAt };
+        return await reviews.respond(owner!.context, goalPath, z.uuid().parse(reviewId), { kind: 'approve' }, {
+          kind: 'cli', digest: digest.parse(confirmation), task: false,
+          async verify(currentReviewId) {
+            const expected = { goalId: path.goalId, reviewId: currentReviewId, planDigest: planDigest(plan) };
+            const control = await host.control();
+            await permitted('owner_approval_signature', () => withConnection(control, async sql => {
+              const key = await readG5OwnerKey(sql, config.environmentId);
+              await verifyG5OwnerApproval(sql, config.environmentId, key, expected, { claims, signature });
+            }));
+            signedApproval = { ...expected, expiresAt: expiresAt! };
+          },
+        });
       } catch (error) {
         if (error instanceof Error && ['grant_unavailable', 'grant_invalid_or_expired'].includes(error.message)) {
           throw new PilotBlocked('approve/owner-review');

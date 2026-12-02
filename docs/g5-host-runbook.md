@@ -2,8 +2,9 @@
 
 Một request `start/codex/builder` đã duyệt, một linked worktree, một file `g5-proof.txt`.
 Owner giữ custody của approval, worker attestation, Codex login và GitHub App.
-Chạy trên Mac mini bằng `gogo-exec` (UID 502), từ thư mục gốc của checkout
-candidate nằm ngoài `~/work`, với Node 22 theo `package.json`. Dừng ở bước có
+Chạy CLI pilot trên Mac mini bằng `gogo-runtime`. Chạy execution preload từ
+bước 3 bằng `gogo-exec` (UID 502), từ checkout candidate nằm ngoài `~/work`.
+Dùng Node 22 theo `package.json`. Dừng ở bước có
 **BLOCKED** cho tới khi hạ tầng hoặc quyền tương ứng sẵn sàng.
 
 ## 1. Chuẩn bị một task pilot
@@ -24,7 +25,8 @@ approval và execution route, cùng notice adapter có ACK bền vững. Adapter
 critique phải dùng lại bằng chứng cho cùng digest khi retry. Dùng Temporal
 namespace đã đăng ký riêng cho pilot vì control queue được phân theo product.
 `prepare` cần proof Owner và worker đã xác thực,
-app/recovery DSN và control DSN. Commission pilot 1 cấp membership
+DSN app, doctor, recovery và control. `approve` dùng DSN control để đọc pin.
+Commission pilot 1 cấp membership
 `g5-readiness`. Deployment phải cấp quyền nghiệp vụ cho Goal create/read,
 plan publish, review open/respond, root grant issuance và ordered admission
 trước lượt chạy. Owner cần sẵn grant riêng `approve/owner-review` cho plan.
@@ -51,24 +53,26 @@ trên card.
 node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts review "$G5_PILOT_CONFIG" "$GOAL_ID"
 ```
 
-Trên máy riêng, Owner nhập `GOAL_ID`, `REVIEW_ID` và `PLAN_DIGEST` từ card đã
-kiểm tra. Đặt `OWNER_KEY_FILE` thành đường dẫn tới Ed25519 private key dành
-riêng cho pilot approval trên máy đó và `REVIEW_EXPIRES_AT` thành `expiresAt`
-của card. Export năm biến trước khi ký. Ví dụ dùng hạn 10 phút hoặc hạn của
-card nếu card hết hạn sớm hơn.
+Trên máy riêng, từ checkout release đã duyệt, Owner nhập `GOAL_ID`, `REVIEW_ID`
+và `PLAN_DIGEST` từ card đã kiểm tra. Đặt `OWNER_KEY_FILE` thành đường dẫn tới
+Ed25519 private key tương ứng với public key đã pin lúc commission. Đặt
+`REVIEW_EXPIRES_AT` thành `expiresAt` của card. Export năm biến trước khi ký.
+Ví dụ dùng hạn 5 phút hoặc hạn của card nếu card hết hạn sớm hơn.
 
 ```sh
-node --input-type=module <<'NODE'
+node --import tsx --input-type=module <<'NODE'
 import { sign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { canonicalDigest } from './src/contracts/digests.ts';
 const { GOAL_ID, REVIEW_ID, PLAN_DIGEST, REVIEW_EXPIRES_AT, OWNER_KEY_FILE } = process.env;
 if (!(GOAL_ID && REVIEW_ID && PLAN_DIGEST && REVIEW_EXPIRES_AT && OWNER_KEY_FILE)) throw new Error('missing signing inputs');
 const now = Date.now();
-const deadline = Math.min(Date.parse(REVIEW_EXPIRES_AT), now + 10 * 60_000);
+const deadline = Math.min(Date.parse(REVIEW_EXPIRES_AT), now + 5 * 60_000);
 if (!(deadline > now)) throw new Error('review expired');
 const expiresAt = new Date(deadline).toISOString();
-const payload = JSON.stringify({ expiresAt, goalId: GOAL_ID, planDigest: PLAN_DIGEST, reviewId: REVIEW_ID });
-const signature = sign(null, Buffer.from(payload, 'utf8'), readFileSync(OWNER_KEY_FILE)).toString('base64url');
+const claims = { goalId: GOAL_ID, reviewId: REVIEW_ID, planDigest: PLAN_DIGEST, expiresAt };
+const payload = Buffer.from(canonicalDigest(claims), 'ascii');
+const signature = sign(null, payload, readFileSync(OWNER_KEY_FILE)).toString('base64url');
 process.stdout.write(JSON.stringify({ expiresAt, signature }) + '\n');
 NODE
 ```
@@ -106,6 +110,8 @@ node --import tsx tools/g5-pilot.ts revoke "$G5_PILOT_CONFIG" "$GOAL_ID" "$REPOS
 ```
 
 Đối chiếu hai ref trong `revoked` với `builderGrants` từ output `prepare`.
+Kiểm tra hai dòng `revoke_grant` tương ứng trong denial ledger. Retry
+`await-claim` cùng binding phải trả `BLOCKED dispatch/repository`.
 Giữ nguyên tham số khi retry để dùng lại cùng định danh thu hồi.
 
 ## 3. Operator xuất manifest và chuẩn bị host
@@ -360,19 +366,18 @@ Owner duyệt host, profile, release, identity, quyền custody và cửa sổ t
 
 ### Cấu hình operator
 
-Dùng checkout release đã duyệt. Đặt config và secret file dưới quyền operator, mode `0600` hoặc `0400`. Dùng đường dẫn tuyệt đối. Đặt denial log, witness và HMAC key ngoài PGDATA, Temporal data và backup set dùng để restore database. Chuẩn bị thư mục custody trống mode `0700`, file key nhị phân ít nhất 32 byte và một đường dẫn witness chưa tồn tại trong thư mục riêng được bảo vệ. Giữ bản sao custody độc lập. Journal và witness do `commission` tạo.
+Chạy `commission` và `doctor` từ checkout đã duyệt bằng tài khoản hệ thống `gogo-runtime`. Tài khoản này sở hữu config, secret và public-key file, mode `0600` hoặc `0400`. Dùng đường dẫn tuyệt đối. Đặt thư mục denial journal, witness và HMAC key ngoài `~/work` của `gogo-runtime` và `/Users/gogo-exec/work` chia sẻ vào VM G5, bao gồm cả đích khi phân giải symlink. Giữ custody ngoài PGDATA, Temporal data và backup set dùng để restore database. Chuẩn bị thư mục custody trống mode `0700`, file key nhị phân ít nhất 32 byte và một đường dẫn witness chưa tồn tại trong thư mục riêng được bảo vệ. Giữ bản sao custody độc lập. Journal và witness do `commission` tạo.
 
 Cấu hình JSON có các trường sau.
 
 | Trường | Giá trị |
 | --- | --- |
 | `environmentId`, `rolePolicy`, `policyDigest`, `scope` | ID deployment, RolePolicy đã duyệt, digest từ `rolePolicyDigest(rolePolicy)` và Product scope đầy đủ. |
-| `identities.owner`, `identities.worker` | Mỗi binding có `subject` gồm `actorId` và `principalId`, `externalId`, `epoch`, `proofFile`, `publicKeyFile`. Dùng hai subject, identity và signing key riêng. |
-| `database` | Từng giá trị trỏ tới một file DSN PostgreSQL một dòng. Cả bộ trỏ vào cùng host, port và database runtime. Xem bảng login dưới đây. |
+| `identities.owner`, `identities.worker` | Mỗi binding có `subject` gồm `actorId` và `principalId`, `externalId`, `epoch` và `proofFile`. Worker luôn cần `publicKeyFile`. Owner chỉ cần trường này lúc commission. Dùng hai subject, identity và signing key riêng. |
+| `database` | Từng giá trị trỏ tới file DSN PostgreSQL một dòng có username và password. Cả bộ trỏ vào cùng host loopback (`127.0.0.1`, `[::1]` hoặc `localhost`), port và database runtime. Bỏ query params và fragment khỏi DSN. Dùng percent-encoding cho ký tự đặc biệt trong password. Commission gửi SCRAM-SHA-256 verifier khi tạo role. |
 | `custody` | `directory`, `witness` và `keyFile`. |
 | `inventory` | `artifact` là inventory bytes canonical và `signature` là Ed25519 detached signature nhị phân. Inventory rỗng cũng phải ký. |
-| `ownerApprovalKeyId` | SHA-256 dạng hex của Ed25519 public key DER SPKI. Bắt buộc cho pilot dispatch approval. |
-| `temporal` | `serverDbHost`, `serverDbPort` cho server trên private network, `probeDbHost`, `probeDbPort` cho operator, `frontendAddress` là `127.0.0.1:7233`, `configFile` trỏ tới `production.yaml`. `persistence` và `visibility` mỗi phần có `passwordFile` riêng và `version` lấy từ output của schema script. |
+| `temporal` | `serverDbHost`, `serverDbPort` cho server trên private network. `probeDbHost` nhận `127.0.0.1`, `::1` hoặc `localhost`. Dùng `probeDbPort` và `frontendAddress` loopback (ví dụ `127.0.0.1:7233`). `configFile` trỏ tới `production.yaml`. Mỗi phần `persistence` và `visibility` có `version` lấy từ schema script, `passwordFile` dành cho commission và `probePasswordFile` dành cho doctor. |
 
 | Key DSN | Login |
 | --- | --- |
@@ -383,19 +388,17 @@ Cấu hình JSON có các trường sau.
 | `app` | `g5_exec_app` |
 | `recovery` | `g5_recovery` |
 | `verifier` | `g5_inventory_verifier` |
+| `doctor` | `g5_doctor`, chỉ đọc recovery gate và Owner key pin |
 
-Mỗi proof file chứa `{ claims, signature }`. Claims gồm `channel` (`cli` cho Owner, `worker` cho service worker), `externalId`, `sessionId`, `subject`, `scope`, `environmentId`, `policyDigest`, `expiresAt` theo ISO UTC. Signer được Owner duyệt ký ASCII của `canonicalDigest(claims)` bằng Ed25519. Mã hóa signature bằng base64url và lưu public key tương ứng dưới dạng PEM SPKI. Operator cài public key từ nguồn đã xác minh.
+Mỗi proof file chứa `{ claims, signature }`. Claims gồm `channel` (`cli` cho Owner, `worker` cho service worker), `externalId`, `sessionId`, `subject`, `scope`, `environmentId`, `policyDigest`, `expiresAt` theo ISO UTC. Tại thời điểm kiểm tra, proof phải còn hiệu lực và còn tối đa 30 phút. Signer được Owner duyệt ký ASCII của `canonicalDigest(claims)` bằng Ed25519. Mã hóa signature bằng base64url và lưu public key tương ứng dưới dạng PEM SPKI. Operator xác minh nguồn public key trước commission lần đầu.
+
+Commission lưu SHA-256 của DER SPKI Owner vào `v2.g5_owner_key_pin` cùng lúc provision deployment và identity. Retry và doctor đối chiếu digest đã lưu. Khi nâng cấp database pilot đã commission, chạy commission một lần với public key Owner đã xác minh để thiết lập pin. Khi restore, giữ pin trong bản sao database và đối chiếu với key đã xác minh trước khi mở lại pilot.
+
+API cho #263 là `verifyG5OwnerApproval(sql, environmentId, key, expected, proof)` trong `src/persistence/g5-owner-key.ts`. Dùng connection có quyền đọc pin và lấy `expected` từ goal, review và plan hiện hành. Owner ký off-host ASCII của `canonicalDigest(claims)`, với claims `{ goalId, reviewId, planDigest, expiresAt }`. Gửi proof `{ claims, signature }` với signature base64url và expiry còn tối đa 5 phút. Helper kiểm pin, hiệu lực, signature và sự khớp của ba ID/digest trước khi caller cho phép approve.
 
 Cài production inventory pin tại `/etc/gogo/brain/inventory-pin.json`, file root:root `0444` trong thư mục root:root `0755` trên read-only mount. Pin chứa `environment_id`, `inventory_digest`, `public_key_spki` và `key_id`. Áp dụng quy trình custody và ký inventory hiện hành. [Persistence runbook](persistence.md#restore-custody-and-erasure)
 
-Trước khi commission cho pilot dispatch, Owner xuất public key dạng DER
-SPKI từ máy riêng và gửi fingerprint SHA-256 qua kênh đã xác minh. Operator
-cài đúng public key tại `/etc/gogo/g5/owner-approval.spki`, owner root, mode
-`0444`. Đặt `/etc/gogo` và `/etc/gogo/g5` dưới quyền root, mode `0755`.
-Ghi cùng fingerprint vào `ownerApprovalKeyId` trong commission config và
-dispatch config. Dùng checkout và preload đã được Owner duyệt. Giữ Owner
-proof, DSN và đường chạy command trong môi trường operator tin cậy, tách
-khỏi môi trường chạy code của builder.
+Trước commission, Owner gửi public key Ed25519 PEM SPKI qua kênh đã xác minh. Operator dùng file này trong commission config. Commission lưu DER SPKI cùng digest trong pin. Với pin chỉ có digest, chạy lại commission với đúng public key để bổ sung DER. Doctor và các lệnh dispatch lấy khóa Owner từ pin trong DB. Dùng checkout và preload đã được Owner duyệt. Giữ Owner proof, DSN và đường chạy command trong môi trường operator tin cậy, tách khỏi môi trường chạy code của builder.
 
 ### Khởi tạo hai schema Temporal
 
@@ -419,6 +422,8 @@ docker run --rm --network "$PG_NETWORK" -e G5_TEMPORAL_DB_HOST=pg \
 
 Script in version hiện có của từng database, chạy setup ở version `0.0` cho database trống và update từ cây `versioned` tương ứng. Nếu persistence đã xong mà visibility còn trắng, chạy lại cùng script và hai secret file. Script đọc version từng DB trước khi quyết định bước tiếp theo. Nếu metadata dở dang hoặc version lệch pin, dừng và giữ output cùng PGDATA để đối chiếu.
 
+Sau khi tạo schema, bootstrap operator tạo hai login `temporal_persistence_probe` và `temporal_visibility_probe` với password riêng. Dùng `\password` trong `psql` với `password_encryption = 'scram-sha-256'` để đặt password. Với mỗi login, cấp `CONNECT` vào database tương ứng, rồi trong database đó cấp `USAGE` trên schema `public` và `SELECT` trên `public.schema_version`. Giữ hai login độc lập với các role sở hữu datastore và lưu password vào hai file probe.
+
 ### Commission và doctor
 
 ```sh
@@ -429,7 +434,7 @@ node --import tsx tools/g5-pilot.ts commission "$COMMISSION_CONFIG"
 
 File `production.yaml` chứa credential của hai datastore. Mount file read-only ở `/etc/temporal/config/production.yaml`. Tạo file `production-dynamic.yaml` với nội dung `{}` trong cùng thư mục config. Chạy `temporal-server --root /etc/temporal --env production start` bằng image server đã pin. Frontend nghe trên interface container. Publish duy nhất `127.0.0.1:7233:7233` trên host và để các port membership, history, matching và worker trong private network.
 
-Tạo config doctor riêng chỉ có DSN `app` và `recovery` trong phần `database`, dùng proof còn hạn.
+Tạo config doctor riêng với DSN `app` để kiểm tra receipt qua tenant RLS, DSN `doctor` để đọc gate và pin, hai `probePasswordFile` để đọc schema version và proof còn hạn.
 
 ```sh
 node --import tsx tools/g5-pilot.ts doctor "$DOCTOR_CONFIG"
@@ -438,3 +443,5 @@ node --import tsx tools/g5-pilot.ts doctor "$DOCTOR_CONFIG"
 Output thành công chứa deployment, hai subject, signed head, số receipt thấy qua tenant RLS và hai schema version cùng frontend health. Khi exit khác `0`, giữ tên check hỏng và xác minh đúng config, quyền, signed witness hoặc endpoint trước khi retry.
 
 Khi dừng, quiesce worker rồi stop Temporal frontend và PostgreSQL. Giữ PGDATA của cả ba database, rendered config, denial log, witness và HMAC key. Khi resume, dùng cùng release pin, chạy lại schema script và `doctor`. Nghiệm thu host thật thuộc Owner.
+
+Suite PostgreSQL + pgvector giữ timeout tổng 15 phút. Khi Fable kiểm tra lần tăng từ 7 lên 15 phút, lượt đỏ vẫn tiếp tục qua các bước restore và job của head `9279cc6` hoàn tất sau 5 phút 4 giây.

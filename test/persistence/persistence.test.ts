@@ -39,7 +39,7 @@ void test('V2-014 preserves the S2 recovery cut when registering S3', async () =
     '0036_brain_consume_peer_binding.sql', '0037_brain_claim_peer_binding.sql', '0038_goal_evidence_bindings.sql',
     '0039_company_goal_evidence.sql', '0040_v1_import_history.sql', '0041_v1_import_history_write.sql',
     '0042_v1_import_receipt_guard.sql', '0043_v1_import_write_guard.sql', '0044_g5_execution_recovery.sql',
-    '0045_scheduler_claims.sql']);
+    '0045_scheduler_claims.sql', '0046_g5_owner_key_pin.sql', '0047_g5_owner_key_pin_rls.sql', '0048_g5_owner_approval.sql']);
   assert.deepEqual(recovery014Migrations, [...migrations.slice(0, migrations.indexOf('0026_policy.sql') + 1), '0027_policy_recovery.sql']);
   const recovery = await readFile(new URL('../../migrations/0027_policy_recovery.sql', import.meta.url), 'utf8');
   assert.equal(recovery.trim().split(';').filter(Boolean).length, 1);

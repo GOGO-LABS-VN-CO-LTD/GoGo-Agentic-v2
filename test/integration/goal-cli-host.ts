@@ -1,7 +1,9 @@
 import { openGoalDeployment } from '../../src/entry/goal-services.ts';
 import { sha256 } from '../../src/contracts/digests.ts';
 import { deny } from '../../src/contracts/scope.ts';
-import type { PlanPath } from '../../src/contracts/scope.ts';
+import type { PlanVersion } from '../../src/contracts/domain.ts';
+import type { PlanDigests } from '../../src/contracts/admission.ts';
+import { fixtureReviewFor } from '../fixtures/critique.ts';
 import type { GrantRef } from '../../src/contracts/expansion.ts';
 import type { GoalCliDeployment } from '../../src/entry/goal-config.ts';
 import type { CommandAuthority } from '../../src/persistence/commands.ts';
@@ -19,8 +21,8 @@ export type GoalCliFixtureConfig = {
   grants: Record<string, GrantRef | undefined>;
   temporal?: { address: string; namespace: string };
   review?: {
-    path: PlanPath;
-    bindings: Awaited<ReturnType<CommandAuthority['resolvePlanDigests']>>;
+    candidate: PlanVersion;
+    digests: PlanDigests;
     decision: Awaited<ReturnType<NonNullable<CommandAuthority['authorizeReviewDecision']>>>;
   };
 };
@@ -49,8 +51,8 @@ export async function fixtureGoalDeployment(
   const review = config.review;
   const authority: CommandAuthority | undefined = review && {
     resolvePlanDigests: (_context, path) => {
-      if (path.goalId !== review.path.goalId || path.planId !== review.path.planId) return deny('fixture_plan_unregistered');
-      return Promise.resolve(review.bindings);
+      if (path.goalId !== review.candidate.path.goalId || path.planId !== review.candidate.path.planId) return deny('fixture_plan_unregistered');
+      return Promise.resolve({ ...review.digests, review: fixtureReviewFor(review.candidate) });
     },
     resolveDecision: () => deny('fixture_direct_decision_unavailable'),
     resolveReplan: () => deny('fixture_replan_unavailable'),

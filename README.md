@@ -28,6 +28,11 @@ The host module exports a default factory returning `GoalCliDeployment`. Call
 `openGoalDeployment` from `./goal-services.ts` with the app PostgreSQL URI, Temporal address
 and namespace, pinned Ed25519 session public key, deployment policy, denial journal,
 grant resolver, artifact intake and the command authority for Owner approvals.
+Never embed a password-bearing PostgreSQL URI in the binding source. Read the URI at
+runtime from a host-owned secret file outside the release tree with mode `0600`.
+The build sets the compiled deployment module to mode `0600`.
+Subscribe to the Node diagnostics channel `gogo.goal.failure` in a trusted host
+preload and write its records to the host's private diagnostic sink.
 The CLI owns its PostgreSQL pool and Temporal connection. The binding's optional
 `close` releases resources opened by its factory. Module imports resolve from the
 installed location. The host controls the release directory and Node startup environment.

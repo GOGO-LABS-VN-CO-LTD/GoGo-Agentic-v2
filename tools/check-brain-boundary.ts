@@ -226,6 +226,7 @@ function moduleAllowed(path: string, specifier: string, adapter: boolean, resolv
   }
   return adapter || brokerModules.get(path)?.has(specifier) || applicationPackages.has(specifier) || (specifier === 'node:net' && localSockets.has(path))
     || (specifier === 'node:module' && path === 'src/persistence/postgres.ts')
+    || (specifier === 'node:diagnostics_channel' && path === 'src/entry/goal.ts')
     || (specifier === 'node:os' && path === 'src/entry/execution-config.ts');
 }
 

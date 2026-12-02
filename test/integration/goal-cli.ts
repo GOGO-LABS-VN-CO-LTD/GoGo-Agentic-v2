@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -48,8 +48,8 @@ function sessionProof(ticket: GoalCliFixtureConfig['sessionTicket'], expired = f
   return { claims, signature };
 }
 
-async function runNpm(cwd: string, script: string, argv: readonly string[], input = '') {
-  const child = spawn('npm', ['run', script, '--', ...argv], {
+async function runChild(cwd: string, executable: string, argv: readonly string[], input = '') {
+  const child = spawn(executable, argv, {
     cwd, detached: true,
     env: { ...process.env, NODE_OPTIONS: '', npm_config_offline: 'true', npm_config_node_options: '' },
   });
@@ -60,7 +60,7 @@ async function runNpm(cwd: string, script: string, argv: readonly string[], inpu
   const closed = new Promise<number | null>((resolve, reject) => {
     child.once('error', reject);
     child.once('close', (status, signal) => {
-      if (signal) reject(new Error(script + ' terminated by ' + signal));
+      if (signal) reject(new Error(executable + ' terminated by ' + signal));
       else resolve(status);
     });
   });
@@ -78,27 +78,41 @@ async function runNpm(cwd: string, script: string, argv: readonly string[], inpu
   }
 }
 
+function runNpm(cwd: string, script: string, argv: readonly string[], input = '') {
+  return runChild(cwd, 'npm', ['run', script, '--', ...argv], input);
+}
+
+function stageGoal(cwd: string) {
+  for (const file of ['package.json', 'tsconfig.json', 'tsconfig.build.json', 'src', 'tools/install-goal-binding.ts']) {
+    cpSync(join(repo, file), join(cwd, file), { recursive: true });
+  }
+  symlinkSync(join(repo, 'node_modules'), join(cwd, 'node_modules'), 'dir');
+}
+
 async function invoke(argv: readonly string[], config?: GoalCliFixtureConfig, proof?: unknown) {
   const cwd = mkdtempSync(join(tmpdir(), 'v2-goal-cli-'));
   try {
-    cpSync(join(repo, 'package.json'), join(cwd, 'package.json'));
-    cpSync(join(repo, 'src'), join(cwd, 'src'), { recursive: true });
-    symlinkSync(join(repo, 'node_modules'), join(cwd, 'node_modules'), 'dir');
+    stageGoal(cwd);
     if (config) {
-      const { sessionTicket, ...binding } = config;
+      const { sessionTicket, postgresUri, ...binding } = config;
       const fixture = new URL('./goal-cli-host.ts', import.meta.url).href;
       const settings = JSON.stringify({ ...binding, sessionPublicKey: publicKey.export({ type: 'spki', format: 'pem' }) });
       const modulePath = join(cwd, 'host-binding.mts');
+      const secretFile = join(cwd, 'pg-secret');
+      writeFileSync(secretFile, postgresUri, { mode: 0o600 });
       writeFileSync(modulePath,
         `import { fixtureGoalDeployment } from ${JSON.stringify(fixture)};\n`
-        + `export default () => fixtureGoalDeployment(${settings});\n`, { mode: 0o600 });
-      mkdirSync(join(cwd, 'tools'));
-      cpSync(join(repo, 'tools/install-goal-binding.ts'), join(cwd, 'tools/install-goal-binding.ts'));
+        + `import { appendFileSync, readFileSync } from "node:fs";\n`
+        + `import { channel } from "node:diagnostics_channel";\n`
+        + `channel("gogo.goal.failure").subscribe(record => appendFileSync("diagnostics", JSON.stringify(record) + "\\n", { mode: 0o600 }));\n`
+        + `export default () => fixtureGoalDeployment({ ...${settings}, postgresUri: readFileSync(${JSON.stringify(secretFile)}, "utf8") });\n`, { mode: 0o600 });
       const install = await runNpm(cwd, 'install:goal-binding', [modulePath]);
       assert.equal(install.status, 0, install.stderr);
       if (proof === undefined) proof = sessionProof(sessionTicket);
     }
-    return await runNpm(cwd, 'goal', argv, proof ? JSON.stringify(proof) : '');
+    const child = await runNpm(cwd, 'goal', argv, proof ? JSON.stringify(proof) : '');
+    const log = join(cwd, 'diagnostics');
+    return { ...child, diagnostics: existsSync(log) ? readFileSync(log, 'utf8') : '' };
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
@@ -106,7 +120,7 @@ async function invoke(argv: readonly string[], config?: GoalCliFixtureConfig, pr
 
 async function succeed(argv: readonly string[], config: GoalCliFixtureConfig): Promise<unknown> {
   const child = await invoke(argv, config);
-  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.status, 0, child.stderr + child.diagnostics);
   return JSON.parse(child.stdout.trimEnd().split('\n').at(-1)!);
 }
 
@@ -132,6 +146,53 @@ export async function goalCliStartupCases() {
   await refuse(createArgs, 'cli_session_required', config, sessionProof(config.sessionTicket, true));
   await refuse(createArgs, 'cli_session_required', config, sessionProof(config.sessionTicket, false, 'different-deployment'));
   await refuse(createArgs, 'cli_session_required', config, null);
+}
+
+export async function goalCliReleaseCase() {
+  const cwd = mkdtempSync(join(tmpdir(), 'v2-goal-release-'));
+  try {
+    stageGoal(cwd);
+    const secret = 'postgresql://fixture:release-test-password@localhost/fixture';
+    const key = publicKey.export({ type: 'spki', format: 'pem' });
+    writeFileSync(join(cwd, 'pg-secret'), secret, { mode: 0o600 });
+    const modulePath = join(cwd, 'host.mts');
+    writeFileSync(modulePath, `
+import { readFileSync, appendFileSync } from 'node:fs';
+import { channel } from 'node:diagnostics_channel';
+import { DatabaseError } from 'pg';
+import { openGoalDeployment } from './goal-services.ts';
+channel('gogo.goal.failure').subscribe(record => appendFileSync('diagnostics', JSON.stringify(record) + '\\n', { mode: 0o600 }));
+export default async function load() {
+  const postgresUri = readFileSync('pg-secret', 'utf8');
+  const fail = () => { throw Object.assign(new DatabaseError(postgresUri, 0, 'error'), { code: '23505', detail: 'private-param' }); };
+  const binding = await openGoalDeployment({
+    postgresUri, temporal: { address: 'localhost:1', namespace: 'default' },
+    sessionPublicKey: ${JSON.stringify(key)}, deployment: ${JSON.stringify(fixtureDeployment)},
+    grant: fail, journal: { head: fail }, intake: { resolve: fail, encryption: { seal: fail }, pool: { connect: fail, end: fail } },
+    close: () => { throw new SyntaxError(postgresUri); },
+  });
+  return { ...binding, pool: { connect: fail, end: fail } };
+}
+`, { mode: 0o600 });
+    const release = await runNpm(cwd, 'release:goal', [modulePath]);
+    assert.equal(release.status, 0, release.stdout + release.stderr);
+    const compiled = join(cwd, 'dist/production/src/entry/goal-deployment.mjs');
+    assert.equal(statSync(compiled).mode & 0o777, 0o600);
+    assert.ok(!readFileSync(compiled, 'utf8').includes('release-test-password'));
+    const child = await runChild(cwd, process.execPath,
+      ['dist/production/src/entry/goal.js', '--scope', JSON.stringify(productB), 'status', 'private-argv'],
+      JSON.stringify(sessionProof('fixture-b-ticket')));
+    assert.equal(child.status, 1);
+    assert.equal(child.stderr.trim(), '{"error":"goal_cli_failed"}');
+    const frame = z.string().regex(/^src\/entry\/goal-deployment\.mjs:\d+:\d+$/u);
+    const records = readFileSync(join(cwd, 'diagnostics'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as unknown);
+    z.tuple([
+      z.strictObject({ verb: z.literal('status'), phase: z.literal('command'), type: z.literal('DatabaseError'), frame, sqlstate: z.literal('23505') }),
+      z.strictObject({ verb: z.literal('status'), phase: z.literal('close'), type: z.literal('SyntaxError'), frame }),
+    ]).parse(records);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
 }
 
 export async function withGoalCliDatabase(host: ConnectionPool, adminUri: string,

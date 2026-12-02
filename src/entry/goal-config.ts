@@ -49,7 +49,7 @@ async function readProof(): Promise<unknown> {
   }
 }
 
-export async function loadGoalCliHost(): Promise<GoalCliHost> {
+export async function loadGoalCliHost(report: (phase: 'startup' | 'close', error: unknown) => void): Promise<GoalCliHost> {
   const moduleUrl = new URL(import.meta.filename.endsWith('.ts') ? './goal-deployment.mts' : './goal-deployment.mjs', import.meta.url);
   let deployment: GoalCliDeployment | undefined;
   try {
@@ -80,8 +80,9 @@ export async function loadGoalCliHost(): Promise<GoalCliHost> {
         return { channel: claims.channel, externalId: claims.externalId, sessionId: claims.sessionId };
       },
     };
-  } catch {
-    try { await deployment?.close?.(); } catch { /* Startup failures share the same denial. */ }
+  } catch (error) {
+    report('startup', error);
+    try { await deployment?.close?.(); } catch (closeError) { report('close', closeError); }
     return deny('goal_cli_host_unavailable');
   }
 }

@@ -15,7 +15,7 @@
     "postrelease:goal": "npm run build",
     "execution:start": "node --import tsx src/entry/execution.ts",
     "typecheck": "tsc --noEmit",
-    "build": "node -e \"require('node:fs').rmSync('dist/production',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+    "build": "node -e \"require('node:fs').rmSync('dist/production',{recursive:true,force:true})\" && tsc -p tsconfig.build.json && chmod 0600 dist/production/src/entry/goal-deployment.mjs",
     "check:build": "node --import tsx tools/check-build-artifacts.ts",
     "lint": "node --import tsx tools/lint.ts",
     "check:lock": "node --import tsx tools/check-language.ts",

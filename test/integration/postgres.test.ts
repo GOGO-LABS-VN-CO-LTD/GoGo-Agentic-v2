@@ -70,7 +70,7 @@ import { g5EntryVariants } from './g5-entry.ts';
 import type { G5EntryInput } from './fixtures/g5-entry-worker.ts';
 import { policyPool, policyServiceCases } from './policy-services.ts';
 import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
-import { goalCliStartupCases, ownerGoalCliCase, productBGoalCliCase, withGoalCliDatabase } from './goal-cli.ts';
+import { goalCliReleaseCase, goalCliStartupCases, ownerGoalCliCase, productBGoalCliCase, withGoalCliDatabase } from './goal-cli.ts';
 import { s5PolicyCases } from './s5-policy.ts';
 import { toolEntitlementCases } from './tool-entitlement.ts';
 import { handoffBindPostgresCase } from './handoff-bind.ts';
@@ -345,6 +345,7 @@ async function orderThrough(broker: ConnectionBroker, commands: Commands, sequen
   return { lineage, sequence, token: orderState.cursor.token };
 }
 
+void test('#270 Goal release protects the compiled binding and reports private diagnostics', { timeout: 40_000 }, goalCliReleaseCase);
 void test('#270 Goal executable requires host binding and explicit scope', { timeout: 20_000 }, goalCliStartupCases);
 
 const optedIn = process.env.V2_PG_IT === '1';
@@ -1330,8 +1331,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
         });
         const approval = f.grantFor(f.candidate, 'approve');
         await ownerGoalCliCase(db, f.target, planDigest(f.candidate), { ...base, grants, review: {
-          path: f.candidate.path,
-          bindings: await f.policy.resolvePlanDigests(f.cli, f.candidate.path),
+          candidate: f.candidate, digests: pinnedDigests,
           decision: { grants: { ...grantSnapshot, grants: [approval] },
             authorization: { capability: approval.capability, grant: grantRef(approval) } },
         } });

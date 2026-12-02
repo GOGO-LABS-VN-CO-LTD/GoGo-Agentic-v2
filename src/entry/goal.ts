@@ -1,3 +1,5 @@
+import { channel } from 'node:diagnostics_channel';
+import { DatabaseError } from 'pg';
 import { ZodError } from 'zod';
 import { deny, DomainDenial } from '../contracts/scope.ts';
 import { Commands } from '../persistence/commands.ts';
@@ -33,13 +35,39 @@ async function runGoal(binding: GoalCliHost, argv: readonly string[], writeLine:
   }, principals, undefined, argv, writeLine);
 }
 
+const diagnostics = channel('gogo.goal.failure');
+
+function report(phase: 'startup' | 'command' | 'close', error: unknown) {
+  const verb = process.argv[2] === '--scope' ? process.argv[4] : undefined;
+  const type = error instanceof DatabaseError ? 'DatabaseError' : error instanceof TypeError ? 'TypeError' : error instanceof DomainDenial ? 'DomainDenial'
+    : error instanceof PolicyDenied ? 'PolicyDenied' : error instanceof ZodError ? 'ZodError'
+    : error instanceof SyntaxError ? 'SyntaxError' : error instanceof Error ? 'Error' : 'unknown';
+  const code = error instanceof DatabaseError ? error.code : undefined;
+  const sqlstate = typeof code === 'string' && /^[0-9A-Z]{5}$/u.test(code) ? code : undefined;
+  // Keep only a source location from a V8 frame, excluding the message and absolute paths.
+  const stack = error instanceof Error ? error.stack?.slice((error.name + ': ' + error.message).length) : undefined;
+  const frame = stack?.split('\n').filter(line => /^\s+at /u.test(line))
+    .map(line => /\/(src\/(?:[\w-]+\/)*[\w-]+\.[cm]?[jt]s:\d+:\d+)\)?$/u.exec(line)?.[1]).find(Boolean);
+  diagnostics.publish({ verb: verb && ['create', 'status', 'review', 'approve'].includes(verb) ? verb : 'unknown',
+    phase, type, frame: frame ?? null, ...(sqlstate && { sqlstate }) });
+}
+
 if (import.meta.main) {
   try {
-    const binding = await loadGoalCliHost();
+    const binding = await loadGoalCliHost(report);
+    let commandFailed = false;
     try {
       await runGoal(binding, process.argv.slice(2), line => process.stdout.write(line + '\n'));
+    } catch (error) {
+      commandFailed = true;
+      report('command', error);
+      throw error;
     } finally {
-      await binding.close?.();
+      try { await binding.close?.(); }
+      catch (error) {
+        report('close', error);
+        if (!commandFailed) throw new Error('goal_cli_failed');
+      }
     }
   } catch (error) {
     const code = error instanceof DomainDenial || error instanceof PolicyDenied ? error.message

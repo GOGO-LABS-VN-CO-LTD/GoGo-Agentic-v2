@@ -16,7 +16,7 @@ import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import { transactionIO } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 import { openReplanEscalation, pendingTriggers } from '../persistence/replan.ts';
-import { recordTelegramUpdate, telegramReviewCommandId } from '../persistence/telegram-poll.ts';
+import { recordTelegramUpdate, telegramReviewCommandId, TelegramTicketDenied } from '../persistence/telegram-poll.ts';
 import type { TelegramPollUpdate } from '../persistence/telegram-poll.ts';
 import type { GoalIngress } from '../temporal/ingress.ts';
 import { readCritiqueDraft, readPlanCritique } from './critique-ledger.ts';
@@ -240,6 +240,9 @@ export class OwnerReview {
     } catch (error) {
       const committed = await saved();
       if (committed) return committed;
+      if (poll && !poll.redelivery && !opening && error instanceof DomainDenial
+          && (error instanceof TelegramTicketDenied || ['owner_review_unavailable_or_consumed', 'owner_review_binding_mismatch']
+            .includes(error.message))) return { ignored: 'rejected' };
       if (!poll && !opening && !responseValidated) return this.#rejectResponse(error, context, path, ticket);
       throw error;
     }

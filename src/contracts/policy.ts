@@ -14,7 +14,7 @@ import {
 
 const channel = VerifiedSessionSchema.shape.channel;
 const role = PrincipalSchema.shape.role;
-const privilege = z.enum(['read', 'export', 'brain_write', 'goal_read', 'command', 'jobs', 'dispatch', 'finance']);
+const privilege = z.enum(['read', 'export', 'brain_write', 'goal_read', 'command', 'jobs', 'dispatch', 'finance', 'telegram_poll']);
 const resourceKind = z.enum([...ResourceSchema.options[1].shape.kind.options, ResourceSchema.options[0].shape.kind.value]);
 
 // Signing an approval, signing as the scope Owner and consuming a signed approval are separate authority classes.

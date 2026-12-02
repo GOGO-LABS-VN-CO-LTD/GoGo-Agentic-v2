@@ -1025,6 +1025,21 @@ void test('PostgreSQL + pgvector persistence and restore', {
     });
   });
 
+  await t.test('G4 #16 Telegram once resolves two Goals in one batch', { timeout: 120_000 }, async suite => {
+    const name = 'v2_telegram_binding';
+    const { db, directory, journalKey, caseJournal } = await telegramDatabase(suite, name);
+    const first = await reviewFixture('g4-telegram-long-poll', [], plan.tasks, db, caseJournal);
+    const second = await reviewFixture('g4-telegram-second-topic', [], plan.tasks, db, caseJournal);
+    const { telegramBindingCase } = await import('./telegram-binding.ts');
+    await telegramBindingCase(suite, {
+      first, second, admin: db.admin, appUrl: databaseUri(name, 'app'), directory, journalKey, owner: contexts.gogo,
+      advance: which => {
+        const binding = which === 'first' ? first : second;
+        return orderThrough(db.broker, binding.commands, 3, binding.orderState);
+      },
+    });
+  });
+
   await t.test('S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only', async () => {
     const binding = (activityId: string, attempt = 1) => Object.freeze({
       temporal: Object.freeze({ workflowId: 'goal-' + 'f'.repeat(64), runId: 'run-s10', activityId, attempt }),

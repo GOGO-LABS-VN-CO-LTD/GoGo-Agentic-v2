@@ -114,7 +114,7 @@ function direct(resource: Resource, purpose: string, action: string, exportAllow
     capability: { version: 1, capabilityId: 's4a-capability', resource, action, purpose, exportAllowed } };
 }
 
-async function telegramOnceFixture({ committed = false, product = gogo, verify = true } = {}) {
+async function telegramOnceFixture({ committed = false, product = gogo, verify = true }: { committed?: boolean; product?: typeof gogo; verify?: boolean | null } = {}) {
   const telegram = replaySession(cli, path)(address);
   const updateId = v1ReviewCommand.update_id;
   const commandId = telegramReviewCommandId(address.botId, updateId);
@@ -125,26 +125,33 @@ async function telegramOnceFixture({ committed = false, product = gogo, verify =
   let epoch = 0;
   const offset = committed ? updateId + 1 : 0;
   let grantActive = true;
-  const f = await harness(telegram, { grant: true, grantAction: 'open', query: sql => {
+  const f = await harness(telegram, { grant: true, grantAction: 'open', query: (sql, args) => {
+    if (sql.includes('v2.resolve_principal') && args[0] === 'worker') return [{
+      scope_id: scopeKey(gogo), actor_id: 'poll-service', principal_id: 'poll-service', role: 'service', epoch: telegram.scopeEpoch,
+    }];
+    if (sql.includes('FROM v2.telegram_bindings')) return [{ binding_id: 'topic-301', goal_id: path.goalId, review_ref: v1ReviewRef }];
+    if (sql.includes('v2.lock_telegram_binding')) return [{ active: true }];
+    if (sql.includes('v2.telegram_poll_operator')) return [{ allowed: true }];
     if (sql.includes('pg_try_advisory_lock')) return [{ acquired: true }];
     if (sql.includes("SET state='open'")) return [{ next_offset: offset, epoch: String(++epoch), generation: '0' }];
     if (sql.includes("SET state='conflict'")) return [{}];
     if (sql.includes('v2.finish_telegram_poll')) return [{ finished: true }];
     if (sql.includes('INSERT INTO v2.telegram_polls')) return [{}];
     if (sql.includes('FROM v2.telegram_updates')) return committed ? [{ disposition: 'command', event_id: event.eventId }] : [];
-    if (sql.includes('SET next_offset=')) return [];
+    if (sql.includes('SET next_offset=')) return committed ? [] : [{}];
     if (sql.includes('SELECT owner_actor,owner_id FROM v2.goals')) return [{ owner_actor: owner.actorId, owner_id: owner.principalId }];
     if (sql.includes('v2.policy_caller_grants') && !grantActive) return [];
     if (sql.includes('FROM v2.inbox')) return committed ? [{ body: event }] : [];
   } });
   const run = (sessionId = telegram.sessionId) => telegramOnce({
-    pool: f.pool, journal: { head: () => Promise.resolve(genesis) }, deployment: fixtureDeployment,
-    binding: { address, path, botUsername: 'ProjectBot', reviewRef: v1ReviewRef, sessionId },
-    authority: { reviewTelegramProduct: product, verifyReviewTopic: () => Promise.resolve(verify),
+    pool: f.pool, journal: { head: () => Promise.resolve(genesis) }, deployment: { ...fixtureDeployment, telegramProduct: gogo },
+    bot: { botId: address.botId, username: 'ProjectBot', tokenRef: '/fixture/telegram/project' },
+    pollOperator: { externalId: 'poll-service', sessionId: 'poll-service' }, senderSessionId: sessionId,
+    authority: { reviewTelegramProduct: product, ...(verify !== null && { verifyReviewTopic: () => Promise.resolve(verify) }),
       resolvePlanDigests: () => assert.fail('unexpected plan lookup'), resolveDecision: () => assert.fail('unexpected decision'),
       resolveReplan: () => assert.fail('unexpected replan') },
     grant: f.policy.grant, intake: emptyGoalIntake,
-    transport: () => Promise.resolve({ status: 200, body: { ok: true, result: [v1ReviewCommand] } }),
+    transportForBot: () => () => Promise.resolve({ status: 200, body: { ok: true, result: [v1ReviewCommand] } }),
   });
   return { ...f, run, event, updateId, revoke: () => { grantActive = false; } };
 }
@@ -165,12 +172,24 @@ void test('G4A1 F-01 Telegram once rechecks correlation on ledger redelivery', a
 });
 
 void test('G4A1 F-02 Telegram once respects the host topic and product for a fresh command', async () => {
-  for (const options of [{ verify: false }, { product: productB }]) {
-    const f = await telegramOnceFixture(options);
-    await assert.rejects(f.run(), PolicyDenied);
-    assert.deepEqual(f.decisions, [{ outcome: 'deny', operation: 'telegram.command.goal-review', value: 'policy_sql_recheck_denied' }]);
-    assert.deepEqual(f.writes.filter(sql => !sql.includes('v2.telegram_polls')), []);
-  }
+  const refusedTopic = await telegramOnceFixture({ verify: false });
+  assert.deepEqual(await refusedTopic.run(), { status: 'completed', offset: 0,
+    dispositions: [{ updateId: refusedTopic.updateId, disposition: 'rejected', eventId: null }] });
+  assert.deepEqual(refusedTopic.decisions, [{ outcome: 'deny', operation: 'telegram.command.goal-review', value: 'policy_sql_recheck_denied' }]);
+  assert.equal(refusedTopic.writes.filter(sql => sql.includes('INSERT INTO v2.telegram_updates')).length, 1);
+  assert.deepEqual(refusedTopic.writes.filter(sql => !sql.includes('v2.telegram_polls') && !sql.includes('v2.telegram_updates')), []);
+
+  const f = await telegramOnceFixture({ product: productB });
+  await assert.rejects(f.run(), PolicyDenied);
+  assert.deepEqual(f.decisions, [{ outcome: 'deny', operation: 'telegram.command.goal-review', value: 'policy_sql_recheck_denied' }]);
+  assert.deepEqual(f.writes.filter(sql => !sql.includes('v2.telegram_polls')), []);
+});
+
+void test('G4A3 F-02 Telegram once requires a host topic verifier', async () => {
+  const f = await telegramOnceFixture({ verify: null });
+  await assert.rejects(f.run(), PolicyDenied);
+  assert.deepEqual(f.decisions, [{ outcome: 'deny', operation: 'telegram.command.goal-review', value: 'policy_sql_recheck_denied' }]);
+  assert.deepEqual(f.writes.filter(sql => !sql.includes('v2.telegram_polls')), []);
 });
 
 void test('S4a R-ROLE-1 command privilege cannot override the registered role at submit', async () => {

@@ -1,4 +1,4 @@
-// Display-only catalog and role guides from V1 0072f72 (commands.js, roles.js and role-help.js).
+// Command catalog and role guides from V1 0072f72 (commands.js, roles.js and role-help.js).
 export interface TelegramHelpProfile {
   id: string;
   name: string;
@@ -7,62 +7,62 @@ export interface TelegramHelpProfile {
   kind: 'coordinator' | 'specialist' | 'reviewer' | 'release';
 }
 
-const commands = [
-  ['help', 'Chung', 'Xem hướng dẫn', '/help@Bot', 'read'],
-  ['commands', 'Chung', 'Liệt kê toàn bộ command theo vai trò', '/commands@Bot', 'read'],
-  ['team', 'Chung', 'Liệt kê bot đã cấu hình', '/team@Bot', 'read'],
-  ['skills', 'Chung', 'Xem role và kỹ năng của bot', '/skills@Bot', 'read'],
-  ['status', 'Công việc', 'Trạng thái task trong Topic', '/status@Bot', 'read'],
-  ['goal-new', 'Goal', 'Owner tạo goal từ issue trong kho mã tin cậy', '/goal-new@PMBot GoGo-BE#811', 'approval'],
-  ['goal-replan', 'Goal', 'Owner điều chỉnh kế hoạch và duyệt lại trước khi chạy', '/goal-replan@PMBot GOAL -- lý do', 'approval'],
-  ['goal-review', 'Goal', 'Owner review PR đúng phiên bản và duyệt merge qua goal', '/goal-review@PMBot GoGo-BE#907', 'approval'],
-  ['goal-reopen', 'Goal', 'Owner mở lại goal với Topic mới sau khi đã xoá', '/goal-reopen@PMBot GOAL', 'approval'],
-  ['goal-rebind', 'Goal', 'Owner gắn goal vào Topic hiện tại sau đối soát', '/goal-rebind@PMBot GOAL', 'approval'],
-  ['goal-list', 'Goal', 'Liệt kê goal và vị trí hàng chờ theo repo', '/goal-list@PMBot [key]', 'read'],
-  ['dashboard-init', 'Goal', 'Owner khởi tạo năm Dashboard theo từng bước có audit', '/dashboard-init@PMBot', 'approval'],
-  ['dashboard-bind', 'Goal', 'Owner đối soát Topic hoặc tin Dashboard đã tồn tại', '/dashboard-bind@PMBot KEY [MESSAGE_ID] --note ghi chú', 'approval'],
-  ['dashboard-repair', 'Goal', 'Owner xác nhận thao tác chưa xảy ra trước khi thử lại', '/dashboard-repair@PMBot KEY --absent --note ghi chú', 'approval'],
-  ['goal-status', 'Goal', 'Xem trạng thái goal trong Topic', '/goal-status@PMBot', 'read'],
-  ['goal-run', 'Goal', 'Owner bắt đầu một lượt chạy goal', '/goal-run@PMBot', 'approval'],
-  ['goal-retry', 'Goal', 'Owner thử lại node sau đối soát', '/goal-retry@PMBot NODE -- ghi chú', 'approval'],
-  ['goal-resolution', 'Goal', 'Owner quyết định fix/defer finding theo DoD', '/goal-resolution@PMBot NODE F-01 fix DIGEST -- lý do', 'approval'],
-  ['goal-debt', 'Goal', 'Owner đồng bộ finding đã duyệt defer sang Tech Debt', '/goal-debt@PMBot NODE', 'approval'],
-  ['goal-claude', 'Goal', 'Owner chuyển node thất bại cho Claude; --undo để thu hồi', '/goal-claude@PMBot NODE [--undo]', 'approval'],
-  ['goal-publish', 'Goal', 'Owner publish node đã kiểm chứng', '/goal-publish@PMBot NODE', 'approval'],
-  ['goal-close', 'Goal', 'Owner đóng goal; nhập ghi chú để đối soát quarantine', '/goal-close@PMBot [GOAL] -- ghi chú', 'approval'],
-  ['details', 'Công việc', 'Tra cứu chi tiết task đã tồn tại', '/details@Bot [be#123]', 'read'],
-  ['pending', 'GitHub', 'Danh sách issue OPEN của GoGo', '/pending@PMBot', 'read'],
-  ['pr-plan', 'GitHub', 'Liệt kê PR mở, CI, review và thứ tự merge', '/pr-plan@PMBot', 'read'],
-  ['pr-audit', 'GitHub', 'Owner gọi AI audit PR độc lập theo từng role', '/pr-audit@PMBot PLAN_ID owner/repo#123', 'approval'],
-  ['pr-audit-status', 'GitHub', 'Xem tiến độ AI audit PR', '/pr-audit-status@PMBot PLAN_ID owner/repo#123', 'read'],
-  ['pr-merge', 'GitHub', 'Owner duyệt merge PR đã được kiểm tra', '/pr-merge@PMBot PLAN_ID owner/repo#123', 'write'],
-  ['task', 'Công việc', 'Tạo Topic từ issue hoặc mô tả/AC', '/task@Bot be#123', 'write'],
-  ['pipeline', 'Quy trình', 'PM đề xuất BA → Dev → Review → QA', '/pipeline@PMBot', 'write'],
-  ['pipeline-status', 'Quy trình', 'Xem từng bước workflow', '/pipeline-status@PMBot', 'read'],
-  ['pipeline-approve', 'Quy trình', 'Owner duyệt workflow', '/pipeline-approve@PMBot', 'approval'],
-  ['staff', 'Nhân sự', 'Danh sách role trong task', '/staff@PMBot', 'read'],
-  ['request-role', 'Nhân sự', 'Đề xuất bổ sung bot chuyên trách', '/request-role@PMBot qa-engineer -- lý do', 'write'],
-  ['approve-role', 'Nhân sự', 'Owner duyệt bổ sung role', '/approve-role@PMBot qa-engineer', 'approval'],
-  ['deny-role', 'Nhân sự', 'Owner từ chối bổ sung role', '/deny-role@PMBot qa-engineer', 'approval'],
-  ['assign', 'Thực thi', 'Owner phân công bot cho task', '/assign@DevBot', 'approval'],
-  ['approve', 'Thực thi', 'Owner cho phép agent thực thi code', '/approve@DevBot', 'approval'],
-  ['run', 'Thực thi', 'Alias có kiểm soát của approve', '/run@DevBot', 'approval'],
-  ['cancel', 'Thực thi', 'Owner hủy task/agent', '/cancel@DevBot', 'approval'],
-  ['handoff', 'Bàn giao', 'Bàn giao task có @mention đúng role', '/handoff@Bot qa-engineer -- bằng chứng', 'write'],
-  ['accept', 'Bàn giao', 'Xác nhận nhận task', '/accept@Bot', 'write'],
-  ['review', 'Chất lượng', 'Yêu cầu reviewer đọc code đã xác minh', '/review@ReviewBot', 'read'],
-  ['publish', 'GitHub', 'Owner tạo PR sau verification', '/publish@ReleaseBot', 'approval'],
-  ['release-bind', 'Release', 'Owner liên kết Topic Release hiện tại', '/release-bind@ReleaseBot', 'approval'],
-  ['release-check', 'Release', 'Owner quét build artifacts mới ngay', '/release-check@ReleaseBot', 'read'],
-  ['release-status', 'Release', 'Xem trạng thái báo build', '/release-status@ReleaseBot', 'read'],
-  ['finish', 'Nghiệm thu', 'Owner xác nhận task COMPLETED', '/finish@PMBot', 'approval'],
-  ['sprint-start', 'Sprint', 'Owner mở sprint', '/sprint-start@PMBot 2026-W46', 'approval'],
-  ['sprint-close', 'Sprint', 'Owner đóng sprint và tạo retro', '/sprint-close@PMBot 2026-W46', 'approval'],
-  ['retro', 'Sprint', 'Xem báo cáo retro', '/retro@PMBot 2026-W46', 'read'],
-  ['retro-propose', 'Sprint', 'Đề xuất cải tiến skill/rule', '/retro-propose@PMBot 2026-W46 workflow -- thay đổi | bằng chứng', 'write'],
-  ['retro-approve', 'Sprint', 'Owner duyệt retro proposal', '/retro-approve@PMBot 2026-W46 P-xxxx', 'approval'],
-  ['retro-reject', 'Sprint', 'Owner từ chối retro proposal', '/retro-reject@PMBot 2026-W46 P-xxxx', 'approval'],
-  ['retro-complete', 'Sprint', 'Owner chốt retro không có thay đổi', '/retro-complete@PMBot 2026-W46', 'approval']
+export const telegramCommandCatalog = [
+  ['help', 'Chung', 'Xem hướng dẫn', '/help@Bot', 'read', 'KEEP'],
+  ['commands', 'Chung', 'Liệt kê toàn bộ command theo vai trò', '/commands@Bot', 'read', 'KEEP'],
+  ['team', 'Chung', 'Liệt kê bot đã cấu hình', '/team@Bot', 'read', 'KEEP'],
+  ['skills', 'Chung', 'Xem role và kỹ năng của bot', '/skills@Bot', 'read', 'KEEP'],
+  ['status', 'Công việc', 'Trạng thái task trong Topic', '/status@Bot', 'read', 'KEEP'],
+  ['goal-new', 'Goal', 'Owner tạo goal từ issue trong kho mã tin cậy', '/goal-new@PMBot GoGo-BE#811', 'approval', 'KEEP'],
+  ['goal-replan', 'Goal', 'Owner điều chỉnh kế hoạch và duyệt lại trước khi chạy', '/goal-replan@PMBot GOAL -- lý do', 'approval', 'KEEP'],
+  ['goal-review', 'Goal', 'Owner review PR đúng phiên bản và duyệt merge qua goal', '/goal-review@PMBot GoGo-BE#907', 'approval', 'KEEP'],
+  ['goal-reopen', 'Goal', 'Owner mở lại goal với Topic mới sau khi đã xoá', '/goal-reopen@PMBot GOAL', 'approval', 'KEEP'],
+  ['goal-rebind', 'Goal', 'Owner gắn goal vào Topic hiện tại sau đối soát', '/goal-rebind@PMBot GOAL', 'approval', 'KEEP'],
+  ['goal-list', 'Goal', 'Liệt kê goal và vị trí hàng chờ theo repo', '/goal-list@PMBot [key]', 'read', 'KEEP'],
+  ['dashboard-init', 'Goal', 'Owner khởi tạo năm Dashboard theo từng bước có audit', '/dashboard-init@PMBot', 'approval', 'PENDING'],
+  ['dashboard-bind', 'Goal', 'Owner đối soát Topic hoặc tin Dashboard đã tồn tại', '/dashboard-bind@PMBot KEY [MESSAGE_ID] --note ghi chú', 'approval', 'PENDING'],
+  ['dashboard-repair', 'Goal', 'Owner xác nhận thao tác chưa xảy ra trước khi thử lại', '/dashboard-repair@PMBot KEY --absent --note ghi chú', 'approval', 'PENDING'],
+  ['goal-status', 'Goal', 'Xem trạng thái goal trong Topic', '/goal-status@PMBot', 'read', 'KEEP'],
+  ['goal-run', 'Goal', 'Owner bắt đầu một lượt chạy goal', '/goal-run@PMBot', 'approval', 'KEEP'],
+  ['goal-retry', 'Goal', 'Owner thử lại node sau đối soát', '/goal-retry@PMBot NODE -- ghi chú', 'approval', 'KEEP'],
+  ['goal-resolution', 'Goal', 'Owner quyết định fix/defer finding theo DoD', '/goal-resolution@PMBot NODE F-01 fix DIGEST -- lý do', 'approval', 'KEEP'],
+  ['goal-debt', 'Goal', 'Owner đồng bộ finding đã duyệt defer sang Tech Debt', '/goal-debt@PMBot NODE', 'approval', 'KEEP'],
+  ['goal-claude', 'Goal', 'Owner chuyển node thất bại cho Claude; --undo để thu hồi', '/goal-claude@PMBot NODE [--undo]', 'approval', 'PENDING'],
+  ['goal-publish', 'Goal', 'Owner publish node đã kiểm chứng', '/goal-publish@PMBot NODE', 'approval', 'KEEP'],
+  ['goal-close', 'Goal', 'Owner đóng goal; nhập ghi chú để đối soát quarantine', '/goal-close@PMBot [GOAL] -- ghi chú', 'approval', 'KEEP'],
+  ['details', 'Công việc', 'Tra cứu chi tiết task đã tồn tại', '/details@Bot [be#123]', 'read', 'KEEP'],
+  ['pending', 'GitHub', 'Danh sách issue OPEN của GoGo', '/pending@PMBot', 'read', 'KEEP'],
+  ['pr-plan', 'GitHub', 'Liệt kê PR mở, CI, review và thứ tự merge', '/pr-plan@PMBot', 'read', 'KEEP'],
+  ['pr-audit', 'GitHub', 'Owner gọi AI audit PR độc lập theo từng role', '/pr-audit@PMBot PLAN_ID owner/repo#123', 'approval', 'KEEP'],
+  ['pr-audit-status', 'GitHub', 'Xem tiến độ AI audit PR', '/pr-audit-status@PMBot PLAN_ID owner/repo#123', 'read', 'KEEP'],
+  ['pr-merge', 'GitHub', 'Owner duyệt merge PR đã được kiểm tra', '/pr-merge@PMBot PLAN_ID owner/repo#123', 'write', 'KEEP'],
+  ['task', 'Công việc', 'Tạo Topic từ issue hoặc mô tả/AC', '/task@Bot be#123', 'write', 'PENDING'],
+  ['pipeline', 'Quy trình', 'PM đề xuất BA → Dev → Review → QA', '/pipeline@PMBot', 'write', 'PENDING'],
+  ['pipeline-status', 'Quy trình', 'Xem từng bước workflow', '/pipeline-status@PMBot', 'read', 'PENDING'],
+  ['pipeline-approve', 'Quy trình', 'Owner duyệt workflow', '/pipeline-approve@PMBot', 'approval', 'PENDING'],
+  ['staff', 'Nhân sự', 'Danh sách role trong task', '/staff@PMBot', 'read', 'KEEP'],
+  ['request-role', 'Nhân sự', 'Đề xuất bổ sung bot chuyên trách', '/request-role@PMBot qa-engineer -- lý do', 'write', 'KEEP'],
+  ['approve-role', 'Nhân sự', 'Owner duyệt bổ sung role', '/approve-role@PMBot qa-engineer', 'approval', 'KEEP'],
+  ['deny-role', 'Nhân sự', 'Owner từ chối bổ sung role', '/deny-role@PMBot qa-engineer', 'approval', 'KEEP'],
+  ['assign', 'Thực thi', 'Owner phân công bot cho task', '/assign@DevBot', 'approval', 'PENDING'],
+  ['approve', 'Thực thi', 'Owner cho phép agent thực thi code', '/approve@DevBot', 'approval', 'PENDING'],
+  ['run', 'Thực thi', 'Alias có kiểm soát của approve', '/run@DevBot', 'approval', 'PENDING'],
+  ['cancel', 'Thực thi', 'Owner hủy task/agent', '/cancel@DevBot', 'approval', 'MERGE'],
+  ['handoff', 'Bàn giao', 'Bàn giao task có @mention đúng role', '/handoff@Bot qa-engineer -- bằng chứng', 'write', 'KEEP'],
+  ['accept', 'Bàn giao', 'Xác nhận nhận task', '/accept@Bot', 'write', 'KEEP'],
+  ['review', 'Chất lượng', 'Yêu cầu reviewer đọc code đã xác minh', '/review@ReviewBot', 'read', 'KEEP'],
+  ['publish', 'GitHub', 'Owner tạo PR sau verification', '/publish@ReleaseBot', 'approval', 'PENDING'],
+  ['release-bind', 'Release', 'Owner liên kết Topic Release hiện tại', '/release-bind@ReleaseBot', 'approval', 'KEEP'],
+  ['release-check', 'Release', 'Owner quét build artifacts mới ngay', '/release-check@ReleaseBot', 'read', 'KEEP'],
+  ['release-status', 'Release', 'Xem trạng thái báo build', '/release-status@ReleaseBot', 'read', 'KEEP'],
+  ['finish', 'Nghiệm thu', 'Owner xác nhận task COMPLETED', '/finish@PMBot', 'approval', 'KEEP'],
+  ['sprint-start', 'Sprint', 'Owner mở sprint', '/sprint-start@PMBot 2026-W46', 'approval', 'KEEP'],
+  ['sprint-close', 'Sprint', 'Owner đóng sprint và tạo retro', '/sprint-close@PMBot 2026-W46', 'approval', 'KEEP'],
+  ['retro', 'Sprint', 'Xem báo cáo retro', '/retro@PMBot 2026-W46', 'read', 'KEEP'],
+  ['retro-propose', 'Sprint', 'Đề xuất cải tiến skill/rule', '/retro-propose@PMBot 2026-W46 workflow -- thay đổi | bằng chứng', 'write', 'KEEP'],
+  ['retro-approve', 'Sprint', 'Owner duyệt retro proposal', '/retro-approve@PMBot 2026-W46 P-xxxx', 'approval', 'KEEP'],
+  ['retro-reject', 'Sprint', 'Owner từ chối retro proposal', '/retro-reject@PMBot 2026-W46 P-xxxx', 'approval', 'KEEP'],
+  ['retro-complete', 'Sprint', 'Owner chốt retro không có thay đổi', '/retro-complete@PMBot 2026-W46', 'approval', 'KEEP']
 ] as const;
 
 const roleActions: Record<TelegramHelpProfile['kind'], readonly string[]> = {
@@ -141,7 +141,7 @@ function formatCommandCatalog(username: string, profile: TelegramHelpProfile, in
     'Chỉ xử lý @Bot /command hoặc @Bot câu hỏi. Lệnh thay đổi trạng thái vẫn kiểm tra ACL/approval.', ''];
   const icons = { approval: '🔐 ', write: '✏️ ', read: '🔎 ' };
   let currentGroup = '';
-  for (const [command, group, description, example, kind] of commands) {
+  for (const [command, group, description, example, kind] of telegramCommandCatalog) {
     const goalCommand = command.startsWith('goal-') || command.startsWith('dashboard-');
     if (!canRoleHandle(profile, command) && !(includeGoalCommands && goalCommand)) continue;
     if (group !== currentGroup) {
@@ -191,7 +191,7 @@ function roleHelpText(username: string, profile: TelegramHelpProfile): string {
     '<b>📋 Công việc và lệnh</b>',
   ];
 
-  const shortlist = commands.filter(([command]) => command !== 'help' && command !== 'commands' && canRoleHandle(profile, command))
+  const shortlist = telegramCommandCatalog.filter(([command]) => command !== 'help' && command !== 'commands' && canRoleHandle(profile, command))
     .slice(0, 13);
   const name = cleanUsername(username);
   for (const [, , description, sample] of shortlist) {

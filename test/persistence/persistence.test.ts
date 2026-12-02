@@ -39,7 +39,9 @@ void test('V2-014 preserves the S2 recovery cut when registering S3', async () =
     '0036_brain_consume_peer_binding.sql', '0037_brain_claim_peer_binding.sql', '0038_goal_evidence_bindings.sql',
     '0039_company_goal_evidence.sql', '0040_v1_import_history.sql', '0041_v1_import_history_write.sql',
     '0042_v1_import_receipt_guard.sql', '0043_v1_import_write_guard.sql', '0044_g5_execution_recovery.sql',
-    '0045_scheduler_claims.sql', '0046_telegram_poll.sql', '0047_telegram_poll_recovery.sql', '0048_telegram_open_recovery.sql']);
+    '0045_scheduler_claims.sql', '0046_company_finance_totals.sql', '0047_handoff_reassignment.sql',
+    '0048_skill_versions.sql', '0049_g5_owner_key_pin.sql', '0050_g5_owner_key_pin_rls.sql', '0051_g5_owner_approval.sql',
+    '0052_telegram_open_recovery.sql']);
   assert.deepEqual(recovery014Migrations, [...migrations.slice(0, migrations.indexOf('0026_policy.sql') + 1), '0027_policy_recovery.sql']);
   const recovery = await readFile(new URL('../../migrations/0027_policy_recovery.sql', import.meta.url), 'utf8');
   assert.equal(recovery.trim().split(';').filter(Boolean).length, 1);
@@ -260,11 +262,13 @@ void test('BrokerUsesOnlyVerifiedBindingsAndTransactionLocalSettings', async () 
   assert.equal(await broker.run(owner, { purpose: 'review', action: 'export' }, () => Promise.resolve(17)), 17);
   assert.equal(calls[0]?.statement, 'BEGIN');
   assert.deepEqual(calls[1]?.parameters, ['0', genesis.hash]);
-  assert.equal(calls[2]?.statement.match(/set_config\([^)]*, true\)/g)?.length, 16);
+  assert.equal(calls[2]?.statement.match(/set_config\([^)]*, true\)/g)?.length, 17);
+  assert.match(calls[2]?.statement ?? '', /set_config\('v2\.external_digest', \$17, true\)/);
   assert.deepEqual(calls[2]?.parameters.slice(0, 8),
     [owner.principal.subject.actorId, owner.principal.subject.principalId, 'organization',
       gogo.organizationId, gogo.workspaceId, gogo.productId, 'review', 'export']);
-  assert.deepEqual(calls[2]?.parameters.slice(13), [fixtureDeployment.environmentId, fixturePolicyDigest, owner.channel]);
+  assert.deepEqual(calls[2]?.parameters.slice(13),
+    [fixtureDeployment.environmentId, fixturePolicyDigest, owner.channel, sha256('owner')]);
   assert.equal(calls[3]?.statement, 'COMMIT');
   const order = { lineage: '5fc65669-dc09-4abe-9c62-e4f39bf9f599', sequence: 5, token: genesis.hash };
   await broker.run(owner, { purpose: 'command', action: 'read', order }, () => Promise.resolve());
@@ -548,11 +552,11 @@ void test('D2 recovery cuts check the pinned package and ledger before fencing r
   const ledger = await Promise.all(migrations.map(async (name, index) => ({
     ordinal: index + 1, name, digest: sha256(await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8')),
   })));
-  for (const [cut, length] of [['035', 33], ['036', 34], ['037', 35], ['046', 44]] as const) {
+  for (const [cut, length] of [['035', 33], ['036', 34], ['037', 35], ['046', 44], ['052', 50]] as const) {
     const approved = ledger.slice(0, length);
     const mismatch = new RegExp(`recovery_${cut}_manifest_mismatch`);
     const badPrefix = new RegExp(`recovery_${cut}_unapproved_prefix`);
-    const validation = cut === '046' ? ['validate', 'COMMIT'] : [];
+    const validation = cut === '046' || cut === '052' ? ['validate', 'COMMIT'] : [];
     const cases = [
       ['apply next', approved.slice(0, -1), ['migration', 'ledger', 'restore', 'COMMIT', ...validation], undefined],
       ['verify complete', approved, ['restore', 'COMMIT', ...validation], undefined],
@@ -574,8 +578,7 @@ void test('D2 recovery cuts check the pinned package and ledger before fencing r
             assert.deepEqual(params, [last.ordinal, last.name, last.digest]);
             writes.push('ledger');
           }
-          if (statement.startsWith('-- G4 PR-D/D2.') || statement.startsWith('-- G4 PR-D/D2b-1.') || statement.startsWith('-- G4 PR-D/D2b-2.')
-            || statement.startsWith('CREATE TABLE v2.telegram_polls')) writes.push('migration');
+          if (sha256(statement) === approved.at(-1)!.digest) writes.push('migration');
           if (statement.startsWith('ALTER TABLE v2.goal_evidence_bindings VALIDATE CONSTRAINT')) writes.push('validate');
           if (statement === 'COMMIT') writes.push('COMMIT');
           return Promise.resolve({ rows: [], rowCount: null });

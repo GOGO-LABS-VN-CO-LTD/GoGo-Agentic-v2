@@ -295,8 +295,7 @@ export class OwnerReview {
     })) };
   }
 
-  async respond(context: TenantContext, path: GoalPath, reviewId: string, response: ReviewResponse,
-    confirmation: { kind: 'cli'; digest: string | null; task: boolean } | { kind: 'telegram'; token: string }) {
+  async respond(context: TenantContext, path: GoalPath, reviewId: string, response: ReviewResponse, confirmation: ReviewConfirmation) {
     let ticket: ReviewTicket | undefined;
     let token: string;
     try {
@@ -310,6 +309,7 @@ export class OwnerReview {
     } catch (error) {
       return this.#rejectResponse(error, context, path, ticket);
     }
+    if (confirmation.kind === 'cli') await confirmation.verify?.(ticket.reviewId);
     return this.#submitResponse(context, path, ticket, token, response);
   }
 
@@ -501,6 +501,10 @@ export async function telegramReview<Delivery>(reviews: TelegramIngress, gateway
   const [reviewId, token] = update.callbackData;
   return reviews.respond(context, path, reviewId, update.response, { kind: 'telegram', token });
 }
+
+type ReviewConfirmation =
+  | { kind: 'cli'; digest: string | null; task: boolean; verify?: (reviewId: string) => Promise<void> }
+  | { kind: 'telegram'; token: string };
 
 // The CLI host resolves its authenticated OS/session identity before parsing argv.
 export function gogoGoal(reviews: ReviewIngress, context: TenantContext, argv: readonly string[]) {

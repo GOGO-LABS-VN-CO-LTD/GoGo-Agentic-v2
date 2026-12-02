@@ -1,4 +1,6 @@
+import { handoffReassignmentStateCase } from './handoff-reassignment-state.ts';
 import { temporalSchedulerClaimCase } from './temporal-scheduler-claim.ts';
+import { g5PilotDispatchCase } from './g5-pilot-dispatch.ts';
 import { workerEntryCase, workerEntryStartupCase } from './worker-entry.ts';
 import { LegacyGoalIngressFixture as GoalIngress } from '../fixtures/legacy-ingress.ts';
 import { assertPolicyDenial, fixtureBroker } from './pg-fixture.ts';
@@ -41,7 +43,7 @@ import { processedDuplicateWake, replanWorkerCase } from './temporal-replan.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import type { WorkflowNotice } from '../../src/temporal/store.ts';
 import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
-import { buildSchemaTools, buildTemporalServer, buildTopologyPostgres, withTopology } from './temporal-topology.ts';
+import { buildSchemaTools, buildTemporalServer, buildTopologyPostgres, withPilotTopology, withTopology } from './temporal-topology.ts';
 import type { TemporalTopology } from './temporal-topology.ts';
 import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
 import { fastControlRetry, fastPollMs, fastStickyTimeout, fixtureGate, fixtureGateTimeouts, TEST_GOAL_WORKFLOW_TYPE,
@@ -124,6 +126,19 @@ async function eventually<T>(signal: AbortSignal, description: string, read: () 
 void test('production reasoning worker entry rejects expired C1 and missing required adapters before connecting',
   { timeout: 15_000 }, workerEntryStartupCase);
 
+void test('#244 Temporal schema resume and frontend readiness', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 180_000,
+}, t => withPilotTopology(t, async ({ files, temporal, stopServer }) => {
+  await files.run('commission', temporal);
+  const ready = await files.run('doctor', temporal);
+  assert.deepEqual(ready.temporal, { frontend: 'serving', versions: {
+    temporal_persistence: temporal.persistence.version, temporal_visibility: temporal.visibility.version,
+  } });
+  await stopServer();
+  await assert.rejects(files.run('doctor', temporal), /temporal_frontend/u);
+  t.diagnostic('PASS-after: both pinned schemas ready; doctor rejects stopped frontend with PostgreSQL healthy');
+}));
+
 void test('Temporal 1.32.2 and PostgreSQL durable Goal lifecycle', {
   skip: process.env.V2_TEMPORAL_IT !== '1' ? 'Run on the DEV Docker host with V2_TEMPORAL_IT=1' : false,
   timeout: 420_000,
@@ -132,6 +147,10 @@ void test('Temporal 1.32.2 and PostgreSQL durable Goal lifecycle', {
   try { await verifyLifecycle(t, topology, pool); }
   finally { await pool.end(); }
 }));
+
+void test('#245 G5 approved pilot task reaches durable dispatchability', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
+}, g5PilotDispatchCase);
 
 async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool: ConnectionPool) {
   const [{ Client }, { NativeConnection, Runtime, Worker }, { listParkedGoalWorkflows, workflowDispatchCheck },
@@ -147,6 +166,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
   await t.test('ADR 0007 production reasoning worker restart and Brain audit', st => workerEntryCase(st, topology, pool));
   await t.test('#14 rejects the previous handoff recipient after production worker restart',
     st => workerEntryCase(st, topology, pool, true));
+  await t.test('#250 resolves handoff reassignment from scoped state', st => handoffReassignmentStateCase(st, topology, pool));
   const { broker, commands } = dependencies(pool);
   const retryBindings = await seedReasoningScope(admin, retryScope);
   const openCaseWindow = async (st: TestContext, window: string) => {

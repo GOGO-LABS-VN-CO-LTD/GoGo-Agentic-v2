@@ -1,12 +1,14 @@
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
-import { TelegramAddressSchema } from '../contracts/identity.ts';
+import { requireContext, TelegramAddressSchema } from '../contracts/identity.ts';
 import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
-import { deny } from '../contracts/scope.ts';
-import type { GoalPath } from '../contracts/scope.ts';
+import { deny, sameScope } from '../contracts/scope.ts';
+import type { GoalPath, Product } from '../contracts/scope.ts';
 import type { TelegramPollUpdate } from '../persistence/telegram-poll.ts';
 import { telegramReviewCallbackData, telegramReviewReplay } from './review-ingress.ts';
 import type { OwnerReview } from './review-ingress.ts';
+import { renderTelegramHelp, telegramCommandCatalog } from './telegram-help.ts';
+import type { TelegramHelpProfile } from './telegram-help.ts';
 
 const sender = z.object({ id: z.int().positive(), is_bot: z.boolean() });
 const topic = z.object({
@@ -37,7 +39,22 @@ export interface TelegramReplaySource {
   botId: string;
   botUsername: string;
   reviewRef: string;
+  // Trusted GoGo product for catalog replies.
+  catalogProduct?: Product;
+  help?: {
+    profile: TelegramHelpProfile;
+    // Present when Goals are enabled. Only this bot displays Goal/Dashboard commands.
+    goalCoordinatorBotId?: string;
+  };
   resolve(address: TelegramAddress): Promise<{ context: TenantContext; path: GoalPath } | null>;
+}
+
+function addressedCommand(text: string, botUsername: string) {
+  const tagged = /^(?:\/([a-z-]+)@([a-z0-9_]+)|@([a-z0-9_]+)\s+\/([a-z-]+))(?:\s+([\s\S]+))?$/i.exec(text.trim());
+  const username = tagged?.[2] ?? tagged?.[3];
+  if (username?.toLowerCase() === botUsername.toLowerCase()) {
+    return { name: (tagged?.[1] ?? tagged?.[4])?.toLowerCase(), args: tagged?.[5] };
+  }
 }
 
 export class TelegramReplay {
@@ -54,7 +71,13 @@ export class TelegramReplay {
     const { from, message, callbackData, text, updateId } = parsed.data;
     if (from.is_bot) return { ignored: 'bot_origin' } as const;
 
-    if (text !== null && text !== `/goal-review@${this.source.botUsername} ${this.source.reviewRef}`) {
+    const addressed = text === null ? undefined : addressedCommand(text, this.source.botUsername);
+    const command = addressed?.name;
+    const helpCommand = !addressed?.args && (command === 'help' || command === 'commands') ? command : undefined;
+    const review = text === null || text === `/goal-review@${this.source.botUsername} ${this.source.reviewRef}`;
+    const disposition = telegramCommandCatalog.find(([name]) => name === command)?.[5];
+    if (!review && !helpCommand && (!disposition || disposition === 'MERGE' || command === 'help'
+        || command === 'commands' || command === 'goal-review')) {
       if (poll) return { ignored: 'rejected' } as const;
       return deny('unsupported_telegram_replay_command');
     }
@@ -68,6 +91,24 @@ export class TelegramReplay {
     if (!binding?.context.telegram || canonicalDigest(binding.context.telegram) !== canonicalDigest(address.data)) {
       if (poll) return { ignored: 'rejected' } as const;
       return deny('review_topic_mismatch');
+    }
+    const { context, path } = binding;
+    if (helpCommand) {
+      const help = this.source.help;
+      if (!help) {
+        if (poll) return { ignored: 'rejected' } as const;
+        return deny('telegram_help_profile_unavailable');
+      }
+      if (context.channel !== 'gogo_telegram') return deny('review_topic_mismatch');
+      requireContext(context, path.scope, context.scopeEpoch);
+      return renderTelegramHelp(helpCommand, this.source.botUsername, help.profile, help.goalCoordinatorBotId === this.source.botId);
+    }
+    if (!review) {
+      const product = this.source.catalogProduct;
+      if (context.channel !== 'gogo_telegram' || !product || !sameScope(path.scope, product)) return deny('review_topic_mismatch');
+      requireContext(context, product, context.scopeEpoch);
+      if (disposition === 'PENDING') return { code: 'telegram_command_pending', text: 'chưa hỗ trợ trong V2' } as const;
+      return { code: 'telegram_command_unimplemented', text: 'chưa có trong V2' } as const;
     }
     if (poll && callbackData !== null && !telegramReviewCallbackData.safeParse(callbackData).success) {
       return { ignored: 'rejected' } as const;

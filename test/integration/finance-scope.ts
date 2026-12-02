@@ -9,11 +9,16 @@ import { scopeKey, scopeParts } from '../../src/persistence/postgres.ts';
 import type { ConnectionBroker, ConnectionPool, DenialAuthority } from '../../src/persistence/postgres.ts';
 import { appendUsage } from '../../src/persistence/usage.ts';
 import { critic, gogo, hash, organization, personal, productB, run, session, start } from '../contracts/fixtures.ts';
+import { companyFinanceTotalsCases } from './company-finance-totals.ts';
 import { provision, resolveFixtureIdentity, seedFixtureIdentity } from './pg-fixture.ts';
 
 const company = { ...organization, organizationId: 'finance-company' };
 const go = { ...gogo, organizationId: company.organizationId };
 const b = { ...productB, organizationId: company.organizationId };
+const ungranted = { ...go, productId: 'finance-ungranted' };
+const otherCompany = { ...company, organizationId: 'finance-other-company' };
+const otherProduct = { ...go, organizationId: otherCompany.organizationId };
+const companyWorkspace = { ...company, workspaceId: go.workspaceId };
 const privateScope = { ...personal, personalDomainId: 'finance-personal' };
 const request = { purpose: 'metering', action: 'read' } as const;
 const owner = { actorId: 'finance-owner', principalId: 'finance-owner' };
@@ -38,11 +43,11 @@ export async function financeScopeCases(t: TestContext, admin: ConnectionPool, b
   }
 
   await provision(admin, async sql => {
-    for (const parts of [scopeParts(company), ...[go, b].flatMap(scope => {
-      const [kind, root, workspace, product] = scopeParts(scope);
-      return [[kind, root, workspace, ''], [kind, root, workspace, product]];
-    }), scopeParts(privateScope)]) {
-      await sql.query('INSERT INTO v2.scopes (root_kind,root_id,workspace,product) VALUES ($1,$2,$3,$4)', parts);
+    const scopes = [company, otherCompany, privateScope, companyWorkspace,
+      { ...company, workspaceId: b.workspaceId }, { ...otherCompany, workspaceId: otherProduct.workspaceId },
+      go, b, ungranted, otherProduct];
+    for (const scope of scopes) {
+      await sql.query('INSERT INTO v2.scopes (root_kind,root_id,workspace,product) VALUES ($1,$2,$3,$4)', scopeParts(scope));
     }
   });
 
@@ -165,13 +170,22 @@ export async function financeScopeCases(t: TestContext, admin: ConnectionPool, b
     await denyReadAndExport(personalWriter, /usage_report_finance_required/);
   });
 
-  await t.test('#40 Company read and export fail closed before Personal usage is added', async () => {
-    await denyReadAndExport(companyAdmin, /finance_product_scope_required/);
+  const otherOwner = await identity(otherProduct, ['finance', 'read', 'export']);
+  const ungrantedOwner = await identity(ungranted, ['finance', 'read', 'export'], 'finance-other-owner');
+  const companyReader = await identity(company, ['finance', 'read'], 'finance-company-reader', 'employee');
+  for (const scope of [go, b]) await identity(scope, ['finance', 'read', 'export'], 'finance-company-reader', 'employee');
+  const workspaceOwner = await identity(companyWorkspace, ['finance', 'read', 'export']);
+  const { cost } = await companyFinanceTotalsCases(t, admin, broker, {
+    companyAdmin, companyReader, workspaceOwner, productB: b,
+    goCosts: [goFirst.cost, goSecond.cost], bCosts: [bFirst.cost, bSecond.cost],
+    async addExcludedUsage() {
+      await record(ungrantedOwner, 'finance-ungranted', 700, 400, '2.50');
+      await record(otherOwner, 'finance-other-company', 800, 450, '3.00');
+      return record(personalWriter, 'finance-personal', 900, 500, '3.50');
+    },
   });
 
   await t.test('#40/1.03 Personal requires its own live finance privilege for read and export', async () => {
-    const { cost } = await record(personalWriter, 'finance-personal', 900, 500, '3.50');
-    await denyReadAndExport(companyAdmin, /finance_product_scope_required/);
     await denyReadAndExport(personalOwner, /usage_report_finance_required/);
     async function setPersonalPrivileges(privileges: string[], revoke: boolean) {
       await provision(admin, async sql => {

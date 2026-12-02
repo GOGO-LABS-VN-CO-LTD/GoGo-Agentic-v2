@@ -8,7 +8,7 @@ import type { ConnectionBroker, ConnectionPool, Sql } from './postgres.ts';
 
 const access = { purpose: 'owner-review', action: 'read' } as const;
 const offset = z.coerce.number().pipe(z.int().nonnegative());
-const receipt = z.object({ disposition: z.enum(['bot_origin', 'rejected', 'command']), event_id: z.string().nullable() });
+const receipt = z.object({ disposition: z.enum(['bot_origin', 'rejected', 'reply', 'command']), event_id: z.string().nullable() });
 type DiscardDisposition = Exclude<z.infer<typeof receipt>['disposition'], 'command'>;
 
 type Lease = { offset: number; epoch: string; generation: string };

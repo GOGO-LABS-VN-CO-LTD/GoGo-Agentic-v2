@@ -12,7 +12,7 @@ import { TelegramPoll } from '../persistence/telegram-poll.ts';
 import type { TelegramPollReset } from '../persistence/telegram-poll.ts';
 import { OwnerReview } from '../planning/review-ingress.ts';
 import { TelegramReplay } from '../planning/telegram-replay.ts';
-import { getUpdates } from '../telegram/get-updates.ts';
+import { getUpdates, sendTopicReply } from '../telegram/get-updates.ts';
 import { takeTelegramOnceConfig } from './telegram-config.ts';
 import type { TelegramOnceConfig } from './telegram-config.ts';
 
@@ -55,6 +55,7 @@ export async function telegramOnce(config: TelegramOnceConfig) {
   }, policy, authority);
   const replay = new TelegramReplay(reviews, {
     botId: address.botId, botUsername: binding.botUsername, reviewRef: binding.reviewRef,
+    ...(authority.reviewTelegramProduct && { catalogProduct: authority.reviewTelegramProduct }),
     resolve(sender) {
       return Promise.resolve(matches(sender) ? { context, path } : null);
     },
@@ -87,6 +88,11 @@ export async function telegramOnce(config: TelegramOnceConfig) {
         if (prior) return lane.markCursorConflict(poll);
         await lane.discard(update, result.ignored);
         dispositions.push({ updateId, disposition: result.ignored, eventId: null });
+      } else if ('text' in result) {
+        if (prior) return lane.markCursorConflict(poll);
+        await sendTopicReply(transport, address.chatId, address.topicId, result.text);
+        await lane.discard(update, 'reply');
+        dispositions.push({ updateId, disposition: 'reply', eventId: null, reply: result });
       } else {
         dispositions.push({ updateId, disposition: 'command', eventId: result.event.eventId });
       }

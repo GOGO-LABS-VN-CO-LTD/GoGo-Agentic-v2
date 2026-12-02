@@ -391,9 +391,14 @@ export async function telegramPollTicketCases(t: TestContext, scenario: 'tickets
   await seedPollGrants(admin, target, candidate, owner, prefix);
   const grants: string[] = [];
   let missingResponseGrant = false;
+  const sent: unknown[] = [];
   const run = (...updates: unknown[]) => telegramOnce({ pool: app, journal, deployment: fixtureDeployment,
     binding: { address, botUsername: 'ProjectBot', reviewRef: v1ReviewRef, sessionId: telegram.sessionId, path: target },
-    authority: policy, intake: emptyGoalIntake, transport: () => Promise.resolve(success(...updates)),
+    authority: policy, intake: emptyGoalIntake, transport: request => {
+      if (request.method === 'getUpdates') return Promise.resolve(success(...updates));
+      sent.push(request.body);
+      return Promise.resolve({ status: 200, body: { ok: true, result: { message_id: 123 } } });
+    },
     grant: (_context, { operation }) => {
       grants.push(operation);
       if (missingResponseGrant && operation === 'owner_review.respond') return Promise.resolve(undefined);
@@ -449,6 +454,29 @@ export async function telegramPollTicketCases(t: TestContext, scenario: 'tickets
     await rejected('unexpired approve after a material replan', callback(approve, offset));
     return;
   }
+  await t.test('catalog rejects an outsider and replies to the bound sender without a domain effect', async () => {
+    const effects = async () => (await withConnection(admin, sql => sql.query(`SELECT
+      (SELECT count(*) FROM v2.inbox) AS inbox, (SELECT count(*) FROM v2.outbox) AS outbox,
+      (SELECT count(*) FROM v2.checkpoints) AS checkpoints, (SELECT count(*) FROM v2.action_intents) AS intents,
+      (SELECT count(*) FROM v2.effect_receipts) AS effects, (SELECT count(*) FROM v2.delivery_attempts) AS deliveries`))).rows;
+    const before = await effects();
+    const message = { ...ownerUpdate.message, text: '/run@ProjectBot' };
+    const pending = { update_id: offset + 1, message };
+    grants.length = 0;
+    const batch = await run({ update_id: offset, message: { ...message, from: { ...message.from, id: message.from.id + 1 } } },
+      pending, { ...botUpdate, update_id: offset + 2 });
+    assert.deepEqual(batch.dispositions, [
+      { updateId: offset, disposition: 'rejected', eventId: null },
+      { updateId: offset + 1, disposition: 'reply', eventId: null, reply: { code: 'telegram_command_pending', text: 'chưa hỗ trợ trong V2' } },
+      { updateId: offset + 2, disposition: 'bot_origin', eventId: null },
+    ]);
+    offset += 3;
+    assert.equal(await cursor(), offset);
+    assert.deepEqual((await run(pending)).dispositions, [{ updateId: pending.update_id, disposition: 'reply', eventId: null }]);
+    assert.deepEqual(sent, [{ chat_id: address.chatId, message_thread_id: Number(address.topicId), text: 'chưa hỗ trợ trong V2' }]);
+    assert.deepEqual(grants, []);
+    assert.deepEqual(await effects(), before);
+  });
   await rejected('missing ticket', callback(randomUUID() + '.' + approve.split('.')[1]!, offset));
   await rejected('live non-approve button', callback(button(card.buttons, 'reject'), offset));
   await withConnection(admin, sql => sql.query(`UPDATE v2.owner_reviews SET body=jsonb_set(body,'{expiresAt}',to_jsonb($4::text))

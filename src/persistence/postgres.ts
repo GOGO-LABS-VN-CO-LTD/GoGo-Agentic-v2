@@ -243,7 +243,7 @@ export async function bindTenantSettings(sql: Sql, context: TenantContext, reque
   head: JournalHead, deployment?: DeploymentBinding): Promise<void> {
   const { principal, scopeEpoch, sessionId } = context;
   requireContext(context, principal.scope, scopeEpoch);
-  requirePrincipalOrigin(context, deployment);
+  const { environmentId, policyDigest, externalDigest } = requirePrincipalOrigin(context, deployment);
   const purpose = id.parse(request.purpose);
   const action = z.enum(['read', 'export']).parse(request.action);
   const [kind, root, workspace, product] = scopeParts(principal.scope);
@@ -253,10 +253,11 @@ export async function bindTenantSettings(sql: Sql, context: TenantContext, reque
     set_config('v2.purpose', $7, true), set_config('v2.action', $8, true), set_config('v2.epoch', $9, true),
     set_config('v2.role', $10, true), set_config('v2.watermark', $11, true), set_config('v2.head', $12, true),
     set_config('v2.session', $13, true), set_config('v2.environment', $14, true),
-    set_config('v2.policy', $15, true), set_config('v2.channel', $16, true)`, [
+    set_config('v2.policy', $15, true), set_config('v2.channel', $16, true),
+    set_config('v2.external_digest', $17, true)`, [
     principal.subject.actorId, principal.subject.principalId, kind, root, workspace, product, purpose, action,
     String(scopeEpoch), principal.role, String(head.sequence), head.hash, sessionId,
-    deployment.environmentId, deployment.policyDigest, context.channel,
+    environmentId, policyDigest, context.channel, externalDigest,
   ]);
   if (context.telegram) await sql.query("SELECT set_config('v2.telegram_bot', $1, true)", [context.telegram.botId]);
   if (request.order) {
@@ -316,9 +317,12 @@ const recovery042Migrations = [...recovery039Migrations, '0040_v1_import_history
 const recovery043Migrations = [...recovery042Migrations, '0043_v1_import_write_guard.sql'] as const;
 const recovery044Migrations = [...recovery043Migrations, '0044_g5_execution_recovery.sql'] as const;
 const recovery045Migrations = [...recovery044Migrations, '0045_scheduler_claims.sql'] as const;
-const recovery046Migrations = [...recovery045Migrations, '0046_telegram_poll.sql'] as const;
-const recovery047Migrations = [...recovery046Migrations, '0047_telegram_poll_recovery.sql'] as const;
-export const migrations = [...recovery047Migrations, '0048_telegram_open_recovery.sql'] as const;
+const recovery046Migrations = [...recovery045Migrations, '0046_company_finance_totals.sql'] as const;
+const recovery047Migrations = [...recovery046Migrations, '0047_handoff_reassignment.sql'] as const;
+const recovery048Migrations = [...recovery047Migrations, '0048_skill_versions.sql'] as const;
+const recovery050Migrations = [...recovery048Migrations, '0049_g5_owner_key_pin.sql', '0050_g5_owner_key_pin_rls.sql'] as const;
+const recovery051Migrations = [...recovery050Migrations, '0051_g5_owner_approval.sql'] as const;
+export const migrations = [...recovery051Migrations, '0052_telegram_open_recovery.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -406,12 +410,33 @@ const recovery045Manifest: ReadonlyMap<string, string> = new Map([
 
 const recovery046Manifest: ReadonlyMap<string, string> = new Map([
   ...recovery045Manifest,
-  ['0046_telegram_poll.sql', 'f7ba78a92301c23f3cbc8cb655c221eda42c2bfa32686e619da31467235de3fb'],
+  ['0046_company_finance_totals.sql', '591c6215cb5ad580fed9d66f84bf81503d03cb42ca456d1a1024e7713c3417c8'],
 ]);
 
 const recovery047Manifest: ReadonlyMap<string, string> = new Map([
   ...recovery046Manifest,
-  ['0047_telegram_poll_recovery.sql', '70bab18f76e3b89d5b628992a91bb0ef664598fcbef41f080e1c8fd6fcd0c876'],
+  ['0047_handoff_reassignment.sql', '275e61b80b357b4d9d58bd5146b7847b46962607be59ebe5694170368871dcfb'],
+]);
+
+const recovery048Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery047Manifest,
+  ['0048_skill_versions.sql', '4b61b5f69aed824b5af547ea11e8829700dd04c23a425698a8dc9f87428746fa'],
+]);
+
+const recovery050Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery048Manifest,
+  ['0049_g5_owner_key_pin.sql', 'f2b4933bbd817c827a6d7f2a3367b21fbe5203e63bb3426bcd6845bd51e30d98'],
+  ['0050_g5_owner_key_pin_rls.sql', '4af22118ab17fb34ef2b0e896b218c45f890e6c4964ba21d63d927ce61e54517'],
+]);
+
+const recovery051Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery050Manifest,
+  ['0051_g5_owner_approval.sql', 'b1a8b40f905987b0ab05956c4fe30c31b9acab5ddc40969fac7d450fc530dffe'],
+]);
+
+const recovery052Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery051Manifest,
+  ['0052_telegram_open_recovery.sql', 'e819ca2ae2ba6a6f8bf0d40e12caf16f372ed35f0aef003baff19c0366abd5d2'],
 ]);
 
 const registryRecoveryCuts = {
@@ -427,21 +452,43 @@ const registryRecoveryCuts = {
   'recovery/045': { names: recovery045Migrations, manifest: recovery045Manifest, failure: 'recovery_045' },
   'recovery/046': { names: recovery046Migrations, manifest: recovery046Manifest, failure: 'recovery_046' },
   'recovery/047': { names: recovery047Migrations, manifest: recovery047Manifest, failure: 'recovery_047' },
-  'recovery/048': { names: migrations, manifest: new Map([...recovery047Manifest,
-    ['0048_telegram_open_recovery.sql', '2f547c75a6420bfaeeb2aeb3c9cd9401de30440d8baf7f9e562663c2d53b909c']]), failure: 'recovery_048' },
+  'recovery/048': { names: recovery048Migrations, manifest: recovery048Manifest, failure: 'recovery_048' },
+  'recovery/050': { names: recovery050Migrations, manifest: recovery050Manifest, failure: 'recovery_050' },
+  'recovery/051': { names: recovery051Migrations, manifest: recovery051Manifest, failure: 'recovery_051' },
+  'recovery/052': { names: migrations, manifest: recovery052Manifest, failure: 'recovery_052' },
 } as const;
+
+const migrationDirectory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';
+
+async function readMigration(name: string) {
+  const sql = await readFile(new URL(migrationDirectory + name, import.meta.url), 'utf8');
+  return { sql, digest: sha256(sql) };
+}
+
+export async function checkDefaultMigrationHistory(sql: Sql): Promise<void> {
+  const { rows } = await sql.query(`SELECT c.relkind, r.rolname,
+    to_regnamespace('v2') IS NOT NULL AS has_schema
+    FROM (SELECT to_regclass('public.v2_migration_history') AS ledger) status
+    LEFT JOIN pg_class c ON c.oid=status.ledger LEFT JOIN pg_roles r ON r.oid=c.relowner`);
+  const status = rows[0];
+  if (status?.relkind === null && status.has_schema === false) return;
+  if (status?.relkind !== 'r' || status.rolname !== 'v2_owner' || !status.has_schema) deny('migration_history_mismatch');
+  const history = await sql.query('SELECT ordinal, name, digest FROM public.v2_migration_history ORDER BY ordinal');
+  if (history.rows.length === 0) deny('migration_history_mismatch');
+  await Promise.all(history.rows.map(async (row, index) => {
+    const name = migrations[index];
+    if (name === undefined || row.ordinal !== index + 1 || row.name !== name
+        || row.digest !== (await readMigration(name)).digest) deny('migration_history_mismatch');
+  }));
+}
 
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys,
   release?: 'recovery/014' | keyof typeof registryRecoveryCuts): Promise<void> {
   // SQL files are a deployment artifact next to src or two directories above the emitted module.
-  const directory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';
   const registryCut = release && release !== 'recovery/014' ? registryRecoveryCuts[release] : undefined;
   const registered = release === 'recovery/014' ? [...migrationsThroughS3, recoveryScript] as const
     : registryCut?.names ?? migrations;
-  const scripts = new Map(await Promise.all(registered.map(async name => {
-    const sql = await readFile(new URL(directory + name, import.meta.url), 'utf8');
-    return [name, { sql, digest: sha256(sql) }] as const;
-  })));
+  const scripts = new Map(await Promise.all(registered.map(async name => [name, await readMigration(name)] as const)));
   await withConnection(pool, client => transaction(client, async sql => {
     await sql.query('SET LOCAL ROLE v2_owner');
     await sql.query("SELECT pg_advisory_xact_lock(171, 1)");

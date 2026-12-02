@@ -1,8 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { z } from 'zod';
+import { readManifestZip, manifestLimit } from './manifest-zip.ts';
 import { hash, sha } from './contract.ts';
 import type { Evaluation, Evidence } from './contract.ts';
 
@@ -12,7 +11,7 @@ const pullRequestRef = z.object({ ref: z.string(), sha });
 export const runSchema = z.object({
   id: numericId, run_attempt: numericId, workflow_id: numericId, path: z.string(),
   event: z.string(), status: z.string(), conclusion: z.string().nullable(), head_sha: sha,
-  head_branch: z.string().nullable(),
+  head_branch: z.string().nullable(), display_title: z.string().optional(),
   pull_requests: z.array(z.object({ number: numericId, head: pullRequestRef, base: pullRequestRef })).optional(),
   repository: repositoryId, head_repository: repositoryId,
 });
@@ -28,7 +27,12 @@ export const jobSchema = z.object({
 export type Run = z.infer<typeof runSchema>;
 export type Job = z.infer<typeof jobSchema>;
 
-const manifestLimit = 1024 * 1024;
+const artifactTransportError = 'Artifact download failed (TransportError)';
+const retryableTransportCodes = new Set<string>([
+  'EAI_AGAIN', 'ENOTFOUND', 'ECONNABORTED', 'ECONNREFUSED', 'ECONNRESET', 'EPIPE',
+  'EHOSTUNREACH', 'ENETDOWN', 'ENETUNREACH', 'ETIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_SOCKET',
+]);
 const artifactSchema = z.object({
   id: numericId, name: z.string(), expired: z.boolean(), size_in_bytes: numericId,
   digest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
@@ -49,25 +53,66 @@ async function boundedBody(response: Response, limit: number): Promise<Buffer> {
   const chunks: Uint8Array[] = [];
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = await reader.read().catch(() => { throw new ArtifactTransportError(artifactTransportError); });
       if (done) break;
       length += value.length;
       if (length > limit) throw new Error('Artifact download is too large');
       chunks.push(value);
     }
   } finally {
-    await reader.cancel();
+    await reader.cancel().catch(() => undefined);
   }
   return Buffer.concat(chunks);
 }
 
+class GitHubReadHttpError extends Error {
+  readonly retryable: boolean;
+  constructor(response: Response, message = 'GitHub metadata request failed') {
+    super(`${message} (${response.status})`);
+    this.retryable = retryableHttpStatus(response.status) || (response.status === 403 &&
+      (response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after')));
+  }
+}
+
+class ArtifactTransportError extends Error {}
+
+function retryableHttpStatus(status: number) {
+  return status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
+
+function retryableTransport(error: unknown) {
+  if (error instanceof DOMException && error.name === 'TimeoutError') return true;
+  // Node fetch also uses TypeError for policy failures, including proxy authentication.
+  const cause = error instanceof TypeError ? error.cause : undefined;
+  return cause instanceof Error && 'code' in cause && typeof cause.code === 'string' &&
+    retryableTransportCodes.has(cause.code);
+}
+
+export function isRetryableGitHubRead(error: unknown) {
+  if (error instanceof GitHubReadHttpError) return error.retryable;
+  return error instanceof ArtifactTransportError || retryableTransport(error);
+}
+
+export class ReadDeadlineReached extends Error {
+  constructor() { super('Publisher deadline reached while reading execution subject'); }
+}
+
+export function readTimeoutMs(deadline?: number, delay = 0) {
+  const remaining = deadline === undefined ? 30_000 : deadline - Date.now();
+  if (remaining <= delay) throw new ReadDeadlineReached();
+  return Math.min(30_000, remaining);
+}
+
 export class GitHub {
+  readonly readDeadline: number | undefined;
+  constructor(readDeadline?: number) { this.readDeadline = readDeadline; }
+
   readonly context = repositoryContext();
   private readonly token = z.string().min(1).parse(process.env.GH_TOKEN);
 
   private async fetch(path: string, redirect: RequestRedirect = 'error') {
     return fetch(`${this.context.api}/repos/${this.context.repository}${path ? `/${path}` : ''}`, {
-      redirect, signal: AbortSignal.timeout(30_000),
+      redirect, signal: AbortSignal.timeout(readTimeoutMs(this.readDeadline)),
       headers: { authorization: `Bearer ${this.token}`, accept: 'application/vnd.github+json',
         'x-github-api-version': '2022-11-28' },
     });
@@ -75,7 +120,7 @@ export class GitHub {
 
   async json(path: string): Promise<unknown> {
     const response = await this.fetch(path);
-    if (!response.ok) throw new Error(`GitHub metadata request failed (${response.status})`);
+    if (!response.ok) throw new GitHubReadHttpError(response);
     return response.json();
   }
 
@@ -101,36 +146,57 @@ export class GitHub {
 
   async artifact(run: Run, name: string): Promise<Evidence['request']> {
     const listing = z.object({ total_count: z.number().int().nonnegative(), artifacts: z.array(artifactSchema) })
-      .parse(await this.json(`actions/runs/${run.id}/artifacts?name=${encodeURIComponent(name)}&per_page=100`));
+      .parse(await this.json(`actions/runs/${run.id}/artifacts?name=${encodeURIComponent(name)}&per_page=100`)
+        .catch((error: unknown) => {
+          if (error instanceof GitHubReadHttpError) throw error;
+          if (retryableTransport(error)) throw new ArtifactTransportError('Artifact listing request failed');
+          throw new Error('Artifact listing request failed');
+        }));
     const entry = listing.artifacts[0];
     if (listing.total_count !== 1 || listing.artifacts.length !== 1 || !entry || entry.name !== name ||
         entry.expired || entry.workflow_run.id !== run.id || entry.workflow_run.repository_id !== this.context.id ||
         entry.workflow_run.head_sha !== run.head_sha || entry.size_in_bytes > manifestLimit) {
       throw new Error('Missing, ambiguous or foreign run artifact');
     }
-    const redirect = await this.fetch(`actions/artifacts/${entry.id}/zip`, 'manual');
-    const location = new URL(redirect.headers.get('location') ?? '');
-    if (redirect.status !== 302 || location.protocol !== 'https:' || location.username || location.password) {
-      throw new Error('Invalid artifact download redirect');
+    let download: Response | undefined;
+    for (const delay of [0, 100, 250]) {
+      if (delay) {
+        readTimeoutMs(this.readDeadline, delay);
+        await sleep(delay);
+      }
+      const redirect = await this.fetch(`actions/artifacts/${entry.id}/zip`, 'manual')
+        .catch((error: unknown) => {
+          if (retryableTransport(error)) throw new ArtifactTransportError('Artifact redirect request failed');
+          throw new Error('Artifact redirect request failed');
+        });
+      if (retryableHttpStatus(redirect.status)) throw new GitHubReadHttpError(redirect, 'Artifact redirect request failed');
+      const location = URL.parse(redirect.headers.get('location') ?? '');
+      if (redirect.status !== 302 || location?.protocol !== 'https:' || location.username || location.password) {
+        throw new Error('Invalid artifact download redirect');
+      }
+      // Each attempt uses a fresh signed URL and never sends the job token to storage.
+      download = await fetch(location, { redirect: 'error', signal: AbortSignal.timeout(readTimeoutMs(this.readDeadline)) })
+        .catch((error: unknown) => {
+          if (retryableTransport(error)) return undefined;
+          throw new Error(artifactTransportError);
+        });
+      if (download?.ok) break;
+      if (download) {
+        void download.body?.cancel().catch(() => undefined);
+        const { status } = download;
+        if (!retryableHttpStatus(status)) {
+          throw new Error(`Artifact download failed (${status})`);
+        }
+      }
     }
-    // The signed storage URL is single-use here and never receives the job token.
-    const download = await fetch(location, { redirect: 'error', signal: AbortSignal.timeout(30_000) });
-    if (!download.ok) throw new Error('Artifact download failed');
+    if (!download?.ok) {
+      if (download) throw new GitHubReadHttpError(download, 'Artifact download failed');
+      throw new ArtifactTransportError(artifactTransportError);
+    }
     const bytes = await boundedBody(download, manifestLimit);
     if (`sha256:${hash(bytes)}` !== entry.digest) throw new Error('GitHub artifact digest mismatch');
-    const scratch = mkdtempSync(join(tmpdir(), 'admission-artifact-'));
-    try {
-      const archive = join(scratch, 'artifact.zip');
-      writeFileSync(archive, bytes);
-      const unzip = (args: string[]) => execFileSync('unzip', args, {
-        maxBuffer: manifestLimit, timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: process.env.PATH },
-      });
-      if (unzip(['-Z1', archive]).toString() !== 'manifest.json\n') throw new Error('Unexpected artifact entry');
-      const text = new TextDecoder('utf-8', { fatal: true }).decode(unzip(['-p', archive, 'manifest.json']));
-      return { artifact: { runId: run.id, attempt: run.run_attempt, artifactId: entry.id, contentDigest: hash(text) }, text };
-    } finally {
-      rmSync(scratch, { recursive: true, force: true });
-    }
+    const text = readManifestZip(bytes);
+    return { artifact: { runId: run.id, attempt: run.run_attempt, artifactId: entry.id, contentDigest: hash(text) }, text };
   }
 }
 

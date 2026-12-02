@@ -87,7 +87,7 @@ import { brainRegistryRecoveryCases } from './brain-registry-recovery.ts';
 import { Effects, reconcileTaskResource } from '../../src/persistence/effects.ts';
 import { CritiqueReply, critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
 import { critiqueEntryKey, critiqueEvidenceReader, PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
-import type { CritiqueEntry } from '../../src/planning/critique-ledger.ts';
+import type { CritiqueEntry, PlanReviewAuthority } from '../../src/planning/critique-ledger.ts';
 import { attestCritique } from '../../src/planning/critique-attestation.ts';
 import { challenger, clearCritique, confirmedCritique, fixtureAuthor, fixtureReview, independentCritique, seedPlanCritique } from '../fixtures/critique.ts';
 import { assembleCandidates, revalidateCandidateEvidence } from '../../src/planning/candidates.ts';
@@ -102,6 +102,8 @@ import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import { gogo, organization, personal, productB, planAuthority, planningMetadata, model, tool, isolation, args,
   effectAuthority, grant, worker } from '../contracts/fixtures.ts';
 import { legacyPlanText, legacyVectors } from '../contracts/legacy-vectors.ts';
+import { pgPilotCases } from './g5-pilot.ts';
+import { withPilotTopology } from './temporal-topology.ts';
 import { testOutboxClaims } from './e02-claims.test.ts';
 import type { DispatchWorkerInput } from './fixtures/dispatch-worker.ts';
 import { assertPolicyDenial, resolveFixtureIdentity, seedFixtureIdentity, fixtureBroker, fixtureEffectsPolicy, storeEffectGrant, bootstrap, fixtureDeployment, fixturePolicyDigest, seedDeployment, startPostgres, PG_PREPARED_CAPACITY, PGVECTOR_IMAGE, fixtureDispatchCheck, provision, storeGrant } from './pg-fixture.ts';
@@ -298,7 +300,7 @@ async function seed(admin: ConnectionPool) {
   });
 }
 
-function contextFixture(broker: ConnectionBroker, path: GoalPath, scopes: Scope[], prefix = 'company-', purpose = 'knowledge') {
+function contextFixture(broker: ConnectionBroker, path: GoalPath, scopes: Scope[], prefix = 'company-', purpose = 'knowledge', refs = [evidence]) {
   const origin = { kind: 'source', locator: 'private-fixture', sourceRevision: 'rev-1' } as const;
   const receipts: DenialReceipt[] = [];
   const reader = new ArtifactEvidenceReader(encryption.open.bind(encryption));
@@ -306,13 +308,13 @@ function contextFixture(broker: ConnectionBroker, path: GoalPath, scopes: Scope[
     grant: { grantId: prefix + action, revision: 2, revokeEpoch: 4 },
     kind: 'document' as const, resourceId: 'document',
   });
-  const entries = scopes.map(scope => {
+  const entries = scopes.flatMap(scope => refs.map(ref => {
     const binding: EvidenceBinding = {
-      path, evidence: { scope, brain: 'brain', ref: evidence }, origin, adapterId: 'pg-artifact',
+      path, evidence: { scope, brain: 'brain', ref }, origin, adapterId: 'pg-artifact',
       read: scope === organization ? company('read') : null, export: scope === organization ? company('export') : null,
     };
     return { binding, reader };
-  });
+  }));
   const api = new ContextCollector(broker, { read: purpose, export: purpose }, registeredEvidence(entries),
     receipt => receipts.push(receipt));
   return { api, receipts };
@@ -345,9 +347,13 @@ async function orderThrough(broker: ConnectionBroker, commands: Commands, sequen
 }
 
 const optedIn = process.env.V2_PG_IT === '1';
+void test('#244 PG17 blank runtime commission and read-only doctor', {
+  skip: !optedIn, timeout: 180_000,
+}, t => withPilotTopology(t, ctx => pgPilotCases(t, ctx.admin, ctx.files, ctx.temporal)));
+
 void test('PostgreSQL + pgvector persistence and restore', {
   skip: optedIn ? false : 'Set V2_PG_IT=1 or run npm run test:it on the DEV Docker host',
-  timeout: 420_000,
+  timeout: 15 * 60_000,
 }, async t => {
   const container = await startPostgres(undefined, true);
   const active = new Map<ConnectionPool, { label: string; max: number }>();
@@ -399,10 +405,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
     if (applicationName) url.searchParams.set('application_name', applicationName);
     return url.toString();
   }
-  function pool(db = 'test', user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer' | 'brain_broker' | 'brain_ingress' | 'brain_inventory_verifier', max = 1, applicationName?: string) {
+  function pool(db = 'test', user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer' | 'brain_broker' | 'brain_ingress' | 'brain_inventory_verifier', max = 1, applicationName?: string,
+    options?: Parameters<typeof postgresPool>[2]) {
     const label = `${db}/${user ?? 'admin'}${applicationName ? `/${applicationName}` : ''}`;
     try {
-      const result = postgresPool(databaseUri(db, user, applicationName), max);
+      const result = postgresPool(databaseUri(db, user, applicationName), max, options);
       active.set(result, { label, max });
       return result;
     } catch (error) {
@@ -430,9 +437,12 @@ void test('PostgreSQL + pgvector persistence and restore', {
   };
   await restoreMain('test', head => Promise.resolve(assert.equal(head.sequence, 0)));
   await schedulerClaimCases(t, admin, app, journal);
+  await (await import('./skill-version.ts')).skillVersionCases(t, admin, app, journal);
   await planSourceCases(t, admin, app, journal);
   await copiedStateRehearsalCases(t, admin, app, journal);
   await t.test('#14 binds handoff reassignment through Commands.execute', st => handoffBindPostgresCase(st, admin, app, journal));
+  await t.test('#250 rejects task grants shared by two plans in the same Goal', st =>
+    handoffBindPostgresCase(st, admin, app, journal, true));
   await successorCriticCases(t, admin, app, journal);
   await findingClosureCases(t, admin, app, journal);
 
@@ -3677,11 +3687,12 @@ void test('PostgreSQL + pgvector persistence and restore', {
         { code: '23514', constraint: 'candidate_canonical_bytes' });
     }
     const command = { ...publish, path: target, commandId: label + '-publish', eventId: label + '-published', plan: candidate.plan };
-    const readEvidence = critiqueEvidenceReader(api);
+    let readEvidence = critiqueEvidenceReader(api);
+    let findingClosure: NonNullable<PlanReviewAuthority['findingClosure']> = {};
     let staleProof = false;
     let checks = 0;
     const commands = new Commands(broker, { ...authority, resolvePlanDigests: () => Promise.resolve({ ...pinnedDigests,
-      review: { requirements: { acceptance: [], contracts: [] }, ownerQuestions: [], readEvidence: async (...args) => {
+      review: { requirements: { acceptance: [], contracts: [] }, ownerQuestions: [], findingClosure, readEvidence: async (...args) => {
         const seen = await readEvidence(...args);
         return staleProof && ++checks === 2 ? { ...seen, manifestDigest: sha256('changed closure evidence') } : seen;
       } },
@@ -3697,7 +3708,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       requirements: { acceptance: [], contracts: [] }, evidence: sources,
       readAuthor: (_context: unknown, item: { plan: PlanVersion }) => Promise.resolve(fixtureAuthor(item.plan)),
     };
-    const critic = (objecting = true) => new PlanCritic(new PostgresCritiqueLedger(broker, fixtureBroker(admin, journal, true)), api, {
+    const critic = (objecting = true, collector = api, closureSource = sources[0]!) => new PlanCritic(new PostgresCritiqueLedger(broker, fixtureBroker(admin, journal, true)), collector, {
       run: (_context, request) => {
         const output = clearCritique(request);
         if (!objecting) return Promise.resolve(confirmedCritique(request));
@@ -3709,7 +3720,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       },
       queueAndNotify: () => assert.fail('available fixture entered the queue'),
     }, (context, digest, finding) => Promise.resolve({
-      kind: 'verified', actor: context.principal.subject, planDigest: digest, findingId: finding.findingId, result: 'pass', evidence: sources[0]!,
+      kind: 'verified', actor: context.principal.subject, planDigest: digest, findingId: finding.findingId, result: 'pass', evidence: closureSource,
     }));
     const result = await critic().review(contexts.worker, candidate, reviewAuthority, t.signal);
     assert.equal(result.kind, 'reviewed');
@@ -3738,7 +3749,22 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.equal(blocked.kind, 'reviewed');
     assert.equal(blocked.ready, false);
     assert.equal(blocked.open[0]?.findingId, finding?.findingId);
-    await critic(false).close(contexts.worker, correctedAuthority.live, finding!.findingId, t.signal);
+    assert.ok(finding);
+    const fix = { fixSha: 'b'.repeat(40), fixedBy: { actorId: principals.peer.actorId, principalId: principals.peer.principalId } };
+    const receiptBytes = Buffer.from(JSON.stringify({ findingId: finding.findingId, dodDigest: canonicalDigest(finding.dod),
+      testedSha: fix.fixSha, verifiedBy: contexts.worker.principal.subject, result: 'pass' }));
+    const ref = { evidenceId: 'g3-corrected-verification', revision: 1, digest: sha256(receiptBytes) };
+    const receiptSource = { scope: organization, brain: 'brain', ref };
+    await provision(admin, async sql => {
+      const ciphertext = await encryption.seal('company-key', receiptBytes, { scope: organization, brainId: 'brain', reference: ref });
+      await sql.query("INSERT INTO v2.artifacts VALUES ($1,'brain',$2,1,$3,$4,'company-key')",
+        [scopeKey(organization), ref.evidenceId, ref.digest, ciphertext]);
+      await sql.query("INSERT INTO v2.artifact_documents VALUES ($1,'brain',$2,1,$1,'brain','document','rev-1',$3,1)",
+        [scopeKey(organization), ref.evidenceId, evidence.digest]);
+    });
+    const { api: proofApi } = contextFixture(broker, target, [organization], 'g3-', planningEvidencePurpose, [evidence, ref]);
+    readEvidence = critiqueEvidenceReader(proofApi);
+    await critic(false, proofApi, receiptSource).close(contexts.worker, correctedAuthority.live, finding.findingId, t.signal);
     const replay = await critic(false).review(contexts.worker, corrected, correctedAuthority, t.signal);
     assert.equal(replay.kind, 'reviewed');
     assert.ok(replay.ready);
@@ -3748,6 +3774,20 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await assert.rejects(commands.execute(contexts.gogo, publishCorrected), /stale_critique_evidence/);
     assert.equal((await readHead()).plan_id, null);
     staleProof = false;
+    await assert.rejects(commands.execute(contexts.gogo, publishCorrected), /independent_plan_critique_required/);
+    const binding = { path: corrected.plan.path, planDigest: corrected.digest, findingId: finding.findingId };
+    findingClosure = {
+      readFix: (_context, lookup) => {
+        assert.deepEqual(lookup, binding);
+        return Promise.resolve(fix);
+      },
+      readVerification: (context, { source, ...lookup }, signal) => {
+        assert.deepEqual(lookup, binding);
+        assert.deepEqual(source, receiptSource);
+        return proofApi.use(context, lookup.path, [source], 'citation', signal, ([item]) =>
+          ({ ...JSON.parse(Buffer.from(item!.bytes).toString('utf8')) as object, ref: item!.ref }));
+      },
+    };
     const event = await commands.execute(contexts.gogo, publishCorrected);
     assert.deepEqual(await commands.execute(contexts.gogo, publishCorrected), event);
     const review = new OwnerReview(broker, { submit: () => assert.fail('status does not write') });
@@ -4320,6 +4360,37 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await (await import('./telegram-replay.ts')).telegramReplayCases(t, { reviewFixture, admin, app, journal,
     owner: contexts.gogo, admission: contexts.admission,
     advance: ({ commands, orderState }, sequence) => orderThrough(broker, commands, sequence, orderState),
+  });
+  await (await import('./telegram-help-replay.ts')).telegramHelpReplayCases(t, { reviewFixture, admin, app, journal });
+
+  await t.test('G4 #272 Telegram catalog replay with PostgreSQL', { timeout: 60_000 }, async suite => {
+    const name = 'v2_telegram_catalog';
+    const journalRoot = await mkdtemp(join(temporary, 'telegram-catalog-'));
+    const catalogJournal = new FileDenialJournal(join(journalRoot, 'journal'), join(journalRoot, 'witness', 'head.json'), randomBytes(32));
+    await mkdir(join(journalRoot, 'journal'), { mode: 0o700 });
+    await mkdir(join(journalRoot, 'witness'), { mode: 0o700 });
+    await catalogJournal.initialize();
+
+    await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
+    const pools: ConnectionPool[] = [];
+    function catalogPool(user?: 'app' | 'recovery' | 'brain_inventory_verifier') {
+      const connection = pool(name, user, 1, undefined, { connectionTimeoutMillis: 5_000, allowExitOnIdle: true });
+      pools.push(connection);
+      return connection;
+    }
+    try {
+      const catalogAdmin = catalogPool();
+      await inspect(catalogAdmin, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
+        GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+      await migrate(catalogAdmin);
+      await seedDeployment(catalogAdmin);
+      await restoreEmptyFixture(catalogPool('recovery'), catalogPool('brain_inventory_verifier'), catalogJournal);
+      await (await import('./telegram-catalog-replay.ts')).telegramCatalogReplayCases(suite,
+        { admin: catalogAdmin, app: catalogPool('app'), journal: catalogJournal });
+    } finally {
+      await Promise.all(pools.map(close));
+      await inspect(host, sql => sql.query(`DROP DATABASE ${name}`));
+    }
   });
 
   await t.test('V2-011 Telegram card relay recovers a lost reply and commits one exact-digest approval', async () => {

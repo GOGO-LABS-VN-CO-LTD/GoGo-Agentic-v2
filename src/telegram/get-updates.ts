@@ -8,6 +8,8 @@ const reply = z.discriminatedUnion('ok', [
 
 export type TelegramBotTransport = (request: {
   method: 'getUpdates'; body: { offset: number; timeout: number; allowed_updates: ['message', 'callback_query'] };
+} | {
+  method: 'sendMessage'; body: { chat_id: string; message_thread_id: number; text: string };
 }) => Promise<{ status: number; body: unknown }>;
 
 export async function getUpdates(transport: TelegramBotTransport, offset: number) {
@@ -21,4 +23,11 @@ export async function getUpdates(transport: TelegramBotTransport, offset: number
   }
   if (response.status !== 200) throw new Error('telegram_poll_response_unresolved');
   return { state: 'success', updates: body.result } as const;
+}
+
+export async function sendTopicReply(transport: TelegramBotTransport, chatId: string, topicId: string, text: string) {
+  const response = await transport({ method: 'sendMessage', body: { chat_id: chatId, message_thread_id: Number(topicId), text } });
+  if (response.status !== 200 || !z.object({ ok: z.literal(true), result: z.object({ message_id: z.int() }) }).safeParse(response.body).success) {
+    throw new Error('telegram_reply_unconfirmed');
+  }
 }

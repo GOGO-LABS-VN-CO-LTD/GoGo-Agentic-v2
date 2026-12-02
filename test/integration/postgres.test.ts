@@ -87,7 +87,7 @@ import { brainRegistryRecoveryCases } from './brain-registry-recovery.ts';
 import { Effects, reconcileTaskResource } from '../../src/persistence/effects.ts';
 import { CritiqueReply, critiqueRequests, PlanCritic } from '../../src/planning/critique.ts';
 import { critiqueEntryKey, critiqueEvidenceReader, PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
-import type { CritiqueEntry } from '../../src/planning/critique-ledger.ts';
+import type { CritiqueEntry, PlanReviewAuthority } from '../../src/planning/critique-ledger.ts';
 import { attestCritique } from '../../src/planning/critique-attestation.ts';
 import { challenger, clearCritique, confirmedCritique, fixtureAuthor, fixtureReview, independentCritique, seedPlanCritique } from '../fixtures/critique.ts';
 import { assembleCandidates, revalidateCandidateEvidence } from '../../src/planning/candidates.ts';
@@ -298,7 +298,7 @@ async function seed(admin: ConnectionPool) {
   });
 }
 
-function contextFixture(broker: ConnectionBroker, path: GoalPath, scopes: Scope[], prefix = 'company-', purpose = 'knowledge') {
+function contextFixture(broker: ConnectionBroker, path: GoalPath, scopes: Scope[], prefix = 'company-', purpose = 'knowledge', refs = [evidence]) {
   const origin = { kind: 'source', locator: 'private-fixture', sourceRevision: 'rev-1' } as const;
   const receipts: DenialReceipt[] = [];
   const reader = new ArtifactEvidenceReader(encryption.open.bind(encryption));
@@ -306,13 +306,13 @@ function contextFixture(broker: ConnectionBroker, path: GoalPath, scopes: Scope[
     grant: { grantId: prefix + action, revision: 2, revokeEpoch: 4 },
     kind: 'document' as const, resourceId: 'document',
   });
-  const entries = scopes.map(scope => {
+  const entries = scopes.flatMap(scope => refs.map(ref => {
     const binding: EvidenceBinding = {
-      path, evidence: { scope, brain: 'brain', ref: evidence }, origin, adapterId: 'pg-artifact',
+      path, evidence: { scope, brain: 'brain', ref }, origin, adapterId: 'pg-artifact',
       read: scope === organization ? company('read') : null, export: scope === organization ? company('export') : null,
     };
     return { binding, reader };
-  });
+  }));
   const api = new ContextCollector(broker, { read: purpose, export: purpose }, registeredEvidence(entries),
     receipt => receipts.push(receipt));
   return { api, receipts };
@@ -3626,11 +3626,12 @@ void test('PostgreSQL + pgvector persistence and restore', {
         { code: '23514', constraint: 'candidate_canonical_bytes' });
     }
     const command = { ...publish, path: target, commandId: label + '-publish', eventId: label + '-published', plan: candidate.plan };
-    const readEvidence = critiqueEvidenceReader(api);
+    let readEvidence = critiqueEvidenceReader(api);
+    let findingClosure: NonNullable<PlanReviewAuthority['findingClosure']> = {};
     let staleProof = false;
     let checks = 0;
     const commands = new Commands(broker, { ...authority, resolvePlanDigests: () => Promise.resolve({ ...pinnedDigests,
-      review: { requirements: { acceptance: [], contracts: [] }, ownerQuestions: [], readEvidence: async (...args) => {
+      review: { requirements: { acceptance: [], contracts: [] }, ownerQuestions: [], findingClosure, readEvidence: async (...args) => {
         const seen = await readEvidence(...args);
         return staleProof && ++checks === 2 ? { ...seen, manifestDigest: sha256('changed closure evidence') } : seen;
       } },
@@ -3646,7 +3647,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       requirements: { acceptance: [], contracts: [] }, evidence: sources,
       readAuthor: (_context: unknown, item: { plan: PlanVersion }) => Promise.resolve(fixtureAuthor(item.plan)),
     };
-    const critic = (objecting = true) => new PlanCritic(new PostgresCritiqueLedger(broker, fixtureBroker(admin, journal, true)), api, {
+    const critic = (objecting = true, collector = api, closureSource = sources[0]!) => new PlanCritic(new PostgresCritiqueLedger(broker, fixtureBroker(admin, journal, true)), collector, {
       run: (_context, request) => {
         const output = clearCritique(request);
         if (!objecting) return Promise.resolve(confirmedCritique(request));
@@ -3658,7 +3659,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       },
       queueAndNotify: () => assert.fail('available fixture entered the queue'),
     }, (context, digest, finding) => Promise.resolve({
-      kind: 'verified', actor: context.principal.subject, planDigest: digest, findingId: finding.findingId, result: 'pass', evidence: sources[0]!,
+      kind: 'verified', actor: context.principal.subject, planDigest: digest, findingId: finding.findingId, result: 'pass', evidence: closureSource,
     }));
     const result = await critic().review(contexts.worker, candidate, reviewAuthority, t.signal);
     assert.equal(result.kind, 'reviewed');
@@ -3687,7 +3688,22 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.equal(blocked.kind, 'reviewed');
     assert.equal(blocked.ready, false);
     assert.equal(blocked.open[0]?.findingId, finding?.findingId);
-    await critic(false).close(contexts.worker, correctedAuthority.live, finding!.findingId, t.signal);
+    assert.ok(finding);
+    const fix = { fixSha: 'b'.repeat(40), fixedBy: { actorId: principals.peer.actorId, principalId: principals.peer.principalId } };
+    const receiptBytes = Buffer.from(JSON.stringify({ findingId: finding.findingId, dodDigest: canonicalDigest(finding.dod),
+      testedSha: fix.fixSha, verifiedBy: contexts.worker.principal.subject, result: 'pass' }));
+    const ref = { evidenceId: 'g3-corrected-verification', revision: 1, digest: sha256(receiptBytes) };
+    const receiptSource = { scope: organization, brain: 'brain', ref };
+    await provision(admin, async sql => {
+      const ciphertext = await encryption.seal('company-key', receiptBytes, { scope: organization, brainId: 'brain', reference: ref });
+      await sql.query("INSERT INTO v2.artifacts VALUES ($1,'brain',$2,1,$3,$4,'company-key')",
+        [scopeKey(organization), ref.evidenceId, ref.digest, ciphertext]);
+      await sql.query("INSERT INTO v2.artifact_documents VALUES ($1,'brain',$2,1,$1,'brain','document','rev-1',$3,1)",
+        [scopeKey(organization), ref.evidenceId, evidence.digest]);
+    });
+    const { api: proofApi } = contextFixture(broker, target, [organization], 'g3-', planningEvidencePurpose, [evidence, ref]);
+    readEvidence = critiqueEvidenceReader(proofApi);
+    await critic(false, proofApi, receiptSource).close(contexts.worker, correctedAuthority.live, finding.findingId, t.signal);
     const replay = await critic(false).review(contexts.worker, corrected, correctedAuthority, t.signal);
     assert.equal(replay.kind, 'reviewed');
     assert.ok(replay.ready);
@@ -3697,6 +3713,20 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await assert.rejects(commands.execute(contexts.gogo, publishCorrected), /stale_critique_evidence/);
     assert.equal((await readHead()).plan_id, null);
     staleProof = false;
+    await assert.rejects(commands.execute(contexts.gogo, publishCorrected), /independent_plan_critique_required/);
+    const binding = { path: corrected.plan.path, planDigest: corrected.digest, findingId: finding.findingId };
+    findingClosure = {
+      readFix: (_context, lookup) => {
+        assert.deepEqual(lookup, binding);
+        return Promise.resolve(fix);
+      },
+      readVerification: (context, { source, ...lookup }, signal) => {
+        assert.deepEqual(lookup, binding);
+        assert.deepEqual(source, receiptSource);
+        return proofApi.use(context, lookup.path, [source], 'citation', signal, ([item]) =>
+          ({ ...JSON.parse(Buffer.from(item!.bytes).toString('utf8')) as object, ref: item!.ref }));
+      },
+    };
     const event = await commands.execute(contexts.gogo, publishCorrected);
     assert.deepEqual(await commands.execute(contexts.gogo, publishCorrected), event);
     const review = new OwnerReview(broker, { submit: () => assert.fail('status does not write') });

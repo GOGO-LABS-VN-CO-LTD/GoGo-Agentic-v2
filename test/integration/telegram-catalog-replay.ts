@@ -9,7 +9,6 @@ import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey, scopeParts, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, DenialAuthority } from '../../src/persistence/postgres.ts';
 import { OwnerReview } from '../../src/planning/review-ingress.ts';
-import { telegramCommandCatalog } from '../../src/planning/telegram-help.ts';
 import { TelegramReplay } from '../../src/planning/telegram-replay.ts';
 import { gogo, organization, personal, productB } from '../contracts/fixtures.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
@@ -113,7 +112,8 @@ export async function telegramCatalogReplayCases(t: TestContext, { admin, app, j
     assert.deepEqual(await read(), before);
   });
 
-  await t.test('catalog matches all 55 Owner dispositions by command name', () => {
+  await t.test('catalog matches all 55 Owner dispositions by command name', async () => {
+    const { telegramCommandCatalog } = await import('../../src/planning/telegram-help.ts');
     const groups = { KEEP: keep, MERGE: ['cancel'], PENDING: Object.keys(pending) };
     for (const [disposition, names] of Object.entries(groups)) {
       assert.deepEqual(telegramCommandCatalog.filter(row => row[5] === disposition).map(row => row[0]).sort(), names.slice().sort());

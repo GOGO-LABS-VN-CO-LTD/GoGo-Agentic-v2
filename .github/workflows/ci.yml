@@ -400,7 +400,8 @@ jobs:
           import { integrationShards } from './tools/ci-shards.ts';
 
           const { GITHUB_API_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GH_TOKEN, CANDIDATE_SHA } = process.env;
-          const run = `${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}`;
+          const actions = `${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions`;
+          const run = `${actions}/runs/${GITHUB_RUN_ID}`;
           if (!/^[a-f0-9]{40}$/.test(CANDIDATE_SHA)) throw new Error('Invalid candidate SHA');
           const expected = new Map(integrationShards.map(({ name, gate }) => [name, gate]));
           for (const { name, gate } of JSON.parse(process.env.INTEGRATION_MATRIX).include) {
@@ -412,16 +413,19 @@ jobs:
           // This run's protected lookup binds each true entry to the shard and CANDIDATE_SHA.
           const reused = JSON.parse(process.env.REUSED);
           const latest = new Map();
-          // A partial rerun retains successful jobs. Stop at the scope job that produced this matrix
-          // so a full rerun can never fill a missing slot from an older matrix.
-          for (let attempt = Number(GITHUB_RUN_ATTEMPT); attempt >= 1; attempt--) {
-            const response = await fetch(`${run}/attempts/${attempt}/jobs?per_page=100`, {
+          const readJobsApi = async url => {
+            const response = await fetch(url, {
               headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${GH_TOKEN}` },
               redirect: 'error',
               signal: AbortSignal.timeout(15_000),
             });
             if (!response.ok) throw new Error(`Cannot read integration jobs (${response.status})`);
-            const { jobs, total_count } = await response.json();
+            return response.json();
+          };
+          // A partial rerun retains successful jobs. Stop at the scope job that produced this matrix
+          // so a full rerun can never fill a missing slot from an older matrix.
+          for (let attempt = Number(GITHUB_RUN_ATTEMPT); attempt >= 1; attempt--) {
+            const { jobs, total_count } = await readJobsApi(`${run}/attempts/${attempt}/jobs?per_page=100`);
             if (!Array.isArray(jobs) || jobs.length !== total_count) throw new Error('Incomplete integration jobs response');
             const seen = new Set();
             for (const job of jobs) {
@@ -440,8 +444,22 @@ jobs:
             if (!expected.has(name)) throw new Error(`Unexpected integration shard: ${name}`);
             if (!passed(job)) throw new Error(`Integration shard did not pass: ${name}`);
             const gate = `${expected.get(name)} (${CANDIDATE_SHA})`;
-            if (!job.steps?.some(step => step.name === gate && passed(step)) && reused[name] !== true) {
-              throw new Error(`Missing successful gate for ${name}: ${gate}`);
+            const hasGate = job => job.steps?.some(step => step.name === gate && passed(step));
+            if (!hasGate(job) && reused[name] !== true) {
+              // The attempt listing can report success before its step records are final.
+              let verified = false;
+              if (Number.isSafeInteger(job.id)) {
+                for (const delay of [0, 1000, 3000]) {
+                  if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+                  const detail = await readJobsApi(`${actions}/jobs/${job.id}`);
+                  if (detail.id !== job.id || detail.name !== name || !passed(detail)) break;
+                  if (hasGate(detail)) {
+                    verified = true;
+                    break;
+                  }
+                }
+              }
+              if (!verified) throw new Error(`Missing successful gate for ${name}: ${gate}`);
             }
             expected.delete(name);
           }

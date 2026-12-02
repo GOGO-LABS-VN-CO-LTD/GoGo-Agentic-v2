@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { parse } from 'yaml';
@@ -9,12 +13,13 @@ import { policySchema } from '../../tools/trusted-admission/contract.ts';
 type Job = {
   if: string;
   'runs-on': string;
-  env: { CANDIDATE_SHA: string; TRUSTED_REF: string };
+  env: { CANDIDATE_SHA: string; TRUSTED_SHA?: string; TRUSTED_REF?: string };
   steps: { uses?: string; with?: Record<string, unknown>; run?: string }[];
   needs?: string | string[];
 };
 type Workflow = {
-  on: { pull_request: { types: string[] }; workflow_call: { inputs: { candidate_sha: unknown } } };
+  on: { pull_request_target: { types: string[]; branches: string[] };
+    workflow_dispatch: { inputs: Record<string, unknown> }; workflow_call: { inputs: Record<string, unknown> } };
   permissions: Record<string, string>;
   jobs: Record<string, Job>;
 };
@@ -27,7 +32,7 @@ void test('guest-like runs for opted-in drafts and has a standalone dispatch pat
   const job = definition.jobs['guest-like'];
   assert.ok(job);
   const actions = ['opened', 'reopened', 'synchronize', 'converted_to_draft', 'labeled'];
-  assert.deepEqual(definition.on.pull_request.types, actions);
+  assert.deepEqual(definition.on.pull_request_target.types, actions);
   assert.deepEqual(definition.on.workflow_call.inputs.candidate_sha, { required: true, type: 'string' });
   assert.deepEqual(definition.permissions, { contents: 'read' });
   assert.equal(job['runs-on'], 'blacksmith-4vcpu-ubuntu-2604');
@@ -36,37 +41,78 @@ void test('guest-like runs for opted-in drafts and has a standalone dispatch pat
   const runs = (github: object, inputs: object = {}) => runInNewContext(condition, {
     github, inputs, contains: (labels: string[], name: string) => labels.includes(name),
   }, { timeout: 100 }) as unknown;
-  const dispatch = { event_name: 'workflow_dispatch', sha: 'fixture-sha' };
-  assert.equal(runs(dispatch, { candidate_sha: dispatch.sha }), true);
-  assert.equal(runs(dispatch, { candidate_sha: 'other-sha' }), false);
+  const dispatch = { event_name: 'workflow_dispatch', ref: 'refs/heads/develop', ref_protected: true };
+  assert.equal(runs(dispatch, { candidate_sha: 'candidate', trusted_sha: 'protected' }), true);
+  assert.equal(runs({ ...dispatch, ref: 'refs/heads/fixture' },
+    { candidate_sha: 'candidate', trusted_sha: 'protected' }), false);
   for (const action of actions) {
     for (const [draft, labels, expected] of [
       [true, [{ name: 'ci:integration' }], true], [false, [{ name: 'ci:integration' }], false], [true, [], false],
     ] as const) {
-      assert.equal(runs({ event_name: 'pull_request', event: { action, pull_request: { draft, labels } } }), expected);
+      assert.equal(runs({ event_name: 'pull_request_target', ref_protected: true, event: { action, pull_request: { draft, labels } } }), expected);
     }
   }
 
-  const checkouts = job.steps.filter(step => step.uses?.startsWith('actions/checkout@'));
-  assert.deepEqual(checkouts.map(step => step.with), [
-    { ref: '${{ github.workflow_sha }}', path: 'harness', 'persist-credentials': false },
-    { ref: '${{ env.TRUSTED_REF }}', path: 'protected', 'persist-credentials': false },
-    { ref: '${{ env.CANDIDATE_SHA }}', path: 'candidate', 'persist-credentials': false },
-  ]);
+  assert.deepEqual(definition.on.pull_request_target.branches, ['develop', 'master']);
   assert.equal(job.env.CANDIDATE_SHA, '${{ github.event.pull_request.head.sha || inputs.candidate_sha }}');
-  assert.match(job.env.TRUSTED_REF, /refs\/heads\/develop/);
-  assert.equal(job.steps.at(-1)?.run, 'node harness/tools/ci-guest-like.ts protected candidate "$CANDIDATE_SHA"');
 
   const ci = workflow('ci');
   assert.deepEqual(ci.jobs['guest-like'], {
-    if: "github.event_name == 'workflow_dispatch'",
+    if: "github.event_name == 'workflow_dispatch' && inputs.candidate_sha != ''",
     uses: './.github/workflows/ci-guest-like.yml',
     permissions: { contents: 'read' },
-    with: { candidate_sha: '${{ github.sha }}' },
+    with: {
+      candidate_sha: '${{ inputs.candidate_sha }}',
+      trusted_sha: '${{ inputs.trusted_sha }}',
+      image_pins_sha256: '${{ inputs.image_pins_sha256 }}',
+    },
   });
   for (const { needs } of Object.values(ci.jobs)) {
     assert.ok(![needs ?? []].flat().includes('guest-like'));
   }
+});
+
+void test('F-01 candidate changes cannot select the executed harness or TAP parser', t => {
+  const job = workflow('ci-guest-like').jobs['guest-like'] ?? assert.fail('missing job');
+  const run = job.steps.at(-1)?.run ?? assert.fail('missing harness');
+  const directory = mkdtempSync(join(tmpdir(), 'guest-like-workflow-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  for (const checkout of ['protected', 'harness', 'candidate']) {
+    const tools = join(directory, checkout, 'tools');
+    mkdirSync(tools, { recursive: true });
+    writeFileSync(join(tools, 'parser.ts'), `export const result = '${checkout}';\n`);
+    writeFileSync(join(tools, 'ci-guest-like.ts'),
+      "import { result } from './parser.ts'; console.log(result, process.argv.slice(2).join(' '));\n");
+  }
+  const actual = execFileSync('bash', ['-ec', run], {
+    cwd: directory, encoding: 'utf8',
+    env: { PATH: process.env.PATH, CANDIDATE_SHA: 'a'.repeat(40) },
+  });
+  assert.equal(actual.trim(), `protected protected candidate ${'a'.repeat(40)}`);
+  assert.ok(job.steps.some(step => step.run?.includes('npm --prefix protected ci --ignore-scripts')));
+});
+
+void test('F-03 replay selects the same trusted object when develop advances', () => {
+  const job = workflow('ci-guest-like').jobs['guest-like'] ?? assert.fail('missing job');
+  const selected = job.env.TRUSTED_SHA ?? job.env.TRUSTED_REF ?? assert.fail('missing trusted SHA');
+  const expression = selected.trim().slice(3, -2);
+  const inputs = { candidate_sha: 'a'.repeat(40), trusted_sha: 'b'.repeat(40) };
+  for (const sha of ['c'.repeat(40), 'd'.repeat(40)]) {
+    const github = { event_name: 'workflow_dispatch', event: { pull_request: {} }, ref: 'refs/heads/develop', sha };
+    assert.equal(runInNewContext(expression, { github, inputs }, { timeout: 100 }), inputs.trusted_sha);
+  }
+  assert.deepEqual(workflow('ci-guest-like').on.workflow_call.inputs.trusted_sha, { required: true, type: 'string' });
+  const validate = job.steps[0]?.run ?? assert.fail('missing input validation');
+  const runtime = `node@sha256:${'c'.repeat(64)}`;
+  const daemon = `docker@sha256:${'d'.repeat(64)}`;
+  const hash = createHash('sha256').update(`${runtime}\n${daemon}\n`).digest('hex');
+  const replay = (daemonImage: string) => execFileSync('bash', ['-ec', validate], {
+    encoding: 'utf8', env: { PATH: process.env.PATH, EVENT: 'workflow_dispatch', CANDIDATE_SHA: inputs.candidate_sha,
+      TRUSTED_SHA: inputs.trusted_sha, EXPECTED_IMAGE_PINS: hash,
+      GUEST_LIKE_RUNTIME_IMAGE: runtime, GUEST_LIKE_DAEMON_IMAGE: daemonImage },
+  });
+  assert.match(replay(daemon), new RegExp(hash));
+  assert.throws(() => replay(`docker@sha256:${'e'.repeat(64)}`), { status: 1 });
 });
 
 void test('container commands enforce offline install and read-only guest slots', () => {

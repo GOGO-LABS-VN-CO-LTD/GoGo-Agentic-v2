@@ -1,10 +1,17 @@
 name: CI Guest-like
 on:
-  pull_request:
+  pull_request_target:
+    branches: [develop, master]
     types: [opened, reopened, synchronize, converted_to_draft, labeled]
   workflow_call:
     inputs:
       candidate_sha:
+        required: true
+        type: string
+      trusted_sha:
+        required: true
+        type: string
+      image_pins_sha256:
         required: true
         type: string
 permissions:
@@ -12,38 +19,56 @@ permissions:
 jobs:
   guest-like:
     if: >-
-      ${{ (github.event_name == 'pull_request' && github.event.pull_request.draft == true &&
+      ${{ github.ref_protected &&
+      ((github.event_name == 'pull_request_target' && github.event.pull_request.draft == true &&
       contains(github.event.pull_request.labels.*.name, 'ci:integration')) ||
-      (github.event_name == 'workflow_dispatch' && inputs.candidate_sha == github.sha) }}
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop')) }}
     runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 30
     env:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || inputs.candidate_sha }}
-      TRUSTED_REF: >-
-        ${{ (github.base_ref == 'develop' || github.base_ref == 'master') && github.event.pull_request.base.sha ||
-        (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master') && github.sha || 'refs/heads/develop' }}
+      TRUSTED_SHA: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.base.sha || inputs.trusted_sha }}
+      # Both repository variables must be approved digest references. The daemon image supplies
+      # rootless DinD at UID 1000, and the runtime supplies the locked Node/npm plus Git, Bash and OpenSSL.
+      GUEST_LIKE_DAEMON_IMAGE: ${{ vars.CI_GUEST_LIKE_DAEMON_IMAGE }}
+      GUEST_LIKE_RUNTIME_IMAGE: ${{ vars.CI_GUEST_LIKE_RUNTIME_IMAGE }}
     steps:
+      - name: Validate checkout and image pins
+        env:
+          EVENT: ${{ github.event_name }}
+          EXPECTED_IMAGE_PINS: ${{ inputs.image_pins_sha256 }}
+        run: |
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ && "$TRUSTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          pins=$(printf '%s\n' "$GUEST_LIKE_RUNTIME_IMAGE" "$GUEST_LIKE_DAEMON_IMAGE" | openssl dgst -sha256 -r)
+          pins=${pins%% *}
+          printf 'image_pins_sha256=%s\n' "$pins"
+          if [[ "$EVENT" == workflow_dispatch ]]; then
+            [[ "$EXPECTED_IMAGE_PINS" == "$pins" ]]
+          fi
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.workflow_sha }}
-          path: harness
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.TRUSTED_REF }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || env.TRUSTED_SHA }}
           path: protected
+          fetch-depth: ${{ github.event_name != 'workflow_dispatch' && 1 || 0 }}
           persist-credentials: false
+      - name: Select the protected harness and policy
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT" == workflow_dispatch ]]; then
+            git -C protected merge-base --is-ancestor "$TRUSTED_SHA" HEAD
+          fi
+          git -C protected checkout --detach "$TRUSTED_SHA"
+          test "$(git -C protected rev-parse HEAD)" = "$TRUSTED_SHA"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.2
+      - name: Install protected TAP parser dependencies
+        run: npm --prefix protected ci --ignore-scripts --no-audit --no-fund
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.CANDIDATE_SHA }}
           path: candidate
           persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.22.2
-      - name: Install protected TAP parser dependencies
-        run: |
-          npm --prefix protected ci --ignore-scripts --no-audit --no-fund
-          ln -s ../protected/node_modules harness/node_modules
       - name: Run guest-like checks
-        run: node harness/tools/ci-guest-like.ts protected candidate "$CANDIDATE_SHA"
+        run: node protected/tools/ci-guest-like.ts protected candidate "$CANDIDATE_SHA"

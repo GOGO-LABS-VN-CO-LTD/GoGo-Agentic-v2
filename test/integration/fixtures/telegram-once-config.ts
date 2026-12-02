@@ -33,7 +33,7 @@ function fixture(): TelegramOnceConfig {
           ...connection,
           async query(statement, params) {
             const result = await connection.query(statement, params).catch((error: unknown) => {
-              if (statement === 'COMMIT' && error instanceof Error && error.message === 'fixture_fail_telegram_commit') {
+              if (statement === 'COMMIT' && error instanceof Error && error.message === 'owner_review_binding_mismatch') {
                 send({ kind: 'commit_failed' });
               }
               throw error;

@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { canonicalDigest } from '../contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../contracts/digests.ts';
 import type { Event } from '../contracts/domain.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { requireTransaction, scopeKey } from './postgres.ts';
@@ -68,28 +69,27 @@ export class TelegramPoll {
     }
   }
 
-  run<T>(work: (poll: Lease) => Promise<T>): Promise<T> {
+  run<T>(work: (poll: Lease & { nonce: string }) => Promise<T>): Promise<T> {
     return this.#withLock(async () => {
+      const nonce = randomUUID();
       const lease = await this.broker.run(this.context, access, async sql => {
         await sql.query('INSERT INTO v2.telegram_polls (bot_id,scope_id) VALUES ($1,$2) ON CONFLICT (bot_id) DO NOTHING',
           [this.#botId, scopeKey(this.context.principal.scope)]);
-        const { rows } = await sql.query(`UPDATE v2.telegram_polls SET state='open',epoch=epoch+1
-          WHERE bot_id=$1 AND state='ready' RETURNING next_offset,epoch::text,generation::text`, [this.#botId]);
+        const { rows } = await sql.query(`UPDATE v2.telegram_polls SET state='open',epoch=epoch+1,request_digest=decode($2,'hex')
+          WHERE bot_id=$1 AND state='ready' RETURNING next_offset,epoch::text,generation::text`, [this.#botId, sha256(nonce)]);
         if (!rows[0]) throw new Error('telegram_poll_unresolved');
         return { offset: offset.parse(rows[0].next_offset), epoch: z.string().parse(rows[0].epoch),
           generation: z.string().parse(rows[0].generation) };
       });
-      return work(lease);
+      return work({ ...lease, nonce });
     });
   }
 
-  async finishRequest(poll: { offset: number; epoch: string }, state: 'success' | 'rejected' | 'conflict') {
+  async finishRequest(poll: { offset: number; epoch: string; nonce: string }, state: 'success' | 'rejected' | 'conflict') {
     await this.broker.run(this.context, access, async sql => {
-      const result = await sql.query(`UPDATE v2.telegram_polls SET state=$3,
-        confirmed_offset=CASE WHEN $4 THEN $5 ELSE confirmed_offset END
-        WHERE bot_id=$1 AND epoch=$2 AND state='open' AND next_offset=$5`,
-      [this.#botId, poll.epoch, state === 'conflict' ? 'conflict' : 'ready', state === 'success', poll.offset]);
-      if (result.rowCount !== 1) throw new Error('telegram_poll_cursor_conflict');
+      const { rows } = await sql.query('SELECT v2.finish_telegram_poll($1,$2,$3,$4,$5) AS finished',
+        [this.#botId, poll.epoch, poll.offset, poll.nonce, state]);
+      if (rows[0]?.finished !== true) throw new Error('telegram_poll_cursor_conflict');
     });
   }
 
@@ -103,12 +103,13 @@ export class TelegramPoll {
   }
 
   reset({ expectedOffset, targetOffset, reason }: TelegramPollReset) {
-    return this.#withLock(() => this.broker.run(this.context, access, async sql => {
+    return this.broker.run(this.context, access, async sql => {
       const { rows } = await sql.query('SELECT v2.reset_telegram_poll($1,$2,$3,$4)::text AS epoch',
         [this.#botId, expectedOffset, targetOffset, reason]);
+      if (rows[0]?.epoch === '-1') throw new Error('telegram_poll_busy');
       if (rows[0]?.epoch == null) throw new Error('telegram_poll_reset_refused');
       return { status: 'reset', offset: targetOffset, epoch: z.string().parse(rows[0].epoch) };
-    }));
+    });
   }
 
   readUpdate(update: TelegramPollUpdate) {

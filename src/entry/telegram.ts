@@ -7,7 +7,7 @@ import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
 import { DomainDenial, GoalPathSchema } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
 import { Commands } from '../persistence/commands.ts';
-import { PolicyGate, PrincipalBroker } from '../persistence/policy.ts';
+import { PolicyDenied, PolicyGate, PrincipalBroker } from '../persistence/policy.ts';
 import { TelegramPoll } from '../persistence/telegram-poll.ts';
 import type { TelegramPollReset } from '../persistence/telegram-poll.ts';
 import { OwnerReview } from '../planning/review-ingress.ts';
@@ -15,6 +15,13 @@ import { TelegramReplay } from '../planning/telegram-replay.ts';
 import { getUpdates } from '../telegram/get-updates.ts';
 import { takeTelegramOnceConfig } from './telegram-config.ts';
 import type { TelegramOnceConfig } from './telegram-config.ts';
+
+// Only typed, terminal update refusals become a no-Goal receipt and advance the cursor
+// atomically. Lookup, transport, database and unclassified failures leave the update pending.
+const updateRefusals = new Set([
+  'owner_review_binding_mismatch', 'owner_review_unavailable_or_consumed', 'stale_owner_review',
+  'review_manifest_mismatch', 'callback_binding_mismatch', 'decision_callback_replayed',
+]);
 
 async function telegramLane(config: TelegramOnceConfig) {
   const { pool, journal, deployment, binding } = config;
@@ -40,7 +47,7 @@ export async function telegramReset(config: TelegramOnceConfig, request: Telegra
 export async function telegramOnce(config: TelegramOnceConfig) {
   const { deployment, binding, transport } = config;
   const { address, path, pathDigest, matches, principals, broker, context, lane } = await telegramLane(config);
-  const policy = { gate: new PolicyGate(principals), grant: config.grant };
+  const policy = { gate: new PolicyGate(principals, code => { throw new Error(code); }), grant: config.grant };
   const authority = { ...config.authority,
     verifyReviewTopic: async (context: TenantContext, target: GoalPath, sender: TelegramAddress) =>
       matches(sender) && canonicalDigest(target) === pathDigest
@@ -78,8 +85,12 @@ export async function telegramOnce(config: TelegramOnceConfig) {
       }
       if (!prior && updateId < offset) return lane.markCursorConflict(poll);
       const result = await replay.dispatch(envelope, update).catch((error: unknown) => {
-        if (prior && error instanceof DomainDenial && error.message === 'telegram_replay_binding_mismatch') {
+        if (prior && error instanceof DomainDenial && error.code === 'telegram_replay_binding_mismatch') {
           return lane.markCursorConflict(poll);
+        }
+        const denial = error instanceof PolicyDenied ? error.recheckDenial : error;
+        if (!prior && denial instanceof DomainDenial && updateRefusals.has(denial.code)) {
+          return { ignored: 'rejected' } as const;
         }
         throw error;
       });

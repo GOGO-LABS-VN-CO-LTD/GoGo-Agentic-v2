@@ -21,22 +21,9 @@ const ownerUpdate = v1ReviewCommand;
 const ownerCommandId = telegramReviewCommandId(address.botId, ownerUpdate.update_id);
 const reviewGrantId = 'telegram-long-poll/telegram.command.goal-review';
 const success = (...updates: unknown[]) => ({ status: 200, body: { ok: true, result: updates } });
-const rejectedUpdates = [
-  { update_id: 90, my_chat_member: {} },
-  { update_id: 91, message: { ...ownerUpdate.message, text: 'hello' } },
-  { update_id: 92, message: { ...ownerUpdate.message, from: { id: 402, is_bot: false } } },
-  { update_id: 93, message: { ...ownerUpdate.message, chat: { id: -2002 } } },
-  { update_id: 94, message: { ...ownerUpdate.message, message_thread_id: 302 } },
-  { ...v1ReviewCallback, update_id: 96 },
-];
-const rejectedDispositions = rejectedUpdates.map(({ update_id }) => ({ updateId: update_id, disposition: 'rejected', eventId: null }));
-const rejectedLedger = rejectedUpdates.map(({ update_id }) => ({
-  update_id, disposition: 'rejected', goal_id: null, command_id: null, event_id: null,
-}));
-
 export async function telegramLongPollCase(t: TestContext, fixture: {
   admin: ConnectionPool; adminUrl: string; appUrl: string; directory: string; journalKey: Buffer;
-  target: GoalPath; candidate: PlanVersion; owner: TenantContext;
+  buttons: { kind: string; callbackData: string }[]; target: GoalPath; candidate: PlanVersion; owner: TenantContext;
 }) {
   const { admin, target, candidate, owner } = fixture;
   const app = postgresPool(fixture.appUrl, 1, { connectionTimeoutMillis: 3_000 });
@@ -178,6 +165,8 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
     for (const [operation, action, resource] of [
       ['goal.read', 'read', goalResource(target)],
       ['telegram.command.goal-review', 'open', goalResource(target)],
+      ['telegram.command.goal-approve', 'approve', goalResource(target)],
+      ['owner_review.respond', 'respond', approval],
       ['owner_review.open', 'open', approval],
     ] as const) {
       await storeGrant(sql, { version: 1, kind: 'direct', grantId: 'telegram-long-poll/' + operation, revision: 1, revokeEpoch: 0,
@@ -186,8 +175,30 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
         issuedAt: '2020-01-01T00:00:00Z', expiresAt: '2999-01-01T00:00:00Z', delegationAllowed: false }, owner);
     }
   });
+  const [reviewId] = fixture.buttons[0]!.callbackData.split('.');
+  const rejectedUpdates = [
+    { update_id: 90, my_chat_member: {} },
+    { update_id: 91, message: { ...ownerUpdate.message, text: 'hello' } },
+    { update_id: 92, message: { ...ownerUpdate.message, from: { id: 402, is_bot: false } } },
+    { update_id: 93, message: { ...ownerUpdate.message, chat: { id: -2002 } } },
+    { update_id: 94, message: { ...ownerUpdate.message, message_thread_id: 302 } },
+    { ...v1ReviewCallback, update_id: 95, callback_query: { ...v1ReviewCallback.callback_query,
+      data: reviewId + '.abcdefghijklmnopqrstuv' } },
+    { ...v1ReviewCallback, update_id: 96 },
+  ];
+  const rejectedDispositions = rejectedUpdates.map(({ update_id }) => ({ updateId: update_id, disposition: 'rejected', eventId: null }));
+  const rejectedLedger = rejectedUpdates.map(({ update_id }) => ({
+    update_id, disposition: 'rejected', goal_id: null, command_id: null, event_id: null,
+  }));
+  const callbacks = ['reject', 'request_changes', 'question'].map((kind, index) => {
+    const button = fixture.buttons.find(candidate => candidate.kind === kind);
+    assert.ok(button, kind);
+    return { update_id: 98 + index, callback_query: { ...v1ReviewCallback.callback_query, data: button.callbackData } };
+  });
+  const callbackLedger = callbacks.map(({ update_id }) => ({ update_id, disposition: 'rejected',
+    goal_id: null, command_id: null, event_id: null }));
   const baseline = await readback();
-  assert.deepEqual(baseline.counts, { checkpoints: 0, inbox: 2, outbox: 2 });
+  assert.deepEqual(baseline.counts, { checkpoints: 1, inbox: 3, outbox: 3 });
 
   const refusedTopic = launch({ denyTopic: true });
   await request(refusedTopic, 0);
@@ -209,8 +220,9 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
   assert.deepEqual(await audit(), []);
   await assert.rejects(asApp("UPDATE v2.telegram_polls SET next_offset=96 WHERE bot_id=$1"), { code: '23514' });
 
+  // A database exception whose text matches a domain code still rolls back the command and cursor.
   await withConnection(admin, sql => sql.query(`CREATE FUNCTION v2.telegram_test_fail_commit() RETURNS trigger
-    LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture_fail_telegram_commit'; END $$;
+    LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'owner_review_binding_mismatch'; END $$;
     CREATE CONSTRAINT TRIGGER telegram_test_fail_commit AFTER INSERT ON v2.telegram_updates
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.disposition = 'command')
     EXECUTE FUNCTION v2.telegram_test_fail_commit()`));
@@ -229,16 +241,16 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
 
   const retry = launch({ pause: true });
   await request(retry, 98);
-  retry.reply(success(ownerUpdate));
+  retry.reply(success(...callbacks, ownerUpdate));
   assert.deepEqual(await retry.read(), { kind: 'after_commit' });
   const committed = await readback();
   const eventId = committed.receipts[0]?.event_id as string;
   assert.equal(typeof eventId, 'string');
   assert.deepEqual(committed, {
     poll: { state: 'ready', epoch: 4, next_offset: 102, confirmed_offset: 98 },
-    ledger: [...rejectedLedger, botReceipt,
+    ledger: [...rejectedLedger, botReceipt, ...callbackLedger,
       { update_id: 101, disposition: 'command', goal_id: target.goalId, command_id: ownerCommandId, event_id: eventId }],
-    counts: { checkpoints: 1, inbox: 3, outbox: 3 },
+    counts: { checkpoints: 2, inbox: 4, outbox: 4 },
     receipts: [{ goal_id: target.goalId, command_id: ownerCommandId, event_id: eventId,
       actor_id: owner.principal.subject.actorId, principal_id: owner.principal.subject.principalId, outbox_event: eventId }],
   });
@@ -292,7 +304,7 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
 
   const lower = launch();
   await request(lower, 102);
-  lower.reply(success({ update_id: 89, my_chat_member: {} }));
+  lower.reply(success({ update_id: 88, my_chat_member: {} }));
   assert.deepEqual(await lower.read(), { status: 'blocked', code: 'telegram_poll_cursor_conflict' });
   assert.equal((await lower.done).code, 1);
   await waitForPollLockRelease();
@@ -333,6 +345,9 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
   await blocked(launch(), 'telegram_poll_busy');
   await blocked(reset(91, 89), 'telegram_poll_busy');
   assert.equal(parked.messages.filter(message => message.kind === 'request').length, 1);
+  await assert.rejects(asApp("UPDATE v2.telegram_polls SET state='ready' WHERE bot_id=$1"), { code: '23514' });
+  assert.equal((await asApp("SELECT v2.finish_telegram_poll($1,epoch,91,'wrong','success') AS ok FROM v2.telegram_polls WHERE bot_id=$1")).rows[0]?.ok, false);
+  await blocked(reset(91, 91), 'telegram_poll_busy');
   parked.kill();
   assert.equal((await parked.done).signal, 'SIGKILL');
   await waitForPollLockRelease();
@@ -341,5 +356,14 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
   const unresolved = await readback();
   assert.equal(unresolved.poll?.state, 'open');
   assert.deepEqual(unresolved, { ...rebased, poll: { ...rebased.poll, state: 'open', epoch: epoch + 1 } });
+  await resetTo(91, 91, epoch + 2);
+  const recovered = await readback();
+  assert.deepEqual(recovered, { ...rebased, poll: { ...rebased.poll, epoch: epoch + 2 } });
+  assert.equal((await audit()).at(-1)?.epoch, epoch + 2);
+  const resumed = launch();
+  await request(resumed, 91);
+  resumed.reply(success());
+  assert.deepEqual(await resumed.read(), { status: 'completed', offset: 91, dispositions: [] });
+  assert.equal((await resumed.done).code, 0);
   t.diagnostic(JSON.stringify({ requests: transcript, failed, committed, confirmed, unresolved }));
 }

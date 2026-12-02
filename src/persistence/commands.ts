@@ -24,7 +24,7 @@ import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
 import { commandOperation } from '../contracts/policy.ts';
 import type { PolicyRequest } from '../contracts/policy.ts';
 import type { EvidenceRef } from '../contracts/scope.ts';
-import { deny, EvidenceRefSchema, GoalPathSchema, id, ModelIdentitySchema, digest, revision, sameGoal, samePlan, sameScope, sameSubject } from '../contracts/scope.ts';
+import { DomainDenial, deny, EvidenceRefSchema, GoalPathSchema, id, ModelIdentitySchema, digest, revision, sameGoal, samePlan, sameScope, sameSubject } from '../contracts/scope.ts';
 import type { GoalPath, PlanPath, Product } from '../contracts/scope.ts';
 import { bindTenantSettings, scopeKey, tenantBinding, transactionIO } from './postgres.ts';
 import type { ConnectionBroker, ConnectionPool, Sql } from './postgres.ts';
@@ -706,7 +706,7 @@ export class Commands {
       `SELECT r.body, s.review_id AS consumed FROM v2.owner_reviews r LEFT JOIN v2.owner_review_responses s USING (scope_id,goal_id,review_id)
        WHERE (r.scope_id,r.goal_id,r.review_id)=($1,$2,$3)`, [...goalKey(path), command.reviewId],
     )).rows[0] : undefined;
-    const ticket = review && ReviewTicket.safeParse(review.body).data;
+    const ticket = review && ReviewTicket.parse(review.body);
     if (command.kind === 'respond_owner_review' && head) {
       let checked: Promise<ReviewTicket> | undefined;
       prepared.responseTicket = () => checked ??= this.#responseTicket(sql, context, command, head, ticket, Boolean(review?.consumed), Boolean(replay));
@@ -745,8 +745,8 @@ export class Commands {
             await prepared.responseTicket();
             return true;
           } catch (error) {
-            if (error instanceof Error && ['owner_review_unavailable_or_consumed', 'review_topic_mismatch',
-              'owner_review_binding_mismatch'].includes(error.message)) return false;
+            if (error instanceof DomainDenial && ['owner_review_unavailable_or_consumed', 'review_topic_mismatch',
+              'owner_review_binding_mismatch'].includes(error.code)) return error;
             throw error;
           }
         }

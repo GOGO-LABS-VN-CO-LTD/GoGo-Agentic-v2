@@ -7,7 +7,7 @@ import type { ReplanEvidence } from '../contracts/replan.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext, TelegramAddress } from '../contracts/identity.ts';
 import type { OperationId } from '../contracts/policy.ts';
-import { deny, digest, EvidenceRefSchema, GoalPathSchema, id, ProductSchema, sameScope, sameSubject } from '../contracts/scope.ts';
+import { DomainDenial, deny, digest, EvidenceRefSchema, GoalPathSchema, id, ProductSchema, sameScope, sameSubject } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
 import { deliverNext, goalKey, intakeCancelled, loadPlan, lockGoal, readGoalOwner, reviewRevisionCurrent, reviewSourceCurrent } from '../persistence/commands.ts';
 import type { Command, CommandAuthority } from '../persistence/commands.ts';
@@ -99,7 +99,7 @@ export class OwnerReview {
       await this.#requireOwner(context, path);
       return true;
     } catch (error) {
-      if (error instanceof Error && ['goal_owner_required', 'review_topic_mismatch'].includes(error.message)) return false;
+      if (error instanceof DomainDenial && ['goal_owner_required', 'review_topic_mismatch'].includes(error.code)) return false;
       throw error;
     }
   }
@@ -278,8 +278,8 @@ export class OwnerReview {
   }
 
   async #rejectResponse(error: unknown, context: TenantContext, path: GoalPath, ticket?: ReviewTicket): Promise<never> {
-    if (!(error instanceof Error && ['invalid_or_stale_scope', 'goal_owner_required', 'review_topic_mismatch',
-      'owner_review_binding_mismatch', 'owner_review_unavailable_or_consumed'].includes(error.message))) throw error;
+    if (!(error instanceof DomainDenial && ['invalid_or_stale_scope', 'goal_owner_required', 'review_topic_mismatch',
+      'owner_review_binding_mismatch', 'owner_review_unavailable_or_consumed'].includes(error.code))) throw error;
     const purpose = 'owner-review';
     const planId = ticket?.plan?.path.planId ?? path.goalId;
     const taskId = ticket?.plan?.taskId ?? null;
@@ -290,7 +290,7 @@ export class OwnerReview {
     await this.broker.run(context, { purpose, action: 'read' }, sql => this.policy.gate.authorizeIn(sql, context, request,
       { kind: 'command', goalId: path.goalId, commandId: request.correlationId }, {
         load: async sql => ({ goalOwner: await this.#matchesGoalOwner(sql, context, path) ? context.principal.subject : undefined }),
-        recheck: () => Promise.resolve(false),
+        recheck: () => Promise.resolve(error),
       }));
     throw error;
   }

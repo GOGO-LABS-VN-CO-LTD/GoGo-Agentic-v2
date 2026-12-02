@@ -82,9 +82,9 @@ void describe('A-06 v1 journal and signed ledger stay byte-stable', () => {
         '0037_brain_claim_peer_binding.sql', '0038_goal_evidence_bindings.sql',
         '0039_company_goal_evidence.sql', '0040_v1_import_history.sql', '0041_v1_import_history_write.sql',
         '0042_v1_import_receipt_guard.sql', '0043_v1_import_write_guard.sql', '0044_g5_execution_recovery.sql',
-        '0045_scheduler_claims.sql', '0046_telegram_poll.sql', '0047_telegram_poll_recovery.sql'] : []];
+        '0045_scheduler_claims.sql', '0046_telegram_poll.sql', '0047_telegram_poll_recovery.sql', '0048_telegram_open_recovery.sql'] : []];
     assert.deepEqual(migrations.slice(-tail.length), tail);
-    assert.equal(migrations.length, candidateBuild ? 45 : 31);
+    assert.equal(migrations.length, candidateBuild ? 46 : 31);
     assert.equal((migrations as readonly string[]).includes('0027_policy_recovery.sql'), false);
   });
 

@@ -129,7 +129,8 @@ async function telegramOnceFixture({ committed = false, product = gogo, verify =
     if (sql.includes('pg_try_advisory_lock')) return [{ acquired: true }];
     if (sql.includes("SET state='open'")) return [{ next_offset: offset, epoch: String(++epoch), generation: '0' }];
     if (sql.includes("SET state='conflict'")) return [{}];
-    if (sql.includes('SET state=$3') || sql.includes('INSERT INTO v2.telegram_polls')) return [{}];
+    if (sql.includes('v2.finish_telegram_poll')) return [{ finished: true }];
+    if (sql.includes('INSERT INTO v2.telegram_polls')) return [{}];
     if (sql.includes('FROM v2.telegram_updates')) return committed ? [{ disposition: 'command', event_id: event.eventId }] : [];
     if (sql.includes('SET next_offset=')) return [];
     if (sql.includes('SELECT owner_actor,owner_id FROM v2.goals')) return [{ owner_actor: owner.actorId, owner_id: owner.principalId }];

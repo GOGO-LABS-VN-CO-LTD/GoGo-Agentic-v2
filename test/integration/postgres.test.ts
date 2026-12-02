@@ -982,9 +982,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const fixture = await reviewFixture('g4-telegram-long-poll', [], plan.tasks, {
       admin: caseAdmin, app: caseApp, runtimeAdmin: caseRuntimeAdmin, broker: fixtureBroker(caseApp, caseJournal),
     }, caseJournal);
+    const card = await fixture.reviews.open(fixture.telegram, fixture.target);
+    await orderThrough(fixtureBroker(caseApp, caseJournal), fixture.commands, 3, fixture.orderState);
     const { telegramLongPollCase } = await import('./telegram-long-poll.ts');
     await telegramLongPollCase(suite, {
-      ...fixture, admin: caseAdmin, adminUrl: databaseUri(name), appUrl: databaseUri(name, 'app'),
+      ...fixture, buttons: card.buttons, admin: caseAdmin, adminUrl: databaseUri(name), appUrl: databaseUri(name, 'app'),
       directory, journalKey, owner: contexts.gogo,
     });
   });

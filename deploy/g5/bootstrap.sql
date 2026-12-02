@@ -1,5 +1,5 @@
 -- Run in a transaction under the cluster bootstrap operator after checking migration history.
--- Login passwords come from separately protected DSNs through a transaction-local parameter.
+-- Login SCRAM verifiers arrive through a transaction-local parameter.
 DO $bootstrap$
 DECLARE
   groups constant text[] := ARRAY[
@@ -12,13 +12,14 @@ DECLARE
   login_roles constant jsonb := '{
     "g5_migrate":["v2_owner"], "g5_provision":["v2_provision"],
     "g5_control":["v2_app","v2_runtime_admin"], "g5_exec_app":["v2_app"],
-    "g5_recovery":["v2_recovery"], "g5_inventory_verifier":["v2_brain_inventory_verifier"]
+    "g5_recovery":["v2_recovery"], "g5_inventory_verifier":["v2_brain_inventory_verifier"],
+    "g5_doctor":[]
   }';
   owner_grants constant text[] := ARRAY[
     'v2_brain_receipt_definer', 'v2_brain_issuance_definer', 'v2_brain_inventory_definer',
     'v2_policy', 'v2_recovery', 'v2_registry_controller', 'v2_credential_provisioner', 'v2_registry_audit'
   ];
-  secrets constant jsonb := current_setting('g5.bootstrap_passwords')::jsonb;
+  verifiers constant jsonb := current_setting('g5.bootstrap_verifiers')::jsonb;
   names constant text[] := groups || ARRAY(SELECT jsonb_object_keys(login_roles));
   fresh text[] := '{}';
   role_name text;
@@ -78,11 +79,14 @@ BEGIN
   END IF;
   FOR role_name IN SELECT jsonb_object_keys(login_roles) LOOP
     IF role_name = ANY(fresh) THEN
-      IF coalesce(secrets->>role_name, '') = '' THEN RAISE EXCEPTION 'g5_login_secret_missing'; END IF;
-      SELECT array_agg(quote_ident(name)) INTO expected FROM jsonb_array_elements_text(login_roles->role_name) AS name;
-      EXECUTE format('CREATE ROLE %I LOGIN %s IN ROLE %s PASSWORD %L', role_name,
+      IF coalesce(verifiers->>role_name, '') !~ '^SCRAM-SHA-256[$]4096:[A-Za-z0-9+/]{22}==[$][A-Za-z0-9+/]{43}=:[A-Za-z0-9+/]{43}=$' THEN
+        RAISE EXCEPTION 'g5_login_verifier_invalid';
+      END IF;
+      SELECT ARRAY(SELECT quote_ident(name) FROM jsonb_array_elements_text(login_roles->role_name) AS name) INTO expected;
+      EXECUTE format('CREATE ROLE %I LOGIN %s%s PASSWORD %L', role_name,
         CASE WHEN role_name IN ('g5_migrate','g5_provision','g5_control') THEN 'NOINHERIT' ELSE 'INHERIT' END,
-        array_to_string(expected, ','), secrets->>role_name);
+        CASE WHEN cardinality(expected) > 0 THEN ' IN ROLE ' || array_to_string(expected, ',') ELSE '' END,
+        verifiers->>role_name);
     END IF;
   END LOOP;
 
@@ -92,6 +96,8 @@ BEGIN
   IF to_regclass('public.v2_migration_history') IS NULL THEN
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO %s', current_database(),
       (SELECT string_agg(quote_ident(name), ',') FROM jsonb_object_keys(login_roles) AS name));
+  ELSIF 'g5_doctor' = ANY(fresh) THEN
+    EXECUTE format('GRANT CONNECT ON DATABASE %I TO g5_doctor', current_database());
   END IF;
   REVOKE CREATE ON SCHEMA public FROM PUBLIC;
   GRANT CREATE ON SCHEMA public TO v2_owner;

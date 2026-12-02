@@ -1,7 +1,9 @@
-import { createPublicKey, verify } from 'node:crypto';
+import { createHash, createHmac, createPublicKey, pbkdf2Sync, randomBytes, verify } from 'node:crypto';
+import type { KeyObject } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, open, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { lstat, open, readFile, realpath } from 'node:fs/promises';
+import { userInfo } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { canonicalDigest, sha256 } from '../src/contracts/digests.ts';
@@ -10,11 +12,13 @@ import { digest, id, ProductSchema, revision, sameScope, sameSubject, SubjectSch
 import { requireG5AppLogin } from '../src/entry/g5-app-login.ts';
 import { readBrainInventoryPin } from '../src/persistence/brain-inventory-pin.ts';
 import { loadBrainFirstInventory, verifyBrainInventory } from '../src/persistence/brain-inventory-verifier.ts';
+import { g5OwnerSpkiDigest, requireG5OwnerKeyPin } from '../src/persistence/g5-owner-key.ts';
 import { FileDenialJournal, genesis, Recovery } from '../src/persistence/journal.ts';
 import { PrincipalBroker, requirePrincipalOrigin } from '../src/persistence/principal-broker.ts';
 import { checkDefaultMigrationHistory, JournalHeadSchema, migrate, postgresPool, scopeKey, scopeParts, transaction,
   withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../src/persistence/postgres.ts';
+import { parsePilotDsn } from './g5-loopback.ts';
 import { readTemporal, renderTemporalConfig, temporalSchema } from './g5-pilot-temporal.ts';
 
 const bindingSchema = z.strictObject({
@@ -33,7 +37,8 @@ const configSchema = z.strictObject({
   database: z.strictObject({
     bootstrap: z.string().min(1).optional(), migrator: z.string().min(1).optional(),
     provision: z.string().min(1).optional(), control: z.string().min(1).optional(),
-    app: z.string().min(1), recovery: z.string().min(1), verifier: z.string().min(1).optional(),
+    app: z.string().min(1), recovery: z.string().min(1).optional(), verifier: z.string().min(1).optional(),
+    doctor: z.string().min(1),
   }),
   custody: z.strictObject({ directory: z.string().min(1), witness: z.string().min(1), keyFile: z.string().min(1) }),
   inventory: z.strictObject({ artifact: z.string().min(1), signature: z.string().min(1) }),
@@ -42,7 +47,7 @@ const configSchema = z.strictObject({
 export type PilotConfig = z.infer<typeof configSchema>;
 const loginNames = {
   migrator: 'g5_migrate', provision: 'g5_provision', control: 'g5_control',
-  app: 'g5_exec_app', recovery: 'g5_recovery', verifier: 'g5_inventory_verifier',
+  app: 'g5_exec_app', recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', doctor: 'g5_doctor',
 } as const;
 const purpose = 'g5-readiness';
 
@@ -62,42 +67,62 @@ export async function readPilotSecret(path: string): Promise<Buffer> {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = await file.stat();
-    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0) {
+    if (!info.isFile() || info.uid !== process.getuid?.() || ![0o400, 0o600].includes(info.mode & 0o7777)) {
       throw new Error('private_file');
     }
     return await file.readFile();
   } finally { await file.close(); }
 }
 
-async function verifiedIdentity(config: PilotConfig, role: 'owner' | 'worker') {
+export async function verifiedIdentity(config: PilotConfig, role: 'owner' | 'worker') {
   const binding = config.identities[role];
-  const key = createPublicKey(await readFile(binding.publicKeyFile));
+  const pem = (await readPilotSecret(binding.publicKeyFile)).toString('utf8');
+  requireCheck(pem.startsWith('-----BEGIN PUBLIC KEY-----'), role + '_credential');
+  const key = createPublicKey(pem);
   const proof = proofSchema.parse(JSON.parse((await readPilotSecret(binding.proofFile)).toString('utf8')));
   const { claims } = proof;
   const channel: 'cli' | 'worker' = role === 'owner' ? 'cli' : 'worker';
-  const valid = () => key.asymmetricKeyType === 'ed25519' && Date.parse(claims.expiresAt) > Date.now()
-    && claims.channel === channel && claims.externalId === binding.externalId
-    && sameSubject(claims.subject, binding.subject) && sameScope(claims.scope, config.scope)
-    && claims.environmentId === config.environmentId && claims.policyDigest === config.policyDigest
-    && verify(null, Buffer.from(canonicalDigest(claims), 'ascii'), key, Buffer.from(proof.signature, 'base64url'));
+  const valid = () => {
+    const ttl = Date.parse(claims.expiresAt) - Date.now();
+    return key.asymmetricKeyType === 'ed25519' && ttl > 0 && ttl <= 30 * 60_000
+      && claims.channel === channel && claims.externalId === binding.externalId
+      && sameSubject(claims.subject, binding.subject) && sameScope(claims.scope, config.scope)
+      && claims.environmentId === config.environmentId && claims.policyDigest === config.policyDigest
+      && verify(null, Buffer.from(canonicalDigest(claims), 'ascii'), key, Buffer.from(proof.signature, 'base64url'));
+  };
   requireCheck(valid(), role + '_credential');
-  return { proof, verify: (credential: typeof proof) => {
+  return { key, proof, verify: (credential: typeof proof) => {
     requireCheck(credential === proof && valid(), role + '_credential');
     return Promise.resolve({ channel, externalId: claims.externalId, sessionId: claims.sessionId });
   } };
 }
 
+function scramVerifier(password: string): string {
+  // Apply the same SASLprep mappings as the pinned node-postgres SCRAM client.
+  const spaces = /[\u00A0\u1680\u2000-\u200B\u202F\u205F\u3000]/gu;
+  const mappedToNothing = /[\u00AD\u034F\u1806\u180B-\u180D\u200C\u200D\u2060\uFE00-\uFE0F\uFEFF]/gu;
+  const prepared = password.replace(spaces, ' ').replace(mappedToNothing, '').normalize('NFKC');
+  const salt = randomBytes(16);
+  const iterations = 4096;
+  const salted = pbkdf2Sync(prepared, salt, iterations, 32, 'sha256');
+  const clientKey = createHmac('sha256', salted).update('Client Key').digest();
+  const storedKey = createHash('sha256').update(clientKey).digest('base64');
+  const serverKey = createHmac('sha256', salted).update('Server Key').digest('base64');
+  return `SCRAM-SHA-256$${iterations}:${salt.toString('base64')}$${storedKey}:${serverKey}`;
+}
+
 export async function bootstrapPilot(admin: ConnectionPool, passwords: Record<string, string>) {
   const setup = await readFile(new URL('../deploy/g5/bootstrap.sql', import.meta.url), 'utf8');
+  const verifiers = Object.fromEntries(Object.entries(passwords).map(([login, password]) => [login, scramVerifier(password)]));
   await withConnection(admin, client => transaction(client, async sql => {
     await sql.query('SELECT pg_advisory_xact_lock(171, 1)');
     await checkDefaultMigrationHistory(sql);
-    await sql.query("SELECT set_config('g5.bootstrap_passwords', $1, true)", [JSON.stringify(passwords)]);
+    await sql.query("SELECT set_config('g5.bootstrap_verifiers', $1, true)", [JSON.stringify(verifiers)]);
     await sql.query(setup);
   }));
 }
 
-export async function provisionPilot(pool: ConnectionPool, config: PilotConfig) {
+export async function provisionPilot(pool: ConnectionPool, config: PilotConfig, ownerKey: KeyObject) {
   const scope = scopeKey(config.scope);
   await withConnection(pool, client => transaction(client, async sql => {
     await sql.query('SET LOCAL ROLE v2_provision');
@@ -106,6 +131,11 @@ export async function provisionPilot(pool: ConnectionPool, config: PilotConfig) 
     const deployment = await sql.query('SELECT environment_id, policy_digest FROM v2.deployment WHERE singleton');
     requireCheck(deployment.rows[0]?.environment_id === config.environmentId
       && deployment.rows[0].policy_digest === config.policyDigest, 'deployment_binding');
+    await check('owner_key_pin', async () => {
+      await sql.query('INSERT INTO v2.g5_owner_key_pin (environment_id,spki_digest) VALUES ($1,$2) ON CONFLICT DO NOTHING',
+        [config.environmentId, g5OwnerSpkiDigest(ownerKey)]);
+      await requireG5OwnerKeyPin(sql, config.environmentId, ownerKey);
+    });
 
     const [kind, root, workspace, product] = scopeParts(config.scope);
     for (const [w, p] of [['', ''], [workspace, ''], [workspace, product]]) {
@@ -134,6 +164,29 @@ export async function provisionPilot(pool: ConnectionPool, config: PilotConfig) 
       requireCheck(identity.rows.length === 1, name + '_binding');
     }
   }));
+}
+
+export async function requirePilotCustody(custody: PilotConfig['custody'], account = userInfo()) {
+  const home = await realpath(account.homedir);
+  const work = join(home, 'work');
+  const workTarget = await realpath(work).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return work;
+    throw error;
+  });
+  function insideWork(path: string, root: string) {
+    const fromWork = relative(root.toLowerCase(), path.toLowerCase());
+    return fromWork === '' || (fromWork !== '..' && !fromWork.startsWith('..' + sep) && !isAbsolute(fromWork));
+  }
+  for (const path of Object.values(custody)) {
+    requireCheck(isAbsolute(path) && !insideWork(resolve(path), join(account.homedir, 'work')), 'custody_path');
+    const parent = await realpath(dirname(path));
+    const target = await realpath(path).catch((error: NodeJS.ErrnoException) => {
+      if (path === custody.witness && error.code === 'ENOENT') return join(parent, basename(path));
+      throw error;
+    });
+    requireCheck([parent, target].every(location => !insideWork(location, work) && !insideWork(location, workTarget)),
+      'custody_path');
+  }
 }
 
 async function gateState(pool: ConnectionPool) {
@@ -217,7 +270,7 @@ export async function recoverPilot(config: PilotConfig, admin: ConnectionPool, r
   return open.head;
 }
 
-export async function readPilotReadiness(config: PilotConfig, app: ConnectionPool, recovery: ConnectionPool) {
+export async function readPilotReadiness(config: PilotConfig, app: ConnectionPool, observer: ConnectionPool) {
   await check('app_login', () => requireG5AppLogin(app));
   const journal = await check('custody', () => journalFor(config));
   const head = await check('signed_witness', async () => {
@@ -226,12 +279,14 @@ export async function readPilotReadiness(config: PilotConfig, app: ConnectionPoo
     return journal.head();
   });
   await check('recovery_gate', async () => {
-    const state = await gateState(recovery);
+    const state = await gateState(observer);
     requireCheck(state.is_open && !state.pending && !state.restore_required && state.proof && matchesHead(state.head, head),
       'recovery_gate');
   });
   async function resolve(role: 'owner' | 'worker') {
     const auth = await verifiedIdentity(config, role);
+    if (role === 'owner') await check('owner_key_pin', () =>
+      withConnection(observer, sql => requireG5OwnerKeyPin(sql, config.environmentId, auth.key)));
     const broker = new PrincipalBroker(app, journal, config, auth.verify);
     const context = await broker.resolve(auth.proof, config.scope);
     const binding = config.identities[role];
@@ -257,7 +312,10 @@ export async function readPilotReadiness(config: PilotConfig, app: ConnectionPoo
 export async function runPilotCli(args: string[], testInventoryPinPath?: string) {
   const [command, configPath] = args;
   requireCheck(args.length === 2 && configPath && (command === 'commission' || command === 'doctor'), 'usage');
+  const account = userInfo();
+  requireCheck(testInventoryPinPath !== undefined || account.username === 'gogo-runtime', 'runtime_user');
   const config = await check('config', async () => configSchema.parse(JSON.parse((await readPilotSecret(configPath)).toString())));
+  await check('custody', () => requirePilotCustody(config.custody, account));
   requireCheck(rolePolicyDigest(config.rolePolicy) === config.policyDigest, 'policy_digest');
   requireCheck(config.identities.owner.subject.actorId !== config.identities.worker.subject.actorId
     && config.identities.owner.subject.principalId !== config.identities.worker.subject.principalId
@@ -271,27 +329,23 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
   async function dsn(name: keyof PilotConfig['database']) {
     const path = config.database[name];
     requireCheck(path, name + '_dsn');
-    const url = new URL((await readPilotSecret(path)).toString().trim());
-    requireCheck(['postgres:', 'postgresql:'].includes(url.protocol), name + '_dsn');
-    if (name !== 'bootstrap') requireCheck(url.username === loginNames[name], name + '_login');
-    return url;
+    return parsePilotDsn((await readPilotSecret(path)).toString(), name === 'bootstrap' ? undefined : loginNames[name]);
   }
   try {
     const appUrl = await check('app_dsn', () => dsn('app'));
-    const recoveryUrl = await check('recovery_dsn', () => dsn('recovery'));
-    requireCheck(appUrl.host === recoveryUrl.host && appUrl.pathname === recoveryUrl.pathname
-      && appUrl.search === recoveryUrl.search, 'database_target');
+    const doctorUrl = await check('doctor_dsn', () => dsn('doctor'));
+    requireCheck(appUrl.host === doctorUrl.host && appUrl.pathname === doctorUrl.pathname, 'database_target');
     const app = pool(appUrl.href);
-    const recovery = pool(recoveryUrl.href);
     if (command === 'doctor') {
-      const readiness = await readPilotReadiness(config, app, recovery);
+      const readiness = await readPilotReadiness(config, app, pool(doctorUrl.href));
       const temporal = await readTemporal(config.temporal, pool, readPilotSecret, check);
       return { ...readiness, temporal };
     }
 
-    await check('identity_credentials', async () => {
-      await verifiedIdentity(config, 'owner');
+    const ownerKey = await check('identity_credentials', async () => {
+      const { key } = await verifiedIdentity(config, 'owner');
       await verifiedIdentity(config, 'worker');
+      return key;
     });
     const pin = await check('inventory_pin', async () => {
       const pin = await readBrainInventoryPin(testInventoryPinPath);
@@ -299,13 +353,13 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
       verifyBrainInventory(await readFile(config.inventory.artifact), await readFile(config.inventory.signature), pin);
       return pin;
     });
-    const [adminUrl, migrateUrl, provisionUrl, controlUrl, verifierUrl] =
+    const [adminUrl, migrateUrl, provisionUrl, controlUrl, verifierUrl, recoveryUrl] =
       await check('commission_dsns', () => Promise.all([
-        dsn('bootstrap'), dsn('migrator'), dsn('provision'), dsn('control'), dsn('verifier'),
+        dsn('bootstrap'), dsn('migrator'), dsn('provision'), dsn('control'), dsn('verifier'), dsn('recovery'),
       ]));
-    const urls = [migrateUrl, provisionUrl, controlUrl, appUrl, recoveryUrl, verifierUrl];
-    requireCheck(urls.every(url => url.host === adminUrl.host && url.pathname === adminUrl.pathname
-      && url.search === adminUrl.search && url.hash === ''), 'database_target');
+    const urls = [migrateUrl, provisionUrl, controlUrl, appUrl, recoveryUrl, verifierUrl, doctorUrl];
+    requireCheck(urls.every(url => url.host === adminUrl.host && url.pathname === adminUrl.pathname), 'database_target');
+    const recovery = pool(recoveryUrl.href);
     const admin = pool(adminUrl.href);
     const lockPool = pool(adminUrl.href);
     return await check('commission_lock', () => withConnection(lockPool, async lock => {
@@ -327,12 +381,18 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
           }
         });
         await check('migration', () => migrate(pool(migrateUrl.href)));
+        await check('doctor_grants', () => withConnection(admin, sql => sql.query(`
+          GRANT USAGE ON SCHEMA v2 TO g5_doctor;
+          GRANT SELECT (singleton, is_open, watermark, head, pending, restore_required, brain_inventory_proof_id,
+            registry_incarnation) ON v2.recovery_gate TO g5_doctor;
+          GRANT SELECT (singleton, environment_id, spki_digest) ON v2.g5_owner_key_pin TO g5_doctor
+        `)));
         await check('app_login', () => requireG5AppLogin(app));
         await check('recovery_commission', async () => {
           const state = await gateState(recovery);
           if (state.is_open) await requireCommittedInventoryPin(admin, state, pin);
         });
-        await check('provision', () => provisionPilot(pool(provisionUrl.href), config));
+        await check('provision', () => provisionPilot(pool(provisionUrl.href), config, ownerKey));
         await check('temporal_config', () => renderTemporalConfig(config.temporal, readPilotSecret));
         const head = await check('recovery_commission', () =>
           recoverPilot(config, admin, recovery, pool(verifierUrl.href), testInventoryPinPath));

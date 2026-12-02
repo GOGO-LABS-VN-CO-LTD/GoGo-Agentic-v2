@@ -20,7 +20,7 @@ const scope = { version: 1, kind: 'organization', organizationId: 'pilot', works
 const deployment = { ...fixtureDeployment, policyDigest: fixturePolicyDigest };
 const logins = {
   migrator: 'g5_migrate', provision: 'g5_provision', control: 'g5_control', app: 'g5_exec_app',
-  recovery: 'g5_recovery', verifier: 'g5_inventory_verifier',
+  recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', doctor: 'g5_doctor',
 } as const;
 
 export async function pilotFiles(t: TestContext, adminUrl: string) {
@@ -33,7 +33,7 @@ export async function pilotFiles(t: TestContext, adminUrl: string) {
     await writeFile(path, content, { mode: 0o600 });
     return path;
   }
-  const binding = async (role: 'owner' | 'worker', name: string = role) => {
+  const binding = async (role: 'owner' | 'worker', name: string = role, prefix = name) => {
     const channel = role === 'owner' ? 'cli' : 'worker';
     const subject = { actorId: name + '-actor', principalId: name + '-principal' };
     const externalId = name + '-external';
@@ -43,15 +43,15 @@ export async function pilotFiles(t: TestContext, adminUrl: string) {
     const pair = generateKeyPairSync('ed25519');
     const signature = sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), pair.privateKey).toString('base64url');
     return { subject, externalId, epoch: 1,
-      proofFile: await file(name + '.json', JSON.stringify({ claims, signature })),
-      publicKeyFile: await file(name + '.pub', pair.publicKey.export({ type: 'spki', format: 'pem' })) };
+      proofFile: await file(prefix + '.json', JSON.stringify({ claims, signature })),
+      publicKeyFile: await file(prefix + '.pub', pair.publicKey.export({ type: 'spki', format: 'pem' })) };
   };
   const { artifact, signature, testPinPath } = inventory.files;
   const custody = { directory: join(directory, 'custody'), witness: join(directory, 'witness.json'),
     keyFile: await file('journal.key', randomBytes(32)) };
   await mkdir(custody.directory, { mode: 0o700 });
-  const database: PilotConfig['database'] = {
-    bootstrap: await file('bootstrap.dsn', adminUrl), app: '', recovery: '',
+  const database: PilotConfig['database'] & { recovery: string } = {
+    bootstrap: await file('bootstrap.dsn', adminUrl), app: '', doctor: '', recovery: '',
   };
   for (const [use, name] of Object.entries(logins) as [keyof typeof logins, string][]) {
     const url = new URL(adminUrl);
@@ -66,9 +66,13 @@ export async function pilotFiles(t: TestContext, adminUrl: string) {
   return { directory, config, file, binding, testPinPath, async run(this: void,
     command: 'commission' | 'doctor', temporal: PilotConfig['temporal'],
     overrides: Partial<Pick<PilotConfig, 'identities' | 'inventory'>> = {}, pinPath = testPinPath) {
-    const configPath = await file(command + '.json', JSON.stringify({
-      ...config, ...overrides, temporal, ...(command === 'doctor' && { database: { app: database.app, recovery: database.recovery } }),
-    }));
+    const inputs = command === 'doctor' ? {
+      database: { app: database.app, doctor: database.doctor },
+      temporal: { ...temporal,
+        persistence: { ...temporal.persistence, passwordFile: undefined },
+        visibility: { ...temporal.visibility, passwordFile: undefined } },
+    } : { temporal };
+    const configPath = await file(command + '.json', JSON.stringify({ ...config, ...overrides, ...inputs }));
     const { stdout } = await exec(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
       pinPath, command, configPath]);
     return JSON.parse(stdout) as Record<string, unknown>;
@@ -87,7 +91,7 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
   assert.deepEqual(first.head, genesis);
   const ledger = () => inspect('SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal');
   const original = await ledger();
-  assert.equal(original.rows.at(-1)?.name, '0045_scheduler_claims.sql');
+  assert.equal(original.rows.at(-1)?.name, '0046_g5_owner_key_pin.sql');
   const state = () => inspect(`SELECT is_open,watermark::text,head,registry_incarnation,brain_inventory_proof_id
     FROM v2.recovery_gate WHERE singleton`);
   const gate = await state();
@@ -140,6 +144,29 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
   assert.equal(doctor.environmentId, config.environmentId);
   assert.equal(doctor.policyDigest, config.policyDigest);
   assert.deepEqual(doctor.scope, scope);
+
+  await t.test('Fable F-02 doctor and commission reject another key for the same Owner', async () => {
+    const replacement = await files.binding('owner', 'owner', 'replacement-key');
+    const overrides = { identities: { ...config.identities, owner: replacement } };
+    await assert.rejects(run('doctor', temporal, overrides), /owner_key_pin/u);
+    await assert.rejects(run('commission', temporal, overrides), /owner_key_pin/u);
+    assert.deepEqual(await run('doctor', temporal), doctor);
+  });
+
+  await t.test('Fable F-03 runtime doctor may read the gate but cannot modify it or start restore', async () => {
+    const observer = postgresPool((await readFile(config.database.doctor, 'utf8')).trim(), 1);
+    try {
+      await withConnection(observer, async sql => {
+        assert.equal((await sql.query('SELECT is_open FROM v2.recovery_gate WHERE singleton')).rows[0]?.is_open, true);
+        await assert.rejects(sql.query('UPDATE v2.recovery_gate SET is_open=false WHERE singleton'), /permission denied/u);
+        await assert.rejects(sql.query('SELECT * FROM v2.begin_brain_inventory_restore()'), /permission denied/u);
+        await assert.rejects(sql.query('DELETE FROM v2.g5_owner_key_pin'), /permission denied/u);
+      });
+      await assert.rejects(provision(admin, async sql => {
+        await sql.query("UPDATE v2.g5_owner_key_pin SET spki_digest=repeat('0',64)");
+      }), /permission denied/u);
+    } finally { await observer.end(); }
+  });
 
   const app = postgresPool((await readFile(config.database.app, 'utf8')).trim(), 1);
   try {

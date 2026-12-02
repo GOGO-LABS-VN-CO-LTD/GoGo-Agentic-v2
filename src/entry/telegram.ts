@@ -85,11 +85,11 @@ export async function telegramOnce(config: TelegramOnceConfig) {
       }
       if (!prior && updateId < offset) return lane.markCursorConflict(poll);
       const result = await replay.dispatch(envelope, update).catch((error: unknown) => {
-        if (prior && error instanceof DomainDenial && error.code === 'telegram_replay_binding_mismatch') {
+        if (prior && error instanceof DomainDenial && error.message === 'telegram_replay_binding_mismatch') {
           return lane.markCursorConflict(poll);
         }
         const denial = error instanceof PolicyDenied ? error.recheckDenial : error;
-        if (!prior && denial instanceof DomainDenial && updateRefusals.has(denial.code)) {
+        if (!prior && denial instanceof DomainDenial && updateRefusals.has(denial.message)) {
           return { ignored: 'rejected' } as const;
         }
         throw error;

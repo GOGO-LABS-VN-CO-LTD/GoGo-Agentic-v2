@@ -99,7 +99,7 @@ export class OwnerReview {
       await this.#requireOwner(context, path);
       return true;
     } catch (error) {
-      if (error instanceof DomainDenial && ['goal_owner_required', 'review_topic_mismatch'].includes(error.code)) return false;
+      if (error instanceof DomainDenial && ['goal_owner_required', 'review_topic_mismatch'].includes(error.message)) return false;
       throw error;
     }
   }
@@ -279,7 +279,7 @@ export class OwnerReview {
 
   async #rejectResponse(error: unknown, context: TenantContext, path: GoalPath, ticket?: ReviewTicket): Promise<never> {
     if (!(error instanceof DomainDenial && ['invalid_or_stale_scope', 'goal_owner_required', 'review_topic_mismatch',
-      'owner_review_binding_mismatch', 'owner_review_unavailable_or_consumed'].includes(error.code))) throw error;
+      'owner_review_binding_mismatch', 'owner_review_unavailable_or_consumed'].includes(error.message))) throw error;
     const purpose = 'owner-review';
     const planId = ticket?.plan?.path.planId ?? path.goalId;
     const taskId = ticket?.plan?.taskId ?? null;

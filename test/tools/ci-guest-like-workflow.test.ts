@@ -92,6 +92,31 @@ void test('F-01 candidate changes cannot select the executed harness or TAP pars
   assert.ok(job.steps.some(step => step.run?.includes('npm --prefix protected ci --ignore-scripts')));
 });
 
+void test('F-01 dispatch selects only first-parent develop history', t => {
+  const job = workflow('ci-guest-like').jobs['guest-like'] ?? assert.fail('missing job');
+  const select = job.steps.find(step => step.run?.includes('checkout --detach'))?.run ?? assert.fail('missing selection');
+  const directory = mkdtempSync(join(tmpdir(), 'guest-like-history-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const repo = join(directory, 'protected');
+  execFileSync('git', ['init', '-q', '-b', 'develop', repo]);
+  const git = (...args: string[]) => execFileSync('git', ['-C', repo, '-c', 'user.name=fixture',
+    '-c', 'user.email=fixture@example.invalid', ...args], { encoding: 'utf8' }).trim();
+  const tree = git('write-tree');
+  const base = git('commit-tree', tree, '-m', 'develop base');
+  const topic = git('commit-tree', tree, '-p', base, '-m', 'topic');
+  const merge = git('commit-tree', tree, '-p', base, '-p', topic, '-m', 'develop merge');
+  git('update-ref', 'refs/heads/develop', merge);
+  const replay = (sha: string) => execFileSync('bash', ['-eo', 'pipefail', '-c', select], {
+    cwd: directory, env: { PATH: process.env.PATH, EVENT: 'workflow_dispatch', TRUSTED_SHA: sha }, stdio: 'pipe',
+  });
+  assert.throws(() => replay(topic), { status: 1 });
+  assert.equal(git('rev-parse', 'HEAD'), merge);
+  for (const sha of [merge, base]) {
+    replay(sha);
+    assert.equal(git('rev-parse', 'HEAD'), sha);
+  }
+});
+
 void test('F-03 replay selects the same trusted object when develop advances', () => {
   const job = workflow('ci-guest-like').jobs['guest-like'] ?? assert.fail('missing job');
   const selected = job.env.TRUSTED_SHA ?? job.env.TRUSTED_REF ?? assert.fail('missing trusted SHA');

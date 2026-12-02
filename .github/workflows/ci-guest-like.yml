@@ -52,11 +52,12 @@ jobs:
           fetch-depth: ${{ github.event_name != 'workflow_dispatch' && 1 || 0 }}
           persist-credentials: false
       - name: Select the protected harness and policy
+        shell: bash
         env:
           EVENT: ${{ github.event_name }}
         run: |
           if [[ "$EVENT" == workflow_dispatch ]]; then
-            git -C protected merge-base --is-ancestor "$TRUSTED_SHA" HEAD
+            git -C protected rev-list --first-parent HEAD | grep -Fx "$TRUSTED_SHA" > /dev/null
           fi
           git -C protected checkout --detach "$TRUSTED_SHA"
           test "$(git -C protected rev-parse HEAD)" = "$TRUSTED_SHA"

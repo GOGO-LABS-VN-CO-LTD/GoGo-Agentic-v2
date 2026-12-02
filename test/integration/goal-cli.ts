@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { cpSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -48,7 +48,37 @@ function sessionProof(ticket: GoalCliFixtureConfig['sessionTicket'], expired = f
   return { claims, signature };
 }
 
-function invoke(argv: readonly string[], config?: GoalCliFixtureConfig, proof?: unknown) {
+async function runNpm(cwd: string, script: string, argv: readonly string[], input = '') {
+  const child = spawn('npm', ['run', script, '--', ...argv], {
+    cwd, detached: true,
+    env: { ...process.env, NODE_OPTIONS: '', npm_config_offline: 'true', npm_config_node_options: '' },
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; });
+  child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
+  const closed = new Promise<number | null>((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', (status, signal) => {
+      if (signal) reject(new Error(script + ' terminated by ' + signal));
+      else resolve(status);
+    });
+  });
+  const timeout = setTimeout(() => {
+    if (child.pid) {
+      try { process.kill(-child.pid, 'SIGKILL'); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+    }
+  }, 20_000);
+  try {
+    child.stdin.end(input);
+    return { status: await closed, stdout, stderr };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function invoke(argv: readonly string[], config?: GoalCliFixtureConfig, proof?: unknown) {
   const cwd = mkdtempSync(join(tmpdir(), 'v2-goal-cli-'));
   try {
     cpSync(join(repo, 'package.json'), join(cwd, 'package.json'));
@@ -58,30 +88,30 @@ function invoke(argv: readonly string[], config?: GoalCliFixtureConfig, proof?: 
       const { sessionTicket, ...binding } = config;
       const fixture = new URL('./goal-cli-host.ts', import.meta.url).href;
       const settings = JSON.stringify({ ...binding, sessionPublicKey: publicKey.export({ type: 'spki', format: 'pem' }) });
-      writeFileSync(join(cwd, 'src/entry/goal-deployment.mts'),
+      const modulePath = join(cwd, 'host-binding.mts');
+      writeFileSync(modulePath,
         `import { fixtureGoalDeployment } from ${JSON.stringify(fixture)};\n`
         + `export default () => fixtureGoalDeployment(${settings});\n`, { mode: 0o600 });
+      mkdirSync(join(cwd, 'tools'));
+      cpSync(join(repo, 'tools/install-goal-binding.ts'), join(cwd, 'tools/install-goal-binding.ts'));
+      const install = await runNpm(cwd, 'install:goal-binding', [modulePath]);
+      assert.equal(install.status, 0, install.stderr);
       if (proof === undefined) proof = sessionProof(sessionTicket);
     }
-    const child = spawnSync('npm', ['run', 'goal', '--', ...argv], {
-      cwd, encoding: 'utf8', timeout: 20_000, input: proof ? JSON.stringify(proof) : '',
-      env: { ...process.env, NODE_OPTIONS: '', npm_config_offline: 'true', npm_config_node_options: '' },
-    });
-    if (child.error) throw child.error;
-    return child;
+    return await runNpm(cwd, 'goal', argv, proof ? JSON.stringify(proof) : '');
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
 }
 
-function succeed(argv: readonly string[], config: GoalCliFixtureConfig): unknown {
-  const child = invoke(argv, config);
+async function succeed(argv: readonly string[], config: GoalCliFixtureConfig): Promise<unknown> {
+  const child = await invoke(argv, config);
   assert.equal(child.status, 0, child.stderr);
   return JSON.parse(child.stdout.trimEnd().split('\n').at(-1)!);
 }
 
-function refuse(argv: readonly string[], code: string, config?: GoalCliFixtureConfig, proof?: unknown) {
-  const child = invoke(argv, config, proof);
+async function refuse(argv: readonly string[], code: string, config?: GoalCliFixtureConfig, proof?: unknown) {
+  const child = await invoke(argv, config, proof);
   assert.equal(child.status, 1, child.stderr);
   assert.doesNotMatch(child.stdout, /^\{/m);
   const result = z.object({ error: z.string(), decisionId: digest.optional() })
@@ -90,18 +120,18 @@ function refuse(argv: readonly string[], code: string, config?: GoalCliFixtureCo
   return result;
 }
 
-export function goalCliStartupCases() {
-  refuse(createArgs, 'goal_cli_host_unavailable');
+export async function goalCliStartupCases() {
+  await refuse(createArgs, 'goal_cli_host_unavailable');
   const config = { postgresUri: 'postgresql://127.0.0.1:1/unused', head: genesis,
     sessionTicket: 'fixture-b-ticket', grants: {}, offline: true } as const;
-  refuse(createArgs, 'invalid_principal_binding', config);
-  refuse(createArgs.slice(2), 'explicit_goal_scope_required', config);
+  await refuse(createArgs, 'invalid_principal_binding', config);
+  await refuse(createArgs.slice(2), 'explicit_goal_scope_required', config);
   const valid = sessionProof(config.sessionTicket);
-  refuse(createArgs, 'cli_session_required', config,
+  await refuse(createArgs, 'cli_session_required', config,
     { ...valid, claims: { ...valid.claims, externalId: 'forged' } });
-  refuse(createArgs, 'cli_session_required', config, sessionProof(config.sessionTicket, true));
-  refuse(createArgs, 'cli_session_required', config, sessionProof(config.sessionTicket, false, 'different-deployment'));
-  refuse(createArgs, 'cli_session_required', config, null);
+  await refuse(createArgs, 'cli_session_required', config, sessionProof(config.sessionTicket, true));
+  await refuse(createArgs, 'cli_session_required', config, sessionProof(config.sessionTicket, false, 'different-deployment'));
+  await refuse(createArgs, 'cli_session_required', config, null);
 }
 
 export async function withGoalCliDatabase(host: ConnectionPool, adminUri: string,
@@ -133,7 +163,7 @@ export async function productBGoalCliCase(db: ConnectionPool, base: BaseConfig,
   const grants = await provisionProductB(db);
   const config: GoalCliFixtureConfig = { ...base, grants, sessionTicket: 'fixture-b-ticket',
     ...(temporal && { temporal: { address: temporal.address, namespace: temporal.namespace } }) };
-  const first = receipt.parse(succeed(createArgs, config));
+  const first = receipt.parse(await succeed(createArgs, config));
   assert.deepEqual(first.event.path, path);
   assert.equal(first.event.eventId, command.eventId);
   assert.equal(first.event.commandId, command.commandId);
@@ -153,15 +183,15 @@ export async function productBGoalCliCase(db: ConnectionPool, base: BaseConfig,
     return;
   }
 
-  const replay = receipt.parse(succeed(createArgs, config));
+  const replay = receipt.parse(await succeed(createArgs, config));
   assert.deepEqual(replay.event, first.event);
   const status = z.object({ commandRevision: z.number() }).parse(
-    succeed(['--scope', JSON.stringify(productB), 'status', path.goalId], config));
+    await succeed(['--scope', JSON.stringify(productB), 'status', path.goalId], config));
   assert.equal(status.commandRevision, 1);
-  refuse(createArgs.slice(2), 'explicit_goal_scope_required', config);
+  await refuse(createArgs.slice(2), 'explicit_goal_scope_required', config);
   const wrongPath = { ...path, scope: gogo };
   const wrongCommand = { ...command, path: wrongPath, goal: { ...command.goal, path: wrongPath } };
-  refuse(['--scope', JSON.stringify(gogo), 'create', JSON.stringify(wrongCommand)], 'invalid_principal_binding', config);
+  await refuse(['--scope', JSON.stringify(gogo), 'create', JSON.stringify(wrongCommand)], 'invalid_principal_binding', config);
 
   await withConnection(db, async sql => {
     assert.deepEqual((await sql.query('SELECT scope_id,goal_id FROM v2.goals WHERE goal_id=$1', [path.goalId])).rows,
@@ -209,13 +239,13 @@ export async function ownerGoalCliCase(db: ConnectionPool, target: GoalPath, exp
   const ownerConfig: GoalCliFixtureConfig = { ...config, sessionTicket: 'fixture-owner-ticket' };
   const prefix = ['--scope', JSON.stringify(target.scope)];
   const card = z.object({ reviewId: z.uuid(), confirmationDigest: digest, status: z.object({ phase: z.string() }) })
-    .parse(succeed([...prefix, 'review', target.goalId], ownerConfig));
+    .parse(await succeed([...prefix, 'review', target.goalId], ownerConfig));
   assert.equal(card.status.phase, 'awaiting_approval');
   assert.equal(card.confirmationDigest, expectedDigest);
   const approveArgs = [...prefix, 'approve', target.goalId, card.reviewId];
   const wrongDigest = sha256(card.confirmationDigest);
   assert.notEqual(wrongDigest, card.confirmationDigest);
-  const refusal = refuse([...approveArgs, wrongDigest], 'denied', ownerConfig);
+  const refusal = await refuse([...approveArgs, wrongDigest], 'denied', ownerConfig);
   const key = [scopeKey(target.scope), target.goalId];
   await withConnection(db, async sql => {
     assert.deepEqual((await sql.query(`SELECT operation,code FROM v2.policy_decisions WHERE decision_id=$1`,
@@ -228,9 +258,9 @@ export async function ownerGoalCliCase(db: ConnectionPool, target: GoalPath, exp
   });
 
   const confirmedArgs = [...approveArgs, card.confirmationDigest];
-  const { event } = receipt.parse(succeed(confirmedArgs, ownerConfig));
+  const { event } = receipt.parse(await succeed(confirmedArgs, ownerConfig));
   assert.equal(event.kind, 'approval');
-  const retry = refuse(confirmedArgs, 'denied', ownerConfig);
+  const retry = await refuse(confirmedArgs, 'denied', ownerConfig);
   const approval = await withConnection(db, async sql => {
     assert.deepEqual((await sql.query(`SELECT operation,outcome FROM v2.policy_decisions WHERE decision_id=$1`,
       [retry.decisionId])).rows, [{ operation: 'owner_review.respond', outcome: 'deny' }]);

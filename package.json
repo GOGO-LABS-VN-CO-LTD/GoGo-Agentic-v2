@@ -10,6 +10,9 @@
   },
   "scripts": {
     "goal": "node --import tsx src/entry/goal.ts",
+    "install:goal-binding": "node --import tsx tools/install-goal-binding.ts",
+    "release:goal": "npm run install:goal-binding --",
+    "postrelease:goal": "npm run build",
     "execution:start": "node --import tsx src/entry/execution.ts",
     "typecheck": "tsc --noEmit",
     "build": "node -e \"require('node:fs').rmSync('dist/production',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",

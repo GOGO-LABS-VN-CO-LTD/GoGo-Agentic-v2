@@ -1,4 +1,4 @@
-import { Client, Connection } from '@temporalio/client';
+import { openGoalDeployment } from '../../src/entry/goal-services.ts';
 import { sha256 } from '../../src/contracts/digests.ts';
 import { deny } from '../../src/contracts/scope.ts';
 import type { PlanPath } from '../../src/contracts/scope.ts';
@@ -6,7 +6,7 @@ import type { GrantRef } from '../../src/contracts/expansion.ts';
 import type { GoalCliDeployment } from '../../src/entry/goal-config.ts';
 import type { CommandAuthority } from '../../src/persistence/commands.ts';
 import type { ConnectionPool, JournalHead } from '../../src/persistence/postgres.ts';
-import { postgresPool, scopeKey } from '../../src/persistence/postgres.ts';
+import { scopeKey } from '../../src/persistence/postgres.ts';
 import { productB } from '../contracts/fixtures.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { fixtureDeployment } from './pg-fixture.ts';
@@ -43,11 +43,9 @@ const offlinePool: ConnectionPool = {
   end: () => Promise.resolve(),
 };
 
-export function fixtureGoalDeployment(
+export async function fixtureGoalDeployment(
   config: Omit<GoalCliFixtureConfig, 'sessionTicket'> & { sessionPublicKey: string },
-): GoalCliDeployment {
-  const pool = config.offline ? offlinePool : postgresPool(config.postgresUri, 1, { connectionTimeoutMillis: 4_000 });
-  const connection = Connection.lazy({ address: config.temporal?.address ?? '127.0.0.1:1', connectTimeout: '1 second' });
+): Promise<GoalCliDeployment> {
   const review = config.review;
   const authority: CommandAuthority | undefined = review && {
     resolvePlanDigests: (_context, path) => {
@@ -62,12 +60,12 @@ export function fixtureGoalDeployment(
     },
     reviewExecution: () => Promise.resolve('eligible'),
   };
-  return {
-    pool, deployment: fixtureDeployment, intake: emptyGoalIntake, sessionPublicKey: config.sessionPublicKey,
+  const deployment = await openGoalDeployment({
+    postgresUri: config.postgresUri, temporal: config.temporal ?? { address: '127.0.0.1:1', namespace: 'default' },
+    deployment: fixtureDeployment, intake: emptyGoalIntake, sessionPublicKey: config.sessionPublicKey,
     journal: { head: () => Promise.resolve(config.head) },
     grant: (_context, request) => Promise.resolve(config.grants[request.operation]),
-    client: new Client({ connection, ...(config.temporal && { namespace: config.temporal.namespace }) }),
     ...(authority && { authority }),
-    close: async () => { await Promise.all([connection.close(), pool.end()]); },
-  };
+  });
+  return config.offline ? { ...deployment, pool: offlinePool } : deployment;
 }

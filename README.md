@@ -14,13 +14,23 @@ On pull requests, CI uses the changed paths to select checks for the candidate S
 
 ### Goal CLI on the managed host
 
-Install the deployment module in the host-managed release. Replace
-`src/entry/goal-deployment.mts` for `npm run goal` or
-`dist/production/src/entry/goal-deployment.mjs` for the compiled entry.
-Its default export returns the `GoalCliDeployment` for that installation, including
-the pinned Ed25519 public key, app pool, denial journal, role policy, grant
-resolver, artifact intake, command authority and Temporal client. The host
-controls the release directory, deployment module and Node startup environment.
+In the staged release directory, run the following command as the host release owner.
+
+```sh
+npm run release:goal -- /path/to/host-binding.mts
+```
+
+This atomically installs the host module as `src/entry/goal-deployment.mts` and builds
+the staged release. Both `npm run goal` and the compiled entry
+`node dist/production/src/entry/goal.js` then use the installed binding.
+
+The host module exports a default factory returning `GoalCliDeployment`. Call
+`openGoalDeployment` from `./goal-services.ts` with the app PostgreSQL URI, Temporal address
+and namespace, pinned Ed25519 session public key, deployment policy, denial journal,
+grant resolver, artifact intake and the command authority for Owner approvals.
+The CLI owns its PostgreSQL pool and Temporal connection. The binding's optional
+`close` releases resources opened by its factory. Module imports resolve from the
+installed location. The host controls the release directory and Node startup environment.
 
 The host session issuer signs the canonical JSON (version 1) of
 `{ channel: "cli", environmentId, externalId, sessionId, expiresAt }` for an

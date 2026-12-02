@@ -17,6 +17,7 @@ import { genesis } from '../../src/persistence/journal.ts';
 import { PolicyDenied, PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
+import type { ReviewTicket } from '../../src/planning/owner-review.ts';
 import { OwnerReview, gogoGoal, telegramReview } from '../../src/planning/review-ingress.ts';
 import { createProductionReasoning } from '../../src/reasoning/root.ts';
 import { EMPTY_SCRATCH, GRAPH_VERSION } from '../../src/reasoning/graph.ts';
@@ -183,6 +184,39 @@ void test('S4a R-B-POS-1 B CLI status uses the explicit bound scope and a read r
   await assert.rejects(reviews.respond(f.context, path, 'c497a8bb-91ed-4b36-ae6c-dc0faa0e22c2', { kind: 'approve' },
     { kind: 'cli', digest: planDigest(planAuthority().plan), task: false }), PolicyDenied);
   assert.deepEqual(f.decisions.at(-1), { outcome: 'deny', operation: 'owner_review.respond', value: 'cross_scope_resource' });
+});
+
+void test('#270 repeating a confirmed CLI approval never submits twice', async () => {
+  const { plan } = planAuthority();
+  const confirmationDigest = planDigest(plan);
+  const ticket: ReviewTicket = {
+    reviewId: 'c497a8bb-91ed-4b36-ae6c-dc0faa0e22c2', owner, sessionId: cli.sessionId,
+    membershipEpoch: cli.scopeEpoch, scopeEpoch: cli.scopeEpoch, commandRevision: 1,
+    telegram: null, question: null, runApprovalId: null, expiresAt: '2026-11-21T00:30:00Z',
+    plan: { path: plan.path, digest: confirmationDigest, revision: plan.revision, manifestDigest: evidence.digest,
+      taskId: null, confirmationDigest },
+    buttons: [{ kind: 'approve', token: 'ABCDEF1234567890123456' }],
+  };
+  const committed: Event[] = [];
+  const f = await harness(cli, { query: statement => {
+    if (statement.includes('FROM v2.owner_reviews r')) {
+      return [{ body: ticket, consumed: committed.length ? ticket.reviewId : null }];
+    }
+    if (statement.includes('SELECT * FROM v2.goal_heads')) {
+      return [{ revision: 1, sequence: 1, scope_epoch: cli.scopeEpoch, plan_id: plan.path.planId, admission_open: false }];
+    }
+    return undefined;
+  } });
+  const reviews = new OwnerReview(f.principals.transactions, { submit: () => {
+    const event: Event = { version: 1, eventId: 'review-approval', commandId: 'review-response', correlationId: 'review-response',
+      path, kind: 'approval', sequence: 2, scopeEpoch: cli.scopeEpoch, occurredAt: '2026-11-21T00:00:00Z', reference: evidence };
+    committed.push(event);
+    return Promise.resolve({ event, delivery: 'pending' });
+  } }, f.policy);
+  const approve = () => gogoGoal(reviews, f.context, ['approve', path.goalId, ticket.reviewId, confirmationDigest]);
+  await approve();
+  await assert.rejects(approve(), PolicyDenied);
+  assert.equal(committed.length, 1);
 });
 
 void test('S4a operator list and redrive are denied before Temporal without their scoped grants', async () => {

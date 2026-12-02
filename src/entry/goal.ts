@@ -4,13 +4,10 @@ import { Commands } from '../persistence/commands.ts';
 import { PolicyDenied, PolicyGate, PrincipalBroker } from '../persistence/policy.ts';
 import { gogoGoal, OwnerReview } from '../planning/review-ingress.ts';
 import { GoalIngress, scopedGoalCli } from '../temporal/ingress.ts';
-import { goalCliHost } from './goal-config.ts';
+import { loadGoalCliHost } from './goal-config.ts';
+import type { GoalCliHost } from './goal-config.ts';
 
-async function runGoal(argv: readonly string[], writeLine: (line: string) => void) {
-  const binding = goalCliHost();
-  if (typeof binding?.authenticate !== 'function' || typeof binding.pool?.connect !== 'function'
-      || typeof binding.journal?.head !== 'function' || typeof binding.grant !== 'function'
-      || !binding.deployment || !binding.client) return deny('goal_cli_host_unavailable');
+async function runGoal(binding: GoalCliHost, argv: readonly string[], writeLine: (line: string) => void) {
   const principals = new PrincipalBroker(binding.pool, binding.journal, binding.deployment, async () => {
     const identity = await binding.authenticate();
     if (identity.channel !== 'cli') return deny('cli_session_required');
@@ -38,10 +35,11 @@ async function runGoal(argv: readonly string[], writeLine: (line: string) => voi
 
 if (import.meta.main) {
   try {
+    const binding = await loadGoalCliHost();
     try {
-      await runGoal(process.argv.slice(2), line => process.stdout.write(line + '\n'));
+      await runGoal(binding, process.argv.slice(2), line => process.stdout.write(line + '\n'));
     } finally {
-      await goalCliHost()?.close?.();
+      await binding.close?.();
     }
   } catch (error) {
     const code = error instanceof DomainDenial || error instanceof PolicyDenied ? error.message

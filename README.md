@@ -12,6 +12,27 @@ The [foundation records](docs/README.md) cover the TypeScript workspace, offline
 Blacksmith runs candidate CI, including `scope`, `v2`, the eight shards in `tools/ci-shards.ts` and the `integration` aggregate.
 On pull requests, CI uses the changed paths to select checks for the candidate SHA. ADRs, `dev/` and root Markdown other than `README.md` can skip both checks. Other docs and unit-test-only changes run `v2`. Runtime, CI and unclassified changes also run all integration shards. The `integration` check reports success for a scope-approved skip. Pushes to `develop` or `master` and manual dispatches select the full suite. See [ADR 0002](docs/adr/0002-workspace-and-ci.md).
 
+### Goal CLI on the managed host
+
+Install the deployment module in the host-managed release. Replace
+`src/entry/goal-deployment.mts` for `npm run goal` or
+`dist/production/src/entry/goal-deployment.mjs` for the compiled entry.
+Its default export returns the `GoalCliDeployment` for that installation, including
+the pinned Ed25519 public key, app pool, denial journal, role policy, grant
+resolver, artifact intake, command authority and Temporal client. The host
+controls the release directory, deployment module and Node startup environment.
+
+The host session issuer signs the canonical JSON (version 1) of
+`{ channel: "cli", environmentId, externalId, sessionId, expiresAt }` for an
+authenticated, registered CLI session. Pass its short-lived
+`{ claims, signature }` proof on stdin as JSON, with the signature encoded as
+base64url. The private key stays with the issuer. The CLI verifies the proof
+before `PrincipalBroker` resolves the session against membership in the requested Product.
+
+```sh
+npm run goal -- --scope "$PRODUCT_JSON" status "$GOAL_ID" < "$SESSION_PROOF"
+```
+
 ### G5 sandbox execution on the executor host
 
 Run the execution entry as `gogo-exec`. A trusted Node preload registers an

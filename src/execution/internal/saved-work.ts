@@ -551,9 +551,19 @@ export class SavedWorkStore {
       assertCommittedPaths(root, this.scope, this.registry, target, manifest.baseOid, manifest.headOid);
     }
     for (const entryObject of manifest.indexEntries) {
-      const bytes = Buffer.from(entryObject.bytes, 'base64');
-      const restored = gitBuffer(root, ['hash-object', '-w', '--stdin'], bytes).toString('utf8').trim();
-      if (restored !== entryObject.oid) throw new Error('saved_work_object_oid_mismatch');
+      // Give Git a regular file so large blobs never block a synchronous stdin pipe.
+      const blob = this.#contained(`.${randomUUID()}.blob.tmp`);
+      const fd = openSync(blob, 'wx', 0o600);
+      try {
+        writeFileSync(fd, Buffer.from(entryObject.bytes, 'base64'));
+        const restored = execFileSync('git', ['-C', root, 'hash-object', '-w', '--no-filters', '--', blob], {
+          encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000,
+        }).trim();
+        if (restored !== entryObject.oid) throw new Error('saved_work_object_oid_mismatch');
+      } finally {
+        closeSync(fd);
+        unlinkSync(blob);
+      }
     }
     const originalGitDir = git(root, 'rev-parse', '--absolute-git-dir').trim();
     const suffix = randomUUID();

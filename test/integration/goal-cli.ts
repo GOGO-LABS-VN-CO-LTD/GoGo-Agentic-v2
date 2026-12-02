@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { cpSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Client } from '@temporalio/client';
 import { defaultPayloadConverter } from '@temporalio/common';
 import { z } from 'zod';
-import { sha256 } from '../../src/contracts/digests.ts';
+import { canonicalize, sha256 } from '../../src/contracts/digests.ts';
 import { EventSchema } from '../../src/contracts/domain.ts';
 import type { Grant, GrantRef } from '../../src/contracts/expansion.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
@@ -31,15 +35,43 @@ const command = {
 };
 const createArgs = ['--scope', JSON.stringify(productB), 'create', JSON.stringify(command)];
 const receipt = z.object({ event: EventSchema, delivery: z.enum(['sent', 'pending', 'closed']) });
+const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+const sessions = {
+  'fixture-b-ticket': { externalId: 'cli-b-external', sessionId: 'cli-b-session' },
+  'fixture-owner-ticket': { externalId: 'gogo-member', sessionId: 'verified-cli-owner' },
+} as const;
 
-function invoke(argv: readonly string[], config?: GoalCliFixtureConfig) {
-  const child = spawnSync('npm', ['run', 'goal', '--', ...argv], {
-    cwd: repo, encoding: 'utf8', timeout: 20_000, ...(config && { input: JSON.stringify(config) }),
-    env: { ...process.env, NODE_OPTIONS: '', npm_config_offline: 'true', npm_config_node_options: config
-      ? '--import=tsx --import=' + new URL('./goal-cli-host.ts', import.meta.url).href : '' },
-  });
-  if (child.error) throw child.error;
-  return child;
+function sessionProof(ticket: GoalCliFixtureConfig['sessionTicket'], expired = false, environmentId = fixtureDeployment.environmentId) {
+  const claims = { ...sessions[ticket], channel: 'cli', environmentId,
+    expiresAt: new Date(Date.now() + (expired ? -60_000 : 60_000)).toISOString() };
+  const signature = sign(null, Buffer.from(canonicalize(1, claims)), privateKey).toString('base64url');
+  return { claims, signature };
+}
+
+function invoke(argv: readonly string[], config?: GoalCliFixtureConfig, proof?: unknown) {
+  const cwd = mkdtempSync(join(tmpdir(), 'v2-goal-cli-'));
+  try {
+    cpSync(join(repo, 'package.json'), join(cwd, 'package.json'));
+    cpSync(join(repo, 'src'), join(cwd, 'src'), { recursive: true });
+    symlinkSync(join(repo, 'node_modules'), join(cwd, 'node_modules'), 'dir');
+    if (config) {
+      const { sessionTicket, ...binding } = config;
+      const fixture = new URL('./goal-cli-host.ts', import.meta.url).href;
+      const settings = JSON.stringify({ ...binding, sessionPublicKey: publicKey.export({ type: 'spki', format: 'pem' }) });
+      writeFileSync(join(cwd, 'src/entry/goal-deployment.mts'),
+        `import { fixtureGoalDeployment } from ${JSON.stringify(fixture)};\n`
+        + `export default () => fixtureGoalDeployment(${settings});\n`, { mode: 0o600 });
+      if (proof === undefined) proof = sessionProof(sessionTicket);
+    }
+    const child = spawnSync('npm', ['run', 'goal', '--', ...argv], {
+      cwd, encoding: 'utf8', timeout: 20_000, input: proof ? JSON.stringify(proof) : '',
+      env: { ...process.env, NODE_OPTIONS: '', npm_config_offline: 'true', npm_config_node_options: '' },
+    });
+    if (child.error) throw child.error;
+    return child;
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
 }
 
 function succeed(argv: readonly string[], config: GoalCliFixtureConfig): unknown {
@@ -48,8 +80,8 @@ function succeed(argv: readonly string[], config: GoalCliFixtureConfig): unknown
   return JSON.parse(child.stdout.trimEnd().split('\n').at(-1)!);
 }
 
-function refuse(argv: readonly string[], code: string, config?: GoalCliFixtureConfig) {
-  const child = invoke(argv, config);
+function refuse(argv: readonly string[], code: string, config?: GoalCliFixtureConfig, proof?: unknown) {
+  const child = invoke(argv, config, proof);
   assert.equal(child.status, 1, child.stderr);
   assert.doesNotMatch(child.stdout, /^\{/m);
   const result = z.object({ error: z.string(), decisionId: digest.optional() })
@@ -61,8 +93,15 @@ function refuse(argv: readonly string[], code: string, config?: GoalCliFixtureCo
 export function goalCliStartupCases() {
   refuse(createArgs, 'goal_cli_host_unavailable');
   const config = { postgresUri: 'postgresql://127.0.0.1:1/unused', head: genesis,
-    sessionTicket: 'fixture-b-ticket', grants: {} };
+    sessionTicket: 'fixture-b-ticket', grants: {}, offline: true } as const;
+  refuse(createArgs, 'invalid_principal_binding', config);
   refuse(createArgs.slice(2), 'explicit_goal_scope_required', config);
+  const valid = sessionProof(config.sessionTicket);
+  refuse(createArgs, 'cli_session_required', config,
+    { ...valid, claims: { ...valid.claims, externalId: 'forged' } });
+  refuse(createArgs, 'cli_session_required', config, sessionProof(config.sessionTicket, true));
+  refuse(createArgs, 'cli_session_required', config, sessionProof(config.sessionTicket, false, 'different-deployment'));
+  refuse(createArgs, 'cli_session_required', config, null);
 }
 
 export async function withGoalCliDatabase(host: ConnectionPool, adminUri: string,
@@ -167,7 +206,7 @@ async function provisionProductB(db: ConnectionPool) {
 
 export async function ownerGoalCliCase(db: ConnectionPool, target: GoalPath, expectedDigest: string,
   config: Omit<GoalCliFixtureConfig, 'sessionTicket'>) {
-  const ownerConfig = { ...config, sessionTicket: 'fixture-owner-ticket' };
+  const ownerConfig: GoalCliFixtureConfig = { ...config, sessionTicket: 'fixture-owner-ticket' };
   const prefix = ['--scope', JSON.stringify(target.scope)];
   const card = z.object({ reviewId: z.uuid(), confirmationDigest: digest, status: z.object({ phase: z.string() }) })
     .parse(succeed([...prefix, 'review', target.goalId], ownerConfig));
@@ -188,9 +227,16 @@ export async function ownerGoalCliCase(db: ConnectionPool, target: GoalPath, exp
     assert.equal((await sql.query(`SELECT 1 FROM v2.outbox WHERE (scope_id,goal_id)=($1,$2) AND body->>'kind'='approval'`, key)).rowCount, 0);
   });
 
-  const { event } = receipt.parse(succeed([...approveArgs, card.confirmationDigest], ownerConfig));
+  const confirmedArgs = [...approveArgs, card.confirmationDigest];
+  const { event } = receipt.parse(succeed(confirmedArgs, ownerConfig));
   assert.equal(event.kind, 'approval');
+  const retry = refuse(confirmedArgs, 'denied', ownerConfig);
   const approval = await withConnection(db, async sql => {
+    assert.deepEqual((await sql.query(`SELECT operation,outcome FROM v2.policy_decisions WHERE decision_id=$1`,
+      [retry.decisionId])).rows, [{ operation: 'owner_review.respond', outcome: 'deny' }]);
+    assert.equal((await sql.query(`SELECT 1 FROM v2.owner_review_responses
+      WHERE (scope_id,goal_id,review_id)=($1,$2,$3)`, [...key, card.reviewId])).rowCount, 1);
+    assert.equal((await sql.query(`SELECT 1 FROM v2.approvals WHERE (scope_id,goal_id)=($1,$2)`, key)).rowCount, 1);
     const events = await sql.query(`SELECT body FROM v2.outbox WHERE (scope_id,goal_id)=($1,$2) AND body->>'kind'='approval'`, key);
     assert.deepEqual(events.rows.map(row => EventSchema.parse(row.body)), [event]);
     return sql.query(`SELECT a.plan_digest, r.body->>'approvalId' AS approval_id

@@ -2,11 +2,11 @@ import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
 import { requireContext, TelegramAddressSchema } from '../contracts/identity.ts';
 import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
-import { deny } from '../contracts/scope.ts';
-import type { GoalPath } from '../contracts/scope.ts';
+import { deny, sameScope } from '../contracts/scope.ts';
+import type { GoalPath, Product } from '../contracts/scope.ts';
 import { telegramReviewReplay } from './review-ingress.ts';
 import type { OwnerReview } from './review-ingress.ts';
-import { renderTelegramHelp } from './telegram-help.ts';
+import { renderTelegramHelp, telegramCommandCatalog } from './telegram-help.ts';
 import type { TelegramHelpProfile } from './telegram-help.ts';
 
 const sender = z.object({ id: z.int().positive(), is_bot: z.boolean() });
@@ -32,6 +32,8 @@ export interface TelegramReplaySource {
   botId: string;
   botUsername: string;
   reviewRef: string;
+  // Trusted GoGo product for catalog replies.
+  catalogProduct?: Product;
   help?: {
     profile: TelegramHelpProfile;
     // Present when Goals are enabled. Only this bot displays Goal/Dashboard commands.
@@ -40,11 +42,12 @@ export interface TelegramReplaySource {
   resolve(address: TelegramAddress): Promise<{ context: TenantContext; path: GoalPath }>;
 }
 
-function addressedHelp(text: string, botUsername: string) {
-  const tagged = /^(?:\/(help|commands)@([A-Za-z0-9_]+)|@([A-Za-z0-9_]+)\s+\/(help|commands))$/i.exec(text.trim());
+function addressedCommand(text: string, botUsername: string) {
+  const tagged = /^(?:\/([a-z-]+)@([a-z0-9_]+)|@([a-z0-9_]+)\s+\/([a-z-]+))(?:\s+([\s\S]+))?$/i.exec(text.trim());
   const username = tagged?.[2] ?? tagged?.[3];
-  const command = (tagged?.[1] ?? tagged?.[4])?.toLowerCase();
-  if (username?.toLowerCase() === botUsername.toLowerCase() && (command === 'help' || command === 'commands')) return command;
+  if (username?.toLowerCase() === botUsername.toLowerCase()) {
+    return { name: (tagged?.[1] ?? tagged?.[4])?.toLowerCase(), args: tagged?.[5] };
+  }
 }
 
 export class TelegramReplay {
@@ -62,8 +65,9 @@ export class TelegramReplay {
       return { context, path };
     };
 
-    const command = text === null ? undefined : addressedHelp(text, this.source.botUsername);
-    if (command) {
+    const addressed = text === null ? undefined : addressedCommand(text, this.source.botUsername);
+    const command = addressed?.name;
+    if (!addressed?.args && (command === 'help' || command === 'commands')) {
       const help = this.source.help;
       if (!help) return deny('telegram_help_profile_unavailable');
       const { context, path } = await resolveBinding();
@@ -73,7 +77,17 @@ export class TelegramReplay {
     }
 
     if (text !== null && text !== `/goal-review@${this.source.botUsername} ${this.source.reviewRef}`) {
-      return deny('unsupported_telegram_replay_command');
+      const entry = telegramCommandCatalog.find(([name]) => name === command);
+      const disposition = entry?.[5];
+      if (!disposition || disposition === 'MERGE' || command === 'help' || command === 'commands' || command === 'goal-review') {
+        return deny('unsupported_telegram_replay_command');
+      }
+      const { context, path } = await resolveBinding();
+      const product = this.source.catalogProduct;
+      if (context.channel !== 'gogo_telegram' || !product || !sameScope(path.scope, product)) return deny('review_topic_mismatch');
+      requireContext(context, product, context.scopeEpoch);
+      if (disposition === 'PENDING') return { code: 'telegram_command_pending', text: 'chưa hỗ trợ trong V2' } as const;
+      return { code: 'telegram_command_unimplemented', text: 'chưa có trong V2' } as const;
     }
     return telegramReviewReplay(this.reviews, {
       verify: async () => {

@@ -1,7 +1,8 @@
+import { z } from 'zod';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny } from '../contracts/scope.ts';
 import type { Scope, TaskPath } from '../contracts/scope.ts';
-import { UsageInvocationSchema, UsageLedgerRecordSchema, usageSubtotal } from '../contracts/usage.ts';
+import { UsageCostSchema, UsageInvocationSchema, UsageLedgerRecordSchema, UsageUnitsSchema, usageSubtotal } from '../contracts/usage.ts';
 import type { UsageInvocation, UsageSettlement, UsageUnit, UsageUnits } from '../contracts/usage.ts';
 import { scopeKey } from './postgres.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
@@ -9,6 +10,10 @@ import type { ConnectionBroker, Sql } from './postgres.ts';
 const request = { purpose: 'metering', action: 'read' } as const;
 const pending = { status: 'unknown', reason: 'pending_reconciliation' } as const;
 const pendingCost = { kind: 'unknown', reason: 'pending_reconciliation' } as const;
+const financeMeasurements = z.array(z.strictObject({
+  units: UsageUnitsSchema.nullable(),
+  cost: UsageCostSchema.nullable(),
+}));
 
 function mapCounters<T>(counters: ReturnType<typeof reportCounters>, map: (counter: UsageUnit) => T) {
   return {
@@ -63,16 +68,20 @@ function detail(invocation: UsageInvocation, settlement: UsageSettlement | null,
 
 type UsageDetail = ReturnType<typeof detail>;
 
-export function summarizeUsage(rows: readonly UsageDetail[]) {
+function summarizeCounters(rows: readonly Pick<UsageDetail, 'counters'>[]) {
   const subtotal = (key: keyof UsageDetail['counters']) => usageSubtotal(rows.map(row => row.counters[key]));
   return {
+    inputTokens: subtotal('inputTokens'), outputTokens: subtotal('outputTokens'),
+    cacheReadTokens: subtotal('cacheReadTokens'), cacheWriteTokens: subtotal('cacheWriteTokens'),
+    reasoningTokens: subtotal('reasoningTokens'), cliMilliseconds: subtotal('cliMilliseconds'),
+    totalInputTokens: subtotal('totalInputTokens'), totalOutputTokens: subtotal('totalOutputTokens'),
+  };
+}
+
+export function summarizeUsage(rows: readonly UsageDetail[]) {
+  return {
     invocationIds: rows.map(row => row.invocationId),
-    counters: {
-      inputTokens: subtotal('inputTokens'), outputTokens: subtotal('outputTokens'),
-      cacheReadTokens: subtotal('cacheReadTokens'), cacheWriteTokens: subtotal('cacheWriteTokens'),
-      reasoningTokens: subtotal('reasoningTokens'), cliMilliseconds: subtotal('cliMilliseconds'),
-      totalInputTokens: subtotal('totalInputTokens'), totalOutputTokens: subtotal('totalOutputTokens'),
-    },
+    counters: summarizeCounters(rows),
   };
 }
 
@@ -118,6 +127,20 @@ export async function loadFinanceReportDetails(sql: Sql, scope: Scope, action: '
   return loadUsageReportDetails(sql, scope, action, (row, settlement) => ({
     ...row, cost: settlement?.cost ?? pendingCost,
   }));
+}
+
+export async function loadCompanyFinanceTotals(sql: Sql) {
+  const { rows } = await sql.query('SELECT allowed, measurements FROM v2.company_finance_totals()');
+  if (rows[0]?.allowed !== true) return deny('usage_report_finance_required');
+  const measurements = financeMeasurements.parse(rows[0].measurements);
+  return {
+    invocationCount: measurements.length,
+    invocationIds: [],
+    counters: summarizeCounters(measurements.map(({ units }) => ({
+      counters: reportCounters(units ?? undefined),
+    }))),
+    costs: measurements.map(({ cost }) => cost ?? pendingCost),
+  };
 }
 
 export function formatUsageReport<Row extends UsageDetail, Subtotal>(scope: Scope, details: Row[],

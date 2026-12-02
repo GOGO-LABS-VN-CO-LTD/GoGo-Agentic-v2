@@ -313,7 +313,7 @@ async function startPilotTopology(t: TestContext, shutdown: Close[]) {
   const script = await readFile(new URL('../../deploy/g5/temporal-schema.sh', import.meta.url), 'utf8');
   const schemaImage = await GenericContainer.fromDockerfile(
     fileURLToPath(new URL('../../deploy/g5/temporal/', import.meta.url)), 'schema-tools.Dockerfile',
-  ).withBuildArgs({ TEMPORAL_SCHEMA_IMAGE }).build();
+  ).build();
   const tools = await buildSchemaTools(schemaImage).withNetwork(network).withEnvironment({ G5_TEMPORAL_DB_HOST: dbHost })
     .withCopyContentToContainer([
       { target: '/tmp/temporal-schema.sh', content: script },

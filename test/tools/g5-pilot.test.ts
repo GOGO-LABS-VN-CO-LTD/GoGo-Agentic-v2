@@ -109,11 +109,16 @@ void test('Fable F-02 doctor checks the stored pin before resolving the configur
   });
   const observer = fixturePool(statement => {
     const rows = statement.startsWith('SELECT spki,') ? [{ spki, spki_digest: sha256(spki) }]
+      : statement.startsWith('SELECT spki_digest') ? [{ spki_digest: sha256(spki) }]
       : [{ is_open: true, sequence: genesis.sequence, hash: genesis.hash, pending: false, restore_required: false,
         proof: 'd29195b7-b667-4960-9b02-2d3b41b2ef44', incarnation: '1' }];
     return Promise.resolve({ rows, rowCount: 1 });
   });
   await assert.rejects(readPilotReadiness({ ...config, temporal, identities: { ...config.identities, owner } }, app, observer),
+    /owner_key_pin/u);
+  await assert.rejects(readPilotReadiness({ ...config, temporal,
+    identities: { ...config.identities, owner: { ...owner, publicKeyFile: undefined } },
+  }, app, observer),
     /owner_credential/u);
 });
 

@@ -1,4 +1,4 @@
-import { verify } from 'node:crypto';
+import { createPublicKey, verify } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import { z } from 'zod';
 import { canonicalDigest, sha256 } from '../contracts/digests.ts';
@@ -20,6 +20,16 @@ export async function requireG5OwnerKeyPin(sql: Sql, environmentId: string, key:
   const { rows } = await sql.query('SELECT spki_digest FROM v2.g5_owner_key_pin WHERE singleton AND environment_id=$1',
     [id.parse(environmentId)]);
   if (rows.length !== 1 || rows[0]?.spki_digest !== g5OwnerSpkiDigest(key)) throw new Error('g5_owner_key_pin');
+}
+
+export async function readG5OwnerKey(sql: Sql, environmentId: string): Promise<KeyObject> {
+  const { rows } = await sql.query('SELECT spki, spki_digest FROM v2.g5_owner_key_pin WHERE singleton AND environment_id=$1',
+    [id.parse(environmentId)]);
+  const row = rows[0];
+  if (rows.length !== 1 || !Buffer.isBuffer(row?.spki)) throw new Error('g5_owner_key_pin');
+  const key = createPublicKey({ key: row.spki, format: 'der', type: 'spki' });
+  if (row.spki_digest !== g5OwnerSpkiDigest(key)) throw new Error('g5_owner_key_pin');
+  return key;
 }
 
 // Call at admission with the current goal, review and plan loaded by the caller.

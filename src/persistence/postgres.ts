@@ -320,7 +320,8 @@ const recovery046Migrations = [...recovery045Migrations, '0046_company_finance_t
 const recovery047Migrations = [...recovery046Migrations, '0047_handoff_reassignment.sql'] as const;
 const recovery048Migrations = [...recovery047Migrations, '0048_skill_versions.sql'] as const;
 const recovery050Migrations = [...recovery048Migrations, '0049_g5_owner_key_pin.sql', '0050_g5_owner_key_pin_rls.sql'] as const;
-export const migrations = recovery050Migrations;
+const recovery051Migrations = [...recovery050Migrations, '0051_g5_owner_approval.sql'] as const;
+export const migrations = recovery051Migrations;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -427,6 +428,11 @@ const recovery050Manifest: ReadonlyMap<string, string> = new Map([
   ['0050_g5_owner_key_pin_rls.sql', '4af22118ab17fb34ef2b0e896b218c45f890e6c4964ba21d63d927ce61e54517'],
 ]);
 
+const recovery051Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery050Manifest,
+  ['0051_g5_owner_approval.sql', 'b1a8b40f905987b0ab05956c4fe30c31b9acab5ddc40969fac7d450fc530dffe'],
+]);
+
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -442,6 +448,7 @@ const registryRecoveryCuts = {
   'recovery/047': { names: recovery047Migrations, manifest: recovery047Manifest, failure: 'recovery_047' },
   'recovery/048': { names: recovery048Migrations, manifest: recovery048Manifest, failure: 'recovery_048' },
   'recovery/050': { names: recovery050Migrations, manifest: recovery050Manifest, failure: 'recovery_050' },
+  'recovery/051': { names: recovery051Migrations, manifest: recovery051Manifest, failure: 'recovery_051' },
 } as const;
 
 const migrationDirectory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';

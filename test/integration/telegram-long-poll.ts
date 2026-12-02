@@ -1,18 +1,25 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { telegramOnce } from '../../src/entry/telegram.ts';
+import { planDigest } from '../../src/contracts/digests.ts';
+import type { CommandAuthority } from '../../src/persistence/commands.ts';
+import { recordTrigger } from '../../src/persistence/replan.ts';
+import type { OwnerReview } from '../../src/planning/review-ingress.ts';
+import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import type { PlanVersion } from '../../src/contracts/domain.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
 import { goalResource } from '../../src/persistence/ingress-policy.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
-import type { ConnectionPool } from '../../src/persistence/postgres.ts';
+import type { ConnectionPool, DenialAuthority } from '../../src/persistence/postgres.ts';
 import { telegramReviewCommandId } from '../../src/persistence/telegram-poll.ts';
-import { address, replaySession, v1ReviewCallback, v1ReviewCommand } from '../fixtures/telegram-review.ts';
-import { fixtureBroker, provision, resolveFixtureIdentity, storeGrant } from './pg-fixture.ts';
+import { address, replaySession, v1ReviewRef, v1ReviewCallback, v1ReviewCommand } from '../fixtures/telegram-review.ts';
+import { fixtureBroker, fixtureDeployment, provision, resolveFixtureIdentity, storeGrant } from './pg-fixture.ts';
 
 const preload = new URL('./fixtures/telegram-once-config.ts', import.meta.url).href;
 const botUpdate = { ...v1ReviewCommand, update_id: 97,
@@ -21,6 +28,24 @@ const ownerUpdate = v1ReviewCommand;
 const ownerCommandId = telegramReviewCommandId(address.botId, ownerUpdate.update_id);
 const reviewGrantId = 'telegram-long-poll/telegram.command.goal-review';
 const success = (...updates: unknown[]) => ({ status: 200, body: { ok: true, result: updates } });
+async function seedPollGrants(admin: ConnectionPool, target: GoalPath, candidate: PlanVersion, owner: TenantContext, prefix: string) {
+  await provision(admin, async sql => {
+    const approval = { ...candidate.path, kind: 'approval', taskId: null, resourceId: candidate.path.planId } as const;
+    for (const [operation, action, resource] of [
+      ['goal.read', 'read', goalResource(target)],
+      ['telegram.command.goal-review', 'open', goalResource(target)],
+      ['telegram.command.goal-approve', 'approve', goalResource(target)],
+      ['owner_review.respond', 'respond', approval],
+      ['owner_review.open', 'open', approval],
+    ] as const) {
+      await storeGrant(sql, { version: 1, kind: 'direct', grantId: prefix + operation, revision: 1, revokeEpoch: 0,
+        policyVersion: 'policy-1', grantor: owner.principal.subject, grantee: owner.principal.subject, granteeScope: target.scope,
+        capability: { version: 1, capabilityId: 'telegram-long-poll', action, resource, purpose: 'owner-review', exportAllowed: false },
+        issuedAt: '2020-01-01T00:00:00Z', expiresAt: '2999-01-01T00:00:00Z', delegationAllowed: false }, owner);
+    }
+  });
+}
+
 export async function telegramLongPollCase(t: TestContext, fixture: {
   admin: ConnectionPool; adminUrl: string; appUrl: string; directory: string; journalKey: Buffer;
   buttons: { kind: string; callbackData: string }[]; target: GoalPath; candidate: PlanVersion; owner: TenantContext;
@@ -160,21 +185,7 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
     }
   }
 
-  await provision(admin, async sql => {
-    const approval = { ...candidate.path, kind: 'approval', taskId: null, resourceId: candidate.path.planId } as const;
-    for (const [operation, action, resource] of [
-      ['goal.read', 'read', goalResource(target)],
-      ['telegram.command.goal-review', 'open', goalResource(target)],
-      ['telegram.command.goal-approve', 'approve', goalResource(target)],
-      ['owner_review.respond', 'respond', approval],
-      ['owner_review.open', 'open', approval],
-    ] as const) {
-      await storeGrant(sql, { version: 1, kind: 'direct', grantId: 'telegram-long-poll/' + operation, revision: 1, revokeEpoch: 0,
-        policyVersion: 'policy-1', grantor: owner.principal.subject, grantee: owner.principal.subject, granteeScope: target.scope,
-        capability: { version: 1, capabilityId: 'telegram-long-poll', action, resource, purpose: 'owner-review', exportAllowed: false },
-        issuedAt: '2020-01-01T00:00:00Z', expiresAt: '2999-01-01T00:00:00Z', delegationAllowed: false }, owner);
-    }
-  });
+  await seedPollGrants(admin, target, candidate, owner, 'telegram-long-poll/');
   const [reviewId] = fixture.buttons[0]!.callbackData.split('.');
   const rejectedUpdates = [
     { update_id: 90, my_chat_member: {} },
@@ -366,4 +377,95 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
   assert.deepEqual(await resumed.read(), { status: 'completed', offset: 91, dispositions: [] });
   assert.equal((await resumed.done).code, 0);
   t.diagnostic(JSON.stringify({ requests: transcript, failed, committed, confirmed, unresolved }));
+}
+
+export async function telegramPollTicketCases(t: TestContext, fixture: {
+  admin: ConnectionPool; app: ConnectionPool; journal: DenialAuthority; owner: TenantContext; telegram: TenantContext;
+  target: GoalPath; candidate: PlanVersion; policy: CommandAuthority; reviews: OwnerReview;
+  project(sequence: number): Promise<unknown>;
+}) {
+  const { admin, app, journal, owner, telegram, target, candidate, policy, reviews } = fixture;
+  const keys = [scopeKey(target.scope), target.goalId];
+  const prefix = target.goalId + '/';
+  await seedPollGrants(admin, target, candidate, owner, prefix);
+  const grants: string[] = [];
+  let missingResponseGrant = false;
+  const run = (...updates: unknown[]) => telegramOnce({ pool: app, journal, deployment: fixtureDeployment,
+    binding: { address, botUsername: 'ProjectBot', reviewRef: v1ReviewRef, sessionId: telegram.sessionId, path: target },
+    authority: policy, intake: emptyGoalIntake, transport: () => Promise.resolve(success(...updates)),
+    grant: (_context, { operation }) => {
+      grants.push(operation);
+      if (missingResponseGrant && operation === 'owner_review.respond') return Promise.resolve(undefined);
+      return Promise.resolve({ grantId: prefix + operation, revision: 1, revokeEpoch: 0 });
+    },
+  });
+  const callback = (data: string, update_id: number) => ({ update_id, callback_query: { ...v1ReviewCallback.callback_query, data } });
+  const open = (update_id: number) => ({ ...ownerUpdate, update_id });
+  const cursor = async () => (await withConnection(admin, sql => sql.query(
+    'SELECT next_offset::int FROM v2.telegram_polls WHERE bot_id=$1', [address.botId]))).rows[0]?.next_offset;
+  let offset = 0;
+  async function rejected(label: string, update: unknown, nextApproval?: string) {
+    await t.test(label, async () => {
+      const next = offset + 1;
+      grants.length = 0;
+      const disposition = nextApproval ? 'command' : 'bot_origin';
+      const eventId = nextApproval ? telegramReviewCommandId(address.botId, next) : null;
+      const batch = await run(update, nextApproval ? callback(nextApproval, next) : { ...botUpdate, update_id: next });
+      assert.deepEqual(grants, nextApproval ? ['telegram.command.goal-approve', 'owner_review.respond'] : [],
+        'only the following command needs grants');
+      assert.deepEqual(batch.dispositions, [
+        { updateId: offset, disposition: 'rejected', eventId: null }, { updateId: next, disposition, eventId },
+      ]);
+      const receipts = await withConnection(admin, sql => sql.query(`SELECT update_id::int,disposition,event_id FROM v2.telegram_updates
+        WHERE bot_id=$1 AND update_id BETWEEN $2 AND $3 ORDER BY update_id`, [address.botId, offset, next]));
+      assert.deepEqual(receipts.rows, [
+        { update_id: offset, disposition: 'rejected', event_id: null }, { update_id: next, disposition, event_id: eventId },
+      ]);
+      offset = next + 1;
+      assert.equal(await cursor(), offset);
+    });
+  }
+  async function blocked(update: unknown, error: { message?: string; code?: string }) {
+    await assert.rejects(run(update, { ...botUpdate, update_id: offset + 1 }), error);
+    assert.equal(await cursor(), offset);
+    assert.equal((await withConnection(admin, sql => sql.query(
+      'SELECT 1 FROM v2.telegram_updates WHERE bot_id=$1 AND update_id >= $2', [address.botId, offset]))).rowCount, 0);
+  }
+  const card = await reviews.open(telegram, target);
+  const button = (buttons: typeof card.buttons, kind: string) => buttons.find(b => b.kind === kind)!.callbackData;
+  const approve = button(card.buttons, 'approve');
+  await rejected('missing ticket', callback(randomUUID() + '.' + approve.split('.')[1]!, offset));
+  await rejected('live non-approve button', callback(button(card.buttons, 'reject'), offset));
+  await withConnection(admin, sql => sql.query(`UPDATE v2.owner_reviews SET body=jsonb_set(body,'{expiresAt}',to_jsonb($4::text))
+    WHERE (scope_id,goal_id,review_id)=($1,$2,$3)`, [...keys, card.reviewId, '2000-01-01T00:00:00Z']));
+  await blocked(open(offset), { message: 'workflow_order_required' });
+  await fixture.project(3);
+  const live = await reviews.open(telegram, target);
+  await fixture.project(4);
+  const liveApprove = button(live.buttons, 'approve');
+  await rejected('expired ticket followed by a live approval', callback(approve, offset), liveApprove);
+  const approvedId = offset - 1;
+  const replayed = await run(callback(liveApprove, approvedId));
+  assert.deepEqual(replayed.dispositions, [{ updateId: approvedId, disposition: 'command',
+    eventId: telegramReviewCommandId(address.botId, approvedId) }]);
+  await rejected('approve again with a new update ID', callback(liveApprove, offset));
+  await rejected('different button on the answered card', callback(button(live.buttons, 'reject'), offset));
+  await fixture.project(5);
+  const pending = await reviews.open(telegram, target);
+  await fixture.project(6);
+  missingResponseGrant = true;
+  await blocked(callback(button(pending.buttons, 'approve'), offset), { code: 'grant_invalid_or_expired' });
+  missingResponseGrant = false;
+  const revoked = await withConnection(admin, sql => sql.query(`UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch+1
+    WHERE (scope_id,grant_id)=($1,$2)`, [keys[0], prefix + 'owner_review.respond']));
+  assert.equal(revoked.rowCount, 1);
+  await blocked(callback(button(pending.buttons, 'approve'), offset), { code: 'grant_invalid_or_expired' });
+  const digest = planDigest(candidate);
+  await withConnection(admin, sql => recordTrigger(sql, candidate, { kind: 'owner_constraint', path: candidate.path,
+    planDigest: digest, source: { evidenceId: 'poll-constraint', revision: 1, digest }, taskIds: [] }, 6));
+  await blocked(open(offset), { message: 'material_replan_pending' });
+  for (const phase of ['completed', 'cancelled']) {
+    await withConnection(admin, sql => sql.query('UPDATE v2.goal_heads SET workflow_phase=$3 WHERE (scope_id,goal_id)=($1,$2)', [...keys, phase]));
+    await rejected('/goal-review on ' + phase, open(offset));
+  }
 }

@@ -961,6 +961,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
       verifier: (value: typeof proofReadback) => { proofReadback = value; } };
   }
 
+  await t.test('G4 Telegram long-poll ticket dispositions', async suite => {
+    const fixture = await reviewFixture('g4-poll-tickets');
+    const { telegramPollTicketCases } = await import('./telegram-long-poll.ts');
+    await telegramPollTicketCases(suite, { ...fixture, admin, app, journal, owner: contexts.gogo,
+      project: sequence => orderThrough(broker, fixture.commands, sequence, fixture.orderState) });
+  });
+
   await t.test('G4 #16 Telegram once persists the batch prefix and excludes a second process', { timeout: 60_000 }, async suite => {
     const name = 'v2_telegram_long_poll';
     const directory = join(temporary, name);

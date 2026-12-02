@@ -217,7 +217,7 @@ export async function readGoalHead(sql: Sql, path: GoalPath, environmentId: stri
   return head;
 }
 
-async function findGoalHead(sql: Sql, path: GoalPath, read: 'projection' | 'metadata' = 'projection') {
+export async function findGoalHead(sql: Sql, path: GoalPath, read: 'projection' | 'metadata' = 'projection') {
   const result = await sql.query('SELECT * FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR UPDATE', [...goalKey(path)]);
   if (result.rows.length !== 1) return undefined;
   // A malformed persisted wait can itself be the cause of a fence.

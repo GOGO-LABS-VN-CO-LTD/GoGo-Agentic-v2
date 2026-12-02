@@ -12,7 +12,7 @@ const receipt = z.object({ disposition: z.enum(['bot_origin', 'rejected', 'comma
 type DiscardDisposition = Exclude<z.infer<typeof receipt>['disposition'], 'command'>;
 
 type Lease = { offset: number; epoch: string; generation: string };
-export type TelegramPollUpdate = Omit<Lease, 'offset'> & { botId: string; updateId: number };
+export type TelegramPollUpdate = Omit<Lease, 'offset'> & { botId: string; updateId: number; redelivery?: boolean };
 export type TelegramPollReset = { expectedOffset: number; targetOffset: number; reason: string };
 
 export function telegramReviewCommandId(botId: string, updateId: number, generation = '0') {

@@ -17,8 +17,16 @@ void test('F-02 the harness executes TAP slots and rejects an incomplete real TA
   const command = join(bin, 'docker');
   writeFileSync(command, `#!${process.execPath}
 const { execFileSync } = require('node:child_process');
-const { readFileSync } = require('node:fs');
+const { readFileSync, symlinkSync, unlinkSync, writeFileSync } = require('node:fs');
+const { dirname, join } = require('node:path');
 const args = process.argv.slice(2);
+const mounts = args.filter((arg, index) => args[index - 1] === '--mount');
+const daemonSocketDir = mounts.find(mount => mount.endsWith(',dst=/ci-docker-socket'));
+if (args[0] === 'run' && args.includes('--privileged')) {
+  if (!daemonSocketDir || !args.includes('unix:///ci-docker-socket/docker.sock') ||
+      !args.includes('XDG_RUNTIME_DIR=/ci-docker') || !args.includes('/ci-docker:rw,nosuid,nodev,mode=0700,uid=1000,gid=1000')) process.exit(44);
+  writeFileSync(join(daemonSocketDir.split(',')[1].slice(4), 'docker.sock'), 'socket fixture');
+}
 if (args.some(arg => arg.includes('node -v'))) {
   const { node } = JSON.parse(readFileSync('tools/trusted-admission/guest-image/inputs.lock.json'));
   process.stdout.write(node.version + '\\n' + node.npm + '\\n');
@@ -30,6 +38,15 @@ const gate = JSON.parse(readFileSync('tools/trusted-admission/policy.json')).ros
   gate => gate.kind === 'tap' && gate.script === script);
 if (args[0] === 'run' && gate) {
   if (!args.some(arg => arg.startsWith('--network=container:'))) process.exit(42);
+  const checkout = mounts.find(mount => mount.endsWith(',dst=/checkout,readonly')).split(',')[1].slice(4);
+  const runtime = join(dirname(checkout), 'docker-runtime');
+  if (process.env.GUEST_TEST_TAP === 'symlink' && gate.slot === 'integration-postgres') {
+    const socket = join(runtime, 'docker.sock');
+    unlinkSync(socket);
+    symlinkSync('missing-fixture', socket);
+  }
+  if (mounts.includes('type=bind,src=' + runtime + ',dst=/run/user/1000,readonly') &&
+      !mounts.some(mount => mount.includes('dst=/run/user/1000/docker.sock'))) console.log('runtime directory mounted');
   const count = gate.minimum - Number(process.env.GUEST_TEST_TAP === 'short' && gate.slot === 'integration-postgres');
   const cases = Array.from({ length: count }, (_, i) =>
     'await t.test(' + JSON.stringify(i === 0 && process.env.GUEST_TEST_TAP !== 'missing' ?
@@ -42,7 +59,21 @@ if (args[0] === 'run' && gate) {
 }
 `);
   chmodSync(command, 0o755);
-  writeFileSync(join(bin, 'sudo'), '#!/bin/sh\nshift\nif [ "$1" = rm ]; then exec "$@"; fi\n', { mode: 0o755 });
+  writeFileSync(join(bin, 'sudo'), `#!${process.execPath}
+const { execFileSync } = require('node:child_process');
+const { lstatSync } = require('node:fs');
+const args = process.argv.slice(3);
+if (args[0] === 'rm') execFileSync(args[0], args.slice(1));
+if (args[0] === 'stat') {
+  if (args[1] !== '--format=%f:%u' || args[2] !== '--') process.exit(2);
+  for (const path of args.slice(3)) {
+    const entry = lstatSync(path);
+    // Simulate the daemon's socket and ownership without binding a real socket or using sudo.
+    const mode = path.endsWith('/docker.sock') && entry.isFile() ? 0o140600 : entry.mode;
+    console.log(mode.toString(16) + ':1000');
+  }
+}
+`, { mode: 0o755 });
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: fixture, encoding: 'utf8' }).trim();
   const run = (tap: string) => spawnSync(process.execPath, [
     'tools/ci-guest-like.ts', fixture, fixture, head,
@@ -64,4 +95,10 @@ if (args[0] === 'run' && gate) {
   assert.equal(online.status, 1, online.stderr);
   assert.match(online.stderr, /integration-postgres BLOCKED: .*daemon disconnect failed/);
   assert.doesNotMatch(online.stdout, /^\[integration-/m);
+  const symlink = run('symlink');
+  assert.equal(symlink.status, 1, symlink.stderr);
+  assert.match(symlink.stdout, /^integration-postgres PASS$/m);
+  assert.match(symlink.stderr, /^integration-temporal-lifecycle BLOCKED: .*socket/m);
+  assert.doesNotMatch(symlink.stdout, /^\[integration-(?!postgres\])/m);
+  assert.match(full.stdout, /^\[integration-postgres\] runtime directory mounted$/m);
 });

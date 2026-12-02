@@ -131,13 +131,19 @@ void test('F-03 replay selects the same trusted object when develop advances', (
   const runtime = `node@sha256:${'c'.repeat(64)}`;
   const daemon = `docker@sha256:${'d'.repeat(64)}`;
   const hash = createHash('sha256').update(`${runtime}\n${daemon}\n`).digest('hex');
-  const replay = (daemonImage: string) => execFileSync('bash', ['-ec', validate], {
-    encoding: 'utf8', env: { PATH: process.env.PATH, EVENT: 'workflow_dispatch', CANDIDATE_SHA: inputs.candidate_sha,
-      TRUSTED_SHA: inputs.trusted_sha, EXPECTED_IMAGE_PINS: hash,
+  const replay = (daemonImage: string, trustedSha = inputs.trusted_sha, event = 'workflow_dispatch') => execFileSync('bash', ['-ec', validate], {
+    encoding: 'utf8', env: { PATH: process.env.PATH, EVENT: event, CANDIDATE_SHA: inputs.candidate_sha,
+      TRUSTED_SHA: trustedSha, EXPECTED_IMAGE_PINS: hash,
       GUEST_LIKE_RUNTIME_IMAGE: runtime, GUEST_LIKE_DAEMON_IMAGE: daemonImage },
   });
   assert.match(replay(daemon), new RegExp(hash));
   assert.throws(() => replay(`docker@sha256:${'e'.repeat(64)}`), { status: 1 });
+
+  const github = { event_name: 'pull_request_target', sha: 'c'.repeat(40),
+    event: { pull_request: { base: { sha: 'd'.repeat(40) } } } };
+  assert.equal(runInNewContext(expression, { github, inputs }, { timeout: 100 }), github.sha);
+  assert.match(replay(daemon, github.sha, github.event_name), new RegExp(hash));
+  assert.throws(() => replay(daemon, 'develop', github.event_name), { status: 1 });
 });
 
 void test('container commands enforce offline install and read-only guest slots', () => {

@@ -1,6 +1,6 @@
 # Runbook Owner cho CI Guest-like
 
-Lane #284 bắt đầu nghiệm thu sau khi PR #286 đưa workflow và harness vào `develop` được bảo vệ. Sự kiện `pull_request_target` đọc workflow từ base và lấy harness theo SHA của base. Gắn nhãn hoặc chạy lại CI trên #286 trước merge chưa kích hoạt được lane mới.
+Lane #284 bắt đầu nghiệm thu sau khi PR #286 đưa workflow và harness vào `develop` được bảo vệ. Sự kiện `pull_request_target` đọc workflow từ base và lấy harness theo `github.sha`, commit ở đỉnh nhánh base tại thời điểm sự kiện. Gắn nhãn hoặc chạy lại CI trên #286 trước merge chưa kích hoạt được lane mới.
 
 ## 1. Duyệt hoặc đổi image
 

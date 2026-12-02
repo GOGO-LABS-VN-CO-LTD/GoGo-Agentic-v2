@@ -27,7 +27,7 @@ jobs:
     timeout-minutes: 30
     env:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || inputs.candidate_sha }}
-      TRUSTED_SHA: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.base.sha || inputs.trusted_sha }}
+      TRUSTED_SHA: ${{ github.event_name == 'pull_request_target' && github.sha || inputs.trusted_sha }}
       # Both repository variables must be approved digest references. The daemon image supplies
       # rootless DinD at UID 1000, and the runtime supplies the locked Node/npm plus Git, Bash and OpenSSL.
       GUEST_LIKE_DAEMON_IMAGE: ${{ vars.CI_GUEST_LIKE_DAEMON_IMAGE }}
@@ -38,7 +38,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           EXPECTED_IMAGE_PINS: ${{ inputs.image_pins_sha256 }}
         run: |
-          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ && "$TRUSTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ && "$TRUSTED_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
           pins=$(printf '%s\n' "$GUEST_LIKE_RUNTIME_IMAGE" "$GUEST_LIKE_DAEMON_IMAGE" | openssl dgst -sha256 -r)
           pins=${pins%% *}
           printf 'image_pins_sha256=%s\n' "$pins"

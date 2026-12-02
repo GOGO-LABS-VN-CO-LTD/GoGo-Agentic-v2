@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { hash, policySchema, sha } from './trusted-admission/contract.ts';
 import { observeSuite } from './trusted-admission/gate.ts';
@@ -10,9 +10,11 @@ import { requireObservation } from './trusted-admission/verify.ts';
 
 const checkout = '/checkout';
 const platform = 'linux/amd64';
-const dockerSocket = '/run/user/1000/docker.sock';
+const slotRuntime = '/run/user/1000';
+const dockerSocket = `${slotRuntime}/docker.sock`;
 const daemonRuntime = '/ci-docker';
-const daemonHost = `unix://${daemonRuntime}/docker.sock`;
+const daemonSocketDir = '/ci-docker-socket';
+const daemonHost = `unix://${daemonSocketDir}/docker.sock`;
 const dockerCli = '/usr/local/bin/docker';
 const buildx = '/usr/local/libexec/docker/cli-plugins/docker-buildx';
 const scratch = '/scratch';
@@ -20,7 +22,7 @@ const admissionEnv = [
   'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=/home/admission',
   'GIT_CONFIG_NOSYSTEM=1', 'GIT_CONFIG_GLOBAL=/dev/null',
   'GIT_CONFIG_COUNT=1', 'GIT_CONFIG_KEY_0=safe.directory', `GIT_CONFIG_VALUE_0=${checkout}`,
-  'XDG_RUNTIME_DIR=/run/user/1000', `DOCKER_HOST=unix://${dockerSocket}`,
+  `XDG_RUNTIME_DIR=${slotRuntime}`, `DOCKER_HOST=unix://${dockerSocket}`,
   `V2_DOCKER_HOST=unix://${dockerSocket}`, 'TESTCONTAINERS_RYUK_DISABLED=true',
   'NPM_CONFIG_IGNORE_SCRIPTS=true',
 ];
@@ -29,7 +31,7 @@ const installEnv = ['NPM_CONFIG_CACHE=/cache', 'NPM_CONFIG_LOGS_MAX=0', 'NPM_CON
 const installOptions = ['--ignore-scripts', '--no-audit', '--no-fund'];
 
 type Container = { image: string; source: string; modules: string; dist: string; cache: string; home: string };
-type IsolatedDaemon = { name: string; socket: string; cli: string; buildx: string; scratch: string };
+type IsolatedDaemon = { name: string; runtime: string; cli: string; buildx: string; scratch: string };
 
 function bind(source: string, target: string, readOnly: boolean) {
   return ['--mount', `type=bind,src=${source},dst=${target}${readOnly ? ',readonly' : ''}`];
@@ -49,7 +51,7 @@ function containerArgs(config: Container, stage: 'cache' | 'install' | 'slot', c
     ...(warm ? [] : bind(config.dist, `${checkout}/dist`, false)),
     ...(slot ? [] : bind(config.cache, '/cache', !warm)),
     ...(daemon ? [
-      ...bind(daemon.socket, dockerSocket, true),
+      ...bind(daemon.runtime, slotRuntime, true),
       ...bind(daemon.cli, dockerCli, true),
       ...bind(daemon.buildx, buildx, true),
       ...bind(daemon.scratch, scratch, false),
@@ -113,7 +115,7 @@ function startIsolatedDaemon(work: string, name: string, refs: string[]): Isolat
   }
   const image = imageRef.parse(process.env.GUEST_LIKE_DAEMON_IMAGE);
   const runtime = join(work, 'docker-runtime');
-  const daemon = { name, socket: join(runtime, 'docker.sock'), cli: join(work, 'docker-cli'),
+  const daemon = { name, runtime, cli: join(work, 'docker-cli'),
     buildx: join(work, 'docker-buildx'), scratch: join(work, 'scratch') };
   mkdirSync(runtime, { mode: 0o700 });
   mkdirSync(daemon.scratch, { mode: 0o700 });
@@ -121,10 +123,11 @@ function startIsolatedDaemon(work: string, name: string, refs: string[]): Isolat
   docker('daemon image', ['pull', `--platform=${platform}`, image]);
 
   // Only the protected bootstrap image has privileges. The candidate gets the nested
-  // rootless socket, and neither container receives the runner socket or workspace.
+  // rootless socket directory. The daemon's other runtime files stay in its private tmpfs.
   docker('daemon start', ['run', '--detach', '--rm', '--name', name, `--platform=${platform}`,
     '--pull=never', '--privileged', '--user=1000:1000', '--network=bridge',
-    '--env', `XDG_RUNTIME_DIR=${daemonRuntime}`, ...bind(runtime, daemonRuntime, false),
+    '--env', `XDG_RUNTIME_DIR=${daemonRuntime}`, '--tmpfs', `${daemonRuntime}:rw,nosuid,nodev,mode=0700,uid=1000,gid=1000`,
+    ...bind(runtime, daemonSocketDir, false),
     ...bind(daemon.scratch, scratch, false), image, 'dockerd', '--host', daemonHost]);
   const client = `docker -H ${daemonHost}`;
   const security = docker('daemon health', ['exec', name, 'sh', '-ec', [
@@ -153,6 +156,23 @@ function startIsolatedDaemon(work: string, name: string, refs: string[]): Isolat
       '--format', '{{.Id}}', ref]);
   }
   return daemon;
+}
+
+function validDaemonRuntime(runtime: string) {
+  try {
+    // The private staging parent is owned by the harness and is never mounted.
+    const parent = lstatSync(dirname(runtime));
+    if (!parent.isDirectory() || parent.uid !== process.getuid?.() || (parent.mode & 0o077) !== 0) return false;
+
+    // GNU stat uses lstat semantics by default. sudo can traverse the daemon's 0700 directory.
+    const entries = execFileSync('sudo', ['-n', 'stat', '--format=%f:%u', '--', runtime, join(runtime, 'docker.sock')], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim().split('\n');
+    // Linux st_mode starts with hex 4 for a directory and c for a Unix socket.
+    return /^4[0-9a-f]{3}:1000$/.test(entries[0] ?? '') && /^c[0-9a-f]{3}:1000$/.test(entries[1] ?? '');
+  } catch {
+    return false;
+  }
 }
 
 const inputsSchema = z.object({
@@ -239,8 +259,14 @@ function main(protectedPath: string, candidatePath: string, head: string) {
         unsuccessful = true;
         continue;
       }
+      const slotDaemon = gate.kind === 'tap' ? daemon : undefined;
+      if (slotDaemon && !validDaemonRuntime(slotDaemon.runtime)) {
+        console.error(`${gate.slot} BLOCKED: invalid isolated daemon runtime or socket`);
+        unsuccessful = true;
+        continue;
+      }
       try {
-        const tap = docker(gate.slot, guestSlotArgs(config, gate.script, gate.kind === 'tap' ? daemon : undefined));
+        const tap = docker(gate.slot, guestSlotArgs(config, gate.script, slotDaemon));
         requireObservation(observeSuite(gate, tap), gate);
         console.log(`${gate.slot} PASS`);
       } catch (error) {

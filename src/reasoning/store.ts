@@ -1,6 +1,6 @@
 import type { Turn } from '../temporal/workflows/protocol.ts';
 import { z } from 'zod';
-import { canonicalDigest, canonicalize, sha256 } from '../contracts/digests.ts';
+import { canonicalDigest, canonicalize, planDigest, sha256 } from '../contracts/digests.ts';
 import { ActionIntentSchema, DeliveryAttemptSchema } from '../contracts/domain.ts';
 import type { LifecycleRecord } from '../contracts/lifecycle.ts';
 import { LifecycleRecordSchema } from '../contracts/lifecycle.ts';
@@ -18,6 +18,7 @@ import { deliverNext, goalKey, loadPlan, lockGoal, reasoningTrigger } from '../p
 import type { Commands } from '../persistence/commands.ts';
 import type { ArtifactEncryption } from '../persistence/brain.ts';
 import type { EffectReadout } from '../persistence/effects.ts';
+import { requireEnabledSkillVersions } from '../persistence/skill-versions.ts';
 import { transactionIO } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 import { apiReserveMicros, reserveG3 } from '../persistence/benchmark.ts';
@@ -198,7 +199,7 @@ export class ReasoningStore {
           || (head.workflow_phase === 'executing' ? turn.intent.path.planId !== head.plan_id : turn.intent.path.planId === head.plan_id)) {
         return deny('stale_reasoning_request');
       }
-      const { plan } = await loadPlan(sql, this.context, path, head, turn.intent.path.planId);
+      const plan = await this.#pinnedPlan(sql, path, head, turn);
       const task = plan.tasks.find(item => item.path.taskId === turn.intent.path.taskId);
       if (!plan.pinnedModels.some(model => canonicalDigest(model) === canonicalDigest(turn.invocation.requested))
           || !task || task.repositoryId !== turn.args.snapshot.repositoryId || task.baseRevision !== turn.args.snapshot.commit
@@ -224,7 +225,7 @@ export class ReasoningStore {
         ...(head.workflow_phase === 'executing' && { task: { title: task.title, dod: task.dod } }),
         ...(question !== undefined && { question }),
       };
-      return { kind: 'ready' as const, turn, ownerTask, prePlan: head.workflow_phase === 'reasoning' };
+      return { kind: 'ready' as const, turn, ownerTask, prePlan: head.workflow_phase === 'reasoning', skillDigests: plan.skillDigests };
     });
   }
 
@@ -245,6 +246,8 @@ export class ReasoningStore {
           WHERE (r.scope_id,r.goal_id,r.sequence)=(t.scope_id,t.goal_id,t.sequence) AND r.body=$8::jsonb)`,
     [...goalKey(path), sequence, invocation.invocationId, window, canonicalDigest(turn), manifestDigest, turn, nonce])).rows[0];
     if (!row?.expiry) return deny('reasoning_window_unavailable');
+    const plan = await this.#pinnedPlan(sql, path, head, turn);
+    await requireEnabledSkillVersions(sql, plan.skillDigests);
     return { triggerRevision: sequence, prePlan: head.workflow_phase === 'reasoning', expiresAt: z.date().parse(row.expiry), ...(claim ? { turn: claim } : {}) };
   }
 
@@ -498,6 +501,12 @@ export class ReasoningStore {
       this.#read(sql, path, sequence, 'observed', turn.invocation.invocationId));
     return metadata === undefined ? null : this.#withContent(this.context, path, sequence, 'observed',
       metadata, 'citation', AbortSignal.timeout(5_000), value => Observation.parse(value));
+  }
+
+  async #pinnedPlan(sql: Sql, path: GoalPath, head: EffectReadout['head'], turn: TurnRequest) {
+    const { plan } = await loadPlan(sql, this.context, path, head, turn.intent.path.planId);
+    if (planDigest(plan) !== turn.intent.planDigest) return deny('reasoning_outside_approved_plan');
+    return plan;
   }
 
   async #requireCurrent(sql: Sql, path: GoalPath, sequence: number, grantEpoch?: number, claimed = true,

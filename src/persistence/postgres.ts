@@ -243,7 +243,7 @@ export async function bindTenantSettings(sql: Sql, context: TenantContext, reque
   head: JournalHead, deployment?: DeploymentBinding): Promise<void> {
   const { principal, scopeEpoch, sessionId } = context;
   requireContext(context, principal.scope, scopeEpoch);
-  requirePrincipalOrigin(context, deployment);
+  const { environmentId, policyDigest, externalDigest } = requirePrincipalOrigin(context, deployment);
   const purpose = id.parse(request.purpose);
   const action = z.enum(['read', 'export']).parse(request.action);
   const [kind, root, workspace, product] = scopeParts(principal.scope);
@@ -253,10 +253,11 @@ export async function bindTenantSettings(sql: Sql, context: TenantContext, reque
     set_config('v2.purpose', $7, true), set_config('v2.action', $8, true), set_config('v2.epoch', $9, true),
     set_config('v2.role', $10, true), set_config('v2.watermark', $11, true), set_config('v2.head', $12, true),
     set_config('v2.session', $13, true), set_config('v2.environment', $14, true),
-    set_config('v2.policy', $15, true), set_config('v2.channel', $16, true)`, [
+    set_config('v2.policy', $15, true), set_config('v2.channel', $16, true),
+    set_config('v2.external_digest', $17, true)`, [
     principal.subject.actorId, principal.subject.principalId, kind, root, workspace, product, purpose, action,
     String(scopeEpoch), principal.role, String(head.sequence), head.hash, sessionId,
-    deployment.environmentId, deployment.policyDigest, context.channel,
+    environmentId, policyDigest, context.channel, externalDigest,
   ]);
   if (request.order) {
     const { lineage, sequence, token } = request.order;
@@ -315,7 +316,10 @@ const recovery042Migrations = [...recovery039Migrations, '0040_v1_import_history
 const recovery043Migrations = [...recovery042Migrations, '0043_v1_import_write_guard.sql'] as const;
 const recovery044Migrations = [...recovery043Migrations, '0044_g5_execution_recovery.sql'] as const;
 const recovery045Migrations = [...recovery044Migrations, '0045_scheduler_claims.sql'] as const;
-export const migrations = recovery045Migrations;
+const recovery046Migrations = [...recovery045Migrations, '0046_company_finance_totals.sql'] as const;
+const recovery047Migrations = [...recovery046Migrations, '0047_handoff_reassignment.sql'] as const;
+const recovery048Migrations = [...recovery047Migrations, '0048_skill_versions.sql'] as const;
+export const migrations = recovery048Migrations;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -401,6 +405,21 @@ const recovery045Manifest: ReadonlyMap<string, string> = new Map([
   ['0045_scheduler_claims.sql', '74bf5db954966ab66bbc359f414fc9254fe6490a180bcbd32b537c23db44d7e8'],
 ]);
 
+const recovery046Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery045Manifest,
+  ['0046_company_finance_totals.sql', '591c6215cb5ad580fed9d66f84bf81503d03cb42ca456d1a1024e7713c3417c8'],
+]);
+
+const recovery047Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery046Manifest,
+  ['0047_handoff_reassignment.sql', '275e61b80b357b4d9d58bd5146b7847b46962607be59ebe5694170368871dcfb'],
+]);
+
+const recovery048Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery047Manifest,
+  ['0048_skill_versions.sql', '4b61b5f69aed824b5af547ea11e8829700dd04c23a425698a8dc9f87428746fa'],
+]);
+
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -412,6 +431,9 @@ const registryRecoveryCuts = {
   'recovery/043': { names: recovery043Migrations, manifest: recovery043Manifest, failure: 'recovery_043' },
   'recovery/044': { names: recovery044Migrations, manifest: recovery044Manifest, failure: 'recovery_044' },
   'recovery/045': { names: recovery045Migrations, manifest: recovery045Manifest, failure: 'recovery_045' },
+  'recovery/046': { names: recovery046Migrations, manifest: recovery046Manifest, failure: 'recovery_046' },
+  'recovery/047': { names: recovery047Migrations, manifest: recovery047Manifest, failure: 'recovery_047' },
+  'recovery/048': { names: recovery048Migrations, manifest: recovery048Manifest, failure: 'recovery_048' },
 } as const;
 
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys,

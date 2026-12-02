@@ -167,7 +167,7 @@ async function setupChild(path: string) {
 const childFixture = process.env.G5_TEST_DISPATCH_FIXTURE;
 if (childFixture) await setupChild(childFixture);
 
-export async function g5PilotDispatchCase(t: TestContext) {
+export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false) {
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
   return withPilotTopology(t, async ({ files, temporal, admin }) => {
@@ -370,7 +370,8 @@ export async function g5PilotDispatchCase(t: TestContext) {
       t.diagnostic(JSON.stringify({ sha, command: 'npm run test:temporal-lifecycle:it', verdict: '#245 dispatch passed',
         staleDigest: { previousDigest, rejection }, beforeOrderedAdmission: null,
         beforeClaim: { leaseGateRows: 0, leases: 0, launches: 0 }, receipt: expected }));
-      await t.test('#246 export, attest, execution entry, replay, receipt and reconciliation', async subtest => {
+      await t.test(unsafeDiff ? 'F-06 execution denies a path outside the exported manifest'
+        : '#246 export, attest, execution entry, replay, receipt and reconciliation', async subtest => {
         const args = [path.goalId, card.planDigest, String(prepared.scopeEpoch)];
         const command = ['node', '--import', 'tsx', '--import', './' + preload, 'tools/g5-pilot.ts',
           'export', '<pilot-config>', ...args].join(' ');
@@ -447,6 +448,14 @@ export async function g5PilotDispatchCase(t: TestContext) {
         const wrongRepository = await save('wrong-repository.json', JSON.stringify({ ...exported, repositoryId: hash }));
         await assert.rejects(runEntry({}, wrongRepository), denied('approval_required'));
         assert.partialDeepStrictEqual(await readJson(effects), { launches: 0, pushes: 0, pulls: 0 });
+        if (unsafeDiff) {
+          await assert.rejects(runEntry({ G5_TEST_UNSAFE_DIFF: '1' }), denied('workspace_path_denied'));
+          await assert.rejects(runEntry(), denied('workspace_path_denied'));
+          assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 0, pulls: 0 });
+          assert.deepEqual((await query(`SELECT state, launch_started FROM v2.leases
+            WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)`, keys)).rows, [{ state: 'released', launch_started: true }]);
+          return;
+        }
         const first = await runEntry();
         const published = z.object({ status: z.literal('published'), sha: z.string(), number: z.number() }).parse(first);
         assert.deepEqual(await runEntry(), first);

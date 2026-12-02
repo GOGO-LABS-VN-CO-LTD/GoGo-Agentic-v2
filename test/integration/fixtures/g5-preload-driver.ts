@@ -252,10 +252,12 @@ globalThis.fetch = (input, init) => {
     const sha = ref === remote.baseRef ? remote.baseSha : ref === effects.ref ? effects.sha : undefined;
     return Promise.resolve(sha ? Response.json({ ref, object: { type: 'commit', sha } }) : new Response('', { status: 404 }));
   }
-  if (url.pathname === api + '/git/commits/' + effects.sha) {
+  if (url.pathname === api + '/commits/' + effects.sha) {
     const parents = execFileSync('git', ['-C', tree, 'show', '--no-patch', '--format=%P', effects.sha], { encoding: 'utf8' })
       .trim().split(' ').map(sha => ({ sha }));
-    return Promise.resolve(Response.json({ sha: effects.sha, parents }));
+    const files = execFileSync('git', ['-C', tree, 'diff-tree', '--no-commit-id', '--name-only', '-r', '-z',
+      remote.baseSha, effects.sha], { encoding: 'utf8' }).split('\0').filter(Boolean).map(filename => ({ filename }));
+    return Promise.resolve(Response.json({ sha: effects.sha, parents, files }));
   }
   if (url.pathname === api + '/contents/g5-proof.txt') {
     assert.equal(url.searchParams.get('ref'), effects.sha);

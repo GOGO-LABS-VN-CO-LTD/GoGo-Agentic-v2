@@ -13,7 +13,8 @@ import type { Grant } from '../../src/contracts/expansion.ts';
 import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import type { PolicyAuthority } from '../../src/contracts/policy.ts';
 import type { ExecutionIsolation } from '../../src/contracts/scope.ts';
-import { workspaceEntry } from '../../src/execution/internal/worktrees.ts';
+import { G5ManifestSchema } from '../../src/entry/g5-attempt-contracts.ts';
+import { TrustedWorkspaceRegistry, workspaceEntry } from '../../src/execution/internal/worktrees.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { PolicyGate } from '../../src/persistence/policy.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
@@ -217,6 +218,30 @@ void test('receipt and reconcile still check stored evidence after main advances
   for (const verb of ['export', 'attest']) {
     await assert.rejects(pilot.attempt(verb), blocked('sandbox_base_moved'));
   }
+});
+
+void test('F-05 attest rejects an overlong worker proof before invoking the issuer', async t => {
+  const pilot = fixture(t, 'ordered');
+  await pilot.claim();
+  await pilot.attempt('export');
+  const before = signatures;
+  const expiry = new Date(Date.now() + 11 * 60_000).toISOString();
+  await assert.rejects(pilot.attempt('attest', expiry), blocked('worker_proof_expiry'));
+  assert.equal(signatures, before);
+});
+
+void test('F-06 the exported manifest enforces workspace_path_denied', async t => {
+  const pilot = fixture(t, 'ordered');
+  await pilot.claim();
+  const { manifestFile, worktree } = await pilot.attempt('export') as { manifestFile: string; worktree: string };
+  const { request, workspace, queueId } = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
+  const { path, repositoryId, worktreeId, sessionId, leaseId, leaseEpoch } = request;
+  const { canonicalRef, baseOid, credentialRef, allowedPathsDigest } = workspace;
+  const binding = { version: 1 as const, path, repositoryId, worktreeId, sessionId, leaseId, leaseEpoch,
+    canonicalRef, baseOid, credentialRef, allowedPathsDigest, queueId };
+  const registry = new TrustedWorkspaceRegistry([workspace]);
+  assert.equal(registry.assertPath(path.scope, binding, write.file), join(worktree, write.file));
+  assert.throws(() => registry.assertPath(path.scope, binding, 'package.json'), /workspace_path_denied/u);
 });
 
 void test('F-02 attests the exported manifest, reaches the entry broker, and binds the worker session', async t => {

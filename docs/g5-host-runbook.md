@@ -81,11 +81,14 @@ request nằm trong `g5-attempts` ngoài `~/work`, với mode 0600. Workload ch�
 được yêu cầu ghi run ID và một newline vào `g5-proof.txt`.
 
 `attest` xác thực worker và session qua broker trước khi gọi
-`attempt.sign(claims)` đã cấu hình trong trusted preload. Issuer giữ private
-key, ký chuỗi ASCII của `canonicalDigest(claims)` bằng Ed25519 và trả
-signature base64url. CLI kiểm signature với `workerProofPublicKey`, cùng file
-mà `G5_WORKER_PUBLIC_KEY` trỏ tới. Chọn
-`EXPIRES_AT` UTC còn hiệu lực suốt lượt chạy và replay. Giữ nguyên giá trị
+`attempt.sign(claims)` đã cấu hình trong trusted preload. Adapter gửi yêu cầu
+tới issuer chạy dưới identity riêng. Issuer xác thực worker và session trước
+khi ký chuỗi ASCII của `canonicalDigest(claims)` bằng Ed25519 và trả signature
+base64url. **BLOCKED** nếu thiếu issuer đã xác thực worker/session hoặc private
+key của issuer có thể được đọc bởi `gogo-exec`, kể cả qua preload trong tiến trình
+CLI. CLI kiểm signature với `workerProofPublicKey`, cùng file mà
+`G5_WORKER_PUBLIC_KEY` trỏ tới. Chọn `EXPIRES_AT` UTC còn hiệu lực suốt lượt
+chạy và replay, tối đa 10 phút tính từ lúc chạy `attest`. Giữ nguyên giá trị
 đó khi retry lệnh attest.
 
 ```sh
@@ -191,7 +194,8 @@ SHA="$(jq -er '.sha' "$E/publish.json")"
 
 `receipt` đối chiếu inventory và publish ledger với một execution, một
 delivery đã xác nhận và một lease released qua tenant RLS. `reconcile` đọc
-thêm ref, PR theo head/base, sole parent và nội dung file tại prepared SHA
+thêm ref, PR theo head/base, sole parent, danh sách file thay đổi và nội dung
+`g5-proof.txt` tại prepared SHA
 trên đúng GitHub installation và repository. Trusted preload cấp
 `attempt.readRemote` bằng [`sandboxGitHubReadback`](../src/execution/internal/github-publish.ts)
 với installation token chỉ đọc.
@@ -200,6 +204,35 @@ với installation token chỉ đọc.
 run_pilot receipt >"$E/local-receipt.json"
 run_pilot reconcile >"$E/reconciled.json"
 jq -e --arg sha "$SHA" '.stop == "verified_stopped" and .hostProcesses == 0 and .preparedSha == $sha' "$E/reconciled.json"
+```
+
+Chuyển `request.json` và `publish.json` sang thư mục evidence trên máy Owner.
+Owner chạy readback độc lập với lượt `reconcile` trên host. Đặt `E` trỏ tới
+thư mục này và cung cấp `GH_TOKEN` qua cơ chế cấp secret trên máy Owner. Token
+chỉ có quyền đọc Contents và Pull requests của sandbox.
+
+```sh
+set -eu
+umask 077
+: "${E:?readback evidence directory}" "${GH_TOKEN:?Owner read-only sandbox token}"
+export GH_TOKEN
+REQ="$E/request.json"
+PR="$(jq -er '.number' "$E/publish.json")"
+SHA="$(jq -er '.sha' "$E/publish.json")"
+REPO=GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2-sandbox
+gh api "repos/$REPO/pulls/$PR" --jq '{number, url:.html_url, head:.head.ref, sha:.head.sha, base:.base.ref, repoId:.head.repo.id}' >"$E/pr.json"
+BR="$(jq -er '.head' "$E/pr.json")"
+test "$(jq -er '.sha' "$E/pr.json")" = "$SHA"
+test "$(jq -er '.repoId' "$E/pr.json")" = 1476144936
+BASE="$(jq -er '.write.baseRef | sub("^refs/heads/"; "")' "$REQ")"
+test "$(jq -er '.base' "$E/pr.json")" = "$BASE"
+gh api --method GET --paginate "repos/$REPO/pulls" -f state=all -f base="$BASE" \
+  -f head="${REPO%%/*}:$BR" --jq '.[].number' >"$E/matching-prs.txt"
+test "$(cat "$E/matching-prs.txt")" = "$PR"
+test "$(gh api "repos/$REPO/commits/$SHA" --jq '[.parents[].sha] | join(",")')" = "$(jq -er '.write.baseSha' "$REQ")"
+test "$(gh api "repos/$REPO/git/ref/heads/$BR" --jq '.object.sha')" = "$SHA"
+gh api --paginate --slurp "repos/$REPO/pulls/$PR/files" >"$E/pr-files.json"
+jq -e '[.[][] | .filename] == ["g5-proof.txt"] and all(.[][]; .previous_filename == null)' "$E/pr-files.json"
 ```
 
 ## 5. Reconcile lease

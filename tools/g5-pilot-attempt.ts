@@ -31,6 +31,7 @@ export type PilotAttemptPorts = {
 type Settings = NonNullable<PilotConfig['dispatch']>;
 const sha = z.string().regex(/^[a-f0-9]{40}$/u);
 const publishedSchema = z.strictObject({ status: z.literal('published'), number: z.int().positive(), url: z.url(), sha });
+const workerProofMaxTtlMs = 10 * 60_000;
 
 export function attemptIds(task: TaskPath) {
   return {
@@ -155,6 +156,7 @@ export async function attestAttempt(config: PilotConfig, settings: Settings, con
   const { externalId } = config.identities.worker;
   requirePilot(context.sessionId === manifest.request.sessionId && sameSubject(context.principal.subject, manifest.subject),
     'attempt_worker_binding');
+  requirePilot(Date.parse(expiresAt) <= Date.now() + workerProofMaxTtlMs, 'worker_proof_expiry');
   const publicKey = createPublicKey(await readFile(settings.attempt!.workerProofPublicKey));
   requirePilot(publicKey.asymmetricKeyType === 'ed25519' && Date.parse(expiresAt) > Date.now(), 'worker_proof_key');
   const claims = Object.freeze({ channel: 'worker' as const, externalId, sessionId: context.sessionId,

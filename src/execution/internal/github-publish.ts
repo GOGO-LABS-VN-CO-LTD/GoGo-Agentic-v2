@@ -73,8 +73,11 @@ export function sandboxGitHub(tokens: InstallationTokens) {
         });
       },
       async readCommit(oid: string, file: string) {
-        const commit = z.object({ sha: z.literal(oid), parents: z.array(z.object({ sha })) }).parse(
-          await json(await request(`${path}/git/commits/${sha.parse(oid)}`, token)));
+        const response = await request(`${path}/commits/${sha.parse(oid)}`, token);
+        const commit = z.object({ sha: z.literal(oid), parents: z.array(z.object({ sha })),
+          files: z.array(z.object({ filename: z.string(), previous_filename: z.string().optional() })) }).parse(await json(response));
+        if (response.headers.has('link') || commit.files.length !== 1 || commit.files[0]?.filename !== file
+            || commit.files[0].previous_filename !== undefined) throw new Error('github_commit_files_mismatch');
         const name = file.split('/').map(encodeURIComponent).join('/');
         const blob = z.object({ type: z.literal('file'), path: z.literal(file), encoding: z.literal('base64'),
           content: z.string(), size: z.int().nonnegative().max(1024) }).parse(

@@ -53,6 +53,7 @@ const loginNames = {
   app: 'g5_exec_app', recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', doctor: 'g5_doctor',
 } as const;
 const purpose = 'g5-readiness';
+const dispatchLengths = { prepare: 2, review: 3, approve: 7, 'await-claim': 5, revoke: 4, export: 5, attest: 6, receipt: 5, reconcile: 5 };
 
 class PilotFailure extends Error {}
 function requireCheck(condition: unknown, check: string): asserts condition {
@@ -341,7 +342,7 @@ export async function readPilotReadiness(config: PilotConfig, app: ConnectionPoo
 export async function runPilotCli(args: string[], testInventoryPinPath?: string) {
   const [command, configPath] = args;
   const lengths: Readonly<Record<string, number>> = {
-    commission: 2, doctor: 2, prepare: 2, review: 3, approve: 7, 'await-claim': 5, revoke: 4,
+    commission: 2, doctor: 2, ...dispatchLengths,
   };
   requireCheck(command && Object.hasOwn(lengths, command) && args.length === lengths[command] && configPath, 'usage');
   const account = userInfo();
@@ -451,7 +452,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
 export async function pilotMain(args: string[], testInventoryPinPath?: string) {
   try { process.stdout.write(JSON.stringify(await runPilotCli(args, testInventoryPinPath)) + '\n'); }
   catch (error) {
-    const dispatch = ['prepare', 'review', 'approve', 'await-claim', 'revoke'].includes(args[0] ?? '');
+    const dispatch = Object.hasOwn(dispatchLengths, args[0] ?? '');
     process.stderr.write((error instanceof PilotBlocked ? 'BLOCKED ' + error.message
       : error instanceof PolicyDenied ? 'denied ' + error.decisionId
       : error instanceof PilotFailure ? (dispatch && error.message !== 'usage' ? 'BLOCKED ' : '') + error.message

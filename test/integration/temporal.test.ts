@@ -150,7 +150,11 @@ void test('Temporal 1.32.2 and PostgreSQL durable Goal lifecycle', {
 
 void test('#245 G5 approved pilot task reaches durable dispatchability', {
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
-}, g5PilotDispatchCase);
+}, t => g5PilotDispatchCase(t));
+
+void test('F-06 G5 exported manifest denies out-of-scope workload changes', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
+}, t => g5PilotDispatchCase(t, true));
 
 async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool: ConnectionPool) {
   const [{ Client }, { NativeConnection, Runtime, Worker }, { listParkedGoalWorkflows, workflowDispatchCheck },

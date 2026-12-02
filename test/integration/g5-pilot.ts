@@ -6,11 +6,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { promisify } from 'node:util';
-import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import { FileDenialJournal, genesis, Recovery } from '../../src/persistence/journal.ts';
 import { PrincipalBroker } from '../../src/persistence/principal-broker.ts';
-import { migrate, postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
+import { migrate, migrations, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
+import { migrateReasoningContent } from '../../src/reasoning/migrate.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { signedInventory } from './brain-inventory-fixture.ts';
 import { fixtureDeployment, fixturePolicyDigest, provision } from './pg-fixture.ts';
@@ -60,13 +61,23 @@ export async function pilotFiles(t: TestContext, adminUrl: string) {
     database[use] = await file(use + '.dsn', url.href);
   }
   const ownerKey = generateKeyPairSync('ed25519');
+  const workerIssuer = generateKeyPairSync('ed25519').publicKey;
+  const attemptIssuer = await file('worker-issuer.pub', workerIssuer.export({ type: 'spki', format: 'pem' }));
+  const createdAt = Date.now();
+  const dispatch = { runId: 'commission-fixture', createdAt: new Date(createdAt).toISOString(),
+    grantExpiresAt: new Date(createdAt + 60_000).toISOString(), namespace: 'pilot', agentId: 'pilot-agent',
+    approvalCapabilityId: 'pilot-approval', repository: join(directory, 'repository'), tenantRoot: directory,
+    worktreeRoot: join(directory, 'worktrees'), credentialRef: 'pilot-credential', baseSha: 'a'.repeat(40),
+    attempt: { queueId: 'pilot-execution', leaseEpoch: 1, workerProofPublicKey: attemptIssuer,
+      inventoryRoot: join(directory, 'inventory'), ledgerPath: join(directory, 'publish.sqlite'),
+      hostId: 'pilot-host', bootId: '0d4f7a9e-1111-4c2b-9a3e-5f6a7b8c9d0e', daemonId: 'daemon-1' } };
   const config = {
     ...deployment, scope, identities: { owner: await binding('owner', 'owner', 'owner', ownerKey), worker: await binding('worker') },
-    database, custody, inventory: { artifact, signature },
+    database, custody, inventory: { artifact, signature }, dispatch,
   };
-  return { directory, config, file, binding, testPinPath, ownerKey, async run(this: void,
+  return { directory, config, file, binding, testPinPath, ownerKey, workerIssuer, async run(this: void,
     command: 'commission' | 'doctor', temporal: PilotConfig['temporal'],
-    overrides: Partial<Pick<PilotConfig, 'identities' | 'inventory'>> = {}, pinPath = testPinPath) {
+    overrides: Partial<Pick<PilotConfig, 'identities' | 'inventory' | 'dispatch'>> = {}, pinPath = testPinPath) {
     const inputs = command === 'doctor' ? {
       database: { app: database.app, doctor: database.doctor },
       temporal: { ...temporal,
@@ -75,12 +86,73 @@ export async function pilotFiles(t: TestContext, adminUrl: string) {
     } : { temporal };
     const configPath = await file(command + '.json', JSON.stringify({ ...config, ...overrides, ...inputs }));
     const { stdout } = await exec(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
-      pinPath, command, configPath]);
+      pinPath, command, configPath], { timeout: 45_000 });
     return JSON.parse(stdout) as Record<string, unknown>;
   } };
 }
 
 type PilotFiles = Awaited<ReturnType<typeof pilotFiles>>;
+
+// Build a legacy deployment in a fresh topology, then install the normal upgrade.
+export async function upgradeLegacyPilot(admin: ConnectionPool, files: PilotFiles, temporal: PilotConfig['temporal']) {
+  const { config } = files;
+  const { bootstrapPilot, recoverPilot } = await import('../../tools/g5-pilot.ts');
+  const loginEntries = await Promise.all(Object.entries(logins).map(async ([use, login]) => {
+    const url = new URL(await readFile(config.database[use as keyof typeof logins]!, 'utf8'));
+    return [login, decodeURIComponent(url.password)] as const;
+  }));
+  await bootstrapPilot(admin, Object.fromEntries(loginEntries));
+  await withConnection(admin, client => transaction(client, async sql => {
+    await sql.query('SET LOCAL ROLE v2_owner');
+    await sql.query(`CREATE TABLE public.v2_migration_history
+      (ordinal integer PRIMARY KEY, name text NOT NULL UNIQUE, digest text NOT NULL)`);
+    const through = migrations.indexOf('0052_telegram_open_recovery.sql');
+    for (const [index, name] of migrations.slice(0, through + 1).entries()) {
+      const script = await readFile(new URL('../../migrations/' + name, import.meta.url), 'utf8');
+      await sql.query(script);
+      if (name === '0011_reasoning_recovery.sql') await migrateReasoningContent(sql);
+      await sql.query('INSERT INTO public.v2_migration_history VALUES ($1,$2,$3)', [index + 1, name, sha256(script)]);
+    }
+  }));
+  const loginPool = async (use: 'provision' | 'recovery' | 'verifier') =>
+    postgresPool(await readFile(config.database[use]!, 'utf8'), 1, { connectionTimeoutMillis: 4_000 });
+  const provisioner = await loginPool('provision');
+  try {
+    await provision(provisioner, async sql => {
+      const key = scopeKey(config.scope);
+      const [kind, root, workspace, product] = scopeParts(config.scope);
+      const spki = files.ownerKey.publicKey.export({ format: 'der', type: 'spki' });
+      await sql.query('INSERT INTO v2.deployment (environment_id,policy_digest) VALUES ($1,$2)',
+        [config.environmentId, config.policyDigest]);
+      await sql.query('INSERT INTO v2.g5_owner_key_pin (environment_id,spki_digest,spki) VALUES ($1,$2,$3)',
+        [config.environmentId, sha256(spki), spki]);
+      await sql.query(`INSERT INTO v2.scopes (root_kind,root_id,workspace,product)
+        VALUES ($1,$2,'',''), ($1,$2,$3,''), ($1,$2,$3,$4)`, [kind, root, workspace, product]);
+      for (const [name, binding] of Object.entries(config.identities)) {
+        const { subject: { principalId, actorId }, epoch, externalId } = binding;
+        const owner = name === 'owner';
+        await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
+          VALUES ($1,$2,$3,$4,$5,ARRAY['g5-readiness']::v2.id[],$6)`,
+        [key, principalId, actorId, owner ? 'owner' : 'service', epoch, owner ? ['goal_read'] : []]);
+        await sql.query(`INSERT INTO v2.identity_bindings (scope_id,principal_id,actor_id,channel,external_digest,epoch,active)
+          VALUES ($1,$2,$3,$4,$5,$6,true)`, [key, principalId, actorId, owner ? 'cli' : 'worker', sha256(externalId), epoch]);
+      }
+    });
+  } finally { await provisioner.end(); }
+  const recovery = await loginPool('recovery');
+  try {
+    const verifier = await loginPool('verifier');
+    try { await recoverPilot({ ...config, temporal }, admin, recovery, verifier, files.testPinPath); }
+    finally { await verifier.end(); }
+  } finally { await recovery.end(); }
+  await withConnection(admin, sql => sql.query(`
+    GRANT USAGE ON SCHEMA v2 TO g5_doctor;
+    GRANT SELECT (singleton, is_open, watermark, head, pending, restore_required, brain_inventory_proof_id,
+      registry_incarnation) ON v2.recovery_gate TO g5_doctor;
+    GRANT SELECT (singleton, environment_id, spki_digest, spki) ON v2.g5_owner_key_pin TO g5_doctor
+  `));
+  await migrate(admin);
+}
 
 export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files: PilotFiles,
   temporal: PilotConfig['temporal']) {
@@ -88,18 +160,77 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
   const inspect = (statement: string, args?: unknown[]) => withConnection(admin, sql => sql.query(statement, args));
   await assert.rejects(migrate(admin), /role "v2_owner" does not exist/u);
   t.diagnostic('blank-PG migrate FAIL-before: role "v2_owner" does not exist');
+  await t.test('Astra F-01 commission rolls back when Owner and attempt issuer share an SPKI', async () => {
+    const workerProofPublicKey = await files.file('shared-attempt-issuer.pub',
+      files.ownerKey.publicKey.export({ type: 'spki', format: 'pem' }));
+    assert.notEqual(workerProofPublicKey, config.identities.owner.publicKeyFile);
+    await assert.rejects(run('commission', temporal, {
+      dispatch: { ...config.dispatch, attempt: { ...config.dispatch.attempt, workerProofPublicKey } },
+    }), { code: 1, stderr: 'worker_key_pin\n' });
+    assert.deepEqual((await inspect(`SELECT
+      (SELECT count(*)::int FROM v2.deployment) AS deployments,
+      (SELECT count(*)::int FROM v2.g5_owner_key_pin) AS owner_pins,
+      (SELECT count(*)::int FROM v2.g5_worker_key_pin) AS worker_pins,
+      (SELECT count(*)::int FROM v2.memberships) AS memberships,
+      (SELECT count(*)::int FROM v2.identity_bindings) AS identity_bindings`)).rows,
+    [{ deployments: 0, owner_pins: 0, worker_pins: 0, memberships: 0, identity_bindings: 0 }]);
+  });
   const first = await run('commission', temporal);
   assert.deepEqual(first.head, genesis);
   const ledger = () => inspect('SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal');
   const original = await ledger();
-  assert.equal(original.rows.at(-2)?.name, '0051_g5_owner_approval.sql');
-  assert.equal(original.rows.at(-1)?.name, '0052_telegram_open_recovery.sql');
+  assert.equal(original.rows.at(-3)?.name, '0051_g5_owner_approval.sql');
+  assert.equal(original.rows.at(-2)?.name, '0052_telegram_open_recovery.sql');
+  assert.equal(original.rows.at(-1)?.name, '0054_g5_worker_key_pin.sql');
   const state = () => inspect(`SELECT is_open,watermark::text,head,registry_incarnation,brain_inventory_proof_id
     FROM v2.recovery_gate WHERE singleton`);
   const gate = await state();
   assert.equal(gate.rows[0]?.is_open, true);
   assert.deepEqual([gate.rows[0]?.watermark, gate.rows[0]?.head], [String(genesis.sequence), genesis.hash]);
   assert.ok(gate.rows[0]?.brain_inventory_proof_id);
+
+  await t.test('worker issuer survives commission retry and rejects replacement or private material', async () => {
+    const pair = generateKeyPairSync('ed25519');
+    const replacement = await files.file('replacement-worker.pub', pair.publicKey.export({ type: 'spki', format: 'pem' }));
+    const privateFile = await files.file('replacement-worker.key', pair.privateKey.export({ type: 'pkcs8', format: 'pem' }));
+    const overrides = (workerProofPublicKey: string) => ({
+      dispatch: { ...config.dispatch, attempt: { ...config.dispatch.attempt, workerProofPublicKey } },
+    });
+    assert.deepEqual(await run('commission', temporal), first);
+    await assert.rejects(run('commission', temporal, overrides(replacement)), /worker_key_pin/u);
+    await assert.rejects(run('commission', temporal, overrides(privateFile)), /worker_key_pin/u);
+    await assert.rejects(run('doctor', temporal, overrides(replacement)), /worker_key_pin/u);
+    const table = 'v2.g5_worker_key_pin';
+    assert.deepEqual((await inspect('SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid=$1::regclass', [table])).rows,
+      [{ relrowsecurity: true, relforcerowsecurity: true }]);
+    const roles = ['g5_doctor', 'g5_exec_app', 'g5_control', 'v2_app'];
+    assert.deepEqual((await inspect(`SELECT login,
+      has_column_privilege(login, $1, 'spki_digest', 'SELECT') AS read,
+      has_column_privilege(login, $1, 'spki', 'SELECT') AS key,
+      has_any_column_privilege(login, $1, 'INSERT') AS insert,
+      has_any_column_privilege(login, $1, 'UPDATE') AS update,
+      has_table_privilege(login, $1, 'DELETE') AS delete
+      FROM unnest($2::text[]) AS roles(login)`, [table, roles])).rows,
+    roles.map((login, i) => ({ login, read: i < 2, key: false, insert: false, update: false, delete: false })));
+    const spki = files.workerIssuer.export({ format: 'der', type: 'spki' });
+    const readPin = `SELECT spki_digest FROM v2.g5_worker_key_pin WHERE singleton AND environment_id=$1`;
+    for (const use of ['doctor', 'app', 'control', 'provision'] as const) {
+      const login = postgresPool(await readFile(config.database[use]!, 'utf8'), 1, { connectionTimeoutMillis: 4_000 });
+      try {
+        await withConnection(login, async sql => {
+          assert.equal((await sql.query('SELECT session_user AS login')).rows[0]?.login, logins[use]);
+          if (use === 'provision') {
+            await sql.query('SET ROLE v2_provision');
+            assert.equal((await sql.query('UPDATE v2.g5_worker_key_pin SET spki=$1', [spki])).rowCount, 0);
+            await assert.rejects(sql.query('UPDATE v2.g5_worker_key_pin SET spki_digest=$1', [sha256(spki)]), /permission denied/u);
+          }
+          if (use === 'control') await assert.rejects(sql.query(readPin, [config.environmentId]), /permission denied/u);
+          else assert.deepEqual((await sql.query(readPin, [config.environmentId])).rows, [{ spki_digest: sha256(spki) }]);
+          await assert.rejects(sql.query('DELETE FROM v2.g5_worker_key_pin'), /permission denied/u);
+        });
+      } finally { await login.end(); }
+    }
+  });
 
   const log = join(config.custody.directory, 'denials.jsonl');
   const witness = await readFile(config.custody.witness);

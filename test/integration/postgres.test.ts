@@ -1402,6 +1402,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
   });
 
   await t.test('G5 start through the admitted execution caller', async suite => {
+    const pilotPassword = randomBytes(24).toString('hex');
+    await inspect(host, sql => sql.query(`CREATE ROLE g5_exec_app LOGIN IN ROLE v2_app PASSWORD '${pilotPassword}'`));
+    suite.after(() => inspect(host, sql => sql.query('DROP ROLE g5_exec_app')));
     for (const [index, variant] of g5EntryVariants.entries()) {
       await suite.test(variant, async () => {
         const name = `v2_g5_entry_${index}`;
@@ -1420,7 +1423,12 @@ void test('PostgreSQL + pgvector persistence and restore', {
           worker.stdout?.setEncoding('utf8').on('data', (chunk: string) => { output += chunk; });
           const exited = once(worker, 'close');
           try {
-            worker.send({ admin: databaseUri(name), app: databaseUri(name, 'app'), variant } satisfies G5EntryInput);
+            const appUrl = new URL(databaseUri(name, 'app'));
+            if (variant.startsWith('host_preload')) {
+              appUrl.username = 'g5_exec_app';
+              appUrl.password = pilotPassword;
+            }
+            worker.send({ admin: databaseUri(name), app: appUrl.href, variant } satisfies G5EntryInput);
             assert.deepEqual(await within(exited, `G5 entry worker stalled: ${variant}`, variant.startsWith('host_preload') ? 65_000 : 30_000), [0, null], output);
           } finally {
             worker.kill();

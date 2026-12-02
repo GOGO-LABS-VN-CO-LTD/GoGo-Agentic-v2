@@ -1,4 +1,4 @@
-import { createPublicKey, randomUUID, verify } from 'node:crypto';
+import { randomUUID, verify } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
@@ -15,10 +15,11 @@ import type { G5Manifest, G5WorkerClaims } from '../src/entry/g5-attempt-contrac
 import { InventoryRecordSchema } from '../src/execution/internal/inventory.ts';
 import type { PublishTarget, Pull } from '../src/execution/internal/publisher.ts';
 import { ensureLinkedWorktree, TrustedWorkspaceRegistry, WorkspaceBindingSchema } from '../src/execution/internal/worktrees.ts';
-import { scopeKey } from '../src/persistence/postgres.ts';
-import type { Sql } from '../src/persistence/postgres.ts';
+import { parseG5WorkerPublicKey, requireG5WorkerKeyPin } from '../src/persistence/g5-owner-key.ts';
+import { scopeKey, withConnection } from '../src/persistence/postgres.ts';
+import type { ConnectionPool, Sql } from '../src/persistence/postgres.ts';
 import type { PilotConfig } from './g5-pilot.ts';
-import { PilotBlocked, requirePilot } from './g5-pilot-dispatch.ts';
+import { permitted, PilotBlocked, requirePilot } from './g5-pilot-dispatch.ts';
 
 export type PilotAttemptPorts = {
   provision?: (isolation: z.infer<typeof ExecutionIsolationSchema>) => Promise<void>;
@@ -151,14 +152,18 @@ export async function readAttempt(settings: Settings, goalId: string) {
 }
 
 export async function attestAttempt(config: PilotConfig, settings: Settings, context: TenantContext, manifest: G5Manifest,
-  expiresAt: string, signer: NonNullable<PilotAttemptPorts['sign']>) {
+  expiresAt: string, signer: NonNullable<PilotAttemptPorts['sign']>, observer: ConnectionPool) {
   const { directory, proofFile } = paths(settings, manifest.request.path.goalId);
   const { externalId } = config.identities.worker;
   requirePilot(context.sessionId === manifest.request.sessionId && sameSubject(context.principal.subject, manifest.subject),
     'attempt_worker_binding');
   requirePilot(Date.parse(expiresAt) <= Date.now() + workerProofMaxTtlMs, 'worker_proof_expiry');
-  const publicKey = createPublicKey(await readFile(settings.attempt!.workerProofPublicKey));
-  requirePilot(publicKey.asymmetricKeyType === 'ed25519' && Date.parse(expiresAt) > Date.now(), 'worker_proof_key');
+  requirePilot(Date.parse(expiresAt) > Date.now(), 'worker_proof_key');
+  const publicKey = await permitted('policy_unavailable', async () => {
+    const key = parseG5WorkerPublicKey(await readFile(settings.attempt!.workerProofPublicKey));
+    await withConnection(observer, sql => requireG5WorkerKeyPin(sql, config.environmentId, key));
+    return key;
+  });
   const claims = Object.freeze({ channel: 'worker' as const, externalId, sessionId: context.sessionId,
     subject: Object.freeze({ ...manifest.subject }), requestDigest: canonicalDigest(manifest.request), expiresAt });
   const authentic = (proof: z.infer<typeof G5WorkerProofSchema>) =>

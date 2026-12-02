@@ -156,6 +156,10 @@ void test('F-06 G5 exported manifest denies out-of-scope workload changes', {
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
 }, t => g5PilotDispatchCase(t, true));
 
+void test('G5 worker proof is denied on an upgraded deployment before explicit commission', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
+}, t => g5PilotDispatchCase(t, false, true));
+
 async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool: ConnectionPool) {
   const [{ Client }, { NativeConnection, Runtime, Worker }, { listParkedGoalWorkflows, workflowDispatchCheck },
     { createGoalWorker, goalWorkerOptions, workflowsPath }] = await Promise.all([

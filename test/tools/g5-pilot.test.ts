@@ -73,7 +73,7 @@ function fixturePool(query: Sql['query']): ConnectionPool {
 }
 
 void test('Fable F-02 commission retry checks the stored pin before writing bindings', async t => {
-  const { config } = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime');
+  const { config, workerIssuer } = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime');
   const candidate = generateKeyPairSync('ed25519').publicKey;
   const calls: string[] = [];
   const pool = fixturePool((statement, args) => {
@@ -89,14 +89,42 @@ void test('Fable F-02 commission retry checks the stored pin before writing bind
     if (statement.startsWith('SELECT spki_digest')) rows = [{ spki_digest: '0'.repeat(64) }];
     return Promise.resolve({ rows, rowCount: rows.length });
   });
-  await assert.rejects(provisionPilot(pool, { ...config, temporal }, candidate), /owner_key_pin/u);
+  await assert.rejects(provisionPilot(pool, { ...config, temporal }, candidate, workerIssuer), /owner_key_pin/u);
   assert.equal(calls.at(-1), 'ROLLBACK');
   assert.ok(calls.some(sql => sql.startsWith('INSERT INTO v2.g5_owner_key_pin')));
   assert.ok(calls.every(sql => !sql.startsWith('INSERT INTO v2.memberships')));
 });
 
+void test('Astra F-02 provisioning requires a worker key without dispatch configuration', async t => {
+  const { config, ownerKey, workerIssuer } = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime');
+  const withoutDispatch = { ...config, temporal, dispatch: undefined };
+  const ownerSpki = ownerKey.publicKey.export({ type: 'spki', format: 'der' });
+  const workerSpki = workerIssuer.export({ type: 'spki', format: 'der' });
+  const calls: string[] = [];
+  const pool = fixturePool((statement, args) => {
+    calls.push(statement);
+    if (statement.startsWith('INSERT INTO v2.g5_worker_key_pin')) {
+      assert.deepEqual(args, [config.environmentId, sha256(workerSpki), workerSpki]);
+    }
+    const rows = statement.startsWith('SELECT environment_id')
+      ? [{ environment_id: config.environmentId, policy_digest: config.policyDigest }]
+      : statement.startsWith('SELECT spki_digest')
+        ? [{ spki_digest: sha256(statement.includes('v2.g5_worker_key_pin') ? workerSpki : ownerSpki) }]
+        : statement.startsWith('SELECT 1') ? [{}] : [];
+    return Promise.resolve({ rows, rowCount: rows.length });
+  });
+  const provisionWithoutWorker = provisionPilot as
+    (pool: ConnectionPool, config: typeof withoutDispatch, owner: typeof ownerKey.publicKey) => Promise<void>;
+  await assert.rejects(provisionWithoutWorker(pool, withoutDispatch, ownerKey.publicKey), { message: 'worker_key_pin' });
+  assert.deepEqual(calls, ['BEGIN', 'ROLLBACK']);
+  calls.length = 0;
+  await provisionPilot(pool, withoutDispatch, ownerKey.publicKey, workerIssuer);
+  assert.ok(calls.some(sql => sql.startsWith('INSERT INTO v2.g5_worker_key_pin')));
+  assert.equal(calls.at(-1), 'COMMIT');
+});
+
 void test('Fable F-02 doctor checks the stored pin before resolving the configured Owner', async t => {
-  const { config, binding } = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime');
+  const { config, binding, workerIssuer } = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime');
   const journal = new FileDenialJournal(config.custody.directory, config.custody.witness,
     await readPilotSecret(config.custody.keyFile));
   await journal.initialize();
@@ -109,6 +137,7 @@ void test('Fable F-02 doctor checks the stored pin before resolving the configur
   });
   const observer = fixturePool(statement => {
     const rows = statement.startsWith('SELECT spki,') ? [{ spki, spki_digest: sha256(spki) }]
+      : statement.includes('v2.g5_worker_key_pin') ? [{ spki_digest: sha256(workerIssuer.export({ format: 'der', type: 'spki' })) }]
       : statement.startsWith('SELECT spki_digest') ? [{ spki_digest: sha256(spki) }]
       : [{ is_open: true, sequence: genesis.sequence, hash: genesis.hash, pending: false, restore_required: false,
         proof: 'd29195b7-b667-4960-9b02-2d3b41b2ef44', incarnation: '1' }];

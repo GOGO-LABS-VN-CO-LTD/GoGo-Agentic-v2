@@ -135,8 +135,11 @@ tới issuer chạy dưới identity riêng. Issuer xác thực worker và sessi
 khi ký chuỗi ASCII của `canonicalDigest(claims)` bằng Ed25519 và trả signature
 base64url. **BLOCKED** nếu thiếu issuer đã xác thực worker/session hoặc private
 key của issuer có thể được đọc bởi `gogo-exec`, kể cả qua preload trong tiến trình
-CLI. CLI kiểm signature với `workerProofPublicKey`, cùng file mà
-`G5_WORKER_PUBLIC_KEY` trỏ tới. Chọn `EXPIRES_AT` UTC còn hiệu lực suốt lượt
+CLI. Trước khi gọi signer hoặc chấp nhận proof đã lưu, CLI dùng `g5_doctor`
+đối chiếu `workerProofPublicKey` với pin của deployment, rồi dùng chính key đó
+để kiểm signature. Preload đối chiếu `G5_WORKER_PUBLIC_KEY` với cùng pin qua
+`g5_exec_app` trước khi resolve principal. Pin thiếu, lệch hoặc không đọc được
+trả `policy_unavailable`. Chọn `EXPIRES_AT` UTC còn hiệu lực suốt lượt
 chạy và replay, tối đa 10 phút tính từ lúc chạy `attest`. Giữ nguyên giá trị
 đó khi retry lệnh attest.
 
@@ -331,6 +334,7 @@ Cấu hình JSON có các trường sau.
 | --- | --- |
 | `environmentId`, `rolePolicy`, `policyDigest`, `scope` | ID deployment, RolePolicy đã duyệt, digest từ `rolePolicyDigest(rolePolicy)` và Product scope đầy đủ. |
 | `identities.owner`, `identities.worker` | Mỗi binding có `subject` gồm `actorId` và `principalId`, `externalId`, `epoch` và `proofFile`. Worker luôn cần `publicKeyFile`. Owner chỉ cần trường này lúc commission. Dùng hai subject, identity và signing key riêng. |
+| `dispatch.attempt.workerProofPublicKey` | Commission và doctor cần đường dẫn đến public key Ed25519 PEM SPKI đã xác minh của attempt issuer. Dùng key riêng cho `identities.worker.publicKeyFile`. |
 | `database` | Từng giá trị trỏ tới file DSN PostgreSQL một dòng có username và password. Cả bộ trỏ vào cùng host loopback (`127.0.0.1`, `[::1]` hoặc `localhost`), port và database runtime. Bỏ query params và fragment khỏi DSN. Dùng percent-encoding cho ký tự đặc biệt trong password. Commission gửi SCRAM-SHA-256 verifier khi tạo role. |
 | `custody` | `directory`, `witness` và `keyFile`. |
 | `inventory` | `artifact` là inventory bytes canonical và `signature` là Ed25519 detached signature nhị phân. Inventory rỗng cũng phải ký. |
@@ -342,14 +346,16 @@ Cấu hình JSON có các trường sau.
 | `migrator` | `g5_migrate` |
 | `provision` | `g5_provision` |
 | `control` | `g5_control` |
-| `app` | `g5_exec_app` |
+| `app` | `g5_exec_app`, đọc digest của worker pin để nạp execution deployment |
 | `recovery` | `g5_recovery` |
 | `verifier` | `g5_inventory_verifier` |
-| `doctor` | `g5_doctor`, chỉ đọc recovery gate và Owner key pin |
+| `doctor` | `g5_doctor`, chỉ đọc recovery gate, Owner key pin và digest của worker pin |
 
 Mỗi proof file chứa `{ claims, signature }`. Claims gồm `channel` (`cli` cho Owner, `worker` cho service worker), `externalId`, `sessionId`, `subject`, `scope`, `environmentId`, `policyDigest`, `expiresAt` theo ISO UTC. Tại thời điểm kiểm tra, proof phải còn hiệu lực và còn tối đa 30 phút. Signer được Owner duyệt ký ASCII của `canonicalDigest(claims)` bằng Ed25519. Mã hóa signature bằng base64url và lưu public key tương ứng dưới dạng PEM SPKI. Operator xác minh nguồn public key trước commission lần đầu.
 
 Commission lưu DER SPKI Owner và SHA-256 của key vào `v2.g5_owner_key_pin` cùng lúc provision deployment và identity. Với pin chỉ có digest, chạy lại commission với đúng public key đã xác minh để bổ sung DER. Doctor dùng key từ pin nếu config bỏ `publicKeyFile`. Với config cũ, doctor đối chiếu file với digest đã lưu. Các lệnh dispatch lấy key từ pin trong database. Khi restore, giữ pin trong bản sao database và đối chiếu với key đã xác minh trước khi mở lại pilot.
+
+Migration 0054 thêm `v2.g5_worker_key_pin`. Sau upgrade, chạy lại `commission` với public key attempt issuer đã xác minh để tạo pin còn thiếu. Commission lưu DER SPKI cùng SHA-256 và đọc lại digest trong transaction provision. Retry cùng key thành công. Key khác làm rollback transaction và giữ pin cũ. Sau restore, chạy `doctor` để đối chiếu pin trước khi mở lại pilot.
 
 API cho #263 là `verifyG5OwnerApproval(sql, environmentId, key, expected, proof)` trong `src/persistence/g5-owner-key.ts`. Dùng connection có quyền đọc pin và lấy `expected` từ goal, review và plan hiện hành. Owner ký off-host ASCII của `canonicalDigest(claims)`, với claims `{ goalId, reviewId, planDigest, expiresAt }`. Gửi proof `{ claims, signature }` với signature base64url và expiry còn tối đa 5 phút. Helper kiểm pin, hiệu lực, signature và sự khớp của ba ID/digest trước khi caller cho phép approve.
 
@@ -391,7 +397,7 @@ node --import tsx tools/g5-pilot.ts commission "$COMMISSION_CONFIG"
 
 File `production.yaml` chứa credential của hai datastore. Mount file read-only ở `/etc/temporal/config/production.yaml`. Tạo file `production-dynamic.yaml` với nội dung `{}` trong cùng thư mục config. Chạy `temporal-server --root /etc/temporal --env production start` bằng image server đã pin. Frontend nghe trên interface container. Publish duy nhất `127.0.0.1:7233:7233` trên host và để các port membership, history, matching và worker trong private network.
 
-Tạo config doctor riêng với DSN `app` để kiểm tra receipt qua tenant RLS, DSN `doctor` để đọc gate và pin, hai `probePasswordFile` để đọc schema version và proof còn hạn.
+Tạo config doctor riêng với DSN `app` để kiểm tra receipt qua tenant RLS, DSN `doctor` để đọc gate và pin, `dispatch.attempt.workerProofPublicKey` để đối chiếu issuer, hai `probePasswordFile` để đọc schema version và proof còn hạn.
 
 ```sh
 node --import tsx tools/g5-pilot.ts doctor "$DOCTOR_CONFIG"

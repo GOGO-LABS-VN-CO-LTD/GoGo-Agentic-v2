@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createPrivateKey, generateKeyPairSync, sign } from 'node:crypto';
-import { appendFile, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { appendFile, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { TestContext } from 'node:test';
 import { promisify } from 'node:util';
@@ -33,6 +33,7 @@ import { bootId } from '../execution/fake-daemon.ts';
 import { challenger, fixtureReviewFor, seedPlanCritique } from '../fixtures/critique.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
+import { upgradeLegacyPilot } from './g5-pilot.ts';
 
 const exec = promisify(execFile);
 const preload = 'test/integration/g5-pilot-dispatch-preload.ts';
@@ -156,7 +157,9 @@ async function setupChild(path: string) {
         } finally { await admin.end(); }
       },
       async sign(claims) {
-        const key = createPrivateKey(await readFile(fixture.signingKeyFile));
+        const trace = process.env.G5_TEST_SIGN_TRACE;
+        if (trace) await appendFile(trace, 'sign\n');
+        const key = createPrivateKey(await readFile(process.env.G5_TEST_SIGN_KEY ?? fixture.signingKeyFile));
         return sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), key).toString('base64url');
       },
       readRemote: sandboxGitHubReadback({ forRepository: () => Promise.resolve('fixture-installation-token') }),
@@ -167,11 +170,10 @@ async function setupChild(path: string) {
 const childFixture = process.env.G5_TEST_DISPATCH_FIXTURE;
 if (childFixture) await setupChild(childFixture);
 
-export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false) {
+export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false) {
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
   return withPilotTopology(t, async ({ files, temporal, admin }) => {
-    await files.run('commission', temporal);
     const namespace = 'pilot-dispatch';
     const conn = Connection.lazy({ address: temporal.frontendAddress, connectTimeout: '4 seconds' });
     try {
@@ -214,6 +216,10 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false) {
       directory: await realpath(files.config.custody.directory), witness: join(hostRoot, 'witness.json'),
       keyFile: await realpath(files.config.custody.keyFile),
     } };
+    if (missingPin) {
+      await upgradeLegacyPilot(admin, files, temporal);
+      await assert.rejects(files.run('doctor', temporal, { dispatch: settings }), /worker_key_pin/u);
+    } else await files.run('commission', temporal, { dispatch: settings });
     const configPath = await files.file('g5-dispatch.json', JSON.stringify(config));
     const path = pilotPlanPath(config, runId);
     const key = scopeKey(config.scope);
@@ -265,8 +271,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false) {
     assert.deepEqual(await counts(), { goals: 0, plans: 0, approvals: 0, claims: 0, builder_grants: 0 });
     const journal = new FileDenialJournal(config.custody.directory, config.custody.witness,
       await readPilotSecret(config.custody.keyFile));
-    const app = postgresPool(appDsn, 1);
-    const observer = postgresPool(await dsn(config.database.doctor), 1);
+    const app = postgresPool(appDsn, 1, { connectionTimeoutMillis: 4_000 });
+    const observer = postgresPool(await dsn(config.database.doctor), 1, { connectionTimeoutMillis: 4_000 });
     const resolve = identityResolver(config, app, journal, observer);
     try {
       const reviewer = await resolve('owner');
@@ -287,14 +293,16 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false) {
 
       const card = z.object({ reviewId: z.uuid(), planDigest: digest, task: z.object({ path: TaskPathSchema }) })
         .parse(await cli('review', path.goalId));
-      const approvalArgs = (digest: string) => {
+      const approvalArgs = (digest: string, key = files.ownerKey.privateKey) => {
         const expiresAt = new Date(Date.now() + 4 * 60_000).toISOString();
         const claims = { goalId: path.goalId, reviewId: card.reviewId, planDigest: digest, expiresAt };
         return [claims.goalId, claims.reviewId, digest, expiresAt,
-          sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), files.ownerKey.privateKey).toString('base64url')];
+          sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), key).toString('base64url')];
       };
       assert.equal(card.planDigest, prepared.planDigest);
       assert.deepEqual(card.task.path, prepared.taskPath);
+      await assert.rejects(cli('approve', ...approvalArgs(card.planDigest, signing.privateKey)), /BLOCKED owner_approval_signature/u);
+      assert.equal((await counts())?.approvals, 0);
       const candidate = PlanVersionSchema.parse(await readJson(candidateFile));
       const previousDigest = planDigest({ ...candidate, tasks: candidate.tasks.map(task => ({ ...task,
         title: 'Record one sandbox proof file' })) });
@@ -418,9 +426,55 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false) {
         assert.equal(manifest.workspace.worktreeId, exported.worktreeId);
         assert.deepEqual(manifest.workspace.allowedPaths, [prepared.write.file]);
 
-        const expiry = new Date(Date.now() + 10 * 60_000).toISOString();
-        const { proofFile } = z.object({ proofFile: z.string() }).parse(await cli('attest', ...args, expiry));
-        assert.deepEqual(await cli('attest', ...args, expiry), { proofFile });
+        const expiry = new Date(Date.now() + 5 * 60_000).toISOString();
+        const otherIssuer = generateKeyPairSync('ed25519');
+        const otherPublicKey = otherIssuer.publicKey.export({ type: 'spki', format: 'pem' });
+        const otherPublicKeyFile = await files.file('other-attempt-issuer.pub', otherPublicKey);
+        const otherSigningKey = await files.file('other-attempt-issuer.key',
+          otherIssuer.privateKey.export({ type: 'pkcs8', format: 'pem' }));
+        const otherProof = (claims: z.infer<typeof G5WorkerProofSchema>['claims']) => JSON.stringify({
+          claims, signature: sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), otherIssuer.privateKey).toString('base64url'),
+        });
+        if (!missingPin) await subtest.test('attest rejects an unpinned issuer before signing or replay', async issuerTest => {
+          const proofPath = join(dirname(manifestFile), 'worker.json');
+          const trace = await files.file('sign-trace', '');
+          const attestWithOtherKey = () => invoke([], { G5_TEST_SIGN_KEY: otherSigningKey, G5_TEST_SIGN_TRACE: trace },
+            'attest', ...args, expiry);
+          const pinnedPublicKey = await readFile(workerProofPublicKey);
+          await writeFile(workerProofPublicKey, otherPublicKey);
+          try {
+            await issuerTest.test('first attest', async () => {
+              await assert.rejects(attestWithOtherKey(), /BLOCKED policy_unavailable/u);
+              await assert.rejects(readFile(proofPath), { code: 'ENOENT' });
+              assert.equal(await readFile(trace, 'utf8'), '');
+            });
+            await issuerTest.test('replay', async () => {
+              const proof = otherProof({ channel: 'worker', externalId: worker.externalId, subject: manifest.subject,
+                sessionId: exported.sessionId, requestDigest: canonicalDigest(exported), expiresAt: expiry });
+              await writeFile(proofPath, proof, { mode: 0o600 });
+              await assert.rejects(attestWithOtherKey(), /BLOCKED policy_unavailable/u);
+              assert.equal(await readFile(proofPath, 'utf8'), proof);
+              assert.equal(await readFile(trace, 'utf8'), '');
+            });
+          } finally {
+            await writeFile(workerProofPublicKey, pinnedPublicKey);
+            await rm(proofPath, { force: true });
+          }
+        });
+        let proofFile: string;
+        if (missingPin) {
+          const trace = await files.file('missing-pin-sign-trace', '');
+          await assert.rejects(invoke([], { G5_TEST_SIGN_TRACE: trace }, 'attest', ...args, expiry), /BLOCKED policy_unavailable/u);
+          await assert.rejects(readFile(join(dirname(manifestFile), 'worker.json')), { code: 'ENOENT' });
+          assert.equal(await readFile(trace, 'utf8'), '');
+          const claims = { channel: 'worker', externalId: worker.externalId, subject: manifest.subject,
+            sessionId: exported.sessionId, requestDigest: canonicalDigest(exported), expiresAt: expiry };
+          proofFile = await files.file('legacy-worker.json', JSON.stringify({ claims,
+            signature: sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), signing.privateKey).toString('base64url') }));
+        } else {
+          ({ proofFile } = z.object({ proofFile: z.string() }).parse(await cli('attest', ...args, expiry)));
+          assert.deepEqual(await cli('attest', ...args, expiry), { proofFile });
+        }
         const save = async (name: string, content: string | Buffer) => realpath(await files.file(name, content));
         await save('.codex/auth.json', '{"fixture":"codex-auth"}');
         const githubKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey;
@@ -454,6 +508,23 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false) {
           return true;
         };
         const { claims } = G5WorkerProofSchema.parse(await readJson(proofFile));
+        const launchIntents = () => query('SELECT 1 FROM v2.leases WHERE scope_id=$1 AND launch_intent IS NOT NULL', [key]);
+        if (missingPin) {
+          await assert.rejects(runEntry(), denied('policy_unavailable'));
+          assert.partialDeepStrictEqual(await readJson(effects), { launches: 0, pushes: 0, pulls: 0 });
+          assert.equal((await launchIntents()).rowCount, 0);
+          await files.run('commission', temporal, { dispatch: settings });
+          assert.partialDeepStrictEqual(await runEntry(), { status: 'published' });
+          assert.partialDeepStrictEqual(await readJson(effects), { launches: 1 });
+          return;
+        }
+        await subtest.test('public execution denies an unpinned worker proof before launch', async () => {
+          const otherProofFile = await save('other-worker.json', otherProof(claims));
+          await assert.rejects(runEntry({ G5_WORKER_PROOF: otherProofFile, G5_WORKER_PUBLIC_KEY: otherPublicKeyFile }),
+            denied('policy_unavailable'));
+          assert.partialDeepStrictEqual(await readJson(effects), { launches: 0, pushes: 0, pulls: 0 });
+          assert.equal((await launchIntents()).rowCount, 0);
+        });
         const wrongSession = { ...claims, sessionId: 'wrong-session' };
         const wrongProof = await save('wrong-worker.json', JSON.stringify({ claims: wrongSession,
           signature: sign(null, Buffer.from(canonicalDigest(wrongSession), 'ascii'), signing.privateKey).toString('base64url') }));

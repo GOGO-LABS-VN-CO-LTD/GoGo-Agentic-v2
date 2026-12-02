@@ -80,7 +80,7 @@ export function requirePilot(condition: unknown, reason: string): asserts condit
   if (!condition) throw new PilotBlocked(reason);
 }
 
-async function permitted<T>(reason: string, run: () => Promise<T>): Promise<T> {
+export async function permitted<T>(reason: string, run: () => Promise<T>): Promise<T> {
   try { return await run(); }
   catch (error) {
     if (error instanceof PilotBlocked) throw error;
@@ -103,6 +103,7 @@ type Host = {
   control(): Promise<ConnectionPool>;
   recovery(): Promise<ConnectionPool>;
   journal: FileDenialJournal;
+  observer: ConnectionPool;
 };
 
 const commandRead = { purpose: 'command', action: 'read' } as const;
@@ -324,7 +325,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host,
     requirePilot(canonicalDigest(previous) === canonicalDigest(manifest) && await bound(), 'attempt_manifest_binding');
     requirePilot(runtime.attempt?.sign, 'worker_issuer_unavailable');
     const proofExpiry = G5WorkerProofSchema.shape.claims.shape.expiresAt.parse(expiresAt);
-    return permitted('worker_attestation', () => attestAttempt(config, settings, context, manifest, proofExpiry, runtime.attempt!.sign!));
+    return permitted('worker_attestation', () =>
+      attestAttempt(config, settings, context, manifest, proofExpiry, runtime.attempt!.sign!, host.observer));
   }
 
   const connection = Connection.lazy({ address: config.temporal.frontendAddress, connectTimeout: '4 seconds' });

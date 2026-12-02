@@ -192,7 +192,7 @@ export class PolicyGate {
         || (record && decision.binding.kind === 'explain')) {
       return reject(refusal(decision, 'policy_binding_required'));
     }
-    if (checks.recheck && !await checks.recheck(sql, structuredClone(decision))) {
+    if (checks.recheck && await checks.recheck(sql, structuredClone(decision)) !== true) {
       return reject(refusal(decision, 'policy_sql_recheck_denied'));
     }
     if (!record) return Object.freeze(decision);

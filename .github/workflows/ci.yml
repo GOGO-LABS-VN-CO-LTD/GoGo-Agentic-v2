@@ -50,11 +50,12 @@ jobs:
 
   scope:
     needs: admitted-tree
-    # Only scope can turn off the legacy lane. A failed proof job still needs a full run.
+    # Draft develop PRs opt into legacy CI with ci:integration. A failed push proof still needs a full run.
     if: >-
       ${{ !cancelled() &&
       (github.event_name != 'pull_request' ||
-      ((github.base_ref != 'develop' || github.event.pull_request.draft == true) &&
+      ((github.base_ref != 'develop' || (github.event.pull_request.draft == true &&
+      contains(fromJSON(toJSON(github.event.pull_request.labels.*.name)), 'ci:integration'))) &&
       (github.base_ref == 'develop' || (github.event.action != 'ready_for_review' && github.event.action != 'converted_to_draft')))) &&
       (needs.admitted-tree.result != 'success' || needs.admitted-tree.outputs.skip != 'true') }}
     runs-on: blacksmith-4vcpu-ubuntu-2604
@@ -361,7 +362,7 @@ jobs:
       ((github.base_ref == 'develop' && github.event.pull_request.draft == false) ||
       (github.base_ref != 'develop' && (github.event.action == 'ready_for_review' || github.event.action == 'converted_to_draft'))) &&
       'legacy-integration-inactive' || 'integration' }}
-    # Keep the established check context, including PRs scoped out of all shards.
+    # Skip inactive lanes. Still verify failed scopes and successful scopes with no shards.
     if: ${{ always() && needs.scope.result != 'skipped' }}
     needs: [scope, receipts, integration-suite-linux]
     # The Actions API token stays on an ephemeral runner with the protected roster.

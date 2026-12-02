@@ -4,10 +4,12 @@ import { provenanceManifest } from '../../src/context/collection.ts';
 import type { ScopedEvidence } from '../../src/context/collection.ts';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
 import type { Finding } from '../../src/contracts/domain.ts';
+import type { TenantContext } from '../../src/contracts/identity.ts';
+import type { PlanPath } from '../../src/contracts/scope.ts';
 import { PlanCritic } from '../../src/planning/critique.ts';
-import { critiqueState, PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
+import { critiqueEvidenceReader, critiqueState, disciplines, PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
 import { FindingClosureReader } from '../../src/planning/finding-closure.ts';
-import { Commands, lockGoal } from '../../src/persistence/commands.ts';
+import { Commands, goalKey, lockGoal } from '../../src/persistence/commands.ts';
 import { goalResource } from '../../src/persistence/ingress-policy.ts';
 import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey } from '../../src/persistence/postgres.ts';
@@ -34,6 +36,7 @@ const fixedReason = fixedScenario.reason;
 const replaySeverity = 'P1';
 
 export async function findingClosureCases(t: TestContext, admin: ConnectionPool, app: ConnectionPool, journal: DenialAuthority) {
+  await t.test('G3 #10/1.02 verifies P0/P1 before publish_plan', suite => publishClosureCases(suite, admin, app, journal));
   const scope = { ...gogo, productId: 'finding-closure' };
   const { ownerContext, workerContext } = await seedReasoningScope(admin, scope, journal);
   const target = { scope, goalId: 'finding-closure' };
@@ -253,4 +256,156 @@ export async function findingClosureCases(t: TestContext, admin: ConnectionPool,
     assert.equal(result?.state, 'debt_confirmed');
     assert.deepEqual(result.issueReadback, issue);
   });
+}
+
+async function publishClosureCases(t: TestContext, admin: ConnectionPool, app: ConnectionPool, journal: DenialAuthority) {
+  const scenarios = [
+    'stale SHA', 'missing receipt', 'same fixer actor', 'same fixer principal',
+    'wrong finding', 'wrong DoD', 'independent PASS',
+  ] as const;
+  for (const severity of ['P1', 'P0'] as const) {
+    for (const [index, scenario] of scenarios.entries()) {
+      await t.test(`${severity} ${scenario}`, async child => {
+        const scope = { ...gogo, productId: `publish-${severity.toLowerCase()}-${index}` };
+        const target = { scope, goalId: 'csv-export' };
+        const path = { ...target, planId: 'export-plan' };
+        const { ownerContext, workerContext } = await seedReasoningScope(admin, scope, journal);
+        const owner = ownerContext.principal.subject;
+        const verifier = workerContext.principal.subject;
+        const principals = new PrincipalBroker(app, journal, fixtureDeployment, () => assert.fail('verified fixture context'));
+        const broker = principals.transactions;
+        const ledger = new PostgresCritiqueLedger(broker, fixtureBroker(admin, journal, true));
+        const grants = [
+          grant(owner, { version: 1, capabilityId: 'create', action: 'create', purpose: 'planning',
+            resource: goalResource(target), exportAllowed: false }, 'create', scope),
+          grant(verifier, { version: 1, capabilityId: 'publish', action: 'publish', purpose: 'planning',
+            resource: { kind: 'plan', scope, resourceId: path.planId }, exportAllowed: false }, 'publish', scope),
+        ];
+        await provision(admin, async sql => {
+          await sql.query("UPDATE v2.memberships SET purposes=purposes || ARRAY['planning']::v2.id[] WHERE scope_id=$1", [scopeKey(scope)]);
+          for (const entry of grants) {
+            await storeGrant(sql, { ...entry, kind: 'direct', expiresAt: '2999-01-01T00:00:00Z' }, ownerContext);
+          }
+        });
+        const fixedBy = {
+          actorId: scenario === 'same fixer actor' ? verifier.actorId : owner.actorId,
+          principalId: scenario === 'same fixer principal' ? verifier.principalId : owner.principalId,
+        };
+        const { artifacts, encryption, collector, addSources, refs: [input, currentFix] } = await preparePlanSources(
+          admin, app, journal, ownerContext, [
+            { path: target, evidenceId: 'export-spec', bytes: Buffer.from(JSON.stringify({ requirement: 'Export all rows and preserve column headers.' })) },
+            { path: target, evidenceId: 'current-fix', bytes: Buffer.from(JSON.stringify({ fixSha, fixedBy })) },
+          ], workerContext,
+        );
+        assert.ok(input && currentFix);
+        const sample = planAuthority();
+        const { effectiveConfigDigest, grantSnapshotDigest, budgetPolicyDigest } = sample.plan;
+        const requirements = { acceptance: [], contracts: [] };
+        let receipt = input;
+        const readSource = (context: TenantContext, lookup: typeof binding, source: ScopedEvidence, signal: AbortSignal) => {
+          assert.deepEqual(lookup, binding);
+          return collector.use(context, lookup.path, [source], 'citation', signal, ([item]) =>
+            ({ body: JSON.parse(Buffer.from(item!.bytes).toString('utf8')) as object, ref: item!.ref }));
+        };
+        const review = {
+          requirements, ownerQuestions: [], readEvidence: critiqueEvidenceReader(collector),
+          findingClosure: {
+            readFix: async (context: TenantContext, lookup: typeof binding, signal: AbortSignal) => {
+              return (await readSource(context, lookup, currentFix, signal)).body;
+            },
+            readVerification: async (context: TenantContext, { source, ...lookup }: typeof binding & { source: ScopedEvidence }, signal: AbortSignal) => {
+              const { body, ref } = await readSource(context, lookup, source, signal);
+              return { ...body, ref };
+            },
+          },
+        };
+        const commands = new Commands(broker, {
+          gate: new PolicyGate(principals),
+          grant: (_context, { operation }) => Promise.resolve(operation === 'goal.create' ? grantRef('create')
+            : operation === 'plan.publish' ? grantRef('publish') : undefined),
+        }, { pool: admin, encryption, resolve: () => Promise.resolve(artifacts) }, {
+          resolvePlanDigests: () => Promise.resolve({ effectiveConfigDigest, grantSnapshotDigest, budgetPolicyDigest, review }),
+          resolveDecision: () => assert.fail('unexpected decision'),
+          resolveReplan: () => assert.fail('unexpected replan'),
+        });
+        const created = await commands.execute(ownerContext, {
+          ...fields(target, 'create', 0), kind: 'create_goal', goal: {
+            ...goalFor(target), owner, objective: 'Verify the CSV export fix', environmentId: fixtureDeployment.environmentId,
+          },
+        });
+        const provenance = await collector.use(workerContext, path, [input], 'citation', child.signal, provenanceManifest);
+        const draft = {
+          ...sample.plan, path, revision: created.sequence + 1, requestedBy: verifier, evidence: [input.ref],
+          pinnedModels: [model, challenger],
+          tasks: sample.plan.tasks.map(task => ({
+            ...task, path: { ...path, taskId: task.path.taskId }, allowedActions: [], evidence: [input.ref],
+          })),
+        };
+        const plan = { ...draft, planning: { ...planningMetadata(draft, fixtureDeployment.environmentId), provenance } };
+        const digest = planDigest(plan);
+        const live = { ...sample, plan, owner, revision: plan.revision };
+        const critic = new PlanCritic(ledger, collector, {
+          run: (_context, request) => Promise.resolve(confirmedCritique(request, {
+            reviews: clearCritique(request).reviews.map(entry => entry.discipline === 'qa'
+              ? { ...entry, verdict: 'objected', objections: [{ severity, reason: 'insufficient_test_evidence',
+                evidence: [input.ref], affectedTaskIds: [draft.tasks[0]!.path.taskId] }] }
+              : entry),
+          })),
+          queueAndNotify: () => assert.fail('confirmed critique should not queue'),
+        }, (context, boundDigest, finding) => Promise.resolve({
+          planDigest: boundDigest, findingId: finding.findingId, actor: context.principal.subject,
+          kind: 'verified', result: 'pass', evidence: receipt,
+        }));
+        const reviewed = await critic.review(workerContext, { plan, digest, canonicalBytes: planBytes(plan) }, {
+          live, policy: { effectiveConfigDigest, skillDigest: plan.skillDigests[0]!,
+            ownerEnabledCompact: false, infrastructure: false, securitySensitive: false },
+          requirements, evidence: [input], readAuthor: () => Promise.resolve(fixtureAuthor(plan)),
+        }, child.signal);
+        assert.equal(reviewed.kind, 'reviewed');
+        assert.deepEqual(reviewed.verdicts.map(entry => entry.slot).sort(), [...disciplines].sort());
+        assert.deepEqual(reviewed.families, [challenger.family]);
+        const [finding] = reviewed.open;
+        assert.equal(reviewed.open.length, 1);
+        assert.equal(finding?.severity, severity);
+        const binding: { path: PlanPath; planDigest: string; findingId: string } = { path, planDigest: digest, findingId: finding.findingId };
+        if (scenario !== 'missing receipt') {
+          const [source] = await addSources([{ path: target, evidenceId: 'verification', bytes: Buffer.from(JSON.stringify({
+            findingId: scenario === 'wrong finding' ? 'other-finding' : finding.findingId,
+            dodDigest: canonicalDigest(scenario === 'wrong DoD' ? { ...finding.dod, assertion: 'Export only selected rows' } : finding.dod),
+            testedSha: scenario === 'stale SHA' ? testedSha : fixSha, verifiedBy: verifier, result: 'pass',
+          })) }]);
+          assert.ok(source);
+          receipt = source;
+        }
+        assert.deepEqual(await critic.close(workerContext, live, finding.findingId, child.signal), { kind: 'verified' });
+        const state = critiqueState(plan, await ledger.read(workerContext, plan));
+        assert.deepEqual(state.open, []);
+        assert.equal(state.ready, true);
+        const disposition = state.current.find(entry => entry.kind === 'verified');
+        assert.equal(disposition?.findingId, finding.findingId);
+        assert.deepEqual(disposition.evidence, receipt.ref);
+
+        const inspect = () => broker.run(ownerContext, { purpose: 'command', action: 'read' }, async sql => ({
+          sequence: (await lockGoal(sql, target, 'metadata')).sequence,
+          plans: (await sql.query('SELECT digest FROM v2.plan_versions WHERE (scope_id,goal_id)=($1,$2)', [...goalKey(target)])).rows,
+        }));
+        const before = await inspect();
+        assert.deepEqual(before, { sequence: created.sequence, plans: [] });
+        const publish = async () => {
+          const event = await commands.execute(workerContext, {
+            ...fields(target, 'publish', created.sequence), kind: 'publish_plan', plan,
+          });
+          assert.deepEqual(await inspect(), { sequence: event.sequence, plans: [{ digest }] });
+          assert.equal(event.sequence, before.sequence + 1);
+          child.diagnostic(`publish_plan returned sequence=${event.sequence}; stored digest=${digest}`);
+        };
+        if (scenario === 'independent PASS') {
+          await publish();
+        } else {
+          await assert.rejects(publish, { message: 'independent_plan_critique_required' });
+          assert.deepEqual(await inspect(), before);
+        }
+      });
+    }
+  }
 }

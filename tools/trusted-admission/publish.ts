@@ -1,7 +1,6 @@
 /**
  * Publisher entry point. It has no static imports on purpose: the App key is taken out of
- * process.env before any module that snapshots or inherits the environment (Git and unzip
- * child processes) is loaded, so no child process ever receives it.
+ * process.env before loading modules that snapshot the environment for Git child processes.
  */
 export function takeAppKey(env: NodeJS.ProcessEnv = process.env): string {
   const key = env.ADMISSION_APP_PRIVATE_KEY ?? '';

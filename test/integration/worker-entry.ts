@@ -48,14 +48,16 @@ import { handoffRecipients, recipientA, verifyHandoffRestart } from './handoff-b
 import { fields, namespace } from './temporal-fixture.ts';
 import type { TemporalTopology } from './temporal-topology.ts';
 
-const entryScope = (handoff = false) => ({
-  ...gogo, productId: handoff ? 'handoff-bind-worker-entry' : 'reasoning-worker-entry',
+type HandoffMode = true | 'state' | 'missing-grant';
+const entryScope = (handoff?: HandoffMode | false) => ({
+  ...gogo, productId: handoff === true ? 'handoff-bind-worker-entry'
+    : handoff ? 'handoff-' + handoff + '-worker-entry' : 'reasoning-worker-entry',
 });
 const { environmentId } = fixtureDeployment;
-const entryGoals = (handoff = false) => ({
-  positive: handoff ? 'handoff-entry-restart' : 'entry-restart',
-  negative: handoff ? 'handoff-entry-missing-snapshot' : 'entry-missing-snapshot',
-});
+const entryGoals = (handoff?: HandoffMode | false) => {
+  const prefix = typeof handoff === 'string' ? 'handoff-' + handoff + '-entry' : handoff ? 'handoff-entry' : 'entry';
+  return { positive: prefix + '-restart', negative: prefix + '-missing-snapshot' };
+};
 const window = 'worker-entry-window';
 const keyId = 'worker-entry-key';
 const participantId = 'builder:investigator';
@@ -82,7 +84,7 @@ type Cases = Record<string, {
   deliveries: Record<string, string>;
 }>;
 
-type FixtureConfig = { directory: string; key: string; grants: Record<string, GrantRef>; cases: Cases; handoff?: true };
+type FixtureConfig = { directory: string; key: string; grants: Record<string, GrantRef>; cases: Cases; handoff?: HandoffMode };
 
 const traceRow = z.strictObject({
   scopeId: z.string(), goalId: z.string(), workflowId: z.string(), runId: z.string(),
@@ -308,7 +310,11 @@ async function waitFor<T>(t: TestContext, label: string, read: () => Promise<T |
   }
 }
 
-export async function workerEntryCase(t: TestContext, topology: TemporalTopology, pool: ConnectionPool, handoff = false) {
+type HandoffInputs = Omit<Parameters<typeof verifyHandoffRestart>[1], 'setBinding'>;
+type HandoffCheck = (t: TestContext, inputs: HandoffInputs, grantRecipient: boolean) => Promise<void>;
+
+export async function workerEntryCase(t: TestContext, topology: TemporalTopology, pool: ConnectionPool,
+  handoff: HandoffMode | false = false, checkHandoff?: HandoffCheck) {
   const scope = entryScope(handoff);
   const { positive, negative } = entryGoals(handoff);
   const directory = await mkdtemp(join(tmpdir(), 'v2-worker-entry-'));
@@ -319,7 +325,7 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
     await Promise.all(cleanup.map(worker => worker.stop()));
     await rm(directory, { force: true, recursive: true });
   });
-  const config: FixtureConfig = { directory, key: randomBytes(32).toString('hex'), grants: {}, cases: {}, ...(handoff && { handoff: true }) };
+  const config: FixtureConfig = { directory, key: randomBytes(32).toString('hex'), grants: {}, cases: {}, ...(handoff && { handoff }) };
   const key = Buffer.from(config.key, 'hex');
   const denials = journal(directory, key);
   await denials.initialize();
@@ -362,7 +368,7 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
     Promise.resolve(binding && canonicalDigest(binding.handoff.path.scope) === canonicalDigest(path.scope)
       && binding.handoff.path.goalId === path.goalId && canonicalDigest(binding.checkpoint) === canonicalDigest(checkpoint) ? binding : undefined) };
   const { goalArtifacts, recovery } = artifactAdapters(config, topology.admin);
-  const commands = new Commands(broker, policy, goalArtifacts, authority);
+  const commands = new Commands(broker, policy, goalArtifacts, handoff === true ? authority : commandAuthority);
   const ingress = new GoalIngress(broker, commands, client, environmentId, policy);
   const encryption = new ArtifactEncryption(() => Promise.resolve(key));
   const artifactAccess = { purposes, policy, recovery, consent: () => Promise.resolve(true),
@@ -414,7 +420,7 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
   // These are the fixture's pre-provisioned request IDs. They are independent of the audit table.
   config.cases[positive]!.deliveries = { 'entry-a': positive + '-0-attempt', 'entry-b': positive + '-continue-attempt' };
   const recipients = handoff ? await handoffRecipients(topology.admin, ownerContext, direct.path, direct.plan,
-    id => principals.resolve(id, scope)) : undefined;
+    id => principals.resolve(id, scope), handoff !== 'missing-grant') : undefined;
   await writeFile(files.config, JSON.stringify(config), { mode: 0o600 });
 
   if (!handoff) {
@@ -497,18 +503,19 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
     const [call] = trace();
     assert.equal(call?.workflowId, handle.workflowId);
     assert.equal(call.runId, (await handle.describe()).runId);
-    await verifyHandoffRestart(t, {
+    const inputs: HandoffInputs = {
       admin: topology.admin, path: direct.path, ingress, owner: ownerContext, recipients, handle,
       checkpoint: before.ref, citation: direct.input.ref, answer: answerEvidence.ref,
       settlement: { invocationId: first.invocation.invocationId, recordId: String(settlement?.record_id) },
-      setBinding: current => { binding = current; },
       restart: async () => {
         assert.deepEqual(await a.stop(), { code: null, signal: 'SIGKILL' });
         await start('entry-b');
         t.diagnostic('entry-a SIGKILL; entry-b reasoning poller active');
       },
       eventually: (description, read) => waitFor(t, description, read),
-    });
+    };
+    if (checkHandoff) await checkHandoff(t, inputs, handoff !== 'missing-grant');
+    else await verifyHandoffRestart(t, { ...inputs, setBinding: current => { binding = current; } });
     assert.equal(trace().length, 1);
     await handle.terminate();
     return;

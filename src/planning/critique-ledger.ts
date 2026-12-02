@@ -15,6 +15,8 @@ import type { TenantContext } from '../contracts/identity.ts';
 import { deny, digest, EvidenceRefSchema, id, SubjectSchema, samePlan, sameSubject, timestamp, revision } from '../contracts/scope.ts';
 import { scopeKey, withTimeout } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
+import { FindingClosureReader } from './finding-closure.ts';
+import type { FindingClosureSources } from './finding-closure.ts';
 
 export const disciplines = ['ba', 'architecture', 'qa', 'security'] as const;
 export const Discipline = z.enum(disciplines);
@@ -251,6 +253,7 @@ export type PlanReviewAuthority = {
   requirements: z.infer<typeof ContextRequirements>;
   ownerQuestions: z.infer<typeof QuestionSchema>[];
   readEvidence: CritiqueEvidenceReader;
+  findingClosure?: Pick<FindingClosureSources, 'readFix' | 'readVerification'>;
 };
 
 export async function requirePlanCritique(sql: Sql, context: TenantContext, plan: PlanVersion,
@@ -308,6 +311,16 @@ export async function requirePlanCritique(sql: Sql, context: TenantContext, plan
     for (const entry of state.current) {
       if ('proofDigest' in entry && (await authority.readEvidence(context, plan.path, [entry.source], signal, 'citation')).manifestDigest !== entry.proofDigest) {
         return deny('stale_critique_evidence');
+      }
+    }
+    if (publishing && !plan.planning.replan) {
+      for (const { entry } of records) {
+        if (entry.kind !== 'verdict') continue;
+        for (const finding of entry.critique.findings) {
+          if (finding.severity !== 'P0' && finding.severity !== 'P1') continue;
+          const closure = await FindingClosureReader.readFromRecords(context, plan, finding, records, signal, authority.findingClosure);
+          if (closure.state !== 'resolved') return deny('independent_plan_critique_required');
+        }
       }
     }
   }, 4_500, 'planning_evidence_timeout');

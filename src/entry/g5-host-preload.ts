@@ -10,7 +10,8 @@ import { g5GuestProbe, WorkspaceManifestEntrySchema } from '../execution/adapter
 import { FileDenialJournal } from '../persistence/journal.ts';
 import { PrincipalBroker } from '../persistence/policy.ts';
 import type { ExecutionHostDeployment } from './execution-config.ts';
-import { postgresPool, withConnection } from '../persistence/postgres.ts';
+import { postgresPool } from '../persistence/postgres.ts';
+import { requireG5AppLogin } from './g5-app-login.ts';
 import { configureExecutionDeployment, g5HostHome, privatePath, readPrivateFile } from './execution-config.ts';
 
 const manifestSchema = z.strictObject({
@@ -74,13 +75,7 @@ async function load(): Promise<void> {
   };
   const pool = postgresPool(pg.url, 1, { allowExitOnIdle: true, connectionTimeoutMillis: 4_000 });
   try {
-    await withConnection(pool, async sql => {
-      const { rows } = await sql.query(`SELECT NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)
-        AND pg_has_role(current_user, 'v2_app', 'MEMBER')
-        AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname NOT IN ('v2_app', current_user)
-          AND pg_has_role(current_user, oid, 'MEMBER')) AS app_only FROM pg_roles WHERE rolname = current_user`);
-      if (rows[0]?.app_only !== true) throw new Error('g5_app_role_required');
-    });
+    await requireG5AppLogin(pool);
     const broker = new PrincipalBroker(pool, journal, policy, verify);
     const resolved = await broker.resolve(credentials, manifest.request.path.scope);
     if (resolved.principal.role !== 'service' || !sameSubject(resolved.principal.subject, manifest.subject)) {

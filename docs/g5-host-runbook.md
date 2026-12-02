@@ -305,3 +305,87 @@ không cấp quyền release. Remote outcome chưa rõ thì đối chiếu ledge
 và PR trước cleanup. Replay sau published dùng cho #20 AC1.02. #20 AC1.04 cần
 ca mất phản hồi riêng. Nghiệm thu #18 AC1.01–.03 và #19 AC1.01–.02 cần Owner
 chạy trên host và lưu evidence stop, contention và quarantine.
+
+## 6. Commission G5 runtime trên Mac mini
+
+Owner duyệt host, profile, release, identity, quyền custody và cửa sổ thực thi. Dùng PostgreSQL 17 dành riêng cho deployment, có extension `vector` và ba database. Database runtime bắt đầu trắng. Hai database `temporal_persistence` và `temporal_visibility` có login cùng tên với database tương ứng. Cấp quyền sở hữu từng database cho login tương ứng và thu hồi `CONNECT`, `TEMPORARY` của `PUBLIC` trên hai database Temporal.
+
+### Cấu hình operator
+
+Chạy `commission` và `doctor` từ checkout đã duyệt bằng tài khoản hệ thống `gogo-runtime`. Tài khoản này sở hữu config, secret và public-key file, mode `0600` hoặc `0400`. Dùng đường dẫn tuyệt đối. Đặt thư mục denial journal, witness và HMAC key ngoài `~/work` của `gogo-runtime`, bao gồm cả đích khi phân giải symlink. Giữ custody ngoài PGDATA, Temporal data và backup set dùng để restore database. Chuẩn bị thư mục custody trống mode `0700`, file key nhị phân ít nhất 32 byte và một đường dẫn witness chưa tồn tại trong thư mục riêng được bảo vệ. Giữ bản sao custody độc lập. Journal và witness do `commission` tạo.
+
+Cấu hình JSON có các trường sau.
+
+| Trường | Giá trị |
+| --- | --- |
+| `environmentId`, `rolePolicy`, `policyDigest`, `scope` | ID deployment, RolePolicy đã duyệt, digest từ `rolePolicyDigest(rolePolicy)` và Product scope đầy đủ. |
+| `identities.owner`, `identities.worker` | Mỗi binding có `subject` gồm `actorId` và `principalId`, `externalId`, `epoch`, `proofFile`, `publicKeyFile`. Dùng hai subject, identity và signing key riêng. |
+| `database` | Từng giá trị trỏ tới file DSN PostgreSQL một dòng có username và password. Cả bộ trỏ vào cùng host loopback (`127.0.0.1`, `[::1]` hoặc `localhost`), port và database runtime. Bỏ query params và fragment khỏi DSN. Dùng percent-encoding cho ký tự đặc biệt trong password. Commission gửi SCRAM-SHA-256 verifier khi tạo role. |
+| `custody` | `directory`, `witness` và `keyFile`. |
+| `inventory` | `artifact` là inventory bytes canonical và `signature` là Ed25519 detached signature nhị phân. Inventory rỗng cũng phải ký. |
+| `temporal` | `serverDbHost`, `serverDbPort` cho server trên private network. `probeDbHost` nhận `127.0.0.1`, `::1` hoặc `localhost`. Dùng `probeDbPort` và `frontendAddress` loopback (ví dụ `127.0.0.1:7233`). `configFile` trỏ tới `production.yaml`. Mỗi phần `persistence` và `visibility` có `version` lấy từ schema script, `passwordFile` dành cho commission và `probePasswordFile` dành cho doctor. |
+
+| Key DSN | Login |
+| --- | --- |
+| `bootstrap` | Cluster bootstrap admin, dùng trong cửa sổ commission. |
+| `migrator` | `g5_migrate` |
+| `provision` | `g5_provision` |
+| `control` | `g5_control` |
+| `app` | `g5_exec_app` |
+| `recovery` | `g5_recovery` |
+| `verifier` | `g5_inventory_verifier` |
+| `doctor` | `g5_doctor`, chỉ đọc recovery gate và Owner key pin |
+
+Mỗi proof file chứa `{ claims, signature }`. Claims gồm `channel` (`cli` cho Owner, `worker` cho service worker), `externalId`, `sessionId`, `subject`, `scope`, `environmentId`, `policyDigest`, `expiresAt` theo ISO UTC. Tại thời điểm kiểm tra, proof phải còn hiệu lực và còn tối đa 30 phút. Signer được Owner duyệt ký ASCII của `canonicalDigest(claims)` bằng Ed25519. Mã hóa signature bằng base64url và lưu public key tương ứng dưới dạng PEM SPKI. Operator xác minh nguồn public key trước commission lần đầu.
+
+Commission lưu SHA-256 của DER SPKI Owner vào `v2.g5_owner_key_pin` cùng lúc provision deployment và identity. Retry và doctor đối chiếu digest đã lưu. Khi nâng cấp database pilot đã commission, chạy commission một lần với public key Owner đã xác minh để thiết lập pin. Khi restore, giữ pin trong bản sao database và đối chiếu với key đã xác minh trước khi mở lại pilot.
+
+API cho #263 là `verifyG5OwnerApproval(sql, environmentId, key, expected, proof)` trong `src/persistence/g5-owner-key.ts`. Dùng connection có quyền đọc pin và lấy `expected` từ goal, review và plan hiện hành. Owner ký off-host ASCII của `canonicalDigest(claims)`, với claims `{ goalId, reviewId, planDigest, expiresAt }`. Gửi proof `{ claims, signature }` với signature base64url và expiry còn tối đa 5 phút. Helper kiểm pin, hiệu lực, signature và sự khớp của ba ID/digest trước khi caller cho phép approve.
+
+Cài production inventory pin tại `/etc/gogo/brain/inventory-pin.json`, file root:root `0444` trong thư mục root:root `0755` trên read-only mount. Pin chứa `environment_id`, `inventory_digest`, `public_key_spki` và `key_id`. Áp dụng quy trình custody và ký inventory hiện hành. [Persistence runbook](persistence.md#restore-custody-and-erasure)
+
+### Khởi tạo hai schema Temporal
+
+Dùng đúng cặp image `1.32.2` với digest từ release. [Temporal pins](../src/temporal/topology.ts)
+
+Build image chạy schema từ thư mục repo. Dockerfile dùng hai image đã preload và pin digest trong [guest lockfile](../tools/trusted-admission/guest-image/inputs.lock.json). PG17 cung cấp `psql`, còn Temporal admin-tools cung cấp `temporal-sql-tool` và cây schema PostgreSQL.
+
+```sh
+docker build --network=none \
+  -f deploy/g5/temporal/schema-tools.Dockerfile -t g5-temporal-schema deploy/g5/temporal
+```
+
+Đặt `TEMPORAL_SECRETS_DIR` bằng đường dẫn tuyệt đối tới thư mục chứa `temporal_persistence.password` và `temporal_visibility.password`. Kiểm UID của schema tool đọc được hai file. Đặt `PG_NETWORK` bằng tên private network có PostgreSQL tại `pg:5432`.
+
+```sh
+docker run --rm --network "$PG_NETWORK" -e G5_TEMPORAL_DB_HOST=pg \
+  -v "$PWD/deploy/g5/temporal-schema.sh:/tmp/temporal-schema.sh:ro" \
+  -v "$TEMPORAL_SECRETS_DIR:/run/secrets/temporal:ro" \
+  g5-temporal-schema sh /tmp/temporal-schema.sh /run/secrets/temporal
+```
+
+Script in version hiện có của từng database, chạy setup ở version `0.0` cho database trống và update từ cây `versioned` tương ứng. Nếu persistence đã xong mà visibility còn trắng, chạy lại cùng script và hai secret file. Script đọc version từng DB trước khi quyết định bước tiếp theo. Nếu metadata dở dang hoặc version lệch pin, dừng và giữ output cùng PGDATA để đối chiếu.
+
+Sau khi tạo schema, bootstrap operator tạo hai login `temporal_persistence_probe` và `temporal_visibility_probe` với password riêng. Dùng `\password` trong `psql` với `password_encryption = 'scram-sha-256'` để đặt password. Với mỗi login, cấp `CONNECT` vào database tương ứng, rồi trong database đó cấp `USAGE` trên schema `public` và `SELECT` trên `public.schema_version`. Giữ hai login độc lập với các role sở hữu datastore và lưu password vào hai file probe.
+
+### Commission và doctor
+
+```sh
+node --import tsx tools/g5-pilot.ts commission "$COMMISSION_CONFIG"
+```
+
+`commission` kiểm role graph và migration history, chạy default migration registry rồi bind deployment và hai identity bằng login provision. Recovery chỉ confirm khi đã nhận committed receipt và đọc lại gate còn đóng ở bước stage. Retry cùng input đọc lại cùng binding, custody và head. Khi log và witness thiếu một phần hoặc pin lệch, giữ cả evidence hiện có và kiểm tra với custodian.
+
+File `production.yaml` chứa credential của hai datastore. Mount file read-only ở `/etc/temporal/config/production.yaml`. Tạo file `production-dynamic.yaml` với nội dung `{}` trong cùng thư mục config. Chạy `temporal-server --root /etc/temporal --env production start` bằng image server đã pin. Frontend nghe trên interface container. Publish duy nhất `127.0.0.1:7233:7233` trên host và để các port membership, history, matching và worker trong private network.
+
+Tạo config doctor riêng với DSN `app` để kiểm tra receipt qua tenant RLS, DSN `doctor` để đọc gate và pin, hai `probePasswordFile` để đọc schema version và proof còn hạn.
+
+```sh
+node --import tsx tools/g5-pilot.ts doctor "$DOCTOR_CONFIG"
+```
+
+Output thành công chứa deployment, hai subject, signed head, số receipt thấy qua tenant RLS và hai schema version cùng frontend health. Khi exit khác `0`, giữ tên check hỏng và xác minh đúng config, quyền, signed witness hoặc endpoint trước khi retry.
+
+Khi dừng, quiesce worker rồi stop Temporal frontend và PostgreSQL. Giữ PGDATA của cả ba database, rendered config, denial log, witness và HMAC key. Khi resume, dùng cùng release pin, chạy lại schema script và `doctor`. Nghiệm thu host thật thuộc Owner.
+
+Suite PostgreSQL + pgvector giữ timeout tổng 15 phút. Khi Fable kiểm tra lần tăng từ 7 lên 15 phút, lượt đỏ vẫn tiếp tục qua các bước restore và job của head `9279cc6` hoàn tất sau 5 phút 4 giây.

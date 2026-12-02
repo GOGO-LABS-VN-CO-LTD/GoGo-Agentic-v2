@@ -42,6 +42,20 @@ void test('GOGO-82 T3 the repository guest image lock holds while the develop pi
   assert.deepEqual(guestImageFindings(realPin, realLock, readRepoPins(root)), []);
 });
 
+void test('G5 schema tools build offline from digest-pinned guest images', () => {
+  const dockerfile = readFileSync(join(root, 'deploy/g5/temporal/schema-tools.Dockerfile'), 'utf8');
+  const instructions = dockerfile.split('\n').filter(line => !/^\s*#/.test(line)).join('\n')
+    .replace(/\\\r?\n/g, '');
+  assert.doesNotMatch(instructions, /\b(?:apk|apt|curl|wget)\b/i);
+  const stages = instructions.split('\n').filter(line => /^\s*FROM\b/i.test(line));
+  assert.equal(stages.length, 2);
+  for (const stage of stages) {
+    const ref = stage.trim().split(/\s+/)[1] ?? '';
+    assert.match(ref, /@sha256:[a-f0-9]{64}$/);
+    assert.ok(realLock.images.some(image => image.ref === ref), `Image missing from guest preload: ${ref}`);
+  }
+});
+
 void test('GOGO-82 T3 reads the four image pins and Node/npm engines from the repository constants', () => {
   const repo = readRepoPins(root);
   assert.equal(repo.images.length, 4);

@@ -317,7 +317,8 @@ const recovery043Migrations = [...recovery042Migrations, '0043_v1_import_write_g
 const recovery044Migrations = [...recovery043Migrations, '0044_g5_execution_recovery.sql'] as const;
 const recovery045Migrations = [...recovery044Migrations, '0045_scheduler_claims.sql'] as const;
 const recovery046Migrations = [...recovery045Migrations, '0046_company_finance_totals.sql'] as const;
-export const migrations = recovery046Migrations;
+const recovery047Migrations = [...recovery046Migrations, '0047_handoff_reassignment.sql'] as const;
+export const migrations = recovery047Migrations;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -408,6 +409,11 @@ const recovery046Manifest: ReadonlyMap<string, string> = new Map([
   ['0046_company_finance_totals.sql', '591c6215cb5ad580fed9d66f84bf81503d03cb42ca456d1a1024e7713c3417c8'],
 ]);
 
+const recovery047Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery046Manifest,
+  ['0047_handoff_reassignment.sql', '275e61b80b357b4d9d58bd5146b7847b46962607be59ebe5694170368871dcfb'],
+]);
+
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -420,6 +426,7 @@ const registryRecoveryCuts = {
   'recovery/044': { names: recovery044Migrations, manifest: recovery044Manifest, failure: 'recovery_044' },
   'recovery/045': { names: recovery045Migrations, manifest: recovery045Manifest, failure: 'recovery_045' },
   'recovery/046': { names: recovery046Migrations, manifest: recovery046Manifest, failure: 'recovery_046' },
+  'recovery/047': { names: recovery047Migrations, manifest: recovery047Manifest, failure: 'recovery_047' },
 } as const;
 
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys,

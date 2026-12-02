@@ -433,6 +433,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await planSourceCases(t, admin, app, journal);
   await copiedStateRehearsalCases(t, admin, app, journal);
   await t.test('#14 binds handoff reassignment through Commands.execute', st => handoffBindPostgresCase(st, admin, app, journal));
+  await t.test('#250 rejects task grants shared by two plans in the same Goal', st =>
+    handoffBindPostgresCase(st, admin, app, journal, true));
   await successorCriticCases(t, admin, app, journal);
   await findingClosureCases(t, admin, app, journal);
 

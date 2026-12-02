@@ -1339,9 +1339,9 @@ export class Commands {
           const now = Date.parse(await databaseTime(sql));
           if (control.kind === 'reassign_handoff') {
             const authority = this.authority;
-            if (wait.kind !== 'handoff' || !wait.recipientDigest || now >= wait.deadlineMs || !authority?.resolveHandoffReassignment
+            if (wait.kind !== 'handoff' || !wait.recipientDigest || now >= wait.deadlineMs || !authority
                 || !await bindHandoffReassignment(sql, context, command.path, head, control,
-                  authority.resolveHandoffReassignment.bind(authority), authority.resolvePlanDigests.bind(authority))) {
+                  authority.resolvePlanDigests.bind(authority), authority.resolveHandoffReassignment?.bind(authority))) {
               return deny('invalid_handoff_reassignment');
             }
           }

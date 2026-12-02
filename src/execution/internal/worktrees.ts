@@ -185,6 +185,24 @@ export function createLinkedWorktree(repository: string, entry: WorkspaceManifes
   return root;
 }
 
+export function ensureLinkedWorktree(repository: string, entry: WorkspaceManifestEntry, binding: WorkspaceBinding): string {
+  const registry = new TrustedWorkspaceRegistry([entry]);
+  const root = registry.authorizeFor(entry.scope, binding).worktreeRoot;
+  if (!existsSync(root)) {
+    try { return createLinkedWorktree(repository, entry, binding); }
+    catch (error) { if (!existsSync(root)) throw error; }
+  }
+  const existing = registry.bindingFor(entry.scope, binding).worktreeRoot;
+  worktreeGitLink(existing);
+  const registration = git(repository, 'worktree', 'list', '--porcelain', '-z').split('\0\0');
+  if (!registration.some(record => {
+    const fields = record.split('\0');
+    return fields[0] === 'worktree ' + realDirectory(existing) && fields[1] === 'HEAD ' + binding.baseOid
+      && fields.includes('detached');
+  })) throw new Error('worktree_registration_mismatch');
+  return existing;
+}
+
 export function worktreeGitLink(root: string): string {
   const link = join(root, '.git');
   const stat = lstatSync(link);

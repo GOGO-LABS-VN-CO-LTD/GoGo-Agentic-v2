@@ -103,7 +103,7 @@ Mốc pilot 2 dừng tại dispatchability. Bước 3 bắt đầu lượt pilot
 Khi Owner từ chối hoặc pilot kết thúc, dừng nhận việc mới và thu hồi cả hai
 builder grant. Dùng `repositoryId` nội bộ trong output `prepare` và cùng
 config/run đã cấp grant. Owner cần quyền `grant.revoke` theo policy. Nếu
-pilot đã chạy, áp dụng quy trình stop và kiểm chứng ở bước 4–5.
+pilot đã chạy, áp dụng quy trình stop và kiểm chứng ở bước 5–6.
 
 ```sh
 node --import tsx tools/g5-pilot.ts revoke "$G5_PILOT_CONFIG" "$GOAL_ID" "$REPOSITORY_ID"
@@ -116,26 +116,42 @@ Giữ nguyên tham số khi retry để dùng lại cùng định danh thu hồi
 
 ## 3. Operator xuất manifest và chuẩn bị host
 
-Trusted deployment xuất JSON manifest riêng từ trạng thái đã duyệt. Nó gồm
-`request` theo `ExecutionRequestSchema`, `workspace` theo
-`WorkspaceManifestEntrySchema`, `subject` của builder, `agentId`, `agentGrant`,
-`queueId`, `approvalGrantPolicyVersion`, `prompt` và `timeoutMs`. Gắn worktree,
-session, lease ID/epoch và credential ref với binding đã provision. Dùng
-[`workspaceEntry` và `createLinkedWorktree`](../src/execution/internal/worktrees.ts)
-trong host workspace provisioner để tạo và bind worktree thật. Dùng home
-operator làm `workspace.tenantRoot` chung cho artifacts riêng và worktree
-dưới `~/work`. Bind mount RW chỉ là linked worktree của run. Prompt chỉ yêu
-cầu ghi run ID đã duyệt vào `g5-proof.txt`.
+Thêm `dispatch.attempt` vào config với `queueId`, `leaseEpoch`,
+`workerProofPublicKey`, `inventoryRoot`, `ledgerPath`, `hostId`, `bootId`
+và `daemonId`. Dùng đường dẫn tuyệt đối cho public key, inventory và ledger.
+Dùng home operator làm `tenantRoot` và đặt `worktreeRoot` dưới `~/work`.
+Chọn lease epoch cao hơn các lease trước của worktree trong tenant.
 
-Trusted worker issuer xuất `worker.json` gồm `claims` và `signature`.
-Claims có `channel: "worker"`, `externalId`, `sessionId`, `subject`,
-`requestDigest: canonicalDigest(manifest.request)` và `expiresAt` UTC. Đặt
-`expiresAt` đủ xa để proof còn hiệu lực suốt lượt chạy và lượt replay.
-Issuer ký chuỗi ASCII của `canonicalDigest(claims)` bằng Ed25519 và encode
-signature base64url. Host pin public key PEM của issuer. PrincipalBroker
-resolve external ID trong DB và kiểm subject, role, session, scope và policy.
-**BLOCKED** nếu thiếu issuer đã xác thực worker/session hoặc deployment thiếu
-workspace provisioner và live execution binding.
+`export` kiểm claim đã lưu, approval và grant hiện hành. CLI dùng lại ID
+của run, attempt và lease khi retry. Trusted preload có thể cung cấp
+`attempt.provision(isolation)` để cấp binding qua provision role.
+CLI đọc lại binding qua app login trước khi trả đường dẫn. Manifest và
+request nằm trong `g5-attempts` ngoài `~/work`, với mode 0600. Workload chỉ
+được yêu cầu ghi run ID và một newline vào `g5-proof.txt`.
+
+`attest` xác thực worker và session qua broker trước khi gọi
+`attempt.sign(claims)` đã cấu hình trong trusted preload. Adapter gửi yêu cầu
+tới issuer chạy dưới identity riêng. Issuer xác thực worker và session trước
+khi ký chuỗi ASCII của `canonicalDigest(claims)` bằng Ed25519 và trả signature
+base64url. **BLOCKED** nếu thiếu issuer đã xác thực worker/session hoặc private
+key của issuer có thể được đọc bởi `gogo-exec`, kể cả qua preload trong tiến trình
+CLI. CLI kiểm signature với `workerProofPublicKey`, cùng file mà
+`G5_WORKER_PUBLIC_KEY` trỏ tới. Chọn `EXPIRES_AT` UTC còn hiệu lực suốt lượt
+chạy và replay, tối đa 10 phút tính từ lúc chạy `attest`. Giữ nguyên giá trị
+đó khi retry lệnh attest.
+
+```sh
+run_pilot() {
+  verb="$1"
+  shift
+  node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts "$verb" "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "$@"
+}
+EXPORT_JSON="$(run_pilot export)"
+ATTEST_JSON="$(run_pilot attest "$EXPIRES_AT")"
+export G5_MANIFEST_PATH="$(printf '%s' "$EXPORT_JSON" | jq -er '.manifestFile')"
+REQ="$(printf '%s' "$EXPORT_JSON" | jq -er '.requestFile')"
+export G5_WORKER_PROOF="$(printf '%s' "$ATTEST_JSON" | jq -er '.proofFile')"
+```
 
 Chuẩn bị `policy.json` gồm `environmentId` và `rolePolicy` khớp release đã
 provision. `pg.json` gồm `{"url":"postgresql://…"}` của app login chỉ thuộc
@@ -165,8 +181,8 @@ export G5_DOCKER_BINARY="$(command -v docker)" G5_COLIMA_BINARY="$(command -v co
 export G5_DOCKER_SOCKET="unix://$HOME/.colima/g5/docker.sock"
 export G5_GITHUB_APP_ID=5992876 G5_GITHUB_INSTALLATION_ID=187497840 G5_GITHUB_REPOSITORY_ID=1476144936
 export G5_GITHUB_PRIVATE_KEY_PATH="$C/sandbox-app.pem"
-export G5_MANIFEST_PATH="$C/approved.json" G5_POLICY_PATH="$C/policy.json" G5_PG_CONFIG_PATH="$C/pg.json"
-export G5_WORKER_PROOF="$C/worker.json" G5_WORKER_PUBLIC_KEY="$C/worker.pub"
+export G5_POLICY_PATH="$C/policy.json" G5_PG_CONFIG_PATH="$C/pg.json"
+export G5_WORKER_PUBLIC_KEY="$C/worker.pub"
 export G5_INVENTORY_ROOT="$S/inventory" G5_ARTIFACT_ROOT="$S/artifacts" G5_CREDENTIAL_STATE="$S/credentials"
 export G5_LEDGER_PATH="$S/publish.sqlite" G5_SLOT_PATH="$S/slots.sqlite"
 : "${G5_JOURNAL_ROOT:?denial custody journal directory}" "${G5_JOURNAL_WITNESS:?signed head path}" "${G5_JOURNAL_KEY:?journal key path}"
@@ -184,8 +200,7 @@ export G5_BOOT_ID="$("$G5_COLIMA_BINARY" ssh --profile g5 -- sudo -n cat /proc/s
 E="$(mktemp -d "$S/evidence/run.XXXXXX")"
 "$G5_COLIMA_BINARY" ssh --profile g5 -- mount >"$E/guest-mount-summary.txt"
 git rev-parse HEAD >"$E/candidate.sha"
-REQ="$E/request.json"
-jq -e '.request' "$G5_MANIFEST_PATH" >"$REQ"
+cp "$REQ" "$E/request.json"
 ```
 
 Owner kiểm `guest-mount-summary.txt` trước khi tiếp tục. Entry kiểm mount thực tế và
@@ -193,17 +208,18 @@ dùng thư mục tạm trong `~/work` để xác nhận source trước khi cài
 PEM và Docker socket chỉ ở host. Nếu guest probe thiếu sudo, sai boot/daemon
 hoặc thiếu tầm nhìn `/proc`, entry phải deny hoặc giữ quarantine nếu lỗi xảy ra sau launch.
 
-## 4. Claim và admit task đã duyệt
+## 4. Đối chiếu claim và admission
 
-Khi Goal đã `executing` và admission mở, dùng worker context đã xác thực
-(`channel: 'worker'`, role `service`) qua
+Chạy `await-claim` ở bước 2 trước khi xuất manifest ở bước 3. CLI dùng worker
+context đã xác thực (`channel: 'worker'`, role `service`) qua
 [scheduler của deployment](../src/scheduler/claim.ts). Gọi
 `Scheduler.claim(context, { queues: [{ path, planDigest, scopeEpoch }] }, requestId)`
-với `path` của plan đã duyệt. Giữ nguyên `requestId` khi retry cùng lượt claim.
+với `path` của plan đã duyệt sau khi Goal vào `executing` và admission mở. CLI
+giữ nguyên `requestId` khi retry cùng lượt claim.
 
 Đối chiếu claim với request đã duyệt trong `$REQ`. Kiểm đủ `path` của task
 (`scope`, `goalId`, `planId`, `taskId`), `planDigest`, `scopeEpoch` và `approvalId`.
-Sau đó gọi `Scheduler.admit(context, claim)`. Chỉ tiếp tục khi trả `true`.
+`export` kiểm lại `Scheduler.admit(context, claim)` và chỉ thành công khi trả `true`.
 Lưu bốn giá trị đã đối chiếu và `requestId` vào evidence của lượt chạy (`$E`).
 
 **BLOCKED trước launch** nếu thiếu route scheduler của deployment, claim trả
@@ -242,15 +258,30 @@ test "$(jq -cS . "$E/publish.json")" = "$(jq -cS . "$E/replay.json")"
 SHA="$(jq -er '.sha' "$E/publish.json")"
 ```
 
-Chuyển riêng `request.json` và `publish.json` vào thư mục evidence trên máy
-Owner để chạy GitHub readback. Token GitHub dành riêng cho sandbox với quyền
-chỉ đọc là lựa chọn cho một môi trường readback riêng ngoài shell `gogo-exec`.
-Đặt `E` trỏ đến thư mục chứa hai file đã chuyển.
+`receipt` đối chiếu inventory và publish ledger với một execution, một
+delivery đã xác nhận và một lease released qua tenant RLS. `reconcile` đọc
+thêm ref, PR theo head/base, sole parent, danh sách file thay đổi và nội dung
+`g5-proof.txt` tại prepared SHA
+trên đúng GitHub installation và repository. Trusted preload cấp
+`attempt.readRemote` bằng [`sandboxGitHubReadback`](../src/execution/internal/github-publish.ts)
+với installation token chỉ đọc.
+
+```sh
+run_pilot receipt >"$E/local-receipt.json"
+run_pilot reconcile >"$E/reconciled.json"
+jq -e --arg sha "$SHA" '.stop == "verified_stopped" and .hostProcesses == 0 and .preparedSha == $sha' "$E/reconciled.json"
+```
+
+Chuyển `request.json` và `publish.json` sang thư mục evidence trên máy Owner.
+Owner chạy readback độc lập với lượt `reconcile` trên host. Đặt `E` trỏ tới
+thư mục này và cung cấp `GH_TOKEN` qua cơ chế cấp secret trên máy Owner. Token
+chỉ có quyền đọc Contents và Pull requests của sandbox.
 
 ```sh
 set -eu
 umask 077
-: "${E:?readback evidence directory}"
+: "${E:?readback evidence directory}" "${GH_TOKEN:?Owner read-only sandbox token}"
+export GH_TOKEN
 REQ="$E/request.json"
 PR="$(jq -er '.number' "$E/publish.json")"
 SHA="$(jq -er '.sha' "$E/publish.json")"
@@ -266,106 +297,16 @@ gh api --method GET --paginate "repos/$REPO/pulls" -f state=all -f base="$BASE" 
 test "$(cat "$E/matching-prs.txt")" = "$PR"
 test "$(gh api "repos/$REPO/commits/$SHA" --jq '[.parents[].sha] | join(",")')" = "$(jq -er '.write.baseSha' "$REQ")"
 test "$(gh api "repos/$REPO/git/ref/heads/$BR" --jq '.object.sha')" = "$SHA"
-test "$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename')" = g5-proof.txt
-```
-
-Quay lại shell `gogo-exec` để lấy local receipt. Lệnh Node dưới đây lọc
-inventory theo path, session và attempt. Dùng PostgreSQL service đã được cấp
-quyền đọc đúng tenant để đối chiếu delivery row với ledger SQLite và stop
-receipt. Output lưu SHA prepared, container/image/daemon và stop evidence.
-
-```sh
-: "${G5_RECEIPT_PGSERVICE:?authorized PostgreSQL read-only service}"
-export G5_RECEIPT_PGSERVICE
-node --import tsx --input-type=module - "$REQ" >"$E/local-receipt.json" <<'JS'
-import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { canonicalDigest } from './src/contracts/digests.ts';
-import { ExecutionRequestSchema, StopResultSchema } from './src/contracts/execution.ts';
-import { sameRun } from './src/contracts/scope.ts';
-import { InventoryRecordSchema } from './src/execution/internal/inventory.ts';
-import { scopeKey } from './src/persistence/postgres.ts';
-const { path, sessionId, invocationId, attemptId, leaseId, leaseEpoch, write } =
-  ExecutionRequestSchema.parse(JSON.parse(readFileSync(process.argv[2], 'utf8')));
-if (!write || !process.env.G5_RECEIPT_PGSERVICE || !process.env.G5_INVENTORY_ROOT || !process.env.G5_LEDGER_PATH) {
-  throw new Error('g5_receipt_configuration_required');
-}
-const inventory = process.env.G5_INVENTORY_ROOT;
-const records = readdirSync(inventory).filter(name => /^[a-f0-9-]{36}\.json$/u.test(name))
-  .map(name => InventoryRecordSchema.parse(JSON.parse(readFileSync(join(inventory, name), 'utf8'))))
-  .filter(record => record.attemptId === attemptId && record.sessionId === sessionId && sameRun(record.path, path));
-if (records.length !== 1) throw new Error('expected one scoped attempt receipt');
-const { containerId, daemonId, bootId, identity, phase, stop, slotNonce, invocationId: inventoryInvocation } = records[0];
-const ledger = new DatabaseSync(process.env.G5_LEDGER_PATH, { readOnly: true });
-const key = canonicalDigest({ repositoryId: Number(process.env.G5_GITHUB_REPOSITORY_ID), key: write.key });
-const row = (() => {
-  try { return ledger.prepare('SELECT prepared, receipt FROM g5_publish WHERE key = ?').get(key); }
-  finally { ledger.close(); }
-})();
-if (!row?.prepared || !row.receipt) throw new Error('published_ledger_receipt_required');
-const prepared = JSON.parse(row.prepared);
-const published = JSON.parse(row.receipt);
-const ledgerStop = StopResultSchema.parse(prepared.stop);
-if (ledgerStop.outcome !== 'verified_stopped' || !stop || !identity
-    || canonicalDigest(stop) !== canonicalDigest(ledgerStop) || canonicalDigest(identity) !== canonicalDigest(ledgerStop.identity)
-    || !sameRun(identity.path, path) || identity.attemptId !== attemptId || identity.sessionId !== sessionId
-    || identity.invocationId !== invocationId || inventoryInvocation !== invocationId || identity.slotNonce !== slotNonce
-    || identity.containerId !== containerId || identity.daemonId !== daemonId || identity.bootId !== bootId) {
-  throw new Error('stop_receipt_mismatch');
-}
-if (published.status !== 'published' || published.sha !== prepared.sha) throw new Error('published_receipt_mismatch');
-const variables = { scope: scopeKey(path.scope), goal: path.goalId, plan: path.planId, task: path.taskId,
-  run: path.executionRunId, action: key, attempt: attemptId };
-const args = Object.entries(variables).flatMap(([name, value]) => ['-v', `${name}=${value}`]);
-const delivery = JSON.parse(execFileSync('psql', ['-XqAt', '-v', 'ON_ERROR_STOP=1', ...args, '-f', '-'], {
-  env: { ...process.env, PGSERVICE: process.env.G5_RECEIPT_PGSERVICE }, encoding: 'utf8', input: `
-BEGIN READ ONLY;
-SELECT json_build_object('leaseId', d.lease_id, 'leaseEpoch', d.lease_epoch::text,
-  'sessionId', e.body->>'sessionId', 'invocationId', e.body->>'invocationId', 'body', d.body)
-FROM v2.delivery_attempts AS d JOIN v2.executions AS e USING (scope_id, goal_id, plan_id, task_id, run_id)
-WHERE (d.scope_id, d.goal_id, d.plan_id, d.task_id, d.run_id, d.action_id, d.attempt_id)
-    = (:'scope', :'goal', :'plan', :'task', :'run', :'action', :'attempt');
-COMMIT;
-`,
-}));
-if (delivery.leaseId !== leaseId || delivery.leaseEpoch !== String(leaseEpoch) || delivery.sessionId !== sessionId
-    || delivery.invocationId !== invocationId || canonicalDigest(delivery.body) !== canonicalDigest({
-      version: 1, kind: 'g5_publish', intent: prepared.intent, sha: prepared.sha,
-    })) throw new Error('delivery_receipt_mismatch');
-console.log(JSON.stringify({ attemptId, leaseId: delivery.leaseId, leaseEpoch: Number(delivery.leaseEpoch), writeKey: write.key,
-  containerId, daemonId, bootId, imageId: identity.imageId, phase, stop: ledgerStop.outcome,
-  hostProcesses: ledgerStop.observation.hostProcesses, preparedSha: prepared.sha, published }));
-JS
-jq -e --arg sha "$SHA" '.stop == "verified_stopped" and .hostProcesses == 0 and .preparedSha == $sha' "$E/local-receipt.json"
+gh api --paginate --slurp "repos/$REPO/pulls/$PR/files" >"$E/pr-files.json"
+jq -e '[.[][] | .filename] == ["g5-proof.txt"] and all(.[][]; .previous_filename == null)' "$E/pr-files.json"
 ```
 
 ## 6. Reconcile lease
 
-Admission retry của chính entry tiếp tục `reconcileFinished` trên record
-`stopped` hoặc `exited` với cùng host/boot/daemon. Sau stop đã xác minh,
-[`WorkspaceLeaseCoordinator.recordStop`](../src/execution/internal/workspace-leases.ts)
-đối chiếu binding và receipt trước release. Operator dùng PostgreSQL service đã cấu hình quyền đọc đúng tenant. Đối chiếu
-`attemptId`, `leaseId` và `leaseEpoch` với receipt.
-
-```sh
-: "${G5_RECEIPT_PGSERVICE:?authorized PostgreSQL read-only service}"
-PGSERVICE="$G5_RECEIPT_PGSERVICE" psql -X -v ON_ERROR_STOP=1 \
-  -v attempt="$(jq -er '.attemptId' "$REQ")" -v lease="$(jq -er '.leaseId' "$REQ")" \
-  -v epoch="$(jq -er '.leaseEpoch' "$REQ")" -v run="$(jq -er '.path.executionRunId' "$REQ")" \
-  >"$E/lease.txt" <<'SQL'
-BEGIN READ ONLY;
-SELECT l.lease_id, l.epoch, l.state, l.launch_intent, l.launch_started,
-       e.run_id, e.body->>'invocationId' AS invocation_id
-FROM v2.leases AS l JOIN v2.executions AS e USING (scope_id, goal_id, plan_id, task_id, run_id)
-WHERE l.launch_intent = :'attempt' AND l.lease_id = :'lease'
-  AND l.epoch = :'epoch' AND e.run_id = :'run';
-COMMIT;
-SQL
-```
-
-Ca publish cần đúng một hàng và `state=released`. Quan sát writer thứ hai
+Nếu cần recovery, retry chính execution entry với cùng request. Entry
+tiếp tục `reconcileFinished` trên record `stopped` hoặc `exited` với cùng
+host/boot/daemon. [`WorkspaceLeaseCoordinator.recordStop`](../src/execution/internal/workspace-leases.ts)
+đối chiếu binding và stop receipt trước release. Quan sát writer thứ hai
 trước release để chứng minh contention trên host.
 
 Nếu `stop_unconfirmed` hoặc `quarantined`, giữ lease và slot. **BLOCKED**
@@ -376,7 +317,7 @@ và PR trước cleanup. Replay sau published dùng cho #20 AC1.02. #20 AC1.04 c
 ca mất phản hồi riêng. Nghiệm thu #18 AC1.01–.03 và #19 AC1.01–.02 cần Owner
 chạy trên host và lưu evidence stop, contention và quarantine.
 
-## 6. Commission G5 runtime trên Mac mini
+## 7. Commission G5 runtime trên Mac mini
 
 Owner duyệt host, profile, release, identity, quyền custody và cửa sổ thực thi. Dùng PostgreSQL 17 dành riêng cho deployment, có extension `vector` và ba database. Database runtime bắt đầu trắng. Hai database `temporal_persistence` và `temporal_visibility` có login cùng tên với database tương ứng. Cấp quyền sở hữu từng database cho login tương ứng và thu hồi `CONNECT`, `TEMPORARY` của `PUBLIC` trên hai database Temporal.
 
@@ -414,7 +355,7 @@ API cho #263 là `verifyG5OwnerApproval(sql, environmentId, key, expected, proof
 
 Cài production inventory pin tại `/etc/gogo/brain/inventory-pin.json`, file root:root `0444` trong thư mục root:root `0755` trên read-only mount. Pin chứa `environment_id`, `inventory_digest`, `public_key_spki` và `key_id`. Áp dụng quy trình custody và ký inventory hiện hành. [Persistence runbook](persistence.md#restore-custody-and-erasure)
 
-Dùng checkout và preload đã được Owner duyệt. Giữ Owner proof, DSN và đường chạy command trong môi trường operator tin cậy, tách khỏi môi trường chạy code của builder.
+Trước commission, Owner gửi public key Ed25519 PEM SPKI qua kênh đã xác minh. Dùng checkout và preload đã được Owner duyệt. Giữ Owner proof, DSN và đường chạy command trong môi trường operator tin cậy, tách khỏi môi trường chạy code của builder.
 
 ### Khởi tạo hai schema Temporal
 

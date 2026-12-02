@@ -85,6 +85,33 @@ void test('G5 PR readback verifies both refs, both repositories and the canonica
   }
 });
 
+void test('F-04 commit readback requires exactly the approved changed path', async t => {
+  const file = 'g5-proof.txt';
+  const content = 'approved run\n';
+  const parents = [{ sha: examplePull.base.sha }];
+  let files: { filename: string; previous_filename?: string }[] = [{ filename: file }];
+  let headers = {};
+  const fetch = t.mock.method(globalThis, 'fetch', (url: string) => {
+    const path = 'https://api.github.com/repos/' + slug;
+    if (url === path) return Promise.resolve(Response.json(repo));
+    if (url === `${path}/commits/${oid}`) return Promise.resolve(Response.json({ sha: oid, parents, files }, { headers }));
+    assert.equal(url, `${path}/contents/${file}?ref=${oid}`);
+    return Promise.resolve(Response.json({ type: 'file', path: file, encoding: 'base64',
+      content: Buffer.from(content).toString('base64'), size: Buffer.byteLength(content) }));
+  });
+  const remote = await sandboxGitHub(installation)(target);
+  assert.deepEqual(await remote.readCommit(oid, file), { parents: [examplePull.base.sha], content });
+  for (const invalid of [[{ filename: file }, { filename: 'package.json' }], [],
+    [{ filename: 'outside.txt' }], [{ filename: file, previous_filename: 'outside.txt' }]]) {
+    files = invalid;
+    await assert.rejects(remote.readCommit(oid, file), /github_commit_files_mismatch/u);
+  }
+  files = [{ filename: file }];
+  headers = { link: '<https://api.github.com/fixture?page=2>; rel="next"' };
+  await assert.rejects(remote.readCommit(oid, file), /github_commit_files_mismatch/u);
+  assert.equal(fetch.mock.calls.filter(({ arguments: [url] }) => typeof url === 'string' && url.includes('/contents/')).length, 1);
+});
+
 void test('G5 push passes an empty-ref lease and confines the token to a scoped Git header', async t => {
   t.mock.method(globalThis, 'fetch', () => Promise.resolve(Response.json(repo)));
   const key = 'G5_GITHUB_TEST_PARENT_SECRET';

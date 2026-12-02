@@ -9,10 +9,14 @@ Production rewrite of GoGo-Agentic as a TypeScript multi-agent software-engineer
 
 The [foundation records](docs/README.md) cover the TypeScript workspace, offline V1 parity inputs and verification commands.
 
+## CI
+
 Blacksmith runs candidate CI, including `scope`, `v2`, the eight shards in `tools/ci-shards.ts` and the `integration` aggregate.
 On pull requests, CI uses the changed paths to select checks for the candidate SHA. ADRs, `dev/` and root Markdown other than `README.md` can skip both checks. Other docs and unit-test-only changes run `v2`. Runtime, CI and unclassified changes also run all integration shards. The `integration` check reports success for a scope-approved skip. Pushes to `develop` or `master` and manual dispatches select the full suite. See [ADR 0002](docs/adr/0002-workspace-and-ci.md).
 
-### G5 sandbox execution on the executor host
+See the [Owner runbook for CI Guest-like](docs/ci-guest-like-runbook.md) for image approval, dispatch and Blacksmith acceptance.
+
+## G5 sandbox execution on the executor host
 
 Run the execution entry as `gogo-exec`. A trusted Node preload registers an
 `ExecutionHostDeployment` through `configureExecutionDeployment` in

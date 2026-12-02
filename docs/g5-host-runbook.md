@@ -123,7 +123,23 @@ dùng thư mục tạm trong `~/work` để xác nhận source trước khi cài
 PEM và Docker socket chỉ ở host. Nếu guest probe thiếu sudo, sai boot/daemon
 hoặc thiếu tầm nhìn `/proc`, entry phải deny hoặc giữ quarantine nếu lỗi xảy ra sau launch.
 
-## 4. Chạy, replay và lấy receipt
+## 4. Claim và admit task đã duyệt
+
+Khi Goal đã `executing` và admission mở, dùng worker context đã xác thực
+(`channel: 'worker'`, role `service`) qua
+[scheduler của deployment](../src/scheduler/claim.ts). Gọi
+`Scheduler.claim(context, { queues: [{ path, planDigest, scopeEpoch }] }, requestId)`
+với `path` của plan đã duyệt. Giữ nguyên `requestId` khi retry cùng lượt claim.
+
+Đối chiếu claim với request đã duyệt trong `$REQ`. Kiểm đủ `path` của task
+(`scope`, `goalId`, `planId`, `taskId`), `planDigest`, `scopeEpoch` và `approvalId`.
+Sau đó gọi `Scheduler.admit(context, claim)`. Chỉ tiếp tục khi trả `true`.
+Lưu bốn giá trị đã đối chiếu và `requestId` vào evidence của lượt chạy (`$E`).
+
+**BLOCKED trước launch** nếu thiếu route scheduler của deployment, claim trả
+`null`, binding không khớp hoặc `admit` trả `false`. Không tạo claim bằng SQL.
+
+## 5. Chạy, replay và lấy receipt
 
 Bắt đầu observer trên host trước khi chạy entry. Trong lượt chạy live, Owner
 lấy mountinfo từ guest Colima `g5` với `G5_COLIMA_BINARY` và `E` của lượt chạy.
@@ -255,7 +271,7 @@ JS
 jq -e --arg sha "$SHA" '.stop == "verified_stopped" and .hostProcesses == 0 and .preparedSha == $sha' "$E/local-receipt.json"
 ```
 
-## 5. Reconcile lease
+## 6. Reconcile lease
 
 Admission retry của chính entry tiếp tục `reconcileFinished` trên record
 `stopped` hoặc `exited` với cùng host/boot/daemon. Sau stop đã xác minh,

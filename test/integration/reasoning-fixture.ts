@@ -34,6 +34,7 @@ import { callback, critic, decisionAuthority, effectAuthority, epoch, evidence, 
   model, organization, owner, planAuthority, planningMetadata, session, tool, worker } from '../contracts/fixtures.ts';
 import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import { fixtureDispatchCheck, fixtureEffectsPolicy, provision, resolveFixtureIdentity, seedFixtureIdentity, storeEffectGrant, storeGrant } from './pg-fixture.ts';
+import { publishSkillVersion } from '../../src/persistence/skill-versions.ts';
 import { reconcileTaskResource } from '../../src/persistence/effects.ts';
 import { environmentId, fields, goalFor } from './temporal-fixture.ts';
 
@@ -83,6 +84,9 @@ export async function seedReasoningScope(admin: ConnectionPool, scope: Product, 
       await sql.query('INSERT INTO v2.tool_enablement VALUES ($1,$2,$3,true) ON CONFLICT DO NOTHING', key);
     }
   });
+  // The historical migration rehearsal seeds Goals before the registry exists.
+  const registry = await withConnection(admin, sql => sql.query("SELECT to_regclass('v2.skill_versions') AS name"));
+  if (registry.rows[0]?.name) await publishSkillVersion(admin, scope, hash);
   return { scope, ownerContext: await resolveFixtureIdentity(admin, ownerContext, journal),
     workerContext: await resolveFixtureIdentity(admin, workerContext, journal), manifest, challengerManifest, investigatorManifest, wrong,
     effectPolicy: fixtureEffectsPolicy(admin, journal), journal };

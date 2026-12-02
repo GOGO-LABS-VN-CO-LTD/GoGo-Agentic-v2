@@ -430,6 +430,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   };
   await restoreMain('test', head => Promise.resolve(assert.equal(head.sequence, 0)));
   await schedulerClaimCases(t, admin, app, journal);
+  await (await import('./skill-version.ts')).skillVersionCases(t, admin, app, journal);
   await planSourceCases(t, admin, app, journal);
   await copiedStateRehearsalCases(t, admin, app, journal);
   await t.test('#14 binds handoff reassignment through Commands.execute', st => handoffBindPostgresCase(st, admin, app, journal));

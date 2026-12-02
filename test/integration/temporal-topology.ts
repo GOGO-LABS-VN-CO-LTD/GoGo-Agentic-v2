@@ -304,7 +304,10 @@ async function startPilotTopology(t: TestContext, shutdown: Close[]) {
   await withConnection(admin, async sql => {
     for (const [database, password] of Object.entries(passwords)) {
       await sql.query(`CREATE ROLE ${database} LOGIN PASSWORD '${password}'`);
+      await sql.query(`CREATE ROLE ${database}_probe LOGIN PASSWORD '${password}-probe'`);
       await sql.query(`CREATE DATABASE ${database} OWNER ${database}`);
+      await sql.query(`REVOKE CONNECT, TEMPORARY ON DATABASE ${database} FROM PUBLIC`);
+      await sql.query(`GRANT CONNECT ON DATABASE ${database} TO ${database}_probe`);
     }
   });
   const script = await readFile(new URL('../../deploy/g5/temporal-schema.sh', import.meta.url), 'utf8');
@@ -337,9 +340,26 @@ async function startPilotTopology(t: TestContext, shutdown: Close[]) {
 
   const files = await pilotFiles(t, url);
   async function storeConfig(database: keyof typeof passwords) {
+    const db = new URL(url);
+    db.pathname = '/' + database;
+    const admin = postgresPool(db.href, 1);
+    try {
+      await withConnection(admin, sql => sql.query(`GRANT USAGE ON SCHEMA public TO ${database}_probe;
+        GRANT SELECT ON public.schema_version TO ${database}_probe`));
+    } finally { await admin.end(); }
+    db.username = database + '_probe';
+    db.password = passwords[database] + '-probe';
+    const probe = postgresPool(db.href, 1);
+    try {
+      await withConnection(probe, async sql => {
+        assert.equal((await sql.query('SELECT curr_version FROM public.schema_version')).rows.length, 1);
+        await assert.rejects(sql.query('UPDATE public.schema_version SET curr_version=curr_version'), /permission denied/u);
+      });
+    } finally { await probe.end(); }
     const version = schemaOutput.match(new RegExp('^' + database + '=(\\d+\\.\\d+)$', 'mu'))?.[1];
     assert.ok(version);
-    return { version, passwordFile: await files.file(database + '.password', passwords[database]) };
+    return { version, passwordFile: await files.file(database + '.password', passwords[database]),
+      probePasswordFile: await files.file(database + '.probe-password', passwords[database] + '-probe') };
   }
   const temporal: PilotConfig['temporal'] = {
     serverDbHost: dbHost, serverDbPort: 5432, probeDbHost: pg.getHost(), probeDbPort: pg.getMappedPort(5432),

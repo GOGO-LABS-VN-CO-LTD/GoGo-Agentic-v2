@@ -5,22 +5,36 @@ import { z } from 'zod';
 import { withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../src/persistence/postgres.ts';
 import { PERSISTENCE_DB, VISIBILITY_DB } from '../src/temporal/topology.ts';
+import { isLoopbackHost, loopbackAddressHost } from './g5-loopback.ts';
 
 const host = z.string().regex(/^[a-z0-9][a-z0-9.-]*$/iu);
 const port = z.int().min(1).max(65535);
-const store = z.strictObject({ version: z.string().regex(/^[1-9]\d*\.\d+$/u), passwordFile: z.string().min(1) });
+const store = z.strictObject({ version: z.string().regex(/^[1-9]\d*\.\d+$/u),
+  passwordFile: z.string().min(1).optional(), probePasswordFile: z.string().min(1).optional() });
+const frontendAddress = z.string().regex(/^(?:localhost|127\.0\.0\.1|\[::1\]):[1-9]\d{0,4}$/u)
+  .refine(address => port.safeParse(Number(address.slice(address.lastIndexOf(':') + 1))).success);
 export const temporalSchema = z.strictObject({
-  serverDbHost: host, serverDbPort: port, probeDbHost: host, probeDbPort: port,
-  frontendAddress: z.string().regex(/^[a-z0-9][a-z0-9.-]*:[1-9]\d{0,4}$/iu), configFile: z.string().min(1),
+  serverDbHost: host, serverDbPort: port, probeDbHost: z.string().refine(isLoopbackHost), probeDbPort: port,
+  frontendAddress, configFile: z.string().min(1),
   persistence: store, visibility: store,
 });
 type TemporalConfig = z.infer<typeof temporalSchema>;
 type ReadSecret = (path: string) => Promise<Buffer>;
 
-async function password(path: string, read: ReadSecret) {
+async function password(path: string | undefined, read: ReadSecret) {
+  if (path === undefined) throw new Error('temporal_password_file_required');
   const value = (await read(path)).toString('utf8').replace(/\r?\n$/u, '');
   if (!value || /[\r\n\0]/u.test(value)) throw new Error('temporal_password_invalid');
   return value;
+}
+
+export async function temporalProbeDsn(config: TemporalConfig, name: typeof PERSISTENCE_DB | typeof VISIBILITY_DB,
+  read: ReadSecret) {
+  const settings = name === PERSISTENCE_DB ? config.persistence : config.visibility;
+  const url = new URL('postgresql://' + loopbackAddressHost(config.probeDbHost) + ':' + config.probeDbPort + '/' + name);
+  url.username = name + '_probe';
+  url.password = encodeURIComponent(await password(settings.probePasswordFile, read));
+  return url.href;
 }
 
 export async function renderTemporalConfig(config: TemporalConfig, read: ReadSecret) {
@@ -51,11 +65,7 @@ export async function readTemporal(config: TemporalConfig, pool: (url: string) =
   const versions: Record<string, string> = {};
   for (const [name, settings] of [[PERSISTENCE_DB, config.persistence], [VISIBILITY_DB, config.visibility]] as const) {
     versions[name] = await check(name + '_schema', async () => {
-      const url = new URL('postgresql://' + config.probeDbHost + ':' + config.probeDbPort + '/' + name);
-      // URL's password setter preserves literal percent escapes; encode every input byte as data.
-      url.username = name;
-      url.password = encodeURIComponent(await password(settings.passwordFile, read));
-      const connection = pool(url.href);
+      const connection = pool(await temporalProbeDsn(config, name, read));
       const { rows } = await withConnection(connection, sql => sql.query(`SELECT curr_version, min_compatible_version
         FROM public.schema_version WHERE db_name=current_database()`));
       if (rows.length !== 1 || rows[0]?.curr_version !== settings.version
@@ -65,7 +75,8 @@ export async function readTemporal(config: TemporalConfig, pool: (url: string) =
     });
   }
   await check('temporal_frontend', async () => {
-    const connection = Connection.lazy({ address: config.frontendAddress, connectTimeout: '4 seconds' });
+    const address = config.frontendAddress.replace(/^localhost:/u, '127.0.0.1:');
+    const connection = Connection.lazy({ address, connectTimeout: '4 seconds' });
     try {
       await connection.ensureConnected();
       const health = await connection.withDeadline(Date.now() + 4_000, () =>

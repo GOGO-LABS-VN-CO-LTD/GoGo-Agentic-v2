@@ -14,7 +14,7 @@ import {
 import type {
   AuthorizedOperation, Operation, OperationId, PolicyAuthority, PolicyBinding, PolicyDecision, PolicyRequest,
 } from '../contracts/policy.ts';
-import { DomainDenial, deny, id, ProductSchema, ScopeSchema, SubjectSchema } from '../contracts/scope.ts';
+import { deny, id, ProductSchema, ScopeSchema, SubjectSchema } from '../contracts/scope.ts';
 import type { Product, Scope } from '../contracts/scope.ts';
 import { DenialSchema, genesis, isRegistryDenial, Recovery, registryDenial, RegistryDenialInputSchema } from './journal.ts';
 import type { Denial, DenialJournal, RegistryDenial, RegistryDenialInput } from './journal.ts';
@@ -37,7 +37,7 @@ function reportReceiptFailure(code: 'policy_receipt_unavailable', decisionId: st
 }
 
 export class PolicyDenied extends Error {
-  constructor(readonly decisionId: string, readonly code?: string, readonly recheckDenial?: DomainDenial) {
+  constructor(readonly decisionId: string, readonly code?: string) {
     super('denied');
   }
 }
@@ -62,7 +62,7 @@ type OperationFacts = Pick<PolicyAuthority, 'approval' | 'goalOwner' | 'workflow
 type PolicyChecks = {
   // S4 supplies the existing, operation-specific SQL proof on this same transaction.
   load?: (sql: Sql, request: PolicyRequest, snapshot: Pick<PolicyAuthority, 'now' | 'epoch'>) => Promise<OperationFacts>;
-  recheck?: (sql: Sql, decision: Readonly<PolicyDecision>) => Promise<boolean | DomainDenial>;
+  recheck?: (sql: Sql, decision: Readonly<PolicyDecision>) => Promise<boolean>;
   // A retry must reauthorize, but an exact committed inbox replay cannot acquire a second linked receipt.
   commandReplay?: { requestHash: string };
   brainRead?: BrainInvocation;
@@ -146,7 +146,7 @@ export class PolicyGate {
         decision, request?.correlationId ?? randomUUID(), this.signal));
     }
     const authority = await this.principals.authority(sql, context, head, row);
-    const reject = (decision: PolicyDecision, recheckDenial?: DomainDenial): never => rollbackWith(sql, new PolicyDenied(decision.decisionId, decision.code, recheckDenial),
+    const reject = (decision: PolicyDecision): never => rollbackWith(sql, new PolicyDenied(decision.decisionId, decision.code),
       () => this.principals.recordDenial(context, head, decision, request?.correlationId ?? randomUUID(), this.signal));
 
     let decision = decide(context, input, authority, binding);
@@ -192,9 +192,8 @@ export class PolicyGate {
         || (record && decision.binding.kind === 'explain')) {
       return reject(refusal(decision, 'policy_binding_required'));
     }
-    if (checks.recheck) {
-      const result = await checks.recheck(sql, structuredClone(decision));
-      if (result !== true) return reject(refusal(decision, 'policy_sql_recheck_denied'), result instanceof DomainDenial ? result : undefined);
+    if (checks.recheck && !await checks.recheck(sql, structuredClone(decision))) {
+      return reject(refusal(decision, 'policy_sql_recheck_denied'));
     }
     if (!record) return Object.freeze(decision);
 

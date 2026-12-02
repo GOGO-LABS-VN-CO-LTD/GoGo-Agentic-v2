@@ -983,13 +983,23 @@ void test('PostgreSQL + pgvector persistence and restore', {
   }
 
   await t.test('G4 Telegram long-poll ticket dispositions', async suite => {
-    const name = 'v2_telegram_poll_tickets';
-    const { db, caseJournal } = await telegramDatabase(suite, name);
-    suite.after(() => inspect(host, sql => sql.query(`DROP DATABASE ${name}`)).then(() => undefined));
-    const fixture = await reviewFixture('g4-poll-tickets', [], plan.tasks, db, caseJournal);
     const { telegramPollTicketCases } = await import('./telegram-long-poll.ts');
-    await telegramPollTicketCases(suite, { ...fixture, admin: db.admin, app: db.app, journal: caseJournal, owner: contexts.gogo,
-      project: sequence => orderThrough(db.broker, fixture.commands, sequence, fixture.orderState) });
+    for (const scenario of ['tickets', 'superseded', 'replan'] as const) {
+      await suite.test(scenario, async cases => {
+        const name = 'v2_telegram_poll_' + scenario;
+        const { db, caseJournal } = await telegramDatabase(cases, name);
+        cases.after(() => inspect(host, sql => sql.query(`DROP DATABASE ${name}`)).then(() => undefined));
+        const fixture = await reviewFixture('g4-poll-' + scenario, [], plan.tasks, db, caseJournal);
+        await telegramPollTicketCases(cases, scenario, { ...fixture, admin: db.admin, app: db.app, journal: caseJournal, owner: contexts.gogo,
+          project: sequence => orderThrough(db.broker, fixture.commands, sequence, fixture.orderState),
+          async replan(revision) {
+            const digest = planDigest(fixture.candidate);
+            await recordReplan(fixture, { kind: 'owner_constraint', path: fixture.candidate.path, planDigest: digest,
+              source: { evidenceId: 'poll-replan', revision: 1, digest }, taskIds: [] }, revision, fixture.cli);
+            await fixture.successor(null, revision + 1);
+          } });
+      });
+    }
   });
 
   await t.test('G4 #16 Telegram once persists the batch prefix and excludes a second process', { timeout: 60_000 }, async suite => {

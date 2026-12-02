@@ -167,7 +167,7 @@ export class OwnerReview {
   }
 
   // Only these facts about a fresh poll update are terminal. A missing, answered
-  // or expired ticket, a button other than approve, and opening a completed or
+  // or stale ticket, a button other than approve, and opening a completed or
   // cancelled Goal can be discarded. Authorization and command failures propagate.
   async #pollReview(context: TenantContext, path: GoalPath, input: ReplayReviewInput, commandId: string):
     Promise<{ ignored: 'rejected' } | { ticket: ReviewTicket } | null> {
@@ -188,9 +188,13 @@ export class OwnerReview {
       const [reviewId, token] = input.callbackData;
       const row = await this.#ticketRow(sql, path, reviewId);
       if (!row || row.consumed || row.expired) return { ignored: 'rejected' };
-      const ticket = this.#boundTicket(context, row.body);
-      return ticket.buttons.some(button => button.token === token && button.kind === 'approve')
-        ? { ticket } : { ignored: 'rejected' };
+      const ticket = ReviewTicket.parse(row.body);
+      if (!this.#ticketBound(context, ticket) || ticket.scopeEpoch !== head.scope_epoch
+          || (ticket.plan?.path.planId ?? null) !== head.plan_id
+          || !ticket.buttons.some(button => button.token === token && button.kind === 'approve')
+          || !await reviewRevisionCurrent(sql, path, ticket.commandRevision, head.revision)) return { ignored: 'rejected' };
+      const digest = head.plan_id ? planDigest((await loadPlan(sql, context, path, head)).plan) : null;
+      return digest === (ticket.plan?.digest ?? null) ? { ticket } : { ignored: 'rejected' };
     });
   }
 
@@ -253,16 +257,15 @@ export class OwnerReview {
     return this.broker.run(context, access, async sql => {
       const row = await this.#ticketRow(sql, path, reviewId);
       if (!row || row.consumed) return deny('owner_review_unavailable_or_consumed');
-      return this.#boundTicket(context, row.body);
+      const ticket = ReviewTicket.parse(row.body);
+      return this.#ticketBound(context, ticket) ? ticket : deny('owner_review_binding_mismatch');
     });
   }
 
-  #boundTicket(context: TenantContext, body: unknown) {
-    const ticket = ReviewTicket.parse(body);
-    if (!sameSubject(ticket.owner, context.principal.subject) || ticket.sessionId !== context.sessionId
-        || ticket.membershipEpoch !== context.scopeEpoch
-        || canonicalDigest(ticket.telegram) !== canonicalDigest(context.telegram ?? null)) return deny('owner_review_binding_mismatch');
-    return ticket;
+  #ticketBound(context: TenantContext, ticket: ReviewTicket) {
+    return sameSubject(ticket.owner, context.principal.subject) && ticket.sessionId === context.sessionId
+      && ticket.membershipEpoch === context.scopeEpoch
+      && canonicalDigest(ticket.telegram) === canonicalDigest(context.telegram ?? null);
   }
 
   async #card(context: TenantContext, path: GoalPath, ticket: ReviewTicket, referenceDigest: string): Promise<Card> {
@@ -331,7 +334,7 @@ export class OwnerReview {
     await this.broker.run(context, { purpose, action: 'read' }, sql => this.policy.gate.authorizeIn(sql, context, request,
       { kind: 'command', goalId: path.goalId, commandId: request.correlationId }, {
         load: async sql => ({ goalOwner: await this.#matchesGoalOwner(sql, context, path) ? context.principal.subject : undefined }),
-        recheck: () => Promise.resolve(error),
+        recheck: () => Promise.resolve(false),
       }));
     throw error;
   }

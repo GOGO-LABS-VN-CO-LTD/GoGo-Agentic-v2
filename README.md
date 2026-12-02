@@ -32,8 +32,8 @@ The reset records the Owner identity, timestamp, offsets and reason, and bumps
 the poll epoch. A lower target in `conflict` starts a new update ID generation.
 
 For each new update, malformed input, binding misses, unsupported commands or
-buttons, review binding mismatches and unavailable or consumed review tickets
-produce a `rejected` receipt with null Goal, command and event IDs. The receipt
+buttons, and missing, consumed, expired or superseded review tickets (including
+session, topic, epoch, revision or plan digest mismatches) produce a `rejected` receipt with null Goal, command and event IDs. The receipt
 and cursor advance commit together. Grant, policy and host topic or product
 denials block the lane, as do database, network and authority lookup failures.
 Redelivery of a committed command rechecks authorization and correlation. A

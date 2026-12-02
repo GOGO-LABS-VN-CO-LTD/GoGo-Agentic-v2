@@ -746,7 +746,7 @@ export class Commands {
             return true;
           } catch (error) {
             if (error instanceof DomainDenial && ['owner_review_unavailable_or_consumed', 'review_topic_mismatch',
-              'owner_review_binding_mismatch'].includes(error.message)) return error;
+              'owner_review_binding_mismatch'].includes(error.message)) return false;
             throw error;
           }
         }

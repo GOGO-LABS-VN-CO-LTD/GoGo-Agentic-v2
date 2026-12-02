@@ -379,10 +379,11 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
   t.diagnostic(JSON.stringify({ requests: transcript, failed, committed, confirmed, unresolved }));
 }
 
-export async function telegramPollTicketCases(t: TestContext, fixture: {
+export async function telegramPollTicketCases(t: TestContext, scenario: 'tickets' | 'superseded' | 'replan', fixture: {
   admin: ConnectionPool; app: ConnectionPool; journal: DenialAuthority; owner: TenantContext; telegram: TenantContext;
   target: GoalPath; candidate: PlanVersion; policy: CommandAuthority; reviews: OwnerReview;
   project(sequence: number): Promise<unknown>;
+  replan(revision: number): Promise<void>;
 }) {
   const { admin, app, journal, owner, telegram, target, candidate, policy, reviews } = fixture;
   const keys = [scopeKey(target.scope), target.goalId];
@@ -434,6 +435,20 @@ export async function telegramPollTicketCases(t: TestContext, fixture: {
   const card = await reviews.open(telegram, target);
   const button = (buttons: typeof card.buttons, kind: string) => buttons.find(b => b.kind === kind)!.callbackData;
   const approve = button(card.buttons, 'approve');
+  if (scenario === 'superseded') {
+    await fixture.project(card.status.revision);
+    const fresh = await reviews.open(telegram, target);
+    await fixture.project(fresh.status.revision);
+    await rejected('unexpired superseded card followed by approval on the current card',
+      callback(approve, offset), button(fresh.buttons, 'approve'));
+    return;
+  }
+  if (scenario === 'replan') {
+    await fixture.project(card.status.revision);
+    await fixture.replan(card.status.revision);
+    await rejected('unexpired approve after a material replan', callback(approve, offset));
+    return;
+  }
   await rejected('missing ticket', callback(randomUUID() + '.' + approve.split('.')[1]!, offset));
   await rejected('live non-approve button', callback(button(card.buttons, 'reject'), offset));
   await withConnection(admin, sql => sql.query(`UPDATE v2.owner_reviews SET body=jsonb_set(body,'{expiresAt}',to_jsonb($4::text))

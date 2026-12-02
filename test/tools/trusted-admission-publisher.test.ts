@@ -18,13 +18,14 @@ import {
 } from '../../tools/trusted-admission/ledger.ts';
 import type { Approval, ApprovalPolicy, CheckRun, Decision, Receipt, Subject } from '../../tools/trusted-admission/ledger.ts';
 import { checkRunSchema } from '../../tools/trusted-admission/ledger.ts';
+import { unresolvedIntents } from '../../tools/trusted-admission/queue.ts';
 import {
   append, appChecks, approvalFor, approve, approveInputSchema, ledger, loadApprovalPolicy, lower, ownerDispatch, publish, publisherDeadline, revocationFor, revoke, shouldSweep, sweep,
 } from '../../tools/trusted-admission/publisher.ts';
 import type { Ctx, Dispatch } from '../../tools/trusted-admission/publisher.ts';
 import * as publisher from '../../tools/trusted-admission/publisher.ts';
 import { markPending, onExecutorCompletion, reconcile, withLock } from '../../tools/trusted-admission/publisher.ts';
-import { history, intentSchema, jobTimeoutMinutes, leaseMs, opsName, readOps, requireLease, unresolvedIntents } from '../../tools/trusted-admission/queue.ts';
+import { history, intentSchema, jobTimeoutMinutes, leaseMs, opsName, readOps, requireLease } from '../../tools/trusted-admission/queue.ts';
 
 // Offline unit tests. Every assumption about GitHub behaviour here (PATCH of a completed check,
 // app.id on read-back, filter=all listing, token scoping, dispatch actor fields) is a fake and
@@ -2087,6 +2088,60 @@ void test('#238 scheduled publisher sweeps the same canonical check within the c
   assert.ok(tick.getTime() - deadline.getTime() <= 60 * 60_000, `Next tick for ${cron}: ${tick.toISOString()} exceeds 60 minutes`);
   assert.ok(admitted.approval && tick.getTime() < Date.parse(admitted.approval.expiresAt));
   assert.equal(tick.toISOString(), '2026-11-22T15:07:00.000Z');
+});
+
+function seedSweepDuplicates(checks: FakeChecks, conclusion: 'success' | 'failure' = 'success') {
+  const verified = receipt(false);
+  const admitted = { ...decide(verified, [], policy, subject, t0), generation: 1 };
+  const denied = { ...decide(null, [], policy, subject, t0, {
+    pullRequest: verified.binding.pullRequest, denial: 'Owner duplicate fixture',
+  }), generation: admitted.generation + 1 };
+  const name = canonicalName(subject.target);
+  const a = checks.insert(candidate, { name, external_id: 'canonical', conclusion,
+    title: 'Admitted', summary: JSON.stringify(admitted) });
+  const b = checks.insert(candidate, { name, external_id: 'canonical', conclusion: 'failure',
+    title: 'Denied', summary: JSON.stringify(denied) });
+  return { a, b };
+}
+
+for (const conclusion of ['success', 'failure'] as const) {
+  void test(`#256 F-01 sweep lowers duplicate A with ${conclusion} and admit=true beside denied B`, async () => {
+    const { ctx, checks, clock } = setup();
+    const { a, b } = seedSweepDuplicates(checks, conclusion);
+    assert.equal(decisionOf(a).admit, true);
+    assert.equal(decisionOf(b).admit, false);
+
+    const cron = publisherCron();
+    clock.now = nextSweepTick(cron, t0);
+    assert.equal(await sweep(ctx, d('active'), policySha), 'lowered');
+    const blocked = checks.canonical();
+    assert.deepEqual(blocked.map(run => [run.id, run.status, run.conclusion, decisionOf(run).admit]),
+      [[a.id, 'completed', 'failure', false], [b.id, 'completed', 'failure', false]]);
+    const writes = checks.writes;
+    clock.now = nextSweepTick(cron, clock.now);
+    assert.equal(await sweep(ctx, d('active'), policySha), 'kept');
+    assert.equal(checks.writes - writes, 0);
+  });
+}
+
+void test('#256 F-02 sweep lowers duplicates when per-ID GET disagrees with LIST', async t => {
+  const { ctx, checks } = setup();
+  const { a, b } = seedSweepDuplicates(checks);
+  const list = checks.list.bind(checks);
+  let staleLists = 0;
+  t.mock.method(checks, 'list', async (sha: string, name: string) => {
+    const runs = await list(sha, name);
+    // LIST shows A as denied during both inspections, then catches up before lowering.
+    if (name !== a.name || staleLists >= 2) return runs;
+    staleLists++;
+    return runs.map(run => run.id === a.id ? { ...run, conclusion: 'failure', output: b.output } : run);
+  });
+
+  assert.equal(await sweep(ctx, d('active'), policySha), 'lowered');
+  assert.equal(staleLists, 2);
+  assert.deepEqual(checks.writeLog, ['failure']);
+  assert.deepEqual(checks.canonical().map(run => [run.id, run.conclusion, decisionOf(run).admit]),
+    [[a.id, 'failure', false], [b.id, 'failure', false]]);
 });
 
 void test('#248 scheduled sweep keeps blocked duplicates without writes and recovers an interrupted intent', async t => {

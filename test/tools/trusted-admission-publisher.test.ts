@@ -12,6 +12,7 @@ import { hash, rosterDigest, schemaVersion } from '../../tools/trusted-admission
 import type { RequestManifest } from '../../tools/trusted-admission/contract.ts';
 import { controllerSubject, isLatestController, requireProtectedPolicy, requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
 import type { Evaluation } from '../../tools/trusted-admission/contract.ts';
+import { runSchema } from '../../tools/trusted-admission/github.ts';
 import { policyDigestAt } from '../../tools/trusted-admission/inspect.ts';
 import {
   approvalPolicySchema, canonicalName, checkApproval, decide, decisionSchema, hour, ledgerName,
@@ -955,10 +956,11 @@ void test('TA-NEW-01 controllerSubject denies foreign, moved or unbound controll
 // holding the single develop writer until the job deadline; a transient read error is still retried.
 // The fake setTimeout logs every retry pause (>= 1 s), advances the clock, and limits the number of
 // pauses so an unintended retry loop fails fast.
-type FixtureResponse = { status: number; body?: unknown };
+type FixtureResponse = { status: number; body?: unknown; headers?: Record<string, string> };
 type SweepCase = { eventName: string; event: unknown; seed: unknown[]; master: string; open: Record<string, unknown[]>;
   jobs?: FixtureResponse[]; jobReadyAfterMs?: number; checkout?: ReturnType<typeof publisherCheckout>;
-  now?: Date; noAppKey?: boolean; failCanonicalReadBack?: boolean; overLimitSha?: string };
+  now?: Date; noAppKey?: boolean; failCanonicalReadBack?: boolean; overLimitSha?: string;
+  reads?: Record<string, FixtureResponse | 'ECONNRESET'> };
 type DispatchCase = { runId: number; actorId: number; appId?: number;
   loseAck?: 'canonical' | 'done'; hideFailure?: boolean; hiddenDoneId?: number };
 function publisherCheckout(t: import('node:test').TestContext, appOverride?: number) {
@@ -995,11 +997,12 @@ const master = ${JSON.stringify(sweepCase?.master ?? null)}, open = ${JSON.strin
 const log = line => appendFileSync(${JSON.stringify(calls)}, line + '\n');
 const api = 'https://api.github.com', repoPath = '/repos/${repository}', repoApi = api + repoPath, repositoryId = ${repositoryId}, appId = ${fixtureAppId};
 const pulls = ${JSON.stringify(pulls)}; let pullReads = 0;
+const reads = ${JSON.stringify(sweepCase?.reads ?? {})};
 const jobs = ${JSON.stringify(sweepCase?.jobs ?? null)}; let jobReads = 0;
 const jobReadyAfterMs = ${JSON.stringify(sweepCase?.jobReadyAfterMs ?? null)};
 const runs = ${JSON.stringify(sweepCase?.seed ?? [])}; let next = Math.max(4999, ...runs.map(run => run.id)) + 1;
 process.on('exit', () => writeFileSync(${JSON.stringify(join(dir, 'runs.json'))}, JSON.stringify(runs)));
-const json = (body, status = 200) => Response.json(body ?? { message: 'fake' }, { status });
+const json = (body, status = 200, headers) => Response.json(body ?? { message: 'fake' }, { status, headers });
 const stored = run => structuredClone(run);
 const realSetTimeout = globalThis.setTimeout; let pauses = 0;
 const fixedTime = ${JSON.stringify(sweepCase?.now?.getTime() ?? null)};
@@ -1015,10 +1018,28 @@ globalThis.setTimeout = (fn, ms, ...args) => {
   if (ms >= 1000) { log('PAUSE ' + ms); if (++pauses > (jobs ? 15 : 5)) { log('ABORT too many pauses'); process.exit(97); } now += ms; ms = 0; }
   return realSetTimeout(fn, ms, ...args);
 };
+const timeouts = new WeakMap();
+const timeout = AbortSignal.timeout.bind(AbortSignal);
+AbortSignal.timeout = ms => {
+  const signal = timeout(ms);
+  timeouts.set(signal, ms);
+  return signal;
+};
 globalThis.fetch = async (input, init = {}) => {
   const url = new URL(String(input)); const method = init.method ?? 'GET'; const path = url.origin + url.pathname;
   log(method + ' ' + path);
   const body = init.body ? JSON.parse(init.body) : undefined;
+  if (path === 'https://storage.example.test/slow') {
+    const ms = timeouts.get(init.signal);
+    now += ms;
+    log('STORAGE timeout ' + ms + ' elapsed ' + (now - startedAt));
+    throw new DOMException('Storage timed out', 'TimeoutError');
+  }
+  const read = reads[path.slice(repoApi.length)];
+  if (method === 'GET' && path.startsWith(repoApi + '/') && read) {
+    if (read === 'ECONNRESET') throw new TypeError('fetch failed', { cause: Object.assign(new Error('socket closed'), { code: read }) });
+    return json(read.body, read.status, read.headers);
+  }
   if (method === 'GET' && path === repoApi + '/actions/runs/${runId}/attempts/1/jobs') {
     if (jobs && (jobReadyAfterMs === null || now - startedAt < jobReadyAfterMs)) {
       const r = jobs[Math.min(jobReads++, jobs.length - 1)]; return json(r.body, r.status);
@@ -1388,6 +1409,89 @@ void test('PRA-F-01 a transient GitHub read error (502, 429) is retried and then
     assert.deepEqual(canonicalWrites, [`WROTE ${canonicalName('develop')} failure Denied`], why);
     assert.match(result.stdout, new RegExp(`^pending: .*"request":\\{"runId":${realController.id},"attempt":1\\}`, 'm'), why);
   }
+});
+
+function executorReadFixture(t: import('node:test').TestContext) {
+  const checkout = publisherCheckout(t);
+  const executor = runSchema.parse(JSON.parse(readFileSync(new URL('../fixtures/trusted-admission/run-workflow_run.json', import.meta.url), 'utf8')));
+  mkdirSync(join(checkout.repo, '.github/workflows'), { recursive: true });
+  const workflowPaths = [executor.path, realController.path];
+  for (const path of workflowPaths) {
+    writeFileSync(join(checkout.repo, path), readFileSync(new URL(`../../${path}`, import.meta.url)));
+  }
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: checkout.repo, env: checkout.env, encoding: 'utf8' });
+  git('add', ...workflowPaths);
+  git('commit', '--quiet', '-m', 'protected admission workflows');
+  checkout.revision = git('rev-parse', 'HEAD').trim();
+  const run = { ...executor, head_sha: checkout.revision, conclusion: 'cancelled',
+    display_title: `admission-executor/${realController.id}/1` };
+  const controller = `/actions/runs/${realController.id}`;
+  const now = new Date();
+  const startedAt = new Date(now.getTime() - jobTimeoutMinutes * 60_000 + 32_000).toISOString();
+  const publish = (reads: SweepCase['reads'] = {}) => publisherRun(t, [], {}, {
+    eventName: 'workflow_run', event: { action: 'completed', workflow_run: run }, checkout,
+    seed: [], master: '', open: {}, now, noAppKey: true, jobs: [ownJob({ status: 'in_progress', started_at: startedAt })],
+    reads: {
+      [`/actions/runs/${run.id}`]: { status: 200, body: run },
+      [controller]: { status: 200, body: realController },
+      '/actions/workflows/trusted-admission-executor.yml': { status: 200,
+        body: { id: run.workflow_id, path: run.path, state: 'active' } },
+      '/actions/workflows/trusted-admission-controller.yml': { status: 200,
+        body: { id: realController.workflow_id, path: realController.path, state: 'active' } },
+      ...reads,
+    },
+  });
+  return { controller, publish };
+}
+
+void test('#281 retries executor controller and request artifact reads, then fails publish at the deadline', t => {
+  const { controller, publish } = executorReadFixture(t);
+  for (const [failedRead, error, message] of [
+    [controller, { status: 503 }, /GitHub metadata request failed \(503\)/],
+    [`${controller}/artifacts`, { status: 503 }, /GitHub metadata request failed \(503\)/],
+    [controller, { status: 403, headers: { 'X-RateLimit-Remaining': '0' } }, /GitHub metadata request failed \(403\)/],
+    [`${controller}/artifacts`, { status: 403, headers: { 'Retry-After': '1' } }, /GitHub metadata request failed \(403\)/],
+    [controller, { status: 429 }, /GitHub metadata request failed \(429\)/],
+    [controller, 'ECONNRESET', /fetch failed/],
+    [`${controller}/artifacts`, 'ECONNRESET', /Artifact listing request failed/],
+  ] as const) {
+    const { result, pauses, log, checkWrites } = publish({ [failedRead]: error });
+    assert.equal(result.status, 1, `${failedRead}: ${result.stdout}\n${result.stderr}`);
+    assert.match(result.stderr, message);
+    assert.equal(log.filter(line => line.endsWith(failedRead)).length, 2, failedRead);
+    assert.equal(pauses, 1, failedRead);
+    assert.equal(checkWrites, 0, failedRead);
+    assert.doesNotMatch(result.stdout, /nothing to publish/);
+  }
+});
+
+void test('#281 permission-denied controller and artifact reads yield no execution subject', t => {
+  const { controller, publish } = executorReadFixture(t);
+  for (const path of [controller, `${controller}/artifacts`]) {
+    const { result, pauses, log, checkWrites } = publish({ [path]: { status: 403 } });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /nothing to publish/);
+    assert.equal(log.filter(line => line.endsWith(path)).length, 1);
+    assert.equal(pauses, 0);
+    assert.equal(checkWrites, 0);
+  }
+});
+
+void test('#281 slow storage timeouts stop before Actions cancels the publish job', t => {
+  const { controller, publish } = executorReadFixture(t);
+  const { result, log, checkWrites } = publish({
+    [`${controller}/artifacts`]: { status: 200, body: { total_count: 1, artifacts: [{
+      id: 700, name: 'admission-request-1', expired: false, size_in_bytes: 100, digest: `sha256:${'0'.repeat(64)}`,
+      workflow_run: { id: realController.id, repository_id: realController.repository.id, head_sha: realController.head_sha },
+    }] } },
+    '/actions/artifacts/700/zip': { status: 302, headers: { location: 'https://storage.example.test/slow' } },
+  });
+  assert.equal(result.status, 1, result.stdout);
+  assert.deepEqual(log.filter(line => line.startsWith('STORAGE')), [
+    'STORAGE timeout 30000 elapsed 30000', 'STORAGE timeout 1000 elapsed 31000',
+  ]);
+  assert.match(result.stderr, /Publisher deadline reached while reading execution subject/);
+  assert.equal(checkWrites, 0);
 });
 
 void test('#137 a skipped draft controller creates a queued canonical check on the exact head', t => {

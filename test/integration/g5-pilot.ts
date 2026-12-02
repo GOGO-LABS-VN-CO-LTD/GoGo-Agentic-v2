@@ -106,7 +106,7 @@ export async function upgradeLegacyPilot(admin: ConnectionPool, files: PilotFile
     await sql.query('SET LOCAL ROLE v2_owner');
     await sql.query(`CREATE TABLE public.v2_migration_history
       (ordinal integer PRIMARY KEY, name text NOT NULL UNIQUE, digest text NOT NULL)`);
-    const through = migrations.indexOf('0052_telegram_open_recovery.sql');
+    const through = migrations.indexOf('0053_telegram_binding.sql');
     for (const [index, name] of migrations.slice(0, through + 1).entries()) {
       const script = await readFile(new URL('../../migrations/' + name, import.meta.url), 'utf8');
       await sql.query(script);
@@ -179,9 +179,9 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
   assert.deepEqual(first.head, genesis);
   const ledger = () => inspect('SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal');
   const original = await ledger();
-  assert.equal(original.rows.at(-3)?.name, '0051_g5_owner_approval.sql');
-  assert.equal(original.rows.at(-2)?.name, '0052_telegram_open_recovery.sql');
-  assert.equal(original.rows.at(-1)?.name, '0054_g5_worker_key_pin.sql');
+  assert.deepEqual(original.rows.slice(-4).map(row => row.name), [
+    '0051_g5_owner_approval.sql', '0052_telegram_open_recovery.sql', '0053_telegram_binding.sql', '0054_g5_worker_key_pin.sql',
+  ]);
   const state = () => inspect(`SELECT is_open,watermark::text,head,registry_incarnation,brain_inventory_proof_id
     FROM v2.recovery_gate WHERE singleton`);
   const gate = await state();

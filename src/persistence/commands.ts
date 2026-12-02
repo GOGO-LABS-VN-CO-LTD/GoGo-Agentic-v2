@@ -36,7 +36,8 @@ import type { PlanReviewAuthority } from '../planning/critique-ledger.ts';
 import { followsCritiqueAncestor, readPlanCritique, requirePlanCritique } from '../planning/critique-ledger.ts';
 import { planQuestion, planQuestionReference, reviewButtons, reviewDeadline, ReviewResponse, ReviewTicket,
   ReviewToken, sameResponse } from '../planning/owner-review.ts';
-import { recordTelegramUpdate } from './telegram-poll.ts';
+import { PolicyDenied } from './policy.ts';
+import { recordTelegramUpdate, TelegramTicketDenied } from './telegram-poll.ts';
 import type { TelegramPollUpdate } from './telegram-poll.ts';
 import { appendUsage } from './usage.ts';
 import { LaunchFailure } from '../contracts/cli.ts';
@@ -686,7 +687,7 @@ export class Commands {
 
   async #authorizeCommand(sql: Sql, context: TenantContext, command: Command, purpose: string,
     head: z.infer<typeof HeadSchema> | undefined, proof: OrderedProof | undefined, finishingReasoning: boolean,
-    replay: Event | undefined, requestHash: string) {
+    replay: Event | undefined, requestHash: string, telegramUpdate?: TelegramPollUpdate) {
     const { path, expectedRevision, correlationId } = command;
     const prepared: PreparedCommand = {};
     const answer = command.kind === 'goal_control' && command.control.kind === 'answer' ? command.control : undefined;
@@ -729,6 +730,7 @@ export class Commands {
     }
     const request = await ingressRequest(this.policy, context, operation, resource, purpose,
       { expectedRevision, correlationId, ...(approval && { approval }) });
+    let staleTicket: DomainDenial | undefined;
     await this.policy.gate.authorizeIn(sql, context, request, { kind: 'command', goalId: path.goalId, commandId: command.commandId }, {
       ...(replay && { commandReplay: { requestHash } }),
       recheck: async (_, decision) => {
@@ -746,7 +748,10 @@ export class Commands {
             return true;
           } catch (error) {
             if (error instanceof DomainDenial && ['owner_review_unavailable_or_consumed', 'review_topic_mismatch',
-              'owner_review_binding_mismatch'].includes(error.message)) return false;
+              'owner_review_binding_mismatch'].includes(error.message)) {
+              if (error.message !== 'review_topic_mismatch') staleTicket = error;
+              return false;
+            }
             throw error;
           }
         }
@@ -792,6 +797,12 @@ export class Commands {
           replayedDenyWatermark: snapshot.epoch.denyWatermark, grants: [grant, ...chain], revokedGrantIds: [],
         } };
       },
+    }).catch((error: unknown) => {
+      if (telegramUpdate && !telegramUpdate.redelivery && staleTicket
+          && error instanceof PolicyDenied && error.code === 'policy_sql_recheck_denied') {
+        throw new TelegramTicketDenied(staleTicket.message);
+      }
+      throw error;
     });
     return prepared;
   }
@@ -869,7 +880,7 @@ export class Commands {
     const replay = saved?.request_hash === requestHash && saved.actor_id === subject.actorId && saved.principal_id === subject.principalId
       ? EventSchema.parse(saved.body) : undefined;
     const prepared = command.kind === 'workflow_block' ? undefined
-      : await this.#authorizeCommand(sql, context, command, purpose, head, proof, finishingReasoning, replay, requestHash);
+      : await this.#authorizeCommand(sql, context, command, purpose, head, proof, finishingReasoning, replay, requestHash, telegramUpdate);
     requireContext(context, command.path.scope, context.scopeEpoch);
     if (environmentId && (command.kind === 'create_goal' ? command.goal.environmentId !== environmentId
       : (await sql.query(`SELECT 1 FROM v2.goals WHERE (scope_id,goal_id)=($1,$2) AND body->>'environmentId'=$3`,

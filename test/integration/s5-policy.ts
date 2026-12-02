@@ -184,7 +184,7 @@ export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_recor
   'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
   'replan_resolutions', 'replan_triggers', 'scheduler_claims', 'scheduler_turns', 'skill_versions', 'task_fences',
-  'telegram_polls', 'telegram_updates', 'tool_enablement', 'tool_manifests', 'usage_ledger',
+  'telegram_bindings', 'telegram_polls', 'telegram_updates', 'tool_enablement', 'tool_manifests', 'usage_ledger',
   'usage_reservations', 'v1_import_history', 'workflow_steps'] as const;
 const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'reasoning_content.stage': 'observed',
   'reasoning_turns.stage': 'prepared', 'brain_turn_records.outcome': 'ok', 'effect_receipts.status': 'confirmed',
@@ -215,6 +215,13 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     else if (NULLS.has(key) || (!column.notnull && !['lease_id', 'lease_epoch', 'task_id'].includes(name))) row[name] = null;
     else if (key === 'v1_import_history.receipt') row[name] = { disposition: 'history_only' };
     else if (name === 'goal_id') row[name] = goalId;
+    else if (key === 'telegram_bindings.binding_id') row[name] = `${goalId}-telegram-binding${suffix}`;
+    else if (table === 'telegram_bindings' && name === 'environment_id') row[name] = fixtureDeployment.environmentId;
+    else if (table === 'telegram_bindings' && name === 'bot_id') row[name] = goalId === 's5-gogo-goal' ? '1001' : '1002';
+    else if (key === 'telegram_bindings.chat_id') row[name] = '-2001';
+    else if (key === 'telegram_bindings.topic_id') row[name] = '301';
+    else if (key === 'telegram_bindings.allowed_user_ids') row[name] = ['401'];
+    else if (key === 'telegram_bindings.active') row[name] = true;
     // Each product has its own bot; its ledger rows reference the same poll.
     else if (name === 'bot_id') row[name] = `s5-bot-${goalId}${suffix}`;
     // The Goal's own create command is the inbox/outbox parent every seeded scope already holds.
@@ -493,6 +500,7 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   scopes: rule(none), skill_versions: rule(workers), source_acl: rule(none), sources: acl,
   task_fences: rule(goalReaders, command), tool_enablement: rule(workers), tool_manifests: rule(workers),
   // Matrix sessions have no Telegram channel or bot binding, so RLS filters every granted operation.
+  telegram_bindings: rule(rows([])),
   telegram_polls: rule(rows([]), insert([]), update([])), telegram_updates: rule(rows([]), insert([])),
   // Only the owner-review reset function writes this audit. v2_app has no direct table privileges.
   telegram_poll_resets: rule(none),

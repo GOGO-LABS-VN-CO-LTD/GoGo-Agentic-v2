@@ -171,7 +171,7 @@ export class OwnerReview {
     const telegram = context.telegram ?? deny('review_topic_mismatch');
     const opening = 'command' in input;
     await this.authorizeTelegram(context, path, opening ? 'telegram.command.goal-review' : 'telegram.command.goal-approve');
-    const commandId = telegramReviewCommandId(telegram.botId, updateId);
+    const commandId = telegramReviewCommandId(telegram.botId, updateId, poll?.generation);
     const correlationId = canonicalDigest({ path, telegram, session: context.sessionId, epoch: context.scopeEpoch, input, commandId });
     const saved = () => this.broker.run(context, access, async sql => {
       if (!await this.#matchesGoalOwner(sql, context, path)) return deny('goal_owner_required');
@@ -477,3 +477,5 @@ export function gogoGoal(reviews: ReviewIngress, context: TenantContext, argv: r
   const exactDigest = confirmation === '-' && (kind === 'answer' || kind === 'answer_text') ? null : digest.parse(confirmation);
   return reviews.respond(context, path, reviewId, response, { kind: 'cli', digest: exactDigest, task: verb === 'approve-node' });
 }
+
+export { callbackData as telegramReviewCallbackData };

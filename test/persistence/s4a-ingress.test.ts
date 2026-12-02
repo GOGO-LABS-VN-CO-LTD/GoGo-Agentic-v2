@@ -127,7 +127,8 @@ async function telegramOnceFixture({ committed = false, product = gogo, verify =
   let grantActive = true;
   const f = await harness(telegram, { grant: true, grantAction: 'open', query: sql => {
     if (sql.includes('pg_try_advisory_lock')) return [{ acquired: true }];
-    if (sql.includes("SET state='open'")) return [{ next_offset: offset, epoch: String(++epoch) }];
+    if (sql.includes("SET state='open'")) return [{ next_offset: offset, epoch: String(++epoch), generation: '0' }];
+    if (sql.includes("SET state='conflict'")) return [{}];
     if (sql.includes('SET state=$3') || sql.includes('INSERT INTO v2.telegram_polls')) return [{}];
     if (sql.includes('FROM v2.telegram_updates')) return committed ? [{ disposition: 'command', event_id: event.eventId }] : [];
     if (sql.includes('SET next_offset=')) return [];
@@ -158,7 +159,8 @@ void test('G4A1 F-01 Telegram once rechecks the command grant on ledger redelive
 
 void test('G4A1 F-01 Telegram once rechecks correlation on ledger redelivery', async () => {
   const f = await telegramOnceFixture({ committed: true });
-  await assert.rejects(f.run('other-telegram-session'), /telegram_replay_binding_mismatch/);
+  await assert.rejects(f.run('other-telegram-session'), /telegram_poll_cursor_conflict/);
+  assert.ok(f.writes.some(sql => sql.includes("SET state='conflict'")));
 });
 
 void test('G4A1 F-02 Telegram once respects the host topic and product for a fresh command', async () => {

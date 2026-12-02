@@ -12,6 +12,20 @@ The [foundation records](docs/README.md) cover the TypeScript workspace, offline
 Blacksmith runs candidate CI, including `scope`, `v2`, the eight shards in `tools/ci-shards.ts` and the `integration` aggregate.
 On pull requests, CI uses the changed paths to select checks for the candidate SHA. ADRs, `dev/` and root Markdown other than `README.md` can skip both checks. Other docs and unit-test-only changes run `v2`. Runtime, CI and unclassified changes also run all integration shards. The `integration` check reports success for a scope-approved skip. Pushes to `develop` or `master` and manual dispatches select the full suite. See [ADR 0002](docs/adr/0002-workspace-and-ci.md).
 
+### G4 Telegram cursor recovery
+
+A trusted host preload configures the Telegram binding for the Owner. Use
+`once` for polling and `reset <expected-offset> <target-offset> "<reason>"`
+to recover a lane in `conflict` after checking the cause and target offset.
+
+```sh
+NODE_OPTIONS="--import=tsx --import=/path/to/trusted-telegram-deployment.mjs" \
+  npm run telegram -- reset 102 89 "Verified Telegram update ID rollover"
+```
+
+The reset records the Owner identity, timestamp, offsets and reason, and bumps
+the poll epoch. A lower target starts a new update ID generation.
+
 ### G5 sandbox execution on the executor host
 
 Run the execution entry as `gogo-exec`. A trusted Node preload registers an

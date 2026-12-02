@@ -5,7 +5,7 @@ import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
 import { deny } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
 import type { TelegramPollUpdate } from '../persistence/telegram-poll.ts';
-import { telegramReviewReplay } from './review-ingress.ts';
+import { telegramReviewCallbackData, telegramReviewReplay } from './review-ingress.ts';
 import type { OwnerReview } from './review-ingress.ts';
 
 const sender = z.object({ id: z.int().positive(), is_bot: z.boolean() });
@@ -37,7 +37,7 @@ export interface TelegramReplaySource {
   botId: string;
   botUsername: string;
   reviewRef: string;
-  resolve(address: TelegramAddress): Promise<{ context: TenantContext; path: GoalPath }>;
+  resolve(address: TelegramAddress): Promise<{ context: TenantContext; path: GoalPath } | null>;
 }
 
 export class TelegramReplay {
@@ -46,20 +46,34 @@ export class TelegramReplay {
   async dispatch(envelope: unknown, poll?: TelegramPollUpdate) {
     const origin = botOrigin.safeParse(envelope).data;
     if ((origin?.callback_query ?? origin?.message)?.from.is_bot) return { ignored: 'bot_origin' } as const;
-    const { from, message, callbackData, text, updateId } = update.parse(envelope);
+    const parsed = update.safeParse(envelope);
+    if (!parsed.success) {
+      if (poll) return { ignored: 'rejected' } as const;
+      throw parsed.error;
+    }
+    const { from, message, callbackData, text, updateId } = parsed.data;
     if (from.is_bot) return { ignored: 'bot_origin' } as const;
 
     if (text !== null && text !== `/goal-review@${this.source.botUsername} ${this.source.reviewRef}`) {
+      if (poll) return { ignored: 'rejected' } as const;
       return deny('unsupported_telegram_replay_command');
     }
-    return telegramReviewReplay(this.reviews, {
-      verify: async () => {
-        const address = TelegramAddressSchema.parse({ botId: this.source.botId, userId: String(from.id),
-          chatId: String(message.chat.id), topicId: String(message.message_thread_id) });
-        const { context, path } = await this.source.resolve(address);
-        if (!context.telegram || canonicalDigest(context.telegram) !== canonicalDigest(address)) return deny('review_topic_mismatch');
-        return { context, path, input: callbackData === null ? { command: '/goal-review' } : { callbackData }, updateId };
-      },
-    }, envelope, poll);
+    const address = TelegramAddressSchema.safeParse({ botId: this.source.botId, userId: String(from.id),
+      chatId: String(message.chat.id), topicId: String(message.message_thread_id) });
+    if (!address.success) {
+      if (poll) return { ignored: 'rejected' } as const;
+      throw address.error;
+    }
+    const binding = await this.source.resolve(address.data);
+    if (!binding?.context.telegram || canonicalDigest(binding.context.telegram) !== canonicalDigest(address.data)) {
+      if (poll) return { ignored: 'rejected' } as const;
+      return deny('review_topic_mismatch');
+    }
+    if (poll && callbackData !== null && !telegramReviewCallbackData.safeParse(callbackData).success) {
+      return { ignored: 'rejected' } as const;
+    }
+    const input = callbackData === null ? { command: '/goal-review' } : { callbackData };
+    const gateway = { verify: () => Promise.resolve({ ...binding, input, updateId }) };
+    return telegramReviewReplay(this.reviews, gateway, envelope, poll);
   }
 }

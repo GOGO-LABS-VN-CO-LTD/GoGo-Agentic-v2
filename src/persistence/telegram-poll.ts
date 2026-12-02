@@ -7,35 +7,41 @@ import type { ConnectionBroker, ConnectionPool, Sql } from './postgres.ts';
 
 const access = { purpose: 'owner-review', action: 'read' } as const;
 const offset = z.coerce.number().pipe(z.int().nonnegative());
-const receipt = z.object({ disposition: z.enum(['bot_origin', 'command']), event_id: z.string().nullable() });
+const receipt = z.object({ disposition: z.enum(['bot_origin', 'rejected', 'command']), event_id: z.string().nullable() });
+type DiscardDisposition = Exclude<z.infer<typeof receipt>['disposition'], 'command'>;
 
-export type TelegramPollUpdate = { botId: string; epoch: string; updateId: number };
+type Lease = { offset: number; epoch: string; generation: string };
+export type TelegramPollUpdate = Omit<Lease, 'offset'> & { botId: string; updateId: number };
+export type TelegramPollReset = { expectedOffset: number; targetOffset: number; reason: string };
 
-export function telegramReviewCommandId(botId: string, updateId: number) {
-  return canonicalDigest({ source: 'telegram-review-replay', botId, updateId });
+export function telegramReviewCommandId(botId: string, updateId: number, generation = '0') {
+  return canonicalDigest({ source: 'telegram-review-replay', botId, updateId, ...(generation !== '0' && { generation }) });
 }
 
-export async function recordTelegramUpdate(sql: Sql, context: TenantContext, update: TelegramPollUpdate, event?: Event) {
+export async function recordTelegramUpdate(sql: Sql, context: TenantContext, update: TelegramPollUpdate, result: Event | DiscardDisposition) {
   requireTransaction(sql);
-  const { botId, epoch, updateId } = update;
-  if (context.telegram?.botId !== botId || (event && event.commandId !== telegramReviewCommandId(botId, updateId))) {
+  const { botId, epoch, generation, updateId } = update;
+  const event = typeof result === 'string' ? null : result;
+  const disposition = typeof result === 'string' ? result : 'command';
+  if (context.telegram?.botId !== botId || (event && event.commandId !== telegramReviewCommandId(botId, updateId, generation))) {
     throw new Error('telegram_poll_binding_mismatch');
   }
   const advanced = await sql.query(`UPDATE v2.telegram_polls SET next_offset=$3
-    WHERE bot_id=$1 AND epoch=$2 AND state='ready' AND next_offset <= $4`, [botId, epoch, updateId + 1, updateId]);
+    WHERE bot_id=$1 AND epoch=$2 AND state='ready' AND next_offset <= $4 AND generation=$5`,
+    [botId, epoch, updateId + 1, updateId, generation]);
   if (advanced.rowCount !== 1) {
-    const prior = await readUpdate(sql, botId, updateId);
-    if (prior && prior.disposition === (event ? 'command' : 'bot_origin') && prior.event_id === (event?.eventId ?? null)) return;
+    const prior = await readUpdate(sql, botId, generation, updateId);
+    if (prior && prior.disposition === disposition && prior.event_id === (event?.eventId ?? null)) return;
     throw new Error('telegram_poll_cursor_conflict');
   }
-  await sql.query(`INSERT INTO v2.telegram_updates (bot_id,update_id,scope_id,disposition,goal_id,command_id,event_id)
-    VALUES ($1,$2,$3,$4,$5,$6,$7)`, [botId, updateId, scopeKey(context.principal.scope), event ? 'command' : 'bot_origin',
-    event?.path.goalId ?? null, event?.commandId ?? null, event?.eventId ?? null]);
+  await sql.query(`INSERT INTO v2.telegram_updates (bot_id,update_id,scope_id,disposition,goal_id,command_id,event_id,generation)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [botId, updateId, scopeKey(context.principal.scope), disposition,
+    event?.path.goalId ?? null, event?.commandId ?? null, event?.eventId ?? null, generation]);
 }
 
-async function readUpdate(sql: Sql, botId: string, updateId: number) {
-  const { rows } = await sql.query('SELECT disposition,event_id FROM v2.telegram_updates WHERE (bot_id,update_id)=($1,$2)',
-    [botId, updateId]);
+async function readUpdate(sql: Sql, botId: string, generation: string, updateId: number) {
+  const { rows } = await sql.query('SELECT disposition,event_id FROM v2.telegram_updates WHERE (bot_id,generation,update_id)=($1,$2,$3)',
+    [botId, generation, updateId]);
   return rows[0] && receipt.parse(rows[0]);
 }
 
@@ -49,25 +55,32 @@ export class TelegramPoll {
     this.#botId = context.telegram.botId;
   }
 
-  async run<T>(work: (poll: { offset: number; epoch: string }) => Promise<T>): Promise<T> {
+  async #withLock<T>(work: () => Promise<T>): Promise<T> {
     const lock = await this.pool.connect();
     try {
       const { rows } = await lock.query("SELECT pg_try_advisory_lock(hashtextextended('telegram-poll:' || $1,0)) AS acquired",
         [this.#botId]);
       if (rows[0]?.acquired !== true) throw new Error('telegram_poll_busy');
-      const lease = await this.broker.run(this.context, access, async sql => {
-        await sql.query('INSERT INTO v2.telegram_polls (bot_id,scope_id) VALUES ($1,$2) ON CONFLICT (bot_id) DO NOTHING',
-          [this.#botId, scopeKey(this.context.principal.scope)]);
-        const { rows } = await sql.query(`UPDATE v2.telegram_polls SET state='open',epoch=epoch+1
-          WHERE bot_id=$1 AND state='ready' RETURNING next_offset,epoch::text`, [this.#botId]);
-        if (!rows[0]) throw new Error('telegram_poll_unresolved');
-        return { offset: offset.parse(rows[0].next_offset), epoch: z.string().parse(rows[0].epoch) };
-      });
-      return await work(lease);
+      return await work();
     } finally {
       // Closing the dedicated connection releases the session lock on every exit path.
       lock.release(true);
     }
+  }
+
+  run<T>(work: (poll: Lease) => Promise<T>): Promise<T> {
+    return this.#withLock(async () => {
+      const lease = await this.broker.run(this.context, access, async sql => {
+        await sql.query('INSERT INTO v2.telegram_polls (bot_id,scope_id) VALUES ($1,$2) ON CONFLICT (bot_id) DO NOTHING',
+          [this.#botId, scopeKey(this.context.principal.scope)]);
+        const { rows } = await sql.query(`UPDATE v2.telegram_polls SET state='open',epoch=epoch+1
+          WHERE bot_id=$1 AND state='ready' RETURNING next_offset,epoch::text,generation::text`, [this.#botId]);
+        if (!rows[0]) throw new Error('telegram_poll_unresolved');
+        return { offset: offset.parse(rows[0].next_offset), epoch: z.string().parse(rows[0].epoch),
+          generation: z.string().parse(rows[0].generation) };
+      });
+      return work(lease);
+    });
   }
 
   async finishRequest(poll: { offset: number; epoch: string }, state: 'success' | 'rejected' | 'conflict') {
@@ -80,11 +93,29 @@ export class TelegramPoll {
     });
   }
 
-  readUpdate(updateId: number) {
-    return this.broker.run(this.context, access, sql => readUpdate(sql, this.#botId, updateId));
+  async markCursorConflict(poll: Lease): Promise<never> {
+    await this.broker.run(this.context, access, async sql => {
+      const result = await sql.query(`UPDATE v2.telegram_polls SET state='conflict'
+        WHERE bot_id=$1 AND epoch=$2 AND state='ready'`, [this.#botId, poll.epoch]);
+      if (result.rowCount !== 1) throw new Error('telegram_poll_cursor_conflict');
+    });
+    throw new Error('telegram_poll_cursor_conflict');
   }
 
-  ignore(update: TelegramPollUpdate) {
-    return this.broker.run(this.context, access, sql => recordTelegramUpdate(sql, this.context, update));
+  reset({ expectedOffset, targetOffset, reason }: TelegramPollReset) {
+    return this.#withLock(() => this.broker.run(this.context, access, async sql => {
+      const { rows } = await sql.query('SELECT v2.reset_telegram_poll($1,$2,$3,$4)::text AS epoch',
+        [this.#botId, expectedOffset, targetOffset, reason]);
+      if (rows[0]?.epoch == null) throw new Error('telegram_poll_reset_refused');
+      return { status: 'reset', offset: targetOffset, epoch: z.string().parse(rows[0].epoch) };
+    }));
+  }
+
+  readUpdate(update: TelegramPollUpdate) {
+    return this.broker.run(this.context, access, sql => readUpdate(sql, this.#botId, update.generation, update.updateId));
+  }
+
+  discard(update: TelegramPollUpdate, disposition: DiscardDisposition) {
+    return this.broker.run(this.context, access, sql => recordTelegramUpdate(sql, this.context, update, disposition));
   }
 }

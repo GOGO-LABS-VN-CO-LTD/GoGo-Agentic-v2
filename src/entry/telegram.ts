@@ -1,21 +1,23 @@
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
 import { TelegramAddressSchema } from '../contracts/identity.ts';
 import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
-import { GoalPathSchema } from '../contracts/scope.ts';
+import { DomainDenial, GoalPathSchema } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
 import { Commands } from '../persistence/commands.ts';
 import { PolicyGate, PrincipalBroker } from '../persistence/policy.ts';
 import { TelegramPoll } from '../persistence/telegram-poll.ts';
+import type { TelegramPollReset } from '../persistence/telegram-poll.ts';
 import { OwnerReview } from '../planning/review-ingress.ts';
 import { TelegramReplay } from '../planning/telegram-replay.ts';
 import { getUpdates } from '../telegram/get-updates.ts';
 import { takeTelegramOnceConfig } from './telegram-config.ts';
 import type { TelegramOnceConfig } from './telegram-config.ts';
 
-export async function telegramOnce(config: TelegramOnceConfig) {
-  const { pool, journal, deployment, binding, transport } = config;
+async function telegramLane(config: TelegramOnceConfig) {
+  const { pool, journal, deployment, binding } = config;
   const address = TelegramAddressSchema.parse(binding.address);
   const path = GoalPathSchema.parse(binding.path);
   const addressDigest = canonicalDigest(address);
@@ -27,6 +29,17 @@ export async function telegramOnce(config: TelegramOnceConfig) {
   }, path.scope);
   const context = await principals.resolve(address, path.scope);
   const broker = principals.transactions;
+  return { address, path, pathDigest, matches, principals, broker, context, lane: new TelegramPoll(pool, broker, context) };
+}
+
+export async function telegramReset(config: TelegramOnceConfig, request: TelegramPollReset) {
+  const { lane } = await telegramLane(config);
+  return lane.reset(request);
+}
+
+export async function telegramOnce(config: TelegramOnceConfig) {
+  const { deployment, binding, transport } = config;
+  const { address, path, pathDigest, matches, principals, broker, context, lane } = await telegramLane(config);
   const policy = { gate: new PolicyGate(principals), grant: config.grant };
   const authority = { ...config.authority,
     verifyReviewTopic: async (context: TenantContext, target: GoalPath, sender: TelegramAddress) =>
@@ -43,13 +56,11 @@ export async function telegramOnce(config: TelegramOnceConfig) {
   const replay = new TelegramReplay(reviews, {
     botId: address.botId, botUsername: binding.botUsername, reviewRef: binding.reviewRef,
     resolve(sender) {
-      if (!matches(sender)) throw new Error('review_topic_mismatch');
-      return Promise.resolve({ context, path });
+      return Promise.resolve(matches(sender) ? { context, path } : null);
     },
   });
-  const lane = new TelegramPoll(pool, broker, context);
   return lane.run(async poll => {
-    const { offset, epoch } = poll;
+    const { offset, epoch, generation } = poll;
     const response = await getUpdates(transport, offset);
     await lane.finishRequest(poll, response.state);
     if (response.state !== 'success') throw new Error('telegram_poll_' + response.state);
@@ -59,17 +70,22 @@ export async function telegramOnce(config: TelegramOnceConfig) {
       const updateId = envelope.update_id;
       if (updateId <= previous) throw new Error('telegram_poll_batch_order');
       previous = updateId;
-      const prior = await lane.readUpdate(updateId);
-      if (prior?.disposition === 'bot_origin') {
+      const update = { botId: address.botId, epoch, generation, updateId };
+      const prior = await lane.readUpdate(update);
+      if (prior && prior.disposition !== 'command') {
         dispositions.push({ updateId, disposition: prior.disposition, eventId: prior.event_id });
         continue;
       }
-      if (!prior && updateId < offset) throw new Error('telegram_poll_cursor_conflict');
-      const update = { botId: address.botId, epoch, updateId };
-      const result = await replay.dispatch(envelope, update);
+      if (!prior && updateId < offset) return lane.markCursorConflict(poll);
+      const result = await replay.dispatch(envelope, update).catch((error: unknown) => {
+        if (prior && error instanceof DomainDenial && error.message === 'telegram_replay_binding_mismatch') {
+          return lane.markCursorConflict(poll);
+        }
+        throw error;
+      });
       if ('ignored' in result) {
-        if (prior) throw new Error('telegram_poll_cursor_conflict');
-        await lane.ignore(update);
+        if (prior) return lane.markCursorConflict(poll);
+        await lane.discard(update, result.ignored);
         dispositions.push({ updateId, disposition: result.ignored, eventId: null });
       } else {
         dispositions.push({ updateId, disposition: 'command', eventId: result.event.eventId });
@@ -79,11 +95,19 @@ export async function telegramOnce(config: TelegramOnceConfig) {
   });
 }
 
+const resetOffset = z.string().regex(/^\d+$/).transform(Number).pipe(z.int().nonnegative());
+const resetArgs = z.tuple([resetOffset, resetOffset, z.string().trim().min(1).max(512)]);
+
 async function main() {
-  if (process.argv.length !== 3 || process.argv[2] !== 'once') throw new Error('telegram_once_required');
+  const [command, ...args] = process.argv.slice(2);
+  const reset = command === 'reset' ? resetArgs.safeParse(args) : undefined;
+  if (reset && !reset.success) throw new Error('telegram_poll_reset_arguments');
+  if (!reset && (command !== 'once' || args.length)) throw new Error('telegram_once_required');
   const config = takeTelegramOnceConfig();
   try {
-    return await telegramOnce(config);
+    if (!reset) return await telegramOnce(config);
+    const [expectedOffset, targetOffset, reason] = reset.data;
+    return await telegramReset(config, { expectedOffset, targetOffset, reason });
   } finally {
     await config.pool.end();
   }

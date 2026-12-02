@@ -18,7 +18,7 @@ function fixture(): TelegramOnceConfig {
   const input = createInterface({ input: process.stdin, terminal: false });
   const messages = input[Symbol.asyncIterator]();
   const send = (message: unknown) => process.stdout.write(JSON.stringify(message) + '\n');
-  const db = postgresPool(process.env.V2_TELEGRAM_TEST_DB!, 2);
+  const db = postgresPool(process.env.V2_TELEGRAM_TEST_DB!, 2, { connectionTimeoutMillis: 3_000 });
   const directory = process.env.V2_TELEGRAM_TEST_JOURNAL!;
   const journal = new FileDenialJournal(directory, directory + '/head.json', Buffer.from(process.env.V2_TELEGRAM_TEST_JOURNAL_KEY!, 'hex'));
   const candidate = planAuthority().plan;

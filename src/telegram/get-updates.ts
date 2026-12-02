@@ -7,11 +7,11 @@ const reply = z.discriminatedUnion('ok', [
 ]);
 
 export type TelegramBotTransport = (request: {
-  method: 'getUpdates'; body: { offset: number; timeout: number };
+  method: 'getUpdates'; body: { offset: number; timeout: number; allowed_updates: ['message', 'callback_query'] };
 }) => Promise<{ status: number; body: unknown }>;
 
 export async function getUpdates(transport: TelegramBotTransport, offset: number) {
-  const response = await transport({ method: 'getUpdates', body: { offset, timeout: 30 } });
+  const response = await transport({ method: 'getUpdates', body: { offset, timeout: 30, allowed_updates: ['message', 'callback_query'] } });
   if (response.status === 409) return { state: 'conflict' } as const;
   if (response.status >= 500) throw new Error('telegram_poll_response_unresolved');
   const body = reply.parse(response.body);

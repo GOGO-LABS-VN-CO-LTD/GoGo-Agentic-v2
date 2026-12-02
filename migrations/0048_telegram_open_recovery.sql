@@ -6,10 +6,11 @@ CREATE OR REPLACE FUNCTION v2.guard_telegram_poll_cursor() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, v2, pg_temp AS $$
 BEGIN
   IF current_user = 'v2_owner' AND OLD.state IN ('conflict','open') AND NEW.state = 'ready'
-      AND NEW.epoch = OLD.epoch + 1 AND EXISTS (
+      AND NEW.epoch = OLD.epoch + 1 THEN
+    IF EXISTS (
         SELECT 1 FROM v2.telegram_poll_resets r
         WHERE (r.bot_id,r.epoch,r.from_offset,r.to_offset) = (OLD.bot_id,NEW.epoch,OLD.next_offset,NEW.next_offset)
-      ) THEN RETURN NEW;
+    ) THEN RETURN NEW; END IF;
   END IF;
   IF NEW.next_offset < OLD.next_offset OR NEW.generation <> OLD.generation
       OR (OLD.state = 'conflict' AND NEW IS DISTINCT FROM OLD)

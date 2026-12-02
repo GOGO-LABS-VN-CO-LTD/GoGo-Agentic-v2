@@ -428,7 +428,7 @@ const registryRecoveryCuts = {
   'recovery/046': { names: recovery046Migrations, manifest: recovery046Manifest, failure: 'recovery_046' },
   'recovery/047': { names: recovery047Migrations, manifest: recovery047Manifest, failure: 'recovery_047' },
   'recovery/048': { names: migrations, manifest: new Map([...recovery047Manifest,
-    ['0048_telegram_open_recovery.sql', 'f1f14ee8b3aaa1af7720b7333adb44b89d7e7f292cbaa2f465314a2886f9a155']]), failure: 'recovery_048' },
+    ['0048_telegram_open_recovery.sql', '2f547c75a6420bfaeeb2aeb3c9cd9401de30440d8baf7f9e562663c2d53b909c']]), failure: 'recovery_048' },
 } as const;
 
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys,

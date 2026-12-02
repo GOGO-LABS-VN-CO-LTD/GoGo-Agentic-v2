@@ -127,7 +127,7 @@ void test('an oversized slot-2 critique prompt returns context_prompt_too_large 
   const fail = () => assert.fail('oversized critique reached launch or persistence');
   const store = {
     context: authenticate('worker'),
-    load: () => Promise.resolve({ kind: 'ready' as const, turn, ownerTask, prePlan: true }),
+    load: () => Promise.resolve({ kind: 'ready' as const, turn, ownerTask, prePlan: true, skillDigests: [] }),
     evidence: <T>(_path: unknown, _args: unknown, _stage: unknown, signal: AbortSignal,
       consume: (items: readonly Collected[], signal: AbortSignal) => T | Promise<T>) => Promise.resolve(consume([item], signal)),
     deliverNotice: () => Promise.resolve(false),

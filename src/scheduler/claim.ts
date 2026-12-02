@@ -80,7 +80,8 @@ async function findClaim(sql: Sql, scope: Queue['path']['scope'], requestId: str
 }
 
 export class Scheduler {
-  constructor(private readonly broker: ConnectionBroker) {}
+  constructor(private readonly broker: ConnectionBroker,
+    private readonly checkClaim?: (sql: Sql) => Promise<void>) {}
 
   claim(context: TenantContext, input: SchedulerRequest, requestId: string): Promise<SchedulerClaim | null> {
     requireWorker(context);
@@ -100,7 +101,9 @@ export class Scheduler {
       if (prior) {
         const queue = queues.find(queue => samePlan(queue.path, prior.path)
           && queue.planDigest === prior.planDigest && queue.scopeEpoch === prior.scopeEpoch);
-        return queue && (await currentPlan(sql, context, queue))?.approvalId === prior.approvalId ? prior : null;
+        if (!queue || (await currentPlan(sql, context, queue))?.approvalId !== prior.approvalId) return null;
+        await this.checkClaim?.(sql);
+        return prior;
       }
 
       const ordered = queues.toSorted((a, b) => a.path.goalId < b.path.goalId ? -1 : 1);
@@ -117,6 +120,7 @@ export class Scheduler {
         if (!candidate) continue;
         const task = await nextTask(sql, candidate.plan, planDigest);
         if (!task) continue;
+        await this.checkClaim?.(sql);
         await sql.query(`INSERT INTO v2.scheduler_claims
           (scope_id,goal_id,plan_id,task_id,plan_digest,scope_epoch,approval_id,request_id)
           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [...goalKey(path), path.planId, task.path.taskId,
@@ -139,7 +143,9 @@ export class Scheduler {
       if (!saved || !sameTask(saved.path, claim.path) || saved.planDigest !== claim.planDigest
           || saved.scopeEpoch !== claim.scopeEpoch || saved.approvalId !== claim.approvalId) return false;
       const completed = await completedTasks(sql, current.plan, claim.planDigest, claim.path.taskId);
-      return !completed.has(claim.path.taskId);
+      if (completed.has(claim.path.taskId)) return false;
+      await this.checkClaim?.(sql);
+      return true;
     });
   }
 }

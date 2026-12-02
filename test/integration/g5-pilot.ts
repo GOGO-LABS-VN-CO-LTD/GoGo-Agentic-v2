@@ -33,14 +33,14 @@ export async function pilotFiles(t: TestContext, adminUrl: string) {
     await writeFile(path, content, { mode: 0o600 });
     return path;
   }
-  const binding = async (role: 'owner' | 'worker', name: string = role, prefix = name) => {
+  const binding = async (role: 'owner' | 'worker', name: string = role, prefix = name,
+    pair = generateKeyPairSync('ed25519')) => {
     const channel = role === 'owner' ? 'cli' : 'worker';
     const subject = { actorId: name + '-actor', principalId: name + '-principal' };
     const externalId = name + '-external';
     const claims = { channel, externalId, sessionId: role + '-session', subject, scope,
       environmentId: deployment.environmentId, policyDigest: deployment.policyDigest,
       expiresAt: new Date(Date.now() + 15 * 60_000).toISOString() };
-    const pair = generateKeyPairSync('ed25519');
     const signature = sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), pair.privateKey).toString('base64url');
     return { subject, externalId, epoch: 1,
       proofFile: await file(prefix + '.json', JSON.stringify({ claims, signature })),
@@ -59,11 +59,12 @@ export async function pilotFiles(t: TestContext, adminUrl: string) {
     url.password = randomBytes(24).toString('hex');
     database[use] = await file(use + '.dsn', url.href);
   }
+  const ownerKey = generateKeyPairSync('ed25519');
   const config = {
-    ...deployment, scope, identities: { owner: await binding('owner'), worker: await binding('worker') },
+    ...deployment, scope, identities: { owner: await binding('owner', 'owner', 'owner', ownerKey), worker: await binding('worker') },
     database, custody, inventory: { artifact, signature },
   };
-  return { directory, config, file, binding, testPinPath, async run(this: void,
+  return { directory, config, file, binding, testPinPath, ownerKey, async run(this: void,
     command: 'commission' | 'doctor', temporal: PilotConfig['temporal'],
     overrides: Partial<Pick<PilotConfig, 'identities' | 'inventory'>> = {}, pinPath = testPinPath) {
     const inputs = command === 'doctor' ? {
@@ -91,7 +92,7 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
   assert.deepEqual(first.head, genesis);
   const ledger = () => inspect('SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal');
   const original = await ledger();
-  assert.equal(original.rows.at(-1)?.name, '0050_g5_owner_key_pin_rls.sql');
+  assert.equal(original.rows.at(-1)?.name, '0051_g5_owner_approval.sql');
   const state = () => inspect(`SELECT is_open,watermark::text,head,registry_incarnation,brain_inventory_proof_id
     FROM v2.recovery_gate WHERE singleton`);
   const gate = await state();
@@ -144,11 +145,17 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
   assert.equal(doctor.environmentId, config.environmentId);
   assert.equal(doctor.policyDigest, config.policyDigest);
   assert.deepEqual(doctor.scope, scope);
+  assert.deepEqual(await run('doctor', temporal, {
+    identities: { ...config.identities, owner: { ...config.identities.owner, publicKeyFile: undefined } },
+  }), doctor);
 
   await t.test('Fable F-02 doctor and commission reject another key for the same Owner', async () => {
     const replacement = await files.binding('owner', 'owner', 'replacement-key');
     const overrides = { identities: { ...config.identities, owner: replacement } };
     await assert.rejects(run('doctor', temporal, overrides), /owner_key_pin/u);
+    await assert.rejects(run('doctor', temporal, {
+      identities: { ...config.identities, owner: { ...replacement, publicKeyFile: undefined } },
+    }), /owner_credential/u);
     await assert.rejects(run('commission', temporal, overrides), /owner_key_pin/u);
     assert.deepEqual(await run('doctor', temporal), doctor);
   });
@@ -166,6 +173,26 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
         await sql.query("UPDATE v2.g5_owner_key_pin SET spki_digest=repeat('0',64)");
       }), /permission denied/u);
     } finally { await observer.end(); }
+  });
+
+  await t.test('Owner pin catalog and RLS expose SELECT only to the control and doctor logins', async () => {
+    const table = 'v2.g5_owner_key_pin';
+    const logins = ['g5_control', 'g5_doctor', 'g5_exec_app', 'v2_app'];
+    const { rows } = await inspect(`SELECT login,
+      has_column_privilege(login, $1, 'spki', 'SELECT') AS read,
+      has_any_column_privilege(login, $1, 'INSERT') AS insert,
+      has_any_column_privilege(login, $1, 'UPDATE') AS update,
+      has_table_privilege(login, $1, 'DELETE') AS delete
+      FROM unnest($2::text[]) AS roles(login)`, [table, logins]);
+    assert.deepEqual(rows, logins.map((login, i) => ({ login, read: i < 2, insert: false, update: false, delete: false })));
+    const control = postgresPool((await readFile(config.database.control!, 'utf8')).trim(), 1);
+    try {
+      await withConnection(control, async sql => {
+        const { rows } = await sql.query(`SELECT spki FROM v2.g5_owner_key_pin WHERE singleton AND environment_id=$1`,
+          [config.environmentId]);
+        assert.deepEqual(rows, [{ spki: files.ownerKey.publicKey.export({ format: 'der', type: 'spki' }) }]);
+      });
+    } finally { await control.end(); }
   });
 
   const app = postgresPool((await readFile(config.database.app, 'utf8')).trim(), 1);

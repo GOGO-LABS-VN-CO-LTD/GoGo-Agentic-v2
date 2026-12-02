@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash, createHmac, generateKeyPairSync, pbkdf2Sync, sign } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import { tmpdir, userInfo } from 'node:os';
@@ -8,7 +9,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import pg from 'pg';
 import { parse } from 'yaml';
-import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, canonicalize, sha256 } from '../../src/contracts/digests.ts';
 import { verifyG5OwnerApproval } from '../../src/persistence/g5-owner-key.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { PERSISTENCE_DB } from '../../src/temporal/topology.ts';
@@ -82,7 +83,8 @@ void test('Fable F-02 commission retry checks the stored pin before writing bind
       rows = [{ environment_id: config.environmentId, policy_digest: config.policyDigest }];
     }
     if (statement.startsWith('INSERT INTO v2.g5_owner_key_pin')) {
-      assert.deepEqual(args, [config.environmentId, sha256(candidate.export({ type: 'spki', format: 'der' }))]);
+      const spki = candidate.export({ type: 'spki', format: 'der' });
+      assert.deepEqual(args, [config.environmentId, sha256(spki), spki]);
     }
     if (statement.startsWith('SELECT spki_digest')) rows = [{ spki_digest: '0'.repeat(64) }];
     return Promise.resolve({ rows, rowCount: rows.length });
@@ -99,20 +101,25 @@ void test('Fable F-02 doctor checks the stored pin before resolving the configur
     await readPilotSecret(config.custody.keyFile));
   await journal.initialize();
   const trusted = await verifiedIdentity({ ...config, temporal }, 'owner');
-  const pin = sha256(trusted.key.export({ type: 'spki', format: 'der' }));
+  const spki = trusted.key.export({ type: 'spki', format: 'der' });
   const owner = await binding('owner', 'owner', 'doctor-replacement-key');
   const app = fixturePool(statement => {
     assert.match(statement, /AS app_only/u);
     return Promise.resolve({ rows: [{ app_only: true }], rowCount: 1 });
   });
   const observer = fixturePool(statement => {
-    const rows = statement.startsWith('SELECT spki_digest') ? [{ spki_digest: pin }]
+    const rows = statement.startsWith('SELECT spki,') ? [{ spki, spki_digest: sha256(spki) }]
+      : statement.startsWith('SELECT spki_digest') ? [{ spki_digest: sha256(spki) }]
       : [{ is_open: true, sequence: genesis.sequence, hash: genesis.hash, pending: false, restore_required: false,
         proof: 'd29195b7-b667-4960-9b02-2d3b41b2ef44', incarnation: '1' }];
     return Promise.resolve({ rows, rowCount: 1 });
   });
   await assert.rejects(readPilotReadiness({ ...config, temporal, identities: { ...config.identities, owner } }, app, observer),
     /owner_key_pin/u);
+  await assert.rejects(readPilotReadiness({ ...config, temporal,
+    identities: { ...config.identities, owner: { ...owner, publicKeyFile: undefined } },
+  }, app, observer),
+    /owner_credential/u);
 });
 
 void test('Fable F-02 readiness rejects a valid signature with excessive expiry and unsafe public key files', async t => {
@@ -190,6 +197,48 @@ void test('Fable F-04 rejects every custody path under ~/work and symlink aliase
       await assert.rejects(requirePilotCustody({ ...config.custody, ...override }, account), /custody_path/u);
     }
   }
+});
+
+void test('custody rejects the VM shared work root and a symlink to its resolved target', async t => {
+  const { directory: homedir, config } = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime');
+  const shared = join(homedir, 'vm-share');
+  const alias = join(homedir, 'vm-alias');
+  await mkdir(shared);
+  await symlink(shared, alias);
+  const executionWork = '/Users/gogo-exec/work';
+  const resolvePath = (path: string) => realpath(path === executionWork ? shared : path);
+  const account = { ...userInfo(), homedir };
+  await requirePilotCustody(config.custody, account, resolvePath);
+  const keyFile = join(shared, 'fixture.key');
+  await writeFile(keyFile, 'fixture', { mode: 0o600 });
+  for (const override of [{ directory: alias }, { keyFile: join(alias, 'fixture.key') },
+    { witness: join(alias, 'missing-witness') }]) {
+    await assert.rejects(requirePilotCustody({ ...config.custody, ...override }, account, resolvePath), /custody_path/u);
+  }
+  await assert.rejects(requirePilotCustody({ ...config.custody, directory: executionWork }, account, resolvePath),
+    /custody_path/u);
+});
+
+void test('Fable P3 the runbook signs the exact canonical bytes checked by CLI approval', async t => {
+  const { file } = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime');
+  const pair = generateKeyPairSync('ed25519');
+  const keyFile = await file('runbook-fixture.pem', pair.privateKey.export({ type: 'pkcs8', format: 'pem' }));
+  const runbook = await readFile(new URL('../../docs/g5-host-runbook.md', import.meta.url), 'utf8');
+  const script = runbook.match(/node[^\n]+<<'NODE'\n([\s\S]*?)\nNODE/u)?.[1];
+  assert.ok(script);
+  const expected = { goalId: 'runbook-fixture', reviewId: 'd29195b7-b667-4960-9b02-2d3b41b2ef44', planDigest: 'a'.repeat(64) };
+  const expiresAt = new Date(Date.now() + 120_000).toISOString();
+  const output = execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '--eval', script], {
+    cwd: new URL('../../', import.meta.url), encoding: 'utf8',
+    env: { ...process.env, GOAL_ID: expected.goalId, REVIEW_ID: expected.reviewId, PLAN_DIGEST: expected.planDigest,
+      REVIEW_EXPIRES_AT: expiresAt, OWNER_KEY_FILE: keyFile },
+  });
+  const claims = { ...expected, expiresAt };
+  const signature = sign(null, Buffer.from(sha256(canonicalize(1, claims)), 'ascii'), pair.privateKey).toString('base64url');
+  assert.deepEqual(JSON.parse(output), { expiresAt, signature });
+  const pin = sha256(pair.publicKey.export({ type: 'spki', format: 'der' }));
+  const sql: Sql = { query: () => Promise.resolve({ rows: [{ spki_digest: pin }], rowCount: 1 }) };
+  await verifyG5OwnerApproval(sql, 'pilot', pair.publicKey, expected, { claims, signature });
 });
 
 void test('Fable readPilotSecret rejects group mode, wrong UID and leaf symlink', async t => {

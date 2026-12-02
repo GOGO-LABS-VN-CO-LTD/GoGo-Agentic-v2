@@ -28,9 +28,10 @@ import { ownerContext, workerContext } from '../integration/temporal-fixture.ts'
 const root = mkdtempSync(join(tmpdir(), 'g5-dispatch-'));
 after(() => rmSync(root, { recursive: true, force: true }));
 const repository = join(root, 'repo');
-execFileSync('git', ['clone', '--quiet', '--shared', '--no-checkout', '.', repository]);
+execFileSync('git', ['init', '--quiet', '--initial-branch=main', '--object-format=sha1', repository]);
+execFileSync('git', ['-C', repository, '-c', 'user.name=Pilot fixture', '-c', 'user.email=fixture@example.invalid',
+  'commit', '--quiet', '--allow-empty', '--no-gpg-sign', '-m', 'Fixture sandbox base']);
 const baseSha = execFileSync('git', ['-C', repository, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-execFileSync('git', ['-C', repository, 'update-ref', 'refs/heads/main', baseSha]);
 
 function identity(subject: typeof owner) {
   return { subject, externalId: subject.actorId, epoch, proofFile: 'unused', publicKeyFile: 'unused' };

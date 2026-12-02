@@ -353,8 +353,8 @@ export async function g5PilotDispatchCase(t: TestContext) {
         WHERE scope_id=$1 AND kind='revoke_grant' AND target_id=ANY($2::text[]) ORDER BY target_id`, [key, grantIds])).rows,
       grantIds.map(target_id => ({ kind: 'revoke_grant', target_id })));
       await assert.rejects(awaitClaim(), /BLOCKED dispatch\/repository/u);
-      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-      t.diagnostic(JSON.stringify({ sha, command: 'npm run test:temporal-lifecycle:it', verdict: 'PASS-after',
+      t.diagnostic(JSON.stringify({ sha: process.env.CANDIDATE_SHA ?? null, baseSha,
+        command: 'npm run test:temporal-lifecycle:it', verdict: 'PASS-after',
         staleDigest: { previousDigest, rejection }, beforeOrderedAdmission: null,
         beforeClaim: { leaseGateRows: 0, leases: 0, launches: 0 }, receipt: expected }));
     } finally { await Promise.all([app.end(), observer.end()]); }

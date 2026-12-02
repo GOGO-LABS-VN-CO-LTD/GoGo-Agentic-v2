@@ -6,11 +6,12 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { parse } from 'yaml';
+import { integrationShards } from '../../tools/ci-shards.ts';
 import { decide } from '../../tools/trusted-admission/ledger.ts';
 import type { Approval, Receipt } from '../../tools/trusted-admission/ledger.ts';
 
 type Job = { name?: string; if?: string; needs?: string | string[]; outputs?: Record<string, string>; steps?: {
-  id?: string; if?: string; run?: string; with?: Record<string, unknown>;
+  id?: string; if?: string; run?: string; env?: Record<string, string>; with?: Record<string, unknown>;
 }[] };
 type Workflow = { on: { pull_request: { types: string[] } | null; push: { branches: string[] }; workflow_dispatch: null };
   concurrency: { group: string; 'cancel-in-progress': string }; jobs: Record<string, Job> };
@@ -21,9 +22,9 @@ const workflow = parse(readFileSync(new URL('.github/workflows/ci.yml', root), '
 const policy = JSON.parse(readFileSync(new URL('tools/trusted-admission/approval-policy.json', root), 'utf8')) as
   Parameters<typeof decide>[2];
 
-const pull = (draft: boolean, action: string, branch = 'develop') => ({
+const pull = (draft: boolean, action: string, branch = 'develop', labels: readonly string[] = []) => ({
   event_name: 'pull_request', base_ref: branch, ref: 'refs/pull/137/merge',
-  event: { action, pull_request: { draft, number: 137 } },
+  event: { action, pull_request: { draft, number: 137, labels: labels.map(name => ({ name })) } },
 });
 const push = (branch: string) => ({
   event_name: 'push', base_ref: '', ref: `refs/heads/${branch}`, event: {},
@@ -31,12 +32,21 @@ const push = (branch: string) => ({
 const dispatch = { event_name: 'workflow_dispatch', base_ref: '', ref: 'refs/heads/pr-head', event: {} };
 
 function condition(expression: string, context: object): unknown {
-  const source = expression.replace(/^\$\{\{|\}\}$/g, '').trim().replace(/\bneeds\.([\w-]+-[\w-]+)/g, 'needs["$1"]');
+  const source = expression.replace(/^\$\{\{|\}\}$/g, '').trim()
+    .replace(/\bneeds\.([\w-]+-[\w-]+)/g, 'needs["$1"]')
+    .replace('.labels.*.name', '.labels.map(label => label.name)');
   return runInNewContext(source, {
     always: () => true, cancelled: () => false,
     format: (template: string, number: number) => template.replace('{0}', String(number)),
+    toJSON: JSON.stringify,
+    fromJSON: JSON.parse,
+    contains: (labels: string[], name: string) => labels.some(label => label.toLowerCase() === name.toLowerCase()),
     ...context,
   }, { timeout: 100 });
+}
+
+function stepEnv(step: { env?: Record<string, string> }, context: object) {
+  return Object.fromEntries(Object.entries(step.env ?? {}).map(([key, value]) => [key, String(condition(value, context))]));
 }
 
 function runJobs(github: object, lookup: Outcome = {
@@ -78,7 +88,18 @@ void test('Ready develop PRs publish inactive names for skipped legacy checks', 
   }
 });
 
-void test('draft conversion re-arms full-scope PR CI and master keeps the original actions', t => {
+void test('draft develop PRs without ci:integration skip every CI job', () => {
+  for (const action of ['opened', 'reopened', 'synchronize', 'converted_to_draft']) {
+    for (const labels of [[], ['ci:integration-extra', '"ci:integration']]) {
+      const outcomes = runJobs(pull(true, action, 'develop', labels));
+      for (const [job, outcome] of Object.entries(outcomes)) {
+        assert.equal(outcome.result, 'skipped', `${action} ${JSON.stringify(labels)}: ${job}`);
+      }
+    }
+  }
+});
+
+void test('labeled draft develop CI and other active lanes keep full scope', t => {
   assert.deepEqual(workflow.on.pull_request?.types,
     ['opened', 'reopened', 'synchronize', 'ready_for_review', 'converted_to_draft']);
   assert.deepEqual(workflow.on.push.branches, ['master', 'develop']);
@@ -89,19 +110,58 @@ void test('draft conversion re-arms full-scope PR CI and master keeps the origin
   const scopeSteps = workflow.jobs.scope?.steps;
   const classify = scopeSteps?.find(step => step.id === 'classify');
   const matrix = scopeSteps?.find(step => step.id === 'matrix');
-  assert.ok(classify?.run && matrix?.run);
-  const output = join(directory, 'scope-output');
-  const env = { ...process.env, GITHUB_OUTPUT: output, PR_BASE: f.before, PR_HEAD: f.candidate };
-  execFileSync('bash', ['-ec', classify.run], { cwd: directory, env });
-  assert.equal(readFileSync(output, 'utf8'), 'v2=true\nintegration=true\n');
-  execFileSync('bash', ['-ec', matrix.run], { cwd: directory, env });
-  const scopeOutputs = readOutputs(output);
-  const roster = JSON.parse(scopeOutputs.integration_matrix ?? '') as { include: { name: string }[] };
-  assert.ok(roster.include.some(shard => shard.name === 'integration-postgres'));
-  assert.ok(roster.include.some(shard => shard.name.startsWith('integration-temporal-')));
-  const outcomes = runJobs(pull(true, 'converted_to_draft'), undefined, { result: 'success', outputs: scopeOutputs });
-  assertSuite(outcomes, 'success', 'converted_to_draft');
-  assert.equal(outcomes.receipts?.result, 'success');
+  const receipt = workflow.jobs.receipts?.steps?.find(step => step.id === 'lookup');
+  const [verify, ...rosterSteps] = workflow.jobs.integration?.steps ?? [];
+  assert.ok(classify?.run && classify.if && matrix?.run && matrix.if && receipt && verify?.run);
+
+  const labeled = pull(true, 'synchronize', 'develop', ['ci:integration']);
+  const master = pull(true, 'synchronize', 'master');
+  for (const [lane, event, failedClassifier] of [
+    ['draft with label', labeled, false],
+    ['draft conversion with label', pull(true, 'converted_to_draft', 'develop', ['ci:integration']), false],
+    ['draft with label on fallback', labeled, true],
+    ['master PR', master, false],
+    ['master PR on fallback', master, true],
+    ['master push', push('master'), false],
+    ['develop push', push('develop'), false],
+    ['dispatch', dispatch, false],
+  ] as const) {
+    const output = join(directory, lane);
+    writeFileSync(output, '');
+    const env = { ...process.env, GITHUB_OUTPUT: output };
+    const pr = 'pull_request' in event.event ? event.event.pull_request : undefined;
+    const github = pr ? { ...event, event: { ...event.event, pull_request: { ...pr,
+      base: { sha: failedClassifier ? 'f'.repeat(40) : f.before }, head: { sha: f.candidate } } } } : event;
+    assert.equal(condition(classify.if, { github }), Boolean(pr), lane);
+    if (pr) {
+      execFileSync('bash', ['-ec', classify.run], { cwd: directory, env: { ...env, ...stepEnv(classify, { github }) }, stdio: 'pipe' });
+    }
+
+    const outputs = readOutputs(output);
+    assert.deepEqual(outputs, pr ? { v2: 'true', integration: 'true' } : {}, lane);
+    assert.equal(condition(matrix.if, { steps: { classify: { outputs } } }), true, lane);
+    execFileSync('bash', ['-ec', matrix.run], { cwd: directory, env });
+    const scopeOutputs = readOutputs(output);
+    assert.deepEqual(JSON.parse(scopeOutputs.integration_matrix ?? ''), { include: integrationShards }, lane);
+
+    const needs = runJobs(github, undefined, { result: 'success', outputs: scopeOutputs });
+    assert.equal(needs.scope?.result, 'success', lane);
+    assert.equal(needs.v2?.result, 'success', lane);
+    assert.equal(needs['integration-suite-linux']?.result, 'success', lane);
+    assert.equal(needs.integration?.result, 'success', lane);
+    if (pr || event.ref === 'refs/heads/master') {
+      assert.equal(needs.receipts?.result, 'success', lane);
+      assert.equal(condition(receipt.env?.CHECK_V2 ?? '', { needs }), true, lane);
+      assert.equal(condition(receipt.env?.CHECK_INTEGRATION ?? '', { needs }), true, lane);
+    } else {
+      assert.equal(needs.receipts?.result, 'skipped', lane);
+    }
+    execFileSync('bash', ['-ec', verify.run], { env: { ...process.env, ...stepEnv(verify, { needs }) } });
+    for (const step of rosterSteps) assert.equal(condition(step.if ?? '', { needs }), true, lane);
+  }
+});
+
+void test('draft conversion keeps develop check names and master keeps the original actions', () => {
   for (const name of ['v2', 'integration']) {
     assert.equal(condition(workflow.jobs[name]?.name ?? '', { github: pull(true, 'converted_to_draft') }), name);
   }
@@ -153,17 +213,37 @@ void test('dispatch and unproven develop pushes run all legacy suites without re
   }
 });
 
-void test('legacy scope failure or missing matrix still feeds a failing aggregate', () => {
-  for (const scope of [{ result: 'failure', outputs: {} },
-    { result: 'success', outputs: { v2: 'true', integration: 'true', integration_matrix: '' } }]) {
-    const outcomes = runJobs(push('develop'), undefined, scope);
-    assert.equal(outcomes.v2?.result, 'success');
-    assert.equal(outcomes['integration-suite-linux']?.result, 'skipped');
-    assert.equal(outcomes.integration?.result, 'success', 'integration verifier is scheduled');
-    const verify = workflow.jobs.integration?.steps?.[0]?.run ?? assert.fail('Missing integration verifier');
-    assert.equal(spawnSync('bash', ['-ec', verify], {
-      env: { ...process.env, SHARDS_RESULT: 'skipped', SKIPPED_BY_SCOPE: 'false' },
-    }).status, 1);
+void test('labeled draft keeps the aggregate green when path scope skips all shards', () => {
+  const github = pull(true, 'synchronize', 'develop', ['ci:integration']);
+  const needs = runJobs(github, undefined, {
+    result: 'success', outputs: { v2: 'false', integration: 'false', integration_matrix: '' },
+  });
+  assert.equal(needs.scope?.result, 'success');
+  for (const job of ['receipts', 'v2', 'integration-suite-linux']) {
+    assert.equal(needs[job]?.result, 'skipped', job);
+  }
+  assert.equal(needs.integration?.result, 'success', 'integration verifier is scheduled');
+  const verify = workflow.jobs.integration?.steps?.[0];
+  assert.ok(verify?.run);
+  execFileSync('bash', ['-ec', verify.run], { env: { ...process.env, ...stepEnv(verify, { needs }) } });
+});
+
+void test('legacy scope failure, cancellation or missing matrix still feeds a failing aggregate', () => {
+  const labeled = pull(true, 'synchronize', 'develop', ['ci:integration']);
+  const verify = workflow.jobs.integration?.steps?.[0];
+  assert.ok(verify?.run);
+  for (const github of [labeled, push('develop')]) {
+    for (const scope of [{ result: 'failure', outputs: {} }, { result: 'cancelled', outputs: {} },
+      { result: 'success', outputs: { v2: 'true', integration: 'true', integration_matrix: '' } }]) {
+      const needs = runJobs(github, undefined, scope);
+      assert.equal(needs.scope?.result, scope.result);
+      assert.equal(needs.v2?.result, 'success');
+      assert.equal(needs['integration-suite-linux']?.result, 'skipped');
+      assert.equal(needs.integration?.result, 'success', 'integration verifier is scheduled');
+      assert.equal(spawnSync('bash', ['-ec', verify.run], {
+        env: { ...process.env, ...stepEnv(verify, { needs }) },
+      }).status, 1);
+    }
   }
 });
 

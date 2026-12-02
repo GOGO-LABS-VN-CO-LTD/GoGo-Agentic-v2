@@ -1,29 +1,42 @@
+import { z } from 'zod';
+import { TelegramAddressSchema } from '../contracts/identity.ts';
 import type { TelegramAddress } from '../contracts/identity.ts';
-import type { GoalPath } from '../contracts/scope.ts';
+import type { Product } from '../contracts/scope.ts';
+import type { AuthenticatedIdentity } from '../persistence/principal-broker.ts';
 import type { CommandAuthority, GoalArtifactIntake } from '../persistence/commands.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import type { ConnectionPool, DenialAuthority, DeploymentPolicy } from '../persistence/postgres.ts';
 import type { TelegramBotTransport } from '../telegram/get-updates.ts';
 
-// A trusted host module supplies one preprovisioned synthetic binding and its Bot API transport.
+export const ManagedTelegramBotSchema = z.strictObject({
+  botId: TelegramAddressSchema.shape.botId,
+  username: z.string().regex(/^[A-Za-z0-9_]{1,32}$/),
+  tokenRef: z.string().regex(/^\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/).max(1011),
+});
+export type ManagedTelegramBot = Readonly<z.infer<typeof ManagedTelegramBotSchema>>;
+
+// Trusted deployment configuration binds one receiving bot to its Bot API transport.
 export type TelegramOnceConfig = {
   // One connection holds the advisory lock while another runs tenant transactions.
   pool: ConnectionPool;
   journal: DenialAuthority;
-  deployment: DeploymentPolicy;
-  binding: { address: TelegramAddress; botUsername: string; reviewRef: string; path: GoalPath; sessionId: string };
+  deployment: DeploymentPolicy & { telegramProduct: Product };
+  bot: ManagedTelegramBot;
+  senderSessionId: string;
+  pollOperator: Pick<AuthenticatedIdentity, 'externalId' | 'sessionId'>;
+  resetOwner?: TelegramAddress;
   authority: CommandAuthority;
   grant: IngressPolicy['grant'];
   intake: GoalArtifactIntake;
-  transport: TelegramBotTransport;
+  transportForBot(bot: ManagedTelegramBot): TelegramBotTransport;
 };
 
 let config: TelegramOnceConfig | undefined;
 let consumed = false;
 
-export function configureTelegramOnce(binding: TelegramOnceConfig) {
+export function configureTelegramOnce(configuration: TelegramOnceConfig) {
   if (config || consumed) throw new Error('telegram_once_already_configured');
-  config = binding;
+  config = configuration;
 }
 
 export function takeTelegramOnceConfig() {

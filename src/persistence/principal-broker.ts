@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { canonicalDigest, sha256 } from '../contracts/digests.ts';
 import { createTrustedAdapter, requireContext, TelegramAddressSchema, VerifiedSessionSchema } from '../contracts/identity.ts';
 import type { TenantContext, VerifiedSession } from '../contracts/identity.ts';
-import { deny, digest, id, PrincipalSchema, revision, ScopeSchema } from '../contracts/scope.ts';
+import { deny, digest, DomainDenial, id, PrincipalSchema, revision, ScopeSchema } from '../contracts/scope.ts';
 import type { Product, Scope, Subject } from '../contracts/scope.ts';
 import { PolicyAuthoritySchema, policyRequestFields, rolePolicyDigest, RolePolicySchema } from '../contracts/policy.ts';
 import type { Operation, PolicyAuthority, PolicyDecision } from '../contracts/policy.ts';
@@ -51,6 +51,10 @@ export function receipt(decision: PolicyDecision, correlationId: string) {
   };
 }
 
+export class PrincipalBindingMissing extends DomainDenial {
+  constructor() { super('invalid_principal_binding'); }
+}
+
 export class PrincipalBroker<Credential> {
   readonly #mint: (session: VerifiedSession) => TenantContext;
   readonly #deployment;
@@ -92,6 +96,7 @@ export class PrincipalBroker<Credential> {
       const { rows } = await sql.query('SELECT * FROM v2.resolve_principal($1,$2,$3)', [
         identity.channel, externalDigest, scopeKey(scope),
       ]);
+      if (!rows.length) throw new PrincipalBindingMissing();
       const member = identityRow.safeParse(rows[0]);
       if (rows.length !== 1 || !member.success || member.data.scope_id !== scopeKey(scope)) return deny('invalid_principal_binding');
       const { actor_id: actorId, principal_id: principalId, role, epoch } = member.data;

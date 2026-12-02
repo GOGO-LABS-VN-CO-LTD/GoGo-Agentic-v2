@@ -18,6 +18,7 @@ import { checkDefaultMigrationHistory, JournalHeadSchema, migrate, postgresPool,
 import type { ConnectionPool } from '../src/persistence/postgres.ts';
 import { readTemporal, renderTemporalConfig, temporalSchema } from './g5-pilot-temporal.ts';
 import { pilotDispatchSchema, PilotBlocked, runPilotDispatch } from './g5-pilot-dispatch.ts';
+import { readOwnerApprovalKey } from './g5-owner-approval.ts';
 
 const bindingSchema = z.strictObject({
   subject: SubjectSchema, externalId: z.string().min(1).max(512), epoch: revision,
@@ -40,6 +41,7 @@ const configSchema = z.strictObject({
   custody: z.strictObject({ directory: z.string().min(1), witness: z.string().min(1), keyFile: z.string().min(1) }),
   inventory: z.strictObject({ artifact: z.string().min(1), signature: z.string().min(1) }),
   temporal: temporalSchema,
+  ownerApprovalKeyId: digest.optional(),
   dispatch: pilotDispatchSchema.optional(),
 });
 export type PilotConfig = z.infer<typeof configSchema>;
@@ -266,13 +268,18 @@ export async function readPilotReadiness(config: PilotConfig, app: ConnectionPoo
     owner: owner.context.principal.subject, worker: worker.context.principal.subject };
 }
 
-export async function runPilotCli(args: string[], testInventoryPinPath?: string) {
+export async function runPilotCli(args: string[], testInventoryPinPath?: string, testOwnerApprovalPinPath?: string) {
   const [command, configPath] = args;
   const lengths: Readonly<Record<string, number>> = {
-    commission: 2, doctor: 2, prepare: 2, review: 3, approve: 5, 'await-claim': 5,
+    commission: 2, doctor: 2, prepare: 2, review: 3, approve: 7, 'await-claim': 5, revoke: 4,
   };
   requireCheck(command && Object.hasOwn(lengths, command) && args.length === lengths[command] && configPath, 'usage');
   const config = await check('config', async () => configSchema.parse(JSON.parse((await readPilotSecret(configPath)).toString())));
+  const ownerApprovalKey = () => check('owner_approval_pin', () =>
+    readOwnerApprovalKey(config.ownerApprovalKeyId, testOwnerApprovalPinPath));
+  if ((command === 'commission' || command === 'doctor') && (config.dispatch || config.ownerApprovalKeyId)) {
+    await ownerApprovalKey();
+  }
   requireCheck(rolePolicyDigest(config.rolePolicy) === config.policyDigest, 'policy_digest');
   requireCheck(config.identities.owner.subject.actorId !== config.identities.worker.subject.actorId
     && config.identities.owner.subject.principalId !== config.identities.worker.subject.principalId
@@ -306,7 +313,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
     if (command !== 'commission') {
       const { journal } = await readyCustody(config, app, recovery);
       return await runPilotDispatch(config, {
-        resolve: identityResolver(config, app, journal), journal, recovery,
+        resolve: identityResolver(config, app, journal), journal, recovery, ownerApprovalKey,
         control: () => check('control_dsn', async () => {
           const url = await dsn('control');
           requireCheck(url.host === appUrl.host && url.pathname === appUrl.pathname && url.search === appUrl.search, 'database_target');
@@ -368,10 +375,10 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
   } finally { await Promise.all(pools.map(connection => connection.end())); }
 }
 
-export async function pilotMain(args: string[], testInventoryPinPath?: string) {
-  try { process.stdout.write(JSON.stringify(await runPilotCli(args, testInventoryPinPath)) + '\n'); }
+export async function pilotMain(args: string[], testInventoryPinPath?: string, testOwnerApprovalPinPath?: string) {
+  try { process.stdout.write(JSON.stringify(await runPilotCli(args, testInventoryPinPath, testOwnerApprovalPinPath)) + '\n'); }
   catch (error) {
-    const dispatch = ['prepare', 'review', 'approve', 'await-claim'].includes(args[0] ?? '');
+    const dispatch = ['prepare', 'review', 'approve', 'await-claim', 'revoke'].includes(args[0] ?? '');
     process.stderr.write((error instanceof PilotBlocked ? 'BLOCKED ' + error.message
       : error instanceof PolicyDenied ? 'denied ' + error.decisionId
       : error instanceof PilotFailure ? (dispatch && error.message !== 'usage' ? 'BLOCKED ' : '') + error.message

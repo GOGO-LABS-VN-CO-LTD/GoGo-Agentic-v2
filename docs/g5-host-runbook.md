@@ -11,7 +11,8 @@ candidate nằm ngoài `~/work`, với Node 22 theo `package.json`. Dừng ở b
 Chạy sau khi `commission` và `doctor` thành công. Dùng config pilot 1 mode
 0600, thêm object `dispatch` gồm `runId`, `createdAt`, `grantExpiresAt`,
 `namespace`, `agentId`, `approvalCapabilityId`, `repository`, `tenantRoot`,
-`worktreeRoot`, `credentialRef` và `baseSha`. Giữ các giá trị cố định khi
+`worktreeRoot`, `credentialRef` và `baseSha`. Chọn `grantExpiresAt` sau
+`createdAt` tối đa 24 giờ. Giữ các giá trị cố định khi
 retry. Owner đối chiếu checkout sandbox và `refs/heads/main` với GitHub
 repository `1476144936`, installation `187497840`. CLI kiểm SHA trên checkout
 và lấy repository ID nội bộ bằng `workspaceEntry()`.
@@ -44,16 +45,46 @@ base SHA/ref và grant refs. Giữ `runId` để dùng lại Goal, plan và hai 
 
 Owner chạy `review` với `goalId` từ output `prepare`. Kiểm task, scope,
 installation, hai repository ID, base SHA/ref, `g5-proof.txt` và hai grant refs
-trên card. Owner tự nhập cặp `reviewId` và `planDigest` từ card vào lệnh độc lập.
+trên card.
 
 ```sh
 node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts review "$G5_PILOT_CONFIG" "$GOAL_ID"
-node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts approve "$G5_PILOT_CONFIG" "$GOAL_ID" "$REVIEW_ID" "$PLAN_DIGEST"
 ```
 
-Digest cũ bị từ chối. Lưu approval ID từ `event.reference.evidenceId` và
-policy version của approval grant từ deployment. Worker dùng proof worker, cùng run, digest
-và epoch từ card để chạy lệnh sau.
+Trên máy riêng, Owner nhập `GOAL_ID`, `REVIEW_ID` và `PLAN_DIGEST` từ card đã
+kiểm tra. Đặt `OWNER_KEY_FILE` thành đường dẫn tới Ed25519 private key dành
+riêng cho pilot approval trên máy đó và `REVIEW_EXPIRES_AT` thành `expiresAt`
+của card. Export năm biến trước khi ký. Ví dụ dùng hạn 10 phút hoặc hạn của
+card nếu card hết hạn sớm hơn.
+
+```sh
+node --input-type=module <<'NODE'
+import { sign } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+const { GOAL_ID, REVIEW_ID, PLAN_DIGEST, REVIEW_EXPIRES_AT, OWNER_KEY_FILE } = process.env;
+if (!(GOAL_ID && REVIEW_ID && PLAN_DIGEST && REVIEW_EXPIRES_AT && OWNER_KEY_FILE)) throw new Error('missing signing inputs');
+const now = Date.now();
+const deadline = Math.min(Date.parse(REVIEW_EXPIRES_AT), now + 10 * 60_000);
+if (!(deadline > now)) throw new Error('review expired');
+const expiresAt = new Date(deadline).toISOString();
+const payload = JSON.stringify({ expiresAt, goalId: GOAL_ID, planDigest: PLAN_DIGEST, reviewId: REVIEW_ID });
+const signature = sign(null, Buffer.from(payload, 'utf8'), readFileSync(OWNER_KEY_FILE)).toString('base64url');
+process.stdout.write(JSON.stringify({ expiresAt, signature }) + '\n');
+NODE
+```
+
+Chuyển `expiresAt` và `signature` qua kênh riêng cho operator. Private key
+chỉ lưu trên máy Owner. Operator dùng cùng Goal, review và digest đã ký.
+
+```sh
+node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts approve "$G5_PILOT_CONFIG" \
+  "$GOAL_ID" "$REVIEW_ID" "$PLAN_DIGEST" "$EXPIRES_AT" "$OWNER_SIGNATURE"
+```
+
+Sau khi approval được ghi nhận, PostgreSQL đánh dấu review ID đã dùng. Nếu
+mất phản hồi, đối chiếu receipt đã ghi trước khi mở review mới. Lưu approval
+ID từ `event.reference.evidenceId` và policy version của approval grant từ
+deployment. Worker dùng proof worker, cùng run, digest và epoch từ card.
 
 ```sh
 node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts await-claim "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH"
@@ -64,6 +95,18 @@ Control worker xử lý approval theo thứ tự. CLI đợi có giới hạn t�
 gồm `path`, `planDigest`, `scopeEpoch`, `approvalId`, `requestId` và
 `admitted: true`. Retry cùng binding trả cùng receipt khi claim còn hợp lệ.
 Mốc pilot 2 dừng tại dispatchability. Bước 3 bắt đầu lượt pilot 3.
+
+Khi Owner từ chối hoặc pilot kết thúc, dừng nhận việc mới và thu hồi cả hai
+builder grant. Dùng `repositoryId` nội bộ trong output `prepare` và cùng
+config/run đã cấp grant. Owner cần quyền `grant.revoke` theo policy. Nếu
+pilot đã chạy, áp dụng quy trình stop và kiểm chứng ở bước 5.
+
+```sh
+node --import tsx tools/g5-pilot.ts revoke "$G5_PILOT_CONFIG" "$GOAL_ID" "$REPOSITORY_ID"
+```
+
+Đối chiếu hai ref trong `revoked` với `builderGrants` từ output `prepare`.
+Giữ nguyên tham số khi retry để dùng lại cùng định danh thu hồi.
 
 ## 3. Operator xuất manifest và chuẩn bị host
 
@@ -328,6 +371,7 @@ Cấu hình JSON có các trường sau.
 | `database` | Từng giá trị trỏ tới một file DSN PostgreSQL một dòng. Cả bộ trỏ vào cùng host, port và database runtime. Xem bảng login dưới đây. |
 | `custody` | `directory`, `witness` và `keyFile`. |
 | `inventory` | `artifact` là inventory bytes canonical và `signature` là Ed25519 detached signature nhị phân. Inventory rỗng cũng phải ký. |
+| `ownerApprovalKeyId` | SHA-256 dạng hex của Ed25519 public key DER SPKI. Bắt buộc cho pilot dispatch approval. |
 | `temporal` | `serverDbHost`, `serverDbPort` cho server trên private network, `probeDbHost`, `probeDbPort` cho operator, `frontendAddress` là `127.0.0.1:7233`, `configFile` trỏ tới `production.yaml`. `persistence` và `visibility` mỗi phần có `passwordFile` riêng và `version` lấy từ output của schema script. |
 
 | Key DSN | Login |
@@ -343,6 +387,15 @@ Cấu hình JSON có các trường sau.
 Mỗi proof file chứa `{ claims, signature }`. Claims gồm `channel` (`cli` cho Owner, `worker` cho service worker), `externalId`, `sessionId`, `subject`, `scope`, `environmentId`, `policyDigest`, `expiresAt` theo ISO UTC. Signer được Owner duyệt ký ASCII của `canonicalDigest(claims)` bằng Ed25519. Mã hóa signature bằng base64url và lưu public key tương ứng dưới dạng PEM SPKI. Operator cài public key từ nguồn đã xác minh.
 
 Cài production inventory pin tại `/etc/gogo/brain/inventory-pin.json`, file root:root `0444` trong thư mục root:root `0755` trên read-only mount. Pin chứa `environment_id`, `inventory_digest`, `public_key_spki` và `key_id`. Áp dụng quy trình custody và ký inventory hiện hành. [Persistence runbook](persistence.md#restore-custody-and-erasure)
+
+Trước khi commission cho pilot dispatch, Owner xuất public key dạng DER
+SPKI từ máy riêng và gửi fingerprint SHA-256 qua kênh đã xác minh. Operator
+cài đúng public key tại `/etc/gogo/g5/owner-approval.spki`, owner root, mode
+`0444`. Đặt `/etc/gogo` và `/etc/gogo/g5` dưới quyền root, mode `0755`.
+Ghi cùng fingerprint vào `ownerApprovalKeyId` trong commission config và
+dispatch config. Dùng checkout và preload đã được Owner duyệt. Giữ Owner
+proof, DSN và đường chạy command trong môi trường operator tin cậy, tách
+khỏi môi trường chạy code của builder.
 
 ### Khởi tạo hai schema Temporal
 

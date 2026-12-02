@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
+import { generateKeyPairSync, sign } from 'node:crypto';
 import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -8,7 +9,7 @@ import { promisify } from 'node:util';
 import { Connection } from '@temporalio/client';
 import { msToTs } from '@temporalio/common/time';
 import { z } from 'zod';
-import { canonicalDigest, planDigest } from '../../src/contracts/digests.ts';
+import { canonicalDigest, canonicalize, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { ApprovalSchema, PlanVersionSchema } from '../../src/contracts/domain.ts';
 import type { PlanTask } from '../../src/contracts/domain.ts';
 import { ExecutionRequestSchema } from '../../src/contracts/execution.ts';
@@ -172,10 +173,16 @@ export async function g5PilotDispatchCase(t: TestContext) {
     git('init', '--quiet', '--initial-branch=main', '--object-format=sha1');
     const baseSha = git('commit-tree', git('mktree'), '-m', 'Fixture sandbox base');
     git('update-ref', 'refs/heads/main', baseSha);
-    const settings = { runId, createdAt: '2026-01-01T00:00:00Z', grantExpiresAt: '2999-01-01T00:00:00Z',
+    const createdAt = Date.now();
+    const settings = { runId, createdAt: new Date(createdAt).toISOString(),
+      grantExpiresAt: new Date(createdAt + 24 * 60 * 60_000).toISOString(),
       namespace, agentId: 'g5-codex', approvalCapabilityId: 'pilot-approval', repository, tenantRoot, worktreeRoot,
       credentialRef: 'pilot-credential', baseSha };
-    const config: PilotConfig = { ...files.config, temporal, dispatch: settings };
+    const signingKey = generateKeyPairSync('ed25519');
+    const spki = signingKey.publicKey.export({ format: 'der', type: 'spki' });
+    const approvalPin = join(tenantRoot, 'owner-approval.spki');
+    await writeFile(approvalPin, spki, { mode: 0o444 });
+    const config: PilotConfig = { ...files.config, temporal, dispatch: settings, ownerApprovalKeyId: sha256(spki) };
     const configPath = await files.file('g5-dispatch.json', JSON.stringify(config));
     const path = pilotPlanPath(config, runId);
     const key = scopeKey(config.scope);
@@ -209,8 +216,8 @@ export async function g5PilotDispatchCase(t: TestContext) {
       candidateFile, preparedFile, gateTrace, appDsn, adminDsn: await dsn(config.database.bootstrap!) }));
     const env = { ...process.env, G5_TEST_DISPATCH_FIXTURE: fixture };
     const cli = async (verb: string, ...args: string[]) => {
-      const result = await exec(process.execPath, ['--import', 'tsx', '--import', './' + preload, 'tools/g5-pilot.ts',
-        verb, configPath, ...args], { env, timeout: 110_000 });
+      const result = await exec(process.execPath, ['--import', 'tsx', '--import', './' + preload,
+        'test/integration/g5-pilot-cli.ts', '--owner-approval-pin', approvalPin, verb, configPath, ...args], { env, timeout: 110_000 });
       return JSON.parse(result.stdout) as unknown;
     };
     const query = (statement: string, args: unknown[]) => withConnection(admin, sql => sql.query(statement, args));
@@ -247,13 +254,19 @@ export async function g5PilotDispatchCase(t: TestContext) {
 
       const card = z.object({ reviewId: z.uuid(), planDigest: digest, task: z.object({ path: TaskPathSchema }) })
         .parse(await cli('review', path.goalId));
+      const approvalArgs = (digest: string) => {
+        const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
+        const claims = { goalId: path.goalId, reviewId: card.reviewId, planDigest: digest, expiresAt };
+        return [claims.goalId, claims.reviewId, digest, expiresAt,
+          sign(null, Buffer.from(canonicalize(1, claims)), signingKey.privateKey).toString('base64url')];
+      };
       assert.equal(card.planDigest, prepared.planDigest);
       assert.deepEqual(card.task.path, prepared.taskPath);
       const candidate = PlanVersionSchema.parse(await readJson(candidateFile));
       const previousDigest = planDigest({ ...candidate, tasks: candidate.tasks.map(task => ({ ...task,
         title: 'Record one sandbox proof file' })) });
       let rejection: string | undefined;
-      await assert.rejects(cli('approve', path.goalId, card.reviewId, previousDigest), (error: Error) => {
+      await assert.rejects(cli('approve', ...approvalArgs(previousDigest)), (error: Error) => {
         rejection = error.message.match(/denied ([a-f0-9]{64})/u)?.[1];
         return Boolean(rejection);
       });
@@ -262,14 +275,16 @@ export async function g5PilotDispatchCase(t: TestContext) {
       [{ operation: 'owner_review.respond', outcome: 'deny', code: 'policy_sql_recheck_denied' }]);
       assert.equal((await counts())?.approvals, 0);
       await query('UPDATE v2.grant_epochs SET revoke_epoch=1 WHERE scope_id=$1 AND grant_id=$2', [key, approval.grantId]);
-      await assert.rejects(cli('approve', path.goalId, card.reviewId, card.planDigest), /BLOCKED approve\/owner-review/u);
+      await assert.rejects(cli('approve', ...approvalArgs(card.planDigest)), /BLOCKED approve\/owner-review/u);
       assert.deepEqual(await counts(), { goals: 1, plans: 1, approvals: 0, claims: 0, builder_grants: 2 });
 
       const restored = { ...approval, grantId: 'pilot-approve-replacement' };
       await provision(admin, sql => storeGrant(sql, restored, reviewer.context));
       await files.file('approval-grant.json', JSON.stringify(restored));
+      const signedApproval = approvalArgs(card.planDigest);
       const approved = z.object({ event: z.object({ sequence: revision, reference: z.object({ evidenceId: id }) }) })
-        .parse(await cli('approve', path.goalId, card.reviewId, card.planDigest));
+        .parse(await cli('approve', ...signedApproval));
+      await assert.rejects(cli('approve', ...signedApproval), /denied [a-f0-9]{64}|owner_review_unavailable_or_consumed/u);
       const approvalId = approved.event.reference.evidenceId;
       const decision = ApprovalSchema.parse((await query('SELECT body FROM v2.approvals WHERE (scope_id,goal_id,plan_id) = ($1,$2,$3)', keys)).rows[0]?.body);
       assert.deepEqual([decision.approvalId, decision.planDigest, decision.authorization.grantId],
@@ -331,6 +346,12 @@ export async function g5PilotDispatchCase(t: TestContext) {
       assert.deepEqual((await query(`SELECT task_id,plan_digest,scope_epoch::int,approval_id,request_id FROM v2.scheduler_claims
         WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)`, keys)).rows, [{ task_id: prepared.taskPath.taskId,
         plan_digest: card.planDigest, scope_epoch: prepared.scopeEpoch, approval_id: approvalId, request_id: requestId }]);
+      const revoked = { path, revoked: prepared.builderGrants };
+      assert.deepEqual(await cli('revoke', path.goalId, prepared.repositoryId), revoked);
+      assert.deepEqual(await cli('revoke', path.goalId, prepared.repositoryId), revoked);
+      assert.deepEqual((await query(`SELECT revoke_epoch::int AS epoch FROM v2.grant_epochs
+        WHERE scope_id=$1 AND grant_id=ANY($2)`, [key, prepared.builderGrants.map(grant => grant.grantId)])).rows,
+      [{ epoch: 1 }, { epoch: 1 }]);
       const sha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
       t.diagnostic(JSON.stringify({ sha, command: 'npm run test:temporal-lifecycle:it', verdict: 'PASS-after',
         staleDigest: { previousDigest, rejection }, beforeOrderedAdmission: null,

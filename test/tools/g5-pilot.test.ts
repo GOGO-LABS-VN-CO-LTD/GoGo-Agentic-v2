@@ -1,11 +1,27 @@
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
+import { sha256 } from '../../src/contracts/digests.ts';
+import { readOwnerApprovalKey } from '../../tools/g5-owner-approval.ts';
 import { readPilotSecret } from '../../tools/g5-pilot.ts';
 import { renderTemporalConfig } from '../../tools/g5-pilot-temporal.ts';
+
+void test('Fable F-01 validates the configured fingerprint against the pinned Ed25519 public key', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'g5-owner-pin-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, 'owner-approval.spki');
+  const key = generateKeyPairSync('ed25519').publicKey;
+  const spki = key.export({ format: 'der', type: 'spki' });
+  const differentKey = generateKeyPairSync('ed25519').publicKey.export({ format: 'der', type: 'spki' });
+  await writeFile(path, spki, { mode: 0o444 });
+  assert.deepEqual((await readOwnerApprovalKey(sha256(spki), path)).export({ format: 'der', type: 'spki' }), spki);
+  await assert.rejects(readOwnerApprovalKey(sha256(differentKey), path), { message: 'owner_approval_pin' });
+  await assert.rejects(readOwnerApprovalKey(undefined, path), { message: 'owner_approval_pin' });
+});
 
 void test('G5 renders two Temporal datastore secrets into a private retryable config', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'g5-temporal-render-'));

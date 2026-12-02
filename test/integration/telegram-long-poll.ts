@@ -18,6 +18,7 @@ const botUpdate = { ...v1ReviewCommand, update_id: 97,
   message: { ...v1ReviewCommand.message, from: { id: Number(address.botId), is_bot: true } } };
 const ownerUpdate = v1ReviewCommand;
 const ownerCommandId = telegramReviewCommandId(address.botId, ownerUpdate.update_id);
+const reviewGrantId = 'telegram-long-poll/telegram.command.goal-review';
 const success = (...updates: unknown[]) => ({ status: 200, body: { ok: true, result: updates } });
 
 export async function telegramLongPollCase(t: TestContext, fixture: {
@@ -32,13 +33,13 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
     await Promise.allSettled([...children].map(child => child.done));
   });
 
-  function launch(pause = false) {
+  function launch({ pause = false, denyTopic = false } = {}) {
     const child = spawn('npm', ['run', 'telegram', '--', 'once'], {
       detached: true, stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, NODE_OPTIONS: [process.env.NODE_OPTIONS, '--import=tsx', '--import=' + preload].filter(Boolean).join(' '),
         V2_TELEGRAM_TEST_DB: fixture.appUrl,
         V2_TELEGRAM_TEST_JOURNAL: fixture.directory, V2_TELEGRAM_TEST_JOURNAL_KEY: fixture.journalKey.toString('hex'),
-        V2_TELEGRAM_TEST_AFTER_COMMIT: pause ? 'pause' : '' },
+        V2_TELEGRAM_TEST_AFTER_COMMIT: pause ? 'pause' : '', V2_TELEGRAM_TEST_DENY_TOPIC: denyTopic ? '1' : '0' },
     });
     child.stderr.resume();
     const send = child.stdin;
@@ -145,6 +146,14 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
   const baseline = await readback();
   assert.deepEqual(baseline.counts, { checkpoints: 0, inbox: 2, outbox: 2 });
 
+  const refusedTopic = launch({ denyTopic: true });
+  await request(refusedTopic, 0);
+  refusedTopic.reply(success(ownerUpdate));
+  assert.deepEqual(await refusedTopic.read(), { status: 'blocked', code: 'telegram_once_failed' });
+  assert.equal((await refusedTopic.done).code, 1);
+  assert.deepEqual(await readback(), { ...baseline, poll: { state: 'ready', epoch: 1, next_offset: 0, confirmed_offset: 0 } });
+  await waitForPollLockRelease();
+
   await withConnection(admin, sql => sql.query(`CREATE FUNCTION v2.telegram_test_fail_commit() RETURNS trigger
     LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture_fail_telegram_commit'; END $$;
     CREATE CONSTRAINT TRIGGER telegram_test_fail_commit AFTER INSERT ON v2.telegram_updates
@@ -158,12 +167,12 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
   assert.equal((await first.done).code, 1);
   const failed = await readback();
   const botReceipt = { update_id: botUpdate.update_id, disposition: 'bot_origin', goal_id: null, command_id: null, event_id: null };
-  assert.deepEqual(failed, { poll: { state: 'ready', epoch: 1, next_offset: 98, confirmed_offset: 0 },
+  assert.deepEqual(failed, { poll: { state: 'ready', epoch: 2, next_offset: 98, confirmed_offset: 0 },
     ledger: [botReceipt], counts: baseline.counts, receipts: [] });
   await withConnection(admin, sql => sql.query('DROP TRIGGER telegram_test_fail_commit ON v2.telegram_updates'));
   await waitForPollLockRelease();
 
-  const retry = launch(true);
+  const retry = launch({ pause: true });
   await request(retry, 98);
   retry.reply(success(ownerUpdate));
   assert.deepEqual(await retry.read(), { kind: 'after_commit' });
@@ -171,7 +180,7 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
   const eventId = committed.receipts[0]?.event_id as string;
   assert.equal(typeof eventId, 'string');
   assert.deepEqual(committed, {
-    poll: { state: 'ready', epoch: 2, next_offset: 102, confirmed_offset: 98 },
+    poll: { state: 'ready', epoch: 3, next_offset: 102, confirmed_offset: 98 },
     ledger: [botReceipt, { update_id: 101, disposition: 'command', goal_id: target.goalId, command_id: ownerCommandId, event_id: eventId }],
     counts: { checkpoints: 1, inbox: 3, outbox: 3 },
     receipts: [{ goal_id: target.goalId, command_id: ownerCommandId, event_id: eventId,
@@ -188,7 +197,19 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
     dispositions: [{ updateId: 101, disposition: 'command', eventId }] });
   assert.equal((await replay.done).code, 0);
   const confirmed = await readback();
-  assert.deepEqual(confirmed, { ...committed, poll: { ...committed.poll, epoch: 3, confirmed_offset: 102 } });
+  assert.deepEqual(confirmed, { ...committed, poll: { ...committed.poll, epoch: 4, confirmed_offset: 102 } });
+  await waitForPollLockRelease();
+
+  const revoked = await withConnection(admin, sql => sql.query(`UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch+1
+    WHERE (scope_id,grant_id,revoke_epoch)=($1,$2,0)`, [scopeKey(target.scope), reviewGrantId]));
+  assert.equal(revoked.rowCount, 1);
+  const revokedReplay = launch();
+  await request(revokedReplay, 102);
+  revokedReplay.reply(success(ownerUpdate));
+  assert.deepEqual(await revokedReplay.read(), { status: 'blocked', code: 'telegram_once_failed' });
+  assert.equal((await revokedReplay.done).code, 1);
+  const afterRevocation = await readback();
+  assert.deepEqual(afterRevocation, { ...confirmed, poll: { ...confirmed.poll, epoch: 5 } });
   await waitForPollLockRelease();
 
   for (const reply of [
@@ -206,7 +227,7 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
     await waitForPollLockRelease();
     const state = await readback();
     assert.equal(state.poll?.state, 'conflict');
-    assert.deepEqual({ ...state, poll: { ...state.poll, state: 'ready', epoch: 3 } }, confirmed);
+    assert.deepEqual({ ...state, poll: { ...state.poll, state: 'ready', epoch: 5 } }, afterRevocation);
     // Isolate the next fault case after proving the entry does not clear conflicts on restart.
     await withConnection(admin, sql => sql.query("UPDATE v2.telegram_polls SET state='ready' WHERE bot_id=$1", [address.botId]));
   }
@@ -221,6 +242,6 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
   await blocked(launch(), 'telegram_poll_unresolved');
   const unresolved = await readback();
   assert.equal(unresolved.poll?.state, 'open');
-  assert.deepEqual({ ...unresolved, poll: { ...unresolved.poll, state: 'ready', epoch: 3 } }, confirmed);
+  assert.deepEqual({ ...unresolved, poll: { ...unresolved.poll, state: 'ready', epoch: 5 } }, afterRevocation);
   t.diagnostic(JSON.stringify({ requests: transcript, failed, committed, confirmed, unresolved }));
 }

@@ -56,6 +56,8 @@ function fixture(): TelegramOnceConfig {
       path: { scope: gogo, goalId: 'g4-telegram-long-poll' },
     },
     authority: {
+      reviewTelegramProduct: gogo,
+      verifyReviewTopic: () => Promise.resolve(process.env.V2_TELEGRAM_TEST_DENY_TOPIC !== '1'),
       resolvePlanDigests: () => Promise.resolve({
         effectiveConfigDigest: candidate.effectiveConfigDigest, grantSnapshotDigest: candidate.grantSnapshotDigest,
         budgetPolicyDigest: candidate.budgetPolicyDigest,

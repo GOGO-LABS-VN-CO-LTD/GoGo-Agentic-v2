@@ -28,9 +28,10 @@ export async function telegramOnce(config: TelegramOnceConfig) {
   const context = await principals.resolve(address, path.scope);
   const broker = principals.transactions;
   const policy = { gate: new PolicyGate(principals), grant: config.grant };
-  const authority = { ...config.authority, reviewTelegramProduct: path.scope,
-    verifyReviewTopic: (_context: TenantContext, target: GoalPath, sender: TelegramAddress) =>
-      Promise.resolve(matches(sender) && canonicalDigest(target) === pathDigest) };
+  const authority = { ...config.authority,
+    verifyReviewTopic: async (context: TenantContext, target: GoalPath, sender: TelegramAddress) =>
+      matches(sender) && canonicalDigest(target) === pathDigest
+        && (await config.authority.verifyReviewTopic?.(context, target, sender)) === true };
   const commands = new Commands(broker, policy, config.intake, authority);
   const reviews = new OwnerReview(broker, {
     submit: async (owner, command, poll) => {
@@ -59,14 +60,15 @@ export async function telegramOnce(config: TelegramOnceConfig) {
       if (updateId <= previous) throw new Error('telegram_poll_batch_order');
       previous = updateId;
       const prior = await lane.readUpdate(updateId);
-      if (prior) {
+      if (prior?.disposition === 'bot_origin') {
         dispositions.push({ updateId, disposition: prior.disposition, eventId: prior.event_id });
         continue;
       }
-      if (updateId < offset) throw new Error('telegram_poll_cursor_conflict');
+      if (!prior && updateId < offset) throw new Error('telegram_poll_cursor_conflict');
       const update = { botId: address.botId, epoch, updateId };
       const result = await replay.dispatch(envelope, update);
       if ('ignored' in result) {
+        if (prior) throw new Error('telegram_poll_cursor_conflict');
         await lane.ignore(update);
         dispositions.push({ updateId, disposition: result.ignored, eventId: null });
       } else {

@@ -91,7 +91,7 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
   assert.deepEqual(first.head, genesis);
   const ledger = () => inspect('SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal');
   const original = await ledger();
-  assert.equal(original.rows.at(-1)?.name, '0046_g5_owner_key_pin.sql');
+  assert.equal(original.rows.at(-1)?.name, '0047_g5_owner_key_pin_rls.sql');
   const state = () => inspect(`SELECT is_open,watermark::text,head,registry_incarnation,brain_inventory_proof_id
     FROM v2.recovery_gate WHERE singleton`);
   const gate = await state();

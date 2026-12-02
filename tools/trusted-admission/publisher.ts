@@ -639,8 +639,8 @@ export function settleExecution(ctx: Ctx, subject: ExecutionSubject, receipt: Re
 /**
  * Executor completion. Only a verification failure turns into a denial for the subject the
  * protected controller named; a publish failure (read-back, ambiguity, moved state) propagates.
- * An executor that died before writing its receipt names no subject, but the pending mark
- * written at controller completion already holds the subject denied (TA3-F-04).
+ * A failed matrix can name its subject through the protected controller even without a receipt.
+ * If the subject cannot be authenticated, the controller's pending mark holds it denied (TA3-F-04).
  */
 export async function onExecutorCompletion(
   verify: () => Promise<Receipt>, subjectOf: () => Promise<ExecutionSubject | null>,
@@ -852,9 +852,11 @@ export async function main(appKey: string) {
       else report('pending:', await markPending(ctx, pending.request, pending.pullRequest, pending.draft));
       return;
     }
+    // Leave time for the CLI to report the error before Actions terminates the job.
+    const subjectReads = new GitHub(jobDeadline - 1_000);
     const outcome = await onExecutorCompletion(
       () => control.verifyExecution(gh, revision, run.id, run.run_attempt),
-      () => control.executionSubject(gh, revision, run.id, run.run_attempt),
+      () => retryRead(() => control.executionSubject(subjectReads, revision, run), sleep, jobDeadline),
       settle,
     );
     if (outcome === 'nothing') report('nothing to publish:', { executorRunId: run.id });

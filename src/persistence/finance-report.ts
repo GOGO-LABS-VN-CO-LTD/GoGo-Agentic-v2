@@ -1,15 +1,19 @@
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny } from '../contracts/scope.ts';
 import type { ConnectionBroker } from './postgres.ts';
-import { formatUsageReport, loadFinanceReportDetails, summarizeUsage } from './usage-report.ts';
+import { formatUsageReport, loadCompanyFinanceTotals, loadFinanceReportDetails, summarizeUsage } from './usage-report.ts';
 
 async function financeReport(broker: ConnectionBroker, context: TenantContext, action: 'read' | 'export') {
-  const { scope, details } = await broker.run(context, { purpose: 'metering', action }, async sql => {
+  const report = await broker.run(context, { purpose: 'metering', action }, async sql => {
     const { scope } = context.principal;
-    // Current finance membership and ledger RLS authorize only the selected scope.
-    if (scope.kind === 'organization' && !('productId' in scope)) return deny('finance_product_scope_required');
+    if (scope.kind === 'organization' && !('productId' in scope)) {
+      if ('workspaceId' in scope) return deny('finance_product_scope_required');
+      return { scope, totals: await loadCompanyFinanceTotals(sql) };
+    }
     return { scope, details: await loadFinanceReportDetails(sql, scope, action) };
   });
+  const { scope, totals, details } = report;
+  if (totals) return formatUsageReport(scope, [], () => totals);
   return formatUsageReport(scope, details, rows => ({
     ...summarizeUsage(rows),
     costs: rows.map(row => row.cost),

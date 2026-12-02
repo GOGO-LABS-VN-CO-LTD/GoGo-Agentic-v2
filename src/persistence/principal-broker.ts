@@ -26,13 +26,15 @@ const identityRow = z.object({
 });
 
 export type DeploymentBinding = Readonly<{ environmentId: string; policyDigest: string }>;
-const origins = new WeakMap<TenantContext, DeploymentBinding>();
+type PrincipalOrigin = DeploymentBinding & Readonly<{ externalDigest: string }>;
+const origins = new WeakMap<TenantContext, PrincipalOrigin>();
 
-export function requirePrincipalOrigin(context: TenantContext, deployment: DeploymentBinding | undefined): asserts deployment is DeploymentBinding {
+export function requirePrincipalOrigin(context: TenantContext, deployment: DeploymentBinding | undefined): PrincipalOrigin {
   const origin = origins.get(context);
   if (!origin || !deployment || origin.environmentId !== deployment.environmentId || origin.policyDigest !== deployment.policyDigest) {
-    deny('invalid_principal_binding');
+    return deny('invalid_principal_binding');
   }
+  return origin;
 }
 
 const membershipRow = z.object({
@@ -83,11 +85,12 @@ export class PrincipalBroker<Credential> {
     if (identity.channel === 'gogo_telegram' && (!identity.telegram || identity.telegram.userId !== identity.externalId)) {
       return deny('invalid_principal_binding');
     }
+    const externalDigest = sha256(identity.externalId);
     return withConnection(this.pool, client => transaction(client, async sql => {
       await sql.query('SET LOCAL ROLE v2_app');
       await this.#lock(sql, await this.head());
       const { rows } = await sql.query('SELECT * FROM v2.resolve_principal($1,$2,$3)', [
-        identity.channel, sha256(identity.externalId), scopeKey(scope),
+        identity.channel, externalDigest, scopeKey(scope),
       ]);
       const member = identityRow.safeParse(rows[0]);
       if (rows.length !== 1 || !member.success || member.data.scope_id !== scopeKey(scope)) return deny('invalid_principal_binding');
@@ -105,7 +108,7 @@ export class PrincipalBroker<Credential> {
         sessionId: identity.sessionId, scopeEpoch: epoch, ...(identity.telegram && { telegram: identity.telegram }),
         selectedPrincipal: { version: 1, scope, role, subject: { actorId, principalId } },
       });
-      origins.set(context, this.#deployment);
+      origins.set(context, Object.freeze({ ...this.#deployment, externalDigest }));
       return context;
     }));
   }

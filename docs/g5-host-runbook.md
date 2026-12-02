@@ -348,10 +348,10 @@ Cài production inventory pin tại `/etc/gogo/brain/inventory-pin.json`, file r
 
 Dùng đúng cặp image `1.32.2` với digest từ release. [Temporal pins](../src/temporal/topology.ts)
 
-Build image chạy schema từ thư mục repo. Đặt `TEMPORAL_SCHEMA_IMAGE` bằng ref đầy đủ kèm digest ở liên kết trên. Image bổ sung PostgreSQL 17 client để script đọc version qua `psql`.
+Build image chạy schema từ thư mục repo. Dockerfile dùng hai image đã preload và pin digest trong [guest lockfile](../tools/trusted-admission/guest-image/inputs.lock.json). PG17 cung cấp `psql`, còn Temporal admin-tools cung cấp `temporal-sql-tool` và cây schema PostgreSQL.
 
 ```sh
-docker build --build-arg TEMPORAL_SCHEMA_IMAGE="$TEMPORAL_SCHEMA_IMAGE" \
+docker build --network=none \
   -f deploy/g5/temporal/schema-tools.Dockerfile -t g5-temporal-schema deploy/g5/temporal
 ```
 

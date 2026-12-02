@@ -19,6 +19,14 @@ concurrency:
     (github.base_ref == 'develop' || (github.event.action != 'ready_for_review' && github.event.action != 'converted_to_draft')) }}
 # TA-HOST-132 (Owner 2026-11-27): candidate CI runs on ephemeral Blacksmith VMs.
 jobs:
+  guest-like:
+    if: github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/ci-guest-like.yml
+    permissions:
+      contents: read
+    with:
+      candidate_sha: ${{ github.sha }}
+
   admitted-tree:
     if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
     runs-on: blacksmith-4vcpu-ubuntu-2604

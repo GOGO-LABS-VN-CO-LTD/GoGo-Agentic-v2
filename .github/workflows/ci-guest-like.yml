@@ -1,0 +1,49 @@
+name: CI Guest-like
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, converted_to_draft, labeled]
+  workflow_call:
+    inputs:
+      candidate_sha:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  guest-like:
+    if: >-
+      ${{ (github.event_name == 'pull_request' && github.event.pull_request.draft == true &&
+      contains(github.event.pull_request.labels.*.name, 'ci:integration')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.candidate_sha == github.sha) }}
+    runs-on: blacksmith-4vcpu-ubuntu-2604
+    timeout-minutes: 30
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || inputs.candidate_sha }}
+      TRUSTED_REF: >-
+        ${{ (github.base_ref == 'develop' || github.base_ref == 'master') && github.event.pull_request.base.sha ||
+        (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master') && github.sha || 'refs/heads/develop' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TRUSTED_REF }}
+          path: protected
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.2
+      - name: Install protected TAP parser dependencies
+        run: |
+          npm --prefix protected ci --ignore-scripts --no-audit --no-fund
+          ln -s ../protected/node_modules harness/node_modules
+      - name: Run guest-like checks
+        run: node harness/tools/ci-guest-like.ts protected candidate "$CANDIDATE_SHA"

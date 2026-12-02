@@ -12,15 +12,15 @@ on:
   pull_request_target:
     types: [closed]
     branches: [master]
-  # Fallback for a master tip that moved any other way: at most 24 hours stale.
+  # Sweep expired approvals and catch master tip moves outside PR merges.
   schedule:
-    - cron: '17 19 * * *'
+    - cron: '7 * * * *'
   workflow_dispatch:
     inputs:
       operation:
-        description: approve, revoke, reconcile or sweep
+        description: approve, revoke, reconcile, sweep or duplicate-fixture
         type: choice
-        options: [sweep, approve, revoke, reconcile]
+        options: [sweep, approve, revoke, reconcile, duplicate-fixture]
         required: true
       kind:
         description: Approval ledger kind
@@ -33,11 +33,11 @@ on:
         options: [develop, master]
         default: develop
       pull_request:
-        description: PR number (approve/reconcile; optional for brain-real at develop tip)
+        description: PR number (approve, reconcile, duplicate-fixture; optional for brain-real at develop tip)
         type: string
         required: false
       candidate_sha:
-        description: Exact PR head SHA (approve, revoke, reconcile)
+        description: Exact PR head SHA (approve, revoke, reconcile, duplicate-fixture)
         type: string
         required: false
       scope:
@@ -66,6 +66,18 @@ permissions:
   checks: read
   pull-requests: read
 jobs:
+  report-sweep-failure:
+    needs: publish
+    if: >-
+      always() && github.event_name == 'schedule' && needs.publish.result != 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Report scheduled sweep failure
+        env:
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+        run: |
+          printf '### Scheduled trusted admission sweep\n\nScheduled trusted admission sweep ended with publisher result: %s.\n' "$PUBLISH_RESULT" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
   publish:
     # No job (and no environment deployment) for an unmerged close or a foreign workflow_run.
     if: >-

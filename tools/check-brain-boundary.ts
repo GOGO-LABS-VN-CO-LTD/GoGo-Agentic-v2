@@ -225,7 +225,8 @@ function moduleAllowed(path: string, specifier: string, adapter: boolean, resolv
     return allowed(normalize(join(dirname(path), specifier))) && (resolved === undefined || allowed(resolved));
   }
   return adapter || brokerModules.get(path)?.has(specifier) || applicationPackages.has(specifier) || (specifier === 'node:net' && localSockets.has(path))
-    || (specifier === 'node:module' && path === 'src/persistence/postgres.ts');
+    || (specifier === 'node:module' && path === 'src/persistence/postgres.ts')
+    || (specifier === 'node:os' && path === 'src/entry/execution-config.ts');
 }
 
 type BrainAnalysis = {

@@ -1217,6 +1217,11 @@ function workflowExpression(expression: string) {
       }
       if (token.startsWith("'")) return token.slice(1, -1);
       if (token === 'true' || token === 'false') return token === 'true';
+      if (token === 'always') {
+        take('(');
+        take(')');
+        return true;
+      }
       if (token === 'startsWith') {
         take('(');
         const subject = any();
@@ -1225,7 +1230,7 @@ function workflowExpression(expression: string) {
         take(')');
         return typeof subject === 'string' && typeof prefix === 'string' && subject.toLowerCase().startsWith(prefix.toLowerCase());
       }
-      assert.match(token, /^(github|inputs)\./);
+      assert.match(token, /^(github|inputs|needs)\./);
       return token.split('.').reduce<unknown>((entry, key) => (entry as Record<string, unknown> | null)?.[key] ?? null, context);
     };
     const comparison = (): unknown => {
@@ -1383,6 +1388,36 @@ void test('TAS4-F-04 the publisher job starts only for its own producers, a merg
     assert.equal(starts({ ref: 'refs/heads/master', event_name, event: {} }), false, event_name);
   }
   assert.equal(starts({ ...closed(true), ref: 'refs/heads/master' }), false);
+});
+
+void test('Fable240 F-03 a secret-free job reports failed, skipped and cancelled scheduled publishes', t => {
+  const { jobs } = parse(workflowText('publish')) as {
+    jobs: Record<string, { if: string; needs?: string; steps: { run: string; env: Record<string, string> }[] }>;
+  };
+  const monitor = jobs['report-sweep-failure'];
+  assert.ok(monitor, 'scheduled sweeps need a failure report job');
+  assert.equal(monitor.needs, 'publish');
+  assert.match(monitor.if, /\balways\(\)/, 'override the default success-only dependency condition');
+  const evaluate = workflowExpression(monitor.if);
+  for (const event_name of ['schedule', 'push', 'workflow_dispatch', 'workflow_run']) {
+    for (const result of ['success', 'failure', 'skipped', 'cancelled']) {
+      assert.equal(Boolean(evaluate({ github: { event_name }, needs: { publish: { result } } })),
+        event_name === 'schedule' && result !== 'success', `${event_name}/${result}`);
+    }
+  }
+  const step = monitor.steps[0]!;
+  assert.deepEqual(step.env, { PUBLISH_RESULT: '${{ needs.publish.result }}' });
+  assert.doesNotMatch(JSON.stringify(monitor), /secrets|environment|"uses"/);
+  const dir = mkdtempSync(join(tmpdir(), 'sweep-failure-summary-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const summary = join(dir, 'summary');
+  for (const result of ['failure', 'skipped', 'cancelled']) {
+    const script = spawnSync('bash', ['-e', '-c', step.run], {
+      env: { ...process.env, GITHUB_STEP_SUMMARY: summary, PUBLISH_RESULT: result }, encoding: 'utf8',
+    });
+    assert.equal(script.status, 1, script.stderr);
+    assert.ok(readFileSync(summary, 'utf8').includes(`Scheduled trusted admission sweep ended with publisher result: ${result}.`));
+  }
 });
 
 void test('S4 a master request is a dispatch of the protected controller from the develop tip', () => {

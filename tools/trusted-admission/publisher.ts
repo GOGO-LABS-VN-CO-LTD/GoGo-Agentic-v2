@@ -15,7 +15,8 @@ import {
 } from './ledger.ts';
 import type { Approval, ApprovalPolicy, Attempt, CheckRun, Decision, DecideOptions, Entry, Receipt, Revocation, Subject,
 } from './ledger.ts';
-import { history, jobTimeoutMinutes, readOps, recordDecision, requireLease, UnknownWrite, withSubjectLock } from './queue.ts';
+import { history, jobTimeoutMinutes, journalDuplicateFixture, readOps, recordDecision, requireLease, UnknownWrite,
+  unresolvedIntents, withSubjectLock } from './queue.ts';
 import type { Held, Operation } from './queue.ts';
 
 /**
@@ -40,6 +41,7 @@ type Canonical = { run: CheckRun; decision: Decision | null };
 type Recovery = { acknowledged: CheckRun; previous: CheckRun };
 const canonicalExternalId = 'canonical';
 const retiredExternalId = 'retired';
+const duplicateFixtureLabel = 'trusted-admission-fixture';
 const draftPending = 'PR is a draft; waiting for ready_for_review';
 const acknowledgedCanonicalIds = new WeakMap<Ctx, number>();
 
@@ -339,6 +341,78 @@ export const revokeInputSchema = z.strictObject({
 });
 export const reconcileInputSchema = z.strictObject({ pull_request: z.string().regex(/^[1-9]\d{0,9}$/), candidate_sha: sha });
 
+async function requireDuplicateFixturePR(gh: GitHub, revision: string, subject: Subject, pullRequest: number) {
+  await control.requireCurrentDevelop(gh, revision);
+  const repository = z.object({ id: z.literal(subject.repositoryId) });
+  const pr = z.object({
+    number: z.literal(pullRequest), state: z.literal('open'), title: z.string(),
+    base: z.object({ ref: z.literal('develop'), repo: repository }), head: z.object({ sha, repo: repository }),
+    labels: z.array(z.object({ name: z.string() })),
+  }).safeParse(await gh.json(`pulls/${pullRequest}`));
+  if (!pr.success) throw new Error('Duplicate fixture requires an open PR into develop in this repository');
+  if (pr.data.head.sha !== subject.candidateSha) throw new Error('Duplicate fixture PR head changed');
+  if (!pr.data.title.includes('DO NOT MERGE')) throw new Error('Duplicate fixture title must contain DO NOT MERGE');
+  if (!pr.data.labels.some(label => label.name === duplicateFixtureLabel)) {
+    throw new Error(`Duplicate fixture requires the ${duplicateFixtureLabel} label`);
+  }
+}
+
+async function duplicateFixture(ctx: Ctx, pullRequest: number, requireBinding: () => Promise<void>) {
+  if (ctx.policy.appId !== 5861007) throw new Error('Duplicate fixture requires App 5861007');
+  await requireBinding();
+  const digestOf = (run: CheckRun) => hash(JSON.stringify(checkRunSchema.parse(run)));
+  const name = canonicalName(ctx.subject.target);
+  const exactUrl = (run: CheckRun) => run.url === `${ctx.checks.repoApi}/check-runs/${run.id}`;
+  const requireOriginal = async (id: number, digest: string) => {
+    const original = await ctx.checks.get(id);
+    if (digestOf(original) !== digest) throw new Error('BLOCKED: duplicate fixture original check changed');
+  };
+  return journalDuplicateFixture(ctx, pullRequest, async () => {
+    const { canonical } = await canonicalChecks(ctx);
+    const a = canonical[0];
+    if (canonical.length !== 1 || !a?.decision?.admit || a.decision.pullRequest !== pullRequest ||
+        a.run.status !== 'completed' || a.run.conclusion !== 'success' || !exactUrl(a.run)) {
+      throw new Error('Duplicate fixture requires exactly one authenticated canonical success for this PR');
+    }
+    const originalDigest = digestOf(a.run);
+    await requireOriginal(a.run.id, originalDigest);
+    const decision = decisionSchema.parse({ ...decide(null, [], ctx.policy, ctx.subject, ctx.now(), {
+      pullRequest, denial: 'Owner duplicate fixture',
+    }), generation: a.decision.generation + 1 });
+    return { originalId: a.run.id, originalDigest, decision };
+  }, async (proof, requirePostLease) => {
+    const { originalId, originalDigest, decision } = proof;
+    const body = canonicalBody(ctx, decision);
+    const matchesFailure = (run: CheckRun, id: number) => run.id === id && run.id > originalId && exactUrl(run) &&
+      authenticCheck(run, ctx.policy.appId, ctx.subject, name, ctx.checks.repoApi) &&
+      run.external_id === body.external_id && run.status === 'completed' && run.conclusion === 'failure' &&
+      run.output.title === body.title && run.output.summary === body.summary;
+    const { canonical } = await canonicalChecks(ctx);
+    await requireOriginal(originalId, originalDigest);
+    const original = canonical.find(({ run }) => run.id === originalId);
+    if (!original || digestOf(original.run) !== originalDigest) {
+      throw new Error('BLOCKED: duplicate fixture original check is not visible');
+    }
+    let failure: CheckRun;
+    if (requirePostLease) {
+      if (canonical.length !== 1) throw new Error('BLOCKED: canonical set changed before duplicate fixture POST');
+      await requireBinding();
+      requirePostLease();
+      failure = await ctx.checks.create(ctx.subject.candidateSha, body).catch(() => {
+        throw new Error('BLOCKED: duplicate fixture POST outcome unknown');
+      });
+    } else {
+      const observed = canonical.find(({ run }) => matchesFailure(run, run.id));
+      if (canonical.length !== 2 || !observed) throw new Error('BLOCKED: duplicate fixture POST outcome unknown');
+      failure = observed.run;
+    }
+    if (!matchesFailure(failure, failure.id) || !matchesFailure(await ctx.checks.get(failure.id), failure.id)) {
+      throw new Error('BLOCKED: duplicate fixture failure read-back does not match');
+    }
+    await requireOriginal(originalId, originalDigest);
+  });
+}
+
 export type Dispatch = { runId: number; runAttempt: number; eventName: string; actorId: number; actor: string;
   triggeringActor: string; senderId: number };
 
@@ -472,39 +546,43 @@ export async function reconcile(ctx: Ctx, verify: (executor: Attempt) => Promise
   });
 }
 
-/**
- * Expiry/policy invalidator. Lowers a published success whose approval deadline (minus the
- * margin), revocation, epoch or protected policy no longer holds. It cannot enforce anything
- * at merge time by itself (design §3); that is the S4 merge-consumer question.
- */
-export async function sweep(ctx: Ctx, activePolicyDigest: string, currentBase?: string): Promise<'kept' | 'lowered' | 'absent'> {
-  let result: 'kept' | 'lowered' | 'absent' = 'absent';
+type SweepState = { result: 'kept' | 'absent' } | { result: 'lowered'; reason: string };
+
+async function inspectSweep(ctx: Ctx, activePolicyDigest: string, currentBase?: string): Promise<SweepState> {
+  const { canonical } = await canonicalChecks(ctx);
+  const [current] = canonical;
+  if (!current) return { result: 'absent' };
+  if (canonical.length > 1 || !current.decision) {
+    return { result: 'lowered', reason: 'ambiguous canonical check; reconcile required' };
+  }
+  const { run, decision } = current;
+  const waitingForReview = run.status === 'queued' && run.conclusion === null && decision.reason === draftPending;
+  if (!decision.admit && (run.conclusion === 'failure' || waitingForReview)) return { result: 'kept' };
+  if (currentBase && decision.evaluation?.baseSha !== currentBase) {
+    return { result: 'lowered', reason: 'protected target tip moved' };
+  }
+  const entries = await ledger(ctx).catch(() => null);
+  const check = entries ? stillValid(decision, entries, ctx.policy, activePolicyDigest, ctx.now()) : null;
+  if (check?.valid && run.conclusion === 'success') return { result: 'kept' };
+  return { result: 'lowered', reason: check?.reason ?? 'unreadable approval ledger' };
+}
+
+/** Recheck the canonical decision under the writer lock before lowering it. */
+export async function sweep(ctx: Ctx, activePolicyDigest: string, currentBase?: string): Promise<SweepState['result']> {
+  const inspect = () => inspectSweep(ctx, activePolicyDigest, currentBase);
+  const preview = await inspect().then(state => ({ state }), (error: unknown) => ({ error }));
+  // An interrupted writer still requires fail-closed recovery, even if the canonical looks valid.
+  if ('state' in preview && preview.state.result !== 'lowered' &&
+      !unresolvedIntents(await readOps(ctx)).some(({ op }) => op.operation !== 'duplicate-fixture')) {
+    return preview.state.result;
+  }
+  let result: SweepState['result'] = 'absent';
   await withLock(ctx, 'sweep', null, async () => {
-    const { canonical } = await canonicalChecks(ctx);
-    if (canonical.length === 0) return null;
-    if (canonical.length > 1 || canonical.some(entry => !entry.decision)) {
-      result = 'lowered';
-      return lower(ctx, 'ambiguous canonical check; reconcile required');
-    }
-    result = 'kept';
-    const [{ run, decision }] = canonical as [Canonical & { decision: Decision }];
-    const waitingForReview = run.status === 'queued' && run.conclusion === null && decision.reason === draftPending;
-    if (!decision.admit && (run.conclusion === 'failure' || waitingForReview)) return null;
-    if (currentBase && decision.evaluation?.baseSha !== currentBase) {
-      result = 'lowered';
-      return lower(ctx, 'protected target tip moved');
-    }
-    let entries: Entry[] | null = null;
-    try {
-      entries = await ledger(ctx);
-    } catch {
-      entries = null;
-    }
-    const check = entries ? stillValid(decision, entries, ctx.policy, activePolicyDigest, ctx.now()) : null;
-    // A success whose own decision is past its deadline is lowered even when the ledger is fine.
-    if (check?.valid && run.conclusion === 'success') return null;
-    result = 'lowered';
-    return lower(ctx, check?.reason ?? 'unreadable approval ledger');
+    // Preserve writer failure cleanup if the canonical read itself failed.
+    if ('error' in preview) throw preview.error;
+    const state = await inspect();
+    result = state.result;
+    return state.result === 'lowered' ? lower(ctx, state.reason) : null;
   });
   return result;
 }
@@ -527,7 +605,7 @@ const executorPath = '.github/workflows/trusted-admission-executor.yml';
  * Targets whose open PRs an invalidation event re-judges, or null for any other event.
  * A push runs the pushed ref's own YAML, so no develop workflow hears a master push. A PR merged
  * into master is heard instead (pull_request_target closed runs the default branch's YAML), and a
- * daily schedule covers a tip that moved any other way. The payload only routes: the sweep reads
+ * recurring schedule covers a tip that moved any other way. The payload only routes: the sweep reads
  * the master tip from GitHub.
  */
 export function sweepTargets(eventName: string | undefined, event: unknown, repositoryId: number): Subject['target'][] | null {
@@ -647,6 +725,8 @@ const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, m
 export async function main(appKey: string) {
   const gh = new GitHub();
   const revision = control.runtime(publisherFile);
+  const eventName = process.env.GITHUB_EVENT_NAME;
+  if (eventName === 'schedule' && !appKey) throw new Error('Scheduled sweep requires the App key');
   const policy = loadApprovalPolicy();
   const runId = z.coerce.number().int().positive().parse(process.env.GITHUB_RUN_ID);
   const attempt = z.coerce.number().int().positive().parse(process.env.GITHUB_RUN_ATTEMPT);
@@ -686,32 +766,51 @@ export async function main(appKey: string) {
       report('published decision:', await settleExecution(ctx, subject, receipt, denial));
     }
   };
-  const sweepAll = async (branch: Subject['target']) => {
-    // Develop pushes, merges into master and the daily schedule; always judged against the current tips.
-    if (!await shouldSweep(gh, revision, sleep)) {
-      report('develop moved; the run for the newer tip sweeps:', { revision });
-      return;
-    }
-    const active = policyDigestAt(process.cwd(), revision);
-    const base = branch === 'develop' ? revision : await control.currentTarget(gh, branch);
-    for (let page = 1; page <= 10; page++) {
-      const pulls = z.array(z.object({ number: z.number().int().positive(), head: z.object({ sha }) }))
-        .parse(await gh.json(`pulls?state=open&base=${branch}&per_page=100&page=${page}`));
-      for (const pull of pulls) {
-        const ctx = ctxFor(pull.head.sha, branch, pull.number);
-        if (shadow) report('shadow sweep:', ctx.subject);
-        else report('sweep:', { ...ctx.subject, result: await sweep(ctx, active, base) });
+  const sweepBranches = async (branches: Subject['target'][]) => {
+    let failures = 0;
+    const recordFailure = (branch: Subject['target'], error: unknown, pullRequest?: number) => {
+      failures++;
+      const reason = error instanceof Error && !('stderr' in error) ? error.message.slice(0, 512) : 'Trusted sweep failed';
+      console.error('Admission sweep error:', JSON.stringify({ target: branch, pullRequest, reason }));
+    };
+    const sweepBranch = async (branch: Subject['target']) => {
+      // Each target sweep verifies the protected develop tip before reading policy.
+      if (!await shouldSweep(gh, revision, sleep)) {
+        report('develop moved; the run for the newer tip sweeps:', { revision });
+        return;
       }
-      if (pulls.length < 100) return;
+      const active = policyDigestAt(process.cwd(), revision);
+      const base = branch === 'develop' ? revision : await control.currentTarget(gh, branch);
+      for (let page = 1; page <= 10; page++) {
+        const pulls = z.array(z.object({ number: z.number().int().positive(), head: z.object({ sha }) }))
+          .parse(await gh.json(`pulls?state=open&base=${branch}&per_page=100&page=${page}`));
+        for (const pull of pulls) {
+          try {
+            const ctx = ctxFor(pull.head.sha, branch, pull.number);
+            if (shadow) report('shadow sweep:', ctx.subject);
+            else report('sweep:', { ...ctx.subject, result: await sweep(ctx, active, base) });
+          } catch (error) {
+            recordFailure(branch, error, pull.number);
+          }
+        }
+        if (pulls.length < 100) return;
+      }
+      throw new Error('Too many open pull requests to sweep');
+    };
+    for (const branch of branches) {
+      try {
+        await sweepBranch(branch);
+      } catch (error) {
+        recordFailure(branch, error);
+      }
     }
-    throw new Error('Too many open pull requests to sweep');
+    if (failures) throw new Error(`Sweep failed for ${failures} PR or target operation(s)`);
   };
 
-  const eventName = process.env.GITHUB_EVENT_NAME;
   const targets = sweepTargets(eventName, event, gh.context.id);
   if (targets) {
     if (targets.length === 0) report('pull request closed without a merge; no target tip moved:', { event: eventName });
-    for (const branch of targets) await sweepAll(branch);
+    else await sweepBranches(targets);
     return;
   }
   if (eventName === 'workflow_run') {
@@ -752,7 +851,7 @@ export async function main(appKey: string) {
     const branch = target.parse(targetInput || 'develop');
     const fields = Object.fromEntries(Object.entries(rest).filter(([, value]) => value !== ''));
     if (operation === 'sweep') {
-      await sweepAll(branch);
+      await sweepBranches([branch]);
       return;
     }
     if (shadow) throw new Error('App key is not provisioned; the approval ledger cannot be written');
@@ -780,6 +879,13 @@ export async function main(appKey: string) {
       const parsed = revokeInputSchema.parse({ ...fields, kind: kindInput || 'ci-policy' });
       await revoke(ctxFor(parsed.candidate_sha, branch, null), parsed.approval_id, approverId, parsed.kind);
       report('approval revoked:', { approvalId: parsed.approval_id });
+    } else if (operation === 'duplicate-fixture') {
+      if (targetInput !== 'develop') throw new Error('Duplicate fixture targets develop only');
+      const parsed = reconcileInputSchema.parse(fields);
+      const pullRequest = Number(parsed.pull_request);
+      const ctx = ctxFor(parsed.candidate_sha, branch, pullRequest);
+      const result = await duplicateFixture(ctx, pullRequest, () => requireDuplicateFixturePR(gh, revision, ctx.subject, pullRequest));
+      report('duplicate fixture:', { ...ctx.subject, pullRequest, result });
     } else if (operation === 'reconcile') {
       const parsed = reconcileInputSchema.parse(fields);
       const pullRequest = Number(parsed.pull_request);

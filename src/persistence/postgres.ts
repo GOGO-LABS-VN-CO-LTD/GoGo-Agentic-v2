@@ -316,7 +316,8 @@ const recovery043Migrations = [...recovery042Migrations, '0043_v1_import_write_g
 const recovery044Migrations = [...recovery043Migrations, '0044_g5_execution_recovery.sql'] as const;
 const recovery045Migrations = [...recovery044Migrations, '0045_scheduler_claims.sql'] as const;
 const recovery047Migrations = [...recovery045Migrations, '0046_g5_owner_key_pin.sql', '0047_g5_owner_key_pin_rls.sql'] as const;
-export const migrations = [...recovery047Migrations, '0048_g5_owner_approval.sql'] as const;
+const recovery048Migrations = [...recovery047Migrations, '0048_g5_owner_approval.sql'] as const;
+export const migrations = recovery048Migrations;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -408,6 +409,11 @@ const recovery047Manifest: ReadonlyMap<string, string> = new Map([
   ['0047_g5_owner_key_pin_rls.sql', '4af22118ab17fb34ef2b0e896b218c45f890e6c4964ba21d63d927ce61e54517'],
 ]);
 
+const recovery048Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery047Manifest,
+  ['0048_g5_owner_approval.sql', 'b1a8b40f905987b0ab05956c4fe30c31b9acab5ddc40969fac7d450fc530dffe'],
+]);
+
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -420,6 +426,7 @@ const registryRecoveryCuts = {
   'recovery/044': { names: recovery044Migrations, manifest: recovery044Manifest, failure: 'recovery_044' },
   'recovery/045': { names: recovery045Migrations, manifest: recovery045Manifest, failure: 'recovery_045' },
   'recovery/047': { names: recovery047Migrations, manifest: recovery047Manifest, failure: 'recovery_047' },
+  'recovery/048': { names: recovery048Migrations, manifest: recovery048Manifest, failure: 'recovery_048' },
 } as const;
 
 const migrationDirectory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';

@@ -9,6 +9,7 @@
     "npm": "10.9.7"
   },
   "scripts": {
+    "telegram": "node --import tsx src/entry/telegram.ts",
     "execution:start": "node --import tsx src/entry/execution.ts",
     "typecheck": "tsc --noEmit",
     "build": "node -e \"require('node:fs').rmSync('dist/production',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",

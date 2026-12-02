@@ -841,7 +841,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   }
 
   async function reviewFixture(label: string, questions: PlanVersion['planning']['ownerQuestions'] = [],
-    taskDrafts = plan.tasks, db: ReviewDatabase = { admin, app, runtimeAdmin, broker }) {
+    taskDrafts = plan.tasks, db: ReviewDatabase = { admin, app, runtimeAdmin, broker }, caseJournal = journal) {
     const { admin, app, runtimeAdmin, broker } = db;
     const { path: target } = await seedOutboxGoal(label, broker);
     const newPath = { ...target, planId: label + '-plan' };
@@ -912,7 +912,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       },
     };
     const compose = () => {
-      const commands = new Commands(broker, policy, fixtureBroker(runtimeAdmin, journal, true));
+      const commands = new Commands(broker, policy, fixtureBroker(runtimeAdmin, caseJournal, true));
       return { commands, reviews: new OwnerReview(broker, {
         submit: async (context, input) => ({ event: await commands.execute(context, input), delivery: 'sent' }),
       }, policy) };
@@ -923,11 +923,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const orderState = initialOrder(target);
     await orderThrough(broker, commands, 2, orderState);
     const session = replaySession(contexts.gogo, target);
-    const telegram = await issueFixtureContext(session(address), admin);
+    const telegram = await issueFixtureContext(session(address), admin, caseJournal);
     await provision(admin, sql => seedFixtureIdentity(sql, session({ ...address, userId: '402' })));
-    const gateway = new RecordingTelegram(telegramAddress => resolveFixtureIdentity(app, session(telegramAddress), journal));
+    const gateway = new RecordingTelegram(telegramAddress => resolveFixtureIdentity(app, session(telegramAddress), caseJournal));
     const cli = await issueFixtureContext(createTrustedAdapter(() => ({ version: 1, channel: 'cli', authenticatedActorId: goal.owner.actorId,
-      selectedPrincipal: contexts.gogo.principal, boundScope: gogo, scopeEpoch: epoch, sessionId: 'verified-cli-owner' }))(null), admin);
+      selectedPrincipal: contexts.gogo.principal, boundScope: gogo, scopeEpoch: epoch, sessionId: 'verified-cli-owner' }))(null), admin, caseJournal);
     const replay = (input: unknown, overrides = {}, service = reviews) => telegramReview(service, gateway,
       { address, path: target, input, verified: true, ...overrides });
     const readRows = async (table: 'approvals' | 'owner_replan_requests' | 'owner_review_responses') =>
@@ -971,6 +971,59 @@ void test('PostgreSQL + pgvector persistence and restore', {
       verifier: (value: typeof proofReadback) => { proofReadback = value; } };
   }
 
+  async function telegramDatabase(suite: TestContext, name: string) {
+    const directory = join(temporary, name);
+    const journalKey = randomBytes(32);
+    await mkdir(directory, { mode: 0o700 });
+    const caseJournal = new FileDenialJournal(directory, join(directory, 'head.json'), journalKey);
+    await caseJournal.initialize();
+    await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
+    const caseAdmin = pool(name);
+    const caseApp = pool(name, 'app', 2);
+    const caseRuntimeAdmin = pool(name, 'runtime_admin');
+    suite.after(async () => { await Promise.all([close(caseRuntimeAdmin), close(caseApp), close(caseAdmin)]); });
+    await inspect(caseAdmin, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
+      GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+    await migrate(caseAdmin);
+    await seedDeployment(caseAdmin);
+    await seed(caseAdmin);
+    await inspect(caseAdmin, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton AND NOT restore_required'));
+    const db = { admin: caseAdmin, app: caseApp, runtimeAdmin: caseRuntimeAdmin, broker: fixtureBroker(caseApp, caseJournal) };
+    return { db, caseJournal, directory, journalKey };
+  }
+
+  await t.test('G4 Telegram long-poll ticket dispositions', async suite => {
+    const { telegramPollTicketCases } = await import('./telegram-long-poll.ts');
+    for (const scenario of ['tickets', 'superseded', 'replan'] as const) {
+      await suite.test(scenario, async cases => {
+        const name = 'v2_telegram_poll_' + scenario;
+        const { db, caseJournal } = await telegramDatabase(cases, name);
+        cases.after(() => inspect(host, sql => sql.query(`DROP DATABASE ${name}`)).then(() => undefined));
+        const fixture = await reviewFixture('g4-poll-' + scenario, [], plan.tasks, db, caseJournal);
+        await telegramPollTicketCases(cases, scenario, { ...fixture, admin: db.admin, app: db.app, journal: caseJournal, owner: contexts.gogo,
+          project: sequence => orderThrough(db.broker, fixture.commands, sequence, fixture.orderState),
+          async replan(revision) {
+            const digest = planDigest(fixture.candidate);
+            await recordReplan(fixture, { kind: 'owner_constraint', path: fixture.candidate.path, planDigest: digest,
+              source: { evidenceId: 'poll-replan', revision: 1, digest }, taskIds: [] }, revision, fixture.cli);
+            await fixture.successor(null, revision + 1);
+          } });
+      });
+    }
+  });
+
+  await t.test('G4 #16 Telegram once persists the batch prefix and excludes a second process', { timeout: 60_000 }, async suite => {
+    const name = 'v2_telegram_long_poll';
+    const { db, caseJournal, directory, journalKey } = await telegramDatabase(suite, name);
+    const fixture = await reviewFixture('g4-telegram-long-poll', [], plan.tasks, db, caseJournal);
+    const card = await fixture.reviews.open(fixture.telegram, fixture.target);
+    await orderThrough(db.broker, fixture.commands, 3, fixture.orderState);
+    const { telegramLongPollCase } = await import('./telegram-long-poll.ts');
+    await telegramLongPollCase(suite, {
+      ...fixture, buttons: card.buttons, admin: db.admin, adminUrl: databaseUri(name), appUrl: databaseUri(name, 'app'),
+      directory, journalKey, owner: contexts.gogo,
+    });
+  });
 
   await t.test('S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only', async () => {
     const binding = (activityId: string, attempt = 1) => Object.freeze({

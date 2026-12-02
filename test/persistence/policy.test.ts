@@ -139,6 +139,13 @@ void test('PolicyGate brands an allowed operation after SQL verification and exp
   assert.equal(f.calls.at(-1)?.statement, 'COMMIT');
 });
 
+void test('PolicyGate denies a truthy non-boolean recheck result', async () => {
+  const f = fixture();
+  const recheck = () => Promise.resolve('false' as unknown as boolean);
+  await assert.rejects(f.gate.authorize(owner, request, binding, () => Promise.resolve(), { recheck }),
+    (error: unknown) => error instanceof PolicyDenied && error.code === 'policy_sql_recheck_denied');
+});
+
 void test('I-RCPT stale membership rolls back even when the caller catches the denial', async () => {
   const f = fixture({ active: false });
   const work = f.broker.transactions.run(owner, { purpose: 'planning', action: 'read' }, async sql => {

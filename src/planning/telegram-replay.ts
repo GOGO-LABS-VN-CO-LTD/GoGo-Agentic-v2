@@ -4,7 +4,8 @@ import { requireContext, TelegramAddressSchema } from '../contracts/identity.ts'
 import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
 import { deny, sameScope } from '../contracts/scope.ts';
 import type { GoalPath, Product } from '../contracts/scope.ts';
-import { telegramReviewReplay } from './review-ingress.ts';
+import type { TelegramPollUpdate } from '../persistence/telegram-poll.ts';
+import { telegramReviewCallbackData, telegramReviewReplay } from './review-ingress.ts';
 import type { OwnerReview } from './review-ingress.ts';
 import { renderTelegramHelp, telegramCommandCatalog } from './telegram-help.ts';
 import type { TelegramHelpProfile } from './telegram-help.ts';
@@ -14,6 +15,12 @@ const topic = z.object({
   chat: z.object({ id: z.int() }), message_thread_id: z.int().positive(), is_topic_message: z.literal(true),
 });
 const updateId = z.int().nonnegative();
+const updateEnvelope = z.object({ update_id: updateId });
+const senderEnvelope = z.object({ from: sender });
+const botOrigin = updateEnvelope.extend({
+  callback_query: senderEnvelope.optional(),
+  message: senderEnvelope.optional(),
+});
 const update = z.union([
   z.object({ update_id: updateId, callback_query: z.object({
     from: sender, message: topic, data: z.string().min(1).max(64),
@@ -39,7 +46,7 @@ export interface TelegramReplaySource {
     // Present when Goals are enabled. Only this bot displays Goal/Dashboard commands.
     goalCoordinatorBotId?: string;
   };
-  resolve(address: TelegramAddress): Promise<{ context: TenantContext; path: GoalPath }>;
+  resolve(address: TelegramAddress): Promise<{ context: TenantContext; path: GoalPath } | null>;
 }
 
 function addressedCommand(text: string, botUsername: string) {
@@ -53,47 +60,61 @@ function addressedCommand(text: string, botUsername: string) {
 export class TelegramReplay {
   constructor(private readonly reviews: OwnerReview, private readonly source: TelegramReplaySource) {}
 
-  async dispatch(envelope: unknown) {
-    const { from, message, callbackData, text, updateId } = update.parse(envelope);
+  async dispatch(envelope: unknown, poll?: TelegramPollUpdate) {
+    const origin = botOrigin.safeParse(envelope).data;
+    if ((origin?.callback_query ?? origin?.message)?.from.is_bot) return { ignored: 'bot_origin' } as const;
+    const parsed = update.safeParse(envelope);
+    if (!parsed.success) {
+      if (poll) return { ignored: 'rejected' } as const;
+      throw parsed.error;
+    }
+    const { from, message, callbackData, text, updateId } = parsed.data;
     if (from.is_bot) return { ignored: 'bot_origin' } as const;
-
-    const resolveBinding = async () => {
-      const address = TelegramAddressSchema.parse({ botId: this.source.botId, userId: String(from.id),
-        chatId: String(message.chat.id), topicId: String(message.message_thread_id) });
-      const { context, path } = await this.source.resolve(address);
-      if (!context.telegram || canonicalDigest(context.telegram) !== canonicalDigest(address)) return deny('review_topic_mismatch');
-      return { context, path };
-    };
 
     const addressed = text === null ? undefined : addressedCommand(text, this.source.botUsername);
     const command = addressed?.name;
-    if (!addressed?.args && (command === 'help' || command === 'commands')) {
+    const helpCommand = !addressed?.args && (command === 'help' || command === 'commands') ? command : undefined;
+    const review = text === null || text === `/goal-review@${this.source.botUsername} ${this.source.reviewRef}`;
+    const disposition = telegramCommandCatalog.find(([name]) => name === command)?.[5];
+    if (!review && !helpCommand && (!disposition || disposition === 'MERGE' || command === 'help'
+        || command === 'commands' || command === 'goal-review')) {
+      if (poll) return { ignored: 'rejected' } as const;
+      return deny('unsupported_telegram_replay_command');
+    }
+    const address = TelegramAddressSchema.safeParse({ botId: this.source.botId, userId: String(from.id),
+      chatId: String(message.chat.id), topicId: String(message.message_thread_id) });
+    if (!address.success) {
+      if (poll) return { ignored: 'rejected' } as const;
+      throw address.error;
+    }
+    const binding = await this.source.resolve(address.data);
+    if (!binding?.context.telegram || canonicalDigest(binding.context.telegram) !== canonicalDigest(address.data)) {
+      if (poll) return { ignored: 'rejected' } as const;
+      return deny('review_topic_mismatch');
+    }
+    const { context, path } = binding;
+    if (helpCommand) {
       const help = this.source.help;
-      if (!help) return deny('telegram_help_profile_unavailable');
-      const { context, path } = await resolveBinding();
+      if (!help) {
+        if (poll) return { ignored: 'rejected' } as const;
+        return deny('telegram_help_profile_unavailable');
+      }
       if (context.channel !== 'gogo_telegram') return deny('review_topic_mismatch');
       requireContext(context, path.scope, context.scopeEpoch);
-      return renderTelegramHelp(command, this.source.botUsername, help.profile, help.goalCoordinatorBotId === this.source.botId);
+      return renderTelegramHelp(helpCommand, this.source.botUsername, help.profile, help.goalCoordinatorBotId === this.source.botId);
     }
-
-    if (text !== null && text !== `/goal-review@${this.source.botUsername} ${this.source.reviewRef}`) {
-      const entry = telegramCommandCatalog.find(([name]) => name === command);
-      const disposition = entry?.[5];
-      if (!disposition || disposition === 'MERGE' || command === 'help' || command === 'commands' || command === 'goal-review') {
-        return deny('unsupported_telegram_replay_command');
-      }
-      const { context, path } = await resolveBinding();
+    if (!review) {
       const product = this.source.catalogProduct;
       if (context.channel !== 'gogo_telegram' || !product || !sameScope(path.scope, product)) return deny('review_topic_mismatch');
       requireContext(context, product, context.scopeEpoch);
       if (disposition === 'PENDING') return { code: 'telegram_command_pending', text: 'chưa hỗ trợ trong V2' } as const;
       return { code: 'telegram_command_unimplemented', text: 'chưa có trong V2' } as const;
     }
-    return telegramReviewReplay(this.reviews, {
-      verify: async () => {
-        const { context, path } = await resolveBinding();
-        return { context, path, input: callbackData === null ? { command: '/goal-review' } : { callbackData }, updateId };
-      },
-    }, envelope);
+    if (poll && callbackData !== null && !telegramReviewCallbackData.safeParse(callbackData).success) {
+      return { ignored: 'rejected' } as const;
+    }
+    const input = callbackData === null ? { command: '/goal-review' } : { callbackData };
+    const gateway = { verify: () => Promise.resolve({ ...binding, input, updateId }) };
+    return telegramReviewReplay(this.reviews, gateway, envelope, poll);
   }
 }

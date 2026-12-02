@@ -36,6 +36,8 @@ import type { PlanReviewAuthority } from '../planning/critique-ledger.ts';
 import { followsCritiqueAncestor, readPlanCritique, requirePlanCritique } from '../planning/critique-ledger.ts';
 import { planQuestion, planQuestionReference, reviewButtons, reviewDeadline, ReviewResponse, ReviewTicket,
   ReviewToken, sameResponse } from '../planning/owner-review.ts';
+import { recordTelegramUpdate } from './telegram-poll.ts';
+import type { TelegramPollUpdate } from './telegram-poll.ts';
 import { appendUsage } from './usage.ts';
 import { LaunchFailure } from '../contracts/cli.ts';
 import { UsageLedgerRecordSchema } from '../contracts/usage.ts';
@@ -613,6 +615,14 @@ export class Commands {
     return this.#submit(context, CommandSchema.parse(input), undefined, environmentId);
   }
 
+  async executeTelegramReview(context: TenantContext, input: unknown, update: TelegramPollUpdate, environmentId?: string) {
+    const command = CommandSchema.parse(input);
+    if (context.channel !== 'gogo_telegram' || !['open_owner_review', 'respond_owner_review'].includes(command.kind)) {
+      return deny('telegram_poll_binding_mismatch');
+    }
+    return this.#runCommand(context, command, undefined, environmentId, undefined, update);
+  }
+
   async ordered(context: TenantContext, input: unknown, claim: unknown): Promise<Event> {
     return this.#submit(context, CommandSchema.parse(input), OrderedProofSchema.parse(claim));
   }
@@ -667,11 +677,11 @@ export class Commands {
     return event;
   }
 
-  #runCommand(context: TenantContext, command: Command, proof?: OrderedProof, environmentId?: string, stageIntake?: StageIntake) {
+  #runCommand(context: TenantContext, command: Command, proof?: OrderedProof, environmentId?: string, stageIntake?: StageIntake, telegramUpdate?: TelegramPollUpdate) {
     const operation = commandOperation(command);
     const purpose = operationRegistry.get(operation ?? '')?.purposes[0] ?? 'access-control';
     return this.#commandBroker(context, command).run(context, { purpose, action: 'read', ...(proof && { order: proof }) },
-      sql => this.#execute(sql, context, command, proof, false, purpose, environmentId, stageIntake));
+      sql => this.#execute(sql, context, command, proof, false, purpose, environmentId, stageIntake, telegramUpdate));
   }
 
   async #authorizeCommand(sql: Sql, context: TenantContext, command: Command, purpose: string,
@@ -842,7 +852,7 @@ export class Commands {
   }
 
   async #execute(sql: Sql, context: TenantContext, command: InternalCommand, proof?: OrderedProof, finishingReasoning = false,
-    purpose = 'command', environmentId?: string, stageIntake?: StageIntake): Promise<Event> {
+    purpose = 'command', environmentId?: string, stageIntake?: StageIntake, telegramUpdate?: TelegramPollUpdate): Promise<Event> {
     const keys = [...goalKey(command.path)];
     const sameTenant = sameScope(context.principal.scope, command.path.scope);
     const requestHash = canonicalDigest(command);
@@ -870,6 +880,7 @@ export class Commands {
     if (saved) {
       if (!replay) return deny('command_id_conflict');
       await stageIntake?.(sql, true);
+      if (telegramUpdate) await recordTelegramUpdate(sql, context, telegramUpdate, replay);
       return replay;
     }
     if (command.kind === 'create_goal') {
@@ -925,6 +936,7 @@ export class Commands {
       if (cleared.rowCount !== 1) return deny('incomplete_goal_intake');
     }
     await stageIntake?.(sql, false);
+    if (telegramUpdate) await recordTelegramUpdate(sql, context, telegramUpdate, event);
     return event;
   }
 

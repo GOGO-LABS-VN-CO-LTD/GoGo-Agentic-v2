@@ -4,6 +4,7 @@ import { TelegramAddressSchema } from '../contracts/identity.ts';
 import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
 import { deny } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
+import type { TelegramPollUpdate } from '../persistence/telegram-poll.ts';
 import { telegramReviewReplay } from './review-ingress.ts';
 import type { OwnerReview } from './review-ingress.ts';
 
@@ -12,6 +13,12 @@ const topic = z.object({
   chat: z.object({ id: z.int() }), message_thread_id: z.int().positive(), is_topic_message: z.literal(true),
 });
 const updateId = z.int().nonnegative();
+const updateEnvelope = z.object({ update_id: updateId });
+const senderEnvelope = z.object({ from: sender });
+const botOrigin = updateEnvelope.extend({
+  callback_query: senderEnvelope.optional(),
+  message: senderEnvelope.optional(),
+});
 const update = z.union([
   z.object({ update_id: updateId, callback_query: z.object({
     from: sender, message: topic, data: z.string().min(1).max(64),
@@ -36,7 +43,9 @@ export interface TelegramReplaySource {
 export class TelegramReplay {
   constructor(private readonly reviews: OwnerReview, private readonly source: TelegramReplaySource) {}
 
-  async dispatch(envelope: unknown) {
+  async dispatch(envelope: unknown, poll?: TelegramPollUpdate) {
+    const origin = botOrigin.safeParse(envelope).data;
+    if ((origin?.callback_query ?? origin?.message)?.from.is_bot) return { ignored: 'bot_origin' } as const;
     const { from, message, callbackData, text, updateId } = update.parse(envelope);
     if (from.is_bot) return { ignored: 'bot_origin' } as const;
 
@@ -51,6 +60,6 @@ export class TelegramReplay {
         if (!context.telegram || canonicalDigest(context.telegram) !== canonicalDigest(address)) return deny('review_topic_mismatch');
         return { context, path, input: callbackData === null ? { command: '/goal-review' } : { callbackData }, updateId };
       },
-    }, envelope);
+    }, envelope, poll);
   }
 }

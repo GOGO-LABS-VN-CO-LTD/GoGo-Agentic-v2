@@ -258,6 +258,7 @@ export async function bindTenantSettings(sql: Sql, context: TenantContext, reque
     String(scopeEpoch), principal.role, String(head.sequence), head.hash, sessionId,
     deployment.environmentId, deployment.policyDigest, context.channel,
   ]);
+  if (context.telegram) await sql.query("SELECT set_config('v2.telegram_bot', $1, true)", [context.telegram.botId]);
   if (request.order) {
     const { lineage, sequence, token } = request.order;
     await sql.query(`SELECT set_config('v2.order_lineage', $1, true), set_config('v2.order_sequence', $2, true),
@@ -315,7 +316,8 @@ const recovery042Migrations = [...recovery039Migrations, '0040_v1_import_history
 const recovery043Migrations = [...recovery042Migrations, '0043_v1_import_write_guard.sql'] as const;
 const recovery044Migrations = [...recovery043Migrations, '0044_g5_execution_recovery.sql'] as const;
 const recovery045Migrations = [...recovery044Migrations, '0045_scheduler_claims.sql'] as const;
-export const migrations = recovery045Migrations;
+const recovery046Migrations = [...recovery045Migrations, '0046_telegram_poll.sql'] as const;
+export const migrations = recovery046Migrations;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -401,6 +403,11 @@ const recovery045Manifest: ReadonlyMap<string, string> = new Map([
   ['0045_scheduler_claims.sql', '74bf5db954966ab66bbc359f414fc9254fe6490a180bcbd32b537c23db44d7e8'],
 ]);
 
+const recovery046Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery045Manifest,
+  ['0046_telegram_poll.sql', 'f7ba78a92301c23f3cbc8cb655c221eda42c2bfa32686e619da31467235de3fb'],
+]);
+
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -412,6 +419,7 @@ const registryRecoveryCuts = {
   'recovery/043': { names: recovery043Migrations, manifest: recovery043Manifest, failure: 'recovery_043' },
   'recovery/044': { names: recovery044Migrations, manifest: recovery044Manifest, failure: 'recovery_044' },
   'recovery/045': { names: recovery045Migrations, manifest: recovery045Manifest, failure: 'recovery_045' },
+  'recovery/046': { names: recovery046Migrations, manifest: recovery046Manifest, failure: 'recovery_046' },
 } as const;
 
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys,

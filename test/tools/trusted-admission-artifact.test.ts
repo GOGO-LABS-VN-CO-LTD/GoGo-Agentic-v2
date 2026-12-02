@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
+import { crc32, deflateRawSync } from 'node:zlib';
 import type { TestContext } from 'node:test';
 import { GitHub } from '../../tools/trusted-admission/github.ts';
 import type { Run } from '../../tools/trusted-admission/github.ts';
@@ -26,10 +27,10 @@ const bytes = Buffer.from(
 const digest = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 
 function serveArtifact(t: TestContext, outcomes: (number | Error)[],
-  { listedDigest, listingStatus = 200 }: { listedDigest?: string; listingStatus?: number } = {}) {
+  { listedDigest, listingStatus = 200, archive = bytes }: { listedDigest?: string; listingStatus?: number; archive?: Buffer } = {}) {
   for (const [key, value] of Object.entries({
     GITHUB_API_URL: 'https://api.github.com', GITHUB_REPOSITORY: 'example/repository',
-    GITHUB_REPOSITORY_ID: String(repositoryId), GH_TOKEN: token,
+    GITHUB_REPOSITORY_ID: String(repositoryId), GH_TOKEN: token, PATH: '',
   })) {
     const original = process.env[key];
     process.env[key] = value;
@@ -52,8 +53,8 @@ function serveArtifact(t: TestContext, outcomes: (number | Error)[],
         return Promise.resolve(new Response(`${signedUrl(1)} ${token}`, { status: listingStatus }));
       }
       return Promise.resolve(Response.json({ total_count: 1, artifacts: [{
-        id: artifactId, name, expired: false, size_in_bytes: bytes.length,
-        digest: `sha256:${listedDigest ?? digest(bytes)}`,
+        id: artifactId, name, expired: false, size_in_bytes: archive.length,
+        digest: `sha256:${listedDigest ?? digest(archive)}`,
         workflow_run: { id: run.id, repository_id: repositoryId, head_sha: run.head_sha },
       }] }));
     }
@@ -64,7 +65,7 @@ function serveArtifact(t: TestContext, outcomes: (number | Error)[],
     const outcome = outcomes[downloads++];
     assert.ok(outcome, 'Unexpected extra storage GET');
     if (outcome instanceof Error) return Promise.reject(outcome);
-    return Promise.resolve(new Response(outcome === 200 ? new Uint8Array(bytes) : null, { status: outcome }));
+    return Promise.resolve(new Response(outcome === 200 ? new Uint8Array(archive) : null, { status: outcome }));
   });
 
   t.after(() => {
@@ -151,3 +152,106 @@ void test('artifact stops after the first download on a ZIP digest mismatch', as
   await assert.rejects(gh.artifact(run, name), { message: 'GitHub artifact digest mismatch' });
   assert.equal(downloadCount(), 1);
 });
+
+function manifestArchive({ filename = 'manifest.json', copies = 1, content = Buffer.from(manifest),
+  method = 8, checksum = crc32(content), descriptor = false } = {}) {
+  const label = Buffer.from(filename);
+  const payload = method === 8 ? deflateRawSync(content) : content;
+  const metadata = Buffer.alloc(12);
+  metadata.writeUInt32LE(checksum, 0);
+  metadata.writeUInt32LE(payload.length, 4);
+  metadata.writeUInt32LE(content.length, 8);
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(descriptor ? 8 : 0, 6);
+  local.writeUInt16LE(method, 8);
+  if (!descriptor) metadata.copy(local, 14);
+  local.writeUInt16LE(label.length, 26);
+  const trailer = descriptor ? Buffer.concat([Buffer.from([0x50, 0x4b, 7, 8]), metadata]) : Buffer.alloc(0);
+  const record = Buffer.concat([local, label, payload, trailer]);
+  const records = [];
+  const directory = [];
+  for (let index = 0; index < copies; index++) {
+    records.push(record);
+    const header = Buffer.alloc(46);
+    header.writeUInt32LE(0x02014b50);
+    local.copy(header, 6, 4, 14);
+    metadata.copy(header, 16);
+    header.writeUInt16LE(label.length, 28);
+    header.writeUInt32LE(index * record.length, 42);
+    directory.push(header, label);
+  }
+  const central = Buffer.concat(directory);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50);
+  end.writeUInt16LE(copies, 8);
+  end.writeUInt16LE(copies, 10);
+  end.writeUInt32LE(central.length, 12);
+  end.writeUInt32LE(copies * record.length, 16);
+  return Buffer.concat([...records, central, end]);
+}
+
+void test('artifact reads a streamed DEFLATE manifest at the size limit', async t => {
+  const content = Buffer.alloc(1024 * 1024, 65);
+  const { gh } = serveArtifact(t, [200], { archive: manifestArchive({ content, descriptor: true }) });
+  assert.equal((await gh.artifact(run, name)).text, content.toString());
+});
+
+for (const [label, options, error] of [
+  ['two entries', { copies: 2 }, 'Unexpected artifact entry count'],
+  ['other filename', { filename: 'manifest.txt' }, 'Unexpected artifact entry'],
+  ['wrong CRC', { checksum: 0 }, 'Artifact manifest CRC mismatch'],
+  ['oversize manifest', { content: Buffer.alloc(1024 * 1024 + 1, 65) }, 'Artifact manifest is too large'],
+  ['unsupported method', { method: 9 }, 'Unsupported artifact compression'],
+] as const) {
+  void test(`artifact rejects ${label} after verifying the ZIP digest`, async t => {
+    const { gh } = serveArtifact(t, [200], { archive: manifestArchive(options) });
+    await assertSafeError(gh.artifact(run, name), error);
+  });
+}
+
+for (const invalid of ['encryption', 'descriptor CRC', 'ZIP64 size', 'archive comment', 'directory attribute',
+  'false inflated size', 'trailing deflate bytes'] as const) {
+  void test(`artifact rejects ${invalid}`, async t => {
+    let archive = manifestArchive({ descriptor: true });
+    const end = archive.length - 22;
+    const central = archive.readUInt32LE(end + 16);
+    switch (invalid) {
+      case 'encryption':
+        archive.writeUInt16LE(9, 6);
+        archive.writeUInt16LE(9, central + 8);
+        break;
+      case 'descriptor CRC':
+        archive.writeUInt32LE(0, central - 12);
+        break;
+      case 'ZIP64 size':
+        archive.writeUInt32LE(0xffffffff, central + 24);
+        break;
+      case 'archive comment':
+        archive.writeUInt16LE(1, end + 20);
+        archive = Buffer.concat([archive, Buffer.from('x')]);
+        break;
+      case 'directory attribute':
+        archive.writeUInt32LE(16, central + 38);
+        break;
+      case 'false inflated size':
+        archive.writeUInt32LE(1, central - 4);
+        archive.writeUInt32LE(1, central + 24);
+        break;
+      case 'trailing deflate bytes': {
+        const length = archive.readUInt32LE(central + 20) + 1;
+        archive.writeUInt32LE(length, central - 8);
+        archive.writeUInt32LE(length, central + 20);
+        archive.writeUInt32LE(central + 1, end + 16);
+        archive = Buffer.concat([archive.subarray(0, central - 16), Buffer.alloc(1), archive.subarray(central - 16)]);
+        break;
+      }
+    }
+    const { gh } = serveArtifact(t, [200], { archive });
+    const error = invalid === 'ZIP64 size' ? 'Artifact manifest is too large' :
+      invalid === 'false inflated size' || invalid === 'trailing deflate bytes' ? 'Invalid artifact deflate stream' :
+        'Invalid artifact ZIP';
+    await assertSafeError(gh.artifact(run, name), error);
+  });
+}

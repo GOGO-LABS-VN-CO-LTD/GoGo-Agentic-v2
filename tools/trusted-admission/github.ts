@@ -1,9 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { z } from 'zod';
+import { readManifestZip, manifestLimit } from './manifest-zip.ts';
 import { hash, sha } from './contract.ts';
 import type { Evaluation, Evidence } from './contract.ts';
 
@@ -29,7 +27,6 @@ export const jobSchema = z.object({
 export type Run = z.infer<typeof runSchema>;
 export type Job = z.infer<typeof jobSchema>;
 
-const manifestLimit = 1024 * 1024;
 const artifactTransportError = 'Artifact download failed (TransportError)';
 const retryableTransportCodes = new Set<string>([
   'EAI_AGAIN', 'ENOTFOUND', 'ECONNABORTED', 'ECONNREFUSED', 'ECONNRESET', 'EPIPE',
@@ -160,19 +157,8 @@ export class GitHub {
     }
     const bytes = await boundedBody(download, manifestLimit);
     if (`sha256:${hash(bytes)}` !== entry.digest) throw new Error('GitHub artifact digest mismatch');
-    const scratch = mkdtempSync(join(tmpdir(), 'admission-artifact-'));
-    try {
-      const archive = join(scratch, 'artifact.zip');
-      writeFileSync(archive, bytes);
-      const unzip = (args: string[]) => execFileSync('unzip', args, {
-        maxBuffer: manifestLimit, timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: process.env.PATH },
-      });
-      if (unzip(['-Z1', archive]).toString() !== 'manifest.json\n') throw new Error('Unexpected artifact entry');
-      const text = new TextDecoder('utf-8', { fatal: true }).decode(unzip(['-p', archive, 'manifest.json']));
-      return { artifact: { runId: run.id, attempt: run.run_attempt, artifactId: entry.id, contentDigest: hash(text) }, text };
-    } finally {
-      rmSync(scratch, { recursive: true, force: true });
-    }
+    const text = readManifestZip(bytes);
+    return { artifact: { runId: run.id, attempt: run.run_attempt, artifactId: entry.id, contentDigest: hash(text) }, text };
   }
 }
 

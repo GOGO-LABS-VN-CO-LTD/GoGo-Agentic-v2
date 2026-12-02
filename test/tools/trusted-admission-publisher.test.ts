@@ -548,7 +548,7 @@ void test('S3 executor completion: only verification failures become denials, pu
   assert.equal(subjectRead, false, 'a publish failure is not re-labelled as a verification failure');
 });
 
-void test('S3 the App key never reaches Git or unzip child processes of the publisher', t => {
+void test('S3 Git is the only child process in the GitHub adapter and never receives the App key', t => {
   const dir = mkdtempSync(join(tmpdir(), 'admission-env-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dump = join(dir, 'env.txt');
@@ -578,7 +578,7 @@ void test('S3 the App key never reaches Git or unzip child processes of the publ
   assert.match(scrubbed, /PATH=/);
   assert.doesNotMatch(scrubbed, /throwaway-sentinel|ADMISSION_APP_PRIVATE_KEY/);
   const github = readFileSync(new URL('../../tools/trusted-admission/github.ts', import.meta.url), 'utf8');
-  assert.match(github, /execFileSync\('unzip', args, \{[^}]*env: \{ PATH: process\.env\.PATH \}/);
+  assert.deepEqual([...github.matchAll(/execFileSync\(([^,]+),/g)].map(match => match[1]), ["'git'"]);
 });
 
 // ---- Astra round 1 (TA3-F-01..F-08) ----

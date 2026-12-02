@@ -405,10 +405,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
     if (applicationName) url.searchParams.set('application_name', applicationName);
     return url.toString();
   }
-  function pool(db = 'test', user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer' | 'brain_broker' | 'brain_ingress' | 'brain_inventory_verifier', max = 1, applicationName?: string) {
+  function pool(db = 'test', user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer' | 'brain_broker' | 'brain_ingress' | 'brain_inventory_verifier', max = 1, applicationName?: string,
+    options?: Parameters<typeof postgresPool>[2]) {
     const label = `${db}/${user ?? 'admin'}${applicationName ? `/${applicationName}` : ''}`;
     try {
-      const result = postgresPool(databaseUri(db, user, applicationName), max);
+      const result = postgresPool(databaseUri(db, user, applicationName), max, options);
       active.set(result, { label, max });
       return result;
     } catch (error) {
@@ -4308,6 +4309,36 @@ void test('PostgreSQL + pgvector persistence and restore', {
     advance: ({ commands, orderState }, sequence) => orderThrough(broker, commands, sequence, orderState),
   });
   await (await import('./telegram-help-replay.ts')).telegramHelpReplayCases(t, { reviewFixture, admin, app, journal });
+
+  await t.test('G4 #272 Telegram catalog replay with PostgreSQL', { timeout: 60_000 }, async suite => {
+    const name = 'v2_telegram_catalog';
+    const journalRoot = await mkdtemp(join(temporary, 'telegram-catalog-'));
+    const catalogJournal = new FileDenialJournal(join(journalRoot, 'journal'), join(journalRoot, 'witness', 'head.json'), randomBytes(32));
+    await mkdir(join(journalRoot, 'journal'), { mode: 0o700 });
+    await mkdir(join(journalRoot, 'witness'), { mode: 0o700 });
+    await catalogJournal.initialize();
+
+    await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
+    const pools: ConnectionPool[] = [];
+    function catalogPool(user?: 'app' | 'recovery' | 'brain_inventory_verifier') {
+      const connection = pool(name, user, 1, undefined, { connectionTimeoutMillis: 5_000, allowExitOnIdle: true });
+      pools.push(connection);
+      return connection;
+    }
+    try {
+      const catalogAdmin = catalogPool();
+      await inspect(catalogAdmin, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
+        GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+      await migrate(catalogAdmin);
+      await seedDeployment(catalogAdmin);
+      await restoreEmptyFixture(catalogPool('recovery'), catalogPool('brain_inventory_verifier'), catalogJournal);
+      await (await import('./telegram-catalog-replay.ts')).telegramCatalogReplayCases(suite,
+        { admin: catalogAdmin, app: catalogPool('app'), journal: catalogJournal });
+    } finally {
+      await Promise.all(pools.map(close));
+      await inspect(host, sql => sql.query(`DROP DATABASE ${name}`));
+    }
+  });
 
   await t.test('V2-011 Telegram card relay recovers a lost reply and commits one exact-digest approval', async () => {
     const f = await reviewFixture('v2-011-card');

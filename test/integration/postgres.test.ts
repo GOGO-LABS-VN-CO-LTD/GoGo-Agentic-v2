@@ -961,15 +961,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       verifier: (value: typeof proofReadback) => { proofReadback = value; } };
   }
 
-  await t.test('G4 Telegram long-poll ticket dispositions', async suite => {
-    const fixture = await reviewFixture('g4-poll-tickets');
-    const { telegramPollTicketCases } = await import('./telegram-long-poll.ts');
-    await telegramPollTicketCases(suite, { ...fixture, admin, app, journal, owner: contexts.gogo,
-      project: sequence => orderThrough(broker, fixture.commands, sequence, fixture.orderState) });
-  });
-
-  await t.test('G4 #16 Telegram once persists the batch prefix and excludes a second process', { timeout: 60_000 }, async suite => {
-    const name = 'v2_telegram_long_poll';
+  async function telegramDatabase(suite: TestContext, name: string) {
     const directory = join(temporary, name);
     const journalKey = randomBytes(32);
     await mkdir(directory, { mode: 0o700 });
@@ -986,14 +978,29 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await seedDeployment(caseAdmin);
     await seed(caseAdmin);
     await inspect(caseAdmin, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton AND NOT restore_required'));
-    const fixture = await reviewFixture('g4-telegram-long-poll', [], plan.tasks, {
-      admin: caseAdmin, app: caseApp, runtimeAdmin: caseRuntimeAdmin, broker: fixtureBroker(caseApp, caseJournal),
-    }, caseJournal);
+    const db = { admin: caseAdmin, app: caseApp, runtimeAdmin: caseRuntimeAdmin, broker: fixtureBroker(caseApp, caseJournal) };
+    return { db, caseJournal, directory, journalKey };
+  }
+
+  await t.test('G4 Telegram long-poll ticket dispositions', async suite => {
+    const name = 'v2_telegram_poll_tickets';
+    const { db, caseJournal } = await telegramDatabase(suite, name);
+    suite.after(() => inspect(host, sql => sql.query(`DROP DATABASE ${name}`)).then(() => undefined));
+    const fixture = await reviewFixture('g4-poll-tickets', [], plan.tasks, db, caseJournal);
+    const { telegramPollTicketCases } = await import('./telegram-long-poll.ts');
+    await telegramPollTicketCases(suite, { ...fixture, admin: db.admin, app: db.app, journal: caseJournal, owner: contexts.gogo,
+      project: sequence => orderThrough(db.broker, fixture.commands, sequence, fixture.orderState) });
+  });
+
+  await t.test('G4 #16 Telegram once persists the batch prefix and excludes a second process', { timeout: 60_000 }, async suite => {
+    const name = 'v2_telegram_long_poll';
+    const { db, caseJournal, directory, journalKey } = await telegramDatabase(suite, name);
+    const fixture = await reviewFixture('g4-telegram-long-poll', [], plan.tasks, db, caseJournal);
     const card = await fixture.reviews.open(fixture.telegram, fixture.target);
-    await orderThrough(fixtureBroker(caseApp, caseJournal), fixture.commands, 3, fixture.orderState);
+    await orderThrough(db.broker, fixture.commands, 3, fixture.orderState);
     const { telegramLongPollCase } = await import('./telegram-long-poll.ts');
     await telegramLongPollCase(suite, {
-      ...fixture, buttons: card.buttons, admin: caseAdmin, adminUrl: databaseUri(name), appUrl: databaseUri(name, 'app'),
+      ...fixture, buttons: card.buttons, admin: db.admin, adminUrl: databaseUri(name), appUrl: databaseUri(name, 'app'),
       directory, journalKey, owner: contexts.gogo,
     });
   });

@@ -266,5 +266,5 @@ async function startTopology(shutdown: Close[], tls?: FrontendTLS) {
     url.pathname = '/' + database;
     return postgresPool(url.toString(), 1);
   }
-  return { admin, provision: provision.toString(), app: app.toString(), openDatabase, first, stopServer: async () => stopServer?.(), startServer };
+  return { admin, adminUri: pg.getConnectionUri(), provision: provision.toString(), app: app.toString(), openDatabase, first, stopServer: async () => stopServer?.(), startServer };
 }

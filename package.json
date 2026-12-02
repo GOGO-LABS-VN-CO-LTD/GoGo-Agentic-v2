@@ -9,6 +9,7 @@
     "npm": "10.9.7"
   },
   "scripts": {
+    "goal": "node --import tsx src/entry/goal.ts",
     "execution:start": "node --import tsx src/entry/execution.ts",
     "typecheck": "tsc --noEmit",
     "build": "node -e \"require('node:fs').rmSync('dist/production',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",

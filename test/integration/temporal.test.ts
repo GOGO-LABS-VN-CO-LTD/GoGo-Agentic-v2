@@ -3,6 +3,7 @@ import { workerEntryCase, workerEntryStartupCase } from './worker-entry.ts';
 import { LegacyGoalIngressFixture as GoalIngress } from '../fixtures/legacy-ingress.ts';
 import { assertPolicyDenial, fixtureBroker } from './pg-fixture.ts';
 import { productBCliCase } from './s4a-ingress.ts';
+import { productBGoalCliCase, withGoalCliDatabase } from './goal-cli.ts';
 import { negativeE2eCases } from './negative-e2e.ts';
 import { genesis } from '../../src/persistence/journal.ts';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
@@ -180,6 +181,11 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
   let ingress = new GoalIngress(broker, commands, client, environmentId);
   await t.test('S4a R-B-POS-1 CLI credential creates and reads in Product B through Temporal',
     () => productBCliCase(admin, pool, { head: () => Promise.resolve(genesis) }, client));
+  await t.test('#270 Goal executable sends the Product B wake to Temporal', () =>
+    withGoalCliDatabase(admin, topology.adminUri, async (db, uri) => {
+      await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));
+      await productBGoalCliCase(db, { postgresUri: uri(app), head: genesis }, { address: endpoint.address, namespace, client });
+    }));
   const handle = (path: GoalPath) => client.workflow.getHandle(opaqueWorkflowId(workflowKey(environmentId, path)));
   const stateAt = (handle: WorkflowHandle, match: (state: Snapshot) => boolean, description = 'matching workflow state') => {
     let last: Snapshot | null = null;

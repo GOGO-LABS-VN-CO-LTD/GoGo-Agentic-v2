@@ -1,0 +1,201 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import type { Client } from '@temporalio/client';
+import { defaultPayloadConverter } from '@temporalio/common';
+import { z } from 'zod';
+import { sha256 } from '../../src/contracts/digests.ts';
+import { EventSchema } from '../../src/contracts/domain.ts';
+import type { Grant, GrantRef } from '../../src/contracts/expansion.ts';
+import { createTrustedAdapter } from '../../src/contracts/identity.ts';
+import { digest } from '../../src/contracts/scope.ts';
+import type { GoalPath } from '../../src/contracts/scope.ts';
+import { workflowKey } from '../../src/persistence/commands.ts';
+import { genesis } from '../../src/persistence/journal.ts';
+import { migrate, postgresPool, scopeKey, scopeParts, withConnection } from '../../src/persistence/postgres.ts';
+import type { ConnectionPool } from '../../src/persistence/postgres.ts';
+import { opaqueWorkflowId, workflowQueues } from '../../src/temporal/wire.ts';
+import { WAKE_SIGNAL, WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
+import { gogo, organization, productB, workspace } from '../contracts/fixtures.ts';
+import type { GoalCliFixtureConfig } from './goal-cli-host.ts';
+import { fixtureDeployment, provision, seedDeployment, storeGrant } from './pg-fixture.ts';
+
+const repo = fileURLToPath(new URL('../../', import.meta.url));
+const path = { scope: productB, goalId: 'goal-cli-product-b' };
+const subject = { actorId: 'goal-cli-b-human', principalId: 'goal-cli-b-owner' };
+const command = {
+  kind: 'create_goal', commandId: 'goal-cli-create', eventId: 'goal-cli-created', correlationId: 'goal-cli-create',
+  expectedRevision: 0, path,
+  goal: { version: 1, path, environmentId: fixtureDeployment.environmentId, owner: subject, phase: 'intake',
+    workflowSequence: 0, projectionLag: 0, objective: 'Create a Product B Goal from the CLI', createdAt: '2026-01-01T00:00:00Z' },
+};
+const createArgs = ['--scope', JSON.stringify(productB), 'create', JSON.stringify(command)];
+const receipt = z.object({ event: EventSchema, delivery: z.enum(['sent', 'pending', 'closed']) });
+
+function invoke(argv: readonly string[], config?: GoalCliFixtureConfig) {
+  const child = spawnSync('npm', ['run', 'goal', '--', ...argv], {
+    cwd: repo, encoding: 'utf8', timeout: 20_000, ...(config && { input: JSON.stringify(config) }),
+    env: { ...process.env, NODE_OPTIONS: '', npm_config_offline: 'true', npm_config_node_options: config
+      ? '--import=tsx --import=' + new URL('./goal-cli-host.ts', import.meta.url).href : '' },
+  });
+  if (child.error) throw child.error;
+  return child;
+}
+
+function succeed(argv: readonly string[], config: GoalCliFixtureConfig): unknown {
+  const child = invoke(argv, config);
+  assert.equal(child.status, 0, child.stderr);
+  return JSON.parse(child.stdout.trimEnd().split('\n').at(-1)!);
+}
+
+function refuse(argv: readonly string[], code: string, config?: GoalCliFixtureConfig) {
+  const child = invoke(argv, config);
+  assert.equal(child.status, 1, child.stderr);
+  assert.doesNotMatch(child.stdout, /^\{/m);
+  const result = z.object({ error: z.string(), decisionId: digest.optional() })
+    .parse(JSON.parse(child.stderr.trimEnd().split('\n').at(-1)!));
+  assert.equal(result.error, code);
+  return result;
+}
+
+export function goalCliStartupCases() {
+  refuse(createArgs, 'goal_cli_host_unavailable');
+  const config = { postgresUri: 'postgresql://127.0.0.1:1/unused', head: genesis,
+    sessionTicket: 'fixture-b-ticket', grants: {} };
+  refuse(createArgs.slice(2), 'explicit_goal_scope_required', config);
+}
+
+export async function withGoalCliDatabase(host: ConnectionPool, adminUri: string,
+  use: (db: ConnectionPool, uri: (base: string) => string) => Promise<void>) {
+  const database = 'v2_goal_cli';
+  const uri = (base: string) => {
+    const url = new URL(base);
+    url.pathname = '/' + database;
+    return url.toString();
+  };
+  await withConnection(host, sql => sql.query('CREATE DATABASE v2_goal_cli'));
+  const db = postgresPool(uri(adminUri), 1);
+  try {
+    await withConnection(db, sql => sql.query(`GRANT CREATE ON DATABASE v2_goal_cli TO v2_owner;
+      GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+    await migrate(db);
+    await seedDeployment(db);
+    await use(db, uri);
+  } finally {
+    await db.end();
+    await withConnection(host, sql => sql.query('DROP DATABASE v2_goal_cli'));
+  }
+}
+
+type BaseConfig = Pick<GoalCliFixtureConfig, 'postgresUri' | 'head'>;
+
+export async function productBGoalCliCase(db: ConnectionPool, base: BaseConfig,
+  temporal?: NonNullable<GoalCliFixtureConfig['temporal']> & { client: Client }) {
+  const grants = await provisionProductB(db);
+  const config: GoalCliFixtureConfig = { ...base, grants, sessionTicket: 'fixture-b-ticket',
+    ...(temporal && { temporal: { address: temporal.address, namespace: temporal.namespace } }) };
+  const first = receipt.parse(succeed(createArgs, config));
+  assert.deepEqual(first.event.path, path);
+  assert.equal(first.event.eventId, command.eventId);
+  assert.equal(first.event.commandId, command.commandId);
+  assert.equal(first.event.scopeEpoch, 1);
+  if (temporal) {
+    assert.equal(first.delivery, 'sent');
+    const workflowId = opaqueWorkflowId(workflowKey(fixtureDeployment.environmentId, path));
+    const history = await temporal.client.workflow.getHandle(workflowId).fetchHistory();
+    const start = history.events?.[0]?.workflowExecutionStartedEventAttributes;
+    assert.equal(start?.workflowType?.name, WORKFLOW_TYPE);
+    assert.equal(start?.taskQueue?.name, workflowQueues(fixtureDeployment.environmentId, productB).control);
+    const wake = history.events?.find(row => row.workflowExecutionSignaledEventAttributes?.signalName === WAKE_SIGNAL)
+      ?.workflowExecutionSignaledEventAttributes;
+    const payload = wake?.input?.payloads?.[0];
+    assert.ok(payload, 'the Product B workflow must have received the wake');
+    assert.equal(defaultPayloadConverter.fromPayload(payload), first.event.sequence);
+    return;
+  }
+
+  const replay = receipt.parse(succeed(createArgs, config));
+  assert.deepEqual(replay.event, first.event);
+  const status = z.object({ commandRevision: z.number() }).parse(
+    succeed(['--scope', JSON.stringify(productB), 'status', path.goalId], config));
+  assert.equal(status.commandRevision, 1);
+  refuse(createArgs.slice(2), 'explicit_goal_scope_required', config);
+  const wrongPath = { ...path, scope: gogo };
+  const wrongCommand = { ...command, path: wrongPath, goal: { ...command.goal, path: wrongPath } };
+  refuse(['--scope', JSON.stringify(gogo), 'create', JSON.stringify(wrongCommand)], 'invalid_principal_binding', config);
+
+  await withConnection(db, async sql => {
+    assert.deepEqual((await sql.query('SELECT scope_id,goal_id FROM v2.goals WHERE goal_id=$1', [path.goalId])).rows,
+      [{ scope_id: scopeKey(productB), goal_id: path.goalId }]);
+    assert.deepEqual((await sql.query(`SELECT scope_id,actor_id,principal_id,role,session_id FROM v2.policy_decisions
+      WHERE operation='goal.create' AND outcome='allow' AND command_id=$1`, [command.commandId])).rows,
+    [{ scope_id: scopeKey(productB), actor_id: subject.actorId, principal_id: subject.principalId,
+      role: 'owner', session_id: 'cli-b-session' }]);
+    const events = await sql.query('SELECT body FROM v2.outbox WHERE goal_id=$1', [path.goalId]);
+    assert.deepEqual(events.rows.map(row => EventSchema.parse(row.body)), [first.event]);
+  });
+}
+
+async function provisionProductB(db: ConnectionPool) {
+  const context = createTrustedAdapter(() => ({
+    version: 1, channel: 'cli', authenticatedActorId: subject.actorId, boundScope: productB, scopeEpoch: 1, sessionId: 'cli-b-session',
+    selectedPrincipal: { version: 1, scope: productB, subject, role: 'owner' },
+  }))(null);
+  const grants: Partial<Record<'goal.create' | 'goal.read', GrantRef>> = {};
+  await provision(db, async sql => {
+    for (const scope of [organization, workspace, gogo, { ...organization, workspaceId: productB.workspaceId }, productB]) {
+      await sql.query(`INSERT INTO v2.scopes(root_kind,root_id,workspace,product) VALUES ($1,$2,$3,$4)
+        ON CONFLICT DO NOTHING`, scopeParts(scope));
+    }
+    await sql.query(`INSERT INTO v2.memberships(scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
+      VALUES ($1,$2,$3,'owner',1,ARRAY['planning','command']::v2.id[],ARRAY['command','goal_read'])`,
+    [scopeKey(productB), subject.principalId, subject.actorId]);
+    await sql.query(`INSERT INTO v2.identity_bindings(channel,external_digest,actor_id,scope_id,principal_id,epoch,active)
+      VALUES ('cli',$1,$2,$3,$4,1,true)`, [sha256('cli-b-external'), subject.actorId, scopeKey(productB), subject.principalId]);
+    for (const action of ['create', 'read'] as const) {
+      const ref = { grantId: 'goal-cli-b-' + action, revision: 1, revokeEpoch: 1 };
+      const grant: Extract<Grant, { kind: 'direct' }> = { ...ref, version: 1, kind: 'direct', grantor: subject, grantee: subject,
+        granteeScope: productB, policyVersion: 'goal-cli-fixture', issuedAt: '2020-01-01T00:00:00Z', expiresAt: '2300-01-01T00:00:00Z',
+        delegationAllowed: false, capability: { version: 1, capabilityId: ref.grantId, action, purpose: 'planning',
+          exportAllowed: false, resource: { kind: 'goal', scope: productB, resourceId: path.goalId } } };
+      await storeGrant(sql, grant, context);
+      grants[`goal.${action}`] = ref;
+    }
+  });
+  return grants;
+}
+
+export async function ownerGoalCliCase(db: ConnectionPool, target: GoalPath, expectedDigest: string,
+  config: Omit<GoalCliFixtureConfig, 'sessionTicket'>) {
+  const ownerConfig = { ...config, sessionTicket: 'fixture-owner-ticket' };
+  const prefix = ['--scope', JSON.stringify(target.scope)];
+  const card = z.object({ reviewId: z.uuid(), confirmationDigest: digest, status: z.object({ phase: z.string() }) })
+    .parse(succeed([...prefix, 'review', target.goalId], ownerConfig));
+  assert.equal(card.status.phase, 'awaiting_approval');
+  assert.equal(card.confirmationDigest, expectedDigest);
+  const approveArgs = [...prefix, 'approve', target.goalId, card.reviewId];
+  const wrongDigest = sha256(card.confirmationDigest);
+  assert.notEqual(wrongDigest, card.confirmationDigest);
+  const refusal = refuse([...approveArgs, wrongDigest], 'denied', ownerConfig);
+  const key = [scopeKey(target.scope), target.goalId];
+  await withConnection(db, async sql => {
+    assert.deepEqual((await sql.query(`SELECT operation,code FROM v2.policy_decisions WHERE decision_id=$1`,
+      [refusal.decisionId])).rows, [{ operation: 'owner_review.respond', code: 'policy_sql_recheck_denied' }]);
+    assert.deepEqual((await sql.query(`SELECT h.workflow_phase FROM v2.owner_reviews r JOIN v2.goal_heads h USING (scope_id,goal_id)
+      LEFT JOIN v2.owner_review_responses s USING (scope_id,goal_id,review_id)
+      WHERE (r.scope_id,r.goal_id,r.review_id)=($1,$2,$3) AND s.review_id IS NULL`, [...key, card.reviewId])).rows,
+    [{ workflow_phase: 'awaiting_approval' }]);
+    assert.equal((await sql.query(`SELECT 1 FROM v2.outbox WHERE (scope_id,goal_id)=($1,$2) AND body->>'kind'='approval'`, key)).rowCount, 0);
+  });
+
+  const { event } = receipt.parse(succeed([...approveArgs, card.confirmationDigest], ownerConfig));
+  assert.equal(event.kind, 'approval');
+  const approval = await withConnection(db, async sql => {
+    const events = await sql.query(`SELECT body FROM v2.outbox WHERE (scope_id,goal_id)=($1,$2) AND body->>'kind'='approval'`, key);
+    assert.deepEqual(events.rows.map(row => EventSchema.parse(row.body)), [event]);
+    return sql.query(`SELECT a.plan_digest, r.body->>'approvalId' AS approval_id
+      FROM v2.approvals a JOIN v2.owner_review_responses r USING (scope_id,goal_id)
+      WHERE (a.scope_id,a.goal_id,r.review_id)=($1,$2,$3)`, [...key, card.reviewId]);
+  });
+  assert.deepEqual(approval.rows, [{ plan_digest: expectedDigest, approval_id: event.reference.evidenceId }]);
+}

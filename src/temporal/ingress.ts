@@ -190,7 +190,7 @@ function parseJson(value: string | undefined): unknown {
   return JSON.parse(value) as unknown;
 }
 
-export async function scopedGoalCli<Credential>(ingress: GoalIngress, principals: Pick<PrincipalBroker<Credential>, 'resolve'>,
+export async function scopedGoalCli<Credential>(ingress: Pick<GoalIngress, 'operatorCli'>, principals: Pick<PrincipalBroker<Credential>, 'resolve'>,
   credential: Credential, argv: readonly string[], writeLine: (line: string) => void) {
   if (argv[0] !== '--scope' || argv.length < 3) return deny('explicit_goal_scope_required');
   const scope = ProductSchema.parse(parseJson(argv[1]));

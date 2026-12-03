@@ -101,7 +101,11 @@ profile `g5rt` đang chạy và Docker context `colima-g5rt` trỏ tới
 `$HOME/.colima/g5rt/docker.sock`. Preload ba image theo
 [Dockerfile schema](../deploy/g5/temporal/schema-tools.Dockerfile) và
 [Temporal pins](../src/temporal/topology.ts). Cần `jq`, PostgreSQL client
-và Node theo release. Export các biến sau theo release.
+và Node theo release. Đặt checkout release đã duyệt dưới home
+`/Users/gogo-runtime` và mount checkout vào `g5rt` để đọc schema script.
+Các thư mục PGDATA, bootstrap, schema secrets và Temporal config phải có
+đường dẫn thực bên dưới `/Users/gogo-runtime/g5`, cùng đường dẫn trong
+`g5rt`. Export các biến sau theo release.
 
 - `PG_NETWORK` là tên bridge riêng cho G5. `G5_PG_PORT` là port loopback
   PostgreSQL trên Mac. `G5_RUNTIME_DB` và `G5_BOOTSTRAP_LOGIN` khớp DSN.
@@ -140,6 +144,11 @@ datastore trong cả hai config. Đặt `serverDbHost=pg`, `serverDbPort=5432`,
 `frontendAddress=127.0.0.1:7233`. Đặt tám file DSN trên cùng loopback,
 port và runtime DB. Mỗi DSN một dòng, password percent-encoded khi cần,
 bỏ query và fragment.
+
+Nếu `prepare` dừng giữa lúc tạo datastore và thu hồi quyền `PUBLIC`, chạy
+lại với cùng biến và secret. Host kit chỉ mở lại datastore đang đóng khi
+đúng owner và ACL còn nguyên trạng thái vừa tạo. Transaction thu hồi quyền
+`PUBLIC` trước khi cho phép kết nối.
 
 | Trường / file dưới `inputs/` | Login và phạm vi |
 | --- | --- |
@@ -198,8 +207,12 @@ extension lỗi. Khi đạt **PASS**, thực hiện khối tạo pilot config v�
 bootstrap ở §4, rồi quay lại bước khởi động Temporal bên dưới.
 
 **`gogo-runtime`.** Sau khối tạo pilot config và thu hồi bootstrap ở §4,
-chạy lệnh sau với cùng `PG_NETWORK` và `COMMISSION_CONFIG`. Host kit kiểm
-image pin, mount config read-only và frontend loopback.
+chạy lệnh sau với cùng `PG_NETWORK`, `G5_PGDATA`, `G5_PG_BOOTSTRAP_DIR`,
+`G5_PG_PORT` và `COMMISSION_CONFIG`. Host kit đối chiếu image pin, bind
+mount và port loopback của PostgreSQL trước khi khởi động Temporal. Server
+chạy với UID/GID của `gogo-runtime` và đọc `production.yaml` qua mount
+read-only ở mode `0600`. Lệnh chỉ báo thành công khi gRPC health ở
+`127.0.0.1:7233` trả `SERVING` trong 60 giây.
 
 ```sh
 deploy/g5/host/g5-host.sh start-temporal

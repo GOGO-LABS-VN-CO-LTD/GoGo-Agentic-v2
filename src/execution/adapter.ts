@@ -1,4 +1,4 @@
-import { AttemptCancelled, attemptCancellation } from './internal/attempt-cancellation.ts';
+import { AttemptCancelled, attemptCancellation, schedulerStopAttestor } from './internal/attempt-cancellation.ts';
 import { z } from 'zod';
 import { canonicalDigest, planDigest } from '../contracts/digests.ts';
 import { ApprovalSchema } from '../contracts/domain.ts';
@@ -29,8 +29,23 @@ import type { WorkspaceManifestEntry } from './internal/worktrees.ts';
 import { denyExecutionPolicy, withAdmission, WorkflowProjectionLag } from './policy.ts';
 import type { Admission, ExecutionPolicyPort } from './policy.ts';
 
-type Binding = Readonly<{ policy: ExecutionPolicyPort; execute: (admission: Admission) => Promise<ExecutionOutcome> }>;
-const denied: Binding = { policy: denyExecutionPolicy, execute: () => Promise.reject(new Error('execution_effect_unreachable')) };
+type Binding = Readonly<{ submitExecution: (input: unknown) => Promise<ExecutionOutcome> }>;
+
+function bindSubmit({ policy, execute }: {
+  policy: ExecutionPolicyPort; execute: (admission: Admission) => Promise<ExecutionOutcome>;
+}): Binding {
+  return Object.freeze({ async submitExecution(input: unknown): Promise<ExecutionOutcome> {
+    const parsed = ExecutionRequestSchema.safeParse(input);
+    if (!parsed.success) return { status: 'rejected', reason: 'invalid_request' };
+    const decision = await policy.authorize(parsed.data, execute);
+    if (decision.admitted) return decision.value;
+    return decision.reason === 'workflow_projection_lag'
+      ? { status: 'blocked', reason: decision.reason }
+      : { status: 'denied', reason: decision.reason };
+  } });
+}
+
+const denied = bindSubmit({ policy: denyExecutionPolicy, execute: () => Promise.reject(new Error('execution_effect_unreachable')) });
 let binding = denied;
 
 export function executionBinding(): Binding { return binding; }
@@ -53,6 +68,7 @@ export type ExecutionDeployment = {
   inventoryRoot: string;
   artifactRoot: string;
   ledgerPath: string;
+  stopAuthorityKey?: Uint8Array;
   target: PublishTarget;
   connect: PublishConnection;
   createLifecycle(inventory: ExecutionInventory): Pick<ProcessLifecycle, 'start' | 'supervise' | 'reconcileFinished'>
@@ -91,6 +107,10 @@ export function configureSandboxExecution(deployment: Omit<ExecutionDeployment, 
 
 export function configureExecution(deployment: ExecutionDeployment): void {
   if (binding !== denied) throw new Error('execution_binding_already_configured');
+  binding = createExecutionBinding(deployment);
+}
+
+export function createExecutionBinding(deployment: ExecutionDeployment): Binding {
   const expected = ExecutionRequestSchema.parse(deployment.request);
   const write = expected.write;
   const entry = deployment.workspace;
@@ -118,7 +138,8 @@ export function configureExecution(deployment: ExecutionDeployment): void {
   const { path } = expected;
   const scope = scopeKey(path.scope);
   const expectedDigest = canonicalDigest(expected);
-  const cancellation = attemptCancellation(expected, target, bound);
+  const cancellation = attemptCancellation(expected, target, bound, deployment.stopAuthorityKey
+    && schedulerStopAttestor(deployment.policy.environmentId, deployment.stopAuthorityKey));
   const cancelled = { status: 'blocked', reason: 'execution_attempt_cancelled' } as const;
   const assertNotCancelled = async (sql: Sql) => {
     if (await cancellation.blocksMutation(sql)) throw new AttemptCancelled();
@@ -211,7 +232,7 @@ export function configureExecution(deployment: ExecutionDeployment): void {
   const recordedAttempt = () => inventory.list().find(record => record.attemptId === expected.attemptId
     && record.sessionId === expected.sessionId && canonicalDigest(record.path) === canonicalDigest(path));
 
-  binding = Object.freeze({
+  return bindSubmit({
     policy: { async authorize(request, effect) {
       if (canonicalDigest(request) !== expectedDigest) return { admitted: false, reason: 'approval_required' };
       try {
@@ -380,7 +401,7 @@ export function configureExecution(deployment: ExecutionDeployment): void {
       if (!published) throw new Error('publish_missing');
       return published;
     },
-  } satisfies Binding);
+  });
 }
 
 export { WorkspaceManifestEntrySchema } from './internal/worktrees.ts';

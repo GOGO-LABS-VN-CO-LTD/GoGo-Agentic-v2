@@ -21,6 +21,17 @@ ALTER TABLE v2.scheduler_claims
 
 REVOKE ALL ON v2.scheduler_claims FROM PUBLIC;
 
+CREATE SCHEMA v2_stop_crypto;
+CREATE EXTENSION pgcrypto WITH SCHEMA v2_stop_crypto;
+REVOKE ALL ON SCHEMA v2_stop_crypto FROM PUBLIC;
+
+CREATE TABLE v2.g5_stop_authority (
+  environment_id v2.id PRIMARY KEY,
+  secret bytea NOT NULL CHECK (octet_length(secret) = 32)
+);
+REVOKE ALL ON v2.g5_stop_authority FROM PUBLIC;
+GRANT INSERT ON v2.g5_stop_authority TO v2_provision;
+
 -- Unbound 0056 claims stay active and fenced if there is any lease history.
 -- Only pre-lease abandonment allows another request for the same logical task.
 DROP INDEX v2.scheduler_claims_active_task;
@@ -86,7 +97,8 @@ $$;
 
 CREATE FUNCTION v2.reconcile_scheduler_claim(target_scope text, target_goal v2.id, target_plan v2.id, target_task v2.id,
   target_request v2.id, target_digest v2.digest, target_run v2.id, target_attempt v2.id,
-  target_lease v2.id, target_epoch v2.counter, target_worktree v2.id, verified_stop v2.digest DEFAULT NULL)
+  target_lease v2.id, target_epoch v2.counter, target_worktree v2.id, verified_stop v2.digest DEFAULT NULL,
+  stop_attestation v2.digest DEFAULT NULL)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE worker boolean := v2.owned(target_scope,'dispatch') AND v2.setting('role')='service'
                           AND v2.setting('channel')='worker' AND v2.setting('purpose')='execution';
@@ -106,9 +118,19 @@ BEGIN
   PERFORM 1 FROM v2.goal_heads WHERE (scope_id,goal_id)=(target_scope,target_goal) FOR SHARE;
   IF NOT FOUND THEN RETURN false; END IF;
 
-  -- Callers lock the Goal before recording stop or Owner control evidence.
-  -- Attach stop evidence only in the transaction that releases the exact lease.
-  -- Owner control and subsequent replay read the durable evidence without replacing it.
+  -- The host signs only after verifying the stop and saved-work evidence. The
+  -- request digest binds the attempt, session, lease and worktree.
+  IF verified_stop IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM v2.g5_stop_authority a
+    WHERE a.environment_id=v2.setting('environment')
+      AND decode(stop_attestation,'hex')=v2_stop_crypto.hmac(
+        convert_to('g5-scheduler-stop-v1:' || a.environment_id || ':' || target_digest || ':' || verified_stop,'UTF8'),
+        a.secret,'sha256')
+  ) THEN
+    RETURN false;
+  END IF;
+
+  -- Attach authenticated evidence in the lease release transaction.
   UPDATE v2.scheduler_claims c
     SET verified_stop_digest=COALESCE(c.verified_stop_digest,verified_stop),
         disposition=CASE
@@ -172,9 +194,9 @@ $$;
 
 REVOKE ALL ON FUNCTION
   v2.bind_scheduler_claim(text,v2.id,v2.id,v2.id,v2.id,v2.digest,v2.id,v2.id,v2.id,v2.counter,v2.id),
-  v2.reconcile_scheduler_claim(text,v2.id,v2.id,v2.id,v2.id,v2.digest,v2.id,v2.id,v2.id,v2.counter,v2.id,v2.digest),
+  v2.reconcile_scheduler_claim(text,v2.id,v2.id,v2.id,v2.id,v2.digest,v2.id,v2.id,v2.id,v2.counter,v2.id,v2.digest,v2.digest),
   v2.supersede_scheduler_claims(text,v2.id,v2.id,v2.id,v2.counter,v2.id) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION
   v2.bind_scheduler_claim(text,v2.id,v2.id,v2.id,v2.id,v2.digest,v2.id,v2.id,v2.id,v2.counter,v2.id),
-  v2.reconcile_scheduler_claim(text,v2.id,v2.id,v2.id,v2.id,v2.digest,v2.id,v2.id,v2.id,v2.counter,v2.id,v2.digest),
+  v2.reconcile_scheduler_claim(text,v2.id,v2.id,v2.id,v2.id,v2.digest,v2.id,v2.id,v2.id,v2.counter,v2.id,v2.digest,v2.digest),
   v2.supersede_scheduler_claims(text,v2.id,v2.id,v2.id,v2.counter,v2.id) TO v2_app;

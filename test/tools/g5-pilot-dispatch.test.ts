@@ -24,7 +24,7 @@ import { pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-p
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, ref, repo, repository,
-  repositoryId, reviewId, rolePolicy, root, signatureCount, signed, workerProofPublicKey, write } from './g5-pilot-dispatch-fixture.ts';
+  repositoryId, reviewId, rolePolicy, root, signatureCount, signed, stopAuthorityKey, workerProofPublicKey, write } from './g5-pilot-dispatch-fixture.ts';
 
 void test('F-01 exports only a durable claim and reuses the same request and worktree', async t => {
   const pilot = fixture(t, 'ordered');
@@ -119,7 +119,7 @@ void test('G5 cancellation after a negative poll prevents publish-ready inventor
     queueId: manifest.queueId, approvalGrantPolicyVersion: manifest.approvalGrantPolicyVersion,
     prompt: manifest.prompt, timeoutMs: manifest.timeoutMs, target: pilotTarget,
     inventoryRoot: join(workerRoot, 'inventory'), artifactRoot: join(workerRoot, 'artifacts'),
-    ledgerPath: attempt.ledgerPath,
+    ledgerPath: attempt.ledgerPath, stopAuthorityKey,
     createLifecycle(inventory) {
       const lifecycle = new ProcessLifecycle(fake.client, slots, inventory,
         { image, bootId: attempt.bootId, hostId: attempt.hostId, daemonId: attempt.daemonId, limits, processProbe: () => 0,
@@ -324,6 +324,7 @@ void test('F-02 attests the exported manifest, reaches the entry broker, and bin
     G5_POLICY_PATH: save('entry-policy.json', { environmentId: config.environmentId, rolePolicy }),
     G5_PG_CONFIG_PATH: save('entry-pg.json', { url: 'postgresql://fixture.invalid/g5' }),
     G5_JOURNAL_ROOT: journal, G5_JOURNAL_WITNESS: witness, G5_JOURNAL_KEY: save('journal.key', journalKey),
+    G5_STOP_AUTHORITY_KEY: save('stop-authority.key', stopAuthorityKey),
     G5_INVENTORY_ROOT: attempt.inventoryRoot, G5_ARTIFACT_ROOT: join(root, 'artifacts'), G5_SLOT_PATH: join(root, 'slots.sqlite'),
     G5_LEDGER_PATH: attempt.ledgerPath, G5_CREDENTIAL_STATE: join(root, 'credentials'),
     G5_CREDENTIAL_REF: dispatch.credentialRef, G5_CREDENTIAL_TENANT: canonicalDigest(config.scope),

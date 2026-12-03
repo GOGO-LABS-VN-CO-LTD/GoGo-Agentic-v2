@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { createHmac, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -90,6 +90,7 @@ const approval = { version: 1, canonicalizationVersion: 1, path, taskId: null, a
 const queue = { path, planDigest: approval.planDigest, scopeEpoch: epoch };
 const legacyRequestId = canonicalDigest({ queue, taskPath });
 const issuer = generateKeyPairSync('ed25519');
+export const stopAuthorityKey = Buffer.alloc(32, 1);
 const workerProofPublicKey = join(root, 'worker.pub');
 writeFileSync(workerProofPublicKey, issuer.publicKey.export({ type: 'spki', format: 'pem' }), { mode: 0o600 });
 const attempt = { queueId: 'pilot-execution', leaseEpoch: 1, workerProofPublicKey,
@@ -188,7 +189,12 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           saved.disposition = 'leased';
           return [{ bound: true }];
         }
-        if (statement.includes('v2.reconcile_scheduler_claim(')) return [];
+        if (statement.includes('v2.reconcile_scheduler_claim(')) {
+          if (parameters?.[11] == null) return [{ reconciled: false }];
+          const message = ['g5-scheduler-stop-v1', config.environmentId, parameters[5], parameters[11]].join(':');
+          assert.equal(parameters[12], createHmac('sha256', stopAuthorityKey).update(message).digest('hex'));
+          return [{ reconciled: true }];
+        }
         if (statement.includes('AS pre_lease')) return saved?.request_id === parameters?.[1] && saved
           ? [{ ...saved, pre_lease: saved.disposition === 'active' && saved.unexpired === true && !lease }] : [];
         if (statement.includes('FROM v2.leases')) return lease ? [lease] : [];

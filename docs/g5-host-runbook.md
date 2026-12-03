@@ -154,6 +154,12 @@ CLI đọc lại binding qua app login trước khi trả đường dẫn. Manif
 request nằm trong `g5-attempts` ngoài `~/work`, với mode 0600. Workload chỉ
 được yêu cầu ghi run ID và một newline vào `g5-proof.txt`.
 
+Sau migration 0057, sinh một key ngẫu nhiên 32 byte riêng cho stop authority.
+Dùng kết nối provision với tham số bind để ghi
+`INSERT INTO v2.g5_stop_authority(environment_id,secret) VALUES ($1,$2)`
+với `environmentId` và key dạng `bytea`. Đặt cùng key dạng binary tại
+`$C/stop-authority.key`, owner `gogo-exec`, mode 0600, ngoài `~/work`.
+
 `attest` xác thực worker và session qua broker trước khi gọi
 `attempt.sign(claims)` đã cấu hình trong trusted preload. Adapter gửi yêu cầu
 tới issuer chạy dưới identity riêng. Issuer xác thực worker và session trước
@@ -219,6 +225,8 @@ export G5_LEDGER_PATH="$S/publish.sqlite" G5_SLOT_PATH="$S/slots.sqlite"
 : "${G5_WORKLOAD_IMAGE:?approved workload image ID}" "${G5_EGRESS_IMAGE:?approved egress image ID}" "${G5_EGRESS_PREFIX:?egress name prefix}"
 : "${G5_HOST_ID:?deployment host ID}" "${G5_CREDENTIAL_REF:?credentialRef}" "${G5_CREDENTIAL_TENANT:?canonicalDigest(scope)}"
 export G5_JOURNAL_ROOT G5_JOURNAL_WITNESS G5_JOURNAL_KEY G5_WORKLOAD_IMAGE G5_EGRESS_IMAGE G5_EGRESS_PREFIX
+export G5_STOP_AUTHORITY_KEY="$C/stop-authority.key"
+test "$(stat -f '%u:%Lp:%z' "$G5_STOP_AUTHORITY_KEY")" = 502:600:32
 export G5_HOST_ID G5_CREDENTIAL_REF G5_CREDENTIAL_TENANT
 test "$(stat -f '%u:%Lp' "$G5_GITHUB_PRIVATE_KEY_PATH")" = 502:600
 test "$(stat -f '%u:%Lp' "$HOME/.codex/auth.json")" = 502:600

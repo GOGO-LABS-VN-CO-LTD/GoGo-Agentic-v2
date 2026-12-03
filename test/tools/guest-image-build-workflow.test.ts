@@ -6,7 +6,7 @@ import { delimiter, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { createHash } from 'node:crypto';
-import { runGuest } from '../../tools/trusted-admission/gate.ts';
+import { guestTimeout, hostTimeout, runGuest } from '../../tools/trusted-admission/gate.ts';
 import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
 import { localImageHost } from '../../tools/trusted-admission/guest-image/accept.ts';
 
@@ -16,7 +16,7 @@ const root = resolve(import.meta.dirname, '../..');
 const text = readFileSync(join(root, '.github/workflows/guest-image-build.yml'), 'utf8');
 const dir = join(root, 'tools/trusted-admission/guest-image');
 const source = (name: string) => readFileSync(join(dir, name), 'utf8');
-const scripts = ['build.sh', 'provision.sh', 'extra-lock.sh', 'publish.sh'];
+const scripts = ['build.sh', 'reports.sh', 'provision.sh', 'extra-lock.sh', 'publish.sh'];
 const jobs = text.split('\njobs:\n')[1] ?? '';
 const build = jobs.split('\n  build:\n')[1] ?? '';
 // Step blocks of the build job, keyed by name (or action for unnamed `uses:` steps).
@@ -106,6 +106,42 @@ void test('GOGO-82 the qcow2 is uploaded only after self-acceptance and is never
   assert.match(source('build.sh'), /qemu-img convert -c -O qcow2 "\$work\/work\.qcow2" "\$out\/guest\.qcow2"/);
 });
 
+void test('GOGO-314 reports overlap acceptance and either failure blocks upload', () => {
+  assert.match(step('Build the guest image'), /^ {10}DEFER_GUEST_IMAGE_REPORTS: '1'$/m);
+  const body = step('Self-acceptance on develop HEAD').split('\n        run: |\n')[1];
+  assert.ok(body);
+  const work = mkdtempSync(join(tmpdir(), 'guest-report-schedule-'));
+  try {
+    const fixtureDir = join(work, 'tools/trusted-admission/guest-image');
+    mkdirSync(fixtureDir, { recursive: true });
+    writeFileSync(join(fixtureDir, 'reports.sh'), [
+      'for ((i = 0; i < 100; i++)); do [[ -f "$WORK_DIR/accepted" ]] && break; sleep 0.01; done',
+      '[[ -f "$WORK_DIR/accepted" ]] || exit 1',
+      'touch "$WORK_DIR/reported"',
+      'exit "$REPORT_STATUS"',
+    ].join('\n'));
+    const commands = [
+      'jq() { echo fixture-digest; }',
+      'node() { touch "$WORK_DIR/accepted"; return "$ACCEPTANCE_STATUS"; }',
+      body,
+    ].join('\n');
+    for (const [report, accept] of [[0, 0], [7, 0], [0, 9]]) {
+      rmSync(join(work, 'accepted'), { force: true });
+      rmSync(join(work, 'reported'), { force: true });
+      const result = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', commands], {
+        cwd: work, encoding: 'utf8', timeout: 5_000,
+        env: { ...process.env, WORK_DIR: work, RUNNER_TEMP: work, GITHUB_WORKSPACE: work,
+          EXPECTED_HEAD: 'a'.repeat(40), REPORT_STATUS: String(report), ACCEPTANCE_STATUS: String(accept) },
+      });
+      assert.ifError(result.error);
+      assert.equal(result.status, report || accept, result.stderr);
+      assert.ok(existsSync(join(work, 'reported')), 'the workflow waits for the reports');
+    }
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
 // Worst case of the host part of one slot, measured through the real runGuest + localImageHost path: every
 // host command runs until the timeout it is given. The shared deadline caps the sum (review F-02).
 function worstHostMinutes() {
@@ -136,9 +172,8 @@ function worstHostMinutes() {
 }
 
 void test('GOGO-82 guest image build fits the job timeout with the guest boot cap of every roster slot', () => {
-  const gate = readFileSync(join(root, 'tools/trusted-admission/gate.ts'), 'utf8');
-  const slotMinutes = Number((/timeout: (\d+) \* 60_000/.exec(gate) ?? [])[1]);
-  const hostMinutes = Number((/export const hostTimeout = (\d+)_000;/.exec(gate) ?? [])[1]) / 60;
+  const slotMinutes = guestTimeout / 60_000;
+  const hostMinutes = hostTimeout / 60_000;
   // The measured worst case of all host commands together, not one command's limit.
   const hostWorst = worstHostMinutes();
   assert.equal(hostWorst, hostMinutes, 'host commands of one slot share one deadline');
@@ -148,9 +183,10 @@ void test('GOGO-82 guest image build fits the job timeout with the guest boot ca
   for (const value of [slotMinutes, hostMinutes, timeout, vm]) assert.ok(value > 0);
   // Owner 2026-11-25: preserve the 18-minute guest cap per slot.
   assert.equal(slotMinutes, 18);
-  // Setup 5, inputs 15, image SBOMs 15, convert 10, grype 10, upload 15; per slot: guest cap + 3 host tool calls.
-  const budget = 5 + 15 + 15 + vm + 10 + 10 + roster.length * (slotMinutes + hostWorst) + 15;
+  // Setup 5, inputs 15, convert 10, upload 15. SBOMs (15) and Grype (10) run alongside all roster slots.
+  const budget = 5 + 15 + vm + 10 + Math.max(15 + 10, roster.length * (slotMinutes + hostWorst)) + 15;
   assert.ok(budget <= timeout, `budget ${budget}, timeout ${timeout}`);
+  assert.equal(timeout, 310, 'preserve the guest image build cap');
   assert.ok(timeout <= 360, 'GitHub-hosted jobs stop at 6 hours');
   assert.match(source('build.sh'), /vm_timeout=\$\(\( \$\{BUILD_VM_TIMEOUT_MINUTES:-50\} \* 60 \)\)/);
   assert.match(source('build.sh'), /timeout --kill-after=30 "\$vm_timeout" qemu-system-x86_64 /);

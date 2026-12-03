@@ -111,14 +111,18 @@ function boundedText(file: string, limit: number) {
   return readFileSync(file, 'utf8');
 }
 
-export function captureGuestTap(directory: string, timeout?: number): string {
+// 18-minute guest cap per slot (Owner 2026-11-25).
+export const guestTimeout = 1_080_000;
+
+export function captureGuestTap(directory: string, timeout = guestTimeout): string {
+  if (!Number.isInteger(timeout) || timeout < 1 || timeout > guestTimeout) {
+    throw new RangeError(`Guest timeout must be an integer between 1 and ${guestTimeout} ms`);
+  }
   // The untrusted TAP port reaches a bounded host pipe and never opens a host file.
   const options: SpawnSyncOptionsWithBufferEncoding = {
-    // 18-minute guest cap per slot (Owner 2026-11-25).
-    cwd: directory, env: { PATH: process.env.PATH, HOME: directory }, timeout: 18 * 60_000,
+    cwd: directory, env: { PATH: process.env.PATH, HOME: directory }, timeout,
     stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: maxTap, killSignal: 'SIGKILL',
   };
-  if (timeout !== undefined) options.timeout = timeout;
   const started = performance.now();
   const result = spawnSync('qemu-system-x86_64', [
     '-nodefaults', '-no-user-config', '-machine', 'q35,accel=kvm', '-cpu', 'host', '-m', '6G', '-smp', '2',

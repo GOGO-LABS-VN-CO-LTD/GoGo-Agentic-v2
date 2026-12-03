@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import type { gateInput } from '../../tools/trusted-admission/control.ts';
-import { guestResult } from '../../tools/trusted-admission/gate.ts';
+import { captureGuestTap, guestResult } from '../../tools/trusted-admission/gate.ts';
 import { git } from '../../tools/trusted-admission/github.ts';
 
 const inheritedPath = process.env.PATH ?? '/usr/bin:/bin';
@@ -259,6 +259,14 @@ const qemuCases = [
     outcome: 'ETIMEDOUT', exitStatus: null, signal: 'SIGKILL', timeout: 1_000 },
   { name: 'success', command: '', outcome: 'success', exitStatus: 0, signal: null },
 ] as const;
+
+void test('GOGO-314 QEMU rejects timeouts outside the guest cap before launching', () => {
+  for (const timeout of [0, -1, 1.5, 1_080_001, NaN, Infinity]) {
+    assert.throws(() => captureGuestTap('/nonexistent-guest-directory', timeout), {
+      name: 'RangeError', message: /timeout must be an integer between 1 and 1080000 ms/,
+    }, `timeout ${timeout}`);
+  }
+});
 
 for (const scenario of qemuCases) {
   void test(`GOGO-314 QEMU diagnostic through runGate for ${scenario.name}`, t => {

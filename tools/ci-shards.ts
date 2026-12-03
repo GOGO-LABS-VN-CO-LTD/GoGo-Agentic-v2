@@ -5,8 +5,20 @@ const temporalGate = 'Temporal integration';
 // Candidate shards run on the static Blacksmith runner in ci.yml (TA-HOST-132).
 export const integrationShards = [
   {
-    name: 'integration-postgres',
+    name: 'integration-postgres-a',
     kind: 'postgres',
+    script: 'test:it:a',
+    title: 'PostgreSQL + pgvector persistence and restore',
+    minimum: 42,
+    gate: 'Reject a skipped or empty integration run',
+    runner: 'blacksmith',
+  },
+  {
+    name: 'integration-postgres-b',
+    kind: 'postgres',
+    script: 'test:it:b',
+    title: 'PostgreSQL G5 cancellation and publication',
+    minimum: 15,
     gate: 'Reject a skipped or empty integration run',
     runner: 'blacksmith',
   },

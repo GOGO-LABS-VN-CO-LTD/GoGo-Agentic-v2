@@ -35,8 +35,8 @@ jobs:
     # so the environment sits here and its secrets are referenced only by the upload step's env.
     environment: guest-image-publish
     # Budget: setup + apt 5, inputs 15, image SBOMs 15, build VM 50, convert 10, grype 10,
-    # protected policy.json roster x (20 min guest cap + 3 min host tools), upload + public check 15: 304 of 310 min.
-    timeout-minutes: 310
+    # 10 policy slots x (18 min guest cap + 3 min host tools), upload + public check 15: 330 of 331 min.
+    timeout-minutes: 331
     env:
       BUILD_VM_TIMEOUT_MINUTES: '50'
       WORK_DIR: /var/tmp/guest-image

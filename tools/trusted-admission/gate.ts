@@ -114,7 +114,7 @@ function boundedText(file: string, limit: number) {
 export function captureGuestTap(directory: string, timeout?: number): string {
   // The untrusted TAP port reaches a bounded host pipe and never opens a host file.
   const options: SpawnSyncOptionsWithBufferEncoding = {
-    // 18-minute guest cap per slot (Owner 2026-11-25): nine roster slots fit the 310-minute guest-image build.
+    // 18-minute guest cap per slot (Owner 2026-11-25).
     cwd: directory, env: { PATH: process.env.PATH, HOME: directory }, timeout: 18 * 60_000,
     stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: maxTap, killSignal: 'SIGKILL',
   };

@@ -262,10 +262,13 @@ SHA="$(jq -er '.sha' "$E/publish.json")"
 ```
 
 `receipt` đối chiếu inventory và publish ledger với một execution, một
-delivery đã xác nhận và một lease released qua tenant RLS. `reconcile` đọc
-thêm ref, PR theo head/base, sole parent, danh sách file thay đổi và nội dung
-`g5-proof.txt` tại prepared SHA
-trên đúng GitHub installation và repository. Trusted preload cấp
+delivery đã xác nhận và một lease released qua tenant RLS. Sau stop và replay,
+bàn giao snapshot inventory và SQLite ledger cho `gogo-runtime` theo
+[checklist §4](g5-mac-mini-checklist.md#4-một-lượt-pilot-dương-tính).
+Dùng đường dẫn snapshot trong `dispatch.attempt`, tách khỏi state của preload.
+`reconcile` đọc thêm ref, PR theo head/base, sole parent, danh sách file thay
+đổi và nội dung `g5-proof.txt` tại prepared SHA trên đúng GitHub installation
+và repository. Trusted preload cấp
 `attempt.readRemote` bằng [`sandboxGitHubReadback`](../src/execution/internal/github-publish.ts)
 với installation token chỉ đọc.
 

@@ -300,6 +300,8 @@ export async function schedulerExpiryCase(admin: ConnectionPool, app: Connection
     [scopeKey(original.path.scope), original.requestId]));
 
   const claim = (requestId: string) => f.claim([queue.planBinding], requestId);
+  assert.equal(await f.scheduler.admit(f.workerContext, original), false);
+  assert.equal(await claim(original.requestId), null);
   const contenders: ReturnType<typeof claim>[] = [];
   if (independentSessions) {
     const barrier = await admin.connect();

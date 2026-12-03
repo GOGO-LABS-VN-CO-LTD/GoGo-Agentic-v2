@@ -90,8 +90,19 @@ mất phản hồi, đối chiếu receipt đã ghi trước khi mở review m�
 ID từ `event.reference.evidenceId` và policy version của approval grant từ
 deployment. Worker dùng proof worker, cùng run, digest và epoch từ card.
 
+Đặt `G5_CLAIM_REQUEST_FILE` thành đường dẫn riêng cho lượt claim trong thư
+mục operator đã bảo vệ ngoài `~/work`. Lệnh lưu ID trước khi gọi CLI lần đầu.
+Khi retry, trỏ lại cùng file. Khi reassignment, chọn đường dẫn file mới để
+tạo ID mới và giữ lại file của lượt cũ.
+
 ```sh
-node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts await-claim "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH"
+: "${G5_CLAIM_REQUEST_FILE:?claim ID file for this turn}"
+if [ ! -e "$G5_CLAIM_REQUEST_FILE" ]; then
+  (umask 077; set -C; node -p 'require("node:crypto").randomUUID()' >"$G5_CLAIM_REQUEST_FILE") || exit 1
+fi
+CLAIM_REQUEST_ID="$(cat "$G5_CLAIM_REQUEST_FILE")"
+node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts await-claim "$G5_PILOT_CONFIG" \
+  "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "${CLAIM_REQUEST_ID:?saved claim ID}"
 ```
 
 Control worker xử lý approval theo thứ tự. CLI đợi có giới hạn tới
@@ -111,7 +122,7 @@ node --import tsx tools/g5-pilot.ts revoke "$G5_PILOT_CONFIG" "$GOAL_ID" "$REPOS
 
 Đối chiếu hai ref trong `revoked` với `builderGrants` từ output `prepare`.
 Kiểm tra hai dòng `revoke_grant` tương ứng trong denial ledger. Retry
-`await-claim` cùng binding phải trả `BLOCKED dispatch/repository`.
+`await-claim` với cùng binding và ID khi claim còn hạn phải trả `BLOCKED dispatch/repository`.
 Giữ nguyên tham số khi retry để dùng lại cùng định danh thu hồi.
 
 ## 3. Operator xuất manifest và chuẩn bị host
@@ -144,10 +155,12 @@ chạy và replay, tối đa 10 phút tính từ lúc chạy `attest`. Giữ ngu
 đó khi retry lệnh attest.
 
 ```sh
+CLAIM_REQUEST_ID="$(cat "$G5_CLAIM_REQUEST_FILE")"
 run_pilot() {
   verb="$1"
   shift
-  node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts "$verb" "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "$@"
+  node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts "$verb" "$G5_PILOT_CONFIG" \
+    "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "${CLAIM_REQUEST_ID:?saved claim ID}" "$@"
 }
 EXPORT_JSON="$(run_pilot export)"
 ATTEST_JSON="$(run_pilot attest "$EXPIRES_AT")"
@@ -222,6 +235,7 @@ giữ nguyên `requestId` khi retry cùng lượt claim.
 
 Đối chiếu claim với request đã duyệt trong `$REQ`. Kiểm đủ `path` của task
 (`scope`, `goalId`, `planId`, `taskId`), `planDigest`, `scopeEpoch` và `approvalId`.
+Kiểm `requestId` trong claim khớp `claimRequestId` trong `$REQ` và ID đã lưu.
 `export` kiểm lại `Scheduler.admit(context, claim)` và chỉ thành công khi trả `true`.
 Lưu bốn giá trị đã đối chiếu và `requestId` vào evidence của lượt chạy (`$E`).
 
@@ -268,6 +282,10 @@ thêm ref, PR theo head/base, sole parent, danh sách file thay đổi và nội
 trên đúng GitHub installation và repository. Trusted preload cấp
 `attempt.readRemote` bằng [`sandboxGitHubReadback`](../src/execution/internal/github-publish.ts)
 với installation token chỉ đọc.
+
+Với attempt đã publish trước migration 0055, dùng `requestId` từ receipt
+`await-claim` gốc hoặc `request_id` của claim tương ứng trong PostgreSQL.
+Gán ID đó cho `CLAIM_REQUEST_ID` khi gọi `receipt` và `reconcile`.
 
 ```sh
 run_pilot receipt >"$E/local-receipt.json"

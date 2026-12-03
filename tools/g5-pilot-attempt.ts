@@ -8,7 +8,7 @@ import { canonicalDigest } from '../src/contracts/digests.ts';
 import { AgentExecutionSchema, LeaseSchema } from '../src/contracts/domain.ts';
 import { ExecutionRequestSchema, StopResultSchema } from '../src/contracts/execution.ts';
 import { ExecutionIsolationSchema, sameRun, sameSubject } from '../src/contracts/scope.ts';
-import type { Scope } from '../src/contracts/scope.ts';
+import type { Scope, TaskPath } from '../src/contracts/scope.ts';
 import type { SchedulerRequest } from '../src/scheduler/claim.ts';
 import type { TenantContext } from '../src/contracts/identity.ts';
 import { G5ManifestSchema, G5WorkerProofSchema } from '../src/entry/g5-attempt-contracts.ts';
@@ -34,14 +34,16 @@ type Settings = NonNullable<PilotConfig['dispatch']>;
 const sha = z.string().regex(/^[a-f0-9]{40}$/u);
 const publishedSchema = z.strictObject({ status: z.literal('published'), number: z.int().positive(), url: z.url(), sha });
 const workerProofMaxTtlMs = 10 * 60_000;
+const legacyRequestSchema = ExecutionRequestSchema.omit({ claimRequestId: true });
+const legacyManifestSchema = G5ManifestSchema.extend({ request: legacyRequestSchema });
 
-export function attemptIds(scope: Scope, requestId: string) {
+export function attemptIds(binding: { scope: Scope; requestId: string } | { task: TaskPath }) {
   return {
-    executionRunId: canonicalDigest({ scope, requestId, kind: 'g5-pilot-run' }),
-    invocationId: canonicalDigest({ scope, requestId, kind: 'g5-pilot-invocation' }),
-    attemptId: canonicalDigest({ scope, requestId, kind: 'g5-pilot-attempt' }),
-    reservationId: canonicalDigest({ scope, requestId, kind: 'g5-pilot-reservation' }),
-    leaseId: canonicalDigest({ scope, requestId, kind: 'g5-pilot-lease' }),
+    executionRunId: canonicalDigest({ ...binding, kind: 'g5-pilot-run' }),
+    invocationId: canonicalDigest({ ...binding, kind: 'g5-pilot-invocation' }),
+    attemptId: canonicalDigest({ ...binding, kind: 'g5-pilot-attempt' }),
+    reservationId: canonicalDigest({ ...binding, kind: 'g5-pilot-reservation' }),
+    leaseId: canonicalDigest({ ...binding, kind: 'g5-pilot-lease' }),
   };
 }
 
@@ -160,13 +162,25 @@ export async function exportAttempt(settings: Settings, manifest: G5Manifest, en
   });
 }
 
-export async function readAttempt(settings: Settings, scope: Scope, requestId: string) {
+export async function readAttempt(settings: Settings, scope: Scope, requestId: string, legacyReceiptGoalId?: string) {
   const { directory, manifestFile, requestFile } = paths(settings, scope, requestId);
-  await checkPaths(settings, directory, false);
-  const manifest = G5ManifestSchema.parse(await readJson(manifestFile));
+  let rawManifest: unknown;
+  try {
+    await checkPaths(settings, directory, false);
+    rawManifest = await readJson(manifestFile);
+  } catch (error) {
+    if (!legacyReceiptGoalId || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    const legacyDirectory = join(settings.tenantRoot, 'g5-attempts', legacyReceiptGoalId);
+    await checkPaths(settings, legacyDirectory, false);
+    const legacy = legacyManifestSchema.parse(await readJson(join(legacyDirectory, 'manifest.json')));
+    const request = legacyRequestSchema.parse(await readJson(join(legacyDirectory, 'request.json')));
+    requirePilot(canonicalDigest(request) === canonicalDigest(legacy.request), 'attempt_request_binding');
+    return { manifest: { ...legacy, request: { ...request, claimRequestId: requestId } }, legacy: true };
+  }
+  const manifest = G5ManifestSchema.parse(rawManifest);
   requirePilot(canonicalDigest(ExecutionRequestSchema.parse(await readJson(requestFile))) === canonicalDigest(manifest.request),
     'attempt_request_binding');
-  return manifest;
+  return { manifest, legacy: false };
 }
 
 export async function attestAttempt(config: PilotConfig, settings: Settings, context: TenantContext, manifest: G5Manifest,

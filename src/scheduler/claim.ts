@@ -108,7 +108,7 @@ export class Scheduler {
 
       const found = await findClaim(sql, scope, requestId);
       if (found) {
-        if (!found.active) return null;
+        if (!found.active || !found.unexpired) return null;
         const { claim: prior } = found;
         const queue = queues.find(queue => samePlan(queue.path, prior.path)
           && queue.planDigest === prior.planDigest && queue.scopeEpoch === prior.scopeEpoch);

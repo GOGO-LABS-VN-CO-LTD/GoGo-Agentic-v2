@@ -267,26 +267,29 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     ]);
     const context = principal.context;
     const requestId = claimRequestId!;
-    const ids = attemptIds(path.scope, requestId);
-    const { executionRunId, ...identifiers } = ids;
     const exactDigest = digest.parse(reviewId);
     requirePilot(String(context.scopeEpoch) === confirmation, 'pilot_queue_binding');
     const queue = { path, planDigest: exactDigest, scopeEpoch: context.scopeEpoch };
-    const buildManifest = (approvalId: string, approvalGrantPolicyVersion: string) => G5ManifestSchema.parse({
-      request: { version: 1, path: { ...taskPath, executionRunId }, ...identifiers, provider: 'codex', role: 'builder',
-        operation: 'start', planDigest: exactDigest, scopeEpoch: context.scopeEpoch, approvalId, claimRequestId: requestId,
-        sessionId: context.sessionId,
-        repositoryId, worktreeId: workspace.worktreeId, leaseEpoch: attempt.leaseEpoch, write },
-      workspace: { ...workspace, baseOid: write.baseSha },
-      subject: context.principal.subject, agentId: settings.agentId, agentGrant: info.builderGrants[0],
-      queueId: attempt.queueId, approvalGrantPolicyVersion, timeoutMs: 60_000,
-      prompt: 'Write exactly ' + JSON.stringify(settings.runId) + ' followed by a newline to g5-proof.txt. Do not modify other files.',
-    });
-    const previous = verb === 'export' ? undefined : await permitted('attempt_export_required',
-      () => readAttempt(settings, path.scope, requestId));
+    const legacyReceiptGoalId = readback && requestId === canonicalDigest({ queue, taskPath }) ? path.goalId : undefined;
+    const buildManifest = (approvalId: string, approvalGrantPolicyVersion: string, legacy = false) => {
+      const { executionRunId, ...identifiers } = attemptIds(legacy ? { task: taskPath } : { scope: path.scope, requestId });
+      return G5ManifestSchema.parse({
+        request: { version: 1, path: { ...taskPath, executionRunId }, ...identifiers, provider: 'codex', role: 'builder',
+          operation: 'start', planDigest: exactDigest, scopeEpoch: context.scopeEpoch, approvalId, claimRequestId: requestId,
+          sessionId: context.sessionId,
+          repositoryId, worktreeId: workspace.worktreeId, leaseEpoch: attempt.leaseEpoch, write },
+        workspace: { ...workspace, baseOid: write.baseSha },
+        subject: context.principal.subject, agentId: settings.agentId, agentGrant: info.builderGrants[0],
+        queueId: attempt.queueId, approvalGrantPolicyVersion, timeoutMs: 60_000,
+        prompt: 'Write exactly ' + JSON.stringify(settings.runId) + ' followed by a newline to g5-proof.txt. Do not modify other files.',
+      });
+    };
+    const stored = verb === 'export' ? undefined : await permitted('attempt_export_required',
+      () => readAttempt(settings, path.scope, requestId, legacyReceiptGoalId));
+    const previous = stored?.manifest;
     if (previous) {
       requirePilot(canonicalDigest(previous) === canonicalDigest(buildManifest(previous.request.approvalId,
-        config.rolePolicy.policyId)), 'attempt_manifest_binding');
+        config.rolePolicy.policyId, stored.legacy)), 'attempt_manifest_binding');
       if (readback) {
         const receipt = await permitted('attempt_receipt', () => db.run(context, dispatchRead, async sql => {
           const { rowCount } = await sql.query(`SELECT 1 FROM v2.scheduler_claims WHERE

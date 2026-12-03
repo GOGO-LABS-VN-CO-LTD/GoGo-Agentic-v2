@@ -29,11 +29,7 @@ export interface PgContainer {
   withCommand?(command: string[]): PgContainer;
   withDatabase(name: string): PgContainer;
   withResourcesQuota(quota: { cpu: number; memory: number }): PgContainer;
-  start(): Promise<{
-    getConnectionUri(): string;
-    exec(command: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }>;
-    stop(): Promise<unknown>;
-  }>;
+  start(): Promise<{ getConnectionUri(): string; stop(): Promise<unknown> }>;
 }
 
 export function startPostgres(builder: PgContainer = postgresBuilder(), prepared = false) {

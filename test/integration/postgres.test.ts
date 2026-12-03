@@ -149,7 +149,7 @@ void test('PostgreSQL container builder receives 1 vCPU and 1 GiB', async () => 
   const builder: PgContainer = {
     withDatabase() { return this; },
     withResourcesQuota(quota) { quotas.push(quota); return this; },
-    start() { return Promise.resolve({ exec: () => assert.fail('unexpected exec'), getConnectionUri: () => '', stop: () => Promise.resolve() }); },
+    start() { return Promise.resolve({ getConnectionUri: () => '', stop: () => Promise.resolve() }); },
   };
   await startPostgres(builder);
   assert.deepEqual(quotas, [{ cpu: 1, memory: 1 }]);
@@ -445,69 +445,6 @@ void test('PostgreSQL + pgvector persistence and restore', {
   let recoveryPool = pool('test', 'recovery');
   let runtimeAdmin = pool('test', 'runtime_admin', 2);
   await bootstrap(admin);
-  const template = 'v2_migrated_template';
-  const migrationStart = performance.now();
-  await inspect(host, sql => sql.query(`CREATE DATABASE ${template}`));
-  const templateAdmin = pool(template);
-  try {
-    await inspect(templateAdmin, sql => sql.query(`GRANT CREATE ON DATABASE ${template} TO v2_owner;
-      GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
-    await migrate(templateAdmin);
-  } finally {
-    await close(templateAdmin);
-  }
-  const migrationMs = performance.now() - migrationStart;
-  await inspect(host, sql => sql.query(`ALTER DATABASE ${template} ALLOW_CONNECTIONS false`));
-
-  async function cloneMigratedDatabase(name: string) {
-    assert.match(name, /^v2_[a-z0-9_]+$/);
-    await inspect(host, async sql => {
-      await sql.query(`CREATE DATABASE ${name} TEMPLATE ${template}`);
-      // PostgreSQL copies schema/object ACLs, but initializes a fresh database ACL.
-      await sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner`);
-    });
-  }
-
-  await t.test('migrated clones preserve schema, ownership and ACLs and isolate committed writes', async child => {
-    const first = 'v2_clone_first';
-    const second = 'v2_clone_second';
-    const start = performance.now();
-    await cloneMigratedDatabase(first);
-    const cloneMs = performance.now() - start;
-    child.diagnostic(`fresh database + extension + migration=${migrationMs.toFixed(0)}ms clone + grant=${cloneMs.toFixed(0)}ms`);
-    const firstDb = pool(first);
-    try {
-      const schemaDigest = async (name: string) => {
-        const dump = await container.exec(['pg_dump', '--schema-only', '-U', containerUri.username, '-d', name]);
-        assert.equal(dump.exitCode, 0, dump.stderr);
-        assert.ok(dump.stdout.includes('CREATE SCHEMA v2;'));
-        // Recent pg_dump versions generate a random psql restrict key for each invocation.
-        return sha256(dump.stdout.replace(/^\\(?:un)?restrict [A-Za-z0-9]+$/gm, ''));
-      };
-      assert.equal(await schemaDigest(first), await schemaDigest('test'));
-      const dbAcl = (name: string) => withConnection(host, sql => sql.query(
-        'SELECT datdba::regrole::text AS owner, datacl::text AS acl FROM pg_database WHERE datname=$1', [name]));
-      assert.deepEqual((await dbAcl(first)).rows, (await dbAcl('test')).rows);
-      const history = (db: ConnectionPool) => withConnection(db, sql => sql.query(
-        'SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal'));
-      assert.deepEqual((await history(firstDb)).rows, (await history(admin)).rows);
-      await seedDeployment(firstDb);
-      await cloneMigratedDatabase(second);
-      const secondDb = pool(second);
-      try {
-        const deployments = (db: ConnectionPool) => withConnection(db, sql => sql.query(
-          'SELECT environment_id FROM v2.deployment'));
-        assert.deepEqual((await deployments(secondDb)).rows, []);
-        assert.deepEqual((await deployments(firstDb)).rows, [{ environment_id: fixtureDeployment.environmentId }]);
-      } finally {
-        await close(secondDb);
-        await inspect(host, sql => sql.query(`DROP DATABASE ${second}`));
-      }
-    } finally {
-      await close(firstDb);
-      await inspect(host, sql => sql.query(`DROP DATABASE ${first}`));
-    }
-  });
   await seed(admin);
   const recovery = () => new Recovery(recoveryPool, journal);
   let broker = fixtureBroker(app, journal);
@@ -1059,11 +996,14 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await mkdir(directory, { mode: 0o700 });
     const caseJournal = new FileDenialJournal(directory, join(directory, 'head.json'), journalKey);
     await caseJournal.initialize();
-    await cloneMigratedDatabase(name);
+    await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
     const caseAdmin = pool(name);
     const caseApp = pool(name, 'app', 2);
     const caseRuntimeAdmin = pool(name, 'runtime_admin');
     suite.after(async () => { await Promise.all([close(caseRuntimeAdmin), close(caseApp), close(caseAdmin)]); });
+    await inspect(caseAdmin, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
+      GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+    await migrate(caseAdmin);
     await seedDeployment(caseAdmin);
     await seed(caseAdmin);
     await inspect(caseAdmin, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton AND NOT restore_required'));
@@ -1210,7 +1150,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       release();
       await assert.rejects(holder, /holder_rollback/);
       // Wait for the audit transaction itself to finish (COMMIT or ROLLBACK), then read from a fresh pool.
-      await within(Promise.all(runs), 'audit transaction did not settle', 10_000);
+      await Promise.race([Promise.all(runs), delay(10_000).then(() => assert.fail('audit transaction did not settle'))]);
       const fresh = pool('test', 'app', 1, 's10-late-readback');
       try {
         const rows = await new PostgresBrainAudit(fixtureBroker(fresh, journal), contexts.worker).read(path, late.participantId);
@@ -1232,7 +1172,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await t.test('G4 PR-D D1 Brain provider registry', async suite => {
     const name = 'v2_d1_registry';
     const directory = join(temporary, 'd1-journal');
-    await cloneMigratedDatabase(name);
+    await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
     const mutationLogin = await withConnection(runtimeAdmin, async sql => String((await sql.query('SELECT session_user AS login')).rows[0]?.login));
     // Keep main admin. The D1/D2 base reserves 14 more slots and uses the last slot by phase.
     await Promise.all([host, app, recoveryPool, runtimeAdmin].map(close));
@@ -1245,6 +1185,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await mkdir(join(directory, 'witness'), { mode: 0o700 });
       const d1Journal = new FileDenialJournal(join(directory, 'ledger'), join(directory, 'witness', 'head.json'), randomBytes(32));
       await d1Journal.initialize();
+      await inspect(d1.admin, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
+        GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+      await migrate(d1.admin);
       await seedDeployment(d1.admin);
       await seed(d1.admin);
       // Fresh, non-restored DB. D1 needs its ordinary gate before D2 mappings can be provisioned.
@@ -1525,16 +1468,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
     for (const [index, variant] of g5EntryVariants.entries()) {
       await suite.test(variant, async () => {
         const name = `v2_g5_entry_${index}`;
-        const historical = variant === 'legacy_claim_upgrade';
-        if (historical) await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
-        else await cloneMigratedDatabase(name);
+        await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
         const database = pool(name);
         try {
-          if (historical) {
-            await inspect(database, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
-              GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
-            await applyHistoricalMigrations(database, '0054_g5_worker_key_pin.sql');
-          }
+          await inspect(database, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
+            GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+          if (variant === 'legacy_claim_upgrade') await applyHistoricalMigrations(database, '0054_g5_worker_key_pin.sql');
+          else await migrate(database);
           await seedDeployment(database);
           const worker = fork(new URL('./fixtures/g5-entry-worker.ts', import.meta.url), {
             execArgv: ['--import', 'tsx'], env: { ...process.env, NODE_TEST_CONTEXT: '' },
@@ -1566,10 +1506,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
   // V2-014 S5 runs on its own database and denial journal: its revocation must not move the main suite's journal head.
   await t.test('V2-014 S5 policy matrix and boundaries', async suite => {
     const name = 'v2_s5_policy';
-    await cloneMigratedDatabase(name);
+    await inspect(host, sql => sql.query('CREATE DATABASE v2_s5_policy'));
     const db = { admin: pool(name), app: pool(name, 'app', 2), single: pool(name, 'app', 1), recovery: pool(name, 'recovery'),
       runtimeAdmin: pool(name, 'runtime_admin'), inventoryVerifier: pool(name, 'brain_inventory_verifier') };
     try {
+      await inspect(db.admin, sql => sql.query(`GRANT CREATE ON DATABASE v2_s5_policy TO v2_owner;
+        GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+      await migrate(db.admin);
       await seedDeployment(db.admin);
       await s5PolicyCases(suite, db);
     } finally {
@@ -1586,10 +1529,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
   // V2-014 S6a-1 runs on its own database and denial journal: its revocation must not move the main suite's journal head.
   await t.test('V2-014 S6a-1 Brain execution resolver and authority', async suite => {
+    await inspect(host, sql => sql.query('CREATE DATABASE v2_s6a1_brain'));
     const name = 'v2_s6a1_brain';
-    await cloneMigratedDatabase(name);
     const db = { admin: pool(name), app: pool(name, 'app', 2), recovery: pool(name, 'recovery'), runtimeAdmin: pool(name, 'runtime_admin'), inventoryVerifier: pool(name, 'brain_inventory_verifier') };
     try {
+      await inspect(db.admin, sql => sql.query(`GRANT CREATE ON DATABASE v2_s6a1_brain TO v2_owner;
+        GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+      await migrate(db.admin);
       await seedDeployment(db.admin);
       await s6a1BrainCases(suite, db);
     } finally {
@@ -1773,7 +1719,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
   await t.test('V2-014 S3 policy services', async t2 => {
     const name = 'v2_policy_services';
-    await cloneMigratedDatabase(name);
+    await inspect(host, sql => sql.query('CREATE DATABASE v2_policy_services'));
     const [db, application, mutation, recover, inventoryVerifier] = [
       pool(name), pool(name, 'app'), pool(name, 'runtime_admin'), pool(name, 'recovery'), pool(name, 'brain_inventory_verifier')];
     try {
@@ -1782,6 +1728,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await mkdir(entries, { recursive: true, mode: 0o700 });
       const journal = new FileDenialJournal(entries, join(ledger, 'head.json'), randomBytes(32));
       await journal.initialize();
+      await inspect(db, sql => sql.query(`GRANT CREATE ON DATABASE v2_policy_services TO v2_owner;
+        GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+      await migrate(db);
       await seedDeployment(db);
       await seed(db);
       await policyServiceCases(t2, {
@@ -4491,7 +4440,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await mkdir(join(journalRoot, 'witness'), { mode: 0o700 });
     await catalogJournal.initialize();
 
-    await cloneMigratedDatabase(name);
+    await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
     const pools: ConnectionPool[] = [];
     function catalogPool(user?: 'app' | 'recovery' | 'brain_inventory_verifier') {
       const connection = pool(name, user, 1, undefined, { connectionTimeoutMillis: 5_000, allowExitOnIdle: true });
@@ -4500,6 +4449,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
     }
     try {
       const catalogAdmin = catalogPool();
+      await inspect(catalogAdmin, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
+        GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+      await migrate(catalogAdmin);
       await seedDeployment(catalogAdmin);
       await restoreEmptyFixture(catalogPool('recovery'), catalogPool('brain_inventory_verifier'), catalogJournal);
       await (await import('./telegram-catalog-replay.ts')).telegramCatalogReplayCases(suite,

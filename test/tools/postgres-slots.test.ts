@@ -9,15 +9,12 @@ const { scripts } = JSON.parse(readFileSync(new URL('package.json', root), 'utf8
 };
 
 // The original top-level TAP names from the unsplit PostgreSQL suite.
-const originalSlotANames = [
+const originalNames = [
   '#244 PG17 blank runtime commission and read-only doctor',
   '#270 Goal executable requires host binding and explicit scope',
   '#270 Goal release protects the compiled binding and reports private diagnostics',
   'PostgreSQL + pgvector persistence and restore',
   'PostgreSQL container builder receives 1 vCPU and 1 GiB',
-];
-
-const originalSlotBNames = [
   '#288 G5 publication via worker entry and Owner CLI: cancel-before-pull',
   '#288 G5 publication via worker entry and Owner CLI: cancel-before-push',
   '#288 G5 publication via worker entry and Owner CLI: cancel-during-pull',
@@ -52,9 +49,12 @@ void test('PostgreSQL A and B register each original case exactly once', () => {
   const b = scripts['test:it:b'] ?? assert.fail('missing PostgreSQL slot B script');
   const slotA = listCases(a);
   const slotB = listCases(b);
-  assert.deepEqual(slotA.filter(({ depth }) => depth === 0).map(({ name }) => name).sort(), originalSlotANames);
   assert.deepEqual(slotB.filter(({ depth }) => depth === 0).map(({ name }) => name), ['PostgreSQL G5 cancellation and publication']);
-  assert.deepEqual(slotB.filter(({ depth }) => depth === 4).map(({ name }) => name).sort(), originalSlotBNames);
+  const names = [
+    ...slotA.filter(({ depth }) => depth === 0),
+    ...slotB.filter(({ depth }) => depth === 4),
+  ].map(({ name }) => name).sort();
+  assert.deepEqual(names, [...originalNames].sort());
 
   const [bEntry] = b.split(' ').slice(-1);
   assert.equal(scripts['test:it'], `${a} ${bEntry}`);

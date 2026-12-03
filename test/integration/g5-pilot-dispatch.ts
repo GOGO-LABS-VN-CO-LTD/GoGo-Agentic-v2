@@ -50,8 +50,9 @@ const fixtureFiles = z.strictObject({
   signingKeyFile: z.string(),
 });
 const readJson = async (path: string): Promise<unknown> => JSON.parse(await readFile(path, 'utf8'));
-export const publicationCases = ['two-workers', 'cancel-before-push', 'cancel-before-pull',
-  'revoke-before-push', 'revoke-before-pull', 'read-after-push', 'push', 'pull', 'cancel-during-pull', 'revoke-during-pull'] as const;
+export const slotAPublicationCases = ['push', 'pull', 'cancel-during-pull', 'revoke-during-pull'] as const;
+export const slotBPublicationCases = ['two-workers', 'cancel-before-push', 'cancel-before-pull',
+  'revoke-before-push', 'revoke-before-pull', 'read-after-push'] as const;
 
 function metadata(config: PilotConfig, task: PlanTask) {
   const { scope, environmentId } = config;
@@ -176,7 +177,7 @@ if (childFixture) await setupChild(childFixture);
 
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
   cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
-  publication?: typeof publicationCases[number]) {
+  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number]) {
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
   return withPilotTopology(t, async ({ files, temporal, admin }) => {

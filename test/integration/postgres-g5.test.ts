@@ -13,8 +13,8 @@ void test('PostgreSQL G5 cancellation and publication', async t => {
     });
   }
 
-  const { g5PilotDispatchCase, publicationCases } = await import('./g5-pilot-dispatch.ts');
-  for (const boundary of publicationCases) {
+  const { g5PilotDispatchCase, slotBPublicationCases } = await import('./g5-pilot-dispatch.ts');
+  for (const boundary of slotBPublicationCases) {
     await t.test('#288 G5 publication via worker entry and Owner CLI: ' + boundary, {
       skip: !optedIn, timeout: 240_000,
     }, t => g5PilotDispatchCase(t, false, false, undefined, boundary));

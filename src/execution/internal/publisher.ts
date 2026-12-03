@@ -30,12 +30,12 @@ export interface PublishRemote {
 }
 export type PublishConnection = (target: PublishTarget) => Promise<PublishRemote>;
 
-const receipt = z.strictObject({ status: z.literal('published'), number: z.int().positive(), url: z.url(),
+export const PublishReceiptSchema = z.strictObject({ status: z.literal('published'), number: z.int().positive(), url: z.url(),
   sha: z.string().regex(/^[a-f0-9]{40}$/u) });
-const prepared = z.strictObject({ intent: z.string(), sha: z.string().regex(/^[a-f0-9]{40}$/u),
+export const PreparedPublishSchema = z.strictObject({ intent: z.string(), sha: z.string().regex(/^[a-f0-9]{40}$/u),
   stop: StopResultSchema, root: z.string(), branchObserved: z.literal(true).optional() });
 const discarded = z.strictObject({ intent: z.string(), status: z.literal('discarded') });
-const preparation = z.union([prepared, discarded]);
+const preparation = z.union([PreparedPublishSchema, discarded]);
 
 class PublishDenied extends Error {
   constructor(readonly reason: StoppedDenialReason) { super(reason); }
@@ -93,7 +93,7 @@ export class SandboxPublisher {
       if (!row) return undefined;
       const value = preparation.parse(JSON.parse(String(row.prepared)));
       const markers = { pushDispatched: row.push_dispatched === 1,
-        pullDispatched: row.pull_dispatched === 1, receipt: row.receipt === null ? undefined : receipt.parse(JSON.parse(String(row.receipt))) };
+        pullDispatched: row.pull_dispatched === 1, receipt: row.receipt === null ? undefined : PublishReceiptSchema.parse(JSON.parse(String(row.receipt))) };
       return 'status' in value ? { ...markers, value, discarded: true as const } : { ...markers, value, discarded: false as const };
     });
   }
@@ -102,13 +102,18 @@ export class SandboxPublisher {
     return this.#read(canonicalDigest({ repositoryId: target.repositoryId, key: write.key })) !== undefined;
   }
 
+  // For each push or pull: lock Goal, check lease, cancellation and approval, commit
+  // dispatch markers, then release the locks before bounded GitHub I/O. Re-lock and
+  // recheck authority before live confirmation. Cancellation before dispatch proves
+  // absence. After dispatch an uncertain outcome stays recovery_required until remote
+  // readback proves the bound PR and a locked reconciliation records confirmed.
   async publish(input: {
     write: ExecutionWrite; target: PublishTarget; binding: WorkspaceBinding; attemptId: string;
     leases: Pick<WorkspaceLeaseCoordinator, 'withMutation' | 'recordStop'>; store: SavedWorkStore; assertApproval: (sql: Sql) => Promise<void>;
     runSql: <T>(work: (sql: Sql) => Promise<T>) => Promise<T>;
     cancellation?: ReturnType<typeof attemptCancellation>;
     stopped?: { root: string; receipt: StopResult; gitLink?: string; publishReady?: boolean };
-  }): Promise<ExecutionSuccess | { status: 'blocked'; reason: string }
+  }, onFenceLoss: 'defer' | 'reconcile' = 'defer'): Promise<ExecutionSuccess | { status: 'blocked'; reason: string }
     | { status: 'denied'; reason: 'workspace_path_denied' } | undefined> {
     const { write, target, binding, attemptId, leases, store, assertApproval, runSql, stopped, cancellation } = input;
     const key = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
@@ -165,7 +170,7 @@ export class SandboxPublisher {
       const { rows } = await readReceipts(sql, status);
       if (rows.length !== 1 || rows[0]?.evidence_digest !== digest) throw new Error('publish_readback_conflict');
     };
-    const releaseStopped = async (current: z.infer<typeof prepared>) => {
+    const releaseStopped = async (current: z.infer<typeof PreparedPublishSchema>) => {
       const saved = store.read(binding, attemptId);
       await leases.recordStop(binding, current.stop, saved.evidenceRef);
     };
@@ -186,31 +191,6 @@ export class SandboxPublisher {
       }
       return latest;
     };
-    const saveReceipt = async (result: ExecutionSuccess, current: z.infer<typeof prepared>, mode: 'dispatch' | 'reconcile') => {
-      const validated = receipt.parse(result);
-      const confirm = async (sql: Sql, guard?: MutationGuard) => {
-        if (!(await lockLease(sql)).rowCount) throw new Error('publish_key_conflict');
-        const attempt = await readAttempt(sql, current.sha);
-        if (!attempt || attempt.fenced && !await readDispatch(sql)) throw new Error('publish_key_conflict');
-        const latest = latestPreparation(current.sha);
-        if ((!latest.pullDispatched && !latest.receipt)
-            || latest.receipt && canonicalDigest(latest.receipt) !== canonicalDigest(validated)) {
-          throw new Error('publish_readback_conflict');
-        }
-        if (guard) {
-          await assertApproval(sql);
-          await guard.assertHeld();
-        }
-        await appendReceipt(sql, 'confirmed', canonicalDigest(validated));
-      };
-      // Reconciliation can attest an already dispatched pull after its lease has expired.
-      if (mode === 'reconcile') await lockedReadback(sql => confirm(sql));
-      else await leases.withMutation(binding, (guard, sql) => confirm(sql, guard), undefined, fence);
-      this.#ledger(db => db.prepare('UPDATE g5_publish SET receipt=? WHERE key=?').run(JSON.stringify(validated), key));
-      await releaseStopped(current);
-      return validated;
-    };
-
     const readRemote = async <T>(work: () => Promise<T>, operation: 'connect' | 'http' = 'http') => {
       try { return await githubPublishDeadline(work, operation); }
       catch (error) { throw new PublishReadUnavailable(error); }
@@ -229,7 +209,55 @@ export class SandboxPublisher {
       const pull = pulls[0];
       return { actual, result: pull && { status: 'published' as const, ...pull } };
     };
-    const recordAbsence = async (sql: Sql, current: z.infer<typeof prepared>) => {
+    const reconcilePull = async (current: z.infer<typeof PreparedPublishSchema>, expected?: ExecutionSuccess):
+      Promise<ExecutionSuccess | typeof recoveryRequired> => {
+      try {
+        const { result } = await observe(await connect(), current.sha);
+        if (!result) return recoveryRequired;
+        if (expected && canonicalDigest(result) !== canonicalDigest(expected)) throw new Error('publish_readback_conflict');
+        return saveReceipt(result, current, 'reconcile');
+      } catch (error) {
+        if (error instanceof PublishReadUnavailable) return recoveryRequired;
+        throw error;
+      }
+    };
+    const saveReceipt = async (result: ExecutionSuccess, current: z.infer<typeof PreparedPublishSchema>, mode: 'dispatch' | 'reconcile') => {
+      const validated = PublishReceiptSchema.parse(result);
+      const confirm = async (sql: Sql, guard?: MutationGuard) => {
+        if (!(await lockLease(sql)).rowCount) throw new Error('publish_key_conflict');
+        const attempt = await readAttempt(sql, current.sha);
+        if (!attempt || attempt.fenced && !await readDispatch(sql)) throw new Error('publish_key_conflict');
+        const latest = latestPreparation(current.sha);
+        if ((!latest.pullDispatched && !latest.receipt)
+            || latest.receipt && canonicalDigest(latest.receipt) !== canonicalDigest(validated)) {
+          throw new Error('publish_readback_conflict');
+        }
+        if (guard) {
+          await assertNotCancelled(sql);
+          await assertApproval(sql);
+          await guard.assertHeld();
+        }
+        await appendReceipt(sql, 'confirmed', canonicalDigest(validated));
+      };
+      // Reconciliation can attest an already dispatched pull after its lease has expired.
+      if (mode === 'reconcile') await lockedReadback(sql => confirm(sql));
+      else {
+        try {
+          await leases.withMutation(binding, (guard, sql) => confirm(sql, guard), undefined, fence);
+        } catch (error) {
+          const lostAuthority = error instanceof PolicyDenied || error instanceof WorkflowProjectionLag
+            || error instanceof Error && ['lease_expired', 'lease_not_held'].includes(error.message);
+          if (!(error instanceof AttemptCancelled) && !(lostAuthority && onFenceLoss === 'reconcile')) throw error;
+          // The live transaction has rolled back. Reconcile only the dispatched effect.
+          return reconcilePull(current, validated);
+        }
+      }
+      this.#ledger(db => db.prepare('UPDATE g5_publish SET receipt=? WHERE key=?').run(JSON.stringify(validated), key));
+      await releaseStopped(current);
+      return validated;
+    };
+
+    const recordAbsence = async (sql: Sql, current: z.infer<typeof PreparedPublishSchema>) => {
       const latest = latestPreparation(current.sha);
       const attempt = await readAttempt(sql, current.sha);
       if (latest.pushDispatched || latest.pullDispatched || latest.receipt
@@ -267,13 +295,7 @@ export class SandboxPublisher {
             return latest.receipt;
           }
         }
-        try {
-          const { result } = await observe(await connect(), latest.value.sha);
-          return result ? saveReceipt(result, latest.value, 'reconcile') : recoveryRequired;
-        } catch (error) {
-          if (error instanceof PublishReadUnavailable) return recoveryRequired;
-          throw error;
-        }
+        return reconcilePull(latest.value);
       }
       if (latest && !latest.discarded) {
         const absent = await lockedReadback(async sql =>
@@ -296,7 +318,7 @@ export class SandboxPublisher {
       return { status: 'blocked' as const, reason: 'execution_attempt_cancelled' };
     };
     if (cancellation && await runSql(cancellation.blocksMutation)) return finishCancellation();
-    const denyPrepared = async (current: z.infer<typeof prepared>, reason: 'approval_required' | 'publish_base_changed',
+    const denyPrepared = async (current: z.infer<typeof PreparedPublishSchema>, reason: 'approval_required' | 'publish_base_changed',
       branchPresent = false) => {
       const recorded = await lockedReadback(async sql => {
         if (!(await lockLease(sql)).rowCount) return false;
@@ -380,7 +402,7 @@ export class SandboxPublisher {
       throw error;
     }
 
-    let current: z.infer<typeof prepared>;
+    let current: z.infer<typeof PreparedPublishSchema>;
     try {
       current = prior && durable ? prior.value : await leases.withMutation(binding, async (_guard, sql) => {
         await assertNotCancelled(sql);
@@ -401,7 +423,7 @@ export class SandboxPublisher {
           if ('status' in saved) throw new PublishDenied(saved.reason);
           if (publishReady === false || receipt.observation.exitCode !== 0) throw new PublishDenied('execution_failed');
           await assertApproval(sql);
-          work = prepared.parse({ intent, root, stop: receipt, sha: commitSavedFile(root, write, saved, dirname(this.ledgerPath)) });
+          work = PreparedPublishSchema.parse({ intent, root, stop: receipt, sha: commitSavedFile(root, write, saved, dirname(this.ledgerPath)) });
           this.#ledger(db => db.prepare('INSERT INTO g5_publish(key,prepared) VALUES (?,?)').run(key, JSON.stringify(work)));
         } else if (work && !await readAttempt(sql, work.sha)) {
           await assertApproval(sql);
@@ -442,7 +464,11 @@ export class SandboxPublisher {
       if (alreadyDispatched(previous)) {
         // A missing ref after an observed push is a stalled pull, not an unobserved push to retry.
         if (step === 'push' && previous.value.branchObserved && !previous.pullDispatched && !previous.receipt) {
-          await leases.withMutation(binding, (_guard, sql) => assertApproval(sql), undefined, fence);
+          await leases.withMutation(binding, async (guard, sql) => {
+            await assertNotCancelled(sql);
+            await assertApproval(sql);
+            await guard.assertHeld();
+          }, undefined, fence);
         }
         return false;
       }

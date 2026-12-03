@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { canonicalDigest } from '../src/contracts/digests.ts';
 import { AgentExecutionSchema, LeaseSchema } from '../src/contracts/domain.ts';
-import { ExecutionRequestSchema, StopResultSchema } from '../src/contracts/execution.ts';
+import { ExecutionRequestSchema } from '../src/contracts/execution.ts';
 import { digest, id, ExecutionIsolationSchema, sameRun, sameSubject } from '../src/contracts/scope.ts';
 import type { PlanPath, TaskPath } from '../src/contracts/scope.ts';
 import type { TenantContext } from '../src/contracts/identity.ts';
@@ -20,7 +20,7 @@ import type { IngressPolicy } from '../src/persistence/ingress-policy.ts';
 import type { FileDenialJournal } from '../src/persistence/journal.ts';
 import { PolicyDenied, PolicyGate } from '../src/persistence/policy.ts';
 import { InventoryRecordSchema } from '../src/execution/internal/inventory.ts';
-import type { PublishTarget, Pull } from '../src/execution/internal/publisher.ts';
+import { PreparedPublishSchema, PublishReceiptSchema, type PublishTarget, type Pull } from '../src/execution/internal/publisher.ts';
 import { ensureLinkedWorktree, TrustedWorkspaceRegistry, WorkspaceBindingSchema } from '../src/execution/internal/worktrees.ts';
 import { parseG5WorkerPublicKey, requireG5WorkerKeyPin } from '../src/persistence/g5-owner-key.ts';
 import { scopeKey, withConnection } from '../src/persistence/postgres.ts';
@@ -38,8 +38,6 @@ export type PilotAttemptPorts = {
 };
 
 type Settings = NonNullable<PilotConfig['dispatch']>;
-const sha = z.string().regex(/^[a-f0-9]{40}$/u);
-const publishedSchema = z.strictObject({ status: z.literal('published'), number: z.int().positive(), url: z.url(), sha });
 const workerProofMaxTtlMs = 10 * 60_000;
 
 export function attemptIds(task: TaskPath) {
@@ -319,10 +317,10 @@ export async function readReceipt(settings: Settings, manifest: G5Manifest, targ
   try { row = ledger.prepare('SELECT prepared, receipt FROM g5_publish WHERE key = ?').get(key); }
   finally { ledger.close(); }
   requirePilot(row?.prepared && row.receipt, 'publish_ledger_receipt');
-  const prepared = z.strictObject({ intent: z.literal(intent), root: z.literal(root), sha, stop: StopResultSchema })
-    .parse(JSON.parse(String(row.prepared)));
-  const published = publishedSchema.parse(JSON.parse(String(row.receipt)));
-  requirePilot(prepared.sha === published.sha && canonicalDigest(prepared.stop) === canonicalDigest(stop), 'publish_receipt_binding');
+  const prepared = PreparedPublishSchema.parse(JSON.parse(String(row.prepared)));
+  const published = PublishReceiptSchema.parse(JSON.parse(String(row.receipt)));
+  requirePilot(prepared.intent === intent && prepared.root === root && prepared.sha === published.sha
+    && canonicalDigest(prepared.stop) === canonicalDigest(stop), 'publish_receipt_binding');
 
   const runKey = [scopeKey(path.scope), path.goalId, path.planId, path.taskId, path.executionRunId];
   const execution = await sql.query('SELECT body FROM v2.executions WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)', runKey);

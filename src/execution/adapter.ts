@@ -274,7 +274,7 @@ export function configureExecution(deployment: ExecutionDeployment): void {
       }
       const existing = await publisher.publish(prior?.phase === 'released' && prior.stop?.outcome === 'verified_stopped'
         ? { ...publish, stopped: { root, receipt: prior.stop, gitLink: prior.worktreeGitLink ?? '', publishReady: prior.publishReady === true } }
-        : publish);
+        : publish, 'reconcile');
       if (existing) return existing;
       if (await isCancelled(context)) {
         if (prior?.stop?.outcome === 'stop_unconfirmed') {
@@ -364,7 +364,7 @@ export function configureExecution(deployment: ExecutionDeployment): void {
         return receipt.outcome === 'never_started' && await isCancelled(context)
           ? cancelled : { status: 'blocked', reason: receipt.outcome };
       }
-      const published = await publisher.publish({ ...publish, stopped: { root, receipt, gitLink, publishReady: completed } });
+      const published = await publisher.publish({ ...publish, stopped: { root, receipt, gitLink, publishReady: completed } }, 'reconcile');
       if (!published) throw new Error('publish_missing');
       return published;
     },

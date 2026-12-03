@@ -737,6 +737,35 @@ for (const expiry of ['lease', 'approval'] as const) {
   });
 }
 
+for (const visible of [true, false]) {
+  void test(`G5 worker reconciles revoke during pull with PR visible=${visible}`, async t => {
+    const { ledger, state, initial } = publishReplayFixture(t);
+    let branch: string | null = null;
+    let revoked = false;
+    let reconciliationReads = 0;
+    const pull = { number: 1, url: 'https://github.com/fixture/sandbox/pull/1' };
+    const publisher = new SandboxPublisher(ledger, () => Promise.resolve({
+      readRef: (ref: string) => Promise.resolve(ref === initial.write.baseRef ? initial.write.baseSha : branch),
+      findPulls: () => {
+        if (revoked) reconciliationReads++;
+        return Promise.resolve(state.pulls && branch && (!revoked || visible) ? [{ ...pull, sha: branch }] : []);
+      },
+      push: (_root, _ref, _old, sha) => { state.pushes++; branch = sha; return Promise.resolve(); },
+      createPull: () => { state.pulls++; return Promise.resolve(); },
+    }));
+    const assertApproval = () => {
+      if (!state.pulls) return Promise.resolve();
+      revoked = true;
+      return Promise.reject(new PolicyDenied('fixture-denial'));
+    };
+    const result = await publisher.publish({ ...initial, assertApproval }, 'reconcile');
+    assert.deepEqual(result, visible ? { status: 'published', ...pull, sha: branch }
+      : { status: 'blocked', reason: 'publish_recovery_required' });
+    assert.equal(state.confirmed, visible ? canonicalDigest(result) : undefined);
+    assert.deepEqual([state.pushes, state.pulls, reconciliationReads], [1, 1, 1]);
+  });
+}
+
 void test('G5 F-02 Owner and worker replay a confirmed cancelled publish with GitHub offline', async t => {
   const { ledger, state, input, initial } = publishReplayFixture(t);
   let branch: string | null = null;

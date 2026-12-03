@@ -329,16 +329,20 @@ void test('G5 workspace: restore publishes HEAD after a source commit and carrie
     assert.ok(saved.objectPackSize > 1024 * 1024, 'the pack is larger than the default exec buffer');
     const receiver = fixture.tree('receiver-run', 'goal-4', 4);
     const largeHead = git(large.root, 'rev-parse', 'HEAD');
-    const missing = [largeHead, git(large.root, 'rev-parse', 'HEAD:untracked.bin'), git(large.root, 'rev-parse', ':escape.txt')];
+    const stagedOid = git(large.root, 'rev-parse', ':escape.txt');
+    const missing = [largeHead, git(large.root, 'rev-parse', 'HEAD:untracked.bin'), stagedOid];
     git(large.root, 'reset', '--hard', large.bound.baseOid);
     for (const object of missing) {
       rmSync(join(fixture.repo, '.git', 'objects', object.slice(0, 2), object.slice(2)));
       assert.notEqual(spawnSync('git', ['cat-file', '-e', object], { cwd: receiver.root }).status, 0);
     }
+    const artifactsBefore = readdirSync(fixture.artifacts).sort();
     await store.restore(large.bound, receiver.bound, 'large', allowMutation);
     assert.deepEqual(readFileSync(join(receiver.root, 'untracked.bin')), committed);
+    assert.equal(git(receiver.root, 'rev-parse', ':escape.txt'), stagedOid);
     assert.deepEqual(execFileSync('git', ['show', ':escape.txt'], { cwd: receiver.root, maxBuffer: 8 * 1024 * 1024 }), staged);
     assert.equal(git(receiver.root, 'rev-parse', 'HEAD'), largeHead);
+    assert.deepEqual(readdirSync(fixture.artifacts).sort(), artifactsBefore);
   } finally { fixture.remove(); }
 });
 

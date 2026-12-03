@@ -329,16 +329,51 @@ void test('G5 workspace: restore publishes HEAD after a source commit and carrie
     assert.ok(saved.objectPackSize > 1024 * 1024, 'the pack is larger than the default exec buffer');
     const receiver = fixture.tree('receiver-run', 'goal-4', 4);
     const largeHead = git(large.root, 'rev-parse', 'HEAD');
-    const missing = [largeHead, git(large.root, 'rev-parse', 'HEAD:untracked.bin'), git(large.root, 'rev-parse', ':escape.txt')];
+    const stagedOid = git(large.root, 'rev-parse', ':escape.txt');
+    const missing = [largeHead, git(large.root, 'rev-parse', 'HEAD:untracked.bin'), stagedOid];
     git(large.root, 'reset', '--hard', large.bound.baseOid);
     for (const object of missing) {
       rmSync(join(fixture.repo, '.git', 'objects', object.slice(0, 2), object.slice(2)));
       assert.notEqual(spawnSync('git', ['cat-file', '-e', object], { cwd: receiver.root }).status, 0);
     }
+    const artifactsBefore = readdirSync(fixture.artifacts).sort();
     await store.restore(large.bound, receiver.bound, 'large', allowMutation);
     assert.deepEqual(readFileSync(join(receiver.root, 'untracked.bin')), committed);
+    assert.equal(git(receiver.root, 'rev-parse', ':escape.txt'), stagedOid);
     assert.deepEqual(execFileSync('git', ['show', ':escape.txt'], { cwd: receiver.root, maxBuffer: 8 * 1024 * 1024 }), staged);
     assert.equal(git(receiver.root, 'rev-parse', 'HEAD'), largeHead);
+    assert.deepEqual(readdirSync(fixture.artifacts).sort(), artifactsBefore);
+  } finally { fixture.remove(); }
+});
+
+void test('G5 workspace: restore streams a missing large staged blob under a Git allocation limit', async () => {
+  const fixture = workspace('g5-saved-blob-unit-');
+  try {
+    const source = fixture.tree('source-run', 'goal-1', 1);
+    const receiver = fixture.tree('receiver-run', 'goal-2', 2);
+    const store = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority);
+    const staged = randomBytes(1024 * 1024 + 4096);
+    writeFileSync(join(source.root, 'staged.txt'), staged);
+    git(source.root, 'add', 'staged.txt');
+    const oid = git(source.root, 'rev-parse', ':staged.txt');
+    store.capture(source.bound, 'large', fixture.stop(source.bound, 'attempt-large'));
+    rmSync(join(fixture.repo, '.git', 'objects', oid.slice(0, 2), oid.slice(2)));
+    assert.equal(spawnSync('git', ['cat-file', '-e', oid], { cwd: receiver.root }).status, 1);
+    const artifactsBefore = readdirSync(fixture.artifacts).sort();
+
+    // Permit a blob-sized readback but cap the extra buffer growth of hash-object --stdin.
+    git(fixture.repo, 'config', 'core.bigFileThreshold', '1m');
+    const previousLimit = process.env.GIT_ALLOC_LIMIT;
+    process.env.GIT_ALLOC_LIMIT = '1100000';
+    try {
+      await store.restore(source.bound, receiver.bound, 'large', allowMutation);
+    } finally {
+      if (previousLimit === undefined) delete process.env.GIT_ALLOC_LIMIT;
+      else process.env.GIT_ALLOC_LIMIT = previousLimit;
+    }
+    assert.equal(git(receiver.root, 'rev-parse', ':staged.txt'), oid);
+    assert.deepEqual(execFileSync('git', ['show', ':staged.txt'], { cwd: receiver.root, maxBuffer: 2 * 1024 * 1024 }), staged);
+    assert.deepEqual(readdirSync(fixture.artifacts).sort(), artifactsBefore);
   } finally { fixture.remove(); }
 });
 

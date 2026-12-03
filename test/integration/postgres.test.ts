@@ -355,6 +355,15 @@ void test('#244 PG17 blank runtime commission and read-only doctor', {
   skip: !optedIn, timeout: 180_000,
 }, t => withPilotTopology(t, ctx => pgPilotCases(t, ctx.admin, ctx.files, ctx.temporal)));
 
+for (const boundary of ['before_launch', 'running', 'probe_lost', 'publish_dispatched'] as const) {
+  void test('#289 G5 attempt cancellation via Owner CLI and worker entry: ' + boundary, {
+    skip: !optedIn, timeout: 240_000,
+  }, async t => {
+    const { g5PilotDispatchCase } = await import('./g5-pilot-dispatch.ts');
+    await g5PilotDispatchCase(t, false, false, boundary);
+  });
+}
+
 void test('PostgreSQL + pgvector persistence and restore', {
   skip: optedIn ? false : 'Set V2_PG_IT=1 or run npm run test:it on the DEV Docker host',
   timeout: 15 * 60_000,
@@ -1476,7 +1485,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
         try {
           await inspect(database, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
             GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
-          if (variant === 'legacy_claim_upgrade') await applyHistoricalMigrations(database, '0054_g5_worker_key_pin.sql');
+          if (variant === 'legacy_claim_upgrade') await applyHistoricalMigrations(database, '0055_g5_attempt_cancellation.sql');
           else await migrate(database);
           await seedDeployment(database);
           const worker = fork(new URL('./fixtures/g5-entry-worker.ts', import.meta.url), {

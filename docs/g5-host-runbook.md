@@ -290,14 +290,17 @@ SHA="$(jq -er '.sha' "$E/publish.json")"
 ```
 
 `receipt` đối chiếu inventory và publish ledger với một execution, một
-delivery đã xác nhận và một lease released qua tenant RLS. `reconcile` đọc
-thêm ref, PR theo head/base, sole parent, danh sách file thay đổi và nội dung
-`g5-proof.txt` tại prepared SHA
-trên đúng GitHub installation và repository. Trusted preload cấp
+delivery đã xác nhận và một lease released qua tenant RLS. Sau stop và replay,
+bàn giao snapshot inventory và SQLite ledger cho `gogo-runtime` theo
+[checklist §4](g5-mac-mini-checklist.md#4-một-lượt-pilot-dương-tính).
+Dùng đường dẫn snapshot trong `dispatch.attempt`, tách khỏi state của preload.
+`reconcile` đọc thêm ref, PR theo head/base, sole parent, danh sách file thay
+đổi và nội dung `g5-proof.txt` tại prepared SHA trên đúng GitHub installation
+và repository. Trusted preload cấp
 `attempt.readRemote` bằng [`sandboxGitHubReadback`](../src/execution/internal/github-publish.ts)
 với installation token chỉ đọc.
 
-Với attempt đã publish trước migration 0055, dùng `requestId` từ receipt
+Với attempt đã publish trước migration 0056, dùng `requestId` từ receipt
 `await-claim` gốc hoặc `request_id` của claim tương ứng trong PostgreSQL.
 Gán ID đó cho `CLAIM_REQUEST_ID` khi gọi `receipt` và `reconcile`.
 
@@ -336,21 +339,21 @@ gh api --paginate --slurp "repos/$REPO/pulls/$PR/files" >"$E/pr-files.json"
 jq -e '[.[][] | .filename] == ["g5-proof.txt"] and all(.[][]; .previous_filename == null)' "$E/pr-files.json"
 ```
 
-### Nâng cấp 0054 → 0055
+### Nâng cấp 0055 → 0056
 
-Operator dừng nhận claim mới trước cutover. **Hoãn 0055 khi còn attempt dở.**
-Trên 0054, hoàn tất publish hoặc xác minh stop, release lease và reconcile
+Operator dừng nhận claim mới trước cutover. **Hoãn 0056 khi còn attempt dở.**
+Trên 0055, hoàn tất publish hoặc xác minh stop, release lease và reconcile
 effect theo bước 5–6. Lưu receipt kết thúc cho Owner đối chiếu trước khi nâng.
 Giữ nguyên manifest, request và worker proof đã ký. `ExecutionRequest` v2
 yêu cầu `claimRequestId` để bind đúng lượt claim tại lease gate. Đổi version
 giúp nhận diện rõ request cũ. Đường đọc receipt/reconcile vẫn đọc manifest
-v1, còn replay execution của attempt v1 phải hoàn tất trên 0054.
+v1, còn replay execution của attempt v1 phải hoàn tất trên 0055.
 
 Với claim legacy chưa tới lease, operator dừng caller cũ, xác minh binding
 đó chưa tạo lease và chưa phát sinh effect, rồi lưu readback cùng scope,
 Goal, plan ID, task, digest, epoch, approval và claim ID trong receipt riêng.
 Owner xác nhận đóng lượt pilot cũ, chạy `revoke` theo bước 2 và đối chiếu
-hai receipt thu hồi builder grant với denial ledger. Sau 0055, dùng
+hai receipt thu hồi builder grant với denial ledger. Sau 0056, dùng
 `dispatch.runId` mới và chạy lại `prepare`, `review`, `approve` để có
 Goal, plan và approval mới. Operator dùng digest và epoch của lượt mới,
 tạo claim ID mới và lưu receipt `await-claim` cùng approval receipt. Dòng

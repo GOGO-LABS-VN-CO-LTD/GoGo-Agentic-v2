@@ -1,3 +1,6 @@
+import { readdir, readFile } from 'node:fs/promises';
+import { InventoryRecordSchema } from '../../src/execution/internal/inventory.ts';
+import type { ExecutionRequest } from '../../src/contracts/execution.ts';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -39,6 +42,24 @@ const schedulerGateVariants = ['verify_before_lease', 'verify_before_launch', 'v
   'dependency_before_lease', 'verify_at_lease_transaction', 'verify_at_release', 'completed_before_lease',
   'usage_before_publish', 'usage_before_release', 'abandoned_before_lease', 'dependency_after_reassignment',
   'legacy_claim_upgrade'] as const;
+
+export async function assertG5CancellationStop(inventory: string, request: ExecutionRequest, uncertain: boolean) {
+  const files = (await readdir(inventory)).filter(file => file.endsWith('.json'));
+  assert.equal(files.length, 1);
+  const record = InventoryRecordSchema.parse(JSON.parse(await readFile(join(inventory, files[0]!), 'utf8')));
+  assert.equal(record.attemptId, request.attemptId);
+  assert.equal(record.sessionId, request.sessionId);
+  assert.deepEqual(record.path, request.path);
+  assert.ok(record.identity);
+  if (uncertain) {
+    assert.equal(record.phase, 'quarantined');
+    assert.partialDeepStrictEqual(record.stop, { outcome: 'stop_unconfirmed', identity: record.identity });
+  } else {
+    assert.equal(record.phase, 'released');
+    assert.partialDeepStrictEqual(record.stop, { outcome: 'verified_stopped', identity: record.identity,
+      observation: { hostProcesses: 0, exited: true, removed: true } });
+  }
+}
 
 export const g5EntryVariants = ['host_preload', 'host_preload_unsafe_diff', 'host_preload_probe_lost', 'host_preload_descendant', 'publish', 'revoked', 'unsafe_diff', 'unconfirmed_stop', 'credential_cleanup',
   'provider_busy', 'moved_head', 'interrupted_cleanup', 'revoked_at_claim', 'expired_publish', 'interrupted_claim',
@@ -408,7 +429,8 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const history = () => withConnection(admin, sql => sql.query('SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal'));
     const savedClaims = () => withConnection(admin, sql => sql.query('SELECT * FROM v2.scheduler_claims WHERE scope_id=$1', [scope]));
     const { rows: before } = await history();
-    assert.equal(before.at(-1)?.name, '0054_g5_worker_key_pin.sql');
+    assert.equal(before.length, 53);
+    assert.equal(before.at(-1)?.name, '0055_g5_attempt_cancellation.sql');
     await principals.transactions.run(context, dispatch, sql => sql.query(`INSERT INTO v2.scheduler_claims
       (scope_id,goal_id,plan_id,task_id,plan_digest,scope_epoch,approval_id,request_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, fields));
     const { rows: original } = await savedClaims();
@@ -417,7 +439,8 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     await migrate(admin);
     const { rows: upgraded } = await history();
     assert.deepEqual(upgraded.slice(0, -1), before);
-    assert.equal(upgraded.at(-1)?.name, '0055_scheduler_claim_expiry.sql');
+    assert.equal(upgraded.length, 54);
+    assert.equal(upgraded.at(-1)?.name, '0056_scheduler_claim_expiry.sql');
     await migrate(admin);
     assert.deepEqual((await history()).rows, upgraded);
 

@@ -94,10 +94,11 @@ export function pilotPlanPath(config: PilotConfig, runId: string): PlanPath {
   return { scope, goalId, planId: goalId + '-plan' };
 }
 
-type Identity = {
+export type PilotIdentity = {
   broker: Pick<PrincipalBroker<unknown>, 'transactions' | 'head' | 'authority' | 'join' | 'bind' | 'recordDenial' | 'environmentId' | 'policyDigest'>;
   context: TenantContext;
 };
+type Identity = PilotIdentity;
 type Host = {
   resolve(role: 'owner' | 'worker'): Promise<Identity>;
   control(): Promise<ConnectionPool>;
@@ -119,6 +120,11 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   requirePilot(settings, 'dispatch_config');
   const path = pilotPlanPath(config, settings.runId);
   const goalPath = { scope: path.scope, goalId: path.goalId };
+  if (verb === 'cancel-attempt') {
+    const { cancelAttempt } = await import('./g5-pilot-attempt.ts');
+    return cancelAttempt(config, settings, path, role => host.resolve(role), deployment?.grant, host.journal,
+      { goalId, attemptId: reviewId, requestDigest: confirmation, correlationId: args[4] });
+  }
   requirePilot(verb === 'prepare' || goalId === path.goalId, 'pilot_goal');
   let signedApproval: { reviewId: string; planDigest: string; expiresAt: string } | undefined;
   const readback = verb === 'receipt' || verb === 'reconcile';

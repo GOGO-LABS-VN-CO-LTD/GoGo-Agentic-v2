@@ -64,7 +64,8 @@ async function load(): Promise<void> {
     }
     return Promise.resolve({ channel: claims.channel, ...credentials });
   };
-  const pool = postgresPool(pg.url, 1, { allowExitOnIdle: true, connectionTimeoutMillis: 4_000 });
+  // Publish holds the mutation fence on one connection while committing its dispatch marker on the other.
+  const pool = postgresPool(pg.url, 2, { allowExitOnIdle: true, connectionTimeoutMillis: 4_000 });
   try {
     await requireG5AppLogin(pool);
     await withConnection(pool, sql => requireG5WorkerKeyPin(sql, policy.environmentId, publicKey));

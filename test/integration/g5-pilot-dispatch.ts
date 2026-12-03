@@ -38,6 +38,7 @@ import { upgradeLegacyPilot } from './g5-pilot.ts';
 
 const exec = promisify(execFile);
 const preload = 'test/integration/g5-pilot-dispatch-preload.ts';
+const contenderPreload = './test/integration/fixtures/g5-publish-contender.ts';
 const runId = 'dispatch-rehearsal';
 const bindings = { effectiveConfigDigest: hash, grantSnapshotDigest: canonicalDigest('g5-grant-authority'),
   budgetPolicyDigest: canonicalDigest('g5-budget-policy') };
@@ -510,7 +511,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
         const driver = './test/integration/fixtures/g5-preload-driver.ts';
         const runEntry = async (overrides: NodeJS.ProcessEnv = {}, requestPath = exportedRequest) => {
           const child = await exec(process.execPath, ['--import', 'tsx', '--import', driver,
-            '--import', './src/entry/g5-host-preload.ts', 'src/entry/execution.ts', requestPath],
+            '--import', './src/entry/g5-host-preload.ts', ...(overrides.G5_TEST_CONTENDER_GATE ? ['--import', contenderPreload] : []),
+            'src/entry/execution.ts', requestPath],
           { env: { ...process.env, ...hostEnv, ...overrides }, timeout: 25_000 });
           return JSON.parse(child.stdout) as unknown;
         };
@@ -559,8 +561,6 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
               assert.equal(error.code, 1);
               return JSON.parse(error.stdout ?? '') as unknown;
             });
-          const first = workerOutcome({ G5_TEST_PUBLISH_STAGE: stage, G5_TEST_PUBLISH_BARRIER: barrier });
-          void first.catch(() => undefined);
           const readCalls = async () => (await readFile(remoteLog, 'utf8').catch((error: NodeJS.ErrnoException) => {
             if (error.code === 'ENOENT') return '';
             throw error;
@@ -570,7 +570,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
           }).parse(JSON.parse(line)));
           const statuses = async () => (await query('SELECT status FROM v2.effect_receipts WHERE scope_id=$1 AND attempt_id=$2 ORDER BY sequence',
             [key, exported.attemptId])).rows.map(row => row.status);
-          const cancel = () => cli('cancel-attempt', path.goalId, exported.attemptId, canonicalDigest(exported), 'publish-cancel');
+          const cancel = (extraPreload: string[] = [], extraEnv: NodeJS.ProcessEnv = {}) => invoke(extraPreload, extraEnv,
+            'cancel-attempt', path.goalId, exported.attemptId, canonicalDigest(exported), 'publish-cancel');
           async function beforeRelease<T>(operation: Promise<T>, name: string, timeoutMs = 3_500) {
             const timeout = new AbortController();
             try {
@@ -578,10 +579,36 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
                 .then(() => assert.fail(name + ' did not complete while the remote barrier was closed'))]);
             } finally { timeout.abort(); }
           }
-          try {
+          const gate = join(hostRoot, 'contender');
+          const contenderEnv = { G5_TEST_CONTENDER_GATE: gate };
+          function startContender() {
+            if (publication === 'two-workers') return workerOutcome(contenderEnv);
+            if (!guarded && !controlDuringPull) return;
+            if (publication?.startsWith('cancel-')) return cancel(['--import', contenderPreload], contenderEnv);
+            return invoke(['--import', contenderPreload], contenderEnv, 'revoke', path.goalId, prepared.repositoryId);
+          }
+          const contender = startContender();
+          async function decide(name: string) {
+            assert.ok(contender && first);
+            return beforeRelease(Promise.race([writeFile(gate + '.go', '').then(() => contender),
+              first.then(() => assert.fail('publisher finished before ' + name))]), name);
+          }
+          const polling = new AbortController();
+          const pollSignal = AbortSignal.any([polling.signal, subtest.signal]);
+          async function waitForFile(file: string, value: string, child: Promise<unknown>) {
             await Promise.race([beforeRelease((async () => {
-              while (await readFile(barrier + '.entered', 'utf8').catch(() => '') !== stage) await delay(15, undefined, { signal: subtest.signal });
-            })(), 'remote entry', 15_000), first.then(outcome => assert.fail('worker finished before ' + stage + ': ' + JSON.stringify(outcome)))]);
+              while (true) {
+                try { if (await readFile(file, 'utf8') === value) return; }
+                catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+                await delay(15, undefined, { signal: pollSignal });
+              }
+            })(), file, 15_000), child.then(outcome => assert.fail('worker finished before ' + file + ': ' + JSON.stringify(outcome)))]);
+          }
+          let first: Promise<unknown> | undefined;
+          try {
+            if (contender) await waitForFile(gate + '.ready', '', contender);
+            first = workerOutcome({ G5_TEST_PUBLISH_STAGE: stage, G5_TEST_PUBLISH_BARRIER: barrier });
+            await waitForFile(barrier + '.entered', stage, first);
             await withConnection(admin, connection => transaction(connection, async sql => {
               assert.equal((await sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR UPDATE NOWAIT',
                 keys.slice(0, 2))).rowCount, 1);
@@ -599,7 +626,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
             subtest.diagnostic(JSON.stringify({ sha, stage, committedAtRemoteEntry: !beforePush, goalAndLeaseLockAvailable: true }));
             if (guarded) {
               const cancelled = publication.startsWith('cancel-');
-              const decision = await beforeRelease(cancelled ? cancel() : cli('revoke', path.goalId, prepared.repositoryId), publication);
+              const decision = await decide(publication);
               if (cancelled) assert.partialDeepStrictEqual(decision, { status: beforePush ? 'cancelled' : gone.reason });
               else assert.deepEqual(decision, { path, revoked: prepared.builderGrants });
               await writeFile(barrier + '.release', '');
@@ -611,15 +638,15 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
               return;
             }
             if (publication === 'two-workers') {
-              assert.deepEqual(await beforeRelease(workerOutcome(), 'second worker decision'), gone);
+              assert.deepEqual(await decide('second worker decision'), gone);
               subtest.diagnostic('Dispatch marker committed at push entry. Second worker decided recovery with push barrier closed.');
               await rm(hide);
               await writeFile(barrier + '.release', '');
               assert.partialDeepStrictEqual(await first, { status: 'published' });
             } else if (controlDuringPull) {
-              const cancelReceipt = publication === 'cancel-during-pull' ? await beforeRelease(cancel(), 'Owner cancel') : undefined;
+              const cancelReceipt = publication === 'cancel-during-pull' ? await decide('Owner cancel') : undefined;
               if (cancelReceipt) assert.partialDeepStrictEqual(cancelReceipt, { status: gone.reason, correlationId: 'publish-cancel' });
-              else assert.deepEqual(await beforeRelease(cli('revoke', path.goalId, prepared.repositoryId), 'Owner revoke'),
+              else assert.deepEqual(await decide('Owner revoke'),
                 { path, revoked: prepared.builderGrants });
               assert.deepEqual(await statuses(), []);
               await rm(hide);
@@ -652,7 +679,9 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
             subtest.diagnostic(JSON.stringify({ calls, receipts: await statuses() }));
           } finally {
             await writeFile(barrier + '.release', '');
-            await first.catch(() => undefined);
+            polling.abort();
+            if (contender) await writeFile(gate + '.stop', '');
+            await Promise.allSettled([first, contender]);
           }
           return;
         }

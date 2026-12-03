@@ -45,11 +45,16 @@ import { applyHistoricalMigrations, fixtureDeployment, provision, resolveFixture
 import { assertVerifyBlocksScheduler, blockedSessions, recordCompletedTask, verifyWithLag } from './scheduler-claim.ts';
 import { fields } from './temporal-fixture.ts';
 
+const claimUpgradeDispositions = {
+  leased_claim_upgrade: 'leased', cancelled_claim_upgrade: 'cancelled', released_claim_upgrade: 'released',
+} as const;
+const claimUpgradeVariants = Object.keys(claimUpgradeDispositions) as (keyof typeof claimUpgradeDispositions)[];
+
 const schedulerGateVariants = ['verify_before_lease', 'verify_before_launch', 'verify_before_publish',
   'dependency_before_lease', 'verify_at_lease_transaction', 'verify_at_release', 'completed_before_lease',
   'usage_before_publish', 'usage_before_release', 'abandoned_before_lease', 'dependency_after_reassignment',
   'legacy_claim_upgrade', 'concurrent_claim_submissions', 'stop_authority_mismatch',
-  'successor_approval_before_lease', 'lease_before_material_replan'] as const;
+  'successor_approval_before_lease', 'lease_before_material_replan', ...claimUpgradeVariants] as const;
 
 export async function assertG5CancellationStop(inventory: string, request: ExecutionRequest, uncertain: boolean) {
   const files = (await readdir(inventory)).filter(file => file.endsWith('.json'));
@@ -77,7 +82,7 @@ export type G5EntryVariant = typeof g5EntryVariants[number];
 
 export function g5EntryMigrationCut(variant: G5EntryVariant) {
   if (variant === 'legacy_claim_upgrade') return '0054_g5_worker_key_pin.sql';
-  if (variant === 'lease_before_material_replan' || variant === 'abandoned_before_lease') {
+  if (variant === 'abandoned_before_lease' || Object.hasOwn(claimUpgradeDispositions, variant)) {
     return '0057_scheduler_claim_lifecycle.sql';
   }
 }
@@ -89,6 +94,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const concurrentSubmissions = variant === 'concurrent_claim_submissions';
   const replanBeforeLease = variant === 'successor_approval_before_lease';
   const leaseBeforeReplan = variant === 'lease_before_material_replan';
+  const upgradeVariant = claimUpgradeVariants.find(candidate => candidate === variant);
   const stopAuthorityKey = randomBytes(32);
   const schedulerGate = schedulerGateVariants.some(candidate => candidate === variant);
   const dependency = variant === 'dependency_before_lease';
@@ -172,6 +178,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.deepEqual((await savedClaims()).rows, claims);
     assert.deepEqual((await withConnection(admin, sql => sql.query('SELECT is_open FROM v2.recovery_gate'))).rows,
       [{ is_open: false }]);
+  }
+  if (leaseBeforeReplan) {
+    assert.equal((await history()).rows.at(-1)?.name, '0058_scheduler_claim_supersession.sql');
   }
   const keys = [scope, run.goalId, run.planId];
   const lineage = 'e4afe06a-cc55-4edb-9a74-908bf1eab890';
@@ -840,7 +849,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       } });
       return {
         start: async (...args) => {
-          if (interruptedClaim || concurrentSubmissions || leaseBeforeReplan) throw new Error('caller_interrupted_after_claim');
+          if (interruptedClaim || concurrentSubmissions || leaseBeforeReplan || upgradeVariant) {
+            throw new Error('caller_interrupted_after_claim');
+          }
           if (variant === 'verify_before_launch') {
             const lease = await withConnection(admin, sql => sql.query(
               'SELECT state,launch_started FROM v2.leases WHERE lease_id=$1', [request.leaseId]));
@@ -930,6 +941,23 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     { ...request, repositoryId: 'different-repository' }, { ...request, write: { ...request.write!, baseSha: 'b'.repeat(40) } }]) {
     assert.deepEqual(await submitExecution(invalid), { status: 'denied', reason: 'approval_required' });
   }
+  if (upgradeVariant) {
+    await assert.rejects(submitExecution(request), /caller_interrupted_after_claim/);
+    assert.deepEqual(await claimDisposition(), [{ disposition: 'leased' }]);
+    const disposition = claimUpgradeDispositions[upgradeVariant];
+    if (disposition !== 'leased') {
+      // Seed a pre-upgrade terminal snapshot using the actual 0057 lease binding.
+      await withConnection(admin, client => transaction(client, async sql => {
+        await sql.query(`UPDATE v2.leases SET state='released',body=jsonb_set(body,'{state}','"released"')
+          WHERE (scope_id,lease_id)=($1,$2)`, [scope, request.leaseId]);
+        await sql.query(`UPDATE v2.scheduler_claims SET disposition=$3,verified_stop_digest=$4
+          WHERE (scope_id,request_id)=($1,$2)`, [scope, request.claimRequestId, disposition, hash]);
+      }));
+    }
+    await verifyClaimUpgrade([disposition]);
+    assert.deepEqual(fake.calls, []);
+    return;
+  }
   if (replanBeforeLease || leaseBeforeReplan) {
     if (replanBeforeLease) {
       assert.deepEqual(await submitExecution(request), { status: 'denied', reason: 'approval_required' });
@@ -947,7 +975,6 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
         'SELECT plan_id,admission_open FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)', keys.slice(0, 2)))).rows,
       [{ plan_id: plan.path.planId, admission_open: false }]);
       assert.deepEqual(await taskWrites(), { executions: 1, leases: 1, launch_intents: 1 });
-      await verifyClaimUpgrade(['leased']);
     }
     assert.deepEqual(fake.calls, []);
     t.diagnostic(JSON.stringify({ disposition: (await claimDisposition())[0]?.disposition,

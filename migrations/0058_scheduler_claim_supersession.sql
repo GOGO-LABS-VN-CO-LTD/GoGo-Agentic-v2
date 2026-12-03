@@ -21,21 +21,22 @@ BEGIN
   -- before binding a claim, so lease history cannot race this update.
   IF v2.owned(NEW.scope_id,'command') IS NOT TRUE THEN RETURN NEW; END IF;
 
-  WITH RECURSIVE lineage(plan_id,digest,scope_epoch,parent) AS (
-    SELECT p.plan_id,p.digest,h.scope_epoch::bigint,p.body#>'{planning,parent}'
+  -- A committed material decision links the old live plan to the final
+  -- replacement. The replacement's planning parent may be a critique draft.
+  WITH RECURSIVE lineage(plan_id,digest,scope_epoch) AS (
+    SELECT p.plan_id,p.digest,h.scope_epoch::bigint
     FROM v2.goal_heads h JOIN v2.plan_versions p USING (scope_id,goal_id,plan_id)
     WHERE (h.scope_id,h.goal_id,h.plan_id,p.digest) = (NEW.scope_id,NEW.goal_id,NEW.plan_id,NEW.plan_digest)
       AND NEW.body->'scopeEpoch'=to_jsonb(h.scope_epoch)
       AND p.body->'scopeEpoch'=to_jsonb(h.scope_epoch)
     UNION ALL
-    SELECT p.plan_id,p.digest,child.scope_epoch-1,p.body#>'{planning,parent}'
+    SELECT p.plan_id,p.digest,child.scope_epoch-1
     FROM lineage child
     JOIN v2.replan_decisions d ON (d.scope_id,d.goal_id)=(NEW.scope_id,NEW.goal_id)
       AND d.body->>'impact'='material'
       AND d.body->>'replacementPlanId'=child.plan_id AND d.body->>'replacementDigest'=child.digest
       AND d.body->'scopeEpoch'=to_jsonb(child.scope_epoch-1)
     JOIN v2.plan_versions p ON (p.scope_id,p.goal_id,p.plan_id)=(d.scope_id,d.goal_id,d.plan_id)
-      AND p.plan_id=child.parent->>'planId' AND p.digest=child.parent->>'digest'
       AND d.body->>'beforeDigest'=p.digest AND p.body->'scopeEpoch'=d.body->'scopeEpoch'
   )
   UPDATE v2.scheduler_claims c SET disposition='superseded'

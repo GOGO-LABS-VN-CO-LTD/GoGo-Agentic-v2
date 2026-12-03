@@ -954,12 +954,12 @@ void test('PostgreSQL + pgvector persistence and restore', {
       broker.run(contexts.gogo, control, async sql => (await sql.query(
         `SELECT body FROM v2.${table} WHERE scope_id=$1 AND goal_id=$2`, [scopeKey(gogo), target.goalId])).rows);
     const successor = async (approvalId: string | null, expectedRevision: number, parent = candidate,
-      update: (draft: PlanVersion) => PlanVersion = draft => draft, finish = true, seed = true) => {
+      update: (draft: PlanVersion) => PlanVersion | Promise<PlanVersion> = draft => draft, finish = true, seed = true) => {
       predecessor = (await readRows('approvals')).map(row => ApprovalSchema.parse(row.body)).find(row => row.approvalId === approvalId) ?? null;
       const status = await reviews.status(cli, target);
       const triggers = status.replan?.triggers ?? [];
       const path = { ...target, planId: label + '-successor-' + expectedRevision };
-      const replacement: PlanVersion = update({ ...parent, path, revision: expectedRevision + 1, scopeEpoch: parent.scopeEpoch + 1,
+      const replacement = await update({ ...parent, path, revision: expectedRevision + 1, scopeEpoch: parent.scopeEpoch + 1,
         planning: { ...parent.planning, ownerQuestions: [], parent: {
           planId: parent.path.planId, digest: planDigest(parent), revision: parent.revision,
         } }, tasks: parent.tasks.map(task => ({ ...task, path: { ...path, taskId: task.path.taskId } })) });
@@ -4748,7 +4748,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       kind: 'record_replan_evidence', source: trigger.source });
   }
 
-  async function supersessionCase(intermediate: 'task_approval' | 'rejected' | null) {
+  async function supersessionCase(intermediate: 'task_approval' | 'rejected' | 'critique_revision' | null) {
     const f = await reviewFixture('claim-' + (intermediate ?? 'supersession'));
     const scheduler = new Scheduler(broker);
     const queueFor = (plan: PlanVersion) => ({ path: plan.path, planDigest: planDigest(plan), scopeEpoch: plan.scopeEpoch });
@@ -4811,7 +4811,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
       assert.deepEqual(await readClaim(), [original]);
     }
     await recordReplan(f, trigger(f.candidate), revision++);
-    let { prepared } = await f.successor(parent.callback.callbackId, revision++);
+    let { prepared } = await f.successor(parent.callback.callbackId, revision++, f.candidate, async replacement => {
+      if (intermediate !== 'critique_revision') return replacement;
+      const draft = { ...replacement, revision: replacement.revision - 1 };
+      await seedPlanCritique(admin, contexts.gogo, draft);
+      return { ...replacement, planning: { ...replacement.planning,
+        parent: { planId: draft.path.planId, digest: planDigest(draft), revision: draft.revision } } };
+    });
     assert.deepEqual(await readClaim(), [original]);
     assert.equal(await scheduler.admit(contexts.admission, claim), false);
     if (intermediate === 'task_approval') {
@@ -4884,6 +4890,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   }
 
   await t.test('#308 successor approval supersedes the parent pre-lease claim', () => supersessionCase(null));
+  await t.test('#308 approval of a critique-revised successor supersedes the live parent claim', () => supersessionCase('critique_revision'));
   await t.test('#308 supersession crosses an unapproved intermediate plan', () => supersessionCase('task_approval'));
   await t.test('#308 rejection leaves the ancestor claim active until a successor is approved', () => supersessionCase('rejected'));
 

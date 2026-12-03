@@ -16,6 +16,7 @@ import type { PolicyAuthority } from '../../src/contracts/policy.ts';
 import type { ExecutionIsolation } from '../../src/contracts/scope.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { PolicyGate } from '../../src/persistence/policy.ts';
+import { receipt } from '../../src/persistence/principal-broker.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
@@ -127,6 +128,9 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   let saved: Record<string, unknown> | undefined;
   let workerSession = workerContext;
   let ownerSession = ownerContext;
+  let ownerUnavailable = false;
+  let missingCancelBinding: 'goal' | 'claim' | 'execution' | undefined;
+  const denials: (ReturnType<typeof receipt> & { code: string; operation: string | null })[] = [];
   let responses = 0;
   let cancellation: Record<string, unknown> | undefined;
   let lease: Record<string, unknown> | undefined;
@@ -195,7 +199,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         }
         if (statement.includes('v2.owner_reviews')) return parameters?.[2] === reviewId
           ? [{ body: ticket, consumed: responses > 0 ? reviewId : null }] : [];
-        if (statement.includes('v2.goal_heads')) return setup === 'empty' ? [] : [{ revision: 3, sequence: 3,
+        if (statement.includes('v2.goal_heads')) return setup === 'empty'
+          || (missingCancelBinding === 'goal' && statement.includes('FOR UPDATE')) ? [] : [{ revision: 3, sequence: 3,
           scope_epoch: epoch, plan_id: path.planId, admission_open: setup === 'ordered', workflow_sequence: 3,
           workflow_phase: setup === 'ordered' ? 'executing' : 'awaiting_approval' }];
         if (statement.includes('v2.plan_versions')) return [{ plan, goal, digest: planDigest(plan), canonical_bytes: planBytes(plan) }];
@@ -209,10 +214,12 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           if (saved && statement.includes('approval_id,request_id)')) {
             assert.deepEqual(parameters?.slice(1), Object.values(saved));
           }
-          return saved ? [saved] : [];
+          return saved && missingCancelBinding !== 'claim' ? [saved] : [];
         }
         if (statement.includes('FROM v2.task_fences')) return [];
-        if (statement.includes('FROM v2.execution_bindings')) return isolation?.leaseId === parameters?.[2] ? [{ body: isolation }] : [];
+        if (statement.includes('FROM v2.execution_bindings')) {
+          return missingCancelBinding !== 'execution' && isolation?.leaseId === parameters?.[2] ? [{ body: isolation }] : [];
+        }
         if (statement.includes('SELECT last_goal_id')) return [{ last_goal_id: null }];
         if (statement.includes('v2.scheduler_turns') || statement.includes('FROM v2.executions')) return [];
         return assert.fail('Unexpected SQL: ' + statement);
@@ -250,10 +257,19 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   const host: Parameters<typeof runPilotDispatch>[1] = {
     recovery: () => Promise.resolve(pool), journal, observer: pool, control: () => Promise.resolve(pool),
     resolve(role) {
+      if (role === 'owner' && ownerUnavailable) return Promise.reject(new Error('credential unavailable'));
       const context = role === 'owner' ? ownerSession : workerSession;
       return Promise.resolve({ context, broker: { transactions, environmentId: config.environmentId, policyDigest: deployment.policyDigest,
         head: () => Promise.resolve(head), join: () => assert.fail('unexpected policy transaction'),
-        bind: () => assert.fail('unexpected settings bind'), recordDenial: () => assert.fail('unexpected policy receipt'),
+        bind: () => assert.fail('unexpected settings bind'),
+        recordDenial(caller, journalHead, decision, correlationId) {
+          assert.equal(caller, context);
+          assert.deepEqual(journalHead, head);
+          assert.equal(decision.outcome, 'deny');
+          assert.equal(decision.operation, 'goal.control.owner', 'unexpected policy receipt');
+          denials.push({ ...receipt(decision, correlationId), code: decision.code, operation: decision.operation });
+          return Promise.resolve();
+        },
         authority(_sql, _context, _head, registryRow): Promise<PolicyAuthority> {
           return Promise.resolve({ version: 1, now, channel: context.channel, environmentId: config.environmentId,
             epoch: { version: 1, scopeEpoch: epoch, denyWatermark: 0, denyHead: head.hash,
@@ -280,6 +296,9 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       lease.expired = true;
     },
     useWorkerProof: () => { ownerSession = workerContext; },
+    loseOwnerProof: () => { ownerUnavailable = true; },
+    setMissingCancelBinding: (binding?: typeof missingCancelBinding) => { missingCancelBinding = binding; },
+    denials,
     sql, pool, journal, leaseState: () => lease?.state,
     cancel: (command: string[]) => runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host, command),
     changeSession: () => { workerSession = { ...workerContext, sessionId: 'different-worker-session' }; },

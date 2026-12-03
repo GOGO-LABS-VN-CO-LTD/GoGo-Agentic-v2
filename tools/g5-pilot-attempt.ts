@@ -10,12 +10,14 @@ import { ExecutionRequestSchema, StopResultSchema } from '../src/contracts/execu
 import { digest, id, ExecutionIsolationSchema, sameRun, sameSubject } from '../src/contracts/scope.ts';
 import type { PlanPath, TaskPath } from '../src/contracts/scope.ts';
 import type { TenantContext } from '../src/contracts/identity.ts';
+import type { PolicyDecision } from '../src/contracts/policy.ts';
 import { G5ManifestSchema, G5WorkerProofSchema } from '../src/entry/g5-attempt-contracts.ts';
 import type { G5Manifest, G5WorkerClaims } from '../src/entry/g5-attempt-contracts.ts';
 import { attemptCancellation } from '../src/execution/internal/attempt-cancellation.ts';
 import { readGoalOwner } from '../src/persistence/commands.ts';
 import { goalResource, ingressRequest } from '../src/persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../src/persistence/ingress-policy.ts';
+import type { FileDenialJournal } from '../src/persistence/journal.ts';
 import { PolicyDenied, PolicyGate } from '../src/persistence/policy.ts';
 import { InventoryRecordSchema } from '../src/execution/internal/inventory.ts';
 import type { PublishTarget, Pull } from '../src/execution/internal/publisher.ts';
@@ -159,16 +161,41 @@ export async function readAttempt(settings: Settings, goalId: string) {
 
 export async function cancelAttempt(config: PilotConfig, settings: Settings, path: PlanPath,
   resolve: (role: 'owner') => Promise<PilotIdentity>, lookupGrant: IngressPolicy['grant'] | undefined,
+  journal: Pick<FileDenialJournal, 'recordCancelDenial'>,
   input: { goalId: string | undefined; attemptId: string | undefined; requestDigest: string | undefined;
     correlationId: string | undefined }) {
-  const correlationId = id.safeParse(input.correlationId).data ?? randomUUID();
-  const denied = (reason: string, decisionId = canonicalDigest({ goalId: input.goalId ?? null, attemptId: input.attemptId ?? null,
-    requestDigest: input.requestDigest ?? null, correlationId, reason })) =>
+  const correlation = id.safeParse(input.correlationId);
+  const correlationId = correlation.data ?? randomUUID();
+  const denied = (reason: string, decisionId: string) =>
     ({ status: 'denied' as const, reason, decisionId, correlationId });
-  if (!id.safeParse(input.correlationId).success || input.goalId !== path.goalId) return denied('cancel_scope_binding');
-  const { context, broker } = await resolve('owner').catch(() => ({ context: undefined, broker: undefined }));
-  if (!context || !broker || context.channel !== 'cli' || context.principal.role !== 'owner'
-      || scopeKey(context.principal.scope) !== scopeKey(path.scope)) return denied('cancel_owner_required');
+  const identity = await resolve('owner').catch(() => undefined);
+  const scoped = identity && scopeKey(identity.context.principal.scope) === scopeKey(path.scope) ? identity : undefined;
+  const receiptUnavailable = () => { throw new PilotBlocked('policy_receipt_unavailable'); };
+  const recordDenial = async (code: string) => {
+    const operation = 'goal.control.owner';
+    const requestDigest = canonicalDigest({ operation, goalId: input.goalId ?? null, attemptId: input.attemptId ?? null,
+      requestDigest: input.requestDigest ?? null, correlationId });
+    const targetDigest = canonicalDigest(goalResource(path));
+    const subject = scoped?.context.principal.subject ?? null;
+    const decisionId = canonicalDigest({ environmentId: config.environmentId, requestDigest, targetDigest,
+      subject, sessionId: scoped?.context.sessionId ?? null, code });
+    if (scoped) {
+      const { broker, context } = scoped;
+      const decision: PolicyDecision = { version: 1, outcome: 'deny', decisionId, operation, code, subject,
+        scope: path.scope, role: context.principal.role, channel: context.channel, environmentId: broker.environmentId,
+        policyDigest: broker.policyDigest, requestDigest, targetDigest, grant: null, epoch: null, decidedAt: null, binding: null };
+      await permitted('policy_receipt_unavailable', async () =>
+        broker.recordDenial(context, await broker.head(), decision, correlationId, receiptUnavailable));
+    } else {
+      await permitted('policy_receipt_unavailable', () => journal.recordCancelDenial({ decisionId, requestDigest, targetDigest, code }));
+    }
+    return denied(code, decisionId);
+  };
+  if (!correlation.success || input.goalId !== path.goalId) return recordDenial('cancel_scope_binding');
+  if (!scoped || scoped.context.channel !== 'cli' || scoped.context.principal.role !== 'owner') {
+    return recordDenial('cancel_owner_required');
+  }
+  const { context, broker } = scoped;
   const attempt = settings.attempt;
   requirePilot(attempt && lookupGrant, 'attempt_config');
   const taskPath = { ...path, taskId: 'g5-proof' };
@@ -191,7 +218,7 @@ export async function cancelAttempt(config: PilotConfig, settings: Settings, pat
     const claimRequestId = canonicalDigest({ queue, taskPath });
     const policy = await ingressRequest({ grant: lookupGrant }, context, 'goal.control.owner', goalResource(path),
       'execution', { correlationId });
-    const gate = new PolicyGate(broker);
+    const gate = new PolicyGate(broker, receiptUnavailable);
     return await broker.transactions.run(context, { purpose: 'execution', action: 'read' }, async sql => {
       await gate.checkIn(sql, context, policy, { kind: 'explain' }, {
         load: async () => ({ goalOwner: (await readGoalOwner(sql, path)).owner }),
@@ -208,7 +235,7 @@ export async function cancelAttempt(config: PilotConfig, settings: Settings, pat
     });
   } catch (error) {
     if (error instanceof PolicyDenied) return denied(error.code ?? 'cancel_denied', error.decisionId);
-    if (error instanceof PilotBlocked) return denied(error.message);
+    if (error instanceof PilotBlocked && error.message !== 'policy_receipt_unavailable') return recordDenial(error.message);
     throw error;
   }
 }

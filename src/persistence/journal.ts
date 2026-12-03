@@ -1,4 +1,5 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { constants } from 'node:fs';
 import { open, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
@@ -138,7 +139,7 @@ export class FileDenialJournal implements DenialJournal {
     this.#witness = witnessPath;
   }
 
-  #sign(label: 'entry' | 'head', value: unknown): string {
+  #sign(label: 'entry' | 'head' | 'cancel-denial', value: unknown): string {
     return createHmac('sha256', this.#key).update(label).update('\0').update(canonicalize(1, value)).digest('hex');
   }
 
@@ -201,6 +202,22 @@ export class FileDenialJournal implements DenialJournal {
   }
 
   async head(): Promise<JournalHead> { return (await this.read()).head; }
+
+  async recordCancelDenial(receipt: { decisionId: string; requestDigest: string; targetDigest: string; code: string }) {
+    // An unresolved caller has no membership for a SQL receipt. Keep this audit in
+    // denial custody without advancing the authorization or recovery watermark.
+    const body = { version: 1, decisionId: digest.parse(receipt.decisionId), requestDigest: digest.parse(receipt.requestDigest),
+      targetDigest: digest.parse(receipt.targetDigest), code: id.parse(receipt.code), recordedAt: new Date().toISOString() };
+    const line = Buffer.from(JSON.stringify({ ...body, signature: this.#sign('cancel-denial', body) }) + '\n');
+    const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+    const handle = await open(join(this.directory, 'cancel-denials.jsonl'), flags, 0o600);
+    try {
+      const { bytesWritten } = await handle.write(line);
+      if (bytesWritten !== line.length) return deny('policy_receipt_unavailable');
+      await handle.sync();
+    } finally { await handle.close(); }
+    await this.#flushDirectory(this.directory);
+  }
 
   async append(input: Denial, expected?: JournalHead, mode?: 'restore'): Promise<Entry> {
     const denial = DenialSchema.parse(input);

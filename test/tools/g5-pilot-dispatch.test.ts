@@ -46,18 +46,37 @@ void test('G5 Owner cancels the exported scheduler attempt and replays the decis
   const request: unknown = JSON.parse(readFileSync(requestFile, 'utf8'));
   const manifestRequest = G5ManifestSchema.shape.request.parse(request);
   const command = ['cancel-attempt', path.goalId, manifestRequest.attemptId, canonicalDigest(request), 'owner-cancel'];
-  for (const invalid of [
-    ['cancel-attempt', 'foreign-goal', ...command.slice(2)],
-    ['cancel-attempt', path.goalId, 'foreign-attempt', ...command.slice(3)],
-  ]) {
-    assert.partialDeepStrictEqual(await pilot.cancel(invalid), { status: 'denied', correlationId: 'owner-cancel' });
+  const assertDenial = async (args: string[], reason: string) => {
+    const prior = pilot.denials.length;
+    const result = await pilot.cancel(args);
+    assert.ok('decisionId' in result);
+    assert.deepEqual(result, { status: 'denied', reason, decisionId: result.decisionId, correlationId: 'owner-cancel' });
+    assert.match(result.decisionId, /^[0-9a-f]{64}$/u);
+    assert.equal(pilot.denials.length, prior + 1);
+    assert.partialDeepStrictEqual(pilot.denials[prior], { decisionId: result.decisionId, code: reason,
+      operation: 'goal.control.owner', correlationId: 'owner-cancel' });
+  };
+  await assertDenial(['cancel-attempt', 'foreign-goal', ...command.slice(2)], 'cancel_scope_binding');
+  await assertDenial(['cancel-attempt', path.goalId, 'foreign-attempt', ...command.slice(3)], 'cancel_attempt_binding');
+  await assertDenial([...command.slice(0, 3), 'f'.repeat(64), command[4]!], 'cancel_attempt_binding');
+  for (const binding of ['goal', 'claim', 'execution'] as const) {
+    pilot.setMissingCancelBinding(binding);
+    await assertDenial(command, binding === 'goal' ? 'cancel_goal_binding' : 'cancel_claim_binding');
   }
+  pilot.setMissingCancelBinding();
   pilot.refreshOwner();
   const result = await pilot.cancel(command);
   assert.partialDeepStrictEqual(result, { status: 'cancelled', attemptId: manifestRequest.attemptId, correlationId: 'owner-cancel' });
   assert.deepEqual(await pilot.cancel(command), result);
   pilot.useWorkerProof();
-  assert.partialDeepStrictEqual(await pilot.cancel(command), { status: 'denied', correlationId: 'owner-cancel' });
+  await assertDenial(command, 'cancel_owner_required');
+  pilot.loseOwnerProof();
+  const unresolved = await pilot.cancel(command);
+  assert.ok('decisionId' in unresolved);
+  assert.partialDeepStrictEqual(unresolved, { status: 'denied', reason: 'cancel_owner_required', correlationId: 'owner-cancel' });
+  const audit = readFileSync(join(root, 'cancel-denials.jsonl'), 'utf8');
+  assert.partialDeepStrictEqual(JSON.parse(audit), { decisionId: unresolved.decisionId, code: 'cancel_owner_required' });
+  assert.ok(!audit.includes(manifestRequest.attemptId) && !audit.includes('owner-cancel'));
 });
 
 void test('G5 cancellation after a negative poll prevents publish-ready inventory', async t => {

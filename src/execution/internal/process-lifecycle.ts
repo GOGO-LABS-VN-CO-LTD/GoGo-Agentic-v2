@@ -572,12 +572,23 @@ export class ProcessLifecycle {
     void running.exited.then(result => { settled = !result.interrupted; }, () => {});
     const deadline = Date.parse(running.identity.startedAt) + this.#limits.runMs;
     let stale = 0;
+    let cancellationReadFailures = 0;
     let lastBeat = 0;
     for (;;) {
-      const cancelled = await readCancellation?.().catch(() => 'unavailable' as const);
+      let cancelled: boolean | undefined;
+      try {
+        cancelled = await readCancellation?.();
+        cancellationReadFailures = 0;
+      } catch {
+        cancellationReadFailures++;
+      }
       if (cancel?.aborted || cancelled === true) return { result: await this.stop(running), trigger: 'cancel' };
-      if (cancelled === 'unavailable') return { result: await this.stop(running), trigger: 'heartbeat' };
+      if (cancellationReadFailures >= STALE_POLLS) return { result: await this.stop(running), trigger: 'heartbeat' };
       if (settled) {
+        if (cancellationReadFailures > 0) {
+          await delay(this.#limits.heartbeatMs);
+          continue;
+        }
         try { return await this.finish(running, withCompletion); } catch (error) {
           if (!(error instanceof AttemptCancelled)) throw error;
           return { result: await this.stop(running), trigger: 'cancel' };

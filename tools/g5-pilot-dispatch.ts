@@ -122,7 +122,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host,
   const goalPath = { scope: path.scope, goalId: path.goalId };
   if (verb === 'cancel-attempt') {
     const { cancelAttempt } = await import('./g5-pilot-attempt.ts');
-    return cancelAttempt(config, settings, path, role => host.resolve(role), deployment?.grant,
+    return cancelAttempt(config, settings, path, role => host.resolve(role), deployment?.grant, host.journal,
       { goalId, attemptId: reviewId, requestDigest: confirmation, correlationId: expiresAt });
   }
   requirePilot(verb === 'prepare' || goalId === path.goalId, 'pilot_goal');

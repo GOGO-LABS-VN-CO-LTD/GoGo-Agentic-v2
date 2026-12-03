@@ -542,16 +542,31 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
         assert.partialDeepStrictEqual(await readJson(effects), { launches: 0, pushes: 0, pulls: 0 });
         if (cancellation) {
           const command = [path.goalId, exported.attemptId, canonicalDigest(exported), 'fixture-cancel'];
-          const refuse = async (command: string[], extraEnv: NodeJS.ProcessEnv = {}) => {
+          const refuse = async (command: string[], reason: string, extraEnv: NodeJS.ProcessEnv = {}) => {
+            let decisionId: string | undefined;
             await assert.rejects(invoke([], extraEnv, 'cancel-attempt', ...command), (error: Error & { stdout?: string; code?: number }) => {
               assert.equal(error.code, 1);
-              assert.partialDeepStrictEqual(JSON.parse(error.stdout ?? ''), { status: 'denied', correlationId: command[3] });
+              const result = z.object({ decisionId: digest }).parse(JSON.parse(error.stdout ?? ''));
+              assert.deepEqual(JSON.parse(error.stdout ?? ''), { status: 'denied', reason, decisionId: result.decisionId,
+                correlationId: command[3] });
+              decisionId = result.decisionId;
               return true;
             });
+            assert.ok(decisionId);
+            return decisionId;
           };
-          await refuse(['other-goal', ...command.slice(1)]);
-          await refuse([path.goalId, 'other-attempt', ...command.slice(2)]);
-          await refuse(command, { G5_TEST_CANCEL_WORKER_PROOF: proofFile });
+          for (const [args, reason] of [
+            [['other-goal', ...command.slice(1)], 'cancel_scope_binding'],
+            [[path.goalId, 'other-attempt', ...command.slice(2)], 'cancel_attempt_binding'],
+          ] as const) {
+            const decisionId = await refuse([...args], reason);
+            const { rows } = await query(`SELECT outcome, code, operation, correlation_id FROM v2.policy_decisions
+              WHERE scope_id=$1 AND decision_id=$2`, [key, decisionId]);
+            assert.deepEqual(rows, [{ outcome: 'deny', code: reason, operation: 'goal.control.owner', correlation_id: command[3] }]);
+          }
+          const unresolved = await refuse(command, 'cancel_owner_required', { G5_TEST_CANCEL_WORKER_PROOF: proofFile });
+          const audit = (await readFile(join(config.custody.directory, 'cancel-denials.jsonl'), 'utf8')).trim().split('\n');
+          assert.partialDeepStrictEqual(JSON.parse(audit.at(-1)!), { decisionId: unresolved, code: 'cancel_owner_required' });
           const cancelRows = () => query('SELECT 1 FROM v2.g5_attempt_cancellations WHERE scope_id=$1 AND goal_id=$2', keys.slice(0, 2));
           assert.equal((await cancelRows()).rowCount, 0);
           const blocked = (reason: string) => (error: Error & { stdout?: string; code?: number }) => {

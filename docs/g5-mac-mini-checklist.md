@@ -1,7 +1,8 @@
 # Checklist commission G5 trên Mac mini
 
-Dùng cho lần commission đầu của #287(a)/(b). Chạy từng khối theo thứ tự. Mọi
-biến viết hoa nhận giá trị từ hồ sơ release hoặc output của bước trước.
+Dùng cho lần commission đầu của #287(a)/(b). Chạy các khối theo thứ tự của
+luồng đã chọn. Mọi biến viết hoa nhận giá trị từ hồ sơ release hoặc output
+của bước trước.
 Giữ evidence theo cùng host, release SHA và run ID. Runbook chi tiết ở
 [§1–§7](g5-host-runbook.md).
 
@@ -11,12 +12,16 @@ Giữ evidence theo cùng host, release SHA và run ID. Runbook chi tiết ở
 `package.json`, người giữ custody và đường dẫn tuyệt đối trên Mac tới thư mục đĩa VM chứa
 volume của PostgreSQL. Nhận ba public key Ed25519 SPKI qua
 kênh đã xác minh. Dùng key riêng cho Owner environment, worker identity
-proof và attempt issuer. Nhận hai identity proof còn hạn, inventory canonical
-và detached signature nhị phân đã ký. Xác minh thêm pin và key ký inventory
+proof và attempt issuer. Custodian ký hai identity proof và detached signature nhị phân
+cho inventory sau khi sinh artifact. Xác minh pin và key ký inventory
 theo [runbook §7](g5-host-runbook.md#7-commission-g5-runtime-trên-mac-mini).
 
-Từ checkout release đã duyệt, shell `gogo-runtime` tạo thư mục riêng và sao
-chép template cho lần đầu. Nếu dùng đường dẫn khác, sửa cả hai config.
+Chọn một cách chuẩn bị config ở §1 và dùng khối shell tương ứng ở §4.
+
+### Chuẩn bị thủ công từ template
+
+**`gogo-runtime`.** Từ checkout release đã duyệt, sao chép template cho lần
+đầu. Khối này kiểm tra cả hai đường dẫn trước khi ghi config.
 
 ```sh
 set -eu
@@ -40,39 +45,107 @@ test -z "$(ls -A "$G5_ROOT/journal")"
 test ! -e "$G5_ROOT/witness/head.json" && test ! -L "$G5_ROOT/witness/head.json"
 ```
 
-**Owner trên máy riêng.** Dùng checkout release đã duyệt và các key
-riêng tương ứng. Giữ private PEM Ed25519 mode `0600` trên máy ký.
-`owner-claims.json` và `worker-claims.json` chứa `channel` (lần lượt
-`cli` và `worker`), `externalId`, `sessionId`, `subject`, `scope`,
-`environmentId`, `policyDigest` và `expiresAt` (ISO UTC, tối đa 30 phút
-kể từ lúc ký). Điền theo binding của deployment đã xác minh.
-`inventory.bin` là canonical bytes, gồm cả trường hợp inventory 0 row.
-Xác minh nguồn của `inventory-pin.json` trước khi ký.
+Điền cả hai config theo [runbook §7](g5-host-runbook.md#7-commission-g5-runtime-trên-mac-mini),
+dùng cùng deployment, scope, RolePolicy đã duyệt và digest từ `rolePolicyDigest(rolePolicy)`.
+Đồng bộ binding, public key, custody, DB target, Temporal target và thông tin
+dispatch giữa hai file. Chuẩn bị `inventory.bin` dạng canonical, đặt
+`inventory.artifact` trong cả hai config theo đường dẫn thực tế. Chuẩn bị
+`owner-claims.json` và `worker-claims.json` với `channel` lần lượt là `cli`
+và `worker`, cùng `externalId`, `sessionId`, `subject`, `scope`,
+`environmentId` và `policyDigest` của lượt đã duyệt. Chuyển đến bước ký
+chung bên dưới.
+
+### Chuẩn bị bằng `g5-config-gen`
+
+**Operator.** Chuẩn bị `G5_DECISIONS` là đường dẫn tới JSON dưới đây. Thay
+toàn bộ giá trị trong dấu `<...>` bằng quyết định đã xác minh, rồi bỏ dấu
+`<>`. Giữ `epoch` và `leaseEpoch` dưới dạng số JSON. Chọn hai session ID và
+`runId` cho lượt đã duyệt. `createdAt`, `grantExpiresAt` là ISO UTC với
+`0 < grantExpiresAt - createdAt ≤ 24 giờ`. Mọi đường dẫn là đường dẫn tuyệt
+đối trên Mac mini. `dispatch.baseSha` là SHA của sandbox `refs/heads/main`.
+Đặt `dispatch.tenantRoot` là home của `gogo-exec` và `worktreeRoot` dưới
+`~/work` của tài khoản đó. JSON chỉ chứa quyết định và đường dẫn.
+
+```json
+{
+  "identities": {
+    "owner": { "epoch": "<owner-epoch>", "sessionId": "<owner-session-id>", "proofFile": "<owner-proof-path>", "publicKeyFile": "<owner-public-key-path>" },
+    "worker": { "epoch": "<worker-epoch>", "sessionId": "<worker-session-id>", "proofFile": "<worker-proof-path>", "publicKeyFile": "<worker-public-key-path>" }
+  },
+  "database": {
+    "bootstrap": "<bootstrap-dsn-path>", "migrator": "<migrator-dsn-path>", "provision": "<provision-dsn-path>",
+    "control": "<control-dsn-path>", "app": "<app-dsn-path>", "recovery": "<recovery-dsn-path>",
+    "verifier": "<verifier-dsn-path>", "doctor": "<doctor-dsn-path>"
+  },
+  "custody": { "directory": "<journal-dir>", "witness": "<witness-path>", "keyFile": "<hmac-key-path>" },
+  "inventory": { "signature": "<inventory-signature-path>" },
+  "temporal": {
+    "configFile": "<production.yaml-path>",
+    "persistence": { "passwordFile": "<persistence-password-path>", "probePasswordFile": "<persistence-probe-password-path>" },
+    "visibility": { "passwordFile": "<visibility-password-path>", "probePasswordFile": "<visibility-probe-password-path>" }
+  },
+  "dispatch": {
+    "runId": "<run-id>", "createdAt": "<created-at>", "grantExpiresAt": "<grant-expires-at>",
+    "namespace": "<temporal-namespace>", "agentId": "<builder-agent-id>", "approvalCapabilityId": "<approval-capability-id>",
+    "repository": "<sandbox-checkout>", "tenantRoot": "<gogo-exec-home>", "worktreeRoot": "<worktree-root>",
+    "credentialRef": "<credential-ref>", "baseSha": "<sandbox-sha>",
+    "attempt": {
+      "queueId": "<queue-id>", "leaseEpoch": "<lease-epoch>", "workerProofPublicKey": "<attempt-issuer-public-key-path>",
+      "inventoryRoot": "<attempt-inventory-root>", "ledgerPath": "<publish-ledger-path>",
+      "hostId": "<host-id>", "bootId": "<boot-id>", "daemonId": "<daemon-id>"
+    }
+  }
+}
+```
+
+**`gogo-runtime`.** Từ checkout release đã duyệt, tạo thư mục cha riêng rồi
+chạy generator. `G5_CONFIG_DIR` phải là thư mục mới, riêng cho lượt này.
+
+```sh
+set -eu
+umask 077
+: "${RELEASE_SHA:?SHA Owner đã duyệt}"
+: "${G5_DECISIONS:?đường dẫn tuyệt đối tới decisions JSON}"
+: "${G5_CONFIG_DIR:?đường dẫn tuyệt đối tới thư mục mới}"
+test "$(id -un)" = gogo-runtime
+test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+test "$(node -p 'process.versions.node')" = "$(node -p "require('./package.json').engines.node")"
+node --import tsx tools/g5-config-gen.ts "$G5_DECISIONS" "$G5_CONFIG_DIR"
+export COMMISSION_CONFIG="$G5_CONFIG_DIR/commission.json"
+export DOCTOR_CONFIG="$G5_CONFIG_DIR/doctor.json"
+export G5_PILOT_CONFIG="$G5_CONFIG_DIR/pilot.json"
+```
+
+### Ký và bàn giao artifact
+
+Đối chiếu policy trong config với từng quyền ở [runbook §7](g5-host-runbook.md#7-commission-g5-runtime-trên-mac-mini)
+và lấy Owner approval trước commission. Custodian chuẩn bị file và thư mục
+đúng theo các đường dẫn đã khai. Giữ journal trống mode `0700`, witness chưa
+tồn tại trong thư mục riêng, HMAC nhị phân ≥32 byte. Tách cả ba khỏi work
+root, PGDATA, Temporal data và backup set, kể cả qua symlink.
+
+**Custodian trên máy ký.** Dùng checkout release đã duyệt và private PEM
+Ed25519 mode `0600`. Đối chiếu từng bộ claims với binding đã duyệt, điền
+`expiresAt` dạng ISO UTC vào cả hai file claims ngay trước khi ký.
+Tại lúc ký, `0 < TTL ≤ 30 phút`. Dùng đúng `inventory.bin` đã chuẩn bị cho
+lượt này và xác minh nguồn của `inventory-pin.json` trước khi ký. Chạy từ
+thư mục checkout, với `G5_CONFIG_DIR` trên máy ký trỏ đến thư mục chứa hai
+file claims và `inventory.bin`.
 
 ```sh
 sign_g5() { node --import tsx tools/g5-owner-sign.ts "$@"; }
-sign_g5 proof "$OWNER_KEY_FILE" owner.pub owner-claims.json owner-proof.json
-sign_g5 proof "$WORKER_KEY_FILE" worker.pub worker-claims.json worker-proof.json
-sign_g5 inventory "$INVENTORY_KEY_FILE" inventory-pin.json inventory.bin inventory.sig
+sign_g5 proof "$OWNER_KEY_FILE" owner.pub "$G5_CONFIG_DIR/owner-claims.json" owner-proof.json
+sign_g5 proof "$WORKER_KEY_FILE" worker.pub "$G5_CONFIG_DIR/worker-claims.json" worker-proof.json
+sign_g5 inventory "$INVENTORY_KEY_FILE" inventory-pin.json "$G5_CONFIG_DIR/inventory.bin" inventory.sig
 ```
 
-Bàn giao `owner-proof.json`, `worker-proof.json`, hai public key SPKI
-tương ứng, public key riêng của attempt issuer, `inventory.bin` và
-`inventory.sig`. Điền `inventory.artifact` bằng đường dẫn tới
-`inventory.bin`. Host administrator nhận pin qua kênh đã xác minh.
+Bàn giao hai proof, hai public key SPKI tương ứng, public key riêng của
+attempt issuer và `inventory.sig`. Đặt chúng tại đường dẫn có trong config.
+Config, secret và public-key file phải là regular file thuộc `gogo-runtime`,
+mode `0600` hoặc `0400`. Host administrator nhận pin qua kênh đã xác minh.
 Lệnh ký approval chạy ở §4 sau khi Owner đọc review card.
 
-Điền hai JSON cùng deployment, scope, policy và `policyDigest` của release,
-cùng custody, DB target và public key. Thay ID, SHA, boot/daemon và thời gian
-grant mẫu. Dùng host ID do Owner giao. Chuẩn bị HMAC nhị phân ≥32 byte từ
-custodian. Config, secret và public-key file là regular file thuộc
-`gogo-runtime`, mode `0600` hoặc `0400`. Tách journal, witness và HMAC khỏi cả
-hai work root, PGDATA, Temporal data và backup set, kể cả khi resolve symlink.
-
-Điền `dispatch.repository` bằng đường dẫn tuyệt đối tới checkout sandbox có
-`refs/heads/main`, mặc định `/Users/gogo-exec/GoGo-Agentic-v2-sandbox`.
-Giữ `dispatch.tenantRoot` là home của `gogo-exec` và tạo
-`dispatch.worktreeRoot` dưới `~/work` của tài khoản đó. Cấp quyền cho
+Cấp quyền cho
 `gogo-runtime` chạy Git trên checkout, tạo linked worktree và sở hữu
 `g5-attempts` mode `0700` ngay dưới `tenantRoot` theo §3 runbook. Cấp quyền
 cho `gogo-exec` dùng linked worktree và Git metadata của nó. Nếu Git cần
@@ -138,12 +211,11 @@ deploy/g5/host/g5-host.sh prepare
 ```
 
 Nhập mật khẩu qua prompt. Ghi lại hai dòng `temporal_persistence=…`,
-`temporal_visibility=…` và dòng `HOST_PGDATA=…`. Điền version từng
-datastore trong cả hai config. Đặt `serverDbHost=pg`, `serverDbPort=5432`,
-`probeDbHost=127.0.0.1`, `probeDbPort` bằng `G5_PG_PORT` và
-`frontendAddress=127.0.0.1:7233`. Đặt tám file DSN trên cùng loopback,
-port và runtime DB. Mỗi DSN một dòng, password percent-encoded khi cần,
-bỏ query và fragment.
+`temporal_visibility=…` và dòng `HOST_PGDATA=…`. Đối chiếu persistence `1.19`,
+visibility `1.14`, server `pg:5432`, probe `127.0.0.1:55432` và frontend
+`127.0.0.1:7233` với bộ config từ §1. Tám file DSN cùng trỏ vào
+`127.0.0.1:55432/g5_runtime`. Mỗi DSN một dòng, password percent-encoded
+khi cần, bỏ query và fragment.
 
 Nếu `prepare` dừng giữa lúc tạo datastore và thu hồi quyền `PUBLIC`, chạy
 lại với cùng biến và secret. Host kit chỉ mở lại datastore đang đóng khi
@@ -178,7 +250,7 @@ Nếu dùng checklist khi nâng từ 0056, phải qua
 [gate 0056 → 0057](g5-host-runbook.md#nâng-cấp-0056--0057) trước `commission`.
 **BLOCKED** nếu còn lease `held` từ 0056 hoặc attempt đã launch chưa reconcile.
 
-**`gogo-runtime`.** Cần hai config đã điền, pin đã cài và biến
+**`gogo-runtime`.** Cần `COMMISSION_CONFIG` và `DOCTOR_CONFIG` từ §1, pin đã cài và biến
 `HOST_PGDATA` là thư mục chứa file `datadisk` do `prepare` in ra và Owner
 xác minh. Trên Colima 0.10.3, profile `g5rt` lưu `/var/lib/docker` (gồm các
 volume PGDATA, PG secret và Temporal config) trên đĩa tại
@@ -198,7 +270,7 @@ output chứa secret do commission render, tách khỏi JSON và các file passw
 đầu vào.
 
 ```sh
-: "${HOST_PGDATA:?đường dẫn tuyệt đối tới thư mục chứa datadisk của g5rt}"
+export HOST_PGDATA=/Users/gogo-runtime/.colima/_lima/_disks/colima-g5rt
 npm run g5:preflight -- "$COMMISSION_CONFIG" "$DOCTOR_CONFIG" "$HOST_PGDATA"
 ```
 
@@ -217,10 +289,10 @@ psql -XAt -W -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$G5_PG_PORT" -U "$G5_BOOTSTRAP_
 
 **PASS** khi commission trả đúng deployment và signed head, witness đã
 tồn tại và SELECT trả `vector`. **BLOCKED** nếu pin, bootstrap, journal hoặc
-extension lỗi. Khi đạt **PASS**, thực hiện khối tạo pilot config và thu hồi
-bootstrap ở §4, rồi quay lại bước khởi động Temporal bên dưới.
+extension lỗi. Khi đạt **PASS**, chuẩn bị pilot config và thu hồi bootstrap
+theo §4, rồi quay lại bước khởi động Temporal bên dưới.
 
-**`gogo-runtime`.** Sau khối tạo pilot config và thu hồi bootstrap ở §4,
+**`gogo-runtime`.** Sau khi thu hồi bootstrap theo §4,
 chạy lệnh sau với cùng `PG_NETWORK`, `G5_PG_PORT`,
 `G5_BOOTSTRAP_LOGIN` và `COMMISSION_CONFIG`. Host kit đối chiếu image pin,
 volume PGDATA và port loopback của PostgreSQL trước khi chuyển Temporal config
@@ -250,14 +322,18 @@ và chạy `doctor`. Tuyệt đối không xóa witness để preflight xanh.
 ## 4. Một lượt pilot dương tính
 
 **`gogo-runtime` và custodian.** Ngay sau khi commission đạt **PASS** ở §3,
-tạo `pilot.json` từ commission config đã điền để giữ đúng binding và DSN
-recovery/control của lượt. Xoá file DSN bootstrap trên host. Custodian thu hồi file
-`pg-superuser.password` trong custody trên Mac và thu hồi hoặc rotate
-credential bootstrap đã cấp cho cửa sổ commission. Entrypoint của container
-`pg` cần bản sao trong volume `g5rt-pgsecret` khi restart. Việc giữ file
-trong volume cần đi cùng bước thu hồi hoặc rotate credential trong PostgreSQL.
-Hoàn tất các
-việc này rồi quay lại §3 để chạy `start-temporal` và `doctor` trước pilot.
+chạy một trong hai khối dưới đây theo cách đã chọn ở §1 để có pilot config
+và xóa file DSN bootstrap trên host.
+Custodian thu hồi file `pg-superuser.password` trong custody trên Mac và
+thu hồi hoặc rotate credential bootstrap đã cấp cho cửa sổ commission.
+Entrypoint của container `pg` cần bản sao trong volume `g5rt-pgsecret` khi
+restart. Việc giữ file trong volume cần đi cùng bước thu hồi hoặc rotate
+credential trong PostgreSQL. Hoàn tất rồi quay lại §3 để chạy `start-temporal`
+và `doctor` trước pilot.
+
+**Luồng thủ công.** Tạo `pilot.json` mode `0600` từ commission config để
+giữ binding và các DSN cần cho lượt pilot. Khối này từ chối ghi đè pilot
+config có sẵn và gỡ file vừa tạo nếu xóa DSN thất bại.
 
 ```sh
 umask 077
@@ -279,6 +355,16 @@ try {
   throw error;
 }
 NODE
+```
+
+**Luồng generator.** Dùng `G5_PILOT_CONFIG` đã sinh ở §1 và xóa file DSN
+bootstrap theo đường dẫn trong commission config.
+
+```sh
+set -eu
+test -f "$G5_PILOT_CONFIG"
+bootstrap_dsn="$(jq -er '.database.bootstrap | select(type == "string" and startswith("/"))' "$COMMISSION_CONFIG")"
+rm -f -- "$bootstrap_dsn"
 ```
 
 **`gogo-runtime`.** Cần config dispatch theo

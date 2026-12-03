@@ -427,6 +427,31 @@ Owner duyệt host, profile, release, identity, quyền custody và cửa sổ t
 
 Chạy `commission` và `doctor` từ checkout đã duyệt bằng tài khoản hệ thống `gogo-runtime`. Tài khoản này sở hữu config, secret và public-key file, mode `0600` hoặc `0400`. Dùng đường dẫn tuyệt đối. Đặt thư mục denial journal, witness và HMAC key ngoài `~/work` của `gogo-runtime` và `/Users/gogo-exec/work` chia sẻ vào VM G5, bao gồm cả đích khi phân giải symlink. Giữ custody ngoài PGDATA, Temporal data và backup set dùng để restore database. Chuẩn bị thư mục custody trống mode `0700`, file key nhị phân ít nhất 32 byte và một đường dẫn witness chưa tồn tại trong thư mục riêng được bảo vệ. Giữ bản sao custody độc lập. Journal và witness do `commission` tạo.
 
+Sinh sáu artifact offline theo [checklist §1](g5-mac-mini-checklist.md#1-owner-bàn-giao-cho-gogo-runtime).
+Dùng cùng một bộ cho commission, doctor và pilot.
+
+**RolePolicy — ĐỀ XUẤT — chờ Owner duyệt**
+
+Principal `g5-owner` dùng `cli` với role `owner`. Principal `g5-worker`
+dùng `worker` với role `service`.
+
+| Operation | Channel / role | Resource kind | Purpose | Callsite |
+| --- | --- | --- | --- | --- |
+| `goal.create` | `cli` / `owner` | `goal` | `planning` | [prepare tạo Goal](../tools/g5-pilot-dispatch.ts#L422) |
+| `goal.read` | `cli` / `owner` | `goal` | `owner-review` | [OwnerReview đọc card](../src/planning/review-ingress.ts#L90) |
+| `goal.control.owner` | `cli` / `owner` | `goal` | `execution` | [cancel-attempt kiểm grant control](../tools/g5-pilot-attempt.ts#L259) |
+| `plan.publish` | `worker` / `service` | `plan` | `planning` | [prepare publish plan](../tools/g5-pilot-dispatch.ts#L440) |
+| `plan.admit` | `worker` / `service` | `approval` | `execution` | [prepare kiểm điều kiện ordered admission](../tools/g5-pilot-dispatch.ts#L387) |
+| `owner_review.open` | `cli` / `owner` | `approval` | `owner-review` | [review mở card](../tools/g5-pilot-dispatch.ts#L460) |
+| `owner_review.respond` | `cli` / `owner` | `approval` | `owner-review` | [approve gọi reviews.respond](../tools/g5-pilot-dispatch.ts#L469) |
+| `effect.dispatch` | `worker` / `service` | `repository` | `execution` | [EffectBroker kiểm dispatch](../src/persistence/effects.ts#L109) |
+| `agent.use` | `worker` / `service` | `agent` | `execution` | [execution adapter kiểm agent grant](../src/execution/adapter.ts#L157) |
+| `grant.issue_root` | `cli` / `owner` | `agent`, `repository` | `access-control` | [prepare cấp hai grant](../tools/g5-pilot-dispatch.ts#L408) |
+
+Owner đối chiếu từng row với [OPERATION_REGISTRY](../src/contracts/policy.ts#L68).
+Custodian cấp membership nghiệp vụ và grant `approve/owner-review` riêng,
+giữ chữ ký Owner theo §2. Lượt revoke chạy riêng theo [checklist §4](g5-mac-mini-checklist.md#4-một-lượt-pilot-dương-tính).
+
 Cấu hình JSON có các trường sau.
 
 | Trường | Giá trị |
@@ -434,10 +459,10 @@ Cấu hình JSON có các trường sau.
 | `environmentId`, `rolePolicy`, `policyDigest`, `scope` | ID deployment, RolePolicy đã duyệt, digest từ `rolePolicyDigest(rolePolicy)` và Product scope đầy đủ. |
 | `identities.owner`, `identities.worker` | Mỗi binding có `subject` gồm `actorId` và `principalId`, `externalId`, `epoch` và `proofFile`. Worker luôn cần `publicKeyFile`. Owner chỉ cần trường này lúc commission. Dùng hai subject, identity và signing key riêng. |
 | `dispatch.attempt.workerProofPublicKey` | Commission và doctor cần đường dẫn đến public key Ed25519 PEM SPKI đã xác minh của attempt issuer. Dùng key riêng cho `identities.worker.publicKeyFile`. |
-| `database` | Từng giá trị trỏ tới file DSN PostgreSQL một dòng có username và password. Cả bộ trỏ vào cùng host loopback (`127.0.0.1`, `[::1]` hoặc `localhost`), port và database runtime. Bỏ query params và fragment khỏi DSN. Dùng percent-encoding cho ký tự đặc biệt trong password. Commission gửi SCRAM-SHA-256 verifier khi tạo role. |
+| `database` | Từng giá trị trỏ tới file DSN PostgreSQL một dòng có username và password. Cả bộ trỏ vào `127.0.0.1:55432/g5_runtime` cho pilot này. Bỏ query params và fragment khỏi DSN. Dùng percent-encoding cho ký tự đặc biệt trong password. Commission gửi SCRAM-SHA-256 verifier khi tạo role. |
 | `custody` | `directory`, `witness` và `keyFile`. |
 | `inventory` | `artifact` là inventory bytes canonical và `signature` là Ed25519 detached signature nhị phân. Inventory rỗng cũng phải ký. |
-| `temporal` | `serverDbHost`, `serverDbPort` cho server trên private network. `probeDbHost` nhận `127.0.0.1`, `::1` hoặc `localhost`. Dùng `probeDbPort` và `frontendAddress` loopback (ví dụ `127.0.0.1:7233`). `configFile` trỏ tới `production.yaml`. Mỗi phần `persistence` và `visibility` có `version` lấy từ schema script, `passwordFile` dành cho commission và `probePasswordFile` dành cho doctor. |
+| `temporal` | Server dùng `pg:5432` trên private network. Host probe dùng `127.0.0.1:55432` và frontend dùng `127.0.0.1:7233`. `configFile` trỏ tới `production.yaml`. Persistence dùng `1.19`, visibility dùng `1.14`. `passwordFile` dành cho commission và pilot. `probePasswordFile` dành cho doctor. |
 
 | Key DSN | Login |
 | --- | --- |

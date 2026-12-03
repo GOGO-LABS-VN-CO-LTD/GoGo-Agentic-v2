@@ -1,0 +1,231 @@
+import assert from 'node:assert/strict';
+import { execFile, spawnSync } from 'node:child_process';
+import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir, userInfo } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
+import { decodeBrainInventory, encodeBrainInventory } from '../../src/persistence/brain-inventory-verifier.ts';
+import { configSchema } from '../../tools/g5-pilot.ts';
+import { checkStaticConfigPair } from '../../tools/g5-preflight.ts';
+import commissionTemplate from '../../deploy/g5/templates/commission.json' with { type: 'json' };
+
+const repo = fileURLToPath(new URL('../..', import.meta.url));
+const environmentId = 'g5-macmini-pilot';
+const scope = { version: 1, kind: 'organization', organizationId: 'gogo-labs', workspaceId: 'agentic-v2', productId: 'g5-sandbox' };
+const operations = [
+  ['goal.create', 'cli', 'owner', 'planning', ['goal']],
+  ['goal.read', 'cli', 'owner', 'owner-review', ['goal']],
+  ['goal.control.owner', 'cli', 'owner', 'execution', ['goal']],
+  ['plan.publish', 'worker', 'service', 'planning', ['plan']],
+  ['plan.admit', 'worker', 'service', 'execution', ['approval']],
+  ['owner_review.open', 'cli', 'owner', 'owner-review', ['approval']],
+  ['owner_review.respond', 'cli', 'owner', 'owner-review', ['approval']],
+  ['effect.dispatch', 'worker', 'service', 'execution', ['repository']],
+  ['agent.use', 'worker', 'service', 'execution', ['agent']],
+  ['grant.issue_root', 'cli', 'owner', 'access-control', ['agent', 'repository']],
+] as const;
+
+function decisions(root: string) {
+  const path = (name: string) => join(root, name);
+  const { dispatch } = commissionTemplate;
+  return {
+    identities: {
+      owner: { epoch: 2, sessionId: 'owner-session', proofFile: path('owner-proof.json'), publicKeyFile: path('owner.pub') },
+      worker: { epoch: 3, sessionId: 'worker-session', proofFile: path('worker-proof.json'), publicKeyFile: path('worker.pub') },
+    },
+    database: {
+      bootstrap: path('bootstrap.dsn'), migrator: path('migrator.dsn'), provision: path('provision.dsn'),
+      control: path('control.dsn'), app: path('app.dsn'), recovery: path('recovery.dsn'), verifier: path('verifier.dsn'),
+      doctor: path('doctor.dsn'),
+    },
+    custody: { directory: path('journal'), witness: path('witness/head.json'), keyFile: path('journal.hmac') },
+    inventory: { signature: path('inventory.sig') },
+    temporal: {
+      configFile: path('temporal/production.yaml'),
+      persistence: { passwordFile: path('persistence.password'), probePasswordFile: path('persistence-probe.password') },
+      visibility: { passwordFile: path('visibility.password'), probePasswordFile: path('visibility-probe.password') },
+    },
+    dispatch: {
+      ...dispatch, runId: 'g5-sandbox-pilot', createdAt: '2026-12-04T00:00:00Z', grantExpiresAt: '2026-12-05T00:00:00Z',
+      repository: path('GoGo-Agentic-v2-sandbox'), tenantRoot: root, worktreeRoot: path('work/worktrees'),
+      baseSha: '850747dabcd0123456789abcd0123456789abcde',
+      attempt: { ...dispatch.attempt, workerProofPublicKey: path('attempt-issuer.pub'), inventoryRoot: path('receipt/inventory'),
+        ledgerPath: path('receipt/publish.sqlite'), hostId: 'macmini-pilot', bootId: 'b13b1653-9d96-4e98-a4a2-126ab0cd3e12',
+        daemonId: 'pilot-daemon:1' },
+    },
+  };
+}
+
+const generatorArgs = (input: string, destination: string) =>
+  ['--import', 'tsx', 'tools/g5-config-gen.ts', input, destination];
+
+const generate = (input: string, destination: string) => {
+  const result = spawnSync(process.execPath, generatorArgs(input, destination), {
+    cwd: repo, encoding: 'utf8',
+  });
+  assert.ifError(result.error);
+  return result;
+};
+
+void test('generator writes the pilot allowlist and scope through its CLI', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'g5-config-gen-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const input = join(root, 'decisions.json');
+  const destination = join(root, 'generated');
+  const chosen = decisions(root);
+  await writeFile(input, JSON.stringify(chosen));
+  const result = generate(input, destination);
+  assert.equal(result.status, 0, `exit=${result.status}\n${result.stderr}`);
+  const names = ['commission.json', 'doctor.json', 'inventory.bin', 'owner-claims.json', 'pilot.json', 'worker-claims.json'];
+  assert.deepEqual((await readdir(destination)).sort(), names);
+  const path = (name: string) => join(destination, name);
+  for (const name of names) {
+    const info = await lstat(path(name));
+    assert.ok(info.isFile());
+    assert.equal(info.mode & 0o7777, 0o600, name);
+  }
+
+  const readJson = async (name: string): Promise<unknown> => JSON.parse(await readFile(path(name), 'utf8'));
+  const [commission, doctor, pilot] = await Promise.all(['commission.json', 'doctor.json', 'pilot.json']
+    .map(async name => configSchema.parse(await readJson(name))));
+  assert.ok(commission && doctor && pilot);
+  const expectedPolicy = operations.map(([operationId, channel, role, purpose, resourceKinds]) => ({
+    ...OPERATION_REGISTRY.find(row => row.operationId === operationId)!, channels: [channel], roles: [role],
+    purposes: [purpose], resourceKinds,
+  }));
+  const policyDigest = rolePolicyDigest(commission.rolePolicy);
+  for (const config of [commission, doctor, pilot]) {
+    assert.deepEqual(config.scope, scope);
+    assert.equal(config.environmentId, environmentId);
+    assert.deepEqual(config.rolePolicy.operations, expectedPolicy);
+    assert.equal(rolePolicyDigest(config.rolePolicy), policyDigest);
+    assert.equal(config.policyDigest, policyDigest);
+    assert.deepEqual(config.dispatch, chosen.dispatch);
+    assert.deepEqual(config.custody, chosen.custody);
+    assert.deepEqual(config.inventory, { artifact: path('inventory.bin'), signature: chosen.inventory.signature });
+    assert.partialDeepStrictEqual(config.temporal, {
+      serverDbHost: 'pg', serverDbPort: 5432, probeDbHost: '127.0.0.1', probeDbPort: 55432,
+      frontendAddress: '127.0.0.1:7233', configFile: chosen.temporal.configFile,
+    });
+    for (const [role, channel] of [['owner', 'cli'], ['worker', 'worker']] as const) {
+      const externalId = `g5-${role}`;
+      const { sessionId, ...filesAndEpoch } = chosen.identities[role];
+      const subject = { principalId: externalId, actorId: externalId };
+      assert.deepEqual(config.identities[role], { subject, externalId, ...filesAndEpoch });
+      assert.deepEqual(await readJson(role + '-claims.json'), {
+        channel, externalId, subject, sessionId, scope, environmentId, policyDigest,
+      });
+    }
+  }
+  const { app, doctor: doctorDsn, control, recovery } = chosen.database;
+  assert.deepEqual(commission.database, chosen.database);
+  assert.deepEqual(doctor.database, { app, doctor: doctorDsn });
+  assert.deepEqual(pilot.database, { app, doctor: doctorDsn, control, recovery });
+  for (const [store, version] of [['persistence', '1.19'], ['visibility', '1.14']] as const) {
+    assert.deepEqual(commission.temporal[store], { version, passwordFile: chosen.temporal[store].passwordFile });
+    assert.deepEqual(doctor.temporal[store], { version, probePasswordFile: chosen.temporal[store].probePasswordFile });
+    assert.deepEqual(pilot.temporal[store], commission.temporal[store]);
+  }
+  const inventory = await readFile(path('inventory.bin'));
+  assert.deepEqual(inventory, encodeBrainInventory(environmentId, []));
+  assert.deepEqual(decodeBrainInventory(inventory), { environmentId, rows: [] });
+
+  const checkPair = async () => (await checkStaticConfigPair(path('commission.json'), path('doctor.json'), userInfo().uid)).results;
+  const pass = ['config', 'temporal', 'deployment'].map(name => ({ name, status: 'PASS', reason: 'valid' }));
+  assert.deepEqual(await checkPair(), pass);
+  for (const [label, tampered, expected] of [
+    ['digest', { ...doctor, policyDigest: '0'.repeat(64) }, [...pass.slice(0, 2),
+      { name: 'deployment', status: 'FAIL', reason: 'deployment_mismatch' }]],
+    ['subject', { ...doctor, identities: { ...doctor.identities,
+      worker: { ...doctor.identities.worker, subject: { ...doctor.identities.worker.subject, actorId: 'another-worker' } } } },
+    [...pass.slice(0, 2), { name: 'deployment', status: 'FAIL', reason: 'deployment_mismatch' }]],
+    ['Temporal version', { ...doctor, temporal: { ...doctor.temporal, persistence: { ...doctor.temporal.persistence, version: '1.18' } } },
+    [...pass.slice(0, 2), { name: 'deployment', status: 'FAIL', reason: 'deployment_mismatch' }]],
+    ['malformed Temporal version', { ...doctor, temporal: { ...doctor.temporal,
+      persistence: { ...doctor.temporal.persistence, version: 'invalid' } } },
+    [pass[0], { name: 'temporal', status: 'FAIL', reason: 'invalid_temporal_settings' }]],
+  ] as const) {
+    await writeFile(path('doctor.json'), JSON.stringify(tampered));
+    assert.deepEqual(await checkPair(), expected, label);
+  }
+});
+
+void test('the shipped template lacks the pilot allowlist and scope', () => {
+  const template = RolePolicySchema.parse(commissionTemplate.rolePolicy);
+  assert.notDeepEqual(template.operations.map(row => row.operationId), operations.map(([operation]) => operation));
+  assert.notDeepEqual(commissionTemplate.scope, scope);
+});
+
+void test('invalid operator decisions fail before creating the output directory', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'g5-config-gen-invalid-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const input = join(root, 'decisions.json');
+  const destination = join(root, 'generated');
+  const chosen = decisions(root);
+  for (const [dispatch, field] of [
+    [{ ...chosen.dispatch, baseSha: undefined }, 'dispatch.baseSha'],
+    [{ ...chosen.dispatch, grantExpiresAt: chosen.dispatch.createdAt }, 'dispatch.grantExpiresAt'],
+    [{ ...chosen.dispatch, grantExpiresAt: '2026-12-05T00:00:01Z' }, 'dispatch.grantExpiresAt'],
+  ] as const) {
+    await writeFile(input, JSON.stringify({ ...chosen, dispatch }));
+    const result = generate(input, destination);
+    assert.equal(result.status, 1);
+    assert.ok(result.stderr.includes(field), result.stderr);
+    await assert.rejects(lstat(destination), { code: 'ENOENT' });
+  }
+});
+
+void test('concurrent generation and retries preserve an existing output or symlink', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'g5-config-gen-exclusive-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const input = join(root, 'decisions.json');
+  const destination = join(root, 'generated');
+  await writeFile(input, JSON.stringify(decisions(root)));
+  const run = () => promisify(execFile)(process.execPath, generatorArgs(input, destination), { cwd: repo });
+  const results = await Promise.allSettled([run(), run()]);
+  assert.deepEqual(results.map(result => result.status).sort(), ['fulfilled', 'rejected']);
+  assert.equal((await readdir(destination)).length, 6);
+  const original = await readFile(join(destination, 'pilot.json'));
+  assert.equal(generate(input, destination).status, 1);
+  assert.deepEqual(await readFile(join(destination, 'pilot.json')), original);
+
+  const existing = join(root, 'existing');
+  const link = join(root, 'linked');
+  const sentinel = join(existing, 'pilot.json');
+  await mkdir(existing);
+  await writeFile(sentinel, 'custodian config');
+  await symlink(existing, link);
+  for (const output of [existing, link]) {
+    assert.equal(generate(input, output).status, 1);
+    assert.deepEqual(await readdir(existing), ['pilot.json']);
+    assert.equal(await readFile(sentinel, 'utf8'), 'custodian config');
+  }
+  assert.equal(await readlink(link), existing);
+});
+
+void test('the checklist retires the bootstrap DSN and preserves the generated pilot', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'g5-config-gen-checklist-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const input = join(root, 'decisions.json');
+  const destination = join(root, 'generated');
+  const chosen = decisions(root);
+  await writeFile(input, JSON.stringify(chosen));
+  const generated = generate(input, destination);
+  assert.equal(generated.status, 0, generated.stderr);
+  await writeFile(chosen.database.bootstrap, 'bootstrap DSN fixture', { mode: 0o600 });
+  const pilot = join(destination, 'pilot.json');
+  const before = await readFile(pilot);
+  const checklist = await readFile(join(repo, 'docs/g5-mac-mini-checklist.md'), 'utf8');
+  const block = checklist.split('```').find(section => section.startsWith('sh\n') && section.includes('bootstrap_dsn='));
+  assert.ok(block);
+  const result = spawnSync('sh', ['-ec', block.slice(3)], {
+    encoding: 'utf8', env: { ...process.env, COMMISSION_CONFIG: join(destination, 'commission.json'), G5_PILOT_CONFIG: pilot },
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  await assert.rejects(lstat(chosen.database.bootstrap), { code: 'ENOENT' });
+  assert.deepEqual(await readFile(pilot), before);
+});

@@ -34,7 +34,7 @@ const proofClaims = z.strictObject({
   policyDigest: digest, expiresAt: z.iso.datetime(),
 });
 const proofSchema = z.strictObject({ claims: proofClaims, signature: z.string().regex(/^[A-Za-z0-9_-]{86}$/u) });
-const configSchema = z.strictObject({
+export const configSchema = z.strictObject({
   environmentId: id, rolePolicy: RolePolicySchema, policyDigest: digest, scope: ProductSchema,
   identities: z.strictObject({ owner: bindingSchema.partial({ publicKeyFile: true }), worker: bindingSchema }),
   database: z.strictObject({

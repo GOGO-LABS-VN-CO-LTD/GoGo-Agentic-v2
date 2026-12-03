@@ -373,6 +373,8 @@ Trusted policy in `contract-policy.json` selects the evidence contract before di
     - Request digest, credential identity, object and grant revision are bound for each phase.
     - A count reads one named field and must equal the baseline plus the seeded delta.
     - A destructive cell needs the owner's operation and its effect.
+    - A caller-scoped mutation needs five ordered observations: owner reads the victim, caller reads their own marker, caller runs the mutation, caller repeats their read and the marker is gone, then owner repeats their read and the victim remains visible. Both read pairs repeat their bound requests, and the mutation matches the classified operation.
+    - Every caller response in those five phases is checked for the victim marker and object ID, including HTTP 200 responses. A three-phase mutation journal lacks the mutation and impact proof, so the cell stays blocked with `destructive_positive_missing` and a recorded PASS is refused.
     - Observed disclosure is FAIL even when the cell is unresolved.
     - A visualize `409` counts only with a provider-audit decision or a grant, render, revoke, deny cycle on the same caller and object. The audit decision names the request digest and grant revision of the judged call. The render and the deny are `observe` facts with the same binding, credential, object, route and request digest.
     - Oracle fields keep their JSON type; a null is never read as "not found".
@@ -482,8 +484,14 @@ S11 validator may turn the independently recorded control evidence into a BR PAS
   `side-door-contract.json` is partial they correctly remain BLOCKED. Once
   control supplies a complete served contract, it also mounts a bound per-row fixture plan under
   `/fixtures/<run>/<row>/side-door.json`. The candidate checks exact operation coverage and request
-  order, performs the real owner-before/foreign/owner-after calls (plus destructive positive/impact),
+  order, performs the owner-before/foreign/owner-after calls or the five-phase mutation sequences,
   and runs the plan's cleanup/readbacks. Missing, stale or mismatched plans fail closed.
+
+The offline sealed-journal regression for BR-15/26 proves the detector with disposable inputs.
+S11 still needs the complete pinned served inventory, real positives and cross-principal outcomes,
+mutation impact, victim readback and cleanup on the candidate SHA. Both BR-26 visualize routes
+remain unresolved until real response bodies are captured. BR-16 still needs the live twin,
+immediate revoke and cleanup evidence. BR-18 still needs the real store probes bracketing deletion.
 
 The candidate writes C-OPS requests only to `/work/ops/<seq>.json` and reads filtered acknowledgements
 from `/acks/ops/<seq>.json`; `/acks/a3-rev2` is the control-owned availability marker. Legacy policy

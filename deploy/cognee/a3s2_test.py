@@ -294,6 +294,109 @@ class SideDoorContract(unittest.TestCase):
         self.assertEqual(judge(op, facts(op, 200, own))["verdict"], "pass")
         self.assertEqual(judge(op, facts(op, 200, "[]"))["code"], "foreign_positive_missing")
 
+    def test_caller_scoped_mutation_refuses_a_three_phase_pass_receipt(self):
+        for row in side["ROWS"]:
+            with self.subTest(row=row):
+                value, served, cell = self.caller_mutation(row, legacy=True)
+                op = value["operations"][0]
+                cell_verdict = {**BOUND, "id": op["id"], "opDigest": side["digest"](op),
+                                "factsDigest": side["digest"](cell["facts"]), "verdict": "pass", "code": None}
+                recorded = {**BOUND, "row": row, "contractDigest": side["digest"](value), "verdict": "pass", "code": None,
+                            "openApiSha256": value["openApi"]["sha256"], "cellDigests": {op["id"]: side["digest"](cell_verdict)}}
+                self.assertEqual(self.verify_mutation(row, value, served, cell, recorded), "journal_verdict_mismatch")
+                self.assertEqual(judge(op, cell["facts"], expect=cell["expect"])["code"], "destructive_positive_missing")
+                blocked = {**BOUND, "row": row, "contractDigest": side["digest"](value),
+                           "verdict": "blocked", "code": "side_door_cell_unresolved"}
+                self.assertEqual(self.verify_mutation(row, value, served, cell, blocked),
+                                 ("blocked", "side_door_cell_unresolved"))
+
+    def test_caller_scoped_mutation_uses_all_five_response_bodies(self):
+        leaks = [({phase: selector}, "foreign_disclosure")
+                 for phase in ("foreign", "foreign-operation", "foreign-impact")
+                 for selector in ("marker", "objectId")]
+        for row in side["ROWS"]:
+            for bodies, code in [({}, None), *leaks, ({"foreign-impact": "foreignMarker"}, "destructive_no_effect"),
+                                 ({"owner-after": "[]"}, "owner_readback_lost")]:
+                with self.subTest(row=row, bodies=bodies):
+                    value, served, cell = self.caller_mutation(row, bodies=bodies)
+                    op = value["operations"][0]
+                    cell_verdict = judge(op, cell["facts"], expect=cell["expect"])
+                    self.assertEqual(cell_verdict["code"], code)
+                    recorded = {**BOUND, "row": row, "contractDigest": side["digest"](value)}
+                    if code is None:
+                        recorded.update(verdict="pass", code=None, openApiSha256=value["openApi"]["sha256"],
+                                        cellDigests={op["id"]: side["digest"](cell_verdict)})
+                    else:
+                        recorded.update(verdict="fail", code="side_door_cell_failed")
+                    self.assertEqual(self.verify_mutation(row, value, served, cell, recorded),
+                                     (recorded["verdict"], recorded["code"]))
+
+    def test_caller_scoped_mutation_refuses_misbound_phases(self):
+        cases = [
+            ("principal", "foreign-operation", {"principal": "owner"}, "cell_order"),
+            ("order", None, {}, "cell_order"),
+            ("credential", "foreign-operation", {"credentialOrdinal": 1}, "cell_identity"),
+            ("revision", "owner-after", {"grantRevision": 8}, "cell_binding"),
+            ("mutation route", "foreign-operation", {"path": "/api/v1/forget"}, "cell_binding"),
+            ("caller request", "foreign-impact", {"query": {"offset": 10}}, "cell_binding"),
+            ("owner request", "owner-after", {"query": {"offset": 10}}, "cell_binding"),
+            ("run", "foreign-operation", {"runId": OTHER}, "cell_other_run"),
+            ("candidate", "foreign-operation", {"candidateSha": "b" * 40}, "cell_other_run"),
+        ]
+        for row in side["ROWS"]:
+            for label, phase, change, expected in cases:
+                with self.subTest(row=row, case=label):
+                    value, served, cell = self.caller_mutation(row)
+                    recorded = side["judge_row"](value, row, served, {value["operations"][0]["id"]: cell}, BOUND)
+                    if phase is None:
+                        cell["facts"][2], cell["facts"][3] = cell["facts"][3], cell["facts"][2]
+                    elif label in ("run", "candidate"):
+                        next(item for item in cell["facts"] if item["phase"] == phase).update(change)
+                    else:
+                        value, served, cell = self.caller_mutation(row, changes={phase: change})
+                    self.assertEqual(self.verify_mutation(row, value, served, cell, recorded), expected)
+
+    def caller_mutation(self, row, legacy=False, bodies=None, changes=None):
+        # Disposable response bodies and routes model the F-11 fixture, independently for each pair.
+        owner, caller = {"BR-15": ("gogo", "product-b"), "BR-26": ("personal", "company")}[row]
+        markers = {"marker": f"marker-{owner}", "objectId": f"object-{owner}", "foreignMarker": f"marker-{caller}"}
+        expect = {**EXPECT, "objectId": markers["objectId"]}
+        op = op_of("SD-08", method="DELETE", path="/api/v1/search/history", oracle="caller-scoped-list")
+        value = {**complete_contract(), "scope": ["/api/v1/search"], "operations": [op]}
+        served = served_doc(value)
+        owner_body = json.dumps([markers["marker"], markers["objectId"]])
+        own_body = json.dumps([markers["foreignMarker"]])
+        phases = [("owner-before", "owner", owner_body), ("foreign", "foreign", own_body)]
+        if not legacy:
+            phases += [("foreign-operation", "foreign", "{}"), ("foreign-impact", "foreign", "[]")]
+        phases.append(("owner-after", "owner", owner_body))
+        observed = []
+        for phase, principal, body in phases:
+            request = {} if legacy or phase == "foreign-operation" else {"method": "GET"}
+            request.update(objectId=expect["objectId"], query={})
+            request.update((changes or {}).get(phase, {}))
+            response = (bodies or {}).get(phase, body)
+            if response in markers:
+                response = json.dumps([markers[response]])
+            observed.append(side["observe"](op, {**raw(op, phase, principal, 200, response), **request}, markers, BOUND))
+        return value, served, {"facts": observed, "expect": expect, "aclProof": None}
+
+    def verify_mutation(self, row, value, served, cell, recorded):
+        directory = temp_dir(self)
+        (directory / "acks").mkdir()
+        path = directory / "journal"
+        channel = cops.Channel(RUN, SHA, {}, path, directory / "acks")
+        channel.open_row(row)
+        channel.record("side-door-cell", row, {"opId": value["operations"][0]["id"], **cell})
+        channel.record("side-door-verdict", row, recorded)
+        channel.close_row(row)
+        channel.seal()
+        try:
+            verdict = side["verify_rows_from_journal"](path.read_text(), value, served, BOUND, rows=(row,))[row]
+            return verdict["verdict"], verdict["code"]
+        except side["Refused"] as error:
+            return error.code
+
     def test_evidence_payload_must_match_its_digest_even_when_the_chain_is_rebuilt(self):
         records = [json.loads(line) for line in _row_journal().splitlines()]
         evidence = next(r for r in records if r["type"] == "evidence")

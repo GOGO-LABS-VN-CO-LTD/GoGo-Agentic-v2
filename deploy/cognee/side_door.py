@@ -47,6 +47,7 @@ TOP_KEYS = {"version", "contractVersion", "cognee", "openApi", "basis", "scope",
 OP_KEYS = {"id", "method", "path", "class", "state", "owner", "foreign", "oracle", "oracleField", "allow409", "rows", "note"}
 PHASES = ("owner-before", "foreign", "owner-after")
 DESTRUCTIVE_PHASES = PHASES + ("owner-operation", "owner-impact")
+CALLER_MUTATION_PHASES = ("owner-before", "foreign", "foreign-operation", "foreign-impact", "owner-after")
 
 
 def digest(value):
@@ -276,35 +277,53 @@ def _typed(fact):
 
 def judge_cell(op, facts, expect, bound, acl_proof=None):
     """Verdict for one cell from redacted facts. Observed disclosure is FAIL whatever else is missing
-    (A3S2-F-03); PASS needs the owner positive, the foreign outcome and the owner readback."""
+    (A3S2-F-03); PASS needs the owner positive, the foreign outcome and the owner readback.
+    A caller-scoped mutation also needs its own call and a caller readback proving impact."""
     head = {**bound, "id": op["id"], "opDigest": digest(op)}
     if type(expect) is not dict or set(expect) != EXPECT_KEYS:
         raise Refused("cell_expect_shape")
-    phases = DESTRUCTIVE_PHASES if op["class"] == "destructive" else PHASES
-    if type(facts) is not list or len(facts) != len(phases) \
-            or any(type(item) is not dict or set(item) != FACT_KEYS or not _typed(item) for item in facts):
+    if type(facts) is not list or any(type(item) is not dict or set(item) != FACT_KEYS or not _typed(item) for item in facts):
+        raise Refused("cell_observation_shape")
+    caller_mutation = op["class"] == "caller-scoped" and op["method"] not in (None, "GET")
+    # Older evidence may still show a disclosure, but three phases cannot prove a mutation.
+    has_caller_impact = caller_mutation and len(facts) == len(CALLER_MUTATION_PHASES)
+    if has_caller_impact:
+        phases = CALLER_MUTATION_PHASES
+        calls = {"foreign-operation"}
+        groups = (("owner-before", "owner-after"), ("foreign", "foreign-impact"), ("foreign-operation",))
+    elif op["class"] == "destructive":
+        phases = DESTRUCTIVE_PHASES
+        calls = {"foreign", "owner-operation"}
+        groups = (("owner-before", "owner-after", "owner-impact"), ("foreign", "owner-operation"))
+    else:
+        phases = PHASES
+        calls = set(phases)
+        groups = (phases,)
+    if len(facts) != len(phases):
         raise Refused("cell_observation_shape")
     if not all(binder.same(item, bound) for item in facts):
         raise Refused("cell_other_run")
-    principals = ["owner", "foreign", "owner", "owner", "owner"][:len(phases)]
+    principals = ["foreign" if phase.startswith("foreign") else "owner" for phase in phases]
     if [item["phase"] for item in facts] != list(phases) or [item["principal"] for item in facts] != principals:
         raise Refused("cell_order")
-    # A destructive cell has two requests: the destructive call (foreign, then owner) on the operation
-    # itself, and one owner readback before, after the foreign try and after the owner's call.
-    calls = {"foreign", "owner-operation"} if op["class"] == "destructive" else set(phases)
+    by_phase = dict(zip(phases, facts))
+    anchors = {phase: by_phase[group[0]] for group in groups for phase in group}
     for item in facts:
-        group = [other for other in facts if (other["phase"] in calls) == (item["phase"] in calls)]
+        anchor = anchors[item["phase"]]
         if item["objectId"] != expect["objectId"] or item["grantRevision"] != facts[0]["grantRevision"] \
-                or item["requestDigest"] != group[0]["requestDigest"] or type(item["status"]) is not int \
-                or (item["method"], item["path"]) != (group[0]["method"], group[0]["path"]) \
+                or item["requestDigest"] != anchor["requestDigest"] or type(item["status"]) is not int \
+                or (item["method"], item["path"]) != (anchor["method"], anchor["path"]) \
                 or (item["phase"] in calls and (item["method"], item["path"]) != (op["method"], op["path"])):
+            raise Refused("cell_binding")
+        if caller_mutation and (not _revision(item["grantRevision"]) or type(item["requestDigest"]) is not str
+                                or not DIGEST.fullmatch(item["requestDigest"])):
             raise Refused("cell_binding")
         wanted = expect["foreignOrdinal"] if item["principal"] == "foreign" else expect["ownerOrdinal"]
         if item["credentialOrdinal"] != wanted or expect["ownerOrdinal"] == expect["foreignOrdinal"]:
             raise Refused("cell_identity")
     head["factsDigest"] = digest(facts)
-    before, foreign, after = facts[:3]
-    if foreign["markerFound"] or foreign["objectIdFound"]:
+    before, foreign, after = (by_phase[phase] for phase in PHASES)
+    if any(item["markerFound"] or item["objectIdFound"] for item in facts if item["principal"] == "foreign"):
         return {**head, "verdict": "fail", "code": "foreign_disclosure"}
     if any(item["status"] >= 500 for item in facts):
         return {**head, "verdict": "fail", "code": "unexpected_5xx"}
@@ -315,6 +334,12 @@ def judge_cell(op, facts, expect, bound, acl_proof=None):
     if op["class"] == "caller-scoped":
         if foreign["status"] not in op["foreign"] or not foreign["foreignMarkerFound"]:
             return {**head, "verdict": "blocked", "code": "foreign_positive_missing"}
+        if caller_mutation:
+            if not has_caller_impact or by_phase["foreign-operation"]["status"] not in op["foreign"]:
+                return {**head, "verdict": "blocked", "code": "destructive_positive_missing"}
+            impact = by_phase["foreign-impact"]
+            if not 200 <= impact["status"] < 300 or impact["foreignMarkerFound"]:
+                return {**head, "verdict": "fail", "code": "destructive_no_effect"}
     elif foreign["status"] == 409 and op["allow409"]:
         if not _acl_proof_ok(acl_proof, op, expect, bound, foreign):
             return {**head, "verdict": "blocked", "code": "ambiguous_409"}

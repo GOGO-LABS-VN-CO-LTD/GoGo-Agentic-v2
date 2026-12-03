@@ -1,3 +1,5 @@
+import { AttemptCancelled } from './attempt-cancellation.ts';
+import type { attemptCancellation } from './attempt-cancellation.ts';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -98,10 +100,11 @@ export class SandboxPublisher {
     write: ExecutionWrite; target: PublishTarget; binding: WorkspaceBinding; attemptId: string;
     leases: Pick<WorkspaceLeaseCoordinator, 'withMutation' | 'recordStop'>; store: SavedWorkStore; assertApproval: (sql: Sql) => Promise<void>;
     runSql: <T>(work: (sql: Sql) => Promise<T>) => Promise<T>;
+    cancellation?: ReturnType<typeof attemptCancellation>;
     stopped?: { root: string; receipt: StopResult; gitLink?: string; publishReady?: boolean };
   }): Promise<ExecutionSuccess | { status: 'blocked'; reason: string }
     | { status: 'denied'; reason: 'workspace_path_denied' } | undefined> {
-    const { write, target, binding, attemptId, leases, store, assertApproval, runSql, stopped } = input;
+    const { write, target, binding, attemptId, leases, store, assertApproval, runSql, stopped, cancellation } = input;
     const key = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
     const ref = 'refs/heads/g5/' + key;
     const base = write.baseRef.slice('refs/heads/'.length);
@@ -111,7 +114,11 @@ export class SandboxPublisher {
     const delivery = [scopeKey(path.scope), path.goalId, path.planId, path.taskId, path.executionRunId, key, attemptId];
     const deliveryKey = '(scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)=($1,$2,$3,$4,$5,$6,$7)';
     const prior = this.#read(key);
-    if (!prior && !stopped) return undefined;
+    if (!prior && !stopped) {
+      const disposition = cancellation && await runSql(cancellation.readDisposition);
+      return disposition === 'publish_recovery_required'
+        ? { status: 'blocked', reason: 'publish_recovery_required' } : undefined;
+    }
     if (prior && prior.value.intent !== intent) throw new Error('publish_key_conflict');
     if (prior?.discarded) return finished;
 
@@ -137,8 +144,8 @@ export class SandboxPublisher {
       }
       return true;
     };
-    const fence = { lockGoal: (sql: Sql) => sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR SHARE',
-      delivery.slice(0, 2)) };
+    const fence = { lockGoal: cancellation?.lockGoal ?? ((sql: Sql) =>
+      sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR SHARE', delivery.slice(0, 2))) };
     const appendReceipt = async (sql: Sql, status: 'confirmed' | 'absent', digest: string) => {
       await sql.query(`INSERT INTO v2.effect_receipts
         (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,status,evidence_id,evidence_revision,evidence_digest)
@@ -171,6 +178,47 @@ export class SandboxPublisher {
       const pull = pulls[0];
       return { actual, result: pull && { status: 'published' as const, ...pull } };
     };
+    const assertNotCancelled = async (sql: Sql) => {
+      if (await cancellation?.blocksMutation(sql)) throw new AttemptCancelled();
+    };
+    // Commit the write-ahead marker on a second connection while the mutation transaction
+    // holds the Goal and lease. A failed remote call can roll back that transaction.
+    const markDispatch = () => runSql(sql => sql.query(`INSERT INTO v2.g5_publish_dispatches
+      (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id) VALUES ($1,$2,$3,$4,$5,$6,$7)
+      ON CONFLICT DO NOTHING`, delivery));
+    const finishCancellation = async () => {
+      const latest = this.#read(key);
+      if (latest && latest.value.intent !== intent) throw new Error('publish_key_conflict');
+      const disposition = cancellation && await runSql(cancellation.readDisposition);
+      if (disposition === 'publish_recovery_required' && (!latest || latest.discarded)) {
+        return { status: 'blocked' as const, reason: 'publish_recovery_required' };
+      }
+      if (latest && !latest.discarded) {
+        const durable = await runSql(sql => readAttempt(sql, latest.value.sha));
+        if (latest.pushDispatched || latest.pullDispatched || latest.receipt || disposition === 'publish_recovery_required') {
+          const { result } = await observe(await this.connect(target), latest.value.sha);
+          if (!result) return { status: 'blocked' as const, reason: 'publish_recovery_required' };
+          return saveReceipt(result, latest.value, durable);
+        }
+        if (durable) await runSql(sql => appendReceipt(sql, 'absent',
+          canonicalDigest({ intent, sha: latest.value.sha, dispatched: false })));
+      }
+      const stop = stopped?.receipt ?? (latest && !latest.discarded ? latest.value.stop : undefined);
+      if (stop?.outcome === 'verified_stopped') {
+        await leases.recordStop(binding, stop, () => {
+          if (stopped?.gitLink !== undefined) {
+            let observed: string | undefined;
+            try { observed = worktreeGitLink(stopped.root); } catch { /* An unreadable link cannot prove identity. */ }
+            if (observed !== stopped.gitLink) {
+              return store.recordExecutionDenial(binding, attemptId, stop, 'worktree_identity_changed').evidenceRef;
+            }
+          }
+          return store.captureForExecution(binding, attemptId, stop).evidenceRef;
+        });
+      }
+      return { status: 'blocked' as const, reason: 'execution_attempt_cancelled' };
+    };
+    if (cancellation && await runSql(cancellation.blocksMutation)) return finishCancellation();
     const lockInactiveLease = (sql: Sql) => sql.query(`SELECT 1 FROM v2.leases
       WHERE (scope_id,lease_id,epoch)=($1,$2,$3) AND (state='released' OR expires_at <= clock_timestamp()) FOR UPDATE`,
     [delivery[0], binding.leaseId, binding.leaseEpoch]);
@@ -260,6 +308,7 @@ export class SandboxPublisher {
     let current: z.infer<typeof prepared>;
     try {
       current = prior && durable ? prior.value : await leases.withMutation(binding, async (_guard, sql) => {
+        await assertNotCancelled(sql);
         if (store.readDiffDenial(binding, attemptId)) throw new Error('publish_recovery_required');
         const existing = this.#read(key);
         if (existing?.discarded || existing && existing.value.intent !== intent) throw new Error('publish_key_conflict');
@@ -289,11 +338,12 @@ export class SandboxPublisher {
         await sql.query(`INSERT INTO v2.action_intents(scope_id,goal_id,plan_id,task_id,run_id,action_id,body)
           VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...delivery.slice(0, 6), { ...body, path, logicalActionId: key, state: 'recorded' }]);
         await sql.query(`INSERT INTO v2.delivery_attempts
-          (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,body,lease_id,lease_epoch)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,1,$8,$9,$10)`, [...delivery, body, binding.leaseId, binding.leaseEpoch]);
+          (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,body,lease_id,lease_epoch,g5_publish_fenced)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,1,$8,$9,$10,$11)`, [...delivery, body, binding.leaseId, binding.leaseEpoch, Boolean(cancellation)]);
         return work;
       }, undefined, fence);
     } catch (error) {
+      if (error instanceof AttemptCancelled) return finishCancellation();
       // A verified stop can close an expired lease even when its mutation fence never opened.
       const replay = existingDenial();
       if (replay) return replay;
@@ -314,6 +364,7 @@ export class SandboxPublisher {
     let branchPresent = false;
     try {
       completed = await leases.withMutation(binding, async (guard, sql) => {
+        await assertNotCancelled(sql);
         if (store.readDiffDenial(binding, attemptId)) throw new Error('publish_recovery_required');
         const saved = store.read(binding, attemptId);
         store.assertEvidence(binding, saved.evidenceRef, current.stop);
@@ -328,6 +379,11 @@ export class SandboxPublisher {
           await assertBase();
           await assertApproval(sql);
           await guard.assertHeld();
+          if (cancellation) {
+            await markDispatch();
+            await assertApproval(sql);
+            await guard.assertHeld();
+          }
           this.#ledger(db => db.prepare('UPDATE g5_publish SET push_dispatched=1 WHERE key=?').run(key));
           await dispatchResponse(() => remote.push(root, ref, null, sha));
           observation = await observe(remote, sha);
@@ -340,6 +396,11 @@ export class SandboxPublisher {
           if (await remote.readRef(ref) !== sha) throw new Error('publish_readback_conflict');
           await assertApproval(sql);
           await guard.assertHeld();
+          if (cancellation) {
+            await markDispatch();
+            await assertApproval(sql);
+            await guard.assertHeld();
+          }
           this.#ledger(db => db.prepare('UPDATE g5_publish SET pull_dispatched=1 WHERE key=?').run(key));
           await dispatchResponse(() => remote.createPull(head, base));
           observation = await observe(remote, sha);
@@ -348,6 +409,7 @@ export class SandboxPublisher {
         return observation.result;
       }, undefined, fence);
     } catch (error) {
+      if (error instanceof AttemptCancelled) return finishCancellation();
       const replay = existingDenial();
       if (replay) return replay;
       if (error instanceof WorkflowProjectionLag) return { status: 'blocked', reason: error.message };

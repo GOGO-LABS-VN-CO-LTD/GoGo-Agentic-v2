@@ -513,6 +513,34 @@ void test('G5S1-F-14 stalled supervisor sequence triggers heartbeat stop before 
   assert.equal(polls, 8, 'progress resets staleness; three consecutive stale reads stop the workload');
 });
 
+void test('F-03 one failed cancellation read leaves the attempt running until a cancel is observed', async t => {
+  let heartbeat = 0;
+  const h = harness(t, { heartbeat: () => ++heartbeat });
+  const proc = await running(h);
+  let reads = 0;
+  const stopped = await h.lifecycle.supervise(proc, undefined, () => {
+    if (++reads === 1) return Promise.reject(new Error('read unavailable'));
+    return Promise.resolve(true);
+  });
+  assert.ok('trigger' in stopped && stopped.trigger === 'cancel');
+  assert.equal(stopped.result.outcome, 'verified_stopped');
+  assert.equal(reads, 2);
+});
+
+void test('F-03 cancellation polling fails closed after three consecutive read errors', async t => {
+  let heartbeat = 0;
+  const h = harness(t, { heartbeat: () => ++heartbeat });
+  const proc = await running(h);
+  let reads = 0;
+  const stopped = await h.lifecycle.supervise(proc, undefined, () => {
+    if (++reads === 3) return Promise.resolve(false);
+    return Promise.reject(new Error('read unavailable'));
+  });
+  assert.ok('trigger' in stopped && stopped.trigger === 'heartbeat');
+  assert.equal(stopped.result.outcome, 'verified_stopped');
+  assert.equal(reads, 6, 'a successful read resets the consecutive failure count');
+});
+
 void test('G5S1-F-02 cleanup in the created window fences a concurrent start', async t => {
   const h = harness(t);
   const restarted = new ProcessLifecycle(h.fake.client, h.slots, h.inventory, h.config);

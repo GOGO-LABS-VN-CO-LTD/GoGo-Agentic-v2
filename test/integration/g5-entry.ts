@@ -1,3 +1,6 @@
+import { readdir, readFile } from 'node:fs/promises';
+import { InventoryRecordSchema } from '../../src/execution/internal/inventory.ts';
+import type { ExecutionRequest } from '../../src/contracts/execution.ts';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -38,6 +41,24 @@ import { fields } from './temporal-fixture.ts';
 const schedulerGateVariants = ['verify_before_lease', 'verify_before_launch', 'verify_before_publish',
   'dependency_before_lease', 'verify_at_lease_transaction', 'verify_at_release', 'completed_before_lease',
   'usage_before_publish', 'usage_before_release'] as const;
+
+export async function assertG5CancellationStop(inventory: string, request: ExecutionRequest, uncertain: boolean) {
+  const files = (await readdir(inventory)).filter(file => file.endsWith('.json'));
+  assert.equal(files.length, 1);
+  const record = InventoryRecordSchema.parse(JSON.parse(await readFile(join(inventory, files[0]!), 'utf8')));
+  assert.equal(record.attemptId, request.attemptId);
+  assert.equal(record.sessionId, request.sessionId);
+  assert.deepEqual(record.path, request.path);
+  assert.ok(record.identity);
+  if (uncertain) {
+    assert.equal(record.phase, 'quarantined');
+    assert.partialDeepStrictEqual(record.stop, { outcome: 'stop_unconfirmed', identity: record.identity });
+  } else {
+    assert.equal(record.phase, 'released');
+    assert.partialDeepStrictEqual(record.stop, { outcome: 'verified_stopped', identity: record.identity,
+      observation: { hostProcesses: 0, exited: true, removed: true } });
+  }
+}
 
 export const g5EntryVariants = ['host_preload', 'host_preload_unsafe_diff', 'host_preload_probe_lost', 'host_preload_descendant', 'publish', 'revoked', 'unsafe_diff', 'unconfirmed_stop', 'credential_cleanup',
   'provider_busy', 'moved_head', 'interrupted_cleanup', 'revoked_at_claim', 'expired_publish', 'interrupted_claim',

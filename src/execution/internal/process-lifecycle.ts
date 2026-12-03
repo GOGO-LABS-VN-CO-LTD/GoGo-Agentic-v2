@@ -15,6 +15,7 @@ import type { ProviderSlots, Turn } from '../../launcher/slots.ts';
 import { readCli } from '../../reasoning/receipt.ts';
 import { WorkflowProjectionLag } from '../policy.ts';
 import type { Admission } from '../policy.ts';
+import { AttemptCancelled } from './attempt-cancellation.ts';
 import { attestProcView, hostProcessProbe } from './host-processes.ts';
 import type { GuestProcessProbe } from './host-processes.ts';
 import type { ExecutionInventory, InventoryRecord } from './inventory.ts';
@@ -51,6 +52,7 @@ export type LifecycleConfig = {
 };
 export type StartSpec = { tenant: string; argv: readonly string[]; workspace?: {
   root: string; credentialRef: string; worktreeGitLink: string; beginLaunch?(): Promise<void>; assertHeld(): Promise<void>;
+  withLaunch?<T>(dispatch: () => T): Promise<T>;
   withHeld<T>(dispatch: () => Promise<T>): Promise<T>;
 } };
 type Attach = Awaited<ReturnType<DockerClient>>;
@@ -58,6 +60,7 @@ export type RunningProcess = { readonly identity: ProcessIdentity; readonly turn
 export type StartOutcome = { kind: 'busy' } | { kind: 'running'; process: RunningProcess } | { kind: 'ended'; result: StopResult };
 export type Usage = { status: 'reported'; raw: unknown } | { status: 'pending'; reason: 'unavailable' | 'not_reported' | 'lost_response' | 'pending_reconciliation' };
 export type Finished = { result: StopResult; output: string; stderr: string; usage: Usage };
+type CompletionFence = (recordCompletion: () => void) => Promise<void>;
 
 const inspectSchema = z.array(z.object({
   Id: containerIdSchema, Image: imageIdSchema, Name: z.string(),
@@ -294,10 +297,26 @@ export class ProcessLifecycle {
       labels: { [SLOT_LABEL]: nonce, [ATTEMPT_LABEL]: request.attemptId }, user: `${SUPERVISOR_UID}:${SUPERVISOR_UID}`,
       entrypoint: supervisor, command, running, networkMode: 'none', workdir: '/repo', memory: 512 * 1024 * 1024,
       tmpfs, mounts: [{ type: 'bind', source: workspace!.root, destination: '/repo', rw: true }, ...credentials!.mounts] });
-    const created = await this.docker(['create', '--init', '--name', name, '--label', `${SLOT_LABEL}=${nonce}`,
-      '--label', `${ATTEMPT_LABEL}=${request.attemptId}`, ...controls, '--memory=512m', '--network=none',
-      ...Object.entries(tmpfs).flatMap(([path, options]) => ['--tmpfs', `${path}:${options}`]),
-      ...workspaceArgs, this.config.image, ...command], { timeout: limits.verifyMs });
+    let createDispatched = false;
+    const create = () => {
+      createDispatched = true;
+      const result = this.docker(['create', '--init', '--name', name, '--label', `${SLOT_LABEL}=${nonce}`,
+        '--label', `${ATTEMPT_LABEL}=${request.attemptId}`, ...controls, '--memory=512m', '--network=none',
+        ...Object.entries(tmpfs).flatMap(([path, options]) => ['--tmpfs', `${path}:${options}`]),
+        ...workspaceArgs, this.config.image, ...command], { timeout: limits.verifyMs });
+      void result.catch(() => undefined);
+      return { result };
+    };
+    // Fence the dispatch itself. The daemon response can arrive after the transaction releases the Goal.
+    const creation = workspace?.withLaunch ? await workspace.withLaunch(create).catch((error: unknown) => {
+      if (createDispatched) throw error;
+      return null;
+    }) : create();
+    if (!creation) {
+      return { kind: 'ended', result: await this.#cleanupCredentials(nonce)
+        ? await this.#neverStarted(record, null) : await this.#quarantine(record, 'release_failed', null, null) };
+    }
+    const created = await creation.result;
     let containerId = created.code === 0 && !created.interrupted ? containerIdSchema.safeParse(created.output.trim()).data ?? null : null;
     if (!containerId) {
       // Only a daemon create rejection plus an empty lookup rules out a late create.
@@ -321,10 +340,19 @@ export class ProcessLifecycle {
     // Cancellation inside the create/start window reconciles the created container.
     if (!admission.active()) return { kind: 'ended', result: await this.#removeUnstarted(record, containerId) };
     // Durable before dispatch: a restart that finds this phase never assumes the run did not start.
-    record = this.#advanceHeld(record, { phase: 'start_dispatched', startDispatched: true });
-    // The attach client outlives the run deadline; supervise() enforces the deadline itself. A
-    // client that exits (or is killed) is not proof of anything, so only a completed attach counts.
-    const exited = this.docker(['start', '--attach', containerId], { timeout: limits.runMs + limits.graceMs + 2 * limits.verifyMs });
+    const start = (id: string) => {
+      record = this.#advanceHeld(record, { phase: 'start_dispatched', startDispatched: true });
+      const exited = this.docker(['start', '--attach', id], { timeout: limits.runMs + limits.graceMs + 2 * limits.verifyMs });
+      void exited.catch(() => undefined);
+      return { exited };
+    };
+    // Do not await the attach while holding the launch fence.
+    const started = workspace?.withLaunch ? await workspace.withLaunch(() => start(containerId)).catch((error: unknown) => {
+      if (record.startDispatched) throw error;
+      return null;
+    }) : start(containerId);
+    if (!started) return { kind: 'ended', result: await this.#removeUnstarted(record, containerId) };
+    const { exited } = started;
     let settled = false;
     void exited.then(result => { settled = !result.interrupted; }, () => {});
     const deadline = Date.now() + limits.startMs;
@@ -415,16 +443,17 @@ export class ProcessLifecycle {
   // containment identity, signal the matched group, escalate to a containment kill after the grace
   // period, require exit readback of the same container, removal readback and an empty host
   // process inventory before the receipt and release.
-  async #terminate(record: InventoryRecord, identity: ProcessIdentity, first: 'INT' | 'TERM', completed = false): Promise<StopResult> {
+  async #terminate(record: InventoryRecord, identity: ProcessIdentity, first: 'INT' | 'TERM', completed = false,
+    withCompletion?: CompletionFence): Promise<StopResult> {
     if (!record.worktreeGitLink) return this.#terminateHeld(record, identity, first, completed);
     const result = await this.inventory.withStopLock(record.slotNonce,
-      () => this.#terminateHeld(this.#record(identity), identity, first, completed));
+      () => this.#terminateHeld(this.#record(identity), identity, first, completed, withCompletion));
     if (!result) throw new Error('execution_stop_busy');
     return result;
   }
 
   async #terminateHeld(record: InventoryRecord, identity: ProcessIdentity, first: 'INT' | 'TERM',
-    completed: boolean): Promise<StopResult> {
+    completed: boolean, withCompletion?: CompletionFence): Promise<StopResult> {
     const limits = this.#limits;
     if (!record.identity || canonicalDigest(record.identity) !== canonicalDigest(identity)) {
       return this.#quarantine(record, 'identity_mismatch', identity.containerId, identity);
@@ -484,8 +513,13 @@ export class ProcessLifecycle {
       const exitCode = observed.State.ExitCode >= 0 && observed.State.ExitCode <= 255 ? observed.State.ExitCode : 255;
       const previousCompletion = record.exitObserved?.containerId === id && record.exitObserved.publishReady;
       const publishReady = record.worktreeGitLink && (completed || previousCompletion) && requestedSignal === 'none' && exitCode === 0;
-      record = this.#write(record, { phase: 'exited', exitObserved: { containerId: id, exitCode, signals: { requestedSignal, signalDelivery, killed },
-        ...(publishReady && { publishReady: true }) } });
+      const recordExit = () => {
+        record = this.#write(record, { phase: 'exited', exitObserved: {
+          containerId: id, exitCode, signals: { requestedSignal, signalDelivery, killed },
+          ...(publishReady && { publishReady: true }) } });
+      };
+      if (publishReady && !previousCompletion && withCompletion) await withCompletion(recordExit);
+      else recordExit();
       const removed = await this.docker(['container', 'rm', '--force', id], { timeout: limits.verifyMs });
       if (removed.code !== 0 || removed.interrupted) return this.#quarantine(record, 'removal_unconfirmed', id, identity);
     }
@@ -520,10 +554,10 @@ export class ProcessLifecycle {
   }
 
   // Natural completion: the attach client exiting is not proof, so the full stop protocol applies.
-  async finish(running: RunningProcess): Promise<Finished> {
+  async finish(running: RunningProcess, withCompletion?: CompletionFence): Promise<Finished> {
     const attach = await running.exited;
     const result = await this.#terminate(this.#record(running.identity), running.identity, 'TERM',
-      !attach.interrupted && attach.code === 0);
+      !attach.interrupted && attach.code === 0, withCompletion);
     const output = attach.interrupted ? '' : attach.output;
     return { result, output: redactOutput(output), stderr: redactOutput(attach.interrupted ? '' : attach.stderr ?? ''),
       usage: attach.interrupted ? { status: 'pending', reason: 'lost_response' }
@@ -532,15 +566,34 @@ export class ProcessLifecycle {
 
   // Liveness and run deadline supervision. A supervisor the kernel reports stopped or missing for
   // several polls, the deadline or cancellation stops the run.
-  async supervise(running: RunningProcess, cancel: AbortSignal): Promise<Finished | { result: StopResult; trigger: 'cancel' | 'deadline' | 'heartbeat' }> {
+  async supervise(running: RunningProcess, cancel?: AbortSignal, readCancellation?: () => Promise<boolean>,
+    withCompletion?: CompletionFence): Promise<Finished | { result: StopResult; trigger: 'cancel' | 'deadline' | 'heartbeat' }> {
     let settled = false;
     void running.exited.then(result => { settled = !result.interrupted; }, () => {});
     const deadline = Date.parse(running.identity.startedAt) + this.#limits.runMs;
     let stale = 0;
+    let cancellationReadFailures = 0;
     let lastBeat = 0;
     for (;;) {
-      if (settled) return this.finish(running);
-      if (cancel.aborted) return { result: await this.stop(running), trigger: 'cancel' };
+      let cancelled: boolean | undefined;
+      try {
+        cancelled = await readCancellation?.();
+        cancellationReadFailures = 0;
+      } catch {
+        cancellationReadFailures++;
+      }
+      if (cancel?.aborted || cancelled === true) return { result: await this.stop(running), trigger: 'cancel' };
+      if (cancellationReadFailures >= STALE_POLLS) return { result: await this.stop(running), trigger: 'heartbeat' };
+      if (settled) {
+        if (cancellationReadFailures > 0) {
+          await delay(this.#limits.heartbeatMs);
+          continue;
+        }
+        try { return await this.finish(running, withCompletion); } catch (error) {
+          if (!(error instanceof AttemptCancelled)) throw error;
+          return { result: await this.stop(running), trigger: 'cancel' };
+        }
+      }
       if (Date.now() > deadline) return { result: await this.stop(running), trigger: 'deadline' };
       const state = await this.state(running.identity.containerId);
       const beat = state?.supervisor?.heartbeat;
@@ -551,6 +604,15 @@ export class ProcessLifecycle {
       if (stale >= STALE_POLLS && !settled) return { result: await this.stop(running), trigger: 'heartbeat' };
       await delay(this.#limits.heartbeatMs);
     }
+  }
+
+  async reconcileCancelled(nonce: string): Promise<void> {
+    await this.inventory.withStopLock(nonce, async () => {
+      const record = this.inventory.read(nonce);
+      if (record?.phase !== 'running' || !record.identity || record.hostId !== this.config.hostId
+          || record.bootId !== this.config.bootId || record.daemonId !== this.config.daemonId) return;
+      await this.#terminateHeld(record, record.identity, 'TERM', false);
+    });
   }
 
   async reconcileFinished(nonce: string): Promise<void> {

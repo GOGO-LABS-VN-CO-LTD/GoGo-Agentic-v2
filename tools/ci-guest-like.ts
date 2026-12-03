@@ -66,24 +66,60 @@ measure() {
   status=0
   output=$("$@" 2>&1) || status=$?
   printf '%s exit=%s output=%s\n' "$label" "$status" "$output"
-  if [ "$status" -ne 0 ]; then failed=1; fi
 }
-predicate() {
-  if [ "$status" -ne 0 ]; then printf UNAVAILABLE
-  elif [ "$output" = "$1" ]; then printf PASS
-  else printf FAIL
+check() {
+  if [ "$status" -ne 0 ]; then verdict=UNAVAILABLE
+  elif "$@"; then verdict=PASS
+  else verdict=FAIL
   fi
+  printf '%s verdict=%s\n' "$label" "$verdict"
+  if [ "$verdict" != PASS ]; then failed=1; fi
+}
+link_is_down() {
+  printf '%s\n' "$output" | awk -v device="$1" '
+    $1 ~ /^[0-9]+:$/ && $2 ~ /:$/ {
+      name = $2
+      sub(/(@[^:]+)?:$/, "", name)
+      if (name == device && $3 ~ /^<([[:alnum:]_]+(,[[:alnum:]_]+)*)?>$/ &&
+          $3 !~ /[<,](UP|LOWER_UP)[,>]/) down = 1
+    }
+    END { exit !(NR == 1 && down) }
+  '
+}
+no_ip_addresses() {
+  printf '%s\n' "$output" | awk '$3 == "inet" || $3 == "inet6" { found = 1 } END { exit found }'
 }
 measure 'command -v ip' command -v ip
+check true
 measure 'readlink /proc/self/ns/net' readlink /proc/self/ns/net
+check true
 measure 'ls /sys/class/net' ls /sys/class/net
-links=$(predicate lo)
+has_loopback=0
+has_unknown=0
+tunnels=
+if [ "$status" -eq 0 ]; then
+  while IFS= read -r interface; do
+    case "$interface" in
+      lo) has_loopback=1 ;;
+      erspan0|gre0|gretap0|ip6gre0|ip6tnl0|sit0|tunl0) tunnels="$tunnels $interface" ;;
+      *) has_unknown=1 ;;
+    esac
+  done <<EOF
+$output
+EOF
+fi
+check test "$has_loopback:$has_unknown" = 1:0
+for interface in $tunnels; do
+  measure "ip -o link show dev $interface" ip -o link show dev "$interface"
+  check link_is_down "$interface"
+  measure "ip -o addr show dev $interface" ip -o addr show dev "$interface"
+  check no_ip_addresses
+done
 measure 'ip -4 route show' ip -4 route show
-ipv4=$(predicate '')
+check test -z "$output"
 measure 'ip -6 route show default' ip -6 route show default
-ipv6=$(predicate '')
-printf 'predicate loopback-only=%s ipv4-empty=%s ipv6-default-empty=%s\n' "$links" "$ipv4" "$ipv6"
-test "$failed" -eq 0 && test "$links" = PASS && test "$ipv4" = PASS && test "$ipv6" = PASS`;
+check test -z "$output"
+test "$failed" -eq 0`;
 
 const admissionEnv = [
   'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=/home/admission',

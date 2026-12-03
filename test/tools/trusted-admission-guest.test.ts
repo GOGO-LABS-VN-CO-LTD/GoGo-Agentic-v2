@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import type { SpawnSyncReturns } from 'node:child_process';
 import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -171,6 +170,43 @@ void test('GOGO-82 a supervisor step that cannot start reports its name and exit
   assert.throws(() => guestResult(fixture.sha, checkGate, fixture.status(), ''), /did not confirm/);
 });
 
+function gateFixtureInput(head: string): ReturnType<typeof gateInput> {
+  const policyText = readFileSync(new URL(`../../${policyPath}`, import.meta.url), 'utf8');
+  const policy = policySchema.parse(JSON.parse(policyText));
+  const roster = selectRoster(policy, 'v2');
+  const policyDigest = hash(policyText);
+  const revision = 'a'.repeat(40);
+  const request: ReturnType<typeof gateInput>['request'] = {
+    schemaVersion, roster, controller: { runId: 1, attempt: 1 }, nonce: hash('fixture nonce'),
+    binding: {
+      repositoryId: 1, pullRequest: 230, target: 'develop', baseSha: revision, mergeBaseSha: revision,
+      candidateSha: head, policySha: revision, policyVersion: policy.version, policyDigest,
+      targetDigest: policyDigest, proposedDigest: policyDigest, policyChanged: false, scope: 'v2',
+      rosterDigest: rosterDigest(roster),
+    },
+  };
+  return {
+    request, slot: 'v2', record: {
+      executor: { runId: 2, attempt: 1 }, requestArtifact: {
+        ...request.controller, artifactId: 1, contentDigest: hash(JSON.stringify(request)),
+      }, nonce: request.nonce, checkRunId: 1, slot: 'v2',
+    },
+  };
+}
+
+function runGateFixture(dir: string, destination: string, head: string, fixture: object, readGuest: string) {
+  return spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), '--input-type=module', '-e', [
+    'import assert from "node:assert/strict";',
+    'import { readFileSync } from "node:fs";',
+    `import { runGate, captureGuestTap } from ${JSON.stringify(gate.href)};`,
+    'const { input, fixture } = JSON.parse(readFileSync(0, "utf8"));',
+    `runGate(process.argv[1], () => input, request => ${readGuest});`,
+  ].join('\n'), destination], {
+    cwd: dir, env: { ...process.env, PATH: `${join(dir, 'bin')}${delimiter}${inheritedPath}` },
+    input: JSON.stringify({ input: gateFixtureInput(head), fixture }), encoding: 'utf8', timeout: 15_000,
+  });
+}
+
 void test('GOGO-82 a failing gate command appends a failure line and never the success receipt', t => {
   const fixture = guestFixture(t);
   installCommand(fixture.dir, 'npm', [
@@ -186,13 +222,9 @@ void test('GOGO-82 a failing gate command appends a failure line and never the s
   assert.equal(status, `admission-v1 ${fixture.sha} fail:gate:3\n`);
   assert.equal(tap, 'gate output stays on the TAP port\n');
 
-  const policyText = readFileSync(new URL(`../../${policyPath}`, import.meta.url), 'utf8');
-  const policy = policySchema.parse(JSON.parse(policyText));
-  const roster = selectRoster(policy, 'v2');
-  const policyDigest = hash(policyText);
-  const revision = 'a'.repeat(40);
   const generic = 'Admission error: Guest supervisor did not confirm successful execution at the requested SHA';
   const diagnostic = 'Admission error: slot=v2 step=gate exit=3';
+  const revision = 'a'.repeat(40);
   const cases = [
     { name: 'matching SHA', head: fixture.sha, status, expected: diagnostic },
     { name: 'CRLF', head: fixture.sha, status: status.replace('\n', '\r\n'), expected: diagnostic },
@@ -201,29 +233,9 @@ void test('GOGO-82 a failing gate command appends a failure line and never the s
     { name: 'extra serial line', head: fixture.sha, status: status + tap, expected: generic },
   ];
   for (const [index, entry] of cases.entries()) {
-    const request: ReturnType<typeof gateInput>['request'] = {
-      schemaVersion, roster, controller: { runId: 1, attempt: 1 }, nonce: hash('fixture nonce'),
-      binding: {
-        repositoryId: 1, pullRequest: 230, target: 'develop', baseSha: revision, mergeBaseSha: revision,
-        candidateSha: entry.head, policySha: revision, policyVersion: policy.version, policyDigest,
-        targetDigest: policyDigest, proposedDigest: policyDigest, policyChanged: false, scope: 'v2',
-        rosterDigest: rosterDigest(roster),
-      },
-    };
-    const input: ReturnType<typeof gateInput> = {
-      request, slot: 'v2', record: {
-        executor: { runId: 2, attempt: 1 }, requestArtifact: {
-          ...request.controller, artifactId: 1, contentDigest: hash(JSON.stringify(request)),
-        }, nonce: request.nonce, checkRunId: 1, slot: 'v2',
-      },
-    };
     const destination = join(fixture.dir, `gate-record-${index}`);
-    const executor: SpawnSyncReturns<string> = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), '--input-type=module', '-e', [
-      'import { readFileSync } from "node:fs";',
-      `import { runGate } from ${JSON.stringify(gate.href)};`,
-      'const { input, status, tap } = JSON.parse(readFileSync(0, "utf8"));',
-      'runGate(process.argv[1], () => input, request => ({ head: request.binding.candidateSha, status, tap }));',
-    ].join('\n'), destination], { input: JSON.stringify({ input, status: entry.status, tap }), encoding: 'utf8' });
+    const executor = runGateFixture(fixture.dir, destination, entry.head, { status: entry.status, tap },
+      '({ head: request.binding.candidateSha, status: fixture.status, tap: fixture.tap })');
     assert.ifError(executor.error);
     assert.equal(executor.status, 1, entry.name);
     assert.equal(existsSync(destination), false, entry.name);
@@ -239,6 +251,54 @@ void test('GOGO-82 an unvalidated seed head never reaches the status port', t =>
   assert.equal(fixture.status(), 'admission-v1 unknown fail:seed:1\n', result.stderr);
   assert.equal(result.status, 1, result.stderr);
 });
+
+const qemuCases = [
+  { name: 'exit 7', command: 'process.exit(7);', outcome: 'nonzero-exit', exitStatus: 7, signal: null },
+  { name: 'signal', command: 'process.kill(process.pid, "SIGTERM");', outcome: 'signal', exitStatus: null, signal: 'SIGTERM' },
+  { name: 'timeout', command: 'setTimeout(() => process.exit(7), 2_500);',
+    outcome: 'ETIMEDOUT', exitStatus: null, signal: 'SIGKILL', timeout: 1_000 },
+  { name: 'success', command: '', outcome: 'success', exitStatus: 0, signal: null },
+] as const;
+
+for (const scenario of qemuCases) {
+  void test(`GOGO-314 QEMU diagnostic through runGate for ${scenario.name}`, t => {
+    const dir = scratch(t);
+    const destination = join(dir, 'gate-record');
+    const head = 'b'.repeat(40);
+    const tap = 'TAP version 13\n1..1\nok 1 - private serial marker\n';
+    const stderrMarker = 'private stderr marker';
+    installCommand(dir, 'qemu-system-x86_64', [
+      `#!${process.execPath}`,
+      'const { writeFileSync } = require("node:fs");',
+      `writeFileSync(1, ${JSON.stringify(tap)});`,
+      `writeFileSync(2, ${JSON.stringify(stderrMarker)});`,
+      `writeFileSync("status", ${JSON.stringify(`admission-v1 ${head} 0\n`)});`,
+      scenario.command,
+    ].join('\n'));
+    const result = runGateFixture(dir, destination, head, {
+      tap, timeout: 'timeout' in scenario ? scenario.timeout : undefined,
+    }, `{
+      const tap = captureGuestTap(process.cwd(), fixture.timeout);
+      assert.equal(tap, fixture.tap);
+      return { head: request.binding.candidateSha, status: readFileSync('status', 'utf8'), tap };
+    }`);
+    const success = scenario.exitStatus === 0;
+    assert.ifError(result.error);
+    assert.equal(result.status, success ? 0 : 1, result.stderr);
+    assert.equal(existsSync(join(destination, 'manifest.json')), success);
+    assert.equal(readFileSync(join(dir, 'status'), 'utf8'), `admission-v1 ${head} 0\n`);
+    assert.equal(result.stdout, '');
+    assert.doesNotMatch(result.stderr, /private (serial|stderr) marker/);
+    const [diagnostic, ...rest] = result.stderr.split('\n');
+    const match = /^Admission QEMU: outcome=([a-zA-Z-]+) qemuElapsedMs=(\d+) exitStatus=(-?\d+|null) signal=(SIG[A-Z0-9]+|null)$/.exec(diagnostic ?? '');
+    assert.ok(match, `Missing bounded QEMU diagnostic: ${result.stderr}`);
+    assert.equal(match[1], scenario.outcome);
+    assert.ok(Number.isSafeInteger(Number(match[2])) && Number(match[2]) >= 0);
+    assert.equal(match[3], String(scenario.exitStatus));
+    assert.equal(match[4], String(scenario.signal));
+    assert.deepEqual(rest, success ? [''] : ['Admission error: Admission guest host command failed', '']);
+  });
+}
 
 void test('TA2-F-04 stops the guest before an oversized serial producer reaches completion', t => {
   const dir = scratch(t);
@@ -261,6 +321,7 @@ void test('TA2-F-04 stops the guest before an oversized serial producer reaches 
     cwd: dir, env: { ...process.env, PATH: `${join(dir, 'bin')}${delimiter}${inheritedPath}` }, encoding: 'utf8',
   });
   assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /^Admission QEMU: outcome=success qemuElapsedMs=\d+ exitStatus=0 signal=null\nAdmission QEMU: outcome=ENOBUFS qemuElapsedMs=\d+ exitStatus=null signal=SIGKILL\n$/);
   assert.equal(existsSync(join(dir, 'producer-finished')), false);
   assert.equal(existsSync(join(dir, 'tap')), false);
 });

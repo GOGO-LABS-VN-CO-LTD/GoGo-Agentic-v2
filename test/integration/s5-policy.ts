@@ -2438,10 +2438,12 @@ export async function schedulerClaimCatalogCase(admin: ConnectionPool) {
       has_column_privilege('v2_app',$1,'disposition','INSERT') AS insert_disposition,
       has_column_privilege('v2_app',$1,'disposition','UPDATE') AS update_disposition,
       has_column_privilege('v2_app',$1,'expires_at','INSERT') AS insert_deadline,
-      has_column_privilege('v2_app',$1,'request_id','INSERT') AS insert_request
+      has_column_privilege('v2_app',$1,'request_id','INSERT') AS insert_request,
+      has_column_privilege('v2_app',$1,'verified_stop_digest','UPDATE') AS update_stop,
+      has_column_privilege('v2_app',$1,'run_id','INSERT') AS insert_run
       FROM pg_class WHERE oid=$1::regclass`, [table])).rows,
     [{ relrowsecurity: true, relforcerowsecurity: true, insert_disposition: false, update_disposition: false,
-      insert_deadline: false, insert_request: true }]);
+      insert_deadline: false, insert_request: true, update_stop: false, insert_run: false }]);
     await client.query('SET LOCAL ROLE v2_app');
     await client.query('SAVEPOINT claim_write');
     await assert.rejects(client.query("INSERT INTO v2.scheduler_claims (disposition) VALUES ('abandoned')"),

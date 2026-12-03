@@ -942,6 +942,10 @@ export class Commands {
       command.kind === 'workflow_block' ? null : resuming || (head.recovery_readback && (mutation.control?.kind === 'resume' || mutation.control?.kind === 'finish_cancel')) ? event.sequence : head.workflow_resume_sequence ?? null,
     ]);
     if (updated.rowCount !== 1) return deny('revision_conflict');
+    if (command.kind === 'apply_replan' && command.decision.impact === 'material') {
+      await sql.query('SELECT v2.supersede_scheduler_claims($1,$2,$3,$4,$5,$6)',
+        [...keys, head.plan_id, mutation.planId, mutation.scopeEpoch, command.decision.decisionId]);
+    }
     if (cancellingIntake) {
       const cleared = await sql.query('UPDATE v2.goal_heads SET intake_digest=NULL WHERE scope_id=$1 AND goal_id=$2', keys);
       if (cleared.rowCount !== 1) return deny('incomplete_goal_intake');

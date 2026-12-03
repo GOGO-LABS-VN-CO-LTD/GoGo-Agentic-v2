@@ -183,6 +183,14 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           Object.assign(lease, { state: parameters?.[4], body: parameters?.[5] });
           return [lease];
         }
+        if (statement.includes('v2.bind_scheduler_claim(')) {
+          if (!saved || saved.request_id !== parameters?.[4] || saved.disposition !== 'active' || !lease) return [{ bound: false }];
+          saved.disposition = 'leased';
+          return [{ bound: true }];
+        }
+        if (statement.includes('v2.reconcile_scheduler_claim(')) return [];
+        if (statement.includes('AS pre_lease')) return saved?.request_id === parameters?.[1] && saved
+          ? [{ ...saved, pre_lease: saved.disposition === 'active' && saved.unexpired === true && !lease }] : [];
         if (statement.includes('FROM v2.leases')) return lease ? [lease] : [];
         if (statement.includes('INSERT INTO v2.executions')) {
           execution = { body: parameters?.[5] };

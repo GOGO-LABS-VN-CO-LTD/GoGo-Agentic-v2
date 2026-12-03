@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
-import type { AgentExecution, Approval, Goal, PlanVersion, ReplanDecision } from '../../src/contracts/domain.ts';
+import type { AgentExecution, Approval, Goal, Lease, PlanVersion, ReplanDecision } from '../../src/contracts/domain.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { ReplanEvidence } from '../../src/contracts/replan.ts';
 import type { GoalPath, TaskPath } from '../../src/contracts/scope.ts';
@@ -213,7 +213,7 @@ export async function schedulerFixture(admin: ConnectionPool, app: ConnectionPoo
 type Fixture = Awaited<ReturnType<typeof schedulerFixture>>;
 
 // Observe the server's lock graph so the test releases the barrier only after both sessions arrive.
-async function blockedSessions(sql: Sql, expected: number) {
+export async function blockedSessions(sql: Sql, expected: number) {
   const deadline = Date.now() + 5_000;
   let count: number;
   do {
@@ -371,10 +371,39 @@ export async function schedulerClaimCases(t: TestContext, admin: ConnectionPool,
     assert.equal(await f.scheduler.admit(f.workerContext, claim), true);
     const prepare = await queue.prepareReplacement();
     const apply = await prepare();
+    const run = { ...claim.path, executionRunId: randomUUID() };
+    const leaseId = 'replan-held-lease';
+    const lease: Lease = { version: 1, path: run, leaseId, holder: f.workerContext.principal.subject,
+      worktreeId: isolation.worktreeId, epoch: 1, scopeEpoch: claim.scopeEpoch, state: 'held',
+      acquiredAt: decidedAt, expiresAt: '2999-01-01T00:00:00Z' };
+    const execution: AgentExecution = { version: 1, path: run, agentId: 'agent', planDigest: claim.planDigest,
+      scopeEpoch: claim.scopeEpoch, state: 'running', leaseEpoch: lease.epoch, sessionId: f.workerContext.sessionId,
+      isolation: { ...isolation, scope: run.scope, leaseId }, invocationId: 'replan-held-invocation',
+      fixRoundId: null, requestedModel: model, servedModel: null };
+    const readHistory = () => withConnection(admin, sql => sql.query(
+      'SELECT disposition FROM v2.scheduler_claims WHERE (scope_id,request_id)=($1,$2)',
+      [scopeKey(claim.path.scope), claim.requestId]));
+    const keys = [...goalKey(run), run.planId, run.taskId, run.executionRunId];
+    // Model a persisted 0056 attempt with no exact claim binding. Commands still has to reconcile it.
+    await withConnection(admin, client => transaction(client, async sql => {
+      await sql.query('INSERT INTO v2.executions(scope_id,goal_id,plan_id,task_id,run_id,body) VALUES ($1,$2,$3,$4,$5,$6)',
+        [...keys, execution]);
+      await sql.query(`INSERT INTO v2.leases
+        (scope_id,goal_id,plan_id,task_id,run_id,worktree_id,lease_id,epoch,scope_epoch,state,expires_at,body)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+      [...keys, lease.worktreeId, leaseId, lease.epoch, lease.scopeEpoch, lease.state, lease.expiresAt, lease]);
+    }));
+    await assert.rejects(apply(), /replan_effect_reconciliation_required/);
+    assert.deepEqual((await readHistory()).rows, [{ disposition: 'active' }]);
+    await withConnection(admin, sql => sql.query("UPDATE v2.leases SET state='released',body=$3 WHERE (scope_id,lease_id)=($1,$2)",
+      [keys[0], leaseId, { ...lease, state: 'released' }]));
     const replacement = await apply();
     assert.equal(replacement.tasks[0]?.path.taskId, claim.path.taskId);
     assert.equal(await f.claim([queue.planBinding], 'after-replace'), null);
     assert.equal(await f.scheduler.admit(f.workerContext, claim), false, 'admitted the old claim after material replacement');
+    assert.deepEqual((await readHistory()).rows, [{ disposition: 'superseded' }]);
+    await apply();
+    assert.deepEqual((await readHistory()).rows, [{ disposition: 'superseded' }]);
   });
   await t.test('F-01 committed verify blocks claim and admission while the projection lags', async () => {
     const queue = await f.queue('verify-pending', [[], []]);

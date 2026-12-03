@@ -6,7 +6,7 @@ import { ExecutionRequestSchema, sandboxPublishArguments } from '../contracts/ex
 import type { ExecutionRequest, StopResult } from '../contracts/execution.ts';
 import { GrantRefSchema } from '../contracts/expansion.ts';
 import type { TenantContext } from '../contracts/identity.ts';
-import { id, sameScope, sameSubject, SubjectSchema } from '../contracts/scope.ts';
+import { deny, id, sameScope, sameSubject, SubjectSchema } from '../contracts/scope.ts';
 import { loadPlan, readGoalHead } from '../persistence/commands.ts';
 import { PolicyDenied, PolicyGate, PolicyProofDenied, PrincipalBroker } from '../persistence/policy.ts';
 import { scopeKey } from '../persistence/postgres.ts';
@@ -249,12 +249,23 @@ export function configureExecution(deployment: ExecutionDeployment): void {
           throw error;
         }
       };
-      const leases = new WorkspaceLeaseCoordinator(principals.transactions, context, stops, store);
+      const leases = new WorkspaceLeaseCoordinator(principals.transactions, context, stops, store, [], {
+        ...cancellation,
+        async bindClaim(sql) {
+          if (!await cancellation.bindClaim(sql)) throw new PolicyProofDenied('current_owner_approval_required');
+        },
+      });
       const publish = { write, target, binding: bound, attemptId: expected.attemptId, leases, store,
         cancellation, assertApproval: (sql: Sql) => currentApprovalIn(sql, context),
         runSql: <T>(work: (sql: Sql) => Promise<T>) => principals.transactions.run(context, { purpose: 'execution', action: 'read' }, work) };
       const root = registry.authorizeFor(path.scope, bound).worktreeRoot;
       let prior = recordedAttempt();
+      if (prior?.phase === 'released') {
+        await publish.runSql(async sql => {
+          if ((await cancellation.lockGoal(sql)).rowCount !== 1) return deny('goal_unavailable');
+          await cancellation.reconcileClaim(sql);
+        });
+      }
       if (prior?.phase === 'running' && await isCancelled(context)) {
         await lifecycle.reconcileCancelled?.(prior.slotNonce);
         prior = inventory.read(prior.slotNonce) ?? undefined;

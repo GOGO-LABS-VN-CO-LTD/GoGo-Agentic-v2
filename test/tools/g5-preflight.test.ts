@@ -109,13 +109,16 @@ async function fixture(t: TestContext) {
   const commissionPath = join(root, 'commission.json');
   const doctorPath = join(root, 'doctor.json');
   const home = join(root, 'runtime-home');
-  const vmDisk = join(home, '.colima/_lima/colima-g5rt');
+  const instance = join(home, '.colima/_lima/colima-g5rt');
+  const vmDisk = join(dirname(instance), '_disks/colima-g5rt');
   const work = join(home, 'work');
   const preload = join(root, 'offline.mjs');
-  for (const path of [vmDisk, work, commission.custody.directory, dirname(commission.custody.witness),
+  for (const path of [instance, vmDisk, work, commission.custody.directory, dirname(commission.custody.witness),
     dirname(commission.custody.keyFile), dirname(commission.temporal.configFile)]) {
     await fs.mkdir(path, { recursive: true, mode: 0o700 });
   }
+  await fs.writeFile(join(vmDisk, 'datadisk'), '');
+  await fs.symlink(instance, join(vmDisk, 'in_use_by'), 'dir');
   const write = (path: string, value: string | Buffer) => fs.writeFile(path, value, { mode: 0o600 });
   const save = () => Promise.all([write(commissionPath, JSON.stringify(commission)), write(doctorPath, JSON.stringify(doctor))]);
   const logins = {
@@ -164,7 +167,7 @@ async function fixture(t: TestContext) {
       syncBuiltinESMExports();
     });
   };
-  return { root, commission, doctor, commissionPath, doctorPath, vmDisk, work, write, save, args, cli, pilot, asRuntime };
+  return { root, commission, doctor, commissionPath, doctorPath, instance, vmDisk, work, write, save, args, cli, pilot, asRuntime };
 }
 
 async function snapshot(root: string) {
@@ -293,7 +296,7 @@ void test('preflight rejects a valid directory outside the work roots when it is
   await f.save();
   await fs.mkdir(other, { mode: 0o700 });
   await fs.symlink(other, alias, 'dir');
-  for (const disk of [other, alias]) {
+  for (const disk of [other, alias, f.instance]) {
     const results = await preflight([f.commissionPath, f.doctorPath, disk], noProbe);
     assert.deepEqual(results.find(result => result.name === 'host_pgdata'),
       { status: 'FAIL', name: 'host_pgdata', reason: 'vm_disk_profile_mismatch' });
@@ -311,14 +314,41 @@ void test('preflight rejects a valid directory outside the work roots when it is
   assert.equal(statusOf(results, 'postgres'), 'PASS');
 });
 
+void test('preflight requires the g5rt data disk attachment and private Colima directories', async t => {
+  const f = await fixture(t);
+  f.asRuntime();
+  const marker = join(f.vmDisk, 'in_use_by');
+  const image = join(f.vmDisk, 'datadisk');
+  const other = join(dirname(f.instance), 'colima-other');
+  await fs.mkdir(other, { mode: 0o700 });
+  const status = async () => statusOf(await preflight(f.args, noProbe), 'host_pgdata');
+  await fs.unlink(marker);
+  assert.equal(await status(), 'BLOCKED');
+  await fs.symlink(other, marker, 'dir');
+  assert.equal(await status(), 'BLOCKED');
+  await fs.unlink(marker);
+  await fs.symlink(f.instance, marker, 'dir');
+  await fs.unlink(image);
+  assert.equal(await status(), 'BLOCKED');
+  await fs.symlink(f.commission.custody.keyFile, image);
+  assert.equal(await status(), 'BLOCKED');
+  await fs.unlink(image);
+  await fs.writeFile(image, '');
+  const lima = dirname(f.instance);
+  for (const dir of [f.vmDisk, dirname(f.vmDisk), f.instance, lima, dirname(lima)]) {
+    await fs.chmod(dir, 0o755);
+    assert.equal(await status(), 'BLOCKED', dir);
+    await fs.chmod(dir, 0o700);
+  }
+});
+
 void test('preflight blocks credentials when the VM disk overlaps a work root', async t => {
   const f = await fixture(t);
   f.asRuntime();
   const execWork = join(f.root, 'executor-work');
-  const dispatchWork = join(f.vmDisk, 'dispatch-work');
   const runtimeDisk = join(f.work, 'runtime-disk');
   const alias = join(f.root, 'disk-alias');
-  for (const path of [execWork, dispatchWork, runtimeDisk]) await fs.mkdir(path, { mode: 0o700 });
+  for (const path of [execWork, runtimeDisk]) await fs.mkdir(path, { mode: 0o700 });
   await fs.symlink(f.vmDisk, alias, 'dir');
   const realpath = fs.realpath;
   t.mock.method(fs, 'realpath', (path: string) => realpath(path === '/Users/gogo-exec/work' ? execWork : path));
@@ -328,12 +358,14 @@ void test('preflight blocks credentials when the VM disk overlaps a work root', 
     const results = await preflight([f.commissionPath, f.doctorPath, disk], noProbe);
     assert.equal(statusOf(results, 'host_pgdata'), 'FAIL');
   }
-  f.doctor.dispatch.worktreeRoot = dispatchWork;
-  await f.save();
-  for (const disk of [f.vmDisk, alias]) {
-    const results = await preflight([f.commissionPath, f.doctorPath, disk], noProbe);
-    assert.deepEqual(results.find(result => result.name === 'host_pgdata'),
-      { status: 'FAIL', name: 'host_pgdata', reason: 'vm_disk_overlaps_work_or_invalid_work_root' });
+  for (const root of [f.vmDisk, f.instance]) {
+    f.doctor.dispatch.worktreeRoot = join(root, 'dispatch-work');
+    await f.save();
+    for (const disk of [f.vmDisk, alias]) {
+      const results = await preflight([f.commissionPath, f.doctorPath, disk], noProbe);
+      assert.deepEqual(results.find(result => result.name === 'host_pgdata'),
+        { status: 'FAIL', name: 'host_pgdata', reason: 'vm_disk_overlaps_work_or_invalid_work_root' });
+    }
   }
 });
 
@@ -347,7 +379,7 @@ void test('custody excludes the VM disk and both work roots through parent alias
   syncBuiltinESMExports();
 
   const alias = join(f.root, 'alias');
-  for (const root of [f.work, execWork, f.vmDisk]) {
+  for (const root of [f.work, execWork, f.vmDisk, f.instance]) {
     const protectedDirectory = join(root, 'protected');
     await fs.mkdir(protectedDirectory, { mode: 0o700 });
     await fs.symlink(root, alias, 'dir');

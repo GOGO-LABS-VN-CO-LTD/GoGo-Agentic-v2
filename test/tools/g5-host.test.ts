@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 
@@ -20,7 +20,8 @@ function fixture(t: TestContext) {
   const outside = join(root, 'gogo-exec');
   const repo = join(home, 'release');
   const runtime = join(home, 'g5');
-  const vmDisk = join(home, '.colima/_lima/colima-g5rt');
+  const instance = join(home, '.colima/_lima/colima-g5rt');
+  const vmDisk = join(dirname(instance), '_disks/colima-g5rt');
   const bootstrap = join(runtime, 'bootstrap');
   const secrets = join(runtime, 'secrets');
   const temporal = join(runtime, 'temporal');
@@ -29,10 +30,12 @@ function fixture(t: TestContext) {
   const commission = join(runtime, 'commission.json');
   const witness = join(runtime, 'witness.json');
   const socketDir = join(home, '.colima/g5rt');
-  for (const path of [vmDisk, bootstrap, secrets, temporal, outside, socketDir, join(repo, 'deploy/g5/host'),
+  for (const path of [instance, vmDisk, bootstrap, secrets, temporal, outside, socketDir, join(repo, 'deploy/g5/host'),
     join(repo, 'deploy/g5/temporal'), join(repo, 'src/temporal'), join(repo, 'node_modules/@temporalio/client')]) {
-    mkdirSync(path, { recursive: true });
+    mkdirSync(path, { recursive: true, mode: 0o700 });
   }
+  writeFileSync(join(vmDisk, 'datadisk'), '');
+  symlinkSync(instance, join(vmDisk, 'in_use_by'), 'dir');
 
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(join(socketDir, 'docker.sock'), '');
@@ -143,7 +146,7 @@ export const Connection = { lazy(options) {
     assert.doesNotMatch(output, /fixture-secret/u);
     return { status: result.status, output, events, docker };
   }
-  return { run, root, pg, savePg, vmDisk, bootstrap, secrets, outside, config, configure, dynamic, yaml, stagedPgSecret };
+  return { run, root, pg, savePg, instance, vmDisk, bootstrap, secrets, outside, config, configure, dynamic, yaml, stagedPgSecret };
 }
 
 void test('prepare refuses custody escapes and rejects drift before sending any credential', t => {
@@ -197,11 +200,58 @@ void test('prepare emits owner and ACL checks and revokes PUBLIC inside the reco
     assert.match(statement, /BEGIN;\s+SELECT NOT datallowconn AS closed,\s+pg_get_userbyid\(datdba\) = :'store' AND \(datallowconn OR datacl IS NULL\)/u);
     assert.match(statement, /\\if :valid\s+\\else\s+\\echo[^\n]+\s+SELECT 1\/0;\s+\\endif\s+\\if :closed\s+REVOKE CONNECT, TEMPORARY ON DATABASE :"store" FROM PUBLIC;\s+ALTER DATABASE :"store" ALLOW_CONNECTIONS true;\s+\\endif\s+COMMIT;/u);
   }
-  assert.ok(result.output.includes('HOST_PGDATA=' + f.vmDisk));
+  assert.ok(result.output.split('\n').includes('HOST_PGDATA=' + f.vmDisk));
   assert.equal(result.docker.some(([verb, subcommand, ...args]) => ['create', 'start'].includes(verb!) ||
     (verb === 'volume' && subcommand === 'create' && args.some(arg => [pgdataVolume, pgSecretVolume].includes(arg)))), false);
   assert.equal(result.events.some(([kind, name]) => kind === 'stage' && name === 'pg-superuser.password'), false);
   assert.ok(result.docker.some(([verb, subcommand, name]) => verb === 'volume' && subcommand === 'rm' && name === 'schema-volume'));
+});
+
+void test('host kit rejects a missing or mismatched data disk attachment and loose parent permissions', t => {
+  const f = fixture(t);
+  const marker = join(f.vmDisk, 'in_use_by');
+  const image = join(f.vmDisk, 'datadisk');
+  function rejected(operation: 'prepare' | 'start-temporal', reason: RegExp) {
+    const result = f.run(operation);
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, reason);
+    assert.doesNotMatch(result.output, /^HOST_PGDATA=/mu);
+    assert.equal(result.events.some(([kind]) => ['psql', 'stage'].includes(kind)), false);
+  }
+  rmSync(marker);
+  rejected('prepare', /cannot verify the data disk attached to the g5rt instance/u);
+  symlinkSync(f.outside, marker, 'dir');
+  rejected('start-temporal', /cannot verify the data disk attached to the g5rt instance/u);
+  rmSync(marker);
+  symlinkSync(f.instance, marker, 'dir');
+  rmSync(image);
+  rejected('prepare', /cannot verify the data disk attached to the g5rt instance/u);
+  writeFileSync(image, '');
+  chmodSync(dirname(f.vmDisk), 0o755);
+  rejected('prepare', /Colima disk directories must be owned by gogo-runtime with mode 0700/u);
+});
+
+void test('prepare requires SCRAM on every loopback PostgreSQL client call', t => {
+  const result = fixture(t).run('prepare', { PGREQUIREAUTH: 'password' });
+  assert.equal(result.status, 0, result.output);
+  const calls = result.events.flatMap(([kind, args]) => kind === 'psql' && Array.isArray(args) ? [args] : []);
+  assert.deepEqual(calls.map(args => args[args.indexOf('-U') + 1]), [
+    pgLogin, pgLogin, pgLogin, pgLogin, 'temporal_persistence_probe', pgLogin, 'temporal_visibility_probe',
+  ]);
+  for (const [requireAuth, ...args] of calls) {
+    assert.equal(requireAuth, 'scram-sha-256');
+    assert.equal(args[args.indexOf('-h') + 1], '127.0.0.1');
+    assert.match(args[args.indexOf('-d') + 1]!, /^require_auth=scram-sha-256 dbname=\w+$/u);
+  }
+  const readiness = result.docker.find(args => args.includes('pg_isready'));
+  assert.deepEqual(readiness?.slice(0, 5), ['exec', '-e', 'PGREQUIREAUTH=scram-sha-256', 'pg', 'pg_isready']);
+});
+
+void test('prepare rejects an old PostgreSQL client before any password connection', t => {
+  const result = fixture(t).run('prepare', { FIXTURE_PSQL_VERSION: '15.12' });
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /libpq 16 or later/u);
+  assert.equal(result.events.some(([kind]) => kind === 'psql'), false);
 });
 
 void test('prepare rejects invalid bootstrap password metadata on initialized PGDATA before using PG', t => {

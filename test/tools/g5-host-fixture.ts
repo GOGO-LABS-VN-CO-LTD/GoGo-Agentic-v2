@@ -222,6 +222,11 @@ switch (command) {
     assert.deepEqual(args, ['status', '--profile', 'g5rt']);
     break;
   case 'psql':
+    if (args[0] === '--version') {
+      console.log(`psql (PostgreSQL) ${process.env.FIXTURE_PSQL_VERSION ?? '16.0'}`);
+      break;
+    }
+    log('psql', [process.env.PGREQUIREAUTH ?? '', ...args]);
     if (args.includes('-c')) {
       console.log('1.0');
     } else {

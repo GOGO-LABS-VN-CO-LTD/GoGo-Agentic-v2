@@ -161,6 +161,9 @@ start() {
 }
 
 pg_admin() {
+  admin_db=$1
+  shift
+  # Explicit require_auth makes an older linked libpq reject the connection.
   # Confirm Mac loopback reaches this cluster before any administrative SQL.
   {
     cat <<'SQL'
@@ -172,7 +175,8 @@ SELECT system_identifier::text = :'cluster_id' AS correct_cluster FROM pg_catalo
 \endif
 SQL
     cat
-  } | psql -X -W -v ON_ERROR_STOP=1 -v cluster_id="$cluster_id" \
+  } | PGREQUIREAUTH=scram-sha-256 psql -X -W -v ON_ERROR_STOP=1 -v cluster_id="$cluster_id" \
+    -d "require_auth=scram-sha-256 dbname=$admin_db" \
     -h 127.0.0.1 -p "$G5_PG_PORT" -U "$G5_BOOTSTRAP_LOGIN" "$@"
 }
 
@@ -181,9 +185,21 @@ pg_settings() {
   node -e 'const p = process.argv[1]; process.exit(/^[1-9][0-9]{0,4}$/.test(p) && Number(p) <= 65535 ? 0 : 1)' -- "$G5_PG_PORT" ||
     fail 'invalid PG loopback port'
   [ "$G5_PG_PORT" != 7233 ] || fail '7233 is reserved for Temporal'
-  host_pgdata="$HOME/.colima/_lima/colima-$profile"
-  [ "$(CDPATH='' cd -- "$host_pgdata" && pwd -P)" = "$host_pgdata" ] ||
-    fail 'cannot resolve the g5rt VM disk directory'
+  colima_home="$HOME/.colima"
+  lima="$colima_home/_lima"
+  instance="$lima/colima-$profile"
+  host_pgdata="$lima/_disks/colima-$profile"
+  uid=$(id -u)
+  for disk_dir in "$colima_home" "$lima" "$lima/_disks" "$instance" "$host_pgdata"; do
+    [ -d "$disk_dir" ] && [ ! -L "$disk_dir" ] &&
+      [ "$(stat -f '%u:%Lp' "$disk_dir")" = "$uid:700" ] ||
+      fail 'Colima disk directories must be owned by gogo-runtime with mode 0700'
+  done
+  [ "$(CDPATH='' cd -- "$host_pgdata" && pwd -P)" = "$host_pgdata" ] &&
+    [ -f "$host_pgdata/datadisk" ] && [ ! -L "$host_pgdata/datadisk" ] &&
+    [ -L "$host_pgdata/in_use_by" ] &&
+    [ "$(CDPATH='' cd -- "$host_pgdata/in_use_by" && pwd -P)" = "$instance" ] ||
+    fail 'cannot verify the data disk attached to the g5rt instance'
   pg_volume=g5rt-pgdata
   pg_secret=g5rt-pgsecret
   pg_dest=/var/lib/postgresql/data
@@ -252,6 +268,9 @@ prepare() {
   ' -- "$G5_RUNTIME_DB" ||
     fail 'invalid runtime DB name'
   command -v psql >/dev/null || fail 'install the release PostgreSQL client'
+  psql_version=$(LC_ALL=C psql --version) || fail 'read the host PostgreSQL client version'
+  printf '%s\n' "$psql_version" | awk '$1 == "psql" && $2 == "(PostgreSQL)" && $3 + 0 >= 16 { supported = 1 } END { exit !supported }' ||
+    fail 'host PostgreSQL client requires psql and libpq 16 or later for SCRAM enforcement'
   [ -t 2 ] || fail 'use an interactive terminal for PostgreSQL password prompts'
   pg_settings
   secrets=$(runtime_dir "$TEMPORAL_SECRETS_DIR") || exit 1
@@ -297,7 +316,8 @@ prepare() {
   start pg
   check_pg true
   attempts=0
-  until d exec pg pg_isready -q -h 127.0.0.1 -p 5432 -d postgres -U "$G5_BOOTSTRAP_LOGIN"; do
+  until d exec -e PGREQUIREAUTH=scram-sha-256 pg pg_isready \
+    -q -h 127.0.0.1 -p 5432 -d postgres -U "$G5_BOOTSTRAP_LOGIN"; do
     attempts=$((attempts + 1))
     [ "$attempts" -lt 60 ] || fail 'PG readiness timeout'
     sleep 1
@@ -308,7 +328,7 @@ prepare() {
   case "$cluster_id" in ''|*[!0-9]*) fail 'cannot identify the pinned PostgreSQL cluster' ;; esac
 
   # Validate existing roles and database ACLs before making any database changes.
-  pg_admin -d postgres -v runtime_db="$G5_RUNTIME_DB" <<'SQL'
+  pg_admin postgres -v runtime_db="$G5_RUNTIME_DB" <<'SQL'
 SELECT current_setting('server_version_num')::integer BETWEEN 170000 AND 179999
   AND EXISTS (SELECT FROM pg_available_extensions WHERE name='vector')
   AND NOT EXISTS (SELECT FROM pg_database WHERE datname=:'runtime_db'
@@ -334,7 +354,7 @@ SELECT format('CREATE DATABASE %I', :'runtime_db')
 SQL
 
   for store in temporal_persistence temporal_visibility; do
-    pg_admin -d postgres -v store="$store" <<'SQL'
+    pg_admin postgres -v store="$store" <<'SQL'
 SET password_encryption = 'scram-sha-256';
 SELECT NOT EXISTS (SELECT FROM pg_database WHERE datname=:'store') AS missing \gset
 \if :missing
@@ -383,7 +403,7 @@ SQL
   ) || fail 'Temporal schema setup failed; check secret custody and both datastores'
   for store in temporal_persistence temporal_visibility; do
     probe="${store}_probe"
-    pg_admin -d "$store" -v store="$store" -v probe="$probe" <<'SQL'
+    pg_admin "$store" -v store="$store" -v probe="$probe" <<'SQL'
 SET password_encryption = 'scram-sha-256';
 SELECT NOT EXISTS (SELECT FROM pg_roles WHERE rolname=:'probe') AS missing \gset
 \if :missing
@@ -411,7 +431,8 @@ SELECT has_database_privilege(:'probe', current_database(), 'CONNECT')
   SELECT 1/0;
 \endif
 SQL
-    version=$(psql -XAt -W -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$G5_PG_PORT" -U "$probe" -d "$store" \
+    version=$(PGREQUIREAUTH=scram-sha-256 psql -XAt -W -v ON_ERROR_STOP=1 \
+      -h 127.0.0.1 -p "$G5_PG_PORT" -U "$probe" -d "require_auth=scram-sha-256 dbname=$store" \
       -c 'SELECT curr_version FROM public.schema_version WHERE db_name=current_database()')
     node -e 'process.exit(/^[1-9][0-9]*[.][0-9]+$/.test(process.argv[1]) ? 0 : 1)' -- "$version" ||
       fail "$probe did not read a schema version"

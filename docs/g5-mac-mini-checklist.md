@@ -175,10 +175,17 @@ port, ACL và hai schema version. Đối chiếu dữ liệu trước và sau l�
 ## 3. Preflight, commission, Temporal, doctor
 
 **`gogo-runtime`.** Cần hai config đã điền, pin đã cài và biến
-`HOST_PGDATA` là thư mục đĩa VM trên Mac do `prepare` in ra và Owner
-xác minh. Với profile `g5rt`, dùng `/Users/gogo-runtime/.colima/_lima/colima-g5rt`.
-Thư mục đĩa VM phải tách khỏi các work root, kể cả khi phân giải symlink.
-Giữ denial journal, witness và HMAC key ngoài thư mục đĩa VM.
+`HOST_PGDATA` là thư mục chứa file `datadisk` do `prepare` in ra và Owner
+xác minh. Trên Colima 0.10.3, profile `g5rt` lưu `/var/lib/docker` (gồm các
+volume PGDATA, PG secret và Temporal config) trên đĩa tại
+`/Users/gogo-runtime/.colima/_lima/_disks/colima-g5rt/datadisk`.
+Dùng `/Users/gogo-runtime/.colima/_lima/_disks/colima-g5rt` cho `HOST_PGDATA`.
+Symlink `in_use_by` trong thư mục này phải phân giải về instance
+`/Users/gogo-runtime/.colima/_lima/colima-g5rt`, nơi chứa đĩa OS.
+Từ `.colima` xuống hai thư mục đĩa, mỗi thư mục phải thuộc `gogo-runtime`
+và có mode `0700`. Preflight đối chiếu `HOST_PGDATA` sau khi phân giải symlink
+và kiểm tra cả hai thư mục đĩa tách khỏi các work root. Giữ custody, denial
+journal, witness và HMAC key ngoài cả hai thư mục đĩa, kể cả qua symlink.
 Preflight cần cửa sổ bootstrap login để đọc PG17, `pg_available_extensions` và quyền `PUBLIC` của
 hai database Temporal trước khi role G5 được cấp. Preflight trả `FAIL postgres
 temporal_public_access` nếu còn `CONNECT` hoặc `TEMPORARY`, và `BLOCKED postgres
@@ -187,7 +194,7 @@ output chứa secret do commission render, tách khỏi JSON và các file passw
 đầu vào.
 
 ```sh
-: "${HOST_PGDATA:?đường dẫn tuyệt đối tới thư mục đĩa VM g5rt trên Mac}"
+: "${HOST_PGDATA:?đường dẫn tuyệt đối tới thư mục chứa datadisk của g5rt}"
 npm run g5:preflight -- "$COMMISSION_CONFIG" "$DOCTOR_CONFIG" "$HOST_PGDATA"
 ```
 

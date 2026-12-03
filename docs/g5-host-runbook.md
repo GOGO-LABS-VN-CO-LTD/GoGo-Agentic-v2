@@ -338,9 +338,12 @@ jq -e --arg sha "$SHA" '.stop == "verified_stopped" and .hostProcesses == 0 and 
 ```
 
 Sau publish thật, lease có thể đã `released` trong khi claim vẫn ở `leased`.
-Hiện chưa có writer production ghi execution `succeeded`, nên task kế tiếp
-chưa tự tiến. Giữ [#290](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/issues/290)
-mở cho phần còn thiếu này.
+Từ migration 0059, `reconcile` cho request v2 cần DSN `control` của
+`gogo-runtime`. Sau khi remote readback khớp, CLI dùng login `g5_control`,
+đặt effective role `v2_app` và gọi `v2.complete_claim` trong worker session.
+Writer ghi digest của published receipt và remote readback cùng với trạng thái
+`succeeded` của execution và claim trong một transaction. Nếu mất response,
+chạy lại `reconcile` với cùng request. Với manifest v1, CLI chỉ trả readback.
 
 Chuyển `request.json` và `publish.json` sang thư mục evidence trên máy Owner.
 Owner chạy readback độc lập với lượt `reconcile` trên host. Đặt `E` trỏ tới

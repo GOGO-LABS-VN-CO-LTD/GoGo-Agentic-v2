@@ -47,19 +47,14 @@ async function currentPlan(sql: Sql, context: TenantContext, queue: Queue) {
   return { plan, approvalId: approval.approvalId };
 }
 
-export async function completedTasks(sql: Sql, plan: PlanVersion, expectedDigest: string, taskId?: string) {
+export async function completedTasks(sql: Sql, plan: PlanVersion, expectedDigest: string) {
   const executions = await sql.query(`SELECT e.body FROM v2.executions e
-    LEFT JOIN v2.scheduler_claims c ON
+    JOIN v2.scheduler_claims c ON
       (e.scope_id,e.goal_id,e.plan_id,e.task_id)=(c.scope_id,c.goal_id,c.plan_id,c.task_id)
-      AND c.disposition<>'abandoned'
+      AND c.disposition='succeeded'
     WHERE (e.scope_id,e.goal_id,e.plan_id)=($1,$2,$3) AND e.body->>'state'='succeeded'
-      AND ($4::text IS NULL OR e.task_id=$4)
-      AND (c.request_id IS NULL OR (c.disposition='active' AND NOT EXISTS (
-        SELECT 1 FROM v2.leases legacy
-        WHERE (legacy.scope_id,legacy.goal_id,legacy.plan_id,legacy.task_id)=(c.scope_id,c.goal_id,c.plan_id,c.task_id)
-      )) OR (c.disposition IN ('leased','released') AND
-        (e.run_id,e.body->>'sessionId',e.body->>'leaseEpoch',e.body#>>'{isolation,leaseId}',e.body#>>'{isolation,worktreeId}') =
-        (c.run_id,c.session_id,c.lease_epoch::text,c.lease_id,c.worktree_id)))`, [...goalKey(plan.path), plan.path.planId, taskId ?? null]);
+      AND (e.run_id,e.body->>'sessionId',e.body->>'leaseEpoch',e.body#>>'{isolation,leaseId}',e.body#>>'{isolation,worktreeId}') =
+        (c.run_id,c.session_id,c.lease_epoch::text,c.lease_id,c.worktree_id)`, [...goalKey(plan.path), plan.path.planId]);
   const completed = new Set(plan.planning.replan?.carried.map(item => item.path.taskId));
   for (const row of executions.rows) {
     const run = AgentExecutionSchema.parse(row.body);
@@ -68,6 +63,13 @@ export async function completedTasks(sql: Sql, plan: PlanVersion, expectedDigest
     }
   }
   return completed;
+}
+
+export async function taskReady(sql: Sql, plan: PlanVersion, expectedDigest: string, taskId: string) {
+  const task = plan.tasks.find(item => item.path.taskId === taskId);
+  if (!task) return false;
+  const completed = await completedTasks(sql, plan, expectedDigest);
+  return !completed.has(taskId) && task.dependencies.every(dependency => completed.has(dependency));
 }
 
 async function nextTask(sql: Sql, plan: PlanVersion, expectedDigest: string) {
@@ -122,9 +124,11 @@ export class Scheduler {
         const { claim: prior } = found;
         const queue = queues.find(queue => samePlan(queue.path, prior.path)
           && queue.planDigest === prior.planDigest && queue.scopeEpoch === prior.scopeEpoch);
-        if (!queue || (await currentPlan(sql, context, queue))?.approvalId !== prior.approvalId) return null;
+        if (!queue || !found.preLease) return null;
+        const current = await currentPlan(sql, context, queue);
+        if (current?.approvalId !== prior.approvalId || !await taskReady(sql, current.plan, prior.planDigest, prior.path.taskId)) return null;
         await this.checkClaim?.(sql);
-        return found.preLease ? prior : null;
+        return prior;
       }
 
       const ordered = queues.toSorted((a, b) => a.path.goalId < b.path.goalId ? -1 : 1);
@@ -173,8 +177,7 @@ export class Scheduler {
       const { claim: saved } = found;
       if (!sameTask(saved.path, claim.path) || saved.planDigest !== claim.planDigest
           || saved.scopeEpoch !== claim.scopeEpoch || saved.approvalId !== claim.approvalId) return false;
-      const completed = await completedTasks(sql, current.plan, claim.planDigest, claim.path.taskId);
-      if (completed.has(claim.path.taskId)) return false;
+      if (!await taskReady(sql, current.plan, claim.planDigest, claim.path.taskId)) return false;
       await this.checkClaim?.(sql);
       return true;
     });

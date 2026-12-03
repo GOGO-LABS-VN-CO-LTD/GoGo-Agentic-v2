@@ -865,6 +865,10 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
             hostProcesses: 0, preparedSha: published.sha, published });
           const remote = await invoke(['--import', driver], { ...hostEnv, ...hostB }, 'reconcile', ...replacementArgs);
           assert.partialDeepStrictEqual(remote, { attemptId: requestB.attemptId, preparedSha: published.sha, published });
+          assert.deepEqual((await query(`SELECT c.disposition, e.body->>'state' AS state
+            FROM v2.scheduler_claims c JOIN v2.executions e USING (scope_id,goal_id,plan_id,task_id,run_id)
+            WHERE (c.scope_id,c.request_id)=($1,$2)`, [key, requestB.claimRequestId])).rows,
+          [{ disposition: 'succeeded', state: 'succeeded' }]);
           const counts = z.object({ launches: z.literal(1), pushes: z.literal(1), pulls: z.literal(1) }).parse(await readJson(effects));
           subtest.diagnostic(JSON.stringify({ ...counts, releasedLeases: 1, deliveries: 1, attemptId: requestB.attemptId,
             stop: 'verified_stopped', published, replay: 'same_receipt' }));

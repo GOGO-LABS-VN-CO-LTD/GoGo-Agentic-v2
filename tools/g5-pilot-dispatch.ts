@@ -23,7 +23,7 @@ import { Recovery } from '../src/persistence/journal.ts';
 import type { FileDenialJournal } from '../src/persistence/journal.ts';
 import { PolicyAdmin, PolicyGate } from '../src/persistence/policy.ts';
 import type { PrincipalBroker } from '../src/persistence/principal-broker.ts';
-import { scopeKey, withConnection } from '../src/persistence/postgres.ts';
+import { ConnectionBroker, scopeKey, withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../src/persistence/postgres.ts';
 import { gogoGoal, OwnerReview } from '../src/planning/review-ingress.ts';
 import { isDispatchableGoalHead, Scheduler } from '../src/scheduler/claim.ts';
@@ -267,7 +267,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   if (attemptVerb) {
     const attempt = settings.attempt;
     requirePilot(attempt, 'attempt_config');
-    const [{ attemptIds, attestAttempt, checkExecutionBinding, exportAttempt, isolationFor, readAttempt, readReceipt, reconcileAttempt },
+    const [{ attemptIds, attestAttempt, checkExecutionBinding, exportAttempt, isolationFor, readAttempt, readReceipt, reconcileAttempt, verifyRemoteReceipt },
       { G5ManifestSchema, G5WorkerProofSchema }] = await Promise.all([
       import('./g5-pilot-attempt.ts'), import('../src/entry/g5-attempt-contracts.ts'),
     ]);
@@ -307,7 +307,13 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
         }));
         if (verb === 'receipt') return receipt;
         requirePilot(runtime.attempt?.readRemote, 'remote_readback_unavailable');
-        return permitted('remote_readback', () => reconcileAttempt(settings, previous, pilotTarget, receipt, runtime.attempt!.readRemote!));
+        const readRemote = runtime.attempt.readRemote;
+        if (stored.legacy) {
+          const { ref } = await permitted('remote_readback', () => verifyRemoteReceipt(settings, previous, pilotTarget, receipt, readRemote));
+          return { ...receipt, ref };
+        }
+        return permitted('remote_readback', () => reconcileAttempt(settings, previous, pilotTarget, receipt, readRemote,
+          async work => new ConnectionBroker(await host.control(), host.journal, true, config).run(context, executionRead, work)));
       }
     }
 

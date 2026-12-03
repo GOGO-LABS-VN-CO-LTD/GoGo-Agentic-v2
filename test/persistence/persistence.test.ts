@@ -32,6 +32,18 @@ void test('G3 migrations follow the launcher and Goal recovery migrations', asyn
   }
 });
 
+void test('#290 stop authority forces RLS and scopes key access by environment', async () => {
+  const sql = await readFile(new URL('../../migrations/0057_scheduler_claim_lifecycle.sql', import.meta.url), 'utf8');
+  const statements = sql.split(';').map(statement => statement.trim().replace(/\s+/g, ' '));
+  for (const mode of ['ENABLE', 'FORCE']) {
+    assert.ok(statements.includes(`ALTER TABLE v2.g5_stop_authority ${mode} ROW LEVEL SECURITY`), mode);
+  }
+  const policies = statements.filter(statement => /^CREATE POLICY \w+ ON v2\.g5_stop_authority /.test(statement));
+  assert.equal(policies.length, 2);
+  assert.ok(policies.some(policy => policy.endsWith("FOR SELECT TO v2_owner USING (environment_id = v2.setting('environment'))")));
+  assert.ok(policies.some(policy => policy.endsWith('FOR INSERT TO v2_provision WITH CHECK ( environment_id = (SELECT d.environment_id FROM v2.deployment d WHERE d.singleton) )')));
+});
+
 void test('V2-014 preserves the S2 recovery cut when registering S3', async () => {
   assert.deepEqual(migrations.slice(migrations.indexOf('0026_policy.sql')), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
     '0030_notice_openrouter.sql', '0031_brain_turn_records.sql', '0032_brain_snapshots.sql',

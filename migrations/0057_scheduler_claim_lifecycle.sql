@@ -31,6 +31,14 @@ CREATE TABLE v2.g5_stop_authority (
 );
 REVOKE ALL ON v2.g5_stop_authority FROM PUBLIC;
 GRANT INSERT ON v2.g5_stop_authority TO v2_provision;
+ALTER TABLE v2.g5_stop_authority ENABLE ROW LEVEL SECURITY;
+ALTER TABLE v2.g5_stop_authority FORCE ROW LEVEL SECURITY;
+CREATE POLICY g5_stop_authority_owner_read ON v2.g5_stop_authority
+  FOR SELECT TO v2_owner USING (environment_id = v2.setting('environment'));
+CREATE POLICY g5_stop_authority_provision_insert ON v2.g5_stop_authority
+  FOR INSERT TO v2_provision WITH CHECK (
+    environment_id = (SELECT d.environment_id FROM v2.deployment d WHERE d.singleton)
+  );
 
 -- Unbound 0056 claims stay active and fenced if there is any lease history.
 -- Only pre-lease abandonment allows another request for the same logical task.

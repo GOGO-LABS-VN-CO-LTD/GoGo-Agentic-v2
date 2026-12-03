@@ -310,11 +310,34 @@ class SideDoorContract(unittest.TestCase):
     def test_caller_mutation_journal_refuses_mutating_readback(self):
         for row in side["ROWS"]:
             for method, path in (("DELETE", "/api/v1/search/history"), ("GET", "/api/v1/search/unapproved")):
-                with self.subTest(row=row, method=method):
-                    changes = {phase: {"method": method, "path": path} for phase in ("foreign", "foreign-impact")}
-                    value, served, cell = self.caller_mutation(row, changes=changes)
-                    recorded = self.recorded_mutation_pass(row, value, cell)
-                    self.assertEqual(self.verify_mutation(row, value, served, cell, recorded), "cell_binding")
+                for phases in (("foreign", "foreign-impact"), ("owner-before", "owner-after")):
+                    with self.subTest(row=row, method=method, path=path, phases=phases):
+                        changes = {phase: {"method": method, "path": path} for phase in phases}
+                        value, served, cell = self.caller_mutation(row, changes=changes)
+                        recorded = self.recorded_mutation_pass(row, value, cell)
+                        self.assertEqual(self.verify_mutation(row, value, served, cell, recorded), "cell_binding")
+
+    def test_caller_mutation_journal_uses_classified_get_owner_status(self):
+        for row in side["ROWS"]:
+            with self.subTest(row=row):
+                value, served, cell = self.caller_mutation(row)
+                value["operations"][0]["owner"] = [204]
+                recorded = self.recorded_mutation_pass(row, value, cell)
+                self.assertEqual(self.verify_mutation(row, value, served, cell, recorded), ("pass", None))
+
+    def test_caller_mutation_journal_fails_when_only_the_victim_is_deleted(self):
+        for row in side["ROWS"]:
+            with self.subTest(row=row):
+                value, served, cell = self.caller_mutation(
+                    row, bodies={"foreign-impact": "foreignMarker", "owner-after": "[]"})
+                op, readback = value["operations"]
+                verdict = judge(op, cell["facts"], expect=cell["expect"], readback=readback)
+                self.assertEqual((verdict["verdict"], verdict["code"]), ("fail", "owner_readback_lost"))
+                recorded = self.recorded_mutation_pass(row, value, cell)
+                self.assertEqual(self.verify_mutation(row, value, served, cell, recorded), "journal_verdict_mismatch")
+                failed = {**BOUND, "row": row, "contractDigest": side["digest"](value),
+                          "verdict": "fail", "code": "side_door_cell_failed"}
+                self.assertEqual(self.verify_mutation(row, value, served, cell, failed), ("fail", "side_door_cell_failed"))
 
     def test_caller_mutation_journal_refuses_unapproved_204_readback(self):
         for row in side["ROWS"]:

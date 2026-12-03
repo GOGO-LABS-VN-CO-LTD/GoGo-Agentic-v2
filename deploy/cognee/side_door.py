@@ -314,7 +314,7 @@ def judge_cell(op, facts, expect, bound, acl_proof=None, *, readback=None):
                 or item["requestDigest"] != anchor["requestDigest"] or type(item["status"]) is not int \
                 or (item["method"], item["path"]) != (anchor["method"], anchor["path"]) \
                 or (item["phase"] in calls and (item["method"], item["path"]) != (op["method"], op["path"])) \
-                or (has_caller_impact and item["phase"] in ("foreign", "foreign-impact")
+                or (has_caller_impact and item["phase"] not in calls
                     and (item["method"], item["path"]) != ("GET", op["path"])):
             raise Refused("cell_binding")
         if caller_mutation and (not _revision(item["grantRevision"]) or type(item["requestDigest"]) is not str
@@ -333,27 +333,28 @@ def judge_cell(op, facts, expect, bound, acl_proof=None, *, readback=None):
         return {**head, "verdict": "blocked", "code": "cell_" + op["state"].replace("-", "_")}
     if has_caller_impact and readback is None:
         return {**head, "verdict": "blocked", "code": "destructive_positive_missing"}
-    if not _owner_positive(op, before, expect):
+    owner_statuses = (readback if has_caller_impact else op)["owner"]
+    if not _owner_positive(op, before, expect, owner_statuses):
         return {**head, "verdict": "blocked", "code": "owner_positive_missing"}
     if op["class"] == "caller-scoped":
         read_statuses = readback["foreign"] if has_caller_impact else op["foreign"]
         if foreign["status"] not in read_statuses or not foreign["foreignMarkerFound"]:
             return {**head, "verdict": "blocked", "code": "foreign_positive_missing"}
-        if caller_mutation:
-            if not has_caller_impact or by_phase["foreign-operation"]["status"] not in op["foreign"]:
-                return {**head, "verdict": "blocked", "code": "destructive_positive_missing"}
-            impact = by_phase["foreign-impact"]
-            if not 200 <= impact["status"] < 300 or impact["status"] not in read_statuses or impact["foreignMarkerFound"]:
-                return {**head, "verdict": "fail", "code": "destructive_no_effect"}
+        if caller_mutation and (not has_caller_impact or by_phase["foreign-operation"]["status"] not in op["foreign"]):
+            return {**head, "verdict": "blocked", "code": "destructive_positive_missing"}
     elif foreign["status"] == 409 and op["allow409"]:
         if not _acl_proof_ok(acl_proof, op, expect, bound, foreign):
             return {**head, "verdict": "blocked", "code": "ambiguous_409"}
         head["aclProofDigest"] = digest(acl_proof)
     elif foreign["status"] not in op["foreign"]:
         return {**head, "verdict": "fail", "code": "foreign_status"}
-    if not _owner_positive(op, after, expect):
+    if not _owner_positive(op, after, expect, owner_statuses):
         return {**head, "verdict": "fail", "code": "owner_readback_lost"}
-    if op["class"] == "destructive":
+    if has_caller_impact:
+        impact = by_phase["foreign-impact"]
+        if not 200 <= impact["status"] < 300 or impact["status"] not in readback["foreign"] or impact["foreignMarkerFound"]:
+            return {**head, "verdict": "fail", "code": "destructive_no_effect"}
+    elif op["class"] == "destructive":
         operation, impact = facts[3], facts[4]
         if operation["status"] not in op["owner"]:
             return {**head, "verdict": "blocked", "code": "destructive_positive_missing"}
@@ -362,8 +363,8 @@ def judge_cell(op, facts, expect, bound, acl_proof=None, *, readback=None):
     return {**head, "verdict": "pass", "code": None}
 
 
-def _owner_positive(op, observation, expect):
-    if observation["status"] not in op["owner"]:
+def _owner_positive(op, observation, expect, owner_statuses):
+    if observation["status"] not in owner_statuses:
         return False
     if op["oracle"] == "object-id":
         return observation["objectIdFound"]

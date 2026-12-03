@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
+const tunnels = ['erspan0', 'gre0', 'gretap0', 'ip6gre0', 'ip6tnl0', 'sit0', 'tunl0'];
 
 void test('F-02 the harness executes guest slots and enforces their prerequisites', async t => {
   const bin = mkdtempSync(join(tmpdir(), 'guest-like-test-'));
@@ -30,16 +31,47 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
   executable(join(bin, 'npm'), 'printf "check invoked\\n"');
   executable(join(bin, 'chmod'), 'if [ "$GUEST_TEST_TAP" = shim ]; then shift; /bin/chmod 0600 "$@"; else /bin/chmod "$@"; fi');
   executable(join(probe, 'readlink'), 'test "$1" = /proc/self/ns/net && printf "net:[1234]\\n"');
-  executable(join(probe, 'ls'), 'test "$1" = /sys/class/net || exit 2\nprintf "lo\\n"\n' +
-    'if [ "$GUEST_TEST_TAP" = uplink ]; then printf "eth0\\n"; fi');
+  executable(join(probe, 'ls'), `test "$1" = /sys/class/net || exit 2
+    printf 'lo\\n'
+    case "$GUEST_TEST_TAP" in
+      tunnels) printf '%s\\n' ${tunnels.join(' ')} ;;
+      link-*|addr-*|ipv4|ipv6) printf 'gre0\\n' ;;
+      uplink) printf 'eth0\\n' ;;
+    esac`);
   executable(join(probe, 'ip'), `case "$*" in
+    '-o link show dev '*)
+      case "$5" in
+        ${tunnels.join('|')})
+          flags='<NOARP>'
+          case "$GUEST_TEST_TAP" in
+            link-up) flags='<NOARP,UP>' ;;
+            link-lower-up) flags='<NOARP,LOWER_UP>' ;;
+            link-missing) exit 0 ;;
+            link-unreadable) flags='<NOARP' ;;
+          esac
+          printf '2: %s@NONE: %s mtu 1476 state DOWN mode DEFAULT\\n' "$5" "$flags" ;;
+        eth0) printf '9: eth0: <BROADCAST,MULTICAST> mtu 1500 state DOWN mode DEFAULT\\n' ;;
+        *) exit 3 ;;
+      esac ;;
+    '-o addr show dev '*)
+      case "$5" in
+        lo) printf '1: lo inet 127.0.0.1/8 scope host lo\\n1: lo inet6 ::1/128 scope host\\n' ;;
+        gre0)
+          case "$GUEST_TEST_TAP" in
+            addr-ipv4) printf '2: gre0 inet 192.0.2.2/32 scope global gre0\\n' ;;
+            addr-ipv6) printf '2: gre0 inet6 fe80::1/64 scope link\\n' ;;
+            addr-error) exit 2 ;;
+          esac ;;
+        ${tunnels.join('|')}|eth0) ;;
+        *) exit 3 ;;
+      esac ;;
     '-4 route show')
       case "$GUEST_TEST_TAP" in
         ip-error) exit 2 ;;
-        ipv4) printf 'default via 192.0.2.1 dev eth0\\n' ;;
+        ipv4) printf '192.0.2.0/24 dev gre0 scope link linkdown\\n' ;;
       esac ;;
     '-6 route show default')
-      if [ "$GUEST_TEST_TAP" = ipv6 ]; then printf 'default via fe80::1 dev eth0\\n'; fi ;;
+      if [ "$GUEST_TEST_TAP" = ipv6 ]; then printf 'default dev gre0 metric 1024 linkdown pref medium\\n'; fi ;;
     *) exit 3 ;;
   esac`);
   const swc = join(bin, 'node_modules/@swc');
@@ -138,12 +170,12 @@ if (args[0] === 'stat') {
 }
 `, { mode: 0o755 });
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: fixture, encoding: 'utf8' }).trim();
-  const run = (tap: string) => spawnSync(process.execPath, [
+  const run = (scenario: string) => spawnSync(process.execPath, [
     'tools/ci-guest-like.ts', fixture, fixture, head,
   ], {
     cwd: repository, encoding: 'utf8', env: {
       ...process.env, PATH: `${bin}:${process.env.PATH}`,
-      GUEST_LIKE_DAEMON_IMAGE: `docker@sha256:${'a'.repeat(64)}`, GUEST_TEST_TAP: tap,
+      GUEST_LIKE_DAEMON_IMAGE: `docker@sha256:${'a'.repeat(64)}`, GUEST_TEST_TAP: scenario,
     },
   });
   const full = run('full');
@@ -190,32 +222,59 @@ if (args[0] === 'stat') {
     });
   }
 
+  const measurements = ['command -v ip', 'readlink /proc/self/ns/net', 'ls /sys/class/net',
+    'ip -4 route show', 'ip -6 route show default'];
   const assertProbe = (stdout: string) => {
-    for (const measurement of ['command -v ip', 'readlink /proc/self/ns/net', 'ls /sys/class/net',
-      'ip -4 route show', 'ip -6 route show default']) {
+    for (const measurement of measurements) {
       assert.ok(stdout.includes(`[daemon offline] ${measurement} exit=`), `missing measurement ${measurement}`);
     }
   };
-  await t.test('daemon measures the loopback-only namespace shared by all TAP callers', () => {
-    assertProbe(full.stdout);
-    const namespace = full.stdout.match(/^\[daemon offline\] probe namespace (\S+)$/m)?.[1];
+  const assertTapsInProbeNamespace = (stdout: string) => {
+    const namespace = stdout.match(/^\[daemon offline\] probe namespace (\S+)$/m)?.[1];
     assert.ok(namespace);
-    assert.deepEqual([...full.stdout.matchAll(/^\[integration-.+\] TAP namespace (\S+)$/gm)].map(match => match[1]),
+    assert.deepEqual([...stdout.matchAll(/^\[integration-.+\] TAP namespace (\S+)$/gm)].map(match => match[1]),
       Array(8).fill(namespace));
-    assert.match(full.stdout, /\[daemon offline\] predicate loopback-only=PASS ipv4-empty=PASS ipv6-default-empty=PASS/);
+    assert.equal(stdout.match(/^integration-.+ PASS$/gm)?.length, 8);
+  };
+  await t.test('daemon accepts loopback with addresses in the namespace shared by all TAP callers', () => {
+    assertProbe(full.stdout);
+    assertTapsInProbeNamespace(full.stdout);
+    for (const measurement of measurements) {
+      assert.ok(full.stdout.includes(`[daemon offline] ${measurement} verdict=PASS\n`));
+    }
   });
-  for (const [scenario, measurement, predicate] of [
-    ['ip-error', /ip -4 route show exit=2 output=$/m, 'ipv4-empty=UNAVAILABLE'],
-    ['uplink', /ls \/sys\/class\/net exit=0 output=(?:lo|eth0)\n\[daemon offline\] (?:eth0|lo)$/m, 'loopback-only=FAIL'],
-    ['ipv4', /ip -4 route show exit=0 output=default via 192\.0\.2\.1 dev eth0/, 'ipv4-empty=FAIL'],
-    ['ipv6', /ip -6 route show default exit=0 output=default via fe80::1 dev eth0/, 'ipv6-default-empty=FAIL'],
+  await t.test('daemon accepts all seven inactive unaddressed kernel tunnels for all TAP callers', () => {
+    const result = run('tunnels');
+    const probeOutput = result.stdout.split('\n').filter(line => line.startsWith('[daemon offline]')).join('\n');
+    assert.equal(result.status, 0, `${probeOutput}\n${result.stderr}`);
+    assertProbe(result.stdout);
+    assertTapsInProbeNamespace(result.stdout);
+    for (const tunnel of tunnels) {
+      assert.ok(probeOutput.includes(`ip -o link show dev ${tunnel} verdict=PASS`), probeOutput);
+      assert.ok(probeOutput.includes(`ip -o addr show dev ${tunnel} verdict=PASS`), probeOutput);
+    }
+  });
+  const link = 'ip -o link show dev gre0';
+  const addr = 'ip -o addr show dev gre0';
+  for (const [scenario, measurement, diagnostic, verdict] of [
+    ['link-up', link, 'exit=0 output=2: gre0@NONE: <NOARP,UP>', 'FAIL'],
+    ['link-lower-up', link, 'exit=0 output=2: gre0@NONE: <NOARP,LOWER_UP>', 'FAIL'],
+    ['link-missing', link, 'exit=0 output=\n', 'FAIL'],
+    ['link-unreadable', link, 'exit=0 output=2: gre0@NONE: <NOARP mtu', 'FAIL'],
+    ['addr-ipv4', addr, 'exit=0 output=2: gre0 inet 192.0.2.2/32', 'FAIL'],
+    ['addr-ipv6', addr, 'exit=0 output=2: gre0 inet6 fe80::1/64 scope link', 'FAIL'],
+    ['addr-error', addr, 'exit=2 output=\n', 'UNAVAILABLE'],
+    ['ip-error', 'ip -4 route show', 'exit=2 output=\n', 'UNAVAILABLE'],
+    ['uplink', 'ls /sys/class/net', 'exit=0 output=lo\n[daemon offline] eth0\n', 'FAIL'],
+    ['ipv4', 'ip -4 route show', 'exit=0 output=192.0.2.0/24 dev gre0 scope link', 'FAIL'],
+    ['ipv6', 'ip -6 route show default', 'exit=0 output=default dev gre0', 'FAIL'],
   ] as const) {
     await t.test(`daemon ${scenario} blocks all TAP callers`, () => {
       const result = run(scenario);
-      assert.equal(result.status, 1);
+      assert.equal(result.status, 1, result.stderr);
       assertProbe(result.stdout);
-      assert.match(result.stdout, measurement);
-      assert.match(result.stdout, new RegExp(`^\\[daemon offline\\] predicate .*${predicate}`, 'm'));
+      assert.ok(result.stdout.includes(`[daemon offline] ${measurement} ${diagnostic}`), result.stdout);
+      assert.ok(result.stdout.includes(`[daemon offline] ${measurement} verdict=${verdict}\n`), result.stdout);
       assert.equal(result.stderr.match(/^integration-.+ BLOCKED: .*daemon offline failed/gm)?.length, 8);
       assert.doesNotMatch(result.stdout, /^\[integration-/m);
     });

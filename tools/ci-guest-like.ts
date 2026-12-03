@@ -18,6 +18,73 @@ const daemonHost = `unix://${daemonSocketDir}/docker.sock`;
 const dockerCli = '/usr/local/bin/docker';
 const buildx = '/usr/local/libexec/docker/cli-plugins/docker-buildx';
 const scratch = '/scratch';
+const v2Temp = '/v2-tmp';
+const preflightExit = 42;
+class V2PreflightError extends Error {}
+
+const v2Preflight = String.raw`
+if ! (
+  shim=$(mktemp "$TMPDIR/guest-like-shim.XXXXXX") || exit 1
+  trap 'rm -f "$shim"' 0
+  printf '%s\n' '#!/bin/sh' 'printf "guest-like-shim\n"' > "$shim" &&
+    chmod 0700 "$shim" && output=$("$shim") && test "$output" = guest-like-shim
+); then
+  printf 'shim failed TMPDIR=%s\n' "$TMPDIR" >&2
+  exit ${preflightExit}
+fi
+printf 'shim PASS\n'
+node --input-type=commonjs - <<'SWC_PREFLIGHT' || exit ${preflightExit}
+const assert = require('node:assert/strict');
+const binding = '@swc/core-linux-x64-gnu';
+let stage = 'resolve';
+let path = binding;
+try {
+  path = require.resolve(binding);
+  console.log('swc resolve path=' + path);
+  stage = 'load';
+  require(path);
+  console.log('swc load PASS');
+  stage = 'transform';
+  const { code } = require('@swc/core').transformSync('const guestLike: number = 42;', {
+    swcrc: false, configFile: false, jsc: { parser: { syntax: 'typescript' } },
+  });
+  assert.match(code, /\bguestLike\s*=\s*42\b/);
+  assert.doesNotMatch(code, /:\s*number\b/);
+  console.log('swc transform PASS');
+} catch (error) {
+  console.error('swc ' + stage + ' failed path=' + path + ' code=' + (error?.code ?? 'none'), error);
+  process.exitCode = 1;
+}
+SWC_PREFLIGHT
+"$@" || exit 1`;
+
+const offlineProbe = String.raw`
+failed=0
+measure() {
+  label=$1
+  shift
+  status=0
+  output=$("$@" 2>&1) || status=$?
+  printf '%s exit=%s output=%s\n' "$label" "$status" "$output"
+  if [ "$status" -ne 0 ]; then failed=1; fi
+}
+predicate() {
+  if [ "$status" -ne 0 ]; then printf UNAVAILABLE
+  elif [ "$output" = "$1" ]; then printf PASS
+  else printf FAIL
+  fi
+}
+measure 'command -v ip' command -v ip
+measure 'readlink /proc/self/ns/net' readlink /proc/self/ns/net
+measure 'ls /sys/class/net' ls /sys/class/net
+links=$(predicate lo)
+measure 'ip -4 route show' ip -4 route show
+ipv4=$(predicate '')
+measure 'ip -6 route show default' ip -6 route show default
+ipv6=$(predicate '')
+printf 'predicate loopback-only=%s ipv4-empty=%s ipv6-default-empty=%s\n' "$links" "$ipv4" "$ipv6"
+test "$failed" -eq 0 && test "$links" = PASS && test "$ipv4" = PASS && test "$ipv6" = PASS`;
+
 const admissionEnv = [
   'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=/home/admission',
   'GIT_CONFIG_NOSYSTEM=1', 'GIT_CONFIG_GLOBAL=/dev/null',
@@ -37,13 +104,15 @@ function bind(source: string, target: string, readOnly: boolean) {
   return ['--mount', `type=bind,src=${source},dst=${target}${readOnly ? ',readonly' : ''}`];
 }
 
-function containerArgs(config: Container, stage: 'cache' | 'install' | 'slot', command: string[], daemon?: IsolatedDaemon) {
+function containerArgs(config: Container, stage: 'cache' | 'install' | 'slot' | 'v2', command: string[], daemon?: IsolatedDaemon) {
   const warm = stage === 'cache';
-  const slot = stage === 'slot';
+  const v2 = stage === 'v2';
+  const slot = stage === 'slot' || v2;
   return [
     'run', '--rm', `--platform=${platform}`, `--network=${daemon ? `container:${daemon.name}` : warm ? 'bridge' : 'none'}`, '--pull=never',
     '--read-only', '--user', '1000:1000', '--cap-drop=ALL', '--security-opt=no-new-privileges',
     '--ipc=none', '--tmpfs', '/tmp:rw,nosuid,nodev,mode=1777',
+    ...(v2 ? ['--tmpfs', `${v2Temp}:rw,exec,nosuid,nodev,uid=1000,gid=1000,mode=0700`] : []),
     '--workdir', checkout, '--entrypoint', '/usr/bin/env',
     ...bind(config.source, checkout, true),
     ...bind(config.home, '/home/admission', true),
@@ -57,6 +126,7 @@ function containerArgs(config: Container, stage: 'cache' | 'install' | 'slot', c
       ...bind(daemon.scratch, scratch, false),
     ] : []),
     config.image, '-i', ...admissionEnv, ...(slot ? [] : installEnv),
+    ...(v2 ? [`TMPDIR=${v2Temp}`] : []),
     ...(daemon ? [`TMPDIR=${scratch}`, `V2_DOCKER=${dockerCli}`, 'TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1'] : []),
     ...command,
   ];
@@ -67,7 +137,9 @@ export function guestInstallArgs(config: Container) {
 }
 
 export function guestSlotArgs(config: Container, script: string, daemon?: IsolatedDaemon) {
-  return containerArgs(config, 'slot', ['npm', '--ignore-scripts', 'run', '--silent', script], daemon);
+  const npm = ['npm', '--ignore-scripts', 'run', '--silent', script];
+  if (script === 'check') return containerArgs(config, 'v2', ['sh', '-ec', v2Preflight, '--', ...npm]);
+  return containerArgs(config, 'slot', npm, daemon);
 }
 
 function run(tool: string, args: string[]) {
@@ -100,6 +172,9 @@ function docker(stage: string, args: string[]) {
   // Prefix subprocess lines so candidate output cannot become Actions commands.
   for (const output of [result.stdout, result.stderr]) {
     if (output) console.log(output.trimEnd().replace(/^/gm, `[${stage}] `));
+  }
+  if (stage === 'v2' && result.status === preflightExit) {
+    throw new V2PreflightError('shim or SWC preflight failed');
   }
   if (result.error || result.status !== 0) {
     throw new Error(`${stage} failed (${result.error?.message ?? result.signal ?? `exit=${result.status}`})`);
@@ -145,12 +220,7 @@ function startIsolatedDaemon(work: string, name: string, refs: string[]): Isolat
   docker('daemon disconnect', ['network', 'disconnect', 'bridge', name]);
   // Slots share the disconnected namespace so published fixture ports remain reachable
   // on loopback. Even a nested host-network build/container can only reach this namespace.
-  docker('daemon offline', ['exec', name, 'sh', '-ec', [
-    'links=$(ls /sys/class/net)',
-    'ipv4=$(ip -4 route show)',
-    'ipv6=$(ip -6 route show default)',
-    'test "$links" = lo && test -z "$ipv4" && test -z "$ipv6"',
-  ].join('\n')]);
+  docker('daemon offline', ['exec', name, 'sh', '-ec', offlineProbe]);
   for (const ref of refs) {
     docker('daemon pinned image', ['exec', name, 'docker', '-H', daemonHost, 'image', 'inspect',
       '--format', '{{.Id}}', ref]);
@@ -270,7 +340,8 @@ function main(protectedPath: string, candidatePath: string, head: string) {
         requireObservation(observeSuite(gate, tap), gate);
         console.log(`${gate.slot} PASS`);
       } catch (error) {
-        console.error(`${gate.slot} FAIL: ${error instanceof Error ? error.message : String(error)}`);
+        const verdict = error instanceof V2PreflightError ? 'BLOCKED' : 'FAIL';
+        console.error(`${gate.slot} ${verdict}: ${error instanceof Error ? error.message : String(error)}`);
         unsuccessful = true;
       }
     }

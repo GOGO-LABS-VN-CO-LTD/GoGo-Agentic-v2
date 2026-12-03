@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 
-void test('F-02 the harness executes TAP slots and rejects an incomplete real TAP stream', t => {
+void test('F-02 the harness executes guest slots and enforces their prerequisites', async t => {
   const bin = mkdtempSync(join(tmpdir(), 'guest-like-test-'));
   t.after(() => rmSync(bin, { recursive: true, force: true }));
   // The v2 slot runs this test against a read-only, root-owned repository.
@@ -22,12 +22,55 @@ void test('F-02 the harness executes TAP slots and rejects an incomplete real TA
   execFileSync('git', ['add', '.'], { cwd: fixture });
   execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
     'commit', '--quiet', '--no-gpg-sign', '-m', 'Guest-like fixture'], { cwd: fixture });
+  const temp = join(bin, 'v2-tmp');
+  const probe = join(bin, 'probe');
+  mkdirSync(temp);
+  mkdirSync(probe);
+  const executable = (path: string, script: string) => writeFileSync(path, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  executable(join(bin, 'npm'), 'printf "check invoked\\n"');
+  executable(join(bin, 'chmod'), 'if [ "$GUEST_TEST_TAP" = shim ]; then shift; /bin/chmod 0600 "$@"; else /bin/chmod "$@"; fi');
+  executable(join(probe, 'readlink'), 'test "$1" = /proc/self/ns/net && printf "net:[1234]\\n"');
+  executable(join(probe, 'ls'), 'test "$1" = /sys/class/net || exit 2\nprintf "lo\\n"\n' +
+    'if [ "$GUEST_TEST_TAP" = uplink ]; then printf "eth0\\n"; fi');
+  executable(join(probe, 'ip'), `case "$*" in
+    '-4 route show')
+      case "$GUEST_TEST_TAP" in
+        ip-error) exit 2 ;;
+        ipv4) printf 'default via 192.0.2.1 dev eth0\\n' ;;
+      esac ;;
+    '-6 route show default')
+      if [ "$GUEST_TEST_TAP" = ipv6 ]; then printf 'default via fe80::1 dev eth0\\n'; fi ;;
+    *) exit 3 ;;
+  esac`);
+  const swc = join(bin, 'node_modules/@swc');
+  for (const [name, source] of [
+    ['core-linux-x64-gnu', `if (process.env.GUEST_TEST_TAP === 'swc-load') {
+      throw Object.assign(new Error('fixture shared library missing', { cause: new Error('fixture loader cause') }),
+        { code: 'ERR_DLOPEN_FAILED' });
+    }
+    console.log('binding loaded');`],
+    ['core', `exports.transformSync = source => {
+      if (process.env.GUEST_TEST_TAP === 'swc-transform') throw new Error('fixture transform failed');
+      console.log('transform called');
+      return { code: source.replace(/:\\s*number\\b/g, '') };
+    };`],
+  ] as const) {
+    mkdirSync(join(swc, name), { recursive: true });
+    writeFileSync(join(swc, name, 'index.js'), source);
+  }
   const command = join(bin, 'docker');
   writeFileSync(command, `#!${process.execPath}
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const { readFileSync, symlinkSync, unlinkSync, writeFileSync } = require('node:fs');
 const { dirname, join } = require('node:path');
 const args = process.argv.slice(2);
+const bin = __dirname;
+function shell(shellArgs, env) {
+  const result = spawnSync('/bin/sh', shellArgs, {
+    cwd: bin, stdio: 'inherit', env: { PATH: process.env.PATH, GUEST_TEST_TAP: process.env.GUEST_TEST_TAP, ...env },
+  });
+  process.exit(result.status ?? 99);
+}
 const mounts = args.filter((arg, index) => args[index - 1] === '--mount');
 const daemonSocketDir = mounts.find(mount => mount.endsWith(',dst=/ci-docker-socket'));
 if (args[0] === 'run' && args.includes('--privileged')) {
@@ -41,11 +84,23 @@ if (args.some(arg => arg.includes('node -v'))) {
 }
 if (args[0] === 'exec' && args.some(arg => arg.includes('info --format'))) process.stdout.write('rootless\\n');
 if (args[0] === 'network' && args[1] === 'disconnect' && process.env.GUEST_TEST_TAP === 'online') process.exit(43);
+if (args[0] === 'exec' && args[2] === 'sh' && args.at(-1).includes('/sys/class/net')) {
+  console.log('probe namespace ' + args[1]);
+  shell(args.slice(3), { PATH: join(bin, 'probe') + ':' + process.env.PATH });
+}
 const script = args.at(-1);
+if (args[0] === 'run' && script === 'check') {
+  console.log('check argv ' + JSON.stringify(args));
+  const command = args.indexOf('sh', args.indexOf('-i'));
+  if (command === -1) console.log('check invoked');
+  else shell(args.slice(command + 1), { TMPDIR: join(bin, 'v2-tmp') });
+}
 const gate = JSON.parse(readFileSync('tools/trusted-admission/policy.json')).roster.find(
   gate => gate.kind === 'tap' && gate.script === script);
 if (args[0] === 'run' && gate) {
-  if (!args.some(arg => arg.startsWith('--network=container:'))) process.exit(42);
+  const network = args.find(arg => arg.startsWith('--network=container:'));
+  if (!network) process.exit(42);
+  console.log('TAP namespace ' + network.slice('--network=container:'.length));
   const checkout = mounts.find(mount => mount.endsWith(',dst=/checkout,readonly')).split(',')[1].slice(4);
   const runtime = join(dirname(checkout), 'docker-runtime');
   if (process.env.GUEST_TEST_TAP === 'symlink' && gate.slot === 'integration-postgres') {
@@ -109,4 +164,60 @@ if (args[0] === 'stat') {
   assert.match(symlink.stderr, /^integration-temporal-lifecycle BLOCKED: .*socket/m);
   assert.doesNotMatch(symlink.stdout, /^\[integration-(?!postgres\])/m);
   assert.match(full.stdout, /^\[integration-postgres\] runtime directory mounted$/m);
+
+  await t.test('v2 caller runs the executable shim and SWC before check in the same slot', () => {
+    const argv = JSON.parse(full.stdout.match(/^\[v2\] check argv (.+)$/m)?.[1] ?? '[]') as string[];
+    const tmpfs = '/v2-tmp:rw,exec,nosuid,nodev,uid=1000,gid=1000,mode=0700';
+    assert.equal(argv[argv.indexOf(tmpfs) - 1], '--tmpfs', 'v2 caller must pass the executable tmpfs');
+    assert.ok(argv.indexOf('TMPDIR=/v2-tmp') > argv.indexOf('-i'));
+    assert.match(full.stdout, /\[v2\] shim PASS[\s\S]*\[v2\] swc resolve path=.*[\s\S]*binding loaded[\s\S]*\[v2\] swc load PASS[\s\S]*transform called[\s\S]*\[v2\] swc transform PASS[\s\S]*check invoked/);
+    assert.deepEqual(readdirSync(temp), []);
+  });
+
+  for (const [scenario, diagnostic] of [
+    ['shim', /\[v2\] .*Permission denied/],
+    ['swc-load', /\[v2\] swc load failed path=.*core-linux-x64-gnu.*ERR_DLOPEN_FAILED.*fixture shared library missing[\s\S]*fixture loader cause/],
+    ['swc-transform', /\[v2\] swc transform failed path=.*core-linux-x64-gnu.*fixture transform failed/],
+  ] as const) {
+    await t.test(`v2 ${scenario} failure blocks check`, () => {
+      const result = run(scenario);
+      assert.equal(result.status, 1, 'preflight must make the job fail');
+      assert.match(result.stderr, /^v2 BLOCKED:/m);
+      assert.doesNotMatch(result.stderr, /^v2 FAIL:/m);
+      assert.match(result.stdout, diagnostic);
+      assert.doesNotMatch(result.stdout, /^\[v2\] check invoked$/m);
+      assert.deepEqual(readdirSync(temp), []);
+    });
+  }
+
+  const assertProbe = (stdout: string) => {
+    for (const measurement of ['command -v ip', 'readlink /proc/self/ns/net', 'ls /sys/class/net',
+      'ip -4 route show', 'ip -6 route show default']) {
+      assert.ok(stdout.includes(`[daemon offline] ${measurement} exit=`), `missing measurement ${measurement}`);
+    }
+  };
+  await t.test('daemon measures the loopback-only namespace shared by all TAP callers', () => {
+    assertProbe(full.stdout);
+    const namespace = full.stdout.match(/^\[daemon offline\] probe namespace (\S+)$/m)?.[1];
+    assert.ok(namespace);
+    assert.deepEqual([...full.stdout.matchAll(/^\[integration-.+\] TAP namespace (\S+)$/gm)].map(match => match[1]),
+      Array(8).fill(namespace));
+    assert.match(full.stdout, /\[daemon offline\] predicate loopback-only=PASS ipv4-empty=PASS ipv6-default-empty=PASS/);
+  });
+  for (const [scenario, measurement, predicate] of [
+    ['ip-error', /ip -4 route show exit=2 output=$/m, 'ipv4-empty=UNAVAILABLE'],
+    ['uplink', /ls \/sys\/class\/net exit=0 output=(?:lo|eth0)\n\[daemon offline\] (?:eth0|lo)$/m, 'loopback-only=FAIL'],
+    ['ipv4', /ip -4 route show exit=0 output=default via 192\.0\.2\.1 dev eth0/, 'ipv4-empty=FAIL'],
+    ['ipv6', /ip -6 route show default exit=0 output=default via fe80::1 dev eth0/, 'ipv6-default-empty=FAIL'],
+  ] as const) {
+    await t.test(`daemon ${scenario} blocks all TAP callers`, () => {
+      const result = run(scenario);
+      assert.equal(result.status, 1);
+      assertProbe(result.stdout);
+      assert.match(result.stdout, measurement);
+      assert.match(result.stdout, new RegExp(`^\\[daemon offline\\] predicate .*${predicate}`, 'm'));
+      assert.equal(result.stderr.match(/^integration-.+ BLOCKED: .*daemon offline failed/gm)?.length, 8);
+      assert.doesNotMatch(result.stdout, /^\[integration-/m);
+    });
+  }
 });

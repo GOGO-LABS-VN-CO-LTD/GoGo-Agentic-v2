@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { canonicalDigest } from '../src/contracts/digests.ts';
 import { AgentExecutionSchema, LeaseSchema } from '../src/contracts/domain.ts';
-import { ExecutionRequestSchema, StopResultSchema } from '../src/contracts/execution.ts';
+import { ExecutionRequestSchema } from '../src/contracts/execution.ts';
 import { digest, id, ExecutionIsolationSchema, sameRun, sameSubject } from '../src/contracts/scope.ts';
 import type { PlanPath, Scope, TaskPath } from '../src/contracts/scope.ts';
 import type { SchedulerRequest } from '../src/scheduler/claim.ts';
@@ -21,7 +21,7 @@ import type { IngressPolicy } from '../src/persistence/ingress-policy.ts';
 import type { FileDenialJournal } from '../src/persistence/journal.ts';
 import { PolicyDenied, PolicyGate } from '../src/persistence/policy.ts';
 import { InventoryRecordSchema } from '../src/execution/internal/inventory.ts';
-import type { PublishTarget, Pull } from '../src/execution/internal/publisher.ts';
+import { PreparedPublishSchema, PublishReceiptSchema, type PublishTarget, type Pull } from '../src/execution/internal/publisher.ts';
 import { ensureLinkedWorktree, TrustedWorkspaceRegistry, WorkspaceBindingSchema } from '../src/execution/internal/worktrees.ts';
 import { parseG5WorkerPublicKey, requireG5WorkerKeyPin } from '../src/persistence/g5-owner-key.ts';
 import { scopeKey, withConnection } from '../src/persistence/postgres.ts';
@@ -39,8 +39,6 @@ export type PilotAttemptPorts = {
 };
 
 type Settings = NonNullable<PilotConfig['dispatch']>;
-const sha = z.string().regex(/^[a-f0-9]{40}$/u);
-const publishedSchema = z.strictObject({ status: z.literal('published'), number: z.int().positive(), url: z.url(), sha });
 const workerProofMaxTtlMs = 10 * 60_000;
 // The original v1 bytes are accepted only for receipt/reconcile readback.
 const legacyRequestSchema = ExecutionRequestSchema.omit({ claimRequestId: true }).extend({ version: z.literal(1) });
@@ -256,7 +254,7 @@ export async function cancelAttempt(config: PilotConfig, settings: Settings, pat
       && manifest.queueId === attempt.queueId && sameSubject(manifest.subject, config.identities.worker.subject),
     'cancel_attempt_binding');
 
-    const cancellation = attemptCancellation(request);
+    const cancellation = attemptCancellation(request, pilotTarget, bindingFor(manifest));
     const claimRequestId = request.claimRequestId;
     const policy = await ingressRequest({ grant: lookupGrant }, context, 'goal.control.owner', goalResource(path),
       'execution', { correlationId });
@@ -272,34 +270,13 @@ export async function cancelAttempt(config: PilotConfig, settings: Settings, pat
       [scopeKey(path.scope), path.goalId, path.planId, taskPath.taskId, request.planDigest, request.scopeEpoch,
         request.approvalId, claimRequestId]);
       requirePilot(claim.rowCount === 1 && await checkExecutionBinding(sql, manifest), 'cancel_claim_binding');
-      return cancellation.record(sql, claimRequestId, correlationId, policy.grant,
-        () => observeAttemptPublish(sql, manifest));
+      return cancellation.record(sql, claimRequestId, correlationId, policy.grant);
     });
   } catch (error) {
     if (error instanceof PolicyDenied) return denied(error.code ?? 'cancel_denied', error.decisionId);
     if (error instanceof PilotBlocked && error.message !== 'policy_receipt_unavailable') return recordDenial(error.message);
     throw error;
   }
-}
-
-async function observeAttemptPublish(sql: Sql, manifest: G5Manifest) {
-  const { path, attemptId, write, leaseId, leaseEpoch } = manifest.request;
-  requirePilot(write, 'cancel_attempt_binding');
-  const key = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: write.key });
-  const { rows: [row] } = await sql.query(`SELECT r.status, a.g5_publish_fenced, d.attempt_id IS NOT NULL AS dispatched
-    FROM v2.delivery_attempts a
-    LEFT JOIN v2.g5_publish_dispatches d USING (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)
-    LEFT JOIN v2.effect_receipts r ON
-      (r.scope_id,r.goal_id,r.plan_id,r.task_id,r.run_id,r.action_id,r.attempt_id)=
-      (a.scope_id,a.goal_id,a.plan_id,a.task_id,a.run_id,a.action_id,a.attempt_id) AND r.status IN ('confirmed','absent')
-    WHERE (a.scope_id,a.goal_id,a.plan_id,a.task_id,a.run_id,a.action_id,a.attempt_id,a.lease_id,a.lease_epoch)=
-      ($1,$2,$3,$4,$5,$6,$7,$8,$9) AND a.body->>'kind'='g5_publish'`,
-  [scopeKey(path.scope), path.goalId, path.planId, path.taskId, path.executionRunId, key, attemptId, leaseId, leaseEpoch]);
-  if (row?.status === 'confirmed') return 'published';
-  if (row && row.status !== 'absent' && (row.dispatched === true || row.g5_publish_fenced !== true)) {
-    return 'publish_recovery_required';
-  }
-  return 'cancelled';
 }
 
 export async function attestAttempt(config: PilotConfig, settings: Settings, context: TenantContext, manifest: G5Manifest,
@@ -383,10 +360,10 @@ export async function readReceipt(settings: Settings, manifest: G5Manifest, targ
   try { row = ledger.prepare('SELECT prepared, receipt FROM g5_publish WHERE key = ?').get(key); }
   finally { ledger.close(); }
   requirePilot(row?.prepared && row.receipt, 'publish_ledger_receipt');
-  const prepared = z.strictObject({ intent: z.literal(intent), root: z.literal(root), sha, stop: StopResultSchema })
-    .parse(JSON.parse(String(row.prepared)));
-  const published = publishedSchema.parse(JSON.parse(String(row.receipt)));
-  requirePilot(prepared.sha === published.sha && canonicalDigest(prepared.stop) === canonicalDigest(stop), 'publish_receipt_binding');
+  const prepared = PreparedPublishSchema.parse(JSON.parse(String(row.prepared)));
+  const published = PublishReceiptSchema.parse(JSON.parse(String(row.receipt)));
+  requirePilot(prepared.intent === intent && prepared.root === root && prepared.sha === published.sha
+    && canonicalDigest(prepared.stop) === canonicalDigest(stop), 'publish_receipt_binding');
 
   const runKey = [scopeKey(path.scope), path.goalId, path.planId, path.taskId, path.executionRunId];
   const execution = await sql.query('SELECT body FROM v2.executions WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)', runKey);

@@ -9,6 +9,8 @@ import { delimiter, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { ZodError } from 'zod';
+import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { attemptCancellation } from '../../src/execution/internal/attempt-cancellation.ts';
 import { ExecutionInventory } from '../../src/execution/internal/inventory.ts';
 import { SandboxPublisher } from '../../src/execution/internal/publisher.ts';
 import { InventoryStopAuthority, SavedWorkStore } from '../../src/execution/internal/saved-work.ts';
@@ -25,6 +27,7 @@ import {
 } from '../../src/execution/internal/worktrees.ts';
 import type { WorkspaceBinding, WorkspaceManifestEntry } from '../../src/execution/internal/worktrees.ts';
 import { gogo, productB, run as fixtureRun, worker } from '../contracts/fixtures.ts';
+import { executionRequest } from './fixtures.ts';
 
 function git(cwd: string, ...argv: string[]): string {
   return execFileSync('git', argv, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -542,6 +545,7 @@ void test('G5 prepared-only publish recovers after rollback and expiry', async t
     createPull: () => assert.fail('unexpected PR'),
   });
   const sql: Sql = { query: statement => {
+    if (statement.includes('FROM v2.goal_heads')) return Promise.resolve({ rowCount: 1, rows: [] });
     if (statement.includes('FOR UPDATE')) return Promise.resolve({ rowCount: Number(expired || released), rows: [] });
     if (statement.includes('SELECT body, lease_id')) return Promise.resolve({ rowCount: 0, rows: [] });
     if (statement.includes('INSERT INTO v2.action_intents')) return Promise.resolve({ rowCount: 1, rows: [] });
@@ -577,7 +581,7 @@ void test('G5 prepared-only publish recovers after rollback and expiry', async t
   };
   const publisher = new SandboxPublisher(ledgerPath, connect);
   await assert.rejects(publisher.publish({ ...input, stopped: { root, receipt: stop } }), /delivery_transaction_rolled_back/);
-  assert.equal(publisher.hasAttempt(input.write, input.target), true);
+  assert.equal(publisher.hasDispatchEvidence(input.write, input.target, bound, input.attemptId), false);
   expired = true;
   await assert.rejects(publisher.publish(input), /readback_unavailable/);
   assert.equal(released, false);
@@ -592,6 +596,214 @@ void test('G5 prepared-only publish recovers after rollback and expiry', async t
   assert.equal(released, true);
   const restarted = new SandboxPublisher(ledgerPath, () => assert.fail('terminal retry read remote'));
   assert.deepEqual(await restarted.publish(input), finished);
+});
+
+function publishReplayFixture(t: TestContext) {
+  const fixture = workspace('g5-publish-replay-');
+  t.after(fixture.remove);
+  const { bound, root } = fixture.tree('source-run', 'goal-1', 1);
+  const stop = fixture.stop(bound, 'attempt-publish');
+  writeFileSync(join(root, 'staged.txt'), 'approved bytes');
+  const store = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority);
+  const ledger = join(fixture.temporary, 'publish.sqlite');
+  const write = { key: 'change-1', file: 'staged.txt', baseSha: bound.baseOid, baseRef: bound.canonicalRef };
+  const target = { repositoryId: 1, installationId: 1, owner: 'fixture', repo: 'sandbox' };
+  const attemptId = stop.identity.attemptId;
+  const cancellation = attemptCancellation(executionRequest({ path: bound.path, write, attemptId,
+    sessionId: bound.sessionId, leaseId: bound.leaseId, leaseEpoch: bound.leaseEpoch }), target, bound);
+  const state = { expired: false, confirmed: undefined as string | undefined,
+    pushes: 0, pulls: 0, fenceEntries: 0 };
+  let delivery: Record<string, unknown> | undefined;
+  let cancellationRow: Record<string, unknown> | undefined;
+  let dispatched = false;
+  const sql: Sql = { query(statement, args) {
+    const result = (rows: Record<string, unknown>[] = [], rowCount = rows.length) => Promise.resolve({ rows, rowCount });
+    if (statement.includes('FROM v2.g5_attempt_cancellations')) {
+      return result(cancellationRow ? [cancellationRow] : []);
+    }
+    if (statement.includes('INSERT INTO v2.g5_attempt_cancellations')) {
+      cancellationRow = { disposition: args?.[12], command_id: args?.[11], claim_request_id: args?.[10] };
+      return result([cancellationRow]);
+    }
+    if (statement.includes('SELECT r.status, a.g5_publish_fenced')) {
+      assert.equal(args?.[9], canonicalDigest({ write, target, binding: bound, attemptId }));
+      return result(delivery ? [{ status: state.confirmed ? 'confirmed' : null, g5_publish_fenced: true, dispatched }] : []);
+    }
+    if (statement.includes('SELECT body, lease_id')) return result(delivery ? [delivery] : []);
+    if (statement.includes('INSERT INTO v2.delivery_attempts')) {
+      delivery = { body: args?.[7], lease_id: args?.[8], lease_epoch: args?.[9], g5_publish_fenced: args?.[10] };
+      return result([], 1);
+    }
+    if (statement.includes('INSERT INTO v2.effect_receipts')) {
+      assert.equal(args?.[8], 'confirmed');
+      state.confirmed ??= String(args?.[7]);
+      return result([], 1);
+    }
+    if (statement.includes('SELECT evidence_digest FROM v2.effect_receipts')) {
+      assert.equal(args?.[7], 'confirmed');
+      return result(state.confirmed ? [{ evidence_digest: state.confirmed }] : []);
+    }
+    if (statement.includes('INSERT INTO v2.g5_publish_dispatches')) {
+      if (dispatched) return result();
+      dispatched = true;
+      return result([], 1);
+    }
+    if (statement.includes('FROM v2.g5_publish_dispatches')) return result([], Number(dispatched));
+    if (statement.includes('FROM v2.goal_heads') || statement.includes('FROM v2.leases')
+        || statement.includes('INSERT INTO v2.action_intents')) {
+      return result([], 1);
+    }
+    return assert.fail(statement);
+  } };
+  const input = {
+    write, target, binding: bound, attemptId, store, cancellation,
+    runSql: <T>(work: (connection: Sql) => Promise<T>) => work(sql),
+    assertApproval: () => Promise.resolve(),
+    leases: {
+      withMutation: async <T>(_binding: WorkspaceBinding, work: (guard: MutationGuard, transaction: Sql) => T | Promise<T>) => {
+        state.fenceEntries++;
+        if (state.expired) throw new Error('lease_expired');
+        return work(held, sql);
+      },
+      recordStop: () => Promise.resolve('released' as const),
+    },
+  };
+  return { ledger, state, input, initial: { ...input, stopped: { root, receipt: stop } } };
+}
+
+void test('G5 F-01 replay of an unobserved push skips the expired mutation fence', async t => {
+  const { ledger, state, input, initial } = publishReplayFixture(t);
+  const connect = () => Promise.resolve({
+    readRef: (ref: string) => Promise.resolve(ref === input.write.baseRef ? input.write.baseSha : null),
+    findPulls: () => Promise.resolve([]),
+    push: () => { state.pushes++; return Promise.reject(new Error('push_response_lost')); },
+    createPull: () => assert.fail('PR without an observed branch'),
+  });
+  const recovery = { status: 'blocked', reason: 'publish_recovery_required' };
+  assert.deepEqual(await new SandboxPublisher(ledger, connect).publish(initial), recovery);
+  state.expired = true;
+  const fenceEntries = state.fenceEntries;
+  assert.deepEqual(await new SandboxPublisher(ledger, connect).publish(input), recovery);
+  assert.equal(state.fenceEntries, fenceEntries);
+  assert.equal(state.pushes, 1);
+  assert.equal(state.confirmed, undefined);
+});
+
+void test('G5 replay of a missing previously observed branch retains pull lease expiry', async t => {
+  const { ledger, state, input, initial } = publishReplayFixture(t);
+  let branch: string | null = null;
+  const connect = () => Promise.resolve({
+    readRef: (ref: string) => Promise.resolve(ref === input.write.baseRef ? input.write.baseSha : branch),
+    findPulls: () => Promise.resolve([]),
+    push: (_root: string, _ref: string, _old: null, sha: string) => {
+      state.pushes++;
+      branch = sha;
+      state.expired = true;
+      return Promise.resolve();
+    },
+    createPull: () => assert.fail('pull after expiry'),
+  });
+  await assert.rejects(new SandboxPublisher(ledger, connect).publish(initial), /lease_expired/);
+  branch = null;
+  await assert.rejects(new SandboxPublisher(ledger, connect).publish(input), /lease_expired/);
+  assert.equal(state.pushes, 1);
+  assert.equal(state.confirmed, undefined);
+});
+
+for (const expiry of ['lease', 'approval'] as const) {
+  void test(`G5 rechecks ${expiry} after pull readback before confirming live dispatch`, async t => {
+    const { ledger, state, input, initial } = publishReplayFixture(t);
+    let branch: string | null = null;
+    const pull = { number: 1, url: 'https://github.com/fixture/sandbox/pull/1' };
+    const connect = () => Promise.resolve({
+      readRef: (ref: string) => Promise.resolve(ref === input.write.baseRef ? input.write.baseSha : branch),
+      findPulls: () => Promise.resolve(branch && state.pulls ? [{ ...pull, sha: branch }] : []),
+      push: (_root: string, _ref: string, _old: null, sha: string) => {
+        state.pushes++;
+        branch = sha;
+        return Promise.resolve();
+      },
+      createPull: () => { state.pulls++; state.expired = expiry === 'lease'; return Promise.resolve(); },
+    });
+    const assertApproval = () => expiry === 'approval' && state.pulls
+      ? Promise.reject(new PolicyDenied('fixture-denial')) : Promise.resolve();
+    await assert.rejects(new SandboxPublisher(ledger, connect).publish({ ...initial, assertApproval }),
+      expiry === 'lease' ? /lease_expired/ : PolicyDenied);
+    assert.equal(state.confirmed, undefined);
+    assert.deepEqual(await new SandboxPublisher(ledger, connect).publish({ ...input, assertApproval }), {
+      status: 'published', ...pull, sha: branch,
+    });
+    assert.deepEqual([state.pushes, state.pulls], [1, 1]);
+  });
+}
+
+for (const visible of [true, false]) {
+  void test(`G5 worker reconciles revoke during pull with PR visible=${visible}`, async t => {
+    const { ledger, state, initial } = publishReplayFixture(t);
+    let branch: string | null = null;
+    let revoked = false;
+    let reconciliationReads = 0;
+    const pull = { number: 1, url: 'https://github.com/fixture/sandbox/pull/1' };
+    const publisher = new SandboxPublisher(ledger, () => Promise.resolve({
+      readRef: (ref: string) => Promise.resolve(ref === initial.write.baseRef ? initial.write.baseSha : branch),
+      findPulls: () => {
+        if (revoked) reconciliationReads++;
+        return Promise.resolve(state.pulls && branch && (!revoked || visible) ? [{ ...pull, sha: branch }] : []);
+      },
+      push: (_root, _ref, _old, sha) => { state.pushes++; branch = sha; return Promise.resolve(); },
+      createPull: () => { state.pulls++; return Promise.resolve(); },
+    }));
+    const assertApproval = () => {
+      if (!state.pulls) return Promise.resolve();
+      revoked = true;
+      return Promise.reject(new PolicyDenied('fixture-denial'));
+    };
+    const result = await publisher.publish({ ...initial, assertApproval }, 'reconcile');
+    assert.deepEqual(result, visible ? { status: 'published', ...pull, sha: branch }
+      : { status: 'blocked', reason: 'publish_recovery_required' });
+    assert.equal(state.confirmed, visible ? canonicalDigest(result) : undefined);
+    assert.deepEqual([state.pushes, state.pulls, reconciliationReads], [1, 1, 1]);
+  });
+}
+
+void test('G5 F-02 Owner and worker replay a confirmed cancelled publish with GitHub offline', async t => {
+  const { ledger, state, input, initial } = publishReplayFixture(t);
+  let branch: string | null = null;
+  const pull = { number: 1, url: 'https://github.com/fixture/sandbox/pull/1' };
+  const cancel = () => input.runSql(sql => input.cancellation.record(sql, 'claim-1', 'cancel-1',
+    { grantId: 'grant-1', revision: 1, revokeEpoch: 0 }));
+  let initialDisposition: string | undefined;
+  const connect = () => Promise.resolve({
+    readRef: (ref: string) => Promise.resolve(ref === input.write.baseRef ? input.write.baseSha : branch),
+    findPulls: () => Promise.resolve(branch && state.pulls ? [{ ...pull, sha: branch }] : []),
+    push: (_root: string, _ref: string, _old: null, sha: string) => {
+      state.pushes++;
+      branch = sha;
+      return Promise.resolve();
+    },
+    createPull: async () => { state.pulls++; initialDisposition = (await cancel()).status; },
+  });
+  const result = await new SandboxPublisher(ledger, connect).publish(initial);
+  assert.equal(initialDisposition, 'publish_recovery_required');
+  assert.ok(branch);
+  assert.deepEqual(result, { status: 'published', ...pull, sha: branch });
+  assert.equal(state.confirmed, canonicalDigest(result));
+
+  let remoteCalls = 0;
+  const restarted = new SandboxPublisher(ledger, () => {
+    remoteCalls++;
+    return Promise.reject(new Error('github_publish_timeout'));
+  });
+  state.expired = true;
+  assert.equal((await cancel()).status, 'published');
+  assert.deepEqual(await restarted.publish(input), result);
+  assert.equal(remoteCalls, 0);
+  assert.deepEqual([state.pushes, state.pulls], [1, 1]);
+
+  state.confirmed = canonicalDigest({ different: 'receipt' });
+  await assert.rejects(restarted.publish(input), /publish_readback_conflict/);
+  await assert.rejects(restarted.publish({ ...input, binding: { ...input.binding, leaseEpoch: 2 } }), /publish_key_conflict/);
+  assert.equal(remoteCalls, 0);
 });
 
 void test('G5 workspace: the slot claim mints an immutable issue order for each attempt', () => {

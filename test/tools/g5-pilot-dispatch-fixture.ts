@@ -141,6 +141,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   const denials: (ReturnType<typeof receipt> & { code: string; operation: string | null })[] = [];
   let responses = 0;
   let cancellation: Record<string, unknown> | undefined;
+  let publishDisposition: 'unknown' | 'confirmed' | undefined;
   let lease: Record<string, unknown> | undefined;
   let execution: Record<string, unknown> | undefined;
   const create = new Error('Goal creation reached');
@@ -189,7 +190,10 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         }
         if (statement.includes('FROM v2.executions') && execution) return [execution];
         if (statement.includes('INSERT INTO v2.action_intents') || statement.includes('INSERT INTO v2.delivery_attempts')) return [];
-        if (statement.includes('FROM v2.delivery_attempts')) return [];
+        if (statement.includes('FROM v2.delivery_attempts')) {
+          return publishDisposition && statement.includes('v2.g5_publish_dispatches')
+            ? [{ status: publishDisposition, g5_publish_fenced: true, dispatched: true }] : [];
+        }
         if (statement.includes('v2.g5_owner_key_pin')) {
           assert.deepEqual(parameters, [config.environmentId]);
           const spki = pinKey.export({ format: 'der', type: 'spki' });
@@ -316,6 +320,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     loseOwnerProof: () => { ownerUnavailable = true; },
     setMissingCancelBinding: (binding?: typeof missingCancelBinding) => { missingCancelBinding = binding; },
     denials,
+    observePublish: (status: typeof publishDisposition) => { publishDisposition = status; },
     sql, pool, journal, leaseState: () => lease?.state,
     cancel: (command: string[]) => runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host, command),
     changeSession: () => { workerSession = { ...workerContext, sessionId: 'different-worker-session' }; },

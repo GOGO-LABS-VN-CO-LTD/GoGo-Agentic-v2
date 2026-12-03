@@ -82,8 +82,14 @@ export function observeSuite(gate: Gate, tap: string): Observation {
     ...(requiredCase ? { requiredCase } : {}) };
 }
 
-export function guestResult(head: string, gate: Gate, status: string, tap: string): Observation {
-  if (status !== `admission-v1 ${head} 0\n` && status !== `admission-v1 ${head} 0\r\n`) {
+export function guestResult(head: string, gate: Gate, status: string, tap: string,
+  options?: { requireG5Measurements: boolean }): Observation {
+  const measurements = options?.requireG5Measurements ? ' g5-fixture=ok g5-residue=ok' : '';
+  const receipt = `admission-v1 ${head} 0${measurements}`;
+  if (status !== receipt + '\n' && status !== receipt + '\r\n') {
+    if (options?.requireG5Measurements) {
+      throw new Error('Guest supervisor did not confirm G5 fixture and residue at the requested SHA');
+    }
     throw new Error('Guest supervisor did not confirm successful execution at the requested SHA');
   }
   const observation = observeSuite(gate, tap);

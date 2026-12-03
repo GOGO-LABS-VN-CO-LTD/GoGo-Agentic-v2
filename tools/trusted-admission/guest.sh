@@ -136,6 +136,7 @@ fi
 
 step=gate
 suite_status=0
+measurements=
 as_admission npm --ignore-scripts run --silent "$command" >/dev/ttyS2 2>/dev/null || suite_status=$?
 if [[ -f "$seed/g5-fixture-image" ]]; then
   step=residue
@@ -143,9 +144,10 @@ if [[ -f "$seed/g5-fixture-image" ]]; then
   after_volumes=$(as_admission docker volume ls -q | sort)
   [[ "$after_volumes" == "$before_volumes" ]] || exit 1
   printf '# g5 suite teardown containers=0 cgroups=0 volume_set=unchanged suite_exit=%d\n' "$suite_status" >/dev/ttyS2
+  measurements=' g5-fixture=ok g5-residue=ok'
 fi
 step=gate
 (( suite_status == 0 )) || exit "$suite_status"
 # The candidate user never inherits the control port or a host handle.
 step=report
-printf 'admission-v1 %s 0\n' "$measured_head" >&3
+printf 'admission-v1 %s 0%s\n' "$measured_head" "$measurements" >&3

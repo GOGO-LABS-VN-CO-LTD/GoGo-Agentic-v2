@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -25,8 +26,10 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
   const head = execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
     'commit-tree', tree, '-m', 'Guest-like fixture'], { cwd: fixture, encoding: 'utf8' }).trim();
   execFileSync('git', ['update-ref', 'HEAD', head], { cwd: fixture });
-  copyFileSync(join(repository, 'tools/trusted-admission/guest-image.json'),
-    join(fixture, 'tools/trusted-admission/guest-image.json'));
+  const guestDisk = 'offline guest disk fixture';
+  writeFileSync(join(fixture, 'tools/trusted-admission/guest-image.json'), JSON.stringify({
+    url: 'https://images.example.test/guest.qcow2', sha256: createHash('sha256').update(guestDisk).digest('hex'),
+  }));
   const temp = join(bin, 'tmp');
   const probe = join(bin, 'probe');
   mkdirSync(temp);
@@ -168,6 +171,29 @@ if (args[0] === 'run' && gate) {
 }
 `);
   chmodSync(command, 0o755);
+  executable(join(bin, 'xorriso'), 'touch seed.iso');
+  executable(join(bin, 'curl'), "printf '%s' '" + guestDisk + "' > guest.qcow2");
+  executable(join(bin, 'sha256sum'), [
+    "node -e 'const { createHash } = require(\"node:crypto\");",
+    'console.log(createHash("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex"));\' "$1"',
+  ].join('\n'));
+  executable(join(bin, 'qemu-img'), "printf '%s\\n' '{\"format\":\"qcow2\"}'");
+  writeFileSync(join(bin, 'qemu-system-x86_64'), '#!' + process.execPath + '\n' + [
+    "const assert = require('node:assert/strict');",
+    "const { readFileSync, writeFileSync } = require('node:fs');",
+    "const { join } = require('node:path');",
+    "const head = readFileSync('seed/head', 'utf8').trim();",
+    "assert.equal(readFileSync('seed/command', 'utf8'), 'test:g5-stop:it\\n');",
+    "assert.match(readFileSync('seed/g5-fixture-image', 'utf8'), /^node:.+@sha256:[a-f0-9]{64}\\n$/);",
+    "const measurements = readFileSync(join(__dirname, 'g5-measurements'), 'utf8');",
+    "writeFileSync('status', 'admission-v1 ' + head + ' 0' + measurements + '\\n');",
+    "const cases = Array.from({ length: 12 }, (_, i) =>",
+    "  '    ok ' + (i + 1) + ' - ' + (i === 0 ? 'VerifiedStopUnder20ContendedRuns' : 'fixture case ' + i));",
+    "console.log(['TAP version 13', '# Subtest: G5 supervised stop', ...cases, '    1..12',",
+    "  'ok 1 - G5 supervised stop', '1..1', '# tests 13', '# fail 0', '# skipped 0', '# todo 0',",
+    "  '# g5 fixture teardown containers=0 processes=0 cgroups=0',",
+    "  '# g5 suite teardown containers=0 cgroups=0 volume_set=unchanged suite_exit=0'].join('\\n'));",
+  ].join('\n'), { mode: 0o755 });
   writeFileSync(join(bin, 'sudo'), `#!${process.execPath}
 const { execFileSync } = require('node:child_process');
 const { lstatSync } = require('node:fs');
@@ -183,13 +209,13 @@ if (args[0] === 'stat') {
   }
 }
 `, { mode: 0o755 });
-  const run = (scenario: string, image = '') => spawnSync(process.execPath, [
+  const run = (scenario: string, image = '', kvmReady = '') => spawnSync(process.execPath, [
     'tools/ci-guest-like.ts', fixture, fixture, head,
   ], {
     cwd: repository, encoding: 'utf8', env: {
       ...process.env, PATH: `${bin}:${process.env.PATH}`,
       GUEST_LIKE_DAEMON_IMAGE: `docker@sha256:${'a'.repeat(64)}`, GUEST_TEST_TAP: scenario,
-      GUEST_LIKE_RUNTIME_IMAGE: image, GUEST_LIKE_KVM_READY: '',
+      GUEST_LIKE_RUNTIME_IMAGE: image, GUEST_LIKE_KVM_READY: kvmReady,
     },
   });
   const full = run('full');
@@ -197,6 +223,26 @@ if (args[0] === 'stat') {
   assert.doesNotMatch(full.stdout, /^\[integration-g5-stop\] run argv/m);
   assert.equal(full.status, 1, full.stderr);
   assert.equal(full.stdout.match(/^integration-.+ PASS$/gm)?.length, 7);
+  for (const [name, measurements] of [
+    ['legacy receipt', ''],
+    ['missing fixture marker', ' g5-residue=ok'],
+    ['missing residue marker', ' g5-fixture=ok'],
+    ['both markers', ' g5-fixture=ok g5-residue=ok'],
+  ] as const) {
+    await t.test('G5 with 12 passing cases and ' + name, () => {
+      writeFileSync(join(bin, 'g5-measurements'), measurements);
+      const result = run('full', '', 'true');
+      assert.match(result.stdout, /^\[integration-g5-stop\]     1\.\.12$/m, result.stderr);
+      if (name === 'both markers') {
+        assert.equal(result.status, 0, result.stderr);
+        assert.match(result.stdout, /^integration-g5-stop PASS$/m);
+      } else {
+        assert.doesNotMatch(result.stdout, /^integration-g5-stop PASS$/m);
+        assert.equal(result.status, 1, result.stderr);
+        assert.match(result.stderr, /^integration-g5-stop FAIL: .*G5 fixture and residue/m);
+      }
+    });
+  }
   for (const [tap, slot] of [['short', 'integration-postgres'], ['missing', 'integration-launcher']] as const) {
     const result = run(tap);
     assert.equal(result.status, 1, result.stderr);

@@ -28,7 +28,7 @@ import { NODE_BASE } from '../../src/launcher/pins.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { loadGraph } from '../../src/reasoning/graph.ts';
 import { gogo, productB } from '../contracts/fixtures.ts';
-import { agentErrorFields, recordAgentRun, recordLauncherDiagnostics, safeDockerStderr } from './agent-diagnostics.ts';
+import { agentErrorFields, lastBuildStep, recordAgentRun, recordLauncherDiagnostics, safeDockerStderr } from './agent-diagnostics.ts';
 
 type LauncherConfig = ConstructorParameters<typeof DockerLauncher>[1];
 type LauncherDiagnostics = ReturnType<typeof recordLauncherDiagnostics>;
@@ -85,25 +85,6 @@ class DiagnosticDockerLauncher extends DockerLauncher {
       },
     };
   }
-}
-
-function lastBuildStep(progress: string) {
-  const names = new Map<string, string>();
-  let last: { vertex: string; step: string; status: string } | 'unobserved' = 'unobserved';
-  for (const line of progress.split(/\r?\n/)) {
-    const match = /^(#\d+) (.+)$/.exec(line);
-    if (!match) continue;
-    const [, vertex = '', detail = ''] = match;
-    if (/^(?:\[|exporting |importing |resolving |building )/.test(detail)) {
-      names.set(vertex, detail.replace(/[^ -~]/g, '?').slice(0, 160));
-    }
-    const step = names.get(vertex);
-    if (step) {
-      const status = /^(DONE|CACHED|ERROR|CANCELED)(?:[: ]|$)/.exec(detail)?.[1] ?? 'in_progress';
-      last = { vertex, step, status };
-    }
-  }
-  return last;
 }
 
 void test('LangGraph and Docker launcher isolation, fairness and quarantine', { timeout: 540_000 }, async t => {

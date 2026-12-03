@@ -316,7 +316,7 @@ function runG5Guest(gate: z.infer<typeof policySchema>['roster'][number], admiss
     if (tap) console.log(tap.trimEnd().replace(/^/gm, `[${gate.slot}] `));
     const failure = parseGuestFailure(status);
     if (failure?.head === head) throw new Error(`guest supervisor step=${failure.step} exit=${failure.exit}`);
-    const observation = guestResult(head, gate, status, tap);
+    const observation = guestResult(head, gate, status, tap, { requireG5Measurements: true });
     if (observation.kind !== 'tap' || observation.directPassed < 12) {
       throw new Error('G5 requires all 12 supervised stop subtests');
     }

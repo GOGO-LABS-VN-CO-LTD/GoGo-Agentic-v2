@@ -159,7 +159,8 @@ void test('container commands enforce offline install and read-only guest slots'
   const slots = roster.map(gate => guestSlotArgs(config, gate.script));
   assert.equal(slots.length, 9);
   for (const args of [install, ...slots]) {
-    for (const flag of ['--network=none', '--pull=never', '--read-only', '--platform=linux/amd64']) {
+    for (const flag of ['--network=none', '--pull=never', '--read-only', '--platform=linux/amd64',
+      '--cap-drop=ALL', '--security-opt=no-new-privileges']) {
       assert.ok(args.includes(flag), flag);
     }
     assert.equal(args[args.indexOf('--user') + 1], '1000:1000');
@@ -181,6 +182,7 @@ void test('container commands enforce offline install and read-only guest slots'
   assert.deepEqual(install.slice(-6), ['npm', 'ci', '--offline', '--ignore-scripts', '--no-audit', '--no-fund']);
   assert.ok(install.includes('NPM_CONFIG_GLOBALCONFIG=/dev/null'));
   assert.ok(!install.some(arg => arg.startsWith('NPM_CONFIG_USERCONFIG=')));
+  assert.ok(!install.some(arg => arg.includes('/v2-tmp')));
   for (const [index, gate] of roster.entries()) {
     const args = slots[index] ?? assert.fail(gate.slot);
     assert.deepEqual(mounts(args), [
@@ -188,5 +190,13 @@ void test('container commands enforce offline install and read-only guest slots'
       'type=bind,src=/stage/dist,dst=/checkout/dist',
     ]);
     assert.deepEqual(args.slice(-5), ['npm', '--ignore-scripts', 'run', '--silent', gate.script]);
+    if (gate.slot === 'v2') {
+      const options = '/v2-tmp:rw,exec,nosuid,nodev,uid=1000,gid=1000,mode=0700';
+      assert.equal(args[args.indexOf(options) - 1], '--tmpfs');
+      assert.ok(args.indexOf('TMPDIR=/v2-tmp') > args.indexOf('-i'));
+      assert.deepEqual(args.slice(-9, -7), ['sh', '-ec']);
+    } else {
+      assert.ok(!args.some(arg => arg.includes('/v2-tmp')));
+    }
   }
 });

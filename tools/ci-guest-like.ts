@@ -18,7 +18,6 @@ const daemonHost = `unix://${daemonSocketDir}/docker.sock`;
 const dockerCli = '/usr/local/bin/docker';
 const buildx = '/usr/local/libexec/docker/cli-plugins/docker-buildx';
 const scratch = '/scratch';
-const v2Temp = '/v2-tmp';
 const preflightExit = 42;
 class V2PreflightError extends Error {}
 
@@ -57,6 +56,21 @@ try {
 }
 SWC_PREFLIGHT
 "$@" || exit 1`;
+
+const telegramStartup = String.raw`
+node --input-type=commonjs - <<'TELEGRAM_STARTUP'
+const { spawnSync } = require('node:child_process');
+const preload = '--import=tsx --import=file://${checkout}/test/integration/fixtures/telegram-once-config.ts';
+const env = { ...process.env, NODE_OPTIONS: [process.env.NODE_OPTIONS, preload].filter(Boolean).join(' ') };
+for (const [tool, args] of [['npm', ['--version']], ['node', ['-e', '']]]) {
+  const started = performance.now();
+  const result = spawnSync(tool, args, { env, stdio: 'ignore' });
+  const elapsed = Math.round(performance.now() - started);
+  console.error('telegram startup %s elapsed_ms=%d exit=%s', tool, elapsed,
+    result.status ?? result.signal ?? result.error?.code ?? 'unknown');
+}
+TELEGRAM_STARTUP
+exec "$@"`;
 
 const offlineProbe = String.raw`
 failed=0
@@ -134,7 +148,7 @@ const installEnv = ['NPM_CONFIG_CACHE=/cache', 'NPM_CONFIG_LOGS_MAX=0', 'NPM_CON
 const installOptions = ['--ignore-scripts', '--no-audit', '--no-fund'];
 
 type Container = { image: string; source: string; modules: string; dist: string; cache: string; home: string };
-type IsolatedDaemon = { name: string; runtime: string; cli: string; buildx: string; scratch: string };
+type IsolatedDaemon = { name: string; runtime: string; cli: string; buildx: string; scratch: string; dockerHome: string };
 
 function bind(source: string, target: string, readOnly: boolean) {
   return ['--mount', `type=bind,src=${source},dst=${target}${readOnly ? ',readonly' : ''}`];
@@ -144,11 +158,13 @@ function containerArgs(config: Container, stage: 'cache' | 'install' | 'slot' | 
   const warm = stage === 'cache';
   const v2 = stage === 'v2';
   const slot = stage === 'slot' || v2;
+  const script = command.at(-1);
+  const dockerBuild = script === 'test:launcher:it' || script === 'test:g5-stop:it';
   return [
     'run', '--rm', `--platform=${platform}`, `--network=${daemon ? `container:${daemon.name}` : warm ? 'bridge' : 'none'}`, '--pull=never',
     '--read-only', '--user', '1000:1000', '--cap-drop=ALL', '--security-opt=no-new-privileges',
-    '--ipc=none', '--tmpfs', '/tmp:rw,nosuid,nodev,mode=1777',
-    ...(v2 ? ['--tmpfs', `${v2Temp}:rw,exec,nosuid,nodev,uid=1000,gid=1000,mode=0700`] : []),
+    '--ipc=none', '--tmpfs', v2 ? '/tmp:rw,exec,nosuid,nodev,uid=1000,gid=1000,mode=0700' : '/tmp:rw,nosuid,nodev,mode=1777',
+    ...(daemon && dockerBuild ? ['--tmpfs', `${daemon.dockerHome}/.docker:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700`] : []),
     '--workdir', checkout, '--entrypoint', '/usr/bin/env',
     ...bind(config.source, checkout, true),
     ...bind(config.home, '/home/admission', true),
@@ -162,7 +178,7 @@ function containerArgs(config: Container, stage: 'cache' | 'install' | 'slot' | 
       ...bind(daemon.scratch, scratch, false),
     ] : []),
     config.image, '-i', ...admissionEnv, ...(slot ? [] : installEnv),
-    ...(v2 ? [`TMPDIR=${v2Temp}`] : []),
+    ...(v2 ? ['TMPDIR=/tmp'] : []),
     ...(daemon ? [`TMPDIR=${scratch}`, `V2_DOCKER=${dockerCli}`, 'TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1'] : []),
     ...command,
   ];
@@ -175,7 +191,8 @@ export function guestInstallArgs(config: Container) {
 export function guestSlotArgs(config: Container, script: string, daemon?: IsolatedDaemon) {
   const npm = ['npm', '--ignore-scripts', 'run', '--silent', script];
   if (script === 'check') return containerArgs(config, 'v2', ['sh', '-ec', v2Preflight, '--', ...npm]);
-  return containerArgs(config, 'slot', npm, daemon);
+  const command = script === 'test:it' ? ['sh', '-c', telegramStartup, '--', ...npm] : npm;
+  return containerArgs(config, 'slot', command, daemon);
 }
 
 function run(tool: string, args: string[]) {
@@ -220,14 +237,14 @@ function docker(stage: string, args: string[]) {
 
 const imageRef = z.string().regex(/^[a-z0-9][a-z0-9._/:\-]*@sha256:[a-f0-9]{64}$/);
 
-function startIsolatedDaemon(work: string, name: string, refs: string[]): IsolatedDaemon {
+function startIsolatedDaemon(work: string, name: string, refs: string[], dockerHome: string): IsolatedDaemon {
   if (!process.env.GUEST_LIKE_DAEMON_IMAGE) {
     throw new Error('CI_GUEST_LIKE_DAEMON_IMAGE requires an approved rootless DinD image digest');
   }
   const image = imageRef.parse(process.env.GUEST_LIKE_DAEMON_IMAGE);
   const runtime = join(work, 'docker-runtime');
   const daemon = { name, runtime, cli: join(work, 'docker-cli'),
-    buildx: join(work, 'docker-buildx'), scratch: join(work, 'scratch') };
+    buildx: join(work, 'docker-buildx'), scratch: join(work, 'scratch'), dockerHome };
   mkdirSync(runtime, { mode: 0o700 });
   mkdirSync(daemon.scratch, { mode: 0o700 });
   run('sudo', ['-n', 'chown', '1000:1000', runtime, daemon.scratch]);
@@ -343,9 +360,15 @@ function main(protectedPath: string, candidatePath: string, head: string) {
     const runtime = docker('runtime', containerArgs(config, 'slot', ['sh', '-ec', [
       'for tool in git bash openssl; do command -v "$tool" >/dev/null || { printf "missing %s\\n" "$tool"; exit 1; }; done',
       'node -v', 'npm -v',
+      // The child Docker CLI derives its home from passwd because it runs without HOME.
+      "awk -F: '$3 == 1000 { print $6 }' /etc/passwd",
     ].join('\n')]));
-    if (runtime.trim() !== `${lock.node.version}\n${lock.node.npm}`) {
+    const [nodeVersion, npmVersion, dockerHome, ...extra] = runtime.trimEnd().split('\n');
+    if (nodeVersion !== lock.node.version || npmVersion !== lock.node.npm) {
       throw new Error('pinned runtime does not match the Node/npm toolchain');
+    }
+    if (!dockerHome || extra.length || !/^(\/[\w.-]+)+$/.test(dockerHome) || resolve(dockerHome) !== dockerHome) {
+      throw new Error('pinned runtime must provide one absolute home directory for UID 1000');
     }
 
     let unsuccessful = false;
@@ -355,7 +378,7 @@ function main(protectedPath: string, candidatePath: string, head: string) {
       if (gate.kind === 'tap' && !daemonAttempted) {
         daemonAttempted = true;
         try {
-          daemon = startIsolatedDaemon(work, daemonName, lock.images.map(({ ref }) => ref));
+          daemon = startIsolatedDaemon(work, daemonName, lock.images.map(({ ref }) => ref), dockerHome);
         } catch (error) {
           daemonError = error;
         }

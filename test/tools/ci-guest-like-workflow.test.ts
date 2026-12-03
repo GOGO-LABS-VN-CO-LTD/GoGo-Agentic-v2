@@ -152,6 +152,12 @@ void test('container commands enforce offline install and read-only guest slots'
     dist: '/stage/dist', cache: '/stage/cache', home: '/stage/home',
   };
   const mounts = (args: string[]) => args.flatMap((arg, index) => arg === '--mount' ? [args[index + 1]] : []);
+  const tmpfs = (args: string[]) => args.flatMap((arg, index) => arg === '--tmpfs' ? [args[index + 1]] : []);
+  const nonExecutableTmp = '/tmp:rw,nosuid,nodev,mode=1777';
+  const daemon = {
+    name: 'guest-like-daemon', runtime: '/stage/docker-runtime', cli: '/stage/docker-cli',
+    buildx: '/stage/docker-buildx', scratch: '/stage/scratch', dockerHome: '/home/node',
+  };
   const install = guestInstallArgs(config);
   const { roster } = policySchema.parse(JSON.parse(
     readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8'),
@@ -164,7 +170,6 @@ void test('container commands enforce offline install and read-only guest slots'
       assert.ok(args.includes(flag), flag);
     }
     assert.equal(args[args.indexOf('--user') + 1], '1000:1000');
-    assert.equal(args[args.indexOf('--tmpfs') + 1], '/tmp:rw,nosuid,nodev,mode=1777');
     assert.equal(args[args.indexOf('--entrypoint') + 1], '/usr/bin/env');
     assert.equal(args[args.indexOf(config.image) + 1], '-i');
     assert.ok(args.includes('HOME=/home/admission'));
@@ -180,6 +185,7 @@ void test('container commands enforce offline install and read-only guest slots'
     'type=bind,src=/stage/dist,dst=/checkout/dist', 'type=bind,src=/stage/cache,dst=/cache,readonly',
   ]);
   assert.deepEqual(install.slice(-6), ['npm', 'ci', '--offline', '--ignore-scripts', '--no-audit', '--no-fund']);
+  assert.deepEqual(tmpfs(install), [nonExecutableTmp]);
   assert.ok(install.includes('NPM_CONFIG_GLOBALCONFIG=/dev/null'));
   assert.ok(!install.some(arg => arg.startsWith('NPM_CONFIG_USERCONFIG=')));
   assert.ok(!install.some(arg => arg.includes('/v2-tmp')));
@@ -191,12 +197,17 @@ void test('container commands enforce offline install and read-only guest slots'
     ]);
     assert.deepEqual(args.slice(-5), ['npm', '--ignore-scripts', 'run', '--silent', gate.script]);
     if (gate.slot === 'v2') {
-      const options = '/v2-tmp:rw,exec,nosuid,nodev,uid=1000,gid=1000,mode=0700';
-      assert.equal(args[args.indexOf(options) - 1], '--tmpfs');
-      assert.ok(args.indexOf('TMPDIR=/v2-tmp') > args.indexOf('-i'));
+      assert.deepEqual(tmpfs(args), ['/tmp:rw,exec,nosuid,nodev,uid=1000,gid=1000,mode=0700']);
+      assert.ok(args.indexOf('TMPDIR=/tmp') > args.indexOf('-i'));
       assert.deepEqual(args.slice(-9, -7), ['sh', '-ec']);
     } else {
+      assert.deepEqual(tmpfs(args), [nonExecutableTmp]);
       assert.ok(!args.some(arg => arg.includes('/v2-tmp')));
+      const expectedTmpfs = [nonExecutableTmp];
+      if (gate.slot === 'integration-launcher' || gate.slot === 'integration-g5-stop') {
+        expectedTmpfs.push('/home/node/.docker:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700');
+      }
+      assert.deepEqual(tmpfs(guestSlotArgs(config, gate.script, daemon)), expectedTmpfs, gate.slot);
     }
   }
 });

@@ -30,9 +30,8 @@ function fixture(t: TestContext) {
   const dynamic = join(temporal, 'production-dynamic.yaml');
   const commission = join(runtime, 'commission.json');
   const witness = join(runtime, 'witness.json');
-  const bin = join(root, 'bin');
   const socketDir = join(home, '.colima/g5rt');
-  for (const path of [pgdata, bootstrap, secrets, temporal, outside, bin, socketDir, join(repo, 'deploy/g5/host'),
+  for (const path of [pgdata, bootstrap, secrets, temporal, outside, socketDir, join(repo, 'deploy/g5/host'),
     join(repo, 'deploy/g5/temporal'), join(repo, 'src/temporal'), join(repo, 'node_modules/@temporalio/client')]) {
     mkdirSync(path, { recursive: true });
   }
@@ -43,7 +42,10 @@ function fixture(t: TestContext) {
   const source = readFileSync(hostScript, 'utf8');
   assert.match(source, /\[ -S "\$socket" \]/u);
   assert.match(source, /\[ -t 2 \]/u);
-  writeFileSync(script, source.replaceAll('/Users/gogo-runtime', home)
+  // Shell functions work on a noexec temp mount and require no writes to the release checkout.
+  const shims = ['docker', 'colima', 'id', 'stat', 'mktemp', 'psql'].map(command =>
+    command + '() { "$FIXTURE_NODE" "$FIXTURE_DRIVER" ' + command + ' "$@"; }');
+  writeFileSync(script, source.replace('#!/bin/sh', ['#!/bin/sh', ...shims].join('\n')).replaceAll('/Users/gogo-runtime', home)
     .replace('[ -S "$socket" ]', '[ -f "$socket" ]')
     .replace('[ -t 2 ]', '[ -f "$FIXTURE_STATE/events" ]'));
   for (const path of ['package.json', 'deploy/g5/temporal/schema-tools.Dockerfile', 'deploy/g5/temporal-schema.sh',
@@ -58,7 +60,7 @@ function fixture(t: TestContext) {
   writeFileSync(join(sdk, 'index.js'), `
 import assert from 'node:assert/strict';
 import { appendFileSync } from 'node:fs';
-const log = event => appendFileSync(process.env.FIXTURE_STATE + '/events', JSON.stringify([event, '']) + '\\n');
+const log = (event, value = '') => appendFileSync(process.env.FIXTURE_STATE + '/events', JSON.stringify([event, value]) + '\\n');
 export const Connection = { lazy(options) {
   assert.equal(options.address, '127.0.0.1:7233');
   let checks = 0;
@@ -70,8 +72,8 @@ export const Connection = { lazy(options) {
       assert.ok(deadline > Date.now() && deadline <= Date.now() + 1_000);
       return check();
     },
-    healthService: { async check() {
-      log('health');
+    healthService: { async check(request) {
+      log('health', request.service);
       checks += 1;
       expired = process.env.FIXTURE_HEALTH === 'timeout';
       if (process.env.FIXTURE_HEALTH === 'unavailable') {
@@ -85,10 +87,6 @@ export const Connection = { lazy(options) {
 } };
 `);
 
-  for (const command of ['docker', 'colima', 'id', 'stat', 'mktemp', 'psql']) {
-    writeFileSync(join(bin, command), '#!/bin/sh\nexec "$FIXTURE_NODE" "$FIXTURE_DRIVER" ' + command + ' "$@"\n',
-      { mode: 0o700 });
-  }
   writeFileSync(join(pgdata, 'PG_VERSION'), '17\n');
   writeFileSync(witness, '{}\n', { mode: 0o600 });
   const configure = (path: string) => writeFileSync(commission, JSON.stringify({
@@ -122,7 +120,7 @@ export const Connection = { lazy(options) {
     writeFileSync(eventFile, '');
     const result = spawnSync('/bin/sh', [script, operation], {
         encoding: 'utf8', timeout: 15_000,
-        env: { PATH: bin + ':' + process.env.PATH, HOME: home, FIXTURE_STATE: root, FIXTURE_NODE: process.execPath,
+        env: { PATH: process.env.PATH, HOME: home, FIXTURE_STATE: root, FIXTURE_NODE: process.execPath,
           FIXTURE_DRIVER: resolve('test/tools/g5-host-fixture.ts'), PG_NETWORK: network, G5_PGDATA: pgdata,
           G5_PG_BOOTSTRAP_DIR: bootstrap, G5_PG_PORT: '55432', G5_BOOTSTRAP_LOGIN: 'bootstrap',
           G5_RUNTIME_DB: 'runtime', TEMPORAL_SECRETS_DIR: secrets, COMMISSION_CONFIG: commission, ...env },
@@ -244,18 +242,18 @@ void test('start-temporal checks readability with the server identity and rechec
 
 void test('start-temporal waits for SERVING and fails on bounded health timeouts', t => {
   const f = fixture(t);
+  const health = ['health', 'temporal.api.workflowservice.v1.WorkflowService'];
+  const close = ['health-close', ''];
   for (const scenario of ['timeout', 'unavailable']) {
     const result = f.run('start-temporal', { FIXTURE_HEALTH: scenario });
     assert.equal(result.status, 1, result.output);
     assert.match(result.output, /did not reach SERVING at 127\.0\.0\.1:7233 within 60s/u);
     assert.doesNotMatch(result.output, /frontend SERVING/u);
-    assert.deepEqual(result.events.filter(([name]) => name.startsWith('health')).map(([name]) => name),
-      ['health', 'health-close']);
+    assert.deepEqual(result.events.filter(([name]) => name.startsWith('health')), [health, close]);
   }
 
   const result = f.run('start-temporal');
   assert.equal(result.status, 0, result.output);
   assert.match(result.output, /frontend SERVING at 127\.0\.0\.1:7233/u);
-  assert.deepEqual(result.events.filter(([name]) => name.startsWith('health')).map(([name]) => name),
-    ['health', 'health', 'health-close']);
+  assert.deepEqual(result.events.filter(([name]) => name.startsWith('health')), [health, health, close]);
 });

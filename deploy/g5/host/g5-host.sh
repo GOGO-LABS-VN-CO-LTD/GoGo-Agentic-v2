@@ -29,8 +29,17 @@ case "$repo" in
   *) fail 'use the approved release checkout below the runtime home' ;;
 esac
 : "${PG_NETWORK:?set the G5 private Docker network}"
-jq -en --arg network "$PG_NETWORK" '$network | test("^[a-zA-Z0-9][a-zA-Z0-9_.-]*\\z") and
-  (. != "bridge" and . != "host" and . != "none")' >/dev/null || fail 'invalid private network name'
+node -e '
+  const [network] = process.argv.slice(1);
+  process.exit(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(network) && !["bridge", "host", "none"].includes(network) ? 0 : 1);
+' -- "$PG_NETWORK" || fail 'invalid private network name'
+
+mounts_json() {
+  node -e '
+    const [first, firstDest, firstWritable, second, secondDest] = process.argv.slice(1);
+    console.log(JSON.stringify([["bind", first, firstDest, firstWritable === "true"], ["bind", second, secondDest, false]]));
+  ' -- "$@"
+}
 
 mount_path() {
   case "$1" in
@@ -64,10 +73,17 @@ network() {
     [ "$1" = create ] || fail 'PG network missing; run prepare'
     d network create --driver bridge --opt com.docker.network.bridge.host_binding_ipv4=127.0.0.1 "$PG_NETWORK" >/dev/null
   fi
-  d network inspect "$PG_NETWORK" | jq -e '
-    length == 1 and (.[0] | .Driver == "bridge" and .Scope == "local" and (.Internal | not) and
-      .Options == {"com.docker.network.bridge.host_binding_ipv4": "127.0.0.1"} and
-      all((.Containers // {})[]; .Name == "pg" or .Name == "g5-temporal"))' >/dev/null ||
+  d network inspect "$PG_NETWORK" | node -e '
+    const assert = require("node:assert/strict");
+    const networks = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    assert.equal(networks.length, 1);
+    const net = networks[0];
+    assert.equal(net.Driver, "bridge");
+    assert.equal(net.Scope, "local");
+    assert.equal(net.Internal, false);
+    assert.deepEqual(net.Options, {"com.docker.network.bridge.host_binding_ipv4": "127.0.0.1"});
+    assert.ok(Object.values(net.Containers ?? {}).every(c => ["pg", "g5-temporal"].includes(c.Name)));
+  ' 2>/dev/null ||
     fail 'PG network driver, loopback default or membership mismatch'
 }
 
@@ -80,22 +96,32 @@ exists() { d container inspect "$1" >/dev/null 2>&1; }
 check_container() (
   name=$1 image=$2 port=$3 binding=$4 mounts=$5 entrypoint=$6 args=$7 running=$8
   shift 8
-  d container inspect "$name" | jq -e --arg image "$image" --arg network "$PG_NETWORK" \
-    --arg port "$port/tcp" --arg binding "$binding" --arg user "${1:-}" --arg name "$name" \
-    --argjson mounts "$mounts" --argjson entrypoint "$entrypoint" --argjson args "$args" --argjson running "$running" '
-    .[0] | .Image == $image and .HostConfig.NetworkMode == $network and
-      .HostConfig.Privileged == false and .HostConfig.PublishAllPorts == false and
-      .HostConfig.PortBindings == {($port): [{HostIp: "127.0.0.1", HostPort: $binding}]} and
-      .Config.Entrypoint == $entrypoint and .Config.Cmd == $args and
-      (if $name == "pg" then
-        ([.Config.Env[] | select(startswith("PGDATA="))] == ["PGDATA=/var/lib/postgresql/data"])
-      else .Config.User == $user end) and
-      ([.Mounts[] | [.Type, .Source, .Destination, .RW]] | sort) == ($mounts | sort) and
-      (if $running or .State.Running then .State.Running and
-        (.NetworkSettings.Networks | keys) == [$network] and
-        .NetworkSettings.Ports == {($port): [{HostIp: "127.0.0.1", HostPort: $binding}]}
-      else true end)
-  ' >/dev/null || fail "$name image, network, port, mounts, user, entrypoint or state mismatch"
+  d container inspect "$name" | node -e '
+    const assert = require("node:assert/strict");
+    const [name, image, network, port, binding, mounts, entry, args, running, user] = process.argv.slice(1);
+    const [c] = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    const ports = { [port]: [{ HostIp: "127.0.0.1", HostPort: binding }] };
+    assert.equal(c.Image, image);
+    assert.equal(c.HostConfig.NetworkMode, network);
+    assert.equal(c.HostConfig.Privileged, false);
+    assert.equal(c.HostConfig.PublishAllPorts, false);
+    assert.deepEqual(c.HostConfig.PortBindings, ports);
+    assert.deepEqual(c.Config.Entrypoint, JSON.parse(entry));
+    assert.deepEqual(c.Config.Cmd, JSON.parse(args));
+    if (name === "pg") {
+      assert.deepEqual(c.Config.Env.filter(e => e.startsWith("PGDATA=")), ["PGDATA=/var/lib/postgresql/data"]);
+    } else {
+      assert.equal(c.Config.User, user);
+    }
+    const sorted = rows => rows.map(row => JSON.stringify(row)).sort();
+    assert.deepEqual(sorted(c.Mounts.map(m => [m.Type, m.Source, m.Destination, m.RW])), sorted(JSON.parse(mounts)));
+    if (running === "true" || c.State.Running) {
+      assert.equal(c.State.Running, true);
+      assert.deepEqual(Object.keys(c.NetworkSettings.Networks), [network]);
+      assert.deepEqual(c.NetworkSettings.Ports, ports);
+    }
+  ' -- "$name" "$image" "$PG_NETWORK" "$port/tcp" "$binding" "$mounts" "$entrypoint" "$args" "$running" "${1:-}" \
+    2>/dev/null || fail "$name image, network, port, mounts, user, entrypoint or state mismatch"
 )
 
 start() {
@@ -123,7 +149,7 @@ SQL
 pg_settings() {
   : "${G5_PGDATA:?set the absolute Mac PGDATA directory}"
   : "${G5_PG_BOOTSTRAP_DIR:?set the dedicated bootstrap password directory}" "${G5_PG_PORT:?set the PG loopback port}"
-  jq -en --arg port "$G5_PG_PORT" '$port | test("^[1-9][0-9]{0,4}\\z") and (tonumber <= 65535)' >/dev/null ||
+  node -e 'const p = process.argv[1]; process.exit(/^[1-9][0-9]{0,4}$/.test(p) && Number(p) <= 65535 ? 0 : 1)' -- "$G5_PG_PORT" ||
     fail 'invalid PG loopback port'
   [ "$G5_PG_PORT" != 7233 ] || fail '7233 is reserved for Temporal'
   pgdata=$(runtime_bind_dir "$G5_PGDATA") || exit 1
@@ -145,9 +171,8 @@ fi
 exec docker-entrypoint.sh postgres
 SH
   )
-  pg_args=$(jq -cn --arg script "$pg_init" '["-ec",$script]')
-  pg_mounts=$(jq -cn --arg data "$pgdata" --arg bootstrap "$bootstrap" '
-    [["bind",$data,"/var/lib/postgresql/data",true],["bind",$bootstrap,"/run/g5-bootstrap",false]]')
+  pg_args=$(node -e 'console.log(JSON.stringify(["-ec", process.argv[1]]))' -- "$pg_init")
+  pg_mounts=$(mounts_json "$pgdata" /var/lib/postgresql/data true "$bootstrap" /run/g5-bootstrap)
 }
 
 check_pg() {
@@ -157,8 +182,11 @@ check_pg() {
 prepare() {
   : "${G5_BOOTSTRAP_LOGIN:?set the PG bootstrap login}" "${G5_RUNTIME_DB:?set the dedicated runtime DB name}"
   : "${TEMPORAL_SECRETS_DIR:?set the schema tool secret directory}"
-  jq -en --arg database "$G5_RUNTIME_DB" '$database | test("^[a-z][a-z0-9_]{0,62}\\z") and
-    (startswith("pg_") or IN("postgres", "template0", "template1", "temporal_persistence", "temporal_visibility") | not)' >/dev/null ||
+  node -e '
+    const db = process.argv[1];
+    const reserved = ["postgres", "template0", "template1", "temporal_persistence", "temporal_visibility"];
+    process.exit(/^[a-z][a-z0-9_]{0,62}$/.test(db) && !db.startsWith("pg_") && !reserved.includes(db) ? 0 : 1);
+  ' -- "$G5_RUNTIME_DB" ||
     fail 'invalid runtime DB name'
   command -v psql >/dev/null || fail 'install the release PostgreSQL client'
   [ -t 2 ] || fail 'use an interactive terminal for PostgreSQL password prompts'
@@ -199,8 +227,10 @@ prepare() {
       -e "POSTGRES_USER=$G5_BOOTSTRAP_LOGIN" --entrypoint sh "$pg_image" -ec "$pg_init" >/dev/null
   fi
   check_pg false
-  d container inspect pg | jq -e --arg login "$G5_BOOTSTRAP_LOGIN" '.[0].Config.Env |
-    index("POSTGRES_USER=" + $login) != null' >/dev/null || fail 'PG bootstrap login mismatch'
+  d container inspect pg | node -e '
+    const [pg] = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    process.exit(pg.Config.Env.includes("POSTGRES_USER=" + process.argv[1]) ? 0 : 1);
+  ' -- "$G5_BOOTSTRAP_LOGIN" 2>/dev/null || fail 'PG bootstrap login mismatch'
   start pg
   check_pg true
   attempts=0
@@ -308,7 +338,7 @@ SELECT has_database_privilege(:'probe', current_database(), 'CONNECT')
 SQL
     version=$(psql -XAt -W -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$G5_PG_PORT" -U "$probe" -d "$store" \
       -c 'SELECT curr_version FROM public.schema_version WHERE db_name=current_database()')
-    jq -en --arg version "$version" '$version | test("^[1-9][0-9]*[.][0-9]+\\z")' >/dev/null ||
+    node -e 'process.exit(/^[1-9][0-9]*[.][0-9]+$/.test(process.argv[1]) ? 0 : 1)' -- "$version" ||
       fail "$probe did not read a schema version"
     printf '%s\n' "$versions" | grep -Fx "$store=$version" || fail "$probe schema version mismatch"
   done
@@ -327,7 +357,7 @@ try {
   while (performance.now() < end) {
     const deadline = Date.now() + Math.min(1_000, end - performance.now());
     const health = await connection.withDeadline(deadline, () =>
-      connection.healthService.check({})).catch(() => undefined);
+      connection.healthService.check({ service: "temporal.api.workflowservice.v1.WorkflowService" })).catch(() => undefined);
     // gRPC health ServingStatus.SERVING.
     if (Number(health?.status) === 1) break;
     await sleep(Math.min(1_000, Math.max(0, end - performance.now())));
@@ -343,8 +373,16 @@ JS
 start_temporal() {
   : "${COMMISSION_CONFIG:?set the commission JSON path}"
   pg_settings
-  config=$(jq -er '.temporal.configFile | select(type == "string")' "$COMMISSION_CONFIG")
-  witness=$(jq -er '.custody.witness | select(type == "string")' "$COMMISSION_CONFIG")
+  commission_path() {
+    node -e '
+      const [file, section, key] = process.argv.slice(1);
+      const value = JSON.parse(require("node:fs").readFileSync(file, "utf8"))[section]?.[key];
+      if (typeof value !== "string") process.exit(1);
+      process.stdout.write(value);
+    ' -- "$COMMISSION_CONFIG" "$@" 2>/dev/null || fail 'invalid commission path'
+  }
+  config=$(commission_path temporal configFile)
+  witness=$(commission_path custody witness)
   [ -f "$witness" ] && [ ! -L "$witness" ] && [ -s "$witness" ] || fail 'commission witness missing'
   mount_path "$config"
   [ "${config##*/}" = production.yaml ] || fail 'commission must render production.yaml'
@@ -375,9 +413,7 @@ JS
   server_image=$(cd "$repo" && node --import tsx --input-type=module -e \
     'import { TEMPORAL_SERVER_IMAGE } from "./src/temporal/topology.ts"; process.stdout.write(TEMPORAL_SERVER_IMAGE)')
   server_id=$(image_id "$server_image")
-  temporal_mounts=$(jq -cn --arg config "$config" --arg dynamic "$dynamic" '
-    [["bind",$config,"/etc/temporal/config/production.yaml",false],
-     ["bind",$dynamic,"/etc/temporal/config/production-dynamic.yaml",false]]')
+  temporal_mounts=$(mounts_json "$config" /etc/temporal/config/production.yaml false "$dynamic" /etc/temporal/config/production-dynamic.yaml)
   entry='["temporal-server"]'
   args='["--root","/etc/temporal","--env","production","start"]'
 

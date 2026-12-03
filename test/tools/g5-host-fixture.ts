@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { appendFileSync, existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 
 const [command, ...args] = process.argv.slice(2);
@@ -105,6 +105,7 @@ switch (command) {
     console.log(args[0] === '-un' ? 'gogo-runtime' : args[0] === '-g' ? '20' : '505');
     break;
   case 'stat':
+    assert.deepEqual(args.slice(0, -1), ['-f', '%u:%Lp']);
     console.log('505:' + (statSync(args.at(-1)!).mode & 0o777).toString(8));
     break;
   case 'colima':
@@ -121,8 +122,13 @@ switch (command) {
   case 'mktemp': {
     log('marker', args);
     // Record the attempted write as well as its cleanup by the script.
-    const run = spawnSync('/usr/bin/mktemp', args, { stdio: 'inherit' });
-    process.exit(run.status ?? 1);
+    assert.equal(args.length, 1);
+    const template = args[0]!;
+    assert.match(template, /\.g5-host-mapping\.XXXXXX$/u);
+    const path = template.slice(0, -6) + randomBytes(6).toString('hex');
+    writeFileSync(path, '', { flag: 'wx', mode: 0o600 });
+    console.log(path);
+    break;
   }
   case 'psql':
     if (args.includes('-c')) {

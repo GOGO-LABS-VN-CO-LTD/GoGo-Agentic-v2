@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { z } from 'zod';
 import { canonicalDigest } from '../../contracts/digests.ts';
 import type { ExecutionRequest } from '../../contracts/execution.ts';
@@ -15,14 +16,32 @@ export class AttemptCancelled extends Error {
   constructor() { super('execution_attempt_cancelled'); }
 }
 
-export function attemptCancellation(request: ExecutionRequest, target: PublishTarget, binding: WorkspaceBinding) {
-  const { path, attemptId, sessionId, leaseId, leaseEpoch, write } = request;
+export function schedulerStopAttestor(environment: string, key: Uint8Array) {
+  if (key.byteLength !== 32) throw new Error('scheduler_stop_key_invalid');
+  const secret = Buffer.from(key);
+  return (requestDigest: string, evidenceDigest: string) => createHmac('sha256', secret)
+    .update(`g5-scheduler-stop-v1:${environment}:${requestDigest}:${evidenceDigest}`).digest('hex');
+}
+
+export function attemptCancellation(request: ExecutionRequest, target: PublishTarget, binding: WorkspaceBinding,
+  attestStop?: ReturnType<typeof schedulerStopAttestor>) {
+  const { path, attemptId, sessionId, leaseId, leaseEpoch, claimRequestId, worktreeId, write } = request;
   const goal = [scopeKey(path.scope), path.goalId];
   const requestDigest = canonicalDigest(request);
   const keys = [...goal, path.planId, path.taskId, path.executionRunId, attemptId,
     requestDigest, sessionId, leaseId, leaseEpoch];
   const lockGoal = (sql: Sql, owner = false) => sql.query(
     'SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 ' + (owner ? 'FOR UPDATE' : 'FOR SHARE'), goal);
+  const claimKeys = [...keys.slice(0, 4), claimRequestId, requestDigest, path.executionRunId,
+    attemptId, leaseId, leaseEpoch, worktreeId];
+  const reconcileClaim = async (sql: Sql, verifiedStop?: string) => {
+    const attestation = verifiedStop && attestStop?.(requestDigest, verifiedStop);
+    if (verifiedStop && !attestation) throw new Error('scheduler_stop_authority_unavailable');
+    const { rows: [row] } = await sql.query(
+      'SELECT v2.reconcile_scheduler_claim($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) AS reconciled',
+      [...claimKeys, verifiedStop ?? null, attestation ?? null]);
+    if (verifiedStop && row?.reconciled !== true) throw new Error('scheduler_stop_evidence_denied');
+  };
   const read = async (sql: Sql) => {
     const { rows: [row] } = await sql.query(`SELECT disposition, command_id, claim_request_id FROM v2.g5_attempt_cancellations
       WHERE (scope_id,goal_id,plan_id,task_id,run_id,attempt_id,request_digest,session_id,lease_id,lease_epoch)
@@ -56,6 +75,12 @@ export function attemptCancellation(request: ExecutionRequest, target: PublishTa
 
   return {
     lockGoal,
+    async bindClaim(sql: Sql) {
+      const { rows: [row] } = await sql.query(
+        'SELECT v2.bind_scheduler_claim($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS bound', claimKeys);
+      return row?.bound === true;
+    },
+    reconcileClaim,
     async blocksMutation(this: void, sql: Sql) {
       return await read(sql) !== undefined;
     },
@@ -66,7 +91,11 @@ export function attemptCancellation(request: ExecutionRequest, target: PublishTa
     async record(sql: Sql, claimRequestId: string, commandId: string, grant: GrantRef) {
       // Caller holds the Goal exclusively before inspecting launch/publish evidence.
       const previous = await read(sql);
-      if (previous) return receipt(await reconciled(sql, previous));
+      if (previous) {
+        const current = await reconciled(sql, previous);
+        if (current.disposition === 'cancelled') await reconcileClaim(sql);
+        return receipt(current);
+      }
       const disposition = await observePublish(sql);
       const { rows: [row] } = await sql.query(`INSERT INTO v2.g5_attempt_cancellations
         (scope_id,goal_id,plan_id,task_id,run_id,attempt_id,request_digest,session_id,lease_id,lease_epoch,
@@ -74,6 +103,7 @@ export function attemptCancellation(request: ExecutionRequest, target: PublishTa
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
         RETURNING disposition, command_id, claim_request_id`,
       [...keys, claimRequestId, commandId, disposition, grant.grantId, grant.revision, grant.revokeEpoch]);
+      if (disposition === 'cancelled') await reconcileClaim(sql);
       return receipt(receiptRow.parse(row));
     },
   };

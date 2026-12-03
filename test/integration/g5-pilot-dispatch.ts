@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { createPrivateKey, generateKeyPairSync, sign } from 'node:crypto';
+import { createPrivateKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { appendFile, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
@@ -175,7 +175,7 @@ const childFixture = process.env.G5_TEST_DISPATCH_FIXTURE;
 if (childFixture) await setupChild(childFixture);
 
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
-  cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched',
+  cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
   publication?: typeof publicationCases[number]) {
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
@@ -285,9 +285,12 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     const app = postgresPool(appDsn, 1, { connectionTimeoutMillis: 4_000 });
     const observer = postgresPool(await dsn(config.database.doctor), 1, { connectionTimeoutMillis: 4_000 });
     const resolve = identityResolver(config, app, journal, observer);
+    const stopAuthorityKey = randomBytes(32);
     try {
       const reviewer = await resolve('owner');
       await provision(admin, async sql => {
+        await sql.query('INSERT INTO v2.g5_stop_authority(environment_id,secret) VALUES ($1,$2)',
+          [config.environmentId, stopAuthorityKey]);
         await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['access-control','command','planning','owner-review','execution']::v2.id[],
           privileges=privileges || ARRAY['command'] WHERE scope_id=$1 AND actor_id=$2`, [key, owner.subject.actorId]);
         await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['command','planning','execution','dispatch','jobs']::v2.id[],
@@ -498,6 +501,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
           G5_POLICY_PATH: await save('execution-policy.json', JSON.stringify({ environmentId: config.environmentId, rolePolicy: config.rolePolicy })),
           G5_PG_CONFIG_PATH: await save('execution-pg.json', JSON.stringify({ url: appDsn })),
           G5_JOURNAL_ROOT: config.custody.directory, G5_JOURNAL_WITNESS: config.custody.witness, G5_JOURNAL_KEY: config.custody.keyFile,
+          G5_STOP_AUTHORITY_KEY: await save('stop-authority.key', stopAuthorityKey),
           G5_INVENTORY_ROOT: attempt.inventoryRoot, G5_LEDGER_PATH: attempt.ledgerPath, G5_ARTIFACT_ROOT: join(tenantRoot, 'artifacts'),
           G5_SLOT_PATH: join(tenantRoot, 'slots.sqlite'), G5_CREDENTIAL_STATE: join(tenantRoot, 'credentials'),
           G5_CREDENTIAL_REF: settings.credentialRef, G5_CREDENTIAL_TENANT: canonicalDigest(config.scope),
@@ -570,6 +574,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
           }).parse(JSON.parse(line)));
           const statuses = async () => (await query('SELECT status FROM v2.effect_receipts WHERE scope_id=$1 AND attempt_id=$2 ORDER BY sequence',
             [key, exported.attemptId])).rows.map(row => row.status);
+          const claimDisposition = async () => (await query(
+            'SELECT disposition FROM v2.scheduler_claims WHERE (scope_id,request_id)=($1,$2)', [key, requestId])).rows;
           const cancel = (extraPreload: string[] = [], extraEnv: NodeJS.ProcessEnv = {}) => invoke(extraPreload, extraEnv,
             'cancel-attempt', path.goalId, exported.attemptId, canonicalDigest(exported), 'publish-cancel');
           async function beforeRelease<T>(operation: Promise<T>, name: string, timeoutMs = 3_500) {
@@ -627,7 +633,10 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
             if (guarded) {
               const cancelled = publication.startsWith('cancel-');
               const decision = await decide(publication);
-              if (cancelled) assert.partialDeepStrictEqual(decision, { status: beforePush ? 'cancelled' : gone.reason });
+              if (cancelled) {
+                assert.partialDeepStrictEqual(decision, { status: beforePush ? 'cancelled' : gone.reason });
+                assert.deepEqual(await claimDisposition(), [{ disposition: 'leased' }]);
+              }
               else assert.deepEqual(decision, { path, revoked: prepared.builderGrants });
               await writeFile(barrier + '.release', '');
               assert.deepEqual(await first, beforePush ? {
@@ -635,6 +644,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
               } : gone);
               assert.deepEqual((await readCalls()).map(call => call.kind), beforePush ? [] : ['push']);
               assert.deepEqual(await statuses(), beforePush ? ['absent'] : cancelled ? [] : ['unknown']);
+              assert.deepEqual(await claimDisposition(), [{ disposition: cancelled && beforePush ? 'cancelled' : 'leased' }]);
               return;
             }
             if (publication === 'two-workers') {
@@ -728,6 +738,19 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
             assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 1, pulls: 0 });
             return;
           }
+          const claimEvidence = async () => (await query(
+            'SELECT disposition,verified_stop_digest IS NOT NULL AS verified FROM v2.scheduler_claims WHERE (scope_id,request_id)=($1,$2)',
+            [key, requestId])).rows;
+          if (cancellation === 'stop_before_cancel') {
+            await assert.rejects(runEntry({ G5_TEST_UNSAFE_DIFF: '1' }), denied('workspace_path_denied'));
+            assert.deepEqual(await claimEvidence(), [{ disposition: 'leased', verified: true }]);
+            const decision = await cli('cancel-attempt', ...command);
+            assert.partialDeepStrictEqual(decision, { status: 'cancelled', attemptId: exported.attemptId, claimRequestId: requestId });
+            assert.deepEqual(await cli('cancel-attempt', ...command), decision);
+            assert.deepEqual(await claimEvidence(), [{ disposition: 'cancelled', verified: true }]);
+            assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 0, pulls: 0 });
+            return;
+          }
           const releaseFile = join(tenantRoot, 'workload-released');
           const running = cancellation !== 'before_launch';
           const uncertain = cancellation === 'probe_lost';
@@ -770,6 +793,10 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
               WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)`, keys)).rows,
             [{ state: uncertain ? 'stop_unconfirmed' : 'released' }]);
           } else assert.equal((await launchIntents()).rowCount, 0);
+          assert.deepEqual(await claimEvidence(), [{
+            disposition: !running ? 'active' : uncertain ? 'leased' : 'cancelled',
+            verified: running && !uncertain,
+          }]);
           return;
         }
         if (unsafeDiff) {
@@ -823,6 +850,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
         const disposition = await cli('cancel-attempt', ...cancelPublished);
         assert.partialDeepStrictEqual(disposition, { status: 'published', attemptId: requestB.attemptId });
         assert.deepEqual(await cli('cancel-attempt', ...cancelPublished), disposition);
+        assert.deepEqual((await query('SELECT disposition FROM v2.scheduler_claims WHERE (scope_id,request_id)=($1,$2)',
+          [key, requestB.claimRequestId])).rows, [{ disposition: 'leased' }]);
         assert.deepEqual(await submitB(), first);
         assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 1, pulls: 1, sha: published.sha });
         assert.deepEqual((await query(`SELECT state, launch_started FROM v2.leases

@@ -100,7 +100,7 @@ void test('F-03 first-run checklist refuses existing configs before writing eith
 });
 
 async function fixture(t: TestContext) {
-  const root = await fs.mkdtemp(join(os.tmpdir(), 'g5-preflight-'));
+  const root = await fs.realpath(await fs.mkdtemp(join(os.tmpdir(), 'g5-preflight-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const local = (path: string) => path.replaceAll('/Users/gogo-runtime/g5', root);
   const commission = JSON.parse(local(JSON.stringify(commissionTemplate))) as typeof commissionTemplate;
@@ -108,14 +108,17 @@ async function fixture(t: TestContext) {
   commission.temporal.probeDbPort = doctor.temporal.probeDbPort = 5432;
   const commissionPath = join(root, 'commission.json');
   const doctorPath = join(root, 'doctor.json');
-  const pgdata = join(root, 'pgdata');
   const home = join(root, 'runtime-home');
+  const instance = join(home, '.colima/_lima/colima-g5rt');
+  const vmDisk = join(dirname(instance), '_disks/colima-g5rt');
   const work = join(home, 'work');
   const preload = join(root, 'offline.mjs');
-  for (const path of [pgdata, work, commission.custody.directory, dirname(commission.custody.witness),
+  for (const path of [instance, vmDisk, work, commission.custody.directory, dirname(commission.custody.witness),
     dirname(commission.custody.keyFile), dirname(commission.temporal.configFile)]) {
     await fs.mkdir(path, { recursive: true, mode: 0o700 });
   }
+  await fs.writeFile(join(vmDisk, 'datadisk'), '');
+  await fs.symlink(instance, join(vmDisk, 'in_use_by'), 'dir');
   const write = (path: string, value: string | Buffer) => fs.writeFile(path, value, { mode: 0o600 });
   const save = () => Promise.all([write(commissionPath, JSON.stringify(commission)), write(doctorPath, JSON.stringify(doctor))]);
   const logins = {
@@ -144,7 +147,7 @@ async function fixture(t: TestContext) {
     const pg = createRequire(${JSON.stringify(join(repo, 'package.json'))})('pg');
     pg.Pool.prototype.connect = async () => { throw new Error(${JSON.stringify(sentinel)}); };
   `);
-  const args = [commissionPath, doctorPath, pgdata];
+  const args = [commissionPath, doctorPath, vmDisk];
   const call = (command: string, argv: string[]) => {
     const result = spawnSync(command, argv, {
       cwd: repo, encoding: 'utf8', timeout: 15_000,
@@ -164,7 +167,7 @@ async function fixture(t: TestContext) {
       syncBuiltinESMExports();
     });
   };
-  return { root, commission, doctor, commissionPath, doctorPath, pgdata, work, write, save, args, cli, pilot, asRuntime };
+  return { root, commission, doctor, commissionPath, doctorPath, instance, vmDisk, work, write, save, args, cli, pilot, asRuntime };
 }
 
 async function snapshot(root: string) {
@@ -262,7 +265,7 @@ void test('custody checks initial witness, empty journal and HMAC length', async
   const run = async (mapping = f.args) => statusOf(await preflight(mapping, noProbe), 'custody');
   const noMapping = f.args.slice(0, 2);
   assert.equal(statusOf(await preflight(noMapping, noProbe), 'host_pgdata'), 'BLOCKED');
-  assert.equal(statusOf(await preflight([...noMapping, join(f.root, 'missing-mount')], noProbe), 'host_pgdata'), 'BLOCKED');
+  assert.equal(statusOf(await preflight([...noMapping, join(f.root, 'missing-vm-disk')], noProbe), 'host_pgdata'), 'BLOCKED');
   await f.write(key, Buffer.alloc(31));
   assert.equal(await run(), 'FAIL');
   await f.write(key, Buffer.alloc(32));
@@ -281,7 +284,92 @@ void test('custody checks initial witness, empty journal and HMAC length', async
   assert.equal(await run(), 'FAIL');
 });
 
-void test('custody excludes PGDATA and both work roots through parent aliases', async t => {
+void test('preflight rejects a valid directory outside the work roots when it is not the g5rt VM disk', async t => {
+  const f = await fixture(t);
+  f.asRuntime();
+  const other = join(f.root, 'other-disk');
+  const alias = join(f.root, 'disk-alias');
+  const keyFile = join(f.vmDisk, 'journal.hmac');
+  await f.write(keyFile, Buffer.alloc(32));
+  const originalKey = f.commission.custody.keyFile;
+  f.commission.custody.keyFile = f.doctor.custody.keyFile = keyFile;
+  await f.save();
+  await fs.mkdir(other, { mode: 0o700 });
+  await fs.symlink(other, alias, 'dir');
+  for (const disk of [other, alias, f.instance]) {
+    const results = await preflight([f.commissionPath, f.doctorPath, disk], noProbe);
+    assert.deepEqual(results.find(result => result.name === 'host_pgdata'),
+      { status: 'FAIL', name: 'host_pgdata', reason: 'vm_disk_profile_mismatch' });
+    assert.equal(statusOf(results, 'custody'), 'FAIL');
+  }
+
+  f.commission.custody.keyFile = f.doctor.custody.keyFile = originalKey;
+  await f.save();
+  await fs.unlink(alias);
+  await fs.symlink(f.vmDisk, alias, 'dir');
+  const results = await preflight([f.commissionPath, f.doctorPath, alias], () => Promise.resolve({
+    status: 'PASS', name: 'postgres', reason: 'fixture',
+  }));
+  assert.equal(statusOf(results, 'host_pgdata'), 'PASS');
+  assert.equal(statusOf(results, 'postgres'), 'PASS');
+});
+
+void test('preflight requires the g5rt data disk attachment and private Colima directories', async t => {
+  const f = await fixture(t);
+  f.asRuntime();
+  const marker = join(f.vmDisk, 'in_use_by');
+  const image = join(f.vmDisk, 'datadisk');
+  const other = join(dirname(f.instance), 'colima-other');
+  await fs.mkdir(other, { mode: 0o700 });
+  const status = async () => statusOf(await preflight(f.args, noProbe), 'host_pgdata');
+  await fs.unlink(marker);
+  assert.equal(await status(), 'BLOCKED');
+  await fs.symlink(other, marker, 'dir');
+  assert.equal(await status(), 'BLOCKED');
+  await fs.unlink(marker);
+  await fs.symlink(f.instance, marker, 'dir');
+  await fs.unlink(image);
+  assert.equal(await status(), 'BLOCKED');
+  await fs.symlink(f.commission.custody.keyFile, image);
+  assert.equal(await status(), 'BLOCKED');
+  await fs.unlink(image);
+  await fs.writeFile(image, '');
+  const lima = dirname(f.instance);
+  for (const dir of [f.vmDisk, dirname(f.vmDisk), f.instance, lima, dirname(lima)]) {
+    await fs.chmod(dir, 0o755);
+    assert.equal(await status(), 'BLOCKED', dir);
+    await fs.chmod(dir, 0o700);
+  }
+});
+
+void test('preflight blocks credentials when the VM disk overlaps a work root', async t => {
+  const f = await fixture(t);
+  f.asRuntime();
+  const execWork = join(f.root, 'executor-work');
+  const runtimeDisk = join(f.work, 'runtime-disk');
+  const alias = join(f.root, 'disk-alias');
+  for (const path of [execWork, runtimeDisk]) await fs.mkdir(path, { mode: 0o700 });
+  await fs.symlink(f.vmDisk, alias, 'dir');
+  const realpath = fs.realpath;
+  t.mock.method(fs, 'realpath', (path: string) => realpath(path === '/Users/gogo-exec/work' ? execWork : path));
+  syncBuiltinESMExports();
+
+  for (const disk of [f.work, runtimeDisk, execWork, f.root]) {
+    const results = await preflight([f.commissionPath, f.doctorPath, disk], noProbe);
+    assert.equal(statusOf(results, 'host_pgdata'), 'FAIL');
+  }
+  for (const root of [f.vmDisk, f.instance]) {
+    f.doctor.dispatch.worktreeRoot = join(root, 'dispatch-work');
+    await f.save();
+    for (const disk of [f.vmDisk, alias]) {
+      const results = await preflight([f.commissionPath, f.doctorPath, disk], noProbe);
+      assert.deepEqual(results.find(result => result.name === 'host_pgdata'),
+        { status: 'FAIL', name: 'host_pgdata', reason: 'vm_disk_overlaps_work_or_invalid_work_root' });
+    }
+  }
+});
+
+void test('custody excludes the VM disk and both work roots through parent aliases', async t => {
   const f = await fixture(t);
   f.asRuntime();
   const execWork = join(f.root, 'executor-work');
@@ -291,7 +379,7 @@ void test('custody excludes PGDATA and both work roots through parent aliases', 
   syncBuiltinESMExports();
 
   const alias = join(f.root, 'alias');
-  for (const root of [f.work, execWork, f.pgdata]) {
+  for (const root of [f.work, execWork, f.vmDisk, f.instance]) {
     const protectedDirectory = join(root, 'protected');
     await fs.mkdir(protectedDirectory, { mode: 0o700 });
     await fs.symlink(root, alias, 'dir');
@@ -305,7 +393,7 @@ void test('custody excludes PGDATA and both work roots through parent aliases', 
     await fs.unlink(alias);
   }
 
-  const adjacent = f.pgdata + '-custody';
+  const adjacent = f.vmDisk + '-custody';
   await fs.mkdir(adjacent, { mode: 0o700 });
   const keyFile = join(adjacent, 'journal.hmac');
   await f.write(keyFile, Buffer.alloc(32));

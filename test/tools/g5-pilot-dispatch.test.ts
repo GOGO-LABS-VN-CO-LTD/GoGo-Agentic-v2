@@ -379,6 +379,16 @@ void test('F-01 blocks admission when repository dispatch is revoked between cla
   assert.equal(pilot.claimCount(), 1);
 });
 
+void test('await-claim checks repository revocation even when the claim cannot replay', async t => {
+  const pilot = fixture(t, 'ordered');
+  await pilot.claim();
+  pilot.expireClaim();
+  await assert.rejects(pilot.claim(), blocked('scheduler_claim'));
+  pilot.revoke();
+  await assert.rejects(pilot.claim(), blocked('dispatch/repository'));
+  assert.equal(pilot.claimCount(), 1);
+});
+
 void test('F-02 prepare blocks missing plan.admit with zero Goals', async t => {
   const pilot = fixture(t, 'empty', { ...rolePolicy, operations: rolePolicy.operations.filter(row => row.operationId !== 'plan.admit') });
   const result = await pilot.prepare().catch((error: unknown) => error);

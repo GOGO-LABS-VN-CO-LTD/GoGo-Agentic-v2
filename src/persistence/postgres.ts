@@ -516,16 +516,16 @@ async function readMigration(name: string) {
   return { sql, digest: sha256(sql) };
 }
 
-export async function checkDefaultMigrationHistory(sql: Sql): Promise<void> {
+export async function checkDefaultMigrationHistory(sql: Sql, requireHead = false): Promise<void> {
   const { rows } = await sql.query(`SELECT c.relkind, r.rolname,
     to_regnamespace('v2') IS NOT NULL AS has_schema
     FROM (SELECT to_regclass('public.v2_migration_history') AS ledger) status
     LEFT JOIN pg_class c ON c.oid=status.ledger LEFT JOIN pg_roles r ON r.oid=c.relowner`);
   const status = rows[0];
-  if (status?.relkind === null && status.has_schema === false) return;
+  if (!requireHead && status?.relkind === null && status.has_schema === false) return;
   if (status?.relkind !== 'r' || status.rolname !== 'v2_owner' || !status.has_schema) deny('migration_history_mismatch');
   const history = await sql.query('SELECT ordinal, name, digest FROM public.v2_migration_history ORDER BY ordinal');
-  if (history.rows.length === 0) deny('migration_history_mismatch');
+  if (history.rows.length === 0 || (requireHead && history.rows.length !== migrations.length)) deny('migration_history_mismatch');
   await Promise.all(history.rows.map(async (row, index) => {
     const name = migrations[index];
     if (name === undefined || row.ordinal !== index + 1 || row.name !== name

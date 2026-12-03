@@ -453,7 +453,7 @@ Cấu hình JSON có các trường sau.
 | `app` | `g5_exec_app`, đọc digest của worker pin để nạp execution deployment |
 | `recovery` | `g5_recovery` |
 | `verifier` | `g5_inventory_verifier` |
-| `doctor` | `g5_doctor`, chỉ đọc recovery gate, Owner key pin và digest của worker pin |
+| `doctor` | `g5_doctor`, đọc migration ledger để đối chiếu thứ tự, tên và digest với release hiện tại, cùng recovery gate, Owner key pin và digest của worker pin |
 
 Mỗi proof file chứa `{ claims, signature }`. Claims gồm `channel` (`cli` cho Owner, `worker` cho service worker), `externalId`, `sessionId`, `subject`, `scope`, `environmentId`, `policyDigest`, `expiresAt` theo ISO UTC. Tại thời điểm kiểm tra, proof phải còn hiệu lực và còn tối đa 30 phút. Signer được Owner duyệt ký ASCII của `canonicalDigest(claims)` bằng Ed25519. Mã hóa signature bằng base64url và lưu public key tương ứng dưới dạng PEM SPKI. Operator xác minh nguồn public key trước commission lần đầu.
 

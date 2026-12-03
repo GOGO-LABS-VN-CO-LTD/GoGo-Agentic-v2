@@ -23,6 +23,11 @@ const verified = { version: 1, outcome: 'verified_stopped', identity, requestedS
 
 void test('G5 ExecutionRequest and ProcessIdentity are strict and bind run, attempt, lease and session', () => {
   assert.ok(ExecutionRequestSchema.safeParse(executionRequest()).success);
+  const { claimRequestId, ...legacy } = executionRequest();
+  assert.equal(ExecutionRequestSchema.safeParse(legacy).success, false);
+  assert.equal(ExecutionRequestSchema.safeParse({ ...legacy, version: 1 }).success, false);
+  assert.equal(ExecutionRequestSchema.safeParse({ ...legacy, version: 1, claimRequestId }).success, false);
+  assert.equal(ExecutionRequestSchema.parse(executionRequest()).claimRequestId, claimRequestId);
   assert.ok(ProcessIdentitySchema.safeParse(identity).success);
   assert.equal(ExecutionRequestSchema.safeParse({ ...executionRequest(), argv: ['sh'] }).success, false, 'broker owns argv');
   assert.equal(ExecutionRequestSchema.safeParse({ ...executionRequest(), operation: 'push' }).success, false);

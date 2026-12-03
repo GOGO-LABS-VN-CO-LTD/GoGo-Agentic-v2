@@ -90,14 +90,39 @@ mất phản hồi, đối chiếu receipt đã ghi trước khi mở review m�
 ID từ `event.reference.evidenceId` và policy version của approval grant từ
 deployment. Worker dùng proof worker, cùng run, digest và epoch từ card.
 
+Đặt `G5_CLAIM_REQUEST_FILE` thành đường dẫn riêng cho lượt claim trong thư
+mục operator đã bảo vệ ngoài `~/work`. Lệnh lưu ID trước khi gọi CLI lần đầu.
+Khi retry, trỏ lại cùng file. Khi reassignment, chọn đường dẫn file mới để
+tạo ID mới và giữ lại file của lượt cũ.
+
 ```sh
-node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts await-claim "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH"
+: "${G5_CLAIM_REQUEST_FILE:?claim ID file for this turn}"
+if [ ! -e "$G5_CLAIM_REQUEST_FILE" ]; then
+  (umask 077; set -C; node -p 'require("node:crypto").randomUUID()' >"$G5_CLAIM_REQUEST_FILE") || exit 1
+fi
+CLAIM_REQUEST_ID="$(cat "$G5_CLAIM_REQUEST_FILE")"
+node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts await-claim "$G5_PILOT_CONFIG" \
+  "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "${CLAIM_REQUEST_ID:?saved claim ID}"
 ```
 
 Control worker xử lý approval theo thứ tự. CLI đợi có giới hạn tới
 `executing`, `admission_open` và `sequence === workflow_sequence`. Receipt
 gồm `path`, `planDigest`, `scopeEpoch`, `approvalId`, `requestId` và
 `admitted: true`. Retry cùng binding trả cùng receipt khi claim còn hợp lệ.
+TTL để lấy lease là **10 phút** tính từ lúc `await-claim` ghi claim vào
+PostgreSQL lần đầu. Retry cùng ID giữ nguyên deadline. Nếu claim hết hạn
+trước khi lấy lease, execution trả `approval_required`. Sau khi xác minh
+chưa có lease và approval vẫn hiệu lực, tạo file `G5_CLAIM_REQUEST_FILE` mới,
+chạy lại `await-claim` với ID mới rồi chạy `export` và `attest` cho ID đó.
+Giữ file ID và receipt cũ để đối chiếu. Nếu đã có lease, xử lý theo bước 5–6.
+
+`request_id` là bearer ID trong scope vì service worker cùng scope có thể
+đọc claim qua RLS. Trusted caller chỉ dùng ID của chính lượt claim mình đã
+lưu và giữ file ID trong thư mục operator được bảo vệ. Temporal Scheduler
+Activity hiện chỉ chạy trong fixture integration. Khi nối execution
+production, caller Temporal phải giữ nguyên `requestId` do Activity trả về
+trong `ExecutionRequest.claimRequestId` qua mọi retry.
+
 Mốc pilot 2 dừng tại dispatchability. Bước 3 bắt đầu lượt pilot 3.
 
 Khi Owner từ chối hoặc pilot kết thúc, dừng nhận việc mới và thu hồi cả hai
@@ -111,7 +136,7 @@ node --import tsx tools/g5-pilot.ts revoke "$G5_PILOT_CONFIG" "$GOAL_ID" "$REPOS
 
 Đối chiếu hai ref trong `revoked` với `builderGrants` từ output `prepare`.
 Kiểm tra hai dòng `revoke_grant` tương ứng trong denial ledger. Retry
-`await-claim` cùng binding phải trả `BLOCKED dispatch/repository`.
+`await-claim` với cùng binding và ID khi claim còn hạn phải trả `BLOCKED dispatch/repository`.
 Giữ nguyên tham số khi retry để dùng lại cùng định danh thu hồi.
 
 ## 3. Operator xuất manifest và chuẩn bị host
@@ -144,10 +169,12 @@ chạy và replay, tối đa 10 phút tính từ lúc chạy `attest`. Giữ ngu
 đó khi retry lệnh attest.
 
 ```sh
+CLAIM_REQUEST_ID="$(cat "$G5_CLAIM_REQUEST_FILE")"
 run_pilot() {
   verb="$1"
   shift
-  node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts "$verb" "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "$@"
+  node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts "$verb" "$G5_PILOT_CONFIG" \
+    "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "${CLAIM_REQUEST_ID:?saved claim ID}" "$@"
 }
 EXPORT_JSON="$(run_pilot export)"
 ATTEST_JSON="$(run_pilot attest "$EXPIRES_AT")"
@@ -222,6 +249,7 @@ giữ nguyên `requestId` khi retry cùng lượt claim.
 
 Đối chiếu claim với request đã duyệt trong `$REQ`. Kiểm đủ `path` của task
 (`scope`, `goalId`, `planId`, `taskId`), `planDigest`, `scopeEpoch` và `approvalId`.
+Kiểm `requestId` trong claim khớp `claimRequestId` trong `$REQ` và ID đã lưu.
 `export` kiểm lại `Scheduler.admit(context, claim)` và chỉ thành công khi trả `true`.
 Lưu bốn giá trị đã đối chiếu và `requestId` vào evidence của lượt chạy (`$E`).
 
@@ -272,6 +300,10 @@ và repository. Trusted preload cấp
 `attempt.readRemote` bằng [`sandboxGitHubReadback`](../src/execution/internal/github-publish.ts)
 với installation token chỉ đọc.
 
+Với attempt đã publish trước migration 0056, dùng `requestId` từ receipt
+`await-claim` gốc hoặc `request_id` của claim tương ứng trong PostgreSQL.
+Gán ID đó cho `CLAIM_REQUEST_ID` khi gọi `receipt` và `reconcile`.
+
 ```sh
 run_pilot receipt >"$E/local-receipt.json"
 run_pilot reconcile >"$E/reconciled.json"
@@ -306,6 +338,27 @@ test "$(gh api "repos/$REPO/git/ref/heads/$BR" --jq '.object.sha')" = "$SHA"
 gh api --paginate --slurp "repos/$REPO/pulls/$PR/files" >"$E/pr-files.json"
 jq -e '[.[][] | .filename] == ["g5-proof.txt"] and all(.[][]; .previous_filename == null)' "$E/pr-files.json"
 ```
+
+### Nâng cấp 0055 → 0056
+
+Operator dừng nhận claim mới trước cutover. **Hoãn 0056 khi còn attempt dở.**
+Trên 0055, hoàn tất publish hoặc xác minh stop, release lease và reconcile
+effect theo bước 5–6. Lưu receipt kết thúc cho Owner đối chiếu trước khi nâng.
+Giữ nguyên manifest, request và worker proof đã ký. `ExecutionRequest` v2
+yêu cầu `claimRequestId` để bind đúng lượt claim tại lease gate. Đổi version
+giúp nhận diện rõ request cũ. Đường đọc receipt/reconcile vẫn đọc manifest
+v1, còn replay execution của attempt v1 phải hoàn tất trên 0055.
+
+Với claim legacy chưa tới lease, operator dừng caller cũ, xác minh binding
+đó chưa tạo lease và chưa phát sinh effect, rồi lưu readback cùng scope,
+Goal, plan ID, task, digest, epoch, approval và claim ID trong receipt riêng.
+Owner xác nhận đóng lượt pilot cũ, chạy `revoke` theo bước 2 và đối chiếu
+hai receipt thu hồi builder grant với denial ledger. Sau 0056, dùng
+`dispatch.runId` mới và chạy lại `prepare`, `review`, `approve` để có
+Goal, plan và approval mới. Operator dùng digest và epoch của lượt mới,
+tạo claim ID mới và lưu receipt `await-claim` cùng approval receipt. Dòng
+legacy `expires_at IS NULL` được giữ để audit và fence plan cũ. Nếu thiếu
+quyền hoặc receipt, giữ lượt chạy ở trạng thái **BLOCKED**.
 
 ## 6. Reconcile lease
 

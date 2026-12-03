@@ -1,3 +1,4 @@
+import { AttemptCancelled, attemptCancellation } from './internal/attempt-cancellation.ts';
 import { z } from 'zod';
 import { canonicalDigest, planDigest } from '../contracts/digests.ts';
 import { ApprovalSchema } from '../contracts/domain.ts';
@@ -54,7 +55,8 @@ export type ExecutionDeployment = {
   ledgerPath: string;
   target: PublishTarget;
   connect: PublishConnection;
-  createLifecycle(inventory: ExecutionInventory): Pick<ProcessLifecycle, 'start' | 'supervise' | 'reconcileFinished'>;
+  createLifecycle(inventory: ExecutionInventory): Pick<ProcessLifecycle, 'start' | 'supervise' | 'reconcileFinished'>
+    & Partial<Pick<ProcessLifecycle, 'reconcileCancelled'>>;
 };
 
 // The trusted deployment preload calls this with a pinned image, a dedicated daemon and a
@@ -116,6 +118,13 @@ export function configureExecution(deployment: ExecutionDeployment): void {
   const { path } = expected;
   const scope = scopeKey(path.scope);
   const expectedDigest = canonicalDigest(expected);
+  const cancellation = attemptCancellation(expected);
+  const cancelled = { status: 'blocked', reason: 'execution_attempt_cancelled' } as const;
+  const assertNotCancelled = async (sql: Sql) => {
+    if (await cancellation.blocksMutation(sql)) throw new AttemptCancelled();
+  };
+  const isCancelled = (context: TenantContext) => principals.transactions.run(context,
+    { purpose: 'execution', action: 'read' }, cancellation.blocksMutation);
   const inventory = new ExecutionInventory(deployment.inventoryRoot);
   const stops = new InventoryStopAuthority(inventory);
   const store = new SavedWorkStore(deployment.artifactRoot, path.scope, registry, stops);
@@ -173,11 +182,12 @@ export function configureExecution(deployment: ExecutionDeployment): void {
         plan.approvalCapabilityId, grantPolicyVersion, path.goalId]);
       if (live.rows[0]?.allowed !== true) fail();
       if (mode === 'lease') {
-        const { planDigest, scopeEpoch, approvalId } = expected;
+        const { planDigest, scopeEpoch, approvalId, claimRequestId } = expected;
         const claim = await sql.query(`SELECT 1 FROM v2.scheduler_claims
           WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)
-            AND (plan_digest,scope_epoch,approval_id)=($5,$6,$7)`,
-        [scope, path.goalId, path.planId, path.taskId, planDigest, scopeEpoch, approvalId]);
+            AND (plan_digest,scope_epoch,approval_id,request_id)=($5,$6,$7,$8)
+            AND disposition='active' AND expires_at > clock_timestamp()`,
+        [scope, path.goalId, path.planId, path.taskId, planDigest, scopeEpoch, approvalId, claimRequestId]);
         if (claim.rowCount !== 1 || (await completedTasks(sql, plan, planDigest, path.taskId)).has(path.taskId)) fail();
       }
       if (lag > 0) {
@@ -210,7 +220,7 @@ export function configureExecution(deployment: ExecutionDeployment): void {
             || !sameSubject(context.principal.subject, subject)) return { admitted: false, reason: 'approval_required' };
         const prior = recordedAttempt();
         const leases = new WorkspaceLeaseCoordinator(principals.transactions, context, stops, store);
-        await currentApproval(context, publisher.hasAttempt(write, target)
+        await currentApproval(context, await isCancelled(context) || publisher.hasAttempt(write, target)
           || store.readDiffDenial(bound, expected.attemptId) !== undefined
           || prior?.phase === 'stopped' || prior?.phase === 'exited'
           || prior?.stop?.outcome === 'verified_stopped'
@@ -237,10 +247,14 @@ export function configureExecution(deployment: ExecutionDeployment): void {
       };
       const leases = new WorkspaceLeaseCoordinator(principals.transactions, context, stops, store);
       const publish = { write, target, binding: bound, attemptId: expected.attemptId, leases, store,
-        assertApproval: (sql: Sql) => currentApprovalIn(sql, context),
+        cancellation, assertApproval: (sql: Sql) => currentApprovalIn(sql, context),
         runSql: <T>(work: (sql: Sql) => Promise<T>) => principals.transactions.run(context, { purpose: 'execution', action: 'read' }, work) };
       const root = registry.authorizeFor(path.scope, bound).worktreeRoot;
       let prior = recordedAttempt();
+      if (prior?.phase === 'running' && await isCancelled(context)) {
+        await lifecycle.reconcileCancelled?.(prior.slotNonce);
+        prior = inventory.read(prior.slotNonce) ?? undefined;
+      }
       if (prior?.phase === 'stopped' || prior?.phase === 'exited') {
         await lifecycle.reconcileFinished(prior.slotNonce);
         prior = inventory.read(prior.slotNonce) ?? undefined;
@@ -259,6 +273,15 @@ export function configureExecution(deployment: ExecutionDeployment): void {
         ? { ...publish, stopped: { root, receipt: prior.stop, gitLink: prior.worktreeGitLink ?? '', publishReady: prior.publishReady === true } }
         : publish);
       if (existing) return existing;
+      if (await isCancelled(context)) {
+        if (prior?.stop?.outcome === 'stop_unconfirmed') {
+          await leases.recordStop(bound, prior.stop);
+          return { status: 'blocked', reason: 'stop_unconfirmed' };
+        }
+        if (prior?.stop?.outcome === 'never_started' && prior.phase === 'released') await leases.recordStop(bound, prior.stop);
+        if (!prior) await leases.releaseExpiredUnstarted(bound, expected.attemptId);
+        return cancelled;
+      }
       if (prior?.stop?.outcome === 'never_started' && prior.phase === 'released') {
         await leases.recordStop(bound, prior.stop);
         return { status: 'blocked', reason: 'execution_attempt_finished' };
@@ -274,11 +297,16 @@ export function configureExecution(deployment: ExecutionDeployment): void {
         lease: { version: 1, path, leaseId: bound.leaseId, holder: context.principal.subject, worktreeId: bound.worktreeId,
           epoch: bound.leaseEpoch, scopeEpoch: expected.scopeEpoch, state: 'held', acquiredAt: new Date(now).toISOString(),
           expiresAt: new Date(now + timeoutMs).toISOString() } }, async sql => {
+        await assertNotCancelled(sql);
         registry.bindingFor(path.scope, bound);
         gitLink = worktreeGitLink(root);
         assertCleanWorktree(root, write.baseSha);
         await currentApprovalIn(sql, context, 'lease');
-      }, expected.attemptId);
+      }, expected.attemptId).catch((error: unknown) => {
+        if (error instanceof AttemptCancelled) return { kind: 'cancelled' } as const;
+        throw error;
+      });
+      if (claim.kind === 'cancelled') return cancelled;
       if (claim.kind === 'never_started') return { status: 'blocked', reason: 'never_started' };
       if (claim.kind === 'busy') return { status: 'busy', holder: claim.holder, epoch: claim.epoch };
 
@@ -287,11 +315,21 @@ export function configureExecution(deployment: ExecutionDeployment): void {
       const started = await lifecycle.start(admission, { tenant: canonicalDigest(path.scope), argv, workspace: { root,
         credentialRef: bound.credentialRef, worktreeGitLink: gitLink,
         beginLaunch: async () => {
+          if (await isCancelled(context)) throw new AttemptCancelled();
           await assertApproval();
           await leases.beginLaunch(bound, expected.attemptId);
         },
-        assertHeld: async () => { await assertApproval(); await leases.requireMutation(bound); },
+        assertHeld: async () => {
+          if (await isCancelled(context)) throw new AttemptCancelled();
+          await assertApproval();
+          await leases.requireMutation(bound);
+        },
+        withLaunch: dispatch => leases.withMutation(bound, async (_guard, sql) => {
+          await assertNotCancelled(sql);
+          return dispatch();
+        }, undefined, { lockGoal: cancellation.lockGoal }),
         withHeld: dispatch => leases.withMutation(bound, async (guard, sql) => {
+          await assertNotCancelled(sql);
           await currentApprovalIn(sql, context);
           await guard.assertHeld();
           return dispatch();
@@ -308,13 +346,20 @@ export function configureExecution(deployment: ExecutionDeployment): void {
           return { status: 'blocked', reason: 'workflow_projection_lag' };
         }
       } else {
-        const stopped = await lifecycle.supervise(started.process, new AbortController().signal);
+        const stopped = await lifecycle.supervise(started.process, undefined, () => isCancelled(context),
+          recordCompletion => publish.runSql(async sql => {
+            // Fence the durable exit observation against Owner cancellation on the same Goal row.
+            if ((await cancellation.lockGoal(sql)).rowCount !== 1) throw new Error('goal_unavailable');
+            await assertNotCancelled(sql);
+            recordCompletion();
+          }));
         receipt = stopped.result;
         completed = !('trigger' in stopped) && receipt.outcome === 'verified_stopped' && receipt.requestedSignal === 'none';
       }
       if (receipt.outcome !== 'verified_stopped') {
         await leases.recordStop(bound, receipt);
-        return { status: 'blocked', reason: receipt.outcome };
+        return receipt.outcome === 'never_started' && await isCancelled(context)
+          ? cancelled : { status: 'blocked', reason: receipt.outcome };
       }
       const published = await publisher.publish({ ...publish, stopped: { root, receipt, gitLink, publishReady: completed } });
       if (!published) throw new Error('publish_missing');

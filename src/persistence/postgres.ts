@@ -326,7 +326,7 @@ const recovery052Migrations = [...recovery051Migrations, '0052_telegram_open_rec
 const recovery053Migrations = [...recovery052Migrations, '0053_telegram_binding.sql'] as const;
 // Append to recovery/053 so the existing ledger ordinals are preserved.
 const recovery054Migrations = [...recovery053Migrations, '0054_g5_worker_key_pin.sql'] as const;
-export const migrations = recovery054Migrations;
+export const migrations = [...recovery054Migrations, '0055_g5_attempt_cancellation.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;

@@ -1,3 +1,9 @@
+import { configureExecution } from '../../src/execution/adapter.ts';
+import { submitExecution } from '../../src/execution/index.ts';
+import { ProcessLifecycle } from '../../src/execution/internal/process-lifecycle.ts';
+import { ProviderSlots } from '../../src/launcher/slots.ts';
+import { PrincipalBroker } from '../../src/persistence/principal-broker.ts';
+import { daemon, image, limits } from '../execution/fake-daemon.ts';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
@@ -67,6 +73,10 @@ const repo = direct('dispatch', 'repository', repositoryId);
 const approvalGrant = { ...repo, grantId: 'pilot-approval-grant', grantee: owner,
   capability: { ...repo.capability, capabilityId: dispatch.approvalCapabilityId, action: 'approve', purpose: 'owner-review',
     resource: { ...path, kind: 'approval' as const, taskId: null, resourceId: path.planId } } };
+const controlGrant = { ...approvalGrant, grantId: 'pilot-control', capability: {
+  ...approvalGrant.capability, capabilityId: 'pilot-control', purpose: 'execution', action: 'control',
+  resource: { scope: gogo, kind: 'goal' as const, resourceId: path.goalId },
+} };
 const ref = ({ grantId, revision, revokeEpoch }: Grant) => ({ grantId, revision, revokeEpoch });
 const proofTask = { ...task, path: taskPath, baseRevision: baseSha, repositoryId, allowedPaths: [write.file],
   allowedActions: [agent, repo].map(grant => ({ capability: grant.capability, grant: ref(grant), tool: null,
@@ -103,7 +113,7 @@ const signed = (claims = decision, key = ownerKey.privateKey) =>
   sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), key).toString('base64url');
 
 configurePilotDispatch({
-  grant: () => Promise.resolve(undefined), intake: emptyGoalIntake,
+  grant: (_context, request) => Promise.resolve(request.operation === 'goal.control.owner' ? ref(controlGrant) : undefined), intake: emptyGoalIntake,
   authority: { approvalGrant: () => Promise.resolve(approvalGrant), reviewExecution: () => Promise.resolve('eligible'),
     resolvePlanDigests: () => assert.fail('unexpected plan construction') },
   planInputs: () => assert.fail('unexpected plan construction'), attestPlan: () => assert.fail('unexpected plan write'),
@@ -123,11 +133,47 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   let goals = setup === 'empty' ? 0 : 1;
   let saved: Record<string, unknown> | undefined;
   let workerSession = workerContext;
+  let ownerSession = ownerContext;
   let responses = 0;
+  let cancellation: Record<string, unknown> | undefined;
+  let lease: Record<string, unknown> | undefined;
+  let execution: Record<string, unknown> | undefined;
   const create = new Error('Goal creation reached');
   const sql: Sql = {
     query(statement, parameters) {
       const rows = (): Record<string, unknown>[] => {
+        if (statement.includes('INSERT INTO v2.g5_attempt_cancellations')) {
+          cancellation = { claim_request_id: parameters?.[10], command_id: parameters?.[11], disposition: parameters?.[12] };
+          return [cancellation];
+        }
+        if (statement.includes('FROM v2.g5_attempt_cancellations')) return cancellation ? [cancellation] : [];
+        if (statement.includes('FROM v2.effect_receipts')) return [];
+        if (statement.includes('SELECT clock_timestamp()')) return [{ now: new Date().toISOString() }];
+        if (statement.includes('pg_advisory_xact_lock')) return [];
+        if (statement.includes('MAX(epoch)')) return [{ epoch: lease?.epoch ?? 0 }];
+        if (statement.includes('NOT launch_started AND')) return [];
+        if (statement.includes('INSERT INTO v2.leases')) {
+          lease = { body: parameters?.[11], state: 'held', epoch: parameters?.[7], launch_intent: parameters?.[12], launch_started: false };
+          return [];
+        }
+        if (statement.includes('UPDATE v2.leases SET launch_started')) {
+          assert.ok(lease);
+          lease.launch_started = true;
+          return [lease];
+        }
+        if (statement.includes('UPDATE v2.leases SET state=$5')) {
+          assert.ok(lease);
+          Object.assign(lease, { state: parameters?.[4], body: parameters?.[5] });
+          return [lease];
+        }
+        if (statement.includes('FROM v2.leases')) return lease ? [lease] : [];
+        if (statement.includes('INSERT INTO v2.executions')) {
+          execution = { body: parameters?.[5] };
+          return [];
+        }
+        if (statement.includes('FROM v2.executions') && execution) return [execution];
+        if (statement.includes('INSERT INTO v2.action_intents') || statement.includes('INSERT INTO v2.delivery_attempts')) return [];
+        if (statement.includes('FROM v2.delivery_attempts')) return [];
         if (statement.includes('v2.g5_owner_key_pin')) {
           assert.deepEqual(parameters, [config.environmentId]);
           const spki = pinKey.export({ format: 'der', type: 'spki' });
@@ -196,7 +242,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   const host: Parameters<typeof runPilotDispatch>[1] = {
     recovery: () => Promise.resolve(pool), journal, observer: pool, control: () => Promise.resolve(pool),
     resolve(role) {
-      const context = role === 'owner' ? ownerContext : workerSession;
+      const context = role === 'owner' ? ownerSession : workerSession;
       return Promise.resolve({ context, broker: { transactions, environmentId: config.environmentId, policyDigest: deployment.policyDigest,
         head: () => Promise.resolve(head), join: () => assert.fail('unexpected policy transaction'),
         bind: () => assert.fail('unexpected settings bind'), recordDenial: () => assert.fail('unexpected policy receipt'),
@@ -217,6 +263,9 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     claim: () => runPilotDispatch(deployment, host, ['await-claim', path.goalId, approval.planDigest, String(epoch)]),
     attempt: (verb: string, ...args: string[]) => runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host,
       [verb, path.goalId, approval.planDigest, String(epoch), ...args]),
+    useWorkerProof: () => { ownerSession = workerContext; },
+    sql, pool, journal, leaseState: () => lease?.state,
+    cancel: (command: string[]) => runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host, command),
     changeSession: () => { workerSession = { ...workerContext, sessionId: 'different-worker-session' }; },
     review: () => runPilotDispatch(deployment, host, ['review', path.goalId]),
     approve: (claims = decision, signature?: string) => runPilotDispatch(deployment, host,
@@ -240,6 +289,92 @@ void test('F-01 exports only a durable claim and reuses the same request and wor
   pilot.revoke();
   await assert.rejects(pilot.attempt('export'), blocked('attempt_live_grants'));
   assert.equal(pilot.claimCount(), 1);
+});
+
+void test('G5 Owner cancels the exported scheduler attempt and replays the decision', async t => {
+  const pilot = fixture(t, 'ordered');
+  await pilot.claim();
+  const { requestFile } = await pilot.attempt('export') as { requestFile: string };
+  const request: unknown = JSON.parse(readFileSync(requestFile, 'utf8'));
+  const manifestRequest = G5ManifestSchema.shape.request.parse(request);
+  const command = ['cancel-attempt', path.goalId, manifestRequest.attemptId, canonicalDigest(request), 'owner-cancel'];
+  for (const invalid of [
+    ['cancel-attempt', 'foreign-goal', ...command.slice(2)],
+    ['cancel-attempt', path.goalId, 'foreign-attempt', ...command.slice(3)],
+  ]) {
+    assert.partialDeepStrictEqual(await pilot.cancel(invalid), { status: 'denied', correlationId: 'owner-cancel' });
+  }
+  const result = await pilot.cancel(command);
+  assert.partialDeepStrictEqual(result, { status: 'cancelled', attemptId: manifestRequest.attemptId, correlationId: 'owner-cancel' });
+  assert.deepEqual(await pilot.cancel(command), result);
+  pilot.useWorkerProof();
+  assert.partialDeepStrictEqual(await pilot.cancel(command), { status: 'denied', correlationId: 'owner-cancel' });
+});
+
+void test('G5 Owner cancel commits after release and wins against natural exit through submitExecution', async t => {
+  const pilot = fixture(t, 'ordered');
+  await pilot.claim();
+  const { manifestFile, worktree } = await pilot.attempt('export') as { manifestFile: string; worktree: string };
+  const manifest = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
+  const { request } = manifest;
+  const command = ['cancel-attempt', path.goalId, request.attemptId, canonicalDigest(request), 'owner-cancel-running'];
+  const workerRoot = join(root, 'worker-execution');
+  mkdirSync(workerRoot, { mode: 0o700 });
+  const slots = new ProviderSlots(join(workerRoot, 'slots.sqlite'));
+  t.after(() => slots.close());
+  const fake = daemon();
+  let pushes = 0;
+  let pulls = 0;
+  let naturalCompletion: boolean | undefined;
+  t.mock.method(PrincipalBroker.prototype, 'resolve', () => Promise.resolve(workerContext));
+  t.mock.method(ConnectionBroker.prototype, 'run',
+    (_context: unknown, _operation: unknown, work: (sql: Sql) => Promise<unknown>) => work(pilot.sql));
+  configureExecution({ pool: pilot.pool, journal: pilot.journal, policy: config,
+    credentials: { externalId: worker.actorId, sessionId: request.sessionId }, verify: () => assert.fail('fixture principal is provided by the broker'), subject: worker,
+    request, workspace: manifest.workspace, agentId: manifest.agentId, agentGrant: manifest.agentGrant,
+    queueId: manifest.queueId, approvalGrantPolicyVersion: manifest.approvalGrantPolicyVersion,
+    prompt: manifest.prompt, timeoutMs: manifest.timeoutMs, target: pilotTarget,
+    inventoryRoot: join(workerRoot, 'inventory'), artifactRoot: join(workerRoot, 'artifacts'),
+    ledgerPath: attempt.ledgerPath,
+    createLifecycle(inventory) {
+      const lifecycle = new ProcessLifecycle(fake.client, slots, inventory,
+        { image, bootId: attempt.bootId, hostId: attempt.hostId, daemonId: attempt.daemonId, limits, processProbe: () => 0,
+          workspaceLauncher: { stageG5: () => Promise.resolve({ args: [], mounts: [], cleanup: () => Promise.resolve(true) }),
+            verifyG5Container: () => Promise.resolve(true), recoverG5Credentials: () => Promise.resolve(true) } });
+      return {
+        start: lifecycle.start.bind(lifecycle),
+        reconcileFinished: lifecycle.reconcileFinished.bind(lifecycle),
+        async supervise(...args) {
+          const container = fake.containers.get(args[0].identity.containerId);
+          assert.ok(container?.running && !container.gated);
+          writeFileSync(join(worktree, write.file), 'pilot output\n');
+          assert.partialDeepStrictEqual(await pilot.cancel(command), { status: 'cancelled', attemptId: request.attemptId });
+          container.running = false;
+          container.exitCode = 0;
+          container.done?.({ code: 0, output: '', interrupted: false });
+          await args[0].exited;
+          const stopped = await lifecycle.supervise(...args);
+          naturalCompletion = !('trigger' in stopped);
+          assert.equal(naturalCompletion, false, 'committed Owner cancel must win over settled exit 0');
+          assert.partialDeepStrictEqual(stopped.result, { outcome: 'verified_stopped',
+            identity: args[0].identity, observation: { exited: true, removed: true, hostProcesses: 0 } });
+          return stopped;
+        },
+      };
+    },
+    connect: () => Promise.resolve({
+      readRef: () => Promise.resolve(null), findPulls: () => Promise.resolve([]),
+      push: () => { pushes++; return Promise.resolve(); },
+      createPull: () => { pulls++; return Promise.resolve(); },
+    }),
+  });
+  const blocked = { status: 'blocked', reason: 'execution_attempt_cancelled' };
+  assert.deepEqual(await submitExecution(request), blocked);
+  assert.equal(naturalCompletion, false);
+  assert.equal(pilot.leaseState(), 'released');
+  assert.deepEqual(await submitExecution(request), blocked);
+  assert.deepEqual({ pushes, pulls }, { pushes: 0, pulls: 0 });
+  assert.equal(fake.calls.filter(call => call[0] === 'start').length, 1);
 });
 
 void test('receipt and reconcile still check stored evidence after main advances', async t => {

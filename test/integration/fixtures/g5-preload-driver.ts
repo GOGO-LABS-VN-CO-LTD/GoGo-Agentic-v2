@@ -88,6 +88,7 @@ function container(args: string[], running: boolean) {
     State: { Running: running, Pid: running ? 710 : 0, StartedAt: running ? new Date().toISOString() : '0001-01-01T00:00:00Z',
       ExitCode: 0, OOMKilled: false },
     attach: undefined as FakeChild | undefined,
+    workloadReleased: false,
   };
   if (workload) {
     effects.launches++;
@@ -170,12 +171,21 @@ function dockerCall(args: string[], child: FakeChild) {
   }
   assert.equal(command, 'exec');
   if (args.includes('state')) return child.finish(JSON.stringify({ identity: { pid: 7, pgid: 7, processStart: '123', bootId,
-    supervisorPid: 6 }, gated: true, supervisor: { pid: 6, heartbeat: 1, state: 'S' }, workloadReady: false }));
+    supervisorPid: 6 }, gated: !item.workloadReleased,
+    supervisor: { pid: 6, heartbeat: item.workloadReleased ? Date.now() : 1, state: 'S' }, workloadReady: item.workloadReleased }));
   if (args.includes('release')) {
     fs.writeFileSync(join(tree, 'g5-proof.txt'), (process.env.G5_TEST_PROOF_CONTENT ?? 'approved run') + '\n');
     if (process.env.G5_TEST_UNSAFE_DIFF === '1') fs.writeFileSync(join(tree, 'package.json'), '{}\n');
+    item.workloadReleased = true;
+    if (process.env.G5_TEST_RELEASE_FILE) {
+      fs.writeFileSync(process.env.G5_TEST_RELEASE_FILE, item.Id);
+      return child.finish();
+    }
     item.State = { ...item.State, Running: false, Pid: 0 };
     item.attach?.finish('{"type":"fixture"}');
+  } else if (args.includes('signal') && item.workloadReleased) {
+    item.State = { ...item.State, Running: false, Pid: 0, ExitCode: 143 };
+    item.attach?.finish('', '', 143);
   } else assert.ok(args.includes('probe') || args.includes('inventory'), args.join(' '));
   return child.finish(args.includes('inventory') ? '[]' : '');
 }
@@ -249,6 +259,9 @@ globalThis.fetch = (input, init) => {
   if (url.pathname === api) return Promise.resolve(Response.json(repo));
   if (url.pathname.startsWith(api + '/git/ref/')) {
     const ref = 'refs/' + url.pathname.slice((api + '/git/ref/').length);
+    if (ref === effects.ref && process.env.G5_TEST_PUSH_READBACK_LOST === '1') {
+      return Promise.reject(new Error('fixture lost publish readback'));
+    }
     const sha = ref === remote.baseRef ? remote.baseSha : ref === effects.ref ? effects.sha : undefined;
     return Promise.resolve(sha ? Response.json({ ref, object: { type: 'commit', sha } }) : new Response('', { status: 404 }));
   }

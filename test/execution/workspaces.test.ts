@@ -346,6 +346,37 @@ void test('G5 workspace: restore publishes HEAD after a source commit and carrie
   } finally { fixture.remove(); }
 });
 
+void test('G5 workspace: restore streams a missing large staged blob under a Git allocation limit', async () => {
+  const fixture = workspace('g5-saved-blob-unit-');
+  try {
+    const source = fixture.tree('source-run', 'goal-1', 1);
+    const receiver = fixture.tree('receiver-run', 'goal-2', 2);
+    const store = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority);
+    const staged = randomBytes(1024 * 1024 + 4096);
+    writeFileSync(join(source.root, 'staged.txt'), staged);
+    git(source.root, 'add', 'staged.txt');
+    const oid = git(source.root, 'rev-parse', ':staged.txt');
+    store.capture(source.bound, 'large', fixture.stop(source.bound, 'attempt-large'));
+    rmSync(join(fixture.repo, '.git', 'objects', oid.slice(0, 2), oid.slice(2)));
+    assert.equal(spawnSync('git', ['cat-file', '-e', oid], { cwd: receiver.root }).status, 1);
+    const artifactsBefore = readdirSync(fixture.artifacts).sort();
+
+    // Permit a blob-sized readback but cap the extra buffer growth of hash-object --stdin.
+    git(fixture.repo, 'config', 'core.bigFileThreshold', '1m');
+    const previousLimit = process.env.GIT_ALLOC_LIMIT;
+    process.env.GIT_ALLOC_LIMIT = '1100000';
+    try {
+      await store.restore(source.bound, receiver.bound, 'large', allowMutation);
+    } finally {
+      if (previousLimit === undefined) delete process.env.GIT_ALLOC_LIMIT;
+      else process.env.GIT_ALLOC_LIMIT = previousLimit;
+    }
+    assert.equal(git(receiver.root, 'rev-parse', ':staged.txt'), oid);
+    assert.deepEqual(execFileSync('git', ['show', ':staged.txt'], { cwd: receiver.root, maxBuffer: 2 * 1024 * 1024 }), staged);
+    assert.deepEqual(readdirSync(fixture.artifacts).sort(), artifactsBefore);
+  } finally { fixture.remove(); }
+});
+
 void test('G5 workspace: publish re-takes the fence and survives a crash during checkpoint cleanup', async () => {
   const fixture = workspace('g5-saved-fence-unit-');
   try {

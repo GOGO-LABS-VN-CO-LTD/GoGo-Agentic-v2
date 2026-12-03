@@ -454,8 +454,16 @@ check_temporal_config_mounts() (
       fail 'inspect container mounts for Temporal config volume'
     node -e '
       const mounts = JSON.parse(process.argv[1]) ?? [];
-      if (!Array.isArray(mounts) || mounts.some(mount => mount.Name === process.argv[2])) process.exitCode = 1;
-    ' -- "$mounts" "$config_volume" 2>/dev/null || fail 'Temporal config volume is mounted by another container or mounts are invalid'
+      const [volume, configSource] = process.argv.slice(2);
+      const path = require("node:path").posix;
+      const contains = (parent, child) => {
+        const relative = path.relative(parent, child);
+        return relative !== ".." && !relative.startsWith("../");
+      };
+      if (!Array.isArray(mounts) || mounts.some(mount => mount.Name === volume ||
+        (mount.Type === "bind" && (!path.isAbsolute(mount.Source) ||
+          contains(configSource, mount.Source) || contains(mount.Source, configSource))))) process.exitCode = 1;
+    ' -- "$mounts" "$config_volume" "$config_source" 2>/dev/null || fail 'Temporal config volume is mounted by another container or mounts are invalid'
   done <<EOF
 $containers
 EOF

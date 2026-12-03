@@ -237,8 +237,15 @@ void test('start-temporal rejects running and stopped config volume consumers be
   const f = fixture(t);
   writeFileSync(join(f.root, configVolume + '.volume'), '');
   const consumer = join(f.root, 'other.json');
-  for (const Running of [true, false]) {
-    writeFileSync(consumer, JSON.stringify([{ State: { Running }, Mounts: [{ Type: 'volume', Name: configVolume }] }]));
+  const configSource = '/vm/volumes/' + configVolume;
+  for (const [Running, mount] of [
+    [true, { Type: 'volume', Name: configVolume }],
+    [false, { Type: 'volume', Name: configVolume }],
+    [true, { Type: 'bind', Source: configSource }],
+    [false, { Type: 'bind', Source: '/vm/volumes' }],
+    [false, { Type: 'bind', Source: configSource + '/production.yaml' }],
+  ] as const) {
+    writeFileSync(consumer, JSON.stringify([{ State: { Running }, Mounts: [mount] }]));
     const result = f.run('start-temporal');
     assert.equal(result.status, 1, result.output);
     assert.match(result.output, /Temporal config volume is mounted by another container/u);

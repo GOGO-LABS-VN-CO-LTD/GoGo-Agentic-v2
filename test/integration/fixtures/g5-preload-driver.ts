@@ -172,7 +172,9 @@ function dockerCall(args: string[], child: FakeChild) {
   assert.equal(command, 'exec');
   if (args.includes('state')) return child.finish(JSON.stringify({ identity: { pid: 7, pgid: 7, processStart: '123', bootId,
     supervisorPid: 6 }, gated: !item.workloadReleased,
-    supervisor: { pid: 6, heartbeat: item.workloadReleased ? Date.now() : 1, state: 'S' }, workloadReady: item.workloadReleased }));
+    // The supervisor advances its sequence every 50 ms, independently of wall-clock adjustments.
+    supervisor: { pid: 6, heartbeat: item.workloadReleased ? 1 + Math.floor(performance.now() / 50) : 1, state: 'S' },
+    workloadReady: item.workloadReleased }));
   if (args.includes('release')) {
     fs.writeFileSync(join(tree, 'g5-proof.txt'), (process.env.G5_TEST_PROOF_CONTENT ?? 'approved run') + '\n');
     if (process.env.G5_TEST_UNSAFE_DIFF === '1') fs.writeFileSync(join(tree, 'package.json'), '{}\n');

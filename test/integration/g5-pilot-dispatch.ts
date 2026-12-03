@@ -35,7 +35,6 @@ import { challenger, fixtureReviewFor, seedPlanCritique } from '../fixtures/crit
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
 import { upgradeLegacyPilot } from './g5-pilot.ts';
-import { assertG5CancellationStop } from './g5-entry.ts';
 
 const exec = promisify(execFile);
 const preload = 'test/integration/g5-pilot-dispatch-preload.ts';
@@ -593,10 +592,13 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
           // The independent Owner process commits only after the entry actually opens the workload gate.
           try {
             if (execution) {
-              const deadline = Date.now() + 14_000;
+              const deadline = performance.now() + 14_000;
               for (;;) {
-                if (await readFile(releaseFile, 'utf8').catch(() => '')) break;
-                assert.ok(Date.now() < deadline, 'workload release was not observed');
+                if (await readFile(releaseFile, 'utf8').catch((error: NodeJS.ErrnoException) => {
+                  if (error.code !== 'ENOENT') throw error;
+                  return '';
+                })) break;
+                assert.ok(performance.now() < deadline, 'workload release was not observed');
                 await Promise.race([delay(25), execution.then(() => assert.fail('worker exited before cancel'))]);
               }
             }
@@ -611,6 +613,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
           await assert.rejects(runEntry(), blocked(reason));
           assert.partialDeepStrictEqual(await readJson(effects), { launches: Number(running), pushes: 0, pulls: 0 });
           if (running) {
+            const { assertG5CancellationStop } = await import('./g5-entry.ts');
             await assertG5CancellationStop(attempt.inventoryRoot, exported, uncertain);
             const slots = new DatabaseSync(hostEnv.G5_SLOT_PATH, { readOnly: true });
             try {
@@ -675,8 +678,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
 }
 
 async function ordered(t: TestContext, sql: Sql, keys: string[]) {
-  const deadline = Date.now() + 65_000;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + 65_000;
+  while (performance.now() < deadline) {
     const row = (await sql.query(`SELECT workflow_phase, admission_open, workflow_sequence=sequence AS caught_up
       FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, keys)).rows[0];
     if (row?.workflow_phase === 'executing' && row.admission_open && row.caught_up) return;

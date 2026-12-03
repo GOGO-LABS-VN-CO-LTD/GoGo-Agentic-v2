@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -13,7 +13,15 @@ void test('F-02 the harness executes TAP slots and rejects an incomplete real TA
   t.after(() => rmSync(bin, { recursive: true, force: true }));
   // The v2 slot runs this test against a read-only, root-owned repository.
   const fixture = join(bin, 'checkout');
-  execFileSync('git', ['clone', '--quiet', '--no-local', '--depth=1', '--', repository, fixture]);
+  execFileSync('git', ['init', '--quiet', '--template=', fixture]);
+  mkdirSync(join(fixture, 'tools/trusted-admission/guest-image'), { recursive: true });
+  for (const path of ['package.json', 'package-lock.json', 'tools/trusted-admission/policy.json',
+    'tools/trusted-admission/guest-image/inputs.lock.json']) {
+    copyFileSync(join(repository, path), join(fixture, path));
+  }
+  execFileSync('git', ['add', '.'], { cwd: fixture });
+  execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+    'commit', '--quiet', '--no-gpg-sign', '-m', 'Guest-like fixture'], { cwd: fixture });
   const command = join(bin, 'docker');
   writeFileSync(command, `#!${process.execPath}
 const { execFileSync } = require('node:child_process');

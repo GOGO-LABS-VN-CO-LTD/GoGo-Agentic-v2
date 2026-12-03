@@ -81,6 +81,9 @@ void test('generator writes the pilot allowlist and scope through its CLI', asyn
   assert.equal(result.status, 0, `exit=${result.status}\n${result.stderr}`);
   const names = ['commission.json', 'doctor.json', 'inventory.bin', 'owner-claims.json', 'pilot.json', 'worker-claims.json'];
   assert.deepEqual((await readdir(destination)).sort(), names);
+  const directory = await lstat(destination);
+  assert.ok(directory.isDirectory());
+  assert.equal(directory.mode & 0o7777, 0o700);
   const path = (name: string) => join(destination, name);
   for (const name of names) {
     const info = await lstat(path(name));
@@ -204,6 +207,58 @@ void test('concurrent generation and retries preserve an existing output or syml
     assert.equal(await readFile(sentinel, 'utf8'), 'custodian config');
   }
   assert.equal(await readlink(link), existing);
+});
+
+void test('publish failure leaves the destination absent and the same CLI invocation can retry', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'g5-config-gen-publish-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const input = join(root, 'decisions.json');
+  const destination = join(root, 'generated');
+  await writeFile(input, JSON.stringify(decisions(root)));
+  const preload = join(root, 'fail-publish.mjs');
+  await writeFile(preload, `
+    import fs from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { basename, dirname } from 'node:path';
+    const open = fs.open;
+    fs.open = async (path, ...args) => {
+      const file = await open(path, ...args);
+      if (basename(path) === 'inventory.bin') {
+        const close = file.close.bind(file);
+        file.close = async () => {
+          await close();
+          // Invalidate the publish source after the final staged file has closed.
+          await fs.rm(dirname(path), { recursive: true });
+        };
+      }
+      return file;
+    };
+    syncBuiltinESMExports();
+  `);
+  const failed = spawnSync(process.execPath, ['--import', preload, ...generatorArgs(input, destination)], {
+    cwd: repo, encoding: 'utf8',
+  });
+  assert.ifError(failed.error);
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /No such file or directory/i);
+  await assert.rejects(lstat(destination), { code: 'ENOENT' });
+  const retry = generate(input, destination);
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.deepEqual((await readdir(destination)).sort(),
+    ['commission.json', 'doctor.json', 'inventory.bin', 'owner-claims.json', 'pilot.json', 'worker-claims.json']);
+});
+
+void test('publish refuses to replace even an empty destination directory', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'g5-config-gen-empty-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const input = join(root, 'decisions.json');
+  const destination = join(root, 'generated');
+  await writeFile(input, JSON.stringify(decisions(root)));
+  await mkdir(destination);
+  const original = await lstat(destination);
+  assert.equal(generate(input, destination).status, 1);
+  assert.equal((await lstat(destination)).ino, original.ino);
+  assert.deepEqual(await readdir(destination), []);
 });
 
 void test('a later write failure preserves a replacement at an earlier output path', async t => {

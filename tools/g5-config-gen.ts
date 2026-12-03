@@ -1,4 +1,5 @@
-import { link, mkdir, mkdtemp, open, readFile, rm } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, open, readFile, rm } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import commissionTemplate from '../deploy/g5/templates/commission.json' with { type: 'json' };
@@ -107,6 +108,21 @@ function artifacts(input: z.infer<typeof decisionsSchema>, destination: string) 
   };
 }
 
+// Node's rename can replace an empty directory. Ask the kernel to reject any existing entry.
+const renameExclusive = `
+import ctypes, os, sys
+source, destination = map(os.fsencode, sys.argv[1:])
+libc = ctypes.CDLL(None, use_errno=True)
+if sys.platform == 'darwin':
+    result = libc.renamex_np(source, destination, 4)  # RENAME_EXCL
+elif sys.platform == 'linux':
+    result = libc.renameat2(-100, source, -100, destination, 1)  # AT_FDCWD, RENAME_NOREPLACE
+else:
+    sys.exit('exclusive directory rename unavailable')
+if result != 0:
+    sys.exit(os.strerror(ctypes.get_errno()))
+`;
+
 async function main(args: string[]) {
   const [decisionsPath, outputPath] = args;
   if (args.length !== 2 || !decisionsPath || !outputPath) {
@@ -127,13 +143,10 @@ async function main(args: string[]) {
         await file.close();
       }
     }
-    await mkdir(destination, { mode: 0o700 });
-    for (const name of Object.keys(files)) {
-      await link(join(staging, name), join(destination, name));
-    }
-  } finally {
-    // Published paths may have changed. Cleanup owns only the private staging directory.
+    execFileSync('python3', ['-I', '-c', renameExclusive, staging, destination], { stdio: ['ignore', 'ignore', 'pipe'] });
+  } catch (error) {
     await rm(staging, { recursive: true, force: true });
+    throw error;
   }
 }
 

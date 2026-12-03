@@ -33,7 +33,10 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
     --version)
       test "$NODE_OPTIONS" = '${startupPreloads}' || exit 2
       printf 'npm probe stdout\\n'
-      if [ "$GUEST_TEST_TAP" = startup-failure ]; then exit 23; fi ;;
+      case "$GUEST_TEST_TAP" in
+        startup-failure) exit 23 ;;
+        startup-hang) trap '' TERM; exec sleep 8 ;;
+      esac ;;
     '--ignore-scripts run --silent test:it') exec '${process.execPath}' --test-reporter=tap -e "$GUEST_TEST_TAP_SOURCE" ;;
     '--ignore-scripts run --silent check') printf 'check invoked\\n' ;;
     *) exit 2 ;;
@@ -258,7 +261,7 @@ if (args[0] === 'stat') {
   });
 
   await t.test('only test:it measures both Telegram preloads and runs TAP after probe failure', () => {
-    const probes = (stdout: string) => [...stdout.matchAll(/^\[([^\]]+)\] telegram startup (npm|node) elapsed_ms=\d+ exit=(\d+)$/gm)]
+    const probes = (stdout: string) => [...stdout.matchAll(/^\[([^\]]+)\] telegram startup (npm|node) elapsed_ms=\d+ exit=(\w+)$/gm)]
       .map(match => match.slice(1));
     assert.deepEqual(probes(full.stdout), [['integration-postgres', 'npm', '0'], ['integration-postgres', 'node', '0']]);
     const failedProbe = run('startup-failure');
@@ -268,6 +271,12 @@ if (args[0] === 'stat') {
     assert.match(failedProbe.stdout, /^\[integration-postgres\] # fail 0\n[\s\S]*^\[integration-postgres\] telegram startup npm /m);
     assert.match(failedProbe.stdout, /^integration-postgres PASS$/m);
     assert.doesNotMatch(failedProbe.stdout, /probe stdout/);
+
+    const hungProbe = run('startup-hang');
+    assert.equal(hungProbe.status, 0, hungProbe.stderr);
+    assert.deepEqual(probes(hungProbe.stdout), [['integration-postgres', 'npm', 'ETIMEDOUT'], ['integration-postgres', 'node', '0']]);
+    assert.match(hungProbe.stdout, /^\[integration-postgres\] # fail 0$/m);
+    assert.match(hungProbe.stdout, /^integration-postgres PASS$/m);
   });
 
   for (const [scenario, diagnostic] of [

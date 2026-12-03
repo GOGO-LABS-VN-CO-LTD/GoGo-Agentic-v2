@@ -64,10 +64,11 @@ const preload = '--import=tsx --import=file://${checkout}/test/integration/fixtu
 const env = { ...process.env, NODE_OPTIONS: [process.env.NODE_OPTIONS, preload].filter(Boolean).join(' ') };
 for (const [tool, args] of [['npm', ['--version']], ['node', ['-e', '']]]) {
   const started = performance.now();
-  const result = spawnSync(tool, args, { env, stdio: 'ignore' });
+  // A stalled preload may ignore SIGTERM. The startup diagnostics must yield to the suite.
+  const result = spawnSync(tool, args, { env, stdio: 'ignore', timeout: 5_000, killSignal: 'SIGKILL' });
   const elapsed = Math.round(performance.now() - started);
   console.error('telegram startup %s elapsed_ms=%d exit=%s', tool, elapsed,
-    result.status ?? result.signal ?? result.error?.code ?? 'unknown');
+    result.error?.code ?? result.status ?? result.signal ?? 'unknown');
 }
 TELEGRAM_STARTUP
 exec "$@"`;

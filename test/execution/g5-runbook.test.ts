@@ -218,7 +218,8 @@ void test('G5 receipt and reconcile reject conflicting delivery, stop or remote 
       writes++;
       assert.match(statement, /v2\.complete_claim/u);
       assert.deepEqual(values, [request, canonicalDigest(request), action,
-        canonicalDigest(published), canonicalDigest({ target: pilotTarget, ref, file: write.file, baseRef: write.baseRef, remote })]);
+        canonicalDigest(published), canonicalDigest({ target: pilotTarget, ref, file: write.file, baseRef: write.baseRef, remote }),
+        manifest.approvalGrantPolicyVersion]);
       return Promise.resolve({ rows: [{ completed }], rowCount: 1 });
     } }));
   assert.deepEqual(await reconcile(remote), { ...receipt, ref });

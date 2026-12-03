@@ -341,9 +341,14 @@ Sau publish thật, lease có thể đã `released` trong khi claim vẫn ở `l
 Từ migration 0059, `reconcile` cho request v2 cần DSN `control` của
 `gogo-runtime`. Sau khi remote readback khớp, CLI dùng login `g5_control`,
 đặt effective role `v2_app` và gọi `v2.complete_claim` trong worker session.
-Writer ghi digest của published receipt và remote readback cùng với trạng thái
-`succeeded` của execution và claim trong một transaction. Nếu mất response,
-chạy lại `reconcile` với cùng request. Với manifest v1, CLI chỉ trả readback.
+Lần ghi đầu kiểm tra Goal còn cho phép dispatch và approval grant còn hiệu lực
+theo policy version dùng lúc cấp lease. Writer ghi digest của published receipt
+và remote readback cùng với trạng thái `succeeded` của execution và claim trong một transaction.
+Execution đi từ `running` qua `verifying` đến `succeeded` với exit receipt
+trỏ tới published receipt.
+Nếu mất response, chạy lại `reconcile` với cùng request. Khi proof khớp bản đã
+lưu, writer trả thành công mà không ghi thêm, kể cả khi Goal đã tạm dừng hoặc
+grant đã hết hạn hay bị thu hồi. Với manifest v1, CLI chỉ trả readback.
 
 Chuyển `request.json` và `publish.json` sang thư mục evidence trên máy Owner.
 Owner chạy readback độc lập với lượt `reconcile` trên host. Đặt `E` trỏ tới
@@ -407,6 +412,14 @@ reconcile xong. Giữ nguyên 0056 để xử lý và đối chiếu lại trư�
 0057, kể cả khi migration được chạy qua `commission`.
 
 Trên 0058, nếu approval được chèn qua đường import/provision với ngữ cảnh thiếu quyền `command`, trigger bỏ qua bước ghi `superseded` cho claim của plan tổ tiên. Lease gate vẫn chặn claim cũ, kể cả khi readback còn hiển thị `active`.
+
+### Nâng cấp 0058 → 0059
+
+Chạy lại `commission` theo mục 7 để áp dụng migration và cấp cho `g5_doctor`
+quyền `SELECT` trên các cột `ordinal`, `name` và `digest` của
+`public.v2_migration_history`. Nếu chỉ áp dụng migration mà chưa cấp quyền,
+`doctor` trả **BLOCKED** ở bước `migration`. Chạy `doctor` sau khi
+`commission` thành công và xác nhận **READY** trước khi tiếp tục pilot.
 
 ## 6. Reconcile lease
 

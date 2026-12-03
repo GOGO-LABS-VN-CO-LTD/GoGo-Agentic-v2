@@ -15,6 +15,7 @@ import type { TestContext } from 'node:test';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
 import { sandboxPublishArguments } from '../../src/contracts/execution.ts';
 import { AgentExecutionSchema, ApprovalSchema, EventSchema, LeaseSchema } from '../../src/contracts/domain.ts';
+import { transitionExecution } from '../../src/contracts/transitions.ts';
 import { configureExecution, createExecutionBinding } from '../../src/execution/adapter.ts';
 import type { ExecutionDeployment } from '../../src/execution/adapter.ts';
 import { submitExecution } from '../../src/execution/index.ts';
@@ -1364,9 +1365,11 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const action = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
     const readback = await readRemote();
     const observedDigest = canonicalDigest({ target, ref: 'refs/heads/g5/' + action, file, baseRef, remote: readback });
-    const submitProof = (binding: ExecutionRequest, readbackDigest: string | null) => broker.run(context, service,
-      sql => sql.query('SELECT v2.complete_claim($1,$2,$3,$4,$5) AS completed',
-        [binding, canonicalDigest(request), action, canonicalDigest(receipt.published), readbackDigest]));
+    const publishedDigest = canonicalDigest(receipt.published);
+    const submitProof = (binding: ExecutionRequest, readbackDigest: string | null,
+      proofDigest = publishedDigest, policyVersion: string | null = ownerGrant.policyVersion) => broker.run(context, service,
+      sql => sql.query('SELECT v2.complete_claim($1,$2,$3,$4,$5,$6) AS completed',
+        [binding, canonicalDigest(request), action, proofDigest, readbackDigest, policyVersion]));
     assert.deepEqual((await submitProof(request, null)).rows, [{ completed: false }]);
     assert.deepEqual((await submitProof({ ...request, scopeEpoch: request.scopeEpoch - 1 }, observedDigest)).rows,
       [{ completed: false }]);
@@ -1374,6 +1377,45 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const delivery = [...keys, run.taskId, run.executionRunId, action, request.attemptId];
     const deliveryKey = '(scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)';
     const match = deliveryKey + '=($1,$2,$3,$4,$5,$6,$7)';
+    const completionRows = () => withConnection(admin, async sql => (await sql.query(`SELECT
+      c.xmin::text AS claim_version, e.xmin::text AS execution_version, c.completion, e.exit_receipt
+      FROM v2.scheduler_claims c JOIN v2.executions e USING (scope_id,goal_id,plan_id,task_id,run_id)
+      WHERE (c.scope_id,c.request_id)=($1,$2)`, [scope, request.claimRequestId])).rows);
+    const countPublishes = () => withConnection(admin, async sql => (await sql.query(`SELECT count(*)::int AS count
+      FROM v2.g5_publish_dispatches WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)`, delivery.slice(0, 4))).rows);
+    const beforeCompletion = await completionRows();
+    const assertNoCompletion = async () => {
+      assert.deepEqual((await states()).rows, [{ disposition: 'leased', state: 'running' }]);
+      assert.deepEqual(await completionRows(), beforeCompletion);
+      assert.deepEqual(await taskWrites(), { executions: 1, leases: 1, launch_intents: 1 });
+      assert.deepEqual(await countPublishes(), [{ count: 1 }]);
+    };
+    assert.deepEqual((await submitProof(request, observedDigest, canonicalDigest('wrong-receipt'))).rows, [{ completed: false }]);
+    await assertNoCompletion();
+    assert.deepEqual((await submitProof(request, observedDigest, publishedDigest, 'wrong-policy')).rows, [{ completed: false }]);
+    await assertNoCompletion();
+    assert.deepEqual((await submitProof(request, observedDigest, publishedDigest, null)).rows, [{ completed: false }]);
+    await assertNoCompletion();
+    await withConnection(admin, client => transaction(client, async sql => {
+      await sql.query(`INSERT INTO v2.replan_decisions (scope_id,goal_id,plan_id,previous_approval_id,decision_id,body)
+        VALUES ($1,$2,$3,$4,'completion-fence','{}')`, [...keys, request.approvalId]);
+      await sql.query("INSERT INTO v2.task_fences VALUES ($1,$2,$3,$4,'completion-fence')", delivery.slice(0, 4));
+    }));
+    assert.deepEqual((await submitProof(request, observedDigest)).rows, [{ completed: false }]);
+    await assertNoCompletion();
+    await withConnection(admin, client => transaction(client, async sql => {
+      await sql.query("DELETE FROM v2.task_fences WHERE decision_id='completion-fence'");
+      await sql.query("DELETE FROM v2.replan_decisions WHERE decision_id='completion-fence'");
+      await sql.query(`INSERT INTO v2.g5_attempt_cancellations
+        (scope_id,goal_id,plan_id,task_id,run_id,attempt_id,claim_request_id,request_digest,
+         session_id,lease_id,lease_epoch,command_id,disposition,grant_id,grant_revision,grant_epoch)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'completion-cancel','cancelled',$12,$13,$14)`,
+      [...delivery.slice(0, 5), request.attemptId, request.claimRequestId, canonicalDigest(request), request.sessionId,
+        request.leaseId, request.leaseEpoch, controlGrant.grantId, controlGrant.revision, controlGrant.revokeEpoch]);
+    }));
+    assert.deepEqual((await submitProof(request, observedDigest)).rows, [{ completed: false }]);
+    await assertNoCompletion();
+    await withConnection(admin, sql => sql.query("DELETE FROM v2.g5_attempt_cancellations WHERE command_id='completion-cancel'"));
     await withConnection(admin, sql => sql.query('DELETE FROM v2.g5_publish_dispatches WHERE ' + match, delivery));
     await stillWaiting();
     await withConnection(admin, sql => sql.query('INSERT INTO v2.g5_publish_dispatches ' + deliveryKey
@@ -1387,6 +1429,19 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       await withConnection(admin, sql => sql.query('DELETE FROM v2.effect_receipts WHERE ' + match
         + ' AND sequence=(SELECT max(sequence) FROM v2.effect_receipts WHERE ' + match + ')', delivery));
     }
+    await withConnection(admin, sql => sql.query(`CREATE TABLE public.completion_steps (
+      ordinal integer GENERATED ALWAYS AS IDENTITY, prior text, next text, receipt jsonb);
+      CREATE FUNCTION public.record_completion_step() RETURNS trigger
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+      BEGIN
+        INSERT INTO public.completion_steps(prior,next,receipt)
+          VALUES (OLD.body->>'state',NEW.body->>'state',NEW.exit_receipt);
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER record_completion_step AFTER UPDATE ON v2.executions
+        FOR EACH ROW EXECUTE FUNCTION public.record_completion_step()`));
+    const executionSteps = () => withConnection(admin, async sql => (await sql.query(
+      'SELECT prior,next,receipt FROM public.completion_steps ORDER BY ordinal')).rows);
     let attempts!: Promise<Awaited<ReturnType<typeof reconcile>>[]>;
     await withConnection(admin, client => transaction(client, async sql => {
       await sql.query(goalLock, keys.slice(0, 2));
@@ -1396,14 +1451,43 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const [first, raced] = await attempts;
     assert.deepEqual(raced, first);
     assert.deepEqual((await states()).rows, [{ disposition: 'succeeded', state: 'succeeded' }]);
+    const { rows: [exitReceipt] } = await withConnection(admin, sql => sql.query(`SELECT evidence_id AS "evidenceId",
+      evidence_revision::int AS revision,evidence_digest AS digest FROM v2.effect_receipts WHERE ` + match
+      + ' ORDER BY sequence DESC LIMIT 1', delivery));
+    assert.ok(exitReceipt);
+    assert.equal(exitReceipt.digest, publishedDigest);
+    const steps = [
+      { prior: 'running', next: 'verifying', receipt: null },
+      { prior: 'verifying', next: 'succeeded', receipt: exitReceipt },
+    ];
+    assert.deepEqual(await executionSteps(), steps);
+    for (const { prior, next, receipt: evidence } of steps) {
+      assert.equal(transitionExecution(prior, next, evidence), next);
+    }
+    const completed = await completionRows();
+    assert.deepEqual(completed[0]?.exit_receipt, exitReceipt);
     assert.deepEqual(await reconcile(), first);
+    assert.deepEqual(await submitExecution(request), published);
+    assert.deepEqual((await states()).rows, [{ disposition: 'succeeded', state: 'succeeded' }]);
     assert.deepEqual((await submitProof(request, canonicalDigest('different-readback'))).rows, [{ completed: false }]);
     assert.deepEqual(await taskWrites(), { executions: 1, leases: 1, launch_intents: 1 });
+    assert.deepEqual(await countPublishes(), [{ count: 1 }]);
     assert.deepEqual({ delivered, pushes, creates }, { delivered: 1, pushes: 1, creates: 1 });
     const ready = await claim('g5-after-exact-success');
     assert.equal(ready?.path.taskId, 'successor');
     assert.deepEqual(await claim('g5-after-exact-success'), ready);
     assert.equal(await claim('g5-different-success-request'), null);
+    const setWorkflowPhase = (phase: 'paused' | 'executing') => withConnection(admin, sql => sql.query(
+      'UPDATE v2.goal_heads SET workflow_phase=$3 WHERE (scope_id,goal_id)=($1,$2)', [...keys.slice(0, 2), phase]));
+    await setWorkflowPhase('paused');
+    assert.deepEqual(await reconcile(), first);
+    await setWorkflowPhase('executing');
+    await revoke();
+    assert.deepEqual(await reconcile(), first);
+    assert.deepEqual(await completionRows(), completed);
+    assert.deepEqual(await executionSteps(), steps);
+    assert.deepEqual(await taskWrites(), { executions: 1, leases: 1, launch_intents: 1 });
+    assert.deepEqual(await countPublishes(), [{ count: 1 }]);
     return;
   }
   const first = submitExecution(request);

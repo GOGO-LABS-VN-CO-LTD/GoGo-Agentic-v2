@@ -422,8 +422,8 @@ export async function reconcileAttempt(settings: Pick<Settings, 'runId'>, manife
   const { ref, key, readbackDigest } = await verifyRemoteReceipt(settings, manifest, target, receipt, readRemote);
   const { request } = manifest;
   await writer(async sql => {
-    const { rows } = await sql.query('SELECT v2.complete_claim($1,$2,$3,$4,$5) AS completed',
-      [request, canonicalDigest(request), key, canonicalDigest(receipt.published), readbackDigest]);
+    const { rows } = await sql.query('SELECT v2.complete_claim($1,$2,$3,$4,$5,$6) AS completed',
+      [request, canonicalDigest(request), key, canonicalDigest(receipt.published), readbackDigest, manifest.approvalGrantPolicyVersion]);
     requirePilot(rows[0]?.completed === true, 'claim_completion_denied');
   });
   return { ...receipt, ref };

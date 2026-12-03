@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { appendFileSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const [command, ...args] = process.argv.slice(2);
@@ -28,14 +27,19 @@ function docker() {
       return;
     case 'image':
       assert.equal(subcommand, 'inspect');
+      if (option('--format') === '{{.Config.User}}') {
+        assert.equal(last, 'sha256:pg-image');
+        console.log('');
+        return;
+      }
       assert.ok(last === 'g5-temporal-schema' || /@sha256:[a-f0-9]{64}$/u.test(last));
       console.log(last.startsWith('pgvector/') ? 'sha256:pg-image' : 'sha256:temporal-image');
       return;
     case 'network':
       assert.equal(subcommand, 'inspect');
       assert.equal(last, network);
-      console.log(JSON.stringify([{ Driver: 'bridge', Scope: 'local', Internal: false,
-        Options: { 'com.docker.network.bridge.host_binding_ipv4': '127.0.0.1' }, Containers: { pg: { Name: 'pg' } } }]));
+      console.log(JSON.stringify([{ Name: network, Driver: 'bridge', Scope: 'local', Internal: false,
+        Options: {}, Containers: { pg: { Name: 'pg' } } }]));
       return;
     case 'container': {
       assert.equal(subcommand, 'inspect');
@@ -45,19 +49,45 @@ function docker() {
       console.log(args.includes('--format') ? String((JSON.parse(data) as Inspect)[0].State.Running) : data);
       return;
     }
+    case 'volume': {
+      if (subcommand === 'create') {
+        const name = last === 'local' ? 'schema-volume' : last;
+        writeFileSync(state(name + '.volume'), '');
+        console.log(name);
+        return;
+      }
+      if (subcommand === 'rm') {
+        assert.equal(last, 'schema-volume');
+        rmSync(state(last + '.volume'));
+        return;
+      }
+      assert.equal(subcommand, 'inspect');
+      if (!existsSync(state(last + '.volume'))) process.exit(1);
+      console.log(JSON.stringify([{ Name: last, Driver: 'local', Scope: 'local', Mountpoint: '/vm/volumes/' + last,
+        Options: process.env.FIXTURE_VOLUME_BIND === last ? { type: 'none', o: 'bind', device: '/host/path' } : null }]));
+      return;
+    }
     case 'create': {
-      assert.equal(option('--name'), 'g5-temporal');
-      const port = { '7233/tcp': [{ HostIp: '127.0.0.1', HostPort: '7233' }] };
+      const name = option('--name');
+      const postgres = name === 'pg';
+      assert.ok(postgres || name === 'g5-temporal');
+      const [host, published, target] = option('-p')!.split(':');
+      const port = { [target + '/tcp']: [{ HostIp: host, HostPort: published }] };
       const mounts = args.flatMap((arg, i) => arg === '--mount' ? [args[i + 1]!] : []).map(item => {
-        const [, src, dst, access] = item.split(',');
-        return { Type: 'bind', Source: src?.slice(4), Destination: dst?.slice(4), RW: access !== 'readonly' };
+        const [type, src, dst, ...options] = item.split(',');
+        const volume = src?.slice(4);
+        return { Type: type?.slice(5), Name: volume, Source: '/vm/volumes/' + volume,
+          Destination: dst?.slice(4), RW: !options.includes('readonly') };
       });
-      writeFileSync(state('g5-temporal.json'), JSON.stringify([{
-        Image: 'sha256:temporal-image', State: { Running: false },
+      const env = args.flatMap((arg, i) => arg === '-e' ? [args[i + 1]!] : []);
+      const config = postgres ? { User: '', Entrypoint: ['docker-entrypoint.sh'], Cmd: ['postgres'], Env: env } : {
+        User: option('--user'), Entrypoint: ['temporal-server'], Cmd: ['--root', '/etc/temporal', '--env', 'production', 'start'],
+      };
+      if (postgres) assert.ok(args.includes('sha256:pg-image') && !args.includes('--user') && !args.includes('--entrypoint'));
+      writeFileSync(state(name + '.json'), JSON.stringify([{
+        Image: postgres ? 'sha256:pg-image' : 'sha256:temporal-image', State: { Running: false },
         HostConfig: { NetworkMode: network, Privileged: false, PublishAllPorts: false, PortBindings: port },
-        Config: { User: args.includes('--user') ? option('--user') : '1000',
-          Entrypoint: ['temporal-server'], Cmd: ['--root', '/etc/temporal', '--env', 'production', 'start'] },
-        Mounts: mounts, NetworkSettings: { Networks: { [network]: {} }, Ports: port },
+        Config: config, Mounts: mounts, NetworkSettings: { Networks: { [network]: {} }, Ports: port },
       }]));
       if (process.env.FIXTURE_SWAP_PG) {
         const pg = JSON.parse(readFileSync(state('pg.json'), 'utf8')) as Inspect;
@@ -67,7 +97,8 @@ function docker() {
       return;
     }
     case 'start': {
-      assert.equal(last, 'g5-temporal');
+      assert.ok(last === 'pg' || last === 'g5-temporal');
+      if (last === 'pg') writeFileSync(state('pg-volume-state'), 'ready');
       const file = state(last + '.json');
       const data = JSON.parse(readFileSync(file, 'utf8')) as Inspect;
       data[0].State.Running = true;
@@ -81,17 +112,46 @@ function docker() {
       return;
     case 'build':
       return;
-    case 'run':
+    case 'run': {
       if (args.includes('/run/secrets/temporal')) {
+        assert.equal(option('--network'), network);
+        assert.equal(option('--user'), 'postgres');
+        assert.match(option('--mount')!, /src=schema-volume,.*readonly/u);
         console.log('temporal_persistence=1.0\ntemporal_visibility=1.0');
         return;
       }
       assert.equal(option('--network'), 'none');
+      if (args.some(arg => arg.includes('pgdata/PG_VERSION'))) {
+        assert.match(option('--mount')!, /src=g5rt-pgdata,.*readonly/u);
+        console.log(readFileSync(state('pg-volume-state'), 'utf8'));
+        return;
+      }
+      assert.ok(args.includes('-i'));
+      if (option('--user') === '0') {
+        const [script, separator, name, owner, mode] = args.slice(-5);
+        assert.ok(args.includes('sha256:pg-image'));
+        assert.equal(separator, '--');
+        assert.match(script!, /cat >"\$tmp"[\s\S]*chown "\$2" "\$tmp"[\s\S]*chmod "\$3" "\$tmp"/u);
+        const payload = readFileSync(0);
+        assert.ok(payload.length > 0);
+        if (name?.startsWith('production')) {
+          assert.equal(owner, '505:20');
+          assert.equal(mode, '0600');
+          writeFileSync(state(name), payload);
+        } else {
+          assert.equal(owner, '999:999');
+          assert.equal(mode, '0400');
+        }
+        log('stage', name!);
+        return;
+      }
       assert.equal(option('--user'), '505:20');
       assert.ok(args.includes('sha256:temporal-image'));
-      assert.match(last, /test -r "\$config" && test "\$\(stat -c "%u:%a" "\$config"\)" = "\$\(id -u\):600"/u);
-      if (process.env.FIXTURE_CONFIG_UNREADABLE) process.exit(1);
+      assert.match(option('--mount')!, /src=g5rt-temporal-config,.*readonly/u);
+      assert.match(args.at(-3)!, /test -r "\$config" && test "\$\(stat -c "%u:%a" "\$config"\)" = "\$\(id -u\):600"/u);
+      if (process.env.FIXTURE_CONFIG_UNREADABLE || !readFileSync(state(last)).equals(readFileSync(0))) process.exit(1);
       return;
+    }
     default:
       assert.fail('Unexpected fake Docker call: ' + args.join(' '));
   }
@@ -109,27 +169,8 @@ switch (command) {
     console.log('505:' + (statSync(args.at(-1)!).mode & 0o777).toString(8));
     break;
   case 'colima':
-    if (args[0] === 'status') break;
-    assert.deepEqual(args.slice(0, 6), ['ssh', '--profile', 'g5rt', '--', 'sudo', '-n']);
-    if (args[6] === 'cat') {
-      process.stdout.write(readFileSync(args.at(-1)!));
-    } else {
-      assert.equal(args[6], 'realpath');
-      const path = args.at(-1)!;
-      console.log(path === process.env.FIXTURE_VM_REDIRECT ? '/outside-runtime' : realpathSync(path));
-    }
+    assert.deepEqual(args, ['status', '--profile', 'g5rt']);
     break;
-  case 'mktemp': {
-    log('marker', args);
-    // Record the attempted write as well as its cleanup by the script.
-    assert.equal(args.length, 1);
-    const template = args[0]!;
-    assert.match(template, /\.g5-host-mapping\.XXXXXX$/u);
-    const path = template.slice(0, -6) + randomBytes(6).toString('hex');
-    writeFileSync(path, '', { flag: 'wx', mode: 0o600 });
-    console.log(path);
-    break;
-  }
   case 'psql':
     if (args.includes('-c')) {
       console.log('1.0');

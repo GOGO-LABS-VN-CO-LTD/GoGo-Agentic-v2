@@ -8,8 +8,8 @@ Giữ evidence theo cùng host, release SHA và run ID. Runbook chi tiết ở
 ## 1. Owner bàn giao cho gogo-runtime
 
 **Owner → `gogo-runtime`.** Chốt Mac mini, release SHA, cửa sổ, Node 22 theo
-`package.json`, người giữ custody và đường dẫn thật trên Mac của PGDATA hoặc
-bind mount của đúng instance PostgreSQL. Nhận ba public key Ed25519 SPKI qua
+`package.json`, người giữ custody và đường dẫn tuyệt đối trên Mac tới thư mục đĩa VM chứa
+volume của PostgreSQL. Nhận ba public key Ed25519 SPKI qua
 kênh đã xác minh. Dùng key riêng cho Owner environment, worker identity
 proof và attempt issuer. Nhận hai identity proof còn hạn, inventory canonical
 và detached signature nhị phân đã ký. Xác minh thêm pin và key ký inventory
@@ -91,7 +91,7 @@ test "$(stat -f '%u:%g:%Lp' /etc/gogo/brain/inventory-pin.json)" = '0:0:444'
 
 **PASS** khi release, custody, file, key, pin và chữ ký inventory đối chiếu
 được với bàn giao. **BLOCKED** nếu thiếu cửa sổ, pin, proof, key, signature,
-custodian hoặc mapping PGDATA thực trên Mac. Đường dẫn bên trong container
+custodian hoặc đường dẫn đĩa VM thực trên Mac. Đường dẫn bên trong container
 hay volume trong VM tự nó chưa chứng minh được vị trí trên host.
 
 ## 2. PostgreSQL 17 và schema Temporal
@@ -101,23 +101,23 @@ profile `g5rt` đang chạy và Docker context `colima-g5rt` trỏ tới
 `$HOME/.colima/g5rt/docker.sock`. Preload ba image theo
 [Dockerfile schema](../deploy/g5/temporal/schema-tools.Dockerfile) và
 [Temporal pins](../src/temporal/topology.ts). Cần `jq`, PostgreSQL client
-và Node theo release. Đặt checkout release đã duyệt dưới home
-`/Users/gogo-runtime` và mount checkout vào `g5rt` để đọc schema script.
-Các thư mục PGDATA, bootstrap, schema secrets và Temporal config phải có
-đường dẫn thực bên dưới `/Users/gogo-runtime/g5`, cùng đường dẫn trong
-`g5rt`. Export các biến sau theo release.
+và Node theo release. Đặt checkout release đã duyệt dưới `/Users/gogo-runtime`.
+Kit chuyển file từ Mac qua stdin vào Docker volume trong VM `g5rt`. Giữ
+các thư mục password và Temporal config bên dưới `/Users/gogo-runtime/g5`.
 
-- `PG_NETWORK` là tên bridge riêng cho G5. `G5_PG_PORT` là port loopback
-  PostgreSQL trên Mac. `G5_RUNTIME_DB` và `G5_BOOTSTRAP_LOGIN` khớp DSN.
-- `G5_PGDATA` là thư mục tuyệt đối đã tạo riêng trên Mac, nằm trong
-  writable mount của `g5rt`. Dùng thư mục rỗng cho lần đầu.
-- `G5_PG_BOOTSTRAP_DIR` là thư mục custody riêng đã mount vào `g5rt`,
-  chỉ chứa file `password` mode `0600` thuộc `gogo-runtime`. Đặt cùng
-  password trong bootstrap DSN. Sau §4 giữ thư mục mount và thu hồi file.
-- `TEMPORAL_SECRETS_DIR` là thư mục tuyệt đối đã mount vào `g5rt`, chứa
-  `temporal_persistence.password` và `temporal_visibility.password` đọc
-  được bởi UID `postgres` trong schema container. Tại prompt tạo role,
-  dùng password tương ứng với từng file. Dùng hai password riêng cho
+- Mac mini hiện dùng `PG_NETWORK=g5rt-pg`, `G5_PG_PORT=55432`,
+  `G5_RUNTIME_DB=g5_runtime` và `G5_BOOTSTRAP_LOGIN=g5_bootstrap`. Kit
+  kiểm tra và dùng lại container `pg` cùng hai volume `g5rt-pgdata`
+  và `g5rt-pgsecret`. Đối chiếu port, database và login với DSN.
+- Để khởi tạo volume PGDATA rỗng, đặt `G5_PG_BOOTSTRAP_DIR` tới thư mục
+  custody chứa `pg-superuser.password` mode `0600`, thuộc `gogo-runtime`.
+  Dùng cùng password trong bootstrap DSN. Kit ghi bản sao vào volume
+  `g5rt-pgsecret` với UID/GID `999:999`, mode `0400`.
+- `TEMPORAL_SECRETS_DIR` là thư mục tuyệt đối chứa
+  `temporal_persistence.password` và `temporal_visibility.password`,
+  đều thuộc `gogo-runtime` và có mode `0600`. Kit đưa hai file vào một
+  volume tạm cho schema tool và dọn volume khi tool kết thúc. Tại prompt
+  tạo role, dùng password tương ứng với từng file. Dùng hai password riêng cho
   probe login và bàn giao vào `probePasswordFile` của doctor. Bản dành
   cho commission nằm trong `passwordFile` của từng datastore.
 
@@ -165,18 +165,21 @@ Chuẩn bị mật khẩu cho các login G5 trước bootstrap. Commission tạo
 áp quyền theo [bootstrap.sql](../deploy/g5/bootstrap.sql). Doctor dùng hai
 DSN `app`, `doctor`.
 
-**PASS** khi `prepare` exit 0, xác minh mapping Mac/Colima, PG port,
+**PASS** khi `prepare` exit 0, xác minh volume PGDATA trong VM, PG port,
 ACL của hai database Temporal và hai probe đọc đúng schema version.
-**BLOCKED** nếu thiếu image preload, custody, writable mount hoặc khi
-container, port hay ACL hiện hữu lệch. Giữ nguyên dữ liệu để điều tra.
-Trong cửa sổ bootstrap, chạy lại `prepare` để ghi nhận cùng mapping,
+**BLOCKED** nếu thiếu image preload, custody, đĩa VM hoặc khi container,
+volume, port hay ACL hiện hữu lệch. Giữ dữ liệu để điều tra.
+Trong cửa sổ bootstrap, chạy lại `prepare` để ghi nhận cùng đường dẫn đĩa VM,
 port, ACL và hai schema version. Đối chiếu dữ liệu trước và sau lần chạy lại.
 
 ## 3. Preflight, commission, Temporal, doctor
 
 **`gogo-runtime`.** Cần hai config đã điền, pin đã cài và biến
-`HOST_PGDATA` là mapping tuyệt đối Owner đã xác minh. Preflight cần cửa sổ
-bootstrap login để đọc PG17, `pg_available_extensions` và quyền `PUBLIC` của
+`HOST_PGDATA` là thư mục đĩa VM trên Mac do `prepare` in ra và Owner
+xác minh. Với profile `g5rt`, dùng `/Users/gogo-runtime/.colima/_lima/colima-g5rt`.
+Thư mục đĩa VM phải tách khỏi các work root, kể cả khi phân giải symlink.
+Giữ denial journal, witness và HMAC key ngoài thư mục đĩa VM.
+Preflight cần cửa sổ bootstrap login để đọc PG17, `pg_available_extensions` và quyền `PUBLIC` của
 hai database Temporal trước khi role G5 được cấp. Preflight trả `FAIL postgres
 temporal_public_access` nếu còn `CONNECT` hoặc `TEMPORARY`, và `BLOCKED postgres
 temporal_databases_unavailable` nếu thiếu database. `temporal.configFile` là
@@ -184,7 +187,7 @@ output chứa secret do commission render, tách khỏi JSON và các file passw
 đầu vào.
 
 ```sh
-: "${HOST_PGDATA:?mapping PGDATA thật trên Mac}"
+: "${HOST_PGDATA:?đường dẫn tuyệt đối tới thư mục đĩa VM g5rt trên Mac}"
 npm run g5:preflight -- "$COMMISSION_CONFIG" "$DOCTOR_CONFIG" "$HOST_PGDATA"
 ```
 
@@ -207,12 +210,14 @@ extension lỗi. Khi đạt **PASS**, thực hiện khối tạo pilot config v�
 bootstrap ở §4, rồi quay lại bước khởi động Temporal bên dưới.
 
 **`gogo-runtime`.** Sau khối tạo pilot config và thu hồi bootstrap ở §4,
-chạy lệnh sau với cùng `PG_NETWORK`, `G5_PGDATA`, `G5_PG_BOOTSTRAP_DIR`,
-`G5_PG_PORT` và `COMMISSION_CONFIG`. Host kit đối chiếu image pin, bind
-mount và port loopback của PostgreSQL trước khi khởi động Temporal. Server
-chạy với UID/GID của `gogo-runtime` và đọc `production.yaml` qua mount
-read-only ở mode `0600`. Lệnh chỉ báo thành công khi gRPC health ở
-`127.0.0.1:7233` trả `SERVING` trong 60 giây.
+chạy lệnh sau với cùng `PG_NETWORK`, `G5_PG_PORT`,
+`G5_BOOTSTRAP_LOGIN` và `COMMISSION_CONFIG`. Host kit đối chiếu image pin,
+volume PGDATA và port loopback của PostgreSQL trước khi chuyển Temporal config
+qua stdin. Server chạy với UID/GID của `gogo-runtime` và đọc
+`production.yaml` cùng `production-dynamic.yaml` ở mode `0600` từ volume
+read-only `g5rt-temporal-config`. Khi chạy lại, kit đối chiếu nội dung hai file
+với bản đã chuyển vào volume. Lệnh chỉ báo thành công khi gRPC health của
+`WorkflowService` ở `127.0.0.1:7233` trả `SERVING` trong 60 giây.
 
 ```sh
 deploy/g5/host/g5-host.sh start-temporal
@@ -236,8 +241,11 @@ và chạy `doctor`. Tuyệt đối không xóa witness để preflight xanh.
 **`gogo-runtime` và custodian.** Ngay sau khi commission đạt **PASS** ở §3,
 tạo `pilot.json` từ commission config đã điền để giữ đúng binding và DSN
 recovery/control của lượt. Xoá file DSN bootstrap trên host. Custodian thu hồi file
-`$G5_PG_BOOTSTRAP_DIR/password` và thu hồi hoặc rotate credential
-bootstrap đã cấp cho cửa sổ commission. Giữ thư mục mount. Hoàn tất các
+`pg-superuser.password` trong custody trên Mac và thu hồi hoặc rotate
+credential bootstrap đã cấp cho cửa sổ commission. Entrypoint của container
+`pg` cần bản sao trong volume `g5rt-pgsecret` khi restart. Việc giữ file
+trong volume cần đi cùng bước thu hồi hoặc rotate credential trong PostgreSQL.
+Hoàn tất các
 việc này rồi quay lại §3 để chạy `start-temporal` và `doctor` trước pilot.
 
 ```sh

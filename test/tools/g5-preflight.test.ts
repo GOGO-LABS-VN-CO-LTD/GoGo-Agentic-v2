@@ -108,11 +108,11 @@ async function fixture(t: TestContext) {
   commission.temporal.probeDbPort = doctor.temporal.probeDbPort = 5432;
   const commissionPath = join(root, 'commission.json');
   const doctorPath = join(root, 'doctor.json');
-  const pgdata = join(root, 'pgdata');
   const home = join(root, 'runtime-home');
+  const vmDisk = join(home, '.colima/_lima/colima-g5rt');
   const work = join(home, 'work');
   const preload = join(root, 'offline.mjs');
-  for (const path of [pgdata, work, commission.custody.directory, dirname(commission.custody.witness),
+  for (const path of [vmDisk, work, commission.custody.directory, dirname(commission.custody.witness),
     dirname(commission.custody.keyFile), dirname(commission.temporal.configFile)]) {
     await fs.mkdir(path, { recursive: true, mode: 0o700 });
   }
@@ -144,7 +144,7 @@ async function fixture(t: TestContext) {
     const pg = createRequire(${JSON.stringify(join(repo, 'package.json'))})('pg');
     pg.Pool.prototype.connect = async () => { throw new Error(${JSON.stringify(sentinel)}); };
   `);
-  const args = [commissionPath, doctorPath, pgdata];
+  const args = [commissionPath, doctorPath, vmDisk];
   const call = (command: string, argv: string[]) => {
     const result = spawnSync(command, argv, {
       cwd: repo, encoding: 'utf8', timeout: 15_000,
@@ -164,7 +164,7 @@ async function fixture(t: TestContext) {
       syncBuiltinESMExports();
     });
   };
-  return { root, commission, doctor, commissionPath, doctorPath, pgdata, work, write, save, args, cli, pilot, asRuntime };
+  return { root, commission, doctor, commissionPath, doctorPath, vmDisk, work, write, save, args, cli, pilot, asRuntime };
 }
 
 async function snapshot(root: string) {
@@ -262,7 +262,7 @@ void test('custody checks initial witness, empty journal and HMAC length', async
   const run = async (mapping = f.args) => statusOf(await preflight(mapping, noProbe), 'custody');
   const noMapping = f.args.slice(0, 2);
   assert.equal(statusOf(await preflight(noMapping, noProbe), 'host_pgdata'), 'BLOCKED');
-  assert.equal(statusOf(await preflight([...noMapping, join(f.root, 'missing-mount')], noProbe), 'host_pgdata'), 'BLOCKED');
+  assert.equal(statusOf(await preflight([...noMapping, join(f.root, 'missing-vm-disk')], noProbe), 'host_pgdata'), 'BLOCKED');
   await f.write(key, Buffer.alloc(31));
   assert.equal(await run(), 'FAIL');
   await f.write(key, Buffer.alloc(32));
@@ -281,7 +281,29 @@ void test('custody checks initial witness, empty journal and HMAC length', async
   assert.equal(await run(), 'FAIL');
 });
 
-void test('custody excludes PGDATA and both work roots through parent aliases', async t => {
+void test('preflight blocks credentials when the VM disk overlaps a work root', async t => {
+  const f = await fixture(t);
+  f.asRuntime();
+  const execWork = join(f.root, 'executor-work');
+  const dispatchWork = join(f.vmDisk, 'dispatch-work');
+  const runtimeDisk = join(f.work, 'runtime-disk');
+  const alias = join(f.root, 'disk-alias');
+  for (const path of [execWork, dispatchWork, runtimeDisk]) await fs.mkdir(path, { mode: 0o700 });
+  await fs.symlink(runtimeDisk, alias, 'dir');
+  const realpath = fs.realpath;
+  t.mock.method(fs, 'realpath', (path: string) => realpath(path === '/Users/gogo-exec/work' ? execWork : path));
+  syncBuiltinESMExports();
+
+  for (const disk of [f.work, runtimeDisk, alias, execWork, f.root]) {
+    const results = await preflight([f.commissionPath, f.doctorPath, disk], noProbe);
+    assert.equal(statusOf(results, 'host_pgdata'), 'FAIL');
+  }
+  f.doctor.dispatch.worktreeRoot = dispatchWork;
+  await f.save();
+  assert.equal(statusOf(await preflight(f.args, noProbe), 'host_pgdata'), 'FAIL');
+});
+
+void test('custody excludes the VM disk and both work roots through parent aliases', async t => {
   const f = await fixture(t);
   f.asRuntime();
   const execWork = join(f.root, 'executor-work');
@@ -291,7 +313,7 @@ void test('custody excludes PGDATA and both work roots through parent aliases', 
   syncBuiltinESMExports();
 
   const alias = join(f.root, 'alias');
-  for (const root of [f.work, execWork, f.pgdata]) {
+  for (const root of [f.work, execWork, f.vmDisk]) {
     const protectedDirectory = join(root, 'protected');
     await fs.mkdir(protectedDirectory, { mode: 0o700 });
     await fs.symlink(root, alias, 'dir');
@@ -305,7 +327,7 @@ void test('custody excludes PGDATA and both work roots through parent aliases', 
     await fs.unlink(alias);
   }
 
-  const adjacent = f.pgdata + '-custody';
+  const adjacent = f.vmDisk + '-custody';
   await fs.mkdir(adjacent, { mode: 0o700 });
   const keyFile = join(adjacent, 'journal.hmac');
   await f.write(keyFile, Buffer.alloc(32));

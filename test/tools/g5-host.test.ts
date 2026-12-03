@@ -7,13 +7,10 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 
 const hostScript = 'deploy/g5/host/g5-host.sh';
-const network = 'g5-private';
-const pgInit = [
-  'if [ ! -s "$PGDATA/PG_VERSION" ]; then',
-  '  export POSTGRES_PASSWORD_FILE=/run/g5-bootstrap/password',
-  'fi',
-  'exec docker-entrypoint.sh postgres',
-].join('\n');
+const network = 'g5rt-pg';
+const pgdataVolume = 'g5rt-pgdata';
+const pgSecretVolume = 'g5rt-pgsecret';
+const pgLogin = 'g5_bootstrap';
 
 function fixture(t: TestContext) {
   // Emulate the fixed runtime home and socket in the copy. Sandboxed tests cannot bind Unix sockets.
@@ -22,7 +19,7 @@ function fixture(t: TestContext) {
   const outside = join(root, 'gogo-exec');
   const repo = join(home, 'release');
   const runtime = join(home, 'g5');
-  const pgdata = join(runtime, 'pgdata');
+  const vmDisk = join(home, '.colima/_lima/colima-g5rt');
   const bootstrap = join(runtime, 'bootstrap');
   const secrets = join(runtime, 'secrets');
   const temporal = join(runtime, 'temporal');
@@ -31,7 +28,7 @@ function fixture(t: TestContext) {
   const commission = join(runtime, 'commission.json');
   const witness = join(runtime, 'witness.json');
   const socketDir = join(home, '.colima/g5rt');
-  for (const path of [pgdata, bootstrap, secrets, temporal, outside, socketDir, join(repo, 'deploy/g5/host'),
+  for (const path of [vmDisk, bootstrap, secrets, temporal, outside, socketDir, join(repo, 'deploy/g5/host'),
     join(repo, 'deploy/g5/temporal'), join(repo, 'src/temporal'), join(repo, 'node_modules/@temporalio/client')]) {
     mkdirSync(path, { recursive: true });
   }
@@ -43,7 +40,7 @@ function fixture(t: TestContext) {
   assert.match(source, /\[ -S "\$socket" \]/u);
   assert.match(source, /\[ -t 2 \]/u);
   // Shell functions work on a noexec temp mount and require no writes to the release checkout.
-  const shims = ['docker', 'colima', 'id', 'stat', 'mktemp', 'psql'].map(command =>
+  const shims = ['docker', 'colima', 'id', 'stat', 'psql'].map(command =>
     command + '() { "$FIXTURE_NODE" "$FIXTURE_DRIVER" ' + command + ' "$@"; }');
   writeFileSync(script, source.replace('#!/bin/sh', ['#!/bin/sh', ...shims].join('\n')).replaceAll('/Users/gogo-runtime', home)
     .replace('[ -S "$socket" ]', '[ -f "$socket" ]')
@@ -87,7 +84,12 @@ export const Connection = { lazy(options) {
 } };
 `);
 
-  writeFileSync(join(pgdata, 'PG_VERSION'), '17\n');
+  for (const store of ['temporal_persistence', 'temporal_visibility']) {
+    writeFileSync(join(secrets, store + '.password'), 'fixture-secret', { mode: 0o600 });
+  }
+  writeFileSync(join(bootstrap, 'pg-superuser.password'), 'fixture-secret', { mode: 0o600 });
+  for (const name of [pgdataVolume, pgSecretVolume]) writeFileSync(join(root, name + '.volume'), '');
+  writeFileSync(join(root, 'pg-volume-state'), 'ready');
   writeFileSync(witness, '{}\n', { mode: 0o600 });
   const configure = (path: string) => writeFileSync(commission, JSON.stringify({
     temporal: { configFile: path }, custody: { witness },
@@ -106,10 +108,14 @@ export const Connection = { lazy(options) {
     Image: 'sha256:pg-image', State: { Running: true },
     HostConfig: { NetworkMode: network, Privileged: false, PublishAllPorts: false,
       PortBindings: { '5432/tcp': [{ HostIp: '127.0.0.1', HostPort: '55432' }] } },
-    Config: { Entrypoint: ['sh'], Cmd: ['-ec', pgInit], Env: ['PGDATA=/var/lib/postgresql/data', 'POSTGRES_USER=bootstrap'] },
+    Config: { User: '', Entrypoint: ['docker-entrypoint.sh'], Cmd: ['postgres'], Env: [
+      'PGDATA=/var/lib/postgresql/data/pgdata', 'POSTGRES_USER=' + pgLogin, 'POSTGRES_DB=postgres',
+      'POSTGRES_PASSWORD_FILE=/run/secrets/pg/pg-superuser.password',
+      'POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 --auth-local=trust',
+    ] },
     Mounts: [
-      { Type: 'bind', Source: pgdata, Destination: '/var/lib/postgresql/data', RW: true },
-      { Type: 'bind', Source: bootstrap, Destination: '/run/g5-bootstrap', RW: false },
+      { Type: 'volume', Name: pgdataVolume, Source: '/vm/volumes/' + pgdataVolume, Destination: '/var/lib/postgresql/data', RW: true },
+      { Type: 'volume', Name: pgSecretVolume, Source: '/vm/volumes/' + pgSecretVolume, Destination: '/run/secrets/pg', RW: false },
     ],
     NetworkSettings: { Networks: { [network]: {} }, Ports: { '5432/tcp': [{ HostIp: '127.0.0.1', HostPort: '55432' }] } },
   };
@@ -121,42 +127,58 @@ export const Connection = { lazy(options) {
     const result = spawnSync('/bin/sh', [script, operation], {
         encoding: 'utf8', timeout: 15_000,
         env: { PATH: process.env.PATH, HOME: home, FIXTURE_STATE: root, FIXTURE_NODE: process.execPath,
-          FIXTURE_DRIVER: resolve('test/tools/g5-host-fixture.ts'), PG_NETWORK: network, G5_PGDATA: pgdata,
-          G5_PG_BOOTSTRAP_DIR: bootstrap, G5_PG_PORT: '55432', G5_BOOTSTRAP_LOGIN: 'bootstrap',
-          G5_RUNTIME_DB: 'runtime', TEMPORAL_SECRETS_DIR: secrets, COMMISSION_CONFIG: commission, ...env },
+          FIXTURE_DRIVER: resolve('test/tools/g5-host-fixture.ts'), PG_NETWORK: network,
+          G5_PG_BOOTSTRAP_DIR: bootstrap, G5_PG_PORT: '55432', G5_BOOTSTRAP_LOGIN: pgLogin,
+          G5_RUNTIME_DB: 'g5_runtime', TEMPORAL_SECRETS_DIR: secrets, COMMISSION_CONFIG: commission, ...env },
       });
     assert.ifError(result.error);
     const events = readFileSync(eventFile, 'utf8').trim().split('\n').filter(Boolean)
       .map(line => JSON.parse(line) as [string, string | string[]]);
     const docker = events.flatMap(([kind, args]) => kind === 'docker' && Array.isArray(args) ? [args.slice(2)] : []);
+    assert.ok(docker.every(args => !args.some(arg => arg.includes('type=bind') || arg.includes('fixture-secret'))));
     const output = result.stdout + result.stderr;
     assert.doesNotMatch(output, /fixture-secret/u);
     return { status: result.status, output, events, docker };
   }
-  return { run, root, pg, savePg, pgdata, outside, config, configure, dynamic, yaml };
+  return { run, root, pg, savePg, vmDisk, bootstrap, secrets, outside, config, configure, dynamic, yaml };
 }
 
-void test('prepare refuses physical bind escapes before writing a PGDATA marker', t => {
+void test('prepare refuses custody escapes and rejects drift before sending any credential', t => {
   const f = fixture(t);
-  const link = join(f.pgdata, 'escape');
+  const link = join(f.root, 'runtime/g5/escape');
   symlinkSync(f.outside, link);
-  writeFileSync(join(f.outside, 'PG_VERSION'), '17\n');
-  for (const env of [
-    { G5_PGDATA: f.outside }, { G5_PGDATA: link }, { G5_PG_BOOTSTRAP_DIR: link }, { TEMPORAL_SECRETS_DIR: link },
-  ]) {
-    f.pg.Mounts[0]!.Source = env.G5_PGDATA ? f.outside : f.pgdata;
-    if (env.G5_PG_BOOTSTRAP_DIR) f.pg.Mounts[1]!.Source = f.outside;
-    f.savePg();
-    const result = f.run('prepare', env);
-    assert.equal(result.events.some(([name]) => name === 'marker'), false, 'marker written before mount validation');
-    assert.equal(result.status, 1, result.output);
-    assert.match(result.output, /below the approved runtime root/u);
-  }
+  const outside = f.run('prepare', { TEMPORAL_SECRETS_DIR: link });
+  assert.equal(outside.status, 1, outside.output);
+  assert.match(outside.output, /below the approved runtime root/u);
 
-  const vmEscape = f.run('prepare', { FIXTURE_VM_REDIRECT: f.pgdata });
-  assert.equal(vmEscape.status, 1, vmEscape.output);
-  assert.match(vmEscape.output, /does not resolve to the approved path in Colima/u);
-  assert.equal(vmEscape.events.some(([name]) => name === 'marker'), false);
+  rmSync(join(f.root, 'pg.json'));
+  writeFileSync(join(f.root, 'pg-volume-state'), 'empty');
+  const bootstrap = f.run('prepare', { G5_PG_BOOTSTRAP_DIR: link });
+  assert.equal(bootstrap.status, 1, bootstrap.output);
+  assert.match(bootstrap.output, /below the approved runtime root/u);
+  assert.equal(bootstrap.docker.some(args => args.includes('-i')), false);
+
+  f.savePg();
+  const localBind = f.run('prepare', { FIXTURE_VOLUME_BIND: pgdataVolume });
+  assert.equal(localBind.status, 1, localBind.output);
+  assert.match(localBind.output, /invalid or missing VM volume g5rt-pgdata/u);
+  assert.equal(localBind.docker.some(([verb]) => verb === 'run' || verb === 'start'), false);
+});
+
+void test('prepare creates native PG volumes and streams the bootstrap password only on empty PGDATA', t => {
+  const f = fixture(t);
+  rmSync(join(f.root, 'pg.json'));
+  for (const name of [pgdataVolume, pgSecretVolume]) rmSync(join(f.root, name + '.volume'));
+  writeFileSync(join(f.root, 'pg-volume-state'), 'empty');
+  const result = f.run('prepare');
+  assert.equal(result.status, 0, result.output);
+  assert.deepEqual(result.events.filter(([kind]) => kind === 'stage').map(([, name]) => name), [
+    'pg-superuser.password', 'temporal-schema.sh', 'temporal_persistence.password', 'temporal_visibility.password',
+  ]);
+  const stage = result.docker.find(args => args.includes('pg-superuser.password') && args[0] === 'run')!;
+  assert.deepEqual(stage.slice(-3), ['pg-superuser.password', '999:999', '0400']);
+  assert.ok(result.docker.some(([verb, subcommand, , , name]) => verb === 'volume' && subcommand === 'create' && name === pgdataVolume));
+  assert.ok(result.docker.some(([verb, name]) => verb === 'start' && name === 'pg'));
 });
 
 void test('prepare emits owner and ACL checks and revokes PUBLIC inside the recovery transaction', t => {
@@ -172,7 +194,11 @@ void test('prepare emits owner and ACL checks and revokes PUBLIC inside the reco
     assert.match(statement, /BEGIN;\s+SELECT NOT datallowconn AS closed,\s+pg_get_userbyid\(datdba\) = :'store' AND \(datallowconn OR datacl IS NULL\)/u);
     assert.match(statement, /\\if :valid\s+\\else\s+\\echo[^\n]+\s+SELECT 1\/0;\s+\\endif\s+\\if :closed\s+REVOKE CONNECT, TEMPORARY ON DATABASE :"store" FROM PUBLIC;\s+ALTER DATABASE :"store" ALLOW_CONNECTIONS true;\s+\\endif\s+COMMIT;/u);
   }
-  assert.ok(result.output.includes('HOST_PGDATA=' + f.pgdata));
+  assert.ok(result.output.includes('HOST_PGDATA=' + f.vmDisk));
+  assert.equal(result.docker.some(([verb, subcommand, ...args]) => ['create', 'start'].includes(verb!) ||
+    (verb === 'volume' && subcommand === 'create' && args.some(arg => [pgdataVolume, pgSecretVolume].includes(arg)))), false);
+  assert.equal(result.events.some(([kind, name]) => kind === 'stage' && name === 'pg-superuser.password'), false);
+  assert.ok(result.docker.some(([verb, subcommand, name]) => verb === 'volume' && subcommand === 'rm' && name === 'schema-volume'));
 });
 
 void test('start-temporal rejects PG image, PGDATA and configured or live port drift before mounting credentials', t => {
@@ -180,6 +206,8 @@ void test('start-temporal rejects PG image, PGDATA and configured or live port d
   const mutate = [
     () => { f.pg.Image = 'sha256:replacement'; },
     () => { f.pg.Mounts[0]!.Source = f.outside; },
+    () => { f.pg.Mounts[0]!.Name = 'other-volume'; },
+    () => { f.pg.Config.User = '505'; },
     () => { f.pg.Config.Env.push('PGDATA=/other'); },
     () => { f.pg.HostConfig.PortBindings['5432/tcp'][0]!.HostIp = '0.0.0.0'; },
     () => { f.pg.NetworkSettings.Ports['5432/tcp'][0]!.HostPort = '55433'; },
@@ -255,5 +283,11 @@ void test('start-temporal waits for SERVING and fails on bounded health timeouts
   const result = f.run('start-temporal');
   assert.equal(result.status, 0, result.output);
   assert.match(result.output, /frontend SERVING at 127\.0\.0\.1:7233/u);
+  assert.equal(result.events.some(([kind]) => kind === 'stage'), false);
+  assert.equal(result.docker.some(([verb]) => ['create', 'start'].includes(verb!)), false);
+  writeFileSync(f.config, f.yaml() + '# changed\n');
+  const drift = f.run('start-temporal');
+  assert.equal(drift.status, 1, drift.output);
+  assert.match(drift.output, /staged config differs/u);
   assert.deepEqual(result.events.filter(([name]) => name.startsWith('health')), [health, health, close]);
 });

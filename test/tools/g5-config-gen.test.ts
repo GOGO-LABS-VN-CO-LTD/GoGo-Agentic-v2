@@ -206,6 +206,46 @@ void test('concurrent generation and retries preserve an existing output or syml
   assert.equal(await readlink(link), existing);
 });
 
+void test('a later write failure preserves a replacement at an earlier output path', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'g5-config-gen-rollback-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const input = join(root, 'decisions.json');
+  const destination = join(root, 'generated');
+  const preload = join(root, 'fail-write.mjs');
+  await writeFile(input, JSON.stringify(decisions(root)));
+  await writeFile(preload, `
+    import fs from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { basename, dirname, join } from 'node:path';
+    const destination = process.argv[3];
+    const open = fs.open;
+    fs.open = async (path, ...args) => {
+      const file = await open(path, ...args);
+      if (basename(path) === 'doctor.json') {
+        file.writeFile = async () => {
+          await fs.readFile(join(dirname(path), 'commission.json'));
+          await fs.mkdir(destination, { recursive: true });
+          const replacement = join(destination, 'replacement');
+          await fs.writeFile(replacement, 'custodian config');
+          await fs.rename(replacement, join(destination, 'commission.json'));
+          throw new Error('injected doctor write failure');
+        };
+      }
+      return file;
+    };
+    syncBuiltinESMExports();
+  `);
+  const result = spawnSync(process.execPath, ['--import', preload, ...generatorArgs(input, destination)], {
+    cwd: repo, encoding: 'utf8',
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /injected doctor write failure/);
+  assert.equal(await readFile(join(destination, 'commission.json'), 'utf8'), 'custodian config');
+  assert.deepEqual(await readdir(destination), ['commission.json']);
+  assert.deepEqual((await readdir(root)).sort(), ['decisions.json', 'fail-write.mjs', 'generated']);
+});
+
 void test('the checklist retires the bootstrap DSN and preserves the generated pilot', async t => {
   const root = await mkdtemp(join(tmpdir(), 'g5-config-gen-checklist-'));
   t.after(() => rm(root, { recursive: true, force: true }));

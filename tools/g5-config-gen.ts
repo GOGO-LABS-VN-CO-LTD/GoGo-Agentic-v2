@@ -1,5 +1,5 @@
-import { mkdir, open, readFile, rmdir, unlink } from 'node:fs/promises';
-import { isAbsolute, join, resolve } from 'node:path';
+import { link, mkdir, mkdtemp, open, readFile, rm } from 'node:fs/promises';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import commissionTemplate from '../deploy/g5/templates/commission.json' with { type: 'json' };
 import doctorTemplate from '../deploy/g5/templates/doctor.json' with { type: 'json' };
@@ -116,13 +116,10 @@ async function main(args: string[]) {
   const destination = resolve(outputPath);
   const files = artifacts(input, destination);
 
-  await mkdir(destination, { mode: 0o700 });
-  const created: string[] = [];
+  const staging = await mkdtemp(join(dirname(destination), '.g5-config-'));
   try {
     for (const [name, contents] of Object.entries(files)) {
-      const path = join(destination, name);
-      const file = await open(path, 'wx', 0o600);
-      created.push(path);
+      const file = await open(join(staging, name), 'wx', 0o600);
       try {
         await file.chmod(0o600);
         await file.writeFile(contents);
@@ -130,10 +127,13 @@ async function main(args: string[]) {
         await file.close();
       }
     }
-  } catch (error) {
-    for (const path of created) await unlink(path).catch(() => undefined);
-    await rmdir(destination).catch(() => undefined);
-    throw error;
+    await mkdir(destination, { mode: 0o700 });
+    for (const name of Object.keys(files)) {
+      await link(join(staging, name), join(destination, name));
+    }
+  } finally {
+    // Published paths may have changed. Cleanup owns only the private staging directory.
+    await rm(staging, { recursive: true, force: true });
   }
 }
 
